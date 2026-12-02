@@ -79,6 +79,7 @@ export function useCanvasPointerHandlers({
   onPointerUp,
 }: UseCanvasPointerHandlersParams) {
   const tempEraserPrevToolRef = useRef<ToolType | null>(null);
+  const activeDomPointerIdRef = useRef<number | null>(null);
 
   const releaseExternalFocus = () => {
     const active = document.activeElement as HTMLElement | null;
@@ -360,13 +361,16 @@ export function useCanvasPointerHandlers({
       (e.nativeEvent as any).coalescedEvents = coalesced;
     }
     artworkTimeTracker.recordArtworkAction();
+    activeDomPointerIdRef.current = e.pointerId;
     uiStoreActions.setIsDrawing(true);
     onPointerDown(e, coalesced);
   };
 
   const handleCanvasPointerMove = (e: React.PointerEvent<HTMLElement>) => {
     if (isWorkspaceInteractionActive() || useUiStore.getState().isResizeCanvasModalOpen) return;
+    const isTrackedDomStroke = activeDomPointerIdRef.current === e.pointerId;
     if (
+      !isTrackedDomStroke &&
       (tool === 'brush' || tool === 'decoration' || tool === 'eraser') &&
       shouldSuppressDomPointerEvent(e.pointerType, e.clientX, e.clientY)
     ) {
@@ -384,7 +388,12 @@ export function useCanvasPointerHandlers({
   };
 
   const handleCanvasPointerUp = (e: React.PointerEvent<HTMLElement>) => {
+    const isTrackedDomStroke = activeDomPointerIdRef.current === e.pointerId;
+    if (isTrackedDomStroke) {
+      activeDomPointerIdRef.current = null;
+    }
     if (
+      isTrackedDomStroke ||
       !(
         (tool === 'brush' || tool === 'decoration' || tool === 'eraser') &&
         shouldSuppressDomPointerEvent(e.pointerType, e.clientX, e.clientY)

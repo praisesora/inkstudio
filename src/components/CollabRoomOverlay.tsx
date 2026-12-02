@@ -24,6 +24,7 @@ import type {
   SessionHostInfo,
 } from '../types/multiplayer';
 import { peerIdEquals } from '../utils/collabPermissions';
+import { isImeComposing, t as translateStatic, useI18n } from '../i18n';
 
 export interface CollabRoomOverlayProps {
   isConnected: boolean;
@@ -72,29 +73,41 @@ function buildDiagnosticsTooltip(
     diagnostics.transport ?? (hostInfo?.transport === 'webrtc' ? 'webrtc' : 'ws');
   const transportLine =
     effectiveTransport === 'webrtc'
-      ? `Transport: WebRTC (${
-          diagnostics.iceCandidateType === 'relay'
-            ? 'TURN relay'
-            : diagnostics.iceCandidateType
-              ? `P2P · ${diagnostics.iceCandidateType}`
-              : 'P2P'
-        })`
-      : 'Transport: WebSocket';
+      ? translateStatic('Transport: WebRTC ({mode})', {
+          mode:
+            diagnostics.iceCandidateType === 'relay'
+              ? translateStatic('TURN relay')
+              : diagnostics.iceCandidateType
+                ? `P2P · ${diagnostics.iceCandidateType}`
+                : 'P2P',
+        })
+      : translateStatic('Transport: WebSocket');
   const pingLine =
     diagnostics.rttMs !== null
-      ? `Ping: ${Math.round(diagnostics.rttMs)} ms`
-      : 'Ping: measuring...';
-  const throughputLine = `TX: ${formatByteRate(diagnostics.txBytesPerSec)} (${diagnostics.txMsgsPerSec.toFixed(1)} msg/s) · RX: ${formatByteRate(diagnostics.rxBytesPerSec)} (${diagnostics.rxMsgsPerSec.toFixed(1)} msg/s)`;
-  const queueLine = `Tile queue: ${diagnostics.tileQueueDepth} · Dropped ephemeral: ${diagnostics.droppedEphemeralCount}`;
+      ? translateStatic('Ping: {ms} ms', { ms: Math.round(diagnostics.rttMs) })
+      : translateStatic('Ping: measuring...');
+  const throughputLine = translateStatic(
+    'TX: {txRate} ({txMsgs} msg/s) · RX: {rxRate} ({rxMsgs} msg/s)',
+    {
+      txRate: formatByteRate(diagnostics.txBytesPerSec),
+      txMsgs: diagnostics.txMsgsPerSec.toFixed(1),
+      rxRate: formatByteRate(diagnostics.rxBytesPerSec),
+      rxMsgs: diagnostics.rxMsgsPerSec.toFixed(1),
+    }
+  );
+  const queueLine = translateStatic('Tile queue: {queue} · Dropped ephemeral: {dropped}', {
+    queue: diagnostics.tileQueueDepth,
+    dropped: diagnostics.droppedEphemeralCount,
+  });
   const lines = [transportLine, pingLine, throughputLine, queueLine];
   if (diagnostics.lastAuditAt !== null) {
     const auditLabel =
       diagnostics.lastAuditStatus === 'resyncing'
-        ? `Resyncing (${diagnostics.auditResyncCount})`
+        ? translateStatic('Resyncing ({count})', { count: diagnostics.auditResyncCount })
         : diagnostics.auditResyncCount > 0
-          ? `OK (${diagnostics.auditResyncCount} healed)`
-          : 'OK';
-    lines.push(`Sync audit: ${auditLabel}`);
+          ? translateStatic('OK ({count} healed)', { count: diagnostics.auditResyncCount })
+          : translateStatic('OK');
+    lines.push(translateStatic('Sync audit: {status}', { status: auditLabel }));
   }
   return lines.join('\n');
 }
@@ -136,6 +149,7 @@ export const CollabRoomOverlay: React.FC<CollabRoomOverlayProps> = React.memo(
     diagnostics = null,
     isWebtoonMode = false,
   }) => {
+    const { t, td } = useI18n();
     const [isMinimized, setIsMinimized] = useState(false);
     const [activeTab, setActiveTab] = useState<'participants' | 'chat'>('participants');
     const [chatDraft, setChatDraft] = useState('');
@@ -167,7 +181,13 @@ export const CollabRoomOverlay: React.FC<CollabRoomOverlayProps> = React.memo(
         ? peers.find((p) => peerIdEquals(p.id, followingPeerId)) || null
         : null;
 
-    const roomTitle = hostInfo?.roomName || 'Collab Room';
+    const formatRoleLabel = (role?: string, isPeerHost?: boolean): string => {
+      if (isPeerHost || role === 'host') return t('Host');
+      if (role === 'viewer') return t('Viewer');
+      return t('Editor');
+    };
+
+    const roomTitle = hostInfo?.roomName || t('Collab Room');
     const totalCount = peers.length + 1;
     const topOffsetClass = isWebtoonMode ? 'top-12' : 'top-3';
 
@@ -202,6 +222,13 @@ export const CollabRoomOverlay: React.FC<CollabRoomOverlayProps> = React.memo(
     };
 
     const handleChatInputKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+      if (isImeComposing(e)) {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+        }
+        e.stopPropagation();
+        return;
+      }
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
@@ -233,10 +260,10 @@ export const CollabRoomOverlay: React.FC<CollabRoomOverlayProps> = React.memo(
               />
               <Eye className="w-3.5 h-3.5 text-ui-accent shrink-0" />
               <span className="font-medium whitespace-nowrap">
-                Following <span className="text-ui-primary font-semibold">{followingPeer.name}</span>&apos;s camera
+                {t("Following {name}'s camera", { name: followingPeer.name })}
               </span>
               <span className="text-[10px] text-ui-muted hidden sm:inline whitespace-nowrap">
-                · Pan/zoom to exit
+                {t('· Pan/zoom to exit')}
               </span>
               <button
                 type="button"
@@ -244,7 +271,7 @@ export const CollabRoomOverlay: React.FC<CollabRoomOverlayProps> = React.memo(
                 onClick={onStopFollowing}
                 className="ml-1 rounded-full bg-ui-control hover:bg-ui-control-hover border border-ui-subtle px-2 py-0.5 text-[10px] font-medium text-ui-primary transition-colors cursor-pointer"
               >
-                Stop
+                {t('Stop')}
               </button>
             </div>
           </>
@@ -272,7 +299,7 @@ export const CollabRoomOverlay: React.FC<CollabRoomOverlayProps> = React.memo(
                 type="button"
                 onClick={() => setIsMinimized(false)}
                 className="max-w-28 truncate font-medium text-ui-primary hover:opacity-90 cursor-pointer"
-                title="Expand Room Overlay"
+                title={t('Expand Room Overlay')}
               >
                 {roomTitle}
               </button>
@@ -282,7 +309,7 @@ export const CollabRoomOverlay: React.FC<CollabRoomOverlayProps> = React.memo(
                   setActiveTab('participants');
                   setIsMinimized(false);
                 }}
-                title="Show Participants"
+                title={t('Show Participants')}
                 className="flex items-center gap-1 rounded-full bg-ui-control hover:bg-ui-control-hover border border-ui-subtle px-1.5 py-0.5 text-[10px] font-ui-mono tabular-nums text-ui-primary transition-colors cursor-pointer"
               >
                 <Users className="w-3 h-3 text-ui-accent" />
@@ -295,7 +322,7 @@ export const CollabRoomOverlay: React.FC<CollabRoomOverlayProps> = React.memo(
                   setActiveTab('chat');
                   setIsMinimized(false);
                 }}
-                title="Open Room Chat"
+                title={t('Open Room Chat')}
                 className="relative flex items-center gap-1 rounded-full bg-ui-control hover:bg-ui-control-hover border border-ui-subtle px-1.5 py-0.5 text-[10px] text-ui-primary transition-colors cursor-pointer"
               >
                 <MessageSquare className="w-3 h-3" />
@@ -322,8 +349,8 @@ export const CollabRoomOverlay: React.FC<CollabRoomOverlayProps> = React.memo(
                 type="button"
                 data-testid="collab-expand-btn"
                 onClick={() => setIsMinimized(false)}
-                aria-label="Expand Room Overlay"
-                title="Expand Room Overlay"
+                aria-label={t('Expand Room Overlay')}
+                title={t('Expand Room Overlay')}
                 className="w-5 h-5 rounded-full flex items-center justify-center text-ui-icon-muted hover:text-ui-primary hover:bg-ui-control-hover transition-colors cursor-pointer"
               >
                 <ChevronDown className="w-3.5 h-3.5" />
@@ -340,10 +367,10 @@ export const CollabRoomOverlay: React.FC<CollabRoomOverlayProps> = React.memo(
                     }`}
                   />
                   <span className="text-[11px] font-semibold text-ui-primary truncate">
-                    {isReconnecting ? 'Reconnecting...' : roomTitle}
+                    {isReconnecting ? t('Reconnecting...') : roomTitle}
                   </span>
                   <span className="text-[9px] font-ui-mono uppercase px-1.5 py-0.5 rounded-ui-xs bg-ui-control border border-ui-subtle text-ui-muted shrink-0">
-                    {myRole}
+                    {formatRoleLabel(myRole)}
                   </span>
                 </div>
                 <div className="flex items-center gap-0.5 shrink-0">
@@ -363,8 +390,8 @@ export const CollabRoomOverlay: React.FC<CollabRoomOverlayProps> = React.memo(
                   <button
                     type="button"
                     onClick={onOpenHostModal}
-                    title="Room Settings & Invite Link"
-                    aria-label="Room Settings & Invite Link"
+                    title={t('Room Settings & Invite Link')}
+                    aria-label={t('Room Settings & Invite Link')}
                     className="w-6 h-6 rounded-ui-xs flex items-center justify-center text-ui-icon-muted hover:text-ui-primary hover:bg-ui-control-hover transition-colors cursor-pointer"
                   >
                     <Settings2 className="w-3.5 h-3.5" />
@@ -373,8 +400,8 @@ export const CollabRoomOverlay: React.FC<CollabRoomOverlayProps> = React.memo(
                     type="button"
                     data-testid="collab-minimize-btn"
                     onClick={() => setIsMinimized(true)}
-                    title="Minimize Room Overlay"
-                    aria-label="Minimize Room Overlay"
+                    title={t('Minimize Room Overlay')}
+                    aria-label={t('Minimize Room Overlay')}
                     className="w-6 h-6 rounded-ui-xs flex items-center justify-center text-ui-icon-muted hover:text-ui-primary hover:bg-ui-control-hover transition-colors cursor-pointer"
                   >
                     <ChevronUp className="w-3.5 h-3.5" />
@@ -391,8 +418,10 @@ export const CollabRoomOverlay: React.FC<CollabRoomOverlayProps> = React.memo(
                   <div className="flex items-center gap-1.5 min-w-0">
                     <Paintbrush className="w-3 h-3 text-ui-accent shrink-0" />
                     <span className="truncate text-ui-primary">
-                      Trying <span className="font-medium">{activeGrabbedBrush.peerName}</span>&apos;s{' '}
-                      <span className="font-semibold text-ui-primary">{activeGrabbedBrush.brushName}</span>
+                      {t("Trying {peerName}'s {brushName}", {
+                        peerName: activeGrabbedBrush.peerName,
+                        brushName: td(activeGrabbedBrush.brushName),
+                      })}
                     </span>
                   </div>
                   <div className="flex items-center gap-1 shrink-0">
@@ -400,16 +429,16 @@ export const CollabRoomOverlay: React.FC<CollabRoomOverlayProps> = React.memo(
                       type="button"
                       data-testid="collab-save-grabbed-brush-btn"
                       onClick={onSaveGrabbedBrush}
-                      title="Save this brush permanently to your Custom Brushes"
+                      title={t('Save this brush permanently to your Custom Brushes')}
                       className="flex items-center gap-1 rounded-ui-xs bg-ui-accent text-ui-accent-contrast hover:opacity-90 px-1.5 py-0.5 text-[10px] font-medium transition-opacity cursor-pointer"
                     >
                       <BookmarkPlus className="w-3 h-3" />
-                      <span>Save</span>
+                      <span>{t('Save')}</span>
                     </button>
                     <button
                       type="button"
                       onClick={onDismissGrabbedBrush}
-                      aria-label="Dismiss grabbed brush banner"
+                      aria-label={t('Dismiss grabbed brush banner')}
                       className="p-0.5 rounded-ui-xs text-ui-icon-muted hover:text-ui-primary cursor-pointer"
                     >
                       <X className="w-3 h-3" />
@@ -431,7 +460,9 @@ export const CollabRoomOverlay: React.FC<CollabRoomOverlayProps> = React.memo(
                   }`}
                 >
                   <Users className="w-3.5 h-3.5" />
-                  <span className="tabular-nums">Participants ({totalCount})</span>
+                  <span className="tabular-nums">
+                    {t('Participants ({count})', { count: totalCount })}
+                  </span>
                 </button>
                 <button
                   type="button"
@@ -444,7 +475,7 @@ export const CollabRoomOverlay: React.FC<CollabRoomOverlayProps> = React.memo(
                   }`}
                 >
                   <MessageSquare className="w-3.5 h-3.5" />
-                  <span>Chat</span>
+                  <span>{t('Chat')}</span>
                   {unreadChatCount > 0 && (
                     <span
                       data-testid="collab-unread-badge"
@@ -468,9 +499,9 @@ export const CollabRoomOverlay: React.FC<CollabRoomOverlayProps> = React.memo(
                       />
                       <div className="min-w-0">
                         <div className="text-[11px] font-medium text-ui-primary truncate">
-                          {myPeer.name} <span className="text-ui-muted font-normal">(You)</span>
+                          {t('{name} (You)', { name: myPeer.name })}
                         </div>
-                        <div className="text-[9px] text-ui-muted capitalize">{myRole}</div>
+                        <div className="text-[9px] text-ui-muted">{formatRoleLabel(myRole)}</div>
                       </div>
                     </div>
                     <button
@@ -478,11 +509,11 @@ export const CollabRoomOverlay: React.FC<CollabRoomOverlayProps> = React.memo(
                       data-testid="collab-share-my-brush-btn"
                       onClick={onShareMyBrush}
                       disabled={!isConnected}
-                      title="Share your active brush (tip & texture) with everyone in the room"
+                      title={t('Share your active brush (tip & texture) with everyone in the room')}
                       className="flex items-center gap-1 rounded-ui-xs border border-ui-default bg-ui-control hover:bg-ui-control-hover hover:border-ui-strong disabled:opacity-40 px-2 py-1 text-[10px] font-medium text-ui-primary transition-colors shrink-0 cursor-pointer"
                     >
                       <Share2 className="w-3 h-3 text-ui-accent" />
-                      <span>Share Brush</span>
+                      <span>{t('Share Brush')}</span>
                     </button>
                   </div>
 
@@ -490,14 +521,14 @@ export const CollabRoomOverlay: React.FC<CollabRoomOverlayProps> = React.memo(
                   {peers.length === 0 ? (
                     <div className="px-3 py-5 text-center space-y-2">
                       <p className="text-[11px] text-ui-muted">
-                        Waiting for other artists to join...
+                        {t('Waiting for other artists to join...')}
                       </p>
                       <button
                         type="button"
                         onClick={onOpenHostModal}
                         className="rounded-ui-xs border border-ui-default bg-ui-control hover:bg-ui-control-hover px-2.5 py-1 text-[10px] font-medium text-ui-primary transition-colors cursor-pointer"
                       >
-                        Copy Invite Link / Code
+                        {t('Copy Invite Link / Code')}
                       </button>
                     </div>
                   ) : (
@@ -506,11 +537,7 @@ export const CollabRoomOverlay: React.FC<CollabRoomOverlayProps> = React.memo(
                         followingPeerId !== null && peerIdEquals(followingPeerId, peer.id);
                       const isGrabbing =
                         grabbingPeerId !== null && peerIdEquals(grabbingPeerId, peer.id);
-                      const peerRoleLabel = peer.isHost
-                        ? 'Host'
-                        : peer.role === 'viewer'
-                          ? 'Viewer'
-                          : 'Editor';
+                      const peerRoleLabel = formatRoleLabel(peer.role, peer.isHost);
 
                       return (
                         <div
@@ -528,8 +555,10 @@ export const CollabRoomOverlay: React.FC<CollabRoomOverlayProps> = React.memo(
                             disabled={!isConnected}
                             title={
                               isFollowing
-                                ? `Stop following ${peer.name}'s camera`
-                                : `Click to follow ${peer.name}'s camera in real time`
+                                ? t("Stop following {name}'s camera", { name: peer.name })
+                                : t("Click to follow {name}'s camera in real time", {
+                                    name: peer.name,
+                                  })
                             }
                             className="flex-1 min-w-0 flex items-center gap-2 text-left rounded-ui-xs py-0.5 px-1 -ml-1 hover:bg-ui-control-hover transition-colors cursor-pointer disabled:opacity-50"
                           >
@@ -555,16 +584,18 @@ export const CollabRoomOverlay: React.FC<CollabRoomOverlayProps> = React.memo(
                                 {isFollowing ? (
                                   <span className="text-ui-accent font-medium flex items-center gap-1">
                                     <Eye className="w-2.5 h-2.5 shrink-0" />
-                                    <span>Following camera</span>
+                                    <span>{t('Following camera')}</span>
                                   </span>
                                 ) : peer.activeBrushName ? (
                                   <span className="text-ui-muted truncate">
-                                    {peer.activeBrushName} · Click to follow
+                                    {t('{brush} · Click to follow', {
+                                      brush: td(peer.activeBrushName),
+                                    })}
                                   </span>
                                 ) : (
                                   <span className="text-ui-muted flex items-center gap-1">
                                     <Eye className="w-2.5 h-2.5 shrink-0 opacity-70" />
-                                    <span>Follow camera</span>
+                                    <span>{t('Follow camera')}</span>
                                   </span>
                                 )}
                               </div>
@@ -580,8 +611,8 @@ export const CollabRoomOverlay: React.FC<CollabRoomOverlayProps> = React.memo(
                               onGrabPeerBrush(peer.id);
                             }}
                             disabled={!isConnected || isGrabbing}
-                            title={`Try ${peer.name}'s Brush`}
-                            aria-label={`Try ${peer.name}'s Brush`}
+                            title={t("Try {name}'s Brush", { name: peer.name })}
+                            aria-label={t("Try {name}'s Brush", { name: peer.name })}
                             className="flex items-center gap-1 rounded-ui-xs border border-ui-default bg-ui-control hover:bg-ui-control-hover hover:border-ui-accent-border disabled:opacity-50 px-2 py-1 text-[10px] font-medium text-ui-primary transition-colors shrink-0 cursor-pointer"
                           >
                             {isGrabbing ? (
@@ -589,7 +620,7 @@ export const CollabRoomOverlay: React.FC<CollabRoomOverlayProps> = React.memo(
                             ) : (
                               <Paintbrush className="w-3 h-3 text-ui-accent" />
                             )}
-                            <span>Try Brush</span>
+                            <span>{t('Try Brush')}</span>
                           </button>
                         </div>
                       );
@@ -606,9 +637,9 @@ export const CollabRoomOverlay: React.FC<CollabRoomOverlayProps> = React.memo(
                     {chatMessages.length === 0 ? (
                       <div className="h-full flex flex-col items-center justify-center text-center px-4 text-ui-muted space-y-1">
                         <MessageSquare className="w-5 h-5 opacity-40" />
-                        <p className="text-[11px]">No messages yet</p>
+                        <p className="text-[11px]">{t('No messages yet')}</p>
                         <p className="text-[10px] text-ui-muted opacity-80">
-                          Chat with desktop &amp; browser guests right here on the canvas.
+                          {t('Chat with desktop & browser guests right here on the canvas.')}
                         </p>
                       </div>
                     ) : (
@@ -629,7 +660,9 @@ export const CollabRoomOverlay: React.FC<CollabRoomOverlayProps> = React.memo(
                                 style={{ backgroundColor: msg.senderColor }}
                               />
                               <span className="font-semibold text-[10px] text-ui-primary truncate">
-                                {msg.isLocal ? `${msg.senderName} (You)` : msg.senderName}
+                                {msg.isLocal
+                                  ? t('{name} (You)', { name: msg.senderName })
+                                  : msg.senderName}
                               </span>
                             </div>
                             <span className="text-[9px] font-ui-mono tabular-nums text-ui-muted shrink-0">
@@ -641,7 +674,7 @@ export const CollabRoomOverlay: React.FC<CollabRoomOverlayProps> = React.memo(
                               <div className="flex items-center gap-1.5 min-w-0">
                                 <Paintbrush className="w-3.5 h-3.5 text-ui-accent shrink-0" />
                                 <span className="text-[11px] font-medium text-ui-primary truncate">
-                                  {msg.sharedBrush.brushName}
+                                  {td(msg.sharedBrush.brushName)}
                                 </span>
                               </div>
                               {!msg.isLocal && (
@@ -651,7 +684,7 @@ export const CollabRoomOverlay: React.FC<CollabRoomOverlayProps> = React.memo(
                                   onClick={() => onTrySharedBrush(msg.sharedBrush!)}
                                   className="rounded-ui-xs bg-ui-accent text-ui-accent-contrast hover:opacity-90 px-2 py-0.5 text-[10px] font-medium shrink-0 transition-opacity cursor-pointer"
                                 >
-                                  Try Brush
+                                  {t('Try Brush')}
                                 </button>
                               )}
                             </div>
@@ -680,15 +713,15 @@ export const CollabRoomOverlay: React.FC<CollabRoomOverlayProps> = React.memo(
                       onKeyDown={handleChatInputKeyDown}
                       disabled={!isConnected}
                       maxLength={1000}
-                      placeholder={isConnected ? 'Message room...' : 'Reconnecting...'}
+                      placeholder={isConnected ? t('Message room...') : t('Reconnecting...')}
                       className="flex-1 min-w-0 rounded-ui-sm border border-ui-default bg-ui-input px-2.5 py-1.5 text-[11px] text-ui-primary placeholder:text-ui-muted focus:border-ui-focus focus:outline-hidden disabled:opacity-50"
                     />
                     <button
                       type="button"
                       onClick={onShareMyBrush}
                       disabled={!isConnected}
-                      title="Share your current brush to chat"
-                      aria-label="Share your current brush to chat"
+                      title={t('Share your current brush to chat')}
+                      aria-label={t('Share your current brush to chat')}
                       className="w-7 h-7 rounded-ui-sm border border-ui-subtle bg-ui-control hover:bg-ui-control-hover disabled:opacity-40 flex items-center justify-center text-ui-icon-muted hover:text-ui-accent transition-colors shrink-0 cursor-pointer"
                     >
                       <Paintbrush className="w-3.5 h-3.5" />
@@ -697,8 +730,8 @@ export const CollabRoomOverlay: React.FC<CollabRoomOverlayProps> = React.memo(
                       type="submit"
                       data-testid="collab-chat-send-btn"
                       disabled={!isConnected || !chatDraft.trim()}
-                      title="Send message (Enter)"
-                      aria-label="Send message"
+                      title={t('Send message (Enter)')}
+                      aria-label={t('Send message')}
                       className="w-7 h-7 rounded-ui-sm bg-ui-accent text-ui-accent-contrast hover:opacity-90 disabled:opacity-40 flex items-center justify-center transition-opacity shrink-0 cursor-pointer"
                     >
                       <Send className="w-3.5 h-3.5" />

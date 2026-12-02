@@ -73,6 +73,7 @@ import {
   SegmentedControl,
 } from './ui';
 import { WorkspaceAndBarsTab } from './WorkspaceAndBarsTab';
+import { isImeComposing, useI18n } from '../i18n';
 
 type StudioAxisTab = 'surface' | 'chrome' | 'density' | 'controls' | 'workspace';
 
@@ -244,8 +245,9 @@ export const LookPresetCard: React.FC<LookPresetCardProps> = React.memo(
     compact = false,
     'data-testid': dataTestId,
   }) => {
+    const { td } = useI18n();
     const def = LOOK_PRESETS[presetId];
-    const displayLabel = LOOK_PRESET_SHORT_LABELS[presetId] ?? def.label;
+    const displayLabel = td(LOOK_PRESET_SHORT_LABELS[presetId] ?? def.label);
 
     const previewTokens = useMemo(() => {
       const cfg = createAppearanceFromPreset(presetId, {
@@ -261,7 +263,7 @@ export const LookPresetCard: React.FC<LookPresetCardProps> = React.memo(
         data-testid={dataTestId ?? `look-preset-${presetId}`}
         data-active={active ? 'true' : 'false'}
         aria-pressed={active}
-        title={`${displayLabel} — ${def.description}`}
+        title={`${displayLabel} — ${td(def.description)}`}
         onClick={() => onSelect(presetId)}
         className={`group flex flex-col text-left rounded-ui-sm border transition-colors cursor-pointer overflow-hidden focus:outline-none focus-visible:border-ui-focus ${
           active
@@ -376,6 +378,7 @@ export interface AppearanceStudioDrawerProps {
 }
 
 const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToast }) => {
+  const { t, tc, td } = useI18n();
   const appearance = useUiStore((s) => s.appSettings.appearance);
   const committedScale = useUiStore(
     (s) => s.appSettings.interfaceScale ?? DEFAULT_INTERFACE_SCALE
@@ -478,6 +481,7 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
   // Escape key to close (non-blocking — ignores when editing a text input or when another modal is open)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
       if (e.key !== 'Escape' || e.defaultPrevented) return;
       if (selectIsAnyModalOpen(useUiStore.getState())) return;
 
@@ -595,8 +599,8 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
     lastMixIndexRef.current = index;
     setTokenDrafts({});
     commitAppearanceReplace(mixed);
-    notify(`Look Mix: ${name}`);
-  }, [commitAppearanceReplace, notify]);
+    notify(t('Look Mix: {name}', { name: td(name) }));
+  }, [commitAppearanceReplace, notify, t, td]);
 
   const handleUndoTweak = useCallback(() => {
     const stack = undoStackRef.current;
@@ -613,8 +617,8 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
   const handleResetDefault = useCallback(() => {
     setTokenDrafts({});
     commitAppearanceReplace({ ...DEFAULT_APPEARANCE_CONFIG });
-    notify('Appearance reset to Graphite Atelier');
-  }, [commitAppearanceReplace, notify]);
+    notify(t('Appearance reset to Graphite Atelier'));
+  }, [commitAppearanceReplace, notify, t]);
 
   // Compare Original (Hold) — previews session-initial theme (or factory default if unchanged)
   const stopCompareOriginal = useCallback(() => {
@@ -773,8 +777,8 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
       ...cur,
       tokenOverrides: undefined,
     });
-    notify('Custom token overrides cleared');
-  }, [commitAppearanceReplace, notify]);
+    notify(t('Custom token overrides cleared'));
+  }, [commitAppearanceReplace, notify, t]);
 
   const handleExportThemeFile = useCallback(async () => {
     const cur = latestAppearanceRef.current;
@@ -793,17 +797,17 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
         data: json,
         suggestedName: fileName,
         mimeType: 'application/json;charset=utf-8',
-        description: 'Ink Studio Theme',
+        description: t('Ink Studio Theme'),
         extensions: ['.inktheme', '.json'],
         category: 'theme',
-        title: 'Save Theme As',
+        title: t('Save Theme As'),
       });
       if (res.canceled) return;
-      notify(`Exported ${res.fileName}`);
+      notify(t('Exported {fileName}', { fileName: res.fileName }));
     } catch {
-      notify('Unable to export .inktheme file');
+      notify(t('Unable to export .inktheme file'));
     }
-  }, [notify, userName]);
+  }, [notify, t, userName]);
 
   const handleImportThemeFile = useCallback(
     async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -814,19 +818,26 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
         const rawText = await file.text();
         const result = parseThemePreset(rawText);
         if (!result.ok) {
-          notify(`Import failed: ${result.error}`);
+          notify(t('Import failed: {error}', { error: result.error }));
           return;
         }
         setTokenDrafts({});
         commitAppearanceReplace(result.preset.appearance);
-        const warnNote =
-          result.warnings.length > 0 ? ` (${result.warnings.length} dial clamped)` : '';
-        notify(`Imported theme "${result.preset.name}"${warnNote}`);
+        if (result.warnings.length > 0) {
+          notify(
+            t('Imported theme "{name}" ({count} dial clamped)', {
+              name: td(result.preset.name),
+              count: result.warnings.length,
+            })
+          );
+        } else {
+          notify(t('Imported theme "{name}"', { name: td(result.preset.name) }));
+        }
       } catch {
-        notify('Failed to read .inktheme file');
+        notify(t('Failed to read .inktheme file'));
       }
     },
-    [commitAppearanceReplace, notify]
+    [commitAppearanceReplace, notify, t, td]
   );
 
   const handleCopyThemeCode = useCallback(async () => {
@@ -869,20 +880,20 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
       setJustCopied(true);
       if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
       copiedTimerRef.current = setTimeout(() => setJustCopied(false), 1800);
-      notify('Theme code copied to clipboard');
+      notify(t('Theme code copied to clipboard'));
     } else {
       setPastePanelOpen(true);
       setPasteCodeDraft(code);
       setPasteError(null);
-      notify('Theme code ready to copy below');
+      notify(t('Theme code ready to copy below'));
     }
-  }, [notify, userName]);
+  }, [notify, t, userName]);
 
   const handleApplyPastedCode = useCallback(() => {
     const result = decodeThemeShareCode(pasteCodeDraft);
     if (!result.ok) {
       setPasteError(result.error);
-      notify(`Invalid theme code: ${result.error}`);
+      notify(t('Invalid theme code: {error}', { error: result.error }));
       return;
     }
     setPasteError(null);
@@ -890,10 +901,99 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
     setPastePanelOpen(false);
     setTokenDrafts({});
     commitAppearanceReplace(result.preset.appearance);
-    const warnNote =
-      result.warnings.length > 0 ? ` (${result.warnings.length} dial clamped)` : '';
-    notify(`Applied theme "${result.preset.name}"${warnNote}`);
-  }, [commitAppearanceReplace, notify, pasteCodeDraft]);
+    if (result.warnings.length > 0) {
+      notify(
+        t('Applied theme "{name}" ({count} dial clamped)', {
+          name: td(result.preset.name),
+          count: result.warnings.length,
+        })
+      );
+    } else {
+      notify(t('Applied theme "{name}"', { name: td(result.preset.name) }));
+    }
+  }, [commitAppearanceReplace, notify, pasteCodeDraft, t, td]);
+
+  // Localized option lists (recomputed live on language switch)
+  const localizedAxisTabs = useMemo(
+    () =>
+      AXIS_TABS.map((tab) => ({
+        ...tab,
+        label: tc('appearanceTab', tab.label),
+        ...(tab.title ? { title: t(tab.title) } : {}),
+      })),
+    [t, tc]
+  );
+
+  const localizedCanvasMatteOptions = useMemo(
+    () =>
+      CANVAS_MATTE_OPTIONS.map((opt) => ({
+        ...opt,
+        label:
+          opt.value === 'neutral-dark' || opt.value === 'neutral-light'
+            ? tc('theme', opt.label)
+            : t(opt.label),
+        title: t(opt.title),
+      })),
+    [t, tc]
+  );
+
+  const localizedCornerRadiusOptions = useMemo(
+    () =>
+      CORNER_RADIUS_OPTIONS.map((opt) => ({
+        ...opt,
+        label: tc('cornerRadius', opt.label),
+      })),
+    [tc]
+  );
+
+  const localizedChromeStyleOptions = useMemo(
+    () => CHROME_STYLE_OPTIONS.map((opt) => ({ ...opt, label: tc('chromeStyle', opt.label) })),
+    [tc]
+  );
+
+  const localizedDensityOptions = useMemo(
+    () => DENSITY_OPTIONS.map((opt) => ({ ...opt, label: t(opt.label) })),
+    [t]
+  );
+
+  const localizedFontProfileOptions = useMemo(
+    () => FONT_PROFILE_OPTIONS.map((opt) => ({ ...opt, label: t(opt.label) })),
+    [t]
+  );
+
+  const localizedIconWeightOptions = useMemo(
+    () => ICON_WEIGHT_OPTIONS.map((opt) => ({ ...opt, label: t(opt.label) })),
+    [t]
+  );
+
+  const localizedSliderStyleOptions = useMemo(
+    () => SLIDER_STYLE_OPTIONS.map((opt) => ({ ...opt, label: t(opt.label) })),
+    [t]
+  );
+
+  const localizedBrushListOptions = useMemo(
+    () =>
+      BRUSH_LIST_OPTIONS.map((opt) => ({
+        ...opt,
+        label: opt.value === 'stroke' ? tc('brushStudio', opt.label) : t(opt.label),
+      })),
+    [t, tc]
+  );
+
+  const localizedLayerThumbOptions = useMemo(
+    () => LAYER_THUMB_OPTIONS.map((opt) => ({ ...opt, label: t(opt.label) })),
+    [t]
+  );
+
+  const localizedScrollbarSizeOptions = useMemo(
+    () =>
+      SCROLLBAR_SIZE_OPTIONS.map((opt) => ({
+        ...opt,
+        label: t(opt.label),
+        title: t(opt.title),
+      })),
+    [t]
+  );
 
   // =========================================================================
   // Contrast Indicators (Live WCAG 2.1)
@@ -902,6 +1002,7 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
   const primaryRatio = resolvedTheme.contrast.primaryOnPanel;
   const mutedRatio = resolvedTheme.contrast.mutedOnPanel;
   const primaryGrade = getContrastGrade(primaryRatio);
+  const primaryGradeLabel = td(primaryGrade.label, 'contrast');
   const hasContrastWarning = primaryRatio < 4.5 || mutedRatio < 3.0;
 
   const drawerStyle: React.CSSProperties = isDocked
@@ -928,7 +1029,7 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
     <aside
       ref={drawerRef}
       role="region"
-      aria-label="Appearance Studio"
+      aria-label={t('Appearance Studio')}
       data-testid="appearance-studio-drawer"
       data-docked={isDocked ? 'true' : 'false'}
       data-comparing={isComparing ? 'true' : 'false'}
@@ -957,8 +1058,8 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
         }}
         title={
           isDocked
-            ? 'Drag to float Appearance Studio over canvas'
-            : 'Drag to move · Double-click to re-dock right'
+            ? t('Drag to float Appearance Studio over canvas')
+            : t('Drag to move · Double-click to re-dock right')
         }
         className="h-8 px-2 flex items-center justify-between gap-1.5 shrink-0 bg-ui-header border-b border-ui-subtle cursor-grab active:cursor-grabbing"
       >
@@ -966,7 +1067,7 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
           <GripVertical className="w-3 h-3 text-ui-icon-muted shrink-0" />
           <Palette className="w-3.5 h-3.5 text-ui-accent shrink-0" />
           <span className="text-[11px] font-medium text-ui-primary truncate">
-            Appearance Studio
+            {t('Appearance Studio')}
           </span>
         </div>
 
@@ -976,7 +1077,7 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
             type="button"
             data-testid="appearance-compare-btn"
             aria-pressed={isComparing}
-            title="Hold to temporarily compare with original look"
+            title={t('Hold to temporarily compare with original look')}
             onPointerDown={(e) => {
               if (e.button !== 0) return;
               e.preventDefault();
@@ -1011,7 +1112,7 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
             }`}
           >
             <Eye className="w-3 h-3 shrink-0" />
-            <span>{isComparing ? 'Original' : 'Compare'}</span>
+            <span>{isComparing ? t('Original') : t('Compare')}</span>
           </button>
 
           {!isDocked && (
@@ -1019,7 +1120,7 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
               data-testid="appearance-dock-btn"
               size="xs"
               icon={<PanelRight className="w-3 h-3" />}
-              title="Dock to Right Edge"
+              title={t('Dock to Right Edge')}
               onClick={() => setIsDocked(true)}
             />
           )}
@@ -1028,7 +1129,7 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
             data-testid="appearance-close-btn"
             size="xs"
             icon={<X className="w-3 h-3" />}
-            title="Close Appearance Studio (Esc)"
+            title={t('Close Appearance Studio (Esc)')}
             onClick={() => uiStoreActions.setAppearanceStudioOpen(false)}
           />
         </div>
@@ -1062,8 +1163,8 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
             size="xs"
             variant="subtle"
             icon={<Shuffle className="w-3 h-3 text-ui-accent" />}
-            label="Mix"
-            title="Cycle curated harmonious look combinations"
+            label={t('Mix')}
+            title={t('Cycle curated harmonious look combinations')}
             onClick={handleMixSurprise}
             className="flex-1"
           />
@@ -1072,11 +1173,11 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
             size="xs"
             variant="subtle"
             icon={<Undo2 className="w-3 h-3" />}
-            label="Undo"
+            label={t('Undo')}
             title={
               undoStack.length > 0
-                ? `Undo last tweak (${undoStack.length} available)`
-                : 'No tweaks to undo yet'
+                ? t('Undo last tweak ({count} available)', { count: undoStack.length })
+                : t('No tweaks to undo yet')
             }
             disabled={undoStack.length === 0}
             onClick={handleUndoTweak}
@@ -1087,8 +1188,8 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
             size="xs"
             variant="subtle"
             icon={<RotateCcw className="w-3 h-3" />}
-            label="Reset"
-            title="Reset appearance to Graphite Atelier defaults"
+            label={t('Reset')}
+            title={t('Reset appearance to Graphite Atelier defaults')}
             onClick={handleResetDefault}
             className="flex-1"
           />
@@ -1101,9 +1202,9 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
       <div className="px-2 bg-ui-header shrink-0">
         <HairlineTabs<StudioAxisTab>
           data-testid="appearance-axis-tabs"
-          aria-label="Appearance categories"
+          aria-label={t('Appearance categories')}
           value={activeTab}
-          tabs={AXIS_TABS}
+          tabs={localizedAxisTabs}
           onChange={setActiveTab}
           size="xs"
           fullWidth
@@ -1122,7 +1223,7 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
               <div className="space-y-1.5">
                 <ScrubSlider
                   data-testid="appearance-brightness-slider"
-                  label="Surface Brightness"
+                  label={t('Surface Brightness')}
                   min={APPEARANCE_LIMITS.surfaceBrightness.min}
                   max={APPEARANCE_LIMITS.surfaceBrightness.max}
                   step={1}
@@ -1147,7 +1248,7 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
 
                 <ScrubSlider
                   data-testid="appearance-contrast-slider"
-                  label="Contrast & Seams"
+                  label={t('Contrast & Seams')}
                   min={APPEARANCE_LIMITS.surfaceContrast.min}
                   max={APPEARANCE_LIMITS.surfaceContrast.max}
                   step={0.02}
@@ -1179,7 +1280,7 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
                 <div className="space-y-1">
                   <ScrubSlider
                     data-testid="appearance-warmth-slider"
-                    label="Surface Warmth"
+                    label={t('Surface Warmth')}
                     min={APPEARANCE_LIMITS.surfaceWarmth.min}
                     max={APPEARANCE_LIMITS.surfaceWarmth.max}
                     step={1}
@@ -1187,8 +1288,8 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
                     value={appearance.surfaceWarmth}
                     formatValue={(v) => {
                       const r = Math.round(v);
-                      if (r === 0) return 'Neutral 0';
-                      return r > 0 ? `+${r} Warm` : `${r} Cool`;
+                      if (r === 0) return t('Neutral 0');
+                      return r > 0 ? t('+{n} Warm', { n: r }) : t('{n} Cool', { n: r });
                     }}
                     onChange={(v) =>
                       handleLiveDialChange({
@@ -1206,7 +1307,7 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
                     }
                   />
                   <div className="flex items-center justify-between text-[9.5px] text-ui-muted px-0.5">
-                    <span>Cool Slate</span>
+                    <span>{t('Cool Slate')}</span>
                     <button
                       type="button"
                       data-testid="appearance-warmth-neutral-btn"
@@ -1222,11 +1323,11 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
                           ? 'bg-ui-control-active text-ui-primary border-ui-default'
                           : 'bg-ui-input text-ui-muted hover:text-ui-primary border-ui-subtle'
                       }`}
-                      title="Snap surface tint to strictly achromatic neutral 0"
+                      title={t('Snap surface tint to strictly achromatic neutral 0')}
                     >
-                      Neutral 0
+                      {t('Neutral 0')}
                     </button>
-                    <span>Warm Sumi</span>
+                    <span>{t('Warm Sumi')}</span>
                   </div>
                 </div>
               </div>
@@ -1234,11 +1335,13 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
               {/* Accent Pigment Swatch Row */}
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between">
-                  <span className="text-[10.5px] font-medium text-ui-secondary">Accent Pigment</span>
+                  <span className="text-[10.5px] font-medium text-ui-secondary">
+                    {t('Accent Pigment')}
+                  </span>
                   <span className="text-[10px] font-ui-mono text-ui-muted">
                     {appearance.accent === 'custom'
                       ? appearance.customAccentHex
-                      : ACCENT_PIGMENTS[appearance.accent].label}
+                      : td(ACCENT_PIGMENTS[appearance.accent].label)}
                   </span>
                 </div>
 
@@ -1253,9 +1356,9 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
                         key={pigmentId}
                         type="button"
                         data-testid={`appearance-accent-${pigmentId}`}
-                        aria-label={def.label}
+                        aria-label={td(def.label)}
                         aria-pressed={isSelected}
-                        title={`${def.label} — ${def.description}`}
+                        title={`${td(def.label)} — ${td(def.description)}`}
                         onClick={() => commitAppearancePatch({ accent: pigmentId })}
                         className={`flex-1 h-7 rounded-ui-sm border flex items-center justify-center transition-colors cursor-pointer focus:outline-none focus-visible:border-ui-focus ${
                           isSelected
@@ -1282,9 +1385,9 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
                   <button
                     type="button"
                     data-testid="appearance-accent-custom"
-                    aria-label="Custom Accent Pigment"
+                    aria-label={t('Custom Accent Pigment')}
                     aria-pressed={appearance.accent === 'custom'}
-                    title="Custom Accent Hex"
+                    title={t('Custom Accent Hex')}
                     onClick={() => commitAppearancePatch({ accent: 'custom' })}
                     className={`h-7 px-2 rounded-ui-sm border flex items-center gap-1 text-[10px] transition-colors cursor-pointer focus:outline-none focus-visible:border-ui-focus ${
                       appearance.accent === 'custom'
@@ -1298,7 +1401,7 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
                         backgroundColor: normalizeHex6(appearance.customAccentHex, '#e5e5e5'),
                       }}
                     />
-                    <span>Custom</span>
+                    <span>{t('Custom')}</span>
                   </button>
                 </div>
 
@@ -1306,7 +1409,7 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
                   <div className="flex items-center gap-1.5 p-1.5 rounded-ui-sm bg-ui-header border border-ui-subtle">
                     <input
                       type="color"
-                      aria-label="Pick Custom Accent Color"
+                      aria-label={t('Pick Custom Accent Color')}
                       data-testid="appearance-accent-custom-picker"
                       value={normalizeHex6(appearance.customAccentHex, '#e5e5e5')}
                       onChange={(e) => {
@@ -1318,7 +1421,7 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
                     />
                     <input
                       type="text"
-                      aria-label="Custom Accent Hex"
+                      aria-label={t('Custom Accent Hex')}
                       data-testid="appearance-accent-custom-hex"
                       value={customAccentDraft}
                       maxLength={7}
@@ -1343,7 +1446,7 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between">
                   <span className="text-[10.5px] font-medium text-ui-secondary">
-                    Canvas Surround (Matte)
+                    {t('Canvas Surround (Matte)')}
                   </span>
                   <span className="text-[10px] font-ui-mono tabular-nums text-ui-muted">
                     {resolvedTheme.tokens['--ui-canvas-matte']}
@@ -1351,9 +1454,9 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
                 </div>
                 <SegmentedControl<CanvasMatteMode>
                   data-testid="appearance-matte-mode"
-                  aria-label="Canvas Surround Matte"
+                  aria-label={t('Canvas Surround Matte')}
                   value={appearance.canvasMatteMode}
-                  options={CANVAS_MATTE_OPTIONS}
+                  options={localizedCanvasMatteOptions}
                   onChange={(mode) => commitAppearancePatch({ canvasMatteMode: mode })}
                   size="xs"
                   fullWidth
@@ -1363,7 +1466,7 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
                   <div className="flex items-center gap-1.5 p-1.5 rounded-ui-sm bg-ui-header border border-ui-subtle">
                     <input
                       type="color"
-                      aria-label="Pick Custom Canvas Matte Color"
+                      aria-label={t('Pick Custom Canvas Matte Color')}
                       data-testid="appearance-matte-custom-picker"
                       value={normalizeHex6(appearance.canvasMatteCustomHex, '#161616')}
                       onChange={(e) => {
@@ -1378,7 +1481,7 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
                     />
                     <input
                       type="text"
-                      aria-label="Custom Canvas Matte Hex"
+                      aria-label={t('Custom Canvas Matte Hex')}
                       data-testid="appearance-matte-custom-hex"
                       value={customMatteDraft}
                       maxLength={7}
@@ -1411,13 +1514,13 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
             <>
               <div className="space-y-1">
                 <span className="text-[10.5px] font-medium text-ui-secondary block">
-                  Corner Radius
+                  {t('Corner Radius')}
                 </span>
                 <SegmentedControl<CornerRadiusPreset>
                   data-testid="appearance-corner-radius"
-                  aria-label="Corner Radius"
+                  aria-label={t('Corner Radius')}
                   value={appearance.cornerRadius}
-                  options={CORNER_RADIUS_OPTIONS}
+                  options={localizedCornerRadiusOptions}
                   onChange={(cornerRadius) => commitAppearancePatch({ cornerRadius })}
                   size="sm"
                   fullWidth
@@ -1426,13 +1529,13 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
 
               <div className="space-y-1">
                 <span className="text-[10.5px] font-medium text-ui-secondary block">
-                  Panel Style
+                  {t('Panel Style')}
                 </span>
                 <SegmentedControl<ChromeStyle>
                   data-testid="appearance-chrome-style"
-                  aria-label="Panel Style"
+                  aria-label={t('Panel Style')}
                   value={appearance.chromeStyle}
-                  options={CHROME_STYLE_OPTIONS}
+                  options={localizedChromeStyleOptions}
                   onChange={(chromeStyle) => commitAppearancePatch({ chromeStyle })}
                   size="sm"
                   fullWidth
@@ -1442,7 +1545,7 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
               <div className="space-y-1.5 pt-0.5">
                 <ScrubSlider
                   data-testid="appearance-border-crispness-slider"
-                  label="Border Crispness"
+                  label={t('Border Crispness')}
                   min={APPEARANCE_LIMITS.borderCrispness.min}
                   max={APPEARANCE_LIMITS.borderCrispness.max}
                   step={1}
@@ -1455,7 +1558,7 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
 
                 <ScrubSlider
                   data-testid="appearance-floating-opacity-slider"
-                  label="Floating Panel Opacity"
+                  label={t('Floating Panel Opacity')}
                   variant="opacity"
                   min={65}
                   max={100}
@@ -1485,13 +1588,13 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
             <>
               <div className="space-y-1">
                 <span className="text-[10.5px] font-medium text-ui-secondary block">
-                  Interface Density
+                  {t('Interface Density')}
                 </span>
                 <SegmentedControl<DensityPreset>
                   data-testid="appearance-density"
-                  aria-label="Interface Density"
+                  aria-label={t('Interface Density')}
                   value={appearance.density}
-                  options={DENSITY_OPTIONS}
+                  options={localizedDensityOptions}
                   onChange={(density) => commitAppearancePatch({ density })}
                   size="sm"
                   fullWidth
@@ -1502,17 +1605,17 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between">
                   <span className="text-[10.5px] font-medium text-ui-secondary">
-                    Interface Scale
+                    {t('Interface Scale')}
                   </span>
                   {draftScale !== committedScale && (
                     <span className="text-[9.5px] font-ui-mono text-ui-accent">
-                      Release to apply
+                      {t('Release to apply')}
                     </span>
                   )}
                 </div>
                 <ScrubSlider
                   data-testid="appearance-interface-scale-slider"
-                  label="UI Scale"
+                  label={t('UI Scale')}
                   min={MIN_INTERFACE_SCALE}
                   max={MAX_INTERFACE_SCALE}
                   step={INTERFACE_SCALE_STEP}
@@ -1553,13 +1656,13 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
 
               <div className="space-y-1">
                 <span className="text-[10.5px] font-medium text-ui-secondary block">
-                  Typography
+                  {t('Typography')}
                 </span>
                 <SegmentedControl<FontProfile>
                   data-testid="appearance-font-profile"
-                  aria-label="Typography"
+                  aria-label={t('Typography')}
                   value={appearance.fontProfile}
-                  options={FONT_PROFILE_OPTIONS}
+                  options={localizedFontProfileOptions}
                   onChange={(fontProfile) => commitAppearancePatch({ fontProfile })}
                   size="sm"
                   fullWidth
@@ -1568,13 +1671,13 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
 
               <div className="space-y-1">
                 <span className="text-[10.5px] font-medium text-ui-secondary block">
-                  Icon Weight
+                  {t('Icon Weight')}
                 </span>
                 <SegmentedControl<'1.25' | '1.5' | '1.85'>
                   data-testid="appearance-icon-weight"
-                  aria-label="Icon Weight"
+                  aria-label={t('Icon Weight')}
                   value={String(appearance.iconStrokeWidth) as '1.25' | '1.5' | '1.85'}
-                  options={ICON_WEIGHT_OPTIONS}
+                  options={localizedIconWeightOptions}
                   onChange={(val) =>
                     commitAppearancePatch({
                       iconStrokeWidth: Number(val) as IconStrokeWidth,
@@ -1588,7 +1691,7 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
               <div className="space-y-1">
                 <div className="flex items-center justify-between">
                   <span className="text-[10.5px] font-medium text-ui-secondary block">
-                    Scrollbar Size
+                    {t('Scrollbar Size')}
                   </span>
                   <span className="text-[9.5px] font-ui-mono tabular-nums text-ui-muted">
                     {resolvedTheme.tokens['--ui-scrollbar-size']}
@@ -1596,9 +1699,9 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
                 </div>
                 <SegmentedControl<ScrollbarSize>
                   data-testid="appearance-scrollbar-size"
-                  aria-label="Scrollbar Size"
+                  aria-label={t('Scrollbar Size')}
                   value={appearance.scrollbarSize}
-                  options={SCROLLBAR_SIZE_OPTIONS}
+                  options={localizedScrollbarSizeOptions}
                   onChange={(scrollbarSize) => commitAppearancePatch({ scrollbarSize })}
                   size="xs"
                   fullWidth
@@ -1614,13 +1717,13 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
             <>
               <div className="space-y-1">
                 <span className="text-[10.5px] font-medium text-ui-secondary block">
-                  Slider Style
+                  {t('Slider Style')}
                 </span>
                 <SegmentedControl<SliderStyle>
                   data-testid="appearance-slider-style"
-                  aria-label="Slider Style"
+                  aria-label={t('Slider Style')}
                   value={appearance.sliderStyle}
-                  options={SLIDER_STYLE_OPTIONS}
+                  options={localizedSliderStyleOptions}
                   onChange={(sliderStyle) => commitAppearancePatch({ sliderStyle })}
                   size="sm"
                   fullWidth
@@ -1629,13 +1732,13 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
 
               <div className="space-y-1">
                 <span className="text-[10.5px] font-medium text-ui-secondary block">
-                  Brush List View
+                  {t('Brush List View')}
                 </span>
                 <SegmentedControl<BrushListStyle>
                   data-testid="appearance-brush-list-style"
-                  aria-label="Brush List View"
+                  aria-label={t('Brush List View')}
                   value={appearance.brushListStyle}
-                  options={BRUSH_LIST_OPTIONS}
+                  options={localizedBrushListOptions}
                   onChange={(brushListStyle) => commitAppearancePatch({ brushListStyle })}
                   size="sm"
                   fullWidth
@@ -1644,13 +1747,13 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
 
               <div className="space-y-1">
                 <span className="text-[10.5px] font-medium text-ui-secondary block">
-                  Layer Thumbnails
+                  {t('Layer Thumbnails')}
                 </span>
                 <SegmentedControl<LayerThumbSize>
                   data-testid="appearance-layer-thumb-size"
-                  aria-label="Layer Thumbnails"
+                  aria-label={t('Layer Thumbnails')}
                   value={appearance.layerThumbSize}
-                  options={LAYER_THUMB_OPTIONS}
+                  options={localizedLayerThumbOptions}
                   onChange={(layerThumbSize) => commitAppearancePatch({ layerThumbSize })}
                   size="sm"
                   fullWidth
@@ -1670,15 +1773,15 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
         {/* ================================================================= */}
         <SectionDisclosure
           data-testid="appearance-advanced-accordion"
-          title="Advanced & Share"
+          title={t('Advanced & Share')}
           open={advancedOpen}
           onToggle={() => setAdvancedOpen((prev) => !prev)}
           summary={
             hasContrastWarning
-              ? `${primaryRatio.toFixed(1)}:1 Low`
+              ? t('{ratio}:1 Low', { ratio: primaryRatio.toFixed(1) })
               : activeOverrideCount > 0
-                ? `${primaryRatio.toFixed(1)}:1 ${primaryGrade.label} · ${activeOverrideCount}`
-                : `${primaryRatio.toFixed(1)}:1 ${primaryGrade.label}`
+                ? `${primaryRatio.toFixed(1)}:1 ${primaryGradeLabel} · ${activeOverrideCount}`
+                : `${primaryRatio.toFixed(1)}:1 ${primaryGradeLabel}`
           }
           summaryTone={hasContrastWarning ? 'default' : 'muted'}
           className="mt-auto"
@@ -1696,7 +1799,7 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
             <div className="flex items-center gap-1.5 min-w-0">
               {hasContrastWarning && <AlertTriangle className="w-3 h-3 shrink-0" />}
               <span className="truncate">
-                {hasContrastWarning ? 'Low contrast warning' : 'WCAG Text Contrast'}
+                {hasContrastWarning ? t('Low contrast warning') : t('WCAG Text Contrast')}
               </span>
             </div>
             <div className="flex items-center gap-1.5 font-ui-mono tabular-nums shrink-0">
@@ -1705,9 +1808,11 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
                   primaryRatio >= 4.5 ? 'text-ui-success font-medium' : 'text-ui-danger font-medium'
                 }
               >
-                {primaryRatio.toFixed(1)}:1 {primaryGrade.label}
+                {primaryRatio.toFixed(1)}:1 {primaryGradeLabel}
               </span>
-              <span className="text-ui-muted">· Muted {mutedRatio.toFixed(1)}:1</span>
+              <span className="text-ui-muted">
+                {t('· Muted {ratio}:1', { ratio: mutedRatio.toFixed(1) })}
+              </span>
             </div>
           </div>
 
@@ -1721,7 +1826,7 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
                 className="flex items-center gap-1 text-[10px] font-medium text-ui-secondary hover:text-ui-primary cursor-pointer"
               >
                 <SlidersHorizontal className="w-3 h-3 text-ui-icon-muted" />
-                <span>Custom Token Overrides</span>
+                <span>{t('Custom Token Overrides')}</span>
                 {activeOverrideCount > 0 && (
                   <span className="font-ui-mono text-[9.5px] text-ui-accent">
                     ({activeOverrideCount})
@@ -1735,7 +1840,7 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
                   onClick={handleClearAllOverrides}
                   className="text-[9.5px] text-ui-muted hover:text-ui-primary cursor-pointer"
                 >
-                  Clear all
+                  {t('Clear all')}
                 </button>
               )}
             </div>
@@ -1747,6 +1852,7 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
                   const resolvedVal = resolvedTheme.tokens[key];
                   const displayVal = tokenDrafts[key] ?? appearance.tokenOverrides?.[key] ?? resolvedVal;
                   const swatchHex = colorTokenToHex6(resolvedVal, '#808080');
+                  const trLabel = t(label);
 
                   return (
                     <div
@@ -1760,12 +1866,12 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
                         }`}
                         title={key}
                       >
-                        {label}
+                        {trLabel}
                       </span>
 
                       <input
                         type="color"
-                        aria-label={`${label} color picker`}
+                        aria-label={t('{label} color picker', { label: trLabel })}
                         data-testid={`token-picker-${key}`}
                         value={swatchHex}
                         onChange={(e) => {
@@ -1778,7 +1884,7 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
 
                       <input
                         type="text"
-                        aria-label={`${label} color value`}
+                        aria-label={t('{label} color value', { label: trLabel })}
                         data-testid={`token-input-${key}`}
                         value={displayVal}
                         onChange={(e) => {
@@ -1802,7 +1908,7 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
                         data-testid={`token-reset-${key}`}
                         size="xs"
                         icon={<RotateCcw className="w-2.5 h-2.5" />}
-                        title={`Reset ${label}`}
+                        title={t('Reset {label}', { label: trLabel })}
                         disabled={!isOverridden}
                         onClick={() => handleResetSingleToken(key)}
                       />
@@ -1816,7 +1922,7 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
           {/* Theme Sharing (.inktheme Export/Import & Copy/Paste Code) */}
           <div className="space-y-1.5">
             <span className="text-[10px] font-medium text-ui-secondary block">
-              Theme Sharing (.inktheme)
+              {t('Theme Sharing (.inktheme)')}
             </span>
             <div className="grid grid-cols-2 gap-1">
               <IconButton
@@ -1824,7 +1930,7 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
                 size="xs"
                 variant="subtle"
                 icon={<Download className="w-3 h-3" />}
-                label="Export .inktheme"
+                label={t('Export .inktheme')}
                 onClick={handleExportThemeFile}
                 className="w-full"
               />
@@ -1833,7 +1939,7 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
                 size="xs"
                 variant="subtle"
                 icon={<Upload className="w-3 h-3" />}
-                label="Import .inktheme"
+                label={t('Import .inktheme')}
                 onClick={() => importInputRef.current?.click()}
                 className="w-full"
               />
@@ -1848,7 +1954,7 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
                     <Copy className="w-3 h-3" />
                   )
                 }
-                label={justCopied ? 'Copied!' : 'Copy Code'}
+                label={justCopied ? t('Copied!') : t('Copy Code')}
                 onClick={() => void handleCopyThemeCode()}
                 className="w-full"
               />
@@ -1858,7 +1964,7 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
                 variant="subtle"
                 active={pastePanelOpen}
                 icon={<Upload className="w-3 h-3" />}
-                label="Paste Code"
+                label={t('Paste Code')}
                 onClick={() => {
                   setPastePanelOpen((prev) => !prev);
                   setPasteError(null);
@@ -1873,19 +1979,20 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
                   <input
                     type="text"
                     data-testid="appearance-paste-code-input"
-                    aria-label="Paste Theme Code"
+                    aria-label={t('Paste Theme Code')}
                     value={pasteCodeDraft}
                     onChange={(e) => {
                       setPasteCodeDraft(e.target.value);
                       if (pasteError) setPasteError(null);
                     }}
                     onKeyDown={(e) => {
+                      if (isImeComposing(e)) return;
                       if (e.key === 'Enter') {
                         e.preventDefault();
                         handleApplyPastedCode();
                       }
                     }}
-                    placeholder="Paste INKTHEME1:... or JSON"
+                    placeholder={t('Paste INKTHEME1:... or JSON')}
                     className="flex-1 min-w-0 h-6 px-1.5 rounded-ui-xs bg-ui-input border border-ui-default font-ui-mono text-[10px] text-ui-primary"
                   />
                   <button
@@ -1894,7 +2001,7 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
                     onClick={handleApplyPastedCode}
                     className="h-6 px-2 rounded-ui-xs bg-ui-control-active hover:bg-ui-control-hover border border-ui-accent-border text-[10px] font-medium text-ui-primary cursor-pointer shrink-0"
                   >
-                    Apply
+                    {t('Apply')}
                   </button>
                 </div>
                 {pasteError && (

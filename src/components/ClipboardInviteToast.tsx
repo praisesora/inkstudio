@@ -5,6 +5,7 @@ import {
   ParsedInviteLink,
   ParsedP2pInvite,
 } from '../services/multiplayerService';
+import { useI18n } from '../i18n';
 
 function isP2pInvite(
   invite: ParsedCollabTarget | ParsedInviteLink
@@ -31,6 +32,7 @@ export const ClipboardInviteToast: React.FC<ClipboardInviteToastProps> = ({
   onJoinTarget,
   onDismiss,
 }) => {
+  const { t } = useI18n();
   if (!invite) return null;
 
   const subtitle = isP2pInvite(invite)
@@ -61,11 +63,11 @@ export const ClipboardInviteToast: React.FC<ClipboardInviteToastProps> = ({
         <div className="max-w-xs sm:max-w-sm min-w-0">
           <div className="flex items-center gap-1.5">
             <span className="text-[11px] font-semibold text-ui-primary">
-              Invitation Detected
+              {t('Invitation Detected')}
             </span>
           </div>
           <div className="text-[11px] text-ui-secondary truncate">
-            Room: <span className="font-medium text-ui-primary">"{invite.roomName}"</span>
+            {t('Room: "{name}"', { name: invite.roomName })}
           </div>
           <div className="text-[10px] text-ui-muted font-ui-mono tabular-nums truncate">{subtitle}</div>
         </div>
@@ -76,15 +78,15 @@ export const ClipboardInviteToast: React.FC<ClipboardInviteToastProps> = ({
             onClick={handleConnect}
             className="flex items-center justify-center gap-1 min-h-[44px] min-w-[44px] rounded-ui-sm bg-ui-accent text-ui-accent-contrast hover:bg-ui-accent-hover px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer"
           >
-            <span>Connect</span>
+            <span>{t('Connect')}</span>
             <ArrowRight className="w-3.5 h-3.5" />
           </button>
 
           <button
             type="button"
             onClick={onDismiss}
-            aria-label="Dismiss invitation"
-            title="Dismiss"
+            aria-label={t('Dismiss invitation')}
+            title={t('Dismiss')}
             className="w-11 h-11 rounded-ui-sm flex items-center justify-center text-ui-muted hover:bg-ui-control-hover hover:text-ui-primary transition-colors cursor-pointer"
           >
             <X className="w-4 h-4" />

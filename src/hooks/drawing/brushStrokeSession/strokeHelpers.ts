@@ -203,10 +203,17 @@ export function abortActiveStrokeSession(
   if (hadQuickShape) {
     params.onQuickShapePreviewChangeRef?.current?.(null);
   }
-  if (!params.isDrawingRef.current) return;
   if (state.drawRafId !== null) {
     cancelAnimationFrame(state.drawRafId);
     state.drawRafId = null;
+  }
+  if (state.clearDraftRaf !== null) {
+    cancelAnimationFrame(state.clearDraftRaf);
+    state.clearDraftRaf = null;
+  }
+  if (!params.isDrawingRef.current) {
+    state.activePointerId = null;
+    return;
   }
   const draftCanvas = params.effectiveDraftCanvasRef?.current as
     | DraftCanvasElement

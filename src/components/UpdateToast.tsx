@@ -3,8 +3,10 @@ import { ArrowDownToLine, ArrowRight, X } from 'lucide-react';
 import { isTauriEnvironment } from '../hooks/useMultiplayer';
 import { updaterService } from '../services/updaterService';
 import { useUpdaterStore } from '../stores/useUpdaterStore';
+import { useI18n } from '../i18n';
 
 export const UpdateToast: React.FC = () => {
+  const { t } = useI18n();
   const status = useUpdaterStore((s) => s.status);
   const availableVersion = useUpdaterStore((s) => s.availableVersion);
   const isBannerDismissed = useUpdaterStore((s) => s.isBannerDismissed);
@@ -29,14 +31,14 @@ export const UpdateToast: React.FC = () => {
         <div className="min-w-0">
           <div className="flex items-center gap-1.5">
             <span className="text-[11px] font-semibold text-ui-primary">
-              Update Available
+              {t('Update Available')}
             </span>
             <span className="px-1.5 py-0.5 rounded-ui-xs bg-ui-header border border-ui-subtle font-ui-mono tabular-nums text-[10px] text-ui-accent">
               v{availableVersion}
             </span>
           </div>
           <div className="text-[10px] text-ui-muted mt-0.5">
-            A new version of Ink Studio is ready to install
+            {t('A new version of Ink Studio is ready to install')}
           </div>
         </div>
 
@@ -46,7 +48,7 @@ export const UpdateToast: React.FC = () => {
             onClick={() => updaterService.openUpdateModal()}
             className="flex items-center gap-1 rounded-ui-sm bg-ui-accent text-ui-accent-contrast hover:bg-ui-accent-hover px-2.5 py-1.5 text-[11px] font-medium transition-colors cursor-pointer"
           >
-            <span>View &amp; Install</span>
+            <span>{t('View & Install')}</span>
             <ArrowRight className="w-3 h-3" />
           </button>
 
@@ -54,8 +56,8 @@ export const UpdateToast: React.FC = () => {
             type="button"
             onClick={() => updaterService.dismissBanner()}
             className="w-6 h-6 rounded-ui-sm flex items-center justify-center text-ui-muted hover:bg-ui-control-hover hover:text-ui-primary transition-colors cursor-pointer"
-            title="Dismiss notification"
-            aria-label="Dismiss update notification"
+            title={t('Dismiss notification')}
+            aria-label={t('Dismiss update notification')}
           >
             <X className="w-3.5 h-3.5" />
           </button>

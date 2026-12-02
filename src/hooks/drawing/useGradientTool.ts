@@ -24,6 +24,7 @@ import { documentStore } from '../../utils/documentStore';
 import { TileFormat } from '../../utils/tileEngine';
 import { multiplayerService } from '../../services/multiplayerService';
 import { interactiveToolBridge, toolStoreActions, useToolStore } from '../../stores';
+import { t } from '../../i18n';
 import type { PushHistoryStepFn } from './types';
 
 export interface GradientMeshMarqueeRect {
@@ -131,7 +132,7 @@ export function useGradientTool({
       activeLayer.locked ||
       !isLayerEffectivelyVisible(activeLayer)
     ) {
-      showToast?.('Select an unlocked, visible raster layer to apply gradients');
+      showToast?.(t('Select an unlocked, visible raster layer to apply gradients'));
       return false;
     }
     return true;
@@ -190,7 +191,7 @@ export function useGradientTool({
     if (res.modified && res.tileDeltas.length > 0) {
       pushHistoryStep(
         'gradient',
-        'Mesh Gradient',
+        t('Mesh Gradient'),
         null,
         null,
         activeLayerId,
@@ -611,7 +612,7 @@ export function useGradientTool({
         if (res.modified && res.tileDeltas.length > 0) {
           pushHistoryStep(
             'gradient',
-            dragType === 'radial' ? 'Radial Gradient' : 'Linear Gradient',
+            dragType === 'radial' ? t('Radial Gradient') : t('Linear Gradient'),
             null,
             null,
             activeLayerId,

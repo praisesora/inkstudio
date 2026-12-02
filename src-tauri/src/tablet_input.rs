@@ -58,6 +58,22 @@ impl InkStateMachine {
         self.pointers.clear();
     }
 
+    /// Force-ends all currently in-contact pointers (e.g. on window deactivation / focus loss).
+    /// Returns `true` if at least one pointer was actively in contact.
+    pub fn force_end_all_active(&mut self) -> bool {
+        let mut had_active = false;
+        for st in self.pointers.values_mut() {
+            if st.in_contact {
+                had_active = true;
+                st.in_contact = false;
+                st.consecutive_no_contact = 0;
+                st.last_phase = 3;
+                st.last_perf_count = 0;
+            }
+        }
+        had_active
+    }
+
     pub fn process_message(
         &mut self,
         hwnd: isize,
@@ -141,17 +157,12 @@ impl InkStateMachine {
                     if hwnd != main_hwnd {
                         return None;
                     }
-                    st.consecutive_no_contact = st.consecutive_no_contact.saturating_add(1);
-                    if st.consecutive_no_contact >= 2 {
-                        st.in_contact = false;
-                        st.consecutive_no_contact = 0;
-                        3
-                    } else {
-                        if newest_frame_id != 0 {
-                            st.last_frame_id = newest_frame_id;
-                        }
-                        return None;
-                    }
+                    // Main top-level window received WM_POINTERLEAVE while not in contact:
+                    // Windows only sends one leave when the stylus exits the window, so end contact
+                    // immediately instead of waiting for a second leave frame that never arrives.
+                    st.in_contact = false;
+                    st.consecutive_no_contact = 0;
+                    3
                 } else {
                     4
                 }
@@ -460,6 +471,7 @@ mod win_impl {
     };
 
     const WM_APP_WINTAB_FOCUS: u32 = WM_APP + 1;
+    const WM_APP_WINTAB_BLUR: u32 = WM_APP + 2;
     const WINTAB_FOCUS_SUBCLASS_ID: usize = 0x494E_4B57; // "INKW"
 
     // --- WinTab ABI constants & types ---
@@ -793,6 +805,32 @@ mod win_impl {
         dw_ref_data: usize,
     ) -> LRESULT {
         let _ = std::panic::catch_unwind(|| {
+            let main_hwnd = dw_ref_data as HWND;
+            if hwnd == main_hwnd
+                && ((msg == WM_ACTIVATE && (wparam & 0xFFFF) == 0)
+                    || (msg == WM_ACTIVATEAPP && wparam == 0))
+            {
+                let had_active = INK_DEDUP
+                    .lock()
+                    .map(|mut dedup| dedup.force_end_all_active())
+                    .unwrap_or(false);
+                if had_active {
+                    send_samples(&[TabletSample {
+                        client_x: 0.0,
+                        client_y: 0.0,
+                        pressure: 0.0,
+                        tilt_x: 0.0,
+                        tilt_y: 0.0,
+                        twist: 0.0,
+                        timestamp_ms: qpc_now_ms(),
+                        buttons: 0,
+                        phase: 3,
+                        backend: 2,
+                    }]);
+                }
+                return;
+            }
+
             let phase = match msg {
                 WM_POINTERDOWN => Some(1u8),
                 WM_POINTERUPDATE => Some(2u8),
@@ -1074,10 +1112,20 @@ mod win_impl {
             WM_SETFOCUS => true,
             _ => false,
         };
-        if should_raise {
+        let should_blur = match msg {
+            WM_ACTIVATE => (wparam & 0xFFFF) == 0,
+            WM_ACTIVATEAPP => wparam == 0,
+            _ => false,
+        };
+        if should_raise || should_blur {
             let wt_hwnd = WINTAB_MSG_HWND.load(Ordering::Acquire);
             if wt_hwnd != 0 {
-                PostMessageW(wt_hwnd as HWND, WM_APP_WINTAB_FOCUS, 0, 0);
+                let app_msg = if should_raise {
+                    WM_APP_WINTAB_FOCUS
+                } else {
+                    WM_APP_WINTAB_BLUR
+                };
+                PostMessageW(wt_hwnd as HWND, app_msg, 0, 0);
             }
         }
         DefSubclassProc(hwnd, msg, wparam, lparam)
@@ -1129,6 +1177,27 @@ mod win_impl {
                         overlap(rt.hctx, 1);
                     }
                     rt.was_foreground = true;
+                });
+            } else if msg == WM_APP_WINTAB_BLUR {
+                WT_RT.with(|cell| {
+                    let mut borrow = cell.borrow_mut();
+                    let Some(rt) = borrow.as_mut() else { return };
+                    rt.was_foreground = false;
+                    if rt.contact.was_down {
+                        rt.contact.reset();
+                        send_samples(&[TabletSample {
+                            client_x: 0.0,
+                            client_y: 0.0,
+                            pressure: 0.0,
+                            tilt_x: 0.0,
+                            tilt_y: 0.0,
+                            twist: 0.0,
+                            timestamp_ms: qpc_now_ms(),
+                            buttons: 0,
+                            phase: 3,
+                            backend: 1,
+                        }]);
+                    }
                 });
             } else if msg == WT_PACKET {
                 WT_RT.with(|cell| {
@@ -1861,6 +1930,42 @@ mod tests {
             .process_message(main_hwnd, main_hwnd, pid, 2, 202, false)
             .expect("second consecutive !in_contact frame ends stroke");
         assert_eq!(d7.emit_phase, 3);
+    }
+
+    #[test]
+    fn test_ink_state_machine_ends_stroke_on_main_hwnd_leave_and_window_deactivation() {
+        let mut sm = InkStateMachine::default();
+        let main_hwnd: isize = 1000;
+        let child_hwnd: isize = 2000;
+        let pid: u32 = 77;
+
+        // 1. Start stroke on child HWND
+        let d1 = sm
+            .process_message(child_hwnd, main_hwnd, pid, 1, 10, true)
+            .expect("pen down should emit");
+        assert_eq!(d1.emit_phase, 1);
+
+        // 2. Single WM_POINTERLEAVE on main_hwnd while !in_contact MUST end stroke immediately
+        //    (Windows only delivers one leave when stylus exits the app window).
+        let leave_end = sm
+            .process_message(main_hwnd, main_hwnd, pid, 4, 11, false)
+            .expect("main HWND leave with !in_contact must emit phase=3 immediately");
+        assert_eq!(leave_end.emit_phase, 3);
+
+        // 3. Subsequent pen down starts a brand-new stroke cleanly (phase=1, not stuck as phase=2)
+        let d2 = sm
+            .process_message(main_hwnd, main_hwnd, pid, 1, 20, true)
+            .expect("next pen down should emit phase=1");
+        assert_eq!(d2.emit_phase, 1);
+
+        // 4. Window deactivation force_end_all_active clears stuck contact so next down emits phase=1
+        assert!(sm.force_end_all_active());
+        assert!(!sm.force_end_all_active());
+
+        let d3 = sm
+            .process_message(main_hwnd, main_hwnd, pid, 1, 25, true)
+            .expect("pen down after deactivation reset must emit phase=1");
+        assert_eq!(d3.emit_phase, 1);
     }
 
     #[test]

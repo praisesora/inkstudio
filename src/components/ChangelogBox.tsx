@@ -1,5 +1,6 @@
 import React from 'react';
 import { ChangelogEntry } from '../utils/changelog';
+import { useI18n } from '../i18n';
 
 export interface ChangelogBoxProps {
   entry: ChangelogEntry;
@@ -47,6 +48,7 @@ export const ChangelogBox: React.FC<ChangelogBoxProps> = ({
   entry,
   maxHeightClass = 'max-h-44',
 }) => {
+  const { td } = useI18n();
   return (
     <div
       className={`bg-ui-header rounded-ui-md border border-ui-subtle p-3 ${maxHeightClass} overflow-y-auto space-y-3 select-text`}
@@ -58,7 +60,7 @@ export const ChangelogBox: React.FC<ChangelogBoxProps> = ({
           <div key={`${section.title || 'items'}-${sectionIdx}`} className="space-y-1">
             {section.title && (
               <div className={`text-[10px] font-semibold uppercase tracking-wider ${titleColor}`}>
-                {section.title}
+                {td(section.title, 'changelog')}
               </div>
             )}
             <ul className="space-y-1 pl-3.5 list-disc text-[11px] text-ui-secondary leading-relaxed">

@@ -60,6 +60,7 @@ import {
 } from '../utils/mangaEffectsEngine';
 import { SimpleToneSettings } from '../components/SimpleToneModal';
 import { useUiStore, uiStoreActions } from '../stores';
+import { t, tc } from '../i18n';
 import { PushHistoryStepFn } from './drawing';
 
 export interface UseTonalAndFilterActionsParams {
@@ -169,12 +170,13 @@ export function useTonalAndFilterActions({
   const handleApplyAdjustment = useCallback(
     (type: 'curves' | 'gradient-map' | 'levels' | 'color-balance', data: AdjustmentLayerData) => {
       const targetId = useUiStore.getState().adjustmentModalState.layerId;
+      const adjTypeLabel = tc('adjustmentType', data.type);
       if (targetId) {
         updateAdjustmentData(targetId, data);
-        showToast(`Updated ${data.type} adjustment layer`);
+        showToast(t('Updated {type} adjustment layer', { type: adjTypeLabel }));
       } else {
         addAdjustmentLayer(type, data);
-        showToast(`Created new ${data.type} adjustment layer`);
+        showToast(t('Created new {type} adjustment layer', { type: adjTypeLabel }));
       }
       uiStoreActions.setAdjustmentModalState({ isOpen: false });
     },
@@ -199,7 +201,7 @@ export function useTonalAndFilterActions({
       const targetId = useUiStore.getState().layerStylesModalState.layerId;
       if (targetId) {
         updateLayerStyles(targetId, styles);
-        showToast('Updated Layer Styles');
+        showToast(t('Updated Layer Styles'));
       }
       uiStoreActions.setLayerStylesModalState({ isOpen: false });
     },
@@ -214,7 +216,7 @@ export function useTonalAndFilterActions({
         activeLayer.type !== 'raster' ||
         activeLayer.locked
       ) {
-        showToast('Select an unlocked raster layer to apply filter');
+        showToast(t('Select an unlocked raster layer to apply filter'));
         return;
       }
       if (dimensions.width <= 0 || dimensions.height <= 0) return;
@@ -232,10 +234,11 @@ export function useTonalAndFilterActions({
         targetFormat,
         selection,
       }).then(({ dirtyRect, tileDeltas }) => {
+        const filterName = tc('filterName', type.replace('-', ' '));
         if (tileDeltas.length > 0) {
           pushHistoryStepRef.current?.(
             'filter',
-            `Filter: ${type.replace('-', ' ')}`,
+            t('Filter: {name}', { name: filterName }),
             null,
             null,
             targetLayerId,
@@ -244,7 +247,7 @@ export function useTonalAndFilterActions({
           );
         }
         updateLayerThumbnail(targetLayerId, true);
-        showToast(`Filter applied: ${type.replace('-', ' ')}`);
+        showToast(t('Filter applied: {name}', { name: filterName }));
       });
     },
     [
@@ -263,19 +266,19 @@ export function useTonalAndFilterActions({
   const getTonalLabel = useCallback((type: TonalCorrectionType) => {
     switch (type) {
       case 'brightness-contrast':
-        return 'Brightness/Contrast';
+        return t('Brightness/Contrast');
       case 'binarization':
-        return 'Binarization';
+        return t('Binarization');
       case 'hue-saturation':
-        return 'Hue/Saturation/Luminosity';
+        return t('Hue/Saturation/Luminosity');
       case 'posterization':
-        return 'Posterization';
+        return t('Posterization');
       case 'level-correction':
-        return 'Level Correction';
+        return t('Level Correction');
       case 'reverse-gradient':
-        return 'Reverse Gradient';
+        return t('Reverse Gradient');
       default:
-        return 'Tonal Correction';
+        return t('Tonal Correction');
     }
   }, []);
 
@@ -308,9 +311,9 @@ export function useTonalAndFilterActions({
         if (candidate) {
           targetLayerId = candidate.id;
           setActiveLayerId(candidate.id);
-          showToast(`Switched to "${candidate.name}" (active layer had no pixels)`);
+          showToast(t('Switched to "{name}" (active layer had no pixels)', { name: candidate.name }));
         } else {
-          showToast('Selected layer is empty. Draw or open an image first.');
+          showToast(t('Selected layer is empty. Draw or open an image first.'));
           return;
         }
       }
@@ -414,7 +417,7 @@ export function useTonalAndFilterActions({
         selectionMask: null,
         bounds: { x0: 0, y0: 0, x1: 0, y1: 0 },
       });
-      showToast(`Applied ${label}`);
+      showToast(t('Applied {label}', { label }));
     },
     [
       dimensions,
@@ -473,9 +476,9 @@ export function useTonalAndFilterActions({
       if (candidate) {
         targetLayerId = candidate.id;
         setActiveLayerId(candidate.id);
-        showToast(`Switched to "${candidate.name}" (active layer had no pixels)`);
+        showToast(t('Switched to "{name}" (active layer had no pixels)', { name: candidate.name }));
       } else {
-        showToast('Selected layer is empty. Draw or open an image first.');
+        showToast(t('Selected layer is empty. Draw or open an image first.'));
         return;
       }
     }
@@ -499,7 +502,7 @@ export function useTonalAndFilterActions({
     if (tileDeltas.length > 0) {
       pushHistoryStepRef.current?.(
         'tonal-correction',
-        'Reverse Gradient',
+        t('Reverse Gradient'),
         null,
         null,
         targetLayerId,
@@ -508,7 +511,7 @@ export function useTonalAndFilterActions({
       );
     }
     updateLayerThumbnail(targetLayerId, true);
-    showToast('Inverted colors (Reverse Gradient)');
+    showToast(t('Inverted colors (Reverse Gradient)'));
   }, [
     hasOpenDocument,
     activeLayer,
@@ -593,10 +596,11 @@ export function useTonalAndFilterActions({
       const tileDeltas = grid.computeDeltasFromSnapshot(beforeSnapshot, activeLayerId);
       grid.notifyChange(true);
       updateLayerThumbnail(activeLayerId, true);
+      const effectTypeLabel = tc('mangaEffect', type);
       if (tileDeltas.length > 0) {
         pushHistoryStepRef.current?.(
           'brush',
-          `Manga Effect (${type})`,
+          t('Manga Effect ({type})', { type: effectTypeLabel }),
           null,
           null,
           activeLayerId,
@@ -604,7 +608,7 @@ export function useTonalAndFilterActions({
           tileDeltas
         );
       }
-      showToast(`Applied manga ${type} lines`);
+      showToast(t('Applied manga {type} lines', { type: effectTypeLabel }));
     },
     [
       activeLayerId,
@@ -625,7 +629,7 @@ export function useTonalAndFilterActions({
       } else {
         pasteLayerFromCanvas(canvas, layer.name, layer.blendMode, layer.opacity, layer.id, layer);
       }
-      showToast(`Added 3D layer "${layer.name}".`);
+      showToast(t('Added 3D layer "{name}".', { name: layer.name }));
     },
     [addLayer, pasteLayerFromCanvas, showToast]
   );
@@ -651,7 +655,7 @@ export function useTonalAndFilterActions({
       if (tileDeltas.length > 0 || layerTreeDelta) {
         pushHistoryStepRef.current?.(
           'screentone',
-          `Screentone (${settings.density}%)`,
+          t('Screentone ({density}%)', { density: settings.density }),
           null,
           null,
           id,
@@ -664,7 +668,7 @@ export function useTonalAndFilterActions({
           layerTreeDelta
         );
       }
-      showToast(`Created Screentone Layer (${settings.density}%)`);
+      showToast(t('Created Screentone Layer ({density}%)', { density: settings.density }));
     },
     [selection, handleCommitFloatingSelection, fillScreentoneSelection, pushHistoryStepRef, showToast]
   );
@@ -675,14 +679,14 @@ export function useTonalAndFilterActions({
       if (result && result.tileDeltas.length > 0) {
         pushHistoryStepRef.current?.(
           'expression-color',
-          'Apply Expression Color',
+          t('Apply Expression Color'),
           null,
           null,
           layerId,
           undefined,
           result.tileDeltas
         );
-        showToast('Applied expression color to layer');
+        showToast(t('Applied expression color to layer'));
       }
     },
     [applyExpressionColorOfPreview, pushHistoryStepRef, showToast]
@@ -694,7 +698,7 @@ export function useTonalAndFilterActions({
       if (result && (result.tileDeltas.length > 0 || result.layerTreeDelta)) {
         pushHistoryStepRef.current?.(
           'layer-color',
-          'Apply Layer Color Tint',
+          t('Apply Layer Color Tint'),
           null,
           null,
           layerId,
@@ -706,7 +710,7 @@ export function useTonalAndFilterActions({
           false,
           result.layerTreeDelta
         );
-        showToast('Applied tint to layer permanently');
+        showToast(t('Applied tint to layer permanently'));
       }
     },
     [applyLayerColorPermanently, pushHistoryStepRef, showToast]
@@ -722,7 +726,7 @@ export function useTonalAndFilterActions({
       if (result && (result.tileDeltas.length > 0 || result.layerTreeDelta)) {
         pushHistoryStepRef.current?.(
           'layer-convert',
-          `Convert to ${targetMode.toUpperCase()}`,
+          t('Convert to {mode}', { mode: tc('expressionColorUpper', targetMode.toUpperCase()) }),
           null,
           null,
           layerId,
@@ -734,7 +738,7 @@ export function useTonalAndFilterActions({
           false,
           result.layerTreeDelta
         );
-        showToast(`Converted layer to ${targetMode}`);
+        showToast(t('Converted layer to {mode}', { mode: tc('expressionColor', targetMode) }));
       }
     },
     [convertLayer, pushHistoryStepRef, showToast]

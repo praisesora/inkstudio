@@ -1325,6 +1325,24 @@ pub fn run() {
                     .plugin(tauri_plugin_updater::Builder::new().build())?;
                 if let Some(main_window) = app.get_webview_window("main") {
                     let _ = main_window.maximize();
+                    #[cfg(target_os = "windows")]
+                    let _ = main_window.with_webview(|webview| {
+                        use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings3;
+                        use windows_core::Interface;
+                        unsafe {
+                            if let Ok(core) = webview.controller().CoreWebView2() {
+                                if let Ok(settings) = core.Settings() {
+                                    // Disable built-in browser accelerator keys (Ctrl+R, F5, Ctrl+Shift+R,
+                                    // Alt+Left/Right, Ctrl+P, Ctrl+F, etc.) at the WebView2 layer so accidental
+                                    // refreshes can never wipe unsaved artwork. Standard editing keys and DOM
+                                    // keydown events (including Ink Studio shortcuts) continue to work normally.
+                                    if let Ok(settings3) = settings.cast::<ICoreWebView2Settings3>() {
+                                        let _ = settings3.SetAreBrowserAcceleratorKeysEnabled(false);
+                                    }
+                                }
+                            }
+                        }
+                    });
                 }
             }
             Ok(())

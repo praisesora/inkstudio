@@ -1,4 +1,5 @@
 import React from 'react';
+import { useI18n } from '../../i18n';
 
 export interface ToggleSwitchProps {
   checked: boolean;
@@ -25,6 +26,7 @@ const ToggleSwitchInner: React.FC<ToggleSwitchProps> = ({
   'aria-label': ariaLabel,
   'data-testid': dataTestId,
 }) => {
+  const { t } = useI18n();
   const isXs = size === 'xs';
 
   const trackDimensions = isXs ? 'w-[24px] h-[14px]' : 'w-[28px] h-[16px]';
@@ -65,7 +67,7 @@ const ToggleSwitchInner: React.FC<ToggleSwitchProps> = ({
         type="button"
         role="switch"
         aria-checked={checked}
-        aria-label={ariaLabel ?? title ?? 'Toggle'}
+        aria-label={ariaLabel ?? title ?? t('Toggle')}
         disabled={disabled}
         data-testid={dataTestId}
         data-checked={checked ? 'true' : 'false'}

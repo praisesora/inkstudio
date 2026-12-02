@@ -14,6 +14,7 @@ import {
   computeHistogram,
   buildGradientMapLut,
 } from '../utils/tonalEngine';
+import { isImeComposing, useI18n } from '../i18n';
 
 export interface AdjustmentModalProps {
   isOpen: boolean;
@@ -108,6 +109,7 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
   onPreviewChange,
   histogramImageData,
 }) => {
+  const { t, tc, td } = useI18n();
   const [activeTab, setActiveTab] = useState<'curves' | 'gradient-map' | 'levels' | 'color-balance'>(initialType);
   const [previewEnabled, setPreviewEnabled] = useState(true);
 
@@ -438,6 +440,7 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
   useEffect(() => {
     if (!isOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
@@ -468,13 +471,13 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
         {/* Header */}
         <div className="h-10 flex items-center justify-between px-4 border-b border-ui-subtle bg-ui-header">
           <span id="adjustment-modal-title" className="font-medium text-ui-primary text-xs">
-            {editingLayerId ? 'Edit Adjustment Layer' : 'New Adjustment Layer'}
+            {editingLayerId ? t('Edit Adjustment Layer') : t('New Adjustment Layer')}
           </span>
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close"
-            title="Cancel (Esc)"
+            aria-label={tc('action', 'Close')}
+            title={t('Cancel (Esc)')}
             className="w-6 h-6 flex items-center justify-center text-ui-muted hover:text-ui-primary rounded-ui-sm hover:bg-ui-control-hover transition-colors cursor-pointer"
           >
             <X className="w-3.5 h-3.5" />
@@ -492,7 +495,7 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
                 : 'text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover border-transparent'
             }`}
           >
-            Tone Curves
+            {t('Tone Curves')}
           </button>
           <button
             type="button"
@@ -503,7 +506,7 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
                 : 'text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover border-transparent'
             }`}
           >
-            Gradient Map
+            {t('Gradient Map')}
           </button>
           <button
             type="button"
@@ -514,7 +517,7 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
                 : 'text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover border-transparent'
             }`}
           >
-            Levels
+            {t('Levels')}
           </button>
           <button
             type="button"
@@ -525,7 +528,7 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
                 : 'text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover border-transparent'
             }`}
           >
-            Color Balance
+            {t('Color Balance')}
           </button>
         </div>
 
@@ -536,7 +539,7 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
             <div className="space-y-3">
               {/* Channel Selector */}
               <div className="flex items-center justify-between">
-                <span className="text-xs text-ui-muted">Channel:</span>
+                <span className="text-xs text-ui-muted">{t('Channel:')}</span>
                 <div className="flex bg-ui-input rounded-ui-sm p-0.5 border border-ui-subtle gap-0.5">
                   {(['rgb', 'r', 'g', 'b'] as const).map((ch) => (
                     <button
@@ -637,8 +640,11 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
                 <div className="flex items-center space-x-2">
                   <span className="text-ui-muted font-ui-mono tabular-nums">
                     {selectedPointIdx !== null
-                      ? `In: ${currentPts[selectedPointIdx][0]}  Out: ${currentPts[selectedPointIdx][1]}`
-                      : 'Click curve to add points'}
+                      ? t('In: {inVal}  Out: {outVal}', {
+                          inVal: currentPts[selectedPointIdx][0],
+                          outVal: currentPts[selectedPointIdx][1],
+                        })
+                      : t('Click curve to add points')}
                   </span>
                 </div>
                 {selectedPointIdx !== null && selectedPointIdx > 0 && selectedPointIdx < currentPts.length - 1 && (
@@ -648,7 +654,7 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
                     className="flex items-center space-x-1 px-2 py-0.5 bg-ui-danger/15 text-ui-danger hover:bg-ui-danger/25 rounded-ui-xs border border-ui-danger/40 cursor-pointer transition-colors"
                   >
                     <Trash2 className="w-3 h-3" />
-                    <span>Delete Point</span>
+                    <span>{t('Delete Point')}</span>
                   </button>
                 )}
               </div>
@@ -661,9 +667,9 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
               {/* Gradient Preview Bar */}
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between text-xs">
-                  <span className="text-ui-muted">Color Ramp (Click to add stop):</span>
+                  <span className="text-ui-muted">{t('Color Ramp (Click to add stop):')}</span>
                   <div className="flex items-center space-x-1 text-[11px]">
-                    <span className="text-ui-muted">Blend:</span>
+                    <span className="text-ui-muted">{t('Blend:')}</span>
                     <button
                       type="button"
                       onClick={() => setGradientInterpolation('linear')}
@@ -673,7 +679,7 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
                           : 'text-ui-muted hover:text-ui-primary'
                       }`}
                     >
-                      Linear
+                      {t('Linear')}
                     </button>
                     <button
                       type="button"
@@ -684,7 +690,7 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
                           : 'text-ui-muted hover:text-ui-primary'
                       }`}
                     >
-                      Smooth
+                      {t('Smooth')}
                     </button>
                   </div>
                 </div>
@@ -710,7 +716,11 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
                         onPointerUp={handleStopPointerUp}
                         style={{ left: `${stop.position * 100}%` }}
                         className="absolute -bottom-3.5 -translate-x-1/2 w-4 h-5 flex flex-col items-center cursor-ew-resize z-20 group"
-                        title={`Stop ${idx + 1}: ${stop.color} (${Math.round(stop.position * 100)}%)`}
+                        title={t('Stop {index}: {color} ({percent}%)', {
+                          index: idx + 1,
+                          color: stop.color,
+                          percent: Math.round(stop.position * 100),
+                        })}
                       >
                         <div
                           className={`w-0 h-0 border-l-[4px] border-l-transparent border-r-[4px] border-r-transparent border-b-[5px] ${
@@ -733,7 +743,7 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
               <div className="flex items-center justify-between p-2.5 bg-ui-header rounded-ui-md border border-ui-subtle mt-4">
                 <div className="flex items-center space-x-3">
                   <div className="flex items-center space-x-1.5">
-                    <span className="text-ui-muted">Color:</span>
+                    <span className="text-ui-muted">{t('Color:')}</span>
                     <input
                       type="color"
                       value={gradientStops[selectedStopIdx]?.color || '#ffffff'}
@@ -762,7 +772,7 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
                     />
                   </div>
                   <div className="flex items-center space-x-1">
-                    <span className="text-ui-muted">Pos:</span>
+                    <span className="text-ui-muted">{t('Pos:')}</span>
                     <span className="text-ui-primary font-ui-mono tabular-nums">
                       {Math.round((gradientStops[selectedStopIdx]?.position || 0) * 100)}%
                     </span>
@@ -774,7 +784,7 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
                     type="button"
                     onClick={deleteSelectedStop}
                     className="p-1 text-ui-muted hover:text-ui-danger hover:bg-ui-danger/15 rounded-ui-xs cursor-pointer transition-colors"
-                    title="Delete Stop"
+                    title={t('Delete Stop')}
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                   </button>
@@ -783,7 +793,7 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
 
               {/* Preset Ramps */}
               <div className="space-y-1.5">
-                <span className="text-ui-muted text-[11px]">Presets:</span>
+                <span className="text-ui-muted text-[11px]">{t('Presets:')}</span>
                 <div className="grid grid-cols-3 gap-1.5">
                   {GRADIENT_PRESETS.map((p) => (
                     <button
@@ -804,7 +814,7 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
                             .join(', ')})`,
                         }}
                       />
-                      <span className="text-[11px] text-ui-primary truncate">{p.name}</span>
+                      <span className="text-[11px] text-ui-primary truncate">{td(p.name)}</span>
                     </button>
                   ))}
                 </div>
@@ -816,7 +826,7 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
           {activeTab === 'levels' && (
             <div className="space-y-3.5">
               <div className="flex items-center justify-between">
-                <span className="text-xs text-ui-muted">Channel:</span>
+                <span className="text-xs text-ui-muted">{t('Channel:')}</span>
                 <div className="flex bg-ui-input rounded-ui-sm p-0.5 border border-ui-subtle gap-0.5">
                   {(['rgb', 'r', 'g', 'b'] as const).map((ch) => (
                     <button
@@ -838,7 +848,7 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
               {/* Input Black Point Slider */}
               <div className="space-y-1">
                 <div className="flex justify-between text-xs">
-                  <span className="text-ui-muted">Shadows (Black Point):</span>
+                  <span className="text-ui-muted">{t('Shadows (Black Point):')}</span>
                   <span className="font-ui-mono tabular-nums text-ui-primary">{levels.blackPoint}</span>
                 </div>
                 <input
@@ -854,7 +864,7 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
               {/* Gamma Slider */}
               <div className="space-y-1">
                 <div className="flex justify-between text-xs">
-                  <span className="text-ui-muted">Midtones (Gamma):</span>
+                  <span className="text-ui-muted">{t('Midtones (Gamma):')}</span>
                   <span className="font-ui-mono tabular-nums text-ui-primary">{levels.gamma.toFixed(2)}</span>
                 </div>
                 <input
@@ -871,7 +881,7 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
               {/* Input White Point Slider */}
               <div className="space-y-1">
                 <div className="flex justify-between text-xs">
-                  <span className="text-ui-muted">Highlights (White Point):</span>
+                  <span className="text-ui-muted">{t('Highlights (White Point):')}</span>
                   <span className="font-ui-mono tabular-nums text-ui-primary">{levels.whitePoint}</span>
                 </div>
                 <input
@@ -888,7 +898,7 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
               <div className="grid grid-cols-2 gap-3 pt-2 border-t border-ui-subtle">
                 <div className="space-y-1">
                   <div className="flex justify-between text-xs">
-                    <span className="text-ui-muted">Out Min:</span>
+                    <span className="text-ui-muted">{t('Out Min:')}</span>
                     <span className="font-ui-mono tabular-nums text-ui-primary">{levels.outputMin}</span>
                   </div>
                   <input
@@ -902,7 +912,7 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
                 </div>
                 <div className="space-y-1">
                   <div className="flex justify-between text-xs">
-                    <span className="text-ui-muted">Out Max:</span>
+                    <span className="text-ui-muted">{t('Out Max:')}</span>
                     <span className="font-ui-mono tabular-nums text-ui-primary">{levels.outputMax}</span>
                   </div>
                   <input
@@ -934,7 +944,7 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
                         : 'text-ui-muted hover:text-ui-primary'
                     }`}
                   >
-                    {r}
+                    {tc('tonalRange', r)}
                   </button>
                 ))}
               </div>
@@ -942,9 +952,9 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
               {/* Cyan - Red Slider */}
               <div className="space-y-1">
                 <div className="flex justify-between text-xs">
-                  <span className="text-cyan-500">Cyan</span>
+                  <span className="text-cyan-500">{t('Cyan')}</span>
                   <span className="font-ui-mono tabular-nums text-ui-primary">{colorBalance[cbRange][0]}</span>
-                  <span className="text-red-500">Red</span>
+                  <span className="text-red-500">{t('Red')}</span>
                 </div>
                 <input
                   type="range"
@@ -966,9 +976,9 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
               {/* Magenta - Green Slider */}
               <div className="space-y-1">
                 <div className="flex justify-between text-xs">
-                  <span className="text-fuchsia-500">Magenta</span>
+                  <span className="text-fuchsia-500">{t('Magenta')}</span>
                   <span className="font-ui-mono tabular-nums text-ui-primary">{colorBalance[cbRange][1]}</span>
-                  <span className="text-green-500">Green</span>
+                  <span className="text-green-500">{t('Green')}</span>
                 </div>
                 <input
                   type="range"
@@ -990,9 +1000,9 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
               {/* Yellow - Blue Slider */}
               <div className="space-y-1">
                 <div className="flex justify-between text-xs">
-                  <span className="text-amber-500">Yellow</span>
+                  <span className="text-amber-500">{t('Yellow')}</span>
                   <span className="font-ui-mono tabular-nums text-ui-primary">{colorBalance[cbRange][2]}</span>
-                  <span className="text-blue-500">Blue</span>
+                  <span className="text-blue-500">{t('Blue')}</span>
                 </div>
                 <input
                   type="range"
@@ -1018,7 +1028,7 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
                   checked={colorBalance.preserveLuminosity}
                   onChange={(e) => setColorBalance((prev) => ({ ...prev, preserveLuminosity: e.target.checked }))}
                 />
-                <span>Preserve Luminosity</span>
+                <span>{t('Preserve Luminosity')}</span>
               </label>
             </div>
           )}
@@ -1032,7 +1042,7 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
               onClick={handleResetCurrent}
               className="px-2.5 py-1 text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover rounded-ui-sm transition-colors cursor-pointer"
             >
-              Reset
+              {t('Reset')}
             </button>
             <label className="flex items-center space-x-1.5 text-xs text-ui-secondary cursor-pointer">
               <input
@@ -1040,7 +1050,7 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
                 checked={previewEnabled}
                 onChange={(e) => setPreviewEnabled(e.target.checked)}
               />
-              <span>Preview</span>
+              <span>{t('Preview')}</span>
             </label>
           </div>
 
@@ -1050,14 +1060,14 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
               onClick={onClose}
               className="px-3.5 py-1.5 text-xs font-medium text-ui-primary bg-ui-control hover:bg-ui-control-hover border border-ui-default rounded-ui-sm transition-colors cursor-pointer"
             >
-              Cancel
+              {t('Cancel')}
             </button>
             <button
               type="button"
               onClick={handleApply}
               className="px-4 py-1.5 text-xs bg-ui-accent text-ui-accent-contrast hover:opacity-90 font-medium rounded-ui-sm transition-opacity cursor-pointer"
             >
-              {editingLayerId ? 'Update' : 'Create Layer'}
+              {editingLayerId ? t('Update') : t('Create Layer')}
             </button>
           </div>
         </div>

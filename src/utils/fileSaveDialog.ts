@@ -15,6 +15,7 @@
  */
 
 import { safeLocalStorageGetItem, safeLocalStorageSetItem } from './safeStorage';
+import { t, td } from '../i18n';
 
 export type ExportFileCategory =
   | 'brush'
@@ -217,13 +218,13 @@ export async function saveFileWithDialog(
       const invoke = await getTauriInvoke();
       const headers: Record<string, string> = {
         'x-suggested-name': encodeURIComponent(suggestedName),
-        'x-filter-name': encodeURIComponent(options.description || 'File'),
+        'x-filter-name': encodeURIComponent(options.description ? td(options.description) : t('File')),
         'x-extensions': encodeURIComponent(
           normalizedExts.map((e) => e.replace(/^\./, '')).join(',')
         ),
       };
       if (options.title) {
-        headers['x-dialog-title'] = encodeURIComponent(options.title);
+        headers['x-dialog-title'] = encodeURIComponent(td(options.title));
       }
       const rememberedDir = getRememberedSaveDir(category);
       if (rememberedDir) {
@@ -269,7 +270,7 @@ export async function saveFileWithDialog(
       normalizedExts.length > 0
         ? [
             {
-              description: options.description,
+              description: td(options.description),
               accept: {
                 [sanitizeAcceptMime(mimeType)]: normalizedExts,
               },
@@ -341,7 +342,7 @@ export async function saveFileWithDialog(
 
   // 3. Fallback anchor download
   if (options.fallbackToDownload === false) {
-    throw new Error('Save dialog is not available in this environment');
+    throw new Error(t('Save dialog is not available in this environment'));
   }
 
   const blob = payloadToBlob(options.data, mimeType);

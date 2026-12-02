@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import { X, Loader2, Layers, Eye } from 'lucide-react';
 import { LTConversionSettings } from '../types/editor';
+import { isImeComposing, useI18n } from '../i18n';
 
 export interface LTPreviewBuffers {
   lineCanvas: HTMLCanvasElement;
@@ -29,8 +30,10 @@ export const LTExtractionModal: React.FC<LTExtractionModalProps> = ({
   onExtract,
   onClose,
 }) => {
+  const { t, tc, td } = useI18n();
   const cleanModelName = (modelName || '3D Model').replace(/\.[^/.]+$/, '').trim();
-  const defaultFolderName = `3D Extraction [${cleanModelName}]`;
+  const localizedModelName = td(cleanModelName);
+  const defaultFolderName = t('3D Extraction [{name}]', { name: localizedModelName });
 
   const [lineWidth, setLineWidth] = useState(1);
   const [lineThreshold, setLineThreshold] = useState(0.28);
@@ -58,6 +61,7 @@ export const LTExtractionModal: React.FC<LTExtractionModalProps> = ({
   useEffect(() => {
     if (!isOpen) return;
     const handleKey = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
       if (e.key === 'Escape' && !isExtracting) {
         e.preventDefault();
         e.stopPropagation();
@@ -197,16 +201,17 @@ export const LTExtractionModal: React.FC<LTExtractionModalProps> = ({
           <div className="flex items-center gap-2 min-w-0">
             <Layers className="w-4 h-4 text-ui-accent shrink-0" />
             <span className="text-xs font-semibold tracking-wide truncate text-ui-primary">
-              Line & Tone Extraction (LT Conversion)
+              {t('Line & Tone Extraction (LT Conversion)')}
             </span>
             <span className="text-[10px] font-ui-mono text-ui-muted hidden sm:inline">
-              · {cleanModelName}
+              · {localizedModelName}
             </span>
           </div>
           <button
             type="button"
             disabled={isExtracting}
             onClick={onClose}
+            aria-label={t('Close')}
             className="p-1 rounded-ui-sm text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover disabled:opacity-40 transition-colors cursor-pointer"
           >
             <X className="w-4 h-4" />
@@ -237,7 +242,7 @@ export const LTExtractionModal: React.FC<LTExtractionModalProps> = ({
                         : 'text-ui-muted hover:text-ui-primary'
                     }`}
                   >
-                    {label}
+                    {tc('lt', label)}
                   </button>
                 ))}
               </div>
@@ -248,11 +253,11 @@ export const LTExtractionModal: React.FC<LTExtractionModalProps> = ({
                   onClick={() =>
                     setPreviewBgMode((prev) => (prev === 'white' ? 'checker' : 'white'))
                   }
-                  title="Toggle Paper / Transparent Preview Background"
+                  title={t('Toggle Paper / Transparent Preview Background')}
                   className="flex items-center gap-1 px-2 py-0.5 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-default text-[10px] text-ui-primary cursor-pointer transition-colors"
                 >
                   <Eye className="w-3 h-3 text-ui-accent" />
-                  <span>{previewBgMode === 'white' ? 'Paper' : 'Alpha'}</span>
+                  <span>{previewBgMode === 'white' ? t('Paper') : t('Alpha')}</span>
                 </button>
                 <span className="text-[10px] font-ui-mono tabular-nums text-ui-muted hidden sm:inline">
                   {docAspect}
@@ -283,7 +288,7 @@ export const LTExtractionModal: React.FC<LTExtractionModalProps> = ({
               {isUpdatingPreview && (
                 <div className="absolute bottom-3 right-3 px-2.5 py-1 rounded-full bg-ui-floating border border-ui-default flex items-center gap-1.5 text-[10px] text-ui-primary shadow-ui-floating">
                   <Loader2 className="w-3 h-3 animate-spin text-ui-accent" />
-                  <span>Updating preview...</span>
+                  <span>{t('Updating preview...')}</span>
                 </div>
               )}
             </div>
@@ -294,12 +299,12 @@ export const LTExtractionModal: React.FC<LTExtractionModalProps> = ({
             {/* Line Extraction Section */}
             <div className="space-y-2.5">
               <div className="text-[10px] uppercase tracking-wider text-ui-muted font-medium">
-                Line Extraction
+                {t('Line Extraction')}
               </div>
 
               <div className="space-y-1">
                 <div className="flex justify-between text-[11px]">
-                  <span className="text-ui-secondary">Line Width</span>
+                  <span className="text-ui-secondary">{t('Line Width')}</span>
                   <span className="font-ui-mono tabular-nums text-ui-primary">{lineWidth} px</span>
                 </div>
                 <input
@@ -315,7 +320,7 @@ export const LTExtractionModal: React.FC<LTExtractionModalProps> = ({
 
               <div className="space-y-1">
                 <div className="flex justify-between text-[11px]">
-                  <span className="text-ui-secondary">Edge Sensitivity</span>
+                  <span className="text-ui-secondary">{t('Edge Sensitivity')}</span>
                   <span className="font-ui-mono tabular-nums text-ui-primary">
                     {Math.round((1 - lineThreshold) * 100)}%
                   </span>
@@ -332,7 +337,7 @@ export const LTExtractionModal: React.FC<LTExtractionModalProps> = ({
               </div>
 
               <label className="flex items-center justify-between text-[11px] text-ui-primary pt-0.5 cursor-pointer">
-                <span>Anti-Aliasing</span>
+                <span>{t('Anti-Aliasing')}</span>
                 <input
                   type="checkbox"
                   checked={antiAliasing}
@@ -345,7 +350,7 @@ export const LTExtractionModal: React.FC<LTExtractionModalProps> = ({
             <div className="space-y-2.5 pt-3 border-t border-ui-subtle">
               <label className="flex items-center justify-between cursor-pointer">
                 <span className="text-[10px] uppercase tracking-wider text-ui-muted font-medium">
-                  Screentones
+                  {t('Screentones')}
                 </span>
                 <input
                   type="checkbox"
@@ -358,7 +363,7 @@ export const LTExtractionModal: React.FC<LTExtractionModalProps> = ({
                 <>
                   <div className="space-y-1.5">
                     <div className="flex justify-between text-[11px]">
-                      <span className="text-ui-secondary">Shadow Bands</span>
+                      <span className="text-ui-secondary">{t('Shadow Bands')}</span>
                       <span className="text-[10px] text-ui-muted font-ui-mono tabular-nums">
                         {toneFrequency} LPI
                       </span>
@@ -380,16 +385,16 @@ export const LTExtractionModal: React.FC<LTExtractionModalProps> = ({
                       ))}
                     </div>
                     <p className="text-[10px] text-ui-muted font-ui-mono tabular-nums">
-                      {toneCount === 1 && 'Deep Shadow (45%)'}
-                      {toneCount === 2 && 'Light (20%) + Deep (45%)'}
-                      {toneCount === 3 && 'Light (15%) + Mid (30%) + Deep (50%)'}
-                      {toneCount === 4 && '4-step gradation (10% - 55%)'}
+                      {toneCount === 1 && t('Deep Shadow (45%)')}
+                      {toneCount === 2 && t('Light (20%) + Deep (45%)')}
+                      {toneCount === 3 && t('Light (15%) + Mid (30%) + Deep (50%)')}
+                      {toneCount === 4 && t('4-step gradation (10% - 55%)')}
                     </p>
                   </div>
 
                   <div className="space-y-1">
                     <div className="flex justify-between text-[11px]">
-                      <span className="text-ui-secondary">Frequency</span>
+                      <span className="text-ui-secondary">{t('Frequency')}</span>
                       <span className="font-ui-mono tabular-nums text-ui-primary">{toneFrequency} LPI</span>
                     </div>
                     <div className="grid grid-cols-3 gap-1">
@@ -415,11 +420,15 @@ export const LTExtractionModal: React.FC<LTExtractionModalProps> = ({
 
             {/* Output Folder Section */}
             <div className="space-y-1.5 pt-3 border-t border-ui-subtle">
-              <label className="text-[11px] text-ui-secondary block">Output Folder</label>
+              <label className="text-[11px] text-ui-secondary block">{t('Output Folder')}</label>
               <input
                 type="text"
                 value={folderName}
                 onChange={(e) => setFolderName(e.target.value)}
+                onKeyDown={(e) => {
+                  e.stopPropagation();
+                  if (isImeComposing(e)) return;
+                }}
                 placeholder={defaultFolderName}
                 className="w-full px-2.5 py-1.5 text-xs bg-ui-input border border-ui-default rounded-ui-sm text-ui-primary font-ui-mono outline-none focus:border-ui-focus"
               />
@@ -433,7 +442,7 @@ export const LTExtractionModal: React.FC<LTExtractionModalProps> = ({
                 onClick={onClose}
                 className="flex-1 py-2 rounded-ui-sm text-xs text-ui-primary bg-ui-control hover:bg-ui-control-hover border border-ui-default transition-colors cursor-pointer disabled:opacity-40"
               >
-                Cancel
+                {t('Cancel')}
               </button>
               <button
                 type="button"
@@ -442,7 +451,7 @@ export const LTExtractionModal: React.FC<LTExtractionModalProps> = ({
                 className="flex-1 py-2 bg-ui-accent text-ui-accent-contrast hover:opacity-90 font-medium rounded-ui-sm text-xs transition-opacity disabled:opacity-50 cursor-pointer flex items-center justify-center gap-1.5"
               >
                 {isExtracting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                <span>{isExtracting ? 'Extracting...' : 'Extract'}</span>
+                <span>{isExtracting ? t('Extracting...') : t('Extract')}</span>
               </button>
             </div>
           </div>

@@ -10,6 +10,7 @@ import { useToolStore, useUiStore, uiStoreActions } from '../stores';
 import { ToolStrip } from './ToolStrip';
 import { SubToolList } from './SubToolList';
 import { ToolPropertyInspector } from './ToolPropertyInspector';
+import { useI18n } from '../i18n';
 
 export interface LeftPanelProps {
   onDeselect?: () => void;
@@ -43,6 +44,7 @@ export const LeftPanel: React.FC<LeftPanelProps> = React.memo(
     onInvertSelection,
     onToggleTransparentColor,
   }) => {
+    const { t } = useI18n();
     const currentTool = useToolStore((s) => s.tool);
     const width = useUiStore((s) => s.leftPanelWidth);
     const isHidden = useUiStore((s) => s.isLeftPanelHidden);
@@ -145,7 +147,7 @@ export const LeftPanel: React.FC<LeftPanelProps> = React.memo(
                 dragStartXRef.current = e.clientX;
                 dragStartWidthRef.current = width;
               }}
-              title="Resize brush panel"
+              title={t('Resize brush panel')}
               className={`absolute right-0 top-0 bottom-0 w-1 cursor-col-resize transition-colors z-30 ${
                 isDraggingWidth
                   ? 'bg-[var(--ui-accent-border)]'

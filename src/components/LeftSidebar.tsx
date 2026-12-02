@@ -2,6 +2,7 @@ import React, { useEffect } from 'react';
 import { Paintbrush, Eraser, ArrowLeftRight, Pipette, Sparkles } from 'lucide-react';
 import { ToolType } from '../types/editor';
 import { LiquifyIcon } from './LiquifyIcon';
+import { isImeComposing, useI18n } from '../i18n';
 
 interface LeftSidebarProps {
   currentTool: ToolType;
@@ -22,9 +23,12 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   isTransparentColor = false,
   onToggleTransparentColor,
 }) => {
+  const { t } = useI18n();
+
   // Keyboard shortcuts: B for Brush, E for Eraser, I for Pipette, J for Liquify, X for swap colors
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
       if (['INPUT', 'TEXTAREA'].includes((e.target as HTMLElement).tagName)) {
         return;
       }
@@ -58,7 +62,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
         <button
           type="button"
           onClick={() => onSelectTool('brush')}
-          title="Brush Tool (B)"
+          title={t('Brush Tool (B)')}
           className={`w-10 h-10 rounded-ui-sm flex items-center justify-center transition-colors relative group cursor-pointer ${
             currentTool === 'brush'
               ? 'bg-ui-control-active border border-ui-default text-ui-accent'
@@ -68,7 +72,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
           <Paintbrush className="w-5 h-5" />
           {/* Tooltip */}
           <div className="absolute left-12 bg-ui-elevated text-ui-primary text-xs px-2 py-1 rounded-ui-sm border border-ui-default shadow-ui-floating opacity-0 pointer-events-none group-hover:opacity-100 transition-opacity whitespace-nowrap z-50">
-            Brush (B)
+            {t('Brush (B)')}
           </div>
         </button>
 
@@ -76,7 +80,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
         <button
           type="button"
           onClick={() => onSelectTool('decoration')}
-          title="Decoration Tool"
+          title={t('Decoration Tool')}
           className={`w-10 h-10 rounded-ui-sm flex items-center justify-center transition-colors relative group cursor-pointer ${
             currentTool === 'decoration'
               ? 'bg-ui-control-active border border-ui-default text-ui-accent'
@@ -85,7 +89,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
         >
           <Sparkles className="w-5 h-5" />
           <div className="absolute left-12 bg-ui-elevated text-ui-primary text-xs px-2 py-1 rounded-ui-sm border border-ui-default shadow-ui-floating opacity-0 pointer-events-none group-hover:opacity-100 transition-opacity whitespace-nowrap z-50">
-            Decoration
+            {t('Decoration')}
           </div>
         </button>
 
@@ -93,7 +97,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
         <button
           type="button"
           onClick={() => onSelectTool('eraser')}
-          title="Eraser Tool (E)"
+          title={t('Eraser Tool (E)')}
           className={`w-10 h-10 rounded-ui-sm flex items-center justify-center transition-colors relative group cursor-pointer ${
             currentTool === 'eraser'
               ? 'bg-ui-control-active border border-ui-default text-ui-accent'
@@ -102,7 +106,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
         >
           <Eraser className="w-5 h-5" />
           <div className="absolute left-12 bg-ui-elevated text-ui-primary text-xs px-2 py-1 rounded-ui-sm border border-ui-default shadow-ui-floating opacity-0 pointer-events-none group-hover:opacity-100 transition-opacity whitespace-nowrap z-50">
-            Eraser (E)
+            {t('Eraser (E)')}
           </div>
         </button>
 
@@ -110,7 +114,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
         <button
           type="button"
           onClick={() => onSelectTool('pipette')}
-          title="Pipette Tool (I / Hold Alt)"
+          title={t('Pipette Tool (I / Hold Alt)')}
           className={`w-10 h-10 rounded-ui-sm flex items-center justify-center transition-colors relative group cursor-pointer ${
             currentTool === 'pipette'
               ? 'bg-ui-control-active border border-ui-default text-ui-accent'
@@ -119,7 +123,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
         >
           <Pipette className="w-5 h-5" />
           <div className="absolute left-12 bg-ui-elevated text-ui-primary text-xs px-2 py-1 rounded-ui-sm border border-ui-default shadow-ui-floating opacity-0 pointer-events-none group-hover:opacity-100 transition-opacity whitespace-nowrap z-50">
-            Pipette (I / Hold Alt)
+            {t('Pipette (I / Hold Alt)')}
           </div>
         </button>
 
@@ -127,7 +131,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
         <button
           type="button"
           onClick={() => onSelectTool('liquify')}
-          title="Liquify Tool (J)"
+          title={t('Liquify Tool (J)')}
           className={`w-10 h-10 rounded-ui-sm flex items-center justify-center transition-colors relative group cursor-pointer ${
             currentTool === 'liquify'
               ? 'bg-ui-control-active border border-ui-default text-ui-accent'
@@ -136,7 +140,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
         >
           <LiquifyIcon className="w-5 h-5" />
           <div className="absolute left-12 bg-ui-elevated text-ui-primary text-xs px-2 py-1 rounded-ui-sm border border-ui-default shadow-ui-floating opacity-0 pointer-events-none group-hover:opacity-100 transition-opacity whitespace-nowrap z-50">
-            Liquify (J)
+            {t('Liquify (J)')}
           </div>
         </button>
       </div>
@@ -149,7 +153,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
           {/* Secondary Color Swatch (bottom-right) */}
           <div
             onClick={onSwapColors}
-            title={`Secondary Color: ${secondaryColor} (Click or press X to swap)`}
+            title={t('Secondary Color: {color} (Click or press X to swap)', { color: secondaryColor })}
             className="absolute bottom-0 right-0 w-6 h-6 rounded-ui-xs border border-ui-default cursor-pointer hover:border-ui-strong shadow-sm z-0"
             style={{ backgroundColor: secondaryColor }}
           />
@@ -163,7 +167,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                 onSwapColors();
               }
             }}
-            title={`Primary Active Color: ${primaryColor} (Click to select/swap)`}
+            title={t('Primary Active Color: {color} (Click to select/swap)', { color: primaryColor })}
             className={`absolute top-0 left-0 w-6 h-6 rounded-ui-xs cursor-pointer transition-all z-10 ${
               !isTransparentColor
                 ? 'border border-ui-accent ring-1 ring-ui-accent-border'
@@ -176,7 +180,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
         {/* Transparent Color Swatch */}
         <div
           onClick={onToggleTransparentColor}
-          title="Transparent Ink / Color (C) - Brush as textured eraser"
+          title={t('Transparent Ink / Color (C) - Brush as textured eraser')}
           className={`w-7 h-3.5 rounded-ui-xs border cursor-pointer relative overflow-hidden transition-all ${
             isTransparentColor
               ? 'border-ui-accent ring-1 ring-ui-accent-border'
@@ -195,7 +199,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
         <button
           type="button"
           onClick={onSwapColors}
-          title="Swap Colors (X)"
+          title={t('Swap Colors (X)')}
           className="p-1 text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover rounded-ui-sm transition-colors cursor-pointer"
         >
           <ArrowLeftRight className="w-3.5 h-3.5" />

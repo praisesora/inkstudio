@@ -71,6 +71,7 @@ import {
   workspaceStoreActions,
 } from '../stores';
 import { ScrubSlider } from './ui';
+import { isImeComposing, useI18n } from '../i18n';
 
 export interface ToolOptionsBarProps {
   /** Optional override to force visibility (useful in isolated tests/previews). */
@@ -228,6 +229,7 @@ const compactSelectClass =
  * only updates this row and never touches Header, DockWorkspace, or Layers.
  */
 const BrushOptionsSegment: React.FC<{ tool: ToolType }> = React.memo(({ tool }) => {
+  const { t, tc, td } = useI18n();
   const brushSettings = useToolStore((s) => s.brushSettings);
   const activePresetId = useToolStore((s) => s.activePresetId);
   const isTransparentColor = useToolStore((s) => s.isTransparentColor);
@@ -274,6 +276,7 @@ const BrushOptionsSegment: React.FC<{ tool: ToolType }> = React.memo(({ tool }) 
       setPickerOpen(false);
     };
     const onKey = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
       if (e.key === 'Escape') setPickerOpen(false);
     };
     window.addEventListener('mousedown', onOutside);
@@ -290,21 +293,29 @@ const BrushOptionsSegment: React.FC<{ tool: ToolType }> = React.memo(({ tool }) 
   );
 
   const activeBrushName = useMemo(() => {
-    if (isEraser) return 'Eraser';
-    if (brushSettings.brushName?.trim()) return brushSettings.brushName.trim();
+    if (isEraser) return t('Eraser');
+    if (brushSettings.brushName?.trim()) return td(brushSettings.brushName.trim(), 'brushName');
     const builtin = ALL_BUILTIN_BRUSHES.find((b) => b.id === normalizedPresetId);
-    if (builtin) return builtin.name;
+    if (builtin) return td(builtin.name, 'brushName');
     const custom = customBrushes.find((b) => b.id === normalizedPresetId);
     if (custom) return custom.name;
-    return String(normalizedPresetId || 'Brush');
-  }, [brushSettings.brushName, customBrushes, isEraser, normalizedPresetId]);
+    return td(String(normalizedPresetId || 'Brush'));
+  }, [brushSettings.brushName, customBrushes, isEraser, normalizedPresetId, t, td]);
 
   const filteredBrushes = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const items: Array<{ id: string; name: string; category: string; isCustom?: boolean }> = [];
     for (const b of ALL_BUILTIN_BRUSHES) {
       if (filterCat !== 'all' && filterCat !== b.category) continue;
-      if (q && !b.name.toLowerCase().includes(q) && !b.category.toLowerCase().includes(q)) continue;
+      if (
+        q &&
+        !b.name.toLowerCase().includes(q) &&
+        !td(b.name, 'brushName').toLowerCase().includes(q) &&
+        !b.category.toLowerCase().includes(q) &&
+        !td(b.category, 'brushCategory').toLowerCase().includes(q)
+      ) {
+        continue;
+      }
       items.push({ id: b.id, name: b.name, category: b.category });
     }
     if (filterCat === 'all' || filterCat === 'custom') {
@@ -314,7 +325,7 @@ const BrushOptionsSegment: React.FC<{ tool: ToolType }> = React.memo(({ tool }) 
       }
     }
     return items;
-  }, [customBrushes, filterCat, searchQuery]);
+  }, [customBrushes, filterCat, searchQuery, td]);
 
   const handleSelectBrushPreset = useCallback(
     (presetId: string) => {
@@ -341,7 +352,7 @@ const BrushOptionsSegment: React.FC<{ tool: ToolType }> = React.memo(({ tool }) 
         type="button"
         data-testid="tool-options-brush-picker"
         aria-expanded={pickerOpen}
-        title={`Active Brush: ${activeBrushName} — Click to switch preset`}
+        title={t('Active Brush: {name} — Click to switch preset', { name: activeBrushName })}
         onClick={() => {
           setPickerOpen((prev) => {
             if (!prev) {
@@ -386,8 +397,8 @@ const BrushOptionsSegment: React.FC<{ tool: ToolType }> = React.memo(({ tool }) 
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search brushes..."
-                aria-label="Search brush presets"
+                placeholder={t('Search brushes...')}
+                aria-label={t('Search brush presets')}
                 className="w-full h-6 pl-6 pr-2 rounded-ui-xs bg-ui-input border border-ui-subtle text-[10.5px] text-ui-primary"
               />
             </div>
@@ -404,14 +415,16 @@ const BrushOptionsSegment: React.FC<{ tool: ToolType }> = React.memo(({ tool }) 
                       : 'text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover'
                   }`}
                 >
-                  {cat.label}
+                  {t(cat.label)}
                 </button>
               ))}
             </div>
 
             <div className="max-h-56 overflow-y-auto space-y-0.5 pr-0.5">
               {filteredBrushes.length === 0 ? (
-                <div className="py-3 text-center text-[10px] text-ui-muted">No matching brushes</div>
+                <div className="py-3 text-center text-[10px] text-ui-muted">
+                  {t('No matching brushes')}
+                </div>
               ) : (
                 filteredBrushes.map((item) => {
                   const isCurrent = !isEraser && item.id === normalizedPresetId;
@@ -426,9 +439,9 @@ const BrushOptionsSegment: React.FC<{ tool: ToolType }> = React.memo(({ tool }) 
                           : 'text-ui-secondary hover:bg-ui-control-hover hover:text-ui-primary'
                       }`}
                     >
-                      <span className="truncate">{item.name}</span>
+                      <span className="truncate">{item.isCustom ? item.name : td(item.name, 'brushName')}</span>
                       <span className="text-[9px] uppercase font-ui-mono text-ui-muted shrink-0">
-                        {item.isCustom ? 'Custom' : item.category}
+                        {item.isCustom ? t('Custom') : td(item.category, 'brushCategory')}
                       </span>
                     </button>
                   );
@@ -444,9 +457,9 @@ const BrushOptionsSegment: React.FC<{ tool: ToolType }> = React.memo(({ tool }) 
         <>
           <BarDivider />
           <label className="flex items-center gap-1 shrink-0">
-            <span className="text-[10px] text-ui-muted">Mode</span>
+            <span className="text-[10px] text-ui-muted">{t('Mode')}</span>
             <select
-              aria-label="Brush Blend Mode"
+              aria-label={t('Brush Blend Mode')}
               data-testid="tool-options-blend-mode"
               value={combineMode}
               onChange={(e) =>
@@ -458,7 +471,7 @@ const BrushOptionsSegment: React.FC<{ tool: ToolType }> = React.memo(({ tool }) 
             >
               {BRUSH_COMBINE_OPTIONS.map((opt) => (
                 <option key={opt.value} value={opt.value}>
-                  {opt.label}
+                  {tc('blendMode', opt.label)}
                 </option>
               ))}
             </select>
@@ -472,7 +485,7 @@ const BrushOptionsSegment: React.FC<{ tool: ToolType }> = React.memo(({ tool }) 
       <div className="w-[118px] shrink-0">
         <ScrubSlider
           data-testid="tool-options-size-slider"
-          label="Size"
+          label={t('Size')}
           size="xs"
           variant="size"
           logarithmic
@@ -491,7 +504,7 @@ const BrushOptionsSegment: React.FC<{ tool: ToolType }> = React.memo(({ tool }) 
       <div className="w-[104px] shrink-0">
         <ScrubSlider
           data-testid="tool-options-opacity-slider"
-          label="Opacity"
+          label={t('Opacity')}
           size="xs"
           variant="opacity"
           min={1}
@@ -508,7 +521,7 @@ const BrushOptionsSegment: React.FC<{ tool: ToolType }> = React.memo(({ tool }) 
       <div className="w-[96px] shrink-0">
         <ScrubSlider
           data-testid="tool-options-flow-slider"
-          label="Flow"
+          label={t('Flow')}
           size="xs"
           variant="opacity"
           min={1}
@@ -527,7 +540,7 @@ const BrushOptionsSegment: React.FC<{ tool: ToolType }> = React.memo(({ tool }) 
       <div className="w-[92px] shrink-0">
         <ScrubSlider
           data-testid="tool-options-stab-slider"
-          label="Stab"
+          label={t('Stab')}
           size="xs"
           min={0}
           max={100}
@@ -544,8 +557,8 @@ const BrushOptionsSegment: React.FC<{ tool: ToolType }> = React.memo(({ tool }) 
       <ToggleChip
         data-testid="tool-options-pressure-toggle"
         active={Boolean(brushSettings.usePressure)}
-        label="Pressure"
-        title="Toggle Stylus Pressure Sensitivity"
+        label={t('Pressure')}
+        title={t('Toggle Stylus Pressure Sensitivity')}
         onClick={() =>
           toolStoreActions.updateBrushSettings({ usePressure: !brushSettings.usePressure })
         }
@@ -554,8 +567,8 @@ const BrushOptionsSegment: React.FC<{ tool: ToolType }> = React.memo(({ tool }) 
       <ToggleChip
         data-testid="tool-options-smoothing-toggle"
         active={Boolean(brushSettings.smoothing)}
-        label="Smooth"
-        title="Toggle Bézier Stroke Smoothing"
+        label={t('Smooth')}
+        title={t('Toggle Bézier Stroke Smoothing')}
         onClick={() =>
           toolStoreActions.updateBrushSettings({ smoothing: !brushSettings.smoothing })
         }
@@ -565,8 +578,8 @@ const BrushOptionsSegment: React.FC<{ tool: ToolType }> = React.memo(({ tool }) 
         <ToggleChip
           data-testid="tool-options-transparent-toggle"
           active={isTransparentColor}
-          label="Erase Ink"
-          title="Paint with Transparent Ink (C)"
+          label={t('Erase Ink')}
+          title={t('Paint with Transparent Ink (C)')}
           onClick={() => toolStoreActions.toggleTransparentColor()}
         />
       )}
@@ -578,8 +591,8 @@ const BrushOptionsSegment: React.FC<{ tool: ToolType }> = React.memo(({ tool }) 
           <ActionChip
             data-testid="tool-options-brush-studio-btn"
             icon={<Sliders className="w-3 h-3 text-ui-accent" />}
-            label="Brush Studio"
-            title="Open Full Brush Studio"
+            label={t('Brush Studio')}
+            title={t('Open Full Brush Studio')}
             onClick={() => uiStoreActions.setBrushStudioModalOpen(true)}
           />
         </>
@@ -590,6 +603,7 @@ const BrushOptionsSegment: React.FC<{ tool: ToolType }> = React.memo(({ tool }) 
 BrushOptionsSegment.displayName = 'BrushOptionsSegment';
 
 const FillOptionsSegment: React.FC = React.memo(() => {
+  const { t, tc } = useI18n();
   const fillSettings = useToolStore((s) => s.fillSettings);
   const isTransparentColor = useToolStore((s) => s.isTransparentColor);
   const method = fillSettings.method ?? 'refer-all';
@@ -597,9 +611,9 @@ const FillOptionsSegment: React.FC = React.memo(() => {
 
   return (
     <>
-      <ToolLabelBadge icon={<PaintBucket className="w-3 h-3" />} label="Fill" />
+      <ToolLabelBadge icon={<PaintBucket className="w-3 h-3" />} label={t('Fill')} />
       <select
-        aria-label="Fill Method"
+        aria-label={t('Fill Method')}
         data-testid="tool-options-fill-method"
         value={method}
         onChange={(e) => toolStoreActions.updateFillSettings({ method: e.target.value as FillMethod })}
@@ -607,7 +621,7 @@ const FillOptionsSegment: React.FC = React.memo(() => {
       >
         {FILL_METHOD_OPTIONS.map((opt) => (
           <option key={opt.value} value={opt.value}>
-            {opt.label}
+            {t(opt.label)}
           </option>
         ))}
       </select>
@@ -617,7 +631,7 @@ const FillOptionsSegment: React.FC = React.memo(() => {
       {method === 'paint-unfilled' && (
         <div className="w-[104px] shrink-0">
           <ScrubSlider
-            label="Size"
+            label={t('Size')}
             size="xs"
             variant="size"
             logarithmic
@@ -634,7 +648,7 @@ const FillOptionsSegment: React.FC = React.memo(() => {
 
       <div className="w-[102px] shrink-0">
         <ScrubSlider
-          label="Opacity"
+          label={t('Opacity')}
           size="xs"
           variant="opacity"
           min={1}
@@ -651,7 +665,7 @@ const FillOptionsSegment: React.FC = React.memo(() => {
         <>
           <div className="w-[100px] shrink-0">
             <ScrubSlider
-              label="Tol"
+              label={t('Tol')}
               size="xs"
               min={0}
               max={100}
@@ -664,7 +678,7 @@ const FillOptionsSegment: React.FC = React.memo(() => {
 
           <div className="w-[96px] shrink-0">
             <ScrubSlider
-              label="Gap"
+              label={t('Gap')}
               size="xs"
               min={0}
               max={isSmart ? 40 : 20}
@@ -680,7 +694,7 @@ const FillOptionsSegment: React.FC = React.memo(() => {
 
           <div className="w-[98px] shrink-0">
             <ScrubSlider
-              label="Scale"
+              label={tc('fill', 'Scale')}
               size="xs"
               min={-20}
               max={20}
@@ -702,7 +716,7 @@ const FillOptionsSegment: React.FC = React.memo(() => {
 
       <ToggleChip
         active={fillSettings.antiAlias ?? true}
-        label="Anti-Alias"
+        label={t('Anti-Alias')}
         onClick={() =>
           toolStoreActions.updateFillSettings({ antiAlias: !(fillSettings.antiAlias ?? true) })
         }
@@ -711,7 +725,7 @@ const FillOptionsSegment: React.FC = React.memo(() => {
       {(method === 'lasso' || method === 'enclose-and-fill') && (
         <ToggleChip
           active={isTransparentColor}
-          label="Erase"
+          label={t('Erase')}
           onClick={() => toolStoreActions.toggleTransparentColor()}
         />
       )}
@@ -736,6 +750,7 @@ const SelectionOptionsSegment: React.FC<{
     onExpandSelection,
     onFeatherSelection,
   }) => {
+    const { t } = useI18n();
     const wandSettings = useToolStore((s) => s.wandSettings);
     const brushSize = useToolStore((s) => s.brushSettings.size);
 
@@ -749,7 +764,7 @@ const SelectionOptionsSegment: React.FC<{
 
     return (
       <>
-        <ToolLabelBadge icon={<SquareDashed className="w-3 h-3" />} label="Select" />
+        <ToolLabelBadge icon={<SquareDashed className="w-3 h-3" />} label={t('Select')} />
         <div className="flex items-center gap-0.5 bg-ui-input border border-ui-subtle rounded-ui-xs p-0.5 shrink-0">
           {subTools.map((st) => (
             <button
@@ -762,7 +777,7 @@ const SelectionOptionsSegment: React.FC<{
                   : 'text-ui-muted hover:text-ui-primary'
               }`}
             >
-              {st.label}
+              {t(st.label)}
             </button>
           ))}
         </div>
@@ -772,7 +787,7 @@ const SelectionOptionsSegment: React.FC<{
             <BarDivider />
             <div className="w-[104px] shrink-0">
               <ScrubSlider
-                label="Tol"
+                label={t('Tol')}
                 size="xs"
                 min={0}
                 max={100}
@@ -784,21 +799,21 @@ const SelectionOptionsSegment: React.FC<{
             </div>
             <ToggleChip
               active={wandSettings.contiguous}
-              label="Contiguous"
+              label={t('Contiguous')}
               onClick={() =>
                 toolStoreActions.updateWandSettings({ contiguous: !wandSettings.contiguous })
               }
             />
             <ToggleChip
               active={wandSettings.antiAlias}
-              label="Anti-Alias"
+              label={t('Anti-Alias')}
               onClick={() =>
                 toolStoreActions.updateWandSettings({ antiAlias: !wandSettings.antiAlias })
               }
             />
             <ToggleChip
               active={wandSettings.referMode === 'all'}
-              label={wandSettings.referMode === 'all' ? 'Refer: All' : 'Refer: Active'}
+              label={wandSettings.referMode === 'all' ? t('Refer: All') : t('Refer: Active')}
               onClick={() =>
                 toolStoreActions.updateWandSettings({
                   referMode: wandSettings.referMode === 'all' ? 'active' : 'all',
@@ -813,7 +828,7 @@ const SelectionOptionsSegment: React.FC<{
             <BarDivider />
             <div className="w-[114px] shrink-0">
               <ScrubSlider
-                label="Size"
+                label={t('Size')}
                 size="xs"
                 variant="size"
                 logarithmic
@@ -832,22 +847,22 @@ const SelectionOptionsSegment: React.FC<{
         <BarDivider />
         <ActionChip
           icon={<Scaling className="w-3 h-3" />}
-          label="Transform"
-          title="Transform Selection (Ctrl+T)"
+          label={t('Transform')}
+          title={t('Transform Selection (Ctrl+T)')}
           onClick={onTransformSelection}
         />
-        <ActionChip label="Invert" title="Invert Selection" onClick={onInvertSelection} />
+        <ActionChip label={t('Invert')} title={t('Invert Selection')} onClick={onInvertSelection} />
         <ActionChip
-          label="Expand +5px"
-          title="Expand Selection by 5px"
+          label={t('Expand +5px')}
+          title={t('Expand Selection by 5px')}
           onClick={onExpandSelection ? () => onExpandSelection(5) : undefined}
         />
         <ActionChip
-          label="Feather"
-          title="Feather Selection (5px)"
+          label={t('Feather')}
+          title={t('Feather Selection (5px)')}
           onClick={onFeatherSelection ? () => onFeatherSelection(5) : undefined}
         />
-        <ActionChip label="Deselect" title="Deselect (Ctrl+D)" onClick={onDeselect} />
+        <ActionChip label={t('Deselect')} title={t('Deselect (Ctrl+D)')} onClick={onDeselect} />
       </>
     );
   }
@@ -855,11 +870,12 @@ const SelectionOptionsSegment: React.FC<{
 SelectionOptionsSegment.displayName = 'SelectionOptionsSegment';
 
 const GradientOptionsSegment: React.FC = React.memo(() => {
+  const { t, tc } = useI18n();
   const gs = useToolStore((s) => s.gradientSettings);
 
   return (
     <>
-      <ToolLabelBadge icon={<Sparkles className="w-3 h-3" />} label="Gradient" />
+      <ToolLabelBadge icon={<Sparkles className="w-3 h-3" />} label={t('Gradient')} />
       <div className="flex items-center gap-0.5 bg-ui-input border border-ui-subtle rounded-ui-xs p-0.5 shrink-0">
         {(['linear', 'radial', 'mesh'] as GradientType[]).map((gt) => (
           <button
@@ -872,7 +888,7 @@ const GradientOptionsSegment: React.FC = React.memo(() => {
                 : 'text-ui-muted hover:text-ui-primary'
             }`}
           >
-            {gt}
+            {tc('gradientType', gt)}
           </button>
         ))}
       </div>
@@ -881,7 +897,7 @@ const GradientOptionsSegment: React.FC = React.memo(() => {
 
       <div className="w-[104px] shrink-0">
         <ScrubSlider
-          label="Opacity"
+          label={t('Opacity')}
           size="xs"
           variant="opacity"
           min={1}
@@ -897,7 +913,7 @@ const GradientOptionsSegment: React.FC = React.memo(() => {
       {gs.type !== 'mesh' && (
         <>
           <select
-            aria-label="Gradient Repeat"
+            aria-label={t('Gradient Repeat')}
             value={gs.repeat}
             onChange={(e) =>
               toolStoreActions.updateGradientSettings({
@@ -906,13 +922,13 @@ const GradientOptionsSegment: React.FC = React.memo(() => {
             }
             className={compactSelectClass}
           >
-            <option value="none">Clamp</option>
-            <option value="repeat">Repeat</option>
-            <option value="mirror">Mirror</option>
+            <option value="none">{t('Clamp')}</option>
+            <option value="repeat">{t('Repeat')}</option>
+            <option value="mirror">{t('Mirror')}</option>
           </select>
 
           <select
-            aria-label="Gradient Blend Mode"
+            aria-label={t('Gradient Blend Mode')}
             value={gs.blendMode}
             onChange={(e) =>
               toolStoreActions.updateGradientSettings({
@@ -921,17 +937,17 @@ const GradientOptionsSegment: React.FC = React.memo(() => {
             }
             className={compactSelectClass}
           >
-            <option value="normal">Normal</option>
-            <option value="multiply">Multiply</option>
-            <option value="screen">Screen</option>
-            <option value="overlay">Overlay</option>
-            <option value="darken">Darken</option>
-            <option value="lighten">Lighten</option>
+            <option value="normal">{tc('blendMode', 'Normal')}</option>
+            <option value="multiply">{tc('blendMode', 'Multiply')}</option>
+            <option value="screen">{tc('blendMode', 'Screen')}</option>
+            <option value="overlay">{tc('blendMode', 'Overlay')}</option>
+            <option value="darken">{tc('blendMode', 'Darken')}</option>
+            <option value="lighten">{tc('blendMode', 'Lighten')}</option>
           </select>
 
           <ToggleChip
             active={gs.useForegroundBackground}
-            label="FG/BG"
+            label={t('FG/BG')}
             onClick={() =>
               toolStoreActions.updateGradientSettings({
                 useForegroundBackground: !gs.useForegroundBackground,
@@ -940,12 +956,12 @@ const GradientOptionsSegment: React.FC = React.memo(() => {
           />
           <ToggleChip
             active={gs.reverse}
-            label="Reverse"
+            label={t('Reverse')}
             onClick={() => toolStoreActions.updateGradientSettings({ reverse: !gs.reverse })}
           />
           <ToggleChip
             active={gs.dither}
-            label="Dither"
+            label={t('Dither')}
             onClick={() => toolStoreActions.updateGradientSettings({ dither: !gs.dither })}
           />
         </>
@@ -962,43 +978,47 @@ const TransformOptionsSegment: React.FC<{
   onFlipVertical?: () => void;
   onResetRotation?: () => void;
 }> = React.memo(
-  ({ tool, onTransformSelection, onFlipHorizontal, onFlipVertical, onResetRotation }) => (
-    <>
-      <ToolLabelBadge
-        icon={<Scaling className="w-3 h-3" />}
-        label={tool === 'object' ? 'Object' : 'Transform'}
-      />
-      <ActionChip
-        icon={<Scaling className="w-3 h-3 text-ui-accent" />}
-        label="Free Transform"
-        title="Start Free Transform (Ctrl+T)"
-        onClick={onTransformSelection}
-      />
-      <BarDivider />
-      <ActionChip
-        icon={<FlipHorizontal className="w-3 h-3" />}
-        label="Flip View H"
-        onClick={onFlipHorizontal}
-      />
-      <ActionChip
-        icon={<FlipVertical className="w-3 h-3" />}
-        label="Flip View V"
-        onClick={onFlipVertical}
-      />
-      <ActionChip
-        icon={<RotateCcw className="w-3 h-3" />}
-        label="Reset Angle"
-        onClick={onResetRotation}
-      />
-      <span className="text-[10px] text-ui-muted pl-1">
-        Shift: keep aspect · Enter: apply · Esc: cancel
-      </span>
-    </>
-  )
+  ({ tool, onTransformSelection, onFlipHorizontal, onFlipVertical, onResetRotation }) => {
+    const { t } = useI18n();
+    return (
+      <>
+        <ToolLabelBadge
+          icon={<Scaling className="w-3 h-3" />}
+          label={tool === 'object' ? t('Object') : t('Transform')}
+        />
+        <ActionChip
+          icon={<Scaling className="w-3 h-3 text-ui-accent" />}
+          label={t('Free Transform')}
+          title={t('Start Free Transform (Ctrl+T)')}
+          onClick={onTransformSelection}
+        />
+        <BarDivider />
+        <ActionChip
+          icon={<FlipHorizontal className="w-3 h-3" />}
+          label={t('Flip View H')}
+          onClick={onFlipHorizontal}
+        />
+        <ActionChip
+          icon={<FlipVertical className="w-3 h-3" />}
+          label={t('Flip View V')}
+          onClick={onFlipVertical}
+        />
+        <ActionChip
+          icon={<RotateCcw className="w-3 h-3" />}
+          label={t('Reset Angle')}
+          onClick={onResetRotation}
+        />
+        <span className="text-[10px] text-ui-muted pl-1">
+          {t('Shift: keep aspect · Enter: apply · Esc: cancel')}
+        </span>
+      </>
+    );
+  }
 );
 TransformOptionsSegment.displayName = 'TransformOptionsSegment';
 
 const TextOptionsSegment: React.FC = React.memo(() => {
+  const { t } = useI18n();
   const ts = useToolStore((s) => s.textSettings);
   const [systemFonts, setSystemFonts] = useState<string[]>([]);
   const fontOptions = useMemo(
@@ -1015,9 +1035,9 @@ const TextOptionsSegment: React.FC = React.memo(() => {
 
   return (
     <>
-      <ToolLabelBadge icon={<Type className="w-3 h-3" />} label="Text" />
+      <ToolLabelBadge icon={<Type className="w-3 h-3" />} label={t('Text')} />
       <select
-        aria-label="Font Family"
+        aria-label={t('Font Family')}
         value={ts.fontFamily}
         onFocus={handleLoadSystemFonts}
         onChange={(e) => toolStoreActions.updateTextSettings({ fontFamily: e.target.value })}
@@ -1033,7 +1053,7 @@ const TextOptionsSegment: React.FC = React.memo(() => {
 
       <div className="w-[100px] shrink-0">
         <ScrubSlider
-          label="Size"
+          label={t('Size')}
           size="xs"
           min={6}
           max={400}
@@ -1046,12 +1066,12 @@ const TextOptionsSegment: React.FC = React.memo(() => {
       </div>
 
       <label
-        title={`Text Color (${ts.color || '#ffffff'})`}
+        title={t('Text Color ({color})', { color: ts.color || '#ffffff' })}
         className="w-[22px] h-[22px] rounded-ui-xs border border-ui-subtle hover:border-ui-strong bg-ui-input flex items-center justify-center cursor-pointer shrink-0 overflow-hidden"
       >
         <input
           type="color"
-          aria-label="Text Color"
+          aria-label={t('Text Color')}
           value={ts.color || '#ffffff'}
           onChange={(e) => toolStoreActions.updateTextSettings({ color: e.target.value })}
           className="w-6 h-6 p-0 border-0 bg-transparent cursor-pointer"
@@ -1060,7 +1080,7 @@ const TextOptionsSegment: React.FC = React.memo(() => {
 
       <div className="w-[92px] shrink-0">
         <ScrubSlider
-          label="Lead"
+          label={t('Lead')}
           size="xs"
           min={0.7}
           max={3.0}
@@ -1073,7 +1093,7 @@ const TextOptionsSegment: React.FC = React.memo(() => {
 
       <div className="w-[92px] shrink-0">
         <ScrubSlider
-          label="Track"
+          label={t('Track')}
           size="xs"
           min={-10}
           max={40}
@@ -1090,21 +1110,21 @@ const TextOptionsSegment: React.FC = React.memo(() => {
       <ToggleChip
         active={ts.bold}
         label=""
-        title="Bold (Ctrl+B)"
+        title={t('Bold (Ctrl+B)')}
         icon={<Bold className="w-3 h-3" />}
         onClick={() => toolStoreActions.updateTextSettings({ bold: !ts.bold })}
       />
       <ToggleChip
         active={ts.italic}
         label=""
-        title="Italic (Ctrl+I)"
+        title={t('Italic (Ctrl+I)')}
         icon={<Italic className="w-3 h-3" />}
         onClick={() => toolStoreActions.updateTextSettings({ italic: !ts.italic })}
       />
       <ToggleChip
         active={Boolean(ts.underline)}
         label=""
-        title="Underline (Ctrl+U)"
+        title={t('Underline (Ctrl+U)')}
         icon={<Underline className="w-3 h-3" />}
         onClick={() => toolStoreActions.updateTextSettings({ underline: !ts.underline })}
       />
@@ -1112,15 +1132,15 @@ const TextOptionsSegment: React.FC = React.memo(() => {
       <div className="flex items-center gap-0.5 bg-ui-input border border-ui-subtle rounded-ui-xs p-0.5 shrink-0">
         {(
           [
-            { id: 'left', icon: <AlignLeft className="w-3 h-3" /> },
-            { id: 'center', icon: <AlignCenter className="w-3 h-3" /> },
-            { id: 'right', icon: <AlignRight className="w-3 h-3" /> },
+            { id: 'left', title: 'Align left', icon: <AlignLeft className="w-3 h-3" /> },
+            { id: 'center', title: 'Align center', icon: <AlignCenter className="w-3 h-3" /> },
+            { id: 'right', title: 'Align right', icon: <AlignRight className="w-3 h-3" /> },
           ] as const
         ).map((a) => (
           <button
             key={a.id}
             type="button"
-            title={`Align ${a.id}`}
+            title={t(a.title)}
             onClick={() => toolStoreActions.updateTextSettings({ align: a.id })}
             className={`w-5 h-[18px] rounded-[2px] flex items-center justify-center cursor-pointer transition-colors ${
               ts.align === a.id
@@ -1135,8 +1155,8 @@ const TextOptionsSegment: React.FC = React.memo(() => {
 
       <ToggleChip
         active={ts.writingMode === 'vertical-rl'}
-        label={ts.writingMode === 'vertical-rl' ? 'Vert' : 'Horiz'}
-        title="Toggle Horizontal / Vertical Writing Mode"
+        label={ts.writingMode === 'vertical-rl' ? t('Vert') : t('Horiz')}
+        title={t('Toggle Horizontal / Vertical Writing Mode')}
         onClick={() =>
           toolStoreActions.updateTextSettings({
             writingMode: ts.writingMode === 'vertical-rl' ? 'horizontal-tb' : 'vertical-rl',
@@ -1148,14 +1168,14 @@ const TextOptionsSegment: React.FC = React.memo(() => {
 
       <ToggleChip
         active={ts.outline}
-        label="Outline"
+        label={t('Outline')}
         onClick={() => toolStoreActions.updateTextSettings({ outline: !ts.outline })}
       />
       {ts.outline && (
         <>
           <div className="w-[88px] shrink-0">
             <ScrubSlider
-              label="Width"
+              label={t('Width')}
               size="xs"
               min={1}
               max={24}
@@ -1167,12 +1187,12 @@ const TextOptionsSegment: React.FC = React.memo(() => {
             />
           </div>
           <label
-            title={`Outline Color (${ts.outlineColor || '#000000'})`}
+            title={t('Outline Color ({color})', { color: ts.outlineColor || '#000000' })}
             className="w-[22px] h-[22px] rounded-ui-xs border border-ui-subtle hover:border-ui-strong bg-ui-input flex items-center justify-center cursor-pointer shrink-0 overflow-hidden"
           >
             <input
               type="color"
-              aria-label="Outline Color"
+              aria-label={t('Outline Color')}
               value={ts.outlineColor || '#000000'}
               onChange={(e) => toolStoreActions.updateTextSettings({ outlineColor: e.target.value })}
               className="w-6 h-6 p-0 border-0 bg-transparent cursor-pointer"
@@ -1182,8 +1202,8 @@ const TextOptionsSegment: React.FC = React.memo(() => {
       )}
 
       <ActionChip
-        label="Reset"
-        title="Reset to plain white text without outline"
+        label={t('Reset')}
+        title={t('Reset to plain white text without outline')}
         icon={<RotateCcw className="w-3 h-3" />}
         onClick={() => toolStoreActions.resetTextSettings()}
       />
@@ -1193,6 +1213,7 @@ const TextOptionsSegment: React.FC = React.memo(() => {
 TextOptionsSegment.displayName = 'TextOptionsSegment';
 
 const Scene3DOptionsSegment: React.FC = React.memo(() => {
+  const { t } = useI18n();
   const activeMode = use3DStore((s) => s.activeMode);
   const gizmoMode = use3DStore((s) => s.gizmoMode);
   const gizmoSpace = use3DStore((s) => s.gizmoSpace);
@@ -1206,19 +1227,19 @@ const Scene3DOptionsSegment: React.FC = React.memo(() => {
 
   return (
     <>
-      <ToolLabelBadge icon={<Box className="w-3 h-3" />} label="3D Stage" />
+      <ToolLabelBadge icon={<Box className="w-3 h-3" />} label={t('3D Stage')} />
       <select
-        aria-label="3D Tool Mode"
+        aria-label={t('3D Tool Mode')}
         value={activeMode}
         onChange={(e) => store3DActions.setActiveMode(e.target.value as Tool3DMode)}
         className={compactSelectClass}
       >
-        <option value="smart">Smart</option>
-        <option value="camera-orbit">Camera Orbit</option>
-        <option value="camera-pan">Camera Pan</option>
-        <option value="model-rotate">Model Rotate</option>
-        <option value="model-move">Model Move</option>
-        <option value="model-scale">Model Scale</option>
+        <option value="smart">{t('Smart')}</option>
+        <option value="camera-orbit">{t('Camera Orbit')}</option>
+        <option value="camera-pan">{t('Camera Pan')}</option>
+        <option value="model-rotate">{t('Model Rotate')}</option>
+        <option value="model-move">{t('Model Move')}</option>
+        <option value="model-scale">{t('Model Scale')}</option>
       </select>
 
       <div className="flex items-center gap-0.5 bg-ui-input border border-ui-subtle rounded-ui-xs p-0.5 shrink-0">
@@ -1239,36 +1260,36 @@ const Scene3DOptionsSegment: React.FC = React.memo(() => {
                 : 'text-ui-muted hover:text-ui-primary'
             }`}
           >
-            {g.label}
+            {t(g.label)}
           </button>
         ))}
       </div>
 
       <ToggleChip
         active={gizmoSpace === 'world'}
-        label={gizmoSpace === 'world' ? 'World' : 'Local'}
-        title="Toggle Gizmo Coordinate Space"
+        label={gizmoSpace === 'world' ? t('World') : t('Local')}
+        title={t('Toggle Gizmo Coordinate Space')}
         onClick={() => store3DActions.setGizmoSpace(gizmoSpace === 'world' ? 'local' : 'world')}
       />
 
       <BarDivider />
 
       <select
-        aria-label="3D Shading"
+        aria-label={t('3D Shading')}
         value={shadingMode}
         onChange={(e) => store3DActions.setShadingMode(e.target.value as Shading3DMode)}
         className={compactSelectClass}
       >
-        <option value="shaded">Shaded</option>
-        <option value="smooth">Smooth</option>
-        <option value="toon">Toon</option>
-        <option value="wireframe">Wireframe</option>
-        <option value="silhouette">Silhouette</option>
+        <option value="shaded">{t('Shaded')}</option>
+        <option value="smooth">{t('Smooth')}</option>
+        <option value="toon">{t('Toon')}</option>
+        <option value="wireframe">{t('Wireframe')}</option>
+        <option value="silhouette">{t('Silhouette')}</option>
       </select>
 
       <div className="w-[96px] shrink-0">
         <ScrubSlider
-          label="Opacity"
+          label={t('Opacity')}
           size="xs"
           variant="opacity"
           min={10}
@@ -1283,7 +1304,7 @@ const Scene3DOptionsSegment: React.FC = React.memo(() => {
 
       <div className="w-[86px] shrink-0">
         <ScrubSlider
-          label="FOV"
+          label={t('FOV')}
           size="xs"
           min={18}
           max={95}
@@ -1300,23 +1321,23 @@ const Scene3DOptionsSegment: React.FC = React.memo(() => {
       <ToggleChip
         active={snapEnabled}
         icon={<Magnet className="w-3 h-3" />}
-        label="Snap"
+        label={t('Snap')}
         onClick={() => store3DActions.setSnapEnabled(!snapEnabled)}
       />
       <ToggleChip
         active={showGrid}
         icon={<Grid3x3 className="w-3 h-3" />}
-        label="Grid"
+        label={t('Grid')}
         onClick={() => store3DActions.setShowGrid(!showGrid)}
       />
       <ToggleChip
         active={toonOutline}
-        label="Outline"
+        label={t('Outline')}
         onClick={() => store3DActions.setToonOutline(!toonOutline)}
       />
       <ToggleChip
         active={isReferenceVisible}
-        label="Visible"
+        label={t('Visible')}
         onClick={() => store3DActions.toggleReferenceVisible()}
       />
     </>
@@ -1325,19 +1346,20 @@ const Scene3DOptionsSegment: React.FC = React.memo(() => {
 Scene3DOptionsSegment.displayName = 'Scene3DOptionsSegment';
 
 const ShapeOptionsSegment: React.FC = React.memo(() => {
+  const { t, tc } = useI18n();
   const ss = useToolStore((s) => s.shapeSettings);
   return (
     <>
-      <ToolLabelBadge icon={<Shapes className="w-3 h-3" />} label="Shape" />
+      <ToolLabelBadge icon={<Shapes className="w-3 h-3" />} label={t('Shape')} />
       <select
-        aria-label="Shape Type"
+        aria-label={t('Shape Type')}
         value={ss.shape}
         onChange={(e) => toolStoreActions.updateShapeSettings({ shape: e.target.value as ShapeKind })}
         className={compactSelectClass}
       >
         {SHAPE_KIND_OPTIONS.map((opt) => (
           <option key={opt.value} value={opt.value}>
-            {opt.label}
+            {t(opt.label)}
           </option>
         ))}
       </select>
@@ -1353,14 +1375,14 @@ const ShapeOptionsSegment: React.FC = React.memo(() => {
                 : 'text-ui-muted hover:text-ui-primary'
             }`}
           >
-            {m}
+            {tc('shapeDrawMode', m)}
           </button>
         ))}
       </div>
       <BarDivider />
       <div className="w-[100px] shrink-0">
         <ScrubSlider
-          label="Stroke"
+          label={tc('layerStyle', 'Stroke')}
           size="xs"
           min={1}
           max={100}
@@ -1373,7 +1395,7 @@ const ShapeOptionsSegment: React.FC = React.memo(() => {
       </div>
       <div className="w-[100px] shrink-0">
         <ScrubSlider
-          label="Opacity"
+          label={t('Opacity')}
           size="xs"
           variant="opacity"
           min={1}
@@ -1387,7 +1409,7 @@ const ShapeOptionsSegment: React.FC = React.memo(() => {
       </div>
       <ToggleChip
         active={ss.antiAlias}
-        label="Anti-Alias"
+        label={t('Anti-Alias')}
         onClick={() => toolStoreActions.updateShapeSettings({ antiAlias: !ss.antiAlias })}
       />
     </>
@@ -1396,10 +1418,11 @@ const ShapeOptionsSegment: React.FC = React.memo(() => {
 ShapeOptionsSegment.displayName = 'ShapeOptionsSegment';
 
 const PenOptionsSegment: React.FC = React.memo(() => {
+  const { t, tc } = useI18n();
   const ps = useToolStore((s) => s.penSettings);
   return (
     <>
-      <ToolLabelBadge icon={<PenTool className="w-3 h-3" />} label="Pen" />
+      <ToolLabelBadge icon={<PenTool className="w-3 h-3" />} label={t('Pen')} />
       <div className="flex items-center gap-0.5 bg-ui-input border border-ui-subtle rounded-ui-xs p-0.5 shrink-0">
         {(['draw', 'edit'] as PenToolMode[]).map((m) => (
           <button
@@ -1412,14 +1435,14 @@ const PenOptionsSegment: React.FC = React.memo(() => {
                 : 'text-ui-muted hover:text-ui-primary'
             }`}
           >
-            {m}
+            {tc('penMode', m)}
           </button>
         ))}
       </div>
       <BarDivider />
       <div className="w-[100px] shrink-0">
         <ScrubSlider
-          label="Width"
+          label={t('Width')}
           size="xs"
           min={1}
           max={80}
@@ -1432,7 +1455,7 @@ const PenOptionsSegment: React.FC = React.memo(() => {
       </div>
       <div className="w-[100px] shrink-0">
         <ScrubSlider
-          label="Opacity"
+          label={t('Opacity')}
           size="xs"
           variant="opacity"
           min={1}
@@ -1446,12 +1469,12 @@ const PenOptionsSegment: React.FC = React.memo(() => {
       </div>
       <ToggleChip
         active={ps.strokeEnabled}
-        label="Stroke"
+        label={tc('layerStyle', 'Stroke')}
         onClick={() => toolStoreActions.updatePenSettings({ strokeEnabled: !ps.strokeEnabled })}
       />
       <ToggleChip
         active={ps.fillEnabled}
-        label="Fill"
+        label={t('Fill')}
         onClick={() => toolStoreActions.updatePenSettings({ fillEnabled: !ps.fillEnabled })}
       />
     </>
@@ -1460,26 +1483,27 @@ const PenOptionsSegment: React.FC = React.memo(() => {
 PenOptionsSegment.displayName = 'PenOptionsSegment';
 
 const LiquifyOptionsSegment: React.FC = React.memo(() => {
+  const { t } = useI18n();
   const ls = useToolStore((s) => s.liquifySettings);
   return (
     <>
-      <ToolLabelBadge icon={<Waves className="w-3 h-3" />} label="Liquify" />
+      <ToolLabelBadge icon={<Waves className="w-3 h-3" />} label={t('Liquify')} />
       <select
-        aria-label="Liquify Mode"
+        aria-label={t('Liquify Mode')}
         value={ls.mode}
         onChange={(e) => toolStoreActions.updateLiquifySettings({ mode: e.target.value as LiquifyMode })}
         className={compactSelectClass}
       >
         {LIQUIFY_MODE_OPTIONS.map((opt) => (
           <option key={opt.value} value={opt.value}>
-            {opt.label}
+            {t(opt.label)}
           </option>
         ))}
       </select>
       <BarDivider />
       <div className="w-[108px] shrink-0">
         <ScrubSlider
-          label="Size"
+          label={t('Size')}
           size="xs"
           variant="size"
           logarithmic
@@ -1494,7 +1518,7 @@ const LiquifyOptionsSegment: React.FC = React.memo(() => {
       </div>
       <div className="w-[104px] shrink-0">
         <ScrubSlider
-          label="Strength"
+          label={t('Strength')}
           size="xs"
           min={1}
           max={100}
@@ -1507,7 +1531,7 @@ const LiquifyOptionsSegment: React.FC = React.memo(() => {
       </div>
       <div className="w-[100px] shrink-0">
         <ScrubSlider
-          label="Hardness"
+          label={t('Hardness')}
           size="xs"
           min={0}
           max={100}
@@ -1520,7 +1544,7 @@ const LiquifyOptionsSegment: React.FC = React.memo(() => {
       </div>
       <ToggleChip
         active={Boolean(ls.multiLayer)}
-        label="Multi-Layer"
+        label={t('Multi-Layer')}
         onClick={() => toolStoreActions.updateLiquifySettings({ multiLayer: !ls.multiLayer })}
       />
     </>
@@ -1529,26 +1553,27 @@ const LiquifyOptionsSegment: React.FC = React.memo(() => {
 LiquifyOptionsSegment.displayName = 'LiquifyOptionsSegment';
 
 const RetouchOptionsSegment: React.FC = React.memo(() => {
+  const { t } = useI18n();
   const rs = useToolStore((s) => s.retouchSettings);
   return (
     <>
-      <ToolLabelBadge icon={<Sparkles className="w-3 h-3" />} label="Retouch" />
+      <ToolLabelBadge icon={<Sparkles className="w-3 h-3" />} label={t('Retouch')} />
       <select
-        aria-label="Retouch Mode"
+        aria-label={t('Retouch Mode')}
         value={rs.mode}
         onChange={(e) => toolStoreActions.updateRetouchSettings({ mode: e.target.value as RetouchMode })}
         className={compactSelectClass}
       >
         {RETOUCH_MODE_OPTIONS.map((opt) => (
           <option key={opt.value} value={opt.value}>
-            {opt.label}
+            {t(opt.label)}
           </option>
         ))}
       </select>
       <BarDivider />
       <div className="w-[106px] shrink-0">
         <ScrubSlider
-          label="Size"
+          label={t('Size')}
           size="xs"
           variant="size"
           logarithmic
@@ -1563,7 +1588,7 @@ const RetouchOptionsSegment: React.FC = React.memo(() => {
       </div>
       <div className="w-[104px] shrink-0">
         <ScrubSlider
-          label="Strength"
+          label={t('Strength')}
           size="xs"
           min={1}
           max={100}
@@ -1576,7 +1601,7 @@ const RetouchOptionsSegment: React.FC = React.memo(() => {
       </div>
       <div className="w-[100px] shrink-0">
         <ScrubSlider
-          label="Hardness"
+          label={t('Hardness')}
           size="xs"
           min={0}
           max={100}
@@ -1589,7 +1614,7 @@ const RetouchOptionsSegment: React.FC = React.memo(() => {
       </div>
       <ToggleChip
         active={rs.usePressure}
-        label="Pressure"
+        label={t('Pressure')}
         onClick={() => toolStoreActions.updateRetouchSettings({ usePressure: !rs.usePressure })}
       />
     </>
@@ -1598,6 +1623,7 @@ const RetouchOptionsSegment: React.FC = React.memo(() => {
 RetouchOptionsSegment.displayName = 'RetouchOptionsSegment';
 
 const MiscToolOptionsSegment: React.FC<{ tool: ToolType }> = React.memo(({ tool }) => {
+  const { t, tc } = useI18n();
   const frameSettings = useToolStore((s) => s.frameSettings);
   const balloonSettings = useToolStore((s) => s.balloonSettings);
   const vectorEditSettings = useToolStore((s) => s.vectorEditSettings);
@@ -1605,10 +1631,10 @@ const MiscToolOptionsSegment: React.FC<{ tool: ToolType }> = React.memo(({ tool 
   if (tool === 'frame') {
     return (
       <>
-        <ToolLabelBadge icon={<Shapes className="w-3 h-3" />} label="Frame" />
+        <ToolLabelBadge icon={<Shapes className="w-3 h-3" />} label={t('Frame')} />
         <div className="w-[104px] shrink-0">
           <ScrubSlider
-            label="Border"
+            label={t('Border')}
             size="xs"
             min={1}
             max={30}
@@ -1621,7 +1647,7 @@ const MiscToolOptionsSegment: React.FC<{ tool: ToolType }> = React.memo(({ tool 
         </div>
         <ToggleChip
           active={frameSettings.fillBackground}
-          label="Fill Paper"
+          label={t('Fill Paper')}
           onClick={() =>
             toolStoreActions.updateFrameSettings({ fillBackground: !frameSettings.fillBackground })
           }
@@ -1633,10 +1659,10 @@ const MiscToolOptionsSegment: React.FC<{ tool: ToolType }> = React.memo(({ tool 
   if (tool === 'balloon') {
     return (
       <>
-        <ToolLabelBadge icon={<Type className="w-3 h-3" />} label="Balloon" />
+        <ToolLabelBadge icon={<Type className="w-3 h-3" />} label={t('Balloon')} />
         <div className="w-[104px] shrink-0">
           <ScrubSlider
-            label="Stroke"
+            label={tc('layerStyle', 'Stroke')}
             size="xs"
             min={1}
             max={20}
@@ -1649,7 +1675,7 @@ const MiscToolOptionsSegment: React.FC<{ tool: ToolType }> = React.memo(({ tool 
         </div>
         <div className="w-[98px] shrink-0">
           <ScrubSlider
-            label="Font"
+            label={t('Font')}
             size="xs"
             min={10}
             max={96}
@@ -1662,7 +1688,7 @@ const MiscToolOptionsSegment: React.FC<{ tool: ToolType }> = React.memo(({ tool 
         </div>
         <ToggleChip
           active={balloonSettings.vertical}
-          label="Vertical"
+          label={t('Vertical')}
           onClick={() =>
             toolStoreActions.updateBalloonSettings({ vertical: !balloonSettings.vertical })
           }
@@ -1674,10 +1700,10 @@ const MiscToolOptionsSegment: React.FC<{ tool: ToolType }> = React.memo(({ tool 
   if (tool === 'vector-edit') {
     return (
       <>
-        <ToolLabelBadge icon={<Spline className="w-3 h-3" />} label="Correct Line" />
+        <ToolLabelBadge icon={<Spline className="w-3 h-3" />} label={t('Correct Line')} />
         <div className="w-[106px] shrink-0">
           <ScrubSlider
-            label="Radius"
+            label={t('Radius')}
             size="xs"
             min={5}
             max={160}
@@ -1694,9 +1720,11 @@ const MiscToolOptionsSegment: React.FC<{ tool: ToolType }> = React.memo(({ tool 
 
   return (
     <>
-      <ToolLabelBadge icon={<Pipette className="w-3 h-3" />} label="Eyedropper" />
+      <ToolLabelBadge icon={<Pipette className="w-3 h-3" />} label={t('Eyedropper')} />
       <span className="text-[10.5px] text-ui-muted">
-        Click or drag on canvas to sample color · Hold Alt with any brush for temporary eyedropper
+        {t(
+          'Click or drag on canvas to sample color · Hold Alt with any brush for temporary eyedropper'
+        )}
       </span>
     </>
   );
@@ -1714,6 +1742,7 @@ const ToolOptionsBarInner: React.FC<Omit<ToolOptionsBarProps, 'forceVisible'>> =
     onFlipVertical,
     onResetRotation,
   }) => {
+    const { t } = useI18n();
     const tool = useToolStore((s) => s.tool);
 
     const renderToolSegment = () => {
@@ -1779,7 +1808,7 @@ const ToolOptionsBarInner: React.FC<Omit<ToolOptionsBarProps, 'forceVisible'>> =
     return (
       <div
         role="toolbar"
-        aria-label="Contextual Tool Options"
+        aria-label={t('Contextual Tool Options')}
         data-testid="tool-options-bar"
         data-chrome-bar="options"
         data-active-tool={tool}
@@ -1791,8 +1820,8 @@ const ToolOptionsBarInner: React.FC<Omit<ToolOptionsBarProps, 'forceVisible'>> =
           type="button"
           data-testid="tool-options-bar-close"
           onClick={() => workspaceStoreActions.setShowToolOptionsBar(false)}
-          title="Hide Tool Options Bar (Window → Tool Options Bar)"
-          aria-label="Hide Tool Options Bar"
+          title={t('Hide Tool Options Bar (Window → Tool Options Bar)')}
+          aria-label={t('Hide Tool Options Bar')}
           className="w-5 h-5 rounded-ui-xs flex items-center justify-center text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover transition-colors shrink-0 cursor-pointer"
         >
           <X className="w-3 h-3" />

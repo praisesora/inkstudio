@@ -4,6 +4,7 @@ import { documentStore } from '../utils/documentStore';
 import { performanceManager } from '../utils/performanceManager';
 import { multiplayerService } from './multiplayerService';
 import { applyScreentoneCPU } from '../utils/screentoneEngine';
+import { t, td } from '../i18n';
 
 export interface Bake3DOptions {
   scene: THREE.Scene;
@@ -156,8 +157,8 @@ export function createSafeWebGLRenderer(
 
   throw new Error(
     lastError instanceof Error
-      ? `WebGL initialization failed: ${lastError.message}`
-      : 'Unable to initialize a valid WebGL context for 3D rendering.'
+      ? t('WebGL initialization failed: {message}', { message: lastError.message })
+      : t('Unable to initialize a valid WebGL context for 3D rendering.')
   );
 }
 
@@ -345,7 +346,7 @@ export async function bake3DToRasterLayer(options: Bake3DOptions): Promise<Bake3
     camera,
     dimensions,
     activeRenderer,
-    layerName = '3D Layer',
+    layerName = t('3D Layer'),
     opacity = 1,
     blendMode = 'normal',
     disposeOnComplete = true,
@@ -420,7 +421,7 @@ export async function bake3DToRasterLayer(options: Bake3DOptions): Promise<Bake3
     if (!reusedActiveRenderer) {
       disposeThreeResources(null, offscreenRenderer);
     }
-    throw new Error('Unable to create 2D canvas context for 3D rasterization');
+    throw new Error(t('Unable to create 2D canvas context for 3D rasterization'));
   }
 
   ctx.drawImage(offscreenRenderer.domElement, 0, 0, targetWidth, targetHeight);
@@ -874,7 +875,8 @@ export async function bake3DToLineAndTone(options: Bake3DLTOptions): Promise<Bak
   // Group Folder Name Resolution
   const rawModelName = modelName || baseLayerName || 'Model';
   const cleanModelName = rawModelName.replace(/\.[^/.]+$/, '').trim();
-  const folderName = targetFolderName?.trim() || `3D Extraction [${cleanModelName}]`;
+  const folderName =
+    targetFolderName?.trim() || t('3D Extraction [{name}]', { name: td(cleanModelName) });
   const folderId = `folder-lt-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
 
   // 5. Posterize Diffuse Lighting into 1 to 4 Mutually Exclusive Manga Screentone Shadow Tiers
@@ -899,7 +901,7 @@ export async function bake3DToLineAndTone(options: Bake3DLTOptions): Promise<Bak
       density: toneDensities?.[0] ?? 0.45,
       frequency: toneFrequencies?.[0] ?? 60,
       angle: toneAngles?.[0] ?? 45,
-      name: '3D Tone (Deep)',
+      name: t('3D Tone (Deep)'),
     });
   } else if (resolvedToneCount === 2) {
     tierConfigs.push(
@@ -909,7 +911,7 @@ export async function bake3DToLineAndTone(options: Bake3DLTOptions): Promise<Bak
         density: toneDensities?.[0] ?? 0.20,
         frequency: toneFrequencies?.[0] ?? 60,
         angle: toneAngles?.[0] ?? 45,
-        name: '3D Tone 1 (Light)',
+        name: t('3D Tone 1 (Light)'),
       },
       {
         minLum: -1.0,
@@ -917,7 +919,7 @@ export async function bake3DToLineAndTone(options: Bake3DLTOptions): Promise<Bak
         density: toneDensities?.[1] ?? 0.45,
         frequency: toneFrequencies?.[1] ?? 60,
         angle: toneAngles?.[1] ?? 45,
-        name: '3D Tone 2 (Deep)',
+        name: t('3D Tone 2 (Deep)'),
       }
     );
   } else if (resolvedToneCount === 3) {
@@ -928,7 +930,7 @@ export async function bake3DToLineAndTone(options: Bake3DLTOptions): Promise<Bak
         density: toneDensities?.[0] ?? 0.15,
         frequency: toneFrequencies?.[0] ?? 60,
         angle: toneAngles?.[0] ?? 45,
-        name: '3D Tone 1 (Light)',
+        name: t('3D Tone 1 (Light)'),
       },
       {
         minLum: 0.25,
@@ -936,7 +938,7 @@ export async function bake3DToLineAndTone(options: Bake3DLTOptions): Promise<Bak
         density: toneDensities?.[1] ?? 0.30,
         frequency: toneFrequencies?.[1] ?? 60,
         angle: toneAngles?.[1] ?? 45,
-        name: '3D Tone 2 (Mid)',
+        name: t('3D Tone 2 (Mid)'),
       },
       {
         minLum: -1.0,
@@ -944,7 +946,7 @@ export async function bake3DToLineAndTone(options: Bake3DLTOptions): Promise<Bak
         density: toneDensities?.[2] ?? 0.50,
         frequency: toneFrequencies?.[2] ?? 60,
         angle: toneAngles?.[2] ?? 45,
-        name: '3D Tone 3 (Deep)',
+        name: t('3D Tone 3 (Deep)'),
       }
     );
   } else {
@@ -956,7 +958,7 @@ export async function bake3DToLineAndTone(options: Bake3DLTOptions): Promise<Bak
         density: toneDensities?.[0] ?? 0.10,
         frequency: toneFrequencies?.[0] ?? 60,
         angle: toneAngles?.[0] ?? 45,
-        name: '3D Tone 1 (Light)',
+        name: t('3D Tone 1 (Light)'),
       },
       {
         minLum: 0.35,
@@ -964,7 +966,7 @@ export async function bake3DToLineAndTone(options: Bake3DLTOptions): Promise<Bak
         density: toneDensities?.[1] ?? 0.25,
         frequency: toneFrequencies?.[1] ?? 60,
         angle: toneAngles?.[1] ?? 45,
-        name: '3D Tone 2 (Mid-Light)',
+        name: t('3D Tone 2 (Mid-Light)'),
       },
       {
         minLum: 0.18,
@@ -972,7 +974,7 @@ export async function bake3DToLineAndTone(options: Bake3DLTOptions): Promise<Bak
         density: toneDensities?.[2] ?? 0.40,
         frequency: toneFrequencies?.[2] ?? 60,
         angle: toneAngles?.[2] ?? 45,
-        name: '3D Tone 3 (Mid-Deep)',
+        name: t('3D Tone 3 (Mid-Deep)'),
       },
       {
         minLum: -1.0,
@@ -980,7 +982,7 @@ export async function bake3DToLineAndTone(options: Bake3DLTOptions): Promise<Bak
         density: toneDensities?.[3] ?? 0.55,
         frequency: toneFrequencies?.[3] ?? 60,
         angle: toneAngles?.[3] ?? 45,
-        name: '3D Tone 4 (Deep)',
+        name: t('3D Tone 4 (Deep)'),
       }
     );
   }
@@ -1074,7 +1076,7 @@ export async function bake3DToLineAndTone(options: Bake3DLTOptions): Promise<Bak
   const lineDataUrl = previewOnly ? '' : lineCanvas.toDataURL('image/png');
   const lineLayer: LayerItem = {
     id: `raster-lt-line-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-    name: '3D Outline',
+    name: t('3D Outline'),
     type: 'raster',
     visible: true,
     opacity: 1,

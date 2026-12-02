@@ -13,6 +13,8 @@ export interface NativeTabletBridgeState {
    * Blocks phase=2 missed-down recovery from starting an accidental canvas stroke until genuine pen-up.
    */
   contactBlockedUntilPenUp?: boolean;
+  /** Timestamp (ms) of the last in-contact sample processed during an active native stroke. */
+  lastActiveSampleTimestamp?: number;
 }
 
 export interface NativeTabletBridgeCallbacks {
@@ -21,7 +23,7 @@ export interface NativeTabletBridgeCallbacks {
   isDisabled: () => boolean;
   isStrokeActive?: () => boolean;
   isPointOverCanvasViewport: (x: number, y: number) => boolean;
-  onPointerDown: (e: React.PointerEvent<HTMLElement>) => void;
+  onPointerDown: (e: React.PointerEvent<HTMLElement>) => boolean | void;
   onPointerMove: (
     e: React.PointerEvent<HTMLElement>,
     coalesced: PointerEvent[]
@@ -86,12 +88,26 @@ export function processNativeTabletBatch(
       cb.selectTool('eraser');
     }
     bridge.nativeStrokeActive = true;
-    cb.onPointerDown(createSyntheticNativePenEvent(s, modKeys));
+    bridge.lastActiveSampleTimestamp = s.timestamp;
+    const started = cb.onPointerDown(createSyntheticNativePenEvent(s, modKeys));
+    // If runPointerDown rejected the stroke (e.g. locked/hidden layer, mask mode without mask,
+    // unsupported layer type), do not leave nativeStrokeActive desynced as true.
+    if (started === false) {
+      bridge.nativeStrokeActive = false;
+      bridge.lastActiveSampleTimestamp = undefined;
+      if (bridge.prevToolBeforeEraserFlip !== null) {
+        const prev = bridge.prevToolBeforeEraserFlip;
+        bridge.prevToolBeforeEraserFlip = null;
+        cb.selectTool(prev);
+      }
+      return false;
+    }
     return true;
   };
 
   const endActiveStroke = (s: NativeTabletSample): void => {
     bridge.nativeStrokeActive = false;
+    bridge.lastActiveSampleTimestamp = undefined;
     cb.onPointerUp(createSyntheticNativePenEvent(s, modKeys));
     if (bridge.prevToolBeforeEraserFlip !== null) {
       const prev = bridge.prevToolBeforeEraserFlip;
@@ -109,6 +125,7 @@ export function processNativeTabletBatch(
       // pen-up hysteresis), resync bridge.nativeStrokeActive so the next pen-down starts cleanly.
       if (bridge.nativeStrokeActive && cb.isStrokeActive && !cb.isStrokeActive()) {
         bridge.nativeStrokeActive = false;
+        bridge.lastActiveSampleTimestamp = undefined;
         if (bridge.prevToolBeforeEraserFlip !== null) {
           const prev = bridge.prevToolBeforeEraserFlip;
           bridge.prevToolBeforeEraserFlip = null;
@@ -120,8 +137,20 @@ export function processNativeTabletBatch(
         if (!startStrokeFromSample(s)) {
           bridge.contactBlockedUntilPenUp = true;
         }
+      } else if (
+        cb.isDisabled() ||
+        (bridge.lastActiveSampleTimestamp !== undefined &&
+          s.timestamp - bridge.lastActiveSampleTimestamp > 60)
+      ) {
+        // Previous stroke missed its pen-up (or drawing became disabled); close it cleanly and start fresh.
+        endActiveStroke(s);
+        bridge.contactBlockedUntilPenUp = false;
+        if (!startStrokeFromSample(s)) {
+          bridge.contactBlockedUntilPenUp = true;
+        }
       } else {
-        // Already active (e.g. duplicate down): treat as drag point so we don't abort mid-stroke
+        // Immediate duplicate down from parent/child HWND: treat as drag point so we don't abort mid-stroke
+        bridge.lastActiveSampleTimestamp = s.timestamp;
         const evt = createSyntheticNativePenEvent(s, modKeys);
         cb.onPointerMove(evt, [evt as unknown as PointerEvent]);
       }
@@ -139,11 +168,16 @@ export function processNativeTabletBatch(
 
       // Batch all contiguous drag samples in this hardware burst
       const coalesced: PointerEvent[] = [];
+      let lastDragTs: number | undefined;
       while (i < batch.length && batch[i].phase === 2) {
+        lastDragTs = batch[i].timestamp;
         coalesced.push(createSyntheticNativePenEvent(batch[i], modKeys) as unknown as PointerEvent);
         i++;
       }
       if (bridge.nativeStrokeActive && coalesced.length > 0) {
+        if (lastDragTs !== undefined) {
+          bridge.lastActiveSampleTimestamp = lastDragTs;
+        }
         const last = coalesced[coalesced.length - 1] as unknown as React.PointerEvent<HTMLElement>;
         cb.onPointerMove(last, coalesced);
       }
@@ -165,9 +199,13 @@ export function processNativeTabletBatch(
       }
       i++;
     } else {
-      // Hover (phase 0)
+      // Hover (phase 0): if pen is genuinely out of contact (no tip button, zero pressure),
+      // clear any missed pen-up / stuck nativeStrokeActive state immediately.
       if ((s.buttons & 1) === 0 && s.pressure <= 0.001) {
         bridge.contactBlockedUntilPenUp = false;
+        if (bridge.nativeStrokeActive) {
+          endActiveStroke(s);
+        }
       }
       if (
         !bridge.nativeStrokeActive &&

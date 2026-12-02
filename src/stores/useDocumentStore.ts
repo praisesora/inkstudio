@@ -1,6 +1,7 @@
 import {
   CanvasDimensions,
   CanvasColorMode,
+  DocumentStateDelta,
   DocumentTab,
   SoftProofSettings,
   DEFAULT_SOFT_PROOF_SETTINGS,
@@ -52,9 +53,41 @@ const createInitialDocumentState = (): DocumentStoreState => ({
   activeLockedAxis: null,
 });
 
+export type DocumentHistoryRecorder = (
+  label: string,
+  delta: DocumentStateDelta
+) => void;
+
+export interface DocumentMutationHistoryOptions {
+  recordHistory?: boolean;
+  label?: string;
+  coalesceKey?: string;
+}
+
+let activeRulerHistoryRecorder: DocumentHistoryRecorder | null = null;
+let suppressRulerHistoryDepth = 0;
+
+function cloneRulerValue<T>(val: T): T {
+  if (val === null || val === undefined) return val;
+  return JSON.parse(JSON.stringify(val));
+}
+
 export const useDocumentStore = createStore<DocumentStoreState>(createInitialDocumentState);
 
 export const documentStoreActions = {
+  setRulerHistoryRecorder(recorder: DocumentHistoryRecorder | null): void {
+    activeRulerHistoryRecorder = recorder;
+  },
+
+  runWithoutRulerHistory<T>(fn: () => T): T {
+    suppressRulerHistoryDepth += 1;
+    try {
+      return fn();
+    } finally {
+      suppressRulerHistoryDepth = Math.max(0, suppressRulerHistoryDepth - 1);
+    }
+  },
+
   setDocuments(updater: DocumentTab[] | ((prev: DocumentTab[]) => DocumentTab[])): void {
     useDocumentStore.setState((prev) => ({
       documents: typeof updater === 'function' ? updater(prev.documents) : updater,
@@ -76,11 +109,39 @@ export const documentStoreActions = {
     });
   },
 
-  setDimensions(dimensions: CanvasDimensions): void {
-    useDocumentStore.setState({ dimensions });
+  /**
+   * Updates active canvas dimensions. When `syncDocId` is provided (e.g. during canvas resize,
+   * undo/redo, or remote resize), also updates that document tab's `dimensions` atomically so
+   * `Ctrl+S`, tab switching, and recovery checkpoints never observe stale pre-resize dimensions.
+   */
+  setDimensions(dimensions: CanvasDimensions, syncDocId?: string | null): void {
+    const normalized: CanvasDimensions = {
+      width: dimensions.width,
+      height: dimensions.height,
+      ...(dimensions.dpi !== undefined ? { dpi: dimensions.dpi } : {}),
+    };
+    if (syncDocId) {
+      useDocumentStore.setState((prev) => ({
+        dimensions: normalized,
+        documents: prev.documents.map((d) =>
+          d.id === syncDocId ? { ...d, dimensions: normalized } : d
+        ),
+      }));
+      return;
+    }
+    useDocumentStore.setState({ dimensions: normalized });
   },
 
-  setColorMode(colorMode: CanvasColorMode): void {
+  setColorMode(colorMode: CanvasColorMode, syncDocId?: string | null): void {
+    if (syncDocId) {
+      useDocumentStore.setState((prev) => ({
+        colorMode,
+        documents: prev.documents.map((d) =>
+          d.id === syncDocId ? { ...d, colorMode } : d
+        ),
+      }));
+      return;
+    }
     useDocumentStore.setState({ colorMode });
   },
 
@@ -145,10 +206,14 @@ export const documentStoreActions = {
     updater:
       | PerspectiveRuler
       | null
-      | ((prev: PerspectiveRuler | null) => PerspectiveRuler | null)
+      | ((prev: PerspectiveRuler | null) => PerspectiveRuler | null),
+    options?: DocumentMutationHistoryOptions
   ): void {
+    const before = useDocumentStore.getState().perspectiveRuler;
+    let nextValue: PerspectiveRuler | null = before;
     useDocumentStore.setState((prev) => {
       const next = typeof updater === 'function' ? updater(prev.perspectiveRuler) : updater;
+      nextValue = next;
       if (prev.activeDocumentId) {
         return {
           perspectiveRuler: next,
@@ -159,16 +224,42 @@ export const documentStoreActions = {
       }
       return { perspectiveRuler: next };
     });
+
+    if (
+      options?.recordHistory !== false &&
+      suppressRulerHistoryDepth === 0 &&
+      activeRulerHistoryRecorder &&
+      before !== nextValue
+    ) {
+      const label =
+        options?.label ||
+        (!before && nextValue
+          ? 'Add Perspective Ruler'
+          : before && !nextValue
+            ? 'Remove Perspective Ruler'
+            : 'Edit Perspective Ruler');
+      activeRulerHistoryRecorder(label, {
+        beforePerspectiveRuler: cloneRulerValue(before),
+        afterPerspectiveRuler: cloneRulerValue(nextValue),
+        coalesceKey:
+          options?.coalesceKey ??
+          (before && nextValue ? 'perspective-ruler' : undefined),
+      });
+    }
   },
 
   setStraightRuler(
     updater:
       | StraightRuler
       | null
-      | ((prev: StraightRuler | null) => StraightRuler | null)
+      | ((prev: StraightRuler | null) => StraightRuler | null),
+    options?: DocumentMutationHistoryOptions
   ): void {
+    const before = useDocumentStore.getState().straightRuler;
+    let nextValue: StraightRuler | null = before;
     useDocumentStore.setState((prev) => {
       const next = typeof updater === 'function' ? updater(prev.straightRuler) : updater;
+      nextValue = next;
       if (prev.activeDocumentId) {
         return {
           straightRuler: next,
@@ -179,6 +270,34 @@ export const documentStoreActions = {
       }
       return { straightRuler: next };
     });
+
+    if (
+      options?.recordHistory !== false &&
+      suppressRulerHistoryDepth === 0 &&
+      activeRulerHistoryRecorder &&
+      before !== nextValue
+    ) {
+      const label =
+        options?.label ||
+        (!before && nextValue
+          ? 'Enable Straight Ruler'
+          : before && !nextValue
+            ? 'Remove Straight Ruler'
+            : before?.enabled !== nextValue?.enabled
+              ? nextValue?.enabled
+                ? 'Enable Straight Ruler'
+                : 'Disable Straight Ruler'
+              : 'Edit Straight Ruler');
+      activeRulerHistoryRecorder(label, {
+        beforeStraightRuler: cloneRulerValue(before),
+        afterStraightRuler: cloneRulerValue(nextValue),
+        coalesceKey:
+          options?.coalesceKey ??
+          (before && nextValue && before.enabled === nextValue.enabled
+            ? 'straight-ruler'
+            : undefined),
+      });
+    }
   },
 
   toggleStraightRuler(centerX?: number, centerY?: number): StraightRuler {
@@ -189,7 +308,9 @@ export const documentStoreActions = {
     const next: StraightRuler = prev
       ? { ...prev, enabled: !prev.enabled }
       : createDefaultStraightRuler(cx, cy);
-    documentStoreActions.setStraightRuler(next);
+    documentStoreActions.setStraightRuler(next, {
+      label: next.enabled ? 'Enable Straight Ruler' : 'Disable Straight Ruler',
+    });
     return next;
   },
 

@@ -9,6 +9,7 @@ import {
   useUiStore,
 } from '../stores';
 import { flushPendingBrushSettingsSave } from './brushPresetManager';
+import { t } from '../i18n';
 
 export type SaveDocumentResult = 'saved' | 'canceled' | 'error';
 
@@ -22,7 +23,7 @@ export function getUnsavedDocumentIds(documents: readonly DocumentTab[]): string
 
 export function formatCanvasDisplayName(name: string | undefined | null): string {
   const cleaned = (name || '').replace(/\*+$/, '').trim();
-  return cleaned || 'Untitled';
+  return cleaned || t('Untitled');
 }
 
 export function computeInitialClosePromptState(dirtyDocIds: string[]): AppClosePromptState {
@@ -161,6 +162,6 @@ export async function finalizeAppClose(deps: FinalizeAppCloseDeps = {}): Promise
     console.error('Failed to close application window:', err);
     finalizingAppClose = false;
     uiStoreActions.setAppClosePrompt((prev) => ({ ...prev, isBusy: false }));
-    uiStoreActions.showToast('Failed to close window');
+    uiStoreActions.showToast(t('Failed to close window'));
   }
 }

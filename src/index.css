@@ -103,8 +103,8 @@
   --ui-control-height: 26px;
   --ui-row-height: 28px;
   --ui-options-bar-height: 32px;
-  --ui-font-sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-  --ui-font-mono: "JetBrains Mono", "Cascadia Code", "SF Mono", Consolas, ui-monospace, monospace;
+  --ui-font-sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Yu Gothic UI", "Yu Gothic", "BIZ UDPGothic", "Meiryo", "Noto Sans JP", "Helvetica Neue", Arial, sans-serif;
+  --ui-font-mono: "JetBrains Mono", "Cascadia Code", "SF Mono", Consolas, "BIZ UDGothic", "Yu Gothic", "Meiryo", ui-monospace, monospace;
   --ui-icon-stroke: 1.5;
   --ui-scrollbar-size: 9px;
   --ui-floating-opacity: 0.96;
@@ -139,6 +139,13 @@
 
 :root[data-color-scheme="light"] {
   color-scheme: light;
+}
+
+:root[lang="ja"] body,
+:root[lang="ja"] #root {
+  line-height: 1.45;
+  word-break: normal;
+  overflow-wrap: anywhere;
 }
 
 @layer base {

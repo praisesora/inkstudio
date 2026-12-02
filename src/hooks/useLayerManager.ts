@@ -9,7 +9,7 @@ import {
   computeRestoreSolo,
   computeSoloToggle,
 } from '../utils/layerOrganization';
-import { computeLayerSelection } from './layerManager/layerTreeOps';
+import { computeLayerSelection, createLayerTreeSnapshotDelta } from './layerManager/layerTreeOps';
 import { LayerManagerContext, UseLayerManagerProps } from './layerManager/types';
 import { useLayerCanvasRegistry } from './layerManager/useLayerCanvasRegistry';
 import { useLayerCrud } from './layerManager/useLayerCrud';
@@ -248,7 +248,8 @@ export function useLayerManager({
     (id: string) => {
       const key = activeSessionIdRef.current || '__default__';
       const currentSolo = soloStatesBySessionRef.current.get(key) ?? null;
-      const result = computeSoloToggle(layersRef.current, id, currentSolo);
+      const prevLayers = layersRef.current;
+      const result = computeSoloToggle(prevLayers, id, currentSolo);
       if (result.action === 'noop') return;
 
       if (result.nextSolo) {
@@ -260,23 +261,60 @@ export function useLayerManager({
       layersRef.current = result.nextLayers;
       setLayers(result.nextLayers);
       activeTileGridRef.current.notifyChange(true);
+      recordLayerHistory(
+        result.nextSolo ? 'Solo Layer' : 'Exit Solo Layer',
+        id,
+        createLayerTreeSnapshotDelta(
+          prevLayers,
+          result.nextLayers,
+          activeLayerIdRef.current,
+          activeLayerIdRef.current
+        ),
+        undefined,
+        'layer'
+      );
     },
-    [activeSessionIdRef, activeTileGridRef, layersRef, setLayers]
+    [activeLayerIdRef, activeSessionIdRef, activeTileGridRef, layersRef, recordLayerHistory, setLayers]
   );
 
   const exitSoloLayer = useCallback(() => {
     const key = activeSessionIdRef.current || '__default__';
     const currentSolo = soloStatesBySessionRef.current.get(key) ?? null;
     if (!currentSolo) return;
-    const result = computeRestoreSolo(layersRef.current, currentSolo);
+    const prevLayers = layersRef.current;
+    const result = computeRestoreSolo(prevLayers, currentSolo);
     soloStatesBySessionRef.current.delete(key);
     setSoloLayerId(null);
-    if (result.nextLayers !== layersRef.current) {
+    if (result.nextLayers !== prevLayers) {
       layersRef.current = result.nextLayers;
       setLayers(result.nextLayers);
       activeTileGridRef.current.notifyChange(true);
+      recordLayerHistory(
+        'Exit Solo Layer',
+        currentSolo.layerId,
+        createLayerTreeSnapshotDelta(
+          prevLayers,
+          result.nextLayers,
+          activeLayerIdRef.current,
+          activeLayerIdRef.current
+        ),
+        undefined,
+        'layer'
+      );
     }
-  }, [activeSessionIdRef, activeTileGridRef, layersRef, setLayers]);
+  }, [activeLayerIdRef, activeSessionIdRef, activeTileGridRef, layersRef, recordLayerHistory, setLayers]);
+
+  const applyLayerTreeDeltaWithSoloSync = useCallback<typeof specialLayers.applyLayerTreeDelta>(
+    (delta, direction) => {
+      const key = activeSessionIdRef.current || '__default__';
+      if (soloStatesBySessionRef.current.has(key)) {
+        soloStatesBySessionRef.current.delete(key);
+        setSoloLayerId(null);
+      }
+      return specialLayers.applyLayerTreeDelta(delta, direction);
+    },
+    [activeSessionIdRef, specialLayers]
+  );
 
   // Get active layer object
   const activeLayer = layers.find((l) => l.id === activeLayerId) || layers[0];
@@ -367,7 +405,7 @@ export function useLayerManager({
     upsertBalloonLayer: specialLayers.upsertBalloonLayer,
     createFrameFolder: specialLayers.createFrameFolder,
     divideFrameFolder: specialLayers.divideFrameFolder,
-    applyLayerTreeDelta: specialLayers.applyLayerTreeDelta,
+    applyLayerTreeDelta: applyLayerTreeDeltaWithSoloSync,
     rasterizeLayer: specialLayers.rasterizeLayer,
   };
 }

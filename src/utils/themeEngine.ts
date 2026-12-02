@@ -35,6 +35,7 @@ import {
   normalizeHex6,
   sanitizeAppearanceConfig,
 } from '../types/appearance';
+import { t } from '../i18n';
 
 export interface RgbColor {
   r: number;
@@ -461,16 +462,16 @@ const DENSITY_SCALES: Record<
 
 const FONT_STACKS: Record<FontProfile, { sans: string; mono: string }> = {
   system: {
-    sans: 'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif',
-    mono: '"JetBrains Mono", "Cascadia Code", "SF Mono", Consolas, ui-monospace, monospace',
+    sans: 'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Yu Gothic UI", "Yu Gothic", "BIZ UDPGothic", "Meiryo", "Noto Sans JP", "Helvetica Neue", Arial, sans-serif',
+    mono: '"JetBrains Mono", "Cascadia Code", "SF Mono", Consolas, "BIZ UDGothic", "Yu Gothic", "Meiryo", ui-monospace, monospace',
   },
   humanist: {
-    sans: '"Plus Jakarta Sans", "Segoe UI Variable", "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, sans-serif',
-    mono: '"IBM Plex Mono", "SF Mono", Consolas, ui-monospace, monospace',
+    sans: '"Plus Jakarta Sans", "Segoe UI Variable", "Segoe UI", -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Yu Gothic UI", "Meiryo", "Noto Sans JP", Roboto, sans-serif',
+    mono: '"IBM Plex Mono", "SF Mono", Consolas, "BIZ UDGothic", "Yu Gothic", "Meiryo", ui-monospace, monospace',
   },
   technical: {
-    sans: '"IBM Plex Sans", "DIN Alternate", "Bahnschrift", "Segoe UI", -apple-system, sans-serif',
-    mono: '"JetBrains Mono", "IBM Plex Mono", "Fira Code", Consolas, ui-monospace, monospace',
+    sans: '"IBM Plex Sans", "DIN Alternate", "Bahnschrift", "Segoe UI", -apple-system, "BIZ UDPGothic", "Hiragino Kaku Gothic ProN", "Yu Gothic UI", "Meiryo", "Noto Sans JP", sans-serif',
+    mono: '"JetBrains Mono", "IBM Plex Mono", "Fira Code", Consolas, "BIZ UDGothic", "Yu Gothic", "Meiryo", ui-monospace, monospace',
   },
 };
 
@@ -1108,22 +1109,22 @@ export function serializeThemePreset(
  */
 export function parseThemePreset(rawJson: string): ParseThemePresetResult {
   if (typeof rawJson !== 'string' || rawJson.trim().length === 0) {
-    return { ok: false, error: 'Theme preset input is empty.' };
+    return { ok: false, error: t('Theme preset input is empty.') };
   }
 
   if (rawJson.length > MAX_THEME_FILE_BYTES) {
-    return { ok: false, error: 'Theme preset file exceeds maximum allowed size (64 KB).' };
+    return { ok: false, error: t('Theme preset file exceeds maximum allowed size (64 KB).') };
   }
 
   let parsed: unknown;
   try {
     parsed = JSON.parse(rawJson);
   } catch {
-    return { ok: false, error: 'Theme preset is not valid JSON.' };
+    return { ok: false, error: t('Theme preset is not valid JSON.') };
   }
 
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return { ok: false, error: 'Theme preset root must be a JSON object.' };
+    return { ok: false, error: t('Theme preset root must be a JSON object.') };
   }
 
   const root = parsed as Record<string, unknown>;
@@ -1131,23 +1132,31 @@ export function parseThemePreset(rawJson: string): ParseThemePresetResult {
   if (root.format !== INK_THEME_FORMAT_ID) {
     return {
       ok: false,
-      error: `Invalid theme format identifier. Expected "${INK_THEME_FORMAT_ID}".`,
+      error: t('Invalid theme format identifier. Expected "{expected}".', {
+        expected: INK_THEME_FORMAT_ID,
+      }),
     };
   }
 
   if (root.version !== INK_THEME_SCHEMA_VERSION) {
     return {
       ok: false,
-      error: `Unsupported theme schema version: ${String(root.version)}. Expected version ${INK_THEME_SCHEMA_VERSION}.`,
+      error: t('Unsupported theme schema version: {version}. Expected version {expected}.', {
+        version: String(root.version),
+        expected: INK_THEME_SCHEMA_VERSION,
+      }),
     };
   }
 
   if (typeof root.name !== 'string' || root.name.trim().length === 0) {
-    return { ok: false, error: 'Theme preset must include a non-empty "name" string.' };
+    return { ok: false, error: t('Theme preset must include a non-empty "name" string.') };
   }
 
   if (!root.appearance || typeof root.appearance !== 'object' || Array.isArray(root.appearance)) {
-    return { ok: false, error: 'Theme preset must include an "appearance" configuration object.' };
+    return {
+      ok: false,
+      error: t('Theme preset must include an "appearance" configuration object.'),
+    };
   }
 
   const app = root.appearance as Record<string, unknown>;
@@ -1159,7 +1168,10 @@ export function parseThemePreset(rawJson: string): ParseThemePresetResult {
     (typeof app.lookPreset !== 'string' ||
       !VALID_LOOK_PRESETS.has(app.lookPreset as AppearanceConfig['lookPreset']))
   ) {
-    return { ok: false, error: `Invalid lookPreset "${String(app.lookPreset)}".` };
+    return {
+      ok: false,
+      error: t('Invalid lookPreset "{value}".', { value: String(app.lookPreset) }),
+    };
   }
 
   if (
@@ -1167,7 +1179,10 @@ export function parseThemePreset(rawJson: string): ParseThemePresetResult {
     (typeof app.baseLookPreset !== 'string' ||
       !VALID_BUILT_IN_LOOK_PRESETS.has(app.baseLookPreset as BuiltInLookPresetId))
   ) {
-    return { ok: false, error: `Invalid baseLookPreset "${String(app.baseLookPreset)}".` };
+    return {
+      ok: false,
+      error: t('Invalid baseLookPreset "{value}".', { value: String(app.baseLookPreset) }),
+    };
   }
 
   const numericChecks: Array<{
@@ -1186,10 +1201,12 @@ export function parseThemePreset(rawJson: string): ParseThemePresetResult {
     const val = app[field];
     if (val !== undefined) {
       if (typeof val !== 'number' || !Number.isFinite(val)) {
-        return { ok: false, error: `Field "${field}" must be a finite number.` };
+        return { ok: false, error: t('Field "{field}" must be a finite number.', { field }) };
       }
       if (val < min || val > max) {
-        warnings.push(`Clamped "${field}" from ${val} into [${min}, ${max}].`);
+        warnings.push(
+          t('Clamped "{field}" from {val} into [{min}, {max}].', { field, val, min, max })
+        );
       }
     }
   }
@@ -1199,7 +1216,10 @@ export function parseThemePreset(rawJson: string): ParseThemePresetResult {
     (typeof app.canvasMatteMode !== 'string' ||
       !VALID_CANVAS_MATTE_MODES.has(app.canvasMatteMode as AppearanceConfig['canvasMatteMode']))
   ) {
-    return { ok: false, error: `Invalid canvasMatteMode "${String(app.canvasMatteMode)}".` };
+    return {
+      ok: false,
+      error: t('Invalid canvasMatteMode "{value}".', { value: String(app.canvasMatteMode) }),
+    };
   }
 
   if (
@@ -1207,7 +1227,10 @@ export function parseThemePreset(rawJson: string): ParseThemePresetResult {
     (typeof app.canvasMatteCustomHex !== 'string' ||
       !/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(app.canvasMatteCustomHex.trim()))
   ) {
-    return { ok: false, error: 'Field "canvasMatteCustomHex" must be a valid hex color.' };
+    return {
+      ok: false,
+      error: t('Field "canvasMatteCustomHex" must be a valid hex color.'),
+    };
   }
 
   if (
@@ -1215,7 +1238,10 @@ export function parseThemePreset(rawJson: string): ParseThemePresetResult {
     (typeof app.accent !== 'string' ||
       !VALID_ACCENT_PIGMENTS.has(app.accent as AppearanceConfig['accent']))
   ) {
-    return { ok: false, error: `Invalid accent pigment "${String(app.accent)}".` };
+    return {
+      ok: false,
+      error: t('Invalid accent pigment "{value}".', { value: String(app.accent) }),
+    };
   }
 
   if (
@@ -1223,7 +1249,10 @@ export function parseThemePreset(rawJson: string): ParseThemePresetResult {
     (typeof app.customAccentHex !== 'string' ||
       !/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(app.customAccentHex.trim()))
   ) {
-    return { ok: false, error: 'Field "customAccentHex" must be a valid hex color.' };
+    return {
+      ok: false,
+      error: t('Field "customAccentHex" must be a valid hex color.'),
+    };
   }
 
   if (
@@ -1231,28 +1260,40 @@ export function parseThemePreset(rawJson: string): ParseThemePresetResult {
     (typeof app.cornerRadius !== 'string' ||
       !VALID_CORNER_RADIUS_PRESETS.has(app.cornerRadius as CornerRadiusPreset))
   ) {
-    return { ok: false, error: `Invalid cornerRadius "${String(app.cornerRadius)}".` };
+    return {
+      ok: false,
+      error: t('Invalid cornerRadius "{value}".', { value: String(app.cornerRadius) }),
+    };
   }
 
   if (
     app.chromeStyle !== undefined &&
     (typeof app.chromeStyle !== 'string' || !VALID_CHROME_STYLES.has(app.chromeStyle as ChromeStyle))
   ) {
-    return { ok: false, error: `Invalid chromeStyle "${String(app.chromeStyle)}".` };
+    return {
+      ok: false,
+      error: t('Invalid chromeStyle "{value}".', { value: String(app.chromeStyle) }),
+    };
   }
 
   if (
     app.density !== undefined &&
     (typeof app.density !== 'string' || !VALID_DENSITY_PRESETS.has(app.density as DensityPreset))
   ) {
-    return { ok: false, error: `Invalid density "${String(app.density)}".` };
+    return {
+      ok: false,
+      error: t('Invalid density "{value}".', { value: String(app.density) }),
+    };
   }
 
   if (
     app.fontProfile !== undefined &&
     (typeof app.fontProfile !== 'string' || !VALID_FONT_PROFILES.has(app.fontProfile as FontProfile))
   ) {
-    return { ok: false, error: `Invalid fontProfile "${String(app.fontProfile)}".` };
+    return {
+      ok: false,
+      error: t('Invalid fontProfile "{value}".', { value: String(app.fontProfile) }),
+    };
   }
 
   if (
@@ -1260,7 +1301,10 @@ export function parseThemePreset(rawJson: string): ParseThemePresetResult {
     (typeof app.iconStrokeWidth !== 'number' ||
       !VALID_ICON_STROKE_WIDTHS.has(app.iconStrokeWidth as AppearanceConfig['iconStrokeWidth']))
   ) {
-    return { ok: false, error: `Invalid iconStrokeWidth "${String(app.iconStrokeWidth)}".` };
+    return {
+      ok: false,
+      error: t('Invalid iconStrokeWidth "{value}".', { value: String(app.iconStrokeWidth) }),
+    };
   }
 
   if (
@@ -1268,7 +1312,10 @@ export function parseThemePreset(rawJson: string): ParseThemePresetResult {
     (typeof app.sliderStyle !== 'string' ||
       !VALID_SLIDER_STYLES.has(app.sliderStyle as AppearanceConfig['sliderStyle']))
   ) {
-    return { ok: false, error: `Invalid sliderStyle "${String(app.sliderStyle)}".` };
+    return {
+      ok: false,
+      error: t('Invalid sliderStyle "{value}".', { value: String(app.sliderStyle) }),
+    };
   }
 
   if (
@@ -1276,7 +1323,10 @@ export function parseThemePreset(rawJson: string): ParseThemePresetResult {
     (typeof app.brushListStyle !== 'string' ||
       !VALID_BRUSH_LIST_STYLES.has(app.brushListStyle as AppearanceConfig['brushListStyle']))
   ) {
-    return { ok: false, error: `Invalid brushListStyle "${String(app.brushListStyle)}".` };
+    return {
+      ok: false,
+      error: t('Invalid brushListStyle "{value}".', { value: String(app.brushListStyle) }),
+    };
   }
 
   if (
@@ -1284,7 +1334,10 @@ export function parseThemePreset(rawJson: string): ParseThemePresetResult {
     (typeof app.layerThumbSize !== 'string' ||
       !VALID_LAYER_THUMB_SIZES.has(app.layerThumbSize as AppearanceConfig['layerThumbSize']))
   ) {
-    return { ok: false, error: `Invalid layerThumbSize "${String(app.layerThumbSize)}".` };
+    return {
+      ok: false,
+      error: t('Invalid layerThumbSize "{value}".', { value: String(app.layerThumbSize) }),
+    };
   }
 
   if (
@@ -1292,7 +1345,10 @@ export function parseThemePreset(rawJson: string): ParseThemePresetResult {
     (typeof app.scrollbarSize !== 'string' ||
       !VALID_SCROLLBAR_SIZES.has(app.scrollbarSize as AppearanceConfig['scrollbarSize']))
   ) {
-    return { ok: false, error: `Invalid scrollbarSize "${String(app.scrollbarSize)}".` };
+    return {
+      ok: false,
+      error: t('Invalid scrollbarSize "{value}".', { value: String(app.scrollbarSize) }),
+    };
   }
 
   if (app.tokenOverrides !== undefined) {
@@ -1301,14 +1357,23 @@ export function parseThemePreset(rawJson: string): ParseThemePresetResult {
       typeof app.tokenOverrides !== 'object' ||
       Array.isArray(app.tokenOverrides)
     ) {
-      return { ok: false, error: 'Field "tokenOverrides" must be a plain key-value object.' };
+      return {
+        ok: false,
+        error: t('Field "tokenOverrides" must be a plain key-value object.'),
+      };
     }
     for (const [key, val] of Object.entries(app.tokenOverrides as Record<string, unknown>)) {
       if (!VALID_OVERRIDABLE_TOKEN_KEYS.has(key as OverridableTokenKey)) {
-        return { ok: false, error: `Unknown or non-overridable token key "${key}".` };
+        return {
+          ok: false,
+          error: t('Unknown or non-overridable token key "{key}".', { key }),
+        };
       }
       if (!isValidOverrideColorValue(val)) {
-        return { ok: false, error: `Invalid or unsafe color value for token "${key}".` };
+        return {
+          ok: false,
+          error: t('Invalid or unsafe color value for token "{key}".', { key }),
+        };
       }
     }
   }
@@ -1439,7 +1504,7 @@ export function encodeThemeShareCode(
  */
 export function decodeThemeShareCode(rawInput: string): ParseThemePresetResult {
   if (typeof rawInput !== 'string') {
-    return { ok: false, error: 'Theme code input must be a string.' };
+    return { ok: false, error: t('Theme code input must be a string.') };
   }
 
   // Strip surrounding whitespace and optional Discord markdown backticks / code fences
@@ -1451,18 +1516,18 @@ export function decodeThemeShareCode(rawInput: string): ParseThemePresetResult {
   }
 
   if (cleaned.length === 0) {
-    return { ok: false, error: 'Theme code is empty.' };
+    return { ok: false, error: t('Theme code is empty.') };
   }
 
   if (cleaned.length > MAX_THEME_FILE_BYTES) {
-    return { ok: false, error: 'Theme code exceeds maximum allowed size (64 KB).' };
+    return { ok: false, error: t('Theme code exceeds maximum allowed size (64 KB).') };
   }
 
   if (cleaned.toUpperCase().startsWith(INK_THEME_CODE_PREFIX)) {
     const encoded = cleaned.slice(INK_THEME_CODE_PREFIX.length).trim();
     const decodedJson = base64UrlToUtf8(encoded);
     if (!decodedJson) {
-      return { ok: false, error: 'Theme code is corrupted or not valid base64.' };
+      return { ok: false, error: t('Theme code is corrupted or not valid base64.') };
     }
     return parseThemePreset(decodedJson);
   }
@@ -1473,7 +1538,9 @@ export function decodeThemeShareCode(rawInput: string): ParseThemePresetResult {
 
   return {
     ok: false,
-    error: `Unrecognized theme code. Expected "${INK_THEME_CODE_PREFIX}..." or .inktheme JSON.`,
+    error: t('Unrecognized theme code. Expected "{prefix}..." or .inktheme JSON.', {
+      prefix: INK_THEME_CODE_PREFIX,
+    }),
   };
 }
 

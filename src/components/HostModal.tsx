@@ -29,6 +29,7 @@ import {
   Paintbrush,
 } from 'lucide-react';
 import { peerIdEquals } from '../utils/collabPermissions';
+import { isImeComposing, t as translateStatic, useI18n } from '../i18n';
 
 interface HostModalProps {
   isOpen: boolean;
@@ -76,7 +77,9 @@ interface HostModalProps {
 
 function defaultStudioName(name: string): string {
   const clean = (name || '').trim();
-  return clean ? `${clean}'s Studio` : 'Ink Studio Session';
+  return clean
+    ? translateStatic("{name}'s Studio", { name: clean })
+    : translateStatic('Ink Studio Session');
 }
 
 export const HostModal: React.FC<HostModalProps> = ({
@@ -107,6 +110,7 @@ export const HostModal: React.FC<HostModalProps> = ({
   onGrabPeerBrush,
   showToast,
 }) => {
+  const { t, td } = useI18n();
   const [activeTab, setActiveTab] = useState<'host' | 'join'>('host');
   const [nickname, setNickname] = useState(myPeer.name || 'Artist');
   const [roomName, setRoomName] = useState(() => defaultStudioName(myPeer.name));
@@ -157,6 +161,7 @@ export const HostModal: React.FC<HostModalProps> = ({
   useEffect(() => {
     if (!isOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
@@ -169,15 +174,21 @@ export const HostModal: React.FC<HostModalProps> = ({
 
   if (!isOpen) return null;
 
+  const formatRoleLabel = (role?: string, isPeerHost?: boolean): string => {
+    if (isPeerHost || role === 'host') return t('Host');
+    if (role === 'viewer') return t('Viewer');
+    return t('Editor');
+  };
+
   const handleCopyLink = async () => {
     if (!hostInfo?.inviteUrl) return;
     try {
       await navigator.clipboard.writeText(hostInfo.inviteUrl);
       setCopied(true);
-      showToast('Invite link copied.');
+      showToast(t('Invite link copied.'));
       setTimeout(() => setCopied(false), 2000);
     } catch {
-      showToast('Failed to copy to clipboard.');
+      showToast(t('Failed to copy to clipboard.'));
     }
   };
 
@@ -187,10 +198,10 @@ export const HostModal: React.FC<HostModalProps> = ({
     try {
       await navigator.clipboard.writeText(code);
       setCopiedCode(true);
-      showToast('Room code copied.');
+      showToast(t('Room code copied.'));
       setTimeout(() => setCopiedCode(false), 2000);
     } catch {
-      showToast('Failed to copy to clipboard.');
+      showToast(t('Failed to copy to clipboard.'));
     }
   };
 
@@ -199,10 +210,10 @@ export const HostModal: React.FC<HostModalProps> = ({
     try {
       await navigator.clipboard.writeText(hostInfo.localInviteUrl);
       setCopiedLocal(true);
-      showToast('Local LAN link copied.');
+      showToast(t('Local LAN link copied.'));
       setTimeout(() => setCopiedLocal(false), 2000);
     } catch {
-      showToast('Failed to copy to clipboard.');
+      showToast(t('Failed to copy to clipboard.'));
     }
   };
 
@@ -212,10 +223,10 @@ export const HostModal: React.FC<HostModalProps> = ({
     setStartError(null);
     setStartStatus(
       mode === 'p2p'
-        ? 'Opening Quick P2P Room...'
+        ? t('Opening Quick P2P Room...')
         : mode === 'tunnel'
-          ? 'Starting Worldwide Tunnel...'
-          : 'Starting Local Server...'
+          ? t('Starting Worldwide Tunnel...')
+          : t('Starting Local Server...')
     );
     try {
       const resolvedName = nickname.trim() || myPeer.name || 'Artist';
@@ -225,7 +236,7 @@ export const HostModal: React.FC<HostModalProps> = ({
       const resolvedRoom = roomName.trim() || defaultStudioName(resolvedName);
       if (mode === 'p2p') {
         if (!onStartWebRtcHosting) {
-          throw new Error('Quick P2P hosting is unavailable in this context.');
+          throw new Error(t('Quick P2P hosting is unavailable in this context.'));
         }
         await onStartWebRtcHosting(resolvedRoom, resolvedName, (status) => {
           setStartStatus(status);
@@ -236,7 +247,7 @@ export const HostModal: React.FC<HostModalProps> = ({
         });
       }
     } catch (err: any) {
-      const msg = err?.message || (typeof err === 'string' ? err : 'Failed to start server');
+      const msg = err?.message || (typeof err === 'string' ? err : t('Failed to start server'));
       setStartError(msg);
     } finally {
       setIsStarting(false);
@@ -248,7 +259,7 @@ export const HostModal: React.FC<HostModalProps> = ({
     e.preventDefault();
     const trimmedUrl = joinUrl.trim();
     if (!trimmedUrl) {
-      showToast('Enter a room code (INK-XXXX) or invite link first.');
+      showToast(t('Enter a room code (INK-XXXX) or invite link first.'));
       return;
     }
     setIsJoining(true);
@@ -292,24 +303,26 @@ export const HostModal: React.FC<HostModalProps> = ({
             <Users className="w-4 h-4 text-ui-accent shrink-0" />
             <div className="min-w-0">
               <h3 id="host-modal-title" className="text-xs font-medium text-ui-primary leading-tight">
-                Collaborative Drawing
+                {t('Collaborative Drawing')}
               </h3>
               <p className="text-[10px] text-ui-muted truncate tabular-nums">
                 {connectionStatus === 'reconnecting'
-                  ? `Reconnecting (attempt ${reconnectAttempt || 1})...`
+                  ? t('Reconnecting (attempt {count})...', { count: reconnectAttempt || 1 })
                   : isConnected
                     ? isHost
-                      ? 'Hosting active session'
-                      : `Connected as ${myRole === 'viewer' ? 'Viewer (Read-Only)' : 'Editor'}`
-                    : 'Host or join a live canvas session'}
+                      ? t('Hosting active session')
+                      : t('Connected as {role}', {
+                          role: myRole === 'viewer' ? t('Viewer (Read-Only)') : t('Editor'),
+                        })
+                    : t('Host or join a live canvas session')}
               </p>
             </div>
           </div>
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close"
-            title="Cancel (Esc)"
+            aria-label={t('Close')}
+            title={t('Cancel (Esc)')}
             className="w-6 h-6 rounded-ui-sm flex items-center justify-center text-ui-muted hover:bg-ui-control-hover hover:text-ui-primary transition-colors cursor-pointer shrink-0"
           >
             <X className="w-3.5 h-3.5" />
@@ -324,14 +337,16 @@ export const HostModal: React.FC<HostModalProps> = ({
                 <RefreshCw className="w-4 h-4 text-ui-warning shrink-0 mt-0.5 animate-spin" />
                 <div className="flex-1 min-w-0">
                   <div className="text-xs font-medium text-ui-warning">
-                    Reconnecting to Session...
+                    {t('Reconnecting to Session...')}
                   </div>
                   <div className="text-[11px] text-ui-secondary mt-0.5 truncate tabular-nums">
-                    Room: <span className="text-ui-primary font-medium">{hostInfo?.roomName || 'Studio'}</span>{' '}
-                    (attempt {reconnectAttempt || 1})
+                    {t('Room: {room} (attempt {count})', {
+                      room: hostInfo?.roomName || t('Studio'),
+                      count: reconnectAttempt || 1,
+                    })}
                   </div>
                   <div className="text-[10px] text-ui-muted mt-1">
-                    Session state is preserved. Missed tiles and layer updates will catch up automatically.
+                    {t('Session state is preserved. Missed tiles and layer updates will catch up automatically.')}
                   </div>
                 </div>
               </div>
@@ -348,7 +363,7 @@ export const HostModal: React.FC<HostModalProps> = ({
                 className="w-full flex items-center justify-center gap-2 rounded-ui-sm border border-ui-danger/35 bg-ui-danger/15 hover:bg-ui-danger/25 py-2 text-xs font-medium text-ui-danger transition-colors cursor-pointer"
               >
                 <LogOut className="w-3.5 h-3.5" />
-                <span>{isHost ? 'Stop Session' : 'Cancel & Leave'}</span>
+                <span>{isHost ? t('Stop Session') : t('Cancel & Leave')}</span>
               </button>
             </div>
           ) : isConnected && isHost ? (
@@ -359,12 +374,13 @@ export const HostModal: React.FC<HostModalProps> = ({
                   <Radio className="w-4 h-4 text-ui-success shrink-0 mt-0.5" />
                   <div className="flex-1 min-w-0">
                     <div className="text-xs font-medium text-ui-success">
-                      Quick P2P Room Active (WebRTC)
+                      {t('Quick P2P Room Active (WebRTC)')}
                     </div>
                     <div className="text-[11px] text-ui-secondary mt-0.5 tabular-nums">
-                      Room: <span className="text-ui-primary font-medium">{hostInfo?.roomName}</span>{' '}
-                      — Android tablets &amp; PCs can join worldwide with the short code below (up to{' '}
-                      {MAX_WEBRTC_PEERS} guests).
+                      {t(
+                        'Room: {room} — Android tablets & PCs can join worldwide with the short code below (up to {max} guests).',
+                        { room: hostInfo?.roomName || '', max: MAX_WEBRTC_PEERS }
+                      )}
                     </div>
                   </div>
                 </div>
@@ -373,11 +389,13 @@ export const HostModal: React.FC<HostModalProps> = ({
                   <Globe className="w-4 h-4 text-ui-accent shrink-0 mt-0.5" />
                   <div className="flex-1 min-w-0">
                     <div className="text-xs font-medium text-ui-primary">
-                      Worldwide Cloudflare Tunnel Active
+                      {t('Worldwide Cloudflare Tunnel Active')}
                     </div>
                     <div className="text-[11px] text-ui-muted mt-0.5">
-                      Room: <span className="text-ui-primary font-medium">{hostInfo?.roomName}</span> —
-                      anyone on any network can join via link in browser or desktop app.
+                      {t(
+                        'Room: {room} — anyone on any network can join via link in browser or desktop app.',
+                        { room: hostInfo?.roomName || '' }
+                      )}
                     </div>
                   </div>
                 </div>
@@ -386,11 +404,13 @@ export const HostModal: React.FC<HostModalProps> = ({
                   <Wifi className="w-4 h-4 text-ui-success shrink-0 mt-0.5" />
                   <div className="flex-1 min-w-0">
                     <div className="text-xs font-medium text-ui-success">
-                      Local Wi-Fi Server Active
+                      {t('Local Wi-Fi Server Active')}
                     </div>
                     <div className="text-[11px] text-ui-secondary mt-0.5 tabular-nums">
-                      Room: <span className="text-ui-primary font-medium">{hostInfo?.roomName}</span>{' '}
-                      (port {hostInfo?.port})
+                      {t('Room: {room} (port {port})', {
+                        room: hostInfo?.roomName || '',
+                        port: hostInfo?.port ?? 30303,
+                      })}
                     </div>
                   </div>
                 </div>
@@ -401,7 +421,7 @@ export const HostModal: React.FC<HostModalProps> = ({
                 <div className="space-y-3">
                   <div>
                     <label className="text-[11px] font-medium text-ui-muted mb-1.5 flex items-center justify-between">
-                      <span>Quick P2P Room Code (Android &amp; Desktop)</span>
+                      <span>{t('Quick P2P Room Code (Android & Desktop)')}</span>
                       <span className="text-[10px] text-ui-success font-ui-mono flex items-center gap-1">
                         <span className="w-1.5 h-1.5 rounded-full bg-ui-success animate-pulse" />
                         <span>WEBRTC P2P</span>
@@ -425,7 +445,7 @@ export const HostModal: React.FC<HostModalProps> = ({
                         ) : (
                           <Copy className="w-3.5 h-3.5" />
                         )}
-                        <span>{copiedCode ? 'Copied' : 'Copy Code'}</span>
+                        <span>{copiedCode ? t('Copied') : t('Copy Code')}</span>
                       </button>
                     </div>
                   </div>
@@ -433,22 +453,20 @@ export const HostModal: React.FC<HostModalProps> = ({
                   {hostInfo?.inviteUrl && (
                     <div className="pt-2 border-t border-ui-subtle flex items-center justify-between text-[10px] text-ui-muted">
                       <span className="truncate">
-                        Invite Link:{' '}
-                        <span className="font-ui-mono text-ui-secondary">{hostInfo.inviteUrl}</span>
+                        {t('Invite Link: {url}', { url: hostInfo.inviteUrl })}
                       </span>
                       <button
                         type="button"
                         onClick={handleCopyLink}
                         className="text-ui-secondary hover:text-ui-primary underline cursor-pointer ml-2 shrink-0"
                       >
-                        {copied ? 'Copied' : 'Copy Link'}
+                        {copied ? t('Copied') : t('Copy Link')}
                       </button>
                     </div>
                   )}
 
                   <p className="text-[10px] text-ui-muted leading-relaxed">
-                    Share this Room Code with Android tablet or desktop users — no cloudflared
-                    required. Keep this app open while hosting.
+                    {t('Share this Room Code with Android tablet or desktop users — no cloudflared required. Keep this app open while hosting.')}
                   </p>
                 </div>
               ) : (
@@ -456,8 +474,8 @@ export const HostModal: React.FC<HostModalProps> = ({
                   <label className="text-[11px] font-medium text-ui-muted mb-1.5 flex items-center justify-between">
                     <span>
                       {hostInfo?.isGlobal
-                        ? 'Worldwide Invite Link (Browser or Desktop App)'
-                        : 'Local Wi-Fi Invite Link'}
+                        ? t('Worldwide Invite Link (Browser or Desktop App)')
+                        : t('Local Wi-Fi Invite Link')}
                     </span>
                     {hostInfo?.isGlobal && (
                       <span className="text-[10px] text-ui-accent font-ui-mono flex items-center gap-1">
@@ -479,29 +497,27 @@ export const HostModal: React.FC<HostModalProps> = ({
                       className="flex items-center gap-1.5 rounded-ui-sm bg-ui-accent text-ui-accent-contrast hover:opacity-90 px-3 py-1.5 text-xs font-medium transition-opacity shrink-0 cursor-pointer"
                     >
                       {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                      <span>{copied ? 'Copied' : 'Copy'}</span>
+                      <span>{copied ? t('Copied') : t('Copy')}</span>
                     </button>
                   </div>
 
                   {hostInfo?.isGlobal && hostInfo.localInviteUrl && (
                     <div className="mt-2 pt-2 border-t border-ui-subtle flex items-center justify-between text-[10px] text-ui-muted">
                       <span className="truncate">
-                        Local LAN:{' '}
-                        <span className="font-ui-mono text-ui-secondary">{hostInfo.localInviteUrl}</span>
+                        {t('Local LAN: {url}', { url: hostInfo.localInviteUrl })}
                       </span>
                       <button
                         type="button"
                         onClick={handleCopyLocalLink}
                         className="text-ui-secondary hover:text-ui-primary underline cursor-pointer ml-2 shrink-0"
                       >
-                        {copiedLocal ? 'Copied' : 'Copy Local'}
+                        {copiedLocal ? t('Copied') : t('Copy Local')}
                       </button>
                     </div>
                   )}
 
                   <p className="text-[10px] text-ui-muted mt-1.5 leading-relaxed">
-                    Share this link to open directly in a browser or paste it into the Join tab in the
-                    desktop app.
+                    {t('Share this link to open directly in a browser or paste it into the Join tab in the desktop app.')}
                   </p>
                 </div>
               )}
@@ -509,7 +525,7 @@ export const HostModal: React.FC<HostModalProps> = ({
               {/* Connected Peers List */}
               <div>
                 <div className="text-[11px] font-medium text-ui-muted mb-1.5 flex items-center justify-between tabular-nums">
-                  <span>Participants on Canvas ({peers.length + 1})</span>
+                  <span>{t('Participants on Canvas ({count})', { count: peers.length + 1 })}</span>
                 </div>
                 <div className="rounded-ui-md border border-ui-subtle bg-ui-header max-h-36 overflow-y-auto divide-y divide-ui-subtle">
                   <div className="flex items-center justify-between px-3 py-2 text-xs">
@@ -518,10 +534,12 @@ export const HostModal: React.FC<HostModalProps> = ({
                         className="w-2.5 h-2.5 rounded-full shrink-0"
                         style={{ backgroundColor: myPeer.color }}
                       />
-                      <span className="font-medium text-ui-primary">{myPeer.name} (You)</span>
+                      <span className="font-medium text-ui-primary">
+                        {t('{name} (You)', { name: myPeer.name })}
+                      </span>
                     </div>
                     <span className="text-[10px] font-ui-mono px-1.5 py-0.5 rounded-ui-xs bg-ui-warning/15 text-ui-warning">
-                      Host
+                      {t('Host')}
                     </span>
                   </div>
 
@@ -548,8 +566,8 @@ export const HostModal: React.FC<HostModalProps> = ({
                           }}
                           title={
                             isFollowing
-                              ? `Stop following ${peer.name}'s camera`
-                              : `Follow ${peer.name}'s camera`
+                              ? t("Stop following {name}'s camera", { name: peer.name })
+                              : t("Follow {name}'s camera", { name: peer.name })
                           }
                           className="flex items-center gap-2 min-w-0 flex-1 text-left rounded-ui-xs py-0.5 px-1 -ml-1 hover:bg-ui-control-hover/60 transition-colors cursor-pointer"
                         >
@@ -566,7 +584,7 @@ export const HostModal: React.FC<HostModalProps> = ({
                             </div>
                             {peer.activeBrushName && (
                               <div className="text-[10px] text-ui-muted truncate">
-                                {peer.activeBrushName}
+                                {td(peer.activeBrushName)}
                               </div>
                             )}
                           </div>
@@ -578,8 +596,8 @@ export const HostModal: React.FC<HostModalProps> = ({
                               data-testid={`host-modal-grab-brush-${peer.id}`}
                               onClick={() => onGrabPeerBrush(peer.id)}
                               disabled={isGrabbing}
-                              title={`Try ${peer.name}'s Brush`}
-                              aria-label={`Try ${peer.name}'s Brush`}
+                              title={t("Try {name}'s Brush", { name: peer.name })}
+                              aria-label={t("Try {name}'s Brush", { name: peer.name })}
                               className="flex items-center gap-1 rounded-ui-xs border border-ui-default bg-ui-control hover:bg-ui-control-hover hover:border-ui-accent-border disabled:opacity-50 px-1.5 py-0.5 text-[10px] text-ui-secondary hover:text-ui-primary transition-colors cursor-pointer"
                             >
                               {isGrabbing ? (
@@ -587,12 +605,12 @@ export const HostModal: React.FC<HostModalProps> = ({
                               ) : (
                                 <Paintbrush className="w-3 h-3 text-ui-accent" />
                               )}
-                              <span>Try Brush</span>
+                              <span>{t('Try Brush')}</span>
                             </button>
                           )}
                           {onSetPeerRole ? (
                             <select
-                              aria-label={`Role for ${peer.name}`}
+                              aria-label={t('Role for {name}', { name: peer.name })}
                               value={peerRole}
                               onChange={(e) =>
                                 onSetPeerRole(
@@ -602,19 +620,19 @@ export const HostModal: React.FC<HostModalProps> = ({
                               }
                               className="rounded-ui-xs border border-ui-default bg-ui-input px-1.5 py-0.5 text-[10px] text-ui-primary focus:outline-hidden cursor-pointer"
                             >
-                              <option value="editor">Editor</option>
-                              <option value="viewer">Viewer</option>
+                              <option value="editor">{t('Editor')}</option>
+                              <option value="viewer">{t('Viewer')}</option>
                             </select>
                           ) : (
-                            <span className="text-[10px] font-ui-mono px-1.5 py-0.5 rounded-ui-xs bg-ui-control text-ui-muted capitalize">
-                              {peerRole}
+                            <span className="text-[10px] font-ui-mono px-1.5 py-0.5 rounded-ui-xs bg-ui-control text-ui-muted">
+                              {formatRoleLabel(peerRole)}
                             </span>
                           )}
                           {onKickPeer && (
                             <button
                               type="button"
                               onClick={() => onKickPeer(peer.id)}
-                              title={`Kick ${peer.name}`}
+                              title={t('Kick {name}', { name: peer.name })}
                               className="p-1 rounded-ui-xs text-ui-muted hover:text-ui-warning hover:bg-ui-warning/15 transition-colors cursor-pointer"
                             >
                               <UserX className="w-3.5 h-3.5" />
@@ -624,7 +642,7 @@ export const HostModal: React.FC<HostModalProps> = ({
                             <button
                               type="button"
                               onClick={() => onBanPeer(peer.id)}
-                              title={`Ban ${peer.name}`}
+                              title={t('Ban {name}', { name: peer.name })}
                               className="p-1 rounded-ui-xs text-ui-muted hover:text-ui-danger hover:bg-ui-danger/15 transition-colors cursor-pointer"
                             >
                               <Ban className="w-3.5 h-3.5" />
@@ -640,7 +658,7 @@ export const HostModal: React.FC<HostModalProps> = ({
               {bannedPeerIds.length > 0 && (
                 <div>
                   <div className="text-[11px] font-medium text-ui-muted mb-1.5 tabular-nums">
-                    Banned Peers ({bannedPeerIds.length})
+                    {t('Banned Peers ({count})', { count: bannedPeerIds.length })}
                   </div>
                   <div className="rounded-ui-md border border-ui-subtle bg-ui-header max-h-24 overflow-y-auto divide-y divide-ui-subtle">
                     {bannedPeerIds.map((pid) => (
@@ -655,7 +673,7 @@ export const HostModal: React.FC<HostModalProps> = ({
                             onClick={() => onUnbanPeer(pid)}
                             className="text-[10px] text-ui-accent hover:underline ml-2 shrink-0 cursor-pointer"
                           >
-                            Unban
+                            {t('Unban')}
                           </button>
                         )}
                       </div>
@@ -675,7 +693,7 @@ export const HostModal: React.FC<HostModalProps> = ({
                   className="w-full flex items-center justify-center gap-2 rounded-ui-sm border border-ui-danger/35 bg-ui-danger/15 hover:bg-ui-danger/25 py-2 text-xs font-medium text-ui-danger transition-colors cursor-pointer"
                 >
                   <Power className="w-3.5 h-3.5" />
-                  <span>Stop Collaborative Session</span>
+                  <span>{t('Stop Collaborative Session')}</span>
                 </button>
               </div>
             </div>
@@ -690,17 +708,14 @@ export const HostModal: React.FC<HostModalProps> = ({
                 )}
                 <div className="flex-1 min-w-0">
                   <div className="text-xs font-medium text-ui-primary">
-                    {isP2pSession ? 'Connected via WebRTC P2P' : 'Connected to Session'}
+                    {isP2pSession ? t('Connected via WebRTC P2P') : t('Connected to Session')}
                   </div>
                   <div className="text-[11px] text-ui-muted mt-0.5 truncate">
-                    Room:{' '}
-                    <span className="text-ui-primary font-medium">
-                      {hostInfo?.roomName || 'Studio'}
-                    </span>
+                    {t('Room: {room}', { room: hostInfo?.roomName || t('Studio') })}
                   </div>
                   {isP2pSession && hostInfo?.roomCode ? (
                     <div className="text-[10px] text-ui-muted font-ui-mono tabular-nums truncate mt-0.5">
-                      Code: {hostInfo.joinCode || hostInfo.roomCode}
+                      {t('Code: {code}', { code: hostInfo.joinCode || hostInfo.roomCode })}
                     </div>
                   ) : (
                     hostInfo?.localIp && (
@@ -714,7 +729,7 @@ export const HostModal: React.FC<HostModalProps> = ({
 
               <div>
                 <div className="text-[11px] font-medium text-ui-muted mb-1.5 tabular-nums">
-                  Participants on Canvas ({peers.length + 1})
+                  {t('Participants on Canvas ({count})', { count: peers.length + 1 })}
                 </div>
                 <div className="rounded-ui-md border border-ui-subtle bg-ui-header max-h-40 overflow-y-auto divide-y divide-ui-subtle">
                   <div className="flex items-center justify-between px-3 py-2 text-xs">
@@ -723,16 +738,18 @@ export const HostModal: React.FC<HostModalProps> = ({
                         className="w-2.5 h-2.5 rounded-full shrink-0"
                         style={{ backgroundColor: myPeer.color }}
                       />
-                      <span className="font-medium text-ui-primary">{myPeer.name} (You)</span>
+                      <span className="font-medium text-ui-primary">
+                        {t('{name} (You)', { name: myPeer.name })}
+                      </span>
                     </div>
                     <span
-                      className={`text-[10px] font-ui-mono px-1.5 py-0.5 rounded-ui-xs capitalize ${
+                      className={`text-[10px] font-ui-mono px-1.5 py-0.5 rounded-ui-xs ${
                         myRole === 'viewer'
                           ? 'bg-ui-control text-ui-muted'
                           : 'bg-ui-success/15 text-ui-success'
                       }`}
                     >
-                      {myRole}
+                      {formatRoleLabel(myRole)}
                     </span>
                   </div>
                   {peers.map((peer) => {
@@ -757,8 +774,8 @@ export const HostModal: React.FC<HostModalProps> = ({
                           }}
                           title={
                             isFollowing
-                              ? `Stop following ${peer.name}'s camera`
-                              : `Follow ${peer.name}'s camera`
+                              ? t("Stop following {name}'s camera", { name: peer.name })
+                              : t("Follow {name}'s camera", { name: peer.name })
                           }
                           className="flex items-center gap-2 min-w-0 flex-1 text-left rounded-ui-xs py-0.5 px-1 -ml-1 hover:bg-ui-control-hover/60 transition-colors cursor-pointer"
                         >
@@ -775,7 +792,7 @@ export const HostModal: React.FC<HostModalProps> = ({
                             </div>
                             {peer.activeBrushName && (
                               <div className="text-[10px] text-ui-muted truncate">
-                                {peer.activeBrushName}
+                                {td(peer.activeBrushName)}
                               </div>
                             )}
                           </div>
@@ -787,8 +804,8 @@ export const HostModal: React.FC<HostModalProps> = ({
                               data-testid={`host-modal-grab-brush-${peer.id}`}
                               onClick={() => onGrabPeerBrush(peer.id)}
                               disabled={isGrabbing}
-                              title={`Try ${peer.name}'s Brush`}
-                              aria-label={`Try ${peer.name}'s Brush`}
+                              title={t("Try {name}'s Brush", { name: peer.name })}
+                              aria-label={t("Try {name}'s Brush", { name: peer.name })}
                               className="flex items-center gap-1 rounded-ui-xs border border-ui-default bg-ui-control hover:bg-ui-control-hover hover:border-ui-accent-border disabled:opacity-50 px-1.5 py-0.5 text-[10px] text-ui-secondary hover:text-ui-primary transition-colors cursor-pointer"
                             >
                               {isGrabbing ? (
@@ -796,11 +813,11 @@ export const HostModal: React.FC<HostModalProps> = ({
                               ) : (
                                 <Paintbrush className="w-3 h-3 text-ui-accent" />
                               )}
-                              <span>Try Brush</span>
+                              <span>{t('Try Brush')}</span>
                             </button>
                           )}
-                          <span className="text-[10px] font-ui-mono px-1.5 py-0.5 rounded-ui-xs bg-ui-control text-ui-muted capitalize">
-                            {peer.isHost ? 'Host' : peer.role || 'Editor'}
+                          <span className="text-[10px] font-ui-mono px-1.5 py-0.5 rounded-ui-xs bg-ui-control text-ui-muted">
+                            {formatRoleLabel(peer.role, peer.isHost)}
                           </span>
                         </div>
                       </div>
@@ -819,7 +836,7 @@ export const HostModal: React.FC<HostModalProps> = ({
                   className="w-full flex items-center justify-center gap-2 rounded-ui-sm border border-ui-danger/35 bg-ui-danger/15 hover:bg-ui-danger/25 py-2 text-xs font-medium text-ui-danger transition-colors cursor-pointer"
                 >
                   <LogOut className="w-3.5 h-3.5" />
-                  <span>Leave Session</span>
+                  <span>{t('Leave Session')}</span>
                 </button>
               </div>
             </div>
@@ -836,7 +853,7 @@ export const HostModal: React.FC<HostModalProps> = ({
                       : 'text-ui-muted hover:text-ui-primary'
                   }`}
                 >
-                  Host Session
+                  {t('Host Session')}
                 </button>
                 <button
                   type="button"
@@ -847,14 +864,14 @@ export const HostModal: React.FC<HostModalProps> = ({
                       : 'text-ui-muted hover:text-ui-primary'
                   }`}
                 >
-                  Join Room
+                  {t('Join Room')}
                 </button>
               </div>
 
               <div>
                 <label className="text-[11px] font-medium text-ui-secondary mb-1.5 flex items-center gap-1.5">
                   <User className="w-3.5 h-3.5 text-ui-icon-muted" />
-                  <span>Your Nickname</span>
+                  <span>{t('Your Nickname')}</span>
                 </label>
                 <input
                   type="text"
@@ -864,7 +881,7 @@ export const HostModal: React.FC<HostModalProps> = ({
                     setNickname(e.target.value);
                   }}
                   maxLength={40}
-                  placeholder="Your name"
+                  placeholder={t('Your name')}
                   className="w-full rounded-ui-sm border border-ui-default bg-ui-input px-3 py-2 text-xs text-ui-primary placeholder:text-ui-muted/60 focus:border-ui-focus focus:outline-hidden"
                 />
               </div>
@@ -873,7 +890,7 @@ export const HostModal: React.FC<HostModalProps> = ({
                 <>
                   <div>
                     <label className="block text-[11px] font-medium text-ui-secondary mb-1.5">
-                      Room / Canvas Name
+                      {t('Room / Canvas Name')}
                     </label>
                     <input
                       type="text"
@@ -882,7 +899,7 @@ export const HostModal: React.FC<HostModalProps> = ({
                         roomNameEditedRef.current = true;
                         setRoomName(e.target.value);
                       }}
-                      placeholder="Ink Studio Session"
+                      placeholder={t('Ink Studio Session')}
                       className="w-full rounded-ui-sm border border-ui-default bg-ui-input px-3 py-2 text-xs text-ui-primary placeholder:text-ui-muted/60 focus:border-ui-focus focus:outline-hidden"
                     />
                   </div>
@@ -890,7 +907,7 @@ export const HostModal: React.FC<HostModalProps> = ({
                   {/* Network Mode Switcher */}
                   <div>
                     <label className="block text-[11px] font-medium text-ui-secondary mb-1.5">
-                      Connection Mode
+                      {t('Connection Mode')}
                     </label>
                     <div className="space-y-2">
                       {onStartWebRtcHosting && (
@@ -914,14 +931,14 @@ export const HostModal: React.FC<HostModalProps> = ({
                           <div className="min-w-0 flex-1">
                             <div className="flex items-center gap-1.5 flex-wrap">
                               <span className="text-xs font-medium text-ui-primary">
-                                Worldwide P2P (Room Code)
+                                {t('Worldwide P2P (Room Code)')}
                               </span>
                               <span className="text-[9px] font-medium px-1.5 py-0.5 rounded-ui-xs bg-ui-success/15 text-ui-success border border-ui-success/30 leading-none">
-                                Recommended
+                                {t('Recommended')}
                               </span>
                             </div>
                             <div className="text-[10px] text-ui-muted mt-0.5">
-                              Fast direct INK-XXXX code for PC &amp; Android tablets · No setup
+                              {t('Fast direct INK-XXXX code for PC & Android tablets · No setup')}
                             </div>
                           </div>
                         </button>
@@ -947,10 +964,10 @@ export const HostModal: React.FC<HostModalProps> = ({
                           />
                           <div className="min-w-0">
                             <div className="text-xs font-medium text-ui-primary leading-tight">
-                              Web Link (Cloudflare Tunnel)
+                              {t('Web Link (Cloudflare Tunnel)')}
                             </div>
                             <div className="text-[10px] text-ui-muted mt-0.5">
-                              Browser guests &amp; up to 16 peers
+                              {t('Browser guests & up to 16 peers')}
                             </div>
                           </div>
                         </button>
@@ -974,9 +991,11 @@ export const HostModal: React.FC<HostModalProps> = ({
                           />
                           <div className="min-w-0">
                             <div className="text-xs font-medium text-ui-primary leading-tight">
-                              Local Network (LAN)
+                              {t('Local Network (LAN)')}
                             </div>
-                            <div className="text-[10px] text-ui-muted mt-0.5">Same Wi-Fi network</div>
+                            <div className="text-[10px] text-ui-muted mt-0.5">
+                              {t('Same Wi-Fi network')}
+                            </div>
                           </div>
                         </button>
                       </div>
@@ -986,7 +1005,7 @@ export const HostModal: React.FC<HostModalProps> = ({
                   {hostMode === 'lan' && (
                     <div>
                       <label className="block text-[11px] font-medium text-ui-secondary mb-1.5">
-                        Local Port
+                        {t('Local Port')}
                       </label>
                       <input
                         type="number"
@@ -995,7 +1014,7 @@ export const HostModal: React.FC<HostModalProps> = ({
                         className="w-full rounded-ui-sm border border-ui-default bg-ui-input px-3 py-2 text-xs text-ui-primary focus:border-ui-focus focus:outline-hidden font-ui-mono tabular-nums"
                       />
                       <p className="text-[10px] text-ui-muted mt-1">
-                        Default is 30303. Works over local Wi-Fi or virtual LAN (Tailscale).
+                        {t('Default is 30303. Works over local Wi-Fi or virtual LAN (Tailscale).')}
                       </p>
                     </div>
                   )}
@@ -1017,7 +1036,7 @@ export const HostModal: React.FC<HostModalProps> = ({
                               }}
                               className="text-[11px] text-ui-primary underline hover:opacity-80 cursor-pointer"
                             >
-                              Start Quick P2P Room instead
+                              {t('Start Quick P2P Room instead')}
                             </button>
                           )}
                           <button
@@ -1028,7 +1047,7 @@ export const HostModal: React.FC<HostModalProps> = ({
                             }}
                             className="text-[11px] text-ui-primary underline hover:opacity-80 cursor-pointer"
                           >
-                            Start Local Wi-Fi Server instead
+                            {t('Start Local Wi-Fi Server instead')}
                           </button>
                         </div>
                       )}
@@ -1040,18 +1059,25 @@ export const HostModal: React.FC<HostModalProps> = ({
                       <Shield className="w-3.5 h-3.5 text-ui-icon-muted" />
                       <span>
                         {hostMode === 'p2p'
-                          ? 'Direct Encrypted WebRTC P2P'
+                          ? t('Direct Encrypted WebRTC P2P')
                           : hostMode === 'tunnel'
-                            ? 'Encrypted Worldwide Tunnel'
-                            : 'Local Wi-Fi Access'}
+                            ? t('Encrypted Worldwide Tunnel')
+                            : t('Local Wi-Fi Access')}
                       </span>
                     </div>
                     <p className="leading-relaxed">
                       {hostMode === 'p2p'
-                        ? `Generates a short Room Code (INK-XXXX-XXXXXX) with zero server setup or cloudflared download. Android tablets and desktop apps connect directly over WebRTC (up to ${MAX_WEBRTC_PEERS} guests).`
+                        ? t(
+                            'Generates a short Room Code (INK-XXXX-XXXXXX) with zero server setup or cloudflared download. Android tablets and desktop apps connect directly over WebRTC (up to {max} guests).',
+                            { max: MAX_WEBRTC_PEERS }
+                          )
                         : hostMode === 'tunnel'
-                          ? 'Launches a Cloudflare HTTPS/WSS tunnel (HTTP/2 over port 443) so friends on any network can join in a browser or desktop app.'
-                          : 'Reachable only by devices on the same Wi-Fi network or virtual LAN (e.g. Tailscale).'}
+                          ? t(
+                              'Launches a Cloudflare HTTPS/WSS tunnel (HTTP/2 over port 443) so friends on any network can join in a browser or desktop app.'
+                            )
+                          : t(
+                              'Reachable only by devices on the same Wi-Fi network or virtual LAN (e.g. Tailscale).'
+                            )}
                     </p>
                   </div>
 
@@ -1068,10 +1094,10 @@ export const HostModal: React.FC<HostModalProps> = ({
                         <span>
                           {startStatus ||
                             (hostMode === 'p2p'
-                              ? 'Opening P2P Room...'
+                              ? t('Opening P2P Room...')
                               : hostMode === 'tunnel'
-                                ? 'Starting Worldwide Tunnel...'
-                                : 'Starting Server...')}
+                                ? t('Starting Worldwide Tunnel...')
+                                : t('Starting Server...'))}
                         </span>
                       </>
                     ) : (
@@ -1085,8 +1111,8 @@ export const HostModal: React.FC<HostModalProps> = ({
                         )}
                         <span>
                           {hostMode === 'p2p'
-                            ? 'Start Room & Copy Code'
-                            : 'Start Server & Copy Link'}
+                            ? t('Start Room & Copy Code')
+                            : t('Start Server & Copy Link')}
                         </span>
                       </>
                     )}
@@ -1097,14 +1123,19 @@ export const HostModal: React.FC<HostModalProps> = ({
                   <div>
                     <label className="text-[11px] font-medium text-ui-secondary mb-1.5 flex items-center gap-1.5">
                       <Link2 className="w-3.5 h-3.5 text-ui-icon-muted" />
-                      <span>Room Code (INK-XXXX...) or Invite Link</span>
+                      <span>{t('Room Code (INK-XXXX...) or Invite Link')}</span>
                     </label>
                     <input
                       type="text"
                       data-testid="join-target-input"
                       value={joinUrl}
                       onChange={(e) => setJoinUrl(e.target.value)}
-                      placeholder="INK-7429-K8P2M9 or invite link (ws://, wss://, trycloudflare.com)"
+                      onKeyDown={(e) => {
+                        if (isImeComposing(e) && e.key === 'Enter') e.preventDefault();
+                      }}
+                      placeholder={t(
+                        'INK-7429-K8P2M9 or invite link (ws://, wss://, trycloudflare.com)'
+                      )}
                       className="w-full rounded-ui-sm border border-ui-default bg-ui-input px-3 py-2 text-xs text-ui-primary placeholder:text-ui-muted/60 font-ui-mono focus:border-ui-focus focus:outline-hidden"
                     />
                     {parsedJoinTarget && (
@@ -1116,7 +1147,9 @@ export const HostModal: React.FC<HostModalProps> = ({
                           <>
                             <Radio className="w-3 h-3 shrink-0" />
                             <span>
-                              WebRTC P2P Room detected ({parsedJoinTarget.roomCode})
+                              {t('WebRTC P2P Room detected ({code})', {
+                                code: parsedJoinTarget.roomCode,
+                              })}
                             </span>
                           </>
                         ) : (
@@ -1124,30 +1157,37 @@ export const HostModal: React.FC<HostModalProps> = ({
                             <Globe className="w-3 h-3 shrink-0" />
                             <span>
                               {parsedJoinTarget.isSecure
-                                ? 'Secure WebSocket (WSS)'
-                                : 'WebSocket (WS)'}{' '}
-                              detected ({parsedJoinTarget.host})
+                                ? t('Secure WebSocket (WSS) detected ({host})', {
+                                    host: parsedJoinTarget.host,
+                                  })
+                                : t('WebSocket (WS) detected ({host})', {
+                                    host: parsedJoinTarget.host,
+                                  })}
                             </span>
                           </>
                         )}
                       </div>
                     )}
                     <p className="text-[10px] text-ui-muted mt-1">
-                      Paste an Android/PC P2P Room Code (INK-XXXX-XXXXXX), P2P invite link, or
-                      Cloudflare / LAN WebSocket URL.
+                      {t(
+                        'Paste an Android/PC P2P Room Code (INK-XXXX-XXXXXX), P2P invite link, or Cloudflare / LAN WebSocket URL.'
+                      )}
                     </p>
                   </div>
 
                   {parsedJoinTarget?.kind === 'p2p' && !parsedJoinTarget.roomSecret && (
                     <div>
                       <label className="block text-[11px] font-medium text-ui-secondary mb-1.5">
-                        Room Passcode (if separate)
+                        {t('Room Passcode (if separate)')}
                       </label>
                       <input
                         type="text"
                         value={manualSecret}
                         onChange={(e) => setManualSecret(e.target.value.toUpperCase())}
-                        placeholder="e.g. K8P2M9"
+                        onKeyDown={(e) => {
+                          if (isImeComposing(e) && e.key === 'Enter') e.preventDefault();
+                        }}
+                        placeholder={t('e.g. K8P2M9')}
                         className="w-full rounded-ui-sm border border-ui-default bg-ui-input px-3 py-2 text-xs text-ui-primary placeholder:text-ui-muted/60 font-ui-mono focus:border-ui-focus focus:outline-hidden"
                       />
                     </div>
@@ -1161,7 +1201,7 @@ export const HostModal: React.FC<HostModalProps> = ({
                     {isJoining ? (
                       <>
                         <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        <span>Connecting...</span>
+                        <span>{t('Connecting...')}</span>
                       </>
                     ) : (
                       <>
@@ -1172,8 +1212,8 @@ export const HostModal: React.FC<HostModalProps> = ({
                         )}
                         <span>
                           {parsedJoinTarget?.kind === 'p2p'
-                            ? 'Join P2P Room'
-                            : 'Join Session'}
+                            ? t('Join P2P Room')
+                            : t('Join Session')}
                         </span>
                       </>
                     )}

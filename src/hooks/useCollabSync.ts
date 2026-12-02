@@ -79,6 +79,7 @@ import {
 } from '../stores';
 import { PushHistoryStepFn } from './drawing/types';
 import type { CanvasNavigationHandle } from './useCanvasNavigation';
+import { t, td } from '../i18n';
 
 function normalizeAnimForSync(
   tl: AnimationTimeline | null,
@@ -524,7 +525,12 @@ export function useCollabSync({
           settings: trySettings,
         });
         setGrabbingPeerId(null);
-        showToast(`Trying ${snapshot.peerName}'s "${snapshot.brushName}" brush`);
+        showToast(
+          t('Trying {peerName}\'s "{brushName}" brush', {
+            peerName: snapshot.peerName,
+            brushName: td(snapshot.brushName),
+          })
+        );
       };
 
       const { missingHashes, pendingHashes } = hydrateBrushSettingsForLocalUse(
@@ -757,7 +763,7 @@ export function useCollabSync({
 
           pushHistoryStepRef.current?.(
             'brush',
-            'Remote Vector Stroke',
+            t('Remote Vector Stroke'),
             null,
             null,
             targetLayerId,
@@ -835,7 +841,7 @@ export function useCollabSync({
               syncLayers[0]?.id ||
               'layer-1';
 
-      const tabName = (roomName || '').trim() || 'Collab Session';
+      const tabName = (roomName || '').trim() || t('Collab Session');
 
       // Bind documentStore session BEFORE LZ4 BINARY_TILE / BINARY_MASK packets arrive
       syncRemoteDocument(
@@ -868,8 +874,8 @@ export function useCollabSync({
       documentStoreActions.setDocuments([newDoc]);
       documentStoreActions.setActiveDocumentId(newDocId);
       documentStoreActions.setDocumentName(tabName);
-      documentStoreActions.setPerspectiveRuler(syncPerspectiveRuler);
-      documentStoreActions.setStraightRuler(syncStraightRuler);
+      documentStoreActions.setPerspectiveRuler(syncPerspectiveRuler, { recordHistory: false });
+      documentStoreActions.setStraightRuler(syncStraightRuler, { recordHistory: false });
       documentStoreActions.setAnimationTimeline(normalizedAnim);
       uiStoreActions.setAppView('workspace');
 
@@ -1026,12 +1032,12 @@ export function useCollabSync({
 
   const handleRemotePerspectiveRuler = useCallback((ruler: PerspectiveRuler | null) => {
     lastSyncedPerspectiveRef.current = ruler;
-    documentStoreActions.setPerspectiveRuler(ruler);
+    documentStoreActions.setPerspectiveRuler(ruler, { recordHistory: false });
   }, []);
 
   const handleRemoteStraightRuler = useCallback((ruler: StraightRuler | null) => {
     lastSyncedStraightRef.current = ruler;
-    documentStoreActions.setStraightRuler(ruler);
+    documentStoreActions.setStraightRuler(ruler, { recordHistory: false });
   }, []);
 
   const handleRemoteAnimationSync = useCallback((timeline: AnimationTimeline | null) => {
@@ -1049,12 +1055,17 @@ export function useCollabSync({
   const handleRemoteCanvasResize = useCallback(
     (newDims: CanvasDimensions, options: ResizeCanvasOptions) => {
       resizeCanvas?.(newDims, options);
-      documentStoreActions.setDimensions(newDims);
+      documentStoreActions.setDimensions(newDims, useDocumentStore.getState().activeDocumentId);
       resetZoomAndCenter(newDims);
       resetHistory?.();
       lastSyncedSourceLayersRef.current = layersRef.current;
       lastSyncedWireLayersRef.current = layersRef.current.map(serializeLayerForWire);
-      showToast(`Canvas resized remotely to ${newDims.width} × ${newDims.height} px`);
+      showToast(
+        t('Canvas resized remotely to {width} × {height} px', {
+          width: newDims.width,
+          height: newDims.height,
+        })
+      );
     },
     [resizeCanvas, resetZoomAndCenter, resetHistory, showToast]
   );
@@ -1137,7 +1148,7 @@ export function useCollabSync({
       followingPeerIdRef.current = null;
       setFollowingPeerId(null);
       if (!silent) {
-        showToast(`Stopped following ${prevPeer?.name || 'participant'}`);
+        showToast(t('Stopped following {name}', { name: prevPeer?.name || t('participant') }));
       }
     },
     [clearFollowRaf, mp.peers, showToast]
@@ -1157,7 +1168,7 @@ export function useCollabSync({
         ensureFollowGlideLoop();
       }
       multiplayerService.sendCameraSyncRequest(peerId);
-      showToast(`Following ${targetPeer?.name || 'participant'}'s camera`);
+      showToast(t("Following {name}'s camera", { name: targetPeer?.name || t('participant') }));
     },
     [
       mp.isConnected,
@@ -1205,7 +1216,7 @@ export function useCollabSync({
           } else {
             clearPendingBrushTimers();
             setGrabbingPeerId(null);
-            showToast("Couldn't fetch that participant's brush yet — try again in a moment");
+            showToast(t("Couldn't fetch that participant's brush yet — try again in a moment"));
           }
         }
       }, 2800);
@@ -1246,7 +1257,7 @@ export function useCollabSync({
         brushSettings: sent.brushSettings,
         brushAssetRefs: sent.brushAssetRefs,
       });
-      showToast(`Shared "${brushName}" brush with the room`);
+      showToast(t('Shared "{name}" brush with the room', { name: td(brushName) }));
     }
   }, [mp.isConnected, mp.appendLocalSharedBrushChat, getLocalShareableBrush, showToast]);
 
@@ -1257,7 +1268,7 @@ export function useCollabSync({
       activeGrabbedBrush.settings.brushName || activeGrabbedBrush.brushName
     );
     await saveCustomBrush(cspBrush);
-    showToast(`Saved "${cspBrush.name}" to Custom Brushes`);
+    showToast(t('Saved "{name}" to Custom Brushes', { name: cspBrush.name }));
     setActiveGrabbedBrush(null);
   }, [activeGrabbedBrush, showToast]);
 
@@ -1576,7 +1587,7 @@ export function useCollabSync({
       onStatus?: (status: string) => void
     ) => {
       if (!hasOpenDocument) {
-        showToast('Please create or open a canvas before hosting a session.');
+        showToast(t('Please create or open a canvas before hosting a session.'));
         return false;
       }
       const finalHostName = (hostNickname || mp.myPeer.name || 'Artist').trim();
@@ -1593,7 +1604,7 @@ export function useCollabSync({
       onStatus?: (status: string) => void
     ) => {
       if (!hasOpenDocument) {
-        showToast('Please create or open a canvas before hosting a session.');
+        showToast(t('Please create or open a canvas before hosting a session.'));
         return false;
       }
       const finalHostName = (hostNickname || mp.myPeer.name || 'Artist').trim();
@@ -1606,7 +1617,7 @@ export function useCollabSync({
   const handleAddLayer = useCallback(
     (type: 'raster' | 'folder' | 'vector' = 'raster') => {
       if (isSessionActive && !canMutateCanvas(mp.myRole)) {
-        showToast('Viewers have read-only access');
+        showToast(t('Viewers have read-only access'));
         return;
       }
       const created =
@@ -1633,7 +1644,9 @@ export function useCollabSync({
       if (isSessionActive) {
         const perm = canDeleteLayer(id, layersRef.current, mp.myPeer.id, mp.myRole);
         if (!perm.allowed) {
-          showToast(perm.reason || 'You do not have permission to delete this layer');
+          showToast(
+            perm.reason ? td(perm.reason) : t('You do not have permission to delete this layer')
+          );
           return;
         }
       }
@@ -1652,7 +1665,9 @@ export function useCollabSync({
           mp.myRole
         );
         if (allowedIds.length === 0) {
-          showToast(blockedReasons[0] || 'Selected layers cannot be deleted');
+          showToast(
+            blockedReasons[0] ? td(blockedReasons[0]) : t('Selected layers cannot be deleted')
+          );
           return;
         }
         if (blockedReasons.length > 0) {
@@ -1660,13 +1675,16 @@ export function useCollabSync({
             deleteLayer(allowedId);
           }
           showToast(
-            `Deleted ${allowedIds.length} layer(s); protected ${blockedReasons.length} other user layer(s)`
+            t('Deleted {deleted} layer(s); protected {protected} other user layer(s)', {
+              deleted: allowedIds.length,
+              protected: blockedReasons.length,
+            })
           );
           return;
         }
       }
       deleteSelectedLayers();
-      showToast(`Deleted ${selectedLayerIds.length} layers`);
+      showToast(t('Deleted {count} layers', { count: selectedLayerIds.length }));
     } else {
       handleDeleteLayer(activeLayerId);
     }
@@ -1684,11 +1702,11 @@ export function useCollabSync({
 
   const handleGroupSelectedLayers = useCallback(() => {
     if (isSessionActive && !canMutateCanvas(mp.myRole)) {
-      showToast('Viewers have read-only access');
+      showToast(t('Viewers have read-only access'));
       return;
     }
     groupSelectedLayers();
-    showToast('Grouped layers into folder');
+    showToast(t('Grouped layers into folder'));
   }, [isSessionActive, mp.myRole, groupSelectedLayers, showToast]);
 
   const handleToggleVisibility = useCallback(
@@ -1696,7 +1714,7 @@ export function useCollabSync({
       if (isSessionActive) {
         const perm = canEditLayerById(id);
         if (!perm.allowed) {
-          showToast(perm.reason || 'Cannot modify this layer');
+          showToast(perm.reason ? td(perm.reason) : t('Cannot modify this layer'));
           return;
         }
       }
@@ -1710,7 +1728,7 @@ export function useCollabSync({
       if (isSessionActive) {
         const perm = canEditLayerById(id);
         if (!perm.allowed) {
-          showToast(perm.reason || 'Cannot modify this layer');
+          showToast(perm.reason ? td(perm.reason) : t('Cannot modify this layer'));
           return;
         }
       }
@@ -1724,7 +1742,7 @@ export function useCollabSync({
       if (isSessionActive) {
         const perm = canEditLayerById(id);
         if (!perm.allowed) {
-          showToast(perm.reason || 'Cannot rename this layer');
+          showToast(perm.reason ? td(perm.reason) : t('Cannot rename this layer'));
           return;
         }
       }
@@ -1738,7 +1756,7 @@ export function useCollabSync({
       if (isSessionActive) {
         const perm = canEditLayerById(id);
         if (!perm.allowed) {
-          showToast(perm.reason || 'Cannot modify lock on this layer');
+          showToast(perm.reason ? td(perm.reason) : t('Cannot modify lock on this layer'));
           return;
         }
       }
@@ -1754,7 +1772,7 @@ export function useCollabSync({
       if (isSessionActive) {
         const perm = canToggleLayerOwnerLock(target, mp.myPeer.id, mp.myRole);
         if (!perm.allowed) {
-          showToast(perm.reason || 'Cannot toggle owner lock on this layer');
+          showToast(perm.reason ? td(perm.reason) : t('Cannot toggle owner lock on this layer'));
           return;
         }
       }
@@ -1769,7 +1787,7 @@ export function useCollabSync({
             return rest;
           })
         );
-        showToast(`Unlocked "${target.name}" for collaboration`);
+        showToast(t('Unlocked "{name}" for collaboration', { name: target.name }));
       } else {
         const lockPeerId =
           mp.myRole === 'host' && target.ownerPeerId && !peerIdEquals(target.ownerPeerId, mp.myPeer.id)
@@ -1777,7 +1795,7 @@ export function useCollabSync({
             : mp.myPeer.id;
         const lockPeerName =
           mp.myRole === 'host' && target.ownerPeerId && !peerIdEquals(target.ownerPeerId, mp.myPeer.id)
-            ? target.ownerPeerName || 'Owner'
+            ? target.ownerPeerName || t('Owner')
             : mp.myPeer.name;
         setLayers((prev) =>
           prev.map((l) =>
@@ -1792,7 +1810,7 @@ export function useCollabSync({
               : l
           )
         );
-        showToast(`Locked "${target.name}" to ${lockPeerName}`);
+        showToast(t('Locked "{name}" to {owner}', { name: target.name, owner: lockPeerName }));
       }
     },
     [isSessionActive, mp.myPeer.id, mp.myPeer.name, mp.myRole, setLayers, showToast]
@@ -1802,7 +1820,7 @@ export function useCollabSync({
     if (isSessionActive) {
       const perm = canEditLayerById(activeLayerId);
       if (!perm.allowed) {
-        showToast(perm.reason || 'Cannot clear this layer');
+        showToast(perm.reason ? td(perm.reason) : t('Cannot clear this layer'));
         return;
       }
     }

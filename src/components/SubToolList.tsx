@@ -103,6 +103,7 @@ import { BrushPreview } from './BrushPreview';
 import { IconButton } from './ui';
 import { resolveAppearanceTokens } from '../utils/themeEngine';
 import { NEUTRAL_BRUSH_DEFAULTS } from '../utils/brushPresetManager';
+import { isImeComposing, useI18n } from '../i18n';
 
 export interface SubToolListProps {
   customBrushes: CspBrush[];
@@ -364,6 +365,7 @@ function detectCustomGroupTabDropTarget(
 
 export const SubToolList: React.FC<SubToolListProps> = React.memo(
   ({ customBrushes, setCustomBrushes }) => {
+    const { t, td } = useI18n();
     const currentTool = useToolStore((s) => s.tool);
     const activePreset = useToolStore((s) => s.activePresetId);
     const quickBrushIds = useWorkspaceStore((s) => s.quickBrushPanel.brushIds);
@@ -472,6 +474,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
         setGroupContextMenu(null);
       };
       const handleKey = (e: KeyboardEvent) => {
+        if (isImeComposing(e)) return;
         if (e.key === 'Escape') {
           setBrushContextMenu(null);
           setGroupContextMenu(null);
@@ -564,8 +567,8 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
       }
       uiStoreActions.showToast(
         added
-          ? `Added "${brushName}" to Quick Brush Panel`
-          : `Removed "${brushName}" from Quick Brush Panel`
+          ? t('Added "{name}" to Quick Brush Panel', { name: td(brushName) })
+          : t('Removed "{name}" from Quick Brush Panel', { name: td(brushName) })
       );
     };
 
@@ -596,9 +599,11 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
       }
       uiStoreActions.updateAppSettings({ ...latest, shortcuts: nextShortcuts });
       if (shortcut) {
-        uiStoreActions.showToast(`Shortcut assigned: ${formatShortcutLabel(shortcut)}`);
+        uiStoreActions.showToast(
+          t('Shortcut assigned: {shortcut}', { shortcut: formatShortcutLabel(shortcut) })
+        );
       } else {
-        uiStoreActions.showToast('Shortcut cleared');
+        uiStoreActions.showToast(t('Shortcut cleared'));
       }
     };
 
@@ -646,21 +651,30 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
           const first = parsedBrush.importWarnings[0];
           uiStoreActions.showToast(
             count === 1
-              ? `Imported "${parsedBrush.name}" (Notice: ${first})`
-              : `Imported "${parsedBrush.name}" with ${count} CSP import notices — check inspector`
+              ? t('Imported "{name}" (Notice: {notice})', {
+                  name: parsedBrush.name,
+                  notice: first,
+                })
+              : t('Imported "{name}" with {count} CSP import notices — check inspector', {
+                  name: parsedBrush.name,
+                  count,
+                })
           );
         } else {
           uiStoreActions.showToast(
             activeCustomGroup
-              ? `Imported "${parsedBrush.name}" into "${activeCustomGroup.name}"`
-              : `Imported brush "${parsedBrush.name}"`
+              ? t('Imported "{name}" into "{group}"', {
+                  name: parsedBrush.name,
+                  group: activeCustomGroup.name,
+                })
+              : t('Imported brush "{name}"', { name: parsedBrush.name })
           );
         }
       } catch (err: unknown) {
         const msg =
-          err instanceof Error ? err.message : 'Failed to import brush file.';
+          err instanceof Error ? err.message : t('Failed to import brush file.');
         void uiStoreActions.alertDialog({
-          title: 'Brush Import Failed',
+          title: t('Brush Import Failed'),
           message: msg,
         });
       } finally {
@@ -675,12 +689,12 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
         const brush = buildExportableBrush(presetId, customBrushes, liveSettings);
         const res = await exportBrushToInkbFile(brush);
         if (res.exported) {
-          uiStoreActions.showToast(`Saved brush "${res.fileName}"`);
+          uiStoreActions.showToast(t('Saved brush "{fileName}"', { fileName: res.fileName }));
         }
       } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : 'Failed to export brush.';
+        const msg = err instanceof Error ? err.message : t('Failed to export brush.');
         void uiStoreActions.alertDialog({
-          title: 'Brush Export Failed',
+          title: t('Brush Export Failed'),
           message: msg,
         });
       }
@@ -689,15 +703,15 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
     const handleDeleteCustomBrush = async (e: React.MouseEvent | undefined, brush: CspBrush) => {
       e?.stopPropagation();
       const subtitle = brush.badge
-        ? `${brush.badge} brush`
-        : 'Imported custom brush';
+        ? t('{badge} brush', { badge: td(brush.badge) })
+        : t('Imported custom brush');
       const confirmed = await uiStoreActions.confirmDialog({
         variant: 'danger',
-        title: 'Delete Brush',
-        message: 'Are you sure you want to delete this brush?',
-        detail: 'This permanently removes the brush from your library and cannot be undone.',
-        confirmLabel: 'Delete',
-        cancelLabel: 'Cancel',
+        title: t('Delete Brush'),
+        message: t('Are you sure you want to delete this brush?'),
+        detail: t('This permanently removes the brush from your library and cannot be undone.'),
+        confirmLabel: t('Delete'),
+        cancelLabel: t('Cancel'),
         preview: {
           imageUrl: brush.tipDataUrl,
           title: brush.name,
@@ -729,7 +743,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
       const newBrush: CspBrush = {
         ...base,
         id,
-        name: isDecorationMode ? 'New Decoration Brush' : 'New Natural Brush',
+        name: isDecorationMode ? t('New Decoration Brush') : t('New Natural Brush'),
         category: targetCategory,
         badge: isDecorationMode ? 'Decoration' : 'Studio',
         importedAt: Date.now(),
@@ -758,7 +772,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
       const dupBrush: CspBrush = {
         ...exported,
         id,
-        name: `${exported.name} Copy`,
+        name: t('{name} Copy', { name: td(exported.name) }),
         badge: 'Studio',
         importedAt: Date.now(),
       };
@@ -780,14 +794,14 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
 
     const handleCommitCreateGroup = () => {
       const created = subToolGroupStoreActions.createGroup({
-        name: newGroupName.trim() || `Custom Group ${scopedCustomGroups.length + 1}`,
+        name: newGroupName.trim() || t('Custom Group {n}', { n: scopedCustomGroups.length + 1 }),
         color: newGroupColor,
         toolScope: isDecorationMode ? 'decoration' : 'brush',
         selectTab: true,
       });
       setIsCreatingGroup(false);
       setNewGroupName('');
-      uiStoreActions.showToast(`Created Sub Tool group "${created.name}"`);
+      uiStoreActions.showToast(t('Created Sub Tool group "{name}"', { name: created.name }));
     };
 
     const handleCreateGroupFromBrush = useCallback((presetId: BrushPresetId, brushName: string) => {
@@ -797,7 +811,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
         .groups.filter((g) => (decoScope ? isDecorationCustomGroup(g) : !isDecorationCustomGroup(g)))
         .length;
       const created = subToolGroupStoreActions.createGroup({
-        name: `Custom Group ${existingCount + 1}`,
+        name: t('Custom Group {n}', { n: existingCount + 1 }),
         color: SUBTOOL_GROUP_COLOR_SWATCHES[1]?.hex ?? null,
         toolScope: decoScope ? 'decoration' : 'brush',
         initialBrushIds: [presetId],
@@ -805,26 +819,32 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
       });
       setRenamingGroupId(created.id);
       setRenameDraft(created.name);
-      uiStoreActions.showToast(`Created "${created.name}" with "${brushName}"`);
-    }, []);
+      uiStoreActions.showToast(
+        t('Created "{group}" with "{brush}"', { group: created.name, brush: td(brushName) })
+      );
+    }, [t, td]);
 
     const handleDeleteCustomGroup = async (group: CustomSubToolGroup) => {
       const confirmed = await uiStoreActions.confirmDialog({
         variant: 'danger',
-        title: 'Delete Sub Tool Group',
-        message: `Delete custom group "${group.name}"?`,
+        title: t('Delete Sub Tool Group'),
+        message: t('Delete custom group "{name}"?', { name: group.name }),
         detail:
-          group.brushIds.length > 0
-            ? `Its ${group.brushIds.length} sub tool${group.brushIds.length === 1 ? '' : 's'} will safely return to their default sections.`
-            : 'This removes the empty custom Sub Tool group.',
-        confirmLabel: 'Delete Group',
-        cancelLabel: 'Cancel',
+          group.brushIds.length === 1
+            ? t('Its 1 sub tool will safely return to their default sections.')
+            : group.brushIds.length > 1
+              ? t('Its {count} sub tools will safely return to their default sections.', {
+                  count: group.brushIds.length,
+                })
+              : t('This removes the empty custom Sub Tool group.'),
+        confirmLabel: t('Delete Group'),
+        cancelLabel: t('Cancel'),
       });
       if (confirmed) {
         subToolGroupStoreActions.deleteGroup(group.id);
         removeOrphanShortcut(getSubToolGroupCommandId(group.id));
         if (addBrushesGroupId === group.id) setAddBrushesGroupId(null);
-        uiStoreActions.showToast(`Deleted group "${group.name}"`);
+        uiStoreActions.showToast(t('Deleted group "{name}"', { name: group.name }));
       }
     };
 
@@ -969,8 +989,11 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
 
           if (finalTarget.kind === 'quick-brush-panel') {
             const added = workspaceStoreActions.addQuickBrush(presetId);
+            const displayName = td(name);
             uiStoreActions.showToast(
-              added ? `Added "${name}" to Quick Brushes` : `"${name}" is already in Quick Brushes`
+              added
+                ? t('Added "{name}" to Quick Brushes', { name: displayName })
+                : t('"{name}" is already in Quick Brushes', { name: displayName })
             );
             return;
           }
@@ -987,11 +1010,12 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
               visibleIds
             );
             if (finalTarget.groupId !== sourceGroupId) {
-              const targetLabel = getGroupDisplayLabel(
-                finalTarget.groupId,
-                customGroupsRef.current
+              const targetLabel = td(
+                getGroupDisplayLabel(finalTarget.groupId, customGroupsRef.current)
               );
-              uiStoreActions.showToast(`Moved "${name}" to "${targetLabel}"`);
+              uiStoreActions.showToast(
+                t('Moved "{name}" to "{group}"', { name: td(name), group: targetLabel })
+              );
             }
             return;
           }
@@ -1008,11 +1032,12 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
               visibleIds
             );
             if (moved) {
-              const targetLabel = getGroupDisplayLabel(
-                finalTarget.groupId,
-                customGroupsRef.current
+              const targetLabel = td(
+                getGroupDisplayLabel(finalTarget.groupId, customGroupsRef.current)
               );
-              uiStoreActions.showToast(`Moved "${name}" to "${targetLabel}"`);
+              uiStoreActions.showToast(
+                t('Moved "{name}" to "{group}"', { name: td(name), group: targetLabel })
+              );
             }
           }
         };
@@ -1022,7 +1047,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
         window.addEventListener('pointercancel', onCancel);
         window.addEventListener('keydown', onKeyDown);
       },
-      [handleCreateGroupFromBrush]
+      [handleCreateGroupFromBrush, t, td]
     );
 
     // Unified Pointer-Event Drag for Reordering Custom Group Tabs
@@ -1151,6 +1176,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
     ) => {
       const { builtin, custom, ownerGroupId } = options;
       const name = custom ? custom.name : builtin ? builtin.name : presetId;
+      const displayName = custom ? custom.name : builtin ? td(builtin.name, 'brushName') : td(presetId, 'brushName');
       const isSelected =
         isPaintTool(currentTool) &&
         (activePreset === presetId ||
@@ -1171,9 +1197,17 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
           ? activeBrushDrag.target.position
           : null;
 
+      const shortcutSuffix = boundShortcut ? ` (${formatShortcutLabel(boundShortcut)})` : '';
       const rowTitle = builtin
-        ? `${builtin.name} — ${builtin.desc}${boundShortcut ? ` (${formatShortcutLabel(boundShortcut)})` : ''} · Drag to move or reorder`
-        : `${name}${boundShortcut ? ` (${formatShortcutLabel(boundShortcut)})` : ''} · Drag to move or reorder`;
+        ? t('{name} — {desc}{shortcut} · Drag to move or reorder', {
+            name: displayName,
+            desc: td(builtin.desc),
+            shortcut: shortcutSuffix,
+          })
+        : t('{name}{shortcut} · Drag to move or reorder', {
+            name: displayName,
+            shortcut: shortcutSuffix,
+          });
 
       // 1. GRID MODE: Clean 2-column visual brush cards with stroke preview + name below
       if (brushListStyle === 'grid') {
@@ -1244,13 +1278,13 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                   onClick={(e) => handleTogglePinToQuickPanel(presetId, name, e)}
                   title={
                     isPinned
-                      ? `Remove ${name} from Quick Brush Panel`
-                      : `Add ${name} to Quick Brush Panel`
+                      ? t('Remove {name} from Quick Brush Panel', { name: displayName })
+                      : t('Add {name} to Quick Brush Panel', { name: displayName })
                   }
                   aria-label={
                     isPinned
-                      ? `Remove ${name} from Quick Brush Panel`
-                      : `Add ${name} to Quick Brush Panel`
+                      ? t('Remove {name} from Quick Brush Panel', { name: displayName })
+                      : t('Add {name} to Quick Brush Panel', { name: displayName })
                   }
                   aria-pressed={isPinned}
                   className={`w-4 h-4 rounded-ui-xs flex items-center justify-center cursor-pointer transition-opacity ${
@@ -1265,8 +1299,10 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                   type="button"
                   data-testid={`subtool-menu-btn-${presetId}`}
                   onClick={(e) => openBrushMenu(e, presetId, name, custom)}
-                  title={`Sub Tool options for ${name} (move group, shortcut, export)`}
-                  aria-label={`Options for ${name}`}
+                  title={t('Sub Tool options for {name} (move group, shortcut, export)', {
+                    name: displayName,
+                  })}
+                  aria-label={t('Options for {name}', { name: displayName })}
                   className="opacity-0 group-hover:opacity-100 focus:opacity-100 w-4 h-4 rounded-ui-xs bg-ui-panel/90 text-ui-muted hover:text-ui-primary flex items-center justify-center cursor-pointer transition-opacity"
                 >
                   <MoreHorizontal className="w-2.5 h-2.5" />
@@ -1276,12 +1312,12 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
 
             {/* Label & Shortcut Footer */}
             <div className="flex items-center justify-between gap-1 min-w-0 px-0.5">
-              <span className="text-[10.5px] leading-tight truncate flex-1">{name}</span>
+              <span className="text-[10.5px] leading-tight truncate flex-1">{displayName}</span>
               {custom?.importWarnings && custom.importWarnings.length > 0 && (
                 <span
                   title={custom.importWarnings.join('\n')}
                   className="text-ui-warning shrink-0"
-                  aria-label="Import warning"
+                  aria-label={t('Import warning')}
                 >
                   <AlertTriangle className="w-2.5 h-2.5" />
                 </span>
@@ -1290,7 +1326,9 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                 <span
                   data-testid={`subtool-shortcut-badge-${presetId}`}
                   className="text-[8px] font-ui-mono tabular-nums px-1 py-px rounded-ui-xs bg-ui-input text-ui-accent border border-ui-subtle shrink-0"
-                  title={`Shortcut: ${formatShortcutLabel(boundShortcut)}`}
+                  title={t('Shortcut: {shortcut}', {
+                    shortcut: formatShortcutLabel(boundShortcut),
+                  })}
                 >
                   {formatShortcutLabel(boundShortcut)}
                 </span>
@@ -1348,13 +1386,13 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
               {renderBrushTipIcon(builtin, custom, 'w-3 h-3')}
             </span>
 
-            <span className="text-[11px] truncate leading-tight flex-1 min-w-0">{name}</span>
+            <span className="text-[11px] truncate leading-tight flex-1 min-w-0">{displayName}</span>
 
             {custom?.importWarnings && custom.importWarnings.length > 0 && (
               <span
                 title={custom.importWarnings.join('\n')}
                 className="text-ui-warning shrink-0"
-                aria-label="Import warning"
+                aria-label={t('Import warning')}
               >
                 <AlertTriangle className="w-2.5 h-2.5" />
               </span>
@@ -1364,7 +1402,9 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
               <span
                 data-testid={`subtool-shortcut-badge-${presetId}`}
                 className="text-[8.5px] font-ui-mono tabular-nums px-1 py-px rounded-ui-xs bg-ui-input text-ui-accent border border-ui-subtle shrink-0"
-                title={`Shortcut: ${formatShortcutLabel(boundShortcut)}`}
+                title={t('Shortcut: {shortcut}', {
+                  shortcut: formatShortcutLabel(boundShortcut),
+                })}
               >
                 {formatShortcutLabel(boundShortcut)}
               </span>
@@ -1377,13 +1417,13 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                 onClick={(e) => handleTogglePinToQuickPanel(presetId, name, e)}
                 title={
                   isPinned
-                    ? `Remove ${name} from Quick Brush Panel`
-                    : `Add ${name} to Quick Brush Panel`
+                    ? t('Remove {name} from Quick Brush Panel', { name: displayName })
+                    : t('Add {name} to Quick Brush Panel', { name: displayName })
                 }
                 aria-label={
                   isPinned
-                    ? `Remove ${name} from Quick Brush Panel`
-                    : `Add ${name} to Quick Brush Panel`
+                    ? t('Remove {name} from Quick Brush Panel', { name: displayName })
+                    : t('Add {name} to Quick Brush Panel', { name: displayName })
                 }
                 aria-pressed={isPinned}
                 className={`shrink-0 cursor-pointer transition-opacity ${
@@ -1400,8 +1440,10 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                 type="button"
                 data-testid={`subtool-menu-btn-${presetId}`}
                 onClick={(e) => openBrushMenu(e, presetId, name, custom)}
-                title={`Sub Tool options for ${name} (move group, shortcut, export)`}
-                aria-label={`Options for ${name}`}
+                title={t('Sub Tool options for {name} (move group, shortcut, export)', {
+                  name: displayName,
+                })}
+                aria-label={t('Options for {name}', { name: displayName })}
                 className="opacity-0 group-hover:opacity-100 focus:opacity-100 text-ui-muted hover:text-ui-primary shrink-0 cursor-pointer"
               >
                 <MoreHorizontal className="w-2.5 h-2.5" />
@@ -1409,7 +1451,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
               <button
                 type="button"
                 onClick={(e) => handleExportBrush(presetId, e)}
-                title={`Export ${name} (.inkb)`}
+                title={t('Export {name} (.inkb)', { name: displayName })}
                 className="opacity-0 group-hover:opacity-100 text-ui-muted hover:text-ui-primary shrink-0 cursor-pointer"
               >
                 <Download className="w-2.5 h-2.5" />
@@ -1418,7 +1460,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                 <button
                   type="button"
                   onClick={(e) => void handleDeleteCustomBrush(e, custom)}
-                  title="Delete brush"
+                  title={t('Delete brush')}
                   className="opacity-0 group-hover:opacity-100 text-ui-muted hover:text-ui-danger shrink-0 cursor-pointer"
                 >
                   <Trash2 className="w-2.5 h-2.5" />
@@ -1485,13 +1527,13 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
 
           {/* Clean single-line name + optional warning/shortcut/star */}
           <div className="flex-1 min-w-0 flex items-center gap-1">
-            <span className="text-[11px] truncate leading-tight">{name}</span>
+            <span className="text-[11px] truncate leading-tight">{displayName}</span>
 
             {custom?.importWarnings && custom.importWarnings.length > 0 && (
               <span
                 title={custom.importWarnings.join('\n')}
                 className="text-ui-warning shrink-0"
-                aria-label="Import warning"
+                aria-label={t('Import warning')}
               >
                 <AlertTriangle className="w-2.5 h-2.5" />
               </span>
@@ -1501,7 +1543,9 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
               <span
                 data-testid={`subtool-shortcut-badge-${presetId}`}
                 className="text-[8.5px] font-ui-mono tabular-nums px-1 py-px rounded-ui-xs bg-ui-input text-ui-accent border border-ui-subtle shrink-0"
-                title={`Shortcut: ${formatShortcutLabel(boundShortcut)}`}
+                title={t('Shortcut: {shortcut}', {
+                  shortcut: formatShortcutLabel(boundShortcut),
+                })}
               >
                 {formatShortcutLabel(boundShortcut)}
               </span>
@@ -1513,13 +1557,13 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
               onClick={(e) => handleTogglePinToQuickPanel(presetId, name, e)}
               title={
                 isPinned
-                  ? `Remove ${name} from Quick Brush Panel`
-                  : `Add ${name} to Quick Brush Panel`
+                  ? t('Remove {name} from Quick Brush Panel', { name: displayName })
+                  : t('Add {name} to Quick Brush Panel', { name: displayName })
               }
               aria-label={
                 isPinned
-                  ? `Remove ${name} from Quick Brush Panel`
-                  : `Add ${name} to Quick Brush Panel`
+                  ? t('Remove {name} from Quick Brush Panel', { name: displayName })
+                  : t('Add {name} to Quick Brush Panel', { name: displayName })
               }
               aria-pressed={isPinned}
               className={`shrink-0 cursor-pointer transition-opacity ${
@@ -1553,8 +1597,10 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                 type="button"
                 data-testid={`subtool-menu-btn-${presetId}`}
                 onClick={(e) => openBrushMenu(e, presetId, name, custom)}
-                title={`Sub Tool options for ${name} (move group, shortcut, export)`}
-                aria-label={`Options for ${name}`}
+                title={t('Sub Tool options for {name} (move group, shortcut, export)', {
+                  name: displayName,
+                })}
+                aria-label={t('Options for {name}', { name: displayName })}
                 className="p-0.5 rounded-ui-xs text-ui-muted hover:text-ui-primary cursor-pointer"
               >
                 <MoreHorizontal className="w-2.5 h-2.5" />
@@ -1562,7 +1608,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
               <button
                 type="button"
                 onClick={(e) => handleExportBrush(presetId, e)}
-                title={`Export ${name} (.inkb)`}
+                title={t('Export {name} (.inkb)', { name: displayName })}
                 className="p-0.5 rounded-ui-xs text-ui-muted hover:text-ui-primary cursor-pointer"
               >
                 <Download className="w-2.5 h-2.5" />
@@ -1571,7 +1617,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                 <button
                   type="button"
                   onClick={(e) => void handleDeleteCustomBrush(e, custom)}
-                  title="Delete brush"
+                  title={t('Delete brush')}
                   className="p-0.5 rounded-ui-xs text-ui-muted hover:text-ui-danger cursor-pointer"
                 >
                   <Trash2 className="w-2.5 h-2.5" />
@@ -1647,6 +1693,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                   maxLength={32}
                   onChange={(e) => setRenameDraft(e.target.value)}
                   onKeyDown={(e) => {
+                    if (isImeComposing(e)) return;
                     if (e.key === 'Enter') handleCommitRenameGroup(group.id);
                     if (e.key === 'Escape') {
                       setRenamingGroupId(null);
@@ -1669,7 +1716,9 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                 }}
                 onContextMenu={(e) => openGroupMenu(e, group, groupIndex)}
                 className="flex items-center gap-1 min-w-0 flex-1 text-left text-[9.5px] uppercase tracking-[0.06em] text-ui-secondary hover:text-ui-primary select-none cursor-pointer"
-                title={`${group.name} (double-click to rename, right-click for options)`}
+                title={t('{name} (double-click to rename, right-click for options)', {
+                  name: group.name,
+                })}
               >
                 {!isFocusedSingleView &&
                   (isCollapsed ? (
@@ -1697,7 +1746,9 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                 <span
                   data-testid={`subtool-group-shortcut-badge-${group.id}`}
                   className="text-[8.5px] font-ui-mono px-1 py-px rounded-ui-xs bg-ui-input text-ui-accent border border-ui-subtle"
-                  title={`Group shortcut: ${formatShortcutLabel(groupShortcut)}`}
+                  title={t('Group shortcut: {shortcut}', {
+                    shortcut: formatShortcutLabel(groupShortcut),
+                  })}
                 >
                   {formatShortcutLabel(groupShortcut)}
                 </span>
@@ -1708,7 +1759,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                 onClick={() =>
                   setAddBrushesGroupId((cur) => (cur === group.id ? null : group.id))
                 }
-                title={`Add or manage brushes in "${group.name}"`}
+                title={t('Add or manage brushes in "{name}"', { name: group.name })}
                 className={`p-0.5 rounded-ui-xs cursor-pointer transition-colors ${
                   isAddingBrushes
                     ? 'text-ui-accent bg-ui-control-active'
@@ -1721,7 +1772,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                 type="button"
                 data-testid={`subtool-group-menu-btn-${group.id}`}
                 onClick={(e) => openGroupMenu(e, group, groupIndex)}
-                title={`Options for "${group.name}"`}
+                title={t('Options for "{name}"', { name: group.name })}
                 className="p-0.5 rounded-ui-xs text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover cursor-pointer"
               >
                 <MoreHorizontal className="w-2.5 h-2.5" />
@@ -1736,12 +1787,12 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
               className="mx-0.5 p-1.5 rounded-ui-sm bg-ui-input border border-ui-subtle space-y-1"
             >
               <div className="flex items-center justify-between text-[9.5px] text-ui-secondary">
-                <span>Assign brushes to &ldquo;{group.name}&rdquo;</span>
+                <span>{t('Assign brushes to \u201c{name}\u201d', { name: group.name })}</span>
                 <button
                   type="button"
                   onClick={() => setAddBrushesGroupId(null)}
                   className="text-ui-muted hover:text-ui-primary cursor-pointer"
-                  aria-label="Close brush picker"
+                  aria-label={t('Close brush picker')}
                 >
                   <X className="w-3 h-3" />
                 </button>
@@ -1796,7 +1847,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                           : 'text-ui-muted hover:bg-ui-control-hover hover:text-ui-primary'
                       }`}
                     >
-                      <span className="truncate">{bb.name}</span>
+                      <span className="truncate">{td(bb.name)}</span>
                       {inThisGroup ? (
                         <Check className="w-2.5 h-2.5 text-ui-accent shrink-0" />
                       ) : (
@@ -1813,14 +1864,14 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
             (resolvedMembers.length === 0 ? (
               <div className="mx-0.5 px-2 py-2 rounded-ui-sm border border-dashed border-ui-default bg-ui-input text-center space-y-1">
                 <div className="text-[10px] text-ui-muted">
-                  Drag any brush here or add sub tools
+                  {t('Drag any brush here or add sub tools')}
                 </div>
                 <button
                   type="button"
                   onClick={() => setAddBrushesGroupId(group.id)}
                   className="px-2 py-0.5 rounded-ui-xs bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-[10px] text-ui-primary cursor-pointer"
                 >
-                  + Add Sub Tools
+                  {t('+ Add Sub Tools')}
                 </button>
               </div>
             ) : (
@@ -1831,19 +1882,23 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
     };
 
     const getDragGhostHint = (drag: ActiveBrushPointerDrag): string | null => {
-      const t = drag.target;
-      if (!t) return null;
-      if (t.kind === 'create-group') return '+ Create New Group';
-      if (t.kind === 'quick-brush-panel') return '+ Pin to Quick Brushes';
-      if (t.kind === 'group-tab' || t.kind === 'group-section') {
-        if (t.groupId === drag.sourceGroupId) return null;
-        return `Move to ${getGroupDisplayLabel(t.groupId, customGroups)}`;
+      const target = drag.target;
+      if (!target) return null;
+      if (target.kind === 'create-group') return t('+ Create New Group');
+      if (target.kind === 'quick-brush-panel') return t('+ Pin to Quick Brushes');
+      if (target.kind === 'group-tab' || target.kind === 'group-section') {
+        if (target.groupId === drag.sourceGroupId) return null;
+        return t('Move to {group}', {
+          group: td(getGroupDisplayLabel(target.groupId, customGroups)),
+        });
       }
-      if (t.kind === 'brush-row') {
-        const grpLabel = getGroupDisplayLabel(t.groupId, customGroups);
-        return t.groupId === drag.sourceGroupId
-          ? `Reorder (${t.position})`
-          : `Move to ${grpLabel}`;
+      if (target.kind === 'brush-row') {
+        const grpLabel = td(getGroupDisplayLabel(target.groupId, customGroups));
+        return target.groupId === drag.sourceGroupId
+          ? target.position === 'before'
+            ? t('Reorder (before)')
+            : t('Reorder (after)')
+          : t('Move to {group}', { group: grpLabel });
       }
       return null;
     };
@@ -1865,9 +1920,9 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
             <IconButton
               size="xs"
               onClick={handleCreateNewBrush}
-              title="Create New Brush in Brush Studio"
+              title={t('Create New Brush in Brush Studio')}
               icon={<Plus className="w-3 h-3" />}
-              label="New"
+              label={t('New')}
             />
             <IconButton
               size="xs"
@@ -1877,19 +1932,19 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                 setIsCreatingGroup((v) => !v);
                 setNewGroupName('');
               }}
-              title="Create Custom Sub Tool Group"
+              title={t('Create Custom Sub Tool Group')}
               icon={<FolderPlus className="w-3 h-3" />}
             />
             <IconButton
               size="xs"
               onClick={() => void handleDuplicateActiveBrush()}
-              title="Duplicate Active Brush"
+              title={t('Duplicate Active Brush')}
               icon={<Copy className="w-2.5 h-2.5" />}
             />
             <IconButton
               size="xs"
               onClick={() => uiStoreActions.setBrushStudioModalOpen(true)}
-              title="Edit Active Brush in Brush Studio"
+              title={t('Edit Active Brush in Brush Studio')}
               icon={<Sliders className="w-2.5 h-2.5" />}
             />
           </div>
@@ -1902,8 +1957,8 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
               onClick={() => workspaceStoreActions.toggleQuickBrushPanelVisible()}
               title={
                 quickBrushVisible
-                  ? 'Hide Quick-Access Brush Panel (Shift+B)'
-                  : 'Show Quick-Access Brush Panel (Shift+B)'
+                  ? t('Hide Quick-Access Brush Panel (Shift+B)')
+                  : t('Show Quick-Access Brush Panel (Shift+B)')
               }
               aria-pressed={quickBrushVisible}
               icon={<Star className="w-2.5 h-2.5" fill={quickBrushVisible ? 'currentColor' : 'none'} />}
@@ -1911,7 +1966,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
             <IconButton
               size="xs"
               onClick={() => sutInputRef.current?.click()}
-              title="Import Brush (.inkb, .sut)"
+              title={t('Import Brush (.inkb, .sut)')}
               icon={<FolderDown className="w-2.5 h-2.5" />}
             />
             <IconButton
@@ -1922,7 +1977,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                     (isDecorationMode ? DEFAULT_DECORATION_PRESET_ID : DEFAULT_BRUSH_PRESET_ID)
                 )
               }
-              title="Export Active Brush (.inkb)"
+              title={t('Export Active Brush (.inkb)')}
               icon={<Download className="w-2.5 h-2.5" />}
             />
           </div>
@@ -1947,9 +2002,9 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                   ? 'bg-ui-accent-subtle text-ui-primary font-medium border-ui-accent-border/45'
                   : 'text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover border-transparent'
               }`}
-              title="Show all Decoration sub tools"
+              title={t('Show all Decoration sub tools')}
             >
-              All
+              {t('All')}
               {effectiveActiveDecorationTab === 'all' && (
                 <span className="absolute bottom-0 left-1 right-1 h-[2px] bg-ui-accent rounded-full" />
               )}
@@ -1982,7 +2037,10 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                     setRenameDraft(group.name);
                   }}
                   onContextMenu={(e) => openGroupMenu(e, group, idx)}
-                  title={`${group.name}${grpShortcut ? ` (${formatShortcutLabel(grpShortcut)})` : ''} — Drag brushes here or right-click for options`}
+                  title={t('{name}{shortcut} — Drag brushes here or right-click for options', {
+                    name: group.name,
+                    shortcut: grpShortcut ? ` (${formatShortcutLabel(grpShortcut)})` : '',
+                  })}
                   className={`relative h-5 px-1.5 rounded-ui-xs flex items-center gap-1 text-[10px] shrink-0 max-w-[100px] transition-colors cursor-pointer border ${
                     isBrushDropOver || isGroupReorderOver
                       ? 'bg-ui-accent-subtle text-ui-accent border-ui-accent ring-1 ring-ui-accent'
@@ -2012,6 +2070,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
               const isBrushDropOver =
                 activeBrushDrag?.target?.kind === 'group-tab' &&
                 activeBrushDrag.target.groupId === sec.id;
+              const secLabel = td(sec.label);
               return (
                 <button
                   key={sec.id}
@@ -2021,7 +2080,10 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                   onClick={() =>
                     subToolGroupStoreActions.setActiveDecorationTab(sec.id as DecorationCategory)
                   }
-                  title={`${sec.label} decoration brushes — Drag any brush here to move it into ${sec.label}`}
+                  title={t(
+                    '{label} decoration brushes — Drag any brush here to move it into {label}',
+                    { label: secLabel }
+                  )}
                   className={`relative h-5 px-1.5 rounded-ui-xs text-[10px] shrink-0 transition-colors cursor-pointer border ${
                     isBrushDropOver
                       ? 'bg-ui-accent-subtle text-ui-accent border-ui-accent ring-1 ring-ui-accent'
@@ -2030,7 +2092,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                         : 'text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover border-transparent'
                   }`}
                 >
-                  {sec.label}
+                  {secLabel}
                   {isTabActive && !isBrushDropOver && (
                     <span className="absolute bottom-0 left-1 right-1 h-[2px] bg-ui-accent rounded-full" />
                   )}
@@ -2047,8 +2109,8 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                 setIsCreatingGroup((v) => !v);
                 setNewGroupName('');
               }}
-              title="Create Custom Sub Tool Group (click or drag any brush here)"
-              aria-label="Create Custom Sub Tool Group"
+              title={t('Create Custom Sub Tool Group (click or drag any brush here)')}
+              aria-label={t('Create Custom Sub Tool Group')}
               className={`h-5 px-1.5 rounded-ui-xs flex items-center gap-0.5 text-[10px] shrink-0 transition-colors cursor-pointer border ${
                 isCreateGroupDropActive
                   ? 'bg-ui-accent text-ui-accent-contrast border-transparent font-semibold'
@@ -2060,7 +2122,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
               }`}
             >
               <FolderPlus className="w-2.5 h-2.5 shrink-0" />
-              <span>{activeBrushDrag ? 'New Group' : '+ Group'}</span>
+              <span>{activeBrushDrag ? t('New Group') : t('+ Group')}</span>
             </button>
           </div>
         ) : (
@@ -2081,9 +2143,9 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                 ? 'bg-ui-accent-subtle text-ui-primary font-medium border-ui-accent-border/45'
                 : 'text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover border-transparent'
             }`}
-            title="Show all Sub Tool groups"
+            title={t('Show all Sub Tool groups')}
           >
-            All
+            {t('All')}
             {effectiveActiveTab === 'all' && (
               <span className="absolute bottom-0 left-1 right-1 h-[2px] bg-ui-accent rounded-full" />
             )}
@@ -2116,7 +2178,10 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                   setRenameDraft(group.name);
                 }}
                 onContextMenu={(e) => openGroupMenu(e, group, idx)}
-                title={`${group.name}${grpShortcut ? ` (${formatShortcutLabel(grpShortcut)})` : ''} — Drag brushes here or right-click for options`}
+                title={t('{name}{shortcut} — Drag brushes here or right-click for options', {
+                  name: group.name,
+                  shortcut: grpShortcut ? ` (${formatShortcutLabel(grpShortcut)})` : '',
+                })}
                 className={`relative h-5 px-1.5 rounded-ui-xs flex items-center gap-1 text-[10px] shrink-0 max-w-[100px] transition-colors cursor-pointer border ${
                   isBrushDropOver || isGroupReorderOver
                     ? 'bg-ui-accent-subtle text-ui-accent border-ui-accent ring-1 ring-ui-accent'
@@ -2147,6 +2212,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
             const isBrushDropOver =
               activeBrushDrag?.target?.kind === 'group-tab' &&
               activeBrushDrag.target.groupId === sec.id;
+            const secLabel = td(sec.label);
             return (
               <button
                 key={sec.id}
@@ -2154,7 +2220,9 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                 data-testid={`subtool-group-tab-${sec.id}`}
                 data-subtool-drop-tab={sec.id}
                 onClick={() => subToolGroupStoreActions.setActiveTab(sec.id)}
-                title={`${sec.label} sub tools — Drag any brush here to move it into ${sec.label}`}
+                title={t('{label} sub tools — Drag any brush here to move it into {label}', {
+                  label: secLabel,
+                })}
                 className={`relative h-5 px-1.5 rounded-ui-xs text-[10px] shrink-0 transition-colors cursor-pointer border ${
                   isBrushDropOver
                     ? 'bg-ui-accent-subtle text-ui-accent border-ui-accent ring-1 ring-ui-accent'
@@ -2163,7 +2231,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                       : 'text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover border-transparent'
                 }`}
               >
-                {shortBuiltinTabLabel(sec.id, sec.label)}
+                {td(shortBuiltinTabLabel(sec.id, sec.label))}
                 {isTabActive && !isBrushDropOver && (
                   <span className="absolute bottom-0 left-1 right-1 h-[2px] bg-ui-accent rounded-full" />
                 )}
@@ -2177,7 +2245,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
               data-testid="subtool-group-tab-custom"
               data-subtool-drop-tab="custom"
               onClick={() => subToolGroupStoreActions.setActiveTab('custom')}
-              title="Imported & custom brushes — Drag any brush here to move it into Imported"
+              title={t('Imported & custom brushes — Drag any brush here to move it into Imported')}
               className={`relative h-5 px-1.5 rounded-ui-xs text-[10px] shrink-0 transition-colors cursor-pointer border ${
                 activeBrushDrag?.target?.kind === 'group-tab' &&
                 activeBrushDrag.target.groupId === 'custom'
@@ -2187,7 +2255,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                     : 'text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover border-transparent'
               }`}
             >
-              Imported
+              {t('Imported')}
               {effectiveActiveTab === 'custom' &&
                 !(activeBrushDrag?.target?.kind === 'group-tab' && activeBrushDrag.target.groupId === 'custom') && (
                   <span className="absolute bottom-0 left-1 right-1 h-[2px] bg-ui-accent rounded-full" />
@@ -2204,8 +2272,8 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
               setIsCreatingGroup((v) => !v);
               setNewGroupName('');
             }}
-            title="Create Custom Sub Tool Group (click or drag any brush here)"
-            aria-label="Create Custom Sub Tool Group"
+            title={t('Create Custom Sub Tool Group (click or drag any brush here)')}
+            aria-label={t('Create Custom Sub Tool Group')}
             className={`h-5 px-1.5 rounded-ui-xs flex items-center gap-0.5 text-[10px] shrink-0 transition-colors cursor-pointer border ${
               isCreateGroupDropActive
                 ? 'bg-ui-accent text-ui-accent-contrast border-transparent font-semibold'
@@ -2217,7 +2285,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
             }`}
           >
             <FolderPlus className="w-2.5 h-2.5 shrink-0" />
-            <span>{activeBrushDrag ? 'New Group' : '+ Group'}</span>
+            <span>{activeBrushDrag ? t('New Group') : t('+ Group')}</span>
           </button>
         </div>
         )}
@@ -2235,9 +2303,10 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                 autoFocus
                 value={newGroupName}
                 maxLength={32}
-                placeholder={`Custom Group ${scopedCustomGroups.length + 1}`}
+                placeholder={t('Custom Group {n}', { n: scopedCustomGroups.length + 1 })}
                 onChange={(e) => setNewGroupName(e.target.value)}
                 onKeyDown={(e) => {
+                  if (isImeComposing(e)) return;
                   if (e.key === 'Enter') {
                     e.preventDefault();
                     handleCommitCreateGroup();
@@ -2253,28 +2322,29 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                 onClick={handleCommitCreateGroup}
                 className="h-6 px-2 rounded-ui-sm bg-ui-accent text-ui-accent-contrast text-[10px] font-medium cursor-pointer shrink-0"
               >
-                Create
+                {t('Create')}
               </button>
               <button
                 type="button"
                 onClick={() => setIsCreatingGroup(false)}
-                aria-label="Cancel creating group"
+                aria-label={t('Cancel creating group')}
                 className="w-6 h-6 rounded-ui-xs flex items-center justify-center text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover cursor-pointer shrink-0"
               >
                 <X className="w-3 h-3" />
               </button>
             </div>
             <div className="flex items-center gap-1.5">
-              <span className="text-[9.5px] text-ui-muted">Tag:</span>
+              <span className="text-[9.5px] text-ui-muted">{t('Tag:')}</span>
               {SUBTOOL_GROUP_COLOR_SWATCHES.map((sw) => {
                 const selected = newGroupColor === sw.hex;
+                const swLabel = td(sw.label);
                 return (
                   <button
                     key={sw.id}
                     type="button"
                     onClick={() => setNewGroupColor(sw.hex)}
-                    title={sw.label}
-                    aria-label={`Color ${sw.label}`}
+                    title={swLabel}
+                    aria-label={t('Color {label}', { label: swLabel })}
                     className={`w-3.5 h-3.5 rounded-full flex items-center justify-center cursor-pointer transition-transform ${
                       selected ? 'ring-1 ring-ui-primary scale-110' : 'opacity-70 hover:opacity-100'
                     }`}
@@ -2327,14 +2397,14 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
           {isDraggingFileOver && (
             <div className="absolute inset-1 bg-ui-elevated/95 border border-ui-accent-border rounded-ui-sm flex flex-col items-center justify-center p-2 text-center z-30 pointer-events-none">
               <FolderDown className="w-4 h-4 text-ui-accent mb-1" />
-              <span className="text-[10px] text-ui-primary">Drop .inkb / .sut</span>
+              <span className="text-[10px] text-ui-primary">{t('Drop .inkb / .sut')}</span>
             </div>
           )}
 
           {isImportingSut && (
             <div className="px-2 py-1 rounded-ui-sm bg-ui-control border border-ui-subtle text-[10px] text-ui-primary flex items-center gap-1.5">
               <Loader2 className="w-3 h-3 animate-spin" />
-              <span className="truncate">Importing...</span>
+              <span className="truncate">{t('Importing...')}</span>
             </div>
           )}
 
@@ -2403,7 +2473,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                         ) : (
                           <ChevronDown className="w-2.5 h-2.5 shrink-0 text-ui-icon-muted" />
                         )}
-                        <span className="truncate font-medium">{section.label}</span>
+                        <span className="truncate font-medium">{td(section.label)}</span>
                       </span>
                       <span className="text-[9px] text-ui-muted font-ui-mono tabular-nums shrink-0">
                         {resolvedItems.length}
@@ -2414,7 +2484,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                   {!isCollapsed &&
                     (resolvedItems.length === 0 ? (
                       <div className="px-2 py-2 text-[10px] text-ui-muted text-center border border-dashed border-ui-default rounded-ui-sm">
-                        Drag any brush here to add to {section.label}
+                        {t('Drag any brush here to add to {label}', { label: td(section.label) })}
                       </div>
                     ) : (
                       renderBrushCollection(resolvedItems, section.id)
@@ -2469,7 +2539,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                         ) : (
                           <ChevronDown className="w-2.5 h-2.5 shrink-0 text-ui-icon-muted" />
                         )}
-                        <span className="truncate font-medium">{section.label}</span>
+                        <span className="truncate font-medium">{td(section.label)}</span>
                       </span>
                       <span className="text-[9px] text-ui-muted font-ui-mono tabular-nums shrink-0">
                         {resolvedItems.length}
@@ -2480,7 +2550,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                   {!isCollapsed &&
                     (resolvedItems.length === 0 ? (
                       <div className="px-2 py-2 text-[10px] text-ui-muted text-center border border-dashed border-ui-default rounded-ui-sm">
-                        Drag any brush here to add to {section.label}
+                        {t('Drag any brush here to add to {label}', { label: td(section.label) })}
                       </div>
                     ) : (
                       renderBrushCollection(resolvedItems, section.id)
@@ -2524,7 +2594,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                         ) : (
                           <ChevronDown className="w-2.5 h-2.5 shrink-0 text-ui-icon-muted" />
                         )}
-                        <span className="truncate font-medium">Imported</span>
+                        <span className="truncate font-medium">{t('Imported')}</span>
                       </span>
                       <span className="text-[9px] text-ui-muted font-ui-mono tabular-nums shrink-0">
                         {resolvedImported.length}
@@ -2554,7 +2624,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
               className="pointer-events-none select-none flex items-center gap-1.5 px-2.5 py-1 rounded-ui-md bg-ui-floating border border-ui-accent shadow-ui-floating text-[11px] text-ui-primary"
             >
               <GripVertical className="w-3 h-3 text-ui-accent shrink-0" />
-              <span className="font-medium max-w-[140px] truncate">{activeBrushDrag.name}</span>
+              <span className="font-medium max-w-[140px] truncate">{td(activeBrushDrag.name)}</span>
               {getDragGhostHint(activeBrushDrag) && (
                 <span className="text-[10px] text-ui-accent border-l border-ui-subtle pl-1.5 whitespace-nowrap">
                   {getDragGhostHint(activeBrushDrag)}
@@ -2600,7 +2670,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
               className="w-52 max-h-[80vh] overflow-y-auto rounded-ui-md bg-ui-elevated border border-ui-default shadow-ui-popover p-1 text-[11px] text-ui-primary select-none"
             >
               <div className="px-2 py-0.5 text-[10px] text-ui-muted truncate font-medium">
-                {brushContextMenu.name}
+                {td(brushContextMenu.name)}
               </div>
               <div className="my-0.5 border-t border-ui-subtle" />
 
@@ -2620,7 +2690,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
               >
                 <span className="flex items-center gap-1.5">
                   <Keyboard className="w-3 h-3 text-ui-accent" />
-                  <span>Set Shortcut...</span>
+                  <span>{t('Set Shortcut...')}</span>
                 </span>
                 {shortcuts[getSubToolCommandId(brushContextMenu.presetId)] && (
                   <span className="text-[9px] font-ui-mono text-ui-muted">
@@ -2639,13 +2709,13 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                   className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm hover:bg-ui-control-hover text-ui-secondary hover:text-ui-primary cursor-pointer text-left"
                 >
                   <X className="w-3 h-3" />
-                  <span>Clear Shortcut</span>
+                  <span>{t('Clear Shortcut')}</span>
                 </button>
               )}
 
               <div className="my-0.5 border-t border-ui-subtle" />
               <div className="px-2 py-0.5 text-[9.5px] uppercase tracking-wider text-ui-muted">
-                Move to Sub Tool Group
+                {t('Move to Sub Tool Group')}
               </div>
 
               {(() => {
@@ -2675,7 +2745,10 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                               g.id
                             );
                             uiStoreActions.showToast(
-                              `Moved "${brushContextMenu.name}" to "${g.name}"`
+                              t('Moved "{name}" to "{group}"', {
+                                name: td(brushContextMenu.name),
+                                group: g.name,
+                              })
                             );
                             setBrushContextMenu(null);
                           }}
@@ -2696,6 +2769,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                     {(isDecorationMode ? DECORATION_BRUSH_SECTIONS : BUILTIN_BRUSH_SECTIONS).map(
                       (sec) => {
                       const isMember = currentGroupId === sec.id;
+                      const secLabel = td(sec.label);
                       return (
                         <button
                           key={sec.id}
@@ -2709,13 +2783,16 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                               builtinGroupMemberIds[sec.id]
                             );
                             uiStoreActions.showToast(
-                              `Moved "${brushContextMenu.name}" to "${sec.label}"`
+                              t('Moved "{name}" to "{group}"', {
+                                name: td(brushContextMenu.name),
+                                group: secLabel,
+                              })
                             );
                             setBrushContextMenu(null);
                           }}
                           className="w-full flex items-center justify-between gap-1.5 px-2 py-1 rounded-ui-sm hover:bg-ui-control-hover text-ui-secondary hover:text-ui-primary cursor-pointer text-left"
                         >
-                          <span className="truncate">{sec.label}</span>
+                          <span className="truncate">{secLabel}</span>
                           {isMember && <Check className="w-3 h-3 text-ui-accent shrink-0" />}
                         </button>
                       );
@@ -2732,7 +2809,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                       className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm hover:bg-ui-control-hover text-ui-accent cursor-pointer text-left"
                     >
                       <FolderPlus className="w-3 h-3 shrink-0" />
-                      <span>New Group with Brush...</span>
+                      <span>{t('New Group with Brush...')}</span>
                     </button>
 
                     {currentGroupId !== factoryGroupId && (
@@ -2744,14 +2821,16 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                             brushContextMenu.presetId
                           );
                           uiStoreActions.showToast(
-                            `Returned "${brushContextMenu.name}" to default section`
+                            t('Returned "{name}" to default section', {
+                              name: td(brushContextMenu.name),
+                            })
                           );
                           setBrushContextMenu(null);
                         }}
                         className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm hover:bg-ui-control-hover text-ui-secondary hover:text-ui-primary cursor-pointer text-left"
                       >
                         <Undo2 className="w-3 h-3 shrink-0" />
-                        <span>Return to Default Section</span>
+                        <span>{t('Return to Default Section')}</span>
                       </button>
                     )}
                   </>
@@ -2771,8 +2850,8 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                 <Star className="w-3 h-3 text-ui-warning" />
                 <span>
                   {quickBrushSet.has(migrateLegacyPresetId(brushContextMenu.presetId))
-                    ? 'Unpin from Quick Brushes'
-                    : 'Pin to Quick Brushes'}
+                    ? t('Unpin from Quick Brushes')
+                    : t('Pin to Quick Brushes')}
                 </span>
               </button>
 
@@ -2787,7 +2866,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                 className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm hover:bg-ui-control-hover cursor-pointer text-left"
               >
                 <Sliders className="w-3 h-3 text-ui-muted" />
-                <span>Edit in Brush Studio</span>
+                <span>{t('Edit in Brush Studio')}</span>
               </button>
 
               <button
@@ -2800,7 +2879,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                 className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm hover:bg-ui-control-hover cursor-pointer text-left"
               >
                 <Copy className="w-3 h-3 text-ui-muted" />
-                <span>Duplicate</span>
+                <span>{t('Duplicate')}</span>
               </button>
 
               <button
@@ -2813,7 +2892,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                 className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm hover:bg-ui-control-hover cursor-pointer text-left"
               >
                 <Download className="w-3 h-3 text-ui-muted" />
-                <span>Export (.inkb)</span>
+                <span>{t('Export (.inkb)')}</span>
               </button>
 
               {brushContextMenu.customBrush && (
@@ -2829,7 +2908,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                     className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm hover:bg-ui-danger/15 text-ui-danger cursor-pointer text-left"
                   >
                     <Trash2 className="w-3 h-3" />
-                    <span>Delete Brush</span>
+                    <span>{t('Delete Brush')}</span>
                   </button>
                 </>
               )}
@@ -2854,7 +2933,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
               className="w-48 rounded-ui-md bg-ui-elevated border border-ui-default shadow-ui-popover p-1 text-[11px] text-ui-primary select-none"
             >
               <div className="px-2 py-0.5 text-[10px] text-ui-muted truncate font-medium">
-                Group: {groupContextMenu.group.name}
+                {t('Group: {name}', { name: groupContextMenu.group.name })}
               </div>
               <div className="my-0.5 border-t border-ui-subtle" />
 
@@ -2870,7 +2949,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                 className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm hover:bg-ui-control-hover cursor-pointer text-left"
               >
                 <PencilLine className="w-3 h-3 text-ui-muted" />
-                <span>Rename Group</span>
+                <span>{t('Rename Group')}</span>
               </button>
 
               <button
@@ -2889,7 +2968,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                 className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm hover:bg-ui-control-hover cursor-pointer text-left"
               >
                 <Plus className="w-3 h-3 text-ui-accent" />
-                <span>Manage Brushes...</span>
+                <span>{t('Manage Brushes...')}</span>
               </button>
 
               <button
@@ -2900,7 +2979,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                   setGroupContextMenu(null);
                   setShortcutModalTarget({
                     commandId: getSubToolGroupCommandId(grp.id),
-                    label: `Group: ${grp.name}`,
+                    label: t('Group: {name}', { name: grp.name }),
                     kind: 'group',
                   });
                 }}
@@ -2908,7 +2987,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
               >
                 <span className="flex items-center gap-1.5">
                   <Keyboard className="w-3 h-3 text-ui-accent" />
-                  <span>Set Shortcut...</span>
+                  <span>{t('Set Shortcut...')}</span>
                 </span>
                 {shortcuts[getSubToolGroupCommandId(groupContextMenu.group.id)] && (
                   <span className="text-[9px] font-ui-mono text-ui-muted">
@@ -2920,7 +2999,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
               </button>
 
               <div className="px-2 py-1 space-y-1">
-                <div className="text-[9.5px] text-ui-muted">Group Tag Color</div>
+                <div className="text-[9.5px] text-ui-muted">{t('Group Tag Color')}</div>
                 <div className="flex items-center gap-1.5">
                   {SUBTOOL_GROUP_COLOR_SWATCHES.map((sw) => (
                     <button
@@ -2933,7 +3012,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                         );
                         setGroupContextMenu(null);
                       }}
-                      title={sw.label}
+                      title={td(sw.label)}
                       className={`w-3.5 h-3.5 rounded-full cursor-pointer ${
                         groupContextMenu.group.color === sw.hex
                           ? 'ring-1 ring-ui-primary scale-110'
@@ -2957,7 +3036,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                 className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm hover:bg-ui-control-hover disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer text-left"
               >
                 <ArrowLeft className="w-3 h-3 text-ui-muted" />
-                <span>Move Group Left</span>
+                <span>{t('Move Group Left')}</span>
               </button>
 
               <button
@@ -2970,7 +3049,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                 className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm hover:bg-ui-control-hover disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer text-left"
               >
                 <ArrowRight className="w-3 h-3 text-ui-muted" />
-                <span>Move Group Right</span>
+                <span>{t('Move Group Right')}</span>
               </button>
 
               <div className="my-0.5 border-t border-ui-subtle" />
@@ -2986,7 +3065,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                 className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm hover:bg-ui-danger/15 text-ui-danger cursor-pointer text-left"
               >
                 <Trash2 className="w-3 h-3" />
-                <span>Delete Group</span>
+                <span>{t('Delete Group')}</span>
               </button>
             </div>,
             document.body

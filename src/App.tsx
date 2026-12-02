@@ -1,5 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AnimationTimeline, BlendMode, ExpressionColor, FilterType, LayerColorLabel, LayerItem, LayerTreeDelta } from './types/editor';
+import {
+  AnimationTimeline,
+  BlendMode,
+  DocumentStateDelta,
+  ExpressionColor,
+  FilterType,
+  LayerColorLabel,
+  LayerItem,
+  LayerTreeDelta,
+} from './types/editor';
 import {
   createDefaultAnimationTimeline,
   removeFrameCel,
@@ -49,6 +58,46 @@ import {
 import { GlobalShortcutListener } from './components/GlobalShortcutListener';
 import { ModalHost } from './components/ModalHost';
 import { AppShell } from './components/AppShell';
+import { t, tc } from './i18n';
+
+function cloneAnimationTimelineForHistory(
+  timeline: AnimationTimeline | null | undefined
+): AnimationTimeline | null {
+  if (!timeline) return null;
+  return {
+    ...timeline,
+    cels: { ...timeline.cels },
+    onionSkin: { ...timeline.onionSkin },
+    isPlaying: false,
+  };
+}
+
+function analyzeAnimationTimelineDiff(
+  before: AnimationTimeline | null,
+  after: AnimationTimeline | null
+): { changed: boolean; label: string; coalesceKey?: string } {
+  if (!before && !after) return { changed: false, label: '' };
+  if (!before && after) return { changed: true, label: t('Enable Animation Timeline') };
+  if (before && !after) return { changed: true, label: t('Disable Animation Timeline') };
+  if (!before || !after) return { changed: false, label: '' };
+
+  if (JSON.stringify(before.cels) !== JSON.stringify(after.cels)) {
+    return { changed: true, label: t('Update Animation Cels') };
+  }
+  if (
+    before.fps !== after.fps ||
+    before.totalFrames !== after.totalFrames ||
+    Boolean(before.loop) !== Boolean(after.loop) ||
+    JSON.stringify(before.onionSkin) !== JSON.stringify(after.onionSkin)
+  ) {
+    return {
+      changed: true,
+      label: t('Update Animation Timeline'),
+      coalesceKey: 'animation-timeline-settings',
+    };
+  }
+  return { changed: false, label: '' };
+}
 
 export function App() {
   const dimensions = useDocumentStore((s) => s.dimensions);
@@ -100,28 +149,62 @@ export function App() {
   const activeAnimationTimeline =
     activeDoc?.animation !== undefined ? activeDoc.animation : animationTimeline;
 
-  const handleUpdateAnimationTimeline = useCallback(
-    (timeline: AnimationTimeline | null) => {
+  const applyAnimationTimelineState = useCallback(
+    (timeline: AnimationTimeline | null, markDirty = true) => {
       documentStoreActions.setAnimationTimeline(timeline);
-      if (activeDocumentId) {
+      const docId = useDocumentStore.getState().activeDocumentId;
+      if (docId) {
         documentStoreActions.setDocuments((docs) =>
           docs.map((d) =>
-            d.id === activeDocumentId ? { ...d, animation: timeline, isDirty: true } : d
+            d.id === docId
+              ? { ...d, animation: timeline, ...(markDirty ? { isDirty: true } : {}) }
+              : d
           )
         );
       }
     },
-    [activeDocumentId]
+    []
+  );
+
+  const handleUpdateAnimationTimeline = useCallback(
+    (timeline: AnimationTimeline | null) => {
+      const beforeTl = activeAnimationTimeline ?? null;
+      const diff = analyzeAnimationTimelineDiff(beforeTl, timeline);
+      applyAnimationTimelineState(timeline, diff.changed);
+      if (diff.changed) {
+        pushHistoryStepRef.current?.(
+          'animation',
+          diff.label,
+          null,
+          null,
+          layerMgr.activeLayerId || '',
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          false,
+          undefined,
+          {
+            beforeAnimationTimeline: cloneAnimationTimelineForHistory(beforeTl),
+            afterAnimationTimeline: cloneAnimationTimelineForHistory(timeline),
+            ...(diff.coalesceKey ? { coalesceKey: diff.coalesceKey } : {}),
+          }
+        );
+      }
+    },
+    [activeAnimationTimeline, applyAnimationTimelineState, layerMgr.activeLayerId]
   );
 
   const handleAddAnimationCel = useCallback(
     (frameIndex: number) => {
       const beforeLayers = layerMgr.layers;
       const beforeActiveLayerId = layerMgr.activeLayerId;
+      const beforeTl = activeAnimationTimeline ?? null;
       const newLayerId = `layer-cel-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
       const newCelLayer: LayerItem = {
         id: newLayerId,
-        name: `Cel Frame ${frameIndex + 1}`,
+        name: t('Cel Frame {n}', { n: frameIndex + 1 }),
         type: 'raster',
         visible: true,
         opacity: 1,
@@ -136,9 +219,14 @@ export function App() {
       const nextLayers = [newCelLayer, ...beforeLayers];
       layerMgr.setLayers(nextLayers);
       layerMgr.setActiveLayerId(newLayerId);
+
+      const currentTl = beforeTl || createDefaultAnimationTimeline(beforeLayers);
+      const nextTl = setFrameCel(currentTl, frameIndex, newLayerId);
+      applyAnimationTimelineState(nextTl, true);
+
       pushHistoryStepRef.current?.(
-        'layer',
-        `Add Cel Frame ${frameIndex + 1}`,
+        'animation',
+        t('Add Cel Frame {n}', { n: frameIndex + 1 }),
         null,
         null,
         newLayerId,
@@ -148,23 +236,45 @@ export function App() {
         undefined,
         undefined,
         false,
-        createLayerTreeSnapshotDelta(beforeLayers, nextLayers, beforeActiveLayerId, newLayerId)
+        createLayerTreeSnapshotDelta(beforeLayers, nextLayers, beforeActiveLayerId, newLayerId),
+        {
+          beforeAnimationTimeline: cloneAnimationTimelineForHistory(beforeTl),
+          afterAnimationTimeline: cloneAnimationTimelineForHistory(nextTl),
+        }
       );
 
-      const currentTl = activeAnimationTimeline || createDefaultAnimationTimeline(layerMgr.layers);
-      handleUpdateAnimationTimeline(setFrameCel(currentTl, frameIndex, newLayerId));
-      showToast(`Cel added for frame ${frameIndex + 1}`);
+      showToast(t('Cel added for frame {n}', { n: frameIndex + 1 }));
     },
-    [activeAnimationTimeline, activeTileGrid, handleUpdateAnimationTimeline, layerMgr, showToast]
+    [activeAnimationTimeline, activeTileGrid, applyAnimationTimelineState, layerMgr, showToast]
   );
 
   const handleDeleteAnimationCel = useCallback(
     (frameIndex: number) => {
       if (!activeAnimationTimeline) return;
-      handleUpdateAnimationTimeline(removeFrameCel(activeAnimationTimeline, frameIndex));
-      showToast(`Cel removed from frame ${frameIndex + 1}`);
+      const beforeTl = activeAnimationTimeline;
+      const nextTl = removeFrameCel(beforeTl, frameIndex);
+      applyAnimationTimelineState(nextTl, true);
+      pushHistoryStepRef.current?.(
+        'animation',
+        t('Remove Cel Frame {n}', { n: frameIndex + 1 }),
+        null,
+        null,
+        layerMgr.activeLayerId || '',
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        false,
+        undefined,
+        {
+          beforeAnimationTimeline: cloneAnimationTimelineForHistory(beforeTl),
+          afterAnimationTimeline: cloneAnimationTimelineForHistory(nextTl),
+        }
+      );
+      showToast(t('Cel removed from frame {n}', { n: frameIndex + 1 }));
     },
-    [activeAnimationTimeline, handleUpdateAnimationTimeline, showToast]
+    [activeAnimationTimeline, applyAnimationTimelineState, layerMgr.activeLayerId, showToast]
   );
 
   // Canvas Navigation
@@ -293,6 +403,103 @@ export function App() {
     []
   );
 
+  // Auto-reset mask edit mode if active layer no longer has a mask (e.g. after creating/deleting
+  // layers or removing a mask) so drawing never silently no-ops waiting for a missing maskCanvas.
+  const effectiveIsMaskMode = activeEditTarget === 'mask' && Boolean(layerMgr.activeLayer?.maskCanvas);
+  useEffect(() => {
+    if (activeEditTarget === 'mask' && !layerMgr.activeLayer?.maskCanvas) {
+      documentStoreActions.setActiveEditTarget('layer');
+    }
+  }, [activeEditTarget, layerMgr.activeLayer]);
+
+  // Cancel transform session if all of its target layers were deleted.
+  useEffect(() => {
+    const ts = selectionTools.transformSession;
+    if (!ts?.active) return;
+    const targetIds = ts.layerIds && ts.layerIds.length > 0 ? ts.layerIds : [ts.layerId];
+    const hasAnyTarget = targetIds.some((id) => layerMgr.layers.some((l) => l.id === id));
+    if (!hasAnyTarget) {
+      selectionTools.handleCancelTransform();
+    }
+  }, [selectionTools.transformSession, selectionTools.handleCancelTransform, layerMgr.layers]);
+
+  const activeLayerIdForHistoryRef = useRef(layerMgr.activeLayerId);
+  activeLayerIdForHistoryRef.current = layerMgr.activeLayerId;
+
+  // Register ruler history recorder so perspective & straight ruler edits are undoable with Ctrl+Z
+  useEffect(() => {
+    documentStoreActions.setRulerHistoryRecorder((label, delta) => {
+      const docId = useDocumentStore.getState().activeDocumentId;
+      if (!docId) return;
+      pushHistoryStepRef.current?.(
+        'ruler',
+        label,
+        null,
+        null,
+        activeLayerIdForHistoryRef.current || '',
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        false,
+        undefined,
+        delta
+      );
+      documentStoreActions.markDocumentDirty(docId, true);
+    });
+    return () => {
+      documentStoreActions.setRulerHistoryRecorder(null);
+    };
+  }, []);
+
+  const handleApplyDocumentStateDelta = useCallback(
+    (delta: DocumentStateDelta, direction: 'undo' | 'redo') => {
+      const activeId = useDocumentStore.getState().activeDocumentId;
+      if (delta.beforeDimensions !== undefined || delta.afterDimensions !== undefined) {
+        const targetDims = direction === 'undo' ? delta.beforeDimensions : delta.afterDimensions;
+        if (targetDims) {
+          documentStoreActions.setDimensions({ ...targetDims }, activeId);
+          nav.resetZoomAndCenter(targetDims);
+        }
+      }
+      if (delta.beforePerspectiveRuler !== undefined || delta.afterPerspectiveRuler !== undefined) {
+        const targetPersp =
+          direction === 'undo' ? delta.beforePerspectiveRuler : delta.afterPerspectiveRuler;
+        documentStoreActions.setPerspectiveRuler(
+          targetPersp
+            ? {
+                ...targetPersp,
+                grid: { ...targetPersp.grid },
+                vps: targetPersp.vps.map((vp) => ({ ...vp })),
+              }
+            : null,
+          { recordHistory: false }
+        );
+      }
+      if (delta.beforeStraightRuler !== undefined || delta.afterStraightRuler !== undefined) {
+        const targetStraight =
+          direction === 'undo' ? delta.beforeStraightRuler : delta.afterStraightRuler;
+        documentStoreActions.setStraightRuler(targetStraight ? { ...targetStraight } : null, {
+          recordHistory: false,
+        });
+      }
+      if (
+        delta.beforeAnimationTimeline !== undefined ||
+        delta.afterAnimationTimeline !== undefined
+      ) {
+        const targetTl =
+          direction === 'undo' ? delta.beforeAnimationTimeline : delta.afterAnimationTimeline;
+        applyAnimationTimelineState(cloneAnimationTimelineForHistory(targetTl ?? null), false);
+      }
+      if (delta.beforeSelection !== undefined || delta.afterSelection !== undefined) {
+        const targetSel = direction === 'undo' ? delta.beforeSelection : delta.afterSelection;
+        selectionTools.restoreSelectionFromHistory(targetSel ?? null);
+      }
+    },
+    [applyAnimationTimelineState, nav.resetZoomAndCenter, selectionTools.restoreSelectionFromHistory]
+  );
+
   // Thin Canvas Drawing Dispatcher (reads tool & brushSettings from useToolStore without subscribing!)
   const drawing = useCanvasDrawing({
     dimensions,
@@ -303,6 +510,7 @@ export function App() {
       nav.isPanning ||
       nav.isRotating ||
       nav.isZoomDragging ||
+      Boolean(selectionTools.transformSession?.active) ||
       ((collab.isConnected || collab.isReconnecting) && collab.myRole === 'viewer'),
     viewportRef: nav.viewportRef,
     pan: nav.pan,
@@ -323,7 +531,8 @@ export function App() {
     layers: hasOpenDocument ? layerMgr.layers : [],
     onUpdateLayerThumbnail: layerMgr.updateLayerThumbnail,
     onApplyLayerTreeDelta: layerMgr.applyLayerTreeDelta,
-    isMaskMode: activeEditTarget === 'mask',
+    onApplyDocumentStateDelta: handleApplyDocumentStateDelta,
+    isMaskMode: effectiveIsMaskMode,
     onUpdateMaskThumbnail: layerMgr.updateMaskThumbnail,
     draftCanvasRef,
     strokeCanvasRef,
@@ -342,9 +551,23 @@ export function App() {
   resetHistoryRef.current = drawing.resetHistory;
   flushPendingHistoryTasksRef.current = drawing.flushPendingHistoryTasks;
 
+  // If the active layer switches mid-stroke (e.g. via shortcut or layer create/delete),
+  // cleanly abort the in-progress stroke so it cannot stall or commit to the wrong layer.
+  const prevStrokeLayerIdRef = useRef(layerMgr.activeLayerId);
+  const abortActiveBrushStroke = drawing.abortActiveStroke;
+  const brushIsDrawingRef = drawing.isDrawingRef;
+  useEffect(() => {
+    if (prevStrokeLayerIdRef.current !== layerMgr.activeLayerId) {
+      prevStrokeLayerIdRef.current = layerMgr.activeLayerId;
+      if (brushIsDrawingRef.current) {
+        abortActiveBrushStroke();
+      }
+    }
+  }, [layerMgr.activeLayerId, abortActiveBrushStroke, brushIsDrawingRef]);
+
   const handleUndo = useCallback(() => {
     if ((collab.isConnected || collab.isReconnecting) && collab.myRole === 'viewer') {
-      showToast('Viewers have read-only access');
+      showToast(t('Viewers have read-only access'));
       return;
     }
     if (
@@ -381,7 +604,7 @@ export function App() {
 
   const handleRedo = useCallback(() => {
     if ((collab.isConnected || collab.isReconnecting) && collab.myRole === 'viewer') {
-      showToast('Viewers have read-only access');
+      showToast(t('Viewers have read-only access'));
       return;
     }
     if (
@@ -540,6 +763,15 @@ export function App() {
     showToast,
   });
 
+  const clearSelectionWithoutHistory = useCallback(
+    () => selectionTools.handleDeselect(false),
+    [selectionTools.handleDeselect]
+  );
+  const getCurrentSelection = useCallback(
+    () => selectionTools.selection,
+    [selectionTools.selection]
+  );
+
   // Document Lifecycle Operations
   const docLifecycle = useDocumentLifecycle({
     layers: layerMgr.layers,
@@ -556,7 +788,10 @@ export function App() {
     resizeCanvas: layerMgr.resizeCanvas,
     copyLayer: layerMgr.copyLayer,
     pasteLayer: layerMgr.pasteLayer,
-    onDeselectAfterPaste: selectionTools.handleDeselect,
+    onDeselectAfterPaste: clearSelectionWithoutHistory,
+    getSelection: getCurrentSelection,
+    clearSelectionWithoutHistory,
+    flushPendingHistoryTasks: drawing.flushPendingHistoryTasks,
     deleteLayer: collab.handleDeleteLayer,
     pasteLayerFromFile: layerMgr.pasteLayerFromFile,
     resetZoomAndCenter: nav.resetZoomAndCenter,
@@ -574,7 +809,7 @@ export function App() {
       layerMgr.setLayers(nextLayers);
       pushHistoryStepRef.current?.(
         'layer',
-        'Toggle Reference Layer',
+        t('Toggle Reference Layer'),
         null,
         null,
         layerId,
@@ -605,12 +840,12 @@ export function App() {
     (layerId: string): boolean => {
       if (!collab.isConnected && !collab.isReconnecting) return true;
       if (collab.myRole === 'viewer') {
-        showToast('Viewers have read-only access');
+        showToast(t('Viewers have read-only access'));
         return false;
       }
       const perm = collab.canEditLayerById(layerId);
       if (!perm.allowed) {
-        showToast(perm.reason || 'Layer is locked by its owner');
+        showToast(perm.reason || t('Layer is locked by its owner'));
         return false;
       }
       return true;
@@ -621,12 +856,12 @@ export function App() {
   const handleMergeDown = useCallback(() => {
     if (collab.isConnected || collab.isReconnecting) {
       if (collab.myRole === 'viewer') {
-        showToast('Viewers have read-only access');
+        showToast(t('Viewers have read-only access'));
         return;
       }
       const delPerm = collab.canDeleteLayerById(layerMgr.activeLayerId);
       if (!delPerm.allowed) {
-        showToast(delPerm.reason || 'Cannot merge a protected layer');
+        showToast(delPerm.reason || t('Cannot merge a protected layer'));
         return;
       }
       const activeIdx = layerMgr.layers.findIndex((l) => l.id === layerMgr.activeLayerId);
@@ -634,7 +869,7 @@ export function App() {
       if (belowLayer) {
         const belowPerm = collab.canEditLayerById(belowLayer.id);
         if (!belowPerm.allowed) {
-          showToast(belowPerm.reason || 'Target layer below is locked by its owner');
+          showToast(belowPerm.reason || t('Target layer below is locked by its owner'));
           return;
         }
       }
@@ -642,10 +877,10 @@ export function App() {
     const res = layerMgr.mergeDown();
     if (res) {
       documentStoreActions.markDocumentDirty(activeDocumentId, true);
-      autoActionStoreActions.recordStep('merge-down', 'Merge Down');
-      showToast('Merged layer down');
+      autoActionStoreActions.recordStep('merge-down', t('Merge Down'));
+      showToast(t('Merged layer down'));
     } else {
-      showToast('Cannot merge down: need an unlocked raster layer below');
+      showToast(t('Cannot merge down: need an unlocked raster layer below'));
     }
   }, [
     collab.isConnected,
@@ -671,10 +906,10 @@ export function App() {
       const res = layerMgr.mergeFolder(folderId);
       if (res) {
         documentStoreActions.markDocumentDirty(activeDocumentId, true);
-        autoActionStoreActions.recordStep('merge-folder', 'Merge Folder');
-        showToast('Merged folder into layer');
+        autoActionStoreActions.recordStep('merge-folder', t('Merge Folder'));
+        showToast(t('Merged folder into layer'));
       } else {
-        showToast('Cannot merge folder: select an unlocked folder');
+        showToast(t('Cannot merge folder: select an unlocked folder'));
       }
     },
     [layerMgr.mergeFolder, activeDocumentId, selectionTools, showToast]
@@ -687,7 +922,7 @@ export function App() {
     const { folder, layerTreeDelta } = layerMgr.createFrameFolder([defaultFrame], undefined, true);
     drawing.pushHistoryStep(
       'frame',
-      'New Frame Border Folder',
+      t('New Frame Border Folder'),
       null,
       null,
       folder.id,
@@ -699,18 +934,18 @@ export function App() {
       undefined,
       layerTreeDelta
     );
-    autoActionStoreActions.recordStep('create-frame-folder', 'New Frame Border Folder');
-    showToast('Created Frame Border Folder');
+    autoActionStoreActions.recordStep('create-frame-folder', t('New Frame Border Folder'));
+    showToast(t('Created Frame Border Folder'));
   }, [dimensions, layerMgr.createFrameFolder, drawing.flushPendingHistoryTasks, drawing.pushHistoryStep, showToast]);
 
   const handleRasterizeLayer = useCallback(
     (layerId: string) => {
       const ok = layerMgr.rasterizeLayer(layerId);
       if (ok) {
-        autoActionStoreActions.recordStep('rasterize-layer', 'Rasterize Layer');
-        showToast('Layer rasterized');
+        autoActionStoreActions.recordStep('rasterize-layer', t('Rasterize Layer'));
+        showToast(t('Layer rasterized'));
       } else {
-        showToast('Only Text, Speech Balloon, or Vector layers can be rasterized');
+        showToast(t('Only Text, Speech Balloon, or Vector layers can be rasterized'));
       }
     },
     [layerMgr.rasterizeLayer, showToast]
@@ -722,7 +957,7 @@ export function App() {
       collab.handleAddLayer(type);
       autoActionStoreActions.recordStep(
         type === 'folder' ? 'create-folder' : 'create-layer',
-        type === 'folder' ? 'Create Folder' : 'Create Layer'
+        type === 'folder' ? t('Create Folder') : t('Create Layer')
       );
     },
     [collab.handleAddLayer]
@@ -731,11 +966,11 @@ export function App() {
   const handleRecordedDuplicateLayer = useCallback(
     (id: string) => {
       if ((collab.isConnected || collab.isReconnecting) && collab.myRole === 'viewer') {
-        showToast('Viewers have read-only access');
+        showToast(t('Viewers have read-only access'));
         return;
       }
       layerMgr.duplicateLayer(id);
-      autoActionStoreActions.recordStep('duplicate-layer', 'Duplicate Layer');
+      autoActionStoreActions.recordStep('duplicate-layer', t('Duplicate Layer'));
     },
     [collab.isConnected, collab.isReconnecting, collab.myRole, layerMgr.duplicateLayer, showToast]
   );
@@ -744,7 +979,11 @@ export function App() {
     (id: string, blendMode: BlendMode) => {
       if (!checkCollabLayerEdit(id)) return;
       layerMgr.setBlendMode(id, blendMode);
-      autoActionStoreActions.recordStep('set-blend-mode', `Blend Mode: ${blendMode}`, { blendMode });
+      autoActionStoreActions.recordStep(
+        'set-blend-mode',
+        t('Blend Mode: {mode}', { mode: tc('blendModeId', blendMode) }),
+        { blendMode }
+      );
     },
     [checkCollabLayerEdit, layerMgr.setBlendMode]
   );
@@ -752,9 +991,13 @@ export function App() {
   const handleRecordedSetOpacity = useCallback(
     (id: string, opacity: number) => {
       collab.handleSetOpacity(id, opacity);
-      autoActionStoreActions.recordStep('set-opacity', `Opacity: ${Math.round(opacity * 100)}%`, {
-        opacity,
-      });
+      autoActionStoreActions.recordStep(
+        'set-opacity',
+        t('Opacity: {percent}%', { percent: Math.round(opacity * 100) }),
+        {
+          opacity,
+        }
+      );
     },
     [collab.handleSetOpacity]
   );
@@ -763,7 +1006,7 @@ export function App() {
     (id: string) => {
       if (!checkCollabLayerEdit(id)) return;
       layerMgr.toggleClipping(id);
-      autoActionStoreActions.recordStep('toggle-clipping', 'Toggle Clipping Mask');
+      autoActionStoreActions.recordStep('toggle-clipping', t('Toggle Clipping Mask'));
     },
     [checkCollabLayerEdit, layerMgr.toggleClipping]
   );
@@ -859,10 +1102,14 @@ export function App() {
   const handleRecordedApplyFilter = useCallback(
     (type: FilterType, params?: import('./hooks/useTonalAndFilterActions').AnyFilterParams) => {
       tonalActions.handleApplyFilter(type, params);
-      autoActionStoreActions.recordStep('apply-filter', `Filter: ${type}`, {
-        filterType: type,
-        ...(params || {}),
-      });
+      autoActionStoreActions.recordStep(
+        'apply-filter',
+        t('Filter: {type}', { type: tc('filterId', type) }),
+        {
+          filterType: type,
+          ...(params || {}),
+        }
+      );
     },
     [tonalActions.handleApplyFilter]
   );
@@ -870,7 +1117,11 @@ export function App() {
   const handleRecordedSetExpressionColor = useCallback(
     (id: string, mode: ExpressionColor) => {
       layerMgr.setLayerExpressionColor(id, mode);
-      autoActionStoreActions.recordStep('set-expression-color', `Expression Color: ${mode}`, { mode });
+      autoActionStoreActions.recordStep(
+        'set-expression-color',
+        t('Expression Color: {mode}', { mode: tc('expressionColorId', mode) }),
+        { mode }
+      );
     },
     [layerMgr.setLayerExpressionColor]
   );
@@ -1038,9 +1289,19 @@ export function App() {
       try {
         const res = await executeAutoAction(action, ctx);
         if (res.errors.length > 0) {
-          showToast(`Auto Action "${action.name}" finished with ${res.errors.length} error(s)`);
+          showToast(
+            t('Auto Action "{name}" finished with {count} error(s)', {
+              name: action.name,
+              count: res.errors.length,
+            })
+          );
         } else {
-          showToast(`Played "${action.name}" (${res.executedSteps} steps)`);
+          showToast(
+            t('Played "{name}" ({count} steps)', {
+              name: action.name,
+              count: res.executedSteps,
+            })
+          );
         }
       } finally {
         autoActionStoreActions.setIsPlaying(false);
@@ -1112,9 +1373,9 @@ export function App() {
           getTimelapseCaptureContext()
         )
         .catch(() => {});
-      showToast('Time-lapse recording started (saved locally)');
+      showToast(t('Time-lapse recording started (saved locally)'));
     } else {
-      showToast('Time-lapse recording paused');
+      showToast(t('Time-lapse recording paused'));
     }
   }, [
     activeDocumentId,
@@ -1139,7 +1400,8 @@ export function App() {
       prev.docId === activeDocumentId &&
       currentItemId &&
       currentItemId !== prev.itemId &&
-      drawing.historyIndex > 0
+      drawing.historyIndex > 0 &&
+      currentItem?.type !== 'selection'
     ) {
       documentStoreActions.markDocumentDirty(activeDocumentId, true);
       if (globalTimelapseManager.isRecording(activeDocumentId)) {
@@ -1170,18 +1432,23 @@ export function App() {
   const handlePointerDown = useCallback(
     (e: React.PointerEvent<HTMLElement>, coalescedEvents?: PointerEvent[]) => {
       if (!hasOpenDocument || e.button !== 0) return;
-      if (selectionTools.transformSession?.active) return;
       const tool = useToolStore.getState().tool;
+      if (selectionTools.transformSession?.active) {
+        if (tool === 'brush' || tool === 'decoration' || tool === 'eraser') {
+          showToast(t('Transform active — press Enter to apply or Esc / Ctrl+Z to cancel'));
+        }
+        return;
+      }
 
       // Collaborative role & owner-lock guard on canvas mutations
       if ((collab.isConnected || collab.isReconnecting) && tool !== 'pipette') {
         if (collab.myRole === 'viewer') {
-          showToast('Viewers have read-only access');
+          showToast(t('Viewers have read-only access'));
           return;
         }
         const editPerm = collab.canEditLayerById(layerMgr.activeLayerId);
         if (!editPerm.allowed) {
-          showToast(editPerm.reason || 'Layer is locked by its owner');
+          showToast(editPerm.reason || t('Layer is locked by its owner'));
           return;
         }
       }
@@ -1189,11 +1456,11 @@ export function App() {
       if (tool === 'brush' || tool === 'decoration' || tool === 'eraser') {
         const curLayer = layerMgr.activeLayer;
         if (curLayer?.type === 'text' || curLayer?.type === 'balloon') {
-          showToast('Use Text/Object tool to edit, or Rasterize Layer to paint directly');
+          showToast(t('Use Text/Object tool to edit, or Rasterize Layer to paint directly'));
           return;
         }
         if (curLayer?.type === 'frame-folder') {
-          showToast('Select a child layer inside the Frame Border Folder to draw');
+          showToast(t('Select a child layer inside the Frame Border Folder to draw'));
           return;
         }
         if (selectionTools.selection?.floating) {
@@ -1255,6 +1522,10 @@ export function App() {
       coalescedEvents?: PointerEvent[],
       predictedEvents?: PointerEvent[]
     ) => {
+      if (drawing.isDrawingRef.current) {
+        drawing.handlePointerMove(e, coalescedEvents, predictedEvents);
+        return;
+      }
       const tool = useToolStore.getState().tool;
       if (tool === 'brush' || tool === 'decoration' || tool === 'eraser') {
         drawing.handlePointerMove(e, coalescedEvents, predictedEvents);
@@ -1284,6 +1555,12 @@ export function App() {
 
   const handlePointerUp = useCallback(
     (e: React.PointerEvent<HTMLElement>) => {
+      // Always finalize an active brush stroke even if tool changed mid-stroke (e.g. modifier/shortcut)
+      // so drawing.isDrawingRef can never be left stranded true.
+      if (drawing.isDrawingRef.current) {
+        drawing.handlePointerUp(e);
+        return;
+      }
       const tool = useToolStore.getState().tool;
       if (tool === 'brush' || tool === 'decoration' || tool === 'eraser') {
         drawing.handlePointerUp(e);
@@ -1621,7 +1898,7 @@ export function App() {
       } else {
         uiStoreActions.set3DLayerOpen(true, file);
       }
-      showToast(`Imported 3D model "${file.name}"`);
+      showToast(t('Imported 3D model "{name}"', { name: file.name }));
     },
     [showToast]
   );

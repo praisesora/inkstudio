@@ -5,6 +5,7 @@ import {
   rgbToHex,
 } from '../utils/colorMixingEngine';
 import { ScrubSlider } from './ui';
+import { useI18n } from '../i18n';
 
 export interface PigmentBlendControlProps {
   /** Whether physical spectral pigment blending is active (false = Regular RGB). */
@@ -79,6 +80,7 @@ export const PigmentBlendControl: React.FC<PigmentBlendControlProps> = React.mem
     variant = 'compact',
     showPreview = true,
   }) => {
+    const { t } = useI18n();
     const [pairIndex, setPairIndex] = useState<number>(0);
 
     const pairs = useMemo<SwatchPair[]>(() => {
@@ -111,6 +113,9 @@ export const PigmentBlendControl: React.FC<PigmentBlendControlProps> = React.mem
     );
 
     const isStudio = variant === 'studio';
+    const translatedLabel = t(label);
+    const translatedStrengthLabel = t(strengthLabel);
+    const translatedPairLabel = t(activePair.label);
 
     return (
       <div className={isStudio ? 'space-y-2.5' : 'space-y-1.5'}>
@@ -123,7 +128,7 @@ export const PigmentBlendControl: React.FC<PigmentBlendControlProps> = React.mem
                 : 'text-[11px] text-ui-muted truncate'
             }
           >
-            {label}
+            {translatedLabel}
           </span>
           <span
             className={`px-1.5 py-[1px] rounded-full text-[9px] font-medium tracking-wide border transition-colors ${
@@ -132,14 +137,14 @@ export const PigmentBlendControl: React.FC<PigmentBlendControlProps> = React.mem
                 : 'bg-ui-control text-ui-muted border-ui-subtle'
             }`}
           >
-            {enabled ? 'Pigment' : 'RGB'}
+            {enabled ? t('Pigment') : 'RGB'}
           </span>
         </div>
 
         {/* Regular vs Pigment segmented switch */}
         <div
           role="radiogroup"
-          aria-label={label}
+          aria-label={translatedLabel}
           className="grid grid-cols-2 gap-0.5 rounded-ui-sm p-0.5 border bg-ui-input border-ui-subtle"
         >
           <button
@@ -162,7 +167,7 @@ export const PigmentBlendControl: React.FC<PigmentBlendControlProps> = React.mem
                 opacity: !enabled ? 0.9 : 0.45,
               }}
             />
-            <span>Regular</span>
+            <span>{t('Regular')}</span>
           </button>
 
           <button
@@ -185,7 +190,7 @@ export const PigmentBlendControl: React.FC<PigmentBlendControlProps> = React.mem
                 opacity: enabled ? 1 : 0.55,
               }}
             />
-            <span>Pigment</span>
+            <span>{t('Pigment')}</span>
           </button>
         </div>
 
@@ -194,7 +199,16 @@ export const PigmentBlendControl: React.FC<PigmentBlendControlProps> = React.mem
           <button
             type="button"
             onClick={() => setPairIndex((i) => (i + 1) % pairs.length)}
-            title={`${activePair.label} (${enabled ? `Pigment ${strengthPct}%` : 'Regular RGB'}) — Click to cycle preview colors`}
+            title={
+              enabled
+                ? t('{pair} (Pigment {pct}%) — Click to cycle preview colors', {
+                    pair: translatedPairLabel,
+                    pct: strengthPct,
+                  })
+                : t('{pair} (Regular RGB) — Click to cycle preview colors', {
+                    pair: translatedPairLabel,
+                  })
+            }
             className="group relative w-full rounded-ui-sm overflow-hidden border border-ui-default hover:border-ui-strong transition-colors cursor-pointer block focus:outline-none focus:ring-1 focus:ring-ui-focus"
             style={{ height: isStudio ? 22 : 17 }}
           >
@@ -204,10 +218,10 @@ export const PigmentBlendControl: React.FC<PigmentBlendControlProps> = React.mem
             />
             <div className="pointer-events-none absolute inset-x-1.5 inset-y-0 flex items-center justify-between">
               <span className="text-[9px] font-medium text-white drop-shadow-[0_1px_2px_rgba(0,0,0,0.85)] opacity-85 group-hover:opacity-100 transition-opacity">
-                {activePair.label}
+                {translatedPairLabel}
               </span>
               <span className="text-[8.5px] font-ui-mono uppercase tracking-wider text-white/95 bg-black/50 px-1 rounded-ui-xs opacity-90 group-hover:opacity-100 transition-opacity">
-                {enabled ? 'Pigment' : 'Regular'}
+                {enabled ? t('Pigment') : t('Regular')}
               </span>
             </div>
           </button>
@@ -217,7 +231,7 @@ export const PigmentBlendControl: React.FC<PigmentBlendControlProps> = React.mem
         {enabled && onStrengthChange && (
           <div className="pt-0.5">
             <ScrubSlider
-              label={strengthLabel}
+              label={translatedStrengthLabel}
               value={strengthPct}
               min={0}
               max={100}

@@ -3,6 +3,7 @@ import {
   CanvasDimensions,
   CanvasColorMode,
   DirtyRect,
+  DocumentStateDelta,
   HistoryActionType,
   HistoryItem,
   HistoryItemMeta,
@@ -31,11 +32,13 @@ import {
   markVectorStrokeDeleted,
 } from '../../utils/collabUndoUtils';
 import {
+  ApplyDocumentStateDeltaFn,
   ApplyLayerTreeDeltaFn,
   isBackgroundLayerId,
   LastStrokeEndState,
   PushHistoryStepFn,
 } from './types';
+import { t } from '../../i18n';
 
 function rerenderVectorStrokesToGrid(
   targetLayerId: string,
@@ -104,6 +107,7 @@ export interface UseDrawingHistoryParams {
   layersRef: React.MutableRefObject<LayerItem[] | undefined>;
   onUpdateLayerThumbnail: (layerId: string, immediate?: boolean) => void;
   onApplyLayerTreeDeltaRef?: React.MutableRefObject<ApplyLayerTreeDeltaFn | undefined>;
+  onApplyDocumentStateDeltaRef?: React.MutableRefObject<ApplyDocumentStateDeltaFn | undefined>;
   onUpdateMaskThumbnailRef: React.MutableRefObject<((layerId: string) => void) | undefined>;
   isDrawingRef: React.MutableRefObject<boolean>;
   lastStrokeEndRef: React.MutableRefObject<LastStrokeEndState | null>;
@@ -157,6 +161,7 @@ export function useDrawingHistory({
   layersRef,
   onUpdateLayerThumbnail,
   onApplyLayerTreeDeltaRef,
+  onApplyDocumentStateDeltaRef,
   onUpdateMaskThumbnailRef,
   isDrawingRef,
   lastStrokeEndRef,
@@ -280,7 +285,7 @@ export function useDrawingHistory({
       const initialItem: HistoryItem = {
         id: `hist-init-${now}`,
         type: 'initial',
-        label: 'New Document',
+        label: t('New Document'),
         timestamp: now,
         timeFormatted: formatTime(now),
         thumbnailUrl: initialThumb,
@@ -310,7 +315,8 @@ export function useDrawingHistory({
       peerId?: string | number,
       strokeId?: string,
       isMaskEdit?: boolean,
-      layerTreeDelta?: LayerTreeDelta
+      layerTreeDelta?: LayerTreeDelta,
+      documentStateDelta?: DocumentStateDelta
     ) => {
       ensureInitialHistory();
       const now = Date.now();
@@ -406,6 +412,49 @@ export function useDrawingHistory({
         }
       }
 
+      // Coalesce rapid continuous document state edits (e.g. ruler handle drag, animation FPS/settings)
+      if (
+        !hasDeltas &&
+        !layerTreeDelta &&
+        documentStateDelta?.coalesceKey &&
+        historyIndexRef.current >= 0 &&
+        historyIndexRef.current === historyRef.current.length - 1
+      ) {
+        const topItem = historyRef.current[historyIndexRef.current];
+        if (
+          topItem &&
+          !topItem.tileDeltas &&
+          !topItem.layerTreeDelta &&
+          topItem.documentStateDelta?.coalesceKey === documentStateDelta.coalesceKey &&
+          now - topItem.timestamp <= 800
+        ) {
+          topItem.label = label;
+          topItem.timestamp = now;
+          topItem.timeFormatted = formatTime(now);
+          topItem.documentStateDelta = {
+            ...topItem.documentStateDelta,
+            ...(documentStateDelta.afterDimensions !== undefined
+              ? { afterDimensions: documentStateDelta.afterDimensions }
+              : {}),
+            ...(documentStateDelta.afterPerspectiveRuler !== undefined
+              ? { afterPerspectiveRuler: documentStateDelta.afterPerspectiveRuler }
+              : {}),
+            ...(documentStateDelta.afterStraightRuler !== undefined
+              ? { afterStraightRuler: documentStateDelta.afterStraightRuler }
+              : {}),
+            ...(documentStateDelta.afterAnimationTimeline !== undefined
+              ? { afterAnimationTimeline: documentStateDelta.afterAnimationTimeline }
+              : {}),
+            ...(documentStateDelta.afterSelection !== undefined
+              ? { afterSelection: documentStateDelta.afterSelection }
+              : {}),
+          };
+          persistSessionHistory(docId);
+          syncHistoryState();
+          return;
+        }
+      }
+
       let tileRemoteEpochs: Record<string, number> | undefined;
       if (hasDeltas && tileDeltas) {
         tileRemoteEpochs = {};
@@ -431,6 +480,7 @@ export function useDrawingHistory({
         tileRemoteEpochs,
         vectorStrokesDelta: vectorDelta,
         layerTreeDelta,
+        documentStateDelta,
         peerId,
         strokeId,
         isMaskEdit,
@@ -466,13 +516,13 @@ export function useDrawingHistory({
       pendingTargetIndexRef.current = null;
       persistSessionHistory(docId);
 
-      if (dims.width > 0 && dims.height > 0) {
+      if (targetLayerId && dims.width > 0 && dims.height > 0) {
         const isLarge = dims.width * dims.height > 1024 * 1024;
         if (isLarge && hasDeltas) {
           const existingLayerThumb =
             layersRef.current?.find((l) => l.id === targetLayerId)?.thumbnailUrl || '';
           item.thumbnailUrl = existingLayerThumb;
-        } else {
+        } else if (!documentStateDelta || hasDeltas || layerTreeDelta) {
           item.thumbnailUrl = createCanvasThumbnail(
             { grid, layerId: targetLayerId, dimensions: dims },
             !isBackgroundLayerId(targetLayerId)
@@ -592,6 +642,19 @@ export function useDrawingHistory({
       grid: SparseTileGrid,
       dims: CanvasDimensions
     ) => {
+      let effectiveDims = dims;
+      if (item.documentStateDelta) {
+        const targetDims =
+          direction === 'undo'
+            ? item.documentStateDelta.beforeDimensions
+            : item.documentStateDelta.afterDimensions;
+        if (targetDims) {
+          effectiveDims = targetDims;
+          dimensionsRef.current = targetDims;
+        }
+        onApplyDocumentStateDeltaRef?.current?.(item.documentStateDelta, direction);
+      }
+
       const targetLayerId = item.layerId || activeLayerId;
       const targetLayer = layersRef.current?.find((l) => l.id === targetLayerId);
       const dataToApply =
@@ -658,7 +721,13 @@ export function useDrawingHistory({
         targetLayer.vectorStrokes =
           direction === 'undo' ? item.vectorStrokesDelta.before : item.vectorStrokesDelta.after;
         const isMono = targetLayer.expressionColor === 'monochrome';
-        rerenderVectorStrokesToGrid(targetLayerId, targetLayer.vectorStrokes, isMono, dims, grid);
+        rerenderVectorStrokesToGrid(
+          targetLayerId,
+          targetLayer.vectorStrokes,
+          isMono,
+          effectiveDims,
+          grid
+        );
         if (multiplayerService.isConnected()) {
           multiplayerService.sendLayerUpdate(targetLayerId, {
             vectorStrokes: targetLayer.vectorStrokes,
@@ -711,16 +780,32 @@ export function useDrawingHistory({
           grid.writeImageData(targetLayerId, dataToApply, ax, ay, targetFormat);
         } else if (item.type === 'initial') {
           if (isBackgroundLayerId(targetLayerId)) {
-            grid.fillLayerSolidWhite(targetLayerId, dims.width, dims.height, 'color-32bit');
+            grid.fillLayerSolidWhite(
+              targetLayerId,
+              effectiveDims.width,
+              effectiveDims.height,
+              'color-32bit'
+            );
           } else {
             grid.clearLayer(targetLayerId);
           }
         }
       }
 
+      const hasVisualLayerChange = Boolean(
+        item.layerTreeDelta ||
+          item.isMaskEdit ||
+          item.vectorStrokesDelta ||
+          (deltas && deltas.length > 0) ||
+          dataToApply ||
+          item.type === 'initial'
+      );
+
       if (
-        !item.layerTreeDelta ||
-        (layersRef.current ?? []).some((l) => l.id === targetLayerId)
+        hasVisualLayerChange &&
+        targetLayerId &&
+        (!item.layerTreeDelta ||
+          (layersRef.current ?? []).some((l) => l.id === targetLayerId))
       ) {
         onUpdateLayerThumbnail(targetLayerId, true);
       }
@@ -729,7 +814,9 @@ export function useDrawingHistory({
       activeLayerId,
       activeLayerIdRef,
       colorModeRef,
+      dimensionsRef,
       layersRef,
+      onApplyDocumentStateDeltaRef,
       onApplyLayerTreeDeltaRef,
       onUpdateLayerThumbnail,
       onUpdateMaskThumbnailRef,
@@ -777,13 +864,12 @@ export function useDrawingHistory({
 
         if (canRunSync) {
           const grid = activeTileGridRef.current;
-          const dims = dimensionsRef.current;
           if (targetIndex < currentIndex) {
             for (let i = currentIndex; i > targetIndex; i--) {
               const item = historyRef.current[i];
               if (item) {
                 const deltas = undoCache.resolveDeltasSync(item);
-                applySingleHistoryStep(item, deltas, 'undo', grid, dims);
+                applySingleHistoryStep(item, deltas, 'undo', grid, dimensionsRef.current);
               }
             }
           } else {
@@ -791,7 +877,7 @@ export function useDrawingHistory({
               const item = historyRef.current[i];
               if (item) {
                 const deltas = undoCache.resolveDeltasSync(item);
-                applySingleHistoryStep(item, deltas, 'redo', grid, dims);
+                applySingleHistoryStep(item, deltas, 'redo', grid, dimensionsRef.current);
               }
             }
           }
@@ -813,14 +899,13 @@ export function useDrawingHistory({
 
         const grid = activeTileGridRef.current;
         const undoCache = activeUndoCacheRef.current;
-        const dims = dimensionsRef.current;
 
         if (targetIndex < currentIndex) {
           for (let i = currentIndex; i > targetIndex; i--) {
             const item = historyRef.current[i];
             if (item) {
               const deltas = await undoCache.resolveDeltas(item);
-              applySingleHistoryStep(item, deltas, 'undo', grid, dims);
+              applySingleHistoryStep(item, deltas, 'undo', grid, dimensionsRef.current);
             }
           }
         } else {
@@ -828,7 +913,7 @@ export function useDrawingHistory({
             const item = historyRef.current[i];
             if (item) {
               const deltas = await undoCache.resolveDeltas(item);
-              applySingleHistoryStep(item, deltas, 'redo', grid, dims);
+              applySingleHistoryStep(item, deltas, 'redo', grid, dimensionsRef.current);
             }
           }
         }
@@ -973,7 +1058,7 @@ export function useDrawingHistory({
                 strokeId: item.strokeId,
                 layerId: targetLayerId,
                 syncedRemotely: true,
-                conflictNotice: perm.reason || 'Layer is locked by its owner',
+                conflictNotice: perm.reason || t('Layer is locked by its owner'),
               };
               return;
             }
@@ -985,6 +1070,15 @@ export function useDrawingHistory({
         let hadContestedTiles = false;
         let preservedPeerEdits = false;
         let conflictNotice: string | undefined;
+
+        let effectiveDims = dims;
+        if (item.documentStateDelta) {
+          if (item.documentStateDelta.beforeDimensions) {
+            effectiveDims = item.documentStateDelta.beforeDimensions;
+            dimensionsRef.current = effectiveDims;
+          }
+          onApplyDocumentStateDeltaRef?.current?.(item.documentStateDelta, 'undo');
+        }
 
         if (item.layerTreeDelta) {
           const resolvedDeltas = await undoCache.resolveDeltas(item);
@@ -1043,7 +1137,13 @@ export function useDrawingHistory({
           );
           targetLayer.vectorStrokes = vecRes.nextStrokes;
           const isMono = targetLayer.expressionColor === 'monochrome';
-          rerenderVectorStrokesToGrid(targetLayerId, targetLayer.vectorStrokes, isMono, dims, grid);
+          rerenderVectorStrokesToGrid(
+            targetLayerId,
+            targetLayer.vectorStrokes,
+            isMono,
+            effectiveDims,
+            grid
+          );
           if (isLocalUndo && multiplayerService.isConnected()) {
             if (vecRes.broadcastMode === 'selective-undo' && vecRes.selectiveUndoStrokeId) {
               multiplayerService.sendSelectiveUndo(vecRes.selectiveUndoStrokeId);
@@ -1115,9 +1215,19 @@ export function useDrawingHistory({
         persistSessionHistory();
         syncHistoryState();
 
+        const hasVisualLayerChange = Boolean(
+          item.layerTreeDelta ||
+            item.isMaskEdit ||
+            item.vectorStrokesDelta ||
+            (appliedDeltas && appliedDeltas.length > 0) ||
+            item.beforeImageData
+        );
+
         if (
-          !item.layerTreeDelta ||
-          (layersRef.current ?? []).some((l) => l.id === targetLayerId)
+          hasVisualLayerChange &&
+          targetLayerId &&
+          (!item.layerTreeDelta ||
+            (layersRef.current ?? []).some((l) => l.id === targetLayerId))
         ) {
           onUpdateLayerThumbnail(targetLayerId);
         }
@@ -1149,6 +1259,7 @@ export function useDrawingHistory({
       isDrawingRef,
       lastStrokeEndRef,
       layersRef,
+      onApplyDocumentStateDeltaRef,
       onApplyLayerTreeDeltaRef,
       onUpdateLayerThumbnail,
       onUpdateMaskThumbnailRef,
@@ -1227,7 +1338,7 @@ export function useDrawingHistory({
                 strokeId: targetItem.strokeId,
                 layerId: targetLayerId,
                 syncedRemotely: true,
-                conflictNotice: perm.reason || 'Layer is locked by its owner',
+                conflictNotice: perm.reason || t('Layer is locked by its owner'),
               };
               return;
             }
@@ -1239,6 +1350,15 @@ export function useDrawingHistory({
         let hadContestedTiles = false;
         let preservedPeerEdits = false;
         let conflictNotice: string | undefined;
+
+        let effectiveDims = dims;
+        if (targetItem.documentStateDelta) {
+          if (targetItem.documentStateDelta.afterDimensions) {
+            effectiveDims = targetItem.documentStateDelta.afterDimensions;
+            dimensionsRef.current = effectiveDims;
+          }
+          onApplyDocumentStateDeltaRef?.current?.(targetItem.documentStateDelta, 'redo');
+        }
 
         if (targetItem.layerTreeDelta) {
           const resolvedDeltas = await undoCache.resolveDeltas(targetItem);
@@ -1298,7 +1418,13 @@ export function useDrawingHistory({
           );
           targetLayer.vectorStrokes = vecRes.nextStrokes;
           const isMono = targetLayer.expressionColor === 'monochrome';
-          rerenderVectorStrokesToGrid(targetLayerId, targetLayer.vectorStrokes, isMono, dims, grid);
+          rerenderVectorStrokesToGrid(
+            targetLayerId,
+            targetLayer.vectorStrokes,
+            isMono,
+            effectiveDims,
+            grid
+          );
           if (isLocalRedo && multiplayerService.isConnected()) {
             if (vecRes.broadcastMode === 'layer-update') {
               multiplayerService.sendLayerUpdate(targetLayerId, {
@@ -1367,9 +1493,20 @@ export function useDrawingHistory({
         persistSessionHistory();
         syncHistoryState();
 
+        const hasVisualLayerChange = Boolean(
+          targetItem.layerTreeDelta ||
+            targetItem.isMaskEdit ||
+            targetItem.vectorStrokesDelta ||
+            (appliedDeltas && appliedDeltas.length > 0) ||
+            targetItem.afterImageData ||
+            targetItem.imageData
+        );
+
         if (
-          !targetItem.layerTreeDelta ||
-          (layersRef.current ?? []).some((l) => l.id === targetLayerId)
+          hasVisualLayerChange &&
+          targetLayerId &&
+          (!targetItem.layerTreeDelta ||
+            (layersRef.current ?? []).some((l) => l.id === targetLayerId))
         ) {
           onUpdateLayerThumbnail(targetLayerId);
         }
@@ -1401,6 +1538,7 @@ export function useDrawingHistory({
       isDrawingRef,
       lastStrokeEndRef,
       layersRef,
+      onApplyDocumentStateDeltaRef,
       onApplyLayerTreeDeltaRef,
       onUpdateLayerThumbnail,
       onUpdateMaskThumbnailRef,
@@ -1475,7 +1613,7 @@ export function useDrawingHistory({
     onUpdateLayerThumbnail(activeLayerId);
     pushHistoryStep(
       'clear',
-      'Clear Layer',
+      t('Clear Layer'),
       null,
       null,
       activeLayerId,
@@ -1532,7 +1670,7 @@ export function useDrawingHistory({
         const initialItem: HistoryItem = {
           id: `hist-init-${now}`,
           type: 'initial',
-          label: 'New Document',
+          label: t('New Document'),
           timestamp: now,
           timeFormatted: formatTime(now),
           thumbnailUrl: thumbnail,

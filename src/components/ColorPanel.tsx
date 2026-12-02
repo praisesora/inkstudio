@@ -24,6 +24,7 @@ import {
   colorSetsStoreActions,
   toolStoreActions,
 } from '../stores';
+import { isImeComposing, useI18n } from '../i18n';
 
 export interface ColorPanelProps {
   primaryColor: string;
@@ -56,6 +57,7 @@ export const ColorPanel: React.FC<ColorPanelProps> = ({
   containerWidth = 180,
   containerHeight,
 }) => {
+  const { t } = useI18n();
   const [activeTab, setActiveTab] = useState<ColorPanelTab>(() => {
     try {
       const saved = localStorage.getItem('ink_color_tab');
@@ -214,6 +216,7 @@ export const ColorPanel: React.FC<ColorPanelProps> = ({
       setHistoryOpen(false);
     };
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
       if (e.key === 'Escape') setHistoryOpen(false);
     };
     const onReposition = () => {
@@ -271,7 +274,7 @@ export const ColorPanel: React.FC<ColorPanelProps> = ({
             <button
               type="button"
               onClick={() => setActiveTarget('primary')}
-              title={`Primary: ${primaryColor.toUpperCase()}`}
+              title={t('Primary: {color}', { color: primaryColor.toUpperCase() })}
               className={`w-3.5 h-3.5 rounded-ui-xs cursor-pointer transition-transform ${
                 activeTarget === 'primary'
                   ? 'scale-110 ring-[1.5px] ring-ui-accent'
@@ -282,7 +285,7 @@ export const ColorPanel: React.FC<ColorPanelProps> = ({
             <button
               type="button"
               onClick={() => setActiveTarget('secondary')}
-              title={`Secondary: ${secondaryColor.toUpperCase()}`}
+              title={t('Secondary: {color}', { color: secondaryColor.toUpperCase() })}
               className={`w-3.5 h-3.5 rounded-ui-xs cursor-pointer transition-transform ${
                 activeTarget === 'secondary'
                   ? 'scale-110 ring-[1.5px] ring-ui-accent'
@@ -295,8 +298,8 @@ export const ColorPanel: React.FC<ColorPanelProps> = ({
           <button
             type="button"
             onClick={onSwapColors}
-            title="Swap Colors (X)"
-            aria-label="Swap Colors"
+            title={t('Swap Colors (X)')}
+            aria-label={t('Swap Colors')}
             className="w-5 h-5 rounded-ui-xs flex items-center justify-center text-ui-icon-muted hover:text-ui-primary hover:bg-ui-control-hover cursor-pointer transition-colors"
           >
             <ArrowLeftRight className="w-2.5 h-2.5" />
@@ -309,7 +312,7 @@ export const ColorPanel: React.FC<ColorPanelProps> = ({
             type="button"
             data-testid="color-panel-tab-wheel"
             onClick={() => selectTab('wheel')}
-            title="Color Wheel"
+            title={t('Color Wheel')}
             aria-pressed={activeTab === 'wheel'}
             className={`w-5 h-5 rounded-ui-xs flex items-center justify-center cursor-pointer transition-colors ${
               activeTab === 'wheel'
@@ -324,7 +327,7 @@ export const ColorPanel: React.FC<ColorPanelProps> = ({
             type="button"
             data-testid="color-panel-tab-slider"
             onClick={() => selectTab('slider')}
-            title="Color Sliders"
+            title={t('Color Sliders')}
             aria-pressed={activeTab === 'slider'}
             className={`w-5 h-5 rounded-ui-xs flex items-center justify-center cursor-pointer transition-colors ${
               activeTab === 'slider'
@@ -349,12 +352,12 @@ export const ColorPanel: React.FC<ColorPanelProps> = ({
             }}
             title={
               isSphereFloating
-                ? '3D Sphere (Floating — click to dock)'
+                ? t('3D Sphere (Floating — click to dock)')
                 : activeTab === 'sphere'
-                  ? '3D Sphere (Docked — click to unpin & float)'
-                  : '3D Sphere Color Picker'
+                  ? t('3D Sphere (Docked — click to unpin & float)')
+                  : t('3D Sphere Color Picker')
             }
-            aria-label="3D Sphere Color Picker"
+            aria-label={t('3D Sphere Color Picker')}
             aria-pressed={activeTab === 'sphere' || isSphereFloating}
             className={`w-5 h-5 rounded-ui-xs flex items-center justify-center cursor-pointer transition-colors ${
               activeTab === 'sphere' || isSphereFloating
@@ -379,10 +382,10 @@ export const ColorPanel: React.FC<ColorPanelProps> = ({
             onClick={handleToggleInlineSliders}
             title={
               activeTab === 'wheel' && showInlineSlidersBelowWheel
-                ? 'Hide Sliders Below Wheel'
-                : 'Show Sliders Below Wheel'
+                ? t('Hide Sliders Below Wheel')
+                : t('Show Sliders Below Wheel')
             }
-            aria-label="Show Sliders Below Wheel"
+            aria-label={t('Show Sliders Below Wheel')}
             aria-pressed={activeTab === 'wheel' && showInlineSlidersBelowWheel}
             className={`w-5 h-5 rounded-ui-xs flex items-center justify-center cursor-pointer transition-colors ${
               activeTab === 'wheel' && showInlineSlidersBelowWheel
@@ -407,12 +410,13 @@ export const ColorPanel: React.FC<ColorPanelProps> = ({
           onChange={(e) => handleHexChange(e.target.value)}
           onBlur={handleHexCommit}
           onKeyDown={(e) => {
+            if (isImeComposing(e)) return;
             if (e.key === 'Enter') handleHexCommit();
           }}
           maxLength={7}
-          aria-label="Hex Color"
+          aria-label={t('Hex Color')}
           className="w-[58px] h-[18px] shrink-0 bg-ui-input text-ui-primary border border-ui-subtle focus:border-ui-focus font-ui-mono tabular-nums text-[10px] px-1 rounded-ui-xs"
-          title="Hex Color"
+          title={t('Hex Color')}
         />
 
         {/* Compact Inline Recent-Color History Strip */}
@@ -431,8 +435,8 @@ export const ColorPanel: React.FC<ColorPanelProps> = ({
                     data-testid={`color-panel-inline-swatch-${idx}`}
                     data-hex={hex}
                     onClick={() => applyColorValue(hex, false)}
-                    title={`Recent: ${hex.toUpperCase()}`}
-                    aria-label={`Recent color ${hex.toUpperCase()}`}
+                    title={t('Recent: {color}', { color: hex.toUpperCase() })}
+                    aria-label={t('Recent color {color}', { color: hex.toUpperCase() })}
                     style={{
                       backgroundColor: hex,
                       boxShadow: isActive ? ACTIVE_SWATCH_SHADOW : undefined,
@@ -445,7 +449,7 @@ export const ColorPanel: React.FC<ColorPanelProps> = ({
               })}
             </div>
           ) : (
-            <span className="text-[9.5px] text-ui-muted truncate">No history</span>
+            <span className="text-[9.5px] text-ui-muted truncate">{t('No history')}</span>
           )}
         </div>
 
@@ -457,8 +461,8 @@ export const ColorPanel: React.FC<ColorPanelProps> = ({
           onClick={toggleHistoryDropdown}
           aria-expanded={historyOpen}
           aria-haspopup="true"
-          aria-label="Open Color History"
-          title="Recent Color History"
+          aria-label={t('Open Color History')}
+          title={t('Recent Color History')}
           className={`w-4 h-[18px] shrink-0 rounded-ui-xs flex items-center justify-center cursor-pointer transition-colors border ${
             historyOpen
               ? 'bg-ui-control-active text-ui-accent border-ui-accent-border'
@@ -584,7 +588,7 @@ export const ColorPanel: React.FC<ColorPanelProps> = ({
           >
             <div className="h-6 px-2 flex items-center justify-between bg-ui-header border-b border-ui-subtle">
               <span className="text-[10px] font-medium text-ui-secondary">
-                Color History
+                {t('Color History')}
                 <span className="ml-1 font-ui-mono tabular-nums text-ui-muted">
                   ({recentColors.length})
                 </span>
@@ -594,8 +598,8 @@ export const ColorPanel: React.FC<ColorPanelProps> = ({
                 data-testid="color-panel-history-popover-clear"
                 disabled={recentColors.length === 0}
                 onClick={() => toolStoreActions.clearRecentColors()}
-                title="Clear Color History"
-                aria-label="Clear Color History"
+                title={t('Clear Color History')}
+                aria-label={t('Clear Color History')}
                 className={`w-4.5 h-4.5 rounded-ui-xs flex items-center justify-center transition-colors ${
                   recentColors.length === 0
                     ? 'text-ui-disabled cursor-not-allowed'
@@ -609,7 +613,7 @@ export const ColorPanel: React.FC<ColorPanelProps> = ({
             <div className="p-1.5 max-h-[188px] overflow-y-auto overflow-x-hidden">
               {recentColors.length === 0 ? (
                 <div className="py-4 text-center text-[10.5px] text-ui-muted">
-                  No recent colors
+                  {t('No recent colors')}
                 </div>
               ) : (
                 <div
@@ -630,7 +634,7 @@ export const ColorPanel: React.FC<ColorPanelProps> = ({
                           setHistoryOpen(false);
                         }}
                         title={hex.toUpperCase()}
-                        aria-label={`Select recent color ${hex.toUpperCase()}`}
+                        aria-label={t('Select recent color {color}', { color: hex.toUpperCase() })}
                         style={{
                           backgroundColor: hex,
                           boxShadow: isActive ? ACTIVE_SWATCH_SHADOW : undefined,

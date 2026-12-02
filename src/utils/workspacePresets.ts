@@ -1,4 +1,5 @@
 import { safeLocalStorageSetItem } from './safeStorage';
+import { t } from '../i18n';
 import { migrateLegacyPresetId } from './brushPresetManager';
 import { clampNavigatorSplitRatio, DEFAULT_NAVIGATOR_SPLIT_RATIO } from './valueCheck';
 import { BrushPresetId } from '../types/editor';
@@ -2603,50 +2604,55 @@ export function serializeWorkspaceBundle(input: SerializeWorkspaceBundleInput): 
  */
 export function parseWorkspaceBundle(rawJson: string): ParseWorkspaceBundleResult {
   if (typeof rawJson !== 'string' || rawJson.trim().length === 0) {
-    return { ok: false, error: 'Workspace file is empty.' };
+    return { ok: false, error: t('Workspace file is empty.') };
   }
   if (rawJson.length > MAX_WORKSPACE_BUNDLE_BYTES) {
-    return { ok: false, error: 'Workspace file exceeds maximum allowed size (256 KB).' };
+    return { ok: false, error: t('Workspace file exceeds maximum allowed size (256 KB).') };
   }
 
   let parsed: unknown;
   try {
     parsed = JSON.parse(rawJson);
   } catch {
-    return { ok: false, error: 'Workspace file is not valid JSON.' };
+    return { ok: false, error: t('Workspace file is not valid JSON.') };
   }
 
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return { ok: false, error: 'Workspace file root must be a JSON object.' };
+    return { ok: false, error: t('Workspace file root must be a JSON object.') };
   }
 
   const root = parsed as Record<string, unknown>;
   if (root.format !== INK_WORKSPACE_FORMAT_ID) {
     return {
       ok: false,
-      error: `Invalid workspace format identifier. Expected "${INK_WORKSPACE_FORMAT_ID}".`,
+      error: t('Invalid workspace format identifier. Expected "{expected}".', {
+        expected: INK_WORKSPACE_FORMAT_ID,
+      }),
     };
   }
   if (root.version !== INK_WORKSPACE_SCHEMA_VERSION) {
     return {
       ok: false,
-      error: `Unsupported workspace schema version: ${String(root.version)}. Expected version ${INK_WORKSPACE_SCHEMA_VERSION}.`,
+      error: t('Unsupported workspace schema version: {version}. Expected version {expected}.', {
+        version: String(root.version),
+        expected: INK_WORKSPACE_SCHEMA_VERSION,
+      }),
     };
   }
   if (typeof root.name !== 'string' || root.name.trim().length === 0) {
-    return { ok: false, error: 'Workspace file must include a non-empty "name" string.' };
+    return { ok: false, error: t('Workspace file must include a non-empty "name" string.') };
   }
 
   const layout = sanitizeLayout(root.layout);
   if (!layout) {
-    return { ok: false, error: 'Workspace file contains no valid dock or floating panels.' };
+    return { ok: false, error: t('Workspace file contains no valid dock or floating panels.') };
   }
 
   const warnings: string[] = [];
   let appearance: AppearanceConfig | undefined;
   if (root.appearance !== undefined) {
     if (!root.appearance || typeof root.appearance !== 'object' || Array.isArray(root.appearance)) {
-      return { ok: false, error: 'Bundled "appearance" field must be an object.' };
+      return { ok: false, error: t('Bundled "appearance" field must be an object.') };
     }
     const themeCheck = parseThemePreset(
       JSON.stringify({
@@ -2657,7 +2663,10 @@ export function parseWorkspaceBundle(rawJson: string): ParseWorkspaceBundleResul
       })
     );
     if (!themeCheck.ok) {
-      return { ok: false, error: `Invalid bundled appearance: ${themeCheck.error}` };
+      return {
+        ok: false,
+        error: t('Invalid bundled appearance: {error}', { error: themeCheck.error }),
+      };
     }
     appearance = themeCheck.preset.appearance;
     warnings.push(...themeCheck.warnings);

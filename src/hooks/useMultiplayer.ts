@@ -91,6 +91,7 @@ import {
   NICKNAME_STORAGE_KEY as NICKNAME_KEY,
 } from '../types/settings';
 import { createPeerCursorStore, PeerCursorStore } from '../utils/peerCursorStore';
+import { t, td } from '../i18n';
 
 const PEER_COLORS = [
   '#f43f5e', // Rose
@@ -871,8 +872,8 @@ export function useMultiplayer({
         resetSessionState();
         showToastRef.current(
           wasWebRtcGuest
-            ? 'Host disconnected — the P2P room has ended. Your canvas remains open locally.'
-            : 'Unable to reconnect to collaborative session'
+            ? t('Host disconnected — the P2P room has ended. Your canvas remains open locally.')
+            : t('Unable to reconnect to collaborative session')
         );
         return;
       }
@@ -940,7 +941,7 @@ export function useMultiplayer({
             setConnectionStatus('connected');
             // Refresh tile version dedupe on reconnect while keeping room brush asset cache intact
             multiplayerService.clearSentTileVersions();
-            showToastRef.current('Reconnected to collaborative session');
+            showToastRef.current(t('Reconnected to collaborative session'));
           })
           .catch(() => {
             isReconnectingInFlightRef.current = false;
@@ -1115,7 +1116,7 @@ export function useMultiplayer({
             multiplayerService.disconnect();
             resetSessionState();
           }
-          showToastRef.current(denied.reason || 'Access denied');
+          showToastRef.current(denied.reason ? td(denied.reason) : t('Access denied'));
           break;
         }
 
@@ -1131,8 +1132,8 @@ export function useMultiplayer({
               applyLocalRole(nextRole);
               showToastRef.current(
                 nextRole === 'viewer'
-                  ? 'Your role was changed to Viewer (read-only)'
-                  : 'Your role was changed to Editor'
+                  ? t('Your role was changed to Viewer (read-only)')
+                  : t('Your role was changed to Editor')
               );
             }
           } else {
@@ -1157,10 +1158,11 @@ export function useMultiplayer({
             multiplayerService.disconnect();
             resetSessionState();
             showToastRef.current(
-              modMsg.reason ||
-                (isBan
-                  ? 'You have been banned from this room by the host'
-                  : 'You were removed from this room by the host')
+              modMsg.reason
+                ? td(modMsg.reason)
+                : isBan
+                  ? t('You have been banned from this room by the host')
+                  : t('You were removed from this room by the host')
             );
             break;
           }
@@ -1186,7 +1188,9 @@ export function useMultiplayer({
             const target = prev.find((p) => peerIdEquals(p.id, modMsg.targetPeerId));
             if (target) {
               showToastRef.current(
-                isBan ? `${target.name} was banned` : `${target.name} was kicked`
+                isBan
+                  ? t('{name} was banned', { name: target.name })
+                  : t('{name} was kicked', { name: target.name })
               );
             }
             const next = prev.filter((p) => !peerIdEquals(p.id, modMsg.targetPeerId));
@@ -1214,7 +1218,7 @@ export function useMultiplayer({
             if (bannedPeerIdsRef.current.has(guestIdKey)) {
               multiplayerService.sendAccessDenied(
                 'BANNED',
-                'You are banned from this room',
+                t('You are banned from this room'),
                 rawGuest.id
               );
               break;
@@ -1238,7 +1242,7 @@ export function useMultiplayer({
             });
 
             if (!msg.isReconnect) {
-              showToastRef.current(`${guestPeer.name} joined the canvas`);
+              showToastRef.current(t('{name} joined the canvas', { name: guestPeer.name }));
             }
 
             let assignedLayerId: string | undefined;
@@ -1369,7 +1373,7 @@ export function useMultiplayer({
           }
 
           if (!wasReconnect) {
-            showToastRef.current(`Connected to room "${accMsg.roomName}"`);
+            showToastRef.current(t('Connected to room "{name}"', { name: accMsg.roomName }));
           }
           // Share our initial camera snapshot so peers can immediately follow us
           onCameraSyncRequestRef.current?.();
@@ -1392,7 +1396,7 @@ export function useMultiplayer({
               ];
               peersRef.current = next;
               if (!existed) {
-                showToastRef.current(`${normalizedPeer.name} joined the canvas`);
+                showToastRef.current(t('{name} joined the canvas', { name: normalizedPeer.name }));
               }
               return next;
             });
@@ -1417,7 +1421,7 @@ export function useMultiplayer({
           setPeers((prev) => {
             const leaving = prev.find((p) => peerIdEquals(p.id, id));
             if (leaving) {
-              showToastRef.current(`${leaving.name} left the canvas`);
+              showToastRef.current(t('{name} left the canvas', { name: leaving.name }));
             }
             const next = prev.filter((p) => !peerIdEquals(p.id, id));
             peersRef.current = next;
@@ -1643,7 +1647,7 @@ export function useMultiplayer({
               senderId: shareMsg.peerId,
               senderName: resolvedPeerName,
               senderColor: matchingPeer?.color || '#38bdf8',
-              text: `Shared brush "${resolvedBrushName}"`,
+              text: t('Shared brush "{name}"', { name: td(resolvedBrushName) }),
               timestamp: Date.now(),
               isLocal: false,
               sharedBrush: {
@@ -1659,7 +1663,12 @@ export function useMultiplayer({
             if (!isChatVisibleRef.current) {
               setUnreadChatCount((c) => c + 1);
             }
-            showToastRef.current(`${resolvedPeerName} shared "${resolvedBrushName}" brush`);
+            showToastRef.current(
+              t('{peerName} shared "{brushName}" brush', {
+                peerName: resolvedPeerName,
+                brushName: td(resolvedBrushName),
+              })
+            );
           }
 
           onRemoteBrushShareRef.current?.(snapshot, shareMsg.explicit);
@@ -2018,7 +2027,7 @@ export function useMultiplayer({
       ) {
         intentionalDisconnectRef.current = true;
         resetSessionState();
-        showToastRef.current('Host ended the P2P room. Your canvas remains open locally.');
+        showToastRef.current(t('Host ended the P2P room. Your canvas remains open locally.'));
         return;
       }
 
@@ -2027,8 +2036,8 @@ export function useMultiplayer({
       if (reconnectAttemptRef.current === 0) {
         showToastRef.current(
           sessionParamsRef.current.kind === 'webrtc-guest'
-            ? 'Host connection interrupted. Reconnecting to P2P room...'
-            : 'Connection lost. Reconnecting...'
+            ? t('Host connection interrupted. Reconnecting to P2P room...')
+            : t('Connection lost. Reconnecting...')
         );
       }
       scheduleReconnectRef.current(false);
@@ -2109,12 +2118,12 @@ export function useMultiplayer({
           if (isGlobal) {
             const installed = await invoke<boolean>('is_cloudflared_installed').catch(() => true);
             if (!installed) {
-              onStatus?.('Downloading Cloudflare Tunnel (first time)...');
+              onStatus?.(t('Downloading Cloudflare Tunnel (first time)...'));
             } else {
-              onStatus?.('Starting Worldwide Tunnel...');
+              onStatus?.(t('Starting Worldwide Tunnel...'));
             }
           } else {
-            onStatus?.('Starting Local Server...');
+            onStatus?.(t('Starting Local Server...'));
           }
           serverInfo = await invoke<SessionHostInfo>('start_collab_server', {
             port,
@@ -2234,19 +2243,19 @@ export function useMultiplayer({
           lastProcessedClipboardUrlRef.current = normalizedServerInfo.inviteUrl;
           showToast(
             isGlobalServer
-              ? 'Worldwide invite link copied to clipboard.'
-              : 'Local Wi-Fi invite link copied to clipboard.'
+              ? t('Worldwide invite link copied to clipboard.')
+              : t('Local Wi-Fi invite link copied to clipboard.')
           );
         } catch {
-          showToast(`Room created: ${normalizedServerInfo.inviteUrl}`);
+          showToast(t('Room created: {url}', { url: normalizedServerInfo.inviteUrl }));
         }
 
         return normalizedServerInfo;
       } catch (err: any) {
         console.error('Failed to start host session:', err);
         resetSessionState();
-        const errMsg = err?.message || (typeof err === 'string' ? err : 'Connection error');
-        showToast(`Failed to start host: ${errMsg}`);
+        const errMsg = err?.message || (typeof err === 'string' ? err : t('Connection error'));
+        showToast(t('Failed to start host: {error}', { error: errMsg }));
         throw err;
       }
     },
@@ -2276,7 +2285,7 @@ export function useMultiplayer({
         const creds = generateP2pRoomCredentials();
         const { customSignalingUrl, turnConfig } = getWebRtcNetworkConfigFromSettings();
 
-        onStatus?.('Connecting to P2P signaling...');
+        onStatus?.(t('Connecting to P2P signaling...'));
 
         const hostPeer: CollabPeer = {
           ...myPeerRef.current,
@@ -2347,20 +2356,20 @@ export function useMultiplayer({
           if (navigator.clipboard && navigator.clipboard.writeText) {
             await navigator.clipboard.writeText(creds.joinCode);
             lastProcessedClipboardUrlRef.current = creds.joinCode;
-            showToast(`Quick P2P room ready! Code ${creds.joinCode} copied.`);
+            showToast(t('Quick P2P room ready! Code {code} copied.', { code: creds.joinCode }));
           } else {
-            showToast(`Quick P2P room ready: ${creds.joinCode}`);
+            showToast(t('Quick P2P room ready: {code}', { code: creds.joinCode }));
           }
         } catch {
-          showToast(`Quick P2P room ready: ${creds.joinCode}`);
+          showToast(t('Quick P2P room ready: {code}', { code: creds.joinCode }));
         }
 
         return normalizedServerInfo;
       } catch (err: any) {
         console.error('Failed to start WebRTC P2P host session:', err);
         resetSessionState();
-        const errMsg = err?.message || (typeof err === 'string' ? err : 'P2P connection error');
-        showToast(`Failed to start P2P room: ${errMsg}`);
+        const errMsg = err?.message || (typeof err === 'string' ? err : t('P2P connection error'));
+        showToast(t('Failed to start P2P room: {error}', { error: errMsg }));
         throw err;
       }
     },
@@ -2379,7 +2388,7 @@ export function useMultiplayer({
         await invoke('stop_collab_server');
       }
       resetSessionState();
-      showToast('Collaborative session stopped');
+      showToast(t('Collaborative session stopped'));
     } catch (err) {
       console.error('Failed to stop collab server:', err);
     }
@@ -2478,7 +2487,7 @@ export function useMultiplayer({
         return true;
       } catch (err: any) {
         resetSessionState();
-        showToast(`Failed to connect: ${err?.message || err}`);
+        showToast(t('Failed to connect: {error}', { error: err?.message || String(err) }));
         return false;
       }
     },
@@ -2586,7 +2595,7 @@ export function useMultiplayer({
         return true;
       } catch (err: any) {
         resetSessionState();
-        showToast(`Failed to join P2P room: ${err?.message || err}`);
+        showToast(t('Failed to join P2P room: {error}', { error: err?.message || String(err) }));
         return false;
       }
     },
@@ -2603,7 +2612,7 @@ export function useMultiplayer({
       const target = parseCollabTarget(rawUrl);
       if (!target) {
         showToast(
-          'Invalid room code or link. Enter an INK-XXXX code, P2P link, or wss:// / ws:// URL.'
+          t('Invalid room code or link. Enter an INK-XXXX code, P2P link, or wss:// / ws:// URL.')
         );
         return false;
       }
@@ -2640,14 +2649,14 @@ export function useMultiplayer({
     clearReconnectTimer();
     multiplayerService.disconnect();
     resetSessionState();
-    showToast('Left the collaborative session');
+    showToast(t('Left the collaborative session'));
   }, [clearReconnectTimer, resetSessionState, showToast]);
 
   // HOST MODERATION: ROLE CHANGE, KICK, BAN, UNBAN
   const setPeerRole = useCallback(
     (peerId: string | number, role: Exclude<CollabRole, 'host'>) => {
       if (!isHostRef.current) {
-        showToast('Only the Host can change participant roles');
+        showToast(t('Only the Host can change participant roles'));
         return;
       }
       if (peerIdEquals(peerId, myPeerRef.current.id)) return;
@@ -2666,7 +2675,7 @@ export function useMultiplayer({
   const kickPeer = useCallback(
     (peerId: string | number, reason?: string) => {
       if (!isHostRef.current) {
-        showToast('Only the Host can kick participants');
+        showToast(t('Only the Host can kick participants'));
         return;
       }
       if (peerIdEquals(peerId, myPeerRef.current.id)) return;
@@ -2678,7 +2687,7 @@ export function useMultiplayer({
       setPeers((prev) => {
         const target = prev.find((p) => peerIdEquals(p.id, peerId));
         if (target) {
-          showToast(`Kicked ${target.name} from the room`);
+          showToast(t('Kicked {name} from the room', { name: target.name }));
         }
         const next = prev.filter((p) => !peerIdEquals(p.id, peerId));
         peersRef.current = next;
@@ -2691,7 +2700,7 @@ export function useMultiplayer({
   const banPeer = useCallback(
     (peerId: string | number, reason?: string) => {
       if (!isHostRef.current) {
-        showToast('Only the Host can ban participants');
+        showToast(t('Only the Host can ban participants'));
         return;
       }
       if (peerIdEquals(peerId, myPeerRef.current.id)) return;
@@ -2707,7 +2716,7 @@ export function useMultiplayer({
       setPeers((prev) => {
         const target = prev.find((p) => peerIdEquals(p.id, peerId));
         if (target) {
-          showToast(`Banned ${target.name} from the room`);
+          showToast(t('Banned {name} from the room', { name: target.name }));
         }
         const next = prev.filter((p) => !peerIdEquals(p.id, peerId));
         peersRef.current = next;
@@ -2720,14 +2729,14 @@ export function useMultiplayer({
   const unbanPeer = useCallback(
     (peerId: string | number) => {
       if (!isHostRef.current) {
-        showToast('Only the Host can unban participants');
+        showToast(t('Only the Host can unban participants'));
         return;
       }
       const key = String(peerId);
       if (bannedPeerIdsRef.current.delete(key)) {
         setBannedPeerIds(Array.from(bannedPeerIdsRef.current));
         multiplayerService.sendPeerUnban(peerId);
-        showToast(`Unbanned ${key}`);
+        showToast(t('Unbanned {id}', { id: key }));
       }
     },
     [showToast]
@@ -2789,7 +2798,7 @@ export function useMultiplayer({
         senderId: myPeerRef.current.id,
         senderName: myPeerRef.current.name,
         senderColor: myPeerRef.current.color,
-        text: `Shared brush "${snapshot.brushName}"`,
+        text: t('Shared brush "{name}"', { name: td(snapshot.brushName) }),
         timestamp: Date.now(),
         isLocal: true,
         sharedBrush: snapshot,

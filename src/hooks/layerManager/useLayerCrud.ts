@@ -14,6 +14,7 @@ import {
   createLayerTreeSnapshotDelta,
 } from './layerTreeOps';
 import { LayerManagerContext } from './types';
+import { t } from '../../i18n';
 
 export function useLayerCrud(ctx: LayerManagerContext) {
   const {
@@ -54,23 +55,32 @@ export function useLayerCrud(ctx: LayerManagerContext) {
       const resolveLayerName = (list: LayerItem[]) => {
         if (customName) return customName;
         let count = 1;
-        const prefix =
-          type === 'folder' ? 'Folder ' :
-          type === 'frame-folder' ? 'Frame ' :
-          type === 'vector' ? 'Vector ' :
-          type === 'frame' ? 'Frame ' :
-          type === 'text' ? 'Text ' :
-          type === 'balloon' ? 'Balloon ' :
-          type === 'adjustment' ? 'Adjustment ' : 'Layer ';
+        const keyMap: Record<LayerType, string> = {
+          folder: 'Folder {n}',
+          'frame-folder': 'Frame {n}',
+          vector: 'Vector {n}',
+          frame: 'Frame {n}',
+          text: 'Text {n}',
+          balloon: 'Balloon {n}',
+          adjustment: 'Adjustment {n}',
+          raster: 'Layer {n}',
+        };
+        const templateKey = keyMap[type] ?? 'Layer {n}';
+        const enPrefix = templateKey.replace('{n}', '');
+        const locPrefix = t(templateKey, { n: '' });
+        const prefixes = enPrefix === locPrefix ? [enPrefix] : [locPrefix, enPrefix];
         list.forEach((l) => {
-          if (l.type === type && l.name.startsWith(prefix)) {
-            const num = parseInt(l.name.replace(prefix, ''), 10);
-            if (!isNaN(num) && num >= count) {
-              count = num + 1;
+          if (l.type === type) {
+            const matched = prefixes.find((p) => l.name.startsWith(p));
+            if (matched) {
+              const num = parseInt(l.name.slice(matched.length), 10);
+              if (!isNaN(num) && num >= count) {
+                count = num + 1;
+              }
             }
           }
         });
-        return `${prefix}${count}`;
+        return t(templateKey, { n: count });
       };
 
       const createdLayer: LayerItem = {
@@ -118,10 +128,10 @@ export function useLayerCrud(ctx: LayerManagerContext) {
 
       if (nextLayers !== beforeLayers) {
         const label =
-          type === 'folder' ? 'Add Folder' :
-          type === 'vector' ? 'Add Vector Layer' :
-          type === 'frame-folder' ? 'Add Frame Folder' :
-          'Add Layer';
+          type === 'folder' ? t('Add Folder') :
+          type === 'vector' ? t('Add Vector Layer') :
+          type === 'frame-folder' ? t('Add Frame Folder') :
+          t('Add Layer');
         recordLayerHistory(
           label,
           id,
@@ -145,7 +155,7 @@ export function useLayerCrud(ctx: LayerManagerContext) {
     const grid = activeTileGridRef.current;
     const allTileDeltas: TileDelta[] = [];
 
-    const cloneSingleLayer = (source: LayerItem, newParentId: string | null, nameSuffix: string = ' Copy'): LayerItem => {
+    const cloneSingleLayer = (source: LayerItem, newParentId: string | null, appendCopy: boolean = true): LayerItem => {
       const newId = `${source.type}-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
 
       if (hasTileBackedLayer(source)) {
@@ -177,7 +187,7 @@ export function useLayerCrud(ctx: LayerManagerContext) {
       return {
         ...source,
         id: newId,
-        name: `${source.name}${nameSuffix}`,
+        name: appendCopy ? t('{name} Copy', { name: source.name }) : source.name,
         parentId: newParentId,
         thumbnailUrl: source.thumbnailUrl,
         maskCanvas: newMaskCanvas,
@@ -198,21 +208,21 @@ export function useLayerCrud(ctx: LayerManagerContext) {
     let nextActiveId = beforeActiveLayerId;
 
     if (!isFolderLikeLayer(source)) {
-      const newLayer = cloneSingleLayer(source, source.parentId, ' Copy');
+      const newLayer = cloneSingleLayer(source, source.parentId, true);
       nextLayers = [...prev];
       nextLayers.splice(sourceIdx, 0, newLayer);
       nextActiveId = newLayer.id;
     } else {
       const clonedItems: LayerItem[] = [];
       const cloneFolderSubtree = (folder: LayerItem, targetParentId: string | null, isRootFolder: boolean) => {
-        const folderCopy = cloneSingleLayer(folder, targetParentId, isRootFolder ? ' Copy' : '');
+        const folderCopy = cloneSingleLayer(folder, targetParentId, isRootFolder);
         clonedItems.push(folderCopy);
         const directChildren = prev.filter((l) => l.parentId === folder.id);
         for (const child of directChildren) {
           if (isFolderLikeLayer(child)) {
             cloneFolderSubtree(child, folderCopy.id, false);
           } else {
-            clonedItems.push(cloneSingleLayer(child, folderCopy.id, ' Copy'));
+            clonedItems.push(cloneSingleLayer(child, folderCopy.id, true));
           }
         }
       };
@@ -230,7 +240,7 @@ export function useLayerCrud(ctx: LayerManagerContext) {
     setActiveLayerId(nextActiveId);
     grid.notifyChange(true);
     recordLayerHistory(
-      'Duplicate Layer',
+      t('Duplicate Layer'),
       nextActiveId,
       createLayerTreeSnapshotDelta(prev, nextLayers, beforeActiveLayerId, nextActiveId),
       allTileDeltas,
@@ -282,7 +292,7 @@ export function useLayerCrud(ctx: LayerManagerContext) {
     }
 
     recordLayerHistory(
-      'Delete Layer',
+      t('Delete Layer'),
       afterActiveId || id,
       createLayerTreeSnapshotDelta(prev, res.nextLayers, beforeActiveLayerId, afterActiveId, {
         cloneMasks: true,
@@ -329,7 +339,7 @@ export function useLayerCrud(ctx: LayerManagerContext) {
     setActiveLayerId(res.nextActiveId);
 
     recordLayerHistory(
-      res.deletedIds.length > 1 ? `Delete ${res.deletedIds.length} Layers` : 'Delete Layer',
+      res.deletedIds.length > 1 ? t('Delete {count} Layers', { count: res.deletedIds.length }) : t('Delete Layer'),
       res.nextActiveId || beforeActiveLayerId,
       createLayerTreeSnapshotDelta(prev, res.nextLayers, beforeActiveLayerId, res.nextActiveId, {
         cloneMasks: true,
@@ -351,7 +361,7 @@ export function useLayerCrud(ctx: LayerManagerContext) {
     setActiveLayerId(res.newFolder.id);
 
     recordLayerHistory(
-      'Group Layers',
+      t('Group Layers'),
       res.newFolder.id,
       createLayerTreeSnapshotDelta(prev, res.nextLayers, beforeActiveLayerId, res.newFolder.id),
       undefined,
@@ -371,7 +381,7 @@ export function useLayerCrud(ctx: LayerManagerContext) {
     layersRef.current = next;
     setLayers(next);
     recordLayerHistory(
-      'Rename Layer',
+      t('Rename Layer'),
       id,
       createLayerTreeSnapshotDelta(prev, next, activeLayerIdRef.current, activeLayerIdRef.current),
       undefined,
@@ -395,7 +405,7 @@ export function useLayerCrud(ctx: LayerManagerContext) {
     setLayers(next);
     activeTileGridRef.current.notifyChange(true);
     recordLayerHistory(
-      'Reorder Layer',
+      t('Reorder Layer'),
       id,
       createLayerTreeSnapshotDelta(prev, next, activeLayerIdRef.current, activeLayerIdRef.current),
       undefined,
@@ -423,7 +433,7 @@ export function useLayerCrud(ctx: LayerManagerContext) {
     setLayers(next);
     activeTileGridRef.current.notifyChange(true);
     recordLayerHistory(
-      'Move Layer to Folder',
+      t('Move Layer to Folder'),
       id,
       createLayerTreeSnapshotDelta(prev, next, activeLayerIdRef.current, activeLayerIdRef.current),
       undefined,
@@ -440,7 +450,7 @@ export function useLayerCrud(ctx: LayerManagerContext) {
     setLayers(next);
     activeTileGridRef.current.notifyChange(true);
     recordLayerHistory(
-      'Reorder Layers',
+      t('Reorder Layers'),
       draggedId,
       createLayerTreeSnapshotDelta(prev, next, activeLayerIdRef.current, activeLayerIdRef.current),
       undefined,
@@ -502,7 +512,7 @@ export function useLayerCrud(ctx: LayerManagerContext) {
     setLayers(remaining);
     activeTileGridRef.current.notifyChange(true);
     recordLayerHistory(
-      'Move Layers',
+      t('Move Layers'),
       activeLayerIdRef.current,
       createLayerTreeSnapshotDelta(prev, remaining, activeLayerIdRef.current, activeLayerIdRef.current),
       undefined,

@@ -2,6 +2,7 @@ import React, { useState, useRef, useCallback } from 'react';
 import { ToolType, BrushSettings, FillSettings, LiquifySettings, RetouchSettings } from '../types/editor';
 import { useUiStore, useWorkspaceStore } from '../stores';
 import { clampNumber } from './ui/sliderMath';
+import { useI18n } from '../i18n';
 
 interface FloatingBrushPillProps {
   tool: ToolType;
@@ -60,6 +61,7 @@ export const FloatingBrushPill: React.FC<FloatingBrushPillProps> = React.memo(({
   onSwapColors,
   zoom = 1,
 }) => {
+  const { t } = useI18n();
   const sliderStyle = useUiStore((s) => s.appSettings.appearance.sliderStyle);
   const leftHandedMode = useWorkspaceStore((s) => s.leftHandedMode);
   const isTrackMode = sliderStyle === 'track';
@@ -316,7 +318,7 @@ export const FloatingBrushPill: React.FC<FloatingBrushPillProps> = React.memo(({
         ref={sizeTrackRef}
         role="slider"
         tabIndex={0}
-        aria-label="Brush Size"
+        aria-label={t('Brush Size')}
         aria-orientation="vertical"
         aria-valuemin={minSize}
         aria-valuemax={maxSize}
@@ -333,7 +335,9 @@ export const FloatingBrushPill: React.FC<FloatingBrushPillProps> = React.memo(({
           applySizeValue(defaultSize);
         }}
         onKeyDown={handleSizeKeyDown}
-        title={`Brush Size: ${currentSize}px (Drag · Shift for fine · Double-click to reset)`}
+        title={t('Brush Size: {size}px (Drag · Shift for fine · Double-click to reset)', {
+          size: currentSize,
+        })}
         className="relative w-4 h-28 flex items-center justify-center cursor-ns-resize touch-none group focus:outline-none"
       >
         {isTrackMode ? (
@@ -388,7 +392,7 @@ export const FloatingBrushPill: React.FC<FloatingBrushPillProps> = React.memo(({
             } top-1/2 -translate-y-1/2 flex items-center gap-2.5`}
           >
             <div className="px-2 py-1 rounded-ui-sm bg-ui-elevated border border-ui-default shadow-ui-floating whitespace-nowrap flex items-center gap-1.5">
-              <span className="text-[10px] text-ui-muted">Size</span>
+              <span className="text-[10px] text-ui-muted">{t('Size')}</span>
               <span className="text-[11px] font-ui-mono tabular-nums text-ui-primary font-medium">
                 {currentSize}px
               </span>
@@ -410,8 +414,8 @@ export const FloatingBrushPill: React.FC<FloatingBrushPillProps> = React.memo(({
       <button
         type="button"
         onClick={onSwapColors}
-        title="Active Color (Click to swap Primary/Secondary)"
-        aria-label="Swap Primary and Secondary Colors"
+        title={t('Active Color (Click to swap Primary/Secondary)')}
+        aria-label={t('Swap Primary and Secondary Colors')}
         className="my-2 w-3.5 h-3.5 rounded-ui-xs shrink-0 cursor-pointer border border-ui-strong hover:border-ui-accent transition-colors focus:outline-none focus-visible:ring-1 focus-visible:ring-ui-focus"
         style={{ backgroundColor: primaryColor }}
       />
@@ -421,7 +425,7 @@ export const FloatingBrushPill: React.FC<FloatingBrushPillProps> = React.memo(({
         ref={opacityTrackRef}
         role="slider"
         tabIndex={0}
-        aria-label={usesStrength ? 'Strength' : 'Opacity'}
+        aria-label={usesStrength ? t('Strength') : t('Opacity')}
         aria-orientation="vertical"
         aria-valuemin={1}
         aria-valuemax={100}
@@ -438,7 +442,15 @@ export const FloatingBrushPill: React.FC<FloatingBrushPillProps> = React.memo(({
           applyOpacityRatio(usesStrength ? 0.5 : 1);
         }}
         onKeyDown={handleOpacityKeyDown}
-        title={`${usesStrength ? 'Strength' : 'Opacity'}: ${Math.round(opacityPct)}% (Drag · Shift for fine · Double-click to reset)`}
+        title={
+          usesStrength
+            ? t('Strength: {pct}% (Drag · Shift for fine · Double-click to reset)', {
+                pct: Math.round(opacityPct),
+              })
+            : t('Opacity: {pct}% (Drag · Shift for fine · Double-click to reset)', {
+                pct: Math.round(opacityPct),
+              })
+        }
         className="relative w-4 h-28 flex items-center justify-center cursor-ns-resize touch-none group focus:outline-none"
       >
         {isTrackMode ? (
@@ -500,7 +512,7 @@ export const FloatingBrushPill: React.FC<FloatingBrushPillProps> = React.memo(({
             } top-1/2 -translate-y-1/2 px-2 py-1 rounded-ui-sm bg-ui-elevated border border-ui-default shadow-ui-floating whitespace-nowrap flex items-center gap-1.5`}
           >
             <span className="text-[10px] text-ui-muted">
-              {usesStrength ? 'Strength' : 'Opacity'}
+              {usesStrength ? t('Strength') : t('Opacity')}
             </span>
             <span className="text-[11px] font-ui-mono tabular-nums text-ui-primary font-medium">
               {Math.round(opacityPct)}%

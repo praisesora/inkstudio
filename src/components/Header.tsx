@@ -25,6 +25,7 @@ import { formatRotationDegrees } from '../utils/canvasUtils';
 import { MenuBar } from './MenuBar';
 import { WindowControls } from './WindowControls';
 import { CommandBar, WorkspaceCommandHandlers } from './CommandBar';
+import { useI18n } from '../i18n';
 
 export interface HeaderProps {
   canUndo: boolean;
@@ -106,6 +107,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({
   appView = 'workspace',
   onSelectAppView,
 }) => {
+  const { t } = useI18n();
   const isRotated = Math.abs(rotation % 360) > 0.05;
 
   const resolvedHandlers = useMemo<WorkspaceCommandHandlers>(
@@ -165,7 +167,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({
 
         <div
           role="tablist"
-          aria-label="App View"
+          aria-label={t('App View')}
           data-testid="header-view-switcher"
           className="h-6 p-0.5 rounded-ui-sm bg-ui-input border border-ui-subtle flex items-center gap-0.5 shrink-0"
         >
@@ -175,14 +177,14 @@ export const Header: React.FC<HeaderProps> = React.memo(({
             aria-selected={appView === 'home'}
             data-testid="header-view-home"
             onClick={() => onSelectAppView?.('home')}
-            title="Home & Recent Documents"
+            title={t('Home & Recent Documents')}
             className={`h-full px-2 rounded-ui-xs text-[10.5px] leading-none flex items-center transition-colors cursor-pointer ${
               appView === 'home'
                 ? 'bg-ui-control-active text-ui-primary font-medium'
                 : 'text-ui-muted hover:text-ui-primary'
             }`}
           >
-            Home
+            {t('Home')}
           </button>
           <button
             type="button"
@@ -190,14 +192,14 @@ export const Header: React.FC<HeaderProps> = React.memo(({
             aria-selected={appView === 'workspace'}
             data-testid="header-view-workspace"
             onClick={() => onSelectAppView?.('workspace')}
-            title="Drawing Workspace"
+            title={t('Drawing Workspace')}
             className={`h-full px-2 rounded-ui-xs text-[10.5px] leading-none flex items-center transition-colors cursor-pointer ${
               appView === 'workspace'
                 ? 'bg-ui-control-active text-ui-primary font-medium'
                 : 'text-ui-muted hover:text-ui-primary'
             }`}
           >
-            Workspace
+            {t('Workspace')}
           </button>
         </div>
 
@@ -218,7 +220,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({
       >
         {hasOpenDocument && colorMode !== 'color' && (
           <span className="text-[10px] font-ui-mono uppercase px-1.5 py-0.5 rounded-ui-xs bg-ui-input border border-ui-subtle text-ui-muted">
-            {colorMode === 'monochrome' ? '1-bit' : 'Gray'}
+            {colorMode === 'monochrome' ? t('1-bit') : t('Gray')}
           </span>
         )}
 
@@ -233,11 +235,11 @@ export const Header: React.FC<HeaderProps> = React.memo(({
             type="button"
             onClick={onToggleValueCheck}
             data-testid="header-value-check-badge"
-            title="Live 1-Click Value Check (B/W Tone Check) is active — display only, layer colors unchanged. Click or press Shift+Y to return to Color."
+            title={t('Live 1-Click Value Check (B/W Tone Check) is active — display only, layer colors unchanged. Click or press Shift+Y to return to Color.')}
             className="h-6 px-1.5 rounded-ui-sm bg-ui-input hover:bg-ui-control-hover text-[10px] font-ui-mono uppercase text-ui-accent border border-ui-accent-border flex items-center gap-1 transition-colors cursor-pointer"
           >
             <Contrast className="w-3 h-3" />
-            <span>Value B/W</span>
+            <span>{t('Value B/W')}</span>
           </button>
         )}
 
@@ -246,11 +248,11 @@ export const Header: React.FC<HeaderProps> = React.memo(({
             type="button"
             onClick={onResetViewFlip}
             data-testid="view-flip-badge"
-            title="Non-destructive View Mirror active (display only — layer pixels unchanged). Click to reset view flip."
+            title={t('Non-destructive View Mirror active (display only — layer pixels unchanged). Click to reset view flip.')}
             className="h-6 px-1.5 rounded-ui-sm bg-ui-input hover:bg-ui-control-hover text-[10px] font-ui-mono uppercase text-ui-accent border border-ui-accent-border flex items-center gap-1 transition-colors cursor-pointer"
           >
             <span>
-              {flipX && flipY ? 'View Flip H+V' : flipX ? 'View Flip H' : 'View Flip V'}
+              {flipX && flipY ? t('View Flip H+V') : flipX ? t('View Flip H') : t('View Flip V')}
             </span>
           </button>
         )}
@@ -259,7 +261,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({
           <button
             type="button"
             onClick={onResetRotation}
-            title="Reset Canvas Rotation (Ctrl+Alt+0)"
+            title={t('Reset Canvas Rotation (Ctrl+Alt+0)')}
             className="h-6 px-1.5 rounded-ui-sm bg-ui-input hover:bg-ui-control-hover border border-ui-subtle text-[11px] font-ui-mono tabular-nums text-ui-muted hover:text-ui-primary flex items-center gap-1 transition-colors cursor-pointer"
           >
             <RotateCcw className="w-3 h-3" />
@@ -276,7 +278,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({
           <button
             type="button"
             onClick={onZoomOut}
-            title="Zoom Out (Ctrl+-)"
+            title={t('Zoom Out (Ctrl+-)')}
             className="w-5 h-5 rounded-ui-xs flex items-center justify-center text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover transition-colors cursor-pointer"
           >
             <Minus className="w-3 h-3" />
@@ -284,7 +286,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({
           <button
             type="button"
             onClick={() => onResetZoom()}
-            title="Reset Zoom & Center (Ctrl+0)"
+            title={t('Reset Zoom & Center (Ctrl+0)')}
             className="h-5 px-1.5 rounded-ui-xs font-ui-mono tabular-nums text-[11px] text-ui-primary hover:bg-ui-control-hover transition-colors cursor-pointer min-w-[42px] text-center"
           >
             {formatZoomPercent(zoom)}
@@ -292,7 +294,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({
           <button
             type="button"
             onClick={onZoomIn}
-            title="Zoom In (Ctrl++)"
+            title={t('Zoom In (Ctrl++)')}
             className="w-5 h-5 rounded-ui-xs flex items-center justify-center text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover transition-colors cursor-pointer"
           >
             <Plus className="w-3 h-3" />
@@ -311,9 +313,9 @@ export const Header: React.FC<HeaderProps> = React.memo(({
                 type="button"
                 data-testid="header-value-check-btn"
                 onClick={onToggleValueCheck}
-                aria-label="1-Click Value Check (Live B/W)"
+                aria-label={t('1-Click Value Check (Live B/W)')}
                 aria-pressed={valueCheckEnabled}
-                title="1-Click Value Check (Shift+Y) — Live B/W Tone Check (non-destructive)"
+                title={t('1-Click Value Check (Shift+Y) — Live B/W Tone Check (non-destructive)')}
                 className={`w-5 h-5 rounded-ui-xs flex items-center justify-center transition-colors cursor-pointer ${
                   valueCheckEnabled
                     ? 'bg-ui-control-active text-ui-accent'
@@ -327,9 +329,9 @@ export const Header: React.FC<HeaderProps> = React.memo(({
               <button
                 type="button"
                 onClick={onToggleFlipHorizontal}
-                aria-label="Flip View Horizontal"
+                aria-label={t('Flip View Horizontal')}
                 aria-pressed={flipX}
-                title="Flip View Horizontal (Shift+H) — non-destructive view mirror"
+                title={t('Flip View Horizontal (Shift+H) — non-destructive view mirror')}
                 className={`w-5 h-5 rounded-ui-xs flex items-center justify-center transition-colors cursor-pointer ${
                   flipX
                     ? 'bg-ui-control-active text-ui-accent'
@@ -343,9 +345,9 @@ export const Header: React.FC<HeaderProps> = React.memo(({
               <button
                 type="button"
                 onClick={onToggleFlipVertical}
-                aria-label="Flip View Vertical"
+                aria-label={t('Flip View Vertical')}
                 aria-pressed={flipY}
-                title="Flip View Vertical (Shift+V) — non-destructive view mirror"
+                title={t('Flip View Vertical (Shift+V) — non-destructive view mirror')}
                 className={`w-5 h-5 rounded-ui-xs flex items-center justify-center transition-colors cursor-pointer ${
                   flipY
                     ? 'bg-ui-control-active text-ui-accent'
@@ -365,10 +367,10 @@ export const Header: React.FC<HeaderProps> = React.memo(({
             onClick={onOpenCollabModal}
             title={
               isCollabReconnecting
-                ? 'Collab: Reconnecting...'
+                ? t('Collab: Reconnecting...')
                 : isCollabConnected
-                  ? `Collab (${collabPeerCount} online)`
-                  : 'Collaborative Session'
+                  ? t('Collab ({count} online)', { count: collabPeerCount })
+                  : t('Collaborative Session')
             }
             className={`h-6 px-1.5 rounded-ui-sm flex items-center gap-1 text-[11px] transition-colors cursor-pointer ${
               isCollabReconnecting
@@ -393,9 +395,9 @@ export const Header: React.FC<HeaderProps> = React.memo(({
             type="button"
             data-testid="header-focus-mode-btn"
             onClick={onToggleFocusMode}
-            aria-label={isFocusMode ? 'Exit Focus Mode (Tab)' : 'Enter Focus Mode (Tab)'}
+            aria-label={isFocusMode ? t('Exit Focus Mode (Tab)') : t('Enter Focus Mode (Tab)')}
             aria-pressed={isFocusMode}
-            title={isFocusMode ? 'Exit Focus Mode (Tab)' : 'Focus Mode — Hide Palettes (Tab)'}
+            title={isFocusMode ? t('Exit Focus Mode (Tab)') : t('Focus Mode — Hide Palettes (Tab)')}
             className={`w-6 h-6 rounded-ui-sm flex items-center justify-center transition-colors cursor-pointer ${
               isFocusMode
                 ? 'bg-ui-control-active text-ui-accent border border-ui-accent-border'
@@ -416,9 +418,9 @@ export const Header: React.FC<HeaderProps> = React.memo(({
             type="button"
             data-testid="header-appearance-btn"
             onClick={onToggleAppearanceStudio}
-            aria-label="Live Appearance Studio"
+            aria-label={t('Live Appearance Studio')}
             aria-pressed={isAppearanceStudioOpen}
-            title="Live Appearance Studio"
+            title={t('Live Appearance Studio')}
             className={`w-6 h-6 rounded-ui-sm flex items-center justify-center transition-colors cursor-pointer ${
               isAppearanceStudioOpen
                 ? 'bg-ui-control-active text-ui-accent border border-ui-accent-border'
@@ -434,7 +436,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({
           <button
             type="button"
             onClick={onOpenSettings}
-            title="Preferences (Ctrl+,)"
+            title={t('Preferences (Ctrl+,)')}
             className="w-6 h-6 rounded-ui-sm flex items-center justify-center text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover transition-colors cursor-pointer"
           >
             <Settings className="w-3.5 h-3.5" />

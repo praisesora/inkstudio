@@ -752,14 +752,22 @@ export function resizeLayerInGrid(
 
       for (const [k, entry] of oldTileMap.entries()) {
         const [otxStr, otyStr] = k.split(':');
-        const ntx = parseInt(otxStr, 10) + dTx;
-        const nty = parseInt(otyStr, 10) + dTy;
+        const otx = parseInt(otxStr, 10);
+        const oty = parseInt(otyStr, 10);
+        const ntx = otx + dTx;
+        const nty = oty + dTy;
         if (ntx < 0 || nty < 0 || ntx > maxNewTx || nty > maxNewTy) continue;
 
         const docX = ntx * TILE_SIZE;
         const docY = nty * TILE_SIZE;
-        const validW = Math.min(TILE_SIZE, newW - docX);
-        const validH = Math.min(TILE_SIZE, newH - docY);
+        // Clamp to BOTH oldDims and newDims so stray brush overhang pixels beyond the old canvas
+        // edge never leak into newly expanded margins.
+        const oldValidW = Math.max(0, Math.min(TILE_SIZE, oldDims.width - otx * TILE_SIZE));
+        const oldValidH = Math.max(0, Math.min(TILE_SIZE, oldDims.height - oty * TILE_SIZE));
+        const validW = Math.min(TILE_SIZE, newW - docX, oldValidW);
+        const validH = Math.min(TILE_SIZE, newH - docY, oldValidH);
+        if (validW <= 0 || validH <= 0) continue;
+
         if (validW === TILE_SIZE && validH === TILE_SIZE && entry.format === targetFormat) {
           const newTile: TileBuffer = {
             layerId,
@@ -776,7 +784,7 @@ export function resizeLayerInGrid(
           host.setTile(layerId, ntx, nty, newTile);
         } else {
           const scratch = new Uint8ClampedArray(BYTES_32BIT);
-          const rgba = readOldRgba(parseInt(otxStr, 10), parseInt(otyStr, 10), scratch);
+          const rgba = readOldRgba(otx, oty, scratch);
           if (rgba) {
             const cropped = new Uint8ClampedArray(validW * validH * 4);
             for (let y = 0; y < validH; y++) {
@@ -1016,12 +1024,19 @@ export function resizeLayerInGrid(
         const w01 = (1 - fx) * fy;
         const w11 = fx * fy;
 
-        const a = Math.round(p00[3] * w00 + p10[3] * w10 + p01[3] * w01 + p11[3] * w11);
+        const wa00 = p00[3] * w00;
+        const wa10 = p10[3] * w10;
+        const wa01 = p01[3] * w01;
+        const wa11 = p11[3] * w11;
+        const aSum = wa00 + wa10 + wa01 + wa11;
+        const a = Math.round(aSum);
         const off = (ly * TILE_SIZE + lx) << 2;
-        if (a > 0) {
-          const r = Math.round(p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11);
-          const g = Math.round(p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11);
-          const b = Math.round(p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11);
+        if (a > 0 && aSum > 1e-6) {
+          // Premultiplied-alpha bilinear filtering prevents dark halos along semi-transparent edges
+          const invA = 1 / aSum;
+          const r = Math.min(255, Math.round((p00[0] * wa00 + p10[0] * wa10 + p01[0] * wa01 + p11[0] * wa11) * invA));
+          const g = Math.min(255, Math.round((p00[1] * wa00 + p10[1] * wa10 + p01[1] * wa01 + p11[1] * wa11) * invA));
+          const b = Math.min(255, Math.round((p00[2] * wa00 + p10[2] * wa10 + p01[2] * wa01 + p11[2] * wa11) * invA));
           if (bgRgb && a < 255) {
             const af = a / 255;
             const inv = 1 - af;

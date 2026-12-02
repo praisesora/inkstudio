@@ -1,5 +1,6 @@
 import React, { useState, useRef } from 'react';
 import { Smartphone, X, GripHorizontal } from 'lucide-react';
+import { useI18n } from '../i18n';
 
 interface SmartphoneViewportSimulatorProps {
   visible: boolean;
@@ -12,6 +13,7 @@ export const SmartphoneViewportSimulator: React.FC<SmartphoneViewportSimulatorPr
   visible,
   onToggleVisible,
 }) => {
+  const { t } = useI18n();
   // Mobile phone mockup dimensions (standard 9:16 smartphone viewport)
   const phoneWidth = 360;
   const phoneHeight = 640;
@@ -83,7 +85,7 @@ export const SmartphoneViewportSimulator: React.FC<SmartphoneViewportSimulatorPr
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
           className="absolute top-2.5 left-1/2 -translate-x-1/2 w-28 h-6 bg-ui-floating border border-ui-default rounded-full flex items-center justify-between px-3 cursor-move z-30 shadow-ui-floating group"
-          title="Drag to reposition smartphone preview frame"
+          title={t('Drag to reposition smartphone preview frame')}
         >
           <div className="w-2.5 h-2.5 rounded-full bg-ui-input border border-ui-default" />
           <GripHorizontal className="w-3.5 h-3.5 text-ui-icon-muted group-hover:text-ui-primary transition-colors" />
@@ -102,7 +104,7 @@ export const SmartphoneViewportSimulator: React.FC<SmartphoneViewportSimulatorPr
               type="button"
               onClick={onToggleVisible}
               className="text-ui-icon-muted hover:text-ui-primary transition-colors pointer-events-auto ml-1 p-0.5 cursor-pointer"
-              title="Hide Viewport Simulator"
+              title={t('Hide Viewport Simulator')}
             >
               <X className="w-3.5 h-3.5" />
             </button>
@@ -117,7 +119,7 @@ export const SmartphoneViewportSimulator: React.FC<SmartphoneViewportSimulatorPr
           {/* Webtoon Reader Badge */}
           <div className="absolute bottom-6 left-1/2 -translate-x-1/2 px-3 py-1 bg-ui-floating rounded-full border border-ui-default text-[10px] text-ui-primary font-medium flex items-center space-x-1.5 shadow-ui-floating">
             <Smartphone className="w-3 h-3 text-ui-accent" />
-            <span className="tabular-nums">9:16 Webtoon Simulator</span>
+            <span className="tabular-nums">{t('9:16 Webtoon Simulator')}</span>
           </div>
         </div>
 

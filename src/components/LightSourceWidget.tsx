@@ -1,6 +1,7 @@
 import React, { useRef, useEffect, useCallback, useState } from 'react';
 import { RotateCcw } from 'lucide-react';
 import { sphericalLightToVector } from '../utils/tool3DRules';
+import { useI18n } from '../i18n';
 
 export interface LightSettings {
   azimuth: number; // 0 to 360 degrees (horizontal)
@@ -26,6 +27,7 @@ export const LightSourceWidget: React.FC<LightSourceWidgetProps> = ({
   embedded = false,
   compact = false,
 }) => {
+  const { t, td } = useI18n();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const sphereBufferRef = useRef<HTMLCanvasElement | null>(null);
   const isDraggingRef = useRef<boolean>(false);
@@ -243,19 +245,19 @@ export const LightSourceWidget: React.FC<LightSourceWidgetProps> = ({
       onPointerDown={(e) => e.stopPropagation()}
     >
       <div className="flex items-center justify-between border-b border-ui-subtle pb-1.5 mb-2">
-        <span className="text-[11px] font-medium text-ui-primary">Key Light</span>
+        <span className="text-[11px] font-medium text-ui-primary">{t('Key Light')}</span>
         <div className="flex items-center space-x-1">
           <button
             type="button"
             onClick={() => setActiveTab(activeTab === 'sphere' ? 'sliders' : 'sphere')}
             className="text-[10px] px-1.5 py-0.5 rounded-ui-xs bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-ui-secondary hover:text-ui-primary transition-colors cursor-pointer"
           >
-            {activeTab === 'sphere' ? 'Sliders' : 'Sphere'}
+            {activeTab === 'sphere' ? t('Sliders') : t('Sphere')}
           </button>
           <button
             type="button"
             onClick={onReset}
-            title="Reset Lighting to Studio Default"
+            title={t('Reset Lighting to Studio Default')}
             className="p-1 rounded-ui-xs text-ui-icon-muted hover:text-ui-primary hover:bg-ui-control-hover transition-colors cursor-pointer"
           >
             <RotateCcw className="w-3 h-3" />
@@ -276,7 +278,7 @@ export const LightSourceWidget: React.FC<LightSourceWidgetProps> = ({
             />
             <div className="absolute inset-0 pointer-events-none flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity">
               <span className="text-[9px] bg-ui-floating border border-ui-default px-1.5 py-0.5 rounded-ui-xs text-ui-primary shadow-ui-floating">
-                Drag light angle
+                {t('Drag light angle')}
               </span>
             </div>
           </div>
@@ -291,7 +293,7 @@ export const LightSourceWidget: React.FC<LightSourceWidgetProps> = ({
                   : 'bg-ui-control border border-ui-subtle text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover'
               }`}
             >
-              {settings.isBacklit ? 'Backlight' : 'Front Light'}
+              {settings.isBacklit ? t('Backlight') : t('Front Light')}
             </button>
             <span className="text-[10px] font-ui-mono tabular-nums text-ui-muted">
               {settings.azimuth}° / {settings.elevation}°
@@ -301,7 +303,7 @@ export const LightSourceWidget: React.FC<LightSourceWidgetProps> = ({
       ) : (
         <div className="space-y-2 py-1">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-[10px] text-ui-muted w-14">Azimuth</span>
+            <span className="text-[10px] text-ui-muted w-14">{t('Azimuth')}</span>
             <input
               type="range"
               min="0"
@@ -315,7 +317,7 @@ export const LightSourceWidget: React.FC<LightSourceWidgetProps> = ({
           </div>
 
           <div className="flex items-center justify-between gap-2">
-            <span className="text-[10px] text-ui-muted w-14">Elevation</span>
+            <span className="text-[10px] text-ui-muted w-14">{t('Elevation')}</span>
             <input
               type="range"
               min="-85"
@@ -333,7 +335,7 @@ export const LightSourceWidget: React.FC<LightSourceWidgetProps> = ({
       {/* Intensity, Fill & Color Controls */}
       <div className="mt-2 pt-2 border-t border-ui-subtle space-y-1.5">
         <div className="flex items-center justify-between gap-2">
-          <span className="text-[10px] text-ui-muted w-12">Power</span>
+          <span className="text-[10px] text-ui-muted w-12">{t('Power')}</span>
           <input
             type="range"
             min="0"
@@ -349,7 +351,7 @@ export const LightSourceWidget: React.FC<LightSourceWidgetProps> = ({
         </div>
 
         <div className="flex items-center justify-between gap-2">
-          <span className="text-[10px] text-ui-muted w-12">Ambient</span>
+          <span className="text-[10px] text-ui-muted w-12">{t('Ambient')}</span>
           <input
             type="range"
             min="0"
@@ -366,14 +368,14 @@ export const LightSourceWidget: React.FC<LightSourceWidgetProps> = ({
 
         {/* Color Presets + Custom Picker */}
         <div className="flex items-center justify-between pt-1 gap-1">
-          <span className="text-[10px] text-ui-muted">Color</span>
+          <span className="text-[10px] text-ui-muted">{t('Color')}</span>
           <div className="flex items-center space-x-1">
             {colorPresets.map((preset) => (
               <button
                 key={preset.label}
                 type="button"
                 onClick={() => onChange({ ...settings, color: preset.color })}
-                title={preset.label}
+                title={td(preset.label)}
                 className={`w-3.5 h-3.5 rounded-full border transition-transform cursor-pointer ${
                   settings.color.toLowerCase() === preset.color.toLowerCase()
                     ? 'scale-110 border-ui-accent ring-1 ring-ui-accent'
@@ -386,7 +388,7 @@ export const LightSourceWidget: React.FC<LightSourceWidgetProps> = ({
               type="color"
               value={settings.color}
               onChange={(e) => onChange({ ...settings, color: e.target.value })}
-              title="Custom Light Color"
+              title={t('Custom Light Color')}
               className="w-4 h-4 rounded-ui-xs bg-transparent border-0 cursor-pointer p-0"
             />
           </div>

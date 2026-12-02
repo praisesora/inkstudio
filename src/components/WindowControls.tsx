@@ -2,12 +2,14 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { isTauriEnvironment } from '../hooks/useMultiplayer';
 import { ThemePreset } from '../types/settings';
 import { requestAppClose } from '../utils/appCloseFlow';
+import { useI18n } from '../i18n';
 
 interface WindowControlsProps {
   themePreset?: ThemePreset;
 }
 
 export const WindowControls: React.FC<WindowControlsProps> = () => {
+  const { t, tc } = useI18n();
   const [isTauri, setIsTauri] = useState(false);
   const [isMaximized, setIsMaximized] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -141,7 +143,7 @@ export const WindowControls: React.FC<WindowControlsProps> = () => {
         type="button"
         onClick={handleMinimize}
         tabIndex={-1}
-        title="Minimize"
+        title={t('Minimize')}
         className="w-6 h-6 rounded-ui-sm flex items-center justify-center text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover transition-colors cursor-pointer"
       >
         <span className="w-2.5 h-[1.5px] bg-current rounded-full" />
@@ -151,7 +153,7 @@ export const WindowControls: React.FC<WindowControlsProps> = () => {
         type="button"
         onClick={handleToggleMaximize}
         tabIndex={-1}
-        title={isFullscreen ? 'Exit Fullscreen' : isMaximized ? 'Restore' : 'Maximize'}
+        title={isFullscreen ? t('Exit Fullscreen') : isMaximized ? tc('window', 'Restore') : t('Maximize')}
         className="w-6 h-6 rounded-ui-sm flex items-center justify-center text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover transition-colors cursor-pointer"
       >
         <span className="w-2.5 h-2.5 border-[1.25px] border-current rounded-[1px]" />
@@ -161,7 +163,7 @@ export const WindowControls: React.FC<WindowControlsProps> = () => {
         type="button"
         onClick={handleClose}
         tabIndex={-1}
-        title="Close"
+        title={tc('action', 'Close')}
         className="w-6 h-6 rounded-ui-sm flex items-center justify-center text-ui-muted hover:text-white hover:bg-ui-danger transition-colors cursor-pointer"
       >
         <svg width="9" height="9" viewBox="0 0 9 9" fill="none" stroke="currentColor" strokeWidth="1.3">

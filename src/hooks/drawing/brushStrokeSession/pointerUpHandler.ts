@@ -61,40 +61,57 @@ export function runPointerUp(
   }
   clearQuickShapeHoldTimer(state);
 
-  const isQuickShape = state.quickShapeSession !== null;
-  const quickShapeKind = state.quickShapeSession?.currentShape.kind ?? null;
-  if (isQuickShape) {
-    if (state.quickShapeRafId !== null) {
-      cancelAnimationFrame(state.quickShapeRafId);
-      state.quickShapeRafId = null;
+  let postCommitMeta: {
+    isEraser: boolean;
+    isTransparentInk: boolean;
+    strokeColor: string;
+    currentLayerId: string;
+    isMaskMode: boolean;
+  } | null = null;
+
+  try {
+    const isQuickShape = state.quickShapeSession !== null;
+    const quickShapeKind = state.quickShapeSession?.currentShape.kind ?? null;
+    if (isQuickShape) {
+      if (state.quickShapeRafId !== null) {
+        cancelAnimationFrame(state.quickShapeRafId);
+        state.quickShapeRafId = null;
+      }
+      flushPendingQuickShapeDrag(state, params, helpers);
+    } else {
+      helpers.flushPendingPoints(true);
     }
-    flushPendingQuickShapeDrag(state, params, helpers);
-  } else {
-    helpers.flushPendingPoints(true);
-  }
 
-  const bs = helpers.getBrushSettings();
-  const dims = params.dimensionsRef.current;
-  const grid = params.activeTileGridRef.current;
-  const endPoint = helpers.getCanvasPoint(e);
-  const draftCanvas = params.effectiveDraftCanvasRef?.current as
-    | DraftCanvasElement
-    | null
-    | undefined;
-  const maskCanvas = params.getActiveMaskCanvas();
+    const bs = helpers.getBrushSettings();
+    const dims = params.dimensionsRef.current;
+    const grid = params.activeTileGridRef.current;
+    const endPoint = helpers.getCanvasPoint(e);
+    const draftCanvas = params.effectiveDraftCanvasRef?.current as
+      | DraftCanvasElement
+      | null
+      | undefined;
+    const maskCanvas = params.getActiveMaskCanvas();
 
-  const currentTool = helpers.getTool();
-  const currentLayerId = params.activeLayerIdRef.current;
-  const isEraser = currentTool === 'eraser';
-  const isBgEraser = isEraser && isBackgroundLayerId(currentLayerId);
-  const mode = params.colorModeRef.current;
-  const isPencil =
-    !isEraser && !bs.customTipImage && (bs.preset?.startsWith('pencil') ?? false);
+    const currentTool = helpers.getTool();
+    const currentLayerId = params.activeLayerIdRef.current;
+    const isEraser = currentTool === 'eraser';
+    const isBgEraser = isEraser && isBackgroundLayerId(currentLayerId);
+    const mode = params.colorModeRef.current;
+    const isPencil =
+      !isEraser && !bs.customTipImage && (bs.preset?.startsWith('pencil') ?? false);
 
-  const activeLayer = params.layersRef.current?.find((l) => l.id === currentLayerId);
-  const isMonoLayer = activeLayer?.expressionColor === 'monochrome';
-  const isMonochrome = mode === 'monochrome' || isMonoLayer;
-  const strokeColor = helpers.resolveStrokeColor(bs, isEraser, isBgEraser, isMonochrome, mode);
+    const activeLayer = params.layersRef.current?.find((l) => l.id === currentLayerId);
+    const isMonoLayer = activeLayer?.expressionColor === 'monochrome';
+    const isMonochrome = mode === 'monochrome' || isMonoLayer;
+    const strokeColor = helpers.resolveStrokeColor(bs, isEraser, isBgEraser, isMonochrome, mode);
+
+    postCommitMeta = {
+      isEraser,
+      isTransparentInk: Boolean(bs.isTransparentInk),
+      strokeColor,
+      currentLayerId,
+      isMaskMode: params.isMaskModeRef.current,
+    };
 
   const pipeline = state.strokePipeline;
   const scatterFactor = Math.max(0, bs.dynamics?.scatter ?? 0);
@@ -471,53 +488,74 @@ export function runPointerUp(
     }
     state.currentStrokeId = null;
   }
-
-  state.strokePipeline.abortStroke();
-  state.frameGpuDabs.length = 0;
-  params.isDrawingRef.current = false;
-  recoveryService.setDrawingActive(false);
-  uiStoreActions.setIsDrawing(false);
-  state.activePointerId = null;
-  state.allStrokePoints = [];
-  state.stabilizedPoint = null;
-  state.hasLastProcessedPoint = false;
-  state.dirtyRect = null;
-  state.touchedTiles.clear();
-  state.liveNeedsNotify = false;
-  state.isShiftLineStroke = false;
-  state.deferredInitialDot = false;
-  state.deferredStartRawPressure = 0;
-  state.layerPixelSampler = null;
-  state.activeReservoir = null;
-  state.isStrokePaperTextureActive = false;
-  state.isDualBrushStroke = false;
-  state.dualSecondaryRemainderDist = 0;
-  state.dualSecondaryDabCounter.count = 0;
-  state.dualSecondaryDabCounter.lastAngle = undefined;
-  state.dualSecondaryDabCounter.lastStepDist = undefined;
-  state.dualSecondaryRibbonSession = null;
-  state.dualFrameSecondaryGpuDabs.length = 0;
-  if (state.naturalPaintSession) {
-    state.naturalPaintSession.finishAndDispose();
-    state.naturalPaintSession = null;
+  } catch (err) {
+    console.error('Failed to finalize brush stroke:', err);
+    postCommitMeta = null;
+    const failedDraft = params.effectiveDraftCanvasRef?.current as
+      | DraftCanvasElement
+      | null
+      | undefined;
+    if (failedDraft) {
+      resetAndClearOffscreenDraftCanvas(failedDraft);
+      failedDraft.__draftHasContent = false;
+      failedDraft.__draftVersion = (failedDraft.__draftVersion || 0) + 1;
+      params.activeTileGridRef.current?.notifyChange(true);
+    }
+  } finally {
+    if (state.drawRafId !== null) {
+      cancelAnimationFrame(state.drawRafId);
+      state.drawRafId = null;
+    }
+    state.currentStrokeId = null;
+    state.strokePipeline.abortStroke();
+    state.frameGpuDabs.length = 0;
+    params.isDrawingRef.current = false;
+    recoveryService.setDrawingActive(false);
+    uiStoreActions.setIsDrawing(false);
+    state.activePointerId = null;
+    state.allStrokePoints = [];
+    state.stabilizedPoint = null;
+    state.hasLastProcessedPoint = false;
+    state.dirtyRect = null;
+    state.touchedTiles.clear();
+    state.liveNeedsNotify = false;
+    state.isShiftLineStroke = false;
+    state.deferredInitialDot = false;
+    state.deferredStartRawPressure = 0;
+    state.layerPixelSampler = null;
+    state.activeReservoir = null;
+    state.isStrokePaperTextureActive = false;
+    state.isDualBrushStroke = false;
+    state.dualSecondaryRemainderDist = 0;
+    state.dualSecondaryDabCounter.count = 0;
+    state.dualSecondaryDabCounter.lastAngle = undefined;
+    state.dualSecondaryDabCounter.lastStepDist = undefined;
+    state.dualSecondaryRibbonSession = null;
+    state.dualFrameSecondaryGpuDabs.length = 0;
+    if (state.naturalPaintSession) {
+      state.naturalPaintSession.finishAndDispose();
+      state.naturalPaintSession = null;
+    }
+    state.ribbonSession = null;
+    state.snapSession.endStroke();
+    state.straightSnapSession.endStroke();
+    cleanupQuickShapeState(state, params);
+    helpers.emitConstraintAxisChange(null);
   }
-  state.ribbonSession = null;
-  state.snapSession.endStroke();
-  state.straightSnapSession.endStroke();
-  cleanupQuickShapeState(state, params);
-  helpers.emitConstraintAxisChange(null);
 
-  if (!isEraser && !bs.isTransparentInk && !params.isMaskModeRef.current) {
-    toolStoreActions.addRecentColor(strokeColor);
+  if (!postCommitMeta) return;
+
+  if (!postCommitMeta.isEraser && !postCommitMeta.isTransparentInk && !postCommitMeta.isMaskMode) {
+    toolStoreActions.addRecentColor(postCommitMeta.strokeColor);
   }
 
-  if (params.isMaskModeRef.current) {
+  if (postCommitMeta.isMaskMode) {
     // commitMaskModeStroke already bumped maskVersion and grid.notifyChange(true) already presented it;
     // avoid double-bumping maskVersion which triggered a redundant second full-canvas mask upload!
-    params.onUpdateMaskThumbnailRef.current?.(currentLayerId, false, true);
+    params.onUpdateMaskThumbnailRef.current?.(postCommitMeta.currentLayerId, false, true);
   } else {
     // onUpdateLayerThumbnail is already debounced (900ms for >1MP canvases); invoke directly so
     // flushPendingHistoryTasks() on rapid next pointerDown never blocks touchdown with thumbnail work!
-    params.onUpdateLayerThumbnail(currentLayerId);
+    params.onUpdateLayerThumbnail(postCommitMeta.currentLayerId);
   }
 }

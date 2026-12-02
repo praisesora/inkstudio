@@ -28,6 +28,7 @@ import {
 } from '../stores';
 import { IconButton, ToggleSwitch } from './ui';
 import { saveFileWithDialog } from '../utils/fileSaveDialog';
+import { isImeComposing, t as translateStatic, useI18n } from '../i18n';
 
 export interface WorkspaceAndBarsTabProps {
   onNotify: (message: string) => void;
@@ -66,15 +67,16 @@ async function saveWorkspaceBundleFile(fileName: string, json: string) {
     data: json,
     suggestedName: fileName,
     mimeType: 'application/json',
-    description: 'Ink Studio Workspace',
+    description: translateStatic('Ink Studio Workspace'),
     extensions: ['.inkworkspace', '.json'],
     category: 'workspace',
-    title: 'Save Workspace As',
+    title: translateStatic('Save Workspace As'),
   });
 }
 
 export const WorkspaceAndBarsTab: React.FC<WorkspaceAndBarsTabProps> = React.memo(
   ({ onNotify }) => {
+    const { t, td } = useI18n();
     const activePreset = useWorkspaceStore((s) => s.activePreset);
     const activeSavedWorkspaceId = useWorkspaceStore((s) => s.activeSavedWorkspaceId);
     const savedWorkspaces = useWorkspaceStore((s) => s.savedWorkspaces);
@@ -105,22 +107,22 @@ export const WorkspaceAndBarsTab: React.FC<WorkspaceAndBarsTabProps> = React.mem
       setNewNameDraft('');
       onNotify(
         bundleAppearance
-          ? `Saved workspace "${saved.name}" (+ Appearance)`
-          : `Saved workspace "${saved.name}"`
+          ? t('Saved workspace "{name}" (+ Appearance)', { name: saved.name })
+          : t('Saved workspace "{name}"', { name: saved.name })
       );
-    }, [bundleAppearance, newNameDraft, onNotify]);
+    }, [bundleAppearance, newNameDraft, onNotify, t]);
 
     const handleCommitRename = useCallback(
       (id: string) => {
         const trimmed = renameDraft.trim();
         if (trimmed) {
           workspaceStoreActions.renameCustomWorkspace(id, trimmed);
-          onNotify(`Renamed workspace to "${trimmed}"`);
+          onNotify(t('Renamed workspace to "{name}"', { name: trimmed }));
         }
         setRenamingId(null);
         setRenameDraft('');
       },
-      [onNotify, renameDraft]
+      [onNotify, renameDraft, t]
     );
 
     const handleExportCurrentBundle = useCallback(
@@ -145,15 +147,15 @@ export const WorkspaceAndBarsTab: React.FC<WorkspaceAndBarsTabProps> = React.mem
           const res = await saveWorkspaceBundleFile(fileName, json);
           if (res.canceled) return;
           if (res.saved) {
-            onNotify(`Exported ${res.fileName}`);
+            onNotify(t('Exported {fileName}', { fileName: res.fileName }));
           } else {
-            onNotify('Unable to export .inkworkspace file');
+            onNotify(t('Unable to export .inkworkspace file'));
           }
         } catch {
-          onNotify('Unable to export .inkworkspace file');
+          onNotify(t('Unable to export .inkworkspace file'));
         }
       },
-      [activePreset, activeSavedWorkspaceId, bundleAppearance, onNotify, savedWorkspaces, userName]
+      [activePreset, activeSavedWorkspaceId, bundleAppearance, onNotify, savedWorkspaces, t, userName]
     );
 
     const handleImportBundleFile = useCallback(
@@ -168,16 +170,19 @@ export const WorkspaceAndBarsTab: React.FC<WorkspaceAndBarsTabProps> = React.mem
             applyAppearance: true,
           });
           if (!result.ok) {
-            onNotify(`Import failed: ${result.error}`);
+            onNotify(t('Import failed: {error}', { error: result.error }));
             return;
           }
-          const appNote = result.profile.appearance ? ' (+ Appearance)' : '';
-          onNotify(`Imported workspace "${result.profile.name}"${appNote}`);
+          onNotify(
+            result.profile.appearance
+              ? t('Imported workspace "{name}" (+ Appearance)', { name: result.profile.name })
+              : t('Imported workspace "{name}"', { name: result.profile.name })
+          );
         } catch {
-          onNotify('Failed to read .inkworkspace file');
+          onNotify(t('Failed to read .inkworkspace file'));
         }
       },
-      [onNotify]
+      [onNotify, t]
     );
 
     return (
@@ -195,20 +200,20 @@ export const WorkspaceAndBarsTab: React.FC<WorkspaceAndBarsTabProps> = React.mem
         <div className="space-y-1.5">
           <div className="flex items-center justify-between">
             <span className="text-[10.5px] font-medium text-ui-secondary">
-              Workspace Archetypes
+              {t('Workspace Archetypes')}
             </span>
             <button
               type="button"
               data-testid="workspace-tab-reset-btn"
               onClick={() => {
                 workspaceStoreActions.resetWorkspace();
-                onNotify('Workspace reset to preset defaults');
+                onNotify(t('Workspace reset to preset defaults'));
               }}
               className="text-[9.5px] text-ui-muted hover:text-ui-primary flex items-center gap-0.5 cursor-pointer"
-              title="Reset current workspace to factory preset defaults"
+              title={t('Reset current workspace to factory preset defaults')}
             >
               <RotateCcw className="w-2.5 h-2.5" />
-              <span>Reset</span>
+              <span>{t('Reset')}</span>
             </button>
           </div>
 
@@ -221,10 +226,12 @@ export const WorkspaceAndBarsTab: React.FC<WorkspaceAndBarsTabProps> = React.mem
                   type="button"
                   data-testid={`workspace-tab-preset-${presetId}`}
                   aria-pressed={isSelected}
-                  title={WORKSPACE_PRESET_DESCRIPTIONS[presetId]}
+                  title={td(WORKSPACE_PRESET_DESCRIPTIONS[presetId])}
                   onClick={() => {
                     workspaceStoreActions.applyPreset(presetId);
-                    onNotify(`Workspace: ${WORKSPACE_PRESET_LABELS[presetId]}`);
+                    onNotify(
+                      t('Workspace: {name}', { name: td(WORKSPACE_PRESET_LABELS[presetId]) })
+                    );
                   }}
                   className={`px-2 py-1.5 rounded-ui-sm border text-left transition-colors cursor-pointer flex items-center justify-between gap-1 ${
                     isSelected
@@ -232,7 +239,9 @@ export const WorkspaceAndBarsTab: React.FC<WorkspaceAndBarsTabProps> = React.mem
                       : 'bg-ui-input border-ui-subtle text-ui-secondary hover:text-ui-primary hover:border-ui-default hover:bg-ui-control-hover'
                   }`}
                 >
-                  <span className="text-[10.5px] truncate">{ARCHETYPE_SHORT_LABELS[presetId]}</span>
+                  <span className="text-[10.5px] truncate">
+                    {td(ARCHETYPE_SHORT_LABELS[presetId])}
+                  </span>
                   {isSelected && <Check className="w-3 h-3 text-ui-accent shrink-0" />}
                 </button>
               );
@@ -247,15 +256,15 @@ export const WorkspaceAndBarsTab: React.FC<WorkspaceAndBarsTabProps> = React.mem
             <ToggleSwitch
               data-testid="workspace-tab-left-handed-toggle"
               size="xs"
-              label="Left-Handed Mirror"
-              description="Swaps left & right docks + floating brush HUD edge"
+              label={t('Left-Handed Mirror')}
+              description={t('Swaps left & right docks + floating brush HUD edge')}
               checked={leftHandedMode}
               onChange={(checked) => {
                 workspaceStoreActions.setLeftHandedMode(checked);
                 onNotify(
                   checked
-                    ? 'Left-Handed Workspace Mirror: ON'
-                    : 'Left-Handed Workspace Mirror: OFF'
+                    ? t('Left-Handed Workspace Mirror: ON')
+                    : t('Left-Handed Workspace Mirror: OFF')
                 );
               }}
             />
@@ -265,7 +274,9 @@ export const WorkspaceAndBarsTab: React.FC<WorkspaceAndBarsTabProps> = React.mem
         {/* 2b. Granular Palette Locks */}
         <div data-testid="workspace-tab-locks-section" className="space-y-1.5">
           <div className="flex items-center justify-between gap-1">
-            <span className="text-[10.5px] font-medium text-ui-secondary">Palette Locks</span>
+            <span className="text-[10.5px] font-medium text-ui-secondary">
+              {t('Palette Locks')}
+            </span>
             <button
               type="button"
               data-testid="workspace-tab-lock-all-btn"
@@ -274,7 +285,9 @@ export const WorkspaceAndBarsTab: React.FC<WorkspaceAndBarsTabProps> = React.mem
               }
               onClick={() => {
                 const locked = workspaceStoreActions.toggleLockAllWorkspace();
-                onNotify(locked ? 'All palette locks enabled' : 'All palette locks disabled');
+                onNotify(
+                  locked ? t('All palette locks enabled') : t('All palette locks disabled')
+                );
               }}
               className={`h-5 px-1.5 rounded-ui-xs border text-[9.5px] font-medium flex items-center gap-1 transition-colors cursor-pointer ${
                 workspaceLocks.lockWidth && workspaceLocks.lockHeight && workspaceLocks.lockMove
@@ -285,12 +298,12 @@ export const WorkspaceAndBarsTab: React.FC<WorkspaceAndBarsTabProps> = React.mem
               {workspaceLocks.lockWidth && workspaceLocks.lockHeight && workspaceLocks.lockMove ? (
                 <>
                   <Lock className="w-2.5 h-2.5" />
-                  <span>Unlock All</span>
+                  <span>{t('Unlock All')}</span>
                 </>
               ) : (
                 <>
                   <Unlock className="w-2.5 h-2.5" />
-                  <span>Lock All</span>
+                  <span>{t('Lock All')}</span>
                 </>
               )}
             </button>
@@ -299,24 +312,24 @@ export const WorkspaceAndBarsTab: React.FC<WorkspaceAndBarsTabProps> = React.mem
             <ToggleSwitch
               data-testid="workspace-tab-lock-width"
               size="xs"
-              label="Lock Width"
-              description="Freeze dock column & side-by-side split widths"
+              label={t('Lock Width')}
+              description={t('Freeze dock column & side-by-side split widths')}
               checked={workspaceLocks.lockWidth}
               onChange={(v) => workspaceStoreActions.setWorkspaceLock('lockWidth', v)}
             />
             <ToggleSwitch
               data-testid="workspace-tab-lock-height"
               size="xs"
-              label="Lock Height"
-              description="Freeze stacked row & bottom dock heights"
+              label={t('Lock Height')}
+              description={t('Freeze stacked row & bottom dock heights')}
               checked={workspaceLocks.lockHeight}
               onChange={(v) => workspaceStoreActions.setWorkspaceLock('lockHeight', v)}
             />
             <ToggleSwitch
               data-testid="workspace-tab-lock-move"
               size="xs"
-              label="Lock Position / Move"
-              description="Prevent accidental tab dragging or panel undocking"
+              label={t('Lock Position / Move')}
+              description={t('Prevent accidental tab dragging or panel undocking')}
               checked={workspaceLocks.lockMove}
               onChange={(v) => workspaceStoreActions.setWorkspaceLock('lockMove', v)}
             />
@@ -327,10 +340,10 @@ export const WorkspaceAndBarsTab: React.FC<WorkspaceAndBarsTabProps> = React.mem
         <div className="space-y-1.5">
           <div className="flex items-center justify-between">
             <span className="text-[10.5px] font-medium text-ui-secondary">
-              Saved Workspaces
+              {t('Saved Workspaces')}
             </span>
             <span className="text-[9.5px] font-ui-mono tabular-nums text-ui-muted">
-              {savedWorkspaces.length} saved
+              {t('{count} saved', { count: savedWorkspaces.length })}
             </span>
           </div>
 
@@ -340,12 +353,13 @@ export const WorkspaceAndBarsTab: React.FC<WorkspaceAndBarsTabProps> = React.mem
               <input
                 type="text"
                 data-testid="workspace-tab-save-name-input"
-                aria-label="New Workspace Name"
-                placeholder="e.g. Lineart, Coloring, 3D..."
+                aria-label={t('New Workspace Name')}
+                placeholder={t('e.g. Lineart, Coloring, 3D...')}
                 maxLength={48}
                 value={newNameDraft}
                 onChange={(e) => setNewNameDraft(e.target.value)}
                 onKeyDown={(e) => {
+                  if (isImeComposing(e)) return;
                   if (e.key === 'Enter') {
                     e.preventDefault();
                     handleSaveNewProfile();
@@ -361,13 +375,13 @@ export const WorkspaceAndBarsTab: React.FC<WorkspaceAndBarsTabProps> = React.mem
                 className="h-6 px-2 rounded-ui-xs bg-ui-control-active hover:bg-ui-control-hover border border-ui-accent-border text-[10px] font-medium text-ui-primary disabled:opacity-40 flex items-center gap-1 cursor-pointer shrink-0"
               >
                 <BookmarkPlus className="w-3 h-3 text-ui-accent" />
-                <span>Save</span>
+                <span>{t('Save')}</span>
               </button>
             </div>
             <ToggleSwitch
               data-testid="workspace-tab-include-appearance"
               size="xs"
-              label="Include active Appearance preset"
+              label={t('Include active Appearance preset')}
               checked={bundleAppearance}
               onChange={setBundleAppearance}
             />
@@ -400,6 +414,7 @@ export const WorkspaceAndBarsTab: React.FC<WorkspaceAndBarsTabProps> = React.mem
                         onChange={(e) => setRenameDraft(e.target.value)}
                         onBlur={() => handleCommitRename(ws.id)}
                         onKeyDown={(e) => {
+                          if (isImeComposing(e)) return;
                           if (e.key === 'Enter') {
                             e.preventDefault();
                             handleCommitRename(ws.id);
@@ -416,7 +431,7 @@ export const WorkspaceAndBarsTab: React.FC<WorkspaceAndBarsTabProps> = React.mem
                         data-testid={`workspace-load-btn-${ws.id}`}
                         onClick={() => {
                           workspaceStoreActions.loadCustomWorkspace(ws.id);
-                          onNotify(`Loaded workspace "${ws.name}"`);
+                          onNotify(t('Loaded workspace "{name}"', { name: ws.name }));
                         }}
                         className="flex-1 min-w-0 flex items-center gap-1.5 text-left cursor-pointer"
                       >
@@ -425,7 +440,7 @@ export const WorkspaceAndBarsTab: React.FC<WorkspaceAndBarsTabProps> = React.mem
                         </span>
                         {ws.appearance && (
                           <span
-                            title="Includes bundled Appearance theme"
+                            title={t('Includes bundled Appearance theme')}
                             className="text-ui-muted flex items-center shrink-0"
                           >
                             <Palette className="w-2.5 h-2.5" />
@@ -433,7 +448,7 @@ export const WorkspaceAndBarsTab: React.FC<WorkspaceAndBarsTabProps> = React.mem
                         )}
                         {ws.leftHandedMode && (
                           <span className="text-[9px] font-ui-mono text-ui-accent shrink-0">
-                            LH
+                            {t('LH')}
                           </span>
                         )}
                         {isActive && <Check className="w-3 h-3 text-ui-accent shrink-0 ml-auto" />}
@@ -445,7 +460,7 @@ export const WorkspaceAndBarsTab: React.FC<WorkspaceAndBarsTabProps> = React.mem
                         <IconButton
                           size="xs"
                           icon={<Pencil className="w-2.5 h-2.5" />}
-                          title={`Rename "${ws.name}"`}
+                          title={t('Rename "{name}"', { name: ws.name })}
                           onClick={() => {
                             setRenamingId(ws.id);
                             setRenameDraft(ws.name);
@@ -454,17 +469,17 @@ export const WorkspaceAndBarsTab: React.FC<WorkspaceAndBarsTabProps> = React.mem
                         <IconButton
                           size="xs"
                           icon={<Download className="w-2.5 h-2.5" />}
-                          title={`Export "${ws.name}" as .inkworkspace`}
+                          title={t('Export "{name}" as .inkworkspace', { name: ws.name })}
                           onClick={() => handleExportCurrentBundle(ws.id, ws.name)}
                         />
                         <IconButton
                           size="xs"
                           data-testid={`workspace-delete-btn-${ws.id}`}
                           icon={<Trash2 className="w-2.5 h-2.5 text-ui-danger" />}
-                          title={`Delete "${ws.name}"`}
+                          title={t('Delete "{name}"', { name: ws.name })}
                           onClick={() => {
                             workspaceStoreActions.deleteCustomWorkspace(ws.id);
-                            onNotify(`Deleted workspace "${ws.name}"`);
+                            onNotify(t('Deleted workspace "{name}"', { name: ws.name }));
                           }}
                         />
                       </div>
@@ -482,7 +497,7 @@ export const WorkspaceAndBarsTab: React.FC<WorkspaceAndBarsTabProps> = React.mem
               size="xs"
               variant="subtle"
               icon={<Download className="w-3 h-3" />}
-              label="Export .inkworkspace"
+              label={t('Export .inkworkspace')}
               onClick={() => handleExportCurrentBundle()}
               className="w-full"
             />
@@ -491,7 +506,7 @@ export const WorkspaceAndBarsTab: React.FC<WorkspaceAndBarsTabProps> = React.mem
               size="xs"
               variant="subtle"
               icon={<Upload className="w-3 h-3" />}
-              label="Import .inkworkspace"
+              label={t('Import .inkworkspace')}
               onClick={() => importInputRef.current?.click()}
               className="w-full"
             />
@@ -502,10 +517,10 @@ export const WorkspaceAndBarsTab: React.FC<WorkspaceAndBarsTabProps> = React.mem
         <div data-testid="focus-mode-builder-section" className="space-y-1.5">
           <div className="flex items-center justify-between gap-1">
             <span className="text-[10.5px] font-medium text-ui-secondary flex items-center gap-1.5">
-              <span>Focus Mode (Tab)</span>
+              <span>{t('Focus Mode (Tab)')}</span>
               {focusHud.preset === 'custom' && (
                 <span className="px-1 py-[0.5px] rounded-ui-xs bg-ui-input border border-ui-subtle text-[9px] font-ui-mono text-ui-muted">
-                  Custom
+                  {t('Custom')}
                 </span>
               )}
             </span>
@@ -516,24 +531,28 @@ export const WorkspaceAndBarsTab: React.FC<WorkspaceAndBarsTabProps> = React.mem
               aria-pressed={palettesHidden}
               onClick={() => {
                 const next = workspaceStoreActions.togglePalettesHidden();
-                onNotify(next ? 'Focus Mode Preview: ON (Tab to exit)' : 'Focus Mode Preview: OFF');
+                onNotify(
+                  next
+                    ? t('Focus Mode Preview: ON (Tab to exit)')
+                    : t('Focus Mode Preview: OFF')
+                );
               }}
               className={`h-5 px-1.5 rounded-ui-xs border text-[9.5px] font-medium flex items-center gap-1 transition-colors cursor-pointer ${
                 palettesHidden
                   ? 'bg-ui-control-active border-ui-accent-border text-ui-accent'
                   : 'bg-ui-input border-ui-subtle text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover'
               }`}
-              title="Toggle live Focus Mode preview"
+              title={t('Toggle live Focus Mode preview')}
             >
               {palettesHidden ? (
                 <>
                   <Eye className="w-2.5 h-2.5" />
-                  <span>Exit Focus</span>
+                  <span>{t('Exit Focus')}</span>
                 </>
               ) : (
                 <>
                   <EyeOff className="w-2.5 h-2.5" />
-                  <span>Preview Focus</span>
+                  <span>{t('Preview Focus')}</span>
                 </>
               )}
             </button>
@@ -547,7 +566,7 @@ export const WorkspaceAndBarsTab: React.FC<WorkspaceAndBarsTabProps> = React.mem
               aria-pressed={focusHud.preset === 'atelier-hud'}
               onClick={() => {
                 workspaceStoreActions.applyFocusHudPreset('atelier-hud');
-                onNotify('Focus Mode Preset: Atelier HUD');
+                onNotify(t('Focus Mode Preset: Atelier HUD'));
               }}
               className={`px-2 py-1 rounded-ui-sm border text-left transition-colors cursor-pointer flex items-center justify-between gap-1 ${
                 focusHud.preset === 'atelier-hud'
@@ -555,7 +574,7 @@ export const WorkspaceAndBarsTab: React.FC<WorkspaceAndBarsTabProps> = React.mem
                   : 'bg-ui-input border-ui-subtle text-ui-secondary hover:text-ui-primary hover:border-ui-default hover:bg-ui-control-hover'
               }`}
             >
-              <span className="text-[10.5px] truncate">Atelier HUD</span>
+              <span className="text-[10.5px] truncate">{t('Atelier HUD')}</span>
               {focusHud.preset === 'atelier-hud' && (
                 <Check className="w-3 h-3 text-ui-accent shrink-0" />
               )}
@@ -566,7 +585,7 @@ export const WorkspaceAndBarsTab: React.FC<WorkspaceAndBarsTabProps> = React.mem
               aria-pressed={focusHud.preset === 'pure-canvas'}
               onClick={() => {
                 workspaceStoreActions.applyFocusHudPreset('pure-canvas');
-                onNotify('Focus Mode Preset: Pure Canvas');
+                onNotify(t('Focus Mode Preset: Pure Canvas'));
               }}
               className={`px-2 py-1 rounded-ui-sm border text-left transition-colors cursor-pointer flex items-center justify-between gap-1 ${
                 focusHud.preset === 'pure-canvas'
@@ -574,7 +593,7 @@ export const WorkspaceAndBarsTab: React.FC<WorkspaceAndBarsTabProps> = React.mem
                   : 'bg-ui-input border-ui-subtle text-ui-secondary hover:text-ui-primary hover:border-ui-default hover:bg-ui-control-hover'
               }`}
             >
-              <span className="text-[10.5px] truncate">Pure Canvas</span>
+              <span className="text-[10.5px] truncate">{t('Pure Canvas')}</span>
               {focusHud.preset === 'pure-canvas' && (
                 <Check className="w-3 h-3 text-ui-accent shrink-0" />
               )}
@@ -586,35 +605,35 @@ export const WorkspaceAndBarsTab: React.FC<WorkspaceAndBarsTabProps> = React.mem
             <ToggleSwitch
               data-testid="focus-builder-toggle-tool-rail"
               size="xs"
-              label="Floating Tool Rail"
+              label={t('Floating Tool Rail')}
               checked={focusHud.showToolRail}
               onChange={(v) => workspaceStoreActions.updateFocusHud({ showToolRail: v })}
             />
             <ToggleSwitch
               data-testid="focus-builder-toggle-brush-sliders"
               size="xs"
-              label="Brush Sliders HUD"
+              label={t('Brush Sliders HUD')}
               checked={focusHud.showBrushSlidersHud}
               onChange={(v) => workspaceStoreActions.updateFocusHud({ showBrushSlidersHud: v })}
             />
             <ToggleSwitch
               data-testid="focus-builder-toggle-quick-dock"
               size="xs"
-              label="Quick Action Dock"
+              label={t('Quick Action Dock')}
               checked={focusHud.showQuickActionDock}
               onChange={(v) => workspaceStoreActions.updateFocusHud({ showQuickActionDock: v })}
             />
             <ToggleSwitch
               data-testid="focus-builder-toggle-color-wheel"
               size="xs"
-              label="Floating Color Wheel"
+              label={t('Floating Color Wheel')}
               checked={focusHud.showFloatingColorWheel}
               onChange={(v) => workspaceStoreActions.updateFocusHud({ showFloatingColorWheel: v })}
             />
             <ToggleSwitch
               data-testid="focus-builder-toggle-quick-brushes"
               size="xs"
-              label="Keep Quick Brush Panel"
+              label={t('Keep Quick Brush Panel')}
               checked={focusHud.keepQuickBrushPanel}
               onChange={(v) => workspaceStoreActions.updateFocusHud({ keepQuickBrushPanel: v })}
             />
@@ -622,15 +641,15 @@ export const WorkspaceAndBarsTab: React.FC<WorkspaceAndBarsTabProps> = React.mem
             <ToggleSwitch
               data-testid="focus-builder-toggle-hide-header"
               size="xs"
-              label="Hide Top Header Bar"
+              label={t('Hide Top Header Bar')}
               checked={focusHud.hideHeaderInFocus}
               onChange={(v) => workspaceStoreActions.updateFocusHud({ hideHeaderInFocus: v })}
             />
             <ToggleSwitch
               data-testid="focus-builder-toggle-auto-fade"
               size="xs"
-              label="Auto-Fade While Drawing"
-              description="Dims floating HUDs during active strokes"
+              label={t('Auto-Fade While Drawing')}
+              description={t('Dims floating HUDs during active strokes')}
               checked={focusHud.autoFadeWhileDrawing}
               onChange={(v) => workspaceStoreActions.updateFocusHud({ autoFadeWhileDrawing: v })}
             />
@@ -640,12 +659,12 @@ export const WorkspaceAndBarsTab: React.FC<WorkspaceAndBarsTabProps> = React.mem
                 data-testid="focus-builder-reset-positions-btn"
                 onClick={() => {
                   workspaceStoreActions.resetFocusHudPositions();
-                  onNotify('Focus HUD positions reset');
+                  onNotify(t('Focus HUD positions reset'));
                 }}
                 className="w-full h-6 px-2 rounded-ui-xs bg-ui-input hover:bg-ui-control-hover border border-ui-subtle text-[10px] text-ui-secondary hover:text-ui-primary flex items-center justify-center gap-1 transition-colors cursor-pointer"
               >
                 <RotateCcw className="w-2.5 h-2.5" />
-                <span>Reset HUD Positions</span>
+                <span>{t('Reset HUD Positions')}</span>
               </button>
             </div>
           </div>
@@ -654,41 +673,41 @@ export const WorkspaceAndBarsTab: React.FC<WorkspaceAndBarsTabProps> = React.mem
         {/* 5. Workspace Bars Visibility */}
         <div className="space-y-1">
           <span className="text-[10.5px] font-medium text-ui-secondary block">
-            Bars & Chrome
+            {t('Bars & Chrome')}
           </span>
           <div className="p-2 rounded-ui-sm bg-ui-header border border-ui-subtle space-y-1">
             <ToggleSwitch
               data-testid="workspace-bar-tool-options"
               size="xs"
-              label="Contextual Tool Options Bar"
+              label={t('Contextual Tool Options Bar')}
               checked={showToolOptionsBar}
               onChange={(v) => workspaceStoreActions.setShowToolOptionsBar(v)}
             />
             <ToggleSwitch
               data-testid="workspace-bar-command"
               size="xs"
-              label="Command Bar"
+              label={t('Command Bar')}
               checked={showCommandBar}
               onChange={(v) => workspaceStoreActions.setShowCommandBar(v)}
             />
             <ToggleSwitch
               data-testid="workspace-bar-doc-tabs"
               size="xs"
-              label="Document Tab Bar"
+              label={t('Document Tab Bar')}
               checked={showDocumentTabs}
               onChange={(v) => workspaceStoreActions.setShowDocumentTabs(v)}
             />
             <ToggleSwitch
               data-testid="workspace-bar-status"
               size="xs"
-              label="Status Bar"
+              label={t('Status Bar')}
               checked={showStatusBar}
               onChange={(v) => workspaceStoreActions.setShowStatusBar(v)}
             />
             <ToggleSwitch
               data-testid="workspace-bar-quick-brushes"
               size="xs"
-              label="Quick-Access Brush Panel"
+              label={t('Quick-Access Brush Panel')}
               checked={quickBrushVisible}
               onChange={(v) => workspaceStoreActions.setQuickBrushPanelVisible(v)}
             />
@@ -699,7 +718,7 @@ export const WorkspaceAndBarsTab: React.FC<WorkspaceAndBarsTabProps> = React.mem
         <div className="space-y-1">
           <div className="flex items-center justify-between">
             <span className="text-[10.5px] font-medium text-ui-secondary">
-              Status Bar Modules
+              {t('Status Bar Modules')}
             </span>
             <button
               type="button"
@@ -707,7 +726,7 @@ export const WorkspaceAndBarsTab: React.FC<WorkspaceAndBarsTabProps> = React.mem
               onClick={() => workspaceStoreActions.resetStatusBarModules()}
               className="text-[9.5px] text-ui-muted hover:text-ui-primary cursor-pointer"
             >
-              Show all
+              {t('Show all')}
             </button>
           </div>
           <div
@@ -720,7 +739,7 @@ export const WorkspaceAndBarsTab: React.FC<WorkspaceAndBarsTabProps> = React.mem
                 key={item.id}
                 data-testid={`statusbar-mod-${item.id}`}
                 size="xs"
-                label={item.label}
+                label={t(item.label)}
                 disabled={!showStatusBar}
                 checked={statusBarModules[item.id]}
                 onChange={(checked) => workspaceStoreActions.setStatusBarModule(item.id, checked)}

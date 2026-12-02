@@ -2294,3 +2294,69 @@ export function clearOutsideSelectionInTileGrid(params: {
 
   return { dirtyRect, tileDeltas };
 }
+
+/**
+ * Deep-clones a CanvasSelection for lossless Undo/Redo storage (omitting ephemeral floating pixels).
+ */
+export function cloneSelectionForHistory(
+  selection: CanvasSelection | null | undefined
+): CanvasSelection | null {
+  if (!selection) return null;
+  return {
+    type: selection.type,
+    bounds: {
+      x: selection.bounds.x,
+      y: selection.bounds.y,
+      width: selection.bounds.width,
+      height: selection.bounds.height,
+    },
+    ...(selection.polygon
+      ? { polygon: selection.polygon.map((pt) => ({ x: pt.x, y: pt.y })) }
+      : {}),
+    ...(selection.mask ? { mask: new Uint8Array(selection.mask) } : {}),
+    ...(selection.maskWidth !== undefined ? { maskWidth: selection.maskWidth } : {}),
+    ...(selection.maskHeight !== undefined ? { maskHeight: selection.maskHeight } : {}),
+    ...(selection.svgPath !== undefined ? { svgPath: selection.svgPath } : {}),
+    floating: null,
+  };
+}
+
+/**
+ * Checks whether two CanvasSelection states represent the same selection geometry/mask.
+ */
+export function areSelectionsEqualForHistory(
+  a: CanvasSelection | null | undefined,
+  b: CanvasSelection | null | undefined
+): boolean {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  if (
+    a.type !== b.type ||
+    a.bounds.x !== b.bounds.x ||
+    a.bounds.y !== b.bounds.y ||
+    a.bounds.width !== b.bounds.width ||
+    a.bounds.height !== b.bounds.height ||
+    a.maskWidth !== b.maskWidth ||
+    a.maskHeight !== b.maskHeight ||
+    a.svgPath !== b.svgPath
+  ) {
+    return false;
+  }
+  if (Boolean(a.polygon) !== Boolean(b.polygon)) return false;
+  if (a.polygon && b.polygon) {
+    if (a.polygon.length !== b.polygon.length) return false;
+    for (let i = 0; i < a.polygon.length; i++) {
+      if (a.polygon[i].x !== b.polygon[i].x || a.polygon[i].y !== b.polygon[i].y) {
+        return false;
+      }
+    }
+  }
+  if (Boolean(a.mask) !== Boolean(b.mask)) return false;
+  if (a.mask && b.mask) {
+    if (a.mask.length !== b.mask.length) return false;
+    for (let i = 0; i < a.mask.length; i++) {
+      if (a.mask[i] !== b.mask[i]) return false;
+    }
+  }
+  return true;
+}

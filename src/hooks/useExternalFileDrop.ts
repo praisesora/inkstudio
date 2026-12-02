@@ -19,6 +19,28 @@ import {
   resolveDropZoneAtPoint,
   resolveDropZoneFromElement,
 } from '../utils/fileDropImport';
+import { t } from '../i18n';
+
+function formatDroppedImportSummary(
+  importedCount: number,
+  skippedTotal: number,
+  truncatedCount: number
+): string {
+  const notes: string[] = [];
+  if (skippedTotal > 0) notes.push(t('{count} skipped', { count: skippedTotal }));
+  if (truncatedCount > 0) {
+    notes.push(t('max {max} per drop', { max: MAX_DROPPED_IMAGE_FILES }));
+  }
+  if (notes.length > 0) {
+    const noteText = notes.join(t(', '));
+    return importedCount === 1
+      ? t('Imported {count} image as layer ({notes})', { count: importedCount, notes: noteText })
+      : t('Imported {count} images as layers ({notes})', { count: importedCount, notes: noteText });
+  }
+  return importedCount === 1
+    ? t('Imported {count} image as layer', { count: importedCount })
+    : t('Imported {count} images as layers', { count: importedCount });
+}
 
 interface TauriWindow extends Window {
   __TAURI_INTERNALS__?: unknown;
@@ -100,19 +122,19 @@ export function useExternalFileDrop({
             return 1;
           } catch (err) {
             console.warn('Dropped 3D model import failed:', err);
-            showToast('Failed to import dropped 3D model.');
+            showToast(t('Failed to import dropped 3D model.'));
             return 0;
           }
         }
         if (model3D.oversizedCount > 0) {
-          showToast('3D model exceeds 250 MB limit.');
+          showToast(t('3D model exceeds 250 MB limit.'));
           return 0;
         }
       }
 
       if (dropZone === '3d-stage') {
         if (fileList.length > 0) {
-          showToast('Unsupported file type. Drop a .glb, .gltf, or .obj 3D model.');
+          showToast(t('Unsupported file type. Drop a .glb, .gltf, or .obj 3D model.'));
         }
         return 0;
       }
@@ -122,12 +144,14 @@ export function useExternalFileDrop({
 
       if (accepted.length === 0) {
         if (oversizedCount > 0) {
-          showToast('Image exceeds 100 MB limit.');
+          showToast(t('Image exceeds 100 MB limit.'));
         } else if (rejectedCount > 0) {
           showToast(
             is3DModeActiveRef.current
-              ? 'Unsupported file type. Drop .glb, .gltf, .obj 3D models or PNG, JPG, WebP, GIF, BMP, SVG images.'
-              : 'Unsupported file type. Drop PNG, JPG, WebP, GIF, BMP, or SVG images.'
+              ? t(
+                  'Unsupported file type. Drop .glb, .gltf, .obj 3D models or PNG, JPG, WebP, GIF, BMP, SVG images.'
+                )
+              : t('Unsupported file type. Drop PNG, JPG, WebP, GIF, BMP, or SVG images.')
           );
         }
         return 0;
@@ -156,19 +180,11 @@ export function useExternalFileDrop({
 
       const skippedTotal = rejectedCount + oversizedCount + failedCount;
       if (importedNames.length === 1 && skippedTotal === 0 && truncatedCount === 0) {
-        showToast(`Imported "${importedNames[0]}" as layer`);
+        showToast(t('Imported "{name}" as layer', { name: importedNames[0] }));
       } else if (importedNames.length > 0) {
-        const notes: string[] = [];
-        if (skippedTotal > 0) notes.push(`${skippedTotal} skipped`);
-        if (truncatedCount > 0) notes.push(`max ${MAX_DROPPED_IMAGE_FILES} per drop`);
-        const suffix = notes.length > 0 ? ` (${notes.join(', ')})` : '';
-        showToast(
-          `Imported ${importedNames.length} image${importedNames.length === 1 ? '' : 's'} as layer${
-            importedNames.length === 1 ? '' : 's'
-          }${suffix}`
-        );
+        showToast(formatDroppedImportSummary(importedNames.length, skippedTotal, truncatedCount));
       } else {
-        showToast('Failed to import dropped image.');
+        showToast(t('Failed to import dropped image.'));
       }
 
       return importedNames.length;
@@ -191,7 +207,7 @@ export function useExternalFileDrop({
             return 1;
           } catch (err) {
             console.warn('Failed to read or load dropped 3D model file:', err);
-            showToast('Failed to read dropped 3D model file.');
+            showToast(t('Failed to read dropped 3D model file.'));
             return 0;
           }
         }
@@ -199,7 +215,7 @@ export function useExternalFileDrop({
 
       if (dropZone === '3d-stage') {
         if (paths.length > 0) {
-          showToast('Unsupported file type. Drop a .glb, .gltf, or .obj 3D model.');
+          showToast(t('Unsupported file type. Drop a .glb, .gltf, or .obj 3D model.'));
         }
         return 0;
       }
@@ -209,8 +225,10 @@ export function useExternalFileDrop({
         if (rejectedCount > 0) {
           showToast(
             is3DModeActiveRef.current
-              ? 'Unsupported file type. Drop .glb, .gltf, .obj 3D models or PNG, JPG, WebP, GIF, BMP, SVG images.'
-              : 'Unsupported file type. Drop PNG, JPG, WebP, GIF, BMP, or SVG images.'
+              ? t(
+                  'Unsupported file type. Drop .glb, .gltf, .obj 3D models or PNG, JPG, WebP, GIF, BMP, SVG images.'
+                )
+              : t('Unsupported file type. Drop PNG, JPG, WebP, GIF, BMP, or SVG images.')
           );
         }
         return 0;
@@ -232,7 +250,7 @@ export function useExternalFileDrop({
       }
 
       if (files.length === 0) {
-        showToast('Failed to read dropped image file.');
+        showToast(t('Failed to read dropped image file.'));
         return 0;
       }
 
@@ -256,19 +274,11 @@ export function useExternalFileDrop({
 
       const skippedTotal = rejectedCount + readFailedCount + decodeFailedCount;
       if (importedNames.length === 1 && skippedTotal === 0 && truncatedCount === 0) {
-        showToast(`Imported "${importedNames[0]}" as layer`);
+        showToast(t('Imported "{name}" as layer', { name: importedNames[0] }));
       } else if (importedNames.length > 0) {
-        const notes: string[] = [];
-        if (skippedTotal > 0) notes.push(`${skippedTotal} skipped`);
-        if (truncatedCount > 0) notes.push(`max ${MAX_DROPPED_IMAGE_FILES} per drop`);
-        const suffix = notes.length > 0 ? ` (${notes.join(', ')})` : '';
-        showToast(
-          `Imported ${importedNames.length} image${importedNames.length === 1 ? '' : 's'} as layer${
-            importedNames.length === 1 ? '' : 's'
-          }${suffix}`
-        );
+        showToast(formatDroppedImportSummary(importedNames.length, skippedTotal, truncatedCount));
       } else {
-        showToast('Failed to import dropped image.');
+        showToast(t('Failed to import dropped image.'));
       }
 
       return importedNames.length;

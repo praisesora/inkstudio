@@ -8,6 +8,23 @@ import {
   findNextPendingDirtyIndex,
   formatCanvasDisplayName,
 } from '../utils/appCloseFlow';
+import { isImeComposing, useI18n } from '../i18n';
+
+function renderHighlightedTemplate(
+  template: string,
+  token: string,
+  highlight: React.ReactNode
+): React.ReactNode {
+  const idx = template.indexOf(token);
+  if (idx === -1) return template;
+  return (
+    <>
+      {template.slice(0, idx)}
+      {highlight}
+      {template.slice(idx + token.length)}
+    </>
+  );
+}
 
 export interface CloseConfirmModalProps {
   onSaveDocumentById: (docId: string) => Promise<SaveDocumentResult>;
@@ -16,6 +33,7 @@ export interface CloseConfirmModalProps {
 
 export const CloseConfirmModal: React.FC<CloseConfirmModalProps> = React.memo(
   ({ onSaveDocumentById, onFinalizeClose }) => {
+    const { t } = useI18n();
     const prompt = useUiStore((s) => s.appClosePrompt);
     const documents = useDocumentStore((s) => s.documents);
 
@@ -34,6 +52,7 @@ export const CloseConfirmModal: React.FC<CloseConfirmModalProps> = React.memo(
     useEffect(() => {
       if (!prompt.isOpen) return;
       const handleKeyDown = (e: KeyboardEvent) => {
+        if (isImeComposing(e)) return;
         if (e.key === 'Escape' && !useUiStore.getState().appClosePrompt.isBusy) {
           e.preventDefault();
           e.stopPropagation();
@@ -151,8 +170,8 @@ export const CloseConfirmModal: React.FC<CloseConfirmModalProps> = React.memo(
               <button
                 type="button"
                 onClick={handleCancel}
-                aria-label="Cancel close"
-                title="Cancel (Esc)"
+                aria-label={t('Cancel close')}
+                title={t('Cancel (Esc)')}
                 className="w-6 h-6 rounded-ui-sm flex items-center justify-center text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover transition-colors cursor-pointer"
               >
                 <X className="w-3.5 h-3.5" />
@@ -168,25 +187,33 @@ export const CloseConfirmModal: React.FC<CloseConfirmModalProps> = React.memo(
 
             <div className="flex-1 min-w-0 space-y-1 text-[12.5px] leading-relaxed text-ui-primary">
               {prompt.step === 'confirm-quit' && (
-                <p>Are you sure you want to close Ink Studio?</p>
+                <p>{t('Are you sure you want to close Ink Studio?')}</p>
               )}
 
               {prompt.step === 'summary' && (
                 <>
                   <p>
-                    There are <span className="font-semibold text-ui-primary tabular-nums">{totalPending}</span>{' '}
-                    canvases with unsaved changes.
+                    {renderHighlightedTemplate(
+                      t('There are {count} canvases with unsaved changes.'),
+                      '{count}',
+                      <span className="font-semibold text-ui-primary tabular-nums">
+                        {totalPending}
+                      </span>
+                    )}
                   </p>
                   <p className="text-ui-secondary">
-                    Do you want to confirm these changes before closing?
+                    {t('Do you want to confirm these changes before closing?')}
                   </p>
                 </>
               )}
 
               {prompt.step === 'per-canvas' && (
                 <p className="break-words">
-                  <span className="font-semibold text-ui-primary">{currentDocName}</span> has been
-                  changed. Do you want to save it?
+                  {renderHighlightedTemplate(
+                    t('{name} has been changed. Do you want to save it?'),
+                    '{name}',
+                    <span className="font-semibold text-ui-primary">{currentDocName}</span>
+                  )}
                 </p>
               )}
             </div>
@@ -207,7 +234,7 @@ export const CloseConfirmModal: React.FC<CloseConfirmModalProps> = React.memo(
                   className="px-3.5 py-1.5 rounded-ui-sm bg-ui-accent text-ui-accent-contrast hover:opacity-90 disabled:opacity-50 font-medium transition-opacity cursor-pointer inline-flex items-center gap-1.5"
                 >
                   {prompt.isBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                  <span>Close</span>
+                  <span>{t('Close')}</span>
                 </button>
                 <button
                   type="button"
@@ -215,7 +242,7 @@ export const CloseConfirmModal: React.FC<CloseConfirmModalProps> = React.memo(
                   onClick={handleCancel}
                   className="px-3.5 py-1.5 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-default disabled:opacity-50 text-ui-primary transition-colors cursor-pointer"
                 >
-                  Cancel
+                  {t('Cancel')}
                 </button>
               </>
             )}
@@ -229,7 +256,7 @@ export const CloseConfirmModal: React.FC<CloseConfirmModalProps> = React.memo(
                   onClick={() => void handleConfirmChanges()}
                   className="px-3.5 py-1.5 rounded-ui-sm bg-ui-accent text-ui-accent-contrast hover:opacity-90 disabled:opacity-50 font-medium transition-opacity cursor-pointer"
                 >
-                  Confirm changes...
+                  {t('Confirm changes...')}
                 </button>
                 <button
                   type="button"
@@ -238,7 +265,7 @@ export const CloseConfirmModal: React.FC<CloseConfirmModalProps> = React.memo(
                   className="px-3.5 py-1.5 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-default disabled:opacity-50 text-ui-primary transition-colors cursor-pointer inline-flex items-center gap-1.5"
                 >
                   {prompt.isBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                  <span>Discard changes</span>
+                  <span>{t('Discard changes')}</span>
                 </button>
                 <button
                   type="button"
@@ -246,7 +273,7 @@ export const CloseConfirmModal: React.FC<CloseConfirmModalProps> = React.memo(
                   onClick={handleCancel}
                   className="px-3.5 py-1.5 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-default disabled:opacity-50 text-ui-primary transition-colors cursor-pointer"
                 >
-                  Cancel
+                  {t('Cancel')}
                 </button>
               </>
             )}
@@ -261,7 +288,7 @@ export const CloseConfirmModal: React.FC<CloseConfirmModalProps> = React.memo(
                   className="px-4 py-1.5 rounded-ui-sm bg-ui-accent text-ui-accent-contrast hover:opacity-90 disabled:opacity-50 font-medium transition-opacity cursor-pointer inline-flex items-center gap-1.5"
                 >
                   {prompt.isBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                  <span>{prompt.isBusy ? 'Saving...' : 'Save'}</span>
+                  <span>{prompt.isBusy ? t('Saving...') : t('Save')}</span>
                 </button>
                 <button
                   type="button"
@@ -269,7 +296,7 @@ export const CloseConfirmModal: React.FC<CloseConfirmModalProps> = React.memo(
                   onClick={() => void handleDoNotSaveCurrent()}
                   className="px-3.5 py-1.5 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-default disabled:opacity-50 text-ui-primary transition-colors cursor-pointer"
                 >
-                  Do Not Save
+                  {t('Do Not Save')}
                 </button>
                 <button
                   type="button"
@@ -277,7 +304,7 @@ export const CloseConfirmModal: React.FC<CloseConfirmModalProps> = React.memo(
                   onClick={handleCancel}
                   className="px-3.5 py-1.5 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-default disabled:opacity-50 text-ui-primary transition-colors cursor-pointer"
                 >
-                  Cancel
+                  {t('Cancel')}
                 </button>
               </>
             )}

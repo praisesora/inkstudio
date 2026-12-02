@@ -35,6 +35,8 @@ import {
   selectionToMask,
   maskToBounds,
   maskToSvgPath,
+  cloneSelectionForHistory,
+  areSelectionsEqualForHistory,
   SelectionTileSnapshot,
 } from '../../utils/selectionUtils';
 import {
@@ -71,6 +73,7 @@ import {
 } from '../../utils/cageWarpEngine';
 import { get2DContext, getCanvasCompositeOperation } from '../../utils/canvasUtils';
 import { useToolStore, toolStoreActions } from '../../stores';
+import { t } from '../../i18n';
 import { PushHistoryStepFn } from './types';
 
 function computeTransformDestRect(
@@ -540,8 +543,9 @@ export interface UseSelectionToolsResult {
   transformSession: TransformSession | null;
   setTransformSession: React.Dispatch<React.SetStateAction<TransformSession | null>>;
   isSelectionPenDrawingRef: React.MutableRefObject<boolean>;
+  restoreSelectionFromHistory: (sel: CanvasSelection | null) => void;
   handleCommitFloatingSelection: () => void;
-  handleDeselect: () => void;
+  handleDeselect: (recordHistory?: boolean | unknown) => void;
   handleClearSelection: () => void;
   handleDeleteOutsideSelection: () => void;
   handleCopySelection: () => void;
@@ -623,6 +627,48 @@ export function useSelectionTools({
 
   const selectRectStartRef = useRef<{ x: number; y: number } | null>(null);
   const lassoPointsRef = useRef<Array<{ x: number; y: number }>>([]);
+  const selectionBeforeGestureRef = useRef<CanvasSelection | null>(null);
+
+  const recordSelectionHistory = useCallback(
+    (label: string, beforeSel: CanvasSelection | null, afterSel: CanvasSelection | null) => {
+      const clonedBefore = cloneSelectionForHistory(beforeSel);
+      const clonedAfter = cloneSelectionForHistory(afterSel);
+      if (areSelectionsEqualForHistory(clonedBefore, clonedAfter)) return;
+      pushHistoryStep(
+        'selection',
+        label,
+        null,
+        null,
+        activeLayerId || '',
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        false,
+        undefined,
+        {
+          beforeSelection: clonedBefore,
+          afterSelection: clonedAfter,
+        }
+      );
+    },
+    [activeLayerId, pushHistoryStep]
+  );
+
+  const restoreSelectionFromHistory = useCallback((sel: CanvasSelection | null) => {
+    selectRectStartRef.current = null;
+    lassoPointsRef.current = [];
+    selectionDragRef.current = null;
+    selectionPenDrawingRef.current = null;
+    isSelectionPenDrawingRef.current = false;
+    setSelection((prev) => {
+      if (prev?.floating?.canvas) {
+        releaseTemporaryCanvas(prev.floating.canvas);
+      }
+      return cloneSelectionForHistory(sel);
+    });
+  }, []);
 
   const handleCommitFloatingSelection = useCallback(() => {
     if (!selection?.floating) return;
@@ -643,7 +689,7 @@ export function useSelectionTools({
     if (tileDeltas.length > 0) {
       pushHistoryStep(
         'selection-move',
-        'Move Selection',
+        t('Move Selection'),
         null,
         null,
         targetLayerId,
@@ -664,17 +710,25 @@ export function useSelectionTools({
     updateLayerThumbnail,
   ]);
 
-  const handleDeselect = useCallback(() => {
-    if (selection?.floating) {
-      handleCommitFloatingSelection();
-    }
-    setSelection(null);
-  }, [selection, handleCommitFloatingSelection]);
+  const handleDeselect = useCallback(
+    (recordHistory?: boolean | unknown) => {
+      const shouldRecord = recordHistory !== false;
+      const beforeSel = cloneSelectionForHistory(selection);
+      if (selection?.floating) {
+        handleCommitFloatingSelection();
+      }
+      setSelection(null);
+      if (shouldRecord && beforeSel) {
+        recordSelectionHistory(t('Deselect'), beforeSel, null);
+      }
+    },
+    [selection, handleCommitFloatingSelection, recordSelectionHistory]
+  );
 
   const handleClearSelection = useCallback(() => {
     if (!selection) return;
     if (!activeLayer || activeLayer.type !== 'raster' || activeLayer.locked) {
-      showToast('Select an unlocked raster layer');
+      showToast(t('Select an unlocked raster layer'));
       return;
     }
     flushPendingHistoryTasks?.();
@@ -690,12 +744,21 @@ export function useSelectionTools({
         if (tileDeltas.length > 0) {
           pushHistoryStep(
             'clear',
-            'Delete Selection',
+            t('Delete Selection'),
             null,
             null,
             targetLayerId,
             selection.bounds,
-            tileDeltas
+            tileDeltas,
+            undefined,
+            undefined,
+            undefined,
+            false,
+            undefined,
+            {
+              beforeSelection: cloneSelectionForHistory(selection),
+              afterSelection: null,
+            }
           );
         }
       }
@@ -720,7 +783,7 @@ export function useSelectionTools({
     if (tileDeltas.length > 0) {
       pushHistoryStep(
         'clear',
-        'Delete Selection',
+        t('Delete Selection'),
         null,
         null,
         activeLayerId,
@@ -745,7 +808,7 @@ export function useSelectionTools({
   const handleDeleteOutsideSelection = useCallback(() => {
     if (!selection) return;
     if (!activeLayer || activeLayer.type !== 'raster' || activeLayer.locked) {
-      showToast('Select an unlocked raster layer');
+      showToast(t('Select an unlocked raster layer'));
       return;
     }
     flushPendingHistoryTasks?.();
@@ -771,16 +834,16 @@ export function useSelectionTools({
     if (tileDeltas.length > 0) {
       pushHistoryStep(
         'clear',
-        'Delete Outside Selection',
+        t('Delete Outside Selection'),
         null,
         null,
         targetLayerId,
         dirtyRect ?? undefined,
         tileDeltas
       );
-      showToast('Deleted outside selection');
+      showToast(t('Deleted outside selection'));
     } else {
-      showToast('Nothing outside selection to delete');
+      showToast(t('Nothing outside selection to delete'));
     }
     updateLayerThumbnail(targetLayerId, true);
   }, [
@@ -799,23 +862,23 @@ export function useSelectionTools({
   const handleCopySelection = useCallback(() => {
     if (!selection) return;
     if (!activeLayer || activeLayer.type !== 'raster') {
-      showToast('Select a raster layer to copy selection');
+      showToast(t('Select a raster layer to copy selection'));
       return;
     }
     if (!copySelectionToClipboard) return;
     const targetLayerId = selection.floating?.layerId || activeLayerId;
     const res = copySelectionToClipboard(selection, targetLayerId);
     if (res.copied) {
-      showToast(`Copied selection from "${res.layerName || activeLayer.name}"`);
+      showToast(t('Copied selection from "{name}"', { name: res.layerName || activeLayer.name }));
     } else if (res.empty) {
-      showToast('Selected area is empty');
+      showToast(t('Selected area is empty'));
     }
   }, [selection, activeLayer, activeLayerId, copySelectionToClipboard, showToast]);
 
   const handleCutSelection = useCallback(() => {
     if (!selection) return;
     if (!activeLayer || activeLayer.type !== 'raster' || activeLayer.locked) {
-      showToast('Select an unlocked raster layer to cut');
+      showToast(t('Select an unlocked raster layer to cut'));
       return;
     }
     if (!copySelectionToClipboard) return;
@@ -824,7 +887,7 @@ export function useSelectionTools({
     const targetLayerId = selection.floating?.layerId || activeLayerId;
     const copyRes = copySelectionToClipboard(selection, targetLayerId);
     if (!copyRes.copied) {
-      showToast(copyRes.empty ? 'Selected area is empty' : 'Failed to cut selection');
+      showToast(copyRes.empty ? t('Selected area is empty') : t('Failed to cut selection'));
       return;
     }
 
@@ -838,12 +901,21 @@ export function useSelectionTools({
         if (tileDeltas.length > 0) {
           pushHistoryStep(
             'clear',
-            'Cut Selection',
+            t('Cut Selection'),
             null,
             null,
             targetLayerId,
             selection.bounds,
-            tileDeltas
+            tileDeltas,
+            undefined,
+            undefined,
+            undefined,
+            false,
+            undefined,
+            {
+              beforeSelection: cloneSelectionForHistory(selection),
+              afterSelection: null,
+            }
           );
         }
       }
@@ -851,7 +923,7 @@ export function useSelectionTools({
       grid.notifyChange(true);
       updateLayerThumbnail(targetLayerId, true);
       setSelection(null);
-      showToast(`Cut selection from "${activeLayer.name}"`);
+      showToast(t('Cut selection from "{name}"', { name: activeLayer.name }));
       return;
     }
 
@@ -869,17 +941,26 @@ export function useSelectionTools({
     if (tileDeltas.length > 0) {
       pushHistoryStep(
         'clear',
-        'Cut Selection',
+        t('Cut Selection'),
         null,
         null,
         targetLayerId,
         dirtyRect ?? undefined,
-        tileDeltas
+        tileDeltas,
+        undefined,
+        undefined,
+        undefined,
+        false,
+        undefined,
+        {
+          beforeSelection: cloneSelectionForHistory(selection),
+          afterSelection: null,
+        }
       );
     }
     updateLayerThumbnail(targetLayerId, true);
     setSelection(null);
-    showToast(`Cut selection from "${activeLayer.name}"`);
+    showToast(t('Cut selection from "{name}"', { name: activeLayer.name }));
   }, [
     selection,
     activeLayer,
@@ -897,7 +978,7 @@ export function useSelectionTools({
   const handleMoveSelectionToNewLayer = useCallback(() => {
     if (!selection) return;
     if (!activeLayer || activeLayer.type !== 'raster' || activeLayer.locked) {
-      showToast('Select an unlocked raster layer');
+      showToast(t('Select an unlocked raster layer'));
       return;
     }
     if (!createLayerFromTileSnapshot) return;
@@ -915,7 +996,7 @@ export function useSelectionTools({
     });
 
     if (!snapshot || snapshot.tiles.length === 0) {
-      showToast('Selected area is empty');
+      showToast(t('Selected area is empty'));
       return;
     }
 
@@ -949,7 +1030,7 @@ export function useSelectionTools({
       : undefined;
     const created = createLayerFromTileSnapshot(
       snapshot,
-      `${activeLayer.name} (Cut)`,
+      t('{name} (Cut)', { name: activeLayer.name }),
       activeLayer.blendMode,
       activeLayer.opacity,
       overrides
@@ -959,7 +1040,7 @@ export function useSelectionTools({
     if (combinedDeltas.length > 0 || created.layerTreeDelta) {
       pushHistoryStep(
         'selection-move',
-        'Move Selection to New Layer',
+        t('Move Selection to New Layer'),
         null,
         null,
         created.id,
@@ -969,13 +1050,17 @@ export function useSelectionTools({
         undefined,
         undefined,
         false,
-        created.layerTreeDelta
+        created.layerTreeDelta,
+        {
+          beforeSelection: cloneSelectionForHistory(selection),
+          afterSelection: null,
+        }
       );
     }
 
     updateLayerThumbnail(targetLayerId, true);
     setSelection(null);
-    showToast(`Moved selection to "${created.name}"`);
+    showToast(t('Moved selection to "{name}"', { name: created.name }));
   }, [
     selection,
     activeLayer,
@@ -993,7 +1078,7 @@ export function useSelectionTools({
   const handleCopySelectionToNewLayer = useCallback(() => {
     if (!selection) return;
     if (!activeLayer || activeLayer.type !== 'raster') {
-      showToast('Select a raster layer');
+      showToast(t('Select a raster layer'));
       return;
     }
     if (!createLayerFromTileSnapshot) return;
@@ -1011,7 +1096,7 @@ export function useSelectionTools({
     });
 
     if (!snapshot || snapshot.tiles.length === 0) {
-      showToast('Selected area is empty');
+      showToast(t('Selected area is empty'));
       return;
     }
 
@@ -1020,7 +1105,7 @@ export function useSelectionTools({
       : undefined;
     const created = createLayerFromTileSnapshot(
       snapshot,
-      `${activeLayer.name} (Copy)`,
+      t('{name} (Copy)', { name: activeLayer.name }),
       activeLayer.blendMode,
       activeLayer.opacity,
       overrides
@@ -1029,7 +1114,7 @@ export function useSelectionTools({
     if (created.tileDeltas.length > 0 || created.layerTreeDelta) {
       pushHistoryStep(
         'selection-move',
-        'Copy Selection to New Layer',
+        t('Copy Selection to New Layer'),
         null,
         null,
         created.id,
@@ -1039,7 +1124,11 @@ export function useSelectionTools({
         undefined,
         undefined,
         false,
-        created.layerTreeDelta
+        created.layerTreeDelta,
+        {
+          beforeSelection: cloneSelectionForHistory(selection),
+          afterSelection: null,
+        }
       );
     }
 
@@ -1047,7 +1136,7 @@ export function useSelectionTools({
       handleCommitFloatingSelection();
     }
     setSelection(null);
-    showToast(`Copied selection to "${created.name}"`);
+    showToast(t('Copied selection to "{name}"', { name: created.name }));
   }, [
     selection,
     activeLayer,
@@ -1068,19 +1157,19 @@ export function useSelectionTools({
       handleCommitFloatingSelection();
     }
     if (!activeLayer || !activeLayerId) {
-      showToast('Select a raster layer to fill');
+      showToast(t('Select a raster layer to fill'));
       return;
     }
     if (activeLayer.type === 'frame-folder') {
-      showToast('Select a child layer inside the Frame Border Folder to fill');
+      showToast(t('Select a child layer inside the Frame Border Folder to fill'));
       return;
     }
     if (activeLayer.type !== 'raster') {
-      showToast('Select a raster layer to fill');
+      showToast(t('Select a raster layer to fill'));
       return;
     }
     if (activeLayer.locked) {
-      showToast('Active layer is locked');
+      showToast(t('Active layer is locked'));
       return;
     }
     // Check effective visibility (including ancestor folders)
@@ -1095,7 +1184,7 @@ export function useSelectionTools({
       guard++;
     }
     if (!effectivelyVisible) {
-      showToast('Active layer is hidden');
+      showToast(t('Active layer is hidden'));
       return;
     }
 
@@ -1108,7 +1197,7 @@ export function useSelectionTools({
     flushPendingHistoryTasks?.();
     const grid = getGrid();
     if (activeLayer.alphaLocked && !grid.hasLayerTiles(activeLayerId)) {
-      showToast('Alpha Lock is enabled on an empty layer');
+      showToast(t('Alpha Lock is enabled on an empty layer'));
       return;
     }
 
@@ -1127,7 +1216,7 @@ export function useSelectionTools({
     if (tileDeltas.length > 0) {
       pushHistoryStep(
         'fill',
-        'Fill Selection',
+        t('Fill Selection'),
         null,
         null,
         activeLayerId,
@@ -1155,6 +1244,7 @@ export function useSelectionTools({
   const handleExpandSelection = useCallback(
     (pixels = 5) => {
       if (!selection) return;
+      const beforeSel = selection;
       const w = dimensions.width;
       const h = dimensions.height;
       const currentMask = selectionToMask(selection, w, h);
@@ -1162,25 +1252,29 @@ export function useSelectionTools({
       const b = maskToBounds(expanded, w, h);
       if (!b) {
         setSelection(null);
+        recordSelectionHistory(t('Expand Selection (+{pixels}px)', { pixels }), beforeSel, null);
         return;
       }
       const svg = maskToSvgPath(expanded, w, h);
-      setSelection({
+      const nextSel: CanvasSelection = {
         type: 'mask',
         bounds: b,
         mask: expanded,
         maskWidth: w,
         maskHeight: h,
         svgPath: svg,
-      });
-      showToast(`Expanded Selection (+${pixels}px)`);
+      };
+      setSelection(nextSel);
+      recordSelectionHistory(t('Expand Selection (+{pixels}px)', { pixels }), beforeSel, nextSel);
+      showToast(t('Expanded Selection (+{pixels}px)', { pixels }));
     },
-    [selection, dimensions, showToast]
+    [selection, dimensions, recordSelectionHistory, showToast]
   );
 
   const handleContractSelection = useCallback(
     (pixels = 5) => {
       if (!selection) return;
+      const beforeSel = selection;
       const w = dimensions.width;
       const h = dimensions.height;
       const currentMask = selectionToMask(selection, w, h);
@@ -1188,26 +1282,30 @@ export function useSelectionTools({
       const b = maskToBounds(contracted, w, h);
       if (!b) {
         setSelection(null);
-        showToast('Selection contracted to empty');
+        recordSelectionHistory(t('Contract Selection (-{pixels}px)', { pixels }), beforeSel, null);
+        showToast(t('Selection contracted to empty'));
         return;
       }
       const svg = maskToSvgPath(contracted, w, h);
-      setSelection({
+      const nextSel: CanvasSelection = {
         type: 'mask',
         bounds: b,
         mask: contracted,
         maskWidth: w,
         maskHeight: h,
         svgPath: svg,
-      });
-      showToast(`Contracted Selection (-${pixels}px)`);
+      };
+      setSelection(nextSel);
+      recordSelectionHistory(t('Contract Selection (-{pixels}px)', { pixels }), beforeSel, nextSel);
+      showToast(t('Contracted Selection (-{pixels}px)', { pixels }));
     },
-    [selection, dimensions, showToast]
+    [selection, dimensions, recordSelectionHistory, showToast]
   );
 
   const handleFeatherSelection = useCallback(
     (radius = 5) => {
       if (!selection) return;
+      const beforeSel = selection;
       const w = dimensions.width;
       const h = dimensions.height;
       const currentMask = selectionToMask(selection, w, h);
@@ -1215,23 +1313,27 @@ export function useSelectionTools({
       const b = maskToBounds(feathered, w, h);
       if (!b) {
         setSelection(null);
+        recordSelectionHistory(t('Feather Selection ({radius}px)', { radius }), beforeSel, null);
         return;
       }
       const svg = maskToSvgPath(feathered, w, h);
-      setSelection({
+      const nextSel: CanvasSelection = {
         type: 'mask',
         bounds: b,
         mask: feathered,
         maskWidth: w,
         maskHeight: h,
         svgPath: svg,
-      });
-      showToast(`Feathered Selection (${radius}px)`);
+      };
+      setSelection(nextSel);
+      recordSelectionHistory(t('Feather Selection ({radius}px)', { radius }), beforeSel, nextSel);
+      showToast(t('Feathered Selection ({radius}px)', { radius }));
     },
-    [selection, dimensions, showToast]
+    [selection, dimensions, recordSelectionHistory, showToast]
   );
 
   const handleInvertSelection = useCallback(() => {
+    const beforeSel = selection;
     const w = dimensions.width;
     const h = dimensions.height;
     const currentMask = selection ? selectionToMask(selection, w, h) : new Uint8Array(w * h);
@@ -1239,37 +1341,43 @@ export function useSelectionTools({
     const b = maskToBounds(inverted, w, h);
     if (!b) {
       setSelection(null);
-      showToast('Inverted Selection (Empty)');
+      recordSelectionHistory(t('Invert Selection'), beforeSel, null);
+      showToast(t('Inverted Selection (Empty)'));
       return;
     }
     const svg = maskToSvgPath(inverted, w, h);
-    setSelection({
+    const nextSel: CanvasSelection = {
       type: 'mask',
       bounds: b,
       mask: inverted,
       maskWidth: w,
       maskHeight: h,
       svgPath: svg,
-    });
-    showToast('Inverted Selection');
-  }, [selection, dimensions, showToast]);
+    };
+    setSelection(nextSel);
+    recordSelectionHistory(t('Invert Selection'), beforeSel, nextSel);
+    showToast(t('Inverted Selection'));
+  }, [selection, dimensions, recordSelectionHistory, showToast]);
 
   const handleSelectAll = useCallback(() => {
+    const beforeSel = selection;
     const w = dimensions.width;
     const h = dimensions.height;
     const mask = new Uint8Array(w * h);
     mask.fill(255);
     const svg = `M 0 0 H ${w} V ${h} H 0 Z`;
-    setSelection({
+    const nextSel: CanvasSelection = {
       type: 'rect',
       bounds: { x: 0, y: 0, width: w, height: h },
       mask,
       maskWidth: w,
       maskHeight: h,
       svgPath: svg,
-    });
-    showToast('Selected All (Ctrl+A)');
-  }, [dimensions, showToast]);
+    };
+    setSelection(nextSel);
+    recordSelectionHistory(t('Select All'), beforeSel, nextSel);
+    showToast(t('Selected All (Ctrl+A)'));
+  }, [selection, dimensions, recordSelectionHistory, showToast]);
 
   const handleStartTransform = useCallback((initialMode?: TransformMode) => {
     const requestedMode: TransformMode =
@@ -1299,7 +1407,7 @@ export function useSelectionTools({
       const targetLayerId = selection.floating.layerId || activeLayerId;
       const floatingTarget = layers.find((l) => l.id === targetLayerId);
       if (floatingTarget && (floatingTarget.locked || floatingTarget.type !== 'raster')) {
-        showToast('Select an unlocked raster layer or folder to transform');
+        showToast(t('Select an unlocked raster layer or folder to transform'));
         return;
       }
 
@@ -1345,13 +1453,13 @@ export function useSelectionTools({
       if (resolved.blockedReason === 'locked') {
         showToast(
           resolved.includesFolder
-            ? 'Unlock the selected folder to transform'
-            : 'Select an unlocked raster layer or folder to transform'
+            ? t('Unlock the selected folder to transform')
+            : t('Select an unlocked raster layer or folder to transform')
         );
       } else if (resolved.blockedReason === 'empty-folder') {
-        showToast('Selected folder has no unlocked raster layers to transform');
+        showToast(t('Selected folder has no unlocked raster layers to transform'));
       } else {
-        showToast('Select an unlocked raster layer or folder to transform');
+        showToast(t('Select an unlocked raster layer or folder to transform'));
       }
       return;
     }
@@ -1418,7 +1526,7 @@ export function useSelectionTools({
           .map((l) => l.id);
         if (!liftBounds || !compositeCanvas || liftedLayerIds.length === 0) {
           if (compositeCanvas) releaseTemporaryCanvas(compositeCanvas);
-          showToast(includesFolder ? 'Selected folder is empty' : 'Selected layers are empty');
+          showToast(includesFolder ? t('Selected folder is empty') : t('Selected layers are empty'));
           return;
         }
 
@@ -1529,7 +1637,7 @@ export function useSelectionTools({
       }
 
       if (!isFinite(minX) || !isFinite(minY) || maxX <= minX || maxY <= minY) {
-        showToast(includesFolder ? 'Selected folder is empty' : 'Selected layers are empty');
+        showToast(includesFolder ? t('Selected folder is empty') : t('Selected layers are empty'));
         return;
       }
 
@@ -1580,7 +1688,7 @@ export function useSelectionTools({
         .map((l) => l.id);
       if (liftedLayerIds.length === 0) {
         releaseTemporaryCanvas(compositeCanvas);
-        showToast(includesFolder ? 'Selected folder is empty' : 'Selected layers are empty');
+        showToast(includesFolder ? t('Selected folder is empty') : t('Selected layers are empty'));
         return;
       }
 
@@ -1619,7 +1727,7 @@ export function useSelectionTools({
         if (isBg) {
           b = { x: 0, y: 0, width: dimensions.width, height: dimensions.height };
         } else {
-          showToast(includesFolder ? 'Selected folder is empty' : 'Active layer is empty');
+          showToast(includesFolder ? t('Selected folder is empty') : t('Active layer is empty'));
           return;
         }
       }
@@ -1740,19 +1848,19 @@ export function useSelectionTools({
 
       const modeLabel =
         transformSession.mode === 'puppet'
-          ? 'Puppet Warp'
+          ? t('Puppet Warp')
           : transformSession.mode === 'cage'
-            ? 'Cage Transform'
+            ? t('Cage Transform')
             : transformSession.mode === 'mesh'
-              ? 'Mesh Warp'
+              ? t('Mesh Warp')
               : transformSession.mode === 'perspective'
-                ? 'Perspective Transform'
-                : 'Free Transform';
+                ? t('Perspective Transform')
+                : t('Free Transform');
 
       if (allTileDeltas.length > 0) {
         pushHistoryStep(
           'transform',
-          `${modeLabel} (${transformSession.layerIds.length} layers)`,
+          t('{mode} ({count} layers)', { mode: modeLabel, count: transformSession.layerIds.length }),
           null,
           null,
           transformSession.layerIds[0],
@@ -1788,14 +1896,14 @@ export function useSelectionTools({
 
     const singleModeLabel =
       transformSession.mode === 'puppet'
-        ? 'Puppet Warp'
+        ? t('Puppet Warp')
         : transformSession.mode === 'cage'
-          ? 'Cage Transform'
+          ? t('Cage Transform')
           : transformSession.mode === 'mesh'
-            ? 'Mesh Warp'
+            ? t('Mesh Warp')
             : transformSession.mode === 'perspective'
-              ? 'Perspective Transform'
-              : 'Free Transform';
+              ? t('Perspective Transform')
+              : t('Free Transform');
 
     const tileDeltas = grid.computeDeltasFromSnapshot(beforeSnap, targetLayerId);
     if (tileDeltas.length > 0) {
@@ -1856,6 +1964,7 @@ export function useSelectionTools({
 
       if (tool === 'select-wand') {
         e.preventDefault();
+        const beforeSel = selection;
         if (selection?.floating) {
           handleCommitFloatingSelection();
         }
@@ -1879,23 +1988,27 @@ export function useSelectionTools({
 
         if (!bounds || bounds.width === 0 || bounds.height === 0) {
           setSelection(null);
+          recordSelectionHistory(t('Deselect'), beforeSel, null);
           return true;
         }
 
         const svgPath = maskToSvgPath(mask, w, h);
-        setSelection({
+        const nextSel: CanvasSelection = {
           type: 'wand',
           bounds,
           mask,
           maskWidth: w,
           maskHeight: h,
           svgPath,
-        });
+        };
+        setSelection(nextSel);
+        recordSelectionHistory(t('Magic Wand Select'), beforeSel, nextSel);
         return true;
       }
 
       if (tool === 'select-pen' || tool === 'select-eraser') {
         e.preventDefault();
+        selectionBeforeGestureRef.current = cloneSelectionForHistory(selection);
         if (selection?.floating) {
           handleCommitFloatingSelection();
         }
@@ -2049,6 +2162,7 @@ export function useSelectionTools({
         if (selection?.floating) {
           handleCommitFloatingSelection();
         }
+        selectionBeforeGestureRef.current = cloneSelectionForHistory(selection);
 
         if (tool === 'select-rect') {
           try {
@@ -2088,6 +2202,7 @@ export function useSelectionTools({
       dimensions,
       layers,
       activeLayerId,
+      recordSelectionHistory,
       updateLayerThumbnail,
     ]
   );
@@ -2242,6 +2357,8 @@ export function useSelectionTools({
         const { ctx: mCtx } = selectionPenDrawingRef.current;
         selectionPenDrawingRef.current = null;
         isSelectionPenDrawingRef.current = false;
+        const beforeSel = selectionBeforeGestureRef.current;
+        selectionBeforeGestureRef.current = null;
         const w = dimensions.width;
         const h = dimensions.height;
         const mImgData = mCtx.getImageData(0, 0, w, h);
@@ -2250,18 +2367,22 @@ export function useSelectionTools({
           newMask[i] = mImgData.data[i * 4 + 3] > 0 ? 255 : 0;
         }
         const b = maskToBounds(newMask, w, h);
+        const label = tool === 'select-eraser' ? t('Selection Eraser') : t('Selection Pen');
         if (b) {
           const svg = maskToSvgPath(newMask, w, h);
-          setSelection({
+          const nextSel: CanvasSelection = {
             type: 'mask',
             bounds: b,
             mask: newMask,
             maskWidth: w,
             maskHeight: h,
             svgPath: svg,
-          });
+          };
+          setSelection(nextSel);
+          recordSelectionHistory(label, beforeSel, nextSel);
         } else {
           setSelection(null);
+          recordSelectionHistory(label, beforeSel, null);
         }
         return true;
       }
@@ -2276,6 +2397,8 @@ export function useSelectionTools({
         releaseCapture();
         const s = selectRectStartRef.current;
         selectRectStartRef.current = null;
+        const beforeSel = selectionBeforeGestureRef.current;
+        selectionBeforeGestureRef.current = null;
         const x0 = Math.max(0, Math.min(dimensions.width, Math.floor(Math.min(s.x, pt.x))));
         const y0 = Math.max(0, Math.min(dimensions.height, Math.floor(Math.min(s.y, pt.y))));
         const x1 = Math.max(0, Math.min(dimensions.width, Math.ceil(Math.max(s.x, pt.x))));
@@ -2284,19 +2407,25 @@ export function useSelectionTools({
         const h = y1 - y0;
         if (w < 4 || h < 4) {
           setSelection(null);
+          recordSelectionHistory(t('Deselect'), beforeSel, null);
         } else {
-          setSelection({
+          const nextSel: CanvasSelection = {
             type: 'rect',
             bounds: { x: x0, y: y0, width: w, height: h },
-          });
+          };
+          setSelection(nextSel);
+          recordSelectionHistory(t('Marquee Select'), beforeSel, nextSel);
         }
         return true;
       }
 
       if (lassoPointsRef.current.length > 0) {
         releaseCapture();
+        const beforeSel = selectionBeforeGestureRef.current;
+        selectionBeforeGestureRef.current = null;
         if (lassoPointsRef.current.length < 3) {
           setSelection(null);
+          recordSelectionHistory(t('Deselect'), beforeSel, null);
         } else {
           const b = computePolygonBounds(lassoPointsRef.current);
           const overlapsCanvas =
@@ -2306,12 +2435,15 @@ export function useSelectionTools({
             b.y < dimensions.height;
           if (!overlapsCanvas || b.width < 2 || b.height < 2) {
             setSelection(null);
+            recordSelectionHistory(t('Deselect'), beforeSel, null);
           } else {
-            setSelection({
+            const nextSel: CanvasSelection = {
               type: 'lasso',
               bounds: b,
               polygon: [...lassoPointsRef.current],
-            });
+            };
+            setSelection(nextSel);
+            recordSelectionHistory(t('Lasso Select'), beforeSel, nextSel);
           }
         }
         lassoPointsRef.current = [];
@@ -2320,7 +2452,7 @@ export function useSelectionTools({
 
       return false;
     },
-    [dimensions.height, dimensions.width]
+    [dimensions.height, dimensions.width, recordSelectionHistory]
   );
 
   return {
@@ -2329,6 +2461,7 @@ export function useSelectionTools({
     transformSession,
     setTransformSession,
     isSelectionPenDrawingRef,
+    restoreSelectionFromHistory,
     handleCommitFloatingSelection,
     handleDeselect,
     handleClearSelection,

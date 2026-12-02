@@ -62,6 +62,7 @@ import { WorkspaceCommandHandlers } from './CommandBar';
 import { CollabRoomOverlay, CollabRoomOverlayProps } from './CollabRoomOverlay';
 import { AppearanceStudioDrawer } from './AppearanceStudioDrawer';
 import { ToolOptionsBar } from './ToolOptionsBar';
+import { useI18n } from '../i18n';
 
 /**
  * Isolated root CSS-token synchronizer so 60fps appearance slider scrubbing
@@ -677,6 +678,7 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
     externalFileDropTarget = null,
     children,
   }) => {
+    const { t } = useI18n();
     const dimensions = useDocumentStore((s) => s.dimensions);
     const colorMode = useDocumentStore((s) => s.colorMode);
     const documents = useDocumentStore((s) => s.documents);
@@ -742,8 +744,8 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
 
     const handleToggleTransparentColor = useCallback(() => {
       const next = toolStoreActions.toggleTransparentColor();
-      showToast(next ? 'Transparent ink mode active' : 'Color ink mode active');
-    }, [showToast]);
+      showToast(next ? t('Transparent ink mode active') : t('Color ink mode active'));
+    }, [showToast, t]);
 
     const handleSwapColors = useCallback(() => {
       toolStoreActions.swapColors(colorMode);

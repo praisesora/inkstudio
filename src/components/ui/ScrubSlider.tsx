@@ -19,6 +19,7 @@ import {
   roundToDecimals,
   valueToRatio,
 } from './sliderMath';
+import { isImeComposing, useI18n } from '../../i18n';
 
 export type ScrubSliderVariant = 'default' | 'opacity' | 'size' | 'hue';
 export type ScrubSliderSize = 'xs' | 'sm' | 'md';
@@ -126,6 +127,7 @@ const ScrubSliderInner: React.FC<ScrubSliderProps> = ({
   'data-testid': dataTestId,
   title,
 }) => {
+  const { t } = useI18n();
   const globalSliderStyle = useUiStore((s) => s.appSettings.appearance.sliderStyle);
   const effectiveStyle: SliderStyle = sliderStyleProp ?? globalSliderStyle ?? 'scrubber';
 
@@ -505,8 +507,12 @@ const ScrubSliderInner: React.FC<ScrubSliderProps> = ({
   const computedTitle =
     title ??
     (defaultValue !== undefined
-      ? `${label ? `${label}: ` : ''}${formattedValue} (Drag · Shift for fine · Double-click to reset)`
-      : `${label ? `${label}: ` : ''}${formattedValue} (Drag · Shift for fine)`);
+      ? label
+        ? t('{label}: {value} (Drag · Shift for fine · Double-click to reset)', { label, value: formattedValue })
+        : t('{value} (Drag · Shift for fine · Double-click to reset)', { value: formattedValue })
+      : label
+        ? t('{label}: {value} (Drag · Shift for fine)', { label, value: formattedValue })
+        : t('{value} (Drag · Shift for fine)', { value: formattedValue }));
 
   const renderReadout = (compact: boolean) => {
     if (hideValue) return null;
@@ -523,6 +529,7 @@ const ScrubSliderInner: React.FC<ScrubSliderProps> = ({
           onPointerDown={(e) => e.stopPropagation()}
           onClick={(e) => e.stopPropagation()}
           onKeyDown={(e) => {
+            if (isImeComposing(e)) return;
             e.stopPropagation();
             if (e.key === 'Enter') {
               e.preventDefault();
@@ -532,7 +539,7 @@ const ScrubSliderInner: React.FC<ScrubSliderProps> = ({
               cancelInlineEdit();
             }
           }}
-          aria-label={ariaLabel ?? (label ? `${label} value` : 'Numeric value')}
+          aria-label={ariaLabel ?? (label ? t('{label} value', { label }) : t('Numeric value'))}
           className={`w-14 bg-ui-elevated text-ui-primary font-ui-mono tabular-nums text-right border border-ui-focus rounded-ui-xs px-1 py-0 select-text focus:outline-none ${
             compact ? 'text-[10px] h-4 leading-4' : 'text-[10.5px] h-[18px] leading-[18px]'
           }`}
@@ -556,7 +563,7 @@ const ScrubSliderInner: React.FC<ScrubSliderProps> = ({
             startInlineEdit(e);
           }
         }}
-        title={allowInlineEdit && !disabled ? 'Click to type exact value' : undefined}
+        title={allowInlineEdit && !disabled ? t('Click to type exact value') : undefined}
         className={`font-ui-mono tabular-nums shrink-0 rounded-ui-xs transition-colors ${
           compact ? 'text-[10px] px-1' : 'text-[10.5px] px-1 -mr-0.5'
         } ${

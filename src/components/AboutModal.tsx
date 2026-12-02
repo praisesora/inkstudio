@@ -22,6 +22,7 @@ import {
 import { getChangelogForVersion } from '../utils/changelog';
 import { ChangelogBox } from './ChangelogBox';
 import { COMMUNITY_LINKS } from './SocialIcons';
+import { isImeComposing, useI18n } from '../i18n';
 
 export interface AboutModalProps {
   isOpen: boolean;
@@ -34,6 +35,7 @@ export const AboutModal: React.FC<AboutModalProps> = ({
   onClose,
   showToast,
 }) => {
+  const { t, td } = useI18n();
   const isDesktopTauri = isTauriEnvironment();
   const runtimeAppVersion = useUpdaterStore((s) => s.currentVersion);
   const chromeStyle: ChromeStyle = useUiStore(
@@ -54,6 +56,7 @@ export const AboutModal: React.FC<AboutModalProps> = ({
     }
 
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         onClose();
@@ -76,16 +79,17 @@ export const AboutModal: React.FC<AboutModalProps> = ({
 
   const version = runtimeAppVersion || APP_VERSION;
   const changelogEntry = getChangelogForVersion(version) ?? getChangelogForVersion();
-  const envLabel = isDesktopTauri ? 'Desktop' : 'Web';
-  const buildInfo = `Ink Studio v${version} (${envLabel})`;
+  const rawEnvLabel = isDesktopTauri ? 'Desktop' : 'Web';
+  const envLabel = t(rawEnvLabel);
+  const buildInfo = `Ink Studio v${version} (${rawEnvLabel})`;
 
   const handleCopyVersion = async () => {
     try {
       await navigator.clipboard.writeText(buildInfo);
       setCopied(true);
-      showToast?.('Copied version info');
+      showToast?.(t('Copied version info'));
     } catch {
-      showToast?.('Failed to copy version info');
+      showToast?.(t('Failed to copy version info'));
     }
   };
 
@@ -124,15 +128,15 @@ export const AboutModal: React.FC<AboutModalProps> = ({
           <div className="flex items-center gap-2">
             <Info className="w-3.5 h-3.5 text-ui-accent" />
             <span id="about-modal-title" className="text-xs font-medium text-ui-primary">
-              About Ink Studio
+              {t('About Ink Studio')}
             </span>
           </div>
           <button
             type="button"
             onClick={onClose}
             className="w-6 h-6 rounded-ui-sm flex items-center justify-center text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover transition-colors cursor-pointer"
-            title="Close (Esc)"
-            aria-label="Close about dialog"
+            title={t('Close (Esc)')}
+            aria-label={t('Close about dialog')}
           >
             <X className="w-3.5 h-3.5" />
           </button>
@@ -157,7 +161,7 @@ export const AboutModal: React.FC<AboutModalProps> = ({
                 </span>
               </div>
               <p className="text-[11px] text-ui-muted mt-0.5">
-                Drawing software that doesn&apos;t charge you rent.
+                {t("Drawing software that doesn't charge you rent.")}
               </p>
             </div>
           </div>
@@ -165,20 +169,17 @@ export const AboutModal: React.FC<AboutModalProps> = ({
           {/* Description */}
           <div className="space-y-2 text-[11px] text-ui-secondary leading-relaxed select-text">
             <p>
-              Built by Sora because paying a monthly subscription just to draw lines on a screen
-              got old. It opens PSD and CSP files, loads .sut brushes, handles layers, manga tools,
-              and multiplayer, and mostly behaves itself when you aren&apos;t looking.
+              {t("Built by Sora because paying a monthly subscription just to draw lines on a screen got old. It opens PSD and CSP files, loads .sut brushes, handles layers, manga tools, and multiplayer, and mostly behaves itself when you aren't looking.")}
             </p>
             <p className="text-ui-muted">
-              No accounts, no telemetry, no forced AI slop, no cloud launcher eating your RAM. Hit
-              Ctrl+S anyway. All software is held together by spite and duct tape.
+              {t('No accounts, no telemetry, no forced AI slop, no cloud launcher eating your RAM. Hit Ctrl+S anyway. All software is held together by spite and duct tape.')}
             </p>
           </div>
 
           {/* Build metadata */}
           <div className="bg-ui-header rounded-ui-md border border-ui-subtle divide-y divide-ui-subtle text-[11px]">
             <div className="px-3 py-2 flex items-center justify-between gap-2">
-              <span className="text-ui-muted">Build</span>
+              <span className="text-ui-muted">{t('Build')}</span>
               <div className="flex items-center gap-2">
                 <span className="font-ui-mono tabular-nums text-ui-primary select-text">
                   v{version} · {envLabel}
@@ -187,17 +188,17 @@ export const AboutModal: React.FC<AboutModalProps> = ({
                   type="button"
                   onClick={() => void handleCopyVersion()}
                   className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-ui-xs bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-[10px] text-ui-secondary hover:text-ui-primary transition-colors cursor-pointer"
-                  title="Copy version info"
+                  title={t('Copy version info')}
                 >
                   {copied ? (
                     <>
                       <Check className="w-3 h-3 text-ui-success" />
-                      <span className="text-ui-success">Copied</span>
+                      <span className="text-ui-success">{t('Copied')}</span>
                     </>
                   ) : (
                     <>
                       <Copy className="w-3 h-3" />
-                      <span>Copy</span>
+                      <span>{t('Copy')}</span>
                     </>
                   )}
                 </button>
@@ -205,7 +206,7 @@ export const AboutModal: React.FC<AboutModalProps> = ({
             </div>
 
             <div className="px-3 py-2 flex items-center justify-between gap-2">
-              <span className="text-ui-muted">License</span>
+              <span className="text-ui-muted">{t('License')}</span>
               <button
                 type="button"
                 onClick={() => void openExternalUrl(GITHUB_LICENSE_URL)}
@@ -217,7 +218,7 @@ export const AboutModal: React.FC<AboutModalProps> = ({
             </div>
 
             <div className="px-3 py-2 flex items-center justify-between gap-2">
-              <span className="text-ui-muted">Stack</span>
+              <span className="text-ui-muted">{t('Stack')}</span>
               <span className="font-ui-mono text-ui-secondary">
                 {isDesktopTauri ? 'Tauri · Rust · React · WebGL' : 'React · TypeScript · WebGL'}
               </span>
@@ -229,7 +230,7 @@ export const AboutModal: React.FC<AboutModalProps> = ({
             <div className="space-y-1.5">
               <div className="flex items-center justify-between">
                 <span className="text-[11px] font-medium text-ui-primary tabular-nums">
-                  What&apos;s New in v{changelogEntry.version}
+                  {t("What's New in v{version}", { version: changelogEntry.version })}
                 </span>
               </div>
               <ChangelogBox entry={changelogEntry} maxHeightClass="max-h-40" />
@@ -248,7 +249,7 @@ export const AboutModal: React.FC<AboutModalProps> = ({
                 target="_blank"
                 rel="noopener noreferrer"
                 data-testid={`about-link-${link.id}`}
-                title={link.title}
+                title={td(link.title)}
                 onClick={(e) => {
                   e.preventDefault();
                   void openExternalUrl(link.url);
@@ -256,7 +257,7 @@ export const AboutModal: React.FC<AboutModalProps> = ({
                 className={linkButtonChrome}
               >
                 {link.renderIcon('w-3.5 h-3.5 text-ui-icon-muted group-hover:text-ui-primary transition-colors shrink-0')}
-                <span>{link.label}</span>
+                <span>{td(link.label)}</span>
               </a>
             ))}
 
@@ -265,7 +266,7 @@ export const AboutModal: React.FC<AboutModalProps> = ({
               target="_blank"
               rel="noopener noreferrer"
               data-testid="about-link-issues"
-              title="Report a bug or request a feature on GitHub"
+              title={t('Report a bug or request a feature on GitHub')}
               onClick={(e) => {
                 e.preventDefault();
                 void openExternalUrl(GITHUB_ISSUES_URL);
@@ -273,7 +274,7 @@ export const AboutModal: React.FC<AboutModalProps> = ({
               className={linkButtonChrome}
             >
               <Bug className="w-3.5 h-3.5 text-ui-icon-muted group-hover:text-ui-primary transition-colors shrink-0" />
-              <span>Report a Bug</span>
+              <span>{t('Report a Bug')}</span>
             </a>
 
             {isDesktopTauri && (
@@ -283,7 +284,7 @@ export const AboutModal: React.FC<AboutModalProps> = ({
                 className={linkButtonChrome}
               >
                 <RefreshCw className="w-3.5 h-3.5 text-ui-icon-muted group-hover:text-ui-primary transition-colors shrink-0" />
-                <span>Updates</span>
+                <span>{t('Updates')}</span>
               </button>
             )}
           </div>
@@ -292,14 +293,14 @@ export const AboutModal: React.FC<AboutModalProps> = ({
         {/* Footer */}
         <div className="px-4 py-2.5 bg-ui-header flex items-center justify-between gap-3 border-t border-ui-subtle">
           <span className="text-[10px] text-ui-muted">
-            © 2026 Sora · Provided as-is, no warranty.
+            {t('© 2026 Sora · Provided as-is, no warranty.')}
           </span>
           <button
             type="button"
             onClick={onClose}
             className="px-3.5 py-1.5 rounded-ui-sm bg-ui-accent text-ui-accent-contrast hover:opacity-90 font-medium transition-opacity cursor-pointer"
           >
-            Close
+            {t('Close')}
           </button>
         </div>
       </div>

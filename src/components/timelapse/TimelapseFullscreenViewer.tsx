@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { TimelapseDurationPreset } from '../../utils/timelapseEngine';
 import { formatTimecode, TimelapsePlaybackSpeed } from './useTimelapsePreviewPlayer';
+import { useI18n } from '../../i18n';
 
 const QUICK_INTERVALS: Array<{ value: TimelapseDurationPreset; label: string }> = [
   { value: '15s', label: '15s' },
@@ -71,6 +72,7 @@ export const TimelapseFullscreenViewer: React.FC<TimelapseFullscreenViewerProps>
   loop,
   onToggleLoop,
 }) => {
+  const { t, td } = useI18n();
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [hudVisible, setHudVisible] = useState(true);
   const hideTimerRef = useRef<number | null>(null);
@@ -153,7 +155,7 @@ export const TimelapseFullscreenViewer: React.FC<TimelapseFullscreenViewerProps>
       ref={containerRef}
       role="dialog"
       aria-modal="true"
-      aria-label="Time-lapse Full-screen Preview"
+      aria-label={t('Time-lapse Full-screen Preview')}
       onMouseMove={bumpHud}
       onClick={(e) => e.stopPropagation()}
       className="fixed inset-0 z-[100] bg-black flex flex-col items-center justify-center select-none overflow-hidden"
@@ -166,22 +168,27 @@ export const TimelapseFullscreenViewer: React.FC<TimelapseFullscreenViewerProps>
       >
         <div className="flex items-center gap-3 min-w-0">
           <span className="text-sm font-medium text-white truncate">
-            {documentName.replace(/\*+$/, '') || 'Untitled'}
+            {td(documentName.replace(/\*+$/, '') || 'Untitled')}
           </span>
           <span className="text-[11px] font-ui-mono tabular-nums text-white/70 bg-white/10 px-2 py-0.5 rounded-ui-sm">
-            {outputDims.width}×{outputDims.height} · {fps} FPS · {totalCapturedFrames} frames
+            {t('{width}×{height} · {fps} FPS · {count} frames', {
+              width: outputDims.width,
+              height: outputDims.height,
+              fps,
+              count: totalCapturedFrames,
+            })}
           </span>
         </div>
 
         <button
           type="button"
           onClick={onExit}
-          aria-label="Exit full-screen"
-          title="Exit Full-screen (Esc / F)"
+          aria-label={t('Exit full-screen')}
+          title={t('Exit Full-screen (Esc / F)')}
           className="px-2.5 py-1.5 rounded-ui-sm bg-white/10 hover:bg-white/20 text-white text-xs flex items-center gap-1.5 transition-colors cursor-pointer"
         >
           <X className="w-3.5 h-3.5" />
-          <span>Exit</span>
+          <span>{t('Exit')}</span>
         </button>
       </div>
 
@@ -213,7 +220,7 @@ export const TimelapseFullscreenViewer: React.FC<TimelapseFullscreenViewerProps>
             <div className="relative flex-1 flex items-center">
               <input
                 type="range"
-                aria-label="Full-screen timeline scrubber"
+                aria-label={t('Full-screen timeline scrubber')}
                 min={0}
                 max={Math.max(0, totalTimelineFrames - 1)}
                 value={Math.min(timelineIndex, Math.max(0, totalTimelineFrames - 1))}
@@ -235,7 +242,7 @@ export const TimelapseFullscreenViewer: React.FC<TimelapseFullscreenViewerProps>
               <button
                 type="button"
                 onClick={onRestart}
-                title="Jump to start"
+                title={t('Jump to start')}
                 className="p-1.5 rounded-ui-sm bg-white/10 hover:bg-white/20 text-white transition-colors cursor-pointer"
               >
                 <SkipBack className="w-3.5 h-3.5" />
@@ -243,7 +250,7 @@ export const TimelapseFullscreenViewer: React.FC<TimelapseFullscreenViewerProps>
               <button
                 type="button"
                 onClick={() => onStepBy(-1)}
-                title="Previous frame (Left arrow)"
+                title={t('Previous frame (Left arrow)')}
                 className="p-1.5 rounded-ui-sm bg-white/10 hover:bg-white/20 text-white transition-colors cursor-pointer"
               >
                 <ChevronLeft className="w-3.5 h-3.5" />
@@ -251,16 +258,16 @@ export const TimelapseFullscreenViewer: React.FC<TimelapseFullscreenViewerProps>
               <button
                 type="button"
                 onClick={onTogglePlay}
-                title="Play / Pause (Space)"
+                title={t('Play / Pause (Space)')}
                 className="px-3 py-1.5 rounded-ui-sm bg-white text-black hover:bg-white/90 font-medium text-xs flex items-center gap-1.5 transition-colors cursor-pointer"
               >
                 {isPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-                <span>{isPlaying ? 'Pause' : 'Play'}</span>
+                <span>{isPlaying ? t('Pause') : t('Play')}</span>
               </button>
               <button
                 type="button"
                 onClick={() => onStepBy(1)}
-                title="Next frame (Right arrow)"
+                title={t('Next frame (Right arrow)')}
                 className="p-1.5 rounded-ui-sm bg-white/10 hover:bg-white/20 text-white transition-colors cursor-pointer"
               >
                 <ChevronRight className="w-3.5 h-3.5" />
@@ -268,7 +275,7 @@ export const TimelapseFullscreenViewer: React.FC<TimelapseFullscreenViewerProps>
               <button
                 type="button"
                 onClick={onToggleLoop}
-                title={loop ? 'Loop enabled' : 'Loop disabled'}
+                title={loop ? t('Loop enabled') : t('Loop disabled')}
                 className={`p-1.5 rounded-ui-sm transition-colors cursor-pointer ${
                   loop
                     ? 'bg-white/25 text-white'
@@ -280,7 +287,7 @@ export const TimelapseFullscreenViewer: React.FC<TimelapseFullscreenViewerProps>
               <button
                 type="button"
                 onClick={onCycleSpeed}
-                title="Playback speed"
+                title={t('Playback speed')}
                 className="px-2 py-1 rounded-ui-sm bg-white/10 hover:bg-white/20 text-white text-[11px] font-ui-mono tabular-nums cursor-pointer"
               >
                 {playbackSpeed}×
@@ -300,20 +307,22 @@ export const TimelapseFullscreenViewer: React.FC<TimelapseFullscreenViewerProps>
                       : 'text-white/75 hover:text-white'
                   }`}
                 >
-                  {opt.label}
+                  {t(opt.label)}
                 </button>
               ))}
             </div>
 
             <div className="flex items-center gap-2.5">
               <span className="text-[10px] font-ui-mono tabular-nums text-white/65">
-                Keyframe {Math.min(currentSourceFrameIndex + 1, totalCapturedFrames)} /{' '}
-                {totalCapturedFrames}
+                {t('Keyframe {current} / {total}', {
+                  current: Math.min(currentSourceFrameIndex + 1, totalCapturedFrames),
+                  total: totalCapturedFrames,
+                })}
               </span>
               <button
                 type="button"
                 onClick={onExit}
-                title="Exit Full-screen (F)"
+                title={t('Exit Full-screen (F)')}
                 className="p-1.5 rounded-ui-sm bg-white/10 hover:bg-white/20 text-white transition-colors cursor-pointer"
               >
                 <Minimize2 className="w-3.5 h-3.5" />

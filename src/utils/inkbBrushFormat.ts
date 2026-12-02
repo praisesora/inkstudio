@@ -37,6 +37,7 @@ import { saveFileWithDialog } from './fileSaveDialog';
 import { parseSutFile } from './sutParser';
 import { normalizeDualBrushCompositeMode } from '../engine/DualBrushEngine';
 import { toolStoreActions } from '../stores';
+import { t } from '../i18n';
 
 export const INKB_FORMAT = 'inkb';
 export const INKB_VERSION = 2;
@@ -677,10 +678,10 @@ export function serializeInkbBrush(brush: CspBrush): Uint8Array {
  */
 export function parseInkbFile(buffer: ArrayBuffer, fileName: string = 'Brush.inkb'): CspBrush {
   if (!buffer || buffer.byteLength === 0) {
-    throw new Error('Invalid .inkb file: file is empty.');
+    throw new Error(t('Invalid .inkb file: file is empty.'));
   }
   if (buffer.byteLength > MAX_INKB_FILE_BYTES) {
-    throw new Error('Invalid .inkb file: exceeds 25 MB safety limit.');
+    throw new Error(t('Invalid .inkb file: exceeds 25 MB safety limit.'));
   }
 
   const bytes = new Uint8Array(buffer);
@@ -694,16 +695,16 @@ export function parseInkbFile(buffer: ArrayBuffer, fileName: string = 'Brush.ink
         filter: (file) => file.name === 'brush.json' && file.originalSize <= MAX_INKB_JSON_BYTES,
       });
     } catch {
-      throw new Error('Invalid .inkb file: corrupted archive.');
+      throw new Error(t('Invalid .inkb file: corrupted archive.'));
     }
     const entry = entries['brush.json'];
     if (!entry || entry.byteLength === 0 || entry.byteLength > MAX_INKB_JSON_BYTES) {
-      throw new Error('Invalid .inkb file: missing or oversized brush.json.');
+      throw new Error(t('Invalid .inkb file: missing or oversized brush.json.'));
     }
     jsonText = strFromU8(entry);
   } else {
     if (bytes.byteLength > MAX_INKB_JSON_BYTES) {
-      throw new Error('Invalid .inkb file: payload too large.');
+      throw new Error(t('Invalid .inkb file: payload too large.'));
     }
     jsonText = strFromU8(bytes);
   }
@@ -712,24 +713,24 @@ export function parseInkbFile(buffer: ArrayBuffer, fileName: string = 'Brush.ink
   try {
     parsed = JSON.parse(jsonText);
   } catch {
-    throw new Error('Invalid .inkb file: malformed JSON payload.');
+    throw new Error(t('Invalid .inkb file: malformed JSON payload.'));
   }
 
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error('Invalid .inkb file: root must be an object.');
+    throw new Error(t('Invalid .inkb file: root must be an object.'));
   }
 
   const root = parsed as Record<string, unknown>;
   if (root.format !== INKB_FORMAT) {
-    throw new Error('Invalid .inkb file: unrecognized format header.');
+    throw new Error(t('Invalid .inkb file: unrecognized format header.'));
   }
   if (typeof root.version !== 'number' || root.version < 1 || root.version > INKB_VERSION) {
-    throw new Error(`Unsupported .inkb brush version: ${String(root.version)}`);
+    throw new Error(t('Unsupported .inkb brush version: {version}', { version: String(root.version) }));
   }
 
   const rawBrush = root.brush;
   if (!rawBrush || typeof rawBrush !== 'object' || Array.isArray(rawBrush)) {
-    throw new Error('Invalid .inkb file: missing brush definition.');
+    throw new Error(t('Invalid .inkb file: missing brush definition.'));
   }
   const b = rawBrush as Record<string, unknown>;
 
@@ -945,10 +946,10 @@ export async function exportBrushToInkbFile(
     data: bytes,
     suggestedName,
     mimeType: 'application/octet-stream',
-    description: 'Ink Studio Brush',
+    description: t('Ink Studio Brush'),
     extensions: [INKB_EXTENSION],
     category: 'brush',
-    title: 'Save Brush As',
+    title: t('Save Brush As'),
   });
   return {
     exported: res.saved && !res.canceled,

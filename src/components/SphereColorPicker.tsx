@@ -44,6 +44,7 @@ import {
   getLightVectors,
 } from '../utils/sphereColorMath';
 import { safeLocalStorageSetItem } from '../utils/safeStorage';
+import { isImeComposing, useI18n } from '../i18n';
 
 export interface SpherePickerSharedState {
   slots: SphereSlotsState;
@@ -287,6 +288,7 @@ export const SphereColorPicker: React.FC<SphereColorPickerProps> = ({
   onToggleCollapse,
   className = '',
 }) => {
+  const { t, tc, td } = useI18n();
   const isDocked = variant === 'docked';
   const [internalCollapsed, setInternalCollapsed] = useState(false);
   const isCollapsed = !isDocked && (isCollapsedProp ?? internalCollapsed);
@@ -729,7 +731,7 @@ export const SphereColorPicker: React.FC<SphereColorPickerProps> = ({
             if ((e.target as HTMLElement)?.closest?.('button')) return;
             handleToggleCollapse();
           }}
-          title="Drag to move palette — Double-click to collapse/expand"
+          title={t('Drag to move palette — Double-click to collapse/expand')}
           className={`h-7 px-2 flex items-center justify-between bg-ui-header cursor-grab active:cursor-grabbing shrink-0 ${
             isCollapsed ? '' : 'border-b border-ui-subtle'
           }`}
@@ -743,7 +745,7 @@ export const SphereColorPicker: React.FC<SphereColorPickerProps> = ({
               }}
             />
             <span className="text-[10px] font-medium text-ui-primary tracking-wide truncate">
-              Color Sphere
+              {t('Color Sphere')}
             </span>
           </div>
 
@@ -756,8 +758,8 @@ export const SphereColorPicker: React.FC<SphereColorPickerProps> = ({
                 type="button"
                 onClick={onTogglePin}
                 data-testid="sphere-pin-toggle"
-                title={isPinned ? 'Unpin & Float Palette' : 'Pin back to Color Panel'}
-                aria-label={isPinned ? 'Unpin panel' : 'Pin panel'}
+                title={isPinned ? t('Unpin & Float Palette') : t('Pin back to Color Panel')}
+                aria-label={isPinned ? t('Unpin panel') : t('Pin panel')}
                 className="w-5 h-5 rounded-ui-xs flex items-center justify-center text-ui-icon-muted hover:text-ui-primary hover:bg-ui-control-hover transition-colors cursor-pointer"
               >
                 {isPinned ? <PinOff className="w-3 h-3" /> : <Pin className="w-3 h-3" />}
@@ -767,8 +769,8 @@ export const SphereColorPicker: React.FC<SphereColorPickerProps> = ({
               type="button"
               onClick={handleToggleCollapse}
               data-testid="sphere-collapse-toggle"
-              title={isCollapsed ? 'Expand Panel' : 'Hide / Collapse Panel'}
-              aria-label={isCollapsed ? 'Expand Color Sphere' : 'Hide Color Sphere'}
+              title={isCollapsed ? t('Expand Panel') : t('Hide / Collapse Panel')}
+              aria-label={isCollapsed ? t('Expand Color Sphere') : t('Hide Color Sphere')}
               aria-expanded={!isCollapsed}
               className={`w-5 h-5 rounded-ui-xs flex items-center justify-center transition-colors cursor-pointer ${
                 isCollapsed
@@ -782,8 +784,8 @@ export const SphereColorPicker: React.FC<SphereColorPickerProps> = ({
               <button
                 type="button"
                 onClick={onClose}
-                title="Close (Esc)"
-                aria-label="Close"
+                title={t('Close (Esc)')}
+                aria-label={tc('action', 'Close')}
                 className="w-5 h-5 rounded-ui-xs flex items-center justify-center text-ui-icon-muted hover:text-ui-primary hover:bg-ui-control-hover transition-colors cursor-pointer"
               >
                 <X className="w-3 h-3" />
@@ -802,8 +804,8 @@ export const SphereColorPicker: React.FC<SphereColorPickerProps> = ({
           <button
             type="button"
             onClick={() => setShowSettings((s) => !s)}
-            title="Lighting & Surface Settings"
-            aria-label="Lighting Settings"
+            title={t('Lighting & Surface Settings')}
+            aria-label={t('Lighting Settings')}
             aria-expanded={showSettings}
             className={`w-6 h-6 rounded-ui-xs flex items-center justify-center transition-colors cursor-pointer ${
               showSettings
@@ -819,10 +821,10 @@ export const SphereColorPicker: React.FC<SphereColorPickerProps> = ({
             onClick={() => setLightOrbitMode((m) => !m)}
             title={
               lightOrbitMode
-                ? 'Light Orbit Active (drag sphere to angle light)'
-                : 'Rotate Light Source (or Shift+drag on sphere)'
+                ? t('Light Orbit Active (drag sphere to angle light)')
+                : t('Rotate Light Source (or Shift+drag on sphere)')
             }
-            aria-label="Toggle Light Orbit Mode"
+            aria-label={t('Toggle Light Orbit Mode')}
             aria-pressed={lightOrbitMode}
             className={`w-6 h-6 rounded-ui-xs flex items-center justify-center transition-colors cursor-pointer ${
               lightOrbitMode
@@ -839,14 +841,19 @@ export const SphereColorPicker: React.FC<SphereColorPickerProps> = ({
           <button
             type="button"
             onClick={handleRevertToPrevious}
-            title={`Previous: ${previousColor} (Click to revert)`}
-            aria-label={`Previous color ${previousColor}`}
+            title={t('Previous: {color} (Click to revert)', { color: previousColor })}
+            aria-label={t('Previous color {color}', { color: previousColor })}
             className="flex-1 h-full cursor-pointer transition-opacity hover:opacity-90"
             style={{ backgroundColor: previousColor }}
           />
           <div
             data-testid="sphere-live-preview"
-            title={`Current: ${sampledColor.hex} | rgb(${sampledColor.rgb.r}, ${sampledColor.rgb.g}, ${sampledColor.rgb.b})`}
+            title={t('Current: {hex} | rgb({r}, {g}, {b})', {
+              hex: sampledColor.hex,
+              r: sampledColor.rgb.r,
+              g: sampledColor.rgb.g,
+              b: sampledColor.rgb.b,
+            })}
             className="flex-1 h-full border-l border-ui-void/40"
             style={{ backgroundColor: sampledColor.hex }}
           />
@@ -856,8 +863,8 @@ export const SphereColorPicker: React.FC<SphereColorPickerProps> = ({
           <button
             type="button"
             onClick={handleEyedropperClick}
-            title="Eyedropper"
-            aria-label="Eyedropper"
+            title={t('Eyedropper')}
+            aria-label={t('Eyedropper')}
             className="w-6 h-6 rounded-ui-xs flex items-center justify-center text-ui-icon-muted hover:text-ui-primary hover:bg-ui-control-hover transition-colors cursor-pointer"
           >
             <Pipette className="w-3.5 h-3.5" />
@@ -868,8 +875,8 @@ export const SphereColorPicker: React.FC<SphereColorPickerProps> = ({
               type="button"
               onClick={onTogglePin}
               data-testid="sphere-pin-toggle"
-              title="Unpin & Float Palette"
-              aria-label="Unpin panel"
+              title={t('Unpin & Float Palette')}
+              aria-label={t('Unpin panel')}
               className="w-6 h-6 rounded-ui-xs flex items-center justify-center text-ui-icon-muted hover:text-ui-primary hover:bg-ui-control-hover transition-colors cursor-pointer"
             >
               <PinOff className="w-3.5 h-3.5" />
@@ -884,7 +891,7 @@ export const SphereColorPicker: React.FC<SphereColorPickerProps> = ({
           className={`${compact ? 'mx-2 p-2' : 'mx-2.5 p-2'} mt-1.5 rounded-ui-md bg-ui-input border border-ui-subtle space-y-2 text-[10px] shrink-0`}
         >
           <div className="flex items-center justify-between border-b border-ui-subtle pb-1">
-            <span className="text-[10px] font-medium text-ui-secondary">Lighting &amp; Surface</span>
+            <span className="text-[10px] font-medium text-ui-secondary">{t('Lighting & Surface')}</span>
             <button
               type="button"
               onClick={() => {
@@ -892,11 +899,11 @@ export const SphereColorPicker: React.FC<SphereColorPickerProps> = ({
                 commitState(resetState);
                 emitColor(resetState, true);
               }}
-              title="Reset Lighting"
+              title={t('Reset Lighting')}
               className="flex items-center gap-1 px-1.5 py-0.5 rounded-ui-xs text-[10px] text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover cursor-pointer transition-colors"
             >
               <RotateCcw className="w-2.5 h-2.5" />
-              <span>Reset</span>
+              <span>{t('Reset')}</span>
             </button>
           </div>
 
@@ -915,14 +922,14 @@ export const SphereColorPicker: React.FC<SphereColorPickerProps> = ({
                     style={{ backgroundColor: preset.swatch }}
                   />
                 )}
-                <span className="truncate">{preset.label}</span>
+                <span className="truncate">{td(preset.label)}</span>
               </button>
             ))}
           </div>
 
           <div className="pt-1 border-t border-ui-subtle space-y-1">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-[10px] text-ui-muted w-14">Key Tint</span>
+              <span className="text-[10px] text-ui-muted w-14">{t('Key Tint')}</span>
               <input
                 type="range"
                 min={0}
@@ -930,14 +937,14 @@ export const SphereColorPicker: React.FC<SphereColorPickerProps> = ({
                 value={Math.round(lightTintVal * 100)}
                 onChange={(e) => updateLighting({ lightTint: Number(e.target.value) / 100 }, true)}
                 className="flex-1"
-                aria-label="Key Light Color Tint"
+                aria-label={t('Key Light Color Tint')}
               />
               <span className="font-ui-mono tabular-nums text-[10px] w-7 text-right text-ui-primary">
                 {Math.round(lightTintVal * 100)}
               </span>
             </div>
             <div className="flex items-center justify-between gap-2">
-              <span className="text-[10px] text-ui-muted w-14">Rim Glow</span>
+              <span className="text-[10px] text-ui-muted w-14">{t('Rim Glow')}</span>
               <input
                 type="range"
                 min={0}
@@ -945,14 +952,14 @@ export const SphereColorPicker: React.FC<SphereColorPickerProps> = ({
                 value={Math.round(rimIntensityVal * 100)}
                 onChange={(e) => updateLighting({ rimIntensity: Number(e.target.value) / 100 }, true)}
                 className="flex-1"
-                aria-label="Rim Light Intensity"
+                aria-label={t('Rim Light Intensity')}
               />
               <span className="font-ui-mono tabular-nums text-[10px] w-7 text-right text-ui-primary">
                 {Math.round(rimIntensityVal * 100)}
               </span>
             </div>
             <div className="flex items-center justify-between gap-2">
-              <span className="text-[10px] text-ui-muted w-14">Gloss</span>
+              <span className="text-[10px] text-ui-muted w-14">{t('Gloss')}</span>
               <input
                 type="range"
                 min={5}
@@ -960,14 +967,14 @@ export const SphereColorPicker: React.FC<SphereColorPickerProps> = ({
                 value={Math.round((1 - lighting.roughness) * 100)}
                 onChange={(e) => updateLighting({ roughness: 1 - Number(e.target.value) / 100 }, true)}
                 className="flex-1"
-                aria-label="Surface Gloss"
+                aria-label={t('Surface Gloss')}
               />
               <span className="font-ui-mono tabular-nums text-[10px] w-7 text-right text-ui-primary">
                 {Math.round((1 - lighting.roughness) * 100)}
               </span>
             </div>
             <div className="flex items-center justify-between gap-2">
-              <span className="text-[10px] text-ui-muted w-14">Specular</span>
+              <span className="text-[10px] text-ui-muted w-14">{t('Specular')}</span>
               <input
                 type="range"
                 min={0}
@@ -975,14 +982,14 @@ export const SphereColorPicker: React.FC<SphereColorPickerProps> = ({
                 value={Math.round(lighting.specularStrength * 100)}
                 onChange={(e) => updateLighting({ specularStrength: Number(e.target.value) / 100 }, true)}
                 className="flex-1"
-                aria-label="Specular Strength"
+                aria-label={t('Specular Strength')}
               />
               <span className="font-ui-mono tabular-nums text-[10px] w-7 text-right text-ui-primary">
                 {Math.round(lighting.specularStrength * 100)}
               </span>
             </div>
             <div className="flex items-center justify-between gap-2">
-              <span className="text-[10px] text-ui-muted w-14">SSS Glow</span>
+              <span className="text-[10px] text-ui-muted w-14">{t('SSS Glow')}</span>
               <input
                 type="range"
                 min={0}
@@ -990,14 +997,14 @@ export const SphereColorPicker: React.FC<SphereColorPickerProps> = ({
                 value={Math.round(subsurfaceVal * 100)}
                 onChange={(e) => updateLighting({ subsurface: Number(e.target.value) / 100 }, true)}
                 className="flex-1"
-                aria-label="Subsurface Terminator Glow"
+                aria-label={t('Subsurface Terminator Glow')}
               />
               <span className="font-ui-mono tabular-nums text-[10px] w-7 text-right text-ui-primary">
                 {Math.round(subsurfaceVal * 100)}
               </span>
             </div>
             <div className="flex items-center justify-between gap-2">
-              <span className="text-[10px] text-ui-muted w-14">Bounce</span>
+              <span className="text-[10px] text-ui-muted w-14">{t('Bounce')}</span>
               <input
                 type="range"
                 min={0}
@@ -1005,14 +1012,14 @@ export const SphereColorPicker: React.FC<SphereColorPickerProps> = ({
                 value={Math.round(lighting.bounceIntensity * 100)}
                 onChange={(e) => updateLighting({ bounceIntensity: Number(e.target.value) / 100 }, true)}
                 className="flex-1"
-                aria-label="Bounce Light Intensity"
+                aria-label={t('Bounce Light Intensity')}
               />
               <span className="font-ui-mono tabular-nums text-[10px] w-7 text-right text-ui-primary">
                 {Math.round(lighting.bounceIntensity * 100)}
               </span>
             </div>
             <div className="flex items-center justify-between gap-2">
-              <span className="text-[10px] text-ui-muted w-14">Shadow</span>
+              <span className="text-[10px] text-ui-muted w-14">{t('Shadow')}</span>
               <input
                 type="range"
                 min={0}
@@ -1020,7 +1027,7 @@ export const SphereColorPicker: React.FC<SphereColorPickerProps> = ({
                 value={Math.round(lighting.shadowDepth * 100)}
                 onChange={(e) => updateLighting({ shadowDepth: Number(e.target.value) / 100 }, true)}
                 className="flex-1"
-                aria-label="Shadow Depth"
+                aria-label={t('Shadow Depth')}
               />
               <span className="font-ui-mono tabular-nums text-[10px] w-7 text-right text-ui-primary">
                 {Math.round(lighting.shadowDepth * 100)}
@@ -1148,7 +1155,7 @@ export const SphereColorPicker: React.FC<SphereColorPickerProps> = ({
               data-testid={`slot-${id}`}
               aria-pressed={isActive}
               onClick={() => commitState({ ...state, activeSlot: id })}
-              title={`${label} Color (${hex})`}
+              title={t('{label} Color ({hex})', { label: tc('sphereSlot', label), hex })}
               className={`flex items-center justify-center gap-1 px-1 py-1 rounded-ui-xs cursor-pointer transition-colors ${
                 isActive ? 'bg-ui-control-active ring-1 ring-ui-default' : 'hover:bg-ui-control-hover'
               }`}
@@ -1181,7 +1188,7 @@ export const SphereColorPicker: React.FC<SphereColorPickerProps> = ({
           <div
             role="slider"
             tabIndex={0}
-            aria-label={`${activeSlot} hue`}
+            aria-label={t('{slot} hue', { slot: tc('sphereSlotLower', activeSlot) })}
             aria-valuemin={0}
             aria-valuemax={359}
             aria-valuenow={activeHue}
@@ -1212,13 +1219,18 @@ export const SphereColorPicker: React.FC<SphereColorPickerProps> = ({
           </div>
 
           <label
-            title={`Pick exact ${activeSlot} color (${activeSlotHex})`}
+            title={t('Pick exact {slot} color ({hex})', {
+              slot: tc('sphereSlotLower', activeSlot),
+              hex: activeSlotHex,
+            })}
             className="relative w-6 h-6 rounded-ui-xs border border-ui-default shrink-0 cursor-pointer overflow-hidden"
             style={{ backgroundColor: activeSlotHex }}
           >
             <input
               type="color"
-              aria-label={`Pick ${activeSlot} color`}
+              aria-label={t('Pick {slot} color', {
+                slot: tc('sphereSlotLower', activeSlot),
+              })}
               data-testid="sphere-slot-color-input"
               value={activeSlotHex}
               onChange={(e) => {
@@ -1233,7 +1245,7 @@ export const SphereColorPicker: React.FC<SphereColorPickerProps> = ({
         </div>
 
         <MiniBarSlider
-          label={compact ? 'Chm' : 'Chroma'}
+          label={compact ? t('Chm') : t('Chroma')}
           value={activeSlotHsv.s}
           min={0}
           max={1}
@@ -1245,7 +1257,7 @@ export const SphereColorPicker: React.FC<SphereColorPickerProps> = ({
         />
 
         <MiniBarSlider
-          label={compact ? 'Val' : 'Value'}
+          label={compact ? t('Val') : t('Value')}
           value={activeSlotHsv.v}
           min={0}
           max={1}
@@ -1263,7 +1275,7 @@ export const SphereColorPicker: React.FC<SphereColorPickerProps> = ({
       >
         <div className="flex items-center gap-1.5 pb-0.5">
           <select
-            aria-label="Lighting Preset"
+            aria-label={t('Lighting Preset')}
             data-testid="sphere-preset-select"
             defaultValue=""
             onChange={(e) => {
@@ -1275,11 +1287,11 @@ export const SphereColorPicker: React.FC<SphereColorPickerProps> = ({
             className="flex-1 min-w-0 h-5 px-1.5 rounded-ui-xs bg-ui-control hover:bg-ui-control-hover border border-ui-default text-[10px] text-ui-primary outline-none cursor-pointer"
           >
             <option value="" disabled>
-              Lighting Mood Preset...
+              {t('Lighting Mood Preset...')}
             </option>
             {SPHERE_LIGHTING_PRESETS.map((preset) => (
               <option key={preset.id} value={preset.id} className="bg-ui-elevated text-ui-primary">
-                {preset.label}
+                {td(preset.label)}
               </option>
             ))}
           </select>
@@ -1290,8 +1302,8 @@ export const SphereColorPicker: React.FC<SphereColorPickerProps> = ({
               commitState(resetState);
               emitColor(resetState, true);
             }}
-            title="Reset Lighting & Colors"
-            aria-label="Reset Lighting"
+            title={t('Reset Lighting & Colors')}
+            aria-label={t('Reset Lighting')}
             className="w-5 h-5 rounded-ui-xs flex items-center justify-center bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-ui-icon-muted hover:text-ui-primary cursor-pointer shrink-0 transition-colors"
           >
             <RotateCcw className="w-2.5 h-2.5" />
@@ -1299,7 +1311,7 @@ export const SphereColorPicker: React.FC<SphereColorPickerProps> = ({
         </div>
 
         <MiniBarSlider
-          label="Light"
+          label={tc('sphere', 'Light')}
           value={lighting.lightIntensity}
           min={0.1}
           max={2.8}
@@ -1311,7 +1323,7 @@ export const SphereColorPicker: React.FC<SphereColorPickerProps> = ({
         />
 
         <MiniBarSlider
-          label={compact ? 'Amb' : 'Ambient'}
+          label={compact ? t('Amb') : t('Ambient')}
           value={ambientVal}
           min={0}
           max={1.0}
@@ -1323,7 +1335,7 @@ export const SphereColorPicker: React.FC<SphereColorPickerProps> = ({
         />
 
         <MiniBarSlider
-          label={compact ? 'Ctr' : 'Contrast'}
+          label={compact ? t('Ctr') : t('Contrast')}
           value={lighting.contrast}
           min={0.4}
           max={2.2}
@@ -1335,7 +1347,7 @@ export const SphereColorPicker: React.FC<SphereColorPickerProps> = ({
         />
 
         <MiniBarSlider
-          label="Sat"
+          label={t('Sat')}
           value={lighting.saturation}
           min={0}
           max={1.8}
@@ -1349,14 +1361,18 @@ export const SphereColorPicker: React.FC<SphereColorPickerProps> = ({
               type="button"
               onClick={handleToggleBw}
               data-testid="sphere-bw-toggle"
-              title={isBwMode ? 'Restore Color Saturation' : 'Black & White / Grayscale Mode (0% Sat)'}
+              title={
+                isBwMode
+                  ? t('Restore Color Saturation')
+                  : t('Black & White / Grayscale Mode (0% Sat)')
+              }
               className={`px-1.5 py-0.5 rounded-ui-xs text-[9px] font-ui-mono font-semibold cursor-pointer transition-colors shrink-0 ${
                 isBwMode
                   ? 'bg-ui-accent text-ui-accent-contrast'
                   : 'bg-ui-control border border-ui-subtle text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover'
               }`}
             >
-              B&amp;W
+              {t('B&W')}
             </button>
           }
         />
@@ -1369,7 +1385,7 @@ export const SphereColorPicker: React.FC<SphereColorPickerProps> = ({
         <button
           type="button"
           onClick={() => handleCopy('hex')}
-          title="Copy HEX"
+          title={t('Copy HEX')}
           data-testid="sphere-output-hex"
           className="flex items-center gap-1.5 px-2 py-0.5 rounded-ui-xs bg-ui-input hover:bg-ui-control-hover border border-ui-subtle text-ui-primary cursor-pointer transition-colors"
         >
@@ -1384,7 +1400,7 @@ export const SphereColorPicker: React.FC<SphereColorPickerProps> = ({
         <button
           type="button"
           onClick={() => handleCopy('rgb')}
-          title="Copy RGB"
+          title={t('Copy RGB')}
           data-testid="sphere-output-rgb"
           className="flex items-center gap-1.5 px-2 py-0.5 rounded-ui-xs bg-ui-input hover:bg-ui-control-hover border border-ui-subtle text-ui-secondary hover:text-ui-primary cursor-pointer transition-colors truncate"
         >
@@ -1456,6 +1472,7 @@ export const SphereColorPickerModal: React.FC<SphereColorPickerModalProps> = ({
   blocking = false,
   ...pickerProps
 }) => {
+  const { t } = useI18n();
   const [panelWidth, setPanelWidth] = useState<number>(() => loadSavedFloatWidth());
   const [pos, setPos] = useState<{ x: number; y: number }>(() => loadSavedFloatPos(panelWidth));
   const [isCollapsed, setIsCollapsed] = useState(false);
@@ -1467,6 +1484,7 @@ export const SphereColorPickerModal: React.FC<SphereColorPickerModalProps> = ({
   useEffect(() => {
     if (!isOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
       if (e.key === 'Escape') {
         e.stopPropagation();
         onClose();
@@ -1582,7 +1600,7 @@ export const SphereColorPickerModal: React.FC<SphereColorPickerModalProps> = ({
       onPointerDown={onClose}
       role="dialog"
       aria-modal="true"
-      aria-label="3D Sphere Color Picker"
+      aria-label={t('3D Sphere Color Picker')}
     >
       <SphereColorPicker
         {...pickerProps}
@@ -1597,7 +1615,7 @@ export const SphereColorPickerModal: React.FC<SphereColorPickerModalProps> = ({
       style={{ left: pos.x, top: pos.y, width: panelWidth }}
       role="dialog"
       aria-modal="false"
-      aria-label="3D Sphere Color Picker"
+      aria-label={t('3D Sphere Color Picker')}
       className="fixed z-[95] pointer-events-auto"
     >
       <div className="relative">
@@ -1615,7 +1633,7 @@ export const SphereColorPickerModal: React.FC<SphereColorPickerModalProps> = ({
         {!isCollapsed && (
           <div
             onPointerDown={handleResizeStart}
-            title="Drag to resize"
+            title={t('Drag to resize')}
             className="absolute bottom-0.5 right-0.5 w-3 h-3 cursor-nwse-resize opacity-35 hover:opacity-80 transition-opacity"
             style={{
               background:

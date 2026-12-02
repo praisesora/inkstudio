@@ -45,6 +45,7 @@ import {
   ImpastoWetEdgeTab,
   NaturalPaintMixingTab,
 } from './brushStudio/BrushStudioTabsSecondary';
+import { isImeComposing, useI18n } from '../i18n';
 
 type StudioTabId =
   | 'shape'
@@ -78,6 +79,7 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
   onClose,
   showToast,
 }) => {
+  const { t, tc, td } = useI18n();
   const brushSettings = useToolStore((s) => s.brushSettings);
   const activePreset = useToolStore((s) => s.activePresetId) || DEFAULT_BRUSH_PRESET_ID;
 
@@ -98,6 +100,7 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
   useEffect(() => {
     if (!isOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
       if (e.key === 'Escape') {
         e.stopPropagation();
         onClose();
@@ -129,8 +132,8 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
 
   const handleSaveAsNewPreset = async (suffix: string = '') => {
     const live = useToolStore.getState().brushSettings;
-    const baseName = (brushName || live.brushName || 'Custom Brush').trim();
-    const finalName = suffix ? `${baseName} ${suffix}` : baseName;
+    const baseName = td(brushName || live.brushName || t('Custom Brush')).trim();
+    const finalName = suffix === 'Copy' ? t('{name} Copy', { name: baseName }) : suffix ? `${baseName} ${suffix}` : baseName;
     const id = `inkb-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
     const exported = buildExportableBrush(activePreset, getCachedCustomBrushes(), live);
     const newBrush: CspBrush = {
@@ -150,7 +153,7 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
       ...prepared,
       preset: newBrush.id,
     });
-    showToast?.(`Saved preset "${finalName}"`);
+    showToast?.(t('Saved preset "{name}"', { name: finalName }));
   };
 
   const handleResetDefault = () => {
@@ -160,7 +163,7 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
       ...restored,
       preset: activePreset,
     });
-    showToast?.('Brush reset to default');
+    showToast?.(t('Brush reset to default'));
   };
 
   const handleExportInkb = async () => {
@@ -173,9 +176,9 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
         desc: description,
       };
       const res = await exportBrushToInkbFile(exportBrush);
-      if (res.exported) showToast?.(`Exported ${res.fileName}`);
+      if (res.exported) showToast?.(t('Exported {fileName}', { fileName: res.fileName }));
     } catch (err) {
-      showToast?.(err instanceof Error ? err.message : 'Export failed');
+      showToast?.(err instanceof Error ? err.message : t('Export failed'));
     }
   };
 
@@ -187,19 +190,26 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
         const count = parsed.importWarnings.length;
         showToast?.(
           count === 1
-            ? `Imported "${parsed.name}" (Notice: ${parsed.importWarnings[0]})`
-            : `Imported "${parsed.name}" with ${count} CSP import notices`
+            ? t('Imported "{name}" (Notice: {notice})', {
+                name: parsed.name,
+                notice: parsed.importWarnings[0],
+              })
+            : t('Imported "{name}" with {count} CSP import notices', {
+                name: parsed.name,
+                count,
+              })
         );
       } else {
-        showToast?.(`Imported "${parsed.name}"`);
+        showToast?.(t('Imported "{name}"', { name: parsed.name }));
       }
     } catch (err) {
-      showToast?.(err instanceof Error ? err.message : 'Import failed');
+      showToast?.(err instanceof Error ? err.message : t('Import failed'));
     }
   };
 
   if (!isOpen) return null;
 
+  const displayBrushName = td(brushName, 'brushName');
   const isTabFeatureActive = (tabId: StudioTabId): boolean => {
     switch (tabId) {
       case 'texture':
@@ -219,7 +229,7 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
     <div
       role="dialog"
       aria-modal="true"
-      aria-label={`Brush Studio — ${brushName}`}
+      aria-label={t('Brush Studio — {name}', { name: displayBrushName })}
       data-testid="brush-studio-modal"
       className="fixed inset-0 z-50 bg-ui-overlay flex items-center justify-center p-4 select-none"
       onPointerDown={(e) => {
@@ -235,15 +245,15 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
             </div>
             <div className="flex items-baseline gap-2 min-w-0">
               <span className="text-[10px] font-ui-mono uppercase tracking-[0.1em] text-ui-muted shrink-0">
-                Brush Studio
+                {t('Brush Studio')}
               </span>
               <span className="text-ui-disabled shrink-0">/</span>
               <h2 className="text-[13px] font-medium tracking-tight truncate text-ui-primary">
-                {brushName}
+                {displayBrushName}
               </h2>
             </div>
             <span className="text-[9.5px] font-ui-mono px-1.5 py-0.5 rounded-ui-xs bg-ui-input border border-ui-subtle text-ui-secondary uppercase shrink-0">
-              {brushSettings.renderMode ?? 'stamp'}
+              {tc('renderMode', brushSettings.renderMode ?? 'stamp')}
             </span>
           </div>
 
@@ -252,7 +262,7 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
               size="sm"
               variant="subtle"
               onClick={handleResetDefault}
-              title="Reset brush to default"
+              title={t('Reset brush to default')}
               icon={<RotateCcw className="w-3.5 h-3.5" />}
             />
             <button
@@ -260,12 +270,12 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
               onClick={() => handleSaveAsNewPreset()}
               className="h-[var(--ui-control-height)] px-3 rounded-ui-sm bg-ui-accent text-ui-accent-contrast hover:opacity-90 text-[11px] font-medium transition-opacity cursor-pointer"
             >
-              Save New Preset
+              {t('Save New Preset')}
             </button>
             <IconButton
               size="sm"
               onClick={onClose}
-              title="Close Brush Studio (Esc)"
+              title={t('Close Brush Studio (Esc)')}
               icon={<X className="w-4 h-4" />}
             />
           </div>
@@ -275,12 +285,13 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
         <div className="flex-1 flex min-h-0">
           {/* Left Category Navigation Rail */}
           <nav
-            aria-label="Brush Studio Sections"
+            aria-label={t('Brush Studio Sections')}
             className="w-[164px] bg-ui-header border-r border-ui-subtle p-1.5 space-y-0.5 shrink-0 overflow-y-auto"
           >
             {STUDIO_TABS.map((tab) => {
               const selected = activeTab === tab.id;
               const featureOn = isTabFeatureActive(tab.id);
+              const tabLabel = t(tab.label);
               return (
                 <button
                   key={tab.id}
@@ -304,11 +315,11 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
                     <span className={selected ? 'text-ui-accent shrink-0' : 'text-ui-icon-muted shrink-0'}>
                       {tab.icon}
                     </span>
-                    <span className="truncate">{tab.label}</span>
+                    <span className="truncate">{tabLabel}</span>
                   </span>
                   {featureOn && (
                     <span
-                      aria-label={`${tab.label} active`}
+                      aria-label={t('{label} active', { label: tabLabel })}
                       className="w-1.5 h-1.5 rounded-full bg-ui-accent shrink-0"
                     />
                   )}

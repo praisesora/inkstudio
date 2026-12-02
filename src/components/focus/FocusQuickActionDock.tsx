@@ -11,6 +11,7 @@ import {
   renderCommandIcon,
 } from '../CommandBar';
 import { FocusGripDots, getFocusHudSurfaceStyle, useFocusHudDrag } from './focusHudUtils';
+import { isImeComposing, useI18n } from '../../i18n';
 
 export interface FocusQuickActionDockProps {
   commandHandlers: WorkspaceCommandHandlers;
@@ -24,6 +25,7 @@ const POPOVER_EST_HEIGHT = 336;
 
 export const FocusQuickActionDock: React.FC<FocusQuickActionDockProps> = React.memo(
   ({ commandHandlers, floatingOpacity, isAutoFaded, customPosition }) => {
+    const { t, td } = useI18n();
     const quickActionIds = useWorkspaceStore((s) => s.focusHud.quickActionIds);
     const palettesHidden = useWorkspaceStore((s) => s.palettesHidden);
     const quickBrushVisible = useWorkspaceStore((s) => s.quickBrushPanel.visible);
@@ -93,6 +95,7 @@ export const FocusQuickActionDock: React.FC<FocusQuickActionDockProps> = React.m
         setCustomizeOpen(false);
       };
       const handleKey = (e: KeyboardEvent) => {
+        if (isImeComposing(e)) return;
         if (e.key === 'Escape') {
           e.stopPropagation();
           setCustomizeOpen(false);
@@ -135,7 +138,7 @@ export const FocusQuickActionDock: React.FC<FocusQuickActionDockProps> = React.m
         <div
           ref={dockRef}
           role="toolbar"
-          aria-label="Focus Quick Actions"
+          aria-label={t('Focus Quick Actions')}
           data-testid="focus-quick-action-dock"
           data-anchor-side={isFixed ? 'custom' : 'bottom-center'}
           data-hud-blur={floatingOpacity < 0.98 ? 'true' : 'false'}
@@ -152,7 +155,7 @@ export const FocusQuickActionDock: React.FC<FocusQuickActionDockProps> = React.m
             data-testid="focus-quick-action-drag-handle"
             onPointerDown={handleStartDrag}
             onDoubleClick={handleResetWidgetPosition}
-            title="Drag to move Quick Action Dock · Double-click to recenter"
+            title={t('Drag to move Quick Action Dock · Double-click to recenter')}
             className="group h-full px-1 flex items-center justify-center cursor-grab active:cursor-grabbing shrink-0"
           >
             <FocusGripDots orientation="vertical" />
@@ -173,6 +176,7 @@ export const FocusQuickActionDock: React.FC<FocusQuickActionDockProps> = React.m
                 quickBrushVisible,
                 activeTool
               );
+              const label = td(entry.label);
               return (
                 <button
                   key={cmdId}
@@ -180,8 +184,8 @@ export const FocusQuickActionDock: React.FC<FocusQuickActionDockProps> = React.m
                   data-testid={`focus-quick-action-${cmdId}`}
                   disabled={disabled}
                   onClick={() => executeWorkspaceCommand(cmdId, commandHandlers)}
-                  title={`${entry.label}${entry.shortcut ? ` (${entry.shortcut})` : ''}`}
-                  aria-label={entry.label}
+                  title={`${label}${entry.shortcut ? ` (${entry.shortcut})` : ''}`}
+                  aria-label={label}
                   aria-pressed={active || undefined}
                   className={`w-7 h-7 rounded-full flex items-center justify-center transition-colors shrink-0 ${
                     disabled
@@ -204,9 +208,9 @@ export const FocusQuickActionDock: React.FC<FocusQuickActionDockProps> = React.m
             ref={customizeBtnRef}
             type="button"
             data-testid="focus-quick-action-customize-btn"
-            aria-label="Customize Quick Action Dock"
+            aria-label={t('Customize Quick Action Dock')}
             aria-expanded={customizeOpen}
-            title="Customize Quick Actions"
+            title={t('Customize Quick Actions')}
             onClick={() => {
               setCustomizeOpen((prev) => {
                 if (!prev) {
@@ -233,7 +237,7 @@ export const FocusQuickActionDock: React.FC<FocusQuickActionDockProps> = React.m
             <div
               ref={popoverRef}
               role="dialog"
-              aria-label="Customize Focus Quick Actions"
+              aria-label={t('Customize Focus Quick Actions')}
               data-testid="focus-quick-action-customize-popover"
               onPointerDown={(e) => e.stopPropagation()}
               onWheel={(e) => e.stopPropagation()}
@@ -247,22 +251,22 @@ export const FocusQuickActionDock: React.FC<FocusQuickActionDockProps> = React.m
               className="rounded-ui-md bg-ui-elevated border border-ui-default shadow-ui-popover p-2 text-[11px] text-ui-primary select-none"
             >
               <div className="flex items-center justify-between pb-1.5 mb-1.5 border-b border-ui-subtle">
-                <span className="font-medium text-xs">Quick Action Dock</span>
+                <span className="font-medium text-xs">{t('Quick Action Dock')}</span>
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
                     data-testid="focus-quick-action-reset-btn"
                     onClick={() => workspaceStoreActions.resetFocusQuickActions()}
-                    title="Reset to default focus actions"
+                    title={t('Reset to default focus actions')}
                     className="text-[10px] text-ui-muted hover:text-ui-primary flex items-center gap-0.5 cursor-pointer"
                   >
                     <RotateCcw className="w-2.5 h-2.5" />
-                    <span>Reset</span>
+                    <span>{t('Reset')}</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => setCustomizeOpen(false)}
-                    aria-label="Close customize popover"
+                    aria-label={t('Close customize popover')}
                     className="w-4 h-4 rounded-ui-xs flex items-center justify-center text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover cursor-pointer"
                   >
                     <X className="w-3 h-3" />
@@ -274,7 +278,7 @@ export const FocusQuickActionDock: React.FC<FocusQuickActionDockProps> = React.m
               {quickActionIds.length > 0 && (
                 <div className="mb-2 space-y-0.5 max-h-28 overflow-y-auto">
                   <div className="text-[9.5px] uppercase tracking-wider text-ui-muted px-1 mb-0.5 tabular-nums">
-                    Active ({quickActionIds.length})
+                    {t('Active ({count})', { count: quickActionIds.length })}
                   </div>
                   {quickActionIds.map((cid, idx) => {
                     const entry = catalogById.get(cid);
@@ -286,14 +290,14 @@ export const FocusQuickActionDock: React.FC<FocusQuickActionDockProps> = React.m
                       >
                         <div className="flex items-center gap-1.5 min-w-0">
                           {renderCommandIcon(cid, palettesHidden)}
-                          <span className="truncate text-[10.5px]">{entry.label}</span>
+                          <span className="truncate text-[10.5px]">{td(entry.label)}</span>
                         </div>
                         <div className="flex items-center gap-0.5 shrink-0">
                           <button
                             type="button"
                             disabled={idx === 0}
                             onClick={() => workspaceStoreActions.moveFocusQuickAction(cid, -1)}
-                            title="Move left"
+                            title={t('Move left')}
                             className="p-0.5 text-ui-muted hover:text-ui-primary disabled:opacity-25 cursor-pointer"
                           >
                             <ChevronLeft className="w-3 h-3" />
@@ -302,7 +306,7 @@ export const FocusQuickActionDock: React.FC<FocusQuickActionDockProps> = React.m
                             type="button"
                             disabled={idx === quickActionIds.length - 1}
                             onClick={() => workspaceStoreActions.moveFocusQuickAction(cid, 1)}
-                            title="Move right"
+                            title={t('Move right')}
                             className="p-0.5 text-ui-muted hover:text-ui-primary disabled:opacity-25 cursor-pointer"
                           >
                             <ChevronRight className="w-3 h-3" />
@@ -310,7 +314,7 @@ export const FocusQuickActionDock: React.FC<FocusQuickActionDockProps> = React.m
                           <button
                             type="button"
                             onClick={() => toggleAction(cid)}
-                            title="Remove"
+                            title={t('Remove')}
                             className="p-0.5 text-ui-muted hover:text-ui-danger cursor-pointer"
                           >
                             <X className="w-3 h-3" />
@@ -324,7 +328,7 @@ export const FocusQuickActionDock: React.FC<FocusQuickActionDockProps> = React.m
 
               {/* All COMMAND_CATALOG Entries */}
               <div className="text-[9.5px] uppercase tracking-wider text-ui-muted px-1 mb-0.5">
-                Available Commands
+                {t('Available Commands')}
               </div>
               <div className="max-h-40 overflow-y-auto space-y-0.5">
                 {COMMAND_CATALOG.map((entry) => {
@@ -343,7 +347,7 @@ export const FocusQuickActionDock: React.FC<FocusQuickActionDockProps> = React.m
                     >
                       <span className="flex items-center gap-1.5 min-w-0">
                         {renderCommandIcon(entry.id, palettesHidden)}
-                        <span className="truncate text-[10.5px]">{entry.label}</span>
+                        <span className="truncate text-[10.5px]">{td(entry.label)}</span>
                       </span>
                       {pinned && <Check className="w-3 h-3 text-ui-accent shrink-0" />}
                     </button>

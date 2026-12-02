@@ -60,6 +60,7 @@ import { Csp3DToolbar } from './Csp3DToolbar';
 import { LTExtractionModal, LTPreviewBuffers } from './LTExtractionModal';
 import { Primitive3DIcon } from './Primitive3DIcon';
 import { Upload, Box } from 'lucide-react';
+import { isImeComposing, useI18n } from '../i18n';
 
 export type ShadingMode = Shading3DMode;
 export type GizmoMode = 'none' | 'rotate' | 'translate' | 'scale';
@@ -129,6 +130,7 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
   perspectiveRuler,
   onUpdatePerspectiveRuler,
 }) => {
+  const { t, td } = useI18n();
   const mountRef = useRef<HTMLDivElement | null>(null);
   const canvasHostRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -782,7 +784,7 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
         preserveDrawingBuffer: true,
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unable to initialize 3D WebGL context.';
+      const msg = err instanceof Error ? err.message : t('Unable to initialize 3D WebGL context.');
       console.error('[3D] Renderer initialization failed:', err);
       setWebglError(msg);
       return;
@@ -1634,7 +1636,7 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
       const reportLoadError = (kindLabel: string, err: unknown) => {
         console.error(`[3D] ${kindLabel} load error:`, err);
         if (loadRequestIdRef.current === requestId) {
-          uiStoreActions.showToast(`Failed to load 3D model "${file.name}".`);
+          uiStoreActions.showToast(t('Failed to load 3D model "{name}".', { name: file.name }));
         }
       };
 
@@ -1674,7 +1676,7 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
           });
       }
     },
-    [attachNormalizedObject, clearCurrentModel]
+    [attachNormalizedObject, clearCurrentModel, t]
   );
 
   // Select IK target limb (either from clicking sphere on canvas or clicking button in inspector)
@@ -1809,7 +1811,9 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
         const modelDisplayName = s.loadedModelName
           ? s.loadedModelName.replace(/\.[^/.]+$/, '')
           : '3D Model';
-        const targetFolderName = settings?.folderName?.trim() || `3D Extraction [${modelDisplayName}]`;
+        const targetFolderName =
+          settings?.folderName?.trim() ||
+          t('3D Extraction [{name}]', { name: td(modelDisplayName) });
 
         await bake3DToLineAndTone({
           scene: sceneRef.current,
@@ -1846,7 +1850,7 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
         }
       }
     },
-    [dimensions, onClose, onInsertRasterLayer, setHelpersVisible]
+    [dimensions, onClose, onInsertRasterLayer, setHelpersVisible, t, td]
   );
 
   // Bake 3D view into a standard 2D Raster Layer
@@ -1863,7 +1867,9 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
           camera: cameraRef.current,
           dimensions,
           activeRenderer: rendererRef.current,
-          layerName: s.loadedModelName ? `3D (${s.loadedModelName})` : '3D Model',
+          layerName: s.loadedModelName
+            ? t('3D ({name})', { name: td(s.loadedModelName) })
+            : t('3D Model'),
           opacity: s.opacity,
           blendMode: 'normal',
           disposeOnComplete: false,
@@ -1885,7 +1891,7 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
         setHelpersVisible(true);
       }
     },
-    [dimensions, onBakeSuccess, onClose, onInsertRasterLayer, setHelpersVisible]
+    [dimensions, onBakeSuccess, onClose, onInsertRasterLayer, setHelpersVisible, t, td]
   );
 
   // Register imperative bridge for ToolPropertyInspector & Global Ctrl+Z / Ctrl+Y
@@ -1989,6 +1995,7 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
   useEffect(() => {
     if (!isOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
       if (activeToolRef.current !== '3d' || !modelRootRef.current) return;
       const target = e.target as HTMLElement | null;
       if (
@@ -2290,14 +2297,14 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
         {webglError && (
           <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
             <div className="bg-ui-floating border border-ui-danger/50 rounded-ui-lg px-5 py-4 flex flex-col items-center space-y-2.5 pointer-events-auto shadow-ui-popover text-center max-w-xs">
-              <p className="text-xs font-medium text-ui-danger">3D Viewport Unavailable</p>
+              <p className="text-xs font-medium text-ui-danger">{t('3D Viewport Unavailable')}</p>
               <p className="text-[11px] text-ui-muted break-words">{webglError}</p>
               <button
                 type="button"
                 onClick={onClose}
                 className="px-3 py-1 bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-ui-primary rounded-ui-sm text-xs transition-colors cursor-pointer"
               >
-                Close
+                {t('Close')}
               </button>
             </div>
           </div>
@@ -2314,9 +2321,9 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
                 <Box className="w-5 h-5" />
               </div>
               <div>
-                <p className="text-xs font-medium text-ui-primary">3D Reference Stage</p>
+                <p className="text-xs font-medium text-ui-primary">{t('3D Reference Stage')}</p>
                 <p className="text-[11px] text-ui-muted mt-1">
-                  Drag &amp; drop a .glb, .gltf, or .obj model onto the canvas, or create a primitive.
+                  {t('Drag & drop a .glb, .gltf, or .obj model onto the canvas, or create a primitive.')}
                 </p>
               </div>
               <button
@@ -2325,11 +2332,11 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
                 className="w-full flex items-center justify-center gap-1.5 px-3 py-1.5 bg-ui-accent text-ui-accent-contrast hover:opacity-90 rounded-ui-sm text-xs font-medium transition-opacity cursor-pointer"
               >
                 <Upload className="w-3.5 h-3.5" />
-                <span>Import 3D Model</span>
+                <span>{t('Import 3D Model')}</span>
               </button>
               <div className="w-full pt-2 border-t border-ui-subtle space-y-1.5">
                 <p className="text-[10px] uppercase tracking-wider text-ui-muted">
-                  Create Primitive
+                  {t('Create Primitive')}
                 </p>
                 <div className="grid grid-cols-5 gap-1">
                   {PRIMITIVE_3D_ITEMS.map((item) => (
@@ -2337,12 +2344,12 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
                       key={item.type}
                       type="button"
                       onClick={() => createPrimitive(item.type)}
-                      title={item.description}
+                      title={td(item.description)}
                       data-testid={`empty-3d-primitive-${item.type}`}
                       className="flex flex-col items-center justify-center gap-1 py-1.5 px-1 rounded-ui-xs bg-ui-input hover:bg-ui-control-hover border border-ui-subtle text-ui-secondary hover:text-ui-primary transition-colors cursor-pointer"
                     >
                       <Primitive3DIcon type={item.type} className="w-4 h-4 text-ui-accent" />
-                      <span className="text-[9px] leading-none">{item.label}</span>
+                      <span className="text-[9px] leading-none">{td(item.label)}</span>
                     </button>
                   ))}
                 </div>

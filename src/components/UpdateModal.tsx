@@ -18,6 +18,7 @@ import {
   parseChangelogSections,
 } from '../utils/changelog';
 import { ChangelogBox } from './ChangelogBox';
+import { isImeComposing, useI18n } from '../i18n';
 
 export interface UpdateModalProps {
   hasActiveCollabSession: boolean;
@@ -28,21 +29,11 @@ function formatMegabytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function formatReleaseDate(raw: string | null): string | null {
-  if (!raw) return null;
-  const parsed = new Date(raw);
-  if (Number.isNaN(parsed.getTime())) return raw;
-  return parsed.toLocaleDateString(undefined, {
-    year: 'numeric',
-    month: 'short',
-    day: 'numeric',
-  });
-}
-
 export const UpdateModal: React.FC<UpdateModalProps> = ({
   hasActiveCollabSession,
   onSaveFirst,
 }) => {
+  const { t, formatDate } = useI18n();
   const isModalOpen = useUpdaterStore((s) => s.isModalOpen);
   const status = useUpdaterStore((s) => s.status);
   const currentVersion = useUpdaterStore((s) => s.currentVersion);
@@ -69,7 +60,9 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
 
   const isBusy = status === 'downloading' || status === 'ready';
   const hasSafetyRisk = hasUnsavedChanges || hasActiveCollabSession;
-  const formattedDate = formatReleaseDate(releaseDate);
+  const formattedDate = releaseDate
+    ? formatDate(releaseDate, { year: 'numeric', month: 'short', day: 'numeric' })
+    : null;
 
   const handleClose = () => {
     if (isBusy) return;
@@ -106,10 +99,18 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
     updaterService.skipAvailableVersion();
   };
 
-  const safetyWarningParts: string[] = [];
-  if (hasUnsavedChanges) safetyWarningParts.push('unsaved changes');
-  if (hasActiveCollabSession) safetyWarningParts.push('an active multiplayer session');
-  const safetyWarningLabel = safetyWarningParts.join(' and ');
+  const safetyWarningMessage =
+    hasUnsavedChanges && hasActiveCollabSession
+      ? t(
+          'You have unsaved changes and an active multiplayer session — save your work before installing, because Ink Studio will restart.'
+        )
+      : hasUnsavedChanges
+        ? t(
+            'You have unsaved changes — save your work before installing, because Ink Studio will restart.'
+          )
+        : t(
+            'You have an active multiplayer session — save your work before installing, because Ink Studio will restart.'
+          );
 
   return (
     <div
@@ -119,6 +120,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
       className="fixed inset-0 z-50 flex items-center justify-center bg-ui-overlay p-4 select-none"
       onClick={handleClose}
       onKeyDown={(e) => {
+        if (isImeComposing(e)) return;
         if (e.key === 'Escape' && !isBusy) {
           handleClose();
         }
@@ -133,7 +135,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
           <div className="flex items-center gap-2">
             <ArrowDownToLine className="w-3.5 h-3.5 text-ui-accent" />
             <span id="update-modal-title" className="text-xs font-medium text-ui-primary">
-              Software Update
+              {t('Software Update')}
             </span>
           </div>
           {!isBusy && (
@@ -141,8 +143,8 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
               type="button"
               onClick={handleClose}
               className="w-6 h-6 rounded-ui-sm flex items-center justify-center text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover transition-colors cursor-pointer"
-              title="Close (Esc)"
-              aria-label="Close update modal"
+              title={t('Close (Esc)')}
+              aria-label={t('Close update modal')}
             >
               <X className="w-3.5 h-3.5" />
             </button>
@@ -156,10 +158,10 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
               <Loader2 className="w-6 h-6 text-ui-accent animate-spin" />
               <div className="space-y-1">
                 <div className="text-xs font-medium text-ui-primary">
-                  Checking for updates...
+                  {t('Checking for updates...')}
                 </div>
                 <div className="text-[11px] text-ui-muted font-ui-mono tabular-nums">
-                  Current version: v{currentVersion}
+                  {t('Current version: v{version}', { version: currentVersion })}
                 </div>
               </div>
             </div>
@@ -172,10 +174,10 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
               </div>
               <div className="space-y-1">
                 <div className="text-xs font-medium text-ui-primary">
-                  Ink Studio is up to date
+                  {t('Ink Studio is up to date')}
                 </div>
                 <div className="text-[11px] text-ui-muted font-ui-mono tabular-nums">
-                  v{currentVersion} is the latest available version.
+                  {t('v{version} is the latest available version.', { version: currentVersion })}
                 </div>
               </div>
             </div>
@@ -187,10 +189,10 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                 <AlertTriangle className="w-4 h-4 text-ui-danger shrink-0 mt-0.5" />
                 <div className="space-y-1 min-w-0">
                   <div className="text-xs font-medium text-ui-primary">
-                    Update check failed
+                    {t('Update check failed')}
                   </div>
                   <div className="text-[11px] text-ui-muted break-words">
-                    {errorMessage || 'Unable to reach the update server.'}
+                    {errorMessage || t('Unable to reach the update server.')}
                   </div>
                 </div>
               </div>
@@ -200,10 +202,10 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
           {status === 'idle' && (
             <div className="py-6 flex flex-col items-center justify-center gap-2 text-center">
               <div className="text-xs font-medium text-ui-primary">
-                Check for Ink Studio updates
+                {t('Check for Ink Studio updates')}
               </div>
               <div className="text-[11px] text-ui-muted font-ui-mono tabular-nums">
-                Installed version: v{currentVersion}
+                {t('Installed version: v{version}', { version: currentVersion })}
               </div>
             </div>
           )}
@@ -214,7 +216,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
               <div className="p-3.5 rounded-ui-md bg-ui-header border border-ui-subtle flex items-center justify-between gap-3">
                 <div className="space-y-0.5">
                   <div className="text-[10px] uppercase tracking-wider text-ui-muted">
-                    Version Update
+                    {t('Version Update')}
                   </div>
                   <div className="flex items-center gap-2 font-ui-mono tabular-nums text-xs">
                     <span className="text-ui-muted">v{currentVersion}</span>
@@ -233,7 +235,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
 
               {/* Scrollable release notes (structured Markdown or plain-text fallback) */}
               <div className="space-y-1.5">
-                <div className="text-[11px] font-medium text-ui-primary">Release Notes</div>
+                <div className="text-[11px] font-medium text-ui-primary">{t('Release Notes')}</div>
                 {(() => {
                   const rawNotes = releaseNotes?.trim() || '';
                   if (rawNotes && hasStructuredChangelogMarkdown(rawNotes)) {
@@ -254,7 +256,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                   return (
                     <div className="bg-ui-header rounded-ui-md p-3 max-h-44 overflow-y-auto border border-ui-subtle select-text">
                       <pre className="whitespace-pre-wrap break-words font-ui-sans text-[11px] leading-relaxed text-ui-secondary">
-                        {rawNotes || 'Bug fixes and performance improvements.'}
+                        {rawNotes || t('Bug fixes and performance improvements.')}
                       </pre>
                     </div>
                   );
@@ -268,8 +270,8 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                     <span className="text-ui-primary font-medium flex items-center gap-1.5">
                       <Loader2 className="w-3.5 h-3.5 text-ui-accent animate-spin" />
                       {status === 'ready'
-                        ? 'Installing update & restarting...'
-                        : 'Downloading update...'}
+                        ? t('Installing update & restarting...')
+                        : t('Downloading update...')}
                     </span>
                     <span className="font-ui-mono tabular-nums text-ui-muted">
                       {totalBytes
@@ -301,12 +303,11 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                   <div className="space-y-1 text-[11px]">
                     <div className="font-medium text-ui-warning">
                       {confirmingGuard
-                        ? 'Confirm Restart Before Installing'
-                        : 'Active Work Detected'}
+                        ? t('Confirm Restart Before Installing')
+                        : t('Active Work Detected')}
                     </div>
                     <p className="text-ui-secondary leading-relaxed">
-                      You have {safetyWarningLabel} — save your work before installing, because Ink
-                      Studio will restart.
+                      {safetyWarningMessage}
                     </p>
                   </div>
                 </div>
@@ -325,7 +326,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                   onClick={() => setConfirmingGuard(false)}
                   className="px-2.5 py-1.5 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-ui-secondary hover:text-ui-primary transition-colors cursor-pointer"
                 >
-                  Back
+                  {t('Back')}
                 </button>
                 <div className="flex items-center gap-2">
                   {hasUnsavedChanges && onSaveFirst && (
@@ -335,7 +336,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                       className="flex items-center gap-1.5 px-3 py-1.5 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-default text-ui-primary font-medium transition-colors cursor-pointer"
                     >
                       <Save className="w-3.5 h-3.5" />
-                      <span>Save First</span>
+                      <span>{t('Save First')}</span>
                     </button>
                   )}
                   <button
@@ -344,7 +345,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                     className="flex items-center gap-1.5 px-3 py-1.5 rounded-ui-sm bg-ui-warning/20 hover:bg-ui-warning/30 border border-ui-warning/50 text-ui-warning font-semibold transition-colors cursor-pointer"
                   >
                     <ArrowDownToLine className="w-3.5 h-3.5" />
-                    <span>Install &amp; Restart Anyway</span>
+                    <span>{t('Install & Restart Anyway')}</span>
                   </button>
                 </div>
               </>
@@ -355,7 +356,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                   onClick={handleSkipVersion}
                   className="px-2.5 py-1.5 rounded-ui-sm text-[11px] text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover transition-colors cursor-pointer"
                 >
-                  Skip This Version
+                  {t('Skip This Version')}
                 </button>
                 <div className="flex items-center gap-2">
                   <button
@@ -363,7 +364,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                     onClick={handleLater}
                     className="px-3 py-1.5 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-default text-ui-primary transition-colors cursor-pointer"
                   >
-                    Later
+                    {t('Later')}
                   </button>
                   <button
                     type="button"
@@ -371,14 +372,14 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                     className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-ui-sm bg-ui-accent text-ui-accent-contrast hover:opacity-90 font-medium transition-opacity cursor-pointer"
                   >
                     <ArrowDownToLine className="w-3.5 h-3.5" />
-                    <span>Download &amp; Install</span>
+                    <span>{t('Download & Install')}</span>
                   </button>
                 </div>
               </>
             )
           ) : status === 'downloading' || status === 'ready' ? (
             <div className="w-full text-right text-[11px] text-ui-muted">
-              Please keep Ink Studio open until the update completes.
+              {t('Please keep Ink Studio open until the update completes.')}
             </div>
           ) : (
             <>
@@ -391,7 +392,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                     className="flex items-center gap-1.5 px-3 py-1.5 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-default text-ui-primary transition-colors cursor-pointer"
                   >
                     <RefreshCw className="w-3 h-3" />
-                    <span>{status === 'error' ? 'Retry' : 'Check Again'}</span>
+                    <span>{status === 'error' ? t('Retry') : t('Check Again')}</span>
                   </button>
                 )}
                 <button
@@ -399,7 +400,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                   onClick={handleClose}
                   className="px-3.5 py-1.5 rounded-ui-sm bg-ui-accent text-ui-accent-contrast hover:opacity-90 font-medium transition-opacity cursor-pointer"
                 >
-                  Close
+                  {t('Close')}
                 </button>
               </div>
             </>

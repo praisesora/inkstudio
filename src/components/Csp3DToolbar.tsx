@@ -26,6 +26,7 @@ import { PRIMITIVE_3D_ITEMS, Primitive3DType } from '../utils/primitives3D';
 import { LightSourceWidget } from './LightSourceWidget';
 import { Primitive3DIcon } from './Primitive3DIcon';
 import { store3DActions, use3DStore } from '../stores';
+import { useI18n } from '../i18n';
 
 export type Csp3DToolMode = Tool3DMode;
 
@@ -105,6 +106,7 @@ export const Csp3DToolbar: React.FC<Csp3DToolbarProps> = ({
   onBakeTo2D,
   onClose,
 }) => {
+  const { t, tc, td } = useI18n();
   const activeMode = use3DStore((s) => s.activeMode);
   const gizmoMode = use3DStore((s) => s.gizmoMode);
   const loadedModelName = use3DStore((s) => s.loadedModelName);
@@ -216,20 +218,22 @@ export const Csp3DToolbar: React.FC<Csp3DToolbarProps> = ({
       >
         <span className="flex items-center gap-1.5 text-ui-secondary">
           <Box className="w-3.5 h-3.5 text-ui-accent" />
-          <span className="max-w-[120px] truncate">{loadedModelName || '3D Reference'}</span>
+          <span className="max-w-[120px] truncate">
+            {loadedModelName ? td(loadedModelName) : t('3D Reference')}
+          </span>
         </span>
         <button
           type="button"
           onClick={onActivate3DTool}
-          title="Switch to 3D Tool (K) to rotate, move, scale, or adjust lighting"
+          title={t('Switch to 3D Tool (K) to rotate, move, scale, or adjust lighting')}
           className="px-2 py-0.5 rounded-full bg-ui-accent text-ui-accent-contrast font-medium hover:opacity-90 transition-opacity cursor-pointer"
         >
-          Edit 3D (K)
+          {t('Edit 3D (K)')}
         </button>
         <button
           type="button"
           onClick={() => store3DActions.toggleReferenceVisible()}
-          title={isReferenceVisible ? 'Hide 3D Reference' : 'Show 3D Reference'}
+          title={isReferenceVisible ? t('Hide 3D Reference') : t('Show 3D Reference')}
           className="p-1 rounded-full text-ui-icon-muted hover:text-ui-primary hover:bg-ui-control-hover transition-colors cursor-pointer"
         >
           {isReferenceVisible ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
@@ -237,7 +241,7 @@ export const Csp3DToolbar: React.FC<Csp3DToolbarProps> = ({
         <button
           type="button"
           onClick={onClose}
-          title="Close 3D Stage"
+          title={t('Close 3D Stage')}
           className="p-1 rounded-full text-ui-icon-muted hover:text-ui-primary hover:bg-ui-control-hover transition-colors cursor-pointer"
         >
           <X className="w-3.5 h-3.5" />
@@ -256,7 +260,7 @@ export const Csp3DToolbar: React.FC<Csp3DToolbarProps> = ({
       <button
         type="button"
         onClick={onTriggerImport}
-        title="Import 3D Model (.glb, .gltf, .obj) — or drag & drop onto canvas"
+        title={t('Import 3D Model (.glb, .gltf, .obj) — or drag & drop onto canvas')}
         className={`flex items-center gap-1 px-2 py-1 rounded-ui-sm text-[11px] border border-ui-subtle transition-colors cursor-pointer max-w-[110px] truncate ${
           loadedModelName
             ? 'bg-ui-control-active text-ui-primary font-medium'
@@ -264,14 +268,14 @@ export const Csp3DToolbar: React.FC<Csp3DToolbarProps> = ({
         }`}
       >
         <Upload className="w-3 h-3 shrink-0 text-ui-accent" />
-        <span className="truncate">{loadedModelName || 'Import 3D'}</span>
+        <span className="truncate">{loadedModelName ? td(loadedModelName) : t('Import 3D')}</span>
       </button>
 
       <div className="relative">
         <button
           type="button"
           onClick={() => setOpenPopover((p) => (p === 'primitives' ? null : 'primitives'))}
-          title="Create 3D Primitive (Cube, Sphere, Capsule, Cylinder, Pyramid)"
+          title={t('Create 3D Primitive (Cube, Sphere, Capsule, Cylinder, Pyramid)')}
           data-testid="toolbar-3d-primitives-btn"
           className={`flex items-center gap-1 px-2 py-1 rounded-ui-sm text-[11px] border transition-colors cursor-pointer ${
             openPopover === 'primitives' || modelKind === 'primitive'
@@ -280,7 +284,7 @@ export const Csp3DToolbar: React.FC<Csp3DToolbarProps> = ({
           }`}
         >
           <Shapes className="w-3 h-3 shrink-0" />
-          <span>Primitives</span>
+          <span>{t('Primitives')}</span>
         </button>
 
         {openPopover === 'primitives' && (
@@ -289,7 +293,7 @@ export const Csp3DToolbar: React.FC<Csp3DToolbarProps> = ({
             className="absolute top-full mt-2 left-0 w-44 bg-ui-elevated border border-ui-default rounded-ui-md p-1.5 shadow-ui-popover z-50 space-y-0.5"
           >
             <div className="px-2 py-1 text-[10px] uppercase tracking-wider text-ui-muted">
-              Create Primitive
+              {t('Create Primitive')}
             </div>
             {PRIMITIVE_3D_ITEMS.map((item) => {
               const isSelected = modelKind === 'primitive' && activePrimitiveType === item.type;
@@ -301,7 +305,7 @@ export const Csp3DToolbar: React.FC<Csp3DToolbarProps> = ({
                     onCreatePrimitive(item.type);
                     setOpenPopover(null);
                   }}
-                  title={item.description}
+                  title={td(item.description)}
                   data-testid={`toolbar-3d-primitive-${item.type}`}
                   className={`w-full flex items-center gap-2 px-2 py-1.5 rounded-ui-xs text-[11px] transition-colors cursor-pointer ${
                     isSelected
@@ -310,7 +314,7 @@ export const Csp3DToolbar: React.FC<Csp3DToolbarProps> = ({
                   }`}
                 >
                   <Primitive3DIcon type={item.type} className="w-3.5 h-3.5 shrink-0" />
-                  <span>{item.label}</span>
+                  <span>{td(item.label)}</span>
                 </button>
               );
             })}
@@ -327,34 +331,34 @@ export const Csp3DToolbar: React.FC<Csp3DToolbarProps> = ({
             key={item.mode}
             type="button"
             onPointerDown={(e) => handleModeButtonPointerDown(item.mode, e)}
-            title={item.title}
+            title={t(item.title)}
             className={`px-2 py-0.5 rounded-ui-xs text-[11px] transition-colors cursor-pointer ${
               activeMode === item.mode
                 ? 'bg-ui-accent text-ui-accent-contrast font-medium'
                 : 'text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover'
             }`}
           >
-            {item.label}
+            {tc('3dToolbar', item.label)}
           </button>
         ))}
       </div>
 
       {/* 3. Camera Modes (Click or Scrub-Drag) */}
       <div className="flex items-center bg-ui-input rounded-ui-sm p-0.5 border border-ui-subtle">
-        <span className="px-1 text-[10px] text-ui-muted font-medium">Cam</span>
+        <span className="px-1 text-[10px] text-ui-muted font-medium">{t('Cam')}</span>
         {CAMERA_MODES.map((item) => (
           <button
             key={item.mode}
             type="button"
             onPointerDown={(e) => handleModeButtonPointerDown(item.mode, e)}
-            title={item.title}
+            title={t(item.title)}
             className={`px-1.5 py-0.5 rounded-ui-xs text-[11px] transition-colors cursor-pointer ${
               activeMode === item.mode
                 ? 'bg-ui-accent text-ui-accent-contrast font-medium'
                 : 'text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover'
             }`}
           >
-            {item.label}
+            {tc('3dCam', item.label)}
           </button>
         ))}
       </div>
@@ -368,7 +372,7 @@ export const Csp3DToolbar: React.FC<Csp3DToolbarProps> = ({
             key={g.mode}
             type="button"
             onClick={() => store3DActions.setGizmoMode(g.mode)}
-            title={g.label}
+            title={t(g.label)}
             className={`p-1 rounded-ui-xs transition-colors cursor-pointer ${
               gizmoMode === g.mode
                 ? 'bg-ui-control-active text-ui-accent'
@@ -384,7 +388,7 @@ export const Csp3DToolbar: React.FC<Csp3DToolbarProps> = ({
         type="button"
         onClick={onSnapToGround}
         disabled={!hasModel}
-        title="Snap Model to Ground Floor (Y = 0)"
+        title={t('Snap Model to Ground Floor (Y = 0)')}
         className="p-1 rounded-ui-xs text-ui-icon-muted hover:text-ui-primary hover:bg-ui-control-hover disabled:opacity-40 transition-colors cursor-pointer"
       >
         <Magnet className="w-3.5 h-3.5" />
@@ -395,7 +399,7 @@ export const Csp3DToolbar: React.FC<Csp3DToolbarProps> = ({
           type="button"
           onClick={onUndo}
           disabled={!canUndo3D}
-          title="Undo 3D Action (Ctrl+Z)"
+          title={t('Undo 3D Action (Ctrl+Z)')}
           className="p-1 rounded-ui-xs text-ui-icon-muted hover:text-ui-primary hover:bg-ui-control-hover disabled:opacity-30 disabled:cursor-not-allowed transition-colors cursor-pointer"
         >
           <Undo2 className="w-3.5 h-3.5" />
@@ -404,7 +408,7 @@ export const Csp3DToolbar: React.FC<Csp3DToolbarProps> = ({
           type="button"
           onClick={onRedo}
           disabled={!canRedo3D}
-          title="Redo 3D Action (Ctrl+Y)"
+          title={t('Redo 3D Action (Ctrl+Y)')}
           className="p-1 rounded-ui-xs text-ui-icon-muted hover:text-ui-primary hover:bg-ui-control-hover disabled:opacity-30 disabled:cursor-not-allowed transition-colors cursor-pointer"
         >
           <Redo2 className="w-3.5 h-3.5" />
@@ -416,7 +420,7 @@ export const Csp3DToolbar: React.FC<Csp3DToolbarProps> = ({
         <button
           type="button"
           onClick={() => setOpenPopover((p) => (p === 'light' ? null : 'light'))}
-          title="Quick Lighting & 3D Light Sphere"
+          title={t('Quick Lighting & 3D Light Sphere')}
           className={`p-1 rounded-ui-xs transition-colors cursor-pointer ${
             openPopover === 'light'
               ? 'bg-ui-accent-subtle text-ui-accent'
@@ -460,7 +464,7 @@ export const Csp3DToolbar: React.FC<Csp3DToolbarProps> = ({
         <button
           type="button"
           onClick={() => setOpenPopover((p) => (p === 'help' ? null : 'help'))}
-          title="3D Tool Controls & Behavior Rules"
+          title={t('3D Tool Controls & Behavior Rules')}
           className={`p-1 rounded-ui-xs transition-colors cursor-pointer ${
             openPopover === 'help'
               ? 'bg-ui-accent-subtle text-ui-accent'
@@ -473,10 +477,11 @@ export const Csp3DToolbar: React.FC<Csp3DToolbarProps> = ({
         {openPopover === 'help' && (
           <div className="absolute top-full mt-2 right-0 w-72 bg-ui-elevated border border-ui-default rounded-ui-md p-3 shadow-ui-popover z-50 space-y-2">
             <div className="flex items-center justify-between pb-1.5 border-b border-ui-subtle">
-              <span className="text-[11px] font-medium text-ui-primary">3D Tool Behavior Rules</span>
+              <span className="text-[11px] font-medium text-ui-primary">{t('3D Tool Behavior Rules')}</span>
               <button
                 type="button"
                 onClick={() => setOpenPopover(null)}
+                aria-label={t('Close')}
                 className="text-ui-icon-muted hover:text-ui-primary cursor-pointer"
               >
                 <X className="w-3.5 h-3.5" />
@@ -485,8 +490,8 @@ export const Csp3DToolbar: React.FC<Csp3DToolbarProps> = ({
             <div className="space-y-1.5">
               {TOOL_3D_BEHAVIOR_RULES.map((rule) => (
                 <div key={rule.gesture} className="flex items-start justify-between gap-2 text-[10px]">
-                  <span className="font-ui-mono text-ui-primary shrink-0">{rule.gesture}</span>
-                  <span className="text-ui-muted text-right">{rule.action}</span>
+                  <span className="font-ui-mono text-ui-primary shrink-0">{td(rule.gesture)}</span>
+                  <span className="text-ui-muted text-right">{td(rule.action)}</span>
                 </div>
               ))}
             </div>
@@ -504,14 +509,14 @@ export const Csp3DToolbar: React.FC<Csp3DToolbarProps> = ({
           onOpenLTModal();
         }}
         disabled={isBaking || !hasModel}
-        title="Open Line & Tone Extraction Preview Dialog"
+        title={t('Open Line & Tone Extraction Preview Dialog')}
         className={`px-2 py-1 rounded-ui-sm text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
           isLTModalOpen
             ? 'bg-ui-accent-subtle text-ui-accent ring-1 ring-ui-accent-border'
             : 'bg-ui-control border border-ui-subtle text-ui-primary hover:bg-ui-control-hover'
         }`}
       >
-        LT
+        {t('LT')}
       </button>
 
       {/* 8. Primary Bake Action (Shift+Click stamps a copy without closing!) */}
@@ -521,20 +526,20 @@ export const Csp3DToolbar: React.FC<Csp3DToolbarProps> = ({
         disabled={isBaking || !hasModel}
         title={
           !hasModel
-            ? 'Load a 3D model first'
-            : 'Rasterize 3D view into a 2D Layer (Shift+Click to keep 3D stage open)'
+            ? t('Load a 3D model first')
+            : t('Rasterize 3D view into a 2D Layer (Shift+Click to keep 3D stage open)')
         }
         className="flex items-center gap-1 px-2.5 py-1 bg-ui-accent text-ui-accent-contrast hover:opacity-90 font-medium rounded-ui-sm text-[11px] transition-opacity disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
       >
         <Layers className="w-3 h-3" />
-        <span>{isBaking ? 'Baking...' : 'Bake'}</span>
+        <span>{isBaking ? t('Baking...') : t('Bake')}</span>
       </button>
 
       {/* 9. Reference Visibility & Close */}
       <button
         type="button"
         onClick={() => store3DActions.toggleReferenceVisible()}
-        title={isReferenceVisible ? 'Hide 3D Reference' : 'Show 3D Reference'}
+        title={isReferenceVisible ? t('Hide 3D Reference') : t('Show 3D Reference')}
         className="p-1 text-ui-icon-muted hover:text-ui-primary hover:bg-ui-control-hover rounded-ui-xs transition-colors cursor-pointer"
       >
         {isReferenceVisible ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
@@ -543,7 +548,7 @@ export const Csp3DToolbar: React.FC<Csp3DToolbarProps> = ({
       <button
         type="button"
         onClick={onClose}
-        title="Close 3D Stage"
+        title={t('Close 3D Stage')}
         className="p-1 text-ui-icon-muted hover:text-ui-primary hover:bg-ui-control-hover rounded-ui-xs transition-colors cursor-pointer"
       >
         <X className="w-3.5 h-3.5" />

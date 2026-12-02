@@ -8,6 +8,7 @@ import {
   quantizeValue,
   roundToDecimals,
 } from './sliderMath';
+import { isImeComposing, useI18n } from '../../i18n';
 
 export interface PrecisionNumberInputProps {
   value: number;
@@ -57,6 +58,7 @@ const PrecisionNumberInputInner: React.FC<PrecisionNumberInputProps> = ({
   'data-testid': dataTestId,
   title,
 }) => {
+  const { t } = useI18n();
   const clamped = clampNumber(value, min, max);
   const [isFocused, setIsFocused] = useState(false);
   const [isScrubbing, setIsScrubbing] = useState(false);
@@ -245,8 +247,10 @@ const PrecisionNumberInputInner: React.FC<PrecisionNumberInputProps> = ({
           onDoubleClick={handleLabelDoubleClick}
           title={
             defaultValue !== undefined
-              ? `Drag horizontally to scrub ${label} · Shift for fine · Double-click to reset`
-              : `Drag horizontally to scrub ${label} · Shift for fine`
+              ? t('Drag horizontally to scrub {label} · Shift for fine · Double-click to reset', {
+                  label,
+                })
+              : t('Drag horizontally to scrub {label} · Shift for fine', { label })
           }
           className={`h-full flex items-center pl-1.5 pr-1 text-[10px] select-none shrink-0 touch-none ${
             disabled
@@ -265,7 +269,7 @@ const PrecisionNumberInputInner: React.FC<PrecisionNumberInputProps> = ({
         type="text"
         inputMode="decimal"
         disabled={disabled}
-        aria-label={ariaLabel ?? label ?? 'Numeric input'}
+        aria-label={ariaLabel ?? label ?? t('Numeric input')}
         value={isFocused ? draft : formatNumericValue(clamped, step)}
         onFocus={(e) => {
           cancelledRef.current = false;
@@ -280,6 +284,7 @@ const PrecisionNumberInputInner: React.FC<PrecisionNumberInputProps> = ({
         }}
         onKeyDown={(e) => {
           e.stopPropagation();
+          if (isImeComposing(e)) return;
           if (e.key === 'Enter') {
             e.preventDefault();
             commitDraft();
@@ -314,7 +319,7 @@ const PrecisionNumberInputInner: React.FC<PrecisionNumberInputProps> = ({
           <button
             type="button"
             tabIndex={-1}
-            aria-label={label ? `Increase ${label}` : 'Increase value'}
+            aria-label={label ? t('Increase {label}', { label }) : t('Increase value')}
             onMouseDown={(e) => e.preventDefault()}
             onClick={(e) => stepBy(1, e.shiftKey)}
             className="flex-1 w-3.5 flex items-center justify-center text-ui-icon-muted hover:text-ui-primary hover:bg-ui-control-hover cursor-pointer"
@@ -324,7 +329,7 @@ const PrecisionNumberInputInner: React.FC<PrecisionNumberInputProps> = ({
           <button
             type="button"
             tabIndex={-1}
-            aria-label={label ? `Decrease ${label}` : 'Decrease value'}
+            aria-label={label ? t('Decrease {label}', { label }) : t('Decrease value')}
             onMouseDown={(e) => e.preventDefault()}
             onClick={(e) => stepBy(-1, e.shiftKey)}
             className="flex-1 w-3.5 flex items-center justify-center text-ui-icon-muted hover:text-ui-primary hover:bg-ui-control-hover border-t border-ui-subtle cursor-pointer"

@@ -24,6 +24,7 @@ import {
   getBuiltinBrushConfig,
   isDecorationPresetId,
 } from './presetBrushes';
+import { t } from '../i18n';
 
 export const MAX_CHAT_MESSAGE_LENGTH = 1000;
 export const MAX_CHAT_HISTORY = 200;
@@ -397,7 +398,7 @@ export function buildSaveableCspBrush(
     name: cleanName,
     category,
     badge: 'Shared',
-    desc: 'Grabbed from collaborative drawing session',
+    desc: t('Grabbed from collaborative drawing session'),
     tipDataUrl: bs.customTipDataUrl,
     tipWidth: bs.customTipImage?.naturalWidth || bs.customTipImage?.width || undefined,
     tipHeight: bs.customTipImage?.naturalHeight || bs.customTipImage?.height || undefined,

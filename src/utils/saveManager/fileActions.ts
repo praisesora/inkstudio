@@ -27,6 +27,7 @@ import {
   normalizeSavedFileName,
   sanitizeDocumentStem,
 } from './fileNameUtils';
+import { t } from '../../i18n';
 
 interface NativePickSavePathResponse {
   canceled: boolean;
@@ -121,7 +122,7 @@ export async function exportImage(
       current: 1,
       total: 1,
       percent: 92,
-      message: `Encoding ${format.toUpperCase()}...`,
+      message: t('Encoding {format}...', { format: format.toUpperCase() }),
     });
     const blob = await canvasToBlob(canvas, mimeType, quality);
     onProgress?.({
@@ -129,7 +130,7 @@ export async function exportImage(
       current: 1,
       total: 1,
       percent: 100,
-      message: 'Export complete',
+      message: t('Export complete'),
     });
     return {
       blob,
@@ -214,7 +215,7 @@ export async function serializeDocument(
 
   // 2. Native Ink Studio Project (.ink) — Binary v2 container (.sora is read-only)
   if (ext === '.sora') {
-    throw new Error('Legacy .sora format is read-only. Save as .ink instead.');
+    throw new Error(t('Legacy .sora format is read-only. Save as .ink instead.'));
   }
   if (ext === PRIMARY_PROJECT_EXTENSION) {
     const result = await serializeInkProject(data, tileGrid);
@@ -306,9 +307,9 @@ export async function promptSaveAs(
 
       const picked = await invoke<NativePickSavePathResponse>('native_pick_save_path', {
         suggestedName: cleanStem,
-        filters: PROJECT_SAVE_FILTERS,
+        filters: PROJECT_SAVE_FILTERS.map((f) => ({ ...f, name: t(f.name) })),
         defaultFilterIndex,
-        title: 'Save As',
+        title: t('Save As'),
         initialDir: initialDir ?? null,
       });
 
@@ -359,27 +360,27 @@ export async function promptSaveAs(
   const allPickerTypes = [
     {
       ext: '.ink',
-      description: 'Ink Studio Project (*.ink)',
+      description: t('Ink Studio Project (*.ink)'),
       accept: { 'application/octet-stream': ['.ink'] },
     },
     {
       ext: '.psd',
-      description: 'Photoshop Document with Layers (*.psd)',
+      description: t('Photoshop Document with Layers (*.psd)'),
       accept: { 'image/vnd.adobe.photoshop': ['.psd'] },
     },
     {
       ext: '.png',
-      description: 'PNG Image (*.png)',
+      description: t('PNG Image (*.png)'),
       accept: { 'image/png': ['.png'] },
     },
     {
       ext: '.jpg',
-      description: 'JPEG Image (*.jpg, *.jpeg)',
+      description: t('JPEG Image (*.jpg, *.jpeg)'),
       accept: { 'image/jpeg': ['.jpg', '.jpeg'] },
     },
     {
       ext: '.webp',
-      description: 'WebP Image (*.webp)',
+      description: t('WebP Image (*.webp)'),
       accept: { 'image/webp': ['.webp'] },
     },
   ];
@@ -451,7 +452,7 @@ export async function promptSaveAs(
     };
   }
 
-  throw new Error('Save dialog was not available');
+  throw new Error(t('Save dialog was not available'));
 }
 
 /**
@@ -469,7 +470,7 @@ export async function saveToExistingHandle(
   );
 
   if (!hasWebHandle && !hasNativePath) {
-    throw new Error('No valid file handle or disk path to save to');
+    throw new Error(t('No valid file handle or disk path to save to'));
   }
 
   const cleanStem = sanitizeDocumentStem(fileInfo.name || data.name, 'Untitled');
@@ -503,7 +504,7 @@ export async function saveToExistingHandle(
       perm = await fileInfo.handle.requestPermission({ mode: 'readwrite' });
     }
     if (perm !== 'granted') {
-      throw new Error('Write permission denied for file handle');
+      throw new Error(t('Write permission denied for file handle'));
     }
   }
 
@@ -540,9 +541,9 @@ export async function promptExportPngImage(
       const initialDir = options?.initialDir || getRememberedSaveDir('project') || undefined;
       const picked = await invoke<NativePickSavePathResponse>('native_pick_save_path', {
         suggestedName: cleanStem,
-        filters: IMAGE_EXPORT_FILTERS,
+        filters: IMAGE_EXPORT_FILTERS.map((f) => ({ ...f, name: t(f.name) })),
         defaultFilterIndex: 0,
-        title: 'Export Image As',
+        title: t('Export Image As'),
         initialDir: initialDir ?? null,
       });
       if (picked?.canceled) {
@@ -583,15 +584,15 @@ export async function promptExportPngImage(
 
   const types = [
     {
-      description: 'PNG Image (*.png)',
+      description: t('PNG Image (*.png)'),
       accept: { 'image/png': ['.png'] },
     },
     {
-      description: 'JPEG Image (*.jpg, *.jpeg)',
+      description: t('JPEG Image (*.jpg, *.jpeg)'),
       accept: { 'image/jpeg': ['.jpg', '.jpeg'] },
     },
     {
-      description: 'WebP Image (*.webp)',
+      description: t('WebP Image (*.webp)'),
       accept: { 'image/webp': ['.webp'] },
     },
   ];

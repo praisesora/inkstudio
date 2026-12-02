@@ -1,6 +1,7 @@
 import React from 'react';
 import type { CanvasDimensions } from '../types/editor';
 import type { QuickShapePreviewState } from '../utils/quickShapeEngine';
+import { useI18n } from '../i18n';
 
 export interface QuickShapeOverlayProps {
   dimensions: CanvasDimensions;
@@ -13,6 +14,7 @@ export interface QuickShapeOverlayProps {
 
 export const QuickShapeOverlay: React.FC<QuickShapeOverlayProps> = React.memo(
   ({ dimensions, zoom, rotation, flipX, flipY, preview }) => {
+    const { td } = useI18n();
     const invZoom = 1 / Math.max(0.05, zoom);
     const crossArm = 5 * invZoom;
     const handleR = 4.5 * invZoom;
@@ -166,7 +168,7 @@ export const QuickShapeOverlay: React.FC<QuickShapeOverlayProps> = React.memo(
         >
           <span className="w-1.5 h-1.5 rounded-full bg-ui-accent shrink-0" />
           <span className="text-[10px] font-semibold tracking-tight text-ui-primary">
-            {preview.label}
+            {td(preview.label)}
           </span>
           {preview.readout && (
             <>
@@ -177,7 +179,7 @@ export const QuickShapeOverlay: React.FC<QuickShapeOverlayProps> = React.memo(
           {preview.hint && (
             <>
               <span className="text-[10px] text-ui-muted">·</span>
-              <span className="text-[9px] text-ui-muted">{preview.hint}</span>
+              <span className="text-[9px] text-ui-muted">{td(preview.hint)}</span>
             </>
           )}
         </div>

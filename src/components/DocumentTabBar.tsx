@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { X, Plus, File } from 'lucide-react';
 import { DocumentTab } from '../types/editor';
 import { ThemePreset } from '../types/settings';
+import { isImeComposing, useI18n } from '../i18n';
 
 export interface DocumentTabBarProps {
   documents: DocumentTab[];
@@ -22,6 +23,7 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
   onRenameDocument,
   themePreset: _themePreset = 'modern',
 }) => {
+  const { t } = useI18n();
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingName, setEditingName] = useState<string>('');
 
@@ -75,6 +77,7 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
                   onChange={(e) => setEditingName(e.target.value)}
                   onBlur={() => handleFinishRename(doc.id)}
                   onKeyDown={(e) => {
+                    if (isImeComposing(e)) return;
                     if (e.key === 'Enter') handleFinishRename(doc.id);
                     if (e.key === 'Escape') setEditingId(null);
                   }}
@@ -89,7 +92,7 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
                     <span
                       data-testid={`dirty-indicator-${doc.id}`}
                       className="ml-0.5 text-ui-accent font-bold"
-                      title="Unsaved changes"
+                      title={t('Unsaved changes')}
                     >
                       *
                     </span>
@@ -103,8 +106,8 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
                   e.stopPropagation();
                   onCloseDocument(doc.id);
                 }}
-                aria-label={`Close ${doc.name}`}
-                title="Close file"
+                aria-label={t('Close {name}', { name: doc.name })}
+                title={t('Close file')}
                 className={`p-0.5 rounded-ui-xs transition-colors cursor-pointer ${
                   isActive
                     ? 'text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover'
@@ -125,8 +128,8 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
       <button
         type="button"
         onClick={onNewDocument}
-        aria-label="New Document"
-        title="Create New File (Ctrl+N)"
+        aria-label={t('New Document')}
+        title={t('Create New File (Ctrl+N)')}
         className="ml-1 p-1 rounded-ui-sm transition-colors flex items-center justify-center shrink-0 cursor-pointer text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover"
       >
         <Plus className="w-3.5 h-3.5" />

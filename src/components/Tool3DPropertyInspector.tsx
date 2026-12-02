@@ -32,6 +32,7 @@ import {
   useDocumentStore,
   useUiStore,
 } from '../stores';
+import { isImeComposing, useI18n } from '../i18n';
 
 type Inspector3DTab = 'transform' | 'light' | 'scene' | 'pose';
 
@@ -77,6 +78,10 @@ const NumericAxisRow: React.FC<NumericAxisRowProps> = ({
                 onChangeAxis(idx, parsed);
               }
             }}
+            onKeyDown={(e) => {
+              e.stopPropagation();
+              if (isImeComposing(e)) return;
+            }}
             className="w-full min-w-0 bg-transparent text-[10px] font-ui-mono tabular-nums text-ui-primary outline-none text-right"
           />
         </label>
@@ -86,6 +91,7 @@ const NumericAxisRow: React.FC<NumericAxisRowProps> = ({
 );
 
 export const Tool3DPropertyInspector: React.FC = () => {
+  const { t, tc, td } = useI18n();
   const hasOpenDocument = useDocumentStore(selectHasOpenDocument);
   const is3DLayerOpen = useUiStore((s) => s.is3DLayerOpen);
 
@@ -127,9 +133,9 @@ export const Tool3DPropertyInspector: React.FC = () => {
   if (!hasOpenDocument) {
     return (
       <div className="p-2.5 space-y-2 overflow-y-auto flex-1">
-        <div className="text-[11px] font-medium text-ui-primary">3D Studio Tool</div>
+        <div className="text-[11px] font-medium text-ui-primary">{t('3D Studio Tool')}</div>
         <p className="text-[10px] text-ui-muted leading-relaxed">
-          Open or create a canvas document to use the 3D reference stage.
+          {t('Open or create a canvas document to use the 3D reference stage.')}
         </p>
       </div>
     );
@@ -138,16 +144,16 @@ export const Tool3DPropertyInspector: React.FC = () => {
   if (!is3DLayerOpen) {
     return (
       <div className="p-2.5 space-y-2.5 overflow-y-auto flex-1">
-        <div className="text-[11px] font-medium text-ui-primary">3D Studio Tool</div>
+        <div className="text-[11px] font-medium text-ui-primary">{t('3D Studio Tool')}</div>
         <p className="text-[10px] text-ui-muted leading-relaxed">
-          Open the 3D reference stage to create primitives or drop .glb / .gltf / .obj models directly onto the canvas.
+          {t('Open the 3D reference stage to create primitives or drop .glb / .gltf / .obj models directly onto the canvas.')}
         </p>
         <button
           type="button"
           onClick={() => uiStoreActions.set3DLayerOpen(true)}
           className="w-full py-1.5 rounded-ui-sm bg-ui-accent text-ui-accent-contrast text-[11px] font-medium hover:opacity-90 transition-opacity cursor-pointer"
         >
-          Open 3D Stage
+          {t('Open 3D Stage')}
         </button>
       </div>
     );
@@ -179,10 +185,10 @@ export const Tool3DPropertyInspector: React.FC = () => {
 
   const uniformScalePct = Math.round(modelTransform.scale[0] * 100);
   const tabs: Array<[Inspector3DTab, string]> = [
-    ['transform', 'Edit'],
-    ['light', 'Light'],
-    ['scene', 'View'],
-    ...(isMannequinActive ? ([['pose', 'Pose']] as Array<[Inspector3DTab, string]>) : []),
+    ['transform', t('Edit')],
+    ['light', tc('3d', 'Light')],
+    ['scene', t('View')],
+    ...(isMannequinActive ? ([['pose', t('Pose')]] as Array<[Inspector3DTab, string]>) : []),
   ];
 
   return (
@@ -196,13 +202,13 @@ export const Tool3DPropertyInspector: React.FC = () => {
           <div className="flex items-center gap-1 min-w-0">
             <Box className="w-3.5 h-3.5 text-ui-accent shrink-0" />
             <span className="text-[11px] font-medium truncate">
-              {loadedModelName || '3D Studio'}
+              {loadedModelName ? td(loadedModelName) : t('3D Studio')}
             </span>
           </div>
           <button
             type="button"
             onClick={() => store3DActions.toggleReferenceVisible()}
-            title={isReferenceVisible ? 'Hide 3D Reference' : 'Show 3D Reference'}
+            title={isReferenceVisible ? t('Hide 3D Reference') : t('Show 3D Reference')}
             className="p-1 rounded-ui-xs text-ui-icon-muted hover:text-ui-primary hover:bg-ui-control-hover transition-colors cursor-pointer shrink-0"
           >
             {isReferenceVisible ? <Eye className="w-3 h-3" /> : <EyeOff className="w-3 h-3" />}
@@ -212,17 +218,17 @@ export const Tool3DPropertyInspector: React.FC = () => {
         <button
           type="button"
           onClick={() => scene3DBridge.triggerFilePicker?.()}
-          title="Click to browse or drag & drop .glb, .gltf, or .obj onto canvas"
+          title={t('Click to browse or drag & drop .glb, .gltf, or .obj onto canvas')}
           className="w-full flex items-center justify-center gap-1.5 py-1 rounded-ui-sm bg-ui-input hover:bg-ui-control-hover border border-ui-subtle text-[10px] text-ui-secondary hover:text-ui-primary transition-colors cursor-pointer"
         >
           <Upload className="w-3 h-3 text-ui-accent" />
-          <span>Import 3D Model (.glb / .obj)</span>
+          <span>{t('Import 3D Model (.glb / .obj)')}</span>
         </button>
 
         {/* Quick 3D Primitives */}
         <div className="space-y-1">
           <span className="text-[9px] uppercase tracking-wider text-ui-muted">
-            Primitives
+            {t('Primitives')}
           </span>
           <div className="grid grid-cols-5 gap-0.5">
             {PRIMITIVE_3D_ITEMS.map((item) => {
@@ -232,7 +238,7 @@ export const Tool3DPropertyInspector: React.FC = () => {
                   key={item.type}
                   type="button"
                   onClick={() => scene3DBridge.createPrimitive?.(item.type)}
-                  title={item.description}
+                  title={td(item.description)}
                   data-testid={`inspector-3d-primitive-${item.type}`}
                   className={`flex flex-col items-center justify-center gap-0.5 py-1 px-0.5 rounded-ui-xs border text-[8.5px] leading-tight transition-colors cursor-pointer ${
                     isSelected
@@ -241,7 +247,7 @@ export const Tool3DPropertyInspector: React.FC = () => {
                   }`}
                 >
                   <Primitive3DIcon type={item.type} className="w-3.5 h-3.5 shrink-0" />
-                  <span className="truncate max-w-full">{item.label}</span>
+                  <span className="truncate max-w-full">{td(item.label)}</span>
                 </button>
               );
             })}
@@ -278,7 +284,7 @@ export const Tool3DPropertyInspector: React.FC = () => {
             {/* Canvas Drag Sub-Mode */}
             <div className="space-y-1">
               <span className="text-[10px] uppercase tracking-wider text-ui-muted">
-                Canvas Tool Mode
+                {t('Canvas Tool Mode')}
               </span>
               <div className="grid grid-cols-2 gap-1">
                 {(
@@ -303,7 +309,7 @@ export const Tool3DPropertyInspector: React.FC = () => {
                         : 'bg-ui-input border-ui-subtle text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover'
                     }`}
                   >
-                    {label}
+                    {t(label)}
                   </button>
                 ))}
               </div>
@@ -313,17 +319,17 @@ export const Tool3DPropertyInspector: React.FC = () => {
             <div className="space-y-1.5 pt-1 border-t border-ui-subtle">
               <div className="flex items-center justify-between">
                 <span className="text-[10px] uppercase tracking-wider text-ui-muted">
-                  On-Canvas Gizmo
+                  {t('On-Canvas Gizmo')}
                 </span>
                 <button
                   type="button"
                   onClick={() =>
                     store3DActions.setGizmoSpace(gizmoSpace === 'local' ? 'world' : 'local')
                   }
-                  title="Toggle Local vs World Gizmo Axes"
+                  title={t('Toggle Local vs World Gizmo Axes')}
                   className="text-[9px] font-ui-mono px-1.5 py-0.5 rounded-ui-xs bg-ui-input hover:bg-ui-control-hover border border-ui-subtle text-ui-secondary hover:text-ui-primary transition-colors cursor-pointer"
                 >
-                  {gizmoSpace === 'local' ? 'Local' : 'World'}
+                  {gizmoSpace === 'local' ? t('Local') : t('World')}
                 </button>
               </div>
               <div className="grid grid-cols-4 gap-0.5 bg-ui-input border border-ui-subtle p-0.5 rounded-ui-sm">
@@ -345,12 +351,12 @@ export const Tool3DPropertyInspector: React.FC = () => {
                         : 'text-ui-muted hover:text-ui-primary'
                     }`}
                   >
-                    {lbl}
+                    {tc('3dGizmo', lbl)}
                   </button>
                 ))}
               </div>
               <label className="flex items-center justify-between text-[10px] text-ui-muted cursor-pointer">
-                <span>Snap (15° / 10% · Shift)</span>
+                <span>{t('Snap (15° / 10% · Shift)')}</span>
                 <input
                   type="checkbox"
                   checked={snapEnabled}
@@ -362,25 +368,25 @@ export const Tool3DPropertyInspector: React.FC = () => {
             {/* Live Numeric Position / Rotation / Scale */}
             <div className="space-y-2.5 pt-1 border-t border-ui-subtle">
               <NumericAxisRow
-                label="Position"
+                label={t('Position')}
                 values={modelTransform.position}
                 step={0.1}
-                suffix="units"
+                suffix={t('units')}
                 onChangeAxis={updatePosAxis}
               />
 
               <NumericAxisRow
-                label="Rotation"
+                label={t('Rotation')}
                 values={modelTransform.rotation}
                 step={5}
-                suffix="deg"
+                suffix={t('deg')}
                 onChangeAxis={updateRotAxis}
               />
 
               {/* Scale with Uniform Lock */}
               <div className="space-y-1">
                 <div className="flex items-center justify-between text-[10px]">
-                  <span className="text-ui-muted">Scale</span>
+                  <span className="text-ui-muted">{t('Scale')}</span>
                   <div className="flex items-center gap-1">
                     <span className="font-ui-mono tabular-nums text-ui-primary">{uniformScalePct}%</span>
                     <button
@@ -392,8 +398,8 @@ export const Tool3DPropertyInspector: React.FC = () => {
                       }
                       title={
                         modelTransform.uniformScale
-                          ? 'Uniform scale locked (click to unlock X/Y/Z)'
-                          : 'Non-uniform X/Y/Z scale (click to lock)'
+                          ? t('Uniform scale locked (click to unlock X/Y/Z)')
+                          : t('Non-uniform X/Y/Z scale (click to lock)')
                       }
                       className="p-0.5 rounded-ui-xs bg-ui-input hover:bg-ui-control-hover border border-ui-subtle text-ui-secondary transition-colors cursor-pointer"
                     >
@@ -454,7 +460,7 @@ export const Tool3DPropertyInspector: React.FC = () => {
                   className="flex items-center justify-center gap-1 py-1 rounded-ui-xs bg-ui-input hover:bg-ui-control-hover border border-ui-subtle text-[10px] text-ui-primary disabled:opacity-40 transition-colors cursor-pointer"
                 >
                   <Magnet className="w-3 h-3 text-ui-accent" />
-                  <span>Snap Floor</span>
+                  <span>{t('Snap Floor')}</span>
                 </button>
                 <button
                   type="button"
@@ -463,7 +469,7 @@ export const Tool3DPropertyInspector: React.FC = () => {
                   className="flex items-center justify-center gap-1 py-1 rounded-ui-xs bg-ui-input hover:bg-ui-control-hover border border-ui-subtle text-[10px] text-ui-muted hover:text-ui-primary disabled:opacity-40 transition-colors cursor-pointer"
                 >
                   <RotateCcw className="w-3 h-3" />
-                  <span>Reset</span>
+                  <span>{t('Reset')}</span>
                 </button>
               </div>
             </div>
@@ -475,7 +481,7 @@ export const Tool3DPropertyInspector: React.FC = () => {
             {/* Key Light Toggle + Interactive 3D Sphere */}
             <div className="space-y-1.5">
               <label className="flex items-center justify-between text-[11px] text-ui-secondary cursor-pointer">
-                <span>Key Light Enabled</span>
+                <span>{t('Key Light Enabled')}</span>
                 <input
                   type="checkbox"
                   checked={lighting.keyLight.enabled}
@@ -516,13 +522,13 @@ export const Tool3DPropertyInspector: React.FC = () => {
                     checked={lighting.rimLight.enabled}
                     onChange={(e) => store3DActions.updateRimLight({ enabled: e.target.checked })}
                   />
-                  <span>Light 2 (Rim / Fill)</span>
+                  <span>{t('Light 2 (Rim / Fill)')}</span>
                 </label>
                 <input
                   type="color"
                   value={lighting.rimLight.color}
                   onChange={(e) => store3DActions.updateRimLight({ color: e.target.value })}
-                  title="Rim Light Color"
+                  title={t('Rim Light Color')}
                   className="w-5 h-4 bg-transparent border-0 cursor-pointer p-0"
                 />
               </div>
@@ -531,7 +537,7 @@ export const Tool3DPropertyInspector: React.FC = () => {
                 <div className="space-y-1.5 bg-ui-input p-2 rounded-ui-sm border border-ui-subtle">
                   <div className="space-y-0.5">
                     <div className="flex justify-between text-[10px]">
-                      <span className="text-ui-muted">Angle</span>
+                      <span className="text-ui-muted">{t('Angle')}</span>
                       <span className="font-ui-mono tabular-nums text-ui-primary">{lighting.rimLight.azimuth}°</span>
                     </div>
                     <input
@@ -548,7 +554,7 @@ export const Tool3DPropertyInspector: React.FC = () => {
                   </div>
                   <div className="space-y-0.5">
                     <div className="flex justify-between text-[10px]">
-                      <span className="text-ui-muted">Height</span>
+                      <span className="text-ui-muted">{t('Height')}</span>
                       <span className="font-ui-mono tabular-nums text-ui-primary">{lighting.rimLight.elevation}°</span>
                     </div>
                     <input
@@ -565,7 +571,7 @@ export const Tool3DPropertyInspector: React.FC = () => {
                   </div>
                   <div className="space-y-0.5">
                     <div className="flex justify-between text-[10px]">
-                      <span className="text-ui-muted">Intensity</span>
+                      <span className="text-ui-muted">{t('Intensity')}</span>
                       <span className="font-ui-mono tabular-nums text-ui-primary">
                         {Math.round(lighting.rimLight.intensity * 100)}%
                       </span>
@@ -589,7 +595,7 @@ export const Tool3DPropertyInspector: React.FC = () => {
             {/* Ambient Tint & Ground Shadow */}
             <div className="space-y-1.5 pt-2 border-t border-ui-subtle">
               <div className="flex items-center justify-between text-[10px]">
-                <span className="text-ui-muted">Ambient Color</span>
+                <span className="text-ui-muted">{t('Ambient Color')}</span>
                 <input
                   type="color"
                   value={lighting.ambientColor}
@@ -598,7 +604,7 @@ export const Tool3DPropertyInspector: React.FC = () => {
                 />
               </div>
               <label className="flex items-center justify-between text-[10px] text-ui-secondary cursor-pointer">
-                <span>Cast Ground Shadow</span>
+                <span>{t('Cast Ground Shadow')}</span>
                 <input
                   type="checkbox"
                   checked={lighting.castGroundShadow}
@@ -610,7 +616,7 @@ export const Tool3DPropertyInspector: React.FC = () => {
               {lighting.castGroundShadow && (
                 <div className="space-y-0.5">
                   <div className="flex justify-between text-[10px]">
-                    <span className="text-ui-muted">Shadow Strength</span>
+                    <span className="text-ui-muted">{t('Shadow Strength')}</span>
                     <span className="font-ui-mono tabular-nums text-ui-primary">
                       {Math.round(lighting.shadowOpacity * 100)}%
                     </span>
@@ -638,14 +644,14 @@ export const Tool3DPropertyInspector: React.FC = () => {
             <div className="space-y-1">
               <div className="flex items-center justify-between">
                 <span className="text-[10px] uppercase tracking-wider text-ui-muted">
-                  Camera Angle
+                  {t('Camera Angle')}
                 </span>
                 <button
                   type="button"
                   onClick={() => scene3DBridge.resetCamera?.()}
                   className="text-[10px] text-ui-muted hover:text-ui-primary cursor-pointer"
                 >
-                  Reset
+                  {t('Reset')}
                 </button>
               </div>
               <div className="grid grid-cols-3 gap-1">
@@ -665,7 +671,7 @@ export const Tool3DPropertyInspector: React.FC = () => {
                     onClick={() => scene3DBridge.setCameraPreset?.(preset)}
                     className="py-1 rounded-ui-xs bg-ui-input hover:bg-ui-control-hover border border-ui-subtle text-[10px] text-ui-secondary hover:text-ui-primary transition-colors cursor-pointer"
                   >
-                    {lbl}
+                    {tc('3dCam', lbl)}
                   </button>
                 ))}
               </div>
@@ -673,7 +679,7 @@ export const Tool3DPropertyInspector: React.FC = () => {
 
             {/* Shading Style */}
             <div className="space-y-1 pt-1 border-t border-ui-subtle">
-              <span className="text-[10px] uppercase tracking-wider text-ui-muted">Shading</span>
+              <span className="text-[10px] uppercase tracking-wider text-ui-muted">{t('Shading')}</span>
               <div className="grid grid-cols-3 gap-1">
                 {(
                   [
@@ -694,7 +700,7 @@ export const Tool3DPropertyInspector: React.FC = () => {
                         : 'bg-ui-input border-ui-subtle text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover'
                     }`}
                   >
-                    {lbl}
+                    {tc('3dShading', lbl)}
                   </button>
                 ))}
               </div>
@@ -702,7 +708,7 @@ export const Tool3DPropertyInspector: React.FC = () => {
               {(shadingMode === 'shaded' || shadingMode === 'smooth') && (
                 <div className="space-y-0.5 pt-1">
                   <div className="flex justify-between text-[10px]">
-                    <span className="text-ui-muted">Roughness</span>
+                    <span className="text-ui-muted">{t('Roughness')}</span>
                     <span className="font-ui-mono tabular-nums text-ui-primary">
                       {Math.round(materialRoughness * 100)}%
                     </span>
@@ -720,7 +726,7 @@ export const Tool3DPropertyInspector: React.FC = () => {
               )}
 
               <label className="flex items-center justify-between text-[10px] text-ui-secondary pt-1 cursor-pointer">
-                <span>Manga Outline Preview</span>
+                <span>{t('Manga Outline Preview')}</span>
                 <input
                   type="checkbox"
                   checked={toonOutline}
@@ -733,7 +739,7 @@ export const Tool3DPropertyInspector: React.FC = () => {
             <div className="space-y-2 pt-1 border-t border-ui-subtle">
               <div>
                 <div className="flex justify-between text-[10px] mb-0.5">
-                  <span className="text-ui-muted">Perspective (FOV)</span>
+                  <span className="text-ui-muted">{t('Perspective (FOV)')}</span>
                   <span className="font-ui-mono tabular-nums text-ui-primary">
                     {perspective.toFixed(1)}x · {fov}°
                   </span>
@@ -751,7 +757,7 @@ export const Tool3DPropertyInspector: React.FC = () => {
 
               <div>
                 <div className="flex justify-between text-[10px] mb-0.5">
-                  <span className="text-ui-muted">Stage Opacity</span>
+                  <span className="text-ui-muted">{t('Stage Opacity')}</span>
                   <span className="font-ui-mono tabular-nums text-ui-primary">{Math.round(opacity * 100)}%</span>
                 </div>
                 <input
@@ -769,7 +775,7 @@ export const Tool3DPropertyInspector: React.FC = () => {
             {/* Guides & Perspective Ruler Sync */}
             <div className="space-y-1.5 pt-1 border-t border-ui-subtle">
               <label className="flex items-center justify-between text-[10px] text-ui-secondary cursor-pointer">
-                <span>Floor Grid</span>
+                <span>{t('Floor Grid')}</span>
                 <input
                   type="checkbox"
                   checked={showGrid}
@@ -777,7 +783,7 @@ export const Tool3DPropertyInspector: React.FC = () => {
                 />
               </label>
               <label className="flex items-center justify-between text-[10px] text-ui-secondary cursor-pointer">
-                <span>Live Sync Perspective Ruler</span>
+                <span>{t('Live Sync Perspective Ruler')}</span>
                 <input
                   type="checkbox"
                   checked={syncCameraPerspective}
@@ -790,7 +796,7 @@ export const Tool3DPropertyInspector: React.FC = () => {
                 className="w-full flex items-center justify-center gap-1 py-1 rounded-ui-xs bg-ui-input hover:bg-ui-control-hover border border-ui-subtle text-[10px] text-ui-secondary hover:text-ui-primary transition-colors cursor-pointer"
               >
                 <Compass className="w-3 h-3 text-ui-accent" />
-                <span>Sync Ruler to Camera Now</span>
+                <span>{t('Sync Ruler to Camera Now')}</span>
               </button>
             </div>
           </>
@@ -800,7 +806,7 @@ export const Tool3DPropertyInspector: React.FC = () => {
           <>
             <div className="space-y-1">
               <span className="text-[10px] uppercase tracking-wider text-ui-muted">
-                Pose Presets
+                {t('Pose Presets')}
               </span>
               <div className="grid grid-cols-2 gap-1">
                 {(
@@ -818,7 +824,7 @@ export const Tool3DPropertyInspector: React.FC = () => {
                     onClick={() => scene3DBridge.applyPosePreset?.(preset)}
                     className="py-1.5 px-2 rounded-ui-xs bg-ui-input hover:bg-ui-control-hover border border-ui-subtle text-[10px] text-ui-primary text-left transition-colors cursor-pointer"
                   >
-                    {lbl}
+                    {td(lbl)}
                   </button>
                 ))}
               </div>
@@ -827,7 +833,7 @@ export const Tool3DPropertyInspector: React.FC = () => {
             <div className="space-y-1.5 pt-1 border-t border-ui-subtle">
               <div className="flex items-center justify-between">
                 <span className="text-[10px] uppercase tracking-wider text-ui-muted">
-                  IK Limb Handles
+                  {t('IK Limb Handles')}
                 </span>
                 {activeIKHandle && (
                   <button
@@ -835,12 +841,12 @@ export const Tool3DPropertyInspector: React.FC = () => {
                     onClick={() => scene3DBridge.selectIKTarget?.(null)}
                     className="text-[10px] text-ui-muted hover:text-ui-primary cursor-pointer"
                   >
-                    Done
+                    {t('Done')}
                   </button>
                 )}
               </div>
               <p className="text-[10px] text-ui-muted leading-snug">
-                Click any colored joint sphere on the canvas or pick a limb below to drag it.
+                {t('Click any colored joint sphere on the canvas or pick a limb below to drag it.')}
               </p>
               <div className="grid grid-cols-3 gap-1">
                 {(
@@ -864,12 +870,12 @@ export const Tool3DPropertyInspector: React.FC = () => {
                         : 'bg-ui-input border-ui-subtle text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover'
                     }`}
                   >
-                    {lbl}
+                    {t(lbl)}
                   </button>
                 ))}
               </div>
               <label className="flex items-center justify-between text-[10px] text-ui-secondary pt-1 cursor-pointer">
-                <span>Show Joint Spheres</span>
+                <span>{t('Show Joint Spheres')}</span>
                 <input
                   type="checkbox"
                   checked={showIKHandles}
@@ -887,15 +893,15 @@ export const Tool3DPropertyInspector: React.FC = () => {
             onClick={() => setShowRules((v) => !v)}
             className="w-full flex items-center justify-between text-[10px] text-ui-muted hover:text-ui-primary py-0.5 cursor-pointer"
           >
-            <span>Controls & Rules</span>
-            <span>{showRules ? 'Hide' : 'Show'}</span>
+            <span>{t('Controls & Rules')}</span>
+            <span>{showRules ? t('Hide') : t('Show')}</span>
           </button>
           {showRules && (
             <div className="mt-1.5 space-y-1 bg-ui-input rounded-ui-xs p-1.5 border border-ui-subtle">
               {TOOL_3D_BEHAVIOR_RULES.map((rule) => (
                 <div key={rule.gesture} className="text-[9px] leading-tight">
-                  <span className="font-ui-mono text-ui-primary">{rule.gesture}: </span>
-                  <span className="text-ui-muted">{rule.action}</span>
+                  <span className="font-ui-mono text-ui-primary">{td(rule.gesture)}: </span>
+                  <span className="text-ui-muted">{td(rule.action)}</span>
                 </div>
               ))}
             </div>
@@ -911,11 +917,11 @@ export const Tool3DPropertyInspector: React.FC = () => {
           onClick={() => {
             void scene3DBridge.bakeTo2D?.(false);
           }}
-          title="Bake a 2D raster copy while keeping the 3D stage open"
+          title={t('Bake a 2D raster copy while keeping the 3D stage open')}
           className="flex items-center justify-center gap-1 py-1.5 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-[10px] text-ui-primary disabled:opacity-40 transition-colors cursor-pointer"
         >
           <CopyPlus className="w-3 h-3" />
-          <span>Stamp</span>
+          <span>{t('Stamp')}</span>
         </button>
         <button
           type="button"
@@ -923,11 +929,11 @@ export const Tool3DPropertyInspector: React.FC = () => {
           onClick={() => {
             void scene3DBridge.bakeTo2D?.(true);
           }}
-          title="Rasterize 3D model into a 2D Layer and close stage"
+          title={t('Rasterize 3D model into a 2D Layer and close stage')}
           className="flex items-center justify-center gap-1 py-1.5 rounded-ui-sm bg-ui-accent text-ui-accent-contrast hover:opacity-90 text-[10px] font-medium disabled:opacity-40 transition-opacity cursor-pointer"
         >
           <Layers className="w-3 h-3" />
-          <span>{isBaking ? 'Baking...' : 'Bake Layer'}</span>
+          <span>{isBaking ? t('Baking...') : t('Bake Layer')}</span>
         </button>
       </div>
     </div>

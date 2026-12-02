@@ -84,6 +84,7 @@ import { AutoActionPanel, AutoActionPanelProps } from './AutoActionPanel';
 import { WorkspaceCommandHandlers } from './CommandBar';
 import { FloatingPanelWindow, FLOATING_HEADER_HEIGHT } from './FloatingPanelWindow';
 import { FocusModeOverlay } from './focus';
+import { isImeComposing, t as translate, td as translateData, useI18n } from '../i18n';
 
 const DND_PANEL_MIME = 'application/x-inkstudio-panel';
 
@@ -155,6 +156,7 @@ function useSharedCustomBrushes(): [CspBrush[], React.Dispatch<React.SetStateAct
 /** Isolated BrushSizePalette wrapper so brush size changes never re-render dock chrome or layers */
 const BrushSizeDockedContent: React.FC<{ themePreset: ThemePreset }> = React.memo(
   ({ themePreset }) => {
+    const { t } = useI18n();
     const size = useToolStore((s) => s.brushSettings.size);
     const brushName = useToolStore((s) => s.brushSettings.brushName);
     const preset = useToolStore((s) => s.brushSettings.preset);
@@ -183,7 +185,7 @@ const BrushSizeDockedContent: React.FC<{ themePreset: ThemePreset }> = React.mem
       <BrushSizePalette
         currentSize={size}
         onSelectSize={handleSelectSize}
-        activeBrushName={brushName || (tool === 'eraser' ? 'Eraser' : String(preset || 'Brush'))}
+        activeBrushName={brushName || (tool === 'eraser' ? t('Eraser') : String(preset || t('Brush')))}
         tool={tool}
         presetId={activePresetId}
         onResetSizeToDefault={handleResetSize}
@@ -328,6 +330,7 @@ const DockCellPanel: React.FC<DockCellPanelProps> = React.memo(({
   onCollapseRowOrDock,
   renderPanelBody,
 }) => {
+  const { t, td } = useI18n();
   const lockMove = useWorkspaceStore((s) => s.workspaceLocks.lockMove);
   const [menuOpen, setMenuOpen] = useState(false);
   const [menuPos, setMenuPos] = useState<{ top: number; left: number } | null>(null);
@@ -385,6 +388,7 @@ const DockCellPanel: React.FC<DockCellPanelProps> = React.memo(({
       setMenuOpen(false);
     };
     const handleKey = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
       if (e.key === 'Escape') setMenuOpen(false);
     };
     const handleReposition = () => {
@@ -530,8 +534,10 @@ const DockCellPanel: React.FC<DockCellPanelProps> = React.memo(({
                 data-testid={`dock-tab-${pid}`}
                 title={
                   lockMove
-                    ? `${meta.title} (Position locked)`
-                    : `${meta.title} — Drag tab to move, split side-by-side, or detach`
+                    ? t('{title} (Position locked)', { title: td(meta.title) })
+                    : t('{title} — Drag tab to move, split side-by-side, or detach', {
+                        title: td(meta.title),
+                      })
                 }
                 className={`relative h-5 ${isCompactToolOnly ? 'px-1' : 'px-1.5'} rounded-ui-xs flex items-center gap-1 text-[10px] transition-colors shrink-0 ${
                   lockMove ? 'cursor-pointer' : 'cursor-grab active:cursor-grabbing'
@@ -544,7 +550,9 @@ const DockCellPanel: React.FC<DockCellPanelProps> = React.memo(({
                 {renderPanelIcon(pid, 'w-3 h-3 shrink-0')}
                 {!isCompactToolOnly && (
                   <span className="truncate max-w-[84px]">
-                    {cell.panelIds.length > 1 || isSplitRow ? meta.shortTitle : meta.title}
+                    {cell.panelIds.length > 1 || isSplitRow
+                      ? td(meta.shortTitle, 'panelShort')
+                      : td(meta.title)}
                   </span>
                 )}
                 {isActive && cell.panelIds.length > 1 && (
@@ -562,8 +570,8 @@ const DockCellPanel: React.FC<DockCellPanelProps> = React.memo(({
             data-testid="dock-detach-btn-tools"
             disabled={lockMove}
             onClick={handleDetachActivePanel}
-            title={lockMove ? 'Position locked' : 'Detach & Float Tool Panel'}
-            aria-label="Detach Tool panel"
+            title={lockMove ? t('Position locked') : t('Detach & Float Tool Panel')}
+            aria-label={t('Detach Tool panel')}
             className="w-4 h-4 rounded-ui-xs flex items-center justify-center text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer shrink-0"
           >
             <PinOff className="w-2.5 h-2.5" />
@@ -575,8 +583,8 @@ const DockCellPanel: React.FC<DockCellPanelProps> = React.memo(({
               data-testid={`dock-detach-btn-${activePanelId}`}
               disabled={lockMove}
               onClick={handleDetachActivePanel}
-              title={lockMove ? 'Position locked' : 'Detach & Float Palette'}
-              aria-label={`Detach ${DOCK_PANEL_META[activePanelId].title}`}
+              title={lockMove ? t('Position locked') : t('Detach & Float Palette')}
+              aria-label={t('Detach {title}', { title: td(DOCK_PANEL_META[activePanelId].title) })}
               className="w-4 h-5 rounded-ui-xs flex items-center justify-center text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
             >
               <PinOff className="w-2.5 h-2.5" />
@@ -586,11 +594,11 @@ const DockCellPanel: React.FC<DockCellPanelProps> = React.memo(({
               type="button"
               data-testid={`dock-collapse-group-btn-${activePanelId}`}
               onClick={onCollapseRowOrDock}
-              title={isRowCollapsed ? 'Expand Panel' : 'Hide / Collapse Panel'}
+              title={isRowCollapsed ? t('Expand Panel') : t('Hide / Collapse Panel')}
               aria-label={
                 isRowCollapsed
-                  ? `Expand ${DOCK_PANEL_META[activePanelId].title}`
-                  : `Hide ${DOCK_PANEL_META[activePanelId].title}`
+                  ? t('Expand {title}', { title: td(DOCK_PANEL_META[activePanelId].title) })
+                  : t('Hide {title}', { title: td(DOCK_PANEL_META[activePanelId].title) })
               }
               aria-expanded={!isRowCollapsed}
               className={`w-4 h-5 rounded-ui-xs flex items-center justify-center cursor-pointer transition-colors ${
@@ -615,7 +623,7 @@ const DockCellPanel: React.FC<DockCellPanelProps> = React.memo(({
                 });
               }}
               data-testid={`dock-menu-btn-${activePanelId}`}
-              title="Palette Dock Options"
+              title={t('Palette Dock Options')}
               className="w-5 h-5 rounded-ui-xs flex items-center justify-center text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover cursor-pointer"
             >
               <MoreHorizontal className="w-3 h-3" />
@@ -635,7 +643,7 @@ const DockCellPanel: React.FC<DockCellPanelProps> = React.memo(({
                   className="w-52 rounded-ui-md shadow-ui-popover p-1 z-[1000] text-[11px] bg-ui-elevated border border-ui-default text-ui-primary"
                 >
                   <div className="px-2 py-0.5 text-[10px] text-ui-muted truncate">
-                    {DOCK_PANEL_META[activePanelId].title}
+                    {td(DOCK_PANEL_META[activePanelId].title)}
                   </div>
                   <div className="my-0.5 border-t border-ui-subtle" />
 
@@ -650,7 +658,7 @@ const DockCellPanel: React.FC<DockCellPanelProps> = React.memo(({
                     className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm hover:bg-ui-control-hover disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer text-left"
                   >
                     <PinOff className="w-3 h-3 text-ui-accent" />
-                    <span>Detach &amp; Float Palette</span>
+                    <span>{t('Detach & Float Palette')}</span>
                   </button>
 
                   {canSplitActiveTab && (
@@ -672,7 +680,7 @@ const DockCellPanel: React.FC<DockCellPanelProps> = React.memo(({
                         className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm hover:bg-ui-control-hover disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer text-left"
                       >
                         <Columns2 className="w-3 h-3 text-ui-accent" />
-                        <span>Split Side-by-Side Left</span>
+                        <span>{t('Split Side-by-Side Left')}</span>
                       </button>
 
                       <button
@@ -692,7 +700,7 @@ const DockCellPanel: React.FC<DockCellPanelProps> = React.memo(({
                         className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm hover:bg-ui-control-hover disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer text-left"
                       >
                         <Columns2 className="w-3 h-3 text-ui-accent" />
-                        <span>Split Side-by-Side Right</span>
+                        <span>{t('Split Side-by-Side Right')}</span>
                       </button>
                     </>
                   )}
@@ -715,7 +723,9 @@ const DockCellPanel: React.FC<DockCellPanelProps> = React.memo(({
                     >
                       <Columns2 className="w-3 h-3 text-ui-accent" />
                       <span>
-                        Side-by-Side with {adjacentRowForSideSplit.direction === 'above' ? 'Above' : 'Below'}
+                        {adjacentRowForSideSplit.direction === 'above'
+                          ? t('Side-by-Side with Above')
+                          : t('Side-by-Side with Below')}
                       </span>
                     </button>
                   )}
@@ -732,7 +742,7 @@ const DockCellPanel: React.FC<DockCellPanelProps> = React.memo(({
                       className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm hover:bg-ui-control-hover disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer text-left"
                     >
                       <ArrowLeftToLine className="w-3 h-3 text-ui-accent" />
-                      <span>Move to Left Dock</span>
+                      <span>{t('Move to Left Dock')}</span>
                     </button>
                   )}
 
@@ -748,7 +758,7 @@ const DockCellPanel: React.FC<DockCellPanelProps> = React.memo(({
                       className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm hover:bg-ui-control-hover disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer text-left"
                     >
                       <ArrowRightToLine className="w-3 h-3 text-ui-accent" />
-                      <span>Move to Right Dock</span>
+                      <span>{t('Move to Right Dock')}</span>
                     </button>
                   )}
 
@@ -764,7 +774,7 @@ const DockCellPanel: React.FC<DockCellPanelProps> = React.memo(({
                       className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm hover:bg-ui-control-hover disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer text-left"
                     >
                       <ArrowDownToLine className="w-3 h-3 text-ui-accent" />
-                      <span>Move to Bottom Dock</span>
+                      <span>{t('Move to Bottom Dock')}</span>
                     </button>
                   )}
 
@@ -784,7 +794,7 @@ const DockCellPanel: React.FC<DockCellPanelProps> = React.memo(({
                         ) : (
                           <PanelRight className="w-3 h-3 text-ui-muted" />
                         )}
-                        <span>Move to New Column</span>
+                        <span>{t('Move to New Column')}</span>
                       </button>
 
                       <button
@@ -800,7 +810,7 @@ const DockCellPanel: React.FC<DockCellPanelProps> = React.memo(({
                         ) : (
                           <ChevronsRight className="w-3 h-3 text-ui-muted" />
                         )}
-                        <span>Collapse Dock Strip</span>
+                        <span>{t('Collapse Dock Strip')}</span>
                       </button>
                     </>
                   )}
@@ -816,7 +826,7 @@ const DockCellPanel: React.FC<DockCellPanelProps> = React.memo(({
                     className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm hover:bg-ui-danger/15 text-ui-danger cursor-pointer text-left"
                   >
                     <X className="w-3 h-3" />
-                    <span>Close Palette</span>
+                    <span>{t('Close Palette')}</span>
                   </button>
                 </div>,
                 document.body
@@ -875,6 +885,7 @@ export const DockGroupView: React.FC<DockGroupViewProps> = React.memo(({
   onStartPointerTabDrag,
   renderPanelBody,
 }) => {
+  const { t } = useI18n();
   const lockWidth = useWorkspaceStore((s) => s.workspaceLocks.lockWidth);
   const rowRef = useRef<HTMLDivElement>(null);
   const [resizingCellSplitIdx, setResizingCellSplitIdx] = useState<number | null>(null);
@@ -1049,7 +1060,7 @@ export const DockGroupView: React.FC<DockGroupViewProps> = React.memo(({
                 onPointerDown={(e) =>
                   handleStartCellSplitResize(e, cell, cells[cellIdx + 1], cellIdx)
                 }
-                title={lockWidth ? 'Width locked' : 'Drag to resize side-by-side palettes'}
+                title={lockWidth ? t('Width locked') : t('Drag to resize side-by-side palettes')}
                 className={`group/csplit relative w-1 shrink-0 flex items-center justify-center transition-colors ${
                   lockWidth ? 'cursor-default' : 'cursor-col-resize'
                 }`}
@@ -1108,6 +1119,7 @@ const DockColumnView: React.FC<DockColumnViewProps> = React.memo(({
   onStartPointerTabDrag,
   renderPanelBody,
 }) => {
+  const { t, td } = useI18n();
   const openPopover = useWorkspaceStore((s) => s.openPopover);
   const workspaceLocks = useWorkspaceStore((s) => s.workspaceLocks);
   const { lockWidth, lockHeight, lockMove } = workspaceLocks;
@@ -1292,7 +1304,7 @@ const DockColumnView: React.FC<DockColumnViewProps> = React.memo(({
           type="button"
           onClick={() => workspaceStoreActions.toggleColumnCollapsed(col.id, false)}
           data-testid={`dock-expand-${col.id}`}
-          title="Expand Dock Column"
+          title={t('Expand Dock Column')}
           className="w-6 h-5 rounded-ui-xs flex items-center justify-center text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover cursor-pointer shrink-0"
         >
           {side === 'left' ? (
@@ -1322,8 +1334,10 @@ const DockColumnView: React.FC<DockColumnViewProps> = React.memo(({
                 data-testid={`collapsed-tab-${pid}`}
                 title={
                   lockMove
-                    ? `${meta.title} (Click to pop out — position locked)`
-                    : `${meta.title} (Click to pop out, drag to move or detach)`
+                    ? t('{title} (Click to pop out — position locked)', { title: td(meta.title) })
+                    : t('{title} (Click to pop out, drag to move or detach)', {
+                        title: td(meta.title),
+                      })
                 }
                 aria-pressed={isOpen}
                 className={`relative w-6 h-7 rounded-ui-sm flex items-center justify-center transition-colors cursor-pointer shrink-0 ${
@@ -1358,7 +1372,7 @@ const DockColumnView: React.FC<DockColumnViewProps> = React.memo(({
               <div className="flex items-center gap-1.5 min-w-0">
                 {renderPanelIcon(activePopoverPanelId, 'w-3.5 h-3.5 text-ui-accent')}
                 <span className="text-[11px] font-medium text-ui-primary truncate">
-                  {DOCK_PANEL_META[activePopoverPanelId].title}
+                  {td(DOCK_PANEL_META[activePopoverPanelId].title)}
                 </span>
               </div>
               <div className="flex items-center gap-0.5 shrink-0">
@@ -1366,7 +1380,7 @@ const DockColumnView: React.FC<DockColumnViewProps> = React.memo(({
                   type="button"
                   disabled={lockMove}
                   onClick={() => workspaceStoreActions.detachPanel(activePopoverPanelId)}
-                  title={lockMove ? 'Position locked' : 'Detach & Float Palette'}
+                  title={lockMove ? t('Position locked') : t('Detach & Float Palette')}
                   className="w-5 h-5 rounded-ui-xs flex items-center justify-center text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
                 >
                   <PinOff className="w-3 h-3" />
@@ -1374,7 +1388,7 @@ const DockColumnView: React.FC<DockColumnViewProps> = React.memo(({
                 <button
                   type="button"
                   onClick={() => workspaceStoreActions.toggleColumnCollapsed(col.id, false)}
-                  title="Expand & Pin Column"
+                  title={t('Expand & Pin Column')}
                   className="w-5 h-5 rounded-ui-xs flex items-center justify-center text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover cursor-pointer"
                 >
                   {side === 'left' ? (
@@ -1386,7 +1400,7 @@ const DockColumnView: React.FC<DockColumnViewProps> = React.memo(({
                 <button
                   type="button"
                   onClick={() => workspaceStoreActions.closePopover()}
-                  title="Dismiss Popover (Esc)"
+                  title={t('Dismiss Popover (Esc)')}
                   className="w-5 h-5 rounded-ui-xs flex items-center justify-center text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover cursor-pointer"
                 >
                   <X className="w-3 h-3" />
@@ -1426,7 +1440,7 @@ const DockColumnView: React.FC<DockColumnViewProps> = React.memo(({
           type="button"
           onClick={() => workspaceStoreActions.toggleColumnCollapsed(col.id, true)}
           data-testid={`dock-collapse-${col.id}`}
-          title="Collapse Dock Column to Icon Strip"
+          title={t('Collapse Dock Column to Icon Strip')}
           className="h-3.5 px-1 rounded-ui-xs flex items-center justify-center text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover cursor-pointer"
         >
           {side === 'left' ? (
@@ -1477,7 +1491,7 @@ const DockColumnView: React.FC<DockColumnViewProps> = React.memo(({
                 data-active={resizingSplitIdx === idx ? 'true' : 'false'}
                 data-locked={lockHeight ? 'true' : 'false'}
                 onPointerDown={(e) => handleStartGroupSplitResize(e, grp, col.groups[idx + 1], idx)}
-                title={lockHeight ? 'Height locked' : 'Drag to resize stacked palettes'}
+                title={lockHeight ? t('Height locked') : t('Drag to resize stacked palettes')}
                 className={`group/hsplit relative h-1 shrink-0 flex items-center justify-center transition-colors ${
                   lockHeight ? 'cursor-default' : 'cursor-row-resize'
                 }`}
@@ -1521,7 +1535,7 @@ const DockColumnView: React.FC<DockColumnViewProps> = React.memo(({
         data-active={isResizingColumn ? 'true' : 'false'}
         data-locked={lockWidth ? 'true' : 'false'}
         onPointerDown={handleStartColumnResize}
-        title={lockWidth ? 'Width locked' : 'Drag to resize dock column'}
+        title={lockWidth ? t('Width locked') : t('Drag to resize dock column')}
         className={`group/vsplit absolute top-0 bottom-0 w-[6px] flex items-center justify-center z-30 ${
           lockWidth ? 'cursor-default pointer-events-none' : 'cursor-col-resize'
         } ${side === 'left' ? '-right-[5px]' : '-left-[5px]'}`}
@@ -1570,6 +1584,7 @@ export const BottomDockView: React.FC<BottomDockViewProps> = React.memo(({
   onStartPointerTabDrag,
   renderPanelBody,
 }) => {
+  const { t, td } = useI18n();
   const workspaceLocks = useWorkspaceStore((s) => s.workspaceLocks);
   const { lockWidth, lockHeight, lockMove } = workspaceLocks;
   const rowRef = useRef<HTMLDivElement>(null);
@@ -1805,11 +1820,11 @@ export const BottomDockView: React.FC<BottomDockViewProps> = React.memo(({
                     );
                     workspaceStoreActions.toggleBottomDockCollapsed(false);
                   }}
-                  title={`Expand ${meta.title}`}
+                  title={t('Expand {title}', { title: td(meta.title) })}
                   className="h-5 px-1.5 rounded-ui-xs flex items-center gap-1 text-[10px] text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover cursor-pointer shrink-0"
                 >
                   {renderPanelIcon(pid, 'w-3 h-3 shrink-0')}
-                  <span className="truncate max-w-[92px]">{meta.shortTitle}</span>
+                  <span className="truncate max-w-[92px]">{td(meta.shortTitle, 'panelShort')}</span>
                 </button>
               );
             })
@@ -1820,7 +1835,7 @@ export const BottomDockView: React.FC<BottomDockViewProps> = React.memo(({
           type="button"
           data-testid="bottom-dock-collapse-btn"
           onClick={() => workspaceStoreActions.toggleBottomDockCollapsed(false)}
-          title="Expand Bottom Dock"
+          title={t('Expand Bottom Dock')}
           aria-expanded="false"
           className="h-5 px-1.5 rounded-ui-xs flex items-center gap-1 text-[10px] text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover cursor-pointer shrink-0"
         >
@@ -1847,7 +1862,7 @@ export const BottomDockView: React.FC<BottomDockViewProps> = React.memo(({
         data-active={isResizingHeight ? 'true' : 'false'}
         data-locked={lockHeight ? 'true' : 'false'}
         onPointerDown={handleStartHeightResize}
-        title={lockHeight ? 'Height locked' : 'Drag to resize Bottom Dock height'}
+        title={lockHeight ? t('Height locked') : t('Drag to resize Bottom Dock height')}
         className={`group/bsplit relative h-[5px] shrink-0 flex items-center justify-center transition-colors ${
           lockHeight ? 'cursor-default' : 'cursor-row-resize'
         }`}
@@ -1867,7 +1882,7 @@ export const BottomDockView: React.FC<BottomDockViewProps> = React.memo(({
           data-testid="bottom-dock-collapse-btn"
           onPointerDown={(e) => e.stopPropagation()}
           onClick={handleCollapseBottom}
-          title="Collapse Bottom Dock"
+          title={t('Collapse Bottom Dock')}
           aria-expanded="true"
           className="absolute right-1.5 -top-[5px] h-[14px] px-1.5 rounded-ui-xs bg-ui-header border border-ui-subtle text-ui-muted hover:text-ui-primary hover:border-ui-default flex items-center justify-center cursor-pointer z-30"
         >
@@ -1918,7 +1933,7 @@ export const BottomDockView: React.FC<BottomDockViewProps> = React.memo(({
                   onPointerDown={(e) =>
                     handleStartCellSplitResize(e, cell, bottomDock.cells[cellIdx + 1], cellIdx)
                   }
-                  title={lockWidth ? 'Width locked' : 'Drag to resize side-by-side palettes'}
+                  title={lockWidth ? t('Width locked') : t('Drag to resize side-by-side palettes')}
                   className={`group/csplit relative w-1 shrink-0 flex items-center justify-center transition-colors ${
                     lockWidth ? 'cursor-default' : 'cursor-col-resize'
                   }`}
@@ -2055,7 +2070,7 @@ export function detectDockDropTarget(
   }
   if (bestFloatingMatch) {
     const targetFp = (layout.floatingPanels ?? []).find((p) => p.id === bestFloatingMatch!.id);
-    const title = targetFp ? DOCK_PANEL_META[targetFp.activePanelId].title : 'Panel';
+    const title = targetFp ? translateData(DOCK_PANEL_META[targetFp.activePanelId].title) : translate('Panel');
     return {
       kind: 'floating-tab',
       targetFloatingId: bestFloatingMatch.id,
@@ -2065,7 +2080,7 @@ export function detectDockDropTarget(
         width: bestFloatingMatch.rect.width,
         height: bestFloatingMatch.rect.height,
       },
-      label: `Group with ${title}`,
+      label: translate('Group with {title}', { title }),
     };
   }
 
@@ -2086,7 +2101,7 @@ export function detectDockDropTarget(
         width: 28,
         height: Math.max(40, wsRect.height - 8),
       },
-      label: 'Dock Left Edge',
+      label: translate('Dock Left Edge'),
     };
   }
   if (clientX <= wsRect.right + 8 && clientX >= wsRect.right - outerEdgeWidth) {
@@ -2100,7 +2115,7 @@ export function detectDockDropTarget(
         width: 28,
         height: Math.max(40, wsRect.height - 8),
       },
-      label: 'Dock Right Edge',
+      label: translate('Dock Right Edge'),
     };
   }
 
@@ -2130,7 +2145,7 @@ export function detectDockDropTarget(
             width: rect.width,
             height: Math.max(40, rect.height - 4),
           },
-          label: 'Dock to Strip',
+          label: translate('Dock to Strip'),
         };
       }
     }
@@ -2153,7 +2168,7 @@ export function detectDockDropTarget(
           width: Math.max(60, rect.width - 4),
           height: Math.max(24, rect.height),
         },
-        label: 'Dock to Bottom',
+        label: translate('Dock to Bottom'),
       };
     }
   }
@@ -2179,7 +2194,7 @@ export function detectDockDropTarget(
           width: 10,
           height: Math.max(40, rect.height - 8),
         },
-        label: 'New Left Column',
+        label: translate('New Left Column'),
       };
     }
     if (sideStr === 'right' && Math.abs(clientX - rect.left) <= 8) {
@@ -2193,7 +2208,7 @@ export function detectDockDropTarget(
           width: 10,
           height: Math.max(40, rect.height - 8),
         },
-        label: 'New Right Column',
+        label: translate('New Right Column'),
       };
     }
   }
@@ -2238,7 +2253,7 @@ export function detectDockDropTarget(
             width: Math.max(24, rect.width - 2),
             height: 24,
           },
-          label: 'Add as Tab',
+          label: translate('Add as Tab'),
         };
       }
 
@@ -2257,7 +2272,7 @@ export function detectDockDropTarget(
             width: splitW,
             height: Math.max(24, rect.height - 4),
           },
-          label: 'Split Left',
+          label: translate('Split Left'),
         };
       }
 
@@ -2276,7 +2291,7 @@ export function detectDockDropTarget(
             width: splitW,
             height: Math.max(24, rect.height - 4),
           },
-          label: 'Split Right',
+          label: translate('Split Right'),
         };
       }
 
@@ -2292,7 +2307,7 @@ export function detectDockDropTarget(
           width: Math.max(24, rect.width - 4),
           height: Math.max(24, rect.height - 4),
         },
-        label: 'Add as Tab',
+        label: translate('Add as Tab'),
       };
     }
   }
@@ -2339,7 +2354,7 @@ export function detectDockDropTarget(
             width: Math.max(24, rect.width - 2),
             height: 24,
           },
-          label: 'Add as Tab',
+          label: translate('Add as Tab'),
         };
       }
 
@@ -2370,7 +2385,7 @@ export function detectDockDropTarget(
             width: splitW,
             height: Math.max(24, rect.height - 4),
           },
-          label: 'Split Side-by-Side Left',
+          label: translate('Split Side-by-Side Left'),
         };
       }
 
@@ -2389,7 +2404,7 @@ export function detectDockDropTarget(
             width: splitW,
             height: Math.max(24, rect.height - 4),
           },
-          label: 'Split Side-by-Side Right',
+          label: translate('Split Side-by-Side Right'),
         };
       }
 
@@ -2406,7 +2421,7 @@ export function detectDockDropTarget(
             width: Math.max(24, rect.width - 4),
             height: splitH,
           },
-          label: 'Stack Above',
+          label: translate('Stack Above'),
         };
       }
 
@@ -2423,7 +2438,7 @@ export function detectDockDropTarget(
             width: Math.max(24, rect.width - 4),
             height: splitH,
           },
-          label: 'Stack Below',
+          label: translate('Stack Below'),
         };
       }
 
@@ -2439,7 +2454,7 @@ export function detectDockDropTarget(
           width: Math.max(24, rect.width - 4),
           height: Math.max(24, rect.height - 4),
         },
-        label: 'Add as Tab',
+        label: translate('Add as Tab'),
       };
     }
   }
@@ -2462,7 +2477,7 @@ export function detectDockDropTarget(
           width: Math.max(80, stageRect.width - 12),
           height: 32,
         },
-        label: 'Dock to Bottom',
+        label: translate('Dock to Bottom'),
       };
     }
   }
@@ -2480,7 +2495,7 @@ export function detectDockDropTarget(
           width: 24,
           height: Math.max(40, wsRect.height - 8),
         },
-        label: 'New Left Column',
+        label: translate('New Left Column'),
       };
     }
   }
@@ -2497,7 +2512,7 @@ export function detectDockDropTarget(
           width: 24,
           height: Math.max(40, wsRect.height - 8),
         },
-        label: 'New Right Column',
+        label: translate('New Right Column'),
       };
     }
   }
@@ -2528,6 +2543,7 @@ export const DockWorkspace: React.FC<DockWorkspaceProps> = React.memo(({
   statusBar,
   children,
 }) => {
+  const { t, td } = useI18n();
   const layout = useWorkspaceStore((s) => s.layout);
   const palettesHidden = useWorkspaceStore((s) => s.palettesHidden);
   const openPopover = useWorkspaceStore((s) => s.openPopover);
@@ -2575,6 +2591,7 @@ export const DockWorkspace: React.FC<DockWorkspaceProps> = React.memo(({
   useEffect(() => {
     if (!openPopover) return;
     const handleKey = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
       if (e.key === 'Escape') workspaceStoreActions.closePopover();
     };
     window.addEventListener('keydown', handleKey);
@@ -2635,6 +2652,7 @@ export const DockWorkspace: React.FC<DockWorkspaceProps> = React.memo(({
       };
 
       const onKeyDown = (ev: KeyboardEvent) => {
+        if (isImeComposing(ev)) return;
         if (ev.key === 'Escape' && active) {
           ev.preventDefault();
           cleanup();
@@ -2818,6 +2836,7 @@ export const DockWorkspace: React.FC<DockWorkspaceProps> = React.memo(({
       };
 
       const onKeyDown = (ev: KeyboardEvent) => {
+        if (isImeComposing(ev)) return;
         if (ev.key === 'Escape' && active) {
           ev.preventDefault();
           workspaceStoreActions.moveFloatingPanel(floatingId, origX, origY, false);
@@ -3140,7 +3159,7 @@ export const DockWorkspace: React.FC<DockWorkspaceProps> = React.memo(({
                   ? 'w-8 bg-ui-accent-subtle border-2 border-dashed border-ui-accent'
                   : 'bg-ui-accent-subtle/40'
               }`}
-              title="Drop to create new Left Dock column"
+              title={t('Drop to create new Left Dock column')}
             />
           )}
         </div>
@@ -3177,10 +3196,10 @@ export const DockWorkspace: React.FC<DockWorkspaceProps> = React.memo(({
                   ? 'h-8 bg-ui-accent-subtle border-2 border-dashed border-ui-accent'
                   : 'h-4 bg-ui-accent-subtle/40 border border-dashed border-ui-accent-border/60'
               }`}
-              title="Drop to dock beneath the canvas"
+              title={t('Drop to dock beneath the canvas')}
             >
               {edgeDropSide === 'bottom' && (
-                <span className="text-[10px] font-medium text-ui-primary">Dock to Bottom</span>
+                <span className="text-[10px] font-medium text-ui-primary">{t('Dock to Bottom')}</span>
               )}
             </div>
           )}
@@ -3234,7 +3253,7 @@ export const DockWorkspace: React.FC<DockWorkspaceProps> = React.memo(({
                   ? 'w-8 bg-ui-accent-subtle border-2 border-dashed border-ui-accent'
                   : 'bg-ui-accent-subtle/40'
               }`}
-              title="Drop to create new Right Dock column"
+              title={t('Drop to create new Right Dock column')}
             />
           )}
 
@@ -3321,14 +3340,14 @@ export const DockWorkspace: React.FC<DockWorkspaceProps> = React.memo(({
           >
             {renderPanelIcon(pointerDragUi.source.panelId, 'w-3.5 h-3.5 text-ui-accent')}
             <span className="font-medium">
-              {DOCK_PANEL_META[pointerDragUi.source.panelId].title}
+              {td(DOCK_PANEL_META[pointerDragUi.source.panelId].title)}
             </span>
             <span className="text-[10px] text-ui-muted border-l border-ui-subtle pl-1.5">
               {visibleDropTarget
                 ? visibleDropTarget.label
                 : pointerDragUi.dropTarget?.kind === 'self-noop'
-                  ? 'Drag outside to float'
-                  : 'Release to float'}
+                  ? t('Drag outside to float')
+                  : t('Release to float')}
             </span>
           </div>,
           document.body

@@ -453,6 +453,10 @@ export class SparseTileGrid {
     return tileSnapshotOps.computeDeltasFromSnapshot(this.host, beforeSnapshot, layerId, bounds);
   }
 
+  public computeFullLayerDeltasFromSnapshot(beforeSnapshot: Map<string, TileSnapshotEntry>, layerId: string): TileDelta[] {
+    return tileSnapshotOps.computeFullLayerDeltasFromSnapshot(this.host, beforeSnapshot, layerId);
+  }
+
   public applyTileDeltas(deltas: TileDelta[], direction: 'undo' | 'redo'): void {
     tileSnapshotOps.applyTileDeltas(this.host, deltas, direction);
   }

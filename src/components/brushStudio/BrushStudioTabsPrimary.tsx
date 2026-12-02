@@ -32,6 +32,7 @@ import {
   StudioSlider,
   StudioToggle,
 } from './BrushStudioControls';
+import { useI18n } from '../../i18n';
 
 export interface BrushStudioTabProps {
   bs: BrushSettings;
@@ -54,6 +55,7 @@ const DEFAULT_TAPER: CspTaperSettings = {
 };
 
 export const ShapeBristlesTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }) => {
+  const { t, tc } = useI18n();
   const tipInputRef = useRef<HTMLInputElement>(null);
   const subTipInputRef = useRef<HTMLInputElement>(null);
   const bristle: BristleSettings = { ...DEFAULT_BRISTLE_SETTINGS, ...(bs.bristle || {}) };
@@ -123,18 +125,18 @@ export const ShapeBristlesTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch })
   return (
     <div className="divide-y divide-ui-subtle">
       <StudioSection
-        title="Engine & Tip Profile"
-        summary={bristle.profile}
+        title={t('Engine & Tip Profile')}
+        summary={tc('bristleProfile', bristle.profile)}
         divider={false}
         defaultOpen
       >
         <StudioSegmented<BrushRenderMode>
-          label="Render Mode"
+          label={t('Render Mode')}
           value={renderMode}
           options={[
-            { id: 'stamp', label: 'Stamp' },
-            { id: 'bristle-ribbon', label: 'Bristle Ribbon' },
-            { id: 'bristle-hybrid', label: 'Bristle Hybrid' },
+            { id: 'stamp', label: t('Stamp') },
+            { id: 'bristle-ribbon', label: t('Bristle Ribbon') },
+            { id: 'bristle-hybrid', label: t('Bristle Hybrid') },
           ]}
           onChange={(mode) =>
             onPatch({
@@ -149,16 +151,16 @@ export const ShapeBristlesTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch })
         />
 
         <StudioSegmented<BristleProfilePreset>
-          label="Brush Tip Profile"
+          label={t('Brush Tip Profile')}
           value={bristle.profile}
           options={[
-            { id: 'round', label: 'Round' },
-            { id: 'flat', label: 'Flat' },
-            { id: 'filbert', label: 'Filbert' },
-            { id: 'fan', label: 'Fan' },
-            { id: 'rake', label: 'Rake' },
-            { id: 'knife', label: 'Knife' },
-            { id: 'custom', label: 'Custom' },
+            { id: 'round', label: t('Round') },
+            { id: 'flat', label: tc('bristleTip', 'Flat') },
+            { id: 'filbert', label: t('Filbert') },
+            { id: 'fan', label: t('Fan') },
+            { id: 'rake', label: t('Rake') },
+            { id: 'knife', label: t('Knife') },
+            { id: 'custom', label: t('Custom') },
           ]}
           onChange={applyProfilePreset}
         />
@@ -167,13 +169,15 @@ export const ShapeBristlesTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch })
         <div className="p-2 rounded-ui-sm bg-ui-input border border-ui-subtle flex items-center gap-2.5">
           <div className="w-11 h-11 rounded-ui-xs bg-neutral-950 border border-ui-default flex items-center justify-center overflow-hidden shrink-0">
             {bs.customTipDataUrl ? (
-              <img src={bs.customTipDataUrl} alt="Tip" className="w-9 h-9 object-contain" />
+              <img src={bs.customTipDataUrl} alt={t('Tip')} className="w-9 h-9 object-contain" />
             ) : (
               <div className="w-6 h-6 rounded-full bg-white/85" />
             )}
           </div>
           <div className="flex-1 min-w-0 space-y-1.5">
-            <div className="text-[11px] text-ui-primary font-medium truncate">Primary Tip Shape</div>
+            <div className="text-[11px] text-ui-primary font-medium truncate">
+              {t('Primary Tip Shape')}
+            </div>
             <div className="flex items-center gap-1.5">
               <button
                 type="button"
@@ -181,7 +185,7 @@ export const ShapeBristlesTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch })
                 className="h-6 px-2 rounded-ui-xs bg-ui-control hover:bg-ui-control-hover border border-ui-default text-[10px] text-ui-primary flex items-center gap-1 cursor-pointer transition-colors"
               >
                 <Upload className="w-3 h-3" />
-                <span>Upload PNG</span>
+                <span>{t('Upload PNG')}</span>
               </button>
               {bs.customTipDataUrl && (
                 <button
@@ -189,7 +193,7 @@ export const ShapeBristlesTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch })
                   onClick={() => onPatch({ customTipDataUrl: undefined, customTipImage: undefined })}
                   className="h-6 px-2 rounded-ui-xs bg-ui-control hover:bg-ui-danger/15 border border-ui-subtle hover:border-ui-danger/40 text-[10px] text-ui-secondary hover:text-ui-danger cursor-pointer transition-colors"
                 >
-                  Clear
+                  {t('Clear')}
                 </button>
               )}
             </div>
@@ -209,15 +213,15 @@ export const ShapeBristlesTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch })
       </StudioSection>
 
       <StudioSection
-        title="Multi-Tip Atlas"
-        summary={subTipCount > 0 ? `${subTipCount} tips` : 'Single'}
+        title={t('Multi-Tip Atlas')}
+        summary={subTipCount > 0 ? t('{count} tips', { count: subTipCount }) : t('Single')}
         summaryTone={subTipCount > 0 ? 'accent' : 'muted'}
         defaultOpen={subTipCount > 0}
         divider={false}
       >
         <div className="flex items-center justify-between gap-2">
           <span className="text-[10.5px] text-ui-muted">
-            Combine up to 16 sequential or random tip shapes
+            {t('Combine up to 16 sequential or random tip shapes')}
           </span>
           <button
             type="button"
@@ -225,7 +229,7 @@ export const ShapeBristlesTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch })
             className="h-6 px-2 rounded-ui-xs bg-ui-control hover:bg-ui-control-hover border border-ui-default text-[10px] text-ui-primary flex items-center gap-1 cursor-pointer transition-colors shrink-0"
           >
             <Plus className="w-3 h-3" />
-            <span>Add Tip</span>
+            <span>{t('Add Tip')}</span>
           </button>
           <input
             ref={subTipInputRef}
@@ -251,7 +255,7 @@ export const ShapeBristlesTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch })
                   <button
                     type="button"
                     onClick={() => removeSubTip(idx)}
-                    aria-label={`Remove sub-tip ${idx + 1}`}
+                    aria-label={t('Remove sub-tip {n}', { n: idx + 1 })}
                     className="absolute inset-0 bg-ui-overlay opacity-0 group-hover:opacity-100 flex items-center justify-center text-ui-danger cursor-pointer"
                   >
                     <Trash2 className="w-3 h-3" />
@@ -260,13 +264,13 @@ export const ShapeBristlesTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch })
               ))}
             </div>
             <StudioSegmented<CspSubTipOrder>
-              label="Sub-Tip Order"
+              label={t('Sub-Tip Order')}
               value={bs.subTipOrder ?? 'sequential'}
               options={[
-                { id: 'sequential', label: 'Sequential' },
-                { id: 'random', label: 'Random' },
-                { id: 'direction', label: 'Direction' },
-                { id: 'reverse', label: 'Reverse' },
+                { id: 'sequential', label: t('Sequential') },
+                { id: 'random', label: t('Random') },
+                { id: 'direction', label: t('Direction') },
+                { id: 'reverse', label: t('Reverse') },
               ]}
               onChange={(order) => onPatch({ subTipOrder: order })}
             />
@@ -275,22 +279,22 @@ export const ShapeBristlesTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch })
       </StudioSection>
 
       <StudioSection
-        title="Bristle Architecture"
-        summary={`${bristle.count} strands`}
+        title={t('Bristle Architecture')}
+        summary={t('{count} strands', { count: bristle.count })}
         defaultOpen
         divider={false}
       >
         <StudioSlider
-          label="Bristle Count"
+          label={t('Bristle Count')}
           value={bristle.count}
           min={4}
           max={64}
           defaultValue={DEFAULT_BRISTLE_SETTINGS.count}
-          valueLabel={`${bristle.count} strands`}
+          valueLabel={t('{count} strands', { count: bristle.count })}
           onChange={(v) => patchBristle({ count: v })}
         />
         <StudioSlider
-          label="Bristle Clumping"
+          label={t('Bristle Clumping')}
           value={Math.round(bristle.clumping * 100)}
           min={0}
           max={100}
@@ -299,7 +303,7 @@ export const ShapeBristlesTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch })
           onChange={(v) => patchBristle({ clumping: v / 100 })}
         />
         <StudioSlider
-          label="Stiffness"
+          label={t('Stiffness')}
           value={Math.round(bristle.stiffness * 100)}
           min={0}
           max={100}
@@ -308,7 +312,7 @@ export const ShapeBristlesTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch })
           onChange={(v) => patchBristle({ stiffness: v / 100 })}
         />
         <StudioSlider
-          label="Pressure / Tilt Splay"
+          label={t('Pressure / Tilt Splay')}
           value={Math.round(bristle.splay * 100)}
           min={0}
           max={100}
@@ -317,7 +321,7 @@ export const ShapeBristlesTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch })
           onChange={(v) => patchBristle({ splay: v / 100 })}
         />
         <StudioSlider
-          label="Strand Irregularity"
+          label={t('Strand Irregularity')}
           value={Math.round(bristle.irregularity * 100)}
           min={0}
           max={100}
@@ -326,7 +330,7 @@ export const ShapeBristlesTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch })
           onChange={(v) => patchBristle({ irregularity: v / 100 })}
         />
         <StudioSlider
-          label="Edge Ridge Buildup"
+          label={t('Edge Ridge Buildup')}
           value={Math.round((bristle.edgeRidge ?? 0.2) * 100)}
           min={0}
           max={100}
@@ -337,13 +341,13 @@ export const ShapeBristlesTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch })
       </StudioSection>
 
       <StudioSection
-        title="Tip Geometry & Orientation"
+        title={t('Tip Geometry & Orientation')}
         summary={`${Math.round((bs.hardness ?? 0.9) * 100)}%`}
         defaultOpen
         divider={false}
       >
         <StudioSlider
-          label="Hardness"
+          label={t('Hardness')}
           value={Math.round((bs.hardness ?? 0.9) * 100)}
           min={0}
           max={100}
@@ -352,7 +356,7 @@ export const ShapeBristlesTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch })
           onChange={(v) => onPatch({ hardness: v / 100 })}
         />
         <StudioSlider
-          label="Thickness (Aspect)"
+          label={t('Thickness (Aspect)')}
           value={Math.round((bs.thickness ?? 1.0) * 100)}
           min={5}
           max={100}
@@ -361,7 +365,7 @@ export const ShapeBristlesTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch })
           onChange={(v) => onPatch({ thickness: v / 100 })}
         />
         <StudioSlider
-          label="Tip Angle"
+          label={t('Tip Angle')}
           value={Math.round(bs.customTipAngle ?? 0)}
           min={-180}
           max={180}
@@ -370,41 +374,41 @@ export const ShapeBristlesTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch })
           onChange={(v) => onPatch({ customTipAngle: v })}
         />
         <StudioSegmented<CspAngleDynamicsMode>
-          label="Angle Dynamics"
+          label={t('Angle Dynamics')}
           value={bs.customTipAngleDynamics ?? 'none'}
           options={[
-            { id: 'none', label: 'Fixed' },
-            { id: 'direction', label: 'Stroke' },
-            { id: 'tilt', label: 'Tilt' },
-            { id: 'twist', label: 'Twist' },
-            { id: 'random', label: 'Random' },
+            { id: 'none', label: t('Fixed') },
+            { id: 'direction', label: tc('angleDynamics', 'Stroke') },
+            { id: 'tilt', label: t('Tilt') },
+            { id: 'twist', label: t('Twist') },
+            { id: 'random', label: t('Random') },
           ]}
           onChange={(v) => onPatch({ customTipAngleDynamics: v, rotateCursor: undefined })}
         />
         <StudioToggle
-          label="This brush rotates"
-          description="Rotate the brush cursor preview to track brush direction"
+          label={t('This brush rotates')}
+          description={t('Rotate the brush cursor preview to track brush direction')}
           checked={resolveBrushCursorRotationSpec(bs, 'brush').enabled}
           onChange={(v) => onPatch({ rotateCursor: v })}
         />
         <div className="grid grid-cols-2 gap-2">
           <StudioSegmented<CspTipFlipMode>
-            label="Flip Horizontal"
+            label={t('Flip Horizontal')}
             value={bs.flipH ?? 'none'}
             options={[
-              { id: 'none', label: 'Off' },
-              { id: 'alternate', label: 'Alt' },
-              { id: 'random', label: 'Rand' },
+              { id: 'none', label: t('Off') },
+              { id: 'alternate', label: tc('flip', 'Alt') },
+              { id: 'random', label: tc('flip', 'Rand') },
             ]}
             onChange={(v) => onPatch({ flipH: v })}
           />
           <StudioSegmented<CspTipFlipMode>
-            label="Flip Vertical"
+            label={t('Flip Vertical')}
             value={bs.flipV ?? 'none'}
             options={[
-              { id: 'none', label: 'Off' },
-              { id: 'alternate', label: 'Alt' },
-              { id: 'random', label: 'Rand' },
+              { id: 'none', label: t('Off') },
+              { id: 'alternate', label: tc('flip', 'Alt') },
+              { id: 'random', label: tc('flip', 'Rand') },
             ]}
             onChange={(v) => onPatch({ flipV: v })}
           />
@@ -415,28 +419,29 @@ export const ShapeBristlesTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch })
 };
 
 export const StrokeTaperTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }) => {
+  const { t } = useI18n();
   const taper: CspTaperSettings = { ...DEFAULT_TAPER, ...(bs.taper || {}) };
   const patchTaper = (p: Partial<CspTaperSettings>) => onPatch({ taper: { ...taper, ...p } });
 
   const taperSummary =
     taper.useIn && taper.useOut
-      ? 'In & Out'
+      ? t('In & Out')
       : taper.useIn
-        ? 'In'
+        ? t('In')
         : taper.useOut
-          ? 'Out'
-          : 'Off';
+          ? t('Out')
+          : t('Off');
 
   return (
     <div className="divide-y divide-ui-subtle">
       <StudioSection
-        title="Stroke Path & Smoothing"
+        title={t('Stroke Path & Smoothing')}
         summary={`${Math.round((bs.spacing ?? 0.06) * 100)}%`}
         divider={false}
         defaultOpen
       >
         <StudioSlider
-          label="Spacing"
+          label={t('Spacing')}
           value={Math.round((bs.spacing ?? 0.06) * 100)}
           min={2}
           max={100}
@@ -445,7 +450,7 @@ export const StrokeTaperTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }) =
           onChange={(v) => onPatch({ spacing: v / 100 })}
         />
         <StudioSlider
-          label="Streamline / Stabilization"
+          label={t('Streamline / Stabilization')}
           value={Math.round(bs.stabilization ?? 10)}
           min={0}
           max={50}
@@ -454,7 +459,7 @@ export const StrokeTaperTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }) =
           onChange={(v) => onPatch({ stabilization: v })}
         />
         <StudioSlider
-          label="Post-Correction"
+          label={t('Post-Correction')}
           value={Math.round(bs.postCorrection ?? 0)}
           min={0}
           max={5}
@@ -463,29 +468,29 @@ export const StrokeTaperTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }) =
           onChange={(v) => onPatch({ postCorrection: v })}
         />
         <StudioToggle
-          label="Sharp Angles"
-          description="Preserve crisp corners instead of rounding"
+          label={t('Sharp Angles')}
+          description={t('Preserve crisp corners instead of rounding')}
           checked={bs.sharpCorners !== false}
           onChange={(v) => onPatch({ sharpCorners: v })}
         />
       </StudioSection>
 
       <StudioSection
-        title="Taper In & Taper Out"
+        title={t('Taper In & Taper Out')}
         summary={taperSummary}
         summaryTone={taper.useIn || taper.useOut ? 'accent' : 'muted'}
         defaultOpen
         divider={false}
       >
         <StudioToggle
-          label="Enable Taper In"
+          label={t('Enable Taper In')}
           checked={Boolean(taper.useIn)}
           onChange={(v) => patchTaper({ useIn: v })}
         />
         {taper.useIn && (
           <>
             <StudioSlider
-              label="Taper In Length"
+              label={t('Taper In Length')}
               value={Math.round(taper.inLength)}
               min={4}
               max={200}
@@ -494,7 +499,7 @@ export const StrokeTaperTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }) =
               onChange={(v) => patchTaper({ inLength: v })}
             />
             <StudioSlider
-              label="Start Sharpness"
+              label={t('Start Sharpness')}
               value={Math.round((taper.startingSharpness ?? 0.8) * 100)}
               min={0}
               max={100}
@@ -506,14 +511,14 @@ export const StrokeTaperTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }) =
         )}
 
         <StudioToggle
-          label="Enable Taper Out"
+          label={t('Enable Taper Out')}
           checked={Boolean(taper.useOut)}
           onChange={(v) => patchTaper({ useOut: v })}
         />
         {taper.useOut && (
           <>
             <StudioSlider
-              label="Taper Out Length"
+              label={t('Taper Out Length')}
               value={Math.round(taper.outLength)}
               min={4}
               max={250}
@@ -522,7 +527,7 @@ export const StrokeTaperTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }) =
               onChange={(v) => patchTaper({ outLength: v })}
             />
             <StudioSlider
-              label="End Sharpness"
+              label={t('End Sharpness')}
               value={Math.round((taper.endingSharpness ?? 0.8) * 100)}
               min={0}
               max={100}
@@ -535,17 +540,17 @@ export const StrokeTaperTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }) =
 
         <div className="pt-2 border-t border-ui-subtle space-y-1">
           <StudioToggle
-            label="Affect Size"
+            label={t('Affect Size')}
             checked={taper.affectSize !== false}
             onChange={(v) => patchTaper({ affectSize: v })}
           />
           <StudioToggle
-            label="Affect Density / Opacity"
+            label={t('Affect Density / Opacity')}
             checked={Boolean(taper.affectDensity || taper.affectOpacity)}
             onChange={(v) => patchTaper({ affectDensity: v, affectOpacity: v })}
           />
           <StudioToggle
-            label="Affect Paint Load (Dry Tail)"
+            label={t('Affect Paint Load (Dry Tail)')}
             checked={taper.affectLoad !== false}
             onChange={(v) => patchTaper({ affectLoad: v })}
           />
@@ -556,6 +561,7 @@ export const StrokeTaperTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }) =
 };
 
 export const TextureGrainTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }) => {
+  const { t, tc, td } = useI18n();
   const texInputRef = useRef<HTMLInputElement>(null);
   const natural = { ...DEFAULT_NATURAL_PAINT_SETTINGS, ...(bs.naturalPaint || {}) };
 
@@ -568,11 +574,15 @@ export const TextureGrainTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }) 
     []
   );
 
-  const activeTexLabel =
-    SURFACE_TEXTURE_CATALOG.find((t) => t.id === bs.surfaceTextureId)?.label ??
-    (bs.paperTexture ? 'Custom' : 'None');
-  const dualTexLabel =
-    SURFACE_TEXTURE_CATALOG.find((t) => t.id === bs.dualSurfaceTextureId)?.label ?? 'Off';
+  const activeTexEntry = SURFACE_TEXTURE_CATALOG.find((tex) => tex.id === bs.surfaceTextureId);
+  const hasActiveTexture = Boolean(activeTexEntry || bs.paperTexture);
+  const activeTexLabel = activeTexEntry
+    ? td(activeTexEntry.label)
+    : bs.paperTexture
+      ? t('Custom')
+      : t('None');
+  const dualTexEntry = SURFACE_TEXTURE_CATALOG.find((tex) => tex.id === bs.dualSurfaceTextureId);
+  const dualTexLabel = dualTexEntry ? td(dualTexEntry.label) : t('Off');
   const grainPct = Math.round((bs.grain ?? bs.textureDensity ?? 0) * 100);
 
   const selectBuiltinTexture = (id: SurfaceTextureId) => {
@@ -605,15 +615,15 @@ export const TextureGrainTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }) 
     <div className="divide-y divide-ui-subtle">
       {/* Built-in 512x512 Seamless Surface Texture Gallery */}
       <StudioSection
-        title="Surface Texture Library"
+        title={t('Surface Texture Library')}
         summary={activeTexLabel}
-        summaryTone={activeTexLabel !== 'None' ? 'accent' : 'muted'}
+        summaryTone={hasActiveTexture ? 'accent' : 'muted'}
         divider={false}
         defaultOpen
       >
         <div className="flex items-center justify-between gap-2">
           <span className="text-[10px] font-ui-mono tabular-nums text-ui-muted">
-            512 × 512 seamless grain
+            {t('512 × 512 seamless grain')}
           </span>
           <button
             type="button"
@@ -621,7 +631,7 @@ export const TextureGrainTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }) 
             className="h-6 px-2 rounded-ui-xs bg-ui-control hover:bg-ui-control-hover border border-ui-default text-[10px] text-ui-primary flex items-center gap-1 cursor-pointer transition-colors"
           >
             <Upload className="w-3 h-3" />
-            <span>Import PNG/WebP</span>
+            <span>{t('Import PNG/WebP')}</span>
           </button>
           <input
             ref={texInputRef}
@@ -639,12 +649,13 @@ export const TextureGrainTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }) 
         <div className="grid grid-cols-4 gap-1.5">
           {thumbnails.map((tex) => {
             const active = bs.surfaceTextureId === tex.id;
+            const texLabel = td(tex.label);
             return (
               <button
                 key={tex.id}
                 type="button"
                 onClick={() => selectBuiltinTexture(tex.id)}
-                title={tex.desc}
+                title={td(tex.desc)}
                 className={`p-1 rounded-ui-xs border text-left transition-colors cursor-pointer ${
                   active
                     ? 'border-ui-accent bg-ui-accent-subtle'
@@ -653,37 +664,37 @@ export const TextureGrainTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }) 
               >
                 <div className="w-full aspect-square rounded-ui-xs overflow-hidden bg-ui-void mb-1">
                   {tex.url && (
-                    <img src={tex.url} alt={tex.label} className="w-full h-full object-cover" />
+                    <img src={tex.url} alt={texLabel} className="w-full h-full object-cover" />
                   )}
                 </div>
-                <div className="text-[9px] text-ui-primary truncate leading-tight">{tex.label}</div>
+                <div className="text-[9px] text-ui-primary truncate leading-tight">{texLabel}</div>
               </button>
             );
           })}
         </div>
 
         <StudioSegmented<GrainMappingMode>
-          label="Spatial Grain Mapping"
+          label={t('Spatial Grain Mapping')}
           value={bs.grainMappingMode ?? 'canvas-locked'}
           options={[
-            { id: 'canvas-locked', label: 'Canvas' },
-            { id: 'brush-aligned', label: 'Brush' },
-            { id: 'stroke-flow', label: 'Flow' },
-            { id: 'random-per-stroke', label: 'Random' },
+            { id: 'canvas-locked', label: t('Canvas') },
+            { id: 'brush-aligned', label: t('Brush') },
+            { id: 'stroke-flow', label: tc('grainMap', 'Flow') },
+            { id: 'random-per-stroke', label: t('Random') },
           ]}
           onChange={(m) => onPatch({ grainMappingMode: m })}
         />
       </StudioSection>
 
       <StudioSection
-        title="Grain & Paper Physics"
+        title={t('Grain & Paper Physics')}
         summary={`${grainPct}%`}
         summaryTone={grainPct > 0 ? 'accent' : 'muted'}
         defaultOpen
         divider={false}
       >
         <StudioSlider
-          label="Grain Depth / Intensity"
+          label={t('Grain Depth / Intensity')}
           value={grainPct}
           min={0}
           max={100}
@@ -692,7 +703,7 @@ export const TextureGrainTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }) 
           onChange={(v) => onPatch({ grain: v / 100, textureDensity: v / 100 })}
         />
         <StudioSlider
-          label="Dry-Brush Valley Cutoff"
+          label={t('Dry-Brush Valley Cutoff')}
           value={Math.round(natural.dryBrush * 100)}
           min={0}
           max={100}
@@ -701,7 +712,7 @@ export const TextureGrainTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }) 
           onChange={(v) => onPatch({ naturalPaint: { ...natural, dryBrush: v / 100 } })}
         />
         <StudioSlider
-          label="Scale"
+          label={t('Scale')}
           value={Math.round((bs.paperTextureScale ?? 1.0) * 100)}
           min={20}
           max={300}
@@ -710,7 +721,7 @@ export const TextureGrainTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }) 
           onChange={(v) => onPatch({ paperTextureScale: v / 100 })}
         />
         <StudioSlider
-          label="Rotation"
+          label={t('Rotation')}
           value={Math.round(bs.paperTextureRotate ?? 0)}
           min={-180}
           max={180}
@@ -719,7 +730,7 @@ export const TextureGrainTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }) 
           onChange={(v) => onPatch({ paperTextureRotate: v })}
         />
         <StudioSlider
-          label="Contrast"
+          label={t('Contrast')}
           value={Math.round(bs.paperTextureContrast ?? 0)}
           min={-80}
           max={80}
@@ -728,7 +739,7 @@ export const TextureGrainTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }) 
           onChange={(v) => onPatch({ paperTextureContrast: v })}
         />
         <StudioSlider
-          label="Brightness"
+          label={t('Brightness')}
           value={Math.round(bs.paperTextureBrightness ?? 0)}
           min={-50}
           max={50}
@@ -737,19 +748,19 @@ export const TextureGrainTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }) 
           onChange={(v) => onPatch({ paperTextureBrightness: v })}
         />
         <StudioSegmented<CspPaperTextureMode>
-          label="Texture Blend Mode"
+          label={t('Texture Blend Mode')}
           value={bs.paperTextureMode ?? 'compare'}
           options={[
-            { id: 'compare', label: 'Compare' },
-            { id: 'multiply', label: 'Multiply' },
-            { id: 'subtract', label: 'Subtract' },
-            { id: 'overlay', label: 'Overlay' },
-            { id: 'outline', label: 'Outline' },
+            { id: 'compare', label: tc('textureMode', 'Compare') },
+            { id: 'multiply', label: tc('blendMode', 'Multiply') },
+            { id: 'subtract', label: tc('blendMode', 'Subtract') },
+            { id: 'overlay', label: tc('blendMode', 'Overlay') },
+            { id: 'outline', label: tc('textureMode', 'Outline') },
           ]}
           onChange={(v) => onPatch({ paperTextureMode: v })}
         />
         <StudioToggle
-          label="Invert Texture"
+          label={t('Invert Texture')}
           checked={Boolean(bs.paperTextureInverted)}
           onChange={(v) => onPatch({ paperTextureInverted: v })}
         />
@@ -757,7 +768,7 @@ export const TextureGrainTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }) 
 
       {/* Dual Grain Secondary Surface */}
       <StudioSection
-        title="Secondary Dual Grain"
+        title={t('Secondary Dual Grain')}
         summary={dualTexLabel}
         summaryTone={bs.dualSurfaceTextureId ? 'accent' : 'muted'}
         defaultOpen={Boolean(bs.dualSurfaceTextureId)}
@@ -772,16 +783,16 @@ export const TextureGrainTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }) 
           }
           className="w-full h-[var(--ui-control-height)] px-2 rounded-ui-sm bg-ui-input border border-ui-subtle hover:border-ui-default text-[11px] text-ui-primary"
         >
-          <option value="">None</option>
-          {SURFACE_TEXTURE_CATALOG.map((t) => (
-            <option key={t.id} value={t.id}>
-              {t.label}
+          <option value="">{t('None')}</option>
+          {SURFACE_TEXTURE_CATALOG.map((tex) => (
+            <option key={tex.id} value={tex.id}>
+              {td(tex.label)}
             </option>
           ))}
         </select>
         {bs.dualSurfaceTextureId && (
           <StudioSlider
-            label="Dual Grain Depth"
+            label={t('Dual Grain Depth')}
             value={Math.round((bs.dualGrainDepth ?? 0.35) * 100)}
             min={0}
             max={100}
@@ -794,8 +805,8 @@ export const TextureGrainTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }) 
 
       {/* Pressure-to-Penetration Curve */}
       <StudioSection
-        title="Valley Penetration Curve"
-        summary="Curve"
+        title={t('Valley Penetration Curve')}
+        summary={t('Curve')}
         defaultOpen={false}
         divider={false}
       >
@@ -823,6 +834,7 @@ export const TextureGrainTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }) 
 };
 
 export const DualBrushTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }) => {
+  const { t, tc } = useI18n();
   const dualInputRef = useRef<HTMLInputElement>(null);
 
   const patchDual = (patch: Partial<typeof bs>) => {
@@ -867,15 +879,15 @@ export const DualBrushTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }) => 
   return (
     <div className="divide-y divide-ui-subtle">
       <StudioSection
-        title="Dual Brush Compositing"
-        summary={bs.dualBrush ? 'Active' : 'Off'}
+        title={t('Dual Brush Compositing')}
+        summary={bs.dualBrush ? t('Active') : t('Off')}
         summaryTone={bs.dualBrush ? 'accent' : 'muted'}
         divider={false}
         defaultOpen
       >
         <StudioToggle
-          label="Enable Dual Brush"
-          description="Modulate primary tip with a secondary tip shape"
+          label={t('Enable Dual Brush')}
+          description={t('Modulate primary tip with a secondary tip shape')}
           checked={Boolean(bs.dualBrush)}
           onChange={(v) => patchDual({ dualBrush: v })}
         />
@@ -885,9 +897,9 @@ export const DualBrushTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }) => 
             <div className="p-2 rounded-ui-sm bg-ui-input border border-ui-subtle flex items-center gap-2.5">
               <div className="w-11 h-11 rounded-ui-xs bg-neutral-950 border border-ui-default flex items-center justify-center overflow-hidden shrink-0">
                 {bs.dualTipDataUrl ? (
-                  <img src={bs.dualTipDataUrl} alt="Dual Tip" className="w-9 h-9 object-contain" />
+                  <img src={bs.dualTipDataUrl} alt={t('Dual Tip')} className="w-9 h-9 object-contain" />
                 ) : (
-                  <span className="text-[9px] text-ui-muted">None</span>
+                  <span className="text-[9px] text-ui-muted">{t('None')}</span>
                 )}
               </div>
               <div className="flex flex-wrap items-center gap-1.5 min-w-0">
@@ -897,7 +909,7 @@ export const DualBrushTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }) => 
                   className="h-6 px-2 rounded-ui-xs bg-ui-control hover:bg-ui-control-hover border border-ui-default text-[10px] text-ui-primary flex items-center gap-1 cursor-pointer transition-colors"
                 >
                   <Upload className="w-3 h-3" />
-                  <span>Upload Tip</span>
+                  <span>{t('Upload Tip')}</span>
                 </button>
                 <button
                   type="button"
@@ -908,7 +920,7 @@ export const DualBrushTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }) => 
                   }}
                   className="h-6 px-2 rounded-ui-xs bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-[10px] text-ui-secondary hover:text-ui-primary cursor-pointer transition-colors"
                 >
-                  Use Rake Tip
+                  {t('Use Rake Tip')}
                 </button>
               </div>
               <input
@@ -935,7 +947,7 @@ export const DualBrushTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }) => 
               | 'overlay'
               | 'screen'
             >
-              label="Composite Blend Mode"
+              label={t('Composite Blend Mode')}
               value={
                 (bs.dualBrushCompositeMode as
                   | 'multiply'
@@ -949,21 +961,21 @@ export const DualBrushTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }) => 
                   | 'screen') || 'multiply'
               }
               options={[
-                { id: 'multiply', label: 'Multiply' },
-                { id: 'subtract', label: 'Subtract' },
-                { id: 'darken', label: 'Darken' },
-                { id: 'height', label: 'Height' },
-                { id: 'linear-burn', label: 'Lin Burn' },
-                { id: 'color-burn', label: 'Col Burn' },
-                { id: 'compare-density', label: 'Compare' },
-                { id: 'overlay', label: 'Overlay' },
-                { id: 'screen', label: 'Screen' },
+                { id: 'multiply', label: tc('blendMode', 'Multiply') },
+                { id: 'subtract', label: tc('blendMode', 'Subtract') },
+                { id: 'darken', label: tc('blendMode', 'Darken') },
+                { id: 'height', label: tc('textureMode', 'Height') },
+                { id: 'linear-burn', label: tc('dualBlend', 'Lin Burn') },
+                { id: 'color-burn', label: tc('dualBlend', 'Col Burn') },
+                { id: 'compare-density', label: tc('textureMode', 'Compare') },
+                { id: 'overlay', label: tc('blendMode', 'Overlay') },
+                { id: 'screen', label: tc('blendMode', 'Screen') },
               ]}
               onChange={(v) => patchDual({ dualBrushCompositeMode: v })}
             />
 
             <StudioSlider
-              label="Dual Scale"
+              label={t('Dual Scale')}
               value={Math.round((bs.dualScale ?? 1.0) * 100)}
               min={20}
               max={300}
@@ -972,7 +984,7 @@ export const DualBrushTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }) => 
               onChange={(v) => patchDual({ dualScale: v / 100 })}
             />
             <StudioSlider
-              label="Dual Angle"
+              label={t('Dual Angle')}
               value={Math.round(bs.dualAngle ?? 0)}
               min={-180}
               max={180}
@@ -981,7 +993,7 @@ export const DualBrushTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }) => 
               onChange={(v) => patchDual({ dualAngle: v })}
             />
             <StudioSlider
-              label="Dual Scatter"
+              label={t('Dual Scatter')}
               value={Math.round((bs.dualScatter ?? 0) * 100)}
               min={0}
               max={200}
@@ -990,7 +1002,7 @@ export const DualBrushTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }) => 
               onChange={(v) => patchDual({ dualScatter: v / 100 })}
             />
             <StudioSlider
-              label="Dual Spacing"
+              label={t('Dual Spacing')}
               value={Math.round((bs.dualSpacing ?? 0.1) * 100)}
               min={2}
               max={100}

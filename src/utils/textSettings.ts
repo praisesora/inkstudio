@@ -70,6 +70,26 @@ export const TEXT_FONT_PRESETS: ReadonlyArray<TextFontOption> = [
     label: 'Monospace',
     category: 'Mono',
   },
+  {
+    value: "'Hiragino Sans', 'Hiragino Kaku Gothic ProN', 'Yu Gothic', 'Meiryo', 'Noto Sans JP', sans-serif",
+    label: 'Japanese Gothic (游ゴシック)',
+    category: 'Sans',
+  },
+  {
+    value: "'Hiragino Mincho ProN', 'Yu Mincho', 'BIZ UDPMincho', 'Noto Serif JP', serif",
+    label: 'Japanese Mincho (游明朝)',
+    category: 'Serif',
+  },
+  {
+    value: "'BIZ UDPGothic', 'Meiryo', 'Hiragino Kaku Gothic ProN', 'Noto Sans JP', sans-serif",
+    label: 'Japanese UI Sans (BIZ UDゴシック)',
+    category: 'Sans',
+  },
+  {
+    value: "'Yu Mincho', 'Hiragino Mincho ProN', 'Yu Gothic', 'Meiryo', serif",
+    label: 'Japanese Manga (明朝・縦書き)',
+    category: 'Manga',
+  },
 ];
 
 export const TEXT_QUICK_COLORS: ReadonlyArray<{ hex: string; label: string }> = [

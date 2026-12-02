@@ -134,6 +134,14 @@ export function resetNativeTabletSuppressionState(activeOverride?: boolean): voi
 }
 
 /**
+ * Clears active native pen contact state (e.g. on window blur / tab hide) without disabling
+ * the native tablet channel so stale contact cannot block subsequent DOM or pen strokes.
+ */
+export function clearNativePenContact(): void {
+  nativePenInContact = false;
+}
+
+/**
  * Returns true if native WinTab / Windows Ink packets are currently active and recently received
  * (used to suppress redundant DOM `pointerType === 'pen'` PointerEvents).
  */
@@ -142,6 +150,18 @@ export function isNativePenStreamActive(nowMs?: number): boolean {
   const now =
     nowMs !== undefined ? nowMs : typeof performance !== 'undefined' ? performance.now() : Date.now();
   return lastPacketPerfMs > 0 && now - lastPacketPerfMs < 1500;
+}
+
+/**
+ * Returns true ONLY if the native tablet stream is actively in tip-down contact right now
+ * (recently received an in-contact packet without a subsequent pen-up/hover/leave).
+ * Used to guard against stale native stroke lockout on DOM/mouse pointerdown.
+ */
+export function isNativePenInActiveContact(nowMs?: number): boolean {
+  if (!activeStatus.active || !nativePenInContact || lastPacketPerfMs <= 0) return false;
+  const now =
+    nowMs !== undefined ? nowMs : typeof performance !== 'undefined' ? performance.now() : Date.now();
+  return now - lastPacketPerfMs < 500;
 }
 
 /**

@@ -20,6 +20,7 @@ export const NON_INVERTIBLE_COLLAB_UNDO_ACTIONS: ReadonlySet<HistoryActionType> 
   'filter',
   'retouch',
   'tonal-correction',
+  'canvas-resize',
 ]);
 
 export function isNonInvertibleCollabAction(actionType?: HistoryActionType): boolean {

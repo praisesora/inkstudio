@@ -49,6 +49,7 @@ import {
   useWorkspaceStore,
   workspaceStoreActions,
 } from '../stores';
+import { isImeComposing, useI18n } from '../i18n';
 
 export async function toggleAppFullscreen(): Promise<void> {
   try {
@@ -291,6 +292,7 @@ export const CommandBar: React.FC<CommandBarProps> = React.memo(({
   handlers,
   themePreset: _themePreset = 'modern',
 }) => {
+  const { t, td } = useI18n();
   const commandBarIds = useWorkspaceStore((s) => s.commandBarIds);
   const showCommandBar = useWorkspaceStore((s) => s.showCommandBar);
   const activePreset = useWorkspaceStore((s) => s.activePreset);
@@ -322,6 +324,7 @@ export const CommandBar: React.FC<CommandBarProps> = React.memo(({
       }
     };
     const handleKey = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
       if (e.key === 'Escape') {
         setIsCustomizeOpen(false);
         setIsPresetMenuOpen(false);
@@ -356,7 +359,7 @@ export const CommandBar: React.FC<CommandBarProps> = React.memo(({
 
   const activePresetDisplayLabel = activeSavedProfile
     ? activeSavedProfile.name
-    : WORKSPACE_PRESET_LABELS[activePreset];
+    : td(WORKSPACE_PRESET_LABELS[activePreset]);
 
   const handleCommitSaveWorkspace = () => {
     const name = saveNameDraft.trim();
@@ -364,7 +367,7 @@ export const CommandBar: React.FC<CommandBarProps> = React.memo(({
     const saved = workspaceStoreActions.saveCustomWorkspace(name);
     setSaveNameDraft('');
     setIsSaveFormOpen(false);
-    uiStoreActions.showToast(`Saved workspace "${saved.name}"`);
+    uiStoreActions.showToast(t('Saved workspace "{name}"', { name: saved.name }));
   };
 
   return (
@@ -381,6 +384,7 @@ export const CommandBar: React.FC<CommandBarProps> = React.memo(({
             if (!entry) return null;
             const disabled = isCommandDisabled(cmdId, handlers);
             const active = isCommandActive(cmdId, handlers, palettesHidden, quickBrushPanelVisible);
+            const cmdLabel = td(entry.label);
 
             return (
               <button
@@ -388,8 +392,8 @@ export const CommandBar: React.FC<CommandBarProps> = React.memo(({
                 type="button"
                 disabled={disabled}
                 onClick={() => executeWorkspaceCommand(cmdId, handlers)}
-                title={`${entry.label}${entry.shortcut ? ` (${entry.shortcut})` : ''}`}
-                aria-label={entry.label}
+                title={`${cmdLabel}${entry.shortcut ? ` (${entry.shortcut})` : ''}`}
+                aria-label={cmdLabel}
                 aria-pressed={active || undefined}
                 className={`w-5 h-5 rounded-ui-xs flex items-center justify-center transition-colors shrink-0 ${
                   disabled
@@ -412,8 +416,8 @@ export const CommandBar: React.FC<CommandBarProps> = React.memo(({
                 setIsPresetMenuOpen(false);
                 setIsCustomizeOpen((v) => !v);
               }}
-              title="Customize Command Bar"
-              aria-label="Customize Command Bar"
+              title={t('Customize Command Bar')}
+              aria-label={t('Customize Command Bar')}
               className={`w-5 h-5 rounded-ui-xs flex items-center justify-center transition-colors cursor-pointer ${
                 isCustomizeOpen
                   ? 'bg-ui-control-active text-ui-accent'
@@ -426,13 +430,13 @@ export const CommandBar: React.FC<CommandBarProps> = React.memo(({
             {isCustomizeOpen && (
               <div className="fixed top-9 left-1/2 -translate-x-1/2 w-64 rounded-ui-md shadow-ui-popover p-2 z-50 text-[11px] bg-ui-elevated border border-ui-default text-ui-primary">
                 <div className="flex items-center justify-between pb-1.5 mb-1.5 border-b border-ui-subtle">
-                  <span className="font-medium text-xs">Command Bar</span>
+                  <span className="font-medium text-xs">{t('Command Bar')}</span>
                   <button
                     type="button"
                     onClick={() => workspaceStoreActions.resetCommandBar()}
                     className="text-[10px] text-ui-muted hover:text-ui-primary cursor-pointer"
                   >
-                    Reset
+                    {t('Reset')}
                   </button>
                 </div>
 
@@ -440,7 +444,7 @@ export const CommandBar: React.FC<CommandBarProps> = React.memo(({
                 {commandBarIds.length > 0 && (
                   <div className="mb-2 space-y-0.5 max-h-32 overflow-y-auto">
                     <div className="text-[10px] uppercase tracking-wider text-ui-muted px-1 mb-0.5 tabular-nums">
-                      Pinned ({commandBarIds.length})
+                      {t('Pinned ({count})', { count: commandBarIds.length })}
                     </div>
                     {commandBarIds.map((cid, idx) => {
                       const entry = catalogById.get(cid);
@@ -452,7 +456,7 @@ export const CommandBar: React.FC<CommandBarProps> = React.memo(({
                         >
                           <div className="flex items-center gap-1.5 min-w-0">
                             {renderCommandIcon(cid)}
-                            <span className="truncate">{entry.label}</span>
+                            <span className="truncate">{td(entry.label)}</span>
                           </div>
                           <div className="flex items-center gap-0.5 shrink-0">
                             <button
@@ -460,7 +464,7 @@ export const CommandBar: React.FC<CommandBarProps> = React.memo(({
                               disabled={idx === 0}
                               onClick={() => workspaceStoreActions.moveCommandBarItem(cid, -1)}
                               className="p-0.5 text-ui-muted hover:text-ui-primary disabled:opacity-25 cursor-pointer"
-                              title="Move left"
+                              title={t('Move left')}
                             >
                               <ChevronUp className="w-3 h-3" />
                             </button>
@@ -469,7 +473,7 @@ export const CommandBar: React.FC<CommandBarProps> = React.memo(({
                               disabled={idx === commandBarIds.length - 1}
                               onClick={() => workspaceStoreActions.moveCommandBarItem(cid, 1)}
                               className="p-0.5 text-ui-muted hover:text-ui-primary disabled:opacity-25 cursor-pointer"
-                              title="Move right"
+                              title={t('Move right')}
                             >
                               <ChevronDown className="w-3 h-3" />
                             </button>
@@ -477,7 +481,7 @@ export const CommandBar: React.FC<CommandBarProps> = React.memo(({
                               type="button"
                               onClick={() => workspaceStoreActions.toggleCommandBarItem(cid)}
                               className="p-0.5 text-ui-muted hover:text-ui-danger cursor-pointer"
-                              title="Remove"
+                              title={t('Remove')}
                             >
                               <X className="w-3 h-3" />
                             </button>
@@ -490,7 +494,7 @@ export const CommandBar: React.FC<CommandBarProps> = React.memo(({
 
                 {/* Toggle all catalog commands */}
                 <div className="text-[10px] uppercase tracking-wider text-ui-muted px-1 mb-0.5">
-                  Available Commands
+                  {t('Available Commands')}
                 </div>
                 <div className="max-h-44 overflow-y-auto space-y-0.5">
                   {COMMAND_CATALOG.map((entry) => {
@@ -508,7 +512,7 @@ export const CommandBar: React.FC<CommandBarProps> = React.memo(({
                       >
                         <span className="flex items-center gap-1.5 min-w-0">
                           {renderCommandIcon(entry.id)}
-                          <span className="truncate">{entry.label}</span>
+                          <span className="truncate">{td(entry.label)}</span>
                         </span>
                         {pinned && <Check className="w-3 h-3 text-ui-accent shrink-0" />}
                       </button>
@@ -533,7 +537,7 @@ export const CommandBar: React.FC<CommandBarProps> = React.memo(({
             });
           }}
           data-testid="workspace-preset-trigger"
-          title="Workspace Archetypes, Saved Profiles & Left-Handed Mirror"
+          title={t('Workspace Archetypes, Saved Profiles & Left-Handed Mirror')}
           className="h-6 px-2 rounded-ui-sm flex items-center gap-1 text-[11px] transition-colors cursor-pointer bg-ui-input hover:bg-ui-control-hover border border-ui-subtle text-ui-secondary hover:text-ui-primary"
         >
           <LayoutGrid className="w-3 h-3 text-ui-accent shrink-0" />
@@ -543,10 +547,10 @@ export const CommandBar: React.FC<CommandBarProps> = React.memo(({
           {leftHandedMode && (
             <span
               data-testid="workspace-left-handed-badge"
-              title="Left-Handed Mirror Active"
+              title={t('Left-Handed Mirror Active')}
               className="px-1 rounded-ui-xs bg-ui-accent-subtle text-ui-accent font-ui-mono text-[9px] leading-tight"
             >
-              LH
+              {t('LH')}
             </span>
           )}
           {anyLockActive && (
@@ -554,14 +558,16 @@ export const CommandBar: React.FC<CommandBarProps> = React.memo(({
               data-testid="workspace-lock-indicator"
               title={
                 allLocksActive
-                  ? 'All palette locks active (Width, Height, Move)'
-                  : `Palette locks active: ${[
-                      workspaceLocks.lockWidth ? 'Width' : null,
-                      workspaceLocks.lockHeight ? 'Height' : null,
-                      workspaceLocks.lockMove ? 'Move' : null,
-                    ]
-                      .filter(Boolean)
-                      .join(', ')}`
+                  ? t('All palette locks active (Width, Height, Move)')
+                  : t('Palette locks active: {locks}', {
+                      locks: [
+                        workspaceLocks.lockWidth ? t('Width') : null,
+                        workspaceLocks.lockHeight ? t('Height') : null,
+                        workspaceLocks.lockMove ? t('Move') : null,
+                      ]
+                        .filter(Boolean)
+                        .join(', '),
+                    })
               }
               className="text-ui-accent flex items-center shrink-0"
             >
@@ -577,7 +583,7 @@ export const CommandBar: React.FC<CommandBarProps> = React.memo(({
             className="absolute top-7 right-0 w-60 rounded-ui-md shadow-ui-popover p-1.5 z-50 text-[11px] bg-ui-elevated border border-ui-default text-ui-primary"
           >
             <div className="px-2 py-0.5 text-[9.5px] uppercase tracking-wider text-ui-muted">
-              Workspace Archetypes
+              {t('Workspace Archetypes')}
             </div>
             {BUILT_IN_WORKSPACE_PRESET_IDS.map((preset) => {
               const selected = activePreset === preset && !activeSavedWorkspaceId;
@@ -596,10 +602,10 @@ export const CommandBar: React.FC<CommandBarProps> = React.memo(({
                       : 'text-ui-secondary hover:bg-ui-control-hover hover:text-ui-primary'
                   }`}
                 >
-                  <span className="truncate">{WORKSPACE_PRESET_LABELS[preset]}</span>
+                  <span className="truncate">{td(WORKSPACE_PRESET_LABELS[preset])}</span>
                   <span className="flex items-center gap-1 shrink-0">
                     {preset === 'photoshop-studio' && (
-                      <span className="text-[9px] font-ui-mono text-ui-muted">Options</span>
+                      <span className="text-[9px] font-ui-mono text-ui-muted">{t('Options')}</span>
                     )}
                     {selected && <Check className="w-3 h-3 text-ui-accent" />}
                   </span>
@@ -610,7 +616,7 @@ export const CommandBar: React.FC<CommandBarProps> = React.memo(({
             {/* Saved Named Custom Workspaces */}
             <div className="my-1 border-t border-ui-subtle" />
             <div className="px-2 py-0.5 flex items-center justify-between text-[9.5px] uppercase tracking-wider text-ui-muted">
-              <span>Saved Workspaces</span>
+              <span>{t('Saved Workspaces')}</span>
               {savedWorkspaces.length > 0 && (
                 <span className="font-ui-mono tabular-nums">{savedWorkspaces.length}</span>
               )}
@@ -647,8 +653,8 @@ export const CommandBar: React.FC<CommandBarProps> = React.memo(({
                           e.stopPropagation();
                           workspaceStoreActions.deleteCustomWorkspace(ws.id);
                         }}
-                        title={`Delete "${ws.name}"`}
-                        aria-label={`Delete ${ws.name}`}
+                        title={t('Delete "{name}"', { name: ws.name })}
+                        aria-label={t('Delete {name}', { name: ws.name })}
                         className="opacity-0 group-hover:opacity-100 p-0.5 rounded-ui-xs text-ui-muted hover:text-ui-danger cursor-pointer transition-opacity shrink-0"
                       >
                         <Trash2 className="w-3 h-3" />
@@ -666,12 +672,13 @@ export const CommandBar: React.FC<CommandBarProps> = React.memo(({
                     type="text"
                     autoFocus
                     data-testid="workspace-save-name-input"
-                    aria-label="Workspace Name"
-                    placeholder="e.g. Lineart, Coloring..."
+                    aria-label={t('Workspace Name')}
+                    placeholder={t('e.g. Lineart, Coloring...')}
                     maxLength={48}
                     value={saveNameDraft}
                     onChange={(e) => setSaveNameDraft(e.target.value)}
                     onKeyDown={(e) => {
+                      if (isImeComposing(e)) return;
                       if (e.key === 'Enter') {
                         e.preventDefault();
                         handleCommitSaveWorkspace();
@@ -689,7 +696,7 @@ export const CommandBar: React.FC<CommandBarProps> = React.memo(({
                     onClick={handleCommitSaveWorkspace}
                     className="h-6 px-2 rounded-ui-xs bg-ui-control-active hover:bg-ui-control-hover border border-ui-accent-border text-[10px] font-medium text-ui-primary disabled:opacity-40 cursor-pointer shrink-0"
                   >
-                    Save
+                    {t('Save')}
                   </button>
                 </div>
               </div>
@@ -704,7 +711,7 @@ export const CommandBar: React.FC<CommandBarProps> = React.memo(({
                 className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm text-left text-ui-secondary hover:bg-ui-control-hover hover:text-ui-primary cursor-pointer"
               >
                 <BookmarkPlus className="w-3 h-3 text-ui-accent" />
-                <span>Save Current Workspace...</span>
+                <span>{t('Save Current Workspace...')}</span>
               </button>
             )}
 
@@ -712,7 +719,7 @@ export const CommandBar: React.FC<CommandBarProps> = React.memo(({
 
             {/* Granular Palette & Workspace Locks */}
             <div className="px-2 py-0.5 flex items-center justify-between text-[9.5px] uppercase tracking-wider text-ui-muted">
-              <span>Palette Locks</span>
+              <span>{t('Palette Locks')}</span>
               <button
                 type="button"
                 data-testid="workspace-lock-all-btn"
@@ -720,7 +727,7 @@ export const CommandBar: React.FC<CommandBarProps> = React.memo(({
                 onClick={() => {
                   const locked = workspaceStoreActions.toggleLockAllWorkspace();
                   uiStoreActions.showToast(
-                    locked ? 'All palette locks enabled' : 'All palette locks disabled'
+                    locked ? t('All palette locks enabled') : t('All palette locks disabled')
                   );
                 }}
                 className={`px-1.5 py-[1px] rounded-ui-xs border font-ui-mono text-[9px] normal-case flex items-center gap-1 transition-colors cursor-pointer ${
@@ -736,7 +743,7 @@ export const CommandBar: React.FC<CommandBarProps> = React.memo(({
                 ) : (
                   <Unlock className="w-2.5 h-2.5" />
                 )}
-                <span>{allLocksActive ? 'Unlock All' : 'Lock All'}</span>
+                <span>{allLocksActive ? t('Unlock All') : t('Lock All')}</span>
               </button>
             </div>
 
@@ -763,7 +770,7 @@ export const CommandBar: React.FC<CommandBarProps> = React.memo(({
                         : 'text-ui-secondary hover:bg-ui-control-hover hover:text-ui-primary'
                     }`}
                   >
-                    <span className="truncate">{label}</span>
+                    <span className="truncate">{t(label)}</span>
                     {checked && <Check className="w-3 h-3 text-ui-accent shrink-0" />}
                   </button>
                 );
@@ -780,7 +787,7 @@ export const CommandBar: React.FC<CommandBarProps> = React.memo(({
               onClick={() => {
                 const next = workspaceStoreActions.toggleLeftHandedMode();
                 uiStoreActions.showToast(
-                  next ? 'Left-Handed Workspace Mirror: ON' : 'Left-Handed Workspace Mirror: OFF'
+                  next ? t('Left-Handed Workspace Mirror: ON') : t('Left-Handed Workspace Mirror: OFF')
                 );
               }}
               className={`w-full flex items-center justify-between gap-2 px-2 py-1 rounded-ui-sm text-left transition-colors cursor-pointer ${
@@ -791,14 +798,14 @@ export const CommandBar: React.FC<CommandBarProps> = React.memo(({
             >
               <span className="flex items-center gap-1.5 min-w-0">
                 <FlipHorizontal className="w-3 h-3 text-ui-accent shrink-0" />
-                <span className="truncate">Left-Handed Mirror</span>
+                <span className="truncate">{t('Left-Handed Mirror')}</span>
               </span>
               <span
                 className={`text-[9.5px] font-ui-mono uppercase ${
                   leftHandedMode ? 'text-ui-accent' : 'text-ui-muted'
                 }`}
               >
-                {leftHandedMode ? 'ON' : 'OFF'}
+                {leftHandedMode ? t('ON') : t('OFF')}
               </span>
             </button>
 
@@ -817,7 +824,7 @@ export const CommandBar: React.FC<CommandBarProps> = React.memo(({
             >
               <span className="flex items-center gap-1.5 min-w-0">
                 <PanelTop className="w-3 h-3 text-ui-muted shrink-0" />
-                <span className="truncate">Tool Options Bar</span>
+                <span className="truncate">{t('Tool Options Bar')}</span>
               </span>
               {showToolOptionsBar && <Check className="w-3 h-3 text-ui-accent shrink-0" />}
             </button>
@@ -830,7 +837,7 @@ export const CommandBar: React.FC<CommandBarProps> = React.memo(({
               }}
               className="w-full flex items-center justify-between px-2 py-1 rounded-ui-sm text-left text-ui-secondary hover:bg-ui-control-hover hover:text-ui-primary cursor-pointer"
             >
-              <span>{palettesHidden ? 'Show Palettes' : 'Hide Palettes'}</span>
+              <span>{palettesHidden ? t('Show Palettes') : t('Hide Palettes')}</span>
               <span className="text-[10px] font-ui-mono text-ui-muted">Tab</span>
             </button>
 
@@ -842,7 +849,7 @@ export const CommandBar: React.FC<CommandBarProps> = React.memo(({
               }}
               className="w-full flex items-center justify-between px-2 py-1 rounded-ui-sm text-left text-ui-secondary hover:bg-ui-control-hover hover:text-ui-primary cursor-pointer"
             >
-              <span>{quickBrushPanelVisible ? 'Hide Quick Brushes' : 'Show Quick Brushes'}</span>
+              <span>{quickBrushPanelVisible ? t('Hide Quick Brushes') : t('Show Quick Brushes')}</span>
               <span className="text-[10px] font-ui-mono text-ui-muted">Shift+B</span>
             </button>
 
@@ -858,7 +865,7 @@ export const CommandBar: React.FC<CommandBarProps> = React.memo(({
               className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm text-left text-ui-warning hover:bg-ui-control-hover cursor-pointer"
             >
               <RotateCcw className="w-3 h-3" />
-              <span>Reset Workspace</span>
+              <span>{t('Reset Workspace')}</span>
             </button>
           </div>
         )}

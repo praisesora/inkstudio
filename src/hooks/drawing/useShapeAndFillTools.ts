@@ -46,6 +46,7 @@ import {
 import { hitTestEditableVectorLayer } from '../../utils/vectorLayerRenderer';
 import { extractPersistableTextStyle, normalizeTextSettings } from '../../utils/textSettings';
 import { useToolStore, toolStoreActions } from '../../stores';
+import { t, tc } from '../../i18n';
 import { PushHistoryStepFn } from './types';
 
 export interface TextPlacementSession {
@@ -317,7 +318,7 @@ export function useShapeAndFillTools({
   const openLayerForEditing = useCallback(
     (layer: LayerItem): boolean => {
       if (layer.locked) {
-        showToast?.('Layer is locked');
+        showToast?.(t('Layer is locked'));
         return false;
       }
       if (layer.type === 'text' && layer.textData) {
@@ -579,7 +580,7 @@ export function useShapeAndFillTools({
           activeLayer.locked ||
           !isLayerEffectivelyVisible(activeLayer)
         ) {
-          showToast?.('Select an unlocked, visible raster layer to draw shapes');
+          showToast?.(t('Select an unlocked, visible raster layer to draw shapes'));
           return true;
         }
         try {
@@ -746,23 +747,23 @@ export function useShapeAndFillTools({
           onCommitFloatingSelection?.();
         }
         if (!activeLayerId || !activeLayer) {
-          showToast?.('Select a raster layer to use the Fill tool');
+          showToast?.(t('Select a raster layer to use the Fill tool'));
           return true;
         }
         if (activeLayer.type === 'frame-folder') {
-          showToast?.('Select a child layer inside the Frame Border Folder to fill');
+          showToast?.(t('Select a child layer inside the Frame Border Folder to fill'));
           return true;
         }
         if (activeLayer.type !== 'raster') {
-          showToast?.('Select a raster layer to use the Fill tool');
+          showToast?.(t('Select a raster layer to use the Fill tool'));
           return true;
         }
         if (activeLayer.locked) {
-          showToast?.('Active layer is locked');
+          showToast?.(t('Active layer is locked'));
           return true;
         }
         if (!isLayerEffectivelyVisible(activeLayer)) {
-          showToast?.('Active layer is hidden');
+          showToast?.(t('Active layer is hidden'));
           return true;
         }
 
@@ -774,7 +775,7 @@ export function useShapeAndFillTools({
           const isTransparentInk = useToolStore.getState().isTransparentColor;
           const isBg = activeLayerId === 'layer-bg' || activeLayerId.startsWith('layer-bg');
           if (fillSettings.method === 'paint-unfilled' && isTransparentInk && !isBg) {
-            showToast?.('Switch off Transparent Ink (C) to paint unfilled areas');
+            showToast?.(t('Switch off Transparent Ink (C) to paint unfilled areas'));
             return true;
           }
           try {
@@ -806,7 +807,7 @@ export function useShapeAndFillTools({
 
         const grid = documentStore.getActiveTileGrid();
         if (activeLayer.alphaLocked && !grid.hasLayerTiles(activeLayerId)) {
-          showToast?.('Alpha Lock is enabled on an empty layer');
+          showToast?.(t('Alpha Lock is enabled on an empty layer'));
           return true;
         }
 
@@ -825,7 +826,7 @@ export function useShapeAndFillTools({
           ? createSelectionMask(selection, dimensions.width, dimensions.height)
           : null;
         if (selMask && selMask[py * dimensions.width + px] === 0) {
-          showToast?.('Click inside the active selection to fill');
+          showToast?.(t('Click inside the active selection to fill'));
           return true;
         }
 
@@ -855,7 +856,7 @@ export function useShapeAndFillTools({
             if (fillRes.modified && fillRes.tileDeltas.length > 0) {
               pushHistoryStep(
                 'fill',
-                isTransparentInk ? 'Erase Fill' : 'Bucket Fill',
+                isTransparentInk ? t('Erase Fill') : t('Bucket Fill'),
                 null,
                 null,
                 targetLayerId,
@@ -867,7 +868,7 @@ export function useShapeAndFillTools({
           })
           .catch((err) => {
             console.warn('Flood fill failed:', err);
-            showToast?.('Fill failed');
+            showToast?.(t('Fill failed'));
           });
         return true;
       }
@@ -891,7 +892,7 @@ export function useShapeAndFillTools({
         if (hit) {
           openLayerForEditing(hit);
         } else {
-          showToast?.('Click a Text or Speech Balloon layer to edit');
+          showToast?.(t('Click a Text or Speech Balloon layer to edit'));
         }
         return true;
       }
@@ -1200,11 +1201,13 @@ export function useShapeAndFillTools({
         );
 
         if (dirtyRect && tileDeltas.length > 0) {
-          const shapeName =
-            shapeSettings.shape.charAt(0).toUpperCase() + shapeSettings.shape.slice(1);
+          const shapeName = tc(
+            'shapeType',
+            shapeSettings.shape.charAt(0).toUpperCase() + shapeSettings.shape.slice(1)
+          );
           pushHistoryStep(
             'shape',
-            `Shape: ${shapeName}`,
+            t('Shape: {name}', { name: shapeName }),
             null,
             null,
             activeLayerId,
@@ -1260,12 +1263,14 @@ export function useShapeAndFillTools({
           }
 
           if (allDeltas.length > 0) {
-            const modeLabel =
-              liquifySettings.mode.charAt(0).toUpperCase() + liquifySettings.mode.slice(1);
+            const modeLabel = tc(
+              'liquifyMode',
+              liquifySettings.mode.charAt(0).toUpperCase() + liquifySettings.mode.slice(1)
+            );
             const stepLabel =
               modifiedCount > 1
-                ? `Liquify (${modifiedCount} layers): ${modeLabel}`
-                : `Liquify: ${modeLabel}`;
+                ? t('Liquify ({count} layers): {mode}', { count: modifiedCount, mode: modeLabel })
+                : t('Liquify: {mode}', { mode: modeLabel });
             pushHistoryStep(
               'liquify',
               stepLabel,
@@ -1319,7 +1324,7 @@ export function useShapeAndFillTools({
 
         const grid = documentStore.getActiveTileGrid();
         if (activeLayer.alphaLocked && !grid.hasLayerTiles(activeLayerId)) {
-          showToast?.('Alpha Lock is enabled on an empty layer');
+          showToast?.(t('Alpha Lock is enabled on an empty layer'));
           return true;
         }
 
@@ -1358,9 +1363,9 @@ export function useShapeAndFillTools({
               opacity: fillOpacity,
             },
           });
-          historyLabel = isTransparentInk ? 'Enclose & Erase' : 'Enclose & Fill';
+          historyLabel = isTransparentInk ? t('Enclose & Erase') : t('Enclose & Fill');
           if (!res.modified) {
-            showToast?.('No closed outline found — try increasing Close Gap or check Reference Layer');
+            showToast?.(t('No closed outline found — try increasing Close Gap or check Reference Layer'));
           }
         } else if (activeMethod === 'paint-unfilled') {
           res = executePaintUnfilledAreaOnTileGrid({
@@ -1383,7 +1388,7 @@ export function useShapeAndFillTools({
               opacity: fillOpacity,
             },
           });
-          historyLabel = 'Paint Unfilled Area';
+          historyLabel = t('Paint Unfilled Area');
         } else {
           res = executeLassoFillOnTileGrid({
             grid,
@@ -1396,7 +1401,7 @@ export function useShapeAndFillTools({
             selectionMask: selMask,
             opacity: fillOpacity,
           });
-          historyLabel = isTransparentInk ? 'Lasso Erase' : 'Lasso Fill';
+          historyLabel = isTransparentInk ? t('Lasso Erase') : t('Lasso Fill');
         }
 
         if (res.modified && res.tileDeltas.length > 0) {
@@ -1450,7 +1455,7 @@ export function useShapeAndFillTools({
           }
 
           if (!targetFolder) {
-            showToast?.('No Frame Border Folder intersected by cut line');
+            showToast?.(t('No Frame Border Folder intersected by cut line'));
             return true;
           }
 
@@ -1460,7 +1465,7 @@ export function useShapeAndFillTools({
           if (res.divided) {
             pushHistoryStep(
               'frame',
-              divideMode === 'split-folders' ? 'Divide Frame Folder' : 'Divide Frame Border',
+              divideMode === 'split-folders' ? t('Divide Frame Folder') : t('Divide Frame Border'),
               null,
               null,
               targetFolder.id,
@@ -1474,11 +1479,11 @@ export function useShapeAndFillTools({
             );
             showToast?.(
               divideMode === 'split-folders'
-                ? 'Frame split into 2 Frame Folders'
-                : 'Frame divided with manga gutter'
+                ? t('Frame split into 2 Frame Folders')
+                : t('Frame divided with manga gutter')
             );
           } else {
-            showToast?.('Cut line must cross completely through a frame border');
+            showToast?.(t('Cut line must cross completely through a frame border'));
           }
           return true;
         }
@@ -1513,7 +1518,7 @@ export function useShapeAndFillTools({
           const { folder, layerTreeDelta } = createFrameFolder([rectFrame], undefined, true);
           pushHistoryStep(
             'frame',
-            'Create Frame Folder',
+            t('Create Frame Folder'),
             null,
             null,
             folder.id,
@@ -1525,7 +1530,7 @@ export function useShapeAndFillTools({
             undefined,
             layerTreeDelta
           );
-          showToast?.('Created Frame Border Folder (child layers auto-clip)');
+          showToast?.(t('Created Frame Border Folder (child layers auto-clip)'));
         }
         return true;
       }

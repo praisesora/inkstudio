@@ -91,6 +91,7 @@ import {
   formatNumericValue,
   type ScrubSliderVariant,
 } from './ui';
+import { useI18n } from '../i18n';
 
 interface CompactSliderProps {
   label: string;
@@ -112,12 +113,23 @@ function inferUnitFromValueLabel(valueLabel: string): string {
 
 function inferCompactVariant(label: string): ScrubSliderVariant {
   const lower = label.toLowerCase();
-  if (lower.includes('opacity')) return 'opacity';
+  if (lower.includes('opacity') || label.includes('不透明度')) return 'opacity';
   if (
-    (lower.includes('size') || lower.includes('stroke') || lower.includes('radius') || lower.includes('width')) &&
+    (lower.includes('size') ||
+      lower.includes('stroke') ||
+      lower.includes('radius') ||
+      lower.includes('width') ||
+      label.includes('サイズ') ||
+      label.includes('線幅') ||
+      label.includes('半径') ||
+      label.includes('太さ') ||
+      label.includes('幅')) &&
     !lower.includes('jitter') &&
     !lower.includes('min') &&
-    !lower.includes('adjust')
+    !lower.includes('adjust') &&
+    !label.includes('ジッター') &&
+    !label.includes('最小') &&
+    !label.includes('調整')
   ) {
     return 'size';
   }
@@ -226,6 +238,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
     onFeatherSelection,
     onInvertSelection,
   }) => {
+    const { t, tc, td } = useI18n();
     const currentTool = useToolStore((s) => s.tool);
     const brushSettings = useToolStore((s) => s.brushSettings);
     const fillSettings = useToolStore((s) => s.fillSettings);
@@ -513,10 +526,10 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
         const paintUnfilledSize = Math.max(2, Math.min(300, Math.round(fillSettings.brushSize ?? 24)));
         return (
           <div className="p-2.5 space-y-3 overflow-y-auto flex-1">
-            <div className="text-[11px] font-medium text-ui-primary">Fill</div>
+            <div className="text-[11px] font-medium text-ui-primary">{t('Fill')}</div>
             <div className="space-y-1">
               <div className="text-[10px] uppercase tracking-wider text-ui-muted px-1 pb-0.5">
-                Bucket Fill
+                {t('Bucket Fill')}
               </div>
               {(
                 [
@@ -535,11 +548,11 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                       : 'text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover'
                   }`}
                 >
-                  {m.label}
+                  {t(m.label)}
                 </button>
               ))}
               <div className="text-[10px] uppercase tracking-wider text-ui-muted px-1 pt-1.5 pb-0.5">
-                Smart Line Fill
+                {t('Smart Line Fill')}
               </div>
               {(
                 [
@@ -563,7 +576,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                 <button
                   key={m.id}
                   type="button"
-                  title={m.title}
+                  title={t(m.title)}
                   onClick={() => toolStoreActions.updateFillSettings({ method: m.id })}
                   className={`w-full px-2 py-1 rounded-ui-sm text-left text-[11px] transition-colors cursor-pointer ${
                     method === m.id
@@ -571,14 +584,14 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                       : 'text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover'
                   }`}
                 >
-                  {m.label}
+                  {t(m.label)}
                 </button>
               ))}
             </div>
             {method === 'lasso' ? (
               <div className="space-y-2.5 pt-1 border-t border-ui-subtle">
                 <CompactSlider
-                  label="Opacity"
+                  label={t('Opacity')}
                   valueLabel={`${Math.round((fillSettings.opacity ?? 1) * 100)}%`}
                   min={1}
                   max={100}
@@ -589,19 +602,19 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                 />
                 <ToggleSwitch
                   size="xs"
-                  label="Transparent (Erase)"
+                  label={t('Transparent (Erase)')}
                   checked={isTransparentColor}
                   onChange={() => toolStoreActions.toggleTransparentColor()}
                 />
                 <div className="text-[10px] text-ui-muted">
-                  Draw a closed shape on canvas to fill. Press Esc to cancel.
+                  {t('Draw a closed shape on canvas to fill. Press Esc to cancel.')}
                 </div>
               </div>
             ) : isSmartFill ? (
               <div className="space-y-2.5 pt-1 border-t border-ui-subtle">
                 {method === 'paint-unfilled' && (
                   <CompactSlider
-                    label="Brush Size"
+                    label={t('Brush Size')}
                     valueLabel={`${paintUnfilledSize}px`}
                     min={2}
                     max={300}
@@ -613,38 +626,38 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                   />
                 )}
                 <div className="space-y-1">
-                  <div className="text-[10px] text-ui-muted">Refer Source</div>
+                  <div className="text-[10px] text-ui-muted">{t('Refer Source')}</div>
                   <SegmentedControl
                     size="xs"
                     fullWidth
-                    aria-label="Refer Source"
+                    aria-label={t('Refer Source')}
                     value={smartReferMode}
                     onChange={(id) => toolStoreActions.updateFillSettings({ smartReferMode: id })}
                     options={[
-                      { value: 'refer-reference', label: 'Reference' },
-                      { value: 'refer-all', label: 'All' },
-                      { value: 'active', label: 'Active' },
+                      { value: 'refer-reference', label: t('Reference') },
+                      { value: 'refer-all', label: t('All') },
+                      { value: 'active', label: t('Active') },
                     ]}
                   />
                 </div>
                 {method === 'enclose-and-fill' && (
                   <div className="space-y-1">
-                    <div className="text-[10px] text-ui-muted">Target Area</div>
+                    <div className="text-[10px] text-ui-muted">{t('Target Area')}</div>
                     <SegmentedControl
                       size="xs"
                       fullWidth
-                      aria-label="Target Area"
+                      aria-label={t('Target Area')}
                       value={encloseTarget}
                       onChange={(id) => toolStoreActions.updateFillSettings({ encloseTarget: id })}
                       options={[
-                        { value: 'all-enclosed', label: 'All Enclosed' },
-                        { value: 'unfilled-only', label: 'Unfilled Only' },
+                        { value: 'all-enclosed', label: t('All Enclosed') },
+                        { value: 'unfilled-only', label: t('Unfilled Only') },
                       ]}
                     />
                   </div>
                 )}
                 <CompactSlider
-                  label="Opacity"
+                  label={t('Opacity')}
                   valueLabel={`${Math.round((fillSettings.opacity ?? 1) * 100)}%`}
                   min={1}
                   max={100}
@@ -654,7 +667,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                   onChange={(v) => toolStoreActions.updateFillSettings({ opacity: v / 100 })}
                 />
                 <CompactSlider
-                  label="Tolerance"
+                  label={t('Tolerance')}
                   valueLabel={`${fillSettings.tolerance ?? 32}`}
                   min={0}
                   max={100}
@@ -663,7 +676,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                   onChange={(v) => toolStoreActions.updateFillSettings({ tolerance: v })}
                 />
                 <CompactSlider
-                  label="Close Gap"
+                  label={tc('fill', 'Close Gap')}
                   valueLabel={`${fillSettings.smartCloseGap ?? 10}px`}
                   min={0}
                   max={40}
@@ -672,7 +685,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                   onChange={(v) => toolStoreActions.updateFillSettings({ smartCloseGap: v })}
                 />
                 <CompactSlider
-                  label="Area Scaling"
+                  label={t('Area Scaling')}
                   valueLabel={`${(fillSettings.smartAreaScale ?? 1) > 0 ? '+' : ''}${fillSettings.smartAreaScale ?? 1}px`}
                   min={-20}
                   max={20}
@@ -682,7 +695,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                 />
                 <ToggleSwitch
                   size="xs"
-                  label="Anti-Alias"
+                  label={t('Anti-Alias')}
                   checked={fillSettings.antiAlias ?? true}
                   onChange={(checked) =>
                     toolStoreActions.updateFillSettings({ antiAlias: checked })
@@ -691,21 +704,21 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                 {method === 'enclose-and-fill' && (
                   <ToggleSwitch
                     size="xs"
-                    label="Transparent (Erase)"
+                    label={t('Transparent (Erase)')}
                     checked={isTransparentColor}
                     onChange={() => toolStoreActions.toggleTransparentColor()}
                   />
                 )}
                 <div className="text-[10px] text-ui-muted">
                   {method === 'enclose-and-fill'
-                    ? 'Lasso around line art (e.g. hair strands) to fill all closed areas inside without affecting the background. Press Esc to cancel.'
-                    : 'Brush over outlines and tight corners to fill only tiny enclosed unfilled pixels. Press [ / ] to resize, Esc to cancel.'}
+                    ? t('Lasso around line art (e.g. hair strands) to fill all closed areas inside without affecting the background. Press Esc to cancel.')
+                    : t('Brush over outlines and tight corners to fill only tiny enclosed unfilled pixels. Press [ / ] to resize, Esc to cancel.')}
                 </div>
               </div>
             ) : (
               <>
                 <CompactSlider
-                  label="Tolerance"
+                  label={t('Tolerance')}
                   valueLabel={`${fillSettings.tolerance ?? 32}`}
                   min={0}
                   max={100}
@@ -714,7 +727,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                   onChange={(v) => toolStoreActions.updateFillSettings({ tolerance: v })}
                 />
                 <CompactSlider
-                  label="Close Gap"
+                  label={tc('fill', 'Close Gap')}
                   valueLabel={`${fillSettings.closeGap ?? 0}px`}
                   min={0}
                   max={20}
@@ -723,7 +736,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                   onChange={(v) => toolStoreActions.updateFillSettings({ closeGap: v })}
                 />
                 <CompactSlider
-                  label="Area Scaling"
+                  label={t('Area Scaling')}
                   valueLabel={`${(fillSettings.areaScale ?? 0) > 0 ? '+' : ''}${fillSettings.areaScale ?? 0}px`}
                   min={-20}
                   max={20}
@@ -733,7 +746,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                 />
                 <ToggleSwitch
                   size="xs"
-                  label="Anti-Alias"
+                  label={t('Anti-Alias')}
                   checked={fillSettings.antiAlias ?? true}
                   onChange={(checked) =>
                     toolStoreActions.updateFillSettings({ antiAlias: checked })
@@ -787,18 +800,18 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
 
         return (
           <div className="p-2 space-y-3 overflow-y-auto flex-1">
-            <div className="px-0.5 text-[11px] font-medium text-ui-primary">Gradient</div>
+            <div className="px-0.5 text-[11px] font-medium text-ui-primary">{t('Gradient')}</div>
 
             <SegmentedControl<GradientType>
               size="xs"
               fullWidth
-              aria-label="Gradient Type"
+              aria-label={t('Gradient Type')}
               value={gradientSettings.type}
-              onChange={(t) => toolStoreActions.updateGradientSettings({ type: t })}
+              onChange={(gradType) => toolStoreActions.updateGradientSettings({ type: gradType })}
               options={[
-                { value: 'linear', label: 'Linear' },
-                { value: 'radial', label: 'Radial' },
-                { value: 'mesh', label: 'Mesh' },
+                { value: 'linear', label: t('Linear') },
+                { value: 'radial', label: t('Radial') },
+                { value: 'mesh', label: t('Mesh') },
               ]}
             />
 
@@ -830,14 +843,14 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                       }
                       className="px-1.5 py-1 rounded-ui-sm text-[10px] text-left bg-ui-input border border-ui-subtle text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover cursor-pointer truncate"
                     >
-                      {preset.name}
+                      {td(preset.name, 'gradientPreset')}
                     </button>
                   ))}
                 </div>
 
                 <ToggleSwitch
                   size="xs"
-                  label="Use FG / BG"
+                  label={t('Use FG / BG')}
                   checked={gradientSettings.useForegroundBackground}
                   onChange={(checked) =>
                     toolStoreActions.updateGradientSettings({
@@ -849,7 +862,9 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                 {/* Color Stops Editor */}
                 <div className="space-y-1.5 pt-1 border-t border-ui-subtle">
                   <div className="flex items-center justify-between text-[10px] text-ui-muted">
-                    <span className="tabular-nums">Stops ({gradientSettings.stops.length})</span>
+                    <span className="tabular-nums">
+                      {t('Stops ({count})', { count: gradientSettings.stops.length })}
+                    </span>
                     <button
                       type="button"
                       onClick={() => {
@@ -869,7 +884,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                       }}
                       className="px-1.5 py-0.5 rounded-ui-xs bg-ui-control border border-ui-subtle text-ui-primary hover:bg-ui-control-hover cursor-pointer"
                     >
-                      + Add
+                      {t('+ Add')}
                     </button>
                   </div>
                   <div className="space-y-1 max-h-32 overflow-y-auto pr-0.5">
@@ -890,7 +905,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                           className="w-5 h-4 bg-transparent border-0 cursor-pointer shrink-0"
                         />
                         <ScrubSlider
-                          aria-label={`Stop ${idx + 1} Position`}
+                          aria-label={t('Stop {n} Position', { n: idx + 1 })}
                           size="xs"
                           hideLabel
                           hideValue
@@ -905,10 +920,10 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                             toolStoreActions.updateGradientSettings({ stops: next });
                           }}
                           className="flex-1 min-w-0"
-                          title={`Position: ${Math.round(stop.offset * 100)}%`}
+                          title={t('Position: {pct}%', { pct: Math.round(stop.offset * 100) })}
                         />
                         <PrecisionNumberInput
-                          aria-label={`Stop ${idx + 1} Opacity`}
+                          aria-label={t('Stop {n} Opacity', { n: idx + 1 })}
                           size="xs"
                           min={0}
                           max={100}
@@ -923,7 +938,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                             toolStoreActions.updateGradientSettings({ stops: next });
                           }}
                           className="w-14 shrink-0"
-                          title="Stop Opacity %"
+                          title={t('Stop Opacity %')}
                         />
                         {gradientSettings.stops.length > 2 && (
                           <button
@@ -934,7 +949,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                               })
                             }
                             className="text-ui-muted hover:text-ui-danger px-0.5 cursor-pointer"
-                            title="Remove Stop"
+                            title={t('Remove Stop')}
                           >
                             ×
                           </button>
@@ -945,7 +960,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                 </div>
 
                 <div className="flex items-center justify-between text-[11px]">
-                  <span className="text-ui-secondary">Repeat</span>
+                  <span className="text-ui-secondary">{t('Repeat')}</span>
                   <select
                     value={gradientSettings.repeat}
                     onChange={(e) =>
@@ -955,15 +970,15 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                     }
                     className="px-1.5 py-0.5 text-[11px] bg-ui-input border border-ui-subtle text-ui-primary rounded-ui-sm cursor-pointer"
                   >
-                    <option value="clamp">None</option>
-                    <option value="repeat">Repeat</option>
-                    <option value="reflect">Reflect</option>
+                    <option value="clamp">{t('None')}</option>
+                    <option value="repeat">{t('Repeat')}</option>
+                    <option value="reflect">{t('Reflect')}</option>
                   </select>
                 </div>
 
                 <ToggleSwitch
                   size="xs"
-                  label="Reverse"
+                  label={t('Reverse')}
                   checked={gradientSettings.reverse}
                   onChange={(checked) =>
                     toolStoreActions.updateGradientSettings({ reverse: checked })
@@ -973,7 +988,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
             ) : (
               <div className="space-y-2 pt-1 border-t border-ui-subtle">
                 <CompactSlider
-                  label="Columns"
+                  label={t('Columns')}
                   valueLabel={`${gradientSettings.meshCols}`}
                   min={2}
                   max={6}
@@ -981,7 +996,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                   onChange={(v) => toolStoreActions.updateGradientSettings({ meshCols: v })}
                 />
                 <CompactSlider
-                  label="Rows"
+                  label={t('Rows')}
                   valueLabel={`${gradientSettings.meshRows}`}
                   min={2}
                   max={6}
@@ -992,7 +1007,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                 {activeGradientMesh && (
                   <div className="space-y-1.5 p-1.5 rounded-ui-sm bg-ui-input border border-ui-subtle">
                     <CompactSlider
-                      label="Rotate Mesh"
+                      label={t('Rotate Mesh')}
                       valueLabel={`${meshRotationDeg}°`}
                       min={-180}
                       max={180}
@@ -1025,7 +1040,10 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                   <div className="space-y-1.5 p-1.5 rounded-ui-sm bg-ui-input border border-ui-subtle">
                     <div className="flex items-center justify-between text-[10px] text-ui-muted tabular-nums">
                       <span>
-                        Vertices ({selectedMeshIndices.length}/{activeGradientMesh.nodes.length})
+                        {t('Vertices ({selected}/{total})', {
+                          selected: selectedMeshIndices.length,
+                          total: activeGradientMesh.nodes.length,
+                        })}
                       </span>
                     </div>
                     <div className="grid grid-cols-3 gap-1">
@@ -1034,25 +1052,25 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                         onClick={() => toolStoreActions.selectAllActiveGradientMeshNodes()}
                         className="py-0.5 rounded-ui-xs bg-ui-control border border-ui-subtle text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover text-[10px] cursor-pointer"
                       >
-                        Select All
+                        {t('Select All')}
                       </button>
                       <button
                         type="button"
                         onClick={() => toolStoreActions.invertActiveGradientMeshSelection()}
                         className="py-0.5 rounded-ui-xs bg-ui-control border border-ui-subtle text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover text-[10px] cursor-pointer"
                       >
-                        Invert
+                        {t('Invert')}
                       </button>
                       <button
                         type="button"
                         onClick={() => toolStoreActions.clearActiveGradientMeshSelection()}
                         className="py-0.5 rounded-ui-xs bg-ui-control border border-ui-subtle text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover text-[10px] cursor-pointer"
                       >
-                        Clear
+                        {t('Clear')}
                       </button>
                     </div>
                     <div className="text-[9px] text-ui-muted">
-                      Shift+Click or drag box to multi-select vertices
+                      {t('Shift+Click or drag box to multi-select vertices')}
                     </div>
                   </div>
                 )}
@@ -1062,8 +1080,10 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                     <div className="flex items-center justify-between gap-1 text-[10px]">
                       <span className="text-ui-secondary truncate tabular-nums">
                         {selectedMeshIndices.length === 1
-                          ? `Node #${selectedMeshIndices[0] + 1}`
-                          : `${selectedMeshIndices.length} Nodes${hasMixedMeshNodeColors ? ' (Mixed)' : ''}`}
+                          ? t('Node #{n}', { n: selectedMeshIndices[0] + 1 })
+                          : hasMixedMeshNodeColors
+                            ? t('{count} Nodes (Mixed)', { count: selectedMeshIndices.length })
+                            : t('{count} Nodes', { count: selectedMeshIndices.length })}
                       </span>
                       <div className="flex items-center gap-1 shrink-0">
                         <button
@@ -1073,10 +1093,10 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                               color: primaryColor,
                             })
                           }
-                          title="Apply current foreground color to selected vertices"
+                          title={t('Apply current foreground color to selected vertices')}
                           className="px-1.5 py-0.5 rounded-ui-xs bg-ui-control border border-ui-subtle text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover text-[9px] cursor-pointer"
                         >
-                          Use FG
+                          {t('Use FG')}
                         </button>
                         <input
                           type="color"
@@ -1091,7 +1111,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                       </div>
                     </div>
                     <CompactSlider
-                      label={selectedMeshIndices.length > 1 ? 'Nodes Opacity' : 'Node Opacity'}
+                      label={selectedMeshIndices.length > 1 ? t('Nodes Opacity') : t('Node Opacity')}
                       valueLabel={`${Math.round(selectedMeshAvgOpacity * 100)}%`}
                       min={0}
                       max={100}
@@ -1111,7 +1131,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                     onClick={() => interactiveToolBridge.initGradientMesh?.()}
                     className="py-1 rounded-ui-sm bg-ui-control border border-ui-subtle text-ui-primary text-[10px] hover:bg-ui-control-hover cursor-pointer"
                   >
-                    {activeGradientMesh ? 'Reset Mesh' : 'Create Mesh'}
+                    {activeGradientMesh ? t('Reset Mesh') : t('Create Mesh')}
                   </button>
                   {activeGradientMesh && (
                     <button
@@ -1119,7 +1139,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                       onClick={() => interactiveToolBridge.applyGradientMesh?.()}
                       className="py-1 rounded-ui-sm bg-ui-accent text-ui-accent-contrast text-[10px] font-medium cursor-pointer"
                     >
-                      Apply (Enter)
+                      {t('Apply (Enter)')}
                     </button>
                   )}
                 </div>
@@ -1129,7 +1149,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                     onClick={() => interactiveToolBridge.cancelGradientMesh?.()}
                     className="w-full py-1 rounded-ui-sm bg-ui-input border border-ui-subtle text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover text-[10px] cursor-pointer"
                   >
-                    Cancel (Esc)
+                    {t('Cancel (Esc)')}
                   </button>
                 )}
               </div>
@@ -1137,7 +1157,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
 
             <div className="space-y-2 pt-1 border-t border-ui-subtle">
               <CompactSlider
-                label="Opacity"
+                label={t('Opacity')}
                 valueLabel={`${Math.round(gradientSettings.opacity * 100)}%`}
                 min={5}
                 max={100}
@@ -1145,7 +1165,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                 onChange={(v) => toolStoreActions.updateGradientSettings({ opacity: v / 100 })}
               />
               <div className="flex items-center justify-between text-[11px]">
-                <span className="text-ui-secondary">Blend</span>
+                <span className="text-ui-secondary">{t('Blend')}</span>
                 <select
                   value={gradientSettings.blendMode}
                   onChange={(e) =>
@@ -1155,10 +1175,10 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                   }
                   className="px-1.5 py-0.5 text-[11px] bg-ui-input border border-ui-subtle text-ui-primary rounded-ui-sm cursor-pointer"
                 >
-                  <option value="normal">Normal</option>
-                  <option value="multiply">Multiply</option>
-                  <option value="screen">Screen</option>
-                  <option value="overlay">Overlay</option>
+                  <option value="normal">{tc('blendMode', 'Normal')}</option>
+                  <option value="multiply">{tc('blendMode', 'Multiply')}</option>
+                  <option value="screen">{tc('blendMode', 'Screen')}</option>
+                  <option value="overlay">{tc('blendMode', 'Overlay')}</option>
                 </select>
               </div>
               <div className="pt-1 border-t border-ui-subtle">
@@ -1174,7 +1194,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
               </div>
               <ToggleSwitch
                 size="xs"
-                label="Dither"
+                label={t('Dither')}
                 checked={gradientSettings.dither}
                 onChange={(checked) =>
                   toolStoreActions.updateGradientSettings({ dither: checked })
@@ -1195,13 +1215,13 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
         ];
         const strengthLabel =
           retouchSettings.mode === 'dodge' || retouchSettings.mode === 'burn'
-            ? 'Exposure'
+            ? t('Exposure')
             : retouchSettings.mode === 'clone-stamp'
-              ? 'Opacity'
-              : 'Strength';
+              ? t('Opacity')
+              : t('Strength');
         return (
           <div className="p-2 space-y-3 overflow-y-auto flex-1">
-            <div className="px-0.5 text-[11px] font-medium text-ui-primary">Retouch</div>
+            <div className="px-0.5 text-[11px] font-medium text-ui-primary">{t('Retouch')}</div>
             <div className="space-y-0.5">
               {retouchModes.map((m) => (
                 <button
@@ -1214,13 +1234,13 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                       : 'text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover'
                   }`}
                 >
-                  {m.label}
+                  {t(m.label)}
                 </button>
               ))}
             </div>
 
             <CompactSlider
-              label="Size"
+              label={t('Size')}
               valueLabel={`${retouchSettings.size}px`}
               min={2}
               max={300}
@@ -1236,7 +1256,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
               onChange={(v) => toolStoreActions.updateRetouchSettings({ strength: v })}
             />
             <CompactSlider
-              label="Hardness"
+              label={t('Hardness')}
               valueLabel={`${retouchSettings.hardness}%`}
               min={0}
               max={100}
@@ -1244,7 +1264,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
               onChange={(v) => toolStoreActions.updateRetouchSettings({ hardness: v })}
             />
             <CompactSlider
-              label="Spacing"
+              label={t('Spacing')}
               valueLabel={`${Math.round(retouchSettings.spacing * 100)}%`}
               min={5}
               max={50}
@@ -1254,7 +1274,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
 
             <ToggleSwitch
               size="xs"
-              label="Pressure"
+              label={t('Pressure')}
               checked={retouchSettings.usePressure}
               onChange={(checked) =>
                 toolStoreActions.updateRetouchSettings({ usePressure: checked })
@@ -1284,7 +1304,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                   <div className="pt-1.5 border-t border-ui-subtle">
                     <ToggleSwitch
                       size="xs"
-                      label="Finger Painting"
+                      label={t('Finger Painting')}
                       checked={retouchSettings.smudgeFingerPainting}
                       onChange={(checked) =>
                         toolStoreActions.updateRetouchSettings({
@@ -1300,23 +1320,23 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
             {(retouchSettings.mode === 'dodge' || retouchSettings.mode === 'burn') && (
               <div className="space-y-2 pt-1 border-t border-ui-subtle">
                 <div className="space-y-1">
-                  <div className="text-[11px] text-ui-muted">Range</div>
+                  <div className="text-[11px] text-ui-muted">{t('Range')}</div>
                   <SegmentedControl<RetouchTonalRange>
                     size="xs"
                     fullWidth
-                    aria-label="Tonal Range"
+                    aria-label={t('Tonal Range')}
                     value={retouchSettings.tonalRange}
                     onChange={(r) => toolStoreActions.updateRetouchSettings({ tonalRange: r })}
                     options={[
-                      { value: 'shadows', label: 'Shadows' },
-                      { value: 'midtones', label: 'Mid' },
-                      { value: 'highlights', label: 'High' },
+                      { value: 'shadows', label: t('Shadows') },
+                      { value: 'midtones', label: t('Mid') },
+                      { value: 'highlights', label: t('High') },
                     ]}
                   />
                 </div>
                 <ToggleSwitch
                   size="xs"
-                  label="Protect Tones"
+                  label={t('Protect Tones')}
                   checked={retouchSettings.protectTones}
                   onChange={(checked) =>
                     toolStoreActions.updateRetouchSettings({ protectTones: checked })
@@ -1336,23 +1356,28 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                       : 'bg-ui-control text-ui-primary border-ui-subtle hover:bg-ui-control-hover'
                   }`}
                 >
-                  {isPickingCloneSource ? 'Click Canvas to Set Origin...' : 'Pick Source (Alt+Click)'}
+                  {isPickingCloneSource
+                    ? t('Click Canvas to Set Origin...')
+                    : t('Pick Source (Alt+Click)')}
                 </button>
                 <div className="text-[10px] font-ui-mono tabular-nums text-ui-muted">
                   {cloneSourceAnchor
-                    ? `Origin: ${Math.round(cloneSourceAnchor.x)}, ${Math.round(cloneSourceAnchor.y)}`
-                    : 'No source set'}
+                    ? t('Origin: {x}, {y}', {
+                        x: Math.round(cloneSourceAnchor.x),
+                        y: Math.round(cloneSourceAnchor.y),
+                      })
+                    : t('No source set')}
                 </div>
                 <ToggleSwitch
                   size="xs"
-                  label="Aligned"
+                  label={t('Aligned')}
                   checked={retouchSettings.cloneAligned}
                   onChange={(checked) =>
                     toolStoreActions.updateRetouchSettings({ cloneAligned: checked })
                   }
                 />
                 <div className="flex items-center justify-between text-[11px]">
-                  <span className="text-ui-secondary">Sample</span>
+                  <span className="text-ui-secondary">{t('Sample')}</span>
                   <select
                     value={retouchSettings.cloneSampleMode}
                     onChange={(e) =>
@@ -1362,8 +1387,8 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                     }
                     className="px-1.5 py-0.5 text-[11px] bg-ui-input border border-ui-subtle text-ui-primary rounded-ui-sm cursor-pointer"
                   >
-                    <option value="active">Active Layer</option>
-                    <option value="all-visible">All Visible</option>
+                    <option value="active">{t('Active Layer')}</option>
+                    <option value="all-visible">{t('All Visible')}</option>
                   </select>
                 </div>
               </div>
@@ -1375,22 +1400,22 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
       if (currentTool === 'pen') {
         return (
           <div className="p-2 space-y-3 overflow-y-auto flex-1">
-            <div className="px-0.5 text-[11px] font-medium text-ui-primary">Bézier Pen</div>
+            <div className="px-0.5 text-[11px] font-medium text-ui-primary">{t('Bézier Pen')}</div>
 
             <SegmentedControl<PenToolMode>
               size="xs"
               fullWidth
-              aria-label="Pen Mode"
+              aria-label={t('Pen Mode')}
               value={penSettings.mode}
               onChange={(m) => toolStoreActions.updatePenSettings({ mode: m })}
               options={[
-                { value: 'draw', label: 'Draw' },
-                { value: 'edit', label: 'Edit Nodes' },
+                { value: 'draw', label: t('Draw') },
+                { value: 'edit', label: t('Edit Nodes') },
               ]}
             />
 
             <CompactSlider
-              label="Stroke Width"
+              label={t('Stroke Width')}
               valueLabel={`${penSettings.strokeWidth}px`}
               min={1}
               max={100}
@@ -1399,7 +1424,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
               onChange={(v) => toolStoreActions.updatePenSettings({ strokeWidth: v })}
             />
             <CompactSlider
-              label="Opacity"
+              label={t('Opacity')}
               valueLabel={`${Math.round(penSettings.opacity * 100)}%`}
               min={5}
               max={100}
@@ -1411,7 +1436,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
             <div className="space-y-1.5 pt-1 border-t border-ui-subtle">
               <ToggleSwitch
                 size="xs"
-                label="Stroke Path"
+                label={t('Stroke Path')}
                 checked={penSettings.strokeEnabled}
                 onChange={(checked) =>
                   toolStoreActions.updatePenSettings({ strokeEnabled: checked })
@@ -1419,7 +1444,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
               />
               <ToggleSwitch
                 size="xs"
-                label="Fill Closed Path"
+                label={t('Fill Closed Path')}
                 checked={penSettings.fillEnabled}
                 onChange={(checked) =>
                   toolStoreActions.updatePenSettings({ fillEnabled: checked })
@@ -1430,13 +1455,13 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                   <SegmentedControl
                     size="xs"
                     fullWidth
-                    aria-label="Fill Color Source"
+                    aria-label={t('Fill Color Source')}
                     value={penSettings.fillColorMode}
                     onChange={(m) => toolStoreActions.updatePenSettings({ fillColorMode: m })}
                     options={[
-                      { value: 'primary', label: 'Primary' },
-                      { value: 'secondary', label: 'Sub' },
-                      { value: 'custom', label: 'Custom' },
+                      { value: 'primary', label: t('Primary') },
+                      { value: 'secondary', label: t('Sub') },
+                      { value: 'custom', label: t('Custom') },
                     ]}
                   />
                   {penSettings.fillColorMode === 'custom' && (
@@ -1458,7 +1483,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
               )}
               <ToggleSwitch
                 size="xs"
-                label="Rubber Band"
+                label={t('Rubber Band')}
                 checked={penSettings.rubberBandPreview}
                 onChange={(checked) =>
                   toolStoreActions.updatePenSettings({ rubberBandPreview: checked })
@@ -1469,8 +1494,13 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
             {activePenPointCount > 0 && (
               <div className="space-y-1.5 pt-1 border-t border-ui-subtle">
                 <div className="text-[10px] font-ui-mono tabular-nums text-ui-muted">
-                  Path: {activePenPointCount} anchor{activePenPointCount === 1 ? '' : 's'}
-                  {activePenClosed ? ' (Closed)' : ''}
+                  {activePenClosed
+                    ? activePenPointCount === 1
+                      ? t('Path: {count} anchor (Closed)', { count: activePenPointCount })
+                      : t('Path: {count} anchors (Closed)', { count: activePenPointCount })
+                    : activePenPointCount === 1
+                      ? t('Path: {count} anchor', { count: activePenPointCount })
+                      : t('Path: {count} anchors', { count: activePenPointCount })}
                 </div>
                 <div className="grid grid-cols-2 gap-1">
                   <button
@@ -1479,7 +1509,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                     disabled={activePenPointCount < 2}
                     className="py-1 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-ui-primary text-[10px] disabled:opacity-40 cursor-pointer"
                   >
-                    {activePenClosed ? 'Open Path' : 'Close Path'}
+                    {activePenClosed ? t('Open Path') : t('Close Path')}
                   </button>
                   <button
                     type="button"
@@ -1487,14 +1517,14 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                     disabled={activePenSelectedAnchor === null}
                     className="py-1 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-ui-primary text-[10px] disabled:opacity-40 cursor-pointer"
                   >
-                    Smooth / Corner
+                    {t('Smooth / Corner')}
                   </button>
                   <button
                     type="button"
                     onClick={() => interactiveToolBridge.deleteSelectedPenAnchor?.()}
                     className="py-1 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-ui-primary text-[10px] cursor-pointer"
                   >
-                    Delete Node
+                    {t('Delete Node')}
                   </button>
                   <button
                     type="button"
@@ -1502,7 +1532,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                     disabled={activePenPointCount < 2}
                     className="py-1 rounded-ui-sm bg-ui-accent text-ui-accent-contrast text-[10px] font-medium disabled:opacity-40 cursor-pointer"
                   >
-                    Commit (Enter)
+                    {t('Commit (Enter)')}
                   </button>
                 </div>
                 <button
@@ -1510,13 +1540,13 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                   onClick={() => interactiveToolBridge.cancelPenPath?.()}
                   className="w-full py-1 rounded-ui-sm bg-ui-input border border-ui-subtle text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover text-[10px] cursor-pointer"
                 >
-                  Cancel (Esc)
+                  {t('Cancel (Esc)')}
                 </button>
               </div>
             )}
 
             <div className="text-[10px] text-ui-muted leading-relaxed pt-1 border-t border-ui-subtle">
-              Click: corner · Drag: handles · Alt+Drag: break · Ctrl: edit nodes · Click curve in Edit: split
+              {t('Click: corner · Drag: handles · Alt+Drag: break · Ctrl: edit nodes · Click curve in Edit: split')}
             </div>
           </div>
         );
@@ -1536,7 +1566,9 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
         ];
         return (
           <div className="p-2 space-y-3 overflow-y-auto flex-1">
-            <div className="px-0.5 text-[11px] font-medium text-ui-primary">Geometric Shape</div>
+            <div className="px-0.5 text-[11px] font-medium text-ui-primary">
+              {t('Geometric Shape')}
+            </div>
 
             <div className="grid grid-cols-2 gap-1">
               {shapeOptions.map((opt) => (
@@ -1550,24 +1582,24 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                       : 'text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover'
                   }`}
                 >
-                  {opt.label}
+                  {t(opt.label)}
                 </button>
               ))}
             </div>
 
             {!openShape && (
               <div className="space-y-1">
-                <div className="text-[11px] text-ui-muted">Style</div>
+                <div className="text-[11px] text-ui-muted">{t('Style')}</div>
                 <SegmentedControl<ShapeDrawMode>
                   size="xs"
                   fullWidth
-                  aria-label="Shape Style"
+                  aria-label={t('Shape Style')}
                   value={shapeSettings.mode}
                   onChange={(m) => toolStoreActions.updateShapeSettings({ mode: m })}
                   options={[
-                    { value: 'stroke', label: 'Stroke' },
-                    { value: 'fill', label: 'Fill' },
-                    { value: 'both', label: 'Both' },
+                    { value: 'stroke', label: tc('shapeDrawMode', 'Stroke') },
+                    { value: 'fill', label: t('Fill') },
+                    { value: 'both', label: t('Both') },
                   ]}
                 />
               </div>
@@ -1575,7 +1607,8 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
 
             {(openShape || shapeSettings.mode !== 'fill') && (
               <CompactSlider
-                label="Stroke"
+                label={tc('shapeDrawMode', 'Stroke')}
+                variant="size"
                 valueLabel={`${shapeSettings.strokeWidth}px`}
                 min={1}
                 max={120}
@@ -1586,7 +1619,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
             )}
 
             <CompactSlider
-              label="Opacity"
+              label={t('Opacity')}
               valueLabel={`${Math.round(shapeSettings.opacity * 100)}%`}
               min={5}
               max={100}
@@ -1597,17 +1630,17 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
 
             {!openShape && shapeSettings.mode !== 'stroke' && (
               <div className="space-y-1.5">
-                <div className="text-[11px] text-ui-muted">Fill Color</div>
+                <div className="text-[11px] text-ui-muted">{t('Fill Color')}</div>
                 <SegmentedControl<ShapeFillColorMode>
                   size="xs"
                   fullWidth
-                  aria-label="Shape Fill Color"
+                  aria-label={t('Shape Fill Color')}
                   value={shapeSettings.fillColorMode}
                   onChange={(m) => toolStoreActions.updateShapeSettings({ fillColorMode: m })}
                   options={[
-                    { value: 'primary', label: 'Primary' },
-                    { value: 'secondary', label: 'Sub' },
-                    { value: 'custom', label: 'Custom' },
+                    { value: 'primary', label: t('Primary') },
+                    { value: 'secondary', label: t('Sub') },
+                    { value: 'custom', label: t('Custom') },
                   ]}
                 />
                 {shapeSettings.fillColorMode === 'custom' && (
@@ -1630,7 +1663,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
 
             {shapeSettings.shape === 'rounded-rect' && (
               <CompactSlider
-                label="Corner Radius"
+                label={t('Corner Radius')}
                 valueLabel={`${shapeSettings.cornerRadius}px`}
                 min={0}
                 max={200}
@@ -1641,7 +1674,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
 
             {(shapeSettings.shape === 'polygon' || shapeSettings.shape === 'star') && (
               <CompactSlider
-                label={shapeSettings.shape === 'star' ? 'Points' : 'Sides'}
+                label={shapeSettings.shape === 'star' ? t('Points') : t('Sides')}
                 valueLabel={`${shapeSettings.polygonSides}`}
                 min={3}
                 max={12}
@@ -1652,7 +1685,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
 
             {shapeSettings.shape === 'star' && (
               <CompactSlider
-                label="Inner Ratio"
+                label={t('Inner Ratio')}
                 valueLabel={`${Math.round(shapeSettings.starInnerRatio * 100)}%`}
                 min={15}
                 max={85}
@@ -1665,7 +1698,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
               <div className="space-y-2 pt-1 border-t border-ui-subtle">
                 <ToggleSwitch
                   size="xs"
-                  label="Dashed Line"
+                  label={t('Dashed Line')}
                   checked={shapeSettings.dashed}
                   onChange={(checked) =>
                     toolStoreActions.updateShapeSettings({ dashed: checked })
@@ -1674,7 +1707,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                 {shapeSettings.dashed && (
                   <>
                     <CompactSlider
-                      label="Dash Length"
+                      label={t('Dash Length')}
                       valueLabel={`${shapeSettings.dashLength}px`}
                       min={2}
                       max={100}
@@ -1682,7 +1715,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                       onChange={(v) => toolStoreActions.updateShapeSettings({ dashLength: v })}
                     />
                     <CompactSlider
-                      label="Dash Gap"
+                      label={t('Dash Gap')}
                       valueLabel={`${shapeSettings.dashGap}px`}
                       min={2}
                       max={100}
@@ -1693,7 +1726,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                 )}
 
                 <div className="flex items-center justify-between text-[11px]">
-                  <span className="text-ui-secondary">Cap</span>
+                  <span className="text-ui-secondary">{t('Cap')}</span>
                   <select
                     value={shapeSettings.lineCap}
                     onChange={(e) =>
@@ -1703,15 +1736,15 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                     }
                     className="px-1.5 py-0.5 text-[11px] bg-ui-input border border-ui-subtle text-ui-primary rounded-ui-sm cursor-pointer"
                   >
-                    <option value="round">Round</option>
-                    <option value="butt">Flat</option>
-                    <option value="square">Square</option>
+                    <option value="round">{tc('lineCap', 'Round')}</option>
+                    <option value="butt">{tc('lineCap', 'Flat')}</option>
+                    <option value="square">{tc('lineCap', 'Square')}</option>
                   </select>
                 </div>
 
                 {!openShape && (
                   <div className="flex items-center justify-between text-[11px]">
-                    <span className="text-ui-secondary">Corner</span>
+                    <span className="text-ui-secondary">{t('Corner')}</span>
                     <select
                       value={shapeSettings.lineJoin}
                       onChange={(e) =>
@@ -1721,9 +1754,9 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                       }
                       className="px-1.5 py-0.5 text-[11px] bg-ui-input border border-ui-subtle text-ui-primary rounded-ui-sm cursor-pointer"
                     >
-                      <option value="miter">Sharp</option>
-                      <option value="round">Round</option>
-                      <option value="bevel">Bevel</option>
+                      <option value="miter">{tc('lineJoin', 'Sharp')}</option>
+                      <option value="round">{tc('lineJoin', 'Round')}</option>
+                      <option value="bevel">{tc('lineJoin', 'Bevel')}</option>
                     </select>
                   </div>
                 )}
@@ -1733,7 +1766,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
             <div className="space-y-1.5 pt-1 border-t border-ui-subtle">
               <ToggleSwitch
                 size="xs"
-                label="Anti-aliasing"
+                label={t('Anti-aliasing')}
                 checked={shapeSettings.antiAlias}
                 onChange={(checked) =>
                   toolStoreActions.updateShapeSettings({ antiAlias: checked })
@@ -1741,8 +1774,8 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
               />
               <ToggleSwitch
                 size="xs"
-                label="Constrain (Shift)"
-                title="Lock 1:1 aspect ratio or 15° angle increments (or hold Shift while dragging)"
+                label={t('Constrain (Shift)')}
+                title={t('Lock 1:1 aspect ratio or 15° angle increments (or hold Shift while dragging)')}
                 checked={shapeSettings.constrainAspect}
                 onChange={(checked) =>
                   toolStoreActions.updateShapeSettings({ constrainAspect: checked })
@@ -1750,8 +1783,8 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
               />
               <ToggleSwitch
                 size="xs"
-                label="From Center (Alt)"
-                title="Draw symmetrically from center (or hold Alt while dragging)"
+                label={t('From Center (Alt)')}
+                title={t('Draw symmetrically from center (or hold Alt while dragging)')}
                 checked={shapeSettings.fromCenter}
                 onChange={(checked) =>
                   toolStoreActions.updateShapeSettings({ fromCenter: checked })
@@ -1766,7 +1799,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
         const activeMode = liquifySettings.mode ?? 'push';
         return (
           <div className="p-2 space-y-3 overflow-y-auto flex-1">
-            <div className="px-0.5 text-[11px] font-medium text-ui-primary">Liquify</div>
+            <div className="px-0.5 text-[11px] font-medium text-ui-primary">{t('Liquify')}</div>
             <div className="space-y-0.5">
               {LIQUIFY_MODES.map((sub) => (
                 <button
@@ -1779,12 +1812,12 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                       : 'text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover'
                   }`}
                 >
-                  {sub.label}
+                  {t(sub.label)}
                 </button>
               ))}
             </div>
             <CompactSlider
-              label="Size"
+              label={t('Size')}
               valueLabel={`${liquifySettings.size ?? 80}px`}
               min={4}
               max={500}
@@ -1792,7 +1825,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
               onChange={(v) => toolStoreActions.updateLiquifySettings({ size: v })}
             />
             <CompactSlider
-              label="Strength"
+              label={t('Strength')}
               valueLabel={`${liquifySettings.strength ?? 50}%`}
               min={1}
               max={100}
@@ -1800,7 +1833,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
               onChange={(v) => toolStoreActions.updateLiquifySettings({ strength: v })}
             />
             <CompactSlider
-              label="Hardness"
+              label={t('Hardness')}
               valueLabel={`${liquifySettings.hardness ?? 50}%`}
               min={0}
               max={100}
@@ -1809,7 +1842,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
             />
             <ToggleSwitch
               size="xs"
-              label="Pressure"
+              label={t('Pressure')}
               checked={liquifySettings.usePressure ?? true}
               onChange={(checked) =>
                 toolStoreActions.updateLiquifySettings({ usePressure: checked })
@@ -1817,8 +1850,8 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
             />
             <ToggleSwitch
               size="xs"
-              label="Multi-layer"
-              title="Apply Liquify simultaneously to all visible unlocked layers (or multi-selected layers / active folder)"
+              label={t('Multi-layer')}
+              title={t('Apply Liquify simultaneously to all visible unlocked layers (or multi-selected layers / active folder)')}
               checked={liquifySettings.multiLayer ?? false}
               onChange={(checked) =>
                 toolStoreActions.updateLiquifySettings({ multiLayer: checked })
@@ -1837,7 +1870,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
       ) {
         return (
           <div className="p-2.5 space-y-3 overflow-y-auto flex-1">
-            <div className="text-[11px] font-medium text-ui-primary">Selection</div>
+            <div className="text-[11px] font-medium text-ui-primary">{t('Selection')}</div>
             <div className="grid grid-cols-2 gap-1">
               {(
                 [
@@ -1858,14 +1891,14 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                       : 'text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover'
                   }`}
                 >
-                  {s.label}
+                  {t(s.label)}
                 </button>
               ))}
             </div>
 
             {(currentTool === 'select-pen' || currentTool === 'select-eraser') && (
               <CompactSlider
-                label="Brush Size"
+                label={t('Brush Size')}
                 valueLabel={`${brushSettings.size}px`}
                 min={1}
                 max={250}
@@ -1877,7 +1910,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
             {currentTool === 'select-wand' && (
               <div className="space-y-2.5 pt-1">
                 <CompactSlider
-                  label="Tolerance"
+                  label={t('Tolerance')}
                   valueLabel={`${wandSettings.tolerance}`}
                   min={0}
                   max={255}
@@ -1886,7 +1919,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                 />
                 <ToggleSwitch
                   size="xs"
-                  label="Contiguous"
+                  label={t('Contiguous')}
                   checked={wandSettings.contiguous}
                   onChange={(checked) =>
                     toolStoreActions.updateWandSettings({ contiguous: checked })
@@ -1894,7 +1927,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                 />
                 <ToggleSwitch
                   size="xs"
-                  label="Anti-Alias"
+                  label={t('Anti-Alias')}
                   checked={wandSettings.antiAlias}
                   onChange={(checked) =>
                     toolStoreActions.updateWandSettings({ antiAlias: checked })
@@ -1903,13 +1936,13 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                 <SegmentedControl
                   size="xs"
                   fullWidth
-                  aria-label="Wand Refer Mode"
+                  aria-label={t('Wand Refer Mode')}
                   value={wandSettings.referMode}
                   onChange={(mode) => toolStoreActions.updateWandSettings({ referMode: mode })}
                   options={[
-                    { value: 'active', label: 'Active' },
-                    { value: 'all', label: 'All' },
-                    { value: 'reference', label: 'Ref' },
+                    { value: 'active', label: t('Active') },
+                    { value: 'all', label: t('All') },
+                    { value: 'reference', label: t('Ref') },
                   ]}
                 />
               </div>
@@ -1920,7 +1953,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                 <button
                   type="button"
                   onClick={() => onExpandSelection?.(5)}
-                  title="Expand 5px"
+                  title={t('Expand 5px')}
                   className="py-1 rounded-ui-sm bg-ui-input border border-ui-subtle hover:bg-ui-control-hover text-ui-muted hover:text-ui-primary flex items-center justify-center cursor-pointer"
                 >
                   <Maximize2 className="w-3 h-3" />
@@ -1928,7 +1961,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                 <button
                   type="button"
                   onClick={() => onContractSelection?.(5)}
-                  title="Contract 5px"
+                  title={t('Contract 5px')}
                   className="py-1 rounded-ui-sm bg-ui-input border border-ui-subtle hover:bg-ui-control-hover text-ui-muted hover:text-ui-primary flex items-center justify-center cursor-pointer"
                 >
                   <Minimize2 className="w-3 h-3" />
@@ -1936,7 +1969,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                 <button
                   type="button"
                   onClick={() => onFeatherSelection?.(5)}
-                  title="Feather 5px"
+                  title={t('Feather 5px')}
                   className="py-1 rounded-ui-sm bg-ui-input border border-ui-subtle hover:bg-ui-control-hover text-ui-muted hover:text-ui-primary flex items-center justify-center cursor-pointer"
                 >
                   <Feather className="w-3 h-3" />
@@ -1946,57 +1979,57 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                 <button
                   type="button"
                   onClick={onCutSelection}
-                  title="Cut Selection (Ctrl+X)"
+                  title={t('Cut Selection (Ctrl+X)')}
                   className="py-1 rounded-ui-sm bg-ui-input border border-ui-subtle hover:bg-ui-control-hover text-[10px] text-ui-secondary hover:text-ui-primary flex items-center justify-center gap-1 cursor-pointer"
                 >
                   <Scissors className="w-3 h-3" />
-                  <span>Cut</span>
+                  <span>{t('Cut')}</span>
                 </button>
                 <button
                   type="button"
                   onClick={onCopySelection}
-                  title="Copy Selection (Ctrl+C)"
+                  title={t('Copy Selection (Ctrl+C)')}
                   className="py-1 rounded-ui-sm bg-ui-input border border-ui-subtle hover:bg-ui-control-hover text-[10px] text-ui-secondary hover:text-ui-primary flex items-center justify-center gap-1 cursor-pointer"
                 >
                   <Copy className="w-3 h-3" />
-                  <span>Copy</span>
+                  <span>{t('Copy')}</span>
                 </button>
                 <button
                   type="button"
                   onClick={onPasteSelection}
-                  title="Paste to New Layer (Ctrl+V)"
+                  title={t('Paste to New Layer (Ctrl+V)')}
                   className="py-1 rounded-ui-sm bg-ui-input border border-ui-subtle hover:bg-ui-control-hover text-[10px] text-ui-secondary hover:text-ui-primary flex items-center justify-center gap-1 cursor-pointer"
                 >
                   <ClipboardPaste className="w-3 h-3" />
-                  <span>Paste</span>
+                  <span>{t('Paste')}</span>
                 </button>
               </div>
               <button
                 type="button"
                 onClick={onMoveSelectionToNewLayer}
-                title="Move Selected Section to New Layer (Ctrl+Shift+J)"
+                title={t('Move Selected Section to New Layer (Ctrl+Shift+J)')}
                 className="w-full py-1 px-2 rounded-ui-sm bg-ui-input border border-ui-subtle hover:bg-ui-control-hover text-[11px] text-ui-accent hover:text-ui-primary flex items-center gap-1.5 cursor-pointer"
               >
                 <Layers className="w-3 h-3" />
-                <span>Move to New Layer</span>
+                <span>{t('Move to New Layer')}</span>
               </button>
               <button
                 type="button"
                 onClick={onClearSelection}
-                title="Delete Selected Section (Del)"
+                title={t('Delete Selected Section (Del)')}
                 className="w-full py-1 px-2 rounded-ui-sm bg-ui-input border border-ui-subtle hover:bg-ui-control-hover text-[11px] text-ui-secondary hover:text-ui-danger flex items-center gap-1.5 cursor-pointer"
               >
                 <Trash2 className="w-3 h-3" />
-                <span>Delete Section</span>
+                <span>{t('Delete Section')}</span>
               </button>
               <button
                 type="button"
                 onClick={onDeleteOutsideSelection}
-                title="Delete Outside Selected Section"
+                title={t('Delete Outside Selected Section')}
                 className="w-full py-1 px-2 rounded-ui-sm bg-ui-input border border-ui-subtle hover:bg-ui-control-hover text-[11px] text-ui-secondary hover:text-ui-danger flex items-center gap-1.5 cursor-pointer"
               >
                 <Crop className="w-3 h-3" />
-                <span>Delete Outside</span>
+                <span>{t('Delete Outside')}</span>
               </button>
               <button
                 type="button"
@@ -2004,7 +2037,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                 className="w-full py-1 px-2 rounded-ui-sm bg-ui-input border border-ui-subtle hover:bg-ui-control-hover text-[11px] text-ui-secondary hover:text-ui-primary flex items-center gap-1.5 cursor-pointer"
               >
                 <RotateCcw className="w-3 h-3" />
-                <span>Invert</span>
+                <span>{t('Invert')}</span>
               </button>
               <button
                 type="button"
@@ -2012,14 +2045,14 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                 className="w-full py-1 px-2 rounded-ui-sm bg-ui-input border border-ui-subtle hover:bg-ui-control-hover text-[11px] text-ui-secondary hover:text-ui-primary flex items-center gap-1.5 cursor-pointer"
               >
                 <Scaling className="w-3 h-3" />
-                <span>Transform</span>
+                <span>{t('Transform')}</span>
               </button>
               <button
                 type="button"
                 onClick={onDeselect}
                 className="w-full py-1 px-2 rounded-ui-sm bg-ui-input border border-ui-subtle hover:bg-ui-control-hover text-[11px] text-ui-secondary hover:text-ui-primary cursor-pointer text-left"
               >
-                Deselect
+                {t('Deselect')}
               </button>
             </div>
           </div>
@@ -2031,20 +2064,20 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
         return (
           <div className="p-2.5 space-y-3 overflow-y-auto flex-1">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] font-medium text-ui-primary">Text</span>
+              <span className="text-[11px] font-medium text-ui-primary">{t('Text')}</span>
               <button
                 type="button"
                 onClick={() => toolStoreActions.resetTextSettings()}
-                title="Reset to plain white text without outline"
+                title={t('Reset to plain white text without outline')}
                 className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-ui-xs bg-ui-input hover:bg-ui-control-hover border border-ui-subtle text-[10px] text-ui-secondary hover:text-ui-primary cursor-pointer transition-colors"
               >
                 <RotateCcw className="w-2.5 h-2.5" />
-                <span>Plain White</span>
+                <span>{t('Plain White')}</span>
               </button>
             </div>
 
             <select
-              aria-label="Font Family"
+              aria-label={t('Font Family')}
               value={textSettings.fontFamily}
               onFocus={() => {
                 void queryInstalledSystemFonts();
@@ -2060,7 +2093,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                   className="bg-ui-elevated text-ui-primary"
                   style={{ fontFamily: f.value }}
                 >
-                  {f.label}
+                  {td(f.label)}
                 </option>
               ))}
             </select>
@@ -2068,12 +2101,12 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
             <SegmentedControl
               size="xs"
               fullWidth
-              aria-label="Text Orientation"
+              aria-label={t('Text Orientation')}
               value={textSettings.writingMode === 'vertical-rl' ? 'vertical-rl' : 'horizontal-tb'}
               onChange={(mode) => toolStoreActions.updateTextSettings({ writingMode: mode })}
               options={[
-                { value: 'horizontal-tb', label: 'Horizontal' },
-                { value: 'vertical-rl', label: 'Vertical' },
+                { value: 'horizontal-tb', label: t('Horizontal') },
+                { value: 'vertical-rl', label: t('Vertical') },
               ]}
             />
 
@@ -2082,7 +2115,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
               <div className="flex items-center gap-0.5 bg-ui-input border border-ui-subtle p-0.5 rounded-ui-sm">
                 <button
                   type="button"
-                  title="Bold (Ctrl+B)"
+                  title={t('Bold (Ctrl+B)')}
                   onClick={() => toolStoreActions.updateTextSettings({ bold: !textSettings.bold })}
                   className={`w-6 h-5 rounded-ui-xs flex items-center justify-center cursor-pointer transition-colors ${
                     textSettings.bold
@@ -2094,7 +2127,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                 </button>
                 <button
                   type="button"
-                  title="Italic (Ctrl+I)"
+                  title={t('Italic (Ctrl+I)')}
                   onClick={() =>
                     toolStoreActions.updateTextSettings({ italic: !textSettings.italic })
                   }
@@ -2108,7 +2141,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                 </button>
                 <button
                   type="button"
-                  title="Underline (Ctrl+U)"
+                  title={t('Underline (Ctrl+U)')}
                   onClick={() =>
                     toolStoreActions.updateTextSettings({ underline: !textSettings.underline })
                   }
@@ -2125,15 +2158,15 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
               <div className="flex items-center gap-0.5 bg-ui-input border border-ui-subtle p-0.5 rounded-ui-sm">
                 {(
                   [
-                    { id: 'left', icon: <AlignLeft className="w-3 h-3" /> },
-                    { id: 'center', icon: <AlignCenter className="w-3 h-3" /> },
-                    { id: 'right', icon: <AlignRight className="w-3 h-3" /> },
+                    { id: 'left', title: 'Align left', icon: <AlignLeft className="w-3 h-3" /> },
+                    { id: 'center', title: 'Align center', icon: <AlignCenter className="w-3 h-3" /> },
+                    { id: 'right', title: 'Align right', icon: <AlignRight className="w-3 h-3" /> },
                   ] as const
                 ).map((a) => (
                   <button
                     key={a.id}
                     type="button"
-                    title={`Align ${a.id}`}
+                    title={t(a.title)}
                     onClick={() => toolStoreActions.updateTextSettings({ align: a.id })}
                     className={`w-6 h-5 rounded-ui-xs flex items-center justify-center cursor-pointer transition-colors ${
                       textSettings.align === a.id
@@ -2148,7 +2181,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
             </div>
 
             <CompactSlider
-              label="Font Size"
+              label={t('Font Size')}
               valueLabel={`${textSettings.fontSize ?? 36}px`}
               min={6}
               max={400}
@@ -2156,7 +2189,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
               onChange={(v) => toolStoreActions.updateTextSettings({ fontSize: v })}
             />
             <CompactSlider
-              label="Line Height"
+              label={t('Line Height')}
               valueLabel={`${(textSettings.lineSpacing ?? 1.25).toFixed(2)}×`}
               min={0.7}
               max={3.0}
@@ -2165,7 +2198,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
               onChange={(v) => toolStoreActions.updateTextSettings({ lineSpacing: v })}
             />
             <CompactSlider
-              label="Letter Spacing"
+              label={t('Letter Spacing')}
               valueLabel={`${(textSettings.letterSpacing ?? 0).toFixed(1)}px`}
               min={-10}
               max={40}
@@ -2174,7 +2207,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
               onChange={(v) => toolStoreActions.updateTextSettings({ letterSpacing: v })}
             />
             <CompactSlider
-              label="Opacity"
+              label={t('Opacity')}
               valueLabel={`${Math.round((textSettings.opacity ?? 1) * 100)}%`}
               min={5}
               max={100}
@@ -2186,7 +2219,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
             {/* Text Color */}
             <div className="space-y-1.5 pt-2 border-t border-ui-subtle">
               <div className="flex items-center justify-between text-[10px] text-ui-muted">
-                <span>Text Color</span>
+                <span>{t('Text Color')}</span>
                 <button
                   type="button"
                   onClick={() =>
@@ -2194,11 +2227,11 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                       color: useToolStore.getState().primaryColor || '#ffffff',
                     })
                   }
-                  title="Copy current brush color"
+                  title={t('Copy current brush color')}
                   className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-ui-xs bg-ui-input hover:bg-ui-control-hover border border-ui-subtle text-[10px] text-ui-secondary hover:text-ui-primary cursor-pointer"
                 >
                   <Pipette className="w-2.5 h-2.5" />
-                  <span>Brush</span>
+                  <span>{t('Brush')}</span>
                 </button>
               </div>
               <div className="flex items-center gap-1.5 flex-wrap">
@@ -2206,7 +2239,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                   <button
                     key={swatch.hex}
                     type="button"
-                    title={swatch.label}
+                    title={td(swatch.label)}
                     onClick={() => toolStoreActions.updateTextSettings({ color: swatch.hex })}
                     className={`w-5 h-5 rounded-ui-xs border cursor-pointer ${
                       (textSettings.color || '#ffffff').toLowerCase() === swatch.hex
@@ -2218,7 +2251,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                 ))}
                 <input
                   type="color"
-                  aria-label="Custom Text Color"
+                  aria-label={t('Custom Text Color')}
                   value={textSettings.color || '#ffffff'}
                   onChange={(e) => toolStoreActions.updateTextSettings({ color: e.target.value })}
                   className="w-6 h-5 bg-transparent cursor-pointer border border-ui-default rounded-ui-xs"
@@ -2229,7 +2262,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
             {/* Optional Outline (off by default) */}
             <div className="space-y-2 pt-2 border-t border-ui-subtle">
               <label className="flex items-center justify-between text-[11px] text-ui-primary cursor-pointer">
-                <span>Outline</span>
+                <span>{t('Outline')}</span>
                 <input
                   type="checkbox"
                   checked={Boolean(textSettings.outline)}
@@ -2242,7 +2275,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
               {textSettings.outline && (
                 <div className="space-y-2">
                   <CompactSlider
-                    label="Outline Width"
+                    label={t('Outline Width')}
                     valueLabel={`${textSettings.outlineWidth ?? 3}px`}
                     min={1}
                     max={24}
@@ -2250,10 +2283,10 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                     onChange={(v) => toolStoreActions.updateTextSettings({ outlineWidth: v })}
                   />
                   <div className="flex items-center justify-between text-[10px] text-ui-muted">
-                    <span>Outline Color</span>
+                    <span>{t('Outline Color')}</span>
                     <input
                       type="color"
-                      aria-label="Outline Color"
+                      aria-label={t('Outline Color')}
                       value={textSettings.outlineColor || '#000000'}
                       onChange={(e) =>
                         toolStoreActions.updateTextSettings({ outlineColor: e.target.value })
@@ -2266,9 +2299,9 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
             </div>
 
             <div className="text-[10px] text-ui-muted leading-relaxed pt-2 border-t border-ui-subtle space-y-0.5">
-              <div>• Click canvas to type, or drag to create a wrapped text box</div>
-              <div>• Click existing text to re-edit non-destructively</div>
-              <div>• Latest typography settings save automatically</div>
+              <div>{t('• Click canvas to type, or drag to create a wrapped text box')}</div>
+              <div>{t('• Click existing text to re-edit non-destructively')}</div>
+              <div>{t('• Latest typography settings save automatically')}</div>
             </div>
           </div>
         );
@@ -2279,32 +2312,66 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
           <div className="p-2.5 space-y-2.5 overflow-y-auto flex-1">
             <div className="flex items-center gap-1.5 text-[11px] font-medium text-ui-primary">
               <Scaling className="w-3.5 h-3.5 text-ui-accent" />
-              <span>Transform &amp; Warp</span>
+              <span>{t('Transform & Warp')}</span>
             </div>
             <p className="text-[10px] text-ui-muted leading-relaxed">
-              Use the floating transform bar on the canvas to switch between{' '}
-              <span className="text-ui-primary">Free</span>,{' '}
-              <span className="text-ui-primary">Perspective</span>,{' '}
-              <span className="text-ui-primary">Mesh</span>,{' '}
-              <span className="text-ui-primary">Puppet Warp</span>, and{' '}
-              <span className="text-ui-primary">Cage Transform</span>.
+              {t('Use the floating transform bar on the canvas to switch between {free}, {perspective}, {mesh}, {puppet}, and {cage}.')
+                .split(/(\{free\}|\{perspective\}|\{mesh\}|\{puppet\}|\{cage\})/)
+                .map((part, idx) => {
+                  if (part === '{free}') {
+                    return (
+                      <span key={idx} className="text-ui-primary">
+                        {tc('transformMode', 'Free')}
+                      </span>
+                    );
+                  }
+                  if (part === '{perspective}') {
+                    return (
+                      <span key={idx} className="text-ui-primary">
+                        {tc('transformMode', 'Perspective')}
+                      </span>
+                    );
+                  }
+                  if (part === '{mesh}') {
+                    return (
+                      <span key={idx} className="text-ui-primary">
+                        {t('Mesh')}
+                      </span>
+                    );
+                  }
+                  if (part === '{puppet}') {
+                    return (
+                      <span key={idx} className="text-ui-primary">
+                        {t('Puppet Warp')}
+                      </span>
+                    );
+                  }
+                  if (part === '{cage}') {
+                    return (
+                      <span key={idx} className="text-ui-primary">
+                        {t('Cage Transform')}
+                      </span>
+                    );
+                  }
+                  return <React.Fragment key={idx}>{part}</React.Fragment>;
+                })}
             </p>
             <div className="space-y-1.5 rounded-ui-sm bg-ui-input border border-ui-subtle p-2 text-[10px] text-ui-secondary">
-              <div className="text-ui-primary font-medium">Puppet Warp Tips</div>
-              <div>• Click artwork to place 5–6 joint pins</div>
-              <div>• Drag pins to bend arms, head, or folds</div>
-              <div>• Drag ring handle or Alt+Drag to tilt/rotate</div>
-              <div>• Right-click or Delete removes a pin</div>
+              <div className="text-ui-primary font-medium">{t('Puppet Warp Tips')}</div>
+              <div>{t('• Click artwork to place 5–6 joint pins')}</div>
+              <div>{t('• Drag pins to bend arms, head, or folds')}</div>
+              <div>{t('• Drag ring handle or Alt+Drag to tilt/rotate')}</div>
+              <div>{t('• Right-click or Delete removes a pin')}</div>
             </div>
             <div className="space-y-1.5 rounded-ui-sm bg-ui-input border border-ui-subtle p-2 text-[10px] text-ui-secondary">
-              <div className="text-ui-primary font-medium">Cage Transform Tips</div>
-              <div>• Drag vertices or edges to warp smoothly</div>
-              <div>• Switch to Edit Cage to add/shape points</div>
-              <div>• Click Redraw to outline a specific region</div>
+              <div className="text-ui-primary font-medium">{t('Cage Transform Tips')}</div>
+              <div>{t('• Drag vertices or edges to warp smoothly')}</div>
+              <div>{t('• Switch to Edit Cage to add/shape points')}</div>
+              <div>{t('• Click Redraw to outline a specific region')}</div>
             </div>
             <div className="text-[10px] text-ui-muted flex items-center justify-between pt-1 border-t border-ui-subtle">
-              <span>Apply: Enter</span>
-              <span>Cancel: Esc</span>
+              <span>{t('Apply: Enter')}</span>
+              <span>{t('Cancel: Esc')}</span>
             </div>
           </div>
         );
@@ -2313,9 +2380,9 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
       if (currentTool === 'object') {
         return (
           <div className="p-2.5 space-y-2.5 overflow-y-auto flex-1">
-            <div className="text-[11px] font-medium text-ui-primary">Object Tool</div>
+            <div className="text-[11px] font-medium text-ui-primary">{t('Object Tool')}</div>
             <p className="text-[10px] text-ui-muted leading-relaxed">
-              Click any non-destructive Text or Speech Balloon layer on the canvas to reopen its editor without quality loss.
+              {t('Click any non-destructive Text or Speech Balloon layer on the canvas to reopen its editor without quality loss.')}
             </p>
           </div>
         );
@@ -2326,22 +2393,24 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
         const divideMode = frameSettings.divideMode ?? 'same-folder';
         return (
           <div className="p-2.5 space-y-3 overflow-y-auto flex-1">
-            <div className="text-[11px] font-medium text-ui-primary">Frame Border Folder</div>
+            <div className="text-[11px] font-medium text-ui-primary">
+              {t('Frame Border Folder')}
+            </div>
             <SegmentedControl
               size="xs"
               fullWidth
-              aria-label="Frame Mode"
+              aria-label={t('Frame Mode')}
               value={frameMode}
               onChange={(mode) => toolStoreActions.updateFrameSettings({ mode })}
               options={[
-                { value: 'create', label: 'Create' },
-                { value: 'divide', label: 'Divide' },
+                { value: 'create', label: t('Create') },
+                { value: 'divide', label: t('Divide') },
               ]}
             />
 
             {frameMode === 'divide' ? (
               <div className="space-y-2.5">
-                <div className="text-[10px] text-ui-muted">Divide Method</div>
+                <div className="text-[10px] text-ui-muted">{t('Divide Method')}</div>
                 <div className="grid grid-cols-1 gap-1 bg-ui-input border border-ui-subtle p-0.5 rounded-ui-sm">
                   <button
                     type="button"
@@ -2354,7 +2423,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                         : 'text-ui-muted hover:text-ui-primary'
                     }`}
                   >
-                    Divide Frame Border (Same Folder)
+                    {t('Divide Frame Border (Same Folder)')}
                   </button>
                   <button
                     type="button"
@@ -2367,11 +2436,11 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                         : 'text-ui-muted hover:text-ui-primary'
                     }`}
                   >
-                    Divide Frame Folder (2 Folders)
+                    {t('Divide Frame Folder (2 Folders)')}
                   </button>
                 </div>
                 <CompactSlider
-                  label="Vert Gutter"
+                  label={t('Vert Gutter')}
                   valueLabel={`${(frameSettings.gutterVerticalMm ?? 3.0).toFixed(1)}mm`}
                   min={0.5}
                   max={20}
@@ -2380,7 +2449,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                   onChange={(v) => toolStoreActions.updateFrameSettings({ gutterVerticalMm: v })}
                 />
                 <CompactSlider
-                  label="Horiz Gutter"
+                  label={t('Horiz Gutter')}
                   valueLabel={`${(frameSettings.gutterHorizontalMm ?? 5.0).toFixed(1)}mm`}
                   min={0.5}
                   max={25}
@@ -2392,7 +2461,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
             ) : (
               <>
                 <CompactSlider
-                  label="Border Width"
+                  label={t('Border Width')}
                   valueLabel={`${frameSettings.thickness ?? 4}px`}
                   min={1}
                   max={100}
@@ -2400,7 +2469,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                   onChange={(v) => toolStoreActions.updateFrameSettings({ thickness: v })}
                 />
                 <CompactSlider
-                  label="Vert Gutter"
+                  label={t('Vert Gutter')}
                   valueLabel={`${(frameSettings.gutterVerticalMm ?? 3.0).toFixed(1)}mm`}
                   min={0.5}
                   max={20}
@@ -2409,7 +2478,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                   onChange={(v) => toolStoreActions.updateFrameSettings({ gutterVerticalMm: v })}
                 />
                 <CompactSlider
-                  label="Horiz Gutter"
+                  label={t('Horiz Gutter')}
                   valueLabel={`${(frameSettings.gutterHorizontalMm ?? 5.0).toFixed(1)}mm`}
                   min={0.5}
                   max={25}
@@ -2420,14 +2489,14 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                 <SegmentedControl<'white' | 'empty'>
                   size="xs"
                   fullWidth
-                  aria-label="Frame Background"
+                  aria-label={t('Frame Background')}
                   value={frameSettings.fillBackground ? 'white' : 'empty'}
                   onChange={(v) =>
                     toolStoreActions.updateFrameSettings({ fillBackground: v === 'white' })
                   }
                   options={[
-                    { value: 'white', label: 'White' },
-                    { value: 'empty', label: 'Empty' },
+                    { value: 'white', label: t('White') },
+                    { value: 'empty', label: tc('fillOption', 'Empty') },
                   ]}
                 />
               </>
@@ -2439,7 +2508,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
       if (currentTool === 'balloon') {
         return (
           <div className="p-2.5 space-y-3 overflow-y-auto flex-1">
-            <div className="text-[11px] font-medium text-ui-primary">Balloon</div>
+            <div className="text-[11px] font-medium text-ui-primary">{t('Balloon')}</div>
             <div className="space-y-0.5">
               {(['ellipse', 'rounded-rect', 'jagged-flash', 'thought'] as const).map((shape) => (
                 <button
@@ -2452,12 +2521,12 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                       : 'text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover'
                   }`}
                 >
-                  {shape.replace('-', ' ')}
+                  {tc('balloonShape', shape.replace('-', ' '))}
                 </button>
               ))}
             </div>
             <CompactSlider
-              label="Border"
+              label={t('Border')}
               valueLabel={`${balloonSettings.strokeWidth ?? 3}px`}
               min={1}
               max={15}
@@ -2472,7 +2541,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
         const activeMode = vectorEditSettings.mode || 'pinch';
         return (
           <div className="p-2.5 space-y-3 overflow-y-auto flex-1">
-            <div className="text-[11px] font-medium text-ui-primary">Correct Line</div>
+            <div className="text-[11px] font-medium text-ui-primary">{t('Correct Line')}</div>
             <div className="space-y-0.5">
               {(['pinch', 'width', 'simplify'] as const).map((m) => (
                 <button
@@ -2485,12 +2554,12 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                       : 'text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover'
                   }`}
                 >
-                  {m}
+                  {tc('vectorEditMode', m)}
                 </button>
               ))}
             </div>
             <CompactSlider
-              label="Radius"
+              label={t('Radius')}
               valueLabel={`${vectorEditSettings.radius ?? 30}px`}
               min={5}
               max={150}
@@ -2499,7 +2568,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
             />
             {activeMode === 'pinch' && (
               <CompactSlider
-                label="Pinch Level"
+                label={t('Pinch Level')}
                 valueLabel={`${Math.round((vectorEditSettings.pinchStrength ?? 0.65) * 100)}%`}
                 min={10}
                 max={100}
@@ -2511,7 +2580,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
             )}
             {activeMode === 'width' && (
               <CompactSlider
-                label="Adjust Width"
+                label={t('Adjust Width')}
                 valueLabel={`${(vectorEditSettings.widthFactor ?? 1.2) >= 1 ? '+' : ''}${Math.round(((vectorEditSettings.widthFactor ?? 1.2) - 1) * 100)}%`}
                 min={50}
                 max={200}
@@ -2523,7 +2592,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
             )}
             {activeMode === 'simplify' && (
               <CompactSlider
-                label="Simplify"
+                label={t('Simplify')}
                 valueLabel={`${(vectorEditSettings.simplifyTolerance ?? 2.0).toFixed(1)}px`}
                 min={0.5}
                 max={12}
@@ -2539,7 +2608,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
               onClick={() => uiStoreActions.setMangaEffectsModalOpen(true)}
               className="w-full py-1.5 px-2 rounded-ui-sm bg-ui-control border border-ui-subtle hover:bg-ui-control-hover text-[11px] text-ui-primary cursor-pointer"
             >
-              Effect Lines...
+              {t('Effect Lines...')}
             </button>
           </div>
         );
@@ -2547,8 +2616,10 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
 
       return (
         <div className="p-2.5 text-[11px] text-ui-muted">
-          <div className="text-ui-primary font-medium capitalize mb-1">{currentTool}</div>
-          <p className="leading-relaxed">Click or drag directly on the canvas.</p>
+          <div className="text-ui-primary font-medium capitalize mb-1">
+            {td(currentTool, 'tool')}
+          </div>
+          <p className="leading-relaxed">{t('Click or drag directly on the canvas.')}</p>
         </div>
       );
     }
@@ -2573,11 +2644,11 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
               <button
                 type="button"
                 onClick={() => uiStoreActions.setBrushStudioModalOpen(true)}
-                title="Open Brush Studio"
+                title={t('Open Brush Studio')}
                 className="h-8 px-1.5 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-ui-secondary hover:text-ui-primary flex items-center gap-1 text-[10px] shrink-0 cursor-pointer"
               >
                 <Sliders className="w-3 h-3 text-ui-accent" />
-                <span className="hidden sm:inline">Studio</span>
+                <span className="hidden sm:inline">{t('Studio')}</span>
               </button>
             )}
           </div>
@@ -2596,8 +2667,8 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                   <AlertTriangle className="w-3 h-3 text-ui-warning shrink-0" />
                   <span className="truncate font-medium tabular-nums">
                     {activeImportWarnings.length === 1
-                      ? '1 CSP import notice'
-                      : `${activeImportWarnings.length} CSP import notices`}
+                      ? t('1 CSP import notice')
+                      : t('{count} CSP import notices', { count: activeImportWarnings.length })}
                   </span>
                 </span>
                 {warningsExpanded ? (
@@ -2616,7 +2687,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
             </div>
           )}
           <ScrubSlider
-            label="Size"
+            label={t('Size')}
             variant="size"
             logarithmic
             min={0.5}
@@ -2627,10 +2698,12 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
             formatValue={(v) => `${v < 10 ? v.toFixed(1) : Math.round(v)}px`}
             value={brushSettings.size}
             onChange={(v) => handleUpdateBrushSettings({ size: v })}
-            title={`Brush Size ([ / ]): ${brushSettings.size < 10 ? brushSettings.size.toFixed(1) : Math.round(brushSettings.size)}px`}
+            title={t('Brush Size ([ / ]): {size}px', {
+              size: brushSettings.size < 10 ? brushSettings.size.toFixed(1) : Math.round(brushSettings.size),
+            })}
           />
           <ScrubSlider
-            label="Opacity"
+            label={t('Opacity')}
             variant="opacity"
             min={1}
             max={100}
@@ -2646,14 +2719,14 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
         <div className="shrink-0 bg-ui-panel border-t border-ui-subtle max-h-[50%] overflow-y-auto">
           {/* 1. Ink */}
           <SectionDisclosure
-            title="Ink"
+            title={t('Ink')}
             dense
             open={openAccordion === 'ink'}
             onToggle={() => toggleAccordion('ink')}
             summary={`${Math.round((brushSettings.flow ?? 0.85) * 100)}%`}
           >
             <ScrubSlider
-              label="Brush Density"
+              label={t('Brush Density')}
               variant="opacity"
               min={1}
               max={100}
@@ -2667,40 +2740,40 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
             />
             <ToggleSwitch
               size="xs"
-              label="Adjust by Gap"
+              label={t('Adjust by Gap')}
               checked={Boolean(brushSettings.adjustDensityByGap)}
               onChange={(checked) =>
                 handleUpdateBrushSettings({ adjustDensityByGap: checked })
               }
             />
             <div className="space-y-1">
-              <span className="text-[10.5px] text-ui-muted">Blend Tips</span>
+              <span className="text-[10.5px] text-ui-muted">{t('Blend Tips')}</span>
               <SegmentedControl<CspBlendTipsMode>
                 size="xs"
                 fullWidth
-                aria-label="Blend Tips"
+                aria-label={t('Blend Tips')}
                 value={brushSettings.blendTipsMode ?? 'normal'}
                 onChange={(mode) => handleUpdateBrushSettings({ blendTipsMode: mode })}
                 options={[
-                  { value: 'normal', label: 'Normal' },
-                  { value: 'darken', label: 'Darken' },
-                  { value: 'compare', label: 'Compare' },
+                  { value: 'normal', label: tc('blendMode', 'Normal') },
+                  { value: 'darken', label: tc('blendMode', 'Darken') },
+                  { value: 'compare', label: tc('textureMode', 'Compare') },
                 ]}
               />
             </div>
             <div className="space-y-1">
-              <span className="text-[10.5px] text-ui-muted">Anti-Aliasing</span>
+              <span className="text-[10.5px] text-ui-muted">{t('Anti-Aliasing')}</span>
               <SegmentedControl<'0' | '1' | '2' | '3'>
                 size="xs"
                 fullWidth
-                aria-label="Anti-Aliasing"
+                aria-label={t('Anti-Aliasing')}
                 value={String(currentAntiAlias) as '0' | '1' | '2' | '3'}
                 onChange={(val) => handleUpdateBrushSettings({ antiAlias: Number(val) as 0 | 1 | 2 | 3 })}
                 options={[
-                  { value: '0', label: 'None' },
-                  { value: '1', label: 'Weak' },
-                  { value: '2', label: 'Med' },
-                  { value: '3', label: 'Strong' },
+                  { value: '0', label: t('None') },
+                  { value: '1', label: t('Weak') },
+                  { value: '2', label: t('Med') },
+                  { value: '3', label: t('Strong') },
                 ]}
               />
             </div>
@@ -2708,14 +2781,14 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
 
           {/* 2. Brush Tip */}
           <SectionDisclosure
-            title="Brush Tip"
+            title={t('Brush Tip')}
             dense
             open={openAccordion === 'tip'}
             onToggle={() => toggleAccordion('tip')}
             summary={`${Math.round((brushSettings.hardness ?? 1.0) * 100)}%`}
           >
             <ScrubSlider
-              label="Hardness"
+              label={t('Hardness')}
               min={5}
               max={100}
               step={1}
@@ -2725,7 +2798,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
               onChange={(v) => handleUpdateBrushSettings({ hardness: v / 100 })}
             />
             <ScrubSlider
-              label="Gap (Spacing)"
+              label={t('Gap (Spacing)')}
               min={1}
               max={100}
               step={1}
@@ -2735,7 +2808,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
               onChange={(v) => handleUpdateBrushSettings({ spacing: v / 100 })}
             />
             <ScrubSlider
-              label="Thickness"
+              label={t('Thickness')}
               min={5}
               max={100}
               step={1}
@@ -2747,18 +2820,18 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
             <SegmentedControl<'horizontal' | 'vertical'>
               size="xs"
               fullWidth
-              aria-label="Thickness Axis"
+              aria-label={t('Thickness Axis')}
               value={brushSettings.thicknessVertical ? 'vertical' : 'horizontal'}
               onChange={(axis) =>
                 handleUpdateBrushSettings({ thicknessVertical: axis === 'vertical' })
               }
               options={[
-                { value: 'horizontal', label: 'Horizontal' },
-                { value: 'vertical', label: 'Vertical' },
+                { value: 'horizontal', label: t('Horizontal') },
+                { value: 'vertical', label: t('Vertical') },
               ]}
             />
             <ScrubSlider
-              label="Angle"
+              label={t('Angle')}
               min={0}
               max={360}
               step={1}
@@ -2768,7 +2841,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
               onChange={(v) => handleUpdateBrushSettings({ customTipAngle: v })}
             />
             <div className="space-y-1">
-              <span className="text-[10.5px] text-ui-muted">Angle Dynamics</span>
+              <span className="text-[10.5px] text-ui-muted">{t('Angle Dynamics')}</span>
               <select
                 value={brushSettings.customTipAngleDynamics ?? 'none'}
                 onChange={(e) =>
@@ -2779,19 +2852,19 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                 }
                 className="w-full h-6 bg-ui-input border border-ui-subtle text-ui-primary text-[10px] px-1.5 rounded-ui-sm cursor-pointer"
               >
-                <option value="none">None</option>
-                <option value="direction">Direction of Line</option>
-                <option value="initial-direction">Initial Direction</option>
-                <option value="tilt">Pen Tilt</option>
-                <option value="twist">Barrel Twist</option>
-                <option value="random">Random</option>
-                <option value="direction-random">Direction + Random</option>
+                <option value="none">{t('None')}</option>
+                <option value="direction">{t('Direction of Line')}</option>
+                <option value="initial-direction">{t('Initial Direction')}</option>
+                <option value="tilt">{t('Pen Tilt')}</option>
+                <option value="twist">{t('Barrel Twist')}</option>
+                <option value="random">{t('Random')}</option>
+                <option value="direction-random">{t('Direction + Random')}</option>
               </select>
             </div>
             <ToggleSwitch
               size="xs"
-              label="This brush rotates"
-              title="Rotate the brush cursor silhouette as you move to track brush direction"
+              label={t('This brush rotates')}
+              title={t('Rotate the brush cursor silhouette as you move to track brush direction')}
               checked={resolveBrushCursorRotationSpec(brushSettings, currentTool).enabled}
               onChange={(checked) =>
                 handleUpdateBrushSettings({ rotateCursor: checked })
@@ -2799,7 +2872,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
             />
             <div className="grid grid-cols-2 gap-1.5">
               <div className="space-y-0.5">
-                <span className="text-[10px] text-ui-muted">Flip H</span>
+                <span className="text-[10px] text-ui-muted">{t('Flip H')}</span>
                 <select
                   value={brushSettings.flipH ?? 'none'}
                   onChange={(e) =>
@@ -2807,13 +2880,13 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                   }
                   className="w-full h-5 bg-ui-input border border-ui-subtle text-ui-primary text-[10px] px-1 rounded-ui-sm cursor-pointer"
                 >
-                  <option value="none">None</option>
-                  <option value="random">Random</option>
-                  <option value="alternate">Alternate</option>
+                  <option value="none">{t('None')}</option>
+                  <option value="random">{t('Random')}</option>
+                  <option value="alternate">{t('Alternate')}</option>
                 </select>
               </div>
               <div className="space-y-0.5">
-                <span className="text-[10px] text-ui-muted">Flip V</span>
+                <span className="text-[10px] text-ui-muted">{t('Flip V')}</span>
                 <select
                   value={brushSettings.flipV ?? 'none'}
                   onChange={(e) =>
@@ -2821,15 +2894,15 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                   }
                   className="w-full h-5 bg-ui-input border border-ui-subtle text-ui-primary text-[10px] px-1 rounded-ui-sm cursor-pointer"
                 >
-                  <option value="none">None</option>
-                  <option value="random">Random</option>
-                  <option value="alternate">Alternate</option>
+                  <option value="none">{t('None')}</option>
+                  <option value="random">{t('Random')}</option>
+                  <option value="alternate">{t('Alternate')}</option>
                 </select>
               </div>
             </div>
             <ToggleSwitch
               size="xs"
-              label="Ribbon"
+              label={t('Ribbon')}
               checked={Boolean(brushSettings.isRibbon)}
               onChange={(checked) => handleUpdateBrushSettings({ isRibbon: checked })}
             />
@@ -2837,14 +2910,14 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
 
           {/* 3. Stroke & Stabilization */}
           <SectionDisclosure
-            title="Stabilization & Stroke"
+            title={t('Stabilization & Stroke')}
             dense
             open={openAccordion === 'stroke'}
             onToggle={() => toggleAccordion('stroke')}
             summary={`${brushSettings.stabilization ?? 15}`}
           >
             <ScrubSlider
-              label="Stabilization"
+              label={t('Stabilization')}
               min={0}
               max={50}
               step={1}
@@ -2853,7 +2926,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
               onChange={(v) => handleUpdateBrushSettings({ stabilization: v })}
             />
             <ScrubSlider
-              label="Post-Correction"
+              label={t('Post-Correction')}
               min={0}
               max={5}
               step={1}
@@ -2863,7 +2936,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
             />
             <ToggleSwitch
               size="xs"
-              label="Sharp Angles"
+              label={t('Sharp Angles')}
               checked={brushSettings.sharpCorners ?? true}
               onChange={(checked) =>
                 handleUpdateBrushSettings({ sharpCorners: checked })
@@ -2873,20 +2946,20 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
             <div className="grid grid-cols-2 gap-1.5">
               <ToggleSwitch
                 size="xs"
-                label="Taper In"
+                label={t('Taper In')}
                 checked={Boolean(brushSettings.taper?.useIn)}
                 onChange={(checked) => handleUpdateTaper({ useIn: checked })}
               />
               <ToggleSwitch
                 size="xs"
-                label="Taper Out"
+                label={t('Taper Out')}
                 checked={Boolean(brushSettings.taper?.useOut)}
                 onChange={(checked) => handleUpdateTaper({ useOut: checked })}
               />
             </div>
             {(brushSettings.taper?.useIn || brushSettings.taper?.useOut) && (
               <ScrubSlider
-                label="Taper Length"
+                label={t('Taper Length')}
                 min={4}
                 max={200}
                 step={1}
@@ -2899,7 +2972,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
 
             <ToggleSwitch
               size="xs"
-              label="Pen Pressure"
+              label={t('Pen Pressure')}
               checked={brushSettings.usePressure}
               onChange={(checked) =>
                 handleUpdateBrushSettings({ usePressure: checked })
@@ -2908,7 +2981,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
             {brushSettings.usePressure && (
               <>
                 <ScrubSlider
-                  label="Min Width"
+                  label={t('Min Width')}
                   min={0}
                   max={95}
                   step={1}
@@ -2918,7 +2991,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                   onChange={(v) => handleUpdateBrushSettings({ minSizeFactor: v / 100 })}
                 />
                 <div className="space-y-1">
-                  <span className="text-[10px] text-ui-muted">Pressure Curve</span>
+                  <span className="text-[10px] text-ui-muted">{t('Pressure Curve')}</span>
                   <div className="grid grid-cols-5 gap-0.5 bg-ui-input border border-ui-subtle p-0.5 rounded-ui-sm">
                     {(
                       [
@@ -2932,7 +3005,11 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                       <button
                         key={p.id}
                         type="button"
-                        title={CSP_PRESSURE_CURVE_PRESETS[p.id]?.label}
+                        title={
+                          CSP_PRESSURE_CURVE_PRESETS[p.id]?.label
+                            ? td(CSP_PRESSURE_CURVE_PRESETS[p.id].label)
+                            : undefined
+                        }
                         onClick={() =>
                           handleUpdateBrushSettings({
                             pressureCurve: CSP_PRESSURE_CURVE_PRESETS[p.id]?.points,
@@ -2940,7 +3017,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                         }
                         className="py-0.5 rounded-ui-xs text-[9px] text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover cursor-pointer"
                       >
-                        {p.short}
+                        {tc('pressureShort', p.short)}
                       </button>
                     ))}
                   </div>
@@ -2950,13 +3027,13 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
 
             <ToggleSwitch
               size="xs"
-              label="Stylus Tilt"
+              label={t('Stylus Tilt')}
               checked={Boolean(brushSettings.useTilt)}
               onChange={(checked) => handleUpdateBrushSettings({ useTilt: checked })}
             />
             <ToggleSwitch
               size="xs"
-              label="Velocity Dynamics"
+              label={t('Velocity Dynamics')}
               checked={Boolean(brushSettings.useVelocity)}
               onChange={(checked) =>
                 handleUpdateBrushSettings({ useVelocity: checked })
@@ -2964,7 +3041,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
             />
             <ToggleSwitch
               size="xs"
-              label="Bezier Smoothing"
+              label={t('Bezier Smoothing')}
               checked={brushSettings.smoothing}
               onChange={(checked) => handleUpdateBrushSettings({ smoothing: checked })}
             />
@@ -2981,17 +3058,17 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
               }}
               className="w-full py-1 rounded-ui-sm bg-ui-input border border-ui-subtle hover:bg-ui-control-hover text-[10px] text-ui-secondary hover:text-ui-primary cursor-pointer transition-colors"
             >
-              Reset Brush to Default
+              {t('Reset Brush to Default')}
             </button>
           </SectionDisclosure>
 
           {/* 4. Color Mixing & Blending */}
           <SectionDisclosure
-            title="Blending & Mixing"
+            title={t('Blending & Mixing')}
             dense
             open={openAccordion === 'mixing'}
             onToggle={() => toggleAccordion('mixing')}
-            summary={(brushSettings.perceptualMixing ?? true) ? 'Pigment' : 'Regular'}
+            summary={(brushSettings.perceptualMixing ?? true) ? t('Pigment') : t('Regular')}
             summaryTone={(brushSettings.perceptualMixing ?? true) ? 'success' : 'muted'}
           >
             <PigmentBlendControl
@@ -3020,7 +3097,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
             <div className="pt-1 border-t border-ui-subtle">
               <ToggleSwitch
                 size="xs"
-                label="Color Mixing"
+                label={t('Color Mixing')}
                 checked={Boolean(brushSettings.colorMixing)}
                 onChange={(enabled) => {
                   handleUpdateBrushSettings({
@@ -3037,26 +3114,26 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                 <SegmentedControl<'blend' | 'running_color' | 'impasto_mix' | 'smear'>
                   size="xs"
                   fullWidth
-                  aria-label="Mixing Mode"
+                  aria-label={t('Mixing Mode')}
                   value={brushSettings.mixingMode || 'blend'}
                   onChange={(m) => handleUpdateBrushSettings({ mixingMode: m })}
                   options={
                     brushSettings.naturalPaint?.enabled
                       ? [
-                          { value: 'blend', label: 'Blend' },
-                          { value: 'running_color', label: 'Running' },
-                          { value: 'impasto_mix', label: 'Impasto' },
-                          { value: 'smear', label: 'Smear' },
+                          { value: 'blend', label: tc('mixingMode', 'Blend') },
+                          { value: 'running_color', label: tc('mixingMode', 'Running') },
+                          { value: 'impasto_mix', label: tc('mixingMode', 'Impasto') },
+                          { value: 'smear', label: tc('mixingMode', 'Smear') },
                         ]
                       : [
-                          { value: 'blend', label: 'Blend' },
-                          { value: 'running_color', label: 'Running' },
-                          { value: 'smear', label: 'Smear' },
+                          { value: 'blend', label: tc('mixingMode', 'Blend') },
+                          { value: 'running_color', label: tc('mixingMode', 'Running') },
+                          { value: 'smear', label: tc('mixingMode', 'Smear') },
                         ]
                   }
                 />
                 <ScrubSlider
-                  label="Amount of Paint"
+                  label={t('Amount of Paint')}
                   min={0}
                   max={100}
                   step={1}
@@ -3077,7 +3154,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                   }}
                 />
                 <ScrubSlider
-                  label="Density of Paint"
+                  label={t('Density of Paint')}
                   min={1}
                   max={100}
                   step={1}
@@ -3087,7 +3164,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                   onChange={(v) => handleUpdateBrushSettings({ densityOfPaint: v / 100 })}
                 />
                 <ScrubSlider
-                  label="Color Stretch"
+                  label={t('Color Stretch')}
                   min={0}
                   max={100}
                   step={1}
@@ -3098,7 +3175,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                 />
                 <ToggleSwitch
                   size="xs"
-                  label="Optical Blur"
+                  label={t('Optical Blur')}
                   checked={Boolean(brushSettings.useBlur)}
                   onChange={(enabled) => {
                     handleUpdateBrushSettings({
@@ -3111,7 +3188,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                 />
                 {brushSettings.useBlur && (
                   <ScrubSlider
-                    label="Blur Strength"
+                    label={t('Blur Strength')}
                     min={5}
                     max={100}
                     step={1}
@@ -3124,7 +3201,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
               </>
             )}
             <ScrubSlider
-              label="Watercolor Edge"
+              label={t('Watercolor Edge')}
               min={0}
               max={100}
               step={1}
@@ -3135,7 +3212,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
             />
             {(brushSettings.wetEdge ?? 0) > 0.01 && (
               <ScrubSlider
-                label="Edge Width"
+                label={t('Edge Width')}
                 variant="size"
                 min={1}
                 max={20}
@@ -3150,7 +3227,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
 
           {/* 5. Texture & Spraying Effect */}
           <SectionDisclosure
-            title="Texture & Spray"
+            title={t('Texture & Spray')}
             dense
             open={openAccordion === 'texture'}
             onToggle={() => toggleAccordion('texture')}
@@ -3158,12 +3235,12 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
               (brushSettings.grain ?? 0) > 0.005
                 ? `${Math.round((brushSettings.grain ?? 0) * 100)}%`
                 : brushSettings.spray?.enabled
-                  ? 'Spray'
+                  ? t('Spray')
                   : undefined
             }
           >
             <ScrubSlider
-              label="Texture Density"
+              label={t('Texture Density')}
               min={0}
               max={100}
               step={1}
@@ -3177,7 +3254,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
             {(brushSettings.grain ?? 0) > 0.005 && (
               <>
                 <div className="space-y-1">
-                  <span className="text-[10.5px] text-ui-muted">Texture Mode</span>
+                  <span className="text-[10.5px] text-ui-muted">{t('Texture Mode')}</span>
                   <select
                     value={brushSettings.paperTextureMode ?? 'subtract'}
                     onChange={(e) =>
@@ -3187,19 +3264,19 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                     }
                     className="w-full h-6 bg-ui-input border border-ui-subtle text-ui-primary text-[10px] px-1.5 rounded-ui-sm cursor-pointer"
                   >
-                    <option value="normal">Normal</option>
-                    <option value="multiply">Multiply</option>
-                    <option value="subtract">Subtract (Valley Fill)</option>
-                    <option value="compare">Compare Density</option>
-                    <option value="overlay">Overlay</option>
-                    <option value="color-burn">Color Burn</option>
-                    <option value="linear-burn">Linear Burn</option>
-                    <option value="height">Height</option>
-                    <option value="outline">Outline</option>
+                    <option value="normal">{tc('blendMode', 'Normal')}</option>
+                    <option value="multiply">{tc('blendMode', 'Multiply')}</option>
+                    <option value="subtract">{t('Subtract (Valley Fill)')}</option>
+                    <option value="compare">{tc('blendMode', 'Compare Density')}</option>
+                    <option value="overlay">{tc('blendMode', 'Overlay')}</option>
+                    <option value="color-burn">{tc('blendMode', 'Color Burn')}</option>
+                    <option value="linear-burn">{tc('blendMode', 'Linear Burn')}</option>
+                    <option value="height">{tc('textureMode', 'Height')}</option>
+                    <option value="outline">{tc('textureMode', 'Outline')}</option>
                   </select>
                 </div>
                 <ScrubSlider
-                  label="Texture Scale"
+                  label={t('Texture Scale')}
                   min={10}
                   max={400}
                   step={5}
@@ -3212,7 +3289,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                 />
                 <ToggleSwitch
                   size="xs"
-                  label="Invert Texture"
+                  label={t('Invert Texture')}
                   checked={Boolean(brushSettings.paperTextureInverted)}
                   onChange={(checked) =>
                     handleUpdateBrushSettings({
@@ -3226,7 +3303,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
             <div className="pt-1 border-t border-ui-subtle">
               <ToggleSwitch
                 size="xs"
-                label="Spraying Effect"
+                label={t('Spraying Effect')}
                 checked={Boolean(brushSettings.spray?.enabled)}
                 onChange={(checked) => handleUpdateSpray({ enabled: checked })}
               />
@@ -3234,7 +3311,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
             {brushSettings.spray?.enabled && (
               <>
                 <ScrubSlider
-                  label="Particle Size"
+                  label={t('Particle Size')}
                   variant="size"
                   min={1}
                   max={80}
@@ -3245,7 +3322,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                   onChange={(v) => handleUpdateSpray({ size: v })}
                 />
                 <ScrubSlider
-                  label="Spray Density"
+                  label={t('Spray Density')}
                   min={1}
                   max={64}
                   step={1}
@@ -3259,13 +3336,13 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
 
           {/* 6. Dynamics & Jitter */}
           <SectionDisclosure
-            title="Dynamics & Jitter"
+            title={t('Dynamics & Jitter')}
             dense
             open={openAccordion === 'dynamics'}
             onToggle={() => toggleAccordion('dynamics')}
           >
             <ScrubSlider
-              label="Size Jitter"
+              label={t('Size Jitter')}
               min={0}
               max={100}
               step={1}
@@ -3275,7 +3352,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
               onChange={(v) => handleUpdateDynamics({ sizeJitter: v / 100 })}
             />
             <ScrubSlider
-              label="Angle Jitter"
+              label={t('Angle Jitter')}
               min={0}
               max={100}
               step={1}
@@ -3285,7 +3362,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
               onChange={(v) => handleUpdateDynamics({ angleJitter: v / 100 })}
             />
             <ScrubSlider
-              label="Roundness Jitter"
+              label={t('Roundness Jitter')}
               min={0}
               max={95}
               step={1}
@@ -3295,7 +3372,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
               onChange={(v) => handleUpdateDynamics({ roundnessJitter: v / 100 })}
             />
             <ScrubSlider
-              label="Scatter"
+              label={t('Scatter')}
               min={0}
               max={5}
               step={0.1}
@@ -3307,7 +3384,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
             {(brushSettings.dynamics?.scatter ?? 0) > 0 && (
               <ToggleSwitch
                 size="xs"
-                label="Scatter Both Axes"
+                label={t('Scatter Both Axes')}
                 checked={Boolean(brushSettings.dynamics?.scatterBothAxes)}
                 onChange={(checked) =>
                   handleUpdateDynamics({ scatterBothAxes: checked })
@@ -3315,7 +3392,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
               />
             )}
             <ScrubSlider
-              label="Count"
+              label={t('Count')}
               min={1}
               max={10}
               step={1}
@@ -3324,7 +3401,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
               onChange={(v) => handleUpdateDynamics({ count: v })}
             />
             <ScrubSlider
-              label="Flow Jitter"
+              label={t('Flow Jitter')}
               min={0}
               max={100}
               step={1}
@@ -3335,7 +3412,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
             />
             <ToggleSwitch
               size="xs"
-              label="Color Jitter"
+              label={t('Color Jitter')}
               checked={Boolean(brushSettings.dynamics?.colorJitterEnabled)}
               onChange={(checked) =>
                 handleUpdateDynamics({ colorJitterEnabled: checked })
@@ -3344,7 +3421,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
             {brushSettings.dynamics?.colorJitterEnabled && (
               <>
                 <ScrubSlider
-                  label="Hue"
+                  label={t('Hue')}
                   variant="hue"
                   min={0}
                   max={100}
@@ -3355,7 +3432,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                   onChange={(v) => handleUpdateDynamics({ hueJitter: v / 100 })}
                 />
                 <ScrubSlider
-                  label="Saturation"
+                  label={t('Saturation')}
                   min={0}
                   max={100}
                   step={1}
@@ -3365,7 +3442,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                   onChange={(v) => handleUpdateDynamics({ saturationJitter: v / 100 })}
                 />
                 <ScrubSlider
-                  label="Brightness"
+                  label={t('Brightness')}
                   min={0}
                   max={100}
                   step={1}
@@ -3375,7 +3452,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                   onChange={(v) => handleUpdateDynamics({ brightnessJitter: v / 100 })}
                 />
                 <ScrubSlider
-                  label="FG / BG Mix"
+                  label={t('FG / BG Mix')}
                   min={0}
                   max={100}
                   step={1}

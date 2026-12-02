@@ -1,6 +1,7 @@
 import React, { useEffect } from 'react';
 import { Trash2, EyeOff, AlertTriangle, X, FileText } from 'lucide-react';
 import { RecentDocument, formatFileSize } from '../utils/recentDocumentsManager';
+import { isImeComposing, useI18n } from '../i18n';
 
 interface DeleteDocumentModalProps {
   isOpen: boolean;
@@ -17,9 +18,12 @@ export const DeleteDocumentModal: React.FC<DeleteDocumentModalProps> = ({
   onHideFromApp,
   onPermanentlyDelete,
 }) => {
+  const { t } = useI18n();
+
   useEffect(() => {
     if (!isOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
@@ -52,14 +56,14 @@ export const DeleteDocumentModal: React.FC<DeleteDocumentModalProps> = ({
               id="delete-document-modal-title"
               className="text-xs font-medium text-ui-primary tracking-wide"
             >
-              Delete Document
+              {t('Delete Document')}
             </span>
           </div>
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close"
-            title="Cancel (Esc)"
+            aria-label={t('Close')}
+            title={t('Cancel (Esc)')}
             className="w-6 h-6 rounded-ui-sm flex items-center justify-center text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover transition-colors cursor-pointer"
           >
             <X className="w-3.5 h-3.5" />
@@ -92,7 +96,7 @@ export const DeleteDocumentModal: React.FC<DeleteDocumentModalProps> = ({
           </div>
 
           <div className="text-[11px] font-medium text-ui-muted uppercase tracking-wider pt-0.5">
-            Select action
+            {t('Select action')}
           </div>
 
           <div className="space-y-2">
@@ -107,10 +111,10 @@ export const DeleteDocumentModal: React.FC<DeleteDocumentModalProps> = ({
               </div>
               <div className="min-w-0">
                 <div className="text-xs font-medium text-ui-primary">
-                  Remove from Recent List
+                  {t('Remove from Recent List')}
                 </div>
                 <div className="text-[11px] text-ui-muted mt-0.5 leading-snug">
-                  Removes entry from the studio. Keeps the file intact on disk.
+                  {t('Removes entry from the studio. Keeps the file intact on disk.')}
                 </div>
               </div>
             </button>
@@ -126,10 +130,10 @@ export const DeleteDocumentModal: React.FC<DeleteDocumentModalProps> = ({
               </div>
               <div className="min-w-0">
                 <div className="text-xs font-medium text-ui-danger">
-                  Permanently Delete from Disk
+                  {t('Permanently Delete from Disk')}
                 </div>
                 <div className="text-[11px] text-ui-danger/80 mt-0.5 leading-snug">
-                  Erases file permanently from storage. Cannot be undone.
+                  {t('Erases file permanently from storage. Cannot be undone.')}
                 </div>
               </div>
             </button>
@@ -143,7 +147,7 @@ export const DeleteDocumentModal: React.FC<DeleteDocumentModalProps> = ({
             onClick={onClose}
             className="px-3.5 py-1.5 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-default text-xs font-medium text-ui-primary transition-colors cursor-pointer"
           >
-            Cancel
+            {t('Cancel')}
           </button>
         </div>
       </div>

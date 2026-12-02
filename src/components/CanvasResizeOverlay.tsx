@@ -15,6 +15,7 @@ import { CanvasNavigationHandle, CameraTransformState } from '../hooks/useCanvas
 import { screenToCanvas } from '../utils/canvasUtils';
 import { resolvePointerModifierAction } from '../utils/shortcutManager';
 import { uiStoreActions, useUiStore } from '../stores';
+import { useI18n } from '../i18n';
 import {
   CropGridMode,
   CropHandleId,
@@ -247,6 +248,7 @@ export const CanvasResizeOverlay: React.FC<CanvasResizeOverlayProps> = ({
   onApply,
   onCancel,
 }) => {
+  const { t, td } = useI18n();
   const isOpen = useUiStore((s) => s.isResizeCanvasModalOpen);
   const draft = useUiStore((s) => s.canvasResizeDraft);
   const isInspectorCollapsed = useUiStore((s) => s.isResizeInspectorCollapsed);
@@ -605,7 +607,7 @@ export const CanvasResizeOverlay: React.FC<CanvasResizeOverlayProps> = ({
               transformOrigin: 'center bottom',
             }}
           >
-            <span className="text-ui-accent font-medium">Resample</span>
+            <span className="text-ui-accent font-medium">{t('Resample')}</span>
             <span>
               {cropW} × {cropH} px
             </span>
@@ -833,7 +835,7 @@ export const CanvasResizeOverlay: React.FC<CanvasResizeOverlayProps> = ({
               height: `${cropH}px`,
               cursor: activeHandle === 'move' ? 'grabbing' : 'move',
             }}
-            title="Drag to reposition canvas frame · Double-click to apply"
+            title={t('Drag to reposition canvas frame · Double-click to apply')}
           />
 
           {/* 3. Interactive Edge Hit Strips */}
@@ -916,11 +918,13 @@ export const CanvasResizeOverlay: React.FC<CanvasResizeOverlayProps> = ({
                       gridMode: cycleCropGridMode(prev.gridMode),
                     }))
                   }
-                  title={`Crop guide: ${getGridLabel(draft.gridMode)} (click to cycle)`}
+                  title={t('Crop guide: {mode} (click to cycle)', {
+                    mode: td(getGridLabel(draft.gridMode)),
+                  })}
                   className="px-2 py-1 rounded-ui-xs text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover flex items-center gap-1.5 transition-colors cursor-pointer"
                 >
                   <Grid3X3 className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">{getGridLabel(draft.gridMode)}</span>
+                  <span className="hidden sm:inline">{td(getGridLabel(draft.gridMode))}</span>
                 </button>
 
                 <button
@@ -929,7 +933,7 @@ export const CanvasResizeOverlay: React.FC<CanvasResizeOverlayProps> = ({
                   onClick={() =>
                     uiStoreActions.updateCanvasResizeDraft((prev) => applyResetCropToDraft(prev))
                   }
-                  title="Reset crop frame to original canvas"
+                  title={t('Reset crop frame to original canvas')}
                   className={`px-2 py-1 rounded-ui-xs flex items-center gap-1 transition-colors ${
                     modified
                       ? 'text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover cursor-pointer'
@@ -937,7 +941,7 @@ export const CanvasResizeOverlay: React.FC<CanvasResizeOverlayProps> = ({
                   }`}
                 >
                   <RotateCcw className="w-3.5 h-3.5" />
-                  <span>Reset</span>
+                  <span>{t('Reset')}</span>
                 </button>
               </>
             )}
@@ -947,7 +951,7 @@ export const CanvasResizeOverlay: React.FC<CanvasResizeOverlayProps> = ({
               onClick={() =>
                 uiStoreActions.updateCanvasResizeDraft((prev) => applySwapDimensionsToDraft(prev))
               }
-              title="Swap Width and Height"
+              title={t('Swap Width and Height')}
               className="px-1.5 py-1 rounded-ui-xs text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover flex items-center gap-1 transition-colors cursor-pointer"
             >
               <ArrowLeftRight className="w-3.5 h-3.5" />
@@ -956,7 +960,11 @@ export const CanvasResizeOverlay: React.FC<CanvasResizeOverlayProps> = ({
             <button
               type="button"
               onClick={() => uiStoreActions.setResizeInspectorCollapsed(!isInspectorCollapsed)}
-              title={isInspectorCollapsed ? 'Show Resize Canvas settings panel' : 'Hide Resize Canvas settings panel'}
+              title={
+                isInspectorCollapsed
+                  ? t('Show Resize Canvas settings panel')
+                  : t('Hide Resize Canvas settings panel')
+              }
               className={`px-2 py-1 rounded-ui-xs flex items-center gap-1 transition-colors cursor-pointer ${
                 !isInspectorCollapsed
                   ? 'bg-ui-accent-subtle text-ui-accent border border-ui-accent-border'
@@ -965,7 +973,7 @@ export const CanvasResizeOverlay: React.FC<CanvasResizeOverlayProps> = ({
             >
               <SlidersHorizontal className="w-3.5 h-3.5" />
               <span className="hidden sm:inline">
-                {isInspectorCollapsed ? 'Show Panel' : 'Panel'}
+                {isInspectorCollapsed ? t('Show Panel') : t('Panel')}
               </span>
             </button>
 
@@ -974,21 +982,21 @@ export const CanvasResizeOverlay: React.FC<CanvasResizeOverlayProps> = ({
             <button
               type="button"
               onClick={handleCancel}
-              title="Cancel (Esc)"
+              title={t('Cancel (Esc)')}
               className="px-2 py-1 rounded-ui-xs text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover flex items-center gap-1 transition-colors cursor-pointer"
             >
               <X className="w-3.5 h-3.5" />
-              <span>Cancel</span>
+              <span>{t('Cancel')}</span>
             </button>
 
             <button
               type="button"
               onClick={handleConfirm}
-              title="Apply Resize / Crop (Enter)"
+              title={t('Apply Resize / Crop (Enter)')}
               className="px-2.5 py-1 rounded-ui-xs bg-ui-accent text-ui-accent-contrast hover:opacity-90 font-medium flex items-center gap-1 transition-opacity cursor-pointer"
             >
               <Check className="w-3.5 h-3.5" />
-              <span>{draft.scaleContent ? 'Resize' : 'Apply'}</span>
+              <span>{draft.scaleContent ? t('Resize') : t('Apply')}</span>
             </button>
           </div>,
           document.body

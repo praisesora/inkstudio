@@ -8,6 +8,7 @@ import { toolStoreActions, useToolStore } from '../../stores';
 import { ScrubSlider } from '../ui';
 import { WorkspaceCommandHandlers } from '../CommandBar';
 import { FocusGripDots, getFocusHudSurfaceStyle, useFocusHudDrag } from './focusHudUtils';
+import { useI18n } from '../../i18n';
 
 export interface FocusBrushSlidersHudProps {
   commandHandlers: WorkspaceCommandHandlers;
@@ -19,6 +20,7 @@ export interface FocusBrushSlidersHudProps {
 
 export const FocusBrushSlidersHud: React.FC<FocusBrushSlidersHudProps> = React.memo(
   ({ commandHandlers, leftHandedMode, floatingOpacity, isAutoFaded, customPosition }) => {
+    const { t, td } = useI18n();
     const tool = useToolStore((s) => s.tool);
     const lastPaintTool = useToolStore((s) => s.lastPaintTool);
     const brushSettings = useToolStore((s) => s.brushSettings);
@@ -67,16 +69,25 @@ export const FocusBrushSlidersHud: React.FC<FocusBrushSlidersHudProps> = React.m
     );
 
     const activeLabel = useMemo(() => {
-      if (isEraser) return 'Eraser';
-      if (isLiquify) return 'Liquify';
-      if (isRetouch) return 'Retouch';
-      if (brushSettings.brushName?.trim()) return brushSettings.brushName.trim();
+      if (isEraser) return t('Eraser');
+      if (isLiquify) return t('Liquify');
+      if (isRetouch) return t('Retouch');
+      if (brushSettings.brushName?.trim()) return td(brushSettings.brushName.trim());
       const normalized = migrateLegacyPresetId(
         brushSettings.preset || activePresetId || DEFAULT_BRUSH_PRESET_ID
       );
       const builtin = ALL_BUILTIN_BRUSHES.find((b) => b.id === normalized);
-      return builtin?.name ?? 'Brush';
-    }, [activePresetId, brushSettings.brushName, brushSettings.preset, isEraser, isLiquify, isRetouch]);
+      return builtin?.name ? td(builtin.name) : t('Brush');
+    }, [
+      activePresetId,
+      brushSettings.brushName,
+      brushSettings.preset,
+      isEraser,
+      isLiquify,
+      isRetouch,
+      t,
+      td,
+    ]);
 
     const handleSizeChange = (nextSize: number) => {
       if (isLiquify) {
@@ -134,7 +145,7 @@ export const FocusBrushSlidersHud: React.FC<FocusBrushSlidersHudProps> = React.m
       <section
         ref={cardRef}
         role="region"
-        aria-label="Focus Brush Controls"
+        aria-label={t('Focus Brush Controls')}
         data-testid="focus-brush-sliders-hud"
         data-anchor-side={anchorSide}
         data-collapsed={String(collapsed)}
@@ -152,7 +163,7 @@ export const FocusBrushSlidersHud: React.FC<FocusBrushSlidersHudProps> = React.m
           data-testid="focus-brush-hud-drag-handle"
           onPointerDown={handleStartDrag}
           onDoubleClick={handleResetWidgetPosition}
-          title="Drag to move Brush Controls · Double-click to snap back"
+          title={t('Drag to move Brush Controls · Double-click to snap back')}
           className="group h-6 px-2 flex items-center justify-between gap-1.5 cursor-grab active:cursor-grabbing border-b border-ui-subtle"
         >
           <div className="flex items-center gap-1.5 min-w-0">
@@ -166,9 +177,9 @@ export const FocusBrushSlidersHud: React.FC<FocusBrushSlidersHudProps> = React.m
             type="button"
             data-testid="focus-brush-hud-collapse-btn"
             onClick={() => setCollapsed((v) => !v)}
-            aria-label={collapsed ? 'Expand Brush Controls' : 'Collapse Brush Controls'}
+            aria-label={collapsed ? t('Expand Brush Controls') : t('Collapse Brush Controls')}
             aria-expanded={!collapsed}
-            title={collapsed ? 'Expand Brush Controls' : 'Collapse Brush Controls'}
+            title={collapsed ? t('Expand Brush Controls') : t('Collapse Brush Controls')}
             className="w-4 h-4 rounded-ui-xs flex items-center justify-center text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover transition-colors cursor-pointer shrink-0"
           >
             {collapsed ? (
@@ -184,8 +195,8 @@ export const FocusBrushSlidersHud: React.FC<FocusBrushSlidersHudProps> = React.m
           <div className="p-2 space-y-1.5">
             <ScrubSlider
               data-testid="focus-brush-size-slider"
-              label="Size"
-              aria-label="Brush Size"
+              label={t('Size')}
+              aria-label={t('Brush Size')}
               size="xs"
               variant="size"
               logarithmic
@@ -201,8 +212,8 @@ export const FocusBrushSlidersHud: React.FC<FocusBrushSlidersHudProps> = React.m
 
             <ScrubSlider
               data-testid="focus-brush-opacity-slider"
-              label={usesStrength ? 'Strength' : 'Opacity'}
-              aria-label={usesStrength ? 'Tool Strength' : 'Brush Opacity'}
+              label={usesStrength ? t('Strength') : t('Opacity')}
+              aria-label={usesStrength ? t('Tool Strength') : t('Brush Opacity')}
               size="xs"
               variant="opacity"
               min={1}
@@ -216,8 +227,8 @@ export const FocusBrushSlidersHud: React.FC<FocusBrushSlidersHudProps> = React.m
 
             <ScrubSlider
               data-testid="focus-brush-flow-slider"
-              label="Flow / Ink"
-              aria-label="Brush Flow"
+              label={t('Flow / Ink')}
+              aria-label={t('Brush Flow')}
               size="xs"
               variant="opacity"
               min={1}
@@ -237,8 +248,8 @@ export const FocusBrushSlidersHud: React.FC<FocusBrushSlidersHudProps> = React.m
                 data-testid="focus-hud-undo-btn"
                 disabled={!commandHandlers.canUndo}
                 onClick={() => commandHandlers.onUndo()}
-                title="Undo (Ctrl+Z)"
-                aria-label="Undo"
+                title={t('Undo (Ctrl+Z)')}
+                aria-label={t('Undo')}
                 className={`h-6 rounded-ui-xs border flex items-center justify-center transition-colors ${
                   commandHandlers.canUndo
                     ? 'bg-ui-control border-ui-subtle text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover cursor-pointer'
@@ -253,8 +264,8 @@ export const FocusBrushSlidersHud: React.FC<FocusBrushSlidersHudProps> = React.m
                 data-testid="focus-hud-redo-btn"
                 disabled={!commandHandlers.canRedo}
                 onClick={() => commandHandlers.onRedo()}
-                title="Redo (Ctrl+Y)"
-                aria-label="Redo"
+                title={t('Redo (Ctrl+Y)')}
+                aria-label={t('Redo')}
                 className={`h-6 rounded-ui-xs border flex items-center justify-center transition-colors ${
                   commandHandlers.canRedo
                     ? 'bg-ui-control border-ui-subtle text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover cursor-pointer'
@@ -269,8 +280,8 @@ export const FocusBrushSlidersHud: React.FC<FocusBrushSlidersHudProps> = React.m
                 data-testid="focus-hud-brush-btn"
                 aria-pressed={paintActive}
                 onClick={() => toolStoreActions.selectTool(lastPaintTool || 'brush')}
-                title="Brush (B)"
-                aria-label="Brush Tool"
+                title={t('Brush (B)')}
+                aria-label={t('Brush Tool')}
                 className={`h-6 rounded-ui-xs border flex items-center justify-center transition-colors cursor-pointer ${
                   paintActive
                     ? 'bg-ui-control-active border-ui-accent-border text-ui-accent'
@@ -285,8 +296,8 @@ export const FocusBrushSlidersHud: React.FC<FocusBrushSlidersHudProps> = React.m
                 data-testid="focus-hud-eraser-btn"
                 aria-pressed={isEraser}
                 onClick={() => toolStoreActions.selectTool('eraser')}
-                title="Eraser (E)"
-                aria-label="Eraser Tool"
+                title={t('Eraser (E)')}
+                aria-label={t('Eraser Tool')}
                 className={`h-6 rounded-ui-xs border flex items-center justify-center transition-colors cursor-pointer ${
                   isEraser
                     ? 'bg-ui-control-active border-ui-accent-border text-ui-accent'

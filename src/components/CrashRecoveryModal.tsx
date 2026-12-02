@@ -9,6 +9,7 @@ import {
   X,
 } from 'lucide-react';
 import { CrashedSessionInfo } from '../services/recoveryService';
+import { isImeComposing, useI18n } from '../i18n';
 
 interface CrashRecoveryModalProps {
   isOpen: boolean;
@@ -45,6 +46,7 @@ export const CrashRecoveryModal: React.FC<CrashRecoveryModalProps> = ({
   onDiscardAll,
   onClose,
 }) => {
+  const { t, td, formatDateTime } = useI18n();
   const [selectedIndex, setSelectedIndex] = useState<number>(0);
   const [isRestoring, setIsRestoring] = useState<boolean>(false);
   const [isDiscarding, setIsDiscarding] = useState<boolean>(false);
@@ -61,6 +63,7 @@ export const CrashRecoveryModal: React.FC<CrashRecoveryModalProps> = ({
   useEffect(() => {
     if (!isOpen || !onClose) return;
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
       if (e.key === 'Escape' && !isBusy) {
         e.preventDefault();
         e.stopPropagation();
@@ -77,7 +80,7 @@ export const CrashRecoveryModal: React.FC<CrashRecoveryModalProps> = ({
   const currentSession = sessions[safeIndex] || sessions[0];
   const manifestData = parseSessionManifest(currentSession.manifest_json);
 
-  const documentName = manifestData?.documentName || 'Untitled Document';
+  const documentName = manifestData?.documentName || t('Untitled Document');
   const width = manifestData?.width || 3000;
   const height = manifestData?.height || 3000;
   const dpi = manifestData?.dpi || 600;
@@ -85,11 +88,11 @@ export const CrashRecoveryModal: React.FC<CrashRecoveryModalProps> = ({
   const layerCount = manifestData?.layers?.length || 1;
 
   const crashDate = currentSession.timestamp
-    ? new Date(currentSession.timestamp).toLocaleString(undefined, {
+    ? formatDateTime(currentSession.timestamp, {
         dateStyle: 'medium',
         timeStyle: 'medium',
       })
-    : 'Unknown';
+    : t('Unknown');
 
   const handleRestoreClick = async () => {
     if (isBusy) return;
@@ -137,11 +140,11 @@ export const CrashRecoveryModal: React.FC<CrashRecoveryModalProps> = ({
               id="crash-recovery-title"
               className="text-xs font-medium text-ui-primary truncate"
             >
-              Restore Unsaved Session
+              {t('Restore Unsaved Session')}
             </h2>
             <span className="inline-flex items-center gap-1.5 font-ui-mono text-[10px] px-1.5 py-0.5 rounded-ui-xs bg-ui-panel border border-ui-subtle text-ui-secondary shrink-0">
               <span className="w-1.5 h-1.5 rounded-full bg-ui-accent" />
-              WAL Protected
+              {t('WAL Protected')}
             </span>
           </div>
 
@@ -155,8 +158,8 @@ export const CrashRecoveryModal: React.FC<CrashRecoveryModalProps> = ({
               <button
                 type="button"
                 onClick={onClose}
-                aria-label="Close recovery dialog"
-                title="Close (Esc)"
+                aria-label={t('Close recovery dialog')}
+                title={t('Close (Esc)')}
                 className="w-6 h-6 rounded-ui-sm flex items-center justify-center text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover transition-colors cursor-pointer"
               >
                 <X className="w-3.5 h-3.5" />
@@ -169,13 +172,14 @@ export const CrashRecoveryModal: React.FC<CrashRecoveryModalProps> = ({
         {sessions.length > 1 && (
           <div className="px-4 py-2 bg-ui-header border-b border-ui-subtle flex items-center gap-3 overflow-x-auto no-scrollbar shrink-0">
             <span className="text-[10px] text-ui-muted font-medium uppercase tracking-wider shrink-0">
-              Sessions
+              {t('Sessions')}
             </span>
             <div className="inline-flex items-center gap-0.5 bg-ui-input p-0.5 rounded-ui-sm border border-ui-subtle">
               {sessions.map((s, idx) => {
                 const isActive = idx === safeIndex;
                 const sessionManifest = parseSessionManifest(s.manifest_json);
-                const sessionTitle = sessionManifest?.documentName || `Session ${idx + 1}`;
+                const sessionTitle =
+                  sessionManifest?.documentName || t('Session {n}', { n: idx + 1 });
                 return (
                   <button
                     key={s.session_id}
@@ -192,7 +196,7 @@ export const CrashRecoveryModal: React.FC<CrashRecoveryModalProps> = ({
                     {isActive && (
                       <span className="w-1.5 h-1.5 rounded-full bg-ui-accent shrink-0" />
                     )}
-                    <span>Session {idx + 1}</span>
+                    <span>{t('Session {n}', { n: idx + 1 })}</span>
                   </button>
                 );
               })}
@@ -203,7 +207,7 @@ export const CrashRecoveryModal: React.FC<CrashRecoveryModalProps> = ({
         {/* Modal Main Content */}
         <div className="p-5 space-y-4 bg-ui-panel">
           <p className="text-[11px] text-ui-muted leading-relaxed">
-            Ink Studio detected an unexpected shutdown. Your progress can be restored from the recovery journal below.
+            {t('Ink Studio detected an unexpected shutdown. Your progress can be restored from the recovery journal below.')}
           </p>
 
           {/* Document Preview & Metadata Grid */}
@@ -225,17 +229,17 @@ export const CrashRecoveryModal: React.FC<CrashRecoveryModalProps> = ({
                 {currentSession.thumbnail_data_url ? (
                   <img
                     src={currentSession.thumbnail_data_url}
-                    alt="Document preview"
+                    alt={t('Document preview')}
                     className="w-full h-full object-contain p-1.5"
                   />
                 ) : (
                   <div className="flex flex-col items-center justify-center p-4 text-center">
                     <Layers className="w-8 h-8 mb-2 text-ui-disabled" />
                     <span className="text-[11px] font-medium text-ui-secondary">
-                      No Snapshot Preview
+                      {t('No Snapshot Preview')}
                     </span>
                     <span className="text-[10px] text-ui-muted mt-0.5">
-                      WAL journal entries intact
+                      {t('WAL journal entries intact')}
                     </span>
                   </div>
                 )}
@@ -267,38 +271,42 @@ export const CrashRecoveryModal: React.FC<CrashRecoveryModalProps> = ({
 
               <div className="grid grid-cols-2 gap-1.5">
                 <div className="bg-ui-header border border-ui-subtle rounded-ui-sm px-2.5 py-2">
-                  <span className="text-[10px] text-ui-muted block">Canvas Size</span>
+                  <span className="text-[10px] text-ui-muted block">{t('Canvas Size')}</span>
                   <span className="text-xs font-medium font-ui-mono tabular-nums text-ui-primary">
                     {width} × {height}
                   </span>
                 </div>
 
                 <div className="bg-ui-header border border-ui-subtle rounded-ui-sm px-2.5 py-2">
-                  <span className="text-[10px] text-ui-muted block">Resolution</span>
+                  <span className="text-[10px] text-ui-muted block">{t('Resolution')}</span>
                   <span className="text-xs font-medium font-ui-mono tabular-nums text-ui-primary">{dpi} DPI</span>
                 </div>
 
                 <div className="bg-ui-header border border-ui-subtle rounded-ui-sm px-2.5 py-2">
-                  <span className="text-[10px] text-ui-muted block">Layer Tree</span>
+                  <span className="text-[10px] text-ui-muted block">{t('Layer Tree')}</span>
                   <span className="text-xs font-medium tabular-nums text-ui-primary">
-                    {layerCount} {layerCount === 1 ? 'Layer' : 'Layers'}
+                    {layerCount === 1
+                      ? t('{n} Layer', { n: layerCount })
+                      : t('{n} Layers', { n: layerCount })}
                   </span>
                 </div>
 
                 <div className="bg-ui-header border border-ui-subtle rounded-ui-sm px-2.5 py-2">
-                  <span className="text-[10px] text-ui-muted block">Color Mode</span>
-                  <span className="text-xs font-medium text-ui-primary capitalize">{colorMode}</span>
+                  <span className="text-[10px] text-ui-muted block">{t('Color Mode')}</span>
+                  <span className="text-xs font-medium text-ui-primary capitalize">
+                    {td(colorMode, 'colorMode')}
+                  </span>
                 </div>
               </div>
 
               {/* Timestamp & Process Info */}
               <div className="bg-ui-header rounded-ui-sm border border-ui-subtle divide-y divide-ui-subtle text-[11px]">
                 <div className="px-2.5 py-1.5 flex items-center justify-between gap-2">
-                  <span className="text-ui-muted">Terminated At</span>
+                  <span className="text-ui-muted">{t('Terminated At')}</span>
                   <span className="text-ui-primary font-ui-mono tabular-nums">{crashDate}</span>
                 </div>
                 <div className="px-2.5 py-1.5 flex items-center justify-between gap-2">
-                  <span className="text-ui-muted">Previous PID</span>
+                  <span className="text-ui-muted">{t('Previous PID')}</span>
                   <span className="text-ui-secondary font-ui-mono tabular-nums">{currentSession.pid}</span>
                 </div>
               </div>
@@ -320,7 +328,7 @@ export const CrashRecoveryModal: React.FC<CrashRecoveryModalProps> = ({
               ) : (
                 <Trash2 className="w-3.5 h-3.5" />
               )}
-              <span>{isDiscarding ? 'Discarding...' : 'Discard & Start Fresh'}</span>
+              <span>{isDiscarding ? t('Discarding...') : t('Discard & Start Fresh')}</span>
             </button>
 
             <button
@@ -330,8 +338,8 @@ export const CrashRecoveryModal: React.FC<CrashRecoveryModalProps> = ({
               data-testid="discard-all-sessions-btn"
               title={
                 sessions.length > 1
-                  ? `Permanently discard all ${sessions.length} unsaved sessions`
-                  : 'Permanently discard all unsaved sessions'
+                  ? t('Permanently discard all {count} unsaved sessions', { count: sessions.length })
+                  : t('Permanently discard all unsaved sessions')
               }
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-ui-sm text-xs font-medium bg-ui-danger/15 hover:bg-ui-danger/25 border border-ui-danger/40 hover:border-ui-danger/60 text-ui-danger transition-colors disabled:opacity-50 cursor-pointer"
             >
@@ -342,10 +350,10 @@ export const CrashRecoveryModal: React.FC<CrashRecoveryModalProps> = ({
               )}
               <span>
                 {isDiscardingAll
-                  ? 'Discarding All...'
+                  ? t('Discarding All...')
                   : sessions.length > 1
-                    ? `Discard All Sessions (${sessions.length})`
-                    : 'Discard All Sessions'}
+                    ? t('Discard All Sessions ({count})', { count: sessions.length })
+                    : t('Discard All Sessions')}
               </span>
             </button>
           </div>
@@ -362,7 +370,7 @@ export const CrashRecoveryModal: React.FC<CrashRecoveryModalProps> = ({
             ) : (
               <RotateCcw className="w-3.5 h-3.5" />
             )}
-            <span>{isRestoring ? 'Restoring Canvas...' : 'Restore Session'}</span>
+            <span>{isRestoring ? t('Restoring Canvas...') : t('Restore Session')}</span>
           </button>
         </div>
       </div>

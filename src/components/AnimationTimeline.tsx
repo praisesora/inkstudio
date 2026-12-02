@@ -18,6 +18,7 @@ import {
   exportAnimationToPngZip,
   saveAnimationBlob,
 } from '../utils/animationEngine';
+import { isImeComposing, useI18n } from '../i18n';
 
 export interface AnimationTimelineProps {
   timeline: TimelineData;
@@ -42,6 +43,7 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
   onSelectCelLayer,
   onClose,
 }) => {
+  const { t } = useI18n();
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [showOnionSettings, setShowOnionSettings] = useState<boolean>(false);
   const [showExportModal, setShowExportModal] = useState<boolean>(false);
@@ -137,6 +139,7 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
   // Keyboard navigation shortcuts (Alt+Space anywhere, or Space when timeline has focus, avoiding canvas Space-pan collision)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
       const target = e.target as HTMLElement | null;
       if (
         target instanceof HTMLInputElement ||
@@ -184,11 +187,11 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
   // Export Action
   const handleExport = async () => {
     setIsExporting(true);
-    setExportProgress('Encoding frames...');
+    setExportProgress(t('Encoding frames...'));
 
     try {
       const onProgress = (current: number, total: number) => {
-        setExportProgress(`Rendering ${current}/${total}...`);
+        setExportProgress(t('Rendering {current}/{total}...', { current, total }));
       };
 
       let blob: Blob;
@@ -240,7 +243,7 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
             type="button"
             onClick={() => onChangeTimeline({ ...timeline, currentFrame: 0 })}
             className="p-1 hover:bg-ui-control-hover rounded-ui-xs text-ui-icon-muted hover:text-ui-primary transition-colors cursor-pointer"
-            title="First Frame (Home)"
+            title={t('First Frame (Home)')}
           >
             <RotateCcw className="w-3.5 h-3.5" />
           </button>
@@ -253,7 +256,7 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
               })
             }
             className="p-1 hover:bg-ui-control-hover rounded-ui-xs text-ui-icon-muted hover:text-ui-primary transition-colors cursor-pointer"
-            title="Previous Frame (Left Arrow)"
+            title={t('Previous Frame (Left Arrow)')}
           >
             <ChevronLeft className="w-4 h-4" />
           </button>
@@ -265,10 +268,10 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
                 ? 'bg-ui-control-active text-ui-accent ring-1 ring-ui-accent-border'
                 : 'bg-ui-accent text-ui-accent-contrast hover:opacity-90'
             }`}
-            title="Play / Pause (Alt+Space)"
+            title={t('Play / Pause (Alt+Space)')}
           >
             {isPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-            <span className="text-[11px] font-medium">{isPlaying ? 'Pause' : 'Play'}</span>
+            <span className="text-[11px] font-medium">{isPlaying ? t('Pause') : t('Play')}</span>
           </button>
           <button
             type="button"
@@ -279,7 +282,7 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
               })
             }
             className="p-1 hover:bg-ui-control-hover rounded-ui-xs text-ui-icon-muted hover:text-ui-primary transition-colors cursor-pointer"
-            title="Next Frame (Right Arrow)"
+            title={t('Next Frame (Right Arrow)')}
           >
             <ChevronRight className="w-4 h-4" />
           </button>
@@ -293,9 +296,9 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
                 ? 'bg-ui-accent-subtle text-ui-accent ring-1 ring-ui-accent-border'
                 : 'bg-ui-input border border-ui-subtle text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover'
             }`}
-            title="Loop Playback"
+            title={t('Loop Playback')}
           >
-            Loop
+            {t('Loop')}
           </button>
 
           {/* Frame Rate FPS Selector */}
@@ -332,9 +335,9 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
             type="button"
             onClick={() => onAddCel(timeline.currentFrame)}
             className="px-2.5 py-1 bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-ui-primary rounded-ui-sm text-[11px] font-medium transition-colors cursor-pointer"
-            title="Add Cel for Current Frame"
+            title={t('Add Cel for Current Frame')}
           >
-            + Add Cel
+            {t('+ Add Cel')}
           </button>
 
           {/* Delete Cel Button */}
@@ -343,7 +346,7 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
               type="button"
               onClick={() => onDeleteCel(timeline.currentFrame)}
               className="p-1 hover:bg-ui-danger/15 text-ui-icon-muted hover:text-ui-danger rounded-ui-xs transition-colors cursor-pointer"
-              title="Delete Cel from Current Frame"
+              title={t('Delete Cel from Current Frame')}
             >
               <Trash2 className="w-3.5 h-3.5" />
             </button>
@@ -359,15 +362,15 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
                   ? 'bg-ui-accent-subtle text-ui-accent ring-1 ring-ui-accent-border'
                   : 'bg-ui-input border border-ui-subtle text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover'
               }`}
-              title="Configure Colored Onion Skinning"
+              title={t('Configure Colored Onion Skinning')}
             >
-              Onion Skin
+              {t('Onion Skin')}
             </button>
 
             {showOnionSettings && (
               <div className="absolute bottom-full mb-2 right-0 bg-ui-elevated border border-ui-default rounded-ui-md p-3 shadow-ui-popover z-50 flex flex-col space-y-2.5 w-64">
                 <div className="flex items-center justify-between">
-                  <span className="font-medium text-ui-primary text-xs">Onion Skin</span>
+                  <span className="font-medium text-ui-primary text-xs">{t('Onion Skin')}</span>
                   <label className="flex items-center space-x-1.5 cursor-pointer">
                     <input
                       type="checkbox"
@@ -382,13 +385,15 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
                         })
                       }
                     />
-                    <span className="text-[10px] text-ui-muted">Enabled</span>
+                    <span className="text-[10px] text-ui-muted">{t('Enabled')}</span>
                   </label>
                 </div>
 
                 {/* Prior Frames Settings */}
                 <div className="flex items-center justify-between text-[11px] text-ui-secondary">
-                  <span className="tabular-nums">Prior Frames ({timeline.onionSkin.prevFrames})</span>
+                  <span className="tabular-nums">
+                    {t('Prior Frames ({count})', { count: timeline.onionSkin.prevFrames })}
+                  </span>
                   <div className="flex items-center space-x-2">
                     <input
                       type="color"
@@ -425,7 +430,9 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
 
                 {/* Next Frames Settings */}
                 <div className="flex items-center justify-between text-[11px] text-ui-secondary">
-                  <span className="tabular-nums">Next Frames ({timeline.onionSkin.nextFrames})</span>
+                  <span className="tabular-nums">
+                    {t('Next Frames ({count})', { count: timeline.onionSkin.nextFrames })}
+                  </span>
                   <div className="flex items-center space-x-2">
                     <input
                       type="color"
@@ -462,7 +469,7 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
 
                 {/* Base Opacity */}
                 <div className="flex items-center justify-between text-[11px] text-ui-secondary">
-                  <span>Opacity</span>
+                  <span>{t('Opacity')}</span>
                   <div className="flex items-center space-x-2">
                     <input
                       type="range"
@@ -492,7 +499,7 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
 
           {/* Total Frames Adjuster */}
           <div className="flex items-center space-x-1 bg-ui-input rounded-ui-sm px-1.5 py-0.5 border border-ui-subtle">
-            <span className="text-[10px] text-ui-muted">Total</span>
+            <span className="text-[10px] text-ui-muted">{t('Total')}</span>
             <input
               type="number"
               min="2"
@@ -504,6 +511,10 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
                   totalFrames: Math.max(2, Math.min(240, parseInt(e.target.value, 10) || 24)),
                 })
               }
+              onKeyDown={(e) => {
+                e.stopPropagation();
+                if (isImeComposing(e)) return;
+              }}
               className="w-10 bg-transparent font-ui-mono tabular-nums text-ui-primary text-center text-[11px] outline-none"
             />
           </div>
@@ -513,9 +524,9 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
             type="button"
             onClick={() => setShowExportModal(true)}
             className="px-2.5 py-1 bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-ui-primary rounded-ui-sm text-[11px] font-medium transition-colors cursor-pointer"
-            title="Export Animation"
+            title={t('Export Animation')}
           >
-            Export
+            {t('Export')}
           </button>
 
           {/* Close Timeline */}
@@ -524,7 +535,7 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
               type="button"
               onClick={onClose}
               className="p-1 text-ui-icon-muted hover:text-ui-primary hover:bg-ui-control-hover rounded-ui-xs transition-colors cursor-pointer"
-              title="Close Timeline Dock"
+              title={t('Close Timeline Dock')}
             >
               <X className="w-3.5 h-3.5" />
             </button>
@@ -580,7 +591,7 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
                           ? 'bg-ui-accent text-ui-accent-contrast font-semibold'
                           : 'bg-ui-control text-ui-secondary hover:bg-ui-control-hover border border-ui-subtle'
                       }`}
-                      title={`Frame ${f + 1}: Cel Assigned`}
+                      title={t('Frame {frame}: Cel Assigned', { frame: f + 1 })}
                     >
                       <span className="w-1.5 h-1.5 rounded-full bg-current" />
                     </div>
@@ -609,33 +620,47 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
         <div className="flex items-center justify-between text-[10px] text-ui-muted px-1">
           <div className="flex items-center space-x-2">
             <span>
-              Active Cel:{' '}
+              {t('Active Cel:')}{' '}
               {currentCelLayer ? (
                 <span className="text-ui-accent font-medium font-ui-mono">{currentCelLayer.name}</span>
               ) : (
-                <span className="text-ui-muted italic">None (Drawing creates new frame cel)</span>
+                <span className="text-ui-muted italic">
+                  {t('None (Drawing creates new frame cel)')}
+                </span>
               )}
             </span>
           </div>
           <div className="flex items-center space-x-3 text-ui-muted">
-            <span>Drag scrubber to navigate</span>
+            <span>{t('Drag scrubber to navigate')}</span>
             <span>·</span>
-            <span>Alt+Space: Play/Pause</span>
+            <span>{t('Alt+Space: Play/Pause')}</span>
             <span>·</span>
-            <span>← / →: Step frame</span>
+            <span>{t('← / →: Step frame')}</span>
           </div>
         </div>
       </div>
 
       {/* 3. Export Modal */}
       {showExportModal && (
-        <div className="fixed inset-0 z-50 bg-ui-overlay flex items-center justify-center">
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 bg-ui-overlay flex items-center justify-center"
+          onKeyDown={(e) => {
+            if (isImeComposing(e)) return;
+            if (e.key === 'Escape' && !isExporting) {
+              e.preventDefault();
+              setShowExportModal(false);
+            }
+          }}
+        >
           <div className="bg-ui-elevated border border-ui-default rounded-ui-lg p-4 shadow-ui-popover w-80 flex flex-col space-y-3.5">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-medium text-ui-primary">Export Animation</span>
+              <span className="text-xs font-medium text-ui-primary">{t('Export Animation')}</span>
               <button
                 type="button"
                 onClick={() => setShowExportModal(false)}
+                aria-label={t('Close')}
                 className="p-1 text-ui-icon-muted hover:text-ui-primary hover:bg-ui-control-hover rounded-ui-xs transition-colors cursor-pointer"
               >
                 <X className="w-3.5 h-3.5" />
@@ -643,7 +668,7 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
             </div>
 
             <div className="flex flex-col space-y-1.5">
-              <label className="text-[11px] text-ui-muted">Format</label>
+              <label className="text-[11px] text-ui-muted">{t('Format')}</label>
               <div className="grid grid-cols-2 gap-1.5 text-[11px]">
                 {(
                   [
@@ -663,16 +688,21 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
                         : 'bg-ui-input border-ui-subtle text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover'
                     }`}
                   >
-                    {label}
+                    {t(label)}
                   </button>
                 ))}
               </div>
             </div>
 
             <div className="text-[11px] text-ui-secondary space-y-1 bg-ui-input p-2.5 rounded-ui-sm border border-ui-subtle font-ui-mono tabular-nums">
-              <div>Resolution: {dimensions.width} × {dimensions.height} px</div>
-              <div>Frame Rate: {timeline.fps} FPS</div>
-              <div>Total Frames: {timeline.totalFrames}</div>
+              <div>
+                {t('Resolution: {width} × {height} px', {
+                  width: dimensions.width,
+                  height: dimensions.height,
+                })}
+              </div>
+              <div>{t('Frame Rate: {fps} FPS', { fps: timeline.fps })}</div>
+              <div>{t('Total Frames: {count}', { count: timeline.totalFrames })}</div>
             </div>
 
             <button
@@ -681,7 +711,7 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
               disabled={isExporting}
               className="w-full py-1.5 bg-ui-accent text-ui-accent-contrast hover:opacity-90 font-medium rounded-ui-sm text-xs transition-opacity disabled:opacity-50 cursor-pointer"
             >
-              {isExporting ? exportProgress || 'Exporting...' : 'Start Export'}
+              {isExporting ? exportProgress || t('Exporting...') : t('Start Export')}
             </button>
           </div>
         </div>

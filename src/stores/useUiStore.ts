@@ -1,10 +1,16 @@
 import {
+  AppLanguage,
   AppSettings,
   ModernAccentColor,
   loadAppSettings,
   reconcileAppearanceSettings,
   saveAppSettings,
 } from '../types/settings';
+import {
+  sanitizeAppLanguage,
+  setLanguagePreference,
+  t,
+} from '../i18n';
 import {
   AccentPigmentId,
   AppearanceConfig,
@@ -192,6 +198,7 @@ function readStoredNumber(key: string, fallback: number): number {
 
 const createInitialUiState = (): UiStoreState => {
   const initialSettings = loadAppSettings();
+  setLanguagePreference(initialSettings.language);
   performanceManager.applySettings(initialSettings);
   void applyInterfaceScale(initialSettings.interfaceScale);
   applyAppearanceToDocument(initialSettings.appearance, {
@@ -303,14 +310,31 @@ export const uiStoreActions = {
   updateAppSettings(newSettings: AppSettings): void {
     const prevSettings = useUiStore.getState().appSettings;
     const reconciled = reconcileAppearanceSettings(prevSettings, newSettings);
-    performanceManager.applySettings(reconciled);
-    void applyInterfaceScale(reconciled.interfaceScale);
-    applyAppearanceToDocument(reconciled.appearance, {
-      themePreset: reconciled.themePreset,
-      legacyAccent: reconciled.modernAccent,
+    const validLanguage = sanitizeAppLanguage(reconciled.language);
+    const nextSettings: AppSettings = { ...reconciled, language: validLanguage };
+    setLanguagePreference(validLanguage);
+    performanceManager.applySettings(nextSettings);
+    void applyInterfaceScale(nextSettings.interfaceScale);
+    applyAppearanceToDocument(nextSettings.appearance, {
+      themePreset: nextSettings.themePreset,
+      legacyAccent: nextSettings.modernAccent,
     });
-    useUiStore.setState({ appSettings: reconciled });
-    saveAppSettings(reconciled);
+    useUiStore.setState({ appSettings: nextSettings });
+    saveAppSettings(nextSettings);
+  },
+
+  setLanguage(language: AppLanguage, options: { persist?: boolean } = {}): void {
+    const prevSettings = useUiStore.getState().appSettings;
+    const validLanguage = sanitizeAppLanguage(language);
+    setLanguagePreference(validLanguage);
+    const nextSettings: AppSettings = {
+      ...prevSettings,
+      language: validLanguage,
+    };
+    useUiStore.setState({ appSettings: nextSettings });
+    if (options.persist !== false) {
+      saveAppSettings(nextSettings);
+    }
   },
 
   updateAppearance(
@@ -533,8 +557,8 @@ export const uiStoreActions = {
           title: options.title,
           message: options.message,
           detail: options.detail,
-          confirmLabel: options.confirmLabel ?? (variant === 'danger' ? 'Delete' : 'OK'),
-          cancelLabel: options.cancelLabel ?? 'Cancel',
+          confirmLabel: options.confirmLabel ?? (variant === 'danger' ? t('Delete') : t('OK')),
+          cancelLabel: options.cancelLabel ?? t('Cancel'),
           preview: options.preview ?? null,
         },
       });
@@ -546,7 +570,7 @@ export const uiStoreActions = {
       .confirmDialog({
         ...options,
         variant: 'alert',
-        confirmLabel: options.confirmLabel ?? 'OK',
+        confirmLabel: options.confirmLabel ?? t('OK'),
       })
       .then(() => undefined);
   },

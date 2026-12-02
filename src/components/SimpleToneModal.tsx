@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { X } from 'lucide-react';
 import { HalftoneDotShape, applyScreentoneCPU } from '../utils/screentoneEngine';
+import { isImeComposing, useI18n } from '../i18n';
 
 export interface SimpleToneSettings {
   density: number; // 1 to 100
@@ -36,6 +37,7 @@ export const SimpleToneModal: React.FC<SimpleToneModalProps> = ({
   initialDotShape = 'circle',
   dpi = 600,
 }) => {
+  const { t } = useI18n();
   const [frequency, setFrequency] = useState(initialFrequency);
   const [density, setDensity] = useState(initialDensity);
   const [angle, setAngle] = useState(initialAngle);
@@ -89,6 +91,7 @@ export const SimpleToneModal: React.FC<SimpleToneModalProps> = ({
   useEffect(() => {
     if (!isOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         onClose();
@@ -125,14 +128,14 @@ export const SimpleToneModal: React.FC<SimpleToneModalProps> = ({
         {/* Header */}
         <div className="h-10 px-4 bg-ui-header border-b border-ui-subtle flex items-center justify-between">
           <h2 id="simple-tone-modal-title" className="text-xs font-medium text-ui-primary">
-            Simple Tone Settings
+            {t('Simple Tone Settings')}
           </h2>
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close"
+            aria-label={t('Close')}
             className="w-6 h-6 flex items-center justify-center text-ui-muted hover:text-ui-primary rounded-ui-sm hover:bg-ui-control-hover transition-colors cursor-pointer"
-            title="Cancel (Esc)"
+            title={t('Cancel (Esc)')}
           >
             <X className="w-3.5 h-3.5" />
           </button>
@@ -144,7 +147,7 @@ export const SimpleToneModal: React.FC<SimpleToneModalProps> = ({
           <div className="flex gap-4">
             {/* Swatch Preview */}
             <div className="flex flex-col items-center">
-              <span className="text-[10px] text-ui-muted mb-1">Preview</span>
+              <span className="text-[10px] text-ui-muted mb-1">{t('Preview')}</span>
               <div className="w-[120px] h-[120px] rounded-ui-sm border border-ui-default bg-white overflow-hidden flex items-center justify-center">
                 <canvas ref={previewCanvasRef} className="w-full h-full" style={{ imageRendering: 'pixelated' }} />
               </div>
@@ -157,23 +160,23 @@ export const SimpleToneModal: React.FC<SimpleToneModalProps> = ({
             <div className="flex-1 space-y-3">
               {/* Dot Shape */}
               <div>
-                <label className="text-[10px] text-ui-muted block mb-1">Dot Shape</label>
+                <label className="text-[10px] text-ui-muted block mb-1">{t('Dot Shape')}</label>
                 <select
                   value={dotShape}
                   onChange={(e) => setDotShape(e.target.value as HalftoneDotShape)}
                   className="w-full bg-ui-input border border-ui-default text-ui-primary text-xs rounded-ui-sm px-2 py-1 cursor-pointer"
                 >
-                  <option value="circle">Circle (Standard)</option>
-                  <option value="euclidean">Euclidean (Halftone)</option>
-                  <option value="line">Line (Hatching)</option>
-                  <option value="diamond">Diamond</option>
+                  <option value="circle">{t('Circle (Standard)')}</option>
+                  <option value="euclidean">{t('Euclidean (Halftone)')}</option>
+                  <option value="line">{t('Line (Hatching)')}</option>
+                  <option value="diamond">{t('Diamond')}</option>
                 </select>
               </div>
 
               {/* Angle */}
               <div>
                 <div className="flex items-center justify-between text-[10px] mb-1">
-                  <span className="text-ui-muted">Angle</span>
+                  <span className="text-ui-muted">{t('Angle')}</span>
                   <span className="font-ui-mono tabular-nums text-ui-primary">{angle}°</span>
                 </div>
                 <input
@@ -206,7 +209,7 @@ export const SimpleToneModal: React.FC<SimpleToneModalProps> = ({
           {/* Density Slider & Presets */}
           <div className="p-2.5 bg-ui-header rounded-ui-md border border-ui-subtle">
             <div className="flex items-center justify-between text-xs mb-1.5">
-              <span className="text-ui-secondary">Density</span>
+              <span className="text-ui-secondary">{t('Density')}</span>
               <div className="flex items-center space-x-1">
                 <input
                   type="number"
@@ -250,7 +253,7 @@ export const SimpleToneModal: React.FC<SimpleToneModalProps> = ({
           {/* Frequency (Lines / LPI) */}
           <div className="p-2.5 bg-ui-header rounded-ui-md border border-ui-subtle">
             <div className="flex items-center justify-between text-xs mb-1.5">
-              <span className="text-ui-secondary">Screen Frequency (LPI)</span>
+              <span className="text-ui-secondary">{t('Screen Frequency (LPI)')}</span>
               <div className="flex items-center space-x-1">
                 <input
                   type="number"
@@ -300,7 +303,7 @@ export const SimpleToneModal: React.FC<SimpleToneModalProps> = ({
             onClick={onClose}
             className="px-3.5 py-1.5 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-default text-ui-primary font-medium transition-colors cursor-pointer text-xs"
           >
-            Cancel
+            {t('Cancel')}
           </button>
           <button
             type="button"
@@ -315,7 +318,7 @@ export const SimpleToneModal: React.FC<SimpleToneModalProps> = ({
             }
             className="px-4 py-1.5 rounded-ui-sm bg-ui-accent text-ui-accent-contrast hover:opacity-90 font-medium transition-opacity cursor-pointer text-xs"
           >
-            OK
+            {t('OK')}
           </button>
         </div>
       </div>

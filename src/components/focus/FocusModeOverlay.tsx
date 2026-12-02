@@ -15,6 +15,7 @@ import { FocusQuickActionDock } from './FocusQuickActionDock';
 import { FocusFloatingColorCard } from './FocusFloatingColorCard';
 import { FocusToolRail } from './FocusToolRail';
 import { getFocusHudSurfaceStyle } from './focusHudUtils';
+import { isImeComposing, useI18n } from '../../i18n';
 
 export interface FocusModeOverlayProps {
   colorMode: CanvasColorMode;
@@ -28,6 +29,7 @@ const GEAR_POPOVER_EST_HEIGHT = 340;
 
 const FocusModeOverlayActive: React.FC<FocusModeOverlayProps> = React.memo(
   ({ colorMode, commandHandlers, onTransformSelection, onToggleTransparentColor }) => {
+    const { t } = useI18n();
     const focusHud = useWorkspaceStore((s) => s.focusHud);
     const leftHandedMode = useWorkspaceStore((s) => s.leftHandedMode);
     const floatingOpacity = useUiStore((s) => s.appSettings.appearance.floatingOpacity);
@@ -74,6 +76,7 @@ const FocusModeOverlayActive: React.FC<FocusModeOverlayProps> = React.memo(
         setGearOpen(false);
       };
       const handleKey = (e: KeyboardEvent) => {
+        if (isImeComposing(e)) return;
         if (e.key === 'Escape') {
           e.stopPropagation();
           setGearOpen(false);
@@ -117,12 +120,12 @@ const FocusModeOverlayActive: React.FC<FocusModeOverlayProps> = React.memo(
             type="button"
             data-testid="focus-exit-pill"
             onClick={() => workspaceStoreActions.setPalettesHidden(false)}
-            title="Exit Focus Mode (Tab)"
-            aria-label="Exit Focus Mode (Tab)"
+            title={t('Exit Focus Mode (Tab)')}
+            aria-label={t('Exit Focus Mode (Tab)')}
             className="h-5 px-2 rounded-full text-[10.5px] font-medium text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
           >
             <Eye className="w-3 h-3 text-ui-accent shrink-0" />
-            <span>Exit Focus</span>
+            <span>{t('Exit Focus')}</span>
             <span className="text-[9.5px] font-ui-mono text-ui-muted">(Tab)</span>
           </button>
 
@@ -132,9 +135,9 @@ const FocusModeOverlayActive: React.FC<FocusModeOverlayProps> = React.memo(
             ref={gearBtnRef}
             type="button"
             data-testid="focus-hud-gear-btn"
-            aria-label="Focus Mode HUD Settings"
+            aria-label={t('Focus Mode HUD Settings')}
             aria-expanded={gearOpen}
-            title="Customize Focus Mode HUDs"
+            title={t('Customize Focus Mode HUDs')}
             onClick={() => {
               setGearOpen((prev) => {
                 if (!prev) {
@@ -161,7 +164,7 @@ const FocusModeOverlayActive: React.FC<FocusModeOverlayProps> = React.memo(
             <div
               ref={popoverRef}
               role="dialog"
-              aria-label="Focus Mode HUD Options"
+              aria-label={t('Focus Mode HUD Options')}
               data-testid="focus-hud-settings-popover"
               onPointerDown={(e) => e.stopPropagation()}
               onWheel={(e) => e.stopPropagation()}
@@ -175,11 +178,11 @@ const FocusModeOverlayActive: React.FC<FocusModeOverlayProps> = React.memo(
               className="rounded-ui-md bg-ui-elevated border border-ui-default shadow-ui-popover p-2.5 text-[11px] text-ui-primary space-y-2.5 select-none ui-icon-stroke"
             >
               <div className="flex items-center justify-between pb-1.5 border-b border-ui-subtle">
-                <span className="font-medium text-xs text-ui-primary">Focus Mode HUDs</span>
+                <span className="font-medium text-xs text-ui-primary">{t('Focus Mode HUDs')}</span>
                 <button
                   type="button"
                   onClick={() => setGearOpen(false)}
-                  aria-label="Close Focus HUD Options"
+                  aria-label={t('Close Focus HUD Options')}
                   className="w-4 h-4 rounded-ui-xs flex items-center justify-center text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover cursor-pointer"
                 >
                   <X className="w-3 h-3" />
@@ -199,7 +202,7 @@ const FocusModeOverlayActive: React.FC<FocusModeOverlayProps> = React.memo(
                       : 'text-ui-muted hover:text-ui-primary border border-transparent'
                   }`}
                 >
-                  Atelier HUD
+                  {t('Atelier HUD')}
                 </button>
                 <button
                   type="button"
@@ -212,7 +215,7 @@ const FocusModeOverlayActive: React.FC<FocusModeOverlayProps> = React.memo(
                       : 'text-ui-muted hover:text-ui-primary border border-transparent'
                   }`}
                 >
-                  Pure Canvas
+                  {t('Pure Canvas')}
                 </button>
               </div>
 
@@ -221,7 +224,7 @@ const FocusModeOverlayActive: React.FC<FocusModeOverlayProps> = React.memo(
                 <ToggleSwitch
                   data-testid="focus-popover-toggle-tool-rail"
                   size="xs"
-                  label="Tool Rail"
+                  label={t('Tool Rail')}
                   checked={focusHud.showToolRail}
                   onChange={(checked) =>
                     workspaceStoreActions.updateFocusHud({ showToolRail: checked })
@@ -230,7 +233,7 @@ const FocusModeOverlayActive: React.FC<FocusModeOverlayProps> = React.memo(
                 <ToggleSwitch
                   data-testid="focus-popover-toggle-brush-sliders"
                   size="xs"
-                  label="Brush Sliders HUD"
+                  label={t('Brush Sliders HUD')}
                   checked={focusHud.showBrushSlidersHud}
                   onChange={(checked) =>
                     workspaceStoreActions.updateFocusHud({ showBrushSlidersHud: checked })
@@ -239,7 +242,7 @@ const FocusModeOverlayActive: React.FC<FocusModeOverlayProps> = React.memo(
                 <ToggleSwitch
                   data-testid="focus-popover-toggle-quick-dock"
                   size="xs"
-                  label="Quick Action Dock"
+                  label={t('Quick Action Dock')}
                   checked={focusHud.showQuickActionDock}
                   onChange={(checked) =>
                     workspaceStoreActions.updateFocusHud({ showQuickActionDock: checked })
@@ -248,7 +251,7 @@ const FocusModeOverlayActive: React.FC<FocusModeOverlayProps> = React.memo(
                 <ToggleSwitch
                   data-testid="focus-popover-toggle-color-wheel"
                   size="xs"
-                  label="Floating Color Wheel"
+                  label={t('Floating Color Wheel')}
                   checked={focusHud.showFloatingColorWheel}
                   onChange={(checked) =>
                     workspaceStoreActions.updateFocusHud({ showFloatingColorWheel: checked })
@@ -257,7 +260,7 @@ const FocusModeOverlayActive: React.FC<FocusModeOverlayProps> = React.memo(
                 <ToggleSwitch
                   data-testid="focus-popover-toggle-quick-brushes"
                   size="xs"
-                  label="Quick Brush Panel"
+                  label={t('Quick Brush Panel')}
                   checked={focusHud.keepQuickBrushPanel}
                   onChange={(checked) =>
                     workspaceStoreActions.updateFocusHud({ keepQuickBrushPanel: checked })
@@ -269,7 +272,7 @@ const FocusModeOverlayActive: React.FC<FocusModeOverlayProps> = React.memo(
                 <ToggleSwitch
                   data-testid="focus-popover-toggle-hide-header"
                   size="xs"
-                  label="Hide Top Header Bar"
+                  label={t('Hide Top Header Bar')}
                   checked={focusHud.hideHeaderInFocus}
                   onChange={(checked) =>
                     workspaceStoreActions.updateFocusHud({ hideHeaderInFocus: checked })
@@ -278,7 +281,7 @@ const FocusModeOverlayActive: React.FC<FocusModeOverlayProps> = React.memo(
                 <ToggleSwitch
                   data-testid="focus-popover-toggle-auto-fade"
                   size="xs"
-                  label="Auto-Fade While Drawing"
+                  label={t('Auto-Fade While Drawing')}
                   checked={focusHud.autoFadeWhileDrawing}
                   onChange={(checked) =>
                     workspaceStoreActions.updateFocusHud({ autoFadeWhileDrawing: checked })
@@ -292,7 +295,7 @@ const FocusModeOverlayActive: React.FC<FocusModeOverlayProps> = React.memo(
                   data-testid="focus-reset-positions-btn"
                   onClick={() => {
                     workspaceStoreActions.resetFocusHudPositions();
-                    uiStoreActions.showToast('Focus HUD positions reset');
+                    uiStoreActions.showToast(t('Focus HUD positions reset'));
                   }}
                   className={`w-full h-6 px-2 rounded-ui-sm border text-[10px] flex items-center justify-center gap-1 transition-colors cursor-pointer ${
                     hasCustomPositions
@@ -301,7 +304,7 @@ const FocusModeOverlayActive: React.FC<FocusModeOverlayProps> = React.memo(
                   }`}
                 >
                   <RotateCcw className="w-3 h-3" />
-                  <span>Reset HUD Positions</span>
+                  <span>{t('Reset HUD Positions')}</span>
                 </button>
               </div>
             </div>,

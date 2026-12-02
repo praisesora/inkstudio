@@ -2044,6 +2044,8 @@ dependencies = [
  "tauri-plugin-updater",
  "tokio",
  "tower-http 0.5.2",
+ "webview2-com",
+ "windows-core 0.62.2",
  "windows-sys 0.59.0",
 ]
 

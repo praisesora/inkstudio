@@ -9,6 +9,7 @@ import {
 } from '../services/multiplayerService';
 import { NICKNAME_CUSTOMIZED_STORAGE_KEY, NICKNAME_STORAGE_KEY } from '../types/settings';
 import { safeLocalStorageSetItem } from '../utils/safeStorage';
+import { isImeComposing, useI18n } from '../i18n';
 
 function isP2pInvite(
   invite: ParsedCollabTarget | ParsedInviteLink
@@ -41,6 +42,7 @@ export const WebLandingModal: React.FC<WebLandingModalProps> = ({
   onJoinTargetInBrowser,
   onDismiss,
 }) => {
+  const { t } = useI18n();
   const [userName, setUserName] = useState(() => {
     if (typeof window === 'undefined') return '';
     try {
@@ -57,6 +59,7 @@ export const WebLandingModal: React.FC<WebLandingModalProps> = ({
   useEffect(() => {
     if (!isVisible) return;
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         onDismiss();
@@ -146,15 +149,15 @@ export const WebLandingModal: React.FC<WebLandingModalProps> = ({
           <div className="flex items-center gap-2 min-w-0">
             <Users className="w-3.5 h-3.5 text-ui-accent shrink-0" />
             <h2 id="web-landing-modal-title" className="text-xs font-medium text-ui-primary truncate">
-              Ink Studio Collab
+              {t('Ink Studio Collab')}
             </h2>
           </div>
           <button
             type="button"
             onClick={onDismiss}
             className="w-6 h-6 rounded-ui-sm flex items-center justify-center text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover transition-colors cursor-pointer shrink-0"
-            title="Close (Esc)"
-            aria-label="Close connection dialog"
+            title={t('Close (Esc)')}
+            aria-label={t('Close connection dialog')}
           >
             <X className="w-3.5 h-3.5" />
           </button>
@@ -166,7 +169,7 @@ export const WebLandingModal: React.FC<WebLandingModalProps> = ({
           <div className="rounded-ui-md border border-ui-subtle bg-ui-header p-3.5 space-y-1">
             <div className="flex items-center justify-between gap-2">
               <span className="text-[10px] uppercase tracking-wider text-ui-muted">
-                Connecting to Canvas
+                {t('Connecting to Canvas')}
               </span>
               {(p2pMode || isSecureWs) && (
                 <span className="font-ui-mono text-[10px] px-1.5 py-0.5 rounded-ui-xs bg-ui-control border border-ui-subtle text-ui-secondary">
@@ -181,7 +184,7 @@ export const WebLandingModal: React.FC<WebLandingModalProps> = ({
               className="text-[11px] text-ui-muted font-ui-mono tabular-nums truncate select-text"
               title={hostDisplay}
             >
-              Host: {hostDisplay}
+              {t('Host: {host}', { host: hostDisplay })}
             </div>
           </div>
 
@@ -192,8 +195,8 @@ export const WebLandingModal: React.FC<WebLandingModalProps> = ({
                 htmlFor="web-landing-nickname"
                 className="flex items-center justify-between text-[11px] font-medium text-ui-primary"
               >
-                <span>Choose a Nickname</span>
-                <span className="font-normal text-ui-muted">Optional</span>
+                <span>{t('Choose a Nickname')}</span>
+                <span className="font-normal text-ui-muted">{t('Optional')}</span>
               </label>
               <input
                 id="web-landing-nickname"
@@ -202,7 +205,12 @@ export const WebLandingModal: React.FC<WebLandingModalProps> = ({
                 maxLength={40}
                 value={userName}
                 onChange={(e) => setUserName(e.target.value)}
-                placeholder="Enter nickname..."
+                onKeyDown={(e) => {
+                  if (isImeComposing(e) && e.key === 'Enter') {
+                    e.preventDefault();
+                  }
+                }}
+                placeholder={t('Enter nickname...')}
                 className="w-full rounded-ui-sm bg-ui-input border border-ui-default px-3 py-2 text-xs text-ui-primary placeholder:text-ui-muted/60 focus:border-ui-focus outline-none"
               />
             </div>
@@ -216,7 +224,9 @@ export const WebLandingModal: React.FC<WebLandingModalProps> = ({
                 <span className="flex items-center gap-2 min-w-0">
                   <Globe className="w-3.5 h-3.5 shrink-0" />
                   <span className="truncate">
-                    {trimmedName ? `Join as "${trimmedName}"` : 'Join in Browser'}
+                    {trimmedName
+                      ? t('Join as "{name}"', { name: trimmedName })
+                      : t('Join in Browser')}
                   </span>
                 </span>
                 <ArrowRight className="w-3.5 h-3.5 shrink-0" />
@@ -229,7 +239,7 @@ export const WebLandingModal: React.FC<WebLandingModalProps> = ({
               >
                 <span className="flex items-center gap-2">
                   <User className="w-3.5 h-3.5 text-ui-icon-muted" />
-                  <span>Play as Guest</span>
+                  <span>{t('Play as Guest')}</span>
                 </span>
                 <ArrowRight className="w-3.5 h-3.5 text-ui-icon-muted" />
               </button>
@@ -241,7 +251,7 @@ export const WebLandingModal: React.FC<WebLandingModalProps> = ({
               >
                 <span className="flex items-center gap-2">
                   <Monitor className="w-3.5 h-3.5 text-ui-accent" />
-                  <span>Open in Ink Studio App</span>
+                  <span>{t('Open in Ink Studio App')}</span>
                 </span>
                 <ArrowRight className="w-3.5 h-3.5 text-ui-icon-muted" />
               </button>
@@ -252,7 +262,7 @@ export const WebLandingModal: React.FC<WebLandingModalProps> = ({
         {/* Footer */}
         <div className="px-4 py-2.5 bg-ui-header border-t border-ui-subtle text-center">
           <span className="text-[10px] text-ui-muted">
-            Supports graphic tablets, stylus pressure, and real-time synchronization.
+            {t('Supports graphic tablets, stylus pressure, and real-time synchronization.')}
           </span>
         </div>
       </div>

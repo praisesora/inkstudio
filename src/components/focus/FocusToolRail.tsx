@@ -17,6 +17,7 @@ import { FocusHudPoint } from '../../types/workspace';
 import { toolStoreActions, useToolStore } from '../../stores';
 import { LiquifyIcon } from '../LiquifyIcon';
 import { FocusGripDots, getFocusHudSurfaceStyle, useFocusHudDrag } from './focusHudUtils';
+import { useI18n } from '../../i18n';
 
 export interface FocusToolRailProps {
   leftHandedMode: boolean;
@@ -36,6 +37,7 @@ export const FocusToolRail: React.FC<FocusToolRailProps> = React.memo(
     onTransformSelection,
     onToggleTransparentColor,
   }) => {
+    const { t } = useI18n();
     const currentTool = useToolStore((s) => s.tool);
     const primaryColor = useToolStore((s) => s.primaryColor);
     const secondaryColor = useToolStore((s) => s.secondaryColor);
@@ -54,20 +56,20 @@ export const FocusToolRail: React.FC<FocusToolRailProps> = React.memo(
       icon: React.ReactNode;
       onClick?: () => void;
     }> = [
-      { id: 'brush', label: 'Brush (B)', icon: <Paintbrush className="w-3.5 h-3.5" /> },
-      { id: 'eraser', label: 'Eraser (E)', icon: <Eraser className="w-3.5 h-3.5" /> },
-      { id: 'pipette', label: 'Eyedropper (I)', icon: <Pipette className="w-3.5 h-3.5" /> },
-      { id: 'select-lasso', label: 'Lasso (L)', icon: <Lasso className="w-3.5 h-3.5" /> },
-      { id: 'select-rect', label: 'Marquee (M)', icon: <BoxSelect className="w-3.5 h-3.5" /> },
-      { id: 'fill', label: 'Fill (G)', icon: <PaintBucket className="w-3.5 h-3.5" /> },
-      { id: 'gradient', label: 'Gradient (Shift+G)', icon: <Blend className="w-3.5 h-3.5" /> },
-      { id: 'liquify', label: 'Liquify (J)', icon: <LiquifyIcon className="w-3.5 h-3.5" /> },
-      { id: 'retouch', label: 'Retouch (S)', icon: <Droplets className="w-3.5 h-3.5" /> },
-      { id: 'shape', label: 'Shapes (U)', icon: <Shapes className="w-3.5 h-3.5" /> },
-      { id: 'pen', label: 'Bézier Pen (P)', icon: <Feather className="w-3.5 h-3.5" /> },
+      { id: 'brush', label: t('Brush (B)'), icon: <Paintbrush className="w-3.5 h-3.5" /> },
+      { id: 'eraser', label: t('Eraser (E)'), icon: <Eraser className="w-3.5 h-3.5" /> },
+      { id: 'pipette', label: t('Eyedropper (I)'), icon: <Pipette className="w-3.5 h-3.5" /> },
+      { id: 'select-lasso', label: t('Lasso (L)'), icon: <Lasso className="w-3.5 h-3.5" /> },
+      { id: 'select-rect', label: t('Marquee (M)'), icon: <BoxSelect className="w-3.5 h-3.5" /> },
+      { id: 'fill', label: t('Fill (G)'), icon: <PaintBucket className="w-3.5 h-3.5" /> },
+      { id: 'gradient', label: t('Gradient (Shift+G)'), icon: <Blend className="w-3.5 h-3.5" /> },
+      { id: 'liquify', label: t('Liquify (J)'), icon: <LiquifyIcon className="w-3.5 h-3.5" /> },
+      { id: 'retouch', label: t('Retouch (S)'), icon: <Droplets className="w-3.5 h-3.5" /> },
+      { id: 'shape', label: t('Shapes (U)'), icon: <Shapes className="w-3.5 h-3.5" /> },
+      { id: 'pen', label: t('Bézier Pen (P)'), icon: <Feather className="w-3.5 h-3.5" /> },
       {
         id: 'transform',
-        label: 'Transform (Ctrl+T)',
+        label: t('Transform (Ctrl+T)'),
         icon: <Scaling className="w-3.5 h-3.5" />,
         onClick: () => {
           toolStoreActions.selectTool('transform');
@@ -101,7 +103,7 @@ export const FocusToolRail: React.FC<FocusToolRailProps> = React.memo(
       <aside
         ref={railRef}
         role="toolbar"
-        aria-label="Focus Tool Rail"
+        aria-label={t('Focus Tool Rail')}
         aria-orientation="vertical"
         data-testid="focus-tool-rail"
         data-anchor-side={anchorSide}
@@ -119,7 +121,7 @@ export const FocusToolRail: React.FC<FocusToolRailProps> = React.memo(
           data-testid="focus-tool-rail-drag-handle"
           onPointerDown={handleStartDrag}
           onDoubleClick={handleResetWidgetPosition}
-          title="Drag to move Tool Rail · Double-click to snap back"
+          title={t('Drag to move Tool Rail · Double-click to snap back')}
           className="group w-full pb-1 mb-0.5 flex items-center justify-center border-b border-ui-subtle cursor-grab active:cursor-grabbing shrink-0"
         >
           <FocusGripDots orientation="horizontal" />
@@ -163,8 +165,8 @@ export const FocusToolRail: React.FC<FocusToolRailProps> = React.memo(
             <button
               type="button"
               onClick={() => toolStoreActions.swapColors()}
-              title={`Secondary: ${secondaryColor} (X to swap)`}
-              aria-label="Swap colors"
+              title={t('Secondary: {color} (X to swap)', { color: secondaryColor })}
+              aria-label={t('Swap colors')}
               className="absolute bottom-0 right-0 w-3.5 h-3.5 rounded-ui-xs ring-1 ring-ui-strong cursor-pointer"
               style={{ backgroundColor: secondaryColor }}
             />
@@ -178,8 +180,8 @@ export const FocusToolRail: React.FC<FocusToolRailProps> = React.memo(
                   toolStoreActions.swapColors();
                 }
               }}
-              title={`Primary: ${primaryColor}`}
-              aria-label="Primary color swatch"
+              title={t('Primary: {color}', { color: primaryColor })}
+              aria-label={t('Primary color swatch')}
               className={`absolute top-0 left-0 w-3.5 h-3.5 rounded-ui-xs z-10 cursor-pointer ${
                 !isTransparentColor ? 'ring-[1.5px] ring-ui-accent' : 'ring-1 ring-ui-strong opacity-70'
               }`}

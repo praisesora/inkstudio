@@ -293,6 +293,80 @@ export function computeDeltasFromSnapshot(
   return deltas;
 }
 
+/**
+ * Computes complete tile deltas across the UNION of `beforeSnapshot` keys and every live LOD 0
+ * tile currently present in `layerId` (needed for canvas resize/crop/expand where tiles can move
+ * to brand-new coordinates outside the original snapshot's key set).
+ */
+export function computeFullLayerDeltasFromSnapshot(
+  host: ISparseTileGridHost,
+  beforeSnapshot: Map<string, TileSnapshotEntry>,
+  layerId: string
+): TileDelta[] {
+  const keysToCheck = new Set<string>(beforeSnapshot.keys());
+  for (const tile of host.getLayerTiles(layerId, 0)) {
+    keysToCheck.add(getTileKey(layerId, tile.tileX, tile.tileY, 0));
+  }
+
+  const deltas: TileDelta[] = [];
+  for (const key of keysToCheck) {
+    const before = beforeSnapshot.get(key);
+    const { tileX, tileY } = parseTileKey(key);
+    const currentTile = host.getTile(layerId, tileX, tileY, 0);
+
+    const beforeData = before ? before.data : null;
+    const currentData = currentTile && currentTile.data ? currentTile.data : null;
+    const format = currentTile
+      ? currentTile.format
+      : before
+        ? before.format
+        : host.getLayerFormat(layerId);
+
+    if (beforeData === null && currentData === null) continue;
+
+    let changed = false;
+    if ((beforeData === null) !== (currentData === null)) {
+      changed = true;
+    } else if (beforeData && currentData) {
+      if (beforeData.byteLength !== currentData.byteLength) {
+        changed = true;
+      } else if (
+        beforeData.byteLength % 4 === 0 &&
+        beforeData.byteOffset % 4 === 0 &&
+        currentData.byteOffset % 4 === 0
+      ) {
+        const len32 = beforeData.byteLength >>> 2;
+        const b32 = new Uint32Array(beforeData.buffer, beforeData.byteOffset, len32);
+        const c32 = new Uint32Array(currentData.buffer, currentData.byteOffset, len32);
+        for (let i = 0; i < len32; i++) {
+          if (b32[i] !== c32[i]) {
+            changed = true;
+            break;
+          }
+        }
+      } else {
+        for (let i = 0; i < beforeData.byteLength; i++) {
+          if (beforeData[i] !== currentData[i]) {
+            changed = true;
+            break;
+          }
+        }
+      }
+    }
+
+    if (changed) {
+      deltas.push({
+        key,
+        format,
+        beforeData,
+        afterData: currentData ? new Uint8Array(currentData) : null,
+        remoteEpoch: host.getTileRemoteEpoch(key),
+      });
+    }
+  }
+  return deltas;
+}
+
 export function applyTileDeltas(
   host: ISparseTileGridHost,
   deltas: TileDelta[],
@@ -321,6 +395,7 @@ export function applyTileDeltas(
       tile.solidColorU32 = undefined;
       tile.format = delta.format;
       host.setLayerFormat(layerId, delta.format);
+      host.ingestedLayers.add(layerId);
       tile.dirty = true;
       tile.version = allocateTileVersion();
       host.markLodAncestorsDirty(layerId, tileX, tileY);

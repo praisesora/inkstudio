@@ -24,6 +24,7 @@ import { TileFormat, TileSnapshotEntry, releaseTemporaryCanvas } from '../../uti
 import { get2DContext } from '../../utils/canvasUtils';
 import { multiplayerService } from '../../services/multiplayerService';
 import { interactiveToolBridge, toolStoreActions, useToolStore } from '../../stores';
+import { t } from '../../i18n';
 import type { PushHistoryStepFn } from './types';
 
 export interface UsePenToolParams {
@@ -149,7 +150,7 @@ export function usePenTool({
       activeLayer.locked ||
       !isLayerEffectivelyVisible(activeLayer)
     ) {
-      showToast?.('Select an unlocked, visible Raster or Vector layer to commit Bézier path');
+      showToast?.(t('Select an unlocked, visible Raster or Vector layer to commit Bézier path'));
       return;
     }
 
@@ -164,7 +165,7 @@ export function usePenTool({
     );
 
     if (strokeColor === 'none' && !fillColor) {
-      showToast?.('Enable Stroke or Fill (closed path) before committing');
+      showToast?.(t('Enable Stroke or Fill (closed path) before committing'));
       return;
     }
 
@@ -250,7 +251,7 @@ export function usePenTool({
 
       pushHistoryStep(
         'pen',
-        existingIdx >= 0 ? 'Edit Bézier Path' : 'Bézier Pen Path',
+        existingIdx >= 0 ? t('Edit Bézier Path') : t('Bézier Pen Path'),
         null,
         null,
         activeLayerId,
@@ -342,7 +343,7 @@ export function usePenTool({
         if (tileDeltas.length > 0) {
           pushHistoryStep(
             'pen',
-            'Bézier Pen Path',
+            t('Bézier Pen Path'),
             null,
             null,
             activeLayerId,
@@ -454,7 +455,7 @@ export function usePenTool({
         activeLayer.locked ||
         !isLayerEffectivelyVisible(activeLayer)
       ) {
-        showToast?.('Select an unlocked, visible Raster or Vector layer to use the Pen Tool');
+        showToast?.(t('Select an unlocked, visible Raster or Vector layer to use the Pen Tool'));
         return true;
       }
 
@@ -560,10 +561,10 @@ export function usePenTool({
             selectedAnchorIndex: 0,
             hoverPoint: pt,
           });
-          showToast?.('Loaded vector path for Bézier editing');
+          showToast?.(t('Loaded vector path for Bézier editing'));
           return true;
         }
-        showToast?.('Click a vector path to edit, or switch to Draw mode to plot a new Bézier path');
+        showToast?.(t('Click a vector path to edit, or switch to Draw mode to plot a new Bézier path'));
         return true;
       }
 

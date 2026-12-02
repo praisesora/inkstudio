@@ -11,6 +11,7 @@ import {
   AlertTriangle,
 } from 'lucide-react';
 import { CanvasColorMode, NewCanvasOptions } from '../types/editor';
+import { isImeComposing, useI18n } from '../i18n';
 
 export type ProjectCategory = 'illustration' | 'manga' | 'webtoon' | 'custom';
 type PresetTabCategory = Exclude<ProjectCategory, 'custom'>;
@@ -373,6 +374,7 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
   initialColorMode = 'color',
   initialName = 'Untitled*',
 }) => {
+  const { t, tc, td } = useI18n();
   const titleId = useId();
   const nameInputId = useId();
   const widthInputId = useId();
@@ -644,6 +646,7 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
   useEffect(() => {
     if (!isOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         onClose();
@@ -689,15 +692,15 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
           <div className="flex items-center gap-2">
             <FilePlus className="w-3.5 h-3.5 text-ui-accent" />
             <h2 id={titleId} className="text-xs font-medium text-ui-primary">
-              New Canvas
+              {t('New Canvas')}
             </h2>
           </div>
           <button
             type="button"
             onClick={onClose}
             className="w-6 h-6 rounded-ui-sm flex items-center justify-center text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover transition-colors cursor-pointer"
-            title="Close (Esc)"
-            aria-label="Close new canvas dialog"
+            title={t('Close (Esc)')}
+            aria-label={t('Close new canvas dialog')}
           >
             <X className="w-3.5 h-3.5" />
           </button>
@@ -724,7 +727,7 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
                       }`}
                     >
                       <span className={active ? 'text-ui-accent' : ''}>{tab.icon}</span>
-                      <span className="truncate">{tab.label}</span>
+                      <span className="truncate">{td(tab.label)}</span>
                     </button>
                   );
                 })}
@@ -748,10 +751,10 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
                   >
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5">
-                        <span className="text-xs font-medium truncate">{preset.name}</span>
+                        <span className="text-xs font-medium truncate">{td(preset.name)}</span>
                         {preset.defaultMode === 'monochrome' && (
                           <span className="text-[9px] font-ui-mono px-1 py-0.25 rounded-ui-xs bg-ui-input border border-ui-subtle text-ui-muted shrink-0">
-                            MONO
+                            {t('MONO')}
                           </span>
                         )}
                       </div>
@@ -819,14 +822,14 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
             {/* Document Name */}
             <section className="space-y-1.5">
               <label htmlFor={nameInputId} className="text-[11px] font-medium text-ui-muted block">
-                Document Name
+                {t('Document Name')}
               </label>
               <input
                 id={nameInputId}
                 type="text"
                 value={documentName}
                 onChange={(e) => setDocumentName(e.target.value)}
-                placeholder="Untitled"
+                placeholder={t('Untitled')}
                 className="w-full px-2.5 py-1.5 text-xs bg-ui-input border border-ui-default rounded-ui-sm text-ui-primary placeholder:text-ui-muted/60"
               />
             </section>
@@ -834,7 +837,7 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
             {/* Dimensions + Unit + Orientation */}
             <section className="space-y-2">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-medium text-ui-muted">Dimensions</span>
+                <span className="text-[11px] font-medium text-ui-muted">{t('Dimensions')}</span>
                 <div className="inline-flex bg-ui-input border border-ui-subtle p-0.5 rounded-ui-sm gap-0.5">
                   {UNITS.map((u) => (
                     <button
@@ -856,7 +859,7 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
               <div className="flex items-end gap-1.5">
                 <div className="flex-1 space-y-1">
                   <label htmlFor={widthInputId} className="text-[10px] text-ui-muted block">
-                    Width ({unit})
+                    {t('Width ({unit})', { unit })}
                   </label>
                   <input
                     id={widthInputId}
@@ -875,7 +878,7 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
                   type="button"
                   onClick={handleToggleLockRatio}
                   aria-pressed={lockRatio}
-                  title={lockRatio ? 'Aspect ratio locked' : 'Lock aspect ratio'}
+                  title={lockRatio ? t('Aspect ratio locked') : t('Lock aspect ratio')}
                   className={`h-[30px] w-[30px] shrink-0 rounded-ui-sm border flex items-center justify-center transition-colors cursor-pointer ${
                     lockRatio
                       ? 'bg-ui-accent-subtle border-ui-accent-border text-ui-accent'
@@ -887,7 +890,7 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
 
                 <div className="flex-1 space-y-1">
                   <label htmlFor={heightInputId} className="text-[10px] text-ui-muted block">
-                    Height ({unit})
+                    {t('Height ({unit})', { unit })}
                   </label>
                   <input
                     id={heightInputId}
@@ -908,8 +911,8 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
                     type="button"
                     onClick={() => handleSetOrientation('portrait')}
                     disabled={width === height}
-                    title="Portrait orientation"
-                    aria-label="Portrait orientation"
+                    title={t('Portrait orientation')}
+                    aria-label={t('Portrait orientation')}
                     aria-pressed={isPortrait}
                     className={`h-full px-2 rounded-ui-xs flex items-center justify-center transition-colors ${
                       width === height
@@ -925,8 +928,8 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
                     type="button"
                     onClick={() => handleSetOrientation('landscape')}
                     disabled={width === height}
-                    title="Landscape orientation"
-                    aria-label="Landscape orientation"
+                    title={t('Landscape orientation')}
+                    aria-label={t('Landscape orientation')}
                     aria-pressed={isLandscape}
                     className={`h-full px-2 rounded-ui-xs flex items-center justify-center transition-colors ${
                       width === height
@@ -944,7 +947,9 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
               {isLargeCanvas && (
                 <div className="flex items-center gap-1.5 text-[11px] text-ui-warning pt-0.5 tabular-nums">
                   <AlertTriangle className="w-3 h-3 shrink-0" />
-                  <span>Large canvas ({megapixels} MP) — may increase memory usage.</span>
+                  <span>
+                    {t('Large canvas ({mp} MP) — may increase memory usage.', { mp: megapixels })}
+                  </span>
                 </div>
               )}
             </section>
@@ -953,10 +958,16 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
             <section className="space-y-1.5">
               <div className="flex items-center justify-between">
                 <label htmlFor={dpiInputId} className="text-[11px] font-medium text-ui-muted">
-                  Resolution (DPI)
+                  {t('Resolution (DPI)')}
                 </label>
                 <span className="text-[10px] font-ui-mono text-ui-muted">
-                  {dpi <= 96 ? 'Screen' : dpi < 300 ? 'Draft' : dpi < 600 ? 'Print' : 'Manga / Hi-Res'}
+                  {dpi <= 96
+                    ? tc('dpiPreset', 'Screen')
+                    : dpi < 300
+                      ? t('Draft')
+                      : dpi < 600
+                        ? t('Print')
+                        : t('Manga / Hi-Res')}
                 </span>
               </div>
 
@@ -989,7 +1000,7 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
                     value={dpiDraft}
                     onChange={(e) => handleDpiInputChange(e.target.value)}
                     onBlur={handleDpiBlur}
-                    aria-label="Custom DPI"
+                    aria-label={t('Custom DPI')}
                     className="w-full px-2 py-1.5 bg-ui-input border border-ui-default rounded-ui-sm font-ui-mono tabular-nums text-xs text-center text-ui-primary"
                   />
                 </div>
@@ -998,7 +1009,7 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
 
             {/* Color Mode */}
             <section className="space-y-2">
-              <span className="text-[11px] font-medium text-ui-muted block">Color Mode</span>
+              <span className="text-[11px] font-medium text-ui-muted block">{t('Color Mode')}</span>
 
               <div className="grid grid-cols-3 gap-1.5">
                 {(
@@ -1035,7 +1046,7 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
                       <span
                         className={`w-2.5 h-2.5 rounded-full shrink-0 border border-ui-default ${item.swatch}`}
                       />
-                      <span>{item.label}</span>
+                      <span>{td(item.label)}</span>
                     </button>
                   );
                 })}
@@ -1045,7 +1056,7 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
                 <div className="bg-ui-header border border-ui-subtle rounded-ui-md p-2.5 space-y-2">
                   <div className="flex items-center justify-between">
                     <label htmlFor={freqInputId} className="text-[11px] text-ui-muted">
-                      Screentone Frequency
+                      {t('Screentone Frequency')}
                     </label>
                     <span className="text-[11px] font-ui-mono tabular-nums text-ui-primary">
                       {defaultFrequency} LPI
@@ -1102,9 +1113,9 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
             {/* Paper Background */}
             <section className="space-y-1.5">
               <div className="flex items-center justify-between">
-                <span className="text-[11px] font-medium text-ui-muted">Background</span>
+                <span className="text-[11px] font-medium text-ui-muted">{t('Background')}</span>
                 <span className="text-[10px] font-ui-mono text-ui-muted">
-                  {isTransparent ? 'Transparent' : backgroundColor.toUpperCase()}
+                  {isTransparent ? t('Transparent') : backgroundColor.toUpperCase()}
                 </span>
               </div>
 
@@ -1141,7 +1152,7 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
                           }}
                         />
                       )}
-                      <span>{swatch.label}</span>
+                      <span>{td(swatch.label)}</span>
                     </button>
                   );
                 })}
@@ -1162,8 +1173,8 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
                       setBackgroundColor(hex);
                     }}
                     className="w-4 h-4 cursor-pointer bg-transparent border-0 p-0 rounded-ui-xs shrink-0"
-                    title="Pick custom background color"
-                    aria-label="Custom background color picker"
+                    title={t('Pick custom background color')}
+                    aria-label={t('Custom background color picker')}
                   />
                   <input
                     type="text"
@@ -1181,7 +1192,7 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
                         setCustomHex(backgroundColor);
                       }
                     }}
-                    aria-label="Custom background hex color"
+                    aria-label={t('Custom background hex color')}
                     className="w-[58px] bg-ui-input font-ui-mono text-[11px] text-ui-primary px-1 py-0.5 rounded-ui-xs"
                   />
                 </div>
@@ -1196,7 +1207,7 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
             <kbd className="px-1.5 py-0.5 rounded-ui-xs bg-ui-control border border-ui-subtle text-ui-secondary font-ui-mono text-[10px]">
               Enter
             </kbd>{' '}
-            to create
+            {t('to create')}
           </span>
 
           <div className="flex items-center gap-2 ml-auto">
@@ -1205,14 +1216,14 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
               onClick={onClose}
               className="px-3.5 py-1.5 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-default text-ui-primary text-xs font-medium transition-colors cursor-pointer"
             >
-              Cancel
+              {t('Cancel')}
             </button>
             <button
               type="button"
               onClick={handleCreate}
               className="px-4 py-1.5 rounded-ui-sm bg-ui-accent text-ui-accent-contrast text-xs font-medium transition-opacity hover:opacity-90 cursor-pointer flex items-center gap-1.5"
             >
-              <span>Create Canvas</span>
+              <span>{t('Create Canvas')}</span>
             </button>
           </div>
         </div>

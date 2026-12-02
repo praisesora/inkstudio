@@ -45,6 +45,7 @@ import {
   renderCommandIcon,
 } from './CommandBar';
 import { LiquifyIcon } from './LiquifyIcon';
+import { useI18n } from '../i18n';
 
 const QUICK_TOOL_CATALOG: Array<{ id: ToolType; label: string }> = [
   { id: 'brush', label: 'Brush' },
@@ -115,6 +116,7 @@ export const QuickAccessPanel: React.FC<QuickAccessPanelProps> = React.memo(({
   handlers,
   themePreset = 'modern',
 }) => {
+  const { t, td } = useI18n();
   const items = useWorkspaceStore((s) => s.quickAccessItems);
   const viewMode = useWorkspaceStore((s) => s.quickAccessViewMode);
   const palettesHidden = useWorkspaceStore((s) => s.palettesHidden);
@@ -196,7 +198,7 @@ export const QuickAccessPanel: React.FC<QuickAccessPanelProps> = React.memo(({
           <button
             type="button"
             onClick={() => workspaceStoreActions.setQuickAccessViewMode('grid')}
-            title="Grid View"
+            title={t('Grid View')}
             className={`w-5 h-5 rounded-ui-xs flex items-center justify-center cursor-pointer transition-colors ${
               viewMode === 'grid'
                 ? 'bg-ui-control-active text-ui-accent'
@@ -208,7 +210,7 @@ export const QuickAccessPanel: React.FC<QuickAccessPanelProps> = React.memo(({
           <button
             type="button"
             onClick={() => workspaceStoreActions.setQuickAccessViewMode('list')}
-            title="List View"
+            title={t('List View')}
             className={`w-5 h-5 rounded-ui-xs flex items-center justify-center cursor-pointer transition-colors ${
               viewMode === 'list'
                 ? 'bg-ui-control-active text-ui-accent'
@@ -223,7 +225,7 @@ export const QuickAccessPanel: React.FC<QuickAccessPanelProps> = React.memo(({
           <button
             type="button"
             onClick={handleAddCurrentColor}
-            title={`Pin Primary Color (${primaryColor})`}
+            title={t('Pin Primary Color ({color})', { color: primaryColor })}
             className="h-5 px-1 rounded-ui-xs flex items-center gap-1 text-[10px] text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover cursor-pointer transition-colors"
           >
             <span
@@ -236,7 +238,7 @@ export const QuickAccessPanel: React.FC<QuickAccessPanelProps> = React.memo(({
           <button
             type="button"
             onClick={() => setIsEditing((v) => !v)}
-            title="Customize Quick Access"
+            title={t('Customize Quick Access')}
             className={`h-5 px-1.5 rounded-ui-xs flex items-center gap-1 text-[10px] border transition-colors cursor-pointer ${
               isEditing
                 ? 'bg-ui-accent-subtle text-ui-accent border-ui-accent-border'
@@ -244,7 +246,7 @@ export const QuickAccessPanel: React.FC<QuickAccessPanelProps> = React.memo(({
             }`}
           >
             <SlidersHorizontal className="w-3 h-3" />
-            <span>{isEditing ? 'Done' : 'Edit'}</span>
+            <span>{isEditing ? t('Done') : t('Edit')}</span>
           </button>
         </div>
       </div>
@@ -253,7 +255,7 @@ export const QuickAccessPanel: React.FC<QuickAccessPanelProps> = React.memo(({
       <div className="flex-1 min-h-0 overflow-y-auto p-1.5">
         {items.length === 0 ? (
           <div className="p-3 text-center text-[11px] text-ui-muted">
-            No shortcuts. Click Edit to add tools, commands, brushes, or colors.
+            {t('No shortcuts. Click Edit to add tools, commands, brushes, or colors.')}
           </div>
         ) : viewMode === 'grid' && !isEditing ? (
           <div className="grid grid-cols-[repeat(auto-fill,minmax(46px,1fr))] gap-1">
@@ -272,6 +274,7 @@ export const QuickAccessPanel: React.FC<QuickAccessPanelProps> = React.memo(({
                   migrateLegacyPresetId(item.brushPresetId) === activePresetId &&
                   isPaintTool(activeTool)) ||
                 (item.kind === 'color' && item.color?.toLowerCase() === primaryColor.toLowerCase());
+              const displayLabel = td(item.label);
 
               return (
                 <button
@@ -279,7 +282,7 @@ export const QuickAccessPanel: React.FC<QuickAccessPanelProps> = React.memo(({
                   type="button"
                   disabled={disabled}
                   onClick={() => handleActivateItem(item)}
-                  title={item.label}
+                  title={displayLabel}
                   className={`h-11 px-1 rounded-ui-sm flex flex-col items-center justify-center gap-1 transition-colors ${
                     disabled
                       ? 'opacity-35 cursor-not-allowed bg-ui-input text-ui-disabled border border-ui-subtle'
@@ -298,7 +301,7 @@ export const QuickAccessPanel: React.FC<QuickAccessPanelProps> = React.memo(({
                   )}
                   {item.kind === 'brush' && <Paintbrush className="w-3.5 h-3.5 shrink-0" />}
                   <span className="text-[9px] leading-tight truncate max-w-full">
-                    {item.label}
+                    {displayLabel}
                   </span>
                 </button>
               );
@@ -322,6 +325,7 @@ export const QuickAccessPanel: React.FC<QuickAccessPanelProps> = React.memo(({
                   migrateLegacyPresetId(item.brushPresetId) === activePresetId &&
                   isPaintTool(activeTool)) ||
                   (item.kind === 'color' && item.color?.toLowerCase() === primaryColor.toLowerCase()));
+              const displayLabel = td(item.label);
 
               return (
                 <div
@@ -349,7 +353,7 @@ export const QuickAccessPanel: React.FC<QuickAccessPanelProps> = React.memo(({
                       />
                     )}
                     {item.kind === 'brush' && <Paintbrush className="w-3.5 h-3.5 shrink-0" />}
-                    <span className="truncate">{item.label}</span>
+                    <span className="truncate">{displayLabel}</span>
                   </button>
 
                   {isEditing && (
@@ -358,7 +362,7 @@ export const QuickAccessPanel: React.FC<QuickAccessPanelProps> = React.memo(({
                         type="button"
                         disabled={idx === 0}
                         onClick={() => workspaceStoreActions.moveQuickAccessItem(item.id, -1)}
-                        title="Move Up"
+                        title={t('Move Up')}
                         className="p-0.5 text-ui-icon-muted hover:text-ui-primary disabled:opacity-25 cursor-pointer"
                       >
                         <ChevronUp className="w-3 h-3" />
@@ -367,7 +371,7 @@ export const QuickAccessPanel: React.FC<QuickAccessPanelProps> = React.memo(({
                         type="button"
                         disabled={idx === items.length - 1}
                         onClick={() => workspaceStoreActions.moveQuickAccessItem(item.id, 1)}
-                        title="Move Down"
+                        title={t('Move Down')}
                         className="p-0.5 text-ui-icon-muted hover:text-ui-primary disabled:opacity-25 cursor-pointer"
                       >
                         <ChevronDown className="w-3 h-3" />
@@ -375,7 +379,7 @@ export const QuickAccessPanel: React.FC<QuickAccessPanelProps> = React.memo(({
                       <button
                         type="button"
                         onClick={() => workspaceStoreActions.removeQuickAccessItem(item.id)}
-                        title="Remove"
+                        title={t('Remove')}
                         className="p-0.5 text-ui-icon-muted hover:text-ui-danger cursor-pointer"
                       >
                         <Trash2 className="w-3 h-3" />
@@ -405,14 +409,14 @@ export const QuickAccessPanel: React.FC<QuickAccessPanelProps> = React.memo(({
                       : 'text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover'
                   }`}
                 >
-                  {tab}s
+                  {t(`${tab}s`)}
                 </button>
               ))}
             </div>
             <button
               type="button"
               onClick={() => workspaceStoreActions.resetQuickAccessItems()}
-              title="Reset Quick Access to defaults"
+              title={t('Reset Quick Access to defaults')}
               className="p-1 rounded-ui-xs text-ui-icon-muted hover:text-ui-warning hover:bg-ui-control-hover cursor-pointer transition-colors"
             >
               <RotateCcw className="w-3 h-3" />
@@ -426,7 +430,7 @@ export const QuickAccessPanel: React.FC<QuickAccessPanelProps> = React.memo(({
               className="flex-1 py-1 px-1.5 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-[10px] text-ui-secondary hover:text-ui-primary flex items-center justify-center gap-1 cursor-pointer transition-colors"
             >
               <Palette className="w-3 h-3" />
-              <span>+ Color</span>
+              <span>{t('+ Color')}</span>
             </button>
             <button
               type="button"
@@ -434,7 +438,7 @@ export const QuickAccessPanel: React.FC<QuickAccessPanelProps> = React.memo(({
               className="flex-1 py-1 px-1.5 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-[10px] text-ui-secondary hover:text-ui-primary flex items-center justify-center gap-1 cursor-pointer transition-colors"
             >
               <Paintbrush className="w-3 h-3" />
-              <span>+ Brush</span>
+              <span>{t('+ Brush')}</span>
             </button>
           </div>
 
@@ -449,23 +453,23 @@ export const QuickAccessPanel: React.FC<QuickAccessPanelProps> = React.memo(({
                 >
                   <span className="flex items-center gap-1.5 truncate">
                     {renderCommandIcon(cmd.id)}
-                    <span className="truncate">{cmd.label}</span>
+                    <span className="truncate">{td(cmd.label)}</span>
                   </span>
                   <Plus className="w-3 h-3 text-ui-icon-muted shrink-0" />
                 </button>
               ))}
 
             {addTab === 'tool' &&
-              QUICK_TOOL_CATALOG.map((t) => (
+              QUICK_TOOL_CATALOG.map((tool) => (
                 <button
-                  key={t.id}
+                  key={tool.id}
                   type="button"
-                  onClick={() => handleAddTool(t.id, t.label)}
+                  onClick={() => handleAddTool(tool.id, tool.label)}
                   className="w-full flex items-center justify-between px-1.5 py-1 rounded-ui-xs bg-ui-input hover:bg-ui-control-hover text-[10px] text-ui-secondary hover:text-ui-primary cursor-pointer transition-colors"
                 >
                   <span className="flex items-center gap-1.5 truncate">
-                    {renderToolIcon(t.id)}
-                    <span className="truncate">{t.label}</span>
+                    {renderToolIcon(tool.id)}
+                    <span className="truncate">{t(tool.label)}</span>
                   </span>
                   <Plus className="w-3 h-3 text-ui-icon-muted shrink-0" />
                 </button>
@@ -488,7 +492,7 @@ export const QuickAccessPanel: React.FC<QuickAccessPanelProps> = React.memo(({
                 >
                   <span className="flex items-center gap-1.5 truncate">
                     <Paintbrush className="w-3 h-3 shrink-0" />
-                    <span className="truncate">{b.name}</span>
+                    <span className="truncate">{td(b.name)}</span>
                   </span>
                   <Plus className="w-3 h-3 text-ui-icon-muted shrink-0" />
                 </button>

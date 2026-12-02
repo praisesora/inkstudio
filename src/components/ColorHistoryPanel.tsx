@@ -11,6 +11,7 @@ import {
   SwatchColumnCount,
   uiStoreActions,
 } from '../stores';
+import { isImeComposing, useI18n } from '../i18n';
 
 export interface ColorHistoryPanelProps {
   colorMode?: CanvasColorMode;
@@ -40,12 +41,14 @@ function clampPopoverPosition(
 
 export const ColorHistoryPanel: React.FC<ColorHistoryPanelProps> = React.memo(
   ({ colorMode = 'color', containerWidth = 224 }) => {
+    const { t, td } = useI18n();
     const recentColors = useToolStore((s) => s.recentColors);
     const primaryColor = useToolStore((s) => s.primaryColor);
     const columns = useColorSetsStore((s) => s.historyColumns);
     const activeSetName = useColorSetsStore(
       (s) => s.sets.find((set) => set.id === s.activeSetId)?.name ?? s.sets[0]?.name ?? 'Color Set'
     );
+    const activeSetDisplayName = td(activeSetName);
 
     const isNarrow = containerWidth < 132;
     const [hoveredHex, setHoveredHex] = useState<string | null>(null);
@@ -63,6 +66,7 @@ export const ColorHistoryPanel: React.FC<ColorHistoryPanelProps> = React.memo(
         setContextMenu(null);
       };
       const onKeyDown = (e: KeyboardEvent) => {
+        if (isImeComposing(e)) return;
         if (e.key === 'Escape') setContextMenu(null);
       };
       window.addEventListener('mousedown', onPointerDown);
@@ -77,22 +81,30 @@ export const ColorHistoryPanel: React.FC<ColorHistoryPanelProps> = React.memo(
       (hex: string) => {
         const added = colorSetsStoreActions.addSwatch(hex);
         if (added) {
-          uiStoreActions.showToast(`Added ${added.hex.toUpperCase()} to "${activeSetName}"`);
+          uiStoreActions.showToast(
+            t('Added {hex} to "{set}"', {
+              hex: added.hex.toUpperCase(),
+              set: activeSetDisplayName,
+            })
+          );
         }
         setContextMenu(null);
       },
-      [activeSetName]
+      [activeSetDisplayName, t]
     );
 
-    const handleCopyHex = useCallback((hex: string) => {
-      try {
-        void navigator.clipboard?.writeText(hex.toUpperCase());
-      } catch {
-        // Ignore clipboard errors
-      }
-      uiStoreActions.showToast(`Copied ${hex.toUpperCase()}`);
-      setContextMenu(null);
-    }, []);
+    const handleCopyHex = useCallback(
+      (hex: string) => {
+        try {
+          void navigator.clipboard?.writeText(hex.toUpperCase());
+        } catch {
+          // Ignore clipboard errors
+        }
+        uiStoreActions.showToast(t('Copied {hex}', { hex: hex.toUpperCase() }));
+        setContextMenu(null);
+      },
+      [t]
+    );
 
     const normalizedPrimary = primaryColor.toLowerCase();
     const swatchHeightClass = getSwatchHeightClass(columns);
@@ -119,12 +131,12 @@ export const ColorHistoryPanel: React.FC<ColorHistoryPanelProps> = React.memo(
           <div className="flex items-center gap-1 shrink-0">
             <label
               className="flex items-center gap-1 shrink-0 text-ui-muted"
-              title="Swatches per row (1–8)"
+              title={t('Swatches per row (1–8)')}
             >
               {!isNarrow && <LayoutGrid className="w-2.5 h-2.5 text-ui-icon-muted shrink-0" />}
               <select
                 data-testid="color-history-columns-select"
-                aria-label="Color History columns"
+                aria-label={t('Color History columns')}
                 value={columns}
                 onChange={(e) =>
                   colorSetsStoreActions.setHistoryColumns(
@@ -146,8 +158,8 @@ export const ColorHistoryPanel: React.FC<ColorHistoryPanelProps> = React.memo(
               data-testid="color-history-clear-btn"
               disabled={recentColors.length === 0}
               onClick={() => toolStoreActions.clearRecentColors()}
-              title="Clear Color History"
-              aria-label="Clear Color History"
+              title={t('Clear Color History')}
+              aria-label={t('Clear Color History')}
               className={`w-5 h-5 rounded-ui-xs flex items-center justify-center shrink-0 transition-colors ${
                 recentColors.length === 0
                   ? 'text-ui-disabled cursor-not-allowed'
@@ -166,7 +178,7 @@ export const ColorHistoryPanel: React.FC<ColorHistoryPanelProps> = React.memo(
         >
           {recentColors.length === 0 ? (
             <div className="h-full min-h-[64px] flex items-center justify-center px-2 text-center text-[11px] text-ui-muted">
-              No recent colors
+              {t('No recent colors')}
             </div>
           ) : (
             <div
@@ -188,9 +200,12 @@ export const ColorHistoryPanel: React.FC<ColorHistoryPanelProps> = React.memo(
                       data-testid={`color-history-swatch-${idx}`}
                       data-hex={hex}
                       data-active={isActive ? 'true' : undefined}
-                      aria-label={`Recent color ${hex.toUpperCase()}`}
+                      aria-label={t('Recent color {color}', { color: hex.toUpperCase() })}
                       aria-pressed={isActive}
-                      title={`${hex.toUpperCase()} — Click: Primary · Middle: Secondary · Right-click: Add to "${activeSetName}"`}
+                      title={t(
+                        '{hex} — Click: Primary · Middle: Secondary · Right-click: Add to "{set}"',
+                        { hex: hex.toUpperCase(), set: activeSetDisplayName }
+                      )}
                       onClick={() => toolStoreActions.setPrimaryColor(hex, false, colorMode)}
                       onAuxClick={(e) => {
                         if (e.button === 1) {
@@ -222,8 +237,14 @@ export const ColorHistoryPanel: React.FC<ColorHistoryPanelProps> = React.memo(
                           e.stopPropagation();
                           handleAddToActiveSet(hex);
                         }}
-                        title={`Add ${hex.toUpperCase()} to "${activeSetName}"`}
-                        aria-label={`Add ${hex.toUpperCase()} to ${activeSetName}`}
+                        title={t('Add {hex} to "{set}"', {
+                          hex: hex.toUpperCase(),
+                          set: activeSetDisplayName,
+                        })}
+                        aria-label={t('Add {hex} to {set}', {
+                          hex: hex.toUpperCase(),
+                          set: activeSetDisplayName,
+                        })}
                         className="opacity-0 group-hover:opacity-100 focus:opacity-100 absolute right-1 top-1/2 -translate-y-1/2 z-20 w-4 h-4 rounded-ui-xs flex items-center justify-center bg-ui-elevated/90 border border-ui-default text-ui-primary hover:bg-ui-control-active cursor-pointer transition-opacity"
                       >
                         <Plus className="w-2.5 h-2.5" />
@@ -253,11 +274,14 @@ export const ColorHistoryPanel: React.FC<ColorHistoryPanelProps> = React.memo(
               type="button"
               data-testid="color-history-add-to-set-btn"
               onClick={() => handleAddToActiveSet(footerColor)}
-              title={`Add ${footerColor.toUpperCase()} to "${activeSetName}"`}
+              title={t('Add {hex} to "{set}"', {
+                hex: footerColor.toUpperCase(),
+                set: activeSetDisplayName,
+              })}
               className="h-4.5 px-1.5 rounded-ui-xs flex items-center gap-0.5 text-[10px] bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-ui-secondary hover:text-ui-primary cursor-pointer transition-colors shrink-0"
             >
               <Plus className="w-2.5 h-2.5" />
-              <span>Set</span>
+              <span>{t('Set')}</span>
             </button>
           </div>
         )}
@@ -294,7 +318,9 @@ export const ColorHistoryPanel: React.FC<ColorHistoryPanelProps> = React.memo(
                 className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm hover:bg-ui-control-hover cursor-pointer text-left"
               >
                 <Plus className="w-3 h-3 text-ui-accent shrink-0" />
-                <span className="truncate">Add to "{activeSetName}"</span>
+                <span className="truncate">
+                  {t('Add to "{set}"', { set: activeSetDisplayName })}
+                </span>
               </button>
 
               <button
@@ -306,7 +332,7 @@ export const ColorHistoryPanel: React.FC<ColorHistoryPanelProps> = React.memo(
                 }}
                 className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm hover:bg-ui-control-hover cursor-pointer text-left"
               >
-                <span>Set Secondary Color</span>
+                <span>{t('Set Secondary Color')}</span>
               </button>
 
               <button
@@ -316,7 +342,7 @@ export const ColorHistoryPanel: React.FC<ColorHistoryPanelProps> = React.memo(
                 className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm hover:bg-ui-control-hover cursor-pointer text-left"
               >
                 <Copy className="w-3 h-3 text-ui-icon-muted" />
-                <span>Copy Hex</span>
+                <span>{t('Copy Hex')}</span>
               </button>
 
               <div className="my-0.5 border-t border-ui-subtle" />
@@ -331,7 +357,7 @@ export const ColorHistoryPanel: React.FC<ColorHistoryPanelProps> = React.memo(
                 className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm hover:bg-ui-danger/15 text-ui-danger cursor-pointer text-left"
               >
                 <X className="w-3 h-3" />
-                <span>Remove from History</span>
+                <span>{t('Remove from History')}</span>
               </button>
             </div>,
             document.body

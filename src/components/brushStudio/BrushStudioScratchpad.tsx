@@ -28,6 +28,7 @@ import {
   compositePigmentOverPixelInto,
   isPigmentCompatibleCombineMode,
 } from '../../utils/spectralPigmentEngine';
+import { useI18n } from '../../i18n';
 
 type ScratchpadBg = 'dark' | 'gray' | 'white';
 
@@ -58,6 +59,7 @@ export interface BrushStudioScratchpadProps {
 export const BrushStudioScratchpad: React.FC<BrushStudioScratchpadProps> = ({
   brushSettings,
 }) => {
+  const { t, tc } = useI18n();
   const baseCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const draftCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const [bgMode, setBgMode] = useState<ScratchpadBg>('white');
@@ -443,8 +445,10 @@ export const BrushStudioScratchpad: React.FC<BrushStudioScratchpadProps> = ({
           <button
             type="button"
             onClick={() => setUseActiveColor(true)}
-            title={`Active foreground ink (${brushSettings.color || '#1d4ed8'})`}
-            aria-label="Use active foreground color"
+            title={t('Active foreground ink ({color})', {
+              color: brushSettings.color || '#1d4ed8',
+            })}
+            aria-label={t('Use active foreground color')}
             aria-pressed={useActiveColor}
             className={`w-4 h-4 rounded-full border cursor-pointer transition-transform shrink-0 ${
               useActiveColor
@@ -456,6 +460,7 @@ export const BrushStudioScratchpad: React.FC<BrushStudioScratchpadProps> = ({
           <div className="w-px h-3.5 bg-ui-default mx-0.5 shrink-0" />
           {QUICK_SWATCHES.map((sw) => {
             const selected = !useActiveColor && testColor === sw.hex;
+            const swLabel = t(sw.label);
             return (
               <button
                 key={sw.hex}
@@ -464,8 +469,8 @@ export const BrushStudioScratchpad: React.FC<BrushStudioScratchpadProps> = ({
                   setUseActiveColor(false);
                   setTestColor(sw.hex);
                 }}
-                title={`Test ink: ${sw.label}`}
-                aria-label={`Test ink: ${sw.label}`}
+                title={t('Test ink: {label}', { label: swLabel })}
+                aria-label={t('Test ink: {label}', { label: swLabel })}
                 aria-pressed={selected}
                 className={`w-3.5 h-3.5 rounded-full border cursor-pointer transition-transform shrink-0 ${
                   selected
@@ -481,28 +486,28 @@ export const BrushStudioScratchpad: React.FC<BrushStudioScratchpadProps> = ({
         <div className="flex items-center gap-1.5 shrink-0">
           <SegmentedControl<ScratchpadBg>
             size="xs"
-            aria-label="Scratchpad Surface"
+            aria-label={t('Scratchpad Surface')}
             data-testid="scratchpad-bg-switcher"
             value={bgMode}
             onChange={setBgMode}
             options={[
               {
                 value: 'dark',
-                label: 'Dark',
+                label: tc('theme', 'Dark'),
                 icon: <Moon className="w-2.5 h-2.5" />,
-                title: 'Dark Studio Surface',
+                title: t('Dark Studio Surface'),
               },
               {
                 value: 'gray',
-                label: 'Grey',
+                label: t('Grey'),
                 icon: <Square className="w-2.5 h-2.5" />,
-                title: 'Mid-Grey Surface',
+                title: t('Mid-Grey Surface'),
               },
               {
                 value: 'white',
-                label: 'Paper',
+                label: t('Paper'),
                 icon: <Sun className="w-2.5 h-2.5" />,
-                title: 'Paper White Surface',
+                title: t('Paper White Surface'),
               },
             ]}
           />
@@ -512,9 +517,9 @@ export const BrushStudioScratchpad: React.FC<BrushStudioScratchpadProps> = ({
               size="xs"
               variant="subtle"
               onClick={() => cleanDirtyBrush(brushSettings.preset)}
-              title="Wash dirty pigment off bristles"
+              title={t('Wash dirty pigment off bristles')}
               icon={<Droplets className="w-3 h-3 text-ui-accent" />}
-              label="Clean"
+              label={t('Clean')}
             />
           )}
 
@@ -522,9 +527,9 @@ export const BrushStudioScratchpad: React.FC<BrushStudioScratchpadProps> = ({
             size="xs"
             variant="subtle"
             onClick={clearScratchpad}
-            title="Clear Scratchpad"
+            title={t('Clear Scratchpad')}
             icon={<Eraser className="w-3 h-3" />}
-            label="Clear"
+            label={t('Clear')}
           />
         </div>
       </div>
@@ -567,15 +572,19 @@ export const BrushStudioScratchpad: React.FC<BrushStudioScratchpadProps> = ({
             {activeColor}
           </span>
           <span className="text-ui-disabled">·</span>
-          <span className="truncate">{BG_LABELS[bgMode]} — Draw &amp; overlap strokes</span>
+          <span className="truncate">
+            {t('{surface} — Draw & overlap strokes', { surface: t(BG_LABELS[bgMode]) })}
+          </span>
         </div>
 
         <div className="flex items-center gap-2 font-ui-mono tabular-nums text-ui-secondary shrink-0">
-          <span title="Brush Size">{Math.round(brushSettings.size ?? 14)}px</span>
+          <span title={t('Brush Size')}>{Math.round(brushSettings.size ?? 14)}px</span>
           <span className="text-ui-disabled">·</span>
-          <span title="Opacity">{Math.round((brushSettings.opacity ?? 1) * 100)}%</span>
+          <span title={t('Opacity')}>{Math.round((brushSettings.opacity ?? 1) * 100)}%</span>
           <span className="text-ui-disabled">·</span>
-          <span title="Spacing">{Math.round((brushSettings.spacing ?? 0.06) * 100)}% spc</span>
+          <span title={t('Spacing')}>
+            {t('{pct}% spc', { pct: Math.round((brushSettings.spacing ?? 0.06) * 100) })}
+          </span>
         </div>
       </div>
     </div>

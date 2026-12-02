@@ -5,6 +5,7 @@ import { FocusHudPoint } from '../../types/workspace';
 import { toolStoreActions, useToolStore, workspaceStoreActions } from '../../stores';
 import { ColorWheel } from '../ColorWheel';
 import { FocusGripDots, getFocusHudSurfaceStyle, useFocusHudDrag } from './focusHudUtils';
+import { useI18n } from '../../i18n';
 
 export interface FocusFloatingColorCardProps {
   colorMode: CanvasColorMode;
@@ -16,6 +17,7 @@ export interface FocusFloatingColorCardProps {
 
 export const FocusFloatingColorCard: React.FC<FocusFloatingColorCardProps> = React.memo(
   ({ colorMode, leftHandedMode, floatingOpacity, isAutoFaded, customPosition }) => {
+    const { t } = useI18n();
     const primaryColor = useToolStore((s) => s.primaryColor);
     const secondaryColor = useToolStore((s) => s.secondaryColor);
     const recentColors = useToolStore((s) => s.recentColors);
@@ -58,7 +60,7 @@ export const FocusFloatingColorCard: React.FC<FocusFloatingColorCardProps> = Rea
       <section
         ref={cardRef}
         role="region"
-        aria-label="Focus Color Wheel"
+        aria-label={t('Focus Color Wheel')}
         data-testid="focus-color-card"
         data-anchor-side={anchorSide}
         data-collapsed={String(collapsed)}
@@ -76,7 +78,7 @@ export const FocusFloatingColorCard: React.FC<FocusFloatingColorCardProps> = Rea
           data-testid="focus-color-card-drag-handle"
           onPointerDown={handleStartDrag}
           onDoubleClick={handleResetWidgetPosition}
-          title="Drag to move Color Wheel · Double-click to snap back"
+          title={t('Drag to move Color Wheel · Double-click to snap back')}
           className={`group h-7 px-2 flex items-center justify-between gap-1.5 cursor-grab active:cursor-grabbing ${
             collapsed ? '' : 'border-b border-ui-subtle'
           }`}
@@ -101,9 +103,9 @@ export const FocusFloatingColorCard: React.FC<FocusFloatingColorCardProps> = Rea
               type="button"
               data-testid="focus-color-collapse-btn"
               onClick={() => setCollapsed((v) => !v)}
-              aria-label={collapsed ? 'Expand Color Wheel' : 'Collapse Color Wheel'}
+              aria-label={collapsed ? t('Expand Color Wheel') : t('Collapse Color Wheel')}
               aria-expanded={!collapsed}
-              title={collapsed ? 'Expand Color Wheel' : 'Collapse Color Wheel'}
+              title={collapsed ? t('Expand Color Wheel') : t('Collapse Color Wheel')}
               className="w-4 h-4 rounded-ui-xs flex items-center justify-center text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover transition-colors cursor-pointer"
             >
               {collapsed ? <ChevronDown className="w-3 h-3" /> : <Minus className="w-3 h-3" />}
@@ -112,8 +114,8 @@ export const FocusFloatingColorCard: React.FC<FocusFloatingColorCardProps> = Rea
               type="button"
               data-testid="focus-color-close-btn"
               onClick={() => workspaceStoreActions.updateFocusHud({ showFloatingColorWheel: false })}
-              aria-label="Hide Floating Color Wheel"
-              title="Hide Color Wheel in Focus Mode"
+              aria-label={t('Hide Floating Color Wheel')}
+              title={t('Hide Color Wheel in Focus Mode')}
               className="w-4 h-4 rounded-ui-xs flex items-center justify-center text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover transition-colors cursor-pointer"
             >
               <X className="w-3 h-3" />
@@ -155,8 +157,8 @@ export const FocusFloatingColorCard: React.FC<FocusFloatingColorCardProps> = Rea
                     type="button"
                     data-testid="focus-color-secondary-swatch"
                     onClick={() => setActiveTarget('secondary')}
-                    title={`Secondary Color: ${secondaryColor}`}
-                    aria-label="Select Secondary Color"
+                    title={t('Secondary Color: {color}', { color: secondaryColor })}
+                    aria-label={t('Select Secondary Color')}
                     className={`absolute bottom-0 right-0 w-4 h-4 rounded-ui-xs cursor-pointer transition-shadow ${
                       activeTarget === 'secondary'
                         ? 'ring-[1.5px] ring-ui-accent z-20'
@@ -168,8 +170,8 @@ export const FocusFloatingColorCard: React.FC<FocusFloatingColorCardProps> = Rea
                     type="button"
                     data-testid="focus-color-primary-swatch"
                     onClick={() => setActiveTarget('primary')}
-                    title={`Primary Color: ${primaryColor}`}
-                    aria-label="Select Primary Color"
+                    title={t('Primary Color: {color}', { color: primaryColor })}
+                    aria-label={t('Select Primary Color')}
                     className={`absolute top-0 left-0 w-4 h-4 rounded-ui-xs cursor-pointer transition-shadow ${
                       activeTarget === 'primary' && !isTransparentColor
                         ? 'ring-[1.5px] ring-ui-accent z-20'
@@ -183,8 +185,8 @@ export const FocusFloatingColorCard: React.FC<FocusFloatingColorCardProps> = Rea
                   type="button"
                   data-testid="focus-color-swap-btn"
                   onClick={() => toolStoreActions.swapColors(colorMode)}
-                  title="Swap Primary & Secondary Colors (X)"
-                  aria-label="Swap Colors"
+                  title={t('Swap Primary & Secondary Colors (X)')}
+                  aria-label={t('Swap Colors')}
                   className="w-5 h-5 rounded-ui-xs bg-ui-control hover:bg-ui-control-hover border border-ui-subtle flex items-center justify-center text-ui-muted hover:text-ui-primary transition-colors cursor-pointer"
                 >
                   <ArrowLeftRight className="w-3 h-3" />
@@ -199,7 +201,7 @@ export const FocusFloatingColorCard: React.FC<FocusFloatingColorCardProps> = Rea
                     type="button"
                     onClick={() => toolStoreActions.setPrimaryColor(hex, true, colorMode)}
                     title={hex.toUpperCase()}
-                    aria-label={`Pick recent color ${hex}`}
+                    aria-label={t('Pick recent color {color}', { color: hex })}
                     className="w-3.5 h-3.5 rounded-ui-xs border border-ui-default hover:border-ui-strong cursor-pointer shrink-0"
                     style={{ backgroundColor: hex }}
                   />

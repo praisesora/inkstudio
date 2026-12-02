@@ -437,9 +437,8 @@ export function cloneMaskCanvasForHistory(
   copy.width = canvas.width;
   copy.height = canvas.height;
   const ctx = copy.getContext('2d');
-  if (ctx) {
-    ctx.drawImage(canvas, 0, 0);
-  }
+  if (!ctx) return canvas;
+  ctx.drawImage(canvas, 0, 0);
   return copy;
 }
 

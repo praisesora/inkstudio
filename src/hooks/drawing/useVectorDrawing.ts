@@ -23,6 +23,7 @@ import {
 } from '../../utils/vectorEngine';
 import { get2DContext } from '../../utils/canvasUtils';
 import { useToolStore } from '../../stores';
+import { t, tc, td } from '../../i18n';
 import { PushHistoryStepFn } from './types';
 
 export interface CommitVectorStrokeArgs {
@@ -141,7 +142,7 @@ export function commitVectorStrokeOrErase({
 
     pushHistoryStep(
       'eraser',
-      'Vector Eraser',
+      t('Vector Eraser'),
       null,
       null,
       currentLayerId,
@@ -209,7 +210,7 @@ export function commitVectorStrokeOrErase({
 
   pushHistoryStep(
     isPencil ? 'pencil' : 'brush',
-    labelOverride || bs.brushName || (isPencil ? 'Vector Pencil' : 'Vector Pen'),
+    labelOverride || (bs.brushName ? td(bs.brushName) : (isPencil ? t('Vector Pencil') : t('Vector Pen'))),
     null,
     null,
     currentLayerId,
@@ -306,7 +307,7 @@ export function useVectorDrawing({
     (e: React.PointerEvent<HTMLElement>, pt: { x: number; y: number }): boolean => {
       e.preventDefault();
       if (!activeLayer || activeLayer.type !== 'vector' || !activeLayer.vectorStrokes) {
-        showToast('Select a Vector Layer to use Correct Line tools');
+        showToast(t('Select a Vector Layer to use Correct Line tools'));
         return true;
       }
       isVectorEditingRef.current = true;
@@ -421,7 +422,7 @@ export function useVectorDrawing({
       const updatedStrokes = [...activeLayer.vectorStrokes];
       pushHistoryStep(
         'brush',
-        `Correct Line (${vectorEditSettings.mode})`,
+        t('Correct Line ({mode})', { mode: tc('vectorEditMode', vectorEditSettings.mode) }),
         null,
         null,
         activeLayerId,

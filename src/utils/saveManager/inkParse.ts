@@ -30,6 +30,7 @@ import {
   decodeMaskBinary,
   decodeNativeTileRecord,
 } from './inkCodec';
+import { t } from '../../i18n';
 
 /**
  * Extracts `preview.png` from raw ZIP container bytes without inflating tile entries.
@@ -70,7 +71,7 @@ export async function parseInkZipBytes(
     current: 0,
     total: 1,
     percent: 5,
-    message: `Unpacking ${label} container...`,
+    message: t('Unpacking {label} container...', { label }),
   });
 
   const files = unzipSync(zipBytes);
@@ -78,16 +79,16 @@ export async function parseInkZipBytes(
   const fileNames = Object.keys(files);
   for (const name of fileNames) {
     if (!isSafeZipPath(name)) {
-      throw new Error(`Unsafe archive path in ${label} file: "${name}"`);
+      throw new Error(t('Unsafe archive path in {label} file: "{name}"', { label, name }));
     }
   }
 
   const manifestRaw = files['manifest.json'];
   if (!manifestRaw || manifestRaw.byteLength === 0) {
-    throw new Error(`Invalid ${label} project: missing manifest.json`);
+    throw new Error(t('Invalid {label} project: missing manifest.json', { label }));
   }
   if (manifestRaw.byteLength > MAX_MANIFEST_BYTES) {
-    throw new Error(`Invalid ${label} project: manifest.json exceeds size limit`);
+    throw new Error(t('Invalid {label} project: manifest.json exceeds size limit', { label }));
   }
 
   const manifestText = new TextDecoder('utf-8').decode(manifestRaw);
@@ -97,13 +98,13 @@ export async function parseInkZipBytes(
     typeof parsedManifest !== 'object' ||
     !Array.isArray(parsedManifest.layers)
   ) {
-    throw new Error(`Invalid ${label} manifest: missing layers array`);
+    throw new Error(t('Invalid {label} manifest: missing layers array', { label }));
   }
 
   const width = Math.floor(Number(parsedManifest.dimensions?.width) || 0);
   const height = Math.floor(Number(parsedManifest.dimensions?.height) || 0);
   if (width <= 0 || height <= 0 || width > MAX_DOCUMENT_DIM || height > MAX_DOCUMENT_DIM) {
-    throw new Error(`Invalid ${label} dimensions: ${width}x${height}`);
+    throw new Error(t('Invalid {label} dimensions: {width}x{height}', { label, width, height }));
   }
   const dpi = Number(parsedManifest.dimensions?.dpi) || 300;
   const colorMode: CanvasColorMode = parsedManifest.colorMode || 'color';
@@ -147,7 +148,7 @@ export async function parseInkZipBytes(
       const tx = parseInt(tileMatch[2], 10);
       const ty = parseInt(tileMatch[3], 10);
       if (!Number.isSafeInteger(tx) || !Number.isSafeInteger(ty)) {
-        throw new Error(`Invalid tile coordinates in ${label} archive: ${path}`);
+        throw new Error(t('Invalid tile coordinates in {label} archive: {path}', { label, path }));
       }
       tileEntries.push({ path, layerId, tx, ty });
       continue;
@@ -164,7 +165,12 @@ export async function parseInkZipBytes(
   }
 
   if (tileEntries.length > MAX_TILE_ENTRIES) {
-    throw new Error(`Invalid ${label} project: tile count ${tileEntries.length} exceeds limit`);
+    throw new Error(
+      t('Invalid {label} project: tile count {count} exceeds limit', {
+        label,
+        count: tileEntries.length,
+      })
+    );
   }
 
   const restoredTiles: TileBuffer[] = [];
@@ -184,7 +190,7 @@ export async function parseInkZipBytes(
         current: done,
         total: tileEntries.length,
         percent: 15 + Math.round((done / tileEntries.length) * 70),
-        message: `Loading tiles (${done}/${tileEntries.length})...`,
+        message: t('Loading tiles ({done}/{total})...', { done, total: tileEntries.length }),
       });
       await yieldToMainThread();
     }
@@ -240,7 +246,10 @@ export async function parseInkZipBytes(
   if (rawTimelapse && Array.isArray(rawTimelapse.frames)) {
     if (rawTimelapse.frames.length > MAX_TIMELAPSE_FRAMES) {
       throw new Error(
-        `Invalid ${label} project: time-lapse frame count ${rawTimelapse.frames.length} exceeds limit`
+        t('Invalid {label} project: time-lapse frame count {count} exceeds limit', {
+          label,
+          count: rawTimelapse.frames.length,
+        })
       );
     }
     const totalFrames = rawTimelapse.frames.length;
@@ -253,13 +262,21 @@ export async function parseInkZipBytes(
         !isSafeZipPath(framePath) ||
         !framePath.startsWith('timelapse/')
       ) {
-        throw new Error(`Unsafe time-lapse frame path in ${label} archive: "${String(framePath)}"`);
+        throw new Error(
+          t('Unsafe time-lapse frame path in {label} archive: "{path}"', {
+            label,
+            path: String(framePath),
+          })
+        );
       }
       const rawPayload = files[framePath];
       if (!rawPayload || rawPayload.byteLength === 0) continue;
       if (rawPayload.byteLength > MAX_TIMELAPSE_FRAME_BYTES) {
         throw new Error(
-          `Invalid ${label} project: time-lapse frame "${framePath}" exceeds 8 MB size limit`
+          t('Invalid {label} project: time-lapse frame "{path}" exceeds 8 MB size limit', {
+            label,
+            path: framePath,
+          })
         );
       }
 
@@ -316,7 +333,7 @@ export async function parseInkZipBytes(
           current: done,
           total: totalFrames,
           percent: 85 + Math.round((done / totalFrames) * 14),
-          message: `Loading time-lapse frames (${done}/${totalFrames})...`,
+          message: t('Loading time-lapse frames ({done}/{total})...', { done, total: totalFrames }),
         });
         await yieldToMainThread();
       }
@@ -334,7 +351,10 @@ export async function parseInkZipBytes(
     }
     if (orphanFrames.length > MAX_TIMELAPSE_FRAMES) {
       throw new Error(
-        `Invalid ${label} project: time-lapse frame count ${orphanFrames.length} exceeds limit`
+        t('Invalid {label} project: time-lapse frame count {count} exceeds limit', {
+          label,
+          count: orphanFrames.length,
+        })
       );
     }
     orphanFrames.sort((a, b) => a.index - b.index || a.path.localeCompare(b.path));
@@ -343,7 +363,10 @@ export async function parseInkZipBytes(
       if (!rawPayload || rawPayload.byteLength === 0) continue;
       if (rawPayload.byteLength > MAX_TIMELAPSE_FRAME_BYTES) {
         throw new Error(
-          `Invalid ${label} project: time-lapse frame "${item.path}" exceeds 8 MB size limit`
+          t('Invalid {label} project: time-lapse frame "{path}" exceeds 8 MB size limit', {
+            label,
+            path: item.path,
+          })
         );
       }
       const mimeType: 'image/webp' | 'image/jpeg' =
@@ -473,7 +496,7 @@ export async function parseInkZipBytes(
     current: 1,
     total: 1,
     percent: 100,
-    message: 'Project loaded',
+    message: t('Project loaded'),
   });
 
   return {
@@ -505,7 +528,7 @@ export async function parseInkProject(
 ): Promise<ParsedInkProject> {
   const rawBytes = input instanceof Uint8Array ? input : new Uint8Array(input);
   if (!isInkProjectBytes(rawBytes)) {
-    throw new Error('Invalid .ink project: expected binary ZIP container');
+    throw new Error(t('Invalid .ink project: expected binary ZIP container'));
   }
   return parseInkZipBytes(rawBytes, { ...options, containerLabel: '.ink' });
 }

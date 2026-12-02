@@ -23,6 +23,7 @@ import {
   ViewportResolutionScale,
 } from '../types/settings';
 import { isTauriEnvironment } from './tileEngine/scratchDriver';
+import { t, td } from '../i18n';
 
 export interface GpuAdapterInfo {
   id: string;
@@ -297,9 +298,13 @@ export function computeRecommendedSettings(
   if (onlySoftwareGpu) {
     const percent = totalRamMb <= 4096 ? 45 : 55;
     const budgetMb = memoryPercentToMb(percent, totalRamMb);
+    const ramStr =
+      Math.round(budgetMb / 102.4) / 10 >= 1
+        ? `${(budgetMb / 1024).toFixed(1)} GB`
+        : `${budgetMb} MB`;
     return {
-      profileLabel: 'Auto (CPU Safe)',
-      summary: `${Math.round(budgetMb / 102.4) / 10 >= 1 ? `${(budgetMb / 1024).toFixed(1)} GB` : `${budgetMb} MB`} RAM · Canvas 2D CPU · 1× Scale`,
+      profileLabel: t('Auto (CPU Safe)'),
+      summary: t('{ram} RAM · Canvas 2D CPU · 1× Scale', { ram: ramStr }),
       settings: {
         autoOptimizePerformance: true,
         memoryAllocationPercent: percent,
@@ -330,7 +335,7 @@ export function computeRecommendedSettings(
   let viewportResolutionScale: ViewportResolutionScale = 'capped-2x';
   let preview3DMaxResolution: Preview3DMaxResolution = 1920;
   let preview3DAntialias = true;
-  let profileLabel = 'Auto (Balanced)';
+  let profileLabel = t('Auto (Balanced)');
 
   if (totalRamMb <= 4096) {
     percent = 50;
@@ -339,7 +344,7 @@ export function computeRecommendedSettings(
     viewportResolutionScale = '1x';
     preview3DMaxResolution = 1024;
     preview3DAntialias = false;
-    profileLabel = 'Auto (Compact RAM)';
+    profileLabel = t('Auto (Compact RAM)');
   } else if (totalRamMb <= 8192) {
     percent = 55;
     undoRamSteps = 12;
@@ -347,7 +352,7 @@ export function computeRecommendedSettings(
     viewportResolutionScale = 'capped-2x';
     preview3DMaxResolution = 1920;
     preview3DAntialias = true;
-    profileLabel = 'Auto (Standard)';
+    profileLabel = t('Auto (Standard)');
   } else if (totalRamMb >= 24576 && (hasDiscreteGpu || (hw.activeWebGl?.maxArrayLayers ?? 0) >= 1024)) {
     percent = 65;
     undoRamSteps = 25;
@@ -356,7 +361,7 @@ export function computeRecommendedSettings(
     viewportResolutionScale = 'capped-2x';
     preview3DMaxResolution = 2560;
     preview3DAntialias = true;
-    profileLabel = 'Auto (Workstation)';
+    profileLabel = t('Auto (Workstation)');
   } else {
     // 16 GB class — use 'high' (512 slices) when WebGL2 supports >=512 array layers so
     // multi-layer 600 DPI manga canvases don't thrash TEXTURE_2D_ARRAY LRU eviction mid-frame!
@@ -367,7 +372,7 @@ export function computeRecommendedSettings(
     viewportResolutionScale = 'capped-2x';
     preview3DMaxResolution = 1920;
     preview3DAntialias = true;
-    profileLabel = hasDiscreteGpu ? 'Auto (High GPU)' : 'Auto (Balanced)';
+    profileLabel = hasDiscreteGpu ? t('Auto (High GPU)') : t('Auto (Balanced)');
   }
 
   const budgetMb = memoryPercentToMb(percent, totalRamMb);
@@ -375,12 +380,16 @@ export function computeRecommendedSettings(
     budgetMb >= 1024
       ? `${(budgetMb / 1024).toFixed(budgetMb % 1024 === 0 ? 0 : 1)} GB`
       : `${budgetMb} MB`;
-  const gpuLabel = hasDiscreteGpu ? 'Dedicated GPU' : 'WebGL2 GPU';
-  const poolLabel = GPU_TEXTURE_POOL_CONFIGS[gpuTexturePoolPreset].label;
+  const gpuLabel = hasDiscreteGpu ? t('Dedicated GPU') : t('WebGL2 GPU');
+  const poolLabel = td(GPU_TEXTURE_POOL_CONFIGS[gpuTexturePoolPreset].label);
 
   return {
     profileLabel,
-    summary: `${ramLabel} RAM · ${gpuLabel} · ${poolLabel} Cache`,
+    summary: t('{ram} RAM · {gpu} · {pool} Cache', {
+      ram: ramLabel,
+      gpu: gpuLabel,
+      pool: poolLabel,
+    }),
     settings: {
       autoOptimizePerformance: true,
       memoryAllocationPercent: percent,

@@ -9,6 +9,7 @@ import {
 } from '../types/settings';
 import { ALL_BUILTIN_BRUSHES, ALL_BUILTIN_BRUSH_SECTIONS } from './presetBrushes';
 import { CustomSubToolGroup, buildBrushToCustomGroupMap } from './subToolGroups';
+import { t, td } from '../i18n';
 
 export const SPRING_LOADED_HOLD_MS = 250;
 
@@ -924,7 +925,7 @@ export function formatShortcutLabel(
   platform: ShortcutPlatform = detectShortcutPlatform()
 ): string {
   const parsed = parseShortcut(raw);
-  if (!parsed) return 'Unassigned';
+  if (!parsed) return t('Unassigned');
   const parts: string[] = [];
   if (parsed.ctrl) parts.push('Ctrl');
   if (parsed.meta) parts.push(getOsModifierDisplayName(platform));
@@ -1234,8 +1235,17 @@ export function buildSubToolShortcutCommands(
     const count = group.brushIds.length;
     result.push({
       id: getSubToolGroupCommandId(group.id),
-      label: `Group: ${group.name}`,
-      description: `Open custom sub tool group "${group.name}" (${count} ${count === 1 ? 'sub tool' : 'sub tools'})`,
+      label: t('Group: {name}', { name: group.name }),
+      description:
+        count === 1
+          ? t('Open custom sub tool group "{name}" ({count} sub tool)', {
+              name: group.name,
+              count,
+            })
+          : t('Open custom sub tool group "{name}" ({count} sub tools)', {
+              name: group.name,
+              count,
+            }),
       category: 'Sub Tools',
       defaultShortcut: '',
       subToolGroupId: group.id,
@@ -1250,7 +1260,10 @@ export function buildSubToolShortcutCommands(
     result.push({
       id: getSubToolCommandId(brush.id),
       label: brush.name,
-      description: `Directly open custom sub tool "${brush.name}" (hold > 250ms for temporary switch)`,
+      description: t(
+        'Directly open custom sub tool "{name}" (hold > 250ms for temporary switch)',
+        { name: brush.name }
+      ),
       category: 'Sub Tools',
       defaultShortcut: '',
       subToolPresetId: brush.id,
@@ -1267,7 +1280,10 @@ export function buildSubToolShortcutCommands(
     result.push({
       id: getSubToolCommandId(builtin.id),
       label: builtin.name,
-      description: `Directly open ${builtin.name} sub tool (hold > 250ms for temporary switch)`,
+      description: t(
+        'Directly open {name} sub tool (hold > 250ms for temporary switch)',
+        { name: td(builtin.name) }
+      ),
       category: 'Sub Tools',
       defaultShortcut: '',
       subToolPresetId: builtin.id,

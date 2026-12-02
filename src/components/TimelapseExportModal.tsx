@@ -52,6 +52,7 @@ import {
 } from './timelapse/useTimelapsePreviewPlayer';
 import { TimelapseFullscreenViewer } from './timelapse/TimelapseFullscreenViewer';
 import { TimelapseWatermarkControls } from './timelapse/TimelapseWatermarkControls';
+import { isImeComposing, useI18n } from '../i18n';
 
 interface TimelapseExportModalProps {
   isOpen: boolean;
@@ -128,20 +129,6 @@ const ASPECT_RATIO_OPTIONS: Array<{ value: TimelapseAspectRatio; label: string }
 
 const SPEED_CYCLE: TimelapsePlaybackSpeed[] = [0.5, 1, 2];
 
-function formatRelativeDate(ts: number): string {
-  if (!ts) return 'Unknown date';
-  try {
-    return new Date(ts).toLocaleString(undefined, {
-      month: 'short',
-      day: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit',
-    });
-  } catch {
-    return 'Saved locally';
-  }
-}
-
 export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
   isOpen,
   onClose,
@@ -150,7 +137,22 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
   onCaptureNow,
   showToast,
 }) => {
+  const { t, tc, td, formatDateTime } = useI18n();
   const userName = useUiStore((s) => s.appSettings.userName);
+
+  const formatRecordedDate = useCallback(
+    (ts: number): string => {
+      if (!ts) return t('Unknown date');
+      const formatted = formatDateTime(ts, {
+        month: 'short',
+        day: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+      return formatted || t('Saved locally');
+    },
+    [formatDateTime, t]
+  );
 
   // Export & Preview Settings
   const [duration, setDuration] = useState<TimelapseDurationPreset>('30s');
@@ -265,6 +267,7 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
   useEffect(() => {
     if (!isOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
       const target = e.target as HTMLElement | null;
       const isTextInput =
         target &&
@@ -328,9 +331,9 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
     documentStoreActions.markDocumentDirty(documentId, true);
     if (next) {
       onCaptureNow?.();
-      showToast?.('Time-lapse recording enabled (saved locally)');
+      showToast?.(t('Time-lapse recording enabled (saved locally)'));
     } else {
-      showToast?.('Time-lapse recording paused');
+      showToast?.(t('Time-lapse recording paused'));
     }
   };
 
@@ -340,7 +343,7 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
     documentStoreActions.markDocumentDirty(documentId, true);
     setOpenDropdown(null);
     const label = CAPTURE_AREA_OPTIONS.find((o) => o.value === area)?.label ?? area;
-    showToast?.(`Capture area set to ${label}`);
+    showToast?.(t('Capture area set to {label}', { label: t(label) }));
   };
 
   const handleSelectCaptureResolution = (res: TimelapseCaptureResolution) => {
@@ -356,7 +359,7 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
     setIsFullscreen(false);
     await globalTimelapseManager.clearSession(documentId);
     documentStoreActions.markDocumentDirty(documentId, true);
-    showToast?.('Time-lapse recording cleared');
+    showToast?.(t('Time-lapse recording cleared'));
     if (activeTab === 'library') {
       void refreshStoredRecordings();
     }
@@ -371,13 +374,18 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
       cleanDocName
     );
     documentStoreActions.markDocumentDirty(documentId, true);
-    showToast?.(`Attached "${rec.documentName}" (${res.frameCount} frames)`);
+    showToast?.(
+      t('Attached "{name}" ({count} frames)', {
+        name: rec.documentName,
+        count: res.frameCount,
+      })
+    );
     setActiveTab('export');
   };
 
   const handleDeleteStoredRecording = async (rec: StoredRecordingSummary) => {
     await globalTimelapseManager.deleteStoredRecording(rec.recordingId);
-    showToast?.(`Deleted local recording "${rec.documentName}"`);
+    showToast?.(t('Deleted local recording "{name}"', { name: rec.documentName }));
     void refreshStoredRecordings();
   };
 
@@ -418,19 +426,23 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
         data: result.blob,
         suggestedName,
         mimeType: result.mimeType,
-        description: result.extension === '.mp4' ? 'MP4 Video' : 'WebM Video',
+        description: result.extension === '.mp4' ? t('MP4 Video') : t('WebM Video'),
         extensions: [result.extension],
         category: 'timelapse',
-        title: 'Save Time-lapse Video As',
+        title: t('Save Time-lapse Video As'),
       });
       if (saveRes.canceled) {
         return;
       }
       showToast?.(
-        `Exported ${result.durationSec.toFixed(1)}s time-lapse (${fps} FPS, ${result.extension})`
+        t('Exported {duration}s time-lapse ({fps} FPS, {ext})', {
+          duration: result.durationSec.toFixed(1),
+          fps,
+          ext: result.extension,
+        })
       );
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Time-lapse export failed');
+      setErrorMsg(err instanceof Error ? err.message : t('Time-lapse export failed'));
     } finally {
       setIsExporting(false);
     }
@@ -438,10 +450,10 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
 
   const storageLabel =
     stats.storageBackend === 'disk'
-      ? 'Local app storage'
+      ? t('Local app storage')
       : stats.storageBackend === 'indexeddb'
-        ? 'Browser storage'
-        : 'Session RAM';
+        ? t('Browser storage')
+        : t('Session RAM');
 
   const progressPct =
     player.totalTimelineFrames > 1
@@ -467,14 +479,14 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
           <div className="h-10 px-4 bg-ui-header border-b border-ui-subtle flex items-center justify-between shrink-0">
             <div className="flex items-center gap-2 font-medium text-ui-primary">
               <Film className="w-3.5 h-3.5 text-ui-accent" />
-              <span id="timelapse-modal-title">Time-lapse Studio</span>
+              <span id="timelapse-modal-title">{t('Time-lapse Studio')}</span>
             </div>
             <button
               type="button"
               onClick={onClose}
               disabled={isExporting}
-              aria-label="Close"
-              title="Close (Esc)"
+              aria-label={t('Close')}
+              title={t('Close (Esc)')}
               className="w-6 h-6 rounded-ui-sm flex items-center justify-center text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover transition-colors cursor-pointer disabled:opacity-40"
             >
               <X className="w-3.5 h-3.5" />
@@ -491,7 +503,7 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
               <div className="flex items-end gap-2.5">
                 {/* Capture Area Dropdown */}
                 <div className="relative">
-                  <span className="block text-[10px] text-ui-muted mb-1">Capture</span>
+                  <span className="block text-[10px] text-ui-muted mb-1">{t('Capture')}</span>
                   <button
                     type="button"
                     disabled={!documentId || isExporting}
@@ -506,7 +518,7 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
                         : 'border-ui-default hover:border-ui-strong'
                     }`}
                   >
-                    <span>{activeAreaMeta.label}</span>
+                    <span>{t(activeAreaMeta.label)}</span>
                     <ChevronDown
                       className={`w-3 h-3 text-ui-muted transition-transform ${
                         openDropdown === 'capture' ? 'rotate-180' : ''
@@ -517,7 +529,7 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
                   {openDropdown === 'capture' && (
                     <div
                       role="listbox"
-                      aria-label="Capture area"
+                      aria-label={t('Capture area')}
                       className="absolute left-0 top-full mt-1 w-64 z-30 bg-ui-floating border border-ui-strong rounded-ui-md shadow-ui-popover p-1 space-y-0.5"
                     >
                       {CAPTURE_AREA_OPTIONS.map((opt) => {
@@ -540,10 +552,10 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
                             </span>
                             <span className="min-w-0">
                               <span className="block text-xs font-medium leading-tight">
-                                {opt.label}
+                                {t(opt.label)}
                               </span>
                               <span className="block text-[10px] text-ui-muted leading-snug mt-0.5">
-                                {opt.description}
+                                {t(opt.description)}
                               </span>
                             </span>
                           </button>
@@ -555,7 +567,7 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
 
                 {/* Maximum Capture Resolution Dropdown */}
                 <div className="relative">
-                  <span className="block text-[10px] text-ui-muted mb-1">Maximum</span>
+                  <span className="block text-[10px] text-ui-muted mb-1">{t('Maximum')}</span>
                   <button
                     type="button"
                     disabled={!documentId || isExporting}
@@ -581,7 +593,7 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
                   {openDropdown === 'max-size' && (
                     <div
                       role="listbox"
-                      aria-label="Maximum capture resolution"
+                      aria-label={t('Maximum capture resolution')}
                       className="absolute left-0 top-full mt-1 w-32 z-30 bg-ui-floating border border-ui-strong rounded-ui-md shadow-ui-popover p-1 space-y-0.5"
                     >
                       {CAPTURE_RES_OPTIONS.map((opt) => {
@@ -626,12 +638,12 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
                   {stats.enabled ? (
                     <>
                       <Square className="w-3 h-3 fill-current" />
-                      <span>Pause Recording</span>
+                      <span>{t('Pause Recording')}</span>
                     </>
                   ) : (
                     <>
                       <Circle className="w-3 h-3 text-ui-danger fill-ui-danger" />
-                      <span>{stats.frameCount > 0 ? 'Continue Recording' : 'Record'}</span>
+                      <span>{stats.frameCount > 0 ? t('Continue Recording') : t('Record')}</span>
                     </>
                   )}
                 </button>
@@ -640,7 +652,7 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
                   type="button"
                   disabled={!documentId || !stats.enabled || isExporting}
                   onClick={() => onCaptureNow?.()}
-                  title="Capture keyframe now"
+                  title={t('Capture keyframe now')}
                   className="h-7 px-2 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-default text-ui-secondary hover:text-ui-primary transition-colors cursor-pointer disabled:opacity-35"
                 >
                   <Camera className="w-3.5 h-3.5" />
@@ -650,7 +662,7 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
                   type="button"
                   disabled={!documentId || stats.frameCount === 0 || isExporting}
                   onClick={handleClear}
-                  title="Clear recorded keyframes"
+                  title={t('Clear recorded keyframes')}
                   className="h-7 px-2 rounded-ui-sm bg-ui-control hover:bg-ui-danger/15 border border-ui-subtle hover:border-ui-danger/40 text-ui-muted hover:text-ui-danger transition-colors cursor-pointer disabled:opacity-35"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
@@ -667,16 +679,23 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
                   }`}
                 />
                 <span className="text-ui-secondary font-medium truncate max-w-[180px]">
-                  {cleanDocName}
+                  {td(cleanDocName)}
                 </span>
                 <span className="font-ui-mono tabular-nums">
-                  · {stats.frameCount} frame{stats.frameCount === 1 ? '' : 's'} ·{' '}
-                  {formatTimelapseBytes(stats.storageBytes)}
+                  ·{' '}
+                  {stats.frameCount === 1
+                    ? t('{count} frame', { count: 1 })
+                    : t('{count} frames', { count: stats.frameCount })}{' '}
+                  · {formatTimelapseBytes(stats.storageBytes)}
                 </span>
               </div>
               <div className="flex items-center gap-1.5 text-[10px] text-ui-muted">
                 <HardDrive className="w-3 h-3 text-ui-accent" />
-                <span>{storageLabel} · resumes automatically after restart</span>
+                <span>
+                  {t('{storage} · resumes automatically after restart', {
+                    storage: storageLabel,
+                  })}
+                </span>
               </div>
             </div>
           </div>
@@ -693,33 +712,36 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
                       ref={player.modalCanvasRef}
                       onClick={player.togglePlay}
                       onDoubleClick={() => setIsFullscreen(true)}
-                      title="Click to Play/Pause · Double-click for Full-Screen"
+                      title={t('Click to Play/Pause · Double-click for Full-Screen')}
                       className="max-h-full max-w-full object-contain cursor-pointer"
                     />
                     {/* Top-left info badge */}
                     <div className="absolute top-2 left-2 px-2 py-0.5 rounded-ui-xs bg-black/65 text-white/90 text-[10px] font-ui-mono tabular-nums pointer-events-none">
                       {player.outputDims.width}×{player.outputDims.height} · {fps} FPS
-                      {watermark.enabled ? ' · WM' : ''}
+                      {watermark.enabled ? ` · ${t('WM')}` : ''}
                     </div>
                     {/* Top-right Full-Screen Trigger */}
                     <button
                       type="button"
                       onClick={() => setIsFullscreen(true)}
-                      aria-label="View in full-screen"
-                      title="Full-Screen Preview (F)"
+                      aria-label={t('View in full-screen')}
+                      title={t('Full-Screen Preview (F)')}
                       className="absolute top-2 right-2 px-2 py-1 rounded-ui-sm bg-black/65 hover:bg-black/85 text-white text-[10px] flex items-center gap-1 cursor-pointer transition-colors"
                     >
                       <Maximize2 className="w-3 h-3" />
-                      <span>Full-screen</span>
+                      <span>{t('Full-screen')}</span>
                     </button>
                   </>
                 ) : (
                   <div className="text-[11px] text-ui-muted text-center px-6 space-y-1.5">
                     <Film className="w-6 h-6 mx-auto text-ui-disabled" />
-                    <div className="text-ui-secondary font-medium">No time-lapse frames yet</div>
+                    <div className="text-ui-secondary font-medium">
+                      {t('No time-lapse frames yet')}
+                    </div>
                     <div>
-                      Click <span className="text-ui-primary font-medium">Record</span> and draw
-                      strokes to capture keyframes automatically in external storage.
+                      {t(
+                        'Click Record and draw strokes to capture keyframes automatically in external storage.'
+                      )}
                     </div>
                   </div>
                 )}
@@ -728,7 +750,7 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
               {/* Direct In-App Preview Interval Switcher (15s / 30s / 60s / 2m / Full / Custom) */}
               <div className="flex flex-wrap items-center justify-between gap-2 bg-ui-header rounded-ui-md border border-ui-subtle px-2.5 py-1.5">
                 <span className="text-[10px] uppercase tracking-wider text-ui-muted">
-                  Preview clip
+                  {t('Preview clip')}
                 </span>
                 <div className="flex items-center gap-1 flex-wrap">
                   {DURATION_OPTIONS.map((opt) => (
@@ -743,7 +765,7 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
                           : 'bg-ui-control text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover'
                       }`}
                     >
-                      {opt.label}
+                      {opt.value === 'full' ? tc('timelapse', opt.label) : t(opt.label)}
                     </button>
                   ))}
                   {duration === 'custom' && (
@@ -759,10 +781,14 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
                             Math.max(2, Math.min(600, Number(e.target.value) || 30))
                           )
                         }
-                        aria-label="Custom duration seconds"
+                        onKeyDown={(e) => {
+                          e.stopPropagation();
+                          if (isImeComposing(e)) return;
+                        }}
+                        aria-label={t('Custom duration seconds')}
                         className="w-12 h-5 px-1 rounded-ui-xs bg-ui-input border border-ui-default text-[10px] font-ui-mono text-ui-primary text-right"
                       />
-                      <span className="text-[10px] text-ui-muted">s</span>
+                      <span className="text-[10px] text-ui-muted">{tc('unit', 's')}</span>
                     </div>
                   )}
                 </div>
@@ -776,7 +802,7 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
                   </span>
                   <input
                     type="range"
-                    aria-label="Time-lapse preview timeline"
+                    aria-label={t('Time-lapse preview timeline')}
                     disabled={stats.frameCount === 0}
                     min={0}
                     max={Math.max(0, player.totalTimelineFrames - 1)}
@@ -801,7 +827,7 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
                       type="button"
                       disabled={stats.frameCount === 0}
                       onClick={player.restart}
-                      title="Jump to start"
+                      title={t('Jump to start')}
                       className="p-1 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-ui-secondary hover:text-ui-primary cursor-pointer disabled:opacity-35"
                     >
                       <SkipBack className="w-3 h-3" />
@@ -810,7 +836,7 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
                       type="button"
                       disabled={stats.frameCount === 0}
                       onClick={() => player.stepBy(-1)}
-                      title="Previous frame (Left Arrow)"
+                      title={t('Previous frame (Left Arrow)')}
                       className="p-1 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-ui-secondary hover:text-ui-primary cursor-pointer disabled:opacity-35"
                     >
                       <ChevronLeft className="w-3 h-3" />
@@ -819,18 +845,18 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
                       type="button"
                       disabled={stats.frameCount <= 1}
                       onClick={player.togglePlay}
-                      title="Play / Pause (Space)"
+                      title={t('Play / Pause (Space)')}
                       className="px-2.5 py-1 rounded-ui-sm bg-ui-control-active hover:bg-ui-control-hover border border-ui-default text-ui-primary flex items-center gap-1 text-[11px] font-medium cursor-pointer disabled:opacity-35"
                     >
                       {player.isPlaying ? (
                         <>
                           <Pause className="w-3 h-3" />
-                          <span>Pause</span>
+                          <span>{t('Pause')}</span>
                         </>
                       ) : (
                         <>
                           <Play className="w-3 h-3" />
-                          <span>Play</span>
+                          <span>{t('Play')}</span>
                         </>
                       )}
                     </button>
@@ -838,7 +864,7 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
                       type="button"
                       disabled={stats.frameCount === 0}
                       onClick={() => player.stepBy(1)}
-                      title="Next frame (Right Arrow)"
+                      title={t('Next frame (Right Arrow)')}
                       className="p-1 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-ui-secondary hover:text-ui-primary cursor-pointer disabled:opacity-35"
                     >
                       <ChevronRight className="w-3 h-3" />
@@ -846,7 +872,7 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
                     <button
                       type="button"
                       onClick={() => setLoop((l) => !l)}
-                      title={loop ? 'Loop playback on' : 'Loop playback off'}
+                      title={loop ? t('Loop playback on') : t('Loop playback off')}
                       className={`p-1 rounded-ui-sm border cursor-pointer transition-colors ${
                         loop
                           ? 'bg-ui-accent-subtle border-ui-accent-border text-ui-accent'
@@ -858,7 +884,7 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
                     <button
                       type="button"
                       onClick={handleCycleSpeed}
-                      title="Preview playback speed"
+                      title={t('Preview playback speed')}
                       className="px-1.5 py-0.5 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-[10px] font-ui-mono tabular-nums text-ui-secondary cursor-pointer"
                     >
                       {playbackSpeed}×
@@ -868,14 +894,17 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
                   <div className="flex items-center gap-2">
                     <span className="text-[10px] font-ui-mono tabular-nums text-ui-muted">
                       {stats.frameCount > 0
-                        ? `Key ${Math.min(player.currentSourceFrameIndex + 1, stats.frameCount)}/${stats.frameCount}`
+                        ? t('Key {current}/{total}', {
+                            current: Math.min(player.currentSourceFrameIndex + 1, stats.frameCount),
+                            total: stats.frameCount,
+                          })
                         : '0/0'}
                     </span>
                     <button
                       type="button"
                       disabled={stats.frameCount === 0}
                       onClick={() => setIsFullscreen(true)}
-                      title="Full-Screen Preview (F)"
+                      title={t('Full-Screen Preview (F)')}
                       className="p-1 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-default text-ui-primary cursor-pointer disabled:opacity-35"
                     >
                       <Maximize2 className="w-3 h-3" />
@@ -899,7 +928,7 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
                   }`}
                 >
                   <SlidersHorizontal className="w-3 h-3" />
-                  <span>Export</span>
+                  <span>{t('Export')}</span>
                 </button>
                 <button
                   type="button"
@@ -911,7 +940,7 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
                   }`}
                 >
                   <Stamp className="w-3 h-3" />
-                  <span>Watermark</span>
+                  <span>{t('Watermark')}</span>
                   {watermark.enabled && (
                     <span className="w-1.5 h-1.5 rounded-full bg-ui-accent" />
                   )}
@@ -926,7 +955,7 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
                   }`}
                 >
                   <FolderClock className="w-3 h-3" />
-                  <span>Library</span>
+                  <span>{t('Library')}</span>
                 </button>
               </div>
 
@@ -960,7 +989,7 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
 
                       <div className="space-y-1">
                         <label className="text-[10px] uppercase tracking-wider text-ui-muted block">
-                          Quality
+                          {t('Quality')}
                         </label>
                         <div className="grid grid-cols-4 gap-0.5 bg-ui-input border border-ui-subtle p-0.5 rounded-ui-sm">
                           {QUALITY_OPTIONS.map((q) => (
@@ -975,7 +1004,7 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
                                   : 'text-ui-muted hover:text-ui-primary'
                               }`}
                             >
-                              {q.label}
+                              {t(q.label)}
                             </button>
                           ))}
                         </div>
@@ -985,7 +1014,7 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
                     {/* Export Resolution */}
                     <div className="space-y-1">
                       <label className="text-[10px] uppercase tracking-wider text-ui-muted block">
-                        Export Resolution
+                        {t('Export Resolution')}
                       </label>
                       <div className="grid grid-cols-4 gap-1 bg-ui-input border border-ui-subtle p-0.5 rounded-ui-sm">
                         {EXPORT_RES_OPTIONS.map((res) => (
@@ -1009,7 +1038,7 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
                     {/* Aspect Ratio */}
                     <div className="space-y-1">
                       <label className="text-[10px] uppercase tracking-wider text-ui-muted block">
-                        Aspect Ratio
+                        {t('Aspect Ratio')}
                       </label>
                       <div className="grid grid-cols-5 gap-0.5 bg-ui-input border border-ui-subtle p-0.5 rounded-ui-sm">
                         {ASPECT_RATIO_OPTIONS.map((ar) => (
@@ -1024,7 +1053,7 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
                                 : 'text-ui-muted hover:text-ui-primary'
                             }`}
                           >
-                            {ar.label}
+                            {ar.value === 'original' ? t(ar.label) : ar.label}
                           </button>
                         ))}
                       </div>
@@ -1033,7 +1062,7 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
                     {/* Letterbox Backdrop */}
                     <div className="space-y-1">
                       <label className="text-[10px] uppercase tracking-wider text-ui-muted block">
-                        Letterbox Backdrop
+                        {t('Letterbox Backdrop')}
                       </label>
                       <div className="grid grid-cols-4 gap-1 bg-ui-input border border-ui-subtle p-0.5 rounded-ui-sm">
                         {(
@@ -1055,13 +1084,13 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
                                 : 'text-ui-muted hover:text-ui-primary'
                             }`}
                           >
-                            {bg.label}
+                            {tc('backdrop', bg.label)}
                           </button>
                         ))}
                       </div>
                       {backgroundMode === 'custom' && (
                         <div className="flex items-center justify-between bg-ui-header border border-ui-subtle rounded-ui-sm px-2.5 py-1 mt-1">
-                          <span className="text-[10px] text-ui-muted">Background color</span>
+                          <span className="text-[10px] text-ui-muted">{t('Background color')}</span>
                           <div className="flex items-center gap-1.5">
                             <span className="text-[10px] font-ui-mono text-ui-secondary uppercase">
                               {customBgColor}
@@ -1083,17 +1112,17 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
                       <div className="flex items-center justify-between bg-ui-header border border-ui-subtle px-2.5 py-2 rounded-ui-sm">
                         <div>
                           <div className="text-[11px] text-ui-primary font-medium">
-                            Native FFmpeg (.mp4)
+                            {t('Native FFmpeg (.mp4)')}
                           </div>
                           <div className="text-[10px] text-ui-muted">
-                            Fast H.264 encode with watermark &amp; CRF quality
+                            {t('Fast H.264 encode with watermark & CRF quality')}
                           </div>
                         </div>
                         <ToggleSwitch
                           checked={preferFfmpeg}
                           onChange={setPreferFfmpeg}
                           disabled={isExporting}
-                          aria-label="Use native FFmpeg encoder"
+                          aria-label={t('Use native FFmpeg encoder')}
                         />
                       </div>
                     )}
@@ -1107,13 +1136,16 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
                       <div className="flex items-center gap-2 min-w-0">
                         <Stamp className="w-3.5 h-3.5 text-ui-accent shrink-0" />
                         <div className="min-w-0">
-                          <div className="text-[11px] text-ui-primary font-medium">Watermark</div>
+                          <div className="text-[11px] text-ui-primary font-medium">{t('Watermark')}</div>
                           <div className="text-[10px] text-ui-muted truncate">
                             {watermark.enabled
                               ? watermark.mode === 'image'
-                                ? 'Custom logo enabled'
-                                : `"${watermark.text || 'Text'}" · ${watermark.position}`
-                              : 'Off — click to add text or logo'}
+                                ? t('Custom logo enabled')
+                                : t('"{text}" · {position}', {
+                                    text: watermark.text || t('Text'),
+                                    position: td(watermark.position),
+                                  })
+                              : t('Off — click to add text or logo')}
                           </div>
                         </div>
                       </div>
@@ -1135,13 +1167,14 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
                   <div className="space-y-2.5">
                     <div className="flex items-center justify-between">
                       <div className="text-[10px] text-ui-muted leading-snug">
-                        Saved locally outside your <span className="font-ui-mono">.ink</span>{' '}
-                        files so projects stay fast &amp; lightweight.
+                        {t(
+                          'Saved locally outside your .ink files so projects stay fast & lightweight.'
+                        )}
                       </div>
                       <button
                         type="button"
                         onClick={() => void refreshStoredRecordings()}
-                        title="Refresh local recordings"
+                        title={t('Refresh local recordings')}
                         className="p-1 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-ui-muted hover:text-ui-primary cursor-pointer shrink-0"
                       >
                         <RefreshCw
@@ -1152,7 +1185,7 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
 
                     {storedRecordings.length === 0 ? (
                       <div className="py-8 text-center text-[11px] text-ui-muted bg-ui-header/50 rounded-ui-md border border-ui-subtle">
-                        No locally stored recordings found yet.
+                        {t('No locally stored recordings found yet.')}
                       </div>
                     ) : (
                       <div className="space-y-1.5">
@@ -1174,13 +1207,14 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
                                   </span>
                                   {isCurrent && (
                                     <span className="px-1 py-0.2 rounded-ui-xs bg-ui-accent text-ui-accent-contrast text-[9px] font-semibold">
-                                      Active
+                                      {t('Active')}
                                     </span>
                                   )}
                                 </div>
                                 <div className="text-[10px] font-ui-mono tabular-nums text-ui-muted">
-                                  {rec.frameCount} frames · {formatTimelapseBytes(rec.totalBytes)} ·{' '}
-                                  {formatRelativeDate(rec.updatedAt)}
+                                  {t('{count} frames', { count: rec.frameCount })} ·{' '}
+                                  {formatTimelapseBytes(rec.totalBytes)} ·{' '}
+                                  {formatRecordedDate(rec.updatedAt)}
                                 </div>
                               </div>
                               <div className="flex items-center gap-1 shrink-0">
@@ -1191,14 +1225,14 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
                                     onClick={() => void handleAttachRecording(rec)}
                                     className="px-2 py-1 rounded-ui-xs bg-ui-control hover:bg-ui-control-hover border border-ui-default text-[10px] text-ui-primary cursor-pointer"
                                   >
-                                    Load
+                                    {t('Load')}
                                   </button>
                                 )}
                                 <button
                                   type="button"
                                   disabled={isExporting}
                                   onClick={() => void handleDeleteStoredRecording(rec)}
-                                  title="Delete recording from local storage"
+                                  title={t('Delete recording from local storage')}
                                   className="p-1 rounded-ui-xs bg-ui-control hover:bg-ui-danger/15 border border-ui-subtle text-ui-muted hover:text-ui-danger cursor-pointer"
                                 >
                                   <Trash2 className="w-3 h-3" />
@@ -1226,7 +1260,11 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
             <div className="px-4 py-2 bg-ui-header border-t border-ui-subtle space-y-1 shrink-0">
               <div className="flex items-center justify-between text-[10px] text-ui-muted">
                 <span>
-                  Encoding {player.outputDims.width}×{player.outputDims.height} @ {fps} FPS...
+                  {t('Encoding {width}×{height} @ {fps} FPS...', {
+                    width: player.outputDims.width,
+                    height: player.outputDims.height,
+                    fps,
+                  })}
                 </span>
                 <span className="font-ui-mono tabular-nums">
                   {Math.round(exportProgress * 100)}%
@@ -1244,9 +1282,14 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
           {/* Footer */}
           <div className="px-4 py-2.5 bg-ui-header border-t border-ui-subtle flex flex-wrap items-center justify-between gap-2 shrink-0">
             <div className="text-[10px] font-ui-mono tabular-nums text-ui-muted">
-              Output: {player.outputDims.width}×{player.outputDims.height} · {fps} FPS ·{' '}
-              {player.totalDurationSec.toFixed(1)}s · {quality}
-              {ffmpegAvailable && preferFfmpeg ? ' · MP4' : ' · WebM'}
+              {t('Output: {width}×{height} · {fps} FPS · {duration}s · {quality} · {format}', {
+                width: player.outputDims.width,
+                height: player.outputDims.height,
+                fps,
+                duration: player.totalDurationSec.toFixed(1),
+                quality: td(quality, 'timelapseQuality'),
+                format: ffmpegAvailable && preferFfmpeg ? 'MP4' : 'WebM',
+              })}
             </div>
 
             <div className="flex items-center gap-2">
@@ -1256,7 +1299,7 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
                 disabled={isExporting}
                 className="px-3.5 py-1.5 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-default text-ui-primary font-medium transition-colors cursor-pointer disabled:opacity-40"
               >
-                Close
+                {t('Close')}
               </button>
               <button
                 type="button"
@@ -1267,12 +1310,12 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
                 {isExporting ? (
                   <>
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    <span>Exporting...</span>
+                    <span>{t('Exporting...')}</span>
                   </>
                 ) : (
                   <>
                     <Download className="w-3.5 h-3.5" />
-                    <span>Export Video</span>
+                    <span>{t('Export Video')}</span>
                   </>
                 )}
               </button>

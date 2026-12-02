@@ -3,15 +3,17 @@ import {
   Bug,
   FilePlus,
   FolderOpen,
+  Globe,
   Plus,
   Search,
   Star,
   X,
 } from 'lucide-react';
+import { uiStoreActions, useUiStore } from '../stores';
+import { isImeComposing, useI18n } from '../i18n';
 import type { CanvasColorMode, NewCanvasOptions } from '../types/editor';
 import type { ChromeStyle, DensityPreset } from '../types/appearance';
 import { ThemePreset } from '../types/settings';
-import { useUiStore } from '../stores';
 import {
   RecentDocument,
   formatFileSize,
@@ -121,25 +123,6 @@ function formatExtensionTag(doc: RecentDocument): string {
   return clean || 'INK';
 }
 
-function formatShortDate(timestamp?: number): string {
-  if (!timestamp || !Number.isFinite(timestamp)) return '';
-  const diffMs = Date.now() - timestamp;
-  if (diffMs < 60_000) return 'Just now';
-  if (diffMs < 3_600_000) return `${Math.floor(diffMs / 60_000)}m ago`;
-  if (diffMs < 86_400_000) return `${Math.floor(diffMs / 3_600_000)}h ago`;
-  const days = Math.floor(diffMs / 86_400_000);
-  if (days === 1) return 'Yesterday';
-  if (days < 7) return `${days}d ago`;
-  try {
-    return new Date(timestamp).toLocaleDateString(undefined, {
-      month: 'short',
-      day: 'numeric',
-    });
-  } catch {
-    return '';
-  }
-}
-
 const DENSITY_LAYOUT: Record<
   DensityPreset,
   {
@@ -177,6 +160,7 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
   onSelectRecentDocument,
   showToast,
 }) => {
+  const { lang, t, td } = useI18n();
   const appearance = useUiStore((s) => s.appSettings.appearance);
   const density: DensityPreset = appearance.density ?? 'balanced';
   const chromeStyle: ChromeStyle = appearance.chromeStyle ?? 'hairline';
@@ -203,7 +187,7 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
       return;
     }
     onCreateQuickCanvas({
-      name: `${preset.label}*`,
+      name: `${td(preset.label)}*`,
       width: preset.width,
       height: preset.height,
       dpi: preset.dpi,
@@ -223,7 +207,11 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
     setDocuments((prev) =>
       prev.map((d) => (d.id === doc.id ? { ...d, isStarred: newStarred } : d))
     );
-    showToast(newStarred ? `Pinned "${doc.title}"` : `Unpinned "${doc.title}"`);
+    showToast(
+      newStarred
+        ? t('Pinned "{title}"', { title: doc.title })
+        : t('Unpinned "{title}"', { title: doc.title })
+    );
   };
 
   const handleOpenDelete = (doc: RecentDocument, e: React.MouseEvent) => {
@@ -237,7 +225,7 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
     await removeRecentDocument(doc.id);
     setDocuments((prev) => prev.filter((d) => d.id !== doc.id));
     setDeleteTargetDoc(null);
-    showToast(`Removed "${doc.title}"`);
+    showToast(t('Removed "{title}"', { title: doc.title }));
   };
 
   const handlePermanentDelete = async (doc: RecentDocument) => {
@@ -245,7 +233,9 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
     const result = await permanentlyDeleteDocument(doc);
     setDocuments((prev) => prev.filter((d) => d.id !== doc.id));
     setDeleteTargetDoc(null);
-    showToast(result.success ? `Deleted "${doc.title}"` : 'Removed from list');
+    showToast(
+      result.success ? t('Deleted "{title}"', { title: doc.title }) : t('Removed from list')
+    );
   };
 
   const cleanQuery = searchQuery.trim().toLowerCase();
@@ -338,7 +328,7 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
                 </span>
               </div>
               <h1 className="text-[14px] font-medium tracking-[-0.01em] text-ui-primary truncate mt-0.5 leading-tight">
-                {trimmedName ? `Welcome back, ${trimmedName}` : 'Studio Workspace'}
+                {trimmedName ? t('Welcome back, {name}', { name: trimmedName }) : t('Studio Workspace')}
               </h1>
             </div>
           </div>
@@ -351,15 +341,21 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search projects..."
-                aria-label="Search recent documents"
+                onKeyDown={(e) => {
+                  if (isImeComposing(e)) return;
+                  if (e.key === 'Escape' && searchQuery) {
+                    setSearchQuery('');
+                  }
+                }}
+                placeholder={t('Search projects...')}
+                aria-label={t('Search recent documents')}
                 className="w-full h-[var(--ui-control-height)] pl-8 pr-7 text-[11.5px] bg-ui-input border border-ui-subtle hover:border-ui-default focus:border-ui-focus rounded-ui-sm text-ui-primary placeholder:text-ui-muted transition-colors"
               />
               {searchQuery && (
                 <button
                   type="button"
                   onClick={() => setSearchQuery('')}
-                  aria-label="Clear search"
+                  aria-label={t('Clear search')}
                   className="absolute right-2 top-1/2 -translate-y-1/2 text-ui-muted hover:text-ui-primary cursor-pointer"
                 >
                   <X className="w-3 h-3" />
@@ -374,7 +370,7 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
               className={`ui-icon-stroke h-[var(--ui-control-height)] flex items-center gap-1.5 px-3 bg-ui-accent text-ui-accent-contrast text-[11.5px] font-medium transition-opacity hover:opacity-90 cursor-pointer shrink-0 ${primaryBtnChrome}`}
             >
               <FilePlus className="w-3.5 h-3.5" />
-              <span>New Canvas</span>
+              <span>{t('New Canvas')}</span>
             </button>
 
             <button
@@ -384,11 +380,29 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
               className={`ui-icon-stroke h-[var(--ui-control-height)] flex items-center gap-1.5 px-3 text-[11.5px] font-medium text-ui-primary transition-colors cursor-pointer shrink-0 ${secondaryBtnChrome}`}
             >
               <FolderOpen className="w-3.5 h-3.5 text-ui-icon-muted" />
-              <span>Open File</span>
+              <span>{t('Open File')}</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="welcome-language-toggle"
+              onClick={() => {
+                const next = lang === 'ja' ? 'en' : 'ja';
+                uiStoreActions.setLanguage(next);
+                showToast(
+                  next === 'ja' ? '表示言語を日本語に変更しました' : 'Language changed to English'
+                );
+              }}
+              title={lang === 'ja' ? 'Switch to English' : '日本語に切り替え'}
+              aria-label={lang === 'ja' ? 'Switch language to English' : '表示言語を日本語に切り替え'}
+              className={`ui-icon-stroke h-[var(--ui-control-height)] flex items-center gap-1 px-2 text-[11px] font-medium text-ui-secondary hover:text-ui-primary transition-colors cursor-pointer shrink-0 ${secondaryBtnChrome}`}
+            >
+              <Globe className="w-3.5 h-3.5 text-ui-icon-muted" />
+              <span>{lang === 'ja' ? 'EN' : '日本語'}</span>
             </button>
 
             <nav
-              aria-label="Community and project links"
+              aria-label={t('Community and project links')}
               data-testid="welcome-social-links"
               data-chrome-style={chromeStyle}
               className={socialGroupChrome}
@@ -404,8 +418,8 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
                     e.preventDefault();
                     void openExternalUrl(link.url);
                   }}
-                  title={link.title}
-                  aria-label={link.title}
+                  title={td(link.title)}
+                  aria-label={td(link.title)}
                   className={socialItemChrome}
                 >
                   {link.renderIcon(socialIconSize)}
@@ -419,13 +433,13 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
       {/* Main Atelier Content */}
       <main className={`max-w-5xl w-full mx-auto flex-1 flex flex-col ${layout.containerPad} ${layout.sectionGap}`}>
         {/* 1. Quick-Start Canvas Strip */}
-        <section aria-label="Quick-Start Canvases" className="space-y-2.5">
+        <section aria-label={t('Quick-Start Canvases')} className="space-y-2.5">
           <div className="flex items-center justify-between border-b border-ui-subtle pb-1.5">
             <h2 className="text-[10.5px] font-medium uppercase tracking-[0.08em] text-ui-muted">
-              Quick-Start Sheets
+              {t('Quick-Start Sheets')}
             </h2>
             <span className="text-[10px] font-ui-mono tabular-nums text-ui-muted">
-              1-click canvas
+              {t('1-click canvas')}
             </span>
           </div>
 
@@ -468,7 +482,7 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
 
                   {/* Title & Exact Technical Spec */}
                   <div className="text-[11.5px] font-medium text-ui-primary truncate leading-tight">
-                    {preset.label}
+                    {td(preset.label)}
                   </div>
                   <div className="text-[10px] font-ui-mono tabular-nums text-ui-muted mt-0.5 truncate">
                     {preset.width} × {preset.height} · {preset.dpi}dpi
@@ -490,10 +504,10 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
                 </div>
               </div>
               <div className="text-[11.5px] font-medium text-ui-primary truncate leading-tight">
-                Custom...
+                {t('Custom...')}
               </div>
               <div className="text-[10px] font-ui-mono tabular-nums text-ui-muted mt-0.5 truncate">
-                Size, DPI &amp; mode
+                {t('Size, DPI & mode')}
               </div>
             </button>
           </div>
@@ -501,12 +515,12 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
 
         {/* 2. Pinned / Starred Projects */}
         {starredDocs.length > 0 && (
-          <section aria-label="Pinned Projects" className="space-y-2.5">
+          <section aria-label={t('Pinned Projects')} className="space-y-2.5">
             <div className="flex items-center justify-between border-b border-ui-subtle pb-1.5">
               <div className="flex items-center gap-1.5">
                 <Star className="w-3 h-3 text-ui-warning fill-current" />
                 <h2 className="text-[10.5px] font-medium uppercase tracking-[0.08em] text-ui-muted">
-                  Pinned
+                  {t('Pinned')}
                 </h2>
               </div>
               <span className="text-[10px] font-ui-mono tabular-nums text-ui-muted">
@@ -532,13 +546,15 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
         )}
 
         {/* 3. Recent Projects Gallery */}
-        <section aria-label="Recent Projects" className="space-y-2.5 flex-1 flex flex-col">
+        <section aria-label={t('Recent Projects')} className="space-y-2.5 flex-1 flex flex-col">
           <div className="flex items-center justify-between border-b border-ui-subtle pb-1.5">
             <h2 className="text-[10.5px] font-medium uppercase tracking-[0.08em] text-ui-muted">
-              Recent Projects
+              {t('Recent Projects')}
             </h2>
             <span className="text-[10px] font-ui-mono tabular-nums text-ui-muted">
-              {filtered.length} {filtered.length === 1 ? 'file' : 'files'}
+              {filtered.length === 1
+                ? t('{n} file', { n: filtered.length })
+                : t('{n} files', { n: filtered.length })}
             </span>
           </div>
 
@@ -553,12 +569,14 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
                 <span className="w-4 h-px bg-ui-subtle" />
               </div>
               <p className="text-xs font-medium text-ui-primary">
-                {cleanQuery ? `No projects matching "${searchQuery.trim()}"` : 'Your drafting table is clear'}
+                {cleanQuery
+                  ? t('No projects matching "{query}"', { query: searchQuery.trim() })
+                  : t('Your drafting table is clear')}
               </p>
               <p className="text-[11px] text-ui-muted mt-1 max-w-sm">
                 {cleanQuery
-                  ? 'Try a different filename or clear the search filter.'
-                  : 'Pick a quick-start sheet above or open an existing .ink, .psd, or image file.'}
+                  ? t('Try a different filename or clear the search filter.')
+                  : t('Pick a quick-start sheet above or open an existing .ink, .psd, or image file.')}
               </p>
               <div className="flex items-center gap-2 mt-4">
                 {cleanQuery ? (
@@ -567,7 +585,7 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
                     onClick={() => setSearchQuery('')}
                     className="h-[var(--ui-control-height)] px-3 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-[11px] text-ui-primary transition-colors cursor-pointer"
                   >
-                    Clear Filter
+                    {t('Clear Filter')}
                   </button>
                 ) : (
                   <>
@@ -577,7 +595,7 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
                       className="h-[var(--ui-control-height)] flex items-center gap-1.5 px-3 rounded-ui-sm bg-ui-accent text-ui-accent-contrast text-[11px] font-medium hover:opacity-90 transition-opacity cursor-pointer"
                     >
                       <FilePlus className="w-3.5 h-3.5" />
-                      <span>New Canvas</span>
+                      <span>{t('New Canvas')}</span>
                     </button>
                     <button
                       type="button"
@@ -585,7 +603,7 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
                       className="h-[var(--ui-control-height)] flex items-center gap-1.5 px-3 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-[11px] text-ui-primary transition-colors cursor-pointer"
                     >
                       <FolderOpen className="w-3.5 h-3.5 text-ui-icon-muted" />
-                      <span>Open File</span>
+                      <span>{t('Open File')}</span>
                     </button>
                   </>
                 )}
@@ -617,10 +635,10 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
           className={`mt-auto flex flex-wrap items-center justify-between gap-2 ${footerChrome}`}
         >
           <span className="text-[10px] font-ui-mono text-ui-muted">
-            Ink Studio · Free &amp; Open Source
+            {t('Ink Studio · Free & Open Source')}
           </span>
           <nav
-            aria-label="Community and support links"
+            aria-label={t('Community and support links')}
             className="flex flex-wrap items-center gap-1"
           >
             {COMMUNITY_LINKS.map((link) => (
@@ -634,11 +652,11 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
                   e.preventDefault();
                   void openExternalUrl(link.url);
                 }}
-                title={link.title}
+                title={td(link.title)}
                 className={footerLinkChrome}
               >
                 {link.renderIcon('w-3 h-3 shrink-0')}
-                <span>{link.label}</span>
+                <span>{td(link.label)}</span>
               </a>
             ))}
             <a
@@ -650,11 +668,11 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
                 e.preventDefault();
                 void openExternalUrl(GITHUB_ISSUES_URL);
               }}
-              title="Report a bug or request a feature on GitHub"
+              title={t('Report a bug or request a feature on GitHub')}
               className={footerLinkChrome}
             >
               <Bug className="w-3 h-3 shrink-0" />
-              <span>Issues</span>
+              <span>{t('Issues')}</span>
             </a>
           </nav>
         </footer>
@@ -691,8 +709,9 @@ const DocCard: React.FC<DocCardProps> = ({
   onToggleStar,
   onDelete,
 }) => {
+  const { t, formatRelativeTime } = useI18n();
   const extTag = formatExtensionTag(doc);
-  const dateLabel = formatShortDate(doc.lastOpened);
+  const dateLabel = formatRelativeTime(doc.lastOpened);
   const hasDimensions =
     typeof doc.width === 'number' &&
     doc.width > 0 &&
@@ -705,6 +724,7 @@ const DocCard: React.FC<DocCardProps> = ({
       tabIndex={0}
       onClick={onSelect}
       onKeyDown={(e) => {
+        if (isImeComposing(e)) return;
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();
           onSelect();
@@ -747,8 +767,16 @@ const DocCard: React.FC<DocCardProps> = ({
           <button
             type="button"
             onClick={onToggleStar}
-            title={doc.isStarred ? `Unpin ${doc.title}` : `Pin ${doc.title}`}
-            aria-label={doc.isStarred ? `Unpin ${doc.title}` : `Pin ${doc.title}`}
+            title={
+              doc.isStarred
+                ? t('Unpin {title}', { title: doc.title })
+                : t('Pin {title}', { title: doc.title })
+            }
+            aria-label={
+              doc.isStarred
+                ? t('Unpin {title}', { title: doc.title })
+                : t('Pin {title}', { title: doc.title })
+            }
             aria-pressed={doc.isStarred}
             className={`w-5 h-5 rounded-ui-xs bg-ui-floating border border-ui-subtle flex items-center justify-center cursor-pointer transition-opacity ${
               doc.isStarred
@@ -761,8 +789,8 @@ const DocCard: React.FC<DocCardProps> = ({
           <button
             type="button"
             onClick={onDelete}
-            title={`Remove ${doc.title}`}
-            aria-label={`Remove ${doc.title}`}
+            title={t('Remove {title}', { title: doc.title })}
+            aria-label={t('Remove {title}', { title: doc.title })}
             className="w-5 h-5 rounded-ui-xs bg-ui-floating border border-ui-subtle text-ui-muted hover:text-ui-danger flex items-center justify-center opacity-0 group-hover:opacity-100 focus:opacity-100 cursor-pointer transition-opacity"
           >
             <X className="w-3 h-3" />

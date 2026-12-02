@@ -9,6 +9,7 @@ import {
   HistoryActionType,
   CanvasColorMode,
   DirtyRect,
+  DocumentStateDelta,
   LayerItem,
   LayerTreeDelta,
   TileDelta,
@@ -59,6 +60,11 @@ export type ApplyLayerTreeDeltaFn = (
   addedLayers: LayerItem[];
 };
 
+export type ApplyDocumentStateDeltaFn = (
+  delta: DocumentStateDelta,
+  direction: 'undo' | 'redo'
+) => void;
+
 export type PushHistoryStepFn = (
   actionType: HistoryActionType,
   label: string,
@@ -71,7 +77,8 @@ export type PushHistoryStepFn = (
   peerId?: string | number,
   strokeId?: string,
   isMaskEdit?: boolean,
-  layerTreeDelta?: LayerTreeDelta
+  layerTreeDelta?: LayerTreeDelta,
+  documentStateDelta?: DocumentStateDelta
 ) => void;
 
 export interface UseCanvasDrawingProps {
@@ -94,6 +101,7 @@ export interface UseCanvasDrawingProps {
   layers?: LayerItem[];
   onUpdateLayerThumbnail: (layerId: string, immediate?: boolean) => void;
   onApplyLayerTreeDelta?: ApplyLayerTreeDeltaFn;
+  onApplyDocumentStateDelta?: ApplyDocumentStateDeltaFn;
   isMaskMode?: boolean;
   onUpdateMaskThumbnail?: (
     layerId: string,
@@ -136,6 +144,9 @@ export function applySelectionCanvasClip(
 ): void {
   if (!sel) return;
   if (sel.type === 'rect') {
+    if (!Number.isFinite(sel.bounds.width) || !Number.isFinite(sel.bounds.height) || sel.bounds.width <= 0 || sel.bounds.height <= 0) {
+      return;
+    }
     ctx.beginPath();
     ctx.rect(sel.bounds.x, sel.bounds.y, sel.bounds.width, sel.bounds.height);
     ctx.clip();

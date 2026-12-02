@@ -74,6 +74,7 @@ import {
   subViewPointToImagePixel,
 } from '../utils/subViewEngine';
 import { clampNavigatorSplitRatio, computePerceptualLuminanceByte } from '../utils/valueCheck';
+import { isImeComposing, t as translate, tc as translateCtx, useI18n } from '../i18n';
 
 export type { PixelCoord };
 export { subViewPointToImagePixel, computeSubViewFitZoom };
@@ -154,7 +155,7 @@ function readLocalImageFile(
       const img = new Image();
       img.onload = () => {
         resolve({
-          name: file.name || 'Reference',
+          name: file.name || translateCtx('subView', 'Reference'),
           src: dataUrl,
           width: img.naturalWidth || img.width || 1,
           height: img.naturalHeight || img.height || 1,
@@ -235,6 +236,7 @@ type LiveCardPatch = {
 
 export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
   ({ colorMode = 'color', themePreset = 'modern' }) => {
+    const { t, tc } = useI18n();
     const items = useSubViewStore((s) => s.items);
     const activeId = useSubViewStore((s) => s.activeId);
     const viewMode = useSubViewStore((s) => s.viewMode);
@@ -502,7 +504,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
           if (cancelled) return;
           sourceCanvasMapRef.current.delete(itemId);
           if (activeItemRef.current?.id === itemId) {
-            setLoadError('Failed to decode image');
+            setLoadError(translate('Failed to decode image'));
           }
           setSourceVersion((v) => v + 1);
         };
@@ -920,7 +922,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
           try {
             loaded.push(await readLocalImageFile(file));
           } catch {
-            setLoadError(`Could not load "${file.name}"`);
+            setLoadError(t('Could not load "{name}"', { name: file.name }));
           }
         }
         if (loaded.length > 0) {
@@ -943,13 +945,13 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
           subViewStoreActions.addImages(loaded, { dropBoardPoint });
         }
       },
-      []
+      [t]
     );
 
     const handlePasteFromClipboard = useCallback(async () => {
       setLoadError(null);
       if (typeof navigator === 'undefined' || !navigator.clipboard?.read) {
-        setLoadError('Use Ctrl+V while hovering References to paste an image');
+        setLoadError(t('Use Ctrl+V while hovering References to paste an image'));
         return;
       }
       try {
@@ -957,22 +959,24 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
         const files: File[] = [];
         let idx = 1;
         for (const clipItem of clipItems) {
-          const imgType = clipItem.types.find((t) => t.startsWith('image/'));
+          const imgType = clipItem.types.find((mt) => mt.startsWith('image/'));
           if (imgType) {
             const blob = await clipItem.getType(imgType);
             const ext = imgType.split('/')[1]?.replace(/[^a-z0-9]/gi, '') || 'png';
-            files.push(new File([blob], `Clipboard ${idx++}.${ext}`, { type: imgType }));
+            files.push(
+              new File([blob], `${t('Clipboard {n}', { n: idx++ })}.${ext}`, { type: imgType })
+            );
           }
         }
         if (files.length === 0) {
-          setLoadError('No image found in clipboard');
+          setLoadError(t('No image found in clipboard'));
           return;
         }
         await handleFilesSelected(files);
       } catch {
-        setLoadError('Clipboard image read blocked — press Ctrl+V over References');
+        setLoadError(t('Clipboard image read blocked — press Ctrl+V over References'));
       }
-    }, [handleFilesSelected]);
+    }, [handleFilesSelected, t]);
 
     // Clipboard Ctrl+V listener scoped to when the References panel is hovered or focused
     useEffect(() => {
@@ -1008,9 +1012,9 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
         const loaded = await readLocalImageFile(file);
         subViewStoreActions.replaceImageSrc(item.id, loaded.src, loaded.width, loaded.height);
       } catch {
-        setLoadError(`Could not load "${file.name}"`);
+        setLoadError(t('Could not load "{name}"', { name: file.name }));
       }
-    }, []);
+    }, [t]);
 
     // Viewport control actions (board camera in Board mode, active image in Single mode)
     const handleSubZoomBy = useCallback((factor: number) => {
@@ -1115,6 +1119,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
         return;
       }
       const onKeyDown = (e: KeyboardEvent) => {
+        if (isImeComposing(e)) return;
         const tag = (e.target as HTMLElement | null)?.tagName;
         if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
         if (e.code === 'Space' || e.key === ' ') setIsSpaceHeld(true);
@@ -1772,7 +1777,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
               type="button"
               data-testid="subview-add-btn"
               onClick={() => fileInputRef.current?.click()}
-              title="Import Reference Image(s)"
+              title={t('Import Reference Image(s)')}
               className={`${btnBase} w-5 shrink-0`}
             >
               <Plus className="w-3 h-3" />
@@ -1781,7 +1786,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
               type="button"
               data-testid="subview-paste-btn"
               onClick={() => void handlePasteFromClipboard()}
-              title="Paste Reference from Clipboard (Ctrl+V while hovering)"
+              title={t('Paste Reference from Clipboard (Ctrl+V while hovering)')}
               className={`${btnBase} w-5 shrink-0`}
             >
               <ClipboardPaste className="w-3 h-3" />
@@ -1791,7 +1796,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
               data-testid="subview-prev-btn"
               disabled={items.length <= 1}
               onClick={() => subViewStoreActions.stepActive(-1)}
-              title="Previous Reference"
+              title={t('Previous Reference')}
               className={`${btnBase} w-4 shrink-0`}
             >
               <ChevronLeft className="w-3 h-3" />
@@ -1807,7 +1812,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
               data-testid="subview-next-btn"
               disabled={items.length <= 1}
               onClick={() => subViewStoreActions.stepActive(1)}
-              title="Next Reference"
+              title={t('Next Reference')}
               className={`${btnBase} w-4 shrink-0`}
             >
               <ChevronRight className="w-3 h-3" />
@@ -1817,7 +1822,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
           {/* PureRef Board vs Single Focus Mode Toggle */}
           <div
             role="group"
-            aria-label="Reference View Mode"
+            aria-label={t('Reference View Mode')}
             className="flex items-center rounded-ui-xs bg-ui-input border border-ui-subtle p-[1px] shrink-0"
           >
             <button
@@ -1825,7 +1830,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
               data-testid="subview-mode-board"
               aria-pressed={viewMode === 'board'}
               onClick={() => subViewStoreActions.setViewMode('board')}
-              title="PureRef Board Mode (multiple simultaneous references in one zoomable & rotatable area)"
+              title={t('PureRef Board Mode (multiple simultaneous references in one zoomable & rotatable area)')}
               className={`h-4 px-1 rounded-[2px] text-[9px] flex items-center gap-0.5 transition-colors cursor-pointer ${
                 viewMode === 'board'
                   ? 'bg-ui-accent-subtle text-ui-accent font-medium'
@@ -1833,14 +1838,14 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
               }`}
             >
               <LayoutGrid className="w-2.5 h-2.5" />
-              <span>Board</span>
+              <span>{t('Board')}</span>
             </button>
             <button
               type="button"
               data-testid="subview-mode-single"
               aria-pressed={viewMode === 'single'}
               onClick={() => subViewStoreActions.setViewMode('single')}
-              title="Single Focus Mode (cycle one reference at a time)"
+              title={t('Single Focus Mode (cycle one reference at a time)')}
               className={`h-4 px-1 rounded-[2px] text-[9px] flex items-center gap-0.5 transition-colors cursor-pointer ${
                 viewMode === 'single'
                   ? 'bg-ui-accent-subtle text-ui-accent font-medium'
@@ -1859,7 +1864,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
               disabled={!activeItem}
               onClick={() => subViewStoreActions.toggleShowPalette()}
               aria-pressed={showPalette}
-              title="Extract Dominant Color Palette"
+              title={t('Extract Dominant Color Palette')}
               className={`${btnBase} w-5 ${showPalette && activeItem ? btnActive : ''}`}
             >
               <Palette className="w-3 h-3" />
@@ -1870,7 +1875,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
               disabled={items.length === 0}
               onClick={() => subViewStoreActions.toggleShowList()}
               aria-pressed={showList}
-              title="Reference List"
+              title={t('Reference List')}
               className={`${btnBase} w-5 ${showList && items.length > 0 ? btnActive : ''}`}
             >
               <List className="w-3 h-3" />
@@ -1880,7 +1885,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
               data-testid="subview-delete-btn"
               disabled={!activeItem}
               onClick={() => activeItem && subViewStoreActions.removeImage(activeItem.id)}
-              title="Remove Current Reference"
+              title={t('Remove Current Reference')}
               className={`${btnBase} w-5 hover:text-ui-danger`}
             >
               <Trash2 className="w-3 h-3" />
@@ -1934,14 +1939,14 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
                         grayscale: !item.grayscale,
                       });
                     }}
-                    title={item.grayscale ? 'Disable Card B/W' : 'Per-Card B/W'}
+                    title={item.grayscale ? t('Disable Card B/W') : t('Per-Card B/W')}
                     className={`px-1 h-4 rounded-ui-xs text-[8.5px] font-ui-mono cursor-pointer ${
                       item.grayscale
                         ? 'bg-ui-accent-subtle text-ui-accent'
                         : 'text-ui-muted hover:text-ui-primary'
                     }`}
                   >
-                    BW
+                    {t('BW')}
                   </button>
                   {viewMode === 'board' && (
                     <button
@@ -1952,7 +1957,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
                           locked: !item.locked,
                         });
                       }}
-                      title={item.locked ? 'Unlock Card' : 'Lock Card Position'}
+                      title={item.locked ? t('Unlock Card') : t('Lock Card Position')}
                       className={`w-4 h-4 flex items-center justify-center rounded-ui-xs cursor-pointer ${
                         item.locked
                           ? 'text-ui-warning'
@@ -1975,7 +1980,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
             {items.length > 1 && (
               <div className="flex items-center justify-between pt-0.5 mt-0.5 border-t border-ui-subtle px-0.5">
                 <span className="text-[9px] text-ui-muted" data-testid="subview-active-name">
-                  {activeItem?.name || 'No reference'}
+                  {activeItem?.name || t('No reference')}
                 </span>
                 <button
                   type="button"
@@ -1983,7 +1988,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
                   onClick={() => subViewStoreActions.clearAll()}
                   className="text-[9px] text-ui-muted hover:text-ui-danger transition-colors cursor-pointer"
                 >
-                  Clear All
+                  {t('Clear All')}
                 </button>
               </div>
             )}
@@ -1996,7 +2001,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
             data-testid="subview-palette-strip"
             className="shrink-0 px-1.5 py-1 border-b border-ui-subtle bg-ui-input flex items-center gap-1"
           >
-            <span className="text-[9px] text-ui-muted shrink-0">Key</span>
+            <span className="text-[9px] text-ui-muted shrink-0">{t('Key')}</span>
             <div className="flex items-center gap-1 flex-1 min-w-0">
               {extractedSwatches.length > 0 ? (
                 extractedSwatches.map((sw) => (
@@ -2008,13 +2013,16 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
                       setSampledHex(sw.hex);
                       toolStoreActions.setPrimaryColor(sw.hex, true, colorMode);
                     }}
-                    title={`${sw.hex.toUpperCase()} · Value ${sw.luminance}% (Click to pick)`}
+                    title={t('{hex} · Value {percent}% (Click to pick)', {
+                      hex: sw.hex.toUpperCase(),
+                      percent: sw.luminance,
+                    })}
                     style={{ backgroundColor: sw.hex }}
                     className="flex-1 h-4 min-w-[14px] rounded-ui-xs border border-ui-strong/60 hover:scale-110 transition-transform cursor-pointer"
                   />
                 ))
               ) : (
-                <span className="text-[9px] text-ui-muted italic">No swatches</span>
+                <span className="text-[9px] text-ui-muted italic">{t('No swatches')}</span>
               )}
             </div>
           </div>
@@ -2062,7 +2070,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
                   data-testid="subview-bw-toggle"
                   aria-pressed={isBwActive}
                   onClick={() => subViewStoreActions.toggleGrayscale()}
-                  title="Toggle Perceptual Black & White Value Study (Shortcut: G)"
+                  title={t('Toggle Perceptual Black & White Value Study (Shortcut: G)')}
                   className={`h-4 px-1.5 rounded-ui-xs text-[9.5px] font-medium flex items-center gap-1 transition-colors cursor-pointer ${
                     isBwActive
                       ? 'bg-ui-accent text-ui-accent-contrast'
@@ -2070,7 +2078,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
                   }`}
                 >
                   <Contrast className="w-2.5 h-2.5" />
-                  <span>B/W</span>
+                  <span>{t('B/W')}</span>
                 </button>
 
                 {/* Split Color | B/W Curtain Toggle */}
@@ -2079,7 +2087,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
                   data-testid="subview-split-bw-toggle"
                   aria-pressed={studyFilter.splitBw}
                   onClick={() => subViewStoreActions.toggleSplitBw()}
-                  title="Split Compare: Color | Perceptual B/W"
+                  title={t('Split Compare: Color | Perceptual B/W')}
                   className={`h-4 px-1 rounded-ui-xs text-[9px] flex items-center justify-center transition-colors cursor-pointer ${
                     studyFilter.splitBw
                       ? 'bg-ui-accent-subtle text-ui-accent ring-1 ring-inset ring-ui-accent-border'
@@ -2095,14 +2103,14 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
                   data-testid="subview-value-steps"
                   aria-pressed={studyFilter.valueSteps > 0}
                   onClick={() => subViewStoreActions.cycleValueSteps()}
-                  title="Light & Shape Study Value Grouping (Off → 2-Value Notan → 3-Value → 5-Value)"
+                  title={t('Light & Shape Study Value Grouping (Off → 2-Value Notan → 3-Value → 5-Value)')}
                   className={`h-4 px-1 rounded-ui-xs text-[9px] font-ui-mono tabular-nums flex items-center justify-center transition-colors cursor-pointer ${
                     studyFilter.valueSteps > 0
                       ? 'bg-ui-accent-subtle text-ui-accent ring-1 ring-inset ring-ui-accent-border'
                       : 'text-ui-icon-muted hover:text-ui-primary hover:bg-ui-control-hover'
                   }`}
                 >
-                  {VALUE_STEP_LABELS[studyFilter.valueSteps]}
+                  {t(VALUE_STEP_LABELS[studyFilter.valueSteps])}
                 </button>
 
                 {/* Squint Blur Toggle */}
@@ -2111,7 +2119,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
                   data-testid="subview-squint-toggle"
                   aria-pressed={studyFilter.squintBlur}
                   onClick={() => subViewStoreActions.toggleSquintBlur()}
-                  title="Squint Blur (Simplify fine details to read big shapes & masses)"
+                  title={t('Squint Blur (Simplify fine details to read big shapes & masses)')}
                   className={`h-4 px-1 rounded-ui-xs text-[9px] flex items-center justify-center transition-colors cursor-pointer ${
                     studyFilter.squintBlur
                       ? 'bg-ui-accent-subtle text-ui-accent ring-1 ring-inset ring-ui-accent-border'
@@ -2127,7 +2135,9 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
                   data-testid="subview-grid-toggle"
                   aria-pressed={studyFilter.gridMode !== 'none'}
                   onClick={() => subViewStoreActions.cycleGridMode()}
-                  title={`Proportional Grid Overlay: ${GRID_MODE_LABELS[studyFilter.gridMode]} (Click to cycle)`}
+                  title={t('Proportional Grid Overlay: {mode} (Click to cycle)', {
+                    mode: t(GRID_MODE_LABELS[studyFilter.gridMode]),
+                  })}
                   className={`h-4 px-1 rounded-ui-xs text-[9px] font-ui-mono flex items-center gap-0.5 transition-colors cursor-pointer ${
                     studyFilter.gridMode !== 'none'
                       ? 'bg-ui-accent-subtle text-ui-accent ring-1 ring-inset ring-ui-accent-border'
@@ -2146,7 +2156,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
                   data-testid="subview-tone-toggle"
                   aria-pressed={showTonePopover || hasToneAdjust}
                   onClick={() => setShowTonePopover((p) => !p)}
-                  title="Light & Shape Study Settings (Notan Threshold, Brightness, Contrast)"
+                  title={t('Light & Shape Study Settings (Notan Threshold, Brightness, Contrast)')}
                   className={`h-4 w-4 rounded-ui-xs flex items-center justify-center transition-colors cursor-pointer ${
                     showTonePopover || hasToneAdjust
                       ? 'bg-ui-accent-subtle text-ui-accent'
@@ -2164,7 +2174,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
                   className="w-44 p-2 rounded-ui-md bg-ui-elevated/95 backdrop-blur-sm border border-ui-default shadow-ui-popover space-y-1.5 text-[10px]"
                 >
                   <div className="flex items-center justify-between">
-                    <span className="text-[9.5px] font-medium text-ui-primary">Light & Shape Study</span>
+                    <span className="text-[9.5px] font-medium text-ui-primary">{t('Light & Shape Study')}</span>
                     <button
                       type="button"
                       onClick={() => setShowTonePopover(false)}
@@ -2187,7 +2197,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
                             : 'bg-ui-input text-ui-secondary hover:text-ui-primary border border-ui-subtle'
                         }`}
                       >
-                        {steps === 0 ? 'Full' : `${steps}V`}
+                        {steps === 0 ? tc('subView', 'Full') : t(VALUE_STEP_LABELS[steps])}
                       </button>
                     ))}
                   </div>
@@ -2195,7 +2205,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
                   {studyFilter.valueSteps > 0 && (
                     <label className="block space-y-0.5">
                       <div className="flex justify-between text-[9px] text-ui-muted">
-                        <span>Notan Pivot</span>
+                        <span>{t('Notan Pivot')}</span>
                         <span className="font-ui-mono tabular-nums">{studyFilter.notanThreshold}</span>
                       </div>
                       <input
@@ -2216,7 +2226,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
 
                   <label className="block space-y-0.5">
                     <div className="flex justify-between text-[9px] text-ui-muted">
-                      <span>Brightness</span>
+                      <span>{t('Brightness')}</span>
                       <span className="font-ui-mono tabular-nums">
                         {studyFilter.brightness > 0
                           ? `+${studyFilter.brightness}`
@@ -2240,7 +2250,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
 
                   <label className="block space-y-0.5">
                     <div className="flex justify-between text-[9px] text-ui-muted">
-                      <span>Contrast</span>
+                      <span>{t('Contrast')}</span>
                       <span className="font-ui-mono tabular-nums">
                         {studyFilter.contrast > 0
                           ? `+${studyFilter.contrast}`
@@ -2267,14 +2277,14 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
                       type="button"
                       data-testid="subview-sample-tone-toggle"
                       onClick={() => subViewStoreActions.toggleSampleDisplayTone()}
-                      title="When enabled, eyedropper picks the filtered B/W or Notan tone instead of the original color"
+                      title={t('When enabled, eyedropper picks the filtered B/W or Notan tone instead of the original color')}
                       className={`text-[9px] px-1.5 py-0.5 rounded-ui-xs cursor-pointer transition-colors ${
                         sampleDisplayTone
                           ? 'bg-ui-accent-subtle text-ui-accent'
                           : 'text-ui-muted hover:text-ui-primary'
                       }`}
                     >
-                      {sampleDisplayTone ? 'Pick: Study Tone' : 'Pick: Original'}
+                      {sampleDisplayTone ? t('Pick: Study Tone') : t('Pick: Original')}
                     </button>
                     <button
                       type="button"
@@ -2282,7 +2292,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
                       onClick={() => subViewStoreActions.resetStudyFilter()}
                       className="text-[9px] text-ui-muted hover:text-ui-primary cursor-pointer"
                     >
-                      Reset
+                      {t('Reset')}
                     </button>
                   </div>
                 </div>
@@ -2294,16 +2304,16 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
           {items.length > 0 && studyFilter.splitBw && (
             <>
               <span className="pointer-events-none absolute bottom-1.5 left-1.5 z-10 px-1 py-[1px] rounded-ui-xs bg-ui-floating border border-ui-default text-[8px] font-ui-mono uppercase text-ui-primary">
-                CLR
+                {t('CLR')}
               </span>
               <span className="pointer-events-none absolute bottom-1.5 right-1.5 z-10 px-1 py-[1px] rounded-ui-xs bg-ui-floating border border-ui-default text-[8px] font-ui-mono uppercase text-ui-primary">
-                B/W
+                {t('B/W')}
               </span>
               <div
                 role="slider"
                 tabIndex={0}
                 data-testid="subview-split-handle"
-                aria-label="Reference Color and B/W Split Position"
+                aria-label={t('Reference Color and B/W Split Position')}
                 aria-valuemin={5}
                 aria-valuemax={95}
                 aria-valuenow={Math.round(studyFilter.splitRatio * 100)}
@@ -2316,7 +2326,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
                   subViewStoreActions.updateStudyFilter({ splitRatio: 0.5 }, true);
                 }}
                 style={{ left: `${splitLineLeft}px` }}
-                title="Drag to compare Color | B/W (Double-click to center)"
+                title={t('Drag to compare Color | B/W (Double-click to center)')}
                 className="absolute top-0 bottom-0 z-20 w-3 -ml-1.5 flex items-center justify-center cursor-ew-resize group"
               >
                 <div className="w-[1.5px] h-full bg-white/85 shadow-[0_0_2px_rgba(0,0,0,0.85)] group-hover:bg-ui-accent transition-colors" />
@@ -2345,14 +2355,14 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
                     grayscale: !activeItem.grayscale,
                   })
                 }
-                title="Toggle Per-Card B/W (independent of other references)"
+                title={t('Toggle Per-Card B/W (independent of other references)')}
                 className={`h-4 px-1 rounded-ui-xs text-[8.5px] font-ui-mono cursor-pointer transition-colors ${
                   activeItem.grayscale
                     ? 'bg-ui-accent text-ui-accent-contrast font-medium'
                     : 'text-ui-icon-muted hover:text-ui-primary hover:bg-ui-control-hover'
                 }`}
               >
-                BW
+                {t('BW')}
               </button>
               <button
                 type="button"
@@ -2363,7 +2373,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
                     boardFlipX: !activeItem.boardFlipX,
                   })
                 }
-                title="Flip Selected Reference Horizontally"
+                title={t('Flip Selected Reference Horizontally')}
                 className={`h-4 w-4 rounded-ui-xs flex items-center justify-center cursor-pointer transition-colors ${
                   activeItem.boardFlipX
                     ? 'bg-ui-accent-subtle text-ui-accent'
@@ -2381,7 +2391,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
                     boardFlipY: !activeItem.boardFlipY,
                   })
                 }
-                title="Flip Selected Reference Vertically"
+                title={t('Flip Selected Reference Vertically')}
                 className={`h-4 w-4 rounded-ui-xs flex items-center justify-center cursor-pointer transition-colors ${
                   activeItem.boardFlipY
                     ? 'bg-ui-accent-subtle text-ui-accent'
@@ -2398,7 +2408,9 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
                     activeItem.opacity > 0.85 ? 0.65 : activeItem.opacity > 0.45 ? 0.35 : 1;
                   subViewStoreActions.updateCardBoardProps(activeItem.id, { opacity: nextOp });
                 }}
-                title={`Card Opacity: ${Math.round(activeItem.opacity * 100)}% (Click to cycle)`}
+                title={t('Card Opacity: {percent}% (Click to cycle)', {
+                  percent: Math.round(activeItem.opacity * 100),
+                })}
                 className="h-4 px-1 rounded-ui-xs text-[8.5px] font-ui-mono tabular-nums text-ui-icon-muted hover:text-ui-primary hover:bg-ui-control-hover cursor-pointer"
               >
                 {`${Math.round(activeItem.opacity * 100)}%`}
@@ -2407,7 +2419,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
                 type="button"
                 data-testid="subview-card-front"
                 onClick={() => subViewStoreActions.bringCardToFront(activeItem.id)}
-                title="Bring Card to Front"
+                title={t('Bring Card to Front')}
                 className="h-4 w-4 rounded-ui-xs flex items-center justify-center text-ui-icon-muted hover:text-ui-primary hover:bg-ui-control-hover cursor-pointer"
               >
                 <BringToFront className="w-2.5 h-2.5" />
@@ -2416,7 +2428,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
                 type="button"
                 data-testid="subview-card-back"
                 onClick={() => subViewStoreActions.sendCardToBack(activeItem.id)}
-                title="Send Card to Back"
+                title={t('Send Card to Back')}
                 className="h-4 w-4 rounded-ui-xs flex items-center justify-center text-ui-icon-muted hover:text-ui-primary hover:bg-ui-control-hover cursor-pointer"
               >
                 <SendToBack className="w-2.5 h-2.5" />
@@ -2425,7 +2437,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
                 type="button"
                 data-testid="subview-card-duplicate"
                 onClick={() => subViewStoreActions.duplicateCard(activeItem.id)}
-                title="Duplicate Reference Card"
+                title={t('Duplicate Reference Card')}
                 className="h-4 w-4 rounded-ui-xs flex items-center justify-center text-ui-icon-muted hover:text-ui-primary hover:bg-ui-control-hover cursor-pointer"
               >
                 <Copy className="w-2.5 h-2.5" />
@@ -2439,7 +2451,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
                     locked: !activeItem.locked,
                   })
                 }
-                title={activeItem.locked ? 'Unlock Card' : 'Lock Card'}
+                title={activeItem.locked ? t('Unlock Card') : t('Lock Card')}
                 className={`h-4 w-4 rounded-ui-xs flex items-center justify-center cursor-pointer transition-colors ${
                   activeItem.locked
                     ? 'text-ui-warning bg-ui-warning/15'
@@ -2456,7 +2468,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
                 type="button"
                 data-testid="subview-card-focus"
                 onClick={() => handleFitSelectedCard(activeItem.id)}
-                title="Focus / Fit Selected Card"
+                title={t('Focus / Fit Selected Card')}
                 className="h-4 w-4 rounded-ui-xs flex items-center justify-center text-ui-icon-muted hover:text-ui-primary hover:bg-ui-control-hover cursor-pointer"
               >
                 <Focus className="w-2.5 h-2.5" />
@@ -2474,10 +2486,10 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
                 className="flex flex-col items-center gap-1 px-3 py-2 rounded-ui-sm border border-dashed border-ui-default hover:border-ui-accent text-ui-muted hover:text-ui-primary transition-colors cursor-pointer"
               >
                 <ImagePlus className="w-4 h-4 opacity-75" />
-                <span className="text-[10px]">Drop images, click +, or Ctrl+V</span>
+                <span className="text-[10px]">{t('Drop images, click +, or Ctrl+V')}</span>
               </button>
               <span className="text-[9px] text-ui-muted/80">
-                PureRef Board · Multi-ref · B/W & Notan Study
+                {t('PureRef Board · Multi-ref · B/W & Notan Study')}
               </span>
             </div>
           )}
@@ -2486,7 +2498,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
           {viewMode === 'single' && activeItem && !activeItem.src && (
             <div className="z-10 flex flex-col items-center gap-1 px-2 text-center">
               <span className="text-[10px] text-ui-secondary">
-                {activeItem.name} (reload file)
+                {t('{name} (reload file)', { name: activeItem.name })}
               </span>
               <button
                 type="button"
@@ -2494,7 +2506,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
                 className="h-5 px-2 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-[10px] text-ui-primary flex items-center gap-1 cursor-pointer transition-colors"
               >
                 <RefreshCw className="w-3 h-3" />
-                <span>Re-open</span>
+                <span>{t('Re-open')}</span>
               </button>
             </div>
           )}
@@ -2544,7 +2556,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
               data-testid="subview-zoom-out"
               disabled={items.length === 0}
               onClick={() => handleSubZoomBy(1 / 1.25)}
-              title="References Zoom Out"
+              title={t('References Zoom Out')}
               className={`${btnBase} w-5`}
             >
               <ZoomOut className="w-3 h-3" />
@@ -2554,7 +2566,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
               data-testid="subview-zoom-in"
               disabled={items.length === 0}
               onClick={() => handleSubZoomBy(1.25)}
-              title="References Zoom In"
+              title={t('References Zoom In')}
               className={`${btnBase} w-5`}
             >
               <ZoomIn className="w-3 h-3" />
@@ -2566,8 +2578,8 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
               onClick={handleSubFit}
               title={
                 viewMode === 'board'
-                  ? 'Fit All References & Reset Board View (Shortcut: F)'
-                  : 'Reset Reference View (Fit, 0°, Unflip)'
+                  ? t('Fit All References & Reset Board View (Shortcut: F)')
+                  : t('Reset Reference View (Fit, 0°, Unflip)')
               }
               className={`${btnBase} w-5`}
             >
@@ -2581,7 +2593,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
                   data-testid="subview-arrange-btn"
                   disabled={items.length === 0}
                   onClick={() => setShowArrangeMenu((p) => !p)}
-                  title="Auto-Arrange PureRef Board (Pack Grid, Row, Column)"
+                  title={t('Auto-Arrange PureRef Board (Pack Grid, Row, Column)')}
                   className={`${btnBase} w-5 ${showArrangeMenu ? btnActive : ''}`}
                 >
                   <LayoutGrid className="w-3 h-3" />
@@ -2598,7 +2610,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
                       className="flex items-center gap-1.5 px-1.5 py-1 rounded-ui-xs text-left hover:bg-ui-control-hover cursor-pointer"
                     >
                       <LayoutGrid className="w-3 h-3 text-ui-icon-muted" />
-                      <span>Pack Grid</span>
+                      <span>{t('Pack Grid')}</span>
                     </button>
                     <button
                       type="button"
@@ -2607,7 +2619,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
                       className="flex items-center gap-1.5 px-1.5 py-1 rounded-ui-xs text-left hover:bg-ui-control-hover cursor-pointer"
                     >
                       <Columns3 className="w-3 h-3 text-ui-icon-muted" />
-                      <span>Horizontal Strip</span>
+                      <span>{t('Horizontal Strip')}</span>
                     </button>
                     <button
                       type="button"
@@ -2616,7 +2628,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
                       className="flex items-center gap-1.5 px-1.5 py-1 rounded-ui-xs text-left hover:bg-ui-control-hover cursor-pointer"
                     >
                       <Rows3 className="w-3 h-3 text-ui-icon-muted" />
-                      <span>Vertical Stack</span>
+                      <span>{t('Vertical Stack')}</span>
                     </button>
                   </div>
                 )}
@@ -2631,7 +2643,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
               data-testid="subview-rotate-left"
               disabled={items.length === 0}
               onClick={() => handleSubRotateBy(-15)}
-              title="Rotate Left (-15°, or Shift+Wheel)"
+              title={t('Rotate Left (-15°, or Shift+Wheel)')}
               className={`${btnBase} w-5`}
             >
               <RotateCcw className="w-3 h-3" />
@@ -2641,7 +2653,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
               data-testid="subview-reset-rotation"
               disabled={items.length === 0}
               onClick={handleSubResetRotation}
-              title="Reset Rotation (0°)"
+              title={t('Reset Rotation (0°)')}
               className={`${btnBase} px-1 font-ui-mono tabular-nums`}
             >
               {`${Math.round(activeTransform?.rotation ?? 0)}°`}
@@ -2651,7 +2663,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
               data-testid="subview-rotate-right"
               disabled={items.length === 0}
               onClick={() => handleSubRotateBy(15)}
-              title="Rotate Right (+15°, or Shift+Wheel)"
+              title={t('Rotate Right (+15°, or Shift+Wheel)')}
               className={`${btnBase} w-5`}
             >
               <RotateCw className="w-3 h-3" />
@@ -2662,7 +2674,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
               disabled={items.length === 0}
               aria-pressed={Boolean(activeTransform?.flipX)}
               onClick={handleSubToggleFlipX}
-              title="Flip View Horizontally (Shortcut: H)"
+              title={t('Flip View Horizontally (Shortcut: H)')}
               className={`${btnBase} w-5 ${activeTransform?.flipX ? btnActive : ''}`}
             >
               <FlipHorizontal className="w-3 h-3" />
@@ -2678,7 +2690,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
                   data-testid="subview-tool-select"
                   aria-pressed={boardTool === 'select'}
                   onClick={() => subViewStoreActions.setBoardTool('select')}
-                  title="Arrange Cards (Drag cards to move, drag corners to resize, top handle to rotate; drag empty space to pan)"
+                  title={t('Arrange Cards (Drag cards to move, drag corners to resize, top handle to rotate; drag empty space to pan)')}
                   className={`${btnBase} w-5 ${boardTool === 'select' ? btnActive : ''}`}
                 >
                   <MousePointer2 className="w-3 h-3" />
@@ -2688,7 +2700,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
                   data-testid="subview-tool-pan"
                   aria-pressed={boardTool === 'pan'}
                   onClick={() => subViewStoreActions.setBoardTool('pan')}
-                  title="Pan Board (or hold Space / Middle-click anywhere)"
+                  title={t('Pan Board (or hold Space / Middle-click anywhere)')}
                   className={`${btnBase} w-5 ${boardTool === 'pan' ? btnActive : ''}`}
                 >
                   <Hand className="w-3 h-3" />
@@ -2700,11 +2712,11 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
                   onClick={() =>
                     subViewStoreActions.setBoardTool(boardTool === 'eyedrop' ? 'select' : 'eyedrop')
                   }
-                  title="Eyedropper Mode (Click any reference to pick color; Alt+Click works from any tool)"
+                  title={t('Eyedropper Mode (Click any reference to pick color; Alt+Click works from any tool)')}
                   className={`${btnBase} gap-0.5 px-1 ${boardTool === 'eyedrop' ? btnActive : ''}`}
                 >
                   <Pipette className="w-3 h-3" />
-                  <span>Pick</span>
+                  <span>{t('Pick')}</span>
                 </button>
               </>
             ) : (
@@ -2714,11 +2726,11 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
                   data-testid="subview-auto-eyedropper"
                   aria-pressed={autoEyedropper}
                   onClick={() => subViewStoreActions.toggleAutoEyedropper()}
-                  title="Switch to Eyedropper Automatically on Hover/Click (CSP mode)"
+                  title={t('Switch to Eyedropper Automatically on Hover/Click (CSP mode)')}
                   className={`${btnBase} gap-0.5 px-1 ${autoEyedropper ? btnActive : ''}`}
                 >
                   <Pipette className="w-3 h-3" />
-                  <span>Auto</span>
+                  <span>{t('Auto')}</span>
                 </button>
                 {!autoEyedropper && (
                   <button
@@ -2728,8 +2740,8 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
                     onClick={() => subViewStoreActions.setManualEyedropper(!manualEyedropper)}
                     title={
                       manualEyedropper
-                        ? 'Eyedropper Active (click for Pan)'
-                        : 'Pan Active (click for Eyedropper)'
+                        ? t('Eyedropper Active (click for Pan)')
+                        : t('Pan Active (click for Eyedropper)')
                     }
                     className={`${btnBase} w-5 ${manualEyedropper ? btnActive : ''}`}
                   >

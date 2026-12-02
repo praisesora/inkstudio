@@ -37,6 +37,7 @@ import {
   isExternalFileDrag,
   readTauriFileBytes,
 } from '../utils/fileDropImport';
+import { isImeComposing, useI18n } from '../i18n';
 
 export interface ColorSetsPanelProps {
   colorMode?: CanvasColorMode;
@@ -66,6 +67,7 @@ function clampPopoverPosition(
 
 export const ColorSetsPanel: React.FC<ColorSetsPanelProps> = React.memo(
   ({ colorMode = 'color', containerWidth = 224 }) => {
+    const { t, td } = useI18n();
     const sets = useColorSetsStore((s) => s.sets);
     const activeSetId = useColorSetsStore((s) => s.activeSetId);
     const columns = useColorSetsStore((s) => s.setsColumns);
@@ -123,6 +125,7 @@ export const ColorSetsPanel: React.FC<ColorSetsPanelProps> = React.memo(
         setSetMenuOpen(false);
       };
       const onKeyDown = (e: KeyboardEvent) => {
+        if (isImeComposing(e)) return;
         if (e.key === 'Escape') setSetMenuOpen(false);
       };
       window.addEventListener('mousedown', onPointerDown);
@@ -142,6 +145,7 @@ export const ColorSetsPanel: React.FC<ColorSetsPanelProps> = React.memo(
         setSwatchMenu(null);
       };
       const onKeyDown = (e: KeyboardEvent) => {
+        if (isImeComposing(e)) return;
         if (e.key === 'Escape') setSwatchMenu(null);
       };
       window.addEventListener('mousedown', onPointerDown);
@@ -169,16 +173,16 @@ export const ColorSetsPanel: React.FC<ColorSetsPanelProps> = React.memo(
 
     const beginCreateSet = useCallback(() => {
       setSetMenuOpen(false);
-      setEditValue(`Custom Set ${sets.length + 1}`);
+      setEditValue(t('Custom Set {n}', { n: sets.length + 1 }));
       setEditMode('create');
-    }, [sets.length]);
+    }, [sets.length, t]);
 
     const beginRenameSet = useCallback(() => {
       if (!activeSet) return;
       setSetMenuOpen(false);
-      setEditValue(activeSet.name);
+      setEditValue(td(activeSet.name));
       setEditMode('rename');
-    }, [activeSet]);
+    }, [activeSet, td]);
 
     const commitEdit = useCallback(() => {
       const trimmed = editValue.trim();
@@ -221,17 +225,19 @@ export const ColorSetsPanel: React.FC<ColorSetsPanelProps> = React.memo(
           data: json,
           suggestedName,
           mimeType: 'application/json',
-          description: 'Ink Studio Color Set',
+          description: t('Ink Studio Color Set'),
           extensions: ['.json'],
           category: 'color-set',
-          title: 'Save Color Set As',
+          title: t('Save Color Set As'),
         });
         if (res.canceled) return;
-        uiStoreActions.showToast(`Exported color set "${activeSet.name}"`);
+        uiStoreActions.showToast(
+          t('Exported color set "{name}"', { name: td(activeSet.name) })
+        );
       } catch {
-        uiStoreActions.showToast('Could not export color set.');
+        uiStoreActions.showToast(t('Could not export color set.'));
       }
-    }, [activeSet]);
+    }, [activeSet, t, td]);
 
     const importColorSetFiles = useCallback(async (files: File[]) => {
       if (files.length === 0) return;
@@ -241,13 +247,16 @@ export const ColorSetsPanel: React.FC<ColorSetsPanelProps> = React.memo(
           const result = await colorSetsStoreActions.importSetFile(files[0]);
           if (result.ok) {
             uiStoreActions.showToast(
-              `Imported "${result.set.name}" (${result.set.swatches.length} colors)`
+              t('Imported "{name}" ({count} colors)', {
+                name: td(result.set.name),
+                count: result.set.swatches.length,
+              })
             );
           } else {
-            uiStoreActions.showToast(result.error);
+            uiStoreActions.showToast(td(result.error));
           }
         } catch {
-          uiStoreActions.showToast('Failed to read color set file.');
+          uiStoreActions.showToast(t('Failed to read color set file.'));
         }
         return;
       }
@@ -276,16 +285,38 @@ export const ColorSetsPanel: React.FC<ColorSetsPanelProps> = React.memo(
       }
 
       if (importedCount === 1 && failedCount === 0) {
-        uiStoreActions.showToast(`Imported "${lastImportedName}" (${lastSwatchCount} colors)`);
-      } else if (importedCount > 0) {
-        const suffix = failedCount > 0 ? ` (${failedCount} skipped)` : '';
         uiStoreActions.showToast(
-          `Imported ${importedCount} color set${importedCount === 1 ? '' : 's'}${suffix}`
+          t('Imported "{name}" ({count} colors)', {
+            name: td(lastImportedName),
+            count: lastSwatchCount,
+          })
         );
+      } else if (importedCount > 0) {
+        if (failedCount > 0) {
+          uiStoreActions.showToast(
+            importedCount === 1
+              ? t('Imported {count} color set ({skipped} skipped)', {
+                  count: importedCount,
+                  skipped: failedCount,
+                })
+              : t('Imported {count} color sets ({skipped} skipped)', {
+                  count: importedCount,
+                  skipped: failedCount,
+                })
+          );
+        } else {
+          uiStoreActions.showToast(
+            importedCount === 1
+              ? t('Imported {count} color set', { count: importedCount })
+              : t('Imported {count} color sets', { count: importedCount })
+          );
+        }
       } else {
-        uiStoreActions.showToast(lastError || 'Failed to import color set files.');
+        uiStoreActions.showToast(
+          lastError ? td(lastError) : t('Failed to import color set files.')
+        );
       }
-    }, []);
+    }, [t, td]);
 
     const handleTriggerImport = useCallback(() => {
       setSetMenuOpen(false);
@@ -405,15 +436,33 @@ export const ColorSetsPanel: React.FC<ColorSetsPanelProps> = React.memo(
 
                 if (importedCount === 1 && failedCount === 0) {
                   uiStoreActions.showToast(
-                    `Imported "${lastImportedName}" (${lastSwatchCount} colors)`
+                    t('Imported "{name}" ({count} colors)', {
+                      name: td(lastImportedName),
+                      count: lastSwatchCount,
+                    })
                   );
                 } else if (importedCount > 0) {
-                  const suffix = failedCount > 0 ? ` (${failedCount} skipped)` : '';
-                  uiStoreActions.showToast(
-                    `Imported ${importedCount} color set${importedCount === 1 ? '' : 's'}${suffix}`
-                  );
+                  if (failedCount > 0) {
+                    uiStoreActions.showToast(
+                      importedCount === 1
+                        ? t('Imported {count} color set ({skipped} skipped)', {
+                            count: importedCount,
+                            skipped: failedCount,
+                          })
+                        : t('Imported {count} color sets ({skipped} skipped)', {
+                            count: importedCount,
+                            skipped: failedCount,
+                          })
+                    );
+                  } else {
+                    uiStoreActions.showToast(
+                      importedCount === 1
+                        ? t('Imported {count} color set', { count: importedCount })
+                        : t('Imported {count} color sets', { count: importedCount })
+                    );
+                  }
                 } else if (lastError) {
-                  uiStoreActions.showToast(lastError);
+                  uiStoreActions.showToast(td(lastError));
                 }
               })();
             }
@@ -432,7 +481,7 @@ export const ColorSetsPanel: React.FC<ColorSetsPanelProps> = React.memo(
         cancelled = true;
         unlisten?.();
       };
-    }, []);
+    }, [t, td]);
 
     const handleAddCurrentColor = useCallback(() => {
       if (!activeSet) return;
@@ -475,15 +524,18 @@ export const ColorSetsPanel: React.FC<ColorSetsPanelProps> = React.memo(
       []
     );
 
-    const handleCopyHex = useCallback((hex: string) => {
-      try {
-        void navigator.clipboard?.writeText(hex.toUpperCase());
-      } catch {
-        // Ignore clipboard errors in restricted environments
-      }
-      uiStoreActions.showToast(`Copied ${hex.toUpperCase()}`);
-      setSwatchMenu(null);
-    }, []);
+    const handleCopyHex = useCallback(
+      (hex: string) => {
+        try {
+          void navigator.clipboard?.writeText(hex.toUpperCase());
+        } catch {
+          // Ignore clipboard errors in restricted environments
+        }
+        uiStoreActions.showToast(t('Copied {hex}', { hex: hex.toUpperCase() }));
+        setSwatchMenu(null);
+      },
+      [t]
+    );
 
     const normalizedPrimary = primaryColor.toLowerCase();
     const swatchHeightClass = getSwatchHeightClass(columns);
@@ -514,14 +566,14 @@ export const ColorSetsPanel: React.FC<ColorSetsPanelProps> = React.memo(
         <div className="h-7 px-1.5 flex items-center gap-1 shrink-0 bg-ui-header border-b border-ui-subtle">
           <select
             data-testid="color-sets-selector"
-            aria-label="Active Color Set"
+            aria-label={t('Active Color Set')}
             value={activeSet?.id ?? ''}
             onChange={(e) => colorSetsStoreActions.selectSet(e.target.value)}
             className="flex-1 min-w-0 h-5 bg-ui-input text-ui-primary border border-ui-subtle hover:border-ui-default text-[11px] px-1.5 rounded-ui-xs cursor-pointer truncate"
           >
             {sets.map((set) => (
               <option key={set.id} value={set.id} className="bg-ui-elevated text-ui-primary">
-                {set.name}
+                {td(set.name)}
               </option>
             ))}
           </select>
@@ -531,8 +583,8 @@ export const ColorSetsPanel: React.FC<ColorSetsPanelProps> = React.memo(
             type="button"
             data-testid="color-sets-menu-btn"
             onClick={openSetMenu}
-            title="Color Set Actions"
-            aria-label="Color Set Actions"
+            title={t('Color Set Actions')}
+            aria-label={t('Color Set Actions')}
             aria-expanded={setMenuOpen}
             className="w-5 h-5 rounded-ui-xs flex items-center justify-center shrink-0 text-ui-icon-muted hover:text-ui-primary hover:bg-ui-control-hover transition-colors cursor-pointer"
           >
@@ -552,9 +604,10 @@ export const ColorSetsPanel: React.FC<ColorSetsPanelProps> = React.memo(
               type="text"
               value={editValue}
               maxLength={48}
-              placeholder={editMode === 'create' ? 'New set name...' : 'Set name...'}
+              placeholder={editMode === 'create' ? t('New set name...') : t('Set name...')}
               onChange={(e) => setEditValue(e.target.value)}
               onKeyDown={(e) => {
+                if (isImeComposing(e)) return;
                 if (e.key === 'Enter') {
                   e.preventDefault();
                   commitEdit();
@@ -569,14 +622,14 @@ export const ColorSetsPanel: React.FC<ColorSetsPanelProps> = React.memo(
               size="xs"
               data-testid="color-sets-name-confirm"
               onClick={commitEdit}
-              title="Confirm"
+              title={t('Confirm')}
               icon={<Check className="w-3 h-3 text-ui-success" />}
             />
             <IconButton
               size="xs"
               data-testid="color-sets-name-cancel"
               onClick={() => setEditMode(null)}
-              title="Cancel"
+              title={t('Cancel')}
               icon={<X className="w-3 h-3" />}
             />
           </div>
@@ -589,8 +642,11 @@ export const ColorSetsPanel: React.FC<ColorSetsPanelProps> = React.memo(
               type="button"
               data-testid="color-sets-add-swatch"
               onClick={handleAddCurrentColor}
-              title={`Add active color (${primaryColor.toUpperCase()}) to "${activeSet?.name ?? 'Set'}"`}
-              aria-label="Add current color to set"
+              title={t('Add active color ({hex}) to "{set}"', {
+                hex: primaryColor.toUpperCase(),
+                set: activeSet ? td(activeSet.name) : t('Set'),
+              })}
+              aria-label={t('Add current color to set')}
               className="h-4.5 px-1 rounded-ui-xs flex items-center gap-1 bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-ui-secondary hover:text-ui-primary transition-colors cursor-pointer shrink-0"
             >
               <span
@@ -609,12 +665,12 @@ export const ColorSetsPanel: React.FC<ColorSetsPanelProps> = React.memo(
 
           <label
             className="flex items-center gap-1 shrink-0 text-ui-muted"
-            title="Swatches per row (1–8)"
+            title={t('Swatches per row (1–8)')}
           >
             {!isNarrow && <LayoutGrid className="w-2.5 h-2.5 text-ui-icon-muted shrink-0" />}
             <select
               data-testid="color-sets-columns-select"
-              aria-label="Color Sets columns"
+              aria-label={t('Color Sets columns')}
               value={columns}
               onChange={(e) =>
                 colorSetsStoreActions.setSetsColumns(
@@ -636,13 +692,13 @@ export const ColorSetsPanel: React.FC<ColorSetsPanelProps> = React.memo(
         <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden p-1.5">
           {!activeSet || activeSet.swatches.length === 0 ? (
             <div className="h-full min-h-[72px] flex flex-col items-center justify-center gap-1.5 text-center px-2 text-ui-muted">
-              <span className="text-[11px]">Empty color set</span>
+              <span className="text-[11px]">{t('Empty color set')}</span>
               <button
                 type="button"
                 onClick={handleAddCurrentColor}
                 className="px-2 py-0.5 rounded-ui-xs bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-[10px] text-ui-primary cursor-pointer transition-colors"
               >
-                + Add {primaryColor.toUpperCase()}
+                {t('+ Add {hex}', { hex: primaryColor.toUpperCase() })}
               </button>
             </div>
           ) : (
@@ -655,8 +711,9 @@ export const ColorSetsPanel: React.FC<ColorSetsPanelProps> = React.memo(
               {activeSet.swatches.map((swatch, idx) => {
                 const isActive = swatch.hex.toLowerCase() === normalizedPrimary;
                 const isDragTarget = dragOverIndex === idx && dragIndex !== null && dragIndex !== idx;
-                const label = swatch.name
-                  ? `${swatch.name} (${swatch.hex.toUpperCase()})`
+                const swatchDisplayName = swatch.name ? td(swatch.name) : '';
+                const label = swatchDisplayName
+                  ? `${swatchDisplayName} (${swatch.hex.toUpperCase()})`
                   : swatch.hex.toUpperCase();
 
                 return (
@@ -669,7 +726,10 @@ export const ColorSetsPanel: React.FC<ColorSetsPanelProps> = React.memo(
                     data-active={isActive ? 'true' : undefined}
                     aria-label={label}
                     aria-pressed={isActive}
-                    title={`${label} — Click: Primary · Middle: Secondary · Right-click: Menu · Alt+Click: Remove`}
+                    title={t(
+                      '{label} — Click: Primary · Middle: Secondary · Right-click: Menu · Alt+Click: Remove',
+                      { label }
+                    )}
                     onClick={(e) => handleSwatchClick(e, swatch)}
                     onAuxClick={(e) => handleSwatchAuxClick(e, swatch)}
                     onContextMenu={(e) => handleSwatchContextMenu(e, swatch)}
@@ -739,7 +799,7 @@ export const ColorSetsPanel: React.FC<ColorSetsPanelProps> = React.memo(
                 className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm hover:bg-ui-control-hover cursor-pointer text-left"
               >
                 <FolderPlus className="w-3 h-3 text-ui-icon-muted" />
-                <span>New Color Set</span>
+                <span>{t('New Color Set')}</span>
               </button>
 
               <button
@@ -749,7 +809,7 @@ export const ColorSetsPanel: React.FC<ColorSetsPanelProps> = React.memo(
                 className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm hover:bg-ui-control-hover cursor-pointer text-left"
               >
                 <Pencil className="w-3 h-3 text-ui-icon-muted" />
-                <span>Rename Set</span>
+                <span>{t('Rename Set')}</span>
               </button>
 
               <button
@@ -759,7 +819,7 @@ export const ColorSetsPanel: React.FC<ColorSetsPanelProps> = React.memo(
                 className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm hover:bg-ui-control-hover cursor-pointer text-left"
               >
                 <Copy className="w-3 h-3 text-ui-icon-muted" />
-                <span>Duplicate Set</span>
+                <span>{t('Duplicate Set')}</span>
               </button>
 
               <div className="my-1 border-t border-ui-subtle" />
@@ -768,11 +828,11 @@ export const ColorSetsPanel: React.FC<ColorSetsPanelProps> = React.memo(
                 type="button"
                 data-testid="color-sets-action-import"
                 onClick={handleTriggerImport}
-                title="Import Color Set (.json, Clip Studio .cls, or .png palette)"
+                title={t('Import Color Set (.json, Clip Studio .cls, or .png palette)')}
                 className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm hover:bg-ui-control-hover cursor-pointer text-left"
               >
                 <Upload className="w-3 h-3 text-ui-icon-muted shrink-0" />
-                <span>Import Set (.json, .cls, .png)...</span>
+                <span>{t('Import Set (.json, .cls, .png)...')}</span>
               </button>
 
               <button
@@ -782,7 +842,7 @@ export const ColorSetsPanel: React.FC<ColorSetsPanelProps> = React.memo(
                 className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm hover:bg-ui-control-hover cursor-pointer text-left"
               >
                 <Download className="w-3 h-3 text-ui-icon-muted" />
-                <span>Export Set (JSON)...</span>
+                <span>{t('Export Set (JSON)...')}</span>
               </button>
 
               <div className="my-1 border-t border-ui-subtle" />
@@ -799,7 +859,7 @@ export const ColorSetsPanel: React.FC<ColorSetsPanelProps> = React.memo(
                 }`}
               >
                 <Trash2 className="w-3 h-3" />
-                <span>Delete Set</span>
+                <span>{t('Delete Set')}</span>
               </button>
             </div>,
             document.body
@@ -829,7 +889,7 @@ export const ColorSetsPanel: React.FC<ColorSetsPanelProps> = React.memo(
                   {swatchMenu.swatch.hex}
                 </span>
                 {swatchMenu.swatch.name && (
-                  <span className="truncate text-ui-secondary">· {swatchMenu.swatch.name}</span>
+                  <span className="truncate text-ui-secondary">· {td(swatchMenu.swatch.name)}</span>
                 )}
               </div>
               <div className="my-0.5 border-t border-ui-subtle" />
@@ -843,7 +903,7 @@ export const ColorSetsPanel: React.FC<ColorSetsPanelProps> = React.memo(
                 }}
                 className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm hover:bg-ui-control-hover cursor-pointer text-left"
               >
-                <span>Set Secondary Color</span>
+                <span>{t('Set Secondary Color')}</span>
               </button>
 
               <button
@@ -864,7 +924,7 @@ export const ColorSetsPanel: React.FC<ColorSetsPanelProps> = React.memo(
                 className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm hover:bg-ui-control-hover cursor-pointer text-left"
               >
                 <RefreshCw className="w-3 h-3 text-ui-icon-muted" />
-                <span>Replace with Primary</span>
+                <span>{t('Replace with Primary')}</span>
               </button>
 
               <button
@@ -874,7 +934,7 @@ export const ColorSetsPanel: React.FC<ColorSetsPanelProps> = React.memo(
                 className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm hover:bg-ui-control-hover cursor-pointer text-left"
               >
                 <Copy className="w-3 h-3 text-ui-icon-muted" />
-                <span>Copy Hex</span>
+                <span>{t('Copy Hex')}</span>
               </button>
 
               <div className="my-0.5 border-t border-ui-subtle" />
@@ -889,7 +949,7 @@ export const ColorSetsPanel: React.FC<ColorSetsPanelProps> = React.memo(
                 className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm hover:bg-ui-danger/15 text-ui-danger cursor-pointer text-left"
               >
                 <Trash2 className="w-3 h-3" />
-                <span>Delete Swatch</span>
+                <span>{t('Delete Swatch')}</span>
               </button>
             </div>,
             document.body

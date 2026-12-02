@@ -39,6 +39,7 @@ import { CloseConfirmModal } from './CloseConfirmModal';
 import { ConfirmDialogModal } from './ConfirmDialogModal';
 import { FilterModal } from './FilterModal';
 import { SaveDocumentResult } from '../utils/appCloseFlow';
+import { useI18n } from '../i18n';
 
 export type InviteLinkPayload = ParsedCollabTarget;
 
@@ -189,6 +190,7 @@ export const ModalHost: React.FC<ModalHostProps> = React.memo(
     handleSaveDocumentById,
     showToast,
   }) => {
+    const { t } = useI18n();
     const dimensions = useDocumentStore((s) => s.dimensions);
     const documents = useDocumentStore((s) => s.documents);
     const activeDocumentId = useDocumentStore((s) => s.activeDocumentId);
@@ -265,7 +267,7 @@ export const ModalHost: React.FC<ModalHostProps> = React.memo(
           initialHeight={activeDoc ? dimensions.height : (appSettings.defaultHeight || 1080)}
           initialDpi={activeDoc ? (dimensions.dpi || 300) : (appSettings.defaultDpi || 300)}
           initialColorMode={activeDoc ? colorMode : (appSettings.defaultColorMode || 'color')}
-          initialName="Untitled*"
+          initialName={`${t('Untitled')}*`}
         />
 
         <ResizeCanvasModal
@@ -333,7 +335,7 @@ export const ModalHost: React.FC<ModalHostProps> = React.memo(
           <LayerStylesModal
             isOpen={layerStylesModalState.isOpen}
             layerName={
-              layers.find((l) => l.id === layerStylesModalState.layerId)?.name || 'Layer'
+              layers.find((l) => l.id === layerStylesModalState.layerId)?.name || t('Layer')
             }
             initialStyles={layers.find((l) => l.id === layerStylesModalState.layerId)?.styles}
             onClose={() => uiStoreActions.setLayerStylesModalState({ isOpen: false })}
@@ -424,12 +426,12 @@ export const ModalHost: React.FC<ModalHostProps> = React.memo(
               <Loader2 className="w-4 h-4 text-ui-accent animate-spin" />
               <div className="flex flex-col">
                 <span className="font-medium text-xs">
-                  {loadingStatus || 'Opening Document...'}
+                  {loadingStatus || t('Opening Document...')}
                 </span>
                 <span className="text-ui-muted text-[10px]">
-                  {loadingStatus && /sav|export|composit|encod/i.test(loadingStatus)
-                    ? 'Processing layers and tile data'
-                    : 'Extracting layers and pixel data'}
+                  {loadingStatus && /sav|export|composit|encod|保存|書き出|合成|エンコード/i.test(loadingStatus)
+                    ? t('Processing layers and tile data')
+                    : t('Extracting layers and pixel data')}
                 </span>
               </div>
             </div>

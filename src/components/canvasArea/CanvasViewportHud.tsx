@@ -7,6 +7,7 @@ import { PerspectiveRulerOverlay } from '../PerspectiveRulerOverlay';
 import { SmartphoneViewportSimulator } from '../SmartphoneViewportSimulator';
 import { AnimationTimeline } from '../AnimationTimeline';
 import { CanvasAreaProps } from './types';
+import { useI18n } from '../../i18n';
 
 export interface CanvasViewportHudProps {
   canvasProps: CanvasAreaProps;
@@ -57,6 +58,7 @@ export const CanvasViewportHud: React.FC<CanvasViewportHudProps> = ({
   quickPalettePos,
   setQuickPalettePos,
 }) => {
+  const { t } = useI18n();
   const {
     viewportRef,
     dimensions,
@@ -323,26 +325,28 @@ export const CanvasViewportHud: React.FC<CanvasViewportHudProps> = ({
           >
             <div className="flex items-center gap-2 text-[11px] font-ui-mono tabular-nums font-medium text-ui-primary">
               <span>
-                Size{' '}
-                {tool === 'liquify' && liquifySettings
-                  ? liquifySettings.size
-                  : tool === 'retouch' && retouchSettings
-                    ? retouchSettings.size
-                    : tool === 'fill' && fillSettings?.method === 'paint-unfilled'
-                      ? Math.round(fillSettings.brushSize ?? 24)
-                      : brushSettings.size}
-                px
+                {t('Size {size}px', {
+                  size:
+                    tool === 'liquify' && liquifySettings
+                      ? liquifySettings.size
+                      : tool === 'retouch' && retouchSettings
+                        ? retouchSettings.size
+                        : tool === 'fill' && fillSettings?.method === 'paint-unfilled'
+                          ? Math.round(fillSettings.brushSize ?? 24)
+                          : brushSettings.size,
+                })}
               </span>
               {!(tool === 'fill' && fillSettings?.method === 'paint-unfilled') &&
                 tool !== 'liquify' && (
                   <>
                     <span className="text-ui-muted">·</span>
                     <span>
-                      Hard{' '}
-                      {tool === 'retouch' && retouchSettings
-                        ? retouchSettings.hardness
-                        : Math.round((brushSettings.hardness ?? 1.0) * 100)}
-                      %
+                      {t('Hard {value}%', {
+                        value:
+                          tool === 'retouch' && retouchSettings
+                            ? retouchSettings.hardness
+                            : Math.round((brushSettings.hardness ?? 1.0) * 100),
+                      })}
                     </span>
                   </>
                 )}
@@ -360,7 +364,7 @@ export const CanvasViewportHud: React.FC<CanvasViewportHudProps> = ({
           style={{ left: `${quickPalettePos.x}px`, top: `${quickPalettePos.y}px` }}
         >
           <div className="flex items-center justify-between text-[10px] text-ui-muted uppercase tracking-wider">
-            <span>Quick Palette</span>
+            <span>{t('Quick Palette')}</span>
             <button
               type="button"
               onClick={() => setQuickPalettePos(null)}
@@ -386,7 +390,7 @@ export const CanvasViewportHud: React.FC<CanvasViewportHudProps> = ({
           </div>
           <div className="space-y-1">
             <div className="flex items-center justify-between text-[10px] text-ui-muted">
-              <span>Size</span>
+              <span>{t('Size')}</span>
               <span className="font-ui-mono tabular-nums text-ui-primary">{brushSettings.size}px</span>
             </div>
             <input
@@ -407,7 +411,7 @@ export const CanvasViewportHud: React.FC<CanvasViewportHudProps> = ({
               }}
               className="px-1.5 py-1 rounded-ui-xs bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-ui-primary transition-colors cursor-pointer"
             >
-              Undo
+              {t('Undo')}
             </button>
             <button
               type="button"
@@ -417,7 +421,7 @@ export const CanvasViewportHud: React.FC<CanvasViewportHudProps> = ({
               }}
               className="px-1.5 py-1 rounded-ui-xs bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-ui-primary transition-colors cursor-pointer"
             >
-              Redo
+              {t('Redo')}
             </button>
             <button
               type="button"
@@ -427,7 +431,7 @@ export const CanvasViewportHud: React.FC<CanvasViewportHudProps> = ({
               }}
               className="px-1.5 py-1 rounded-ui-xs bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-ui-primary transition-colors cursor-pointer"
             >
-              Flip H
+              {t('Flip H')}
             </button>
           </div>
         </div>
@@ -439,20 +443,20 @@ export const CanvasViewportHud: React.FC<CanvasViewportHudProps> = ({
           <button
             onClick={onToggleWebtoonMode}
             className="px-2.5 py-1 rounded-full text-[11px] font-medium flex items-center gap-1.5 bg-ui-floating hover:bg-ui-control-hover border border-ui-default text-ui-primary shadow-ui-floating transition-colors cursor-pointer"
-            title="Exit Webtoon Studio Mode"
+            title={t('Exit Webtoon Studio Mode')}
           >
             <Smartphone className="w-3.5 h-3.5 text-ui-accent" />
-            <span>Exit Webtoon</span>
+            <span>{t('Exit Webtoon')}</span>
           </button>
 
           {onOpenWebtoonExport && (
             <button
               onClick={onOpenWebtoonExport}
               className="px-2.5 py-1 rounded-full text-[11px] font-medium bg-ui-floating hover:bg-ui-control-hover border border-ui-default text-ui-primary flex items-center gap-1.5 shadow-ui-floating transition-colors cursor-pointer"
-              title="Export Chapter Slices (.zip)"
+              title={t('Export Chapter Slices (.zip)')}
             >
               <Archive className="w-3.5 h-3.5 text-ui-icon-muted" />
-              <span>Export Slices</span>
+              <span>{t('Export Slices')}</span>
             </button>
           )}
         </div>
@@ -495,10 +499,10 @@ export const CanvasViewportHud: React.FC<CanvasViewportHudProps> = ({
         >
           <div className="px-3.5 py-2 rounded-ui-md bg-ui-floating border border-ui-accent-border text-xs font-medium text-ui-primary shadow-ui-popover">
             {externalFileDropKind === '3d-model'
-              ? 'Drop 3D model (.glb, .gltf, .obj) to load'
+              ? t('Drop 3D model (.glb, .gltf, .obj) to load')
               : externalFileDropKind === 'any-3d'
-                ? 'Drop 3D model (.glb, .gltf, .obj) or image'
-                : 'Drop image to import as layer'}
+                ? t('Drop 3D model (.glb, .gltf, .obj) or image')
+                : t('Drop image to import as layer')}
           </div>
         </div>
       )}

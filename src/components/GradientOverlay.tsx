@@ -11,6 +11,7 @@ import {
   getSelectedMeshNodeIndices,
   rasterizeMeshGradientToRgba,
 } from '../utils/gradientEngine';
+import { useI18n } from '../i18n';
 
 export interface GradientOverlayProps {
   dimensions: CanvasDimensions;
@@ -44,6 +45,7 @@ export const GradientOverlay: React.FC<GradientOverlayProps> = React.memo(
     onCancelMesh,
     onStartRotateMesh,
   }) => {
+    const { t } = useI18n();
     const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
     const invZoom = 1 / Math.max(0.05, zoom);
 
@@ -309,7 +311,7 @@ export const GradientOverlay: React.FC<GradientOverlayProps> = React.memo(
               {mesh.nodes.length > 0 && onStartRotateMesh && (
                 <button
                   type="button"
-                  title="Drag to rotate all mesh vertices (Shift: 15° snap)"
+                  title={t('Drag to rotate all mesh vertices (Shift: 15° snap)')}
                   onPointerDown={(e) => {
                     e.stopPropagation();
                     onStartRotateMesh(e);
@@ -362,8 +364,10 @@ export const GradientOverlay: React.FC<GradientOverlayProps> = React.memo(
                   }}
                 >
                   <span className="text-[10px] font-ui-mono tabular-nums text-ui-muted px-1 whitespace-nowrap">
-                    Mesh ({mesh.cols}×{mesh.rows})
-                    {selectedIndices.length > 0 ? ` · ${selectedIndices.length} sel` : ''}
+                    {t('Mesh ({cols}×{rows})', { cols: mesh.cols, rows: mesh.rows })}
+                    {selectedIndices.length > 0
+                      ? t(' · {count} sel', { count: selectedIndices.length })
+                      : ''}
                     {rotationDeg !== 0 ? ` · ${rotationDeg}°` : ''}
                   </span>
                   <button
@@ -371,14 +375,14 @@ export const GradientOverlay: React.FC<GradientOverlayProps> = React.memo(
                     onClick={onApplyMesh}
                     className="px-2 py-0.5 rounded-ui-xs bg-ui-accent text-ui-accent-contrast hover:opacity-90 text-[10px] font-medium transition-opacity cursor-pointer"
                   >
-                    Apply
+                    {t('Apply')}
                   </button>
                   <button
                     type="button"
                     onClick={onCancelMesh}
                     className="px-2 py-0.5 rounded-ui-xs bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-ui-primary text-[10px] transition-colors cursor-pointer"
                   >
-                    Cancel
+                    {t('Cancel')}
                   </button>
                 </div>
               )}

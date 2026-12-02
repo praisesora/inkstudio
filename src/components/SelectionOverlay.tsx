@@ -18,6 +18,7 @@ import {
   Feather,
 } from 'lucide-react';
 import { maskToSvgPath } from '../utils/selectionUtils';
+import { useI18n } from '../i18n';
 
 interface SelectionOverlayProps {
   selection: CanvasSelection | null;
@@ -59,6 +60,7 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
   onContractSelection,
   onFeatherSelection,
 }) => {
+  const { t, tc } = useI18n();
   const floatingCanvasContainerRef = useRef<HTMLDivElement>(null);
 
   // Synchronize floating canvas DOM node
@@ -155,27 +157,27 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
           <button
             type="button"
             onClick={onDeselect}
-            title="Deselect (Ctrl+D)"
+            title={t('Deselect (Ctrl+D)')}
             className="px-1.5 py-1 text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover rounded-ui-xs flex items-center gap-1 transition-colors cursor-pointer"
           >
             <X className="w-3.5 h-3.5" />
-            <span>Deselect</span>
+            <span>{t('Deselect')}</span>
           </button>
 
           <button
             type="button"
             onClick={onInvertSelection}
-            title="Invert Selection (Ctrl+Shift+I)"
+            title={t('Invert Selection (Ctrl+Shift+I)')}
             className="px-1.5 py-1 text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover rounded-ui-xs flex items-center gap-1 transition-colors cursor-pointer"
           >
             <RotateCcw className="w-3.5 h-3.5" />
-            <span>Invert</span>
+            <span>{t('Invert')}</span>
           </button>
 
           <button
             type="button"
             onClick={() => onExpandSelection?.(5)}
-            title="Expand Selection (+5px)"
+            title={t('Expand Selection (+5px)')}
             className="p-1 text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover rounded-ui-xs transition-colors cursor-pointer"
           >
             <Maximize2 className="w-3.5 h-3.5" />
@@ -184,7 +186,7 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
           <button
             type="button"
             onClick={() => onContractSelection?.(5)}
-            title="Contract Selection (-5px)"
+            title={t('Contract Selection (-5px)')}
             className="p-1 text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover rounded-ui-xs transition-colors cursor-pointer"
           >
             <Minimize2 className="w-3.5 h-3.5" />
@@ -193,7 +195,7 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
           <button
             type="button"
             onClick={() => onFeatherSelection?.(5)}
-            title="Feather Selection (5px)"
+            title={t('Feather Selection (5px)')}
             className="p-1 text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover rounded-ui-xs transition-colors cursor-pointer"
           >
             <Feather className="w-3.5 h-3.5" />
@@ -205,11 +207,11 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
             <button
               type="button"
               onClick={onCutSelection}
-              title="Cut Selection (Ctrl+X)"
+              title={t('Cut Selection (Ctrl+X)')}
               className="px-1.5 py-1 text-ui-primary hover:bg-ui-control-hover rounded-ui-xs flex items-center gap-1 transition-colors cursor-pointer"
             >
               <Scissors className="w-3.5 h-3.5" />
-              <span>Cut</span>
+              <span>{t('Cut')}</span>
             </button>
           )}
 
@@ -217,11 +219,11 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
             <button
               type="button"
               onClick={onCopySelection}
-              title="Copy Selection (Ctrl+C)"
+              title={t('Copy Selection (Ctrl+C)')}
               className="px-1.5 py-1 text-ui-primary hover:bg-ui-control-hover rounded-ui-xs flex items-center gap-1 transition-colors cursor-pointer"
             >
               <Copy className="w-3.5 h-3.5" />
-              <span>Copy</span>
+              <span>{t('Copy')}</span>
             </button>
           )}
 
@@ -229,11 +231,11 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
             <button
               type="button"
               onClick={onPasteSelection}
-              title="Paste to New Layer (Ctrl+V)"
+              title={t('Paste to New Layer (Ctrl+V)')}
               className="px-1.5 py-1 text-ui-primary hover:bg-ui-control-hover rounded-ui-xs flex items-center gap-1 transition-colors cursor-pointer"
             >
               <ClipboardPaste className="w-3.5 h-3.5" />
-              <span>Paste</span>
+              <span>{t('Paste')}</span>
             </button>
           )}
 
@@ -241,11 +243,11 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
             <button
               type="button"
               onClick={onMoveSelectionToNewLayer}
-              title="Move Selected Section to New Layer (Ctrl+Shift+J)"
+              title={t('Move Selected Section to New Layer (Ctrl+Shift+J)')}
               className="px-1.5 py-1 text-ui-accent hover:bg-ui-control-hover rounded-ui-xs flex items-center gap-1 font-medium transition-colors cursor-pointer"
             >
               <Layers className="w-3.5 h-3.5" />
-              <span>To Layer</span>
+              <span>{t('To Layer')}</span>
             </button>
           )}
 
@@ -254,22 +256,22 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
           <button
             type="button"
             onClick={onClearSelection}
-            title="Delete Selected Section (Del)"
+            title={t('Delete Selected Section (Del)')}
             className="px-1.5 py-1 text-ui-secondary hover:text-ui-danger hover:bg-ui-danger/15 rounded-ui-xs flex items-center gap-1 transition-colors cursor-pointer"
           >
             <Trash2 className="w-3.5 h-3.5" />
-            <span>Delete</span>
+            <span>{t('Delete')}</span>
           </button>
 
           {onDeleteOutsideSelection && (
             <button
               type="button"
               onClick={onDeleteOutsideSelection}
-              title="Delete Outside Selected Section"
+              title={t('Delete Outside Selected Section')}
               className="px-1.5 py-1 text-ui-secondary hover:text-ui-danger hover:bg-ui-danger/15 rounded-ui-xs flex items-center gap-1 transition-colors cursor-pointer"
             >
               <Crop className="w-3.5 h-3.5" />
-              <span>Del Outside</span>
+              <span>{t('Del Outside')}</span>
             </button>
           )}
 
@@ -278,28 +280,28 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
           <button
             type="button"
             onClick={onFillColor}
-            title="Fill with Foreground Color"
+            title={t('Fill with Foreground Color')}
             className="px-2 py-1 text-ui-primary hover:bg-ui-control-hover rounded-ui-xs transition-colors cursor-pointer"
           >
-            Fill
+            {tc('action', 'Fill')}
           </button>
 
           <button
             type="button"
             onClick={onFillScreentone}
-            title="Fill Screentone into New Layer"
+            title={t('Fill Screentone into New Layer')}
             className="px-2 py-1 bg-ui-accent-subtle hover:bg-ui-accent-hover text-ui-accent border border-ui-accent-border rounded-ui-xs transition-colors cursor-pointer font-medium"
           >
-            Screentone
+            {t('Screentone')}
           </button>
 
           <button
             type="button"
             onClick={onTransformSelection}
-            title="Transform Selection (Ctrl+T)"
+            title={t('Transform Selection (Ctrl+T)')}
             className="px-2 py-1 text-ui-primary hover:bg-ui-control-hover rounded-ui-xs font-medium transition-colors cursor-pointer"
           >
-            Transform
+            {t('Transform')}
           </button>
         </div>,
         document.body

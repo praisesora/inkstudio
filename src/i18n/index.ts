@@ -1,0 +1,408 @@
+import { useCallback, useSyncExternalStore } from 'react';
+import {
+  AppLanguage,
+  ImeKeyboardEventLike,
+  ResolvedLanguage,
+  TranslationParams,
+} from './types';
+import { JA_DICTIONARY } from './ja';
+
+export type { AppLanguage, ImeKeyboardEventLike, ResolvedLanguage, TranslationParams };
+
+export const VALID_APP_LANGUAGES: ReadonlySet<AppLanguage> = new Set<AppLanguage>([
+  'auto',
+  'en',
+  'ja',
+]);
+
+export const DEFAULT_APP_LANGUAGE: AppLanguage = 'auto';
+
+const SETTINGS_STORAGE_KEY = 'ink_studio_app_settings';
+
+function isTestRuntime(): boolean {
+  try {
+    if (
+      typeof import.meta !== 'undefined' &&
+      (import.meta as unknown as { env?: { MODE?: string; VITEST?: boolean } }).env
+    ) {
+      const env = (import.meta as unknown as { env: { MODE?: string; VITEST?: boolean } }).env;
+      if (env.MODE === 'test' || env.VITEST) return true;
+    }
+  } catch {
+    // ignore
+  }
+  try {
+    const g = globalThis as unknown as { process?: { env?: Record<string, string | undefined> } };
+    if (g.process?.env?.VITEST || g.process?.env?.NODE_ENV === 'test') {
+      return true;
+    }
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
+export function sanitizeAppLanguage(raw: unknown): AppLanguage {
+  if (raw === 'auto' || raw === 'en' || raw === 'ja') {
+    return raw;
+  }
+  if (typeof raw === 'string') {
+    const lower = raw.trim().toLowerCase();
+    if (lower === 'ja' || lower.startsWith('ja-') || lower === 'jp' || lower === 'japanese') {
+      return 'ja';
+    }
+    if (lower === 'en' || lower.startsWith('en-') || lower === 'english') {
+      return 'en';
+    }
+    if (lower === 'auto' || lower === 'system') {
+      return 'auto';
+    }
+  }
+  return DEFAULT_APP_LANGUAGE;
+}
+
+/**
+ * Detects the user's system/browser UI language.
+ * In Vitest test runs, defaults to `'en'` unless explicit `overrideLanguages` are provided
+ * so existing tests remain deterministic regardless of the host OS locale.
+ */
+export function detectSystemLanguage(
+  overrideLanguages?: readonly string[]
+): ResolvedLanguage {
+  if (!overrideLanguages && isTestRuntime()) {
+    return 'en';
+  }
+  const candidates: string[] = [];
+  if (overrideLanguages) {
+    candidates.push(...overrideLanguages);
+  } else if (typeof navigator !== 'undefined') {
+    if (Array.isArray(navigator.languages)) {
+      candidates.push(...navigator.languages);
+    }
+    if (typeof navigator.language === 'string') {
+      candidates.push(navigator.language);
+    }
+  }
+  for (const tag of candidates) {
+    const normalized = String(tag || '').trim().toLowerCase();
+    if (!normalized) continue;
+    if (normalized === 'ja' || normalized.startsWith('ja-') || normalized.startsWith('ja_')) {
+      return 'ja';
+    }
+    if (normalized === 'en' || normalized.startsWith('en-') || normalized.startsWith('en_')) {
+      return 'en';
+    }
+  }
+  return 'en';
+}
+
+export function resolveLanguage(
+  preference: AppLanguage,
+  overrideNavigatorLanguages?: readonly string[]
+): ResolvedLanguage {
+  if (preference === 'ja') return 'ja';
+  if (preference === 'en') return 'en';
+  return detectSystemLanguage(overrideNavigatorLanguages);
+}
+
+function readStoredLanguagePreference(): AppLanguage {
+  try {
+    if (typeof localStorage === 'undefined' || typeof localStorage.getItem !== 'function') {
+      return DEFAULT_APP_LANGUAGE;
+    }
+    const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
+    if (!raw) return DEFAULT_APP_LANGUAGE;
+    const parsed = JSON.parse(raw) as { language?: unknown };
+    return sanitizeAppLanguage(parsed?.language);
+  } catch {
+    return DEFAULT_APP_LANGUAGE;
+  }
+}
+
+export function applyLanguageToDocument(lang: ResolvedLanguage): void {
+  if (typeof document === 'undefined' || !document.documentElement) return;
+  try {
+    document.documentElement.lang = lang;
+    document.documentElement.dataset.lang = lang;
+  } catch {
+    // Ignore read-only document mocks in unit tests
+  }
+}
+
+interface I18nState {
+  preference: AppLanguage;
+  resolved: ResolvedLanguage;
+}
+
+const initialPref = readStoredLanguagePreference();
+let currentState: I18nState = {
+  preference: initialPref,
+  resolved: resolveLanguage(initialPref),
+};
+
+applyLanguageToDocument(currentState.resolved);
+
+const listeners = new Set<() => void>();
+
+function notifyListeners(): void {
+  listeners.forEach((fn) => fn());
+}
+
+export function subscribeLanguage(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+export function getLanguagePreference(): AppLanguage {
+  return currentState.preference;
+}
+
+export function getResolvedLanguage(): ResolvedLanguage {
+  return currentState.resolved;
+}
+
+export function setLanguagePreference(preference: AppLanguage): ResolvedLanguage {
+  const sanitized = sanitizeAppLanguage(preference);
+  const resolved = resolveLanguage(sanitized);
+  const changed =
+    currentState.preference !== sanitized || currentState.resolved !== resolved;
+  currentState = { preference: sanitized, resolved };
+  applyLanguageToDocument(resolved);
+  if (changed) {
+    notifyListeners();
+  }
+  return resolved;
+}
+
+export function interpolate(template: string, params?: TranslationParams): string {
+  if (!params) return template;
+  return template.replace(/\{([a-zA-Z0-9_]+)\}/g, (match, key: string) => {
+    if (!Object.prototype.hasOwnProperty.call(params, key)) return match;
+    const val = params[key];
+    return val === null || val === undefined ? '' : String(val);
+  });
+}
+
+function lookupJa(key: string, context?: string): string {
+  if (context) {
+    const ctxKey = `${context}::${key}`;
+    const ctxHit = JA_DICTIONARY[ctxKey];
+    if (ctxHit !== undefined) return ctxHit;
+  }
+  const hit = JA_DICTIONARY[key];
+  if (hit !== undefined) return hit;
+  return key;
+}
+
+/**
+ * Translate a UI string into the active language.
+ * In English mode, returns the source key with `{var}` interpolation applied.
+ * In Japanese mode, looks up the native Japanese translation in `JA_DICTIONARY`.
+ */
+export function t(
+  key: string,
+  params?: TranslationParams,
+  langOverride?: ResolvedLanguage
+): string {
+  const lang = langOverride ?? currentState.resolved;
+  if (lang === 'en') {
+    return interpolate(key, params);
+  }
+  return interpolate(lookupJa(key), params);
+}
+
+/**
+ * Context-disambiguated translation for graphics/UI homonyms (e.g.
+ * `tc('blendMode', 'Normal')` -> `'通常'`, `tc('layerStyle', 'Stroke')` -> `'境界線'`).
+ */
+export function tc(
+  context: string,
+  key: string,
+  params?: TranslationParams,
+  langOverride?: ResolvedLanguage
+): string {
+  const lang = langOverride ?? currentState.resolved;
+  if (lang === 'en') {
+    return interpolate(key, params);
+  }
+  return interpolate(lookupJa(key, context), params);
+}
+
+/**
+ * Translates built-in dynamic data labels (such as built-in brush names, color sets,
+ * swatch names, auto actions, or look presets) while leaving unknown user-created names untouched.
+ */
+export function td(value: string, context?: string, langOverride?: ResolvedLanguage): string {
+  if (!value) return value;
+  const lang = langOverride ?? currentState.resolved;
+  if (lang === 'en') return value;
+  return lookupJa(value, context);
+}
+
+export function getLocaleTag(lang: ResolvedLanguage = currentState.resolved): string {
+  return lang === 'ja' ? 'ja-JP' : 'en-US';
+}
+
+export function formatLocaleDate(
+  date: Date | number | string,
+  options?: Intl.DateTimeFormatOptions,
+  lang: ResolvedLanguage = currentState.resolved
+): string {
+  const parsed = date instanceof Date ? date : new Date(date);
+  if (Number.isNaN(parsed.getTime())) return typeof date === 'string' ? date : '';
+  try {
+    return parsed.toLocaleDateString(
+      getLocaleTag(lang),
+      options ?? { year: 'numeric', month: 'short', day: 'numeric' }
+    );
+  } catch {
+    return parsed.toISOString().slice(0, 10);
+  }
+}
+
+export function formatLocaleDateTime(
+  date: Date | number | string,
+  options?: Intl.DateTimeFormatOptions,
+  lang: ResolvedLanguage = currentState.resolved
+): string {
+  const parsed = date instanceof Date ? date : new Date(date);
+  if (Number.isNaN(parsed.getTime())) return typeof date === 'string' ? date : '';
+  try {
+    return parsed.toLocaleString(getLocaleTag(lang), options);
+  } catch {
+    return parsed.toISOString();
+  }
+}
+
+export function formatLocaleNumber(
+  value: number,
+  options?: Intl.NumberFormatOptions,
+  lang: ResolvedLanguage = currentState.resolved
+): string {
+  if (!Number.isFinite(value)) return String(value);
+  try {
+    return value.toLocaleString(getLocaleTag(lang), options);
+  } catch {
+    return String(value);
+  }
+}
+
+export function formatRelativeTime(
+  timestamp?: number,
+  lang: ResolvedLanguage = currentState.resolved
+): string {
+  if (!timestamp || !Number.isFinite(timestamp)) return '';
+  const diffMs = Date.now() - timestamp;
+  if (diffMs < 60_000) return t('Just now', undefined, lang);
+  if (diffMs < 3_600_000) {
+    return t('{n}m ago', { n: Math.floor(diffMs / 60_000) }, lang);
+  }
+  if (diffMs < 86_400_000) {
+    return t('{n}h ago', { n: Math.floor(diffMs / 3_600_000) }, lang);
+  }
+  const days = Math.floor(diffMs / 86_400_000);
+  if (days === 1) return t('Yesterday', undefined, lang);
+  if (days < 7) return t('{n}d ago', { n: days }, lang);
+  return formatLocaleDate(timestamp, { month: 'short', day: 'numeric' }, lang);
+}
+
+/**
+ * Returns true if the keyboard event occurred during active IME composition
+ * (e.g. Japanese Kana-Kanji conversion on Windows/macOS/Linux).
+ * Prevents Enter/Escape/shortcut keys from misfiring while composing Japanese text.
+ */
+export function isImeComposing(e: ImeKeyboardEventLike | null | undefined): boolean {
+  if (!e) return false;
+  return Boolean(
+    e.isComposing ||
+      e.nativeEvent?.isComposing ||
+      e.keyCode === 229 ||
+      e.nativeEvent?.keyCode === 229 ||
+      e.key === 'Process'
+  );
+}
+
+/**
+ * Reactive React hook returning the active resolved language (`'en' | 'ja'`).
+ */
+export function useLanguage(): ResolvedLanguage {
+  return useSyncExternalStore(
+    subscribeLanguage,
+    getResolvedLanguage,
+    getResolvedLanguage
+  );
+}
+
+/**
+ * Reactive React hook returning the user's language setting (`'auto' | 'en' | 'ja'`).
+ */
+export function useLanguagePreference(): AppLanguage {
+  return useSyncExternalStore(
+    subscribeLanguage,
+    getLanguagePreference,
+    getLanguagePreference
+  );
+}
+
+/**
+ * Main reactive React hook for components. Subscribes to language changes so
+ * switching between English and Japanese updates the entire UI immediately.
+ */
+export function useI18n() {
+  const lang = useLanguage();
+  const languagePreference = useLanguagePreference();
+
+  const boundT = useCallback(
+    (key: string, params?: TranslationParams) => t(key, params, lang),
+    [lang]
+  );
+
+  const boundTc = useCallback(
+    (context: string, key: string, params?: TranslationParams) =>
+      tc(context, key, params, lang),
+    [lang]
+  );
+
+  const boundTd = useCallback(
+    (value: string, context?: string) => td(value, context, lang),
+    [lang]
+  );
+
+  const boundFormatDate = useCallback(
+    (date: Date | number | string, options?: Intl.DateTimeFormatOptions) =>
+      formatLocaleDate(date, options, lang),
+    [lang]
+  );
+
+  const boundFormatDateTime = useCallback(
+    (date: Date | number | string, options?: Intl.DateTimeFormatOptions) =>
+      formatLocaleDateTime(date, options, lang),
+    [lang]
+  );
+
+  const boundFormatNumber = useCallback(
+    (value: number, options?: Intl.NumberFormatOptions) =>
+      formatLocaleNumber(value, options, lang),
+    [lang]
+  );
+
+  const boundFormatRelativeTime = useCallback(
+    (timestamp?: number) => formatRelativeTime(timestamp, lang),
+    [lang]
+  );
+
+  return {
+    lang,
+    languagePreference,
+    isJapanese: lang === 'ja',
+    t: boundT,
+    tc: boundTc,
+    td: boundTd,
+    formatDate: boundFormatDate,
+    formatDateTime: boundFormatDateTime,
+    formatNumber: boundFormatNumber,
+    formatRelativeTime: boundFormatRelativeTime,
+  };
+}

@@ -5,6 +5,7 @@ import type {
   PenToolSettings,
 } from '../types/editor';
 import { buildBezierSvgPath } from '../utils/bezierEngine';
+import { useI18n } from '../i18n';
 
 export interface PenPathOverlayProps {
   dimensions: CanvasDimensions;
@@ -34,6 +35,7 @@ export const PenPathOverlay: React.FC<PenPathOverlayProps> = React.memo(
     onCancel,
     onToggleClose,
   }) => {
+    const { t, tc } = useI18n();
     const { knots, closed, selectedAnchorIndex, hoverPoint } = session;
     if (knots.length === 0) return null;
 
@@ -185,7 +187,9 @@ export const PenPathOverlay: React.FC<PenPathOverlayProps> = React.memo(
           }}
         >
           <span className="text-[10px] text-ui-muted px-1 font-ui-mono tabular-nums">
-            {knots.length}pt{closed ? ' · Closed' : ''}
+            {closed
+              ? t('{count}pt · Closed', { count: knots.length })
+              : t('{count}pt', { count: knots.length })}
           </span>
           {knots.length >= 2 && (
             <button
@@ -193,7 +197,7 @@ export const PenPathOverlay: React.FC<PenPathOverlayProps> = React.memo(
               onClick={onToggleClose}
               className="px-1.5 py-0.5 rounded-ui-xs bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-ui-primary text-[10px] transition-colors cursor-pointer"
             >
-              {closed ? 'Open' : 'Close'}
+              {closed ? tc('action', 'Open') : tc('action', 'Close')}
             </button>
           )}
           {knots.length >= 2 && (
@@ -202,7 +206,7 @@ export const PenPathOverlay: React.FC<PenPathOverlayProps> = React.memo(
               onClick={onCommit}
               className="px-2 py-0.5 rounded-ui-xs bg-ui-accent text-ui-accent-contrast hover:opacity-90 text-[10px] font-medium transition-opacity cursor-pointer"
             >
-              Commit
+              {t('Commit')}
             </button>
           )}
           <button
@@ -210,7 +214,7 @@ export const PenPathOverlay: React.FC<PenPathOverlayProps> = React.memo(
             onClick={onCancel}
             className="px-1.5 py-0.5 rounded-ui-xs bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-ui-primary text-[10px] transition-colors cursor-pointer"
           >
-            Cancel
+            {t('Cancel')}
           </button>
         </div>
       </>

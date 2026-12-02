@@ -21,6 +21,7 @@ import {
   createLayerTreeSnapshotDelta,
 } from './layerTreeOps';
 import { LayerManagerContext } from './types';
+import { t } from '../../i18n';
 
 export interface CreateFrameFolderResult {
   folder: LayerItem;
@@ -62,7 +63,7 @@ export function useLayerSpecialLayers(
     (textData: TextLayerData, editingLayerId?: string | null): LayerItem => {
       const grid = activeTileGridRef.current;
       const dims = dimensionsRef.current;
-      const snippet = textData.text.trim().replace(/\s+/g, ' ').slice(0, 22) || 'Text';
+      const snippet = textData.text.trim().replace(/\s+/g, ' ').slice(0, 22) || t('Text');
       const beforeLayers = layersRef.current;
       const beforeActiveLayerId = activeLayerIdRef.current;
 
@@ -93,7 +94,7 @@ export function useLayerSpecialLayers(
           }
           updateLayerThumbnail(editingLayerId, true);
           recordLayerHistory(
-            'Edit Text Layer',
+            t('Edit Text Layer'),
             editingLayerId,
             createLayerTreeSnapshotDelta(
               beforeLayers,
@@ -134,7 +135,7 @@ export function useLayerSpecialLayers(
       });
       updateLayerThumbnail(created.id, true);
       recordLayerHistory(
-        'Add Text Layer',
+        t('Add Text Layer'),
         created.id,
         createLayerTreeSnapshotDelta(beforeLayers, layersRef.current, beforeActiveLayerId, created.id),
         tileDeltas,
@@ -162,7 +163,7 @@ export function useLayerSpecialLayers(
       const dims = dimensionsRef.current;
       const clonedBalloon: SpeechBalloon = JSON.parse(JSON.stringify(balloonData));
       const snippet = clonedBalloon.text.trim().replace(/\s+/g, ' ').slice(0, 18);
-      const label = snippet ? `Balloon: ${snippet}` : undefined;
+      const label = snippet ? t('Balloon: {text}', { text: snippet }) : undefined;
       const beforeLayers = layersRef.current;
       const beforeActiveLayerId = activeLayerIdRef.current;
 
@@ -193,7 +194,7 @@ export function useLayerSpecialLayers(
           }
           updateLayerThumbnail(editingLayerId, true);
           recordLayerHistory(
-            'Edit Speech Balloon',
+            t('Edit Speech Balloon'),
             editingLayerId,
             createLayerTreeSnapshotDelta(
               beforeLayers,
@@ -234,7 +235,7 @@ export function useLayerSpecialLayers(
       });
       updateLayerThumbnail(created.id, true);
       recordLayerHistory(
-        'Add Speech Balloon',
+        t('Add Speech Balloon'),
         created.id,
         createLayerTreeSnapshotDelta(beforeLayers, layersRef.current, beforeActiveLayerId, created.id),
         tileDeltas,
@@ -271,10 +272,16 @@ export function useLayerSpecialLayers(
 
       const folderId = `frame-folder-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
       let frameCount = 1;
+      const enFramePrefix = 'Frame ';
+      const locFramePrefix = t('Frame {n}', { n: '' });
+      const framePrefixes = enFramePrefix === locFramePrefix ? [enFramePrefix] : [locFramePrefix, enFramePrefix];
       for (const l of beforeLayers) {
-        if (l.type === 'frame-folder' && l.name.startsWith('Frame ')) {
-          const num = parseInt(l.name.replace('Frame ', ''), 10);
-          if (!isNaN(num) && num >= frameCount) frameCount = num + 1;
+        if (l.type === 'frame-folder') {
+          const matched = framePrefixes.find((p) => l.name.startsWith(p));
+          if (matched) {
+            const num = parseInt(l.name.slice(matched.length), 10);
+            if (!isNaN(num) && num >= frameCount) frameCount = num + 1;
+          }
         }
       }
 
@@ -297,7 +304,7 @@ export function useLayerSpecialLayers(
 
       const updatedFolder: LayerItem = {
         id: folderId,
-        name: customName || `Frame ${frameCount}`,
+        name: customName || t('Frame {n}', { n: frameCount }),
         type: 'frame-folder',
         visible: true,
         opacity: 1,
@@ -319,7 +326,7 @@ export function useLayerSpecialLayers(
         const childId = `raster-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
         childLayer = {
           id: childId,
-          name: 'Panel Layer',
+          name: t('Panel Layer'),
           type: 'raster',
           visible: true,
           opacity: 1,
@@ -437,7 +444,7 @@ export function useLayerSpecialLayers(
       const newFolder2: LayerItem = {
         ...folder,
         id: newFolderId,
-        name: `${folder.name} B`,
+        name: t('{name} B', { name: folder.name }),
         comicFrames: group2Frames,
       };
 
@@ -598,7 +605,7 @@ export function useLayerSpecialLayers(
       updateLayerThumbnail(id, true);
       grid.notifyChange(true);
       recordLayerHistory(
-        'Rasterize Layer',
+        t('Rasterize Layer'),
         id,
         createLayerTreeSnapshotDelta(beforeLayers, nextLayers, beforeActiveLayerId, activeLayerIdRef.current),
         tileDeltas,

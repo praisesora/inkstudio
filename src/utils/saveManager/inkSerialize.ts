@@ -25,7 +25,7 @@ import {
   toSafeZipKey,
   yieldToMainThread,
 } from './types';
-import { inferLayerTileFormat } from './exportGridPrep';
+import { hydratePagedTilesForLayers, inferLayerTileFormat } from './exportGridPrep';
 import {
   encodeMaskBinary,
   encodeNativeTileRecordInto,
@@ -33,6 +33,7 @@ import {
 } from './inkCodec';
 import { sanitizeDocumentStem } from './fileNameUtils';
 import { TILE_BINARY_HEADER_BYTES } from './types';
+import { t } from '../../i18n';
 
 /**
  * Serializes a document into the native binary `.ink` ZIP container:
@@ -65,7 +66,7 @@ export async function serializeInkProject(
     current: 0,
     total: 1,
     percent: 2,
-    message: 'Preparing project metadata...',
+    message: t('Preparing project metadata...'),
   });
 
   const usedKeys = new Set<string>();
@@ -147,8 +148,9 @@ export async function serializeInkProject(
     current: 0,
     total: 1,
     percent: 8,
-    message: 'Generating preview thumbnail...',
+    message: t('Generating preview thumbnail...'),
   });
+  await hydratePagedTilesForLayers(resolvedGrid, data.layers, true);
   const preview = await generatePreviewPng(data, resolvedGrid);
 
   // Time-lapse keyframes are persisted in external local storage rather than embedded inside .ink
@@ -236,7 +238,7 @@ export async function serializeInkProject(
           current: done,
           total: totalTiles,
           percent: Math.min(tilesEndPct, pct),
-          message: `Saving tiles (${done}/${totalTiles})...`,
+          message: t('Saving tiles ({done}/{total})...', { done, total: totalTiles }),
         });
         if (done < totalTiles) {
           await yieldToMainThread();
@@ -259,7 +261,7 @@ export async function serializeInkProject(
         total: totalMasks,
         percent:
           tilesEndPct + Math.round((done / Math.max(1, totalMasks)) * (masksEndPct - tilesEndPct)),
-        message: `Saving layer masks (${done}/${totalMasks})...`,
+        message: t('Saving layer masks ({done}/{total})...', { done, total: totalMasks }),
       });
       if (done % CHUNK_YIELD_INTERVAL === 0 && done < totalMasks) {
         await yieldToMainThread();
@@ -340,7 +342,7 @@ export async function serializeInkProject(
           current: done,
           total: framesLimit,
           percent: Math.min(95, pct),
-          message: `Saving time-lapse frames (${done}/${framesLimit})...`,
+          message: t('Saving time-lapse frames ({done}/{total})...', { done, total: framesLimit }),
         });
         if (done < framesLimit) {
           await yieldToMainThread();
@@ -470,7 +472,7 @@ export async function serializeInkProject(
       current: 1,
       total: 1,
       percent: 96,
-      message: 'Finalizing .ink archive...',
+      message: t('Finalizing .ink archive...'),
     });
 
     zip.end();
@@ -485,7 +487,7 @@ export async function serializeInkProject(
       current: 1,
       total: 1,
       percent: 100,
-      message: 'Saved successfully',
+      message: t('Saved successfully'),
     });
 
     return { bytes, previewBytes, previewDataUrl, manifest };

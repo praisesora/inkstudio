@@ -37,6 +37,7 @@ import {
   documentStoreActions,
   selectHasOpenDocument,
 } from '../stores';
+import { useI18n } from '../i18n';
 
 export interface ToolStripProps {
   onTransformSelection?: () => void;
@@ -46,6 +47,7 @@ export interface ToolStripProps {
 
 export const ToolStrip: React.FC<ToolStripProps> = React.memo(
   ({ onTransformSelection, onToggleTransparentColor, fluid = false }) => {
+    const { t } = useI18n();
     const currentTool = useToolStore((s) => s.tool);
     const primaryColor = useToolStore((s) => s.primaryColor);
     const secondaryColor = useToolStore((s) => s.secondaryColor);
@@ -60,7 +62,7 @@ export const ToolStrip: React.FC<ToolStripProps> = React.memo(
       } else {
         const next = toolStoreActions.toggleTransparentColor();
         uiStoreActions.showToast(
-          next ? 'Transparent ink mode active' : 'Color ink mode active'
+          next ? t('Transparent ink mode active') : t('Color ink mode active')
         );
       }
     };
@@ -74,7 +76,7 @@ export const ToolStrip: React.FC<ToolStripProps> = React.memo(
     }> = [
       {
         id: 'brush',
-        label: 'Brush (B)',
+        label: t('Brush (B)'),
         icon: <Paintbrush className="w-3.5 h-3.5" />,
         onClick: () => {
           toolStoreActions.selectTool('brush');
@@ -83,56 +85,56 @@ export const ToolStrip: React.FC<ToolStripProps> = React.memo(
       },
       {
         id: 'decoration',
-        label: 'Decoration',
+        label: t('Decoration'),
         icon: <Sparkles className="w-3.5 h-3.5" />,
         onClick: () => {
           toolStoreActions.selectTool('decoration');
           if (isHidden) uiStoreActions.toggleLeftPanelHidden();
         },
       },
-      { id: 'eraser', label: 'Eraser (E)', icon: <Eraser className="w-3.5 h-3.5" /> },
-      { id: 'pipette', label: 'Eyedropper (I)', icon: <Pipette className="w-3.5 h-3.5" /> },
+      { id: 'eraser', label: t('Eraser (E)'), icon: <Eraser className="w-3.5 h-3.5" /> },
+      { id: 'pipette', label: t('Eyedropper (I)'), icon: <Pipette className="w-3.5 h-3.5" /> },
       {
         id: 'liquify',
-        label: 'Liquify (J)',
+        label: t('Liquify (J)'),
         icon: <LiquifyIcon className="w-3.5 h-3.5" />,
       },
       {
         id: 'retouch',
-        label: 'Retouch: Smudge / Blur / Dodge / Burn / Clone (S)',
+        label: t('Retouch: Smudge / Blur / Dodge / Burn / Clone (S)'),
         icon: <Droplets className="w-3.5 h-3.5" />,
         dividerAfter: true,
       },
       {
         id: 'transform',
-        label: 'Transform (Ctrl+T)',
+        label: t('Transform (Ctrl+T)'),
         icon: <Scaling className="w-3.5 h-3.5" />,
         onClick: () => {
           toolStoreActions.selectTool('transform');
           onTransformSelection?.();
         },
       },
-      { id: 'select-rect', label: 'Marquee (M)', icon: <BoxSelect className="w-3.5 h-3.5" /> },
-      { id: 'select-lasso', label: 'Lasso (L)', icon: <Lasso className="w-3.5 h-3.5" /> },
-      { id: 'select-wand', label: 'Magic Wand (W)', icon: <Wand2 className="w-3.5 h-3.5" /> },
+      { id: 'select-rect', label: t('Marquee (M)'), icon: <BoxSelect className="w-3.5 h-3.5" /> },
+      { id: 'select-lasso', label: t('Lasso (L)'), icon: <Lasso className="w-3.5 h-3.5" /> },
+      { id: 'select-wand', label: t('Magic Wand (W)'), icon: <Wand2 className="w-3.5 h-3.5" /> },
       {
         id: 'select-pen',
-        label: 'Selection Pen',
+        label: t('Selection Pen'),
         icon: <PenTool className="w-3.5 h-3.5" />,
         dividerAfter: true,
       },
-      { id: 'fill', label: 'Fill (G)', icon: <PaintBucket className="w-3.5 h-3.5" /> },
-      { id: 'gradient', label: 'Gradient: Linear / Radial / Mesh (Shift+G)', icon: <Blend className="w-3.5 h-3.5" /> },
-      { id: 'shape', label: 'Shapes (U)', icon: <Shapes className="w-3.5 h-3.5" /> },
-      { id: 'pen', label: 'Bézier Pen (P)', icon: <Feather className="w-3.5 h-3.5" /> },
-      { id: 'object', label: 'Object (O)', icon: <MousePointer2 className="w-3.5 h-3.5" /> },
-      { id: 'text', label: 'Text (T)', icon: <Type className="w-3.5 h-3.5" /> },
-      { id: 'frame', label: 'Frame Border (F)', icon: <Frame className="w-3.5 h-3.5" /> },
-      { id: 'balloon', label: 'Speech Balloon', icon: <MessageSquare className="w-3.5 h-3.5" /> },
-      { id: 'vector-edit', label: 'Correct Line', icon: <Spline className="w-3.5 h-3.5" /> },
+      { id: 'fill', label: t('Fill (G)'), icon: <PaintBucket className="w-3.5 h-3.5" /> },
+      { id: 'gradient', label: t('Gradient: Linear / Radial / Mesh (Shift+G)'), icon: <Blend className="w-3.5 h-3.5" /> },
+      { id: 'shape', label: t('Shapes (U)'), icon: <Shapes className="w-3.5 h-3.5" /> },
+      { id: 'pen', label: t('Bézier Pen (P)'), icon: <Feather className="w-3.5 h-3.5" /> },
+      { id: 'object', label: t('Object (O)'), icon: <MousePointer2 className="w-3.5 h-3.5" /> },
+      { id: 'text', label: t('Text (T)'), icon: <Type className="w-3.5 h-3.5" /> },
+      { id: 'frame', label: t('Frame Border (F)'), icon: <Frame className="w-3.5 h-3.5" /> },
+      { id: 'balloon', label: t('Speech Balloon'), icon: <MessageSquare className="w-3.5 h-3.5" /> },
+      { id: 'vector-edit', label: t('Correct Line'), icon: <Spline className="w-3.5 h-3.5" /> },
       {
         id: '3d',
-        label: '3D Object & Camera Tool (K)',
+        label: t('3D Object & Camera Tool (K)'),
         icon: <Box className="w-3.5 h-3.5" />,
         onClick: () => {
           toolStoreActions.selectTool('3d');
@@ -189,9 +191,9 @@ export const ToolStrip: React.FC<ToolStripProps> = React.memo(
             onClick={() => {
               if (!hasOpenDocument) return;
               const next = documentStoreActions.toggleStraightRuler();
-              uiStoreActions.showToast(next.enabled ? 'Straight Ruler: ON' : 'Straight Ruler: OFF');
+              uiStoreActions.showToast(next.enabled ? t('Straight Ruler: ON') : t('Straight Ruler: OFF'));
             }}
-            title="Straight Ruler (R)"
+            title={t('Straight Ruler (R)')}
             data-testid="toolstrip-straight-ruler-btn"
             className={`relative w-8 h-7 rounded-ui-sm flex items-center justify-center transition-colors ${
               !hasOpenDocument
@@ -213,7 +215,7 @@ export const ToolStrip: React.FC<ToolStripProps> = React.memo(
           <div className="relative w-6 h-6">
             <div
               onClick={() => toolStoreActions.swapColors()}
-              title={`Secondary: ${secondaryColor} (X to swap, D to reset)`}
+              title={t('Secondary: {color} (X to swap, D to reset)', { color: secondaryColor })}
               className="absolute bottom-0 right-0 w-4 h-4 rounded-ui-xs cursor-pointer ring-1 ring-ui-strong"
               style={{ backgroundColor: secondaryColor }}
             />
@@ -222,7 +224,7 @@ export const ToolStrip: React.FC<ToolStripProps> = React.memo(
                 if (isTransparentColor) handleToggleTransparent();
                 else toolStoreActions.swapColors();
               }}
-              title={`Primary: ${primaryColor}`}
+              title={t('Primary: {color}', { color: primaryColor })}
               className={`absolute top-0 left-0 w-4 h-4 rounded-ui-xs cursor-pointer z-10 ${
                 !isTransparentColor
                   ? 'ring-[1.5px] ring-ui-accent'
@@ -234,7 +236,7 @@ export const ToolStrip: React.FC<ToolStripProps> = React.memo(
 
           <div
             onClick={handleToggleTransparent}
-            title="Transparent Ink (C)"
+            title={t('Transparent Ink (C)')}
             className={`w-6 h-2.5 rounded-ui-xs cursor-pointer transition-all ${
               isTransparentColor
                 ? 'ring-[1.5px] ring-ui-accent'
@@ -249,7 +251,7 @@ export const ToolStrip: React.FC<ToolStripProps> = React.memo(
           <button
             type="button"
             onClick={() => toolStoreActions.swapColors()}
-            title="Swap Colors (X)"
+            title={t('Swap Colors (X)')}
             className="w-7 h-6 rounded-ui-sm flex items-center justify-center text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover transition-colors cursor-pointer"
           >
             <ArrowLeftRight className="w-3 h-3" />
@@ -262,7 +264,7 @@ export const ToolStrip: React.FC<ToolStripProps> = React.memo(
                 ? workspaceStoreActions.togglePalettesHidden()
                 : uiStoreActions.toggleLeftPanelHidden()
             }
-            title={fluid ? 'Hide/Show Palettes (Tab)' : isHidden ? 'Show Panel (Shift+Tab)' : 'Hide Panel (Shift+Tab)'}
+            title={fluid ? t('Hide/Show Palettes (Tab)') : isHidden ? t('Show Panel (Shift+Tab)') : t('Hide Panel (Shift+Tab)')}
             className="w-7 h-7 rounded-ui-sm flex items-center justify-center text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover transition-colors cursor-pointer"
           >
             {isHidden ? (

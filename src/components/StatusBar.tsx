@@ -12,6 +12,7 @@ import { ThemePreset } from '../types/settings';
 import { DEFAULT_STATUS_BAR_MODULES, StatusBarModulesConfig } from '../types/workspace';
 import { formatZoomPercent } from '../hooks/useCanvasNavigation';
 import { formatRotationDegrees } from '../utils/canvasUtils';
+import { useI18n } from '../i18n';
 
 const CMYK_STANDARD_LABELS: Record<CmykStandard, string> = {
   'japan-color-2001': 'Japan Color 2001',
@@ -58,6 +59,7 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(({
   valueCheckEnabled = false,
   onToggleValueCheck,
 }) => {
+  const { t, tc } = useI18n();
   const posTextRef = useRef<HTMLSpanElement>(null);
   const pressureBarRef = useRef<HTMLDivElement>(null);
   const pressureTextRef = useRef<HTMLSpanElement>(null);
@@ -119,14 +121,16 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(({
             data-testid="status-module-tool-info"
             className="bg-ui-input border border-ui-subtle px-2 py-0.5 rounded-ui-sm flex items-center gap-1.5"
           >
-            <span className="text-ui-primary capitalize font-medium text-[11px]">{tool}</span>
+            <span className="text-ui-primary capitalize font-medium text-[11px]">
+              {tc('toolId', tool)}
+            </span>
             <span className="text-ui-disabled">|</span>
             <span className="text-[10px] font-ui-mono text-ui-secondary">
-              {brushSettings.smoothing ? 'Bézier' : 'Direct'}
+              {brushSettings.smoothing ? t('Bézier') : t('Direct')}
             </span>
             <span className="text-ui-disabled">|</span>
             <span className="text-ui-accent font-ui-mono tabular-nums text-[10px]">
-              Stab: {brushSettings.stabilization ?? 0}
+              {t('Stab: {value}', { value: brushSettings.stabilization ?? 0 })}
             </span>
           </div>
         )}
@@ -140,7 +144,7 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(({
               <>
                 {dimensions && (
                   <>
-                    <span className="text-ui-primary" title="Canvas Dimensions">
+                    <span className="text-ui-primary" title={t('Canvas Dimensions')}>
                       {dimensions.width}×{dimensions.height}px
                     </span>
                     {dimensions.dpi ? (
@@ -157,28 +161,40 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(({
                         ? 'text-ui-secondary'
                         : 'text-ui-accent'
                   }`}
-                  title={`Active Document Color Mode: ${colorMode}`}
+                  title={t('Active Document Color Mode: {mode}', {
+                    mode: tc('colorModeId', colorMode),
+                  })}
                 >
                   {colorMode === 'monochrome'
-                    ? '1-bit Manga'
+                    ? t('1-bit Manga')
                     : colorMode === 'grayscale'
-                      ? 'Grayscale'
-                      : 'Color RGB'}
+                      ? t('Grayscale')
+                      : t('Color RGB')}
                 </span>
                 {softProofSettings?.enabled && (
                   <>
                     <span className="text-ui-disabled">|</span>
                     <span
                       className="text-ui-accent font-medium"
-                      title={`CMYK Soft Proofing: ${softProofSettings.standard}${softProofSettings.gamutWarning ? ' (Gamut Warning ON)' : ''}`}
+                      title={
+                        softProofSettings.gamutWarning
+                          ? t('CMYK Soft Proofing: {standard} (Gamut Warning ON)', {
+                              standard: softProofSettings.standard,
+                            })
+                          : t('CMYK Soft Proofing: {standard}', {
+                              standard: softProofSettings.standard,
+                            })
+                      }
                     >
-                      [CMYK Proof: {CMYK_STANDARD_LABELS[softProofSettings.standard] || 'US Web Coated'}]
+                      {t('[CMYK Proof: {label}]', {
+                        label: CMYK_STANDARD_LABELS[softProofSettings.standard] || 'US Web Coated',
+                      })}
                     </span>
                   </>
                 )}
               </>
             ) : (
-              <span className="text-ui-disabled italic">No active document</span>
+              <span className="text-ui-disabled italic">{t('No active document')}</span>
             )}
           </div>
         )}
@@ -196,12 +212,12 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(({
             }`}
             title={
               valueCheckEnabled
-                ? '1-Click Value Check (Live B/W Tone Check) is ON — Click or press Shift+Y to disable'
-                : '1-Click Value Check (Shift+Y) — Toggle Live B/W Tone Preview'
+                ? t('1-Click Value Check (Live B/W Tone Check) is ON — Click or press Shift+Y to disable')
+                : t('1-Click Value Check (Shift+Y) — Toggle Live B/W Tone Preview')
             }
           >
             <Contrast className="w-3 h-3 shrink-0" />
-            <span>{valueCheckEnabled ? '[Value Check: B/W]' : 'Value'}</span>
+            <span>{valueCheckEnabled ? t('[Value Check: B/W]') : t('Value')}</span>
           </button>
         )}
       </div>
@@ -214,7 +230,7 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(({
             data-testid="status-module-cursor-coords"
             className="bg-ui-input border border-ui-subtle px-2 py-0.5 rounded-ui-sm flex items-center gap-1.5"
           >
-            <span className="text-ui-muted text-[10px]">Pos:</span>
+            <span className="text-ui-muted text-[10px]">{t('Pos:')}</span>
             <span ref={posTextRef} className="text-ui-primary text-[11px] tabular-nums">
               — , —
             </span>
@@ -227,7 +243,7 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(({
             data-testid="status-module-pressure"
             className="bg-ui-input border border-ui-subtle px-2 py-0.5 rounded-ui-sm flex items-center gap-2"
           >
-            <span className="text-ui-muted text-[10px]">Pressure:</span>
+            <span className="text-ui-muted text-[10px]">{t('Pressure:')}</span>
             <div className="w-14 h-1.5 bg-ui-control rounded-full overflow-hidden">
               <div
                 ref={pressureBarRef}
@@ -253,9 +269,9 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(({
                   ? 'cursor-pointer hover:bg-ui-control-hover text-ui-primary'
                   : 'opacity-40 pointer-events-none'
               }`}
-              title="Canvas Rotation (Click or Double-click to Reset 0°)"
+              title={t('Canvas Rotation (Click or Double-click to Reset 0°)')}
             >
-              <span className="text-ui-muted text-[10px]">Angle:</span>
+              <span className="text-ui-muted text-[10px]">{t('Angle:')}</span>
               <span className="text-ui-primary font-medium text-[11px] tabular-nums">
                 {hasOpenDocument ? formatRotationDegrees(rotation) : '0°'}
               </span>
@@ -273,11 +289,11 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(({
               }`}
               title={
                 onResetZoomTo100
-                  ? 'Canvas Zoom Level (Click to Reset to 100% — Ctrl+1)'
-                  : 'Canvas Zoom Level'
+                  ? t('Canvas Zoom Level (Click to Reset to 100% — Ctrl+1)')
+                  : t('Canvas Zoom Level')
               }
             >
-              <span className="text-ui-muted text-[10px]">Zoom:</span>
+              <span className="text-ui-muted text-[10px]">{t('Zoom:')}</span>
               <span className="text-ui-primary font-medium text-[11px] tabular-nums">
                 {hasOpenDocument ? formatZoomPercent(zoom) : '—'}
               </span>

@@ -8,6 +8,7 @@ import {
   enforceColorMode,
   HSV,
 } from '../utils/colorUtils';
+import { useI18n } from '../i18n';
 
 export interface ColorWheelProps {
   primaryColor: string;
@@ -38,6 +39,7 @@ export const ColorWheel: React.FC<ColorWheelProps> = ({
   containerHeight,
   activeTarget: controlledActiveTarget,
 }) => {
+  const { t } = useI18n();
   const activeTarget = controlledActiveTarget ?? 'primary';
   const [wheelMode, setWheelMode] = useState<'square' | 'triangle'>('square');
   const activeColor = activeTarget === 'primary' ? primaryColor : secondaryColor;
@@ -385,7 +387,11 @@ export const ColorWheel: React.FC<ColorWheelProps> = ({
       <button
         type="button"
         onClick={() => setWheelMode((m) => (m === 'square' ? 'triangle' : 'square'))}
-        title={`Switch to ${wheelMode === 'square' ? 'Triangle' : 'Square'} Mode`}
+        title={
+          wheelMode === 'square'
+            ? t('Switch to Triangle Mode')
+            : t('Switch to Square Mode')
+        }
         className="absolute bottom-1 right-1.5 w-5 h-5 rounded-ui-xs flex items-center justify-center text-ui-icon-muted hover:text-ui-primary hover:bg-ui-control-hover transition-colors cursor-pointer"
       >
         {wheelMode === 'square' ? (

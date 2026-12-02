@@ -781,7 +781,11 @@ export type HistoryActionType =
   | 'pen'
   | 'filter'
   | 'auto-action'
-  | 'layer';
+  | 'layer'
+  | 'canvas-resize'
+  | 'selection'
+  | 'ruler'
+  | 'animation';
 
 export type LiquifyMode =
   | 'push'
@@ -1204,6 +1208,21 @@ export interface LayerTreeDelta {
   afterActiveLayerId?: string;
 }
 
+export interface DocumentStateDelta {
+  beforeDimensions?: CanvasDimensions;
+  afterDimensions?: CanvasDimensions;
+  beforePerspectiveRuler?: PerspectiveRuler | null;
+  afterPerspectiveRuler?: PerspectiveRuler | null;
+  beforeStraightRuler?: StraightRuler | null;
+  afterStraightRuler?: StraightRuler | null;
+  beforeAnimationTimeline?: AnimationTimeline | null;
+  afterAnimationTimeline?: AnimationTimeline | null;
+  beforeSelection?: CanvasSelection | null;
+  afterSelection?: CanvasSelection | null;
+  /** Optional key to coalesce rapid continuous drags (e.g. ruler handle drag, animation slider). */
+  coalesceKey?: string;
+}
+
 export interface HistoryItem extends HistoryItemMeta {
   imageData?: ImageData;
   beforeImageData?: ImageData | null;
@@ -1217,6 +1236,7 @@ export interface HistoryItem extends HistoryItemMeta {
     after: VectorStroke[];
   };
   layerTreeDelta?: LayerTreeDelta;
+  documentStateDelta?: DocumentStateDelta;
   peerId?: string | number;
   strokeId?: string;
   isMaskEdit?: boolean;

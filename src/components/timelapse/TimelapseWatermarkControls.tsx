@@ -7,6 +7,7 @@ import {
   TimelapseWatermarkPosition,
 } from '../../utils/timelapseWatermark';
 import { ToggleSwitch } from '../ui';
+import { isImeComposing, useI18n } from '../../i18n';
 
 const POSITION_GRID: Array<{ value: TimelapseWatermarkPosition; label: string }> = [
   { value: 'top-left', label: 'TL' },
@@ -40,6 +41,7 @@ export const TimelapseWatermarkControls: React.FC<TimelapseWatermarkControlsProp
   disabled = false,
   onError,
 }) => {
+  const { t, tc } = useI18n();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const patch = (partial: Partial<TimelapseWatermarkConfig>) => {
@@ -53,7 +55,7 @@ export const TimelapseWatermarkControls: React.FC<TimelapseWatermarkControlsProp
       const dataUrl = await prepareWatermarkImageDataUrl(file);
       patch({ mode: 'image', imageDataUrl: dataUrl, enabled: true });
     } catch (err) {
-      onError?.(err instanceof Error ? err.message : 'Failed to load watermark image');
+      onError?.(err instanceof Error ? err.message : t('Failed to load watermark image'));
     } finally {
       if (fileInputRef.current) fileInputRef.current.value = '';
     }
@@ -64,23 +66,23 @@ export const TimelapseWatermarkControls: React.FC<TimelapseWatermarkControlsProp
       {/* Master Enable Toggle */}
       <div className="flex items-center justify-between bg-ui-header border border-ui-subtle rounded-ui-md px-3 py-2">
         <div>
-          <div className="text-[11px] font-medium text-ui-primary">Enable Watermark</div>
+          <div className="text-[11px] font-medium text-ui-primary">{t('Enable Watermark')}</div>
           <div className="text-[10px] text-ui-muted">
-            Rendered live in preview and burned into exported videos
+            {t('Rendered live in preview and burned into exported videos')}
           </div>
         </div>
         <ToggleSwitch
           checked={config.enabled}
           onChange={(enabled) => patch({ enabled })}
           disabled={disabled}
-          aria-label="Enable watermark"
+          aria-label={t('Enable watermark')}
         />
       </div>
 
       <div className={config.enabled ? 'space-y-3' : 'space-y-3 opacity-50 pointer-events-none'}>
         {/* Watermark Mode */}
         <div className="space-y-1">
-          <label className="text-[10px] uppercase tracking-wider text-ui-muted block">Type</label>
+          <label className="text-[10px] uppercase tracking-wider text-ui-muted block">{t('Type')}</label>
           <div className="grid grid-cols-2 gap-1 bg-ui-input border border-ui-subtle p-0.5 rounded-ui-sm">
             <button
               type="button"
@@ -93,7 +95,7 @@ export const TimelapseWatermarkControls: React.FC<TimelapseWatermarkControlsProp
               }`}
             >
               <Type className="w-3 h-3" />
-              <span>Text</span>
+              <span>{t('Text')}</span>
             </button>
             <button
               type="button"
@@ -106,7 +108,7 @@ export const TimelapseWatermarkControls: React.FC<TimelapseWatermarkControlsProp
               }`}
             >
               <ImageIcon className="w-3 h-3" />
-              <span>Logo / Signature</span>
+              <span>{t('Logo / Signature')}</span>
             </button>
           </div>
         </div>
@@ -116,7 +118,7 @@ export const TimelapseWatermarkControls: React.FC<TimelapseWatermarkControlsProp
           <div className="space-y-2.5">
             <div className="space-y-1">
               <label className="text-[10px] uppercase tracking-wider text-ui-muted block">
-                Watermark Text
+                {t('Watermark Text')}
               </label>
               <input
                 type="text"
@@ -124,7 +126,11 @@ export const TimelapseWatermarkControls: React.FC<TimelapseWatermarkControlsProp
                 value={config.text}
                 disabled={disabled}
                 onChange={(e) => patch({ text: e.target.value })}
-                placeholder="@yourhandle or Ink Studio"
+                onKeyDown={(e) => {
+                  e.stopPropagation();
+                  if (isImeComposing(e)) return;
+                }}
+                placeholder={t('@yourhandle or Ink Studio')}
                 className="w-full h-7 px-2.5 rounded-ui-sm bg-ui-input border border-ui-default text-xs text-ui-primary focus:outline-none focus:border-ui-focus"
               />
             </div>
@@ -132,7 +138,7 @@ export const TimelapseWatermarkControls: React.FC<TimelapseWatermarkControlsProp
             <div className="grid grid-cols-2 gap-2">
               <div className="space-y-1">
                 <label className="text-[10px] uppercase tracking-wider text-ui-muted block">
-                  Style
+                  {t('Style')}
                 </label>
                 <div className="grid grid-cols-4 gap-0.5 bg-ui-input border border-ui-subtle p-0.5 rounded-ui-sm">
                   {FONT_STYLES.map((st) => (
@@ -147,7 +153,7 @@ export const TimelapseWatermarkControls: React.FC<TimelapseWatermarkControlsProp
                           : 'text-ui-muted hover:text-ui-primary'
                       }`}
                     >
-                      {st.label}
+                      {tc('fontStyle', st.label)}
                     </button>
                   ))}
                 </div>
@@ -155,7 +161,7 @@ export const TimelapseWatermarkControls: React.FC<TimelapseWatermarkControlsProp
 
               <div className="space-y-1">
                 <label className="text-[10px] uppercase tracking-wider text-ui-muted block">
-                  Color
+                  {t('Color')}
                 </label>
                 <div className="flex items-center gap-1 h-7 px-1.5 rounded-ui-sm bg-ui-input border border-ui-subtle">
                   {QUICK_COLORS.map((hex) => (
@@ -175,7 +181,7 @@ export const TimelapseWatermarkControls: React.FC<TimelapseWatermarkControlsProp
                   ))}
                   <input
                     type="color"
-                    aria-label="Custom watermark color"
+                    aria-label={t('Custom watermark color')}
                     value={config.textColor}
                     disabled={disabled}
                     onChange={(e) => patch({ textColor: e.target.value })}
@@ -186,12 +192,12 @@ export const TimelapseWatermarkControls: React.FC<TimelapseWatermarkControlsProp
             </div>
 
             <div className="flex items-center justify-between bg-ui-header/70 border border-ui-subtle rounded-ui-sm px-2.5 py-1.5">
-              <span className="text-[11px] text-ui-secondary">Subtle backdrop pill</span>
+              <span className="text-[11px] text-ui-secondary">{t('Subtle backdrop pill')}</span>
               <ToggleSwitch
                 checked={config.showBackdrop}
                 onChange={(showBackdrop) => patch({ showBackdrop })}
                 disabled={disabled}
-                aria-label="Watermark backdrop pill"
+                aria-label={t('Watermark backdrop pill')}
               />
             </div>
           </div>
@@ -209,7 +215,7 @@ export const TimelapseWatermarkControls: React.FC<TimelapseWatermarkControlsProp
                 {config.imageDataUrl ? (
                   <img
                     src={config.imageDataUrl}
-                    alt="Watermark logo preview"
+                    alt={t('Watermark logo preview')}
                     className="max-w-full max-h-full object-contain"
                   />
                 ) : (
@@ -218,7 +224,7 @@ export const TimelapseWatermarkControls: React.FC<TimelapseWatermarkControlsProp
               </div>
               <div className="flex-1 min-w-0 space-y-1">
                 <div className="text-[11px] text-ui-primary font-medium truncate">
-                  {config.imageDataUrl ? 'Custom logo / signature' : 'No image selected'}
+                  {config.imageDataUrl ? t('Custom logo / signature') : t('No image selected')}
                 </div>
                 <div className="flex items-center gap-1.5">
                   <button
@@ -228,14 +234,14 @@ export const TimelapseWatermarkControls: React.FC<TimelapseWatermarkControlsProp
                     className="px-2 py-1 rounded-ui-xs bg-ui-control hover:bg-ui-control-hover border border-ui-default text-[10px] text-ui-primary flex items-center gap-1 cursor-pointer"
                   >
                     <Upload className="w-3 h-3" />
-                    <span>{config.imageDataUrl ? 'Replace' : 'Upload PNG/SVG'}</span>
+                    <span>{config.imageDataUrl ? t('Replace') : t('Upload PNG/SVG')}</span>
                   </button>
                   {config.imageDataUrl && (
                     <button
                       type="button"
                       disabled={disabled}
                       onClick={() => patch({ imageDataUrl: null })}
-                      title="Remove logo"
+                      title={t('Remove logo')}
                       className="p-1 rounded-ui-xs bg-ui-control hover:bg-ui-danger/15 border border-ui-subtle text-ui-muted hover:text-ui-danger cursor-pointer"
                     >
                       <Trash2 className="w-3 h-3" />
@@ -250,7 +256,7 @@ export const TimelapseWatermarkControls: React.FC<TimelapseWatermarkControlsProp
         {/* Position Anchor Grid */}
         <div className="space-y-1">
           <label className="text-[10px] uppercase tracking-wider text-ui-muted block">
-            Position
+            {t('Position')}
           </label>
           <div className="grid grid-cols-4 gap-1 bg-ui-input border border-ui-subtle p-1 rounded-ui-sm">
             {POSITION_GRID.map((pos) => (
@@ -267,7 +273,7 @@ export const TimelapseWatermarkControls: React.FC<TimelapseWatermarkControlsProp
                     : 'text-ui-muted hover:text-ui-primary'
                 }`}
               >
-                {pos.label}
+                {tc('wmPos', pos.label)}
               </button>
             ))}
           </div>
@@ -277,7 +283,7 @@ export const TimelapseWatermarkControls: React.FC<TimelapseWatermarkControlsProp
         <div className="grid grid-cols-3 gap-2">
           <div className="space-y-1">
             <div className="flex items-center justify-between text-[10px] text-ui-muted">
-              <span>Size</span>
+              <span>{t('Size')}</span>
               <span className="font-ui-mono tabular-nums text-ui-secondary">{config.scale}%</span>
             </div>
             <input
@@ -294,7 +300,7 @@ export const TimelapseWatermarkControls: React.FC<TimelapseWatermarkControlsProp
 
           <div className="space-y-1">
             <div className="flex items-center justify-between text-[10px] text-ui-muted">
-              <span>Opacity</span>
+              <span>{t('Opacity')}</span>
               <span className="font-ui-mono tabular-nums text-ui-secondary">
                 {Math.round(config.opacity * 100)}%
               </span>
@@ -313,7 +319,7 @@ export const TimelapseWatermarkControls: React.FC<TimelapseWatermarkControlsProp
 
           <div className="space-y-1">
             <div className="flex items-center justify-between text-[10px] text-ui-muted">
-              <span>Margin</span>
+              <span>{t('Margin')}</span>
               <span className="font-ui-mono tabular-nums text-ui-secondary">{config.margin}%</span>
             </div>
             <input

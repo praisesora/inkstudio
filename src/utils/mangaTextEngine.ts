@@ -57,7 +57,7 @@ export interface TextLayoutResult {
 
 // Characters that should be rotated 90 degrees clockwise in vertical writing mode
 const ROTATED_PUNCTUATION = new Set([
-  '—', '―', '–', '-', '…', '‥', '~', '～', ':', ';',
+  '—', '―', '–', '-', 'ー', '…', '‥', '~', '～', '〜', ':', ';',
   '「', '」', '『', '』', '（', '）', '(', ')', '【', '】',
   '［', '］', '[', ']', '｛', '｝', '{', '}', '〈', '〉',
   '《', '》', '＜', '＞', '<', '>', '〔', '〕', '|', '｜',
@@ -67,6 +67,12 @@ const ROTATED_PUNCTUATION = new Set([
 // Japanese punctuation that needs shifting to the upper right corner in vertical mode
 const SHIFTED_PUNCTUATION = new Set([
   '。', '、', '，', '．', '・',
+]);
+
+// Japanese small kana (拗音・促音) shift subtly toward top-right in traditional vertical lettering
+const SMALL_KANA = new Set([
+  'ぁ', 'ぃ', 'ぅ', 'ぇ', 'ぉ', 'っ', 'ゃ', 'ゅ', 'ょ', 'ゎ',
+  'ァ', 'ィ', 'ゥ', 'ェ', 'ォ', 'ッ', 'ャ', 'ュ', 'ョ', 'ヮ', 'ヵ', 'ヶ',
 ]);
 
 let cachedMeasureCtx: CanvasRenderingContext2D | null | undefined;
@@ -408,6 +414,9 @@ export function computeMangaTextLayout(
       } else if (SHIFTED_PUNCTUATION.has(char)) {
         dx = fontSize * 0.28;
         dy = -fontSize * 0.28;
+      } else if (SMALL_KANA.has(char)) {
+        dx = fontSize * 0.1;
+        dy = -fontSize * 0.08;
       }
 
       glyphs.push({

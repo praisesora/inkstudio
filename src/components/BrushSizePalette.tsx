@@ -11,6 +11,7 @@ import {
 import { ToolType } from '../types/editor';
 import { ThemePreset } from '../types/settings';
 import { BRUSH_SIZE_PRESETS } from '../utils/brushPresetManager';
+import { useI18n } from '../i18n';
 
 export interface BrushSizePaletteProps {
   currentSize: number;
@@ -37,8 +38,10 @@ export const BrushSizePalette: React.FC<BrushSizePaletteProps> = React.memo(({
   hideHeader = false,
   themePreset = 'modern',
 }) => {
+  const { t, td } = useI18n();
   const [showMenu, setShowMenu] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
+  const displayBrushName = activeBrushName ? td(activeBrushName) : t('Brush');
 
   useEffect(() => {
     if (!showMenu) return;
@@ -148,7 +151,7 @@ export const BrushSizePalette: React.FC<BrushSizePaletteProps> = React.memo(({
               <button
                 type="button"
                 onClick={() => setShowMenu((prev) => !prev)}
-                title="Brush Size Options"
+                title={t('Brush Size Options')}
                 className="p-1 rounded-ui-xs transition-colors cursor-pointer text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover"
               >
                 <Menu className="w-3.5 h-3.5" />
@@ -166,7 +169,7 @@ export const BrushSizePalette: React.FC<BrushSizePaletteProps> = React.memo(({
                       className="w-full px-3 py-1.5 text-left hover:bg-ui-control-hover hover:text-ui-primary flex items-center space-x-2 cursor-pointer"
                     >
                       <RotateCcw className="w-3 h-3 text-ui-accent" />
-                      <span>Reset Size to Default</span>
+                      <span>{t('Reset Size to Default')}</span>
                     </button>
                   )}
                   {onResetAllSettings && (
@@ -179,11 +182,11 @@ export const BrushSizePalette: React.FC<BrushSizePaletteProps> = React.memo(({
                       className="w-full px-3 py-1.5 text-left hover:bg-ui-danger/15 hover:text-ui-danger flex items-center space-x-2 cursor-pointer"
                     >
                       <RotateCcw className="w-3 h-3 text-ui-danger" />
-                      <span>Reset All Brush Settings</span>
+                      <span>{t('Reset All Brush Settings')}</span>
                     </button>
                   )}
                   <div className="px-3 py-1 text-[10px] font-ui-mono tabular-nums text-ui-muted border-t border-ui-subtle mt-1">
-                    Current: {currentSize} px
+                    {t('Current: {size} px', { size: currentSize })}
                   </div>
                 </div>
               )}
@@ -193,9 +196,9 @@ export const BrushSizePalette: React.FC<BrushSizePaletteProps> = React.memo(({
 
             <span
               className="text-[11px] font-medium tracking-tight truncate"
-              title={`Brush size [${activeBrushName || 'Brush'}]`}
+              title={t('Brush size [{name}]', { name: displayBrushName })}
             >
-              {activeBrushName || 'Brush'}
+              {displayBrushName}
             </span>
           </div>
 

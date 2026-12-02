@@ -20,6 +20,7 @@ import {
   isValidHex,
 } from '../utils/colorUtils';
 import { safeLocalStorageGetItem, safeLocalStorageSetItem } from '../utils/safeStorage';
+import { isImeComposing, useI18n } from '../i18n';
 
 export interface ColorSliderProps {
   primaryColor: string;
@@ -69,6 +70,7 @@ export const ColorSlider: React.FC<ColorSliderProps> = ({
   hideHeader = false,
   compact = false,
 }) => {
+  const { t } = useI18n();
   // Target swatch being edited: 'primary' or 'secondary'
   const [internalActiveTarget, setInternalActiveTarget] = useState<'primary' | 'secondary'>('primary');
   const activeTarget = controlledActiveTarget ?? internalActiveTarget;
@@ -416,7 +418,7 @@ export const ColorSlider: React.FC<ColorSliderProps> = ({
             <Menu className="w-3.5 h-3.5 text-ui-icon-muted cursor-pointer hover:text-ui-primary transition-colors" />
             <div className="flex items-center space-x-1.5">
               <Sliders className="w-3.5 h-3.5 text-ui-accent" />
-              <span className="font-medium tracking-wide">Color Slider</span>
+              <span className="font-medium tracking-wide">{t('Color Slider')}</span>
             </div>
           </div>
 
@@ -424,7 +426,7 @@ export const ColorSlider: React.FC<ColorSliderProps> = ({
             <button
               type="button"
               onClick={onSwapColors}
-              title="Swap Primary & Secondary Colors (X)"
+              title={t('Swap Primary & Secondary Colors (X)')}
               className="flex items-center space-x-1 px-1.5 py-0.5 bg-ui-control hover:bg-ui-control-hover text-ui-muted hover:text-ui-primary rounded-ui-xs border border-ui-subtle transition-colors cursor-pointer"
             >
               <ArrowLeftRight className="w-3 h-3" />
@@ -450,7 +452,7 @@ export const ColorSlider: React.FC<ColorSliderProps> = ({
             <button
               type="button"
               onClick={() => setMode('rgb')}
-              title="RGB Color Model"
+              title={t('RGB Color Model')}
               className={`flex-1 py-1 flex items-center justify-center cursor-pointer transition-colors relative ${
                 mode === 'rgb'
                   ? 'bg-ui-control-active text-ui-primary font-semibold'
@@ -466,7 +468,7 @@ export const ColorSlider: React.FC<ColorSliderProps> = ({
             <button
               type="button"
               onClick={() => setMode('hsv')}
-              title="HSV Color Model"
+              title={t('HSV Color Model')}
               className={`flex-1 py-1 flex items-center justify-center cursor-pointer transition-colors border-t border-ui-subtle relative ${
                 mode === 'hsv'
                   ? 'bg-ui-control-active text-ui-primary font-semibold'
@@ -482,7 +484,7 @@ export const ColorSlider: React.FC<ColorSliderProps> = ({
             <button
               type="button"
               onClick={() => setMode('cmyk')}
-              title="CMYK Color Model"
+              title={t('CMYK Color Model')}
               className={`flex-1 py-1 flex items-center justify-center cursor-pointer transition-colors border-t border-ui-subtle relative ${
                 mode === 'cmyk'
                   ? 'bg-ui-control-active text-ui-primary font-semibold'
@@ -563,7 +565,7 @@ export const ColorSlider: React.FC<ColorSliderProps> = ({
                     <button
                       type="button"
                       onClick={() => handleStep(channel.id, 1)}
-                      title="Increment (+1)"
+                      title={t('Increment (+1)')}
                       className="p-0 text-ui-icon-muted hover:text-ui-accent active:text-ui-primary cursor-pointer transition-colors"
                     >
                       <ChevronUp className="w-2.5 h-2.5" />
@@ -571,7 +573,7 @@ export const ColorSlider: React.FC<ColorSliderProps> = ({
                     <button
                       type="button"
                       onClick={() => handleStep(channel.id, -1)}
-                      title="Decrement (-1)"
+                      title={t('Decrement (-1)')}
                       className="p-0 text-ui-icon-muted hover:text-ui-accent active:text-ui-primary cursor-pointer transition-colors"
                     >
                       <ChevronDown className="w-2.5 h-2.5" />
@@ -593,7 +595,9 @@ export const ColorSlider: React.FC<ColorSliderProps> = ({
                   setActiveTarget('primary');
                   if (currentTool === 'eraser' && onSelectTool) onSelectTool('brush');
                 }}
-                title={`Primary Color: ${primaryColor} (Click to select & edit)`}
+                title={t('Primary Color: {color} (Click to select & edit)', {
+                  color: primaryColor,
+                })}
                 className={`flex-1 ${swatchHeight} rounded-ui-sm cursor-pointer transition-all relative overflow-hidden ${
                   activeTarget === 'primary' && !isTransparentActive
                     ? 'ring-1 ring-ui-accent ring-offset-1 ring-offset-ui-panel border border-ui-strong z-10'
@@ -608,7 +612,9 @@ export const ColorSlider: React.FC<ColorSliderProps> = ({
                   setActiveTarget('secondary');
                   if (currentTool === 'eraser' && onSelectTool) onSelectTool('brush');
                 }}
-                title={`Secondary Color: ${secondaryColor} (Click to select & edit)`}
+                title={t('Secondary Color: {color} (Click to select & edit)', {
+                  color: secondaryColor,
+                })}
                 className={`flex-1 ${swatchHeight} rounded-ui-sm cursor-pointer transition-all relative overflow-hidden ${
                   activeTarget === 'secondary' && !isTransparentActive
                     ? 'ring-1 ring-ui-accent ring-offset-1 ring-offset-ui-panel border border-ui-strong z-10'
@@ -620,7 +626,7 @@ export const ColorSlider: React.FC<ColorSliderProps> = ({
               <button
                 type="button"
                 onClick={handleToggleTransparent}
-                title="Transparent Color / Eraser Mode (C)"
+                title={t('Transparent Color / Eraser Mode (C)')}
                 className={`flex-1 ${swatchHeight} rounded-ui-sm cursor-pointer transition-all relative overflow-hidden ${
                   isTransparentActive
                     ? 'ring-1 ring-ui-accent ring-offset-1 ring-offset-ui-panel border border-ui-strong z-10'
@@ -643,6 +649,7 @@ export const ColorSlider: React.FC<ColorSliderProps> = ({
                   onChange={(e) => handleHexInput(e.target.value)}
                   onBlur={handleHexCommit}
                   onKeyDown={(e) => {
+                    if (isImeComposing(e)) return;
                     if (e.key === 'Enter') handleHexCommit();
                   }}
                   className="w-full bg-ui-input border border-ui-default focus:border-ui-focus rounded-ui-sm pl-5 pr-7 py-1 text-ui-primary font-ui-mono tabular-nums text-xs outline-none"
@@ -652,7 +659,7 @@ export const ColorSlider: React.FC<ColorSliderProps> = ({
                 <button
                   type="button"
                   onClick={copyHexToClipboard}
-                  title="Copy Hex Code"
+                  title={t('Copy Hex Code')}
                   className="absolute right-1.5 p-1 text-ui-icon-muted hover:text-ui-primary rounded-ui-xs transition-colors cursor-pointer"
                 >
                   {copiedHex ? (
@@ -670,9 +677,9 @@ export const ColorSlider: React.FC<ColorSliderProps> = ({
         {!compact && recentColors && recentColors.length > 0 && (
           <div className="pt-1.5 border-t border-ui-subtle">
             <div className="flex items-center justify-between text-[10px] text-ui-muted mb-1 font-medium">
-              <span>Recent Colors</span>
+              <span>{t('Recent Colors')}</span>
               <span className="text-[9px] font-ui-mono tabular-nums text-ui-muted">
-                {recentColors.length} items
+                {t('{count} items', { count: recentColors.length })}
               </span>
             </div>
             <div className="flex items-center space-x-1 overflow-x-auto py-0.5 no-scrollbar">
@@ -683,7 +690,7 @@ export const ColorSlider: React.FC<ColorSliderProps> = ({
                   onClick={() => {
                     commitHexColor(color, false);
                   }}
-                  title={`Recent: ${color}`}
+                  title={t('Recent: {color}', { color })}
                   className={`w-5 h-5 rounded-ui-xs border shrink-0 cursor-pointer transition-transform hover:scale-110 ${
                     activeColor.toLowerCase() === color.toLowerCase()
                       ? 'border-ui-accent ring-1 ring-ui-accent-border'

@@ -18,6 +18,7 @@ import {
   isBackgroundLayerId,
 } from './layerTreeOps';
 import { LayerCanvasRegistryApi, LayerManagerContext } from './types';
+import { t, tc } from '../../i18n';
 
 export function useLayerPropertiesAndMasks(
   ctx: LayerManagerContext,
@@ -44,7 +45,7 @@ export function useLayerPropertiesAndMasks(
     setLayers(next);
     activeTileGridRef.current.notifyChange(true);
     recordLayerHistory(
-      'Toggle Visibility',
+      t('Toggle Visibility'),
       id,
       createLayerTreeSnapshotDelta(prev, next, activeLayerIdRef.current, activeLayerIdRef.current),
       undefined,
@@ -63,7 +64,7 @@ export function useLayerPropertiesAndMasks(
     setLayers(next);
     activeTileGridRef.current.notifyChange(true);
     recordLayerHistory(
-      'Layer Opacity',
+      t('Layer Opacity'),
       id,
       createLayerTreeSnapshotDelta(prev, next, activeLayerIdRef.current, activeLayerIdRef.current, {
         coalesceKey: `opacity:${id}`,
@@ -83,7 +84,7 @@ export function useLayerPropertiesAndMasks(
     setLayers(next);
     activeTileGridRef.current.notifyChange(true);
     recordLayerHistory(
-      `Blend Mode (${blendMode})`,
+      t('Blend Mode ({mode})', { mode: tc('blendModeId', blendMode) }),
       id,
       createLayerTreeSnapshotDelta(prev, next, activeLayerIdRef.current, activeLayerIdRef.current),
       undefined,
@@ -99,7 +100,7 @@ export function useLayerPropertiesAndMasks(
     layersRef.current = next;
     setLayers(next);
     recordLayerHistory(
-      'Toggle Layer Lock',
+      t('Toggle Layer Lock'),
       id,
       createLayerTreeSnapshotDelta(prev, next, activeLayerIdRef.current, activeLayerIdRef.current),
       undefined,
@@ -128,7 +129,7 @@ export function useLayerPropertiesAndMasks(
     setLayers(next);
     activeTileGridRef.current.notifyChange(true);
     recordLayerHistory(
-      'Toggle Clipping Mask',
+      t('Toggle Clipping Mask'),
       id,
       createLayerTreeSnapshotDelta(prev, next, activeLayerIdRef.current, activeLayerIdRef.current),
       undefined,
@@ -145,7 +146,7 @@ export function useLayerPropertiesAndMasks(
     layersRef.current = next;
     setLayers(next);
     recordLayerHistory(
-      'Toggle Alpha Lock',
+      t('Toggle Alpha Lock'),
       id,
       createLayerTreeSnapshotDelta(prev, next, activeLayerIdRef.current, activeLayerIdRef.current),
       undefined,
@@ -161,7 +162,7 @@ export function useLayerPropertiesAndMasks(
     layersRef.current = next;
     setLayers(next);
     recordLayerHistory(
-      'Set Layer Color Label',
+      t('Set Layer Color Label'),
       id,
       createLayerTreeSnapshotDelta(prev, next, activeLayerIdRef.current, activeLayerIdRef.current),
       undefined,
@@ -200,7 +201,7 @@ export function useLayerPropertiesAndMasks(
     setLayers(next);
     activeTileGridRef.current.notifyChange(true);
     recordLayerHistory(
-      'Add Layer Mask',
+      t('Add Layer Mask'),
       layerId,
       createLayerTreeSnapshotDelta(prev, next, activeLayerIdRef.current, activeLayerIdRef.current, {
         cloneMasks: true,
@@ -253,7 +254,7 @@ export function useLayerPropertiesAndMasks(
       setLayers(next);
       grid.notifyChange(true);
       recordLayerHistory(
-        apply ? 'Apply Layer Mask' : 'Delete Layer Mask',
+        apply ? t('Apply Layer Mask') : t('Delete Layer Mask'),
         layerId,
         delta,
         tileDeltas,
@@ -273,7 +274,7 @@ export function useLayerPropertiesAndMasks(
     setLayers(next);
     activeTileGridRef.current.notifyChange(true);
     recordLayerHistory(
-      'Toggle Layer Mask',
+      t('Toggle Layer Mask'),
       layerId,
       createLayerTreeSnapshotDelta(prev, next, activeLayerIdRef.current, activeLayerIdRef.current),
       undefined,
@@ -290,7 +291,7 @@ export function useLayerPropertiesAndMasks(
     layersRef.current = next;
     setLayers(next);
     recordLayerHistory(
-      'Toggle Mask Link',
+      t('Toggle Mask Link'),
       layerId,
       createLayerTreeSnapshotDelta(prev, next, activeLayerIdRef.current, activeLayerIdRef.current),
       undefined,
@@ -341,11 +342,11 @@ export function useLayerPropertiesAndMasks(
       const id = `adjustment-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
 
       let defaultData: AdjustmentLayerData;
-      let layerName: string;
+      let nameTemplate: string;
 
       switch (type) {
         case 'curves':
-          layerName = 'Curves 1';
+          nameTemplate = 'Curves {n}';
           defaultData = customData || {
             type: 'curves',
             curves: {
@@ -357,7 +358,7 @@ export function useLayerPropertiesAndMasks(
           };
           break;
         case 'gradient-map':
-          layerName = 'Gradient Map 1';
+          nameTemplate = 'Gradient Map {n}';
           defaultData = customData || {
             type: 'gradient-map',
             stops: [
@@ -368,7 +369,7 @@ export function useLayerPropertiesAndMasks(
           };
           break;
         case 'levels':
-          layerName = 'Levels 1';
+          nameTemplate = 'Levels {n}';
           defaultData = customData || {
             type: 'levels',
             blackPoint: 0,
@@ -380,7 +381,7 @@ export function useLayerPropertiesAndMasks(
           };
           break;
         case 'color-balance':
-          layerName = 'Color Balance 1';
+          nameTemplate = 'Color Balance {n}';
           defaultData = customData || {
             type: 'color-balance',
             shadows: [0, 0, 0],
@@ -400,14 +401,17 @@ export function useLayerPropertiesAndMasks(
         : null;
 
       let count = 1;
-      const base = layerName.replace(/ \d+$/, '');
+      const enPrefix = nameTemplate.replace('{n}', '');
+      const locPrefix = t(nameTemplate, { n: '' });
+      const prefixes = enPrefix === locPrefix ? [enPrefix] : [locPrefix, enPrefix];
       prev.forEach((l) => {
-        if (l.name.startsWith(base)) {
-          const num = parseInt(l.name.replace(`${base} `, ''), 10);
+        const matched = prefixes.find((p) => l.name.startsWith(p));
+        if (matched) {
+          const num = parseInt(l.name.slice(matched.length), 10);
           if (!isNaN(num) && num >= count) count = num + 1;
         }
       });
-      const name = `${base} ${count}`;
+      const name = t(nameTemplate, { n: count });
 
       const newLayer: LayerItem = {
         id,
@@ -430,7 +434,7 @@ export function useLayerPropertiesAndMasks(
       setActiveLayerId(id);
       activeTileGridRef.current.notifyChange(true);
       recordLayerHistory(
-        `Add ${name}`,
+        t('Add {name}', { name }),
         id,
         createLayerTreeSnapshotDelta(prev, next, beforeActiveLayerId, id),
         undefined,
@@ -450,7 +454,7 @@ export function useLayerPropertiesAndMasks(
     setLayers(next);
     activeTileGridRef.current.notifyChange(true);
     recordLayerHistory(
-      'Update Adjustment',
+      t('Update Adjustment'),
       layerId,
       createLayerTreeSnapshotDelta(prev, next, activeLayerIdRef.current, activeLayerIdRef.current),
       undefined,
@@ -468,7 +472,7 @@ export function useLayerPropertiesAndMasks(
     setLayers(next);
     activeTileGridRef.current.notifyChange(true);
     recordLayerHistory(
-      'Layer Styles',
+      t('Layer Styles'),
       id,
       createLayerTreeSnapshotDelta(prev, next, activeLayerIdRef.current, activeLayerIdRef.current),
       undefined,

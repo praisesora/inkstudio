@@ -17,6 +17,7 @@ import { documentStore } from '../../utils/documentStore';
 import { TileFormat } from '../../utils/tileEngine';
 import { multiplayerService } from '../../services/multiplayerService';
 import { toolStoreActions, useToolStore } from '../../stores';
+import { t } from '../../i18n';
 import type { PushHistoryStepFn } from './types';
 
 export interface CloneSourceIndicator {
@@ -121,7 +122,7 @@ export function useRetouchTool({
         setLiveSamplePos(null);
         alignedOffsetRef.current = null;
         setIsPickingCloneSource(false);
-        showToast?.(`Clone source set (${Math.round(pt.x)}, ${Math.round(pt.y)})`);
+        showToast?.(t('Clone source set ({x}, {y})', { x: Math.round(pt.x), y: Math.round(pt.y) }));
         return true;
       }
 
@@ -131,7 +132,7 @@ export function useRetouchTool({
         activeLayer.locked ||
         !isLayerEffectivelyVisible(activeLayer)
       ) {
-        showToast?.('Select an unlocked, visible raster layer to use Retouch tools');
+        showToast?.(t('Select an unlocked, visible raster layer to use Retouch tools'));
         return true;
       }
 
@@ -139,7 +140,7 @@ export function useRetouchTool({
       if (retouchSettings.mode === 'clone-stamp') {
         const anchor = cloneAnchorRef.current;
         if (!anchor) {
-          showToast?.('Alt+Click on canvas (or click Pick Source) to set Clone Stamp origin');
+          showToast?.(t('Alt+Click on canvas (or click Pick Source) to set Clone Stamp origin'));
           return true;
         }
         if (retouchSettings.cloneAligned && alignedOffsetRef.current) {
@@ -275,7 +276,7 @@ export function useRetouchTool({
         if (tileDeltas.length > 0) {
           pushHistoryStep(
             'retouch',
-            MODE_LABELS[session.mode] || 'Retouch',
+            t(MODE_LABELS[session.mode] || 'Retouch'),
             null,
             null,
             session.layerId,

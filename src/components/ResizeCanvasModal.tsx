@@ -50,6 +50,7 @@ import {
   nudgeCropDraft,
 } from '../utils/canvasResizeCrop';
 import { DPI_PRESETS } from './NewCanvasModal';
+import { isImeComposing, useI18n } from '../i18n';
 
 function gcd(a: number, b: number): number {
   a = Math.round(Math.abs(a));
@@ -85,6 +86,25 @@ function formatGridMode(mode: CropGridMode): string {
   if (mode === 'thirds') return 'Thirds';
   if (mode === 'golden') return 'Golden';
   return 'Off';
+}
+
+function areResizeDraftsEqual(a: CanvasResizeDraft | undefined, b: CanvasResizeDraft | undefined): boolean {
+  if (!a || !b) return a === b;
+  return (
+    a.originWidth === b.originWidth &&
+    a.originHeight === b.originHeight &&
+    a.cropX === b.cropX &&
+    a.cropY === b.cropY &&
+    a.width === b.width &&
+    a.height === b.height &&
+    a.dpi === b.dpi &&
+    a.scaleContent === b.scaleContent &&
+    a.anchor === b.anchor &&
+    a.lockRatio === b.lockRatio &&
+    a.ratioX === b.ratioX &&
+    a.ratioY === b.ratioY &&
+    a.gridMode === b.gridMode
+  );
 }
 
 interface NumericDraftInputProps {
@@ -164,6 +184,7 @@ export const ResizeCanvasModal: React.FC<ResizeCanvasModalProps> = ({
   onResize,
   selectionBounds = null,
 }) => {
+  const { t, tc, td } = useI18n();
   const widthInputId = useId();
   const heightInputId = useId();
   const cropXInputId = useId();
@@ -177,21 +198,108 @@ export const ResizeCanvasModal: React.FC<ResizeCanvasModalProps> = ({
   const [pos, setPos] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const isDraggingWindowRef = useRef(false);
   const dragStartRef = useRef({ startX: 0, startY: 0, initX: 0, initY: 0 });
+  const draftHistoryRef = useRef<CanvasResizeDraft[]>([]);
+  const draftHistoryIndexRef = useRef<number>(-1);
+  const isApplyingDraftHistoryRef = useRef<boolean>(false);
+  const isPointerDownRef = useRef<boolean>(false);
+  const pendingPointerDraftPushRef = useRef<boolean>(false);
 
-  // Ensure draft is initialized and synchronized whenever opened
+  const pushDraftHistorySnapshot = useCallback((snapshot: CanvasResizeDraft) => {
+    const stack = draftHistoryRef.current;
+    const idx = draftHistoryIndexRef.current;
+    if (idx >= 0 && areResizeDraftsEqual(stack[idx], snapshot)) return;
+    const truncated = idx >= 0 ? stack.slice(0, idx + 1) : [];
+    truncated.push({ ...snapshot });
+    if (truncated.length > 100) {
+      truncated.shift();
+    }
+    draftHistoryRef.current = truncated;
+    draftHistoryIndexRef.current = truncated.length - 1;
+  }, []);
+
+  // Ensure draft and live crop draft undo stack are initialized whenever opened
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      draftHistoryRef.current = [];
+      draftHistoryIndexRef.current = -1;
+      isPointerDownRef.current = false;
+      pendingPointerDraftPushRef.current = false;
+      isApplyingDraftHistoryRef.current = false;
+      return;
+    }
     userToggledLockRef.current = false;
     setPos({ x: 0, y: 0 });
     const existing = useUiStore.getState().canvasResizeDraft;
-    if (
-      !existing ||
-      existing.originWidth !== currentDimensions.width ||
-      existing.originHeight !== currentDimensions.height
-    ) {
-      uiStoreActions.updateCanvasResizeDraft(createInitialCanvasResizeDraft(currentDimensions));
+    const initialDraft =
+      existing &&
+      existing.originWidth === currentDimensions.width &&
+      existing.originHeight === currentDimensions.height
+        ? existing
+        : createInitialCanvasResizeDraft(currentDimensions);
+    if (initialDraft !== existing) {
+      uiStoreActions.updateCanvasResizeDraft(initialDraft);
     }
+    draftHistoryRef.current = [{ ...initialDraft }];
+    draftHistoryIndexRef.current = 0;
   }, [isOpen, currentDimensions]);
+
+  // Coalesce continuous pointer drags on the crop overlay into a single draft undo step on pointerup
+  useEffect(() => {
+    if (!isOpen) return;
+    const onPointerDown = () => {
+      isPointerDownRef.current = true;
+    };
+    const onPointerEnd = () => {
+      isPointerDownRef.current = false;
+      if (pendingPointerDraftPushRef.current) {
+        pendingPointerDraftPushRef.current = false;
+        const latest = useUiStore.getState().canvasResizeDraft;
+        if (latest) {
+          pushDraftHistorySnapshot(latest);
+        }
+      }
+    };
+    window.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('pointerup', onPointerEnd, true);
+    window.addEventListener('pointercancel', onPointerEnd, true);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('pointerup', onPointerEnd, true);
+      window.removeEventListener('pointercancel', onPointerEnd, true);
+    };
+  }, [isOpen, pushDraftHistorySnapshot]);
+
+  // Record discrete draft changes (inputs, anchor buttons, presets, arrow nudges) into crop draft history
+  useEffect(() => {
+    if (!isOpen || !storeDraft) return;
+    if (isApplyingDraftHistoryRef.current) {
+      isApplyingDraftHistoryRef.current = false;
+      return;
+    }
+    if (isPointerDownRef.current) {
+      pendingPointerDraftPushRef.current = true;
+      return;
+    }
+    pushDraftHistorySnapshot(storeDraft);
+  }, [isOpen, storeDraft, pushDraftHistorySnapshot]);
+
+  const handleUndoDraft = useCallback(() => {
+    if (draftHistoryIndexRef.current <= 0) return;
+    draftHistoryIndexRef.current -= 1;
+    const target = draftHistoryRef.current[draftHistoryIndexRef.current];
+    if (!target) return;
+    isApplyingDraftHistoryRef.current = true;
+    uiStoreActions.updateCanvasResizeDraft({ ...target });
+  }, []);
+
+  const handleRedoDraft = useCallback(() => {
+    if (draftHistoryIndexRef.current >= draftHistoryRef.current.length - 1) return;
+    draftHistoryIndexRef.current += 1;
+    const target = draftHistoryRef.current[draftHistoryIndexRef.current];
+    if (!target) return;
+    isApplyingDraftHistoryRef.current = true;
+    uiStoreActions.updateCanvasResizeDraft({ ...target });
+  }, []);
 
   const draft: CanvasResizeDraft = useMemo(
     () => storeDraft ?? createInitialCanvasResizeDraft(currentDimensions),
@@ -219,6 +327,7 @@ export const ResizeCanvasModal: React.FC<ResizeCanvasModalProps> = ({
   useEffect(() => {
     if (!isOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
       const target = e.target as HTMLElement | null;
       const tag = target?.tagName;
       const isTextLike =
@@ -229,6 +338,22 @@ export const ResizeCanvasModal: React.FC<ResizeCanvasModalProps> = ({
         e.stopPropagation();
         onClose();
         return;
+      }
+
+      if (!isTextLike && (e.ctrlKey || e.metaKey) && !e.altKey) {
+        const lowerKey = e.key.toLowerCase();
+        if (lowerKey === 'z' && !e.shiftKey) {
+          e.preventDefault();
+          e.stopPropagation();
+          handleUndoDraft();
+          return;
+        }
+        if ((lowerKey === 'z' && e.shiftKey) || (lowerKey === 'y' && !e.shiftKey)) {
+          e.preventDefault();
+          e.stopPropagation();
+          handleRedoDraft();
+          return;
+        }
       }
 
       if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
@@ -274,7 +399,7 @@ export const ResizeCanvasModal: React.FC<ResizeCanvasModalProps> = ({
     };
     window.addEventListener('keydown', handleKeyDown, true);
     return () => window.removeEventListener('keydown', handleKeyDown, true);
-  }, [isOpen, onClose, handleApplyResize, updateDraft]);
+  }, [isOpen, onClose, handleApplyResize, handleUndoDraft, handleRedoDraft, updateDraft]);
 
   // Floating window drag handlers
   const handleWindowDragStart = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -363,7 +488,7 @@ export const ResizeCanvasModal: React.FC<ResizeCanvasModalProps> = ({
   if (!isOpen || isInspectorCollapsed) return null;
 
   const isCropping = !scaleContent;
-  const applyButtonLabel = isCropping && modified ? 'Apply Crop & Resize' : 'Resize Canvas';
+  const applyButtonLabel = isCropping && modified ? t('Apply Crop & Resize') : t('Resize Canvas');
 
   return (
     <div
@@ -388,7 +513,7 @@ export const ResizeCanvasModal: React.FC<ResizeCanvasModalProps> = ({
           onPointerCancel={handleWindowDragEnd}
           onDoubleClick={() => setPos({ x: 0, y: 0 })}
           className="h-9 px-3 bg-ui-header border-b border-ui-subtle flex items-center justify-between shrink-0 cursor-move"
-          title="Drag to move panel · Double-click to reset position"
+          title={t('Drag to move panel · Double-click to reset position')}
         >
           <div className="flex items-center gap-2 min-w-0">
             {isCropping ? (
@@ -400,7 +525,7 @@ export const ResizeCanvasModal: React.FC<ResizeCanvasModalProps> = ({
               id="resize-canvas-modal-title"
               className="text-xs font-medium text-ui-primary tracking-wide truncate"
             >
-              Resize Canvas
+              {t('Resize Canvas')}
             </h2>
             <GripHorizontal className="w-3.5 h-3.5 text-ui-disabled shrink-0" />
           </div>
@@ -409,8 +534,8 @@ export const ResizeCanvasModal: React.FC<ResizeCanvasModalProps> = ({
             <button
               type="button"
               onClick={() => uiStoreActions.setResizeInspectorCollapsed(true)}
-              aria-label="Collapse panel"
-              title="Hide panel while cropping on canvas"
+              aria-label={t('Collapse panel')}
+              title={t('Hide panel while cropping on canvas')}
               className="w-6 h-6 rounded-ui-sm flex items-center justify-center text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover transition-colors cursor-pointer"
             >
               <PanelRightClose className="w-3.5 h-3.5" />
@@ -418,8 +543,8 @@ export const ResizeCanvasModal: React.FC<ResizeCanvasModalProps> = ({
             <button
               type="button"
               onClick={onClose}
-              aria-label="Close"
-              title="Cancel (Esc)"
+              aria-label={t('Close')}
+              title={t('Cancel (Esc)')}
               className="w-6 h-6 rounded-ui-sm flex items-center justify-center text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover transition-colors cursor-pointer"
             >
               <X className="w-3.5 h-3.5" />
@@ -442,10 +567,10 @@ export const ResizeCanvasModal: React.FC<ResizeCanvasModalProps> = ({
             >
               <div className="flex items-center gap-1.5 font-medium text-[11px] text-ui-primary mb-0.5">
                 <Crop className="w-3 h-3 text-ui-accent shrink-0" />
-                <span>Canvas Bounds</span>
+                <span>{t('Canvas Bounds')}</span>
               </div>
               <p className="text-[10px] text-ui-muted leading-tight">
-                Crop or expand directly on canvas without distorting pixels.
+                {t('Crop or expand directly on canvas without distorting pixels.')}
               </p>
             </button>
 
@@ -460,17 +585,17 @@ export const ResizeCanvasModal: React.FC<ResizeCanvasModalProps> = ({
             >
               <div className="flex items-center gap-1.5 font-medium text-[11px] text-ui-primary mb-0.5">
                 <Maximize2 className="w-3 h-3 text-ui-accent shrink-0" />
-                <span>Scale Content</span>
+                <span>{t('Scale Content')}</span>
               </div>
               <p className="text-[10px] text-ui-muted leading-tight">
-                Resamples and scales all artwork to new dimensions.
+                {t('Resamples and scales all artwork to new dimensions.')}
               </p>
             </button>
           </div>
 
           {/* Current Dimensions Status Bar */}
           <div className="bg-ui-header border border-ui-subtle rounded-ui-md px-3 py-1.5 flex items-center justify-between">
-            <span className="text-ui-muted text-[11px]">Current</span>
+            <span className="text-ui-muted text-[11px]">{t('Current')}</span>
             <div className="flex items-center gap-1.5 font-ui-mono tabular-nums text-[11px]">
               <span className="text-ui-primary font-medium">
                 {currentDimensions.width} × {currentDimensions.height} px
@@ -484,7 +609,7 @@ export const ResizeCanvasModal: React.FC<ResizeCanvasModalProps> = ({
           <div className="bg-ui-header border border-ui-subtle rounded-ui-md p-2.5 space-y-2.5">
             <div className="flex items-center justify-between">
               <span className="text-[10px] font-medium text-ui-muted uppercase tracking-wider">
-                New Dimensions
+                {t('New Dimensions')}
               </span>
               <div className="flex items-center gap-1">
                 <button
@@ -497,8 +622,8 @@ export const ResizeCanvasModal: React.FC<ResizeCanvasModalProps> = ({
                   }`}
                   title={
                     lockRatio
-                      ? 'Keep aspect ratio locked (Shift also locks while dragging)'
-                      : 'Aspect ratio free (hold Shift while dragging handles to lock)'
+                      ? t('Keep aspect ratio locked (Shift also locks while dragging)')
+                      : t('Aspect ratio free (hold Shift while dragging handles to lock)')
                   }
                 >
                   {lockRatio ? (
@@ -506,13 +631,13 @@ export const ResizeCanvasModal: React.FC<ResizeCanvasModalProps> = ({
                   ) : (
                     <Unlock className="w-2.5 h-2.5 text-ui-icon-muted" />
                   )}
-                  <span>{lockRatio ? 'Keep Aspect Ratio' : 'Ratio Free'}</span>
+                  <span>{lockRatio ? t('Keep Aspect Ratio') : t('Ratio Free')}</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => updateDraft((prev) => applySwapDimensionsToDraft(prev))}
                   className="p-1 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-ui-muted hover:text-ui-primary transition-colors cursor-pointer"
-                  title="Swap Width and Height (Landscape ⇄ Portrait)"
+                  title={t('Swap Width and Height (Landscape ⇄ Portrait)')}
                 >
                   <ArrowLeftRight className="w-3 h-3" />
                 </button>
@@ -523,7 +648,7 @@ export const ResizeCanvasModal: React.FC<ResizeCanvasModalProps> = ({
               <div className="space-y-1">
                 <div className="flex items-center justify-between">
                   <label htmlFor={widthInputId} className="text-[11px] text-ui-muted">
-                    Width (px)
+                    {t('Width (px)')}
                   </label>
                   <span className="text-[10px] font-ui-mono tabular-nums text-ui-muted">
                     {percentW}%
@@ -542,7 +667,7 @@ export const ResizeCanvasModal: React.FC<ResizeCanvasModalProps> = ({
               <div className="space-y-1">
                 <div className="flex items-center justify-between">
                   <label htmlFor={heightInputId} className="text-[11px] text-ui-muted">
-                    Height (px)
+                    {t('Height (px)')}
                   </label>
                   <span className="text-[10px] font-ui-mono tabular-nums text-ui-muted">
                     {percentH}%
@@ -573,7 +698,7 @@ export const ResizeCanvasModal: React.FC<ResizeCanvasModalProps> = ({
                     : 'bg-ui-input border-ui-subtle text-ui-secondary hover:bg-ui-control-hover hover:text-ui-primary'
                 }`}
               >
-                Free
+                {tc('aspectRatio', 'Free')}
               </button>
               {RATIO_PRESETS.map((r) => {
                 const isActive = lockRatio && Math.abs(width / Math.max(1, height) - r.x / r.y) < 0.015;
@@ -603,10 +728,10 @@ export const ResizeCanvasModal: React.FC<ResizeCanvasModalProps> = ({
             <div className="bg-ui-header border border-ui-subtle rounded-ui-md p-2.5 space-y-2.5">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[10px] font-medium text-ui-muted uppercase tracking-wider">
-                  Crop Frame &amp; Anchor
+                  {t('Crop Frame & Anchor')}
                 </span>
                 <span className="text-[10px] text-ui-accent font-medium truncate">
-                  {anchor ? ANCHOR_LABELS[anchor] : 'Custom Crop'}
+                  {anchor ? td(ANCHOR_LABELS[anchor]) : t('Custom Crop')}
                 </span>
               </div>
 
@@ -614,7 +739,7 @@ export const ResizeCanvasModal: React.FC<ResizeCanvasModalProps> = ({
               <div className="grid grid-cols-2 gap-2.5">
                 <div className="space-y-0.5">
                   <label htmlFor={cropXInputId} className="text-[10px] text-ui-muted block">
-                    Crop X (px)
+                    {t('Crop X (px)')}
                   </label>
                   <NumericDraftInput
                     id={cropXInputId}
@@ -627,7 +752,7 @@ export const ResizeCanvasModal: React.FC<ResizeCanvasModalProps> = ({
                 </div>
                 <div className="space-y-0.5">
                   <label htmlFor={cropYInputId} className="text-[10px] text-ui-muted block">
-                    Crop Y (px)
+                    {t('Crop Y (px)')}
                   </label>
                   <NumericDraftInput
                     id={cropYInputId}
@@ -644,7 +769,7 @@ export const ResizeCanvasModal: React.FC<ResizeCanvasModalProps> = ({
               <div className="pt-2 border-t border-ui-subtle flex items-center justify-between gap-2">
                 <div className="space-y-1.5 min-w-0 flex-1">
                   <p className="text-[10px] text-ui-muted leading-snug">
-                    Drag handles on canvas to crop or expand. Drag inside to move, or drag outside to draw a new crop.
+                    {t('Drag handles on canvas to crop or expand. Drag inside to move, or drag outside to draw a new crop.')}
                   </p>
                   <div className="flex flex-wrap items-center gap-1">
                     <button
@@ -656,10 +781,10 @@ export const ResizeCanvasModal: React.FC<ResizeCanvasModalProps> = ({
                           ? 'bg-ui-control hover:bg-ui-control-hover border-ui-subtle text-ui-primary cursor-pointer'
                           : 'bg-ui-input border-ui-subtle text-ui-disabled cursor-default opacity-60'
                       }`}
-                      title="Reset crop box to current canvas dimensions"
+                      title={t('Reset crop box to current canvas dimensions')}
                     >
                       <RotateCcw className="w-3 h-3" />
-                      <span>Reset</span>
+                      <span>{t('Reset')}</span>
                     </button>
 
                     <button
@@ -671,10 +796,10 @@ export const ResizeCanvasModal: React.FC<ResizeCanvasModalProps> = ({
                         }))
                       }
                       className="inline-flex items-center gap-1 px-2 py-1 rounded-ui-xs bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-[10px] text-ui-secondary hover:text-ui-primary transition-colors cursor-pointer"
-                      title="Cycle crop composition guide grid"
+                      title={t('Cycle crop composition guide grid')}
                     >
                       <Grid3X3 className="w-3 h-3" />
-                      <span>Grid: {formatGridMode(gridMode)}</span>
+                      <span>{t('Grid: {mode}', { mode: td(formatGridMode(gridMode)) })}</span>
                     </button>
 
                     {selectionBounds && selectionBounds.width >= 1 && selectionBounds.height >= 1 && (
@@ -684,10 +809,10 @@ export const ResizeCanvasModal: React.FC<ResizeCanvasModalProps> = ({
                           updateDraft((prev) => applyFitBoundsToDraft(prev, selectionBounds))
                         }
                         className="inline-flex items-center gap-1 px-2 py-1 rounded-ui-xs bg-ui-accent-subtle hover:bg-ui-accent-hover border border-ui-accent-border text-[10px] text-ui-accent font-medium transition-colors cursor-pointer"
-                        title="Snap crop frame to active selection bounds"
+                        title={t('Snap crop frame to active selection bounds')}
                       >
                         <SquareDashed className="w-3 h-3" />
-                        <span>Selection</span>
+                        <span>{t('Selection')}</span>
                       </button>
                     )}
                   </div>
@@ -706,7 +831,7 @@ export const ResizeCanvasModal: React.FC<ResizeCanvasModalProps> = ({
                             ? 'bg-ui-accent text-ui-accent-contrast'
                             : 'bg-ui-input text-ui-muted hover:bg-ui-control-hover hover:text-ui-primary'
                         }`}
-                        title={item.label}
+                        title={td(item.label)}
                       >
                         {item.icon}
                       </button>
@@ -723,7 +848,7 @@ export const ResizeCanvasModal: React.FC<ResizeCanvasModalProps> = ({
               <div className="flex items-center gap-1.5">
                 <Printer className="w-3 h-3 text-ui-icon-muted" />
                 <span className="text-[10px] font-medium text-ui-muted uppercase tracking-wider">
-                  Resolution (DPI)
+                  {t('Resolution (DPI)')}
                 </span>
               </div>
               <span className="font-ui-mono tabular-nums text-[10px] text-ui-accent">
@@ -756,7 +881,7 @@ export const ResizeCanvasModal: React.FC<ResizeCanvasModalProps> = ({
             <div className="pt-1.5 border-t border-ui-subtle flex items-center justify-between">
               <div className="flex items-center gap-1.5">
                 <label htmlFor={dpiInputId} className="text-[10px] text-ui-muted">
-                  Manual DPI:
+                  {t('Manual DPI:')}
                 </label>
                 <NumericDraftInput
                   id={dpiInputId}
@@ -782,7 +907,7 @@ export const ResizeCanvasModal: React.FC<ResizeCanvasModalProps> = ({
         {/* Footer */}
         <div className="px-3 py-2 bg-ui-header border-t border-ui-subtle flex items-center justify-between shrink-0 gap-2">
           <span className="text-[10px] text-ui-muted truncate">
-            Ratio:{' '}
+            {t('Ratio:')}{' '}
             <span className="font-ui-mono tabular-nums text-ui-primary">{simplifiedRatio}</span>
           </span>
 
@@ -792,7 +917,7 @@ export const ResizeCanvasModal: React.FC<ResizeCanvasModalProps> = ({
               onClick={onClose}
               className="px-3 py-1 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-default text-[11px] font-medium text-ui-primary transition-colors cursor-pointer"
             >
-              Cancel
+              {t('Cancel')}
             </button>
             <button
               type="button"

@@ -36,6 +36,7 @@ import {
 } from './pointerDownInitialStamp';
 import { cleanupQuickShapeState } from './quickShapeController';
 import { NATIVE_PEN_POINTER_ID } from './nativeTabletBridge';
+import { isNativePenInActiveContact } from '../../../utils/nativeTabletInput';
 import { isWorkspaceInteractionActive } from '../../../utils/workspacePointerGuard';
 
 export function runPointerDown(
@@ -44,7 +45,7 @@ export function runPointerDown(
   helpers: StrokeSessionHelpers,
   e: React.PointerEvent<HTMLElement>,
   _coalescedEvents?: PointerEvent[]
-): void {
+): boolean {
   const currentTool = helpers.getTool();
   const isBrushOrEraser = isBrushLikeTool(currentTool);
   if (
@@ -55,24 +56,31 @@ export function runPointerDown(
     params.activeLayerLockedRef.current ||
     !params.activeLayerVisibleRef.current
   ) {
-    return;
+    return false;
   }
   e.preventDefault();
   if (params.isDrawingRef.current) {
     // Defense-in-depth: never let a WinTab CXO_SYSTEM-synthesized DOM mouse pointerdown
     // abort an active native pen stroke that carries true hardware pressure.
+    // Only preserve the native stroke while the native pen is genuinely in active contact;
+    // if a native pen-up was ever missed or went stale, abort cleanly so drawing never locks out.
     if (
       state.activePointerId === NATIVE_PEN_POINTER_ID &&
-      e.pointerId !== NATIVE_PEN_POINTER_ID
+      e.pointerId !== NATIVE_PEN_POINTER_ID &&
+      isNativePenInActiveContact()
     ) {
-      return;
+      return false;
     }
     helpers.abortActiveStroke();
+  }
+  if (state.drawRafId !== null) {
+    cancelAnimationFrame(state.drawRafId);
+    state.drawRafId = null;
   }
 
   const dims = params.dimensionsRef.current;
   const currentLayerIdCheck = params.activeLayerIdRef.current;
-  if (!currentLayerIdCheck || dims.width <= 0 || dims.height <= 0) return;
+  if (!currentLayerIdCheck || dims.width <= 0 || dims.height <= 0) return false;
 
   // Flush any deferred idle history tasks from previous strokes before starting a new stroke
   // so undo/redo order and tile deltas stay strictly consistent during rapid sketching.
@@ -80,20 +88,20 @@ export function runPointerDown(
 
   const maskCanvas = params.getActiveMaskCanvas();
   if (params.isMaskModeRef.current) {
-    if (!maskCanvas) return;
+    if (!maskCanvas) return false;
   }
 
   if (params.viewportRef.current) {
     state.cachedViewportRect = params.viewportRef.current.getBoundingClientRect();
   }
   const vRect = helpers.getViewportRect();
-  if (!vRect) return;
+  if (!vRect) return false;
 
   const draftCanvas = params.effectiveDraftCanvasRef?.current as
     | DraftCanvasElement
     | null
     | undefined;
-  if (!draftCanvas) return;
+  if (!draftCanvas) return false;
 
   if (state.clearDraftRaf !== null) {
     cancelAnimationFrame(state.clearDraftRaf);
@@ -101,7 +109,7 @@ export function runPointerDown(
   }
 
   const draftCtx = getGpu2DContext(draftCanvas);
-  if (!draftCtx) return;
+  if (!draftCtx) return false;
 
   const isEraser = currentTool === 'eraser';
   const currentLayerId = params.activeLayerIdRef.current;
@@ -617,4 +625,5 @@ export function runPointerDown(
   if (pipeline.getPendingCount() > 0 && state.drawRafId === null) {
     state.drawRafId = requestAnimationFrame(helpers.flushPendingPoints);
   }
+  return true;
 }

@@ -1,13 +1,16 @@
 import React, { useEffect } from 'react';
 import { AlertTriangle, HelpCircle, Paintbrush, Trash2, X } from 'lucide-react';
 import { uiStoreActions, useUiStore } from '../stores';
+import { isImeComposing, useI18n } from '../i18n';
 
 export const ConfirmDialogModal: React.FC = React.memo(() => {
+  const { t, td } = useI18n();
   const dialog = useUiStore((s) => s.appDialog);
 
   useEffect(() => {
     if (!dialog.isOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
@@ -58,14 +61,14 @@ export const ConfirmDialogModal: React.FC = React.memo(() => {
               id="app-confirm-dialog-title"
               className="text-xs font-medium text-ui-primary tracking-wide truncate"
             >
-              {dialog.title}
+              {td(dialog.title)}
             </span>
           </div>
           <button
             type="button"
             onClick={handleCancel}
-            aria-label="Close"
-            title="Cancel (Esc)"
+            aria-label={t('Close')}
+            title={t('Cancel (Esc)')}
             className="w-6 h-6 rounded-ui-sm flex items-center justify-center text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover transition-colors cursor-pointer shrink-0"
           >
             <X className="w-3.5 h-3.5" />
@@ -148,7 +151,7 @@ export const ConfirmDialogModal: React.FC = React.memo(() => {
               onClick={handleCancel}
               className="px-3.5 py-1.5 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-default text-xs font-medium text-ui-primary transition-colors cursor-pointer"
             >
-              {dialog.cancelLabel}
+              {td(dialog.cancelLabel)}
             </button>
           )}
           <button
@@ -162,7 +165,7 @@ export const ConfirmDialogModal: React.FC = React.memo(() => {
             }
           >
             {isDanger && <Trash2 className="w-3.5 h-3.5" />}
-            <span>{dialog.confirmLabel}</span>
+            <span>{td(dialog.confirmLabel)}</span>
           </button>
         </div>
       </div>

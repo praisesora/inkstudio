@@ -11,6 +11,7 @@
 import { zipSync } from 'fflate';
 import { releaseTemporaryCanvas } from './tileEngine';
 import { saveFileWithDialog, SaveFileDialogResult } from './fileSaveDialog';
+import { t } from '../i18n';
 
 export interface WebtoonSliceOptions {
   sliceWidth?: number;
@@ -43,7 +44,7 @@ async function canvasSliceToBytes(
     canvas.toBlob(
       async (blob) => {
         if (!blob) {
-          reject(new Error('Failed to create slice blob'));
+          reject(new Error(t('Failed to create slice blob')));
           return;
         }
         const buffer = await blob.arrayBuffer();
@@ -194,10 +195,10 @@ export async function saveWebtoonZipWithDialog(
     data: zipBytes,
     suggestedName: filename,
     mimeType: 'application/zip',
-    description: 'Webtoon Slices Archive',
+    description: t('Webtoon Slices Archive'),
     extensions: ['.zip'],
     category: 'webtoon',
-    title: 'Save Webtoon Slices As',
+    title: t('Save Webtoon Slices As'),
   });
 }
 

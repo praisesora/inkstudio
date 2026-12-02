@@ -3,6 +3,7 @@ import { version as PACKAGE_VERSION } from '../../package.json';
 import { isTauriEnvironment } from '../hooks/useMultiplayer';
 import { uiStoreActions, useUiStore } from '../stores/useUiStore';
 import { updaterStoreActions, useUpdaterStore } from '../stores/useUpdaterStore';
+import { t } from '../i18n';
 
 export interface CheckForUpdatesOptions {
   silent?: boolean;
@@ -115,7 +116,7 @@ export async function checkForUpdates(
       });
 
       if (!silent && !modalCurrentlyOpen) {
-        uiStoreActions.showToast(`Update v${update.version} is available`);
+        uiStoreActions.showToast(t('Update v{version} is available', { version: update.version }));
       }
 
       return true;
@@ -134,12 +135,12 @@ export async function checkForUpdates(
     });
 
     if (!silent) {
-      uiStoreActions.showToast('Ink Studio is up to date');
+      uiStoreActions.showToast(t('Ink Studio is up to date'));
     }
 
     return false;
   } catch (err: unknown) {
-    const message = formatErrorMessage(err, 'Unable to check for updates');
+    const message = formatErrorMessage(err, t('Unable to check for updates'));
 
     if (silent) {
       console.warn('[Updater] Silent update check failed:', err);
@@ -153,7 +154,7 @@ export async function checkForUpdates(
         status: 'error',
         errorMessage: message,
       });
-      uiStoreActions.showToast(`Update check failed: ${message}`);
+      uiStoreActions.showToast(t('Update check failed: {message}', { message }));
     }
 
     return false;
@@ -173,7 +174,7 @@ export async function downloadAndInstallUpdate(): Promise<boolean> {
   }
 
   if (!pendingUpdate) {
-    const message = 'No pending update found. Please check for updates again.';
+    const message = t('No pending update found. Please check for updates again.');
     useUpdaterStore.setState({
       status: 'error',
       errorMessage: message,
@@ -254,18 +255,18 @@ export async function downloadAndInstallUpdate(): Promise<boolean> {
       await relaunch();
     } catch (relaunchErr: unknown) {
       console.warn('[Updater] Automatic relaunch did not complete:', relaunchErr);
-      uiStoreActions.showToast('Update installed — please restart Ink Studio to apply it');
+      uiStoreActions.showToast(t('Update installed — please restart Ink Studio to apply it'));
     }
 
     return true;
   } catch (err: unknown) {
-    const message = formatErrorMessage(err, 'Failed to download and install update');
+    const message = formatErrorMessage(err, t('Failed to download and install update'));
     console.warn('[Updater] Download/install failed:', err);
     useUpdaterStore.setState({
       status: 'error',
       errorMessage: message,
     });
-    uiStoreActions.showToast(`Update failed: ${message}`);
+    uiStoreActions.showToast(t('Update failed: {message}', { message }));
     return false;
   } finally {
     isDownloadInFlight = false;

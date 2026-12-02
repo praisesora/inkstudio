@@ -8,6 +8,7 @@ import {
   samplePressureCurve,
   sanitizePressureCurvePoints,
 } from '../utils/pressureCurve';
+import { useI18n } from '../i18n';
 
 interface PressureCurveEditorProps {
   value: PressureCurveSettings;
@@ -43,6 +44,7 @@ function fromClientToNorm(
 }
 
 export const PressureCurveEditor: React.FC<PressureCurveEditorProps> = ({ value, onChange }) => {
+  const { t, tc } = useI18n();
   const svgRef = useRef<SVGSVGElement | null>(null);
   const testCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const draggingIdxRef = useRef<number | null>(null);
@@ -299,9 +301,9 @@ export const PressureCurveEditor: React.FC<PressureCurveEditorProps> = ({ value,
     <section className="space-y-3">
       <div className="flex items-center justify-between">
         <div>
-          <h3 className="text-xs font-medium text-ui-primary">Global Pen Pressure Curve</h3>
+          <h3 className="text-xs font-medium text-ui-primary">{t('Global Pen Pressure Curve')}</h3>
           <p className="text-[11px] text-ui-muted">
-            Click curve to add point, drag to adjust, double-click interior point to remove
+            {t('Click curve to add point, drag to adjust, double-click interior point to remove')}
           </p>
         </div>
         <label className="flex items-center gap-1.5 text-[11px] text-ui-primary cursor-pointer">
@@ -310,7 +312,7 @@ export const PressureCurveEditor: React.FC<PressureCurveEditorProps> = ({ value,
             checked={value.enabled}
             onChange={(e) => onChange({ ...value, enabled: e.target.checked })}
           />
-          <span>Enabled</span>
+          <span>{t('Enabled')}</span>
         </label>
       </div>
 
@@ -329,13 +331,16 @@ export const PressureCurveEditor: React.FC<PressureCurveEditorProps> = ({ value,
                   : 'bg-ui-header text-ui-secondary border-ui-subtle hover:text-ui-primary hover:bg-ui-control-hover'
               }`}
             >
-              {preset}
+              {tc('pressure', preset)}
             </button>
           );
         })}
         {liveSample && (
           <span className="ml-auto font-ui-mono tabular-nums text-[10px] text-ui-muted">
-            In {Math.round(liveSample.input * 100)}% {'->'} Out {Math.round(liveSample.output * 100)}%
+            {t('In {inPct}% -> Out {outPct}%', {
+              inPct: Math.round(liveSample.input * 100),
+              outPct: Math.round(liveSample.output * 100),
+            })}
           </span>
         )}
       </div>
@@ -449,8 +454,8 @@ export const PressureCurveEditor: React.FC<PressureCurveEditorProps> = ({ value,
             })}
           </svg>
           <div className="w-full flex justify-between px-2 pt-0.5 text-[9px] font-ui-mono tabular-nums text-ui-muted">
-            <span>Input 0%</span>
-            <span>Output Y / Input X</span>
+            <span>{t('Input 0%')}</span>
+            <span>{t('Output Y / Input X')}</span>
             <span>100%</span>
           </div>
         </div>
@@ -459,19 +464,19 @@ export const PressureCurveEditor: React.FC<PressureCurveEditorProps> = ({ value,
         <div className="bg-ui-header border border-ui-subtle rounded-ui-md p-2.5 flex flex-col justify-between gap-2">
           <div className="flex items-center justify-between">
             <div>
-              <div className="text-[11px] font-medium text-ui-primary">Live Stylus Test Strip</div>
+              <div className="text-[11px] font-medium text-ui-primary">{t('Live Stylus Test Strip')}</div>
               <div className="text-[10px] text-ui-muted">
-                Draw with pen (or drag left-to-right with mouse) to test size & opacity
+                {t('Draw with pen (or drag left-to-right with mouse) to test size & opacity')}
               </div>
             </div>
             <button
               type="button"
               onClick={clearTestCanvas}
               className="flex items-center gap-1 px-2 py-1 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-[10px] text-ui-secondary hover:text-ui-primary cursor-pointer transition-colors"
-              title="Clear test strip"
+              title={t('Clear test strip')}
             >
               <Trash2 className="w-3 h-3" />
-              <span>Clear</span>
+              <span>{t('Clear')}</span>
             </button>
           </div>
           <canvas

@@ -37,6 +37,7 @@ import {
   formatZoomPercent,
 } from '../hooks/useCanvasNavigation';
 import { IconButton, ScrubSlider, SegmentedControl, type ScrubSliderHandle } from './ui';
+import { useI18n } from '../i18n';
 
 export const NAVIGATOR_PREVIEW_THROTTLE_MS = 120;
 const PREVIEW_PADDING = 8;
@@ -268,6 +269,7 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
     themePreset = 'modern',
     throttleMs = NAVIGATOR_PREVIEW_THROTTLE_MS,
   }) => {
+    const { t } = useI18n();
     const storePreviewMode = useWorkspaceStore((s) => s.navigatorPreviewMode);
     const storeSplitRatio = useWorkspaceStore((s) => s.navigatorSplitRatio);
     const storeValueCheckEnabled = useDocumentStore((s) => s.valueCheckEnabled);
@@ -963,7 +965,7 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
               ? 'cursor-grabbing'
               : 'cursor-grab'
           }`}
-          title="Click or drag red viewport frame to pan canvas"
+          title={t('Click or drag red viewport frame to pan canvas')}
         >
           <canvas
             ref={previewCanvasRef}
@@ -990,7 +992,7 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
               data-testid="nav-bw-badge"
               className="pointer-events-none absolute top-1.5 left-1.5 z-10 px-1.5 py-0.5 rounded-ui-xs bg-ui-floating border border-ui-default shadow-ui-floating text-[9px] font-ui-mono uppercase tracking-wider text-ui-primary"
             >
-              B/W Tone
+              {t('B/W Tone')}
             </span>
           )}
 
@@ -1006,7 +1008,7 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
                   }}
                   className="pointer-events-none absolute z-10 px-1 py-[1px] rounded-ui-xs bg-ui-floating border border-ui-default text-[8px] font-ui-mono uppercase tracking-wider text-ui-primary"
                 >
-                  CLR
+                  {t('CLR')}
                 </span>
               )}
               {splitRightWidth >= 28 && (
@@ -1018,14 +1020,14 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
                   }}
                   className="pointer-events-none absolute z-10 px-1 py-[1px] rounded-ui-xs bg-ui-floating border border-ui-default text-[8px] font-ui-mono uppercase tracking-wider text-ui-primary"
                 >
-                  B/W
+                  {t('B/W')}
                 </span>
               )}
               <div
                 role="slider"
                 tabIndex={0}
                 data-testid="nav-split-handle"
-                aria-label="Color and B/W Split Position"
+                aria-label={t('Color and B/W Split Position')}
                 aria-valuemin={5}
                 aria-valuemax={95}
                 aria-valuenow={Math.round(activeSplitRatio * 100)}
@@ -1035,7 +1037,7 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
                 onPointerCancel={finishSplitDrag}
                 onDoubleClick={handleSplitDoubleClick}
                 onKeyDown={handleSplitKeyDown}
-                title="Drag to compare Color | B/W tones (Double-click to center 50%)"
+                title={t('Drag to compare Color | B/W tones (Double-click to center 50%)')}
                 style={{
                   left: `${splitLineLeft}px`,
                   top: `${m.offsetY}px`,
@@ -1073,10 +1075,10 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
               data-testid="nav-canvas-value-badge"
               onPointerDown={(e) => e.stopPropagation()}
               onClick={handleToggleValueCheck}
-              title="Main Canvas Value Check (Live B/W) is ON — Click to return main canvas to Color"
+              title={t('Main Canvas Value Check (Live B/W) is ON — Click to return main canvas to Color')}
               className="absolute top-1.5 right-1.5 z-20 px-1.5 py-0.5 rounded-ui-xs bg-ui-floating hover:bg-ui-elevated border border-ui-accent-border shadow-ui-floating text-[9px] font-ui-mono uppercase tracking-wider text-ui-accent cursor-pointer transition-colors"
             >
-              Canvas B/W
+              {t('Canvas B/W')}
             </button>
           )}
         </div>
@@ -1089,13 +1091,13 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
               size="xs"
               data-testid="nav-zoom-out"
               onClick={onZoomOut}
-              title="Zoom Out"
+              title={t('Zoom Out')}
               icon={<ZoomOut className="w-3 h-3" />}
             />
             <ScrubSlider
               liveRef={zoomSliderRef}
               data-testid="nav-zoom-slider"
-              aria-label="Zoom"
+              aria-label={t('Zoom')}
               min={MIN_ZOOM * 100}
               max={MAX_ZOOM * 100}
               step={1}
@@ -1114,7 +1116,7 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
               size="xs"
               data-testid="nav-zoom-in"
               onClick={onZoomIn}
-              title="Zoom In"
+              title={t('Zoom In')}
               icon={<ZoomIn className="w-3 h-3" />}
             />
             <span
@@ -1133,14 +1135,14 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
                 size="xs"
                 data-testid="nav-fit-screen"
                 onClick={onFitToScreen}
-                title="Fit to Screen (Ctrl+0)"
+                title={t('Fit to Screen (Ctrl+0)')}
                 icon={<Maximize className="w-3 h-3" />}
               />
               <IconButton
                 size="xs"
                 data-testid="nav-zoom-100"
                 onClick={onZoomActualSize}
-                title="Reset Zoom to 100% (Ctrl+1)"
+                title={t('Reset Zoom to 100% (Ctrl+1)')}
                 label="100%"
                 className="px-1 font-ui-mono tabular-nums"
               />
@@ -1151,14 +1153,14 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
                 size="xs"
                 data-testid="nav-rotate-left"
                 onClick={onRotateLeft}
-                title="Rotate Left (-15°)"
+                title={t('Rotate Left (-15°)')}
                 icon={<RotateCcw className="w-3 h-3" />}
               />
               <IconButton
                 size="xs"
                 data-testid="nav-reset-rotation"
                 onClick={onResetRotation}
-                title="Reset Canvas Angle (0°)"
+                title={t('Reset Canvas Angle (0°)')}
                 icon={<Compass className="w-2.5 h-2.5 opacity-70" />}
                 label={
                   <span ref={angleLabelRef} data-testid="nav-angle-readout">
@@ -1171,7 +1173,7 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
                 size="xs"
                 data-testid="nav-rotate-right"
                 onClick={onRotateRight}
-                title="Rotate Right (+15°)"
+                title={t('Rotate Right (+15°)')}
                 icon={<RotateCw className="w-3 h-3" />}
               />
             </div>
@@ -1182,7 +1184,7 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
                 data-testid="nav-flip-h"
                 active={flipX}
                 onClick={onToggleFlipHorizontal}
-                title="Flip Horizontal View (Shift+H)"
+                title={t('Flip Horizontal View (Shift+H)')}
                 icon={<FlipHorizontal className="w-3 h-3" />}
               />
               <IconButton
@@ -1190,7 +1192,7 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
                 data-testid="nav-flip-v"
                 active={flipY}
                 onClick={onToggleFlipVertical}
-                title="Flip Vertical View (Shift+V)"
+                title={t('Flip Vertical View (Shift+V)')}
                 icon={<FlipVertical className="w-3 h-3" />}
               />
             </div>
@@ -1201,29 +1203,30 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
             <SegmentedControl<NavigatorPreviewMode>
               size="xs"
               selectionRole="button"
-              aria-label="Navigator Preview Mode"
+              aria-label={t('Navigator Preview Mode')}
               value={activePreviewMode}
               onChange={handleSelectPreviewMode}
               options={[
                 {
                   value: 'color',
-                  label: 'Color',
-                  title: 'Color Navigator Preview',
+                  label: t('Color'),
+                  title: t('Color Navigator Preview'),
                   'data-testid': 'nav-mode-color',
                 },
                 {
                   value: 'split',
-                  label: 'Split',
+                  label: t('Split'),
                   icon: <Columns2 className="w-2.5 h-2.5" />,
-                  title: 'Split View — Compare Color & Live B/W Tones in Navigator (Alt+Shift+Y)',
+                  title: t('Split View — Compare Color & Live B/W Tones in Navigator (Alt+Shift+Y)'),
                   accentOnActive: true,
                   'data-testid': 'nav-mode-split',
                 },
                 {
                   value: 'bw',
-                  label: 'B/W',
-                  title:
-                    'Live B/W Preview in Navigator — Paint in color on main canvas while monitoring B/W values in real time',
+                  label: t('B/W'),
+                  title: t(
+                    'Live B/W Preview in Navigator — Paint in color on main canvas while monitoring B/W values in real time'
+                  ),
                   accentOnActive: true,
                   className: 'font-ui-mono',
                   'data-testid': 'nav-mode-bw',
@@ -1237,9 +1240,9 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
               data-testid="nav-value-check"
               active={isValueCheckEnabled}
               onClick={handleToggleValueCheck}
-              title="1-Click Value Check — Toggle Live B/W Tone Check on Main Canvas (Shift+Y)"
+              title={t('1-Click Value Check — Toggle Live B/W Tone Check on Main Canvas (Shift+Y)')}
               icon={<Contrast className="w-3 h-3" />}
-              label="Value"
+              label={t('Value')}
               className="font-medium"
             />
           </div>

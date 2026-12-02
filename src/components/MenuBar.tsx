@@ -2,6 +2,7 @@ import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { createPortal } from 'react-dom';
 import { ChevronRight, Check } from 'lucide-react';
 import { MenuSection, MenuItem } from '../types/editor';
+import { useI18n } from '../i18n';
 
 export const DEFAULT_MENU_SECTIONS: MenuSection[] = [
   { id: 'file', label: 'File', items: [] },
@@ -25,6 +26,7 @@ interface FloatingPosition {
 }
 
 export const MenuBar: React.FC<MenuBarProps> = React.memo(({ sections = DEFAULT_MENU_SECTIONS }) => {
+  const { t, tc } = useI18n();
   const [activeMenuId, setActiveMenuId] = useState<string | null>(null);
   const [activeSubmenuId, setActiveSubmenuId] = useState<string | null>(null);
   const [focusedIndex, setFocusedIndex] = useState<number>(-1);
@@ -324,7 +326,7 @@ export const MenuBar: React.FC<MenuBarProps> = React.memo(({ sections = DEFAULT_
         ref={containerRef}
         className="flex items-center gap-0.5 relative z-50 shrink-0"
         role="menubar"
-        aria-label="Application Menu"
+        aria-label={t('Application Menu')}
       >
         {sections.map((section) => {
           const isOpen = activeMenuId === section.id;
@@ -348,7 +350,7 @@ export const MenuBar: React.FC<MenuBarProps> = React.memo(({ sections = DEFAULT_
                     : 'text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover'
                 }`}
               >
-                {section.label}
+                {sections === DEFAULT_MENU_SECTIONS ? t(section.label) : section.label}
               </button>
             </div>
           );
@@ -367,7 +369,7 @@ export const MenuBar: React.FC<MenuBarProps> = React.memo(({ sections = DEFAULT_
               className="fixed min-w-[216px] max-h-[calc(100vh-44px)] overflow-y-auto bg-ui-elevated border border-ui-default rounded-ui-md p-1 z-[9998] text-[11px] text-ui-primary shadow-ui-popover select-none"
             >
               {activeSection.items.length === 0 ? (
-                <div className="px-2.5 py-1.5 text-ui-muted">Empty</div>
+                <div className="px-2.5 py-1.5 text-ui-muted">{tc('menu', 'Empty')}</div>
               ) : (
                 activeSection.items.map((item, idx) => {
                   if (item.divider) {

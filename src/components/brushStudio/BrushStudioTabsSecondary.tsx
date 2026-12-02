@@ -26,8 +26,10 @@ import {
   StudioToggle,
 } from './BrushStudioControls';
 import type { BrushStudioTabProps } from './BrushStudioTabsPrimary';
+import { useI18n } from '../../i18n';
 
 export const NaturalPaintMixingTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }) => {
+  const { t, tc } = useI18n();
   const primaryColor = useToolStore((s) => s.primaryColor);
   const secondaryColor = useToolStore((s) => s.secondaryColor);
   const np: NaturalPaintSettings = {
@@ -47,15 +49,15 @@ export const NaturalPaintMixingTab: React.FC<BrushStudioTabProps> = ({ bs, onPat
   return (
     <div className="divide-y divide-ui-subtle">
       <StudioSection
-        title="Natural Paint Engine"
-        summary={isMixingEnabled ? 'Active' : 'Off'}
+        title={t('Natural Paint Engine')}
+        summary={isMixingEnabled ? t('Active') : t('Off')}
         summaryTone={isMixingEnabled ? 'accent' : 'muted'}
         divider={false}
         defaultOpen
       >
         <StudioToggle
-          label="Enable Natural Paint & Wet Mixing"
-          description="Per-bristle pigment mixing, load capacity & dry-brush"
+          label={t('Enable Natural Paint & Wet Mixing')}
+          description={t('Per-bristle pigment mixing, load capacity & dry-brush')}
           checked={isMixingEnabled}
           onChange={(v) =>
             onPatch({
@@ -67,28 +69,28 @@ export const NaturalPaintMixingTab: React.FC<BrushStudioTabProps> = ({ bs, onPat
         />
 
         <StudioSegmented<NaturalMixingMode>
-          label="Mixing Mode"
+          label={t('Mixing Mode')}
           value={bs.mixingMode ?? 'impasto_mix'}
           options={[
-            { id: 'blend', label: 'Blend' },
-            { id: 'running_color', label: 'Running' },
-            { id: 'smear', label: 'Smear' },
-            { id: 'impasto_mix', label: 'Impasto' },
+            { id: 'blend', label: tc('mixingMode', 'Blend') },
+            { id: 'running_color', label: tc('mixingMode', 'Running') },
+            { id: 'smear', label: tc('mixingMode', 'Smear') },
+            { id: 'impasto_mix', label: tc('mixingMode', 'Impasto') },
           ]}
           onChange={(m) => onPatch({ mixingMode: m })}
         />
 
         <StudioToggle
-          label="Per-Bristle Spatial Mixing"
-          description="Each bristle picks up & drags local canvas color streaks"
+          label={t('Per-Bristle Spatial Mixing')}
+          description={t('Each bristle picks up & drags local canvas color streaks')}
           checked={np.spatialMixing}
           onChange={(v) => patchNp({ spatialMixing: v })}
         />
       </StudioSection>
 
       <StudioSection
-        title="Pigment & Reservoir Physics"
-        summary={`${Math.round(np.paintLoad * 100)}% load`}
+        title={t('Pigment & Reservoir Physics')}
+        summary={t('{pct}% load', { pct: Math.round(np.paintLoad * 100) })}
         defaultOpen
         divider={false}
       >
@@ -109,7 +111,7 @@ export const NaturalPaintMixingTab: React.FC<BrushStudioTabProps> = ({ bs, onPat
           secondaryColor={secondaryColor}
         />
         <StudioSlider
-          label="Paint Load"
+          label={t('Paint Load')}
           value={Math.round(np.paintLoad * 100)}
           min={0}
           max={100}
@@ -123,7 +125,7 @@ export const NaturalPaintMixingTab: React.FC<BrushStudioTabProps> = ({ bs, onPat
           }
         />
         <StudioSlider
-          label="Depletion Rate"
+          label={t('Depletion Rate')}
           value={Math.round(np.depletionRate * 100)}
           min={0}
           max={100}
@@ -132,7 +134,7 @@ export const NaturalPaintMixingTab: React.FC<BrushStudioTabProps> = ({ bs, onPat
           onChange={(v) => patchNp({ depletionRate: v / 100 })}
         />
         <StudioSlider
-          label="Wetness / Pickup"
+          label={t('Wetness / Pickup')}
           value={Math.round(np.wetness * 100)}
           min={0}
           max={100}
@@ -141,7 +143,7 @@ export const NaturalPaintMixingTab: React.FC<BrushStudioTabProps> = ({ bs, onPat
           onChange={(v) => patchNp({ wetness: v / 100 })}
         />
         <StudioSlider
-          label="Viscosity"
+          label={t('Viscosity')}
           value={Math.round(np.viscosity * 100)}
           min={0}
           max={100}
@@ -150,7 +152,7 @@ export const NaturalPaintMixingTab: React.FC<BrushStudioTabProps> = ({ bs, onPat
           onChange={(v) => patchNp({ viscosity: v / 100 })}
         />
         <StudioSlider
-          label="Color Stretch"
+          label={t('Color Stretch')}
           value={Math.round((bs.colorStretch ?? 0.65) * 100)}
           min={0}
           max={100}
@@ -159,8 +161,8 @@ export const NaturalPaintMixingTab: React.FC<BrushStudioTabProps> = ({ bs, onPat
           onChange={(v) => onPatch({ colorStretch: v / 100 })}
         />
         <StudioToggle
-          label="Optical Blend Blur"
-          description="Isotropic smoothing on picked-up canvas color"
+          label={t('Optical Blend Blur')}
+          description={t('Isotropic smoothing on picked-up canvas color')}
           checked={Boolean(bs.useBlur)}
           onChange={(v) =>
             onPatch({
@@ -171,7 +173,7 @@ export const NaturalPaintMixingTab: React.FC<BrushStudioTabProps> = ({ bs, onPat
         />
         {bs.useBlur && (
           <StudioSlider
-            label="Blur Strength"
+            label={t('Blur Strength')}
             value={Math.round((bs.blurStrength ?? 0.35) * 100)}
             min={5}
             max={100}
@@ -181,7 +183,7 @@ export const NaturalPaintMixingTab: React.FC<BrushStudioTabProps> = ({ bs, onPat
           />
         )}
         <StudioSlider
-          label="Charge per Pressure"
+          label={t('Charge per Pressure')}
           value={Math.round(np.chargePerPressure * 100)}
           min={0}
           max={100}
@@ -193,8 +195,8 @@ export const NaturalPaintMixingTab: React.FC<BrushStudioTabProps> = ({ bs, onPat
         <div className="pt-2 border-t border-ui-subtle flex items-center justify-between gap-2">
           <div className="flex-1 min-w-0">
             <StudioToggle
-              label="Auto-Clean After Stroke"
-              description="Off keeps picked-up pigment on bristles across strokes"
+              label={t('Auto-Clean After Stroke')}
+              description={t('Off keeps picked-up pigment on bristles across strokes')}
               checked={np.autoClean}
               onChange={(v) => patchNp({ autoClean: v })}
             />
@@ -206,7 +208,7 @@ export const NaturalPaintMixingTab: React.FC<BrushStudioTabProps> = ({ bs, onPat
               className="h-6 px-2 rounded-ui-xs bg-ui-control hover:bg-ui-control-hover border border-ui-default text-[10px] text-ui-accent flex items-center gap-1 cursor-pointer shrink-0 transition-colors"
             >
               <Droplets className="w-3 h-3" />
-              <span>Clean</span>
+              <span>{t('Clean')}</span>
             </button>
           )}
         </div>
@@ -216,6 +218,7 @@ export const NaturalPaintMixingTab: React.FC<BrushStudioTabProps> = ({ bs, onPat
 };
 
 export const ImpastoWetEdgeTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }) => {
+  const { t } = useI18n();
   const imp: ImpastoSettings = { ...DEFAULT_IMPASTO_SETTINGS, ...(bs.impasto || {}) };
   const np: NaturalPaintSettings = {
     ...DEFAULT_NATURAL_PAINT_SETTINGS,
@@ -231,21 +234,21 @@ export const ImpastoWetEdgeTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }
   return (
     <div className="divide-y divide-ui-subtle">
       <StudioSection
-        title="3D Impasto Relief"
-        summary={imp.enabled ? `${Math.round(imp.depth * 100)}%` : 'Off'}
+        title={t('3D Impasto Relief')}
+        summary={imp.enabled ? `${Math.round(imp.depth * 100)}%` : t('Off')}
         summaryTone={imp.enabled ? 'accent' : 'muted'}
         divider={false}
         defaultOpen
       >
         <StudioToggle
-          label="Enable 3D Impasto Relief"
-          description="Real-time paint heightmap with directional lighting & sheen"
+          label={t('Enable 3D Impasto Relief')}
+          description={t('Real-time paint heightmap with directional lighting & sheen')}
           checked={imp.enabled}
           onChange={(v) => patchImp({ enabled: v })}
         />
 
         <StudioSlider
-          label="Impasto Depth"
+          label={t('Impasto Depth')}
           value={Math.round(imp.depth * 100)}
           min={0}
           max={100}
@@ -254,7 +257,7 @@ export const ImpastoWetEdgeTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }
           onChange={(v) => patchImp({ depth: v / 100 })}
         />
         <StudioSlider
-          label="Bristle Groove Relief"
+          label={t('Bristle Groove Relief')}
           value={Math.round(imp.bristleRelief * 100)}
           min={0}
           max={100}
@@ -263,7 +266,7 @@ export const ImpastoWetEdgeTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }
           onChange={(v) => patchImp({ bristleRelief: v / 100 })}
         />
         <StudioSlider
-          label="Gloss / Oil Sheen"
+          label={t('Gloss / Oil Sheen')}
           value={Math.round(imp.gloss * 100)}
           min={0}
           max={100}
@@ -272,7 +275,7 @@ export const ImpastoWetEdgeTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }
           onChange={(v) => patchImp({ gloss: v / 100 })}
         />
         <StudioSlider
-          label="Relief Lighting Contrast"
+          label={t('Relief Lighting Contrast')}
           value={Math.round(imp.reliefContrast * 100)}
           min={0}
           max={100}
@@ -284,7 +287,7 @@ export const ImpastoWetEdgeTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }
 
       {/* Directional Light Gizmo (Reuses InkStudio LightSourceWidget) */}
       <StudioSection
-        title="Directional Light"
+        title={t('Directional Light')}
         summary={`${Math.round(imp.lightAzimuth)}° / ${Math.round(imp.lightElevation)}°`}
         defaultOpen={imp.enabled}
         divider={false}
@@ -311,14 +314,14 @@ export const ImpastoWetEdgeTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }
 
       {/* Watercolor Wet Edge & Paper-Valley Granulation */}
       <StudioSection
-        title="Watercolor Wet Edge & Granulation"
-        summary={wetPct > 0 ? `${wetPct}%` : 'Off'}
+        title={t('Watercolor Wet Edge & Granulation')}
+        summary={wetPct > 0 ? `${wetPct}%` : t('Off')}
         summaryTone={wetPct > 0 ? 'accent' : 'muted'}
         defaultOpen
         divider={false}
       >
         <StudioSlider
-          label="Wet Edge Strength"
+          label={t('Wet Edge Strength')}
           value={wetPct}
           min={0}
           max={100}
@@ -327,7 +330,7 @@ export const ImpastoWetEdgeTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }
           onChange={(v) => onPatch({ wetEdge: v / 100 })}
         />
         <StudioSlider
-          label="Wet Edge Radius"
+          label={t('Wet Edge Radius')}
           value={Number((bs.wetEdgeRadius ?? 3.0).toFixed(1))}
           min={1}
           max={8}
@@ -337,7 +340,7 @@ export const ImpastoWetEdgeTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }
           onChange={(v) => onPatch({ wetEdgeRadius: v })}
         />
         <StudioSlider
-          label="Paper-Valley Granulation"
+          label={t('Paper-Valley Granulation')}
           value={Math.round((np.granulation ?? 0) * 100)}
           min={0}
           max={100}
@@ -372,6 +375,7 @@ const SENSOR_TARGETS: Array<{ key: SensorTargetKey; label: string }> = [
 ];
 
 export const DynamicsSensorMatrixTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }) => {
+  const { t } = useI18n();
   const [selectedTarget, setSelectedTarget] = useState<SensorTargetKey>('sizeSensor');
   const dyn: BrushDynamics = { ...DEFAULT_BRUSH_DYNAMICS, ...(bs.dynamics || {}) };
   const sensor: CspSensorConfig = bs[selectedTarget] || {};
@@ -384,22 +388,23 @@ export const DynamicsSensorMatrixTab: React.FC<BrushStudioTabProps> = ({ bs, onP
     onPatch({ dynamics: { ...dyn, ...p } });
   };
 
-  const selectedTargetLabel =
-    SENSOR_TARGETS.find((t) => t.key === selectedTarget)?.label ?? 'Size';
+  const selectedTargetLabel = t(
+    SENSOR_TARGETS.find((target) => target.key === selectedTarget)?.label ?? 'Size'
+  );
 
   return (
     <div className="divide-y divide-ui-subtle">
       {/* Unified Sensor Matrix Target Selector */}
       <StudioSection
-        title="Sensor-to-Property Matrix"
+        title={t('Sensor-to-Property Matrix')}
         summary={selectedTargetLabel}
         summaryTone="accent"
         divider={false}
         defaultOpen
       >
         <div className="grid grid-cols-2 gap-1">
-          {SENSOR_TARGETS.map((t) => {
-            const cfg = bs[t.key];
+          {SENSOR_TARGETS.map((target) => {
+            const cfg = bs[target.key];
             const activeCount = cfg
               ? [
                   cfg.usePressure,
@@ -410,19 +415,19 @@ export const DynamicsSensorMatrixTab: React.FC<BrushStudioTabProps> = ({ bs, onP
                   cfg.useRandom,
                 ].filter(Boolean).length
               : 0;
-            const isSelected = selectedTarget === t.key;
+            const isSelected = selectedTarget === target.key;
             return (
               <button
-                key={t.key}
+                key={target.key}
                 type="button"
-                onClick={() => setSelectedTarget(t.key)}
+                onClick={() => setSelectedTarget(target.key)}
                 className={`px-2 py-1 rounded-ui-xs text-[10.5px] flex items-center justify-between gap-1 cursor-pointer border transition-colors ${
                   isSelected
                     ? 'bg-ui-accent-subtle text-ui-primary font-medium border-ui-accent-border'
                     : 'bg-ui-input text-ui-secondary border-ui-subtle hover:text-ui-primary hover:bg-ui-control-hover'
                 }`}
               >
-                <span className="truncate">{t.label}</span>
+                <span className="truncate">{t(target.label)}</span>
                 {activeCount > 0 && (
                   <span className="px-1 rounded-ui-xs bg-ui-panel text-[9px] font-ui-mono tabular-nums text-ui-accent border border-ui-subtle shrink-0">
                     {activeCount}
@@ -435,13 +440,13 @@ export const DynamicsSensorMatrixTab: React.FC<BrushStudioTabProps> = ({ bs, onP
 
         <div className="pt-2 border-t border-ui-subtle space-y-1.5">
           <StudioToggle
-            label="Stylus Pressure"
+            label={t('Stylus Pressure')}
             checked={Boolean(sensor.usePressure)}
             onChange={(v) => patchSensor({ usePressure: v })}
           />
           {sensor.usePressure && (
             <StudioSlider
-              label="Minimum at Zero Pressure"
+              label={t('Minimum at Zero Pressure')}
               value={Math.round((sensor.pressureMin ?? 0) * 100)}
               min={0}
               max={100}
@@ -452,7 +457,7 @@ export const DynamicsSensorMatrixTab: React.FC<BrushStudioTabProps> = ({ bs, onP
           )}
 
           <StudioToggle
-            label="Tilt Altitude"
+            label={t('Tilt Altitude')}
             checked={Boolean(sensor.useTilt)}
             onChange={(v) => {
               patchSensor({ useTilt: v });
@@ -460,34 +465,34 @@ export const DynamicsSensorMatrixTab: React.FC<BrushStudioTabProps> = ({ bs, onP
             }}
           />
           <StudioToggle
-            label="Tilt Azimuth"
+            label={t('Tilt Azimuth')}
             checked={Boolean(sensor.useTiltAzimuth)}
             onChange={(v) => patchSensor({ useTiltAzimuth: v })}
           />
           <StudioToggle
-            label="Barrel Twist"
+            label={t('Barrel Twist')}
             checked={Boolean(sensor.useBarrelTwist)}
             onChange={(v) => patchSensor({ useBarrelTwist: v })}
           />
           <StudioToggle
-            label="Stroke Velocity"
+            label={t('Stroke Velocity')}
             checked={Boolean(sensor.useVelocity)}
             onChange={(v) => patchSensor({ useVelocity: v })}
           />
           <StudioToggle
-            label="Stroke Distance"
+            label={t('Stroke Distance')}
             checked={Boolean(sensor.useDistance)}
             onChange={(v) => patchSensor({ useDistance: v })}
           />
           <StudioToggle
-            label="Random Variance"
+            label={t('Random Variance')}
             checked={Boolean(sensor.useRandom)}
             onChange={(v) => patchSensor({ useRandom: v })}
           />
         </div>
 
         <div className="pt-2 border-t border-ui-subtle">
-          <div className="text-[10px] text-ui-muted mb-1.5">Response Curve</div>
+          <div className="text-[10px] text-ui-muted mb-1.5">{t('Response Curve')}</div>
           <PressureCurveEditor
             value={{
               enabled: true,
@@ -509,14 +514,14 @@ export const DynamicsSensorMatrixTab: React.FC<BrushStudioTabProps> = ({ bs, onP
 
       {/* Jitter & Color Dynamics */}
       <StudioSection
-        title="Stamp & Color Jitter"
-        summary={dyn.colorJitterEnabled ? 'Color On' : 'Stamp'}
+        title={t('Stamp & Color Jitter')}
+        summary={dyn.colorJitterEnabled ? t('Color On') : t('Stamp')}
         summaryTone={dyn.colorJitterEnabled ? 'accent' : 'muted'}
         defaultOpen
         divider={false}
       >
         <StudioSlider
-          label="Size Jitter"
+          label={t('Size Jitter')}
           value={Math.round(dyn.sizeJitter * 100)}
           min={0}
           max={100}
@@ -525,7 +530,7 @@ export const DynamicsSensorMatrixTab: React.FC<BrushStudioTabProps> = ({ bs, onP
           onChange={(v) => patchDyn({ sizeJitter: v / 100 })}
         />
         <StudioSlider
-          label="Angle Jitter"
+          label={t('Angle Jitter')}
           value={Math.round(dyn.angleJitter * 100)}
           min={0}
           max={100}
@@ -534,7 +539,7 @@ export const DynamicsSensorMatrixTab: React.FC<BrushStudioTabProps> = ({ bs, onP
           onChange={(v) => patchDyn({ angleJitter: v / 100 })}
         />
         <StudioSlider
-          label="Scatter"
+          label={t('Scatter')}
           value={Math.round(dyn.scatter * 100)}
           min={0}
           max={250}
@@ -543,14 +548,14 @@ export const DynamicsSensorMatrixTab: React.FC<BrushStudioTabProps> = ({ bs, onP
           onChange={(v) => patchDyn({ scatter: v / 100 })}
         />
         <StudioToggle
-          label="Enable Color Dynamics"
+          label={t('Enable Color Dynamics')}
           checked={dyn.colorJitterEnabled}
           onChange={(v) => patchDyn({ colorJitterEnabled: v })}
         />
         {dyn.colorJitterEnabled && (
           <>
             <StudioSlider
-              label="Hue Jitter"
+              label={t('Hue Jitter')}
               value={Math.round(dyn.hueJitter * 100)}
               min={0}
               max={100}
@@ -559,7 +564,7 @@ export const DynamicsSensorMatrixTab: React.FC<BrushStudioTabProps> = ({ bs, onP
               onChange={(v) => patchDyn({ hueJitter: v / 100 })}
             />
             <StudioSlider
-              label="Saturation Jitter"
+              label={t('Saturation Jitter')}
               value={Math.round(dyn.saturationJitter * 100)}
               min={0}
               max={100}
@@ -568,7 +573,7 @@ export const DynamicsSensorMatrixTab: React.FC<BrushStudioTabProps> = ({ bs, onP
               onChange={(v) => patchDyn({ saturationJitter: v / 100 })}
             />
             <StudioSlider
-              label="Lightness Jitter"
+              label={t('Lightness Jitter')}
               value={Math.round(dyn.brightnessJitter * 100)}
               min={0}
               max={100}
@@ -577,7 +582,7 @@ export const DynamicsSensorMatrixTab: React.FC<BrushStudioTabProps> = ({ bs, onP
               onChange={(v) => patchDyn({ brightnessJitter: v / 100 })}
             />
             <StudioSlider
-              label="Temperature Jitter"
+              label={t('Temperature Jitter')}
               value={Math.round((dyn.temperatureJitter ?? 0) * 100)}
               min={0}
               max={100}
@@ -586,7 +591,7 @@ export const DynamicsSensorMatrixTab: React.FC<BrushStudioTabProps> = ({ bs, onP
               onChange={(v) => patchDyn({ temperatureJitter: v / 100 })}
             />
             <StudioSlider
-              label="FG / BG Mix"
+              label={t('FG / BG Mix')}
               value={Math.round(dyn.foregroundBackgroundJitter * 100)}
               min={0}
               max={100}
@@ -629,6 +634,7 @@ export const AboutPresetsTab: React.FC<AboutPresetsTabProps> = ({
   onExportInkb,
   onImportInkb,
 }) => {
+  const { t, td } = useI18n();
   const importRef = useRef<HTMLInputElement>(null);
 
   return (
@@ -636,7 +642,7 @@ export const AboutPresetsTab: React.FC<AboutPresetsTabProps> = ({
       {bs.importWarnings && bs.importWarnings.length > 0 && (
         <div className="p-2.5 bg-ui-warning/10 border-b border-ui-warning/30 space-y-1.5">
           <div className="text-[11px] font-medium text-ui-warning tabular-nums">
-            CSP Import Notices ({bs.importWarnings.length})
+            {t('CSP Import Notices ({count})', { count: bs.importWarnings.length })}
           </div>
           <ul className="pl-4 list-disc space-y-1 text-[10.5px] leading-snug text-ui-primary">
             {bs.importWarnings.map((w, idx) => (
@@ -646,9 +652,14 @@ export const AboutPresetsTab: React.FC<AboutPresetsTabProps> = ({
         </div>
       )}
 
-      <StudioSection title="Brush Identity" summary={category} divider={false} defaultOpen>
+      <StudioSection
+        title={t('Brush Identity')}
+        summary={td(category, 'brushCategory')}
+        divider={false}
+        defaultOpen
+      >
         <div className="space-y-1">
-          <label className="text-[10.5px] text-ui-secondary">Brush Name</label>
+          <label className="text-[10.5px] text-ui-secondary">{t('Brush Name')}</label>
           <input
             type="text"
             value={brushName}
@@ -658,35 +669,37 @@ export const AboutPresetsTab: React.FC<AboutPresetsTabProps> = ({
         </div>
 
         <div className="space-y-1">
-          <label className="text-[10.5px] text-ui-secondary">Category</label>
+          <label className="text-[10.5px] text-ui-secondary">{t('Category')}</label>
           <select
             value={category}
             onChange={(e) => onCategoryChange(e.target.value as BrushCategory | 'custom')}
             className="w-full h-[var(--ui-control-height)] px-2 rounded-ui-sm bg-ui-input border border-ui-subtle hover:border-ui-default text-[11.5px] text-ui-primary transition-colors"
           >
-            <option value="pen">Pen</option>
-            <option value="sketch">Sketch</option>
-            <option value="brush">Brush</option>
-            <option value="blend">Blend</option>
-            <option value="natural-paint">Natural Paint</option>
-            <option value="texture-fx">Texture &amp; FX</option>
-            <option value="custom">Custom</option>
+            <option value="pen">{t('Pen')}</option>
+            <option value="sketch">{t('Sketch')}</option>
+            <option value="brush">{t('Brush')}</option>
+            <option value="blend">{t('Blend')}</option>
+            <option value="natural-paint">{t('Natural Paint')}</option>
+            <option value="texture-fx">{t('Texture & FX')}</option>
+            <option value="custom">{t('Custom')}</option>
           </select>
         </div>
 
         <div className="space-y-1">
-          <label className="text-[10.5px] text-ui-secondary">Description</label>
+          <label className="text-[10.5px] text-ui-secondary">{t('Description')}</label>
           <textarea
             rows={3}
             value={description}
             onChange={(e) => onDescriptionChange(e.target.value)}
-            placeholder="Describe this brush's physical feel, bristle setup, or surface interaction..."
+            placeholder={t(
+              "Describe this brush's physical feel, bristle setup, or surface interaction..."
+            )}
             className="w-full px-2.5 py-1.5 rounded-ui-sm bg-ui-input border border-ui-subtle hover:border-ui-default focus:border-ui-focus text-[11px] text-ui-primary placeholder:text-ui-muted/60 resize-none transition-colors"
           />
         </div>
       </StudioSection>
 
-      <StudioSection title="Preset & File Actions" defaultOpen divider={false}>
+      <StudioSection title={t('Preset & File Actions')} defaultOpen divider={false}>
         <div className="grid grid-cols-2 gap-1.5">
           <button
             type="button"
@@ -694,7 +707,7 @@ export const AboutPresetsTab: React.FC<AboutPresetsTabProps> = ({
             className="h-[var(--ui-control-height)] px-2.5 rounded-ui-sm bg-ui-accent text-ui-accent-contrast hover:opacity-90 text-[11px] font-medium flex items-center justify-center gap-1.5 cursor-pointer transition-opacity"
           >
             <Save className="w-3.5 h-3.5 shrink-0" />
-            <span className="truncate">Save New</span>
+            <span className="truncate">{t('Save New')}</span>
           </button>
           <button
             type="button"
@@ -702,7 +715,7 @@ export const AboutPresetsTab: React.FC<AboutPresetsTabProps> = ({
             className="h-[var(--ui-control-height)] px-2.5 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-default text-[11px] text-ui-primary flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
           >
             <Copy className="w-3.5 h-3.5 shrink-0" />
-            <span className="truncate">Duplicate</span>
+            <span className="truncate">{t('Duplicate')}</span>
           </button>
           <button
             type="button"
@@ -710,7 +723,7 @@ export const AboutPresetsTab: React.FC<AboutPresetsTabProps> = ({
             className="h-[var(--ui-control-height)] px-2.5 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-default text-[11px] text-ui-primary flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
           >
             <Download className="w-3.5 h-3.5 shrink-0" />
-            <span className="truncate">Export .inkb</span>
+            <span className="truncate">{t('Export .inkb')}</span>
           </button>
           <button
             type="button"
@@ -718,7 +731,7 @@ export const AboutPresetsTab: React.FC<AboutPresetsTabProps> = ({
             className="h-[var(--ui-control-height)] px-2.5 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-default text-[11px] text-ui-primary flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
           >
             <Upload className="w-3.5 h-3.5 shrink-0" />
-            <span className="truncate">Import Brush</span>
+            <span className="truncate">{t('Import Brush')}</span>
           </button>
           <input
             ref={importRef}
@@ -738,7 +751,7 @@ export const AboutPresetsTab: React.FC<AboutPresetsTabProps> = ({
           className="w-full h-[var(--ui-control-height)] px-2.5 rounded-ui-sm bg-ui-control hover:bg-ui-danger/15 border border-ui-subtle hover:border-ui-danger/40 text-[11px] text-ui-secondary hover:text-ui-danger flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
         >
           <RotateCcw className="w-3.5 h-3.5 shrink-0" />
-          <span>Reset Active Brush to Default</span>
+          <span>{t('Reset Active Brush to Default')}</span>
         </button>
       </StudioSection>
     </div>

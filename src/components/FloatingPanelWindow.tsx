@@ -19,6 +19,7 @@ import {
 import { getFloatingSizeBounds } from '../utils/workspacePresets';
 import { acquireWorkspaceInteractionLock } from '../utils/workspacePointerGuard';
 import { useWorkspaceStore, workspaceStoreActions } from '../stores';
+import { isImeComposing, useI18n } from '../i18n';
 
 export const FLOATING_HEADER_HEIGHT = 28;
 
@@ -54,6 +55,7 @@ export const FloatingPanelWindow: React.FC<FloatingPanelWindowProps> = React.mem
     onStartHeaderDrag,
     onStartTabDrag,
   }) => {
+    const { t, td } = useI18n();
     const workspaceLocks = useWorkspaceStore((s) => s.workspaceLocks);
     const { lockWidth, lockHeight, lockMove } = workspaceLocks;
     const [menuOpen, setMenuOpen] = useState(false);
@@ -101,6 +103,7 @@ export const FloatingPanelWindow: React.FC<FloatingPanelWindowProps> = React.mem
         setMenuOpen(false);
       };
       const handleKey = (e: KeyboardEvent) => {
+        if (isImeComposing(e)) return;
         if (e.key === 'Escape') setMenuOpen(false);
       };
       const handleReposition = () => {
@@ -221,7 +224,7 @@ export const FloatingPanelWindow: React.FC<FloatingPanelWindowProps> = React.mem
         data-chrome-floating="true"
         data-collapsed={String(panel.collapsed)}
         role="region"
-        aria-label={`${activeMeta.title} Floating Panel`}
+        aria-label={t('{title} Floating Panel', { title: td(activeMeta.title) })}
         onPointerDown={(e) => {
           e.stopPropagation();
           workspaceStoreActions.bringFloatingPanelToFront(panel.id);
@@ -263,8 +266,8 @@ export const FloatingPanelWindow: React.FC<FloatingPanelWindowProps> = React.mem
           }}
           title={
             lockMove
-              ? 'Position locked — Double-click to collapse/expand'
-              : 'Drag to move or dock — Double-click to collapse/expand'
+              ? t('Position locked — Double-click to collapse/expand')
+              : t('Drag to move or dock — Double-click to collapse/expand')
           }
           className={`h-7 px-1.5 flex items-center justify-between gap-1 shrink-0 bg-ui-header ${
             lockMove ? 'cursor-default' : 'cursor-grab active:cursor-grabbing'
@@ -290,8 +293,8 @@ export const FloatingPanelWindow: React.FC<FloatingPanelWindowProps> = React.mem
                   return false;
                 });
               }}
-              title="Panel Options"
-              aria-label="Panel Options"
+              title={t('Panel Options')}
+              aria-label={t('Panel Options')}
               className="w-5 h-5 rounded-ui-xs flex items-center justify-center text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover transition-colors cursor-pointer"
             >
               <Menu className="w-3.5 h-3.5" />
@@ -321,8 +324,8 @@ export const FloatingPanelWindow: React.FC<FloatingPanelWindowProps> = React.mem
                     }}
                     title={
                       lockMove
-                        ? `${meta.title} (Position locked)`
-                        : `${meta.title} — Drag tab to split or dock`
+                        ? t('{title} (Position locked)', { title: td(meta.title) })
+                        : t('{title} — Drag tab to split or dock', { title: td(meta.title) })
                     }
                     className={`relative h-5 px-1.5 rounded-ui-xs flex items-center gap-1 text-[10px] shrink-0 transition-colors ${
                       lockMove ? 'cursor-pointer' : 'cursor-grab active:cursor-grabbing'
@@ -333,7 +336,7 @@ export const FloatingPanelWindow: React.FC<FloatingPanelWindowProps> = React.mem
                     }`}
                   >
                     {renderPanelIcon(pid, 'w-3 h-3 shrink-0')}
-                    <span className="truncate max-w-[72px]">{meta.shortTitle}</span>
+                    <span className="truncate max-w-[72px]">{td(meta.shortTitle, 'panelShort')}</span>
                     {isActive && (
                       <span className="absolute bottom-0 left-1 right-1 h-[2px] bg-ui-accent rounded-full" />
                     )}
@@ -345,7 +348,7 @@ export const FloatingPanelWindow: React.FC<FloatingPanelWindowProps> = React.mem
             <div className="flex-1 min-w-0 flex items-center justify-center gap-1.5 px-1 pointer-events-none">
               {!isNarrow && renderPanelIcon(activePanelId, 'w-3 h-3 shrink-0 text-ui-icon-muted')}
               <span className="text-[11px] font-medium text-ui-secondary truncate tracking-wide">
-                {isNarrow ? activeMeta.shortTitle : activeMeta.title}
+                {isNarrow ? td(activeMeta.shortTitle, 'panelShort') : td(activeMeta.title)}
               </span>
             </div>
           )}
@@ -360,8 +363,8 @@ export const FloatingPanelWindow: React.FC<FloatingPanelWindowProps> = React.mem
                 type="button"
                 data-testid={`floating-pin-btn-${activePanelId}`}
                 onClick={() => workspaceStoreActions.dockFloatingPanel(panel.id)}
-                title="Reattach to Dock"
-                aria-label={`Reattach ${activeMeta.title} to dock`}
+                title={t('Reattach to Dock')}
+                aria-label={t('Reattach {title} to dock', { title: td(activeMeta.title) })}
                 className="w-5 h-5 rounded-ui-xs flex items-center justify-center text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover transition-colors cursor-pointer"
               >
                 <Pin className="w-3 h-3" />
@@ -371,8 +374,12 @@ export const FloatingPanelWindow: React.FC<FloatingPanelWindowProps> = React.mem
               type="button"
               data-testid={`floating-collapse-btn-${activePanelId}`}
               onClick={() => workspaceStoreActions.toggleFloatingCollapsed(panel.id)}
-              title={panel.collapsed ? 'Expand Panel' : 'Hide / Collapse Panel'}
-              aria-label={panel.collapsed ? `Expand ${activeMeta.title}` : `Hide ${activeMeta.title}`}
+              title={panel.collapsed ? t('Expand Panel') : t('Hide / Collapse Panel')}
+              aria-label={
+                panel.collapsed
+                  ? t('Expand {title}', { title: td(activeMeta.title) })
+                  : t('Hide {title}', { title: td(activeMeta.title) })
+              }
               aria-expanded={!panel.collapsed}
               className={`w-5 h-5 rounded-ui-xs flex items-center justify-center transition-colors cursor-pointer ${
                 panel.collapsed
@@ -386,8 +393,8 @@ export const FloatingPanelWindow: React.FC<FloatingPanelWindowProps> = React.mem
               type="button"
               data-testid={`floating-close-btn-${activePanelId}`}
               onClick={() => workspaceStoreActions.closeFloatingPanel(panel.id)}
-              title="Close Panel"
-              aria-label={`Close ${activeMeta.title}`}
+              title={t('Close Panel')}
+              aria-label={t('Close {title}', { title: td(activeMeta.title) })}
               className="w-5 h-5 rounded-ui-xs flex items-center justify-center text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover transition-colors cursor-pointer"
             >
               <X className="w-3 h-3" />
@@ -409,7 +416,7 @@ export const FloatingPanelWindow: React.FC<FloatingPanelWindowProps> = React.mem
         <div
           data-testid={`floating-resize-right-${activePanelId}`}
           onPointerDown={(e) => handleStartResize(e, 'right')}
-          title={lockWidth ? 'Width locked' : 'Drag to resize width'}
+          title={lockWidth ? t('Width locked') : t('Drag to resize width')}
           className={`absolute top-1 bottom-2 -right-[3px] w-[6px] z-20 ${
             lockWidth ? 'cursor-default pointer-events-none' : 'cursor-ew-resize'
           }`}
@@ -417,7 +424,7 @@ export const FloatingPanelWindow: React.FC<FloatingPanelWindowProps> = React.mem
         <div
           data-testid={`floating-resize-left-${activePanelId}`}
           onPointerDown={(e) => handleStartResize(e, 'left')}
-          title={lockWidth ? 'Width locked' : 'Drag to resize width'}
+          title={lockWidth ? t('Width locked') : t('Drag to resize width')}
           className={`absolute top-1 bottom-2 -left-[3px] w-[6px] z-20 ${
             lockWidth ? 'cursor-default pointer-events-none' : 'cursor-ew-resize'
           }`}
@@ -427,7 +434,7 @@ export const FloatingPanelWindow: React.FC<FloatingPanelWindowProps> = React.mem
             <div
               data-testid={`floating-resize-bottom-${activePanelId}`}
               onPointerDown={(e) => handleStartResize(e, 'bottom')}
-              title={lockHeight ? 'Height locked' : 'Drag to resize height'}
+              title={lockHeight ? t('Height locked') : t('Drag to resize height')}
               className={`absolute -bottom-[3px] left-2 right-2 h-[6px] z-20 ${
                 lockHeight ? 'cursor-default pointer-events-none' : 'cursor-ns-resize'
               }`}
@@ -436,12 +443,12 @@ export const FloatingPanelWindow: React.FC<FloatingPanelWindowProps> = React.mem
               onPointerDown={(e) => handleStartResize(e, 'bottom-left')}
               title={
                 lockWidth && lockHeight
-                  ? 'Size locked'
+                  ? t('Size locked')
                   : lockWidth
-                    ? 'Drag to resize height'
+                    ? t('Drag to resize height')
                     : lockHeight
-                      ? 'Drag to resize width'
-                      : 'Drag to resize'
+                      ? t('Drag to resize width')
+                      : t('Drag to resize')
               }
               className={`absolute -bottom-[2px] -left-[2px] w-3 h-3 z-30 ${
                 lockWidth && lockHeight
@@ -457,12 +464,12 @@ export const FloatingPanelWindow: React.FC<FloatingPanelWindowProps> = React.mem
               onPointerDown={(e) => handleStartResize(e, 'bottom-right')}
               title={
                 lockWidth && lockHeight
-                  ? 'Size locked'
+                  ? t('Size locked')
                   : lockWidth
-                    ? 'Drag to resize height'
+                    ? t('Drag to resize height')
                     : lockHeight
-                      ? 'Drag to resize width'
-                      : 'Drag to resize'
+                      ? t('Drag to resize width')
+                      : t('Drag to resize')
               }
               className={`absolute bottom-0.5 right-0.5 w-3 h-3 transition-opacity z-30 ${
                 lockWidth && lockHeight
@@ -496,7 +503,7 @@ export const FloatingPanelWindow: React.FC<FloatingPanelWindowProps> = React.mem
               className="w-48 rounded-ui-md shadow-ui-popover p-1 z-[1000] text-[11px] bg-ui-elevated border border-ui-default text-ui-primary"
             >
               <div className="px-2 py-0.5 text-[10px] text-ui-muted truncate">
-                {activeMeta.title}
+                {td(activeMeta.title)}
               </div>
               <div className="my-0.5 border-t border-ui-subtle" />
 
@@ -510,7 +517,7 @@ export const FloatingPanelWindow: React.FC<FloatingPanelWindowProps> = React.mem
                 className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm hover:bg-ui-control-hover cursor-pointer text-left"
               >
                 <Pin className="w-3 h-3 text-ui-accent" />
-                <span>Reattach to Dock</span>
+                <span>{t('Reattach to Dock')}</span>
               </button>
 
               <button
@@ -523,7 +530,7 @@ export const FloatingPanelWindow: React.FC<FloatingPanelWindowProps> = React.mem
                 className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm hover:bg-ui-control-hover cursor-pointer text-left"
               >
                 <ArrowLeftToLine className="w-3 h-3 text-ui-muted" />
-                <span>Dock to Left</span>
+                <span>{t('Dock to Left')}</span>
               </button>
 
               <button
@@ -537,7 +544,7 @@ export const FloatingPanelWindow: React.FC<FloatingPanelWindowProps> = React.mem
                 className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm hover:bg-ui-control-hover disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer text-left"
               >
                 <ArrowRightToLine className="w-3 h-3 text-ui-muted" />
-                <span>Dock to Right</span>
+                <span>{t('Dock to Right')}</span>
               </button>
 
               <button
@@ -551,7 +558,7 @@ export const FloatingPanelWindow: React.FC<FloatingPanelWindowProps> = React.mem
                 className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm hover:bg-ui-control-hover disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer text-left"
               >
                 <ArrowDownToLine className="w-3 h-3 text-ui-muted" />
-                <span>Dock to Bottom</span>
+                <span>{t('Dock to Bottom')}</span>
               </button>
 
               <button
@@ -567,7 +574,7 @@ export const FloatingPanelWindow: React.FC<FloatingPanelWindowProps> = React.mem
                 ) : (
                   <ChevronUp className="w-3 h-3 text-ui-muted" />
                 )}
-                <span>{panel.collapsed ? 'Expand Panel' : 'Collapse Panel'}</span>
+                <span>{panel.collapsed ? t('Expand Panel') : t('Collapse Panel')}</span>
               </button>
 
               <div className="my-0.5 border-t border-ui-subtle" />
@@ -581,7 +588,7 @@ export const FloatingPanelWindow: React.FC<FloatingPanelWindowProps> = React.mem
                 className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm hover:bg-ui-danger/15 text-ui-danger cursor-pointer text-left"
               >
                 <X className="w-3 h-3" />
-                <span>Close Panel</span>
+                <span>{t('Close Panel')}</span>
               </button>
             </div>,
             document.body

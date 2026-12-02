@@ -14,6 +14,7 @@ import { useToolStore, toolStoreActions, uiStoreActions } from '../../stores';
 import { recoveryService } from '../../services/recoveryService';
 import { isNativeRustAvailable } from '../../utils/nativeBackend';
 import {
+  clearNativePenContact,
   startNativeTablet,
   subscribeNativeTablet,
 } from '../../utils/nativeTabletInput';
@@ -161,33 +162,8 @@ export function useBrushStrokeSession(
       window.removeEventListener('resize', handleResize);
       window.removeEventListener('scroll', handleResize, true);
       ro?.disconnect();
-      const state = sessionStateRef.current!;
-      if (state.clearDraftRaf !== null) {
-        cancelAnimationFrame(state.clearDraftRaf);
-      }
-      if (state.drawRafId !== null) {
-        cancelAnimationFrame(state.drawRafId);
-      }
-      if (state.quickShapeHoldTimer !== null) {
-        clearTimeout(state.quickShapeHoldTimer);
-        state.quickShapeHoldTimer = null;
-      }
-      if (state.quickShapeRafId !== null) {
-        cancelAnimationFrame(state.quickShapeRafId);
-        state.quickShapeRafId = null;
-      }
-      if (state.quickShapeKeyCleanup) {
-        state.quickShapeKeyCleanup();
-        state.quickShapeKeyCleanup = null;
-      }
-      if (state.quickShapeSession) {
-        state.quickShapeSession = null;
-        paramsRef.current.onQuickShapePreviewChangeRef?.current?.(null);
-      }
-      recoveryService.setDrawingActive(false);
-      uiStoreActions.setIsDrawing(false);
     };
-  }, [viewportRef, disabled, activeSessionId]);
+  }, [viewportRef]);
 
   const dispatchPointerStat = useCallback(
     (x: number | null, y: number | null, pressure: number) => {
@@ -200,6 +176,7 @@ export function useBrushStrokeSession(
     nativeStrokeActive: false,
     prevToolBeforeEraserFlip: null,
     contactBlockedUntilPenUp: false,
+    lastActiveSampleTimestamp: undefined,
   });
 
   const abortActiveStroke = useCallback(() => {
@@ -217,6 +194,8 @@ export function useBrushStrokeSession(
     );
     const bridge = nativeBridgeStateRef.current;
     bridge.nativeStrokeActive = false;
+    bridge.contactBlockedUntilPenUp = false;
+    bridge.lastActiveSampleTimestamp = undefined;
     if (bridge.prevToolBeforeEraserFlip !== null) {
       const prev = bridge.prevToolBeforeEraserFlip;
       bridge.prevToolBeforeEraserFlip = null;
@@ -231,6 +210,49 @@ export function useBrushStrokeSession(
     isDrawingRef,
     onQuickShapePreviewChangeRef,
   ]);
+
+  // Abort any in-progress stroke cleanly when drawing becomes disabled (e.g. Space/pan/rotate/zoom),
+  // rather than cancelling RAF IDs without nulling them or leaving isDrawingRef stuck true.
+  useEffect(() => {
+    if (disabled) {
+      abortActiveStroke();
+    }
+  }, [disabled, abortActiveStroke]);
+
+  // Clean up stroke & deferred draft RAFs on document/session switch or unmount.
+  useEffect(() => {
+    return () => {
+      abortActiveStroke();
+      const state = sessionStateRef.current!;
+      if (state.statRaf !== null) {
+        cancelAnimationFrame(state.statRaf);
+        state.statRaf = null;
+      }
+      recoveryService.setDrawingActive(false);
+      uiStoreActions.setIsDrawing(false);
+    };
+  }, [activeSessionId, abortActiveStroke]);
+
+  // Self-heal if window loses focus or tab becomes hidden mid-stroke (missed OS pointerup/pen-up).
+  useEffect(() => {
+    const handleFocusLoss = () => {
+      if (isDrawingRef.current || nativeBridgeStateRef.current.nativeStrokeActive) {
+        abortActiveStroke();
+        clearNativePenContact();
+      }
+    };
+    const handleVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.hidden) {
+        handleFocusLoss();
+      }
+    };
+    window.addEventListener('blur', handleFocusLoss);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      window.removeEventListener('blur', handleFocusLoss);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [abortActiveStroke, isDrawingRef]);
 
   const getCanvasPoint = useCallback(
     (e: React.PointerEvent<HTMLElement> | PointerEvent): Point =>
@@ -440,6 +462,7 @@ export function useBrushStrokeSession(
     bridgeState.nativeStrokeActive = false;
     bridgeState.prevToolBeforeEraserFlip = null;
     bridgeState.contactBlockedUntilPenUp = false;
+    bridgeState.lastActiveSampleTimestamp = undefined;
     const modKeys = { shift: false, alt: false };
 
     const onKeyDown = (ev: KeyboardEvent) => {

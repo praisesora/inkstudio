@@ -12,6 +12,13 @@ import {
   DEFAULT_INTERFACE_SCALE,
   clampInterfaceScale,
 } from '../utils/interfaceScale';
+import {
+  AppLanguage,
+  DEFAULT_APP_LANGUAGE,
+  sanitizeAppLanguage,
+} from '../i18n';
+
+export type { AppLanguage };
 
 export type { AppearanceConfig };
 export { DEFAULT_APPEARANCE_CONFIG };
@@ -209,9 +216,10 @@ export type Preview3DMaxResolution = 1024 | 1920 | 2560;
 export type PerformancePresetId = 'battery' | 'balanced' | 'maximum' | 'compatibility';
 
 export interface AppSettings {
-  // User Profile
+  // User Profile & Language
   userName: string;
   hasPromptedName: boolean;
+  language: AppLanguage;
 
   // Appearance & Theme
   themePreset: ThemePreset;
@@ -280,6 +288,7 @@ export interface AppSettings {
 export const DEFAULT_APP_SETTINGS: AppSettings = {
   userName: '',
   hasPromptedName: true,
+  language: DEFAULT_APP_LANGUAGE,
   themePreset: 'modern',
   modernAccent: 'neutral',
   modernCustomColor: DEFAULT_ACCENT_HEX,
@@ -469,6 +478,7 @@ export function loadAppSettings(): AppSettings {
     const storedNickname = localStorage.getItem(NICKNAME_STORAGE_KEY) || '';
     if (raw) {
       const parsed = JSON.parse(raw);
+      const validLanguage: AppLanguage = sanitizeAppLanguage(parsed.language);
       const validTheme: ThemePreset = 'modern';
       const validAccent: ModernAccentColor = [
         'neutral',
@@ -633,6 +643,7 @@ export function loadAppSettings(): AppSettings {
         ...parsed,
         userName: parsed.userName !== undefined ? parsed.userName : storedNickname,
         hasPromptedName: parsed.hasPromptedName !== undefined ? parsed.hasPromptedName : true,
+        language: validLanguage,
         themePreset: validTheme,
         modernAccent: validAccent,
         modernCustomColor: validCustomColor,

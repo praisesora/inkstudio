@@ -37,6 +37,7 @@ import {
 } from '../utils/quickBrushUtils';
 import { BrushPreview } from './BrushPreview';
 import { QuickBrushPanelSettings } from './QuickBrushPanelSettings';
+import { isImeComposing, useI18n } from '../i18n';
 
 export interface QuickBrushPanelProps {
   customBrushes: CspBrush[];
@@ -192,6 +193,7 @@ const BrushTipThumbnail: React.FC<{
 BrushTipThumbnail.displayName = 'BrushTipThumbnail';
 
 export const QuickBrushPanel: React.FC<QuickBrushPanelProps> = React.memo(({ customBrushes }) => {
+  const { t, td } = useI18n();
   const config = useWorkspaceStore((s) => s.quickBrushPanel);
   const palettesHidden = useWorkspaceStore((s) => s.palettesHidden);
   const autoFadeInFocus = useWorkspaceStore(
@@ -286,6 +288,7 @@ export const QuickBrushPanel: React.FC<QuickBrushPanelProps> = React.memo(({ cus
       setTileContextMenu(null);
     };
     const handleKey = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
       if (e.key === 'Escape') setTileContextMenu(null);
     };
     window.addEventListener('mousedown', handleOutside);
@@ -371,16 +374,17 @@ export const QuickBrushPanel: React.FC<QuickBrushPanelProps> = React.memo(({ cus
       const incomingBrushId = e.dataTransfer.getData(DND_BRUSH_MIME);
       if (incomingBrushId) {
         const resolved = resolveQuickBrush(incomingBrushId, customBrushes);
+        const brushLabel = resolved ? td(resolved.name, 'brushName') : t('Brush');
         const added = workspaceStoreActions.addQuickBrush(incomingBrushId);
         if (added) {
-          uiStoreActions.showToast(`Added "${resolved?.name || 'Brush'}" to Quick Brushes`);
+          uiStoreActions.showToast(t('Added "{name}" to Quick Brushes', { name: brushLabel }));
         } else {
-          uiStoreActions.showToast(`"${resolved?.name || 'Brush'}" is already in Quick Brushes`);
+          uiStoreActions.showToast(t('"{name}" is already in Quick Brushes', { name: brushLabel }));
         }
       }
       setDraggedTileId(null);
     },
-    [config.locked, customBrushes]
+    [config.locked, customBrushes, t, td]
   );
 
   const handleOpenSettings = (tab: 'settings' | 'brushes' = 'settings') => {
@@ -440,11 +444,11 @@ export const QuickBrushPanel: React.FC<QuickBrushPanelProps> = React.memo(({ cus
         onClick={() => {
           const locked = workspaceStoreActions.toggleQuickBrushPanelLocked();
           uiStoreActions.showToast(
-            locked ? 'Quick Brush Panel locked' : 'Quick Brush Panel unlocked'
+            locked ? t('Quick Brush Panel locked') : t('Quick Brush Panel unlocked')
           );
         }}
-        title={config.locked ? 'Unlock Quick Brush Panel' : 'Lock Panel Position & Brushes'}
-        aria-label={config.locked ? 'Unlock Quick Brush Panel' : 'Lock Quick Brush Panel'}
+        title={config.locked ? t('Unlock Quick Brush Panel') : t('Lock Panel Position & Brushes')}
+        aria-label={config.locked ? t('Unlock Quick Brush Panel') : t('Lock Quick Brush Panel')}
         aria-pressed={config.locked}
         className={`w-6 h-6 rounded-ui-xs flex items-center justify-center transition-colors cursor-pointer ${
           config.locked
@@ -460,8 +464,8 @@ export const QuickBrushPanel: React.FC<QuickBrushPanelProps> = React.memo(({ cus
         type="button"
         data-testid="quick-brush-settings-btn"
         onClick={() => handleOpenSettings('settings')}
-        title="Quick Brush Panel Settings"
-        aria-label="Quick Brush Panel Settings"
+        title={t('Quick Brush Panel Settings')}
+        aria-label={t('Quick Brush Panel Settings')}
         aria-expanded={settingsOpen}
         className={`w-6 h-6 rounded-ui-xs flex items-center justify-center transition-colors cursor-pointer ${
           settingsOpen
@@ -478,10 +482,10 @@ export const QuickBrushPanel: React.FC<QuickBrushPanelProps> = React.memo(({ cus
         onClick={() => {
           setSettingsOpen(false);
           workspaceStoreActions.setQuickBrushPanelVisible(false);
-          uiStoreActions.showToast('Quick Brush Panel hidden (Shift+B to reopen)');
+          uiStoreActions.showToast(t('Quick Brush Panel hidden (Shift+B to reopen)'));
         }}
-        title="Hide Quick Brush Panel (Shift+B)"
-        aria-label="Hide Quick Brush Panel"
+        title={t('Hide Quick Brush Panel (Shift+B)')}
+        aria-label={t('Hide Quick Brush Panel')}
         className="w-6 h-6 rounded-ui-xs flex items-center justify-center text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover transition-colors cursor-pointer"
       >
         <X className="w-3.5 h-3.5" />
@@ -492,8 +496,8 @@ export const QuickBrushPanel: React.FC<QuickBrushPanelProps> = React.memo(({ cus
           type="button"
           data-testid="quick-brush-hide-ui-btn"
           onClick={() => workspaceStoreActions.togglePalettesHidden()}
-          title={palettesHidden ? 'Show All Palettes (Tab)' : 'Hide All Other Palettes (Tab)'}
-          aria-label={palettesHidden ? 'Show All Palettes' : 'Hide All Other Palettes'}
+          title={palettesHidden ? t('Show All Palettes (Tab)') : t('Hide All Other Palettes (Tab)')}
+          aria-label={palettesHidden ? t('Show All Palettes') : t('Hide All Other Palettes')}
           aria-pressed={palettesHidden}
           className={`w-6 h-6 rounded-ui-xs flex items-center justify-center transition-colors cursor-pointer ${
             palettesHidden
@@ -521,7 +525,7 @@ export const QuickBrushPanel: React.FC<QuickBrushPanelProps> = React.memo(({ cus
       data-auto-faded={String(isAutoFaded)}
       data-anchor-side={isFixed ? 'custom' : isHorizontal ? 'bottom' : leftHandedMode ? 'left' : 'right'}
       role="toolbar"
-      aria-label="Quick-Access Brush Panel"
+      aria-label={t('Quick-Access Brush Panel')}
       onPointerDown={(e) => e.stopPropagation()}
       onWheel={(e) => e.stopPropagation()}
       onDragOver={(e) => {
@@ -573,8 +577,8 @@ export const QuickBrushPanel: React.FC<QuickBrushPanelProps> = React.memo(({ cus
         }}
         title={
           config.locked
-            ? 'Panel locked — unlock to drag or flip orientation'
-            : 'Drag to move panel • Double-click to flip Vertical / Horizontal'
+            ? t('Panel locked — unlock to drag or flip orientation')
+            : t('Drag to move panel • Double-click to flip Vertical / Horizontal')
         }
         className={`group flex items-center justify-center shrink-0 text-ui-muted ${
           config.locked ? 'cursor-default' : 'cursor-grab active:cursor-grabbing hover:text-ui-primary'
@@ -591,7 +595,7 @@ export const QuickBrushPanel: React.FC<QuickBrushPanelProps> = React.memo(({ cus
             style={{ writingMode: 'vertical-rl' }}
             className="text-[10px] font-medium tracking-wide text-ui-secondary max-h-[40px] overflow-hidden text-ellipsis whitespace-nowrap leading-none"
           >
-            {config.title}
+            {td(config.title)}
           </span>
         )}
       </div>
@@ -617,14 +621,16 @@ export const QuickBrushPanel: React.FC<QuickBrushPanelProps> = React.memo(({ cus
             onClick={() => handleOpenSettings('brushes')}
             style={{ width: Math.max(tileDim.width, 64), height: tileDim.height }}
             className="rounded-ui-md border border-dashed border-ui-default bg-ui-control hover:bg-ui-control-hover text-ui-muted hover:text-ui-primary flex flex-col items-center justify-center gap-1 text-[10px] cursor-pointer transition-colors"
-            title="Add brushes to Quick-Access Brush Panel"
+            title={t('Add brushes to Quick-Access Brush Panel')}
           >
             <Plus className="w-4 h-4 text-ui-accent" />
-            <span>Add</span>
+            <span>{t('Add')}</span>
           </button>
         ) : (
           <div style={gridStyle}>
             {resolvedBrushes.map((brush, index) => {
+              const displayName = td(brush.name, 'brushName');
+              const displayDesc = brush.desc ? td(brush.desc) : '';
               const isSelected = brush.isEraser
                 ? activeTool === 'eraser'
                 : isPaintTool(activeTool) &&
@@ -697,12 +703,13 @@ export const QuickBrushPanel: React.FC<QuickBrushPanelProps> = React.memo(({ cus
                   role="button"
                   tabIndex={0}
                   onKeyDown={(e) => {
+                    if (isImeComposing(e)) return;
                     if (e.key === 'Enter' || e.key === ' ') {
                       e.preventDefault();
                       void activateQuickBrush(brush, customBrushes);
                     }
                   }}
-                  title={brush.desc ? `${brush.name} — ${brush.desc}` : brush.name}
+                  title={displayDesc ? `${displayName} — ${displayDesc}` : displayName}
                   style={{
                     width: tileDim.width,
                     height: tileDim.height,
@@ -756,7 +763,7 @@ export const QuickBrushPanel: React.FC<QuickBrushPanelProps> = React.memo(({ cus
                         isSelected ? 'text-ui-primary font-medium' : 'text-ui-secondary'
                       }`}
                     >
-                      {brush.name}
+                      {displayName}
                     </span>
                   )}
 
@@ -768,10 +775,12 @@ export const QuickBrushPanel: React.FC<QuickBrushPanelProps> = React.memo(({ cus
                       onClick={(e) => {
                         e.stopPropagation();
                         workspaceStoreActions.removeQuickBrush(brush.id);
-                        uiStoreActions.showToast(`Removed "${brush.name}" from Quick Brushes`);
+                        uiStoreActions.showToast(
+                          t('Removed "{name}" from Quick Brushes', { name: displayName })
+                        );
                       }}
-                      title={`Remove ${brush.name}`}
-                      aria-label={`Remove ${brush.name} from Quick Brushes`}
+                      title={t('Remove {name}', { name: displayName })}
+                      aria-label={t('Remove {name} from Quick Brushes', { name: displayName })}
                       className="opacity-0 group-hover:opacity-100 focus:opacity-100 absolute top-0.5 right-0.5 w-3.5 h-3.5 rounded-full bg-ui-elevated border border-ui-subtle hover:bg-ui-danger hover:border-ui-danger text-ui-muted hover:text-white flex items-center justify-center transition-opacity cursor-pointer"
                     >
                       <X className="w-2.5 h-2.5" />
@@ -822,7 +831,7 @@ export const QuickBrushPanel: React.FC<QuickBrushPanelProps> = React.memo(({ cus
             className="w-44 rounded-ui-md bg-ui-elevated border border-ui-default shadow-ui-popover p-1 text-[11px] text-ui-primary select-none"
           >
             <div className="px-2 py-0.5 text-[10px] text-ui-muted truncate">
-              {tileContextMenu.brush.name}
+              {td(tileContextMenu.brush.name)}
             </div>
             <div className="my-0.5 border-t border-ui-subtle" />
 
@@ -838,7 +847,7 @@ export const QuickBrushPanel: React.FC<QuickBrushPanelProps> = React.memo(({ cus
                 className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm hover:bg-ui-control-hover text-left cursor-pointer"
               >
                 <Sliders className="w-3 h-3 text-ui-accent" />
-                <span>Edit in Brush Studio</span>
+                <span>{t('Edit in Brush Studio')}</span>
               </button>
             )}
 
@@ -858,7 +867,7 @@ export const QuickBrushPanel: React.FC<QuickBrushPanelProps> = React.memo(({ cus
                   ) : (
                     <ArrowUp className="w-3 h-3 text-ui-muted" />
                   )}
-                  <span>{isHorizontal ? 'Move Left' : 'Move Up'}</span>
+                  <span>{isHorizontal ? t('Move Left') : t('Move Up')}</span>
                 </button>
 
                 <button
@@ -875,7 +884,7 @@ export const QuickBrushPanel: React.FC<QuickBrushPanelProps> = React.memo(({ cus
                   ) : (
                     <ArrowDown className="w-3 h-3 text-ui-muted" />
                   )}
-                  <span>{isHorizontal ? 'Move Right' : 'Move Down'}</span>
+                  <span>{isHorizontal ? t('Move Right') : t('Move Down')}</span>
                 </button>
 
                 <div className="my-0.5 border-t border-ui-subtle" />
@@ -885,13 +894,15 @@ export const QuickBrushPanel: React.FC<QuickBrushPanelProps> = React.memo(({ cus
                   onClick={() => {
                     const target = tileContextMenu.brush;
                     workspaceStoreActions.removeQuickBrush(target.id);
-                    uiStoreActions.showToast(`Removed "${target.name}" from Quick Brushes`);
+                    uiStoreActions.showToast(
+                      t('Removed "{name}" from Quick Brushes', { name: td(target.name) })
+                    );
                     setTileContextMenu(null);
                   }}
                   className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm hover:bg-ui-danger/15 text-ui-danger text-left cursor-pointer"
                 >
                   <Trash2 className="w-3 h-3" />
-                  <span>Remove from Panel</span>
+                  <span>{t('Remove from Panel')}</span>
                 </button>
               </>
             )}

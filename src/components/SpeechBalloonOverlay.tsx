@@ -4,6 +4,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { getBalloonHandles, BalloonHandle, renderSpeechBalloon } from '../utils/balloonEngine';
+import { isImeComposing, useI18n } from '../i18n';
 
 interface SpeechBalloonOverlayProps {
   balloon: SpeechBalloon | null;
@@ -26,6 +27,8 @@ export const SpeechBalloonOverlay: React.FC<SpeechBalloonOverlayProps> = ({
   onConfirmBalloon,
   onDeleteBalloon,
 }) => {
+  const { t, tc } = useI18n();
+
   if (!balloon) return null;
 
   const dragRef = useRef<{
@@ -304,7 +307,7 @@ export const SpeechBalloonOverlay: React.FC<SpeechBalloonOverlayProps> = ({
               transform: 'translate(-50%, -50%)',
               cursor: h.cursor,
             }}
-            title={h.id === 'tail-tip' ? 'Drag Tail Tip' : `Handle: ${h.id}`}
+            title={h.id === 'tail-tip' ? t('Drag Tail Tip') : t('Handle: {id}', { id: h.id })}
           />
         );
       })}
@@ -321,7 +324,7 @@ export const SpeechBalloonOverlay: React.FC<SpeechBalloonOverlayProps> = ({
         onPointerDown={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between border-b border-ui-subtle pb-1.5">
-          <span className="text-ui-primary font-medium">Speech Balloon</span>
+          <span className="text-ui-primary font-medium">{t('Speech Balloon')}</span>
           <div className="flex items-center space-x-1">
             <button
               onClick={() => setActiveTab('shape')}
@@ -329,7 +332,7 @@ export const SpeechBalloonOverlay: React.FC<SpeechBalloonOverlayProps> = ({
                 activeTab === 'shape' ? 'bg-ui-control-active text-ui-primary' : 'text-ui-muted hover:text-ui-primary'
               }`}
             >
-              Shape
+              {tc('balloon', 'Shape')}
             </button>
             <button
               onClick={() => setActiveTab('text')}
@@ -337,7 +340,7 @@ export const SpeechBalloonOverlay: React.FC<SpeechBalloonOverlayProps> = ({
                 activeTab === 'text' ? 'bg-ui-control-active text-ui-primary' : 'text-ui-muted hover:text-ui-primary'
               }`}
             >
-              Text
+              {t('Text')}
             </button>
           </div>
         </div>
@@ -345,7 +348,7 @@ export const SpeechBalloonOverlay: React.FC<SpeechBalloonOverlayProps> = ({
         {activeTab === 'shape' ? (
           <div className="space-y-2">
             <div>
-              <label className="text-[10px] text-ui-muted block mb-1">Shape Preset</label>
+              <label className="text-[10px] text-ui-muted block mb-1">{t('Shape Preset')}</label>
               <div className="grid grid-cols-4 gap-1">
                 {(
                   [
@@ -364,14 +367,14 @@ export const SpeechBalloonOverlay: React.FC<SpeechBalloonOverlayProps> = ({
                         : 'border-ui-subtle bg-ui-input text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover'
                     }`}
                   >
-                    {lbl}
+                    {tc('balloon', lbl)}
                   </button>
                 ))}
               </div>
             </div>
 
             <div className="flex items-center justify-between text-[11px]">
-              <span className="text-ui-muted">Border Width</span>
+              <span className="text-ui-muted">{t('Border Width')}</span>
               <div className="flex items-center space-x-1.5">
                 <input
                   type="range"
@@ -394,13 +397,17 @@ export const SpeechBalloonOverlay: React.FC<SpeechBalloonOverlayProps> = ({
             <textarea
               value={balloon.text}
               onChange={(e) => onUpdateBalloon((p) => ({ ...p, text: e.target.value }))}
-              placeholder="Balloon dialogue text..."
+              onKeyDown={(e) => {
+                e.stopPropagation();
+                if (isImeComposing(e)) return;
+              }}
+              placeholder={t('Balloon dialogue text...')}
               rows={2}
               className="w-full bg-ui-input text-ui-primary placeholder:text-ui-muted text-xs border border-ui-default rounded-ui-sm p-1.5 resize-none"
             />
 
             <div className="flex items-center justify-between">
-              <span className="text-[11px] text-ui-muted">Direction</span>
+              <span className="text-[11px] text-ui-muted">{tc('textDirection', 'Direction')}</span>
               <div className="flex space-x-1">
                 <button
                   onClick={() => onUpdateBalloon((p) => ({ ...p, vertical: false }))}
@@ -410,7 +417,7 @@ export const SpeechBalloonOverlay: React.FC<SpeechBalloonOverlayProps> = ({
                       : 'bg-ui-input border-ui-subtle text-ui-muted hover:text-ui-primary'
                   }`}
                 >
-                  Horizontal
+                  {tc('writingMode', 'Horizontal')}
                 </button>
                 <button
                   onClick={() => onUpdateBalloon((p) => ({ ...p, vertical: true }))}
@@ -420,13 +427,13 @@ export const SpeechBalloonOverlay: React.FC<SpeechBalloonOverlayProps> = ({
                       : 'bg-ui-input border-ui-subtle text-ui-muted hover:text-ui-primary'
                   }`}
                 >
-                  Vertical
+                  {tc('writingMode', 'Vertical')}
                 </button>
               </div>
             </div>
 
             <div className="flex items-center justify-between text-[11px]">
-              <span className="text-ui-muted">Font Size</span>
+              <span className="text-ui-muted">{t('Font Size')}</span>
               <div className="flex items-center space-x-1.5">
                 <input
                   type="range"
@@ -448,7 +455,7 @@ export const SpeechBalloonOverlay: React.FC<SpeechBalloonOverlayProps> = ({
           <button
             onClick={onDeleteBalloon}
             className="p-1 text-ui-icon-muted hover:text-ui-danger hover:bg-ui-danger/15 rounded-ui-xs transition-colors cursor-pointer"
-            title="Delete Balloon"
+            title={t('Delete Balloon')}
           >
             <Trash2 className="w-3.5 h-3.5" />
           </button>
@@ -457,7 +464,7 @@ export const SpeechBalloonOverlay: React.FC<SpeechBalloonOverlayProps> = ({
             onClick={onConfirmBalloon}
             className="px-3 py-1 bg-ui-accent text-ui-accent-contrast hover:opacity-90 rounded-ui-sm text-xs font-medium transition-opacity cursor-pointer"
           >
-            Apply Balloon
+            {t('Apply Balloon')}
           </button>
         </div>
       </div>

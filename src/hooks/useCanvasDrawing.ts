@@ -1,4 +1,4 @@
-import { useRef, useEffect, useCallback, useState } from 'react';
+import { useRef, useCallback, useState } from 'react';
 import {
   LastStrokeEndState,
   UseCanvasDrawingProps,
@@ -33,6 +33,7 @@ export function useCanvasDrawing({
   layers,
   onUpdateLayerThumbnail,
   onApplyLayerTreeDelta,
+  onApplyDocumentStateDelta,
   isMaskMode = false,
   onUpdateMaskThumbnail,
   draftCanvasRef,
@@ -79,10 +80,10 @@ export function useCanvasDrawing({
   const activeLayerVisibleRef = useRef(activeLayerVisible);
   const dimensionsRef = useRef(dimensions);
   const selectionRef = useRef(selection);
-  selectionRef.current = selection;
   const isMaskModeRef = useRef(isMaskMode);
   const layersRef = useRef(layers);
   const onApplyLayerTreeDeltaRef = useRef(onApplyLayerTreeDelta);
+  const onApplyDocumentStateDeltaRef = useRef(onApplyDocumentStateDelta);
   const onUpdateMaskThumbnailRef = useRef(onUpdateMaskThumbnail);
   const onCollabStrokeStartRef = useRef(onCollabStrokeStart);
   const onCollabStrokeChunkRef = useRef(onCollabStrokeChunk);
@@ -92,60 +93,35 @@ export function useCanvasDrawing({
   const straightRulerRef = useRef(straightRuler);
   const onActiveConstraintAxisChangeRef = useRef(onActiveConstraintAxisChange);
 
-  useEffect(() => {
-    if (!navigation) {
-      fallbackPanRef.current = pan;
-      fallbackZoomRef.current = zoom;
-      fallbackRotationRef.current = rotation;
-      fallbackFlipXRef.current = flipX;
-      fallbackFlipYRef.current = flipY;
-    }
-    toolOverrideRef.current = tool;
-    brushSettingsOverrideRef.current = brushSettings;
-    colorModeRef.current = colorMode;
-    activeLayerIdRef.current = activeLayerId;
-    activeLayerLockedRef.current = activeLayerLocked;
-    activeLayerVisibleRef.current = activeLayerVisible;
-    dimensionsRef.current = dimensions;
-    selectionRef.current = selection;
-    isMaskModeRef.current = isMaskMode;
-    layersRef.current = layers;
-    onApplyLayerTreeDeltaRef.current = onApplyLayerTreeDelta;
-    onUpdateMaskThumbnailRef.current = onUpdateMaskThumbnail;
-    onCollabStrokeStartRef.current = onCollabStrokeStart;
-    onCollabStrokeChunkRef.current = onCollabStrokeChunk;
-    onCollabStrokeFinishRef.current = onCollabStrokeFinish;
-    onCollabCursorMoveRef.current = onCollabCursorMove;
-    rulerRef.current = perspectiveRuler;
-    straightRulerRef.current = straightRuler;
-    onActiveConstraintAxisChangeRef.current = onActiveConstraintAxisChange;
-  }, [
-    navigation,
-    pan,
-    zoom,
-    rotation,
-    flipX,
-    flipY,
-    tool,
-    brushSettings,
-    colorMode,
-    activeLayerId,
-    activeLayerLocked,
-    activeLayerVisible,
-    dimensions,
-    selection,
-    isMaskMode,
-    layers,
-    onApplyLayerTreeDelta,
-    onUpdateMaskThumbnail,
-    onCollabStrokeStart,
-    onCollabStrokeChunk,
-    onCollabStrokeFinish,
-    onCollabCursorMove,
-    perspectiveRuler,
-    straightRuler,
-    onActiveConstraintAxisChange,
-  ]);
+  // Sync imperatively-read refs synchronously during render so native tablet channels and
+  // immediate pointerdown events after layer create/delete/switch never observe stale values.
+  if (!navigation) {
+    fallbackPanRef.current = pan;
+    fallbackZoomRef.current = zoom;
+    fallbackRotationRef.current = rotation;
+    fallbackFlipXRef.current = flipX;
+    fallbackFlipYRef.current = flipY;
+  }
+  toolOverrideRef.current = tool;
+  brushSettingsOverrideRef.current = brushSettings;
+  colorModeRef.current = colorMode;
+  activeLayerIdRef.current = activeLayerId;
+  activeLayerLockedRef.current = activeLayerLocked;
+  activeLayerVisibleRef.current = activeLayerVisible;
+  dimensionsRef.current = dimensions;
+  selectionRef.current = selection;
+  isMaskModeRef.current = isMaskMode;
+  layersRef.current = layers;
+  onApplyLayerTreeDeltaRef.current = onApplyLayerTreeDelta;
+  onApplyDocumentStateDeltaRef.current = onApplyDocumentStateDelta;
+  onUpdateMaskThumbnailRef.current = onUpdateMaskThumbnail;
+  onCollabStrokeStartRef.current = onCollabStrokeStart;
+  onCollabStrokeChunkRef.current = onCollabStrokeChunk;
+  onCollabStrokeFinishRef.current = onCollabStrokeFinish;
+  onCollabCursorMoveRef.current = onCollabCursorMove;
+  rulerRef.current = perspectiveRuler;
+  straightRulerRef.current = straightRuler;
+  onActiveConstraintAxisChangeRef.current = onActiveConstraintAxisChange;
 
   const getActiveMaskCanvas = useCallback(
     (layerId?: string): HTMLCanvasElement | null => {
@@ -169,6 +145,7 @@ export function useCanvasDrawing({
     layersRef,
     onUpdateLayerThumbnail,
     onApplyLayerTreeDeltaRef,
+    onApplyDocumentStateDeltaRef,
     onUpdateMaskThumbnailRef,
     isDrawingRef,
     lastStrokeEndRef,
@@ -221,6 +198,7 @@ export function useCanvasDrawing({
   return {
     interactionRef,
     isDrawingRef,
+    abortActiveStroke: brushSession.abortActiveStroke,
     pushHistoryStep: history.pushHistoryStep,
     flushPendingHistoryTasks: history.flushPendingHistoryTasks,
     handlePointerDown: brushSession.handlePointerDown,

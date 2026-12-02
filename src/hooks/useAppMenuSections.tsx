@@ -47,6 +47,7 @@ import { listVisiblePanelIds } from '../utils/workspacePresets';
 import { isTauriEnvironment } from './useMultiplayer';
 import { updaterService } from '../services/updaterService';
 import { useUpdaterStore } from '../stores/useUpdaterStore';
+import { useI18n } from '../i18n';
 
 export interface UseAppMenuSectionsParams {
   hasOpenDocument: boolean;
@@ -206,6 +207,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
     showToast,
   } = params;
 
+  const { t, td } = useI18n();
   const activePreset = useWorkspaceStore((s) => s.activePreset);
   const activeSavedWorkspaceId = useWorkspaceStore((s) => s.activeSavedWorkspaceId);
   const savedWorkspaces = useWorkspaceStore((s) => s.savedWorkspaces);
@@ -227,23 +229,23 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
     () => [
       {
         id: 'file',
-        label: 'File',
+        label: t('File'),
         items: [
           {
             id: 'file-new',
-            label: 'New...',
+            label: t('New...'),
             shortcut: 'Ctrl+N',
             onClick: () => uiStoreActions.setNewCanvasModalOpen(true),
           },
           {
             id: 'file-open',
-            label: 'Open...',
+            label: t('Open...'),
             shortcut: 'Ctrl+O',
             onClick: handleTriggerOpenFile,
           },
           {
             id: 'file-import-brush',
-            label: 'Import Brush (.inkb, .sut)...',
+            label: t('Import Brush (.inkb, .sut)...'),
             onClick: () => {
               const input = document.createElement('input');
               input.type = 'file';
@@ -252,12 +254,12 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
                 const file = input.files?.[0];
                 if (file) {
                   try {
-                    uiStoreActions.setLoading(true, `Importing Brush: ${file.name}...`);
+                    uiStoreActions.setLoading(true, t('Importing Brush: {name}...', { name: file.name }));
                     const parsedBrush = await importBrushFile(file);
-                    showToast(`Imported brush "${parsedBrush.name}"`);
+                    showToast(t('Imported brush "{name}"', { name: parsedBrush.name }));
                   } catch (err: unknown) {
                     const msg =
-                      err instanceof Error ? err.message : 'Failed to import brush file.';
+                      err instanceof Error ? err.message : t('Failed to import brush file.');
                     showToast(msg);
                   } finally {
                     uiStoreActions.setLoading(false, '');
@@ -269,7 +271,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           },
           {
             id: 'file-export-brush',
-            label: 'Export Active Brush (.inkb)...',
+            label: t('Export Active Brush (.inkb)...'),
             onClick: async () => {
               try {
                 const toolState = useToolStore.getState();
@@ -281,62 +283,62 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
                 );
                 const result = await exportBrushToInkbFile(exportable);
                 if (result.exported) {
-                  showToast(`Exported brush "${result.fileName}"`);
+                  showToast(t('Exported brush "{name}"', { name: result.fileName }));
                 }
               } catch (err: unknown) {
                 const msg =
-                  err instanceof Error ? err.message : 'Failed to export brush.';
+                  err instanceof Error ? err.message : t('Failed to export brush.');
                 showToast(msg);
               }
             },
           },
           {
             id: 'file-import-3d',
-            label: 'Import 3D Model (.glb, .obj)...',
+            label: t('Import 3D Model (.glb, .obj)...'),
             disabled: !hasOpenDocument,
             onClick: handleTriggerImport3DFile,
           },
           { id: 'file-div-1', label: '', divider: true },
           {
             id: 'file-save',
-            label: 'Save',
+            label: t('Save'),
             shortcut: 'Ctrl+S',
             disabled: !hasOpenDocument,
             onClick: handleSave,
           },
           {
             id: 'file-save-as',
-            label: 'Save As...',
+            label: t('Save As...'),
             shortcut: 'Ctrl+Shift+S',
             disabled: !hasOpenDocument,
             onClick: handleSaveAs,
           },
           {
             id: 'file-export-image',
-            label: 'Export Image...',
+            label: t('Export Image...'),
             disabled: !hasOpenDocument,
             onClick: handleExportImage,
           },
           {
             id: 'file-export-webtoon',
-            label: 'Export Webtoon Chapter Slices (.zip)...',
+            label: t('Export Webtoon Chapter Slices (.zip)...'),
             disabled: !hasOpenDocument,
             onClick: () => uiStoreActions.setWebtoonExportModalOpen(true),
           },
           {
             id: 'file-timelapse-submenu',
-            label: 'Time-lapse',
+            label: t('Time-lapse'),
             disabled: !hasOpenDocument,
             submenu: [
               {
                 id: 'file-timelapse-record',
-                label: isTimelapseRecording ? 'Pause Time-lapse Recording' : 'Record Time-lapse',
+                label: isTimelapseRecording ? t('Pause Time-lapse Recording') : t('Record Time-lapse'),
                 checked: isTimelapseRecording,
                 onClick: () => handleToggleTimelapseRecording?.(),
               },
               {
                 id: 'file-timelapse-export',
-                label: 'Preview & Export Time-lapse...',
+                label: t('Preview & Export Time-lapse...'),
                 onClick: () => uiStoreActions.setTimelapseExportModalOpen(true),
               },
             ],
@@ -344,7 +346,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           { id: 'file-div-2', label: '', divider: true },
           {
             id: 'file-clear',
-            label: 'Clear Canvas',
+            label: t('Clear Canvas'),
             danger: true,
             disabled: !hasOpenDocument,
             onClick: clearCanvas,
@@ -353,18 +355,18 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
       },
       {
         id: 'edit',
-        label: 'Edit',
+        label: t('Edit'),
         items: [
           {
             id: 'edit-undo',
-            label: 'Undo',
+            label: t('Undo'),
             shortcut: 'Ctrl+Z',
             disabled: !hasOpenDocument || !canUndo,
             onClick: handleUndo,
           },
           {
             id: 'edit-redo',
-            label: 'Redo',
+            label: t('Redo'),
             shortcut: 'Ctrl+Y',
             disabled: !hasOpenDocument || !canRedo,
             onClick: redo,
@@ -372,47 +374,47 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           { id: 'edit-div-1', label: '', divider: true },
           {
             id: 'edit-cut',
-            label: 'Cut',
+            label: t('Cut'),
             shortcut: 'Ctrl+X',
             disabled: !hasOpenDocument || !activeLayer || !selection,
             onClick: handleCutSelection,
           },
           {
             id: 'edit-copy',
-            label: 'Copy',
+            label: t('Copy'),
             shortcut: 'Ctrl+C',
             disabled: !hasOpenDocument || !activeLayer,
             onClick: selection ? handleCopySelection : handleCopySelectedLayer,
           },
           {
             id: 'edit-paste',
-            label: 'Paste',
+            label: t('Paste'),
             shortcut: 'Ctrl+V',
             disabled: !hasOpenDocument,
             onClick: handlePasteSelectedLayer,
           },
           {
             id: 'edit-move-selection-layer',
-            label: 'Move Selection to New Layer',
+            label: t('Move Selection to New Layer'),
             shortcut: 'Ctrl+Shift+J',
             disabled: !hasOpenDocument || !activeLayer || !selection,
             onClick: handleMoveSelectionToNewLayer,
           },
           {
             id: 'edit-paste-file',
-            label: 'Paste from file...',
+            label: t('Paste from file...'),
             disabled: !hasOpenDocument,
             onClick: handleTriggerPasteFromFile,
           },
           {
             id: 'edit-import-3d',
-            label: 'Import 3D File (.glb, .obj)...',
+            label: t('Import 3D File (.glb, .obj)...'),
             disabled: !hasOpenDocument,
             onClick: handleTriggerImport3DFile,
           },
           {
             id: 'edit-delete',
-            label: 'Delete',
+            label: t('Delete'),
             shortcut: 'Del',
             danger: true,
             disabled: !hasOpenDocument || layers.filter((l) => l.type === 'raster').length <= 1,
@@ -420,52 +422,52 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           },
           {
             id: 'edit-clear-layer',
-            label: 'Clear Active Layer',
+            label: t('Clear Active Layer'),
             disabled: !hasOpenDocument || !activeLayer,
             onClick: handleClearActiveLayer,
           },
           {
             id: 'edit-transform',
-            label: 'Free Transform',
+            label: t('Free Transform'),
             shortcut: 'Ctrl+T',
             disabled: !hasOpenDocument,
             onClick: () => handleStartTransform('affine'),
           },
           {
             id: 'edit-puppet-warp',
-            label: 'Puppet Warp',
+            label: t('Puppet Warp'),
             shortcut: 'Ctrl+Shift+T',
             disabled: !hasOpenDocument,
             onClick: () => handleStartTransform('puppet'),
           },
           {
             id: 'edit-cage-transform',
-            label: 'Cage Transform',
+            label: t('Cage Transform'),
             disabled: !hasOpenDocument,
             onClick: () => handleStartTransform('cage'),
           },
           {
             id: 'edit-deselect',
-            label: 'Deselect',
+            label: t('Deselect'),
             shortcut: 'Ctrl+D',
             disabled: !hasOpenDocument || !selection,
             onClick: handleDeselect,
           },
           {
             id: 'edit-fill-sel',
-            label: 'Fill Selection',
+            label: t('Fill Selection'),
             disabled: !hasOpenDocument || !selection,
             onClick: handleFillSelectionColor,
           },
           {
             id: 'edit-tonal-correction',
-            label: 'Tonal Correction',
+            label: t('Tonal Correction'),
             disabled:
               !hasOpenDocument || !activeLayer || activeLayer.locked || activeLayer.type !== 'raster',
             submenu: [
               {
                 id: 'edit-tonal-brightness-contrast',
-                label: 'Brightness/Contrast...',
+                label: t('Brightness/Contrast...'),
                 disabled:
                   !hasOpenDocument ||
                   !activeLayer ||
@@ -475,7 +477,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
               },
               {
                 id: 'edit-tonal-hue-saturation',
-                label: 'Hue/Saturation/Luminosity...',
+                label: t('Hue/Saturation/Luminosity...'),
                 shortcut: 'Ctrl+U',
                 disabled:
                   !hasOpenDocument ||
@@ -486,7 +488,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
               },
               {
                 id: 'edit-tonal-posterization',
-                label: 'Posterization...',
+                label: t('Posterization...'),
                 disabled:
                   !hasOpenDocument ||
                   !activeLayer ||
@@ -496,7 +498,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
               },
               {
                 id: 'edit-tonal-reverse-gradient',
-                label: 'Reverse Gradient',
+                label: t('Reverse Gradient'),
                 shortcut: 'Ctrl+I',
                 disabled:
                   !hasOpenDocument ||
@@ -507,7 +509,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
               },
               {
                 id: 'edit-tonal-level-correction',
-                label: 'Level Correction...',
+                label: t('Level Correction...'),
                 disabled:
                   !hasOpenDocument ||
                   !activeLayer ||
@@ -517,7 +519,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
               },
               {
                 id: 'edit-tonal-binarization',
-                label: 'Binarization...',
+                label: t('Binarization...'),
                 disabled:
                   !hasOpenDocument ||
                   !activeLayer ||
@@ -530,14 +532,14 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           { id: 'edit-div-2', label: '', divider: true },
           {
             id: 'edit-resize-canvas',
-            label: 'Resize Canvas...',
+            label: t('Resize Canvas...'),
             disabled: !hasOpenDocument,
             onClick: () => uiStoreActions.setResizeCanvasModalOpen(true),
           },
           { id: 'edit-div-3', label: '', divider: true },
           {
             id: 'edit-settings',
-            label: 'Settings...',
+            label: t('Settings...'),
             shortcut: 'Ctrl+,',
             onClick: () => uiStoreActions.setSettingsModalOpen(true),
           },
@@ -545,25 +547,25 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
       },
       {
         id: 'select',
-        label: 'Select',
+        label: t('Select'),
         items: [
           {
             id: 'select-all',
-            label: 'Select All',
+            label: t('Select All'),
             shortcut: 'Ctrl+A',
             disabled: !hasOpenDocument,
             onClick: handleSelectAll,
           },
           {
             id: 'select-deselect',
-            label: 'Deselect',
+            label: t('Deselect'),
             shortcut: 'Ctrl+D',
             disabled: !hasOpenDocument || !selection,
             onClick: handleDeselect,
           },
           {
             id: 'select-invert',
-            label: 'Invert Selection',
+            label: t('Invert Selection'),
             shortcut: 'Ctrl+Shift+I',
             disabled: !hasOpenDocument,
             onClick: handleInvertSelection,
@@ -571,40 +573,40 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           { id: 'select-div-1', label: '', divider: true },
           {
             id: 'select-expand',
-            label: 'Expand (+5px)...',
+            label: t('Expand (+5px)...'),
             disabled: !hasOpenDocument || !selection,
             onClick: () => handleExpandSelection(5),
           },
           {
             id: 'select-contract',
-            label: 'Contract (-5px)...',
+            label: t('Contract (-5px)...'),
             disabled: !hasOpenDocument || !selection,
             onClick: () => handleContractSelection(5),
           },
           {
             id: 'select-feather',
-            label: 'Feather (5px)...',
+            label: t('Feather (5px)...'),
             disabled: !hasOpenDocument || !selection,
             onClick: () => handleFeatherSelection(5),
           },
           { id: 'select-div-2', label: '', divider: true },
           {
             id: 'select-cut',
-            label: 'Cut Selection',
+            label: t('Cut Selection'),
             shortcut: 'Ctrl+X',
             disabled: !hasOpenDocument || !selection,
             onClick: handleCutSelection,
           },
           {
             id: 'select-copy',
-            label: 'Copy Selection',
+            label: t('Copy Selection'),
             shortcut: 'Ctrl+C',
             disabled: !hasOpenDocument || !selection,
             onClick: handleCopySelection,
           },
           {
             id: 'select-move-to-layer',
-            label: 'Move Selection to New Layer',
+            label: t('Move Selection to New Layer'),
             shortcut: 'Ctrl+Shift+J',
             disabled: !hasOpenDocument || !selection,
             onClick: handleMoveSelectionToNewLayer,
@@ -612,7 +614,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           { id: 'select-div-3', label: '', divider: true },
           {
             id: 'select-delete',
-            label: 'Delete Selection',
+            label: t('Delete Selection'),
             shortcut: 'Del',
             danger: true,
             disabled: !hasOpenDocument || !selection,
@@ -620,7 +622,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           },
           {
             id: 'select-delete-outside',
-            label: 'Delete Outside Selection',
+            label: t('Delete Outside Selection'),
             danger: true,
             disabled: !hasOpenDocument || !selection,
             onClick: handleDeleteOutsideSelection,
@@ -628,7 +630,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           { id: 'select-div-4', label: '', divider: true },
           {
             id: 'select-transform',
-            label: 'Transform Selection',
+            label: t('Transform Selection'),
             shortcut: 'Ctrl+T',
             disabled: !hasOpenDocument || !selection,
             onClick: handleStartTransform,
@@ -637,30 +639,30 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
       },
       {
         id: 'layer',
-        label: 'Layer',
+        label: t('Layer'),
         items: [
           {
             id: 'layer-new-raster',
-            label: 'New Raster Layer',
+            label: t('New Raster Layer'),
             shortcut: 'Ctrl+Shift+N',
             disabled: !hasOpenDocument,
             onClick: () => handleAddLayer('raster'),
           },
           {
             id: 'layer-new-folder',
-            label: 'New Folder',
+            label: t('New Folder'),
             disabled: !hasOpenDocument,
             onClick: () => handleAddLayer('folder'),
           },
           {
             id: 'layer-new-screentone',
-            label: 'New Screentone Layer...',
+            label: t('New Screentone Layer...'),
             disabled: !hasOpenDocument || !handleFillScreentone,
             onClick: () => handleFillScreentone?.(),
           },
           {
             id: 'layer-new-3d',
-            label: 'New 3D Reference Layer...',
+            label: t('New 3D Reference Layer...'),
             disabled: !hasOpenDocument,
             onClick: () => {
               toolStoreActions.selectTool('3d');
@@ -669,47 +671,47 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           },
           {
             id: 'layer-new-adjustment',
-            label: 'New Adjustment Layer',
+            label: t('New Adjustment Layer'),
             disabled: !hasOpenDocument,
             submenu: [
               {
                 id: 'layer-adj-curves',
-                label: 'Tone Curves...',
+                label: t('Tone Curves...'),
                 onClick: () => handleOpenAdjustmentModal(undefined, 'curves'),
               },
               {
                 id: 'layer-adj-gradient-map',
-                label: 'Gradient Map...',
+                label: t('Gradient Map...'),
                 onClick: () => handleOpenAdjustmentModal(undefined, 'gradient-map'),
               },
               {
                 id: 'layer-adj-levels',
-                label: 'Levels...',
+                label: t('Levels...'),
                 onClick: () => handleOpenAdjustmentModal(undefined, 'levels'),
               },
               {
                 id: 'layer-adj-color-balance',
-                label: 'Color Balance...',
+                label: t('Color Balance...'),
                 onClick: () => handleOpenAdjustmentModal(undefined, 'color-balance'),
               },
             ],
           },
           {
             id: 'layer-mask-submenu',
-            label: 'Layer Mask',
+            label: t('Layer Mask'),
             disabled: !hasOpenDocument || !activeLayer || activeLayer.type === 'folder',
             submenu: [
               {
                 id: 'layer-mask-add',
                 label: activeLayer?.maskCanvas
-                  ? 'Mask Already Present'
-                  : 'Add Layer Mask (Reveal All)',
+                  ? t('Mask Already Present')
+                  : t('Add Layer Mask (Reveal All)'),
                 disabled: Boolean(activeLayer?.maskCanvas),
                 onClick: () => addLayerMask(activeLayerId),
               },
               {
                 id: 'layer-mask-delete',
-                label: 'Delete Layer Mask',
+                label: t('Delete Layer Mask'),
                 danger: true,
                 disabled: !activeLayer?.maskCanvas,
                 onClick: () => removeLayerMask(activeLayerId),
@@ -717,7 +719,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
               {
                 id: 'layer-mask-toggle',
                 label:
-                  activeLayer?.maskEnabled === false ? 'Enable Layer Mask' : 'Disable Layer Mask',
+                  activeLayer?.maskEnabled === false ? t('Enable Layer Mask') : t('Disable Layer Mask'),
                 disabled: !activeLayer?.maskCanvas,
                 onClick: () => toggleLayerMask(activeLayerId),
               },
@@ -725,8 +727,8 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
                 id: 'layer-mask-link',
                 label:
                   activeLayer?.maskLinked === false
-                    ? 'Link Mask to Layer'
-                    : 'Unlink Mask from Layer',
+                    ? t('Link Mask to Layer')
+                    : t('Unlink Mask from Layer'),
                 disabled: !activeLayer?.maskCanvas,
                 onClick: () => toggleMaskLinked(activeLayerId),
               },
@@ -734,13 +736,13 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           },
           {
             id: 'layer-new-frame-folder',
-            label: 'New Frame Border Folder',
+            label: t('New Frame Border Folder'),
             disabled: !hasOpenDocument || !handleAddDefaultFrameFolder,
             onClick: () => handleAddDefaultFrameFolder?.(),
           },
           {
             id: 'layer-rasterize',
-            label: 'Rasterize Layer',
+            label: t('Rasterize Layer'),
             disabled:
               !hasOpenDocument ||
               !activeLayer ||
@@ -751,20 +753,20 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           },
           {
             id: 'layer-duplicate',
-            label: 'Duplicate Layer',
+            label: t('Duplicate Layer'),
             shortcut: 'Ctrl+J',
             disabled: !hasOpenDocument || !activeLayer,
             onClick: () => duplicateLayer(activeLayerId),
           },
           {
             id: 'layer-merge-down',
-            label: 'Merge with Layer Below',
+            label: t('Merge with Layer Below'),
             disabled: !hasOpenDocument || !activeLayer || activeLayer.type !== 'raster' || layers.length <= 1,
             onClick: handleMergeDown,
           },
           {
             id: 'layer-merge-folder',
-            label: 'Merge Folder',
+            label: t('Merge Folder'),
             disabled:
               !hasOpenDocument ||
               !activeLayer ||
@@ -776,7 +778,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           { id: 'layer-div-effects', label: '', divider: true },
           {
             id: 'layer-styles',
-            label: 'Layer Style (Stroke, Shadow, Glow)...',
+            label: t('Layer Style (Stroke, Shadow, Glow)...'),
             disabled:
               !hasOpenDocument ||
               !activeLayer ||
@@ -787,37 +789,37 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           {
             id: 'layer-toggle-tone',
             label: activeLayer?.toneEnabled
-              ? 'Disable Screentone'
-              : 'Enable Screentone',
+              ? t('Disable Screentone')
+              : t('Enable Screentone'),
             disabled: !hasOpenDocument || !activeLayer || isFolderLikeLayer(activeLayer) || !toggleTone,
             onClick: () => toggleTone?.(activeLayerId),
           },
           {
             id: 'layer-toggle-tint',
             label: activeLayer?.layerColorEnabled
-              ? 'Disable Layer Color (Tint)'
-              : 'Enable Layer Color (Tint)',
+              ? t('Disable Layer Color (Tint)')
+              : t('Enable Layer Color (Tint)'),
             disabled: !hasOpenDocument || !activeLayer || isFolderLikeLayer(activeLayer),
             onClick: () => toggleLayerColor(activeLayerId),
           },
           {
             id: 'layer-convert-submenu',
-            label: 'Convert Expression Color',
+            label: t('Convert Expression Color'),
             disabled: !hasOpenDocument || !activeLayer || isFolderLikeLayer(activeLayer),
             submenu: [
               {
                 id: 'layer-convert-color',
-                label: 'Color (RGB)',
+                label: t('Color (RGB)'),
                 onClick: () => handleConvertLayer(activeLayerId, 'color'),
               },
               {
                 id: 'layer-convert-gray',
-                label: 'Gray (Grayscale)',
+                label: t('Gray (Grayscale)'),
                 onClick: () => handleConvertLayer(activeLayerId, 'gray'),
               },
               {
                 id: 'layer-convert-monochrome',
-                label: 'Monochrome (1-bit B&W)',
+                label: t('Monochrome (1-bit B&W)'),
                 onClick: () => handleConvertLayer(activeLayerId, 'monochrome'),
               },
             ],
@@ -825,60 +827,60 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           { id: 'layer-div-ruler', label: '', divider: true },
           {
             id: 'layer-perspective-ruler',
-            label: 'Perspective Ruler',
+            label: t('Perspective Ruler'),
             disabled: !hasOpenDocument,
             submenu: !perspectiveRuler
               ? [
                   {
                     id: 'layer-add-ruler-1p',
-                    label: 'Add 1-Point Perspective Ruler',
+                    label: t('Add 1-Point Perspective Ruler'),
                     onClick: () => {
                       documentStoreActions.setPerspectiveRuler(
                         createDefaultPerspectiveRuler('1-point', dimensions)
                       );
-                      showToast('1-Point Perspective Ruler added to canvas');
+                      showToast(t('1-Point Perspective Ruler added to canvas'));
                     },
                   },
                   {
                     id: 'layer-add-ruler-2p',
-                    label: 'Add 2-Point Perspective Ruler',
+                    label: t('Add 2-Point Perspective Ruler'),
                     onClick: () => {
                       documentStoreActions.setPerspectiveRuler(
                         createDefaultPerspectiveRuler('2-point', dimensions)
                       );
-                      showToast('2-Point Perspective Ruler added to canvas');
+                      showToast(t('2-Point Perspective Ruler added to canvas'));
                     },
                   },
                   {
                     id: 'layer-add-ruler-3p-birds',
-                    label: "Add 3-Point Perspective Ruler (Bird's-Eye)",
+                    label: t("Add 3-Point Perspective Ruler (Bird's-Eye)"),
                     onClick: () => {
                       documentStoreActions.setPerspectiveRuler(
                         createDefaultPerspectiveRuler('3-point', dimensions)
                       );
-                      showToast("3-Point Perspective Ruler (Bird's-Eye) added to canvas");
+                      showToast(t("3-Point Perspective Ruler (Bird's-Eye) added to canvas"));
                     },
                   },
                   {
                     id: 'layer-add-ruler-3p-worms',
-                    label: "Add 3-Point Perspective Ruler (Worm's-Eye)",
+                    label: t("Add 3-Point Perspective Ruler (Worm's-Eye)"),
                     onClick: () => {
                       const base = createDefaultPerspectiveRuler('3-point', dimensions);
                       documentStoreActions.setPerspectiveRuler(
                         applyWormsEyePreset(base, dimensions)
                       );
-                      showToast("3-Point Perspective Ruler (Worm's-Eye) added to canvas");
+                      showToast(t("3-Point Perspective Ruler (Worm's-Eye) added to canvas"));
                     },
                   },
                 ]
               : [
                   {
                     id: 'layer-remove-ruler',
-                    label: 'Remove Perspective Ruler from Canvas',
+                    label: t('Remove Perspective Ruler from Canvas'),
                     danger: true,
                     onClick: () => {
                       documentStoreActions.setPerspectiveRuler(null);
-                      showToast('Removed perspective ruler from canvas');
+                      showToast(t('Removed perspective ruler from canvas'));
                     },
                   },
                 ],
@@ -886,7 +888,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           { id: 'layer-div-delete', label: '', divider: true },
           {
             id: 'layer-delete',
-            label: 'Delete Layer',
+            label: t('Delete Layer'),
             danger: true,
             disabled: !hasOpenDocument || layers.length <= 1,
             onClick: () => deleteLayer(activeLayerId),
@@ -895,32 +897,32 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
       },
       {
         id: 'filter',
-        label: 'Filter',
+        label: t('Filter'),
         items: [
           {
             id: 'filter-gaussian-blur',
-            label: 'Gaussian Blur...',
+            label: t('Gaussian Blur...'),
             disabled:
               !hasOpenDocument || !activeLayer || activeLayer.type !== 'raster' || activeLayer.locked,
             onClick: () => uiStoreActions.openFilterModal('gaussian-blur'),
           },
           {
             id: 'filter-motion-blur',
-            label: 'Motion Blur...',
+            label: t('Motion Blur...'),
             disabled:
               !hasOpenDocument || !activeLayer || activeLayer.type !== 'raster' || activeLayer.locked,
             onClick: () => uiStoreActions.openFilterModal('motion-blur'),
           },
           {
             id: 'filter-unsharp-mask',
-            label: 'Unsharp Mask...',
+            label: t('Unsharp Mask...'),
             disabled:
               !hasOpenDocument || !activeLayer || activeLayer.type !== 'raster' || activeLayer.locked,
             onClick: () => uiStoreActions.openFilterModal('unsharp-mask'),
           },
           {
             id: 'filter-film-grain',
-            label: 'Film Grain...',
+            label: t('Film Grain...'),
             disabled:
               !hasOpenDocument || !activeLayer || activeLayer.type !== 'raster' || activeLayer.locked,
             onClick: () => uiStoreActions.openFilterModal('film-grain'),
@@ -929,52 +931,52 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
       },
       {
         id: 'ruler',
-        label: 'Ruler',
+        label: t('Ruler'),
         items: !perspectiveRuler
           ? [
               {
                 id: 'ruler-add-1p',
-                label: 'Add 1-Point Perspective Ruler',
+                label: t('Add 1-Point Perspective Ruler'),
                 disabled: !hasOpenDocument,
                 onClick: () => {
                   documentStoreActions.setPerspectiveRuler(
                     createDefaultPerspectiveRuler('1-point', dimensions)
                   );
-                  showToast('1-Point Perspective Ruler added to canvas');
+                  showToast(t('1-Point Perspective Ruler added to canvas'));
                 },
               },
               {
                 id: 'ruler-add-2p',
-                label: 'Add 2-Point Perspective Ruler',
+                label: t('Add 2-Point Perspective Ruler'),
                 disabled: !hasOpenDocument,
                 onClick: () => {
                   documentStoreActions.setPerspectiveRuler(
                     createDefaultPerspectiveRuler('2-point', dimensions)
                   );
-                  showToast('2-Point Perspective Ruler added to canvas');
+                  showToast(t('2-Point Perspective Ruler added to canvas'));
                 },
               },
               {
                 id: 'ruler-add-3p-birds',
-                label: "Add 3-Point Perspective Ruler (Bird's-Eye)",
+                label: t("Add 3-Point Perspective Ruler (Bird's-Eye)"),
                 disabled: !hasOpenDocument,
                 onClick: () => {
                   documentStoreActions.setPerspectiveRuler(
                     createDefaultPerspectiveRuler('3-point', dimensions)
                   );
-                  showToast("3-Point Perspective Ruler (Bird's-Eye) added to canvas");
+                  showToast(t("3-Point Perspective Ruler (Bird's-Eye) added to canvas"));
                 },
               },
               {
                 id: 'ruler-add-3p-worms',
-                label: "Add 3-Point Perspective Ruler (Worm's-Eye)",
+                label: t("Add 3-Point Perspective Ruler (Worm's-Eye)"),
                 disabled: !hasOpenDocument,
                 onClick: () => {
                   const base = createDefaultPerspectiveRuler('3-point', dimensions);
                   documentStoreActions.setPerspectiveRuler(
                     applyWormsEyePreset(base, dimensions)
                   );
-                  showToast("3-Point Perspective Ruler (Worm's-Eye) added to canvas");
+                  showToast(t("3-Point Perspective Ruler (Worm's-Eye) added to canvas"));
                 },
               },
             ]
@@ -982,8 +984,8 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
               {
                 id: 'ruler-toggle-visibility',
                 label: perspectiveRuler.enabled
-                  ? 'Hide Perspective Ruler'
-                  : 'Show Perspective Ruler',
+                  ? t('Hide Perspective Ruler')
+                  : t('Show Perspective Ruler'),
                 shortcut: 'Ctrl+Shift+R',
                 disabled: !hasOpenDocument,
                 onClick: () =>
@@ -993,7 +995,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
               },
               {
                 id: 'ruler-toggle-snap',
-                label: perspectiveRuler.snapEnabled ? 'Disable Snapping' : 'Enable Snapping',
+                label: perspectiveRuler.snapEnabled ? t('Disable Snapping') : t('Enable Snapping'),
                 shortcut: 'Ctrl+Shift+P',
                 disabled: !hasOpenDocument,
                 onClick: () =>
@@ -1004,8 +1006,8 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
               {
                 id: 'ruler-toggle-lock',
                 label: perspectiveRuler.locked
-                  ? 'Unlock Handles (Edit Mode)'
-                  : 'Lock Handles (Freeze for Inking)',
+                  ? t('Unlock Handles (Edit Mode)')
+                  : t('Lock Handles (Freeze for Inking)'),
                 disabled: !hasOpenDocument,
                 onClick: () =>
                   documentStoreActions.setPerspectiveRuler((prev) =>
@@ -1014,11 +1016,11 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
               },
               {
                 id: 'ruler-line-count',
-                label: `Guide Rays (${perspectiveRuler.guideRayCount || 6} lines)`,
+                label: t('Guide Rays ({count} lines)', { count: perspectiveRuler.guideRayCount || 6 }),
                 disabled: !hasOpenDocument,
                 submenu: [2, 4, 6, 8, 12, 16].map((count) => ({
                   id: `ruler-rays-${count}`,
-                  label: `${count} Rays per VP`,
+                  label: t('{count} Rays per VP', { count }),
                   checked: (perspectiveRuler.guideRayCount || 6) === count,
                   onClick: () =>
                     documentStoreActions.setPerspectiveRuler((prev) =>
@@ -1028,12 +1030,12 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
               },
               {
                 id: 'ruler-presets',
-                label: 'Change Perspective Preset',
+                label: t('Change Perspective Preset'),
                 disabled: !hasOpenDocument,
                 submenu: [
                   {
                     id: 'ruler-preset-1p',
-                    label: '1-Point Perspective (Center)',
+                    label: t('1-Point Perspective (Center)'),
                     onClick: () => {
                       const next = createDefaultPerspectiveRuler('1-point', dimensions);
                       next.snapEnabled = perspectiveRuler.snapEnabled;
@@ -1044,7 +1046,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
                   },
                   {
                     id: 'ruler-preset-2p',
-                    label: '2-Point Perspective (Wide Street)',
+                    label: t('2-Point Perspective (Wide Street)'),
                     onClick: () => {
                       const next = createDefaultPerspectiveRuler('2-point', dimensions);
                       next.snapEnabled = perspectiveRuler.snapEnabled;
@@ -1055,7 +1057,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
                   },
                   {
                     id: 'ruler-preset-3p-birds',
-                    label: "3-Point Perspective (Bird's-Eye)",
+                    label: t("3-Point Perspective (Bird's-Eye)"),
                     onClick: () => {
                       const next = createDefaultPerspectiveRuler('3-point', dimensions);
                       next.snapEnabled = perspectiveRuler.snapEnabled;
@@ -1066,7 +1068,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
                   },
                   {
                     id: 'ruler-preset-3p-worms',
-                    label: "3-Point Perspective (Worm's-Eye)",
+                    label: t("3-Point Perspective (Worm's-Eye)"),
                     onClick: () => {
                       const base = createDefaultPerspectiveRuler('3-point', dimensions);
                       base.guideRayCount = perspectiveRuler.guideRayCount;
@@ -1080,51 +1082,51 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
               { id: 'ruler-div-remove', label: '', divider: true },
               {
                 id: 'ruler-remove',
-                label: 'Remove Perspective Ruler from Canvas',
+                label: t('Remove Perspective Ruler from Canvas'),
                 danger: true,
                 disabled: !hasOpenDocument,
                 onClick: () => {
                   documentStoreActions.setPerspectiveRuler(null);
-                  showToast('Removed perspective ruler from canvas');
+                  showToast(t('Removed perspective ruler from canvas'));
                 },
               },
             ],
       },
       {
         id: 'view',
-        label: 'View',
+        label: t('View'),
         items: [
           {
             id: 'view-zoom-in',
-            label: 'Zoom In',
+            label: t('Zoom In'),
             shortcut: 'Ctrl++',
             disabled: !hasOpenDocument,
             onClick: zoomIn,
           },
           {
             id: 'view-zoom-out',
-            label: 'Zoom Out',
+            label: t('Zoom Out'),
             shortcut: 'Ctrl+-',
             disabled: !hasOpenDocument,
             onClick: zoomOut,
           },
           {
             id: 'view-reset-zoom',
-            label: 'Reset Zoom & Center',
+            label: t('Reset Zoom & Center'),
             shortcut: 'Ctrl+0',
             disabled: !hasOpenDocument,
             onClick: resetZoomAndCenter,
           },
           {
             id: 'view-zoom-100',
-            label: 'Reset Zoom to 100%',
+            label: t('Reset Zoom to 100%'),
             shortcut: 'Ctrl+1',
             disabled: !hasOpenDocument,
             onClick: resetZoomTo100,
           },
           {
             id: 'view-reset-rotation',
-            label: 'Reset Rotation',
+            label: t('Reset Rotation'),
             shortcut: 'Ctrl+Alt+0',
             disabled: !hasOpenDocument,
             onClick: resetRotation,
@@ -1132,7 +1134,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           { id: 'view-div-flip', label: '', divider: true },
           {
             id: 'view-flip-horizontal',
-            label: 'Flip View Horizontal',
+            label: t('Flip View Horizontal'),
             shortcut: 'Shift+H',
             checked: flipX,
             disabled: !hasOpenDocument,
@@ -1140,7 +1142,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           },
           {
             id: 'view-flip-vertical',
-            label: 'Flip View Vertical',
+            label: t('Flip View Vertical'),
             shortcut: 'Shift+V',
             checked: flipY,
             disabled: !hasOpenDocument,
@@ -1148,53 +1150,53 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           },
           {
             id: 'view-reset-flip',
-            label: 'Reset View Flip',
+            label: t('Reset View Flip'),
             disabled: !hasOpenDocument || (!flipX && !flipY),
             onClick: resetViewFlip,
           },
           { id: 'view-div-value-check', label: '', divider: true },
           {
             id: 'view-value-check',
-            label: 'Value Check (Live B/W)',
+            label: t('Value Check (Live B/W)'),
             shortcut: 'Shift+Y',
             checked: valueCheckEnabled,
             disabled: !hasOpenDocument,
             onClick: () => {
               const enabled = documentStoreActions.toggleValueCheck();
-              showToast(enabled ? 'Value Check (Live B/W): ON' : 'Value Check (Live B/W): OFF');
+              showToast(enabled ? t('Value Check (Live B/W): ON') : t('Value Check (Live B/W): OFF'));
             },
           },
           {
             id: 'view-navigator-preview-mode',
-            label: 'Navigator Preview Mode',
+            label: t('Navigator Preview Mode'),
             disabled: !hasOpenDocument,
             submenu: [
               {
                 id: 'view-nav-mode-color',
-                label: 'Color',
+                label: t('Color'),
                 checked: navigatorPreviewMode === 'color',
                 onClick: () => {
                   workspaceStoreActions.setNavigatorPreviewMode('color');
-                  showToast('Navigator Preview: Color');
+                  showToast(t('Navigator Preview: Color'));
                 },
               },
               {
                 id: 'view-nav-mode-bw',
-                label: 'Live B/W Tone Preview',
+                label: t('Live B/W Tone Preview'),
                 checked: navigatorPreviewMode === 'bw',
                 onClick: () => {
                   workspaceStoreActions.setNavigatorPreviewMode('bw');
-                  showToast('Navigator Preview: Live B/W Tone');
+                  showToast(t('Navigator Preview: Live B/W Tone'));
                 },
               },
               {
                 id: 'view-nav-mode-split',
-                label: 'Split View (Color | B/W)',
+                label: t('Split View (Color | B/W)'),
                 shortcut: 'Alt+Shift+Y',
                 checked: navigatorPreviewMode === 'split',
                 onClick: () => {
                   workspaceStoreActions.setNavigatorPreviewMode('split');
-                  showToast('Navigator Preview: Split View (Color | B/W)');
+                  showToast(t('Navigator Preview: Split View (Color | B/W)'));
                 },
               },
             ],
@@ -1202,18 +1204,18 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           { id: 'view-div-ruler', label: '', divider: true },
           {
             id: 'view-straight-ruler',
-            label: straightRuler?.enabled ? 'Hide Straight Ruler' : 'Straight Ruler',
+            label: straightRuler?.enabled ? t('Hide Straight Ruler') : t('Straight Ruler'),
             shortcut: 'R',
             checked: Boolean(straightRuler?.enabled),
             disabled: !hasOpenDocument,
             onClick: () => {
               const next = documentStoreActions.toggleStraightRuler();
-              showToast(next.enabled ? 'Straight Ruler: ON' : 'Straight Ruler: OFF');
+              showToast(next.enabled ? t('Straight Ruler: ON') : t('Straight Ruler: OFF'));
             },
           },
           {
             id: 'view-lock-straight-ruler',
-            label: straightRuler?.locked ? 'Unlock Straight Ruler' : 'Lock Straight Ruler',
+            label: straightRuler?.locked ? t('Unlock Straight Ruler') : t('Lock Straight Ruler'),
             checked: Boolean(straightRuler?.locked),
             disabled: !hasOpenDocument || !straightRuler?.enabled,
             onClick: () =>
@@ -1224,8 +1226,8 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           {
             id: 'view-toggle-ruler',
             label: perspectiveRuler?.enabled
-              ? 'Hide Perspective Ruler'
-              : 'Show Perspective Ruler',
+              ? t('Hide Perspective Ruler')
+              : t('Show Perspective Ruler'),
             shortcut: 'Ctrl+Shift+R',
             disabled: !hasOpenDocument || !perspectiveRuler,
             onClick: () =>
@@ -1236,8 +1238,8 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           {
             id: 'view-toggle-snap',
             label: perspectiveRuler?.snapEnabled
-              ? 'Disable Perspective Snapping'
-              : 'Enable Perspective Snapping',
+              ? t('Disable Perspective Snapping')
+              : t('Enable Perspective Snapping'),
             shortcut: 'Ctrl+Shift+P',
             disabled: !hasOpenDocument || !perspectiveRuler,
             onClick: () =>
@@ -1249,15 +1251,15 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           {
             id: 'view-webtoon-mode',
             label: isWebtoonMode
-              ? 'Exit Webtoon Studio Mode'
-              : 'Webtoon Studio Mode (9:16 Mockup)',
+              ? t('Exit Webtoon Studio Mode')
+              : t('Webtoon Studio Mode (9:16 Mockup)'),
             disabled: !hasOpenDocument,
             onClick: () => uiStoreActions.toggleWebtoonMode(),
           },
           { id: 'view-div-soft-proof', label: '', divider: true },
           {
             id: 'view-proof-setup',
-            label: 'Proof Setup',
+            label: t('Proof Setup'),
             disabled: !hasOpenDocument,
             submenu: (
               [
@@ -1279,14 +1281,14 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
               ] as const
             ).map((opt) => ({
               id: opt.id,
-              label: opt.label,
+              label: t(opt.label),
               checked: softProofSettings.standard === opt.standard,
               onClick: () => documentStoreActions.setProofStandard(opt.standard),
             })),
           },
           {
             id: 'view-proof-colors',
-            label: 'Proof Colors',
+            label: t('Proof Colors'),
             shortcut: 'Ctrl+Alt+Y',
             checked: softProofSettings.enabled,
             disabled: !hasOpenDocument,
@@ -1294,7 +1296,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           },
           {
             id: 'view-gamut-warning',
-            label: 'Gamut Warning',
+            label: t('Gamut Warning'),
             shortcut: 'Ctrl+Shift+Y',
             checked: softProofSettings.gamutWarning,
             disabled: !hasOpenDocument,
@@ -1304,23 +1306,23 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
       },
       {
         id: 'manga',
-        label: 'Manga',
+        label: t('Manga'),
         items: [
           {
             id: 'manga-effects-generator',
-            label: 'Manga Effect Lines Generator...',
+            label: t('Manga Effect Lines Generator...'),
             disabled: !hasOpenDocument,
             onClick: () => uiStoreActions.setMangaEffectsModalOpen(true),
           },
           {
             id: 'manga-balloon-tool',
-            label: 'Parametric Speech Balloon Tool',
+            label: t('Parametric Speech Balloon Tool'),
             disabled: !hasOpenDocument,
             onClick: () => toolStoreActions.selectTool('balloon'),
           },
           {
             id: 'manga-correct-line',
-            label: 'Correct Line (Vector Pinch/Width/Simplify)',
+            label: t('Correct Line (Vector Pinch/Width/Simplify)'),
             disabled: !hasOpenDocument,
             onClick: () => toolStoreActions.selectTool('vector-edit'),
           },
@@ -1328,14 +1330,14 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           {
             id: 'manga-webtoon-toggle',
             label: isWebtoonMode
-              ? 'Exit Webtoon Studio Mode'
-              : 'Webtoon Studio Mode (9:16 Simulator)',
+              ? t('Exit Webtoon Studio Mode')
+              : t('Webtoon Studio Mode (9:16 Simulator)'),
             disabled: !hasOpenDocument,
             onClick: () => uiStoreActions.toggleWebtoonMode(),
           },
           {
             id: 'manga-webtoon-export',
-            label: 'Export Webtoon Chapter Slices (.zip)...',
+            label: t('Export Webtoon Chapter Slices (.zip)...'),
             disabled: !hasOpenDocument,
             onClick: () => uiStoreActions.setWebtoonExportModalOpen(true),
           },
@@ -1343,13 +1345,13 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
       },
       {
         id: 'animation',
-        label: 'Animation',
+        label: t('Animation'),
         items: [
           {
             id: 'anim-toggle-timeline',
             label: activeAnimationTimeline
-              ? 'Hide Animation Timeline'
-              : 'Show Animation Timeline',
+              ? t('Hide Animation Timeline')
+              : t('Show Animation Timeline'),
             shortcut: 'Ctrl+Alt+A',
             disabled: !hasOpenDocument,
             onClick: () => {
@@ -1362,7 +1364,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           },
           {
             id: 'anim-new-cel',
-            label: 'Add Cel to Current Frame',
+            label: t('Add Cel to Current Frame'),
             shortcut: 'Alt+C',
             disabled: !hasOpenDocument || !activeAnimationTimeline,
             onClick: () => {
@@ -1374,8 +1376,8 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           {
             id: 'anim-toggle-onion',
             label: activeAnimationTimeline?.onionSkin.enabled
-              ? 'Disable Onion Skinning'
-              : 'Enable Onion Skinning',
+              ? t('Disable Onion Skinning')
+              : t('Enable Onion Skinning'),
             disabled: !hasOpenDocument || !activeAnimationTimeline,
             onClick: () => {
               if (activeAnimationTimeline) {
@@ -1393,15 +1395,15 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
       },
       {
         id: 'window',
-        label: 'Window',
+        label: t('Window'),
         items: [
           {
             id: 'window-workspace',
-            label: 'Workspace',
+            label: t('Workspace'),
             submenu: [
               ...BUILT_IN_WORKSPACE_PRESET_IDS.map((preset) => ({
                 id: `window-preset-${preset}`,
-                label: WORKSPACE_PRESET_LABELS[preset],
+                label: td(WORKSPACE_PRESET_LABELS[preset]),
                 checked: activePreset === preset && !activeSavedWorkspaceId,
                 onClick: () => workspaceStoreActions.applyPreset(preset),
               })),
@@ -1414,7 +1416,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
                       checked: activeSavedWorkspaceId === ws.id,
                       onClick: () => {
                         workspaceStoreActions.loadCustomWorkspace(ws.id);
-                        showToast(`Loaded workspace "${ws.name}"`);
+                        showToast(t('Loaded workspace "{name}"', { name: ws.name }));
                       },
                     })),
                   ]
@@ -1422,66 +1424,66 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
               { id: 'window-ws-div-1', label: '', divider: true },
               {
                 id: 'window-ws-left-handed',
-                label: 'Left-Handed Workspace Mirror',
+                label: t('Left-Handed Workspace Mirror'),
                 checked: leftHandedMode,
                 onClick: () => {
                   const next = workspaceStoreActions.toggleLeftHandedMode();
                   showToast(
-                    next ? 'Left-Handed Workspace Mirror: ON' : 'Left-Handed Workspace Mirror: OFF'
+                    next ? t('Left-Handed Workspace Mirror: ON') : t('Left-Handed Workspace Mirror: OFF')
                   );
                 },
               },
               {
                 id: 'window-ws-save-custom',
-                label: 'Register Current Layout as Custom',
+                label: t('Register Current Layout as Custom'),
                 onClick: () => {
                   workspaceStoreActions.saveAsCustomPreset();
-                  showToast('Workspace saved to Custom preset');
+                  showToast(t('Workspace saved to Custom preset'));
                 },
               },
               {
                 id: 'window-ws-reset',
-                label: 'Reset Workspace',
+                label: t('Reset Workspace'),
                 onClick: () => {
                   workspaceStoreActions.resetWorkspace();
-                  showToast('Workspace reset to preset defaults');
+                  showToast(t('Workspace reset to preset defaults'));
                 },
               },
             ],
           },
           {
             id: 'window-palette-locks',
-            label: 'Palette Locks',
+            label: t('Palette Locks'),
             submenu: [
               {
                 id: 'window-lock-all',
                 label:
                   workspaceLocks.lockWidth && workspaceLocks.lockHeight && workspaceLocks.lockMove
-                    ? 'Unlock All Palettes'
-                    : 'Lock All Palettes',
+                    ? t('Unlock All Palettes')
+                    : t('Lock All Palettes'),
                 checked:
                   workspaceLocks.lockWidth && workspaceLocks.lockHeight && workspaceLocks.lockMove,
                 onClick: () => {
                   const locked = workspaceStoreActions.toggleLockAllWorkspace();
-                  showToast(locked ? 'All palette locks: ON' : 'All palette locks: OFF');
+                  showToast(locked ? t('All palette locks: ON') : t('All palette locks: OFF'));
                 },
               },
               { id: 'window-lock-div', label: '', divider: true },
               {
                 id: 'window-lock-width',
-                label: 'Lock Width',
+                label: t('Lock Width'),
                 checked: workspaceLocks.lockWidth,
                 onClick: () => workspaceStoreActions.toggleWorkspaceLock('lockWidth'),
               },
               {
                 id: 'window-lock-height',
-                label: 'Lock Height',
+                label: t('Lock Height'),
                 checked: workspaceLocks.lockHeight,
                 onClick: () => workspaceStoreActions.toggleWorkspaceLock('lockHeight'),
               },
               {
                 id: 'window-lock-move',
-                label: 'Lock Position / Move',
+                label: t('Lock Position / Move'),
                 checked: workspaceLocks.lockMove,
                 onClick: () => workspaceStoreActions.toggleWorkspaceLock('lockMove'),
               },
@@ -1489,14 +1491,14 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           },
           {
             id: 'window-toggle-palettes',
-            label: palettesHidden ? 'Show Palettes' : 'Hide Palettes',
+            label: palettesHidden ? t('Show Palettes') : t('Hide Palettes'),
             shortcut: 'Tab',
             checked: !palettesHidden,
             onClick: () => workspaceStoreActions.togglePalettesHidden(),
           },
           {
             id: 'window-toggle-quick-brushes',
-            label: 'Quick-Access Brush Panel',
+            label: t('Quick-Access Brush Panel'),
             shortcut: 'Shift+B',
             checked: quickBrushPanelVisible,
             onClick: () => workspaceStoreActions.toggleQuickBrushPanelVisible(),
@@ -1504,39 +1506,39 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           { id: 'window-div-palettes', label: '', divider: true },
           ...ALL_DOCK_PANEL_IDS.map((pid) => ({
             id: `window-panel-${pid}`,
-            label: DOCK_PANEL_META[pid].title,
+            label: td(DOCK_PANEL_META[pid].title),
             checked: visiblePanels.has(pid),
             onClick: () => workspaceStoreActions.togglePanelVisibility(pid),
           })),
           { id: 'window-div-bars', label: '', divider: true },
           {
             id: 'window-toggle-tool-options-bar',
-            label: 'Contextual Tool Options Bar',
+            label: t('Contextual Tool Options Bar'),
             checked: showToolOptionsBar,
             onClick: () => workspaceStoreActions.setShowToolOptionsBar(!showToolOptionsBar),
           },
           {
             id: 'window-toggle-command-bar',
-            label: 'Command Bar',
+            label: t('Command Bar'),
             checked: showCommandBar,
             onClick: () => workspaceStoreActions.setShowCommandBar(!showCommandBar),
           },
           {
             id: 'window-toggle-doc-tabs',
-            label: 'Document Tab Bar',
+            label: t('Document Tab Bar'),
             checked: showDocumentTabs,
             onClick: () => workspaceStoreActions.setShowDocumentTabs(!showDocumentTabs),
           },
           {
             id: 'window-toggle-status-bar',
-            label: 'Status Bar',
+            label: t('Status Bar'),
             checked: showStatusBar,
             onClick: () => workspaceStoreActions.setShowStatusBar(!showStatusBar),
           },
           { id: 'window-div-appearance', label: '', divider: true },
           {
             id: 'window-appearance-studio',
-            label: 'Appearance Studio...',
+            label: t('Appearance Studio...'),
             checked: isAppearanceStudioOpen,
             onClick: () => uiStoreActions.toggleAppearanceStudio(),
           },
@@ -1544,13 +1546,13 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
       },
       {
         id: 'help',
-        label: 'Help',
+        label: t('Help'),
         items: [
           ...(isTauriEnvironment()
             ? [
                 {
                   id: 'help-check-updates',
-                  label: 'Check for Updates...',
+                  label: t('Check for Updates...'),
                   onClick: () => {
                     updaterService.openUpdateModal();
                     const st = useUpdaterStore.getState().status;
@@ -1564,7 +1566,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
             : []),
           ...COMMUNITY_LINKS.map((link) => ({
             id: `help-${link.id}`,
-            label: link.menuLabel,
+            label: td(link.menuLabel),
             icon: link.renderIcon(
               'w-3.5 h-3.5 text-ui-icon-muted group-hover:text-ui-primary transition-colors'
             ),
@@ -1575,7 +1577,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           })),
           {
             id: 'help-issues',
-            label: 'Report an Issue',
+            label: t('Report an Issue'),
             icon: (
               <Bug className="w-3.5 h-3.5 text-ui-icon-muted group-hover:text-ui-primary transition-colors" />
             ),
@@ -1587,7 +1589,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           { id: 'help-div-discord', label: '', divider: true },
           {
             id: 'help-about',
-            label: 'About Ink Studio',
+            label: t('About Ink Studio'),
             onClick: () => {
               uiStoreActions.setAboutModalOpen(true);
             },
@@ -1675,6 +1677,8 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
       softProofSettings.enabled,
       softProofSettings.gamutWarning,
       softProofSettings.standard,
+      t,
+      td,
       toggleFlipHorizontal,
       toggleFlipVertical,
       toggleLayerColor,

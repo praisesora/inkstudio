@@ -7,6 +7,7 @@ import {
   formatNumericValue,
   type ScrubSliderVariant,
 } from '../ui';
+import { t } from '../../i18n';
 
 export interface StudioSectionProps {
   title: string;
@@ -64,8 +65,15 @@ function inferUnitFromLabel(valueLabel?: string): string {
 
 function inferVariantFromLabel(label: string): ScrubSliderVariant {
   const lower = label.toLowerCase();
-  if (lower.includes('opacity')) return 'opacity';
-  if (lower.includes('size') && !lower.includes('jitter') && !lower.includes('min')) {
+  if (lower.includes('opacity') || label.includes('不透明度')) return 'opacity';
+  if (
+    (lower.includes('size') || label.includes('サイズ')) &&
+    !lower.includes('jitter') &&
+    !lower.includes('min') &&
+    !label.includes('ジッター') &&
+    !label.includes('最小') &&
+    !label.includes('ランダム')
+  ) {
     return 'size';
   }
   return 'default';
@@ -181,7 +189,7 @@ export function readImageFileAsDataUrl(file: File): Promise<{
 }> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
-    reader.onerror = () => reject(new Error('Failed to read image file.'));
+    reader.onerror = () => reject(new Error(t('Failed to read image file.')));
     reader.onload = () => {
       const dataUrl = String(reader.result || '');
       const img = new Image();
@@ -192,7 +200,7 @@ export function readImageFileAsDataUrl(file: File): Promise<{
           width: img.naturalWidth || img.width || 128,
           height: img.naturalHeight || img.height || 128,
         });
-      img.onerror = () => reject(new Error('Unsupported or corrupted image file.'));
+      img.onerror = () => reject(new Error(t('Unsupported or corrupted image file.')));
       img.src = dataUrl;
     };
     reader.readAsDataURL(file);

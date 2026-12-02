@@ -25,6 +25,7 @@ import {
 } from '../../utils/tileEngine';
 import { createLayerTreeSnapshotDelta } from './layerTreeOps';
 import { LayerManagerContext } from './types';
+import { t } from '../../i18n';
 
 export function useLayerClipboard(ctx: LayerManagerContext) {
   const {
@@ -148,7 +149,7 @@ export function useLayerClipboard(ctx: LayerManagerContext) {
   const pasteLayerFromCanvas = useCallback(
     (
       sourceCanvas: HTMLCanvasElement,
-      layerName: string = 'Pasted Layer',
+      layerName: string = t('Pasted Layer'),
       blendMode: BlendMode = 'normal',
       opacity: number = 1,
       customId?: string,
@@ -174,7 +175,7 @@ export function useLayerClipboard(ctx: LayerManagerContext) {
       const nextLayers = insertNewLayerItem(newId, layerName, blendMode, opacity, thumb, layerOverrides, insertTarget);
       setActiveLayerId(newId);
       recordLayerHistory(
-        `Paste Layer (${layerName})`,
+        t('Paste Layer ({name})', { name: layerName }),
         newId,
         createLayerTreeSnapshotDelta(beforeLayers, nextLayers, beforeActiveLayerId, newId),
         tileDeltas,
@@ -235,11 +236,14 @@ export function useLayerClipboard(ctx: LayerManagerContext) {
       const isActiveFolderLike = Boolean(activeItem && isFolderLikeLayer(activeItem));
       const parentId = isActiveFolderLike ? activeItem!.id : (activeItem?.parentId || null);
 
-      let name = 'Screen Tone';
+      const baseToneEn = 'Screen Tone';
+      const baseToneLoc = t('Screen Tone');
+      const tonePrefixes = baseToneEn === baseToneLoc ? [baseToneEn] : [baseToneLoc, baseToneEn];
       let count = 1;
       beforeLayers.forEach((l) => {
-        if (l.name.startsWith('Screen Tone')) {
-          const num = parseInt(l.name.replace('Screen Tone', '').trim(), 10);
+        const matched = tonePrefixes.find((p) => l.name.startsWith(p));
+        if (matched) {
+          const num = parseInt(l.name.slice(matched.length).trim(), 10);
           if (!isNaN(num) && num >= count) {
             count = num + 1;
           } else if (num === 1 || count === 1) {
@@ -247,9 +251,7 @@ export function useLayerClipboard(ctx: LayerManagerContext) {
           }
         }
       });
-      if (count > 1) {
-        name = `Screen Tone ${count}`;
-      }
+      const name = count > 1 ? t('Screen Tone {n}', { n: count }) : baseToneLoc;
 
       const newLayer: LayerItem = {
         id: newId,
@@ -278,7 +280,10 @@ export function useLayerClipboard(ctx: LayerManagerContext) {
           : [...beforeLayers];
       nextLayers.splice(insertIdx, 0, newLayer);
 
-      const hasBg = beforeLayers.some((l) => l.id.startsWith('layer-bg') || l.name.toLowerCase() === 'background');
+      const bgLabel = t('Background');
+      const hasBg = beforeLayers.some(
+        (l) => l.id.startsWith('layer-bg') || l.name.toLowerCase() === 'background' || l.name === bgLabel
+      );
       if (!hasBg) {
         const bgId = `layer-bg-${Date.now()}`;
         grid.fillLayerSolidWhite(bgId, dims.width, dims.height, 'color-32bit');
@@ -292,7 +297,7 @@ export function useLayerClipboard(ctx: LayerManagerContext) {
         const bgThumb = createCanvasThumbnail({ grid, layerId: bgId, dimensions: dims }, false);
         const bgLayer: LayerItem = {
           id: bgId,
-          name: 'Background',
+          name: bgLabel,
           type: 'raster',
           visible: true,
           opacity: 1,
@@ -519,7 +524,9 @@ export function useLayerClipboard(ctx: LayerManagerContext) {
     // 1. Check internal tile-backed clipboard (zero full-doc canvas)
     if (layerClipboardRef.current) {
       const data = layerClipboardRef.current;
-      const newName = data.isSelection ? `${data.name} (Selection)` : `${data.name} Copy`;
+      const newName = data.isSelection
+        ? t('{name} (Selection)', { name: data.name })
+        : t('{name} Copy', { name: data.name });
       const overrides = data.expressionColor ? { expressionColor: data.expressionColor } : undefined;
       const created = createLayerFromTileSnapshot(
         data.tileSnapshot,
@@ -581,7 +588,7 @@ export function useLayerClipboard(ctx: LayerManagerContext) {
               width: dw,
               height: dh,
             });
-            const newName = 'Pasted Image';
+            const newName = t('Pasted Image');
             const thumb = createCanvasThumbnail({ grid, layerId: newId, dimensions }, true);
             const nextLayers = insertNewLayerItem(newId, newName, 'normal', 1, thumb);
             setActiveLayerId(newId);
@@ -618,7 +625,7 @@ export function useLayerClipboard(ctx: LayerManagerContext) {
             };
             img.onerror = () => {
               URL.revokeObjectURL(url);
-              reject(new Error(`Failed to decode image "${file.name}".`));
+              reject(new Error(t('Failed to decode image "{name}".', { name: file.name })));
             };
             img.src = url;
             return;
@@ -628,10 +635,10 @@ export function useLayerClipboard(ctx: LayerManagerContext) {
           reader.onload = (e) => {
             const img = new Image();
             img.onload = () => resolve(img);
-            img.onerror = () => reject(new Error(`Failed to decode image "${file.name}".`));
+            img.onerror = () => reject(new Error(t('Failed to decode image "{name}".', { name: file.name })));
             img.src = e.target?.result as string;
           };
-          reader.onerror = () => reject(new Error(`Failed to read file "${file.name}".`));
+          reader.onerror = () => reject(new Error(t('Failed to read file "{name}".', { name: file.name })));
           reader.readAsDataURL(file);
         });
 
@@ -639,7 +646,7 @@ export function useLayerClipboard(ctx: LayerManagerContext) {
       const natW = img.naturalWidth || img.width;
       const natH = img.naturalHeight || img.height;
       if (natW <= 0 || natH <= 0) {
-        throw new Error(`Image "${file.name}" has invalid dimensions.`);
+        throw new Error(t('Image "{name}" has invalid dimensions.', { name: file.name }));
       }
 
       const dims = dimensionsRef.current;
@@ -678,7 +685,7 @@ export function useLayerClipboard(ctx: LayerManagerContext) {
       setActiveLayerId(newId);
       grid.notifyChange(true);
       recordLayerHistory(
-        `Import Image (${layerName})`,
+        t('Import Image ({name})', { name: layerName }),
         newId,
         createLayerTreeSnapshotDelta(beforeLayers, nextLayers, beforeActiveLayerId, newId),
         tileDeltas,
