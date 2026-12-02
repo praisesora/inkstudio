@@ -19,7 +19,6 @@ import {
 import type { CloneSourceIndicator } from '../hooks/drawing/useRetouchTool';
 import type { QuickShapePreviewState } from '../utils/quickShapeEngine';
 import { CollabPeer } from '../types/multiplayer';
-import { SparseTileGrid } from '../utils/tileEngine';
 import { RecentDocument } from '../utils/recentDocumentsManager';
 import { ModifierAction, ResizeCanvasOptions } from '../types/settings';
 import { applyAppearanceTokens } from '../utils/themeEngine';
@@ -119,17 +118,12 @@ interface CanvasAreaContainerProps {
   onPointerLeave: () => void;
   layers: LayerItem[];
   activeLayerId: string;
-  tileGrid: SparseTileGrid;
   getEffectiveOpacity: (layer: LayerItem) => number;
   isLayerEffectivelyVisible: (layer: LayerItem) => boolean;
   interactionRef: React.RefObject<HTMLDivElement | null>;
-  draftCanvasRef: React.RefObject<HTMLCanvasElement | null>;
-  strokeCanvasRef: React.RefObject<HTMLCanvasElement | null>;
   peers: CollabPeer[];
   peerCursorStore?: import('../utils/peerCursorStore').PeerCursorStore;
   activePings: Array<{ id: string; x: number; y: number; color: string; name: string }>;
-  remoteDraftCanvasesRef: React.MutableRefObject<Map<string | number, HTMLCanvasElement>>;
-  remoteDraftManager?: import('../engine/RemoteDraftCanvasManager').RemoteDraftCanvasManager;
   selection: CanvasSelection | null;
   onDeselect: () => void;
   onTransformSelection: () => void;
@@ -320,7 +314,6 @@ const CanvasAreaContainer: React.FC<CanvasAreaContainerProps> = React.memo((prop
       layers={props.layers}
       activeLayerId={props.activeLayerId}
       colorMode={colorMode}
-      tileGrid={props.tileGrid}
       getEffectiveOpacity={props.getEffectiveOpacity}
       isLayerEffectivelyVisible={effectiveCanvasLayerVisibility}
       interactionRef={props.interactionRef}
@@ -328,13 +321,9 @@ const CanvasAreaContainer: React.FC<CanvasAreaContainerProps> = React.memo((prop
       showCursorCoordinates={showCursorCoordinates}
       showPressureInStatusBar={showPressureInStatusBar}
       hasOpenDocument={hasOpenDocument}
-      draftCanvasRef={props.draftCanvasRef}
-      strokeCanvasRef={props.strokeCanvasRef}
       peers={props.peers}
       peerCursorStore={props.peerCursorStore}
       activePings={props.activePings}
-      remoteDraftCanvasesRef={props.remoteDraftCanvasesRef}
-      remoteDraftManager={props.remoteDraftManager}
       tool={tool}
       fillSettings={fillSettings}
       onUpdateFillSettings={toolStoreActions.updateFillSettings}
@@ -840,13 +829,11 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
         navigation: canvasProps.navigation,
         dimensions,
         layers: canvasProps.layers,
-        tileGrid: canvasProps.tileGrid,
         showCheckerboard,
         zoom,
         rotation,
         flipX,
         flipY,
-        draftCanvasRef: canvasProps.draftCanvasRef,
         activeLayerId: canvasProps.activeLayerId,
         onZoomIn: zoomIn,
         onZoomOut: zoomOut,
@@ -862,8 +849,6 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
         canvasProps.viewportRef,
         canvasProps.navigation,
         canvasProps.layers,
-        canvasProps.tileGrid,
-        canvasProps.draftCanvasRef,
         canvasProps.activeLayerId,
         dimensions,
         showCheckerboard,

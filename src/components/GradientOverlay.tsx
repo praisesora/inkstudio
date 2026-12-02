@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React from 'react';
 import { RotateCw } from 'lucide-react';
 import type {
   CanvasDimensions,
@@ -9,8 +9,7 @@ import {
   getGradientMeshBounds,
   getGradientMeshCentroid,
   getSelectedMeshNodeIndices,
-  rasterizeMeshGradientToRgba,
-} from '../utils/gradientEngine';
+} from '../utils/toolConfigs';
 import { useI18n } from '../i18n';
 
 export interface GradientOverlayProps {
@@ -28,8 +27,6 @@ export interface GradientOverlayProps {
   onStartRotateMesh?: (e: React.PointerEvent<HTMLElement>) => void;
 }
 
-const MAX_PREVIEW_DIM = 384;
-
 export const GradientOverlay: React.FC<GradientOverlayProps> = React.memo(
   ({
     dimensions,
@@ -40,35 +37,13 @@ export const GradientOverlay: React.FC<GradientOverlayProps> = React.memo(
     mesh,
     marqueeRect = null,
     isRotatingMesh = false,
-    opacity,
+    opacity: _opacity,
     onApplyMesh,
     onCancelMesh,
     onStartRotateMesh,
   }) => {
     const { t } = useI18n();
-    const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
     const invZoom = 1 / Math.max(0.05, zoom);
-
-    useEffect(() => {
-      const canvas = previewCanvasRef.current;
-      if (!canvas || !mesh) return;
-      const scale = Math.min(
-        1,
-        MAX_PREVIEW_DIM / Math.max(1, dimensions.width, dimensions.height)
-      );
-      const pw = Math.max(1, Math.round(dimensions.width * scale));
-      const ph = Math.max(1, Math.round(dimensions.height * scale));
-      if (canvas.width !== pw || canvas.height !== ph) {
-        canvas.width = pw;
-        canvas.height = ph;
-      }
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return;
-      const rgba = rasterizeMeshGradientToRgba(mesh, 0, 0, pw, ph, scale, scale, false, 6);
-      const img = new ImageData(new Uint8ClampedArray(rgba.buffer as ArrayBuffer), pw, ph);
-      ctx.clearRect(0, 0, pw, ph);
-      ctx.putImageData(img, 0, 0);
-    }, [dimensions.height, dimensions.width, mesh]);
 
     if (!dragPreview && !mesh) return null;
 
@@ -161,11 +136,6 @@ export const GradientOverlay: React.FC<GradientOverlayProps> = React.memo(
 
           return (
             <>
-              <canvas
-                ref={previewCanvasRef}
-                className="absolute inset-0 w-full h-full pointer-events-none z-30"
-                style={{ opacity: Math.max(0.05, Math.min(1, opacity)) }}
-              />
               <svg
                 className="absolute inset-0 w-full h-full pointer-events-none z-35 overflow-visible"
                 viewBox={`0 0 ${dimensions.width} ${dimensions.height}`}

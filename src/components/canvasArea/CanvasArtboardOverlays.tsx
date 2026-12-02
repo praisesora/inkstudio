@@ -36,7 +36,6 @@ export const CanvasArtboardOverlays: React.FC<CanvasArtboardOverlaysProps> = ({
     peers = [],
     peerCursorStore,
     activePings = [],
-    remoteDraftManager,
     selection = null,
     onDeselect,
     onTransformSelection,
@@ -118,15 +117,6 @@ export const CanvasArtboardOverlays: React.FC<CanvasArtboardOverlaysProps> = ({
         backgroundImage: 'none',
       }}
     >
-      {/* Lazy, Viewport-Cropped Bounded Remote Peer Live Stroke Draft Container */}
-      {remoteDraftManager && peers.length > 0 && (
-        <div
-          data-testid="remote-draft-layer"
-          ref={remoteDraftManager.attachContainer}
-          className="absolute inset-0 pointer-events-none z-15"
-        />
-      )}
-
       {/* Zero-Rerender Remote Peer Ghost Cursors (GPU-composited translate3d + rAF smoothing) */}
       <RemotePeerCursorsOverlay
         peers={peers}

@@ -1,6 +1,5 @@
 import * as THREE from 'three';
 import { LayerItem, BlendMode } from '../types/editor';
-import { documentStore } from '../utils/documentStore';
 import { performanceManager } from '../utils/performanceManager';
 import { multiplayerService } from './multiplayerService';
 import { applyScreentoneCPU } from '../utils/screentoneEngine';
@@ -467,7 +466,7 @@ export async function bake3DToRasterLayer(options: Bake3DOptions): Promise<Bake3
     onBroadcastLayer(layer, dataUrl);
   } else if (multiplayerService.isConnected()) {
     multiplayerService.sendLayerAdd(layer);
-    multiplayerService.streamLayerTiles(layer.id, documentStore.getActiveTileGrid());
+    void multiplayerService.streamNativeLayerTiles(layer.id);
   }
 
   return { layer, canvas: rasterCanvas, dataUrl };
@@ -1158,13 +1157,12 @@ export async function bake3DToLineAndTone(options: Bake3DLTOptions): Promise<Bak
       onBroadcastLayer(lineLayer, lineDataUrl);
       toneLayersStackOrder.forEach((l, i) => onBroadcastLayer(l, toneCanvasesStackOrder[i].toDataURL('image/png')));
     } else if (multiplayerService.isConnected()) {
-      const activeGrid = documentStore.getActiveTileGrid();
       multiplayerService.sendLayerAdd(folderLayer);
       multiplayerService.sendLayerAdd(lineLayer);
-      multiplayerService.streamLayerTiles(lineLayer.id, activeGrid);
+      void multiplayerService.streamNativeLayerTiles(lineLayer.id);
       toneLayersStackOrder.forEach((l) => {
         multiplayerService.sendLayerAdd(l);
-        multiplayerService.streamLayerTiles(l.id, activeGrid);
+        void multiplayerService.streamNativeLayerTiles(l.id);
       });
     }
   }

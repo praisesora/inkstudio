@@ -28,10 +28,9 @@ import type { LassoFillPreview } from '../../hooks/drawing/useShapeAndFillTools'
 import type { QuickShapePreviewState } from '../../utils/quickShapeEngine';
 import { ROTATE_CURSOR_CSS, CanvasNavigationHandle } from '../../hooks/useCanvasNavigation';
 import { PerspectiveRuler, StraightRuler, ConstraintAxis } from '../../types/perspective';
-import { SparseTileGrid } from '../../utils/tileEngine';
 import { ModifierAction, ResizeCanvasOptions } from '../../types/settings';
 import { ExternalFileDropPayloadKind } from '../../utils/fileDropImport';
-import { isNaturalPaintBrush } from '../../engine/NaturalPaintRenderer';
+import { isNaturalPaintBrush } from '../../utils/brushMath';
 
 export const PIPETTE_CURSOR_CSS = `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'%3E%3Cg stroke='%23000000' stroke-width='3.5' stroke-linecap='round' stroke-linejoin='round' fill='none'%3E%3Cpath d='m14 7 3 3'/%3E%3Cpath d='M16.6 5.6a2.12 2.12 0 0 1 3 3L7 20.6 2 22l1.4-5L16.6 5.6z'/%3E%3C/g%3E%3Cg stroke='%23ffffff' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round' fill='none'%3E%3Cpath d='m14 7 3 3'/%3E%3Cpath d='M16.6 5.6a2.12 2.12 0 0 1 3 3L7 20.6 2 22l1.4-5L16.6 5.6z'/%3E%3C/g%3E%3C/svg%3E") 2 22, crosshair`;
 
@@ -74,13 +73,9 @@ export interface CanvasAreaProps {
   interactionRef: React.RefObject<HTMLDivElement | null>;
   showCheckerboard?: boolean;
   hasOpenDocument?: boolean;
-  draftCanvasRef?: React.RefObject<HTMLCanvasElement | null>;
-  strokeCanvasRef?: React.RefObject<HTMLCanvasElement | null>;
   peers?: import('../../types/multiplayer').CollabPeer[];
   peerCursorStore?: import('../../utils/peerCursorStore').PeerCursorStore;
   activePings?: Array<{ id: string; x: number; y: number; color: string; name: string }>;
-  remoteDraftCanvasesRef?: React.MutableRefObject<Map<string | number, HTMLCanvasElement>>;
-  remoteDraftManager?: import('../../engine/RemoteDraftCanvasManager').RemoteDraftCanvasManager;
   tool?: ToolType;
   selection?: CanvasSelection | null;
   onDeselect?: () => void;
@@ -170,7 +165,6 @@ export interface CanvasAreaProps {
   onViewportReady?: (viewport: HTMLDivElement) => void;
   activeLayerId?: string;
   colorMode?: CanvasColorMode;
-  tileGrid?: SparseTileGrid;
   isExternalFileDropActive?: boolean;
   externalFileDropKind?: ExternalFileDropPayloadKind;
   onApplyResizeCanvas?: (options: ResizeCanvasOptions) => void;

@@ -1,9 +1,17 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { BrushSettings, CanvasDimensions, ToolType } from '../types/editor';
+import { BrushSettings, CanvasDimensions, LayerItem, ToolType } from '../types/editor';
+import { isBackgroundLayerId } from './drawing/types';
 import { CanvasNavigationHandle } from './useCanvasNavigation';
-import { selectIsAnyModalOpen, useUiStore, useWorkspaceStore } from '../stores';
+import {
+  selectIsAnyModalOpen,
+  useDocumentStore,
+  useToolStore,
+  useUiStore,
+  useWorkspaceStore,
+} from '../stores';
 import { DEFAULT_INTERFACE_SCALE } from '../utils/interfaceScale';
 import {
+  canNativeEngineHandleBrush,
   classifyNativeTool,
   clearNativeCanvas,
   getNativeDiagnostics,
@@ -15,17 +23,20 @@ import {
   NativeWheelNavMode,
   parseCssColorToRgba,
   setNativeAppearance,
-  setNativeBrush,
   setNativeCamera,
   setNativeCursor,
   setNativeDocument,
+  setNativeMaskMode,
   setNativeOccludedRects,
   setNativePolicy,
+  setNativePressureCurve,
+  setNativeRulers,
   setNativeViewport,
   subscribeNativeCamera,
   subscribeNativeCanvasActive,
   subscribeNativeDiagnostics,
   subscribeNativePointerStat,
+  syncNativeFullBrushConfig,
 } from '../utils/nativeEngineBridge';
 
 export interface UseNativeEngineViewportParams {
@@ -37,6 +48,8 @@ export interface UseNativeEngineViewportParams {
   tool: ToolType;
   brushSettings: BrushSettings;
   primaryColor: string;
+  activeLayer?: LayerItem | null;
+  isMaskMode?: boolean;
   isSquare: boolean;
   thicknessRatio: number;
   thicknessVertical: boolean;
@@ -85,6 +98,8 @@ export function useNativeEngineViewport({
   tool,
   brushSettings,
   primaryColor,
+  activeLayer,
+  isMaskMode = false,
   isSquare,
   thicknessRatio,
   thicknessVertical,
@@ -112,10 +127,14 @@ export function useNativeEngineViewport({
   const themePreset = useUiStore((s) => s.appSettings.themePreset);
   const appearance = useUiStore((s) => s.appSettings.appearance);
   const wheelModeRaw = useUiStore((s) => s.appSettings.modifierKeys?.mouseWheel ?? 'zoom');
+  const globalPressureCurve = useUiStore((s) => s.appSettings.pressureCurve);
   const isWebtoonMode = useUiStore((s) => s.isWebtoonMode);
   const isModalOpen = useUiStore(
     (s) => selectIsAnyModalOpen(s) || s.isAppearanceStudioOpen || s.is3DLayerOpen
   );
+  const secondaryColor = useToolStore((s) => s.secondaryColor);
+  const straightRuler = useDocumentStore((s) => s.straightRuler);
+  const perspectiveRuler = useDocumentStore((s) => s.perspectiveRuler);
   const openPopover = useWorkspaceStore((s) => s.openPopover);
   const floatingPanelsCount = useWorkspaceStore((s) => s.layout.floatingPanels?.length ?? 0);
   const palettesHidden = useWorkspaceStore((s) => s.palettesHidden);
@@ -123,6 +142,14 @@ export function useNativeEngineViewport({
   const applyingNativeCameraRef = useRef(false);
   const lastViewportSigRef = useRef<string>('');
   const lastOccludedSigRef = useRef<string>('');
+  const lastBrushSyncSigRef = useRef<string>('');
+  const lastRulerSyncSigRef = useRef<string>('');
+  const lastPressureCurveSigRef = useRef<string>('');
+
+  const nativeStrokeOwned =
+    nativeActive &&
+    hasOpenDocument &&
+    canNativeEngineHandleBrush(tool, brushSettings, activeLayer, isMaskMode);
 
   // Detect native Windows DX12 DirectComposition engine once on desktop
   useEffect(() => {
@@ -392,43 +419,159 @@ export function useNativeEngineViewport({
     return () => cancelAnimationFrame(raf);
   }, [nativeActive, hasOpenDocument, themePreset, appearance, showCheckerboard]);
 
-  // Sync Phase 1 PoC GPU brush params
+  // Sync full Phase 4 CSP BrushSettings, FG/BG colors & content-hashed tip/paper textures ONLY on change
   useEffect(() => {
     if (!nativeActive || !hasOpenDocument) return;
-    const isEraser = tool === 'eraser';
-    const color = parseCssColorToRgba(primaryColor, [0.08, 0.08, 0.1, 1.0]);
-    const usePressureSize = Boolean(
-      brushSettings.sizeSensor?.usePressure ?? brushSettings.usePressure ?? true
-    );
-    const usePressureOpacity = Boolean(brushSettings.opacitySensor?.usePressure);
-    const spacing = Math.max(0.03, Math.min(1.0, brushSettings.spacing || 0.1));
-    const minSizeRatio = Math.max(0.0, Math.min(1.0, brushSettings.minSizeFactor ?? 0.15));
+    let sig = '';
+    try {
+      sig = JSON.stringify([
+        tool,
+        primaryColor,
+        secondaryColor,
+        brushSettings.size,
+        brushSettings.minSizeFactor,
+        brushSettings.opacity,
+        brushSettings.flow,
+        brushSettings.brushDensity,
+        brushSettings.adjustDensityByGap,
+        brushSettings.hardness,
+        brushSettings.antiAlias,
+        brushSettings.spacing,
+        brushSettings.stabilization,
+        brushSettings.sharpCorners,
+        brushSettings.postCorrection,
+        brushSettings.smoothing,
+        brushSettings.usePressure,
+        brushSettings.useTilt,
+        brushSettings.tiltScale,
+        brushSettings.pressureCurveGamma,
+        brushSettings.pressureCurve,
+        brushSettings.isTransparentInk,
+        isBackgroundLayerId(activeLayer?.id ?? ''),
+        brushSettings.customTipDataUrl?.length ?? 0,
+        brushSettings.customTipDataUrl?.slice(0, 64) ?? '',
+        brushSettings.subTips?.map((t) => `${t.width}x${t.height}:${t.dataUrl?.length ?? 0}`),
+        brushSettings.subTipOrder,
+        brushSettings.isColorTip,
+        brushSettings.isDualToneTip,
+        brushSettings.thickness,
+        brushSettings.thicknessVertical,
+        brushSettings.customTipAngle,
+        brushSettings.customTipAngleDynamics,
+        brushSettings.customTipRotationRandomScale,
+        brushSettings.flipH,
+        brushSettings.flipV,
+        brushSettings.blendTipsMode,
+        brushSettings.brushCombineMode,
+        brushSettings.paperTexture?.length ?? 0,
+        brushSettings.paperTexture?.slice(0, 64) ?? '',
+        brushSettings.surfaceTextureId,
+        brushSettings.grain,
+        brushSettings.textureDensity,
+        brushSettings.paperTextureMode,
+        brushSettings.grainMappingMode,
+        brushSettings.paperTextureScale,
+        brushSettings.paperTextureRotate,
+        brushSettings.paperTextureOffsetX,
+        brushSettings.paperTextureOffsetY,
+        brushSettings.paperTextureBrightness,
+        brushSettings.paperTextureContrast,
+        brushSettings.paperTextureInverted,
+        brushSettings.paperTextureApplyEachPlot,
+        brushSettings.paperTextureEmphasizeDensity,
+        brushSettings.wetEdge,
+        brushSettings.wetEdgeRadius,
+        brushSettings.wetEdgeAlphaPower,
+        brushSettings.wetEdgeValuePower,
+        brushSettings.sizeSensor,
+        brushSettings.opacitySensor,
+        brushSettings.densitySensor,
+        brushSettings.thicknessSensor,
+        brushSettings.intervalSensor,
+        brushSettings.textureDensitySensor,
+        brushSettings.dynamics,
+        brushSettings.spray,
+        brushSettings.taper,
+        brushSettings.dualBrush,
+        brushSettings.dualBrushConfig?.enabled,
+        brushSettings.dualBrushConfig?.compositeMode,
+        brushSettings.dualBrushConfig?.size,
+        brushSettings.dualBrushConfig?.sizeRatio,
+        brushSettings.dualBrushConfig?.linkSizeWithMain,
+        brushSettings.dualBrushConfig?.spacing,
+        brushSettings.dualBrushConfig?.scatter,
+        brushSettings.dualBrushConfig?.thickness,
+        brushSettings.dualBrushConfig?.angle,
+        brushSettings.dualBrushConfig?.angleDynamics,
+        brushSettings.dualBrushConfig?.hardness,
+        brushSettings.dualBrushConfig?.density,
+        brushSettings.dualBrushConfig?.tipDataUrl?.length ?? 0,
+        brushSettings.dualBrushConfig?.subTips?.length ?? 0,
+        brushSettings.dualBrushConfig?.isRibbon,
+        brushSettings.dualScale,
+        brushSettings.dualTipDataUrl?.length ?? 0,
+        // Phase 5: Natural Paint, Pigment Mixing, Bristle Ribbon, Continuous Ribbon & Impasto
+        brushSettings.preset,
+        brushSettings.brushName,
+        brushSettings.renderMode,
+        brushSettings.isRibbon,
+        brushSettings.ribbonRepeatMode,
+        brushSettings.colorMixing,
+        brushSettings.perceptualMixing,
+        brushSettings.amountOfPaint,
+        brushSettings.densityOfPaint,
+        brushSettings.colorStretch,
+        brushSettings.mixGroundColor,
+        brushSettings.useBlur,
+        brushSettings.blurStrength,
+        brushSettings.mixingMode,
+        brushSettings.amountOfPaintSensor,
+        brushSettings.densityOfPaintSensor,
+        brushSettings.colorStretchSensor,
+        brushSettings.bristleSplaySensor,
+        brushSettings.paintLoadSensor,
+        brushSettings.grainPenetrationSensor,
+        brushSettings.dualSurfaceTextureId,
+        brushSettings.dualGrainDepth,
+        brushSettings.bristle,
+        brushSettings.naturalPaint,
+        brushSettings.impasto,
+      ]);
+    } catch {
+      sig = `${Date.now()}`;
+    }
+    if (sig === lastBrushSyncSigRef.current) return;
+    lastBrushSyncSigRef.current = sig;
 
-    void setNativeBrush({
-      size: Math.max(0.5, brushSettings.size || 12),
-      opacity: Math.max(0.01, Math.min(1.0, brushSettings.opacity ?? 1.0)),
-      hardness: Math.max(0.0, Math.min(1.0, brushSettings.hardness ?? 0.9)),
-      spacing,
-      minSizeRatio,
-      usePressureSize,
-      usePressureOpacity,
-      color,
-      isEraser,
-    });
-  }, [
-    nativeActive,
-    hasOpenDocument,
-    tool,
-    primaryColor,
-    brushSettings.size,
-    brushSettings.opacity,
-    brushSettings.hardness,
-    brushSettings.spacing,
-    brushSettings.minSizeFactor,
-    brushSettings.usePressure,
-    brushSettings.sizeSensor?.usePressure,
-    brushSettings.opacitySensor?.usePressure,
-  ]);
+    const isBgEraser =
+      (tool === 'eraser' || Boolean(brushSettings.isTransparentInk)) &&
+      isBackgroundLayerId(activeLayer?.id ?? '');
+    void syncNativeFullBrushConfig(tool, brushSettings, primaryColor, secondaryColor, isBgEraser);
+  }, [nativeActive, hasOpenDocument, tool, primaryColor, secondaryColor, brushSettings, activeLayer?.id]);
+
+  // Sync non-destructive layer mask painting mode into native Rust engine
+  useEffect(() => {
+    if (!nativeActive || !hasOpenDocument) return;
+    void setNativeMaskMode(Boolean(isMaskMode));
+  }, [nativeActive, hasOpenDocument, isMaskMode]);
+
+  // Sync global pressure curve ONLY when changed
+  useEffect(() => {
+    if (!nativeActive || !hasOpenDocument) return;
+    const sig = JSON.stringify(globalPressureCurve ?? null);
+    if (sig === lastPressureCurveSigRef.current) return;
+    lastPressureCurveSigRef.current = sig;
+    void setNativePressureCurve(globalPressureCurve);
+  }, [nativeActive, hasOpenDocument, globalPressureCurve]);
+
+  // Sync straight ruler & perspective ruler ONLY when changed
+  useEffect(() => {
+    if (!nativeActive || !hasOpenDocument) return;
+    const sig = JSON.stringify([straightRuler ?? null, perspectiveRuler ?? null]);
+    if (sig === lastRulerSyncSigRef.current) return;
+    lastRulerSyncSigRef.current = sig;
+    void setNativeRulers(straightRuler, perspectiveRuler);
+  }, [nativeActive, hasOpenDocument, straightRuler, perspectiveRuler]);
 
   // Sync GPU brush cursor config
   useEffect(() => {
@@ -481,7 +624,7 @@ export function useNativeEngineViewport({
 
     void setNativePolicy({
       activeTool: classifyNativeTool(tool),
-      nativeStrokeEnabled: true,
+      nativeStrokeEnabled: nativeStrokeOwned,
       wheelMode,
       isWebtoonMode,
       textInputFocused,
@@ -492,6 +635,7 @@ export function useNativeEngineViewport({
     nativeActive,
     hasOpenDocument,
     tool,
+    nativeStrokeOwned,
     wheelModeRaw,
     isWebtoonMode,
     textInputFocused,
@@ -588,6 +732,7 @@ export function useNativeEngineViewport({
 
   return {
     nativeActive: nativeActive && hasOpenDocument,
+    nativeStrokeOwned,
     diagnostics,
     onClearNativeCanvas: handleClearNativeCanvas,
   };

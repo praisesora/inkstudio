@@ -1,7 +1,10 @@
 import { zipSync } from 'fflate';
 import { AnimationTimeline, OnionSkinSettings, LayerItem } from '../types/editor';
-import { SparseTileGrid, releaseTemporaryCanvas } from './tileEngine';
 import { saveFileWithDialog, SaveFileDialogResult } from './fileSaveDialog';
+import {
+  exportNativeDocumentImage,
+  flattenNativeDocument,
+} from './nativeEngineBridge';
 
 export interface OnionSkinFrameInfo {
   frame: number;
@@ -17,7 +20,6 @@ export interface OnionSkinFrameInfo {
 export function createDefaultAnimationTimeline(initialLayers: LayerItem[] = []): AnimationTimeline {
   const cels: Record<number, string> = {};
 
-  // If there are initial raster layers, assign the first to frame 0
   const firstRaster = initialLayers.find((l) => l.type === 'raster');
   if (firstRaster) {
     cels[0] = firstRaster.id;
@@ -27,8 +29,8 @@ export function createDefaultAnimationTimeline(initialLayers: LayerItem[] = []):
     enabled: true,
     prevFrames: 2,
     nextFrames: 2,
-    prevTint: '#00bcd4', // Cyan
-    nextTint: '#ec4899', // Magenta
+    prevTint: '#00bcd4',
+    nextTint: '#ec4899',
     opacity: 0.35,
   };
 
@@ -43,16 +45,10 @@ export function createDefaultAnimationTimeline(initialLayers: LayerItem[] = []):
   };
 }
 
-/**
- * Resolves active cel layer ID for a specific frame index.
- */
 export function getFrameCelLayerId(timeline: AnimationTimeline, frame: number): string | null {
   return timeline.cels[frame] ?? null;
 }
 
-/**
- * Maps a cel layer ID to a specific frame.
- */
 export function setFrameCel(
   timeline: AnimationTimeline,
   frame: number,
@@ -67,9 +63,6 @@ export function setFrameCel(
   };
 }
 
-/**
- * Removes a cel mapping from a specific frame.
- */
 export function removeFrameCel(
   timeline: AnimationTimeline,
   frame: number
@@ -91,12 +84,10 @@ export function getOnionSkinFrames(timeline: AnimationTimeline): OnionSkinFrameI
 
   const frames: OnionSkinFrameInfo[] = [];
 
-  // Previous frames (Cyan / Red tint)
   const prevCount = Math.max(1, onionSkin.prevFrames || 2);
   for (let step = 1; step <= prevCount; step++) {
     const f = currentFrame - step;
     if (f >= 0 && cels[f]) {
-      // Linear falloff: 1st prior frame gets 100% of base opacity, furthest gets lower
       const falloff = 1 - (step - 1) / prevCount;
       frames.push({
         frame: f,
@@ -108,7 +99,6 @@ export function getOnionSkinFrames(timeline: AnimationTimeline): OnionSkinFrameI
     }
   }
 
-  // Next frames (Magenta / Blue tint)
   const nextCount = Math.max(1, onionSkin.nextFrames || 2);
   for (let step = 1; step <= nextCount; step++) {
     const f = currentFrame + step;
@@ -128,161 +118,22 @@ export function getOnionSkinFrames(timeline: AnimationTimeline): OnionSkinFrameI
 }
 
 /**
- * Renders an offscreen canvas tinted with a given hex color.
+ * Builds per-layer visibility overrides so only the active frame's cel is visible during export.
  */
-export function renderTintedCanvas(
-  sourceCanvas: HTMLCanvasElement,
-  tintColorHex: string,
-  opacity: number
-): HTMLCanvasElement {
-  const canvas = document.createElement('canvas');
-  canvas.width = sourceCanvas.width;
-  canvas.height = sourceCanvas.height;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return canvas;
-
-  ctx.globalAlpha = opacity;
-  ctx.drawImage(sourceCanvas, 0, 0);
-
-  // Tint using source-in compositing
-  ctx.globalCompositeOperation = 'source-in';
-  ctx.fillStyle = tintColorHex;
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-  return canvas;
-}
-
-/**
- * Composites a single animation frame onto an offscreen canvas.
- * Reads directly from SparseTileGrid (or optional legacy layerCanvases map for tests).
- */
-export function renderAnimationFrame(
-  frameIndex: number,
+export function buildCelVisibilityOverrides(
   timeline: AnimationTimeline,
-  layers: LayerItem[],
-  layerCanvases: Map<string, HTMLCanvasElement>,
-  dimensions: { width: number; height: number },
-  includeOnionSkin: boolean = false,
-  tileGrid?: SparseTileGrid
-): HTMLCanvasElement {
-  const canvas = document.createElement('canvas');
-  canvas.width = dimensions.width;
-  canvas.height = dimensions.height;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return canvas;
-
-  const acquireLayerCanvas = (id: string): { c: HTMLCanvasElement | null; temp: boolean } => {
-    const existing = layerCanvases.get(id);
-    if (existing) return { c: existing, temp: false };
-    if (tileGrid && tileGrid.hasLayerTiles(id)) {
-      return { c: tileGrid.exportLayerToCanvas(id, dimensions.width, dimensions.height), temp: true };
-    }
-    return { c: null, temp: false };
-  };
-
-  // Clear canvas
-  ctx.clearRect(0, 0, dimensions.width, dimensions.height);
-
-  const activeCelLayerId = timeline.cels[frameIndex];
-  const allCelLayerIds = new Set(Object.values(timeline.cels));
-
-  // Helper to check parent folder visibility and effective opacity
-  const isEffectivelyVisible = (l: LayerItem): boolean => {
-    if (!l.visible) return false;
-    if (!l.parentId) return true;
-    const p = layers.find((item) => item.id === l.parentId);
-    return p ? isEffectivelyVisible(p) : true;
-  };
-  const getEffOpacity = (l: LayerItem): number => {
-    if (!l.parentId) return l.opacity;
-    const p = layers.find((item) => item.id === l.parentId);
-    return p ? l.opacity * getEffOpacity(p) : l.opacity;
-  };
-
-  let renderedOnionSkins = false;
-
-  // Render layers in true bottom-to-top stack order
-  for (let i = layers.length - 1; i >= 0; i--) {
-    const layer = layers[i];
-    if (layer.type === 'folder') continue;
-    if (!isEffectivelyVisible(layer)) continue;
-
-    if (allCelLayerIds.has(layer.id)) {
-      if (layer.id === activeCelLayerId) {
-        if (!renderedOnionSkins && includeOnionSkin && timeline.onionSkin.enabled) {
-          renderedOnionSkins = true;
-          const onionFrames = getOnionSkinFrames({
-            ...timeline,
-            currentFrame: frameIndex,
-          });
-          for (const info of onionFrames) {
-            const { c: oc, temp } = acquireLayerCanvas(info.layerId);
-            if (oc) {
-              const tinted = renderTintedCanvas(oc, info.tint, info.opacity);
-              ctx.save?.();
-              ctx.globalAlpha = 1.0;
-              ctx.globalCompositeOperation = 'source-over';
-              ctx.drawImage(tinted, 0, 0);
-              ctx.restore?.();
-              releaseTemporaryCanvas(tinted);
-              if (temp) releaseTemporaryCanvas(oc);
-            }
-          }
-        }
-        const { c: celCanvas, temp: celTemp } = acquireLayerCanvas(activeCelLayerId);
-        if (celCanvas) {
-          ctx.save?.();
-          ctx.globalAlpha = getEffOpacity(layer);
-          ctx.globalCompositeOperation = (layer.blendMode === 'normal' || layer.blendMode === 'pass-through') ? 'source-over' : (layer.blendMode as GlobalCompositeOperation);
-          ctx.drawImage(celCanvas, 0, 0);
-          ctx.globalAlpha = 1.0;
-          ctx.globalCompositeOperation = 'source-over';
-          ctx.restore?.();
-          if (celTemp) releaseTemporaryCanvas(celCanvas);
-        }
-      }
-      continue;
-    }
-
-    const { c, temp } = acquireLayerCanvas(layer.id);
-    if (c) {
-      ctx.save?.();
-      ctx.globalAlpha = getEffOpacity(layer);
-      ctx.globalCompositeOperation = (layer.blendMode === 'normal' || layer.blendMode === 'pass-through') ? 'source-over' : (layer.blendMode as GlobalCompositeOperation);
-      ctx.drawImage(c, 0, 0);
-      ctx.globalAlpha = 1.0;
-      ctx.globalCompositeOperation = 'source-over';
-      ctx.restore?.();
-      if (temp) releaseTemporaryCanvas(c);
+  frameIndex: number
+): Record<string, boolean> {
+  const overrides: Record<string, boolean> = {};
+  const activeCelId = timeline.cels[frameIndex];
+  for (const celLayerId of Object.values(timeline.cels)) {
+    if (celLayerId) {
+      overrides[celLayerId] = celLayerId === activeCelId;
     }
   }
-
-  // If onion skin was requested and active frame had no cel layer in stack, still render onion skin
-  if (!renderedOnionSkins && includeOnionSkin && timeline.onionSkin.enabled) {
-    const onionFrames = getOnionSkinFrames({
-      ...timeline,
-      currentFrame: frameIndex,
-    });
-    for (const info of onionFrames) {
-      const { c, temp } = acquireLayerCanvas(info.layerId);
-      if (c) {
-        const tinted = renderTintedCanvas(c, info.tint, info.opacity);
-        ctx.save?.();
-        ctx.globalAlpha = 1.0;
-        ctx.drawImage(tinted, 0, 0);
-        ctx.restore?.();
-        releaseTemporaryCanvas(tinted);
-        if (temp) releaseTemporaryCanvas(c);
-      }
-    }
-  }
-
-  return canvas;
+  return overrides;
 }
 
-/**
- * Prompts the user to choose where to save an exported animation file.
- */
 export async function saveAnimationBlob(
   blob: Blob,
   filename: string
@@ -313,9 +164,6 @@ export async function saveAnimationBlob(
   });
 }
 
-/**
- * Downloads a Blob directly to the client's filesystem.
- */
 export function downloadBlob(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -328,58 +176,58 @@ export function downloadBlob(blob: Blob, filename: string): void {
 }
 
 /**
- * Export Pipeline: Exports animation as a zipped numbered PNG sequence.
+ * Zero-canvas Export Pipeline: renders each frame directly via Rust DX12 compositor into PNG bytes and zips them.
  */
 export async function exportAnimationToPngZip(
   timeline: AnimationTimeline,
-  layers: LayerItem[],
-  layerCanvases: Map<string, HTMLCanvasElement>,
-  dimensions: { width: number; height: number },
+  _layers: LayerItem[],
+  _dimensions: { width: number; height: number },
   onProgress?: (current: number, total: number) => void,
-  tileGrid?: SparseTileGrid
+  docId?: string | null
 ): Promise<Blob> {
   const files: Record<string, Uint8Array> = {};
   const total = timeline.totalFrames;
 
   for (let f = 0; f < total; f++) {
     onProgress?.(f + 1, total);
-    const frameCanvas = renderAnimationFrame(f, timeline, layers, layerCanvases, dimensions, false, tileGrid);
-
-    // Convert canvas to PNG bytes via DataURL
-    const dataUrl = frameCanvas.toDataURL('image/png');
-    const base64Data = dataUrl.split(',')[1];
-    const binaryStr = atob(base64Data);
-    const bytes = new Uint8Array(binaryStr.length);
-    for (let i = 0; i < binaryStr.length; i++) {
-      bytes[i] = binaryStr.charCodeAt(i);
+    const pngBytes = await exportNativeDocumentImage({
+      docId: docId ?? null,
+      format: 'png',
+      options: {
+        celVisibilityOverrides: buildCelVisibilityOverrides(timeline, f),
+      },
+    });
+    if (!pngBytes) {
+      throw new Error('Native animation export requires the Windows desktop Rust engine.');
     }
-
     const pad = String(f + 1).padStart(4, '0');
-    files[`frame_${pad}.png`] = bytes;
+    files[`frame_${pad}.png`] = pngBytes;
   }
 
   const zipped = zipSync(files, { level: 6 });
-  return new Blob([zipped as any], { type: 'application/zip' });
+  return new Blob([zipped as BlobPart], { type: 'application/zip' });
 }
 
 /**
- * Export Pipeline: Exports animation to WebM or MP4 video using canvas.captureStream and MediaRecorder.
+ * Export Pipeline: renders downscaled animation frames on Rust DX12 and encodes WebM/MP4 via MediaRecorder.
  */
 export async function exportAnimationToVideo(
   timeline: AnimationTimeline,
-  layers: LayerItem[],
-  layerCanvases: Map<string, HTMLCanvasElement>,
+  _layers: LayerItem[],
   dimensions: { width: number; height: number },
   onProgress?: (current: number, total: number) => void,
-  tileGrid?: SparseTileGrid
+  docId?: string | null
 ): Promise<Blob> {
   const { fps, totalFrames } = timeline;
+  const maxDim = Math.min(1920, Math.max(dimensions.width, dimensions.height));
+  const scale = Math.min(1, maxDim / Math.max(1, dimensions.width, dimensions.height));
+  const targetW = Math.max(2, Math.round(dimensions.width * scale));
+  const targetH = Math.max(2, Math.round(dimensions.height * scale));
 
   const canvas = document.createElement('canvas');
-  canvas.width = dimensions.width;
-  canvas.height = dimensions.height;
+  canvas.width = targetW;
+  canvas.height = targetH;
   const ctx = canvas.getContext('2d')!;
-
   const stream = canvas.captureStream(fps);
 
   const preferredTypes = [
@@ -404,81 +252,87 @@ export async function exportAnimationToVideo(
 
   return new Promise<Blob>((resolve, reject) => {
     recorder.onstop = () => {
-      const blob = new Blob(chunks, { type: mimeType });
-      resolve(blob);
+      canvas.width = 0;
+      canvas.height = 0;
+      resolve(new Blob(chunks, { type: mimeType }));
     };
-    recorder.onerror = (e) => reject(e);
+    recorder.onerror = (e) => {
+      canvas.width = 0;
+      canvas.height = 0;
+      reject(e);
+    };
 
     recorder.start();
 
     let frame = 0;
-    const renderNext = () => {
+    const renderNext = async () => {
       if (frame >= totalFrames) {
         recorder.stop();
         return;
       }
 
       onProgress?.(frame + 1, totalFrames);
-      const frameCanvas = renderAnimationFrame(frame, timeline, layers, layerCanvases, dimensions, false, tileGrid);
+      const flat = await flattenNativeDocument(docId ?? null, {
+        maxDim,
+        celVisibilityOverrides: buildCelVisibilityOverrides(timeline, frame),
+      });
       ctx.clearRect(0, 0, canvas.width, canvas.height);
-      ctx.drawImage(frameCanvas, 0, 0);
-      releaseTemporaryCanvas(frameCanvas);
+      if (flat) {
+        if (canvas.width !== flat.width) canvas.width = flat.width;
+        if (canvas.height !== flat.height) canvas.height = flat.height;
+        ctx.putImageData(new ImageData(flat.rgba, flat.width, flat.height), 0, 0);
+      }
 
       frame++;
-      setTimeout(renderNext, delayMs);
+      setTimeout(() => void renderNext(), delayMs);
     };
 
-    renderNext();
+    void renderNext();
   });
 }
 
 /**
- * Fast Client-Side Animated GIF89a Encoder with LZW compression and Netscape loop block.
+ * Zero-canvas Animated GIF89a Encoder consuming downscaled RGBA8 frames straight from Rust DX12.
  */
 export async function exportAnimationToGif(
   timeline: AnimationTimeline,
-  layers: LayerItem[],
-  layerCanvases: Map<string, HTMLCanvasElement>,
+  _layers: LayerItem[],
   dimensions: { width: number; height: number },
   onProgress?: (current: number, total: number) => void,
-  tileGrid?: SparseTileGrid
+  docId?: string | null
 ): Promise<Blob> {
   const { fps, totalFrames } = timeline;
-  const width = Math.min(1280, dimensions.width);
-  const height = Math.round((width / dimensions.width) * dimensions.height);
-
+  const maxDim = Math.min(1280, Math.max(dimensions.width, dimensions.height));
   const delayCentisecs = Math.max(2, Math.round(100 / fps));
+
+  const renderedFrames: Array<{ width: number; height: number; rgba: Uint8ClampedArray }> = [];
+  for (let f = 0; f < totalFrames; f++) {
+    onProgress?.(f + 1, totalFrames);
+    const flat = await flattenNativeDocument(docId ?? null, {
+      maxDim,
+      celVisibilityOverrides: buildCelVisibilityOverrides(timeline, f),
+    });
+    if (!flat) {
+      throw new Error('Native GIF export requires the Windows desktop Rust engine.');
+    }
+    renderedFrames.push(flat);
+  }
+
+  const width = renderedFrames[0]?.width ?? Math.min(1280, dimensions.width);
+  const height = renderedFrames[0]?.height ?? Math.round((width / Math.max(1, dimensions.width)) * dimensions.height);
   const buffer: number[] = [];
 
-  // GIF Header
   for (const c of 'GIF89a') buffer.push(c.charCodeAt(0));
-
-  // Logical Screen Descriptor
   buffer.push(width & 0xff, (width >> 8) & 0xff);
   buffer.push(height & 0xff, (height >> 8) & 0xff);
-  buffer.push(0x70, 0x00, 0x00); // 128 colors, no global color table
+  buffer.push(0x70, 0x00, 0x00);
 
-  // Netscape 2.0 Loop Block
   buffer.push(0x21, 0xff, 0x0b);
   for (const c of 'NETSCAPE2.0') buffer.push(c.charCodeAt(0));
   buffer.push(0x03, 0x01, 0x00, 0x00, 0x00);
 
-  const renderCanvas = document.createElement('canvas');
-  renderCanvas.width = width;
-  renderCanvas.height = height;
-  const rCtx = renderCanvas.getContext('2d')!;
-
-  for (let f = 0; f < totalFrames; f++) {
-    onProgress?.(f + 1, totalFrames);
-    const fullCanvas = renderAnimationFrame(f, timeline, layers, layerCanvases, dimensions, false, tileGrid);
-
-    rCtx.clearRect(0, 0, width, height);
-    rCtx.drawImage(fullCanvas, 0, 0, width, height);
-    releaseTemporaryCanvas(fullCanvas);
-    const imgData = rCtx.getImageData(0, 0, width, height);
-    const pixels = imgData.data;
-
-    // Build adaptive 64-color palette for fast encoding
+  for (const frame of renderedFrames) {
+    const pixels = frame.rgba;
     const palette: number[][] = [];
     const colorMap = new Map<number, number>();
     const indexedPixels = new Uint8Array(width * height);
@@ -490,7 +344,7 @@ export async function exportAnimationToGif(
       const a = pixels[i * 4 + 3];
 
       if (a < 128) {
-        indexedPixels[i] = 0; // Transparent
+        indexedPixels[i] = 0;
         continue;
       }
 
@@ -502,25 +356,22 @@ export async function exportAnimationToGif(
           palette.push([r, g, b]);
           colorMap.set(key, colorIdx);
         } else {
-          colorIdx = 1; // Fallback
+          colorIdx = 1;
         }
       }
       indexedPixels[i] = colorIdx;
     }
 
-    // Graphic Control Extension (delay and transparent index 0)
     buffer.push(0x21, 0xf9, 0x04, 0x09);
     buffer.push(delayCentisecs & 0xff, (delayCentisecs >> 8) & 0xff);
-    buffer.push(0x00, 0x00); // Transparent color index 0
+    buffer.push(0x00, 0x00);
 
-    // Image Descriptor
     buffer.push(0x2c, 0x00, 0x00, 0x00, 0x00);
     buffer.push(width & 0xff, (width >> 8) & 0xff);
     buffer.push(height & 0xff, (height >> 8) & 0xff);
-    buffer.push(0x86); // Local color table, 128 entries (7-bit)
+    buffer.push(0x86);
 
-    // Local Color Table
-    buffer.push(0, 0, 0); // Transparent
+    buffer.push(0, 0, 0);
     for (let i = 0; i < 127; i++) {
       if (i < palette.length) {
         buffer.push(palette[i][0], palette[i][1], palette[i][2]);
@@ -529,60 +380,56 @@ export async function exportAnimationToGif(
       }
     }
 
-    // Uncompressed LZW raster data
     const minCodeSize = 7;
     buffer.push(minCodeSize);
 
     let offset = 0;
     while (offset < indexedPixels.length) {
-      // Max 125 literals per Clear Code so 8-bit LZW dictionary (129 + 125 = 254 < 256) never overflows into 9-bit codes
       const blockSize = Math.min(125, indexedPixels.length - offset);
       buffer.push(blockSize + 1);
-      buffer.push(1 << minCodeSize); // Clear code
+      buffer.push(1 << minCodeSize);
       for (let j = 0; j < blockSize; j++) {
         buffer.push(indexedPixels[offset + j]);
       }
       offset += blockSize;
     }
-    buffer.push(0x01, (1 << minCodeSize) + 1); // End of information code
-    buffer.push(0x00); // Block terminator
+    buffer.push(0x01, (1 << minCodeSize) + 1);
+    buffer.push(0x00);
   }
 
-  // GIF Trailer
   buffer.push(0x3b);
-
   return new Blob([new Uint8Array(buffer)], { type: 'image/gif' });
 }
 
 /**
- * Exports animation as an Animated PNG (APNG).
+ * Zero-canvas Animated PNG (APNG) exporter consuming PNG frames straight from Rust DX12.
  */
 export async function exportAnimationToApng(
   timeline: AnimationTimeline,
-  layers: LayerItem[],
-  layerCanvases: Map<string, HTMLCanvasElement>,
+  _layers: LayerItem[],
   dimensions: { width: number; height: number },
   onProgress?: (current: number, total: number) => void,
-  tileGrid?: SparseTileGrid
+  docId?: string | null
 ): Promise<Blob> {
   const { fps, totalFrames } = timeline;
   const numFrames = totalFrames;
 
-  // Render all frames to PNG array buffers
-  const framePngBuffers: ArrayBuffer[] = [];
+  const framePngBuffers: Uint8Array[] = [];
   for (let f = 0; f < numFrames; f++) {
     onProgress?.(f + 1, numFrames);
-    const canvas = renderAnimationFrame(f, timeline, layers, layerCanvases, dimensions, false, tileGrid);
-    const dataUrl = canvas.toDataURL('image/png');
-    releaseTemporaryCanvas(canvas);
-    const base64 = dataUrl.split(',')[1];
-    const binStr = atob(base64);
-    const buf = new Uint8Array(binStr.length);
-    for (let i = 0; i < binStr.length; i++) buf[i] = binStr.charCodeAt(i);
-    framePngBuffers.push(buf.buffer);
+    const pngBytes = await exportNativeDocumentImage({
+      docId: docId ?? null,
+      format: 'png',
+      options: {
+        celVisibilityOverrides: buildCelVisibilityOverrides(timeline, f),
+      },
+    });
+    if (!pngBytes) {
+      throw new Error('Native APNG export requires the Windows desktop Rust engine.');
+    }
+    framePngBuffers.push(pngBytes);
   }
 
-  // Helper CRC32 table
   const crcTable = new Uint32Array(256);
   for (let n = 0; n < 256; n++) {
     let c = n;
@@ -606,14 +453,13 @@ export async function exportAnimationToApng(
     return chunk;
   };
 
-  // Parse chunks from first frame
-  const f0 = new Uint8Array(framePngBuffers[0]);
-  let offset = 8; // skip 8-byte signature
+  const f0 = framePngBuffers[0];
+  let offset = 8;
   let ihdrChunk: Uint8Array | null = null;
   const idatChunks: Uint8Array[] = [];
 
   while (offset < f0.length) {
-    const len = new DataView(f0.buffer, offset, 4).getUint32(0);
+    const len = new DataView(f0.buffer, f0.byteOffset + offset, 4).getUint32(0);
     const type = String.fromCharCode(...f0.slice(offset + 4, offset + 8));
     const fullLen = 8 + len + 4;
     const chunkData = f0.slice(offset, offset + fullLen);
@@ -624,11 +470,9 @@ export async function exportAnimationToApng(
   }
 
   const outChunks: Uint8Array[] = [];
-  // PNG Signature
   outChunks.push(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
   if (ihdrChunk) outChunks.push(ihdrChunk);
 
-  // acTL chunk (num_frames: 4 bytes, num_plays: 4 bytes: 0 for infinite loop, 1 for once)
   const actlData = new Uint8Array(8);
   const actlDv = new DataView(actlData.buffer);
   actlDv.setUint32(0, numFrames);
@@ -637,32 +481,30 @@ export async function exportAnimationToApng(
 
   let seq = 0;
 
-  // Frame 0: fcTL + IDATs
   const fctl0 = new Uint8Array(26);
   const fctl0Dv = new DataView(fctl0.buffer);
   fctl0Dv.setUint32(0, seq++);
   fctl0Dv.setUint32(4, dimensions.width);
   fctl0Dv.setUint32(8, dimensions.height);
-  fctl0Dv.setUint32(12, 0); // x offset
-  fctl0Dv.setUint32(16, 0); // y offset
-  fctl0Dv.setUint16(20, 1); // delay num
-  fctl0Dv.setUint16(22, fps); // delay den
-  fctl0Dv.setUint8(24, 0); // dispose op (none)
-  fctl0Dv.setUint8(25, 0); // blend op (source)
+  fctl0Dv.setUint32(12, 0);
+  fctl0Dv.setUint32(16, 0);
+  fctl0Dv.setUint16(20, 1);
+  fctl0Dv.setUint16(22, fps);
+  fctl0Dv.setUint8(24, 0);
+  fctl0Dv.setUint8(25, 0);
   outChunks.push(createChunk('fcTL', fctl0));
 
   for (const idat of idatChunks) {
     outChunks.push(createChunk('IDAT', idat));
   }
 
-  // Frames 1..N-1: fcTL + fdATs
   for (let f = 1; f < numFrames; f++) {
-    const fnBytes = new Uint8Array(framePngBuffers[f]);
+    const fnBytes = framePngBuffers[f];
     let fOffset = 8;
     const fnIdats: Uint8Array[] = [];
 
     while (fOffset < fnBytes.length) {
-      const len = new DataView(fnBytes.buffer, fOffset, 4).getUint32(0);
+      const len = new DataView(fnBytes.buffer, fnBytes.byteOffset + fOffset, 4).getUint32(0);
       const type = String.fromCharCode(...fnBytes.slice(fOffset + 4, fOffset + 8));
       if (type === 'IDAT') {
         fnIdats.push(fnBytes.slice(fOffset + 8, fOffset + 8 + len));
@@ -691,7 +533,6 @@ export async function exportAnimationToApng(
     }
   }
 
-  // IEND chunk
   outChunks.push(createChunk('IEND', new Uint8Array(0)));
 
   const totalLen = outChunks.reduce((acc, c) => acc + c.length, 0);

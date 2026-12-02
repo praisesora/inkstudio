@@ -2,11 +2,10 @@ import React, { useEffect, useRef, useState } from 'react';
 import { BrushSettings, FillSettings, LiquifySettings, RetouchSettings, ToolType } from '../../types/editor';
 import { ModifierAction } from '../../types/settings';
 import { getBrushTipOutline, resolveBrushTipImage, TipOutline } from '../../utils/brushOutline';
-import { computeTipStampDimensions } from '../../engine/BrushEngine';
+import { computeTipStampDimensions, isNaturalPaintBrush } from '../../utils/brushMath';
 import { preloadTipImage } from '../../utils/brushStorage';
 import { shouldSuppressDomPointerEvent, subscribeNativeTablet } from '../../utils/nativeTabletInput';
 import { isNativeStrokeTool } from '../../utils/nativeEngineBridge';
-import { isNaturalPaintBrush } from '../../engine/NaturalPaintRenderer';
 import { useUiStore } from '../../stores';
 import {
   computeEffectiveCursorAngleDeg,

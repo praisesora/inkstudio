@@ -13,8 +13,30 @@ import {
   useSubViewStore,
 } from '../../stores/useSubViewStore';
 import { useToolStore } from '../../stores/useToolStore';
-import { SparseTileGrid } from '../tileEngine';
-import { ViewportCompositor } from '../compositor';
+
+const mockNativePreview = vi.hoisted(() => ({
+  renderNativeNavigatorPreview: vi.fn(),
+  strokeListeners: new Set<() => void>(),
+}));
+
+vi.mock('../nativeEngineBridge', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../nativeEngineBridge')>();
+  return {
+    ...actual,
+    isNativeCanvasActive: () => true,
+    renderNativeNavigatorPreview: (...args: unknown[]) =>
+      mockNativePreview.renderNativeNavigatorPreview(...args),
+    subscribeNativeStrokeCommitted: (cb: () => void) => {
+      mockNativePreview.strokeListeners.add(cb);
+      return () => {
+        mockNativePreview.strokeListeners.delete(cb);
+      };
+    },
+    subscribeNativeHistory: () => () => {},
+    subscribeNativeThumbnails: () => () => {},
+  };
+});
+
 import {
   NavigatorPanel,
   computePanForDocCenter,
@@ -521,16 +543,19 @@ describe('NavigatorPanel Geometry, Throttled Preview & Smooth Pan', () => {
     expect(sliderPosToZoom(zoomToSliderPos(4.0))).toBeCloseTo(4.0, 1);
   });
 
-  it('throttles low-LOD preview composites (~200ms) and pans main canvas via setPanLive on drag', () => {
+  it('throttles low-LOD native preview composites (~200ms) and pans main canvas via setPanLive on drag', () => {
     vi.useFakeTimers();
     const dom = installMiniDom();
     let root: Root | null = null;
-    const renderPreviewSpy = vi
-      .spyOn(ViewportCompositor, 'renderLowResPreview')
-      .mockImplementation(() => {});
+    mockNativePreview.strokeListeners.clear();
+    mockNativePreview.renderNativeNavigatorPreview.mockReset();
+    mockNativePreview.renderNativeNavigatorPreview.mockResolvedValue({
+      width: 64,
+      height: 51,
+      rgba: new Uint8ClampedArray(64 * 51 * 4),
+    });
 
     try {
-      const grid = new SparseTileGrid();
       const nav = createMockNavigation({ pan: { x: 400, y: 300 }, zoom: 2, rotation: 0 });
       const viewportEl = { clientWidth: 800, clientHeight: 600 } as HTMLDivElement;
       const viewportRef = { current: viewportEl };
@@ -562,7 +587,6 @@ describe('NavigatorPanel Geometry, Throttled Preview & Smooth Pan', () => {
             navigation={nav.handle}
             dimensions={dims}
             layers={layers}
-            tileGrid={grid}
             showCheckerboard={false}
             zoom={2}
             rotation={0}
@@ -583,20 +607,20 @@ describe('NavigatorPanel Geometry, Throttled Preview & Smooth Pan', () => {
       });
 
       // Initial render happened once
-      expect(renderPreviewSpy).toHaveBeenCalledTimes(1);
+      expect(mockNativePreview.renderNativeNavigatorPreview).toHaveBeenCalledTimes(1);
 
-      // Burst 15 rapid tile updates during fast strokes -> must be coalesced by 200ms throttle
+      // Burst 15 rapid native stroke commits -> must be coalesced by 200ms throttle
       act(() => {
         for (let i = 0; i < 15; i++) {
-          grid.notifyChange(false);
+          mockNativePreview.strokeListeners.forEach((fn) => fn());
         }
       });
-      expect(renderPreviewSpy).toHaveBeenCalledTimes(1);
+      expect(mockNativePreview.renderNativeNavigatorPreview).toHaveBeenCalledTimes(1);
 
       act(() => {
         vi.advanceTimersByTime(220);
       });
-      expect(renderPreviewSpy).toHaveBeenCalledTimes(2);
+      expect(mockNativePreview.renderNativeNavigatorPreview).toHaveBeenCalledTimes(2);
 
       // Drag on Navigator stage to pan main canvas smoothly via setPanLive
       const stage = dom.container.findByAttr('data-testid', 'navigator-preview-stage');
@@ -648,7 +672,6 @@ describe('NavigatorPanel Geometry, Throttled Preview & Smooth Pan', () => {
       expect(onFlipH).toHaveBeenCalledTimes(1);
       expect(onFlipV).toHaveBeenCalledTimes(1);
     } finally {
-      renderPreviewSpy.mockRestore();
       if (root) {
         act(() => {
           root?.unmount();

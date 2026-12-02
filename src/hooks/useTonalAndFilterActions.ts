@@ -12,32 +12,40 @@ import {
   TileDelta,
 } from '../types/editor';
 import { documentStore } from '../utils/documentStore';
+import { releaseTemporaryCanvas } from '../utils/tauriEnv';
 import {
-  TileFormat,
-  TileSnapshotEntry,
-  releaseTemporaryCanvas,
-} from '../utils/tileEngine';
-import {
-  applyFilterToTileGridAsync,
   FilmGrainParams,
   GaussianBlurParams,
   MotionBlurParams,
   UnsharpMaskParams,
-} from '../utils/filterEngine';
-import { HalftoneDotShape } from '../utils/screentoneEngine';
-import { get2DContext } from '../utils/canvasUtils';
-import {
   TonalCorrectionType,
   BrightnessContrastParams,
   BinarizationParams,
   HueSaturationParams,
   PosterizationParams,
   LevelCorrectionParams,
-  applyTonalToTileGrid,
-  computeHistogramsFromTileSnapshot,
-  createSelectionMask,
-  getProcessingBounds,
-} from '../utils/tonalEngine';
+  toNativeFilterSpec,
+  toNativeTonalSpec,
+} from '../utils/toolConfigs';
+import {
+  ingestNativeDirtyRect,
+  nativeClearToolPreview,
+  nativeImageOpApply,
+  nativeImageOpPreview,
+  nativeLayerHistogram,
+} from '../utils/nativeEngineBridge';
+import { HalftoneDotShape } from '../utils/screentoneEngine';
+import { get2DContext } from '../utils/canvasUtils';
+import {
+  renderSaturatedLines,
+  renderStreamLines,
+  SaturatedLinesOptions,
+  StreamLinesOptions,
+} from '../utils/mangaEffectsEngine';
+import { SimpleToneSettings } from '../components/SimpleToneModal';
+import { useUiStore, uiStoreActions } from '../stores';
+import { t, tc } from '../i18n';
+import { PushHistoryStepFn } from './drawing';
 
 export type AnyFilterParams =
   | GaussianBlurParams
@@ -52,16 +60,6 @@ export type AnyTonalParams =
   | PosterizationParams
   | LevelCorrectionParams
   | Record<string, never>;
-import {
-  renderSaturatedLines,
-  renderStreamLines,
-  SaturatedLinesOptions,
-  StreamLinesOptions,
-} from '../utils/mangaEffectsEngine';
-import { SimpleToneSettings } from '../components/SimpleToneModal';
-import { useUiStore, uiStoreActions } from '../stores';
-import { t, tc } from '../i18n';
-import { PushHistoryStepFn } from './drawing';
 
 export interface UseTonalAndFilterActionsParams {
   hasOpenDocument: boolean;
@@ -120,12 +118,9 @@ export interface UseTonalAndFilterActionsParams {
 export function useTonalAndFilterActions({
   hasOpenDocument,
   dimensions,
-  colorMode,
-  layers,
   activeLayer,
   activeLayerId,
   selection,
-  setActiveLayerId,
   updateLayerThumbnail,
   handleCommitFloatingSelection,
   pushHistoryStepRef,
@@ -140,19 +135,6 @@ export function useTonalAndFilterActions({
   convertLayer,
   showToast,
 }: UseTonalAndFilterActionsParams) {
-  const resolveTargetFormat = useCallback(
-    (layerId: string, layer?: LayerItem): TileFormat => {
-      const isBg = layerId === 'layer-bg' || layerId.startsWith('layer-bg');
-      if (isBg) return 'color-32bit';
-      const l = layer ?? layers.find((item) => item.id === layerId);
-      if (colorMode === 'monochrome' || l?.expressionColor === 'monochrome') {
-        return 'monochrome-1bit';
-      }
-      return 'color-32bit';
-    },
-    [colorMode, layers]
-  );
-
   const handleOpenAdjustmentModal = useCallback(
     (
       layerId?: string,
@@ -221,46 +203,24 @@ export function useTonalAndFilterActions({
       }
       if (dimensions.width <= 0 || dimensions.height <= 0) return;
 
-      const grid = documentStore.getActiveTileGrid();
-      const targetFormat = resolveTargetFormat(activeLayerId, activeLayer);
       const targetLayerId = activeLayerId;
+      const docId = documentStore.getActiveDocumentId();
+      const spec = toNativeFilterSpec(type, (params ?? {}) as Record<string, unknown>);
+      const filterName = tc('filterName', type.replace('-', ' '));
 
-      void applyFilterToTileGridAsync({
-        grid,
-        layerId: targetLayerId,
-        dimensions,
-        type,
-        filterParams: params,
-        targetFormat,
-        selection,
-      }).then(({ dirtyRect, tileDeltas }) => {
-        const filterName = tc('filterName', type.replace('-', ' '));
-        if (tileDeltas.length > 0) {
-          pushHistoryStepRef.current?.(
-            'filter',
-            t('Filter: {name}', { name: filterName }),
-            null,
-            null,
-            targetLayerId,
-            dirtyRect ?? undefined,
-            tileDeltas
-          );
-        }
-        updateLayerThumbnail(targetLayerId, true);
-        showToast(t('Filter applied: {name}', { name: filterName }));
-      });
+      void nativeImageOpApply({ category: 'filter', filter: spec }, targetLayerId, docId)
+        .then((res) => {
+          if (res?.modified) {
+            updateLayerThumbnail(targetLayerId, true);
+          }
+          showToast(t('Filter applied: {name}', { name: filterName }));
+        })
+        .catch((err) => {
+          console.error('[NativeFilter] apply failed:', err);
+          showToast(t('Failed to apply filter'));
+        });
     },
-    [
-      hasOpenDocument,
-      activeLayer,
-      activeLayerId,
-      selection,
-      dimensions,
-      resolveTargetFormat,
-      pushHistoryStepRef,
-      updateLayerThumbnail,
-      showToast,
-    ]
+    [hasOpenDocument, activeLayer, activeLayerId, dimensions, updateLayerThumbnail, showToast]
   );
 
   const getTonalLabel = useCallback((type: TonalCorrectionType) => {
@@ -296,117 +256,81 @@ export function useTonalAndFilterActions({
         handleCommitFloatingSelection();
       }
 
-      const grid = documentStore.getActiveTileGrid();
-      let targetLayerId = activeLayerId;
-      const hasPixels = grid.hasLayerTiles(targetLayerId);
-
-      if (!hasPixels) {
-        const candidate = layers.find(
-          (l) =>
-            l.id !== targetLayerId &&
-            l.type === 'raster' &&
-            l.visible &&
-            grid.hasLayerTiles(l.id)
-        );
-        if (candidate) {
-          targetLayerId = candidate.id;
-          setActiveLayerId(candidate.id);
-          showToast(t('Switched to "{name}" (active layer had no pixels)', { name: candidate.name }));
-        } else {
-          showToast(t('Selected layer is empty. Draw or open an image first.'));
-          return;
-        }
-      }
-
-      const beforeTileSnapshot = grid.snapshotLayerTiles(targetLayerId);
-      const selectionMask = createSelectionMask(selection, dimensions.width, dimensions.height);
-      const bounds = getProcessingBounds(selection, dimensions.width, dimensions.height);
-      const histograms =
-        type === 'level-correction'
-          ? computeHistogramsFromTileSnapshot(beforeTileSnapshot, dimensions, selectionMask)
-          : null;
+      const targetLayerId = activeLayerId;
+      const docId = documentStore.getActiveDocumentId();
+      const bounds = selection
+        ? {
+            x0: Math.max(0, Math.floor(selection.bounds.x)),
+            y0: Math.max(0, Math.floor(selection.bounds.y)),
+            x1: Math.min(dimensions.width, Math.ceil(selection.bounds.x + selection.bounds.width)),
+            y1: Math.min(dimensions.height, Math.ceil(selection.bounds.y + selection.bounds.height)),
+          }
+        : { x0: 0, y0: 0, x1: dimensions.width, y1: dimensions.height };
 
       uiStoreActions.setTonalModalState({
         isOpen: true,
         type,
         targetLayerId,
-        beforeTileSnapshot,
-        histograms,
-        selectionMask,
+        beforeTileSnapshot: null,
+        histograms: null,
+        selectionMask: null,
         bounds,
       });
+
+      if (type === 'level-correction') {
+        void nativeLayerHistogram(targetLayerId, docId)
+          .then((h) => {
+            if (!h) return;
+            const current = useUiStore.getState().tonalModalState;
+            if (!current.isOpen || current.targetLayerId !== targetLayerId) return;
+            uiStoreActions.setTonalModalState({
+              ...current,
+              histograms: {
+                rgb: new Uint32Array(h.luminance),
+                r: new Uint32Array(h.r),
+                g: new Uint32Array(h.g),
+                b: new Uint32Array(h.b),
+              },
+            });
+          })
+          .catch(() => {});
+      }
     },
     [
       hasOpenDocument,
       activeLayer,
       activeLayerId,
-      layers,
       dimensions,
       selection,
       handleCommitFloatingSelection,
-      setActiveLayerId,
-      showToast,
     ]
   );
 
   const handleTonalPreviewChange = useCallback(
     (type: TonalCorrectionType, params: AnyTonalParams, enabled: boolean) => {
       const state = useUiStore.getState().tonalModalState;
-      if (!state.isOpen || !state.beforeTileSnapshot) return;
-      const grid = documentStore.getActiveTileGrid();
-      const targetLayerId = state.targetLayerId;
-
-      if (enabled) {
-        applyTonalToTileGrid({
-          grid,
-          layerId: targetLayerId,
-          dimensions,
-          beforeSnapshot: state.beforeTileSnapshot,
-          type,
-          tonalParams: params,
-          targetFormat: resolveTargetFormat(targetLayerId),
-          selectionMask: state.selectionMask,
-          bounds: state.bounds,
-        });
-      } else {
-        grid.restoreLayerSnapshot(targetLayerId, state.beforeTileSnapshot, false);
+      if (!state.isOpen || !state.targetLayerId) return;
+      if (!enabled) {
+        void nativeClearToolPreview();
+        return;
       }
+      const docId = documentStore.getActiveDocumentId();
+      const tonal = toNativeTonalSpec(type, (params ?? {}) as Record<string, unknown>);
+      void nativeImageOpPreview({ category: 'tonal', tonal }, state.targetLayerId, docId).catch(
+        () => {}
+      );
     },
-    [dimensions, resolveTargetFormat]
+    []
   );
 
   const handleTonalApply = useCallback(
     (type: TonalCorrectionType, params: AnyTonalParams) => {
       const state = useUiStore.getState().tonalModalState;
-      if (!state.isOpen || !state.beforeTileSnapshot) return;
-      const grid = documentStore.getActiveTileGrid();
+      if (!state.isOpen || !state.targetLayerId) return;
       const targetLayerId = state.targetLayerId;
-
-      const { tileDeltas } = applyTonalToTileGrid({
-        grid,
-        layerId: targetLayerId,
-        dimensions,
-        beforeSnapshot: state.beforeTileSnapshot,
-        type,
-        tonalParams: params,
-        targetFormat: resolveTargetFormat(targetLayerId),
-        selectionMask: state.selectionMask,
-        bounds: state.bounds,
-      });
-
+      const docId = documentStore.getActiveDocumentId();
+      const tonal = toNativeTonalSpec(type, (params ?? {}) as Record<string, unknown>);
       const label = getTonalLabel(type);
-      if (tileDeltas.length > 0) {
-        pushHistoryStepRef.current?.(
-          'tonal-correction',
-          label,
-          null,
-          null,
-          targetLayerId,
-          undefined,
-          tileDeltas
-        );
-      }
-      updateLayerThumbnail(targetLayerId, true);
 
       uiStoreActions.setTonalModalState({
         isOpen: false,
@@ -417,27 +341,26 @@ export function useTonalAndFilterActions({
         selectionMask: null,
         bounds: { x0: 0, y0: 0, x1: 0, y1: 0 },
       });
-      showToast(t('Applied {label}', { label }));
+
+      void nativeImageOpApply({ category: 'tonal', tonal }, targetLayerId, docId)
+        .then((res) => {
+          if (res?.modified) {
+            updateLayerThumbnail(targetLayerId, true);
+          }
+          showToast(t('Applied {label}', { label }));
+        })
+        .catch((err) => {
+          console.error('[NativeTonal] apply failed:', err);
+          void nativeClearToolPreview();
+        });
     },
-    [
-      dimensions,
-      resolveTargetFormat,
-      updateLayerThumbnail,
-      getTonalLabel,
-      pushHistoryStepRef,
-      showToast,
-    ]
+    [updateLayerThumbnail, getTonalLabel, showToast]
   );
 
   const handleTonalCancel = useCallback(() => {
     const state = useUiStore.getState().tonalModalState;
     if (!state.isOpen) return;
-    if (state.beforeTileSnapshot && state.targetLayerId) {
-      documentStore
-        .getActiveTileGrid()
-        .restoreLayerSnapshot(state.targetLayerId, state.beforeTileSnapshot, false);
-    }
-
+    void nativeClearToolPreview();
     uiStoreActions.setTonalModalState({
       isOpen: false,
       type: state.type,
@@ -461,69 +384,27 @@ export function useTonalAndFilterActions({
     if (selection?.floating) {
       handleCommitFloatingSelection();
     }
-
-    const grid = documentStore.getActiveTileGrid();
-    let targetLayerId = activeLayerId;
-
-    if (!grid.hasLayerTiles(targetLayerId)) {
-      const candidate = layers.find(
-        (l) =>
-          l.id !== targetLayerId &&
-          l.type === 'raster' &&
-          l.visible &&
-          grid.hasLayerTiles(l.id)
-      );
-      if (candidate) {
-        targetLayerId = candidate.id;
-        setActiveLayerId(candidate.id);
-        showToast(t('Switched to "{name}" (active layer had no pixels)', { name: candidate.name }));
-      } else {
-        showToast(t('Selected layer is empty. Draw or open an image first.'));
-        return;
-      }
-    }
-
-    const beforeSnapshot = grid.snapshotLayerTiles(targetLayerId);
-    const mask = createSelectionMask(selection, dimensions.width, dimensions.height);
-    const bounds = getProcessingBounds(selection, dimensions.width, dimensions.height);
-
-    const { tileDeltas } = applyTonalToTileGrid({
-      grid,
-      layerId: targetLayerId,
-      dimensions,
-      beforeSnapshot,
-      type: 'reverse-gradient',
-      tonalParams: {},
-      targetFormat: resolveTargetFormat(targetLayerId),
-      selectionMask: mask,
-      bounds,
-    });
-
-    if (tileDeltas.length > 0) {
-      pushHistoryStepRef.current?.(
-        'tonal-correction',
-        t('Reverse Gradient'),
-        null,
-        null,
-        targetLayerId,
-        undefined,
-        tileDeltas
-      );
-    }
-    updateLayerThumbnail(targetLayerId, true);
-    showToast(t('Inverted colors (Reverse Gradient)'));
+    const targetLayerId = activeLayerId;
+    const docId = documentStore.getActiveDocumentId();
+    void nativeImageOpApply(
+      { category: 'tonal', tonal: { kind: 'reverse-gradient' } },
+      targetLayerId,
+      docId
+    )
+      .then((res) => {
+        if (res?.modified) {
+          updateLayerThumbnail(targetLayerId, true);
+        }
+        showToast(t('Inverted colors (Reverse Gradient)'));
+      })
+      .catch(() => {});
   }, [
     hasOpenDocument,
     activeLayer,
     activeLayerId,
-    layers,
-    dimensions,
     selection,
     handleCommitFloatingSelection,
-    resolveTargetFormat,
     updateLayerThumbnail,
-    pushHistoryStepRef,
-    setActiveLayerId,
     showToast,
   ]);
 
@@ -532,11 +413,11 @@ export function useTonalAndFilterActions({
       if (!activeLayerId || activeLayer?.locked || dimensions.width <= 0 || dimensions.height <= 0) {
         return;
       }
+      const docId = documentStore.getActiveDocumentId();
+      if (!docId) return;
 
-      const grid = documentStore.getActiveTileGrid();
-      const targetFormat = resolveTargetFormat(activeLayerId, activeLayer);
-      const beforeSnapshot = new Map<string, TileSnapshotEntry>();
-      const CHUNK = 1024;
+      // Render in bounded 512x512 chunks (never allocates a full-doc canvas) and ingest directly into Rust tiles
+      const CHUNK = 512;
       const chunkCanvas = document.createElement('canvas');
       chunkCanvas.width = Math.min(CHUNK, dimensions.width);
       chunkCanvas.height = Math.min(CHUNK, dimensions.height);
@@ -546,6 +427,8 @@ export function useTonalAndFilterActions({
         return;
       }
 
+      const tasks: Array<() => Promise<unknown>> = [];
+      const effectTypeLabel = tc('mangaEffect', type);
       try {
         for (let cy = 0; cy < dimensions.height; cy += CHUNK) {
           const ch = Math.min(CHUNK, dimensions.height - cy);
@@ -576,50 +459,37 @@ export function useTonalAndFilterActions({
             cCtx.restore();
 
             const img = cCtx.getImageData(0, 0, cw, ch);
-            grid.compositeStrokeToTiles({
-              layerId: activeLayerId,
-              strokeData: img,
-              destX: cx,
-              destY: cy,
-              format: targetFormat,
-              compositeOp: 'source-over',
-              opacity: 1.0,
-              snapshotOut: beforeSnapshot,
-              suppressNotify: true,
-            });
+            const bytes = new Uint8Array(img.data.buffer.slice(0));
+            const isFirst = tasks.length === 0;
+            tasks.push(() =>
+              ingestNativeDirtyRect({
+                docId,
+                layerId: activeLayerId,
+                x: cx,
+                y: cy,
+                width: cw,
+                height: ch,
+                bytes,
+                recordHistory: isFirst,
+                actionType: 'brush',
+                label: t('Manga Effect ({type})', { type: effectTypeLabel }),
+              })
+            );
           }
         }
       } finally {
         releaseTemporaryCanvas(chunkCanvas);
       }
 
-      const tileDeltas = grid.computeDeltasFromSnapshot(beforeSnapshot, activeLayerId);
-      grid.notifyChange(true);
-      updateLayerThumbnail(activeLayerId, true);
-      const effectTypeLabel = tc('mangaEffect', type);
-      if (tileDeltas.length > 0) {
-        pushHistoryStepRef.current?.(
-          'brush',
-          t('Manga Effect ({type})', { type: effectTypeLabel }),
-          null,
-          null,
-          activeLayerId,
-          undefined,
-          tileDeltas
-        );
-      }
-      showToast(t('Applied manga {type} lines', { type: effectTypeLabel }));
+      void (async () => {
+        for (const run of tasks) {
+          await run();
+        }
+        updateLayerThumbnail(activeLayerId, true);
+        showToast(t('Applied manga {type} lines', { type: effectTypeLabel }));
+      })();
     },
-    [
-      activeLayerId,
-      activeLayer,
-      dimensions.width,
-      dimensions.height,
-      resolveTargetFormat,
-      updateLayerThumbnail,
-      pushHistoryStepRef,
-      showToast,
-    ]
+    [activeLayerId, activeLayer, dimensions.width, dimensions.height, updateLayerThumbnail, showToast]
   );
 
   const handleInsert3DRasterLayer = useCallback(

@@ -8,19 +8,20 @@ A free, open source desktop app for digital painting, comics, and drawing togeth
 
 ## Download
 
-Grab the latest Windows installer (with built-in automatic updates) from the [website](https://praisesora.github.io/inkstudio/) or [GitHub Releases](https://github.com/praisesora/inkstudio/releases). macOS and Linux builds can be compiled from source using the steps below.
+Grab the latest Windows 10/11 desktop installer (with built-in automatic updates) from the [website](https://praisesora.github.io/inkstudio/) or [GitHub Releases](https://github.com/praisesora/inkstudio/releases).
 
 No subscriptions, no login, and no AI tools. Everything runs offline on your computer.
 
 ## Highlights
 
-- **Real paint mixing & Brush Studio**: Pigment color mixing across brushes, smudge, blur, and gradients (blue and yellow actually make green), 3D impasto texture, Dual and Ribbon brushes, 26 Decoration brushes, rotating brush outlines, custom brush groups, and a live test scratchpad. Imports Clip Studio Paint `.sut` brushes and saves/loads `.inkb` files.
+- **Native Rust + DirectX 12 GPU engine**: 16-bit (`Rgba16Float`) sparse GPU tile pipeline composited directly via DirectComposition, ultra-low-latency direct Wintab and Windows Ink stylus input, GPU compute natural paint, 3D impasto relief lighting, real-time GPU Liquify & 5-mode Transform/Warp, and instant Copy-on-Write Undo/Redo with tiered LZ4/scratch memory.
+- **Real paint mixing & Brush Studio**: GPU compute Kubelka-Munk pigment color mixing across brushes, smudge, blur, and gradients (blue and yellow actually make green), persistent 3D `R16Float` impasto texture, Dual and Ribbon brushes, 26 Decoration brushes, rotating brush outlines, custom brush groups, and a live test scratchpad. Imports Clip Studio Paint `.sut` brushes and saves/loads `.inkb` files.
 - **Color & values**: Interactive 3D Color Sphere that can float anywhere over your canvas, 1-click B&W Value Check (`Shift+Y`), live Color / B&W Split View in the Navigator (`Alt+Shift+Y`), Color Wheel, Sliders, Color Sets (`.cls` & `.png` palette import), and a built-in PureRef-style References board with automatic palette extraction.
-- **Drawing & editing**: Responsive Wintab and Windows Ink stylus support with stabilization, QuickShape, Enclose and Fill, Paint Unfilled Area, live Lasso Fill, multi-layer Liquify, Puppet Warp (`Ctrl+Shift+T`), Cage Transform, Mesh Warp, rotatable Gradient Meshes, interactive on-canvas crop & resize, Retouch tools (Smudge, Blur, Dodge, Burn, Clone), editable Vector layers, Tone Curves, Levels, Gradient Maps, Color Balance, and Filters.
+- **Drawing & editing**: Responsive Wintab and Windows Ink stylus support with stabilization, QuickShape, Enclose and Fill, Paint Unfilled Area, live Lasso Fill, multi-layer GPU Liquify, Puppet Warp (`Ctrl+Shift+T`), Cage Transform, Mesh Warp, rotatable Gradient Meshes, interactive on-canvas crop & resize, Retouch tools (Smudge, Blur, Dodge, Burn, Clone, Heal), editable Vector layers, Tone Curves, Levels, Gradient Maps, Color Balance, and Filters.
 - **Comics, manga & perspective**: Panel border folders, resizable speech bubbles, horizontal and vertical text, screentones, manga effect lines, straight and 1/2/3-point perspective rulers with brush snapping, plus 9:16 Webtoon preview and chapter slice export.
 - **3D reference**: Drag and drop `.glb`, `.gltf`, or `.obj` models or add built-in 3D shapes (Cube, Sphere, Capsule, Cylinder, Pyramid), pose the 3D mannequin, adjust lights and ground shadows, sync camera angles to perspective rulers, or bake clean lineart and tones.
 - **Animation & time-lapse**: Frame-by-frame cel animation timeline with onion skinning, plus an in-app Time-lapse Studio with live preview player, custom capture areas, watermarks, and a local recording library.
-- **Draw together live**: Start a shared canvas with a short P2P room code (`INK-XXXX-XXXXXX`), over local Wi-Fi, or with a web link so friends can join right from their browser (up to 16 people). Includes live cursors, room chat, Host/Editor/Viewer roles, layer locking, follow-peer view, and sharing brushes live.
+- **Draw together live**: Start a shared canvas with a short P2P room code (`INK-XXXX-XXXXXX`), over local Wi-Fi, or with a shared invite link (up to 16 people). Includes native GPU per-peer live stroke drafts, live cursors, room chat, Host/Editor/Viewer roles, layer locking, follow-peer view, and sharing brushes live.
 - **Flexible workspace & Appearance Studio**: Choose from six calibrated dark and light look presets (`Graphite Atelier`, `Obsidian OLED`, `Studio Neutral 18%`, `Warm Paper Light`, `Daylight Crisp`, `Sumi Sepia`), tune OKLCH surface brightness/contrast/warmth, chrome style (`Flat`, `Hairline`, `Islands`), and pigment accents live, switch between `Default Illustration`, `Photoshop Studio`, `Clip Studio`, `Manga Studio`, and `Minimalist Tablet` layouts, or jump into Focus Mode (`Tab`) with floating Atelier HUDs. Detach any panel into a floating window, pin favorite brushes to Quick Brushes (`Shift+B`), scale the interface (`60%` to `200%`), customize any shortcut in Settings (`Ctrl+,`), and rely on automatic crash recovery.
 
 ## Screenshots
@@ -56,17 +57,17 @@ No subscriptions, no login, and no AI tools. Everything runs offline on your com
 
 ## Building from Source
 
-Built with Tauri v2, Rust, React, TypeScript, and WebGL.
+Built with a native **Rust + `wgpu` (DirectX 12 / DirectComposition)** canvas & brush engine paired with **Tauri v2**, **React**, and **TypeScript** for Windows 10/11 desktop.
 
-Requirements: [Node.js 22+](https://nodejs.org/), [Rust (stable)](https://www.rust-lang.org/tools/install), and [Tauri v2 prerequisites](https://v2.tauri.app/start/prerequisites/) for your OS.
+Requirements: **Windows 10/11**, [Node.js 22+](https://nodejs.org/), [Rust (stable)](https://www.rust-lang.org/tools/install), and [Tauri v2 prerequisites](https://v2.tauri.app/start/prerequisites/) for Windows.
 
 ```bash
 npm install
-npm run tauri dev     # run desktop app in dev mode
-npm run tauri build   # build release installer
+npm run tauri dev     # run Windows desktop app in dev mode
+npm run tauri build   # build Windows release installer
 ```
 
-Run tests with `npm test` and `cargo test --manifest-path src-tauri/Cargo.toml`.
+Run tests with `npm test` and `cargo test --workspace`.
 
 ## License
 

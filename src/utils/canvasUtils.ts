@@ -1,5 +1,5 @@
-import { Point, CanvasDimensions, BlendMode, LayerItem } from '../types/editor';
-import { evaluateFastSpline } from '../engine/BrushEngine';
+import { Point, CanvasDimensions, BlendMode } from '../types/editor';
+import { evaluateFastSpline } from './brushMath';
 import { getActiveCssZoom } from './interfaceScale';
 
 export const CANVAS_2D_CONTEXT_OPTIONS: CanvasRenderingContext2DSettings = {
@@ -8,19 +8,12 @@ export const CANVAS_2D_CONTEXT_OPTIONS: CanvasRenderingContext2DSettings = {
   willReadFrequently: true,
 };
 
-/**
- * GPU-accelerated 2D context options for display/draft/prediction canvases that are drawn to
- * frequently (including WebGL drawImage blits) and uploaded to WebGL2 without per-frame CPU readback.
- */
 export const CANVAS_2D_GPU_OPTIONS: CanvasRenderingContext2DSettings = {
   alpha: true,
   desynchronized: false,
   willReadFrequently: false,
 };
 
-/**
- * Standard 2D context retrieval with read-frequently CPU backing for pixel-readback canvases.
- */
 export function get2DContext(
   canvas: HTMLCanvasElement,
   options: CanvasRenderingContext2DSettings = CANVAS_2D_CONTEXT_OPTIONS
@@ -28,10 +21,6 @@ export function get2DContext(
   return canvas.getContext('2d', options);
 }
 
-/**
- * Hardware-accelerated 2D context retrieval (`willReadFrequently: false`) to prevent synchronous
- * GPU->CPU readback stalls during live WebGL brush blits and WebGL2 compositor uploads.
- */
 export function getGpu2DContext(
   canvas: HTMLCanvasElement
 ): CanvasRenderingContext2D | null {
@@ -75,8 +64,6 @@ export function calculateStrokeWidth(
 
   const minRatio = Math.max(0, Math.min(1.0, minSizeFactor ?? 0));
   const dynamicWidth = baseSize * (minRatio + (1.0 - minRatio) * curvePressure) * velocityScale;
-  // Keep light continuous pen contact (> 0.005) above sub-pixel invisible collapse (width = 0.1),
-  // while still allowing flick taper tails (pressure <= 0.005) to razor-taper down to 0.1px.
   const contactFloor =
     effectivePressure > 0.005 ? Math.min(baseSize, Math.max(0.35, baseSize * minRatio)) : 0.1;
   return Math.max(contactFloor, dynamicWidth);
@@ -93,8 +80,6 @@ export function getMidPoint(p1: Point, p2: Point): Point {
     width: (p1.width + p2.width) / 2,
   };
 }
-
-let _sharedThumbCanvas: HTMLCanvasElement | null = null;
 
 export const BLEND_MODES: { value: BlendMode; label: string }[] = [
   { value: 'pass-through', label: 'Pass Through' },
@@ -176,58 +161,6 @@ export function getCanvasCompositeOperation(blendMode: BlendMode): GlobalComposi
       return 'luminosity';
     default:
       return 'source-over';
-  }
-}
-
-import type { SparseTileGrid } from './tileEngine';
-
-export interface TileThumbnailSource {
-  grid: SparseTileGrid;
-  layerId: string;
-  dimensions: { width: number; height: number };
-}
-
-/**
- * Generates an efficient mini thumbnail (60px wide) for layer and history preview.
- * Supports direct LOD 3 sampling from SparseTileGrid without reading full-size canvases.
- */
-export function createCanvasThumbnail(
-  source: HTMLCanvasElement | TileThumbnailSource,
-  preserveAlpha: boolean = false
-): string {
-  try {
-    if (source && 'grid' in source && 'layerId' in source) {
-      const targetW = 60;
-      const docW = Math.max(1, source.dimensions.width);
-      const docH = Math.max(1, source.dimensions.height);
-      const targetH = Math.max(38, Math.round((docH / docW) * targetW));
-      return source.grid.generateThumbnail(source.layerId, targetW, targetH, source.dimensions, preserveAlpha);
-    }
-
-    const canvas = source;
-    if (!_sharedThumbCanvas) {
-      _sharedThumbCanvas = document.createElement('canvas');
-    }
-    const targetW = 60;
-    const targetH = Math.max(38, Math.round((canvas.height / Math.max(1, canvas.width)) * targetW));
-    _sharedThumbCanvas.width = targetW;
-    _sharedThumbCanvas.height = targetH;
-    const tCtx = _sharedThumbCanvas.getContext('2d');
-    if (!tCtx) return '';
-
-    if (preserveAlpha) {
-      tCtx.clearRect(0, 0, targetW, targetH);
-      tCtx.drawImage(canvas, 0, 0, targetW, targetH);
-      return _sharedThumbCanvas.toDataURL('image/png');
-    } else {
-      tCtx.fillStyle = '#ffffff';
-      tCtx.fillRect(0, 0, targetW, targetH);
-      tCtx.drawImage(canvas, 0, 0, targetW, targetH);
-      return _sharedThumbCanvas.toDataURL('image/jpeg', 0.65);
-    }
-  } catch (err) {
-    console.warn('createCanvasThumbnail error:', err);
-    return '';
   }
 }
 
@@ -393,42 +326,6 @@ export function getVisibleCanvasBounds(
   };
 }
 
-let _reusableBakeCanvas: HTMLCanvasElement | null = null;
-
-export function getReusableBakeCanvas(minWidth: number, minHeight: number): HTMLCanvasElement {
-  if (!_reusableBakeCanvas) {
-    _reusableBakeCanvas = document.createElement('canvas');
-  }
-  const targetW = Math.max(256, Math.ceil(minWidth));
-  const targetH = Math.max(256, Math.ceil(minHeight));
-  const MAX_PERSISTENT_BAKE_PIXELS = 2048 * 2048;
-  const currentPixels = _reusableBakeCanvas.width * _reusableBakeCanvas.height;
-  if (
-    currentPixels > MAX_PERSISTENT_BAKE_PIXELS &&
-    targetW * targetH <= MAX_PERSISTENT_BAKE_PIXELS
-  ) {
-    _reusableBakeCanvas.width = targetW;
-    _reusableBakeCanvas.height = targetH;
-  } else if (_reusableBakeCanvas.width < targetW || _reusableBakeCanvas.height < targetH) {
-    _reusableBakeCanvas.width = Math.max(_reusableBakeCanvas.width, targetW);
-    _reusableBakeCanvas.height = Math.max(_reusableBakeCanvas.height, targetH);
-  }
-  return _reusableBakeCanvas;
-}
-
-/**
- * Shrinks the reusable bake canvas immediately after an oversized sweeping stroke (> 2048x2048)
- * so large 600 DPI manga canvases do not retain 100-384 MB of idle CPU backing RAM between strokes.
- */
-export function trimOversizedBakeCanvas(): void {
-  if (!_reusableBakeCanvas) return;
-  const MAX_PERSISTENT_BAKE_PIXELS = 2048 * 2048;
-  if (_reusableBakeCanvas.width * _reusableBakeCanvas.height > MAX_PERSISTENT_BAKE_PIXELS) {
-    _reusableBakeCanvas.width = 0;
-    _reusableBakeCanvas.height = 0;
-  }
-}
-
 export function applyParametricTaper(
   points: Point[],
   options?: {
@@ -475,112 +372,4 @@ export function applyParametricTaper(
   }
 
   return points;
-}
-
-let sampleCanvas: HTMLCanvasElement | null = null;
-let sampleCtx: CanvasRenderingContext2D | null = null;
-
-/**
- * Samples the composited RGBA pixel color across all visible layers at (x, y).
- * Reads directly from SparseTileGrid in O(visible layers) with zero full-canvas allocation.
- */
-export function sampleCompositedColor(
-  layers: LayerItem[],
-  source: SparseTileGrid | Map<string, HTMLCanvasElement>,
-  x: number,
-  y: number,
-  isLayerVisible: (layer: LayerItem) => boolean,
-  getLayerOpacity: (layer: LayerItem) => number,
-  canvasWidth: number,
-  canvasHeight: number,
-  floatingSelection?: { canvas: HTMLCanvasElement; x: number; y: number } | null
-): string | null {
-  const px = Math.floor(x);
-  const py = Math.floor(y);
-  if (px < 0 || px >= canvasWidth || py < 0 || py >= canvasHeight) {
-    return null;
-  }
-
-  const isTileGrid = 'getPixelRGBA' in source;
-
-  if (!sampleCanvas && typeof document !== 'undefined') {
-    sampleCanvas = document.createElement('canvas');
-    sampleCanvas.width = 1;
-    sampleCanvas.height = 1;
-    sampleCtx = sampleCanvas.getContext('2d', { willReadFrequently: true });
-  }
-
-  const renderOrder = layers.slice().reverse();
-
-  if (isTileGrid && !sampleCtx) {
-    // Pure math headless fallback
-    let accR = 0, accG = 0, accB = 0, accA = 0;
-    const pixel: [number, number, number, number] = [0, 0, 0, 0];
-    for (const layer of renderOrder) {
-      if (layer.type === 'folder' || layer.type === 'frame-folder' || !isLayerVisible(layer)) continue;
-      source.getPixelRGBA(layer.id, px, py, pixel);
-      if (pixel[3] === 0) continue;
-      const sA = (pixel[3] / 255) * getLayerOpacity(layer);
-      const outA = sA + accA * (1 - sA);
-      if (outA > 0) {
-        accR = (pixel[0] * sA + accR * accA * (1 - sA)) / outA;
-        accG = (pixel[1] * sA + accG * accA * (1 - sA)) / outA;
-        accB = (pixel[2] * sA + accB * accA * (1 - sA)) / outA;
-        accA = outA;
-      }
-    }
-    if (accA <= 0) return '#ffffff';
-    const r = Math.round(accR * accA + 255 * (1 - accA));
-    const g = Math.round(accG * accA + 255 * (1 - accA));
-    const b = Math.round(accB * accA + 255 * (1 - accA));
-    const toHex = (n: number) => Math.max(0, Math.min(255, n)).toString(16).padStart(2, '0');
-    return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
-  }
-
-  if (!sampleCtx) return null;
-  sampleCtx.clearRect(0, 0, 1, 1);
-
-  const pixel: [number, number, number, number] = [0, 0, 0, 0];
-  for (const layer of renderOrder) {
-    if (layer.type === 'folder' || layer.type === 'frame-folder' || !isLayerVisible(layer)) continue;
-    if (isTileGrid) {
-      source.getPixelRGBA(layer.id, px, py, pixel);
-      if (pixel[3] === 0) continue;
-      sampleCtx.save();
-      sampleCtx.globalAlpha = getLayerOpacity(layer);
-      sampleCtx.globalCompositeOperation = getCanvasCompositeOperation(layer.blendMode);
-      sampleCtx.fillStyle = `rgba(${pixel[0]},${pixel[1]},${pixel[2]},${pixel[3] / 255})`;
-      sampleCtx.fillRect(0, 0, 1, 1);
-      sampleCtx.restore();
-    } else {
-      const lCanvas = source.get(layer.id);
-      if (!lCanvas) continue;
-      sampleCtx.save();
-      sampleCtx.globalAlpha = getLayerOpacity(layer);
-      sampleCtx.globalCompositeOperation = getCanvasCompositeOperation(layer.blendMode);
-      sampleCtx.drawImage(lCanvas, px, py, 1, 1, 0, 0, 1, 1);
-      sampleCtx.restore();
-    }
-  }
-
-  if (floatingSelection?.canvas) {
-    const fx = px - floatingSelection.x;
-    const fy = py - floatingSelection.y;
-    if (fx >= 0 && fx < floatingSelection.canvas.width && fy >= 0 && fy < floatingSelection.canvas.height) {
-      sampleCtx.drawImage(floatingSelection.canvas, fx, fy, 1, 1, 0, 0, 1, 1);
-    }
-  }
-
-  const data = sampleCtx.getImageData(0, 0, 1, 1).data;
-  if (data[3] === 0) {
-    return '#ffffff';
-  }
-
-  const a = data[3] / 255;
-  const r = Math.round(data[0] * a + 255 * (1 - a));
-  const g = Math.round(data[1] * a + 255 * (1 - a));
-  const b = Math.round(data[2] * a + 255 * (1 - a));
-
-  const toHex = (n: number) => n.toString(16).padStart(2, '0');
-  return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
 }

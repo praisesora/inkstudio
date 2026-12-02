@@ -7,7 +7,6 @@ import {
   LayerItem,
   LoadedDocument,
   NewCanvasOptions,
-  hasTileBackedLayer,
 } from '../types/editor';
 import { AppSettings, ResizeCanvasOptions } from '../types/settings';
 import { openFile } from '../utils/imageLoader';
@@ -30,7 +29,6 @@ import { enforceColorMode } from '../utils/colorUtils';
 import { importBrushFile, isSupportedBrushFileName } from '../utils/inkbBrushFormat';
 import { documentStore } from '../utils/documentStore';
 import { computeRecommendedSettings, performanceManager } from '../utils/performanceManager';
-import { WebGlBrushEngine } from '../engine/WebGlBrushEngine';
 import {
   artworkTimeTracker,
   sanitizeWorkTimeMs,
@@ -53,9 +51,7 @@ import {
   transformPerspectiveRulerForResize,
   transformStraightRulerForResize,
 } from '../hooks/layerManager/useLayerResize';
-import { hydratePagedTilesForLayers } from '../utils/saveManager/exportGridPrep';
 import { cloneSelectionForHistory } from '../utils/selectionUtils';
-import { SparseTileGrid } from '../utils/tileEngine';
 import { isTauriEnvironment } from '../hooks/useMultiplayer';
 import {
   SaveDocumentResult,
@@ -71,6 +67,7 @@ import {
 } from '../utils/osFileOpen';
 import {
   closeNativeDocument,
+  flushNativeGpuPool,
   fromNativeLayerNodeMeta,
   isNativeCanvasActive,
   nativeRecoveryRestore,
@@ -81,6 +78,7 @@ import {
   saveNativeInkDocument,
   saveNativeInkDocumentWithDialog,
   setNativeMemoryBudget,
+  subscribeNativeStrokeCommitted,
   vramBudgetMbFromPreset,
 } from '../utils/nativeEngineBridge';
 import { t } from '../i18n';
@@ -492,20 +490,6 @@ export function useDocumentLifecycle({
     [showToast]
   );
 
-  const hasPagedTilesForLayers = (grid: SparseTileGrid | undefined, layerList: LayerItem[]) => {
-    if (!grid || !grid.getMemoryManager()) return false;
-    for (const layer of layerList) {
-      if (!hasTileBackedLayer(layer)) continue;
-      const tiles = grid.getLayerTiles(layer.id, 0);
-      for (const tile of tiles) {
-        if (tile.data === null && tile.isPagedToDisk) {
-          return true;
-        }
-      }
-    }
-    return false;
-  };
-
   const handleResizeCanvas = useCallback(
     (options: ResizeCanvasOptions) => {
       if (multiplayerService.isConnected() && multiplayerService.getLocalRole() === 'viewer') {
@@ -513,156 +497,143 @@ export function useDocumentLifecycle({
         return;
       }
 
-      const executeResize = () => {
-        flushPendingHistoryTasks?.();
+      flushPendingHistoryTasks?.();
 
-        const storeState = useDocumentStore.getState();
-        const curDims = storeState.dimensions;
-        const activeId = storeState.activeDocumentId;
-        const newDims: CanvasDimensions = {
-          width: options.width,
-          height: options.height,
-          dpi: options.dpi || curDims.dpi,
-        };
-
-        const beforeDims: CanvasDimensions = { ...curDims };
-        const beforePersp = storeState.perspectiveRuler
-          ? {
-              ...storeState.perspectiveRuler,
-              grid: { ...storeState.perspectiveRuler.grid },
-              vps: storeState.perspectiveRuler.vps.map((vp) => ({ ...vp })),
-            }
-          : null;
-        const beforeStraight = storeState.straightRuler
-          ? { ...storeState.straightRuler }
-          : null;
-        const beforeSelection = cloneSelectionForHistory(getSelection?.() ?? null);
-
-        const useNativeResize = isNativeCanvasActive() && Boolean(activeId);
-        const resizeRes = useNativeResize
-          ? undefined
-          : (resizeCanvas(newDims, options) as CanvasResizeResult | void);
-
-        const scaleContent = resizeRes ? resizeRes.scaleContent : Boolean(options.scaleContent);
-        let offsetX = resizeRes ? resizeRes.offsetX : 0;
-        let offsetY = resizeRes ? resizeRes.offsetY : 0;
-        if (useNativeResize && !scaleContent) {
-          const anchor = options.anchor || 'center';
-          const dw = newDims.width - curDims.width;
-          const dh = newDims.height - curDims.height;
-          if (anchor.includes('left')) offsetX = 0;
-          else if (anchor.includes('right')) offsetX = dw;
-          else offsetX = Math.round(dw / 2);
-          if (anchor.includes('top')) offsetY = 0;
-          else if (anchor.includes('bottom')) offsetY = dh;
-          else offsetY = Math.round(dh / 2);
-        }
-
-        if (useNativeResize && activeId) {
-          void resizeNativeCanvas({
-            docId: activeId,
-            dimensions: newDims,
-            offsetX,
-            offsetY,
-            scaleContent,
-            bgHex: options.backgroundColor || '#ffffff',
-            recordHistory: true,
-          });
-        }
-
-        if (clearSelectionWithoutHistory) {
-          clearSelectionWithoutHistory();
-        } else {
-          onDeselectAfterPaste?.();
-        }
-
-        const scaleX = resizeRes ? resizeRes.scaleX : newDims.width / Math.max(1, curDims.width);
-        const scaleY = resizeRes ? resizeRes.scaleY : newDims.height / Math.max(1, curDims.height);
-        const afterPersp = transformPerspectiveRulerForResize(
-          beforePersp,
-          scaleContent,
-          offsetX,
-          offsetY,
-          scaleX,
-          scaleY
-        );
-        const afterStraight = transformStraightRulerForResize(
-          beforeStraight,
-          scaleContent,
-          offsetX,
-          offsetY,
-          scaleX,
-          scaleY
-        );
-
-        documentStoreActions.setDimensions(newDims, activeId);
-        if (beforePersp) {
-          documentStoreActions.setPerspectiveRuler(afterPersp, { recordHistory: false });
-        }
-        if (beforeStraight) {
-          documentStoreActions.setStraightRuler(afterStraight, { recordHistory: false });
-        }
-        documentStoreActions.markDocumentDirty(activeId, true);
-
-        pendingFitDimsRef.current = newDims;
-        needsAdaptiveFitRef.current = true;
-        resetZoomAndCenter(newDims);
-
-        pushHistoryStep(
-          'canvas-resize',
-          scaleContent
-            ? t('Resize Canvas ({width} × {height})', {
-                width: newDims.width,
-                height: newDims.height,
-              })
-            : t('Crop / Resize Canvas ({width} × {height})', {
-                width: newDims.width,
-                height: newDims.height,
-              }),
-          null,
-          null,
-          activeLayerId || layersRef.current[0]?.id || '',
-          { x: 0, y: 0, width: newDims.width, height: newDims.height },
-          resizeRes?.tileDeltas,
-          undefined,
-          undefined,
-          undefined,
-          false,
-          resizeRes?.layerTreeDelta,
-          {
-            beforeDimensions: beforeDims,
-            afterDimensions: { ...newDims },
-            ...(beforePersp
-              ? { beforePerspectiveRuler: beforePersp, afterPerspectiveRuler: afterPersp }
-              : {}),
-            ...(beforeStraight
-              ? { beforeStraightRuler: beforeStraight, afterStraightRuler: afterStraight }
-              : {}),
-            ...(beforeSelection ? { beforeSelection, afterSelection: null } : {}),
-          }
-        );
-
-        if (multiplayerService.isConnected()) {
-          multiplayerService.sendCanvasResize(newDims, options);
-        }
-        showToast(
-          t('Canvas resized to {width} × {height} px', {
-            width: newDims.width,
-            height: newDims.height,
-          })
-        );
+      const storeState = useDocumentStore.getState();
+      const curDims = storeState.dimensions;
+      const activeId = storeState.activeDocumentId;
+      const newDims: CanvasDimensions = {
+        width: options.width,
+        height: options.height,
+        dpi: options.dpi || curDims.dpi,
       };
 
-      const activeGrid = documentStore.getActiveTileGrid();
-      if (hasPagedTilesForLayers(activeGrid, layersRef.current)) {
-        void hydratePagedTilesForLayers(activeGrid, layersRef.current, false)
-          .catch((err) => {
-            console.warn('[ResizeCanvas] Failed hydrating paged tiles before resize:', err);
-          })
-          .then(executeResize);
-      } else {
-        executeResize();
+      const beforeDims: CanvasDimensions = { ...curDims };
+      const beforePersp = storeState.perspectiveRuler
+        ? {
+            ...storeState.perspectiveRuler,
+            grid: { ...storeState.perspectiveRuler.grid },
+            vps: storeState.perspectiveRuler.vps.map((vp) => ({ ...vp })),
+          }
+        : null;
+      const beforeStraight = storeState.straightRuler
+        ? { ...storeState.straightRuler }
+        : null;
+      const beforeSelection = cloneSelectionForHistory(getSelection?.() ?? null);
+
+      const useNativeResize = isNativeCanvasActive() && Boolean(activeId);
+      const resizeRes = useNativeResize
+        ? undefined
+        : (resizeCanvas(newDims, options) as CanvasResizeResult | void);
+
+      const scaleContent = resizeRes ? resizeRes.scaleContent : Boolean(options.scaleContent);
+      let offsetX = resizeRes ? resizeRes.offsetX : 0;
+      let offsetY = resizeRes ? resizeRes.offsetY : 0;
+      if (useNativeResize && !scaleContent) {
+        const anchor = options.anchor || 'center';
+        const dw = newDims.width - curDims.width;
+        const dh = newDims.height - curDims.height;
+        if (anchor.includes('left')) offsetX = 0;
+        else if (anchor.includes('right')) offsetX = dw;
+        else offsetX = Math.round(dw / 2);
+        if (anchor.includes('top')) offsetY = 0;
+        else if (anchor.includes('bottom')) offsetY = dh;
+        else offsetY = Math.round(dh / 2);
       }
+
+      if (useNativeResize && activeId) {
+        void resizeNativeCanvas({
+          docId: activeId,
+          dimensions: newDims,
+          offsetX,
+          offsetY,
+          scaleContent,
+          bgHex: options.backgroundColor || '#ffffff',
+          recordHistory: true,
+        });
+      }
+
+      if (clearSelectionWithoutHistory) {
+        clearSelectionWithoutHistory();
+      } else {
+        onDeselectAfterPaste?.();
+      }
+
+      const scaleX = resizeRes ? resizeRes.scaleX : newDims.width / Math.max(1, curDims.width);
+      const scaleY = resizeRes ? resizeRes.scaleY : newDims.height / Math.max(1, curDims.height);
+      const afterPersp = transformPerspectiveRulerForResize(
+        beforePersp,
+        scaleContent,
+        offsetX,
+        offsetY,
+        scaleX,
+        scaleY
+      );
+      const afterStraight = transformStraightRulerForResize(
+        beforeStraight,
+        scaleContent,
+        offsetX,
+        offsetY,
+        scaleX,
+        scaleY
+      );
+
+      documentStoreActions.setDimensions(newDims, activeId);
+      if (beforePersp) {
+        documentStoreActions.setPerspectiveRuler(afterPersp, { recordHistory: false });
+      }
+      if (beforeStraight) {
+        documentStoreActions.setStraightRuler(afterStraight, { recordHistory: false });
+      }
+      documentStoreActions.markDocumentDirty(activeId, true);
+
+      pendingFitDimsRef.current = newDims;
+      needsAdaptiveFitRef.current = true;
+      resetZoomAndCenter(newDims);
+
+      pushHistoryStep(
+        'canvas-resize',
+        scaleContent
+          ? t('Resize Canvas ({width} × {height})', {
+              width: newDims.width,
+              height: newDims.height,
+            })
+          : t('Crop / Resize Canvas ({width} × {height})', {
+              width: newDims.width,
+              height: newDims.height,
+            }),
+        null,
+        null,
+        activeLayerId || layersRef.current[0]?.id || '',
+        { x: 0, y: 0, width: newDims.width, height: newDims.height },
+        resizeRes?.tileDeltas,
+        undefined,
+        undefined,
+        undefined,
+        false,
+        resizeRes?.layerTreeDelta,
+        {
+          beforeDimensions: beforeDims,
+          afterDimensions: { ...newDims },
+          ...(beforePersp
+            ? { beforePerspectiveRuler: beforePersp, afterPerspectiveRuler: afterPersp }
+            : {}),
+          ...(beforeStraight
+            ? { beforeStraightRuler: beforeStraight, afterStraightRuler: afterStraight }
+            : {}),
+          ...(beforeSelection ? { beforeSelection, afterSelection: null } : {}),
+        }
+      );
+
+      if (multiplayerService.isConnected()) {
+        multiplayerService.sendCanvasResize(newDims, options);
+      }
+      showToast(
+        t('Canvas resized to {width} × {height} px', {
+          width: newDims.width,
+          height: newDims.height,
+        })
+      );
     },
     [
       activeLayerId,
@@ -689,13 +660,6 @@ export function useDocumentLifecycle({
     }
     if (prev.offloadInactiveTabs !== newSettings.offloadInactiveTabs) {
       documentStore.setOffloadInactiveUndoOnSwitch(newSettings.offloadInactiveTabs);
-    }
-    if (
-      prev.renderBackend !== newSettings.renderBackend ||
-      prev.gpuPowerPreference !== newSettings.gpuPowerPreference ||
-      prev.gpuBrushAcceleration !== newSettings.gpuBrushAcceleration
-    ) {
-      WebGlBrushEngine.getInstance().reconfigureFromPerformance();
     }
     if (
       prev.gpuPowerPreference !== newSettings.gpuPowerPreference ||
@@ -814,13 +778,22 @@ export function useDocumentLifecycle({
           openedExt === '.csp' ||
           openedExt === '.lip' ||
           openedExt === '.psd' ||
-          openedExt === '.psb';
+          openedExt === '.psb' ||
+          openedExt === '.png' ||
+          openedExt === '.jpg' ||
+          openedExt === '.jpeg' ||
+          openedExt === '.webp' ||
+          openedExt === '.bmp' ||
+          openedExt === '.gif' ||
+          openedExt === '.ico' ||
+          openedExt === '.tif' ||
+          openedExt === '.tiff';
 
         let doc: LoadedDocument;
         let openedDirectlyInRust = false;
 
         if (isNativeCanvasActive() && isNativeZeroCopyFormat) {
-          // Phase 2 Zero-Copy Rust Hydration: parses .ink / .clip / .psd directly into
+          // Phase 6 Zero-Copy Rust Hydration: parses .ink / .clip / .psd / WIC raster images directly into
           // crates/ink-engine SparseLayerGrid and returns ONLY compact metadata + 64x64 thumbnails!
           const nativeRes = realDiskPath
             ? await openNativeDocumentFromPath(newDocId, realDiskPath)
@@ -842,7 +815,8 @@ export function useDocumentLifecycle({
             workTimeMs: nativeRes.doc.workTimeMs,
           };
         } else {
-          doc = await openFile(file);
+          doc = await openFile(file, newDocId);
+          openedDirectlyInRust = isNativeCanvasActive();
         }
 
         const initialSavedInfo =
@@ -1115,139 +1089,55 @@ export function useDocumentLifecycle({
   const handleRestoreCrashedSession = useCallback(
     async (session: CrashedSessionInfo) => {
       try {
-        if (isNativeCanvasActive()) {
-          // Phase 2 Zero-Copy Rust Recovery: replays INKG v1 snapshot + TD v1 WAL directly in Rust!
-          const restoredMeta = await nativeRecoveryRestore(
-            session.session_id,
-            session.session_id
-          );
-          const restoredLayers = restoredMeta.layers.map(fromNativeLayerNodeMeta);
-          const restoredDims: CanvasDimensions = restoredMeta.dimensions;
-          loadDocument(
-            {
-              name: restoredMeta.name,
-              dimensions: restoredDims,
-              colorMode: restoredMeta.colorMode,
-              layers: restoredLayers,
-            },
-            session.session_id,
-            true
-          );
-          if (restoredMeta.activeLayerId) {
-            setActiveLayerId(restoredMeta.activeLayerId);
-          }
-          documentStoreActions.setDimensions(restoredDims);
-          documentStoreActions.setColorMode(restoredMeta.colorMode);
-          documentStoreActions.setDocumentName(restoredMeta.name);
-          const restoredWorkTimeMs = sanitizeWorkTimeMs(restoredMeta.workTimeMs);
-          artworkTimeTracker.initDocument(session.session_id, restoredWorkTimeMs);
-          const restoredDoc: DocumentTab = {
-            id: session.session_id,
+        // Phase 6 Zero-Copy Rust Recovery: replays INKG v1 snapshot + TD v1 WAL directly in Rust!
+        const restoredMeta = await nativeRecoveryRestore(
+          session.session_id,
+          session.session_id
+        );
+        const restoredLayers = restoredMeta.layers.map(fromNativeLayerNodeMeta);
+        const restoredDims: CanvasDimensions = restoredMeta.dimensions;
+        loadDocument(
+          {
             name: restoredMeta.name,
-            isDirty: true,
             dimensions: restoredDims,
             colorMode: restoredMeta.colorMode,
             layers: restoredLayers,
-            activeLayerId: restoredMeta.activeLayerId || restoredLayers[0]?.id || '',
-            workTimeMs: restoredWorkTimeMs,
-          };
-          documentStoreActions.setDocuments((prev) => {
-            const filtered = prev.filter((d) => d.id !== session.session_id);
-            return [restoredDoc, ...filtered];
-          });
-          documentStoreActions.setActiveDocumentId(session.session_id);
-          uiStoreActions.setAppView('workspace');
-          needsAdaptiveFitRef.current = true;
-          pendingFitDimsRef.current = restoredDims;
-          resetZoomAndCenter(restoredDims);
-          uiStoreActions.setRecoveryModal(false);
-          uiStoreActions.setCrashedSessions((prev) =>
-            prev.filter((s) => s.session_id !== session.session_id)
-          );
-          showToast(t('Restored "{name}"', { name: restoredMeta.name }));
-          return;
-        }
-
-        const replayData = await recoveryService.loadSessionData(session.session_id);
-        const restoredSession = documentStore.getOrCreateSession(session.session_id);
-        const { manifest, replayedStrokesCount, replayedMutationsCount } =
-          recoveryService.replaySessionData(replayData, restoredSession.tileGrid);
-
-        const restoredDims: CanvasDimensions = {
-          width: manifest.width,
-          height: manifest.height,
-          dpi: manifest.dpi,
-        };
-
-        loadDocument(
-          {
-            name: manifest.documentName,
-            dimensions: restoredDims,
-            colorMode: manifest.colorMode,
-            layers: manifest.layers,
           },
           session.session_id,
           true
         );
-        if (manifest.activeLayerId) {
-          setActiveLayerId(manifest.activeLayerId);
+        if (restoredMeta.activeLayerId) {
+          setActiveLayerId(restoredMeta.activeLayerId);
         }
-
         documentStoreActions.setDimensions(restoredDims);
-        documentStoreActions.setColorMode(manifest.colorMode);
-        documentStoreActions.setDocumentName(manifest.documentName);
-
-        const restoredWorkTimeMs = sanitizeWorkTimeMs(manifest.workTimeMs);
+        documentStoreActions.setColorMode(restoredMeta.colorMode);
+        documentStoreActions.setDocumentName(restoredMeta.name);
+        const restoredWorkTimeMs = sanitizeWorkTimeMs(restoredMeta.workTimeMs);
         artworkTimeTracker.initDocument(session.session_id, restoredWorkTimeMs);
-        if (manifest.timelapse) {
-          await globalTimelapseManager
-            .restoreFromScratchDisk(session.session_id, manifest.timelapse, restoredDims)
-            .catch(console.warn);
-        }
         const restoredDoc: DocumentTab = {
           id: session.session_id,
-          name: manifest.documentName,
+          name: restoredMeta.name,
           isDirty: true,
           dimensions: restoredDims,
-          colorMode: manifest.colorMode,
-          layers: manifest.layers,
-          activeLayerId: manifest.activeLayerId || manifest.layers[0]?.id || '',
+          colorMode: restoredMeta.colorMode,
+          layers: restoredLayers,
+          activeLayerId: restoredMeta.activeLayerId || restoredLayers[0]?.id || '',
           workTimeMs: restoredWorkTimeMs,
         };
-
         documentStoreActions.setDocuments((prev) => {
           const filtered = prev.filter((d) => d.id !== session.session_id);
           return [restoredDoc, ...filtered];
         });
         documentStoreActions.setActiveDocumentId(session.session_id);
         uiStoreActions.setAppView('workspace');
-
         needsAdaptiveFitRef.current = true;
         pendingFitDimsRef.current = restoredDims;
         resetZoomAndCenter(restoredDims);
-        resetHistory(session.session_id);
-
-        pushHistoryStep(
-          'initial',
-          t('Session restored from crash'),
-          null,
-          null,
-          manifest.activeLayerId || manifest.layers[0]?.id || ''
-        );
-
-        restoredSession.tileGrid.notifyChange(true);
-
         uiStoreActions.setRecoveryModal(false);
         uiStoreActions.setCrashedSessions((prev) =>
           prev.filter((s) => s.session_id !== session.session_id)
         );
-        showToast(
-          t('Restored "{name}" ({strokes} strokes, {mutations} mutations recovered)', {
-            name: manifest.documentName,
-            strokes: replayedStrokesCount,
-            mutations: replayedMutationsCount,
-          })
-        );
+        showToast(t('Restored "{name}"', { name: restoredMeta.name }));
       } catch (err: unknown) {
         console.error('[Recovery] Restore error:', err);
         const msg = err instanceof Error ? err.message : String(err);
@@ -1258,7 +1148,7 @@ export function useDocumentLifecycle({
         });
       }
     },
-    [loadDocument, resetHistory, resetZoomAndCenter, showToast, pushHistoryStep, setActiveLayerId]
+    [loadDocument, resetZoomAndCenter, showToast, setActiveLayerId]
   );
 
   const handleDiscardCrashedSession = useCallback(
@@ -1399,9 +1289,6 @@ export function useDocumentLifecycle({
         dimensions: docStoreState.dimensions,
         colorMode: docStoreState.colorMode,
         layers: liveLayers,
-        tileGrid:
-          (curDocId ? documentStore.getSession(curDocId)?.tileGrid : undefined) ??
-          documentStore.getActiveTileGrid(),
         getEffectiveOpacity: (layer) => computeEffectiveOpacityForLayers(liveLayers, layer),
         isLayerEffectivelyVisible: (layer) => computeLayerVisibleForLayers(liveLayers, layer),
         tabId: curDocId || undefined,
@@ -1434,8 +1321,6 @@ export function useDocumentLifecycle({
         const docSavedInfo = isActive
           ? storeState.savedFileInfo ?? targetDoc.savedFileInfo ?? null
           : targetDoc.savedFileInfo ?? null;
-        const docTileGrid =
-          documentStore.getSession(docId)?.tileGrid ?? documentStore.getActiveTileGrid();
         const cleanNameForSave = sanitizeDocumentStem(
           docSavedInfo?.name || targetDoc.name,
           'Untitled'
@@ -1453,7 +1338,6 @@ export function useDocumentLifecycle({
           dimensions: docDims,
           colorMode: docColorMode,
           layers: docLayers,
-          tileGrid: docTileGrid,
           getEffectiveOpacity: (layer) => computeEffectiveOpacityForLayers(docLayers, layer),
           isLayerEffectivelyVisible: (layer) => computeLayerVisibleForLayers(docLayers, layer),
           tabId: docId,
@@ -1987,8 +1871,8 @@ export const DocumentLifecycleManager: React.FC<DocumentLifecycleManagerProps> =
 
     useEffect(() => {
       performanceManager.registerMemoryHooks({
-        getActiveTileBytes: () => documentStore.getTotalActiveTileBytes(),
-        getTileBudgetBytes: () => documentStore.getTileBudgetBytes(),
+        getActiveTileBytes: () => 0,
+        getTileBudgetBytes: () => (useUiStore.getState().appSettings.tileMemoryBudgetMb || 1024) * 1024 * 1024,
         getUndoStats: () => documentStore.getUndoMemoryStats(),
         getActiveSessionIds: () => documentStore.getActiveSessionIds(),
         purgeTiles: async () => {
@@ -1998,7 +1882,11 @@ export const DocumentLifecycleManager: React.FC<DocumentLifecycleManagerProps> =
           return documentStore.purgeTileMemory();
         },
         purgeUndo: () => documentStore.purgeUndoMemory(),
-        flushBrushGpuCaches: () => WebGlBrushEngine.getInstance().releaseCaches(),
+        flushBrushGpuCaches: () => {
+          if (isNativeCanvasActive()) {
+            void flushNativeGpuPool();
+          }
+        },
       });
 
       let cancelled = false;
@@ -2020,7 +1908,6 @@ export const DocumentLifecycleManager: React.FC<DocumentLifecycleManagerProps> =
               documentStore.setTileBudgetMb(next.tileMemoryBudgetMb || 1024);
               documentStore.setSharedUndoRamStepsBudget(next.undoRamSteps || 15);
               documentStore.setOffloadInactiveUndoOnSwitch(next.offloadInactiveTabs);
-              WebGlBrushEngine.getInstance().reconfigureFromPerformance();
             }
             void performanceManager.syncDesktopBackendConfig(next);
           })
@@ -2173,54 +2060,23 @@ export const DocumentLifecycleManager: React.FC<DocumentLifecycleManagerProps> =
       const initDoc = st.documents.find((d) => d.id === activeDocumentId);
       if (!initDoc) return;
 
-      recoveryService.initSession(
-        activeDocumentId,
-        () => {
-          const cur = recoveryStateRef.current;
-          const doc = cur.documents.find((d) => d.id === activeDocumentId);
-          return {
-            sessionId: activeDocumentId,
-            documentName: doc?.name || cur.documentName || 'Untitled Document',
-            width: cur.dimensions.width || doc?.dimensions.width || 1920,
-            height: cur.dimensions.height || doc?.dimensions.height || 1080,
-            dpi: cur.dimensions.dpi || doc?.dimensions.dpi || 600,
-            colorMode: cur.colorMode || doc?.colorMode || 'color',
-            layers: cur.layers.length > 0 ? cur.layers : doc?.layers || [],
-            activeLayerId: cur.activeLayerId || doc?.activeLayerId || '',
-            timestamp: Date.now(),
-            workTimeMs: artworkTimeTracker.getWorkTimeMs(activeDocumentId),
-            timelapse: globalTimelapseManager.getRecoveryMetadata(activeDocumentId),
-          };
-        },
-        async () => {
-          const cur = recoveryStateRef.current;
-          const doc = cur.documents.find((d) => d.id === activeDocumentId);
-          const targetLayerId = cur.activeLayerId || doc?.activeLayerId;
-          const dims = cur.dimensions || doc?.dimensions;
-          if (!targetLayerId || !dims || dims.width <= 0 || dims.height <= 0) return null;
-          try {
-            const thumbW = 120;
-            const thumbH = Math.max(
-              68,
-              Math.round((dims.height / Math.max(1, dims.width)) * thumbW)
-            );
-            const dataUrl = documentStore
-              .getActiveTileGrid()
-              .generateThumbnail(targetLayerId, thumbW, thumbH, dims);
-            const commaIdx = dataUrl.indexOf(',');
-            if (commaIdx < 0) return null;
-            const b64 = dataUrl.slice(commaIdx + 1);
-            const binStr = atob(b64);
-            const bytes = new Uint8Array(binStr.length);
-            for (let i = 0; i < binStr.length; i++) {
-              bytes[i] = binStr.charCodeAt(i);
-            }
-            return bytes;
-          } catch {
-            return null;
-          }
-        }
-      );
+      recoveryService.initSession(activeDocumentId, () => {
+        const cur = recoveryStateRef.current;
+        const doc = cur.documents.find((d) => d.id === activeDocumentId);
+        return {
+          sessionId: activeDocumentId,
+          documentName: doc?.name || cur.documentName || 'Untitled Document',
+          width: cur.dimensions.width || doc?.dimensions.width || 1920,
+          height: cur.dimensions.height || doc?.dimensions.height || 1080,
+          dpi: cur.dimensions.dpi || doc?.dimensions.dpi || 600,
+          colorMode: cur.colorMode || doc?.colorMode || 'color',
+          layers: cur.layers.length > 0 ? cur.layers : doc?.layers || [],
+          activeLayerId: cur.activeLayerId || doc?.activeLayerId || '',
+          timestamp: Date.now(),
+          workTimeMs: artworkTimeTracker.getWorkTimeMs(activeDocumentId),
+          timelapse: globalTimelapseManager.getRecoveryMetadata(activeDocumentId),
+        };
+      });
     }, [activeDocumentId]);
 
     // 5. Keep active document tab's metadata (layers, activeLayerId, dimensions, colorMode) in sync
@@ -2350,20 +2206,11 @@ export const DocumentLifecycleManager: React.FC<DocumentLifecycleManagerProps> =
       lastTrackedLayersRef.current = { docId: activeDocumentId, layers };
     }, [activeDocumentId, isWorkspaceTimeTrackable, layers]);
 
-    // Detect genuine canvas pixel/tile mutations (strokes, undo/redo, paste, filters, tonal edits, fills)
+    // Detect genuine native Rust canvas pixel/stroke mutations (strokes, undo/redo, paste, filters, tonal edits, fills)
     useEffect(() => {
       if (!isWorkspaceTimeTrackable || !activeDocumentId) return;
-      const tileGrid = documentStore.getSession(activeDocumentId)?.tileGrid;
-      if (!tileGrid || typeof tileGrid.subscribe !== 'function') return;
-
-      let lastContentVersion =
-        typeof tileGrid.getContentVersion === 'function' ? tileGrid.getContentVersion() : 0;
-
-      return tileGrid.subscribe(() => {
-        if (typeof tileGrid.getContentVersion !== 'function') return;
-        const nextVersion = tileGrid.getContentVersion();
-        if (nextVersion !== lastContentVersion) {
-          lastContentVersion = nextVersion;
+      return subscribeNativeStrokeCommitted((ev) => {
+        if (!ev.docId || ev.docId === activeDocumentId) {
           artworkTimeTracker.recordArtworkAction(activeDocumentId);
         }
       });

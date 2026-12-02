@@ -430,16 +430,10 @@ export function cloneComicFrames(frames: ComicFrame[]): ComicFrame[] {
 }
 
 export function cloneMaskCanvasForHistory(
-  canvas: HTMLCanvasElement | undefined
+  _canvas: HTMLCanvasElement | undefined
 ): HTMLCanvasElement | undefined {
-  if (!canvas || typeof document === 'undefined') return canvas;
-  const copy = document.createElement('canvas');
-  copy.width = canvas.width;
-  copy.height = canvas.height;
-  const ctx = copy.getContext('2d');
-  if (!ctx) return canvas;
-  ctx.drawImage(canvas, 0, 0);
-  return copy;
+  // Phase 6: Layer masks live exclusively in Rust crates/ink-engine (zero DOM mask canvases).
+  return undefined;
 }
 
 export function cloneLayerItemForHistory(

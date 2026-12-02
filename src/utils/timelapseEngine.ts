@@ -22,8 +22,6 @@ import {
   TimelapseExportResolution,
   TimelapseQualityPreset,
 } from '../types/editor';
-import { ViewportCompositor } from './compositor';
-import { SparseTileGrid } from './tileEngine';
 import { canvasToBlob, TimelapsePersistenceProvider } from './saveManager';
 import {
   captureNativeTimelapseFrame,
@@ -32,7 +30,7 @@ import {
 import {
   captureNativeAppWindowToCanvas,
   computeCanvasViewDimensions,
-  renderCanvasViewToCanvas,
+  renderNativeCanvasViewToCanvas,
   TimelapseLiveCaptureContext,
 } from './timelapseCanvasView';
 import {
@@ -352,35 +350,6 @@ export function computeMediaRecorderBitrate(
   return Math.round(baseByRes * fpsFactor * qualityFactor);
 }
 
-function buildVisualSignature(
-  captureArea: TimelapseCaptureArea,
-  layers: LayerItem[],
-  dimensions: CanvasDimensions,
-  tileGrid: SparseTileGrid,
-  liveCtx?: TimelapseLiveCaptureContext
-): string {
-  const contentVer =
-    typeof tileGrid.getContentVersion === 'function' ? tileGrid.getContentVersion() : 0;
-  const gridEpoch = typeof tileGrid.getGridEpoch === 'function' ? tileGrid.getGridEpoch() : 0;
-  let layerSig = '';
-  for (let i = 0; i < layers.length; i++) {
-    const l = layers[i];
-    layerSig += `${l.id}:${l.visible ? 1 : 0}:${l.opacity}:${l.blendMode}:${l.clipped ? 1 : 0}:${l.parentId ?? ''}:${l.maskVersion ?? 0};`;
-  }
-  let viewSig = '';
-  if (captureArea === 'canvas-view' && liveCtx?.camera) {
-    const c = liveCtx.camera;
-    const vw = liveCtx.viewportElement?.clientWidth ?? 0;
-    const vh = liveCtx.viewportElement?.clientHeight ?? 0;
-    viewSig = `|cv:${vw}x${vh}:${Math.round(c.pan.x)},${Math.round(c.pan.y)},${c.zoom.toFixed(3)},${Math.round(c.rotation)},${c.flipX ? 1 : 0},${c.flipY ? 1 : 0}:${liveCtx.valueCheckEnabled ? 1 : 0}`;
-  } else if (captureArea === 'app-window') {
-    const ww = typeof window !== 'undefined' ? window.innerWidth : 0;
-    const wh = typeof window !== 'undefined' ? window.innerHeight : 0;
-    viewSig = `|aw:${ww}x${wh}:${Date.now() >> 8}`;
-  }
-  return `${captureArea}|${dimensions.width}x${dimensions.height}|${gridEpoch}:${contentVer}|${layerSig}${viewSig}`;
-}
-
 function scheduleIdleYield(timeoutMs = 180): Promise<void> {
   return new Promise<void>((resolve) => {
     const g = globalThis as unknown as {
@@ -397,7 +366,6 @@ function scheduleIdleYield(timeoutMs = 180): Promise<void> {
 interface TrailingCaptureArgs {
   layers: LayerItem[];
   dimensions: CanvasDimensions;
-  tileGrid: SparseTileGrid;
   liveCtx?: TimelapseLiveCaptureContext;
 }
 
@@ -1241,7 +1209,6 @@ export class TimelapseRecorderManager {
         documentId,
         latest.layers,
         latest.dimensions,
-        latest.tileGrid,
         false,
         latest.liveCtx
       );
@@ -1249,15 +1216,14 @@ export class TimelapseRecorderManager {
   }
 
   /**
-   * Captures a throttled, deduplicated, off-frame WebP/JPEG keyframe according to the selected
-   * capture area (`artwork`, `canvas-view`, `app-window`) and capture resolution (`720p`..`4k`),
-   * offloading immediately to external persistent storage.
+   * Captures a throttled, off-frame keyframe according to the selected capture area
+   * (`artwork`, `canvas-view`, `app-window`) and capture resolution (`720p`..`4k`),
+   * offloading immediately to external persistent storage via Rust `ink-engine`.
    */
   public async captureKeyframe(
     documentId: string,
     layers: LayerItem[],
     dimensions: CanvasDimensions,
-    tileGrid: SparseTileGrid,
     force = false,
     liveCtx?: TimelapseLiveCaptureContext
   ): Promise<boolean> {
@@ -1272,12 +1238,11 @@ export class TimelapseRecorderManager {
       if (cleanName) sess.documentName = cleanName;
     }
 
-    // Never compete with active stylus/pointer strokes — defer cleanly to trailing capture!
     if (!force && liveCtx?.isDrawingActive?.()) {
       this.scheduleTrailingCapture(
         documentId,
         sess,
-        { layers, dimensions, tileGrid, liveCtx },
+        { layers, dimensions, liveCtx },
         Math.max(120, this.minIntervalMs)
       );
       return false;
@@ -1292,21 +1257,9 @@ export class TimelapseRecorderManager {
       this.scheduleTrailingCapture(
         documentId,
         sess,
-        { layers, dimensions, tileGrid, liveCtx },
+        { layers, dimensions, liveCtx },
         waitMs
       );
-      return false;
-    }
-
-    // Fast duplicate check so no-op steps skip encoding and disk I/O completely
-    const visualSig = buildVisualSignature(
-      sess.captureArea,
-      layers,
-      dimensions,
-      tileGrid,
-      liveCtx
-    );
-    if (!force && sess.lastCaptureSig === visualSig) {
       return false;
     }
 
@@ -1317,32 +1270,26 @@ export class TimelapseRecorderManager {
     let run: Promise<boolean> | null = null;
     run = (async (): Promise<boolean> => {
       try {
-        // Yield out of the synchronous stroke commit frame so drawing latency stays 0ms
         if (!force) {
           await scheduleIdleYield(160);
           if (this.sessions.get(documentId) !== sess || sess.generation !== gen || !sess.enabled) {
             return false;
           }
-          // If the artist immediately started another stroke before idle ran, defer again
           if (liveCtx?.isDrawingActive?.()) {
             this.scheduleTrailingCapture(
               documentId,
               sess,
-              { layers, dimensions, tileGrid, liveCtx },
+              { layers, dimensions, liveCtx },
               Math.max(140, this.minIntervalMs)
             );
             return false;
           }
         }
 
-        if (!this.captureCanvas) {
-          this.captureCanvas = document.createElement('canvas');
-        }
-
         const maxCaptureDim = captureResolutionToMaxDim(sess.captureResolution);
         const area = sess.captureArea;
 
-        // Phase 2 Native Rust Artwork Timelapse Capture: renders downscaled PNG straight from
+        // Native Rust Artwork Timelapse Capture: renders downscaled PNG straight from
         // crates/ink-engine tiles directly into src-tauri/src/timelapse.rs (ZERO JS pixel IPC!)
         if (isNativeCanvasActive() && area === 'artwork') {
           const idx = sess.nextIndex;
@@ -1358,7 +1305,6 @@ export class TimelapseRecorderManager {
           }
           if (nativeRes) {
             sess.nextIndex = idx + 1;
-            sess.lastCaptureSig = visualSig;
             sess.updatedAt = now;
             const entry: TimelapseFrameEntry = {
               id: `tl-${sess.recordingId}-${idx}`,
@@ -1379,6 +1325,11 @@ export class TimelapseRecorderManager {
             this.notify();
             return true;
           }
+          return false;
+        }
+
+        if (!this.captureCanvas) {
+          this.captureCanvas = document.createElement('canvas');
         }
 
         let outW = 0;
@@ -1409,43 +1360,33 @@ export class TimelapseRecorderManager {
             const cvDims = computeCanvasViewDimensions(vpW, vpH, maxCaptureDim);
             this.captureCanvas.width = cvDims.width;
             this.captureCanvas.height = cvDims.height;
-            const rendered = renderCanvasViewToCanvas(
+            const rendered = await renderNativeCanvasViewToCanvas(
               this.captureCanvas,
-              layers,
+              documentId,
               dimensions,
-              tileGrid,
               vpW,
               vpH,
               cam,
+              maxCaptureDim,
               {
                 showCheckerboard: liveCtx?.showCheckerboard,
                 valueCheckEnabled: liveCtx?.valueCheckEnabled,
                 matteColor: liveCtx?.matteColor,
               }
             );
+            if (this.sessions.get(documentId) !== sess || sess.generation !== gen) {
+              return false;
+            }
             if (rendered) {
               outW = cvDims.width;
               outH = cvDims.height;
-              capturedAreaUsed = area === 'app-window' ? 'canvas-view' : 'canvas-view';
+              capturedAreaUsed = 'canvas-view';
             }
           }
         }
 
-        // Default or fallback: optimized Artwork only LOD capture
         if (outW === 0) {
-          const scale = Math.min(1, maxCaptureDim / Math.max(dimensions.width, dimensions.height));
-          outW = Math.max(2, Math.round((dimensions.width * scale) / 2) * 2);
-          outH = Math.max(2, Math.round((dimensions.height * scale) / 2) * 2);
-          this.captureCanvas.width = outW;
-          this.captureCanvas.height = outH;
-          ViewportCompositor.renderLowResPreview(
-            this.captureCanvas,
-            layers,
-            dimensions,
-            tileGrid,
-            { showCheckerboard: false }
-          );
-          capturedAreaUsed = 'artwork';
+          return false;
         }
 
         const encodeQuality = maxCaptureDim >= 2560 ? 0.80 : 0.82;
@@ -1466,7 +1407,6 @@ export class TimelapseRecorderManager {
         }
 
         const idx = sess.nextIndex++;
-        sess.lastCaptureSig = visualSig;
         sess.updatedAt = now;
 
         const entry: TimelapseFrameEntry = {

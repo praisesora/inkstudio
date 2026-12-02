@@ -1,7 +1,12 @@
 ﻿import { Unzlib, inflateSync } from 'fflate';
 import { BlendMode, LoadedDocument } from '../types/editor';
-import { isNativeRustAvailable, parseClipNative } from './nativeBackend';
-import { SparseTileGrid, TILE_SIZE, TILE_PIXELS } from './tileEngine';
+import {
+  fromNativeLayerNodeMeta,
+  openNativeDocumentBytes,
+} from './nativeEngineBridge';
+
+const TILE_SIZE = 256;
+const TILE_PIXELS = TILE_SIZE * TILE_SIZE;
 
 const MAX_CANVAS_DIM = 32768;
 const MAX_BLOCKS_PER_LAYER = 16384; // 128x128 tiles = 32768x32768 px
@@ -755,12 +760,16 @@ export function decodeCspTileToRgba(
 export async function parseCspFile(
   buffer: ArrayBuffer,
   fileName: string,
-  targetGrid?: SparseTileGrid
+  docId?: string
 ): Promise<LoadedDocument> {
-  if (!isNativeRustAvailable()) {
-    throw new Error(
-      'Parsing .clip/.csp files requires the native desktop Rust backend (WASM sql.js was removed).'
-    );
-  }
-  return await parseClipNative(buffer, fileName, targetGrid);
+  const targetDocId = docId || `doc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  const nativeRes = await openNativeDocumentBytes(targetDocId, fileName, new Uint8Array(buffer));
+  return {
+    name: nativeRes.doc.name || fileName.replace(/\.[^/.]+$/, ''),
+    dimensions: nativeRes.doc.dimensions,
+    colorMode: nativeRes.doc.colorMode,
+    layers: nativeRes.doc.layers.map(fromNativeLayerNodeMeta),
+    previewDataUrl: nativeRes.previewDataUrl ?? nativeRes.doc.previewDataUrl ?? undefined,
+    workTimeMs: nativeRes.doc.workTimeMs,
+  };
 }

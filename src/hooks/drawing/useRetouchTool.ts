@@ -6,16 +6,12 @@ import type {
   LayerItem,
   Point2D,
 } from '../../types/editor';
-import {
-  RetouchStrokeSession,
-  applyRetouchStrokeSegment,
-  createRetouchStrokeSession,
-} from '../../utils/retouchEngine';
-import { detectWhitePaperGround } from '../../utils/spectralPigmentEngine';
-import { createSelectionMask } from '../../utils/tonalEngine';
 import { documentStore } from '../../utils/documentStore';
-import { TileFormat } from '../../utils/tileEngine';
-import { multiplayerService } from '../../services/multiplayerService';
+import {
+  nativeRetouchCancel,
+  nativeRetouchCommit,
+  nativeRetouchStep,
+} from '../../utils/nativeEngineBridge';
 import { toolStoreActions, useToolStore } from '../../stores';
 import { t } from '../../i18n';
 import type { PushHistoryStepFn } from './types';
@@ -51,27 +47,13 @@ export interface UseRetouchToolResult {
   handleRetouchPointerUp: (e: React.PointerEvent<HTMLElement>) => boolean;
 }
 
-const MODE_LABELS: Record<string, string> = {
-  smudge: 'Smudge',
-  blur: 'Blur',
-  dodge: 'Dodge',
-  burn: 'Burn',
-  'clone-stamp': 'Clone Stamp',
-};
-
 export function useRetouchTool({
-  dimensions,
-  colorMode,
-  layers,
   activeLayer,
   activeLayerId,
-  selection,
   flushPendingHistoryTasks,
   isLayerEffectivelyVisible,
-  getEffectiveOpacity,
   getCanvasCoords,
   updateLayerThumbnail,
-  pushHistoryStep,
   showToast,
 }: UseRetouchToolParams): UseRetouchToolResult {
   const cloneAnchor = useToolStore((s) => s.cloneSourceAnchor);
@@ -91,33 +73,75 @@ export function useRetouchTool({
   );
 
   const isActiveRef = useRef<boolean>(false);
-  const sessionRef = useRef<RetouchStrokeSession | null>(null);
+  const lastPtRef = useRef<Point2D | null>(null);
   const alignedOffsetRef = useRef<Point2D | null>(null);
+  const activeOffsetRef = useRef<Point2D | null>(null);
   const cloneAnchorRef = useRef<Point2D | null>(null);
   cloneAnchorRef.current = cloneAnchor;
   const isPickingRef = useRef<boolean>(false);
   isPickingRef.current = isPickingCloneSource;
+  const stepChainRef = useRef<Promise<unknown>>(Promise.resolve());
 
   useEffect(() => {
     let prevTool = useToolStore.getState().tool;
     return useToolStore.subscribe(() => {
       const curTool = useToolStore.getState().tool;
       if (prevTool === 'retouch' && curTool !== 'retouch') {
+        if (isActiveRef.current) {
+          isActiveRef.current = false;
+          void nativeRetouchCancel(documentStore.getActiveDocumentId());
+        }
         setIsPickingCloneSource(false);
         setLiveSamplePos(null);
       }
       prevTool = curTool;
     });
-  }, []);
+  }, [setIsPickingCloneSource]);
+
+  const queueNativeStep = useCallback(
+    (from: Point2D, to: Point2D, pressure: number, sourceOrigin: [number, number] | null) => {
+      const { retouchSettings, primaryColor } = useToolStore.getState();
+      const docId = documentStore.getActiveDocumentId();
+      const params = {
+        fromX: from.x,
+        fromY: from.y,
+        toX: to.x,
+        toY: to.y,
+        pressure: Math.max(0.05, Math.min(1, pressure || 1.0)),
+        sourceOrigin,
+        settings: {
+          kind: retouchSettings.mode,
+          size: retouchSettings.size,
+          hardness: Math.max(0, Math.min(1, retouchSettings.hardness / 100)),
+          strength: Math.max(0.01, Math.min(1, retouchSettings.strength / 100)),
+          usePressure: retouchSettings.usePressure,
+          smudgeFingerPainting: retouchSettings.smudgeFingerPainting,
+          fgColor: primaryColor || '#000000',
+          pigmentBlending: retouchSettings.pigmentBlending,
+          pigmentStrength: Math.max(0, Math.min(1, (retouchSettings.pigmentStrength ?? 100) / 100)),
+          tonalRange: retouchSettings.tonalRange,
+          protectTones: retouchSettings.protectTones,
+          spongeMode: retouchSettings.spongeMode ?? 'saturate',
+          cloneAligned: retouchSettings.cloneAligned,
+          cloneSampleMode: retouchSettings.cloneSampleMode,
+        },
+      };
+      stepChainRef.current = stepChainRef.current
+        .then(() => nativeRetouchStep(params, docId))
+        .catch(() => {});
+    },
+    []
+  );
 
   const handleRetouchPointerDown = useCallback(
     (e: React.PointerEvent<HTMLElement>, pt: Point2D): boolean => {
-      const { tool, retouchSettings, primaryColor } = useToolStore.getState();
+      const { tool, retouchSettings } = useToolStore.getState();
       if (tool !== 'retouch') return false;
       e.preventDefault();
 
-      // Alt+Click or armed Pick button sets Clone Stamp source point
-      if (retouchSettings.mode === 'clone-stamp' && (e.altKey || isPickingRef.current)) {
+      const needsCloneSource =
+        retouchSettings.mode === 'clone-stamp' || retouchSettings.mode === 'heal';
+      if (needsCloneSource && (e.altKey || isPickingRef.current)) {
         setCloneAnchor({ x: pt.x, y: pt.y });
         setLiveSamplePos(null);
         alignedOffsetRef.current = null;
@@ -136,164 +160,106 @@ export function useRetouchTool({
         return true;
       }
 
-      let cloneOffset: Point2D | null = null;
-      if (retouchSettings.mode === 'clone-stamp') {
+      let sourceOrigin: [number, number] | null = null;
+      activeOffsetRef.current = null;
+      if (needsCloneSource) {
         const anchor = cloneAnchorRef.current;
         if (!anchor) {
           showToast?.(t('Alt+Click on canvas (or click Pick Source) to set Clone Stamp origin'));
           return true;
         }
-        if (retouchSettings.cloneAligned && alignedOffsetRef.current) {
-          cloneOffset = { ...alignedOffsetRef.current };
-        } else {
-          cloneOffset = { x: anchor.x - pt.x, y: anchor.y - pt.y };
-          if (retouchSettings.cloneAligned) {
-            alignedOffsetRef.current = { ...cloneOffset };
-          }
+        const offset =
+          retouchSettings.cloneAligned && alignedOffsetRef.current
+            ? { ...alignedOffsetRef.current }
+            : { x: anchor.x - pt.x, y: anchor.y - pt.y };
+        if (retouchSettings.cloneAligned && !alignedOffsetRef.current) {
+          alignedOffsetRef.current = { ...offset };
         }
-        setLiveSamplePos({ x: pt.x + cloneOffset.x, y: pt.y + cloneOffset.y });
+        activeOffsetRef.current = offset;
+        sourceOrigin = [pt.x + offset.x, pt.y + offset.y];
+        setLiveSamplePos({ x: sourceOrigin[0], y: sourceOrigin[1] });
       }
 
       flushPendingHistoryTasks?.();
-      const grid = documentStore.getActiveTileGrid();
-      const isBg = activeLayerId === 'layer-bg' || activeLayerId.startsWith('layer-bg');
-      const isMono =
-        !isBg && (colorMode === 'monochrome' || activeLayer.expressionColor === 'monochrome');
-      const targetFormat: TileFormat = isMono ? 'monochrome-1bit' : 'color-32bit';
-      const selMask = selection
-        ? createSelectionMask(selection, dimensions.width, dimensions.height)
-        : null;
-
-      const session = createRetouchStrokeSession({
-        mode: retouchSettings.mode,
-        layerId: activeLayerId,
-        targetFormat,
-        alphaLock: Boolean(activeLayer.alphaLocked),
-        pigmentWhiteGround: detectWhitePaperGround(layers, activeLayerId, grid),
-        dimensions,
-        selectionMask: selMask,
-        cloneOffset,
-        visibleLayers: layers,
-        isLayerVisible: isLayerEffectivelyVisible,
-        getEffectiveOpacity,
-      });
-
-      sessionRef.current = session;
       isActiveRef.current = true;
+      lastPtRef.current = pt;
 
       try {
         (e.target as HTMLElement).setPointerCapture(e.pointerId);
       } catch {
-        // Ignore capture errors
+        // Ignore
       }
 
-      const dirty = applyRetouchStrokeSegment({
-        grid,
-        session,
-        pt,
-        pressure: e.pressure || 1.0,
-        settings: retouchSettings,
-        primaryColor,
-      });
-      if (dirty) {
-        grid.notifyChange(true);
-      }
+      queueNativeStep(pt, pt, e.pressure || 1.0, sourceOrigin);
       return true;
     },
     [
       activeLayer,
-      activeLayerId,
-      colorMode,
-      dimensions,
       flushPendingHistoryTasks,
-      getEffectiveOpacity,
       isLayerEffectivelyVisible,
-      layers,
-      selection,
+      queueNativeStep,
+      setCloneAnchor,
+      setIsPickingCloneSource,
       showToast,
     ]
   );
 
   const handleRetouchPointerMove = useCallback(
     (e: React.PointerEvent<HTMLElement>): boolean => {
-      const { tool, retouchSettings, primaryColor } = useToolStore.getState();
+      const { tool } = useToolStore.getState();
       if (tool !== 'retouch') return false;
-      if (!isActiveRef.current || !sessionRef.current) return true;
+      if (!isActiveRef.current || !lastPtRef.current) return true;
 
       const pt = getCanvasCoords(e);
-      const session = sessionRef.current;
-      const grid = documentStore.getActiveTileGrid();
+      const prev = lastPtRef.current;
+      lastPtRef.current = pt;
 
-      if (session.mode === 'clone-stamp' && session.cloneOffset) {
-        setLiveSamplePos({
-          x: pt.x + session.cloneOffset.x,
-          y: pt.y + session.cloneOffset.y,
-        });
+      let sourceOrigin: [number, number] | null = null;
+      if (activeOffsetRef.current) {
+        const sx = pt.x + activeOffsetRef.current.x;
+        const sy = pt.y + activeOffsetRef.current.y;
+        sourceOrigin = [sx, sy];
+        setLiveSamplePos({ x: sx, y: sy });
       }
 
-      const dirty = applyRetouchStrokeSegment({
-        grid,
-        session,
-        pt,
-        pressure: e.pressure || 1.0,
-        settings: retouchSettings,
-        primaryColor,
-      });
-      if (dirty) {
-        grid.notifyChange(true);
-      }
+      queueNativeStep(prev, pt, e.pressure || 1.0, sourceOrigin);
       return true;
     },
-    [getCanvasCoords]
+    [getCanvasCoords, queueNativeStep]
   );
 
   const handleRetouchPointerUp = useCallback(
     (e: React.PointerEvent<HTMLElement>): boolean => {
       const { tool } = useToolStore.getState();
       if (tool !== 'retouch' && !isActiveRef.current) return false;
-      if (!isActiveRef.current || !sessionRef.current) return tool === 'retouch';
+      if (!isActiveRef.current) return tool === 'retouch';
 
       try {
         if ((e.target as HTMLElement).hasPointerCapture?.(e.pointerId)) {
           (e.target as HTMLElement).releasePointerCapture(e.pointerId);
         }
       } catch {
-        // Ignore capture release errors
+        // Ignore
       }
 
       isActiveRef.current = false;
-      const session = sessionRef.current;
-      sessionRef.current = null;
+      lastPtRef.current = null;
+      activeOffsetRef.current = null;
       setLiveSamplePos(null);
 
-      if (session.dirtyRect && session.beforeSnapshot.size > 0) {
-        const grid = documentStore.getActiveTileGrid();
-        const tileDeltas = grid.computeDeltasFromSnapshot(
-          session.beforeSnapshot,
-          session.layerId,
-          session.dirtyRect
-        );
-        if (tileDeltas.length > 0) {
-          pushHistoryStep(
-            'retouch',
-            t(MODE_LABELS[session.mode] || 'Retouch'),
-            null,
-            null,
-            session.layerId,
-            session.dirtyRect,
-            tileDeltas
-          );
-          if (multiplayerService.isConnected()) {
-            multiplayerService.sendTileDeltas(tileDeltas, grid);
+      const docId = documentStore.getActiveDocumentId();
+      const layerId = activeLayerId;
+      stepChainRef.current = stepChainRef.current
+        .then(() => nativeRetouchCommit(docId))
+        .then((res) => {
+          if (res?.modified) {
+            updateLayerThumbnail(res.layerId || layerId, true);
           }
-          updateLayerThumbnail(session.layerId, true);
-        }
-      }
-
-      session.cloneSourceTileCache.clear();
+        })
+        .catch(() => {});
       return true;
     },
-    [pushHistoryStep, updateLayerThumbnail]
+    [activeLayerId, updateLayerThumbnail]
   );
 
   const cloneSourceIndicator: CloneSourceIndicator | null = cloneAnchor

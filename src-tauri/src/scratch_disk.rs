@@ -112,6 +112,7 @@ pub fn pack_tile_batch(tiles: &[TileWritePayload]) -> Result<Vec<u8>, String> {
 
 /// Unpacks a compact binary tile batch frame:
 /// `[count:u32][layerIdLen:u16, layerId(utf8), tx:i32, ty:i32, dataLen:u32, data]...` (all LE)
+#[cfg(test)]
 pub fn unpack_tile_batch(bytes: &[u8]) -> Result<Vec<TileWritePayload>, String> {
     if bytes.len() < 4 {
         return Err("Truncated tile batch header".to_string());
@@ -213,6 +214,7 @@ pub fn init_scratch_disk_sync(session_id: &str) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+#[cfg(test)]
 pub async fn init_scratch_disk(session_id: &str) -> Result<PathBuf, String> {
     let sid = session_id.to_string();
     tokio::task::spawn_blocking(move || init_scratch_disk_sync(&sid))
@@ -386,6 +388,7 @@ pub fn write_tiles_sync(
     Ok(count_written)
 }
 
+#[cfg(test)]
 pub async fn write_tiles(
     session_id: &str,
     tiles: Vec<TileWritePayload>,
@@ -544,6 +547,7 @@ pub fn read_tile_sync(
         .map_err(|e| format!("LZ4 decompression failed: {}", e))
 }
 
+#[cfg(test)]
 pub async fn read_tile(
     session_id: &str,
     layer_id: &str,
@@ -577,6 +581,7 @@ pub fn clear_scratch_disk_sync(session_id: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
 pub async fn clear_scratch_disk(session_id: &str) -> Result<(), String> {
     let sid = session_id.to_string();
     tokio::task::spawn_blocking(move || clear_scratch_disk_sync(&sid))

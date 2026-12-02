@@ -8,8 +8,7 @@ import {
   PosterizationParams,
   LevelCorrectionParams,
   TileHistogramMap,
-  computeHistogram,
-} from '../utils/tonalEngine';
+} from '../utils/toolConfigs';
 import { isImeComposing, useI18n } from '../i18n';
 
 interface TonalCorrectionModalProps {
@@ -55,8 +54,8 @@ export const TonalCorrectionModal: React.FC<TonalCorrectionModalProps> = ({
   isOpen,
   type,
   histograms,
-  beforeImageData,
-  selectionMask,
+  beforeImageData: _beforeImageData,
+  selectionMask: _selectionMask,
   onClose,
   onApply,
   onPreviewChange,
@@ -83,18 +82,11 @@ export const TonalCorrectionModal: React.FC<TonalCorrectionModalProps> = ({
 
   const histogramCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  // Use precomputed tile histograms (zero full-doc ImageData allocation) or fallback to ImageData
+  // Use native Rust layer histograms (zero full-doc ImageData allocation)
   const histogramMap = useMemo(() => {
     if (type !== 'level-correction') return null;
-    if (histograms) return histograms;
-    if (!beforeImageData) return null;
-    return {
-      rgb: computeHistogram(beforeImageData, 'rgb', selectionMask),
-      r: computeHistogram(beforeImageData, 'r', selectionMask),
-      g: computeHistogram(beforeImageData, 'g', selectionMask),
-      b: computeHistogram(beforeImageData, 'b', selectionMask),
-    };
-  }, [histograms, beforeImageData, type, selectionMask]);
+    return histograms ?? null;
+  }, [histograms, type]);
 
   // Reset state when opening
   useEffect(() => {

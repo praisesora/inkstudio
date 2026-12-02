@@ -137,14 +137,27 @@ impl Default for CameraState {
 pub enum NativeToolKind {
     #[default]
     Brush,
+    Decoration,
     Eraser,
+    SelectPen,
+    SelectEraser,
+    Liquify,
+    Retouch,
     Other,
 }
 
 impl NativeToolKind {
     #[inline]
     pub fn is_native_stroke_tool(self) -> bool {
-        matches!(self, Self::Brush | Self::Eraser)
+        matches!(
+            self,
+            Self::Brush | Self::Decoration | Self::Eraser | Self::SelectPen | Self::SelectEraser
+        )
+    }
+
+    #[inline]
+    pub fn is_selection_brush_tool(self) -> bool {
+        matches!(self, Self::SelectPen | Self::SelectEraser)
     }
 }
 
@@ -332,6 +345,9 @@ pub enum NativeNavEvent {
     },
 }
 
+/// Reply channel for offscreen GPU RGBA8 image renders (`(width, height, rgba8)`).
+pub type Rgba8ImageReply = crossbeam_channel::Sender<Result<(u32, u32, Vec<u8>), String>>;
+
 /// Typed control commands sent from the host UI/window layer into `ink-engine`.
 #[derive(Debug, Clone)]
 pub enum EngineCommand {
@@ -355,12 +371,60 @@ pub enum EngineCommand {
     SetCursorConfig(CursorConfig),
     /// Updates the Phase 1 PoC GPU dab brush parameters.
     SetBrushParams(BrushParams),
+    /// Updates the full Phase 4/5 CSP-compatible native GPU brush configuration (only sent on change).
+    SetFullBrushConfig(Box<crate::brush::NativeBrushConfig>),
+    /// Cleans the persistent dirty GPU brush pigment reservoir (`None` = clean all presets).
+    CleanDirtyBrush(Option<String>),
+    /// Toggles whether native brush strokes paint onto the active layer's 8-bit mask plane.
+    SetMaskMode(bool),
+    /// Renders an authentic GPU S-curve brush preview card on the DX12 render thread.
+    RenderBrushPreview {
+        brush: Box<crate::brush::NativeBrushConfig>,
+        width: u32,
+        height: u32,
+        reply: Rgba8ImageReply,
+    },
+    /// Updates global stylus pressure curve (`AppSettings.pressureCurve`).
+    SetGlobalPressureCurve(crate::stroke::GlobalPressureCurve),
+    /// Updates active straight ruler & perspective ruler snapping configurations.
+    SetRulers {
+        straight: Option<crate::stroke::StraightRulerConfig>,
+        perspective: Option<crate::stroke::PerspectiveRulerConfig>,
+    },
+    /// Content-hashed one-time binary upload for `.sut` / `.inkb` / custom brush tips & paper textures.
+    UploadBrushTexture {
+        hash: String,
+        kind: crate::brush::BrushTextureKind,
+        is_png: bool,
+        width: u32,
+        height: u32,
+        data: Vec<u8>,
+    },
     /// Updates tool & interaction policy flags.
     SetInteractionPolicy(InteractionPolicy),
     /// Shows or hides rendering (e.g. hidden on Welcome Home screen or minimized window).
     SetVisible(bool),
     /// Clears the active layer or GPU canvas texture to transparent.
     ClearCanvas,
+    /// Updates full viewport display configuration (soft-proof, value check, onion skins,
+    /// animation cel visibility overrides, layer stack caching, matte color, checkerboard).
+    SetDisplayConfig(crate::compositor::CompositorDisplayConfig),
+    /// Explicitly invalidates the 3-slice baked layer stack cache & styled-layer cache.
+    InvalidateCompositorCache,
+    /// Executes a headless GPU document flatten (`render_document_flattened`) on the DX12
+    /// render thread using the already-warm `GpuTilePool`, returning `(w, h, rgba8)` via `reply`.
+    RenderDocumentFlattened {
+        doc_id: Option<String>,
+        options: crate::compositor::FlattenOptions,
+        reply: Rgba8ImageReply,
+    },
+    /// Executes a GPU-accurate single-layer thumbnail render on the DX12 render thread.
+    RenderLayerThumbnail {
+        doc_id: Option<String>,
+        layer_id: String,
+        max_dim: u32,
+        reply: Rgba8ImageReply,
+    },
     /// Synchronizes the active Rust `Document` (dirty tiles, GPU mipmaps, and composited texture)
     /// into the DX12 `GpuRenderer`.
     SyncActiveDocument,
@@ -370,6 +434,65 @@ pub enum EngineCommand {
     FlushGpuPool,
     /// Notifies the engine that the host window was resized, DPI changed, or restored.
     NotifySurfaceInvalidated,
+    // --- Phase 6: GPU Liquify, 5-Mode Transform/Warp, Live Tool/Filter Previews & Collab Drafts ---
+    LiquifyBegin {
+        multi_layer: bool,
+        layer_ids: Option<Vec<String>>,
+        reply: crossbeam_channel::Sender<Result<Vec<String>, String>>,
+    },
+    LiquifyStep {
+        step: crate::tools::LiquifyStepParams,
+        reply: crossbeam_channel::Sender<Result<crate::tiles::RectI32, String>>,
+    },
+    LiquifyCommit {
+        reply: crossbeam_channel::Sender<Result<(Vec<String>, crate::tiles::RectI32), String>>,
+    },
+    LiquifyCancel,
+    TransformBegin {
+        mode: crate::tools::TransformMode,
+        layer_ids: Option<Vec<String>>,
+        reply: crossbeam_channel::Sender<Result<crate::tools::TransformSessionSnapshot, String>>,
+    },
+    TransformUpdate {
+        payload: crate::tools::TransformUpdatePayload,
+        reply: crossbeam_channel::Sender<Result<crate::tools::TransformSessionSnapshot, String>>,
+    },
+    TransformSwitchMode {
+        next_mode: crate::tools::TransformMode,
+        reply: crossbeam_channel::Sender<Result<crate::tools::TransformSessionSnapshot, String>>,
+    },
+    TransformCommit {
+        reply: crossbeam_channel::Sender<Result<crate::tools::TransformCommitResult, String>>,
+    },
+    TransformCancel,
+    SetToolPreviewRgba8 {
+        rect: crate::tiles::RectI32,
+        rgba: Vec<u8>,
+        opacity: f32,
+        replaced_layer_id: Option<String>,
+    },
+    ClearToolPreview,
+    RemoteStrokeStart(crate::collab::RemoteStrokeStartParams),
+    RemoteStrokeChunk {
+        peer_id: String,
+        stroke_id: String,
+        points: Vec<crate::collab::RemoteStrokePoint>,
+    },
+    RemoteStrokeFinish {
+        peer_id: String,
+        stroke_id: String,
+        expected_tiles: u32,
+    },
+    RemoteStrokeDispose {
+        peer_id: String,
+        stroke_id: String,
+    },
+    RemotePeerDispose {
+        peer_id: String,
+    },
+    RemoteNotifyTileDelta {
+        layer_id: String,
+    },
     /// Requests a graceful shutdown of the engine thread.
     Shutdown,
 }
@@ -402,6 +525,10 @@ pub struct EngineDiagnostics {
     pub gpu_tiles_resident: u32,
     #[serde(default)]
     pub gpu_tiles_capacity: u32,
+    #[serde(default)]
+    pub stack_cache_hits: u64,
+    #[serde(default)]
+    pub stack_cache_rebuilds: u64,
 }
 
 impl Default for EngineDiagnostics {
@@ -427,6 +554,8 @@ impl Default for EngineDiagnostics {
             gpu_vram_budget_bytes: 0,
             gpu_tiles_resident: 0,
             gpu_tiles_capacity: 0,
+            stack_cache_hits: 0,
+            stack_cache_rebuilds: 0,
         }
     }
 }
@@ -474,6 +603,14 @@ pub enum EngineEvent {
         doc_id: String,
         layer_id: String,
         entry_id: String,
+        dirty_rect: crate::tiles::RectI32,
+        history: crate::history::HistoryStateSnapshot,
+        points: Vec<crate::stroke::CommittedStrokePoint>,
+    },
+    /// Emitted whenever a native selection mask changes (e.g. Select Pen / Select Eraser commit).
+    SelectionChanged {
+        doc_id: String,
+        selection: crate::selection::SelectionMetaSnapshot,
     },
 }
 

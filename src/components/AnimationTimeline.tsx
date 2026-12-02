@@ -9,8 +9,7 @@ import {
   X,
 } from 'lucide-react';
 import { AnimationTimeline as TimelineData, LayerItem, AnimationExportFormat } from '../types/editor';
-import { SparseTileGrid } from '../utils/tileEngine';
-import { documentStore } from '../utils/documentStore';
+import { useDocumentStore } from '../stores';
 import {
   exportAnimationToGif,
   exportAnimationToApng,
@@ -24,7 +23,6 @@ export interface AnimationTimelineProps {
   timeline: TimelineData;
   onChangeTimeline: (timeline: TimelineData) => void;
   layers: LayerItem[];
-  tileGrid?: SparseTileGrid;
   dimensions: { width: number; height: number };
   onAddCel: (frameIndex: number) => void;
   onDeleteCel: (frameIndex: number) => void;
@@ -36,7 +34,6 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
   timeline,
   onChangeTimeline,
   layers,
-  tileGrid,
   dimensions,
   onAddCel,
   onDeleteCel,
@@ -44,6 +41,7 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
   onClose,
 }) => {
   const { t } = useI18n();
+  const activeDocumentId = useDocumentStore((s) => s.activeDocumentId);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [showOnionSettings, setShowOnionSettings] = useState<boolean>(false);
   const [showExportModal, setShowExportModal] = useState<boolean>(false);
@@ -196,20 +194,18 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
 
       let blob: Blob;
       let filename = `animation_${Date.now()}`;
-      const grid = tileGrid ?? documentStore.getActiveTileGrid();
-      const emptyMap = new Map<string, HTMLCanvasElement>();
 
       if (exportFormat === 'gif') {
-        blob = await exportAnimationToGif(timeline, layers, emptyMap, dimensions, onProgress, grid);
+        blob = await exportAnimationToGif(timeline, layers, dimensions, onProgress, activeDocumentId);
         filename += '.gif';
       } else if (exportFormat === 'apng') {
-        blob = await exportAnimationToApng(timeline, layers, emptyMap, dimensions, onProgress, grid);
+        blob = await exportAnimationToApng(timeline, layers, dimensions, onProgress, activeDocumentId);
         filename += '.png';
       } else if (exportFormat === 'webm' || exportFormat === 'mp4') {
-        blob = await exportAnimationToVideo(timeline, layers, emptyMap, dimensions, onProgress, grid);
+        blob = await exportAnimationToVideo(timeline, layers, dimensions, onProgress, activeDocumentId);
         filename += exportFormat === 'mp4' ? '.mp4' : '.webm';
       } else {
-        blob = await exportAnimationToPngZip(timeline, layers, emptyMap, dimensions, onProgress, grid);
+        blob = await exportAnimationToPngZip(timeline, layers, dimensions, onProgress, activeDocumentId);
         filename += '.zip';
       }
 

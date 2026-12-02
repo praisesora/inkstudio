@@ -71,20 +71,22 @@ import {
 } from '../types/editor';
 import { PerspectiveRuler, StraightRuler } from '../types/perspective';
 import { ResizeCanvasOptions } from '../types/settings';
+import { parseTileKey } from '../utils/tauriEnv';
 import {
-  TileBuffer,
   applyTileSubRectPatch,
-  getTileByteSize,
-  parseTileKey,
-} from '../utils/tileEngine';
+  serializeWireTilePacket,
+} from '../utils/collabTileCodec';
+import {
+  nativeCollabApplyTileDelta,
+  nativeCollabChecksum,
+} from '../utils/nativeEngineBridge';
 import {
   DEFAULT_STATE_AUDIT_IDLE_MS,
   DEFAULT_STATE_AUDIT_INTERVAL_MS,
   TileContentHashCacheEntry,
-  computeDocumentStateChecksum,
+  buildNativeDocumentStateChecksum,
   diffStateChecksums,
 } from '../utils/collabDiagnostics';
-import { documentStore } from '../utils/documentStore';
 import { uiStoreActions, useUiStore } from '../stores';
 import {
   NICKNAME_CUSTOMIZED_STORAGE_KEY as NICKNAME_CUSTOMIZED_KEY,
@@ -549,17 +551,12 @@ export function useMultiplayer({
     const batch = Array.from(pendingTileBatchRef.current.values());
     pendingTileBatchRef.current.clear();
 
-    const activeGrid = documentStore.getActiveTileGrid();
-    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
     const touchedByLayer = new Map<string, RemoteAppliedTileEntry[]>();
-    const missingBaseTileKeys: string[] = [];
 
     for (let i = 0; i < batch.length; i++) {
       const entry = batch[i];
       if (entry.kind === 'full') {
         const tMsg = entry.msg;
-        activeGrid.markLayerIngested(tMsg.layerId);
-
         let layerEntries = touchedByLayer.get(tMsg.layerId);
         if (!layerEntries) {
           layerEntries = [];
@@ -570,65 +567,24 @@ export function useMultiplayer({
           senderId: tMsg.senderId,
         });
 
-        if (tMsg.data === null) {
-          activeGrid.deleteTile(tMsg.layerId, tMsg.tileX, tMsg.tileY, 0);
-          activeGrid.bumpLayerVersion(tMsg.layerId);
-        } else {
-          const tile: TileBuffer = {
+        const wirePacket =
+          tMsg.rawPacket ??
+          serializeWireTilePacket({
             layerId: tMsg.layerId,
             tileX: tMsg.tileX,
             tileY: tMsg.tileY,
             format: tMsg.format,
             version: tMsg.version,
             data: tMsg.data,
-            dirty: true,
-            isPagedToDisk: false,
-            lastAccessTimestamp: now,
-            lod: 0,
-          };
-          activeGrid.setTile(tMsg.layerId, tMsg.tileX, tMsg.tileY, tile, true);
-        }
-        activeGrid.recordRemoteTileMutation(tMsg.layerId, tMsg.tileX, tMsg.tileY);
+          });
+        void nativeCollabApplyTileDelta(tMsg.layerId, wirePacket, true);
         continue;
       }
 
-      // Ordered sub-rect patch chain targeting an existing tile in activeGrid
       const patches = entry.patches;
       if (patches.length === 0) continue;
       const first = patches[0];
       const last = patches[patches.length - 1];
-      const baseTile = activeGrid.getTile(first.layerId, first.tileX, first.tileY, 0);
-      const expectedBytes = getTileByteSize(first.format);
-      if (
-        !baseTile ||
-        !baseTile.data ||
-        baseTile.format !== first.format ||
-        baseTile.data.byteLength !== expectedBytes
-      ) {
-        missingBaseTileKeys.push(`${first.layerId}:${first.tileX}:${first.tileY}`);
-        continue;
-      }
-
-      const merged = new Uint8Array(expectedBytes);
-      merged.set(baseTile.data);
-      let appliedOk = true;
-      for (let pIdx = 0; pIdx < patches.length; pIdx++) {
-        const patchMsg = patches[pIdx];
-        if (
-          patchMsg.format !== first.format ||
-          !patchMsg.subRect ||
-          !applyTileSubRectPatch(merged, first.format, patchMsg.subRect)
-        ) {
-          appliedOk = false;
-          break;
-        }
-      }
-      if (!appliedOk) {
-        missingBaseTileKeys.push(`${first.layerId}:${first.tileX}:${first.tileY}`);
-        continue;
-      }
-
-      activeGrid.markLayerIngested(first.layerId);
       let layerEntries = touchedByLayer.get(first.layerId);
       if (!layerEntries) {
         layerEntries = [];
@@ -639,25 +595,15 @@ export function useMultiplayer({
         senderId: last.senderId,
       });
 
-      const patchedTile: TileBuffer = {
-        layerId: first.layerId,
-        tileX: first.tileX,
-        tileY: first.tileY,
-        format: first.format,
-        version: last.version,
-        data: merged,
-        dirty: true,
-        isPagedToDisk: false,
-        lastAccessTimestamp: now,
-        lod: 0,
-      };
-      activeGrid.setTile(first.layerId, first.tileX, first.tileY, patchedTile, true);
-      activeGrid.recordRemoteTileMutation(first.layerId, first.tileX, first.tileY);
+      for (let pIdx = 0; pIdx < patches.length; pIdx++) {
+        const patchMsg = patches[pIdx];
+        if (patchMsg.rawPacket) {
+          void nativeCollabApplyTileDelta(patchMsg.layerId, patchMsg.rawPacket, true);
+        }
+      }
     }
 
     if (touchedByLayer.size > 0) {
-      // Single compositor present for the entire per-frame tile batch
-      activeGrid.notifyChange(true);
       for (const [layerId, tiles] of touchedByLayer.entries()) {
         onRemoteTileAppliedRef.current?.(layerId, {
           layerId,
@@ -665,10 +611,6 @@ export function useMultiplayer({
           appliedCount: tiles.length,
         });
       }
-    }
-
-    if (missingBaseTileKeys.length > 0 && multiplayerService.isConnected()) {
-      multiplayerService.sendTileResyncRequest({ tileKeys: missingBaseTileKeys });
     }
   }, []);
 
@@ -829,28 +771,29 @@ export function useMultiplayer({
     });
   }, []);
 
-  // Off-main-thread paced async tile streaming so large canvases never saturate WS or UI thread
+  // Direct Rust-to-wire paced tile streaming (zero JS tile allocations)
   const streamTilesPaced = useCallback(
     (layersToStream: LayerItem[], targetPeerId?: string | number, onFlushed?: () => void) => {
-      const activeGrid = documentStore.getActiveTileGrid();
-      const queue: Array<{ layerId: string; tile: TileBuffer }> = [];
-      for (const layer of layersToStream) {
-        const tiles = activeGrid.getLayerTiles(layer.id);
-        for (const tile of tiles) {
-          if (tile.data && tile.data.byteLength > 0) {
-            queue.push({ layerId: layer.id, tile });
-          }
-        }
-      }
-      if (queue.length === 0) {
+      const rasterLayers = layersToStream.filter(
+        (l) => l.type !== 'folder' && l.type !== 'frame-folder' && l.type !== 'adjustment'
+      );
+      if (rasterLayers.length === 0) {
         onFlushed?.();
         return;
       }
-      multiplayerService.streamTileEntries(
-        queue,
-        targetPeerId,
-        onFlushed ? { onFlushed } : undefined
-      );
+      let remaining = rasterLayers.length;
+      const markDone = () => {
+        remaining -= 1;
+        if (remaining === 0) {
+          onFlushed?.();
+        }
+      };
+      for (let i = 0; i < rasterLayers.length; i++) {
+        multiplayerService.streamNativeLayerTiles(rasterLayers[i].id, {
+          targetPeerId,
+          onFlushed: markDone,
+        });
+      }
     },
     []
   );
@@ -1006,20 +949,19 @@ export function useMultiplayer({
     };
   }, [isConnected]);
 
-  // Manual or periodic Host-driven consistency checksum audit
+  // Manual or periodic Host-driven consistency checksum audit (computed in Rust ink-engine)
   const runConsistencyAuditNow = useCallback((): boolean => {
     if (!isHostRef.current || !multiplayerService.isConnected()) return false;
-    const checksum = computeDocumentStateChecksum(
-      layersRef.current,
-      documentStore.getActiveTileGrid(),
-      { tileHashCache: tileHashCacheRef.current }
-    );
-    multiplayerService.sendStateChecksumAudit(
-      Math.max(lastAppliedSeqRef.current, multiplayerService.getLastServerSeq()),
-      checksum.docHash,
-      checksum.layers
-    );
-    multiplayerService.recordAuditResult('ok');
+    void nativeCollabChecksum().then((hashHex) => {
+      if (!isHostRef.current || !multiplayerService.isConnected()) return;
+      const checksum = buildNativeDocumentStateChecksum(layersRef.current, hashHex);
+      multiplayerService.sendStateChecksumAudit(
+        Math.max(lastAppliedSeqRef.current, multiplayerService.getLastServerSeq()),
+        checksum.docHash,
+        checksum.layers
+      );
+      multiplayerService.recordAuditResult('ok');
+    });
     return true;
   }, []);
 
@@ -1316,7 +1258,7 @@ export function useMultiplayer({
                 animationTimeline: wireAnim,
               });
 
-              const maskedLayers = effectiveLayers.filter((l) => Boolean(l.maskCanvas));
+              const maskedLayers = effectiveLayers.filter((l) => Boolean(l.hasMask || l.maskCanvas));
               let pendingSnapshotStreams = 1 + maskedLayers.length;
               const markSnapshotStreamDone = () => {
                 pendingSnapshotStreams -= 1;
@@ -1328,10 +1270,8 @@ export function useMultiplayer({
               streamTilesPaced(effectiveLayers, guestPeer.id, markSnapshotStreamDone);
 
               for (const layer of maskedLayers) {
-                multiplayerService.sendLayerMaskData(
+                multiplayerService.sendNativeLayerMask(
                   layer.id,
-                  layer.maskCanvas!,
-                  undefined,
                   guestPeer.id,
                   markSnapshotStreamDone
                 );
@@ -1901,45 +1841,43 @@ export function useMultiplayer({
             multiplayerService.getActiveTileQueueDepth() > 0 ||
             pendingTileBatchRef.current.size > 0
           ) {
-            // Skip mid-stroke / active traffic checks to prevent false-positive resyncs
             break;
           }
 
-          const localChecksum = computeDocumentStateChecksum(
-            layersRef.current,
-            documentStore.getActiveTileGrid(),
-            { tileHashCache: tileHashCacheRef.current }
-          );
-          const diff = diffStateChecksums(localChecksum, {
-            docHash: auditMsg.docHash,
-            layers: auditMsg.layers,
-          });
-          if (diff.matches) {
-            multiplayerService.recordAuditResult('ok');
-            break;
-          }
-
-          if (nowMs - lastAuditResyncAtRef.current < AUDIT_RESYNC_COOLDOWN_MS) {
-            break;
-          }
-          lastAuditResyncAtRef.current = nowMs;
-          multiplayerService.recordAuditResult('resyncing');
-
-          if (auditMsg.auditSeq > lastAppliedSeqRef.current && lastAppliedSeqRef.current > 0) {
-            multiplayerService.sendDocSyncRequest(lastAppliedSeqRef.current);
-          } else if (diff.needsFullDocSync) {
-            multiplayerService.sendDocSyncRequest();
-          } else if (
-            diff.mismatchedTileKeys.length > 0 ||
-            diff.mismatchedLayerIds.length > 0
-          ) {
-            multiplayerService.sendTileResyncRequest({
-              tileKeys: diff.mismatchedTileKeys,
-              layerIds: diff.mismatchedLayerIds,
+          void nativeCollabChecksum().then((hashHex) => {
+            if (isHostRef.current || !multiplayerService.isConnected()) return;
+            const localChecksum = buildNativeDocumentStateChecksum(layersRef.current, hashHex);
+            const diff = diffStateChecksums(localChecksum, {
+              docHash: auditMsg.docHash,
+              layers: auditMsg.layers,
             });
-          } else {
-            multiplayerService.sendDocSyncRequest();
-          }
+            if (diff.matches) {
+              multiplayerService.recordAuditResult('ok');
+              return;
+            }
+            const curNow = Date.now();
+            if (curNow - lastAuditResyncAtRef.current < AUDIT_RESYNC_COOLDOWN_MS) {
+              return;
+            }
+            lastAuditResyncAtRef.current = curNow;
+            multiplayerService.recordAuditResult('resyncing');
+
+            if (auditMsg.auditSeq > lastAppliedSeqRef.current && lastAppliedSeqRef.current > 0) {
+              multiplayerService.sendDocSyncRequest(lastAppliedSeqRef.current);
+            } else if (diff.needsFullDocSync) {
+              multiplayerService.sendDocSyncRequest();
+            } else if (
+              diff.mismatchedTileKeys.length > 0 ||
+              diff.mismatchedLayerIds.length > 0
+            ) {
+              multiplayerService.sendTileResyncRequest({
+                tileKeys: diff.mismatchedTileKeys,
+                layerIds: diff.mismatchedLayerIds,
+              });
+            } else {
+              multiplayerService.sendDocSyncRequest();
+            }
+          });
           break;
         }
 
@@ -1947,11 +1885,9 @@ export function useMultiplayer({
           if (!isHostRef.current) break;
           const reqMsg = msg as TileResyncRequestMessage;
           if (reqMsg.senderId === undefined) break;
-          const activeGrid = documentStore.getActiveTileGrid();
-          const entries: Array<{ layerId: string; tile: TileBuffer }> = [];
-          const seenKeys = new Set<string>();
-          const nowTs = typeof performance !== 'undefined' ? performance.now() : Date.now();
 
+          const coordsByLayer = new Map<string, { tx: number; ty: number }[]>();
+          const seenKeys = new Set<string>();
           if (Array.isArray(reqMsg.tileKeys)) {
             for (let i = 0; i < reqMsg.tileKeys.length && i < 256; i++) {
               const rawKey = reqMsg.tileKeys[i];
@@ -1959,47 +1895,28 @@ export function useMultiplayer({
               const parsed = parseTileKey(rawKey);
               if (!parsed) continue;
               seenKeys.add(rawKey);
-              const tile = activeGrid.getTile(parsed.layerId, parsed.tileX, parsed.tileY, 0);
-              if (tile && tile.data) {
-                entries.push({ layerId: parsed.layerId, tile });
-              } else {
-                // Send explicit empty tombstone so the guest clears any phantom/stale tile
-                entries.push({
-                  layerId: parsed.layerId,
-                  tile: {
-                    layerId: parsed.layerId,
-                    tileX: parsed.tileX,
-                    tileY: parsed.tileY,
-                    format: tile?.format ?? 'color-32bit',
-                    data: null,
-                    dirty: false,
-                    version: Math.max(1, tile?.version ?? 1),
-                    isPagedToDisk: false,
-                    lastAccessTimestamp: nowTs,
-                    lod: 0,
-                  },
-                });
+              let list = coordsByLayer.get(parsed.layerId);
+              if (!list) {
+                list = [];
+                coordsByLayer.set(parsed.layerId, list);
               }
+              list.push({ tx: parsed.tileX, ty: parsed.tileY });
             }
+          }
+
+          for (const [layerId, coords] of coordsByLayer.entries()) {
+            multiplayerService.streamNativeLayerTiles(layerId, {
+              coords,
+              targetPeerId: reqMsg.senderId,
+            });
           }
 
           if (Array.isArray(reqMsg.layerIds)) {
             for (let i = 0; i < reqMsg.layerIds.length && i < 32; i++) {
-              const layerId = reqMsg.layerIds[i];
-              const layerTiles = activeGrid.getLayerTiles(layerId);
-              for (let j = 0; j < layerTiles.length; j++) {
-                const tile = layerTiles[j];
-                if (!tile.data) continue;
-                const k = `${layerId}:${tile.tileX}:${tile.tileY}`;
-                if (seenKeys.has(k)) continue;
-                seenKeys.add(k);
-                entries.push({ layerId, tile });
-              }
+              multiplayerService.streamNativeLayerTiles(reqMsg.layerIds[i], {
+                targetPeerId: reqMsg.senderId,
+              });
             }
-          }
-
-          if (entries.length > 0) {
-            multiplayerService.streamTileEntries(entries, reqMsg.senderId);
           }
           break;
         }
@@ -2232,8 +2149,8 @@ export function useMultiplayer({
         });
         streamTilesPaced(initialLayers);
         for (const layer of initialLayers) {
-          if (layer.maskCanvas) {
-            multiplayerService.sendLayerMaskData(layer.id, layer.maskCanvas);
+          if (layer.hasMask || layer.maskCanvas) {
+            multiplayerService.sendNativeLayerMask(layer.id);
           }
         }
 

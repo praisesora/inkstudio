@@ -12,7 +12,6 @@ import {
   buildFrameBorderTriangles,
 } from '../frameEngine';
 import { computeBatchReorderLayers } from '../../hooks/useLayerManager';
-import { partitionLayerStack, LayerStackCacheTracker } from '../compositor';
 import { LayerItem } from '../../types/editor';
 
 describe('Comic Frame Engine (Koma-wari & Frame Border Folders)', () => {
@@ -191,40 +190,6 @@ describe('Comic Frame Engine (Koma-wari & Frame Border Folders)', () => {
 
     const moved = reordered.find((l) => l.id === 'layer-draw');
     expect(moved?.parentId).toBe('ff-1');
-
-    // Compositor must keep frame-folder as a single isolated compositing unit containing its child
-    const partition = partitionLayerStack(reordered, 'layer-draw');
-    expect(partition.activeUnit?.group.baseNode.layer.id).toBe('ff-1');
-    expect(partition.activeUnit?.containedLayerIds.has('layer-draw')).toBe(true);
-
-    // Cache tracker must invalidate when comicFrames polygon changes
-    const tracker = new LayerStackCacheTracker();
-    const eval1 = tracker.evaluate({
-      layers: reordered,
-      activeLayerId: null,
-      transform: { pan: { x: 0, y: 0 }, zoom: 1, rotation: 0 },
-      dimensions: { width: 1000, height: 1000, dpi: 600 },
-      viewportW: 1000,
-      viewportH: 1000,
-      dpr: 1,
-      getLayerContentVersion: () => 1,
-    });
-    expect(eval1.belowDirty).toBe(true);
-
-    const updatedFrames = reordered.map((l) =>
-      l.id === 'ff-1' ? { ...l, comicFrames: [createRectFrame('ff-1', 120, 120, 360, 360)] } : l
-    );
-    const eval2 = tracker.evaluate({
-      layers: updatedFrames,
-      activeLayerId: null,
-      transform: { pan: { x: 0, y: 0 }, zoom: 1, rotation: 0 },
-      dimensions: { width: 1000, height: 1000, dpi: 600 },
-      viewportW: 1000,
-      viewportH: 1000,
-      dpr: 1,
-      getLayerContentVersion: () => 1,
-    });
-    expect(eval2.belowDirty).toBe(true);
   });
 
   it('correctly determines whether a point is inside a frame polygon', () => {

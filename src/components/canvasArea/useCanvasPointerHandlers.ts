@@ -48,6 +48,7 @@ export interface UseCanvasPointerHandlersParams {
   onPointerMove: (e: React.PointerEvent<HTMLElement>, coalesced?: PointerEvent[], predicted?: PointerEvent[]) => void;
   onPointerUp: (e: React.PointerEvent<HTMLElement>) => void;
   nativeCanvasActive?: boolean;
+  nativeStrokeOwned?: boolean;
 }
 
 export function useCanvasPointerHandlers({
@@ -80,6 +81,7 @@ export function useCanvasPointerHandlers({
   onPointerMove,
   onPointerUp,
   nativeCanvasActive = false,
+  nativeStrokeOwned,
 }: UseCanvasPointerHandlersParams) {
   const tempEraserPrevToolRef = useRef<ToolType | null>(null);
   const activeDomPointerIdRef = useRef<number | null>(null);
@@ -341,9 +343,10 @@ export function useCanvasPointerHandlers({
       return;
     }
 
-    // When native DX12 `ink-engine` owns Brush/Eraser strokes directly via lock-free SPSC
+    // When native DX12 `ink-engine` owns Brush/Decoration/Eraser strokes directly via lock-free SPSC
     // rings (WinTab/Windows Ink/native mouse), skip JS stroke dispatch completely (zero IPC).
-    if (nativeCanvasActive && isNativeStrokeTool(tool)) {
+    const isNativeOwned = nativeStrokeOwned ?? (nativeCanvasActive && isNativeStrokeTool(tool));
+    if (isNativeOwned) {
       return;
     }
 
@@ -377,7 +380,8 @@ export function useCanvasPointerHandlers({
 
   const handleCanvasPointerMove = (e: React.PointerEvent<HTMLElement>) => {
     if (isWorkspaceInteractionActive() || useUiStore.getState().isResizeCanvasModalOpen) return;
-    if (nativeCanvasActive && isNativeStrokeTool(tool) && activeDomPointerIdRef.current !== e.pointerId) {
+    const isNativeOwned = nativeStrokeOwned ?? (nativeCanvasActive && isNativeStrokeTool(tool));
+    if (isNativeOwned && activeDomPointerIdRef.current !== e.pointerId) {
       return;
     }
     const isTrackedDomStroke = activeDomPointerIdRef.current === e.pointerId;

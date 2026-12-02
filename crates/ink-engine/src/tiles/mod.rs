@@ -14,6 +14,7 @@ pub const TILE_SIZE_I32: i32 = 256;
 pub const TILE_PIXELS: usize = TILE_SIZE * TILE_SIZE; // 65,536
 pub const BYTES_1BIT: usize = TILE_PIXELS / 8; // 8,192 bytes (8 KB)
 pub const BYTES_8BIT: usize = TILE_PIXELS; // 65,536 bytes (64 KB)
+pub const BYTES_R16F: usize = TILE_PIXELS * 2; // 131,072 bytes (128 KB, R16Float heightfield)
 pub const BYTES_32BIT: usize = TILE_PIXELS * 4; // 262,144 bytes (256 KB)
 pub const BYTES_16F: usize = TILE_PIXELS * 8; // 524,288 bytes (512 KB, 4×f16)
 
@@ -23,6 +24,7 @@ pub const BYTES_16F: usize = TILE_PIXELS * 8; // 524,288 bytes (512 KB, 4×f16)
 /// - `Grayscale8Bit`: 64 KB per tile (grayscale ink / non-destructive 8-bit layer masks)
 /// - `Color32Bit`: 256 KB per tile (standard sRGB RGBA8)
 /// - `Rgba16Float`: 512 KB per tile (internal 16-bit half-float GPU working format, zero 8-bit banding)
+/// - `Height16Float`: 128 KB per tile (lazily-allocated R16Float impasto 3D paint heightfield)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum TileFormat {
     #[serde(rename = "monochrome-1bit")]
@@ -34,6 +36,8 @@ pub enum TileFormat {
     Color32Bit,
     #[serde(rename = "rgba-16f")]
     Rgba16Float,
+    #[serde(rename = "height-16f")]
+    Height16Float,
 }
 
 impl TileFormat {
@@ -44,10 +48,11 @@ impl TileFormat {
             Self::Grayscale8Bit => BYTES_8BIT,
             Self::Color32Bit => BYTES_32BIT,
             Self::Rgba16Float => BYTES_16F,
+            Self::Height16Float => BYTES_R16F,
         }
     }
 
-    /// Maps to the `.ink` v2 archive / `INKG` format tag byte (`0=1bit, 1=8bit, 2=32bit, 3=16f`).
+    /// Maps to the `.ink` v2 archive / `INKG` format tag byte (`0=1bit, 1=8bit, 2=32bit, 3=16f, 4=r16f`).
     #[inline]
     pub const fn to_ink_byte(self) -> u8 {
         match self {
@@ -55,6 +60,7 @@ impl TileFormat {
             Self::Grayscale8Bit => 1,
             Self::Color32Bit => 2,
             Self::Rgba16Float => 3,
+            Self::Height16Float => 4,
         }
     }
 
@@ -65,12 +71,14 @@ impl TileFormat {
             1 => Some(Self::Grayscale8Bit),
             2 => Some(Self::Color32Bit),
             3 => Some(Self::Rgba16Float),
+            4 => Some(Self::Height16Float),
             _ => None,
         }
     }
 
     /// Returns the persistent storage format used for `.ink` serialization boundaries
-    /// (16-bit working tiles quantize with dithering to `Color32Bit` for v2 compatibility).
+    /// (16-bit working tiles quantize with dithering to `Color32Bit` for v2 compatibility;
+    /// `Height16Float` persists natively as R16F).
     #[inline]
     pub const fn io_storage_format(self) -> Self {
         match self {
@@ -80,12 +88,14 @@ impl TileFormat {
     }
 }
 
-/// Distinguishes a layer's primary raster plane from its non-destructive 8-bit mask plane.
+/// Distinguishes a layer's primary raster plane, non-destructive 8-bit mask plane,
+/// and lazily-allocated `R16Float` impasto 3D heightfield plane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TileKind {
     Raster,
     Mask,
+    ImpastoHeight,
 }
 
 /// Signed integer 2D tile coordinate in document tile space.

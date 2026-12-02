@@ -1,21 +1,18 @@
-import { buildLayerTree } from '../compositor';
+import { buildLayerTree } from '../layerTree';
 import { recoveryService } from '../../services/recoveryService';
-import { releaseTemporaryCanvas } from '../tileEngine';
-import { documentStore } from '../documentStore';
 import { buildInkStudioXmpMetadata, sanitizeWorkTimeMs } from '../artworkTimeTracker';
+import {
+  exportNativeDocumentImage,
+  saveNativeInkDocument,
+} from '../nativeEngineBridge';
 import {
   ExportImageOptions,
   ExportImageResult,
-  INK_DEFAULT_TILE_EXPORT_SIZE,
   PRIMARY_PROJECT_EXTENSION,
   SaveDocumentData,
   SavedFileInfo,
-  canvasToBlob,
 } from './types';
-import { hydratePagedTilesForLayers } from './exportGridPrep';
 import { buildPsdLayerTree } from './psdExport';
-import { compositeCanvasAsync } from './gpuComposite';
-import { serializeInkProject } from './inkSerialize';
 import {
   getRememberedSaveDir,
   rememberSaveDir,
@@ -82,8 +79,8 @@ function findFilterIndexForExt(filters: SaveFilterSpec[], ext: string): number {
 }
 
 /**
- * Pixel-accurate tiled GPU image exporter (PNG / JPEG / WebP) with automatic
- * CPU fallback when WebGL2 is unavailable.
+ * Native zero-canvas GPU image exporter (PNG / JPEG / WebP) powered directly by
+ * `crates/ink-engine` DX12 compositor + pure-Rust PNG/WebP & Windows WIC JPEG encoders.
  */
 export async function exportImage(
   data: SaveDocumentData,
@@ -93,59 +90,47 @@ export async function exportImage(
   const isJpeg = format === 'jpg' || format === 'jpeg';
   const isWebp = format === 'webp';
   const mimeType = isJpeg ? 'image/jpeg' : isWebp ? 'image/webp' : 'image/png';
-  const quality = isJpeg || isWebp ? (options.quality ?? 0.92) : undefined;
+  const quality = options.quality ?? 0.92;
   const fillWhite = options.fillWhiteBackground ?? isJpeg;
-  const tileGrid =
-    data.tileGrid ??
-    (data.tabId ? documentStore.getSession(data.tabId)?.tileGrid : documentStore.getActiveTileGrid());
-
   const onProgress = options.onProgress ?? data.onProgress;
 
-  const { canvas, usedGpu } = await compositeCanvasAsync(
-    data.dimensions,
-    data.layers,
-    data.layerCanvasesMap,
-    data.getEffectiveOpacity,
-    data.isLayerEffectivelyVisible,
-    fillWhite,
-    tileGrid,
-    {
-      tileSize: options.tileSize ?? INK_DEFAULT_TILE_EXPORT_SIZE,
-      colorMode: data.colorMode,
-      onProgress,
-    }
-  );
+  onProgress?.({
+    phase: 'compositing',
+    current: 1,
+    total: 2,
+    percent: 40,
+    message: t('Encoding {format}...', { format: format.toUpperCase() }),
+  });
 
-  try {
-    onProgress?.({
-      phase: 'encoding',
-      current: 1,
-      total: 1,
-      percent: 92,
-      message: t('Encoding {format}...', { format: format.toUpperCase() }),
-    });
-    const blob = await canvasToBlob(canvas, mimeType, quality);
-    onProgress?.({
-      phase: 'done',
-      current: 1,
-      total: 1,
-      percent: 100,
-      message: t('Export complete'),
-    });
-    return {
-      blob,
-      mimeType,
-      width: data.dimensions.width,
-      height: data.dimensions.height,
-      usedGpu,
-    };
-  } finally {
-    releaseTemporaryCanvas(canvas);
+  const encodedBytes = await exportNativeDocumentImage({
+    docId: data.tabId ?? null,
+    format,
+    quality,
+    options: { fillWhiteBackground: fillWhite },
+  });
+  if (!encodedBytes) {
+    throw new Error(t('Native image export requires the Windows desktop Rust engine.'));
   }
+
+  onProgress?.({
+    phase: 'done',
+    current: 2,
+    total: 2,
+    percent: 100,
+    message: t('Export complete'),
+  });
+
+  return {
+    blob: new Blob([encodedBytes as BlobPart], { type: mimeType }),
+    mimeType,
+    width: data.dimensions.width,
+    height: data.dimensions.height,
+    usedGpu: true,
+  };
 }
 
 /**
- * Serializes the document according to the requested file extension.
+ * Serializes the document according to the requested file extension with ZERO DOM `<canvas>` backing stores.
  */
 export async function serializeDocument(
   data: SaveDocumentData,
@@ -157,100 +142,81 @@ export async function serializeDocument(
   previewDataUrl?: string;
 }> {
   const ext = extension.toLowerCase();
-  const tileGrid =
-    data.tileGrid ??
-    (data.tabId ? documentStore.getSession(data.tabId)?.tileGrid : documentStore.getActiveTileGrid());
 
-  // 1. PSD/PSB format with full folder hierarchy, blend modes, clipping, alphaLock, and masks
+  // 1. PSD/PSB format with full folder hierarchy, blend modes, clipping, alphaLock, and masks (zero-canvas)
   if (ext === '.psd' || ext === '.psb') {
-    await hydratePagedTilesForLayers(tileGrid, data.layers, false);
-    const tempCanvases: HTMLCanvasElement[] = [];
-    try {
-      const tree = buildLayerTree(data.layers);
-      const children = buildPsdLayerTree(
-        tree,
-        data.dimensions,
-        data.layerCanvasesMap,
-        tileGrid,
-        tempCanvases
-      );
-
-      const dpi = data.dimensions.dpi || 300;
-      const workTimeMs = sanitizeWorkTimeMs(data.workTimeMs);
-      const { writePsd } = await import('ag-psd');
-      const psdBuffer = writePsd(
-        {
-          width: data.dimensions.width,
-          height: data.dimensions.height,
-          children,
-          imageResources: {
-            resolutionInfo: {
-              horizontalResolution: dpi,
-              horizontalResolutionUnit: 'PPI',
-              widthUnit: 'Inches',
-              verticalResolution: dpi,
-              verticalResolutionUnit: 'PPI',
-              heightUnit: 'Inches',
-            },
-            ...(workTimeMs > 0 ? { xmpMetadata: buildInkStudioXmpMetadata(workTimeMs) } : {}),
+    const tree = buildLayerTree(data.layers);
+    const children = await buildPsdLayerTree(tree, data.tabId ?? null);
+    const dpi = data.dimensions.dpi || 300;
+    const workTimeMs = sanitizeWorkTimeMs(data.workTimeMs);
+    const { writePsd } = await import('ag-psd');
+    const psdBuffer = writePsd(
+      {
+        width: data.dimensions.width,
+        height: data.dimensions.height,
+        children,
+        imageResources: {
+          resolutionInfo: {
+            horizontalResolution: dpi,
+            horizontalResolutionUnit: 'PPI',
+            widthUnit: 'Inches',
+            verticalResolution: dpi,
+            verticalResolutionUnit: 'PPI',
+            heightUnit: 'Inches',
           },
+          ...(workTimeMs > 0 ? { xmpMetadata: buildInkStudioXmpMetadata(workTimeMs) } : {}),
         },
-        {
-          psb: ext === '.psb',
-          noBackground: true,
-        }
-      );
-
-      return {
-        data: psdBuffer,
-        rawBytes: new Uint8Array(psdBuffer),
-        mimeType: 'image/vnd.adobe.photoshop',
-      };
-    } finally {
-      for (const temp of tempCanvases) {
-        releaseTemporaryCanvas(temp);
+      },
+      {
+        psb: ext === '.psb',
+        noBackground: true,
       }
-    }
+    );
+
+    return {
+      data: psdBuffer,
+      rawBytes: new Uint8Array(psdBuffer),
+      mimeType: 'image/vnd.adobe.photoshop',
+    };
   }
 
-  // 2. Native Ink Studio Project (.ink) — Binary v2 container (.sora is read-only)
+  // 2. Native Ink Studio Project (.ink)
   if (ext === '.sora') {
     throw new Error(t('Legacy .sora format is read-only. Save as .ink instead.'));
   }
   if (ext === PRIMARY_PROJECT_EXTENSION) {
-    const result = await serializeInkProject(data, tileGrid);
-    return {
-      data: new Blob([result.bytes as BlobPart], { type: 'application/octet-stream' }),
-      rawBytes: result.bytes,
-      mimeType: 'application/octet-stream',
-      previewDataUrl: result.previewDataUrl,
-    };
+    throw new Error(t('Use native Rust saveNativeInkDocument to save .ink project files.'));
   }
 
-  // 3. JPEG format (tiled GPU compositor with white background)
+  // 3. JPEG format (native DX12 + WIC with white background)
   if (ext === '.jpg' || ext === '.jpeg') {
-    const exported = await exportImage(
-      { ...data, tileGrid },
-      { format: 'jpg', quality: 0.92, fillWhiteBackground: true }
-    );
-    return { data: exported.blob, mimeType: exported.mimeType };
+    const exported = await exportImage(data, {
+      format: 'jpg',
+      quality: 0.92,
+      fillWhiteBackground: true,
+    });
+    const rawBytes = new Uint8Array(await exported.blob.arrayBuffer());
+    return { data: exported.blob, rawBytes, mimeType: exported.mimeType };
   }
 
-  // 4. WebP format (tiled GPU compositor with transparency)
+  // 4. WebP format (native DX12 + RFC-9649 lossless WebP with transparency)
   if (ext === '.webp') {
-    const exported = await exportImage(
-      { ...data, tileGrid },
-      { format: 'webp', quality: 0.92, fillWhiteBackground: false }
-    );
-    return { data: exported.blob, mimeType: exported.mimeType };
+    const exported = await exportImage(data, {
+      format: 'webp',
+      quality: 0.92,
+      fillWhiteBackground: false,
+    });
+    const rawBytes = new Uint8Array(await exported.blob.arrayBuffer());
+    return { data: exported.blob, rawBytes, mimeType: exported.mimeType };
   }
 
-  // 5. Default: PNG format (tiled GPU compositor with transparency)
-  const exported = await exportImage(
-    { ...data, tileGrid },
-    { format: 'png', fillWhiteBackground: false }
-  );
-  return { data: exported.blob, mimeType: exported.mimeType };
+  // 5. Default: PNG format (native DX12 + Rust PNG with transparency)
+  const exported = await exportImage(data, {
+    format: 'png',
+    fillWhiteBackground: false,
+  });
+  const rawBytes = new Uint8Array(await exported.blob.arrayBuffer());
+  return { data: exported.blob, rawBytes, mimeType: exported.mimeType };
 }
 
 /**
@@ -279,11 +245,8 @@ function getSerializedByteSize(content: Blob | ArrayBuffer): number {
 }
 
 /**
- * Prompts user to select save location and format via native OS dialog (Tauri Desktop),
- * File System Access API (`showSaveFilePicker`), or anchor download fallback.
- *
- * Always picks the target path & format FIRST before serializing so Cancel does zero work
- * and the saved bytes always match the chosen format with a single clean extension.
+ * Prompts user to select save location and format via native OS dialog (Tauri Desktop).
+ * Always picks the target path & format FIRST before serializing so Cancel does zero work.
  */
 export async function promptSaveAs(
   data: SaveDocumentData,
@@ -298,7 +261,6 @@ export async function promptSaveAs(
   const cleanStem = sanitizeDocumentStem(data.name, 'Untitled');
   const suggestedName = buildCleanFileName(cleanStem, resolvedDefaultExt, 'Untitled');
 
-  // 1. Native OS Save As dialog in Tauri Desktop (pick path FIRST -> serialize ONCE -> atomic write)
   if (isTauriDesktopEnv()) {
     try {
       const { invoke } = await import('@tauri-apps/api/core');
@@ -322,16 +284,28 @@ export async function promptSaveAs(
           picked.fileName || suggestedName,
           picked.extension || resolvedDefaultExt
         );
-        const serialized = await serializeDocument(
-          { ...data, name: normalized.stem },
-          normalized.extension
-        );
-        const rawBytes = await toRawBytes(serialized);
-        await invoke<number>('write_allowed_file_binary', rawBytes, {
-          headers: {
-            'x-path': encodeURIComponent(chosenPath),
-          },
-        });
+
+        let bytesWritten = 0;
+        let previewDataUrl: string | undefined;
+
+        if (normalized.extension === PRIMARY_PROJECT_EXTENSION && data.tabId) {
+          const nativeSave = await saveNativeInkDocument(data.tabId, chosenPath);
+          bytesWritten = nativeSave.bytesWritten;
+          previewDataUrl = nativeSave.previewDataUrl ?? undefined;
+        } else {
+          const serialized = await serializeDocument(
+            { ...data, name: normalized.stem },
+            normalized.extension
+          );
+          const rawBytes = await toRawBytes(serialized);
+          bytesWritten = rawBytes.byteLength;
+          previewDataUrl = serialized.previewDataUrl;
+          await invoke<number>('write_allowed_file_binary', rawBytes, {
+            headers: {
+              'x-path': encodeURIComponent(chosenPath),
+            },
+          });
+        }
 
         const dir = picked.directory || getParentDirectory(chosenPath);
         if (dir) {
@@ -345,94 +319,18 @@ export async function promptSaveAs(
           name: normalized.fileName,
           path: chosenPath,
           extension: normalized.extension,
-          size: rawBytes.byteLength,
-          previewDataUrl: serialized.previewDataUrl,
+          size: bytesWritten,
+          previewDataUrl,
         };
       }
     } catch (err: unknown) {
       if (err instanceof Error && err.message === 'Save canceled') {
         throw err;
       }
-      console.warn('Native pick-and-save dialog failed, falling back:', err);
+      throw err;
     }
   }
 
-  const allPickerTypes = [
-    {
-      ext: '.ink',
-      description: t('Ink Studio Project (*.ink)'),
-      accept: { 'application/octet-stream': ['.ink'] },
-    },
-    {
-      ext: '.psd',
-      description: t('Photoshop Document with Layers (*.psd)'),
-      accept: { 'image/vnd.adobe.photoshop': ['.psd'] },
-    },
-    {
-      ext: '.png',
-      description: t('PNG Image (*.png)'),
-      accept: { 'image/png': ['.png'] },
-    },
-    {
-      ext: '.jpg',
-      description: t('JPEG Image (*.jpg, *.jpeg)'),
-      accept: { 'image/jpeg': ['.jpg', '.jpeg'] },
-    },
-    {
-      ext: '.webp',
-      description: t('WebP Image (*.webp)'),
-      accept: { 'image/webp': ['.webp'] },
-    },
-  ];
-  // Put the active format first so Chromium's save picker defaults to it cleanly
-  const preferredKey = resolvedDefaultExt === '.jpeg' ? '.jpg' : resolvedDefaultExt;
-  const types = [
-    ...allPickerTypes.filter((t) => t.ext === preferredKey),
-    ...allPickerTypes.filter((t) => t.ext !== preferredKey),
-  ].map(({ description, accept }) => ({ description, accept }));
-
-  // 2. Browser File System Access API (`showSaveFilePicker`)
-  if (typeof window !== 'undefined' && 'showSaveFilePicker' in window) {
-    try {
-      const handle = await (window as any).showSaveFilePicker({
-        suggestedName,
-        id: 'inkstudio-project',
-        types,
-      });
-
-      const normalized = normalizeSavedFileName(
-        handle.name || suggestedName,
-        resolvedDefaultExt
-      );
-
-      const serialized = await serializeDocument(
-        { ...data, name: normalized.stem },
-        normalized.extension
-      );
-      const writable = await handle.createWritable();
-      await writable.write(serialized.data);
-      await writable.close();
-
-      if (data.tabId) {
-        recoveryService.markCleanSaved(data.tabId).catch(console.warn);
-      }
-
-      return {
-        handle,
-        name: handle.name || normalized.fileName,
-        extension: normalized.extension,
-        size: getSerializedByteSize(serialized.data),
-        previewDataUrl: serialized.previewDataUrl,
-      };
-    } catch (err: any) {
-      if (err.name === 'AbortError') {
-        throw new Error('Save canceled');
-      }
-      console.warn('showSaveFilePicker failed or unsupported, using download fallback:', err);
-    }
-  }
-
-  // 3. Anchor download fallback
   if (fallbackToDownload) {
     const serialized = await serializeDocument(
       { ...data, name: cleanStem },
@@ -456,69 +354,47 @@ export async function promptSaveAs(
 }
 
 /**
- * Writes directly to an already selected FileSystemFileHandle or authorized Tauri disk path without prompting.
+ * Writes directly to an authorized Tauri disk path without prompting.
  */
 export async function saveToExistingHandle(
   data: SaveDocumentData,
   fileInfo: SavedFileInfo
 ): Promise<{ size: number; previewDataUrl?: string }> {
-  const hasWebHandle = Boolean(
-    fileInfo.handle && typeof fileInfo.handle.createWritable === 'function'
-  );
   const hasNativePath = Boolean(
     isTauriDesktopEnv() && fileInfo.path && fileInfo.path.trim().length > 0
   );
 
-  if (!hasWebHandle && !hasNativePath) {
+  if (!hasNativePath) {
     throw new Error(t('No valid file handle or disk path to save to'));
   }
 
   const cleanStem = sanitizeDocumentStem(fileInfo.name || data.name, 'Untitled');
   const targetExt = normalizeExtension(fileInfo.extension, PRIMARY_PROJECT_EXTENSION);
 
-  // Prefer native atomic Tauri disk write when running on desktop with a real file path
-  if (hasNativePath) {
-    const serialized = await serializeDocument({ ...data, name: cleanStem }, targetExt);
-    const { invoke } = await import('@tauri-apps/api/core');
-    const bytes = await toRawBytes(serialized);
-    await invoke<number>('write_allowed_file_binary', bytes, {
-      headers: {
-        'x-path': encodeURIComponent(fileInfo.path!),
-      },
-    });
-
-    if (data.tabId) {
-      recoveryService.markCleanSaved(data.tabId).catch(console.warn);
-    }
-
+  if (targetExt === PRIMARY_PROJECT_EXTENSION && data.tabId) {
+    const nativeSave = await saveNativeInkDocument(data.tabId, fileInfo.path!);
+    recoveryService.markCleanSaved(data.tabId).catch(console.warn);
     return {
-      size: bytes.byteLength,
-      previewDataUrl: serialized.previewDataUrl,
+      size: nativeSave.bytesWritten,
+      previewDataUrl: nativeSave.previewDataUrl ?? undefined,
     };
   }
 
-  // Web File System Access API: verify/request readwrite permission before serializing
-  if (typeof fileInfo.handle.queryPermission === 'function') {
-    let perm = await fileInfo.handle.queryPermission({ mode: 'readwrite' });
-    if (perm !== 'granted' && typeof fileInfo.handle.requestPermission === 'function') {
-      perm = await fileInfo.handle.requestPermission({ mode: 'readwrite' });
-    }
-    if (perm !== 'granted') {
-      throw new Error(t('Write permission denied for file handle'));
-    }
-  }
-
   const serialized = await serializeDocument({ ...data, name: cleanStem }, targetExt);
-  const writable = await fileInfo.handle.createWritable();
-  await writable.write(serialized.data);
-  await writable.close();
+  const { invoke } = await import('@tauri-apps/api/core');
+  const bytes = await toRawBytes(serialized);
+  await invoke<number>('write_allowed_file_binary', bytes, {
+    headers: {
+      'x-path': encodeURIComponent(fileInfo.path!),
+    },
+  });
 
   if (data.tabId) {
     recoveryService.markCleanSaved(data.tabId).catch(console.warn);
   }
 
   return {
-    size: getSerializedByteSize(serialized.data),
+    size: bytes.byteLength,
     previewDataUrl: serialized.previewDataUrl,
   };
 }
@@ -534,79 +410,25 @@ export async function promptExportPngImage(
   const cleanStem = sanitizeDocumentStem(defaultName || data.name, 'artwork');
   const suggestedName = buildCleanFileName(cleanStem, '.png', 'artwork');
 
-  // 1. Native OS Save As dialog in Tauri Desktop (pick path & format FIRST -> serialize ONCE -> atomic write)
   if (isTauriDesktopEnv()) {
-    try {
-      const { invoke } = await import('@tauri-apps/api/core');
-      const initialDir = options?.initialDir || getRememberedSaveDir('project') || undefined;
-      const picked = await invoke<NativePickSavePathResponse>('native_pick_save_path', {
-        suggestedName: cleanStem,
-        filters: IMAGE_EXPORT_FILTERS.map((f) => ({ ...f, name: t(f.name) })),
-        defaultFilterIndex: 0,
-        title: t('Export Image As'),
-        initialDir: initialDir ?? null,
-      });
-      if (picked?.canceled) {
-        throw new Error('Export canceled');
-      }
-      if (picked?.path) {
-        const chosenPath = picked.path;
-        const normalized = normalizeSavedFileName(
-          picked.fileName || suggestedName,
-          picked.extension || '.png'
-        );
-        const exportExt =
-          normalized.extension === '.jpg' ||
-          normalized.extension === '.jpeg' ||
-          normalized.extension === '.webp'
-            ? normalized.extension
-            : '.png';
-        const serialized = await serializeDocument({ ...data, name: normalized.stem }, exportExt);
-        const rawBytes = await toRawBytes(serialized);
-        await invoke<number>('write_allowed_file_binary', rawBytes, {
-          headers: {
-            'x-path': encodeURIComponent(chosenPath),
-          },
-        });
-        const dir = picked.directory || getParentDirectory(chosenPath);
-        if (dir) {
-          rememberSaveDir('project', dir);
-        }
-        return normalized.fileName;
-      }
-    } catch (err: unknown) {
-      if (err instanceof Error && err.message === 'Export canceled') {
-        throw err;
-      }
-      console.warn('Native export dialog unavailable, falling back:', err);
+    const { invoke } = await import('@tauri-apps/api/core');
+    const initialDir = options?.initialDir || getRememberedSaveDir('project') || undefined;
+    const picked = await invoke<NativePickSavePathResponse>('native_pick_save_path', {
+      suggestedName: cleanStem,
+      filters: IMAGE_EXPORT_FILTERS.map((f) => ({ ...f, name: t(f.name) })),
+      defaultFilterIndex: 0,
+      title: t('Export Image As'),
+      initialDir: initialDir ?? null,
+    });
+    if (picked?.canceled) {
+      throw new Error('Export canceled');
     }
-  }
-
-  const types = [
-    {
-      description: t('PNG Image (*.png)'),
-      accept: { 'image/png': ['.png'] },
-    },
-    {
-      description: t('JPEG Image (*.jpg, *.jpeg)'),
-      accept: { 'image/jpeg': ['.jpg', '.jpeg'] },
-    },
-    {
-      description: t('WebP Image (*.webp)'),
-      accept: { 'image/webp': ['.webp'] },
-    },
-  ];
-
-  // 2. Browser File System Access API
-  if (typeof window !== 'undefined' && 'showSaveFilePicker' in window) {
-    try {
-      const handle = await (window as any).showSaveFilePicker({
-        suggestedName,
-        id: 'inkstudio-export-image',
-        types,
-      });
-
-      const normalized = normalizeSavedFileName(handle.name || suggestedName, '.png');
+    if (picked?.path) {
+      const chosenPath = picked.path;
+      const normalized = normalizeSavedFileName(
+        picked.fileName || suggestedName,
+        picked.extension || '.png'
+      );
       const exportExt =
         normalized.extension === '.jpg' ||
         normalized.extension === '.jpeg' ||
@@ -614,20 +436,20 @@ export async function promptExportPngImage(
           ? normalized.extension
           : '.png';
       const serialized = await serializeDocument({ ...data, name: normalized.stem }, exportExt);
-      const writable = await handle.createWritable();
-      await writable.write(serialized.data);
-      await writable.close();
-
-      return handle.name || normalized.fileName;
-    } catch (err: any) {
-      if (err.name === 'AbortError') {
-        throw new Error('Export canceled');
+      const rawBytes = await toRawBytes(serialized);
+      await invoke<number>('write_allowed_file_binary', rawBytes, {
+        headers: {
+          'x-path': encodeURIComponent(chosenPath),
+        },
+      });
+      const dir = picked.directory || getParentDirectory(chosenPath);
+      if (dir) {
+        rememberSaveDir('project', dir);
       }
-      console.warn('showSaveFilePicker failed for export, falling back to download:', err);
+      return normalized.fileName;
     }
   }
 
-  // 3. Anchor download fallback
   const serialized = await serializeDocument({ ...data, name: cleanStem }, '.png');
   downloadFile(serialized.data, suggestedName, 'image/png');
   return suggestedName;

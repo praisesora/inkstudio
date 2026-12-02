@@ -48,24 +48,24 @@ import {
   DirtyRect,
   LayerItem,
   Point,
-  TileDelta,
   ToolType,
   VectorStroke,
 } from '../types/editor';
 import { PerspectiveRuler, StraightRuler } from '../types/perspective';
 import { ResizeCanvasOptions } from '../types/settings';
 import {
-  SparseTileGrid,
   TILE_CODEC_EMPTY,
   TILE_CODEC_SUBRECT_LZ4,
-  TileBuffer,
-  parseTileKey,
-  serializeTileBuffer,
-  serializeTileBatchAsync,
-  serializeTileSubRectPatch,
-  deserializeTilePacketStrict,
-  deserializeMixedTilePacketBatchAsync,
-} from '../utils/tileEngine';
+  WireTilePayload,
+  deserializeWireTilePacketStrict,
+  serializeWireTilePacket,
+  wireCodeToFormat,
+} from '../utils/collabTileCodec';
+import {
+  isNativeCanvasActive,
+  nativeCollabEncodeMask,
+  nativeCollabEncodeTiles,
+} from '../utils/nativeEngineBridge';
 import {
   BrushProfileDynamicOverrides,
   CanonicalBrushProfile,
@@ -81,7 +81,6 @@ import { CollabDiagnosticsTracker } from '../utils/collabDiagnostics';
 import { lz4CompressBlock, lz4DecompressBlock } from '../utils/lz4';
 import {
   MAX_SYNC_CANVAS_DIM,
-  extractMaskGrayscaleRect,
   sanitizeAnimationTimeline,
   sanitizeCanvasResize,
   sanitizeClearedFields,
@@ -165,7 +164,6 @@ const CAMERA_SYNC_THROTTLE_MS = 50;
 const MASK_FLAG_FULL_REPLACE = 0x01;
 const MASK_FLAG_LZ4 = 0x02;
 const MASK_FLAG_SOLID_FILL = 0x04;
-const MAX_MASK_CHUNK_DIM = 1024;
 const MAX_MASK_DECODE_BYTES = 4 * 1024 * 1024; // 4 MB safety ceiling per mask packet
 
 const MAX_BINARY_PACKET_BYTES = 16 * 1024 * 1024;
@@ -203,9 +201,9 @@ const sharedTextDecoder = new TextDecoder();
 
 export interface OutgoingTileEntry {
   layerId: string;
-  tile: TileBuffer;
-  /** Optional prior tile bytes for computing a compact `TILE_CODEC_SUBRECT_LZ4` patch when base tile is already known remotely. */
-  beforeData?: Uint8Array | null;
+  tile: WireTilePayload;
+  /** Optional pre-encoded binary tile packet straight from Rust `ink-engine`. */
+  encodedPacket?: Uint8Array;
 }
 
 export interface SendTileDeltasResult {
@@ -648,7 +646,7 @@ export function decodeStrokeChunkV2Payload(payloadBytes: Uint8Array): StrokeChun
   };
 }
 
-function cloneTileBufferForAsyncSend(tile: TileBuffer): TileBuffer {
+function cloneTileBufferForAsyncSend(tile: WireTilePayload): WireTilePayload {
   if (tile.data === null) {
     return { ...tile, data: null };
   }
@@ -1629,7 +1627,6 @@ class MultiplayerService {
   private sentAssetHashesByPeer: Map<string, Set<string>> = new Map();
   private sentTileVersions: Map<string, number> = new Map();
   private knownRemoteBaseTiles: Set<string> = new Set();
-  private sentDeltaBatches: WeakSet<TileDelta[]> = new WeakSet();
 
   // Content-addressed BrushSettings profile caching (shrinks repeated STROKE_START to ~60-78 bytes)
   private brushProfileCache: Map<string, CanonicalBrushProfile> = new Map();
@@ -2204,15 +2201,52 @@ class MultiplayerService {
 
         if (tileBatch.length === 0) continue;
 
-        const decodedPackets = await deserializeMixedTilePacketBatchAsync(
-          tileBatch.map((it) => ({ layerId: it.layerId, packet: it.tilePacket }))
-        );
-
         if (this.connectionEpoch !== epoch) return;
 
-        for (let i = 0; i < decodedPackets.length; i++) {
-          const decoded = decodedPackets[i];
+        const nativeMode = isNativeCanvasActive();
+        for (let i = 0; i < tileBatch.length; i++) {
           const meta = tileBatch[i];
+          if (nativeMode) {
+            const pView = new DataView(
+              meta.tilePacket.buffer,
+              meta.tilePacket.byteOffset,
+              meta.tilePacket.byteLength
+            );
+            const tileX = pView.getInt32(0, true);
+            const tileY = pView.getInt32(4, true);
+            const format = wireCodeToFormat(pView.getUint8(8));
+            const version = pView.getUint32(9, true);
+            const codec = pView.getUint8(13);
+            if (
+              !format ||
+              tileX < 0 ||
+              tileY < 0 ||
+              tileX >= MAX_TILE_COORD ||
+              tileY >= MAX_TILE_COORD
+            ) {
+              continue;
+            }
+            if (codec !== TILE_CODEC_EMPTY) {
+              this.knownRemoteBaseTiles.add(meta.tileKey);
+            } else {
+              this.knownRemoteBaseTiles.delete(meta.tileKey);
+            }
+            const msg: TileStreamMessage = {
+              type: 'BINARY_TILE',
+              layerId: meta.layerId,
+              tileX,
+              tileY,
+              format,
+              version,
+              data: null,
+              rawPacket: meta.tilePacket.slice(),
+              ...(meta.serverSeq > 0 ? { seq: meta.serverSeq } : {}),
+            };
+            this.notifyHandlers(msg);
+            continue;
+          }
+
+          const decoded = deserializeWireTilePacketStrict(meta.layerId, meta.tilePacket);
           if (!decoded) continue;
           if (decoded.kind === 'full') {
             const tile = decoded.tile;
@@ -2238,6 +2272,7 @@ class MultiplayerService {
               format: tile.format,
               version: tile.version,
               data: tile.data,
+              rawPacket: meta.tilePacket.slice(),
               ...(meta.serverSeq > 0 ? { seq: meta.serverSeq } : {}),
             };
             this.notifyHandlers(msg);
@@ -2259,6 +2294,7 @@ class MultiplayerService {
               version: decoded.version,
               data: null,
               subRect: decoded.subRect,
+              rawPacket: meta.tilePacket.slice(),
               ...(meta.serverSeq > 0 ? { seq: meta.serverSeq } : {}),
             };
             this.notifyHandlers(msg);
@@ -3278,7 +3314,46 @@ class MultiplayerService {
         offset += layerIdLen;
 
         const tilePacket = payloadBytes.subarray(offset);
-        const decoded = deserializeTilePacketStrict(layerId, tilePacket);
+        if (isNativeCanvasActive()) {
+          if (tilePacket.byteLength < TILE_PACKET_HEADER_BYTES) return null;
+          const tView = new DataView(
+            tilePacket.buffer,
+            tilePacket.byteOffset,
+            tilePacket.byteLength
+          );
+          const tileX = tView.getInt32(0, true);
+          const tileY = tView.getInt32(4, true);
+          const format = wireCodeToFormat(tView.getUint8(8));
+          const version = tView.getUint32(9, true);
+          const codec = tView.getUint8(13);
+          if (
+            !format ||
+            tileX < 0 ||
+            tileY < 0 ||
+            tileX >= MAX_TILE_COORD ||
+            tileY >= MAX_TILE_COORD
+          ) {
+            return null;
+          }
+          const tileKey = `${layerId}:${tileX}:${tileY}`;
+          if (codec !== TILE_CODEC_EMPTY) {
+            this.knownRemoteBaseTiles.add(tileKey);
+          } else {
+            this.knownRemoteBaseTiles.delete(tileKey);
+          }
+          return {
+            type: 'BINARY_TILE',
+            layerId,
+            tileX,
+            tileY,
+            format,
+            version,
+            data: null,
+            rawPacket: tilePacket.slice(),
+          } as TileStreamMessage;
+        }
+
+        const decoded = deserializeWireTilePacketStrict(layerId, tilePacket);
         if (!decoded) return null;
 
         if (decoded.kind === 'full') {
@@ -3305,6 +3380,7 @@ class MultiplayerService {
             format: tile.format,
             version: tile.version,
             data: tile.data,
+            rawPacket: tilePacket.slice(),
           } as TileStreamMessage;
         }
 
@@ -3325,6 +3401,7 @@ class MultiplayerService {
           version: decoded.version,
           data: null,
           subRect: decoded.subRect,
+          rawPacket: tilePacket.slice(),
         } as TileStreamMessage;
       }
 
@@ -4091,7 +4168,7 @@ class MultiplayerService {
     emitNow();
   }
 
-  private recordSentTileVersion(layerId: string, tile: TileBuffer): void {
+  private recordSentTileVersion(layerId: string, tile: WireTilePayload): void {
     const tileKey = `${layerId}:${tile.tileX}:${tile.tileY}`;
     if (tile.data === null) {
       this.sentTileVersions.delete(tileKey);
@@ -4106,13 +4183,13 @@ class MultiplayerService {
 
   private sendSerializedTilePacket(
     layerId: string,
-    tile: TileBuffer,
+    tile: WireTilePayload | null,
     tileBytes: Uint8Array,
     targetPeerId?: string | number,
     skipVersionRecord: boolean = false
   ): void {
     if (!this.isConnected() || !this.canSendMutation()) return;
-    if (targetPeerId === undefined && !skipVersionRecord) {
+    if (tile && targetPeerId === undefined && !skipVersionRecord) {
       this.recordSentTileVersion(layerId, tile);
     }
 
@@ -4141,7 +4218,7 @@ class MultiplayerService {
    * Stream a single LZ4-compressed binary tile (or 14-byte deletion tombstone when tile.data === null).
    * Preserves FIFO ordering behind any active async outgoing tile batch.
    */
-  public sendTileDelta(layerId: string, tile: TileBuffer, targetPeerId?: string | number) {
+  public sendTileDelta(layerId: string, tile: WireTilePayload, targetPeerId?: string | number) {
     if (!this.isConnected() || !this.canSendMutation()) return;
 
     if (this.outgoingTileFlushInFlight || this.outgoingTileQueue.length > 0) {
@@ -4158,17 +4235,12 @@ class MultiplayerService {
       return;
     }
 
-    const tileBytes = serializeTileBuffer(tile);
+    const tileBytes = serializeWireTilePacket(tile);
     this.sendSerializedTilePacket(layerId, tile, tileBytes, targetPeerId);
   }
 
   /**
-   * Adaptive tile batch streaming pipeline shared by `sendTileDeltas`, `streamLayerTiles`,
-   * and `streamTilesPaced`:
-   * - `<= 4` tiles with no active async queue & no backpressure: sub-ms synchronous path.
-   * - Larger batches / backpressure / active async queue: offloads LZ4 compression via
-   *   `serializeTileBatchAsync` (Rust Rayon in Tauri, Compression Worker in Web) with strict
-   *   FIFO ordering and transport backpressure pacing.
+   * Adaptive tile batch streaming pipeline with strict FIFO ordering and transport backpressure pacing.
    */
   public streamTileEntries(
     entries: OutgoingTileEntry[],
@@ -4198,11 +4270,7 @@ class MultiplayerService {
     if (canFlushSync) {
       for (let i = 0; i < entries.length; i++) {
         const entry = entries[i];
-        const subRectPacket =
-          targetPeerId === undefined && entry.beforeData && entry.tile.data
-            ? serializeTileSubRectPatch(entry.tile, entry.beforeData)
-            : null;
-        const tileBytes = subRectPacket ?? serializeTileBuffer(entry.tile);
+        const tileBytes = entry.encodedPacket ?? serializeWireTilePacket(entry.tile);
         this.sendSerializedTilePacket(entry.layerId, entry.tile, tileBytes, targetPeerId, true);
       }
       if (options?.strokeId) {
@@ -4218,16 +4286,10 @@ class MultiplayerService {
 
     const clonedEntries: OutgoingTileEntry[] = new Array(entries.length);
     for (let i = 0; i < entries.length; i++) {
-      let clonedBefore: Uint8Array | undefined;
-      if (targetPeerId === undefined && entries[i].beforeData) {
-        const srcBefore = entries[i].beforeData!;
-        clonedBefore = new Uint8Array(srcBefore.byteLength);
-        clonedBefore.set(srcBefore);
-      }
       clonedEntries[i] = {
         layerId: entries[i].layerId,
         tile: cloneTileBufferForAsyncSend(entries[i].tile),
-        ...(clonedBefore ? { beforeData: clonedBefore } : {}),
+        ...(entries[i].encodedPacket ? { encodedPacket: entries[i].encodedPacket } : {}),
       };
     }
 
@@ -4292,39 +4354,12 @@ class MultiplayerService {
         const slice = head.entries.slice(head.cursor, end);
         head.cursor = end;
 
-        // Try compact sub-rect patches for room-broadcast deltas with known base tiles;
-        // batch-compress all remaining full tiles asynchronously.
-        const serializedPackets: Array<Uint8Array | null> = new Array(slice.length).fill(null);
-        const fullBatchTiles: TileBuffer[] = [];
-        const fullBatchIndices: number[] = [];
         for (let i = 0; i < slice.length; i++) {
           const entry = slice[i];
-          if (head.targetPeerId === undefined && entry.beforeData && entry.tile.data) {
-            const subPkt = serializeTileSubRectPatch(entry.tile, entry.beforeData);
-            if (subPkt) {
-              serializedPackets[i] = subPkt;
-              continue;
-            }
-          }
-          fullBatchIndices.push(i);
-          fullBatchTiles.push(entry.tile);
-        }
-
-        if (fullBatchTiles.length > 0) {
-          const fullPackets = await serializeTileBatchAsync(fullBatchTiles);
-          if (this.connectionEpoch !== epoch || !this.isConnected()) return;
-          for (let k = 0; k < fullBatchIndices.length; k++) {
-            serializedPackets[fullBatchIndices[k]] = fullPackets[k];
-          }
-        }
-        if (this.connectionEpoch !== epoch || !this.isConnected()) return;
-
-        for (let i = 0; i < slice.length; i++) {
-          const pkt = serializedPackets[i];
-          if (!pkt) continue;
+          const pkt = entry.encodedPacket ?? serializeWireTilePacket(entry.tile);
           this.sendSerializedTilePacket(
-            slice[i].layerId,
-            slice[i].tile,
+            entry.layerId,
+            entry.tile,
             pkt,
             head.targetPeerId,
             true
@@ -4375,107 +4410,103 @@ class MultiplayerService {
   }
 
   /**
-   * Broadcast authoritative LZ4-compressed BINARY_TILE packets for all tiles touched
-   * by a raster operation (stroke, fill, transform, liquify, filter, tonal, undo/redo).
-   * Idempotent per TileDelta[] reference unless options.force is set.
+   * Direct Rust-to-wire tile streaming: asks `ink-engine` (`native_collab_encode_tiles`)
+   * to LZ4-encode the requested tiles (or all populated tiles of `layerId`) and transmits
+   * the resulting binary packets straight over WS/WebRTC with zero JS pixel decoding!
    */
-  public sendTileDeltas(
-    deltas: TileDelta[],
-    grid: SparseTileGrid,
-    options?: { force?: boolean; strokeId?: string; onFlushed?: () => void }
-  ): SendTileDeltasResult {
-    if (!this.isConnected() || !this.canSendMutation() || !deltas || deltas.length === 0) {
+  public streamNativeLayerTiles(
+    layerId: string,
+    options?: {
+      coords?: { tx: number; ty: number }[];
+      targetPeerId?: string | number;
+      strokeId?: string;
+      docId?: string | null;
+      onFlushed?: () => void;
+    }
+  ): void {
+    if (!this.isConnected() || !this.canSendMutation() || !layerId) {
       if (options?.strokeId) {
         this.markStrokeTileCommit(options.strokeId, 0);
       }
       options?.onFlushed?.();
-      return { tileCount: 0, pending: false };
+      return;
     }
-    if (!options?.force && this.sentDeltaBatches.has(deltas)) {
-      options?.onFlushed?.();
-      return { tileCount: 0, pending: false };
-    }
-    this.sentDeltaBatches.add(deltas);
 
-    const seenKeys = new Set<string>();
-    const queue: OutgoingTileEntry[] = [];
-
-    for (let i = 0; i < deltas.length; i++) {
-      const delta = deltas[i];
-      if (seenKeys.has(delta.key)) continue;
-      seenKeys.add(delta.key);
-
-      const { layerId, tileX, tileY } = parseTileKey(delta.key);
-      const tile = grid.getTile(layerId, tileX, tileY, 0);
-      if (tile && tile.data) {
-        // Only eligible for sub-rect patch when base tile is already confirmed remotely AND not forced full resync
-        const canUseSubRect =
-          !options?.force &&
-          delta.beforeData !== null &&
-          this.knownRemoteBaseTiles.has(delta.key);
-        queue.push({
-          layerId,
-          tile,
-          ...(canUseSubRect ? { beforeData: delta.beforeData } : {}),
-        });
-      } else {
-        queue.push({
-          layerId,
-          tile: {
+    const epoch = this.connectionEpoch;
+    void nativeCollabEncodeTiles(layerId, options?.coords ?? null, options?.docId ?? null)
+      .then((packets) => {
+        if (this.connectionEpoch !== epoch || !this.isConnected()) {
+          options?.onFlushed?.();
+          return;
+        }
+        if (packets.length === 0) {
+          if (options?.strokeId) {
+            this.markStrokeTileCommit(options.strokeId, 0);
+          }
+          options?.onFlushed?.();
+          return;
+        }
+        const entries: OutgoingTileEntry[] = [];
+        for (let i = 0; i < packets.length; i++) {
+          const pkt = packets[i];
+          if (pkt.byteLength < TILE_PACKET_HEADER_BYTES) continue;
+          const v = new DataView(pkt.buffer, pkt.byteOffset, pkt.byteLength);
+          const tileX = v.getInt32(0, true);
+          const tileY = v.getInt32(4, true);
+          const format = wireCodeToFormat(v.getUint8(8)) ?? 'color-32bit';
+          const version = v.getUint32(9, true);
+          const codec = v.getUint8(13);
+          entries.push({
             layerId,
-            tileX,
-            tileY,
-            format: delta.format,
-            data: null,
-            dirty: true,
-            version: 0,
-            isPagedToDisk: false,
-            lastAccessTimestamp: 0,
-            lod: 0,
-          },
+            tile: {
+              layerId,
+              tileX,
+              tileY,
+              format,
+              version,
+              data: codec === TILE_CODEC_EMPTY ? null : new Uint8Array(0),
+            },
+            encodedPacket: pkt,
+          });
+        }
+        this.streamTileEntries(entries, options?.targetPeerId, {
+          strokeId: options?.strokeId,
+          onFlushed: options?.onFlushed,
         });
-      }
-    }
-
-    return this.streamTileEntries(queue, undefined, {
-      strokeId: options?.strokeId,
-      onFlushed: options?.onFlushed,
-    });
+      })
+      .catch(() => {
+        options?.onFlushed?.();
+      });
   }
 
   /**
-   * Stream all populated LOD 0 tiles of a layer as LZ4-compressed BINARY_TILE packets.
-   * Deduplicates unchanged tile versions unless options.force is true.
+   * Streams all tiles touching a canvas dirty rectangle straight from Rust `ink-engine`.
    */
-  public streamLayerTiles(
+  public streamNativeDirtyRectTiles(
     layerId: string,
-    grid: SparseTileGrid,
-    options?: { force?: boolean; targetPeerId?: string | number; onFlushed?: () => void }
-  ): SendTileDeltasResult {
-    if (!this.isConnected() || !this.canSendMutation()) {
-      options?.onFlushed?.();
-      return { tileCount: 0, pending: false };
+    rect: DirtyRect | null | undefined,
+    options?: {
+      targetPeerId?: string | number;
+      strokeId?: string;
+      docId?: string | null;
+      onFlushed?: () => void;
     }
-    const tiles = grid.getLayerTiles(layerId);
-    if (tiles.length === 0) {
-      options?.onFlushed?.();
-      return { tileCount: 0, pending: false };
+  ): void {
+    if (!rect || rect.width <= 0 || rect.height <= 0) {
+      this.streamNativeLayerTiles(layerId, options);
+      return;
     }
-
-    const force = Boolean(options?.force);
-    const queue: OutgoingTileEntry[] = [];
-    for (let i = 0; i < tiles.length; i++) {
-      const t = tiles[i];
-      if (!t.data || t.data.byteLength === 0) continue;
-      if (!force && options?.targetPeerId === undefined && t.version > 0) {
-        const key = `${layerId}:${t.tileX}:${t.tileY}`;
-        if (this.sentTileVersions.get(key) === t.version) continue;
+    const minTx = Math.max(0, Math.floor(rect.x / 256));
+    const minTy = Math.max(0, Math.floor(rect.y / 256));
+    const maxTx = Math.max(minTx, Math.floor((rect.x + rect.width - 1) / 256));
+    const maxTy = Math.max(minTy, Math.floor((rect.y + rect.height - 1) / 256));
+    const coords: { tx: number; ty: number }[] = [];
+    for (let ty = minTy; ty <= maxTy; ty++) {
+      for (let tx = minTx; tx <= maxTx; tx++) {
+        coords.push({ tx, ty });
       }
-      queue.push({ layerId, tile: t });
     }
-    return this.streamTileEntries(queue, options?.targetPeerId, {
-      onFlushed: options?.onFlushed,
-    });
+    this.streamNativeLayerTiles(layerId, { ...options, coords });
   }
 
   /**
@@ -4855,138 +4886,68 @@ class MultiplayerService {
     this.sendMaskPacket(layerId, 0, 0, width, height, isFullReplace, value, null, targetPeerId);
   }
 
-  public sendLayerMaskData(
+  /**
+   * Streams a layer's non-destructive 8-bit mask directly from Rust `ink-engine`
+   * (`native_collab_encode_mask`) over `CODE_LAYER_MASK_DATA` without any `<canvas>`.
+   */
+  public sendNativeLayerMask(
     layerId: string,
-    maskCanvas: HTMLCanvasElement,
-    rect?: DirtyRect,
     targetPeerId?: string | number,
-    onFlushed?: () => void
-  ) {
-    if (!this.isConnected() || !maskCanvas || maskCanvas.width <= 0 || maskCanvas.height <= 0) {
+    onFlushed?: () => void,
+    docId?: string | null
+  ): void {
+    if (!this.isConnected() || !this.canSendMutation() || !layerId) {
       onFlushed?.();
       return;
     }
+    const epoch = this.connectionEpoch;
+    void nativeCollabEncodeMask(layerId, docId ?? null)
+      .then((packet) => {
+        if (this.connectionEpoch !== epoch || !this.isConnected() || !packet || packet.byteLength < 10) {
+          onFlushed?.();
+          return;
+        }
+        const pView = new DataView(packet.buffer, packet.byteOffset, packet.byteLength);
+        const width = pView.getUint32(1, true);
+        const height = pView.getUint32(5, true);
+        const lz4Body = packet.subarray(10);
+        if (width <= 0 || height <= 0) {
+          onFlushed?.();
+          return;
+        }
 
-    const isFull = !rect;
-    const x0 = rect ? Math.max(0, Math.min(maskCanvas.width - 1, Math.floor(rect.x))) : 0;
-    const y0 = rect ? Math.max(0, Math.min(maskCanvas.height - 1, Math.floor(rect.y))) : 0;
-    const x1 = rect
-      ? Math.max(x0 + 1, Math.min(maskCanvas.width, Math.ceil(rect.x + rect.width)))
-      : maskCanvas.width;
-    const y1 = rect
-      ? Math.max(y0 + 1, Math.min(maskCanvas.height, Math.ceil(rect.y + rect.height)))
-      : maskCanvas.height;
-    const totalW = x1 - x0;
-    const totalH = y1 - y0;
-    if (totalW <= 0 || totalH <= 0) {
-      onFlushed?.();
-      return;
-    }
-
-    // Small rects (<= 1024x1024) send in a single packet
-    if (totalW * totalH <= MAX_MASK_CHUNK_DIM * MAX_MASK_CHUNK_DIM) {
-      const extracted = extractMaskGrayscaleRect(maskCanvas, {
-        x: x0,
-        y: y0,
-        width: totalW,
-        height: totalH,
+        const layerIdBytes = sharedTextEncoder.encode(layerId);
+        if (layerIdBytes.length === 0 || layerIdBytes.length > 256) {
+          onFlushed?.();
+          return;
+        }
+        const flags = MASK_FLAG_FULL_REPLACE | MASK_FLAG_LZ4;
+        const payloadSize = 2 + layerIdBytes.length + 1 + 16 + lz4Body.byteLength;
+        const frame = new Uint8Array(11 + payloadSize);
+        const view = new DataView(frame.buffer);
+        view.setUint8(0, BINARY_MAGIC_0);
+        view.setUint8(1, BINARY_MAGIC_1);
+        view.setUint8(2, CODE_LAYER_MASK_DATA);
+        view.setUint32(3, this.getNextLamport(), true);
+        view.setUint32(7, payloadSize, true);
+        let offset = 11;
+        view.setUint16(offset, layerIdBytes.length, true);
+        offset += 2;
+        frame.set(layerIdBytes, offset);
+        offset += layerIdBytes.length;
+        frame[offset++] = flags;
+        view.setUint32(offset, 0, true);
+        view.setUint32(offset + 4, 0, true);
+        view.setUint32(offset + 8, width, true);
+        view.setUint32(offset + 12, height, true);
+        offset += 16;
+        frame.set(lz4Body, offset);
+        this.sendBinary(frame, targetPeerId);
+        onFlushed?.();
+      })
+      .catch(() => {
+        onFlushed?.();
       });
-      if (!extracted) {
-        onFlushed?.();
-        return;
-      }
-      this.sendMaskPacket(
-        layerId,
-        extracted.x,
-        extracted.y,
-        extracted.width,
-        extracted.height,
-        isFull,
-        extracted.solidValue,
-        extracted.solidValue === null ? extracted.pixels : null,
-        targetPeerId
-      );
-      onFlushed?.();
-      return;
-    }
-
-    // Large masks: chunk into <= 1024x1024 tiles so every packet stays well under the 8MB WS ceiling
-    const chunks: Array<{
-      x: number;
-      y: number;
-      width: number;
-      height: number;
-      solidValue: number | null;
-      pixels: Uint8Array | null;
-    }> = [];
-    for (let cy = y0; cy < y1; cy += MAX_MASK_CHUNK_DIM) {
-      const ch = Math.min(MAX_MASK_CHUNK_DIM, y1 - cy);
-      for (let cx = x0; cx < x1; cx += MAX_MASK_CHUNK_DIM) {
-        const cw = Math.min(MAX_MASK_CHUNK_DIM, x1 - cx);
-        const extracted = extractMaskGrayscaleRect(maskCanvas, {
-          x: cx,
-          y: cy,
-          width: cw,
-          height: ch,
-        });
-        if (!extracted) continue;
-        chunks.push({
-          x: extracted.x,
-          y: extracted.y,
-          width: extracted.width,
-          height: extracted.height,
-          solidValue: extracted.solidValue,
-          pixels: extracted.solidValue === null ? extracted.pixels : null,
-        });
-      }
-    }
-
-    if (chunks.length === 0) {
-      onFlushed?.();
-      return;
-    }
-
-    // Fast collapse if all chunks share the same uniform solid fill
-    const firstSolid = chunks[0].solidValue;
-    if (firstSolid !== null && chunks.every((c) => c.solidValue === firstSolid)) {
-      this.sendMaskPacket(layerId, x0, y0, totalW, totalH, isFull, firstSolid, null, targetPeerId);
-      onFlushed?.();
-      return;
-    }
-
-    const MAX_BUFFERED_BYTES = 2 * 1024 * 1024;
-    let idx = 0;
-    const pump = () => {
-      if (!this.isConnected()) {
-        onFlushed?.();
-        return;
-      }
-      if (this.getBufferedAmount() > MAX_BUFFERED_BYTES) {
-        setTimeout(pump, 20);
-        return;
-      }
-      const end = Math.min(idx + 8, chunks.length);
-      for (; idx < end; idx++) {
-        const c = chunks[idx];
-        this.sendMaskPacket(
-          layerId,
-          c.x,
-          c.y,
-          c.width,
-          c.height,
-          false,
-          c.solidValue,
-          c.pixels,
-          targetPeerId
-        );
-      }
-      if (idx < chunks.length) {
-        setTimeout(pump, 4);
-      } else {
-        onFlushed?.();
-      }
-    };
-    pump();
   }
 
   // --- Perspective Ruler, Straight Ruler, Animation & Canvas Resize Sync ---

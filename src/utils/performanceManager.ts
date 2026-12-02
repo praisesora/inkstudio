@@ -4,7 +4,7 @@
  * Bridges AppSettings (RAM allocation, GPU renderer & power preference, VRAM cache pool,
  * HiDPI scaling, CPU worker thread limits, and Scratch Disk settings) to:
  * - ViewportCompositor (WebGL2 / Canvas2D)
- * - WebGlBrushEngine & BrushEngine
+ * - Native Rust DX12 `ink-engine` compositor & GPU brush engine
  * - DocumentStore (Tile RAM & Undo RAM budgets)
  * - Rust Tauri desktop backend (hardware telemetry, Rayon worker pool, custom scratch disk, WebView2 GPU flags)
  */
@@ -22,7 +22,7 @@ import {
   ScratchDiskCompression,
   ViewportResolutionScale,
 } from '../types/settings';
-import { isTauriEnvironment } from './tileEngine/scratchDriver';
+import { isTauriEnvironment } from './tauriEnv';
 import { t, td } from '../i18n';
 
 export interface GpuAdapterInfo {
@@ -126,7 +126,7 @@ export interface RuntimePerformanceConfig {
 }
 
 export interface CompositorTelemetry {
-  backend: 'webgl2' | 'canvas2d';
+  backend: 'dx12' | 'webgl2' | 'canvas2d';
   rendererName: string;
   arrayPoolUsed: number;
   arrayPoolCapacity: number;

@@ -26,7 +26,6 @@ import {
   resizeCropRectByHandle,
 } from '../canvasResizeCrop';
 import { sanitizeCanvasResize } from '../collabSyncUtils';
-import { SparseTileGrid } from '../tileEngine';
 import { useLayerResize } from '../../hooks/layerManager/useLayerResize';
 import { CanvasDimensions, LayerItem } from '../../types/editor';
 import { ResizeCanvasOptions } from '../../types/settings';
@@ -711,33 +710,11 @@ describe('canvasResizeCrop geometry & draft engine', () => {
 // 2. Layer Resize Engine & Collab Sync Tests
 // ---------------------------------------------------------------------------
 
-function readGridPixel(grid: SparseTileGrid, layerId: string, x: number, y: number): number[] {
-  const tile = grid.getTile(layerId, x >> 8, y >> 8, 0);
-  if (!tile) return [0, 0, 0, 0];
-  const rgba = grid.getTileAsRGBA(tile);
-  const off = ((y & 255) * 256 + (x & 255)) << 2;
-  return [rgba[off], rgba[off + 1], rgba[off + 2], rgba[off + 3]];
-}
-
 describe('useLayerResize custom crop offsets & non-raster layer transform', () => {
-  it('crops raster tiles and shifts comic frames, vectors, text, and balloons by exact manual offset', () => {
+  it('shifts comic frames, vectors, text, and balloons by exact manual offset on crop and expand', () => {
     const dom = installMiniDom();
     try {
-      const grid = new SparseTileGrid();
       const origDims: CanvasDimensions = { width: 400, height: 300, dpi: 300 };
-
-      // Paint a bright red pixel at (150, 100) on layer-1
-      grid.setLayerFormat('layer-1', 'color-32bit');
-      grid.markLayerIngested('layer-1');
-      grid.writeImageData(
-        'layer-1',
-        { data: new Uint8ClampedArray([255, 10, 20, 255]), width: 1, height: 1 },
-        150,
-        100,
-        'color-32bit',
-        true
-      );
-      grid.fillLayerSolidColor('layer-bg', 400, 300, '#ffffff', 'color-32bit');
 
       let layersState: LayerItem[] = [
         {
@@ -850,7 +827,7 @@ describe('useLayerResize custom crop offsets & non-raster layer transform', () =
         const api = useLayerResize({
           dimensions: currentDims,
           dimensionsRef: { current: currentDims },
-          activeTileGridRef: { current: grid },
+          activeSessionIdRef: { current: 'doc-resize-test' },
           layers: layersState,
           layersRef: { current: layersState },
           activeLayerId: 'layer-1',
@@ -881,11 +858,6 @@ describe('useLayerResize custom crop offsets & non-raster layer transform', () =
           { width: 200, height: 150, scaleContent: false, offsetX: -120, offsetY: -80 }
         );
       });
-
-      // Pixel originally at (150, 100) must now be at (30, 20)
-      expect(readGridPixel(grid, 'layer-1', 30, 20)).toEqual([255, 10, 20, 255]);
-      // Old location (150, 100) must be transparent
-      expect(readGridPixel(grid, 'layer-1', 150, 100)[3]).toBe(0);
 
       // Vector stroke + handles shifted by (-120, -80)
       const vecLayer = layersState.find((l) => l.id === 'layer-vec')!;
@@ -920,10 +892,10 @@ describe('useLayerResize custom crop offsets & non-raster layer transform', () =
           { width: 320, height: 240, scaleContent: false, offsetX: 60, offsetY: 40 }
         );
       });
-      // Previously at (30, 20), now shifted by (+60, +40) to (90, 60)
-      expect(readGridPixel(grid, 'layer-1', 90, 60)).toEqual([255, 10, 20, 255]);
-      // Newly expanded background margin at (10, 10) is solid white
-      expect(readGridPixel(grid, 'layer-bg', 10, 10)).toEqual([255, 255, 255, 255]);
+      // Vector knot shifted by (+60, +40) to (90, 60)
+      const expandedVecLayer = layersState.find((l) => l.id === 'layer-vec')!;
+      expect(expandedVecLayer.vectorStrokes![0].knots[0].x).toBe(90);
+      expect(expandedVecLayer.vectorStrokes![0].knots[0].y).toBe(60);
 
       act(() => {
         root.unmount();

@@ -5,7 +5,7 @@
 //! so blending, filtering, and zoomed-out mipmaps execute with zero 8-bit banding.
 
 use crate::memory::ScratchBackend;
-use crate::tiles::{TileCoord, TileData, BYTES_16F, TILE_SIZE};
+use crate::tiles::{TileCoord, TileData, BYTES_16F, BYTES_R16F, TILE_SIZE};
 use bytemuck::{Pod, Zeroable};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -112,6 +112,16 @@ pub struct GpuPoolStats {
     pub mipmaps_generated: u64,
 }
 
+/// Lazily-allocated `R16Float` `Texture2DArray` storing sparse `256×256` impasto heightfield tiles
+/// (128 KB/slot). Allocated only when a document actually paints or loads impasto height tiles.
+struct ImpastoGpuAtlas {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    capacity: u32,
+    slots: Vec<SlotRecord>,
+    key_to_slot: HashMap<GpuTileKey, u32>,
+}
+
 /// L1 GPU VRAM tiled atlas (`256×256×N` `Rgba16Float`) + LRU allocator + compute mipmap generator.
 pub struct GpuTilePool {
     atlas_texture: wgpu::Texture,
@@ -130,6 +140,12 @@ pub struct GpuTilePool {
     mask_capacity: u32,
     mask_slots: Vec<SlotRecord>,
     mask_key_to_slot: HashMap<GpuTileKey, u32>,
+
+    // Lazily-allocated R16Float 2D array pool for persistent 3D impasto heightfield tiles (128 KB/slot)
+    impasto_atlas: Option<ImpastoGpuAtlas>,
+    impasto_desired_capacity: u32,
+    _dummy_impasto_tex: wgpu::Texture,
+    dummy_impasto_view: wgpu::TextureView,
 
     slots: Vec<SlotRecord>,
     key_to_slot: HashMap<GpuTileKey, u32>,
@@ -264,6 +280,9 @@ impl GpuTilePool {
             })
             .collect();
 
+        let (_dummy_impasto_tex, dummy_impasto_view) = Self::create_dummy_impasto_atlas(device);
+        let impasto_desired_capacity = (capacity / 2).clamp(32, max_layers);
+
         Self {
             atlas_texture,
             atlas_array_view,
@@ -277,11 +296,77 @@ impl GpuTilePool {
             mask_capacity,
             mask_slots,
             mask_key_to_slot: HashMap::with_capacity(mask_capacity as usize),
+            impasto_atlas: None,
+            impasto_desired_capacity,
+            _dummy_impasto_tex,
+            dummy_impasto_view,
             slots,
             key_to_slot: HashMap::with_capacity(capacity as usize),
             frame_counter: 1,
             evictions: 0,
             mipmaps_generated: 0,
+        }
+    }
+
+    fn create_dummy_impasto_atlas(device: &wgpu::Device) -> (wgpu::Texture, wgpu::TextureView) {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ink-dummy-impasto-r16f"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("ink-dummy-impasto-r16f-view"),
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        (texture, view)
+    }
+
+    fn create_impasto_atlas(device: &wgpu::Device, capacity: u32) -> ImpastoGpuAtlas {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ink-l1-impasto-atlas-r16f"),
+            size: wgpu::Extent3d {
+                width: TILE_SIZE as u32,
+                height: TILE_SIZE as u32,
+                depth_or_array_layers: capacity,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("ink-l1-impasto-atlas-r16f-view"),
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        let slots = (0..capacity)
+            .map(|_| SlotRecord {
+                key: None,
+                version: 0,
+                last_used_frame: 0,
+            })
+            .collect();
+        ImpastoGpuAtlas {
+            texture,
+            view,
+            capacity,
+            slots,
+            key_to_slot: HashMap::with_capacity(capacity as usize),
         }
     }
 
@@ -361,19 +446,60 @@ impl GpuTilePool {
     }
 
     #[inline]
+    pub fn mask_atlas_texture(&self) -> &wgpu::Texture {
+        &self.mask_atlas_texture
+    }
+
+    /// Returns the lazily-allocated `R16Float` impasto heightfield `Texture2DArray` view
+    /// (or a 1×1×1 dummy view when no impasto tiles exist yet).
+    #[inline]
+    pub fn impasto_atlas_view(&self) -> &wgpu::TextureView {
+        self.impasto_atlas
+            .as_ref()
+            .map(|a| &a.view)
+            .unwrap_or(&self.dummy_impasto_view)
+    }
+
+    /// Ensures the `R16Float` impasto atlas is allocated and returns a reference to its texture.
+    pub fn ensure_impasto_atlas_texture(&mut self, device: &wgpu::Device) -> &wgpu::Texture {
+        let cap = self.impasto_desired_capacity;
+        let atlas = self
+            .impasto_atlas
+            .get_or_insert_with(|| Self::create_impasto_atlas(device, cap));
+        &atlas.texture
+    }
+
+    #[inline]
+    pub fn has_impasto_atlas(&self) -> bool {
+        self.impasto_atlas.is_some()
+    }
+
+    #[inline]
     pub fn capacity(&self) -> u32 {
         self.capacity
     }
 
     pub fn stats(&self) -> GpuPoolStats {
         let used = self.key_to_slot.len() as u32;
+        let (imp_used_bytes, imp_cap_bytes) = self
+            .impasto_atlas
+            .as_ref()
+            .map(|a| {
+                (
+                    a.key_to_slot.len() as u64 * BYTES_R16F as u64,
+                    a.capacity as u64 * BYTES_R16F as u64,
+                )
+            })
+            .unwrap_or((0, 0));
         GpuPoolStats {
             slots_used: used,
             slots_capacity: self.capacity,
             used_bytes: used as u64 * BYTES_16F as u64
-                + self.mask_key_to_slot.len() as u64 * (TILE_SIZE * TILE_SIZE) as u64,
+                + self.mask_key_to_slot.len() as u64 * (TILE_SIZE * TILE_SIZE) as u64
+                + imp_used_bytes,
             capacity_bytes: self.capacity as u64 * BYTES_16F as u64
-                + self.mask_capacity as u64 * (TILE_SIZE * TILE_SIZE) as u64,
+                + self.mask_capacity as u64 * (TILE_SIZE * TILE_SIZE) as u64
+                + imp_cap_bytes,
             evictions: self.evictions,
             mipmaps_generated: self.mipmaps_generated,
         }
@@ -384,6 +510,156 @@ impl GpuTilePool {
         let &slot = self.key_to_slot.get(key)?;
         self.slots[slot as usize].last_used_frame = self.frame_counter;
         Some(slot)
+    }
+
+    /// Looks up a resident GPU tile slot only if its cached version matches `expected_version`.
+    pub fn get_slot_if_version(&mut self, key: &GpuTileKey, expected_version: u64) -> Option<u32> {
+        let &slot = self.key_to_slot.get(key)?;
+        let rec = &mut self.slots[slot as usize];
+        if rec.version != expected_version {
+            return None;
+        }
+        rec.last_used_frame = self.frame_counter;
+        Some(slot)
+    }
+
+    /// Looks up a resident GPU mask tile slot and touches its LRU timestamp.
+    pub fn get_mask_slot(&mut self, key: &GpuTileKey) -> Option<u32> {
+        let &slot = self.mask_key_to_slot.get(key)?;
+        self.mask_slots[slot as usize].last_used_frame = self.frame_counter;
+        Some(slot)
+    }
+
+    /// Looks up a resident GPU `R16Float` impasto heightfield tile slot and touches its LRU timestamp.
+    pub fn get_impasto_slot(&mut self, key: &GpuTileKey) -> Option<u32> {
+        let frame = self.frame_counter;
+        let atlas = self.impasto_atlas.as_mut()?;
+        let &slot = atlas.key_to_slot.get(key)?;
+        atlas.slots[slot as usize].last_used_frame = frame;
+        Some(slot)
+    }
+
+    /// Lazily allocates an `R16Float` impasto heightfield slot (creating the atlas on first use).
+    pub fn acquire_impasto_slot(
+        &mut self,
+        device: &wgpu::Device,
+        key: GpuTileKey,
+        version: u64,
+    ) -> u32 {
+        let frame = self.frame_counter;
+        let cap = self.impasto_desired_capacity;
+        let atlas = self
+            .impasto_atlas
+            .get_or_insert_with(|| Self::create_impasto_atlas(device, cap));
+        if let Some(&existing) = atlas.key_to_slot.get(&key) {
+            let rec = &mut atlas.slots[existing as usize];
+            rec.version = version;
+            rec.last_used_frame = frame;
+            return existing;
+        }
+        for (i, rec) in atlas.slots.iter_mut().enumerate() {
+            if rec.key.is_none() {
+                rec.key = Some(key.clone());
+                rec.version = version;
+                rec.last_used_frame = frame;
+                atlas.key_to_slot.insert(key, i as u32);
+                return i as u32;
+            }
+        }
+        let mut victim = 0usize;
+        let mut oldest = u64::MAX;
+        for (i, rec) in atlas.slots.iter().enumerate() {
+            if rec.last_used_frame < oldest {
+                oldest = rec.last_used_frame;
+                victim = i;
+            }
+        }
+        if let Some(old) = atlas.slots[victim].key.take() {
+            atlas.key_to_slot.remove(&old);
+            self.evictions = self.evictions.saturating_add(1);
+        }
+        atlas.slots[victim] = SlotRecord {
+            key: Some(key.clone()),
+            version,
+            last_used_frame: frame,
+        };
+        atlas.key_to_slot.insert(key, victim as u32);
+        victim as u32
+    }
+
+    /// Ensures a CPU/L2/L3 `R16Float` impasto [`TileData`] is uploaded to the lazily-allocated
+    /// GPU `R16Float` impasto atlas. Skips redundant uploads when `version` matches.
+    pub fn ensure_impasto_uploaded(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        key: GpuTileKey,
+        tile: &TileData,
+        scratch: Option<&dyn ScratchBackend>,
+    ) -> Result<u32, String> {
+        let frame = self.frame_counter;
+        if let Some(atlas) = self.impasto_atlas.as_mut() {
+            if let Some(&slot) = atlas.key_to_slot.get(&key) {
+                let rec = &mut atlas.slots[slot as usize];
+                rec.last_used_frame = frame;
+                if rec.version == tile.version {
+                    return Ok(slot);
+                }
+            }
+        }
+        let raw_r16f = tile.to_r16f(scratch)?;
+        let slot = self.acquire_impasto_slot(device, key, tile.version);
+        self.upload_impasto_r16f_slot(queue, slot, &raw_r16f);
+        Ok(slot)
+    }
+
+    /// Writes 131,072 bytes (`256×256` `R16Float`, `bytes_per_row = 512`) into impasto atlas `slot`.
+    pub fn upload_impasto_r16f_slot(&self, queue: &wgpu::Queue, slot: u32, r16f: &[u8]) {
+        debug_assert_eq!(r16f.len(), BYTES_R16F);
+        let Some(atlas) = self.impasto_atlas.as_ref() else {
+            return;
+        };
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &atlas.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: 0,
+                    y: 0,
+                    z: slot,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            r16f,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some((TILE_SIZE * 2) as u32), // 512 bytes (exact multiple of 256!)
+                rows_per_image: Some(TILE_SIZE as u32),
+            },
+            wgpu::Extent3d {
+                width: TILE_SIZE as u32,
+                height: TILE_SIZE as u32,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+
+    /// Evicts a single cached `R16Float` impasto tile key if resident.
+    pub fn evict_impasto_key(&mut self, key: &GpuTileKey) {
+        if let Some(atlas) = self.impasto_atlas.as_mut() {
+            if let Some(slot) = atlas.key_to_slot.remove(key) {
+                atlas.slots[slot as usize].key = None;
+                atlas.slots[slot as usize].version = 0;
+            }
+        }
+    }
+
+    /// Evicts a single cached mask tile key if resident.
+    pub fn evict_mask_key(&mut self, key: &GpuTileKey) {
+        if let Some(slot) = self.mask_key_to_slot.remove(key) {
+            self.mask_slots[slot as usize].key = None;
+            self.mask_slots[slot as usize].version = 0;
+        }
     }
 
     /// Allocates a free slot or evicts the least-recently-used slot from the L1 VRAM pool.
@@ -690,6 +966,14 @@ impl GpuTilePool {
         Ok(data)
     }
 
+    /// Evicts a single cached tile key from L1 VRAM if resident (e.g. tile erased completely empty).
+    pub fn evict_key(&mut self, key: &GpuTileKey) {
+        if let Some(slot) = self.key_to_slot.remove(key) {
+            self.slots[slot as usize].key = None;
+            self.slots[slot as usize].version = 0;
+        }
+    }
+
     /// Invalidates all cached VRAM slices belonging to a document.
     pub fn invalidate_document(&mut self, doc_id: &str) {
         self.key_to_slot.retain(|k, &mut slot| {
@@ -710,6 +994,17 @@ impl GpuTilePool {
                 true
             }
         });
+        if let Some(atlas) = self.impasto_atlas.as_mut() {
+            atlas.key_to_slot.retain(|k, &mut slot| {
+                if k.doc_id == doc_id {
+                    atlas.slots[slot as usize].key = None;
+                    atlas.slots[slot as usize].version = 0;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
     }
 
     /// Invalidates all cached VRAM slices belonging to a specific layer.
@@ -732,6 +1027,17 @@ impl GpuTilePool {
                 true
             }
         });
+        if let Some(atlas) = self.impasto_atlas.as_mut() {
+            atlas.key_to_slot.retain(|k, &mut slot| {
+                if k.doc_id == doc_id && k.layer_id == layer_id {
+                    atlas.slots[slot as usize].key = None;
+                    atlas.slots[slot as usize].version = 0;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
     }
 
     /// Flushes all resident slots (e.g. explicit GPU cache purge).
@@ -747,6 +1053,14 @@ impl GpuTilePool {
             rec.key = None;
             rec.version = 0;
             rec.last_used_frame = 0;
+        }
+        if let Some(atlas) = self.impasto_atlas.as_mut() {
+            atlas.key_to_slot.clear();
+            for rec in &mut atlas.slots {
+                rec.key = None;
+                rec.version = 0;
+                rec.last_used_frame = 0;
+            }
         }
     }
 }

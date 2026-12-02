@@ -1163,6 +1163,18 @@ mod win_impl {
                             };
                             running_ts = sample_ts;
 
+                            let mut mod_bits = 0u16;
+                            unsafe {
+                                use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+                                    GetAsyncKeyState, VK_MENU, VK_SHIFT,
+                                };
+                                if (GetAsyncKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0 {
+                                    mod_bits |= 0x0100;
+                                }
+                                if (GetAsyncKeyState(VK_MENU as i32) as u16 & 0x8000) != 0 {
+                                    mod_bits |= 0x0200;
+                                }
+                            }
                             native_samples.push(ink_engine::NativeInputSample {
                                 phys_x,
                                 phys_y,
@@ -1171,7 +1183,7 @@ mod win_impl {
                                 tilt_y,
                                 twist,
                                 timestamp_ms: sample_ts,
-                                buttons,
+                                buttons: buttons | mod_bits,
                                 phase: sample_phase,
                                 backend: 2,
                             });
@@ -1588,6 +1600,19 @@ mod win_impl {
                             buttons |= 8;
                         }
 
+                        let mut mod_bits = 0u16;
+                        unsafe {
+                            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+                                GetAsyncKeyState, VK_MENU, VK_SHIFT,
+                            };
+                            if (GetAsyncKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0 {
+                                mod_bits |= 0x0100;
+                            }
+                            if (GetAsyncKeyState(VK_MENU as i32) as u16 & 0x8000) != 0 {
+                                mod_bits |= 0x0200;
+                            }
+                        }
+
                         native_samples.push(ink_engine::NativeInputSample {
                             phys_x,
                             phys_y,
@@ -1596,7 +1621,7 @@ mod win_impl {
                             tilt_y,
                             twist,
                             timestamp_ms: sample_ts,
-                            buttons,
+                            buttons: buttons | mod_bits,
                             phase,
                             backend: 1,
                         });

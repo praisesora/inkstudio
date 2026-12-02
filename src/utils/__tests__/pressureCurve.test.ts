@@ -8,7 +8,6 @@ import {
   sanitizePressureCurvePoints,
 } from '../pressureCurve';
 import { calculateStrokeWidth } from '../canvasUtils';
-import { POINTER_TYPE_PEN, StrokePipeline } from '../../engine/StrokePipeline';
 import {
   DEFAULT_APP_SETTINGS,
   PressureCurveSettings,
@@ -114,41 +113,6 @@ describe('Global Pen Pressure Curve Interpolation', () => {
 
     expect(opSoft).toBeGreaterThan(opLinear);
     expect(opLinear).toBeGreaterThan(opHard);
-  });
-
-  it('applies configured global pressure curve inside StrokePipeline to alter thickness and opacity', () => {
-    const runPipelineWithCurve = (curve: PressureCurveSettings) => {
-      const pipeline = new StrokePipeline();
-      pipeline.beginStroke({
-        stabilizerLevel: 0,
-        brushSize: 30,
-        globalPressureCurve: curve,
-      });
-      pipeline.enqueueSample(10, 10, 0.35, 0, 0, 0, 100, POINTER_TYPE_PEN);
-      pipeline.enqueueSample(25, 10, 0.35, 0, 0, 0, 116, POINTER_TYPE_PEN);
-      pipeline.enqueueSample(40, 10, 0.35, 0, 0, 0, 132, POINTER_TYPE_PEN);
-
-      let lastSample = { pressure: 0, width: 0, opacity: 0 };
-      pipeline.drain({
-        onPoint: (pt) => {
-          lastSample = { pressure: pt.pressure, width: pt.width, opacity: pt.opacity };
-        },
-      });
-      return lastSample;
-    };
-
-    const softOut = runPipelineWithCurve(createPressureCurvePreset('soft'));
-    const linearOut = runPipelineWithCurve(createPressureCurvePreset('linear'));
-    const hardOut = runPipelineWithCurve(createPressureCurvePreset('hard'));
-
-    expect(softOut.pressure).toBeGreaterThan(linearOut.pressure);
-    expect(linearOut.pressure).toBeGreaterThan(hardOut.pressure);
-
-    expect(softOut.width).toBeGreaterThan(linearOut.width);
-    expect(linearOut.width).toBeGreaterThan(hardOut.width);
-
-    expect(softOut.opacity).toBeGreaterThan(linearOut.opacity);
-    expect(linearOut.opacity).toBeGreaterThan(hardOut.opacity);
   });
 
   it('persists custom pressure curve points in AppSettings', () => {

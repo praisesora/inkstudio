@@ -1,4 +1,4 @@
-import { isTauriEnvironment } from './tileEngine/scratchDriver';
+import { isTauriEnvironment } from './tauriEnv';
 
 export const MIN_INTERFACE_SCALE = 60;
 export const MAX_INTERFACE_SCALE = 200;

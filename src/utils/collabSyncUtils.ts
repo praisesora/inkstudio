@@ -5,7 +5,6 @@ import {
   BlendMode,
   CanvasDimensions,
   ComicFrame,
-  DirtyRect,
   ExpressionColor,
   LayerItem,
   LayerStyles,
@@ -17,13 +16,10 @@ import {
 } from '../types/editor';
 import {
   LayerClearableField,
-  LayerMaskDataMessage,
   WireLayerItem,
 } from '../types/multiplayer';
 import { PerspectiveRuler, StraightRuler, VanishingPoint } from '../types/perspective';
 import { AnchorPosition, ResizeCanvasOptions } from '../types/settings';
-import { get2DContext } from './canvasUtils';
-import { releaseTemporaryCanvas } from './tileEngine';
 import { normalizeLayerColorLabel } from './layerOrganization';
 
 export const MAX_SYNC_LAYERS = 512;
@@ -913,172 +909,25 @@ export function diffWireLayerTrees(
   };
 }
 
-// --- Mask Grayscale Extraction & Application ---
-
-export interface ExtractedMaskRect {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-  pixels: Uint8Array;
-  solidValue: number | null;
-}
-
-export function extractMaskGrayscaleRect(
-  maskCanvas: HTMLCanvasElement,
-  rect?: DirtyRect
-): ExtractedMaskRect | null {
-  const cw = maskCanvas.width;
-  const ch = maskCanvas.height;
-  if (cw <= 0 || ch <= 0) return null;
-
-  const x = rect ? Math.max(0, Math.min(cw - 1, Math.floor(rect.x))) : 0;
-  const y = rect ? Math.max(0, Math.min(ch - 1, Math.floor(rect.y))) : 0;
-  const x2 = rect ? Math.max(x + 1, Math.min(cw, Math.ceil(rect.x + rect.width))) : cw;
-  const y2 = rect ? Math.max(y + 1, Math.min(ch, Math.ceil(rect.y + rect.height))) : ch;
-  const width = x2 - x;
-  const height = y2 - y;
-  if (width <= 0 || height <= 0) return null;
-
-  const ctx = get2DContext(maskCanvas);
-  if (!ctx) return null;
-
-  const rgba = ctx.getImageData(x, y, width, height).data;
-  const count = width * height;
-  const pixels = new Uint8Array(count);
-
-  let firstVal = -1;
-  let isSolid = true;
-
-  for (let i = 0; i < count; i++) {
-    const off = i << 2;
-    const a = rgba[off + 3];
-    const v =
-      a === 255
-        ? Math.round(0.299 * rgba[off] + 0.587 * rgba[off + 1] + 0.114 * rgba[off + 2])
-        : Math.round(
-            (0.299 * rgba[off] + 0.587 * rgba[off + 1] + 0.114 * rgba[off + 2]) * (a / 255)
-          );
-    pixels[i] = v;
-    if (firstVal === -1) {
-      firstVal = v;
-    } else if (isSolid && v !== firstVal) {
-      isSolid = false;
-    }
-  }
-
-  return {
-    x,
-    y,
-    width,
-    height,
-    pixels,
-    solidValue: isSolid && firstVal >= 0 ? firstVal : null,
-  };
-}
-
-export function createWhiteMaskCanvas(width: number, height: number): HTMLCanvasElement | undefined {
-  if (typeof document === 'undefined' || width <= 0 || height <= 0) return undefined;
-  const mask = document.createElement('canvas');
-  mask.width = width;
-  mask.height = height;
-  const mCtx = get2DContext(mask);
-  if (mCtx) {
-    mCtx.fillStyle = '#ffffff';
-    mCtx.fillRect(0, 0, width, height);
-  }
-  return mask;
-}
-
-export function applyMaskDataToCanvas(
-  existingCanvas: HTMLCanvasElement | undefined,
-  dims: CanvasDimensions,
-  msg: LayerMaskDataMessage
-): HTMLCanvasElement | null {
-  if (typeof document === 'undefined') return null;
-  const targetW = Math.max(dims.width, msg.isFullReplace ? msg.width : 0);
-  const targetH = Math.max(dims.height, msg.isFullReplace ? msg.height : 0);
-  if (targetW <= 0 || targetH <= 0) return null;
-
-  let canvas = existingCanvas;
-  if (!canvas || canvas.width !== targetW || canvas.height !== targetH) {
-    if (canvas) releaseTemporaryCanvas(canvas);
-    canvas = createWhiteMaskCanvas(targetW, targetH);
-    if (!canvas) return null;
-  }
-
-  const ctx = get2DContext(canvas);
-  if (!ctx) return null;
-
-  const rx = Math.max(0, Math.min(targetW, msg.x));
-  const ry = Math.max(0, Math.min(targetH, msg.y));
-  const rw = Math.max(0, Math.min(targetW - rx, msg.width));
-  const rh = Math.max(0, Math.min(targetH - ry, msg.height));
-  if (rw <= 0 || rh <= 0) return canvas;
-
-  if (msg.solidFill !== undefined) {
-    const v = Math.max(0, Math.min(255, Math.round(msg.solidFill)));
-    ctx.fillStyle = `rgb(${v},${v},${v})`;
-    ctx.fillRect(rx, ry, rw, rh);
-    return canvas;
-  }
-
-  if (!msg.data || msg.data.byteLength < msg.width * msg.height) return canvas;
-
-  const imgData = ctx.createImageData(rw, rh);
-  const dst = imgData.data;
-  const src = msg.data;
-  const srcStride = msg.width;
-
-  for (let py = 0; py < rh; py++) {
-    const srcRow = py * srcStride;
-    const dstRow = py * rw;
-    for (let px = 0; px < rw; px++) {
-      const v = src[srcRow + px];
-      const off = (dstRow + px) << 2;
-      dst[off] = v;
-      dst[off + 1] = v;
-      dst[off + 2] = v;
-      dst[off + 3] = 255;
-    }
-  }
-  ctx.putImageData(imgData, rx, ry);
-  return canvas;
-}
-
-// --- Remote Layer Merge Helpers ---
+// --- Remote Layer Merge Helpers (Native Rust-Backed Masks, Zero DOM Canvas) ---
 
 export function mergeRemoteWireLayerIntoLocal(
   local: LayerItem | undefined,
   wire: WireLayerItem,
-  dims: CanvasDimensions
+  _dims: CanvasDimensions
 ): LayerItem {
   const { hasMask, ...wireRest } = wire;
-  let maskCanvas = local?.maskCanvas;
-  let maskThumbnailUrl = local?.maskThumbnailUrl;
-  let maskVersion = local?.maskVersion;
-
-  if (hasMask) {
-    if (!maskCanvas) {
-      maskCanvas = createWhiteMaskCanvas(dims.width, dims.height);
-      maskVersion = 1;
-    }
-  } else if (maskCanvas) {
-    releaseTemporaryCanvas(maskCanvas);
-    maskCanvas = undefined;
-    maskThumbnailUrl = undefined;
-    maskVersion = undefined;
-  }
+  const maskPresent = Boolean(hasMask);
 
   return {
     ...wireRest,
+    hasMask: maskPresent || undefined,
     collapsed: local?.collapsed ?? false,
     thumbnailUrl: local?.thumbnailUrl ?? '',
-    maskCanvas,
-    maskThumbnailUrl,
-    maskVersion,
-    maskEnabled: hasMask ? wire.maskEnabled ?? true : undefined,
-    maskLinked: hasMask ? wire.maskLinked ?? true : undefined,
+    maskThumbnailUrl: maskPresent ? local?.maskThumbnailUrl : undefined,
+    maskVersion: maskPresent ? (local?.maskVersion ?? 1) : undefined,
+    maskEnabled: maskPresent ? wire.maskEnabled ?? true : undefined,
+    maskLinked: maskPresent ? wire.maskLinked ?? true : undefined,
   };
 }
 
@@ -1086,7 +935,7 @@ export function applyRemoteLayerPatch(
   local: LayerItem,
   patch: Partial<WireLayerItem>,
   clearedFields?: LayerClearableField[],
-  dims?: CanvasDimensions
+  _dims?: CanvasDimensions
 ): LayerItem {
   const { hasMask, ...patchRest } = patch;
   const next: LayerItem = {
@@ -1104,17 +953,15 @@ export function applyRemoteLayerPatch(
   const maskRemoved =
     hasMask === false || (clearedFields !== undefined && clearedFields.includes('hasMask'));
   if (maskRemoved) {
-    if (local.maskCanvas) {
-      releaseTemporaryCanvas(local.maskCanvas);
-    }
+    next.hasMask = undefined;
     next.maskCanvas = undefined;
     next.maskThumbnailUrl = undefined;
     next.maskVersion = undefined;
     next.maskEnabled = undefined;
     next.maskLinked = undefined;
-  } else if (hasMask === true && !local.maskCanvas && dims && dims.width > 0 && dims.height > 0) {
-    next.maskCanvas = createWhiteMaskCanvas(dims.width, dims.height);
-    next.maskVersion = 1;
+  } else if (hasMask === true) {
+    next.hasMask = true;
+    next.maskVersion = local.maskVersion ?? 1;
     next.maskEnabled = next.maskEnabled ?? true;
     next.maskLinked = next.maskLinked ?? true;
   }
@@ -1202,7 +1049,7 @@ export function mergeRemoteLayerTree(
     if (!existing && hasTileBackedLayer(merged)) {
       newlyAddedTileLayers.push(merged);
     }
-    if (merged.maskCanvas && !existing?.maskCanvas) {
+    if ((merged.hasMask || merged.maskCanvas) && !(existing?.hasMask || existing?.maskCanvas)) {
       newlyCreatedMaskLayers.push(merged);
     }
     if (

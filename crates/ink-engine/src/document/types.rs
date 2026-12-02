@@ -264,6 +264,53 @@ fn default_opacity() -> f32 {
     1.0
 }
 
+/// Per-layer persistent impasto relief lighting settings (synced from active impasto brush or layer relight UI).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImpastoLayerLight {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_impasto_depth")]
+    pub depth: f32,
+    #[serde(default = "default_impasto_gloss")]
+    pub gloss: f32,
+    #[serde(default = "default_impasto_contrast")]
+    pub relief_contrast: f32,
+    #[serde(default = "default_impasto_azimuth")]
+    pub light_azimuth: f32,
+    #[serde(default = "default_impasto_elevation")]
+    pub light_elevation: f32,
+}
+
+fn default_impasto_depth() -> f32 {
+    0.72
+}
+fn default_impasto_gloss() -> f32 {
+    0.42
+}
+fn default_impasto_contrast() -> f32 {
+    1.15
+}
+fn default_impasto_azimuth() -> f32 {
+    315.0
+}
+fn default_impasto_elevation() -> f32 {
+    50.0
+}
+
+impl Default for ImpastoLayerLight {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            depth: default_impasto_depth(),
+            gloss: default_impasto_gloss(),
+            relief_contrast: default_impasto_contrast(),
+            light_azimuth: default_impasto_azimuth(),
+            light_elevation: default_impasto_elevation(),
+        }
+    }
+}
+
 /// Complete InkStudio layer metadata matching `LayerItem` in `src/types/editor.ts`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -357,6 +404,10 @@ pub struct LayerNodeMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub balloons: Option<serde_json::Value>,
 
+    // Persistent 3D impasto relief lighting parameters (when layer has R16F impasto height tiles)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impasto_light: Option<ImpastoLayerLight>,
+
     // Collaborative ownership metadata
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_peer_id: Option<serde_json::Value>,
@@ -411,6 +462,7 @@ impl LayerNodeMeta {
             text_data: None,
             balloon_data: None,
             balloons: None,
+            impasto_light: None,
             owner_peer_id: None,
             owner_peer_name: None,
             reserved_by_peer_id: None,
@@ -467,6 +519,7 @@ pub struct LayerPropsPatch {
     pub text_data: Option<serde_json::Value>,
     pub balloon_data: Option<serde_json::Value>,
     pub vector_strokes: Option<serde_json::Value>,
+    pub impasto_light: Option<ImpastoLayerLight>,
     /// Optional coalesce key for slider drags (`opacity:layer-1`, `tone-freq:layer-1`, etc.).
     pub coalesce_key: Option<String>,
     /// Optional custom history label.

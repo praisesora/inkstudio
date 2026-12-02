@@ -1,4 +1,4 @@
-import React, { useCallback } from 'react';
+import React from 'react';
 import { CheckCircle2, Loader2 } from 'lucide-react';
 import {
   AdjustmentLayerData,
@@ -11,11 +11,9 @@ import { AppSettings, ResizeCanvasOptions } from '../types/settings';
 import { CollabPeer, CollabRole, ConnectionStatus, SessionHostInfo } from '../types/multiplayer';
 import { ParsedCollabTarget } from '../services/multiplayerService';
 import { CrashedSessionInfo } from '../services/recoveryService';
-import { TonalCorrectionType } from '../utils/tonalEngine';
+import { TonalCorrectionType } from '../utils/toolConfigs';
 import { AnyFilterParams, AnyTonalParams } from '../hooks/useTonalAndFilterActions';
 import { SaturatedLinesOptions, StreamLinesOptions } from '../utils/mangaEffectsEngine';
-import { compositeCanvas, createDocumentRegionRenderer } from '../utils/saveManager';
-import { documentStore } from '../utils/documentStore';
 import { useDocumentStore, useUiStore, uiStoreActions } from '../stores';
 import { CrashRecoveryModal } from './CrashRecoveryModal';
 import { NewCanvasModal } from './NewCanvasModal';
@@ -138,8 +136,8 @@ export const ModalHost: React.FC<ModalHostProps> = React.memo(
   ({
     layers,
     activeLayer,
-    getEffectiveOpacity,
-    isLayerEffectivelyVisible,
+    getEffectiveOpacity: _getEffectiveOpacity,
+    isLayerEffectivelyVisible: _isLayerEffectivelyVisible,
     handleCreateNewCanvas,
     handleResizeCanvas,
     selectionBounds = null,
@@ -216,35 +214,6 @@ export const ModalHost: React.FC<ModalHostProps> = React.memo(
     const toastMessage = useUiStore((s) => s.toastMessage);
 
     const colorMode = useDocumentStore((s) => s.colorMode);
-
-    const getWebtoonActiveCanvas = useCallback(
-      () =>
-        compositeCanvas(
-          dimensions,
-          layers,
-          undefined,
-          getEffectiveOpacity,
-          isLayerEffectivelyVisible,
-          false,
-          documentStore.getActiveTileGrid(),
-          { colorMode }
-        ),
-      [dimensions, layers, getEffectiveOpacity, isLayerEffectivelyVisible, colorMode]
-    );
-
-    const createWebtoonRegionRenderer = useCallback(
-      () =>
-        createDocumentRegionRenderer(
-          dimensions,
-          layers,
-          undefined,
-          getEffectiveOpacity,
-          isLayerEffectivelyVisible,
-          documentStore.getActiveTileGrid(),
-          { colorMode }
-        ),
-      [dimensions, layers, getEffectiveOpacity, isLayerEffectivelyVisible, colorMode]
-    );
 
     const activeDoc = documents.find((d) => d.id === activeDocumentId);
 
@@ -456,8 +425,7 @@ export const ModalHost: React.FC<ModalHostProps> = React.memo(
         <WebtoonExportModal
           isOpen={isWebtoonExportModalOpen}
           onClose={() => uiStoreActions.setWebtoonExportModalOpen(false)}
-          getActiveCanvas={getWebtoonActiveCanvas}
-          createRegionRenderer={createWebtoonRegionRenderer}
+          documentId={activeDocumentId}
           canvasWidth={dimensions.width}
           canvasHeight={dimensions.height}
           documentTitle={activeDoc?.name || 'webtoon_chapter'}

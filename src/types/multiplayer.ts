@@ -531,6 +531,8 @@ export interface TileStreamMessage extends BaseMultiplayerMessage {
   data: Uint8Array | null;
   /** Optional sub-rectangle patch (codec = TILE_CODEC_SUBRECT_LZ4) to apply onto an existing base tile. */
   subRect?: TileSubRectPatch;
+  /** Raw wire tile packet (14-byte header + compressed/solid payload) forwarded straight to Rust `ink-engine` without JS decompression. */
+  rawPacket?: Uint8Array;
 }
 
 export interface SelectiveUndoMessage extends BaseMultiplayerMessage {

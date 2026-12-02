@@ -1,21 +1,12 @@
 import React, { act } from 'react';
 import { createRoot, Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { unzipSync, zipSync } from 'fflate';
 import { LayerItem } from '../../types/editor';
-import { SparseTileGrid } from '../tileEngine';
-import { ViewportCompositor } from '../compositor';
 import {
   globalTimelapseManager,
   packTimelapseFrameBatch,
   TimelapseRecorderManager,
 } from '../timelapseEngine';
-import {
-  parseInkProject,
-  serializeDocument,
-  serializeInkProject,
-} from '../saveManager';
-import { openFile } from '../imageLoader';
 import {
   useDocumentLifecycle,
   UseDocumentLifecycleParams,
@@ -27,6 +18,29 @@ const mockTauriInvoke = vi.fn();
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: (...args: unknown[]) => mockTauriInvoke(...args),
 }));
+
+const mockOpenFile = vi.fn();
+vi.mock('../imageLoader', () => ({
+  openFile: (...args: unknown[]) => mockOpenFile(...args),
+}));
+
+const mockNativeTl = vi.hoisted(() => ({
+  active: true,
+  captureNativeTimelapseFrame: vi.fn(),
+  flattenNativeDocument: vi.fn(),
+}));
+
+vi.mock('../nativeEngineBridge', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../nativeEngineBridge')>();
+  return {
+    ...actual,
+    isNativeCanvasActive: () => mockNativeTl.active,
+    captureNativeTimelapseFrame: (...args: unknown[]) =>
+      mockNativeTl.captureNativeTimelapseFrame(...args),
+    flattenNativeDocument: (...args: unknown[]) =>
+      mockNativeTl.flattenNativeDocument(...args),
+  };
+});
 
 vi.mock('../recentDocumentsManager', () => ({
   saveRecentDocument: vi.fn().mockResolvedValue(undefined),
@@ -63,7 +77,13 @@ function makeFakeWebpBytes(tag: number, len = 32): Uint8Array {
 
 function stubCanvasForCapture(payloadQueue: Uint8Array[]) {
   let callIndex = 0;
-  vi.spyOn(ViewportCompositor, 'renderLowResPreview').mockImplementation(() => {});
+  vi.stubGlobal('ImageData', class FakeImageData {
+    constructor(
+      public data: Uint8ClampedArray,
+      public width: number,
+      public height: number
+    ) {}
+  });
   vi.stubGlobal('document', {
     createElement: (tag: string) => {
       if (tag !== 'canvas') return {};
@@ -71,9 +91,18 @@ function stubCanvasForCapture(payloadQueue: Uint8Array[]) {
         width: 0,
         height: 0,
         getContext: () => ({
+          save: () => {},
+          restore: () => {},
+          setTransform: () => {},
+          scale: () => {},
+          translate: () => {},
+          rotate: () => {},
           fillStyle: '',
           fillRect: () => {},
           drawImage: () => {},
+          putImageData: () => {},
+          globalAlpha: 1,
+          globalCompositeOperation: 'source-over',
         }),
         toBlob: (cb: (b: Blob | null) => void, mime?: string) => {
           if (mime === 'image/png') {
@@ -94,7 +123,7 @@ interface MockPersistedFrame {
   timestamp: number;
   width: number;
   height: number;
-  mimeType: 'image/webp' | 'image/jpeg';
+  mimeType: 'image/webp' | 'image/jpeg' | 'image/png';
   bytes: Uint8Array;
   captureArea?: string;
 }
@@ -305,18 +334,24 @@ describe('External Persistent Time-lapse Storage & Restart Resume (Zero .ink Blo
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     mockTauriInvoke.mockReset();
+    mockOpenFile.mockReset();
+    mockNativeTl.captureNativeTimelapseFrame.mockReset();
+    mockNativeTl.flattenNativeDocument.mockReset();
     if (typeof window !== 'undefined') {
       delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
     }
   });
 
-  it('keeps .ink files free of frame binaries while preserving & resuming recording across app restarts', async () => {
+  it('persists native Rust timelapse frames externally and resumes recording across app restarts', async () => {
     const f0 = makeFakeWebpBytes(1, 40);
     const f1 = makeFakeWebpBytes(2, 48);
     const f2 = makeFakeWebpBytes(3, 52);
     const f3 = makeFakeWebpBytes(4, 60);
     const f4 = makeFakeWebpBytes(5, 64);
-    stubCanvasForCapture([f0, f1, f2, f3, f4]);
+    const payloads = [f0, f1, f2, f3, f4];
+    let captureIdx = 0;
+
+    stubCanvasForCapture(payloads);
 
     (globalThis as unknown as Record<string, unknown>).window = {
       __TAURI_INTERNALS__: {
@@ -325,20 +360,36 @@ describe('External Persistent Time-lapse Storage & Restart Resume (Zero .ink Blo
     };
     const { diskFrames } = installTauriPersistentDiskMock();
 
-    const grid = new SparseTileGrid();
-    grid.fillLayerSolidWhite('layer-1', 512, 512, 'color-32bit');
+    mockNativeTl.captureNativeTimelapseFrame.mockImplementation(
+      async (params: { sessionId: string; frameIndex: number }) => {
+        const bytes = payloads[captureIdx++] ?? makeFakeWebpBytes(captureIdx);
+        if (!diskFrames.has(params.sessionId)) diskFrames.set(params.sessionId, new Map());
+        diskFrames.get(params.sessionId)!.set(params.frameIndex, {
+          index: params.frameIndex,
+          ext: 'webp',
+          timestamp: Date.now(),
+          width: 512,
+          height: 512,
+          mimeType: 'image/webp',
+          bytes,
+          captureArea: 'artwork',
+        });
+        return { width: 512, height: 512, bytes: bytes.byteLength };
+      }
+    );
+
     const layers = [makeBaseLayer()];
     const dims = { width: 512, height: 512, dpi: 300 };
 
-    // --- Session 1: enable recording, capture 3 frames, save .ink, detach & exit app ---
+    // --- Session 1: enable recording, capture 3 frames, inspect slim external metadata, detach ---
     const mgr1 = new TimelapseRecorderManager({ minIntervalMs: 0 });
     mgr1.setRecording('doc-session-1', true, 'Illustration');
-    mgr1.setCaptureArea('doc-session-1', 'canvas-view');
+    mgr1.setCaptureArea('doc-session-1', 'artwork');
     mgr1.setCaptureResolution('doc-session-1', '4k');
 
-    expect(await mgr1.captureKeyframe('doc-session-1', layers, dims, grid, true)).toBe(true);
-    expect(await mgr1.captureKeyframe('doc-session-1', layers, dims, grid, true)).toBe(true);
-    expect(await mgr1.captureKeyframe('doc-session-1', layers, dims, grid, true)).toBe(true);
+    expect(await mgr1.captureKeyframe('doc-session-1', layers, dims, true)).toBe(true);
+    expect(await mgr1.captureKeyframe('doc-session-1', layers, dims, true)).toBe(true);
+    expect(await mgr1.captureKeyframe('doc-session-1', layers, dims, true)).toBe(true);
 
     const recId = mgr1.getRecordingId('doc-session-1');
     expect(recId).toBeTruthy();
@@ -348,57 +399,31 @@ describe('External Persistent Time-lapse Storage & Restart Resume (Zero .ink Blo
       frameCount: 3,
       diskFrames: 3,
       memoryBytes: 0,
-      captureArea: 'canvas-view',
+      captureArea: 'artwork',
       captureResolution: '4k',
     });
 
-    const saved1 = await serializeInkProject(
-      {
-        name: 'Illustration',
-        dimensions: dims,
-        colorMode: 'color',
-        layers,
-        tileGrid: grid,
-        getEffectiveOpacity: (l) => l.opacity,
-        isLayerEffectivelyVisible: (l) => l.visible,
-        timelapse: mgr1.getRecoveryMetadata('doc-session-1'),
-        timelapseFrameProvider: mgr1.createPersistenceProvider('doc-session-1'),
-      },
-      grid
-    );
-
-    // CRITICAL: Verify ZERO timelapse image files were written into the .ink ZIP!
-    const zipEntries1 = unzipSync(saved1.bytes);
-    const embeddedTlPaths = Object.keys(zipEntries1).filter((k) => k.startsWith('timelapse/'));
-    expect(embeddedTlPaths).toEqual([]);
-    expect(saved1.manifest.timelapse).toMatchObject({
+    const recoveryMeta1 = mgr1.getRecoveryMetadata('doc-session-1');
+    expect(recoveryMeta1).toMatchObject({
       recordingId: recId,
       storageMode: 'external',
       enabled: true,
       frameCount: 3,
-      captureArea: 'canvas-view',
+      captureArea: 'artwork',
       captureResolution: '4k',
     });
-    expect(saved1.manifest.timelapse?.frames).toBeUndefined();
+    expect(recoveryMeta1?.frames).toBeUndefined();
 
     // App exit detaches session from RAM WITHOUT deleting external persistent frames
     await mgr1.detachSession('doc-session-1');
     expect(mgr1.getStats('doc-session-1').frameCount).toBe(0);
     expect(diskFrames.get(recId!)?.size).toBe(3);
 
-    // --- Session 2: brand new manager after app restart reopens .ink ---
+    // --- Session 2: brand new manager after app restart reattaches via external metadata ---
     const mgr2 = new TimelapseRecorderManager({ minIntervalMs: 0 });
-    const loaded1 = await openFile(
-      new File([saved1.bytes as BlobPart], 'Illustration.ink', {
-        type: 'application/octet-stream',
-      })
-    );
-    expect(loaded1.timelapse?.recordingId).toBe(recId);
-    expect(loaded1.timelapseFrames).toBeUndefined();
-
     const restored1 = await mgr2.attachOrRestoreSession('doc-session-2', {
-      documentName: loaded1.name,
-      metadata: loaded1.timelapse,
+      documentName: 'Illustration',
+      metadata: recoveryMeta1,
       fallbackDims: dims,
     });
     expect(restored1).toEqual({ enabled: true, frameCount: 3 });
@@ -408,7 +433,7 @@ describe('External Persistent Time-lapse Storage & Restart Resume (Zero .ink Blo
       frameCount: 3,
       diskFrames: 3,
       memoryBytes: 0,
-      captureArea: 'canvas-view',
+      captureArea: 'artwork',
       captureResolution: '4k',
     });
 
@@ -422,46 +447,26 @@ describe('External Persistent Time-lapse Storage & Restart Resume (Zero .ink Blo
     );
 
     // Continue drawing in Session 2 -> seamlessly appends frames 3 & 4
-    expect(await mgr2.captureKeyframe('doc-session-2', layers, dims, grid, true)).toBe(true);
-    expect(await mgr2.captureKeyframe('doc-session-2', layers, dims, grid, true)).toBe(true);
+    expect(await mgr2.captureKeyframe('doc-session-2', layers, dims, true)).toBe(true);
+    expect(await mgr2.captureKeyframe('doc-session-2', layers, dims, true)).toBe(true);
     expect(mgr2.getFrames('doc-session-2').map((f) => f.index)).toEqual([0, 1, 2, 3, 4]);
 
-    // Re-save .ink via serializeDocument -> still ZERO embedded frames in .ink!
-    const saved2Res = await serializeDocument(
-      {
-        name: 'Illustration',
-        dimensions: dims,
-        colorMode: 'color',
-        layers,
-        tileGrid: grid,
-        getEffectiveOpacity: (l) => l.opacity,
-        isLayerEffectivelyVisible: (l) => l.visible,
-        timelapse: mgr2.getRecoveryMetadata('doc-session-2'),
-        timelapseFrameProvider: mgr2.createPersistenceProvider('doc-session-2'),
-      },
-      '.ink'
-    );
-    const saved2Bytes = new Uint8Array(await (saved2Res.data as Blob).arrayBuffer());
-    expect(Object.keys(unzipSync(saved2Bytes)).filter((k) => k.startsWith('timelapse/'))).toEqual([]);
+    const recoveryMeta2 = mgr2.getRecoveryMetadata('doc-session-2');
 
     // Detach again, launch Session 3 -> all 5 frames survive intact!
     await mgr2.detachSession('doc-session-2');
     const mgr3 = new TimelapseRecorderManager({ minIntervalMs: 0 });
-    const loaded2 = await openFile(
-      new File([saved2Bytes], 'Illustration.ink', { type: 'application/octet-stream' })
-    );
     const restored2 = await mgr3.attachOrRestoreSession('doc-session-3', {
-      documentName: loaded2.name,
-      metadata: loaded2.timelapse,
+      documentName: 'Illustration',
+      metadata: recoveryMeta2,
       fallbackDims: dims,
     });
     expect(restored2).toEqual({ enabled: true, frameCount: 5 });
 
     const frames3 = mgr3.getFrames('doc-session-3');
-    const expectedAll = [f0, f1, f2, f3, f4];
-    for (let i = 0; i < expectedAll.length; i++) {
+    for (let i = 0; i < payloads.length; i++) {
       const bytes = await mgr3.loadFrameBytes('doc-session-3', frames3[i]);
-      expect(Array.from(bytes!)).toEqual(Array.from(expectedAll[i]));
+      expect(Array.from(bytes!)).toEqual(Array.from(payloads[i]));
     }
 
     // Explicit clearSession deletes persisted frames from disk
@@ -470,7 +475,7 @@ describe('External Persistent Time-lapse Storage & Restart Resume (Zero .ink Blo
     expect(diskFrames.has(recId!)).toBe(false);
   });
 
-  it('migrates legacy .ink archives with embedded frames into external storage and slims down re-saves', async () => {
+  it('migrates legacy embedded frames into external storage and emits slim external metadata', async () => {
     const f0 = makeFakeWebpBytes(10, 36);
     const f1 = makeFakeWebpBytes(11, 36);
     stubCanvasForCapture([]);
@@ -482,87 +487,65 @@ describe('External Persistent Time-lapse Storage & Restart Resume (Zero .ink Blo
     };
     const { diskFrames } = installTauriPersistentDiskMock();
 
-    const grid = new SparseTileGrid();
-    grid.fillLayerSolidWhite('layer-1', 256, 256, 'color-32bit');
-    const layers = [makeBaseLayer()];
-    const dims = { width: 256, height: 256, dpi: 300 };
-
-    // Construct a legacy .ink archive that STILL had embedded frames
-    const legacySaved = await serializeInkProject(
-      {
-        name: 'LegacyArt',
-        dimensions: dims,
-        colorMode: 'color',
-        layers,
-        tileGrid: grid,
-        getEffectiveOpacity: () => 1,
-        isLayerEffectivelyVisible: () => true,
-        embedTimelapseFrames: true,
-        timelapse: { enabled: false, frameCount: 2 },
-        timelapseFrames: [
-          { index: 0, timestamp: 1000, width: 256, height: 256, mimeType: 'image/webp', bytes: f0 },
-          { index: 1, timestamp: 2000, width: 256, height: 256, mimeType: 'image/webp', bytes: f1 },
-        ],
-      },
-      grid
-    );
-    expect(Object.keys(unzipSync(legacySaved.bytes))).toContain('timelapse/frame_000000.webp');
-
-    const parsed = await parseInkProject(legacySaved.bytes);
-    expect(parsed.timelapseFrames).toHaveLength(2);
-
-    // Restoring migrates frames into external persistent storage and keeps paused state
     const mgr = new TimelapseRecorderManager();
     const restored = await mgr.attachOrRestoreSession('doc-legacy', {
-      documentName: parsed.name,
-      metadata: parsed.timelapse,
-      legacyFrames: parsed.timelapseFrames,
+      documentName: 'LegacyArt',
+      metadata: { enabled: false, frameCount: 2 },
+      legacyFrames: [
+        { index: 0, timestamp: 1000, width: 256, height: 256, mimeType: 'image/webp', bytes: f0 },
+        { index: 1, timestamp: 2000, width: 256, height: 256, mimeType: 'image/webp', bytes: f1 },
+      ],
     });
     expect(restored).toEqual({ enabled: false, frameCount: 2 });
     expect(mgr.isRecording('doc-legacy')).toBe(false);
     const migratedRecId = mgr.getRecordingId('doc-legacy')!;
     expect(diskFrames.get(migratedRecId)?.size).toBe(2);
 
-    // Re-saving produces a clean lightweight .ink file with ZERO embedded frame binaries
-    const slimResaved = await serializeInkProject(
-      {
-        name: 'LegacyArt',
-        dimensions: dims,
-        colorMode: 'color',
-        layers,
-        tileGrid: grid,
-        getEffectiveOpacity: () => 1,
-        isLayerEffectivelyVisible: () => true,
-        timelapse: mgr.getRecoveryMetadata('doc-legacy'),
-        timelapseFrameProvider: mgr.createPersistenceProvider('doc-legacy'),
-      },
-      grid
-    );
-    expect(Object.keys(unzipSync(slimResaved.bytes)).filter((k) => k.startsWith('timelapse/'))).toEqual([]);
-    expect(slimResaved.manifest.timelapse?.recordingId).toBe(migratedRecId);
+    const slimMeta = mgr.getRecoveryMetadata('doc-legacy');
+    expect(slimMeta?.storageMode).toBe('external');
+    expect(slimMeta?.recordingId).toBe(migratedRecId);
+    expect(slimMeta?.frames).toBeUndefined();
   });
 
   it('recovers persisted frames after a crash and supports listing stored recordings', async () => {
     const f0 = makeFakeWebpBytes(21, 44);
     const f1 = makeFakeWebpBytes(22, 46);
-    stubCanvasForCapture([f0, f1]);
+    const payloads = [f0, f1];
+    let idx = 0;
+    stubCanvasForCapture(payloads);
 
     (globalThis as unknown as Record<string, unknown>).window = {
       __TAURI_INTERNALS__: {
         invoke: (...args: unknown[]) => mockTauriInvoke(...args),
       },
     };
-    installTauriPersistentDiskMock();
+    const { diskFrames } = installTauriPersistentDiskMock();
 
-    const grid = new SparseTileGrid();
-    grid.fillLayerSolidWhite('layer-1', 512, 512, 'color-32bit');
+    mockNativeTl.captureNativeTimelapseFrame.mockImplementation(
+      async (params: { sessionId: string; frameIndex: number }) => {
+        const bytes = payloads[idx++] ?? makeFakeWebpBytes(idx);
+        if (!diskFrames.has(params.sessionId)) diskFrames.set(params.sessionId, new Map());
+        diskFrames.get(params.sessionId)!.set(params.frameIndex, {
+          index: params.frameIndex,
+          ext: 'webp',
+          timestamp: Date.now(),
+          width: 512,
+          height: 512,
+          mimeType: 'image/webp',
+          bytes,
+          captureArea: 'artwork',
+        });
+        return { width: 512, height: 512, bytes: bytes.byteLength };
+      }
+    );
+
     const layers = [makeBaseLayer()];
     const dims = { width: 512, height: 512, dpi: 300 };
 
     const mgr1 = new TimelapseRecorderManager({ minIntervalMs: 0 });
     mgr1.setRecording('crash-doc', true, 'ComicPage01');
-    await mgr1.captureKeyframe('crash-doc', layers, dims, grid, true);
-    await mgr1.captureKeyframe('crash-doc', layers, dims, grid, true);
+    await mgr1.captureKeyframe('crash-doc', layers, dims, true);
+    await mgr1.captureKeyframe('crash-doc', layers, dims, true);
     await mgr1.waitForPendingCapture('crash-doc');
 
     const recoveryMeta = mgr1.getRecoveryMetadata('crash-doc');
@@ -579,63 +562,15 @@ describe('External Persistent Time-lapse Storage & Restart Resume (Zero .ink Blo
     expect(library[0].frameCount).toBe(2);
   });
 
-  it('handles legacy metadata-only .ink files, rejects unsafe timelapse paths, and packs binary batches accurately', async () => {
-    const legacyManifest = {
-      format: 'ink-v2',
-      app: 'Ink Studio',
-      version: '2.0',
-      tileSize: 256,
-      name: 'LegacyTL',
-      dimensions: { width: 512, height: 512, dpi: 300 },
-      colorMode: 'color',
-      layers: [makeBaseLayer()],
-      layerFormats: {},
-      layerTileKeys: {},
-      masksMeta: {},
-      timelapse: { enabled: true, frameCount: 42 },
-      preview: null,
-      savedAt: Date.now(),
-    };
-    const legacyZip = zipSync({
-      'manifest.json': new TextEncoder().encode(JSON.stringify(legacyManifest)),
-    });
-    const parsedLegacy = await parseInkProject(legacyZip);
-    expect(parsedLegacy.timelapse).toEqual({ enabled: true, frameCount: 42 });
-    expect(parsedLegacy.timelapseFrames).toBeUndefined();
-
+  it('handles metadata-only timelapse sessions and packs binary batches accurately', async () => {
     const mgr = new TimelapseRecorderManager();
     const res = await mgr.restoreSession(
       'legacy-doc',
-      parsedLegacy.timelapse,
-      parsedLegacy.timelapseFrames
+      { enabled: true, frameCount: 42 },
+      undefined
     );
     expect(res).toEqual({ enabled: true, frameCount: 0 });
     expect(mgr.isRecording('legacy-doc')).toBe(true);
-
-    // Rejects unsafe timelapse frame path in manifest
-    const evilZip = zipSync({
-      'manifest.json': new TextEncoder().encode(
-        JSON.stringify({
-          ...legacyManifest,
-          timelapse: {
-            enabled: true,
-            frameCount: 1,
-            frames: [
-              {
-                index: 0,
-                path: '../escape.webp',
-                timestamp: 1,
-                width: 100,
-                height: 100,
-                mimeType: 'image/webp',
-                bytes: 4,
-              },
-            ],
-          },
-        })
-      ),
-    });
-    await expect(parseInkProject(evilZip)).rejects.toThrow(/Unsafe time-lapse frame path/);
 
     // Binary batch packer format check
     const packed = packTimelapseFrameBatch([
@@ -664,6 +599,7 @@ describe('DocumentLifecycleManager External Time-lapse Reconnect & Preserve on C
   let prevAct: unknown;
 
   beforeEach(() => {
+    mockNativeTl.active = false;
     prevDoc = (globalThis as Record<string, unknown>).document;
     prevWin = (globalThis as Record<string, unknown>).window;
     prevAct = (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT;
@@ -701,9 +637,11 @@ describe('DocumentLifecycleManager External Time-lapse Reconnect & Preserve on C
     await new Promise((r) => setTimeout(r, 0));
     delete (globalThis as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
     mockTauriInvoke.mockReset();
+    mockOpenFile.mockReset();
     (globalThis as Record<string, unknown>).document = prevDoc;
     (globalThis as Record<string, unknown>).window = prevWin;
     (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = prevAct;
+    mockNativeTl.active = true;
   });
 
   it('migrates legacy .ink on open, preserves frames on tab close, and reconnects on reopen', async () => {
@@ -713,30 +651,20 @@ describe('DocumentLifecycleManager External Time-lapse Reconnect & Preserve on C
     const { diskFrames } = installTauriPersistentDiskMock();
 
     const baseLayer = makeBaseLayer();
-    const grid = new SparseTileGrid();
-    grid.fillLayerSolidWhite('layer-1', 256, 256, 'color-32bit');
-
     const f0 = makeFakeWebpBytes(51, 32);
     const f1 = makeFakeWebpBytes(52, 32);
 
-    const saved = await serializeInkProject(
-      {
-        name: 'AttachedTL',
-        dimensions: { width: 256, height: 256, dpi: 300 },
-        colorMode: 'color',
-        layers: [baseLayer],
-        tileGrid: grid,
-        getEffectiveOpacity: () => 1,
-        isLayerEffectivelyVisible: () => true,
-        embedTimelapseFrames: true,
-        timelapse: { recordingId: 'rec-lifecycle-1', enabled: true, frameCount: 2 },
-        timelapseFrames: [
-          { index: 0, timestamp: 1000, width: 256, height: 256, mimeType: 'image/webp', bytes: f0 },
-          { index: 1, timestamp: 2000, width: 256, height: 256, mimeType: 'image/webp', bytes: f1 },
-        ],
-      },
-      grid
-    );
+    mockOpenFile.mockResolvedValueOnce({
+      name: 'AttachedTL',
+      dimensions: { width: 256, height: 256, dpi: 300 },
+      colorMode: 'color',
+      layers: [baseLayer],
+      timelapse: { recordingId: 'rec-lifecycle-1', enabled: true, frameCount: 2 },
+      timelapseFrames: [
+        { index: 0, timestamp: 1000, width: 256, height: 256, mimeType: 'image/webp', bytes: f0 },
+        { index: 1, timestamp: 2000, width: 256, height: 256, mimeType: 'image/webp', bytes: f1 },
+      ],
+    });
 
     const showToast = vi.fn();
     const params: UseDocumentLifecycleParams = {
@@ -770,7 +698,7 @@ describe('DocumentLifecycleManager External Time-lapse Reconnect & Preserve on C
       root!.render(React.createElement(Harness));
     });
 
-    const inkFile = new File([saved.bytes as BlobPart], 'AttachedTL.ink', {
+    const inkFile = new File([new Uint8Array([1, 2, 3])], 'AttachedTL.ink', {
       type: 'application/octet-stream',
     });
 
@@ -794,29 +722,22 @@ describe('DocumentLifecycleManager External Time-lapse Reconnect & Preserve on C
     expect(diskFrames.get('rec-lifecycle-1')?.size).toBe(2);
 
     // Reopening a slim external-pointer .ink reconnects straight to the 2 preserved frames!
-    const slimInk = await serializeInkProject(
-      {
-        name: 'AttachedTL',
-        dimensions: { width: 256, height: 256, dpi: 300 },
-        colorMode: 'color',
-        layers: [baseLayer],
-        tileGrid: grid,
-        getEffectiveOpacity: () => 1,
-        isLayerEffectivelyVisible: () => true,
-        timelapse: {
-          recordingId: 'rec-lifecycle-1',
-          storageMode: 'external',
-          enabled: true,
-          frameCount: 2,
-        },
+    mockOpenFile.mockResolvedValueOnce({
+      name: 'AttachedTL',
+      dimensions: { width: 256, height: 256, dpi: 300 },
+      colorMode: 'color',
+      layers: [baseLayer],
+      timelapse: {
+        recordingId: 'rec-lifecycle-1',
+        storageMode: 'external',
+        enabled: true,
+        frameCount: 2,
       },
-      grid
-    );
-    expect(Object.keys(unzipSync(slimInk.bytes)).filter((k) => k.startsWith('timelapse/'))).toEqual([]);
+    });
 
     await act(async () => {
       await hookApi!.handleProcessFile(
-        new File([slimInk.bytes as BlobPart], 'AttachedTL.ink', {
+        new File([new Uint8Array([4, 5, 6])], 'AttachedTL.ink', {
           type: 'application/octet-stream',
         })
       );

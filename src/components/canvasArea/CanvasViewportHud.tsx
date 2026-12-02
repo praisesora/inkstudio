@@ -93,7 +93,6 @@ export const CanvasViewportHud: React.FC<CanvasViewportHudProps> = ({
     animationTimeline = null,
     onUpdateAnimationTimeline,
     layers,
-    tileGrid,
     onAddAnimationCel,
     onDeleteAnimationCel,
     onSelectCelLayer,
@@ -545,7 +544,6 @@ export const CanvasViewportHud: React.FC<CanvasViewportHudProps> = ({
           timeline={animationTimeline}
           onChangeTimeline={onUpdateAnimationTimeline}
           layers={layers}
-          tileGrid={tileGrid}
           dimensions={dimensions}
           onAddCel={onAddAnimationCel || (() => {})}
           onDeleteCel={onDeleteAnimationCel || (() => {})}

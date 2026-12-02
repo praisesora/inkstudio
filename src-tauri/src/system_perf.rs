@@ -118,6 +118,7 @@ pub fn set_cpu_worker_threads(max_threads: usize) -> Result<usize, String> {
 }
 
 /// Runs a parallel Rayon closure on the user-configured worker pool (or global pool when Auto / 0).
+#[allow(dead_code)]
 pub fn run_on_worker_pool<OP, R>(op: OP) -> R
 where
     OP: FnOnce() -> R + Send,

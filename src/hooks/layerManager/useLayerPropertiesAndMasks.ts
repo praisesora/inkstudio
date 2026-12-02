@@ -5,24 +5,20 @@ import {
   LayerColorLabel,
   LayerItem,
   LayerStyles,
-  TileDelta,
   isFolderLikeLayer,
 } from '../../types/editor';
-import { createCanvasThumbnail, get2DContext } from '../../utils/canvasUtils';
 import { computeBatchColorLabel } from '../../utils/layerOrganization';
-import { multiplayerService } from '../../services/multiplayerService';
 import {
   addNativeLayer,
   addNativeLayerMask,
-  isNativeCanvasActive,
   removeNativeLayerMask,
+  requestNativeThumbnails,
   syncNativeLayers,
   updateNativeLayer,
 } from '../../utils/nativeEngineBridge';
 import {
   computeBatchLock,
   computeBatchVisibility,
-  createLayerTreeSnapshotDelta,
   isBackgroundLayerId,
 } from './layerTreeOps';
 import { LayerCanvasRegistryApi, LayerManagerContext } from './types';
@@ -30,246 +26,193 @@ import { t, tc } from '../../i18n';
 
 export function useLayerPropertiesAndMasks(
   ctx: LayerManagerContext,
-  canvasRegistry: Pick<LayerCanvasRegistryApi, 'updateLayerThumbnail'>
+  _canvasRegistry: Pick<LayerCanvasRegistryApi, 'updateLayerThumbnail'>
 ) {
   const {
-    dimensions,
-    activeTileGridRef,
     activeSessionIdRef,
     setLayers,
     layersRef,
     activeLayerIdRef,
     setActiveLayerId,
     selectedLayerIdsRef,
-    recordLayerHistory,
   } = ctx;
-  const { updateLayerThumbnail } = canvasRegistry;
 
-  // Toggle visibility of a layer or folder (batch toggle if part of multi-selection)
-  const toggleVisibility = useCallback((id: string) => {
-    const prev = layersRef.current;
-    const next = computeBatchVisibility(prev, selectedLayerIdsRef.current, id);
-    if (next === prev) return;
-    layersRef.current = next;
-    setLayers(next);
-    const nativeDocId = isNativeCanvasActive() ? activeSessionIdRef.current : null;
-    if (nativeDocId) {
+  const toggleVisibility = useCallback(
+    (id: string) => {
+      const prev = layersRef.current;
+      const next = computeBatchVisibility(prev, selectedLayerIdsRef.current, id);
+      if (next === prev) return;
+      layersRef.current = next;
+      setLayers(next);
+      const docId = activeSessionIdRef.current;
+      if (!docId) return;
       const changed = next.filter((l, i) => prev[i]?.visible !== l.visible);
       if (changed.length === 1) {
-        void updateNativeLayer(nativeDocId, changed[0].id, {
+        void updateNativeLayer(docId, changed[0].id, {
           visible: changed[0].visible,
           recordHistory: true,
           historyLabel: t('Toggle Visibility'),
         });
       } else {
-        void syncNativeLayers(nativeDocId, next, activeLayerIdRef.current);
+        void syncNativeLayers(docId, next, activeLayerIdRef.current);
       }
-      return;
-    }
-    activeTileGridRef.current.notifyChange(true);
-    recordLayerHistory(
-      t('Toggle Visibility'),
-      id,
-      createLayerTreeSnapshotDelta(prev, next, activeLayerIdRef.current, activeLayerIdRef.current),
-      undefined,
-      'layer'
-    );
-  }, [activeLayerIdRef, activeSessionIdRef, activeTileGridRef, layersRef, recordLayerHistory, selectedLayerIdsRef, setLayers]);
+    },
+    [activeLayerIdRef, activeSessionIdRef, layersRef, selectedLayerIdsRef, setLayers]
+  );
 
-  // Set layer opacity (0.0 to 1.0)
-  const setOpacity = useCallback((id: string, opacity: number) => {
-    const clamped = Math.max(0, Math.min(1, opacity));
-    const prev = layersRef.current;
-    const target = prev.find((l) => l.id === id);
-    if (!target || Math.abs(target.opacity - clamped) < 0.0001) return;
-    const next = prev.map((l) => (l.id === id ? { ...l, opacity: clamped } : l));
-    layersRef.current = next;
-    setLayers(next);
-    const nativeDocId = isNativeCanvasActive() ? activeSessionIdRef.current : null;
-    if (nativeDocId) {
-      void updateNativeLayer(nativeDocId, id, {
-        opacity: clamped,
-        recordHistory: true,
-        historyLabel: t('Layer Opacity'),
-        coalesceKey: `opacity:${id}`,
-      });
-      return;
-    }
-    activeTileGridRef.current.notifyChange(true);
-    recordLayerHistory(
-      t('Layer Opacity'),
-      id,
-      createLayerTreeSnapshotDelta(prev, next, activeLayerIdRef.current, activeLayerIdRef.current, {
-        coalesceKey: `opacity:${id}`,
-      }),
-      undefined,
-      'layer'
-    );
-  }, [activeLayerIdRef, activeSessionIdRef, activeTileGridRef, layersRef, recordLayerHistory, setLayers]);
+  const setOpacity = useCallback(
+    (id: string, opacity: number) => {
+      const clamped = Math.max(0, Math.min(1, opacity));
+      const prev = layersRef.current;
+      const target = prev.find((l) => l.id === id);
+      if (!target || Math.abs(target.opacity - clamped) < 0.0001) return;
+      const next = prev.map((l) => (l.id === id ? { ...l, opacity: clamped } : l));
+      layersRef.current = next;
+      setLayers(next);
+      const docId = activeSessionIdRef.current;
+      if (docId) {
+        void updateNativeLayer(docId, id, {
+          opacity: clamped,
+          recordHistory: true,
+          historyLabel: t('Layer Opacity'),
+          coalesceKey: `opacity:${id}`,
+        });
+      }
+    },
+    [activeSessionIdRef, layersRef, setLayers]
+  );
 
-  // Set layer blend mode
-  const setBlendMode = useCallback((id: string, blendMode: BlendMode) => {
-    const prev = layersRef.current;
-    const target = prev.find((l) => l.id === id);
-    if (!target || target.blendMode === blendMode) return;
-    const next = prev.map((l) => (l.id === id ? { ...l, blendMode } : l));
-    layersRef.current = next;
-    setLayers(next);
-    const nativeDocId = isNativeCanvasActive() ? activeSessionIdRef.current : null;
-    if (nativeDocId) {
-      void updateNativeLayer(nativeDocId, id, {
-        blendMode,
-        recordHistory: true,
-        historyLabel: t('Blend Mode ({mode})', { mode: tc('blendModeId', blendMode) }),
-      });
-      return;
-    }
-    activeTileGridRef.current.notifyChange(true);
-    recordLayerHistory(
-      t('Blend Mode ({mode})', { mode: tc('blendModeId', blendMode) }),
-      id,
-      createLayerTreeSnapshotDelta(prev, next, activeLayerIdRef.current, activeLayerIdRef.current),
-      undefined,
-      'layer'
-    );
-  }, [activeLayerIdRef, activeSessionIdRef, activeTileGridRef, layersRef, recordLayerHistory, setLayers]);
+  const setBlendMode = useCallback(
+    (id: string, blendMode: BlendMode) => {
+      const prev = layersRef.current;
+      const target = prev.find((l) => l.id === id);
+      if (!target || target.blendMode === blendMode) return;
+      const next = prev.map((l) => (l.id === id ? { ...l, blendMode } : l));
+      layersRef.current = next;
+      setLayers(next);
+      const docId = activeSessionIdRef.current;
+      if (docId) {
+        void updateNativeLayer(docId, id, {
+          blendMode,
+          recordHistory: true,
+          historyLabel: t('Blend Mode ({mode})', { mode: tc('blendModeId', blendMode) }),
+        });
+      }
+    },
+    [activeSessionIdRef, layersRef, setLayers]
+  );
 
-  // Toggle locked state (batch toggle if part of multi-selection)
-  const toggleLock = useCallback((id: string) => {
-    const prev = layersRef.current;
-    const next = computeBatchLock(prev, selectedLayerIdsRef.current, id);
-    if (next === prev) return;
-    layersRef.current = next;
-    setLayers(next);
-    const nativeDocId = isNativeCanvasActive() ? activeSessionIdRef.current : null;
-    if (nativeDocId) {
+  const toggleLock = useCallback(
+    (id: string) => {
+      const prev = layersRef.current;
+      const next = computeBatchLock(prev, selectedLayerIdsRef.current, id);
+      if (next === prev) return;
+      layersRef.current = next;
+      setLayers(next);
+      const docId = activeSessionIdRef.current;
+      if (!docId) return;
       const changed = next.filter((l, i) => prev[i]?.locked !== l.locked);
       if (changed.length === 1) {
-        void updateNativeLayer(nativeDocId, changed[0].id, {
+        void updateNativeLayer(docId, changed[0].id, {
           locked: changed[0].locked,
           recordHistory: true,
           historyLabel: t('Toggle Layer Lock'),
         });
       } else {
-        void syncNativeLayers(nativeDocId, next, activeLayerIdRef.current);
+        void syncNativeLayers(docId, next, activeLayerIdRef.current);
       }
-      return;
-    }
-    recordLayerHistory(
-      t('Toggle Layer Lock'),
-      id,
-      createLayerTreeSnapshotDelta(prev, next, activeLayerIdRef.current, activeLayerIdRef.current),
-      undefined,
-      'layer'
-    );
-  }, [activeLayerIdRef, activeSessionIdRef, layersRef, recordLayerHistory, selectedLayerIdsRef, setLayers]);
+    },
+    [activeLayerIdRef, activeSessionIdRef, layersRef, selectedLayerIdsRef, setLayers]
+  );
 
-  // Toggle folder collapse state
-  const toggleCollapse = useCallback((id: string) => {
-    setLayers((prev) => {
-      const next = prev.map((l) => (l.id === id ? { ...l, collapsed: !l.collapsed } : l));
+  const toggleCollapse = useCallback(
+    (id: string) => {
+      setLayers((prev) => {
+        const next = prev.map((l) => (l.id === id ? { ...l, collapsed: !l.collapsed } : l));
+        layersRef.current = next;
+        const docId = activeSessionIdRef.current;
+        const updated = next.find((l) => l.id === id);
+        if (docId && updated) {
+          void updateNativeLayer(docId, id, {
+            collapsed: Boolean(updated.collapsed),
+            recordHistory: false,
+          });
+        }
+        return next;
+      });
+    },
+    [activeSessionIdRef, layersRef, setLayers]
+  );
+
+  const toggleClipping = useCallback(
+    (id: string) => {
+      const prev = layersRef.current;
+      const idx = prev.findIndex((l) => l.id === id);
+      if (idx === -1 || idx === prev.length - 1 || isBackgroundLayerId(id)) {
+        return;
+      }
+      const next = prev.map((l) => (l.id === id ? { ...l, clipped: !l.clipped } : l));
       layersRef.current = next;
-      const nativeDocId = isNativeCanvasActive() ? activeSessionIdRef.current : null;
-      const updated = next.find((l) => l.id === id);
-      if (nativeDocId && updated) {
-        void updateNativeLayer(nativeDocId, id, {
-          collapsed: Boolean(updated.collapsed),
-          recordHistory: false,
+      setLayers(next);
+      const docId = activeSessionIdRef.current;
+      if (docId) {
+        void updateNativeLayer(docId, id, {
+          clipped: !prev[idx].clipped,
+          recordHistory: true,
+          historyLabel: t('Toggle Clipping Mask'),
         });
       }
-      return next;
-    });
-  }, [activeSessionIdRef, layersRef, setLayers]);
+    },
+    [activeSessionIdRef, layersRef, setLayers]
+  );
 
-  // Toggle clipping mask state (Clip to Layer Below)
-  const toggleClipping = useCallback((id: string) => {
-    const prev = layersRef.current;
-    const idx = prev.findIndex((l) => l.id === id);
-    if (idx === -1 || idx === prev.length - 1 || isBackgroundLayerId(id)) {
-      return;
-    }
-    const next = prev.map((l) => (l.id === id ? { ...l, clipped: !l.clipped } : l));
-    layersRef.current = next;
-    setLayers(next);
-    const nativeDocId = isNativeCanvasActive() ? activeSessionIdRef.current : null;
-    if (nativeDocId) {
-      void updateNativeLayer(nativeDocId, id, {
-        clipped: !prev[idx].clipped,
-        recordHistory: true,
-        historyLabel: t('Toggle Clipping Mask'),
-      });
-      return;
-    }
-    activeTileGridRef.current.notifyChange(true);
-    recordLayerHistory(
-      t('Toggle Clipping Mask'),
-      id,
-      createLayerTreeSnapshotDelta(prev, next, activeLayerIdRef.current, activeLayerIdRef.current),
-      undefined,
-      'layer'
-    );
-  }, [activeLayerIdRef, activeSessionIdRef, activeTileGridRef, layersRef, recordLayerHistory, setLayers]);
+  const toggleAlphaLock = useCallback(
+    (id: string) => {
+      const prev = layersRef.current;
+      const target = prev.find((l) => l.id === id);
+      if (!target) return;
+      const next = prev.map((l) => (l.id === id ? { ...l, alphaLocked: !l.alphaLocked } : l));
+      layersRef.current = next;
+      setLayers(next);
+      const docId = activeSessionIdRef.current;
+      if (docId) {
+        void updateNativeLayer(docId, id, {
+          alphaLocked: !target.alphaLocked,
+          recordHistory: true,
+          historyLabel: t('Toggle Alpha Lock'),
+        });
+      }
+    },
+    [activeSessionIdRef, layersRef, setLayers]
+  );
 
-  // Toggle alpha locked state (Lock Transparent Pixels)
-  const toggleAlphaLock = useCallback((id: string) => {
-    const prev = layersRef.current;
-    const target = prev.find((l) => l.id === id);
-    if (!target) return;
-    const next = prev.map((l) => (l.id === id ? { ...l, alphaLocked: !l.alphaLocked } : l));
-    layersRef.current = next;
-    setLayers(next);
-    const nativeDocId = isNativeCanvasActive() ? activeSessionIdRef.current : null;
-    if (nativeDocId) {
-      void updateNativeLayer(nativeDocId, id, {
-        alphaLocked: !target.alphaLocked,
-        recordHistory: true,
-        historyLabel: t('Toggle Alpha Lock'),
-      });
-      return;
-    }
-    recordLayerHistory(
-      t('Toggle Alpha Lock'),
-      id,
-      createLayerTreeSnapshotDelta(prev, next, activeLayerIdRef.current, activeLayerIdRef.current),
-      undefined,
-      'layer'
-    );
-  }, [activeLayerIdRef, activeSessionIdRef, layersRef, recordLayerHistory, setLayers]);
+  const setLayerColorLabel = useCallback(
+    (id: string, colorLabel: LayerColorLabel) => {
+      const prev = layersRef.current;
+      const next = computeBatchColorLabel(prev, selectedLayerIdsRef.current, id, colorLabel);
+      if (next === prev) return;
+      layersRef.current = next;
+      setLayers(next);
+      const docId = activeSessionIdRef.current;
+      if (docId) {
+        void syncNativeLayers(docId, next, activeLayerIdRef.current);
+      }
+    },
+    [activeLayerIdRef, activeSessionIdRef, layersRef, selectedLayerIdsRef, setLayers]
+  );
 
-  // Assign organizational color label tag (batch applies if part of multi-selection)
-  const setLayerColorLabel = useCallback((id: string, colorLabel: LayerColorLabel) => {
-    const prev = layersRef.current;
-    const next = computeBatchColorLabel(prev, selectedLayerIdsRef.current, id, colorLabel);
-    if (next === prev) return;
-    layersRef.current = next;
-    setLayers(next);
-    const nativeDocId = isNativeCanvasActive() ? activeSessionIdRef.current : null;
-    if (nativeDocId) {
-      void syncNativeLayers(nativeDocId, next, activeLayerIdRef.current);
-      return;
-    }
-    recordLayerHistory(
-      t('Set Layer Color Label'),
-      id,
-      createLayerTreeSnapshotDelta(prev, next, activeLayerIdRef.current, activeLayerIdRef.current),
-      undefined,
-      'layer'
-    );
-  }, [activeLayerIdRef, activeSessionIdRef, layersRef, recordLayerHistory, selectedLayerIdsRef, setLayers]);
+  // Add a non-destructive 8-bit Layer Mask directly in Rust (0 full-doc DOM canvas allocated)
+  const addLayerMask = useCallback(
+    (layerId: string) => {
+      const prev = layersRef.current;
+      const target = prev.find((l) => l.id === layerId);
+      if (!target || target.hasMask || target.maskCanvas) return;
 
-  // Add a non-destructive grayscale Layer Mask
-  const addLayerMask = useCallback((layerId: string) => {
-    const prev = layersRef.current;
-    const target = prev.find((l) => l.id === layerId);
-    if (!target || target.maskCanvas) return;
-
-    const nativeDocId = isNativeCanvasActive() ? activeSessionIdRef.current : null;
-    if (nativeDocId) {
-      // Phase 2 Native Rust path: 0 tiles allocated for default reveal-all 8-bit mask in Rust!
       const next = prev.map((l) =>
         l.id === layerId
           ? {
               ...l,
+              hasMask: true,
               maskEnabled: true,
               maskLinked: true,
               maskVersion: 1,
@@ -278,89 +221,28 @@ export function useLayerPropertiesAndMasks(
       );
       layersRef.current = next;
       setLayers(next);
-      void addNativeLayerMask(nativeDocId, layerId, 255, true);
-      return;
-    }
+      const docId = activeSessionIdRef.current;
+      if (docId) {
+        void addNativeLayerMask(docId, layerId, 255, true).then(() => {
+          void requestNativeThumbnails(docId, [layerId]);
+        });
+      }
+    },
+    [activeSessionIdRef, layersRef, setLayers]
+  );
 
-    const mask = document.createElement('canvas');
-    mask.width = dimensions.width;
-    mask.height = dimensions.height;
-    const mCtx = get2DContext(mask);
-    if (mCtx) {
-      mCtx.fillStyle = '#ffffff';
-      mCtx.fillRect(0, 0, mask.width, mask.height);
-    }
-    const thumb = createCanvasThumbnail(mask, false);
-    const next = prev.map((l) =>
-      l.id === layerId
-        ? {
-            ...l,
-            maskCanvas: mask,
-            maskEnabled: true,
-            maskLinked: true,
-            maskThumbnailUrl: thumb,
-            maskVersion: 1,
-          }
-        : l
-    );
-    layersRef.current = next;
-    setLayers(next);
-    activeTileGridRef.current.notifyChange(true);
-    recordLayerHistory(
-      t('Add Layer Mask'),
-      layerId,
-      createLayerTreeSnapshotDelta(prev, next, activeLayerIdRef.current, activeLayerIdRef.current, {
-        cloneMasks: true,
-      }),
-      undefined,
-      'layer'
-    );
-  }, [activeLayerIdRef, activeSessionIdRef, activeTileGridRef, dimensions, layersRef, recordLayerHistory, setLayers]);
-
-  // Remove or apply layer mask (directly in Rust, or JS SparseTileGrid in non-native tests)
+  // Remove or apply layer mask directly in Rust
   const removeLayerMask = useCallback(
     (layerId: string, apply: boolean = false) => {
       const prev = layersRef.current;
       const target = prev.find((l) => l.id === layerId);
-      if (!target || (!target.maskCanvas && !isNativeCanvasActive())) return;
-
-      const nativeDocId = isNativeCanvasActive() ? activeSessionIdRef.current : null;
-      if (nativeDocId) {
-        const next = prev.map((l) =>
-          l.id === layerId
-            ? {
-                ...l,
-                maskCanvas: undefined,
-                maskEnabled: undefined,
-                maskLinked: undefined,
-                maskThumbnailUrl: undefined,
-                maskVersion: undefined,
-              }
-            : l
-        );
-        layersRef.current = next;
-        setLayers(next);
-        void removeNativeLayerMask(nativeDocId, layerId, apply, true);
-        return;
-      }
-
-      const grid = activeTileGridRef.current;
-      let tileDeltas: TileDelta[] = [];
-
-      if (apply && target.maskCanvas) {
-        const beforeSnap = grid.snapshotLayerTiles(layerId);
-        grid.applyMaskCanvasToLayer(layerId, target.maskCanvas, dimensions);
-        tileDeltas = grid.computeDeltasFromSnapshot(beforeSnap, layerId);
-        if (tileDeltas.length > 0 && multiplayerService.isConnected()) {
-          multiplayerService.sendTileDeltas(tileDeltas, grid, { force: true });
-        }
-        updateLayerThumbnail(layerId, true);
-      }
+      if (!target || (!target.hasMask && !target.maskCanvas)) return;
 
       const next = prev.map((l) =>
         l.id === layerId
           ? {
               ...l,
+              hasMask: undefined,
               maskCanvas: undefined,
               maskEnabled: undefined,
               maskLinked: undefined,
@@ -369,113 +251,75 @@ export function useLayerPropertiesAndMasks(
             }
           : l
       );
-      const delta = createLayerTreeSnapshotDelta(
-        prev,
-        next,
-        activeLayerIdRef.current,
-        activeLayerIdRef.current,
-        { cloneMasks: true }
-      );
       layersRef.current = next;
       setLayers(next);
-      grid.notifyChange(true);
-      recordLayerHistory(
-        apply ? t('Apply Layer Mask') : t('Delete Layer Mask'),
-        layerId,
-        delta,
-        tileDeltas,
-        'layer'
-      );
-    },
-    [activeLayerIdRef, activeSessionIdRef, activeTileGridRef, dimensions, layersRef, recordLayerHistory, setLayers, updateLayerThumbnail]
-  );
-
-  // Toggle layer mask enabled state
-  const toggleLayerMask = useCallback((layerId: string) => {
-    const prev = layersRef.current;
-    const target = prev.find((l) => l.id === layerId);
-    if (!target || (!target.maskCanvas && !isNativeCanvasActive())) return;
-    const next = prev.map((l) => (l.id === layerId ? { ...l, maskEnabled: !l.maskEnabled } : l));
-    layersRef.current = next;
-    setLayers(next);
-    const nativeDocId = isNativeCanvasActive() ? activeSessionIdRef.current : null;
-    if (nativeDocId) {
-      void updateNativeLayer(nativeDocId, layerId, {
-        maskEnabled: !target.maskEnabled,
-        recordHistory: true,
-        historyLabel: t('Toggle Layer Mask'),
-      });
-      return;
-    }
-    activeTileGridRef.current.notifyChange(true);
-    recordLayerHistory(
-      t('Toggle Layer Mask'),
-      layerId,
-      createLayerTreeSnapshotDelta(prev, next, activeLayerIdRef.current, activeLayerIdRef.current),
-      undefined,
-      'layer'
-    );
-  }, [activeLayerIdRef, activeSessionIdRef, activeTileGridRef, layersRef, recordLayerHistory, setLayers]);
-
-  // Toggle mask linked state
-  const toggleMaskLinked = useCallback((layerId: string) => {
-    const prev = layersRef.current;
-    const target = prev.find((l) => l.id === layerId);
-    if (!target || (!target.maskCanvas && !isNativeCanvasActive())) return;
-    const next = prev.map((l) => (l.id === layerId ? { ...l, maskLinked: !l.maskLinked } : l));
-    layersRef.current = next;
-    setLayers(next);
-    const nativeDocId = isNativeCanvasActive() ? activeSessionIdRef.current : null;
-    if (nativeDocId) {
-      void updateNativeLayer(nativeDocId, layerId, {
-        maskLinked: !target.maskLinked,
-        recordHistory: true,
-        historyLabel: t('Toggle Mask Link'),
-      });
-      return;
-    }
-    recordLayerHistory(
-      t('Toggle Mask Link'),
-      layerId,
-      createLayerTreeSnapshotDelta(prev, next, activeLayerIdRef.current, activeLayerIdRef.current),
-      undefined,
-      'layer'
-    );
-  }, [activeLayerIdRef, activeSessionIdRef, layersRef, recordLayerHistory, setLayers]);
-
-  // Update mask thumbnail
-  const updateMaskThumbnail = useCallback(
-    (layerId: string, immediate: boolean = false, skipVersionBump: boolean = false) => {
-      const run = () => {
-        const target = layersRef.current.find((l) => l.id === layerId);
-        if (!target?.maskCanvas) return;
-        const thumb = createCanvasThumbnail(target.maskCanvas, false);
-        setLayers((prev) =>
-          prev.map((l) =>
-            l.id === layerId
-              ? {
-                  ...l,
-                  maskThumbnailUrl: thumb,
-                  maskVersion: skipVersionBump ? l.maskVersion || 0 : (l.maskVersion || 0) + 1,
-                }
-              : l
-          )
-        );
-        if (!skipVersionBump) {
-          activeTileGridRef.current.notifyChange(true);
-        }
-      };
-
-      if (immediate) {
-        run();
-      } else {
-        setTimeout(run, 150);
+      const docId = activeSessionIdRef.current;
+      if (docId) {
+        void removeNativeLayerMask(docId, layerId, apply, true).then(() => {
+          void requestNativeThumbnails(docId, [layerId]);
+        });
       }
     },
-    [activeTileGridRef, layersRef, setLayers]
+    [activeSessionIdRef, layersRef, setLayers]
   );
 
-  // Add non-destructive adjustment layer
+  const toggleLayerMask = useCallback(
+    (layerId: string) => {
+      const prev = layersRef.current;
+      const target = prev.find((l) => l.id === layerId);
+      if (!target || (!target.hasMask && !target.maskCanvas)) return;
+      const next = prev.map((l) => (l.id === layerId ? { ...l, maskEnabled: !l.maskEnabled } : l));
+      layersRef.current = next;
+      setLayers(next);
+      const docId = activeSessionIdRef.current;
+      if (docId) {
+        void updateNativeLayer(docId, layerId, {
+          maskEnabled: !target.maskEnabled,
+          recordHistory: true,
+          historyLabel: t('Toggle Layer Mask'),
+        });
+      }
+    },
+    [activeSessionIdRef, layersRef, setLayers]
+  );
+
+  const toggleMaskLinked = useCallback(
+    (layerId: string) => {
+      const prev = layersRef.current;
+      const target = prev.find((l) => l.id === layerId);
+      if (!target || (!target.hasMask && !target.maskCanvas)) return;
+      const next = prev.map((l) => (l.id === layerId ? { ...l, maskLinked: !l.maskLinked } : l));
+      layersRef.current = next;
+      setLayers(next);
+      const docId = activeSessionIdRef.current;
+      if (docId) {
+        void updateNativeLayer(docId, layerId, {
+          maskLinked: !target.maskLinked,
+          recordHistory: true,
+          historyLabel: t('Toggle Mask Link'),
+        });
+      }
+    },
+    [activeSessionIdRef, layersRef, setLayers]
+  );
+
+  const updateMaskThumbnail = useCallback(
+    (layerId: string, immediate: boolean = false, _skipVersionBump: boolean = false) => {
+      const docId = activeSessionIdRef.current;
+      if (!docId || !layerId) return;
+      if (immediate) {
+        void requestNativeThumbnails(docId, [layerId]);
+      } else {
+        setTimeout(() => {
+          if (activeSessionIdRef.current === docId) {
+            void requestNativeThumbnails(docId, [layerId]);
+          }
+        }, 150);
+      }
+    },
+    [activeSessionIdRef]
+  );
+
   const addAdjustmentLayer = useCallback(
     (
       type: 'curves' | 'gradient-map' | 'levels' | 'color-balance',
@@ -576,78 +420,55 @@ export function useLayerPropertiesAndMasks(
       layersRef.current = next;
       setLayers(next);
       setActiveLayerId(id);
-      const nativeDocId = isNativeCanvasActive() ? activeSessionIdRef.current : null;
-      if (nativeDocId) {
-        void addNativeLayer(nativeDocId, newLayer, insertIndex, true);
-        return newLayer;
+      const docId = activeSessionIdRef.current;
+      if (docId) {
+        void addNativeLayer(docId, newLayer, insertIndex, true);
       }
-      activeTileGridRef.current.notifyChange(true);
-      recordLayerHistory(
-        t('Add {name}', { name }),
-        id,
-        createLayerTreeSnapshotDelta(prev, next, beforeActiveLayerId, id),
-        undefined,
-        'layer'
-      );
       return newLayer;
     },
-    [activeLayerIdRef, activeSessionIdRef, activeTileGridRef, layersRef, recordLayerHistory, setActiveLayerId, setLayers]
+    [activeLayerIdRef, activeSessionIdRef, layersRef, setActiveLayerId, setLayers]
   );
 
-  // Update adjustment layer data
-  const updateAdjustmentData = useCallback((layerId: string, data: AdjustmentLayerData) => {
-    const prev = layersRef.current;
-    if (!prev.some((l) => l.id === layerId)) return;
-    const next = prev.map((l) => (l.id === layerId ? { ...l, adjustmentData: data } : l));
-    layersRef.current = next;
-    setLayers(next);
-    const nativeDocId = isNativeCanvasActive() ? activeSessionIdRef.current : null;
-    if (nativeDocId) {
-      void updateNativeLayer(nativeDocId, layerId, {
-        adjustmentData: data,
-        recordHistory: true,
-        historyLabel: t('Update Adjustment'),
-        coalesceKey: `adjustment:${layerId}`,
-      });
-      return;
-    }
-    activeTileGridRef.current.notifyChange(true);
-    recordLayerHistory(
-      t('Update Adjustment'),
-      layerId,
-      createLayerTreeSnapshotDelta(prev, next, activeLayerIdRef.current, activeLayerIdRef.current),
-      undefined,
-      'layer'
-    );
-  }, [activeLayerIdRef, activeSessionIdRef, activeTileGridRef, layersRef, recordLayerHistory, setLayers]);
+  const updateAdjustmentData = useCallback(
+    (layerId: string, data: AdjustmentLayerData) => {
+      const prev = layersRef.current;
+      if (!prev.some((l) => l.id === layerId)) return;
+      const next = prev.map((l) => (l.id === layerId ? { ...l, adjustmentData: data } : l));
+      layersRef.current = next;
+      setLayers(next);
+      const docId = activeSessionIdRef.current;
+      if (docId) {
+        void updateNativeLayer(docId, layerId, {
+          adjustmentData: data,
+          recordHistory: true,
+          historyLabel: t('Update Adjustment'),
+          coalesceKey: `adjustment:${layerId}`,
+        });
+      }
+    },
+    [activeSessionIdRef, layersRef, setLayers]
+  );
 
-  // Update Layer Styles (Stroke, Drop Shadow, Outer Glow)
-  const updateLayerStyles = useCallback((id: string, styles: LayerStyles) => {
-    const prev = layersRef.current;
-    const target = prev.find((l) => l.id === id);
-    if (!target || isFolderLikeLayer(target)) return;
-    const next = prev.map((l) => (l.id === id ? { ...l, styles } : l));
-    layersRef.current = next;
-    setLayers(next);
-    const nativeDocId = isNativeCanvasActive() ? activeSessionIdRef.current : null;
-    if (nativeDocId) {
-      void updateNativeLayer(nativeDocId, id, {
-        styles,
-        recordHistory: true,
-        historyLabel: t('Layer Styles'),
-        coalesceKey: `styles:${id}`,
-      });
-      return;
-    }
-    activeTileGridRef.current.notifyChange(true);
-    recordLayerHistory(
-      t('Layer Styles'),
-      id,
-      createLayerTreeSnapshotDelta(prev, next, activeLayerIdRef.current, activeLayerIdRef.current),
-      undefined,
-      'layer'
-    );
-  }, [activeLayerIdRef, activeSessionIdRef, activeTileGridRef, layersRef, recordLayerHistory, setLayers]);
+  const updateLayerStyles = useCallback(
+    (id: string, styles: LayerStyles) => {
+      const prev = layersRef.current;
+      const target = prev.find((l) => l.id === id);
+      if (!target || isFolderLikeLayer(target)) return;
+      const next = prev.map((l) => (l.id === id ? { ...l, styles } : l));
+      layersRef.current = next;
+      setLayers(next);
+      const docId = activeSessionIdRef.current;
+      if (docId) {
+        void updateNativeLayer(docId, id, {
+          styles,
+          recordHistory: true,
+          historyLabel: t('Layer Styles'),
+          coalesceKey: `styles:${id}`,
+        });
+      }
+    },
+    [activeSessionIdRef, layersRef, setLayers]
+  );
 
   return {
     toggleVisibility,

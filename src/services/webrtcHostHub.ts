@@ -1,5 +1,5 @@
 import { CollabIceCandidateType, CollabRole } from '../types/multiplayer';
-import { composeSubRectOntoTilePacket } from '../utils/tileEngine';
+import { composeSubRectOntoTilePacket } from '../utils/collabTileCodec';
 import {
   ChunkReassembler,
   CollabSendOptions,

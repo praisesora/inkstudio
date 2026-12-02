@@ -35,7 +35,7 @@ import {
 } from './brushStorage';
 import { saveFileWithDialog } from './fileSaveDialog';
 import { parseSutFile } from './sutParser';
-import { normalizeDualBrushCompositeMode } from '../engine/DualBrushEngine';
+import { normalizeDualBrushCompositeMode } from './dualBrushConfig';
 import { toolStoreActions } from '../stores';
 import { t } from '../i18n';
 

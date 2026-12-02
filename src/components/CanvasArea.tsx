@@ -1,6 +1,5 @@
 import React, { useState, useRef } from 'react';
-import { globalTileGrid } from '../utils/tileEngine';
-import { useUiStore, useWorkspaceStore } from '../stores';
+import { useDocumentStore, useUiStore, useWorkspaceStore } from '../stores';
 import { FloatingBrushPill } from './FloatingBrushPill';
 import { CanvasResizeMarqueeBackdrop } from './CanvasResizeOverlay';
 import {
@@ -47,9 +46,6 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
     layers,
     showCheckerboard = true,
     hasOpenDocument = true,
-    draftCanvasRef,
-    strokeCanvasRef,
-    predictedCanvasRef,
     tool = 'brush',
     fillSettings,
     onUpdateFillSettings,
@@ -66,16 +62,13 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
     valueCheckEnabled = false,
     activeLayerId,
     colorMode = 'color',
-    tileGrid = globalTileGrid,
   } = props;
 
-  const effectiveDraftCanvasRef = draftCanvasRef || strokeCanvasRef;
-  const localPredictedCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const effectivePredictedCanvasRef = predictedCanvasRef || localPredictedCanvasRef;
   const isResizeCanvasOpen = useUiStore((s) => s.isResizeCanvasModalOpen);
+  const activeEditTarget = useDocumentStore((s) => s.activeEditTarget);
 
   const activeLayer = layers.find((l) => l.id === activeLayerId);
-  const isMonochromeActive = colorMode === 'monochrome' || activeLayer?.expressionColor === 'monochrome' || brushSettings.antiAlias === 0;
+  const isMaskMode = activeEditTarget === 'mask' && Boolean(activeLayer?.hasMask || activeLayer?.maskCanvas);
 
   // Dynamic cursor dimensions according to brush tip shape, aspect ratio, and thickness
   const liveCamera = navigation
@@ -98,9 +91,10 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
 
   const artboardRef = useRef<HTMLDivElement | null>(null);
 
-  const isNativeBrushOrEraser = tool === 'brush' || tool === 'eraser';
+  const isNativeBrushOrEraser = tool === 'brush' || tool === 'decoration' || tool === 'eraser';
   const {
     nativeActive,
+    nativeStrokeOwned,
     diagnostics: nativeDiagnostics,
     onClearNativeCanvas,
   } = useNativeEngineViewport({
@@ -112,6 +106,8 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
     tool,
     brushSettings,
     primaryColor,
+    activeLayer,
+    isMaskMode,
     isSquare: isNativeBrushOrEraser && brushSettings.preset === 'square-digital',
     thicknessRatio: isNativeBrushOrEraser ? (brushSettings.thickness ?? 1.0) : 1.0,
     thicknessVertical: Boolean(brushSettings.thicknessVertical && isNativeBrushOrEraser),
@@ -176,15 +172,13 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
     nativeCanvasActive: nativeActive,
   });
 
-  const { viewportCanvasRef, compositorKey } = useCompositorViewport({
+  useCompositorViewport({
     viewportRef,
     onViewportReady,
     artboardRef,
     cursorRingRef,
     cursorConfigRef,
     lastPointerPosRef,
-    effectiveDraftCanvasRef,
-    effectivePredictedCanvasRef,
     navigation,
     layers,
     animationTimeline,
@@ -206,7 +200,6 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
     activeLayerId,
     brushOpacity: brushSettings.opacity,
     colorMode,
-    tileGrid,
     nativeCanvasActive: nativeActive,
   });
 
@@ -247,6 +240,7 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
     onPointerMove,
     onPointerUp,
     nativeCanvasActive: nativeActive,
+    nativeStrokeOwned,
   });
 
   const cursorStyleBase = {
@@ -326,18 +320,6 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
           zoom={zoom}
         />
       )}
-      {/* Unified GPU Viewport Canvas (hidden when Native Windows DX12 DirectComposition visual is active underneath) */}
-      <canvas
-        key={compositorKey}
-        ref={viewportCanvasRef}
-        className="absolute inset-0 pointer-events-none z-10"
-        style={{
-          width: '100%',
-          height: '100%',
-          display: nativeActive ? 'none' : 'block',
-        }}
-      />
-
       {/* Full-Viewport Transparent Interaction Surface (CSP-style: allows starting & dragging strokes,
           manga bleed frames, selections, shapes, and gradients freely across & outside canvas edges) */}
       <div
@@ -389,39 +371,6 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
         liveRotation={liveRotation}
         liveFlipX={liveFlipX}
         liveFlipY={liveFlipY}
-      />
-
-      {/* Offscreen Active Draft/Stroke Backing Canvas (composited in-stack inside ViewportCompositor at activeLayerId) */}
-      <canvas
-        ref={effectiveDraftCanvasRef}
-        className="absolute inset-0 pointer-events-none z-25"
-        style={{
-          width: '100%',
-          height: '100%',
-          opacity: 0,
-          visibility: 'hidden',
-          display: 'block',
-        }}
-      />
-
-      {/* Temporary Stroke Head Prediction Canvas (cleared on actual hardware events) */}
-      <canvas
-        id="ink-predicted-canvas"
-        ref={effectivePredictedCanvasRef}
-        className="absolute inset-0 pointer-events-none z-26 predicted-overlay-canvas"
-        style={{
-          width: '100%',
-          height: '100%',
-          opacity: brushSettings.opacity ?? 1.0,
-          display: 'block',
-          filter:
-            [
-              isMonochromeActive && liveZoom >= 0.99 ? 'url(#ink-monochrome-threshold)' : '',
-              valueCheckEnabled ? 'grayscale(100%)' : '',
-            ]
-              .filter(Boolean)
-              .join(' ') || undefined,
-        }}
       />
 
       {/* SVG 1-bit Discrete Binary Threshold Filter for Manga WYSIWYG */}

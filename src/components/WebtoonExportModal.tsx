@@ -2,18 +2,15 @@ import React, { useEffect, useState } from 'react';
 import { X, Loader2 } from 'lucide-react';
 import { uiStoreActions } from '../stores';
 import {
-  exportWebtoonChapterZip,
-  exportWebtoonChapterZipFromRenderer,
+  exportNativeWebtoonChapterZip,
   saveWebtoonZipWithDialog,
-  WebtoonRegionRenderer,
 } from '../utils/webtoonExporter';
 import { isImeComposing, useI18n } from '../i18n';
 
 interface WebtoonExportModalProps {
   isOpen: boolean;
   onClose: () => void;
-  getActiveCanvas: () => HTMLCanvasElement | null;
-  createRegionRenderer?: () => { renderRegion: WebtoonRegionRenderer; dispose: () => void };
+  documentId?: string | null;
   canvasWidth: number;
   canvasHeight: number;
   documentTitle?: string;
@@ -22,8 +19,7 @@ interface WebtoonExportModalProps {
 export const WebtoonExportModal: React.FC<WebtoonExportModalProps> = ({
   isOpen,
   onClose,
-  getActiveCanvas,
-  createRegionRenderer,
+  documentId = null,
   canvasWidth,
   canvasHeight,
   documentTitle = 'webtoon_chapter',
@@ -58,42 +54,20 @@ export const WebtoonExportModal: React.FC<WebtoonExportModalProps> = ({
       setIsExporting(true);
       setProgress({ current: 0, total: totalSlices, percent: 0 });
 
-      let zipBytes: Uint8Array;
-      if (createRegionRenderer) {
-        const renderer = createRegionRenderer();
-        try {
-          zipBytes = await exportWebtoonChapterZipFromRenderer(
-            canvasWidth,
-            canvasHeight,
-            renderer.renderRegion,
-            {
-              sliceWidth: canvasWidth,
-              sliceHeight,
-              format,
-              quality: quality / 100,
-              filePrefix: `${documentTitle.replace(/\s+/g, '_')}_slice_`,
-              onProgress: (p) => setProgress(p),
-            }
-          );
-        } finally {
-          renderer.dispose();
-        }
-      } else {
-        const canvas = getActiveCanvas();
-        if (!canvas) {
-          setIsExporting(false);
-          setProgress(null);
-          return;
-        }
-        zipBytes = await exportWebtoonChapterZip(canvas, {
-          sliceWidth: canvasWidth,
-          sliceHeight,
-          format,
-          quality: quality / 100,
-          filePrefix: `${documentTitle.replace(/\s+/g, '_')}_slice_`,
-          onProgress: (p) => setProgress(p),
-        });
-      }
+      const sliceOpts = {
+        sliceWidth: canvasWidth,
+        sliceHeight,
+        format,
+        quality: quality / 100,
+        filePrefix: `${documentTitle.replace(/\s+/g, '_')}_slice_`,
+        onProgress: (p: { current: number; total: number; percent: number }) => setProgress(p),
+      };
+      const zipBytes = await exportNativeWebtoonChapterZip(
+        documentId,
+        canvasWidth,
+        canvasHeight,
+        sliceOpts
+      );
 
       const zipName = `${documentTitle.replace(/\s+/g, '_')}_slices.zip`;
       const saveRes = await saveWebtoonZipWithDialog(zipBytes, zipName);

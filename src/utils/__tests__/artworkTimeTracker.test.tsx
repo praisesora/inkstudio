@@ -1,22 +1,14 @@
 import { act } from 'react';
 import { createRoot, Root } from 'react-dom/client';
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { zipSync } from 'fflate';
 import {
   ArtworkTimeTracker,
   buildInkStudioXmpMetadata,
-  extractWorkTimeMsFromPsdBuffer,
   extractWorkTimeMsFromXmp,
   formatWorkTimeClock,
   formatWorkTimeHoursMinutes,
   sanitizeWorkTimeMs,
 } from '../artworkTimeTracker';
-import { parseInkProject, serializeDocument, serializeInkProject } from '../saveManager';
-import { openFile } from '../imageLoader';
-import { migrateLegacySoraBytes } from '../legacySoraMigrator';
-import { parsePsdFile } from '../psdParser';
-import { SparseTileGrid } from '../tileEngine';
-import { LayerItem } from '../../types/editor';
 import {
   WORKSPACE_STORAGE_KEY,
   findPanelLocation,
@@ -466,54 +458,14 @@ describe('ArtworkTimeTracker Smart Adaptive Safety & Accuracy Engine', () => {
   });
 });
 
-describe('Work Time Persistence Across .ink, Legacy .sora, and .psd Formats', () => {
-  it('saves 3h 15m in .ink format, reopens a day later at 3h 15m, and continues counting on new drawing', async () => {
-    const grid = new SparseTileGrid();
-    grid.fillLayerSolidWhite('layer-1', 256, 256, 'color-32bit');
-    const layers: LayerItem[] = [
-      {
-        id: 'layer-1',
-        name: 'Artwork',
-        type: 'raster',
-        visible: true,
-        opacity: 1,
-        blendMode: 'normal',
-        locked: false,
-        parentId: null,
-      },
-    ];
-
-    const serialized = await serializeInkProject(
-      {
-        name: 'Illustration',
-        dimensions: { width: 256, height: 256, dpi: 300 },
-        colorMode: 'color',
-        layers,
-        tileGrid: grid,
-        getEffectiveOpacity: (l) => l.opacity,
-        isLayerEffectivelyVisible: (l) => l.visible,
-        workTimeMs: THREE_HOURS_FIFTEEN_MIN_MS,
-      },
-      grid
-    );
-
-    expect(serialized.manifest.workTimeMs).toBe(THREE_HOURS_FIFTEEN_MIN_MS);
-
-    const parsed = await parseInkProject(serialized.bytes);
-    expect(parsed.workTimeMs).toBe(THREE_HOURS_FIFTEEN_MIN_MS);
-
-    const reopenedFile = new File([serialized.bytes as BlobPart], 'Illustration.ink', {
-      type: 'application/octet-stream',
-    });
-    const loadedDoc = await openFile(reopenedFile);
-    expect(loadedDoc.workTimeMs).toBe(THREE_HOURS_FIFTEEN_MIN_MS);
-
+describe('Work Time Persistence & XMP Metadata Round-Trip', () => {
+  it('resumes a persisted 3h 15m workTimeMs session cleanly and continues counting on new artwork actions', () => {
     let day2Clock = 1_000_000;
     const day2Tracker = new ArtworkTimeTracker({
       now: () => day2Clock,
       baseIdleTimeoutMs: 25_000,
     });
-    day2Tracker.initDocument('reopened-doc', loadedDoc.workTimeMs ?? 0);
+    day2Tracker.initDocument('reopened-doc', THREE_HOURS_FIFTEEN_MIN_MS);
     day2Tracker.setActiveDocument('reopened-doc', true);
 
     expect(formatWorkTimeClock(day2Tracker.getWorkTimeMs('reopened-doc'))).toBe('03:15:00');
@@ -532,90 +484,10 @@ describe('Work Time Persistence Across .ink, Legacy .sora, and .psd Formats', ()
     day2Tracker.resetAll();
   });
 
-  it('preserves workTimeMs when migrating legacy .sora v1 JSON and .sora v2 ZIP files', async () => {
-    const v1Json = JSON.stringify({
-      app: 'Sora Paint',
-      version: '1.2',
-      name: 'Legacy V1 Art',
-      dimensions: { width: 512, height: 512, dpi: 300 },
-      colorMode: 'color',
-      workTimeMs: THREE_HOURS_FIFTEEN_MIN_MS,
-      layers: [],
-      canvases: {},
-      masks: {},
-    });
-    const v1 = await migrateLegacySoraBytes(v1Json);
-    expect(v1.workTimeMs).toBe(THREE_HOURS_FIFTEEN_MIN_MS);
-
-    const v2Zip = zipSync({
-      'manifest.json': new TextEncoder().encode(
-        JSON.stringify({
-          format: 'sora-v2',
-          app: 'Ink Studio',
-          version: '2.0',
-          tileSize: 256,
-          name: 'Legacy V2 Art',
-          dimensions: { width: 512, height: 512, dpi: 300 },
-          colorMode: 'color',
-          layers: [],
-          layerFormats: {},
-          layerTileKeys: {},
-          masksMeta: {},
-          workTimeMs: THREE_HOURS_FIFTEEN_MIN_MS + 60_000,
-          preview: null,
-          savedAt: Date.now(),
-        })
-      ),
-    });
-    const soraFile = new File([v2Zip as BlobPart], 'legacy.sora', {
-      type: 'application/octet-stream',
-    });
-    const loadedSora = await openFile(soraFile);
-    expect(loadedSora.workTimeMs).toBe(THREE_HOURS_FIFTEEN_MIN_MS + 60_000);
-  });
-
-  it('embeds and restores workTimeMs in .psd files via XMP metadata', async () => {
+  it('embeds and restores workTimeMs in InkStudio XMP metadata packets', () => {
     const xmp = buildInkStudioXmpMetadata(THREE_HOURS_FIFTEEN_MIN_MS);
     expect(extractWorkTimeMsFromXmp(xmp)).toBe(THREE_HOURS_FIFTEEN_MIN_MS);
-
-    const grid = new SparseTileGrid();
-    grid.fillLayerSolidWhite('l1', 64, 64, 'color-32bit');
-    const layers: LayerItem[] = [
-      {
-        id: 'l1',
-        name: 'Layer 1',
-        type: 'raster',
-        visible: true,
-        opacity: 1,
-        blendMode: 'normal',
-        locked: false,
-        parentId: null,
-      },
-    ];
-
-    const serialized = await serializeDocument(
-      {
-        name: 'PsdArtwork',
-        dimensions: { width: 64, height: 64, dpi: 300 },
-        colorMode: 'color',
-        layers,
-        tileGrid: grid,
-        getEffectiveOpacity: (l) => l.opacity,
-        isLayerEffectivelyVisible: (l) => l.visible,
-        workTimeMs: THREE_HOURS_FIFTEEN_MIN_MS,
-      },
-      '.psd'
-    );
-
-    const buf =
-      serialized.data instanceof Blob
-        ? await serialized.data.arrayBuffer()
-        : serialized.data;
-
-    expect(extractWorkTimeMsFromPsdBuffer(buf)).toBe(THREE_HOURS_FIFTEEN_MIN_MS);
-
-    const parsedPsd = await parsePsdFile(buf, 'PsdArtwork.psd');
-    expect(parsedPsd.workTimeMs).toBe(THREE_HOURS_FIFTEEN_MIN_MS);
+    expect(extractWorkTimeMsFromXmp('')).toBeUndefined();
   });
 });
 

@@ -4,7 +4,7 @@ import {
   ExpressionColor,
   FilterType,
 } from '../types/editor';
-import { TonalCorrectionType } from './tonalEngine';
+import { TonalCorrectionType } from './toolConfigs';
 import { safeLocalStorageSetItem } from './safeStorage';
 
 export type AutoActionCommandType =

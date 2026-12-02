@@ -254,6 +254,7 @@ impl TieredMemoryManager {
                 let layer_key = match slot.kind {
                     TileKind::Raster => slot.layer_id.to_string(),
                     TileKind::Mask => format!("{}__mask", slot.layer_id),
+                    TileKind::ImpastoHeight => format!("{}__impasto", slot.layer_id),
                 };
                 let td = Arc::make_mut(slot.tile);
                 let freed = td.demote_to_disk(
@@ -307,6 +308,7 @@ impl TieredMemoryManager {
             let layer_key = match slot.kind {
                 TileKind::Raster => slot.layer_id.to_string(),
                 TileKind::Mask => format!("{}__mask", slot.layer_id),
+                TileKind::ImpastoHeight => format!("{}__impasto", slot.layer_id),
             };
             let td = Arc::make_mut(slot.tile);
             let f = td.demote_to_disk(

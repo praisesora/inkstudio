@@ -420,6 +420,14 @@ pub fn serialize_ink_document(
                     tile: Arc::clone(tile_arc),
                 });
             }
+            for (&coord, imp_arc) in &layer.grid.impasto_tiles {
+                tile_work.push(TileWorkItem {
+                    zip_path: format!("impasto/{safe_key}/{}_{}.bin", coord.tx, coord.ty),
+                    storage_format: TileFormat::Height16Float,
+                    mono_threshold: 128,
+                    tile: Arc::clone(imp_arc),
+                });
+            }
         }
 
         if layer.grid.has_mask && doc.dimensions.width > 0 && doc.dimensions.height > 0 {
@@ -583,8 +591,8 @@ pub fn parse_ink_document(
             .or_insert_with(|| layer.id.clone());
     }
 
-    // Classify tile & mask ZIP entries
-    let mut tile_refs: Vec<(&ParsedZipEntryRef<'_>, String, i32, i32)> = Vec::new();
+    // Classify tile, impasto heightfield, & mask ZIP entries
+    let mut tile_refs: Vec<(&ParsedZipEntryRef<'_>, String, i32, i32, TileKind)> = Vec::new();
     let mut mask_refs: Vec<(&ParsedZipEntryRef<'_>, String)> = Vec::new();
 
     for entry in &entries {
@@ -597,7 +605,21 @@ pub fn parse_ink_document(
                             ty_s.parse::<i32>(),
                             key_to_layer_id.get(safe_key),
                         ) {
-                            tile_refs.push((entry, lid.clone(), tx, ty));
+                            tile_refs.push((entry, lid.clone(), tx, ty, TileKind::Raster));
+                        }
+                    }
+                }
+            }
+        } else if let Some(rest) = entry.name.strip_prefix("impasto/") {
+            if let Some((safe_key, file_part)) = rest.split_once('/') {
+                if let Some(stem) = file_part.strip_suffix(".bin") {
+                    if let Some((tx_s, ty_s)) = stem.split_once('_') {
+                        if let (Ok(tx), Ok(ty), Some(lid)) = (
+                            tx_s.parse::<i32>(),
+                            ty_s.parse::<i32>(),
+                            key_to_layer_id.get(safe_key),
+                        ) {
+                            tile_refs.push((entry, lid.clone(), tx, ty, TileKind::ImpastoHeight));
                         }
                     }
                 }
@@ -618,10 +640,10 @@ pub fn parse_ink_document(
         ));
     }
 
-    // Parallel-inflate and decode all tiles via Rayon
-    let decoded_tiles: Result<Vec<(String, TileCoord, TileData)>, String> = tile_refs
+    // Parallel-inflate and decode all raster & impasto tiles via Rayon
+    let decoded_tiles: Result<Vec<(String, TileKind, TileCoord, TileData)>, String> = tile_refs
         .into_par_iter()
-        .map(|(entry, layer_id, tx, ty)| {
+        .map(|(entry, layer_id, tx, ty, kind)| {
             let payload = inflate_zip_entry(entry, 4 * 1024 * 1024)?;
             if payload.len() < TILE_BINARY_HEADER_BYTES {
                 return Err(format!(
@@ -644,14 +666,14 @@ pub fn parse_ink_document(
             }
             let mut td = TileData::from_raw_auto_compact(
                 fmt,
-                TileKind::Raster,
+                kind,
                 payload[TILE_BINARY_HEADER_BYTES..].to_vec(),
             );
             if version > 0 {
                 td.version = version;
                 reserve_tile_version(version);
             }
-            Ok((layer_id, TileCoord::new(tx, ty), td))
+            Ok((layer_id, kind, TileCoord::new(tx, ty), td))
         })
         .collect();
     let decoded_tiles = decoded_tiles?;
@@ -683,10 +705,18 @@ pub fn parse_ink_document(
         .collect();
     let decoded_masks = decoded_masks?;
 
-    // Group decoded tiles & masks by layer ID
+    // Group decoded tiles, impasto height tiles, & masks by layer ID
     let mut tiles_by_layer: HashMap<String, Vec<(TileCoord, TileData)>> = HashMap::new();
-    for (lid, coord, td) in decoded_tiles {
-        tiles_by_layer.entry(lid).or_default().push((coord, td));
+    let mut impasto_by_layer: HashMap<String, Vec<(TileCoord, TileData)>> = HashMap::new();
+    for (lid, kind, coord, td) in decoded_tiles {
+        match kind {
+            TileKind::ImpastoHeight => {
+                impasto_by_layer.entry(lid).or_default().push((coord, td));
+            }
+            _ => {
+                tiles_by_layer.entry(lid).or_default().push((coord, td));
+            }
+        }
     }
     let mut masks_by_layer: HashMap<String, (u32, u32, Vec<u8>)> = HashMap::new();
     for (lid, mw, mh, data) in decoded_masks {
@@ -711,6 +741,11 @@ pub fn parse_ink_document(
                 }
                 for (coord, td) in layer_tiles {
                     grid.set_tile(*coord, Arc::new(td.clone()));
+                }
+            }
+            if let Some(imp_tiles) = impasto_by_layer.get(&meta.id) {
+                for (coord, td) in imp_tiles {
+                    grid.set_impasto_tile(*coord, Arc::new(td.clone()));
                 }
             }
             if let Some((mw, mh, mask_bytes)) = masks_by_layer.get(&meta.id) {

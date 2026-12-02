@@ -60,7 +60,7 @@ import {
   GRADIENT_PRESETS,
   getSelectedMeshNodeIndices,
   resolveGradientStops,
-} from '../utils/gradientEngine';
+} from '../utils/toolConfigs';
 import { saveCustomBrushDebounced } from '../utils/brushStorage';
 import { resolveBrushTipImage } from '../utils/brushOutline';
 import { ALL_BUILTIN_BRUSHES } from '../utils/presetBrushes';
@@ -70,7 +70,7 @@ import {
   DEFAULT_BRUSH_PRESET_ID,
 } from '../utils/brushPresetManager';
 import { renderBrushStrokePreview } from '../utils/brushPreview';
-import { CSP_PRESSURE_CURVE_PRESETS } from '../engine/BrushEngine';
+import { CSP_PRESSURE_CURVE_PRESETS } from '../utils/brushMath';
 import {
   useToolStore,
   toolStoreActions,

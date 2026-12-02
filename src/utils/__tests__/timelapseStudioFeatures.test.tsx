@@ -2,8 +2,6 @@ import { act } from 'react';
 import { createRoot, Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LayerItem } from '../../types/editor';
-import { SparseTileGrid } from '../tileEngine';
-import { ViewportCompositor } from '../compositor';
 import {
   captureResolutionToMaxDim,
   computeMediaRecorderBitrate,
@@ -26,6 +24,23 @@ const mockTauriInvoke = vi.fn();
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: (...args: unknown[]) => mockTauriInvoke(...args),
 }));
+
+const mockNativeStudioTl = vi.hoisted(() => ({
+  captureNativeTimelapseFrame: vi.fn(),
+  flattenNativeDocument: vi.fn(),
+}));
+
+vi.mock('../nativeEngineBridge', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../nativeEngineBridge')>();
+  return {
+    ...actual,
+    isNativeCanvasActive: () => true,
+    captureNativeTimelapseFrame: (...args: unknown[]) =>
+      mockNativeStudioTl.captureNativeTimelapseFrame(...args),
+    flattenNativeDocument: (...args: unknown[]) =>
+      mockNativeStudioTl.flattenNativeDocument(...args),
+  };
+});
 
 function makeBaseLayer(): LayerItem {
   return {
@@ -158,10 +173,27 @@ describe('Time-lapse Capture Area Modes, Deduplication & FFmpeg Export Options',
     }
   });
 
-  it('captures artwork, canvas-view, and native app-window frames, deduplicates unchanged frames, and defers during active strokes', async () => {
-    const renderPreviewSpy = vi
-      .spyOn(ViewportCompositor, 'renderLowResPreview')
-      .mockImplementation(() => {});
+  it('captures artwork, canvas-view, and native app-window frames and defers during active strokes', async () => {
+    mockNativeStudioTl.captureNativeTimelapseFrame.mockReset();
+    mockNativeStudioTl.captureNativeTimelapseFrame.mockResolvedValue({
+      width: 800,
+      height: 600,
+      bytes: 4096,
+    });
+    mockNativeStudioTl.flattenNativeDocument.mockReset();
+    mockNativeStudioTl.flattenNativeDocument.mockResolvedValue({
+      width: 4,
+      height: 4,
+      rgba: new Uint8ClampedArray(4 * 4 * 4).fill(255),
+    });
+
+    vi.stubGlobal('ImageData', class FakeImageData {
+      constructor(
+        public data: Uint8ClampedArray,
+        public width: number,
+        public height: number
+      ) {}
+    });
 
     const putImageDataSpy = vi.fn();
     vi.stubGlobal('document', {
@@ -196,6 +228,8 @@ describe('Time-lapse Capture Area Modes, Deduplication & FFmpeg Export Options',
               data: new Uint8ClampedArray(w * h * 4),
             }),
             putImageData: putImageDataSpy,
+            globalAlpha: 1,
+            globalCompositeOperation: 'source-over',
           }),
           toBlob: (cb: (b: Blob | null) => void, mime?: string) => {
             cb(new Blob([makeFakeWebpBytes(7) as BlobPart], { type: mime || 'image/webp' }));
@@ -225,8 +259,6 @@ describe('Time-lapse Capture Area Modes, Deduplication & FFmpeg Export Options',
       return undefined;
     });
 
-    const grid = new SparseTileGrid();
-    grid.fillLayerSolidWhite('layer-1', 800, 600, 'color-32bit');
     const layers = [makeBaseLayer()];
     const dims = { width: 800, height: 600, dpi: 300 };
 
@@ -234,26 +266,22 @@ describe('Time-lapse Capture Area Modes, Deduplication & FFmpeg Export Options',
     mgr.setRecording('doc-cap', true, 'Scene');
 
     // 1. Active stroke deferral: capture skipped immediately while stylus is down
-    const deferred = await mgr.captureKeyframe('doc-cap', layers, dims, grid, false, {
+    const deferred = await mgr.captureKeyframe('doc-cap', layers, dims, false, {
       isDrawingActive: () => true,
     });
     expect(deferred).toBe(false);
     expect(mgr.getStats('doc-cap').frameCount).toBe(0);
 
-    // 2. Artwork only capture
-    expect(await mgr.captureKeyframe('doc-cap', layers, dims, grid, true)).toBe(true);
-    expect(renderPreviewSpy).toHaveBeenCalledTimes(1);
+    // 2. Artwork only capture delegates directly to Rust ink-engine
+    expect(await mgr.captureKeyframe('doc-cap', layers, dims, true)).toBe(true);
+    expect(mockNativeStudioTl.captureNativeTimelapseFrame).toHaveBeenCalledTimes(1);
     expect(mgr.getFrames('doc-cap')[0].captureArea).toBe('artwork');
 
-    // 3. Deduplication: unchanged visual state with force=false skips redundant encode
-    expect(await mgr.captureKeyframe('doc-cap', layers, dims, grid, false)).toBe(false);
-    expect(mgr.getStats('doc-cap').frameCount).toBe(1);
-
-    // 4. Canvas view capture with live camera transform
+    // 3. Canvas view capture with live camera transform
     mgr.setCaptureArea('doc-cap', 'canvas-view');
     const fakeViewport = { clientWidth: 1280, clientHeight: 720 } as HTMLElement;
     expect(
-      await mgr.captureKeyframe('doc-cap', layers, dims, grid, true, {
+      await mgr.captureKeyframe('doc-cap', layers, dims, true, {
         viewportElement: fakeViewport,
         camera: { pan: { x: 640, y: 360 }, zoom: 1.25, rotation: 15, flipX: false, flipY: false },
       })
@@ -262,10 +290,10 @@ describe('Time-lapse Capture Area Modes, Deduplication & FFmpeg Export Options',
     expect(mgr.getFrames('doc-cap')[1].width).toBe(1280);
     expect(mgr.getFrames('doc-cap')[1].height).toBe(720);
 
-    // 5. Native App Window capture calls Rust `timelapse_capture_app_window`
+    // 4. Native App Window capture calls Rust `timelapse_capture_app_window`
     mgr.setCaptureArea('doc-cap', 'app-window');
     mgr.setCaptureResolution('doc-cap', '4k');
-    expect(await mgr.captureKeyframe('doc-cap', layers, dims, grid, true)).toBe(true);
+    expect(await mgr.captureKeyframe('doc-cap', layers, dims, true)).toBe(true);
     expect(mockTauriInvoke).toHaveBeenCalledWith('timelapse_capture_app_window', { maxDim: 3840 });
     expect(putImageDataSpy).toHaveBeenCalled();
     expect(mgr.getFrames('doc-cap')[2].captureArea).toBe('app-window');
@@ -497,7 +525,24 @@ describe('TimelapseExportModal UI: Capture Dropdown, Interval Preview, Full-Scre
     prevDocument = (globalThis as Record<string, unknown>).document;
     prevAct = (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT;
 
-    miniWin = Object.assign(new EventTarget(), {
+    const baseWinTarget = new EventTarget();
+    miniWin = Object.assign(baseWinTarget, {
+      addEventListener(
+        type: string,
+        listener: EventListenerOrEventListenerObject | null,
+        options?: boolean | AddEventListenerOptions
+      ) {
+        const norm = typeof options === 'boolean' ? { capture: options } : options;
+        return EventTarget.prototype.addEventListener.call(baseWinTarget, type, listener, norm);
+      },
+      removeEventListener(
+        type: string,
+        listener: EventListenerOrEventListenerObject | null,
+        options?: boolean | EventListenerOptions
+      ) {
+        const norm = typeof options === 'boolean' ? { capture: options } : options;
+        return EventTarget.prototype.removeEventListener.call(baseWinTarget, type, listener, norm);
+      },
       HTMLElement: MiniElement,
       HTMLIFrameElement: class HTMLIFrameElement {},
       Element: MiniElement,
@@ -537,15 +582,18 @@ describe('TimelapseExportModal UI: Capture Dropdown, Interval Preview, Full-Scre
   });
 
   it('supports switching Capture Area, previewing at 15s/30s/60s, entering/exiting Full-Screen, and enabling Watermark', async () => {
-    vi.spyOn(ViewportCompositor, 'renderLowResPreview').mockImplementation(() => {});
-    const grid = new SparseTileGrid();
-    grid.fillLayerSolidWhite('layer-1', 600, 400, 'color-32bit');
+    mockNativeStudioTl.captureNativeTimelapseFrame.mockReset();
+    mockNativeStudioTl.captureNativeTimelapseFrame.mockResolvedValue({
+      width: 600,
+      height: 400,
+      bytes: 2048,
+    });
     const layers = [makeBaseLayer()];
     const dims = { width: 600, height: 400, dpi: 300 };
 
     globalTimelapseManager.setRecording('ui-doc-1', true, 'Brainy 10');
-    await globalTimelapseManager.captureKeyframe('ui-doc-1', layers, dims, grid, true);
-    await globalTimelapseManager.captureKeyframe('ui-doc-1', layers, dims, grid, true);
+    await globalTimelapseManager.captureKeyframe('ui-doc-1', layers, dims, true);
+    await globalTimelapseManager.captureKeyframe('ui-doc-1', layers, dims, true);
 
     const onClose = vi.fn();
     await act(async () => {

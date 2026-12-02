@@ -11,6 +11,7 @@ export type {
   ExportImageResult,
   CompositeCanvasOptions,
   GpuTilePlanEntry,
+  TileFormat,
 } from './saveManager/types';
 
 export {
@@ -20,27 +21,7 @@ export {
   canvasToBlob,
 } from './saveManager/types';
 
-export {
-  computeMaxLayerStyleMargin,
-  buildGpuExportTilePlan,
-} from './saveManager/exportGridPrep';
-
-export { toAgPsdBlendMode } from './saveManager/psdExport';
-
-export { compositeCanvasCpuFallback } from './saveManager/cpuComposite';
-
-export {
-  compositeCanvasAsync,
-  createDocumentRegionRenderer,
-  compositeCanvas,
-} from './saveManager/gpuComposite';
-
-export { serializeInkProject } from './saveManager/inkSerialize';
-
-export {
-  extractInkPreview,
-  parseInkProject,
-} from './saveManager/inkParse';
+export { toAgPsdBlendMode, buildPsdLayerTree } from './saveManager/psdExport';
 
 export {
   exportImage,

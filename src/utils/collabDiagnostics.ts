@@ -9,7 +9,7 @@ import type {
   CollabIceCandidateType,
   LayerChecksumEntry,
 } from '../types/multiplayer';
-import type { SparseTileGrid, TileBuffer } from './tileEngine';
+import type { WireTilePayload } from './collabTileCodec';
 
 const BUCKET_MS = 500;
 const BUCKET_COUNT = 4; // 2.0 second rolling window
@@ -264,7 +264,7 @@ export interface TileContentHashCacheEntry {
 }
 
 export function computeTileContentHash(
-  tile: TileBuffer,
+  tile: WireTilePayload,
   cache?: Map<string, TileContentHashCacheEntry>
 ): { hash: number; empty: boolean } {
   if (!tile.data || tile.data.byteLength === 0) {
@@ -315,81 +315,37 @@ export interface DocumentStateChecksum {
 }
 
 /**
- * Computes a deterministic FNV-1a checksum over visible layers and their populated
- * tile content hashes. Completely independent of client-local tile version counters.
+ * Builds a deterministic document state checksum from the Rust engine's native
+ * FNV-1a hex checksum (`nativeCollabChecksum`) combined with visible layer metadata.
  */
-export function computeDocumentStateChecksum(
+export function buildNativeDocumentStateChecksum(
   layers: ReadonlyArray<LayerItem>,
-  grid: SparseTileGrid,
-  options?: {
-    includeTileDigestsMaxTiles?: number;
-    tileHashCache?: Map<string, TileContentHashCacheEntry>;
-  }
+  nativeDocHashHex: string | null
 ): DocumentStateChecksum {
-  const maxDigestTiles = options?.includeTileDigestsMaxTiles ?? DEFAULT_AUDIT_TILE_DIGEST_LIMIT;
-  const tileHashCache = options?.tileHashCache;
   const byId = new Map<string, LayerItem>();
   for (let i = 0; i < layers.length; i++) {
     byId.set(layers[i].id, layers[i]);
   }
 
-  const visibleLayers: LayerItem[] = [];
-  let totalVisibleTiles = 0;
-  const tilesPerLayer = new Map<string, TileBuffer[]>();
+  const entries: LayerChecksumEntry[] = [];
+  let docHash = nativeDocHashHex ? fnv1a32Str(nativeDocHashHex, FNV1A_OFFSET) : FNV1A_OFFSET;
 
   for (let i = 0; i < layers.length; i++) {
     const layer = layers[i];
     if (!isLayerEffectivelyVisible(layer, byId)) continue;
-    visibleLayers.push(layer);
-    if (layer.type !== 'folder') {
-      const tiles = grid.getLayerTiles(layer.id, 0);
-      if (tiles.length > 0) {
-        tiles.sort((a, b) => (a.tileY !== b.tileY ? a.tileY - b.tileY : a.tileX - b.tileX));
-        tilesPerLayer.set(layer.id, tiles);
-        totalVisibleTiles += tiles.length;
-      }
-    }
-  }
-
-  const includeDigests = totalVisibleTiles <= maxDigestTiles;
-  const entries: LayerChecksumEntry[] = [];
-  let docHash = FNV1A_OFFSET;
-
-  for (let i = 0; i < visibleLayers.length; i++) {
-    const layer = visibleLayers[i];
     let layerHash = FNV1A_OFFSET;
     layerHash = fnv1a32Str(layer.id, layerHash);
     layerHash = fnv1a32Str(layer.type || 'raster', layerHash);
     layerHash = fnv1a32U32(Math.round((layer.opacity ?? 1) * 1000), layerHash);
     layerHash = fnv1a32Str(layer.blendMode || 'normal', layerHash);
-
-    const tiles = tilesPerLayer.get(layer.id);
-    let nonEmptyTileCount = 0;
-    let tileDigests: Record<string, number> | undefined;
-
-    if (tiles && tiles.length > 0) {
-      for (let t = 0; t < tiles.length; t++) {
-        const tile = tiles[t];
-        const { hash: tileHash, empty } = computeTileContentHash(tile, tileHashCache);
-        if (empty) continue;
-        nonEmptyTileCount += 1;
-        layerHash = fnv1a32U32(tile.tileX, layerHash);
-        layerHash = fnv1a32U32(tile.tileY, layerHash);
-        layerHash = fnv1a32U32(tileHash, layerHash);
-        if (includeDigests) {
-          if (!tileDigests) tileDigests = {};
-          tileDigests[`${tile.tileX}:${tile.tileY}`] = tileHash;
-        }
-      }
+    if (nativeDocHashHex) {
+      layerHash = fnv1a32Str(nativeDocHashHex, layerHash);
     }
-
     entries.push({
       layerId: layer.id,
       hash: layerHash >>> 0,
-      tileCount: nonEmptyTileCount,
-      ...(tileDigests ? { tileDigests } : {}),
+      tileCount: 0,
     });
-
     docHash = fnv1a32Str(layer.id, docHash);
     docHash = fnv1a32U32(layerHash, docHash);
   }

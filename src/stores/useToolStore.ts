@@ -20,6 +20,7 @@ import {
 import { DEFAULT_SHAPE_SETTINGS } from '../utils/shapeEngine';
 import {
   DEFAULT_GRADIENT_SETTINGS,
+  DEFAULT_RETOUCH_SETTINGS,
   getSelectedMeshNodeIndices,
   invertGradientMeshSelection,
   rotateGradientMeshVertices,
@@ -27,8 +28,7 @@ import {
   setGradientMeshRotation,
   setGradientMeshSelection,
   updateGradientMeshNodes,
-} from '../utils/gradientEngine';
-import { DEFAULT_RETOUCH_SETTINGS } from '../utils/retouchEngine';
+} from '../utils/toolConfigs';
 import {
   DEFAULT_TEXT_SETTINGS,
   extractPersistableTextStyle,

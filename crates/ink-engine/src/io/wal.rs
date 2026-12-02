@@ -105,6 +105,7 @@ pub fn encode_cow_deltas_to_wal_payload(
         let key = match d.kind {
             TileKind::Raster => format!("{}:{}:{}", d.layer_id, d.coord.tx, d.coord.ty),
             TileKind::Mask => format!("{}__mask:{}:{}", d.layer_id, d.coord.tx, d.coord.ty),
+            TileKind::ImpastoHeight => format!("{}__impasto:{}:{}", d.layer_id, d.coord.tx, d.coord.ty),
         };
         let key_bytes = key.as_bytes();
         raw.extend_from_slice(&(key_bytes.len() as u16).to_le_bytes());
@@ -196,6 +197,22 @@ pub fn encode_document_checkpoint(
                 inkg.extend_from_slice(&coord.tx.to_le_bytes());
                 inkg.extend_from_slice(&coord.ty.to_le_bytes());
                 inkg.push(TileFormat::Grayscale8Bit.to_ink_byte());
+                inkg.extend_from_slice(&(tile.version as u32).to_le_bytes());
+                inkg.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+                inkg.extend_from_slice(&raw);
+                tile_count += 1;
+            }
+        }
+        if !layer.grid.impasto_tiles.is_empty() {
+            let imp_key = format!("{}__impasto", layer.meta.id);
+            let ikb = imp_key.as_bytes();
+            for (&coord, tile) in &layer.grid.impasto_tiles {
+                let raw = tile.to_r16f(scratch)?;
+                inkg.extend_from_slice(&(ikb.len() as u16).to_le_bytes());
+                inkg.extend_from_slice(ikb);
+                inkg.extend_from_slice(&coord.tx.to_le_bytes());
+                inkg.extend_from_slice(&coord.ty.to_le_bytes());
+                inkg.push(TileFormat::Height16Float.to_ink_byte());
                 inkg.extend_from_slice(&(tile.version as u32).to_le_bytes());
                 inkg.extend_from_slice(&(raw.len() as u32).to_le_bytes());
                 inkg.extend_from_slice(&raw);
@@ -416,6 +433,20 @@ fn apply_inkg_snapshot(
                 reserve_tile_version(version);
             }
             g.set_mask_tile(coord, Arc::new(td));
+        } else if let Some(real_lid) = raw_lid.strip_suffix("__impasto") {
+            let g = grids
+                .entry(real_lid.to_string())
+                .or_insert_with(|| SparseLayerGrid::new(TileFormat::Color32Bit));
+            let mut td = TileData::from_raw_auto_compact(
+                TileFormat::Height16Float,
+                TileKind::ImpastoHeight,
+                data,
+            );
+            if version > 0 {
+                td.version = version;
+                reserve_tile_version(version);
+            }
+            g.set_impasto_tile(coord, Arc::new(td));
         } else {
             let g = grids
                 .entry(raw_lid.to_string())
@@ -519,6 +550,24 @@ fn apply_td_wal_frame(
                 }
             } else {
                 g.remove_mask_tile(coord);
+            }
+        } else if let Some(real_lid) = raw_lid.strip_suffix("__impasto") {
+            let g = grids
+                .entry(real_lid.to_string())
+                .or_insert_with(|| SparseLayerGrid::new(TileFormat::Color32Bit));
+            if let Some(d) = after_data {
+                if d.len() == TileFormat::Height16Float.byte_size() {
+                    g.set_impasto_tile(
+                        coord,
+                        Arc::new(TileData::from_raw_auto_compact(
+                            TileFormat::Height16Float,
+                            TileKind::ImpastoHeight,
+                            d,
+                        )),
+                    );
+                }
+            } else {
+                g.remove_impasto_tile(coord);
             }
         } else {
             let g = grids

@@ -63,6 +63,8 @@ pub struct Document {
     pub timelapse: Option<serde_json::Value>,
     pub work_time_ms: u64,
     pub preview_data_url: Option<String>,
+    /// Active sparse `R8Unorm` selection mask (and optional floating selection pixels).
+    pub selection: Option<crate::selection::SparseSelectionMask>,
     pub dirty_for_render: bool,
     pub last_accessed_ms: u64,
 }
@@ -134,6 +136,7 @@ impl Document {
             timelapse: None,
             work_time_ms: 0,
             preview_data_url: None,
+            selection: None,
             dirty_for_render: true,
             last_accessed_ms: now,
         };
@@ -185,6 +188,7 @@ impl Document {
             timelapse: None,
             work_time_ms: 0,
             preview_data_url: None,
+            selection: None,
             dirty_for_render: true,
             last_accessed_ms: now,
         }
@@ -616,6 +620,10 @@ impl Document {
             node.meta.vector_strokes = Some(v);
             visual_changed = true;
         }
+        if let Some(light) = patch.impasto_light {
+            node.meta.impasto_light = Some(light);
+            visual_changed = true;
+        }
         if let Some(expr) = patch.expression_color {
             node.meta.expression_color = Some(expr);
             let target_fmt = expr.to_tile_format();
@@ -753,15 +761,21 @@ impl Document {
             return Err(format!("Layer not found: {layer_id}"));
         };
         let before_snap = node.grid.snapshot_all_cow(TileKind::Raster);
+        let before_impasto_snap = node.grid.snapshot_all_cow(TileKind::ImpastoHeight);
         if is_bg {
             node.grid
                 .fill_solid_layer(dims.width, dims.height, [255, 255, 255, 255]);
         } else {
             node.grid.clear_raster();
         }
-        let deltas = node
+        let mut deltas = node
             .grid
             .diff_from_full_snapshot(layer_id, TileKind::Raster, &before_snap);
+        deltas.extend(node.grid.diff_from_full_snapshot(
+            layer_id,
+            TileKind::ImpastoHeight,
+            &before_impasto_snap,
+        ));
         self.dirty_for_render = true;
 
         if record_history && !deltas.is_empty() {
@@ -1285,6 +1299,7 @@ impl Document {
             .collect();
 
         self.dimensions = new_dims;
+        self.selection = None;
         self.dirty_for_render = true;
 
         if record_history {
@@ -1653,6 +1668,7 @@ impl Document {
         for l in &self.layers {
             out.extend(l.grid.tiles.values());
             out.extend(l.grid.mask_tiles.values());
+            out.extend(l.grid.impasto_tiles.values());
         }
         self.history.collect_tile_refs(out);
     }

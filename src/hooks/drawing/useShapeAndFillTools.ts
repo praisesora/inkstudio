@@ -14,26 +14,23 @@ import {
   TileDelta,
 } from '../../types/editor';
 import { documentStore } from '../../utils/documentStore';
-import { SparseTileGrid, TileFormat, TileSnapshotEntry } from '../../utils/tileEngine';
+import { computeShapeGeometry, resolveShapeFillColor } from '../../utils/shapeEngine';
 import {
-  executeFloodFillOnTileGridAsync,
-  executeLassoFillOnTileGrid,
-} from '../../utils/floodFill';
-import {
-  executeEncloseAndFillOnTileGrid,
-  executePaintUnfilledAreaOnTileGrid,
-} from '../../utils/smartLineFill';
-import {
-  LiquifySubStep,
-  LiquifyWarpField,
-  createLiquifySelectionMask,
-  resampleLayerFromWarpField,
-  resolveLiquifyTargetLayers,
-  DirtyRect,
-} from '../../utils/liquifyEngine';
-import { rasterizeShapeToTileGrid, resolveShapeFillColor } from '../../utils/shapeEngine';
-import { createSelectionMask } from '../../utils/tonalEngine';
-import { sampleCompositedColor } from '../../utils/canvasUtils';
+  nativeClearToolPreview,
+  nativeEncloseFillDoc,
+  nativeFloodFillDoc,
+  nativeLassoFillDoc,
+  nativeLiquifyBegin,
+  nativeLiquifyCancel,
+  nativeLiquifyCommit,
+  nativeLiquifyStepGpu,
+  nativePaintUnfilledDoc,
+  nativePickColor,
+  nativeShapeCommit,
+  nativeShapePreview,
+  type NativeFillReferMode,
+  type NativeShapeParams,
+} from '../../utils/nativeEngineBridge';
 import { createDefaultSpeechBalloon } from '../../utils/balloonEngine';
 import {
   createRectFrame,
@@ -46,7 +43,7 @@ import {
 import { hitTestEditableVectorLayer } from '../../utils/vectorLayerRenderer';
 import { extractPersistableTextStyle, normalizeTextSettings } from '../../utils/textSettings';
 import { useToolStore, toolStoreActions } from '../../stores';
-import { t, tc } from '../../i18n';
+import { t } from '../../i18n';
 import { PushHistoryStepFn } from './types';
 
 export interface TextPlacementSession {
@@ -138,31 +135,50 @@ export interface UseShapeAndFillToolsResult {
   ) => boolean;
 }
 
-interface LiquifyLayerSession {
-  layer: LayerItem;
-  layerId: string;
-  targetFormat: TileFormat;
-  beforeTileSnapshot: Map<string, TileSnapshotEntry>;
-  origRgbaCache: Map<number, Uint8ClampedArray | null>;
-  dirtyRect: DirtyRect | null;
+function buildNativeShapeParams(
+  preview: ShapeDragPreview,
+  strokeColor: string,
+  fillColor: string,
+  layerId: string
+): NativeShapeParams {
+  const geom = computeShapeGeometry(
+    preview.start,
+    preview.end,
+    preview.settings,
+    preview.shiftKey,
+    preview.altKey
+  );
+  const s = preview.settings;
+  const startPt: [number, number] =
+    s.shape === 'line' || s.shape === 'arrow' ? [geom.x1, geom.y1] : [geom.x, geom.y];
+  const endPt: [number, number] =
+    s.shape === 'line' || s.shape === 'arrow'
+      ? [geom.x2, geom.y2]
+      : [geom.x + geom.width, geom.y + geom.height];
+  return {
+    kind: s.shape,
+    start: startPt,
+    end: endPt,
+    mode: s.mode,
+    strokeColor,
+    fillColor,
+    strokeWidth: Math.max(1, s.strokeWidth),
+    opacity: Math.max(0.01, Math.min(1, s.opacity)),
+    dashed: s.dashed,
+    dashLength: s.dashLength,
+    dashGap: s.dashGap,
+    cornerRadius: s.cornerRadius,
+    polygonSides: s.polygonSides,
+    starInnerRatio: s.starInnerRatio,
+    antiAlias: s.antiAlias,
+    layerId,
+  };
 }
 
-interface PersistentLiquifyWarpSession {
-  grid: SparseTileGrid;
-  width: number;
-  height: number;
-  warpField: LiquifyWarpField;
-  layers: Map<string, { origRgbaCache: Map<number, Uint8ClampedArray | null>; lastVersion: number }>;
-}
-
-function mergeDirtyRects(a: DirtyRect | null, b: DirtyRect | null): DirtyRect | null {
-  if (!a) return b ? { ...b } : null;
-  if (!b) return a;
-  const minX = Math.min(a.x, b.x);
-  const minY = Math.min(a.y, b.y);
-  const maxX = Math.max(a.x + a.width, b.x + b.width);
-  const maxY = Math.max(a.y + a.height, b.y + b.height);
-  return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
+function mapFillReferMode(mode: string | undefined): NativeFillReferMode {
+  if (mode === 'refer-reference') return 'refer-reference';
+  if (mode === 'active' || mode === 'refer-active') return 'refer-active';
+  return 'refer-all';
 }
 
 export function useShapeAndFillTools({
@@ -176,7 +192,6 @@ export function useShapeAndFillTools({
   onCommitFloatingSelection,
   flushPendingHistoryTasks,
   isLayerEffectivelyVisible,
-  getEffectiveOpacity,
   getCanvasCoords,
   setActiveLayerId,
   upsertTextLayer,
@@ -203,7 +218,6 @@ export function useShapeAndFillTools({
   const textDragRef = useRef<{ start: { x: number; y: number }; end: { x: number; y: number } } | null>(null);
 
   const isPipetteSamplingRef = useRef<boolean>(false);
-  const liquifyPersistentRef = useRef<PersistentLiquifyWarpSession | null>(null);
   const lassoFillPointsRef = useRef<Array<{ x: number; y: number }>>([]);
   const activeSmartFillModeRef = useRef<'lasso' | 'enclose-and-fill' | 'paint-unfilled' | null>(null);
   const frameStartRef = useRef<{ x: number; y: number } | null>(null);
@@ -214,6 +228,35 @@ export function useShapeAndFillTools({
     altKey: boolean;
     spaceHeld: boolean;
   } | null>(null);
+  const shapePreviewInFlightRef = useRef<boolean>(false);
+
+  // GPU Liquify session refs (120+ FPS native DX12 displacement field)
+  const isLiquifyingRef = useRef<boolean>(false);
+  const prevLiquifyPointRef = useRef<{ x: number; y: number } | null>(null);
+  const liquifyLastPointerPosRef = useRef<{ pt: { x: number; y: number }; pressure: number } | null>(
+    null
+  );
+  const liquifyRafIdRef = useRef<number | null>(null);
+  const liquifyChainRef = useRef<Promise<unknown>>(Promise.resolve());
+
+  const pushLiveShapePreview = useCallback(
+    (preview: ShapeDragPreview) => {
+      if (shapePreviewInFlightRef.current || !activeLayerId) return;
+      const { primaryColor, secondaryColor } = useToolStore.getState();
+      const fillColor = resolveShapeFillColor(preview.settings, primaryColor, secondaryColor);
+      const docId = documentStore.getActiveDocumentId();
+      shapePreviewInFlightRef.current = true;
+      void nativeShapePreview(
+        buildNativeShapeParams(preview, primaryColor, fillColor, activeLayerId),
+        docId
+      )
+        .catch(() => {})
+        .finally(() => {
+          shapePreviewInFlightRef.current = false;
+        });
+    },
+    [activeLayerId]
+  );
 
   useEffect(() => {
     if (!shapeDragPreview) return;
@@ -223,6 +266,7 @@ export function useShapeAndFillTools({
         ev.preventDefault();
         shapeDragRef.current = null;
         setShapeDragPreview(null);
+        void nativeClearToolPreview();
         return;
       }
       if (ev.key === ' ' || ev.code === 'Space') {
@@ -231,13 +275,15 @@ export function useShapeAndFillTools({
       if (ev.key === 'Shift' || ev.key === 'Alt') {
         shapeDragRef.current.shiftKey = ev.shiftKey;
         shapeDragRef.current.altKey = ev.altKey;
-        setShapeDragPreview({
+        const next: ShapeDragPreview = {
           start: { ...shapeDragRef.current.start },
           end: { ...shapeDragRef.current.end },
           shiftKey: ev.shiftKey,
           altKey: ev.altKey,
           settings: useToolStore.getState().shapeSettings,
-        });
+        };
+        setShapeDragPreview(next);
+        pushLiveShapePreview(next);
       }
     };
     const handleKeyUp = (ev: KeyboardEvent) => {
@@ -248,13 +294,15 @@ export function useShapeAndFillTools({
       if (ev.key === 'Shift' || ev.key === 'Alt') {
         shapeDragRef.current.shiftKey = ev.shiftKey;
         shapeDragRef.current.altKey = ev.altKey;
-        setShapeDragPreview({
+        const next: ShapeDragPreview = {
           start: { ...shapeDragRef.current.start },
           end: { ...shapeDragRef.current.end },
           shiftKey: ev.shiftKey,
           altKey: ev.altKey,
           settings: useToolStore.getState().shapeSettings,
-        });
+        };
+        setShapeDragPreview(next);
+        pushLiveShapePreview(next);
       }
     };
     window.addEventListener('keydown', handleKeyDown);
@@ -263,9 +311,8 @@ export function useShapeAndFillTools({
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('keyup', handleKeyUp);
     };
-  }, [shapeDragPreview]);
+  }, [shapeDragPreview, pushLiveShapePreview]);
 
-  // Cancel active Lasso / Smart Line Fill or Frame drag on Escape or when switching tool/method
   useEffect(() => {
     const cancelLassoFill = () => {
       if (lassoFillPointsRef.current.length > 0 || activeSmartFillModeRef.current !== null) {
@@ -348,23 +395,11 @@ export function useShapeAndFillTools({
     [setActiveLayerId, showToast]
   );
 
-  const isLiquifyingRef = useRef<boolean>(false);
-  const prevLiquifyPointRef = useRef<{ x: number; y: number } | null>(null);
-  const liquifySessionsRef = useRef<LiquifyLayerSession[]>([]);
-  const liquifyRafIdRef = useRef<number | null>(null);
-  const liquifyLastPointerPosRef = useRef<{
-    pt: { x: number; y: number };
-    pressure: number;
-  } | null>(null);
-  const liquifySelectionMaskRef = useRef<Uint8Array | null>(null);
-
   const commitTextSession = useCallback((session: TextPlacementSession | null) => {
     if (!session) return;
     const persistable = extractPersistableTextStyle(session.settings);
     toolStoreActions.updateTextSettings(persistable);
-    if (!session.settings.text.trim()) {
-      return;
-    }
+    if (!session.settings.text.trim()) return;
     const normalized = normalizeTextSettings(session.settings);
     const textData: TextLayerData = {
       ...normalized,
@@ -375,20 +410,18 @@ export function useShapeAndFillTools({
   }, []);
 
   useEffect(() => {
-    const clearPersistent = () => {
-      if (liquifyPersistentRef.current) {
-        liquifyPersistentRef.current.warpField.clear();
-        liquifyPersistentRef.current.layers.clear();
-        liquifyPersistentRef.current = null;
-      }
-    };
     let prevTool = useToolStore.getState().tool;
     let prevTextSettings = useToolStore.getState().textSettings;
     const unsub = useToolStore.subscribe(() => {
       const state = useToolStore.getState();
       const curTool = state.tool;
-      if (prevTool === 'liquify' && curTool !== 'liquify') {
-        clearPersistent();
+      if (prevTool === 'liquify' && curTool !== 'liquify' && isLiquifyingRef.current) {
+        isLiquifyingRef.current = false;
+        if (liquifyRafIdRef.current) {
+          cancelAnimationFrame(liquifyRafIdRef.current);
+          liquifyRafIdRef.current = null;
+        }
+        void nativeLiquifyCancel();
       }
       if (prevTool !== curTool && curTool !== 'text' && curTool !== 'object') {
         if (textDragRef.current) {
@@ -402,7 +435,6 @@ export function useShapeAndFillTools({
       }
       prevTool = curTool;
 
-      // Live-sync Tool Options Bar / Property Inspector changes into an open textSession
       if (state.textSettings !== prevTextSettings) {
         prevTextSettings = state.textSettings;
         if (textSessionRef.current) {
@@ -417,50 +449,38 @@ export function useShapeAndFillTools({
                 break;
               }
             }
-            if (!changed) return prev;
-            return {
-              ...prev,
-              settings: {
-                ...cur,
-                ...syncedStyle,
-              },
-            };
+            return changed ? { ...prev, settings: { ...cur, ...syncedStyle } } : prev;
           });
         }
       }
     });
     return () => {
       unsub();
-      clearPersistent();
+      if (liquifyRafIdRef.current) {
+        cancelAnimationFrame(liquifyRafIdRef.current);
+        liquifyRafIdRef.current = null;
+      }
     };
   }, [commitTextSession]);
 
+  // Instant <0.1 ms native Rust Eyedropper / Pipette directly on sparse tile grid
   const handleSampleColor = useCallback(
     (pt: { x: number; y: number }, commit = true) => {
-      const sampled = sampleCompositedColor(
-        layers,
-        documentStore.getActiveTileGrid(),
-        pt.x,
-        pt.y,
-        isLayerEffectivelyVisible,
-        getEffectiveOpacity,
-        dimensions.width,
-        dimensions.height,
-        selection?.floating
-      );
-      if (sampled) {
-        toolStoreActions.setPrimaryColor(sampled, commit, colorMode);
-      }
+      const docId = documentStore.getActiveDocumentId();
+      void nativePickColor({
+        x: Math.floor(pt.x),
+        y: Math.floor(pt.y),
+        sampleAllLayers: true,
+        docId,
+      })
+        .then((picked) => {
+          if (picked?.hex) {
+            toolStoreActions.setPrimaryColor(picked.hex, commit, colorMode);
+          }
+        })
+        .catch(() => {});
     },
-    [
-      layers,
-      isLayerEffectivelyVisible,
-      getEffectiveOpacity,
-      dimensions.width,
-      dimensions.height,
-      selection?.floating,
-      colorMode,
-    ]
+    [colorMode]
   );
 
   const handleConfirmText = useCallback(() => {
@@ -495,59 +515,42 @@ export function useShapeAndFillTools({
     setEditingBalloonLayerId(null);
   }, [editingBalloonLayerId, deleteLayer]);
 
+  const queueLiquifyStep = useCallback(
+    (from: { x: number; y: number }, to: { x: number; y: number }, pressure: number) => {
+      const ls = useToolStore.getState().liquifySettings;
+      liquifyChainRef.current = liquifyChainRef.current
+        .then(() =>
+          nativeLiquifyStepGpu({
+            fromX: from.x,
+            fromY: from.y,
+            toX: to.x,
+            toY: to.y,
+            mode: ls.mode,
+            size: ls.size,
+            strength: Math.max(0.01, Math.min(1, ls.strength / 100)),
+            hardness: Math.max(0, Math.min(1, ls.hardness / 100)),
+            pressure: Math.max(0.05, Math.min(1, pressure || 1.0)),
+            usePressure: Boolean(ls.usePressure),
+          })
+        )
+        .catch(() => {});
+    },
+    []
+  );
+
   const startLiquifyLoop = useCallback(() => {
     if (liquifyRafIdRef.current) cancelAnimationFrame(liquifyRafIdRef.current);
-
     const tick = () => {
-      const persistent = liquifyPersistentRef.current;
-      if (
-        !isLiquifyingRef.current ||
-        !liquifyLastPointerPosRef.current ||
-        !persistent ||
-        liquifySessionsRef.current.length === 0
-      ) {
+      if (!isLiquifyingRef.current || !liquifyLastPointerPosRef.current) {
         liquifyRafIdRef.current = null;
         return;
       }
       const { pt, pressure } = liquifyLastPointerPosRef.current;
-      const liquifySettings = useToolStore.getState().liquifySettings;
-      const grid = documentStore.getActiveTileGrid();
-
-      const stepDirty = persistent.warpField.applySubSteps(
-        [{ cx: pt.x, cy: pt.y, prevX: pt.x, prevY: pt.y, pressure }],
-        dimensions,
-        liquifySettings,
-        liquifySelectionMaskRef.current
-      );
-
-      if (stepDirty) {
-        let anyDirty = false;
-        for (const session of liquifySessionsRef.current) {
-          const dirty = resampleLayerFromWarpField({
-            grid,
-            layerId: session.layerId,
-            dimensions,
-            targetFormat: session.targetFormat,
-            warpField: persistent.warpField,
-            dirtyRect: stepDirty,
-            beforeTileSnapshot: session.beforeTileSnapshot,
-            origRgbaCache: session.origRgbaCache,
-          });
-          if (dirty) {
-            session.dirtyRect = mergeDirtyRects(session.dirtyRect, dirty);
-            anyDirty = true;
-          }
-        }
-        if (anyDirty) {
-          grid.notifyChange(true);
-        }
-      }
-
+      queueLiquifyStep(pt, pt, pressure);
       liquifyRafIdRef.current = requestAnimationFrame(tick);
     };
-
     liquifyRafIdRef.current = requestAnimationFrame(tick);
-  }, [dimensions]);
+  }, [queueLiquifyStep]);
 
   const handleShapeFillPointerDown = useCallback(
     (e: React.PointerEvent<HTMLElement>, pt: { x: number; y: number }): boolean => {
@@ -565,7 +568,7 @@ export function useShapeAndFillTools({
         try {
           (e.target as HTMLElement).setPointerCapture(e.pointerId);
         } catch {
-          // Ignore pointer capture errors
+          // Ignore
         }
         isPipetteSamplingRef.current = true;
         handleSampleColor(pt, false);
@@ -586,7 +589,7 @@ export function useShapeAndFillTools({
         try {
           (e.target as HTMLElement).setPointerCapture(e.pointerId);
         } catch {
-          // Ignore pointer capture errors
+          // Ignore
         }
         shapeDragRef.current = {
           start: pt,
@@ -609,96 +612,27 @@ export function useShapeAndFillTools({
         e.preventDefault();
         flushPendingHistoryTasks?.();
         const isMulti = Boolean(liquifySettings.multiLayer);
-        const targetLayers = resolveLiquifyTargetLayers(
-          layers,
-          activeLayer,
-          selectedLayerIds,
-          isLayerEffectivelyVisible,
-          isMulti
-        );
-        if (targetLayers.length === 0) {
-          return true;
-        }
-
-        const grid = documentStore.getActiveTileGrid();
-        const eligibleLayers = targetLayers.filter((l) => grid.hasLayerTiles(l.id));
-        if (eligibleLayers.length === 0) return true;
-
-        // Reuse persistent warp field across consecutive Liquify strokes while layers remain
-        // untouched by external edits/undo/redo, guaranteeing single-pass bicubic quality
-        // and ghost-free cross-stroke Reconstruct.
-        let persistent = liquifyPersistentRef.current;
-        const canReuse =
-          persistent !== null &&
-          persistent.grid === grid &&
-          persistent.width === dimensions.width &&
-          persistent.height === dimensions.height &&
-          persistent.layers.size === eligibleLayers.length &&
-          eligibleLayers.every((l) => {
-            const entry = persistent!.layers.get(l.id);
-            return entry !== undefined && grid.getLayerVersion(l.id) === entry.lastVersion;
-          });
-
-        if (!canReuse) {
-          if (persistent) {
-            persistent.warpField.clear();
-            persistent.layers.clear();
-          }
-          const layerEntries = new Map<
-            string,
-            { origRgbaCache: Map<number, Uint8ClampedArray | null>; lastVersion: number }
-          >();
-          for (const layer of eligibleLayers) {
-            layerEntries.set(layer.id, {
-              origRgbaCache: new Map<number, Uint8ClampedArray | null>(),
-              lastVersion: grid.getLayerVersion(layer.id),
-            });
-          }
-          persistent = {
-            grid,
-            width: dimensions.width,
-            height: dimensions.height,
-            warpField: new LiquifyWarpField(),
-            layers: layerEntries,
-          };
-          liquifyPersistentRef.current = persistent;
-        }
-
-        const sessions: LiquifyLayerSession[] = [];
-        for (const layer of eligibleLayers) {
-          const targetId = layer.id;
-          const isBg = targetId === 'layer-bg' || targetId.startsWith('layer-bg');
-          const isMono = !isBg && (colorMode === 'monochrome' || layer.expressionColor === 'monochrome');
-          const targetFormat: TileFormat = isMono ? 'monochrome-1bit' : 'color-32bit';
-          const persistentEntry = persistent!.layers.get(targetId)!;
-
-          sessions.push({
-            layer,
-            layerId: targetId,
-            targetFormat,
-            beforeTileSnapshot: new Map<string, TileSnapshotEntry>(),
-            origRgbaCache: persistentEntry.origRgbaCache,
-            dirtyRect: null,
-          });
-        }
-
-        if (sessions.length === 0) return true;
+        const targetIds = isMulti
+          ? selectedLayerIds.length > 1
+            ? selectedLayerIds
+            : null
+          : activeLayerId
+            ? [activeLayerId]
+            : null;
 
         isLiquifyingRef.current = true;
         prevLiquifyPointRef.current = pt;
-        liquifySessionsRef.current = sessions;
-        liquifySelectionMaskRef.current = createLiquifySelectionMask(
-          selection,
-          dimensions.width,
-          dimensions.height
-        );
         liquifyLastPointerPosRef.current = { pt, pressure: e.pressure || 1.0 };
 
         try {
           (e.target as HTMLElement).setPointerCapture(e.pointerId);
         } catch {
-          // Ignore pointer capture errors
+          // Ignore
         }
+
+        liquifyChainRef.current = liquifyChainRef.current
+          .then(() => nativeLiquifyBegin(isMulti, targetIds))
+          .catch(() => {});
 
         const mode = liquifySettings.mode;
         if (
@@ -708,34 +642,7 @@ export function useShapeAndFillTools({
           mode === 'twirl-ccw' ||
           mode === 'reconstruct'
         ) {
-          const stepDirty = persistent!.warpField.applySubSteps(
-            [{ cx: pt.x, cy: pt.y, prevX: pt.x, prevY: pt.y, pressure: e.pressure || 1.0 }],
-            dimensions,
-            liquifySettings,
-            liquifySelectionMaskRef.current
-          );
-          if (stepDirty) {
-            let anyDirty = false;
-            for (const session of sessions) {
-              const dirty = resampleLayerFromWarpField({
-                grid,
-                layerId: session.layerId,
-                dimensions,
-                targetFormat: session.targetFormat,
-                warpField: persistent!.warpField,
-                dirtyRect: stepDirty,
-                beforeTileSnapshot: session.beforeTileSnapshot,
-                origRgbaCache: session.origRgbaCache,
-              });
-              if (dirty) {
-                session.dirtyRect = mergeDirtyRects(session.dirtyRect, dirty);
-                anyDirty = true;
-              }
-            }
-            if (anyDirty) {
-              grid.notifyChange(true);
-            }
-          }
+          queueLiquifyStep(pt, pt, e.pressure || 1.0);
           startLiquifyLoop();
         }
         return true;
@@ -781,7 +688,7 @@ export function useShapeAndFillTools({
           try {
             (e.currentTarget as HTMLElement)?.setPointerCapture?.(e.pointerId);
           } catch {
-            // Ignore capture errors in synthetic events
+            // Ignore
           }
           activeSmartFillModeRef.current = fillSettings.method;
           lassoFillPointsRef.current = [pt];
@@ -804,70 +711,32 @@ export function useShapeAndFillTools({
         if (px < 0 || px >= dimensions.width || py < 0 || py >= dimensions.height) return true;
 
         flushPendingHistoryTasks?.();
-
-        const grid = documentStore.getActiveTileGrid();
-        if (activeLayer.alphaLocked && !grid.hasLayerTiles(activeLayerId)) {
-          showToast?.(t('Alpha Lock is enabled on an empty layer'));
-          return true;
-        }
-
-        const isBg = activeLayerId === 'layer-bg' || activeLayerId.startsWith('layer-bg');
-        const isMono =
-          !isBg && (colorMode === 'monochrome' || activeLayer.expressionColor === 'monochrome');
-        const targetFormat: TileFormat = isMono ? 'monochrome-1bit' : 'color-32bit';
-        const referMode =
-          fillSettings.method === 'refer-all'
-            ? 'refer-all'
-            : fillSettings.method === 'refer-reference'
-              ? 'refer-reference'
-              : 'active';
-
-        const selMask = selection
-          ? createSelectionMask(selection, dimensions.width, dimensions.height)
-          : null;
-        if (selMask && selMask[py * dimensions.width + px] === 0) {
-          showToast?.(t('Click inside the active selection to fill'));
-          return true;
-        }
-
+        const docId = documentStore.getActiveDocumentId();
         const isTransparentInk = useToolStore.getState().isTransparentColor;
-        const effectiveFillColor = isTransparentInk ? 'rgba(0,0,0,0)' : primaryColor;
         const targetLayerId = activeLayerId;
-        void executeFloodFillOnTileGridAsync({
-          grid,
-          targetLayerId,
-          layers,
-          dimensions,
-          startX: px,
-          startY: py,
-          fillColorHex: effectiveFillColor,
-          tolerance: fillSettings.tolerance,
-          referMode,
-          targetFormat,
-          options: {
+
+        void nativeFloodFillDoc(
+          {
+            x: px,
+            y: py,
+            color: isTransparentInk ? '#00000000' : primaryColor,
+            tolerance: fillSettings.tolerance ?? 32,
             closeGap: fillSettings.closeGap ?? 0,
             areaScale: fillSettings.areaScale ?? 0,
             antiAlias: fillSettings.antiAlias ?? true,
-            selectionMask: selMask,
-            alphaLocked: Boolean(activeLayer.alphaLocked),
+            opacity: isTransparentInk ? 0 : Math.max(0, Math.min(1, fillSettings.opacity ?? 1)),
+            referMode: mapFillReferMode(fillSettings.method),
+            layerId: targetLayerId,
           },
-        })
+          docId
+        )
           .then((fillRes) => {
-            if (fillRes.modified && fillRes.tileDeltas.length > 0) {
-              pushHistoryStep(
-                'fill',
-                isTransparentInk ? t('Erase Fill') : t('Bucket Fill'),
-                null,
-                null,
-                targetLayerId,
-                fillRes.dirtyRect ?? undefined,
-                fillRes.tileDeltas
-              );
+            if (fillRes?.modified) {
               updateLayerThumbnail(targetLayerId, true);
             }
           })
           .catch((err) => {
-            console.warn('Flood fill failed:', err);
+            console.warn('Native flood fill failed:', err);
             showToast?.(t('Fill failed'));
           });
         return true;
@@ -878,7 +747,7 @@ export function useShapeAndFillTools({
         try {
           (e.currentTarget as HTMLElement)?.setPointerCapture?.(e.pointerId);
         } catch {
-          // Ignore capture errors in synthetic events
+          // Ignore
         }
         const mode = useToolStore.getState().frameSettings.mode ?? 'create';
         frameStartRef.current = pt;
@@ -901,7 +770,6 @@ export function useShapeAndFillTools({
         e.preventDefault();
         const existingSession = textSessionRef.current;
         const hitText = hitTestEditableVectorLayer(layers, pt, isLayerEffectivelyVisible, 'text');
-
         if (existingSession) {
           const hadText = Boolean(existingSession.settings.text.trim());
           commitTextSession(existingSession);
@@ -909,10 +777,7 @@ export function useShapeAndFillTools({
           if (hitText && hitText.id !== existingSession.editingLayerId && openLayerForEditing(hitText)) {
             return true;
           }
-          // Clicking outside commits non-empty text cleanly; if it was empty, allow placing at new point
-          if (hadText) {
-            return true;
-          }
+          if (hadText) return true;
         } else if (hitText && openLayerForEditing(hitText)) {
           return true;
         }
@@ -922,7 +787,7 @@ export function useShapeAndFillTools({
         try {
           (e.currentTarget as HTMLElement)?.setPointerCapture?.(e.pointerId);
         } catch {
-          // Ignore capture errors in synthetic events
+          // Ignore
         }
         textDragRef.current = { start: pt, end: pt };
         setTextDragPreview(null);
@@ -969,11 +834,10 @@ export function useShapeAndFillTools({
       selection,
       onCommitFloatingSelection,
       dimensions,
-      colorMode,
+      queueLiquifyStep,
       startLiquifyLoop,
       layers,
       updateLayerThumbnail,
-      pushHistoryStep,
       openLayerForEditing,
       commitTextSession,
       showToast,
@@ -982,12 +846,11 @@ export function useShapeAndFillTools({
 
   const handleShapeFillPointerMove = useCallback(
     (e: React.PointerEvent<HTMLElement>): boolean => {
-      const { tool, fillSettings, liquifySettings, shapeSettings } = useToolStore.getState();
+      const { tool, fillSettings, shapeSettings } = useToolStore.getState();
 
       if (tool === 'pipette') {
         if (isPipetteSamplingRef.current) {
-          const pt = getCanvasCoords(e);
-          handleSampleColor(pt, false);
+          handleSampleColor(getCanvasCoords(e), false);
         }
         return true;
       }
@@ -1006,76 +869,26 @@ export function useShapeAndFillTools({
         shapeDragRef.current.end = pt;
         shapeDragRef.current.shiftKey = e.shiftKey;
         shapeDragRef.current.altKey = e.altKey;
-        setShapeDragPreview({
+        const preview: ShapeDragPreview = {
           start: { ...shapeDragRef.current.start },
           end: { ...pt },
           shiftKey: e.shiftKey,
           altKey: e.altKey,
           settings: shapeSettings,
-        });
+        };
+        setShapeDragPreview(preview);
+        pushLiveShapePreview(preview);
         return true;
       }
 
       if (tool === 'liquify') {
-        const persistent = liquifyPersistentRef.current;
-        if (!isLiquifyingRef.current || !persistent || liquifySessionsRef.current.length === 0) {
-          return true;
-        }
+        if (!isLiquifyingRef.current) return true;
         const pt = getCanvasCoords(e);
         const pressure = e.pressure || 1.0;
         liquifyLastPointerPosRef.current = { pt, pressure };
-
         const prev = prevLiquifyPointRef.current || pt;
-        const dist = Math.hypot(pt.x - prev.x, pt.y - prev.y);
-        const stepDist = Math.max(2, (liquifySettings.size / 2) * 0.25);
-        const numSteps = Math.max(1, Math.ceil(dist / stepDist));
-        const grid = documentStore.getActiveTileGrid();
-
-        // Accumulate all sub-steps in float32 warp space, then resample pixels ONCE
-        const subSteps: LiquifySubStep[] = new Array(numSteps);
-        for (let i = 1; i <= numSteps; i++) {
-          const t = i / numSteps;
-          const tPrev = (i - 1) / numSteps;
-          subSteps[i - 1] = {
-            cx: prev.x + (pt.x - prev.x) * t,
-            cy: prev.y + (pt.y - prev.y) * t,
-            prevX: prev.x + (pt.x - prev.x) * tPrev,
-            prevY: prev.y + (pt.y - prev.y) * tPrev,
-            pressure,
-          };
-        }
-
-        const batchDirty = persistent.warpField.applySubSteps(
-          subSteps,
-          dimensions,
-          liquifySettings,
-          liquifySelectionMaskRef.current
-        );
-
         prevLiquifyPointRef.current = pt;
-
-        if (batchDirty) {
-          let anyDirty = false;
-          for (const session of liquifySessionsRef.current) {
-            const dirty = resampleLayerFromWarpField({
-              grid,
-              layerId: session.layerId,
-              dimensions,
-              targetFormat: session.targetFormat,
-              warpField: persistent.warpField,
-              dirtyRect: batchDirty,
-              beforeTileSnapshot: session.beforeTileSnapshot,
-              origRgbaCache: session.origRgbaCache,
-            });
-            if (dirty) {
-              session.dirtyRect = mergeDirtyRects(session.dirtyRect, dirty);
-              anyDirty = true;
-            }
-          }
-          if (anyDirty) {
-            grid.notifyChange(true);
-          }
-        }
+        queueLiquifyStep(prev, pt, pressure);
         return true;
       }
 
@@ -1088,7 +901,10 @@ export function useShapeAndFillTools({
       if (tool === 'text' && textDragRef.current) {
         const pt = getCanvasCoords(e);
         textDragRef.current.end = pt;
-        const dist = Math.hypot(pt.x - textDragRef.current.start.x, pt.y - textDragRef.current.start.y);
+        const dist = Math.hypot(
+          pt.x - textDragRef.current.start.x,
+          pt.y - textDragRef.current.start.y
+        );
         if (dist >= 12) {
           setTextDragPreview({ start: { ...textDragRef.current.start }, end: { ...pt } });
         }
@@ -1126,7 +942,7 @@ export function useShapeAndFillTools({
 
       return false;
     },
-    [dimensions, getCanvasCoords, handleSampleColor]
+    [getCanvasCoords, handleSampleColor, pushLiveShapePreview, queueLiquifyStep]
   );
 
   const handleShapeFillPointerUp = useCallback(
@@ -1137,7 +953,6 @@ export function useShapeAndFillTools({
         secondaryColor,
         fillSettings,
         frameSettings,
-        liquifySettings,
         shapeSettings,
       } = useToolStore.getState();
 
@@ -1145,7 +960,7 @@ export function useShapeAndFillTools({
         try {
           (e.target as HTMLElement).releasePointerCapture(e.pointerId);
         } catch {
-          // Ignore release errors
+          // Ignore
         }
         if (isPipetteSamplingRef.current) {
           isPipetteSamplingRef.current = false;
@@ -1158,26 +973,26 @@ export function useShapeAndFillTools({
         try {
           (e.target as HTMLElement).releasePointerCapture(e.pointerId);
         } catch {
-          // Ignore release errors
+          // Ignore
         }
         const drag = shapeDragRef.current;
         shapeDragRef.current = null;
         setShapeDragPreview(null);
-        if (!drag) return true;
-
+        if (!drag) {
+          void nativeClearToolPreview();
+          return true;
+        }
         if (
           !activeLayer ||
           activeLayer.type !== 'raster' ||
           activeLayer.locked ||
           !isLayerEffectivelyVisible(activeLayer)
         ) {
+          void nativeClearToolPreview();
           return true;
         }
 
         flushPendingHistoryTasks?.();
-        const isMono =
-          colorMode === 'monochrome' || activeLayer.expressionColor === 'monochrome';
-        const grid = documentStore.getActiveTileGrid();
         const fillColor = resolveShapeFillColor(shapeSettings, primaryColor, secondaryColor);
         const finalPreview: ShapeDragPreview = {
           start: drag.start,
@@ -1186,37 +1001,21 @@ export function useShapeAndFillTools({
           altKey: e.altKey || drag.altKey,
           settings: shapeSettings,
         };
+        const docId = documentStore.getActiveDocumentId();
+        const targetLayerId = activeLayerId;
 
-        const { dirtyRect, tileDeltas } = rasterizeShapeToTileGrid(
-          grid,
-          activeLayerId,
-          dimensions,
-          finalPreview,
-          primaryColor,
-          fillColor,
-          selection,
-          colorMode,
-          isMono,
-          Boolean(activeLayer.alphaLocked)
-        );
-
-        if (dirtyRect && tileDeltas.length > 0) {
-          const shapeName = tc(
-            'shapeType',
-            shapeSettings.shape.charAt(0).toUpperCase() + shapeSettings.shape.slice(1)
-          );
-          pushHistoryStep(
-            'shape',
-            t('Shape: {name}', { name: shapeName }),
-            null,
-            null,
-            activeLayerId,
-            dirtyRect,
-            tileDeltas
-          );
-          grid.notifyChange(true);
-          updateLayerThumbnail(activeLayerId, true);
-        }
+        void nativeShapeCommit(
+          buildNativeShapeParams(finalPreview, primaryColor, fillColor, targetLayerId),
+          docId
+        )
+          .then((res) => {
+            if (res?.modified) {
+              updateLayerThumbnail(targetLayerId, true);
+            }
+          })
+          .catch(() => {
+            void nativeClearToolPreview();
+          });
         return true;
       }
 
@@ -1224,69 +1023,27 @@ export function useShapeAndFillTools({
         try {
           (e.target as HTMLElement).releasePointerCapture(e.pointerId);
         } catch {
-          // Ignore release errors
+          // Ignore
         }
-
         if (liquifyRafIdRef.current) {
           cancelAnimationFrame(liquifyRafIdRef.current);
           liquifyRafIdRef.current = null;
         }
-
         if (isLiquifyingRef.current) {
           isLiquifyingRef.current = false;
-          const sessions = liquifySessionsRef.current;
-          const grid = documentStore.getActiveTileGrid();
-          const allDeltas: TileDelta[] = [];
-          let combinedDirty: DirtyRect | null = null;
-          let modifiedCount = 0;
-          let primaryTargetId = activeLayerId;
-
-          const persistent = liquifyPersistentRef.current;
-          for (const session of sessions) {
-            if (persistent) {
-              const entry = persistent.layers.get(session.layerId);
-              if (entry) entry.lastVersion = grid.getLayerVersion(session.layerId);
-            }
-            if (!session.dirtyRect) continue;
-            modifiedCount++;
-            primaryTargetId = session.layerId;
-            combinedDirty = mergeDirtyRects(combinedDirty, session.dirtyRect);
-            const deltas = grid.computeDeltasFromSnapshot(
-              session.beforeTileSnapshot,
-              session.layerId,
-              session.dirtyRect
-            );
-            for (const d of deltas) {
-              allDeltas.push(d);
-            }
-            updateLayerThumbnail(session.layerId, true);
-          }
-
-          if (allDeltas.length > 0) {
-            const modeLabel = tc(
-              'liquifyMode',
-              liquifySettings.mode.charAt(0).toUpperCase() + liquifySettings.mode.slice(1)
-            );
-            const stepLabel =
-              modifiedCount > 1
-                ? t('Liquify ({count} layers): {mode}', { count: modifiedCount, mode: modeLabel })
-                : t('Liquify: {mode}', { mode: modeLabel });
-            pushHistoryStep(
-              'liquify',
-              stepLabel,
-              null,
-              null,
-              primaryTargetId,
-              combinedDirty ?? undefined,
-              allDeltas
-            );
-            grid.notifyChange(true);
-          }
-
-          liquifySessionsRef.current = [];
-          liquifySelectionMaskRef.current = null;
           prevLiquifyPointRef.current = null;
           liquifyLastPointerPosRef.current = null;
+          const docId = documentStore.getActiveDocumentId();
+          liquifyChainRef.current = liquifyChainRef.current
+            .then(() => nativeLiquifyCommit(docId))
+            .then((res) => {
+              if (res?.layerIds?.length) {
+                for (const lid of res.layerIds) {
+                  updateLayerThumbnail(lid, true);
+                }
+              }
+            })
+            .catch(() => {});
         }
         return true;
       }
@@ -1301,10 +1058,10 @@ export function useShapeAndFillTools({
         try {
           (e.currentTarget as HTMLElement)?.releasePointerCapture?.(e.pointerId);
         } catch {
-          // Ignore release errors
+          // Ignore
         }
         const activeMethod = activeSmartFillModeRef.current ?? fillSettings.method;
-        const pts = [...lassoFillPointsRef.current];
+        const pts: [number, number][] = lassoFillPointsRef.current.map((p) => [p.x, p.y]);
         lassoFillPointsRef.current = [];
         activeSmartFillModeRef.current = null;
         setLassoFillPreview(null);
@@ -1322,100 +1079,67 @@ export function useShapeAndFillTools({
           return true;
         }
 
-        const grid = documentStore.getActiveTileGrid();
-        if (activeLayer.alphaLocked && !grid.hasLayerTiles(activeLayerId)) {
-          showToast?.(t('Alpha Lock is enabled on an empty layer'));
-          return true;
-        }
-
-        const isBg = activeLayerId === 'layer-bg' || activeLayerId.startsWith('layer-bg');
-        const isMono =
-          !isBg && (colorMode === 'monochrome' || activeLayer.expressionColor === 'monochrome');
-        const targetFormat: TileFormat = isMono ? 'monochrome-1bit' : 'color-32bit';
-        const selMask = selection
-          ? createSelectionMask(selection, dimensions.width, dimensions.height)
-          : null;
+        const docId = documentStore.getActiveDocumentId();
         const isTransparentInk = useToolStore.getState().isTransparentColor;
-        const effectiveFillColor = isTransparentInk ? 'rgba(0,0,0,0)' : primaryColor;
-        const fillOpacity = Math.max(0, Math.min(1, fillSettings.opacity ?? 1));
+        const fillColor = isTransparentInk ? '#00000000' : primaryColor;
+        const fillOpacity = isTransparentInk ? 0 : Math.max(0, Math.min(1, fillSettings.opacity ?? 1));
+        const targetLayerId = activeLayerId;
 
-        let res: { dirtyRect: DirtyRect | null; modified: boolean; tileDeltas: TileDelta[] };
-        let historyLabel: string;
+        const opPromise =
+          activeMethod === 'enclose-and-fill'
+            ? nativeEncloseFillDoc(
+                {
+                  points: pts,
+                  color: fillColor,
+                  tolerance: fillSettings.tolerance ?? 32,
+                  closeGap: fillSettings.smartCloseGap ?? 10,
+                  areaScale: fillSettings.smartAreaScale ?? 1,
+                  antiAlias: fillSettings.antiAlias ?? true,
+                  opacity: fillOpacity,
+                  referMode: mapFillReferMode(fillSettings.smartReferMode ?? 'refer-reference'),
+                  encloseTarget: fillSettings.encloseTarget ?? 'all-enclosed',
+                  layerId: targetLayerId,
+                },
+                docId
+              )
+            : activeMethod === 'paint-unfilled'
+              ? nativePaintUnfilledDoc(
+                  {
+                    points: pts,
+                    brushRadius: Math.max(1, Math.min(150, (fillSettings.brushSize ?? 24) * 0.5)),
+                    color: fillColor,
+                    tolerance: fillSettings.tolerance ?? 32,
+                    closeGap: fillSettings.smartCloseGap ?? 10,
+                    areaScale: fillSettings.smartAreaScale ?? 1,
+                    antiAlias: fillSettings.antiAlias ?? true,
+                    opacity: fillOpacity,
+                    referMode: mapFillReferMode(fillSettings.smartReferMode ?? 'refer-reference'),
+                    layerId: targetLayerId,
+                  },
+                  docId
+                )
+              : nativeLassoFillDoc(
+                  {
+                    points: pts,
+                    color: fillColor,
+                    opacity: fillOpacity,
+                    antiAlias: fillSettings.antiAlias ?? true,
+                    layerId: targetLayerId,
+                  },
+                  docId
+                );
 
-        if (activeMethod === 'enclose-and-fill') {
-          res = executeEncloseAndFillOnTileGrid({
-            grid,
-            targetLayerId: activeLayerId,
-            layers,
-            dimensions,
-            polygon: pts,
-            fillColorHex: effectiveFillColor,
-            tolerance: fillSettings.tolerance ?? 32,
-            referMode: fillSettings.smartReferMode ?? 'refer-reference',
-            targetMode: fillSettings.encloseTarget ?? 'all-enclosed',
-            targetFormat,
-            options: {
-              closeGap: fillSettings.smartCloseGap ?? 10,
-              areaScale: fillSettings.smartAreaScale ?? 1,
-              antiAlias: fillSettings.antiAlias ?? true,
-              selectionMask: selMask,
-              alphaLocked: Boolean(activeLayer.alphaLocked),
-              opacity: fillOpacity,
-            },
-          });
-          historyLabel = isTransparentInk ? t('Enclose & Erase') : t('Enclose & Fill');
-          if (!res.modified) {
-            showToast?.(t('No closed outline found — try increasing Close Gap or check Reference Layer'));
-          }
-        } else if (activeMethod === 'paint-unfilled') {
-          res = executePaintUnfilledAreaOnTileGrid({
-            grid,
-            targetLayerId: activeLayerId,
-            layers,
-            dimensions,
-            strokePoints: pts,
-            brushSize: Math.max(2, Math.min(300, fillSettings.brushSize ?? 24)),
-            fillColorHex: effectiveFillColor,
-            tolerance: fillSettings.tolerance ?? 32,
-            referMode: fillSettings.smartReferMode ?? 'refer-reference',
-            targetFormat,
-            options: {
-              closeGap: fillSettings.smartCloseGap ?? 10,
-              areaScale: fillSettings.smartAreaScale ?? 1,
-              antiAlias: fillSettings.antiAlias ?? true,
-              selectionMask: selMask,
-              alphaLocked: Boolean(activeLayer.alphaLocked),
-              opacity: fillOpacity,
-            },
-          });
-          historyLabel = t('Paint Unfilled Area');
-        } else {
-          res = executeLassoFillOnTileGrid({
-            grid,
-            targetLayerId: activeLayerId,
-            dimensions,
-            polygon: pts,
-            fillColorHex: effectiveFillColor,
-            targetFormat,
-            alphaLocked: Boolean(activeLayer.alphaLocked),
-            selectionMask: selMask,
-            opacity: fillOpacity,
-          });
-          historyLabel = isTransparentInk ? t('Lasso Erase') : t('Lasso Fill');
-        }
-
-        if (res.modified && res.tileDeltas.length > 0) {
-          pushHistoryStep(
-            'fill',
-            historyLabel,
-            null,
-            null,
-            activeLayerId,
-            res.dirtyRect ?? undefined,
-            res.tileDeltas
-          );
-          updateLayerThumbnail(activeLayerId, true);
-        }
+        void opPromise
+          .then((res) => {
+            if (res?.modified) {
+              updateLayerThumbnail(targetLayerId, true);
+            } else if (activeMethod === 'enclose-and-fill') {
+              showToast?.(
+                t('No closed outline found — try increasing Close Gap or check Reference Layer')
+              );
+            }
+          })
+          .catch(() => {});
         return true;
       }
 
@@ -1425,7 +1149,7 @@ export function useShapeAndFillTools({
             (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
           }
         } catch {
-          // Ignore release errors
+          // Ignore
         }
         const s = frameStartRef.current;
         frameStartRef.current = null;
@@ -1435,9 +1159,6 @@ export function useShapeAndFillTools({
 
         if (mode === 'divide') {
           if (Math.hypot(pt.x - s.x, pt.y - s.y) < 8) return true;
-
-          // Resolve target frame-folder: active frame-folder, active layer's parent frame-folder,
-          // or topmost visible frame-folder crossed by the cut line
           let targetFolder: LayerItem | undefined;
           if (activeLayer?.type === 'frame-folder') {
             targetFolder = activeLayer;
@@ -1453,12 +1174,10 @@ export function useShapeAndFillTools({
                 (l.comicFrames || []).some((f) => doesCutSegmentCrossFrame(f, s, pt))
             );
           }
-
           if (!targetFolder) {
             showToast?.(t('No Frame Border Folder intersected by cut line'));
             return true;
           }
-
           const divideMode = frameSettings.divideMode ?? 'same-folder';
           flushPendingHistoryTasks?.();
           const res = divideFrameFolder(targetFolder.id, s, pt, dpi, divideMode);
@@ -1488,7 +1207,6 @@ export function useShapeAndFillTools({
           return true;
         }
 
-        // Create Frame Border Folder mode (preserves off-canvas bleed / tachikiri coordinates)
         const minX = Math.floor(Math.min(s.x, pt.x));
         const minY = Math.floor(Math.min(s.y, pt.y));
         const maxX = Math.ceil(Math.max(s.x, pt.x));
@@ -1541,7 +1259,7 @@ export function useShapeAndFillTools({
             (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
           }
         } catch {
-          // Ignore release errors
+          // Ignore
         }
         const drag = textDragRef.current;
         textDragRef.current = null;
@@ -1580,8 +1298,6 @@ export function useShapeAndFillTools({
       updateLayerThumbnail,
       flushPendingHistoryTasks,
       dimensions,
-      selection,
-      colorMode,
       createFrameFolder,
       divideFrameFolder,
       showToast,

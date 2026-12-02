@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach } from 'vitest';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import {
@@ -18,10 +18,7 @@ import {
   performanceManager,
   resolveEffectiveDpr,
 } from '../performanceManager';
-import { ViewportCompositor } from '../compositor';
-import { SparseTileGrid, TILE_SIZE, createTileBuffer } from '../tileEngine';
 import { DocumentStore } from '../documentStore';
-import { canUseWebGlForBrush } from '../../engine/BrushEngine';
 
 describe('Performance & Optimization System', () => {
   beforeEach(() => {
@@ -173,160 +170,17 @@ describe('Performance & Optimization System', () => {
     expect(compat.layerStackCaching).toBe(false);
   });
 
-  it('disables GPU brush dispatch when renderBackend is canvas2d or gpuBrushAcceleration is false', () => {
-    performanceManager.applySettings({
-      ...DEFAULT_APP_SETTINGS,
-      renderBackend: 'canvas2d',
-      gpuBrushAcceleration: true,
-    });
-    expect(canUseWebGlForBrush()).toBe(false);
-
-    performanceManager.applySettings({
-      ...DEFAULT_APP_SETTINGS,
-      renderBackend: 'auto',
-      gpuBrushAcceleration: false,
-    });
-    expect(canUseWebGlForBrush()).toBe(false);
-  });
-
-  it('ViewportCompositor skips WebGL2 init when renderBackend is canvas2d and reuses 2D ImageData with frustum culling', () => {
-    let webglRequested = false;
-    let createImageDataCalls = 0;
-    const drawImagePositions: Array<{ x: number; y: number }> = [];
-
-    const mock2DCtx = {
-      save: vi.fn(),
-      restore: vi.fn(),
-      clearRect: vi.fn(),
-      scale: vi.fn(),
-      translate: vi.fn(),
-      rotate: vi.fn(),
-      fillRect: vi.fn(),
-      drawImage: vi.fn((_img: unknown, x: number, y: number) => {
-        drawImagePositions.push({ x, y });
-      }),
-      putImageData: vi.fn(),
-      createImageData: vi.fn((w: number, h: number) => {
-        createImageDataCalls++;
-        return { width: w, height: h, data: new Uint8ClampedArray(w * h * 4) };
-      }),
-      imageSmoothingEnabled: true,
-      fillStyle: '',
-      globalAlpha: 1,
-      globalCompositeOperation: 'source-over',
-    };
-
-    const mockCanvas = {
-      width: 512,
-      height: 512,
-      getContext: (kind: string) => {
-        if (kind === 'webgl2') {
-          webglRequested = true;
-          return null;
-        }
-        return mock2DCtx;
-      },
-      addEventListener: vi.fn(),
-      removeEventListener: vi.fn(),
-    } as unknown as HTMLCanvasElement;
-
-    const origDocument = (globalThis as any).document;
-    (globalThis as any).document = {
-      createElement: () => ({
-        width: TILE_SIZE,
-        height: TILE_SIZE,
-        getContext: () => mock2DCtx,
-      }),
-    };
-
-    try {
-      const compositor = new ViewportCompositor(mockCanvas, {
-        renderBackend: 'canvas2d',
-        gpuTexturePoolPreset: 'low',
-        filteringQuality: 'pixelated',
-      });
-
-      expect(webglRequested).toBe(false);
-      expect(compositor.getBackend()).toBe('canvas2d');
-      expect(compositor.getTelemetry().backend).toBe('canvas2d');
-      expect(compositor.getTelemetry().estimatedVramMb).toBe(0);
-
-      // Populate 4 tiles: (0,0) and (1,0) visible, (10,10) and (11,11) far off-screen
-      const grid = new SparseTileGrid();
-      const layerId = 'layer-1';
-      grid.setLayerFormat(layerId, 'color-32bit');
-      for (const [tx, ty] of [
-        [0, 0],
-        [1, 0],
-        [10, 10],
-        [11, 11],
-      ]) {
-        const tile = createTileBuffer(layerId, tx, ty, 'color-32bit', 0);
-        tile.data!.fill(255);
-        grid.setTile(layerId, tx, ty, tile);
-      }
-
-      const layers = [
-        {
-          id: layerId,
-          name: 'Layer 1',
-          type: 'raster' as const,
-          visible: true,
-          opacity: 1,
-          blendMode: 'normal' as const,
-          locked: false,
-          parentId: null,
-        },
-      ];
-
-      // Render two consecutive frames focused on top-left corner (0..512, 0..512)
-      const dims = { width: 4096, height: 4096, dpi: 300 };
-      const transform = { pan: { x: 2048, y: 2048 }, zoom: 1, rotation: 0 };
-
-      compositor.render(layers, transform, dims, grid, {
-        dimensions: dims,
-        devicePixelRatio: 1,
-      });
-      compositor.render(layers, transform, dims, grid, {
-        dimensions: dims,
-        devicePixelRatio: 1,
-      });
-
-      // Reusable ImageData allocated ONCE total across all tiles & frames!
-      expect(createImageDataCalls).toBe(1);
-      // Pixelated filtering applied in 2D mode
-      expect(mock2DCtx.imageSmoothingEnabled).toBe(false);
-      // Off-screen tiles (10,10) and (11,11) were culled (never drawn at x >= 2560)
-      expect(drawImagePositions.length).toBeGreaterThan(0);
-      expect(drawImagePositions.every((p) => p.x < 1024 && p.y < 1024)).toBe(true);
-
-      compositor.dispose();
-    } finally {
-      (globalThis as any).document = origDocument;
-    }
-  });
-
   it('DocumentStore and performanceManager purge tiles, undo steps, and GPU caches', async () => {
-    const store = new DocumentStore({ totalTileBudgetMb: 64, offloadInactiveUndoOnSwitch: true });
-    const s1 = store.getOrCreateSession('doc-a');
-    const s2 = store.getOrCreateSession('doc-b');
-
-    const t1 = createTileBuffer('l1', 0, 0, 'color-32bit', 0);
-    t1.data!.fill(128);
-    s1.tileGrid.setTile('l1', 0, 0, t1);
-
-    const t2 = createTileBuffer('l2', 0, 0, 'color-32bit', 0);
-    t2.data!.fill(200);
-    s2.tileGrid.setTile('l2', 0, 0, t2);
-
+    const store = new DocumentStore();
+    store.getOrCreateSession('doc-a');
+    store.getOrCreateSession('doc-b');
     store.setActiveDocument('doc-b');
-    expect(store.getTotalActiveTileBytes()).toBeGreaterThan(0);
 
     let gpuFlushed = false;
     performanceManager.registerCompositorHooks({
       getTelemetry: () => ({
-        backend: 'webgl2',
-        rendererName: 'Mock RTX',
+        backend: 'dx12',
+        rendererName: 'Mock RTX DX12',
         arrayPoolUsed: 12,
         arrayPoolCapacity: GPU_TEXTURE_POOL_CONFIGS.high.arrayLayers,
         texture2DPoolUsed: 0,
@@ -339,8 +193,8 @@ describe('Performance & Optimization System', () => {
       },
     });
     performanceManager.registerMemoryHooks({
-      getActiveTileBytes: () => store.getTotalActiveTileBytes(),
-      getTileBudgetBytes: () => store.getTileBudgetBytes(),
+      getActiveTileBytes: () => 0,
+      getTileBudgetBytes: () => 64 * 1024 * 1024,
       getUndoStats: () => store.getUndoMemoryStats(),
       getActiveSessionIds: () => store.getActiveSessionIds(),
       purgeTiles: () => store.purgeTileMemory(),
@@ -348,14 +202,12 @@ describe('Performance & Optimization System', () => {
     });
 
     const beforeTelemetry = await performanceManager.getMemoryTelemetry();
-    expect(beforeTelemetry.compositor.rendererName).toBe('Mock RTX');
+    expect(beforeTelemetry.compositor.rendererName).toBe('Mock RTX DX12');
     expect(beforeTelemetry.tileBudgetMb).toBe(64);
 
     const purgeRes = await performanceManager.purgeMemory('all');
     expect(purgeRes.flushedGpuTextures).toBe(true);
     expect(gpuFlushed).toBe(true);
-    // Inactive session doc-a had its tile evicted to scratch disk
-    expect(s1.tileGrid.getMemoryManager()!.getActiveMemoryBytes()).toBe(0);
 
     performanceManager.registerCompositorHooks(null);
     performanceManager.registerMemoryHooks(null);

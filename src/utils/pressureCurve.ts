@@ -4,7 +4,7 @@ import {
   PressureCurvePreset,
   PressureCurveSettings,
 } from '../types/settings';
-import { evaluateFastSpline } from '../engine/BrushEngine';
+import { evaluateFastSpline } from './brushMath';
 
 export { PRESSURE_CURVE_PRESETS };
 

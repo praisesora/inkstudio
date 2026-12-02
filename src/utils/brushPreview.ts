@@ -25,12 +25,9 @@ import {
   SurfaceTextureId,
 } from '../types/editor';
 import { getBuiltinBrushConfig } from './presetBrushes';
-import {
-  getLegacyPencilPresetDefaults,
-  evaluateFastSpline,
-  renderCompleteStroke,
-} from '../engine/BrushEngine';
-import { resolveDualBrushConfig } from '../engine/DualBrushEngine';
+import { evaluateFastSpline, getLegacyPencilPresetDefaults } from './brushMath';
+import { resolveDualBrushConfig } from './dualBrushConfig';
+import { isNativeCanvasActive, renderNativeBrushPreview } from './nativeEngineBridge';
 
 export interface BrushPreviewOptions {
   preset?: BrushPresetId;
@@ -135,263 +132,248 @@ export interface BrushPreviewOptions {
   dualSpray?: CspSpraySettings;
   dualIsRibbon?: boolean;
   dualScale?: number;
+  surfaceTextureId?: SurfaceTextureId;
+  grainMappingMode?: GrainMappingMode;
   dualSurfaceTextureId?: SurfaceTextureId;
   dualGrainDepth?: number;
   renderMode?: BrushRenderMode;
   bristle?: BristleSettings;
   naturalPaint?: NaturalPaintSettings;
   impasto?: ImpastoSettings;
-  surfaceTextureId?: SurfaceTextureId;
-  grainMappingMode?: GrainMappingMode;
+  width?: number;
+  height?: number;
 }
 
 const previewCache = new Map<string, HTMLCanvasElement>();
-const MAX_CACHE_ENTRIES = 240;
+const pendingNativeRequests = new Set<string>();
+const MAX_CACHE_ENTRIES = 220;
 
-function isDarkHexColor(color: string): boolean {
-  const clean = color.trim().replace(/^#/, '');
-  let r = 255;
-  let g = 255;
-  let b = 255;
-  if (clean.length === 3 && /^[0-9a-fA-F]{3}$/.test(clean)) {
-    r = parseInt(clean[0] + clean[0], 16);
-    g = parseInt(clean[1] + clean[1], 16);
-    b = parseInt(clean[2] + clean[2], 16);
-  } else if (clean.length === 6 && /^[0-9a-fA-F]{6}$/.test(clean)) {
-    r = parseInt(clean.slice(0, 2), 16);
-    g = parseInt(clean.slice(2, 4), 16);
-    b = parseInt(clean.slice(4, 6), 16);
-  } else {
-    const rgbMatch = color.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
-    if (!rgbMatch) return false;
-    r = Number(rgbMatch[1]);
-    g = Number(rgbMatch[2]);
-    b = Number(rgbMatch[3]);
+function clamp(v: number, lo: number, hi: number): number {
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
+function buildCacheKey(
+  options: BrushPreviewOptions,
+  targetWidth: number,
+  targetHeight: number,
+  strokeColor: string,
+  bgColor: string
+): string {
+  return JSON.stringify([
+    targetWidth,
+    targetHeight,
+    options.preset ?? '',
+    options.tool ?? 'brush',
+    Math.round((options.size ?? 12) * 10),
+    Math.round((options.opacity ?? 1) * 100),
+    Math.round((options.flow ?? 1) * 100),
+    Math.round((options.hardness ?? 0.9) * 100),
+    Math.round((options.spacing ?? 0.1) * 100),
+    Math.round((options.grain ?? options.textureDensity ?? 0) * 100),
+    options.renderMode ?? 'stamp',
+    Boolean(options.isRibbon),
+    Boolean(options.colorMixing),
+    Boolean(options.dualBrush),
+    Boolean(options.spray?.enabled),
+    options.bristle?.profile ?? '',
+    options.bristle?.count ?? 0,
+    options.naturalPaint?.enabled ?? false,
+    options.impasto?.enabled ?? false,
+    options.customTipDataUrl?.slice(0, 40) ?? '',
+    options.subTips?.length ?? 0,
+    strokeColor,
+    bgColor,
+  ]);
+}
+
+function buildScurvePoints(
+  width: number,
+  height: number,
+  displayWidth: number,
+  minSizeFactor: number,
+  usePressure: boolean,
+  pressureCurve?: [number, number][]
+): Point[] {
+  const steps = 48;
+  const padX = Math.max(8, width * 0.1);
+  const spanX = Math.max(16, width - padX * 2);
+  const midY = height * 0.5;
+  const ampY = Math.max(4, height * 0.28);
+  const pts: Point[] = [];
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps;
+    const x = padX + spanX * t;
+    const y = midY - Math.sin(t * Math.PI * 2) * ampY;
+    const rawP = clamp(Math.pow(Math.sin(t * Math.PI), 0.65), 0.08, 1.0);
+    const p = pressureCurve ? evaluateFastSpline(rawP, pressureCurve) : rawP;
+    const w = usePressure ? displayWidth * (minSizeFactor + (1 - minSizeFactor) * p) : displayWidth;
+    pts.push({
+      x,
+      y,
+      pressure: p,
+      width: Math.max(0.75, w),
+      tiltX: 0,
+      tiltY: 0,
+      twist: 0,
+      timestamp: i * 4,
+    });
   }
-  return 0.299 * r + 0.587 * g + 0.114 * b < 128;
+  return pts;
 }
 
-function clamp(val: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, val));
+export function calculatePreviewWidth(size: number, height: number, dpr: number = 1): number {
+  return clamp(size * dpr * 0.75, 2.0 * dpr, Math.max(4, height * 0.54));
 }
 
-function getTipCacheIdentity(tip?: HTMLImageElement): string {
-  if (!tip) return 'std';
-  const src = tip.src || '';
-  const tail = src.length > 40 ? src.slice(-40) : src;
-  return `${tip.naturalWidth || tip.width || 0}x${tip.naturalHeight || tip.height || 0}:${src.length}:${tail}`;
-}
+function renderLightweightScurvePreview(
+  ctx: CanvasRenderingContext2D,
+  pts: Point[],
+  strokeColor: string,
+  options: BrushPreviewOptions,
+  displayWidth: number
+): void {
+  const hardness = clamp(options.hardness ?? 0.9, 0.05, 1.0);
+  const opacity = clamp(options.opacity ?? 1.0, 0.08, 1.0);
+  const isBristle =
+    options.renderMode === 'bristle-ribbon' ||
+    options.renderMode === 'bristle-hybrid' ||
+    Boolean(options.naturalPaint?.enabled) ||
+    Boolean(options.impasto?.enabled);
+  const isSpray = Boolean(options.spray?.enabled);
+  const tipImg = options.customTipImage;
+  const spacingPx = Math.max(1.2, displayWidth * clamp(options.spacing ?? 0.12, 0.05, 0.85));
 
-export function calculatePreviewWidth(
-  baseSize: number,
-  canvasHeight: number,
-  isLiveSettings: boolean = false
-): number {
-  if (isLiveSettings) {
-    if (baseSize <= 4) return Math.max(1.5, baseSize);
-    if (baseSize <= 16) return 4.0 + (baseSize - 4) * 0.5;
-    return Math.min(canvasHeight * 0.62, 10 + Math.sqrt(baseSize) * 1.8);
+  ctx.save();
+  ctx.globalAlpha = opacity;
+  ctx.fillStyle = strokeColor;
+  ctx.strokeStyle = strokeColor;
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+
+  if (isSpray) {
+    let seed = 0x13579bdf;
+    const rand = () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed / 4294967296;
+    };
+    const count = Math.max(3, Math.min(12, Math.round((options.spray?.density ?? 3) * 2)));
+    for (let i = 0; i < pts.length; i += 2) {
+      const pt = pts[i];
+      const rad = Math.max(2, pt.width * 0.65);
+      for (let j = 0; j < count; j++) {
+        const ang = rand() * Math.PI * 2;
+        const dist = Math.sqrt(rand()) * rad;
+        const pr = Math.max(0.7, (options.spray?.particleSize ?? 3) * 0.25 * (0.5 + rand()));
+        ctx.beginPath();
+        ctx.arc(pt.x + Math.cos(ang) * dist, pt.y + Math.sin(ang) * dist, pr, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    ctx.restore();
+    return;
   }
 
-  if (baseSize <= 3) return Math.max(1.8, baseSize * 0.95);
-  if (baseSize <= 8) return 3.2 + (baseSize - 3) * 0.65;
-  if (baseSize <= 20) return 6.8 + (baseSize - 8) * 0.45;
-  return Math.min(canvasHeight * 0.54, 9.5 + Math.sqrt(baseSize) * 1.5);
+  if (isBristle) {
+    const strands = Math.max(5, Math.min(14, Math.round((options.bristle?.count ?? 18) * 0.45)));
+    for (let s = 0; s < strands; s++) {
+      const frac = strands > 1 ? (s / (strands - 1)) * 2 - 1 : 0;
+      ctx.beginPath();
+      for (let i = 0; i < pts.length; i++) {
+        const pt = pts[i];
+        const prev = pts[Math.max(0, i - 1)];
+        const next = pts[Math.min(pts.length - 1, i + 1)];
+        const tx = next.x - prev.x;
+        const ty = next.y - prev.y;
+        const len = Math.hypot(tx, ty) || 1;
+        const nx = -ty / len;
+        const ny = tx / len;
+        const off = frac * pt.width * 0.42;
+        const sx = pt.x + nx * off;
+        const sy = pt.y + ny * off;
+        if (i === 0) ctx.moveTo(sx, sy);
+        else ctx.lineTo(sx, sy);
+      }
+      ctx.globalAlpha = opacity * (0.45 + 0.45 * (1 - Math.abs(frac) * 0.5));
+      ctx.lineWidth = Math.max(0.8, (displayWidth / strands) * 1.15);
+      ctx.stroke();
+    }
+    ctx.restore();
+    return;
+  }
+
+  if (tipImg && tipImg.complete && (tipImg.naturalWidth || tipImg.width) > 0) {
+    let acc = 0;
+    for (let i = 1; i < pts.length; i++) {
+      const p0 = pts[i - 1];
+      const p1 = pts[i];
+      const segLen = Math.hypot(p1.x - p0.x, p1.y - p0.y);
+      const steps = Math.max(1, Math.ceil((segLen + acc) / spacingPx));
+      for (let k = 0; k < steps; k++) {
+        const t = k / steps;
+        const x = p0.x + (p1.x - p0.x) * t;
+        const y = p0.y + (p1.y - p0.y) * t;
+        const w = p0.width + (p1.width - p0.width) * t;
+        ctx.drawImage(tipImg, x - w * 0.5, y - w * 0.5, w, w);
+      }
+      acc = 0;
+    }
+    ctx.restore();
+    return;
+  }
+
+  // Smooth tapered soft/hard S-curve stamp preview
+  const blurPasses = hardness < 0.75 ? 2 : 1;
+  for (let pass = 0; pass < blurPasses; pass++) {
+    const scale = pass === 0 && blurPasses === 2 ? 1.28 : 1.0;
+    const alpha = pass === 0 && blurPasses === 2 ? opacity * 0.35 : opacity;
+    ctx.globalAlpha = alpha;
+    for (let i = 1; i < pts.length; i++) {
+      const p0 = pts[i - 1];
+      const p1 = pts[i];
+      ctx.beginPath();
+      ctx.moveTo(p0.x, p0.y);
+      ctx.lineTo(p1.x, p1.y);
+      ctx.lineWidth = Math.max(0.8, ((p0.width + p1.width) * 0.5) * scale);
+      ctx.stroke();
+    }
+  }
+  ctx.restore();
 }
 
-/**
- * Renders an authentic Clip Studio Paint style S-curve stroke preview
- * directly through the unified `renderCompleteStroke` pipeline.
- */
 export function renderBrushStrokePreview(
   canvas: HTMLCanvasElement,
-  cssWidth: number,
-  cssHeight: number,
+  width: number,
+  height: number,
   options: BrushPreviewOptions = {},
-  isLiveCard: boolean = false
-) {
-  if (!canvas || cssWidth <= 0 || cssHeight <= 0 || typeof canvas.getContext !== 'function') return;
+  _isLiveCard: boolean = false
+): void {
+  renderBrushPreview(canvas, { ...options, width, height });
+}
 
-  const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
-  const targetWidth = Math.max(1, Math.round(cssWidth * dpr));
-  const targetHeight = Math.max(1, Math.round(cssHeight * dpr));
-
-  if (canvas.width !== targetWidth || canvas.height !== targetHeight) {
-    canvas.width = targetWidth;
-    canvas.height = targetHeight;
-  }
-
+export function renderBrushPreview(
+  canvas: HTMLCanvasElement,
+  options: BrushPreviewOptions = {}
+): void {
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
 
-  const preset = options.preset || (options.customTipImage ? 'custom' : 'g-pen');
-  const builtinCfg =
-    !options.customTipImage && options.preset
-      ? getBuiltinBrushConfig(options.preset) || getLegacyPencilPresetDefaults(options.preset)
-      : null;
+  const dpr = typeof window !== 'undefined' ? Math.min(2, window.devicePixelRatio || 1) : 1;
+  const targetWidth = Math.max(32, Math.round((options.width ?? canvas.width ?? 160) * (options.width ? dpr : 1)));
+  const targetHeight = Math.max(16, Math.round((options.height ?? canvas.height ?? 44) * (options.height ? dpr : 1)));
+  if (canvas.width !== targetWidth) canvas.width = targetWidth;
+  if (canvas.height !== targetHeight) canvas.height = targetHeight;
 
-  const tipImage = options.customTipImage || builtinCfg?.customTipImage;
-  const size = options.size ?? builtinCfg?.size ?? 14;
-  const flow = options.flow ?? options.brushDensity ?? builtinCfg?.flow ?? 0.85;
-  const opacity = options.opacity ?? builtinCfg?.opacity ?? 1.0;
-  const grain = options.grain ?? options.textureDensity ?? builtinCfg?.grain ?? builtinCfg?.textureDensity ?? 0;
-  const hardness = options.hardness ?? builtinCfg?.hardness ?? 1.0;
-  const minSizeFactor = options.minSizeFactor ?? builtinCfg?.minSizeFactor ?? 0.15;
-  const thickness = options.thickness ?? builtinCfg?.thickness ?? 1.0;
-  const thicknessVertical = Boolean(options.thicknessVertical ?? builtinCfg?.thicknessVertical);
-  const customTipAngle = options.customTipAngle ?? builtinCfg?.customTipAngle ?? 0;
-  const angleDynamics = options.customTipAngleDynamics ?? builtinCfg?.customTipAngleDynamics ?? 'none';
-  const dynamics = options.dynamics ?? builtinCfg?.dynamics;
-  const paperTextureImage = options.paperTextureImage ?? builtinCfg?.paperTextureImage;
-  const paperMode = options.paperTextureMode ?? builtinCfg?.paperTextureMode ?? 'subtract';
-  const paperScale = options.paperTextureScale ?? builtinCfg?.paperTextureScale ?? 1.0;
-  const paperRotate = options.paperTextureRotate ?? builtinCfg?.paperTextureRotate ?? 0;
-  const paperContrast = options.paperTextureContrast ?? builtinCfg?.paperTextureContrast ?? 0;
-  const paperBrightness = options.paperTextureBrightness ?? builtinCfg?.paperTextureBrightness ?? 0;
-  const paperApplyEachPlot = options.paperTextureApplyEachPlot ?? builtinCfg?.paperTextureApplyEachPlot;
-  const paperEmphasizeDensity = options.paperTextureEmphasizeDensity ?? builtinCfg?.paperTextureEmphasizeDensity;
-  const paperInverted = Boolean(options.paperTextureInverted ?? builtinCfg?.paperTextureInverted);
-  const spacing = options.spacing ?? builtinCfg?.spacing ?? 0.05;
-  const blendTipsMode = options.blendTipsMode ?? builtinCfg?.blendTipsMode ?? 'darken';
-  const brushCombineMode = options.brushCombineMode ?? builtinCfg?.brushCombineMode;
-  const adjustByGap = Boolean(options.adjustDensityByGap ?? builtinCfg?.adjustDensityByGap);
-  const aaLevel = clamp(
-    Math.round(options.antiAlias ?? builtinCfg?.antiAlias ?? 2),
-    0,
-    3
-  ) as CspAntiAliasLevel;
-  const isEraser = options.tool === 'eraser' || brushCombineMode === 'clear';
-  const strokeColor = options.color || '#ffffff';
-  const secondaryColor = options.secondaryColor || '#60a5fa';
-  const bgColor = options.backgroundColor || 'transparent';
-  const renderMode = options.renderMode ?? builtinCfg?.renderMode;
-  const bristleCfg = options.bristle ?? builtinCfg?.bristle;
-  const naturalCfg = options.naturalPaint ?? builtinCfg?.naturalPaint;
-  const impastoCfg = options.impasto ?? builtinCfg?.impasto;
-  const surfaceTextureId = options.surfaceTextureId ?? builtinCfg?.surfaceTextureId;
-  const grainMappingMode = options.grainMappingMode ?? builtinCfg?.grainMappingMode;
-  const isRibbon = Boolean(options.isRibbon ?? builtinCfg?.isRibbon);
-  const isColorTip = Boolean(options.isColorTip ?? builtinCfg?.isColorTip);
-  const isDualToneTip = Boolean(options.isDualToneTip ?? builtinCfg?.isDualToneTip);
-  const subTips = options.subTips ?? builtinCfg?.subTips;
-  const subTipOrder = options.subTipOrder ?? builtinCfg?.subTipOrder;
-  const subTipImages = options.subTipImages ?? builtinCfg?.subTipImages;
-  const taper = options.taper ?? builtinCfg?.taper;
-  const spray = options.spray ?? builtinCfg?.spray;
-  const wetEdge = options.wetEdge ?? builtinCfg?.wetEdge ?? 0;
-  const wetEdgeRadius = options.wetEdgeRadius ?? builtinCfg?.wetEdgeRadius;
-  const wetEdgeAlphaPower = options.wetEdgeAlphaPower ?? builtinCfg?.wetEdgeAlphaPower;
-  const wetEdgeValuePower = options.wetEdgeValuePower ?? builtinCfg?.wetEdgeValuePower;
-  const colorMixing = Boolean(options.colorMixing ?? builtinCfg?.colorMixing);
-  const perceptualMixing = options.perceptualMixing ?? builtinCfg?.perceptualMixing;
-  const amountOfPaint = options.amountOfPaint ?? builtinCfg?.amountOfPaint;
-  const densityOfPaint = options.densityOfPaint ?? builtinCfg?.densityOfPaint;
-  const colorStretch = options.colorStretch ?? builtinCfg?.colorStretch;
-  const mixingMode = options.mixingMode ?? builtinCfg?.mixingMode;
-  const usePressure = options.usePressure ?? builtinCfg?.usePressure ?? true;
-  const useTilt = Boolean(options.useTilt ?? builtinCfg?.useTilt);
+  const builtinCfg = options.preset ? getBuiltinBrushConfig(options.preset) : undefined;
+  const legacyPencil = getLegacyPencilPresetDefaults(options.preset);
+  const merged = { ...legacyPencil, ...builtinCfg, ...options };
 
-  const dualCfg = resolveDualBrushConfig({
-    size,
-    dualBrush: options.dualBrush ?? builtinCfg?.dualBrush,
-    dualBrushConfig: options.dualBrushConfig ?? builtinCfg?.dualBrushConfig,
-    dualBrushCompositeMode: options.dualBrushCompositeMode ?? builtinCfg?.dualBrushCompositeMode,
-    dualSize: options.dualSize ?? builtinCfg?.dualSize,
-    dualLinkSize: options.dualLinkSize ?? builtinCfg?.dualLinkSize,
-    dualScale: options.dualScale ?? builtinCfg?.dualScale,
-    dualSpacing: options.dualSpacing ?? builtinCfg?.dualSpacing,
-    dualScatter: options.dualScatter ?? builtinCfg?.dualScatter,
-    dualThickness: options.dualThickness ?? builtinCfg?.dualThickness,
-    dualThicknessVertical: options.dualThicknessVertical ?? builtinCfg?.dualThicknessVertical,
-    dualAngle: options.dualAngle ?? builtinCfg?.dualAngle,
-    dualAngleDynamics: options.dualAngleDynamics ?? builtinCfg?.dualAngleDynamics,
-    dualAngleSensor: options.dualAngleSensor ?? builtinCfg?.dualAngleSensor,
-    dualHardness: options.dualHardness ?? builtinCfg?.dualHardness,
-    dualDensity: options.dualDensity ?? builtinCfg?.dualDensity,
-    dualSubTips: options.dualSubTips ?? builtinCfg?.dualSubTips,
-    dualSubTipImages: options.dualSubTipImages ?? builtinCfg?.dualSubTipImages,
-    dualSubTipOrder: options.dualSubTipOrder ?? builtinCfg?.dualSubTipOrder,
-    dualFlipH: options.dualFlipH ?? builtinCfg?.dualFlipH,
-    dualFlipV: options.dualFlipV ?? builtinCfg?.dualFlipV,
-    dualSpray: options.dualSpray ?? builtinCfg?.dualSpray,
-    dualIsRibbon: options.dualIsRibbon ?? builtinCfg?.dualIsRibbon,
-    dualTipDataUrl: options.dualTipDataUrl ?? builtinCfg?.dualTipDataUrl,
-    dualTipImage: options.dualTipImage ?? builtinCfg?.dualTipImage,
-  });
+  const isEraser = options.tool === 'eraser';
+  const strokeColor =
+    options.color ??
+    (isEraser ? '#9ca3af' : options.isSelected ? '#ffffff' : '#e4e4e7');
+  const bgColor = options.backgroundColor ?? 'transparent';
 
-  const curveSig = options.pressureCurve
-    ? options.pressureCurve.map((p) => `${p[0].toFixed(2)},${p[1].toFixed(2)}`).join(';')
-    : 'lin';
-  const taperSig = taper
-    ? `${taper.useIn ? 1 : 0}:${taper.inLength}:${taper.useOut ? 1 : 0}:${taper.outLength}:${taper.affectSize ? 1 : 0}:${taper.affectOpacity ? 1 : 0}`
-    : 'nt';
-  const dynSig = dynamics
-    ? `${dynamics.sizeJitter.toFixed(2)}:${dynamics.angleJitter.toFixed(2)}:${dynamics.scatter.toFixed(2)}:${dynamics.count}:${dynamics.colorJitterEnabled ? 1 : 0}:${dynamics.colorJitterPerStroke ? 1 : 0}:${dynamics.hueJitter.toFixed(2)}:${dynamics.saturationJitter.toFixed(2)}:${dynamics.brightnessJitter.toFixed(2)}:${dynamics.foregroundBackgroundJitter.toFixed(2)}`
-    : 'nd';
-  const dualSig = dualCfg
-    ? `d:${dualCfg.compositeMode}:${dualCfg.size ?? ''}:${dualCfg.sizeRatio ?? ''}:${dualCfg.spacing ?? ''}:${dualCfg.isRibbon ? 1 : 0}:${getTipCacheIdentity(dualCfg.tipImage)}`
-    : 'ndual';
-
-  const cacheKey = [
-    preset,
-    size.toFixed(1),
-    flow.toFixed(2),
-    opacity.toFixed(2),
-    grain.toFixed(2),
-    paperMode,
-    paperScale.toFixed(2),
-    paperRotate.toFixed(1),
-    paperContrast.toFixed(1),
-    paperBrightness.toFixed(1),
-    paperApplyEachPlot ? 'p1' : 'p0',
-    paperInverted ? 'inv1' : 'inv0',
-    getTipCacheIdentity(paperTextureImage),
-    hardness.toFixed(2),
-    minSizeFactor.toFixed(2),
-    thickness.toFixed(2),
-    thicknessVertical ? 'tv' : 'th',
-    customTipAngle.toFixed(1),
-    angleDynamics,
-    spacing.toFixed(3),
-    String(aaLevel),
-    blendTipsMode,
-    brushCombineMode || 'normal',
-    adjustByGap ? 'gap1' : 'gap0',
-    options.flipH || 'n',
-    options.flipV || 'n',
-    isRibbon ? 'rib1' : 'rib0',
-    isColorTip ? 'ct1' : 'ct0',
-    isDualToneTip ? 'dt1' : 'dt0',
-    subTipOrder || 'seq',
-    String(subTipImages?.length ?? subTips?.length ?? 0),
-    spray?.enabled ? `sp:${spray.size}:${spray.density}:${spray.particleSize ?? ''}` : 'dab',
-    taperSig,
-    dynSig,
-    dualSig,
-    getTipCacheIdentity(tipImage),
-    curveSig,
-    usePressure ? 'up1' : 'up0',
-    useTilt ? 'ut1' : 'ut0',
-    isEraser ? '1' : '0',
-    wetEdge.toFixed(2),
-    String(wetEdgeRadius ?? ''),
-    String(wetEdgeAlphaPower ?? ''),
-    String(wetEdgeValuePower ?? ''),
-    colorMixing ? `cm:${amountOfPaint ?? ''}:${densityOfPaint ?? ''}:${colorStretch ?? ''}` : 'cm0',
-    renderMode || 'stamp',
-    bristleCfg ? `${bristleCfg.profile}:${bristleCfg.count}:${bristleCfg.clumping.toFixed(2)}` : 'nb',
-    impastoCfg?.enabled ? `imp:${impastoCfg.depth.toFixed(2)}:${impastoCfg.gloss.toFixed(2)}` : 'ni',
-    naturalCfg?.enabled ? `np:${naturalCfg.paintLoad.toFixed(2)}:${naturalCfg.dryBrush.toFixed(2)}:${naturalCfg.depletionRate.toFixed(2)}` : 'nn',
-    surfaceTextureId || 'std',
-    strokeColor,
-    secondaryColor,
-    bgColor,
-    cssWidth,
-    cssHeight,
-    dpr,
-    isLiveCard ? 'live' : 'list',
-  ].join('|');
-
+  const cacheKey = buildCacheKey(merged, targetWidth, targetHeight, strokeColor, bgColor);
   const cached = previewCache.get(cacheKey);
   if (cached) {
     ctx.clearRect(0, 0, targetWidth, targetHeight);
@@ -399,261 +381,30 @@ export function renderBrushStrokePreview(
     return;
   }
 
+  const size = merged.size ?? 12;
+  const displayWidth = calculatePreviewWidth(size, targetHeight, dpr);
+  const minSizeFactor = clamp(merged.minSizeFactor ?? 0.15, 0.02, 1.0);
+  const usePressure = merged.usePressure !== false;
+  const pts = buildScurvePoints(
+    targetWidth,
+    targetHeight,
+    displayWidth,
+    minSizeFactor,
+    usePressure,
+    merged.pressureCurve
+  );
+
   const offscreen = document.createElement('canvas');
   offscreen.width = targetWidth;
   offscreen.height = targetHeight;
   const offCtx = offscreen.getContext('2d');
   if (!offCtx) return;
 
-  if (bgColor !== 'transparent') {
+  if (bgColor && bgColor !== 'transparent') {
     offCtx.fillStyle = bgColor;
     offCtx.fillRect(0, 0, targetWidth, targetHeight);
-  } else {
-    offCtx.clearRect(0, 0, targetWidth, targetHeight);
   }
-
-  // Render in native DPR pixel space (identity transform) so isolated surface passes
-  // (wetEdge, stroke-level paper texture, dualBrush, brushCombineMode) stay crisp and pixel-exact.
-  const padX = Math.max(12, Math.round(cssWidth * 0.1)) * dpr;
-  const strokeLength = Math.max(8, targetWidth - 2 * padX);
-  const centerY = targetHeight / 2;
-  const maxAmp = Math.min(cssHeight * 0.28, isLiveCard ? 14 : 9) * dpr;
-  const amp = Math.max(4 * dpr, maxAmp);
-  const displayWidth = calculatePreviewWidth(size, cssHeight, isLiveCard) * dpr;
-  const previewScale = displayWidth / Math.max(1, size);
-
-  if (isEraser) {
-    offCtx.save();
-    offCtx.fillStyle = isDarkHexColor(strokeColor)
-      ? 'rgba(18, 18, 22, 0.15)'
-      : 'rgba(255, 255, 255, 0.22)';
-    offCtx.fillRect(padX - 4 * dpr, centerY - amp - 4 * dpr, strokeLength + 8 * dpr, (amp + 4 * dpr) * 2);
-    offCtx.restore();
-  }
-
-  const numSteps = Math.min(64, Math.max(28, Math.round(cssWidth * 0.35)));
-  const previewPts: Point[] = [];
-  for (let i = 0; i <= numSteps; i++) {
-    const u = i / numSteps;
-    const x = padX + u * strokeLength;
-    const y = centerY - Math.sin(2 * Math.PI * u) * amp;
-
-    const sineEnv = Math.sin(Math.PI * u);
-    const rawPressure = usePressure ? Math.pow(Math.max(0, sineEnv), 0.75) : 1.0;
-    const sizePressure =
-      usePressure && options.pressureCurve
-        ? evaluateFastSpline(rawPressure, options.pressureCurve)
-        : rawPressure;
-
-    const effMinSize = usePressure ? Math.max(0.02, minSizeFactor) : 1.0;
-    const w = Math.max(0.75 * dpr, displayWidth * (effMinSize + (1 - effMinSize) * sizePressure));
-    const tiltX = useTilt ? Math.round(15 + 35 * u) : 0;
-    const tiltY = useTilt ? Math.round(10 * Math.sin(Math.PI * u)) : 0;
-
-    previewPts.push({
-      x,
-      y,
-      width: w,
-      pressure: rawPressure,
-      tiltX,
-      tiltY,
-      timestamp: i * 8,
-    });
-  }
-
-  // Scale taper lengths to fit the preview curve cleanly when taper is enabled
-  const scaledTaper: CspTaperSettings | undefined = taper
-    ? {
-        ...taper,
-        inLength: taper.inLength
-          ? Math.max(4 * dpr, Math.min(strokeLength * 0.38, taper.inLength * Math.min(1, previewScale * 1.4)))
-          : 0,
-        outLength: taper.outLength
-          ? Math.max(4 * dpr, Math.min(strokeLength * 0.38, taper.outLength * Math.min(1, previewScale * 1.4)))
-          : 0,
-      }
-    : undefined;
-
-  // Scale spray particle size gently to fit thumbnail dimensions
-  const scaledSpray: CspSpraySettings | undefined = spray?.enabled
-    ? {
-        ...spray,
-        size: Math.max(1.2 * dpr, Math.min(displayWidth * 0.65, (spray.size || 2) * Math.min(1, previewScale * 1.25))),
-        particleSize: spray.particleSize
-          ? Math.max(1.0 * dpr, Math.min(displayWidth * 0.5, spray.particleSize * Math.min(1, previewScale * 1.25)))
-          : undefined,
-      }
-    : spray;
-
-  // Scale Dual Brush config proportionally to preview brush width
-  const scaledDualConfig: CspDualBrushConfig | undefined = dualCfg
-    ? {
-        ...dualCfg,
-        size:
-          dualCfg.size !== undefined
-            ? Math.max(1.0 * dpr, dualCfg.size * previewScale)
-            : undefined,
-        sizeRatio:
-          dualCfg.sizeRatio ??
-          (dualCfg.size !== undefined && size > 0 ? dualCfg.size / size : undefined),
-      }
-    : undefined;
-
-  // Natural paint preview adjustment: ensure zero-load blenders remain visible on clean swatch
-  const previewNatural: NaturalPaintSettings | undefined = naturalCfg?.enabled
-    ? {
-        ...naturalCfg,
-        spatialMixing: false,
-        paintLoad: naturalCfg.paintLoad <= 0.05 ? 0.55 : naturalCfg.paintLoad,
-      }
-    : naturalCfg;
-
-  // Pure CSP blender adjustment: ensure Amount=0 or mixingMode='smear' still shows a clear stroke on clean swatch
-  const isPureCspBlender =
-    colorMixing && ((amountOfPaint ?? 0.7) <= 0.05 || mixingMode === 'smear');
-  const previewAmountOfPaint = isPureCspBlender ? 0.55 : amountOfPaint;
-  const previewDensityOfPaint = isPureCspBlender ? Math.max(0.6, densityOfPaint ?? 0.6) : densityOfPaint;
-  const previewMixingMode = isPureCspBlender ? 'blend' : mixingMode;
-
-  const previewWetRadius =
-    wetEdge > 0.01
-      ? Math.max(1.2 * dpr, Math.min(4.5 * dpr, (wetEdgeRadius ?? 3.0) * Math.max(0.45, Math.min(1.0, previewScale)) * dpr))
-      : wetEdgeRadius;
-
-  // Avoid invisible preview if brushCombineMode is 'behind' over an opaque background fill
-  const previewCombineMode =
-    brushCombineMode === 'behind' && bgColor !== 'transparent'
-      ? undefined
-      : brushCombineMode === 'clear'
-        ? undefined
-        : brushCombineMode;
-
-  const previewSettings: BrushSettings = {
-    size: displayWidth,
-    minSizeFactor,
-    color: strokeColor,
-    secondaryColor,
-    opacity,
-    flow,
-    brushDensity: options.brushDensity ?? flow,
-    adjustDensityByGap: adjustByGap,
-    blendTipsMode,
-    brushCombineMode: previewCombineMode,
-    spacing: clamp(spacing, 0.02, 0.65),
-    hardness,
-    thickness,
-    thicknessVertical,
-    thicknessSensor: options.thicknessSensor ?? builtinCfg?.thicknessSensor,
-    flipH: options.flipH ?? builtinCfg?.flipH,
-    flipV: options.flipV ?? builtinCfg?.flipV,
-    antiAlias: aaLevel,
-    usePressure,
-    useTilt,
-    tiltScale: options.tiltScale ?? builtinCfg?.tiltScale,
-    useVelocity: options.useVelocity ?? builtinCfg?.useVelocity,
-    smoothing: true,
-    stabilization: 0,
-    postCorrection: 0,
-    sharpCorners: true,
-    pressureCurve: options.pressureCurve ?? builtinCfg?.pressureCurve,
-    velocityCurve: options.velocityCurve ?? builtinCfg?.velocityCurve,
-    sizeSensor: options.sizeSensor ?? builtinCfg?.sizeSensor,
-    opacitySensor: options.opacitySensor ?? builtinCfg?.opacitySensor,
-    densitySensor: options.densitySensor ?? builtinCfg?.densitySensor,
-    intervalSensor: options.intervalSensor ?? builtinCfg?.intervalSensor,
-    textureDensitySensor: options.textureDensitySensor ?? builtinCfg?.textureDensitySensor,
-    angleSensor: options.angleSensor ?? builtinCfg?.angleSensor,
-    scatterSensor: options.scatterSensor ?? builtinCfg?.scatterSensor,
-    customTipDataUrl: options.customTipDataUrl,
-    customTipImage: tipImage,
-    customTipAngle,
-    customTipAngleDynamics: angleDynamics,
-    customTipRotationRandomScale:
-      options.customTipRotationRandomScale ?? builtinCfg?.customTipRotationRandomScale,
-    isColorTip,
-    isDualToneTip,
-    isRibbon,
-    subTips,
-    subTipOrder,
-    subTipImages,
-    spray: scaledSpray,
-    taper: scaledTaper,
-    dynamics,
-    colorMixing,
-    perceptualMixing: perceptualMixing ?? true,
-    amountOfPaint: previewAmountOfPaint,
-    densityOfPaint: previewDensityOfPaint,
-    colorStretch,
-    amountOfPaintSensor: options.amountOfPaintSensor ?? builtinCfg?.amountOfPaintSensor,
-    densityOfPaintSensor: options.densityOfPaintSensor ?? builtinCfg?.densityOfPaintSensor,
-    colorStretchSensor: options.colorStretchSensor ?? builtinCfg?.colorStretchSensor,
-    useBlur: options.useBlur ?? builtinCfg?.useBlur,
-    blurStrength: options.blurStrength ?? builtinCfg?.blurStrength,
-    mixingMode: previewMixingMode,
-    wetEdge,
-    wetEdgeRadius: previewWetRadius,
-    wetEdgeAlphaPower,
-    wetEdgeValuePower,
-    grain,
-    textureDensity: grain,
-    paperTexture: options.paperTexture ?? builtinCfg?.paperTexture,
-    paperTextureImage,
-    surfaceTextureId,
-    grainMappingMode,
-    paperTextureMode: paperMode,
-    paperTextureScale: Math.max(0.25, paperScale * 0.75),
-    paperTextureRotate: paperRotate,
-    paperTextureOffsetX: options.paperTextureOffsetX ?? builtinCfg?.paperTextureOffsetX,
-    paperTextureOffsetY: options.paperTextureOffsetY ?? builtinCfg?.paperTextureOffsetY,
-    paperTextureBrightness: paperBrightness,
-    paperTextureContrast: paperContrast,
-    paperTextureApplyEachPlot: paperApplyEachPlot,
-    paperTextureEmphasizeDensity: paperEmphasizeDensity,
-    paperTextureInverted: paperInverted,
-    dualBrush: Boolean(scaledDualConfig?.enabled),
-    dualBrushConfig: scaledDualConfig,
-    dualBrushCompositeMode: scaledDualConfig?.compositeMode,
-    dualTipDataUrl: scaledDualConfig?.tipDataUrl,
-    dualTipImage: scaledDualConfig?.tipImage,
-    dualSize: scaledDualConfig?.size,
-    dualLinkSize: scaledDualConfig?.linkSizeWithMain,
-    dualSpacing: scaledDualConfig?.spacing,
-    dualScatter: scaledDualConfig?.scatter,
-    dualThickness: scaledDualConfig?.thickness,
-    dualThicknessVertical: scaledDualConfig?.thicknessVertical,
-    dualAngle: scaledDualConfig?.angle,
-    dualAngleDynamics: scaledDualConfig?.angleDynamics,
-    dualAngleSensor: scaledDualConfig?.angleSensor,
-    dualHardness: scaledDualConfig?.hardness,
-    dualDensity: scaledDualConfig?.density,
-    dualSubTips: scaledDualConfig?.subTips,
-    dualSubTipImages: scaledDualConfig?.subTipImages,
-    dualSubTipOrder: scaledDualConfig?.subTipOrder,
-    dualFlipH: scaledDualConfig?.flipH,
-    dualFlipV: scaledDualConfig?.flipV,
-    dualSpray: scaledDualConfig?.spray,
-    dualIsRibbon: scaledDualConfig?.isRibbon,
-    dualScale: options.dualScale ?? builtinCfg?.dualScale,
-    dualSurfaceTextureId: options.dualSurfaceTextureId ?? builtinCfg?.dualSurfaceTextureId,
-    dualGrainDepth: options.dualGrainDepth ?? builtinCfg?.dualGrainDepth,
-    renderMode,
-    bristle: bristleCfg
-      ? { ...bristleCfg, count: Math.min(24, Math.max(8, bristleCfg.count)) }
-      : undefined,
-    naturalPaint: previewNatural,
-    impasto: impastoCfg,
-    useGpu: false, // Deterministic fast CPU rendering for thumbnails & preview cards
-  };
-
-  renderCompleteStroke(
-    offCtx,
-    previewPts,
-    previewSettings,
-    isEraser ? 'eraser' : 'brush',
-    'color',
-    false,
-    offscreen
-  );
+  renderLightweightScurvePreview(offCtx, pts, strokeColor, merged, displayWidth);
 
   ctx.clearRect(0, 0, targetWidth, targetHeight);
   ctx.drawImage(offscreen, 0, 0);
@@ -663,8 +414,130 @@ export function renderBrushStrokePreview(
     if (firstKey) previewCache.delete(firstKey);
   }
   previewCache.set(cacheKey, offscreen);
+
+  // On Windows Desktop with native DX12 engine active, asynchronously upgrade the preview
+  // with the exact GPU-rendered S-curve directly from `ink-engine`!
+  if (isNativeCanvasActive() && !pendingNativeRequests.has(cacheKey)) {
+    pendingNativeRequests.add(cacheKey);
+    const dualCfg = resolveDualBrushConfig(merged as BrushSettings);
+    const previewSettings: BrushSettings = {
+      size: displayWidth,
+      minSizeFactor,
+      color: strokeColor,
+      secondaryColor: merged.secondaryColor ?? '#ffffff',
+      opacity: clamp(merged.opacity ?? 1.0, 0.05, 1.0),
+      flow: clamp(merged.flow ?? 1.0, 0.05, 1.0),
+      brushDensity: merged.brushDensity ?? merged.flow ?? 1.0,
+      adjustDensityByGap: Boolean(merged.adjustDensityByGap),
+      blendTipsMode: merged.blendTipsMode,
+      brushCombineMode: merged.brushCombineMode,
+      spacing: clamp(merged.spacing ?? 0.1, 0.02, 0.65),
+      hardness: clamp(merged.hardness ?? 0.9, 0.0, 1.0),
+      thickness: merged.thickness ?? 1.0,
+      thicknessVertical: Boolean(merged.thicknessVertical),
+      flipH: merged.flipH,
+      flipV: merged.flipV,
+      antiAlias: (merged.antiAlias ?? 2) as CspAntiAliasLevel,
+      usePressure,
+      useTilt: Boolean(merged.useTilt),
+      tiltScale: merged.tiltScale,
+      smoothing: true,
+      stabilization: 0,
+      postCorrection: 0,
+      sharpCorners: true,
+      pressureCurve: merged.pressureCurve,
+      sizeSensor: merged.sizeSensor,
+      opacitySensor: merged.opacitySensor,
+      densitySensor: merged.densitySensor,
+      thicknessSensor: merged.thicknessSensor,
+      intervalSensor: merged.intervalSensor,
+      textureDensitySensor: merged.textureDensitySensor,
+      customTipDataUrl: merged.customTipDataUrl,
+      customTipImage: merged.customTipImage,
+      customTipAngle: merged.customTipAngle,
+      customTipAngleDynamics: merged.customTipAngleDynamics,
+      customTipRotationRandomScale: merged.customTipRotationRandomScale,
+      isColorTip: merged.isColorTip,
+      isDualToneTip: merged.isDualToneTip,
+      isRibbon: merged.isRibbon,
+      subTips: merged.subTips,
+      subTipOrder: merged.subTipOrder,
+      subTipImages: merged.subTipImages,
+      spray: merged.spray,
+      taper: merged.taper,
+      dynamics: merged.dynamics,
+      colorMixing: merged.colorMixing,
+      perceptualMixing: merged.perceptualMixing,
+      amountOfPaint: merged.amountOfPaint,
+      densityOfPaint: merged.densityOfPaint,
+      colorStretch: merged.colorStretch,
+      useBlur: merged.useBlur,
+      blurStrength: merged.blurStrength,
+      mixingMode: merged.mixingMode,
+      wetEdge: merged.wetEdge,
+      wetEdgeRadius: merged.wetEdgeRadius,
+      wetEdgeAlphaPower: merged.wetEdgeAlphaPower,
+      wetEdgeValuePower: merged.wetEdgeValuePower,
+      grain: merged.grain,
+      textureDensity: merged.textureDensity ?? merged.grain,
+      paperTexture: merged.paperTexture,
+      surfaceTextureId: merged.surfaceTextureId,
+      grainMappingMode: merged.grainMappingMode,
+      paperTextureMode: merged.paperTextureMode,
+      paperTextureScale: merged.paperTextureScale,
+      paperTextureRotate: merged.paperTextureRotate,
+      dualBrush: Boolean(dualCfg?.enabled),
+      dualBrushConfig: dualCfg ?? undefined,
+      dualSurfaceTextureId: merged.dualSurfaceTextureId,
+      dualGrainDepth: merged.dualGrainDepth,
+      renderMode: merged.renderMode,
+      bristle: merged.bristle,
+      naturalPaint: merged.naturalPaint,
+      impasto: merged.impasto,
+      preset: merged.preset,
+    };
+
+    void renderNativeBrushPreview(
+      isEraser ? 'eraser' : 'brush',
+      previewSettings,
+      strokeColor,
+      merged.secondaryColor ?? '#ffffff',
+      targetWidth,
+      targetHeight
+    )
+      .then((img) => {
+        if (!img || typeof ImageData === 'undefined') return;
+        const gpuCanvas = document.createElement('canvas');
+        gpuCanvas.width = img.width;
+        gpuCanvas.height = img.height;
+        const gCtx = gpuCanvas.getContext('2d');
+        if (!gCtx) return;
+        if (bgColor && bgColor !== 'transparent') {
+          gCtx.fillStyle = bgColor;
+          gCtx.fillRect(0, 0, gpuCanvas.width, gpuCanvas.height);
+          const tmp = document.createElement('canvas');
+          tmp.width = img.width;
+          tmp.height = img.height;
+          const tCtx = tmp.getContext('2d');
+          tCtx?.putImageData(new ImageData(img.rgba, img.width, img.height), 0, 0);
+          gCtx.drawImage(tmp, 0, 0);
+        } else {
+          gCtx.putImageData(new ImageData(img.rgba, img.width, img.height), 0, 0);
+        }
+        previewCache.set(cacheKey, gpuCanvas);
+        const liveCtx = canvas.getContext('2d');
+        if (liveCtx && canvas.width === targetWidth && canvas.height === targetHeight) {
+          liveCtx.clearRect(0, 0, targetWidth, targetHeight);
+          liveCtx.drawImage(gpuCanvas, 0, 0, targetWidth, targetHeight);
+        }
+      })
+      .finally(() => {
+        pendingNativeRequests.delete(cacheKey);
+      });
+  }
 }
 
 export function clearBrushPreviewCache() {
   previewCache.clear();
+  pendingNativeRequests.clear();
 }

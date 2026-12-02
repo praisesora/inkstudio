@@ -5,15 +5,16 @@ import type {
 } from 'ag-psd';
 import {
   BlendMode,
-  CanvasDimensions,
   LayerItem,
   isFolderLikeLayer,
   hasTileBackedLayer,
 } from '../../types/editor';
-import type { LayerTreeNode } from '../compositor';
-import { SparseTileGrid, TILE_SIZE } from '../tileEngine';
-import { acquireLayerExportCanvas } from './exportGridPrep';
+import type { LayerTreeNode } from '../layerTree';
 import { toPsdLayerColor } from '../layerOrganization';
+import {
+  readNativeLayerBoundsRgba,
+  readNativeLayerMaskRgba,
+} from '../nativeEngineBridge';
 
 /**
  * Maps Ink Studio BlendMode to ag-psd BlendMode format.
@@ -67,114 +68,42 @@ export function toAgPsdBlendMode(mode: BlendMode): AgPsdBlendMode {
   }
 }
 
-function extractLayerMaskForPsd(layer: LayerItem): AgPsdMaskData | undefined {
-  const maskCanvas = layer.maskCanvas;
-  if (!maskCanvas || maskCanvas.width <= 0 || maskCanvas.height <= 0) {
+async function extractNativeLayerMaskForPsd(
+  layer: LayerItem,
+  docId?: string | null
+): Promise<AgPsdMaskData | undefined> {
+  if (!layer.hasMask && !layer.maskCanvas) {
     return undefined;
   }
-
-  const mw = maskCanvas.width;
-  const mh = maskCanvas.height;
-  const maskMeta: AgPsdMaskData = {
+  const nativeMask = await readNativeLayerMaskRgba(layer.id, docId);
+  if (!nativeMask || nativeMask.width <= 0 || nativeMask.height <= 0) {
+    return undefined;
+  }
+  return {
     top: 0,
     left: 0,
-    bottom: mh,
-    right: mw,
-    defaultColor: 255,
+    bottom: nativeMask.height,
+    right: nativeMask.width,
+    defaultColor: nativeMask.defaultColor,
     disabled: layer.maskEnabled === false,
     positionRelativeToLayer: layer.maskLinked === false,
+    imageData: {
+      data: nativeMask.rgba,
+      width: nativeMask.width,
+      height: nativeMask.height,
+    },
   };
-
-  const ctx = maskCanvas.getContext('2d', { willReadFrequently: true });
-  if (ctx && typeof ctx.getImageData === 'function') {
-    const src = ctx.getImageData(0, 0, mw, mh).data;
-    const out = new Uint8ClampedArray(mw * mh * 4);
-    for (let i = 0; i < src.length; i += 4) {
-      const lum = Math.round(((0.299 * src[i] + 0.587 * src[i + 1] + 0.114 * src[i + 2]) * src[i + 3]) / 255);
-      out[i] = lum;
-      out[i + 1] = lum;
-      out[i + 2] = lum;
-      out[i + 3] = 255;
-    }
-    maskMeta.imageData = { data: out, width: mw, height: mh };
-  } else {
-    maskMeta.canvas = maskCanvas;
-  }
-
-  return maskMeta;
 }
 
-function attachRasterPixelsForPsd(
-  target: AgPsdLayer,
-  layer: LayerItem,
-  dimensions: CanvasDimensions,
-  layerCanvasesMap: Map<string, HTMLCanvasElement> | undefined,
-  tileGrid: SparseTileGrid | undefined,
-  tempCanvases: HTMLCanvasElement[]
-): void {
-  const isVectorText =
-    (layer.type === 'text' && Boolean(layer.textData)) ||
-    (layer.type === 'balloon' && Boolean(layer.balloonData));
-
-  if (!isVectorText && !layerCanvasesMap?.has(layer.id) && tileGrid && tileGrid.hasLayerTiles(layer.id)) {
-    const tiles = tileGrid.getLayerTiles(layer.id, 0);
-    if (tiles.length === 0) return;
-
-    let minX = dimensions.width;
-    let minY = dimensions.height;
-    let maxX = 0;
-    let maxY = 0;
-    for (const tile of tiles) {
-      const tx0 = tile.tileX * TILE_SIZE;
-      const ty0 = tile.tileY * TILE_SIZE;
-      if (tx0 < minX) minX = tx0;
-      if (ty0 < minY) minY = ty0;
-      if (tx0 + TILE_SIZE > maxX) maxX = tx0 + TILE_SIZE;
-      if (ty0 + TILE_SIZE > maxY) maxY = ty0 + TILE_SIZE;
-    }
-    const left = Math.max(0, minX);
-    const top = Math.max(0, minY);
-    const right = Math.min(dimensions.width, maxX);
-    const bottom = Math.min(dimensions.height, maxY);
-    if (left < right && top < bottom) {
-      const imgData = tileGrid.readImageData(layer.id, left, top, right - left, bottom - top);
-      target.left = left;
-      target.top = top;
-      target.right = right;
-      target.bottom = bottom;
-      target.imageData = imgData;
-    }
-    return;
-  }
-
-  const acq = acquireLayerExportCanvas(layer, dimensions, layerCanvasesMap, tileGrid);
-  if (!acq.canvas) return;
-  if (acq.isTemporary) tempCanvases.push(acq.canvas);
-
-  const w = acq.canvas.width;
-  const h = acq.canvas.height;
-  if (w <= 0 || h <= 0) return;
-
-  const ctx = acq.canvas.getContext('2d', { willReadFrequently: true });
-  if (ctx && typeof ctx.getImageData === 'function') {
-    const imgData = ctx.getImageData(0, 0, w, h);
-    target.left = 0;
-    target.top = 0;
-    target.right = w;
-    target.bottom = h;
-    target.imageData = { data: imgData.data, width: w, height: h };
-  } else {
-    target.canvas = acq.canvas;
-  }
-}
-
-export function buildPsdLayerTree(
+/**
+ * Builds an `ag-psd` layer tree by reading tight per-layer bounding boxes and masks
+ * directly from Rust `ink-engine` (`readNativeLayerBoundsRgba` / `readNativeLayerMaskRgba`)
+ * with ZERO DOM `<canvas>` allocations.
+ */
+export async function buildPsdLayerTree(
   nodes: LayerTreeNode[],
-  dimensions: CanvasDimensions,
-  layerCanvasesMap: Map<string, HTMLCanvasElement> | undefined,
-  tileGrid: SparseTileGrid | undefined,
-  tempCanvases: HTMLCanvasElement[]
-): AgPsdLayer[] {
+  docId?: string | null
+): Promise<AgPsdLayer[]> {
   const result: AgPsdLayer[] = [];
 
   for (let i = nodes.length - 1; i >= 0; i--) {
@@ -210,29 +139,27 @@ export function buildPsdLayerTree(
       }
     }
 
-    const mask = extractLayerMaskForPsd(layer);
+    const mask = await extractNativeLayerMaskForPsd(layer, docId);
     if (mask) {
       psdLayer.mask = mask;
     }
 
     if (isFolder) {
       psdLayer.opened = !layer.collapsed;
-      psdLayer.children = buildPsdLayerTree(
-        node.children,
-        dimensions,
-        layerCanvasesMap,
-        tileGrid,
-        tempCanvases
-      );
+      psdLayer.children = await buildPsdLayerTree(node.children, docId);
     } else {
-      attachRasterPixelsForPsd(
-        psdLayer,
-        layer,
-        dimensions,
-        layerCanvasesMap,
-        tileGrid,
-        tempCanvases
-      );
+      const bounds = await readNativeLayerBoundsRgba(layer.id, docId);
+      if (bounds && bounds.width > 0 && bounds.height > 0) {
+        psdLayer.left = bounds.x;
+        psdLayer.top = bounds.y;
+        psdLayer.right = bounds.x + bounds.width;
+        psdLayer.bottom = bounds.y + bounds.height;
+        psdLayer.imageData = {
+          data: bounds.rgba,
+          width: bounds.width,
+          height: bounds.height,
+        };
+      }
     }
 
     result.push(psdLayer);

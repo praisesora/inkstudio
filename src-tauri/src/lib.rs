@@ -4,6 +4,7 @@ mod doc_wire;
 mod file_open;
 mod native_docs;
 mod native_engine;
+mod native_tools;
 mod os_hotkeys;
 mod psd_parser;
 mod raster_ops;
@@ -14,6 +15,7 @@ mod server;
 mod system_perf;
 mod tablet_input;
 mod timelapse;
+mod wic_codec;
 
 use server::{
     download_cloudflared as server_download_cloudflared, get_local_ip, get_server_status,
@@ -543,38 +545,6 @@ async fn recovery_load_session_data(
 }
 
 #[tauri::command]
-async fn scratch_disk_init(session_id: String) -> Result<(), String> {
-    scratch_disk::init_scratch_disk(&session_id)
-        .await
-        .map(|_| ())
-}
-
-#[tauri::command]
-async fn scratch_disk_write_tiles(request: tauri::ipc::Request<'_>) -> Result<usize, String> {
-    let session_id = header_str(&request, "x-session-id")?;
-    let body = raw_body(&request)?;
-    let tiles = scratch_disk::unpack_tile_batch(body)?;
-    scratch_disk::write_tiles(&session_id, tiles).await
-}
-
-#[tauri::command]
-async fn scratch_disk_read_tile(
-    request: tauri::ipc::Request<'_>,
-) -> Result<tauri::ipc::Response, String> {
-    let session_id = header_str(&request, "x-session-id")?;
-    let layer_id = header_str(&request, "x-layer-id")?;
-    let tile_x: i32 = header_parse(&request, "x-tile-x")?;
-    let tile_y: i32 = header_parse(&request, "x-tile-y")?;
-    let bytes = scratch_disk::read_tile(&session_id, &layer_id, tile_x, tile_y).await?;
-    Ok(tauri::ipc::Response::new(bytes))
-}
-
-#[tauri::command]
-async fn scratch_disk_clear(session_id: String) -> Result<(), String> {
-    scratch_disk::clear_scratch_disk(&session_id).await
-}
-
-#[tauri::command]
 async fn timelapse_save_meta(
     app: tauri::AppHandle,
     session_id: String,
@@ -781,21 +751,6 @@ async fn native_save_file_with_dialog(
 }
 
 #[tauri::command]
-async fn parse_clip_file(
-    request: tauri::ipc::Request<'_>,
-) -> Result<tauri::ipc::Response, String> {
-    let body = raw_body(&request)?;
-    if body.len() as u64 > MAX_READ_FILE_BYTES {
-        return Err("CLIP file exceeds 512 MB safety limit".to_string());
-    }
-    let owned = body.to_vec();
-    let wire = tokio::task::spawn_blocking(move || clip_parser::parse_clip_to_binary(&owned))
-        .await
-        .map_err(|e| format!("CLIP parser worker failed: {}", e))??;
-    Ok(tauri::ipc::Response::new(wire))
-}
-
-#[tauri::command]
 async fn parse_sut_sqlite(
     request: tauri::ipc::Request<'_>,
 ) -> Result<tauri::ipc::Response, String> {
@@ -808,236 +763,6 @@ async fn parse_sut_sqlite(
         .await
         .map_err(|e| format!("SUT parser worker failed: {}", e))??;
     Ok(tauri::ipc::Response::new(wire))
-}
-
-#[tauri::command]
-async fn parse_psd_file(
-    request: tauri::ipc::Request<'_>,
-) -> Result<tauri::ipc::Response, String> {
-    let body = raw_body(&request)?;
-    if body.len() as u64 > MAX_READ_FILE_BYTES {
-        return Err("PSD/PSB file exceeds 512 MB safety limit".to_string());
-    }
-    let owned = body.to_vec();
-    let wire = tokio::task::spawn_blocking(move || psd_parser::parse_psd_to_binary(&owned))
-        .await
-        .map_err(|e| format!("PSD parser worker failed: {}", e))??;
-    Ok(tauri::ipc::Response::new(wire))
-}
-
-#[tauri::command]
-async fn native_apply_filter(
-    request: tauri::ipc::Request<'_>,
-) -> Result<tauri::ipc::Response, String> {
-    let filter_type = header_str(&request, "x-filter-type")?;
-    let width: usize = header_parse(&request, "x-width")?;
-    let height: usize = header_parse(&request, "x-height")?;
-    let p_a: f32 = header_parse(&request, "x-param-a").unwrap_or(0.0);
-    let p_b: f32 = header_parse(&request, "x-param-b").unwrap_or(0.0);
-    let p_c: f32 = header_parse(&request, "x-param-c").unwrap_or(0.0);
-    let p_d: u32 = header_parse(&request, "x-param-d").unwrap_or(0);
-    let body = raw_body(&request)?;
-    if body.len() > raster_ops::MAX_RASTER_BYTES {
-        return Err("Filter payload exceeds raster safety ceiling".to_string());
-    }
-    let owned = body.to_vec();
-    let out = tokio::task::spawn_blocking(move || {
-        system_perf::run_on_worker_pool(|| match filter_type.as_str() {
-            "gaussian-blur" => raster_ops::gaussian_blur_rgba(&owned, width, height, p_a),
-            "motion-blur" => raster_ops::motion_blur_rgba(&owned, width, height, p_a, p_b),
-            "unsharp-mask" => raster_ops::unsharp_mask_rgba(&owned, width, height, p_a, p_b, p_c),
-            "film-grain" => raster_ops::film_grain_rgba(
-                &owned,
-                width,
-                height,
-                p_a,
-                p_b.round().max(1.0) as u32,
-                p_c > 0.5,
-                p_d,
-            ),
-            other => Err(format!("Unsupported filter type: {}", other)),
-        })
-    })
-    .await
-    .map_err(|e| format!("Filter worker failed: {}", e))??;
-    Ok(tauri::ipc::Response::new(out))
-}
-
-#[tauri::command]
-async fn native_flood_fill(
-    request: tauri::ipc::Request<'_>,
-) -> Result<tauri::ipc::Response, String> {
-    let width: usize = header_parse(&request, "x-width")?;
-    let height: usize = header_parse(&request, "x-height")?;
-    let start_x: i32 = header_parse(&request, "x-start-x")?;
-    let start_y: i32 = header_parse(&request, "x-start-y")?;
-    let fill_packed: u32 = header_parse(&request, "x-fill-rgba")?;
-    let tolerance: f32 = header_parse(&request, "x-tolerance").unwrap_or(32.0);
-    let close_gap: u32 = header_parse(&request, "x-close-gap").unwrap_or(0);
-    let area_scale: i32 = header_parse(&request, "x-area-scale").unwrap_or(0);
-    let anti_alias: bool = header_parse::<u8>(&request, "x-anti-alias").unwrap_or(0) != 0;
-    let same_surface: bool = header_parse::<u8>(&request, "x-same-surface").unwrap_or(1) != 0;
-    let has_mask: bool = header_parse::<u8>(&request, "x-has-mask").unwrap_or(0) != 0;
-
-    let total_pixels = width
-        .checked_mul(height)
-        .ok_or_else(|| "FloodFill dimensions overflow".to_string())?;
-    let rgba_bytes = total_pixels
-        .checked_mul(4)
-        .ok_or_else(|| "FloodFill byte size overflow".to_string())?;
-    let expected = rgba_bytes
-        .checked_add(if same_surface { 0 } else { rgba_bytes })
-        .and_then(|n| n.checked_add(if has_mask { total_pixels } else { 0 }))
-        .ok_or_else(|| "FloodFill payload size overflow".to_string())?;
-
-    let body = raw_body(&request)?;
-    if body.len() != expected {
-        return Err("FloodFill binary payload size mismatch".to_string());
-    }
-    let owned = body.to_vec();
-    let params = raster_ops::FloodFillParams {
-        width,
-        height,
-        start_x,
-        start_y,
-        fill_rgba: [
-            ((fill_packed >> 24) & 0xff) as u8,
-            ((fill_packed >> 16) & 0xff) as u8,
-            ((fill_packed >> 8) & 0xff) as u8,
-            (fill_packed & 0xff) as u8,
-        ],
-        tolerance,
-        close_gap,
-        area_scale,
-        anti_alias,
-        same_surface,
-    };
-
-    let out = tokio::task::spawn_blocking(move || {
-        let ref_slice = &owned[..rgba_bytes];
-        let mut off = rgba_bytes;
-        let target_opt = if same_surface {
-            None
-        } else {
-            let s = &owned[off..off + rgba_bytes];
-            off += rgba_bytes;
-            Some(s)
-        };
-        let mask_opt = if has_mask {
-            Some(&owned[off..off + total_pixels])
-        } else {
-            None
-        };
-        raster_ops::flood_fill_rgba(ref_slice, target_opt, mask_opt, &params)
-    })
-    .await
-    .map_err(|e| format!("FloodFill worker failed: {}", e))??;
-
-    Ok(tauri::ipc::Response::new(out))
-}
-
-#[tauri::command]
-async fn native_liquify_step(
-    request: tauri::ipc::Request<'_>,
-) -> Result<tauri::ipc::Response, String> {
-    let roi_w: usize = header_parse(&request, "x-roi-w")?;
-    let roi_h: usize = header_parse(&request, "x-roi-h")?;
-    let min_x: f32 = header_parse(&request, "x-min-x")?;
-    let min_y: f32 = header_parse(&request, "x-min-y")?;
-    let cx: f32 = header_parse(&request, "x-cx")?;
-    let cy: f32 = header_parse(&request, "x-cy")?;
-    let ux: f32 = header_parse(&request, "x-ux").unwrap_or(0.0);
-    let uy: f32 = header_parse(&request, "x-uy").unwrap_or(0.0);
-    let v_len: f32 = header_parse(&request, "x-vlen").unwrap_or(0.0);
-    let radius: f32 = header_parse(&request, "x-radius")?;
-    let hardness: f32 = header_parse(&request, "x-hardness")?;
-    let strength: f32 = header_parse(&request, "x-strength")?;
-    let mode_u8: u8 = header_parse(&request, "x-mode")?;
-    let has_init: bool = header_parse::<u8>(&request, "x-has-init").unwrap_or(0) != 0;
-    let has_mask: bool = header_parse::<u8>(&request, "x-has-mask").unwrap_or(0) != 0;
-
-    let mode = raster_ops::LiquifyMode::from_u8(mode_u8)?;
-    let roi_pixels = roi_w
-        .checked_mul(roi_h)
-        .ok_or_else(|| "Liquify ROI dimensions overflow".to_string())?;
-    let roi_bytes = roi_pixels
-        .checked_mul(4)
-        .ok_or_else(|| "Liquify ROI byte size overflow".to_string())?;
-    let expected = roi_bytes
-        .checked_add(if has_init { roi_bytes } else { 0 })
-        .and_then(|n| n.checked_add(if has_mask { roi_pixels } else { 0 }))
-        .ok_or_else(|| "Liquify payload size overflow".to_string())?;
-
-    let body = raw_body(&request)?;
-    if body.len() != expected {
-        return Err("Liquify binary payload size mismatch".to_string());
-    }
-    let owned = body.to_vec();
-    let params = raster_ops::LiquifyStepParams {
-        roi_w,
-        roi_h,
-        min_x,
-        min_y,
-        cx,
-        cy,
-        ux,
-        uy,
-        v_len,
-        radius,
-        hardness,
-        strength,
-        mode,
-    };
-
-    let out = tokio::task::spawn_blocking(move || {
-        system_perf::run_on_worker_pool(|| {
-            let src_roi = &owned[..roi_bytes];
-            let mut off = roi_bytes;
-            let init_opt = if has_init {
-                let s = &owned[off..off + roi_bytes];
-                off += roi_bytes;
-                Some(s)
-            } else {
-                None
-            };
-            let mask_opt = if has_mask {
-                Some(&owned[off..off + roi_pixels])
-            } else {
-                None
-            };
-            raster_ops::liquify_step_rgba(src_roi, init_opt, mask_opt, &params)
-        })
-    })
-    .await
-    .map_err(|e| format!("Liquify worker failed: {}", e))??;
-
-    Ok(tauri::ipc::Response::new(out))
-}
-
-#[tauri::command]
-async fn native_compress_tiles_lz4(
-    request: tauri::ipc::Request<'_>,
-) -> Result<tauri::ipc::Response, String> {
-    let owned = raw_body(&request)?.to_vec();
-    let out = tokio::task::spawn_blocking(move || {
-        system_perf::run_on_worker_pool(|| raster_ops::compress_tiles_lz4_batch(&owned))
-    })
-        .await
-        .map_err(|e| format!("LZ4 compress worker failed: {}", e))??;
-    Ok(tauri::ipc::Response::new(out))
-}
-
-#[tauri::command]
-async fn native_decompress_tiles_lz4(
-    request: tauri::ipc::Request<'_>,
-) -> Result<tauri::ipc::Response, String> {
-    let owned = raw_body(&request)?.to_vec();
-    let out = tokio::task::spawn_blocking(move || {
-        system_perf::run_on_worker_pool(|| raster_ops::decompress_tiles_lz4_batch(&owned))
-    })
-        .await
-        .map_err(|e| format!("LZ4 decompress worker failed: {}", e))??;
-    Ok(tauri::ipc::Response::new(out))
 }
 
 #[tauri::command]
@@ -1129,6 +854,73 @@ fn native_engine_set_appearance(matte_rgba: [f32; 4], show_checkerboard: bool) {
 }
 
 #[tauri::command]
+fn native_engine_set_display_config(config: ink_engine::CompositorDisplayConfig) {
+    native_engine::set_display_config(config);
+}
+
+#[tauri::command]
+fn native_engine_invalidate_compositor_cache() {
+    native_engine::invalidate_compositor_cache();
+}
+
+#[tauri::command]
+fn native_engine_flush_gpu_pool() {
+    native_engine::flush_gpu_pool();
+}
+
+/// Packs `[width: u32 LE, height: u32 LE, straight_rgba8...]` as a raw binary IPC response
+/// (zero base64 overhead) for PNG/JPEG/WebP/Webtoon export and Navigator preview.
+fn pack_rgba_ipc_response(w: u32, h: u32, rgba: Vec<u8>) -> tauri::ipc::Response {
+    let mut out = Vec::with_capacity(8 + rgba.len());
+    out.extend_from_slice(&w.to_le_bytes());
+    out.extend_from_slice(&h.to_le_bytes());
+    out.extend_from_slice(&rgba);
+    tauri::ipc::Response::new(out)
+}
+
+#[tauri::command]
+async fn native_engine_flatten_document(
+    doc_id: Option<String>,
+    options: Option<ink_engine::FlattenOptions>,
+) -> Result<tauri::ipc::Response, String> {
+    let opts = options.unwrap_or_default();
+    let (w, h, rgba) = tokio::task::spawn_blocking(move || {
+        native_docs::flatten_document_rgba(doc_id, opts)
+    })
+    .await
+    .map_err(|e| format!("GPU flatten worker failed: {e}"))??;
+    Ok(pack_rgba_ipc_response(w, h, rgba))
+}
+
+#[tauri::command]
+async fn native_engine_render_navigator_preview(
+    doc_id: Option<String>,
+    max_dim: Option<u32>,
+    show_checkerboard: Option<bool>,
+    apply_soft_proof: Option<bool>,
+    soft_proof: Option<ink_engine::SoftProofConfig>,
+    apply_value_check: Option<bool>,
+) -> Result<tauri::ipc::Response, String> {
+    let opts = ink_engine::FlattenOptions {
+        max_dim: Some(max_dim.unwrap_or(512).clamp(64, 1024)),
+        region: None,
+        fill_white_background: !show_checkerboard.unwrap_or(false),
+        show_checkerboard: show_checkerboard.unwrap_or(false),
+        apply_soft_proof: apply_soft_proof.unwrap_or(false),
+        soft_proof: soft_proof.unwrap_or_default(),
+        apply_value_check: apply_value_check.unwrap_or(false),
+        cel_visibility_overrides: std::collections::HashMap::new(),
+        onion_skin_frames: Vec::new(),
+    };
+    let (w, h, rgba) = tokio::task::spawn_blocking(move || {
+        native_docs::flatten_document_rgba(doc_id, opts)
+    })
+    .await
+    .map_err(|e| format!("Navigator preview worker failed: {e}"))??;
+    Ok(pack_rgba_ipc_response(w, h, rgba))
+}
+
+#[tauri::command]
 fn native_engine_set_camera(camera: ink_engine::CameraState) {
     native_engine::set_camera(camera);
 }
@@ -1141,6 +933,85 @@ fn native_engine_set_cursor(config: ink_engine::CursorConfig) {
 #[tauri::command]
 fn native_engine_set_brush(params: ink_engine::BrushParams) {
     native_engine::set_brush(params);
+}
+
+#[tauri::command]
+fn native_engine_set_full_brush(config: ink_engine::NativeBrushConfig) {
+    native_engine::set_full_brush(config);
+}
+
+#[tauri::command]
+fn native_engine_clean_dirty_brush(preset_key: Option<String>) {
+    native_engine::clean_dirty_brush(preset_key);
+}
+
+#[tauri::command]
+fn native_engine_set_mask_mode(enabled: bool) {
+    native_engine::set_mask_mode(enabled);
+}
+
+#[tauri::command]
+fn native_engine_render_brush_preview(
+    brush: ink_engine::NativeBrushConfig,
+    width: u32,
+    height: u32,
+) -> Result<String, String> {
+    let (w, h, rgba) = native_engine::render_brush_preview(brush, width, height)?;
+    let png = ink_engine::io::png_codec::encode_rgba8_to_png(w, h, &rgba)?;
+    Ok(ink_engine::io::png_codec::png_bytes_to_data_url(&png))
+}
+
+#[tauri::command]
+fn native_engine_set_pressure_curve(curve: ink_engine::GlobalPressureCurve) {
+    native_engine::set_pressure_curve(curve);
+}
+
+#[tauri::command]
+fn native_engine_set_rulers(
+    straight: Option<ink_engine::StraightRulerConfig>,
+    perspective: Option<ink_engine::PerspectiveRulerConfig>,
+) {
+    native_engine::set_rulers(straight, perspective);
+}
+
+#[tauri::command]
+fn native_engine_upload_brush_texture(req: tauri::ipc::Request<'_>) -> Result<(), String> {
+    let headers = req.headers();
+    let hash = headers
+        .get("x-hash")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Missing x-hash header".to_string())?;
+    let kind = match headers
+        .get("x-kind")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("tip")
+    {
+        "paper" => ink_engine::BrushTextureKind::Paper,
+        _ => ink_engine::BrushTextureKind::Tip,
+    };
+    let is_png = headers
+        .get("x-format")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("png")
+        == "png";
+    let width = headers
+        .get("x-width")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    let height = headers
+        .get("x-height")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    let data = match req.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => bytes.clone(),
+        _ => return Err("Expected raw binary body for brush texture upload".to_string()),
+    };
+    native_engine::upload_brush_texture(hash, kind, is_png, width, height, data);
+    Ok(())
 }
 
 #[tauri::command]
@@ -1874,10 +1745,6 @@ pub fn run() {
             recovery_close_session,
             recovery_check_crashed_sessions,
             recovery_load_session_data,
-            scratch_disk_init,
-            scratch_disk_write_tiles,
-            scratch_disk_read_tile,
-            scratch_disk_clear,
             timelapse_save_meta,
             timelapse_load_session,
             timelapse_list_sessions,
@@ -1891,14 +1758,7 @@ pub fn run() {
             timelapse_capture_app_window,
             native_pick_save_path,
             native_save_file_with_dialog,
-            parse_clip_file,
             parse_sut_sqlite,
-            parse_psd_file,
-            native_apply_filter,
-            native_flood_fill,
-            native_liquify_step,
-            native_compress_tiles_lz4,
-            native_decompress_tiles_lz4,
             native_flate_compress,
             native_flate_decompress,
             tablet_start_input,
@@ -1909,9 +1769,21 @@ pub fn run() {
             native_engine_set_occluded_rects,
             native_engine_set_document,
             native_engine_set_appearance,
+            native_engine_set_display_config,
+            native_engine_invalidate_compositor_cache,
+            native_engine_flush_gpu_pool,
+            native_engine_flatten_document,
+            native_engine_render_navigator_preview,
             native_engine_set_camera,
             native_engine_set_cursor,
             native_engine_set_brush,
+            native_engine_set_full_brush,
+            native_engine_clean_dirty_brush,
+            native_engine_set_mask_mode,
+            native_engine_render_brush_preview,
+            native_engine_set_pressure_curve,
+            native_engine_set_rulers,
+            native_engine_upload_brush_texture,
             native_engine_set_policy,
             native_engine_clear_canvas,
             native_engine_get_diagnostics,
@@ -1951,6 +1823,67 @@ pub fn run() {
             native_engine_capture_timelapse_frame,
             native_engine_recovery_checkpoint,
             native_engine_recovery_restore,
+            native_tools::native_select_rect,
+            native_tools::native_select_lasso,
+            native_tools::native_select_magic_wand,
+            native_tools::native_select_all,
+            native_tools::native_deselect,
+            native_tools::native_selection_invert,
+            native_tools::native_selection_expand,
+            native_tools::native_selection_feather,
+            native_tools::native_selection_clear_pixels,
+            native_tools::native_selection_clear_outside,
+            native_tools::native_selection_fill_color,
+            native_tools::native_selection_copy,
+            native_tools::native_selection_cut,
+            native_tools::native_selection_paste,
+            native_tools::native_selection_move_to_new_layer,
+            native_tools::native_selection_lift_floating,
+            native_tools::native_selection_move_floating,
+            native_tools::native_selection_commit_floating,
+            native_tools::native_selection_get_state,
+            native_tools::native_liquify_begin,
+            native_tools::native_liquify_step_gpu,
+            native_tools::native_liquify_commit,
+            native_tools::native_liquify_cancel,
+            native_tools::native_flood_fill_doc,
+            native_tools::native_lasso_fill_doc,
+            native_tools::native_enclose_fill_doc,
+            native_tools::native_paint_unfilled_doc,
+            native_tools::native_pick_color,
+            native_tools::native_transform_begin,
+            native_tools::native_transform_update,
+            native_tools::native_transform_switch_mode,
+            native_tools::native_transform_commit,
+            native_tools::native_transform_cancel,
+            native_tools::native_retouch_step,
+            native_tools::native_retouch_commit,
+            native_tools::native_retouch_cancel,
+            native_tools::native_gradient_preview,
+            native_tools::native_gradient_commit,
+            native_tools::native_shape_preview,
+            native_tools::native_shape_commit,
+            native_tools::native_recognize_quick_shape,
+            native_tools::native_clear_tool_preview,
+            native_tools::native_image_op_preview,
+            native_tools::native_image_op_apply,
+            native_tools::native_layer_histogram,
+            native_tools::native_rasterize_vector_layer,
+            native_tools::native_rasterize_bezier,
+            native_tools::native_collab_remote_stroke_start,
+            native_tools::native_collab_remote_stroke_chunk,
+            native_tools::native_collab_remote_stroke_finish,
+            native_tools::native_collab_remote_stroke_dispose,
+            native_tools::native_collab_remote_peer_dispose,
+            native_tools::native_collab_encode_tiles,
+            native_tools::native_collab_apply_tile_delta,
+            native_tools::native_collab_encode_mask,
+            native_tools::native_collab_apply_mask,
+            native_tools::native_collab_checksum,
+            native_tools::native_engine_export_image,
+            native_tools::native_engine_import_image_layer,
+            native_tools::native_engine_read_layer_rgba,
+            native_tools::native_engine_read_layer_mask_rgba,
             os_hotkeys_sync,
             os_hotkeys_stop,
             get_system_hardware_info,

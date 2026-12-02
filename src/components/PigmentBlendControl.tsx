@@ -3,7 +3,7 @@ import {
   mixPigmentsWithStrength,
   parseColorToRgb,
   rgbToHex,
-} from '../utils/colorMixingEngine';
+} from '../utils/pigmentMath';
 import { ScrubSlider } from './ui';
 import { useI18n } from '../i18n';
 

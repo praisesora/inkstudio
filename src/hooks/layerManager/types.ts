@@ -6,19 +6,16 @@ import {
   LayerTreeDelta,
   TileDelta,
 } from '../../types/editor';
-import { SparseTileGrid } from '../../utils/tileEngine';
 import type { PushHistoryStepFn } from '../drawing/types';
 
 export interface UseLayerManagerProps {
   dimensions: CanvasDimensions;
   activeSessionId?: string | null;
-  tileGrid?: SparseTileGrid;
   pushHistoryStepRef?: MutableRefObject<PushHistoryStepFn | null | undefined>;
 }
 
 export interface LayerManagerContext {
   dimensions: CanvasDimensions;
-  activeTileGridRef: MutableRefObject<SparseTileGrid>;
   dimensionsRef: MutableRefObject<CanvasDimensions>;
   activeSessionIdRef: MutableRefObject<string | null>;
   defaultToneFrequencyRef: MutableRefObject<number>;

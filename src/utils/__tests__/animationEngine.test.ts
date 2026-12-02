@@ -4,57 +4,11 @@ import {
   setFrameCel,
   removeFrameCel,
   getOnionSkinFrames,
-  renderAnimationFrame,
-  exportAnimationToPngZip,
-  exportAnimationToGif,
-  exportAnimationToApng,
+  buildCelVisibilityOverrides,
 } from '../animationEngine';
 import { LayerItem } from '../../types/editor';
 
-const DUMMY_PNG_DATA_URL =
-  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
-
-class MockCanvas {
-  width = 100;
-  height = 100;
-  getContext(_type: string) {
-    return {
-      clearRect: () => {},
-      drawImage: () => {},
-      fillRect: () => {},
-      getImageData: (_x: number, _y: number, w: number, h: number) => ({
-        data: new Uint8ClampedArray(w * h * 4),
-        width: w,
-        height: h,
-      }),
-      globalAlpha: 1,
-      globalCompositeOperation: 'source-over',
-      fillStyle: '#000000',
-    };
-  }
-  toDataURL(_type = 'image/png') {
-    return DUMMY_PNG_DATA_URL;
-  }
-}
-
-if (typeof (globalThis as any).HTMLCanvasElement === 'undefined') {
-  (globalThis as any).HTMLCanvasElement = MockCanvas;
-}
-
-if (typeof (globalThis as any).document === 'undefined') {
-  (globalThis as any).document = {
-    createElement: (tag: string) => {
-      if (tag === 'canvas') return new MockCanvas();
-      return {};
-    },
-    body: {
-      appendChild: () => {},
-      removeChild: () => {},
-    },
-  };
-}
-
-describe('2D Animation Engine & Export Pipeline', () => {
+describe('2D Animation Engine & Cel Timeline', () => {
   const dummyLayer: LayerItem = {
     id: 'layer-1',
     name: 'Cel 1',
@@ -74,8 +28,8 @@ describe('2D Animation Engine & Export Pipeline', () => {
     expect(tl.currentFrame).toBe(0);
     expect(tl.cels[0]).toBe('layer-1');
     expect(tl.onionSkin.enabled).toBe(true);
-    expect(tl.onionSkin.prevTint).toBe('#00bcd4'); // Cyan
-    expect(tl.onionSkin.nextTint).toBe('#ec4899'); // Magenta
+    expect(tl.onionSkin.prevTint).toBe('#00bcd4');
+    expect(tl.onionSkin.nextTint).toBe('#ec4899');
   });
 
   it('maps and removes frame cels cleanly', () => {
@@ -95,7 +49,6 @@ describe('2D Animation Engine & Export Pipeline', () => {
     tl = setFrameCel(tl, 3, 'cel-3');
     tl = setFrameCel(tl, 4, 'cel-4');
 
-    // At frame 2, prev frames are 1 and 0, next frames are 3 and 4
     tl.currentFrame = 2;
     tl.onionSkin.prevFrames = 2;
     tl.onionSkin.nextFrames = 2;
@@ -108,8 +61,6 @@ describe('2D Animation Engine & Export Pipeline', () => {
     const prev0 = onionFrames.find((f) => f.frame === 0);
     expect(prev1).toBeDefined();
     expect(prev0).toBeDefined();
-
-    // Prior frame closest to current has higher opacity than furthest
     expect(prev1!.opacity).toBeGreaterThan(prev0!.opacity);
     expect(prev1!.tint).toBe('#00bcd4');
 
@@ -121,63 +72,17 @@ describe('2D Animation Engine & Export Pipeline', () => {
     expect(next3!.tint).toBe('#ec4899');
   });
 
-  it('renders a frame onto offscreen canvas', () => {
-    const tl = createDefaultAnimationTimeline([dummyLayer]);
-    const canvases = new Map<string, HTMLCanvasElement>();
+  it('builds per-frame cel visibility overrides for native Rust DX12 animation export', () => {
+    let tl = createDefaultAnimationTimeline();
+    tl = setFrameCel(tl, 0, 'cel-0');
+    tl = setFrameCel(tl, 1, 'cel-1');
+    tl = setFrameCel(tl, 2, 'cel-2');
 
-    const c = document.createElement('canvas');
-    c.width = 100;
-    c.height = 100;
-    canvases.set('layer-1', c);
-
-    const rendered = renderAnimationFrame(0, tl, [dummyLayer], canvases, { width: 100, height: 100 }, false);
-    expect(rendered).toBeInstanceOf(HTMLCanvasElement);
-    expect(rendered.width).toBe(100);
-    expect(rendered.height).toBe(100);
-  });
-
-  it('exports animation as a valid zipped numbered PNG sequence', async () => {
-    const tl = createDefaultAnimationTimeline([dummyLayer]);
-    tl.totalFrames = 3; // test 3 frames
-    const canvases = new Map<string, HTMLCanvasElement>();
-    const c = document.createElement('canvas');
-    c.width = 32;
-    c.height = 32;
-    canvases.set('layer-1', c);
-
-    const zipBlob = await exportAnimationToPngZip(tl, [dummyLayer], canvases, { width: 32, height: 32 });
-    expect(zipBlob).toBeInstanceOf(Blob);
-    expect(zipBlob.type).toBe('application/zip');
-    expect(zipBlob.size).toBeGreaterThan(0);
-  });
-
-  it('exports animation as a valid animated GIF Blob', async () => {
-    const tl = createDefaultAnimationTimeline([dummyLayer]);
-    tl.totalFrames = 2;
-    const canvases = new Map<string, HTMLCanvasElement>();
-    const c = document.createElement('canvas');
-    c.width = 16;
-    c.height = 16;
-    canvases.set('layer-1', c);
-
-    const gifBlob = await exportAnimationToGif(tl, [dummyLayer], canvases, { width: 16, height: 16 });
-    expect(gifBlob).toBeInstanceOf(Blob);
-    expect(gifBlob.type).toBe('image/gif');
-    expect(gifBlob.size).toBeGreaterThan(0);
-  });
-
-  it('exports animation as a valid Animated PNG (APNG) Blob', async () => {
-    const tl = createDefaultAnimationTimeline([dummyLayer]);
-    tl.totalFrames = 2;
-    const canvases = new Map<string, HTMLCanvasElement>();
-    const c = document.createElement('canvas');
-    c.width = 16;
-    c.height = 16;
-    canvases.set('layer-1', c);
-
-    const apngBlob = await exportAnimationToApng(tl, [dummyLayer], canvases, { width: 16, height: 16 });
-    expect(apngBlob).toBeInstanceOf(Blob);
-    expect(apngBlob.type).toBe('image/png');
-    expect(apngBlob.size).toBeGreaterThan(0);
+    const overrides = buildCelVisibilityOverrides(tl, 1);
+    expect(overrides).toEqual({
+      'cel-0': false,
+      'cel-1': true,
+      'cel-2': false,
+    });
   });
 });

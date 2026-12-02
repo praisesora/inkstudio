@@ -13,16 +13,19 @@ import {
   createDefaultGradientMesh,
   getGradientMeshCentroid,
   getSelectedMeshNodeIndices,
-  renderGradientToTileGrid,
   rotateGradientMeshFromBase,
   selectGradientMeshNodesInRect,
   setGradientMeshSelection,
+  toNativeGradientParams,
   toggleGradientMeshNodeSelection,
   updateGradientMeshNodes,
-} from '../../utils/gradientEngine';
+} from '../../utils/toolConfigs';
 import { documentStore } from '../../utils/documentStore';
-import { TileFormat } from '../../utils/tileEngine';
-import { multiplayerService } from '../../services/multiplayerService';
+import {
+  nativeClearToolPreview,
+  nativeGradientCommit,
+  nativeGradientPreview,
+} from '../../utils/nativeEngineBridge';
 import { interactiveToolBridge, toolStoreActions, useToolStore } from '../../stores';
 import { t } from '../../i18n';
 import type { PushHistoryStepFn } from './types';
@@ -68,7 +71,6 @@ export interface UseGradientToolResult {
 
 export function useGradientTool({
   dimensions,
-  colorMode,
   activeLayer,
   activeLayerId,
   selection,
@@ -77,7 +79,6 @@ export function useGradientTool({
   isLayerEffectivelyVisible,
   getCanvasCoords,
   updateLayerThumbnail,
-  pushHistoryStep,
   showToast,
 }: UseGradientToolParams): UseGradientToolResult {
   const [gradientDragPreview, setGradientDragPreview] = useState<GradientDragPreview | null>(null);
@@ -90,7 +91,11 @@ export function useGradientTool({
       toolStoreActions.setActiveGradientMesh(updater);
     }, []);
 
-  const dragRef = useRef<{ start: Point2D; end: Point2D; type: 'linear' | 'radial' } | null>(null);
+  const dragRef = useRef<{
+    start: Point2D;
+    end: Point2D;
+    type: 'linear' | 'radial' | 'conical' | 'diamond';
+  } | null>(null);
   const draggingMeshNodesRef = useRef<{
     clickedIdx: number;
     startPt: Point2D;
@@ -107,6 +112,47 @@ export function useGradientTool({
   const rotateCleanupRef = useRef<(() => void) | null>(null);
   const gradientMeshRef = useRef<GradientMeshState | null>(null);
   gradientMeshRef.current = gradientMesh;
+  const previewInFlightRef = useRef<boolean>(false);
+
+  const pushLiveGradientPreview = useCallback(
+    (args: {
+      start: Point2D;
+      end: Point2D;
+      type: 'linear' | 'radial' | 'conical' | 'diamond' | 'mesh';
+      mesh?: GradientMeshState | null;
+    }) => {
+      if (previewInFlightRef.current) return;
+      const { gradientSettings, primaryColor, secondaryColor } = useToolStore.getState();
+      const docId = documentStore.getActiveDocumentId();
+      const nativeParams = toNativeGradientParams({
+        settings: { ...gradientSettings, type: args.type },
+        start: args.start,
+        end: args.end,
+        primaryColor,
+        secondaryColor,
+        mesh: args.mesh ?? null,
+        layerId: activeLayerId,
+      });
+      previewInFlightRef.current = true;
+      void nativeGradientPreview(nativeParams, docId)
+        .catch(() => {})
+        .finally(() => {
+          previewInFlightRef.current = false;
+        });
+    },
+    [activeLayerId]
+  );
+
+  // Live GPU preview whenever Mesh Gradient vertices/colors update
+  useEffect(() => {
+    if (!gradientMesh) return;
+    pushLiveGradientPreview({
+      start: { x: 0, y: 0 },
+      end: { x: dimensions.width, y: dimensions.height },
+      type: 'mesh',
+      mesh: gradientMesh,
+    });
+  }, [gradientMesh, dimensions.width, dimensions.height, pushLiveGradientPreview]);
 
   const stopMeshRotation = useCallback(() => {
     if (rotateCleanupRef.current) {
@@ -122,6 +168,7 @@ export function useGradientTool({
         rotateCleanupRef.current();
         rotateCleanupRef.current = null;
       }
+      void nativeClearToolPreview();
     };
   }, []);
 
@@ -137,13 +184,6 @@ export function useGradientTool({
     }
     return true;
   }, [activeLayer, isLayerEffectivelyVisible, showToast]);
-
-  const resolveLayerFormat = useCallback((): TileFormat => {
-    const isBg = activeLayerId === 'layer-bg' || activeLayerId.startsWith('layer-bg');
-    const isMono =
-      !isBg && (colorMode === 'monochrome' || activeLayer?.expressionColor === 'monochrome');
-    return isMono ? 'monochrome-1bit' : 'color-32bit';
-  }, [activeLayer?.expressionColor, activeLayerId, colorMode]);
 
   const handleInitGradientMesh = useCallback(() => {
     const { gradientSettings, primaryColor, secondaryColor } = useToolStore.getState();
@@ -165,7 +205,7 @@ export function useGradientTool({
         gradientSettings.stops
       )
     );
-  }, [dimensions.height, dimensions.width, selection]);
+  }, [dimensions.height, dimensions.width, selection, setGradientMesh]);
 
   const handleApplyGradientMesh = useCallback(() => {
     const mesh = gradientMeshRef.current;
@@ -174,46 +214,34 @@ export function useGradientTool({
 
     flushPendingHistoryTasks?.();
     const { gradientSettings, primaryColor, secondaryColor } = useToolStore.getState();
-    const grid = documentStore.getActiveTileGrid();
-    const res = renderGradientToTileGrid({
-      grid,
-      layerId: activeLayerId,
-      dimensions,
-      targetFormat: resolveLayerFormat(),
+    const docId = documentStore.getActiveDocumentId();
+    const nativeParams = toNativeGradientParams({
       settings: { ...gradientSettings, type: 'mesh' },
+      start: { x: 0, y: 0 },
+      end: { x: dimensions.width, y: dimensions.height },
       primaryColor,
       secondaryColor,
       mesh,
-      selection,
-      alphaLock: Boolean(activeLayer?.alphaLocked),
+      layerId: activeLayerId,
     });
 
-    if (res.modified && res.tileDeltas.length > 0) {
-      pushHistoryStep(
-        'gradient',
-        t('Mesh Gradient'),
-        null,
-        null,
-        activeLayerId,
-        res.dirtyRect ?? undefined,
-        res.tileDeltas
-      );
-      if (multiplayerService.isConnected()) {
-        multiplayerService.sendTileDeltas(res.tileDeltas, grid);
-      }
-      updateLayerThumbnail(activeLayerId, true);
-    }
     stopMeshRotation();
     setGradientMesh(null);
+    void nativeGradientCommit(nativeParams, docId)
+      .then((res) => {
+        if (res?.modified) {
+          updateLayerThumbnail(activeLayerId, true);
+        }
+      })
+      .catch(() => {
+        void nativeClearToolPreview();
+      });
   }, [
-    activeLayer?.alphaLocked,
     activeLayerId,
     canPaintActiveLayer,
-    dimensions,
+    dimensions.height,
+    dimensions.width,
     flushPendingHistoryTasks,
-    pushHistoryStep,
-    resolveLayerFormat,
-    selection,
     setGradientMesh,
     stopMeshRotation,
     updateLayerThumbnail,
@@ -228,6 +256,7 @@ export function useGradientTool({
     setGradientMeshMarqueeRect(null);
     setGradientDragPreview(null);
     setGradientMesh(null);
+    void nativeClearToolPreview();
   }, [setGradientMesh, stopMeshRotation]);
 
   const handleUpdateMeshNode = useCallback(
@@ -252,7 +281,6 @@ export function useGradientTool({
       if (!mesh || mesh.nodes.length === 0) return;
 
       stopMeshRotation();
-
       const pivot = getGradientMeshCentroid(mesh);
       const startPt = getCanvasCoords(e);
       const startAngleRad = Math.atan2(startPt.y - pivot.y, startPt.x - pivot.x);
@@ -296,7 +324,6 @@ export function useGradientTool({
     [getCanvasCoords, setGradientMesh, stopMeshRotation]
   );
 
-  // Clear preview / mesh when switching away from gradient tool or changing away from mesh type
   useEffect(() => {
     let prevTool = useToolStore.getState().tool;
     let prevType = useToolStore.getState().gradientSettings.type;
@@ -308,13 +335,13 @@ export function useGradientTool({
         stopMeshRotation();
         setGradientMeshMarqueeRect(null);
         setGradientMesh(null);
+        void nativeClearToolPreview();
       }
       prevTool = s.tool;
       prevType = s.gradientSettings.type;
     });
   }, [handleCancelGradientMesh, setGradientMesh, stopMeshRotation]);
 
-  // Register bridge callbacks so ToolPropertyInspector can invoke mesh actions without prop drilling
   useEffect(() => {
     interactiveToolBridge.initGradientMesh = handleInitGradientMesh;
     interactiveToolBridge.applyGradientMesh = handleApplyGradientMesh;
@@ -326,7 +353,6 @@ export function useGradientTool({
     };
   }, [handleApplyGradientMesh, handleCancelGradientMesh, handleInitGradientMesh]);
 
-  // Enter commits mesh, Escape cancels drag or mesh
   useEffect(() => {
     if (!gradientMesh && !gradientDragPreview) return;
     const onKeyDown = (ev: KeyboardEvent) => {
@@ -347,13 +373,12 @@ export function useGradientTool({
       const { tool, gradientSettings, primaryColor, secondaryColor } = useToolStore.getState();
       if (tool !== 'gradient') return false;
       e.preventDefault();
-
       if (!canPaintActiveLayer()) return true;
 
       try {
         (e.target as HTMLElement).setPointerCapture(e.pointerId);
       } catch {
-        // Ignore capture errors
+        // Ignore
       }
 
       if (gradientSettings.type === 'mesh') {
@@ -408,7 +433,6 @@ export function useGradientTool({
             return true;
           }
 
-          // When a mesh already exists, dragging on empty canvas selects multiple vertices via marquee
           meshMarqueeRef.current = {
             start: pt,
             end: pt,
@@ -417,21 +441,26 @@ export function useGradientTool({
           setGradientMeshMarqueeRect({ x: pt.x, y: pt.y, width: 0, height: 0 });
           return true;
         }
-        // Start dragging a new mesh bounding box (or click to initialize default bounds)
         meshRectDragRef.current = { start: pt, end: pt };
-        const initial = createDefaultGradientMesh(
-          { x: pt.x, y: pt.y, width: 1, height: 1 },
-          gradientSettings.meshCols,
-          gradientSettings.meshRows,
-          primaryColor,
-          secondaryColor,
-          gradientSettings.stops
+        setGradientMesh(
+          createDefaultGradientMesh(
+            { x: pt.x, y: pt.y, width: 1, height: 1 },
+            gradientSettings.meshCols,
+            gradientSettings.meshRows,
+            primaryColor,
+            secondaryColor,
+            gradientSettings.stops
+          )
         );
-        setGradientMesh(initial);
         return true;
       }
 
-      const mode = gradientSettings.type === 'radial' ? 'radial' : 'linear';
+      const mode =
+        gradientSettings.type === 'radial' ||
+        gradientSettings.type === 'conical' ||
+        gradientSettings.type === 'diamond'
+          ? gradientSettings.type
+          : 'linear';
       dragRef.current = { start: pt, end: pt, type: mode };
       setGradientDragPreview({
         type: mode,
@@ -454,20 +483,20 @@ export function useGradientTool({
         const drag = draggingMeshNodesRef.current;
         const dx = pt.x - drag.startPt.x;
         const dy = pt.y - drag.startPt.y;
-        if (Math.hypot(dx, dy) >= 2) {
-          drag.moved = true;
-        }
+        if (Math.hypot(dx, dy) >= 2) drag.moved = true;
         const posMap = new Map<number, { x: number; y: number }>();
         for (const bp of drag.basePositions) {
           posMap.set(bp.idx, { x: bp.x + dx, y: bp.y + dy });
         }
         setGradientMesh((prev) => {
           if (!prev) return prev;
-          const nextNodes = prev.nodes.map((n, i) => {
-            const movedPos = posMap.get(i);
-            return movedPos ? { ...n, x: movedPos.x, y: movedPos.y } : n;
-          });
-          return { ...prev, nodes: nextNodes };
+          return {
+            ...prev,
+            nodes: prev.nodes.map((n, i) => {
+              const movedPos = posMap.get(i);
+              return movedPos ? { ...n, x: movedPos.x, y: movedPos.y } : n;
+            }),
+          };
         });
         return true;
       }
@@ -489,13 +518,14 @@ export function useGradientTool({
         const pt = getCanvasCoords(e);
         meshRectDragRef.current.end = pt;
         const s = meshRectDragRef.current.start;
-        const x = Math.min(s.x, pt.x);
-        const y = Math.min(s.y, pt.y);
-        const w = Math.max(4, Math.abs(pt.x - s.x));
-        const h = Math.max(4, Math.abs(pt.y - s.y));
         setGradientMesh(
           createDefaultGradientMesh(
-            { x, y, width: w, height: h },
+            {
+              x: Math.min(s.x, pt.x),
+              y: Math.min(s.y, pt.y),
+              width: Math.max(4, Math.abs(pt.x - s.x)),
+              height: Math.max(4, Math.abs(pt.y - s.y)),
+            },
             gradientSettings.meshCols,
             gradientSettings.meshRows,
             primaryColor,
@@ -516,12 +546,19 @@ export function useGradientTool({
           end: pt,
           settings: gradientSettings,
         });
+        if (Math.hypot(pt.x - dragRef.current.start.x, pt.y - dragRef.current.start.y) >= 2) {
+          pushLiveGradientPreview({
+            start: dragRef.current.start,
+            end: pt,
+            type: dragRef.current.type,
+          });
+        }
         return true;
       }
 
       return false;
     },
-    [getCanvasCoords, setGradientMesh]
+    [getCanvasCoords, pushLiveGradientPreview, setGradientMesh]
   );
 
   const handleGradientPointerUp = useCallback(
@@ -534,7 +571,7 @@ export function useGradientTool({
           (e.target as HTMLElement).releasePointerCapture(e.pointerId);
         }
       } catch {
-        // Ignore capture release errors
+        // Ignore
       }
 
       if (draggingMeshNodesRef.current) {
@@ -559,14 +596,19 @@ export function useGradientTool({
             setGradientMesh((prev) => (prev ? setGradientMeshSelection(prev, [], null) : prev));
           }
         } else {
-          const rect = {
-            x: Math.min(marquee.start.x, pt.x),
-            y: Math.min(marquee.start.y, pt.y),
-            width: w,
-            height: h,
-          };
           setGradientMesh((prev) =>
-            prev ? selectGradientMeshNodesInRect(prev, rect, marquee.additive) : prev
+            prev
+              ? selectGradientMeshNodesInRect(
+                  prev,
+                  {
+                    x: Math.min(marquee.start.x, pt.x),
+                    y: Math.min(marquee.start.y, pt.y),
+                    width: w,
+                    height: h,
+                  },
+                  marquee.additive
+                )
+              : prev
           );
         }
         return true;
@@ -589,56 +631,43 @@ export function useGradientTool({
         setGradientDragPreview(null);
 
         if (Math.hypot(end.x - start.x, end.y - start.y) < 2) {
+          void nativeClearToolPreview();
           return true;
         }
-        if (!canPaintActiveLayer()) return true;
+        if (!canPaintActiveLayer()) {
+          void nativeClearToolPreview();
+          return true;
+        }
 
         flushPendingHistoryTasks?.();
-        const grid = documentStore.getActiveTileGrid();
-        const res = renderGradientToTileGrid({
-          grid,
-          layerId: activeLayerId,
-          dimensions,
-          targetFormat: resolveLayerFormat(),
+        const docId = documentStore.getActiveDocumentId();
+        const nativeParams = toNativeGradientParams({
           settings: { ...gradientSettings, type: dragType },
-          primaryColor,
-          secondaryColor,
           start,
           end,
-          selection,
-          alphaLock: Boolean(activeLayer?.alphaLocked),
+          primaryColor,
+          secondaryColor,
+          layerId: activeLayerId,
         });
-
-        if (res.modified && res.tileDeltas.length > 0) {
-          pushHistoryStep(
-            'gradient',
-            dragType === 'radial' ? t('Radial Gradient') : t('Linear Gradient'),
-            null,
-            null,
-            activeLayerId,
-            res.dirtyRect ?? undefined,
-            res.tileDeltas
-          );
-          if (multiplayerService.isConnected()) {
-            multiplayerService.sendTileDeltas(res.tileDeltas, grid);
-          }
-          updateLayerThumbnail(activeLayerId, true);
-        }
+        void nativeGradientCommit(nativeParams, docId)
+          .then((res) => {
+            if (res?.modified) {
+              updateLayerThumbnail(activeLayerId, true);
+            }
+          })
+          .catch(() => {
+            void nativeClearToolPreview();
+          });
         return true;
       }
 
       return false;
     },
     [
-      activeLayer?.alphaLocked,
       activeLayerId,
       canPaintActiveLayer,
-      dimensions,
       flushPendingHistoryTasks,
       handleInitGradientMesh,
-      pushHistoryStep,
-      resolveLayerFormat,
-      selection,
       setGradientMesh,
       updateLayerThumbnail,
     ]

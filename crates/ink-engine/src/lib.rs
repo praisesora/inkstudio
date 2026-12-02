@@ -4,8 +4,11 @@
 //! surface targets (`IDCompositionVisual` or headless), lock-free SPSC `rtrb` input rings,
 //! and typed [`EngineCommand`]s.
 
+pub mod brush;
 pub mod camera;
 pub mod clock;
+pub mod collab;
+pub mod compositor;
 pub mod document;
 pub mod engine;
 pub mod gpu;
@@ -13,18 +16,33 @@ pub mod history;
 pub mod hit_test;
 pub mod io;
 pub mod memory;
+pub mod natural_paint;
 pub mod ring;
+pub mod selection;
 pub mod shaders;
 pub mod stroke;
 pub mod tiles;
+pub mod tools;
 pub mod types;
 
 #[cfg(test)]
+mod compositor_tests;
+#[cfg(test)]
 mod phase2_tests;
+#[cfg(test)]
+mod phase4_tests;
+#[cfg(test)]
+mod phase5_tests;
+#[cfg(test)]
+mod phase6_tests;
 
 pub use camera::{
     clamp_zoom, compute_smooth_rotation_delta, doc_to_viewport_css, viewport_css_to_doc,
     NativeCameraNavigator, MAX_ZOOM, MIN_ZOOM,
+};
+pub use compositor::{
+    CmykStandard, CompositorDisplayConfig, DocBounds, FlattenOptions, OnionSkinFrame, ScissorRect,
+    SoftProofConfig, StackCacheStats, WgpuCompositor,
 };
 pub use document::{
     BlendMode, CanvasColorMode, CanvasDimensions, ComicFrame, Document, DocumentId,
@@ -43,7 +61,23 @@ pub use memory::{
     ViewportFrustum,
 };
 pub use ring::{InputProducers, NavRingProducer, TabletRingProducer, WakeSignal};
-pub use stroke::{DabInstance, StrokeDabGenerator};
+pub use selection::{
+    FloatingSelection, GpuSelectionOverlay, SelectionClipboard, SelectionCombineMode,
+    SelectionFillResult, SelectionMetaSnapshot, SelectionOpResult, SparseSelectionMask,
+    WandReferMode,
+};
+pub use brush::{
+    BristleProfilePreset, BristleSettings, BrushDynamics, BrushRenderMode, BrushTextureKind,
+    CspAngleDynamicsMode, CspBlendTipsMode, CspBrushCombineMode, CspDualBrushConfig,
+    CspPaperTextureMode, CspSensorConfig, CspSpraySettings, CspSubTipOrder, CspTipFlipMode,
+    DualBrushCompositeMode, GpuBrushDab, GpuBrushEngine, GrainMappingMode, ImpastoSettings,
+    NativeBrushConfig, NaturalMixingMode, NaturalPaintSettings, RibbonRepeatMode, StrokeDabEmitter,
+};
+pub use stroke::{
+    CommittedStrokePoint, CompiledCurveLut, CspTaperSettings, DabInstance, GlobalPressureCurve,
+    InputStabilizer, NativeStrokePipeline, PerspectiveMode, PerspectiveRulerConfig,
+    SplineGenerator, StraightRulerConfig, StrokeDabGenerator, StrokePoint, TaperEngine,
+};
 pub use tiles::{
     CowTileDelta, RectI32, SparseLayerGrid, TileCoord, TileData, TileFormat, TileKey, TileKind,
     TileStorage, TILE_PIXELS, TILE_SIZE,

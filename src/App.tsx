@@ -18,8 +18,11 @@ import { screenToCanvas } from './utils/canvasUtils';
 import { createDefaultPageFrame } from './utils/frameEngine';
 import { AutoAction, AutoActionExecutionContext, executeAutoAction } from './utils/autoActionEngine';
 import { globalTimelapseManager, TimelapseLiveCaptureContext } from './utils/timelapseEngine';
-import { globalTileGrid, TileSnapshotEntry } from './utils/tileEngine';
-import { documentStore } from './utils/documentStore';
+import {
+  addNativeLayer,
+  clearNativeLayer,
+  nativeSelectionFillColor,
+} from './utils/nativeEngineBridge';
 import { multiplayerService } from './services/multiplayerService';
 import { recoveryService } from './services/recoveryService';
 import { updaterService } from './services/updaterService';
@@ -121,27 +124,16 @@ export function App() {
     return updaterService.scheduleStartupUpdateCheck(4500);
   }, []);
 
-  const draftCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const strokeCanvasRef = draftCanvasRef;
   const selectiveUndoRef = useRef<(peerId?: string | number, strokeId?: string) => unknown>(() => {});
   const pushHistoryStepRef = useRef<PushHistoryStepFn | null>(null);
   const resetHistoryRef = useRef<((targetDocumentId?: string) => void) | null>(null);
   const flushPendingHistoryTasksRef = useRef<() => void>(() => {});
   const showToast = uiStoreActions.showToast;
 
-  const activeTileGrid = useMemo(
-    () =>
-      activeDocumentId
-        ? documentStore.getOrCreateSession(activeDocumentId).tileGrid
-        : globalTileGrid,
-    [activeDocumentId]
-  );
-
   // Layer Management System
   const layerMgr = useLayerManager({
     dimensions,
     activeSessionId: activeDocumentId,
-    tileGrid: activeTileGrid,
     pushHistoryStepRef,
   });
 
@@ -213,8 +205,9 @@ export function App() {
         collapsed: false,
         parentId: null,
       };
-      activeTileGrid.setLayerFormat(newLayerId, 'color-32bit');
-      activeTileGrid.markLayerIngested(newLayerId);
+      if (activeDocumentId) {
+        void addNativeLayer(activeDocumentId, newCelLayer, 0, true);
+      }
 
       const nextLayers = [newCelLayer, ...beforeLayers];
       layerMgr.setLayers(nextLayers);
@@ -245,7 +238,7 @@ export function App() {
 
       showToast(t('Cel added for frame {n}', { n: frameIndex + 1 }));
     },
-    [activeAnimationTimeline, activeTileGrid, applyAnimationTimelineState, layerMgr, showToast]
+    [activeAnimationTimeline, activeDocumentId, applyAnimationTimelineState, layerMgr, showToast]
   );
 
   const handleDeleteAnimationCel = useCallback(
@@ -346,13 +339,10 @@ export function App() {
     activeLayer: layerMgr.activeLayer,
     activeLayerId: layerMgr.activeLayerId,
     selectedLayerIds: layerMgr.selectedLayerIds,
-    tileGrid: activeTileGrid,
     flushPendingHistoryTasks: stableFlushPendingHistoryTasks,
     updateLayerThumbnail: layerMgr.updateLayerThumbnail,
     pushHistoryStep: stablePushHistoryStep,
     showToast,
-    copySelectionToClipboard: layerMgr.copySelectionToClipboard,
-    createLayerFromTileSnapshot: layerMgr.createLayerFromTileSnapshot,
   });
 
   const handleCollabStrokeStart = useCallback(
@@ -403,11 +393,15 @@ export function App() {
     []
   );
 
-  // Auto-reset mask edit mode if active layer no longer has a mask (e.g. after creating/deleting
-  // layers or removing a mask) so drawing never silently no-ops waiting for a missing maskCanvas.
-  const effectiveIsMaskMode = activeEditTarget === 'mask' && Boolean(layerMgr.activeLayer?.maskCanvas);
+  // Auto-reset mask edit mode if active layer no longer has a mask
+  const effectiveIsMaskMode =
+    activeEditTarget === 'mask' &&
+    Boolean(layerMgr.activeLayer?.hasMask || layerMgr.activeLayer?.maskCanvas);
   useEffect(() => {
-    if (activeEditTarget === 'mask' && !layerMgr.activeLayer?.maskCanvas) {
+    if (
+      activeEditTarget === 'mask' &&
+      !(layerMgr.activeLayer?.hasMask || layerMgr.activeLayer?.maskCanvas)
+    ) {
       documentStoreActions.setActiveEditTarget('layer');
     }
   }, [activeEditTarget, layerMgr.activeLayer]);
@@ -521,7 +515,6 @@ export function App() {
     navigation: nav.navigation,
     activeLayerId: layerMgr.activeLayerId,
     activeSessionId: activeDocumentId,
-    tileGrid: activeTileGrid,
     activeLayerLocked:
       (layerMgr.activeLayer?.locked ?? false) ||
       ((collab.isConnected || collab.isReconnecting) && !collab.canEditActiveLayer),
@@ -534,8 +527,6 @@ export function App() {
     onApplyDocumentStateDelta: handleApplyDocumentStateDelta,
     isMaskMode: effectiveIsMaskMode,
     onUpdateMaskThumbnail: layerMgr.updateMaskThumbnail,
-    draftCanvasRef,
-    strokeCanvasRef,
     onCollabStrokeStart: handleCollabStrokeStart,
     onCollabStrokeChunk: handleCollabStrokeChunk,
     onCollabStrokeFinish: handleCollabStrokeFinish,
@@ -590,9 +581,10 @@ export function App() {
           showToast(undone.conflictNotice);
         }
         if (!multiplayerService.isConnected() || undone.syncedRemotely) return;
-        if (undone.tileDeltas && undone.tileDeltas.length > 0) {
-          const grid = documentStore.getActiveTileGrid();
-          multiplayerService.sendTileDeltas(undone.tileDeltas, grid, { force: true });
+        if (undone.changedLayerIds && undone.changedLayerIds.length > 0) {
+          for (const lid of undone.changedLayerIds) {
+            multiplayerService.streamNativeLayerTiles(lid);
+          }
         } else if (undone.strokeId) {
           multiplayerService.sendSelectiveUndo(undone.strokeId);
         }
@@ -623,9 +615,10 @@ export function App() {
           showToast(redone.conflictNotice);
         }
         if (!multiplayerService.isConnected() || redone.syncedRemotely) return;
-        if (redone.tileDeltas && redone.tileDeltas.length > 0) {
-          const grid = documentStore.getActiveTileGrid();
-          multiplayerService.sendTileDeltas(redone.tileDeltas, grid, { force: true });
+        if (redone.changedLayerIds && redone.changedLayerIds.length > 0) {
+          for (const lid of redone.changedLayerIds) {
+            multiplayerService.streamNativeLayerTiles(lid);
+          }
         }
       });
     } else {
@@ -1133,7 +1126,6 @@ export function App() {
       const beforeAutoLayers = layerMgr.layers;
       const beforeAutoActiveId = layerMgr.activeLayerId;
       let currentLayerId = layerMgr.activeLayerId;
-      let groupStartSnapshot: Map<string, TileSnapshotEntry> | null = null;
       let groupTargetLayerId = currentLayerId;
       let groupLayerTreeDelta: LayerTreeDelta | undefined;
 
@@ -1216,22 +1208,18 @@ export function App() {
           });
         },
         fillLayer: (id, color) => {
-          if (!groupStartSnapshot) {
-            groupStartSnapshot = activeTileGrid.snapshotLayerTiles(id);
-            groupTargetLayerId = id;
-          }
-          activeTileGrid.fillLayerSolidColor(id, dimensions.width, dimensions.height, color, 'color-32bit');
-          activeTileGrid.notifyChange(true);
-          layerMgr.updateLayerThumbnail(id, true);
+          groupTargetLayerId = id;
+          void nativeSelectionFillColor({ color, layerId: id, docId: activeDocumentId }).then(() => {
+            layerMgr.updateLayerThumbnail(id, true);
+          });
         },
         clearLayer: (id) => {
-          if (!groupStartSnapshot) {
-            groupStartSnapshot = activeTileGrid.snapshotLayerTiles(id);
-            groupTargetLayerId = id;
+          groupTargetLayerId = id;
+          if (activeDocumentId) {
+            void clearNativeLayer(activeDocumentId, id, true).then(() => {
+              layerMgr.updateLayerThumbnail(id, true);
+            });
           }
-          activeTileGrid.clearLayer(id);
-          activeTileGrid.notifyChange(true);
-          layerMgr.updateLayerThumbnail(id, true);
         },
         mergeDown: () => {
           layerMgr.runWithoutLayerHistory(() => layerMgr.mergeDown());
@@ -1253,14 +1241,6 @@ export function App() {
         },
         endHistoryGroup: (label) => {
           const targetId = groupTargetLayerId || currentLayerId;
-          const tileDeltas = groupStartSnapshot
-            ? activeTileGrid.computeDeltasFromSnapshot(groupStartSnapshot, targetId, {
-                x: 0,
-                y: 0,
-                width: dimensions.width,
-                height: dimensions.height,
-              })
-            : undefined;
           const finalTreeDelta =
             groupLayerTreeDelta ??
             createLayerTreeSnapshotDelta(
@@ -1276,7 +1256,7 @@ export function App() {
             null,
             targetId,
             undefined,
-            tileDeltas && tileDeltas.length > 0 ? tileDeltas : undefined,
+            undefined,
             undefined,
             undefined,
             undefined,
@@ -1309,9 +1289,9 @@ export function App() {
     },
     [
       hasOpenDocument,
+      activeDocumentId,
       layerMgr,
       dimensions,
-      activeTileGrid,
       tonalActions.handleApplyFilter,
       docLifecycle.handleExportImage,
       drawing.pushHistoryStep,
@@ -1350,12 +1330,11 @@ export function App() {
         activeDocumentId,
         layerMgr.layers,
         dimensions,
-        activeTileGrid,
         true,
         getTimelapseCaptureContext()
       )
       .catch(() => {});
-  }, [activeDocumentId, layerMgr.layers, dimensions, activeTileGrid, getTimelapseCaptureContext]);
+  }, [activeDocumentId, layerMgr.layers, dimensions, getTimelapseCaptureContext]);
 
   const handleToggleTimelapseRecording = useCallback(() => {
     if (!activeDocumentId) return;
@@ -1368,7 +1347,6 @@ export function App() {
           activeDocumentId,
           layerMgr.layers,
           dimensions,
-          activeTileGrid,
           true,
           getTimelapseCaptureContext()
         )
@@ -1381,7 +1359,6 @@ export function App() {
     activeDocumentId,
     layerMgr.layers,
     dimensions,
-    activeTileGrid,
     getTimelapseCaptureContext,
     showToast,
   ]);
@@ -1410,7 +1387,6 @@ export function App() {
             activeDocumentId,
             layerMgr.layers,
             dimensions,
-            activeTileGrid,
             false,
             getTimelapseCaptureContext()
           )
@@ -1424,7 +1400,6 @@ export function App() {
     drawing.historyIndex,
     layerMgr.layers,
     dimensions,
-    activeTileGrid,
     getTimelapseCaptureContext,
   ]);
 
@@ -1759,17 +1734,12 @@ export function App() {
       onPointerLeave: drawing.handlePointerLeave,
       layers: layerMgr.layers,
       activeLayerId: layerMgr.activeLayerId,
-      tileGrid: activeTileGrid,
       getEffectiveOpacity: layerMgr.getEffectiveOpacity,
       isLayerEffectivelyVisible: layerMgr.isLayerEffectivelyVisible,
       interactionRef: drawing.interactionRef,
-      draftCanvasRef,
-      strokeCanvasRef,
       peers: collab.peers,
       peerCursorStore: collab.peerCursorStore,
       activePings: collab.activePings,
-      remoteDraftCanvasesRef: collab.remoteDraftCanvasesRef,
-      remoteDraftManager: collab.remoteDraftManager,
       selection: selectionTools.selection,
       onDeselect: selectionTools.handleDeselect,
       onTransformSelection: selectionTools.handleStartTransform,
@@ -1842,12 +1812,9 @@ export function App() {
       layerMgr.getEffectiveOpacity,
       layerMgr.isLayerEffectivelyVisible,
       layerMgr.setActiveLayerId,
-      activeTileGrid,
       collab.peers,
       collab.peerCursorStore,
       collab.activePings,
-      collab.remoteDraftCanvasesRef,
-      collab.remoteDraftManager,
       selectionTools,
       tonalActions.handleFillScreentone,
       tonalActions.handleInsert3DRasterLayer,

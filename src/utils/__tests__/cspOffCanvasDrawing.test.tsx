@@ -4,14 +4,9 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { CanvasArea } from '../../components/CanvasArea';
 import { useShapeAndFillTools } from '../../hooks/drawing/useShapeAndFillTools';
 import { useSelectionTools } from '../../hooks/drawing/useSelectionTools';
-import {
-  FRAME_POLY_VERTEX_SHADER,
-  FRAME_POLY_FRAGMENT_SHADER,
-} from '../compositor/shaders/coreShaders';
 import { bisectComicFrame, createRectFrame, doesCutSegmentCrossFrame } from '../frameEngine';
-import { computeClampedBakeDirtyRect } from '../../engine/StrokePipeline';
+import { computeClampedBakeDirtyRect } from '../brushMath';
 import { toolStoreActions } from '../../stores';
-import { SparseTileGrid } from '../tileEngine';
 import type { BrushSettings, CanvasDimensions, ComicFrame, LayerItem } from '../../types/editor';
 
 class TestDomElement extends EventTarget {
@@ -475,18 +470,6 @@ describe('CSP-Style Off-Canvas Drawing & Manga Bleed Frames', () => {
     expect(b.polygon.length).toBeGreaterThanOrEqual(4);
   });
 
-  it('clips WebGL2 frame polygon fills, stencils, and borders to [0, u_docDimensions] in fragment shader', () => {
-    expect(FRAME_POLY_VERTEX_SHADER).toContain('out vec2 v_docPos;');
-    expect(FRAME_POLY_VERTEX_SHADER).toContain('v_docPos = a_docPos;');
-    expect(FRAME_POLY_FRAGMENT_SHADER).toContain('in vec2 v_docPos;');
-    expect(FRAME_POLY_FRAGMENT_SHADER).toContain('uniform vec2 u_docDimensions;');
-    expect(FRAME_POLY_FRAGMENT_SHADER).toContain('v_docPos.x < 0.0');
-    expect(FRAME_POLY_FRAGMENT_SHADER).toContain('v_docPos.y < 0.0');
-    expect(FRAME_POLY_FRAGMENT_SHADER).toContain('v_docPos.x > u_docDimensions.x');
-    expect(FRAME_POLY_FRAGMENT_SHADER).toContain('v_docPos.y > u_docDimensions.y');
-    expect(FRAME_POLY_FRAGMENT_SHADER).toContain('discard;');
-  });
-
   it('computes valid clamped bake dirty rects for brush strokes entering from off-canvas and skips purely off-canvas strokes', () => {
     // Stroke starting outside left edge (-120, 200) sweeping onto canvas (260, 220)
     const enteringFromLeft = computeClampedBakeDirtyRect(
@@ -521,7 +504,6 @@ describe('CSP-Style Off-Canvas Drawing & Manga Bleed Frames', () => {
 
   it('supports starting marquee and lasso selections outside the canvas and clears purely off-canvas lassos', () => {
     const dimensions: CanvasDimensions = { width: 800, height: 1000, dpi: 600 };
-    const grid = new SparseTileGrid();
     let selApi: ReturnType<typeof useSelectionTools> | null = null;
 
     function Harness() {
@@ -532,7 +514,6 @@ describe('CSP-Style Off-Canvas Drawing & Manga Bleed Frames', () => {
         selectedLayerIds: ['layer-1'],
         dimensions,
         colorMode: 'color',
-        tileGrid: grid,
         updateLayerThumbnail: () => {},
         pushHistoryStep: () => {},
         showToast: () => {},

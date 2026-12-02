@@ -16,8 +16,8 @@ import {
   DEFAULT_BRUSH_DYNAMICS,
   GrainMappingMode,
 } from '../types/editor';
-import { evaluateFastSpline } from '../engine/BrushEngine';
-import { normalizeDualBrushCompositeMode } from '../engine/DualBrushEngine';
+import { evaluateFastSpline } from './brushMath';
+import { normalizeDualBrushCompositeMode } from './dualBrushConfig';
 import {
   CspExpressionColor,
   isNativeRustAvailable,

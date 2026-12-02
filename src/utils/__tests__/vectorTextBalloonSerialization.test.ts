@@ -2,12 +2,11 @@ import { describe, it, expect } from 'vitest';
 import { LayerItem, TextLayerData } from '../../types/editor';
 import { createDefaultSpeechBalloon } from '../balloonEngine';
 import { createRectFrame } from '../frameEngine';
-import { parseInkProject, serializeInkProject } from '../saveManager';
 import { parseLegacySoraV1Json } from '../legacySoraMigrator';
 import { hitTestEditableVectorLayer } from '../vectorLayerRenderer';
 
-describe('Non-Destructive Text, Speech Balloon & Frame Folder .ink Serialization', () => {
-  it('round-trips text, speech balloon, and frame-folder vector metadata through .ink without loss and parses legacy .sora v1 JSON', async () => {
+describe('Non-Destructive Text, Speech Balloon & Frame Folder Metadata', () => {
+  it('retains text, speech balloon, and frame-folder metadata in legacy .sora v1 JSON parser', () => {
     const textData: TextLayerData = {
       x: 240,
       y: 180,
@@ -84,22 +83,6 @@ describe('Non-Destructive Text, Speech Balloon & Frame Folder .ink Serialization
       },
     ];
 
-    const serialized = await serializeInkProject({
-      name: 'Chapter 01 Page 05',
-      dimensions: { width: 1440, height: 2048, dpi: 600 },
-      colorMode: 'monochrome',
-      layers,
-      layerCanvasesMap: new Map(),
-      getEffectiveOpacity: (l) => l.opacity,
-      isLayerEffectivelyVisible: (l) => l.visible,
-    });
-
-    const restored = await parseInkProject(serialized.bytes);
-
-    expect(restored.version).toBe('2.0');
-    expect(restored.layers).toHaveLength(4);
-
-    // Also verify read-only legacy .sora v1 JSON migrator retains vector metadata
     const legacyV1 = parseLegacySoraV1Json(
       JSON.stringify({
         app: 'Ink Studio',
@@ -114,26 +97,8 @@ describe('Non-Destructive Text, Speech Balloon & Frame Folder .ink Serialization
     );
     expect(legacyV1.layers).toHaveLength(4);
     expect(legacyV1.layers.find((l) => l.id === 'text-layer-1')?.textData).toEqual(textData);
-
-    const restoredText = restored.layers.find((l) => l.id === 'text-layer-1');
-    expect(restoredText?.type).toBe('text');
-    expect(restoredText?.textData).toEqual(textData);
-
-    const restoredBalloon = restored.layers.find((l) => l.id === 'balloon-layer-1');
-    expect(restoredBalloon?.type).toBe('balloon');
-    expect(restoredBalloon?.balloonData?.shape).toBe('jagged-flash');
-    expect(restoredBalloon?.balloonData?.text).toBe('WATCH OUT!');
-    expect(restoredBalloon?.balloonData?.tail.tip).toEqual({
-      x: 390,
-      y: 495,
-      pressure: 1,
-      width: 4,
-    });
-
-    const restoredFrame = restored.layers.find((l) => l.id === 'frame-folder-1');
-    expect(restoredFrame?.type).toBe('frame-folder');
-    expect(restoredFrame?.comicFrames?.[0].polygon).toEqual(frame.polygon);
-    expect(restoredFrame?.comicFrames?.[0].gutterHorizontal).toBe(118);
+    expect(legacyV1.layers.find((l) => l.id === 'balloon-layer-1')?.balloonData?.text).toBe('WATCH OUT!');
+    expect(legacyV1.layers.find((l) => l.id === 'frame-folder-1')?.comicFrames?.[0].polygon).toEqual(frame.polygon);
   });
 
   it('hit-tests non-destructive text and balloon layers after switching layers so they can be re-edited later', () => {
@@ -194,12 +159,10 @@ describe('Non-Destructive Text, Speech Balloon & Frame Folder .ink Serialization
 
     const visible = (l: LayerItem) => l.visible;
 
-    // Clicking inside text bounds recovers the editable text layer
     const hitText = hitTestEditableVectorLayer(layers, { x: 140, y: 135 }, visible);
     expect(hitText?.id).toBe('text-1');
     expect(hitText?.textData?.text).toBe('Hello World');
 
-    // Clicking on balloon tail tip recovers the editable balloon layer
     const hitTail = hitTestEditableVectorLayer(
       layers,
       { x: balloon.tail.tip.x, y: balloon.tail.tip.y },
@@ -208,7 +171,6 @@ describe('Non-Destructive Text, Speech Balloon & Frame Folder .ink Serialization
     expect(hitTail?.id).toBe('balloon-1');
     expect(hitTail?.balloonData?.tail.tip).toEqual(balloon.tail.tip);
 
-    // Locked or hidden vector layers are skipped during hit testing
     const lockedLayers = layers.map((l) => (l.id === 'text-1' ? { ...l, locked: true } : l));
     expect(hitTestEditableVectorLayer(lockedLayers, { x: 140, y: 135 }, visible)).toBeNull();
   });

@@ -5,7 +5,6 @@
  * Provides atomic checkpoints, binary framing headers, CRC32 checksums, and rapid crash recovery.
  */
 
-import { inflateSync } from 'fflate';
 import {
   TileDelta,
   VectorStroke,
@@ -13,16 +12,7 @@ import {
   CanvasColorMode,
   InkTimelapseMetadata,
 } from '../types/editor';
-import {
-  globalTileGrid,
-  SparseTileGrid,
-  serializeTileDeltasAsync,
-  deserializeTileDeltas,
-  serializeSparseTileGridAsync,
-  deserializeSparseTileGrid,
-} from '../utils/tileEngine';
 import { deflateAsync } from '../utils/asyncCompression';
-import { documentStore } from '../utils/documentStore';
 import { artworkTimeTracker } from '../utils/artworkTimeTracker';
 import { isNativeCanvasActive, nativeRecoveryCheckpoint } from '../utils/nativeEngineBridge';
 
@@ -397,7 +387,6 @@ class RecoveryService {
   }
 
   private manifestProvider: (() => DocumentManifest | null) | null = null;
-  private thumbnailProvider: (() => Promise<Uint8Array | null>) | null = null;
 
   public getCurrentSessionId(): string | null {
     return this.currentSessionId;
@@ -430,14 +419,11 @@ class RecoveryService {
   public async initSession(
     sessionId: string,
     manifestProvider: () => DocumentManifest | null,
-    thumbnailProvider?: () => Promise<Uint8Array | null>
+    _thumbnailProvider?: () => Promise<Uint8Array | null>
   ): Promise<void> {
     const isSameSession = this.currentSessionId === sessionId;
     this.currentSessionId = sessionId;
     this.manifestProvider = manifestProvider;
-    if (thumbnailProvider) {
-      this.thumbnailProvider = thumbnailProvider;
-    }
 
     if (isSameSession) {
       return;
@@ -502,12 +488,12 @@ class RecoveryService {
   }
 
   /**
-   * Asynchronously appends a completed stroke's tile deltas or vector deltas to journal.wal
-   * using off-main-thread Worker compression so UI and stylus inking never stall.
+   * Asynchronously appends completed vector deltas to journal.wal (raster stroke deltas are
+   * journaled directly in Rust `crates/ink-engine` with zero JS pixel IPC).
    */
   public logStrokeDelta(
     sessionId: string,
-    tileDeltas?: TileDelta[],
+    _tileDeltas?: TileDelta[],
     vectorDelta?: { before: VectorStroke[]; after: VectorStroke[] },
     layerId?: string
   ): void {
@@ -516,23 +502,6 @@ class RecoveryService {
 
     const gen = this.checkpointGeneration;
 
-    // 1. Dispatch tile deltas off the main thread
-    if (tileDeltas && tileDeltas.length > 0) {
-      const deltasSnapshot = tileDeltas;
-      this.enqueueWalTask(async () => {
-        if (this.checkpointGeneration !== gen) return;
-        try {
-          const serialized = await serializeTileDeltasAsync(deltasSnapshot);
-          const compressed = await deflateAsync(serialized, { level: 1, transfer: true });
-          if (this.checkpointGeneration !== gen) return;
-          await this.dispatchWalEntryAsync(activeId, WAL_ENTRY_STROKE_TILE_DELTA, compressed, 'tile');
-        } catch (err) {
-          console.warn('[RecoveryService] Error serializing stroke tile delta:', err);
-        }
-      });
-    }
-
-    // 2. Dispatch vector stroke deltas off the main thread
     if (vectorDelta && vectorDelta.after && vectorDelta.after.length > 0) {
       const afterStrokes = vectorDelta.after;
       this.enqueueWalTask(async () => {
@@ -628,10 +597,7 @@ class RecoveryService {
   }
 
   /**
-   * Executes a non-blocking background checkpoint:
-   * 1. Time-sliced SparseTileGrid serialization (yields every ~4ms, aborts if drawing resumes).
-   * 2. Off-main-thread Web Worker level-1 deflate compression (zero UI thread stall).
-   * 3. Atomically overwrites base_snapshot.bin and truncates journal.wal in Rust.
+   * Executes a non-blocking background native Rust checkpoint (`INKG v1` snapshot + PNG thumbnail).
    */
   public async triggerCheckpoint(sessionId: string): Promise<void> {
     if (this.isCheckpointing || !isTauriEnvironment()) return;
@@ -648,16 +614,8 @@ class RecoveryService {
       this.idleCheckpointTimer = null;
     }
 
-    const gen = this.checkpointGeneration;
-    const shouldAbort = () =>
-      this.isDrawingActive ||
-      this.checkpointGeneration !== gen ||
-      this.currentSessionId !== activeId;
-
-    let abortedByActivity = false;
-
     try {
-      // Phase 2 Native Rust path: serialize INKG v1 snapshot + PNG thumbnail entirely in Rust (zero JS pixel IPC)
+      await this.walQueue;
       if (isNativeCanvasActive()) {
         const rawManifest = this.manifestProvider?.() || null;
         const safeManifest = rawManifest
@@ -669,78 +627,11 @@ class RecoveryService {
         const manifestJson = safeManifest ? JSON.stringify(safeManifest) : undefined;
         await nativeRecoveryCheckpoint(activeId, activeId, manifestJson);
         this.dirtySinceCheckpoint = false;
-        return;
       }
-
-      // Wait for any in-flight WAL appends before capturing baseline + truncating WAL
-      await this.walQueue;
-      if (shouldAbort()) {
-        abortedByActivity = this.isDrawingActive;
-        return;
-      }
-
-      // 1. Time-sliced SparseTileGrid snapshot for this document session
-      const targetGrid = documentStore.getSession(activeId)?.tileGrid ?? globalTileGrid;
-      const rawSnapshot = await serializeSparseTileGridAsync(targetGrid, {
-        shouldAbort,
-        chunkBudgetMs: 4,
-      });
-      if (!rawSnapshot || shouldAbort()) {
-        abortedByActivity = this.isDrawingActive;
-        return;
-      }
-
-      // Off-main-thread Worker compression (level 1 is ~2.5x faster than level 4 with identical ratio on sparse tiles)
-      const compressedSnapshot = await deflateAsync(rawSnapshot, { level: 1, transfer: true });
-      if (shouldAbort()) {
-        abortedByActivity = this.isDrawingActive;
-        return;
-      }
-
-      // 2. Manifest JSON (strip DOM canvas elements before serializing)
-      const rawManifest = this.manifestProvider?.() || null;
-      const safeManifest = rawManifest
-        ? {
-            ...rawManifest,
-            layers: this.stripLayerTransientFields(rawManifest.layers),
-          }
-        : {};
-      const manifestJson = JSON.stringify(safeManifest);
-
-      // 3. Thumbnail PNG
-      let thumbnailPng: Uint8Array = new Uint8Array(0);
-      if (this.thumbnailProvider) {
-        try {
-          const t = await this.thumbnailProvider();
-          if (t && t.length > 0) thumbnailPng = new Uint8Array(t);
-        } catch (_) {}
-      }
-
-      if (shouldAbort()) {
-        abortedByActivity = this.isDrawingActive;
-        return;
-      }
-
-      const invoke = await this.getInvoke();
-      const checkpointBody = packRecoveryCheckpointPayload(
-        manifestJson,
-        compressedSnapshot,
-        thumbnailPng
-      );
-      await invoke('recovery_checkpoint', checkpointBody, {
-        headers: {
-          'x-session-id': encodeURIComponent(activeId),
-        },
-      });
-
-      this.dirtySinceCheckpoint = false;
     } catch (err) {
       console.warn('[RecoveryService] Checkpoint failed:', err);
     } finally {
       this.isCheckpointing = false;
-      if (abortedByActivity && !this.isDrawingActive && this.dirtySinceCheckpoint && this.currentSessionId === activeId) {
-        this.resetIdleCheckpointTimer(activeId);
-      }
     }
   }
 
@@ -870,110 +761,6 @@ class RecoveryService {
       return decodeRecoveryReplayData(raw);
     }
     return raw;
-  }
-
-  /**
-   * Replays a crashed session and reconstructs state into target tile grid.
-   */
-  public replaySessionData(
-    replayData: RecoveryReplayData,
-    targetGrid: SparseTileGrid = globalTileGrid
-  ): {
-    manifest: DocumentManifest;
-    replayedStrokesCount: number;
-    replayedMutationsCount: number;
-  } {
-    targetGrid.clearAll();
-
-    const manifest: DocumentManifest = JSON.parse(replayData.manifest_json);
-
-    // 1. Replay baseline snapshot if present
-    if (replayData.base_snapshot) {
-      const rawPayload =
-        replayData.base_snapshot instanceof Uint8Array
-          ? replayData.base_snapshot
-          : new Uint8Array(replayData.base_snapshot);
-
-      if (rawPayload.length > 0) {
-        let decompressed: Uint8Array;
-        // Check if deflate compressed (not raw 'INKG')
-        if (
-          rawPayload[0] === 0x49 &&
-          rawPayload[1] === 0x4e &&
-          rawPayload[2] === 0x4b &&
-          rawPayload[3] === 0x47
-        ) {
-          decompressed = rawPayload;
-        } else {
-          decompressed = inflateSync(rawPayload);
-        }
-        deserializeSparseTileGrid(targetGrid, decompressed);
-      }
-    }
-
-    let replayedStrokesCount = 0;
-    let replayedMutationsCount = 0;
-
-    // 2. Replay all WAL entries in exact sequential append order
-    for (const entry of replayData.wal_entries) {
-      const payloadBytes =
-        entry.payload instanceof Uint8Array
-          ? entry.payload
-          : new Uint8Array(entry.payload);
-
-      if (entry.entry_type === WAL_ENTRY_STROKE_TILE_DELTA) {
-        try {
-          const decompressed = inflateSync(payloadBytes);
-          const deltas = deserializeTileDeltas(decompressed);
-          targetGrid.applyTileDeltas(deltas, 'redo');
-          replayedStrokesCount++;
-        } catch (err) {
-          console.warn('[RecoveryService] Failed to replay stroke delta entry:', err);
-        }
-      } else if (entry.entry_type === WAL_ENTRY_VECTOR_STROKE) {
-        try {
-          const jsonStr = new TextDecoder().decode(inflateSync(payloadBytes));
-          const parsed = JSON.parse(jsonStr);
-          if (parsed.layerId && parsed.strokes) {
-            const targetLayer = manifest.layers.find((l) => l.id === parsed.layerId);
-            if (targetLayer) {
-              targetLayer.vectorStrokes = parsed.strokes;
-            }
-          }
-          replayedStrokesCount++;
-        } catch (err) {
-          console.warn('[RecoveryService] Failed to replay vector stroke entry:', err);
-        }
-      } else if (entry.entry_type === WAL_ENTRY_LAYER_MUTATION) {
-        try {
-          const jsonStr = new TextDecoder().decode(inflateSync(payloadBytes));
-          const parsed = JSON.parse(jsonStr);
-          if (parsed.layers) {
-            const existingVectors = new Map<string, VectorStroke[]>();
-            for (const l of manifest.layers) {
-              if (l.vectorStrokes && l.vectorStrokes.length > 0) {
-                existingVectors.set(l.id, l.vectorStrokes);
-              }
-            }
-            manifest.layers = parsed.layers.map((l: LayerItem) => {
-              if ((!l.vectorStrokes || l.vectorStrokes.length === 0) && existingVectors.has(l.id)) {
-                return { ...l, vectorStrokes: existingVectors.get(l.id) };
-              }
-              return l;
-            });
-          }
-          if (parsed.activeLayerId) {
-            manifest.activeLayerId = parsed.activeLayerId;
-          }
-          replayedMutationsCount++;
-        } catch (err) {
-          console.warn('[RecoveryService] Failed to replay layer mutation entry:', err);
-        }
-      }
-    }
-
-    targetGrid.notifyChange(true);
-    return { manifest, replayedStrokesCount, replayedMutationsCount };
   }
 }
 

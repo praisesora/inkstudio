@@ -37,6 +37,16 @@ impl RectI32 {
     }
 
     #[inline]
+    pub const fn empty() -> Self {
+        Self {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        }
+    }
+
+    #[inline]
     pub const fn is_empty(&self) -> bool {
         self.width == 0 || self.height == 0
     }
@@ -49,6 +59,37 @@ impl RectI32 {
     #[inline]
     pub const fn bottom(&self) -> i32 {
         self.y + self.height as i32
+    }
+
+    #[inline]
+    pub fn union(self, other: Self) -> Self {
+        if self.is_empty() {
+            return other;
+        }
+        if other.is_empty() {
+            return self;
+        }
+        let x0 = self.x.min(other.x);
+        let y0 = self.y.min(other.y);
+        let x1 = self.right().max(other.right());
+        let y1 = self.bottom().max(other.bottom());
+        Self::new(x0, y0, (x1 - x0).max(0) as u32, (y1 - y0).max(0) as u32)
+    }
+
+    #[inline]
+    pub fn intersect(self, other: Self) -> Self {
+        if self.is_empty() || other.is_empty() {
+            return Self::empty();
+        }
+        let x0 = self.x.max(other.x);
+        let y0 = self.y.max(other.y);
+        let x1 = self.right().min(other.right());
+        let y1 = self.bottom().min(other.bottom());
+        if x1 <= x0 || y1 <= y0 {
+            Self::empty()
+        } else {
+            Self::new(x0, y0, (x1 - x0) as u32, (y1 - y0) as u32)
+        }
     }
 }
 
@@ -66,7 +107,8 @@ pub struct CowTileDelta {
     pub remote_epoch: u64,
 }
 
-/// Sparse virtual tile store for a single layer (raster tiles + non-destructive 8-bit mask tiles).
+/// Sparse virtual tile store for a single layer (raster tiles + non-destructive 8-bit mask tiles
+/// + lazily-allocated R16Float impasto 3D paint heightfield tiles).
 #[derive(Debug, Clone)]
 pub struct SparseLayerGrid {
     pub format: TileFormat,
@@ -79,9 +121,12 @@ pub struct SparseLayerGrid {
     /// LOD 0 sparse 8-bit mask tiles (`TileFormat::Grayscale8Bit`, `TileKind::Mask`).
     /// Tiles uniform at `mask_default_value` are omitted for 0-byte memory footprint.
     pub mask_tiles: HashMap<TileCoord, Arc<TileData>>,
+    /// Lazily-allocated LOD 0 sparse `R16Float` impasto 3D heightfield tiles
+    /// (`TileFormat::Height16Float`, `TileKind::ImpastoHeight`). Zero memory on non-impasto layers!
+    pub impasto_tiles: HashMap<TileCoord, Arc<TileData>>,
     /// Dirty mipmap tiles awaiting GPU compute downsample regeneration for LOD 1, 2, 3.
     pub dirty_lods: [HashSet<TileCoord>; 3],
-    /// Monotonic version counter bumped on any raster or mask mutation.
+    /// Monotonic version counter bumped on any raster, mask, or impasto mutation.
     pub layer_version: u64,
     /// Per-tile remote peer mutation epoch for collaborative conflict-aware selective undo.
     pub remote_epochs: HashMap<TileCoord, u64>,
@@ -101,6 +146,7 @@ impl SparseLayerGrid {
             has_mask: false,
             mask_default_value: 255,
             mask_tiles: HashMap::new(),
+            impasto_tiles: HashMap::new(),
             dirty_lods: [HashSet::new(), HashSet::new(), HashSet::new()],
             layer_version: allocate_tile_version(),
             remote_epochs: HashMap::new(),
@@ -115,6 +161,7 @@ impl SparseLayerGrid {
             has_mask: self.has_mask,
             mask_default_value: self.mask_default_value,
             mask_tiles: self.mask_tiles.clone(),
+            impasto_tiles: self.impasto_tiles.clone(),
             dirty_lods: self.dirty_lods.clone(),
             layer_version: allocate_tile_version(),
             remote_epochs: self.remote_epochs.clone(),
@@ -143,11 +190,62 @@ impl SparseLayerGrid {
         }
     }
 
+    /// Returns the union document-space bounding box covering all populated raster tiles.
+    pub fn tile_bounds(&self) -> Option<RectI32> {
+        let mut iter = self.tiles.keys();
+        let first = *iter.next()?;
+        let mut min_tx = first.tx;
+        let mut min_ty = first.ty;
+        let mut max_tx = first.tx;
+        let mut max_ty = first.ty;
+        for c in iter {
+            min_tx = min_tx.min(c.tx);
+            min_ty = min_ty.min(c.ty);
+            max_tx = max_tx.max(c.tx);
+            max_ty = max_ty.max(c.ty);
+        }
+        Some(RectI32::new(
+            min_tx * TILE_SIZE_I32,
+            min_ty * TILE_SIZE_I32,
+            ((max_tx - min_tx + 1) * TILE_SIZE_I32) as u32,
+            ((max_ty - min_ty + 1) * TILE_SIZE_I32) as u32,
+        ))
+    }
+
+    /// Returns all `TileCoord`s overlapped by a document-space rectangle.
+    pub fn tile_coords_for_rect(&self, rect: RectI32) -> Vec<TileCoord> {
+        if rect.is_empty() {
+            return Vec::new();
+        }
+        let tx0 = rect.x.div_euclid(TILE_SIZE_I32);
+        let ty0 = rect.y.div_euclid(TILE_SIZE_I32);
+        let tx1 = (rect.x + rect.width as i32 - 1).div_euclid(TILE_SIZE_I32);
+        let ty1 = (rect.y + rect.height as i32 - 1).div_euclid(TILE_SIZE_I32);
+        let mut out = Vec::with_capacity(((tx1 - tx0 + 1) * (ty1 - ty0 + 1)).max(0) as usize);
+        for ty in ty0..=ty1 {
+            for tx in tx0..=tx1 {
+                out.push(TileCoord::new(tx, ty));
+            }
+        }
+        out
+    }
+
+    /// Clears all raster tiles on this grid and marks all prior LOD ancestors dirty.
+    pub fn clear_all(&mut self) {
+        let prev: Vec<TileCoord> = self.tiles.keys().copied().collect();
+        self.tiles.clear();
+        for c in prev {
+            self.mark_lod_ancestors_dirty(c);
+        }
+        self.bump_version();
+    }
+
     #[inline]
     pub fn tile_map(&self, kind: TileKind) -> &HashMap<TileCoord, Arc<TileData>> {
         match kind {
             TileKind::Raster => &self.tiles,
             TileKind::Mask => &self.mask_tiles,
+            TileKind::ImpastoHeight => &self.impasto_tiles,
         }
     }
 
@@ -156,6 +254,7 @@ impl SparseLayerGrid {
         match kind {
             TileKind::Raster => &mut self.tiles,
             TileKind::Mask => &mut self.mask_tiles,
+            TileKind::ImpastoHeight => &mut self.impasto_tiles,
         }
     }
 
@@ -169,10 +268,99 @@ impl SparseLayerGrid {
         self.mask_tiles.get(&coord)
     }
 
+    #[inline]
+    pub fn get_impasto_tile(&self, coord: TileCoord) -> Option<&Arc<TileData>> {
+        self.impasto_tiles.get(&coord)
+    }
+
+    #[inline]
+    pub fn has_impasto(&self) -> bool {
+        !self.impasto_tiles.is_empty()
+    }
+
+    pub fn set_impasto_tile(&mut self, coord: TileCoord, tile: Arc<TileData>) {
+        self.impasto_tiles.insert(coord, tile);
+        self.bump_version();
+    }
+
+    pub fn remove_impasto_tile(&mut self, coord: TileCoord) -> Option<Arc<TileData>> {
+        let prev = self.impasto_tiles.remove(&coord);
+        if prev.is_some() {
+            self.bump_version();
+        }
+        prev
+    }
+
     pub fn set_tile(&mut self, coord: TileCoord, tile: Arc<TileData>) {
         self.tiles.insert(coord, tile);
         self.mark_lod_ancestors_dirty(coord);
         self.bump_version();
+    }
+
+    /// Commits a batch of GPU-composited `256×256` RGBA8 tiles directly into this sparse grid
+    /// with their exact matching GPU slot versions, building Copy-on-Write [`CowTileDelta`]s
+    /// against `before_snapshots` (captured lazily before the first dab touched each tile!).
+    ///
+    /// Returns `(deltas, cleared_coords)` where `cleared_coords` are tiles that became
+    /// completely transparent and were removed from the sparse grid.
+    pub fn apply_gpu_committed_tiles(
+        &mut self,
+        layer_id: &str,
+        committed: Vec<(TileCoord, Vec<u8>, u64)>,
+        before_snapshots: &HashMap<TileCoord, Option<Arc<TileData>>>,
+        mono_threshold: u8,
+    ) -> (Vec<CowTileDelta>, Vec<TileCoord>) {
+        let mut deltas = Vec::with_capacity(committed.len());
+        let mut cleared_coords = Vec::new();
+
+        for (coord, rgba8, gpu_ver) in committed {
+            let before = before_snapshots
+                .get(&coord)
+                .cloned()
+                .unwrap_or_else(|| self.tiles.get(&coord).cloned());
+            let raw = if self.format == TileFormat::Color32Bit {
+                rgba8
+            } else {
+                convert_tile_bytes(
+                    &rgba8,
+                    TileFormat::Color32Bit,
+                    self.format,
+                    mono_threshold,
+                    false,
+                )
+            };
+
+            let after = if is_raw_empty(self.format, &raw) {
+                self.tiles.remove(&coord);
+                cleared_coords.push(coord);
+                None
+            } else {
+                let mut td = TileData::from_raw_auto_compact(self.format, TileKind::Raster, raw);
+                // Preserve exact GPU atlas slot version so WgpuCompositor skips redundant re-upload!
+                td.version = gpu_ver;
+                let arc = Arc::new(td);
+                self.tiles.insert(coord, Arc::clone(&arc));
+                Some(arc)
+            };
+
+            self.mark_lod_ancestors_dirty(coord);
+            let remote_epoch = self.remote_epochs.get(&coord).copied().unwrap_or(0);
+            if before.is_some() || after.is_some() {
+                deltas.push(CowTileDelta {
+                    layer_id: layer_id.to_string(),
+                    kind: TileKind::Raster,
+                    coord,
+                    before,
+                    after,
+                    remote_epoch,
+                });
+            }
+        }
+
+        if !deltas.is_empty() {
+            self.bump_version();
+        }
+        (deltas, cleared_coords)
     }
 
     pub fn remove_tile(&mut self, coord: TileCoord) -> Option<Arc<TileData>> {
@@ -201,10 +389,147 @@ impl SparseLayerGrid {
     pub fn clear_raster(&mut self) {
         let coords: Vec<TileCoord> = self.tiles.keys().copied().collect();
         self.tiles.clear();
+        self.impasto_tiles.clear();
         for c in coords {
             self.mark_lod_ancestors_dirty(c);
         }
         self.bump_version();
+    }
+
+    /// Commits a batch of GPU-updated sparse `R16Float` impasto heightfield tiles (`131,072` bytes each)
+    /// into `self.impasto_tiles`, producing CoW [`CowTileDelta`]s for Undo/Redo.
+    pub fn apply_gpu_committed_impasto_tiles(
+        &mut self,
+        layer_id: &str,
+        committed: Vec<(TileCoord, Vec<u8>, u64)>,
+        before_snapshots: &HashMap<TileCoord, Option<Arc<TileData>>>,
+    ) -> (Vec<CowTileDelta>, Vec<TileCoord>) {
+        let mut deltas = Vec::with_capacity(committed.len());
+        let mut cleared_coords = Vec::new();
+
+        for (coord, r16f_bytes, gpu_ver) in committed {
+            let before = before_snapshots
+                .get(&coord)
+                .cloned()
+                .unwrap_or_else(|| self.impasto_tiles.get(&coord).cloned());
+
+            let after = if is_raw_empty(TileFormat::Height16Float, &r16f_bytes) {
+                self.impasto_tiles.remove(&coord);
+                cleared_coords.push(coord);
+                None
+            } else {
+                let mut td = TileData::from_raw_auto_compact(
+                    TileFormat::Height16Float,
+                    TileKind::ImpastoHeight,
+                    r16f_bytes,
+                );
+                td.version = gpu_ver;
+                let arc = Arc::new(td);
+                self.impasto_tiles.insert(coord, Arc::clone(&arc));
+                Some(arc)
+            };
+
+            let remote_epoch = self.remote_epochs.get(&coord).copied().unwrap_or(0);
+            if before.is_some() || after.is_some() {
+                deltas.push(CowTileDelta {
+                    layer_id: layer_id.to_string(),
+                    kind: TileKind::ImpastoHeight,
+                    coord,
+                    before,
+                    after,
+                    remote_epoch,
+                });
+            }
+        }
+
+        if !deltas.is_empty() {
+            self.bump_version();
+        }
+        (deltas, cleared_coords)
+    }
+
+    /// Commits a batch of GPU-composited `256×256` RGBA8 mask-mode stroke tiles directly into
+    /// `self.mask_tiles` (`Grayscale8Bit`, `TileKind::Mask`), producing CoW [`CowTileDelta`]s.
+    pub fn apply_gpu_committed_mask_tiles(
+        &mut self,
+        layer_id: &str,
+        committed: Vec<(TileCoord, Vec<u8>, u64)>,
+        before_snapshots: &HashMap<TileCoord, Option<Arc<TileData>>>,
+    ) -> (Vec<CowTileDelta>, Vec<TileCoord>) {
+        let mut deltas = Vec::with_capacity(committed.len());
+        let mut cleared_coords = Vec::new();
+        self.has_mask = true;
+
+        for (coord, rgba8, gpu_ver) in committed {
+            let before = before_snapshots
+                .get(&coord)
+                .cloned()
+                .unwrap_or_else(|| self.mask_tiles.get(&coord).cloned());
+            let mut mask8 = vec![0u8; BYTES_8BIT];
+            // Mask tiles carry luminance in R/G/B and alpha in A (`lum * alpha / 255` or R channel).
+            super::format::pack_rgba8_to_mask8(&rgba8, &mut mask8);
+
+            let is_default = mask8.iter().all(|&b| b == self.mask_default_value);
+            let after = if is_default {
+                self.mask_tiles.remove(&coord);
+                cleared_coords.push(coord);
+                None
+            } else {
+                let mut td = TileData::from_raw_auto_compact(
+                    TileFormat::Grayscale8Bit,
+                    TileKind::Mask,
+                    mask8,
+                );
+                td.version = gpu_ver;
+                let arc = Arc::new(td);
+                self.mask_tiles.insert(coord, Arc::clone(&arc));
+                Some(arc)
+            };
+
+            let remote_epoch = self.remote_epochs.get(&coord).copied().unwrap_or(0);
+            if before.is_some() || after.is_some() {
+                deltas.push(CowTileDelta {
+                    layer_id: layer_id.to_string(),
+                    kind: TileKind::Mask,
+                    coord,
+                    before,
+                    after,
+                    remote_epoch,
+                });
+            }
+        }
+
+        if !deltas.is_empty() {
+            self.bump_version();
+        }
+        (deltas, cleared_coords)
+    }
+
+    /// Reads a single `R16Float` impasto height sample (`0.0` if unallocated) at document `(x, y)`.
+    pub fn get_impasto_height_f32(
+        &self,
+        x: i32,
+        y: i32,
+        scratch: Option<&dyn ScratchBackend>,
+    ) -> f32 {
+        let tx = pixel_to_tile_coord(x, 0);
+        let ty = pixel_to_tile_coord(y, 0);
+        let Some(tile) = self.impasto_tiles.get(&TileCoord::new(tx, ty)) else {
+            return 0.0;
+        };
+        if let TileStorage::SolidColor { rgba16f, .. } = tile.storage {
+            return half::f16::from_bits(rgba16f[0]).to_f32();
+        }
+        let lx = (x - tx * TILE_SIZE_I32) as usize;
+        let ly = (y - ty * TILE_SIZE_I32) as usize;
+        let Ok(raw) = tile.materialize_raw(scratch) else {
+            return 0.0;
+        };
+        let off = (ly * TILE_SIZE + lx) * 2;
+        if off + 1 >= raw.len() {
+            return 0.0;
+        }
+        half::f16::from_bits(u16::from_le_bytes([raw[off], raw[off + 1]])).to_f32()
     }
 
     /// Initializes a non-destructive 8-bit layer mask (`default_value = 255` for reveal-all
@@ -318,6 +643,12 @@ impl SparseLayerGrid {
                     u16::from_le_bytes([raw[off + 6], raw[off + 7]]),
                 ];
                 super::format::f16_pixel_to_rgba8(px)
+            }
+            TileFormat::Height16Float => {
+                let off = (ly * TILE_SIZE + lx) * 2;
+                let h = half::f16::from_bits(u16::from_le_bytes([raw[off], raw[off + 1]])).to_f32();
+                let g = (h.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                [g, g, g, if h.abs() > 1e-5 { 255 } else { 0 }]
             }
         }
     }
@@ -452,6 +783,13 @@ impl SparseLayerGrid {
                             rgba8_to_rgba16f(&work_rgba, &mut out);
                             out
                         }
+                        TileFormat::Height16Float => convert_tile_bytes(
+                            &work_rgba,
+                            TileFormat::Color32Bit,
+                            TileFormat::Height16Float,
+                            mono_threshold,
+                            false,
+                        ),
                     };
                     self.tiles.insert(
                         coord,
@@ -789,6 +1127,13 @@ impl SparseLayerGrid {
                     self.mask_tiles.insert(delta.coord, Arc::clone(tile));
                 } else {
                     self.mask_tiles.remove(&delta.coord);
+                }
+            }
+            TileKind::ImpastoHeight => {
+                if let Some(tile) = target {
+                    self.impasto_tiles.insert(delta.coord, Arc::clone(tile));
+                } else {
+                    self.impasto_tiles.remove(&delta.coord);
                 }
             }
         }

@@ -1,51 +1,15 @@
 import { describe, it, expect } from 'vitest';
 import {
-  LayerPixelSampler,
-  PaintReservoir,
+  SPECTRAL_STATE_SIZE,
+  encodePigmentOverWhiteOut,
   mixSubtractivePigments,
   mixPigmentsWithStrength,
   mixPigmentRgbOut,
   parseColorToRgb,
-} from '../colorMixingEngine';
-import {
-  SPECTRAL_PIGMENT_GLSL,
-  SPECTRAL_STATE_SIZE,
-  encodePigmentOverWhiteOut,
   spectralStateToSrgbOut,
   srgbToSpectralStateOut,
-} from '../spectralPigmentEngine';
-import {
-  DEFAULT_RETOUCH_SETTINGS,
-  applyRetouchStrokeSegment,
-  createRetouchStrokeSession,
-} from '../retouchEngine';
-import { sampleGradientStops, ParsedRgbaStop } from '../gradientEngine';
+} from '../pigmentMath';
 import { buildPigmentPreviewGradient } from '../../components/PigmentBlendControl';
-import { SparseTileGrid } from '../tileEngine';
-
-function fillRectRgba(
-  grid: SparseTileGrid,
-  layerId: string,
-  x: number,
-  y: number,
-  w: number,
-  h: number,
-  r: number,
-  g: number,
-  b: number,
-  a: number
-) {
-  grid.setLayerFormat(layerId, 'color-32bit');
-  const data = new Uint8ClampedArray(w * h * 4);
-  for (let i = 0; i < w * h; i++) {
-    const o = i * 4;
-    data[o] = r;
-    data[o + 1] = g;
-    data[o + 2] = b;
-    data[o + 3] = a;
-  }
-  grid.writeImageData(layerId, { data, width: w, height: h }, x, y, 'color-32bit', true);
-}
 
 function compositeOverWhite(px: readonly [number, number, number, number]): [number, number, number] {
   const a = px[3] / 255;
@@ -75,10 +39,9 @@ describe('Physical Kubelka-Munk Pigment Blending Engine', () => {
     }
   });
 
-  it('dilutes dark pigments over white into luminous cerulean, rose-magenta, turquoise, royal blue & violet (vs dull slate/gray in Regular RGB)', () => {
+  it('dilutes dark pigments over white into luminous cerulean, rose-magenta, turquoise, royal blue & violet', () => {
     const white = { r: 255, g: 255, b: 255 };
 
-    // Phthalo Blue + White -> electric cerulean blue
     const phthaloBlue = { r: 13, g: 27, b: 68 };
     const pbPig = mixSubtractivePigments(phthaloBlue, white, 0.5);
     const pbReg = mixPigmentsWithStrength(phthaloBlue, white, 0.5, 0);
@@ -86,7 +49,6 @@ describe('Physical Kubelka-Munk Pigment Blending Engine', () => {
     expect(pbPig.g - pbPig.r).toBeGreaterThan(60);
     expect(pbReg.b - pbReg.r).toBeLessThan(35);
 
-    // Quinacridone Magenta + White -> vivid rose-magenta
     const quinMagenta = { r: 128, g: 2, b: 46 };
     const qmPig = mixSubtractivePigments(quinMagenta, white, 0.5);
     const qmReg = mixPigmentsWithStrength(quinMagenta, white, 0.5, 0);
@@ -94,7 +56,6 @@ describe('Physical Kubelka-Munk Pigment Blending Engine', () => {
     expect(qmPig.b - qmPig.g).toBeGreaterThan(55);
     expect(qmReg.b - qmReg.g).toBeLessThan(30);
 
-    // Phthalo Green + White -> vibrant turquoise-teal
     const phthaloGreen = { r: 0, g: 60, b: 50 };
     const pgPig = mixSubtractivePigments(phthaloGreen, white, 0.5);
     const pgReg = mixPigmentsWithStrength(phthaloGreen, white, 0.5, 0);
@@ -102,12 +63,10 @@ describe('Physical Kubelka-Munk Pigment Blending Engine', () => {
     expect(pgPig.b - pgPig.r).toBeGreaterThan(60);
     expect(pgReg.g - pgReg.r).toBeLessThan(35);
 
-    // Ultramarine + White -> bright royal blue
     const ultramarine = { r: 25, g: 0, b: 89 };
     const umPig = mixSubtractivePigments(ultramarine, white, 0.5);
     expect(umPig.b - umPig.r).toBeGreaterThan(90);
 
-    // Cobalt Violet + White -> vibrant magenta-violet
     const cobaltViolet = { r: 78, g: 0, b: 66 };
     const cvPig = mixSubtractivePigments(cobaltViolet, white, 0.5);
     expect(cvPig.r - cvPig.g).toBeGreaterThan(75);
@@ -158,7 +117,6 @@ describe('Physical Kubelka-Munk Pigment Blending Engine', () => {
       expect(Math.abs(out.b - c.b)).toBeLessThan(1.5);
     }
 
-    // Strength 0 reproduces exact linear RGB
     mixPigmentRgbOut(0, 33, 133, 252, 211, 0, 0.5, 0, out);
     expect(out.r).toBeCloseTo(126, 0);
     expect(out.g).toBeCloseTo(122, 0);
@@ -186,7 +144,7 @@ describe('Physical Kubelka-Munk Pigment Blending Engine', () => {
     }
   });
 
-  it('encodes and decodes 12-float spectral Kubelka-Munk state accurately with pure analytical GLSL (zero LUT)', () => {
+  it('encodes and decodes 12-float spectral Kubelka-Munk state accurately', () => {
     const state = new Float32Array(SPECTRAL_STATE_SIZE);
     const out = { r: 0, g: 0, b: 0 };
     const samples = [
@@ -200,300 +158,12 @@ describe('Physical Kubelka-Munk Pigment Blending Engine', () => {
 
     for (const [r, g, b] of samples) {
       srgbToSpectralStateOut(r, g, b, state, 0);
-      expect(state[8]).toBeGreaterThan(0); // positive scattering S
+      expect(state[8]).toBeGreaterThan(0);
       spectralStateToSrgbOut(state, 0, out);
       expect(Math.abs(out.r - r)).toBeLessThan(1.0);
       expect(Math.abs(out.g - g)).toBeLessThan(1.0);
       expect(Math.abs(out.b - b)).toBeLessThan(1.0);
     }
-
-    expect(SPECTRAL_PIGMENT_GLSL).toContain('mixPigmentsGpu');
-    expect(SPECTRAL_PIGMENT_GLSL).not.toContain('sampler2D');
-    expect(SPECTRAL_PIGMENT_GLSL).not.toContain('textureLod');
-  });
-
-  it('compositeStrokeToTiles blends glazing strokes in pigment space and supports Regular vs Pigment on the same layer', () => {
-    const grid = new SparseTileGrid();
-    const layerId = 'layer-glaze';
-
-    // 1. Opaque Cobalt Blue base on left & right; glaze 50% Hansa Yellow over both
-    fillRectRgba(grid, layerId, 0, 0, 64, 32, 0, 33, 133, 255);
-    const yellowDab = new Uint8ClampedArray(20 * 20 * 4);
-    for (let i = 0; i < yellowDab.length; i += 4) {
-      yellowDab[i] = 252;
-      yellowDab[i + 1] = 211;
-      yellowDab[i + 2] = 0;
-      yellowDab[i + 3] = 255;
-    }
-
-    // Left: Regular RGB (pigmentStrength = 0)
-    grid.compositeStrokeToTiles({
-      layerId,
-      strokeData: { data: yellowDab, width: 20, height: 20 },
-      destX: 4,
-      destY: 4,
-      format: 'color-32bit',
-      compositeOp: 'source-over',
-      opacity: 0.5,
-      pigmentStrength: 0,
-      pigmentWhiteGround: true,
-    });
-    // Right: Pigment (pigmentStrength = 1.0)
-    grid.compositeStrokeToTiles({
-      layerId,
-      strokeData: { data: yellowDab, width: 20, height: 20 },
-      destX: 36,
-      destY: 4,
-      format: 'color-32bit',
-      compositeOp: 'source-over',
-      opacity: 0.5,
-      pigmentStrength: 1.0,
-      pigmentWhiteGround: true,
-    });
-
-    const regPx = grid.getPixelRGBA(layerId, 12, 12);
-    const pigPx = grid.getPixelRGBA(layerId, 44, 12);
-    const regGreenDom = regPx[1] - Math.max(regPx[0], regPx[2]);
-    const pigGreenDom = pigPx[1] - Math.max(pigPx[0], pigPx[2]);
-    expect(regGreenDom).toBeLessThan(10); // muddy olive-gray in regular RGB
-    expect(pigGreenDom).toBeGreaterThan(60); // vibrant green in pigment mode
-
-    // 2. Transparent region over white paper: 50% Phthalo Blue (Regular left vs Pigment right)
-    const navyDab = new Uint8ClampedArray(20 * 20 * 4);
-    for (let i = 0; i < navyDab.length; i += 4) {
-      navyDab[i] = 13;
-      navyDab[i + 1] = 27;
-      navyDab[i + 2] = 68;
-      navyDab[i + 3] = 255;
-    }
-    grid.compositeStrokeToTiles({
-      layerId,
-      strokeData: { data: navyDab, width: 20, height: 20 },
-      destX: 4,
-      destY: 60,
-      format: 'color-32bit',
-      compositeOp: 'source-over',
-      opacity: 0.5,
-      pigmentStrength: 0,
-      pigmentWhiteGround: true,
-    });
-    grid.compositeStrokeToTiles({
-      layerId,
-      strokeData: { data: navyDab, width: 20, height: 20 },
-      destX: 36,
-      destY: 60,
-      format: 'color-32bit',
-      compositeOp: 'source-over',
-      opacity: 0.5,
-      pigmentStrength: 1.0,
-      pigmentWhiteGround: true,
-    });
-
-    const regOverWhite = compositeOverWhite(grid.getPixelRGBA(layerId, 12, 68));
-    const pigOverWhite = compositeOverWhite(grid.getPixelRGBA(layerId, 44, 68));
-    expect(regOverWhite[2] - regOverWhite[0]).toBeLessThan(35); // slate gray
-    expect(pigOverWhite[2] - pigOverWhite[0]).toBeGreaterThan(130); // luminous cerulean
-
-    // 3. Multi-pass translucent layering over transparent white paper (two 25% passes of Phthalo Blue)
-    for (let pass = 0; pass < 2; pass++) {
-      grid.compositeStrokeToTiles({
-        layerId,
-        strokeData: { data: navyDab, width: 20, height: 20 },
-        destX: 36,
-        destY: 96,
-        format: 'color-32bit',
-        compositeOp: 'source-over',
-        opacity: 0.25,
-        pigmentStrength: 1.0,
-        pigmentWhiteGround: true,
-      });
-    }
-    const twoPassOverWhite = compositeOverWhite(grid.getPixelRGBA(layerId, 44, 104));
-    expect(twoPassOverWhite[2] - twoPassOverWhite[0]).toBeGreaterThan(130); // stays electric cerulean across passes
-  });
-
-  it('LayerPixelSampler and PaintReservoir average and mix Blue | Yellow in pigment latent space (vs muddy gray in Regular mode)', () => {
-    const grid = new SparseTileGrid();
-    const layerId = 'layer-sampler-pigment';
-    fillRectRgba(grid, layerId, 0, 0, 64, 128, 0, 33, 133, 255);
-    fillRectRgba(grid, layerId, 64, 0, 64, 128, 252, 211, 0, 255);
-
-    const sampler = new LayerPixelSampler({ width: 128, height: 128 }, layerId, grid);
-
-    // 1. Neighborhood sampling across the Blue | Yellow seam
-    const pigSample = sampler.sampleColor(64, 64, 16, true);
-    const regSample = sampler.sampleColor(64, 64, 16, false);
-    const pigSampleGreen = pigSample.g - Math.max(pigSample.r, pigSample.b);
-    const regSampleGreen = regSample.g - Math.max(regSample.r, regSample.b);
-    expect(pigSampleGreen).toBeGreaterThan(50);
-    expect(pigSampleGreen).toBeGreaterThan(regSampleGreen + 40);
-
-    // 2. PaintReservoir mixing Yellow brush over Blue canvas across stroke travel
-    const pigRes = new PaintReservoir('#fcd300');
-    const regRes = new PaintReservoir('#fcd300');
-    const blueCanvas = { r: 0, g: 33, b: 133, a: 1 };
-    let pigMixed = pigRes.mixWithCanvas(blueCanvas, 0.35, 0.7, 0.7, 'blend', 0.6, 0.85, 8, true, false, 1.0);
-    let regMixed = regRes.mixWithCanvas(blueCanvas, 0.35, 0.7, 0.7, 'blend', 0.6, 0.85, 8, false, false, 0.0);
-    for (let step = 0; step < 5; step++) {
-      pigMixed = pigRes.mixWithCanvas(blueCanvas, 0.35, 0.7, 0.7, 'blend', 0.6, 0.85, 8, true, false, 1.0);
-      regMixed = regRes.mixWithCanvas(blueCanvas, 0.35, 0.7, 0.7, 'blend', 0.6, 0.85, 8, false, false, 0.0);
-    }
-    const pigResGreen = pigMixed.g - Math.max(pigMixed.r, pigMixed.b);
-    const regResGreen = regMixed.g - Math.max(regMixed.r, regMixed.b);
-    expect(pigResGreen).toBeGreaterThan(55);
-    expect(pigResGreen).toBeGreaterThan(regResGreen + 45);
-
-    // 3. depositDab updates in-memory sampler in pigment space
-    sampler.depositDab(20, 20, 8, 252, 211, 0, 0.5, 1.0);
-    const deposited = sampler.sampleColor(20, 20, 2, true);
-    expect(deposited.g - Math.max(deposited.r, deposited.b)).toBeGreaterThan(45);
-  });
-
-  it('Retouch Smudge produces vibrant Green across Blue|Yellow and luminous Cerulean when dragging Phthalo Blue onto transparent white paper', () => {
-    const runSmudge = (pigmentBlending: boolean) => {
-      const grid = new SparseTileGrid();
-      const dims = { width: 128, height: 128 };
-      const layerId = 'layer-pigment-smudge';
-      fillRectRgba(grid, layerId, 0, 0, 64, 128, 0, 120, 255, 255);
-      fillRectRgba(grid, layerId, 64, 0, 64, 128, 255, 240, 0, 255);
-
-      const session = createRetouchStrokeSession({
-        mode: 'smudge',
-        layerId,
-        targetFormat: 'color-32bit',
-        alphaLock: false,
-        dimensions: dims,
-        selectionMask: null,
-      });
-      const settings = {
-        ...DEFAULT_RETOUCH_SETTINGS,
-        mode: 'smudge' as const,
-        size: 32,
-        strength: 75,
-        hardness: 70,
-        usePressure: false,
-        pigmentBlending,
-        pigmentStrength: 100,
-      };
-
-      applyRetouchStrokeSegment({ grid, session, pt: { x: 48, y: 64 }, pressure: 1, settings, primaryColor: '#000000' });
-      applyRetouchStrokeSegment({ grid, session, pt: { x: 76, y: 64 }, pressure: 1, settings, primaryColor: '#000000' });
-
-      let maxGreenDom = -999;
-      for (let x = 64; x <= 90; x++) {
-        const px = grid.getPixelRGBA(layerId, x, 64);
-        const dom = px[1] - Math.max(px[0], px[2]);
-        if (dom > maxGreenDom) maxGreenDom = dom;
-      }
-      return maxGreenDom;
-    };
-
-    const pigGreenDom = runSmudge(true);
-    const regGreenDom = runSmudge(false);
-    expect(pigGreenDom).toBeGreaterThan(40);
-    expect(pigGreenDom).toBeGreaterThan(regGreenDom + 25);
-
-    // Dragging dark Phthalo Blue into empty transparent pixels over white ground
-    const runDarkSmudgeToWhite = (pigmentBlending: boolean) => {
-      const grid = new SparseTileGrid();
-      const dims = { width: 128, height: 128 };
-      const layerId = 'layer-navy-smudge';
-      fillRectRgba(grid, layerId, 0, 0, 48, 128, 13, 27, 68, 255);
-
-      const session = createRetouchStrokeSession({
-        mode: 'smudge',
-        layerId,
-        targetFormat: 'color-32bit',
-        alphaLock: false,
-        pigmentWhiteGround: true,
-        dimensions: dims,
-        selectionMask: null,
-      });
-      const settings = {
-        ...DEFAULT_RETOUCH_SETTINGS,
-        mode: 'smudge' as const,
-        size: 30,
-        strength: 65,
-        hardness: 60,
-        usePressure: false,
-        pigmentBlending,
-        pigmentStrength: 100,
-      };
-
-      applyRetouchStrokeSegment({ grid, session, pt: { x: 32, y: 64 }, pressure: 1, settings, primaryColor: '#000000' });
-      applyRetouchStrokeSegment({ grid, session, pt: { x: 74, y: 64 }, pressure: 1, settings, primaryColor: '#000000' });
-
-      let maxBlueChroma = 0;
-      for (let x = 50; x <= 74; x++) {
-        const px = grid.getPixelRGBA(layerId, x, 64);
-        if (px[3] > 20 && px[3] < 240) {
-          const [vr, , vb] = compositeOverWhite(px);
-          maxBlueChroma = Math.max(maxBlueChroma, vb - vr);
-        }
-      }
-      return maxBlueChroma;
-    };
-
-    const pigCerulean = runDarkSmudgeToWhite(true);
-    const regSlate = runDarkSmudgeToWhite(false);
-    expect(pigCerulean).toBeGreaterThan(100);
-    expect(pigCerulean).toBeGreaterThan(regSlate + 60);
-  });
-
-  it('Retouch Blur produces vibrant Green across a Blue | Yellow seam via 12-channel spectral Kubelka-Munk convolution', () => {
-    const runBlur = (pigmentBlending: boolean) => {
-      const grid = new SparseTileGrid();
-      const dims = { width: 128, height: 128 };
-      const layerId = 'layer-pigment-blur';
-      fillRectRgba(grid, layerId, 0, 0, 64, 128, 0, 110, 255, 255);
-      fillRectRgba(grid, layerId, 64, 0, 64, 128, 255, 242, 0, 255);
-
-      const session = createRetouchStrokeSession({
-        mode: 'blur',
-        layerId,
-        targetFormat: 'color-32bit',
-        alphaLock: false,
-        dimensions: dims,
-        selectionMask: null,
-      });
-      const settings = {
-        ...DEFAULT_RETOUCH_SETTINGS,
-        mode: 'blur' as const,
-        size: 36,
-        strength: 100,
-        hardness: 80,
-        usePressure: false,
-        pigmentBlending,
-        pigmentStrength: 100,
-      };
-
-      applyRetouchStrokeSegment({ grid, session, pt: { x: 64, y: 64 }, pressure: 1, settings, primaryColor: '#000000' });
-      return grid.getPixelRGBA(layerId, 64, 64);
-    };
-
-    const pigPx = runBlur(true);
-    const regPx = runBlur(false);
-
-    const pigGreenDom = pigPx[1] - Math.max(pigPx[0], pigPx[2]);
-    const regGreenDom = regPx[1] - Math.max(regPx[0], regPx[2]);
-    expect(pigGreenDom).toBeGreaterThan(45);
-    expect(pigGreenDom).toBeGreaterThan(regGreenDom + 35);
-  });
-
-  it('Gradient stop sampling blends Blue -> Yellow through Green when pigmentBlending is enabled', () => {
-    const stops: ParsedRgbaStop[] = [
-      { offset: 0, r: 0, g: 120, b: 255, a: 255 },
-      { offset: 1, r: 255, g: 244, b: 0, a: 255 },
-    ];
-    const regOut: [number, number, number, number] = [0, 0, 0, 0];
-    const pigOut: [number, number, number, number] = [0, 0, 0, 0];
-
-    sampleGradientStops(stops, 0.5, 'clamp', false, regOut, false);
-    sampleGradientStops(stops, 0.5, 'clamp', false, pigOut, true);
-
-    expect(pigOut[1]).toBeGreaterThan(pigOut[0] + 50);
-    expect(pigOut[1]).toBeGreaterThan(pigOut[2] + 50);
-    expect(Math.abs(regOut[0] - regOut[2])).toBeLessThan(2);
   });
 
   it('PigmentBlendControl preview gradient visually distinguishes Regular vs Pigment midpoints', () => {

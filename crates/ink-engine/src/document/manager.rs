@@ -30,6 +30,8 @@ pub struct DocumentManager {
     active_doc_id: Option<DocumentId>,
     memory: TieredMemoryManager,
     frustum: Option<ViewportFrustum>,
+    /// Shared cross-document RGBA8 selection clipboard (for Copy / Cut / Paste).
+    pub clipboard: Option<crate::selection::SelectionClipboard>,
 }
 
 impl Default for DocumentManager {
@@ -48,6 +50,7 @@ impl DocumentManager {
             active_doc_id: None,
             memory: TieredMemoryManager::new(config, scratch),
             frustum: None,
+            clipboard: None,
         }
     }
 
@@ -183,6 +186,15 @@ impl DocumentManager {
                                 tile,
                             });
                         }
+                        for (&coord, tile) in &mut layer.grid.impasto_tiles {
+                            slots.push(ManagedTileSlot {
+                                doc_id: pid.as_str(),
+                                layer_id: lid,
+                                kind: TileKind::ImpastoHeight,
+                                coord,
+                                tile,
+                            });
+                        }
                     }
                     let _ = self.memory.compress_all_to_lz4(slots);
                 }
@@ -259,6 +271,15 @@ impl DocumentManager {
                         tile,
                     });
                 }
+                for (&coord, tile) in &mut layer.grid.impasto_tiles {
+                    slots.push(ManagedTileSlot {
+                        doc_id: did,
+                        layer_id: lid,
+                        kind: TileKind::ImpastoHeight,
+                        coord,
+                        tile,
+                    });
+                }
             }
         }
         self.memory.enforce_budget(slots, &ctx)
@@ -292,6 +313,15 @@ impl DocumentManager {
                         doc_id: did,
                         layer_id: lid,
                         kind: TileKind::Mask,
+                        coord,
+                        tile,
+                    });
+                }
+                for (&coord, tile) in &mut layer.grid.impasto_tiles {
+                    slots.push(ManagedTileSlot {
+                        doc_id: did,
+                        layer_id: lid,
+                        kind: TileKind::ImpastoHeight,
                         coord,
                         tile,
                     });

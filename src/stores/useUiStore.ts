@@ -18,8 +18,8 @@ import {
 } from '../types/appearance';
 import { CanvasDimensions, FilterType } from '../types/editor';
 import { CrashedSessionInfo } from '../services/recoveryService';
-import { TonalCorrectionType, ProcessingBounds, TileHistogramMap } from '../utils/tonalEngine';
-import type { TileSnapshotEntry } from '../utils/tileEngine';
+import { TonalCorrectionType, ProcessingBounds, TileHistogramMap } from '../utils/toolConfigs';
+import type { TileSnapshotEntry } from '../utils/tauriEnv';
 import { performanceManager } from '../utils/performanceManager';
 import { applyInterfaceScale, clampInterfaceScale } from '../utils/interfaceScale';
 import { applyAppearanceToDocument } from '../utils/themeEngine';

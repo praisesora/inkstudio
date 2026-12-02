@@ -25,7 +25,8 @@ describe('nativeEngineBridge', () => {
 
     expect(classifyNativeTool('brush')).toBe('brush');
     expect(classifyNativeTool('eraser')).toBe('eraser');
-    expect(classifyNativeTool('liquify')).toBe('other');
+    expect(classifyNativeTool('liquify')).toBe('liquify');
+    expect(classifyNativeTool('frame')).toBe('other');
   });
 
   it('parses hex and rgb/rgba CSS color strings to normalized RGBA floats', () => {

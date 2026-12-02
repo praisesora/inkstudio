@@ -3,13 +3,10 @@ import {
   BYTES_1BIT,
   BYTES_8BIT,
   BYTES_32BIT,
-  SparseTileGrid,
   TILE_PIXELS,
   TileFormat,
-  allocateTileVersion,
   getTileByteSize,
-  parseTileKey,
-} from './tileEngine';
+} from './tauriEnv';
 
 /**
  * Spatial/neighborhood raster operations whose partial pixel-level inversion around
@@ -318,156 +315,6 @@ export function resolveContestedTileDelta(
     appliedPixels,
     overlappedPixels,
     skippedNonInvertible: false,
-  };
-}
-
-export interface ConflictAwareTileApplyResult {
-  appliedDeltas: TileDelta[];
-  contestedTileCount: number;
-  preservedPeerEdits: boolean;
-  skippedNonInvertibleCount: number;
-  totalAppliedPixels: number;
-  totalOverlappedPixels: number;
-  conflictNotice?: string;
-}
-
-function writeTileBytesToGrid(
-  grid: SparseTileGrid,
-  layerId: string,
-  tileX: number,
-  tileY: number,
-  format: TileFormat,
-  nextData: Uint8Array | null
-): void {
-  if (!nextData) {
-    grid.deleteTile(layerId, tileX, tileY, 0);
-    return;
-  }
-
-  const memoryManager = grid.getMemoryManager();
-  let tile = grid.getTile(layerId, tileX, tileY, 0);
-  if (!tile) {
-    tile = grid.getOrCreateTile(layerId, tileX, tileY, format, 0);
-  }
-  if (!tile.data || tile.data.byteLength !== nextData.byteLength) {
-    if (tile.data) {
-      memoryManager?.notifyTileFreed(tile);
-    }
-    tile.data = new Uint8Array(nextData.length);
-    memoryManager?.notifyTileAllocated(tile);
-  }
-  tile.data.set(nextData);
-  tile.solidColorU32 = undefined;
-  tile.format = format;
-  grid.setLayerFormat(layerId, format);
-  tile.dirty = true;
-  tile.version = allocateTileVersion();
-  grid.markLodAncestorsDirty(layerId, tileX, tileY);
-  grid.bumpLayerVersion(layerId);
-}
-
-/**
- * Applies a history item's tile deltas with per-tile remote-epoch & pixel-integrity guards.
- * Uncontested tiles take the fast full-snapshot path; contested tiles merge safely so
- * another peer's concurrent edits on the same tile are never silently overwritten.
- */
-export function applyConflictAwareTileDeltas(
-  grid: SparseTileGrid,
-  deltas: TileDelta[],
-  direction: 'undo' | 'redo',
-  options?: {
-    actionType?: HistoryActionType;
-    recordedRemoteEpochs?: Record<string, number>;
-  }
-): ConflictAwareTileApplyResult {
-  const isNonInvertible = isNonInvertibleCollabAction(options?.actionType);
-  const appliedDeltas: TileDelta[] = [];
-  let contestedTileCount = 0;
-  let preservedPeerEdits = false;
-  let skippedNonInvertibleCount = 0;
-  let totalAppliedPixels = 0;
-  let totalOverlappedPixels = 0;
-
-  for (let i = 0; i < deltas.length; i++) {
-    const delta = deltas[i];
-    const { layerId, tileX, tileY } = parseTileKey(delta.key);
-    const recordedEpoch =
-      options?.recordedRemoteEpochs?.[delta.key] ?? delta.remoteEpoch ?? 0;
-    const currentEpoch = grid.getTileRemoteEpoch(delta.key);
-    const tile = grid.getTile(layerId, tileX, tileY, 0);
-    const currentData = tile?.data ?? null;
-    const currentFormat = tile ? tile.format : null;
-    const expectedCurrent =
-      direction === 'undo' ? delta.afterData ?? null : delta.beforeData ?? null;
-    const targetData =
-      direction === 'undo' ? delta.beforeData ?? null : delta.afterData ?? null;
-
-    const isContested =
-      currentEpoch > recordedEpoch ||
-      (currentFormat !== null && currentFormat !== delta.format) ||
-      !tileBytesEqual(currentData, expectedCurrent);
-
-    if (!isContested) {
-      writeTileBytesToGrid(grid, layerId, tileX, tileY, delta.format, targetData);
-      appliedDeltas.push(delta);
-      continue;
-    }
-
-    contestedTileCount++;
-    const resolved = resolveContestedTileDelta(
-      delta,
-      currentData,
-      currentFormat,
-      direction,
-      isNonInvertible
-    );
-
-    totalAppliedPixels += resolved.appliedPixels;
-    totalOverlappedPixels += resolved.overlappedPixels;
-    if (resolved.overlappedPixels > 0 || resolved.skippedNonInvertible) {
-      preservedPeerEdits = true;
-    }
-    if (resolved.skippedNonInvertible) {
-      skippedNonInvertibleCount++;
-    }
-
-    if (resolved.action === 'delete') {
-      writeTileBytesToGrid(grid, layerId, tileX, tileY, delta.format, null);
-      appliedDeltas.push(delta);
-    } else if (resolved.action === 'replace' && resolved.nextData) {
-      writeTileBytesToGrid(grid, layerId, tileX, tileY, delta.format, resolved.nextData);
-      appliedDeltas.push(delta);
-    }
-    // When resolved.action === 'skip', leave current tile untouched and omit from appliedDeltas.
-  }
-
-  if (appliedDeltas.length > 0) {
-    grid.notifyChange();
-  }
-
-  let conflictNotice: string | undefined;
-  if (preservedPeerEdits) {
-    if (appliedDeltas.length === 0) {
-      conflictNotice =
-        direction === 'undo'
-          ? "Preserved another artist's newer edits on overlapping area"
-          : "Preserved another artist's newer edits on overlapping area during redo";
-    } else {
-      conflictNotice =
-        direction === 'undo'
-          ? "Undid your edit while preserving another artist's overlapping work"
-          : "Redid your edit while preserving another artist's overlapping work";
-    }
-  }
-
-  return {
-    appliedDeltas,
-    contestedTileCount,
-    preservedPeerEdits,
-    skippedNonInvertibleCount,
-    totalAppliedPixels,
-    totalOverlappedPixels,
-    conflictNotice,
   };
 }
 

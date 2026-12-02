@@ -5,7 +5,7 @@ import {
   CspSubTip,
   DEFAULT_BRUSH_DYNAMICS,
 } from '../types/editor';
-import { CSP_PRESSURE_CURVE_PRESETS } from '../engine/BrushEngine';
+import { CSP_PRESSURE_CURVE_PRESETS } from './brushMath';
 import {
   generateRealGPenTip,
   generateRoughPenRibbonTip,

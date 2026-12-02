@@ -1,17 +1,11 @@
 import { useCallback } from 'react';
-import {
-  CanvasDimensions,
-  LayerItem,
-  hasTileBackedLayer,
-} from '../../types/editor';
+import { CanvasDimensions, LayerItem } from '../../types/editor';
 import {
   LayerClearableField,
   LayerMaskDataMessage,
   WireLayerItem,
 } from '../../types/multiplayer';
-import { createCanvasThumbnail, get2DContext } from '../../utils/canvasUtils';
 import {
-  applyMaskDataToCanvas,
   applyRemoteLayerPatch,
   areVectorStrokesEqual,
   deepEqualWireValue,
@@ -19,75 +13,26 @@ import {
   mergeRemoteWireLayerIntoLocal,
 } from '../../utils/collabSyncUtils';
 import { documentStore } from '../../utils/documentStore';
-import { SparseTileGrid, releaseTemporaryCanvas } from '../../utils/tileEngine';
-import { renderVectorLayer } from '../../utils/vectorEngine';
+import {
+  addNativeLayer,
+  addNativeLayerMask,
+  createNativeDocument,
+  deleteNativeLayer,
+  ingestNativeDirtyRect,
+  nativeRasterizeVectorLayer,
+  requestNativeThumbnails,
+  syncNativeLayers,
+} from '../../utils/nativeEngineBridge';
 import { syncVectorObjectLayerToGrid } from '../../utils/vectorLayerRenderer';
+import { toNativeVectorStrokes } from '../drawing/useVectorDrawing';
 import { computeBatchDeleteLayers, isBackgroundLayerId } from './layerTreeOps';
 import { LayerManagerContext } from './types';
-
-function rerenderVectorLayerToGrid(
-  layer: LayerItem,
-  dims: CanvasDimensions,
-  grid: SparseTileGrid
-): void {
-  if (typeof document === 'undefined' || dims.width <= 0 || dims.height <= 0) return;
-  const strokes = layer.vectorStrokes || [];
-  const isMono = layer.expressionColor === 'monochrome';
-  const format = isMono ? 'monochrome-1bit' : 'color-32bit';
-
-  grid.clearLayer(layer.id);
-  grid.setLayerFormat(layer.id, format);
-  grid.markLayerIngested(layer.id);
-
-  if (strokes.length === 0) return;
-
-  let minX = dims.width;
-  let minY = dims.height;
-  let maxX = 0;
-  let maxY = 0;
-  for (const st of strokes) {
-    if (st.deleted || !st.bounds) continue;
-    const pad = Math.ceil(Math.max(16, (st.baseWidth || 10) * 1.5));
-    if (st.bounds.minX - pad < minX) minX = st.bounds.minX - pad;
-    if (st.bounds.minY - pad < minY) minY = st.bounds.minY - pad;
-    if (st.bounds.maxX + pad > maxX) maxX = st.bounds.maxX + pad;
-    if (st.bounds.maxY + pad > maxY) maxY = st.bounds.maxY + pad;
-  }
-
-  const vx = Math.max(0, Math.floor(minX));
-  const vy = Math.max(0, Math.floor(minY));
-  const vw = Math.max(0, Math.min(dims.width, Math.ceil(maxX)) - vx);
-  const vh = Math.max(0, Math.min(dims.height, Math.ceil(maxY)) - vy);
-  if (vw <= 0 || vh <= 0) return;
-
-  const temp = document.createElement('canvas');
-  temp.width = vw;
-  temp.height = vh;
-  const ctx = get2DContext(temp);
-  if (ctx) {
-    ctx.save();
-    ctx.translate(-vx, -vy);
-    renderVectorLayer(ctx, strokes);
-    ctx.restore();
-    const imgData = ctx.getImageData(0, 0, vw, vh);
-    grid.writeImageData(layer.id, imgData, vx, vy, format, true);
-  }
-  releaseTemporaryCanvas(temp);
-}
-
-function resolveTileFormatForLayer(layer: Pick<LayerItem, 'id' | 'expressionColor'>) {
-  if (isBackgroundLayerId(layer.id)) return 'color-32bit' as const;
-  if (layer.expressionColor === 'monochrome') return 'monochrome-1bit' as const;
-  if (layer.expressionColor === 'gray') return 'grayscale-8bit' as const;
-  return 'color-32bit' as const;
-}
 
 export function useLayerCollabSync(
   ctx: LayerManagerContext,
   updateLayerThumbnail?: (id: string, immediate?: boolean) => void
 ) {
   const {
-    activeTileGridRef,
     dimensionsRef,
     activeSessionIdRef,
     thumbDebounceTimersRef,
@@ -98,30 +43,15 @@ export function useLayerCollabSync(
     setSelectedLayerIds,
   } = ctx;
 
-  // Add a layer that originated from a remote peer (raster pixels arrive via BINARY_TILE)
   const addRemoteLayer = useCallback(
     (
       wireLayer: LayerItem | WireLayerItem,
       insertIndex?: number,
       onCommitted?: (nextLayers: LayerItem[]) => void
     ) => {
-      const grid = activeTileGridRef.current;
       const dims = dimensionsRef.current;
+      const docId = activeSessionIdRef.current;
       const hydrated = mergeRemoteWireLayerIntoLocal(undefined, wireLayer as WireLayerItem, dims);
-
-      if (hasTileBackedLayer(hydrated)) {
-        grid.setLayerFormat(hydrated.id, resolveTileFormatForLayer(hydrated));
-        grid.markLayerIngested(hydrated.id);
-      }
-
-      if (
-        (hydrated.type === 'text' && hydrated.textData) ||
-        (hydrated.type === 'balloon' && hydrated.balloonData)
-      ) {
-        syncVectorObjectLayerToGrid(hydrated, dims, grid);
-      } else if (hydrated.type === 'vector' && hydrated.vectorStrokes?.length) {
-        rerenderVectorLayerToGrid(hydrated, dims, grid);
-      }
 
       setLayers((prev) => {
         if (prev.some((l) => l.id === hydrated.id)) {
@@ -144,18 +74,30 @@ export function useLayerCollabSync(
         return next;
       });
 
-      grid.notifyChange(true);
-      if (hydrated.type === 'text' || hydrated.type === 'balloon' || hydrated.type === 'vector') {
-        updateLayerThumbnail?.(hydrated.id, true);
+      if (docId) {
+        void addNativeLayer(docId, hydrated, insertIndex, false).then(() => {
+          if (
+            (hydrated.type === 'text' && hydrated.textData) ||
+            (hydrated.type === 'balloon' && hydrated.balloonData)
+          ) {
+            syncVectorObjectLayerToGrid(hydrated, dims, docId);
+          } else if (hydrated.type === 'vector' && hydrated.vectorStrokes?.length) {
+            void nativeRasterizeVectorLayer(
+              hydrated.id,
+              toNativeVectorStrokes(hydrated.vectorStrokes),
+              false,
+              docId
+            ).then(() => updateLayerThumbnail?.(hydrated.id, true));
+          }
+        });
       }
     },
-    [activeTileGridRef, dimensionsRef, layersRef, setLayers, updateLayerThumbnail]
+    [activeSessionIdRef, dimensionsRef, layersRef, setLayers, updateLayerThumbnail]
   );
 
-  // Delete a layer or folder subtree triggered remotely
   const deleteRemoteLayer = useCallback(
     (layerId: string, onCommitted?: (nextLayers: LayerItem[]) => void) => {
-      const grid = activeTileGridRef.current;
+      const docId = activeSessionIdRef.current;
       setLayers((prev) => {
         const res = computeBatchDeleteLayers(prev, [layerId], activeLayerIdRef.current);
         if (res.deletedIds.length === 0) {
@@ -168,11 +110,6 @@ export function useLayerCollabSync(
             clearTimeout(timer);
             thumbDebounceTimersRef.current.delete(delId);
           }
-          const deletedLayer = prev.find((l) => l.id === delId);
-          if (deletedLayer?.maskCanvas) {
-            releaseTemporaryCanvas(deletedLayer.maskCanvas);
-          }
-          grid.clearLayer(delId);
         }
         if (res.deletedIds.includes(activeLayerIdRef.current)) {
           setActiveLayerId(res.nextActiveId);
@@ -183,11 +120,13 @@ export function useLayerCollabSync(
         onCommitted?.(res.nextLayers);
         return res.nextLayers;
       });
-      grid.notifyChange(true);
+      if (docId) {
+        void deleteNativeLayer(docId, layerId, false);
+      }
     },
     [
       activeLayerIdRef,
-      activeTileGridRef,
+      activeSessionIdRef,
       layersRef,
       setActiveLayerId,
       setLayers,
@@ -196,7 +135,6 @@ export function useLayerCollabSync(
     ]
   );
 
-  // Apply an incremental remote property patch (blendMode, clipped, alphaLocked, styles, text, balloon, frames, vectorStrokes, etc.)
   const applyRemoteLayerUpdate = useCallback(
     (
       layerId: string,
@@ -204,11 +142,11 @@ export function useLayerCollabSync(
       clearedFields?: LayerClearableField[],
       onCommitted?: (nextLayers: LayerItem[]) => void
     ) => {
-      const grid = activeTileGridRef.current;
       const dims = dimensionsRef.current;
+      const docId = activeSessionIdRef.current;
       let needsTextBalloonRender: LayerItem | null = null;
       let needsVectorRender: LayerItem | null = null;
-      let needsMaskThumb = false;
+      let nextSnapshot: LayerItem[] | null = null;
 
       setLayers((prev) => {
         let found = false;
@@ -217,8 +155,12 @@ export function useLayerCollabSync(
           found = true;
           const updated = applyRemoteLayerPatch(l, patch, clearedFields, dims);
           if (
-            (updated.type === 'text' && updated.textData && !deepEqualWireValue(l.textData, updated.textData)) ||
-            (updated.type === 'balloon' && updated.balloonData && !deepEqualWireValue(l.balloonData, updated.balloonData))
+            (updated.type === 'text' &&
+              updated.textData &&
+              !deepEqualWireValue(l.textData, updated.textData)) ||
+            (updated.type === 'balloon' &&
+              updated.balloonData &&
+              !deepEqualWireValue(l.balloonData, updated.balloonData))
           ) {
             needsTextBalloonRender = updated;
           }
@@ -229,10 +171,6 @@ export function useLayerCollabSync(
           ) {
             needsVectorRender = updated;
           }
-          if (updated.maskCanvas && !l.maskCanvas) {
-            needsMaskThumb = true;
-            updated.maskThumbnailUrl = createCanvasThumbnail(updated.maskCanvas, false);
-          }
           return updated;
         });
         if (!found) {
@@ -240,39 +178,43 @@ export function useLayerCollabSync(
           return prev;
         }
         layersRef.current = next;
+        nextSnapshot = next;
         onCommitted?.(next);
         return next;
       });
 
+      if (docId && nextSnapshot) {
+        void syncNativeLayers(docId, nextSnapshot, activeLayerIdRef.current);
+      }
       if (needsTextBalloonRender) {
-        syncVectorObjectLayerToGrid(needsTextBalloonRender, dims, grid);
+        syncVectorObjectLayerToGrid(needsTextBalloonRender, dims, docId);
         updateLayerThumbnail?.(layerId, true);
       } else if (needsVectorRender) {
-        rerenderVectorLayerToGrid(needsVectorRender, dims, grid);
-        updateLayerThumbnail?.(layerId, true);
-      } else if (needsMaskThumb) {
-        grid.notifyChange(true);
-      } else {
-        grid.notifyChange(true);
+        const vr = needsVectorRender as LayerItem;
+        void nativeRasterizeVectorLayer(
+          vr.id,
+          toNativeVectorStrokes(vr.vectorStrokes || []),
+          false,
+          docId
+        ).then(() => updateLayerThumbnail?.(layerId, true));
       }
     },
-    [activeTileGridRef, dimensionsRef, layersRef, setLayers, updateLayerThumbnail]
+    [activeLayerIdRef, activeSessionIdRef, dimensionsRef, layersRef, setLayers, updateLayerThumbnail]
   );
 
-  // Apply a conflict-safe layer tree sync (reorder, group, multi-delete, duplicate, mergeDown, split-folder, batch ops)
   const applyRemoteLayerTree = useCallback(
     (
       wireLayers: WireLayerItem[],
       removedLayerIds?: string[],
       onCommitted?: (nextLayers: LayerItem[]) => void
     ) => {
-      const grid = activeTileGridRef.current;
       const dims = dimensionsRef.current;
+      const docId = activeSessionIdRef.current;
       let toRenderTextBalloon: LayerItem[] = [];
       let toRenderVector: LayerItem[] = [];
+      let committedNext: LayerItem[] | null = null;
 
       setLayers((prev) => {
-        const prevById = new Map(prev.map((l) => [l.id, l]));
         const mergeResult = mergeRemoteLayerTree(prev, wireLayers, removedLayerIds, dims);
 
         for (const remId of mergeResult.removedIds) {
@@ -280,22 +222,6 @@ export function useLayerCollabSync(
           if (timer) {
             clearTimeout(timer);
             thumbDebounceTimersRef.current.delete(remId);
-          }
-          const oldLayer = prevById.get(remId);
-          if (oldLayer?.maskCanvas) {
-            releaseTemporaryCanvas(oldLayer.maskCanvas);
-          }
-          grid.clearLayer(remId);
-        }
-
-        for (const addedLayer of mergeResult.newlyAddedTileLayers) {
-          grid.setLayerFormat(addedLayer.id, resolveTileFormatForLayer(addedLayer));
-          grid.markLayerIngested(addedLayer.id);
-        }
-
-        for (const maskedLayer of mergeResult.newlyCreatedMaskLayers) {
-          if (maskedLayer.maskCanvas) {
-            maskedLayer.maskThumbnailUrl = createCanvasThumbnail(maskedLayer.maskCanvas, false);
           }
         }
 
@@ -319,24 +245,31 @@ export function useLayerCollabSync(
         }
 
         layersRef.current = next;
+        committedNext = next;
         onCommitted?.(next);
         return next;
       });
 
-      for (const layer of toRenderTextBalloon) {
-        syncVectorObjectLayerToGrid(layer, dims, grid);
-        updateLayerThumbnail?.(layer.id, true);
+      if (docId && committedNext) {
+        void syncNativeLayers(docId, committedNext, activeLayerIdRef.current).then(() => {
+          for (const layer of toRenderTextBalloon) {
+            syncVectorObjectLayerToGrid(layer, dims, docId);
+            updateLayerThumbnail?.(layer.id, true);
+          }
+          for (const layer of toRenderVector) {
+            void nativeRasterizeVectorLayer(
+              layer.id,
+              toNativeVectorStrokes(layer.vectorStrokes || []),
+              false,
+              docId
+            ).then(() => updateLayerThumbnail?.(layer.id, true));
+          }
+        });
       }
-      for (const layer of toRenderVector) {
-        rerenderVectorLayerToGrid(layer, dims, grid);
-        updateLayerThumbnail?.(layer.id, true);
-      }
-
-      grid.notifyChange(true);
     },
     [
       activeLayerIdRef,
-      activeTileGridRef,
+      activeSessionIdRef,
       dimensionsRef,
       layersRef,
       setActiveLayerId,
@@ -347,26 +280,21 @@ export function useLayerCollabSync(
     ]
   );
 
-  // Apply binary grayscale mask patch/full mask received via BINARY_MASK
+  // Apply binary grayscale mask directly into Rust sparse 8-bit mask tiles (zero DOM canvas)
   const applyRemoteMaskData = useCallback(
     (msg: LayerMaskDataMessage, onCommitted?: (nextLayers: LayerItem[]) => void) => {
-      const dims = dimensionsRef.current;
-      const grid = activeTileGridRef.current;
+      const docId = activeSessionIdRef.current;
 
       setLayers((prev) => {
         let changed = false;
         const next = prev.map((l) => {
           if (l.id !== msg.layerId) return l;
-          const updatedCanvas = applyMaskDataToCanvas(l.maskCanvas, dims, msg);
-          if (!updatedCanvas) return l;
           changed = true;
-          const thumb = createCanvasThumbnail(updatedCanvas, false);
           return {
             ...l,
-            maskCanvas: updatedCanvas,
+            hasMask: true,
             maskEnabled: l.maskEnabled ?? true,
             maskLinked: l.maskLinked ?? true,
-            maskThumbnailUrl: thumb,
             maskVersion: (l.maskVersion || 0) + 1,
           };
         });
@@ -379,12 +307,37 @@ export function useLayerCollabSync(
         return next;
       });
 
-      grid.notifyChange(true);
+      if (!docId || msg.width <= 0 || msg.height <= 0) return;
+
+      const bytes =
+        msg.solidFill !== undefined
+          ? new Uint8Array(msg.width * msg.height).fill(
+              Math.max(0, Math.min(255, Math.round(msg.solidFill)))
+            )
+          : msg.data;
+      if (!bytes) return;
+
+      void addNativeLayerMask(docId, msg.layerId, 255, false)
+        .then(() =>
+          ingestNativeDirtyRect({
+            docId,
+            layerId: msg.layerId,
+            x: msg.x,
+            y: msg.y,
+            width: msg.width,
+            height: msg.height,
+            bytes,
+            isMask: true,
+            recordHistory: false,
+            actionType: 'mask',
+            label: 'Remote Mask',
+          })
+        )
+        .then(() => requestNativeThumbnails(docId, [msg.layerId]));
     },
-    [activeTileGridRef, dimensionsRef, layersRef, setLayers]
+    [activeSessionIdRef, layersRef, setLayers]
   );
 
-  // Sync document metadata from remote host (raster pixels stream via BINARY_TILE, masks via BINARY_MASK)
   const syncRemoteDocument = useCallback(
     (
       syncedLayers: Array<LayerItem | WireLayerItem>,
@@ -398,67 +351,61 @@ export function useLayerCollabSync(
       }
       thumbDebounceTimersRef.current.clear();
 
-      let grid = activeTileGridRef.current;
-      if (targetDocumentId) {
-        const session =
-          documentStore.setActiveDocument(targetDocumentId) ??
-          documentStore.getOrCreateSession(targetDocumentId);
-        activeSessionIdRef.current = targetDocumentId;
-        activeTileGridRef.current = session.tileGrid;
-        grid = session.tileGrid;
-      }
+      const docId = targetDocumentId ?? activeSessionIdRef.current ?? `doc-collab-${Date.now()}`;
+      documentStore.setActiveDocument(docId) ?? documentStore.getOrCreateSession(docId);
+      activeSessionIdRef.current = docId;
+
       if (syncDims) {
         dimensionsRef.current = syncDims;
       }
-
       const dims = syncDims || dimensionsRef.current;
-      grid.clearAll();
 
-      const hydratedLayers: LayerItem[] = syncedLayers.map((raw) => {
-        const hydrated = mergeRemoteWireLayerIntoLocal(undefined, raw as WireLayerItem, dims);
-        if (hydrated.maskCanvas) {
-          hydrated.maskThumbnailUrl = createCanvasThumbnail(hydrated.maskCanvas, false);
-        }
-        return hydrated;
-      });
+      const hydratedLayers: LayerItem[] = syncedLayers.map((raw) =>
+        mergeRemoteWireLayerIntoLocal(undefined, raw as WireLayerItem, dims)
+      );
 
       setLayers(hydratedLayers);
       layersRef.current = hydratedLayers;
       onCommitted?.(hydratedLayers);
 
+      let resolvedActive = hydratedLayers[0]?.id || '';
       if (assignedLayerId && hydratedLayers.some((l) => l.id === assignedLayerId)) {
-        setActiveLayerId(assignedLayerId);
+        resolvedActive = assignedLayerId;
       } else {
         const topRaster = hydratedLayers.find(
           (l) => l.type === 'raster' && !isBackgroundLayerId(l.id)
         );
-        if (topRaster) {
-          setActiveLayerId(topRaster.id);
-        } else if (hydratedLayers[0]) {
-          setActiveLayerId(hydratedLayers[0].id);
-        }
+        if (topRaster) resolvedActive = topRaster.id;
       }
+      setActiveLayerId(resolvedActive);
 
-      hydratedLayers.forEach((layer) => {
-        if (hasTileBackedLayer(layer)) {
-          grid.setLayerFormat(layer.id, resolveTileFormatForLayer(layer));
-          grid.markLayerIngested(layer.id);
-        }
-        if (
-          (layer.type === 'text' && layer.textData) ||
-          (layer.type === 'balloon' && layer.balloonData)
-        ) {
-          syncVectorObjectLayerToGrid(layer, dims, grid);
-        } else if (layer.type === 'vector' && layer.vectorStrokes?.length) {
-          rerenderVectorLayerToGrid(layer, dims, grid);
+      void createNativeDocument({
+        docId,
+        name: 'Collab Session',
+        dimensions: dims,
+        colorMode: 'color',
+        backgroundHex: 'transparent',
+      }).then(async () => {
+        await syncNativeLayers(docId, hydratedLayers, resolvedActive);
+        for (const layer of hydratedLayers) {
+          if (
+            (layer.type === 'text' && layer.textData) ||
+            (layer.type === 'balloon' && layer.balloonData)
+          ) {
+            syncVectorObjectLayerToGrid(layer, dims, docId);
+          } else if (layer.type === 'vector' && layer.vectorStrokes?.length) {
+            await nativeRasterizeVectorLayer(
+              layer.id,
+              toNativeVectorStrokes(layer.vectorStrokes),
+              false,
+              docId
+            );
+          }
         }
       });
-
-      grid.notifyChange(true);
     },
     [
       activeSessionIdRef,
-      activeTileGridRef,
       dimensionsRef,
       layersRef,
       setActiveLayerId,

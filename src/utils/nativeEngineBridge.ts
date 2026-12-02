@@ -1,5 +1,6 @@
 import type {
   BlendMode,
+  BrushSettings,
   CanvasColorMode,
   CanvasDimensions,
   ExpressionColor,
@@ -9,6 +10,9 @@ import type {
   LayerType,
   ToolType,
 } from '../types/editor';
+import type { PerspectiveRuler, StraightRuler } from '../types/perspective';
+import type { PressureCurveSettings } from '../types/settings';
+import { resolveDualBrushConfig } from './dualBrushConfig';
 
 type ToneDotShape = NonNullable<LayerItem['toneDotShape']>;
 type ToneDensityType = NonNullable<LayerItem['toneDensityType']>;
@@ -63,7 +67,15 @@ export interface NativeBrushParams {
   isEraser: boolean;
 }
 
-export type NativeToolKind = 'brush' | 'eraser' | 'other';
+export type NativeToolKind =
+  | 'brush'
+  | 'decoration'
+  | 'eraser'
+  | 'select-pen'
+  | 'select-eraser'
+  | 'liquify'
+  | 'retouch'
+  | 'other';
 export type NativeWheelNavMode = 'zoom' | 'scroll' | 'brush-size';
 
 export interface NativeInteractionPolicy {
@@ -97,6 +109,50 @@ export interface NativeEngineDiagnostics {
   gpuVramBudgetBytes?: number;
   gpuTilesResident?: number;
   gpuTilesCapacity?: number;
+  stackCacheHits?: number;
+  stackCacheRebuilds?: number;
+}
+
+export interface NativeSoftProofConfig {
+  enabled: boolean;
+  standard: 'japan-color-2001' | 'us-web-coated-swop' | 'iso-coated-v2';
+  gamutWarning: boolean;
+  gamutWarningColor: string;
+}
+
+export interface NativeOnionSkinFrame {
+  layerId: string;
+  tint: [number, number, number];
+  opacity: number;
+}
+
+export interface NativeCompositorDisplayConfig {
+  showCheckerboard: boolean;
+  matteColor: [number, number, number, number];
+  softProof: NativeSoftProofConfig;
+  valueCheckEnabled: boolean;
+  showPixelGrid: boolean;
+  onionSkinFrames: NativeOnionSkinFrame[];
+  celVisibilityOverrides: Record<string, boolean>;
+  layerStackCaching: boolean;
+}
+
+export interface NativeFlattenOptions {
+  maxDim?: number;
+  region?: { x: number; y: number; width: number; height: number };
+  fillWhiteBackground?: boolean;
+  showCheckerboard?: boolean;
+  applySoftProof?: boolean;
+  softProof?: NativeSoftProofConfig;
+  applyValueCheck?: boolean;
+  celVisibilityOverrides?: Record<string, boolean>;
+  onionSkinFrames?: NativeOnionSkinFrame[];
+}
+
+export interface NativeFlattenedImage {
+  width: number;
+  height: number;
+  rgba: Uint8ClampedArray<ArrayBuffer>;
 }
 
 export interface NativePointerStatEvent {
@@ -288,10 +344,25 @@ export interface NativeThumbnailsEvent {
   updates: NativeThumbnailUpdate[];
 }
 
+export interface NativeCommittedStrokePoint {
+  x: number;
+  y: number;
+  pressure: number;
+  width: number;
+  tiltX: number;
+  tiltY: number;
+  twist: number;
+  timestampMs: number;
+  isCorner?: boolean;
+}
+
 export interface NativeStrokeCommittedEvent {
   docId: string;
   layerId: string;
   entryId: string;
+  dirtyRect: { x: number; y: number; width: number; height: number };
+  history: NativeHistoryStateSnapshot;
+  points: NativeCommittedStrokePoint[];
 }
 
 export interface NativeTimelapseCaptureResult {
@@ -312,6 +383,7 @@ const EVENT_POINTER_STAT = 'native-engine://pointer-stat';
 const EVENT_HISTORY = 'native-engine://history';
 const EVENT_THUMBNAILS = 'native-engine://thumbnails';
 const EVENT_STROKE_COMMITTED = 'native-engine://stroke-committed';
+const EVENT_SELECTION_CHANGED = 'native-engine://selection-changed';
 
 let cachedNativeActive = false;
 let initPromise: Promise<boolean> | null = null;
@@ -336,13 +408,52 @@ export function isNativeCanvasActive(): boolean {
  * Returns true if the given tool is natively handled on the zero-IPC Rust stroke path.
  */
 export function isNativeStrokeTool(tool: ToolType | string): boolean {
-  return tool === 'brush' || tool === 'eraser';
+  return (
+    tool === 'brush' ||
+    tool === 'decoration' ||
+    tool === 'eraser' ||
+    tool === 'select-pen' ||
+    tool === 'select-eraser'
+  );
 }
 
 export function classifyNativeTool(tool: ToolType | string): NativeToolKind {
   if (tool === 'brush') return 'brush';
+  if (tool === 'decoration') return 'decoration';
   if (tool === 'eraser') return 'eraser';
+  if (tool === 'select-pen') return 'select-pen';
+  if (tool === 'select-eraser') return 'select-eraser';
+  if (tool === 'liquify') return 'liquify';
+  if (
+    tool === 'retouch' ||
+    tool === 'smudge' ||
+    tool === 'blur' ||
+    tool === 'dodge' ||
+    tool === 'burn' ||
+    tool === 'sponge' ||
+    tool === 'clone-stamp' ||
+    tool === 'heal'
+  ) {
+    return 'retouch';
+  }
   return 'other';
+}
+
+/**
+ * Phase 5/6 native capability check:
+ * **100% of brush presets** and selection pen/eraser execute exclusively in native Rust DX12
+ * `ink-engine` for raster layers, layer masks, and the sparse selection mask.
+ */
+export function canNativeEngineHandleBrush(
+  tool: ToolType | string,
+  bs: BrushSettings | null | undefined,
+  activeLayer?: Pick<LayerItem, 'type' | 'locked' | 'visible'> | null,
+  _isMaskMode: boolean = false
+): boolean {
+  if (tool === 'select-pen' || tool === 'select-eraser') return true;
+  if (!isNativeStrokeTool(tool) || !bs) return false;
+  if (activeLayer && activeLayer.type !== 'raster') return false;
+  return true;
 }
 
 /**
@@ -535,6 +646,88 @@ export function setNativeAppearance(
   });
 }
 
+export function setNativeDisplayConfig(config: NativeCompositorDisplayConfig): Promise<void> {
+  return invokeFireAndForget('native_engine_set_display_config', { config });
+}
+
+export function invalidateNativeCompositorCache(): Promise<void> {
+  return invokeFireAndForget('native_engine_invalidate_compositor_cache');
+}
+
+export function flushNativeGpuPool(): Promise<void> {
+  return invokeFireAndForget('native_engine_flush_gpu_pool');
+}
+
+function decodePackedRgbaResponse(raw: unknown): NativeFlattenedImage | null {
+  let bytes: Uint8Array | null = null;
+  if (raw instanceof ArrayBuffer) {
+    bytes = new Uint8Array(raw);
+  } else if (ArrayBuffer.isView(raw)) {
+    bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+  } else if (Array.isArray(raw)) {
+    bytes = Uint8Array.from(raw);
+  }
+  if (!bytes || bytes.byteLength < 8) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const width = view.getUint32(0, true);
+  const height = view.getUint32(4, true);
+  const expected = width * height * 4;
+  if (width === 0 || height === 0 || bytes.byteLength < 8 + expected) return null;
+  const rgba = new Uint8ClampedArray(new ArrayBuffer(expected));
+  rgba.set(bytes.subarray(8, 8 + expected));
+  return { width, height, rgba };
+}
+
+/**
+ * Renders the document (full-res or downscaled / sub-region) directly on the native DX12 GPU
+ * via `WgpuCompositor::render_document_flattened`.
+ */
+export async function flattenNativeDocument(
+  docId?: string | null,
+  options?: NativeFlattenOptions
+): Promise<NativeFlattenedImage | null> {
+  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  try {
+    const raw = await invokeNative<ArrayBuffer | Uint8Array>('native_engine_flatten_document', {
+      docId: docId ?? null,
+      options: options ?? null,
+    });
+    return decodePackedRgbaResponse(raw);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Renders a GPU-accelerated Navigator preview image directly on DX12 via `ink-engine`.
+ */
+export async function renderNativeNavigatorPreview(params: {
+  docId?: string | null;
+  maxDim?: number;
+  showCheckerboard?: boolean;
+  applySoftProof?: boolean;
+  softProof?: NativeSoftProofConfig;
+  applyValueCheck?: boolean;
+}): Promise<NativeFlattenedImage | null> {
+  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  try {
+    const raw = await invokeNative<ArrayBuffer | Uint8Array>(
+      'native_engine_render_navigator_preview',
+      {
+        docId: params.docId ?? null,
+        maxDim: params.maxDim ?? 256,
+        showCheckerboard: params.showCheckerboard ?? false,
+        applySoftProof: params.applySoftProof ?? false,
+        softProof: params.softProof ?? null,
+        applyValueCheck: params.applyValueCheck ?? false,
+      }
+    );
+    return decodePackedRgbaResponse(raw);
+  } catch {
+    return null;
+  }
+}
+
 export function setNativeCamera(camera: NativeCameraState): Promise<void> {
   return invokeFireAndForget('native_engine_set_camera', { camera });
 }
@@ -545,6 +738,547 @@ export function setNativeCursor(config: NativeCursorConfig): Promise<void> {
 
 export function setNativeBrush(params: NativeBrushParams): Promise<void> {
   return invokeFireAndForget('native_engine_set_brush', { params });
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4: Full CSP Brush Config, Global Pressure Curve, Rulers & Texture Cache
+// ---------------------------------------------------------------------------
+
+const uploadedBrushTextureHashes = new Set<string>();
+
+function fnv1aHashHex(input: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input.charCodeAt(i);
+    h1 ^= ch & 0xff;
+    h1 = Math.imul(h1, 0x01000193) >>> 0;
+    h2 ^= (ch >>> 8) ^ (i & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+  }
+  return `${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}_${input.length}`;
+}
+
+function decodeBase64ToBytes(b64: string): Uint8Array | null {
+  try {
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      out[i] = bin.charCodeAt(i);
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+async function decodeImageDataUrlToRgba8(
+  dataUrl: string
+): Promise<{ width: number; height: number; rgba: Uint8Array } | null> {
+  if (typeof document === 'undefined' || typeof Image === 'undefined') return null;
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const w = Math.max(1, Math.min(2048, img.naturalWidth || img.width || 64));
+        const h = Math.max(1, Math.min(2048, img.naturalHeight || img.height || 64));
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(null);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, w, h);
+        const imgData = ctx.getImageData(0, 0, w, h);
+        resolve({ width: w, height: h, rgba: new Uint8Array(imgData.data.buffer) });
+      } catch {
+        resolve(null);
+      }
+    };
+    img.onerror = () => resolve(null);
+    img.src = dataUrl;
+  });
+}
+
+/**
+ * Content-hashed one-time binary upload of a brush tip or paper texture into `ink-engine`.
+ * Uploads at most once per unique content hash; subsequent brush switches hit GPU cache directly!
+ */
+export async function ensureNativeTextureUploaded(
+  dataUrl: string | undefined | null,
+  kind: 'tip' | 'paper'
+): Promise<string | null> {
+  if (!dataUrl || typeof dataUrl !== 'string' || !cachedNativeActive || !isTauriDesktopRuntime()) {
+    return null;
+  }
+  const hash = `${kind}:${fnv1aHashHex(dataUrl)}`;
+  if (uploadedBrushTextureHashes.has(hash)) {
+    return hash;
+  }
+
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    const pngPrefix = 'data:image/png;base64,';
+    if (dataUrl.startsWith(pngPrefix)) {
+      const pngBytes = decodeBase64ToBytes(dataUrl.slice(pngPrefix.length));
+      if (!pngBytes || pngBytes.byteLength < 16) return null;
+      await invoke('native_engine_upload_brush_texture', pngBytes, {
+        headers: {
+          'x-hash': hash,
+          'x-kind': kind,
+          'x-format': 'png',
+          'x-width': '0',
+          'x-height': '0',
+        },
+      });
+      uploadedBrushTextureHashes.add(hash);
+      return hash;
+    }
+
+    // Non-PNG data URL (e.g. WebP/JPEG): decode once to RGBA8 and upload
+    const decoded = await decodeImageDataUrlToRgba8(dataUrl);
+    if (!decoded) return null;
+    await invoke('native_engine_upload_brush_texture', decoded.rgba, {
+      headers: {
+        'x-hash': hash,
+        'x-kind': kind,
+        'x-format': 'rgba8',
+        'x-width': String(decoded.width),
+        'x-height': String(decoded.height),
+      },
+    });
+    uploadedBrushTextureHashes.add(hash);
+    return hash;
+  } catch {
+    return null;
+  }
+}
+
+export function setNativeFullBrush(config: Record<string, unknown>): Promise<void> {
+  return invokeFireAndForget('native_engine_set_full_brush', { config });
+}
+
+/**
+ * Resets persistent dirty GPU brush pigment reservoirs (`autoClean: false`).
+ * Omit `presetKey` to clean all presets.
+ */
+export function cleanNativeDirtyBrush(presetKey?: string): Promise<void> {
+  return invokeFireAndForget('native_engine_clean_dirty_brush', {
+    presetKey: presetKey ?? null,
+  });
+}
+
+/**
+ * Toggles whether active native DX12 brush strokes paint onto the active layer's
+ * 8-bit non-destructive mask tiles instead of its raster tiles.
+ */
+export function setNativeMaskMode(enabled: boolean): Promise<void> {
+  return invokeFireAndForget('native_engine_set_mask_mode', { enabled: Boolean(enabled) });
+}
+
+/**
+ * Renders a GPU-accelerated S-curve brush preview directly on DX12 via `ink-engine`.
+ */
+export async function renderNativeBrushPreview(
+  tool: ToolType,
+  bs: BrushSettings,
+  primaryColor: string,
+  secondaryColor: string,
+  width: number,
+  height: number
+): Promise<NativeFlattenedImage | null> {
+  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  try {
+    const config = await buildNativeBrushConfigPayload(tool, bs, primaryColor, secondaryColor, false);
+    const raw = await invokeNative<ArrayBuffer | Uint8Array>('native_engine_render_brush_preview', {
+      brush: config,
+      width: Math.max(32, Math.min(1024, Math.round(width))),
+      height: Math.max(16, Math.min(512, Math.round(height))),
+    });
+    return decodePackedRgbaResponse(raw);
+  } catch {
+    return null;
+  }
+}
+
+export function setNativePressureCurve(curve: PressureCurveSettings | null | undefined): Promise<void> {
+  const payload = curve
+    ? {
+        enabled: Boolean(curve.enabled),
+        points: Array.isArray(curve.points) ? curve.points : [[0, 0], [1, 1]],
+        gamma: 1.0,
+      }
+    : {
+        enabled: false,
+        points: [
+          [0, 0],
+          [1, 1],
+        ],
+        gamma: 1.0,
+      };
+  return invokeFireAndForget('native_engine_set_pressure_curve', { curve: payload });
+}
+
+export function setNativeRulers(
+  straight: StraightRuler | null | undefined,
+  perspective: PerspectiveRuler | null | undefined
+): Promise<void> {
+  const straightPayload = straight
+    ? {
+        enabled: Boolean(straight.enabled),
+        visible: Boolean(straight.enabled),
+        snapEnabled: Boolean(straight.snapEnabled),
+        x: straight.x,
+        y: straight.y,
+        angle: straight.angle,
+        length: 600,
+        locked: Boolean(straight.locked),
+      }
+    : null;
+
+  const perspPayload = perspective
+    ? {
+        enabled: Boolean(perspective.enabled),
+        visible: Boolean(perspective.enabled),
+        snapEnabled: Boolean(perspective.snapEnabled),
+        mode: perspective.type,
+        horizonAngle: perspective.horizonAngle ?? 0,
+        vanishingPoints: (perspective.vps || []).map((vp) => ({
+          id: vp.id,
+          x: vp.x,
+          y: vp.y,
+          enabled: true,
+        })),
+      }
+    : null;
+
+  return invokeFireAndForget('native_engine_set_rulers', {
+    straight: straightPayload,
+    perspective: perspPayload,
+  });
+}
+
+function mapSensorToNative(sensor: BrushSettings['sizeSensor']): Record<string, unknown> | null {
+  if (!sensor) return null;
+  return {
+    usePressure: Boolean(sensor.usePressure),
+    pressureMin: sensor.pressureMin ?? 0,
+    pressureCurve: sensor.pressureCurve ?? null,
+    useTilt: Boolean(sensor.useTilt),
+    tiltMin: sensor.tiltMin ?? 0,
+    tiltCurve: sensor.tiltCurve ?? null,
+    useVelocity: Boolean(sensor.useVelocity),
+    velocityMin: sensor.velocityMin ?? 0,
+    velocityInvert: Boolean(sensor.invertVelocity),
+    velocityCurve: sensor.velocityCurve ?? null,
+    useRandom: Boolean(sensor.useRandom),
+    randomMin: sensor.randomMin ?? 0,
+    useDistance: Boolean(sensor.useDistance),
+    distanceMin: sensor.distanceMin ?? 0,
+    distanceMaxPx: sensor.distanceMaxPx ?? 300,
+    distanceInvert: false,
+  };
+}
+
+function mapDynamicsToNative(dyn: BrushSettings['dynamics']): Record<string, unknown> {
+  return {
+    sizeJitter: dyn?.sizeJitter ?? 0,
+    angleJitter: dyn?.angleJitter ?? 0,
+    roundnessJitter: dyn?.roundnessJitter ?? 0,
+    scatter: dyn?.scatter ?? 0,
+    scatterBothAxes: Boolean(dyn?.scatterBothAxes),
+    count: Math.max(1, Math.min(10, Math.round(dyn?.count ?? 1))),
+    flowJitter: dyn?.flowJitter ?? 0,
+    colorJitterEnabled: Boolean(dyn?.colorJitterEnabled),
+    colorJitterPerDab: dyn?.colorJitterPerStroke !== true,
+    hueJitter: dyn?.hueJitter ?? 0,
+    saturationJitter: dyn?.saturationJitter ?? 0,
+    luminanceJitter: dyn?.brightnessJitter ?? 0,
+    fgBgJitter: dyn?.foregroundBackgroundJitter ?? 0,
+    temperatureJitter: dyn?.temperatureJitter ?? 0,
+  };
+}
+
+function mapSprayToNative(spray: BrushSettings['spray']): Record<string, unknown> | null {
+  if (!spray || !spray.enabled) return null;
+  return {
+    enabled: true,
+    particleSize: spray.particleSize ?? 6,
+    linkSize: spray.linkSize !== false,
+    density: spray.density ?? 3,
+    deviation: spray.deviation ?? 0,
+    direction: spray.direction ?? 0,
+    directionDynamics: spray.directionDynamics ?? 'random',
+    sizeSensor: mapSensorToNative(spray.sizeSensor),
+    densitySensor: mapSensorToNative(spray.densitySensor),
+  };
+}
+
+/**
+ * Uploads any uncached custom tips / sub-tips / dual-tips / paper texture once by content hash,
+ * and constructs the full Phase 4 + Phase 5 CSP-compatible `NativeBrushConfig` payload.
+ */
+export async function buildNativeBrushConfigPayload(
+  tool: ToolType,
+  bs: BrushSettings,
+  primaryColor: string,
+  secondaryColor: string,
+  isBgEraser = false
+): Promise<Record<string, unknown>> {
+  const fg = parseCssColorToRgba(primaryColor, [0.05, 0.05, 0.05, 1.0]);
+  const bg = parseCssColorToRgba(secondaryColor, [1.0, 1.0, 1.0, 1.0]);
+
+  const primaryTipDataUrl = bs.customTipDataUrl || bs.customTipImage?.src;
+  const tipKey = await ensureNativeTextureUploaded(primaryTipDataUrl, 'tip');
+
+  const subTipKeys: string[] = [];
+  if (bs.subTips && bs.subTips.length > 0) {
+    for (const st of bs.subTips) {
+      const k = await ensureNativeTextureUploaded(st.dataUrl, 'tip');
+      if (k) subTipKeys.push(k);
+    }
+  } else if (bs.subTipImages && bs.subTipImages.length > 0) {
+    for (const img of bs.subTipImages) {
+      const k = await ensureNativeTextureUploaded(img?.src, 'tip');
+      if (k) subTipKeys.push(k);
+    }
+  }
+
+  const paperKey = await ensureNativeTextureUploaded(bs.paperTexture, 'paper');
+
+  // Dual brush secondary tip(s)
+  const dualCfg = resolveDualBrushConfig(bs);
+  let dualPayload: Record<string, unknown> | null = null;
+  if (dualCfg && dualCfg.enabled) {
+    const dualTipDataUrl = dualCfg.tipDataUrl || dualCfg.tipImage?.src;
+    const dualTipKey = await ensureNativeTextureUploaded(dualTipDataUrl, 'tip');
+    const dualSubTipKeys: string[] = [];
+    if (dualCfg.subTips && dualCfg.subTips.length > 0) {
+      for (const st of dualCfg.subTips) {
+        const k = await ensureNativeTextureUploaded(st.dataUrl, 'tip');
+        if (k) dualSubTipKeys.push(k);
+      }
+    } else if (dualCfg.subTipImages && dualCfg.subTipImages.length > 0) {
+      for (const img of dualCfg.subTipImages) {
+        const k = await ensureNativeTextureUploaded(img?.src, 'tip');
+        if (k) dualSubTipKeys.push(k);
+      }
+    }
+    dualPayload = {
+      enabled: true,
+      combineMode: dualCfg.compositeMode ?? 'multiply',
+      size: dualCfg.size ?? bs.size,
+      linkSize: dualCfg.linkSizeWithMain !== false,
+      sizeRatio: dualCfg.sizeRatio ?? bs.dualScale ?? 1.0,
+      spacing: dualCfg.spacing ?? bs.spacing ?? 0.15,
+      hardness: dualCfg.hardness ?? bs.hardness ?? 0.8,
+      thickness: dualCfg.thickness ?? 1.0,
+      thicknessVertical: Boolean(dualCfg.thicknessVertical),
+      angle: dualCfg.angle ?? 0,
+      angleDynamics: dualCfg.angleDynamics ?? 'none',
+      rotationRandomScale: 0,
+      flipH: dualCfg.flipH ?? 'none',
+      flipV: dualCfg.flipV ?? 'none',
+      density: dualCfg.density ?? 1.0,
+      adjustDensityByGap: false,
+      subTipOrder: dualCfg.subTipOrder ?? 'sequential',
+      isRibbon: Boolean(dualCfg.isRibbon),
+      ribbonRepeatMode: 'repeat',
+      tipKey: dualTipKey,
+      subTipKeys: dualSubTipKeys,
+      sizeSensor: null,
+      densitySensor: null,
+      thicknessSensor: null,
+      dynamics:
+        (dualCfg.scatter ?? 0) > 0.001
+          ? mapDynamicsToNative({ scatter: dualCfg.scatter, scatterBothAxes: true } as BrushSettings['dynamics'])
+          : null,
+      spray: mapSprayToNative(dualCfg.spray),
+    };
+  }
+
+  const taperPayload = bs.taper
+    ? {
+        useIn: Boolean(bs.taper.useIn),
+        inLength: bs.taper.inLength ?? 0,
+        inRatio: bs.taper.inRatio ?? 0,
+        useOut: Boolean(bs.taper.useOut),
+        outLength: bs.taper.outLength ?? 0,
+        outRatio: bs.taper.outRatio ?? 0,
+        inOutType: bs.taper.inOutType ?? 2,
+        inOutBySpeed: Boolean(bs.taper.inOutBySpeed),
+        startingSharpness: bs.taper.startingSharpness ?? 0.5,
+        endingSharpness: bs.taper.endingSharpness ?? 0.5,
+        affectSize: bs.taper.affectSize !== false,
+        minSizeRatio: bs.taper.minSizeRatio ?? 0,
+        affectOpacity: Boolean(bs.taper.affectOpacity),
+        affectDensity: Boolean(bs.taper.affectDensity),
+        minDensityRatio: bs.taper.minDensityRatio ?? 0,
+        affectAmountOfPaint: Boolean(bs.taper.affectAmountOfPaint),
+        minAmountRatio: bs.taper.minAmountRatio ?? 0,
+        affectDensityOfPaint: Boolean(bs.taper.affectDensityOfPaint),
+        minPaintDensityRatio: bs.taper.minPaintDensityRatio ?? 0,
+        affectLoad: Boolean(bs.taper.affectLoad),
+      }
+    : null;
+
+  const isEraser = tool === 'eraser' || Boolean(bs.isTransparentInk);
+
+  return {
+    fgColor: [fg[0], fg[1], fg[2]],
+    bgColor: [bg[0], bg[1], bg[2]],
+    size: Math.max(0.5, bs.size || 12),
+    minSizeFactor: Math.max(0, Math.min(1, bs.minSizeFactor ?? 0.05)),
+    opacity: Math.max(0.01, Math.min(1, bs.opacity ?? 1.0)),
+    flow: Math.max(0.01, Math.min(1, bs.flow ?? 1.0)),
+    brushDensity: Math.max(0.01, Math.min(1, bs.brushDensity ?? 1.0)),
+    adjustDensityByGap: Boolean(bs.adjustDensityByGap),
+    hardness: Math.max(0, Math.min(1, bs.hardness ?? 0.9)),
+    antiAlias: Math.max(0, Math.min(3, Math.round(bs.antiAlias ?? 2))),
+    spacing: Math.max(0.02, Math.min(4.0, bs.spacing || 0.1)),
+    stabilization: Math.max(0, Math.min(50, bs.stabilization ?? 0)),
+    sharpCorners: Boolean(bs.sharpCorners),
+    postCorrection: Math.max(0, Math.min(5, Math.round(bs.postCorrection ?? 0))),
+    smoothing: bs.smoothing !== false,
+    usePressure: Boolean(bs.sizeSensor?.usePressure ?? bs.usePressure ?? true),
+    useTilt: Boolean(bs.useTilt),
+    tiltScale: bs.tiltScale ?? 1.0,
+    pressureCurveGamma: bs.pressureCurveGamma ?? 1.0,
+    pressureCurve: bs.pressureCurve ?? null,
+    isEraser,
+    isTransparentInk: Boolean(bs.isTransparentInk),
+    isBgEraser: Boolean(isBgEraser),
+    enableFlickTaper: Boolean(bs.sharpCorners && (bs.taper?.useOut || bs.taper?.inOutBySpeed)),
+    tipKey,
+    subTipKeys,
+    subTipOrder: bs.subTipOrder ?? 'sequential',
+    isColorTip: Boolean(bs.isColorTip),
+    isDualToneTip: Boolean(bs.isDualToneTip),
+    thickness: Math.max(0.1, Math.min(1.0, bs.thickness ?? 1.0)),
+    thicknessVertical: Boolean(bs.thicknessVertical),
+    customTipAngle: bs.customTipAngle ?? 0,
+    customTipAngleDynamics: bs.customTipAngleDynamics ?? 'none',
+    customTipRotationRandomScale: bs.customTipRotationRandomScale ?? 0,
+    flipH: bs.flipH ?? 'none',
+    flipV: bs.flipV ?? 'none',
+    blendTipsMode: bs.blendTipsMode ?? 'normal',
+    brushCombineMode: bs.brushCombineMode ?? 'normal',
+    paperTextureKey: paperKey,
+    surfaceTextureId: bs.surfaceTextureId ?? null,
+    grain: bs.grain ?? 0,
+    textureDensity: bs.textureDensity ?? 0,
+    paperTextureMode: bs.paperTextureMode ?? 'subtract',
+    grainMappingMode: bs.grainMappingMode ?? 'canvas-locked',
+    paperTextureScale: bs.paperTextureScale ?? 1.0,
+    paperTextureRotate: bs.paperTextureRotate ?? 0,
+    paperTextureOffsetX: bs.paperTextureOffsetX ?? 0,
+    paperTextureOffsetY: bs.paperTextureOffsetY ?? 0,
+    paperTextureBrightness: bs.paperTextureBrightness ?? 0,
+    paperTextureContrast: bs.paperTextureContrast ?? 0,
+    paperTextureInvert: Boolean(bs.paperTextureInverted),
+    paperTextureApplyEachPlot: bs.paperTextureApplyEachPlot !== false,
+    emphasizeDensity: Boolean(bs.paperTextureEmphasizeDensity),
+    wetEdge: bs.wetEdge ?? 0,
+    wetEdgeRadius: bs.wetEdgeRadius ?? 3.0,
+    wetEdgeAlphaPower: bs.wetEdgeAlphaPower ?? 1.0,
+    wetEdgeValuePower: bs.wetEdgeValuePower ?? 1.0,
+    sizeSensor: mapSensorToNative(bs.sizeSensor),
+    opacitySensor: mapSensorToNative(bs.opacitySensor),
+    densitySensor: mapSensorToNative(bs.densitySensor),
+    thicknessSensor: mapSensorToNative(bs.thicknessSensor),
+    intervalSensor: mapSensorToNative(bs.intervalSensor),
+    textureDensitySensor: mapSensorToNative(bs.textureDensitySensor),
+    dynamics: mapDynamicsToNative(bs.dynamics),
+    spray: mapSprayToNative(bs.spray),
+    taper: taperPayload,
+    dualBrush: Boolean(dualPayload),
+    dualBrushConfig: dualPayload,
+    // Phase 5: Natural Paint, Pigment Mixing, Bristle Ribbon, Continuous Ribbon & Impasto
+    presetKey: bs.preset ?? bs.brushName ?? null,
+    renderMode: bs.renderMode ?? 'stamp',
+    isRibbon: Boolean(bs.isRibbon),
+    ribbonRepeatMode: bs.ribbonRepeatMode ?? 'repeat',
+    colorMixing: Boolean(bs.colorMixing),
+    perceptualMixing: bs.perceptualMixing !== false,
+    amountOfPaint: bs.amountOfPaint ?? 0.75,
+    densityOfPaint: bs.densityOfPaint ?? 0.85,
+    colorStretch: bs.colorStretch ?? 0.5,
+    mixGroundColor: Boolean(bs.mixGroundColor),
+    useBlur: Boolean(bs.useBlur),
+    blurStrength: bs.blurStrength ?? 0.35,
+    mixingMode: bs.mixingMode ?? 'blend',
+    amountOfPaintSensor: mapSensorToNative(bs.amountOfPaintSensor),
+    densityOfPaintSensor: mapSensorToNative(bs.densityOfPaintSensor),
+    colorStretchSensor: mapSensorToNative(bs.colorStretchSensor),
+    bristleSplaySensor: mapSensorToNative(bs.bristleSplaySensor),
+    paintLoadSensor: mapSensorToNative(bs.paintLoadSensor),
+    grainPenetrationSensor: mapSensorToNative(bs.grainPenetrationSensor),
+    dualSurfaceTextureId: bs.dualSurfaceTextureId ?? null,
+    dualGrainDepth: bs.dualGrainDepth ?? 0.0,
+    bristle: bs.bristle
+      ? {
+          profile: bs.bristle.profile ?? 'filbert',
+          count: Math.max(4, Math.min(64, Math.round(bs.bristle.count ?? 24))),
+          clumping: bs.bristle.clumping ?? 0.35,
+          stiffness: bs.bristle.stiffness ?? 0.55,
+          length: bs.bristle.length ?? 1.0,
+          splay: bs.bristle.splay ?? 0.4,
+          irregularity: bs.bristle.irregularity ?? 0.3,
+          edgeRidge: bs.bristle.edgeRidge ?? 0.45,
+        }
+      : null,
+    naturalPaint: bs.naturalPaint
+      ? {
+          enabled: Boolean(bs.naturalPaint.enabled),
+          spatialMixing: bs.naturalPaint.spatialMixing !== false,
+          pigmentMixingStrength: bs.naturalPaint.pigmentMixingStrength ?? 0.85,
+          paintLoad: bs.naturalPaint.paintLoad ?? 0.85,
+          depletionRate: bs.naturalPaint.depletionRate ?? 0.25,
+          wetness: bs.naturalPaint.wetness ?? 0.45,
+          viscosity: bs.naturalPaint.viscosity ?? 0.5,
+          autoClean: bs.naturalPaint.autoClean !== false,
+          chargePerPressure: bs.naturalPaint.chargePerPressure ?? 0.5,
+          dryBrush: bs.naturalPaint.dryBrush ?? 0.0,
+          granulation: bs.naturalPaint.granulation ?? 0.0,
+          penetrationCurve: bs.naturalPaint.penetrationCurve ?? 1.0,
+        }
+      : null,
+    impasto: bs.impasto
+      ? {
+          enabled: Boolean(bs.impasto.enabled),
+          depth: bs.impasto.depth ?? 0.72,
+          bristleRelief: bs.impasto.bristleRelief ?? 0.78,
+          gloss: bs.impasto.gloss ?? 0.42,
+          reliefContrast: bs.impasto.reliefContrast ?? 1.15,
+          lightAzimuth: bs.impasto.lightAzimuth ?? 315,
+          lightElevation: bs.impasto.lightElevation ?? 50,
+        }
+      : null,
+  };
+}
+
+/**
+ * Uploads any uncached custom tips / sub-tips / dual-tips / paper texture once by content hash,
+ * then syncs the full CSP-compatible `NativeBrushConfig` to `ink-engine`.
+ */
+export async function syncNativeFullBrushConfig(
+  tool: ToolType,
+  bs: BrushSettings,
+  primaryColor: string,
+  secondaryColor: string,
+  isBgEraser = false
+): Promise<void> {
+  if (!cachedNativeActive || !isTauriDesktopRuntime()) return;
+  const payload = await buildNativeBrushConfigPayload(
+    tool,
+    bs,
+    primaryColor,
+    secondaryColor,
+    isBgEraser
+  );
+  await setNativeFullBrush(payload);
 }
 
 export function setNativePolicy(policy: NativeInteractionPolicy): Promise<void> {
@@ -1126,4 +1860,1146 @@ export function subscribeNativeStrokeCommitted(
   cb: (ev: NativeStrokeCommittedEvent) => void
 ): () => void {
   return subscribeTauriEvent<NativeStrokeCommittedEvent>(EVENT_STROKE_COMMITTED, cb);
+}
+
+// ---------------------------------------------------------------------------
+// Phase 6: Native Selection, GPU Liquify, Fill/Eyedropper, 5-Mode Transform,
+// Retouch, Gradients, Shapes, Live Filters/Tonal, Vector, Collab & Zero-Canvas IO
+// ---------------------------------------------------------------------------
+
+export interface NativeRectI32 {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export type NativeSelectionCombineMode = 'replace' | 'add' | 'subtract' | 'intersect';
+export type NativeWandReferMode = 'active' | 'all' | 'reference';
+
+export interface NativeSelectionMetaSnapshot {
+  active: boolean;
+  bounds: NativeRectI32;
+  version: number;
+  hasFloating: boolean;
+  floatingX?: number;
+  floatingY?: number;
+  floatingWidth?: number;
+  floatingHeight?: number;
+  floatingLayerId?: string;
+}
+
+export interface NativeSelectionChangedEvent {
+  docId: string;
+  selection: NativeSelectionMetaSnapshot;
+}
+
+export interface NativeSelectionFillResult {
+  modified: boolean;
+  dirtyRect: NativeRectI32;
+}
+
+export function subscribeNativeSelectionChanged(
+  cb: (ev: NativeSelectionChangedEvent) => void
+): () => void {
+  return subscribeTauriEvent<NativeSelectionChangedEvent>(EVENT_SELECTION_CHANGED, cb);
+}
+
+export async function nativeSelectRect(params: {
+  docId?: string | null;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  mode?: NativeSelectionCombineMode;
+}): Promise<NativeSelectionMetaSnapshot | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  return invokeNative<NativeSelectionMetaSnapshot>('native_select_rect', {
+    docId: params.docId ?? null,
+    x: Math.round(params.x),
+    y: Math.round(params.y),
+    width: Math.max(0, Math.round(params.width)),
+    height: Math.max(0, Math.round(params.height)),
+    mode: params.mode ?? 'replace',
+  });
+}
+
+export async function nativeSelectLasso(params: {
+  docId?: string | null;
+  points: [number, number][];
+  antiAlias?: boolean;
+  mode?: NativeSelectionCombineMode;
+}): Promise<NativeSelectionMetaSnapshot | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  return invokeNative<NativeSelectionMetaSnapshot>('native_select_lasso', {
+    docId: params.docId ?? null,
+    points: params.points,
+    antiAlias: params.antiAlias ?? true,
+    mode: params.mode ?? 'replace',
+  });
+}
+
+export async function nativeSelectMagicWand(params: {
+  docId?: string | null;
+  x: number;
+  y: number;
+  tolerance?: number;
+  contiguous?: boolean;
+  antiAlias?: boolean;
+  referMode?: NativeWandReferMode;
+  mode?: NativeSelectionCombineMode;
+}): Promise<NativeSelectionMetaSnapshot | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  return invokeNative<NativeSelectionMetaSnapshot>('native_select_magic_wand', {
+    docId: params.docId ?? null,
+    x: Math.round(params.x),
+    y: Math.round(params.y),
+    tolerance: params.tolerance ?? 32,
+    contiguous: params.contiguous ?? true,
+    antiAlias: params.antiAlias ?? true,
+    referMode: params.referMode ?? 'active',
+    mode: params.mode ?? 'replace',
+  });
+}
+
+export async function nativeSelectAll(
+  docId?: string | null
+): Promise<NativeSelectionMetaSnapshot | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  return invokeNative<NativeSelectionMetaSnapshot>('native_select_all', { docId: docId ?? null });
+}
+
+export async function nativeDeselect(
+  docId?: string | null
+): Promise<NativeSelectionMetaSnapshot | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  return invokeNative<NativeSelectionMetaSnapshot>('native_deselect', { docId: docId ?? null });
+}
+
+export async function nativeSelectionInvert(
+  docId?: string | null
+): Promise<NativeSelectionMetaSnapshot | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  return invokeNative<NativeSelectionMetaSnapshot>('native_selection_invert', {
+    docId: docId ?? null,
+  });
+}
+
+export async function nativeSelectionExpand(
+  pixels: number,
+  docId?: string | null
+): Promise<NativeSelectionMetaSnapshot | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  return invokeNative<NativeSelectionMetaSnapshot>('native_selection_expand', {
+    docId: docId ?? null,
+    pixels: Math.round(pixels),
+  });
+}
+
+export async function nativeSelectionFeather(
+  radius: number,
+  docId?: string | null
+): Promise<NativeSelectionMetaSnapshot | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  return invokeNative<NativeSelectionMetaSnapshot>('native_selection_feather', {
+    docId: docId ?? null,
+    radius,
+  });
+}
+
+export async function nativeSelectionClearPixels(
+  layerId?: string | null,
+  docId?: string | null
+): Promise<NativeSelectionFillResult | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  return invokeNative<NativeSelectionFillResult>('native_selection_clear_pixels', {
+    docId: docId ?? null,
+    layerId: layerId ?? null,
+  });
+}
+
+export async function nativeSelectionClearOutside(
+  layerId?: string | null,
+  docId?: string | null
+): Promise<NativeSelectionFillResult | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  return invokeNative<NativeSelectionFillResult>('native_selection_clear_outside', {
+    docId: docId ?? null,
+    layerId: layerId ?? null,
+  });
+}
+
+export async function nativeSelectionFillColor(params: {
+  color: string;
+  opacity?: number;
+  layerId?: string | null;
+  docId?: string | null;
+}): Promise<NativeSelectionFillResult | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  return invokeNative<NativeSelectionFillResult>('native_selection_fill_color', {
+    docId: params.docId ?? null,
+    layerId: params.layerId ?? null,
+    color: params.color,
+    opacity: params.opacity ?? 1.0,
+  });
+}
+
+export async function nativeSelectionCopy(
+  layerId?: string | null,
+  docId?: string | null
+): Promise<boolean> {
+  if (!isTauriDesktopRuntime()) return false;
+  return invokeNative<boolean>('native_selection_copy', {
+    docId: docId ?? null,
+    layerId: layerId ?? null,
+  });
+}
+
+export async function nativeSelectionCut(
+  layerId?: string | null,
+  docId?: string | null
+): Promise<boolean> {
+  if (!isTauriDesktopRuntime()) return false;
+  return invokeNative<boolean>('native_selection_cut', {
+    docId: docId ?? null,
+    layerId: layerId ?? null,
+  });
+}
+
+export async function nativeSelectionPaste(
+  newLayerId: string,
+  docId?: string | null
+): Promise<NativeDocumentMetaSnapshot | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  return invokeNative<NativeDocumentMetaSnapshot | null>('native_selection_paste', {
+    docId: docId ?? null,
+    newLayerId,
+  });
+}
+
+export async function nativeSelectionMoveToNewLayer(
+  newLayerId: string,
+  srcLayerId?: string | null,
+  docId?: string | null
+): Promise<NativeDocumentMetaSnapshot | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  return invokeNative<NativeDocumentMetaSnapshot | null>('native_selection_move_to_new_layer', {
+    docId: docId ?? null,
+    srcLayerId: srcLayerId ?? null,
+    newLayerId,
+  });
+}
+
+export async function nativeSelectionLiftFloating(
+  layerId?: string | null,
+  docId?: string | null
+): Promise<NativeSelectionMetaSnapshot | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  return invokeNative<NativeSelectionMetaSnapshot>('native_selection_lift_floating', {
+    docId: docId ?? null,
+    layerId: layerId ?? null,
+  });
+}
+
+export async function nativeSelectionMoveFloating(
+  x: number,
+  y: number,
+  docId?: string | null
+): Promise<NativeSelectionMetaSnapshot | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  return invokeNative<NativeSelectionMetaSnapshot>('native_selection_move_floating', {
+    docId: docId ?? null,
+    x: Math.round(x),
+    y: Math.round(y),
+  });
+}
+
+export async function nativeSelectionCommitFloating(
+  docId?: string | null
+): Promise<NativeSelectionMetaSnapshot | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  return invokeNative<NativeSelectionMetaSnapshot>('native_selection_commit_floating', {
+    docId: docId ?? null,
+  });
+}
+
+export async function nativeSelectionGetState(
+  docId?: string | null
+): Promise<NativeSelectionMetaSnapshot | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  return invokeNative<NativeSelectionMetaSnapshot>('native_selection_get_state', {
+    docId: docId ?? null,
+  });
+}
+
+// --- 2. Interactive DX12 GPU Liquify ---
+
+export type NativeLiquifyMode =
+  | 'push'
+  | 'expand'
+  | 'pinch'
+  | 'push-left'
+  | 'push-right'
+  | 'twirl-cw'
+  | 'twirl-ccw'
+  | 'reconstruct';
+
+export interface NativeLiquifyStepParams {
+  fromX: number;
+  fromY: number;
+  toX: number;
+  toY: number;
+  mode: NativeLiquifyMode;
+  size: number;
+  strength: number;
+  hardness: number;
+  pressure: number;
+  usePressure: boolean;
+}
+
+export async function nativeLiquifyBegin(
+  multiLayer: boolean = false,
+  layerIds?: string[] | null
+): Promise<string[]> {
+  if (!isTauriDesktopRuntime()) return [];
+  return invokeNative<string[]>('native_liquify_begin', {
+    multiLayer,
+    layerIds: layerIds ?? null,
+  });
+}
+
+export async function nativeLiquifyStepGpu(
+  step: NativeLiquifyStepParams
+): Promise<NativeRectI32 | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  return invokeNative<NativeRectI32>('native_liquify_step_gpu', { step });
+}
+
+export async function nativeLiquifyCommit(
+  docId?: string | null
+): Promise<{ layerIds: string[]; dirtyRect: NativeRectI32 } | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  return invokeNative<{ layerIds: string[]; dirtyRect: NativeRectI32 }>('native_liquify_commit', {
+    docId: docId ?? null,
+  });
+}
+
+export function nativeLiquifyCancel(): Promise<void> {
+  return invokeFireAndForget('native_liquify_cancel');
+}
+
+// --- 3. Direct Rust Flood Fill, Lasso Fill, Smart Line Fill & Eyedropper ---
+
+export type NativeFillReferMode = 'refer-all' | 'refer-active' | 'refer-reference';
+export type NativeEncloseTarget = 'all-enclosed' | 'unfilled-only';
+
+export interface NativeFillOutcome {
+  modified: boolean;
+  layerId: string;
+  dirtyRect: NativeRectI32;
+}
+
+export interface NativePickedColor {
+  hex: string;
+  r: number;
+  g: number;
+  b: number;
+  a: number;
+}
+
+export async function nativeFloodFillDoc(
+  params: {
+    x: number;
+    y: number;
+    color: string;
+    tolerance?: number;
+    closeGap?: number;
+    areaScale?: number;
+    antiAlias?: boolean;
+    opacity?: number;
+    referMode?: NativeFillReferMode;
+    layerId?: string | null;
+  },
+  docId?: string | null
+): Promise<NativeFillOutcome | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  return invokeNative<NativeFillOutcome>('native_flood_fill_doc', {
+    docId: docId ?? null,
+    params: {
+      x: Math.round(params.x),
+      y: Math.round(params.y),
+      color: params.color,
+      tolerance: Math.round(params.tolerance ?? 32),
+      closeGap: Math.max(0, Math.round(params.closeGap ?? 0)),
+      areaScale: Math.round(params.areaScale ?? 0),
+      antiAlias: params.antiAlias ?? true,
+      opacity: params.opacity ?? 1.0,
+      referMode: params.referMode ?? 'refer-all',
+      layerId: params.layerId ?? null,
+    },
+  });
+}
+
+export async function nativeLassoFillDoc(
+  params: {
+    points: [number, number][];
+    color: string;
+    opacity?: number;
+    antiAlias?: boolean;
+    layerId?: string | null;
+  },
+  docId?: string | null
+): Promise<NativeFillOutcome | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  return invokeNative<NativeFillOutcome>('native_lasso_fill_doc', {
+    docId: docId ?? null,
+    params: {
+      points: params.points,
+      color: params.color,
+      opacity: params.opacity ?? 1.0,
+      antiAlias: params.antiAlias ?? true,
+      layerId: params.layerId ?? null,
+    },
+  });
+}
+
+export async function nativeEncloseFillDoc(
+  params: {
+    points: [number, number][];
+    color: string;
+    tolerance?: number;
+    closeGap?: number;
+    areaScale?: number;
+    antiAlias?: boolean;
+    opacity?: number;
+    referMode?: NativeFillReferMode;
+    encloseTarget?: NativeEncloseTarget;
+    layerId?: string | null;
+  },
+  docId?: string | null
+): Promise<NativeFillOutcome | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  return invokeNative<NativeFillOutcome>('native_enclose_fill_doc', {
+    docId: docId ?? null,
+    params: {
+      points: params.points,
+      color: params.color,
+      tolerance: Math.round(params.tolerance ?? 32),
+      closeGap: Math.max(0, Math.round(params.closeGap ?? 4)),
+      areaScale: Math.round(params.areaScale ?? 0),
+      antiAlias: params.antiAlias ?? true,
+      opacity: params.opacity ?? 1.0,
+      referMode: params.referMode ?? 'refer-all',
+      encloseTarget: params.encloseTarget ?? 'all-enclosed',
+      layerId: params.layerId ?? null,
+    },
+  });
+}
+
+export async function nativePaintUnfilledDoc(
+  params: {
+    points: [number, number][];
+    brushRadius: number;
+    color: string;
+    tolerance?: number;
+    closeGap?: number;
+    areaScale?: number;
+    antiAlias?: boolean;
+    opacity?: number;
+    referMode?: NativeFillReferMode;
+    layerId?: string | null;
+  },
+  docId?: string | null
+): Promise<NativeFillOutcome | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  return invokeNative<NativeFillOutcome>('native_paint_unfilled_doc', {
+    docId: docId ?? null,
+    params: {
+      points: params.points,
+      brushRadius: params.brushRadius,
+      color: params.color,
+      tolerance: Math.round(params.tolerance ?? 32),
+      closeGap: Math.max(0, Math.round(params.closeGap ?? 4)),
+      areaScale: Math.round(params.areaScale ?? 0),
+      antiAlias: params.antiAlias ?? true,
+      opacity: params.opacity ?? 1.0,
+      referMode: params.referMode ?? 'refer-all',
+      layerId: params.layerId ?? null,
+    },
+  });
+}
+
+export async function nativePickColor(params: {
+  x: number;
+  y: number;
+  sampleAllLayers?: boolean;
+  layerId?: string | null;
+  docId?: string | null;
+}): Promise<NativePickedColor | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  return invokeNative<NativePickedColor>('native_pick_color', {
+    docId: params.docId ?? null,
+    x: Math.round(params.x),
+    y: Math.round(params.y),
+    sampleAllLayers: params.sampleAllLayers ?? true,
+    layerId: params.layerId ?? null,
+  });
+}
+
+// --- 4. Interactive 5-Mode GPU Transform & Warp ---
+
+export type NativeTransformMode = 'affine' | 'perspective' | 'mesh' | 'puppet' | 'cage';
+
+export interface NativePoint2D {
+  x: number;
+  y: number;
+}
+
+export interface NativeAffineState {
+  tx: number;
+  ty: number;
+  scaleX: number;
+  scaleY: number;
+  rotation: number;
+  skewX: number;
+  skewY: number;
+  pivotX: number;
+  pivotY: number;
+}
+
+export interface NativeMeshState {
+  cols: number;
+  rows: number;
+  points: NativePoint2D[];
+}
+
+export interface NativePuppetPin {
+  id: string;
+  restX: number;
+  restY: number;
+  x: number;
+  y: number;
+  rotation: number;
+  depth: number;
+}
+
+export interface NativePuppetState {
+  pins: NativePuppetPin[];
+  triangleCount: number;
+}
+
+export interface NativeCageState {
+  restVertices: NativePoint2D[];
+  vertices: NativePoint2D[];
+  closed: boolean;
+}
+
+export interface NativeTransformSessionSnapshot {
+  active: boolean;
+  mode: NativeTransformMode;
+  bounds: NativeRectI32;
+  layerIds: string[];
+  affine: NativeAffineState;
+  corners: [NativePoint2D, NativePoint2D, NativePoint2D, NativePoint2D];
+  mesh: NativeMeshState;
+  puppet: NativePuppetState;
+  cage: NativeCageState;
+}
+
+export type NativeTransformUpdatePayload =
+  | { kind: 'affine'; state: NativeAffineState }
+  | { kind: 'perspective'; corners: [NativePoint2D, NativePoint2D, NativePoint2D, NativePoint2D] }
+  | { kind: 'mesh'; mesh: NativeMeshState }
+  | { kind: 'puppet'; pins: NativePuppetPin[] }
+  | {
+      kind: 'cage';
+      restVertices: NativePoint2D[];
+      vertices: NativePoint2D[];
+      closed: boolean;
+    };
+
+export interface NativeTransformCommitResult {
+  modified: boolean;
+  layerIds: string[];
+  dirtyRect: NativeRectI32;
+}
+
+export async function nativeTransformBegin(
+  mode: NativeTransformMode,
+  layerIds?: string[] | null
+): Promise<NativeTransformSessionSnapshot | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  return invokeNative<NativeTransformSessionSnapshot>('native_transform_begin', {
+    mode,
+    layerIds: layerIds ?? null,
+  });
+}
+
+export async function nativeTransformUpdate(
+  payload: NativeTransformUpdatePayload
+): Promise<NativeTransformSessionSnapshot | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  return invokeNative<NativeTransformSessionSnapshot>('native_transform_update', { payload });
+}
+
+export async function nativeTransformSwitchMode(
+  nextMode: NativeTransformMode
+): Promise<NativeTransformSessionSnapshot | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  return invokeNative<NativeTransformSessionSnapshot>('native_transform_switch_mode', {
+    nextMode,
+  });
+}
+
+export async function nativeTransformCommit(
+  docId?: string | null
+): Promise<NativeTransformCommitResult | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  return invokeNative<NativeTransformCommitResult>('native_transform_commit', {
+    docId: docId ?? null,
+  });
+}
+
+export function nativeTransformCancel(): Promise<void> {
+  return invokeFireAndForget('native_transform_cancel');
+}
+
+// --- 5. Direct Rust Retouch ---
+
+export type NativeRetouchKind =
+  | 'smudge'
+  | 'blur'
+  | 'dodge'
+  | 'burn'
+  | 'sponge'
+  | 'clone-stamp'
+  | 'heal';
+
+export interface NativeRetouchStepParams {
+  fromX: number;
+  fromY: number;
+  toX: number;
+  toY: number;
+  pressure: number;
+  sourceOrigin?: [number, number] | null;
+  settings: {
+    kind: NativeRetouchKind;
+    size: number;
+    hardness: number;
+    strength: number;
+    usePressure: boolean;
+    smudgeFingerPainting?: boolean;
+    fgColor?: string;
+    pigmentBlending?: boolean;
+    pigmentStrength?: number;
+    tonalRange?: 'shadows' | 'midtones' | 'highlights';
+    protectTones?: boolean;
+    spongeMode?: 'saturate' | 'desaturate';
+    cloneAligned?: boolean;
+    cloneSampleMode?: 'active' | 'all-visible';
+  };
+}
+
+export async function nativeRetouchStep(
+  params: NativeRetouchStepParams,
+  docId?: string | null
+): Promise<NativeRectI32 | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  return invokeNative<NativeRectI32>('native_retouch_step', {
+    docId: docId ?? null,
+    params,
+  });
+}
+
+export async function nativeRetouchCommit(
+  docId?: string | null
+): Promise<{ modified: boolean; layerId: string; dirtyRect: NativeRectI32 } | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  return invokeNative<{ modified: boolean; layerId: string; dirtyRect: NativeRectI32 }>(
+    'native_retouch_commit',
+    { docId: docId ?? null }
+  );
+}
+
+export function nativeRetouchCancel(docId?: string | null): Promise<void> {
+  return invokeFireAndForget('native_retouch_cancel', { docId: docId ?? null });
+}
+
+// --- 6. Gradients, Shapes & QuickShape ---
+
+export interface NativeGradientParams {
+  gradientType: 'linear' | 'radial' | 'conical' | 'diamond' | 'mesh';
+  stops: { position: number; color: string; opacity: number }[];
+  start: [number, number];
+  end: [number, number];
+  repeat?: 'clamp' | 'repeat' | 'reflect';
+  blendMode?: 'normal' | 'multiply' | 'screen' | 'overlay';
+  opacity?: number;
+  dither?: boolean;
+  reverse?: boolean;
+  pigmentBlending?: boolean;
+  mesh?: {
+    cols: number;
+    rows: number;
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    rotation: number;
+    nodes: { u: number; v: number; color: string; opacity: number }[];
+  } | null;
+  layerId?: string | null;
+}
+
+export async function nativeGradientPreview(
+  params: NativeGradientParams,
+  docId?: string | null
+): Promise<NativeRectI32 | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  return invokeNative<NativeRectI32>('native_gradient_preview', {
+    docId: docId ?? null,
+    params,
+  });
+}
+
+export async function nativeGradientCommit(
+  params: NativeGradientParams,
+  docId?: string | null
+): Promise<{ modified: boolean; layerId: string; dirtyRect: NativeRectI32 } | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  return invokeNative<{ modified: boolean; layerId: string; dirtyRect: NativeRectI32 }>(
+    'native_gradient_commit',
+    { docId: docId ?? null, params }
+  );
+}
+
+export interface NativeShapeParams {
+  kind:
+    | 'line'
+    | 'rectangle'
+    | 'rounded-rect'
+    | 'ellipse'
+    | 'triangle'
+    | 'polygon'
+    | 'star'
+    | 'arrow';
+  start: [number, number];
+  end: [number, number];
+  mode: 'stroke' | 'fill' | 'both';
+  strokeColor: string;
+  fillColor: string;
+  strokeWidth: number;
+  opacity?: number;
+  dashed?: boolean;
+  dashLength?: number;
+  dashGap?: number;
+  cornerRadius?: number;
+  polygonSides?: number;
+  starInnerRatio?: number;
+  antiAlias?: boolean;
+  layerId?: string | null;
+}
+
+export async function nativeShapePreview(
+  params: NativeShapeParams,
+  docId?: string | null
+): Promise<NativeRectI32 | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  return invokeNative<NativeRectI32>('native_shape_preview', {
+    docId: docId ?? null,
+    params,
+  });
+}
+
+export async function nativeShapeCommit(
+  params: NativeShapeParams,
+  docId?: string | null
+): Promise<{ modified: boolean; layerId: string; dirtyRect: NativeRectI32 } | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  return invokeNative<{ modified: boolean; layerId: string; dirtyRect: NativeRectI32 }>(
+    'native_shape_commit',
+    { docId: docId ?? null, params }
+  );
+}
+
+export interface NativeQuickShapeResult {
+  recognized: boolean;
+  kind?: 'line' | 'arc' | 'circle' | 'ellipse' | 'triangle' | 'rectangle';
+  snappedPoints: [number, number][];
+  closed: boolean;
+}
+
+export async function nativeRecognizeQuickShape(
+  points: [number, number][]
+): Promise<NativeQuickShapeResult | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  return invokeNative<NativeQuickShapeResult>('native_recognize_quick_shape', { points });
+}
+
+export function nativeClearToolPreview(): Promise<void> {
+  return invokeFireAndForget('native_clear_tool_preview');
+}
+
+// --- 7. Live GPU Filters, Tonal Corrections & Layer Histogram ---
+
+export type NativeFilterSpec =
+  | { kind: 'gaussian-blur'; radius: number }
+  | { kind: 'motion-blur'; distance: number; angle: number }
+  | { kind: 'unsharp-mask'; amount: number; radius: number; threshold: number }
+  | { kind: 'film-grain'; intensity: number; size: number; monochrome: boolean; seed: number };
+
+export type NativeTonalSpec =
+  | { kind: 'brightness-contrast'; brightness: number; contrast: number }
+  | { kind: 'binarization'; threshold: number }
+  | { kind: 'hue-saturation'; hue: number; saturation: number; luminosity: number }
+  | { kind: 'posterization'; levels: number }
+  | {
+      kind: 'level-correction';
+      inBlack: number;
+      inWhite: number;
+      gamma: number;
+      outBlack: number;
+      outWhite: number;
+    }
+  | { kind: 'reverse-gradient' }
+  | {
+      kind: 'curves';
+      rgb: { x: number; y: number }[];
+      r: { x: number; y: number }[];
+      g: { x: number; y: number }[];
+      b: { x: number; y: number }[];
+    }
+  | { kind: 'gradient-map'; stops: { position: number; color: string }[] }
+  | {
+      kind: 'color-balance';
+      shadows: [number, number, number];
+      midtones: [number, number, number];
+      highlights: [number, number, number];
+      preserveLuminosity: boolean;
+    };
+
+export type NativeImageOpSpec =
+  | { category: 'filter'; filter: NativeFilterSpec }
+  | { category: 'tonal'; tonal: NativeTonalSpec };
+
+export interface NativeLayerHistogram {
+  luminance: number[];
+  r: number[];
+  g: number[];
+  b: number[];
+  pixelCount: number;
+}
+
+export async function nativeImageOpPreview(
+  op: NativeImageOpSpec,
+  layerId?: string | null,
+  docId?: string | null
+): Promise<NativeRectI32 | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  return invokeNative<NativeRectI32>('native_image_op_preview', {
+    docId: docId ?? null,
+    layerId: layerId ?? null,
+    op,
+  });
+}
+
+export async function nativeImageOpApply(
+  op: NativeImageOpSpec,
+  layerId?: string | null,
+  docId?: string | null
+): Promise<{ modified: boolean; layerId: string; dirtyRect: NativeRectI32 } | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  return invokeNative<{ modified: boolean; layerId: string; dirtyRect: NativeRectI32 }>(
+    'native_image_op_apply',
+    {
+      docId: docId ?? null,
+      layerId: layerId ?? null,
+      op,
+    }
+  );
+}
+
+export async function nativeLayerHistogram(
+  layerId?: string | null,
+  docId?: string | null
+): Promise<NativeLayerHistogram | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  return invokeNative<NativeLayerHistogram>('native_layer_histogram', {
+    docId: docId ?? null,
+    layerId: layerId ?? null,
+  });
+}
+
+// --- 8. Vector Layer & Bézier Pen Fast Rasterization ---
+
+export interface NativeVectorStrokePath {
+  id: string;
+  points: { x: number; y: number; pressure: number; width?: number }[];
+  color: string;
+  size: number;
+  opacity?: number;
+  hardness?: number;
+  closed?: boolean;
+}
+
+export async function nativeRasterizeVectorLayer(
+  layerId: string,
+  strokes: NativeVectorStrokePath[],
+  recordHistory: boolean = true,
+  docId?: string | null
+): Promise<{ modified: boolean; layerId: string; dirtyRect: NativeRectI32 } | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  return invokeNative<{ modified: boolean; layerId: string; dirtyRect: NativeRectI32 }>(
+    'native_rasterize_vector_layer',
+    {
+      docId: docId ?? null,
+      layerId,
+      strokes,
+      recordHistory,
+    }
+  );
+}
+
+export async function nativeRasterizeBezier(
+  params: {
+    anchors: { x: number; y: number; handleIn?: [number, number] | null; handleOut?: [number, number] | null }[];
+    closed?: boolean;
+    strokeColor?: string;
+    fillColor?: string | null;
+    strokeWidth?: number;
+    opacity?: number;
+    stroke?: boolean;
+    fill?: boolean;
+    antiAlias?: boolean;
+    layerId?: string | null;
+  },
+  docId?: string | null
+): Promise<{ modified: boolean; layerId: string; dirtyRect: NativeRectI32 } | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  return invokeNative<{ modified: boolean; layerId: string; dirtyRect: NativeRectI32 }>(
+    'native_rasterize_bezier',
+    { docId: docId ?? null, params }
+  );
+}
+
+// --- 9. Multiplayer Collab GPU Draft Fast-Path & Direct Binary Tile Delta Sync ---
+
+export function nativeCollabRemoteStrokeStart(params: {
+  peerId: string;
+  strokeId: string;
+  layerId: string;
+  color: string;
+  size: number;
+  opacity: number;
+  hardness: number;
+  isEraser: boolean;
+  usePressureSize: boolean;
+}): Promise<void> {
+  return invokeFireAndForget('native_collab_remote_stroke_start', { params });
+}
+
+export function nativeCollabRemoteStrokeChunk(
+  peerId: string,
+  strokeId: string,
+  points: { x: number; y: number; pressure: number }[]
+): Promise<void> {
+  return invokeFireAndForget('native_collab_remote_stroke_chunk', {
+    peerId,
+    strokeId,
+    points,
+  });
+}
+
+export function nativeCollabRemoteStrokeFinish(
+  peerId: string,
+  strokeId: string,
+  expectedTiles: number = 0
+): Promise<void> {
+  return invokeFireAndForget('native_collab_remote_stroke_finish', {
+    peerId,
+    strokeId,
+    expectedTiles,
+  });
+}
+
+export function nativeCollabRemoteStrokeDispose(peerId: string, strokeId: string): Promise<void> {
+  return invokeFireAndForget('native_collab_remote_stroke_dispose', { peerId, strokeId });
+}
+
+export function nativeCollabRemotePeerDispose(peerId: string): Promise<void> {
+  return invokeFireAndForget('native_collab_remote_peer_dispose', { peerId });
+}
+
+export async function nativeCollabEncodeTiles(
+  layerId: string,
+  coords?: { tx: number; ty: number }[] | null,
+  docId?: string | null
+): Promise<Uint8Array[]> {
+  if (!isTauriDesktopRuntime()) return [];
+  const { invoke } = await import('@tauri-apps/api/core');
+  const raw = await invoke<ArrayBuffer>('native_collab_encode_tiles', {
+    docId: docId ?? null,
+    layerId,
+    coords: coords ?? null,
+  });
+  const bytes = new Uint8Array(raw);
+  if (bytes.byteLength < 4) return [];
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const count = view.getUint32(0, true);
+  const packets: Uint8Array[] = [];
+  let offset = 4;
+  for (let i = 0; i < count && offset + 4 <= bytes.byteLength; i++) {
+    const len = view.getUint32(offset, true);
+    offset += 4;
+    if (offset + len > bytes.byteLength) break;
+    packets.push(bytes.slice(offset, offset + len));
+    offset += len;
+  }
+  return packets;
+}
+
+export async function nativeCollabApplyTileDelta(
+  layerId: string,
+  packet: Uint8Array,
+  bumpEpoch: boolean = true,
+  docId?: string | null
+): Promise<{ layerId: string; tx: number; ty: number; codec: number; cleared: boolean } | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  const { invoke } = await import('@tauri-apps/api/core');
+  const payload =
+    packet.byteOffset === 0 && packet.byteLength === packet.buffer.byteLength
+      ? packet
+      : packet.slice();
+  const headers: Record<string, string> = {
+    'x-layer-id': encodeURIComponent(layerId),
+    'x-bump-epoch': bumpEpoch ? '1' : '0',
+  };
+  if (docId) headers['x-doc-id'] = encodeURIComponent(docId);
+  return invoke('native_collab_apply_tile_delta', payload, { headers });
+}
+
+export async function nativeCollabEncodeMask(
+  layerId: string,
+  docId?: string | null
+): Promise<Uint8Array | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  const { invoke } = await import('@tauri-apps/api/core');
+  const raw = await invoke<ArrayBuffer>('native_collab_encode_mask', {
+    docId: docId ?? null,
+    layerId,
+  });
+  return new Uint8Array(raw);
+}
+
+export async function nativeCollabApplyMask(
+  layerId: string,
+  packet: Uint8Array,
+  docId?: string | null
+): Promise<void> {
+  if (!isTauriDesktopRuntime()) return;
+  const { invoke } = await import('@tauri-apps/api/core');
+  const payload =
+    packet.byteOffset === 0 && packet.byteLength === packet.buffer.byteLength
+      ? packet
+      : packet.slice();
+  const headers: Record<string, string> = {
+    'x-layer-id': encodeURIComponent(layerId),
+  };
+  if (docId) headers['x-doc-id'] = encodeURIComponent(docId);
+  await invoke('native_collab_apply_mask', payload, { headers });
+}
+
+export async function nativeCollabChecksum(docId?: string | null): Promise<string | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  return invokeNative<string>('native_collab_checksum', { docId: docId ?? null });
+}
+
+// --- 10. Zero-Canvas Native Image Export, Import & Layer Read ---
+
+export async function exportNativeDocumentImage(params: {
+  docId?: string | null;
+  format: 'png' | 'jpg' | 'jpeg' | 'webp';
+  quality?: number;
+  options?: NativeFlattenOptions;
+}): Promise<Uint8Array | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  const { invoke } = await import('@tauri-apps/api/core');
+  const raw = await invoke<ArrayBuffer>('native_engine_export_image', {
+    docId: params.docId ?? null,
+    format: params.format,
+    quality: params.quality ?? 0.92,
+    options: params.options ?? null,
+  });
+  return new Uint8Array(raw);
+}
+
+export async function importNativeImageLayer(params: {
+  docId?: string | null;
+  layerId: string;
+  name: string;
+  bytes: Uint8Array;
+  offsetX?: number;
+  offsetY?: number;
+  recordHistory?: boolean;
+}): Promise<NativeDocumentMetaSnapshot | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  const { invoke } = await import('@tauri-apps/api/core');
+  const payload =
+    params.bytes.byteOffset === 0 && params.bytes.byteLength === params.bytes.buffer.byteLength
+      ? params.bytes
+      : params.bytes.slice();
+  const headers: Record<string, string> = {
+    'x-layer-id': encodeURIComponent(params.layerId),
+    'x-name': encodeURIComponent(params.name),
+    'x-record-history': params.recordHistory === false ? '0' : '1',
+  };
+  if (params.docId) headers['x-doc-id'] = encodeURIComponent(params.docId);
+  if (params.offsetX !== undefined) headers['x-offset-x'] = String(Math.round(params.offsetX));
+  if (params.offsetY !== undefined) headers['x-offset-y'] = String(Math.round(params.offsetY));
+  return invoke<NativeDocumentMetaSnapshot>('native_engine_import_image_layer', payload, {
+    headers,
+  });
+}
+
+export async function readNativeLayerBoundsRgba(
+  layerId: string,
+  docId?: string | null
+): Promise<{ x: number; y: number; width: number; height: number; rgba: Uint8ClampedArray<ArrayBuffer> } | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  const { invoke } = await import('@tauri-apps/api/core');
+  const raw = await invoke<ArrayBuffer>('native_engine_read_layer_rgba', {
+    docId: docId ?? null,
+    layerId,
+  });
+  const bytes = new Uint8Array(raw);
+  if (bytes.byteLength < 17 || bytes[0] === 0) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const x = view.getInt32(1, true);
+  const y = view.getInt32(5, true);
+  const width = view.getUint32(9, true);
+  const height = view.getUint32(13, true);
+  const rgba = new Uint8ClampedArray(new ArrayBuffer(bytes.byteLength - 17));
+  rgba.set(bytes.subarray(17));
+  return { x, y, width, height, rgba };
+}
+
+export async function readNativeLayerMaskRgba(
+  layerId: string,
+  docId?: string | null
+): Promise<{ width: number; height: number; defaultColor: number; rgba: Uint8ClampedArray<ArrayBuffer> } | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  const { invoke } = await import('@tauri-apps/api/core');
+  const raw = await invoke<ArrayBuffer>('native_engine_read_layer_mask_rgba', {
+    docId: docId ?? null,
+    layerId,
+  });
+  const bytes = new Uint8Array(raw);
+  if (bytes.byteLength < 10 || bytes[0] === 0) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const defaultColor = bytes[1];
+  const width = view.getUint32(2, true);
+  const height = view.getUint32(6, true);
+  const rgba = new Uint8ClampedArray(new ArrayBuffer(bytes.byteLength - 10));
+  rgba.set(bytes.subarray(10));
+  return { width, height, defaultColor, rgba };
 }

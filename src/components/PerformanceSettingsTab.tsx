@@ -555,7 +555,8 @@ export const PerformanceSettingsTab: React.FC<PerformanceSettingsTabProps> = ({
             {hwInfo.gpus.map((gpu) => {
               const gpuName = gpu.name || t('Graphics Adapter');
               const isActive =
-                telemetry?.compositor?.backend === 'webgl2' &&
+                (telemetry?.compositor?.backend === 'dx12' ||
+                  telemetry?.compositor?.backend === 'webgl2') &&
                 gpuName.length > 0 &&
                 activeRendererLower.includes(gpuName.toLowerCase().slice(0, 14));
               return (

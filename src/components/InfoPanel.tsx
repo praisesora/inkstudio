@@ -3,7 +3,6 @@ import { Clock, Crosshair, Layers, Cpu, Monitor, Trash2 } from 'lucide-react';
 import { CanvasColorMode, LayerItem } from '../types/editor';
 import { ThemePreset, hexToRgb } from '../types/settings';
 import { useDocumentStore, useToolStore, uiStoreActions } from '../stores';
-import { documentStore } from '../utils/documentStore';
 import { performanceManager } from '../utils/performanceManager';
 import { recoveryService } from '../services/recoveryService';
 import {
@@ -114,16 +113,13 @@ export const InfoPanel: React.FC<InfoPanelProps> = React.memo(
     const [memoryStats, setMemoryStats] = useState<{
       usedMb: number;
       budgetMb: number;
-      backend: 'webgl2' | 'canvas2d';
+      backend: 'dx12' | 'webgl2' | 'canvas2d';
       vramMb: number;
-    }>(() => {
-      const cfg = performanceManager.getConfig();
-      return {
-        usedMb: Math.round((documentStore.getTotalActiveTileBytes() / (1024 * 1024)) * 10) / 10,
-        budgetMb: Math.max(1, Math.round(documentStore.getTileBudgetBytes() / (1024 * 1024))),
-        backend: cfg.renderBackend === 'canvas2d' ? 'canvas2d' : 'webgl2',
-        vramMb: 0,
-      };
+    }>({
+      usedMb: 0,
+      budgetMb: 1024,
+      backend: 'dx12',
+      vramMb: 0,
     });
 
     useEffect(() => {
@@ -132,12 +128,8 @@ export const InfoPanel: React.FC<InfoPanelProps> = React.memo(
         if (recoveryService.getIsDrawingActive()) return;
         const t = await performanceManager.getMemoryTelemetry();
         if (!active) return;
-        const usedMb =
-          Math.round((documentStore.getTotalActiveTileBytes() / (1024 * 1024)) * 10) / 10;
-        const budgetMb = Math.max(
-          1,
-          Math.round(documentStore.getTileBudgetBytes() / (1024 * 1024))
-        );
+        const usedMb = Math.round(t.activeTileMb * 10) / 10;
+        const budgetMb = Math.max(1, Math.round(t.tileBudgetMb));
         const backend = t.compositor.backend;
         const vramMb = t.compositor.estimatedVramMb;
         setMemoryStats((prev) =>
@@ -305,9 +297,11 @@ export const InfoPanel: React.FC<InfoPanelProps> = React.memo(
               <span>{t('Engine')}</span>
             </span>
             <span className="font-ui-mono tabular-nums text-ui-primary">
-              {memoryStats.backend === 'webgl2'
-                ? `WebGL2${memoryStats.vramMb > 0 ? ` · ${memoryStats.vramMb} MB` : ''}`
-                : t('Canvas 2D (CPU)')}
+              {memoryStats.backend === 'dx12'
+                ? `DX12 (wgpu)${memoryStats.vramMb > 0 ? ` · ${memoryStats.vramMb} MB` : ''}`
+                : memoryStats.backend === 'webgl2'
+                  ? `WebGL2${memoryStats.vramMb > 0 ? ` · ${memoryStats.vramMb} MB` : ''}`
+                  : t('Canvas 2D (CPU)')}
             </span>
           </div>
           <div className="flex flex-col gap-1 pt-1 mt-0.5 border-t border-ui-subtle">

@@ -171,9 +171,10 @@ impl TileData {
     /// Returns true if this tile represents completely transparent / empty pixels.
     pub fn is_empty(&self, scratch: Option<&dyn ScratchBackend>) -> bool {
         match &self.storage {
-            TileStorage::SolidColor { rgba8, .. } => match self.kind {
+            TileStorage::SolidColor { rgba8, rgba16f } => match self.kind {
                 TileKind::Mask => rgba8[0] == 0,
                 TileKind::Raster => rgba8[3] == 0,
+                TileKind::ImpastoHeight => (rgba16f[0] & 0x7FFF) == 0,
             },
             TileStorage::Raw(raw) => {
                 if self.kind == TileKind::Mask {
@@ -386,6 +387,28 @@ impl TileData {
             &raw,
             self.format,
             TileFormat::Rgba16Float,
+            128,
+            false,
+        ))
+    }
+
+    /// Materializes this tile as 131,072-byte `R16Float` impasto heightfield for GPU upload.
+    pub fn to_r16f(&self, scratch: Option<&dyn ScratchBackend>) -> Result<Vec<u8>, String> {
+        if let TileStorage::SolidColor { rgba16f, .. } = self.storage {
+            return Ok(expand_solid_to_raw(
+                TileFormat::Height16Float,
+                [0, 0, 0, 0],
+                rgba16f,
+            ));
+        }
+        let raw = self.materialize_raw(scratch)?;
+        if self.format == TileFormat::Height16Float {
+            return Ok(raw);
+        }
+        Ok(convert_tile_bytes(
+            &raw,
+            self.format,
+            TileFormat::Height16Float,
             128,
             false,
         ))

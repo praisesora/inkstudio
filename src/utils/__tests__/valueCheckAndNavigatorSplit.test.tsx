@@ -26,15 +26,31 @@ import {
 } from '../../components/NavigatorPanel';
 import { Header } from '../../components/Header';
 import { StatusBar } from '../../components/StatusBar';
-import { SparseTileGrid, TILE_SIZE } from '../tileEngine';
-import {
-  COMPOSITOR_INSTANCED_VERTEX_SHADER,
-  COMPOSITOR_VERTEX_SHADER,
-  VIEWPORT_DRAFT_VERTEX_SHADER,
-  ViewportCompositor,
-} from '../compositor';
 import { CameraSubscriber, CameraTransformState, CanvasNavigationHandle } from '../../hooks/useCanvasNavigation';
 import { CanvasDimensions, LayerItem } from '../../types/editor';
+
+const mockNativeNav = vi.hoisted(() => ({
+  renderNativeNavigatorPreview: vi.fn(),
+  strokeListeners: new Set<() => void>(),
+}));
+
+vi.mock('../nativeEngineBridge', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../nativeEngineBridge')>();
+  return {
+    ...actual,
+    isNativeCanvasActive: () => true,
+    renderNativeNavigatorPreview: (...args: unknown[]) =>
+      mockNativeNav.renderNativeNavigatorPreview(...args),
+    subscribeNativeStrokeCommitted: (cb: () => void) => {
+      mockNativeNav.strokeListeners.add(cb);
+      return () => {
+        mockNativeNav.strokeListeners.delete(cb);
+      };
+    },
+    subscribeNativeHistory: () => () => {},
+    subscribeNativeThumbnails: () => () => {},
+  };
+});
 
 function createMemoryStorage(): Storage {
   const store = new Map<string, string>();
@@ -435,191 +451,6 @@ function createMockNavigation(initial?: Partial<CameraTransformState>) {
   return { handle, setPanLive, setZoomLive, commitCameraState };
 }
 
-function createMockWebGL2Harness() {
-  let programId = 1;
-  const shaderSourceByObj = new Map<object, string>();
-  const programTag = new Map<object, string>();
-  const uniformMeta = new Map<object, { prog: object; name: string }>();
-  const programUniforms = new Map<object, Map<string, unknown>>();
-  const drawProgramHistory: string[] = [];
-  let activeProgram: any = null;
-
-  const gl: Record<string, any> = {
-    VERTEX_SHADER: 0x8b31,
-    FRAGMENT_SHADER: 0x8b30,
-    COMPILE_STATUS: 0x8b81,
-    LINK_STATUS: 0x8b82,
-    ARRAY_BUFFER: 0x8892,
-    STATIC_DRAW: 0x88e4,
-    DYNAMIC_DRAW: 0x88e8,
-    FLOAT: 0x1406,
-    TRIANGLES: 0x0004,
-    TEXTURE0: 0x84c0,
-    TEXTURE1: 0x84c1,
-    TEXTURE2: 0x84c2,
-    TEXTURE3: 0x84c3,
-    TEXTURE_2D: 0x0de1,
-    TEXTURE_2D_ARRAY: 0x8c1a,
-    TEXTURE_WRAP_S: 0x2802,
-    TEXTURE_WRAP_T: 0x2803,
-    TEXTURE_MIN_FILTER: 0x2801,
-    TEXTURE_MAG_FILTER: 0x2800,
-    CLAMP_TO_EDGE: 0x812f,
-    LINEAR: 0x2601,
-    NEAREST: 0x2600,
-    RGBA: 0x1908,
-    RGBA8: 0x8058,
-    UNSIGNED_BYTE: 0x1401,
-    BLEND: 0x0be2,
-    ONE: 1,
-    ZERO: 0,
-    ONE_MINUS_SRC_ALPHA: 0x0303,
-    COLOR_BUFFER_BIT: 0x4000,
-    STENCIL_BUFFER_BIT: 0x0400,
-    STENCIL_TEST: 0x0b90,
-    FRAMEBUFFER: 0x8d40,
-    COLOR_ATTACHMENT0: 0x8ce0,
-    STENCIL_ATTACHMENT: 0x8d20,
-    RENDERBUFFER: 0x8d41,
-    STENCIL_INDEX8: 0x8d48,
-    FRAMEBUFFER_COMPLETE: 0x8cd5,
-    UNPACK_PREMULTIPLY_ALPHA_WEBGL: 0x9241,
-    MAX_ARRAY_TEXTURE_LAYERS: 0x88ff,
-
-    createShader: (type: number) => ({ __shader: type }),
-    shaderSource: (shader: object, src: string) => shaderSourceByObj.set(shader, src),
-    compileShader: () => {},
-    getShaderParameter: () => true,
-    getShaderInfoLog: () => '',
-    createProgram: () => {
-      const p = { id: programId++ };
-      programUniforms.set(p, new Map());
-      return p;
-    },
-    attachShader: (prog: object, shader: object) => {
-      const src = shaderSourceByObj.get(shader) || '';
-      if (src === COMPOSITOR_INSTANCED_VERTEX_SHADER) programTag.set(prog, 'instanced');
-      else if (src === VIEWPORT_DRAFT_VERTEX_SHADER) programTag.set(prog, 'viewportDraft');
-      else if (src === COMPOSITOR_VERTEX_SHADER && !programTag.has(prog)) programTag.set(prog, 'standard');
-      else if (src.includes('u_blitTexture')) programTag.set(prog, 'blit');
-      else if (src.includes('u_sceneTexture')) programTag.set(prog, 'softProof');
-      else if (src.includes('u_lutTexture')) programTag.set(prog, 'adjustment');
-      else if (src.includes('POISSON_KERNEL')) programTag.set(prog, 'styles');
-    },
-    linkProgram: () => {},
-    getProgramParameter: () => true,
-    getProgramInfoLog: () => '',
-    getUniformLocation: (prog: object, name: string) => {
-      const loc = { prog, name };
-      uniformMeta.set(loc, { prog, name });
-      return loc;
-    },
-    getAttribLocation: (_prog: object, name: string) => (name === 'a_instanceData' ? 1 : 0),
-    useProgram: (prog: any) => {
-      activeProgram = prog;
-    },
-    createBuffer: () => ({ __buf: true }),
-    bindBuffer: () => {},
-    bufferData: () => {},
-    bufferSubData: () => {},
-    createVertexArray: () => ({ __vao: true }),
-    bindVertexArray: () => {},
-    deleteVertexArray: () => {},
-    enableVertexAttribArray: () => {},
-    disableVertexAttribArray: () => {},
-    vertexAttribPointer: () => {},
-    vertexAttribDivisor: () => {},
-    createTexture: () => ({ __tex: Math.random() }),
-    deleteTexture: () => {},
-    activeTexture: () => {},
-    bindTexture: () => {},
-    texParameteri: () => {},
-    generateMipmap: () => {},
-    texImage2D: () => {},
-    texSubImage2D: () => {},
-    texStorage3D: () => {},
-    texSubImage3D: () => {},
-    createFramebuffer: () => ({ __fbo: Math.random() }),
-    deleteFramebuffer: () => {},
-    bindFramebuffer: () => {},
-    framebufferTexture2D: () => {},
-    checkFramebufferStatus: () => 0x8cd5,
-    createRenderbuffer: () => ({ __rb: Math.random() }),
-    deleteRenderbuffer: () => {},
-    bindRenderbuffer: () => {},
-    renderbufferStorage: () => {},
-    framebufferRenderbuffer: () => {},
-    pixelStorei: () => {},
-    getParameter: (pname: number) => (pname === 0x88ff ? 64 : 0),
-    getExtension: () => null,
-    viewport: () => {},
-    clearColor: () => {},
-    clear: () => {},
-    enable: () => {},
-    disable: () => {},
-    isEnabled: () => false,
-    blendFunc: () => {},
-    colorMask: () => {},
-    stencilFunc: () => {},
-    stencilOp: () => {},
-    stencilMask: () => {},
-    uniform1i: (loc: object | null, v: number) => {
-      if (!loc) return;
-      const meta = uniformMeta.get(loc);
-      if (meta) programUniforms.get(meta.prog)?.set(meta.name, v);
-    },
-    uniform1f: (loc: object | null, v: number) => {
-      if (!loc) return;
-      const meta = uniformMeta.get(loc);
-      if (meta) programUniforms.get(meta.prog)?.set(meta.name, v);
-    },
-    uniform2f: (loc: object | null, x: number, y: number) => {
-      if (!loc) return;
-      const meta = uniformMeta.get(loc);
-      if (meta) programUniforms.get(meta.prog)?.set(meta.name, [x, y]);
-    },
-    uniform3f: (loc: object | null, x: number, y: number, z: number) => {
-      if (!loc) return;
-      const meta = uniformMeta.get(loc);
-      if (meta) programUniforms.get(meta.prog)?.set(meta.name, [x, y, z]);
-    },
-    uniform4f: (loc: object | null, x: number, y: number, z: number, w: number) => {
-      if (!loc) return;
-      const meta = uniformMeta.get(loc);
-      if (meta) programUniforms.get(meta.prog)?.set(meta.name, [x, y, z, w]);
-    },
-    drawArrays: () => {
-      if (activeProgram) {
-        drawProgramHistory.push(programTag.get(activeProgram) || 'unknown');
-      }
-    },
-    drawArraysInstanced: () => {
-      if (activeProgram) {
-        drawProgramHistory.push(programTag.get(activeProgram) || 'unknown');
-      }
-    },
-    deleteProgram: () => {},
-    deleteBuffer: () => {},
-  };
-
-  const canvas = {
-    width: 320,
-    height: 240,
-    getContext: (type: string) => (type === 'webgl2' ? gl : null),
-  } as unknown as HTMLCanvasElement;
-
-  const getSoftProofUniforms = () => {
-    for (const [prog, tag] of programTag.entries()) {
-      if (tag === 'softProof') {
-        return programUniforms.get(prog) ?? new Map();
-      }
-    }
-    return new Map();
-  };
-
-  return { canvas, gl, drawProgramHistory, getSoftProofUniforms };
-}
-
 describe('Perceptual Value Check Luminance Math', () => {
   it('preserves neutral grays identically and ranks saturated primaries by true perceptual luminance', () => {
     for (const gray of [0, 32, 64, 128, 192, 255]) {
@@ -772,196 +603,6 @@ describe('Value Check & Navigator Split View Store, Command Bar & Shortcuts', ()
   });
 });
 
-describe('GPU WebGL2 & Canvas 2D Compositor Value Check + Live Draft Preview', () => {
-  it('activates WebGL2 softProof post-processing pass with u_valueCheck=1 and coexists with CMYK soft proof', () => {
-    const harness = createMockWebGL2Harness();
-    const compositor = new ViewportCompositor(harness.canvas);
-    const grid = new SparseTileGrid();
-    const dims: CanvasDimensions = { width: 512, height: 512, dpi: 300 };
-    const layers: LayerItem[] = [
-      {
-        id: 'layer-1',
-        name: 'Color',
-        type: 'raster',
-        visible: true,
-        opacity: 1,
-        blendMode: 'normal',
-        locked: false,
-        alphaLocked: false,
-        clipped: false,
-        parentId: null,
-      },
-    ];
-
-    // 1. Value Check OFF -> uses plain blit, not softProof shader
-    compositor.render(
-      layers,
-      { pan: { x: 160, y: 120 }, zoom: 1, rotation: 0 },
-      dims,
-      grid,
-      { dimensions: dims, valueCheck: false }
-    );
-    expect(harness.drawProgramHistory[harness.drawProgramHistory.length - 1]).toBe('blit');
-
-    // 2. 1-Click Value Check ON -> invokes post-processing shader with u_valueCheck=1, u_proofEnabled=0
-    harness.drawProgramHistory.length = 0;
-    compositor.render(
-      layers,
-      { pan: { x: 160, y: 120 }, zoom: 1, rotation: 0 },
-      dims,
-      grid,
-      { dimensions: dims, valueCheck: true }
-    );
-    expect(harness.drawProgramHistory[harness.drawProgramHistory.length - 1]).toBe('softProof');
-    const uniforms = harness.getSoftProofUniforms();
-    expect(uniforms.get('u_valueCheck')).toBe(1);
-    expect(uniforms.get('u_proofEnabled')).toBe(0);
-    expect(uniforms.get('u_gamutWarning')).toBe(0);
-
-    // 3. Value Check ON + CMYK Soft Proof ON -> passes both uniforms cleanly
-    compositor.render(
-      layers,
-      { pan: { x: 160, y: 120 }, zoom: 1, rotation: 0 },
-      dims,
-      grid,
-      {
-        dimensions: dims,
-        valueCheck: true,
-        softProof: {
-          enabled: true,
-          standard: 'japan-color-2001',
-          gamutWarning: false,
-          gamutWarningColor: '#7f7f7f',
-        },
-      }
-    );
-    expect(uniforms.get('u_valueCheck')).toBe(1);
-    expect(uniforms.get('u_proofEnabled')).toBe(1);
-    expect(uniforms.get('u_standard')).toBe(0);
-
-    compositor.dispose();
-  });
-
-  it('applies non-destructive perceptual grayscale in Canvas 2D fallback without modifying SparseTileGrid pixels', () => {
-    const dom = installMiniDom([255, 0, 0, 255]);
-    try {
-      const grid = new SparseTileGrid();
-      const tile = grid.getOrCreateTile('layer-1', 0, 0, 'color-32bit', 0);
-      const rgba = tile.data as Uint8Array;
-      rgba[0] = 255;
-      rgba[1] = 0;
-      rgba[2] = 0;
-      rgba[3] = 255;
-
-      const canvas = dom.mockDoc.createElement('canvas');
-      canvas.width = 16;
-      canvas.height = 16;
-
-      const compositor = new ViewportCompositor(canvas as unknown as HTMLCanvasElement, {
-        renderBackend: 'canvas2d',
-      });
-      const dims: CanvasDimensions = { width: TILE_SIZE, height: TILE_SIZE, dpi: 300 };
-      const layers: LayerItem[] = [
-        {
-          id: 'layer-1',
-          name: 'Paint',
-          type: 'raster',
-          visible: true,
-          opacity: 1,
-          blendMode: 'normal',
-          locked: false,
-          alphaLocked: false,
-          clipped: false,
-          parentId: null,
-        },
-      ];
-
-      compositor.render(
-        layers,
-        { pan: { x: 8, y: 8 }, zoom: 1, rotation: 0 },
-        dims,
-        grid,
-        { dimensions: dims, valueCheck: true }
-      );
-
-      // Output canvas buffer converted to perceptual luminance of pure red
-      const expectedGray = computePerceptualLuminanceByte(255, 0, 0);
-      const outData = canvas.mockCtx!.getStoredData();
-      expect(outData).not.toBeNull();
-      expect(outData![0]).toBe(expectedGray);
-      expect(outData![1]).toBe(expectedGray);
-      expect(outData![2]).toBe(expectedGray);
-
-      // Underlying tile pixels remain 100% untouched color
-      expect(rgba[0]).toBe(255);
-      expect(rgba[1]).toBe(0);
-      expect(rgba[2]).toBe(0);
-      compositor.dispose();
-    } finally {
-      dom.cleanup();
-    }
-  });
-
-  it('composites in-progress document-space activeDraftCanvas strokes inside renderLowResPreview', () => {
-    const dom = installMiniDom();
-    try {
-      const grid = new SparseTileGrid();
-      const target = dom.mockDoc.createElement('canvas');
-      target.width = 128;
-      target.height = 128;
-
-      const draft = dom.mockDoc.createElement('canvas') as MiniEl & {
-        __draftHasContent?: boolean;
-        __draftSpace?: 'document' | 'viewport';
-        __draftDocRect?: { x: number; y: number; width: number; height: number };
-      };
-      draft.width = 256;
-      draft.height = 256;
-      draft.__draftHasContent = true;
-      draft.__draftSpace = 'document';
-      draft.__draftDocRect = { x: 100, y: 50, width: 200, height: 200 };
-
-      const layers: LayerItem[] = [
-        {
-          id: 'layer-1',
-          name: 'Paint',
-          type: 'raster',
-          visible: true,
-          opacity: 1,
-          blendMode: 'normal',
-          locked: false,
-          alphaLocked: false,
-          clipped: false,
-          parentId: null,
-        },
-      ];
-
-      ViewportCompositor.renderLowResPreview(
-        target as unknown as HTMLCanvasElement,
-        layers,
-        { width: 512, height: 512, dpi: 300 },
-        grid,
-        {
-          showCheckerboard: false,
-          activeDraftCanvas: draft as unknown as HTMLCanvasElement,
-          activeDraftLayerId: 'layer-1',
-          activeDraftOpacity: 0.75,
-        }
-      );
-
-      // Draft stroke was drawn scaled to target (128/512 = 0.25x -> x=25, y=12.5, w=50, h=50)
-      const draftDrawCall = target.mockCtx!.drawImageCalls.find((args) => args[0] === draft);
-      expect(draftDrawCall).toBeDefined();
-      expect(draftDrawCall![1]).toBeCloseTo(25, 3);
-      expect(draftDrawCall![2]).toBeCloseTo(12.5, 3);
-      expect(draftDrawCall![3]).toBeCloseTo(50, 3);
-      expect(draftDrawCall![4]).toBeCloseTo(50, 3);
-    } finally {
-      dom.cleanup();
-    }
-  });
-});
-
 describe('Navigator Live B/W Mode, Interactive Split View & Header/StatusBar 1-Click Value Check UI', () => {
   const prevStorage = (globalThis as unknown as Record<string, unknown>).localStorage;
 
@@ -992,22 +633,17 @@ describe('Navigator Live B/W Mode, Interactive Split View & Header/StatusBar 1-C
     vi.useFakeTimers();
     const dom = installMiniDom([255, 0, 0, 255]);
     let root: Root | null = null;
-    const renderPreviewSpy = vi
-      .spyOn(ViewportCompositor, 'renderLowResPreview')
-      .mockImplementation(() => {});
+    mockNativeNav.strokeListeners.clear();
+    mockNativeNav.renderNativeNavigatorPreview.mockReset();
+    mockNativeNav.renderNativeNavigatorPreview.mockResolvedValue({
+      width: 64,
+      height: 51,
+      rgba: new Uint8ClampedArray(64 * 51 * 4),
+    });
 
     try {
-      const grid = new SparseTileGrid();
       const nav = createMockNavigation();
       const viewportRef = { current: { clientWidth: 800, clientHeight: 600 } as HTMLDivElement };
-      const draftEl = dom.mockDoc.createElement('canvas') as MiniEl & {
-        __draftHasContent?: boolean;
-        __draftVersion?: number;
-      };
-      draftEl.__draftHasContent = false;
-      draftEl.__draftVersion = 0;
-      const draftCanvasRef = { current: draftEl as unknown as HTMLCanvasElement };
-
       const dims: CanvasDimensions = { width: 1000, height: 800, dpi: 300 };
       const layers: LayerItem[] = [
         {
@@ -1032,13 +668,11 @@ describe('Navigator Live B/W Mode, Interactive Split View & Header/StatusBar 1-C
             navigation={nav.handle}
             dimensions={dims}
             layers={layers}
-            tileGrid={grid}
             showCheckerboard={false}
             zoom={1}
             rotation={0}
             flipX={false}
             flipY={false}
-            draftCanvasRef={draftCanvasRef}
             activeLayerId="layer-1"
             onZoomIn={vi.fn()}
             onZoomOut={vi.fn()}
@@ -1054,7 +688,7 @@ describe('Navigator Live B/W Mode, Interactive Split View & Header/StatusBar 1-C
         );
       });
 
-      expect(renderPreviewSpy).toHaveBeenCalledTimes(1);
+      expect(mockNativeNav.renderNativeNavigatorPreview).toHaveBeenCalledTimes(1);
       expect(dom.container.findByAttr('data-testid', 'nav-bw-badge')).toBeNull();
       expect(dom.container.findByAttr('data-testid', 'nav-split-handle')).toBeNull();
 
@@ -1067,19 +701,14 @@ describe('Navigator Live B/W Mode, Interactive Split View & Header/StatusBar 1-C
       expect(useWorkspaceStore.getState().navigatorPreviewMode).toBe('bw');
       expect(useDocumentStore.getState().valueCheckEnabled).toBe(false);
       expect(dom.container.findByAttr('data-testid', 'nav-bw-badge')).not.toBeNull();
-      expect(renderPreviewSpy).toHaveBeenCalledTimes(1);
+      expect(mockNativeNav.renderNativeNavigatorPreview).toHaveBeenCalledTimes(1);
 
-      // 2. Live painting draft stroke updates trigger throttled real-time Navigator refresh!
+      // 2. Native Rust stroke commit triggers throttled real-time Navigator refresh!
       act(() => {
-        draftEl.__draftHasContent = true;
-        draftEl.__draftVersion = 1;
-        grid.notifyChange(true);
+        mockNativeNav.strokeListeners.forEach((fn) => fn());
         vi.advanceTimersByTime(150);
       });
-      expect(renderPreviewSpy).toHaveBeenCalledTimes(2);
-      const lastPreviewOpts = renderPreviewSpy.mock.calls[1]?.[4];
-      expect(lastPreviewOpts?.activeDraftCanvas).toBe(draftEl);
-      expect(lastPreviewOpts?.activeDraftLayerId).toBe('layer-1');
+      expect(mockNativeNav.renderNativeNavigatorPreview).toHaveBeenCalledTimes(2);
 
       // 3. Switch Navigator to Split View -> shows draggable handle & CLR / B/W labels
       act(() => {
@@ -1142,7 +771,6 @@ describe('Navigator Live B/W Mode, Interactive Split View & Header/StatusBar 1-C
       expect(useDocumentStore.getState().valueCheckEnabled).toBe(true);
       expect(dom.container.findByAttr('data-testid', 'nav-canvas-value-badge')).not.toBeNull();
     } finally {
-      renderPreviewSpy.mockRestore();
       if (root) {
         act(() => {
           root?.unmount();

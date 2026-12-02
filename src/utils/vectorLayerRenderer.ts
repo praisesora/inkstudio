@@ -6,11 +6,10 @@ import {
 } from '../types/editor';
 import { computeMangaTextLayout, renderMangaTextToCanvas } from './mangaTextEngine';
 import { hitTestBalloon, renderSpeechBalloon } from './balloonEngine';
-import { SparseTileGrid, releaseTemporaryCanvas } from './tileEngine';
+import { releaseTemporaryCanvas } from './tauriEnv';
 import {
   clearNativeLayer,
   ingestNativeDirtyRect,
-  isNativeCanvasActive,
   requestNativeThumbnails,
 } from './nativeEngineBridge';
 import { useDocumentStore } from '../stores';
@@ -124,12 +123,13 @@ export function hitTestEditableVectorLayer(
 
 /**
  * Re-renders a non-destructive text or balloon layer from its vector definition into
- * SparseTileGrid using a tight bounding-box scratch canvas (zero full-doc canvas allocation).
+ * Rust `ink-engine` tiles via a tight bounding-box scratch canvas (capped to bounded tile chunks;
+ * zero full-document backing canvas).
  */
 export function syncVectorObjectLayerToGrid(
   layer: LayerItem,
   dimensions: CanvasDimensions,
-  tileGrid: SparseTileGrid
+  explicitDocId?: string | null
 ): void {
   if (typeof document === 'undefined') return;
   if (layer.type !== 'text' && layer.type !== 'balloon') return;
@@ -176,71 +176,66 @@ export function syncVectorObjectLayerToGrid(
 
   const rw = maxX - minX;
   const rh = maxY - minY;
-  const format = layer.expressionColor === 'monochrome' ? 'monochrome-1bit' : 'color-32bit';
-  const nativeDocId = isNativeCanvasActive()
-    ? useDocumentStore.getState().activeDocumentId
-    : null;
-
-  if (!nativeDocId) {
-    tileGrid.clearLayer(layer.id);
-    tileGrid.setLayerFormat(layer.id, format);
-    tileGrid.markLayerIngested(layer.id);
-  }
+  const nativeDocId = explicitDocId ?? useDocumentStore.getState().activeDocumentId;
+  if (!nativeDocId) return;
 
   if (rw <= 0 || rh <= 0) {
-    if (nativeDocId) {
-      void clearNativeLayer(nativeDocId, layer.id, false);
-    } else {
-      tileGrid.notifyChange(true);
-    }
+    void clearNativeLayer(nativeDocId, layer.id, false);
     return;
   }
 
-  const targetCanvas = document.createElement('canvas');
-  targetCanvas.width = rw;
-  targetCanvas.height = rh;
-  const ctx = targetCanvas.getContext('2d', { willReadFrequently: true });
+  // Render in <= 1024x1024 bounded chunks so WebView2 never allocates a full-document canvas
+  const CHUNK = 1024;
+  const chunks: Array<{ x: number; y: number; w: number; h: number; bytes: Uint8Array }> = [];
+  const scratch = document.createElement('canvas');
+  scratch.width = Math.min(CHUNK, rw);
+  scratch.height = Math.min(CHUNK, rh);
+  const ctx = scratch.getContext('2d', { willReadFrequently: true });
   if (!ctx) {
-    releaseTemporaryCanvas(targetCanvas);
+    releaseTemporaryCanvas(scratch);
     return;
   }
 
-  ctx.save();
-  ctx.translate(-minX, -minY);
-  if (layer.type === 'text' && layer.textData) {
-    renderTextLayerData(ctx, layer.textData);
-  } else if (layer.type === 'balloon' && layer.balloonData) {
-    renderBalloonLayerData(ctx, layer.balloonData);
+  for (let cy = minY; cy < maxY; cy += CHUNK) {
+    const ch = Math.min(CHUNK, maxY - cy);
+    for (let cx = minX; cx < maxX; cx += CHUNK) {
+      const cw = Math.min(CHUNK, maxX - cx);
+      if (scratch.width !== cw) scratch.width = cw;
+      if (scratch.height !== ch) scratch.height = ch;
+      ctx.clearRect(0, 0, cw, ch);
+      ctx.save();
+      ctx.translate(-cx, -cy);
+      if (layer.type === 'text' && layer.textData) {
+        renderTextLayerData(ctx, layer.textData);
+      } else if (layer.type === 'balloon' && layer.balloonData) {
+        renderBalloonLayerData(ctx, layer.balloonData);
+      }
+      ctx.restore();
+      const imgData = ctx.getImageData(0, 0, cw, ch);
+      const copy = new Uint8Array(imgData.data.byteLength);
+      copy.set(imgData.data);
+      chunks.push({ x: cx, y: cy, w: cw, h: ch, bytes: copy });
+    }
   }
-  ctx.restore();
+  releaseTemporaryCanvas(scratch);
 
-  const imgData = ctx.getImageData(0, 0, rw, rh);
-  if (nativeDocId) {
-    // Phase 2 Native Rust path: stream tight dirty-rect raw RGBA8 straight to Rust SparseLayerGrid
-    const bytes = new Uint8Array(
-      imgData.data.buffer,
-      imgData.data.byteOffset,
-      imgData.data.byteLength
-    );
-    void clearNativeLayer(nativeDocId, layer.id, false)
-      .then(() =>
-        ingestNativeDirtyRect({
-          docId: nativeDocId,
-          layerId: layer.id,
-          x: minX,
-          y: minY,
-          width: rw,
-          height: rh,
-          bytes,
-          recordHistory: true,
-          actionType: layer.type,
-          label: layer.type === 'balloon' ? 'Edit Speech Balloon' : 'Edit Text Layer',
-        })
-      )
-      .then(() => requestNativeThumbnails(nativeDocId, [layer.id]));
-  } else {
-    tileGrid.writeImageData(layer.id, imgData, minX, minY, format, true);
-    tileGrid.notifyChange(true);
-  }
-  releaseTemporaryCanvas(targetCanvas);
+  void (async () => {
+    await clearNativeLayer(nativeDocId, layer.id, false);
+    for (let i = 0; i < chunks.length; i++) {
+      const c = chunks[i];
+      await ingestNativeDirtyRect({
+        docId: nativeDocId,
+        layerId: layer.id,
+        x: c.x,
+        y: c.y,
+        width: c.w,
+        height: c.h,
+        bytes: c.bytes,
+        recordHistory: i === chunks.length - 1,
+        actionType: layer.type,
+        label: layer.type === 'balloon' ? 'Edit Speech Balloon' : 'Edit Text Layer',
+      });
+    }
+    await requestNativeThumbnails(nativeDocId, [layer.id]);
+  })();
 }

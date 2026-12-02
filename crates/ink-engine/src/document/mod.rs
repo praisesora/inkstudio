@@ -9,6 +9,6 @@ pub use doc::{Document, LayerNode};
 pub use manager::{DocumentManager, MemoryPurgeOutcome};
 pub use types::{
     BlendMode, CanvasColorMode, CanvasDimensions, ComicFrame, DocumentId, DocumentMetaSnapshot,
-    ExpressionColor, LayerColorLabel, LayerId, LayerNodeMeta, LayerPropsPatch, LayerType, Point2D,
-    ToneDensityType, ToneDotShape,
+    ExpressionColor, ImpastoLayerLight, LayerColorLabel, LayerId, LayerNodeMeta, LayerPropsPatch,
+    LayerType, Point2D, ToneDensityType, ToneDotShape,
 };

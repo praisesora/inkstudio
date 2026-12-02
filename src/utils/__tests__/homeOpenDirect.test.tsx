@@ -13,7 +13,6 @@ import {
 } from '../../stores';
 import { DocumentTab, LayerItem } from '../../types/editor';
 import { RecentDocument } from '../recentDocumentsManager';
-import { SparseTileGrid } from '../tileEngine';
 
 const mockOpenFile = vi.fn();
 
@@ -172,7 +171,6 @@ describe('Home screen direct file opening', () => {
       dimensions: { width: 1200, height: 800, dpi: 300 },
       colorMode: 'color',
       layers: [baseLayer],
-      tileGrid: new SparseTileGrid(),
     });
 
     const file = new File([new Uint8Array([1, 2, 3])], 'sketch.ink');
@@ -198,7 +196,6 @@ describe('Home screen direct file opening', () => {
       dimensions: { width: 1600, height: 2400, dpi: 600 },
       colorMode: 'color',
       layers: [baseLayer],
-      tileGrid: new SparseTileGrid(),
     });
 
     const file = new File([new Uint8Array([4, 5, 6])], 'chapter1.ink');

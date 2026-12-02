@@ -17,8 +17,6 @@ import {
   getCanvasToViewportMatrix,
   getVisibleCanvasBounds,
 } from '../canvasUtils';
-import { SparseTileGrid } from '../tileEngine';
-import { StrokePipeline } from '../../engine/StrokePipeline';
 
 /**
  * Lightweight DOM shim for running React 19 createRoot + Profiler + DOM events in Vitest Node environment.
@@ -727,17 +725,8 @@ describe('Zero-Rerender Camera Navigation & Non-Destructive View Flip', () => {
         toJSON: () => ({}),
       } as DOMRect;
 
-      // 1. Create a layer in SparseTileGrid with existing artwork at (200, 300)
-      const grid = new SparseTileGrid();
-      const layerId = 'layer-ink';
-      const landmarkPatch = new Uint8ClampedArray(4 * 4 * 4);
-      for (let i = 0; i < 16; i++) {
-        landmarkPatch[i * 4] = 20;
-        landmarkPatch[i * 4 + 1] = 40;
-        landmarkPatch[i * 4 + 2] = 220;
-        landmarkPatch[i * 4 + 3] = 255;
-      }
-      grid.writeImageData(layerId, { data: landmarkPatch, width: 4, height: 4 }, 200, 300, 'color-32bit');
+      // 1. Original document landmark sits at (200, 300) in document space (Flip View only mirrors camera projection)
+      const landmarkDoc = { x: 200, y: 300 };
 
       const flipConfigs = [
         { flipX: true, flipY: false, pan: { x: 560, y: 440 }, zoom: 2.0, rotation: 0 },
@@ -747,12 +736,30 @@ describe('Zero-Rerender Camera Navigation & Non-Destructive View Flip', () => {
       ];
 
       for (const cfg of flipConfigs) {
-        // Verify original layer landmark at (200, 300) is STILL at (200, 300) — never destructively mirrored to (800, 300)
-        const existingAt200 = grid.readImageData(layerId, 200, 300, 1, 1);
-        expect(existingAt200.data[2]).toBe(220);
-        expect(existingAt200.data[3]).toBe(255);
-        const mirroredSlot = grid.readImageData(layerId, dims.width - 200 - 4, 300, 1, 1);
-        expect(mirroredSlot.data[3]).toBe(0);
+        // Verify original document landmark round-trips to itself (never destructively mirrored to dims.width - 200)
+        const landmarkScreen = canvasToScreen(
+          landmarkDoc.x,
+          landmarkDoc.y,
+          cfg.pan,
+          cfg.zoom,
+          cfg.rotation,
+          dims,
+          cfg.flipX,
+          cfg.flipY
+        );
+        const landmarkUnproj = screenToCanvas(
+          landmarkScreen.x + vRect.left,
+          landmarkScreen.y + vRect.top,
+          vRect,
+          cfg.pan,
+          cfg.zoom,
+          cfg.rotation,
+          dims,
+          cfg.flipX,
+          cfg.flipY
+        );
+        expect(landmarkUnproj.x).toBeCloseTo(200, 6);
+        expect(landmarkUnproj.y).toBeCloseTo(300, 6);
 
         // User moves stylus/mouse to screen client coordinates (clientX=430, clientY=360) and paints a stroke
         const cursorClientX = 430;
@@ -826,57 +833,6 @@ describe('Zero-Rerender Camera Navigation & Non-Destructive View Flip', () => {
           expect(docStrokePt.y).toBeLessThanOrEqual(visBounds.maxY);
         }
       }
-    });
-
-    it('transforms coordinates accurately in StrokePipeline when flipX / flipY are enabled', () => {
-      const drawnSegments: Array<{ x0: number; y0: number; x3: number; y3: number }> = [];
-      const pipeline = new StrokePipeline((_ctx, seg, _color, _width, isProvisional) => {
-        if (!isProvisional) {
-          drawnSegments.push({
-            x0: seg.p0.x,
-            y0: seg.p0.y,
-            x3: seg.p3.x,
-            y3: seg.p3.y,
-          });
-        }
-      });
-      pipeline.setStabilizerLevel(0);
-      pipeline.bindContexts({} as CanvasRenderingContext2D, {
-        resetTransform: () => {},
-        clearRect: () => {},
-      } as unknown as CanvasRenderingContext2D);
-
-      const view = {
-        panX: 0,
-        panY: 0,
-        zoom: 1,
-        rotation: 0,
-        canvasWidth: 1000,
-        canvasHeight: 800,
-        flipX: true,
-        flipY: false,
-      };
-
-      // Stroke at screen x = 300 (which is 200px left of center 500) -> with flipX=true, document x must be 700 (200px right of center 500)
-      const makePtr = (clientX: number, clientY: number, t: number, buttons = 1) =>
-        ({
-          pointerId: 1,
-          pointerType: 'mouse',
-          clientX,
-          clientY,
-          pressure: 0.5,
-          buttons,
-          timeStamp: t,
-        }) as unknown as PointerEvent;
-
-      pipeline.onPointerDown(makePtr(300, 400, 10), view);
-      pipeline.onPointerMove(makePtr(280, 400, 26), view);
-      pipeline.onPointerMove(makePtr(260, 400, 42), view);
-      pipeline.onPointerUp(makePtr(250, 400, 58, 0), view);
-
-      expect(drawnSegments.length).toBeGreaterThan(0);
-      expect(drawnSegments[0].x0).toBeCloseTo(700, 0);
-      expect(drawnSegments[0].y0).toBeCloseTo(400, 0);
     });
   });
 });

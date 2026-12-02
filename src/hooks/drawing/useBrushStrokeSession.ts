@@ -3,67 +3,111 @@ import {
   ToolType,
   BrushSettings,
   Point,
+  CanvasDimensions,
+  CanvasSelection,
   CanvasColorMode,
+  DirtyRect,
   LayerItem,
+  VectorStroke,
 } from '../../types/editor';
-import { CubicBezierSegment } from '../../engine/SplineGenerator';
-import { BrushRenderOptions } from '../../engine/BrushEngine';
-import { GpuDab } from '../../engine/WebGlBrushEngine';
-import { ConstraintAxis } from '../../types/perspective';
-import { useToolStore, toolStoreActions, uiStoreActions } from '../../stores';
+import { PerspectiveRuler, StraightRuler, ConstraintAxis } from '../../types/perspective';
+import { QuickShapePreviewState } from '../../utils/quickShapeEngine';
+import { useToolStore, uiStoreActions } from '../../stores';
+import { multiplayerService } from '../../services/multiplayerService';
 import { recoveryService } from '../../services/recoveryService';
-import { isNativeRustAvailable } from '../../utils/nativeBackend';
-import {
-  clearNativePenContact,
-  startNativeTablet,
-  subscribeNativeTablet,
-} from '../../utils/nativeTabletInput';
-import {
-  NativeTabletBridgeState,
-  processNativeTabletBatch,
-} from './brushStrokeSession/nativeTabletBridge';
-import { isWorkspaceInteractionActive } from '../../utils/workspacePointerGuard';
-import {
-  StrokeSessionHelpers,
-  StrokeSessionState,
-  TouchedTileSpan,
-  UseBrushStrokeSessionParams,
-  UseBrushStrokeSessionResult,
-  createInitialStrokeSessionState,
-} from './brushStrokeSession/types';
-import {
-  abortActiveStrokeSession,
-  buildTouchedTileSpansFromSet,
-  clearPredictedCanvasSurface,
-  computeCanvasPoint,
-  createLiveBrushOptions,
-  dispatchPointerStatThrottled,
-  emitConstraintAxisChangeIfNeeded,
-  getPredictedCanvasElement,
-  getViewportRectCached,
-  markTouchedTilesInRect,
-  resolveEffectiveOpacitySensorValue,
-  resolveLiveAntiAliasValue,
-  resolveStrokeColorValue,
-} from './brushStrokeSession/strokeHelpers';
-import {
-  emitLiveSegmentToDraft,
-  renderPredictedStrokeOverlay,
-} from './brushStrokeSession/liveSegmentEmitter';
-import { runFlushPendingPoints } from './brushStrokeSession/flushPendingPoints';
-import { runPointerDown } from './brushStrokeSession/pointerDownHandler';
-import {
-  runPointerEnter,
-  runPointerLeave,
-  runPointerMove,
-} from './brushStrokeSession/pointerMoveHandler';
-import { runPointerUp } from './brushStrokeSession/pointerUpHandler';
+import { artworkTimeTracker } from '../../utils/artworkTimeTracker';
+import { screenToCanvas } from '../../utils/canvasUtils';
+import { enforceColorMode } from '../../utils/colorUtils';
+import { subscribeNativeStrokeCommitted } from '../../utils/nativeEngineBridge';
+import { clearNativePenContact } from '../../utils/nativeTabletInput';
+import { commitVectorStrokeOrErase } from './useVectorDrawing';
+import { LastStrokeEndState, PushHistoryStepFn } from './types';
 
-export type {
-  UseBrushStrokeSessionParams,
-  UseBrushStrokeSessionResult,
-} from './brushStrokeSession/types';
+export interface UseBrushStrokeSessionParams {
+  disabled: boolean;
+  activeSessionId?: string | null;
+  viewportRef: React.RefObject<HTMLDivElement | null>;
+  interactionRef: React.MutableRefObject<HTMLDivElement | null>;
+  isDrawingRef: React.MutableRefObject<boolean>;
+  lastStrokeEndRef: React.MutableRefObject<LastStrokeEndState | null>;
+  panRef: React.MutableRefObject<{ x: number; y: number }>;
+  zoomRef: React.MutableRefObject<number>;
+  rotationRef: React.MutableRefObject<number>;
+  flipXRef: React.MutableRefObject<boolean>;
+  flipYRef: React.MutableRefObject<boolean>;
+  toolOverrideRef: React.MutableRefObject<ToolType | undefined>;
+  brushSettingsOverrideRef: React.MutableRefObject<BrushSettings | undefined>;
+  colorModeRef: React.MutableRefObject<CanvasColorMode>;
+  activeLayerIdRef: React.MutableRefObject<string>;
+  activeLayerLockedRef: React.MutableRefObject<boolean>;
+  activeLayerVisibleRef: React.MutableRefObject<boolean>;
+  dimensionsRef: React.MutableRefObject<CanvasDimensions>;
+  selectionRef: React.MutableRefObject<CanvasSelection | null>;
+  isMaskModeRef: React.MutableRefObject<boolean>;
+  layersRef: React.MutableRefObject<LayerItem[] | undefined>;
+  rulerRef: React.MutableRefObject<PerspectiveRuler | null | undefined>;
+  straightRulerRef?: React.MutableRefObject<StraightRuler | null | undefined>;
+  onActiveConstraintAxisChangeRef: React.MutableRefObject<
+    ((axis: ConstraintAxis | null) => void) | undefined
+  >;
+  onQuickShapePreviewChangeRef?: React.MutableRefObject<
+    ((preview: QuickShapePreviewState | null) => void) | undefined
+  >;
+  onUpdateLayerThumbnail: (layerId: string) => void;
+  onUpdateMaskThumbnailRef: React.MutableRefObject<
+    ((layerId: string, immediate?: boolean, skipVersionBump?: boolean) => void) | undefined
+  >;
+  onCollabStrokeStartRef: React.MutableRefObject<
+    | ((
+        strokeId: string,
+        layerId: string,
+        brushSettings: BrushSettings,
+        tool: ToolType,
+        startPoint: Point
+      ) => void)
+    | undefined
+  >;
+  onCollabStrokeChunkRef: React.MutableRefObject<
+    ((strokeId: string, points: Point[]) => void) | undefined
+  >;
+  onCollabStrokeFinishRef: React.MutableRefObject<
+    | ((
+        strokeId: string,
+        layerId: string,
+        endPoint: Point,
+        dirtyRect?: DirtyRect,
+        vectorStroke?: VectorStroke
+      ) => void)
+    | undefined
+  >;
+  onCollabCursorMoveRef: React.MutableRefObject<
+    ((x: number, y: number, isDrawing: boolean, tool: ToolType) => void) | undefined
+  >;
+  pushHistoryStep: PushHistoryStepFn;
+  flushPendingHistoryTasks: () => void;
+  enqueueHistoryTask: (task: () => void) => void;
+}
 
+export interface UseBrushStrokeSessionResult {
+  abortActiveStroke: () => void;
+  handlePointerDown: (e: React.PointerEvent<HTMLElement>, coalescedEvents?: PointerEvent[]) => void;
+  handlePointerMove: (
+    e: React.PointerEvent<HTMLElement>,
+    coalescedEvents?: PointerEvent[],
+    predictedEvents?: PointerEvent[]
+  ) => void;
+  handlePointerUp: (e: React.PointerEvent<HTMLElement>) => void;
+  handlePointerEnter: () => void;
+  handlePointerLeave: () => void;
+}
+
+/**
+ * Phase 5 Stroke Session Coordinator:
+ * - 100% of raster & layer-mask brush strokes execute natively in Rust + wgpu (`crates/ink-engine`).
+ * - This hook bridges native Rust stroke commits (`native-engine://stroke-committed`) into
+ *   artwork time tracking, Shift+click anchor memory, and collaborative multiplayer sync.
+ * - Handles lightweight DOM pointer capture strictly for Vector layers (`layer.type === 'vector'`).
+ */
 export function useBrushStrokeSession(
   params: UseBrushStrokeSessionParams
 ): UseBrushStrokeSessionResult {
@@ -81,10 +125,6 @@ export function useBrushStrokeSession(
     toolOverrideRef,
     brushSettingsOverrideRef,
     dimensionsRef,
-    isMaskModeRef,
-    effectiveDraftCanvasRef,
-    predictedCanvasRef,
-    activeTileGridRef,
     onActiveConstraintAxisChangeRef,
     onQuickShapePreviewChangeRef,
   } = params;
@@ -92,10 +132,29 @@ export function useBrushStrokeSession(
   const paramsRef = useRef<UseBrushStrokeSessionParams>(params);
   paramsRef.current = params;
 
-  const sessionStateRef = useRef<StrokeSessionState | null>(null);
-  if (!sessionStateRef.current) {
-    sessionStateRef.current = createInitialStrokeSessionState();
-  }
+  const vectorStateRef = useRef<{
+    activePointerId: number | null;
+    strokeId: string | null;
+    points: Point[];
+    minX: number;
+    minY: number;
+    maxX: number;
+    maxY: number;
+    cachedRect: DOMRect | null;
+    statRaf: number | null;
+    pendingStat: { x: number | null; y: number | null; pressure: number } | null;
+  }>({
+    activePointerId: null,
+    strokeId: null,
+    points: [],
+    minX: Infinity,
+    minY: Infinity,
+    maxX: -Infinity,
+    maxY: -Infinity,
+    cachedRect: null,
+    statRaf: null,
+    pendingStat: null,
+  });
 
   const getTool = useCallback(
     (): ToolType => toolOverrideRef.current ?? useToolStore.getState().tool,
@@ -108,424 +167,337 @@ export function useBrushStrokeSession(
     [brushSettingsOverrideRef]
   );
 
-  const getPredictedCanvas = useCallback(
-    (): HTMLCanvasElement | null => getPredictedCanvasElement(predictedCanvasRef),
-    [predictedCanvasRef]
-  );
-
-  const clearPredictedCanvas = useCallback(() => {
-    clearPredictedCanvasSurface(sessionStateRef.current!, getPredictedCanvas);
-  }, [getPredictedCanvas]);
-
-  const emitConstraintAxisChange = useCallback(
-    (newAxis: ConstraintAxis | null) => {
-      emitConstraintAxisChangeIfNeeded(
-        sessionStateRef.current!,
-        onActiveConstraintAxisChangeRef,
-        newAxis
-      );
-    },
-    [onActiveConstraintAxisChangeRef]
-  );
-
-  const markTouchedTiles = useCallback(
-    (minX: number, minY: number, maxX: number, maxY: number) => {
-      markTouchedTilesInRect(
-        dimensionsRef.current,
-        sessionStateRef.current!.touchedTiles,
-        minX,
-        minY,
-        maxX,
-        maxY
-      );
-    },
-    [dimensionsRef]
-  );
-
-  const getViewportRect = useCallback(
-    (): DOMRect | null => getViewportRectCached(sessionStateRef.current!, viewportRef),
-    [viewportRef]
-  );
-
-  useEffect(() => {
-    const handleResize = () => {
-      sessionStateRef.current!.cachedViewportRect = null;
-    };
-    window.addEventListener('resize', handleResize);
-    window.addEventListener('scroll', handleResize, true);
-    let ro: ResizeObserver | null = null;
-    if (typeof ResizeObserver !== 'undefined' && viewportRef.current) {
-      ro = new ResizeObserver(handleResize);
-      ro.observe(viewportRef.current);
-    }
-    return () => {
-      window.removeEventListener('resize', handleResize);
-      window.removeEventListener('scroll', handleResize, true);
-      ro?.disconnect();
-    };
-  }, [viewportRef]);
-
   const dispatchPointerStat = useCallback(
     (x: number | null, y: number | null, pressure: number) => {
-      dispatchPointerStatThrottled(sessionStateRef.current!, x, y, pressure);
+      const s = vectorStateRef.current;
+      s.pendingStat = { x, y, pressure };
+      if (s.statRaf !== null) return;
+      if (typeof requestAnimationFrame === 'function') {
+        s.statRaf = requestAnimationFrame(() => {
+          s.statRaf = null;
+          const detail = s.pendingStat;
+          if (detail && typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('canvas-pointer-stat', { detail }));
+          }
+        });
+      }
     },
     []
   );
 
-  const nativeBridgeStateRef = useRef<NativeTabletBridgeState>({
-    nativeStrokeActive: false,
-    prevToolBeforeEraserFlip: null,
-    contactBlockedUntilPenUp: false,
-    lastActiveSampleTimestamp: undefined,
-  });
+  const getCanvasPoint = useCallback(
+    (e: React.PointerEvent<HTMLElement> | PointerEvent): Point => {
+      const s = vectorStateRef.current;
+      const vp = viewportRef.current;
+      const rect = s.cachedRect ?? vp?.getBoundingClientRect() ?? null;
+      const dims = dimensionsRef.current;
+      const pos = rect
+        ? screenToCanvas(
+            e.clientX,
+            e.clientY,
+            rect,
+            panRef.current,
+            zoomRef.current,
+            rotationRef.current,
+            dims,
+            flipXRef.current,
+            flipYRef.current
+          )
+        : { x: e.clientX, y: e.clientY };
+      const bs = getBrushSettings();
+      const pressure =
+        e.pointerType === 'mouse' ? 0.8 : Math.max(0.02, Math.min(1, e.pressure || 0.5));
+      const minF = bs.minSizeFactor ?? 0.1;
+      const width =
+        bs.usePressure !== false
+          ? Math.max(0.5, (bs.size || 10) * (minF + (1 - minF) * pressure))
+          : Math.max(0.5, bs.size || 10);
+      return {
+        x: pos.x,
+        y: pos.y,
+        pressure,
+        width,
+        tiltX: e.tiltX ?? 0,
+        tiltY: e.tiltY ?? 0,
+        twist: e.twist ?? 0,
+        timestamp: e.timeStamp || performance.now(),
+      };
+    },
+    [dimensionsRef, flipXRef, flipYRef, getBrushSettings, panRef, rotationRef, viewportRef, zoomRef]
+  );
 
   const abortActiveStroke = useCallback(() => {
-    abortActiveStrokeSession(
-      {
-        isDrawingRef,
-        effectiveDraftCanvasRef,
-        activeTileGridRef,
-        interactionRef,
-        onQuickShapePreviewChangeRef,
-      },
-      sessionStateRef.current!,
-      clearPredictedCanvas,
-      emitConstraintAxisChange
-    );
-    const bridge = nativeBridgeStateRef.current;
-    bridge.nativeStrokeActive = false;
-    bridge.contactBlockedUntilPenUp = false;
-    bridge.lastActiveSampleTimestamp = undefined;
-    if (bridge.prevToolBeforeEraserFlip !== null) {
-      const prev = bridge.prevToolBeforeEraserFlip;
-      bridge.prevToolBeforeEraserFlip = null;
-      toolStoreActions.selectTool(prev);
+    const s = vectorStateRef.current;
+    if (
+      s.activePointerId !== null &&
+      interactionRef.current?.hasPointerCapture?.(s.activePointerId)
+    ) {
+      try {
+        interactionRef.current.releasePointerCapture(s.activePointerId);
+      } catch {
+        // Ignore release errors
+      }
     }
+    s.activePointerId = null;
+    s.strokeId = null;
+    s.points = [];
+    s.minX = Infinity;
+    s.minY = Infinity;
+    s.maxX = -Infinity;
+    s.maxY = -Infinity;
+    isDrawingRef.current = false;
+    onActiveConstraintAxisChangeRef.current?.(null);
+    onQuickShapePreviewChangeRef?.current?.(null);
+    recoveryService.setDrawingActive(false);
+    uiStoreActions.setIsDrawing(false);
   }, [
-    activeTileGridRef,
-    clearPredictedCanvas,
-    effectiveDraftCanvasRef,
-    emitConstraintAxisChange,
     interactionRef,
     isDrawingRef,
+    onActiveConstraintAxisChangeRef,
     onQuickShapePreviewChangeRef,
   ]);
 
-  // Abort any in-progress stroke cleanly when drawing becomes disabled (e.g. Space/pan/rotate/zoom),
-  // rather than cancelling RAF IDs without nulling them or leaving isDrawingRef stuck true.
   useEffect(() => {
     if (disabled) {
       abortActiveStroke();
     }
   }, [disabled, abortActiveStroke]);
 
-  // Clean up stroke & deferred draft RAFs on document/session switch or unmount.
+  useEffect(() => {
+    const handleResize = () => {
+      vectorStateRef.current.cachedRect = null;
+    };
+    window.addEventListener('resize', handleResize);
+    window.addEventListener('scroll', handleResize, true);
+    return () => {
+      window.removeEventListener('resize', handleResize);
+      window.removeEventListener('scroll', handleResize, true);
+    };
+  }, []);
+
   useEffect(() => {
     return () => {
       abortActiveStroke();
-      const state = sessionStateRef.current!;
-      if (state.statRaf !== null) {
-        cancelAnimationFrame(state.statRaf);
-        state.statRaf = null;
+      const s = vectorStateRef.current;
+      if (s.statRaf !== null) {
+        cancelAnimationFrame(s.statRaf);
+        s.statRaf = null;
       }
       recoveryService.setDrawingActive(false);
       uiStoreActions.setIsDrawing(false);
     };
   }, [activeSessionId, abortActiveStroke]);
 
-  // Self-heal if window loses focus or tab becomes hidden mid-stroke (missed OS pointerup/pen-up).
   useEffect(() => {
     const handleFocusLoss = () => {
-      if (isDrawingRef.current || nativeBridgeStateRef.current.nativeStrokeActive) {
+      if (isDrawingRef.current) {
         abortActiveStroke();
         clearNativePenContact();
       }
     };
-    const handleVisibilityChange = () => {
-      if (typeof document !== 'undefined' && document.hidden) {
-        handleFocusLoss();
-      }
-    };
     window.addEventListener('blur', handleFocusLoss);
-    document.addEventListener('visibilitychange', handleVisibilityChange);
     return () => {
       window.removeEventListener('blur', handleFocusLoss);
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
   }, [abortActiveStroke, isDrawingRef]);
 
-  const getCanvasPoint = useCallback(
-    (e: React.PointerEvent<HTMLElement> | PointerEvent): Point =>
-      computeCanvasPoint(
-        e,
-        { dimensionsRef, panRef, zoomRef, rotationRef, flipXRef, flipYRef },
-        getViewportRect,
-        getBrushSettings
-      ),
-    [dimensionsRef, flipXRef, flipYRef, getBrushSettings, getViewportRect, panRef, rotationRef, zoomRef]
-  );
-
-  const resolveEffectiveOpacitySensor = useCallback(
-    (bs: BrushSettings, isMonochrome: boolean, isEraser: boolean) =>
-      resolveEffectiveOpacitySensorValue(bs, isMonochrome, isEraser),
-    []
-  );
-
-  const resolveLiveAntiAlias = useCallback(
-    (bs: BrushSettings, isMonochrome: boolean, scale: number): number | undefined =>
-      resolveLiveAntiAliasValue(bs, isMonochrome, scale),
-    []
-  );
-
-  const buildTouchedTileSpans = useCallback(
-    (sx: number, sy: number, dw: number, dh: number): TouchedTileSpan[] =>
-      buildTouchedTileSpansFromSet(sessionStateRef.current!.touchedTiles, sx, sy, dw, dh),
-    []
-  );
-
-  const buildLiveBrushOptions = useCallback(
-    (
-      bs: BrushSettings,
-      strokeFlow: number,
-      strokeSpacing: number,
-      strokeHardness: number,
-      isMonochrome: boolean,
-      canvas: HTMLCanvasElement | null,
-      activeLayer: LayerItem | undefined,
-      isEraser: boolean,
-      isBgEraser: boolean,
-      isolatedPass: boolean = false,
-      effectiveAntiAlias?: number
-    ): BrushRenderOptions =>
-      createLiveBrushOptions(
-        sessionStateRef.current!,
-        bs,
-        strokeFlow,
-        strokeSpacing,
-        strokeHardness,
-        isMonochrome,
-        canvas,
-        activeLayer,
-        isEraser,
-        isBgEraser,
-        isolatedPass,
-        effectiveAntiAlias
-      ),
-    []
-  );
-
-  const resolveStrokeColor = useCallback(
-    (
-      bs: BrushSettings,
-      isEraser: boolean,
-      isBgEraser: boolean,
-      isMonochrome: boolean,
-      mode: CanvasColorMode
-    ): string =>
-      resolveStrokeColorValue(isMaskModeRef.current, bs, isEraser, isBgEraser, isMonochrome, mode),
-    [isMaskModeRef]
-  );
-
-  const helpersRef = useRef<StrokeSessionHelpers | null>(null);
-
-  const emitLiveSegment = useCallback(
-    (
-      draftCtx: CanvasRenderingContext2D,
-      seg: CubicBezierSegment,
-      bs: BrushSettings,
-      strokeColor: string,
-      strokeHardness: number,
-      strokeFlow: number,
-      strokeSpacing: number,
-      isMonochrome: boolean,
-      isEraser: boolean,
-      isBgEraser: boolean,
-      useWireframeEraser: boolean,
-      canvas: HTMLCanvasElement | null,
-      activeLayer: LayerItem | undefined,
-      gpuBatch: GpuDab[] | undefined,
-      precomputedBrushOpts?: BrushRenderOptions
-    ) => {
-      emitLiveSegmentToDraft(
-        sessionStateRef.current!,
-        paramsRef.current,
-        helpersRef.current!,
-        draftCtx,
-        seg,
-        bs,
-        strokeColor,
-        strokeHardness,
-        strokeFlow,
-        strokeSpacing,
-        isMonochrome,
-        isEraser,
-        isBgEraser,
-        useWireframeEraser,
-        canvas,
-        activeLayer,
-        gpuBatch,
-        precomputedBrushOpts
-      );
-    },
-    []
-  );
-
-  const renderPredictedStroke = useCallback((predEvents: PointerEvent[], vRect: DOMRect) => {
-    renderPredictedStrokeOverlay(
-      sessionStateRef.current!,
-      paramsRef.current,
-      helpersRef.current!,
-      predEvents,
-      vRect
-    );
-  }, []);
-
-  const flushPendingPoints = useCallback((skipDisplayArg?: boolean | number) => {
-    runFlushPendingPoints(
-      sessionStateRef.current!,
-      paramsRef.current,
-      helpersRef.current!,
-      skipDisplayArg
-    );
-  }, []);
-
-  helpersRef.current = {
-    getTool,
-    getBrushSettings,
-    getPredictedCanvas,
-    clearPredictedCanvas,
-    emitConstraintAxisChange,
-    markTouchedTiles,
-    getViewportRect,
-    dispatchPointerStat,
-    abortActiveStroke,
-    getCanvasPoint,
-    resolveEffectiveOpacitySensor,
-    resolveLiveAntiAlias,
-    buildTouchedTileSpans,
-    buildLiveBrushOptions,
-    resolveStrokeColor,
-    emitLiveSegment,
-    renderPredictedStroke,
-    flushPendingPoints,
-  };
+  // Subscribe to committed native Rust DX12 strokes for artwork stats, Shift+click anchor & collab sync
+  useEffect(() => {
+    const unsubCommitted = subscribeNativeStrokeCommitted((ev) => {
+      artworkTimeTracker.recordArtworkAction();
+      const pts: Point[] = (ev.points || []).map((p) => ({
+        x: p.x,
+        y: p.y,
+        pressure: p.pressure,
+        width: p.width,
+        tiltX: p.tiltX,
+        tiltY: p.tiltY,
+        twist: p.twist,
+        timestamp: p.timestampMs,
+        isCorner: p.isCorner,
+      }));
+      if (pts.length > 0) {
+        const last = pts[pts.length - 1];
+        paramsRef.current.lastStrokeEndRef.current = {
+          x: last.x,
+          y: last.y,
+          pressure: last.pressure,
+          width: last.width,
+          layerId: ev.layerId,
+        };
+        const onStart = paramsRef.current.onCollabStrokeStartRef.current;
+        const onChunk = paramsRef.current.onCollabStrokeChunkRef.current;
+        const onFinish = paramsRef.current.onCollabStrokeFinishRef.current;
+        if (onStart && onFinish) {
+          const strokeId = ev.entryId || `native-${Date.now()}`;
+          const bs = getBrushSettings();
+          const tool = getTool();
+          onStart(strokeId, ev.layerId, bs, tool, pts[0]);
+          if (pts.length > 2 && onChunk) {
+            onChunk(strokeId, pts.slice(1, -1));
+          }
+          onFinish(strokeId, ev.layerId, last, ev.dirtyRect);
+          if (multiplayerService.isConnected()) {
+            multiplayerService.streamNativeDirtyRectTiles(ev.layerId, ev.dirtyRect, {
+              strokeId,
+            });
+          }
+        }
+      }
+    });
+    return () => {
+      unsubCommitted();
+    };
+  }, [getBrushSettings, getTool]);
 
   const handlePointerDown = useCallback(
-    (e: React.PointerEvent<HTMLElement>, coalescedEvents?: PointerEvent[]) => {
-      runPointerDown(
-        sessionStateRef.current!,
-        paramsRef.current,
-        helpersRef.current!,
-        e,
-        coalescedEvents
-      );
+    (e: React.PointerEvent<HTMLElement>) => {
+      const p = paramsRef.current;
+      if (p.disabled || e.button !== 0) return;
+      const tool = getTool();
+      if (tool !== 'brush' && tool !== 'decoration' && tool !== 'eraser') return;
+      if (p.activeLayerLockedRef.current || !p.activeLayerVisibleRef.current) return;
+
+      const activeLayer = p.layersRef.current?.find((l) => l.id === p.activeLayerIdRef.current);
+      // Raster & mask-mode strokes are owned 100% by native Rust DX12 `ink-engine`.
+      // DOM pointer capture here handles ONLY vector layers.
+      if (!activeLayer || activeLayer.type !== 'vector') return;
+
+      e.preventDefault();
+      const s = vectorStateRef.current;
+      s.cachedRect = viewportRef.current?.getBoundingClientRect() ?? null;
+      const pt = getCanvasPoint(e);
+      s.activePointerId = e.pointerId;
+      s.strokeId = `vec-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      s.points = [pt];
+      s.minX = pt.x - pt.width;
+      s.minY = pt.y - pt.width;
+      s.maxX = pt.x + pt.width;
+      s.maxY = pt.y + pt.width;
+      isDrawingRef.current = true;
+      recoveryService.setDrawingActive(true);
+      uiStoreActions.setIsDrawing(true);
+
+      try {
+        interactionRef.current?.setPointerCapture?.(e.pointerId);
+      } catch {
+        // Ignore pointer capture errors
+      }
     },
-    []
+    [getCanvasPoint, getTool, interactionRef, isDrawingRef, viewportRef]
   );
 
   const handlePointerMove = useCallback(
-    (
-      e: React.PointerEvent<HTMLElement>,
-      coalescedEvents?: PointerEvent[],
-      predictedEvents?: PointerEvent[]
-    ) => {
-      runPointerMove(
-        sessionStateRef.current!,
-        paramsRef.current,
-        helpersRef.current!,
-        e,
-        coalescedEvents,
-        predictedEvents
-      );
+    (e: React.PointerEvent<HTMLElement>, coalescedEvents?: PointerEvent[]) => {
+      const p = paramsRef.current;
+      const s = vectorStateRef.current;
+      const pt = getCanvasPoint(e);
+      dispatchPointerStat(pt.x, pt.y, pt.pressure);
+      p.onCollabCursorMoveRef.current?.(pt.x, pt.y, isDrawingRef.current, getTool());
+
+      if (!isDrawingRef.current || e.pointerId !== s.activePointerId) return;
+      const samples =
+        coalescedEvents && coalescedEvents.length > 0
+          ? coalescedEvents.map((ce) => getCanvasPoint(ce))
+          : [pt];
+
+      for (const sample of samples) {
+        s.points.push(sample);
+        s.minX = Math.min(s.minX, sample.x - sample.width);
+        s.minY = Math.min(s.minY, sample.y - sample.width);
+        s.maxX = Math.max(s.maxX, sample.x + sample.width);
+        s.maxY = Math.max(s.maxY, sample.y + sample.width);
+      }
     },
-    []
+    [dispatchPointerStat, getCanvasPoint, getTool, isDrawingRef]
   );
 
-  const handlePointerUp = useCallback((e: React.PointerEvent<HTMLElement>) => {
-    runPointerUp(sessionStateRef.current!, paramsRef.current, helpersRef.current!, e);
-  }, []);
+  const handlePointerUp = useCallback(
+    (e: React.PointerEvent<HTMLElement>) => {
+      const p = paramsRef.current;
+      const s = vectorStateRef.current;
+      if (!isDrawingRef.current || e.pointerId !== s.activePointerId) return;
+
+      e.preventDefault();
+      if (interactionRef.current?.hasPointerCapture?.(e.pointerId)) {
+        try {
+          interactionRef.current.releasePointerCapture(e.pointerId);
+        } catch {
+          // Ignore release errors
+        }
+      }
+
+      const activeLayer = p.layersRef.current?.find((l) => l.id === p.activeLayerIdRef.current);
+      const bs = getBrushSettings();
+      const tool = getTool();
+      const isEraser = tool === 'eraser';
+      const isMonochrome =
+        p.colorModeRef.current === 'monochrome' || activeLayer?.expressionColor === 'monochrome';
+      const strokeColor = enforceColorMode(
+        bs.color,
+        isMonochrome ? 'monochrome' : p.colorModeRef.current
+      );
+
+      try {
+        if (activeLayer && activeLayer.type === 'vector' && s.points.length > 0) {
+          const vecStroke = commitVectorStrokeOrErase({
+            activeLayer,
+            currentLayerId: p.activeLayerIdRef.current,
+            allPoints: s.points,
+            bs,
+            isEraser,
+            isPencil: Boolean(!isEraser && bs.preset?.startsWith('pencil')),
+            isMonochrome,
+            strokeColor,
+            dims: p.dimensionsRef.current,
+            mergedDirty: {
+              minX: s.minX,
+              minY: s.minY,
+              maxX: s.maxX,
+              maxY: s.maxY,
+            },
+            strokeId: s.strokeId,
+            pushHistoryStep: p.pushHistoryStep,
+          });
+          artworkTimeTracker.recordArtworkAction();
+          p.onUpdateLayerThumbnail(p.activeLayerIdRef.current);
+          const last = s.points[s.points.length - 1];
+          p.lastStrokeEndRef.current = {
+            x: last.x,
+            y: last.y,
+            pressure: last.pressure,
+            width: last.width,
+            layerId: p.activeLayerIdRef.current,
+          };
+          p.onCollabStrokeFinishRef.current?.(
+            s.strokeId || `vec-${Date.now()}`,
+            p.activeLayerIdRef.current,
+            last,
+            undefined,
+            vecStroke
+          );
+        }
+      } finally {
+        s.activePointerId = null;
+        s.strokeId = null;
+        s.points = [];
+        isDrawingRef.current = false;
+        recoveryService.setDrawingActive(false);
+        uiStoreActions.setIsDrawing(false);
+      }
+    },
+    [getBrushSettings, getTool, interactionRef, isDrawingRef]
+  );
 
   const handlePointerEnter = useCallback(() => {
-    runPointerEnter(sessionStateRef.current!, viewportRef, dispatchPointerStat);
-  }, [dispatchPointerStat, viewportRef]);
+    vectorStateRef.current.cachedRect = viewportRef.current?.getBoundingClientRect() ?? null;
+  }, [viewportRef]);
 
   const handlePointerLeave = useCallback(() => {
-    runPointerLeave(isDrawingRef, dispatchPointerStat);
+    if (!isDrawingRef.current) {
+      dispatchPointerStat(null, null, 0);
+    }
   }, [dispatchPointerStat, isDrawingRef]);
-
-  // Native low-latency Windows tablet input bridge (WinTab / Windows Ink via Rust Channel).
-  // Bypasses browser PointerEvents for brush/eraser pen strokes on Tauri desktop.
-  useEffect(() => {
-    if (!isNativeRustAvailable()) return;
-
-    const bridgeState = nativeBridgeStateRef.current;
-    bridgeState.nativeStrokeActive = false;
-    bridgeState.prevToolBeforeEraserFlip = null;
-    bridgeState.contactBlockedUntilPenUp = false;
-    bridgeState.lastActiveSampleTimestamp = undefined;
-    const modKeys = { shift: false, alt: false };
-
-    const onKeyDown = (ev: KeyboardEvent) => {
-      modKeys.shift = ev.shiftKey;
-      modKeys.alt = ev.altKey;
-    };
-    const onKeyUp = (ev: KeyboardEvent) => {
-      modKeys.shift = ev.shiftKey;
-      modKeys.alt = ev.altKey;
-    };
-    window.addEventListener('keydown', onKeyDown, true);
-    window.addEventListener('keyup', onKeyUp, true);
-
-    const isPointOverCanvasViewport = (x: number, y: number): boolean => {
-      if (isWorkspaceInteractionActive()) return false;
-      const vp = viewportRef.current;
-      if (!vp) return false;
-      const rect = vp.getBoundingClientRect();
-      if (x < rect.left || x > rect.right || y < rect.top || y > rect.bottom) return false;
-      const topEl = typeof document !== 'undefined' ? document.elementFromPoint(x, y) : null;
-      if (!topEl) return true;
-      if (!vp.contains(topEl)) return false;
-      // Do not hijack clicks on floating UI pills / buttons / HUD chrome inside viewport
-      if (
-        topEl.closest(
-          'button, input, select, textarea, [data-floating-ui], [data-chrome-floating], [data-dock-col-splitter], [data-dock-group-splitter], [data-dock-cell-splitter], [data-bottom-dock-splitter]'
-        )
-      ) {
-        return false;
-      }
-      return true;
-    };
-
-    void startNativeTablet('auto');
-
-    const unsubscribe = subscribeNativeTablet((batch) => {
-      const state = sessionStateRef.current;
-      const helpers = helpersRef.current;
-      if (!state || !helpers) return;
-
-      processNativeTabletBatch(batch, bridgeState, modKeys, {
-        getTool: helpers.getTool,
-        selectTool: (tool) => toolStoreActions.selectTool(tool),
-        isDisabled: () => paramsRef.current.disabled || isWorkspaceInteractionActive(),
-        isStrokeActive: () => paramsRef.current.isDrawingRef.current,
-        isPointOverCanvasViewport,
-        onPointerDown: (evt) => runPointerDown(state, paramsRef.current, helpers, evt),
-        onPointerMove: (lastEvt, coalesced) =>
-          runPointerMove(state, paramsRef.current, helpers, lastEvt, coalesced),
-        onPointerUp: (evt) => runPointerUp(state, paramsRef.current, helpers, evt),
-        onHover: (evt) => {
-          const pt = helpers.getCanvasPoint(evt);
-          helpers.dispatchPointerStat(pt.x, pt.y, pt.pressure);
-        },
-      });
-    });
-
-    return () => {
-      unsubscribe();
-      window.removeEventListener('keydown', onKeyDown, true);
-      window.removeEventListener('keyup', onKeyUp, true);
-    };
-  }, [viewportRef]);
 
   return {
     abortActiveStroke,

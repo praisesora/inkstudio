@@ -7,7 +7,7 @@
  * or pop up the Start Menu. Safe no-op in Web/browser and test environments.
  */
 
-import { isTauriEnvironment } from './tileEngine/scratchDriver';
+import { isTauriEnvironment } from './tauriEnv';
 import {
   CommandDefinition,
   KeyboardEventLike,

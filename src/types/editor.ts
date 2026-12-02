@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react';
 import { PerspectiveRuler, StraightRuler } from './perspective';
-import type { SparseTileGrid, TileSnapshotEntry } from '../utils/tileEngine';
+import type { TileSnapshotEntry } from '../utils/tauriEnv';
 export type {
   ShapeKind,
   ShapeDrawMode,
@@ -17,13 +17,12 @@ export type {
   GradientMeshState,
   GradientSettings,
   GradientDragPreview,
-} from '../utils/gradientEngine';
-export type {
   RetouchMode,
   RetouchTonalRange,
   CloneSampleMode,
   RetouchSettings,
-} from '../utils/retouchEngine';
+  TonalCorrectionType,
+} from '../utils/toolConfigs';
 
 export type ToolType =
   | 'brush'
@@ -566,6 +565,7 @@ export interface CspBrush {
   spray?: CspSpraySettings;
   taper?: CspTaperSettings;
   isRibbon?: boolean;
+  ribbonRepeatMode?: 'repeat' | 'reverse' | 'once';
   isColorTip?: boolean;
   isDualToneTip?: boolean;
   pressureCurveGamma?: number; // CSP Pressure response curve gamma
@@ -640,6 +640,7 @@ export interface BrushSettings {
   spray?: CspSpraySettings;
   taper?: CspTaperSettings;
   isRibbon?: boolean;
+  ribbonRepeatMode?: 'repeat' | 'reverse' | 'once';
   // Advanced CSP Mathematics Settings
   colorMixing?: boolean; // True to activate real-time canvas color mixing
   perceptualMixing?: boolean; // True for OKLab / Kubelka-Munk perceptual pigment mixing
@@ -1003,10 +1004,11 @@ export interface CagePoint {
 
 export interface CageTransformState {
   points: CagePoint[];
-  closed: boolean;
-  phase: 'edit' | 'deform';
+  closed?: boolean;
+  phase: 'edit' | 'define' | 'deform';
   selectedPointId: string | null;
-  showMesh: boolean;
+  showMesh?: boolean;
+  showCage?: boolean;
 }
 
 export interface CanvasSelection {
@@ -1017,10 +1019,16 @@ export interface CanvasSelection {
   maskWidth?: number;
   maskHeight?: number;
   svgPath?: string;
+  /** True only during live rect/lasso drag before commit to native DX12 GPU marching ants. */
+  isDraftPreview?: boolean;
+  /** Monotonic version counter mirrored from Rust SparseSelectionMask. */
+  nativeVersion?: number;
   floating?: {
-    canvas: HTMLCanvasElement;
+    canvas?: HTMLCanvasElement;
     x: number;
     y: number;
+    width?: number;
+    height?: number;
     origX: number;
     origY: number;
     layerId: string;
@@ -1032,7 +1040,8 @@ export interface CanvasSelection {
 export interface TransformSession {
   active: boolean;
   layerId: string;
-  sourceCanvas: HTMLCanvasElement;
+  nativeGpuActive?: boolean;
+  sourceCanvas?: HTMLCanvasElement;
   sourcePixels?: { data: Uint8ClampedArray; width: number; height: number };
   originalSourceCanvas?: HTMLCanvasElement;
   originalSourcePixels?: { data: Uint8ClampedArray; width: number; height: number };
@@ -1384,6 +1393,7 @@ export interface LayerItem {
   monoExpressBlack?: boolean; // Express black in monochrome (default: true)
   monoExpressWhite?: boolean; // Express white in monochrome (default: true)
   // Non-destructive Layer Mask
+  hasMask?: boolean;
   maskCanvas?: HTMLCanvasElement;
   maskVersion?: number;
   maskEnabled?: boolean;
@@ -1550,12 +1560,11 @@ export interface InkTimelapseMetadata {
 }
 
 export interface LoadedDocument {
+  id?: string;
   name: string;
   dimensions: CanvasDimensions;
   colorMode: CanvasColorMode;
   layers: LayerItem[];
-  layerCanvases?: Map<string, HTMLCanvasElement>;
-  tileGrid?: SparseTileGrid;
   perspectiveRuler?: PerspectiveRuler | null;
   animationTimeline?: AnimationTimeline | null;
   timelapse?: InkTimelapseMetadata | null;

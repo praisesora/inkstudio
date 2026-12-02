@@ -3,20 +3,17 @@ import {
   CanvasDimensions,
   LayerItem,
   LoadedDocument,
-  isFolderLikeLayer,
 } from '../types/editor';
-import { SparseTileGrid, releaseTemporaryCanvas } from './tileEngine';
-import { renderVectorLayer } from './vectorEngine';
-import { renderBalloonLayerData, renderTextLayerData } from './vectorLayerRenderer';
 import {
   MAX_DOCUMENT_DIM,
-  ParsedInkProject,
-  SaveProgress,
   isInkProjectBytes,
   sanitizeJsonLayer,
 } from './saveManager/types';
-import { extractZipPreview, parseInkZipBytes } from './saveManager/inkParse';
 import { extractWorkTimeMsFromManifest } from './artworkTimeTracker';
+import {
+  fromNativeLayerNodeMeta,
+  openNativeDocumentBytes,
+} from './nativeEngineBridge';
 
 /**
  * Read-only migrator for legacy `.sora` project files (v1 JSON and v2 binary/wrapped containers).
@@ -36,10 +33,6 @@ export interface LegacySoraV1Project {
   masks: Record<string, string>;
   workTimeMs?: number;
 }
-
-export type MigratedSoraProject =
-  | (ParsedInkProject & { migratedFrom: 'sora-v2' })
-  | (LegacySoraV1Project & { migratedFrom: 'sora-v1' });
 
 export function isLegacySoraExtension(filenameOrPath: string): boolean {
   const dot = filenameOrPath.lastIndexOf('.');
@@ -79,15 +72,6 @@ export function isLegacySoraV2Bytes(input: Uint8Array | ArrayBuffer): boolean {
 }
 
 /**
- * Extracts `preview.png` from a legacy `.sora` v2 file without decompressing tile payloads.
- */
-export function extractLegacySoraPreview(input: ArrayBuffer | Uint8Array): Uint8Array | null {
-  const raw = input instanceof Uint8Array ? input : new Uint8Array(input);
-  if (!isLegacySoraV2Bytes(raw)) return null;
-  return extractZipPreview(unwrapLegacySoraBytes(raw));
-}
-
-/**
  * Pure read-only parser for legacy `.sora` v1.x JSON payloads.
  */
 export function parseLegacySoraV1Json(jsonText: string): LegacySoraV1Project {
@@ -96,7 +80,7 @@ export function parseLegacySoraV1Json(jsonText: string): LegacySoraV1Project {
   if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.layers)) {
     throw new Error('Invalid legacy .sora project payload: missing layers array');
   }
-  const layers = parsed.layers.map((l: any) => sanitizeJsonLayer(l));
+  const layers = parsed.layers.map((l: unknown) => sanitizeJsonLayer(l));
   return {
     format: 'sora-v1',
     app: typeof parsed.app === 'string' ? parsed.app : 'Ink Studio',
@@ -116,194 +100,29 @@ export function parseLegacySoraV1Json(jsonText: string): LegacySoraV1Project {
 }
 
 /**
- * Read-only migration parser for legacy `.sora` payloads (both v2 binary and v1 JSON).
+ * Loads a legacy `.sora` v2 file in read-only mode directly into Rust `crates/ink-engine`.
  */
-export async function migrateLegacySoraBytes(
-  input: ArrayBuffer | Uint8Array | string,
-  options?: { onProgress?: (progress: SaveProgress) => void }
-): Promise<MigratedSoraProject> {
-  if (typeof input === 'string') {
-    const v1 = parseLegacySoraV1Json(input);
-    return { ...v1, migratedFrom: 'sora-v1' };
+export async function migrateLegacySoraFile(
+  file: File,
+  docId?: string
+): Promise<LoadedDocument> {
+  const rawBytes = new Uint8Array(await file.arrayBuffer());
+  if (!isLegacySoraV2Bytes(rawBytes)) {
+    throw new Error('Legacy .sora v1 JSON format is no longer supported; convert to .ink v2.');
   }
-
-  const rawBytes = input instanceof Uint8Array ? input : new Uint8Array(input);
-  if (isLegacySoraV2Bytes(rawBytes)) {
-    const zipBytes = unwrapLegacySoraBytes(rawBytes);
-    const parsed = await parseInkZipBytes(zipBytes, {
-      onProgress: options?.onProgress,
-      containerLabel: 'legacy .sora',
-    });
-    return { ...parsed, migratedFrom: 'sora-v2' };
-  }
-
-  const text = new TextDecoder('utf-8').decode(rawBytes);
-  const v1 = parseLegacySoraV1Json(text);
-  return { ...v1, migratedFrom: 'sora-v1' };
-}
-
-function hydrateMissingVectorLayers(
-  grid: SparseTileGrid,
-  layers: LayerItem[],
-  width: number,
-  height: number
-): void {
-  if (typeof document === 'undefined') return;
-  for (const layer of layers) {
-    if (grid.hasLayerTiles(layer.id)) continue;
-    if (layer.type === 'text' && layer.textData) {
-      const temp = document.createElement('canvas');
-      temp.width = width;
-      temp.height = height;
-      const ctx = temp.getContext('2d');
-      if (ctx) renderTextLayerData(ctx, layer.textData);
-      grid.ingestCanvas(layer.id, temp, grid.getLayerFormat(layer.id));
-      releaseTemporaryCanvas(temp);
-    } else if (layer.type === 'balloon' && layer.balloonData) {
-      const temp = document.createElement('canvas');
-      temp.width = width;
-      temp.height = height;
-      const ctx = temp.getContext('2d');
-      if (ctx) renderBalloonLayerData(ctx, layer.balloonData);
-      grid.ingestCanvas(layer.id, temp, grid.getLayerFormat(layer.id));
-      releaseTemporaryCanvas(temp);
-    } else if (layer.type === 'vector' && layer.vectorStrokes && layer.vectorStrokes.length > 0) {
-      const temp = document.createElement('canvas');
-      temp.width = width;
-      temp.height = height;
-      const ctx = temp.getContext('2d');
-      if (ctx) renderVectorLayer(ctx, layer.vectorStrokes);
-      grid.ingestCanvas(layer.id, temp, grid.getLayerFormat(layer.id));
-      releaseTemporaryCanvas(temp);
-    }
-  }
-}
-
-/**
- * Loads a legacy `.sora` file in read-only mode and converts it into an in-memory `LoadedDocument`.
- */
-export async function migrateLegacySoraFile(file: File): Promise<LoadedDocument> {
-  const buffer = await file.arrayBuffer();
-  const migrated = await migrateLegacySoraBytes(buffer);
-  const width = migrated.dimensions.width;
-  const height = migrated.dimensions.height;
-  const dpi = migrated.dimensions.dpi || 300;
-  const colorMode: CanvasColorMode = migrated.colorMode || 'color';
-  const layers = migrated.layers;
-  const fallbackName = file.name.replace(/\.[^/.]+$/, '');
-
-  if (migrated.migratedFrom === 'sora-v2') {
-    hydrateMissingVectorLayers(migrated.tileGrid, layers, width, height);
-    return {
-      name: migrated.name || fallbackName,
-      dimensions: { width, height, dpi },
-      colorMode,
-      layers,
-      tileGrid: migrated.tileGrid,
-      perspectiveRuler: migrated.perspectiveRuler ?? null,
-      animationTimeline: migrated.animationTimeline ?? null,
-      timelapse: migrated.timelapse ?? null,
-      ...(migrated.timelapseFrames ? { timelapseFrames: migrated.timelapseFrames } : {}),
-      workTimeMs: migrated.workTimeMs,
-      previewDataUrl: migrated.previewDataUrl,
-    };
-  }
-
-  // Legacy v1 JSON: ingest base64 canvas/mask PNGs into SparseTileGrid
-  const grid = new SparseTileGrid();
-  if (typeof document !== 'undefined') {
-    const loadPromises = layers.map((layer) => {
-      const tasks: Promise<void>[] = [];
-
-      const maskDataUrl = migrated.masks[layer.id];
-      if (maskDataUrl) {
-        tasks.push(
-          new Promise<void>((resolve) => {
-            const mCanvas = document.createElement('canvas');
-            mCanvas.width = width;
-            mCanvas.height = height;
-            const mImg = new Image();
-            mImg.onload = () => {
-              mCanvas.getContext('2d')?.drawImage(mImg, 0, 0);
-              layer.maskCanvas = mCanvas;
-              layer.maskVersion = (layer.maskVersion || 0) + 1;
-              resolve();
-            };
-            mImg.onerror = () => resolve();
-            mImg.src = maskDataUrl;
-          })
-        );
-      }
-
-      if (!isFolderLikeLayer(layer) && layer.type !== 'adjustment') {
-        tasks.push(
-          new Promise<void>((resolve) => {
-            const fmt =
-              layer.expressionColor === 'monochrome'
-                ? 'monochrome-1bit'
-                : layer.expressionColor === 'gray'
-                  ? 'grayscale-8bit'
-                  : 'color-32bit';
-
-            const canvas = document.createElement('canvas');
-            canvas.width = width;
-            canvas.height = height;
-
-            const finishIngest = () => {
-              grid.ingestCanvas(layer.id, canvas, fmt);
-              releaseTemporaryCanvas(canvas);
-              resolve();
-            };
-
-            if (layer.type === 'text' && layer.textData) {
-              const ctx = canvas.getContext('2d');
-              if (ctx) renderTextLayerData(ctx, layer.textData);
-              finishIngest();
-              return;
-            }
-            if (layer.type === 'balloon' && layer.balloonData) {
-              const ctx = canvas.getContext('2d');
-              if (ctx) renderBalloonLayerData(ctx, layer.balloonData);
-              finishIngest();
-              return;
-            }
-
-            const dataUrl = migrated.canvases[layer.id];
-            if (dataUrl) {
-              const img = new Image();
-              img.onload = () => {
-                canvas.getContext('2d')?.drawImage(img, 0, 0);
-                finishIngest();
-              };
-              img.onerror = () => {
-                releaseTemporaryCanvas(canvas);
-                resolve();
-              };
-              img.src = dataUrl;
-            } else if (layer.type === 'vector' && layer.vectorStrokes && layer.vectorStrokes.length > 0) {
-              const ctx = canvas.getContext('2d');
-              if (ctx) renderVectorLayer(ctx, layer.vectorStrokes);
-              finishIngest();
-            } else {
-              releaseTemporaryCanvas(canvas);
-              resolve();
-            }
-          })
-        );
-      }
-
-      return Promise.all(tasks).then(() => {});
-    });
-
-    await Promise.all(loadPromises);
-  }
-
+  const targetDocId = docId || `doc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  const unwrapped = unwrapLegacySoraBytes(rawBytes);
+  const stem = file.name.replace(/\.[^/.]+$/, '') || 'Untitled';
+  const nativeRes = await openNativeDocumentBytes(targetDocId, `${stem}.ink`, unwrapped);
   return {
-    name: migrated.name || fallbackName,
-    dimensions: { width, height, dpi },
-    colorMode,
-    layers,
-    tileGrid: grid,
-    workTimeMs: migrated.workTimeMs,
+    name: nativeRes.doc.name || stem,
+    dimensions: nativeRes.doc.dimensions,
+    colorMode: nativeRes.doc.colorMode,
+    layers: nativeRes.doc.layers.map(fromNativeLayerNodeMeta),
+    previewDataUrl: nativeRes.previewDataUrl ?? nativeRes.doc.previewDataUrl ?? undefined,
+    perspectiveRuler: (nativeRes.doc.perspectiveRuler as LoadedDocument['perspectiveRuler']) ?? null,
+    animationTimeline: nativeRes.doc.animationTimeline as LoadedDocument['animationTimeline'],
+    timelapse: (nativeRes.doc.timelapse as LoadedDocument['timelapse']) ?? null,
+    workTimeMs: nativeRes.doc.workTimeMs,
   };
 }

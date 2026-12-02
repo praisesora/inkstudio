@@ -7,8 +7,9 @@ import type {
   InkTimelapseFrameData,
 } from '../../types/editor';
 import type { PerspectiveRuler } from '../../types/perspective';
-import type { SparseTileGrid, TileFormat } from '../tileEngine';
 import { normalizeLayerColorLabel } from '../layerOrganization';
+
+export type TileFormat = 'monochrome-1bit' | 'grayscale-8bit' | 'color-32bit';
 
 export const PRIMARY_PROJECT_EXTENSION = '.ink';
 
@@ -67,8 +68,6 @@ export interface SaveDocumentData {
   dimensions: CanvasDimensions;
   colorMode: CanvasColorMode;
   layers: LayerItem[];
-  layerCanvasesMap?: Map<string, HTMLCanvasElement>;
-  tileGrid?: SparseTileGrid;
   getEffectiveOpacity: (layer: LayerItem) => number;
   isLayerEffectivelyVisible: (layer: LayerItem) => boolean;
   tabId?: string;
@@ -113,7 +112,6 @@ export interface ParsedInkProject {
   dimensions: CanvasDimensions;
   colorMode: CanvasColorMode;
   layers: LayerItem[];
-  tileGrid: SparseTileGrid;
   masksBinary: Map<string, { width: number; height: number; data: Uint8Array }>;
   perspectiveRuler?: PerspectiveRuler | null;
   animationTimeline?: AnimationTimeline | null;

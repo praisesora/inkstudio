@@ -19,7 +19,6 @@ import {
   filterDeletableLayerIds,
   validateIncomingRemoteMutation,
 } from '../collabPermissions';
-import { documentStore } from '../documentStore';
 import type { LayerItem } from '../../types/editor';
 import type { CollabPeer, MultiplayerMessage, TileStreamMessage } from '../../types/multiplayer';
 
@@ -319,7 +318,6 @@ describe('useMultiplayer Auto-Reconnect, Seq Catch-Up & Moderation', () => {
     const { doc } = installDomShim();
     container = doc.createElement('div');
     multiplayerService.disconnect();
-    documentStore.getActiveTileGrid().clearAll();
   });
 
   afterEach(() => {

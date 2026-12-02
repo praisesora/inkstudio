@@ -25,7 +25,7 @@ import { DEFAULT_BRUSH_PRESET_ID } from '../utils/brushPresetManager';
 import { Bug } from 'lucide-react';
 import { COMMUNITY_LINKS } from '../components/SocialIcons';
 import { GITHUB_ISSUES_URL, openExternalUrl } from '../utils/externalLinks';
-import { TonalCorrectionType } from '../utils/tonalEngine';
+import { TonalCorrectionType } from '../utils/toolConfigs';
 import { AnyFilterParams } from './useTonalAndFilterActions';
 import {
   documentStoreActions,

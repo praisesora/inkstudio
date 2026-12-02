@@ -11,9 +11,9 @@ import {
 } from '../types/editor';
 import {
   buildMonotonicCubicSplineLut,
-  computeHistogram,
   buildGradientMapLut,
-} from '../utils/tonalEngine';
+} from '../utils/toolConfigs';
+import { nativeLayerHistogram, type NativeLayerHistogram } from '../utils/nativeEngineBridge';
 import { isImeComposing, useI18n } from '../i18n';
 
 export interface AdjustmentModalProps {
@@ -107,7 +107,7 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
   initialData,
   editingLayerId,
   onPreviewChange,
-  histogramImageData,
+  histogramImageData: _histogramImageData,
 }) => {
   const { t, tc, td } = useI18n();
   const [activeTab, setActiveTab] = useState<'curves' | 'gradient-map' | 'levels' | 'color-balance'>(initialType);
@@ -216,11 +216,28 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
     }
   }, [currentAdjustmentData, previewEnabled, isOpen, onPreviewChange]);
 
-  // Compute histogram for Tone Curve / Levels background
+  const [nativeHist, setNativeHist] = useState<NativeLayerHistogram | null>(null);
+  useEffect(() => {
+    if (!isOpen) return;
+    let cancelled = false;
+    void nativeLayerHistogram()
+      .then((h) => {
+        if (!cancelled) setNativeHist(h);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen]);
+
+  // Native Rust layer histogram for Tone Curve / Levels background
   const histogramData = useMemo(() => {
-    if (!histogramImageData) return null;
-    return computeHistogram(histogramImageData, curveChannel);
-  }, [histogramImageData, curveChannel]);
+    if (!nativeHist) return null;
+    if (curveChannel === 'r') return new Uint32Array(nativeHist.r);
+    if (curveChannel === 'g') return new Uint32Array(nativeHist.g);
+    if (curveChannel === 'b') return new Uint32Array(nativeHist.b);
+    return new Uint32Array(nativeHist.luminance);
+  }, [nativeHist, curveChannel]);
 
   const maxHistogramCount = useMemo(() => {
     if (!histogramData) return 1;

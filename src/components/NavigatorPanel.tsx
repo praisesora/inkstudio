@@ -14,8 +14,13 @@ import {
 import { CanvasDimensions, LayerItem } from '../types/editor';
 import { ThemePreset } from '../types/settings';
 import { NavigatorPreviewMode } from '../types/workspace';
-import { SparseTileGrid } from '../utils/tileEngine';
-import { ViewportCompositor } from '../utils/compositor';
+import {
+  isNativeCanvasActive,
+  renderNativeNavigatorPreview,
+  subscribeNativeHistory,
+  subscribeNativeStrokeCommitted,
+  subscribeNativeThumbnails,
+} from '../utils/nativeEngineBridge';
 import { formatRotationDegrees } from '../utils/canvasUtils';
 import {
   applyPerceptualGrayscaleToImageData,
@@ -25,7 +30,6 @@ import {
 import {
   documentStoreActions,
   useDocumentStore,
-  useToolStore,
   useWorkspaceStore,
   workspaceStoreActions,
 } from '../stores';
@@ -43,11 +47,6 @@ export const NAVIGATOR_PREVIEW_THROTTLE_MS = 120;
 const PREVIEW_PADDING = 8;
 const MAX_PREVIEW_LONG_EDGE = 256;
 const SLIDER_MAX = 1000;
-
-interface NavigatorDraftCanvasLike extends HTMLCanvasElement {
-  __draftHasContent?: boolean;
-  __draftVersion?: number;
-}
 
 export interface DocPoint {
   x: number;
@@ -210,7 +209,6 @@ export interface NavigatorPanelProps {
   navigation: CanvasNavigationHandle;
   dimensions: CanvasDimensions;
   layers: LayerItem[];
-  tileGrid: SparseTileGrid;
   showCheckerboard: boolean;
   zoom: number;
   rotation: number;
@@ -225,7 +223,6 @@ export interface NavigatorPanelProps {
   onResetRotation: () => void;
   onToggleFlipHorizontal: () => void;
   onToggleFlipVertical: () => void;
-  draftCanvasRef?: React.RefObject<HTMLCanvasElement | null>;
   activeLayerId?: string;
   previewMode?: NavigatorPreviewMode;
   onChangePreviewMode?: (mode: NavigatorPreviewMode) => void;
@@ -243,7 +240,6 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
     navigation,
     dimensions,
     layers,
-    tileGrid,
     showCheckerboard,
     zoom,
     rotation,
@@ -258,7 +254,6 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
     onResetRotation,
     onToggleFlipHorizontal,
     onToggleFlipVertical,
-    draftCanvasRef,
     activeLayerId,
     previewMode: previewModeProp,
     onChangePreviewMode,
@@ -335,20 +330,16 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
     const latestSceneRef = useRef({
       layers,
       dimensions,
-      tileGrid,
       showCheckerboard,
       activeLayerId,
-      draftCanvasRef,
       previewMode: activePreviewMode,
       splitRatio: activeSplitRatio,
     });
     latestSceneRef.current = {
       layers,
       dimensions,
-      tileGrid,
       showCheckerboard,
       activeLayerId,
-      draftCanvasRef,
       previewMode: activePreviewMode,
       splitRatio: activeSplitRatio,
     };
@@ -471,9 +462,6 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
 
     // Throttled low-LOD preview composite (<= 1 render per throttleMs during rapid brush strokes)
     const lastPreviewTsRef = useRef<number>(0);
-    const lastContentVersionRef = useRef<number>(-1);
-    const lastDraftVersionRef = useRef<number>(-1);
-    const lastDraftHadContentRef = useRef<boolean>(false);
     const previewTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
     const ensureBwBufferSynced = useCallback(
@@ -563,16 +551,14 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
       [ensureBwBufferSynced]
     );
 
+    const nativePreviewReqRef = useRef<number>(0);
+
     const renderPreviewNow = useCallback(() => {
       const displayCanvas = previewCanvasRef.current;
       if (!displayCanvas || typeof document === 'undefined') return;
       const {
-        layers: curLayers,
         dimensions: curDims,
-        tileGrid: curGrid,
         showCheckerboard: curCheck,
-        activeLayerId: curActiveLayerId,
-        draftCanvasRef: curDraftRef,
       } = latestSceneRef.current;
       const docW = Math.max(1, curDims.width);
       const docH = Math.max(1, curDims.height);
@@ -587,25 +573,46 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
       if (colorCanvas.width !== targetW) colorCanvas.width = targetW;
       if (colorCanvas.height !== targetH) colorCanvas.height = targetH;
 
-      const draftEl = (curDraftRef?.current as NavigatorDraftCanvasLike | null) ?? null;
-      const draftHasContent = Boolean(draftEl && draftEl.__draftHasContent);
-      const draftOpacity = useToolStore.getState().brushSettings.opacity ?? 1.0;
-
-      ViewportCompositor.renderLowResPreview(colorCanvas, curLayers, curDims, curGrid, {
-        showCheckerboard: curCheck,
-        activeDraftCanvas: draftHasContent ? draftEl : null,
-        activeDraftLayerId: draftHasContent ? (curActiveLayerId ?? null) : null,
-        activeDraftOpacity: draftOpacity,
-      });
-
-      colorGenRef.current += 1;
-      if (typeof curGrid.getContentVersion === 'function') {
-        lastContentVersionRef.current = curGrid.getContentVersion();
-      }
-      lastDraftVersionRef.current = draftEl?.__draftVersion ?? -1;
-      lastDraftHadContentRef.current = draftHasContent;
       lastPreviewTsRef.current = Date.now();
 
+      if (isNativeCanvasActive()) {
+        const reqId = ++nativePreviewReqRef.current;
+        const activeDocId = useDocumentStore.getState().activeDocumentId;
+        void renderNativeNavigatorPreview({
+          docId: activeDocId,
+          maxDim: MAX_PREVIEW_LONG_EDGE,
+          showCheckerboard: curCheck,
+        }).then((img) => {
+          if (reqId !== nativePreviewReqRef.current || !img) return;
+          const buf = colorBufferCanvasRef.current;
+          if (!buf) return;
+          if (buf.width !== img.width) buf.width = img.width;
+          if (buf.height !== img.height) buf.height = img.height;
+          const bCtx = buf.getContext('2d');
+          if (!bCtx) return;
+          if (typeof ImageData !== 'undefined') {
+            bCtx.putImageData(new ImageData(img.rgba, img.width, img.height), 0, 0);
+          } else if (typeof bCtx.createImageData === 'function') {
+            const imgData = bCtx.createImageData(img.width, img.height);
+            imgData.data.set(img.rgba);
+            bCtx.putImageData(imgData, 0, 0);
+          }
+          colorGenRef.current += 1;
+          presentPreviewToDisplay();
+        });
+        return;
+      }
+
+      // Headless / Vitest fallback: draw clean backdrop so Navigator preview stays defined
+      const bCtx = colorCanvas.getContext('2d');
+      if (bCtx) {
+        bCtx.save();
+        bCtx.setTransform(1, 0, 0, 1, 0, 0);
+        bCtx.fillStyle = curCheck ? '#242424' : '#ffffff';
+        bCtx.fillRect(0, 0, targetW, targetH);
+        bCtx.restore();
+      }
+      colorGenRef.current += 1;
       presentPreviewToDisplay();
     }, [presentPreviewToDisplay]);
 
@@ -657,50 +664,31 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
     // Trigger throttled composite on layer/dimension/background changes
     useEffect(() => {
       scheduleThrottledPreview();
-    }, [layers, dimensions, showCheckerboard, tileGrid, scheduleThrottledPreview]);
+    }, [layers, dimensions, showCheckerboard, scheduleThrottledPreview]);
 
-    // Re-present instantly (0 tile recomposite!) when switching Color / Split / B&W or scrubbing split
+    // Re-present instantly (0 recomposite!) when switching Color / Split / B&W or scrubbing split
     useEffect(() => {
       presentPreviewToDisplay(activePreviewMode, activeSplitRatio);
     }, [activePreviewMode, activeSplitRatio, presentPreviewToDisplay]);
 
-    // Subscribe to SparseTileGrid changes with throttling, including live active-stroke draft updates
+    // Subscribe to native Rust stroke commits, history mutations, and thumbnail refreshes
     useEffect(() => {
-      lastContentVersionRef.current = -1;
-      const unsub = tileGrid.subscribe(() => {
-        const contentChanged =
-          typeof tileGrid.getContentVersion !== 'function' ||
-          tileGrid.getContentVersion() !== lastContentVersionRef.current;
-
-        const draftEl =
-          (latestSceneRef.current.draftCanvasRef?.current as NavigatorDraftCanvasLike | null) ??
-          null;
-        const draftHasContent = Boolean(draftEl && draftEl.__draftHasContent);
-        const draftVersion = draftEl?.__draftVersion ?? -1;
-        const draftChanged =
-          Boolean(draftEl) &&
-          ((draftHasContent && draftVersion !== lastDraftVersionRef.current) ||
-            (!draftHasContent && lastDraftHadContentRef.current));
-
-        if (!contentChanged && !draftChanged) {
-          return;
-        }
-        // Never run renderLowResPreview synchronously inside tileGrid.notifyChange(true) during drawing!
-        // On large 600 DPI canvases (>= 12MP) during active strokes, throttle live navigator refreshes further.
-        const dims = latestSceneRef.current.dimensions;
-        const isLargeCanvas = dims.width * dims.height >= 12_000_000;
-        const effectiveThrottle =
-          isLargeCanvas && draftHasContent ? Math.max(throttleMs, 260) : throttleMs;
-        scheduleThrottledPreview(true, effectiveThrottle);
-      });
+      const triggerRefresh = () => {
+        scheduleThrottledPreview(true);
+      };
+      const unsubStroke = subscribeNativeStrokeCommitted(triggerRefresh);
+      const unsubHistory = subscribeNativeHistory(triggerRefresh);
+      const unsubThumbs = subscribeNativeThumbnails(triggerRefresh);
       return () => {
-        unsub();
+        unsubStroke();
+        unsubHistory();
+        unsubThumbs();
         if (previewTimerRef.current !== null) {
           clearTimeout(previewTimerRef.current);
           previewTimerRef.current = null;
         }
       };
-    }, [tileGrid, scheduleThrottledPreview]);
+    }, [scheduleThrottledPreview]);
 
     // Direct rAF camera subscription for zero-rerender red viewport frame updates
     useEffect(() => {

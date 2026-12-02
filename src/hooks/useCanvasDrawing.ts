@@ -1,4 +1,4 @@
-import { useRef, useCallback, useState } from 'react';
+import { useRef, useState } from 'react';
 import {
   LastStrokeEndState,
   UseCanvasDrawingProps,
@@ -10,7 +10,7 @@ import type { QuickShapePreviewState } from '../utils/quickShapeEngine';
 export type { UseCanvasDrawingProps, PushHistoryStepFn } from './drawing';
 
 /**
- * Thin canvas drawing dispatcher coordinating history, raster/WebGL brush sessions,
+ * Thin canvas drawing dispatcher coordinating native Rust CoW history, DX12 stroke commits,
  * and vector stroke commit/erase via modular hooks in `src/hooks/drawing/`.
  */
 export function useCanvasDrawing({
@@ -36,9 +36,6 @@ export function useCanvasDrawing({
   onApplyDocumentStateDelta,
   isMaskMode = false,
   onUpdateMaskThumbnail,
-  draftCanvasRef,
-  strokeCanvasRef,
-  predictedCanvasRef,
   onCollabStrokeStart,
   onCollabStrokeChunk,
   onCollabStrokeFinish,
@@ -47,10 +44,7 @@ export function useCanvasDrawing({
   straightRuler = null,
   onActiveConstraintAxisChange,
   activeSessionId = null,
-  tileGrid,
 }: UseCanvasDrawingProps) {
-  const effectiveDraftCanvasRef = draftCanvasRef ?? strokeCanvasRef;
-
   const interactionRef = useRef<HTMLDivElement | null>(null);
   const isDrawingRef = useRef(false);
   const lastStrokeEndRef = useRef<LastStrokeEndState | null>(null);
@@ -123,19 +117,8 @@ export function useCanvasDrawing({
   straightRulerRef.current = straightRuler;
   onActiveConstraintAxisChangeRef.current = onActiveConstraintAxisChange;
 
-  const getActiveMaskCanvas = useCallback(
-    (layerId?: string): HTMLCanvasElement | null => {
-      if (!isMaskModeRef.current) return null;
-      const targetId = layerId || activeLayerIdRef.current || activeLayerId;
-      const activeLayer = layersRef.current?.find((l) => l.id === targetId);
-      return activeLayer?.maskCanvas || null;
-    },
-    [activeLayerId]
-  );
-
   const history = useDrawingHistory({
     activeSessionId,
-    tileGrid,
     activeLayerId,
     activeLayerLocked,
     dimensions,
@@ -174,9 +157,6 @@ export function useCanvasDrawing({
     selectionRef,
     isMaskModeRef,
     layersRef,
-    effectiveDraftCanvasRef,
-    predictedCanvasRef,
-    activeTileGridRef: history.activeTileGridRef,
     rulerRef,
     straightRulerRef,
     onActiveConstraintAxisChangeRef,
@@ -187,7 +167,6 @@ export function useCanvasDrawing({
     onCollabStrokeChunkRef,
     onCollabStrokeFinishRef,
     onCollabCursorMoveRef,
-    getActiveMaskCanvas,
     pushHistoryStep: history.pushHistoryStep,
     flushPendingHistoryTasks: history.flushPendingHistoryTasks,
     enqueueHistoryTask: history.enqueueHistoryTask,

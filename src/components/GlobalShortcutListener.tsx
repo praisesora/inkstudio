@@ -16,7 +16,7 @@ import {
   stepBrushSizePreset,
 } from '../utils/brushPresetManager';
 import { importBrushFile, isSupportedBrushFileName } from '../utils/inkbBrushFormat';
-import { TonalCorrectionType } from '../utils/tonalEngine';
+import { TonalCorrectionType } from '../utils/toolConfigs';
 import {
   SPRING_LOADED_HOLD_MS,
   SpringLoadedSubToolController,

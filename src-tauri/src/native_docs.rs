@@ -26,11 +26,11 @@ use ink_engine::memory::{MemoryBudgetConfig, MemoryStats, ScratchBackend, Scratc
 use ink_engine::tiles::{
     parse_hex_rgba8, RectI32, SparseLayerGrid, TileCoord, TileData, TileFormat, TileKind,
 };
-use ink_engine::ThumbnailUpdate;
+use ink_engine::{FlattenOptions, ThumbnailUpdate};
 use parking_lot::RwLock;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
 use tauri::Emitter;
 
@@ -180,7 +180,7 @@ fn parse_expression_color_str(s: Option<&str>) -> Option<ExpressionColor> {
     }
 }
 
-fn render_layer_thumb_url(
+pub(crate) fn render_layer_thumb_url(
     node: &LayerNode,
     doc_w: u32,
     doc_h: u32,
@@ -192,7 +192,7 @@ fn render_layer_thumb_url(
     Some(png_bytes_to_data_url(&png))
 }
 
-fn render_mask_thumb_url(
+pub(crate) fn render_mask_thumb_url(
     node: &LayerNode,
     doc_w: u32,
     doc_h: u32,
@@ -303,6 +303,11 @@ pub fn hydrate_assembled_document(
                                 f16b,
                             )
                         }
+                        TileFormat::Height16Float => TileData::from_raw_auto_compact(
+                            TileFormat::Color32Bit,
+                            TileKind::Raster,
+                            raw_tile.rgba,
+                        ),
                     };
                     grid.tiles.insert(coord, Arc::new(td));
                 }
@@ -416,6 +421,62 @@ pub fn open_document_from_bytes(
         let assembled = psd_parser::parse_psd_assembled(bytes)?;
         let (doc, preview) = hydrate_assembled_document(assembled, doc_id, file_name, max_history);
         (doc, preview, "psd".to_string())
+    } else if lower.ends_with(".png")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".webp")
+        || lower.ends_with(".bmp")
+        || lower.ends_with(".gif")
+        || lower.ends_with(".ico")
+        || lower.ends_with(".tif")
+        || lower.ends_with(".tiff")
+    {
+        let (w, h, rgba) = crate::wic_codec::decode_image_rgba8(bytes)?;
+        let stem = std::path::Path::new(&file_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Untitled")
+            .to_string();
+        let dims = CanvasDimensions {
+            width: w.max(1),
+            height: h.max(1),
+            dpi: 300,
+        };
+        let mut img_grid = SparseLayerGrid::new(TileFormat::Color32Bit);
+        img_grid.write_rgba8_rect(&rgba, RectI32::new(0, 0, w, h), 128, None)?;
+        let mut img_node = LayerNode {
+            meta: LayerNodeMeta::new_raster(format!("layer-img-{}", doc_id), stem.clone()),
+            grid: img_grid,
+        };
+        img_node.meta.thumbnail_url = render_layer_thumb_url(&img_node, dims.width, dims.height, None);
+
+        let mut bg_grid = SparseLayerGrid::new(TileFormat::Color32Bit);
+        bg_grid.fill_solid_layer(dims.width, dims.height, [255, 255, 255, 255]);
+        let mut bg_meta = LayerNodeMeta::new_raster(format!("layer-bg-{}", doc_id), "Background");
+        bg_meta.locked = true;
+        let mut bg_node = LayerNode {
+            meta: bg_meta,
+            grid: bg_grid,
+        };
+        bg_node.meta.thumbnail_url = render_layer_thumb_url(&bg_node, dims.width, dims.height, None);
+
+        let active_id = Some(img_node.meta.id.clone());
+        let mut doc = Document::from_layers(
+            doc_id,
+            stem,
+            dims,
+            CanvasColorMode::Color,
+            vec![img_node, bg_node],
+            active_id,
+            max_history,
+        );
+        let preview = compositor_cpu::composite_document_downscaled_rgba(&doc, 320, true, None)
+            .ok()
+            .and_then(|(pw, ph, prgba)| encode_rgba8_to_png(pw, ph, &prgba).ok())
+            .map(|p| png_bytes_to_data_url(&p));
+        doc.preview_data_url = preview.clone();
+        (doc, preview, "image".to_string())
     } else {
         // Default: InkStudio `.ink` v2 ZIP archive (parallel decode directly into SparseLayerGrid)
         let doc = parse_ink_document(bytes, doc_id, &file_name, max_history)?;
@@ -996,13 +1057,13 @@ pub fn spawn_thumbnail_generation(
 ) {
     tokio::task::spawn_blocking(move || {
         let docs = documents_handle();
-        let updates: Vec<ThumbnailUpdate> = {
+        let gpu_active = native_engine::is_active();
+        let (target_ids, gpu_thumb_ids): (Vec<String>, HashSet<String>) = {
             let mgr = docs.read();
-            let scratch = mgr.scratch_backend();
             let Some(doc) = mgr.get_document(&doc_id) else {
                 return;
             };
-            let target_ids: Vec<String> = if layer_ids.is_empty() {
+            let ids: Vec<String> = if layer_ids.is_empty() {
                 doc.layers
                     .iter()
                     .filter(|l| l.meta.layer_type.has_tiles() || l.grid.has_mask)
@@ -1011,13 +1072,57 @@ pub fn spawn_thumbnail_generation(
             } else {
                 layer_ids
             };
+            let gpu_ids: HashSet<String> = if gpu_active {
+                ids.iter()
+                    .filter(|lid| {
+                        doc.layer(lid).is_some_and(|l| {
+                            l.meta.layer_type.has_tiles()
+                                && (l.meta.tone_enabled.unwrap_or(false)
+                                    || l.meta.layer_color_enabled.unwrap_or(false)
+                                    || l.meta.expression_color.is_some_and(|e| e != ExpressionColor::Color)
+                                    || l.grid.has_mask)
+                        })
+                    })
+                    .cloned()
+                    .collect()
+            } else {
+                HashSet::new()
+            };
+            (ids, gpu_ids)
+        };
+
+        // Render effect-bearing layer thumbnails via DX12 GPU (no lock held while waiting)
+        let mut gpu_rendered: HashMap<String, String> = HashMap::new();
+        for lid in &gpu_thumb_ids {
+            if let Ok((tw, th, rgba)) =
+                native_engine::render_layer_thumbnail_gpu(Some(doc_id.clone()), lid.clone(), 64)
+            {
+                if let Ok(png) = encode_rgba8_to_png(tw, th, &rgba) {
+                    gpu_rendered.insert(lid.clone(), png_bytes_to_data_url(&png));
+                }
+            }
+        }
+
+        let updates: Vec<ThumbnailUpdate> = {
+            let mgr = docs.read();
+            let scratch = mgr.scratch_backend();
+            let Some(doc) = mgr.get_document(&doc_id) else {
+                return;
+            };
             let dims = doc.dimensions;
             target_ids
                 .into_par_iter()
                 .filter_map(|lid| {
                     let node = doc.layer(&lid)?;
                     let thumb = if node.meta.layer_type.has_tiles() {
-                        render_layer_thumb_url(node, dims.width, dims.height, Some(scratch.as_ref()))
+                        gpu_rendered.get(&lid).cloned().or_else(|| {
+                            render_layer_thumb_url(
+                                node,
+                                dims.width,
+                                dims.height,
+                                Some(scratch.as_ref()),
+                            )
+                        })
                     } else {
                         None
                     };
@@ -1064,8 +1169,179 @@ pub fn spawn_thumbnail_generation(
     });
 }
 
-/// Renders a downscaled flattened PNG directly from the Rust `Document` and persists it
-/// directly into `src-tauri/src/timelapse.rs` (zero JS pixel transfer!).
+/// Renders the document (full-res or scaled preview) natively on the DX12 GPU via
+/// `WgpuCompositor::render_document_flattened` (supporting all 28 blend modes, screentones,
+/// adjustments, layer styles, comic frames, soft proof, and value check), falling back cleanly
+/// to CPU compositing if the DX12 engine is inactive (e.g. headless unit tests).
+pub fn flatten_document_rgba(
+    doc_id: Option<String>,
+    options: FlattenOptions,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    if native_engine::is_active() {
+        if let Ok(res) = native_engine::render_document_flattened(doc_id.clone(), options.clone()) {
+            return Ok(res);
+        }
+    }
+
+    let docs = documents_handle();
+    let mgr = docs.read();
+    let scratch = mgr.scratch_backend();
+    let doc = match doc_id.as_deref() {
+        Some(id) => mgr.get_document(id),
+        None => mgr.active_document(),
+    }
+    .ok_or_else(|| "Document not found for flatten".to_string())?;
+
+    if let Some(max_dim) = options.max_dim {
+        compositor_cpu::composite_document_downscaled_rgba(
+            doc,
+            max_dim.max(1),
+            options.fill_white_background,
+            Some(scratch.as_ref()),
+        )
+    } else {
+        let mut rgba = compositor_cpu::composite_document_full_rgba(doc, Some(scratch.as_ref()))?;
+        if options.fill_white_background {
+            for px in rgba.as_chunks_mut::<4>().0 {
+                let a = px[3] as u32;
+                let inv = 255 - a;
+                px[0] = ((px[0] as u32 * a + 255 * inv + 127) / 255) as u8;
+                px[1] = ((px[1] as u32 * a + 255 * inv + 127) / 255) as u8;
+                px[2] = ((px[2] as u32 * a + 255 * inv + 127) / 255) as u8;
+                px[3] = 255;
+            }
+        }
+        Ok((doc.dimensions.width, doc.dimensions.height, rgba))
+    }
+}
+
+/// Flattens a document (on GPU when active, CPU fallback otherwise) and encodes directly into
+/// PNG, JPEG, or WebP bytes in Rust — zero WebView2 `<canvas>` allocation!
+pub fn export_document_image_bytes(
+    doc_id: Option<String>,
+    format: &str,
+    quality: f32,
+    options: FlattenOptions,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    let (w, h, rgba) = flatten_document_rgba(doc_id, options)?;
+    let encoded = crate::wic_codec::encode_image_rgba8(w, h, &rgba, format, quality)?;
+    Ok((w, h, encoded))
+}
+
+/// Decodes an image buffer (PNG/JPEG/WebP/BMP/GIF) directly in Rust and inserts it as a new
+/// centered raster layer in the document (with CoW Undo).
+pub fn import_image_as_layer(
+    doc_id: &str,
+    layer_id: String,
+    name: String,
+    bytes: &[u8],
+    offset_x: Option<i32>,
+    offset_y: Option<i32>,
+    record_history: bool,
+) -> Result<DocumentMetaSnapshot, String> {
+    let (img_w, img_h, rgba) = crate::wic_codec::decode_image_rgba8(bytes)?;
+    let docs = documents_handle();
+    let snap = {
+        let mut mgr = docs.write();
+        let scratch = Arc::clone(mgr.scratch_backend());
+        let doc = mgr
+            .get_document_mut(doc_id)
+            .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+        let doc_u32_w = doc.dimensions.width;
+        let doc_u32_h = doc.dimensions.height;
+        let doc_w = doc_u32_w as i32;
+        let doc_h = doc_u32_h as i32;
+        let ox = offset_x.unwrap_or((doc_w - img_w as i32) / 2);
+        let oy = offset_y.unwrap_or((doc_h - img_h as i32) / 2);
+        let meta = LayerNodeMeta::new_raster(layer_id.clone(), name);
+        doc.add_layer(meta, Some(0), true, record_history);
+        if let Some(node) = doc.layer_mut(&layer_id) {
+            let rect = RectI32::new(ox, oy, img_w, img_h);
+            let _ = node.grid.write_rgba8_rect(&rgba, rect, 128, Some(scratch.as_ref()));
+            node.meta.thumbnail_url = render_layer_thumb_url(
+                node,
+                doc_u32_w,
+                doc_u32_h,
+                Some(scratch.as_ref()),
+            );
+        }
+        doc.snapshot_meta()
+    };
+    native_engine::sync_active_document();
+    Ok(snap)
+}
+
+/// Reads the tight non-empty pixel bounding box and straight RGBA8 bytes of a single layer
+/// (used for zero-canvas PSD export via `ag-psd` `imageData`).
+pub fn read_layer_bounds_rgba(
+    doc_id: &str,
+    layer_id: &str,
+) -> Result<Option<(i32, i32, u32, u32, Vec<u8>)>, String> {
+    let docs = documents_handle();
+    let mgr = docs.read();
+    let scratch = mgr.scratch_backend();
+    let doc = mgr
+        .get_document(doc_id)
+        .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+    let Some(node) = doc.layer(layer_id) else {
+        return Ok(None);
+    };
+    let Some(bounds) = node.grid.tile_bounds() else {
+        return Ok(None);
+    };
+    let doc_rect = RectI32::new(0, 0, doc.dimensions.width, doc.dimensions.height);
+    let clipped = bounds.intersect(doc_rect);
+    if clipped.is_empty() {
+        return Ok(None);
+    }
+    let rgba = node
+        .grid
+        .read_rgba8_rect(clipped, false, Some(scratch.as_ref()))?;
+    Ok(Some((
+        clipped.x,
+        clipped.y,
+        clipped.width,
+        clipped.height,
+        rgba,
+    )))
+}
+
+/// Reads a layer's full 8-bit mask as RGBA grayscale bytes (for zero-canvas PSD mask export).
+pub fn read_layer_mask_rgba(
+    doc_id: &str,
+    layer_id: &str,
+) -> Result<Option<(u32, u32, u8, Vec<u8>)>, String> {
+    let docs = documents_handle();
+    let mgr = docs.read();
+    let scratch = mgr.scratch_backend();
+    let doc = mgr
+        .get_document(doc_id)
+        .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+    let Some(node) = doc.layer(layer_id) else {
+        return Ok(None);
+    };
+    if !node.grid.has_mask {
+        return Ok(None);
+    }
+    let w = doc.dimensions.width;
+    let h = doc.dimensions.height;
+    let rect = RectI32::new(0, 0, w, h);
+    let mask8 = node
+        .grid
+        .read_mask8_rect(rect, Some(scratch.as_ref()))?;
+    let mut rgba = vec![255u8; (w as usize) * (h as usize) * 4];
+    for (i, &m) in mask8.iter().enumerate() {
+        let base = i * 4;
+        rgba[base] = m;
+        rgba[base + 1] = m;
+        rgba[base + 2] = m;
+        rgba[base + 3] = 255;
+    }
+    Ok(Some((w, h, node.grid.mask_default_value, rgba)))
+}
+
+/// Renders a downscaled flattened PNG directly on the DX12 GPU from the Rust `Document` and
+/// persists it directly into `src-tauri/src/timelapse.rs` (zero JS pixel transfer!).
 pub async fn capture_timelapse_frame(
     app: &tauri::AppHandle,
     doc_id: String,
@@ -1077,13 +1353,16 @@ pub async fn capture_timelapse_frame(
     let clamped_dim = max_dim.clamp(256, 3840);
     let (w, h, png_bytes) =
         tokio::task::spawn_blocking(move || -> Result<(u32, u32, Vec<u8>), String> {
-            let docs = documents_handle();
-            let mgr = docs.read();
-            let scratch = mgr.scratch_backend();
-            let doc = mgr
-                .get_document(&doc_id)
-                .ok_or_else(|| format!("Document not found: {doc_id}"))?;
-            doc.render_flattened_png(clamped_dim, true, Some(scratch.as_ref()))
+            let (w, h, rgba) = flatten_document_rgba(
+                Some(doc_id),
+                FlattenOptions {
+                    max_dim: Some(clamped_dim),
+                    fill_white_background: true,
+                    ..Default::default()
+                },
+            )?;
+            let png = encode_rgba8_to_png(w, h, &rgba)?;
+            Ok((w, h, png))
         })
         .await
         .map_err(|e| format!("Timelapse capture worker failed: {e}"))??;

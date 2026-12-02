@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect } from 'vitest';
 import {
   DEFAULT_SHAPE_SETTINGS,
   ShapeSettings,
@@ -7,7 +7,6 @@ import {
   buildStarVertices,
   buildShapeSvgPaths,
   resolveShapeFillColor,
-  drawShapeToContext,
 } from '../shapeEngine';
 
 describe('shapeEngine', () => {
@@ -35,7 +34,6 @@ describe('shapeEngine', () => {
 
   it('snaps line angles to 15-degree increments when Shift is held', () => {
     const lineSettings: ShapeSettings = { ...DEFAULT_SHAPE_SETTINGS, shape: 'line' };
-    // ~42 deg should snap to 45 deg
     const snapped = computeShapeGeometry({ x: 0, y: 0 }, { x: 100, y: 90 }, lineSettings, true, false);
     expect(snapped.angleDeg).toBeCloseTo(45, 3);
     expect(snapped.x2).toBeCloseTo(snapped.y2, 3);
@@ -92,80 +90,5 @@ describe('shapeEngine', () => {
         '#eeeeee'
       )
     ).toBe('#ff0055');
-  });
-
-  it('applies dashed line patterns and fill/stroke modes on CanvasRenderingContext2D', () => {
-    const setLineDash = vi.fn();
-    const stroke = vi.fn();
-    const fill = vi.fn();
-    const ctx = {
-      save: vi.fn(),
-      restore: vi.fn(),
-      beginPath: vi.fn(),
-      moveTo: vi.fn(),
-      lineTo: vi.fn(),
-      closePath: vi.fn(),
-      rect: vi.fn(),
-      ellipse: vi.fn(),
-      quadraticCurveTo: vi.fn(),
-      setLineDash,
-      stroke,
-      fill,
-      globalAlpha: 1,
-      lineWidth: 1,
-      lineCap: 'round',
-      lineJoin: 'miter',
-      strokeStyle: '',
-      fillStyle: '',
-    } as unknown as CanvasRenderingContext2D;
-
-    drawShapeToContext(
-      ctx,
-      {
-        start: { x: 0, y: 0 },
-        end: { x: 80, y: 40 },
-        shiftKey: false,
-        altKey: false,
-        settings: {
-          ...DEFAULT_SHAPE_SETTINGS,
-          shape: 'line',
-          dashed: true,
-          dashLength: 12,
-          dashGap: 6,
-        },
-      },
-      '#000000',
-      '#ffffff'
-    );
-
-    expect(setLineDash).toHaveBeenCalledWith([12, 6]);
-    expect(stroke).toHaveBeenCalledTimes(1);
-    expect(fill).not.toHaveBeenCalled();
-
-    setLineDash.mockClear();
-    stroke.mockClear();
-    fill.mockClear();
-
-    drawShapeToContext(
-      ctx,
-      {
-        start: { x: 0, y: 0 },
-        end: { x: 80, y: 80 },
-        shiftKey: false,
-        altKey: false,
-        settings: {
-          ...DEFAULT_SHAPE_SETTINGS,
-          shape: 'triangle',
-          mode: 'both',
-          dashed: false,
-        },
-      },
-      '#000000',
-      '#ff0000'
-    );
-
-    expect(setLineDash).toHaveBeenCalledWith([]);
-    expect(fill).toHaveBeenCalledTimes(1);
-    expect(stroke).toHaveBeenCalledTimes(1);
   });
 });

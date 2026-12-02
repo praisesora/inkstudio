@@ -14,7 +14,7 @@ import {
   DEFAULT_IMPASTO_SETTINGS,
   DEFAULT_NATURAL_PAINT_SETTINGS,
 } from '../../types/editor';
-import { cleanDirtyBrush } from '../../utils/colorMixingEngine';
+import { cleanNativeDirtyBrush as cleanDirtyBrush } from '../../utils/nativeEngineBridge';
 import { useToolStore } from '../../stores';
 import { LightSourceWidget } from '../LightSourceWidget';
 import { PigmentBlendControl } from '../PigmentBlendControl';

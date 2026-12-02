@@ -43,7 +43,7 @@ import {
 } from '../../services/webrtcHostHub';
 import { WebRtcGuestClient } from '../../services/webrtcGuestClient';
 import type { CollabPeer, MultiplayerMessage } from '../../types/multiplayer';
-import type { TileBuffer } from '../tileEngine';
+import type { WireTilePayload } from '../collabTileCodec';
 
 describe('WebRTC Framing & Chunking (collabTransport.ts)', () => {
   it('round-trips small text and binary messages in a single frame', () => {
@@ -523,17 +523,13 @@ describe('Binary & JSON Wire Compatibility over ICollabTransport & WebRTC Hub/Gu
       tileBytes[i + 2] = 64;
       tileBytes[i + 3] = 255;
     }
-    const tile: TileBuffer = {
+    const tile: WireTilePayload = {
       layerId: 'layer-1',
       tileX: 2,
       tileY: 3,
       format: 'color-32bit',
       version: 5,
       data: tileBytes,
-      dirty: true,
-      isPagedToDisk: false,
-      lastAccessTimestamp: 0,
-      lod: 0,
     };
     multiplayerService.sendTileDelta('layer-1', tile);
     const tileMsg = received.find((m) => m.type === 'BINARY_TILE');

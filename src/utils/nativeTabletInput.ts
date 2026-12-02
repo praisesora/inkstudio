@@ -3,7 +3,7 @@
  * Replaces throttled browser PointerEvents on Tauri desktop while falling back cleanly on Web.
  */
 
-import { isTauriEnvironment } from './tileEngine/scratchDriver';
+import { isTauriEnvironment } from './tauriEnv';
 import { getActiveNativeWebviewZoom } from './interfaceScale';
 
 export type TabletInputMode = 'auto' | 'wintab' | 'windows-ink' | 'off';
