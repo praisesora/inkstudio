@@ -307,6 +307,7 @@ export const FloatingBrushPill: React.FC<FloatingBrushPillProps> = React.memo(({
   return (
     <div
       data-testid="floating-brush-pill"
+      data-native-occluder="true"
       data-anchor-side={leftHandedMode ? 'right' : 'left'}
       onPointerDown={(e) => e.stopPropagation()}
       onWheel={(e) => e.stopPropagation()}

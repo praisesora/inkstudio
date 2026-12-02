@@ -5,6 +5,7 @@ import { getBrushTipOutline, resolveBrushTipImage, TipOutline } from '../../util
 import { computeTipStampDimensions } from '../../engine/BrushEngine';
 import { preloadTipImage } from '../../utils/brushStorage';
 import { shouldSuppressDomPointerEvent, subscribeNativeTablet } from '../../utils/nativeTabletInput';
+import { isNativeStrokeTool } from '../../utils/nativeEngineBridge';
 import { isNaturalPaintBrush } from '../../engine/NaturalPaintRenderer';
 import { useUiStore } from '../../stores';
 import {
@@ -46,6 +47,7 @@ export interface UseCanvasEffectsParams {
   setQuickPalettePos: React.Dispatch<React.SetStateAction<{ x: number; y: number } | null>>;
   resizeOriginRef: React.MutableRefObject<{ clientX: number; clientY: number }>;
   resizeStartSettingsRef: React.MutableRefObject<{ size: number; hardness: number }>;
+  nativeCanvasActive?: boolean;
 }
 
 export function useCanvasEffects({
@@ -78,6 +80,7 @@ export function useCanvasEffects({
   setQuickPalettePos,
   resizeOriginRef,
   resizeStartSettingsRef,
+  nativeCanvasActive = false,
 }: UseCanvasEffectsParams) {
   // Resolve tip image and extract vector outline silhouette
   const activeTipImage = resolveBrushTipImage(brushSettings);
@@ -270,6 +273,7 @@ export function useCanvasEffects({
   const isResizeCanvasModalOpen = useUiStore((s) => s.isResizeCanvasModalOpen);
 
   const shouldHideCursorRing =
+    Boolean(nativeCanvasActive && isNativeStrokeTool(tool)) ||
     isResizeCanvasModalOpen ||
     isSpaceDown ||
     isPanning ||
@@ -659,6 +663,8 @@ export function useCanvasEffects({
     isCursorRotating: cursorRotationSpec.enabled,
     cursorOrientationOffsetDeg: cursorRotationSpec.orientationOffsetDeg,
     thicknessRatio,
+    thicknessVertical,
+    tipAngleDeg,
     cursorWidth,
     cursorHeight,
     totalAngleDeg,

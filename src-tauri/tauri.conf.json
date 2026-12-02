@@ -20,6 +20,7 @@
         "minHeight": 600,
         "maximized": true,
         "decorations": false,
+        "transparent": true,
         "additionalBrowserArgs": "--disable-features=StylusHandwritingWin,StylusHandwriting,msAbydos,msAbydosHandwritingAttr,msAbydosGestureSupport"
       }
     ],

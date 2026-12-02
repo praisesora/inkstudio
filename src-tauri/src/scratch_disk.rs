@@ -1,9 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::io::{Read, Seek, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, RwLock};
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -32,8 +32,8 @@ type ScratchRegistry = Mutex<HashMap<String, HashMap<String, HashMap<(i32, i32),
 static SCRATCH_REGISTRY: std::sync::LazyLock<ScratchRegistry> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
-static SCRATCH_IO_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
-    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+static SCRATCH_IO_LOCK: std::sync::LazyLock<Mutex<()>> =
+    std::sync::LazyLock::new(|| Mutex::new(()));
 
 static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -196,10 +196,11 @@ fn sanitize_layer_id(layer_id: &str) -> String {
     }
 }
 
-pub async fn init_scratch_disk(session_id: &str) -> Result<PathBuf, String> {
+/// Synchronous in-process scratch disk initialization used directly by `ink-engine`
+/// (zero Tauri IPC).
+pub fn init_scratch_disk_sync(session_id: &str) -> Result<PathBuf, String> {
     let dir = get_scratch_root(session_id);
-    tokio::fs::create_dir_all(&dir)
-        .await
+    std::fs::create_dir_all(&dir)
         .map_err(|e| format!("Failed to create scratch directory: {}", e))?;
 
     {
@@ -212,6 +213,13 @@ pub async fn init_scratch_disk(session_id: &str) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+pub async fn init_scratch_disk(session_id: &str) -> Result<PathBuf, String> {
+    let sid = session_id.to_string();
+    tokio::task::spawn_blocking(move || init_scratch_disk_sync(&sid))
+        .await
+        .map_err(|e| format!("Scratch disk init worker failed: {}", e))?
+}
+
 struct CompressedTileWrite {
     tile_x: i32,
     tile_y: i32,
@@ -219,7 +227,9 @@ struct CompressedTileWrite {
     compressed: Vec<u8>,
 }
 
-pub async fn write_tiles(
+/// Synchronous in-process scratch disk tile writer used directly by `ink-engine`'s L3 tier
+/// (zero Tauri IPC) and delegated to by the async Tauri command wrapper.
+pub fn write_tiles_sync(
     session_id: &str,
     tiles: Vec<TileWritePayload>,
 ) -> Result<usize, String> {
@@ -228,44 +238,36 @@ pub async fn write_tiles(
     }
 
     let use_lz4 = is_scratch_compression_enabled();
-
-    // Validate & optionally LZ4-compress tiles off Tokio async worker threads and BEFORE acquiring SCRATCH_IO_LOCK
-    let compressed_by_layer = tokio::task::spawn_blocking(move || -> Result<(usize, HashMap<String, Vec<CompressedTileWrite>>), String> {
-        let mut grouped: HashMap<String, Vec<CompressedTileWrite>> = HashMap::new();
-        let count = tiles.len();
-        for tile in tiles {
-            if tile.data.len() > MAX_UNCOMPRESSED_TILE_BYTES {
-                return Err("Tile uncompressed payload exceeds 4 MB safety ceiling".to_string());
-            }
-            let raw_len = tile.data.len() as u32;
-            let (uncompressed_len, payload) = if use_lz4 {
-                (raw_len, lz4_flex::compress_prepend_size(&tile.data))
-            } else {
-                (raw_len | RAW_TILE_FLAG, tile.data)
-            };
-            grouped
-                .entry(tile.layer_id)
-                .or_default()
-                .push(CompressedTileWrite {
-                    tile_x: tile.tile_x,
-                    tile_y: tile.tile_y,
-                    uncompressed_len,
-                    compressed: payload,
-                });
+    let count_written = tiles.len();
+    let mut tiles_by_layer: HashMap<String, Vec<CompressedTileWrite>> = HashMap::new();
+    for tile in tiles {
+        if tile.data.len() > MAX_UNCOMPRESSED_TILE_BYTES {
+            return Err("Tile uncompressed payload exceeds 4 MB safety ceiling".to_string());
         }
-        Ok((count, grouped))
-    })
-    .await
-    .map_err(|e| format!("Scratch disk LZ4 compression worker failed: {}", e))??;
+        let raw_len = tile.data.len() as u32;
+        let (uncompressed_len, payload) = if use_lz4 {
+            (raw_len, lz4_flex::compress_prepend_size(&tile.data))
+        } else {
+            (raw_len | RAW_TILE_FLAG, tile.data)
+        };
+        tiles_by_layer
+            .entry(tile.layer_id)
+            .or_default()
+            .push(CompressedTileWrite {
+                tile_x: tile.tile_x,
+                tile_y: tile.tile_y,
+                uncompressed_len,
+                compressed: payload,
+            });
+    }
 
-    let (count_written, tiles_by_layer) = compressed_by_layer;
-
-    let _io_guard = SCRATCH_IO_LOCK.lock().await;
+    let _io_guard = SCRATCH_IO_LOCK
+        .lock()
+        .map_err(|_| "Failed to acquire scratch disk I/O lock".to_string())?;
 
     let scratch_dir = get_scratch_root(session_id);
     if !scratch_dir.exists() {
-        tokio::fs::create_dir_all(&scratch_dir)
-            .await
+        std::fs::create_dir_all(&scratch_dir)
             .map_err(|e| format!("Failed to create scratch dir: {}", e))?;
     }
 
@@ -276,7 +278,6 @@ pub async fn write_tiles(
         let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let index_tmp_path = scratch_dir.join(format!("index_{}_{}.tmp", safe_name, seq));
 
-        // Snapshot existing entries for this layer so we can reuse in-place slots when compressed data fits
         let existing_layer_entries = {
             let reg = SCRATCH_REGISTRY
                 .lock()
@@ -287,18 +288,16 @@ pub async fn write_tiles(
                 .unwrap_or_default()
         };
 
-        // Open bucket file in read+write mode
-        let mut bucket_file = tokio::fs::OpenOptions::new()
+        let mut bucket_file = std::fs::OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(&bucket_path)
-            .await
             .map_err(|e| format!("Failed to open bucket file {}: {}", bucket_path.display(), e))?;
 
         let mut end_offset = bucket_file
-            .seek(SeekFrom::End(0))
-            .await
+            .seek(std::io::SeekFrom::End(0))
             .map_err(|e| format!("Failed to seek bucket file: {}", e))?;
 
         let mut new_entries: Vec<TileIndexEntry> = Vec::with_capacity(layer_tiles.len());
@@ -306,35 +305,32 @@ pub async fn write_tiles(
         for tile in layer_tiles {
             let compressed_len = tile.compressed.len() as u32;
 
-            let write_offset = if let Some(prev) = existing_layer_entries.get(&(tile.tile_x, tile.tile_y)) {
-                if compressed_len <= prev.compressed_len {
-                    bucket_file
-                        .seek(SeekFrom::Start(prev.offset))
-                        .await
-                        .map_err(|e| format!("Failed to seek bucket file: {}", e))?;
-                    prev.offset
+            let write_offset =
+                if let Some(prev) = existing_layer_entries.get(&(tile.tile_x, tile.tile_y)) {
+                    if compressed_len <= prev.compressed_len {
+                        bucket_file
+                            .seek(std::io::SeekFrom::Start(prev.offset))
+                            .map_err(|e| format!("Failed to seek bucket file: {}", e))?;
+                        prev.offset
+                    } else {
+                        bucket_file
+                            .seek(std::io::SeekFrom::Start(end_offset))
+                            .map_err(|e| format!("Failed to seek bucket file: {}", e))?;
+                        let off = end_offset;
+                        end_offset += compressed_len as u64;
+                        off
+                    }
                 } else {
                     bucket_file
-                        .seek(SeekFrom::Start(end_offset))
-                        .await
+                        .seek(std::io::SeekFrom::Start(end_offset))
                         .map_err(|e| format!("Failed to seek bucket file: {}", e))?;
                     let off = end_offset;
                     end_offset += compressed_len as u64;
                     off
-                }
-            } else {
-                bucket_file
-                    .seek(SeekFrom::Start(end_offset))
-                    .await
-                    .map_err(|e| format!("Failed to seek bucket file: {}", e))?;
-                let off = end_offset;
-                end_offset += compressed_len as u64;
-                off
-            };
+                };
 
             bucket_file
                 .write_all(&tile.compressed)
-                .await
                 .map_err(|e| format!("Failed to write to bucket file: {}", e))?;
 
             new_entries.push(TileIndexEntry {
@@ -348,10 +344,8 @@ pub async fn write_tiles(
 
         bucket_file
             .flush()
-            .await
             .map_err(|e| format!("Failed to flush bucket file: {}", e))?;
 
-        // Update in-memory registry and prepare binary index bytes without holding lock across await
         let index_bytes = {
             let mut reg = SCRATCH_REGISTRY
                 .lock()
@@ -379,20 +373,175 @@ pub async fn write_tiles(
             bytes
         };
 
-        // Atomically write index table to .tmp then rename (with fallback remove on Windows)
-        tokio::fs::write(&index_tmp_path, &index_bytes)
-            .await
+        std::fs::write(&index_tmp_path, &index_bytes)
             .map_err(|e| format!("Failed to write index temp file: {}", e))?;
 
-        if tokio::fs::rename(&index_tmp_path, &index_path).await.is_err() {
-            let _ = tokio::fs::remove_file(&index_path).await;
-            tokio::fs::rename(&index_tmp_path, &index_path)
-                .await
+        if std::fs::rename(&index_tmp_path, &index_path).is_err() {
+            let _ = std::fs::remove_file(&index_path);
+            std::fs::rename(&index_tmp_path, &index_path)
                 .map_err(|e| format!("Failed to atomically update index file: {}", e))?;
         }
     }
 
     Ok(count_written)
+}
+
+pub async fn write_tiles(
+    session_id: &str,
+    tiles: Vec<TileWritePayload>,
+) -> Result<usize, String> {
+    if tiles.is_empty() {
+        return Ok(0);
+    }
+    let sid = session_id.to_string();
+    tokio::task::spawn_blocking(move || write_tiles_sync(&sid, tiles))
+        .await
+        .map_err(|e| format!("Scratch disk write worker failed: {}", e))?
+}
+
+/// Synchronous in-process scratch disk tile reader used directly by `ink-engine`'s L3 tier
+/// (zero Tauri IPC).
+pub fn read_tile_sync(
+    session_id: &str,
+    layer_id: &str,
+    tile_x: i32,
+    tile_y: i32,
+) -> Result<Vec<u8>, String> {
+    let (entry, compressed_buf) = {
+        let _io_guard = SCRATCH_IO_LOCK
+            .lock()
+            .map_err(|_| "Failed to acquire scratch disk I/O lock".to_string())?;
+
+        // 1. Look up in in-memory registry first
+        let entry = {
+            let reg = SCRATCH_REGISTRY
+                .lock()
+                .map_err(|_| "Failed to lock scratch registry".to_string())?;
+
+            reg.get(session_id)
+                .and_then(|sm| sm.get(layer_id))
+                .and_then(|lm| lm.get(&(tile_x, tile_y)).copied())
+        };
+
+        let entry = match entry {
+            Some(e) => e,
+            None => {
+                // Not in memory; attempt to load index table from disk
+                let safe_name = sanitize_layer_id(layer_id);
+                let index_path =
+                    get_scratch_root(session_id).join(format!("index_{}.bin", safe_name));
+                if !index_path.exists() {
+                    return Err(format!(
+                        "Tile index not found for layer {} (tile=[{}, {}])",
+                        layer_id, tile_x, tile_y
+                    ));
+                }
+
+                let data = std::fs::read(&index_path)
+                    .map_err(|e| format!("Failed to read index file: {}", e))?;
+
+                if data.len() < 4 {
+                    return Err("Corrupt index table: header too short".to_string());
+                }
+
+                let count = u32::from_le_bytes(data[0..4].try_into().unwrap()) as usize;
+                let mut offset = 4;
+                let mut found_entry: Option<TileIndexEntry> = None;
+
+                {
+                    let mut reg = SCRATCH_REGISTRY
+                        .lock()
+                        .map_err(|_| "Failed to lock scratch registry".to_string())?;
+
+                    let session_map = reg.entry(session_id.to_string()).or_default();
+                    let layer_map = session_map.entry(layer_id.to_string()).or_default();
+
+                    for _ in 0..count {
+                        if offset + 24 <= data.len() {
+                            let tx =
+                                i32::from_le_bytes(data[offset..offset + 4].try_into().unwrap());
+                            let ty = i32::from_le_bytes(
+                                data[offset + 4..offset + 8].try_into().unwrap(),
+                            );
+                            let off = u64::from_le_bytes(
+                                data[offset + 8..offset + 16].try_into().unwrap(),
+                            );
+                            let clen = u32::from_le_bytes(
+                                data[offset + 16..offset + 20].try_into().unwrap(),
+                            );
+                            let ulen = u32::from_le_bytes(
+                                data[offset + 20..offset + 24].try_into().unwrap(),
+                            );
+                            offset += 24;
+
+                            let ent = TileIndexEntry {
+                                tile_x: tx,
+                                tile_y: ty,
+                                offset: off,
+                                compressed_len: clen,
+                                uncompressed_len: ulen,
+                            };
+
+                            if tx == tile_x && ty == tile_y {
+                                found_entry = Some(ent);
+                            }
+
+                            layer_map.insert((tx, ty), ent);
+                        }
+                    }
+                }
+
+                found_entry.ok_or_else(|| {
+                    format!(
+                        "Tile not found in index (session={}, layer={}, tile=[{}, {}])",
+                        session_id, layer_id, tile_x, tile_y
+                    )
+                })?
+            }
+        };
+
+        let logical_uncompressed_len = (entry.uncompressed_len & RAW_TILE_LEN_MASK) as usize;
+        if entry.compressed_len == 0
+            || entry.compressed_len > MAX_COMPRESSED_TILE_BYTES
+            || logical_uncompressed_len > MAX_UNCOMPRESSED_TILE_BYTES
+        {
+            return Err("Corrupt or oversized tile index entry".to_string());
+        }
+
+        let safe_name = sanitize_layer_id(layer_id);
+        let bucket_path = get_scratch_root(session_id).join(format!("bucket_{}.bin", safe_name));
+
+        let mut bucket_file = std::fs::File::open(&bucket_path)
+            .map_err(|e| format!("Failed to open bucket file {}: {}", bucket_path.display(), e))?;
+
+        bucket_file
+            .seek(std::io::SeekFrom::Start(entry.offset))
+            .map_err(|e| format!("Failed to seek to tile offset {}: {}", entry.offset, e))?;
+
+        let mut buf = vec![0u8; entry.compressed_len as usize];
+        bucket_file
+            .read_exact(&mut buf)
+            .map_err(|e| format!("Failed to read compressed tile bytes: {}", e))?;
+
+        (entry, buf)
+    };
+
+    let is_raw_tile = (entry.uncompressed_len & RAW_TILE_FLAG) != 0;
+    if is_raw_tile {
+        return Ok(compressed_buf);
+    }
+
+    if compressed_buf.len() < 4 {
+        return Err("Corrupt LZ4 tile header".to_string());
+    }
+    let declared_uncompressed =
+        u32::from_le_bytes(compressed_buf[0..4].try_into().unwrap()) as usize;
+    if declared_uncompressed > MAX_UNCOMPRESSED_TILE_BYTES {
+        return Err("LZ4 declared uncompressed size exceeds 4 MB safety ceiling".to_string());
+    }
+
+    lz4_flex::decompress_size_prepended(&compressed_buf)
+        .map_err(|e| format!("LZ4 decompression failed: {}", e))
 }
 
 pub async fn read_tile(
@@ -401,165 +550,38 @@ pub async fn read_tile(
     tile_x: i32,
     tile_y: i32,
 ) -> Result<Vec<u8>, String> {
-    let _io_guard = SCRATCH_IO_LOCK.lock().await;
-
-    // 1. Look up in in-memory registry first
-    let entry = {
-        let reg = SCRATCH_REGISTRY
-            .lock()
-            .map_err(|_| "Failed to lock scratch registry".to_string())?;
-
-        reg.get(session_id)
-            .and_then(|sm| sm.get(layer_id))
-            .and_then(|lm| lm.get(&(tile_x, tile_y)).copied())
-    };
-
-    let entry = match entry {
-        Some(e) => e,
-        None => {
-            // Not in memory; attempt to load index table from disk
-            let safe_name = sanitize_layer_id(layer_id);
-            let index_path = get_scratch_root(session_id).join(format!("index_{}.bin", safe_name));
-            if !index_path.exists() {
-                return Err(format!(
-                    "Tile index not found for layer {} (tile=[{}, {}])",
-                    layer_id, tile_x, tile_y
-                ));
-            }
-
-            let data = tokio::fs::read(&index_path)
-                .await
-                .map_err(|e| format!("Failed to read index file: {}", e))?;
-
-            if data.len() < 4 {
-                return Err("Corrupt index table: header too short".to_string());
-            }
-
-            let count = u32::from_le_bytes(data[0..4].try_into().unwrap()) as usize;
-            let mut offset = 4;
-            let mut found_entry: Option<TileIndexEntry> = None;
-
-            {
-                let mut reg = SCRATCH_REGISTRY
-                    .lock()
-                    .map_err(|_| "Failed to lock scratch registry".to_string())?;
-
-                let session_map = reg.entry(session_id.to_string()).or_default();
-                let layer_map = session_map.entry(layer_id.to_string()).or_default();
-
-                for _ in 0..count {
-                    if offset + 24 <= data.len() {
-                        let tx = i32::from_le_bytes(data[offset..offset + 4].try_into().unwrap());
-                        let ty = i32::from_le_bytes(data[offset + 4..offset + 8].try_into().unwrap());
-                        let off = u64::from_le_bytes(data[offset + 8..offset + 16].try_into().unwrap());
-                        let clen = u32::from_le_bytes(data[offset + 16..offset + 20].try_into().unwrap());
-                        let ulen = u32::from_le_bytes(data[offset + 20..offset + 24].try_into().unwrap());
-                        offset += 24;
-
-                        let ent = TileIndexEntry {
-                            tile_x: tx,
-                            tile_y: ty,
-                            offset: off,
-                            compressed_len: clen,
-                            uncompressed_len: ulen,
-                        };
-
-                        if tx == tile_x && ty == tile_y {
-                            found_entry = Some(ent);
-                        }
-
-                        layer_map.insert((tx, ty), ent);
-                    }
-                }
-            }
-
-            found_entry.ok_or_else(|| {
-                format!(
-                    "Tile not found in index (session={}, layer={}, tile=[{}, {}])",
-                    session_id, layer_id, tile_x, tile_y
-                )
-            })?
-        }
-    };
-
-    let is_raw_tile = (entry.uncompressed_len & RAW_TILE_FLAG) != 0;
-    let logical_uncompressed_len = (entry.uncompressed_len & RAW_TILE_LEN_MASK) as usize;
-
-    if entry.compressed_len == 0
-        || entry.compressed_len > MAX_COMPRESSED_TILE_BYTES
-        || logical_uncompressed_len > MAX_UNCOMPRESSED_TILE_BYTES
-    {
-        return Err("Corrupt or oversized tile index entry".to_string());
-    }
-
-    // 2. Read payload from bucket file
-    let safe_name = sanitize_layer_id(layer_id);
-    let bucket_path = get_scratch_root(session_id).join(format!("bucket_{}.bin", safe_name));
-
-    let mut bucket_file = tokio::fs::File::open(&bucket_path)
+    let sid = session_id.to_string();
+    let lid = layer_id.to_string();
+    tokio::task::spawn_blocking(move || read_tile_sync(&sid, &lid, tile_x, tile_y))
         .await
-        .map_err(|e| format!("Failed to open bucket file {}: {}", bucket_path.display(), e))?;
-
-    bucket_file
-        .seek(SeekFrom::Start(entry.offset))
-        .await
-        .map_err(|e| format!("Failed to seek to tile offset {}: {}", entry.offset, e))?;
-
-    let mut compressed_buf = vec![0u8; entry.compressed_len as usize];
-    bucket_file
-        .read_exact(&mut compressed_buf)
-        .await
-        .map_err(|e| format!("Failed to read compressed tile bytes: {}", e))?;
-
-    // Release file/IO mutex before CPU decompression
-    drop(bucket_file);
-    drop(_io_guard);
-
-    if is_raw_tile {
-        return Ok(compressed_buf);
-    }
-
-    if compressed_buf.len() < 4 {
-        return Err("Corrupt LZ4 tile header".to_string());
-    }
-    let declared_uncompressed = u32::from_le_bytes(compressed_buf[0..4].try_into().unwrap()) as usize;
-    if declared_uncompressed > MAX_UNCOMPRESSED_TILE_BYTES {
-        return Err("LZ4 declared uncompressed size exceeds 4 MB safety ceiling".to_string());
-    }
-
-    // 3. Decompress using LZ4 (offload large tiles to blocking pool)
-    let decompressed = if declared_uncompressed >= 131_072 {
-        tokio::task::spawn_blocking(move || {
-            lz4_flex::decompress_size_prepended(&compressed_buf)
-                .map_err(|e| format!("LZ4 decompression failed: {}", e))
-        })
-        .await
-        .map_err(|e| format!("LZ4 decompression worker failed: {}", e))??
-    } else {
-        lz4_flex::decompress_size_prepended(&compressed_buf)
-            .map_err(|e| format!("LZ4 decompression failed: {}", e))?
-    };
-
-    Ok(decompressed)
+        .map_err(|e| format!("Scratch disk read worker failed: {}", e))?
 }
 
-pub async fn clear_scratch_disk(session_id: &str) -> Result<(), String> {
-    let _io_guard = SCRATCH_IO_LOCK.lock().await;
+/// Synchronous in-process scratch disk cleanup used directly by `ink-engine`.
+pub fn clear_scratch_disk_sync(session_id: &str) -> Result<(), String> {
+    let _io_guard = SCRATCH_IO_LOCK
+        .lock()
+        .map_err(|_| "Failed to acquire scratch disk I/O lock".to_string())?;
 
-    // 1. Remove from in-memory registry
     if let Ok(mut reg) = SCRATCH_REGISTRY.lock() {
         reg.remove(session_id);
     }
 
-    // 2. Recursively delete disk files
     let dir = get_scratch_root(session_id);
     if dir.exists() {
-        tokio::fs::remove_dir_all(&dir)
-            .await
-            .map_err(|e| format!("Failed to remove scratch directory {}: {}", dir.display(), e))?;
+        std::fs::remove_dir_all(&dir).map_err(|e| {
+            format!("Failed to remove scratch directory {}: {}", dir.display(), e)
+        })?;
     }
 
     Ok(())
+}
+
+pub async fn clear_scratch_disk(session_id: &str) -> Result<(), String> {
+    let sid = session_id.to_string();
+    tokio::task::spawn_blocking(move || clear_scratch_disk_sync(&sid))
+        .await
+        .map_err(|e| format!("Scratch disk clear worker failed: {}", e))?
 }
 
 #[cfg(test)]

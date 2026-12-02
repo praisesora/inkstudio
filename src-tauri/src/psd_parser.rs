@@ -850,8 +850,8 @@ fn decode_merged_composite(
 }
 
 /// Parses a Photoshop `.psd` or `.psb` file buffer natively in Rust with Rayon parallelism,
-/// returning the compact `INKD` binary wire frame with LZ4-compressed sparse 256x256 tiles.
-pub fn parse_psd_to_binary(bytes: &[u8]) -> Result<Vec<u8>, String> {
+/// returning raw assembled layers ready for direct zero-copy hydration into `ink-engine`.
+pub fn parse_psd_assembled(bytes: &[u8]) -> Result<crate::doc_wire::ParsedDocumentAssembled, String> {
     let mut cur = Cursor::new(bytes);
 
     // 1. File Header (26 bytes)
@@ -1135,7 +1135,28 @@ pub fn parse_psd_to_binary(bytes: &[u8]) -> Result<Vec<u8>, String> {
         }
     }
 
-    pack_parsed_document(width, height, dpi, ink_color_mode, None, assembled)
+    Ok(crate::doc_wire::ParsedDocumentAssembled {
+        width,
+        height,
+        dpi,
+        color_mode: ink_color_mode.to_string(),
+        preview: None,
+        layers: assembled,
+    })
+}
+
+/// Parses a Photoshop `.psd` or `.psb` file buffer natively in Rust with Rayon parallelism,
+/// returning the compact `INKD` binary wire frame with LZ4-compressed sparse 256x256 tiles.
+pub fn parse_psd_to_binary(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let parsed = parse_psd_assembled(bytes)?;
+    pack_parsed_document(
+        parsed.width,
+        parsed.height,
+        parsed.dpi,
+        &parsed.color_mode,
+        parsed.preview,
+        parsed.layers,
+    )
 }
 
 #[cfg(test)]

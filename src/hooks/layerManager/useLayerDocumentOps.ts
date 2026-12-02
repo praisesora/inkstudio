@@ -14,6 +14,16 @@ import { multiplayerService } from '../../services/multiplayerService';
 import { compositeCanvas } from '../../utils/saveManager/gpuComposite';
 import { releaseTemporaryCanvas } from '../../utils/tileEngine';
 import {
+  clearNativeLayer,
+  createNativeDocument,
+  ingestNativeDirtyRect,
+  isNativeCanvasActive,
+  mergeNativeDown,
+  mergeNativeFolder,
+  requestNativeThumbnails,
+  switchNativeDocument,
+} from '../../utils/nativeEngineBridge';
+import {
   computeMergeFolderLayers,
   createLayerTreeSnapshotDelta,
   isBackgroundLayerId,
@@ -40,10 +50,17 @@ export function useLayerDocumentOps(
   } = ctx;
   const { updateLayerThumbnail } = canvasRegistry;
 
-  // Clear active layer content directly in SparseTileGrid (zero forced full canvas allocation)
+  // Clear active layer content directly in Rust (or JS SparseTileGrid in non-native tests)
   const clearActiveLayer = useCallback(() => {
     const targetId = activeLayerIdRef.current || activeLayerId;
     if (!targetId) return;
+    if (isNativeCanvasActive() && activeSessionIdRef.current) {
+      const docId = activeSessionIdRef.current;
+      void clearNativeLayer(docId, targetId, true).then(() => {
+        void requestNativeThumbnails(docId, [targetId]);
+      });
+      return;
+    }
     const grid = activeTileGridRef.current;
     const dims = dimensionsRef.current;
     const isBg = isBackgroundLayerId(targetId);
@@ -93,6 +110,19 @@ export function useLayerDocumentOps(
       if (dstIdx < 0) return null;
       const dstLayer = currentLayers[dstIdx];
       if (dstLayer.locked) return null;
+
+      if (isNativeCanvasActive() && activeSessionIdRef.current) {
+        const docId = activeSessionIdRef.current;
+        const nextLayers = currentLayers.filter((l) => l.id !== srcLayer.id);
+        layersRef.current = nextLayers;
+        setLayers(nextLayers);
+        setActiveLayerId(dstLayer.id);
+        setSelectedLayerIds([dstLayer.id]);
+        void mergeNativeDown(docId, srcLayer.id).then(() => {
+          void requestNativeThumbnails(docId, [dstLayer.id]);
+        });
+        return { targetId: dstLayer.id, removedId: srcLayer.id };
+      }
 
       const grid = activeTileGridRef.current;
       const dims = dimensionsRef.current;
@@ -194,6 +224,23 @@ export function useLayerDocumentOps(
       if (!mergePlan) return null;
 
       const { folder, descendantLayers, descendantIds, mergedLayer, nextLayers } = mergePlan;
+
+      if (isNativeCanvasActive() && activeSessionIdRef.current) {
+        const docId = activeSessionIdRef.current;
+        layersRef.current = nextLayers;
+        setLayers(nextLayers);
+        setActiveLayerId(mergedLayer.id);
+        setSelectedLayerIds([mergedLayer.id]);
+        void mergeNativeFolder(docId, folder.id, mergedLayer.id).then(() => {
+          void requestNativeThumbnails(docId, [mergedLayer.id]);
+        });
+        return {
+          mergedLayerId: mergedLayer.id,
+          removedFolderId: folder.id,
+          removedDescendantIds: descendantIds,
+        };
+      }
+
       const grid = activeTileGridRef.current;
       const dims = dimensionsRef.current;
 
@@ -396,7 +443,11 @@ export function useLayerDocumentOps(
           ? nextActiveLayerId
           : (nextLayers.find((l) => l.type === 'raster')?.id || nextLayers[0]?.id || '');
       setActiveLayerId(resolvedActiveId);
-      session.tileGrid.notifyChange(true);
+      if (isNativeCanvasActive()) {
+        void switchNativeDocument(documentId);
+      } else {
+        session.tileGrid.notifyChange(true);
+      }
     },
     [activeSessionIdRef, activeTileGridRef, dimensionsRef, layersRef, setActiveLayerId, setLayers, thumbDebounceTimersRef]
   );
@@ -426,26 +477,49 @@ export function useLayerDocumentOps(
         grid = session.tileGrid;
       }
 
-      grid.clearAll();
-
+      const useNative = isNativeCanvasActive() && Boolean(targetDocumentId);
       const now = Date.now();
-      const bgId = `layer-bg-${now}`;
-      const topId = `layer-1-${now}`;
+      const bgId = useNative ? `layer-bg-${targetDocumentId}` : `layer-bg-${now}`;
+      const topId = useNative ? `layer-1-${targetDocumentId}` : `layer-1-${now}`;
 
-      // Initialize background directly in SparseTileGrid without creating full-size HTMLCanvasElement
-      if (backgroundColor !== 'transparent') {
-        grid.fillLayerSolidColor(bgId, _dims.width, _dims.height, backgroundColor, 'color-32bit');
+      let bgThumb = '';
+      if (useNative && targetDocumentId) {
+        // Phase 2 Native Rust path: allocate SolidColor background directly in Rust (0 JS tile buffers!)
+        grid.clearAll();
+        void createNativeDocument({
+          docId: targetDocumentId,
+          name: 'Untitled*',
+          dimensions: _dims,
+          colorMode: _mode,
+          backgroundHex: backgroundColor,
+          defaultToneFrequency: defaultToneFrequencyRef.current,
+        }).then((snap) => {
+          if (!snap || activeSessionIdRef.current !== targetDocumentId) return;
+          const bgMeta = snap.layers.find((l) => l.id === bgId);
+          if (bgMeta?.thumbnailUrl) {
+            setLayers((prev) =>
+              prev.map((l) => (l.id === bgId ? { ...l, thumbnailUrl: bgMeta.thumbnailUrl! } : l))
+            );
+          }
+        });
       } else {
-        grid.setLayerFormat(bgId, 'color-32bit');
-        grid.markLayerIngested(bgId);
+        grid.clearAll();
+
+        // Initialize background directly in SparseTileGrid without creating full-size HTMLCanvasElement
+        if (backgroundColor !== 'transparent') {
+          grid.fillLayerSolidColor(bgId, _dims.width, _dims.height, backgroundColor, 'color-32bit');
+        } else {
+          grid.setLayerFormat(bgId, 'color-32bit');
+          grid.markLayerIngested(bgId);
+        }
+
+        // Empty top layer: 0 tiles, 0 HTMLCanvasElement allocated
+        const topFormat = _mode === 'monochrome' ? 'monochrome-1bit' : 'color-32bit';
+        grid.setLayerFormat(topId, topFormat);
+        grid.markLayerIngested(topId);
+
+        bgThumb = createCanvasThumbnail({ grid, layerId: bgId, dimensions: _dims }, false);
       }
-
-      // Empty top layer: 0 tiles, 0 HTMLCanvasElement allocated
-      const topFormat = _mode === 'monochrome' ? 'monochrome-1bit' : 'color-32bit';
-      grid.setLayerFormat(topId, topFormat);
-      grid.markLayerIngested(topId);
-
-      const bgThumb = createCanvasThumbnail({ grid, layerId: bgId, dimensions: _dims }, false);
 
       const initialLayers: LayerItem[] = [
         {
@@ -541,12 +615,39 @@ export function useLayerDocumentOps(
       }
 
       if (!skipIngest && doc.layerCanvases) {
-        doc.layerCanvases.forEach((c, id) => {
-          const layerMeta = doc.layers.find((l) => l.id === id);
-          const isMono = layerMeta?.expressionColor === 'monochrome';
-          grid.ingestCanvas(id, c, isMono ? 'monochrome-1bit' : 'color-32bit');
-          releaseTemporaryCanvas(c);
-        });
+        if (isNativeCanvasActive() && targetDocumentId) {
+          doc.layerCanvases.forEach((c, id) => {
+            const c2d = c.getContext('2d');
+            if (c2d && c.width > 0 && c.height > 0) {
+              const imgData = c2d.getImageData(0, 0, c.width, c.height);
+              const bytes = new Uint8Array(
+                imgData.data.buffer,
+                imgData.data.byteOffset,
+                imgData.data.byteLength
+              );
+              void ingestNativeDirtyRect({
+                docId: targetDocumentId,
+                layerId: id,
+                x: 0,
+                y: 0,
+                width: c.width,
+                height: c.height,
+                bytes,
+                recordHistory: false,
+                actionType: 'import',
+                label: 'Import Layer',
+              });
+            }
+            releaseTemporaryCanvas(c);
+          });
+        } else {
+          doc.layerCanvases.forEach((c, id) => {
+            const layerMeta = doc.layers.find((l) => l.id === id);
+            const isMono = layerMeta?.expressionColor === 'monochrome';
+            grid.ingestCanvas(id, c, isMono ? 'monochrome-1bit' : 'color-32bit');
+            releaseTemporaryCanvas(c);
+          });
+        }
       }
 
       setLayers(doc.layers);

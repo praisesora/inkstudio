@@ -1,6 +1,9 @@
 pub mod clip_parser;
+mod dcomp_host;
 mod doc_wire;
 mod file_open;
+mod native_docs;
+mod native_engine;
 mod os_hotkeys;
 mod psd_parser;
 mod raster_ops;
@@ -116,7 +119,6 @@ const DELETE_ALLOWED_EXTS: &[&str] = &[
 ];
 
 const MAX_READ_FILE_BYTES: u64 = 512 * 1024 * 1024; // 512 MB ceiling
-const MAX_UNDO_CACHE_BYTES: usize = 128 * 1024 * 1024; // 128 MB ceiling
 
 fn percent_decode(input: &str) -> Result<String, String> {
     let bytes = input.as_bytes();
@@ -414,54 +416,6 @@ async fn validate_delete_path(
         return Err("Access denied: file is outside allowed InkStudio paths".to_string());
     }
     Ok(Some(canonical))
-}
-
-#[tauri::command]
-async fn save_undo_tile_cache(request: tauri::ipc::Request<'_>) -> Result<(), String> {
-    let session_id = header_str(&request, "x-session-id")?;
-    let state_id = header_str(&request, "x-state-id")?;
-    let data = raw_body(&request)?;
-    if data.len() > MAX_UNDO_CACHE_BYTES {
-        return Err("Undo tile payload exceeds maximum allowed size".to_string());
-    }
-    let safe_session = sanitize_id(&session_id);
-    let safe_state = sanitize_id(&state_id);
-    let temp_dir = system_perf::get_undo_cache_base_dir().join(&safe_session);
-    tokio::fs::create_dir_all(&temp_dir)
-        .await
-        .map_err(|e| e.to_string())?;
-    let file_path = temp_dir.join(format!("{}.bin", safe_state));
-    tokio::fs::write(&file_path, data)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-#[tauri::command]
-async fn load_undo_tile_cache(
-    request: tauri::ipc::Request<'_>,
-) -> Result<tauri::ipc::Response, String> {
-    let session_id = header_str(&request, "x-session-id")?;
-    let state_id = header_str(&request, "x-state-id")?;
-    let safe_session = sanitize_id(&session_id);
-    let safe_state = sanitize_id(&state_id);
-    let file_path = system_perf::get_undo_cache_base_dir()
-        .join(&safe_session)
-        .join(format!("{}.bin", safe_state));
-    let data = tokio::fs::read(&file_path)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(tauri::ipc::Response::new(data))
-}
-
-#[tauri::command]
-async fn clear_undo_tile_cache(session_id: String) -> Result<(), String> {
-    let safe_session = sanitize_id(&session_id);
-    let temp_dir = system_perf::get_undo_cache_base_dir().join(&safe_session);
-    if temp_dir.exists() {
-        let _ = tokio::fs::remove_dir_all(&temp_dir).await;
-    }
-    Ok(())
 }
 
 #[tauri::command]
@@ -1134,6 +1088,542 @@ fn tablet_get_status() -> tablet_input::TabletStatus {
 }
 
 #[tauri::command]
+fn native_engine_is_active() -> bool {
+    native_engine::is_active()
+}
+
+#[tauri::command]
+fn native_engine_set_viewport(
+    x_px: i32,
+    y_px: i32,
+    width_px: u32,
+    height_px: u32,
+    dpr: f32,
+    visible: bool,
+) -> Result<(), String> {
+    native_engine::set_viewport(
+        ink_engine::ViewportRect {
+            x_px,
+            y_px,
+            width_px,
+            height_px,
+            dpr,
+        },
+        visible,
+    )
+}
+
+#[tauri::command]
+fn native_engine_set_occluded_rects(rects: Vec<ink_engine::UiRect>) {
+    native_engine::set_occluded_rects(rects);
+}
+
+#[tauri::command]
+fn native_engine_set_document(width: u32, height: u32, show_checkerboard: bool) {
+    native_engine::set_document(width, height, show_checkerboard);
+}
+
+#[tauri::command]
+fn native_engine_set_appearance(matte_rgba: [f32; 4], show_checkerboard: bool) {
+    native_engine::set_appearance(matte_rgba, show_checkerboard);
+}
+
+#[tauri::command]
+fn native_engine_set_camera(camera: ink_engine::CameraState) {
+    native_engine::set_camera(camera);
+}
+
+#[tauri::command]
+fn native_engine_set_cursor(config: ink_engine::CursorConfig) {
+    native_engine::set_cursor(config);
+}
+
+#[tauri::command]
+fn native_engine_set_brush(params: ink_engine::BrushParams) {
+    native_engine::set_brush(params);
+}
+
+#[tauri::command]
+fn native_engine_set_policy(policy: ink_engine::InteractionPolicy) {
+    native_engine::set_policy(policy);
+}
+
+#[tauri::command]
+fn native_engine_clear_canvas() {
+    native_engine::clear_canvas();
+}
+
+#[tauri::command]
+fn native_engine_get_diagnostics() -> ink_engine::EngineDiagnostics {
+    native_engine::get_diagnostics()
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2: Native Rust Document Store, Layer Tree, CoW Undo/Redo & Zero-Copy I/O
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+fn native_engine_create_document(
+    doc_id: String,
+    name: String,
+    dimensions: ink_engine::CanvasDimensions,
+    color_mode: Option<ink_engine::CanvasColorMode>,
+    background_hex: Option<String>,
+    default_tone_frequency: Option<f32>,
+) -> ink_engine::DocumentMetaSnapshot {
+    native_docs::create_document(
+        doc_id,
+        name,
+        dimensions,
+        color_mode.unwrap_or(ink_engine::CanvasColorMode::Color),
+        background_hex.as_deref().unwrap_or("#ffffff"),
+        default_tone_frequency.unwrap_or(60.0),
+    )
+}
+
+#[tauri::command]
+async fn native_engine_open_file(
+    app: tauri::AppHandle,
+    doc_id: String,
+    path: String,
+) -> Result<native_docs::OpenNativeDocumentResult, String> {
+    let allowed_dirs = get_allowed_base_dirs(&app);
+    let (canonical, _) = validate_read_path(&path, &allowed_dirs).await?;
+    let file_name = canonical
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Untitled.ink".to_string());
+    let bytes = tokio::fs::read(&canonical)
+        .await
+        .map_err(|e| format!("Failed to read file {}: {}", canonical.display(), e))?;
+    tokio::task::spawn_blocking(move || {
+        native_docs::open_document_from_bytes(doc_id, file_name, &bytes)
+    })
+    .await
+    .map_err(|e| format!("Native open worker failed: {e}"))?
+}
+
+#[tauri::command]
+async fn native_engine_open_file_bytes(
+    request: tauri::ipc::Request<'_>,
+) -> Result<native_docs::OpenNativeDocumentResult, String> {
+    let doc_id = header_str(&request, "x-doc-id")?;
+    let file_name = header_str(&request, "x-file-name")?;
+    let body = raw_body(&request)?;
+    if body.len() as u64 > MAX_READ_FILE_BYTES {
+        return Err("File exceeds 512 MB safety limit".to_string());
+    }
+    let owned = body.to_vec();
+    tokio::task::spawn_blocking(move || {
+        native_docs::open_document_from_bytes(doc_id, file_name, &owned)
+    })
+    .await
+    .map_err(|e| format!("Native open bytes worker failed: {e}"))?
+}
+
+#[tauri::command]
+async fn native_engine_save_ink(
+    app: tauri::AppHandle,
+    doc_id: String,
+    path: String,
+) -> Result<native_docs::SaveNativeInkResult, String> {
+    let allowed_dirs = get_allowed_base_dirs(&app);
+    let target = validate_write_path(&path, &allowed_dirs).await?;
+    let doc_id_clone = doc_id.clone();
+    let serialized = tokio::task::spawn_blocking(move || {
+        native_docs::serialize_document_ink(&doc_id_clone)
+    })
+    .await
+    .map_err(|e| format!("Native .ink serialize worker failed: {e}"))??;
+
+    let bytes_written = serialized.bytes.len();
+    let preview_data_url = serialized.preview_data_url;
+    let tile_count = serialized.tile_count;
+    let mask_count = serialized.mask_count;
+    let zip_bytes = serialized.bytes;
+    let target_for_write = target.clone();
+    tokio::task::spawn_blocking(move || {
+        save_dialog::write_file_atomic(&target_for_write, &zip_bytes)
+    })
+    .await
+    .map_err(|e| format!("Atomic .ink save worker failed: {e}"))??;
+
+    register_allowed_path(&target);
+    Ok(native_docs::SaveNativeInkResult {
+        path: Some(target.to_string_lossy().into_owned()),
+        bytes_written,
+        preview_data_url,
+        tile_count,
+        mask_count,
+    })
+}
+
+#[tauri::command]
+async fn native_engine_save_ink_with_dialog(
+    app: tauri::AppHandle,
+    doc_id: String,
+    suggested_name: String,
+    initial_dir: Option<String>,
+) -> Result<native_docs::SaveNativeInkResult, String> {
+    let pick = save_dialog::pick_save_path_with_dialog(
+        &app,
+        suggested_name,
+        vec![save_dialog::SaveFilterSpec {
+            name: "InkStudio Document".to_string(),
+            extensions: vec!["ink".to_string()],
+        }],
+        0,
+        Some("Save InkStudio Document".to_string()),
+        initial_dir,
+    )
+    .await?;
+    if pick.canceled {
+        return Ok(native_docs::SaveNativeInkResult {
+            path: None,
+            bytes_written: 0,
+            preview_data_url: None,
+            tile_count: 0,
+            mask_count: 0,
+        });
+    }
+    let chosen_path = pick
+        .path
+        .ok_or_else(|| "Save dialog returned no path".to_string())?;
+    register_allowed_write_path(Path::new(&chosen_path));
+    native_engine_save_ink(app, doc_id, chosen_path).await
+}
+
+#[tauri::command]
+fn native_engine_switch_document(doc_id: String) -> Result<ink_engine::DocumentMetaSnapshot, String> {
+    native_docs::switch_document(&doc_id)
+}
+
+#[tauri::command]
+fn native_engine_close_document(doc_id: String) -> bool {
+    native_docs::close_document(&doc_id)
+}
+
+#[tauri::command]
+fn native_engine_get_document_state(
+    doc_id: Option<String>,
+) -> Option<ink_engine::DocumentMetaSnapshot> {
+    native_docs::get_document_state(doc_id.as_deref())
+}
+
+#[tauri::command]
+fn native_engine_add_layer(
+    doc_id: String,
+    layer: ink_engine::LayerNodeMeta,
+    insert_index: Option<usize>,
+    record_history: Option<bool>,
+) -> Result<ink_engine::DocumentMetaSnapshot, String> {
+    native_docs::add_layer(&doc_id, layer, insert_index, record_history.unwrap_or(true))
+}
+
+#[tauri::command]
+fn native_engine_delete_layer(
+    doc_id: String,
+    layer_id: String,
+    record_history: Option<bool>,
+) -> Result<ink_engine::DocumentMetaSnapshot, String> {
+    native_docs::delete_layer(&doc_id, &layer_id, record_history.unwrap_or(true))
+}
+
+#[tauri::command]
+fn native_engine_duplicate_layer(
+    doc_id: String,
+    source_layer_id: String,
+    new_layer_id: String,
+    record_history: Option<bool>,
+) -> Result<ink_engine::DocumentMetaSnapshot, String> {
+    native_docs::duplicate_layer(
+        &doc_id,
+        &source_layer_id,
+        new_layer_id,
+        record_history.unwrap_or(true),
+    )
+}
+
+#[tauri::command]
+fn native_engine_reorder_layers(
+    doc_id: String,
+    ordered_ids: Vec<String>,
+    parent_overrides: Option<std::collections::HashMap<String, Option<String>>>,
+    record_history: Option<bool>,
+) -> Result<ink_engine::DocumentMetaSnapshot, String> {
+    native_docs::reorder_layers(
+        &doc_id,
+        &ordered_ids,
+        parent_overrides.as_ref(),
+        record_history.unwrap_or(true),
+    )
+}
+
+#[tauri::command]
+fn native_engine_update_layer(
+    doc_id: String,
+    layer_id: String,
+    patch: ink_engine::LayerPropsPatch,
+) -> Result<ink_engine::DocumentMetaSnapshot, String> {
+    native_docs::update_layer(&doc_id, &layer_id, patch)
+}
+
+#[tauri::command]
+fn native_engine_sync_layers(
+    doc_id: String,
+    layers: Vec<ink_engine::LayerNodeMeta>,
+    active_layer_id: Option<String>,
+) -> Result<ink_engine::DocumentMetaSnapshot, String> {
+    native_docs::sync_layers(&doc_id, layers, active_layer_id)
+}
+
+#[tauri::command]
+fn native_engine_clear_layer(
+    doc_id: String,
+    layer_id: String,
+    record_history: Option<bool>,
+) -> Result<ink_engine::DocumentMetaSnapshot, String> {
+    native_docs::clear_layer(&doc_id, &layer_id, record_history.unwrap_or(true))
+}
+
+#[tauri::command]
+fn native_engine_merge_down(
+    doc_id: String,
+    src_layer_id: String,
+) -> Result<ink_engine::DocumentMetaSnapshot, String> {
+    native_docs::merge_down(&doc_id, &src_layer_id)
+}
+
+#[tauri::command]
+fn native_engine_merge_folder(
+    doc_id: String,
+    folder_id: String,
+    new_layer_id: String,
+) -> Result<ink_engine::DocumentMetaSnapshot, String> {
+    native_docs::merge_folder(&doc_id, &folder_id, new_layer_id)
+}
+
+#[tauri::command]
+fn native_engine_add_mask(
+    doc_id: String,
+    layer_id: String,
+    default_value: Option<u8>,
+    record_history: Option<bool>,
+) -> Result<ink_engine::DocumentMetaSnapshot, String> {
+    native_docs::add_mask(
+        &doc_id,
+        &layer_id,
+        default_value.unwrap_or(255),
+        record_history.unwrap_or(true),
+    )
+}
+
+#[tauri::command]
+fn native_engine_remove_mask(
+    doc_id: String,
+    layer_id: String,
+    apply_to_raster: Option<bool>,
+    record_history: Option<bool>,
+) -> Result<ink_engine::DocumentMetaSnapshot, String> {
+    native_docs::remove_mask(
+        &doc_id,
+        &layer_id,
+        apply_to_raster.unwrap_or(false),
+        record_history.unwrap_or(true),
+    )
+}
+
+#[tauri::command]
+fn native_engine_resize_canvas(
+    doc_id: String,
+    dimensions: ink_engine::CanvasDimensions,
+    offset_x: Option<i32>,
+    offset_y: Option<i32>,
+    scale_content: Option<bool>,
+    bg_hex: Option<String>,
+    record_history: Option<bool>,
+) -> Result<ink_engine::DocumentMetaSnapshot, String> {
+    native_docs::resize_canvas(
+        &doc_id,
+        dimensions,
+        offset_x.unwrap_or(0),
+        offset_y.unwrap_or(0),
+        scale_content.unwrap_or(false),
+        bg_hex.as_deref().unwrap_or("#ffffff"),
+        record_history.unwrap_or(true),
+    )
+}
+
+#[tauri::command]
+async fn native_engine_ingest_dirty_rect(
+    request: tauri::ipc::Request<'_>,
+) -> Result<ink_engine::DocumentMetaSnapshot, String> {
+    let doc_id = header_str(&request, "x-doc-id")?;
+    let layer_id = header_str(&request, "x-layer-id")?;
+    let x: i32 = header_parse(&request, "x-x")?;
+    let y: i32 = header_parse(&request, "x-y")?;
+    let width: u32 = header_parse(&request, "x-width")?;
+    let height: u32 = header_parse(&request, "x-height")?;
+    let is_mask: bool = header_opt_parse::<u8>(&request, "x-is-mask").unwrap_or(0) != 0;
+    let record_history: bool = header_opt_parse::<u8>(&request, "x-record-history").unwrap_or(1) != 0;
+    let action_type =
+        header_opt_str(&request, "x-action-type").unwrap_or_else(|| "raster".to_string());
+    let label = header_opt_str(&request, "x-label").unwrap_or_else(|| "Edit Layer".to_string());
+    let peer_id = header_opt_str(&request, "x-peer-id");
+    let stroke_id = header_opt_str(&request, "x-stroke-id");
+    let body = raw_body(&request)?.to_vec();
+
+    tokio::task::spawn_blocking(move || {
+        native_docs::ingest_dirty_rect(
+            &doc_id,
+            &layer_id,
+            ink_engine::RectI32::new(x, y, width, height),
+            &body,
+            is_mask,
+            record_history,
+            &action_type,
+            &label,
+            peer_id,
+            stroke_id,
+        )
+    })
+    .await
+    .map_err(|e| format!("Native dirty-rect ingest worker failed: {e}"))?
+}
+
+#[tauri::command]
+fn native_engine_undo(doc_id: String) -> Result<native_docs::NativeHistoryMutationResult, String> {
+    native_docs::undo(&doc_id)
+}
+
+#[tauri::command]
+fn native_engine_redo(doc_id: String) -> Result<native_docs::NativeHistoryMutationResult, String> {
+    native_docs::redo(&doc_id)
+}
+
+#[tauri::command]
+fn native_engine_jump_history(
+    doc_id: String,
+    target_index: usize,
+) -> Result<native_docs::NativeHistoryMutationResult, String> {
+    native_docs::jump_history(&doc_id, target_index)
+}
+
+#[tauri::command]
+fn native_engine_selective_undo(
+    doc_id: String,
+    peer_id: Option<String>,
+    stroke_id: Option<String>,
+) -> Result<native_docs::NativeHistoryMutationResult, String> {
+    native_docs::selective_undo(&doc_id, peer_id.as_deref(), stroke_id.as_deref())
+}
+
+#[tauri::command]
+fn native_engine_selective_redo(
+    doc_id: String,
+    peer_id: Option<String>,
+) -> Result<native_docs::NativeHistoryMutationResult, String> {
+    native_docs::selective_redo(&doc_id, peer_id.as_deref())
+}
+
+#[tauri::command]
+fn native_engine_push_history_meta(
+    doc_id: String,
+    action_type: String,
+    label: String,
+    layer_id: Option<String>,
+    document_state_delta: Option<serde_json::Value>,
+    coalesce_key: Option<String>,
+) -> Result<ink_engine::HistoryStateSnapshot, String> {
+    native_docs::push_history_meta(
+        &doc_id,
+        action_type,
+        label,
+        layer_id,
+        document_state_delta,
+        coalesce_key,
+    )
+}
+
+#[tauri::command]
+fn native_engine_get_history(doc_id: String) -> Result<ink_engine::HistoryStateSnapshot, String> {
+    native_docs::get_history(&doc_id)
+}
+
+#[tauri::command]
+fn native_engine_reset_history(
+    doc_id: String,
+    label: Option<String>,
+) -> Result<ink_engine::HistoryStateSnapshot, String> {
+    native_docs::reset_history(&doc_id, label)
+}
+
+#[tauri::command]
+fn native_engine_get_memory_stats() -> ink_engine::MemoryStats {
+    native_docs::get_memory_stats()
+}
+
+#[tauri::command]
+fn native_engine_set_memory_budget(
+    input: native_docs::NativeMemoryBudgetInput,
+) -> Result<ink_engine::MemoryStats, String> {
+    native_docs::set_memory_budget(input)
+}
+
+#[tauri::command]
+fn native_engine_purge_memory() -> Result<ink_engine::MemoryStats, String> {
+    native_docs::purge_memory()
+}
+
+#[tauri::command]
+fn native_engine_request_thumbnails(
+    app: tauri::AppHandle,
+    doc_id: String,
+    layer_ids: Option<Vec<String>>,
+) {
+    native_docs::spawn_thumbnail_generation(app, doc_id, layer_ids.unwrap_or_default());
+}
+
+#[tauri::command]
+async fn native_engine_capture_timelapse_frame(
+    app: tauri::AppHandle,
+    doc_id: String,
+    session_id: String,
+    frame_index: u32,
+    max_dim: Option<u32>,
+    capture_area: Option<String>,
+) -> Result<native_docs::NativeTimelapseCaptureResult, String> {
+    native_docs::capture_timelapse_frame(
+        &app,
+        doc_id,
+        session_id,
+        frame_index,
+        max_dim.unwrap_or(1920),
+        capture_area,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn native_engine_recovery_checkpoint(
+    app: tauri::AppHandle,
+    doc_id: String,
+    session_id: String,
+    manifest_json: Option<String>,
+) -> Result<native_docs::NativeRecoveryCheckpointResult, String> {
+    native_docs::recovery_checkpoint_document(&app, doc_id, session_id, manifest_json).await
+}
+
+#[tauri::command]
+async fn native_engine_recovery_restore(
+    app: tauri::AppHandle,
+    session_id: String,
+    doc_id: String,
+) -> Result<ink_engine::DocumentMetaSnapshot, String> {
+    native_docs::recovery_restore_document(&app, session_id, doc_id).await
+}
+
+#[tauri::command]
 fn os_hotkeys_sync(
     window: tauri::WebviewWindow,
     bindings: Vec<os_hotkeys::NativeOsHotkeyBinding>,
@@ -1279,6 +1769,9 @@ pub fn run() {
             }
         }
         std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", merged);
+        // Ensure WebView2 initializes with a transparent default background (ARGB 0x00000000)
+        // so the DirectComposition DX12 canvas visual underneath is visible without white flashes.
+        std::env::set_var("WEBVIEW2_DEFAULT_BACKGROUND_COLOR", "0");
     }
 
     let builder = tauri::Builder::default();
@@ -1326,23 +1819,31 @@ pub fn run() {
                 if let Some(main_window) = app.get_webview_window("main") {
                     let _ = main_window.maximize();
                     #[cfg(target_os = "windows")]
-                    let _ = main_window.with_webview(|webview| {
-                        use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings3;
-                        use windows_core::Interface;
-                        unsafe {
-                            if let Ok(core) = webview.controller().CoreWebView2() {
-                                if let Ok(settings) = core.Settings() {
-                                    // Disable built-in browser accelerator keys (Ctrl+R, F5, Ctrl+Shift+R,
-                                    // Alt+Left/Right, Ctrl+P, Ctrl+F, etc.) at the WebView2 layer so accidental
-                                    // refreshes can never wipe unsaved artwork. Standard editing keys and DOM
-                                    // keydown events (including Ink Studio shortcuts) continue to work normally.
-                                    if let Ok(settings3) = settings.cast::<ICoreWebView2Settings3>() {
-                                        let _ = settings3.SetAreBrowserAcceleratorKeysEnabled(false);
+                    {
+                        if let Err(err) = native_engine::init_for_main_window(
+                            app.handle().clone(),
+                            &main_window,
+                        ) {
+                            eprintln!("[native_engine] initialization failed (falling back): {err}");
+                            // Still disable built-in browser accelerator keys if native engine failed
+                            let _ = main_window.with_webview(|webview| {
+                                use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings3;
+                                use windows_core::Interface;
+                                unsafe {
+                                    if let Ok(core) = webview.controller().CoreWebView2() {
+                                        if let Ok(settings) = core.Settings() {
+                                            if let Ok(settings3) =
+                                                settings.cast::<ICoreWebView2Settings3>()
+                                            {
+                                                let _ = settings3
+                                                    .SetAreBrowserAcceleratorKeysEnabled(false);
+                                            }
+                                        }
                                     }
                                 }
-                            }
+                            });
                         }
-                    });
+                    }
                 }
             }
             Ok(())
@@ -1362,9 +1863,6 @@ pub fn run() {
             is_cloudflared_installed,
             get_os_username,
             get_local_lan_ip,
-            save_undo_tile_cache,
-            load_undo_tile_cache,
-            clear_undo_tile_cache,
             delete_file_from_disk,
             read_file_from_disk,
             read_file_binary,
@@ -1406,6 +1904,53 @@ pub fn run() {
             tablet_start_input,
             tablet_stop_input,
             tablet_get_status,
+            native_engine_is_active,
+            native_engine_set_viewport,
+            native_engine_set_occluded_rects,
+            native_engine_set_document,
+            native_engine_set_appearance,
+            native_engine_set_camera,
+            native_engine_set_cursor,
+            native_engine_set_brush,
+            native_engine_set_policy,
+            native_engine_clear_canvas,
+            native_engine_get_diagnostics,
+            native_engine_create_document,
+            native_engine_open_file,
+            native_engine_open_file_bytes,
+            native_engine_save_ink,
+            native_engine_save_ink_with_dialog,
+            native_engine_switch_document,
+            native_engine_close_document,
+            native_engine_get_document_state,
+            native_engine_add_layer,
+            native_engine_delete_layer,
+            native_engine_duplicate_layer,
+            native_engine_reorder_layers,
+            native_engine_update_layer,
+            native_engine_sync_layers,
+            native_engine_clear_layer,
+            native_engine_merge_down,
+            native_engine_merge_folder,
+            native_engine_add_mask,
+            native_engine_remove_mask,
+            native_engine_resize_canvas,
+            native_engine_ingest_dirty_rect,
+            native_engine_undo,
+            native_engine_redo,
+            native_engine_jump_history,
+            native_engine_selective_undo,
+            native_engine_selective_redo,
+            native_engine_push_history_meta,
+            native_engine_get_history,
+            native_engine_reset_history,
+            native_engine_get_memory_stats,
+            native_engine_set_memory_budget,
+            native_engine_purge_memory,
+            native_engine_request_thumbnails,
+            native_engine_capture_timelapse_frame,
+            native_engine_recovery_checkpoint,
+            native_engine_recovery_restore,
             os_hotkeys_sync,
             os_hotkeys_stop,
             get_system_hardware_info,
@@ -1432,6 +1977,7 @@ pub fn run() {
         if let tauri::RunEvent::Exit = event {
             os_hotkeys::stop_os_hotkeys();
             tablet_input::stop_tablet_input();
+            native_engine::shutdown();
             server::shutdown_sync();
         }
     });

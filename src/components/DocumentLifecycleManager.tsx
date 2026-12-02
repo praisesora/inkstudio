@@ -69,6 +69,20 @@ import {
   readTauriPathAsFile,
   takePendingOpenFiles,
 } from '../utils/osFileOpen';
+import {
+  closeNativeDocument,
+  fromNativeLayerNodeMeta,
+  isNativeCanvasActive,
+  nativeRecoveryRestore,
+  openNativeDocumentBytes,
+  openNativeDocumentFromPath,
+  purgeNativeMemory,
+  resizeNativeCanvas,
+  saveNativeInkDocument,
+  saveNativeInkDocumentWithDialog,
+  setNativeMemoryBudget,
+  vramBudgetMbFromPreset,
+} from '../utils/nativeEngineBridge';
 import { t } from '../i18n';
 
 function hasMeaningfulLayerEdit(prev: LayerItem[], next: LayerItem[]): boolean {
@@ -524,16 +538,44 @@ export function useDocumentLifecycle({
           : null;
         const beforeSelection = cloneSelectionForHistory(getSelection?.() ?? null);
 
-        const resizeRes = resizeCanvas(newDims, options) as CanvasResizeResult | void;
+        const useNativeResize = isNativeCanvasActive() && Boolean(activeId);
+        const resizeRes = useNativeResize
+          ? undefined
+          : (resizeCanvas(newDims, options) as CanvasResizeResult | void);
+
+        const scaleContent = resizeRes ? resizeRes.scaleContent : Boolean(options.scaleContent);
+        let offsetX = resizeRes ? resizeRes.offsetX : 0;
+        let offsetY = resizeRes ? resizeRes.offsetY : 0;
+        if (useNativeResize && !scaleContent) {
+          const anchor = options.anchor || 'center';
+          const dw = newDims.width - curDims.width;
+          const dh = newDims.height - curDims.height;
+          if (anchor.includes('left')) offsetX = 0;
+          else if (anchor.includes('right')) offsetX = dw;
+          else offsetX = Math.round(dw / 2);
+          if (anchor.includes('top')) offsetY = 0;
+          else if (anchor.includes('bottom')) offsetY = dh;
+          else offsetY = Math.round(dh / 2);
+        }
+
+        if (useNativeResize && activeId) {
+          void resizeNativeCanvas({
+            docId: activeId,
+            dimensions: newDims,
+            offsetX,
+            offsetY,
+            scaleContent,
+            bgHex: options.backgroundColor || '#ffffff',
+            recordHistory: true,
+          });
+        }
+
         if (clearSelectionWithoutHistory) {
           clearSelectionWithoutHistory();
         } else {
           onDeselectAfterPaste?.();
         }
 
-        const scaleContent = resizeRes ? resizeRes.scaleContent : Boolean(options.scaleContent);
-        const offsetX = resizeRes ? resizeRes.offsetX : 0;
-        const offsetY = resizeRes ? resizeRes.offsetY : 0;
         const scaleX = resizeRes ? resizeRes.scaleX : newDims.width / Math.max(1, curDims.width);
         const scaleY = resizeRes ? resizeRes.scaleY : newDims.height / Math.max(1, curDims.height);
         const afterPersp = transformPerspectiveRulerForResize(
@@ -749,7 +791,6 @@ export function useDocumentLifecycle({
       try {
         uiStoreActions.setLoading(true, t('Loading {name}...', { name: file.name }));
 
-        const doc = await openFile(file);
         const alreadyOpenId = options?.docId
           ? useDocumentStore.getState().documents.some((d) => d.id === options.docId)
           : false;
@@ -766,6 +807,44 @@ export function useDocumentLifecycle({
         const realDiskPath = isRealNativeDiskPath(candidateSourcePath)
           ? candidateSourcePath
           : null;
+
+        const isNativeZeroCopyFormat =
+          openedExt === '.ink' ||
+          openedExt === '.clip' ||
+          openedExt === '.csp' ||
+          openedExt === '.lip' ||
+          openedExt === '.psd' ||
+          openedExt === '.psb';
+
+        let doc: LoadedDocument;
+        let openedDirectlyInRust = false;
+
+        if (isNativeCanvasActive() && isNativeZeroCopyFormat) {
+          // Phase 2 Zero-Copy Rust Hydration: parses .ink / .clip / .psd directly into
+          // crates/ink-engine SparseLayerGrid and returns ONLY compact metadata + 64x64 thumbnails!
+          const nativeRes = realDiskPath
+            ? await openNativeDocumentFromPath(newDocId, realDiskPath)
+            : await openNativeDocumentBytes(
+                newDocId,
+                file.name,
+                new Uint8Array(await file.arrayBuffer())
+              );
+          openedDirectlyInRust = true;
+          doc = {
+            name: nativeRes.doc.name || file.name,
+            dimensions: nativeRes.doc.dimensions,
+            colorMode: nativeRes.doc.colorMode,
+            layers: nativeRes.doc.layers.map(fromNativeLayerNodeMeta),
+            previewDataUrl: nativeRes.previewDataUrl ?? nativeRes.doc.previewDataUrl ?? undefined,
+            perspectiveRuler: (nativeRes.doc.perspectiveRuler as any) ?? null,
+            animationTimeline: nativeRes.doc.animationTimeline as any,
+            timelapse: (nativeRes.doc.timelapse as any) ?? null,
+            workTimeMs: nativeRes.doc.workTimeMs,
+          };
+        } else {
+          doc = await openFile(file);
+        }
+
         const initialSavedInfo =
           (fileHandle || realDiskPath) && DIRECT_SAVE_EXTENSIONS.has(openedExt)
             ? {
@@ -782,7 +861,7 @@ export function useDocumentLifecycle({
         documentStoreActions.setDocumentName(doc.name);
         documentStoreActions.setSavedFileInfo(initialSavedInfo);
 
-        loadDocument(doc, newDocId);
+        loadDocument(doc, newDocId, openedDirectlyInRust);
         needsAdaptiveFitRef.current = true;
         pendingFitDimsRef.current = doc.dimensions;
         resetZoomAndCenter(doc.dimensions);
@@ -867,6 +946,9 @@ export function useDocumentLifecycle({
           globalTimelapseManager.detachSession(replacedAutoDocId).catch(console.warn);
           documentStore.closeSession(replacedAutoDocId).catch(console.warn);
           recoveryService.closeSession(replacedAutoDocId).catch(console.warn);
+          if (isNativeCanvasActive()) {
+            void closeNativeDocument(replacedAutoDocId);
+          }
         }
         documentStoreActions.setActiveDocumentId(newDocId);
         uiStoreActions.setAppView('workspace');
@@ -1022,6 +1104,9 @@ export function useDocumentLifecycle({
         globalTimelapseManager.detachSession(id).catch(console.warn);
         documentStore.closeSession(id).catch(console.warn);
         recoveryService.closeSession(id).catch(console.warn);
+        if (isNativeCanvasActive()) {
+          void closeNativeDocument(id);
+        }
       }
     },
     [activeDocumentId, clearDocument, resetZoomAndCenter, switchDocumentSession]
@@ -1030,6 +1115,59 @@ export function useDocumentLifecycle({
   const handleRestoreCrashedSession = useCallback(
     async (session: CrashedSessionInfo) => {
       try {
+        if (isNativeCanvasActive()) {
+          // Phase 2 Zero-Copy Rust Recovery: replays INKG v1 snapshot + TD v1 WAL directly in Rust!
+          const restoredMeta = await nativeRecoveryRestore(
+            session.session_id,
+            session.session_id
+          );
+          const restoredLayers = restoredMeta.layers.map(fromNativeLayerNodeMeta);
+          const restoredDims: CanvasDimensions = restoredMeta.dimensions;
+          loadDocument(
+            {
+              name: restoredMeta.name,
+              dimensions: restoredDims,
+              colorMode: restoredMeta.colorMode,
+              layers: restoredLayers,
+            },
+            session.session_id,
+            true
+          );
+          if (restoredMeta.activeLayerId) {
+            setActiveLayerId(restoredMeta.activeLayerId);
+          }
+          documentStoreActions.setDimensions(restoredDims);
+          documentStoreActions.setColorMode(restoredMeta.colorMode);
+          documentStoreActions.setDocumentName(restoredMeta.name);
+          const restoredWorkTimeMs = sanitizeWorkTimeMs(restoredMeta.workTimeMs);
+          artworkTimeTracker.initDocument(session.session_id, restoredWorkTimeMs);
+          const restoredDoc: DocumentTab = {
+            id: session.session_id,
+            name: restoredMeta.name,
+            isDirty: true,
+            dimensions: restoredDims,
+            colorMode: restoredMeta.colorMode,
+            layers: restoredLayers,
+            activeLayerId: restoredMeta.activeLayerId || restoredLayers[0]?.id || '',
+            workTimeMs: restoredWorkTimeMs,
+          };
+          documentStoreActions.setDocuments((prev) => {
+            const filtered = prev.filter((d) => d.id !== session.session_id);
+            return [restoredDoc, ...filtered];
+          });
+          documentStoreActions.setActiveDocumentId(session.session_id);
+          uiStoreActions.setAppView('workspace');
+          needsAdaptiveFitRef.current = true;
+          pendingFitDimsRef.current = restoredDims;
+          resetZoomAndCenter(restoredDims);
+          uiStoreActions.setRecoveryModal(false);
+          uiStoreActions.setCrashedSessions((prev) =>
+            prev.filter((s) => s.session_id !== session.session_id)
+          );
+          showToast(t('Restored "{name}"', { name: restoredMeta.name }));
+          return;
+        }
+
         const replayData = await recoveryService.loadSessionData(session.session_id);
         const restoredSession = documentStore.getOrCreateSession(session.session_id);
         const { manifest, replayedStrokesCount, replayedMutationsCount } =
@@ -1398,6 +1536,49 @@ export function useDocumentLifecycle({
         const hasDirectTarget = Boolean(
           docSavedInfo?.handle || isRealNativeDiskPath(docSavedInfo?.path)
         );
+
+        // Phase 2 Native Rust Direct `.ink` Save: reads sparse tiles straight from crates/ink-engine
+        // with Rayon parallel compression and atomic disk write — ZERO JS pixel transfer!
+        if (isNativeCanvasActive() && preferredExt.toLowerCase() === '.ink') {
+          try {
+            uiStoreActions.setLoading(true, t('Saving .ink project...'));
+            const nativeSave =
+              hasDirectTarget && isRealNativeDiskPath(docSavedInfo?.path)
+                ? await saveNativeInkDocument(docId, docSavedInfo!.path!)
+                : await saveNativeInkDocumentWithDialog(
+                    docId,
+                    `${cleanNameForSave}.ink`,
+                    initialDir
+                  );
+            if (!nativeSave.path) {
+              return 'canceled';
+            }
+            const fileName = nativeSave.path.split(/[\\/]/).pop() || `${cleanNameForSave}.ink`;
+            applySavedMetadata(
+              {
+                name: fileName,
+                path: nativeSave.path,
+                extension: '.ink',
+                size: nativeSave.bytesWritten,
+                previewDataUrl: nativeSave.previewDataUrl ?? undefined,
+              },
+              true
+            );
+            void recoveryService.markCleanSaved(docId);
+            return 'saved';
+          } catch (err: unknown) {
+            const msg = err instanceof Error ? err.message : String(err);
+            void uiStoreActions.alertDialog({
+              title: t('Save Failed'),
+              message: t('Failed to save file.'),
+              detail: msg,
+            });
+            return 'error';
+          } finally {
+            uiStoreActions.setLoading(false, '');
+          }
+        }
+
         if (!hasDirectTarget || docSavedInfo?.extension?.toLowerCase() === '.sora') {
           try {
             const info = await promptSaveAs(docData, preferredExt, true, { initialDir });
@@ -1788,8 +1969,18 @@ export const DocumentLifecycleManager: React.FC<DocumentLifecycleManagerProps> =
       documentStore.setTileBudgetMb(appSettings.tileMemoryBudgetMb || 1024);
       documentStore.setSharedUndoRamStepsBudget(appSettings.undoRamSteps || 15);
       documentStore.setOffloadInactiveUndoOnSwitch(appSettings.offloadInactiveTabs);
+      if (isNativeCanvasActive()) {
+        void setNativeMemoryBudget({
+          ramBudgetMb: appSettings.tileMemoryBudgetMb || 1024,
+          vramBudgetMb: vramBudgetMbFromPreset(appSettings.gpuTexturePoolPreset),
+          maxHistorySteps: appSettings.maxHistorySteps || 50,
+          offloadInactiveTabs: appSettings.offloadInactiveTabs !== false,
+        });
+      }
     }, [
       appSettings.tileMemoryBudgetMb,
+      appSettings.gpuTexturePoolPreset,
+      appSettings.maxHistorySteps,
       appSettings.undoRamSteps,
       appSettings.offloadInactiveTabs,
     ]);
@@ -1800,7 +1991,12 @@ export const DocumentLifecycleManager: React.FC<DocumentLifecycleManagerProps> =
         getTileBudgetBytes: () => documentStore.getTileBudgetBytes(),
         getUndoStats: () => documentStore.getUndoMemoryStats(),
         getActiveSessionIds: () => documentStore.getActiveSessionIds(),
-        purgeTiles: () => documentStore.purgeTileMemory(),
+        purgeTiles: async () => {
+          if (isNativeCanvasActive()) {
+            await purgeNativeMemory();
+          }
+          return documentStore.purgeTileMemory();
+        },
         purgeUndo: () => documentStore.purgeUndoMemory(),
         flushBrushGpuCaches: () => WebGlBrushEngine.getInstance().releaseCaches(),
       });

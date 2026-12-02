@@ -12,6 +12,7 @@ import { CanvasNavigationHandle } from '../../hooks/useCanvasNavigation';
 import { screenToCanvas } from '../../utils/canvasUtils';
 import { resolvePointerModifierAction } from '../../utils/shortcutManager';
 import { shouldSuppressDomPointerEvent } from '../../utils/nativeTabletInput';
+import { isNativeStrokeTool } from '../../utils/nativeEngineBridge';
 import { isWorkspaceInteractionActive } from '../../utils/workspacePointerGuard';
 import { artworkTimeTracker } from '../../utils/artworkTimeTracker';
 import { toolStoreActions, uiStoreActions, useToolStore, useUiStore } from '../../stores';
@@ -46,6 +47,7 @@ export interface UseCanvasPointerHandlersParams {
   onPointerDown: (e: React.PointerEvent<HTMLElement>, coalesced?: PointerEvent[]) => void;
   onPointerMove: (e: React.PointerEvent<HTMLElement>, coalesced?: PointerEvent[], predicted?: PointerEvent[]) => void;
   onPointerUp: (e: React.PointerEvent<HTMLElement>) => void;
+  nativeCanvasActive?: boolean;
 }
 
 export function useCanvasPointerHandlers({
@@ -77,6 +79,7 @@ export function useCanvasPointerHandlers({
   onPointerDown,
   onPointerMove,
   onPointerUp,
+  nativeCanvasActive = false,
 }: UseCanvasPointerHandlersParams) {
   const tempEraserPrevToolRef = useRef<ToolType | null>(null);
   const activeDomPointerIdRef = useRef<number | null>(null);
@@ -338,6 +341,12 @@ export function useCanvasPointerHandlers({
       return;
     }
 
+    // When native DX12 `ink-engine` owns Brush/Eraser strokes directly via lock-free SPSC
+    // rings (WinTab/Windows Ink/native mouse), skip JS stroke dispatch completely (zero IPC).
+    if (nativeCanvasActive && isNativeStrokeTool(tool)) {
+      return;
+    }
+
     // Native WinTab / Windows Ink channel owns pen brush/eraser strokes; skip duplicate DOM
     // pen events AND WinTab CXO_SYSTEM-synthesized mouse events (which carry constant pressure=0.5).
     if (
@@ -368,6 +377,9 @@ export function useCanvasPointerHandlers({
 
   const handleCanvasPointerMove = (e: React.PointerEvent<HTMLElement>) => {
     if (isWorkspaceInteractionActive() || useUiStore.getState().isResizeCanvasModalOpen) return;
+    if (nativeCanvasActive && isNativeStrokeTool(tool) && activeDomPointerIdRef.current !== e.pointerId) {
+      return;
+    }
     const isTrackedDomStroke = activeDomPointerIdRef.current === e.pointerId;
     if (
       !isTrackedDomStroke &&
@@ -391,6 +403,14 @@ export function useCanvasPointerHandlers({
     const isTrackedDomStroke = activeDomPointerIdRef.current === e.pointerId;
     if (isTrackedDomStroke) {
       activeDomPointerIdRef.current = null;
+    }
+    if (nativeCanvasActive && isNativeStrokeTool(tool) && !isTrackedDomStroke) {
+      if (tempEraserPrevToolRef.current !== null) {
+        const prev = tempEraserPrevToolRef.current;
+        tempEraserPrevToolRef.current = null;
+        toolStoreActions.selectTool(prev);
+      }
+      return;
     }
     if (
       isTrackedDomStroke ||

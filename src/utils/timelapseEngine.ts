@@ -26,6 +26,10 @@ import { ViewportCompositor } from './compositor';
 import { SparseTileGrid } from './tileEngine';
 import { canvasToBlob, TimelapsePersistenceProvider } from './saveManager';
 import {
+  captureNativeTimelapseFrame,
+  isNativeCanvasActive,
+} from './nativeEngineBridge';
+import {
   captureNativeAppWindowToCanvas,
   computeCanvasViewDimensions,
   renderCanvasViewToCanvas,
@@ -79,7 +83,7 @@ export interface TimelapseFrameEntry {
   timestamp: number;
   width: number;
   height: number;
-  mimeType: 'image/webp' | 'image/jpeg';
+  mimeType: 'image/webp' | 'image/jpeg' | 'image/png';
   bytes: number;
   offloadedToDisk: boolean;
   captureArea?: TimelapseCaptureArea;
@@ -1337,6 +1341,46 @@ export class TimelapseRecorderManager {
 
         const maxCaptureDim = captureResolutionToMaxDim(sess.captureResolution);
         const area = sess.captureArea;
+
+        // Phase 2 Native Rust Artwork Timelapse Capture: renders downscaled PNG straight from
+        // crates/ink-engine tiles directly into src-tauri/src/timelapse.rs (ZERO JS pixel IPC!)
+        if (isNativeCanvasActive() && area === 'artwork') {
+          const idx = sess.nextIndex;
+          const nativeRes = await captureNativeTimelapseFrame({
+            docId: documentId,
+            sessionId: sess.recordingId,
+            frameIndex: idx,
+            maxDim: maxCaptureDim,
+            captureArea: 'artwork',
+          });
+          if (this.sessions.get(documentId) !== sess || sess.generation !== gen) {
+            return false;
+          }
+          if (nativeRes) {
+            sess.nextIndex = idx + 1;
+            sess.lastCaptureSig = visualSig;
+            sess.updatedAt = now;
+            const entry: TimelapseFrameEntry = {
+              id: `tl-${sess.recordingId}-${idx}`,
+              index: idx,
+              timestamp: now,
+              width: nativeRes.width,
+              height: nativeRes.height,
+              mimeType: 'image/png',
+              bytes: nativeRes.bytes,
+              offloadedToDisk: true,
+              captureArea: 'artwork',
+            };
+            sess.storageBytes += entry.bytes;
+            sess.frames.push(entry);
+            if (sess.frames.length === 1 || sess.frames.length % 10 === 0) {
+              this.enqueueMetaPersist(sess);
+            }
+            this.notify();
+            return true;
+          }
+        }
+
         let outW = 0;
         let outH = 0;
         let capturedAreaUsed: TimelapseCaptureArea = area;

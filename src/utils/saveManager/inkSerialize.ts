@@ -271,7 +271,7 @@ export async function serializeInkProject(
     // Stream time-lapse keyframes directly into ZIP with ZipPassThrough (already WebP/JPEG compressed)
     const savedTimelapseFrames: InkTimelapseFrameMetadata[] = [];
     const usedTimelapsePaths = new Set<string>();
-    const allocateTimelapsePath = (frameIndex: number, ext: 'webp' | 'jpg'): string => {
+    const allocateTimelapsePath = (frameIndex: number, ext: 'webp' | 'jpg' | 'png'): string => {
       const baseIndex = Number.isSafeInteger(frameIndex) && frameIndex >= 0 ? frameIndex : 0;
       let candidate = `timelapse/frame_${String(baseIndex).padStart(6, '0')}.${ext}`;
       let suffix = 1;
@@ -289,7 +289,7 @@ export async function serializeInkProject(
         timestamp: number;
         width: number;
         height: number;
-        mimeType: 'image/webp' | 'image/jpeg';
+        mimeType: 'image/webp' | 'image/jpeg' | 'image/png';
       };
       let frameBytes: Uint8Array | null = null;
 
@@ -310,9 +310,14 @@ export async function serializeInkProject(
         frameBytes.byteLength > 0 &&
         frameBytes.byteLength <= MAX_TIMELAPSE_FRAME_BYTES
       ) {
-        const mimeType: 'image/webp' | 'image/jpeg' =
-          frameMeta.mimeType === 'image/jpeg' ? 'image/jpeg' : 'image/webp';
-        const ext: 'webp' | 'jpg' = mimeType === 'image/jpeg' ? 'jpg' : 'webp';
+        const mimeType: 'image/webp' | 'image/jpeg' | 'image/png' =
+          frameMeta.mimeType === 'image/jpeg'
+            ? 'image/jpeg'
+            : frameMeta.mimeType === 'image/png'
+              ? 'image/png'
+              : 'image/webp';
+        const ext: 'webp' | 'jpg' | 'png' =
+          mimeType === 'image/jpeg' ? 'jpg' : mimeType === 'image/png' ? 'png' : 'webp';
         const safeIndex =
           Number.isSafeInteger(frameMeta.index) && frameMeta.index >= 0 ? frameMeta.index : i;
         const framePath = allocateTimelapsePath(safeIndex, ext);

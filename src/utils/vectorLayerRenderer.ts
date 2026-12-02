@@ -7,6 +7,13 @@ import {
 import { computeMangaTextLayout, renderMangaTextToCanvas } from './mangaTextEngine';
 import { hitTestBalloon, renderSpeechBalloon } from './balloonEngine';
 import { SparseTileGrid, releaseTemporaryCanvas } from './tileEngine';
+import {
+  clearNativeLayer,
+  ingestNativeDirtyRect,
+  isNativeCanvasActive,
+  requestNativeThumbnails,
+} from './nativeEngineBridge';
+import { useDocumentStore } from '../stores';
 
 /**
  * Renders non-destructive TextLayerData onto a 2D canvas context.
@@ -170,12 +177,22 @@ export function syncVectorObjectLayerToGrid(
   const rw = maxX - minX;
   const rh = maxY - minY;
   const format = layer.expressionColor === 'monochrome' ? 'monochrome-1bit' : 'color-32bit';
-  tileGrid.clearLayer(layer.id);
-  tileGrid.setLayerFormat(layer.id, format);
-  tileGrid.markLayerIngested(layer.id);
+  const nativeDocId = isNativeCanvasActive()
+    ? useDocumentStore.getState().activeDocumentId
+    : null;
+
+  if (!nativeDocId) {
+    tileGrid.clearLayer(layer.id);
+    tileGrid.setLayerFormat(layer.id, format);
+    tileGrid.markLayerIngested(layer.id);
+  }
 
   if (rw <= 0 || rh <= 0) {
-    tileGrid.notifyChange(true);
+    if (nativeDocId) {
+      void clearNativeLayer(nativeDocId, layer.id, false);
+    } else {
+      tileGrid.notifyChange(true);
+    }
     return;
   }
 
@@ -198,7 +215,32 @@ export function syncVectorObjectLayerToGrid(
   ctx.restore();
 
   const imgData = ctx.getImageData(0, 0, rw, rh);
-  tileGrid.writeImageData(layer.id, imgData, minX, minY, format, true);
-  tileGrid.notifyChange(true);
+  if (nativeDocId) {
+    // Phase 2 Native Rust path: stream tight dirty-rect raw RGBA8 straight to Rust SparseLayerGrid
+    const bytes = new Uint8Array(
+      imgData.data.buffer,
+      imgData.data.byteOffset,
+      imgData.data.byteLength
+    );
+    void clearNativeLayer(nativeDocId, layer.id, false)
+      .then(() =>
+        ingestNativeDirtyRect({
+          docId: nativeDocId,
+          layerId: layer.id,
+          x: minX,
+          y: minY,
+          width: rw,
+          height: rh,
+          bytes,
+          recordHistory: true,
+          actionType: layer.type,
+          label: layer.type === 'balloon' ? 'Edit Speech Balloon' : 'Edit Text Layer',
+        })
+      )
+      .then(() => requestNativeThumbnails(nativeDocId, [layer.id]));
+  } else {
+    tileGrid.writeImageData(layer.id, imgData, minX, minY, format, true);
+    tileGrid.notifyChange(true);
+  }
   releaseTemporaryCanvas(targetCanvas);
 }

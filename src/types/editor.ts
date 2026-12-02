@@ -1516,7 +1516,7 @@ export interface InkTimelapseFrameMetadata {
   timestamp: number;
   width: number;
   height: number;
-  mimeType: 'image/webp' | 'image/jpeg';
+  mimeType: 'image/webp' | 'image/jpeg' | 'image/png';
   bytes: number;
   captureArea?: TimelapseCaptureArea;
 }
@@ -1526,7 +1526,7 @@ export interface InkTimelapseFrameData {
   timestamp: number;
   width: number;
   height: number;
-  mimeType: 'image/webp' | 'image/jpeg';
+  mimeType: 'image/webp' | 'image/jpeg' | 'image/png';
   bytes: Uint8Array;
   captureArea?: TimelapseCaptureArea;
 }

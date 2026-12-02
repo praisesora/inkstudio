@@ -5,6 +5,11 @@ import { documentStore } from '../utils/documentStore';
 import { recoveryService } from '../services/recoveryService';
 import { documentStoreActions } from '../stores';
 import {
+  isNativeCanvasActive,
+  subscribeNativeThumbnails,
+  syncNativeLayers,
+} from '../utils/nativeEngineBridge';
+import {
   SoloLayerState,
   computeRestoreSolo,
   computeSoloToggle,
@@ -85,6 +90,38 @@ export function useLayerManager({
   const selectionPivotIdRef = useRef<string>('');
   const layersRef = useRef(layers);
   layersRef.current = layers;
+
+  // Phase 2: Subscribe to async 64x64 layer & mask PNG thumbnails rendered on Rust Rayon workers
+  useEffect(() => {
+    return subscribeNativeThumbnails((ev) => {
+      if (!isNativeCanvasActive()) return;
+      if (activeSessionIdRef.current && ev.docId !== activeSessionIdRef.current) return;
+      if (!ev.updates || ev.updates.length === 0) return;
+      const updateMap = new Map(ev.updates.map((u) => [u.layerId, u]));
+      setLayers((prev) => {
+        let changed = false;
+        const next = prev.map((l) => {
+          const u = updateMap.get(l.id);
+          if (!u) return l;
+          const nextThumb = u.thumbnailUrl !== undefined ? u.thumbnailUrl : l.thumbnailUrl;
+          const nextMaskThumb =
+            u.maskThumbnailUrl !== undefined ? u.maskThumbnailUrl : l.maskThumbnailUrl;
+          if (nextThumb === l.thumbnailUrl && nextMaskThumb === l.maskThumbnailUrl) return l;
+          changed = true;
+          return {
+            ...l,
+            thumbnailUrl: nextThumb,
+            maskThumbnailUrl: nextMaskThumb,
+          };
+        });
+        if (changed) {
+          layersRef.current = next;
+          return next;
+        }
+        return prev;
+      });
+    });
+  }, []);
 
   // Track structural layer mutations and log to recovery service WAL (ignore pure thumbnailUrl refreshes)
   const isInitialLayerMount = useRef(true);
@@ -260,7 +297,15 @@ export function useLayerManager({
       setSoloLayerId(result.nextSolo?.layerId ?? null);
       layersRef.current = result.nextLayers;
       setLayers(result.nextLayers);
-      activeTileGridRef.current.notifyChange(true);
+      if (isNativeCanvasActive() && activeSessionIdRef.current) {
+        void syncNativeLayers(
+          activeSessionIdRef.current,
+          result.nextLayers,
+          activeLayerIdRef.current
+        );
+      } else {
+        activeTileGridRef.current.notifyChange(true);
+      }
       recordLayerHistory(
         result.nextSolo ? 'Solo Layer' : 'Exit Solo Layer',
         id,
@@ -288,7 +333,15 @@ export function useLayerManager({
     if (result.nextLayers !== prevLayers) {
       layersRef.current = result.nextLayers;
       setLayers(result.nextLayers);
-      activeTileGridRef.current.notifyChange(true);
+      if (isNativeCanvasActive() && activeSessionIdRef.current) {
+        void syncNativeLayers(
+          activeSessionIdRef.current,
+          result.nextLayers,
+          activeLayerIdRef.current
+        );
+      } else {
+        activeTileGridRef.current.notifyChange(true);
+      }
       recordLayerHistory(
         'Exit Solo Layer',
         currentSolo.layerId,

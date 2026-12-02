@@ -1108,8 +1108,8 @@ fn extract_solid_fill_color(
 }
 
 /// Parses a `.clip` / `.csp` / `.lip` file buffer natively using bundled rusqlite + flate2 + rayon,
-/// returning the compact `INKD` binary wire frame with LZ4-compressed 256x256 tiles.
-pub fn parse_clip_to_binary(bytes: &[u8]) -> Result<Vec<u8>, String> {
+/// returning raw assembled layers ready for direct zero-copy hydration into `ink-engine`.
+pub fn parse_clip_assembled(bytes: &[u8]) -> Result<crate::doc_wire::ParsedDocumentAssembled, String> {
     let chunks = parse_csp_chunks(bytes);
     let sqlite_data = find_sqlite_data(&chunks, bytes).ok_or_else(|| {
         "Could not find SQLite database metadata within Clip Studio Paint file.".to_string()
@@ -1965,7 +1965,28 @@ pub fn parse_clip_to_binary(bytes: &[u8]) -> Result<Vec<u8>, String> {
         })
         .collect();
 
-    pack_parsed_document(width, height, dpi, "color", preview, assembled)
+    Ok(crate::doc_wire::ParsedDocumentAssembled {
+        width,
+        height,
+        dpi,
+        color_mode: "color".to_string(),
+        preview,
+        layers: assembled,
+    })
+}
+
+/// Parses a `.clip` / `.csp` / `.lip` file buffer natively using bundled rusqlite + flate2 + rayon,
+/// returning the compact `INKD` binary wire frame with LZ4-compressed 256x256 tiles.
+pub fn parse_clip_to_binary(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let parsed = parse_clip_assembled(bytes)?;
+    pack_parsed_document(
+        parsed.width,
+        parsed.height,
+        parsed.dpi,
+        &parsed.color_mode,
+        parsed.preview,
+        parsed.layers,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -5079,7 +5100,7 @@ pub fn format_sut_inspection_human(report: &SutInspectionReport) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn zlib_compress(data: &[u8]) -> Vec<u8> {
@@ -5124,9 +5145,7 @@ mod tests {
         payload
     }
 
-    #[test]
-    fn test_parse_synthetic_clip_end_to_end() {
-        // Build an in-memory SQLite DB and serialize it
+    pub(crate) fn build_synthetic_clip_fixture() -> Vec<u8> {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "
@@ -5173,6 +5192,13 @@ mod tests {
         clip.extend_from_slice(&exta);
         clip.extend_from_slice(&sqli);
         clip.extend_from_slice(&foot);
+        clip
+    }
+
+    #[test]
+    fn test_parse_synthetic_clip_end_to_end() {
+        let p = 5 * TILE_SIZE + 3;
+        let clip = build_synthetic_clip_fixture();
 
         let wire = parse_clip_to_binary(&clip).expect("parse_clip_to_binary failed");
         assert_eq!(&wire[0..4], b"INKD");

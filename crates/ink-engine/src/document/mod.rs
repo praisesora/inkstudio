@@ -1,0 +1,14 @@
+//! Document tree, layer metadata, and multi-tab `DocumentManager` — the single source of
+//! truth for all documents, layers, masks, raster tiles, and CoW history in Rust.
+
+pub mod doc;
+pub mod manager;
+pub mod types;
+
+pub use doc::{Document, LayerNode};
+pub use manager::{DocumentManager, MemoryPurgeOutcome};
+pub use types::{
+    BlendMode, CanvasColorMode, CanvasDimensions, ComicFrame, DocumentId, DocumentMetaSnapshot,
+    ExpressionColor, LayerColorLabel, LayerId, LayerNodeMeta, LayerPropsPatch, LayerType, Point2D,
+    ToneDensityType, ToneDotShape,
+};

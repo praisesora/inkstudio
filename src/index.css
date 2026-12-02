@@ -668,3 +668,58 @@ input[type="checkbox"] {
 :root[data-chrome-style="islands"] [data-testid="dock-workspace"][data-palettes-hidden="true"] [data-chrome-canvas-stage="true"] {
   border-radius: 0;
 }
+
+/* ========================================================================== */
+/* Hybrid Native DX12 + Transparent WebView2 Viewport Cutout                  */
+/* ========================================================================== */
+/* When the native Windows DirectComposition DX12 canvas is active beneath    */
+/* WebView2, punch a clean RGBA(0,0,0,0) cutout strictly through the canvas   */
+/* ancestor chain while keeping every UI panel, dock, seam, and rounded       */
+/* island corner completely opaque so desktop wallpaper never leaks through.  */
+:root[data-native-canvas="true"],
+:root[data-native-canvas="true"] body,
+:root[data-native-canvas="true"] #root,
+:root[data-native-canvas="true"] .app-root-container,
+:root[data-native-canvas="true"] [data-chrome-workspace-frame="true"],
+:root[data-native-canvas="true"] [data-testid="dock-workspace"],
+:root[data-native-canvas="true"] [data-testid="canvas-center-column"],
+:root[data-native-canvas="true"] [data-testid="canvas-stage-region"],
+:root[data-native-canvas="true"] [data-chrome-canvas-stage="true"],
+:root[data-native-canvas="true"] main.canvas-viewport {
+  background-color: transparent !important;
+}
+
+/* Keep left/right dock zones and surrounding seams opaque outside the cutout */
+:root[data-native-canvas="true"] [data-testid="left-dock-zone"],
+:root[data-native-canvas="true"] [data-testid="right-dock-zone"] {
+  background-color: var(--ui-bg-void);
+}
+
+:root[data-native-canvas="true"] [data-chrome-bar="header"] {
+  box-shadow: 0 2px 0 0 var(--ui-bg-void);
+}
+
+:root[data-native-canvas="true"] [data-testid="dock-workspace"] {
+  box-shadow: 0 0 0 16px var(--ui-bg-void);
+}
+
+:root[data-native-canvas="true"] [data-testid="canvas-center-column"] {
+  box-shadow: 0 0 0 16px var(--ui-bg-void);
+}
+
+:root[data-native-canvas="true"] [data-chrome-canvas-stage="true"] {
+  box-shadow: 0 0 0 16px var(--ui-bg-void);
+}
+
+/* Islands chrome: seal 6px inter-island gaps and rounded stage corners with matte */
+:root[data-native-canvas="true"][data-chrome-style="islands"] [data-testid="left-dock-zone"],
+:root[data-native-canvas="true"][data-chrome-style="islands"] [data-testid="right-dock-zone"] {
+  background-color: var(--ui-canvas-matte);
+  box-shadow: 0 0 0 16px var(--ui-canvas-matte);
+}
+
+:root[data-native-canvas="true"][data-chrome-style="islands"] [data-testid="dock-workspace"],
+:root[data-native-canvas="true"][data-chrome-style="islands"] [data-testid="canvas-center-column"],
+:root[data-native-canvas="true"][data-chrome-style="islands"] [data-chrome-canvas-stage="true"] {
+  box-shadow: 0 0 0 20px var(--ui-canvas-matte);
+}

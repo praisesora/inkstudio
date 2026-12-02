@@ -32,3 +32,7 @@ dist-ssr
 *.pem
 .env
 .env.*
+
+# Rust Cargo workspace build artifacts
+/target
+

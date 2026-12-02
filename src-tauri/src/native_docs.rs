@@ -1,0 +1,1349 @@
+//! Phase 2 In-Process Rust Document Store, Zero-Copy `.clip`/`.psd`/`.ink` Hydration,
+//! In-Process Scratch Disk Backend, Async Thumbnails, Timelapse & Crash Recovery Bridge.
+//!
+//! Eliminates all full-res pixel IPC between React and Rust: React receives ONLY compact
+//! metadata (`DocumentMetaSnapshot`, `HistoryStateSnapshot`, `MemoryStats`) and tiny 64x64
+//! layer/mask thumbnails.
+
+use crate::clip_parser;
+use crate::doc_wire::ParsedDocumentAssembled;
+use crate::native_engine;
+use crate::psd_parser;
+use crate::recovery;
+use crate::scratch_disk;
+use crate::timelapse;
+use ink_engine::document::{
+    BlendMode, CanvasColorMode, CanvasDimensions, Document, DocumentManager, DocumentMetaSnapshot,
+    ExpressionColor, LayerNode, LayerNodeMeta, LayerPropsPatch, LayerType,
+};
+use ink_engine::history::{HistoryItemMeta, HistoryStateSnapshot, SelectiveUndoOutcome};
+use ink_engine::io::{
+    compositor_cpu, encode_document_checkpoint, encode_rgba8_to_png, parse_ink_document,
+    png_bytes_to_data_url, replay_recovery_into_document, serialize_ink_document,
+    SerializedInkResult, WalRawEntry,
+};
+use ink_engine::memory::{MemoryBudgetConfig, MemoryStats, ScratchBackend, ScratchTileWrite};
+use ink_engine::tiles::{
+    parse_hex_rgba8, RectI32, SparseLayerGrid, TileCoord, TileData, TileFormat, TileKind,
+};
+use ink_engine::ThumbnailUpdate;
+use parking_lot::RwLock;
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
+use tauri::Emitter;
+
+/// In-process [`ScratchBackend`] wired directly into `src-tauri/src/scratch_disk.rs`
+/// with zero Tauri IPC overhead.
+pub struct TauriScratchDiskBackend;
+
+impl ScratchBackend for TauriScratchDiskBackend {
+    fn init_session(&self, session_id: &str) -> Result<(), String> {
+        scratch_disk::init_scratch_disk_sync(session_id).map(|_| ())
+    }
+
+    fn write_tiles(&self, session_id: &str, tiles: Vec<ScratchTileWrite>) -> Result<usize, String> {
+        let payloads = tiles
+            .into_iter()
+            .map(|t| scratch_disk::TileWritePayload {
+                layer_id: t.layer_key,
+                tile_x: t.tx,
+                tile_y: t.ty,
+                data: t.data,
+            })
+            .collect();
+        scratch_disk::write_tiles_sync(session_id, payloads)
+    }
+
+    fn read_tile(
+        &self,
+        session_id: &str,
+        layer_key: &str,
+        tx: i32,
+        ty: i32,
+    ) -> Result<Vec<u8>, String> {
+        scratch_disk::read_tile_sync(session_id, layer_key, tx, ty)
+    }
+
+    fn clear_session(&self, session_id: &str) -> Result<(), String> {
+        scratch_disk::clear_scratch_disk_sync(session_id)
+    }
+}
+
+static ATTACHED_DOCS: LazyLock<Mutex<Option<Arc<RwLock<DocumentManager>>>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+static FALLBACK_DOCS: LazyLock<Arc<RwLock<DocumentManager>>> = LazyLock::new(|| {
+    Arc::new(RwLock::new(DocumentManager::new(
+        MemoryBudgetConfig::default(),
+        Arc::new(TauriScratchDiskBackend),
+    )))
+});
+
+/// Attaches the active `EngineHandle`'s shared `DocumentManager` so all Tauri commands operate
+/// on the exact same in-memory document store that the DX12 render thread reads.
+pub fn attach_engine_documents(docs: Arc<RwLock<DocumentManager>>) {
+    if let Ok(mut guard) = ATTACHED_DOCS.lock() {
+        *guard = Some(docs);
+    }
+}
+
+/// Detaches the DX12 `EngineHandle`'s `DocumentManager` on shutdown.
+pub fn detach_engine_documents() {
+    if let Ok(mut guard) = ATTACHED_DOCS.lock() {
+        *guard = None;
+    }
+}
+
+/// Returns the active [`DocumentManager`] handle (either the running DX12 engine's store or
+/// the in-process fallback store for headless/test execution).
+pub fn documents_handle() -> Arc<RwLock<DocumentManager>> {
+    if let Ok(guard) = ATTACHED_DOCS.lock() {
+        if let Some(ref docs) = *guard {
+            return Arc::clone(docs);
+        }
+    }
+    Arc::clone(&FALLBACK_DOCS)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenNativeDocumentResult {
+    pub doc: DocumentMetaSnapshot,
+    pub preview_data_url: Option<String>,
+    pub source_format: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveNativeInkResult {
+    pub path: Option<String>,
+    pub bytes_written: usize,
+    pub preview_data_url: Option<String>,
+    pub tile_count: usize,
+    pub mask_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeHistoryMutationResult {
+    pub doc: DocumentMetaSnapshot,
+    pub dimensions_changed: bool,
+    pub layers_changed: bool,
+    pub changed_layer_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub document_state_delta: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selective_outcome: Option<SelectiveUndoOutcome>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeMemoryBudgetInput {
+    #[serde(default)]
+    pub ram_budget_mb: Option<u64>,
+    #[serde(default)]
+    pub vram_budget_mb: Option<u64>,
+    #[serde(default)]
+    pub max_history_steps: Option<usize>,
+    #[serde(default)]
+    pub offload_inactive_tabs: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeTimelapseCaptureResult {
+    pub width: u32,
+    pub height: u32,
+    pub bytes: usize,
+    pub frame_index: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeRecoveryCheckpointResult {
+    pub snapshot_bytes: usize,
+    pub thumbnail_bytes: usize,
+}
+
+fn parse_blend_mode_str(s: &str) -> BlendMode {
+    serde_json::from_value(serde_json::Value::String(s.to_string())).unwrap_or(BlendMode::Normal)
+}
+
+fn parse_expression_color_str(s: Option<&str>) -> Option<ExpressionColor> {
+    match s {
+        Some("monochrome") => Some(ExpressionColor::Monochrome),
+        Some("gray") => Some(ExpressionColor::Gray),
+        Some("color") => Some(ExpressionColor::Color),
+        _ => None,
+    }
+}
+
+fn render_layer_thumb_url(
+    node: &LayerNode,
+    doc_w: u32,
+    doc_h: u32,
+    scratch: Option<&dyn ScratchBackend>,
+) -> Option<String> {
+    let (tw, th, rgba) =
+        compositor_cpu::render_layer_thumbnail_rgba(node, doc_w, doc_h, 64, 64, scratch).ok()?;
+    let png = encode_rgba8_to_png(tw, th, &rgba).ok()?;
+    Some(png_bytes_to_data_url(&png))
+}
+
+fn render_mask_thumb_url(
+    node: &LayerNode,
+    doc_w: u32,
+    doc_h: u32,
+    scratch: Option<&dyn ScratchBackend>,
+) -> Option<String> {
+    let (tw, th, rgba) =
+        compositor_cpu::render_mask_thumbnail_rgba(node, doc_w, doc_h, 64, 64, scratch).ok()?;
+    let png = encode_rgba8_to_png(tw, th, &rgba).ok()?;
+    Some(png_bytes_to_data_url(&png))
+}
+
+/// Hydrates a [`ParsedDocumentAssembled`] (from `.clip` or `.psd`/`.psb`) directly into an
+/// `ink-engine` [`Document`] in parallel using Rayon — zero `INKD` serialization and zero
+/// JS pixel copies!
+pub fn hydrate_assembled_document(
+    parsed: ParsedDocumentAssembled,
+    doc_id: impl Into<String>,
+    name: impl Into<String>,
+    max_history_steps: usize,
+) -> (Document, Option<String>) {
+    let color_mode = match parsed.color_mode.as_str() {
+        "grayscale" => CanvasColorMode::Grayscale,
+        _ => CanvasColorMode::Color,
+    };
+    let dims = CanvasDimensions {
+        width: parsed.width.max(1),
+        height: parsed.height.max(1),
+        dpi: parsed.dpi.max(1),
+    };
+
+    let preview_data_url = parsed
+        .preview
+        .as_ref()
+        .map(|(bytes, mime)| format!("data:{};base64,{}", mime, ink_engine::io::to_base64(bytes)));
+
+    // Parallel hydrate each layer's sparse tiles, masks, and 64x64 thumbnails
+    let mut layer_nodes: Vec<LayerNode> = parsed
+        .layers
+        .into_par_iter()
+        .map(|al| {
+            let is_folder = al.layer_type == "folder";
+            let expr = parse_expression_color_str(al.expression_color.as_deref());
+            let tile_fmt = expr
+                .map(|e| e.to_tile_format())
+                .unwrap_or(TileFormat::Color32Bit);
+
+            let mut meta = if is_folder {
+                LayerNodeMeta::new_folder(al.id.clone(), al.name.clone())
+            } else {
+                LayerNodeMeta::new_raster(al.id.clone(), al.name.clone())
+            };
+            meta.visible = al.visible;
+            meta.opacity = al.opacity.clamp(0.0, 1.0);
+            meta.blend_mode = parse_blend_mode_str(&al.blend_mode);
+            meta.locked = al.locked;
+            meta.alpha_locked = Some(al.alpha_locked);
+            meta.clipped = Some(al.clipped);
+            meta.collapsed = Some(al.collapsed);
+            meta.parent_id = al.parent_id.clone();
+            meta.expression_color = expr;
+            meta.mono_express_black = al.mono_express_black;
+            meta.mono_express_white = al.mono_express_white;
+            meta.layer_color_enabled = al.layer_color_enabled;
+            meta.layer_color = al.layer_color.clone();
+            meta.layer_sub_color = al.layer_sub_color.clone();
+
+            let mut grid = SparseLayerGrid::new(tile_fmt);
+
+            if !is_folder {
+                if let Some(ref hex) = al.solid_fill_hex {
+                    if let Some(rgba) = parse_hex_rgba8(hex) {
+                        grid.fill_solid_layer(dims.width, dims.height, rgba);
+                    }
+                }
+                for raw_tile in al.tiles {
+                    let coord = TileCoord::new(raw_tile.tx, raw_tile.ty);
+                    // Convert RGBA8 tile into target expression format + auto-compact uniform solid tiles
+                    let td = match tile_fmt {
+                        TileFormat::Color32Bit => TileData::from_raw_auto_compact(
+                            TileFormat::Color32Bit,
+                            TileKind::Raster,
+                            raw_tile.rgba,
+                        ),
+                        TileFormat::Grayscale8Bit => {
+                            let mut gray = vec![0u8; ink_engine::tiles::BYTES_8BIT];
+                            ink_engine::tiles::pack_rgba8_to_8bit(&raw_tile.rgba, &mut gray);
+                            TileData::from_raw_auto_compact(
+                                TileFormat::Grayscale8Bit,
+                                TileKind::Raster,
+                                gray,
+                            )
+                        }
+                        TileFormat::Monochrome1Bit => {
+                            let mut mono = vec![0u8; ink_engine::tiles::BYTES_1BIT];
+                            ink_engine::tiles::pack_rgba8_to_1bit(&raw_tile.rgba, &mut mono, 128);
+                            TileData::from_raw_auto_compact(
+                                TileFormat::Monochrome1Bit,
+                                TileKind::Raster,
+                                mono,
+                            )
+                        }
+                        TileFormat::Rgba16Float => {
+                            let mut f16b = vec![0u8; ink_engine::tiles::BYTES_16F];
+                            ink_engine::tiles::rgba8_to_rgba16f(&raw_tile.rgba, &mut f16b);
+                            TileData::from_raw_auto_compact(
+                                TileFormat::Rgba16Float,
+                                TileKind::Raster,
+                                f16b,
+                            )
+                        }
+                    };
+                    grid.tiles.insert(coord, Arc::new(td));
+                }
+                if !grid.tiles.is_empty() {
+                    grid.mark_all_lods_dirty();
+                }
+            }
+
+            if let Some(raw_mask) = al.mask {
+                grid.init_mask(raw_mask.default_color);
+                if raw_mask.width > 0 && raw_mask.height > 0 && !raw_mask.gray.is_empty() {
+                    let rect = RectI32::new(
+                        raw_mask.left,
+                        raw_mask.top,
+                        raw_mask.width,
+                        raw_mask.height,
+                    );
+                    let _ = grid.write_mask8_rect(&raw_mask.gray, rect, None);
+                }
+                meta.has_mask = true;
+                meta.mask_enabled = Some(raw_mask.enabled);
+                meta.mask_linked = Some(raw_mask.linked);
+            }
+
+            let mut node = LayerNode { meta, grid };
+            if !is_folder && !node.grid.tiles.is_empty() {
+                node.meta.thumbnail_url = render_layer_thumb_url(&node, dims.width, dims.height, None);
+            }
+            if node.grid.has_mask {
+                node.meta.mask_thumbnail_url =
+                    render_mask_thumb_url(&node, dims.width, dims.height, None);
+            }
+            node
+        })
+        .collect();
+
+    if layer_nodes.is_empty() {
+        let mut bg = LayerNode {
+            meta: LayerNodeMeta::new_raster("layer-bg", "Background"),
+            grid: SparseLayerGrid::new(TileFormat::Color32Bit),
+        };
+        bg.grid
+            .fill_solid_layer(dims.width, dims.height, [255, 255, 255, 255]);
+        layer_nodes.push(bg);
+    }
+
+    let active_layer_id = layer_nodes
+        .iter()
+        .find(|l| l.meta.layer_type == LayerType::Raster && l.meta.visible)
+        .or_else(|| layer_nodes.first())
+        .map(|l| l.meta.id.clone());
+
+    let mut doc = Document::from_layers(
+        doc_id,
+        name,
+        dims,
+        color_mode,
+        layer_nodes,
+        active_layer_id,
+        max_history_steps,
+    );
+    doc.preview_data_url = preview_data_url.clone();
+    (doc, preview_data_url)
+}
+
+/// Creates a blank multi-layer document directly in Rust and activates it.
+pub fn create_document(
+    doc_id: String,
+    name: String,
+    dimensions: CanvasDimensions,
+    color_mode: CanvasColorMode,
+    background_hex: &str,
+    default_tone_frequency: f32,
+) -> DocumentMetaSnapshot {
+    let docs = documents_handle();
+    let snap = {
+        let mut mgr = docs.write();
+        let snap = mgr.create_document(
+            doc_id,
+            name,
+            dimensions,
+            color_mode,
+            background_hex,
+            default_tone_frequency,
+        );
+        let _ = mgr.enforce_memory_budget();
+        snap
+    };
+    native_engine::sync_active_document();
+    snap
+}
+
+/// Opens a `.ink`, `.clip`/`.csp`/`.lip`, or `.psd`/`.psb` file directly from raw bytes into
+/// Rust `DocumentManager` without sending any full-res pixel arrays across IPC.
+pub fn open_document_from_bytes(
+    doc_id: String,
+    file_name: String,
+    bytes: &[u8],
+) -> Result<OpenNativeDocumentResult, String> {
+    let lower = file_name.to_ascii_lowercase();
+    let max_history = documents_handle().read().budget_config().max_history_steps;
+
+    let (doc, preview_data_url, source_format) = if lower.ends_with(".clip")
+        || lower.ends_with(".csp")
+        || lower.ends_with(".lip")
+    {
+        let assembled = clip_parser::parse_clip_assembled(bytes)?;
+        let (doc, preview) = hydrate_assembled_document(assembled, doc_id, file_name, max_history);
+        (doc, preview, "clip".to_string())
+    } else if lower.ends_with(".psd") || lower.ends_with(".psb") {
+        let assembled = psd_parser::parse_psd_assembled(bytes)?;
+        let (doc, preview) = hydrate_assembled_document(assembled, doc_id, file_name, max_history);
+        (doc, preview, "psd".to_string())
+    } else {
+        // Default: InkStudio `.ink` v2 ZIP archive (parallel decode directly into SparseLayerGrid)
+        let doc = parse_ink_document(bytes, doc_id, &file_name, max_history)?;
+        let preview = doc.preview_data_url.clone();
+        (doc, preview, "ink".to_string())
+    };
+
+    let docs = documents_handle();
+    let meta = {
+        let mut mgr = docs.write();
+        let meta = mgr.insert_and_activate(doc);
+        let _ = mgr.enforce_memory_budget();
+        meta
+    };
+    native_engine::sync_active_document();
+
+    Ok(OpenNativeDocumentResult {
+        doc: meta,
+        preview_data_url,
+        source_format,
+    })
+}
+
+/// Serializes an open Rust document directly into `.ink` v2 ZIP bytes (parallelized with Rayon).
+pub fn serialize_document_ink(doc_id: &str) -> Result<SerializedInkResult, String> {
+    let docs = documents_handle();
+    let mgr = docs.read();
+    let scratch = mgr.scratch_backend();
+    let doc = mgr
+        .get_document(doc_id)
+        .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+    serialize_ink_document(doc, 1, Some(scratch.as_ref()))
+}
+
+pub fn switch_document(doc_id: &str) -> Result<DocumentMetaSnapshot, String> {
+    let docs = documents_handle();
+    let snap = {
+        let mut mgr = docs.write();
+        mgr.switch_document(doc_id)?
+    };
+    native_engine::sync_active_document();
+    Ok(snap)
+}
+
+pub fn close_document(doc_id: &str) -> bool {
+    let docs = documents_handle();
+    let removed = {
+        let mut mgr = docs.write();
+        mgr.close_document(doc_id)
+    };
+    native_engine::sync_active_document();
+    removed
+}
+
+pub fn get_document_state(doc_id: Option<&str>) -> Option<DocumentMetaSnapshot> {
+    let docs = documents_handle();
+    let mgr = docs.read();
+    let doc = match doc_id {
+        Some(id) => mgr.get_document(id),
+        None => mgr.active_document(),
+    }?;
+    Some(doc.snapshot_meta())
+}
+
+pub fn add_layer(
+    doc_id: &str,
+    meta: LayerNodeMeta,
+    insert_index: Option<usize>,
+    record_history: bool,
+) -> Result<DocumentMetaSnapshot, String> {
+    let docs = documents_handle();
+    let snap = {
+        let mut mgr = docs.write();
+        let doc = mgr
+            .get_document_mut(doc_id)
+            .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+        doc.add_layer(meta, insert_index, true, record_history);
+        doc.snapshot_meta()
+    };
+    native_engine::sync_active_document();
+    Ok(snap)
+}
+
+pub fn delete_layer(
+    doc_id: &str,
+    layer_id: &str,
+    record_history: bool,
+) -> Result<DocumentMetaSnapshot, String> {
+    let docs = documents_handle();
+    let snap = {
+        let mut mgr = docs.write();
+        let doc = mgr
+            .get_document_mut(doc_id)
+            .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+        doc.delete_layer(layer_id, record_history)?;
+        doc.snapshot_meta()
+    };
+    native_engine::sync_active_document();
+    Ok(snap)
+}
+
+pub fn duplicate_layer(
+    doc_id: &str,
+    source_layer_id: &str,
+    new_layer_id: String,
+    record_history: bool,
+) -> Result<DocumentMetaSnapshot, String> {
+    let docs = documents_handle();
+    let snap = {
+        let mut mgr = docs.write();
+        let doc = mgr
+            .get_document_mut(doc_id)
+            .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+        doc.duplicate_layer(source_layer_id, new_layer_id, record_history)?;
+        doc.snapshot_meta()
+    };
+    native_engine::sync_active_document();
+    Ok(snap)
+}
+
+pub fn reorder_layers(
+    doc_id: &str,
+    ordered_ids: &[String],
+    parent_overrides: Option<&HashMap<String, Option<String>>>,
+    record_history: bool,
+) -> Result<DocumentMetaSnapshot, String> {
+    let docs = documents_handle();
+    let snap = {
+        let mut mgr = docs.write();
+        let doc = mgr
+            .get_document_mut(doc_id)
+            .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+        doc.reorder_layers(ordered_ids, parent_overrides, record_history)?;
+        doc.snapshot_meta()
+    };
+    native_engine::sync_active_document();
+    Ok(snap)
+}
+
+pub fn update_layer(
+    doc_id: &str,
+    layer_id: &str,
+    patch: LayerPropsPatch,
+) -> Result<DocumentMetaSnapshot, String> {
+    let docs = documents_handle();
+    let snap = {
+        let mut mgr = docs.write();
+        let scratch = Arc::clone(mgr.scratch_backend());
+        let doc = mgr
+            .get_document_mut(doc_id)
+            .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+        doc.update_layer_props(layer_id, patch, Some(scratch.as_ref()))?;
+        doc.snapshot_meta()
+    };
+    native_engine::sync_active_document();
+    Ok(snap)
+}
+
+pub fn sync_layers(
+    doc_id: &str,
+    layers: Vec<LayerNodeMeta>,
+    active_layer_id: Option<String>,
+) -> Result<DocumentMetaSnapshot, String> {
+    let docs = documents_handle();
+    let snap = {
+        let mut mgr = docs.write();
+        let doc = mgr
+            .get_document_mut(doc_id)
+            .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+        doc.sync_layers_metadata(layers, active_layer_id);
+        doc.snapshot_meta()
+    };
+    native_engine::sync_active_document();
+    Ok(snap)
+}
+
+pub fn clear_layer(
+    doc_id: &str,
+    layer_id: &str,
+    record_history: bool,
+) -> Result<DocumentMetaSnapshot, String> {
+    let docs = documents_handle();
+    let snap = {
+        let mut mgr = docs.write();
+        let doc = mgr
+            .get_document_mut(doc_id)
+            .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+        doc.clear_layer(layer_id, record_history)?;
+        doc.snapshot_meta()
+    };
+    native_engine::sync_active_document();
+    Ok(snap)
+}
+
+pub fn merge_down(doc_id: &str, src_layer_id: &str) -> Result<DocumentMetaSnapshot, String> {
+    let docs = documents_handle();
+    let snap = {
+        let mut mgr = docs.write();
+        let scratch = Arc::clone(mgr.scratch_backend());
+        let doc = mgr
+            .get_document_mut(doc_id)
+            .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+        doc.merge_down(src_layer_id, Some(scratch.as_ref()))?;
+        doc.snapshot_meta()
+    };
+    native_engine::sync_active_document();
+    Ok(snap)
+}
+
+pub fn merge_folder(
+    doc_id: &str,
+    folder_id: &str,
+    new_layer_id: String,
+) -> Result<DocumentMetaSnapshot, String> {
+    let docs = documents_handle();
+    let snap = {
+        let mut mgr = docs.write();
+        let scratch = Arc::clone(mgr.scratch_backend());
+        let doc = mgr
+            .get_document_mut(doc_id)
+            .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+        doc.merge_folder(folder_id, new_layer_id, Some(scratch.as_ref()))?;
+        doc.snapshot_meta()
+    };
+    native_engine::sync_active_document();
+    Ok(snap)
+}
+
+pub fn add_mask(
+    doc_id: &str,
+    layer_id: &str,
+    default_value: u8,
+    record_history: bool,
+) -> Result<DocumentMetaSnapshot, String> {
+    let docs = documents_handle();
+    let snap = {
+        let mut mgr = docs.write();
+        let doc = mgr
+            .get_document_mut(doc_id)
+            .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+        doc.add_layer_mask(layer_id, default_value, record_history)?;
+        doc.snapshot_meta()
+    };
+    native_engine::sync_active_document();
+    Ok(snap)
+}
+
+pub fn remove_mask(
+    doc_id: &str,
+    layer_id: &str,
+    apply_to_raster: bool,
+    record_history: bool,
+) -> Result<DocumentMetaSnapshot, String> {
+    let docs = documents_handle();
+    let snap = {
+        let mut mgr = docs.write();
+        let scratch = Arc::clone(mgr.scratch_backend());
+        let doc = mgr
+            .get_document_mut(doc_id)
+            .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+        doc.remove_layer_mask(layer_id, apply_to_raster, record_history, Some(scratch.as_ref()))?;
+        doc.snapshot_meta()
+    };
+    native_engine::sync_active_document();
+    Ok(snap)
+}
+
+pub fn resize_canvas(
+    doc_id: &str,
+    new_dims: CanvasDimensions,
+    offset_x: i32,
+    offset_y: i32,
+    scale_content: bool,
+    bg_hex: &str,
+    record_history: bool,
+) -> Result<DocumentMetaSnapshot, String> {
+    let docs = documents_handle();
+    let snap = {
+        let mut mgr = docs.write();
+        let scratch = Arc::clone(mgr.scratch_backend());
+        let doc = mgr
+            .get_document_mut(doc_id)
+            .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+        doc.resize_canvas(
+            new_dims,
+            offset_x,
+            offset_y,
+            scale_content,
+            bg_hex,
+            record_history,
+            Some(scratch.as_ref()),
+        )?;
+        let _ = mgr.enforce_memory_budget();
+        mgr.get_document(doc_id)
+            .ok_or_else(|| format!("Document not found: {doc_id}"))?
+            .snapshot_meta()
+    };
+    native_engine::sync_active_document();
+    Ok(snap)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ingest_dirty_rect(
+    doc_id: &str,
+    layer_id: &str,
+    rect: RectI32,
+    bytes: &[u8],
+    is_mask: bool,
+    record_history: bool,
+    action_type: &str,
+    label: &str,
+    peer_id: Option<String>,
+    stroke_id: Option<String>,
+) -> Result<DocumentMetaSnapshot, String> {
+    let docs = documents_handle();
+    let snap = {
+        let mut mgr = docs.write();
+        let scratch = Arc::clone(mgr.scratch_backend());
+        let doc = mgr
+            .get_document_mut(doc_id)
+            .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+        doc.ingest_dirty_rect(
+            layer_id,
+            rect,
+            bytes,
+            is_mask,
+            record_history,
+            action_type,
+            label,
+            peer_id,
+            stroke_id,
+            Some(scratch.as_ref()),
+        )?;
+        let _ = mgr.enforce_memory_budget();
+        mgr.get_document(doc_id)
+            .ok_or_else(|| format!("Document not found: {doc_id}"))?
+            .snapshot_meta()
+    };
+    native_engine::sync_active_document();
+    Ok(snap)
+}
+
+pub fn undo(doc_id: &str) -> Result<NativeHistoryMutationResult, String> {
+    let docs = documents_handle();
+    let res = {
+        let mut mgr = docs.write();
+        let doc = mgr
+            .get_document_mut(doc_id)
+            .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+        let change = doc.undo();
+        NativeHistoryMutationResult {
+            doc: doc.snapshot_meta(),
+            dimensions_changed: change.dimensions_changed,
+            layers_changed: change.layers_changed,
+            changed_layer_ids: change.changed_layer_ids.into_iter().collect(),
+            document_state_delta: change.document_state_delta,
+            selective_outcome: None,
+        }
+    };
+    native_engine::sync_active_document();
+    Ok(res)
+}
+
+pub fn redo(doc_id: &str) -> Result<NativeHistoryMutationResult, String> {
+    let docs = documents_handle();
+    let res = {
+        let mut mgr = docs.write();
+        let doc = mgr
+            .get_document_mut(doc_id)
+            .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+        let change = doc.redo();
+        NativeHistoryMutationResult {
+            doc: doc.snapshot_meta(),
+            dimensions_changed: change.dimensions_changed,
+            layers_changed: change.layers_changed,
+            changed_layer_ids: change.changed_layer_ids.into_iter().collect(),
+            document_state_delta: change.document_state_delta,
+            selective_outcome: None,
+        }
+    };
+    native_engine::sync_active_document();
+    Ok(res)
+}
+
+pub fn jump_history(doc_id: &str, target_index: usize) -> Result<NativeHistoryMutationResult, String> {
+    let docs = documents_handle();
+    let res = {
+        let mut mgr = docs.write();
+        let doc = mgr
+            .get_document_mut(doc_id)
+            .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+        let change = doc.jump_to_history(target_index);
+        NativeHistoryMutationResult {
+            doc: doc.snapshot_meta(),
+            dimensions_changed: change.dimensions_changed,
+            layers_changed: change.layers_changed,
+            changed_layer_ids: change.changed_layer_ids.into_iter().collect(),
+            document_state_delta: change.document_state_delta,
+            selective_outcome: None,
+        }
+    };
+    native_engine::sync_active_document();
+    Ok(res)
+}
+
+pub fn selective_undo(
+    doc_id: &str,
+    peer_id: Option<&str>,
+    stroke_id: Option<&str>,
+) -> Result<NativeHistoryMutationResult, String> {
+    let docs = documents_handle();
+    let res = {
+        let mut mgr = docs.write();
+        let doc = mgr
+            .get_document_mut(doc_id)
+            .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+        let outcome = doc.selective_undo(peer_id, stroke_id);
+        let changed = outcome.layer_id.clone().into_iter().collect();
+        NativeHistoryMutationResult {
+            doc: doc.snapshot_meta(),
+            dimensions_changed: false,
+            layers_changed: false,
+            changed_layer_ids: changed,
+            document_state_delta: None,
+            selective_outcome: Some(outcome),
+        }
+    };
+    native_engine::sync_active_document();
+    Ok(res)
+}
+
+pub fn selective_redo(
+    doc_id: &str,
+    peer_id: Option<&str>,
+) -> Result<NativeHistoryMutationResult, String> {
+    let docs = documents_handle();
+    let res = {
+        let mut mgr = docs.write();
+        let doc = mgr
+            .get_document_mut(doc_id)
+            .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+        let outcome = doc.selective_redo(peer_id);
+        let changed = outcome.layer_id.clone().into_iter().collect();
+        NativeHistoryMutationResult {
+            doc: doc.snapshot_meta(),
+            dimensions_changed: false,
+            layers_changed: false,
+            changed_layer_ids: changed,
+            document_state_delta: None,
+            selective_outcome: Some(outcome),
+        }
+    };
+    native_engine::sync_active_document();
+    Ok(res)
+}
+
+pub fn push_history_meta(
+    doc_id: &str,
+    action_type: String,
+    label: String,
+    layer_id: Option<String>,
+    document_state_delta: Option<serde_json::Value>,
+    _coalesce_key: Option<String>,
+) -> Result<HistoryStateSnapshot, String> {
+    let docs = documents_handle();
+    let mut mgr = docs.write();
+    let doc = mgr
+        .get_document_mut(doc_id)
+        .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let entry = ink_engine::history::HistoryEntry {
+        meta: HistoryItemMeta {
+            id: format!("hist-{now}"),
+            action_type,
+            label,
+            timestamp: now,
+            time_formatted: String::new(),
+            thumbnail_url: String::new(),
+            layer_id,
+            undone: false,
+        },
+        tile_deltas: Vec::new(),
+        layer_tree_delta: None,
+        canvas_resize_delta: None,
+        document_state_delta,
+        peer_id: None,
+        stroke_id: None,
+        is_mask_edit: false,
+    };
+    doc.history.push(entry);
+    Ok(doc.history.snapshot())
+}
+
+pub fn get_history(doc_id: &str) -> Result<HistoryStateSnapshot, String> {
+    let docs = documents_handle();
+    let mgr = docs.read();
+    let doc = mgr
+        .get_document(doc_id)
+        .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+    Ok(doc.history.snapshot())
+}
+
+pub fn reset_history(doc_id: &str, label: Option<String>) -> Result<HistoryStateSnapshot, String> {
+    let docs = documents_handle();
+    let mut mgr = docs.write();
+    let doc = mgr
+        .get_document_mut(doc_id)
+        .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+    let initial_label = label.unwrap_or_else(|| "Initial State".to_string());
+    let active_id = doc.active_layer_id.clone();
+    doc.history
+        .reset_with_initial(initial_label, active_id, String::new());
+    Ok(doc.history.snapshot())
+}
+
+fn attach_gpu_pool_stats(mut stats: MemoryStats) -> MemoryStats {
+    let pool = native_engine::gpu_pool_stats();
+    if pool.slots_capacity > 0 {
+        stats.vram_used_bytes = pool.used_bytes;
+        stats.vram_budget_bytes = pool.capacity_bytes;
+        stats.vram_slots_used = pool.slots_used;
+        stats.vram_slots_capacity = pool.slots_capacity;
+    }
+    stats
+}
+
+pub fn get_memory_stats() -> MemoryStats {
+    let docs = documents_handle();
+    let mgr = docs.read();
+    attach_gpu_pool_stats(mgr.memory_stats())
+}
+
+pub fn set_memory_budget(input: NativeMemoryBudgetInput) -> Result<MemoryStats, String> {
+    let docs = documents_handle();
+    let mut vram_to_apply: Option<u64> = None;
+    let stats = {
+        let mut mgr = docs.write();
+        let mut cfg = mgr.budget_config();
+        if let Some(ram_mb) = input.ram_budget_mb {
+            cfg.ram_budget_bytes = ram_mb.clamp(64, 32768) * 1024 * 1024;
+        }
+        if let Some(vram_mb) = input.vram_budget_mb {
+            let vbytes = vram_mb.clamp(64, 8192) * 1024 * 1024;
+            cfg.vram_budget_bytes = vbytes;
+            vram_to_apply = Some(vbytes);
+        }
+        if let Some(steps) = input.max_history_steps {
+            cfg.max_history_steps = steps.clamp(10, 1000);
+        }
+        if let Some(offload) = input.offload_inactive_tabs {
+            cfg.offload_inactive_tabs = offload;
+        }
+        mgr.set_memory_budget(cfg)?
+    };
+    if let Some(vbytes) = vram_to_apply {
+        native_engine::set_vram_budget(vbytes);
+    }
+    Ok(attach_gpu_pool_stats(stats))
+}
+
+pub fn purge_memory() -> Result<MemoryStats, String> {
+    native_engine::flush_gpu_pool();
+    let docs = documents_handle();
+    let mut mgr = docs.write();
+    let outcome = mgr.purge_memory(false)?;
+    Ok(attach_gpu_pool_stats(outcome.stats))
+}
+
+/// Generates 64x64 layer & mask thumbnails asynchronously in a Rayon worker and emits
+/// `native-engine://thumbnails` back to React (never blocking the main UI or GPU thread).
+pub fn spawn_thumbnail_generation(
+    app: tauri::AppHandle,
+    doc_id: String,
+    layer_ids: Vec<String>,
+) {
+    tokio::task::spawn_blocking(move || {
+        let docs = documents_handle();
+        let updates: Vec<ThumbnailUpdate> = {
+            let mgr = docs.read();
+            let scratch = mgr.scratch_backend();
+            let Some(doc) = mgr.get_document(&doc_id) else {
+                return;
+            };
+            let target_ids: Vec<String> = if layer_ids.is_empty() {
+                doc.layers
+                    .iter()
+                    .filter(|l| l.meta.layer_type.has_tiles() || l.grid.has_mask)
+                    .map(|l| l.meta.id.clone())
+                    .collect()
+            } else {
+                layer_ids
+            };
+            let dims = doc.dimensions;
+            target_ids
+                .into_par_iter()
+                .filter_map(|lid| {
+                    let node = doc.layer(&lid)?;
+                    let thumb = if node.meta.layer_type.has_tiles() {
+                        render_layer_thumb_url(node, dims.width, dims.height, Some(scratch.as_ref()))
+                    } else {
+                        None
+                    };
+                    let mask_thumb = if node.grid.has_mask {
+                        render_mask_thumb_url(node, dims.width, dims.height, Some(scratch.as_ref()))
+                    } else {
+                        None
+                    };
+                    if thumb.is_none() && mask_thumb.is_none() {
+                        return None;
+                    }
+                    Some(ThumbnailUpdate {
+                        layer_id: lid,
+                        thumbnail_url: thumb,
+                        mask_thumbnail_url: mask_thumb,
+                    })
+                })
+                .collect()
+        };
+
+        if updates.is_empty() {
+            return;
+        }
+        // Cache thumbnails on Document metadata as well
+        {
+            let mut mgr = docs.write();
+            if let Some(doc) = mgr.get_document_mut(&doc_id) {
+                for u in &updates {
+                    if let Some(node) = doc.layer_mut(&u.layer_id) {
+                        if let Some(ref url) = u.thumbnail_url {
+                            node.meta.thumbnail_url = Some(url.clone());
+                        }
+                        if let Some(ref murl) = u.mask_thumbnail_url {
+                            node.meta.mask_thumbnail_url = Some(murl.clone());
+                        }
+                    }
+                }
+            }
+        }
+        let _ = app.emit(
+            native_engine::EVENT_THUMBNAILS,
+            native_engine::NativeThumbnailsEventPayload { doc_id, updates },
+        );
+    });
+}
+
+/// Renders a downscaled flattened PNG directly from the Rust `Document` and persists it
+/// directly into `src-tauri/src/timelapse.rs` (zero JS pixel transfer!).
+pub async fn capture_timelapse_frame(
+    app: &tauri::AppHandle,
+    doc_id: String,
+    session_id: String,
+    frame_index: u32,
+    max_dim: u32,
+    capture_area: Option<String>,
+) -> Result<NativeTimelapseCaptureResult, String> {
+    let clamped_dim = max_dim.clamp(256, 3840);
+    let (w, h, png_bytes) =
+        tokio::task::spawn_blocking(move || -> Result<(u32, u32, Vec<u8>), String> {
+            let docs = documents_handle();
+            let mgr = docs.read();
+            let scratch = mgr.scratch_backend();
+            let doc = mgr
+                .get_document(&doc_id)
+                .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+            doc.render_flattened_png(clamped_dim, true, Some(scratch.as_ref()))
+        })
+        .await
+        .map_err(|e| format!("Timelapse capture worker failed: {e}"))??;
+
+    let bytes_len = png_bytes.len();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+
+    timelapse::write_frame(
+        app,
+        &session_id,
+        frame_index,
+        "png",
+        &png_bytes,
+        Some(timelapse::FrameWriteMeta {
+            timestamp: now_ms,
+            width: w,
+            height: h,
+            capture_area,
+        }),
+    )
+    .await?;
+
+    Ok(NativeTimelapseCaptureResult {
+        width: w,
+        height: h,
+        bytes: bytes_len,
+        frame_index,
+    })
+}
+
+/// Writes an atomic crash-recovery checkpoint (`INKG v1` base snapshot + manifest + PNG thumbnail)
+/// directly from the Rust `Document` into `src-tauri/src/recovery.rs` (zero JS pixel IPC!).
+pub async fn recovery_checkpoint_document(
+    app: &tauri::AppHandle,
+    doc_id: String,
+    session_id: String,
+    manifest_override: Option<String>,
+) -> Result<NativeRecoveryCheckpointResult, String> {
+    let (generated_manifest, snapshot_bytes, thumb_png) =
+        tokio::task::spawn_blocking(move || -> Result<(String, Vec<u8>, Vec<u8>), String> {
+            let docs = documents_handle();
+            let mgr = docs.read();
+            let scratch = mgr.scratch_backend();
+            let doc = mgr
+                .get_document(&doc_id)
+                .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+            encode_document_checkpoint(doc, Some(scratch.as_ref()))
+        })
+        .await
+        .map_err(|e| format!("Recovery checkpoint worker failed: {e}"))??;
+
+    let manifest_json = manifest_override
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(generated_manifest);
+    let snap_len = snapshot_bytes.len();
+    let thumb_len = thumb_png.len();
+
+    recovery::checkpoint(
+        app,
+        &session_id,
+        &snapshot_bytes,
+        &manifest_json,
+        &thumb_png,
+    )
+    .await?;
+
+    Ok(NativeRecoveryCheckpointResult {
+        snapshot_bytes: snap_len,
+        thumbnail_bytes: thumb_len,
+    })
+}
+
+/// Restores a crashed recovery session directly in Rust (replaying `INKG v1` base snapshot +
+/// `TD v1` WAL frames straight into `DocumentManager`) and returns compact metadata to React!
+pub async fn recovery_restore_document(
+    app: &tauri::AppHandle,
+    session_id: String,
+    doc_id: String,
+) -> Result<DocumentMetaSnapshot, String> {
+    let replay = recovery::load_session_data(app, &session_id).await?;
+    let max_history = documents_handle().read().budget_config().max_history_steps;
+
+    let doc = tokio::task::spawn_blocking(move || -> Result<Document, String> {
+        let wal_entries: Vec<WalRawEntry> = replay
+            .wal_entries
+            .into_iter()
+            .map(|w| WalRawEntry {
+                entry_type: w.entry_type,
+                payload: w.payload,
+            })
+            .collect();
+        let (mut doc, _strokes, _mutations) = replay_recovery_into_document(
+            doc_id,
+            &replay.manifest_json,
+            replay.base_snapshot.as_deref(),
+            &wal_entries,
+            max_history,
+        )?;
+
+        // Refresh 64x64 thumbnails in parallel
+        let dims = doc.dimensions;
+        doc.layers.par_iter_mut().for_each(|node| {
+            if node.meta.layer_type.has_tiles() && !node.grid.tiles.is_empty() {
+                node.meta.thumbnail_url =
+                    render_layer_thumb_url(node, dims.width, dims.height, None);
+            }
+            if node.grid.has_mask {
+                node.meta.mask_thumbnail_url =
+                    render_mask_thumb_url(node, dims.width, dims.height, None);
+            }
+        });
+        Ok(doc)
+    })
+    .await
+    .map_err(|e| format!("Recovery restore worker failed: {e}"))??;
+
+    let docs = documents_handle();
+    let snap = {
+        let mut mgr = docs.write();
+        mgr.insert_and_activate(doc)
+    };
+    native_engine::sync_active_document();
+    Ok(snap)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_tauri_scratch_disk_backend_in_process_roundtrip() {
+        let backend = TauriScratchDiskBackend;
+        let session = format!(
+            "ink_engine_inproc_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        backend.init_session(&session).expect("init_session failed");
+
+        let tile_payload: Vec<u8> = (0..65536).map(|i| ((i * 7) & 0xff) as u8).collect();
+        let written = backend
+            .write_tiles(
+                &session,
+                vec![ScratchTileWrite {
+                    layer_key: "layer-alpha".to_string(),
+                    tx: 3,
+                    ty: -2,
+                    data: tile_payload.clone(),
+                }],
+            )
+            .expect("write_tiles failed");
+        assert_eq!(written, 1);
+
+        let loaded = backend
+            .read_tile(&session, "layer-alpha", 3, -2)
+            .expect("read_tile failed");
+        assert_eq!(loaded, tile_payload);
+
+        backend
+            .clear_session(&session)
+            .expect("clear_session failed");
+    }
+
+    #[test]
+    fn test_zero_copy_psd_to_ink_engine_hydration_and_ink_roundtrip() {
+        // Minimal 8x2 1-bit Bitmap PSD (bit 1 = black, bit 0 = white)
+        let mut psd = Vec::new();
+        psd.extend_from_slice(b"8BPS");
+        psd.extend_from_slice(&1u16.to_be_bytes());
+        psd.extend_from_slice(&[0u8; 6]);
+        psd.extend_from_slice(&1u16.to_be_bytes());
+        psd.extend_from_slice(&2u32.to_be_bytes()); // height
+        psd.extend_from_slice(&8u32.to_be_bytes()); // width
+        psd.extend_from_slice(&1u16.to_be_bytes()); // 1-bit
+        psd.extend_from_slice(&0u16.to_be_bytes()); // Bitmap
+        psd.extend_from_slice(&0u32.to_be_bytes());
+        psd.extend_from_slice(&0u32.to_be_bytes());
+        psd.extend_from_slice(&0u32.to_be_bytes());
+        psd.extend_from_slice(&0u16.to_be_bytes()); // raw
+        psd.push(0b1000_0000);
+        psd.push(0b0100_0000);
+
+        let assembled = psd_parser::parse_psd_assembled(&psd).expect("parse_psd_assembled failed");
+        let (doc, _preview) = hydrate_assembled_document(assembled, "doc-psd-test", "Manga.psd", 50);
+
+        assert_eq!(doc.dimensions.width, 8);
+        assert_eq!(doc.dimensions.height, 2);
+        assert_eq!(doc.color_mode, CanvasColorMode::Grayscale);
+        assert_eq!(doc.layers.len(), 1);
+        assert!(doc.layers[0].meta.thumbnail_url.is_some());
+
+        // Verify exact pixels directly in Rust SparseLayerGrid
+        let rgba = doc.layers[0]
+            .grid
+            .read_rgba8_rect(RectI32::new(0, 0, 8, 2), false, None)
+            .expect("read_rgba8_rect failed");
+        assert_eq!(&rgba[0..4], &[0, 0, 0, 255]); // (0, 0) black
+        assert_eq!(&rgba[4..8], &[255, 255, 255, 255]); // (1, 0) white
+        assert_eq!(&rgba[(8 + 1) * 4..(8 + 1) * 4 + 4], &[0, 0, 0, 255]); // (1, 1) black
+
+        // Round-trip save directly from Rust into `.ink` v2 ZIP and reload
+        let saved = serialize_ink_document(&doc, 1, None).expect("serialize_ink_document failed");
+        assert!(saved.preview_png.is_some());
+        let reloaded = parse_ink_document(&saved.bytes, "doc-psd-reloaded", "Manga.ink", 50)
+            .expect("parse_ink_document failed");
+        assert!(reloaded.preview_data_url.is_some());
+        let reloaded_rgba = reloaded.layers[0]
+            .grid
+            .read_rgba8_rect(RectI32::new(0, 0, 8, 2), false, None)
+            .expect("reloaded read failed");
+        assert_eq!(reloaded_rgba, rgba);
+    }
+
+    #[test]
+    fn test_zero_copy_clip_to_ink_engine_hydration_and_ink_roundtrip() {
+        let clip_bytes = crate::clip_parser::tests::build_synthetic_clip_fixture();
+        let assembled =
+            clip_parser::parse_clip_assembled(&clip_bytes).expect("parse_clip_assembled failed");
+        let (doc, _preview) =
+            hydrate_assembled_document(assembled, "doc-clip-test", "Synthetic.clip", 50);
+
+        assert_eq!(doc.dimensions.width, 512);
+        assert_eq!(doc.dimensions.height, 256);
+        assert_eq!(doc.dimensions.dpi, 600);
+        assert_eq!(doc.layers.len(), 2);
+        assert_eq!(doc.layers[0].meta.name, "Ink");
+        assert_eq!(doc.layers[0].meta.blend_mode, BlendMode::Multiply);
+        assert_eq!(doc.layers[0].meta.alpha_locked, Some(true));
+        assert_eq!(doc.layers[0].meta.clipped, Some(true));
+        assert!(doc.layers[0].meta.thumbnail_url.is_some());
+        assert_eq!(doc.layers[1].meta.name, "Paper");
+
+        // Exact pixel at (3, 5) hydrated directly into Rust SparseLayerGrid without INKD IPC!
+        let px = doc.layers[0]
+            .grid
+            .read_rgba8_rect(RectI32::new(3, 5, 1, 1), false, None)
+            .expect("read_rgba8_rect failed");
+        assert_eq!(px, [240, 20, 10, 200]);
+
+        // Paper layer uses zero-allocation SolidColor tiles
+        let paper_px = doc.layers[1]
+            .grid
+            .read_rgba8_rect(RectI32::new(100, 100, 1, 1), false, None)
+            .expect("paper read failed");
+        assert_eq!(paper_px, [255, 255, 255, 255]);
+
+        // Round-trip save directly from Rust into `.ink` v2 ZIP and reload
+        let saved = serialize_ink_document(&doc, 1, None).expect("serialize_ink_document failed");
+        let reloaded = parse_ink_document(&saved.bytes, "doc-clip-reloaded", "Synthetic.ink", 50)
+            .expect("parse_ink_document failed");
+        assert_eq!(reloaded.layers.len(), 2);
+        let reloaded_px = reloaded.layers[0]
+            .grid
+            .read_rgba8_rect(RectI32::new(3, 5, 1, 1), false, None)
+            .expect("reloaded read failed");
+        assert_eq!(reloaded_px, [240, 20, 10, 200]);
+    }
+}

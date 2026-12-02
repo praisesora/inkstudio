@@ -24,6 +24,7 @@ import {
 import { deflateAsync } from '../utils/asyncCompression';
 import { documentStore } from '../utils/documentStore';
 import { artworkTimeTracker } from '../utils/artworkTimeTracker';
+import { isNativeCanvasActive, nativeRecoveryCheckpoint } from '../utils/nativeEngineBridge';
 
 export const WAL_MAGIC_BYTES = new Uint8Array([0x49, 0x4e, 0x4b, 0x57]); // 'INKW'
 export const WAL_ENTRY_STROKE_TILE_DELTA = 1;
@@ -656,6 +657,21 @@ class RecoveryService {
     let abortedByActivity = false;
 
     try {
+      // Phase 2 Native Rust path: serialize INKG v1 snapshot + PNG thumbnail entirely in Rust (zero JS pixel IPC)
+      if (isNativeCanvasActive()) {
+        const rawManifest = this.manifestProvider?.() || null;
+        const safeManifest = rawManifest
+          ? {
+              ...rawManifest,
+              layers: this.stripLayerTransientFields(rawManifest.layers),
+            }
+          : null;
+        const manifestJson = safeManifest ? JSON.stringify(safeManifest) : undefined;
+        await nativeRecoveryCheckpoint(activeId, activeId, manifestJson);
+        this.dirtySinceCheckpoint = false;
+        return;
+      }
+
       // Wait for any in-flight WAL appends before capturing baseline + truncating WAL
       await this.walQueue;
       if (shouldAbort()) {

@@ -232,6 +232,7 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
   return (
     <div
       ref={timelineRootRef}
+      data-native-occluder="true"
       tabIndex={-1}
       className="absolute inset-x-0 bottom-0 z-40 bg-ui-panel border-t border-ui-default shadow-ui-floating flex flex-col select-none text-xs text-ui-primary outline-none"
     >

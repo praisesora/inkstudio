@@ -1,0 +1,27 @@
+[package]
+name = "ink-engine"
+version = "0.1.0"
+edition = "2021"
+description = "Decoupled native Windows wgpu (DX12) digital painting engine for InkStudio"
+license = "GPL-3.0"
+
+[dependencies]
+bytemuck = { version = "1.21", features = ["derive"] }
+crc32fast = "1.5"
+crossbeam-channel = "0.5"
+flate2 = "1.0"
+half = "2.7"
+lz4_flex = "0.11"
+parking_lot = "0.12"
+pollster = "0.4"
+rayon = "1.10"
+rtrb = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "dx12", "wgsl"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_System_Performance",
+    "Win32_System_Threading",
+] }

@@ -13,6 +13,7 @@ import { useCompositorViewport } from './canvasArea/useCompositorViewport';
 import { useCanvasPointerHandlers } from './canvasArea/useCanvasPointerHandlers';
 import { CanvasArtboardOverlays } from './canvasArea/CanvasArtboardOverlays';
 import { CanvasViewportHud } from './canvasArea/CanvasViewportHud';
+import { useNativeEngineViewport } from '../hooks/useNativeEngineViewport';
 
 export { extractCoalescedEvents };
 
@@ -97,6 +98,37 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
 
   const artboardRef = useRef<HTMLDivElement | null>(null);
 
+  const isNativeBrushOrEraser = tool === 'brush' || tool === 'eraser';
+  const {
+    nativeActive,
+    diagnostics: nativeDiagnostics,
+    onClearNativeCanvas,
+  } = useNativeEngineViewport({
+    viewportRef,
+    navigation,
+    dimensions,
+    showCheckerboard,
+    hasOpenDocument,
+    tool,
+    brushSettings,
+    primaryColor,
+    isSquare: isNativeBrushOrEraser && brushSettings.preset === 'square-digital',
+    thicknessRatio: isNativeBrushOrEraser ? (brushSettings.thickness ?? 1.0) : 1.0,
+    thicknessVertical: Boolean(brushSettings.thicknessVertical && isNativeBrushOrEraser),
+    tipAngleDeg: isNativeBrushOrEraser ? (brushSettings.customTipAngle ?? 0) : 0,
+    isResizingBrush,
+    isSpaceDown,
+    isPanning,
+    isRotating,
+    isZoomDragging,
+    isRotateModifier,
+    pan: livePan,
+    zoom: liveZoom,
+    rotation: liveRotation,
+    flipX: liveFlipX,
+    flipY: liveFlipY,
+  });
+
   const {
     tipOutline,
     isCustomTip,
@@ -141,6 +173,7 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
     setQuickPalettePos,
     resizeOriginRef,
     resizeStartSettingsRef,
+    nativeCanvasActive: nativeActive,
   });
 
   const { viewportCanvasRef, compositorKey } = useCompositorViewport({
@@ -174,6 +207,7 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
     brushOpacity: brushSettings.opacity,
     colorMode,
     tileGrid,
+    nativeCanvasActive: nativeActive,
   });
 
   const {
@@ -212,6 +246,7 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
     onPointerDown,
     onPointerMove,
     onPointerUp,
+    nativeCanvasActive: nativeActive,
   });
 
   const cursorStyleBase = {
@@ -291,7 +326,7 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
           zoom={zoom}
         />
       )}
-      {/* Unified GPU Viewport Canvas (WebGL2 with Frustum Culling & Shaders, or Canvas 2D Software) */}
+      {/* Unified GPU Viewport Canvas (hidden when Native Windows DX12 DirectComposition visual is active underneath) */}
       <canvas
         key={compositorKey}
         ref={viewportCanvasRef}
@@ -299,7 +334,7 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
         style={{
           width: '100%',
           height: '100%',
-          display: 'block',
+          display: nativeActive ? 'none' : 'block',
         }}
       />
 
@@ -424,6 +459,9 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
         resizePreviewY={resizePreviewY}
         quickPalettePos={quickPalettePos}
         setQuickPalettePos={setQuickPalettePos}
+        nativeCanvasActive={nativeActive}
+        nativeDiagnostics={nativeDiagnostics}
+        onClearNativeCanvas={onClearNativeCanvas}
       />
     </main>
   );

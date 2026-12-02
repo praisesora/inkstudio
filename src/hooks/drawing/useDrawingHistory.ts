@@ -23,6 +23,24 @@ import { documentStore } from '../../utils/documentStore';
 import { performanceManager } from '../../utils/performanceManager';
 import { multiplayerService } from '../../services/multiplayerService';
 import { recoveryService } from '../../services/recoveryService';
+import {
+  clearNativeLayer,
+  fromNativeLayerNodeMeta,
+  isNativeCanvasActive,
+  nativeGetHistory,
+  nativeJumpHistory,
+  nativePushHistoryMeta,
+  nativeRedo,
+  nativeResetHistory,
+  nativeSelectiveRedo,
+  nativeSelectiveUndo,
+  nativeUndo,
+  NativeHistoryMutationResult,
+  NativeHistoryStateSnapshot,
+  requestNativeThumbnails,
+  subscribeNativeHistory,
+} from '../../utils/nativeEngineBridge';
+import { documentStoreActions } from '../../stores';
 import { renderVectorLayer } from '../../utils/vectorEngine';
 import { createCanvasThumbnail, formatTime, get2DContext } from '../../utils/canvasUtils';
 import { canEditLayer } from '../../utils/collabPermissions';
@@ -269,7 +287,59 @@ export function useDrawingHistory({
     );
   }, []);
 
+  const applyNativeHistorySnapshot = useCallback((snap: NativeHistoryStateSnapshot) => {
+    historyIndexRef.current = snap.index;
+    setHistoryIndex(snap.index);
+    setCanUndo(snap.canUndo);
+    setCanRedo(snap.canRedo);
+    setHistoryList(snap.items);
+  }, []);
+
+  const applyNativeMutationResult = useCallback(
+    (res: NativeHistoryMutationResult | null) => {
+      if (!res) return;
+      applyNativeHistorySnapshot(res.doc.history);
+      if (res.dimensionsChanged) {
+        dimensionsRef.current = res.doc.dimensions;
+        documentStoreActions.setDimensions(res.doc.dimensions, res.doc.id);
+      }
+      if (res.layersChanged) {
+        const hydrated = res.doc.layers.map(fromNativeLayerNodeMeta);
+        const prevLayers = layersRef.current ?? [];
+        const prevActive = activeLayerIdRef.current;
+        const nextActive = res.doc.activeLayerId ?? hydrated[0]?.id ?? '';
+        layersRef.current = hydrated;
+        if (nextActive) {
+          activeLayerIdRef.current = nextActive;
+        }
+        onApplyLayerTreeDeltaRef?.current?.(
+          {
+            beforeLayers: prevLayers,
+            afterLayers: hydrated,
+            beforeActiveLayerId: prevActive,
+            afterActiveLayerId: nextActive,
+          },
+          'redo'
+        );
+      }
+      if (res.changedLayerIds.length > 0) {
+        void requestNativeThumbnails(res.doc.id, res.changedLayerIds);
+      }
+    },
+    [activeLayerIdRef, applyNativeHistorySnapshot, dimensionsRef, layersRef, onApplyLayerTreeDeltaRef]
+  );
+
+  // Phase 2: Subscribe to live Rust CoW history updates (e.g. native DX12 brush stroke commits)
+  useEffect(() => {
+    return subscribeNativeHistory((ev) => {
+      if (!isNativeCanvasActive()) return;
+      if (activeSessionIdRef.current && ev.docId !== activeSessionIdRef.current) return;
+      applyNativeHistorySnapshot(ev.history);
+    });
+  }, [applyNativeHistorySnapshot]);
+
   const ensureInitialHistory = useCallback(() => {
+    if (isNativeCanvasActive()) return;
     if (historyRef.current.length === 0) {
       const now = Date.now();
       const targetLayerId = activeLayerIdRef.current;
@@ -318,11 +388,29 @@ export function useDrawingHistory({
       layerTreeDelta?: LayerTreeDelta,
       documentStateDelta?: DocumentStateDelta
     ) => {
+      const docId = activeSessionIdRef.current;
+      // Phase 2 Native Rust path: Rust owns all tile & layer CoW history — never duplicate pixel
+      // buffers or TileDeltas in JS RAM/UndoCacheManager. Only push compact document-state metadata.
+      if (isNativeCanvasActive() && docId) {
+        if (documentStateDelta && !explicitTileDeltas?.length && !layerTreeDelta) {
+          void nativePushHistoryMeta({
+            docId,
+            actionType,
+            label,
+            layerId: targetLayerId || null,
+            documentStateDelta,
+            coalesceKey: documentStateDelta.coalesceKey,
+          }).then((snap) => {
+            if (snap) applyNativeHistorySnapshot(snap);
+          });
+        }
+        return;
+      }
+
       ensureInitialHistory();
       const now = Date.now();
       const dims = dimensionsRef.current;
       const grid = activeTileGridRef.current;
-      const docId = activeSessionIdRef.current;
       const undoCache = activeUndoCacheRef.current;
 
       let tileDeltas = explicitTileDeltas;
@@ -831,6 +919,15 @@ export function useDrawingHistory({
       }
       lastStrokeEndRef.current = null;
 
+      const nativeDocId = isNativeCanvasActive() ? activeSessionIdRef.current : null;
+      if (nativeDocId) {
+        return nativeJumpHistory(nativeDocId, targetIndex)
+          .then((res) => applyNativeMutationResult(res))
+          .catch((err) => {
+            console.warn('[History] Native jumpToHistoryIndex failed:', err);
+          });
+      }
+
       // Fast synchronous path when no async history job is in flight and every touched step is
       // already resident in RAM (eliminates Ctrl+Z -> quick-draw race conditions).
       if (inFlightHistoryOpsRef.current === 0) {
@@ -953,13 +1050,20 @@ export function useDrawingHistory({
     if (isDrawingRef.current) {
       abortActiveStrokeRef.current();
     }
+    const nativeDocId = isNativeCanvasActive() ? activeSessionIdRef.current : null;
+    if (nativeDocId) {
+      void nativeUndo(nativeDocId)
+        .then((res) => applyNativeMutationResult(res))
+        .catch((err) => console.warn('[History] Native undo failed:', err));
+      return;
+    }
     const baseIndex =
       pendingTargetIndexRef.current !== null
         ? pendingTargetIndexRef.current
         : historyIndexRef.current;
     if (baseIndex <= 0) return;
     jumpToHistoryIndex(baseIndex - 1);
-  }, [abortActiveStrokeRef, flushPendingHistoryTasks, isDrawingRef, jumpToHistoryIndex]);
+  }, [abortActiveStrokeRef, applyNativeMutationResult, flushPendingHistoryTasks, isDrawingRef, jumpToHistoryIndex]);
 
   const selectiveUndo = useCallback(
     (
@@ -971,6 +1075,27 @@ export function useDrawingHistory({
         abortActiveStrokeRef.current();
       }
       lastStrokeEndRef.current = null;
+
+      const nativeDocId = isNativeCanvasActive() ? activeSessionIdRef.current : null;
+      if (nativeDocId) {
+        return nativeSelectiveUndo(nativeDocId, peerIdToUndo, strokeIdToUndo)
+          .then((res) => {
+            if (!res) return null;
+            applyNativeMutationResult(res);
+            const outcome = res.selectiveOutcome;
+            if (!outcome?.applied) return null;
+            return {
+              strokeId: outcome.strokeId ?? undefined,
+              layerId: outcome.layerId ?? activeLayerId,
+              hadContestedTiles: outcome.contestedTileCount > 0,
+              preservedPeerEdits: outcome.preservedPeerEdits,
+            };
+          })
+          .catch((err) => {
+            console.warn('[History] Native selectiveUndo failed:', err);
+            return null;
+          });
+      }
 
       let result: SelectiveUndoResult | null = null;
       const nextOp = historyQueueRef.current.then(async () => {
@@ -1276,6 +1401,27 @@ export function useDrawingHistory({
       }
       lastStrokeEndRef.current = null;
 
+      const nativeDocId = isNativeCanvasActive() ? activeSessionIdRef.current : null;
+      if (nativeDocId) {
+        return nativeSelectiveRedo(nativeDocId, peerIdToRedo)
+          .then((res) => {
+            if (!res) return null;
+            applyNativeMutationResult(res);
+            const outcome = res.selectiveOutcome;
+            if (!outcome?.applied) return null;
+            return {
+              strokeId: outcome.strokeId ?? undefined,
+              layerId: outcome.layerId ?? activeLayerId,
+              hadContestedTiles: outcome.contestedTileCount > 0,
+              preservedPeerEdits: outcome.preservedPeerEdits,
+            };
+          })
+          .catch((err) => {
+            console.warn('[History] Native selectiveRedo failed:', err);
+            return null;
+          });
+      }
+
       let result: SelectiveUndoResult | null = null;
       const nextOp = historyQueueRef.current.then(async () => {
         const isLocalRedo = !peerIdToRedo || peerIdToRedo === 'local';
@@ -1553,6 +1699,13 @@ export function useDrawingHistory({
     if (isDrawingRef.current) {
       abortActiveStrokeRef.current();
     }
+    const nativeDocId = isNativeCanvasActive() ? activeSessionIdRef.current : null;
+    if (nativeDocId) {
+      void nativeRedo(nativeDocId)
+        .then((res) => applyNativeMutationResult(res))
+        .catch((err) => console.warn('[History] Native redo failed:', err));
+      return;
+    }
     if (localRedoStackRef.current.length > 0) {
       void selectiveRedo('local');
       return;
@@ -1571,12 +1724,23 @@ export function useDrawingHistory({
       return;
     }
     jumpToHistoryIndex(baseIndex + 1);
-  }, [abortActiveStrokeRef, flushPendingHistoryTasks, isDrawingRef, jumpToHistoryIndex, selectiveRedo]);
+  }, [abortActiveStrokeRef, applyNativeMutationResult, flushPendingHistoryTasks, isDrawingRef, jumpToHistoryIndex, selectiveRedo]);
 
   const clearCanvas = useCallback(() => {
     if (!activeLayerId || activeLayerLocked) return;
     const dims = dimensionsRef.current;
     if (dims.width <= 0 || dims.height <= 0) return;
+
+    const nativeDocId = isNativeCanvasActive() ? activeSessionIdRef.current : null;
+    if (nativeDocId) {
+      void clearNativeLayer(nativeDocId, activeLayerId, true).then((snap) => {
+        if (snap) {
+          applyNativeHistorySnapshot(snap.history);
+          void requestNativeThumbnails(nativeDocId, [activeLayerId]);
+        }
+      });
+      return;
+    }
 
     const grid = activeTileGridRef.current;
     const activeLayer = layersRef.current?.find((l) => l.id === activeLayerId);
@@ -1635,6 +1799,14 @@ export function useDrawingHistory({
     (targetDocumentId?: string) => {
       flushPendingHistoryTasks();
       const docId = targetDocumentId ?? activeSessionIdRef.current;
+      if (isNativeCanvasActive() && docId) {
+        void nativeResetHistory(docId, t('New Document')).then((snap) => {
+          if (snap && (!targetDocumentId || targetDocumentId === activeSessionIdRef.current)) {
+            applyNativeHistorySnapshot(snap);
+          }
+        });
+        return;
+      }
       const sess = docId ? documentStore.getSession(docId) : null;
       const targetCache = sess ? sess.undoCache : activeUndoCacheRef.current;
       const targetGrid = sess ? sess.tileGrid : activeTileGridRef.current;
@@ -1722,6 +1894,14 @@ export function useDrawingHistory({
       const sess = documentStore.getOrCreateSession(nextDocId);
       activeTileGridRef.current = tileGrid ?? sess.tileGrid;
       activeUndoCacheRef.current = sess.undoCache;
+      if (isNativeCanvasActive()) {
+        void nativeGetHistory(nextDocId).then((snap) => {
+          if (snap && activeSessionIdRef.current === nextDocId) {
+            applyNativeHistorySnapshot(snap);
+          }
+        });
+        return;
+      }
       historyRef.current = sess.history;
       historyIndexRef.current = sess.historyIndex;
       localRedoStackRef.current = sess.localRedoStack;
@@ -1737,6 +1917,7 @@ export function useDrawingHistory({
   }, [
     abortActiveStrokeRef,
     activeSessionId,
+    applyNativeHistorySnapshot,
     flushPendingHistoryTasks,
     isDrawingRef,
     lastStrokeEndRef,

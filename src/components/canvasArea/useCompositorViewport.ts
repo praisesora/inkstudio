@@ -56,6 +56,7 @@ export interface UseCompositorViewportParams {
   brushOpacity?: number;
   colorMode: CanvasColorMode;
   tileGrid: SparseTileGrid;
+  nativeCanvasActive?: boolean;
 }
 
 export function useCompositorViewport({
@@ -89,9 +90,12 @@ export function useCompositorViewport({
   brushOpacity,
   colorMode,
   tileGrid,
+  nativeCanvasActive = false,
 }: UseCompositorViewportParams) {
   const tileGridRef = useRef<SparseTileGrid>(tileGrid);
   tileGridRef.current = tileGrid;
+  const nativeCanvasActiveRef = useRef<boolean>(nativeCanvasActive);
+  nativeCanvasActiveRef.current = nativeCanvasActive;
 
   // Compute colored onion skin frames and active cel isolation for animation
   const onionSkinFrames = useMemo(() => {
@@ -378,6 +382,9 @@ export function useCompositorViewport({
         }
       }
 
+      if (nativeCanvasActiveRef.current) {
+        return;
+      }
       if (viewportCanvasRef.current && !compositorRef.current) {
         compositorRef.current = new ViewportCompositor(viewportCanvasRef.current);
       }
@@ -437,7 +444,7 @@ export function useCompositorViewport({
       }
 
       const vCanvas = viewportCanvasRef.current;
-      if (vCanvas) {
+      if (vCanvas && !nativeCanvasActiveRef.current) {
         if (compositorRef.current && compositorRef.current.getCanvas() !== vCanvas) {
           compositorRef.current.dispose();
           compositorRef.current = null;
@@ -524,6 +531,7 @@ export function useCompositorViewport({
 
   // Render scene using Unified GPU Viewport Compositor
   useEffect(() => {
+    if (nativeCanvasActive) return;
     const vCanvas = viewportCanvasRef.current;
     if (!vCanvas) return;
     if (compositorRef.current && compositorRef.current.getCanvas() !== vCanvas) {
@@ -579,10 +587,12 @@ export function useCompositorViewport({
     perfConfig.canvasFilteringQuality,
     perfConfig.viewportResolutionScale,
     interfaceScale,
+    nativeCanvasActive,
   ]);
 
   // Event-Driven Compositor Invalidation via active document's SparseTileGrid subscription
   useEffect(() => {
+    if (nativeCanvasActive) return;
     let rafId: number | null = null;
     const activeGrid = tileGrid;
     const renderCompositor = () => {
@@ -627,7 +637,7 @@ export function useCompositorViewport({
       unsubscribe();
       if (rafId !== null) cancelAnimationFrame(rafId);
     };
-  }, [tileGrid]);
+  }, [tileGrid, nativeCanvasActive]);
 
   useEffect(() => {
     return () => {

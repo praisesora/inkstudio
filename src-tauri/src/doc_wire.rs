@@ -128,6 +128,17 @@ pub struct AssembledLayer {
     pub mask: Option<RawMask>,
 }
 
+/// Complete parsed document ready for direct zero-copy hydration into `ink-engine`
+/// without serializing through `INKD` or sending pixel buffers across Tauri IPC.
+pub struct ParsedDocumentAssembled {
+    pub width: u32,
+    pub height: u32,
+    pub dpi: u32,
+    pub color_mode: String,
+    pub preview: Option<(Vec<u8>, String)>,
+    pub layers: Vec<AssembledLayer>,
+}
+
 /// Slices a clipped RGBA sub-rectangle into sparse 256x256 RGBA tiles,
 /// skipping completely transparent tiles.
 pub fn slice_rgba_rect_to_tiles(
@@ -309,10 +320,12 @@ pub fn pack_parsed_document(
     preview: Option<(Vec<u8>, String)>,
     assembled_layers: Vec<AssembledLayer>,
 ) -> Result<Vec<u8>, String> {
+    type CompressedMaskTuple = (bool, bool, u8, i32, i32, u32, u32, u8, Vec<u8>);
+
     struct CompressedLayer {
         layer: AssembledLayer,
         compressed_tiles: Vec<(i32, i32, u8, Vec<u8>)>,
-        compressed_mask: Option<(bool, bool, u8, i32, i32, u32, u32, u8, Vec<u8>)>,
+        compressed_mask: Option<CompressedMaskTuple>,
     }
 
     // Parallel compress across all layers & tiles

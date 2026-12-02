@@ -17,7 +17,7 @@ export interface TimelapsePersistenceFrameMeta {
   timestamp: number;
   width: number;
   height: number;
-  mimeType: 'image/webp' | 'image/jpeg';
+  mimeType: 'image/webp' | 'image/jpeg' | 'image/png';
   bytes: number;
 }
 

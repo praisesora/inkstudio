@@ -8,6 +8,15 @@ import {
 } from '../../types/editor';
 import { get2DContext } from '../../utils/canvasUtils';
 import {
+  addNativeLayer,
+  deleteNativeLayer,
+  duplicateNativeLayer,
+  isNativeCanvasActive,
+  reorderNativeLayers,
+  syncNativeLayers,
+  updateNativeLayer,
+} from '../../utils/nativeEngineBridge';
+import {
   computeBatchDeleteLayers,
   computeBatchReorderLayers,
   computeGroupLayers,
@@ -19,6 +28,7 @@ import { t } from '../../i18n';
 export function useLayerCrud(ctx: LayerManagerContext) {
   const {
     activeTileGridRef,
+    activeSessionIdRef,
     thumbDebounceTimersRef,
     layers,
     setLayers,
@@ -106,15 +116,20 @@ export function useLayerCrud(ctx: LayerManagerContext) {
       };
 
       let nextLayers = beforeLayers;
+      const insertIndex = currentActiveIdx >= 0 ? currentActiveIdx : 0;
       if (!beforeLayers.some((l) => l.id === id)) {
-        const insertIndex = currentActiveIdx >= 0 ? currentActiveIdx : 0;
         nextLayers = [...beforeLayers];
         nextLayers.splice(insertIndex, 0, createdLayer);
         layersRef.current = nextLayers;
         setLayers(nextLayers);
       }
 
-      if (hasTileBackedLayer({ type })) {
+      const nativeDocId = isNativeCanvasActive() ? activeSessionIdRef.current : null;
+      if (nativeDocId) {
+        if (nextLayers !== beforeLayers) {
+          void addNativeLayer(nativeDocId, createdLayer, insertIndex, true);
+        }
+      } else if (hasTileBackedLayer({ type })) {
         const grid = activeTileGridRef.current;
         const isMono = createdLayer.expressionColor === 'monochrome';
         grid.setLayerFormat(id, isMono ? 'monochrome-1bit' : 'color-32bit');
@@ -126,7 +141,7 @@ export function useLayerCrud(ctx: LayerManagerContext) {
         setActiveLayerId(id);
       }
 
-      if (nextLayers !== beforeLayers) {
+      if (!nativeDocId && nextLayers !== beforeLayers) {
         const label =
           type === 'folder' ? t('Add Folder') :
           type === 'vector' ? t('Add Vector Layer') :
@@ -143,7 +158,7 @@ export function useLayerCrud(ctx: LayerManagerContext) {
 
       return createdLayer;
     },
-    [activeLayerIdRef, activeTileGridRef, layersRef, recordLayerHistory, setActiveLayerId, setLayers]
+    [activeLayerIdRef, activeSessionIdRef, activeTileGridRef, layersRef, recordLayerHistory, setActiveLayerId, setLayers]
   );
 
   // Duplicate an existing layer or folder hierarchy with a single click
@@ -152,6 +167,26 @@ export function useLayerCrud(ctx: LayerManagerContext) {
     const beforeActiveLayerId = activeLayerIdRef.current;
     const sourceIdx = prev.findIndex((l) => l.id === id);
     if (sourceIdx < 0) return;
+
+    const nativeDocId = isNativeCanvasActive() ? activeSessionIdRef.current : null;
+    if (nativeDocId && !isFolderLikeLayer(prev[sourceIdx])) {
+      const source = prev[sourceIdx];
+      const newId = `${source.type}-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
+      const cloned: LayerItem = {
+        ...source,
+        id: newId,
+        name: t('{name} Copy', { name: source.name }),
+      };
+      const nextLayers = [...prev];
+      nextLayers.splice(sourceIdx, 0, cloned);
+      layersRef.current = nextLayers;
+      setLayers(nextLayers);
+      setActiveLayerId(newId);
+      // O(1) Rust Copy-on-Write Arc<TileData> duplication — zero JS tile clones!
+      void duplicateNativeLayer(nativeDocId, source.id, newId, true);
+      return;
+    }
+
     const grid = activeTileGridRef.current;
     const allTileDeltas: TileDelta[] = [];
 
@@ -255,6 +290,21 @@ export function useLayerCrud(ctx: LayerManagerContext) {
     const res = computeBatchDeleteLayers(prev, [id], beforeActiveLayerId);
     if (res.deletedIds.length === 0) return;
 
+    const nativeDocId = isNativeCanvasActive() ? activeSessionIdRef.current : null;
+    if (nativeDocId) {
+      layersRef.current = res.nextLayers;
+      setLayers(res.nextLayers);
+      if (res.deletedIds.includes(beforeActiveLayerId)) {
+        setActiveLayerId(res.nextActiveId);
+      } else {
+        setSelectedLayerIds((prevSelected) =>
+          prevSelected.filter((sid) => !res.deletedIds.includes(sid))
+        );
+      }
+      void deleteNativeLayer(nativeDocId, id, true);
+      return;
+    }
+
     const grid = activeTileGridRef.current;
     const deletedTileDeltas: TileDelta[] = [];
 
@@ -300,7 +350,7 @@ export function useLayerCrud(ctx: LayerManagerContext) {
       deletedTileDeltas,
       'layer'
     );
-  }, [activeLayerIdRef, activeTileGridRef, layersRef, recordLayerHistory, setActiveLayerId, setLayers, setSelectedLayerIds, thumbDebounceTimersRef]);
+  }, [activeLayerIdRef, activeSessionIdRef, activeTileGridRef, layersRef, recordLayerHistory, setActiveLayerId, setLayers, setSelectedLayerIds, thumbDebounceTimersRef]);
 
   // Delete all selected layers or folders
   const deleteSelectedLayers = useCallback(() => {
@@ -308,6 +358,15 @@ export function useLayerCrud(ctx: LayerManagerContext) {
     const beforeActiveLayerId = activeLayerIdRef.current;
     const res = computeBatchDeleteLayers(prev, selectedLayerIdsRef.current, beforeActiveLayerId);
     if (res.deletedIds.length === 0) return;
+
+    const nativeDocId = isNativeCanvasActive() ? activeSessionIdRef.current : null;
+    if (nativeDocId) {
+      layersRef.current = res.nextLayers;
+      setLayers(res.nextLayers);
+      setActiveLayerId(res.nextActiveId);
+      void syncNativeLayers(nativeDocId, res.nextLayers, res.nextActiveId);
+      return;
+    }
 
     const grid = activeTileGridRef.current;
     const deletedTileDeltas: TileDelta[] = [];
@@ -347,7 +406,7 @@ export function useLayerCrud(ctx: LayerManagerContext) {
       deletedTileDeltas,
       'layer'
     );
-  }, [activeLayerIdRef, activeTileGridRef, layersRef, recordLayerHistory, selectedLayerIdsRef, setActiveLayerId, setLayers, thumbDebounceTimersRef]);
+  }, [activeLayerIdRef, activeSessionIdRef, activeTileGridRef, layersRef, recordLayerHistory, selectedLayerIdsRef, setActiveLayerId, setLayers, thumbDebounceTimersRef]);
 
   // Group all currently selected layers into a new folder
   const groupSelectedLayers = useCallback(() => {
@@ -360,6 +419,12 @@ export function useLayerCrud(ctx: LayerManagerContext) {
     setLayers(res.nextLayers);
     setActiveLayerId(res.newFolder.id);
 
+    const nativeDocId = isNativeCanvasActive() ? activeSessionIdRef.current : null;
+    if (nativeDocId) {
+      void syncNativeLayers(nativeDocId, res.nextLayers, res.newFolder.id);
+      return;
+    }
+
     recordLayerHistory(
       t('Group Layers'),
       res.newFolder.id,
@@ -367,7 +432,7 @@ export function useLayerCrud(ctx: LayerManagerContext) {
       undefined,
       'layer'
     );
-  }, [activeLayerIdRef, layersRef, recordLayerHistory, selectedLayerIdsRef, setActiveLayerId, setLayers]);
+  }, [activeLayerIdRef, activeSessionIdRef, layersRef, recordLayerHistory, selectedLayerIdsRef, setActiveLayerId, setLayers]);
 
   // Rename a layer
   const renameLayer = useCallback((id: string, newName: string) => {
@@ -380,6 +445,15 @@ export function useLayerCrud(ctx: LayerManagerContext) {
     const next = prev.map((l) => (l.id === id ? { ...l, name: trimmed } : l));
     layersRef.current = next;
     setLayers(next);
+    const nativeDocId = isNativeCanvasActive() ? activeSessionIdRef.current : null;
+    if (nativeDocId) {
+      void updateNativeLayer(nativeDocId, id, {
+        name: trimmed,
+        recordHistory: true,
+        historyLabel: t('Rename Layer'),
+      });
+      return;
+    }
     recordLayerHistory(
       t('Rename Layer'),
       id,
@@ -387,7 +461,7 @@ export function useLayerCrud(ctx: LayerManagerContext) {
       undefined,
       'layer'
     );
-  }, [activeLayerIdRef, layersRef, recordLayerHistory, setLayers]);
+  }, [activeLayerIdRef, activeSessionIdRef, layersRef, recordLayerHistory, setLayers]);
 
   // Move layer up or down in visual stack
   const moveLayer = useCallback((id: string, direction: 'up' | 'down') => {
@@ -403,6 +477,11 @@ export function useLayerCrud(ctx: LayerManagerContext) {
     next.splice(targetIdx, 0, item);
     layersRef.current = next;
     setLayers(next);
+    const nativeDocId = isNativeCanvasActive() ? activeSessionIdRef.current : null;
+    if (nativeDocId) {
+      void reorderNativeLayers(nativeDocId, next.map((l) => l.id), undefined, true);
+      return;
+    }
     activeTileGridRef.current.notifyChange(true);
     recordLayerHistory(
       t('Reorder Layer'),
@@ -411,7 +490,7 @@ export function useLayerCrud(ctx: LayerManagerContext) {
       undefined,
       'layer'
     );
-  }, [activeLayerIdRef, activeTileGridRef, layersRef, recordLayerHistory, setLayers]);
+  }, [activeLayerIdRef, activeSessionIdRef, activeTileGridRef, layersRef, recordLayerHistory, setLayers]);
 
   // Move layer into a specific folder or to root
   const moveLayerToFolder = useCallback((id: string, targetFolderId: string | null) => {
@@ -431,6 +510,15 @@ export function useLayerCrud(ctx: LayerManagerContext) {
     const next = prev.map((l) => (l.id === id ? { ...l, parentId: targetFolderId } : l));
     layersRef.current = next;
     setLayers(next);
+    const nativeDocId = isNativeCanvasActive() ? activeSessionIdRef.current : null;
+    if (nativeDocId) {
+      void updateNativeLayer(nativeDocId, id, {
+        parentId: targetFolderId,
+        recordHistory: true,
+        historyLabel: t('Move Layer to Folder'),
+      });
+      return;
+    }
     activeTileGridRef.current.notifyChange(true);
     recordLayerHistory(
       t('Move Layer to Folder'),
@@ -439,7 +527,7 @@ export function useLayerCrud(ctx: LayerManagerContext) {
       undefined,
       'layer'
     );
-  }, [activeLayerIdRef, activeTileGridRef, layersRef, recordLayerHistory, setLayers]);
+  }, [activeLayerIdRef, activeSessionIdRef, activeTileGridRef, layersRef, recordLayerHistory, setLayers]);
 
   // Reorder layer via drag-and-drop (supports multi-layer selection)
   const reorderLayers = useCallback((draggedId: string, targetId: string, position: 'above' | 'below' | 'inside') => {
@@ -448,6 +536,15 @@ export function useLayerCrud(ctx: LayerManagerContext) {
     if (next === prev) return;
     layersRef.current = next;
     setLayers(next);
+    const nativeDocId = isNativeCanvasActive() ? activeSessionIdRef.current : null;
+    if (nativeDocId) {
+      const parentOverrides: Record<string, string | null> = {};
+      for (const l of next) {
+        parentOverrides[l.id] = l.parentId ?? null;
+      }
+      void reorderNativeLayers(nativeDocId, next.map((l) => l.id), parentOverrides, true);
+      return;
+    }
     activeTileGridRef.current.notifyChange(true);
     recordLayerHistory(
       t('Reorder Layers'),
@@ -456,7 +553,7 @@ export function useLayerCrud(ctx: LayerManagerContext) {
       undefined,
       'layer'
     );
-  }, [activeLayerIdRef, activeTileGridRef, layersRef, recordLayerHistory, selectedLayerIdsRef, setLayers]);
+  }, [activeLayerIdRef, activeSessionIdRef, activeTileGridRef, layersRef, recordLayerHistory, selectedLayerIdsRef, setLayers]);
 
   // Move selected layers into a target parent folder or index
   const moveSelectedLayers = useCallback((targetParentId: string | null, targetIndex?: number) => {
@@ -510,6 +607,15 @@ export function useLayerCrud(ctx: LayerManagerContext) {
     remaining.splice(insertIdx, 0, ...movingItems);
     layersRef.current = remaining;
     setLayers(remaining);
+    const nativeDocId = isNativeCanvasActive() ? activeSessionIdRef.current : null;
+    if (nativeDocId) {
+      const parentOverrides: Record<string, string | null> = {};
+      for (const l of remaining) {
+        parentOverrides[l.id] = l.parentId ?? null;
+      }
+      void reorderNativeLayers(nativeDocId, remaining.map((l) => l.id), parentOverrides, true);
+      return;
+    }
     activeTileGridRef.current.notifyChange(true);
     recordLayerHistory(
       t('Move Layers'),
@@ -518,7 +624,7 @@ export function useLayerCrud(ctx: LayerManagerContext) {
       undefined,
       'layer'
     );
-  }, [activeLayerIdRef, activeTileGridRef, layersRef, recordLayerHistory, selectedLayerIdsRef, setLayers]);
+  }, [activeLayerIdRef, activeSessionIdRef, activeTileGridRef, layersRef, recordLayerHistory, selectedLayerIdsRef, setLayers]);
 
   // Calculate effective opacity accounting for parent folders
   const getEffectiveOpacity = useCallback((layer: LayerItem): number => {

@@ -32,7 +32,7 @@ export interface PersistentFrameRecord {
   timestamp: number;
   width: number;
   height: number;
-  mimeType: 'image/webp' | 'image/jpeg';
+  mimeType: 'image/webp' | 'image/jpeg' | 'image/png';
   bytes: number;
   captureArea?: TimelapseCaptureArea;
 }
@@ -237,7 +237,7 @@ interface IdbStoredFrameRow {
   key: string;
   recordingId: string;
   index: number;
-  mimeType: 'image/webp' | 'image/jpeg';
+  mimeType: 'image/webp' | 'image/jpeg' | 'image/png';
   bytes: Uint8Array;
 }
 
@@ -510,7 +510,12 @@ export async function persistSingleFrame(
 ): Promise<boolean> {
   if (isTauriRuntime()) {
     try {
-      const ext = record.mimeType === 'image/jpeg' ? 'jpg' : 'webp';
+      const ext =
+        record.mimeType === 'image/jpeg'
+          ? 'jpg'
+          : record.mimeType === 'image/png'
+            ? 'png'
+            : 'webp';
       const headers: Record<string, string> = {
         'x-session-id': encodeURIComponent(recordingId),
         'x-frame-index': String(record.index),
@@ -560,7 +565,12 @@ export async function loadPersistedSession(
             timestamp: Number(f.timestamp) || 0,
             width: Math.max(0, Number(f.width) || 0),
             height: Math.max(0, Number(f.height) || 0),
-            mimeType: f.mimeType === 'image/jpeg' ? 'image/jpeg' : 'image/webp',
+            mimeType:
+              f.mimeType === 'image/jpeg'
+                ? 'image/jpeg'
+                : f.mimeType === 'image/png'
+                  ? 'image/png'
+                  : 'image/webp',
             bytes: Math.max(0, Number(f.bytes) || 0),
             ...(f.captureArea ? { captureArea: sanitizeCaptureArea(f.captureArea) } : {}),
           }))
@@ -581,7 +591,12 @@ export async function loadPersistedSession(
           timestamp: 0,
           width: 0,
           height: 0,
-          mimeType: ext === 'jpg' || ext === 'jpeg' ? 'image/jpeg' : 'image/webp',
+          mimeType:
+            ext === 'jpg' || ext === 'jpeg'
+              ? 'image/jpeg'
+              : ext === 'png'
+                ? 'image/png'
+                : 'image/webp',
           bytes: 0,
         }));
         return { meta: null, frames, totalBytes: 0 };
@@ -596,7 +611,7 @@ export async function loadPersistedSession(
 export async function readPersistedFrame(
   recordingId: string,
   index: number,
-  mimeType: 'image/webp' | 'image/jpeg'
+  mimeType: 'image/webp' | 'image/jpeg' | 'image/png'
 ): Promise<Uint8Array | null> {
   if (isTauriRuntime()) {
     try {
@@ -606,7 +621,12 @@ export async function readPersistedFrame(
         {
           'x-session-id': encodeURIComponent(recordingId),
           'x-frame-index': String(index),
-          'x-ext': mimeType === 'image/jpeg' ? 'jpg' : 'webp',
+          'x-ext':
+            mimeType === 'image/jpeg'
+              ? 'jpg'
+              : mimeType === 'image/png'
+                ? 'png'
+                : 'webp',
         }
       );
       return new Uint8Array(toArrayBuffer(raw));

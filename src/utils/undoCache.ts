@@ -1,9 +1,9 @@
 /**
- * LRU Tile-Delta Undo/Redo Disk Caching Engine
+ * In-memory compressed tile-delta cache used in Vitest/headless JS tests.
  *
- * Designed for 600 DPI professional manga documents (4961 x 7016 px, 70MP double spreads).
- * Keeps only the most recent steps in RAM, seamlessly offloading older tile-delta states
- * to temporary disk storage via Tauri v2 Rust IPC or zlib-compressed RAM buffers.
+ * On Windows desktop (`isNativeCanvasActive() === true`), all Copy-on-Write undo/redo
+ * tile deltas, L2 LZ4 compression, and L3 scratch disk paging live exclusively in Rust
+ * (`crates/ink-engine`) with zero JS undo-cache IPC round-trips.
  */
 
 import { zlibSync, unzlibSync } from 'fflate';
@@ -81,14 +81,6 @@ export class UndoCacheManager {
   private compressedRamCache: Map<string, Uint8Array> = new Map();
   private inFlightOffloads: Map<string, Promise<void>> = new Map();
   private keepInRamIds: Set<string> = new Set();
-  private invokePromise: Promise<typeof import('@tauri-apps/api/core').invoke> | null = null;
-
-  private getInvoke(): Promise<typeof import('@tauri-apps/api/core').invoke> {
-    if (!this.invokePromise) {
-      this.invokePromise = import('@tauri-apps/api/core').then((m) => m.invoke);
-    }
-    return this.invokePromise;
-  }
 
   constructor(sessionId?: string) {
     this.sessionId = sessionId || `session-${Date.now()}-${Math.random().toString(36).substring(2, 8)}`;
@@ -195,8 +187,9 @@ export class UndoCacheManager {
   }
 
   /**
-   * Offload a single history item's tile deltas to disk via Tauri IPC (with off-main-thread Worker zlib),
-   * or to a compact zlib-compressed RAM buffer when running in a browser environment.
+   * Compresses a single history item's tile deltas into a compact zlib-compressed RAM buffer.
+   * (Obsolete Tauri `save_undo_tile_cache` IPC removed in Phase 2 — Rust CoW history owns
+   * all desktop undo/redo memory & scratch paging directly in-process.)
    */
   public async offloadToDisk(item: HistoryItem): Promise<void> {
     if (!item.tileDeltas || item.tileDeltas.length === 0) return;
@@ -211,31 +204,6 @@ export class UndoCacheManager {
 
     const job = (async () => {
       const compressed = await compressTileDeltasPayloadAsync(deltasToOffload);
-
-      if (isTauriEnvironment()) {
-        try {
-          const invoke = await this.getInvoke();
-          const payload =
-            compressed.byteOffset === 0 && compressed.byteLength === compressed.buffer.byteLength
-              ? compressed
-              : compressed.slice();
-          await invoke('save_undo_tile_cache', payload, {
-            headers: {
-              'x-session-id': encodeURIComponent(this.sessionId),
-              'x-state-id': encodeURIComponent(item.id),
-            },
-          });
-          this.diskCachedIds.add(item.id);
-          if (!this.keepInRamIds.delete(item.id)) {
-            this.ramItems.delete(item.id);
-            item.tileDeltas = undefined;
-          }
-          return;
-        } catch (err) {
-          console.warn('[UndoCache] Failed to offload tile deltas to disk, using compressed RAM fallback:', err);
-        }
-      }
-
       this.compressedRamCache.set(item.id, compressed);
       if (!this.keepInRamIds.delete(item.id)) {
         this.ramItems.delete(item.id);
@@ -306,39 +274,11 @@ export class UndoCacheManager {
       return deltas;
     }
 
-    if (this.diskCachedIds.has(item.id) && isTauriEnvironment()) {
-      try {
-        const invoke = await this.getInvoke();
-        const rawData = await invoke<ArrayBuffer | Uint8Array | number[]>('load_undo_tile_cache', undefined, {
-          headers: {
-            'x-session-id': encodeURIComponent(this.sessionId),
-            'x-state-id': encodeURIComponent(item.id),
-          },
-        });
-        if (rawData) {
-          const u8 =
-            rawData instanceof Uint8Array
-              ? rawData
-              : rawData instanceof ArrayBuffer
-              ? new Uint8Array(rawData)
-              : new Uint8Array(rawData);
-          if (u8.length > 0) {
-            const deltas = await decompressTileDeltasPayloadAsync(u8);
-            item.tileDeltas = deltas;
-            this.ramItems.add(item.id);
-            return deltas;
-          }
-        }
-      } catch (err) {
-        console.warn('[UndoCache] Failed to restore tile deltas from disk:', err);
-      }
-    }
-
     return null;
   }
 
   /**
-   * Clear all disk and compressed cached states for this session.
+   * Clear all compressed cached states for this session.
    */
   public async clearCache(): Promise<void> {
     this.ramItems.clear();
@@ -346,14 +286,6 @@ export class UndoCacheManager {
     this.compressedRamCache.clear();
     this.inFlightOffloads.clear();
     this.keepInRamIds.clear();
-    if (isTauriEnvironment()) {
-      try {
-        const invoke = await this.getInvoke();
-        await invoke('clear_undo_tile_cache', { sessionId: this.sessionId });
-      } catch (err) {
-        console.warn('[UndoCache] Failed to clear disk cache:', err);
-      }
-    }
   }
 }
 

@@ -8,6 +8,7 @@ import { SmartphoneViewportSimulator } from '../SmartphoneViewportSimulator';
 import { AnimationTimeline } from '../AnimationTimeline';
 import { CanvasAreaProps } from './types';
 import { useI18n } from '../../i18n';
+import type { NativeEngineDiagnostics } from '../../utils/nativeEngineBridge';
 
 export interface CanvasViewportHudProps {
   canvasProps: CanvasAreaProps;
@@ -32,6 +33,9 @@ export interface CanvasViewportHudProps {
   resizePreviewY: number;
   quickPalettePos: { x: number; y: number } | null;
   setQuickPalettePos: React.Dispatch<React.SetStateAction<{ x: number; y: number } | null>>;
+  nativeCanvasActive?: boolean;
+  nativeDiagnostics?: NativeEngineDiagnostics | null;
+  onClearNativeCanvas?: () => void;
 }
 
 export const CanvasViewportHud: React.FC<CanvasViewportHudProps> = ({
@@ -57,6 +61,9 @@ export const CanvasViewportHud: React.FC<CanvasViewportHudProps> = ({
   resizePreviewY,
   quickPalettePos,
   setQuickPalettePos,
+  nativeCanvasActive = false,
+  nativeDiagnostics = null,
+  onClearNativeCanvas,
 }) => {
   const { t } = useI18n();
   const {
@@ -358,6 +365,7 @@ export const CanvasViewportHud: React.FC<CanvasViewportHudProps> = ({
       {/* Floating Quick Palette Popover (triggered by modifier mapped to 'quick-palette') */}
       {quickPalettePos && (
         <div
+          data-native-occluder="true"
           onPointerDown={(e) => e.stopPropagation()}
           onContextMenu={(e) => e.preventDefault()}
           className="absolute z-50 bg-ui-floating border border-ui-default rounded-ui-md shadow-ui-popover p-2.5 w-48 space-y-2 text-[11px] text-ui-primary select-none"
@@ -439,7 +447,10 @@ export const CanvasViewportHud: React.FC<CanvasViewportHudProps> = ({
 
       {/* Floating Webtoon Mode Controls (only shown when Webtoon Mode is active) */}
       {isWebtoonMode && (
-        <div className="absolute top-3 right-3 z-40 flex items-center gap-1.5 select-none">
+        <div
+          data-native-occluder="true"
+          className="absolute top-3 right-3 z-40 flex items-center gap-1.5 select-none"
+        >
           <button
             onClick={onToggleWebtoonMode}
             className="px-2.5 py-1 rounded-full text-[11px] font-medium flex items-center gap-1.5 bg-ui-floating hover:bg-ui-control-hover border border-ui-default text-ui-primary shadow-ui-floating transition-colors cursor-pointer"
@@ -476,6 +487,56 @@ export const CanvasViewportHud: React.FC<CanvasViewportHudProps> = ({
           visible={true}
           onToggleVisible={onToggleWebtoonMode || (() => {})}
         />
+      )}
+
+      {/* Native Rust + wgpu (DX12) Perf HUD Readout (Phase 1 Vertical Slice) */}
+      {nativeCanvasActive && (
+        <div
+          data-testid="native-gpu-perf-hud"
+          data-native-occluder="true"
+          onPointerDown={(e) => e.stopPropagation()}
+          onWheel={(e) => e.stopPropagation()}
+          className="absolute bottom-2.5 right-3 z-40 flex items-center gap-2 px-2.5 py-1 rounded-ui-md bg-ui-floating border border-ui-default shadow-ui-floating text-[10px] font-ui-mono tabular-nums text-ui-secondary select-none"
+          title={
+            nativeDiagnostics
+              ? `${nativeDiagnostics.adapterName} · ${nativeDiagnostics.compositionMode} · ${nativeDiagnostics.presentMode} (latency=${nativeDiagnostics.maxFrameLatency})`
+              : 'Native DX12 Engine'
+          }
+        >
+          <span className="inline-flex items-center gap-1 text-ui-primary font-medium">
+            <span className="w-1.5 h-1.5 rounded-full bg-ui-success" />
+            {nativeDiagnostics?.backend || 'DX12'}
+          </span>
+          <span className="max-w-[160px] truncate text-ui-muted">
+            {nativeDiagnostics?.adapterName || 'Initializing GPU...'}
+          </span>
+          <span className="text-ui-subtle">|</span>
+          <span className="text-ui-primary">
+            {nativeDiagnostics ? `${Math.round(nativeDiagnostics.fps)} FPS` : '-- FPS'}
+          </span>
+          <span className="text-ui-muted">
+            {nativeDiagnostics ? `${nativeDiagnostics.frameTimeMs.toFixed(1)}ms` : '--'}
+          </span>
+          <span className="text-ui-subtle">|</span>
+          <span className="text-ui-primary" title="Input-to-present latency">
+            {nativeDiagnostics
+              ? `I2P ${nativeDiagnostics.inputToPresentMs.toFixed(2)}ms`
+              : 'I2P --'}
+          </span>
+          {onClearNativeCanvas && (
+            <>
+              <span className="text-ui-subtle">|</span>
+              <button
+                type="button"
+                onClick={onClearNativeCanvas}
+                className="px-1.5 py-0.5 rounded-ui-xs bg-ui-control hover:bg-ui-control-hover text-ui-primary border border-ui-subtle transition-colors cursor-pointer"
+                title={t('Clear test GPU stroke canvas')}
+              >
+                {t('Clear')}
+              </button>
+            </>
+          )}
+        </div>
       )}
 
       {/* 2D Frame-by-Frame Animation Timeline Scrubber Dock */}
