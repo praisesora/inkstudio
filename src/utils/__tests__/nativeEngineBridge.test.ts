@@ -2,10 +2,10 @@ import { describe, expect, it } from 'vitest';
 import {
   classifyNativeTool,
   fromNativeLayerNodeMeta,
+  getNativeMemoryStats,
   isNativeCanvasActive,
   isNativeStrokeTool,
   nativeGetHistory,
-  nativeGetMemoryStats,
   parseCssColorToRgba,
   toNativeLayerNodeMeta,
   vramBudgetMbFromPreset,
@@ -88,6 +88,6 @@ describe('nativeEngineBridge', () => {
     expect(vramBudgetMbFromPreset('ultra')).toBe(1024);
 
     expect(await nativeGetHistory('doc1')).toBeNull();
-    expect(await nativeGetMemoryStats()).toBeNull();
+    expect(await getNativeMemoryStats()).toBeNull();
   });
 });
