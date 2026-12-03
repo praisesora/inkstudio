@@ -371,11 +371,15 @@ impl HistoryStack {
         let mut steps = Vec::new();
         if target_index < cur {
             for i in ((target_index + 1)..=cur).rev() {
-                steps.push((i, true));
+                if !self.entries[i].meta.undone {
+                    steps.push((i, true));
+                }
             }
         } else {
             for i in (cur + 1)..=target_index {
-                steps.push((i, false));
+                if !self.entries[i].meta.undone {
+                    steps.push((i, false));
+                }
             }
         }
         self.index = target_index as isize;
@@ -499,12 +503,14 @@ impl HistoryStack {
                 for (_, g) in lt.before_grids.iter().chain(lt.after_grids.iter()) {
                     out.extend(g.tiles.values());
                     out.extend(g.mask_tiles.values());
+                    out.extend(g.impasto_tiles.values());
                 }
             }
             if let Some(ref cr) = e.canvas_resize_delta {
                 for (_, g) in cr.before_grids.iter().chain(cr.after_grids.iter()) {
                     out.extend(g.tiles.values());
                     out.extend(g.mask_tiles.values());
+                    out.extend(g.impasto_tiles.values());
                 }
             }
         }

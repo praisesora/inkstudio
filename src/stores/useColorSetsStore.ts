@@ -286,9 +286,10 @@ function sanitizeColorSets(raw: unknown): ColorSet[] {
 
 export function createInitialColorSetsState(): ColorSetsStoreState {
   const defaults = createDefaultColorSets();
+  const fallbackSetId = defaults[0]?.id ?? 'set-atelier-neutrals';
   const fallback: ColorSetsStoreState = {
     sets: defaults,
-    activeSetId: defaults[0].id,
+    activeSetId: fallbackSetId,
     setsColumns: 6,
     historyColumns: 6,
     showInlineSlidersBelowWheel: false,
@@ -298,13 +299,13 @@ export function createInitialColorSetsState(): ColorSetsStoreState {
     const raw = safeLocalStorageGetItem(COLOR_SETS_STORAGE_KEY);
     if (!raw) return fallback;
     const parsed = JSON.parse(raw) as Record<string, unknown>;
-    if (!parsed || typeof parsed !== 'object') return fallback;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return fallback;
 
     const sets = sanitizeColorSets(parsed.sets);
     const activeSetId =
       typeof parsed.activeSetId === 'string' && sets.some((s) => s.id === parsed.activeSetId)
         ? parsed.activeSetId
-        : sets[0].id;
+        : (sets[0]?.id ?? fallbackSetId);
 
     return {
       sets,
@@ -552,7 +553,7 @@ export const colorSetsStoreActions = {
     const nextSets = state.sets.filter((s) => s.id !== setId);
     const nextActiveId =
       state.activeSetId === setId
-        ? nextSets[Math.min(idx, nextSets.length - 1)].id
+        ? (nextSets[Math.min(idx, nextSets.length - 1)]?.id ?? '')
         : state.activeSetId;
     useColorSetsStore.setState({
       sets: nextSets,

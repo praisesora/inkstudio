@@ -630,6 +630,7 @@ fn test_tiered_memory_lru_to_lz4_ram_to_scratch_disk_roundtrip() {
 
 #[test]
 fn test_headless_dx12_gpu_tile_pool_lru_and_compute_mipmap_pyramid() {
+    let _dx12_guard = crate::lock_dx12_test();
     let mut renderer = match GpuRenderer::new_with_vram(
         SurfaceTarget::Headless {
             width: 256,
@@ -658,12 +659,14 @@ fn test_headless_dx12_gpu_tile_pool_lru_and_compute_mipmap_pyramid() {
     assert_eq!(pool.capacity(), 16);
 
     pool.begin_frame();
+    let d1 = pool.intern_doc("d1");
+    let l1 = pool.intern_layer("l1");
     let s_tl = pool
         .ensure_tile_uploaded(
             &queue,
             GpuTileKey {
-                doc_id: "d1".into(),
-                layer_id: "l1".into(),
+                doc_id: d1,
+                layer_id: l1,
                 lod: 0,
                 coord: TileCoord::new(0, 0),
             },
@@ -675,8 +678,8 @@ fn test_headless_dx12_gpu_tile_pool_lru_and_compute_mipmap_pyramid() {
         .ensure_tile_uploaded(
             &queue,
             GpuTileKey {
-                doc_id: "d1".into(),
-                layer_id: "l1".into(),
+                doc_id: d1,
+                layer_id: l1,
                 lod: 0,
                 coord: TileCoord::new(1, 0),
             },
@@ -688,8 +691,8 @@ fn test_headless_dx12_gpu_tile_pool_lru_and_compute_mipmap_pyramid() {
         .ensure_tile_uploaded(
             &queue,
             GpuTileKey {
-                doc_id: "d1".into(),
-                layer_id: "l1".into(),
+                doc_id: d1,
+                layer_id: l1,
                 lod: 0,
                 coord: TileCoord::new(0, 1),
             },
@@ -701,8 +704,8 @@ fn test_headless_dx12_gpu_tile_pool_lru_and_compute_mipmap_pyramid() {
         .ensure_tile_uploaded(
             &queue,
             GpuTileKey {
-                doc_id: "d1".into(),
-                layer_id: "l1".into(),
+                doc_id: d1,
+                layer_id: l1,
                 lod: 0,
                 coord: TileCoord::new(1, 1),
             },
@@ -716,8 +719,8 @@ fn test_headless_dx12_gpu_tile_pool_lru_and_compute_mipmap_pyramid() {
         &device,
         &queue,
         GpuTileKey {
-            doc_id: "d1".into(),
-            layer_id: "l1".into(),
+            doc_id: d1,
+            layer_id: l1,
             lod: 1,
             coord: TileCoord::new(0, 0),
         },
@@ -742,19 +745,47 @@ fn test_headless_dx12_gpu_tile_pool_lru_and_compute_mipmap_pyramid() {
     assert_eq!(px_at(32, 192), [0, 0, 255, 255], "LOD 1 BL quadrant must be Blue");
     assert_eq!(px_at(192, 192), [255, 255, 255, 255], "LOD 1 BR quadrant must be White");
 
-    // Verify LRU eviction triggers cleanly when exceeding the 16-slot VRAM capacity
+    // Verify SolidColor deduplication collapses 20 identical solid-red tiles onto the existing shared slot
+    let l_solid = pool.intern_layer("l_solid");
+    for i in 0..20i32 {
+        let _ = pool
+            .ensure_tile_uploaded(
+                &queue,
+                GpuTileKey {
+                    doc_id: d1,
+                    layer_id: l_solid,
+                    lod: 0,
+                    coord: TileCoord::new(i, 0),
+                },
+                &t_tl,
+                None,
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        pool.stats().slots_used,
+        5,
+        "20 identical SolidColor tiles must share 1 VRAM slot (4 solid + 1 LOD1 = 5)"
+    );
+
+    // Verify LRU eviction triggers cleanly when exceeding the 16-slot VRAM capacity with non-solid tiles
+    let mut non_solid_raw = vec![0u8; BYTES_32BIT];
+    non_solid_raw[0..4].copy_from_slice(&[255, 0, 0, 255]);
+    non_solid_raw[4..8].copy_from_slice(&[0, 255, 0, 255]);
+    let non_solid_tile = TileData::from_raw(TileFormat::Color32Bit, TileKind::Raster, non_solid_raw);
+    let l_evict = pool.intern_layer("l_evict");
     for i in 0..20i32 {
         pool.begin_frame();
         let _ = pool
             .ensure_tile_uploaded(
                 &queue,
                 GpuTileKey {
-                    doc_id: "d1".into(),
-                    layer_id: "l_evict".into(),
+                    doc_id: d1,
+                    layer_id: l_evict,
                     lod: 0,
                     coord: TileCoord::new(i, 0),
                 },
-                &t_tl,
+                &non_solid_tile,
                 None,
             )
             .unwrap();

@@ -133,7 +133,20 @@ export function computeBatchDeleteLayers(
     }
   }
 
-  const nextLayers = layers.filter((l) => !allToDelete.has(l.id));
+  const nextLayers = layers
+    .filter((l) => !allToDelete.has(l.id))
+    .map((l) => {
+      if (!l.parentId || !allToDelete.has(l.parentId)) return l;
+      // Reparent any preserved child whose parent folder was deleted to the nearest surviving ancestor (or root)
+      let curParent: string | null = l.parentId;
+      let depth = 0;
+      while (curParent && allToDelete.has(curParent) && depth < 64) {
+        const parentNode = layers.find((p) => p.id === curParent);
+        curParent = parentNode?.parentId ?? null;
+        depth++;
+      }
+      return { ...l, parentId: curParent };
+    });
   const nextActive = nextLayers.find((l) => l.type === 'raster') || nextLayers[0];
   const nextActiveId = nextActive ? nextActive.id : '';
 
@@ -207,8 +220,9 @@ export function computeMergeFolderLayers(
     monoThreshold: folder.monoThreshold ?? 128,
     monoExpressBlack: folder.monoExpressBlack ?? true,
     monoExpressWhite: folder.monoExpressWhite ?? true,
-    ...(folder.maskCanvas
+    ...(folder.hasMask || folder.maskCanvas
       ? {
+          hasMask: true,
           maskCanvas: folder.maskCanvas,
           maskEnabled: folder.maskEnabled,
           maskLinked: folder.maskLinked,

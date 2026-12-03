@@ -108,7 +108,14 @@ export function useLayerCrud(ctx: LayerManagerContext) {
       };
 
       let nextLayers = beforeLayers;
-      const insertIndex = currentActiveIdx >= 0 ? currentActiveIdx : 0;
+      const insertIndex =
+        currentActiveIdx >= 0
+          ? currentActiveLayer &&
+            isFolderLikeLayer(currentActiveLayer) &&
+            initialParentId === currentActiveLayer.id
+            ? currentActiveIdx + 1
+            : currentActiveIdx
+          : 0;
       if (!beforeLayers.some((l) => l.id === id)) {
         nextLayers = [...beforeLayers];
         nextLayers.splice(insertIndex, 0, createdLayer);
@@ -263,7 +270,9 @@ export function useLayerCrud(ctx: LayerManagerContext) {
 
       layersRef.current = res.nextLayers;
       setLayers(res.nextLayers);
+      let nextActiveForNative = beforeActiveLayerId;
       if (res.deletedIds.includes(beforeActiveLayerId)) {
+        nextActiveForNative = res.nextActiveId;
         setActiveLayerId(res.nextActiveId);
       } else {
         setSelectedLayerIds((prevSelected) =>
@@ -272,7 +281,22 @@ export function useLayerCrud(ctx: LayerManagerContext) {
       }
       const docId = activeSessionIdRef.current;
       if (docId) {
-        void deleteNativeLayer(docId, id, true);
+        const deletedTarget = prev.find((l) => l.id === id);
+        const targetWasFolder = isFolderLikeLayer(deletedTarget);
+        const preservedDescendant =
+          targetWasFolder &&
+          res.nextLayers.some((l) => {
+            const old = prev.find((p) => p.id === l.id);
+            return old && old.parentId !== l.parentId;
+          });
+        if (preservedDescendant) {
+          void syncNativeLayers(docId, res.nextLayers, nextActiveForNative, {
+            recordHistory: true,
+            historyLabel: t('Delete Layer'),
+          }).catch(() => {});
+        } else {
+          void deleteNativeLayer(docId, id, true).catch(() => {});
+        }
       }
     },
     [
@@ -305,7 +329,10 @@ export function useLayerCrud(ctx: LayerManagerContext) {
     setActiveLayerId(res.nextActiveId);
     const docId = activeSessionIdRef.current;
     if (docId) {
-      void syncNativeLayers(docId, res.nextLayers, res.nextActiveId);
+      void syncNativeLayers(docId, res.nextLayers, res.nextActiveId, {
+        recordHistory: true,
+        historyLabel: t('Delete Layers'),
+      }).catch(() => {});
     }
   }, [
     activeLayerIdRef,
@@ -328,7 +355,10 @@ export function useLayerCrud(ctx: LayerManagerContext) {
     setActiveLayerId(res.newFolder.id);
     const docId = activeSessionIdRef.current;
     if (docId) {
-      void syncNativeLayers(docId, res.nextLayers, res.newFolder.id);
+      void syncNativeLayers(docId, res.nextLayers, res.newFolder.id, {
+        recordHistory: true,
+        historyLabel: t('Group Layers'),
+      }).catch(() => {});
     }
   }, [activeLayerIdRef, activeSessionIdRef, layersRef, selectedLayerIdsRef, setActiveLayerId, setLayers]);
 

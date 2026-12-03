@@ -283,12 +283,63 @@ pub fn render_gradient_rgba8(params: &GradientParams, rect: RectI32) -> Vec<u8> 
                 })
                 .collect();
             let stride = cols + 1;
+            let expected_nodes = stride * (rows + 1);
+            let mut has_deformed_uv = false;
+            if parsed_nodes.len() == expected_nodes {
+                'uv_check: for r in 0..=rows {
+                    let ev = r as f32 / rows as f32;
+                    for c in 0..=cols {
+                        let eu = c as f32 / cols as f32;
+                        let n = &parsed_nodes[r * stride + c];
+                        if (n.0 - eu).abs() > 1e-3 || (n.1 - ev).abs() > 1e-3 {
+                            has_deformed_uv = true;
+                            break 'uv_check;
+                        }
+                    }
+                }
+            }
             let cx = mesh.x + mesh.width * 0.5;
             let cy = mesh.y + mesh.height * 0.5;
             let c_rot = (-mesh.rotation).cos();
             let s_rot = (-mesh.rotation).sin();
             let inv_w = 1.0 / mesh.width.max(1.0);
             let inv_h = 1.0 / mesh.height.max(1.0);
+
+            let eval_tri = |px: f32,
+                            py: f32,
+                            a: (f32, f32, [f32; 4]),
+                            b: (f32, f32, [f32; 4]),
+                            c: (f32, f32, [f32; 4])|
+             -> Option<[f32; 4]> {
+                let v0x = b.0 - a.0;
+                let v0y = b.1 - a.1;
+                let v1x = c.0 - a.0;
+                let v1y = c.1 - a.1;
+                let det = v0x * v1y - v1x * v0y;
+                if det.abs() < 1e-7 {
+                    return None;
+                }
+                let inv_det = 1.0 / det;
+                let vx = px - a.0;
+                let vy = py - a.1;
+                let w1 = (vx * v1y - v1x * vy) * inv_det;
+                let w2 = (v0x * vy - vx * v0y) * inv_det;
+                let w0 = 1.0 - w1 - w2;
+                if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 {
+                    let s0 = w0.clamp(0.0, 1.0);
+                    let s1 = w1.clamp(0.0, 1.0);
+                    let s2 = w2.clamp(0.0, 1.0);
+                    let sum = (s0 + s1 + s2).max(1e-6);
+                    let (f0, f1, f2) = (s0 / sum, s1 / sum, s2 / sum);
+                    return Some([
+                        a.2[0] * f0 + b.2[0] * f1 + c.2[0] * f2,
+                        a.2[1] * f0 + b.2[1] * f1 + c.2[1] * f2,
+                        a.2[2] * f0 + b.2[2] * f1 + c.2[2] * f2,
+                        a.2[3] * f0 + b.2[3] * f1 + c.2[3] * f2,
+                    ]);
+                }
+                None
+            };
 
             out.par_chunks_mut(w * 4)
                 .enumerate()
@@ -303,42 +354,79 @@ pub fn render_gradient_rgba8(params: &GradientParams, rect: RectI32) -> Vec<u8> 
                         let u = (lx * inv_w + 0.5).clamp(0.0, 1.0);
                         let v = (ly * inv_h + 0.5).clamp(0.0, 1.0);
 
-                        let col_f = (u * cols as f32).min(cols as f32 - 1e-5);
-                        let row_f = (v * rows as f32).min(rows as f32 - 1e-5);
-                        let ci = col_f.floor() as usize;
-                        let ri = row_f.floor() as usize;
-                        let fu = smooth_hermite(col_f - ci as f32);
-                        let fv = smooth_hermite(row_f - ri as f32);
+                        let mut col = if has_deformed_uv && parsed_nodes.len() == expected_nodes {
+                            let mut hit: Option<[f32; 4]> = None;
+                            'quad_loop: for r in 0..rows {
+                                for c in 0..cols {
+                                    let p00 = parsed_nodes[r * stride + c];
+                                    let p10 = parsed_nodes[r * stride + c + 1];
+                                    let p01 = parsed_nodes[(r + 1) * stride + c];
+                                    let p11 = parsed_nodes[(r + 1) * stride + c + 1];
+                                    if let Some(res) = eval_tri(u, v, p00, p10, p11)
+                                        .or_else(|| eval_tri(u, v, p00, p11, p01))
+                                    {
+                                        hit = Some(res);
+                                        break 'quad_loop;
+                                    }
+                                }
+                            }
+                            let mut c = hit.unwrap_or_else(|| {
+                                let mut acc = [0.0f32; 4];
+                                let mut wsum = 0.0f32;
+                                for &(nu, nv, nc) in &parsed_nodes {
+                                    let du = u - nu;
+                                    let dv = v - nv;
+                                    let d2 = du * du + dv * dv;
+                                    let wt = 1.0 / (d2 * d2 + 1e-6);
+                                    acc[0] += nc[0] * wt;
+                                    acc[1] += nc[1] * wt;
+                                    acc[2] += nc[2] * wt;
+                                    acc[3] += nc[3] * wt;
+                                    wsum += wt;
+                                }
+                                let inv = 1.0 / wsum.max(1e-6);
+                                [acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv]
+                            });
+                            c[3] *= op;
+                            c
+                        } else {
+                            let col_f = (u * cols as f32).min(cols as f32 - 1e-5);
+                            let row_f = (v * rows as f32).min(rows as f32 - 1e-5);
+                            let ci = col_f.floor() as usize;
+                            let ri = row_f.floor() as usize;
+                            let fu = smooth_hermite(col_f - ci as f32);
+                            let fv = smooth_hermite(row_f - ri as f32);
 
-                        let get_c = |c: usize, r: usize| -> [f32; 4] {
-                            parsed_nodes
-                                .get(r * stride + c)
-                                .map(|n| n.2)
-                                .unwrap_or([0.0, 0.0, 0.0, 1.0])
+                            let get_c = |c: usize, r: usize| -> [f32; 4] {
+                                parsed_nodes
+                                    .get(r * stride + c)
+                                    .map(|n| n.2)
+                                    .unwrap_or([0.0, 0.0, 0.0, 1.0])
+                            };
+                            let c00 = get_c(ci, ri);
+                            let c10 = get_c((ci + 1).min(cols), ri);
+                            let c01 = get_c(ci, (ri + 1).min(rows));
+                            let c11 = get_c((ci + 1).min(cols), (ri + 1).min(rows));
+
+                            let top = [
+                                c00[0] + (c10[0] - c00[0]) * fu,
+                                c00[1] + (c10[1] - c00[1]) * fu,
+                                c00[2] + (c10[2] - c00[2]) * fu,
+                                c00[3] + (c10[3] - c00[3]) * fu,
+                            ];
+                            let bot = [
+                                c01[0] + (c11[0] - c01[0]) * fu,
+                                c01[1] + (c11[1] - c01[1]) * fu,
+                                c01[2] + (c11[2] - c01[2]) * fu,
+                                c01[3] + (c11[3] - c01[3]) * fu,
+                            ];
+                            [
+                                top[0] + (bot[0] - top[0]) * fv,
+                                top[1] + (bot[1] - top[1]) * fv,
+                                top[2] + (bot[2] - top[2]) * fv,
+                                (top[3] + (bot[3] - top[3]) * fv) * op,
+                            ]
                         };
-                        let c00 = get_c(ci, ri);
-                        let c10 = get_c((ci + 1).min(cols), ri);
-                        let c01 = get_c(ci, (ri + 1).min(rows));
-                        let c11 = get_c((ci + 1).min(cols), (ri + 1).min(rows));
-
-                        let top = [
-                            c00[0] + (c10[0] - c00[0]) * fu,
-                            c00[1] + (c10[1] - c00[1]) * fu,
-                            c00[2] + (c10[2] - c00[2]) * fu,
-                            c00[3] + (c10[3] - c00[3]) * fu,
-                        ];
-                        let bot = [
-                            c01[0] + (c11[0] - c01[0]) * fu,
-                            c01[1] + (c11[1] - c01[1]) * fu,
-                            c01[2] + (c11[2] - c01[2]) * fu,
-                            c01[3] + (c11[3] - c01[3]) * fu,
-                        ];
-                        let mut col = [
-                            top[0] + (bot[0] - top[0]) * fv,
-                            top[1] + (bot[1] - top[1]) * fv,
-                            top[2] + (bot[2] - top[2]) * fv,
-                            (top[3] + (bot[3] - top[3]) * fv) * op,
-                        ];
                         if dither {
                             let b = BAYER_4X4[(ry & 3) * 4 + (rx & 3)] / 255.0;
                             col[0] += b;

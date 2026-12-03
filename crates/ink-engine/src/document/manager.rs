@@ -15,6 +15,154 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+fn collect_doc_managed_slots<'a>(
+    doc_id: &'a str,
+    doc: &'a mut Document,
+    slots: &mut Vec<ManagedTileSlot<'a>>,
+) {
+    for layer in &mut doc.layers {
+        let lid = layer.meta.id.as_str();
+        for (&coord, tile) in &mut layer.grid.tiles {
+            slots.push(ManagedTileSlot {
+                doc_id,
+                layer_id: lid,
+                kind: TileKind::Raster,
+                coord,
+                tile,
+                is_history: false,
+            });
+        }
+        for (&coord, tile) in &mut layer.grid.mask_tiles {
+            slots.push(ManagedTileSlot {
+                doc_id,
+                layer_id: lid,
+                kind: TileKind::Mask,
+                coord,
+                tile,
+                is_history: false,
+            });
+        }
+        for (&coord, tile) in &mut layer.grid.impasto_tiles {
+            slots.push(ManagedTileSlot {
+                doc_id,
+                layer_id: lid,
+                kind: TileKind::ImpastoHeight,
+                coord,
+                tile,
+                is_history: false,
+            });
+        }
+    }
+
+    // Include CoW undo/redo history tiles so shared Arcs are deduplicated accurately
+    // and cold undo steps are LZ4-compressed and paged to scratch disk under budget pressure.
+    for entry in doc.history.entries_mut() {
+        for delta in &mut entry.tile_deltas {
+            let lid = delta.layer_id.as_str();
+            let kind = delta.kind;
+            let coord = delta.coord;
+            if let Some(ref mut before) = delta.before {
+                slots.push(ManagedTileSlot {
+                    doc_id,
+                    layer_id: lid,
+                    kind,
+                    coord,
+                    tile: before,
+                    is_history: true,
+                });
+            }
+            if let Some(ref mut after) = delta.after {
+                slots.push(ManagedTileSlot {
+                    doc_id,
+                    layer_id: lid,
+                    kind,
+                    coord,
+                    tile: after,
+                    is_history: true,
+                });
+            }
+        }
+        if let Some(ref mut lt) = entry.layer_tree_delta {
+            for (lid, grid) in lt
+                .before_grids
+                .iter_mut()
+                .chain(lt.after_grids.iter_mut())
+            {
+                let lid = lid.as_str();
+                for (&coord, tile) in &mut grid.tiles {
+                    slots.push(ManagedTileSlot {
+                        doc_id,
+                        layer_id: lid,
+                        kind: TileKind::Raster,
+                        coord,
+                        tile,
+                        is_history: true,
+                    });
+                }
+                for (&coord, tile) in &mut grid.mask_tiles {
+                    slots.push(ManagedTileSlot {
+                        doc_id,
+                        layer_id: lid,
+                        kind: TileKind::Mask,
+                        coord,
+                        tile,
+                        is_history: true,
+                    });
+                }
+                for (&coord, tile) in &mut grid.impasto_tiles {
+                    slots.push(ManagedTileSlot {
+                        doc_id,
+                        layer_id: lid,
+                        kind: TileKind::ImpastoHeight,
+                        coord,
+                        tile,
+                        is_history: true,
+                    });
+                }
+            }
+        }
+        if let Some(ref mut cr) = entry.canvas_resize_delta {
+            for (lid, grid) in cr
+                .before_grids
+                .iter_mut()
+                .chain(cr.after_grids.iter_mut())
+            {
+                let lid = lid.as_str();
+                for (&coord, tile) in &mut grid.tiles {
+                    slots.push(ManagedTileSlot {
+                        doc_id,
+                        layer_id: lid,
+                        kind: TileKind::Raster,
+                        coord,
+                        tile,
+                        is_history: true,
+                    });
+                }
+                for (&coord, tile) in &mut grid.mask_tiles {
+                    slots.push(ManagedTileSlot {
+                        doc_id,
+                        layer_id: lid,
+                        kind: TileKind::Mask,
+                        coord,
+                        tile,
+                        is_history: true,
+                    });
+                }
+                for (&coord, tile) in &mut grid.impasto_tiles {
+                    slots.push(ManagedTileSlot {
+                        doc_id,
+                        layer_id: lid,
+                        kind: TileKind::ImpastoHeight,
+                        coord,
+                        tile,
+                        is_history: true,
+                    });
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MemoryPurgeOutcome {
@@ -163,39 +311,10 @@ impl DocumentManager {
         let prev_id = self.active_doc_id.clone();
         if let Some(ref pid) = prev_id {
             if Some(pid.as_str()) != next_id && self.memory.config.offload_inactive_tabs {
-                // Compress previous tab's raw tiles into L2 LZ4 RAM in-process (instant, zero disk stall)
+                // Compress previous tab's raw tiles (including history) into L2 LZ4 RAM in-process
                 if let Some(prev_doc) = self.documents.get_mut(pid) {
                     let mut slots = Vec::new();
-                    for layer in &mut prev_doc.layers {
-                        let lid = layer.meta.id.as_str();
-                        for (&coord, tile) in &mut layer.grid.tiles {
-                            slots.push(ManagedTileSlot {
-                                doc_id: pid.as_str(),
-                                layer_id: lid,
-                                kind: TileKind::Raster,
-                                coord,
-                                tile,
-                            });
-                        }
-                        for (&coord, tile) in &mut layer.grid.mask_tiles {
-                            slots.push(ManagedTileSlot {
-                                doc_id: pid.as_str(),
-                                layer_id: lid,
-                                kind: TileKind::Mask,
-                                coord,
-                                tile,
-                            });
-                        }
-                        for (&coord, tile) in &mut layer.grid.impasto_tiles {
-                            slots.push(ManagedTileSlot {
-                                doc_id: pid.as_str(),
-                                layer_id: lid,
-                                kind: TileKind::ImpastoHeight,
-                                coord,
-                                tile,
-                            });
-                        }
-                    }
+                    collect_doc_managed_slots(pid.as_str(), prev_doc, &mut slots);
                     let _ = self.memory.compress_all_to_lz4(slots);
                 }
             }
@@ -245,42 +364,12 @@ impl DocumentManager {
         }
     }
 
-    /// Enforces the shared CPU RAM budget across all open documents (L2 LZ4 -> L3 Scratch Disk).
+    /// Enforces the shared CPU RAM budget across all open documents (live layers + undo history).
     pub fn enforce_memory_budget(&mut self) -> Result<(usize, usize, u64), String> {
         let ctx = self.build_eviction_context();
         let mut slots = Vec::new();
         for (doc_id, doc) in &mut self.documents {
-            let did = doc_id.as_str();
-            for layer in &mut doc.layers {
-                let lid = layer.meta.id.as_str();
-                for (&coord, tile) in &mut layer.grid.tiles {
-                    slots.push(ManagedTileSlot {
-                        doc_id: did,
-                        layer_id: lid,
-                        kind: TileKind::Raster,
-                        coord,
-                        tile,
-                    });
-                }
-                for (&coord, tile) in &mut layer.grid.mask_tiles {
-                    slots.push(ManagedTileSlot {
-                        doc_id: did,
-                        layer_id: lid,
-                        kind: TileKind::Mask,
-                        coord,
-                        tile,
-                    });
-                }
-                for (&coord, tile) in &mut layer.grid.impasto_tiles {
-                    slots.push(ManagedTileSlot {
-                        doc_id: did,
-                        layer_id: lid,
-                        kind: TileKind::ImpastoHeight,
-                        coord,
-                        tile,
-                    });
-                }
-            }
+            collect_doc_managed_slots(doc_id.as_str(), doc, &mut slots);
         }
         self.memory.enforce_budget(slots, &ctx)
     }
@@ -295,38 +384,8 @@ impl DocumentManager {
 
         for (doc_id, doc) in &mut self.documents {
             let is_active = active_id.as_deref() == Some(doc_id.as_str());
-            let did = doc_id.as_str();
             let mut slots = Vec::new();
-            for layer in &mut doc.layers {
-                let lid = layer.meta.id.as_str();
-                for (&coord, tile) in &mut layer.grid.tiles {
-                    slots.push(ManagedTileSlot {
-                        doc_id: did,
-                        layer_id: lid,
-                        kind: TileKind::Raster,
-                        coord,
-                        tile,
-                    });
-                }
-                for (&coord, tile) in &mut layer.grid.mask_tiles {
-                    slots.push(ManagedTileSlot {
-                        doc_id: did,
-                        layer_id: lid,
-                        kind: TileKind::Mask,
-                        coord,
-                        tile,
-                    });
-                }
-                for (&coord, tile) in &mut layer.grid.impasto_tiles {
-                    slots.push(ManagedTileSlot {
-                        doc_id: did,
-                        layer_id: lid,
-                        kind: TileKind::ImpastoHeight,
-                        coord,
-                        tile,
-                    });
-                }
-            }
+            collect_doc_managed_slots(doc_id.as_str(), doc, &mut slots);
             if !is_active || include_active_to_disk {
                 let (d_cnt, d_freed) = self.memory.evict_all_to_disk(slots)?;
                 disk_count += d_cnt;

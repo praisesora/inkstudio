@@ -67,6 +67,7 @@ import {
   nativeCollabRemoteStrokeFinish,
   nativeCollabRemoteStrokeStart,
   nativeRasterizeVectorLayer,
+  setNativeCollabPointsEnabled,
 } from '../utils/nativeEngineBridge';
 import {
   documentStoreActions,
@@ -1337,6 +1338,14 @@ export function useCollabSync({
     }
   }, [layers, mp.isConnected, mp.myRole]);
 
+  // Only stream full committed stroke point arrays from Rust when multiplayer is connected
+  useEffect(() => {
+    void setNativeCollabPointsEnabled(Boolean(mp.isConnected));
+    return () => {
+      void setNativeCollabPointsEnabled(false);
+    };
+  }, [mp.isConnected]);
+
   // Reactive document-level state broadcaster: Perspective Ruler, Straight Ruler, Animation Timeline
   useEffect(() => {
     const state = useDocumentStore.getState();
@@ -1408,20 +1417,18 @@ export function useCollabSync({
     (finalHostName: string) => {
       const hostPeerId = mp.myPeer.id;
 
-      // Stamp ownership on host's existing non-background layers to protect them from accidental guest deletion
-      setLayers((prev) => {
-        const next = prev.map((l) => {
-          if (l.id === 'layer-bg' || l.id.startsWith('layer-bg')) return l;
-          if (l.ownerPeerId !== undefined) return l;
-          return { ...l, ownerPeerId: hostPeerId, ownerPeerName: finalHostName };
-        });
-        layersRef.current = next;
-        return next;
+      // Stamp ownership synchronously so any subsequent renameLayer reads the stamped layersRef
+      const stamped = layersRef.current.map((l) => {
+        if (l.id === 'layer-bg' || l.id.startsWith('layer-bg')) return l;
+        if (l.ownerPeerId !== undefined) return l;
+        return { ...l, ownerPeerId: hostPeerId, ownerPeerName: finalHostName };
       });
+      layersRef.current = stamped;
+      setLayers(stamped);
 
       const defaultLayer =
-        layersRef.current.find((l) => l.id === activeLayerId) ||
-        layersRef.current.find(
+        stamped.find((l) => l.id === activeLayerId) ||
+        stamped.find(
           (l) => l.type === 'raster' && l.id !== 'layer-bg' && !l.id.startsWith('layer-bg')
         );
       if (
@@ -1431,7 +1438,7 @@ export function useCollabSync({
       ) {
         const hostLayerName = getNextCollabLayerName(
           finalHostName,
-          layersRef.current.filter((l) => l.id !== defaultLayer.id)
+          stamped.filter((l) => l.id !== defaultLayer.id)
         );
         renameLayer(defaultLayer.id, hostLayerName);
       }

@@ -14,13 +14,13 @@
 
 use crate::document::{Document, LayerNode};
 use crate::memory::{GpuTileKey, GpuTilePool, ScratchBackend};
-use crate::tiles::{
-    allocate_tile_version, format::rgba16f_to_rgba8_dithered, TileCoord, BYTES_16F, BYTES_32BIT,
-    BYTES_R16F, TILE_SIZE,
-};
+use crate::tiles::{allocate_tile_version, TileCoord, BYTES_32BIT, BYTES_R16F, TILE_SIZE};
 use bytemuck::{Pod, Zeroable};
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::num::NonZeroU64;
+
+const NP_UNIFORM_STRIDE: u64 = 256;
 
 /// Fullscreen 1-triangle hardware blit converting `R32Float` compute scratch -> `R16Float` height slice.
 const R32F_TO_R16F_BLIT_WGSL: &str = r#"
@@ -84,6 +84,65 @@ fn cs_composite_ground(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
+/// GPU compute shader packing straight `Rgba16Float` tiles directly into 4×4 Bayer-dithered
+/// packed `u32` RGBA8 (256 KB/tile instead of 512 KB/tile) so pen-up commit cuts PCIe readback
+/// bandwidth in half and removes 100% of CPU `rgba16f_to_rgba8_dithered` work from the render thread!
+const NP_PACK_RGBA8_WGSL: &str = r#"
+struct NpPackUniforms {
+    src_slot: i32,
+    out_tile_idx: u32,
+    _pad0: u32,
+    _pad1: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: NpPackUniforms;
+@group(0) @binding(1) var src_color_atlas: texture_2d_array<f32>;
+@group(0) @binding(2) var<storage, read_write> out_rgba8_buf: array<u32>;
+
+const BAYER_4X4: array<f32, 16> = array<f32, 16>(
+    -0.46875,  0.03125, -0.34375,  0.15625,
+     0.28125, -0.21875,  0.40625, -0.09375,
+    -0.28125,  0.21875, -0.40625,  0.09375,
+     0.46875, -0.03125,  0.34375, -0.15625,
+);
+
+fn quantize_dither(v_in: f32, dither: f32) -> u32 {
+    let v = clamp(v_in, 0.0, 1.0);
+    if (v <= 0.0) {
+        return 0u;
+    }
+    if (v >= 1.0) {
+        return 255u;
+    }
+    return u32(floor(clamp(v * 255.0 + dither, 0.0, 255.0) + 0.5));
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn cs_pack_rgba8(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= 256u || gid.y >= 256u) {
+        return;
+    }
+    let xy = vec2<i32>(i32(gid.x), i32(gid.y));
+    let c = textureLoad(src_color_atlas, xy, u.src_slot, 0);
+    let dither = BAYER_4X4[(gid.y & 3u) * 4u + (gid.x & 3u)];
+    let r = quantize_dither(c.r, dither);
+    let g = quantize_dither(c.g, dither);
+    let b = quantize_dither(c.b, dither);
+    let a = quantize_dither(c.a, dither);
+    let flat = u.out_tile_idx * 65536u + gid.y * 256u + gid.x;
+    out_rgba8_buf[flat] = r | (g << 8u) | (b << 16u) | (a << 24u);
+}
+"#;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct NpPackUniforms {
+    src_slot: i32,
+    out_tile_idx: u32,
+    _pad0: u32,
+    _pad1: u32,
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct GroundLayerUniforms {
@@ -93,12 +152,39 @@ struct GroundLayerUniforms {
     _pad: u32,
 }
 
+/// Prepared GPU tile-initialization plan encoded into the caller's single `CommandEncoder`.
+pub struct InitTilesPlan {
+    tile_inits: Vec<TileInitOp>,
+    ground_inits: Vec<GroundInitOp>,
+    pinned_color_slots: Vec<u32>,
+    pinned_impasto_slots: Vec<u32>,
+}
+
+struct TileInitOp {
+    dst_slot: u32,
+    color_src_slot: Option<u32>,
+    height_src_slot: Option<u32>,
+}
+
+struct GroundInitOp {
+    dst_slot: u32,
+    start_uniform_idx: usize,
+    layer_count: usize,
+}
+
 /// Output of committing an active GPU natural-paint / impasto stroke back to CPU CoW tiles.
 pub struct CommittedNaturalPaintBatch {
     /// `(coord, rgba8_256kb, gpu_slot_version)` ready for `SparseLayerGrid::apply_gpu_committed_tiles`.
     pub color_tiles: Vec<(TileCoord, Vec<u8>, u64)>,
     /// `(coord, r16f_128kb, gpu_slot_version)` ready for `SparseLayerGrid::apply_gpu_committed_impasto_tiles`.
     pub impasto_tiles: Vec<(TileCoord, Vec<u8>, u64)>,
+}
+
+/// Lazy `Rgba16Float` `256×256` `Texture2DArray` pool used for ColorMixing opacity-capping & wet-edge.
+pub struct LazyRgba16fArray {
+    pub tex: wgpu::Texture,
+    pub array_view: wgpu::TextureView,
+    pub slice_views: Vec<wgpu::TextureView>,
 }
 
 /// Sparse GPU `256×256` working tile pools for a live Natural Paint / Color Mixing / Impasto stroke.
@@ -116,10 +202,23 @@ pub struct NaturalPaintTilePools {
     /// Lazy 1:1 document-space ground below active layer (`Rgba16Float`, populated only when `mixGroundColor` is true).
     pub ground_tex: wgpu::Texture,
     pub ground_array_view: wgpu::TextureView,
+    ground_slice_views: Vec<wgpu::TextureView>,
+
+    /// Lazy ColorMixing pre-stroke base snapshot & resolved opacity/wet-edge display pools
+    /// (allocated on-demand ONLY when a ColorMixing stroke uses `opacity < 1.0` or `wet_edge > 0.01`).
+    pub cmix_base: Option<LazyRgba16fArray>,
+    pub cmix_display: Option<LazyRgba16fArray>,
+    pub cmix_cov: Option<LazyRgba16fArray>,
+    pub use_cmix_display: bool,
+    pub use_cmix_cov: bool,
 
     /// Reusable `256×256` compute storage scratch textures (avoiding read/write aliasing hazards).
     pub color_scratch_tex: wgpu::Texture,
     pub color_scratch_view: wgpu::TextureView,
+    pub cmix_cov_scratch_tex: wgpu::Texture,
+    pub cmix_cov_scratch_view: wgpu::TextureView,
+    _dummy_rgba16f_array_tex: wgpu::Texture,
+    pub dummy_rgba16f_array_view: wgpu::TextureView,
     pub height_scratch_r32f_tex: wgpu::Texture,
     pub height_scratch_r32f_view: wgpu::TextureView,
     pub ground_scratch_a_tex: wgpu::Texture,
@@ -127,14 +226,32 @@ pub struct NaturalPaintTilePools {
     pub ground_scratch_b_tex: wgpu::Texture,
     pub ground_scratch_b_view: wgpu::TextureView,
 
-    /// Hardware `R32Float -> R16Float` blit pipeline + ground layer composite compute pipeline.
-    r32_to_r16_bgl: wgpu::BindGroupLayout,
+    /// Hardware `R32Float -> R16Float` blit pipeline + ground layer composite + GPU RGBA8 pack pipeline.
+    r32_to_r16_bg: wgpu::BindGroup,
     r32_to_r16_pipe: wgpu::RenderPipeline,
     ground_bgl: wgpu::BindGroupLayout,
     ground_pipe: wgpu::ComputePipeline,
     ground_uniform_buf: wgpu::Buffer,
+    ground_uniform_cap: usize,
+    pack_bgl: wgpu::BindGroupLayout,
+    pack_pipe: wgpu::ComputePipeline,
+    pack_uniform_buf: wgpu::Buffer,
+    pack_uniform_cap: usize,
+    pack_uniform_gen: u64,
+    pack_uniform_staging: Vec<u8>,
+    cached_pack_bg: Option<((u64, u64, u64, bool), wgpu::BindGroup)>,
+
+    // GPU packed RGBA8 storage + double-buffered reusable commit readback staging buffers
+    commit_rgba8_storage: Option<wgpu::Buffer>,
+    commit_rgba8_storage_gen: u64,
+    commit_color_staging: [Option<wgpu::Buffer>; 2],
+    commit_color_staging_cap: usize,
+    commit_height_staging: [Option<wgpu::Buffer>; 2],
+    commit_height_staging_cap: usize,
+    commit_rb_idx: usize,
 
     capacity: u32,
+    pub atlas_gen: u64,
     /// Map of touched `TileCoord -> slot index` for the active stroke.
     pub coord_to_slot: HashMap<TileCoord, u32>,
     /// Tracks which slots already had their ground-below tiles composited.
@@ -152,7 +269,7 @@ impl NaturalPaintTilePools {
             Self::create_rgba16f_array(device, "ink-np-color-pool", cap);
         let (height_tex, height_array_view, height_slice_views) =
             Self::create_r16f_array(device, "ink-np-height-pool", cap);
-        let (ground_tex, ground_array_view, _) =
+        let (ground_tex, ground_array_view, ground_slice_views) =
             Self::create_rgba16f_array(device, "ink-np-ground-pool", cap);
 
         let mk_rgba16f_scratch = |label: &str| {
@@ -178,6 +295,29 @@ impl NaturalPaintTilePools {
         };
 
         let (color_scratch_tex, color_scratch_view) = mk_rgba16f_scratch("ink-np-color-scratch");
+        let (cmix_cov_scratch_tex, cmix_cov_scratch_view) =
+            mk_rgba16f_scratch("ink-np-cmix-cov-scratch");
+        let dummy_rgba16f_array_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ink-np-dummy-rgba16f-array"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let dummy_rgba16f_array_view =
+            dummy_rgba16f_array_tex.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                base_array_layer: 0,
+                array_layer_count: Some(1),
+                ..Default::default()
+            });
         let (ground_scratch_a_tex, ground_scratch_a_view) =
             mk_rgba16f_scratch("ink-np-ground-scratch-a");
         let (ground_scratch_b_tex, ground_scratch_b_view) =
@@ -250,6 +390,15 @@ impl NaturalPaintTilePools {
             cache: None,
         });
 
+        let r32_to_r16_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ink-np-r32-to-r16-bg"),
+            layout: &r32_to_r16_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&height_scratch_r32f_view),
+            }],
+        });
+
         let ground_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ink-np-ground-bgl"),
             entries: &[
@@ -258,8 +407,10 @@ impl NaturalPaintTilePools {
                     visibility: wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+                        has_dynamic_offset: true,
+                        min_binding_size: NonZeroU64::new(
+                            std::mem::size_of::<GroundLayerUniforms>() as u64,
+                        ),
                     },
                     count: None,
                 },
@@ -312,9 +463,72 @@ impl NaturalPaintTilePools {
             compilation_options: Default::default(),
             cache: None,
         });
+        let ground_uniform_cap = 64usize;
         let ground_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ink-np-ground-uniforms"),
-            size: std::mem::size_of::<GroundLayerUniforms>() as u64,
+            label: Some("ink-np-ground-uniforms-dyn"),
+            size: ground_uniform_cap as u64 * NP_UNIFORM_STRIDE,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let pack_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ink-np-pack-rgba8-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: NonZeroU64::new(
+                            std::mem::size_of::<NpPackUniforms>() as u64,
+                        ),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pack_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ink-np-pack-rgba8-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(NP_PACK_RGBA8_WGSL)),
+        });
+        let pack_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ink-np-pack-rgba8-pl"),
+            bind_group_layouts: &[Some(&pack_bgl)],
+            immediate_size: 0,
+        });
+        let pack_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("ink-np-pack-rgba8-pipe"),
+            layout: Some(&pack_pl),
+            module: &pack_shader,
+            entry_point: Some("cs_pack_rgba8"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let pack_uniform_cap = 64usize;
+        let pack_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ink-np-pack-uniforms-dyn"),
+            size: pack_uniform_cap as u64 * NP_UNIFORM_STRIDE,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -328,20 +542,46 @@ impl NaturalPaintTilePools {
             height_slice_views,
             ground_tex,
             ground_array_view,
+            ground_slice_views,
+            cmix_base: None,
+            cmix_display: None,
+            cmix_cov: None,
+            use_cmix_display: false,
+            use_cmix_cov: false,
             color_scratch_tex,
             color_scratch_view,
+            cmix_cov_scratch_tex,
+            cmix_cov_scratch_view,
+            _dummy_rgba16f_array_tex: dummy_rgba16f_array_tex,
+            dummy_rgba16f_array_view,
             height_scratch_r32f_tex,
             height_scratch_r32f_view,
             ground_scratch_a_tex,
             ground_scratch_a_view,
             ground_scratch_b_tex,
             ground_scratch_b_view,
-            r32_to_r16_bgl,
+            r32_to_r16_bg,
             r32_to_r16_pipe,
             ground_bgl,
             ground_pipe,
             ground_uniform_buf,
+            ground_uniform_cap,
+            pack_bgl,
+            pack_pipe,
+            pack_uniform_buf,
+            pack_uniform_cap,
+            pack_uniform_gen: 1,
+            pack_uniform_staging: Vec::with_capacity(64 * NP_UNIFORM_STRIDE as usize),
+            cached_pack_bg: None,
+            commit_rgba8_storage: None,
+            commit_rgba8_storage_gen: 1,
+            commit_color_staging: [None, None],
+            commit_color_staging_cap: 0,
+            commit_height_staging: [None, None],
+            commit_height_staging_cap: 0,
+            commit_rb_idx: 0,
             capacity: cap,
+            atlas_gen: 1,
             coord_to_slot: HashMap::new(),
             ground_populated: HashMap::new(),
             impasto_dirty: false,
@@ -432,6 +672,80 @@ impl NaturalPaintTilePools {
         self.coord_to_slot.clear();
         self.ground_populated.clear();
         self.impasto_dirty = false;
+        if self.use_cmix_display || self.use_cmix_cov {
+            self.use_cmix_display = false;
+            self.use_cmix_cov = false;
+            self.atlas_gen = self.atlas_gen.saturating_add(1);
+        }
+    }
+
+    /// Configures lazy ColorMixing post-processing pools (`cmix_base`, `cmix_display`, `cmix_cov`)
+    /// for the active stroke. Allocates ZERO VRAM when both `need_display` and `need_cov` are false!
+    pub fn configure_cmix_post_pools(
+        &mut self,
+        device: &wgpu::Device,
+        need_display: bool,
+        need_cov: bool,
+    ) {
+        let mut bumped = false;
+        if need_display && (self.cmix_base.is_none() || self.cmix_display.is_none()) {
+            let (bt, bv, bs) =
+                Self::create_rgba16f_array(device, "ink-np-cmix-base-pool", self.capacity);
+            let (dt, dv, ds) =
+                Self::create_rgba16f_array(device, "ink-np-cmix-display-pool", self.capacity);
+            self.cmix_base = Some(LazyRgba16fArray {
+                tex: bt,
+                array_view: bv,
+                slice_views: bs,
+            });
+            self.cmix_display = Some(LazyRgba16fArray {
+                tex: dt,
+                array_view: dv,
+                slice_views: ds,
+            });
+            bumped = true;
+        }
+        if need_cov && self.cmix_cov.is_none() {
+            let (ct, cv, cs) =
+                Self::create_rgba16f_array(device, "ink-np-cmix-cov-pool", self.capacity);
+            self.cmix_cov = Some(LazyRgba16fArray {
+                tex: ct,
+                array_view: cv,
+                slice_views: cs,
+            });
+            bumped = true;
+        }
+        if self.use_cmix_display != need_display || self.use_cmix_cov != need_cov {
+            self.use_cmix_display = need_display;
+            self.use_cmix_cov = need_cov;
+            bumped = true;
+        }
+        if bumped {
+            self.atlas_gen = self.atlas_gen.saturating_add(1);
+        }
+    }
+
+    /// Returns the color atlas view that should be projected live into the viewport (display pool
+    /// when opacity-capping or wet-edge post-resolve is active, raw `color_array_view` otherwise).
+    #[inline]
+    pub fn active_display_color_view(&self) -> &wgpu::TextureView {
+        if self.use_cmix_display {
+            if let Some(ref disp) = self.cmix_display {
+                return &disp.array_view;
+            }
+        }
+        &self.color_array_view
+    }
+
+    /// Returns the coverage pool view (or a 1×1 dummy view when wet-edge coverage tracking is off).
+    #[inline]
+    pub fn cmix_cov_array_view(&self) -> &wgpu::TextureView {
+        if self.use_cmix_cov {
+            if let Some(ref cov) = self.cmix_cov {
+                return &cov.array_view;
+            }
+        }
+        &self.dummy_rgba16f_array_view
     }
 
     /// Ensures the pool has room for at least `needed` slots (grows cleanly on GPU if needed).
@@ -454,8 +768,38 @@ impl NaturalPaintTilePools {
             Self::create_rgba16f_array(device, "ink-np-color-pool", new_cap);
         let (new_height, new_height_v, new_height_slices) =
             Self::create_r16f_array(device, "ink-np-height-pool", new_cap);
-        let (new_ground, new_ground_v, _) =
+        let (new_ground, new_ground_v, new_ground_slices) =
             Self::create_rgba16f_array(device, "ink-np-ground-pool", new_cap);
+        let new_cmix_base = if self.cmix_base.is_some() {
+            let (t, v, s) = Self::create_rgba16f_array(device, "ink-np-cmix-base-pool", new_cap);
+            Some(LazyRgba16fArray {
+                tex: t,
+                array_view: v,
+                slice_views: s,
+            })
+        } else {
+            None
+        };
+        let new_cmix_display = if self.cmix_display.is_some() {
+            let (t, v, s) = Self::create_rgba16f_array(device, "ink-np-cmix-display-pool", new_cap);
+            Some(LazyRgba16fArray {
+                tex: t,
+                array_view: v,
+                slice_views: s,
+            })
+        } else {
+            None
+        };
+        let new_cmix_cov = if self.cmix_cov.is_some() {
+            let (t, v, s) = Self::create_rgba16f_array(device, "ink-np-cmix-cov-pool", new_cap);
+            Some(LazyRgba16fArray {
+                tex: t,
+                array_view: v,
+                slice_views: s,
+            })
+        } else {
+            None
+        };
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("ink-np-pool-grow"),
@@ -512,6 +856,59 @@ impl NaturalPaintTilePools {
                 },
                 ext,
             );
+            if let (Some(old_b), Some(new_b)) = (self.cmix_base.as_ref(), new_cmix_base.as_ref()) {
+                encoder.copy_texture_to_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &old_b.tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &new_b.tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    ext,
+                );
+            }
+            if let (Some(old_d), Some(new_d)) =
+                (self.cmix_display.as_ref(), new_cmix_display.as_ref())
+            {
+                encoder.copy_texture_to_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &old_d.tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &new_d.tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    ext,
+                );
+            }
+            if let (Some(old_c), Some(new_c)) = (self.cmix_cov.as_ref(), new_cmix_cov.as_ref()) {
+                encoder.copy_texture_to_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &old_c.tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &new_c.tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    ext,
+                );
+            }
         }
         queue.submit(Some(encoder.finish()));
 
@@ -523,7 +920,502 @@ impl NaturalPaintTilePools {
         self.height_slice_views = new_height_slices;
         self.ground_tex = new_ground;
         self.ground_array_view = new_ground_v;
+        self.ground_slice_views = new_ground_slices;
+        self.cmix_base = new_cmix_base;
+        self.cmix_display = new_cmix_display;
+        self.cmix_cov = new_cmix_cov;
         self.capacity = new_cap;
+        self.atlas_gen = self.atlas_gen.saturating_add(1);
+    }
+
+    fn ensure_ground_uniform_capacity(&mut self, device: &wgpu::Device, needed: usize) {
+        if needed <= self.ground_uniform_cap {
+            return;
+        }
+        let new_cap = needed.next_power_of_two().max(64);
+        self.ground_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ink-np-ground-uniforms-dyn"),
+            size: new_cap as u64 * NP_UNIFORM_STRIDE,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.ground_uniform_cap = new_cap;
+    }
+
+    /// Prepares batched GPU initialization for all `coords` (allocating slots, uploading missing
+    /// source tiles to `GpuTilePool`, pinning source slots, and uploading all `GroundLayerUniforms`
+    /// in ONE `queue.write_buffer`). Call [`Self::encode_init_tiles_plan`] inside the single
+    /// dispatch `CommandEncoder` and [`Self::unpin_init_plan`] after `queue.submit`!
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_init_tiles_batch(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tile_pool: &mut GpuTilePool,
+        doc: &Document,
+        active_layer: &LayerNode,
+        coords: &[TileCoord],
+        mix_ground_color: bool,
+        scratch: Option<&dyn ScratchBackend>,
+    ) -> InitTilesPlan {
+        let mut new_count = 0u32;
+        for &coord in coords {
+            if !self.coord_to_slot.contains_key(&coord) {
+                new_count += 1;
+            }
+        }
+        if new_count > 0 {
+            let needed = self.coord_to_slot.len() as u32 + new_count;
+            self.grow_if_needed(device, queue, needed);
+        }
+
+        let active_idx = doc
+            .layers
+            .iter()
+            .position(|l| l.meta.id == active_layer.meta.id);
+
+        let mut tile_inits = Vec::new();
+        let mut ground_inits = Vec::new();
+        let mut ground_uniforms: Vec<GroundLayerUniforms> = Vec::new();
+        let mut pinned_color_slots = Vec::new();
+        let mut pinned_impasto_slots = Vec::new();
+        let mut has_any_impasto_copy = false;
+
+        for &coord in coords {
+            let (slot, newly_alloc) = if let Some(&existing) = self.coord_to_slot.get(&coord) {
+                (existing, false)
+            } else {
+                let s = (self.coord_to_slot.len() as u32).min(self.capacity - 1);
+                self.coord_to_slot.insert(coord, s);
+                self.gpu_pickup_tile_inits += 1;
+                (s, true)
+            };
+
+            if newly_alloc {
+                let doc_key = tile_pool.intern_doc(&doc.id);
+                let active_layer_key = tile_pool.intern_layer(&active_layer.meta.id);
+                let color_src_slot = active_layer.grid.get_tile(coord).and_then(|tile| {
+                    let key = GpuTileKey {
+                        doc_id: doc_key,
+                        layer_id: active_layer_key,
+                        lod: 0,
+                        coord,
+                    };
+                    tile_pool.ensure_tile_uploaded(queue, key, tile, scratch).ok()
+                });
+                if let Some(s) = color_src_slot {
+                    tile_pool.pin_slot(s);
+                    pinned_color_slots.push(s);
+                }
+
+                let height_src_slot = active_layer.grid.get_impasto_tile(coord).and_then(|tile| {
+                    let key = GpuTileKey {
+                        doc_id: doc_key,
+                        layer_id: active_layer_key,
+                        lod: 0,
+                        coord,
+                    };
+                    tile_pool
+                        .ensure_impasto_uploaded(device, queue, key, tile, scratch)
+                        .ok()
+                });
+                if let Some(s) = height_src_slot {
+                    tile_pool.pin_impasto_slot(s);
+                    pinned_impasto_slots.push(s);
+                    has_any_impasto_copy = true;
+                }
+
+                tile_inits.push(TileInitOp {
+                    dst_slot: slot,
+                    color_src_slot,
+                    height_src_slot,
+                });
+            }
+
+            if mix_ground_color && !self.ground_populated.get(&coord).copied().unwrap_or(false) {
+                let mut lower_slots: Vec<(u32, f32)> = Vec::new();
+                if let Some(aidx) = active_idx {
+                    let doc_key = tile_pool.intern_doc(&doc.id);
+                    for layer in doc.layers[aidx + 1..].iter().rev() {
+                        if !doc.is_layer_effectively_visible(&layer.meta.id)
+                            || !layer.meta.layer_type.has_tiles()
+                        {
+                            continue;
+                        }
+                        let eff_op = doc.effective_opacity(&layer.meta.id);
+                        if eff_op <= 0.001 {
+                            continue;
+                        }
+                        if let Some(tile) = layer.grid.get_tile(coord) {
+                            let layer_key = tile_pool.intern_layer(&layer.meta.id);
+                            let key = GpuTileKey {
+                                doc_id: doc_key,
+                                layer_id: layer_key,
+                                lod: 0,
+                                coord,
+                            };
+                            if let Ok(src_slot) =
+                                tile_pool.ensure_tile_uploaded(queue, key, tile, scratch)
+                            {
+                                tile_pool.pin_slot(src_slot);
+                                pinned_color_slots.push(src_slot);
+                                lower_slots.push((src_slot, eff_op));
+                            }
+                        }
+                    }
+                }
+                let start_uniform_idx = ground_uniforms.len();
+                for (idx, &(src_slot, opacity)) in lower_slots.iter().enumerate() {
+                    ground_uniforms.push(GroundLayerUniforms {
+                        src_slot: src_slot as i32,
+                        opacity,
+                        is_first: u32::from(idx == 0),
+                        _pad: 0,
+                    });
+                }
+                ground_inits.push(GroundInitOp {
+                    dst_slot: slot,
+                    start_uniform_idx,
+                    layer_count: lower_slots.len(),
+                });
+                self.ground_populated.insert(coord, true);
+            }
+        }
+
+        if has_any_impasto_copy {
+            let _ = tile_pool.ensure_impasto_atlas_texture(device);
+        }
+
+        if !ground_uniforms.is_empty() {
+            self.ensure_ground_uniform_capacity(device, ground_uniforms.len());
+            let stride = NP_UNIFORM_STRIDE as usize;
+            let mut ubytes = vec![0u8; ground_uniforms.len() * stride];
+            for (i, u) in ground_uniforms.iter().enumerate() {
+                let src = bytemuck::bytes_of(u);
+                ubytes[i * stride..i * stride + src.len()].copy_from_slice(src);
+            }
+            queue.write_buffer(&self.ground_uniform_buf, 0, &ubytes);
+        }
+
+        InitTilesPlan {
+            tile_inits,
+            ground_inits,
+            pinned_color_slots,
+            pinned_impasto_slots,
+        }
+    }
+
+    /// Encodes all tile initializations and ground layer composites from `plan` directly into the
+    /// caller's single `CommandEncoder` (zero extra `queue.submit`!).
+    pub fn encode_init_tiles_plan(
+        &self,
+        device: &wgpu::Device,
+        tile_pool: &mut GpuTilePool,
+        encoder: &mut wgpu::CommandEncoder,
+        plan: &InitTilesPlan,
+    ) {
+        for op in &plan.tile_inits {
+            if let Some(src_slot) = op.color_src_slot {
+                encoder.copy_texture_to_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: tile_pool.atlas_texture(),
+                        mip_level: 0,
+                        origin: wgpu::Origin3d {
+                            x: 0,
+                            y: 0,
+                            z: src_slot,
+                        },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &self.color_tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d {
+                            x: 0,
+                            y: 0,
+                            z: op.dst_slot,
+                        },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::Extent3d {
+                        width: TILE_SIZE as u32,
+                        height: TILE_SIZE as u32,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            } else {
+                let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("ink-np-clear-color-slot"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &self.color_slice_views[op.dst_slot as usize],
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+            }
+
+            if self.use_cmix_display {
+                if let (Some(ref base), Some(ref disp)) =
+                    (self.cmix_base.as_ref(), self.cmix_display.as_ref())
+                {
+                    if let Some(src_slot) = op.color_src_slot {
+                        for dst_tex in [&base.tex, &disp.tex] {
+                            encoder.copy_texture_to_texture(
+                                wgpu::TexelCopyTextureInfo {
+                                    texture: tile_pool.atlas_texture(),
+                                    mip_level: 0,
+                                    origin: wgpu::Origin3d {
+                                        x: 0,
+                                        y: 0,
+                                        z: src_slot,
+                                    },
+                                    aspect: wgpu::TextureAspect::All,
+                                },
+                                wgpu::TexelCopyTextureInfo {
+                                    texture: dst_tex,
+                                    mip_level: 0,
+                                    origin: wgpu::Origin3d {
+                                        x: 0,
+                                        y: 0,
+                                        z: op.dst_slot,
+                                    },
+                                    aspect: wgpu::TextureAspect::All,
+                                },
+                                wgpu::Extent3d {
+                                    width: TILE_SIZE as u32,
+                                    height: TILE_SIZE as u32,
+                                    depth_or_array_layers: 1,
+                                },
+                            );
+                        }
+                    } else {
+                        for slice_view in [
+                            &base.slice_views[op.dst_slot as usize],
+                            &disp.slice_views[op.dst_slot as usize],
+                        ] {
+                            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                label: Some("ink-np-clear-cmix-post-slot"),
+                                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                    view: slice_view,
+                                    depth_slice: None,
+                                    resolve_target: None,
+                                    ops: wgpu::Operations {
+                                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                        store: wgpu::StoreOp::Store,
+                                    },
+                                })],
+                                depth_stencil_attachment: None,
+                                timestamp_writes: None,
+                                occlusion_query_set: None,
+                                multiview_mask: None,
+                            });
+                        }
+                    }
+                }
+            }
+
+            if self.use_cmix_cov {
+                if let Some(ref cov) = self.cmix_cov {
+                    let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("ink-np-clear-cmix-cov-slot"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &cov.slice_views[op.dst_slot as usize],
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                }
+            }
+
+            if let Some(h_slot) = op.height_src_slot {
+                let imp_tex = tile_pool.ensure_impasto_atlas_texture(device);
+                encoder.copy_texture_to_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: imp_tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d {
+                            x: 0,
+                            y: 0,
+                            z: h_slot,
+                        },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &self.height_tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d {
+                            x: 0,
+                            y: 0,
+                            z: op.dst_slot,
+                        },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::Extent3d {
+                        width: TILE_SIZE as u32,
+                        height: TILE_SIZE as u32,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            } else {
+                let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("ink-np-clear-height-slot"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &self.height_slice_views[op.dst_slot as usize],
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+            }
+        }
+
+        if plan.ground_inits.is_empty() {
+            return;
+        }
+
+        let needs_compute = plan.ground_inits.iter().any(|g| g.layer_count > 0);
+        let (bg_b_to_a, bg_a_to_b) = if needs_compute {
+            let mk_bg = |read_view: &wgpu::TextureView, write_view: &wgpu::TextureView| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("ink-np-ground-bg"),
+                    layout: &self.ground_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &self.ground_uniform_buf,
+                                offset: 0,
+                                size: NonZeroU64::new(
+                                    std::mem::size_of::<GroundLayerUniforms>() as u64,
+                                ),
+                            }),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(tile_pool.atlas_view()),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(read_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::TextureView(write_view),
+                        },
+                    ],
+                })
+            };
+            (
+                Some(mk_bg(&self.ground_scratch_b_view, &self.ground_scratch_a_view)),
+                Some(mk_bg(&self.ground_scratch_a_view, &self.ground_scratch_b_view)),
+            )
+        } else {
+            (None, None)
+        };
+
+        for gop in &plan.ground_inits {
+            if gop.layer_count == 0 {
+                let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("ink-np-ground-clear-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &self.ground_slice_views[gop.dst_slot as usize],
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                continue;
+            }
+
+            let mut ping = false;
+            for idx in 0..gop.layer_count {
+                let dyn_off = ((gop.start_uniform_idx + idx) as u32) * (NP_UNIFORM_STRIDE as u32);
+                let bg = if !ping {
+                    bg_b_to_a.as_ref().expect("bg_b_to_a")
+                } else {
+                    bg_a_to_b.as_ref().expect("bg_a_to_b")
+                };
+                {
+                    let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("ink-np-ground-comp-pass"),
+                        timestamp_writes: None,
+                    });
+                    cpass.set_pipeline(&self.ground_pipe);
+                    cpass.set_bind_group(0, bg, &[dyn_off]);
+                    cpass.dispatch_workgroups(16, 16, 1);
+                }
+                ping = !ping;
+            }
+
+            let final_tex = if ping {
+                &self.ground_scratch_a_tex
+            } else {
+                &self.ground_scratch_b_tex
+            };
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: final_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.ground_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: 0,
+                        y: 0,
+                        z: gop.dst_slot,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: TILE_SIZE as u32,
+                    height: TILE_SIZE as u32,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+    }
+
+    /// Unpins all source `GpuTilePool` slots pinned during [`Self::prepare_init_tiles_batch`].
+    pub fn unpin_init_plan(&self, tile_pool: &mut GpuTilePool, plan: InitTilesPlan) {
+        for s in plan.pinned_color_slots {
+            tile_pool.unpin_slot(s);
+        }
+        for s in plan.pinned_impasto_slots {
+            tile_pool.unpin_impasto_slot(s);
+        }
     }
 
     /// Ensures `coord` has an allocated slot in `color_pool` & `height_pool`, initializing it
@@ -541,119 +1433,115 @@ impl NaturalPaintTilePools {
         mix_ground_color: bool,
         scratch: Option<&dyn ScratchBackend>,
     ) -> u32 {
-        if let Some(&slot) = self.coord_to_slot.get(&coord) {
-            if mix_ground_color && !self.ground_populated.get(&coord).copied().unwrap_or(false) {
-                self.build_ground_tile_gpu(
-                    device,
-                    queue,
-                    tile_pool,
-                    doc,
-                    &active_layer.meta.id,
-                    coord,
-                    slot,
-                    scratch,
-                );
-                self.ground_populated.insert(coord, true);
-            }
-            return slot;
-        }
-
-        let slot = self.coord_to_slot.len() as u32;
-        self.grow_if_needed(device, queue, slot + 1);
-        let slot = slot.min(self.capacity - 1);
-        self.coord_to_slot.insert(coord, slot);
-        self.gpu_pickup_tile_inits += 1;
-
-        // 1. Initialize color_pool[slot] directly on GPU from active layer's tile (or clear transparent)
-        let color_src_slot = active_layer.grid.get_tile(coord).and_then(|tile| {
-            let key = GpuTileKey {
-                doc_id: doc.id.clone(),
-                layer_id: active_layer.meta.id.clone(),
-                lod: 0,
-                coord,
-            };
-            tile_pool.ensure_tile_uploaded(queue, key, tile, scratch).ok()
-        });
-
-        // 2. Initialize height_pool[slot] directly on GPU from active layer's impasto tile (or clear 0.0)
-        let height_src_slot = active_layer.grid.get_impasto_tile(coord).and_then(|tile| {
-            let key = GpuTileKey {
-                doc_id: doc.id.clone(),
-                layer_id: active_layer.meta.id.clone(),
-                lod: 0,
-                coord,
-            };
-            tile_pool
-                .ensure_impasto_uploaded(device, queue, key, tile, scratch)
-                .ok()
-        });
-
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("ink-np-init-tile-enc"),
-        });
-
-        if let Some(src_slot) = color_src_slot {
-            encoder.copy_texture_to_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: tile_pool.atlas_texture(),
-                    mip_level: 0,
-                    origin: wgpu::Origin3d {
-                        x: 0,
-                        y: 0,
-                        z: src_slot,
-                    },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::TexelCopyTextureInfo {
-                    texture: &self.color_tex,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d {
-                        x: 0,
-                        y: 0,
-                        z: slot,
-                    },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::Extent3d {
-                    width: TILE_SIZE as u32,
-                    height: TILE_SIZE as u32,
-                    depth_or_array_layers: 1,
-                },
-            );
-        } else {
-            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("ink-np-clear-color-slot"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.color_slice_views[slot as usize],
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
+        let plan = self.prepare_init_tiles_batch(
+            device,
+            queue,
+            tile_pool,
+            doc,
+            active_layer,
+            &[coord],
+            mix_ground_color,
+            scratch,
+        );
+        if !plan.tile_inits.is_empty() || !plan.ground_inits.is_empty() {
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("ink-np-init-tile-enc"),
             });
+            self.encode_init_tiles_plan(device, tile_pool, &mut encoder, &plan);
+            queue.submit(Some(encoder.finish()));
         }
+        self.unpin_init_plan(tile_pool, plan);
+        *self.coord_to_slot.get(&coord).expect("slot initialized")
+    }
 
-        if let Some(h_slot) = height_src_slot {
-            let imp_tex = tile_pool.ensure_impasto_atlas_texture(device);
+    /// Copies ONLY the tight dab sub-rectangle `(x, y, width, height)` from `color_scratch_tex`
+    /// back to `color_tex[slot]` instead of the full 512 KB `256×256` tile!
+    pub fn flush_color_scratch_subrect_to_slot(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        slot: u32,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    ) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.color_scratch_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x, y, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.color_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x, y, z: slot },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+
+    /// Copies ONLY the tight dab sub-rectangle `(x, y, width, height)` from `cmix_cov_scratch_tex`
+    /// back to `cmix_cov[slot]` when wet-edge coverage accumulation is active.
+    pub fn flush_cov_scratch_subrect_to_slot(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        slot: u32,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    ) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        if let Some(ref cov) = self.cmix_cov {
             encoder.copy_texture_to_texture(
                 wgpu::TexelCopyTextureInfo {
-                    texture: imp_tex,
+                    texture: &self.cmix_cov_scratch_tex,
                     mip_level: 0,
-                    origin: wgpu::Origin3d {
-                        x: 0,
-                        y: 0,
-                        z: h_slot,
-                    },
+                    origin: wgpu::Origin3d { x, y, z: 0 },
                     aspect: wgpu::TextureAspect::All,
                 },
                 wgpu::TexelCopyTextureInfo {
-                    texture: &self.height_tex,
+                    texture: &cov.tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x, y, z: slot },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+    }
+
+    /// Copies full resolved `color_scratch_tex` -> `cmix_display[slot]` after opacity/wet-edge resolve.
+    pub fn flush_color_scratch_to_display_slot(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        slot: u32,
+    ) {
+        if let Some(ref disp) = self.cmix_display {
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.color_scratch_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: &disp.tex,
                     mip_level: 0,
                     origin: wgpu::Origin3d {
                         x: 0,
@@ -668,15 +1556,37 @@ impl NaturalPaintTilePools {
                     depth_or_array_layers: 1,
                 },
             );
-        } else {
-            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("ink-np-clear-height-slot"),
+        }
+    }
+
+    /// Copies ONLY the tight touched sub-rectangle `(x, y, width, height)` from `color_scratch_tex`
+    /// -> `color_tex[slot]` and hardware-blits strictly that scissored sub-rect from
+    /// `height_scratch_r32f_tex` -> `height_tex[slot]` (`LoadOp::Load` preserves untouched pixels!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn flush_scratch_subrect_to_slot(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        slot: u32,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        write_height: bool,
+    ) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        self.flush_color_scratch_subrect_to_slot(encoder, slot, x, y, width, height);
+
+        if write_height {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ink-np-r32-to-r16-subrect-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &self.height_slice_views[slot as usize],
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        load: wgpu::LoadOp::Load,
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -685,197 +1595,18 @@ impl NaturalPaintTilePools {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+            pass.set_scissor_rect(x, y, width, height);
+            pass.set_pipeline(&self.r32_to_r16_pipe);
+            pass.set_bind_group(0, &self.r32_to_r16_bg, &[]);
+            pass.draw(0..3, 0..1);
         }
-
-        queue.submit(Some(encoder.finish()));
-
-        if mix_ground_color {
-            self.build_ground_tile_gpu(
-                device,
-                queue,
-                tile_pool,
-                doc,
-                &active_layer.meta.id,
-                coord,
-                slot,
-                scratch,
-            );
-            self.ground_populated.insert(coord, true);
-        }
-
-        slot
-    }
-
-    /// Composites visible layers strictly below `active_layer_id` at `coord` directly on GPU
-    /// into `self.ground_tex[slot]` (exact 1:1 doc-space ground pickup with zero CPU readback!).
-    #[allow(clippy::too_many_arguments)]
-    fn build_ground_tile_gpu(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        tile_pool: &mut GpuTilePool,
-        doc: &Document,
-        active_layer_id: &str,
-        coord: TileCoord,
-        dst_slot: u32,
-        scratch: Option<&dyn ScratchBackend>,
-    ) {
-        // Document layers are stored top-to-bottom (`layers[0]` = top, `layers[last]` = bottom).
-        // Collect visible tile layers strictly BELOW `active_layer_id` in bottom-to-top order.
-        let Some(active_idx) = doc.layers.iter().position(|l| l.meta.id == active_layer_id) else {
-            return;
-        };
-        let mut lower_slots: Vec<(u32, f32)> = Vec::new();
-        for layer in doc.layers[active_idx + 1..].iter().rev() {
-            if !doc.is_layer_effectively_visible(&layer.meta.id)
-                || !layer.meta.layer_type.has_tiles()
-            {
-                continue;
-            }
-            let eff_op = doc.effective_opacity(&layer.meta.id);
-            if eff_op <= 0.001 {
-                continue;
-            }
-            if let Some(tile) = layer.grid.get_tile(coord) {
-                let key = GpuTileKey {
-                    doc_id: doc.id.clone(),
-                    layer_id: layer.meta.id.clone(),
-                    lod: 0,
-                    coord,
-                };
-                if let Ok(src_slot) = tile_pool.ensure_tile_uploaded(queue, key, tile, scratch) {
-                    lower_slots.push((src_slot, eff_op));
-                }
-            }
-        }
-
-        if lower_slots.is_empty() {
-            // Clear ground slot to transparent (no underlying pixels at this tile)
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("ink-np-ground-clear-enc"),
-            });
-            let g_view = self.ground_tex.create_view(&wgpu::TextureViewDescriptor {
-                dimension: Some(wgpu::TextureViewDimension::D2),
-                base_array_layer: dst_slot,
-                array_layer_count: Some(1),
-                ..Default::default()
-            });
-            {
-                let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("ink-np-ground-clear-pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &g_view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-            }
-            queue.submit(Some(encoder.finish()));
-            return;
-        }
-
-        // Ping-pong composite every lower layer tile on GPU
-        let mut ping = false;
-        for (idx, &(src_slot, opacity)) in lower_slots.iter().enumerate() {
-            let (read_view, write_view) = if !ping {
-                (&self.ground_scratch_b_view, &self.ground_scratch_a_view)
-            } else {
-                (&self.ground_scratch_a_view, &self.ground_scratch_b_view)
-            };
-            let u = GroundLayerUniforms {
-                src_slot: src_slot as i32,
-                opacity,
-                is_first: u32::from(idx == 0),
-                _pad: 0,
-            };
-            queue.write_buffer(&self.ground_uniform_buf, 0, bytemuck::bytes_of(&u));
-
-            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("ink-np-ground-bg"),
-                layout: &self.ground_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.ground_uniform_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(tile_pool.atlas_view()),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(read_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(write_view),
-                    },
-                ],
-            });
-
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("ink-np-ground-comp-enc"),
-            });
-            {
-                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("ink-np-ground-comp-pass"),
-                    timestamp_writes: None,
-                });
-                cpass.set_pipeline(&self.ground_pipe);
-                cpass.set_bind_group(0, &bg, &[]);
-                cpass.dispatch_workgroups(16, 16, 1);
-            }
-            queue.submit(Some(encoder.finish()));
-            ping = !ping;
-        }
-
-        let final_tex = if ping {
-            &self.ground_scratch_a_tex
-        } else {
-            &self.ground_scratch_b_tex
-        };
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("ink-np-ground-copy-enc"),
-        });
-        encoder.copy_texture_to_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: final_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.ground_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d {
-                    x: 0,
-                    y: 0,
-                    z: dst_slot,
-                },
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::Extent3d {
-                width: TILE_SIZE as u32,
-                height: TILE_SIZE as u32,
-                depth_or_array_layers: 1,
-            },
-        );
-        queue.submit(Some(encoder.finish()));
     }
 
     /// Copies `color_scratch_tex` -> `color_tex[slot]` and hardware-blits `height_scratch_r32f_tex`
     /// -> `height_tex[slot]` (`R16Float`) inside the supplied command encoder!
     pub fn flush_scratch_to_slot(
         &self,
-        device: &wgpu::Device,
+        _device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         slot: u32,
         write_height: bool,
@@ -905,14 +1636,6 @@ impl NaturalPaintTilePools {
         );
 
         if write_height {
-            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("ink-np-r32-to-r16-bg"),
-                layout: &self.r32_to_r16_bgl,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&self.height_scratch_r32f_view),
-                }],
-            });
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("ink-np-r32-to-r16-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -930,13 +1653,75 @@ impl NaturalPaintTilePools {
                 multiview_mask: None,
             });
             pass.set_pipeline(&self.r32_to_r16_pipe);
-            pass.set_bind_group(0, &bg, &[]);
+            pass.set_bind_group(0, &self.r32_to_r16_bg, &[]);
             pass.draw(0..3, 0..1);
         }
     }
 
-    /// Commits all touched color & impasto heightfield tiles into `GpuTilePool` directly on GPU
-    /// and reads back ONLY the touched tiles once at stroke-end for CPU CoW storage + Undo/Redo!
+    fn ensure_commit_staging_buffers(
+        &mut self,
+        device: &wgpu::Device,
+        needed_tiles: usize,
+        need_height: bool,
+    ) {
+        if needed_tiles > self.pack_uniform_cap {
+            let new_cap = needed_tiles.next_power_of_two().max(64);
+            self.pack_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ink-np-pack-uniforms-dyn"),
+                size: new_cap as u64 * NP_UNIFORM_STRIDE,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.pack_uniform_cap = new_cap;
+            self.pack_uniform_gen = self.pack_uniform_gen.saturating_add(1);
+        }
+        if needed_tiles > self.commit_color_staging_cap
+            || self.commit_color_staging[0].is_none()
+            || self.commit_rgba8_storage.is_none()
+        {
+            let cap = needed_tiles.next_power_of_two().max(16);
+            // Packed RGBA8 (256 KB/tile — HALF the bandwidth of raw Rgba16Float!)
+            let bytes = (cap * BYTES_32BIT) as u64;
+            self.commit_rgba8_storage = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ink-np-commit-rgba8-storage"),
+                size: bytes,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }));
+            self.commit_rgba8_storage_gen = self.commit_rgba8_storage_gen.saturating_add(1);
+            for i in 0..2 {
+                self.commit_color_staging[i] = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("ink-np-commit-rgba8-staging"),
+                    size: bytes,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                }));
+            }
+            self.commit_color_staging_cap = cap;
+        }
+        if need_height
+            && (needed_tiles > self.commit_height_staging_cap
+                || self.commit_height_staging[0].is_none())
+        {
+            let cap = needed_tiles.next_power_of_two().max(16);
+            let bytes = (cap * BYTES_R16F) as u64;
+            for i in 0..2 {
+                self.commit_height_staging[i] =
+                    Some(device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("ink-np-commit-height-staging"),
+                        size: bytes,
+                        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                        mapped_at_creation: false,
+                    }));
+            }
+            self.commit_height_staging_cap = cap;
+        }
+    }
+
+    /// Commits all touched color & impasto heightfield tiles into `GpuTilePool` directly on GPU,
+    /// packs `Rgba16Float -> Bayer-dithered RGBA8` on GPU (cutting readback bandwidth in half and
+    /// removing 100% of CPU conversion work!), and pipelines double-buffered staging readbacks
+    /// using submission-targeted waits for CPU CoW storage + Undo/Redo!
     pub fn commit_to_layer_pool(
         &mut self,
         device: &wgpu::Device,
@@ -952,125 +1737,181 @@ impl NaturalPaintTilePools {
             });
         }
 
-        let coords_slots: Vec<(TileCoord, u32)> =
+        let mut coords_slots: Vec<(TileCoord, u32)> =
             self.coord_to_slot.iter().map(|(&c, &s)| (c, s)).collect();
+        coords_slots.sort_by_key(|(c, _)| (c.ty, c.tx));
         let n = coords_slots.len();
         let commit_impasto = self.impasto_dirty;
 
-        let color_staging = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ink-np-commit-color-staging"),
-            size: (n * BYTES_16F) as u64,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let height_staging = if commit_impasto {
-            Some(device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("ink-np-commit-height-staging"),
-                size: (n * BYTES_R16F) as u64,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            }))
+        let max_color_chunk = (tile_pool.capacity() as usize / 2).max(1);
+        let max_single_chunk = if commit_impasto {
+            max_color_chunk.min((tile_pool.impasto_capacity() as usize / 2).max(1))
         } else {
-            None
+            max_color_chunk
+        };
+        // When spanning multiple chunks, halve chunk size so 2 double-buffered chunks can be
+        // pinned & in-flight simultaneously without colliding on GpuTilePool atlas slots!
+        let chunk_size = if n > max_single_chunk {
+            (max_single_chunk / 2).max(1)
+        } else {
+            max_single_chunk
         };
 
-        let mut color_versions = Vec::with_capacity(n);
-        let mut height_versions = Vec::with_capacity(n);
+        let max_req = n.min(chunk_size);
+        self.ensure_commit_staging_buffers(device, max_req, commit_impasto);
 
-        // Acquire destination slots in GpuTilePool first
-        let mut dst_color_slots = Vec::with_capacity(n);
-        let mut dst_height_slots = Vec::with_capacity(n);
-        for &(coord, _) in &coords_slots {
-            let c_ver = allocate_tile_version();
-            let c_key = GpuTileKey {
-                doc_id: doc_id.to_string(),
-                layer_id: layer_id.to_string(),
-                lod: 0,
-                coord,
+        let use_disp = self.use_cmix_display && self.cmix_display.is_some();
+        let pack_key = (
+            self.atlas_gen,
+            self.pack_uniform_gen,
+            self.commit_rgba8_storage_gen,
+            use_disp,
+        );
+        if self
+            .cached_pack_bg
+            .as_ref()
+            .map(|(k, _)| *k != pack_key)
+            .unwrap_or(true)
+        {
+            let src_view = if use_disp {
+                &self.cmix_display.as_ref().expect("cmix_display").array_view
+            } else {
+                &self.color_array_view
             };
-            dst_color_slots.push(tile_pool.acquire_slot(c_key, c_ver));
-            color_versions.push(c_ver);
+            let storage = self
+                .commit_rgba8_storage
+                .as_ref()
+                .expect("commit_rgba8_storage allocated");
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ink-np-pack-rgba8-bg"),
+                layout: &self.pack_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &self.pack_uniform_buf,
+                            offset: 0,
+                            size: NonZeroU64::new(std::mem::size_of::<NpPackUniforms>() as u64),
+                        }),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(src_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: storage.as_entire_binding(),
+                    },
+                ],
+            });
+            self.cached_pack_bg = Some((pack_key, bg));
+        }
 
-            if commit_impasto {
-                let h_ver = allocate_tile_version();
-                let h_key = GpuTileKey {
-                    doc_id: doc_id.to_string(),
-                    layer_id: layer_id.to_string(),
+        struct InFlightCommitChunk {
+            rb_idx: usize,
+            sub_idx: wgpu::SubmissionIndex,
+            color_read_bytes: u64,
+            height_read_bytes: u64,
+            rx_c: std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+            rx_h: Option<std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>>,
+            coords: Vec<TileCoord>,
+            color_versions: Vec<u64>,
+            height_versions: Vec<u64>,
+            dst_color_slots: Vec<u32>,
+            dst_height_slots: Vec<u32>,
+        }
+
+        let mut color_tiles = Vec::with_capacity(n);
+        let mut impasto_tiles = Vec::new();
+        let stride = NP_UNIFORM_STRIDE as usize;
+
+        let submit_chunk = |pools: &mut NaturalPaintTilePools,
+                            tile_pool: &mut GpuTilePool,
+                            chunk: &[(TileCoord, u32)]|
+         -> InFlightCommitChunk {
+            let cn = chunk.len();
+            let rb_idx = pools.commit_rb_idx;
+            pools.commit_rb_idx ^= 1;
+
+            let color_read_bytes = (cn * BYTES_32BIT) as u64;
+            let height_read_bytes = (cn * BYTES_R16F) as u64;
+
+            let mut coords = Vec::with_capacity(cn);
+            let mut color_versions = Vec::with_capacity(cn);
+            let mut height_versions = Vec::with_capacity(cn);
+            let mut dst_color_slots = Vec::with_capacity(cn);
+            let mut dst_height_slots = Vec::with_capacity(cn);
+
+            // Acquire & pin destination slots so committed tiles are IMMEDIATELY resident in GpuTilePool!
+            let doc_key = tile_pool.intern_doc(doc_id);
+            let layer_key = tile_pool.intern_layer(layer_id);
+            for &(coord, _) in chunk {
+                coords.push(coord);
+                let c_ver = allocate_tile_version();
+                let c_key = GpuTileKey {
+                    doc_id: doc_key,
+                    layer_id: layer_key,
                     lod: 0,
                     coord,
                 };
-                dst_height_slots.push(tile_pool.acquire_impasto_slot(device, h_key, h_ver));
-                height_versions.push(h_ver);
+                let c_slot = tile_pool.acquire_slot(c_key, c_ver);
+                tile_pool.pin_slot(c_slot);
+                dst_color_slots.push(c_slot);
+                color_versions.push(c_ver);
+
+                if commit_impasto {
+                    let h_ver = allocate_tile_version();
+                    let h_key = GpuTileKey {
+                        doc_id: doc_key,
+                        layer_id: layer_key,
+                        lod: 0,
+                        coord,
+                    };
+                    let h_slot = tile_pool.acquire_impasto_slot(device, h_key, h_ver);
+                    tile_pool.pin_impasto_slot(h_slot);
+                    dst_height_slots.push(h_slot);
+                    height_versions.push(h_ver);
+                }
             }
-        }
 
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("ink-np-commit-enc"),
-        });
+            // Upload dynamic uniforms for GPU Bayer-dithered RGBA8 packing
+            pools.pack_uniform_staging.clear();
+            pools.pack_uniform_staging.resize(cn * stride, 0u8);
+            for (i, &(_coord, src_slot)) in chunk.iter().enumerate() {
+                let pu = NpPackUniforms {
+                    src_slot: src_slot as i32,
+                    out_tile_idx: i as u32,
+                    _pad0: 0,
+                    _pad1: 0,
+                };
+                let src = bytemuck::bytes_of(&pu);
+                pools.pack_uniform_staging[i * stride..i * stride + src.len()].copy_from_slice(src);
+            }
+            queue.write_buffer(&pools.pack_uniform_buf, 0, &pools.pack_uniform_staging);
 
-        for (i, &(_coord, src_slot)) in coords_slots.iter().enumerate() {
-            // GPU->GPU copy color into GpuTilePool
-            encoder.copy_texture_to_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &self.color_tex,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d {
-                        x: 0,
-                        y: 0,
-                        z: src_slot,
-                    },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::TexelCopyTextureInfo {
-                    texture: tile_pool.atlas_texture(),
-                    mip_level: 0,
-                    origin: wgpu::Origin3d {
-                        x: 0,
-                        y: 0,
-                        z: dst_color_slots[i],
-                    },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::Extent3d {
-                    width: TILE_SIZE as u32,
-                    height: TILE_SIZE as u32,
-                    depth_or_array_layers: 1,
-                },
-            );
-            // Copy to stroke-end readback staging buffer
-            encoder.copy_texture_to_buffer(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &self.color_tex,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d {
-                        x: 0,
-                        y: 0,
-                        z: src_slot,
-                    },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::TexelCopyBufferInfo {
-                    buffer: &color_staging,
-                    layout: wgpu::TexelCopyBufferLayout {
-                        offset: (i * BYTES_16F) as u64,
-                        bytes_per_row: Some((TILE_SIZE * 8) as u32), // 2048
-                        rows_per_image: Some(TILE_SIZE as u32),
-                    },
-                },
-                wgpu::Extent3d {
-                    width: TILE_SIZE as u32,
-                    height: TILE_SIZE as u32,
-                    depth_or_array_layers: 1,
-                },
-            );
-        }
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("ink-np-commit-pack-enc"),
+            });
 
-        if let Some(ref h_staging) = height_staging {
-            let imp_tex = tile_pool.ensure_impasto_atlas_texture(device);
-            for (i, &(_coord, src_slot)) in coords_slots.iter().enumerate() {
+            let src_color_tex = if use_disp {
+                &pools.cmix_display.as_ref().expect("cmix_display").tex
+            } else {
+                &pools.color_tex
+            };
+            let pack_bg = &pools.cached_pack_bg.as_ref().expect("pack_bg cached").1;
+            let rgba8_storage = pools
+                .commit_rgba8_storage
+                .as_ref()
+                .expect("commit_rgba8_storage");
+            let color_staging = pools.commit_color_staging[rb_idx]
+                .as_ref()
+                .expect("commit_color_staging allocated");
+
+            for (i, &(_coord, src_slot)) in chunk.iter().enumerate() {
+                // 1. GPU->GPU copy color into GpuTilePool (immediately resident for next frame!)
                 encoder.copy_texture_to_texture(
                     wgpu::TexelCopyTextureInfo {
-                        texture: &self.height_tex,
+                        texture: src_color_tex,
                         mip_level: 0,
                         origin: wgpu::Origin3d {
                             x: 0,
@@ -1080,12 +1921,12 @@ impl NaturalPaintTilePools {
                         aspect: wgpu::TextureAspect::All,
                     },
                     wgpu::TexelCopyTextureInfo {
-                        texture: imp_tex,
+                        texture: tile_pool.atlas_texture(),
                         mip_level: 0,
                         origin: wgpu::Origin3d {
                             x: 0,
                             y: 0,
-                            z: dst_height_slots[i],
+                            z: dst_color_slots[i],
                         },
                         aspect: wgpu::TextureAspect::All,
                     },
@@ -1095,85 +1936,221 @@ impl NaturalPaintTilePools {
                         depth_or_array_layers: 1,
                     },
                 );
-                encoder.copy_texture_to_buffer(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &self.height_tex,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d {
-                            x: 0,
-                            y: 0,
-                            z: src_slot,
-                        },
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::TexelCopyBufferInfo {
-                        buffer: h_staging,
-                        layout: wgpu::TexelCopyBufferLayout {
-                            offset: (i * BYTES_R16F) as u64,
-                            bytes_per_row: Some((TILE_SIZE * 2) as u32), // 512 (multiple of 256!)
-                            rows_per_image: Some(TILE_SIZE as u32),
-                        },
-                    },
-                    wgpu::Extent3d {
-                        width: TILE_SIZE as u32,
-                        height: TILE_SIZE as u32,
-                        depth_or_array_layers: 1,
-                    },
-                );
+                // 2. GPU Bayer-dithered Rgba16Float -> packed RGBA8 compute pass
+                let dyn_off = (i as u32) * (NP_UNIFORM_STRIDE as u32);
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("ink-np-pack-rgba8-pass"),
+                    timestamp_writes: None,
+                });
+                cpass.set_pipeline(&pools.pack_pipe);
+                cpass.set_bind_group(0, pack_bg, &[dyn_off]);
+                cpass.dispatch_workgroups(16, 16, 1);
             }
-        }
 
-        queue.submit(Some(encoder.finish()));
+            // 3. Single packed buffer copy (256 KB/tile instead of 512 KB/tile!)
+            encoder.copy_buffer_to_buffer(
+                rgba8_storage,
+                0,
+                color_staging,
+                0,
+                color_read_bytes,
+            );
 
-        // Map color staging buffer
-        let c_slice = color_staging.slice(..);
-        let (tx_c, rx_c) = std::sync::mpsc::channel();
-        c_slice.map_async(wgpu::MapMode::Read, move |res| {
-            let _ = tx_c.send(res);
-        });
+            let height_staging = if commit_impasto {
+                pools.commit_height_staging[rb_idx].as_ref()
+            } else {
+                None
+            };
+            if let Some(h_staging) = height_staging {
+                let imp_tex = tile_pool.ensure_impasto_atlas_texture(device);
+                for (i, &(_coord, src_slot)) in chunk.iter().enumerate() {
+                    encoder.copy_texture_to_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &pools.height_tex,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d {
+                                x: 0,
+                                y: 0,
+                                z: src_slot,
+                            },
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::TexelCopyTextureInfo {
+                            texture: imp_tex,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d {
+                                x: 0,
+                                y: 0,
+                                z: dst_height_slots[i],
+                            },
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::Extent3d {
+                            width: TILE_SIZE as u32,
+                            height: TILE_SIZE as u32,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                    encoder.copy_texture_to_buffer(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &pools.height_tex,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d {
+                                x: 0,
+                                y: 0,
+                                z: src_slot,
+                            },
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::TexelCopyBufferInfo {
+                            buffer: h_staging,
+                            layout: wgpu::TexelCopyBufferLayout {
+                                offset: (i * BYTES_R16F) as u64,
+                                bytes_per_row: Some((TILE_SIZE * 2) as u32), // 512 (multiple of 256!)
+                                rows_per_image: Some(TILE_SIZE as u32),
+                            },
+                        },
+                        wgpu::Extent3d {
+                            width: TILE_SIZE as u32,
+                            height: TILE_SIZE as u32,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                }
+            }
 
-        let rx_h = height_staging.as_ref().map(|hs| {
-            let h_slice = hs.slice(..);
-            let (tx_h, rx_h) = std::sync::mpsc::channel();
-            h_slice.map_async(wgpu::MapMode::Read, move |res| {
-                let _ = tx_h.send(res);
+            let sub_idx = queue.submit(Some(encoder.finish()));
+
+            // Kick off async mapping immediately so GPU work overlaps with next chunk!
+            let c_slice = color_staging.slice(0..color_read_bytes);
+            let (tx_c, rx_c) = std::sync::mpsc::channel();
+            c_slice.map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx_c.send(res);
             });
-            rx_h
-        });
 
-        let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        rx_c.recv()
-            .map_err(|_| "NaturalPaint color commit channel closed".to_string())?
-            .map_err(|e| format!("NaturalPaint color commit map failed: {e}"))?;
+            let rx_h = height_staging.map(|hs| {
+                let h_slice = hs.slice(0..height_read_bytes);
+                let (tx_h, rx_h) = std::sync::mpsc::channel();
+                h_slice.map_async(wgpu::MapMode::Read, move |res| {
+                    let _ = tx_h.send(res);
+                });
+                rx_h
+            });
 
-        let c_mapped = c_slice
-            .get_mapped_range()
-            .map_err(|e| format!("NaturalPaint color get_mapped_range failed: {e}"))?;
-        let mut color_tiles = Vec::with_capacity(n);
-        for (i, &(coord, _)) in coords_slots.iter().enumerate() {
-            let raw_16f = &c_mapped[i * BYTES_16F..(i + 1) * BYTES_16F];
-            let mut rgba8 = vec![0u8; BYTES_32BIT];
-            rgba16f_to_rgba8_dithered(raw_16f, &mut rgba8);
-            color_tiles.push((coord, rgba8, color_versions[i]));
-        }
-        drop(c_mapped);
-        color_staging.unmap();
-
-        let mut impasto_tiles = Vec::new();
-        if let (Some(hs), Some(rx_h)) = (height_staging, rx_h) {
-            rx_h.recv()
-                .map_err(|_| "NaturalPaint impasto commit channel closed".to_string())?
-                .map_err(|e| format!("NaturalPaint impasto commit map failed: {e}"))?;
-            let h_mapped = hs
-                .slice(..)
-                .get_mapped_range()
-                .map_err(|e| format!("NaturalPaint impasto get_mapped_range failed: {e}"))?;
-            for (i, &(coord, _)) in coords_slots.iter().enumerate() {
-                let raw_r16f = h_mapped[i * BYTES_R16F..(i + 1) * BYTES_R16F].to_vec();
-                impasto_tiles.push((coord, raw_r16f, height_versions[i]));
+            InFlightCommitChunk {
+                rb_idx,
+                sub_idx,
+                color_read_bytes,
+                height_read_bytes,
+                rx_c,
+                rx_h,
+                coords,
+                color_versions,
+                height_versions,
+                dst_color_slots,
+                dst_height_slots,
             }
-            drop(h_mapped);
-            hs.unmap();
+        };
+
+        let drain_chunk = |pools: &NaturalPaintTilePools,
+                           tile_pool: &mut GpuTilePool,
+                           fl: InFlightCommitChunk,
+                           color_tiles: &mut Vec<(TileCoord, Vec<u8>, u64)>,
+                           impasto_tiles: &mut Vec<(TileCoord, Vec<u8>, u64)>|
+         -> Result<(), String> {
+            let unpin_chunk = |pool: &mut GpuTilePool| {
+                for &s in &fl.dst_color_slots {
+                    pool.unpin_slot(s);
+                }
+                for &s in &fl.dst_height_slots {
+                    pool.unpin_impasto_slot(s);
+                }
+            };
+
+            let _ = device.poll(wgpu::PollType::Wait {
+                submission_index: Some(fl.sub_idx),
+                timeout: None,
+            });
+
+            let color_staging = pools.commit_color_staging[fl.rb_idx]
+                .as_ref()
+                .expect("commit_color_staging allocated");
+            let c_recv = fl
+                .rx_c
+                .recv()
+                .map_err(|_| "NaturalPaint color commit channel closed".to_string())
+                .and_then(|r| r.map_err(|e| format!("NaturalPaint color commit map failed: {e}")));
+            if let Err(err) = c_recv {
+                unpin_chunk(tile_pool);
+                return Err(err);
+            }
+
+            let c_slice = color_staging.slice(0..fl.color_read_bytes);
+            let c_mapped = match c_slice.get_mapped_range() {
+                Ok(m) => m,
+                Err(e) => {
+                    color_staging.unmap();
+                    unpin_chunk(tile_pool);
+                    return Err(format!("NaturalPaint color get_mapped_range failed: {e}"));
+                }
+            };
+            // Direct memcpy of GPU-packed Bayer-dithered RGBA8 (ZERO CPU f16 conversion!)
+            for (i, &coord) in fl.coords.iter().enumerate() {
+                let rgba8 = c_mapped[i * BYTES_32BIT..(i + 1) * BYTES_32BIT].to_vec();
+                color_tiles.push((coord, rgba8, fl.color_versions[i]));
+            }
+            drop(c_mapped);
+            color_staging.unmap();
+
+            if let Some(rx_h) = fl.rx_h {
+                let hs = pools.commit_height_staging[fl.rb_idx]
+                    .as_ref()
+                    .expect("commit_height_staging allocated");
+                let h_recv = rx_h
+                    .recv()
+                    .map_err(|_| "NaturalPaint impasto commit channel closed".to_string())
+                    .and_then(|r| {
+                        r.map_err(|e| format!("NaturalPaint impasto commit map failed: {e}"))
+                    });
+                if let Err(err) = h_recv {
+                    unpin_chunk(tile_pool);
+                    return Err(err);
+                }
+                let h_mapped = match hs.slice(0..fl.height_read_bytes).get_mapped_range() {
+                    Ok(m) => m,
+                    Err(e) => {
+                        hs.unmap();
+                        unpin_chunk(tile_pool);
+                        return Err(format!("NaturalPaint impasto get_mapped_range failed: {e}"));
+                    }
+                };
+                for (i, &coord) in fl.coords.iter().enumerate() {
+                    let raw_r16f = h_mapped[i * BYTES_R16F..(i + 1) * BYTES_R16F].to_vec();
+                    impasto_tiles.push((coord, raw_r16f, fl.height_versions[i]));
+                }
+                drop(h_mapped);
+                hs.unmap();
+            }
+
+            unpin_chunk(tile_pool);
+            Ok(())
+        };
+
+        let mut prev_in_flight: Option<InFlightCommitChunk> = None;
+        for chunk in coords_slots.chunks(chunk_size) {
+            let cur = submit_chunk(self, tile_pool, chunk);
+            if let Some(prev) = prev_in_flight.take() {
+                if let Err(err) =
+                    drain_chunk(self, tile_pool, prev, &mut color_tiles, &mut impasto_tiles)
+                {
+                    let _ = drain_chunk(self, tile_pool, cur, &mut color_tiles, &mut impasto_tiles);
+                    return Err(err);
+                }
+            }
+            prev_in_flight = Some(cur);
+        }
+        if let Some(last) = prev_in_flight {
+            drain_chunk(self, tile_pool, last, &mut color_tiles, &mut impasto_tiles)?;
         }
 
         self.reset_for_stroke();

@@ -370,12 +370,12 @@ impl WintabCoordMapper {
             let cur_y = cy as f64;
             let (best_mode, best_sy, best_err) = pick_best_mode(cur_y);
             let mid_y = sys_org_y as f64 + (sys_ext_y as f64) * 0.5;
-            let off_center = (cur_y - mid_y).abs() > (sys_ext_y.abs() as f64) * 0.06;
+            let off_center = (cur_y - mid_y).abs() > (sys_ext_y.unsigned_abs() as f64) * 0.06;
             if best_err <= 24.0 && (off_center || best_mode == WintabYMode::SignedNeg) {
                 self.locked_y_mode = Some(best_mode);
             }
             best_sy
-        } else if out_ext_y < 0 && pk_y < out_org_y - 16 {
+        } else if out_ext_y < 0 && pk_y < out_org_y.saturating_sub(16) {
             eval_y(WintabYMode::SignedNeg)
         } else {
             eval_y(WintabYMode::StandardPos)
@@ -406,6 +406,153 @@ impl WintabCoordMapper {
         }
 
         (sx, sy)
+    }
+}
+
+/// Assigns the correct per-sample phase when emitting coalesced Windows Ink history
+/// oldest -> newest (`is_newest` is `true` only for `idx == 0`).
+///
+/// Crucially, when `phase_code == 1` (`WM_POINTERDOWN`) arrives with coalesced history `n > 1`,
+/// the **first** (oldest) in-contact sample receives `phase = 1` (Down) and subsequent in-contact
+/// samples receive `phase = 2` (Move) — never `2` before `1`, which would clip stroke starts!
+#[inline]
+pub fn assign_coalesced_ink_sample_phase(
+    phase_code: u8,
+    in_contact: bool,
+    is_newest: bool,
+    emitted_down: &mut bool,
+) -> u8 {
+    match phase_code {
+        1 => {
+            if in_contact {
+                if !*emitted_down {
+                    *emitted_down = true;
+                    1
+                } else {
+                    2
+                }
+            } else if is_newest && !*emitted_down {
+                *emitted_down = true;
+                1
+            } else {
+                0
+            }
+        }
+        2 => {
+            if is_newest || in_contact {
+                2
+            } else {
+                0
+            }
+        }
+        3 => {
+            if is_newest {
+                3
+            } else if in_contact {
+                2
+            } else {
+                0
+            }
+        }
+        4 => {
+            if is_newest {
+                4
+            } else if in_contact {
+                2
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Routes a stylus sample between the DX12 `rtrb` ring and JS fallback using non-blocking
+/// `SharedHitTest::try_*` (`try_read()`) queries.
+///
+/// Returns `(ring_sample_opt, owned_by_engine)`:
+/// - `ring_sample_opt`: `Some(sample)` to push into the DX12 `rtrb` ring, or `None` to avoid
+///   spurious DX12 render-thread wakeups (e.g. hovering outside the unoccluded canvas viewport,
+///   where only a single `phase = 4` leave transition is emitted upon exiting the canvas).
+/// - `owned_by_engine`: `true` when JS Channel forwarding should be suppressed.
+#[inline]
+pub fn route_and_filter_native_sample(
+    sample: ink_engine::NativeInputSample,
+    hit_test: Option<&ink_engine::SharedHitTest>,
+    native_stroke_owned: &mut bool,
+    was_hovering_canvas: &mut bool,
+) -> (Option<ink_engine::NativeInputSample>, bool) {
+    let Some(ht) = hit_test else {
+        *native_stroke_owned = false;
+        *was_hovering_canvas = false;
+        return (Some(sample), false);
+    };
+    match sample.phase {
+        1 => {
+            let owned = ht.try_should_capture_native_stroke(sample.phys_x, sample.phys_y);
+            *native_stroke_owned = owned;
+            if owned {
+                *was_hovering_canvas = false;
+                (Some(sample), true)
+            } else if *was_hovering_canvas {
+                *was_hovering_canvas = false;
+                let leave = ink_engine::NativeInputSample {
+                    pressure: 0.0,
+                    phase: 4,
+                    ..sample
+                };
+                (Some(leave), false)
+            } else {
+                (None, false)
+            }
+        }
+        2 => {
+            if *native_stroke_owned {
+                *was_hovering_canvas = false;
+                (Some(sample), true)
+            } else {
+                (None, false)
+            }
+        }
+        3 => {
+            let was_owned = *native_stroke_owned;
+            *native_stroke_owned = false;
+            *was_hovering_canvas = false;
+            if was_owned {
+                (Some(sample), true)
+            } else {
+                (None, false)
+            }
+        }
+        4 => {
+            let was_owned = *native_stroke_owned;
+            *native_stroke_owned = false;
+            if was_owned || *was_hovering_canvas {
+                *was_hovering_canvas = false;
+                (Some(sample), was_owned)
+            } else {
+                (None, false)
+            }
+        }
+        0 => {
+            let (over_canvas, capture_stroke) =
+                ht.try_classify_canvas_point(sample.phys_x, sample.phys_y);
+            if over_canvas {
+                *was_hovering_canvas = true;
+                (Some(sample), capture_stroke)
+            } else if *was_hovering_canvas {
+                *was_hovering_canvas = false;
+                let leave = ink_engine::NativeInputSample {
+                    pressure: 0.0,
+                    phase: 4,
+                    ..sample
+                };
+                (Some(leave), false)
+            } else {
+                (None, false)
+            }
+        }
+        _ => (None, false),
     }
 }
 
@@ -443,9 +590,12 @@ mod win_impl {
         QueryPerformanceCounter, QueryPerformanceFrequency,
     };
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+        GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
     };
     use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_CONTROL, VK_MENU, VK_SHIFT, VK_SPACE,
+    };
     use windows_sys::Win32::UI::Input::Pointer::{
         GetPointerPenInfoHistory, GetPointerType, POINTER_FLAG_FIRSTBUTTON,
         POINTER_FLAG_INCONTACT, POINTER_FLAG_SECONDBUTTON, POINTER_PEN_INFO,
@@ -463,11 +613,13 @@ mod win_impl {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumChildWindows,
-        GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics, PostMessageW,
-        PostThreadMessageW, RegisterClassW, TranslateMessage, HWND_MESSAGE, MSG, PT_PEN,
-        SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-        WM_ACTIVATE, WM_ACTIVATEAPP, WM_APP, WM_NCACTIVATE, WM_POINTERDOWN, WM_POINTERENTER,
-        WM_POINTERLEAVE, WM_POINTERUP, WM_POINTERUPDATE, WM_QUIT, WM_SETFOCUS, WNDCLASSW,
+        GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
+        GetWindowThreadProcessId, IsWindow, PostMessageW, PostThreadMessageW, RegisterClassW,
+        TranslateMessage, HWND_MESSAGE, MSG, PT_PEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WM_ACTIVATE, WM_ACTIVATEAPP, WM_APP, WM_CREATE,
+        WM_DISPLAYCHANGE, WM_DPICHANGED, WM_NCACTIVATE, WM_NCDESTROY, WM_PARENTNOTIFY,
+        WM_POINTERDOWN, WM_POINTERENTER, WM_POINTERLEAVE, WM_POINTERUP, WM_POINTERUPDATE, WM_QUIT,
+        WM_SETFOCUS, WNDCLASSW,
     };
 
     const WM_APP_WINTAB_FOCUS: u32 = WM_APP + 1;
@@ -582,6 +734,7 @@ mod win_impl {
 
     type FnWTInfoW = unsafe extern "system" fn(u32, u32, *mut c_void) -> u32;
     type FnWTOpenW = unsafe extern "system" fn(HWND, *mut LogContextW, BOOL) -> HCTX;
+    type FnWTGetW = unsafe extern "system" fn(HCTX, *mut LogContextW) -> BOOL;
     type FnWTClose = unsafe extern "system" fn(HCTX) -> BOOL;
     type FnWTPacketsGet = unsafe extern "system" fn(HCTX, i32, *mut c_void) -> i32;
     type FnWTOverlap = unsafe extern "system" fn(HCTX, BOOL) -> BOOL;
@@ -592,6 +745,7 @@ mod win_impl {
         module: *mut c_void,
         wt_info: FnWTInfoW,
         wt_open: FnWTOpenW,
+        wt_get: Option<FnWTGetW>,
         wt_close: FnWTClose,
         wt_packets_get: FnWTPacketsGet,
         wt_overlap: Option<FnWTOverlap>,
@@ -611,6 +765,7 @@ mod win_impl {
             }
             let wt_info = GetProcAddress(module, b"WTInfoW\0".as_ptr())?;
             let wt_open = GetProcAddress(module, b"WTOpenW\0".as_ptr())?;
+            let wt_get = GetProcAddress(module, b"WTGetW\0".as_ptr());
             let wt_close = GetProcAddress(module, b"WTClose\0".as_ptr())?;
             let wt_packets_get = GetProcAddress(module, b"WTPacketsGet\0".as_ptr())?;
             let wt_overlap = GetProcAddress(module, b"WTOverlap\0".as_ptr());
@@ -621,6 +776,7 @@ mod win_impl {
                 module,
                 wt_info: std::mem::transmute(wt_info),
                 wt_open: std::mem::transmute(wt_open),
+                wt_get: wt_get.map(|f| std::mem::transmute(f)),
                 wt_close: std::mem::transmute(wt_close),
                 wt_packets_get: std::mem::transmute(wt_packets_get),
                 wt_overlap: wt_overlap.map(|f| std::mem::transmute(f)),
@@ -637,6 +793,47 @@ mod win_impl {
                     FreeLibrary(self.module);
                 }
             }
+        }
+    }
+
+    const MAX_WINTAB_NAME_BYTES: usize = 4096;
+
+    /// Safely queries a fixed-size WinTab struct via `WTInfoW` after verifying the driver's
+    /// reported byte length fits within `target` (preventing stack buffer overflows).
+    unsafe fn query_wintab_struct<T>(lib: &WintabLib, cat: u32, idx: u32, target: &mut T) -> bool {
+        let req_bytes = (lib.wt_info)(cat, idx, std::ptr::null_mut()) as usize;
+        if req_bytes == 0 || req_bytes > std::mem::size_of_val(target) {
+            return false;
+        }
+        (lib.wt_info)(cat, idx, target as *mut T as *mut c_void) > 0
+    }
+
+    /// Safely queries the WinTab device name into a heap buffer sized to `WTInfoW`'s reported
+    /// byte length (clamped to `MAX_WINTAB_NAME_BYTES`).
+    unsafe fn query_wintab_device_name(lib: &WintabLib) -> Option<String> {
+        let req_bytes = (lib.wt_info)(WTI_DEVICES, DVC_NAME, std::ptr::null_mut()) as usize;
+        if req_bytes == 0 || req_bytes > MAX_WINTAB_NAME_BYTES {
+            return Some("WinTab Digitizer".to_string());
+        }
+        let u16_len = req_bytes.div_ceil(2);
+        let mut name_buf = vec![0u16; u16_len];
+        let written = (lib.wt_info)(
+            WTI_DEVICES,
+            DVC_NAME,
+            name_buf.as_mut_ptr() as *mut c_void,
+        ) as usize;
+        if written > 0 {
+            let chars = (written / 2).min(name_buf.len());
+            let s = String::from_utf16_lossy(&name_buf[..chars])
+                .trim_end_matches('\0')
+                .to_string();
+            if s.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
+        } else {
+            Some("WinTab Digitizer".to_string())
         }
     }
 
@@ -661,39 +858,100 @@ mod win_impl {
         }
     }
 
-    fn screen_to_physical_and_css_client_f64(
-        main_hwnd: HWND,
-        sx: f64,
-        sy: f64,
-    ) -> ((f32, f32), (f32, f32)) {
-        unsafe {
-            let ix = sx.floor() as i32;
-            let iy = sy.floor() as i32;
-            let fx = sx - (ix as f64);
-            let fy = sy - (iy as f64);
-            let mut pt = POINT { x: ix, y: iy };
-            ScreenToClient(main_hwnd, &mut pt);
-            let phys_x = (pt.x as f64 + fx) as f32;
-            let phys_y = (pt.y as f64 + fy) as f32;
+    /// Pre-computed per-burst window coordinate transform (1 `ScreenToClient` + 1 `GetDpiForWindow`
+    /// per burst instead of per sample).
+    #[derive(Clone, Copy)]
+    struct WindowCoordTransform {
+        offset_x: f64,
+        offset_y: f64,
+        inv_scale: f64,
+    }
+
+    impl WindowCoordTransform {
+        #[inline]
+        unsafe fn for_hwnd(main_hwnd: HWND) -> Self {
+            let mut origin = POINT { x: 0, y: 0 };
+            ScreenToClient(main_hwnd, &mut origin);
             let dpi = GetDpiForWindow(main_hwnd);
-            let scale = if dpi > 0 { (dpi as f64) / 96.0 } else { 1.0 };
+            let inv_scale = if dpi > 0 { 96.0 / (dpi as f64) } else { 1.0 };
+            Self {
+                offset_x: origin.x as f64,
+                offset_y: origin.y as f64,
+                inv_scale,
+            }
+        }
+
+        #[inline]
+        fn map(&self, sx: f64, sy: f64) -> ((f32, f32), (f32, f32)) {
+            let phys_x = (self.offset_x + sx) as f32;
+            let phys_y = (self.offset_y + sy) as f32;
             (
                 (phys_x, phys_y),
-                ((phys_x as f64 / scale) as f32, (phys_y as f64 / scale) as f32),
+                (
+                    (phys_x as f64 * self.inv_scale) as f32,
+                    (phys_y as f64 * self.inv_scale) as f32,
+                ),
             )
         }
+    }
+
+    /// Queries modifier key bits ONCE per `WM_POINTER*` / `WT_PACKET` burst (4 syscalls total
+    /// instead of `4 * N` syscalls per burst).
+    #[inline]
+    unsafe fn query_modifier_bits() -> u16 {
+        let mut mod_bits = 0u16;
+        if (GetAsyncKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0 {
+            mod_bits |= 0x0100;
+        }
+        if (GetAsyncKeyState(VK_MENU as i32) as u16 & 0x8000) != 0 {
+            mod_bits |= 0x0200;
+        }
+        if (GetAsyncKeyState(VK_SPACE as i32) as u16 & 0x8000) != 0 {
+            mod_bits |= 0x0400;
+        }
+        if (GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0 {
+            mod_bits |= 0x0800;
+        }
+        mod_bits
     }
 
     type FnGetPointerDeviceRects =
         unsafe extern "system" fn(HANDLE, *mut RECT, *mut RECT) -> BOOL;
 
-    fn try_himetric_to_screen_f64(
-        source_device: HANDLE,
-        himetric_x: i32,
-        himetric_y: i32,
-        pixel_x: i32,
-        pixel_y: i32,
-    ) -> (f64, f64) {
+    #[derive(Clone, Copy)]
+    struct PointerDeviceRects {
+        dev_left: f64,
+        dev_top: f64,
+        inv_dev_w: f64,
+        inv_dev_h: f64,
+        disp_left: f64,
+        disp_top: f64,
+        disp_w: f64,
+        disp_h: f64,
+    }
+
+    impl PointerDeviceRects {
+        #[inline]
+        fn map_himetric(
+            &self,
+            himetric_x: i32,
+            himetric_y: i32,
+            pixel_x: i32,
+            pixel_y: i32,
+        ) -> (f64, f64) {
+            let sx = self.disp_left + ((himetric_x as f64 - self.dev_left) * self.inv_dev_w) * self.disp_w;
+            let sy = self.disp_top + ((himetric_y as f64 - self.dev_top) * self.inv_dev_h) * self.disp_h;
+            // Guard against exotic multi-monitor DPI discrepancies:
+            // accept sub-pixel HIMETRIC only when tightly aligned with ptPixelLocationRaw.
+            if (sx - pixel_x as f64).abs() <= 2.0 && (sy - pixel_y as f64).abs() <= 2.0 {
+                (sx, sy)
+            } else {
+                (pixel_x as f64, pixel_y as f64)
+            }
+        }
+    }
+
+    fn query_pointer_device_rects(source_device: HANDLE) -> Option<PointerDeviceRects> {
         static FN_PTR: LazyLock<Option<FnGetPointerDeviceRects>> = LazyLock::new(|| unsafe {
             let user32: Vec<u16> = "user32.dll\0".encode_utf16().collect();
             let hmod = GetModuleHandleW(user32.as_ptr());
@@ -704,34 +962,71 @@ mod win_impl {
             Some(std::mem::transmute(proc))
         });
 
-        if !source_device.is_null() {
-            if let Some(get_rects) = *FN_PTR {
-                unsafe {
-                    let mut dev_rect: RECT = std::mem::zeroed();
-                    let mut disp_rect: RECT = std::mem::zeroed();
-                    if get_rects(source_device, &mut dev_rect, &mut disp_rect) != 0 {
-                        let dev_w = (dev_rect.right - dev_rect.left) as f64;
-                        let dev_h = (dev_rect.bottom - dev_rect.top) as f64;
-                        let disp_w = (disp_rect.right - disp_rect.left) as f64;
-                        let disp_h = (disp_rect.bottom - disp_rect.top) as f64;
-                        if dev_w > 0.0 && dev_h > 0.0 && disp_w > 0.0 && disp_h > 0.0 {
-                            let sx = disp_rect.left as f64
-                                + ((himetric_x - dev_rect.left) as f64 / dev_w) * disp_w;
-                            let sy = disp_rect.top as f64
-                                + ((himetric_y - dev_rect.top) as f64 / dev_h) * disp_h;
-                            // Guard against exotic multi-monitor DPI discrepancies:
-                            // accept sub-pixel HIMETRIC only when tightly aligned with ptPixelLocationRaw.
-                            if (sx - pixel_x as f64).abs() <= 2.0
-                                && (sy - pixel_y as f64).abs() <= 2.0
-                            {
-                                return (sx, sy);
-                            }
-                        }
-                    }
+        if source_device.is_null() {
+            return None;
+        }
+        let get_rects = (*FN_PTR)?;
+        unsafe {
+            let mut dev_rect: RECT = std::mem::zeroed();
+            let mut disp_rect: RECT = std::mem::zeroed();
+            if get_rects(source_device, &mut dev_rect, &mut disp_rect) != 0 {
+                let dev_w = dev_rect.right as f64 - dev_rect.left as f64;
+                let dev_h = dev_rect.bottom as f64 - dev_rect.top as f64;
+                let disp_w = disp_rect.right as f64 - disp_rect.left as f64;
+                let disp_h = disp_rect.bottom as f64 - disp_rect.top as f64;
+                if dev_w > 0.0 && dev_h > 0.0 && disp_w > 0.0 && disp_h > 0.0 {
+                    return Some(PointerDeviceRects {
+                        dev_left: dev_rect.left as f64,
+                        dev_top: dev_rect.top as f64,
+                        inv_dev_w: 1.0 / dev_w,
+                        inv_dev_h: 1.0 / dev_h,
+                        disp_left: disp_rect.left as f64,
+                        disp_top: disp_rect.top as f64,
+                        disp_w,
+                        disp_h,
+                    });
                 }
             }
         }
-        (pixel_x as f64, pixel_y as f64)
+        None
+    }
+
+    /// Thread-local scratch buffers & per-`sourceDevice` `GetPointerDeviceRects` cache
+    /// reused across every `WM_POINTER*` message (zero per-message heap allocations!).
+    struct WinInkTlsScratch {
+        device_rects_cache: Vec<(isize, Option<PointerDeviceRects>)>,
+        ring_samples: Vec<ink_engine::NativeInputSample>,
+        forward_js: Vec<TabletSample>,
+    }
+
+    impl WinInkTlsScratch {
+        fn resolve_device_rects(&mut self, source_device: HANDLE) -> Option<PointerDeviceRects> {
+            let key = source_device as isize;
+            if key == 0 {
+                return None;
+            }
+            for &(cached_key, rects) in &self.device_rects_cache {
+                if cached_key == key {
+                    return rects;
+                }
+            }
+            let rects = query_pointer_device_rects(source_device);
+            if self.device_rects_cache.len() >= 16 {
+                self.device_rects_cache.clear();
+            }
+            self.device_rects_cache.push((key, rects));
+            rects
+        }
+    }
+
+    thread_local! {
+        static WININK_SCRATCH: std::cell::RefCell<WinInkTlsScratch> = const {
+            std::cell::RefCell::new(WinInkTlsScratch {
+                device_rects_cache: Vec::new(),
+                ring_samples: Vec::new(),
+                forward_js: Vec::new(),
+            })
+        };
     }
 
     fn wintab_orientation_to_tilt(
@@ -744,7 +1039,7 @@ mod win_impl {
         let mut tilt_y = 0.0f32;
         if az_max > 0 && alt_max > 0 {
             let az = (ori.or_azimuth as f64 / az_max as f64) * std::f64::consts::TAU;
-            let alt = (ori.or_altitude.abs() as f64 / alt_max as f64)
+            let alt = (ori.or_altitude.unsigned_abs() as f64 / alt_max as f64)
                 * std::f64::consts::FRAC_PI_2;
             let sin_alt = alt.sin().max(1e-5);
             let cos_alt = alt.cos();
@@ -765,6 +1060,7 @@ mod win_impl {
     }
 
     static ACTIVE_SINK: LazyLock<Mutex<Option<ActiveSink>>> = LazyLock::new(|| Mutex::new(None));
+    static HAS_JS_SINK: AtomicBool = AtomicBool::new(false);
     static SUBCLASSED_HWNDS: LazyLock<Mutex<Vec<isize>>> = LazyLock::new(|| Mutex::new(Vec::new()));
     static WINTAB_RUNNING: AtomicBool = AtomicBool::new(false);
     static WINTAB_THREAD_ID: AtomicIsize = AtomicIsize::new(0);
@@ -772,30 +1068,37 @@ mod win_impl {
     static WINTAB_FOCUS_SUBCLASS_HWND: AtomicIsize = AtomicIsize::new(0);
     static LAST_WINTAB_PACKET_MS_BITS: AtomicU64 = AtomicU64::new(0);
     static LAST_STYLUS_ACTIVITY_MS_BITS: AtomicU64 = AtomicU64::new(0);
+    static STYLUS_IN_CONTACT: AtomicBool = AtomicBool::new(false);
+    static WINTAB_IN_PROXIMITY: AtomicBool = AtomicBool::new(false);
     static WINTAB_THREAD: LazyLock<Mutex<Option<JoinHandle<()>>>> =
         LazyLock::new(|| Mutex::new(None));
 
-    // Lock-free SPSC ring handoff slots into `ink-engine` (claimed once per producer thread).
+    // Lock-free SPSC ring handoff slots into `ink-engine`.
     static ENGINE_ATTACHED: AtomicBool = AtomicBool::new(false);
     static WINTAB_RING_PENDING: AtomicBool = AtomicBool::new(false);
-    static WININK_RING_PENDING: AtomicBool = AtomicBool::new(false);
     static WINTAB_RING_SLOT: LazyLock<Mutex<Option<ink_engine::TabletRingProducer>>> =
-        LazyLock::new(|| Mutex::new(None));
-    static WININK_RING_SLOT: LazyLock<Mutex<Option<ink_engine::TabletRingProducer>>> =
         LazyLock::new(|| Mutex::new(None));
     static ENGINE_HIT_TEST: LazyLock<Mutex<Option<ink_engine::SharedHitTest>>> =
         LazyLock::new(|| Mutex::new(None));
 
-    struct WinInkEngineLocal {
+    /// Shared Windows Ink ring producer + ownership state (prevents TLS single-take loss
+    /// across multiple windows/threads or detach/re-attach cycles).
+    struct WinInkEngineShared {
         tx: Option<ink_engine::TabletRingProducer>,
         hit_test: Option<ink_engine::SharedHitTest>,
         native_stroke_owned: bool,
+        was_hovering_canvas: bool,
     }
 
-    thread_local! {
-        static WININK_ENGINE: std::cell::RefCell<WinInkEngineLocal> =
-            const { std::cell::RefCell::new(WinInkEngineLocal { tx: None, hit_test: None, native_stroke_owned: false }) };
-    }
+    static WININK_ENGINE_SHARED: LazyLock<parking_lot::Mutex<WinInkEngineShared>> =
+        LazyLock::new(|| {
+            parking_lot::Mutex::new(WinInkEngineShared {
+                tx: None,
+                hit_test: None,
+                native_stroke_owned: false,
+                was_hovering_canvas: false,
+            })
+        });
 
     pub fn attach_engine_rings(
         wintab_tx: ink_engine::TabletRingProducer,
@@ -803,39 +1106,38 @@ mod win_impl {
         hit_test: ink_engine::SharedHitTest,
     ) {
         if let Ok(mut guard) = ENGINE_HIT_TEST.lock() {
-            *guard = Some(hit_test);
+            *guard = Some(hit_test.clone());
         }
         if let Ok(mut guard) = WINTAB_RING_SLOT.lock() {
             *guard = Some(wintab_tx);
         }
-        if let Ok(mut guard) = WININK_RING_SLOT.lock() {
-            *guard = Some(winink_tx);
+        {
+            let mut ink_eng = WININK_ENGINE_SHARED.lock();
+            ink_eng.tx = Some(winink_tx);
+            ink_eng.hit_test = Some(hit_test);
+            ink_eng.native_stroke_owned = false;
+            ink_eng.was_hovering_canvas = false;
         }
         WINTAB_RING_PENDING.store(true, Ordering::Release);
-        WININK_RING_PENDING.store(true, Ordering::Release);
         ENGINE_ATTACHED.store(true, Ordering::Release);
     }
 
     pub fn detach_engine_rings() {
         ENGINE_ATTACHED.store(false, Ordering::SeqCst);
         WINTAB_RING_PENDING.store(false, Ordering::SeqCst);
-        WININK_RING_PENDING.store(false, Ordering::SeqCst);
         if let Ok(mut guard) = WINTAB_RING_SLOT.lock() {
-            *guard = None;
-        }
-        if let Ok(mut guard) = WININK_RING_SLOT.lock() {
             *guard = None;
         }
         if let Ok(mut guard) = ENGINE_HIT_TEST.lock() {
             *guard = None;
         }
-        // Clear UI-thread TLS if called on the main thread
-        WININK_ENGINE.with(|cell| {
-            let mut st = cell.borrow_mut();
-            st.tx = None;
-            st.hit_test = None;
-            st.native_stroke_owned = false;
-        });
+        {
+            let mut ink_eng = WININK_ENGINE_SHARED.lock();
+            ink_eng.tx = None;
+            ink_eng.hit_test = None;
+            ink_eng.native_stroke_owned = false;
+            ink_eng.was_hovering_canvas = false;
+        }
     }
 
     #[inline]
@@ -846,6 +1148,24 @@ mod win_impl {
         } else {
             f64::from_bits(bits)
         }
+    }
+
+    #[inline]
+    pub fn last_wintab_activity_ms() -> f64 {
+        if !WINTAB_IN_PROXIMITY.load(Ordering::Acquire) {
+            return 0.0;
+        }
+        let bits = LAST_WINTAB_PACKET_MS_BITS.load(Ordering::Relaxed);
+        if bits == 0 {
+            0.0
+        } else {
+            f64::from_bits(bits)
+        }
+    }
+
+    #[inline]
+    pub fn is_stylus_in_contact() -> bool {
+        STYLUS_IN_CONTACT.load(Ordering::Acquire)
     }
 
     fn take_wintab_engine_binding() -> (
@@ -863,56 +1183,6 @@ mod win_impl {
         (tx, ht)
     }
 
-    fn sync_winink_engine_local(local: &mut WinInkEngineLocal) {
-        if !ENGINE_ATTACHED.load(Ordering::Acquire) {
-            local.tx = None;
-            local.hit_test = None;
-            local.native_stroke_owned = false;
-            return;
-        }
-        if local.tx.is_none() && WININK_RING_PENDING.load(Ordering::Acquire) {
-            local.tx = WININK_RING_SLOT.lock().ok().and_then(|mut g| g.take());
-            local.hit_test = ENGINE_HIT_TEST.lock().ok().and_then(|g| g.clone());
-            if local.tx.is_some() {
-                WININK_RING_PENDING.store(false, Ordering::Release);
-            }
-        }
-    }
-
-    #[inline]
-    fn route_sample_ownership(
-        native_owned: &mut bool,
-        hit_test: Option<&ink_engine::SharedHitTest>,
-        phys_x: f32,
-        phys_y: f32,
-        phase: u8,
-    ) -> bool {
-        let Some(ht) = hit_test else {
-            *native_owned = false;
-            return false;
-        };
-        match phase {
-            1 => {
-                // Pen down: capture natively iff landing inside unoccluded canvas viewport
-                // for a native-handled tool (Brush/Eraser).
-                let owned = ht.should_capture_native_stroke(phys_x, phys_y);
-                *native_owned = owned;
-                owned
-            }
-            2 => *native_owned,
-            3 | 4 => {
-                let was_owned = *native_owned;
-                *native_owned = false;
-                was_owned
-            }
-            0 => {
-                // Hover: suppress JS Channel flood while hovering unoccluded native canvas
-                // so the native GPU brush cursor handles 240Hz hover with zero IPC.
-                ht.should_capture_native_stroke(phys_x, phys_y)
-            }
-            _ => false,
-        }
-    }
     static CURRENT_STATUS: LazyLock<Mutex<TabletStatus>> = LazyLock::new(|| {
         Mutex::new(TabletStatus {
             active: false,
@@ -927,12 +1197,12 @@ mod win_impl {
     const SUBCLASS_ID: usize = 0x494E_4B54; // "INKT"
 
     fn send_samples(samples: &[TabletSample]) {
-        if samples.is_empty() {
+        if samples.is_empty() || !HAS_JS_SINK.load(Ordering::Acquire) {
             return;
         }
-        let packed = pack_tablet_samples(samples);
         if let Ok(guard) = ACTIVE_SINK.lock() {
             if let Some(sink) = guard.as_ref() {
+                let packed = pack_tablet_samples(samples);
                 let _ = sink.channel.send(InvokeResponseBody::Raw(packed));
             }
         }
@@ -947,42 +1217,72 @@ mod win_impl {
         msg: u32,
         wparam: WPARAM,
         lparam: LPARAM,
-        _uid_subclass: usize,
+        uid_subclass: usize,
         dw_ref_data: usize,
     ) -> LRESULT {
         let _ = std::panic::catch_unwind(|| {
+            if msg == WM_NCDESTROY {
+                RemoveWindowSubclass(hwnd, Some(ink_subclass_proc), uid_subclass);
+                let raw = hwnd as isize;
+                if let Ok(mut list) = SUBCLASSED_HWNDS.try_lock() {
+                    list.retain(|&h| h != raw);
+                } else if let Ok(mut list) = SUBCLASSED_HWNDS.lock() {
+                    list.retain(|&h| h != raw);
+                }
+                return;
+            }
             let main_hwnd = dw_ref_data as HWND;
+            if msg == WM_DISPLAYCHANGE || msg == WM_DPICHANGED {
+                WININK_SCRATCH.with(|cell| {
+                    cell.borrow_mut().device_rects_cache.clear();
+                });
+                return;
+            }
+            // Catch late-created WebView2 child HWNDs (`Chrome_WidgetWin_1` / `Chrome_RenderWidgetHostHWND`)
+            if msg == WM_PARENTNOTIFY && (wparam & 0xFFFF) == WM_CREATE as usize {
+                ensure_child_windows_subclassed(main_hwnd);
+                return;
+            }
+            if hwnd == main_hwnd && msg == WM_ACTIVATE && (wparam & 0xFFFF) != 0 {
+                ensure_child_windows_subclassed(main_hwnd);
+                return;
+            }
             if hwnd == main_hwnd
                 && ((msg == WM_ACTIVATE && (wparam & 0xFFFF) == 0)
                     || (msg == WM_ACTIVATEAPP && wparam == 0))
             {
+                STYLUS_IN_CONTACT.store(false, Ordering::Release);
                 let had_active = INK_DEDUP
                     .lock()
                     .map(|mut dedup| dedup.force_end_all_active())
                     .unwrap_or(false);
                 if had_active {
                     let ts = qpc_now_ms();
-                    let was_native = WININK_ENGINE.with(|cell| {
-                        let mut local = cell.borrow_mut();
-                        sync_winink_engine_local(&mut local);
-                        if let Some(tx) = local.tx.as_mut() {
-                            tx.push(ink_engine::NativeInputSample {
-                                phys_x: 0.0,
-                                phys_y: 0.0,
-                                pressure: 0.0,
-                                tilt_x: 0.0,
-                                tilt_y: 0.0,
-                                twist: 0.0,
-                                timestamp_ms: ts,
-                                buttons: 0,
-                                phase: 3,
-                                backend: 2,
-                            });
+                    let was_native = {
+                        let mut eng_guard = WININK_ENGINE_SHARED.lock();
+                        let eng = &mut *eng_guard;
+                        let need_end = eng.native_stroke_owned || eng.was_hovering_canvas;
+                        if need_end {
+                            if let Some(tx) = eng.tx.as_mut() {
+                                tx.push(ink_engine::NativeInputSample {
+                                    phys_x: 0.0,
+                                    phys_y: 0.0,
+                                    pressure: 0.0,
+                                    tilt_x: 0.0,
+                                    tilt_y: 0.0,
+                                    twist: 0.0,
+                                    timestamp_ms: ts,
+                                    buttons: 0,
+                                    phase: 3,
+                                    backend: 2,
+                                });
+                            }
                         }
-                        let owned = local.native_stroke_owned;
-                        local.native_stroke_owned = false;
+                        let owned = eng.native_stroke_owned;
+                        eng.native_stroke_owned = false;
+                        eng.was_hovering_canvas = false;
                         owned
-                    });
+                    };
                     if !was_native {
                         send_samples(&[TabletSample {
                             client_x: 0.0,
@@ -1024,7 +1324,6 @@ mod win_impl {
                 let pointer_id = (wparam & 0xFFFF) as u32;
                 let mut ptype = 0i32;
                 if GetPointerType(pointer_id, &mut ptype) != 0 && ptype == PT_PEN {
-                    let main_hwnd = dw_ref_data as HWND;
                     let mut count: u32 = 64;
                     let mut history: [POINTER_PEN_INFO; 64] = std::mem::zeroed();
                     if GetPointerPenInfoHistory(pointer_id, &mut count, history.as_mut_ptr()) != 0
@@ -1037,215 +1336,241 @@ mod win_impl {
                         let ts_now = qpc_now_ms();
                         let qpc_ms = qpc_freq_per_ms();
 
-                        // Per-pointer contact tracking & cross-HWND frame deduplication so
-                        // child/parent WebView2 HWND transitions NEVER emit spurious leave/up mid-stroke.
-                        let decision = {
-                            let Ok(mut dedup) = INK_DEDUP.lock() else {
-                                return;
-                            };
-                            dedup.process_message(
-                                hwnd as isize,
-                                main_hwnd as isize,
-                                pointer_id,
-                                raw_phase_code,
-                                newest_frame_id,
-                                newest_in_contact,
-                            )
-                        };
-                        let Some(decision) = decision else {
-                            return;
-                        };
-                        let phase_code = decision.emit_phase;
-                        let prev_perf_cutoff = decision.prev_perf_cutoff;
-                        let prev_ts_ms = decision.prev_ts_ms;
+                        // Hoist window client origin, DPI, and modifier key queries ONCE per burst!
+                        let coord_xform = WindowCoordTransform::for_hwnd(main_hwnd);
+                        let mod_bits = query_modifier_bits();
+                        let has_js_sink = HAS_JS_SINK.load(Ordering::Relaxed);
 
-                        let mut js_samples = Vec::with_capacity(n);
-                        let mut native_samples = Vec::with_capacity(n);
-                        let mut max_perf_emitted = prev_perf_cutoff;
-                        let mut running_ts = prev_ts_ms;
-                        LAST_STYLUS_ACTIVITY_MS_BITS.store(ts_now.to_bits(), Ordering::Relaxed);
+                        WININK_SCRATCH.with(|scratch_cell| {
+                            let mut scratch = scratch_cell.borrow_mut();
+                            scratch.ring_samples.clear();
+                            scratch.forward_js.clear();
 
-                        // Fallback span when hardware PerformanceCount is unavailable
-                        let fallback_span = if prev_ts_ms > 0.0 && ts_now > prev_ts_ms + 0.5 {
-                            (ts_now - prev_ts_ms).min(40.0)
-                        } else {
-                            (n as f64) * 4.0
-                        };
-                        let fallback_start = ts_now - fallback_span;
-
-                        // History is reverse chronological (0 = newest), emit oldest -> newest
-                        for (emit_pos, idx) in (0..n).rev().enumerate() {
-                            let info = &history[idx];
-                            let pinfo = &info.pointerInfo;
-
-                            // Skip already-emitted overlapping history samples during drag
-                            if phase_code == 2
-                                && prev_perf_cutoff > 0
-                                && pinfo.PerformanceCount > 0
-                                && pinfo.PerformanceCount <= prev_perf_cutoff
-                            {
-                                continue;
-                            }
-                            if pinfo.PerformanceCount > max_perf_emitted {
-                                max_perf_emitted = pinfo.PerformanceCount;
-                            }
-
-                            let (sx, sy) = try_himetric_to_screen_f64(
-                                pinfo.sourceDevice,
-                                pinfo.ptHimetricLocationRaw.x,
-                                pinfo.ptHimetricLocationRaw.y,
-                                pinfo.ptPixelLocationRaw.x,
-                                pinfo.ptPixelLocationRaw.y,
-                            );
-                            let ((phys_x, phys_y), (cx, cy)) =
-                                screen_to_physical_and_css_client_f64(main_hwnd, sx, sy);
-
-                            let in_contact = (pinfo.pointerFlags & POINTER_FLAG_INCONTACT) != 0;
-                            let pressure = if (info.penMask & PEN_MASK_PRESSURE) != 0 {
-                                let p = (info.pressure as f32 / 1024.0).clamp(0.0, 1.0);
-                                if in_contact { p.max(0.006) } else { p }
-                            } else if in_contact {
-                                // Never fabricate a fake 0.5 pressure spike on initial WM_POINTERDOWN
-                                // before the pen digitizer populates PEN_MASK_PRESSURE.
-                                if phase_code == 1 { 0.006 } else { 0.5 }
-                            } else {
-                                0.0
-                            };
-
-                            let tilt_x = if (info.penMask & PEN_MASK_TILT_X) != 0 {
-                                (info.tiltX as f32).clamp(-90.0, 90.0)
-                            } else {
-                                0.0
-                            };
-                            let tilt_y = if (info.penMask & PEN_MASK_TILT_Y) != 0 {
-                                (info.tiltY as f32).clamp(-90.0, 90.0)
-                            } else {
-                                0.0
-                            };
-                            let twist = if (info.penMask & PEN_MASK_ROTATION) != 0 {
-                                (info.rotation as f32).rem_euclid(360.0)
-                            } else {
-                                0.0
-                            };
-
-                            let mut buttons: u16 = 0;
-                            if in_contact || (pinfo.pointerFlags & POINTER_FLAG_FIRSTBUTTON) != 0 {
-                                buttons |= 1;
-                            }
-                            if (info.penFlags & PEN_FLAG_BARREL) != 0
-                                || (pinfo.pointerFlags & POINTER_FLAG_SECONDBUTTON) != 0
-                            {
-                                buttons |= 2;
-                            }
-                            if (info.penFlags & (PEN_FLAG_ERASER | PEN_FLAG_INVERTED)) != 0 {
-                                buttons |= 8;
-                            }
-
-                            let sample_phase = if idx == 0 {
-                                phase_code
-                            } else if in_contact {
-                                2
-                            } else {
-                                0
-                            };
-
-                            let raw_sample_ts = if pinfo.PerformanceCount > 0 {
-                                (pinfo.PerformanceCount as f64) / qpc_ms
-                            } else {
-                                fallback_start
-                                    + fallback_span * ((emit_pos + 1) as f64 / (n as f64))
-                            };
-                            let sample_ts = if running_ts > 0.0 && raw_sample_ts < running_ts + 0.25
-                            {
-                                running_ts + 0.5
-                            } else {
-                                raw_sample_ts
-                            };
-                            running_ts = sample_ts;
-
-                            let mut mod_bits = 0u16;
-                            unsafe {
-                                use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-                                    GetAsyncKeyState, VK_MENU, VK_SHIFT,
+                            // Lock INK_DEDUP ONCE per WM_POINTER* message (process + record_emitted).
+                            let (phase_code, emitted_any) = {
+                                let Ok(mut dedup) = INK_DEDUP.lock() else {
+                                    return;
                                 };
-                                if (GetAsyncKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0 {
-                                    mod_bits |= 0x0100;
-                                }
-                                if (GetAsyncKeyState(VK_MENU as i32) as u16 & 0x8000) != 0 {
-                                    mod_bits |= 0x0200;
-                                }
-                            }
-                            native_samples.push(ink_engine::NativeInputSample {
-                                phys_x,
-                                phys_y,
-                                pressure,
-                                tilt_x,
-                                tilt_y,
-                                twist,
-                                timestamp_ms: sample_ts,
-                                buttons: buttons | mod_bits,
-                                phase: sample_phase,
-                                backend: 2,
-                            });
-
-                            js_samples.push(TabletSample {
-                                client_x: cx,
-                                client_y: cy,
-                                pressure,
-                                tilt_x,
-                                tilt_y,
-                                twist,
-                                timestamp_ms: sample_ts,
-                                buttons,
-                                phase: sample_phase,
-                                backend: 2,
-                            });
-                        }
-
-                        if !native_samples.is_empty() {
-                            if let Ok(mut dedup) = INK_DEDUP.lock() {
-                                dedup.record_emitted(
+                                let Some(decision) = dedup.process_message(
+                                    hwnd as isize,
+                                    main_hwnd as isize,
                                     pointer_id,
-                                    phase_code,
-                                    max_perf_emitted,
-                                    running_ts,
-                                );
-                            }
+                                    raw_phase_code,
+                                    newest_frame_id,
+                                    newest_in_contact,
+                                ) else {
+                                    return;
+                                };
+                                let phase_code = decision.emit_phase;
+                                let prev_perf_cutoff = decision.prev_perf_cutoff;
+                                let prev_ts_ms = decision.prev_ts_ms;
+                                let mut max_perf_emitted = prev_perf_cutoff;
+                                let mut running_ts = prev_ts_ms;
+                                let mut emitted_down = false;
 
-                            // Push directly into lock-free SPSC ring for `ink-engine` (zero IPC),
-                            // and suppress Tauri Channel forwarding when natively owned.
-                            let mut forward_js: Vec<TabletSample> = Vec::new();
-                            WININK_ENGINE.with(|cell| {
-                                let mut local = cell.borrow_mut();
-                                sync_winink_engine_local(&mut local);
-                                let WinInkEngineLocal {
-                                    tx,
-                                    hit_test,
-                                    native_stroke_owned,
-                                } = &mut *local;
-                                if let Some(tx) = tx.as_mut() {
-                                    tx.push_batch(&native_samples);
-                                    for (ns, js) in native_samples.iter().zip(js_samples) {
-                                        let owned_by_engine = route_sample_ownership(
-                                            native_stroke_owned,
-                                            hit_test.as_ref(),
-                                            ns.phys_x,
-                                            ns.phys_y,
-                                            ns.phase,
-                                        );
-                                        if !owned_by_engine {
-                                            forward_js.push(js);
+                                LAST_STYLUS_ACTIVITY_MS_BITS
+                                    .store(ts_now.to_bits(), Ordering::Relaxed);
+                                STYLUS_IN_CONTACT.store(
+                                    phase_code == 1 || phase_code == 2,
+                                    Ordering::Release,
+                                );
+
+                                // Fallback span when hardware PerformanceCount is unavailable
+                                let fallback_span = if prev_ts_ms > 0.0 && ts_now > prev_ts_ms + 0.5
+                                {
+                                    (ts_now - prev_ts_ms).min(40.0)
+                                } else {
+                                    (n as f64) * 4.0
+                                };
+                                let fallback_start = ts_now - fallback_span;
+
+                                // Resolve cached GetPointerDeviceRects ONCE for this burst's device
+                                let mut last_dev = history[0].pointerInfo.sourceDevice;
+                                let mut cached_rects = scratch.resolve_device_rects(last_dev);
+
+                                // History is reverse chronological (0 = newest), emit oldest -> newest
+                                for (emit_pos, idx) in (0..n).rev().enumerate() {
+                                    let info = &history[idx];
+                                    let pinfo = &info.pointerInfo;
+
+                                    // Skip already-emitted overlapping history samples during drag
+                                    if phase_code == 2
+                                        && prev_perf_cutoff > 0
+                                        && pinfo.PerformanceCount > 0
+                                        && pinfo.PerformanceCount <= prev_perf_cutoff
+                                    {
+                                        continue;
+                                    }
+                                    if pinfo.PerformanceCount > max_perf_emitted {
+                                        max_perf_emitted = pinfo.PerformanceCount;
+                                    }
+
+                                    if pinfo.sourceDevice != last_dev {
+                                        last_dev = pinfo.sourceDevice;
+                                        cached_rects = scratch.resolve_device_rects(last_dev);
+                                    }
+                                    let (sx, sy) = match cached_rects {
+                                        Some(r) => r.map_himetric(
+                                            pinfo.ptHimetricLocationRaw.x,
+                                            pinfo.ptHimetricLocationRaw.y,
+                                            pinfo.ptPixelLocationRaw.x,
+                                            pinfo.ptPixelLocationRaw.y,
+                                        ),
+                                        None => (
+                                            pinfo.ptPixelLocationRaw.x as f64,
+                                            pinfo.ptPixelLocationRaw.y as f64,
+                                        ),
+                                    };
+                                    let ((phys_x, phys_y), _) = coord_xform.map(sx, sy);
+
+                                    let in_contact =
+                                        (pinfo.pointerFlags & POINTER_FLAG_INCONTACT) != 0;
+                                    let sample_phase = assign_coalesced_ink_sample_phase(
+                                        phase_code,
+                                        in_contact,
+                                        idx == 0,
+                                        &mut emitted_down,
+                                    );
+
+                                    let pressure = if (info.penMask & PEN_MASK_PRESSURE) != 0 {
+                                        let p = (info.pressure as f32 / 1024.0).clamp(0.0, 1.0);
+                                        if in_contact { p.max(0.006) } else { p }
+                                    } else if in_contact {
+                                        // Never fabricate a fake 0.5 pressure spike on initial WM_POINTERDOWN
+                                        // before the pen digitizer populates PEN_MASK_PRESSURE.
+                                        if sample_phase == 1 { 0.006 } else { 0.5 }
+                                    } else {
+                                        0.0
+                                    };
+
+                                    let tilt_x = if (info.penMask & PEN_MASK_TILT_X) != 0 {
+                                        (info.tiltX as f32).clamp(-90.0, 90.0)
+                                    } else {
+                                        0.0
+                                    };
+                                    let tilt_y = if (info.penMask & PEN_MASK_TILT_Y) != 0 {
+                                        (info.tiltY as f32).clamp(-90.0, 90.0)
+                                    } else {
+                                        0.0
+                                    };
+                                    let twist = if (info.penMask & PEN_MASK_ROTATION) != 0 {
+                                        (info.rotation as f32).rem_euclid(360.0)
+                                    } else {
+                                        0.0
+                                    };
+
+                                    let mut buttons: u16 = 0;
+                                    if in_contact
+                                        || (pinfo.pointerFlags & POINTER_FLAG_FIRSTBUTTON) != 0
+                                    {
+                                        buttons |= 1;
+                                    }
+                                    if (info.penFlags & PEN_FLAG_BARREL) != 0
+                                        || (pinfo.pointerFlags & POINTER_FLAG_SECONDBUTTON) != 0
+                                    {
+                                        buttons |= 2;
+                                    }
+                                    if (info.penFlags & (PEN_FLAG_ERASER | PEN_FLAG_INVERTED)) != 0
+                                    {
+                                        buttons |= 8;
+                                    }
+
+                                    let raw_sample_ts = if pinfo.PerformanceCount > 0 {
+                                        (pinfo.PerformanceCount as f64) / qpc_ms
+                                    } else {
+                                        fallback_start
+                                            + fallback_span * ((emit_pos + 1) as f64 / (n as f64))
+                                    };
+                                    let sample_ts = if running_ts > 0.0
+                                        && raw_sample_ts < running_ts + 0.25
+                                    {
+                                        running_ts + 0.5
+                                    } else {
+                                        raw_sample_ts
+                                    };
+                                    running_ts = sample_ts;
+
+                                    scratch.ring_samples.push(ink_engine::NativeInputSample {
+                                        phys_x,
+                                        phys_y,
+                                        pressure,
+                                        tilt_x,
+                                        tilt_y,
+                                        twist,
+                                        timestamp_ms: sample_ts,
+                                        buttons: buttons | mod_bits,
+                                        phase: sample_phase,
+                                        backend: 2,
+                                    });
+                                }
+
+                                let emitted_any = !scratch.ring_samples.is_empty();
+                                if emitted_any {
+                                    dedup.record_emitted(
+                                        pointer_id,
+                                        phase_code,
+                                        max_perf_emitted,
+                                        running_ts,
+                                    );
+                                }
+                                (phase_code, emitted_any)
+                            };
+                            let _ = phase_code;
+
+                            if emitted_any {
+                                // Route & filter into the shared DX12 SPSC ring (zero wakeups for
+                                // out-of-canvas hover!) and optionally collect JS fallback samples.
+                                {
+                                    let mut eng_guard = WININK_ENGINE_SHARED.lock();
+                                    let eng = &mut *eng_guard;
+                                    let has_engine = eng.tx.is_some();
+                                    let mut write_idx = 0usize;
+                                    for i in 0..scratch.ring_samples.len() {
+                                        let ns = scratch.ring_samples[i];
+                                        let (ring_opt, owned_by_engine) = if has_engine {
+                                            route_and_filter_native_sample(
+                                                ns,
+                                                eng.hit_test.as_ref(),
+                                                &mut eng.native_stroke_owned,
+                                                &mut eng.was_hovering_canvas,
+                                            )
+                                        } else {
+                                            (None, false)
+                                        };
+                                        if let Some(filtered) = ring_opt {
+                                            scratch.ring_samples[write_idx] = filtered;
+                                            write_idx += 1;
+                                        }
+                                        if has_js_sink && !owned_by_engine {
+                                            scratch.forward_js.push(TabletSample {
+                                                client_x: (ns.phys_x as f64 * coord_xform.inv_scale)
+                                                    as f32,
+                                                client_y: (ns.phys_y as f64 * coord_xform.inv_scale)
+                                                    as f32,
+                                                pressure: ns.pressure,
+                                                tilt_x: ns.tilt_x,
+                                                tilt_y: ns.tilt_y,
+                                                twist: ns.twist,
+                                                timestamp_ms: ns.timestamp_ms,
+                                                buttons: ns.buttons & 0x00FF,
+                                                phase: ns.phase,
+                                                backend: 2,
+                                            });
                                         }
                                     }
-                                } else {
-                                    forward_js = js_samples;
+                                    scratch.ring_samples.truncate(write_idx);
+                                    if !scratch.ring_samples.is_empty() {
+                                        if let Some(tx) = eng.tx.as_mut() {
+                                            tx.push_batch(&scratch.ring_samples);
+                                        }
+                                    }
                                 }
-                            });
 
-                            if !forward_js.is_empty() {
-                                send_samples(&forward_js);
+                                if has_js_sink && !scratch.forward_js.is_empty() {
+                                    send_samples(&scratch.forward_js);
+                                }
                             }
-                        }
+                        });
                     }
                 }
             }
@@ -1255,16 +1580,40 @@ mod win_impl {
     }
 
     unsafe extern "system" fn enum_child_install_subclass(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let main_hwnd = lparam as usize;
-        if SetWindowSubclass(hwnd, Some(ink_subclass_proc), SUBCLASS_ID, main_hwnd) != 0 {
-            if let Ok(mut list) = SUBCLASSED_HWNDS.lock() {
-                let raw = hwnd as isize;
-                if !list.contains(&raw) {
-                    list.push(raw);
+        let _ = std::panic::catch_unwind(|| {
+            // comctl32 window subclassing across threads is UB; only hook child HWNDs
+            // owned by the current UI thread.
+            if GetWindowThreadProcessId(hwnd, std::ptr::null_mut()) != GetCurrentThreadId() {
+                return;
+            }
+            let raw = hwnd as isize;
+            let already = SUBCLASSED_HWNDS
+                .try_lock()
+                .map(|list| list.contains(&raw))
+                .unwrap_or(false);
+            if already {
+                return;
+            }
+            let main_hwnd = lparam as usize;
+            if SetWindowSubclass(hwnd, Some(ink_subclass_proc), SUBCLASS_ID, main_hwnd) != 0 {
+                if let Ok(mut list) = SUBCLASSED_HWNDS.lock() {
+                    if !list.contains(&raw) {
+                        list.push(raw);
+                    }
                 }
             }
-        }
+        });
         1 // continue enumeration
+    }
+
+    unsafe fn ensure_child_windows_subclassed(main_hwnd: HWND) {
+        if !main_hwnd.is_null() && IsWindow(main_hwnd) != 0 {
+            EnumChildWindows(
+                main_hwnd,
+                Some(enum_child_install_subclass),
+                main_hwnd as LPARAM,
+            );
+        }
     }
 
     fn install_windows_ink_hooks(main_hwnd: HWND) -> Result<(), String> {
@@ -1277,7 +1626,7 @@ mod win_impl {
                 }
             }
             // Also hook WebView2 child HWNDs (Chrome_WidgetWin_1 / Chrome_RenderWidgetHostHWND)
-            EnumChildWindows(main_hwnd, Some(enum_child_install_subclass), main_ref as LPARAM);
+            ensure_child_windows_subclassed(main_hwnd);
         }
         Ok(())
     }
@@ -1291,9 +1640,15 @@ mod win_impl {
         };
         for raw in hwnds {
             unsafe {
-                RemoveWindowSubclass(raw as HWND, Some(ink_subclass_proc), SUBCLASS_ID);
+                let hwnd = raw as HWND;
+                if !hwnd.is_null() && IsWindow(hwnd) != 0 {
+                    RemoveWindowSubclass(hwnd, Some(ink_subclass_proc), SUBCLASS_ID);
+                }
             }
         }
+        WININK_SCRATCH.with(|cell| {
+            cell.borrow_mut().device_rects_cache.clear();
+        });
         if let Ok(mut dedup) = INK_DEDUP.lock() {
             dedup.reset();
         }
@@ -1325,6 +1680,10 @@ mod win_impl {
         engine_tx: Option<ink_engine::TabletRingProducer>,
         hit_test: Option<ink_engine::SharedHitTest>,
         native_stroke_owned: bool,
+        was_hovering_canvas: bool,
+        scratch_pkts: Vec<WtPacket>,
+        scratch_ring_samples: Vec<ink_engine::NativeInputSample>,
+        scratch_forward_js: Vec<TabletSample>,
     }
 
     thread_local! {
@@ -1336,32 +1695,44 @@ mod win_impl {
         msg: u32,
         wparam: WPARAM,
         lparam: LPARAM,
-        _uid_subclass: usize,
+        uid_subclass: usize,
         _dw_ref_data: usize,
     ) -> LRESULT {
-        let should_raise = match msg {
-            WM_ACTIVATE => (wparam & 0xFFFF) != 0,
-            WM_ACTIVATEAPP => wparam != 0,
-            WM_NCACTIVATE => wparam != 0,
-            WM_SETFOCUS => true,
-            _ => false,
-        };
-        let should_blur = match msg {
-            WM_ACTIVATE => (wparam & 0xFFFF) == 0,
-            WM_ACTIVATEAPP => wparam == 0,
-            _ => false,
-        };
-        if should_raise || should_blur {
-            let wt_hwnd = WINTAB_MSG_HWND.load(Ordering::Acquire);
-            if wt_hwnd != 0 {
-                let app_msg = if should_raise {
-                    WM_APP_WINTAB_FOCUS
-                } else {
-                    WM_APP_WINTAB_BLUR
-                };
-                PostMessageW(wt_hwnd as HWND, app_msg, 0, 0);
+        let _ = std::panic::catch_unwind(|| {
+            if msg == WM_NCDESTROY {
+                RemoveWindowSubclass(hwnd, Some(wintab_focus_subclass_proc), uid_subclass);
+                let _ = WINTAB_FOCUS_SUBCLASS_HWND.compare_exchange(
+                    hwnd as isize,
+                    0,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
+                return;
             }
-        }
+            let should_raise = match msg {
+                WM_ACTIVATE => (wparam & 0xFFFF) != 0,
+                WM_ACTIVATEAPP => wparam != 0,
+                WM_NCACTIVATE => wparam != 0,
+                WM_SETFOCUS => true,
+                _ => false,
+            };
+            let should_blur = match msg {
+                WM_ACTIVATE => (wparam & 0xFFFF) == 0,
+                WM_ACTIVATEAPP => wparam == 0,
+                _ => false,
+            };
+            if should_raise || should_blur {
+                let wt_hwnd = WINTAB_MSG_HWND.load(Ordering::Acquire);
+                if wt_hwnd != 0 {
+                    let app_msg = if should_raise {
+                        WM_APP_WINTAB_FOCUS
+                    } else {
+                        WM_APP_WINTAB_BLUR
+                    };
+                    PostMessageW(wt_hwnd as HWND, app_msg, 0, 0);
+                }
+            }
+        });
         DefSubclassProc(hwnd, msg, wparam, lparam)
     }
 
@@ -1384,11 +1755,14 @@ mod win_impl {
         let prev = WINTAB_FOCUS_SUBCLASS_HWND.swap(0, Ordering::SeqCst);
         if prev != 0 {
             unsafe {
-                RemoveWindowSubclass(
-                    prev as HWND,
-                    Some(wintab_focus_subclass_proc),
-                    WINTAB_FOCUS_SUBCLASS_ID,
-                );
+                let hwnd = prev as HWND;
+                if !hwnd.is_null() && IsWindow(hwnd) != 0 {
+                    RemoveWindowSubclass(
+                        hwnd,
+                        Some(wintab_focus_subclass_proc),
+                        WINTAB_FOCUS_SUBCLASS_ID,
+                    );
+                }
             }
         }
     }
@@ -1413,6 +1787,8 @@ mod win_impl {
                     rt.was_foreground = true;
                 });
             } else if msg == WM_APP_WINTAB_BLUR {
+                STYLUS_IN_CONTACT.store(false, Ordering::Release);
+                WINTAB_IN_PROXIMITY.store(false, Ordering::Release);
                 WT_RT.with(|cell| {
                     let mut borrow = cell.borrow_mut();
                     let Some(rt) = borrow.as_mut() else { return };
@@ -1420,23 +1796,25 @@ mod win_impl {
                     if rt.contact.was_down {
                         rt.contact.reset();
                         let ts = qpc_now_ms();
-                        if let Some(tx) = rt.engine_tx.as_mut() {
-                            tx.push(ink_engine::NativeInputSample {
-                                phys_x: 0.0,
-                                phys_y: 0.0,
-                                pressure: 0.0,
-                                tilt_x: 0.0,
-                                tilt_y: 0.0,
-                                twist: 0.0,
-                                timestamp_ms: ts,
-                                buttons: 0,
-                                phase: 3,
-                                backend: 1,
-                            });
-                        }
                         let was_native = rt.native_stroke_owned;
                         rt.native_stroke_owned = false;
-                        if !was_native {
+                        rt.was_hovering_canvas = false;
+                        if was_native {
+                            if let Some(tx) = rt.engine_tx.as_mut() {
+                                tx.push(ink_engine::NativeInputSample {
+                                    phys_x: 0.0,
+                                    phys_y: 0.0,
+                                    pressure: 0.0,
+                                    tilt_x: 0.0,
+                                    tilt_y: 0.0,
+                                    twist: 0.0,
+                                    timestamp_ms: ts,
+                                    buttons: 0,
+                                    phase: 3,
+                                    backend: 1,
+                                });
+                            }
+                        } else {
                             send_samples(&[TabletSample {
                                 client_x: 0.0,
                                 client_y: 0.0,
@@ -1450,6 +1828,22 @@ mod win_impl {
                                 backend: 1,
                             }]);
                         }
+                    } else if rt.was_hovering_canvas {
+                        rt.was_hovering_canvas = false;
+                        if let Some(tx) = rt.engine_tx.as_mut() {
+                            tx.push(ink_engine::NativeInputSample {
+                                phys_x: 0.0,
+                                phys_y: 0.0,
+                                pressure: 0.0,
+                                tilt_x: 0.0,
+                                tilt_y: 0.0,
+                                twist: 0.0,
+                                timestamp_ms: qpc_now_ms(),
+                                buttons: 0,
+                                phase: 4,
+                                backend: 1,
+                            });
+                        }
                     }
                 });
             } else if msg == WT_PACKET {
@@ -1462,6 +1856,7 @@ mod win_impl {
                         rt.engine_tx = None;
                         rt.hit_test = None;
                         rt.native_stroke_owned = false;
+                        rt.was_hovering_canvas = false;
                     } else if rt.engine_tx.is_none()
                         && WINTAB_RING_PENDING.load(Ordering::Acquire)
                     {
@@ -1480,18 +1875,83 @@ mod win_impl {
                     }
                     rt.was_foreground = is_fg;
 
+                    // Drain full WinTab queue (up to 4 x 64 = 256 packets) so a 128-packet queue
+                    // is never half-drained under load.
+                    rt.scratch_pkts.clear();
                     let mut buf: [WtPacket; 64] = std::mem::zeroed();
-                    let n = (rt.lib.wt_packets_get)(rt.hctx, 64, buf.as_mut_ptr() as *mut c_void);
-                    if n <= 0 {
+                    for _ in 0..4 {
+                        let n = (rt.lib.wt_packets_get)(rt.hctx, 64, buf.as_mut_ptr() as *mut c_void);
+                        if n <= 0 {
+                            break;
+                        }
+                        let got = (n as usize).min(buf.len());
+                        rt.scratch_pkts.extend_from_slice(&buf[..got]);
+                        if got < buf.len() {
+                            break;
+                        }
+                    }
+                    let count = rt.scratch_pkts.len();
+                    if count == 0 {
                         return;
                     }
 
-                    let count = n as usize;
+                    // Drain driver queue above so it never stalls, but NEVER paint onto InkStudio
+                    // when another application window has focus.
+                    if !is_fg {
+                        STYLUS_IN_CONTACT.store(false, Ordering::Release);
+                        WINTAB_IN_PROXIMITY.store(false, Ordering::Release);
+                        if rt.contact.was_down {
+                            rt.contact.reset();
+                            let ts = qpc_now_ms();
+                            if rt.native_stroke_owned {
+                                if let Some(tx) = rt.engine_tx.as_mut() {
+                                    tx.push(ink_engine::NativeInputSample {
+                                        phys_x: 0.0,
+                                        phys_y: 0.0,
+                                        pressure: 0.0,
+                                        tilt_x: 0.0,
+                                        tilt_y: 0.0,
+                                        twist: 0.0,
+                                        timestamp_ms: ts,
+                                        buttons: 0,
+                                        phase: 3,
+                                        backend: 1,
+                                    });
+                                }
+                            }
+                            rt.native_stroke_owned = false;
+                            rt.was_hovering_canvas = false;
+                        } else if rt.was_hovering_canvas {
+                            rt.was_hovering_canvas = false;
+                            if let Some(tx) = rt.engine_tx.as_mut() {
+                                tx.push(ink_engine::NativeInputSample {
+                                    phys_x: 0.0,
+                                    phys_y: 0.0,
+                                    pressure: 0.0,
+                                    tilt_x: 0.0,
+                                    tilt_y: 0.0,
+                                    twist: 0.0,
+                                    timestamp_ms: qpc_now_ms(),
+                                    buttons: 0,
+                                    phase: 4,
+                                    backend: 1,
+                                });
+                            }
+                        }
+                        return;
+                    }
+
                     let ts_now = qpc_now_ms();
                     LAST_WINTAB_PACKET_MS_BITS.store(ts_now.to_bits(), Ordering::Relaxed);
                     LAST_STYLUS_ACTIVITY_MS_BITS.store(ts_now.to_bits(), Ordering::Relaxed);
-                    let mut native_samples = Vec::with_capacity(count);
-                    let mut forward_js = Vec::new();
+
+                    // Hoist window client origin, DPI, and modifier key queries ONCE per burst!
+                    let coord_xform = WindowCoordTransform::for_hwnd(rt.main_hwnd);
+                    let mod_bits = query_modifier_bits();
+                    let has_js_sink = HAS_JS_SINK.load(Ordering::Relaxed);
+
+                    rt.scratch_ring_samples.clear();
+                    rt.scratch_forward_js.clear();
                     let denom_p = (rt.max_pressure.max(1)) as f32;
 
                     let mut cur_pt = POINT { x: 0, y: 0 };
@@ -1504,7 +1964,7 @@ mod win_impl {
                     // Pre-calibrate Y-axis orientation on newest packet (which aligns with GetCursorPos)
                     // before mapping older packets in this burst.
                     if rt.coord_mapper.locked_mode().is_none() {
-                        let newest = &buf[count - 1];
+                        let newest = rt.scratch_pkts[count - 1];
                         let _ = rt.coord_mapper.map_to_screen(
                             newest.pk_x,
                             newest.pk_y,
@@ -1521,8 +1981,8 @@ mod win_impl {
                     }
 
                     // Resolve true hardware packet timestamps from pk_time (with clean even interpolation fallback)
-                    let newest_pk_time = buf[count - 1].pk_time;
-                    let oldest_pk_time = buf[0].pk_time;
+                    let newest_pk_time = rt.scratch_pkts[count - 1].pk_time;
+                    let oldest_pk_time = rt.scratch_pkts[0].pk_time;
                     let pk_span = newest_pk_time.wrapping_sub(oldest_pk_time);
                     let has_valid_pk_span = count > 1 && pk_span > 0 && pk_span <= 200;
                     let fallback_span = if rt.last_ts_ms > 0.0 && ts_now > rt.last_ts_ms + 0.5 {
@@ -1531,8 +1991,10 @@ mod win_impl {
                         (count as f64) * 4.0
                     };
                     let fallback_start = ts_now - fallback_span;
+                    let has_engine = rt.engine_tx.is_some();
 
-                    for (idx, pkt) in buf[..count].iter().enumerate() {
+                    for idx in 0..count {
+                        let pkt = rt.scratch_pkts[idx];
                         // Map WinTab high-res output space -> sub-pixel virtual screen -> physical + CSS client pixels.
                         // Pass cursor_pos only for the newest packet in the burst so older history points
                         // preserve exact sub-pixel positions while still guarding against driver quirks.
@@ -1550,8 +2012,7 @@ mod win_impl {
                             rt.sys_ext_y,
                             pkt_cursor,
                         );
-                        let ((phys_x, phys_y), (cx, cy)) =
-                            screen_to_physical_and_css_client_f64(rt.main_hwnd, sx, sy);
+                        let ((phys_x, phys_y), (cx, cy)) = coord_xform.map(sx, sy);
 
                         let raw_pressure = (pkt.pk_normal_pressure as f32 / denom_p).clamp(0.0, 1.0);
                         let (tilt_x, tilt_y, twist) = wintab_orientation_to_tilt(
@@ -1585,6 +2046,8 @@ mod win_impl {
                             tip_button_down,
                             sample_ts,
                         );
+                        WINTAB_IN_PROXIMITY.store(!out_of_proximity, Ordering::Release);
+                        STYLUS_IN_CONTACT.store(eff_tip_down, Ordering::Release);
 
                         let mut buttons: u16 = 0;
                         if eff_tip_down {
@@ -1600,20 +2063,7 @@ mod win_impl {
                             buttons |= 8;
                         }
 
-                        let mut mod_bits = 0u16;
-                        unsafe {
-                            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-                                GetAsyncKeyState, VK_MENU, VK_SHIFT,
-                            };
-                            if (GetAsyncKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0 {
-                                mod_bits |= 0x0100;
-                            }
-                            if (GetAsyncKeyState(VK_MENU as i32) as u16 & 0x8000) != 0 {
-                                mod_bits |= 0x0200;
-                            }
-                        }
-
-                        native_samples.push(ink_engine::NativeInputSample {
+                        let ns = ink_engine::NativeInputSample {
                             phys_x,
                             phys_y,
                             pressure,
@@ -1624,22 +2074,25 @@ mod win_impl {
                             buttons: buttons | mod_bits,
                             phase,
                             backend: 1,
-                        });
-
-                        let owned_by_engine = if rt.engine_tx.is_some() {
-                            route_sample_ownership(
-                                &mut rt.native_stroke_owned,
-                                rt.hit_test.as_ref(),
-                                phys_x,
-                                phys_y,
-                                phase,
-                            )
-                        } else {
-                            false
                         };
 
-                        if !owned_by_engine {
-                            forward_js.push(TabletSample {
+                        let (ring_opt, owned_by_engine) = if has_engine {
+                            route_and_filter_native_sample(
+                                ns,
+                                rt.hit_test.as_ref(),
+                                &mut rt.native_stroke_owned,
+                                &mut rt.was_hovering_canvas,
+                            )
+                        } else {
+                            (None, false)
+                        };
+
+                        if let Some(filtered) = ring_opt {
+                            rt.scratch_ring_samples.push(filtered);
+                        }
+
+                        if has_js_sink && !owned_by_engine {
+                            rt.scratch_forward_js.push(TabletSample {
                                 client_x: cx,
                                 client_y: cy,
                                 pressure,
@@ -1654,37 +2107,46 @@ mod win_impl {
                         }
                     }
 
-                    // Lock-free SPSC push directly into `ink-engine` (zero IPC, immediate wake)
-                    if let Some(tx) = rt.engine_tx.as_mut() {
-                        tx.push_batch(&native_samples);
+                    // Lock-free SPSC push directly into `ink-engine` ONLY when there are samples
+                    // relevant to the canvas (zero wakeups when hovering sidebars/toolbars!)
+                    if !rt.scratch_ring_samples.is_empty() {
+                        if let Some(tx) = rt.engine_tx.as_mut() {
+                            tx.push_batch(&rt.scratch_ring_samples);
+                        }
                     }
-                    if !forward_js.is_empty() {
-                        send_samples(&forward_js);
+                    if has_js_sink && !rt.scratch_forward_js.is_empty() {
+                        send_samples(&rt.scratch_forward_js);
                     }
                 });
             } else if msg == WT_PROXIMITY {
                 let entering = (lparam & 0xFFFF) != 0;
+                WINTAB_IN_PROXIMITY.store(entering, Ordering::Release);
                 if !entering {
+                    STYLUS_IN_CONTACT.store(false, Ordering::Release);
                     let ts = qpc_now_ms();
                     let was_native = WT_RT.with(|cell| {
                         if let Some(rt) = cell.borrow_mut().as_mut() {
                             rt.contact.reset();
-                            if let Some(tx) = rt.engine_tx.as_mut() {
-                                tx.push(ink_engine::NativeInputSample {
-                                    phys_x: 0.0,
-                                    phys_y: 0.0,
-                                    pressure: 0.0,
-                                    tilt_x: 0.0,
-                                    tilt_y: 0.0,
-                                    twist: 0.0,
-                                    timestamp_ms: ts,
-                                    buttons: 0,
-                                    phase: 4,
-                                    backend: 1,
-                                });
-                            }
                             let owned = rt.native_stroke_owned;
+                            let was_hovering = rt.was_hovering_canvas;
                             rt.native_stroke_owned = false;
+                            rt.was_hovering_canvas = false;
+                            if owned || was_hovering {
+                                if let Some(tx) = rt.engine_tx.as_mut() {
+                                    tx.push(ink_engine::NativeInputSample {
+                                        phys_x: 0.0,
+                                        phys_y: 0.0,
+                                        pressure: 0.0,
+                                        tilt_x: 0.0,
+                                        tilt_y: 0.0,
+                                        twist: 0.0,
+                                        timestamp_ms: ts,
+                                        buttons: 0,
+                                        phase: 4,
+                                        backend: 1,
+                                    });
+                                }
+                            }
                             owned
                         } else {
                             false
@@ -1719,28 +2181,10 @@ mod win_impl {
             if id_len == 0 {
                 return (false, None, 1024);
             }
-            let mut name_buf = [0u16; 128];
-            let name_bytes = (lib.wt_info)(
-                WTI_DEVICES,
-                DVC_NAME,
-                name_buf.as_mut_ptr() as *mut c_void,
-            );
-            let device_name = if name_bytes > 0 {
-                let chars = (name_bytes as usize / 2).min(name_buf.len());
-                let s = String::from_utf16_lossy(&name_buf[..chars])
-                    .trim_end_matches('\0')
-                    .to_string();
-                if s.is_empty() { None } else { Some(s) }
-            } else {
-                Some("WinTab Digitizer".to_string())
-            };
+            let device_name = query_wintab_device_name(&lib);
 
             let mut p_axis: Axis = std::mem::zeroed();
-            let max_p = if (lib.wt_info)(
-                WTI_DEVICES,
-                DVC_NPRESSURE,
-                &mut p_axis as *mut Axis as *mut c_void,
-            ) > 0
+            let max_p = if query_wintab_struct(&lib, WTI_DEVICES, DVC_NPRESSURE, &mut p_axis)
                 && p_axis.ax_max > 0
             {
                 p_axis.ax_max as u32
@@ -1760,7 +2204,7 @@ mod win_impl {
             .name("inkstudio-wintab".to_string())
             .spawn(move || unsafe {
                 SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
-                let tid = windows_sys::Win32::System::Threading::GetCurrentThreadId();
+                let tid = GetCurrentThreadId();
                 WINTAB_THREAD_ID.store(tid as isize, Ordering::SeqCst);
 
                 let Some(lib) = WintabLib::load() else {
@@ -1770,39 +2214,16 @@ mod win_impl {
                 };
 
                 let mut lc: LogContextW = std::mem::zeroed();
-                if (lib.wt_info)(
-                    WTI_DEFSYSCTX,
-                    0,
-                    &mut lc as *mut LogContextW as *mut c_void,
-                ) == 0
-                {
-                    let _ = tx.send(Err("WinTab driver reported no default system context".to_string()));
+                if !query_wintab_struct(&lib, WTI_DEFSYSCTX, 0, &mut lc) {
+                    let _ = tx.send(Err("WinTab driver reported no compatible default system context".to_string()));
                     WINTAB_RUNNING.store(false, Ordering::SeqCst);
                     return;
                 }
 
-                let mut name_buf = [0u16; 128];
-                let nbytes = (lib.wt_info)(
-                    WTI_DEVICES,
-                    DVC_NAME,
-                    name_buf.as_mut_ptr() as *mut c_void,
-                );
-                let device_name = if nbytes > 0 {
-                    let chars = (nbytes as usize / 2).min(name_buf.len());
-                    let s = String::from_utf16_lossy(&name_buf[..chars])
-                        .trim_end_matches('\0')
-                        .to_string();
-                    if s.is_empty() { None } else { Some(s) }
-                } else {
-                    Some("WinTab Digitizer".to_string())
-                };
+                let device_name = query_wintab_device_name(&lib);
 
                 let mut p_axis: Axis = std::mem::zeroed();
-                let max_pressure = if (lib.wt_info)(
-                    WTI_DEVICES,
-                    DVC_NPRESSURE,
-                    &mut p_axis as *mut Axis as *mut c_void,
-                ) > 0
+                let max_pressure = if query_wintab_struct(&lib, WTI_DEVICES, DVC_NPRESSURE, &mut p_axis)
                     && p_axis.ax_max > 0
                 {
                     p_axis.ax_max as u32
@@ -1811,11 +2232,8 @@ mod win_impl {
                 };
 
                 let mut ori_axes: [Axis; 3] = std::mem::zeroed();
-                let has_ori = (lib.wt_info)(
-                    WTI_DEVICES,
-                    DVC_ORIENTATION,
-                    ori_axes.as_mut_ptr() as *mut c_void,
-                ) > 0;
+                let has_ori =
+                    query_wintab_struct(&lib, WTI_DEVICES, DVC_ORIENTATION, &mut ori_axes);
                 let (az_max, alt_max, twist_max) = if has_ori {
                     (ori_axes[0].ax_max, ori_axes[1].ax_max, ori_axes[2].ax_max)
                 } else {
@@ -1887,6 +2305,25 @@ mod win_impl {
                     return;
                 }
 
+                // Re-verify active packet format matches our #[repr(C)] WtPacket layout
+                // so WTPacketsGet can never write mismatched struct fields onto the stack.
+                if let Some(wt_get) = lib.wt_get {
+                    let mut active_lc: LogContextW = std::mem::zeroed();
+                    if wt_get(hctx, &mut active_lc) != 0 {
+                        lc = active_lc;
+                    }
+                }
+                if lc.lc_pkt_data != PACKET_DATA_MASK {
+                    (lib.wt_close)(hctx);
+                    DestroyWindow(msg_hwnd);
+                    let _ = tx.send(Err(format!(
+                        "WinTab driver returned incompatible packet mask: 0x{:08X} (expected 0x{:08X})",
+                        lc.lc_pkt_data, PACKET_DATA_MASK
+                    )));
+                    WINTAB_RUNNING.store(false, Ordering::SeqCst);
+                    return;
+                }
+
                 if let Some(qset) = lib.wt_queue_size_set {
                     qset(hctx, 128);
                 }
@@ -1924,6 +2361,10 @@ mod win_impl {
                         engine_tx,
                         hit_test,
                         native_stroke_owned: false,
+                        was_hovering_canvas: false,
+                        scratch_pkts: Vec::with_capacity(128),
+                        scratch_ring_samples: Vec::with_capacity(128),
+                        scratch_forward_js: Vec::with_capacity(64),
                     });
                 });
 
@@ -2012,6 +2453,7 @@ mod win_impl {
                 .lock()
                 .map_err(|_| "Failed to lock tablet sink".to_string())?;
             *sink = Some(ActiveSink { channel });
+            HAS_JS_SINK.store(true, Ordering::Release);
         }
 
         let (wt_avail, _, _) = probe_wintab();
@@ -2080,6 +2522,9 @@ mod win_impl {
     pub fn stop() {
         stop_wintab_thread();
         uninstall_windows_ink_hooks();
+        STYLUS_IN_CONTACT.store(false, Ordering::SeqCst);
+        WINTAB_IN_PROXIMITY.store(false, Ordering::SeqCst);
+        HAS_JS_SINK.store(false, Ordering::SeqCst);
         if let Ok(mut sink) = ACTIVE_SINK.lock() {
             *sink = None;
         }
@@ -2233,8 +2678,19 @@ pub fn start_native_only_if_idle(main_hwnd_raw: isize) {
 }
 
 #[cfg(target_os = "windows")]
+#[allow(dead_code)]
 pub fn last_stylus_activity_ms() -> f64 {
     win_impl::last_stylus_activity_ms()
+}
+
+#[cfg(target_os = "windows")]
+pub fn last_wintab_activity_ms() -> f64 {
+    win_impl::last_wintab_activity_ms()
+}
+
+#[cfg(target_os = "windows")]
+pub fn is_stylus_in_contact() -> bool {
+    win_impl::is_stylus_in_contact()
 }
 
 #[cfg(test)]
@@ -2526,5 +2982,190 @@ mod tests {
         );
         assert!((sx_fast - 1370.5).abs() < 1e-4, "fast flick snapped back to cursor: {}", sx_fast);
         assert!((sy_fast - 460.25).abs() < 1e-4, "fast flick snapped back to cursor: {}", sy_fast);
+    }
+
+    #[test]
+    fn test_coalesced_pointerdown_assigns_phase_1_to_first_in_contact_sample() {
+        // 1. All 3 coalesced WM_POINTERDOWN samples are in contact -> oldest gets phase=1, later get phase=2
+        let mut emitted_down = false;
+        let in_contact_flags = [true, true, true];
+        let phases: Vec<u8> = in_contact_flags
+            .iter()
+            .enumerate()
+            .map(|(i, &ic)| {
+                assign_coalesced_ink_sample_phase(
+                    1,
+                    ic,
+                    i + 1 == in_contact_flags.len(),
+                    &mut emitted_down,
+                )
+            })
+            .collect();
+        assert_eq!(
+            phases,
+            vec![1, 2, 2],
+            "first in-contact sample must receive phase=1, never phase=2 before phase=1"
+        );
+
+        // 2. Leading hover sample before pen touches down -> [0, 1, 2]
+        let mut emitted_down = false;
+        let flags_with_hover = [false, true, true];
+        let phases_hover: Vec<u8> = flags_with_hover
+            .iter()
+            .enumerate()
+            .map(|(i, &ic)| {
+                assign_coalesced_ink_sample_phase(
+                    1,
+                    ic,
+                    i + 1 == flags_with_hover.len(),
+                    &mut emitted_down,
+                )
+            })
+            .collect();
+        assert_eq!(phases_hover, vec![0, 1, 2]);
+
+        // 3. Edge case: WM_POINTERDOWN without INCONTACT bit set -> newest still gets phase=1
+        let mut emitted_down = false;
+        let no_contact = [false, false];
+        let phases_fallback: Vec<u8> = no_contact
+            .iter()
+            .enumerate()
+            .map(|(i, &ic)| {
+                assign_coalesced_ink_sample_phase(
+                    1,
+                    ic,
+                    i + 1 == no_contact.len(),
+                    &mut emitted_down,
+                )
+            })
+            .collect();
+        assert_eq!(phases_fallback, vec![0, 1]);
+
+        // 4. Coalesced WM_POINTERUP with trailing drag points before lift -> [2, 2, 3]
+        let mut emitted_down = false;
+        let up_flags = [true, true, false];
+        let phases_up: Vec<u8> = up_flags
+            .iter()
+            .enumerate()
+            .map(|(i, &ic)| {
+                assign_coalesced_ink_sample_phase(
+                    3,
+                    ic,
+                    i + 1 == up_flags.len(),
+                    &mut emitted_down,
+                )
+            })
+            .collect();
+        assert_eq!(phases_up, vec![2, 2, 3]);
+    }
+
+    #[test]
+    fn test_non_canvas_hover_does_not_wake_render_ring() {
+        let ht = ink_engine::SharedHitTest::new();
+        ht.set_visible(true);
+        ht.set_viewport(ink_engine::ViewportRect {
+            x_px: 200,
+            y_px: 80,
+            width_px: 1000,
+            height_px: 700,
+            dpr: 1.0,
+        });
+        // Occluded floating brush pill inside viewport
+        ht.set_occluded_rects(vec![ink_engine::UiRect {
+            x: 212.0,
+            y: 280.0,
+            width: 48.0,
+            height: 260.0,
+        }]);
+        ht.set_policy(ink_engine::InteractionPolicy::default());
+
+        let mk_hover = |x: f32, y: f32, ts: f64| ink_engine::NativeInputSample {
+            phys_x: x,
+            phys_y: y,
+            pressure: 0.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            twist: 0.0,
+            timestamp_ms: ts,
+            buttons: 0,
+            phase: 0,
+            backend: 1,
+        };
+
+        let mut native_owned = false;
+        let mut was_hovering = false;
+
+        // 1. Hovering outside canvas (left sidebar) NEVER pushes to render ring
+        for i in 0..20 {
+            let (ring_opt, owned) = route_and_filter_native_sample(
+                mk_hover(50.0, 200.0 + i as f32, i as f64 * 4.0),
+                Some(&ht),
+                &mut native_owned,
+                &mut was_hovering,
+            );
+            assert!(ring_opt.is_none(), "sidebar hover must not wake render ring");
+            assert!(!owned);
+            assert!(!was_hovering);
+        }
+
+        // 2. Entering unoccluded canvas pushes hover sample & suppresses JS flood
+        let (ring_in, owned_in) = route_and_filter_native_sample(
+            mk_hover(600.0, 400.0, 100.0),
+            Some(&ht),
+            &mut native_owned,
+            &mut was_hovering,
+        );
+        assert_eq!(ring_in.map(|s| s.phase), Some(0));
+        assert!(owned_in);
+        assert!(was_hovering);
+
+        // 3. Moving over occluded FloatingBrushPill emits ONE phase=4 leave transition,
+        //    then ZERO subsequent wakeups while hovering the pill
+        let (ring_leave_pill, owned_pill) = route_and_filter_native_sample(
+            mk_hover(230.0, 350.0, 104.0),
+            Some(&ht),
+            &mut native_owned,
+            &mut was_hovering,
+        );
+        assert_eq!(ring_leave_pill.map(|s| s.phase), Some(4));
+        assert!(!owned_pill);
+        assert!(!was_hovering);
+
+        for i in 0..10 {
+            let (ring_opt, _) = route_and_filter_native_sample(
+                mk_hover(232.0, 355.0 + i as f32, 108.0 + i as f64 * 4.0),
+                Some(&ht),
+                &mut native_owned,
+                &mut was_hovering,
+            );
+            assert!(ring_opt.is_none(), "occluded UI hover must not wake render ring");
+        }
+
+        // 4. Re-enter canvas, then exit to sidebar -> exactly ONE phase=4 leave transition
+        let (ring_reenter, _) = route_and_filter_native_sample(
+            mk_hover(500.0, 300.0, 200.0),
+            Some(&ht),
+            &mut native_owned,
+            &mut was_hovering,
+        );
+        assert_eq!(ring_reenter.map(|s| s.phase), Some(0));
+        assert!(was_hovering);
+
+        let (ring_exit, _) = route_and_filter_native_sample(
+            mk_hover(40.0, 300.0, 204.0),
+            Some(&ht),
+            &mut native_owned,
+            &mut was_hovering,
+        );
+        assert_eq!(ring_exit.map(|s| s.phase), Some(4));
+        assert!(!was_hovering);
+
+        let (ring_outside_again, _) = route_and_filter_native_sample(
+            mk_hover(30.0, 300.0, 208.0),
+            Some(&ht),
+            &mut native_owned,
+            &mut was_hovering,
+        );
+        assert!(ring_outside_again.is_none());
     }
 }

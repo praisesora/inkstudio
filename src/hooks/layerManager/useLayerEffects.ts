@@ -317,12 +317,18 @@ export function useLayerEffects(
             ],
           },
         };
-        void nativeImageOpApply(op, id, docId).then(() =>
-          updateNativeLayer(docId, id, {
-            recordHistory: false,
-          }).then(() => syncNativeLayers(docId, next, activeLayerIdRef.current))
-        );
-        updateLayerThumbnail(id, true);
+        void nativeImageOpApply(op, id, docId)
+          .then(() =>
+            updateNativeLayer(docId, id, {
+              layerColorEnabled: false,
+              recordHistory: false,
+            })
+          )
+          .then(() => syncNativeLayers(docId, next, activeLayerIdRef.current))
+          .then(() => {
+            updateLayerThumbnail(id, true);
+          })
+          .catch(() => {});
       }
 
       const layerTreeDelta = createLayerTreeSnapshotDelta(

@@ -200,7 +200,7 @@ fn emit_line_stroke_gpu(
             &before_map,
             128,
         );
-        renderer.regenerate_layer_mipmaps(&doc_id, layer_id, &mut layer.grid, &cleared);
+        renderer.regenerate_layer_mipmaps(&doc_id, layer_id, &mut layer.grid, &cleared, None);
     }
     renderer.clear_live_stroke();
     ret_tiles
@@ -839,6 +839,7 @@ fn test_p4_procedural_tips_seamless_surfaces_and_png_roundtrip() {
 
 #[test]
 fn test_p4_gpu_binary_manga_inking_and_dualtone_compare_tips() {
+    let _dx12_guard = crate::lock_dx12_test();
     let Some(mut renderer) = make_headless_renderer(256, 256, 256, 256) else {
         return;
     };
@@ -975,6 +976,7 @@ fn test_p4_gpu_binary_manga_inking_and_dualtone_compare_tips() {
 
 #[test]
 fn test_p4_gpu_all_9_paper_modes_and_12_dual_brush_modes() {
+    let _dx12_guard = crate::lock_dx12_test();
     let Some(mut renderer) = make_headless_renderer(256, 256, 256, 256) else {
         return;
     };
@@ -1130,6 +1132,7 @@ fn test_p4_gpu_all_9_paper_modes_and_12_dual_brush_modes() {
 
 #[test]
 fn test_p4_gpu_watercolor_wet_edge_seamless_across_tile_boundary() {
+    let _dx12_guard = crate::lock_dx12_test();
     let Some(mut renderer) = make_headless_renderer(512, 256, 512, 256) else {
         return;
     };
@@ -1206,6 +1209,7 @@ fn test_p4_gpu_watercolor_wet_edge_seamless_across_tile_boundary() {
 
 #[test]
 fn test_p4_gpu_combine_modes_alpha_lock_and_end_to_end_cow_undo_redo() {
+    let _dx12_guard = crate::lock_dx12_test();
     let Some(mut renderer) = make_headless_renderer(256, 256, 256, 256) else {
         return;
     };
@@ -1356,6 +1360,7 @@ fn test_p4_gpu_combine_modes_alpha_lock_and_end_to_end_cow_undo_redo() {
         flip_x: false,
         flip_y: false,
     }));
+    handle.send_command(EngineCommand::SetCollabPointsEnabled(true));
     handle.send_command(EngineCommand::SetFullBrushConfig(Box::new(
         NativeBrushConfig {
             fg_color: [0.95, 0.15, 0.25],
@@ -1512,6 +1517,7 @@ fn test_p4_gpu_combine_modes_alpha_lock_and_end_to_end_cow_undo_redo() {
 
 #[test]
 fn test_phase4_benchmark_4k_300px_textured_dual_brush() {
+    let _dx12_guard = crate::lock_dx12_test();
     let Some(mut renderer) = make_headless_renderer(1920, 1080, 4096, 4096) else {
         return;
     };
@@ -1703,7 +1709,7 @@ fn test_phase4_benchmark_4k_300px_textured_dual_brush() {
             &before_map,
             128,
         );
-        renderer.regenerate_layer_mipmaps(&doc_id, &lid, &mut layer.grid, &cleared);
+        renderer.regenerate_layer_mipmaps(&doc_id, &lid, &mut layer.grid, &cleared, None);
     }
     let total_commit_with_cow_and_mips_ms = t_commit.elapsed().as_secs_f64() * 1000.0;
     renderer.clear_live_stroke();

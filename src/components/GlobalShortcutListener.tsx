@@ -383,46 +383,8 @@ export const GlobalShortcutListener: React.FC<GlobalShortcutListenerProps> = Rea
         'edit.delete': () => {
           const p = propsRef.current;
           if (!p.hasOpenDocument) return;
-          if (p.transformSession?.active) {
-            if (
-              p.transformSession.mode === 'puppet' &&
-              p.transformSession.puppet?.selectedPinId &&
-              p.setTransformSession
-            ) {
-              const delId = p.transformSession.puppet.selectedPinId;
-              p.setTransformSession((prev) => {
-                if (!prev?.puppet) return prev;
-                const nextPins = prev.puppet.pins.filter((pin) => pin.id !== delId);
-                return {
-                  ...prev,
-                  puppet: {
-                    ...prev.puppet,
-                    pins: nextPins,
-                    selectedPinId: nextPins.length > 0 ? nextPins[nextPins.length - 1].id : null,
-                  },
-                };
-              });
-            } else if (
-              p.transformSession.mode === 'cage' &&
-              p.transformSession.cage?.selectedPointId &&
-              p.setTransformSession
-            ) {
-              const delId = p.transformSession.cage.selectedPointId;
-              p.setTransformSession((prev) => {
-                if (!prev?.cage) return prev;
-                if (prev.cage.closed && prev.cage.points.length <= 3) return prev;
-                return {
-                  ...prev,
-                  cage: {
-                    ...prev.cage,
-                    points: prev.cage.points.filter((pt) => pt.id !== delId),
-                    selectedPointId: null,
-                  },
-                };
-              });
-            }
-            return;
-          }
+          // Active TransformOverlay owns Delete/Backspace (with native Rust GPU sync)
+          if (p.transformSession?.active) return;
           if (p.selection) p.handleClearSelection();
           else p.handleDeleteSelectedLayer();
         },
@@ -811,11 +773,11 @@ export const GlobalShortcutListener: React.FC<GlobalShortcutListenerProps> = Rea
         }
 
         // 3. Contextual Escape / Enter fallbacks for active sessions
+        // (TransformOverlay owns Escape / Enter while transformSession.active is true)
         const key = e.key.toLowerCase();
         if (key === 'escape') {
           if (p.transformSession?.active) {
-            e.preventDefault();
-            p.handleCancelTransform();
+            return;
           } else if (p.textSession) {
             e.preventDefault();
             p.handleCancelText();
@@ -825,22 +787,7 @@ export const GlobalShortcutListener: React.FC<GlobalShortcutListenerProps> = Rea
           }
         } else if (key === 'enter') {
           if (p.transformSession?.active) {
-            e.preventDefault();
-            if (
-              p.transformSession.mode === 'cage' &&
-              p.transformSession.cage &&
-              !p.transformSession.cage.closed &&
-              p.transformSession.cage.points.length >= 3 &&
-              p.setTransformSession
-            ) {
-              p.setTransformSession((prev) =>
-                prev?.cage
-                  ? { ...prev, cage: { ...prev.cage, closed: true, phase: 'deform' } }
-                  : prev
-              );
-              return;
-            }
-            p.handleApplyTransform();
+            return;
           }
         }
       };

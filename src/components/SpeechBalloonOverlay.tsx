@@ -17,7 +17,19 @@ interface SpeechBalloonOverlayProps {
   onDeleteBalloon: () => void;
 }
 
+interface SpeechBalloonOverlayInnerProps extends Omit<SpeechBalloonOverlayProps, 'balloon'> {
+  balloon: SpeechBalloon;
+}
+
 export const SpeechBalloonOverlay: React.FC<SpeechBalloonOverlayProps> = ({
+  balloon,
+  ...rest
+}) => {
+  if (!balloon) return null;
+  return <SpeechBalloonOverlayInner {...rest} balloon={balloon} />;
+};
+
+const SpeechBalloonOverlayInner: React.FC<SpeechBalloonOverlayInnerProps> = ({
   balloon,
   zoom,
   rotation = 0,
@@ -28,8 +40,6 @@ export const SpeechBalloonOverlay: React.FC<SpeechBalloonOverlayProps> = ({
   onDeleteBalloon,
 }) => {
   const { t, tc } = useI18n();
-
-  if (!balloon) return null;
 
   const dragRef = useRef<{
     activeHandle: string | null;

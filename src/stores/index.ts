@@ -60,6 +60,12 @@ export { useUpdaterStore, updaterStoreActions } from './useUpdaterStore';
 export type { UpdaterStoreState, UpdaterStatus } from './useUpdaterStore';
 
 export {
+  useNativeDiagnostics,
+  getNativeDiagnosticsSnapshot,
+  resetNativeDiagnosticsStore,
+} from './nativeDiagnosticsStore';
+
+export {
   useColorSetsStore,
   colorSetsStoreActions,
   SWATCH_COLUMN_OPTIONS,

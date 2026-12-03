@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "kebab-case")]
+#[serde(tag = "kind", rename_all = "kebab-case", rename_all_fields = "camelCase")]
 pub enum FilterSpec {
     GaussianBlur {
         radius: f32,
@@ -58,7 +58,7 @@ pub struct GradientMapStop {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "kebab-case")]
+#[serde(tag = "kind", rename_all = "kebab-case", rename_all_fields = "camelCase")]
 pub enum TonalSpec {
     BrightnessContrast {
         brightness: f32, // -100..100
@@ -638,9 +638,9 @@ pub fn apply_tonal_rgba8(src: &[u8], w: usize, h: usize, spec: &TonalSpec) -> Ve
             let lut_b = build_curve_lut(b);
             out.par_chunks_mut(4).for_each(|px| {
                 if px[3] > 0 {
-                    px[0] = lut_r[lut_rgb[px[0] as usize] as usize];
-                    px[1] = lut_g[lut_rgb[px[1] as usize] as usize];
-                    px[2] = lut_b[lut_rgb[px[2] as usize] as usize];
+                    px[0] = lut_rgb[lut_r[px[0] as usize] as usize];
+                    px[1] = lut_rgb[lut_g[px[1] as usize] as usize];
+                    px[2] = lut_rgb[lut_b[px[2] as usize] as usize];
                 }
             });
         }

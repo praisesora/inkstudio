@@ -905,6 +905,7 @@ export const CanvasResizeOverlay: React.FC<CanvasResizeOverlayProps> = ({
         createPortal(
           <div
             data-testid="canvas-crop-action-bar"
+            data-native-occluder="true"
             className="fixed bottom-9 left-1/2 -translate-x-1/2 z-[48] max-w-[95vw] bg-ui-floating border border-ui-default rounded-ui-md shadow-ui-floating px-2 py-1 flex flex-wrap items-center justify-center gap-1 select-none text-[11px] text-ui-primary"
             onPointerDown={(e) => e.stopPropagation()}
           >

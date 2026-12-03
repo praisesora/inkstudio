@@ -5,6 +5,7 @@ import {
   calculatePressureOpacity,
   createPressureCurvePreset,
   evaluateGlobalPressureCurve,
+  normalizePressureCurve,
   samplePressureCurve,
   sanitizePressureCurvePoints,
 } from '../utils/pressureCurve';
@@ -67,9 +68,10 @@ export const PressureCurveEditor: React.FC<PressureCurveEditorProps> = ({ value,
     lastAlpha: 1,
   });
 
-  const points = useMemo(() => sanitizePressureCurvePoints(value.points), [value.points]);
+  const safeValue = useMemo(() => normalizePressureCurve(value), [value]);
+  const points = safeValue.points;
 
-  const sampledCurve = useMemo(() => samplePressureCurve(value, 64), [value]);
+  const sampledCurve = useMemo(() => samplePressureCurve(safeValue, 64), [safeValue]);
 
   const curvePathD = useMemo(() => {
     if (sampledCurve.length === 0) return '';
@@ -89,12 +91,12 @@ export const PressureCurveEditor: React.FC<PressureCurveEditorProps> = ({ value,
   const updatePoints = useCallback(
     (nextPts: PressureCurvePoint[]) => {
       onChange({
-        enabled: value.enabled,
+        enabled: safeValue.enabled,
         preset: 'custom',
         points: sanitizePressureCurvePoints(nextPts),
       });
     },
-    [onChange, value.enabled]
+    [onChange, safeValue.enabled]
   );
 
   const handleSvgPointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
@@ -141,18 +143,21 @@ export const PressureCurveEditor: React.FC<PressureCurveEditorProps> = ({ value,
     if (idx === null || !svgRef.current) return;
     const [nx, ny] = fromClientToNorm(svgRef.current, e.clientX, e.clientY);
     const next = points.map(([x, y]) => [x, y] as PressureCurvePoint);
+    if (next.length < 2 || idx < 0 || idx >= next.length) return;
 
     if (idx === 0) {
       next[0] = [0, ny];
     } else if (idx === next.length - 1) {
       next[next.length - 1] = [1, ny];
     } else {
-      const minX = next[idx - 1][0] + 0.03;
-      const maxX = next[idx + 1][0] - 0.03;
+      const prevPt = next[idx - 1];
+      const nextPt = next[idx + 1];
+      const minX = (prevPt ? prevPt[0] : 0) + 0.03;
+      const maxX = (nextPt ? nextPt[0] : 1) - 0.03;
       next[idx] = [Math.max(minX, Math.min(maxX, nx)), ny];
     }
     onChange({
-      enabled: value.enabled,
+      enabled: safeValue.enabled,
       preset: 'custom',
       points: next,
     });
@@ -244,9 +249,9 @@ export const PressureCurveEditor: React.FC<PressureCurveEditorProps> = ({ value,
     const x = (e.clientX - rect.left) * scaleX;
     const y = (e.clientY - rect.top) * scaleY;
     const rawP = getTestRawPressure(e, (e.clientX - rect.left) / Math.max(1, rect.width));
-    const mappedP = evaluateGlobalPressureCurve(rawP, value);
+    const mappedP = evaluateGlobalPressureCurve(rawP, safeValue);
     const width = 1.5 + mappedP * 18;
-    const alpha = calculatePressureOpacity(1.0, rawP, true, 0.12, value);
+    const alpha = calculatePressureOpacity(1.0, rawP, true, 0.12, safeValue);
 
     testStrokeRef.current = {
       active: true,
@@ -271,9 +276,9 @@ export const PressureCurveEditor: React.FC<PressureCurveEditorProps> = ({ value,
     const x = (e.clientX - rect.left) * scaleX;
     const y = (e.clientY - rect.top) * scaleY;
     const rawP = getTestRawPressure(e, (e.clientX - rect.left) / Math.max(1, rect.width));
-    const mappedP = evaluateGlobalPressureCurve(rawP, value);
+    const mappedP = evaluateGlobalPressureCurve(rawP, safeValue);
     const width = 1.5 + mappedP * 18;
-    const alpha = calculatePressureOpacity(1.0, rawP, true, 0.12, value);
+    const alpha = calculatePressureOpacity(1.0, rawP, true, 0.12, safeValue);
 
     drawTestDotOrSegment(st.lastX, st.lastY, st.lastWidth, st.lastAlpha, x, y, width, alpha);
     st.lastX = x;
@@ -309,8 +314,8 @@ export const PressureCurveEditor: React.FC<PressureCurveEditorProps> = ({ value,
         <label className="flex items-center gap-1.5 text-[11px] text-ui-primary cursor-pointer">
           <input
             type="checkbox"
-            checked={value.enabled}
-            onChange={(e) => onChange({ ...value, enabled: e.target.checked })}
+            checked={safeValue.enabled}
+            onChange={(e) => onChange({ ...safeValue, enabled: e.target.checked })}
           />
           <span>{t('Enabled')}</span>
         </label>
@@ -319,12 +324,12 @@ export const PressureCurveEditor: React.FC<PressureCurveEditorProps> = ({ value,
       {/* Preset Row */}
       <div className="flex items-center gap-1.5">
         {(['linear', 'soft', 'hard'] as const).map((preset) => {
-          const active = value.preset === preset;
+          const active = safeValue.preset === preset;
           return (
             <button
               key={preset}
               type="button"
-              onClick={() => onChange(createPressureCurvePreset(preset, value.enabled))}
+              onClick={() => onChange(createPressureCurvePreset(preset, safeValue.enabled))}
               className={`px-2.5 py-1 rounded-ui-sm text-[11px] capitalize transition-colors cursor-pointer border ${
                 active
                   ? 'bg-ui-control-active text-ui-primary border-ui-accent-border font-medium'
@@ -356,7 +361,7 @@ export const PressureCurveEditor: React.FC<PressureCurveEditorProps> = ({ value,
             onPointerUp={handleSvgPointerUp}
             onPointerCancel={handleSvgPointerUp}
             className={`w-full h-[180px] touch-none select-none ${
-              value.enabled ? 'cursor-crosshair' : 'opacity-45'
+              safeValue.enabled ? 'cursor-crosshair' : 'opacity-45'
             }`}
           >
             {/* Plot background */}

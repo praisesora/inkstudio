@@ -410,22 +410,27 @@ export function useLayerResize(ctx: LayerManagerContext) {
           scaleContent,
           bgHex: backgroundColor,
           recordHistory: true,
-        }).then(async () => {
-          await syncNativeLayers(docId, nextLayers, curActiveLayerId);
-          for (const layer of nextLayers) {
-            if ((layer.type === 'text' && layer.textData) || (layer.type === 'balloon' && layer.balloonData)) {
-              syncVectorObjectLayerToGrid(layer, newDims, docId);
-            } else if (layer.type === 'vector' && layer.vectorStrokes && layer.vectorStrokes.length > 0) {
-              await nativeRasterizeVectorLayer(
-                layer.id,
-                toNativeVectorStrokes(layer.vectorStrokes),
-                false,
-                docId
-              );
+        })
+          .then(async () => {
+            if (activeSessionIdRef.current !== docId) return;
+            await syncNativeLayers(docId, nextLayers, curActiveLayerId);
+            for (const layer of nextLayers) {
+              if ((layer.type === 'text' && layer.textData) || (layer.type === 'balloon' && layer.balloonData)) {
+                await syncVectorObjectLayerToGrid(layer, newDims, docId, false);
+              } else if (layer.type === 'vector' && layer.vectorStrokes && layer.vectorStrokes.length > 0) {
+                await nativeRasterizeVectorLayer(
+                  layer.id,
+                  toNativeVectorStrokes(layer.vectorStrokes),
+                  false,
+                  docId
+                );
+              }
             }
-          }
-          await requestNativeThumbnails(docId, nextLayers.map((l) => l.id));
-        });
+            if (activeSessionIdRef.current === docId) {
+              await requestNativeThumbnails(docId, nextLayers.map((l) => l.id));
+            }
+          })
+          .catch((err) => console.warn('[LayerResize] Native canvas resize failed:', err));
       }
 
       return {

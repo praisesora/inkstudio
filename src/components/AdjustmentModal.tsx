@@ -233,10 +233,16 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
   // Native Rust layer histogram for Tone Curve / Levels background
   const histogramData = useMemo(() => {
     if (!nativeHist) return null;
-    if (curveChannel === 'r') return new Uint32Array(nativeHist.r);
-    if (curveChannel === 'g') return new Uint32Array(nativeHist.g);
-    if (curveChannel === 'b') return new Uint32Array(nativeHist.b);
-    return new Uint32Array(nativeHist.luminance);
+    const raw =
+      curveChannel === 'r'
+        ? nativeHist.r
+        : curveChannel === 'g'
+          ? nativeHist.g
+          : curveChannel === 'b'
+            ? nativeHist.b
+            : (nativeHist.rgb ?? nativeHist.luminance);
+    if (!Array.isArray(raw) || raw.length < 256) return null;
+    return new Uint32Array(raw);
   }, [nativeHist, curveChannel]);
 
   const maxHistogramCount = useMemo(() => {
@@ -382,7 +388,11 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
     e.stopPropagation();
     setSelectedStopIdx(idx);
     setIsDraggingStop(true);
-    (e.target as Element).setPointerCapture(e.pointerId);
+    try {
+      (e.target as Element).setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore synthetic/non-capturable pointers
+    }
   };
 
   const handleStopPointerMove = (e: React.PointerEvent) => {
@@ -390,9 +400,11 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
     const ramp = gradientRampRef.current;
     if (!ramp) return;
     const rect = ramp.getBoundingClientRect();
+    if (rect.width <= 0) return;
     const pos = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
 
     setGradientStops((prev) => {
+      if (selectedStopIdx < 0 || selectedStopIdx >= prev.length) return prev;
       const stops = [...prev];
       stops[selectedStopIdx] = {
         ...stops[selectedStopIdx],
@@ -408,8 +420,16 @@ export const AdjustmentModal: React.FC<AdjustmentModalProps> = ({
       try {
         (e.target as Element).releasePointerCapture(e.pointerId);
       } catch (_) {}
-      // Re-sort stops
-      setGradientStops((prev) => [...prev].sort((a, b) => a.position - b.position));
+      // Re-sort stops while preserving selection on the dragged stop
+      const draggedStop = gradientStops[selectedStopIdx];
+      const sorted = [...gradientStops].sort((a, b) => a.position - b.position);
+      setGradientStops(sorted);
+      if (draggedStop) {
+        const nextIdx = sorted.indexOf(draggedStop);
+        if (nextIdx >= 0) {
+          setSelectedStopIdx(nextIdx);
+        }
+      }
     }
   };
 

@@ -98,30 +98,29 @@ export function useLayerCollabSync(
   const deleteRemoteLayer = useCallback(
     (layerId: string, onCommitted?: (nextLayers: LayerItem[]) => void) => {
       const docId = activeSessionIdRef.current;
-      setLayers((prev) => {
-        const res = computeBatchDeleteLayers(prev, [layerId], activeLayerIdRef.current);
-        if (res.deletedIds.length === 0) {
-          onCommitted?.(prev);
-          return prev;
+      const prev = layersRef.current;
+      const res = computeBatchDeleteLayers(prev, [layerId], activeLayerIdRef.current);
+      if (res.deletedIds.length === 0) {
+        onCommitted?.(prev);
+        return;
+      }
+      for (const delId of res.deletedIds) {
+        const timer = thumbDebounceTimersRef.current.get(delId);
+        if (timer) {
+          clearTimeout(timer);
+          thumbDebounceTimersRef.current.delete(delId);
         }
-        for (const delId of res.deletedIds) {
-          const timer = thumbDebounceTimersRef.current.get(delId);
-          if (timer) {
-            clearTimeout(timer);
-            thumbDebounceTimersRef.current.delete(delId);
-          }
-        }
-        if (res.deletedIds.includes(activeLayerIdRef.current)) {
-          setActiveLayerId(res.nextActiveId);
-        } else {
-          setSelectedLayerIds((prevSel) => prevSel.filter((sid) => !res.deletedIds.includes(sid)));
-        }
-        layersRef.current = res.nextLayers;
-        onCommitted?.(res.nextLayers);
-        return res.nextLayers;
-      });
+      }
+      layersRef.current = res.nextLayers;
+      setLayers(res.nextLayers);
+      if (res.deletedIds.includes(activeLayerIdRef.current)) {
+        setActiveLayerId(res.nextActiveId);
+      } else {
+        setSelectedLayerIds((prevSel) => prevSel.filter((sid) => !res.deletedIds.includes(sid)));
+      }
+      onCommitted?.(res.nextLayers);
       if (docId) {
-        void deleteNativeLayer(docId, layerId, false);
+        void deleteNativeLayer(docId, layerId, false).catch(() => {});
       }
     },
     [
@@ -144,59 +143,62 @@ export function useLayerCollabSync(
     ) => {
       const dims = dimensionsRef.current;
       const docId = activeSessionIdRef.current;
+      const prev = layersRef.current;
+      let found = false;
       let needsTextBalloonRender: LayerItem | null = null;
       let needsVectorRender: LayerItem | null = null;
-      let nextSnapshot: LayerItem[] | null = null;
 
-      setLayers((prev) => {
-        let found = false;
-        const next = prev.map((l) => {
-          if (l.id !== layerId) return l;
-          found = true;
-          const updated = applyRemoteLayerPatch(l, patch, clearedFields, dims);
-          if (
-            (updated.type === 'text' &&
-              updated.textData &&
-              !deepEqualWireValue(l.textData, updated.textData)) ||
-            (updated.type === 'balloon' &&
-              updated.balloonData &&
-              !deepEqualWireValue(l.balloonData, updated.balloonData))
-          ) {
-            needsTextBalloonRender = updated;
-          }
-          if (
-            updated.type === 'vector' &&
-            patch.vectorStrokes !== undefined &&
-            !areVectorStrokesEqual(l.vectorStrokes, updated.vectorStrokes)
-          ) {
-            needsVectorRender = updated;
-          }
-          return updated;
-        });
-        if (!found) {
-          onCommitted?.(prev);
-          return prev;
+      const next = prev.map((l) => {
+        if (l.id !== layerId) return l;
+        found = true;
+        const updated = applyRemoteLayerPatch(l, patch, clearedFields, dims);
+        if (
+          (updated.type === 'text' &&
+            updated.textData &&
+            !deepEqualWireValue(l.textData, updated.textData)) ||
+          (updated.type === 'balloon' &&
+            updated.balloonData &&
+            !deepEqualWireValue(l.balloonData, updated.balloonData))
+        ) {
+          needsTextBalloonRender = updated;
         }
-        layersRef.current = next;
-        nextSnapshot = next;
-        onCommitted?.(next);
-        return next;
+        if (
+          updated.type === 'vector' &&
+          patch.vectorStrokes !== undefined &&
+          !areVectorStrokesEqual(l.vectorStrokes, updated.vectorStrokes)
+        ) {
+          needsVectorRender = updated;
+        }
+        return updated;
       });
 
-      if (docId && nextSnapshot) {
-        void syncNativeLayers(docId, nextSnapshot, activeLayerIdRef.current);
+      if (!found) {
+        onCommitted?.(prev);
+        return;
       }
-      if (needsTextBalloonRender) {
-        syncVectorObjectLayerToGrid(needsTextBalloonRender, dims, docId);
-        updateLayerThumbnail?.(layerId, true);
-      } else if (needsVectorRender) {
-        const vr = needsVectorRender as LayerItem;
-        void nativeRasterizeVectorLayer(
-          vr.id,
-          toNativeVectorStrokes(vr.vectorStrokes || []),
-          false,
-          docId
-        ).then(() => updateLayerThumbnail?.(layerId, true));
+
+      layersRef.current = next;
+      setLayers(next);
+      onCommitted?.(next);
+
+      if (docId) {
+        void syncNativeLayers(docId, next, activeLayerIdRef.current)
+          .then(() => {
+            if (needsTextBalloonRender) {
+              syncVectorObjectLayerToGrid(needsTextBalloonRender, dims, docId);
+              updateLayerThumbnail?.(layerId, true);
+            } else if (needsVectorRender) {
+              const vr = needsVectorRender as LayerItem;
+              return nativeRasterizeVectorLayer(
+                vr.id,
+                toNativeVectorStrokes(vr.vectorStrokes || []),
+                false,
+                docId
+              ).then(() => updateLayerThumbnail?.(layerId, true));
+            }
+            return undefined;
+          })
+          .catch(() => {});
       }
     },
     [activeLayerIdRef, activeSessionIdRef, dimensionsRef, layersRef, setLayers, updateLayerThumbnail]
@@ -210,61 +212,59 @@ export function useLayerCollabSync(
     ) => {
       const dims = dimensionsRef.current;
       const docId = activeSessionIdRef.current;
-      let toRenderTextBalloon: LayerItem[] = [];
-      let toRenderVector: LayerItem[] = [];
-      let committedNext: LayerItem[] | null = null;
+      const prev = layersRef.current;
+      const mergeResult = mergeRemoteLayerTree(prev, wireLayers, removedLayerIds, dims);
 
-      setLayers((prev) => {
-        const mergeResult = mergeRemoteLayerTree(prev, wireLayers, removedLayerIds, dims);
-
-        for (const remId of mergeResult.removedIds) {
-          const timer = thumbDebounceTimersRef.current.get(remId);
-          if (timer) {
-            clearTimeout(timer);
-            thumbDebounceTimersRef.current.delete(remId);
-          }
+      for (const remId of mergeResult.removedIds) {
+        const timer = thumbDebounceTimersRef.current.get(remId);
+        if (timer) {
+          clearTimeout(timer);
+          thumbDebounceTimersRef.current.delete(remId);
         }
+      }
 
-        toRenderTextBalloon = mergeResult.toRenderTextBalloon;
-        toRenderVector = mergeResult.toRenderVector;
+      const toRenderTextBalloon = mergeResult.toRenderTextBalloon;
+      const toRenderVector = mergeResult.toRenderVector;
+      const next = mergeResult.nextLayers;
+      const mergedIds = new Set(next.map((l) => l.id));
 
-        const next = mergeResult.nextLayers;
-        const mergedIds = new Set(next.map((l) => l.id));
+      layersRef.current = next;
+      setLayers(next);
 
-        if (!mergedIds.has(activeLayerIdRef.current)) {
-          const fallback =
-            next.find((l) => l.type === 'raster' && !isBackgroundLayerId(l.id))?.id ||
-            next[0]?.id ||
-            '';
-          setActiveLayerId(fallback);
-        } else {
-          setSelectedLayerIds((prevSel) => {
-            const filtered = prevSel.filter((id) => mergedIds.has(id));
-            return filtered.length > 0 ? filtered : [activeLayerIdRef.current];
-          });
-        }
-
-        layersRef.current = next;
-        committedNext = next;
-        onCommitted?.(next);
-        return next;
-      });
-
-      if (docId && committedNext) {
-        void syncNativeLayers(docId, committedNext, activeLayerIdRef.current).then(() => {
-          for (const layer of toRenderTextBalloon) {
-            syncVectorObjectLayerToGrid(layer, dims, docId);
-            updateLayerThumbnail?.(layer.id, true);
-          }
-          for (const layer of toRenderVector) {
-            void nativeRasterizeVectorLayer(
-              layer.id,
-              toNativeVectorStrokes(layer.vectorStrokes || []),
-              false,
-              docId
-            ).then(() => updateLayerThumbnail?.(layer.id, true));
-          }
+      let nextActiveId = activeLayerIdRef.current;
+      if (!mergedIds.has(activeLayerIdRef.current)) {
+        const fallback =
+          next.find((l) => l.type === 'raster' && !isBackgroundLayerId(l.id))?.id ||
+          next[0]?.id ||
+          '';
+        nextActiveId = fallback;
+        setActiveLayerId(fallback);
+      } else {
+        setSelectedLayerIds((prevSel) => {
+          const filtered = prevSel.filter((id) => mergedIds.has(id));
+          return filtered.length > 0 ? filtered : [activeLayerIdRef.current];
         });
+      }
+
+      onCommitted?.(next);
+
+      if (docId) {
+        void syncNativeLayers(docId, next, nextActiveId)
+          .then(() => {
+            for (const layer of toRenderTextBalloon) {
+              syncVectorObjectLayerToGrid(layer, dims, docId);
+              updateLayerThumbnail?.(layer.id, true);
+            }
+            for (const layer of toRenderVector) {
+              void nativeRasterizeVectorLayer(
+                layer.id,
+                toNativeVectorStrokes(layer.vectorStrokes || []),
+                false,
+                docId
+              ).then(() => updateLayerThumbnail?.(layer.id, true));
+            }
+          })
+          .catch(() => {});
       }
     },
     [

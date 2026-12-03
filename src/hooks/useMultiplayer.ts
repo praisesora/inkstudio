@@ -1809,11 +1809,25 @@ export function useMultiplayer({
               ) {
                 existing.msg = {
                   ...existing.msg,
+                  rawPacket: undefined,
                   version: tMsg.version,
                   seq: tMsg.seq,
                   senderId: tMsg.senderId,
                 };
               } else {
+                // Flush the pending full tile first so we never drop it when a sub-rect patch can't merge in-place
+                pendingTileBatchRef.current.delete(tileKey);
+                const fullWire =
+                  existing.msg.rawPacket ??
+                  serializeWireTilePacket({
+                    layerId: existing.msg.layerId,
+                    tileX: existing.msg.tileX,
+                    tileY: existing.msg.tileY,
+                    format: existing.msg.format,
+                    version: existing.msg.version,
+                    data: existing.msg.data,
+                  });
+                void nativeCollabApplyTileDelta(existing.msg.layerId, fullWire, true).catch(() => {});
                 pendingTileBatchRef.current.set(tileKey, { kind: 'subrects', patches: [tMsg] });
               }
             } else if (existing?.kind === 'subrects') {

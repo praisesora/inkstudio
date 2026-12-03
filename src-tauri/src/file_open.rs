@@ -76,7 +76,10 @@ pub fn parse_arg_to_candidate_path(raw: &str, cwd: Option<&Path>) -> Option<Path
     }
 
     // Handle file:// URLs (e.g. macOS RunEvent::Opened or desktop launchers)
-    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+    if trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("file://"))
+    {
         let rest = &trimmed[7..];
         let without_host = if let Some(after_localhost) = rest
             .strip_prefix("localhost/")
@@ -235,6 +238,31 @@ mod tests {
         assert_eq!(
             parse_arg_to_candidate_path("file:///C:/Users/Artist/My%20Art.ink", None),
             Some(PathBuf::from("C:/Users/Artist/My Art.ink"))
+        );
+    }
+
+    #[test]
+    fn parses_non_ascii_cyrillic_and_cjk_paths_without_utf8_panic() {
+        // Byte index 7 falls inside a multi-byte UTF-8 sequence for Cyrillic/CJK paths
+        assert_eq!(
+            parse_arg_to_candidate_path("C:\\Кисти\\рисунок.ink", None),
+            Some(PathBuf::from("C:\\Кисти\\рисунок.ink"))
+        );
+        assert_eq!(
+            parse_arg_to_candidate_path("C:\\Абв\\арт.ink", None),
+            Some(PathBuf::from("C:\\Абв\\арт.ink"))
+        );
+        assert_eq!(
+            parse_arg_to_candidate_path("C:\\日本語\\絵.ink", None),
+            Some(PathBuf::from("C:\\日本語\\絵.ink"))
+        );
+        assert_eq!(
+            parse_arg_to_candidate_path("file:///C:/Кисти/art.ink", None),
+            Some(PathBuf::from("C:/Кисти/art.ink"))
+        );
+        assert_eq!(
+            parse_arg_to_candidate_path("FILE:///C:/%D0%9A%D0%B8%D1%81%D1%82%D0%B8/art.ink", None),
+            Some(PathBuf::from("C:/Кисти/art.ink"))
         );
     }
 

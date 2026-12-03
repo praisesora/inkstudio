@@ -205,17 +205,21 @@ export function useLayerDocumentOps(
         name: 'Untitled*',
         dimensions: _dims,
         colorMode: _mode,
-        backgroundHex: backgroundColor,
+        backgroundHex: typeof backgroundColor === 'string' && backgroundColor ? backgroundColor : '#ffffff',
         defaultToneFrequency: defaultToneFrequencyRef.current,
-      }).then((snap) => {
-        if (!snap || activeSessionIdRef.current !== docId) return;
-        const bgMeta = snap.layers.find((l) => l.id === bgId);
-        if (bgMeta?.thumbnailUrl) {
-          setLayers((prev) =>
-            prev.map((l) => (l.id === bgId ? { ...l, thumbnailUrl: bgMeta.thumbnailUrl! } : l))
-          );
-        }
-      });
+      })
+        .then((snap) => {
+          if (!snap || !Array.isArray(snap.layers) || activeSessionIdRef.current !== docId) return;
+          const bgMeta = snap.layers.find((l) => l && l.id === bgId);
+          if (bgMeta?.thumbnailUrl) {
+            setLayers((prev) =>
+              prev.map((l) => (l.id === bgId ? { ...l, thumbnailUrl: bgMeta.thumbnailUrl! } : l))
+            );
+          }
+        })
+        .catch(() => {
+          // Ignore transient native bridge creation failures; JS layer state remains valid
+        });
 
       const initialLayers: LayerItem[] = [
         {
@@ -288,14 +292,15 @@ export function useLayerDocumentOps(
         activeSessionIdRef.current = docId;
       }
 
+      const topRaster = doc.layers.find((l) => l.type === 'raster');
+      const initialActiveId = topRaster ? topRaster.id : doc.layers[0]?.id || '';
       if (!skipIngest && docId) {
-        void syncNativeLayers(docId, doc.layers, doc.layers[0]?.id ?? null);
+        void syncNativeLayers(docId, doc.layers, initialActiveId || null).catch(() => {});
       }
 
       setLayers(doc.layers);
       layersRef.current = doc.layers;
-      const topRaster = doc.layers.find((l) => l.type === 'raster');
-      setActiveLayerId(topRaster ? topRaster.id : doc.layers[0]?.id || '');
+      setActiveLayerId(initialActiveId);
     },
     [activeSessionIdRef, dimensionsRef, layersRef, setActiveLayerId, setLayers, thumbDebounceTimersRef]
   );

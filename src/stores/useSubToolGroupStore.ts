@@ -81,8 +81,9 @@ function stripBrushFromCustomGroups(
 ): CustomSubToolGroup[] {
   return groups.map((g) => {
     if (g.id === keepGroupId) return g;
-    const filtered = g.brushIds.filter((id) => id !== normBrushId);
-    if (filtered.length === g.brushIds.length) return g;
+    const brushIds = Array.isArray(g.brushIds) ? g.brushIds : [];
+    const filtered = brushIds.filter((id) => id !== normBrushId);
+    if (filtered.length === brushIds.length) return g;
     return {
       ...g,
       brushIds: filtered,
@@ -297,9 +298,10 @@ export const subToolGroupStoreActions = {
     const nextBuiltinOrders = stripBrushFromBuiltinOrders(state.builtinGroupOrders, norm);
 
     const nextGroups = state.groups.map((g) => {
-      const without = g.brushIds.filter((id) => id !== norm);
+      const brushIds = Array.isArray(g.brushIds) ? g.brushIds : [];
+      const without = brushIds.filter((id) => id !== norm);
       if (g.id !== targetGroupId) {
-        if (without.length === g.brushIds.length) return g;
+        if (without.length === brushIds.length) return g;
         return {
           ...g,
           brushIds: without,
@@ -374,7 +376,7 @@ export const subToolGroupStoreActions = {
 
     // Case 2: Custom group
     const targetGroup = state.groups.find((g) => g.id === groupId);
-    if (!targetGroup) return;
+    if (!targetGroup || !Array.isArray(targetGroup.brushIds)) return;
     const origFromIdx = targetGroup.brushIds.indexOf(fromId);
     const origToIdx = targetGroup.brushIds.indexOf(toId);
     if (origToIdx < 0) return;
@@ -406,8 +408,9 @@ export const subToolGroupStoreActions = {
 
     let changed = false;
     const nextGroups = prev.groups.map((g) => {
-      const filtered = g.brushIds.filter((id) => id !== norm && id !== presetId);
-      if (filtered.length === g.brushIds.length) return g;
+      const brushIds = Array.isArray(g.brushIds) ? g.brushIds : [];
+      const filtered = brushIds.filter((id) => id !== norm && id !== presetId);
+      if (filtered.length === brushIds.length) return g;
       changed = true;
       return {
         ...g,
@@ -449,7 +452,7 @@ export const subToolGroupStoreActions = {
     const norm = normalizeBrushIdForGroup(presetId);
     if (!norm) return;
     const state = useSubToolGroupStore.getState();
-    const owner = state.groups.find((g) => g.brushIds.includes(norm));
+    const owner = state.groups.find((g) => Array.isArray(g.brushIds) && g.brushIds.includes(norm));
     if (!owner || owner.lastActiveBrushId === norm) return;
     useSubToolGroupStore.setState({
       groups: state.groups.map((g) =>

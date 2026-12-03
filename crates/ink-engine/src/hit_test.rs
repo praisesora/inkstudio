@@ -151,6 +151,22 @@ impl SharedHitTest {
             .unwrap_or(false)
     }
 
+    /// Single non-blocking `try_read()` returning `(is_unoccluded_canvas, should_capture_native_stroke)`
+    /// for high-frequency WinTab / Windows Ink hover & routing hot paths.
+    #[inline]
+    pub fn try_classify_canvas_point(&self, phys_x: f32, phys_y: f32) -> (bool, bool) {
+        self.inner
+            .try_read()
+            .map(|g| {
+                let unoccluded = g.is_unoccluded_canvas_point(phys_x, phys_y);
+                let capture = unoccluded
+                    && g.policy.native_stroke_enabled
+                    && g.policy.active_tool.is_native_stroke_tool();
+                (unoccluded, capture)
+            })
+            .unwrap_or((false, false))
+    }
+
     #[inline]
     pub fn try_should_capture_native_nav(&self, phys_x: f32, phys_y: f32) -> bool {
         self.inner

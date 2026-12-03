@@ -129,11 +129,12 @@ export function hitTestEditableVectorLayer(
 export function syncVectorObjectLayerToGrid(
   layer: LayerItem,
   dimensions: CanvasDimensions,
-  explicitDocId?: string | null
-): void {
-  if (typeof document === 'undefined') return;
-  if (layer.type !== 'text' && layer.type !== 'balloon') return;
-  if (dimensions.width <= 0 || dimensions.height <= 0) return;
+  explicitDocId?: string | null,
+  recordHistory: boolean = true
+): Promise<void> {
+  if (typeof document === 'undefined') return Promise.resolve();
+  if (layer.type !== 'text' && layer.type !== 'balloon') return Promise.resolve();
+  if (dimensions.width <= 0 || dimensions.height <= 0) return Promise.resolve();
 
   let minX = 0;
   let minY = 0;
@@ -177,11 +178,10 @@ export function syncVectorObjectLayerToGrid(
   const rw = maxX - minX;
   const rh = maxY - minY;
   const nativeDocId = explicitDocId ?? useDocumentStore.getState().activeDocumentId;
-  if (!nativeDocId) return;
+  if (!nativeDocId) return Promise.resolve();
 
   if (rw <= 0 || rh <= 0) {
-    void clearNativeLayer(nativeDocId, layer.id, false);
-    return;
+    return clearNativeLayer(nativeDocId, layer.id, false).then(() => undefined);
   }
 
   // Render in <= 1024x1024 bounded chunks so WebView2 never allocates a full-document canvas
@@ -193,7 +193,7 @@ export function syncVectorObjectLayerToGrid(
   const ctx = scratch.getContext('2d', { willReadFrequently: true });
   if (!ctx) {
     releaseTemporaryCanvas(scratch);
-    return;
+    return Promise.resolve();
   }
 
   for (let cy = minY; cy < maxY; cy += CHUNK) {
@@ -219,7 +219,7 @@ export function syncVectorObjectLayerToGrid(
   }
   releaseTemporaryCanvas(scratch);
 
-  void (async () => {
+  return (async () => {
     await clearNativeLayer(nativeDocId, layer.id, false);
     for (let i = 0; i < chunks.length; i++) {
       const c = chunks[i];
@@ -231,7 +231,7 @@ export function syncVectorObjectLayerToGrid(
         width: c.w,
         height: c.h,
         bytes: c.bytes,
-        recordHistory: i === chunks.length - 1,
+        recordHistory: recordHistory && i === chunks.length - 1,
         actionType: layer.type,
         label: layer.type === 'balloon' ? 'Edit Speech Balloon' : 'Edit Text Layer',
       });

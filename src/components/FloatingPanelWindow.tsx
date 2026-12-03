@@ -63,11 +63,14 @@ export const FloatingPanelWindow: React.FC<FloatingPanelWindowProps> = React.mem
     const menuBtnRef = useRef<HTMLButtonElement>(null);
     const portalMenuRef = useRef<HTMLDivElement>(null);
 
-    const activePanelId = panel.panelIds.includes(panel.activePanelId)
+    const safePanelIds = Array.isArray(panel?.panelIds)
+      ? panel.panelIds.filter((pid) => Boolean(DOCK_PANEL_META[pid]))
+      : [];
+    const activePanelId = safePanelIds.includes(panel.activePanelId)
       ? panel.activePanelId
-      : panel.panelIds[0];
-    const activeMeta = DOCK_PANEL_META[activePanelId];
-    const isMultiTab = panel.panelIds.length > 1;
+      : safePanelIds[0];
+    const activeMeta = activePanelId ? DOCK_PANEL_META[activePanelId] : undefined;
+    const isMultiTab = safePanelIds.length > 1;
     const isNarrow = panel.width < 150;
 
     const computeMenuPosition = useCallback(() => {
@@ -217,6 +220,10 @@ export const FloatingPanelWindow: React.FC<FloatingPanelWindowProps> = React.mem
     const zIndex = isDragging ? 49 : Math.min(48, 35 + panel.zIndex);
     const bodyHeight = Math.max(80, panel.height - FLOATING_HEADER_HEIGHT);
 
+    if (!activePanelId || !activeMeta) {
+      return null;
+    }
+
     const floatingContent = (
       <div
         data-testid={`floating-panel-${activePanelId}`}
@@ -304,8 +311,9 @@ export const FloatingPanelWindow: React.FC<FloatingPanelWindowProps> = React.mem
           {/* Center: Title or Draggable Tab Strip */}
           {isMultiTab ? (
             <div className="flex-1 min-w-0 flex items-center gap-0.5 overflow-x-auto no-scrollbar h-full py-0.5">
-              {panel.panelIds.map((pid) => {
+              {safePanelIds.map((pid) => {
                 const meta = DOCK_PANEL_META[pid];
+                if (!meta) return null;
                 const isActive = pid === activePanelId;
                 return (
                   <button

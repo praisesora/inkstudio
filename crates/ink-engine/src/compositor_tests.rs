@@ -320,14 +320,13 @@ fn test_layer_tree_clipping_chains_folders_and_above_strategies() {
     // Stack (top-to-bottom):
     // top-normal (Normal)
     // mid-mul (Multiply)
-    // pt-folder (PassThrough, opacity 0.5)
+    // pt-folder (PassThrough, opacity 1.0 -> true pass-through, flattens children!)
     //   clip-child (clipped -> active-base)
     //   active-base (Normal)
     // iso-folder (Multiply)
     //   iso-child
     // bg (Normal)
-    let mut pt_folder = make_layer("pt-folder", LayerType::Folder, BlendMode::PassThrough, false, None);
-    pt_folder.meta.opacity = 0.5;
+    let pt_folder = make_layer("pt-folder", LayerType::Folder, BlendMode::PassThrough, false, None);
     let layers = vec![
         make_layer("top-normal", LayerType::Raster, BlendMode::Normal, false, None),
         make_layer("mid-mul", LayerType::Raster, BlendMode::Multiply, false, None),
@@ -346,7 +345,33 @@ fn test_layer_tree_clipping_chains_folders_and_above_strategies() {
     assert_eq!(units.len(), 5);
     assert_eq!(layers[units[2].group.base_node.layer_index].meta.id, "active-base");
     assert_eq!(units[2].group.clipped_nodes.len(), 1);
-    assert!((units[2].inherited_opacity - 0.5).abs() < 1e-5);
+    assert!((units[2].inherited_opacity - 1.0).abs() < 1e-5);
+
+    // Translucent PassThrough folder (opacity < 1.0) MUST isolate as a single unit so overlapping
+    // children do not bleed through each other, and it remains associative for AboveCache!
+    let mut translucent_pt = make_layer(
+        "pt-translucent",
+        LayerType::Folder,
+        BlendMode::PassThrough,
+        false,
+        None,
+    );
+    translucent_pt.meta.opacity = 0.5;
+    let pt_iso_layers = vec![
+        translucent_pt,
+        make_layer("pt-child-a", LayerType::Raster, BlendMode::Normal, false, Some("pt-translucent")),
+        make_layer("pt-child-b", LayerType::Raster, BlendMode::Multiply, false, Some("pt-translucent")),
+        make_layer("below", LayerType::Raster, BlendMode::Normal, false, None),
+    ];
+    let pt_iso_tree = build_layer_tree(&pt_iso_layers);
+    let pt_iso_units = flatten_layer_tree_to_units(&pt_iso_tree, &pt_iso_layers, &overrides, 1.0);
+    assert_eq!(pt_iso_units.len(), 2);
+    assert_eq!(
+        pt_iso_layers[pt_iso_units[1].group.base_node.layer_index].meta.id,
+        "pt-translucent"
+    );
+    let pt_part = partition_layer_stack(&pt_iso_layers, &overrides, Some("below"));
+    assert_eq!(pt_part.above_strategy, AboveSliceStrategy::BakedNormal);
 
     // Partition around active-base -> above has [mid-mul (non-assoc), top-normal (assoc)] => Mixed!
     let part = partition_layer_stack(&layers, &overrides, Some("active-base"));
@@ -374,6 +399,18 @@ fn test_layer_tree_clipping_chains_folders_and_above_strategies() {
     let part4 = partition_layer_stack(&single_mul, &overrides, Some("base"));
     assert_eq!(part4.above_strategy, AboveSliceStrategy::BakedSingleBlend);
     assert_eq!(part4.above_cache_blend_mode, BlendMode::Multiply);
+
+    // Multiply folder WITH a clipped sibling must NOT use BakedSingleBlend (clipped child needs separate mask)!
+    let clipped_mul_folder = vec![
+        make_layer("clip-over-folder", LayerType::Raster, BlendMode::Normal, true, None),
+        make_layer("mul-folder", LayerType::Folder, BlendMode::Multiply, false, None),
+        make_layer("mf-child", LayerType::Raster, BlendMode::Normal, false, Some("mul-folder")),
+        make_layer("base", LayerType::Raster, BlendMode::Normal, false, None),
+    ];
+    let part5 = partition_layer_stack(&clipped_mul_folder, &overrides, Some("base"));
+    assert_eq!(part5.above_strategy, AboveSliceStrategy::Mixed);
+    assert_eq!(part5.above_dynamic_units.len(), 1);
+    assert!(part5.above_cached_units.is_empty());
 }
 
 #[test]
@@ -552,6 +589,7 @@ fn test_frame_geometry_and_frustum_scissor_math() {
 
 #[test]
 fn test_gpu_all_28_blend_modes_pixel_accurate() {
+    let _dx12_guard = crate::lock_dx12_test();
     let Some(mut renderer) = try_headless_renderer(64, 64) else {
         return;
     };
@@ -645,6 +683,7 @@ fn test_gpu_all_28_blend_modes_pixel_accurate() {
 
 #[test]
 fn test_gpu_clipping_chain_and_layer_masks() {
+    let _dx12_guard = crate::lock_dx12_test();
     let Some(mut renderer) = try_headless_renderer(128, 128) else {
         return;
     };
@@ -709,6 +748,7 @@ fn test_gpu_clipping_chain_and_layer_masks() {
 
 #[test]
 fn test_gpu_passthrough_vs_isolated_folders() {
+    let _dx12_guard = crate::lock_dx12_test();
     let Some(mut renderer) = try_headless_renderer(64, 64) else {
         return;
     };
@@ -763,6 +803,7 @@ fn test_gpu_passthrough_vs_isolated_folders() {
 
 #[test]
 fn test_gpu_comic_frame_folder_clipping_fill_and_border() {
+    let _dx12_guard = crate::lock_dx12_test();
     let Some(mut renderer) = try_headless_renderer(160, 160) else {
         return;
     };
@@ -822,6 +863,7 @@ fn test_gpu_comic_frame_folder_clipping_fill_and_border() {
 
 #[test]
 fn test_gpu_expression_color_tint_and_screentones() {
+    let _dx12_guard = crate::lock_dx12_test();
     let Some(mut renderer) = try_headless_renderer(128, 128) else {
         return;
     };
@@ -925,6 +967,7 @@ fn test_gpu_expression_color_tint_and_screentones() {
 
 #[test]
 fn test_gpu_adjustment_layers_all_4_types() {
+    let _dx12_guard = crate::lock_dx12_test();
     let Some(mut renderer) = try_headless_renderer(64, 64) else {
         return;
     };
@@ -1010,6 +1053,7 @@ fn test_gpu_adjustment_layers_all_4_types() {
 
 #[test]
 fn test_gpu_layer_styles_and_lru_cache_hits() {
+    let _dx12_guard = crate::lock_dx12_test();
     let Some(mut renderer) = try_headless_renderer(256, 256) else {
         return;
     };
@@ -1054,6 +1098,7 @@ fn test_gpu_layer_styles_and_lru_cache_hits() {
 
 #[test]
 fn test_gpu_3slice_cache_live_stroke_display_passes_and_chunked_flatten() {
+    let _dx12_guard = crate::lock_dx12_test();
     let Some(mut renderer) = try_headless_renderer(256, 256) else {
         return;
     };
@@ -1205,4 +1250,549 @@ fn test_gpu_3slice_cache_live_stroke_display_passes_and_chunked_flatten() {
     assert_eq!(pixel_at(&wide_rgba, ww, 2047, 64), [42, 180, 99, 255]);
     assert_eq!(pixel_at(&wide_rgba, ww, 2048, 64), [42, 180, 99, 255]);
     assert_eq!(pixel_at(&wide_rgba, ww, 2399, 64), [42, 180, 99, 255]);
+}
+
+// ============================================================================
+// Targeted Audit Regression Tests (Clipping Atop, FrameArenas Flush, CoW RAM,
+// clip_color Dual Bounds, Lazy CompositorTargets & Export Cleanup)
+// ============================================================================
+
+/// Regression Test 1: Clipped opaque blue over 50%-alpha red base MUST produce pure blue
+/// at strictly 50% alpha (NO alpha bloat to 75%, NO purple bleed from red showing through!).
+#[test]
+fn test_dx12_clipping_mask_source_atop_no_alpha_bloat_or_color_bleed() {
+    let _dx12_guard = crate::lock_dx12_test();
+    let Some(mut renderer) = try_headless_renderer(128, 128) else {
+        return;
+    };
+
+    let mut doc = make_empty_doc("doc-clip-atop", 128, 128);
+    let mut clip_blue = LayerNodeMeta::new_raster("clip-blue", "Clip Blue");
+    clip_blue.clipped = Some(true);
+    clip_blue.blend_mode = BlendMode::Normal;
+    let base_red = LayerNodeMeta::new_raster("base-red", "Base Red");
+
+    doc.layers.push(LayerNode {
+        meta: clip_blue,
+        grid: SparseLayerGrid::new(TileFormat::Color32Bit),
+    });
+    doc.layers.push(LayerNode {
+        meta: base_red,
+        grid: SparseLayerGrid::new(TileFormat::Color32Bit),
+    });
+
+    // Base = 50% alpha pure red; Clipped child = 100% opaque pure blue
+    fill_layer_rect(&mut doc, "base-red", RectI32::new(16, 16, 96, 96), [255, 0, 0, 128]);
+    fill_layer_rect(&mut doc, "clip-blue", RectI32::new(0, 0, 128, 128), [0, 0, 255, 255]);
+
+    let _ = renderer.sync_document(&mut doc, None);
+    let (_, _, rgba) = renderer
+        .render_document_flattened(
+            &doc,
+            None,
+            &FlattenOptions {
+                fill_white_background: false,
+                ..Default::default()
+            },
+        )
+        .expect("flatten clipped source-atop");
+
+    // Outside base: strictly transparent
+    let outside = pixel_at(&rgba, 128, 4, 4);
+    assert_eq!(outside, [0, 0, 0, 0], "Clipped child must not leak outside base");
+
+    // Inside base: pure blue [0, 0, 255] at strictly 50% alpha (~128), NO alpha bloat (~191), NO purple bleed!
+    let inside = pixel_at(&rgba, 128, 64, 64);
+    assert!(
+        inside[0] <= 2 && inside[1] <= 2 && inside[2] >= 253,
+        "Clipped opaque blue over 50% red must be pure blue with zero purple bleed, got {inside:?}"
+    );
+    assert!(
+        (inside[3] as i32 - 128).abs() <= 2,
+        "Clipped layer must preserve base alpha (~128) with zero alpha bloat to 191, got {inside:?}"
+    );
+
+    // Stack a SECOND clipped opaque green layer on top — alpha must STILL remain strictly 128 (never 223)!
+    let mut clip_green = LayerNodeMeta::new_raster("clip-green", "Clip Green");
+    clip_green.clipped = Some(true);
+    clip_green.blend_mode = BlendMode::Normal;
+    doc.layers.insert(
+        0,
+        LayerNode {
+            meta: clip_green,
+            grid: SparseLayerGrid::new(TileFormat::Color32Bit),
+        },
+    );
+    fill_layer_rect(&mut doc, "clip-green", RectI32::new(0, 0, 128, 128), [0, 255, 0, 255]);
+    let _ = renderer.sync_document(&mut doc, None);
+    let (_, _, rgba2) = renderer
+        .render_document_flattened(
+            &doc,
+            None,
+            &FlattenOptions {
+                fill_white_background: false,
+                ..Default::default()
+            },
+        )
+        .expect("flatten double clipped source-atop");
+    let inside2 = pixel_at(&rgba2, 128, 64, 64);
+    assert!(
+        inside2[0] <= 2 && inside2[1] >= 253 && inside2[2] <= 2,
+        "Second clipped opaque green must be pure green, got {inside2:?}"
+    );
+    assert!(
+        (inside2[3] as i32 - 128).abs() <= 2,
+        "Double clipped stack must STILL preserve base alpha (~128), got {inside2:?}"
+    );
+}
+
+/// Regression Test 2: `FrameArenas::ensure_capacity` flushes atomically BEFORE pushing a draw's
+/// uniform + geometry so mid-frame flushes NEVER corrupt uniform offsets for subsequent draws.
+#[test]
+fn test_dx12_frame_arenas_mid_frame_flush_preserves_uniform_offsets() {
+    use crate::compositor::renderer::{FrameArenas, TileInstanceGpu};
+
+    let _dx12_guard = crate::lock_dx12_test();
+    let Some(renderer) = try_headless_renderer(64, 64) else {
+        return;
+    };
+    let device = renderer.device();
+    let queue = renderer.queue();
+
+    let inst_bytes = std::mem::size_of::<TileInstanceGpu>();
+    // Tiny tile instance arena that holds exactly 1 instance so Draw 2 MUST trigger a flush!
+    let mut arenas = FrameArenas::new_with_capacities(device, 256 * 8, inst_bytes, 64, 64);
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("test-frame-arenas-flush"),
+    });
+
+    let inst = TileInstanceGpu {
+        tile_origin_doc: [0.0, 0.0],
+        tile_size_doc: [256.0, 256.0],
+        atlas_slice: 0,
+        mask_slice: -1,
+        mask_default: 1.0,
+        _pad: 0.0,
+    };
+
+    // Draw 1: fits cleanly in initial capacity (0 flushes)
+    let u_draw1: [u32; 4] = [0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444];
+    arenas.ensure_capacity(device, queue, &mut encoder, std::mem::size_of_val(&u_draw1), inst_bytes, 0, 0);
+    let u0 = arenas.push_uniform(device, queue, &mut encoder, &u_draw1);
+    let (s0, e0) = arenas.push_tile_instances(device, queue, &mut encoder, &[inst]);
+    assert_eq!(arenas.flush_count(), 0);
+    assert_eq!(u0, 0);
+    assert_eq!((s0, e0), (0, inst_bytes as u64));
+
+    // Draw 2: tile instance arena is full! ensure_capacity MUST flush BEFORE pushing u_draw2,
+    // so u_draw2 lands cleanly at offset 0 of the post-flush staging buffer and push_tile_instances
+    // does NOT trigger a second mid-draw flush that wipes u_draw2!
+    let u_draw2: [u32; 4] = [0xDEAD_BEEF, 0xCAFE_BABE, 0xA1B2_C3D4, 0x55AA_66BB];
+    arenas.ensure_capacity(
+        device,
+        queue,
+        &mut encoder,
+        std::mem::size_of_val(&u_draw2),
+        inst_bytes * 2,
+        0,
+        0,
+    );
+    assert_eq!(arenas.flush_count(), 1, "ensure_capacity must flush before Draw 2");
+    let u1 = arenas.push_uniform(device, queue, &mut encoder, &u_draw2);
+    let (s1, e1) = arenas.push_tile_instances(device, queue, &mut encoder, &[inst, inst]);
+    assert_eq!(
+        arenas.flush_count(),
+        1,
+        "push_uniform + push_tile_instances must NOT split across a flush after ensure_capacity"
+    );
+    assert_eq!(u1, 0);
+    assert_eq!((s1, e1), (0, (inst_bytes * 2) as u64));
+
+    let staging = arenas.uniform_staging_slice();
+    assert!(
+        staging.len() >= std::mem::size_of_val(&u_draw2),
+        "Post-flush uniform staging must retain Draw 2's uniform bytes"
+    );
+    assert_eq!(
+        &staging[u1 as usize..u1 as usize + std::mem::size_of_val(&u_draw2)],
+        bytemuck::bytes_of(&u_draw2),
+        "Draw 2 uniform bytes at u_off must remain intact after geometry push"
+    );
+    queue.submit(Some(encoder.finish()));
+}
+
+/// Regression Test 3: `TieredMemoryManager::enforce_budget` MUST never clone CoW-shared tiles
+/// (increasing RAM!) and `DocumentManager::enforce_memory_budget` MUST LZ4-compress / page cold
+/// `doc.history` undo tiles while keeping Undo/Redo pixel-exact.
+#[test]
+fn test_tiered_memory_cow_shared_never_increases_ram_and_compresses_history() {
+    use crate::document::DocumentManager;
+    use crate::memory::tiered::{EvictionContext, ManagedTileSlot};
+    use crate::memory::{
+        InMemoryScratchBackend, MemoryBudgetConfig, TieredMemoryManager, ViewportFrustum,
+    };
+    use crate::tiles::{CowTileDelta, TileCoord, TileData, TileKind, TileStorage, BYTES_32BIT};
+    use std::sync::Arc;
+
+    // Part A: Externally shared Arc<TileData> (strong_count > 1 outside managed slots) must NOT be
+    // CoW-cloned by TieredMemoryManager::enforce_budget!
+    let make_noisy_tile = |seed: u32| -> Arc<TileData> {
+        let mut raw = vec![0u8; BYTES_32BIT];
+        let mut x = seed ^ 0x9E37_79B9;
+        for b in &mut raw {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            *b = (x & 0xFF) as u8;
+        }
+        Arc::new(TileData::from_raw_auto_compact(
+            TileFormat::Color32Bit,
+            TileKind::Raster,
+            raw,
+        ))
+    };
+
+    let scratch = Arc::new(InMemoryScratchBackend::new());
+    let mgr_tiered = TieredMemoryManager::new(
+        MemoryBudgetConfig {
+            ram_budget_bytes: 1024, // tiny budget to force aggressive demotion
+            vram_budget_bytes: 1024,
+            max_history_steps: 50,
+            offload_inactive_tabs: true,
+        },
+        Arc::clone(&scratch) as Arc<dyn crate::memory::ScratchBackend>,
+    );
+
+    let mut tile = make_noisy_tile(42);
+    let external_owner = Arc::clone(&tile);
+    assert_eq!(Arc::strong_count(&tile), 2);
+    let before_ram = tile.ram_bytes();
+    assert!(before_ram >= BYTES_32BIT);
+
+    let (compressed, paged, bytes_freed) = mgr_tiered
+        .enforce_budget(
+            vec![ManagedTileSlot {
+                doc_id: "d",
+                layer_id: "l",
+                kind: TileKind::Raster,
+                coord: TileCoord::new(0, 0),
+                is_history: false,
+                tile: &mut tile,
+            }],
+            &EvictionContext::default(),
+        )
+        .expect("enforce_budget");
+
+    assert_eq!(
+        compressed, 0,
+        "Externally shared CoW tile must not be cloned/compressed"
+    );
+    assert_eq!(
+        paged, 0,
+        "Externally shared CoW tile must not be cloned/evicted"
+    );
+    assert_eq!(bytes_freed, 0);
+    assert!(
+        Arc::ptr_eq(&tile, &external_owner),
+        "CoW-shared Arc must NOT be forked into a second RAM buffer!"
+    );
+
+    // Part B: DocumentManager::enforce_memory_budget includes doc.history tiles, deduplicates
+    // shared Arcs, compresses/pages cold undo tiles, and NEVER increases RAM!
+    let doc_scratch = Arc::new(InMemoryScratchBackend::new());
+    let mut doc_mgr = DocumentManager::new(
+        MemoryBudgetConfig {
+            ram_budget_bytes: 300 * 1024, // tightly fits ~1 raw tile so history MUST demote
+            vram_budget_bytes: 64 * 1024 * 1024,
+            max_history_steps: 50,
+            offload_inactive_tabs: true,
+        },
+        Arc::clone(&doc_scratch) as Arc<dyn crate::memory::ScratchBackend>,
+    );
+    doc_mgr.create_document(
+        "doc-hist-mem",
+        "HistMem",
+        CanvasDimensions {
+            width: 512,
+            height: 512,
+            dpi: 300,
+        },
+        CanvasColorMode::Color,
+        "#ffffff",
+        60.0,
+    );
+    doc_mgr.set_viewport_frustum(Some(ViewportFrustum {
+        min_x: 0,
+        min_y: 0,
+        max_x: 256,
+        max_y: 256,
+    }));
+
+    let lid = doc_mgr
+        .active_document()
+        .unwrap()
+        .active_layer_id
+        .clone()
+        .unwrap();
+
+    // Record 4 sequential noisy strokes on tile (0,0) -> creates 4 history entries holding raw 256 KB tiles
+    let mut expected_snapshots: Vec<Vec<u8>> = Vec::new();
+    for step in 0..4u32 {
+        let mut raw = vec![0u8; BYTES_32BIT];
+        for (idx, chunk) in raw.chunks_exact_mut(4).enumerate() {
+            // Compressible but non-solid structured pattern (high LZ4 ratio)
+            let v = ((idx / 16) as u8).wrapping_add((step * 37) as u8);
+            chunk.copy_from_slice(&[v, v.wrapping_mul(3), step as u8 * 50, 255]);
+        }
+        expected_snapshots.push(raw.clone());
+        let new_tile = Arc::new(TileData::from_raw_auto_compact(
+            TileFormat::Color32Bit,
+            TileKind::Raster,
+            raw,
+        ));
+        let doc = doc_mgr.active_document_mut().unwrap();
+        let before = doc.layer(&lid).unwrap().grid.tiles.get(&TileCoord::new(0, 0)).cloned();
+        doc.layer_mut(&lid)
+            .unwrap()
+            .grid
+            .set_tile(TileCoord::new(0, 0), Arc::clone(&new_tile));
+        doc.record_stroke_deltas(
+            &lid,
+            "brush",
+            &format!("Stroke {step}"),
+            vec![CowTileDelta {
+                layer_id: lid.clone(),
+                kind: TileKind::Raster,
+                coord: TileCoord::new(0, 0),
+                before,
+                after: Some(new_tile),
+                remote_epoch: 0,
+            }],
+            Some("local".to_string()),
+            Some(format!("s-{step}")),
+        );
+    }
+
+    let ram_before = doc_mgr.memory_stats().ram_total_bytes;
+    let (compressed_b, paged_b, bytes_freed_b) =
+        doc_mgr.enforce_memory_budget().expect("doc enforce_memory_budget");
+    let ram_after = doc_mgr.memory_stats().ram_total_bytes;
+    assert!(
+        ram_after <= ram_before,
+        "enforce_memory_budget must NEVER increase RAM: before={ram_before} after={ram_after}"
+    );
+    assert!(
+        (compressed_b > 0 || paged_b > 0) && bytes_freed_b > 0,
+        "Cold history tiles must actually be LZ4-compressed or paged to disk: compressed={compressed_b}, paged={paged_b}, freed={bytes_freed_b}"
+    );
+    // Verify at least one history tile actually transitioned out of Raw storage
+    let any_demoted_in_history = {
+        let doc = doc_mgr.active_document().unwrap();
+        doc.history.entries().iter().any(|e| {
+            e.tile_deltas.iter().any(|d| {
+                d.before
+                    .as_ref()
+                    .is_some_and(|t| !matches!(t.storage, TileStorage::Raw(_)))
+                    || d.after
+                        .as_ref()
+                        .is_some_and(|t| !matches!(t.storage, TileStorage::Raw(_)))
+            })
+        })
+    };
+    assert!(
+        any_demoted_in_history,
+        "doc.history entries must hold compressed/disk-paged tiles after budget enforcement"
+    );
+
+    // Undo all the way back to step 0 and verify exact pixel integrity from compressed/paged history!
+    let scratch_ref = Arc::clone(doc_mgr.scratch_backend());
+    for target_step in (0..3usize).rev() {
+        let doc = doc_mgr.active_document_mut().unwrap();
+        let _ = doc.undo();
+        let tile = doc
+            .layer(&lid)
+            .unwrap()
+            .grid
+            .tiles
+            .get(&TileCoord::new(0, 0))
+            .expect("tile present after undo");
+        let restored = tile
+            .to_rgba8(Some(scratch_ref.as_ref()), false)
+            .expect("materialize demoted history tile");
+        assert_eq!(
+            restored, expected_snapshots[target_step],
+            "Undo to step {target_step} must restore exact pixels from compressed/paged history"
+        );
+    }
+}
+
+/// Regression Test 4: `clip_color` MUST recompute `max(c)` after the `n < 0` clamp so
+/// out-of-gamut colors with both `n < 0` and `x > 1` stay strictly in `[0..1]` without distortion.
+#[test]
+fn test_clip_color_dual_out_of_bounds_cpu_and_dx12() {
+    use crate::compositor::shaders::blend_modes::clip_color_cpu;
+
+    // Case 1: Both n < 0 AND x > 1 initially, AND after clamping n < 0, c.b is STILL > 1.0!
+    // c = [-0.1, 0.9, 1.5], l = 0.3*(-0.1) + 0.59*0.9 + 0.11*1.5 = 0.666
+    // After n < 0: c1 = [0.0, 0.869..., 1.391...] -> fresh max = 1.391..., NOT stale 1.5!
+    let c1 = clip_color_cpu([-0.1, 0.9, 1.5]);
+    for ch in c1 {
+        assert!(
+            ch.is_finite() && (0.0..=1.0 + 1e-5).contains(&ch),
+            "clip_color_cpu must stay in [0..1], got {c1:?}"
+        );
+    }
+    assert!(
+        (c1[2] - 1.0).abs() < 1e-4,
+        "Max channel after recomputing x must reach 1.0 (stale x would undershoot to ~0.958), got {c1:?}"
+    );
+
+    // Case 2: Both n < 0 AND x > 1 initially, but clamping n < 0 pulls ALL channels below 1.0!
+    // c = [-0.8, 0.2, 1.2], l = 0.3*(-0.8) + 0.59*0.2 + 0.11*1.2 = 0.01
+    // After n < 0: c = l + (c - l) * l / (l - n) = [0.0, 0.01234..., 0.02469...] -> max is 0.0247 < 1.0!
+    // Stale x = 1.2 would erroneously trigger the x > 1 branch and blow up channels!
+    let c2 = clip_color_cpu([-0.8, 0.2, 1.2]);
+    let l2 = 0.3 * (-0.8f32) + 0.59 * 0.2 + 0.11 * 1.2;
+    let expected_b2 = l2 + ((1.2 - l2) * l2) / (l2 - (-0.8));
+    assert!(
+        (c2[2] - expected_b2).abs() < 1e-4,
+        "clip_color_cpu must NOT run x>1 branch once n<0 pulled max<=1: got {c2:?}, expected b={expected_b2}"
+    );
+    for ch in c2 {
+        assert!(
+            ch.is_finite() && (0.0..=1.0).contains(&ch),
+            "clip_color_cpu must stay in [0..1], got {c2:?}"
+        );
+    }
+
+    // DX12 GPU verification: BlendMode::Color with pure saturated blue over mid-bright yellow
+    // exercises set_lum -> clip_color with both n < 0 and x > 1 in WGSL!
+    let _dx12_guard = crate::lock_dx12_test();
+    let Some(mut renderer) = try_headless_renderer(64, 64) else {
+        return;
+    };
+    let mut doc = make_empty_doc("doc-clip-color-gpu", 64, 64);
+    let mut top = LayerNodeMeta::new_raster("top", "Top Color");
+    top.blend_mode = BlendMode::Color;
+    let base = LayerNodeMeta::new_raster("base", "Base");
+    doc.layers.push(LayerNode {
+        meta: top,
+        grid: SparseLayerGrid::new(TileFormat::Color32Bit),
+    });
+    doc.layers.push(LayerNode {
+        meta: base,
+        grid: SparseLayerGrid::new(TileFormat::Color32Bit),
+    });
+    fill_layer_rect(&mut doc, "base", RectI32::new(0, 0, 64, 64), [240, 240, 180, 255]);
+    fill_layer_rect(&mut doc, "top", RectI32::new(0, 0, 64, 64), [0, 0, 255, 255]);
+    let _ = renderer.sync_document(&mut doc, None);
+    let (_, _, rgba) = renderer
+        .render_document_flattened(&doc, None, &FlattenOptions::default())
+        .expect("flatten BlendMode::Color");
+    let px = pixel_at(&rgba, 64, 32, 32);
+    // Expected: set_lum([0,0,1], lum([240/255, 240/255, 180/255])) -> blue reaches 255 cleanly!
+    let base_l = 0.3 * (240.0 / 255.0) + 0.59 * (240.0 / 255.0) + 0.11 * (180.0 / 255.0);
+    let d = base_l - 0.11;
+    let exp = clip_color_cpu([d, d, 1.0 + d]);
+    let exp_u8 = [
+        (exp[0] * 255.0).round() as i32,
+        (exp[1] * 255.0).round() as i32,
+        (exp[2] * 255.0).round() as i32,
+    ];
+    assert!(
+        (px[0] as i32 - exp_u8[0]).abs() <= 2
+            && (px[1] as i32 - exp_u8[1]).abs() <= 2
+            && (px[2] as i32 - exp_u8[2]).abs() <= 2
+            && px[3] == 255,
+        "GPU BlendMode::Color must match clip_color_cpu: got {px:?}, expected {exp_u8:?}"
+    );
+}
+
+/// Regression Test 5: `CompositorTargets` lazy allocation allocates only 1 surface (`final_scene`)
+/// on a 1-layer blank canvas (instead of 14 eager full-viewport Rgba16Float targets), and
+/// `export_targets` is immediately freed after `render_document_flattened` & `render_layer_thumbnail_gpu`.
+#[test]
+fn test_dx12_compositor_targets_lazy_allocation_and_export_cleanup() {
+    let _dx12_guard = crate::lock_dx12_test();
+    let Some(mut renderer) = try_headless_renderer(1024, 1024) else {
+        return;
+    };
+
+    // Immediately after startup: ONLY `final_scene` is allocated (1 surface, not 14!)
+    assert_eq!(
+        renderer.compositor().targets_allocated_surface_count(),
+        1,
+        "Fresh WgpuCompositor must lazily allocate ONLY final_scene (1 surface)"
+    );
+    let startup_vram = renderer.compositor().targets_allocated_vram_bytes();
+    // 1024×1024 Rgba16Float = 8 MB (14 eager surfaces would be 112+ MB!)
+    assert!(
+        startup_vram <= 16 * 1024 * 1024,
+        "Startup compositor VRAM at 1024x1024 must be minimal (~8 MB), got {startup_vram} bytes"
+    );
+
+    // Render a 1-layer blank canvas frame: must STILL allocate only 1 surface!
+    let doc = make_empty_doc("doc-blank-lazy", 1024, 1024);
+    let vp = ViewportRect {
+        x_px: 0,
+        y_px: 0,
+        width_px: 1024,
+        height_px: 1024,
+        dpr: 1.0,
+    };
+    let cam = CameraState {
+        pan_x: 512.0,
+        pan_y: 512.0,
+        zoom: 1.0,
+        ..CameraState::default()
+    };
+    let _ = renderer.render_document_frame(
+        &doc,
+        None,
+        &CompositorDisplayConfig::default(),
+        &vp,
+        &cam,
+        &[],
+        false,
+        false,
+        &CursorConfig::default(),
+        None,
+        true,
+    );
+    assert_eq!(
+        renderer.compositor().targets_allocated_surface_count(),
+        1,
+        "1-layer blank canvas must NOT trigger allocation of optional compositor targets"
+    );
+    assert!(
+        !renderer.compositor().has_export_targets(),
+        "export_targets must be None before export"
+    );
+
+    // Run flattened export -> export_targets MUST be dropped after completion (zero permanent leak!)
+    let (ew, eh, _) = renderer
+        .render_document_flattened(&doc, None, &FlattenOptions::default())
+        .expect("flatten blank doc");
+    assert_eq!((ew, eh), (1024, 1024));
+    assert!(
+        !renderer.compositor().has_export_targets(),
+        "export_targets MUST be freed immediately after render_document_flattened!"
+    );
+
+    // Run layer thumbnail export -> export_targets MUST also be dropped after completion!
+    let mut thumb_doc = make_empty_doc("doc-thumb-lazy", 512, 512);
+    thumb_doc.layers.push(LayerNode {
+        meta: LayerNodeMeta::new_raster("l1", "Layer 1"),
+        grid: SparseLayerGrid::new(TileFormat::Color32Bit),
+    });
+    fill_layer_rect(&mut thumb_doc, "l1", RectI32::new(0, 0, 256, 256), [200, 100, 50, 255]);
+    let _ = renderer.sync_document(&mut thumb_doc, None);
+    let (tw, th, _) = renderer
+        .render_layer_thumbnail_gpu(&thumb_doc, "l1", None, 64)
+        .expect("render layer thumbnail");
+    assert_eq!((tw, th), (64, 64));
+    assert!(
+        !renderer.compositor().has_export_targets(),
+        "export_targets MUST be freed immediately after render_layer_thumbnail_gpu!"
+    );
 }

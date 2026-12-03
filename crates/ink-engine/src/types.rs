@@ -341,6 +341,7 @@ pub enum NativeNavEvent {
         phys_x: f32,
         phys_y: f32,
         phase: u8, // 1=down, 2=move, 3=up
+        shift_held: bool,
         timestamp_ms: f64,
     },
 }
@@ -493,6 +494,10 @@ pub enum EngineCommand {
     RemoteNotifyTileDelta {
         layer_id: String,
     },
+    /// Toggles whether `EngineEvent::StrokeCommitted` includes the full `points` array
+    /// (enabled only when multiplayer collaboration is connected, avoiding per-stroke cloning &
+    /// JSON serialization overhead during solo sketching).
+    SetCollabPointsEnabled(bool),
     /// Requests a graceful shutdown of the engine thread.
     Shutdown,
 }
@@ -529,6 +534,8 @@ pub struct EngineDiagnostics {
     pub stack_cache_hits: u64,
     #[serde(default)]
     pub stack_cache_rebuilds: u64,
+    #[serde(default)]
+    pub is_idle: bool,
 }
 
 impl Default for EngineDiagnostics {
@@ -556,6 +563,7 @@ impl Default for EngineDiagnostics {
             gpu_tiles_capacity: 0,
             stack_cache_hits: 0,
             stack_cache_rebuilds: 0,
+            is_idle: true,
         }
     }
 }
@@ -612,9 +620,13 @@ pub enum EngineEvent {
         doc_id: String,
         selection: crate::selection::SelectionMetaSnapshot,
     },
+    /// Emitted after OS DPI/display changes or window restore from minimize so the host UI
+    /// re-measures physical viewport cutout bounds and occlusion rects even if CSS size is unchanged.
+    ViewportInvalidated,
 }
 
 /// Raw GPU surface target accepted by `ink-engine` without depending on Tauri/wry/WinUI.
+#[derive(Clone)]
 pub enum SurfaceTarget {
     /// Windows DirectComposition `IDCompositionVisual` raw COM pointer (`*mut c_void`).
     ///

@@ -76,8 +76,13 @@ export const ColorPanel: React.FC<ColorPanelProps> = ({
     activeTab === 'slider' ? 'slider' : 'wheel'
   );
 
+  const safePrimaryColor =
+    typeof primaryColor === 'string' && primaryColor.trim().length > 0 ? primaryColor : '#000000';
+  const safeSecondaryColor =
+    typeof secondaryColor === 'string' && secondaryColor.trim().length > 0 ? secondaryColor : '#ffffff';
+
   const [activeTarget, setActiveTarget] = useState<'primary' | 'secondary'>('primary');
-  const activeColor = activeTarget === 'primary' ? primaryColor : secondaryColor;
+  const activeColor = activeTarget === 'primary' ? safePrimaryColor : safeSecondaryColor;
   const isMonoCanvas = colorMode === 'grayscale' || colorMode === 'monochrome';
 
   // Local hex draft so partial edits type cleanly

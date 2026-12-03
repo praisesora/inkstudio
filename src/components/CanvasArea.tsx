@@ -66,8 +66,11 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
 
   const isResizeCanvasOpen = useUiStore((s) => s.isResizeCanvasModalOpen);
   const activeEditTarget = useDocumentStore((s) => s.activeEditTarget);
+  const palettesHidden = useWorkspaceStore((s) => s.palettesHidden);
 
-  const activeLayer = layers.find((l) => l.id === activeLayerId);
+  const activeLayer = Array.isArray(layers)
+    ? layers.find((l) => l.id === activeLayerId)
+    : undefined;
   const isMaskMode = activeEditTarget === 'mask' && Boolean(activeLayer?.hasMask || activeLayer?.maskCanvas);
 
   // Dynamic cursor dimensions according to brush tip shape, aspect ratio, and thickness
@@ -95,7 +98,6 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
   const {
     nativeActive,
     nativeStrokeOwned,
-    diagnostics: nativeDiagnostics,
     onClearNativeCanvas,
   } = useNativeEngineViewport({
     viewportRef,
@@ -135,6 +137,7 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
     cursorWidth,
     cursorHeight,
     totalAngleDeg,
+    liveResizePreview,
     cursorConfigRef,
     lastPointerPosRef,
     cursorRingRef,
@@ -275,8 +278,6 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
     );
   }
 
-  const palettesHidden = useWorkspaceStore((s) => s.palettesHidden);
-
   const showFloatingPill =
     !palettesHidden &&
     !isResizeCanvasOpen &&
@@ -404,12 +405,12 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
         thicknessRatio={thicknessRatio}
         tipOutline={tipOutline}
         isResizingBrush={isResizingBrush}
+        liveResizePreview={liveResizePreview}
         resizePreviewX={resizePreviewX}
         resizePreviewY={resizePreviewY}
         quickPalettePos={quickPalettePos}
         setQuickPalettePos={setQuickPalettePos}
         nativeCanvasActive={nativeActive}
-        nativeDiagnostics={nativeDiagnostics}
         onClearNativeCanvas={onClearNativeCanvas}
       />
     </main>

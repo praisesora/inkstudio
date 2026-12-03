@@ -170,10 +170,10 @@ function packFrameIndices(indices: number[]): Uint8Array {
 
 /**
  * Packs a batch of timelapse frames into the binary format expected by Rust `timelapse_write_frames_batch`:
- * `[count: u32 LE] ([frameIndex: u32 LE][extCode: u8 (0=webp, 1=jpg)][dataLen: u32 LE][data])*`
+ * `[count: u32 LE] ([frameIndex: u32 LE][extCode: u8 (0=webp, 1=jpg, 2=png)][dataLen: u32 LE][data])*`
  */
 export function packTimelapseFrameBatch(
-  entries: Array<{ index: number; ext: 'webp' | 'jpg'; bytes: Uint8Array }>
+  entries: Array<{ index: number; ext: 'webp' | 'jpg' | 'png'; bytes: Uint8Array }>
 ): Uint8Array {
   let total = 4;
   for (const e of entries) {
@@ -185,7 +185,7 @@ export function packTimelapseFrameBatch(
   let offset = 4;
   for (const e of entries) {
     view.setUint32(offset, e.index >>> 0, true);
-    out[offset + 4] = e.ext === 'jpg' ? 1 : 0;
+    out[offset + 4] = e.ext === 'png' ? 2 : e.ext === 'jpg' ? 1 : 0;
     view.setUint32(offset + 5, e.bytes.byteLength >>> 0, true);
     offset += 9;
     out.set(e.bytes, offset);
@@ -904,7 +904,12 @@ export class TimelapseRecorderManager {
           timestamp: pf.timestamp || fallbackFm?.timestamp || 0,
           width: pf.width || fallbackFm?.width || fallbackW,
           height: pf.height || fallbackFm?.height || fallbackH,
-          mimeType: pf.mimeType === 'image/jpeg' ? 'image/jpeg' : 'image/webp',
+          mimeType:
+            pf.mimeType === 'image/png'
+              ? 'image/png'
+              : pf.mimeType === 'image/jpeg'
+                ? 'image/jpeg'
+                : 'image/webp',
           bytes,
           offloadedToDisk: true,
           captureArea: pf.captureArea,
@@ -958,9 +963,14 @@ export class TimelapseRecorderManager {
   ): Promise<void> {
     const total = validFrames.length;
     const normalized = validFrames.map((f, seqIdx) => {
-      const mimeType: 'image/webp' | 'image/jpeg' =
-        f.mimeType === 'image/jpeg' ? 'image/jpeg' : 'image/webp';
-      const ext: 'webp' | 'jpg' = mimeType === 'image/jpeg' ? 'jpg' : 'webp';
+      const mimeType: 'image/webp' | 'image/jpeg' | 'image/png' =
+        f.mimeType === 'image/png'
+          ? 'image/png'
+          : f.mimeType === 'image/jpeg'
+            ? 'image/jpeg'
+            : 'image/webp';
+      const ext: 'webp' | 'jpg' | 'png' =
+        mimeType === 'image/png' ? 'png' : mimeType === 'image/jpeg' ? 'jpg' : 'webp';
       return {
         index: seqIdx,
         timestamp: Number.isFinite(f.timestamp) ? f.timestamp : 0,
@@ -1602,7 +1612,12 @@ export class TimelapseRecorderManager {
         let body: Uint8Array;
         const headers: Record<string, string> = {
           'x-session-id': encodeURIComponent(sess.recordingId),
-          'x-ext': refFrame.mimeType === 'image/webp' ? 'webp' : 'jpg',
+          'x-ext':
+            refFrame.mimeType === 'image/png'
+              ? 'png'
+              : refFrame.mimeType === 'image/webp'
+                ? 'webp'
+                : 'jpg',
           'x-fps': String(fps),
           'x-width': String(targetDims.width),
           'x-height': String(targetDims.height),
@@ -1739,6 +1754,7 @@ export class TimelapseRecorderManager {
     recorder.start();
     const frameIntervalMs = Math.max(16, Math.round(1000 / fps));
     let lastDrawnSrcIdx = -1;
+    let blob: Blob;
 
     try {
       for (let i = 0; i < sampledIndices.length; i++) {
@@ -1757,6 +1773,20 @@ export class TimelapseRecorderManager {
         onProgress?.((i + 1) / sampledIndices.length);
         await new Promise((r) => setTimeout(r, frameIntervalMs));
       }
+      if (recorder.state !== 'inactive') {
+        recorder.stop();
+      }
+      blob = await stoppedPromise;
+    } catch (err) {
+      try {
+        if (recorder.state !== 'inactive') {
+          recorder.stop();
+        }
+      } catch {
+        // Ignore stop errors during failure unwind
+      }
+      void stoppedPromise.catch(() => {});
+      throw err;
     } finally {
       for (const item of decodedCache.values()) {
         if ('close' in item && typeof item.close === 'function') {
@@ -1764,11 +1794,14 @@ export class TimelapseRecorderManager {
         }
       }
       decodedCache.clear();
+      stream.getTracks().forEach((t) => {
+        try {
+          t.stop();
+        } catch {
+          // Ignore track stop errors
+        }
+      });
     }
-
-    recorder.stop();
-    const blob = await stoppedPromise;
-    stream.getTracks().forEach((t) => t.stop());
 
     return {
       blob,

@@ -139,6 +139,15 @@ impl TileData {
         }
     }
 
+    /// Returns the solid `Rgba16Float` half-float bit pattern if this tile is stored as `SolidColor`.
+    #[inline]
+    pub fn solid_rgba16f(&self) -> Option<[u16; 4]> {
+        match self.storage {
+            TileStorage::SolidColor { rgba16f, .. } => Some(rgba16f),
+            _ => None,
+        }
+    }
+
     /// Returns true if stored in L2 LZ4-compressed RAM.
     #[inline]
     pub fn is_compressed_lz4(&self) -> bool {
@@ -283,8 +292,12 @@ impl TileData {
     /// Demotes a `Raw` tile in-place to L2 `CompressedLz4` RAM (or `SolidColor` if uniform).
     /// Returns bytes freed in CPU RAM.
     pub fn demote_to_lz4(&mut self) -> usize {
+        let before_ram = self.ram_bytes();
+        if before_ram == 0 {
+            return 0;
+        }
         if self.try_compact_solid() {
-            return self.format.byte_size();
+            return before_ram.saturating_sub(self.ram_bytes());
         }
         let TileStorage::Raw(raw) = &self.storage else {
             return 0;
@@ -301,6 +314,116 @@ impl TileData {
         } else {
             0
         }
+    }
+
+    /// Builds a demoted L2 `CompressedLz4` (or `SolidColor`) copy of this tile WITHOUT cloning
+    /// the raw pixel buffer first, returning `(new_tile, bytes_freed)` if RAM actually shrinks.
+    pub fn to_demoted_lz4(&self) -> Option<(TileData, usize)> {
+        let before_ram = self.ram_bytes();
+        if before_ram == 0 {
+            return None;
+        }
+        let TileStorage::Raw(raw) = &self.storage else {
+            return None;
+        };
+        if self.kind == TileKind::Mask {
+            if let Some(&first) = raw.first() {
+                if raw.iter().all(|&b| b == first) {
+                    let rgba8 = [first, first, first, 255];
+                    return Some((
+                        TileData {
+                            format: self.format,
+                            kind: self.kind,
+                            storage: TileStorage::SolidColor {
+                                rgba8,
+                                rgba16f: rgba8_pixel_to_f16(rgba8),
+                            },
+                            version: self.version,
+                            remote_epoch: self.remote_epoch,
+                            last_access_seq: self.last_access_seq,
+                        },
+                        before_ram,
+                    ));
+                }
+            }
+        } else if let Some((rgba8, rgba16f)) = detect_solid_color(self.format, raw) {
+            return Some((
+                TileData {
+                    format: self.format,
+                    kind: self.kind,
+                    storage: TileStorage::SolidColor { rgba8, rgba16f },
+                    version: self.version,
+                    remote_epoch: self.remote_epoch,
+                    last_access_seq: self.last_access_seq,
+                },
+                before_ram,
+            ));
+        }
+
+        let old_len = raw.len();
+        let compressed = lz4_flex::block::compress(raw);
+        if compressed.len() < old_len {
+            let freed = old_len - compressed.len();
+            Some((
+                TileData {
+                    format: self.format,
+                    kind: self.kind,
+                    storage: TileStorage::CompressedLz4 {
+                        compressed,
+                        uncompressed_len: old_len as u32,
+                    },
+                    version: self.version,
+                    remote_epoch: self.remote_epoch,
+                    last_access_seq: self.last_access_seq,
+                },
+                freed,
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// Builds a demoted L3 `PagedToDisk` copy of this tile WITHOUT cloning via `Arc::make_mut`,
+    /// returning `Ok(Some((new_tile, bytes_freed)))` if paged out.
+    pub fn to_demoted_disk(
+        &self,
+        session_id: &str,
+        layer_key: &str,
+        coord: TileCoord,
+        scratch: &dyn ScratchBackend,
+    ) -> Result<Option<(TileData, usize)>, String> {
+        if self.is_solid() || self.is_paged_to_disk() {
+            return Ok(None);
+        }
+        let old_ram = self.ram_bytes();
+        let raw = self.materialize_raw(Some(scratch))?;
+        let uncompressed_len = raw.len() as u32;
+        scratch.write_tiles(
+            session_id,
+            vec![crate::memory::ScratchTileWrite {
+                layer_key: layer_key.to_string(),
+                tx: coord.tx,
+                ty: coord.ty,
+                data: raw,
+            }],
+        )?;
+        Ok(Some((
+            TileData {
+                format: self.format,
+                kind: self.kind,
+                storage: TileStorage::PagedToDisk {
+                    session_id: session_id.to_string(),
+                    layer_key: layer_key.to_string(),
+                    tx: coord.tx,
+                    ty: coord.ty,
+                    uncompressed_len,
+                },
+                version: self.version,
+                remote_epoch: self.remote_epoch,
+                last_access_seq: self.last_access_seq,
+            },
+            old_ram,
+        )))
     }
 
     /// Demotes a `Raw` or `CompressedLz4` tile to L3 `PagedToDisk` via `scratch`.
@@ -364,6 +487,141 @@ impl TileData {
             128,
             dither,
         ))
+    }
+
+    /// Writes this tile's 524,288-byte `Rgba16Float` pixel payload into `out_16f` reusing
+    /// caller-owned scratch buffers (zero 512 KB heap allocation per uploaded tile!).
+    pub fn write_rgba16f_into(
+        &self,
+        scratch: Option<&dyn ScratchBackend>,
+        out_16f: &mut Vec<u8>,
+        tmp_rgba8: &mut Vec<u8>,
+    ) -> Result<(), String> {
+        out_16f.resize(BYTES_16F, 0);
+        if let TileStorage::SolidColor { rgba16f, .. } = self.storage {
+            let mut px = [0u8; 8];
+            px[0..2].copy_from_slice(&rgba16f[0].to_le_bytes());
+            px[2..4].copy_from_slice(&rgba16f[1].to_le_bytes());
+            px[4..6].copy_from_slice(&rgba16f[2].to_le_bytes());
+            px[6..8].copy_from_slice(&rgba16f[3].to_le_bytes());
+            for chunk in out_16f.chunks_exact_mut(8) {
+                chunk.copy_from_slice(&px);
+            }
+            return Ok(());
+        }
+
+        let owned_raw: Vec<u8>;
+        let raw: &[u8] = match &self.storage {
+            TileStorage::Raw(v) => v.as_slice(),
+            _ => {
+                owned_raw = self.materialize_raw(scratch)?;
+                &owned_raw
+            }
+        };
+
+        if self.kind == TileKind::Mask {
+            tmp_rgba8.resize(BYTES_32BIT, 0);
+            unpack_mask8_to_rgba8(raw, tmp_rgba8);
+            super::format::rgba8_to_rgba16f(tmp_rgba8, out_16f);
+            return Ok(());
+        }
+
+        match self.format {
+            TileFormat::Rgba16Float => {
+                out_16f.copy_from_slice(raw);
+            }
+            TileFormat::Color32Bit => {
+                super::format::rgba8_to_rgba16f(raw, out_16f);
+            }
+            TileFormat::Monochrome1Bit => {
+                tmp_rgba8.resize(BYTES_32BIT, 0);
+                super::format::unpack_1bit_to_rgba8(
+                    raw,
+                    tmp_rgba8,
+                    [0, 0, 0, 255],
+                    [0, 0, 0, 0],
+                );
+                super::format::rgba8_to_rgba16f(tmp_rgba8, out_16f);
+            }
+            TileFormat::Grayscale8Bit => {
+                tmp_rgba8.resize(BYTES_32BIT, 0);
+                super::format::unpack_8bit_to_rgba8(raw, tmp_rgba8);
+                super::format::rgba8_to_rgba16f(tmp_rgba8, out_16f);
+            }
+            TileFormat::Height16Float => {
+                let converted = convert_tile_bytes(
+                    raw,
+                    self.format,
+                    TileFormat::Rgba16Float,
+                    128,
+                    false,
+                );
+                out_16f.copy_from_slice(&converted);
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes this tile's 65,536-byte `R8Unorm` mask payload into `out_mask8` reusing `out_mask8`.
+    pub fn write_mask8_into(
+        &self,
+        scratch: Option<&dyn ScratchBackend>,
+        out_mask8: &mut Vec<u8>,
+    ) -> Result<(), String> {
+        let len = self.format.byte_size();
+        out_mask8.resize(len, 0);
+        match &self.storage {
+            TileStorage::SolidColor { rgba8, .. } => {
+                out_mask8.fill(rgba8[0]);
+                Ok(())
+            }
+            TileStorage::Raw(v) => {
+                out_mask8.copy_from_slice(v);
+                Ok(())
+            }
+            _ => {
+                let raw = self.materialize_raw(scratch)?;
+                out_mask8.copy_from_slice(&raw);
+                Ok(())
+            }
+        }
+    }
+
+    /// Writes this tile's 131,072-byte `R16Float` impasto height payload into `out_r16f`.
+    pub fn write_r16f_into(
+        &self,
+        scratch: Option<&dyn ScratchBackend>,
+        out_r16f: &mut Vec<u8>,
+    ) -> Result<(), String> {
+        out_r16f.resize(super::BYTES_R16F, 0);
+        if let TileStorage::SolidColor { rgba16f, .. } = self.storage {
+            let px = rgba16f[0].to_le_bytes();
+            for chunk in out_r16f.chunks_exact_mut(2) {
+                chunk.copy_from_slice(&px);
+            }
+            return Ok(());
+        }
+        let owned_raw: Vec<u8>;
+        let raw: &[u8] = match &self.storage {
+            TileStorage::Raw(v) => v.as_slice(),
+            _ => {
+                owned_raw = self.materialize_raw(scratch)?;
+                &owned_raw
+            }
+        };
+        if self.format == TileFormat::Height16Float {
+            out_r16f.copy_from_slice(raw);
+            return Ok(());
+        }
+        let converted = convert_tile_bytes(
+            raw,
+            self.format,
+            TileFormat::Height16Float,
+            128,
+            false,
+        );
+        out_r16f.copy_from_slice(&converted);
+        Ok(())
     }
 
     /// Materializes this tile as 524,288-byte `Rgba16Float` for lossless GPU atlas upload.

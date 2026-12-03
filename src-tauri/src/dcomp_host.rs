@@ -36,6 +36,7 @@ mod imp {
     use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
     use windows::Win32::Graphics::DirectComposition::{
         DCompositionCreateDevice2, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+        DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, DCOMPOSITION_BORDER_MODE_HARD,
     };
     use windows_core::{IUnknown, Interface};
 
@@ -46,6 +47,7 @@ mod imp {
         canvas_visual: IDCompositionVisual,
         webview_visual: Option<IDCompositionVisual>,
         last_rect: (i32, i32, u32, u32, bool),
+        staged_rect: Option<(i32, i32, u32, u32, bool)>,
     }
 
     pub struct DCompHost {
@@ -93,6 +95,13 @@ mod imp {
                     .AddVisual(&canvas_visual, false, None)
                     .map_err(|e| format!("AddVisual(canvas) failed: {e}"))?;
 
+                // Enforce hard clip edges and 1:1 physical-pixel presentation with zero
+                // soft-border antialiasing seams or bilinear resampling blur.
+                let _ = canvas_visual.SetBorderMode(DCOMPOSITION_BORDER_MODE_HARD);
+                let _ = canvas_visual.SetBitmapInterpolationMode(
+                    DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                );
+
                 // Start hidden/clipped to 0x0 until React reports an active document viewport.
                 let empty_clip = D2D_RECT_F {
                     left: 0.0,
@@ -115,6 +124,7 @@ mod imp {
                         canvas_visual,
                         webview_visual: None,
                         last_rect: (0, 0, 0, 0, false),
+                        staged_rect: None,
                     }),
                 })
             }
@@ -177,6 +187,34 @@ mod imp {
             Ok(guard.canvas_visual.as_raw())
         }
 
+        /// Stages a canvas viewport offset/clip update to be applied and committed atomically
+        /// on the render thread when `commit()` runs after `wgpu::Surface::configure()` / frame
+        /// presentation, so the DirectComposition clip rect never updates ahead of DXGI swapchain
+        /// buffers. Hiding (`visible == false` or empty rect) is committed immediately.
+        pub fn stage_canvas_viewport(
+            &self,
+            x_px: i32,
+            y_px: i32,
+            width_px: u32,
+            height_px: u32,
+            visible: bool,
+        ) -> Result<(), String> {
+            if !visible || width_px == 0 || height_px == 0 {
+                return self.set_canvas_viewport(0, 0, 0, 0, false);
+            }
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| "DirectComposition host mutex poisoned".to_string())?;
+            let next = (x_px, y_px, width_px, height_px, visible);
+            if guard.last_rect == next {
+                guard.staged_rect = None;
+                return Ok(());
+            }
+            guard.staged_rect = Some(next);
+            Ok(())
+        }
+
         /// Positions and clips `canvas_visual` to the physical client-pixel viewport cutout
         /// and commits the DirectComposition batch immediately.
         pub fn set_canvas_viewport(
@@ -191,12 +229,28 @@ mod imp {
                 .inner
                 .lock()
                 .map_err(|_| "DirectComposition host mutex poisoned".to_string())?;
+            guard.staged_rect = None;
 
             let next = (x_px, y_px, width_px, height_px, visible);
             if guard.last_rect == next {
                 return Ok(());
             }
 
+            Self::apply_rect_locked(&mut guard, next)?;
+            unsafe {
+                guard
+                    .device
+                    .Commit()
+                    .map_err(|e| format!("IDCompositionDevice::Commit failed: {e}"))?;
+            }
+            Ok(())
+        }
+
+        fn apply_rect_locked(
+            guard: &mut DCompInner,
+            next: (i32, i32, u32, u32, bool),
+        ) -> Result<(), String> {
+            let (x_px, y_px, width_px, height_px, visible) = next;
             let clip = if visible && width_px > 0 && height_px > 0 {
                 D2D_RECT_F {
                     left: 0.0,
@@ -226,21 +280,21 @@ mod imp {
                     .canvas_visual
                     .SetClip2(&clip)
                     .map_err(|e| format!("SetClip2 failed: {e}"))?;
-                guard
-                    .device
-                    .Commit()
-                    .map_err(|e| format!("IDCompositionDevice::Commit failed: {e}"))?;
             }
-
             guard.last_rect = next;
             Ok(())
         }
 
-        /// Commits pending DirectComposition updates (REQUIRED immediately after
-        /// `wgpu::Surface::configure`, because `wgpu-hal` calls `IDCompositionVisual::SetContent`
-        /// without committing the caller's `IDCompositionDevice`).
+        /// Applies any staged viewport offset/clip and commits pending DirectComposition updates
+        /// (REQUIRED immediately after `wgpu::Surface::configure`, because `wgpu-hal` calls
+        /// `IDCompositionVisual::SetContent` without committing the caller's `IDCompositionDevice`).
         pub fn commit(&self) {
-            if let Ok(guard) = self.inner.lock() {
+            if let Ok(mut guard) = self.inner.lock() {
+                if let Some(staged) = guard.staged_rect.take() {
+                    if guard.last_rect != staged {
+                        let _ = Self::apply_rect_locked(&mut guard, staged);
+                    }
+                }
                 unsafe {
                     let _ = guard.device.Commit();
                 }
@@ -430,6 +484,47 @@ mod imp {
                     "Expected at least 1 presented DirectComposition frame, got {}",
                     diag.total_frames_rendered
                 );
+
+                // Exercise DPI changes (1.0, 1.25, 1.5, 2.0), resize, 0x0 minimize guard,
+                // restore, and hide/show transitions without panic or device loss.
+                let transitions: &[(i32, i32, u32, u32, f32, bool)] = &[
+                    (16, 16, 288, 208, 1.25, true),
+                    (24, 18, 260, 190, 1.5, true),
+                    (0, 0, 0, 0, 1.5, false),       // Minimize / 0x0 guard
+                    (20, 12, 300, 220, 2.0, true),  // Restore at 2.0x DPR
+                    (20, 12, 300, 220, 1.0, false), // WelcomeScreen / Home hide
+                    (12, 12, 296, 216, 1.0, true),  // Return to workspace
+                ];
+                let frames_before = handle.diagnostics().total_frames_rendered;
+                for &(x, y, w, h, dpr, vis) in transitions {
+                    dcomp
+                        .set_canvas_viewport(x, y, w, h, vis)
+                        .expect("set_canvas_viewport transition");
+                    handle.send_command(EngineCommand::SetViewport(ViewportRect {
+                        x_px: x,
+                        y_px: y,
+                        width_px: w,
+                        height_px: h,
+                        dpr,
+                    }));
+                    handle.send_command(EngineCommand::SetVisible(vis));
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                let settle_deadline = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < settle_deadline {
+                    let d = handle.diagnostics();
+                    if d.total_frames_rendered > frames_before
+                        && d.swapchain_width == 296
+                        && d.swapchain_height == 216
+                    {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let after = handle.diagnostics();
+                assert_eq!(after.device_lost_recoveries, 0);
+                assert_eq!(after.swapchain_width, 296);
+                assert_eq!(after.swapchain_height, 216);
 
                 // Verify strict ordered shutdown: engine stops & drops Surface BEFORE DCompHost drops.
                 handle.shutdown();

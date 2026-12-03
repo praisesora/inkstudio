@@ -11,7 +11,7 @@ export const MIN_ZOOM = 0.01; // 1%
 export const MAX_ZOOM = 32.0; // 3200%
 
 /** Debounce window (ms) before committing high-frequency camera updates to React UI state. */
-export const NAV_STATE_COMMIT_DEBOUNCE_MS = 140;
+export const NAV_STATE_COMMIT_DEBOUNCE_MS = 120;
 
 /** Custom DOM event name dispatched on window whenever live camera transform changes. */
 export const CAMERA_CHANGE_EVENT = 'ink-camera-change';
@@ -457,11 +457,11 @@ export function useCanvasNavigation({
         broadcastCameraImmediate(source);
         commitNavStateImmediate();
       } else {
-        broadcastCameraImmediate(source);
+        scheduleCameraBroadcast(source);
         scheduleNavStateCommit();
       }
     },
-    [broadcastCameraImmediate, commitNavStateImmediate, scheduleNavStateCommit]
+    [broadcastCameraImmediate, commitNavStateImmediate, scheduleCameraBroadcast, scheduleNavStateCommit]
   );
 
   const setRotation = useCallback(

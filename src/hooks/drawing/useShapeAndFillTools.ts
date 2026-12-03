@@ -421,7 +421,9 @@ export function useShapeAndFillTools({
           cancelAnimationFrame(liquifyRafIdRef.current);
           liquifyRafIdRef.current = null;
         }
-        void nativeLiquifyCancel();
+        liquifyChainRef.current = liquifyChainRef.current
+          .then(() => nativeLiquifyCancel())
+          .catch(() => {});
       }
       if (prevTool !== curTool && curTool !== 'text' && curTool !== 'object') {
         if (textDragRef.current) {
@@ -459,6 +461,12 @@ export function useShapeAndFillTools({
       if (liquifyRafIdRef.current) {
         cancelAnimationFrame(liquifyRafIdRef.current);
         liquifyRafIdRef.current = null;
+      }
+      if (isLiquifyingRef.current) {
+        isLiquifyingRef.current = false;
+        liquifyChainRef.current = liquifyChainRef.current
+          .then(() => nativeLiquifyCancel())
+          .catch(() => {});
       }
     };
   }, [commitTextSession]);
@@ -525,15 +533,18 @@ export function useShapeAndFillTools({
             fromY: from.y,
             toX: to.x,
             toY: to.y,
-            mode: ls.mode,
-            size: ls.size,
-            strength: Math.max(0.01, Math.min(1, ls.strength / 100)),
-            hardness: Math.max(0, Math.min(1, ls.hardness / 100)),
             pressure: Math.max(0.05, Math.min(1, pressure || 1.0)),
-            usePressure: Boolean(ls.usePressure),
+            settings: {
+              mode: ls.mode,
+              size: ls.size,
+              strength: Math.max(0.01, Math.min(1, ls.strength / 100)),
+              hardness: Math.max(0, Math.min(1, ls.hardness / 100)),
+              usePressure: Boolean(ls.usePressure),
+              multiLayer: Boolean(ls.multiLayer),
+            },
           })
         )
-        .catch(() => {});
+        .catch((err) => console.warn('[Liquify] nativeLiquifyStepGpu failed:', err));
     },
     []
   );
@@ -610,8 +621,18 @@ export function useShapeAndFillTools({
 
       if (tool === 'liquify') {
         e.preventDefault();
-        flushPendingHistoryTasks?.();
         const isMulti = Boolean(liquifySettings.multiLayer);
+        if (
+          !isMulti &&
+          (!activeLayer ||
+            activeLayer.type !== 'raster' ||
+            activeLayer.locked ||
+            !isLayerEffectivelyVisible(activeLayer))
+        ) {
+          showToast?.(t('Select an unlocked, visible raster layer to use Liquify'));
+          return true;
+        }
+        flushPendingHistoryTasks?.();
         const targetIds = isMulti
           ? selectedLayerIds.length > 1
             ? selectedLayerIds
@@ -724,7 +745,7 @@ export function useShapeAndFillTools({
             closeGap: fillSettings.closeGap ?? 0,
             areaScale: fillSettings.areaScale ?? 0,
             antiAlias: fillSettings.antiAlias ?? true,
-            opacity: isTransparentInk ? 0 : Math.max(0, Math.min(1, fillSettings.opacity ?? 1)),
+            opacity: Math.max(0, Math.min(1, fillSettings.opacity ?? 1)),
             referMode: mapFillReferMode(fillSettings.method),
             layerId: targetLayerId,
           },
@@ -1082,7 +1103,7 @@ export function useShapeAndFillTools({
         const docId = documentStore.getActiveDocumentId();
         const isTransparentInk = useToolStore.getState().isTransparentColor;
         const fillColor = isTransparentInk ? '#00000000' : primaryColor;
-        const fillOpacity = isTransparentInk ? 0 : Math.max(0, Math.min(1, fillSettings.opacity ?? 1));
+        const fillOpacity = Math.max(0, Math.min(1, fillSettings.opacity ?? 1));
         const targetLayerId = activeLayerId;
 
         const opPromise =

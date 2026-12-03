@@ -76,7 +76,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
         discard;
     }}
 
-    // Optional folder/layer full-doc R8Unorm mask
+    // Optional folder/layer viewport-resolution R8Unorm mask
     if (u.flags.z != 0u) {{
         let doc_coord = phys_to_doc(in.pos.xy);
         if (
@@ -87,7 +87,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
         ) {{
             discard;
         }}
-        let mask_uv = clamp(doc_coord / max(vec2<f32>(1.0), u.doc_size), vec2<f32>(0.0), vec2<f32>(1.0));
+        let mask_uv = clamp(in.pos.xy / max(vec2<f32>(1.0), u.viewport_size_phys), vec2<f32>(0.0), vec2<f32>(1.0));
         let mask_val = textureSampleLevel(doc_mask_tex, linear_sampler, mask_uv, 0.0).r;
         src_a *= mask_val;
         if (src_a < 0.0005) {{
@@ -95,8 +95,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
         }}
     }}
 
-    // Optional continuous-alpha clip mask (clipping chain OR comic frame polygon mask)
-    if (u.flags.w != 0u) {{
+    // Optional continuous-alpha clip mask (flags.w == 1u: comic frame mask; 2u: hardware source-atop)
+    let clip_mode = u.flags.w;
+    if (clip_mode == 1u) {{
         let clip_a = textureLoad(clip_mask_tex, px_coord, 0).a;
         src_a *= clamp(clip_a, 0.0, 1.0);
         if (src_a < 0.0005) {{
@@ -118,8 +119,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
             cb = clamp(dst_premul.rgb / dst_premul.a, vec3<f32>(0.0), vec3<f32>(1.0));
         }}
         let blended = evaluate_blend_mode(cb, cs, blend_mode);
-        let dst_a = clamp(dst_premul.a, 0.0, 1.0);
-        cs = mix(cs, blended, dst_a);
+        if (clip_mode == 2u) {{
+            // Hardware source-atop multiplies output RGB by dst_a, so no src-outside-dst mix!
+            cs = blended;
+        }} else {{
+            let dst_a = clamp(dst_premul.a, 0.0, 1.0);
+            cs = mix(cs, blended, dst_a);
+        }}
     }}
 
     return vec4<f32>(cs * src_a, src_a);

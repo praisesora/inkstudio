@@ -818,6 +818,11 @@ fn native_engine_is_active() -> bool {
 }
 
 #[tauri::command]
+fn native_engine_is_stroke_active() -> bool {
+    native_engine::is_stroke_active()
+}
+
+#[tauri::command]
 fn native_engine_set_viewport(
     x_px: i32,
     y_px: i32,
@@ -951,14 +956,17 @@ fn native_engine_set_mask_mode(enabled: bool) {
 }
 
 #[tauri::command]
-fn native_engine_render_brush_preview(
+async fn native_engine_render_brush_preview(
     brush: ink_engine::NativeBrushConfig,
     width: u32,
     height: u32,
-) -> Result<String, String> {
-    let (w, h, rgba) = native_engine::render_brush_preview(brush, width, height)?;
-    let png = ink_engine::io::png_codec::encode_rgba8_to_png(w, h, &rgba)?;
-    Ok(ink_engine::io::png_codec::png_bytes_to_data_url(&png))
+) -> Result<tauri::ipc::Response, String> {
+    let (w, h, rgba) = tauri::async_runtime::spawn_blocking(move || {
+        native_engine::render_brush_preview(brush, width, height)
+    })
+    .await
+    .map_err(|e| format!("Brush preview worker failed: {e}"))??;
+    Ok(pack_rgba_ipc_response(w, h, rgba))
 }
 
 #[tauri::command]
@@ -975,7 +983,7 @@ fn native_engine_set_rulers(
 }
 
 #[tauri::command]
-fn native_engine_upload_brush_texture(req: tauri::ipc::Request<'_>) -> Result<(), String> {
+async fn native_engine_upload_brush_texture(req: tauri::ipc::Request<'_>) -> Result<(), String> {
     let headers = req.headers();
     let hash = headers
         .get("x-hash")
@@ -1010,13 +1018,28 @@ fn native_engine_upload_brush_texture(req: tauri::ipc::Request<'_>) -> Result<()
         tauri::ipc::InvokeBody::Raw(bytes) => bytes.clone(),
         _ => return Err("Expected raw binary body for brush texture upload".to_string()),
     };
-    native_engine::upload_brush_texture(hash, kind, is_png, width, height, data);
-    Ok(())
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        // Decode PNG on the blocking worker thread instead of stalling the DX12 render thread.
+        let (final_w, final_h, rgba8) = if is_png {
+            ink_engine::io::decode_png_rgba8(&data)?
+        } else {
+            (width, height, data)
+        };
+        native_engine::upload_brush_texture(hash, kind, false, final_w, final_h, rgba8);
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Brush texture upload worker failed: {e}"))?
 }
 
 #[tauri::command]
 fn native_engine_set_policy(policy: ink_engine::InteractionPolicy) {
     native_engine::set_policy(policy);
+}
+
+#[tauri::command]
+fn native_engine_set_collab_points_enabled(enabled: bool) {
+    native_engine::set_collab_points_enabled(enabled);
 }
 
 #[tauri::command]
@@ -1034,22 +1057,26 @@ fn native_engine_get_diagnostics() -> ink_engine::EngineDiagnostics {
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-fn native_engine_create_document(
+async fn native_engine_create_document(
     doc_id: String,
     name: String,
     dimensions: ink_engine::CanvasDimensions,
     color_mode: Option<ink_engine::CanvasColorMode>,
     background_hex: Option<String>,
     default_tone_frequency: Option<f32>,
-) -> ink_engine::DocumentMetaSnapshot {
-    native_docs::create_document(
-        doc_id,
-        name,
-        dimensions,
-        color_mode.unwrap_or(ink_engine::CanvasColorMode::Color),
-        background_hex.as_deref().unwrap_or("#ffffff"),
-        default_tone_frequency.unwrap_or(60.0),
-    )
+) -> Result<ink_engine::DocumentMetaSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        native_docs::create_document(
+            doc_id,
+            name,
+            dimensions,
+            color_mode.unwrap_or(ink_engine::CanvasColorMode::Color),
+            background_hex.as_deref().unwrap_or("#ffffff"),
+            default_tone_frequency.unwrap_or(60.0),
+        )
+    })
+    .await
+    .map_err(|e| format!("Create document worker failed: {e}"))
 }
 
 #[tauri::command]
@@ -1165,147 +1192,306 @@ async fn native_engine_save_ink_with_dialog(
 }
 
 #[tauri::command]
-fn native_engine_switch_document(doc_id: String) -> Result<ink_engine::DocumentMetaSnapshot, String> {
-    native_docs::switch_document(&doc_id)
+async fn native_engine_switch_document(
+    doc_id: String,
+) -> Result<ink_engine::DocumentMetaSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || native_docs::switch_document(&doc_id))
+        .await
+        .map_err(|e| format!("Switch document worker failed: {e}"))?
 }
 
 #[tauri::command]
-fn native_engine_close_document(doc_id: String) -> bool {
-    native_docs::close_document(&doc_id)
+async fn native_engine_close_document(doc_id: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || native_docs::close_document(&doc_id))
+        .await
+        .map_err(|e| format!("Close document worker failed: {e}"))
 }
 
 #[tauri::command]
-fn native_engine_get_document_state(
+async fn native_engine_get_document_state(
     doc_id: Option<String>,
-) -> Option<ink_engine::DocumentMetaSnapshot> {
-    native_docs::get_document_state(doc_id.as_deref())
+) -> Result<Option<ink_engine::DocumentMetaSnapshot>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        native_docs::get_document_state(doc_id.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Get document state worker failed: {e}"))
+}
+
+fn emit_doc_history(
+    app: &tauri::AppHandle,
+    doc_id: &str,
+    history: &ink_engine::HistoryStateSnapshot,
+) {
+    let _ = app.emit(
+        native_engine::EVENT_HISTORY,
+        native_engine::NativeHistoryEventPayload {
+            doc_id: doc_id.to_string(),
+            history: history.clone(),
+        },
+    );
 }
 
 #[tauri::command]
-fn native_engine_add_layer(
+async fn native_engine_set_active_layer(
+    doc_id: String,
+    layer_id: Option<String>,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        native_docs::set_active_layer(&doc_id, layer_id)
+    })
+    .await
+    .map_err(|e| format!("Set active layer worker failed: {e}"))?
+}
+
+#[tauri::command]
+async fn native_engine_sync_document_meta(
+    doc_id: String,
+    name: Option<String>,
+    perspective_ruler: Option<serde_json::Value>,
+    straight_ruler: Option<serde_json::Value>,
+    animation_timeline: Option<serde_json::Value>,
+    timelapse: Option<serde_json::Value>,
+    work_time_ms: Option<u64>,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        native_docs::sync_document_meta(
+            &doc_id,
+            name,
+            perspective_ruler,
+            straight_ruler,
+            animation_timeline,
+            timelapse,
+            work_time_ms,
+        )
+    })
+    .await
+    .map_err(|e| format!("Sync document meta worker failed: {e}"))?
+}
+
+#[tauri::command]
+async fn native_engine_add_layer(
+    app: tauri::AppHandle,
     doc_id: String,
     layer: ink_engine::LayerNodeMeta,
     insert_index: Option<usize>,
     record_history: Option<bool>,
 ) -> Result<ink_engine::DocumentMetaSnapshot, String> {
-    native_docs::add_layer(&doc_id, layer, insert_index, record_history.unwrap_or(true))
+    let rec = record_history.unwrap_or(true);
+    let doc_id_emit = doc_id.clone();
+    let snap = tauri::async_runtime::spawn_blocking(move || {
+        native_docs::add_layer(&doc_id, layer, insert_index, rec)
+    })
+    .await
+    .map_err(|e| format!("Add layer worker failed: {e}"))??;
+    if rec {
+        emit_doc_history(&app, &doc_id_emit, &snap.history);
+    }
+    Ok(snap)
 }
 
 #[tauri::command]
-fn native_engine_delete_layer(
+async fn native_engine_delete_layer(
+    app: tauri::AppHandle,
     doc_id: String,
     layer_id: String,
     record_history: Option<bool>,
 ) -> Result<ink_engine::DocumentMetaSnapshot, String> {
-    native_docs::delete_layer(&doc_id, &layer_id, record_history.unwrap_or(true))
+    let rec = record_history.unwrap_or(true);
+    let doc_id_emit = doc_id.clone();
+    let snap = tauri::async_runtime::spawn_blocking(move || {
+        native_docs::delete_layer(&doc_id, &layer_id, rec)
+    })
+    .await
+    .map_err(|e| format!("Delete layer worker failed: {e}"))??;
+    if rec {
+        emit_doc_history(&app, &doc_id_emit, &snap.history);
+    }
+    Ok(snap)
 }
 
 #[tauri::command]
-fn native_engine_duplicate_layer(
+async fn native_engine_duplicate_layer(
+    app: tauri::AppHandle,
     doc_id: String,
     source_layer_id: String,
     new_layer_id: String,
     record_history: Option<bool>,
 ) -> Result<ink_engine::DocumentMetaSnapshot, String> {
-    native_docs::duplicate_layer(
-        &doc_id,
-        &source_layer_id,
-        new_layer_id,
-        record_history.unwrap_or(true),
-    )
+    let rec = record_history.unwrap_or(true);
+    let doc_id_emit = doc_id.clone();
+    let snap = tauri::async_runtime::spawn_blocking(move || {
+        native_docs::duplicate_layer(&doc_id, &source_layer_id, new_layer_id, rec)
+    })
+    .await
+    .map_err(|e| format!("Duplicate layer worker failed: {e}"))??;
+    if rec {
+        emit_doc_history(&app, &doc_id_emit, &snap.history);
+    }
+    Ok(snap)
 }
 
 #[tauri::command]
-fn native_engine_reorder_layers(
+async fn native_engine_reorder_layers(
+    app: tauri::AppHandle,
     doc_id: String,
     ordered_ids: Vec<String>,
     parent_overrides: Option<std::collections::HashMap<String, Option<String>>>,
     record_history: Option<bool>,
 ) -> Result<ink_engine::DocumentMetaSnapshot, String> {
-    native_docs::reorder_layers(
-        &doc_id,
-        &ordered_ids,
-        parent_overrides.as_ref(),
-        record_history.unwrap_or(true),
-    )
+    let rec = record_history.unwrap_or(true);
+    let doc_id_emit = doc_id.clone();
+    let snap = tauri::async_runtime::spawn_blocking(move || {
+        native_docs::reorder_layers(&doc_id, &ordered_ids, parent_overrides.as_ref(), rec)
+    })
+    .await
+    .map_err(|e| format!("Reorder layers worker failed: {e}"))??;
+    if rec {
+        emit_doc_history(&app, &doc_id_emit, &snap.history);
+    }
+    Ok(snap)
 }
 
 #[tauri::command]
-fn native_engine_update_layer(
+async fn native_engine_update_layer(
+    app: tauri::AppHandle,
     doc_id: String,
     layer_id: String,
     patch: ink_engine::LayerPropsPatch,
 ) -> Result<ink_engine::DocumentMetaSnapshot, String> {
-    native_docs::update_layer(&doc_id, &layer_id, patch)
+    let rec = patch.record_history.unwrap_or(true);
+    let doc_id_emit = doc_id.clone();
+    let snap = tauri::async_runtime::spawn_blocking(move || {
+        native_docs::update_layer(&doc_id, &layer_id, patch)
+    })
+    .await
+    .map_err(|e| format!("Update layer worker failed: {e}"))??;
+    if rec {
+        emit_doc_history(&app, &doc_id_emit, &snap.history);
+    }
+    Ok(snap)
 }
 
 #[tauri::command]
-fn native_engine_sync_layers(
+async fn native_engine_sync_layers(
+    app: tauri::AppHandle,
     doc_id: String,
     layers: Vec<ink_engine::LayerNodeMeta>,
     active_layer_id: Option<String>,
+    record_history: Option<bool>,
+    history_label: Option<String>,
 ) -> Result<ink_engine::DocumentMetaSnapshot, String> {
-    native_docs::sync_layers(&doc_id, layers, active_layer_id)
+    let rec = record_history.unwrap_or(false);
+    let doc_id_emit = doc_id.clone();
+    let snap = tauri::async_runtime::spawn_blocking(move || {
+        native_docs::sync_layers(&doc_id, layers, active_layer_id, rec, history_label)
+    })
+    .await
+    .map_err(|e| format!("Sync layers worker failed: {e}"))??;
+    if rec {
+        emit_doc_history(&app, &doc_id_emit, &snap.history);
+    }
+    Ok(snap)
 }
 
 #[tauri::command]
-fn native_engine_clear_layer(
+async fn native_engine_clear_layer(
+    app: tauri::AppHandle,
     doc_id: String,
     layer_id: String,
     record_history: Option<bool>,
 ) -> Result<ink_engine::DocumentMetaSnapshot, String> {
-    native_docs::clear_layer(&doc_id, &layer_id, record_history.unwrap_or(true))
+    let rec = record_history.unwrap_or(true);
+    let doc_id_emit = doc_id.clone();
+    let snap = tauri::async_runtime::spawn_blocking(move || {
+        native_docs::clear_layer(&doc_id, &layer_id, rec)
+    })
+    .await
+    .map_err(|e| format!("Clear layer worker failed: {e}"))??;
+    if rec {
+        emit_doc_history(&app, &doc_id_emit, &snap.history);
+    }
+    Ok(snap)
 }
 
 #[tauri::command]
-fn native_engine_merge_down(
+async fn native_engine_merge_down(
+    app: tauri::AppHandle,
     doc_id: String,
     src_layer_id: String,
 ) -> Result<ink_engine::DocumentMetaSnapshot, String> {
-    native_docs::merge_down(&doc_id, &src_layer_id)
+    let doc_id_emit = doc_id.clone();
+    let snap = tauri::async_runtime::spawn_blocking(move || {
+        native_docs::merge_down(&doc_id, &src_layer_id)
+    })
+    .await
+    .map_err(|e| format!("Merge down worker failed: {e}"))??;
+    emit_doc_history(&app, &doc_id_emit, &snap.history);
+    Ok(snap)
 }
 
 #[tauri::command]
-fn native_engine_merge_folder(
+async fn native_engine_merge_folder(
+    app: tauri::AppHandle,
     doc_id: String,
     folder_id: String,
     new_layer_id: String,
 ) -> Result<ink_engine::DocumentMetaSnapshot, String> {
-    native_docs::merge_folder(&doc_id, &folder_id, new_layer_id)
+    let doc_id_emit = doc_id.clone();
+    let snap = tauri::async_runtime::spawn_blocking(move || {
+        native_docs::merge_folder(&doc_id, &folder_id, new_layer_id)
+    })
+    .await
+    .map_err(|e| format!("Merge folder worker failed: {e}"))??;
+    emit_doc_history(&app, &doc_id_emit, &snap.history);
+    Ok(snap)
 }
 
 #[tauri::command]
-fn native_engine_add_mask(
+async fn native_engine_add_mask(
+    app: tauri::AppHandle,
     doc_id: String,
     layer_id: String,
     default_value: Option<u8>,
     record_history: Option<bool>,
 ) -> Result<ink_engine::DocumentMetaSnapshot, String> {
-    native_docs::add_mask(
-        &doc_id,
-        &layer_id,
-        default_value.unwrap_or(255),
-        record_history.unwrap_or(true),
-    )
+    let rec = record_history.unwrap_or(true);
+    let doc_id_emit = doc_id.clone();
+    let snap = tauri::async_runtime::spawn_blocking(move || {
+        native_docs::add_mask(&doc_id, &layer_id, default_value.unwrap_or(255), rec)
+    })
+    .await
+    .map_err(|e| format!("Add mask worker failed: {e}"))??;
+    if rec {
+        emit_doc_history(&app, &doc_id_emit, &snap.history);
+    }
+    Ok(snap)
 }
 
 #[tauri::command]
-fn native_engine_remove_mask(
+async fn native_engine_remove_mask(
+    app: tauri::AppHandle,
     doc_id: String,
     layer_id: String,
     apply_to_raster: Option<bool>,
     record_history: Option<bool>,
 ) -> Result<ink_engine::DocumentMetaSnapshot, String> {
-    native_docs::remove_mask(
-        &doc_id,
-        &layer_id,
-        apply_to_raster.unwrap_or(false),
-        record_history.unwrap_or(true),
-    )
+    let rec = record_history.unwrap_or(true);
+    let doc_id_emit = doc_id.clone();
+    let snap = tauri::async_runtime::spawn_blocking(move || {
+        native_docs::remove_mask(&doc_id, &layer_id, apply_to_raster.unwrap_or(false), rec)
+    })
+    .await
+    .map_err(|e| format!("Remove mask worker failed: {e}"))??;
+    if rec {
+        emit_doc_history(&app, &doc_id_emit, &snap.history);
+    }
+    Ok(snap)
 }
 
 #[tauri::command]
-fn native_engine_resize_canvas(
+async fn native_engine_resize_canvas(
+    app: tauri::AppHandle,
     doc_id: String,
     dimensions: ink_engine::CanvasDimensions,
     offset_x: Option<i32>,
@@ -1314,19 +1500,30 @@ fn native_engine_resize_canvas(
     bg_hex: Option<String>,
     record_history: Option<bool>,
 ) -> Result<ink_engine::DocumentMetaSnapshot, String> {
-    native_docs::resize_canvas(
-        &doc_id,
-        dimensions,
-        offset_x.unwrap_or(0),
-        offset_y.unwrap_or(0),
-        scale_content.unwrap_or(false),
-        bg_hex.as_deref().unwrap_or("#ffffff"),
-        record_history.unwrap_or(true),
-    )
+    let rec = record_history.unwrap_or(true);
+    let doc_id_emit = doc_id.clone();
+    let snap = tauri::async_runtime::spawn_blocking(move || {
+        native_docs::resize_canvas(
+            &doc_id,
+            dimensions,
+            offset_x.unwrap_or(0),
+            offset_y.unwrap_or(0),
+            scale_content.unwrap_or(false),
+            bg_hex.as_deref().unwrap_or("#ffffff"),
+            rec,
+        )
+    })
+    .await
+    .map_err(|e| format!("Resize canvas worker failed: {e}"))??;
+    if rec {
+        emit_doc_history(&app, &doc_id_emit, &snap.history);
+    }
+    Ok(snap)
 }
 
 #[tauri::command]
 async fn native_engine_ingest_dirty_rect(
+    app: tauri::AppHandle,
     request: tauri::ipc::Request<'_>,
 ) -> Result<ink_engine::DocumentMetaSnapshot, String> {
     let doc_id = header_str(&request, "x-doc-id")?;
@@ -1344,7 +1541,8 @@ async fn native_engine_ingest_dirty_rect(
     let stroke_id = header_opt_str(&request, "x-stroke-id");
     let body = raw_body(&request)?.to_vec();
 
-    tokio::task::spawn_blocking(move || {
+    let doc_id_for_emit = doc_id.clone();
+    let snap = tokio::task::spawn_blocking(move || {
         native_docs::ingest_dirty_rect(
             &doc_id,
             &layer_id,
@@ -1359,46 +1557,69 @@ async fn native_engine_ingest_dirty_rect(
         )
     })
     .await
-    .map_err(|e| format!("Native dirty-rect ingest worker failed: {e}"))?
+    .map_err(|e| format!("Native dirty-rect ingest worker failed: {e}"))??;
+    if record_history {
+        emit_doc_history(&app, &doc_id_for_emit, &snap.history);
+    }
+    Ok(snap)
 }
 
 #[tauri::command]
-fn native_engine_undo(doc_id: String) -> Result<native_docs::NativeHistoryMutationResult, String> {
-    native_docs::undo(&doc_id)
+async fn native_engine_undo(
+    doc_id: String,
+) -> Result<native_docs::NativeHistoryMutationResult, String> {
+    tauri::async_runtime::spawn_blocking(move || native_docs::undo(&doc_id))
+        .await
+        .map_err(|e| format!("Undo worker failed: {e}"))?
 }
 
 #[tauri::command]
-fn native_engine_redo(doc_id: String) -> Result<native_docs::NativeHistoryMutationResult, String> {
-    native_docs::redo(&doc_id)
+async fn native_engine_redo(
+    doc_id: String,
+) -> Result<native_docs::NativeHistoryMutationResult, String> {
+    tauri::async_runtime::spawn_blocking(move || native_docs::redo(&doc_id))
+        .await
+        .map_err(|e| format!("Redo worker failed: {e}"))?
 }
 
 #[tauri::command]
-fn native_engine_jump_history(
+async fn native_engine_jump_history(
     doc_id: String,
     target_index: usize,
 ) -> Result<native_docs::NativeHistoryMutationResult, String> {
-    native_docs::jump_history(&doc_id, target_index)
+    tauri::async_runtime::spawn_blocking(move || native_docs::jump_history(&doc_id, target_index))
+        .await
+        .map_err(|e| format!("Jump history worker failed: {e}"))?
 }
 
 #[tauri::command]
-fn native_engine_selective_undo(
+async fn native_engine_selective_undo(
     doc_id: String,
     peer_id: Option<String>,
     stroke_id: Option<String>,
 ) -> Result<native_docs::NativeHistoryMutationResult, String> {
-    native_docs::selective_undo(&doc_id, peer_id.as_deref(), stroke_id.as_deref())
+    tauri::async_runtime::spawn_blocking(move || {
+        native_docs::selective_undo(&doc_id, peer_id.as_deref(), stroke_id.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Selective undo worker failed: {e}"))?
 }
 
 #[tauri::command]
-fn native_engine_selective_redo(
+async fn native_engine_selective_redo(
     doc_id: String,
     peer_id: Option<String>,
 ) -> Result<native_docs::NativeHistoryMutationResult, String> {
-    native_docs::selective_redo(&doc_id, peer_id.as_deref())
+    tauri::async_runtime::spawn_blocking(move || {
+        native_docs::selective_redo(&doc_id, peer_id.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Selective redo worker failed: {e}"))?
 }
 
 #[tauri::command]
-fn native_engine_push_history_meta(
+async fn native_engine_push_history_meta(
+    app: tauri::AppHandle,
     doc_id: String,
     action_type: String,
     label: String,
@@ -1406,44 +1627,69 @@ fn native_engine_push_history_meta(
     document_state_delta: Option<serde_json::Value>,
     coalesce_key: Option<String>,
 ) -> Result<ink_engine::HistoryStateSnapshot, String> {
-    native_docs::push_history_meta(
-        &doc_id,
-        action_type,
-        label,
-        layer_id,
-        document_state_delta,
-        coalesce_key,
-    )
+    let doc_id_emit = doc_id.clone();
+    let history = tauri::async_runtime::spawn_blocking(move || {
+        native_docs::push_history_meta(
+            &doc_id,
+            action_type,
+            label,
+            layer_id,
+            document_state_delta,
+            coalesce_key,
+        )
+    })
+    .await
+    .map_err(|e| format!("Push history meta worker failed: {e}"))??;
+    emit_doc_history(&app, &doc_id_emit, &history);
+    Ok(history)
 }
 
 #[tauri::command]
-fn native_engine_get_history(doc_id: String) -> Result<ink_engine::HistoryStateSnapshot, String> {
-    native_docs::get_history(&doc_id)
+async fn native_engine_get_history(
+    doc_id: String,
+) -> Result<ink_engine::HistoryStateSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || native_docs::get_history(&doc_id))
+        .await
+        .map_err(|e| format!("Get history worker failed: {e}"))?
 }
 
 #[tauri::command]
-fn native_engine_reset_history(
+async fn native_engine_reset_history(
+    app: tauri::AppHandle,
     doc_id: String,
     label: Option<String>,
 ) -> Result<ink_engine::HistoryStateSnapshot, String> {
-    native_docs::reset_history(&doc_id, label)
+    let doc_id_emit = doc_id.clone();
+    let history = tauri::async_runtime::spawn_blocking(move || {
+        native_docs::reset_history(&doc_id, label)
+    })
+    .await
+    .map_err(|e| format!("Reset history worker failed: {e}"))??;
+    emit_doc_history(&app, &doc_id_emit, &history);
+    Ok(history)
 }
 
 #[tauri::command]
-fn native_engine_get_memory_stats() -> ink_engine::MemoryStats {
-    native_docs::get_memory_stats()
+async fn native_engine_get_memory_stats() -> Result<ink_engine::MemoryStats, String> {
+    tauri::async_runtime::spawn_blocking(native_docs::get_memory_stats)
+        .await
+        .map_err(|e| format!("Get memory stats worker failed: {e}"))
 }
 
 #[tauri::command]
-fn native_engine_set_memory_budget(
+async fn native_engine_set_memory_budget(
     input: native_docs::NativeMemoryBudgetInput,
 ) -> Result<ink_engine::MemoryStats, String> {
-    native_docs::set_memory_budget(input)
+    tauri::async_runtime::spawn_blocking(move || native_docs::set_memory_budget(input))
+        .await
+        .map_err(|e| format!("Set memory budget worker failed: {e}"))?
 }
 
 #[tauri::command]
-fn native_engine_purge_memory() -> Result<ink_engine::MemoryStats, String> {
-    native_docs::purge_memory()
+async fn native_engine_purge_memory() -> Result<ink_engine::MemoryStats, String> {
+    tauri::async_runtime::spawn_blocking(native_docs::purge_memory)
+        .await
+        .map_err(|e| format!("Purge memory worker failed: {e}"))?
 }
 
 #[tauri::command]
@@ -1495,13 +1741,17 @@ async fn native_engine_recovery_restore(
 }
 
 #[tauri::command]
-fn os_hotkeys_sync(
+async fn os_hotkeys_sync(
     window: tauri::WebviewWindow,
     bindings: Vec<os_hotkeys::NativeOsHotkeyBinding>,
     recording: bool,
     on_event: tauri::ipc::Channel<os_hotkeys::NativeOsHotkeyEvent>,
 ) -> Result<os_hotkeys::OsHotkeyStatus, String> {
-    os_hotkeys::sync_os_hotkeys(&window, bindings, recording, on_event)
+    tauri::async_runtime::spawn_blocking(move || {
+        os_hotkeys::sync_os_hotkeys(&window, bindings, recording, on_event)
+    })
+    .await
+    .map_err(|e| format!("OS hotkeys sync worker failed: {e}"))?
 }
 
 #[tauri::command]
@@ -1765,6 +2015,7 @@ pub fn run() {
             tablet_stop_input,
             tablet_get_status,
             native_engine_is_active,
+            native_engine_is_stroke_active,
             native_engine_set_viewport,
             native_engine_set_occluded_rects,
             native_engine_set_document,
@@ -1785,6 +2036,7 @@ pub fn run() {
             native_engine_set_rulers,
             native_engine_upload_brush_texture,
             native_engine_set_policy,
+            native_engine_set_collab_points_enabled,
             native_engine_clear_canvas,
             native_engine_get_diagnostics,
             native_engine_create_document,
@@ -1795,6 +2047,8 @@ pub fn run() {
             native_engine_switch_document,
             native_engine_close_document,
             native_engine_get_document_state,
+            native_engine_set_active_layer,
+            native_engine_sync_document_meta,
             native_engine_add_layer,
             native_engine_delete_layer,
             native_engine_duplicate_layer,

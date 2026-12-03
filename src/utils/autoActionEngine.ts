@@ -354,7 +354,12 @@ export function exportAutoActionSetsJson(sets: AutoActionSet[]): string {
 }
 
 export function importAutoActionSetsJson(json: string): AutoActionSet[] {
-  const parsed = JSON.parse(json);
+  let parsed: any;
+  try {
+    parsed = JSON.parse(json);
+  } catch {
+    throw new Error('Invalid Auto Actions JSON format');
+  }
   const rawSets = Array.isArray(parsed) ? parsed : parsed?.sets;
   if (!Array.isArray(rawSets)) {
     throw new Error('Invalid Auto Actions JSON format');

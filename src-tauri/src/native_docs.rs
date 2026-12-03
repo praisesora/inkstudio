@@ -501,14 +501,26 @@ pub fn open_document_from_bytes(
 }
 
 /// Serializes an open Rust document directly into `.ink` v2 ZIP bytes (parallelized with Rayon).
+/// Takes a microsecond zero-copy `Arc<TileData>` + metadata snapshot under `docs.read()` and
+/// immediately releases the read guard before running DEFLATE/ZIP/PNG compression!
 pub fn serialize_document_ink(doc_id: &str) -> Result<SerializedInkResult, String> {
     let docs = documents_handle();
-    let mgr = docs.read();
-    let scratch = mgr.scratch_backend();
-    let doc = mgr
-        .get_document(doc_id)
-        .ok_or_else(|| format!("Document not found: {doc_id}"))?;
-    serialize_ink_document(doc, 1, Some(scratch.as_ref()))
+    serialize_document_ink_from_docs(&docs, doc_id)
+}
+
+pub(crate) fn serialize_document_ink_from_docs(
+    docs: &RwLock<DocumentManager>,
+    doc_id: &str,
+) -> Result<SerializedInkResult, String> {
+    let (snapshot, scratch) = {
+        let mgr = docs.read();
+        let scratch = Arc::clone(mgr.scratch_backend());
+        let doc = mgr
+            .get_document(doc_id)
+            .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+        (doc.clone_cow_snapshot(), scratch)
+    };
+    serialize_ink_document(&snapshot, 1, Some(scratch.as_ref()))
 }
 
 pub fn switch_document(doc_id: &str) -> Result<DocumentMetaSnapshot, String> {
@@ -639,6 +651,8 @@ pub fn sync_layers(
     doc_id: &str,
     layers: Vec<LayerNodeMeta>,
     active_layer_id: Option<String>,
+    record_history: bool,
+    history_label: Option<String>,
 ) -> Result<DocumentMetaSnapshot, String> {
     let docs = documents_handle();
     let snap = {
@@ -646,11 +660,98 @@ pub fn sync_layers(
         let doc = mgr
             .get_document_mut(doc_id)
             .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+        let before_layers = if record_history {
+            Some(doc.layers.iter().map(|l| l.meta.clone()).collect::<Vec<_>>())
+        } else {
+            None
+        };
+        let before_active = if record_history {
+            doc.active_layer_id.clone()
+        } else {
+            None
+        };
+        let before_grids = if record_history {
+            let incoming_ids: std::collections::HashSet<&str> =
+                layers.iter().map(|l| l.id.as_str()).collect();
+            doc.layers
+                .iter()
+                .filter(|l| !incoming_ids.contains(l.meta.id.as_str()))
+                .map(|l| (l.meta.id.clone(), l.grid.clone_cow()))
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         doc.sync_layers_metadata(layers, active_layer_id);
+        if let Some(bl) = before_layers {
+            let target_id = doc.active_layer_id.clone();
+            doc.record_tree_history(
+                "layer",
+                history_label.unwrap_or_else(|| "Update Layers".to_string()),
+                target_id,
+                bl,
+                before_active,
+                before_grids,
+                Vec::new(),
+                Vec::new(),
+                None,
+            );
+        }
         doc.snapshot_meta()
     };
     native_engine::sync_active_document();
     Ok(snap)
+}
+
+pub fn set_active_layer(doc_id: &str, layer_id: Option<String>) -> Result<(), String> {
+    let docs = documents_handle();
+    let changed = {
+        let mut mgr = docs.write();
+        let doc = mgr
+            .get_document_mut(doc_id)
+            .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+        doc.set_active_layer(layer_id)
+    };
+    if changed {
+        native_engine::sync_active_document();
+    }
+    Ok(())
+}
+
+pub fn sync_document_meta(
+    doc_id: &str,
+    name: Option<String>,
+    perspective_ruler: Option<serde_json::Value>,
+    straight_ruler: Option<serde_json::Value>,
+    animation_timeline: Option<serde_json::Value>,
+    timelapse: Option<serde_json::Value>,
+    work_time_ms: Option<u64>,
+) -> Result<(), String> {
+    let docs = documents_handle();
+    let mut mgr = docs.write();
+    let doc = mgr
+        .get_document_mut(doc_id)
+        .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+    if let Some(n) = name {
+        if !n.trim().is_empty() {
+            doc.name = n;
+        }
+    }
+    if let Some(pr) = perspective_ruler {
+        doc.perspective_ruler = if pr.is_null() { None } else { Some(pr) };
+    }
+    if let Some(sr) = straight_ruler {
+        doc.straight_ruler = if sr.is_null() { None } else { Some(sr) };
+    }
+    if let Some(at) = animation_timeline {
+        doc.animation_timeline = if at.is_null() { None } else { Some(at) };
+    }
+    if let Some(tl) = timelapse {
+        doc.timelapse = if tl.is_null() { None } else { Some(tl) };
+    }
+    if let Some(wt) = work_time_ms {
+        doc.work_time_ms = wt;
+    }
+    Ok(())
 }
 
 pub fn clear_layer(
@@ -952,11 +1053,11 @@ pub fn push_history_meta(
         .unwrap_or(0);
     let entry = ink_engine::history::HistoryEntry {
         meta: HistoryItemMeta {
-            id: format!("hist-{now}"),
+            id: ink_engine::history::next_history_id("hist-meta", now),
             action_type,
             label,
             timestamp: now,
-            time_formatted: String::new(),
+            time_formatted: ink_engine::history::format_time_hms(now),
             thumbnail_url: String::new(),
             layer_id,
             undone: false,
@@ -1048,14 +1149,27 @@ pub fn purge_memory() -> Result<MemoryStats, String> {
     Ok(attach_gpu_pool_stats(outcome.stats))
 }
 
-/// Generates 64x64 layer & mask thumbnails asynchronously in a Rayon worker and emits
-/// `native-engine://thumbnails` back to React (never blocking the main UI or GPU thread).
+/// Generates 64x64 layer & mask thumbnails asynchronously on Tauri's blocking pool and emits
+/// `native-engine://thumbnails` back to React (never blocking the main UI or GPU thread, and
+/// safe to call from synchronous `#[tauri::command]` handlers outside a Tokio runtime context).
 pub fn spawn_thumbnail_generation(
     app: tauri::AppHandle,
     doc_id: String,
     layer_ids: Vec<String>,
 ) {
-    tokio::task::spawn_blocking(move || {
+    spawn_thumbnail_generation_with_sink(doc_id, layer_ids, move |doc_id, updates| {
+        let _ = app.emit(
+            native_engine::EVENT_THUMBNAILS,
+            native_engine::NativeThumbnailsEventPayload { doc_id, updates },
+        );
+    });
+}
+
+fn spawn_thumbnail_generation_with_sink<F>(doc_id: String, layer_ids: Vec<String>, on_updates: F)
+where
+    F: FnOnce(String, Vec<ThumbnailUpdate>) + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(move || {
         let docs = documents_handle();
         let gpu_active = native_engine::is_active();
         let (target_ids, gpu_thumb_ids): (Vec<String>, HashSet<String>) = {
@@ -1103,69 +1217,138 @@ pub fn spawn_thumbnail_generation(
             }
         }
 
-        let updates: Vec<ThumbnailUpdate> = {
+        struct ThumbLayerSnapshot {
+            layer_id: String,
+            layer_version: u64,
+            has_tiles: bool,
+            tiles: HashMap<TileCoord, Arc<TileData>>,
+            tint: Option<([u8; 4], [u8; 4])>,
+            has_mask: bool,
+            mask_tiles: HashMap<TileCoord, Arc<TileData>>,
+            mask_default_value: u8,
+        }
+
+        // Microsecond zero-copy Arc<TileData> snapshot under docs.read(); release guard
+        // BEFORE Rayon CPU thumbnail rendering and PNG encoding!
+        let (dims, scratch, layer_snaps): (
+            CanvasDimensions,
+            Arc<dyn ScratchBackend>,
+            Vec<ThumbLayerSnapshot>,
+        ) = {
             let mgr = docs.read();
-            let scratch = mgr.scratch_backend();
+            let scratch = Arc::clone(mgr.scratch_backend());
             let Some(doc) = mgr.get_document(&doc_id) else {
                 return;
             };
             let dims = doc.dimensions;
-            target_ids
-                .into_par_iter()
+            let snaps = target_ids
+                .into_iter()
                 .filter_map(|lid| {
                     let node = doc.layer(&lid)?;
-                    let thumb = if node.meta.layer_type.has_tiles() {
-                        gpu_rendered.get(&lid).cloned().or_else(|| {
-                            render_layer_thumb_url(
-                                node,
-                                dims.width,
-                                dims.height,
-                                Some(scratch.as_ref()),
-                            )
-                        })
-                    } else {
-                        None
-                    };
-                    let mask_thumb = if node.grid.has_mask {
-                        render_mask_thumb_url(node, dims.width, dims.height, Some(scratch.as_ref()))
-                    } else {
-                        None
-                    };
-                    if thumb.is_none() && mask_thumb.is_none() {
-                        return None;
-                    }
-                    Some(ThumbnailUpdate {
+                    let has_tiles = node.meta.layer_type.has_tiles();
+                    let need_cpu_tiles = has_tiles && !gpu_rendered.contains_key(&lid);
+                    Some(ThumbLayerSnapshot {
                         layer_id: lid,
-                        thumbnail_url: thumb,
-                        mask_thumbnail_url: mask_thumb,
+                        layer_version: node.grid.layer_version,
+                        has_tiles,
+                        tiles: if need_cpu_tiles {
+                            node.grid.tiles.clone()
+                        } else {
+                            HashMap::new()
+                        },
+                        tint: if need_cpu_tiles {
+                            compositor_cpu::extract_layer_tint(node)
+                        } else {
+                            None
+                        },
+                        has_mask: node.grid.has_mask,
+                        mask_tiles: if node.grid.has_mask {
+                            node.grid.mask_tiles.clone()
+                        } else {
+                            HashMap::new()
+                        },
+                        mask_default_value: node.grid.mask_default_value,
                     })
                 })
-                .collect()
+                .collect();
+            (dims, scratch, snaps)
         };
 
-        if updates.is_empty() {
+        let updates_with_ver: Vec<(u64, ThumbnailUpdate)> = layer_snaps
+            .into_par_iter()
+            .filter_map(|snap| {
+                let thumb = if snap.has_tiles {
+                    gpu_rendered.get(&snap.layer_id).cloned().or_else(|| {
+                        compositor_cpu::render_layer_thumbnail_rgba_from_tiles(
+                            &snap.tiles,
+                            snap.tint,
+                            dims.width,
+                            dims.height,
+                            64,
+                            64,
+                            Some(scratch.as_ref()),
+                        )
+                        .ok()
+                        .and_then(|(tw, th, rgba)| encode_rgba8_to_png(tw, th, &rgba).ok())
+                        .map(|png| png_bytes_to_data_url(&png))
+                    })
+                } else {
+                    None
+                };
+                let mask_thumb = if snap.has_mask {
+                    compositor_cpu::render_mask_thumbnail_rgba_from_tiles(
+                        &snap.mask_tiles,
+                        snap.mask_default_value,
+                        dims.width,
+                        dims.height,
+                        64,
+                        64,
+                        Some(scratch.as_ref()),
+                    )
+                    .ok()
+                    .and_then(|(tw, th, rgba)| encode_rgba8_to_png(tw, th, &rgba).ok())
+                    .map(|png| png_bytes_to_data_url(&png))
+                } else {
+                    None
+                };
+                if thumb.is_none() && mask_thumb.is_none() {
+                    return None;
+                }
+                Some((
+                    snap.layer_version,
+                    ThumbnailUpdate {
+                        layer_id: snap.layer_id,
+                        thumbnail_url: thumb,
+                        mask_thumbnail_url: mask_thumb,
+                    },
+                ))
+            })
+            .collect();
+
+        if updates_with_ver.is_empty() {
             return;
         }
-        // Cache thumbnails on Document metadata as well
+        // Cache thumbnails on Document metadata as well (skip stale writes if layer changed)
         {
             let mut mgr = docs.write();
             if let Some(doc) = mgr.get_document_mut(&doc_id) {
-                for u in &updates {
+                for (ver, u) in &updates_with_ver {
                     if let Some(node) = doc.layer_mut(&u.layer_id) {
-                        if let Some(ref url) = u.thumbnail_url {
-                            node.meta.thumbnail_url = Some(url.clone());
-                        }
-                        if let Some(ref murl) = u.mask_thumbnail_url {
-                            node.meta.mask_thumbnail_url = Some(murl.clone());
+                        if node.grid.layer_version == *ver {
+                            if let Some(ref url) = u.thumbnail_url {
+                                node.meta.thumbnail_url = Some(url.clone());
+                            }
+                            if let Some(ref murl) = u.mask_thumbnail_url {
+                                node.meta.mask_thumbnail_url = Some(murl.clone());
+                            }
                         }
                     }
                 }
             }
         }
-        let _ = app.emit(
-            native_engine::EVENT_THUMBNAILS,
-            native_engine::NativeThumbnailsEventPayload { doc_id, updates },
-        );
+        let updates: Vec<ThumbnailUpdate> =
+            updates_with_ver.into_iter().map(|(_, u)| u).collect();
+        on_updates(doc_id, updates);
     });
 }
 
@@ -1183,24 +1366,28 @@ pub fn flatten_document_rgba(
         }
     }
 
-    let docs = documents_handle();
-    let mgr = docs.read();
-    let scratch = mgr.scratch_backend();
-    let doc = match doc_id.as_deref() {
-        Some(id) => mgr.get_document(id),
-        None => mgr.active_document(),
-    }
-    .ok_or_else(|| "Document not found for flatten".to_string())?;
+    let (snapshot, scratch) = {
+        let docs = documents_handle();
+        let mgr = docs.read();
+        let scratch = Arc::clone(mgr.scratch_backend());
+        let doc = match doc_id.as_deref() {
+            Some(id) => mgr.get_document(id),
+            None => mgr.active_document(),
+        }
+        .ok_or_else(|| "Document not found for flatten".to_string())?;
+        (doc.clone_cow_snapshot(), scratch)
+    };
 
     if let Some(max_dim) = options.max_dim {
         compositor_cpu::composite_document_downscaled_rgba(
-            doc,
+            &snapshot,
             max_dim.max(1),
             options.fill_white_background,
             Some(scratch.as_ref()),
         )
     } else {
-        let mut rgba = compositor_cpu::composite_document_full_rgba(doc, Some(scratch.as_ref()))?;
+        let mut rgba =
+            compositor_cpu::composite_document_full_rgba(&snapshot, Some(scratch.as_ref()))?;
         if options.fill_white_background {
             for px in rgba.as_chunks_mut::<4>().0 {
                 let a = px[3] as u32;
@@ -1211,7 +1398,7 @@ pub fn flatten_document_rgba(
                 px[3] = 255;
             }
         }
-        Ok((doc.dimensions.width, doc.dimensions.height, rgba))
+        Ok((snapshot.dimensions.width, snapshot.dimensions.height, rgba))
     }
 }
 
@@ -1253,8 +1440,12 @@ pub fn import_image_as_layer(
         let doc_h = doc_u32_h as i32;
         let ox = offset_x.unwrap_or((doc_w - img_w as i32) / 2);
         let oy = offset_y.unwrap_or((doc_h - img_h as i32) / 2);
-        let meta = LayerNodeMeta::new_raster(layer_id.clone(), name);
-        doc.add_layer(meta, Some(0), true, record_history);
+        let before_layers: Vec<LayerNodeMeta> =
+            doc.layers.iter().map(|l| l.meta.clone()).collect();
+        let before_active = doc.active_layer_id.clone();
+        let meta = LayerNodeMeta::new_raster(layer_id.clone(), name.clone());
+        doc.add_layer(meta, Some(0), true, false);
+        let mut after_grids = Vec::new();
         if let Some(node) = doc.layer_mut(&layer_id) {
             let rect = RectI32::new(ox, oy, img_w, img_h);
             let _ = node.grid.write_rgba8_rect(&rgba, rect, 128, Some(scratch.as_ref()));
@@ -1263,6 +1454,20 @@ pub fn import_image_as_layer(
                 doc_u32_w,
                 doc_u32_h,
                 Some(scratch.as_ref()),
+            );
+            after_grids.push((layer_id.clone(), node.grid.clone_cow()));
+        }
+        if record_history {
+            doc.record_tree_history(
+                "layer",
+                format!("Import {name}"),
+                Some(layer_id),
+                before_layers,
+                before_active,
+                Vec::new(),
+                after_grids,
+                Vec::new(),
+                None,
             );
         }
         doc.snapshot_meta()
@@ -1396,6 +1601,23 @@ pub async fn capture_timelapse_frame(
     })
 }
 
+/// Snapshots the document under a microsecond `docs.read()` guard, releases the lock immediately,
+/// and encodes the crash-recovery checkpoint completely lock-free.
+pub(crate) fn encode_recovery_checkpoint_from_docs(
+    docs: &RwLock<DocumentManager>,
+    doc_id: &str,
+) -> Result<(String, Vec<u8>, Vec<u8>), String> {
+    let (snapshot, scratch) = {
+        let mgr = docs.read();
+        let scratch = Arc::clone(mgr.scratch_backend());
+        let doc = mgr
+            .get_document(doc_id)
+            .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+        (doc.clone_cow_snapshot(), scratch)
+    };
+    encode_document_checkpoint(&snapshot, Some(scratch.as_ref()))
+}
+
 /// Writes an atomic crash-recovery checkpoint (`INKG v1` base snapshot + manifest + PNG thumbnail)
 /// directly from the Rust `Document` into `src-tauri/src/recovery.rs` (zero JS pixel IPC!).
 pub async fn recovery_checkpoint_document(
@@ -1407,12 +1629,7 @@ pub async fn recovery_checkpoint_document(
     let (generated_manifest, snapshot_bytes, thumb_png) =
         tokio::task::spawn_blocking(move || -> Result<(String, Vec<u8>, Vec<u8>), String> {
             let docs = documents_handle();
-            let mgr = docs.read();
-            let scratch = mgr.scratch_backend();
-            let doc = mgr
-                .get_document(&doc_id)
-                .ok_or_else(|| format!("Document not found: {doc_id}"))?;
-            encode_document_checkpoint(doc, Some(scratch.as_ref()))
+            encode_recovery_checkpoint_from_docs(&docs, &doc_id)
         })
         .await
         .map_err(|e| format!("Recovery checkpoint worker failed: {e}"))??;
@@ -1624,5 +1841,238 @@ mod tests {
             .read_rgba8_rect(RectI32::new(3, 5, 1, 1), false, None)
             .expect("reloaded read failed");
         assert_eq!(reloaded_px, [240, 20, 10, 200]);
+    }
+
+    #[test]
+    fn test_spawn_thumbnail_generation_safe_outside_tokio_runtime() {
+        // Confirm this test thread has NO active Tokio runtime context (matching synchronous
+        // #[tauri::command] handlers called inline inside WebView2's COM callback).
+        assert!(tokio::runtime::Handle::try_current().is_err());
+
+        let doc_id = "doc-thumb-sync-test".to_string();
+        let layer_id = {
+            let docs = documents_handle();
+            let mut mgr = docs.write();
+            let snap = mgr.create_document(
+                doc_id.clone(),
+                "ThumbTest".to_string(),
+                CanvasDimensions {
+                    width: 64,
+                    height: 64,
+                    dpi: 300,
+                },
+                CanvasColorMode::Color,
+                "#ffffff",
+                60.0,
+            );
+            // Pick the solid-filled Background layer so a non-empty PNG thumbnail is produced
+            snap.layers
+                .last()
+                .expect("blank doc should have background layer")
+                .id
+                .clone()
+        };
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        spawn_thumbnail_generation_with_sink(
+            doc_id.clone(),
+            vec![layer_id.clone()],
+            move |id, updates| {
+                let _ = tx.send((id, updates));
+            },
+        );
+
+        let (emitted_doc_id, updates) = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("thumbnail worker did not complete");
+        assert_eq!(emitted_doc_id, doc_id);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].layer_id, layer_id);
+        assert!(updates[0]
+            .thumbnail_url
+            .as_deref()
+            .is_some_and(|u| u.starts_with("data:image/png;base64,")));
+
+        // Clean up temporary document from fallback store
+        let docs = documents_handle();
+        let _ = docs.write().close_document(&doc_id);
+    }
+
+    struct BlockingTestScratch {
+        store: Mutex<HashMap<(String, String, i32, i32), Vec<u8>>>,
+        entered_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl BlockingTestScratch {
+        fn new(
+            entered_tx: std::sync::mpsc::Sender<()>,
+            release_rx: std::sync::mpsc::Receiver<()>,
+        ) -> Self {
+            Self {
+                store: Mutex::new(HashMap::new()),
+                entered_tx: Mutex::new(Some(entered_tx)),
+                release_rx: Mutex::new(Some(release_rx)),
+            }
+        }
+    }
+
+    impl ScratchBackend for BlockingTestScratch {
+        fn init_session(&self, _session_id: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn write_tiles(
+            &self,
+            session_id: &str,
+            tiles: Vec<ScratchTileWrite>,
+        ) -> Result<usize, String> {
+            let mut g = self.store.lock().unwrap();
+            let n = tiles.len();
+            for t in tiles {
+                g.insert((session_id.to_string(), t.layer_key, t.tx, t.ty), t.data);
+            }
+            Ok(n)
+        }
+        fn read_tile(
+            &self,
+            session_id: &str,
+            layer_key: &str,
+            tx: i32,
+            ty: i32,
+        ) -> Result<Vec<u8>, String> {
+            // Pause on the first tile read so the test thread can deterministically verify
+            // that `docs.write()` is NOT blocked during checkpoint / `.ink` ZIP encoding!
+            let entered = self.entered_tx.lock().unwrap().take();
+            let release = self.release_rx.lock().unwrap().take();
+            if let Some(etx) = entered {
+                let _ = etx.send(());
+            }
+            if let Some(rrx) = release {
+                let _ = rrx.recv_timeout(std::time::Duration::from_secs(5));
+            }
+            let g = self.store.lock().unwrap();
+            g.get(&(session_id.to_string(), layer_key.to_string(), tx, ty))
+                .cloned()
+                .ok_or_else(|| "missing scratch tile".to_string())
+        }
+        fn clear_session(&self, _session_id: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn make_doc_with_paged_tile(
+        scratch: Arc<dyn ScratchBackend>,
+        doc_id: &str,
+    ) -> Arc<RwLock<DocumentManager>> {
+        let mgr_arc = Arc::new(RwLock::new(DocumentManager::new(
+            MemoryBudgetConfig::default(),
+            Arc::clone(&scratch),
+        )));
+        {
+            let mut mgr = mgr_arc.write();
+            mgr.create_document(
+                doc_id.to_string(),
+                "LockFreeTest".to_string(),
+                CanvasDimensions {
+                    width: 256,
+                    height: 256,
+                    dpi: 300,
+                },
+                CanvasColorMode::Color,
+                "#ffffff",
+                60.0,
+            );
+            let doc = mgr.get_document_mut(doc_id).unwrap();
+            let layer = &mut doc.layers[0];
+            // Create a non-solid raw tile and demote it to PagedToDisk so serialization triggers `read_tile`
+            let mut raw = vec![0u8; 256 * 256 * 4];
+            raw[0..4].copy_from_slice(&[200, 40, 20, 255]);
+            raw[4..8].copy_from_slice(&[10, 180, 90, 255]);
+            let mut td = TileData::from_raw_auto_compact(
+                TileFormat::Color32Bit,
+                TileKind::Raster,
+                raw,
+            );
+            td.demote_to_disk(
+                doc_id,
+                &layer.meta.id,
+                TileCoord::new(0, 0),
+                scratch.as_ref(),
+            )
+            .expect("demote_to_disk failed");
+            layer.grid.set_tile(TileCoord::new(0, 0), Arc::new(td));
+        }
+        mgr_arc
+    }
+
+    #[test]
+    fn test_recovery_checkpoint_releases_doc_read_lock_before_deflate() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let scratch: Arc<dyn ScratchBackend> =
+            Arc::new(BlockingTestScratch::new(entered_tx, release_rx));
+        let docs = make_doc_with_paged_tile(scratch, "doc-wal-lockfree");
+
+        let docs_worker = Arc::clone(&docs);
+        let handle = std::thread::spawn(move || {
+            encode_recovery_checkpoint_from_docs(&docs_worker, "doc-wal-lockfree")
+        });
+
+        // Wait until worker is actively inside `encode_document_checkpoint` (reading & deflating tiles)
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("worker never reached tile materialization");
+
+        // Concurrent `docs.write()` MUST succeed immediately without blocking!
+        let write_guard = docs.try_write();
+        assert!(
+            write_guard.is_some(),
+            "docs.write() was blocked while recovery checkpoint compression was running!"
+        );
+        drop(write_guard);
+
+        let _ = release_tx.send(());
+        let (manifest_json, snapshot_bytes, thumb_png) = handle
+            .join()
+            .expect("worker panicked")
+            .expect("checkpoint failed");
+        assert!(!manifest_json.is_empty());
+        assert!(!snapshot_bytes.is_empty());
+        assert!(!thumb_png.is_empty());
+    }
+
+    #[test]
+    fn test_serialize_document_ink_releases_doc_read_lock_before_zip() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let scratch: Arc<dyn ScratchBackend> =
+            Arc::new(BlockingTestScratch::new(entered_tx, release_rx));
+        let docs = make_doc_with_paged_tile(scratch, "doc-ink-lockfree");
+
+        let docs_worker = Arc::clone(&docs);
+        let handle = std::thread::spawn(move || {
+            serialize_document_ink_from_docs(&docs_worker, "doc-ink-lockfree")
+        });
+
+        // Wait until worker is actively inside `serialize_ink_document`
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("worker never reached tile materialization");
+
+        // Concurrent `docs.write()` MUST succeed immediately without blocking!
+        let write_guard = docs.try_write();
+        assert!(
+            write_guard.is_some(),
+            "docs.write() was blocked while .ink ZIP serialization was running!"
+        );
+        drop(write_guard);
+
+        let _ = release_tx.send(());
+        let saved = handle
+            .join()
+            .expect("worker panicked")
+            .expect("serialize_document_ink failed");
+        assert!(!saved.bytes.is_empty());
+        assert!(saved.tile_count >= 1);
     }
 }

@@ -536,7 +536,17 @@ fn commit_fill_coverage_mask(
 ) -> Result<FillOutcome, String> {
     let w = work_rect.width as usize;
     let h = work_rect.height as usize;
-    let op = (opacity.clamp(0.0, 1.0) * (fill_rgba[3] as f32 / 255.0)).clamp(0.0, 1.0);
+    let is_erase = fill_rgba[3] == 0;
+    let op = if is_erase {
+        let clamped = opacity.clamp(0.0, 1.0);
+        if clamped <= 0.0005 {
+            1.0
+        } else {
+            clamped
+        }
+    } else {
+        (opacity.clamp(0.0, 1.0) * (fill_rgba[3] as f32 / 255.0)).clamp(0.0, 1.0)
+    };
     if op <= 0.0005 || w == 0 || h == 0 {
         return Ok(FillOutcome {
             modified: false,
@@ -602,6 +612,14 @@ fn commit_fill_coverage_mask(
             l.meta.mono_threshold.unwrap_or(128),
         )
     };
+    if is_erase && alpha_locked {
+        return Ok(FillOutcome {
+            modified: false,
+            layer_id: layer_id.to_string(),
+            dirty_rect: RectI32::empty(),
+            filled_pixels: 0,
+        });
+    }
 
     let tw = tight_rect.width as usize;
     let mut dst_rgba = {
@@ -633,7 +651,20 @@ fn commit_fill_coverage_mask(
                 let sa = (cov as f32 / 255.0) * op;
                 let o = tx * 4;
                 let da = row[o + 3] as f32 / 255.0;
-                if alpha_locked {
+                if is_erase {
+                    if alpha_locked || da <= 1e-5 {
+                        continue;
+                    }
+                    let out_a = (da * (1.0 - sa)).clamp(0.0, 1.0);
+                    if out_a <= 1e-5 {
+                        row[o] = 0;
+                        row[o + 1] = 0;
+                        row[o + 2] = 0;
+                        row[o + 3] = 0;
+                    } else {
+                        row[o + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                    }
+                } else if alpha_locked {
                     if da <= 0.001 {
                         continue;
                     }
@@ -1456,24 +1487,55 @@ fn sample_layer_pixel(
     let ly = (y - coord.ty * TILE_SIZE_I32) as usize;
     let mut px = match &tile.storage {
         crate::tiles::TileStorage::SolidColor { rgba8, .. } => *rgba8,
-        crate::tiles::TileStorage::Raw(buf) => {
-            if tile.format == crate::tiles::TileFormat::Monochrome1Bit {
+        crate::tiles::TileStorage::Raw(buf) => match tile.format {
+            crate::tiles::TileFormat::Monochrome1Bit => {
                 let bit = ly * TILE_SIZE + lx;
-                let on = (buf[bit >> 3] & (1 << (bit & 7))) != 0;
+                let byte_idx = bit >> 3;
+                let on = byte_idx < buf.len() && (buf[byte_idx] & (0x80 >> (bit & 7))) != 0;
                 if on {
                     [0, 0, 0, 255]
                 } else {
                     [0, 0, 0, 0]
                 }
-            } else {
-                let off = (ly * TILE_SIZE + lx) * 4;
-                [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]
             }
-        }
+            crate::tiles::TileFormat::Grayscale8Bit => {
+                let off = ly * TILE_SIZE + lx;
+                let v = buf.get(off).copied().unwrap_or(0);
+                if v == 0 {
+                    [0, 0, 0, 0]
+                } else {
+                    [v, v, v, 255]
+                }
+            }
+            crate::tiles::TileFormat::Color32Bit => {
+                let off = (ly * TILE_SIZE + lx) * 4;
+                if off + 3 < buf.len() {
+                    [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]
+                } else {
+                    [0, 0, 0, 0]
+                }
+            }
+            _ => {
+                if let Ok(rgba) = tile.to_rgba8(scratch, false) {
+                    let off = (ly * TILE_SIZE + lx) * 4;
+                    if off + 3 < rgba.len() {
+                        [rgba[off], rgba[off + 1], rgba[off + 2], rgba[off + 3]]
+                    } else {
+                        [0, 0, 0, 0]
+                    }
+                } else {
+                    [0, 0, 0, 0]
+                }
+            }
+        },
         _ => {
             if let Ok(rgba) = tile.to_rgba8(scratch, false) {
                 let off = (ly * TILE_SIZE + lx) * 4;
-                [rgba[off], rgba[off + 1], rgba[off + 2], rgba[off + 3]]
+                if off + 3 < rgba.len() {
+                    [rgba[off], rgba[off + 1], rgba[off + 2], rgba[off + 3]]
+                } else {
+                    [0, 0, 0, 0]
+                }
             } else {
                 [0, 0, 0, 0]
             }
@@ -1506,6 +1568,18 @@ pub fn pick_color_document(
     sample_all_layers: bool,
     scratch: Option<&dyn ScratchBackend>,
 ) -> PickedColorDto {
+    pick_color_document_for_layer(doc, x, y, sample_all_layers, None, scratch)
+}
+
+/// Like [`pick_color_document`], honoring an explicit `layer_id` when `sample_all_layers` is `false`.
+pub fn pick_color_document_for_layer(
+    doc: &Document,
+    x: i32,
+    y: i32,
+    sample_all_layers: bool,
+    layer_id: Option<&str>,
+    scratch: Option<&dyn ScratchBackend>,
+) -> PickedColorDto {
     let px = if x < 0
         || y < 0
         || x >= doc.dimensions.width as i32
@@ -1513,7 +1587,10 @@ pub fn pick_color_document(
     {
         [0, 0, 0, 0]
     } else if !sample_all_layers {
-        doc.active_layer()
+        let target = layer_id
+            .and_then(|lid| doc.layer(lid))
+            .or_else(|| doc.active_layer());
+        target
             .map(|l| sample_layer_pixel(l, x, y, scratch))
             .unwrap_or([0, 0, 0, 0])
     } else {

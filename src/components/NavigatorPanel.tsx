@@ -17,10 +17,11 @@ import { NavigatorPreviewMode } from '../types/workspace';
 import {
   isNativeCanvasActive,
   renderNativeNavigatorPreview,
+  subscribeNativeCanvasActive,
   subscribeNativeHistory,
   subscribeNativeStrokeCommitted,
-  subscribeNativeThumbnails,
 } from '../utils/nativeEngineBridge';
+import { recoveryService } from '../services/recoveryService';
 import { formatRotationDegrees } from '../utils/canvasUtils';
 import {
   applyPerceptualGrayscaleToImageData,
@@ -43,7 +44,7 @@ import {
 import { IconButton, ScrubSlider, SegmentedControl, type ScrubSliderHandle } from './ui';
 import { useI18n } from '../i18n';
 
-export const NAVIGATOR_PREVIEW_THROTTLE_MS = 120;
+export const NAVIGATOR_PREVIEW_THROTTLE_MS = 200;
 const PREVIEW_PADDING = 8;
 const MAX_PREVIEW_LONG_EDGE = 256;
 const SLIDER_MAX = 1000;
@@ -88,19 +89,24 @@ export function viewportPointToDoc(
   cam: CameraTransformState,
   dimensions: CanvasDimensions
 ): DocPoint {
-  const safeZoom = Math.max(0.0001, cam.zoom);
-  const rx = vx - cam.pan.x;
-  const ry = vy - cam.pan.y;
-  const rad = (cam.rotation * Math.PI) / 180;
+  const safeZoom = Math.max(0.0001, Number.isFinite(cam?.zoom) ? cam.zoom : 1);
+  const panX = Number.isFinite(cam?.pan?.x) ? cam.pan.x : 0;
+  const panY = Number.isFinite(cam?.pan?.y) ? cam.pan.y : 0;
+  const rot = Number.isFinite(cam?.rotation) ? cam.rotation : 0;
+  const docW = Number.isFinite(dimensions?.width) ? dimensions.width : 1920;
+  const docH = Number.isFinite(dimensions?.height) ? dimensions.height : 1080;
+  const rx = vx - panX;
+  const ry = vy - panY;
+  const rad = (rot * Math.PI) / 180;
   const cos = Math.cos(rad);
   const sin = Math.sin(rad);
   const unrotX = rx * cos + ry * sin;
   const unrotY = -rx * sin + ry * cos;
-  const fx = cam.flipX ? -1 : 1;
-  const fy = cam.flipY ? -1 : 1;
+  const fx = cam?.flipX ? -1 : 1;
+  const fy = cam?.flipY ? -1 : 1;
   return {
-    x: dimensions.width / 2 + (fx * unrotX) / safeZoom,
-    y: dimensions.height / 2 + (fy * unrotY) / safeZoom,
+    x: docW / 2 + (fx * unrotX) / safeZoom,
+    y: docH / 2 + (fy * unrotY) / safeZoom,
   };
 }
 
@@ -152,10 +158,12 @@ export function isPointInConvexQuad(
   pt: DocPoint,
   quad: [DocPoint, DocPoint, DocPoint, DocPoint]
 ): boolean {
+  if (!pt || !Array.isArray(quad) || quad.length < 4) return false;
   let sign = 0;
   for (let i = 0; i < 4; i++) {
     const a = quad[i];
     const b = quad[(i + 1) % 4];
+    if (!a || !b) return false;
     const cross = (b.x - a.x) * (pt.y - a.y) - (b.y - a.y) * (pt.x - a.x);
     if (Math.abs(cross) < 1e-6) continue;
     const s = cross > 0 ? 1 : -1;
@@ -403,13 +411,28 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
         );
 
         const activeCam = cam ?? navigation.getCameraState();
+        const sceneDims = latestSceneRef.current?.dimensions;
+        if (!activeCam || !activeCam.pan || !sceneDims) {
+          ctx.restore();
+          return;
+        }
         const { vw, vh } = getMainViewportSize();
-        const quad = computeViewportQuadInDoc(vw, vh, activeCam, latestSceneRef.current.dimensions);
+        const quad = computeViewportQuadInDoc(vw, vh, activeCam, sceneDims);
 
-        const pts = quad.map((p) => ({
-          x: m.offsetX + p.x * m.scale,
-          y: m.offsetY + p.y * m.scale,
-        }));
+        const pts = Array.isArray(quad)
+          ? quad.map((p) => ({
+              x: m.offsetX + p.x * m.scale,
+              y: m.offsetY + p.y * m.scale,
+            }))
+          : [];
+
+        if (
+          pts.length < 4 ||
+          pts.some((p) => !p || !Number.isFinite(p.x) || !Number.isFinite(p.y))
+        ) {
+          ctx.restore();
+          return;
+        }
 
         // Red viewport frame polygon
         ctx.beginPath();
@@ -616,29 +639,78 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
       presentPreviewToDisplay();
     }, [presentPreviewToDisplay]);
 
+    const palettesHidden = useWorkspaceStore((s) => s.palettesHidden);
+    const palettesHiddenRef = useRef(palettesHidden);
+    palettesHiddenRef.current = palettesHidden;
+    const hasRenderedInitialRef = useRef(false);
+    const pendingRefreshRef = useRef(false);
+    const wasStageZeroRef = useRef(false);
+
+    const isNavigatorHidden = useCallback((): boolean => {
+      if (palettesHiddenRef.current) return true;
+      if (typeof document !== 'undefined' && document.hidden) return true;
+      const stage = stageRef.current;
+      if (stage && typeof stage.getBoundingClientRect === 'function') {
+        const rect = stage.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return true;
+      }
+      return false;
+    }, []);
+
+    // Compact structural visual signature for layers — intentionally EXCLUDES `thumbnailUrl`
+    // and `maskThumbnailUrl` so async thumbnail updates NEVER trigger redundant Navigator readbacks.
+    const layersVisualSig = Array.isArray(layers)
+      ? layers
+          .map(
+            (l) =>
+              `${l.id}:${l.visible ? 1 : 0}:${l.opacity}:${l.blendMode}:${l.clipped ? 1 : 0}:${l.maskEnabled ? 1 : 0}:${l.maskLinked ? 1 : 0}:${l.parentId ?? ''}:${l.type}`
+          )
+          .join('|')
+      : '';
+
     const scheduleThrottledPreview = useCallback(
-      (deferSync: boolean = false, effectiveThrottleOverride?: number) => {
-        const now = Date.now();
-        const elapsed = now - lastPreviewTsRef.current;
+      (deferSync: boolean = true, effectiveThrottleOverride?: number) => {
         const waitMs = effectiveThrottleOverride ?? throttleMs;
-        if (!deferSync && elapsed >= waitMs) {
+
+        // Skip GPU readbacks while actively drawing or while the Navigator panel is collapsed/hidden;
+        // remember that a refresh is needed so it flushes once drawing stops or panel becomes visible.
+        if (recoveryService.getIsDrawingActive() || isNavigatorHidden()) {
+          pendingRefreshRef.current = true;
           if (previewTimerRef.current !== null) {
             clearTimeout(previewTimerRef.current);
             previewTimerRef.current = null;
           }
+          return;
+        }
+
+        if (!deferSync && waitMs <= 0) {
+          if (previewTimerRef.current !== null) {
+            clearTimeout(previewTimerRef.current);
+            previewTimerRef.current = null;
+          }
+          pendingRefreshRef.current = false;
+          hasRenderedInitialRef.current = true;
           renderPreviewNow();
           return;
         }
-        if (previewTimerRef.current !== null) return;
-        const remaining = deferSync
-          ? Math.max(16, waitMs - elapsed)
-          : Math.max(16, waitMs - elapsed);
+
+        // True trailing debounce: reset timer on every burst event so rapid StrokeCommitted +
+        // HistoryChanged + layer mutations coalesce into AT MOST ONE GPU readback!
+        if (previewTimerRef.current !== null) {
+          clearTimeout(previewTimerRef.current);
+        }
         previewTimerRef.current = setTimeout(() => {
           previewTimerRef.current = null;
+          if (recoveryService.getIsDrawingActive() || isNavigatorHidden()) {
+            pendingRefreshRef.current = true;
+            return;
+          }
+          pendingRefreshRef.current = false;
+          hasRenderedInitialRef.current = true;
           renderPreviewNow();
-        }, remaining);
+        }, Math.max(16, waitMs));
       },
-      [renderPreviewNow, throttleMs]
+      [isNavigatorHidden, renderPreviewNow, throttleMs]
     );
 
     // Track Navigator preview stage size via ResizeObserver
@@ -648,41 +720,70 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
       const syncSize = () => {
         const rect = el.getBoundingClientRect();
         if (rect.width > 0 && rect.height > 0) {
+          const becameVisible = wasStageZeroRef.current;
+          wasStageZeroRef.current = false;
           setStageSize((prev) =>
             Math.abs(prev.width - rect.width) < 1 && Math.abs(prev.height - rect.height) < 1
               ? prev
               : { width: Math.round(rect.width), height: Math.round(rect.height) }
           );
+          if (becameVisible && pendingRefreshRef.current) {
+            scheduleThrottledPreview(true);
+          }
+        } else {
+          wasStageZeroRef.current = true;
         }
       };
       syncSize();
       const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(syncSize) : null;
       ro?.observe(el);
       return () => ro?.disconnect();
-    }, []);
+    }, [scheduleThrottledPreview]);
 
-    // Trigger throttled composite on layer/dimension/background changes
+    // Trigger initial render once on mount, and debounced composite only on structural visual changes
     useEffect(() => {
-      scheduleThrottledPreview();
-    }, [layers, dimensions, showCheckerboard, scheduleThrottledPreview]);
+      if (!hasRenderedInitialRef.current) {
+        scheduleThrottledPreview(false, 0);
+      } else {
+        scheduleThrottledPreview(true);
+      }
+    }, [layersVisualSig, dimensions.width, dimensions.height, showCheckerboard, scheduleThrottledPreview]);
+
+    // Flush any skipped preview once palettes are unhidden
+    useEffect(() => {
+      if (!palettesHidden && pendingRefreshRef.current) {
+        scheduleThrottledPreview(true);
+      }
+    }, [palettesHidden, scheduleThrottledPreview]);
 
     // Re-present instantly (0 recomposite!) when switching Color / Split / B&W or scrubbing split
     useEffect(() => {
       presentPreviewToDisplay(activePreviewMode, activeSplitRatio);
     }, [activePreviewMode, activeSplitRatio, presentPreviewToDisplay]);
 
-    // Subscribe to native Rust stroke commits, history mutations, and thumbnail refreshes
+    // Subscribe to native Rust stroke commits & history mutations (excluding redundant thumbnail
+    // events), coalesced through a single trailing debounce and paused while actively sketching.
     useEffect(() => {
       const triggerRefresh = () => {
         scheduleThrottledPreview(true);
       };
       const unsubStroke = subscribeNativeStrokeCommitted(triggerRefresh);
       const unsubHistory = subscribeNativeHistory(triggerRefresh);
-      const unsubThumbs = subscribeNativeThumbnails(triggerRefresh);
+      const unsubDrawing = recoveryService.subscribeDrawingActive((active) => {
+        if (!active && pendingRefreshRef.current) {
+          scheduleThrottledPreview(true);
+        }
+      });
+      const unsubNativeActive = subscribeNativeCanvasActive((active) => {
+        if (active) {
+          scheduleThrottledPreview(false, 0);
+        }
+      });
       return () => {
         unsubStroke();
         unsubHistory();
-        unsubThumbs();
+        unsubDrawing();
+        unsubNativeActive();
         if (previewTimerRef.current !== null) {
           clearTimeout(previewTimerRef.current);
           previewTimerRef.current = null;

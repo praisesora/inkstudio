@@ -76,6 +76,7 @@ export function resolveModernAccentColor(accent: ModernAccentColor, customColor?
 }
 
 export function hexToRgb(hex: string): { r: number; g: number; b: number } | null {
+  if (typeof hex !== 'string') return null;
   const clean = hex.replace('#', '').trim();
   if (clean.length === 3) {
     const r = parseInt(clean[0] + clean[0], 16);
@@ -477,7 +478,9 @@ export function loadAppSettings(): AppSettings {
     const raw = localStorage.getItem(SETTINGS_KEY);
     const storedNickname = localStorage.getItem(NICKNAME_STORAGE_KEY) || '';
     if (raw) {
-      const parsed = JSON.parse(raw);
+      const parsedRaw = JSON.parse(raw);
+      if (parsedRaw && typeof parsedRaw === 'object' && !Array.isArray(parsedRaw)) {
+      const parsed = parsedRaw as Record<string, any>;
       const validLanguage: AppLanguage = sanitizeAppLanguage(parsed.language);
       const validTheme: ThemePreset = 'modern';
       const validAccent: ModernAccentColor = [
@@ -638,11 +641,33 @@ export function loadAppSettings(): AppSettings {
         typeof parsed.collabTurnCredential === 'string' && !parsed.collabTurnCredential.includes('\0')
           ? parsed.collabTurnCredential.trim().slice(0, 256)
           : DEFAULT_APP_SETTINGS.collabTurnCredential;
+      const validDefaultWidth: number =
+        typeof parsed.defaultWidth === 'number' && Number.isFinite(parsed.defaultWidth) && parsed.defaultWidth >= 1
+          ? Math.round(parsed.defaultWidth)
+          : DEFAULT_APP_SETTINGS.defaultWidth;
+      const validDefaultHeight: number =
+        typeof parsed.defaultHeight === 'number' && Number.isFinite(parsed.defaultHeight) && parsed.defaultHeight >= 1
+          ? Math.round(parsed.defaultHeight)
+          : DEFAULT_APP_SETTINGS.defaultHeight;
+      const validDefaultDpi: number =
+        typeof parsed.defaultDpi === 'number' && Number.isFinite(parsed.defaultDpi) && parsed.defaultDpi >= 1
+          ? Math.round(parsed.defaultDpi)
+          : DEFAULT_APP_SETTINGS.defaultDpi;
+      const validDefaultColorMode: CanvasColorMode =
+        parsed.defaultColorMode === 'color' ||
+        parsed.defaultColorMode === 'grayscale' ||
+        parsed.defaultColorMode === 'monochrome'
+          ? parsed.defaultColorMode
+          : DEFAULT_APP_SETTINGS.defaultColorMode;
+      const validDefaultBgColor: string =
+        typeof parsed.defaultBgColor === 'string' && parsed.defaultBgColor.trim().length > 0
+          ? parsed.defaultBgColor
+          : DEFAULT_APP_SETTINGS.defaultBgColor;
       return {
         ...DEFAULT_APP_SETTINGS,
         ...parsed,
-        userName: parsed.userName !== undefined ? parsed.userName : storedNickname,
-        hasPromptedName: parsed.hasPromptedName !== undefined ? parsed.hasPromptedName : true,
+        userName: typeof parsed.userName === 'string' ? parsed.userName : storedNickname,
+        hasPromptedName: typeof parsed.hasPromptedName === 'boolean' ? parsed.hasPromptedName : true,
         language: validLanguage,
         themePreset: validTheme,
         modernAccent: validAccent,
@@ -650,6 +675,11 @@ export function loadAppSettings(): AppSettings {
         uiTone: validTone,
         appearance: validAppearance,
         interfaceScale: validInterfaceScale,
+        defaultWidth: validDefaultWidth,
+        defaultHeight: validDefaultHeight,
+        defaultDpi: validDefaultDpi,
+        defaultColorMode: validDefaultColorMode,
+        defaultBgColor: validDefaultBgColor,
         quickShapeEnabled: validQuickShapeEnabled,
         maxHistorySteps: validMaxHistorySteps,
         collabSignalingUrl: validCollabSignalingUrl,
@@ -681,6 +711,7 @@ export function loadAppSettings(): AppSettings {
         modifierKeys: sanitizeModifierKeys(parsed.modifierKeys),
         pressureCurve: sanitizePressureCurve(parsed.pressureCurve),
       };
+      }
     } else if (storedNickname) {
       return {
         ...DEFAULT_APP_SETTINGS,

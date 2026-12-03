@@ -99,6 +99,52 @@ impl ScissorRect {
             height: y1.saturating_sub(y0),
         }
     }
+
+    /// Expands vertically by `pad_y` physical pixels (clamped to `[0..viewport_h]`).
+    /// Used by horizontal separable blur/SDF passes so the subsequent vertical pass
+    /// never reads stale pixels outside the dirty scissor rect.
+    #[inline]
+    pub fn expand_y(self, pad_y: i32, viewport_w: u32, viewport_h: u32) -> Self {
+        if self.is_empty() {
+            return self;
+        }
+        let pad = pad_y.max(0) as u32;
+        let y0 = self.y.saturating_sub(pad);
+        let y1 = self.y.saturating_add(self.height).saturating_add(pad).min(viewport_h);
+        let x0 = self.x.min(viewport_w);
+        let x1 = self.x.saturating_add(self.width).min(viewport_w);
+        Self {
+            x: x0,
+            y: y0,
+            width: x1.saturating_sub(x0),
+            height: y1.saturating_sub(y0),
+        }
+    }
+
+    #[inline]
+    pub fn expand(self, pad: u32, viewport_w: u32, viewport_h: u32) -> Self {
+        if self.is_empty() {
+            return self;
+        }
+        let x0 = self.x.saturating_sub(pad).min(viewport_w);
+        let y0 = self.y.saturating_sub(pad).min(viewport_h);
+        let x1 = self
+            .x
+            .saturating_add(self.width)
+            .saturating_add(pad)
+            .min(viewport_w);
+        let y1 = self
+            .y
+            .saturating_add(self.height)
+            .saturating_add(pad)
+            .min(viewport_h);
+        Self {
+            x: x0,
+            y: y0,
+            width: x1.saturating_sub(x0),
+            height: y1.saturating_sub(y0),
+        }
+    }
 }
 
 /// Selects mipmap LOD (`0..=3`) automatically from effective zoom.
@@ -378,6 +424,7 @@ pub(crate) fn hash_layer_node(
     if has_mask {
         layer.grid.mask_default_value.hash(h);
         layer.grid.mask_tiles.len().hash(h);
+        layer.grid.mask_version.hash(h);
         m.mask_version.unwrap_or(0).hash(h);
     }
 
@@ -473,12 +520,36 @@ fn hash_onion_skins(
     for f in onion_frames {
         if let Some(target) = layers.iter().find(|l| l.meta.id == f.layer_id) {
             if target.meta.visible {
+                let m = &target.meta;
                 f.layer_id.hash(h);
                 h.write_f32(f.tint[0]);
                 h.write_f32(f.tint[1]);
                 h.write_f32(f.tint[2]);
                 h.write_f32(f.opacity);
                 target.grid.layer_version.hash(h);
+                // Mask properties
+                let has_mask = layer_has_active_mask(target);
+                h.write_bool(has_mask);
+                if has_mask {
+                    target.grid.mask_version.hash(h);
+                    target.grid.mask_default_value.hash(h);
+                    target.grid.mask_tiles.len().hash(h);
+                }
+                // Expression color & screentone properties
+                m.expression_color.map(|e| e as u8).unwrap_or(0).hash(h);
+                m.mono_threshold.unwrap_or(128).hash(h);
+                h.write_bool(m.mono_express_black.unwrap_or(true));
+                h.write_bool(m.mono_express_white.unwrap_or(true));
+                let tone = m.tone_enabled.unwrap_or(false);
+                h.write_bool(tone);
+                if tone {
+                    h.write_f32(m.tone_frequency.unwrap_or(60.0));
+                    h.write_f32(m.tone_angle.unwrap_or(45.0));
+                    h.write_f32(m.tone_density.unwrap_or(40.0));
+                    m.tone_dot_shape.map(|s| s as u8).unwrap_or(0).hash(h);
+                    m.tone_density_type.map(|d| d as u8).unwrap_or(0).hash(h);
+                    h.write_bool(m.is_tone_layer.unwrap_or(false));
+                }
             }
         }
     }
@@ -494,12 +565,15 @@ pub struct StackCacheEvaluation {
     pub above_dirty: bool,
 }
 
-/// Telemetry counters for 3-slice cache hits vs rebuilds.
+/// Telemetry counters for 3-slice cache hits vs rebuilds and hover/ants fast-path skips.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StackCacheStats {
     pub below_rebuilds: u64,
     pub above_rebuilds: u64,
     pub cache_hits: u64,
+    pub final_scene_hits: u64,
+    pub final_scene_rebuilds: u64,
+    pub live_stroke_zero_skips: u64,
 }
 
 /// Pure invalidation tracker for the 3-slice GPU cache (`below_active_cache` + `above_active_cache`).

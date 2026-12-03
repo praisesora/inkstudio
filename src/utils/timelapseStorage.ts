@@ -303,6 +303,7 @@ async function idbSaveMeta(meta: PersistentTimelapseMeta): Promise<boolean> {
       };
       tx.oncomplete = () => resolve(true);
       tx.onerror = () => resolve(false);
+      tx.onabort = () => resolve(false);
     } catch {
       resolve(false);
     }
@@ -347,6 +348,9 @@ async function idbWriteFrame(
           frames: [],
           totalBytes: 0,
         };
+        if (!Array.isArray(base.frames)) {
+          base.frames = [];
+        }
         const existingIdx = base.frames.findIndex((f) => f.index === record.index);
         if (existingIdx >= 0) {
           base.totalBytes = Math.max(0, base.totalBytes - base.frames[existingIdx].bytes) + record.bytes;
@@ -363,6 +367,7 @@ async function idbWriteFrame(
 
       tx.oncomplete = () => resolve(true);
       tx.onerror = () => resolve(false);
+      tx.onabort = () => resolve(false);
     } catch {
       resolve(false);
     }
@@ -428,14 +433,18 @@ async function idbListSessions(): Promise<StoredRecordingSummary[]> {
       req.onsuccess = () => {
         const rows = (req.result as IdbStoredSessionRecord[] | undefined) ?? [];
         const summaries: StoredRecordingSummary[] = rows
-          .filter((r) => r && (r.frames.length > 0 || r.enabled))
+          .filter((r) => {
+            if (!r) return false;
+            const framesLen = Array.isArray(r.frames) ? r.frames.length : 0;
+            return framesLen > 0 || Boolean(r.enabled);
+          })
           .map((r) => ({
             recordingId: r.recordingId,
             documentName: r.documentName || 'Untitled',
             enabled: Boolean(r.enabled),
             captureArea: r.captureArea || 'artwork',
             captureResolution: r.captureResolution || '1080p',
-            frameCount: r.frames.length,
+            frameCount: Array.isArray(r.frames) ? r.frames.length : 0,
             totalBytes: r.totalBytes || 0,
             createdAt: r.createdAt || 0,
             updatedAt: r.updatedAt || 0,
@@ -444,6 +453,8 @@ async function idbListSessions(): Promise<StoredRecordingSummary[]> {
         resolve(summaries);
       };
       req.onerror = () => resolve([]);
+      tx.onerror = () => resolve([]);
+      tx.onabort = () => resolve([]);
     } catch {
       resolve([]);
     }
@@ -469,6 +480,7 @@ async function idbClearSession(recordingId: string): Promise<void> {
       };
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
     } catch {
       resolve();
     }

@@ -80,10 +80,14 @@ export function useLayerSpecialLayers(
           layersRef.current = nextLayers;
           setLayers(nextLayers);
           if (docId) {
-            void syncNativeLayers(docId, nextLayers, activeLayerIdRef.current);
+            void syncNativeLayers(docId, nextLayers, activeLayerIdRef.current)
+              .then(() => syncVectorObjectLayerToGrid(updated, dims, docId, true))
+              .then(() => updateLayerThumbnail(editingLayerId, true))
+              .catch(() => {});
+          } else {
+            void syncVectorObjectLayerToGrid(updated, dims, docId, true);
+            updateLayerThumbnail(editingLayerId, true);
           }
-          syncVectorObjectLayerToGrid(updated, dims, docId);
-          updateLayerThumbnail(editingLayerId, true);
           return updated;
         }
       }
@@ -105,10 +109,14 @@ export function useLayerSpecialLayers(
       layersRef.current = nextLayers;
       setLayers(nextLayers);
       if (docId) {
-        void syncNativeLayers(docId, nextLayers, created.id);
+        void syncNativeLayers(docId, nextLayers, created.id)
+          .then(() => syncVectorObjectLayerToGrid(withData, dims, docId, false))
+          .then(() => updateLayerThumbnail(created.id, true))
+          .catch(() => {});
+      } else {
+        void syncVectorObjectLayerToGrid(withData, dims, docId, false);
+        updateLayerThumbnail(created.id, true);
       }
-      syncVectorObjectLayerToGrid(withData, dims, docId);
-      updateLayerThumbnail(created.id, true);
       recordLayerHistory(
         t('Add Text Layer'),
         created.id,
@@ -153,10 +161,14 @@ export function useLayerSpecialLayers(
           layersRef.current = nextLayers;
           setLayers(nextLayers);
           if (docId) {
-            void syncNativeLayers(docId, nextLayers, activeLayerIdRef.current);
+            void syncNativeLayers(docId, nextLayers, activeLayerIdRef.current)
+              .then(() => syncVectorObjectLayerToGrid(updated, dims, docId, true))
+              .then(() => updateLayerThumbnail(editingLayerId, true))
+              .catch(() => {});
+          } else {
+            void syncVectorObjectLayerToGrid(updated, dims, docId, true);
+            updateLayerThumbnail(editingLayerId, true);
           }
-          syncVectorObjectLayerToGrid(updated, dims, docId);
-          updateLayerThumbnail(editingLayerId, true);
           return updated;
         }
       }
@@ -178,10 +190,14 @@ export function useLayerSpecialLayers(
       layersRef.current = nextLayers;
       setLayers(nextLayers);
       if (docId) {
-        void syncNativeLayers(docId, nextLayers, created.id);
+        void syncNativeLayers(docId, nextLayers, created.id)
+          .then(() => syncVectorObjectLayerToGrid(withData, dims, docId, false))
+          .then(() => updateLayerThumbnail(created.id, true))
+          .catch(() => {});
+      } else {
+        void syncVectorObjectLayerToGrid(withData, dims, docId, false);
+        updateLayerThumbnail(created.id, true);
       }
-      syncVectorObjectLayerToGrid(withData, dims, docId);
-      updateLayerThumbnail(created.id, true);
       recordLayerHistory(
         t('Add Speech Balloon'),
         created.id,

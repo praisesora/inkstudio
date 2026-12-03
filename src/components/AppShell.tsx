@@ -38,6 +38,7 @@ import {
 } from '../utils/fileDropImport';
 import { HalftoneDotShape } from '../utils/screentoneEngine';
 import { applyInterfaceScale, DEFAULT_INTERFACE_SCALE } from '../utils/interfaceScale';
+import { isNativeCanvasActive, setNativeViewport } from '../utils/nativeEngineBridge';
 import {
   documentStoreActions,
   selectHasOpenDocument,
@@ -698,6 +699,29 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
     useEffect(() => {
       void applyInterfaceScale(interfaceScale);
     }, [interfaceScale]);
+
+    // Failsafe: whenever WelcomeScreen is visible (`appView !== 'workspace'` or `!hasOpenDocument`),
+    // strictly hide the Windows DirectComposition canvas visual and restore opaque WebView2 background.
+    useEffect(() => {
+      if (hasOpenDocument && appView === 'workspace') return;
+      if (typeof document !== 'undefined' && document.documentElement) {
+        if (typeof document.documentElement.removeAttribute === 'function') {
+          document.documentElement.removeAttribute('data-native-canvas');
+        } else if (document.documentElement.dataset) {
+          delete document.documentElement.dataset.nativeCanvas;
+        }
+      }
+      if (isNativeCanvasActive()) {
+        void setNativeViewport({
+          xPx: 0,
+          yPx: 0,
+          widthPx: 0,
+          heightPx: 0,
+          dpr: typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1,
+          visible: false,
+        });
+      }
+    }, [hasOpenDocument, appView]);
 
     const handleToggleFocusMode = useCallback(() => {
       workspaceStoreActions.togglePalettesHidden();

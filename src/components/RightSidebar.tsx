@@ -482,9 +482,11 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
   const resetLayerFilter = () => {
     setLayerFilter(DEFAULT_LAYER_FILTER_CRITERIA);
   };
+  const safeHistoryList = Array.isArray(historyList) ? historyList : [];
   const activeLayerHasMask = Boolean(
     activeLayer &&
-      (activeLayer.maskCanvas ||
+      (activeLayer.hasMask ||
+        activeLayer.maskCanvas ||
         activeLayer.maskEnabled !== undefined ||
         activeLayer.maskThumbnailUrl)
   );
@@ -532,9 +534,12 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
   });
   const dropIndicatorRef = useRef<{ id: string; position: 'above' | 'below' | 'inside' } | null>(null);
   const justDraggedRef = useRef<boolean>(false);
+  const activeDragCleanupRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     return () => {
+      activeDragCleanupRef.current?.();
+      activeDragCleanupRef.current = null;
       document.body.style.userSelect = '';
       document.body.style.cursor = '';
     };
@@ -544,6 +549,9 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
     if (e.button !== 0 || editingLayerId !== null || filterResult.isActive) return;
     const target = e.target as HTMLElement | null;
     if (target?.closest('button, input, select, textarea, [data-no-drag]')) return;
+
+    activeDragCleanupRef.current?.();
+    activeDragCleanupRef.current = null;
 
     dragRef.current = { active: false, layerId, startX: e.clientX, startY: e.clientY };
     dropIndicatorRef.current = null;
@@ -647,13 +655,20 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
       setDropIndicator(nextIndicator);
     };
 
-    const handlePointerUp = () => {
+    const cleanupListeners = () => {
       window.removeEventListener('pointermove', handlePointerMove);
       window.removeEventListener('pointerup', handlePointerUp);
       window.removeEventListener('pointercancel', handlePointerUp);
       stopAutoScroll();
       document.body.style.userSelect = '';
       document.body.style.cursor = '';
+      if (activeDragCleanupRef.current === cleanupListeners) {
+        activeDragCleanupRef.current = null;
+      }
+    };
+
+    const handlePointerUp = () => {
+      cleanupListeners();
 
       if (dragRef.current.active) {
         justDraggedRef.current = true;
@@ -675,6 +690,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
       setDropIndicator(null);
     };
 
+    activeDragCleanupRef.current = cleanupListeners;
     window.addEventListener('pointermove', handlePointerMove);
     window.addEventListener('pointerup', handlePointerUp);
     window.addEventListener('pointercancel', handlePointerUp);
@@ -738,7 +754,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                       total: layers.length,
                     })
                   : t('{count} Layers', { count: layers.length })
-                : t('{count} Steps', { count: historyList.length })}
+                : t('{count} Steps', { count: safeHistoryList.length })}
             </span>
           ) : (
             <HairlineTabs<'layers' | 'history'>
@@ -1337,7 +1353,13 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                           } else {
                             onSelectLayer(layer.id);
                           }
-                          if (activeEditTarget === 'mask' && !layer.maskCanvas && layer.maskEnabled === undefined) {
+                          if (
+                            activeEditTarget === 'mask' &&
+                            !layer.hasMask &&
+                            !layer.maskCanvas &&
+                            layer.maskEnabled === undefined &&
+                            !layer.maskThumbnailUrl
+                          ) {
                             onSelectEditTarget?.('layer');
                           }
                         }}
@@ -1579,7 +1601,8 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                               </div>
                             )}
 
-                            {(layer.maskCanvas ||
+                            {(layer.hasMask ||
+                              layer.maskCanvas ||
                               layer.maskEnabled !== undefined ||
                               layer.maskThumbnailUrl) && (
                               <div
@@ -1702,7 +1725,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                 </div>
 
                 {/* Tucked Collapsible Accordions for Advanced Layer Settings */}
-                {activeLayer && activeLayer.type !== 'folder' && (
+                {activeLayer && !isFolderLikeLayer(activeLayer) && (
                   <div className="shrink-0 border-t border-ui-subtle bg-ui-panel max-h-[45%] overflow-y-auto">
                     {/* Accordion 1: Monochrome Expression Color & Color Threshold */}
                     <SectionDisclosure
@@ -2040,10 +2063,10 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
         ) : (
           /* History Tab */
           <div className="flex-1 overflow-y-auto px-1.5 py-1 space-y-0.5 min-h-0">
-            {!hasOpenDocument || historyList.length === 0 ? (
+            {!hasOpenDocument || safeHistoryList.length === 0 ? (
               <div className="p-4 text-center text-[11px] text-ui-muted">{t('No history')}</div>
             ) : (
-              historyList.map((item, idx) => {
+              safeHistoryList.map((item, idx) => {
                 const isActive = idx === historyIndex;
                 const isFuture = idx > historyIndex;
                 return (
@@ -2094,7 +2117,8 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
           const targetLayer = layers.find((l) => l.id === contextMenu.layerId);
           if (!targetLayer) return null;
           const hasMask = Boolean(
-            targetLayer.maskCanvas ||
+            targetLayer.hasMask ||
+              targetLayer.maskCanvas ||
               targetLayer.maskEnabled !== undefined ||
               targetLayer.maskThumbnailUrl
           );
@@ -2103,6 +2127,8 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
           return (
             <div
               ref={contextMenuRef}
+              role="menu"
+              data-native-occluder="true"
               className="fixed z-50 min-w-44 bg-ui-elevated border border-ui-default rounded-ui-md shadow-ui-popover p-1 text-[11px] text-ui-primary select-none"
               style={{
                 left: Math.max(10, Math.min(contextMenu.x, window.innerWidth - 190)),
@@ -2174,7 +2200,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
 
               <div className="my-0.5 border-t border-ui-subtle" />
 
-              {targetLayer.type !== 'folder' && (
+              {!isFolderLikeLayer(targetLayer) && (
                 <>
                   {!hasMask ? (
                     <button

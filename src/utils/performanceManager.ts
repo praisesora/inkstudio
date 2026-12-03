@@ -77,28 +77,28 @@ export interface GpuTexturePoolSpec {
 
 export const GPU_TEXTURE_POOL_CONFIGS: Record<GpuTexturePoolPreset, GpuTexturePoolSpec> = {
   low: {
-    arrayLayers: 128,
+    arrayLayers: 256,
     maxTexture2D: 512,
-    estimatedVramMb: 32,
-    label: 'Low (32 MB)',
+    estimatedVramMb: 128,
+    label: 'Low (128 MB)',
   },
   balanced: {
-    arrayLayers: 256,
+    arrayLayers: 512,
     maxTexture2D: 1024,
-    estimatedVramMb: 64,
-    label: 'Balanced (64 MB)',
+    estimatedVramMb: 256,
+    label: 'Balanced (256 MB)',
   },
   high: {
-    arrayLayers: 512,
+    arrayLayers: 1024,
     maxTexture2D: 2048,
-    estimatedVramMb: 128,
-    label: 'High (128 MB)',
+    estimatedVramMb: 512,
+    label: 'High (512 MB)',
   },
   ultra: {
-    arrayLayers: 1024,
+    arrayLayers: 2048,
     maxTexture2D: 4096,
-    estimatedVramMb: 256,
-    label: 'Ultra (256 MB)',
+    estimatedVramMb: 1024,
+    label: 'Ultra (1024 MB)',
   },
 };
 
@@ -596,6 +596,13 @@ export interface RegisteredMemoryHooks {
   purgeTiles: () => Promise<number>;
   purgeUndo: () => Promise<number>;
   flushBrushGpuCaches?: () => void;
+  refreshNativeMemoryStats?: () => Promise<{
+    ramTotalBytes: number;
+    ramBudgetBytes: number;
+    vramUsedBytes: number;
+    vramSlotsUsed: number;
+    vramSlotsCapacity: number;
+  } | null>;
 }
 
 type PerfListener = (config: RuntimePerformanceConfig) => void;
@@ -822,9 +829,26 @@ class PerformanceManager {
   }
 
   public async getMemoryTelemetry(): Promise<LiveMemoryTelemetry> {
-    const activeTileBytes = this.memoryHooks?.getActiveTileBytes() ?? 0;
+    let nativeStats: {
+      ramTotalBytes: number;
+      ramBudgetBytes: number;
+      vramUsedBytes: number;
+      vramSlotsUsed: number;
+      vramSlotsCapacity: number;
+    } | null = null;
+    if (this.memoryHooks?.refreshNativeMemoryStats) {
+      try {
+        nativeStats = await this.memoryHooks.refreshNativeMemoryStats();
+      } catch {
+        // Ignore transient native stats errors
+      }
+    }
+
+    const activeTileBytes = nativeStats?.ramTotalBytes ?? this.memoryHooks?.getActiveTileBytes() ?? 0;
     const tileBudgetBytes =
-      this.memoryHooks?.getTileBudgetBytes() ?? this.config.tileMemoryBudgetMb * 1024 * 1024;
+      (nativeStats && nativeStats.ramBudgetBytes > 0 ? nativeStats.ramBudgetBytes : null) ??
+      this.memoryHooks?.getTileBudgetBytes() ??
+      this.config.tileMemoryBudgetMb * 1024 * 1024;
     const undoStats = this.memoryHooks?.getUndoStats() ?? {
       ramSteps: 0,
       diskSteps: 0,
@@ -873,15 +897,22 @@ class PerformanceManager {
       (poolPreset && GPU_TEXTURE_POOL_CONFIGS[poolPreset]) || GPU_TEXTURE_POOL_CONFIGS.high;
 
     const compositor: CompositorTelemetry = this.compositorHooks?.getTelemetry() ?? {
-      backend: this.config.renderBackend === 'canvas2d' ? 'canvas2d' : 'webgl2',
-      rendererName:
-        this.config.renderBackend === 'canvas2d'
+      backend: nativeStats
+        ? 'dx12'
+        : this.config.renderBackend === 'canvas2d'
+          ? 'canvas2d'
+          : 'webgl2',
+      rendererName: nativeStats
+        ? 'Native DX12 Engine'
+        : this.config.renderBackend === 'canvas2d'
           ? 'Canvas 2D (CPU)'
           : this.cachedHardwareInfo?.activeWebGl?.renderer || 'WebGL2',
-      arrayPoolUsed: 0,
-      arrayPoolCapacity: poolSpec.arrayLayers,
+      arrayPoolUsed: nativeStats?.vramSlotsUsed ?? 0,
+      arrayPoolCapacity: nativeStats?.vramSlotsCapacity || poolSpec.arrayLayers,
       texture2DPoolUsed: 0,
-      estimatedVramMb: 0,
+      estimatedVramMb: nativeStats
+        ? Math.round((nativeStats.vramUsedBytes / (1024 * 1024)) * 10) / 10
+        : 0,
       stackCacheHits: 0,
       stackCacheRebuilds: 0,
     };

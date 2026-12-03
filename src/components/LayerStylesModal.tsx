@@ -217,16 +217,32 @@ export const LayerStylesModal: React.FC<LayerStylesModalProps> = ({
     const handleKeyDown = (e: KeyboardEvent) => {
       if (isImeComposing(e)) return;
       if (e.key === 'Escape') {
+        e.preventDefault();
         onClose();
-      } else if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
-        handleConfirm();
+      } else if (
+        e.key === 'Enter' &&
+        !e.shiftKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !(e.target instanceof HTMLButtonElement) &&
+        !(e.target instanceof HTMLTextAreaElement) &&
+        !(e.target instanceof HTMLSelectElement)
+      ) {
+        e.preventDefault();
+        onApply({
+          stroke,
+          dropShadow,
+          outerGlow,
+        });
+        onClose();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, stroke, dropShadow, outerGlow]);
+  }, [isOpen, stroke, dropShadow, outerGlow, onApply, onClose]);
 
   const handlePointerDown = (e: React.PointerEvent) => {
+    if ((e.target as HTMLElement | null)?.closest('button, input, select, textarea')) return;
     isDraggingRef.current = true;
     dragStartRef.current = {
       startX: e.clientX,
@@ -234,7 +250,11 @@ export const LayerStylesModal: React.FC<LayerStylesModalProps> = ({
       initX: pos.x,
       initY: pos.y,
     };
-    (e.target as HTMLElement).setPointerCapture(e.pointerId);
+    try {
+      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore synthetic/unsupported pointer capture
+    }
   };
 
   const handlePointerMove = (e: React.PointerEvent) => {
@@ -250,7 +270,7 @@ export const LayerStylesModal: React.FC<LayerStylesModalProps> = ({
   const handlePointerUp = (e: React.PointerEvent) => {
     isDraggingRef.current = false;
     try {
-      (e.target as HTMLElement).releasePointerCapture(e.pointerId);
+      (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
     } catch {
       // Ignore pointer release failure
     }
@@ -293,6 +313,7 @@ export const LayerStylesModal: React.FC<LayerStylesModalProps> = ({
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
+          onPointerCancel={handlePointerUp}
           className="h-10 flex items-center justify-between px-4 bg-ui-header border-b border-ui-subtle cursor-move text-xs font-medium"
         >
           <span id="layer-styles-modal-title" className="text-ui-primary">

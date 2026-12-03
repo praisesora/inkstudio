@@ -4,8 +4,7 @@ import { ModifierAction } from '../../types/settings';
 import { getBrushTipOutline, resolveBrushTipImage, TipOutline } from '../../utils/brushOutline';
 import { computeTipStampDimensions, isNaturalPaintBrush } from '../../utils/brushMath';
 import { preloadTipImage } from '../../utils/brushStorage';
-import { shouldSuppressDomPointerEvent, subscribeNativeTablet } from '../../utils/nativeTabletInput';
-import { isNativeStrokeTool } from '../../utils/nativeEngineBridge';
+import { isNativeStrokeTool, setNativeCursor } from '../../utils/nativeEngineBridge';
 import { useUiStore } from '../../stores';
 import {
   computeEffectiveCursorAngleDeg,
@@ -126,6 +125,11 @@ export function useCanvasEffects({
     setTipOutline(null);
   }, [activeTipImage, brushSettings.customTipDataUrl, brushSettings.preset]);
 
+  const [liveResizePreview, setLiveResizePreview] = useState<{
+    size: number;
+    hardness: number;
+  } | null>(null);
+
   const isBrushOrEraser = tool === 'brush' || tool === 'decoration' || tool === 'eraser';
   const isPaintUnfilled = tool === 'fill' && fillSettings?.method === 'paint-unfilled';
   const isCustomTip = Boolean(
@@ -133,7 +137,7 @@ export function useCanvasEffects({
   );
   const isSquare = isBrushOrEraser && brushSettings.preset === 'square-digital' && !tipOutline;
 
-  const activeToolSize =
+  const baseActiveToolSize =
     tool === 'liquify' && liquifySettings
       ? liquifySettings.size
       : tool === 'retouch' && retouchSettings
@@ -141,6 +145,8 @@ export function useCanvasEffects({
         : isPaintUnfilled
           ? Math.max(2, Math.min(300, fillSettings?.brushSize ?? 24))
           : brushSettings.size;
+  const activeToolSize =
+    isResizingBrush && liveResizePreview ? liveResizePreview.size : baseActiveToolSize;
   const cursorBaseWidth = Math.max(4, activeToolSize * liveZoom);
   const thicknessRatio = isBrushOrEraser ? (brushSettings.thickness ?? 1.0) : 1.0;
   const thicknessVertical = Boolean(brushSettings.thicknessVertical && isBrushOrEraser);
@@ -294,6 +300,8 @@ export function useCanvasEffects({
       !isPaintUnfilled);
   const shouldHideCursorRingRef = useRef(shouldHideCursorRing);
   shouldHideCursorRingRef.current = shouldHideCursorRing;
+  const nativeCanvasActiveRef = useRef(nativeCanvasActive);
+  nativeCanvasActiveRef.current = nativeCanvasActive;
   const cursorToolRef = useRef(tool);
   cursorToolRef.current = tool;
 
@@ -301,11 +309,15 @@ export function useCanvasEffects({
     ((x: number, y: number, tiltX?: number, tiltY?: number, twist?: number) => void) | null
   >(null);
 
-  // Lightweight visibility toggle when Space/Shift/Alt/pan/rotate/tool changes (ZERO listener teardown!)
+  // Lightweight visibility toggle when Space/Shift/Alt/pan/rotate/tool/nativeCanvasActive changes
+  // (hides DOM cursor ring ONCE on transition instead of mutating style.display on every pointermove)
   useEffect(() => {
-    if (!cursorRingRef.current) return;
+    const ring = cursorRingRef.current;
+    if (!ring) return;
     if (shouldHideCursorRing) {
-      cursorRingRef.current.style.display = 'none';
+      if (ring.style.display !== 'none') {
+        ring.style.display = 'none';
+      }
     } else if (lastPointerPosRef.current && showRingAtLocalPosRef.current) {
       showRingAtLocalPosRef.current(lastPointerPosRef.current.x, lastPointerPosRef.current.y);
     }
@@ -315,9 +327,15 @@ export function useCanvasEffects({
     const viewport = viewportRef.current;
     if (!viewport) return;
 
-    let cachedRect: DOMRect | null = viewport.getBoundingClientRect();
+    let cachedRect: DOMRect | null = nativeCanvasActiveRef.current
+      ? null
+      : viewport.getBoundingClientRect();
     const updateRect = () => {
-      if (viewport) cachedRect = viewport.getBoundingClientRect();
+      if (viewport && !nativeCanvasActiveRef.current) {
+        cachedRect = viewport.getBoundingClientRect();
+      } else {
+        cachedRect = null;
+      }
     };
 
     let ringRafId: number | null = null;
@@ -434,10 +452,23 @@ export function useCanvasEffects({
       twist?: number,
       immediate: boolean = false
     ) => {
+      // When native DX12 canvas owns the cursor & stroke, skip all DOM layout reads & style writes.
+      if (nativeCanvasActiveRef.current && isNativeStrokeTool(cursorToolRef.current)) {
+        return;
+      }
       const ring = cursorRingRef.current;
       if (!ring) return;
 
-      if (forceRefreshRect || !cachedRect) updateRect();
+      if (shouldHideCursorRingRef.current) {
+        if (ring.style.display !== 'none') {
+          ring.style.display = 'none';
+        }
+        return;
+      }
+
+      if (forceRefreshRect || !cachedRect) {
+        cachedRect = viewport.getBoundingClientRect();
+      }
       if (!cachedRect) return;
 
       const x = clientX - cachedRect.left;
@@ -447,16 +478,13 @@ export function useCanvasEffects({
         lastPointerPosRef.current = null;
         lastDirAnchorRef.current = null;
         hasDynamicDirRef.current = false;
-        ring.style.display = 'none';
+        if (ring.style.display !== 'none') {
+          ring.style.display = 'none';
+        }
         return;
       }
 
       lastPointerPosRef.current = { x, y };
-
-      if (shouldHideCursorRingRef.current) {
-        ring.style.display = 'none';
-        return;
-      }
 
       if (immediate) {
         showRingAtLocalPos(x, y, tiltX, tiltY, twist);
@@ -466,22 +494,14 @@ export function useCanvasEffects({
     };
 
     const handleWindowPointerMove = (e: PointerEvent) => {
-      const curTool = cursorToolRef.current;
-      if (
-        (curTool === 'brush' || curTool === 'decoration' || curTool === 'eraser') &&
-        shouldSuppressDomPointerEvent(e.pointerType, e.clientX, e.clientY)
-      ) {
+      if (nativeCanvasActiveRef.current && isNativeStrokeTool(cursorToolRef.current)) {
         return;
       }
       updateCursorRingCoords(e.clientX, e.clientY, false, e.tiltX, e.tiltY, e.twist, false);
     };
 
     const handleViewportPointerEnterOrDown = (e: PointerEvent) => {
-      const curTool = cursorToolRef.current;
-      if (
-        (curTool === 'brush' || curTool === 'decoration' || curTool === 'eraser') &&
-        shouldSuppressDomPointerEvent(e.pointerType, e.clientX, e.clientY)
-      ) {
+      if (nativeCanvasActiveRef.current && isNativeStrokeTool(cursorToolRef.current)) {
         return;
       }
       updateCursorRingCoords(e.clientX, e.clientY, true, e.tiltX, e.tiltY, e.twist, true);
@@ -495,7 +515,7 @@ export function useCanvasEffects({
       lastPointerPosRef.current = null;
       lastDirAnchorRef.current = null;
       hasDynamicDirRef.current = false;
-      if (cursorRingRef.current) {
+      if (cursorRingRef.current && cursorRingRef.current.style.display !== 'none') {
         cursorRingRef.current.style.display = 'none';
       }
     };
@@ -505,31 +525,11 @@ export function useCanvasEffects({
     viewport.addEventListener('pointerenter', handleViewportPointerEnterOrDown, { passive: true });
     viewport.addEventListener('pointerleave', handlePointerLeave, { passive: true });
 
-    // Keep brush ring in sync with native WinTab / Windows Ink packets (XP-Pen / Wacom)
-    const unsubscribeNativeTablet = subscribeNativeTablet((batch) => {
-      if (batch.length === 0) return;
-      const last = batch[batch.length - 1];
-      if (last.phase === 4) {
-        handlePointerLeave();
-        return;
-      }
-      updateCursorRingCoords(
-        last.clientX,
-        last.clientY,
-        false,
-        last.tiltX,
-        last.tiltY,
-        last.twist,
-        false
-      );
-    });
-
     return () => {
       showRingAtLocalPosRef.current = null;
       if (ringRafId !== null && typeof cancelAnimationFrame === 'function') {
         cancelAnimationFrame(ringRafId);
       }
-      unsubscribeNativeTablet();
       window.removeEventListener('resize', updateRect);
       window.removeEventListener('scroll', updateRect, true);
       ro?.disconnect();
@@ -569,16 +569,40 @@ export function useCanvasEffects({
     };
   }, [quickPalettePos, setIsResizingBrush, setQuickPalettePos]);
 
-  // Handle active brush resizing window drag listeners
+  // Handle active brush resizing window drag listeners.
+  // During Ctrl+Alt+Drag, update ONLY the lightweight local on-canvas preview (and native GPU
+  // cursor size) at 60 Hz — committing to the global tool store & full 90-field native brush
+  // config ONCE on pointer-up so BrushPreview & RightSidebar never thrash mid-drag.
   useEffect(() => {
-    if (!isResizingBrush) return;
+    if (!isResizingBrush) {
+      setLiveResizePreview(null);
+      return;
+    }
 
     let rafId: number | null = null;
     let pendingSize = resizeStartSettingsRef.current.size;
     let pendingHardness = resizeStartSettingsRef.current.hardness;
+    let hasChanged = false;
+    setLiveResizePreview({ size: pendingSize, hardness: pendingHardness });
 
-    const commitResize = () => {
+    const flushPreview = () => {
       rafId = null;
+      setLiveResizePreview({ size: pendingSize, hardness: pendingHardness });
+      if (nativeCanvasActiveRef.current && isNativeStrokeTool(tool)) {
+        const cfg = cursorConfigRef.current;
+        void setNativeCursor({
+          size: Math.max(0.5, pendingSize),
+          thicknessRatio: Math.max(0.05, Math.min(1.0, cfg.thicknessRatio || 1.0)),
+          thicknessVertical: cfg.thicknessVertical,
+          tipAngleDeg: cfg.tipAngleDeg,
+          isSquare: isSquare,
+          visible: false,
+        });
+      }
+    };
+
+    const commitFinalSettings = () => {
+      if (!hasChanged) return;
       if (tool === 'liquify' && onUpdateLiquifySettings) {
         onUpdateLiquifySettings({ size: Math.round(pendingSize) });
       } else if (tool === 'retouch' && onUpdateRetouchSettings) {
@@ -598,8 +622,10 @@ export function useCanvasEffects({
     const finishResize = () => {
       if (rafId !== null) {
         cancelAnimationFrame(rafId);
-        commitResize();
+        rafId = null;
       }
+      commitFinalSettings();
+      setLiveResizePreview(null);
       setIsResizingBrush(false);
     };
 
@@ -615,9 +641,10 @@ export function useCanvasEffects({
       const baseSize = Math.max(0.5, resizeStartSettingsRef.current.size);
       const rawSize = baseSize * Math.exp(dx * 0.006) + dx * 0.15;
       const clampedSize = Math.max(0.5, Math.min(1000, rawSize));
-      pendingSize = clampedSize < 10 ? Math.round(clampedSize * 10) / 10 : Math.round(clampedSize);
+      const nextSize =
+        clampedSize < 10 ? Math.round(clampedSize * 10) / 10 : Math.round(clampedSize);
 
-      pendingHardness = Math.max(
+      const nextHardness = Math.max(
         0.05,
         Math.min(
           1.0,
@@ -625,8 +652,13 @@ export function useCanvasEffects({
         )
       );
 
+      if (nextSize === pendingSize && nextHardness === pendingHardness) return;
+      pendingSize = nextSize;
+      pendingHardness = nextHardness;
+      hasChanged = true;
+
       if (rafId === null) {
-        rafId = requestAnimationFrame(commitResize);
+        rafId = requestAnimationFrame(flushPreview);
       }
     };
 
@@ -653,7 +685,17 @@ export function useCanvasEffects({
       document.body.style.cursor = '';
       document.body.style.userSelect = '';
     };
-  }, [isResizingBrush, isPaintUnfilled, onUpdateBrushSettings, onUpdateFillSettings, onUpdateLiquifySettings, onUpdateRetouchSettings, tool, setIsResizingBrush]);
+  }, [
+    isResizingBrush,
+    isPaintUnfilled,
+    isSquare,
+    onUpdateBrushSettings,
+    onUpdateFillSettings,
+    onUpdateLiquifySettings,
+    onUpdateRetouchSettings,
+    tool,
+    setIsResizingBrush,
+  ]);
 
   return {
     tipOutline,
@@ -667,6 +709,7 @@ export function useCanvasEffects({
     cursorWidth,
     cursorHeight,
     totalAngleDeg,
+    liveResizePreview,
     cursorConfigRef,
     lastPointerPosRef,
     cursorRingRef,

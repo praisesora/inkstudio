@@ -28,6 +28,7 @@ import { getBuiltinBrushConfig } from './presetBrushes';
 import { evaluateFastSpline, getLegacyPencilPresetDefaults } from './brushMath';
 import { resolveDualBrushConfig } from './dualBrushConfig';
 import { isNativeCanvasActive, renderNativeBrushPreview } from './nativeEngineBridge';
+import { recoveryService } from '../services/recoveryService';
 
 export interface BrushPreviewOptions {
   preset?: BrushPresetId;
@@ -144,9 +145,206 @@ export interface BrushPreviewOptions {
   height?: number;
 }
 
+interface NativePreviewTask {
+  canvas: HTMLCanvasElement;
+  token: number;
+  cacheKey: string;
+  tool: 'brush' | 'eraser';
+  previewSettings: BrushSettings;
+  strokeColor: string;
+  secondaryColor: string;
+  bgColor: string;
+  targetWidth: number;
+  targetHeight: number;
+}
+
 const previewCache = new Map<string, HTMLCanvasElement>();
-const pendingNativeRequests = new Set<string>();
+const gpuUpgradedCacheKeys = new Set<string>();
+const inFlightNativeKeys = new Set<string>();
+const nativePreviewQueue: NativePreviewTask[] = [];
+const canvasRequestTokens = new WeakMap<HTMLCanvasElement, number>();
+const liveCardDebounceTimers = new WeakMap<HTMLCanvasElement, ReturnType<typeof setTimeout>>();
+
 const MAX_CACHE_ENTRIES = 220;
+const MAX_CONCURRENT_NATIVE_PREVIEWS = 2;
+const LIVE_CARD_NATIVE_DEBOUNCE_MS = 64;
+
+let inFlightNativeCount = 0;
+let drawingActiveUnsub: (() => void) | null = null;
+
+function ensureDrawingIdleResumeListener(): void {
+  if (drawingActiveUnsub !== null) return;
+  drawingActiveUnsub = recoveryService.subscribeDrawingActive((active) => {
+    if (!active && nativePreviewQueue.length > 0) {
+      drainNativePreviewQueue();
+    }
+  });
+}
+
+function setCachedPreview(cacheKey: string, canvas: HTMLCanvasElement, isGpuUpgraded: boolean): void {
+  if (previewCache.has(cacheKey)) {
+    previewCache.delete(cacheKey);
+  } else if (previewCache.size >= MAX_CACHE_ENTRIES) {
+    const firstKey = previewCache.keys().next().value;
+    if (firstKey) {
+      previewCache.delete(firstKey);
+      gpuUpgradedCacheKeys.delete(firstKey);
+    }
+  }
+  previewCache.set(cacheKey, canvas);
+  if (isGpuUpgraded) {
+    gpuUpgradedCacheKeys.add(cacheKey);
+  }
+}
+
+function removeQueuedTasksForCanvas(canvas: HTMLCanvasElement): void {
+  for (let i = nativePreviewQueue.length - 1; i >= 0; i--) {
+    if (nativePreviewQueue[i].canvas === canvas) {
+      nativePreviewQueue.splice(i, 1);
+    }
+  }
+}
+
+/**
+ * Cancels any pending or stale native GPU preview work associated with `canvas`
+ * (called when a `BrushPreview` unmounts or starts a fresh render during slider drag).
+ */
+export function cancelBrushPreviewForCanvas(canvas: HTMLCanvasElement | null | undefined): void {
+  if (!canvas) return;
+  const nextToken = (canvasRequestTokens.get(canvas) ?? 0) + 1;
+  canvasRequestTokens.set(canvas, nextToken);
+  const timer = liveCardDebounceTimers.get(canvas);
+  if (timer !== undefined) {
+    clearTimeout(timer);
+    liveCardDebounceTimers.delete(canvas);
+  }
+  removeQueuedTasksForCanvas(canvas);
+}
+
+function paintCanvasIfCurrent(
+  canvas: HTMLCanvasElement,
+  token: number,
+  source: HTMLCanvasElement,
+  targetWidth: number,
+  targetHeight: number
+): void {
+  if (canvasRequestTokens.get(canvas) !== token) return;
+  const liveCtx = canvas.getContext('2d');
+  if (liveCtx && canvas.width === targetWidth && canvas.height === targetHeight) {
+    liveCtx.clearRect(0, 0, targetWidth, targetHeight);
+    liveCtx.drawImage(source, 0, 0, targetWidth, targetHeight);
+  }
+}
+
+function drainNativePreviewQueue(): void {
+  if (!isNativeCanvasActive()) return;
+  if (recoveryService.getIsDrawingActive()) return;
+
+  while (inFlightNativeCount < MAX_CONCURRENT_NATIVE_PREVIEWS && nativePreviewQueue.length > 0) {
+    if (recoveryService.getIsDrawingActive()) return;
+
+    const idx = nativePreviewQueue.findIndex((t) => !inFlightNativeKeys.has(t.cacheKey));
+    if (idx < 0) return;
+
+    const [task] = nativePreviewQueue.splice(idx, 1);
+    if (!task) continue;
+
+    // Drop stale request if the canvas has already been re-rendered or unmounted
+    if (canvasRequestTokens.get(task.canvas) !== task.token) {
+      continue;
+    }
+
+    // If an identical config was already GPU-rendered while this task waited, paint from cache
+    if (gpuUpgradedCacheKeys.has(task.cacheKey)) {
+      const cached = previewCache.get(task.cacheKey);
+      if (cached) {
+        paintCanvasIfCurrent(task.canvas, task.token, cached, task.targetWidth, task.targetHeight);
+      }
+      continue;
+    }
+
+    inFlightNativeCount += 1;
+    inFlightNativeKeys.add(task.cacheKey);
+
+    void renderNativeBrushPreview(
+      task.tool,
+      task.previewSettings,
+      task.strokeColor,
+      task.secondaryColor,
+      task.targetWidth,
+      task.targetHeight
+    )
+      .then((img) => {
+        if (!img || typeof ImageData === 'undefined') return;
+        const gpuCanvas = document.createElement('canvas');
+        gpuCanvas.width = img.width;
+        gpuCanvas.height = img.height;
+        const gCtx = gpuCanvas.getContext('2d');
+        if (!gCtx) return;
+        if (task.bgColor && task.bgColor !== 'transparent') {
+          gCtx.fillStyle = task.bgColor;
+          gCtx.fillRect(0, 0, gpuCanvas.width, gpuCanvas.height);
+          const tmp = document.createElement('canvas');
+          tmp.width = img.width;
+          tmp.height = img.height;
+          const tCtx = tmp.getContext('2d');
+          tCtx?.putImageData(new ImageData(img.rgba, img.width, img.height), 0, 0);
+          gCtx.drawImage(tmp, 0, 0);
+        } else {
+          gCtx.putImageData(new ImageData(img.rgba, img.width, img.height), 0, 0);
+        }
+        setCachedPreview(task.cacheKey, gpuCanvas, true);
+        paintCanvasIfCurrent(task.canvas, task.token, gpuCanvas, task.targetWidth, task.targetHeight);
+
+        // Paint any other queued canvases waiting on the exact same config hash
+        for (let i = nativePreviewQueue.length - 1; i >= 0; i--) {
+          const waiter = nativePreviewQueue[i];
+          if (waiter.cacheKey === task.cacheKey) {
+            nativePreviewQueue.splice(i, 1);
+            paintCanvasIfCurrent(
+              waiter.canvas,
+              waiter.token,
+              gpuCanvas,
+              waiter.targetWidth,
+              waiter.targetHeight
+            );
+          }
+        }
+      })
+      .finally(() => {
+        inFlightNativeCount = Math.max(0, inFlightNativeCount - 1);
+        inFlightNativeKeys.delete(task.cacheKey);
+        drainNativePreviewQueue();
+      });
+  }
+}
+
+function enqueueNativePreviewTask(task: NativePreviewTask, debounceMs: number): void {
+  ensureDrawingIdleResumeListener();
+  removeQueuedTasksForCanvas(task.canvas);
+  const existingTimer = liveCardDebounceTimers.get(task.canvas);
+  if (existingTimer !== undefined) {
+    clearTimeout(existingTimer);
+    liveCardDebounceTimers.delete(task.canvas);
+  }
+
+  const pushAndDrain = () => {
+    if (canvasRequestTokens.get(task.canvas) !== task.token) return;
+    removeQueuedTasksForCanvas(task.canvas);
+    nativePreviewQueue.push(task);
+    drainNativePreviewQueue();
+  };
+
+  if (debounceMs > 0) {
+    const timer = setTimeout(() => {
+      liveCardDebounceTimers.delete(task.canvas);
+      pushAndDrain();
+    }, debounceMs);
+    liveCardDebounceTimers.set(task.canvas, timer);
+  } else {
+    pushAndDrain();
+  }
+}
 
 function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
@@ -345,17 +543,27 @@ export function renderBrushStrokePreview(
   width: number,
   height: number,
   options: BrushPreviewOptions = {},
-  _isLiveCard: boolean = false
+  isLiveCard: boolean = false
 ): void {
-  renderBrushPreview(canvas, { ...options, width, height });
+  renderBrushPreview(canvas, { ...options, width, height }, isLiveCard);
 }
 
 export function renderBrushPreview(
   canvas: HTMLCanvasElement,
-  options: BrushPreviewOptions = {}
+  options: BrushPreviewOptions = {},
+  isLiveCard: boolean = false
 ): void {
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
+
+  const token = (canvasRequestTokens.get(canvas) ?? 0) + 1;
+  canvasRequestTokens.set(canvas, token);
+  const existingTimer = liveCardDebounceTimers.get(canvas);
+  if (existingTimer !== undefined) {
+    clearTimeout(existingTimer);
+    liveCardDebounceTimers.delete(canvas);
+  }
+  removeQueuedTasksForCanvas(canvas);
 
   const dpr = typeof window !== 'undefined' ? Math.min(2, window.devicePixelRatio || 1) : 1;
   const targetWidth = Math.max(32, Math.round((options.width ?? canvas.width ?? 160) * (options.width ? dpr : 1)));
@@ -378,47 +586,47 @@ export function renderBrushPreview(
   if (cached) {
     ctx.clearRect(0, 0, targetWidth, targetHeight);
     ctx.drawImage(cached, 0, 0);
-    return;
+    if (!isNativeCanvasActive() || gpuUpgradedCacheKeys.has(cacheKey)) {
+      return;
+    }
   }
 
   const size = merged.size ?? 12;
   const displayWidth = calculatePreviewWidth(size, targetHeight, dpr);
   const minSizeFactor = clamp(merged.minSizeFactor ?? 0.15, 0.02, 1.0);
   const usePressure = merged.usePressure !== false;
-  const pts = buildScurvePoints(
-    targetWidth,
-    targetHeight,
-    displayWidth,
-    minSizeFactor,
-    usePressure,
-    merged.pressureCurve
-  );
 
-  const offscreen = document.createElement('canvas');
-  offscreen.width = targetWidth;
-  offscreen.height = targetHeight;
-  const offCtx = offscreen.getContext('2d');
-  if (!offCtx) return;
+  if (!cached) {
+    const pts = buildScurvePoints(
+      targetWidth,
+      targetHeight,
+      displayWidth,
+      minSizeFactor,
+      usePressure,
+      merged.pressureCurve
+    );
 
-  if (bgColor && bgColor !== 'transparent') {
-    offCtx.fillStyle = bgColor;
-    offCtx.fillRect(0, 0, targetWidth, targetHeight);
+    const offscreen = document.createElement('canvas');
+    offscreen.width = targetWidth;
+    offscreen.height = targetHeight;
+    const offCtx = offscreen.getContext('2d');
+    if (!offCtx) return;
+
+    if (bgColor && bgColor !== 'transparent') {
+      offCtx.fillStyle = bgColor;
+      offCtx.fillRect(0, 0, targetWidth, targetHeight);
+    }
+    renderLightweightScurvePreview(offCtx, pts, strokeColor, merged, displayWidth);
+
+    ctx.clearRect(0, 0, targetWidth, targetHeight);
+    ctx.drawImage(offscreen, 0, 0);
+
+    setCachedPreview(cacheKey, offscreen, false);
   }
-  renderLightweightScurvePreview(offCtx, pts, strokeColor, merged, displayWidth);
 
-  ctx.clearRect(0, 0, targetWidth, targetHeight);
-  ctx.drawImage(offscreen, 0, 0);
-
-  if (previewCache.size >= MAX_CACHE_ENTRIES) {
-    const firstKey = previewCache.keys().next().value;
-    if (firstKey) previewCache.delete(firstKey);
-  }
-  previewCache.set(cacheKey, offscreen);
-
-  // On Windows Desktop with native DX12 engine active, asynchronously upgrade the preview
-  // with the exact GPU-rendered S-curve directly from `ink-engine`!
-  if (isNativeCanvasActive() && !pendingNativeRequests.has(cacheKey)) {
-    pendingNativeRequests.add(cacheKey);
+  // On Windows Desktop with native DX12 engine active, queue a concurrency-limited GPU upgrade
+  // (max 2 in-flight, stale requests cancelled on slider drag, skipped while actively drawing).
+  if (isNativeCanvasActive() && !gpuUpgradedCacheKeys.has(cacheKey)) {
     const dualCfg = resolveDualBrushConfig(merged as BrushSettings);
     const previewSettings: BrushSettings = {
       size: displayWidth,
@@ -497,47 +705,28 @@ export function renderBrushPreview(
       preset: merged.preset,
     };
 
-    void renderNativeBrushPreview(
-      isEraser ? 'eraser' : 'brush',
-      previewSettings,
-      strokeColor,
-      merged.secondaryColor ?? '#ffffff',
-      targetWidth,
-      targetHeight
-    )
-      .then((img) => {
-        if (!img || typeof ImageData === 'undefined') return;
-        const gpuCanvas = document.createElement('canvas');
-        gpuCanvas.width = img.width;
-        gpuCanvas.height = img.height;
-        const gCtx = gpuCanvas.getContext('2d');
-        if (!gCtx) return;
-        if (bgColor && bgColor !== 'transparent') {
-          gCtx.fillStyle = bgColor;
-          gCtx.fillRect(0, 0, gpuCanvas.width, gpuCanvas.height);
-          const tmp = document.createElement('canvas');
-          tmp.width = img.width;
-          tmp.height = img.height;
-          const tCtx = tmp.getContext('2d');
-          tCtx?.putImageData(new ImageData(img.rgba, img.width, img.height), 0, 0);
-          gCtx.drawImage(tmp, 0, 0);
-        } else {
-          gCtx.putImageData(new ImageData(img.rgba, img.width, img.height), 0, 0);
-        }
-        previewCache.set(cacheKey, gpuCanvas);
-        const liveCtx = canvas.getContext('2d');
-        if (liveCtx && canvas.width === targetWidth && canvas.height === targetHeight) {
-          liveCtx.clearRect(0, 0, targetWidth, targetHeight);
-          liveCtx.drawImage(gpuCanvas, 0, 0, targetWidth, targetHeight);
-        }
-      })
-      .finally(() => {
-        pendingNativeRequests.delete(cacheKey);
-      });
+    enqueueNativePreviewTask(
+      {
+        canvas,
+        token,
+        cacheKey,
+        tool: isEraser ? 'eraser' : 'brush',
+        previewSettings,
+        strokeColor,
+        secondaryColor: merged.secondaryColor ?? '#ffffff',
+        bgColor,
+        targetWidth,
+        targetHeight,
+      },
+      isLiveCard ? LIVE_CARD_NATIVE_DEBOUNCE_MS : 0
+    );
   }
 }
 
 export function clearBrushPreviewCache() {
   previewCache.clear();
-  pendingNativeRequests.clear();
+  gpuUpgradedCacheKeys.clear();
+  inFlightNativeKeys.clear();
+  nativePreviewQueue.length = 0;
+  inFlightNativeCount = 0;
 }

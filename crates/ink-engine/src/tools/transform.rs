@@ -910,12 +910,15 @@ struct TransformLayerSource {
     /// GPU `Rgba8Unorm` texture for live 120+ FPS preview!
     gpu_tex: wgpu::Texture,
     gpu_view: wgpu::TextureView,
+    gpu_bg: Option<wgpu::BindGroup>,
 }
 
 pub struct GpuTransformEngine {
     bgl: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
     uniform_buf: wgpu::Buffer,
+    uniform_slot_align: u32,
+    uniform_cap_slots: usize,
     vert_buf: wgpu::Buffer,
     vert_cap: usize,
     sampler: wgpu::Sampler,
@@ -949,8 +952,10 @@ impl GpuTransformEngine {
                     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+                        has_dynamic_offset: true,
+                        min_binding_size: std::num::NonZeroU64::new(
+                            std::mem::size_of::<TransformMeshUniforms>() as u64,
+                        ),
                     },
                     count: None,
                 },
@@ -1022,9 +1027,11 @@ impl GpuTransformEngine {
             multiview_mask: None,
             cache: None,
         });
+        let uniform_slot_align = device.limits().min_uniform_buffer_offset_alignment.max(256);
+        let uniform_cap_slots = 16usize;
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ink-transform-uniforms"),
-            size: std::mem::size_of::<TransformMeshUniforms>() as u64,
+            size: (uniform_cap_slots as u64) * (uniform_slot_align as u64),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1046,6 +1053,8 @@ impl GpuTransformEngine {
             bgl,
             pipeline,
             uniform_buf,
+            uniform_slot_align,
+            uniform_cap_slots,
             vert_buf,
             vert_cap,
             sampler,
@@ -1352,6 +1361,7 @@ impl GpuTransformEngine {
                 opacity: layer.meta.opacity.clamp(0.0, 1.0),
                 gpu_tex,
                 gpu_view,
+                gpu_bg: None,
             });
         }
 
@@ -1592,19 +1602,20 @@ impl GpuTransformEngine {
         RectI32::new(x0, y0, (x1 - x0).max(1) as u32, (y1 - y0).max(1) as u32)
     }
 
-    /// Renders the live GPU Transform/Warp preview directly onto `target_view` at 120+ FPS!
+    /// Encodes the live GPU Transform/Warp preview directly into `encoder` (zero extra `queue.submit`!).
     #[allow(clippy::too_many_arguments)]
-    pub fn render_preview(
+    pub fn encode_preview(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
         camera: &CameraState,
         vp_w: u32,
         vp_h: u32,
         dpr: f32,
         target_view: &wgpu::TextureView,
     ) {
-        if !self.active || self.cached_gpu_verts.is_empty() || vp_w == 0 || vp_h == 0 {
+        if !self.active || self.cached_gpu_verts.is_empty() || self.layers.is_empty() || vp_w == 0 || vp_h == 0 {
             return;
         }
         if self.cached_gpu_verts.len() > self.vert_cap {
@@ -1618,8 +1629,25 @@ impl GpuTransformEngine {
         }
         queue.write_buffer(&self.vert_buf, 0, bytemuck::cast_slice(&self.cached_gpu_verts));
 
-        // Render bottom-to-top so multi-layer groups preserve stacking order!
-        for ls in self.layers.iter().rev() {
+        let layer_count = self.layers.len();
+        let stride = self.uniform_slot_align as usize;
+        if layer_count > self.uniform_cap_slots {
+            self.uniform_cap_slots = layer_count.next_power_of_two();
+            self.uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ink-transform-uniforms"),
+                size: (self.uniform_cap_slots as u64) * (self.uniform_slot_align as u64),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            for ls in &mut self.layers {
+                ls.gpu_bg = None;
+            }
+        }
+
+        // Pack all layers' uniforms (bottom-to-top) into one dynamic uniform upload
+        let mut uniform_staging = vec![0u8; layer_count * stride];
+        let u_size = std::mem::size_of::<TransformMeshUniforms>();
+        for (idx, ls) in self.layers.iter_mut().rev().enumerate() {
             let u = TransformMeshUniforms {
                 viewport_size_phys: [vp_w as f32, vp_h as f32],
                 doc_size: [self.doc_width as f32, self.doc_height as f32],
@@ -1633,52 +1661,82 @@ impl GpuTransformEngine {
                 dpr: dpr.max(0.05),
                 opacity: ls.opacity,
             };
-            queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&u));
-            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("ink-transform-mesh-bg"),
-                layout: &self.bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.uniform_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&ls.gpu_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&self.sampler),
-                    },
-                ],
-            });
-            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("ink-transform-preview-enc"),
-            });
-            {
-                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("ink-transform-preview-pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: target_view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Load,
-                            store: wgpu::StoreOp::Store,
+            let dst = idx * stride;
+            uniform_staging[dst..dst + u_size].copy_from_slice(bytemuck::bytes_of(&u));
+            if ls.gpu_bg.is_none() {
+                ls.gpu_bg = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("ink-transform-mesh-bg"),
+                    layout: &self.bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &self.uniform_buf,
+                                offset: 0,
+                                size: std::num::NonZeroU64::new(u_size as u64),
+                            }),
                         },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                pass.set_pipeline(&self.pipeline);
-                pass.set_bind_group(0, &bg, &[]);
-                pass.set_vertex_buffer(0, self.vert_buf.slice(..));
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&ls.gpu_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Sampler(&self.sampler),
+                        },
+                    ],
+                }));
+            }
+        }
+        queue.write_buffer(&self.uniform_buf, 0, &uniform_staging);
+
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("ink-transform-preview-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_vertex_buffer(0, self.vert_buf.slice(..));
+        for (idx, ls) in self.layers.iter().rev().enumerate() {
+            let dyn_off = (idx as u32) * self.uniform_slot_align;
+            if let Some(ref bg) = ls.gpu_bg {
+                pass.set_bind_group(0, bg, &[dyn_off]);
                 pass.draw(0..self.cached_gpu_verts.len() as u32, 0..1);
             }
-            queue.submit(Some(enc.finish()));
         }
+    }
+
+    /// Renders the live GPU Transform/Warp preview directly onto `target_view` at 120+ FPS!
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_preview(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        camera: &CameraState,
+        vp_w: u32,
+        vp_h: u32,
+        dpr: f32,
+        target_view: &wgpu::TextureView,
+    ) {
+        if !self.active || self.cached_gpu_verts.is_empty() || self.layers.is_empty() || vp_w == 0 || vp_h == 0 {
+            return;
+        }
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("ink-transform-preview-enc"),
+        });
+        self.encode_preview(device, queue, &mut enc, camera, vp_w, vp_h, dpr, target_view);
+        queue.submit(Some(enc.finish()));
     }
 
     /// High-quality CPU Rayon Lanczos-3 / Lossless 90°-step bake for a single source layer buffer.
@@ -1939,6 +1997,7 @@ impl GpuTransformEngine {
                     if let Some(layer) = d.layer_mut(&ls.layer_id) {
                         layer.grid.tiles = ls.before_tiles.clone();
                         layer.grid.mark_all_lods_dirty();
+                        layer.grid.bump_version();
                     }
                 }
                 d.dirty_for_render = true;

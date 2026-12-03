@@ -15,6 +15,7 @@ import { multiplayerService } from '../../services/multiplayerService';
 import {
   clearNativeLayer,
   fromNativeLayerNodeMeta,
+  getHistorySnapshotEntries,
   nativeGetHistory,
   nativeJumpHistory,
   nativePushHistoryMeta,
@@ -27,7 +28,9 @@ import {
   NativeHistoryStateSnapshot,
   requestNativeThumbnails,
   subscribeNativeHistory,
+  subscribeNativeStrokeCommitted,
 } from '../../utils/nativeEngineBridge';
+import { recoveryService } from '../../services/recoveryService';
 import { documentStoreActions } from '../../stores';
 import {
   ApplyDocumentStateDeltaFn,
@@ -110,7 +113,9 @@ export function useDrawingHistory({
   abortActiveStrokeRef,
 }: UseDrawingHistoryParams): UseDrawingHistoryResult {
   const activeSessionIdRef = useRef<string | null>(activeSessionId ?? null);
+  const initializedHistoryDocRef = useRef<string | null>(null);
   const historyIndexRef = useRef<number>(-1);
+  const lastHistorySigRef = useRef<string>('');
   const pendingHistoryTasksRef = useRef<Array<() => void>>([]);
 
   const [historyList, setHistoryList] = useState<HistoryItemMeta[]>([]);
@@ -118,17 +123,38 @@ export function useDrawingHistory({
   const [canUndo, setCanUndo] = useState(false);
   const [canRedo, setCanRedo] = useState(false);
 
-  const applyNativeHistorySnapshot = useCallback((snap: NativeHistoryStateSnapshot) => {
-    historyIndexRef.current = snap.index;
-    setHistoryIndex(snap.index);
-    setCanUndo(snap.canUndo);
-    setCanRedo(snap.canRedo);
-    setHistoryList(snap.items);
-  }, []);
+  const applyNativeHistorySnapshot = useCallback(
+    (snap: NativeHistoryStateSnapshot | null | undefined) => {
+      if (!snap || typeof snap !== 'object') return;
+      const entries = getHistorySnapshotEntries(snap);
+      const safeIndex =
+        typeof snap.index === 'number' && Number.isFinite(snap.index)
+          ? snap.index
+          : entries.length - 1;
+      const lastEntryId = entries.length > 0 ? entries[entries.length - 1]?.id ?? '' : '';
+      const currentEntryId =
+        safeIndex >= 0 && safeIndex < entries.length ? entries[safeIndex]?.id ?? '' : '';
+      const nextCanUndo = Boolean(snap.canUndo);
+      const nextCanRedo = Boolean(snap.canRedo);
+      const sig = `${safeIndex}|${entries.length}|${lastEntryId}|${currentEntryId}|${nextCanUndo ? 1 : 0}|${nextCanRedo ? 1 : 0}`;
+      if (sig === lastHistorySigRef.current) return;
+      lastHistorySigRef.current = sig;
+
+      historyIndexRef.current = safeIndex;
+      setHistoryIndex(safeIndex);
+      setCanUndo(nextCanUndo);
+      setCanRedo(nextCanRedo);
+      setHistoryList(entries);
+    },
+    []
+  );
 
   const applyNativeMutationResult = useCallback(
     (res: NativeHistoryMutationResult | null, direction: 'undo' | 'redo' = 'redo') => {
-      if (!res) return;
+      if (!res || !res.doc) return;
+      if (activeSessionIdRef.current && res.doc.id && res.doc.id !== activeSessionIdRef.current) {
+        return;
+      }
       applyNativeHistorySnapshot(res.doc.history);
       if (res.documentStateDelta) {
         onApplyDocumentStateDeltaRef?.current?.(res.documentStateDelta, direction);
@@ -159,6 +185,14 @@ export function useDrawingHistory({
       if (res.changedLayerIds.length > 0) {
         void requestNativeThumbnails(res.doc.id, res.changedLayerIds);
       }
+      if (
+        res.changedLayerIds.length > 0 ||
+        res.dimensionsChanged ||
+        res.layersChanged ||
+        res.documentStateDelta
+      ) {
+        documentStoreActions.markDocumentDirty(res.doc.id, true);
+      }
     },
     [
       activeLayerIdRef,
@@ -170,12 +204,28 @@ export function useDrawingHistory({
     ]
   );
 
-  // Subscribe to live Rust CoW history updates (strokes, fills, transforms, liquify, filters, selections)
+  // Subscribe to live Rust CoW history updates & committed native strokes so history,
+  // undo/redo buttons, and the dirty-document (`*`) indicator always stay synchronized.
   useEffect(() => {
-    return subscribeNativeHistory((ev) => {
+    const unsubHistory = subscribeNativeHistory((ev) => {
       if (activeSessionIdRef.current && ev.docId !== activeSessionIdRef.current) return;
       applyNativeHistorySnapshot(ev.history);
     });
+    const unsubStroke = subscribeNativeStrokeCommitted((ev) => {
+      const targetDocId = ev.docId || activeSessionIdRef.current;
+      if (activeSessionIdRef.current && ev.docId && ev.docId !== activeSessionIdRef.current) return;
+      if (ev.history) {
+        applyNativeHistorySnapshot(ev.history);
+      }
+      if (targetDocId) {
+        documentStoreActions.markDocumentDirty(targetDocId, true);
+        recoveryService.notifyNativeStrokeCommitted(targetDocId);
+      }
+    });
+    return () => {
+      unsubHistory();
+      unsubStroke();
+    };
   }, [applyNativeHistorySnapshot]);
 
   const pushHistoryStep = useCallback<PushHistoryStepFn>(
@@ -191,13 +241,13 @@ export function useDrawingHistory({
       _peerId?: string | number,
       _strokeId?: string,
       _isMaskEdit?: boolean,
-      layerTreeDelta?: LayerTreeDelta,
+      _layerTreeDelta?: LayerTreeDelta,
       documentStateDelta?: DocumentStateDelta
     ) => {
       const docId = activeSessionIdRef.current;
       if (!docId) return;
       // Rust owns all raster/layer CoW history; forward compact metadata deltas (rulers, timeline, selection)
-      if (documentStateDelta && !explicitTileDeltas?.length && !layerTreeDelta) {
+      if (documentStateDelta && !explicitTileDeltas?.length) {
         void nativePushHistoryMeta({
           docId,
           actionType,
@@ -205,9 +255,13 @@ export function useDrawingHistory({
           layerId: targetLayerId || null,
           documentStateDelta,
           coalesceKey: documentStateDelta.coalesceKey,
-        }).then((snap) => {
-          if (snap) applyNativeHistorySnapshot(snap);
-        });
+        })
+          .then((snap) => {
+            if (snap && activeSessionIdRef.current === docId) {
+              applyNativeHistorySnapshot(snap);
+            }
+          })
+          .catch((err) => console.warn('[History] Native pushHistoryMeta failed:', err));
       }
     },
     [applyNativeHistorySnapshot]
@@ -361,12 +415,15 @@ export function useDrawingHistory({
     if (dims.width <= 0 || dims.height <= 0) return;
     const docId = activeSessionIdRef.current;
     if (!docId) return;
-    void clearNativeLayer(docId, activeLayerId, true).then((snap) => {
-      if (snap) {
-        applyNativeHistorySnapshot(snap.history);
-        void requestNativeThumbnails(docId, [activeLayerId]);
-      }
-    });
+    void clearNativeLayer(docId, activeLayerId, true)
+      .then((snap) => {
+        if (snap && activeSessionIdRef.current === docId) {
+          applyNativeHistorySnapshot(snap.history);
+          documentStoreActions.markDocumentDirty(docId, true);
+          void requestNativeThumbnails(docId, [activeLayerId]);
+        }
+      })
+      .catch((err) => console.warn('[History] Native clearCanvas failed:', err));
   }, [activeLayerId, activeLayerLocked, applyNativeHistorySnapshot, dimensionsRef]);
 
   const resetHistory = useCallback(
@@ -374,6 +431,7 @@ export function useDrawingHistory({
       flushPendingHistoryTasks();
       const docId = targetDocumentId ?? activeSessionIdRef.current;
       if (!docId) {
+        lastHistorySigRef.current = '';
         historyIndexRef.current = -1;
         setHistoryList([]);
         setHistoryIndex(-1);
@@ -381,28 +439,36 @@ export function useDrawingHistory({
         setCanRedo(false);
         return;
       }
-      void nativeResetHistory(docId, t('New Document')).then((snap) => {
-        if (snap && (!targetDocumentId || targetDocumentId === activeSessionIdRef.current)) {
-          applyNativeHistorySnapshot(snap);
-        }
-      });
+      lastHistorySigRef.current = '';
+      void nativeResetHistory(docId, t('New Document'))
+        .then((snap) => {
+          if (snap && (!targetDocumentId || targetDocumentId === activeSessionIdRef.current)) {
+            applyNativeHistorySnapshot(snap);
+          }
+        })
+        .catch((err) => console.warn('[History] Native resetHistory failed:', err));
     },
     [applyNativeHistorySnapshot, flushPendingHistoryTasks]
   );
 
-  // Sync history list from Rust whenever the active document tab changes
+  // Sync history list from Rust whenever the active document tab changes (including initial mount)
   useEffect(() => {
-    const prevDocId = activeSessionIdRef.current;
     const nextDocId = activeSessionId ?? null;
-    if (prevDocId === nextDocId) return;
+    const prevDocId = activeSessionIdRef.current;
+    const alreadyInitialized = initializedHistoryDocRef.current === nextDocId;
+    if (prevDocId === nextDocId && alreadyInitialized) return;
 
-    flushPendingHistoryTasks();
-    if (isDrawingRef.current) {
-      abortActiveStrokeRef.current();
+    if (prevDocId !== nextDocId) {
+      flushPendingHistoryTasks();
+      if (isDrawingRef.current) {
+        abortActiveStrokeRef.current();
+      }
+      lastStrokeEndRef.current = null;
     }
 
     activeSessionIdRef.current = nextDocId;
-    lastStrokeEndRef.current = null;
+    initializedHistoryDocRef.current = nextDocId;
+    lastHistorySigRef.current = '';
 
     if (!nextDocId) {
       historyIndexRef.current = -1;
@@ -413,11 +479,13 @@ export function useDrawingHistory({
       return;
     }
 
-    void nativeGetHistory(nextDocId).then((snap) => {
-      if (snap && activeSessionIdRef.current === nextDocId) {
-        applyNativeHistorySnapshot(snap);
-      }
-    });
+    void nativeGetHistory(nextDocId)
+      .then((snap) => {
+        if (snap && activeSessionIdRef.current === nextDocId) {
+          applyNativeHistorySnapshot(snap);
+        }
+      })
+      .catch(() => {});
   }, [
     abortActiveStrokeRef,
     activeSessionId,

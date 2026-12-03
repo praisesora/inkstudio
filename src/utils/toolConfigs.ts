@@ -174,16 +174,19 @@ export function resolveGradientStops(
   primaryColor: string,
   secondaryColor: string
 ): ParsedRgbaStop[] {
-  const raw = settings.stops.length >= 2 ? settings.stops : DEFAULT_GRADIENT_SETTINGS.stops;
+  const candidateStops = Array.isArray(settings?.stops)
+    ? settings.stops.filter((s) => Boolean(s) && typeof s === 'object')
+    : [];
+  const raw = candidateStops.length >= 2 ? candidateStops : DEFAULT_GRADIENT_SETTINGS.stops;
   const sorted = [...raw]
     .map((s) => ({
       offset: Math.max(0, Math.min(1, Number.isFinite(s.offset) ? s.offset : 0)),
-      color: s.color,
+      color: typeof s.color === 'string' && s.color ? s.color : '#000000',
       opacity: Math.max(0, Math.min(1, Number.isFinite(s.opacity) ? s.opacity : 1)),
     }))
     .sort((a, b) => a.offset - b.offset);
 
-  if (settings.useForegroundBackground && sorted.length >= 2) {
+  if (settings?.useForegroundBackground && sorted.length >= 2) {
     sorted[0] = { ...sorted[0], color: primaryColor || '#000000' };
     sorted[sorted.length - 1] = {
       ...sorted[sorted.length - 1],
@@ -223,11 +226,14 @@ export function createDefaultGradientMesh(
   const w = Math.max(1, bounds.width);
   const h = Math.max(1, bounds.height);
 
+  const safeStops = Array.isArray(stops) ? stops : [];
+  const midStopColor = safeStops.length > 2 ? safeStops[Math.floor(safeStops.length / 2)]?.color : undefined;
+  const endStopColor = safeStops.length > 0 ? safeStops[safeStops.length - 1]?.color : undefined;
   const cornerColors = [
     primaryColor || '#3b82f6',
     secondaryColor || '#f43f5e',
-    stops && stops.length > 2 ? stops[Math.floor(stops.length / 2)].color : '#10b981',
-    stops && stops.length > 0 ? stops[stops.length - 1].color : '#f59e0b',
+    typeof midStopColor === 'string' && midStopColor ? midStopColor : '#10b981',
+    typeof endStopColor === 'string' && endStopColor ? endStopColor : '#f59e0b',
   ];
   const parsedCorners = cornerColors.map((c) => parseHexRgb(c));
 
@@ -540,20 +546,31 @@ export function toNativeGradientParams(params: {
     const b = getGradientMeshBounds(mesh);
     const w = Math.max(1, b.width);
     const h = Math.max(1, b.height);
+    const cx = b.minX + w * 0.5;
+    const cy = b.minY + h * 0.5;
+    const rotRad = ((mesh.rotationDeg ?? 0) * Math.PI) / 180;
+    const cRot = Math.cos(-rotRad);
+    const sRot = Math.sin(-rotRad);
+    // Rust GradientMeshParams uses cell counts (stride = cols + 1, expecting (cols+1)*(rows+1) nodes),
+    // whereas TS GradientMeshState stores vertex counts (mesh.cols * mesh.rows === mesh.nodes.length).
+    const cellCols = Math.max(1, mesh.cols - 1);
+    const cellRows = Math.max(1, mesh.rows - 1);
     nativeMesh = {
-      cols: mesh.cols,
-      rows: mesh.rows,
+      cols: cellCols,
+      rows: cellRows,
       x: b.minX,
       y: b.minY,
       width: w,
       height: h,
-      rotation: ((mesh.rotationDeg ?? 0) * Math.PI) / 180,
-      nodes: mesh.nodes.map((n, idx) => {
-        const c = idx % mesh.cols;
-        const r = Math.floor(idx / mesh.cols);
+      rotation: rotRad,
+      nodes: mesh.nodes.map((n) => {
+        const dx = n.x - cx;
+        const dy = n.y - cy;
+        const lx = dx * cRot - dy * sRot;
+        const ly = dx * sRot + dy * cRot;
         return {
-          u: mesh.cols > 1 ? c / (mesh.cols - 1) : 0,
-          v: mesh.rows > 1 ? r / (mesh.rows - 1) : 0,
+          u: Math.max(0, Math.min(1, lx / w + 0.5)),
+          v: Math.max(0, Math.min(1, ly / h + 0.5)),
           color: n.color,
           opacity: n.opacity,
         };
@@ -724,11 +741,24 @@ export interface TileHistogramMap {
  */
 export function buildMonotonicCubicSplineLut(points: [number, number][]): Uint8Array {
   const lut = new Uint8Array(256);
-  if (!points || points.length === 0) {
+  const validPoints: [number, number][] = Array.isArray(points)
+    ? points
+        .filter(
+          (pt): pt is [number, number] =>
+            Array.isArray(pt) &&
+            pt.length >= 2 &&
+            typeof pt[0] === 'number' &&
+            typeof pt[1] === 'number' &&
+            Number.isFinite(pt[0]) &&
+            Number.isFinite(pt[1])
+        )
+        .map(([x, y]) => [x, y])
+    : [];
+  if (validPoints.length === 0) {
     for (let i = 0; i < 256; i++) lut[i] = i;
     return lut;
   }
-  const sorted = [...points].sort((a, b) => a[0] - b[0]);
+  const sorted = validPoints.sort((a, b) => a[0] - b[0]);
   const unique: [number, number][] = [];
   for (const pt of sorted) {
     if (unique.length > 0 && Math.abs(unique[unique.length - 1][0] - pt[0]) < 1e-4) {
@@ -824,7 +854,16 @@ export function buildGradientMapLut(
   interpolation: 'linear' | 'smooth' = 'linear'
 ): Uint8ClampedArray {
   const lut = new Uint8ClampedArray(256 * 4);
-  if (!stops || stops.length === 0) {
+  const validStops = Array.isArray(stops)
+    ? stops.filter(
+        (s) =>
+          Boolean(s) &&
+          typeof s === 'object' &&
+          typeof s.position === 'number' &&
+          Number.isFinite(s.position)
+      )
+    : [];
+  if (validStops.length === 0) {
     for (let i = 0; i < 256; i++) {
       lut[i * 4] = i;
       lut[i * 4 + 1] = i;
@@ -833,7 +872,7 @@ export function buildGradientMapLut(
     }
     return lut;
   }
-  const sorted = [...stops]
+  const sorted = [...validStops]
     .sort((a, b) => a.position - b.position)
     .map((s) => ({
       pos: Math.max(0, Math.min(1, s.position)),
@@ -889,7 +928,7 @@ export function toNativeFilterSpec(type: FilterType, params: Record<string, unkn
         kind: 'unsharp-mask',
         amount: Number(params.amount ?? 1.0),
         radius: Number(params.radius ?? 2.0),
-        threshold: Math.round(Number(params.threshold ?? 0)),
+        threshold: Math.max(0, Math.min(255, Math.round(Number(params.threshold ?? 0)))),
       };
     case 'film-grain':
     default:
@@ -898,7 +937,7 @@ export function toNativeFilterSpec(type: FilterType, params: Record<string, unkn
         intensity: Number(params.intensity ?? 25),
         size: Number(params.size ?? 1),
         monochrome: params.monochromatic !== false,
-        seed: Math.round(Number(params.seed ?? 1337)),
+        seed: Math.max(0, Math.round(Number(params.seed ?? 1337))) >>> 0,
       };
   }
 }

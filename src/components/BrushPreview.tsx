@@ -1,6 +1,10 @@
 import React, { useRef, useEffect, useState } from 'react';
 import { BrushSettings, BrushPresetId, CspSubTip } from '../types/editor';
-import { renderBrushStrokePreview, BrushPreviewOptions } from '../utils/brushPreview';
+import {
+  cancelBrushPreviewForCanvas,
+  renderBrushStrokePreview,
+  BrushPreviewOptions,
+} from '../utils/brushPreview';
 import { getBuiltinBrushConfig } from '../utils/presetBrushes';
 import { getPreloadedTipImage, preloadTipImage } from '../utils/brushStorage';
 import { DEFAULT_BRUSH_PRESET_ID } from '../utils/brushPresetManager';
@@ -452,6 +456,7 @@ export const BrushPreview: React.FC<BrushPreviewProps> = React.memo(({
         cancelAnimationFrame(rafIdRef.current);
         rafIdRef.current = null;
       }
+      cancelBrushPreviewForCanvas(canvas);
     };
   }, [
     isVisible,

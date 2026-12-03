@@ -95,9 +95,14 @@ function buildSignature(bindings: readonly NativeOsHotkeyBinding[], recording: b
   return `${recording ? 'R' : 'N'}|${sorted}`;
 }
 
-async function flushNativeSync(): Promise<void> {
+let nativeSyncGeneration = 0;
+let nativeSyncChain: Promise<void> = Promise.resolve();
+
+async function runNativeSyncStep(gen: number): Promise<void> {
+  if (gen !== nativeSyncGeneration) return;
   const recording = activeRecordingCount > 0;
-  const sig = buildSignature(lastBindings, recording);
+  const bindingsSnapshot = lastBindings.slice();
+  const sig = buildSignature(bindingsSnapshot, recording);
   if (sig === lastSentSignature && activeChannel !== null) return;
 
   if (!isTauriEnvironment()) {
@@ -107,11 +112,15 @@ async function flushNativeSync(): Promise<void> {
 
   try {
     const { invoke, Channel } = await import('@tauri-apps/api/core');
-    if (lastBindings.length === 0 && !recording) {
+    if (gen !== nativeSyncGeneration) return;
+
+    if (bindingsSnapshot.length === 0 && !recording) {
       if (activeChannel !== null) {
         await invoke('os_hotkeys_stop');
       }
-      lastSentSignature = sig;
+      if (gen === nativeSyncGeneration) {
+        lastSentSignature = sig;
+      }
       return;
     }
 
@@ -130,14 +139,22 @@ async function flushNativeSync(): Promise<void> {
     }
 
     await invoke('os_hotkeys_sync', {
-      bindings: lastBindings,
+      bindings: bindingsSnapshot,
       recording,
       onEvent: activeChannel,
     });
-    lastSentSignature = sig;
+    if (gen === nativeSyncGeneration) {
+      lastSentSignature = sig;
+    }
   } catch {
     // Non-desktop or unavailable backend: keep silent fallback to DOM KeyboardEvents
   }
+}
+
+function flushNativeSync(): Promise<void> {
+  const gen = ++nativeSyncGeneration;
+  nativeSyncChain = nativeSyncChain.then(() => runNativeSyncStep(gen));
+  return nativeSyncChain;
 }
 
 export function syncNativeOsHotkeys(

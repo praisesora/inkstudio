@@ -471,6 +471,69 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
+/// Shared WGSL helper implementing all 12 CSP Dual Brush composite modes (`DualBrushEngine.ts` parity).
+pub const DUAL_BRUSH_COMBINE_WGSL: &str = r#"
+fn combine_dual_alpha(a1: f32, a2: f32, mode: u32) -> f32 {
+    let p = clamp(a1, 0.0, 1.0);
+    let s = clamp(a2, 0.0, 1.0);
+    switch (mode) {
+        case 0u: {
+            // multiply
+            return p * s;
+        }
+        case 1u: {
+            // darken
+            return min(p, s);
+        }
+        case 2u: {
+            // subtract (cuts secondary mask out of primary)
+            return max(0.0, p - s);
+        }
+        case 3u: {
+            // compare-density
+            return min(p, max(0.0, s));
+        }
+        case 4u: {
+            // linear-burn
+            return max(0.0, p + s - 1.0);
+        }
+        case 5u: {
+            // color-burn
+            if (p <= 0.0005) { return 0.0; }
+            if (s <= 0.0005) { return 0.0; }
+            return clamp(1.0 - min(1.0, (1.0 - p) / max(0.005, s)), 0.0, 1.0) * step(0.001, p);
+        }
+        case 6u: {
+            // height (physical tooth cut modulated by secondary alpha)
+            return clamp(smoothstep(0.0, 0.55, p + s - 0.85) * p, 0.0, 1.0);
+        }
+        case 7u: {
+            // overlay (masked to primary stroke silhouette so empty canvas stays clean)
+            if (p <= 0.0005) { return 0.0; }
+            let ov = select(1.0 - 2.0 * (1.0 - p) * (1.0 - s), 2.0 * p * s, p < 0.5);
+            return clamp(ov, 0.0, 1.0);
+        }
+        case 8u: {
+            // screen
+            return clamp(p + s - p * s, 0.0, 1.0);
+        }
+        case 9u: {
+            // lighten
+            return max(p, s);
+        }
+        case 10u: {
+            // hard-mix
+            if (p <= 0.0005) { return 0.0; }
+            return step(1.0, p + s);
+        }
+        default: {
+            // 11: normal (unmasked primary over secondary union)
+            return clamp(p + s * (1.0 - p), 0.0, 1.0);
+        }
+    }
+}
+"#;
+
 /// Per-tile post-processing compute shader implementing:
 /// 1. All 12 CSP Dual Brush composite modes (`primary_slot` + `secondary_slot`), AND
 /// 2. Per-stroke Paper Grain (`paperTextureApplyEachPlot == false`, i.e., `TextureForPlot = 0`)
@@ -508,66 +571,7 @@ struct StrokePostUniforms {{
 
 {PAPER_GRAIN_WGSL}
 
-/// All 12 CSP Dual Brush composite modes (`DualBrushEngine.ts` parity).
-fn combine_dual_alpha(a1: f32, a2: f32, mode: u32) -> f32 {{
-    let p = clamp(a1, 0.0, 1.0);
-    let s = clamp(a2, 0.0, 1.0);
-    switch (mode) {{
-        case 0u: {{
-            // multiply
-            return p * s;
-        }}
-        case 1u: {{
-            // darken
-            return min(p, s);
-        }}
-        case 2u: {{
-            // subtract (cuts secondary mask out of primary)
-            return max(0.0, p - s);
-        }}
-        case 3u: {{
-            // compare-density
-            return min(p, max(0.0, s));
-        }}
-        case 4u: {{
-            // linear-burn
-            return max(0.0, p + s - 1.0);
-        }}
-        case 5u: {{
-            // color-burn
-            if (p <= 0.0005) {{ return 0.0; }}
-            if (s <= 0.0005) {{ return 0.0; }}
-            return clamp(1.0 - min(1.0, (1.0 - p) / max(0.005, s)), 0.0, 1.0) * step(0.001, p);
-        }}
-        case 6u: {{
-            // height (physical tooth cut modulated by secondary alpha)
-            return clamp(smoothstep(0.0, 0.55, p + s - 0.85) * p, 0.0, 1.0);
-        }}
-        case 7u: {{
-            // overlay (masked to primary stroke silhouette so empty canvas stays clean)
-            if (p <= 0.0005) {{ return 0.0; }}
-            let ov = select(1.0 - 2.0 * (1.0 - p) * (1.0 - s), 2.0 * p * s, p < 0.5);
-            return clamp(ov, 0.0, 1.0);
-        }}
-        case 8u: {{
-            // screen
-            return clamp(p + s - p * s, 0.0, 1.0);
-        }}
-        case 9u: {{
-            // lighten
-            return max(p, s);
-        }}
-        case 10u: {{
-            // hard-mix
-            if (p <= 0.0005) {{ return 0.0; }}
-            return step(1.0, p + s);
-        }}
-        default: {{
-            // 11: normal (unmasked primary over secondary union)
-            return clamp(p + s * (1.0 - p), 0.0, 1.0);
-        }}
-    }}
-}}
+{DUAL_BRUSH_COMBINE_WGSL}
 
 @compute @workgroup_size(16, 16, 1)
 fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {{

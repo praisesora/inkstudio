@@ -428,7 +428,10 @@ export const CommandBar: React.FC<CommandBarProps> = React.memo(({
             </button>
 
             {isCustomizeOpen && (
-              <div className="fixed top-9 left-1/2 -translate-x-1/2 w-64 rounded-ui-md shadow-ui-popover p-2 z-50 text-[11px] bg-ui-elevated border border-ui-default text-ui-primary">
+              <div
+                data-native-occluder="true"
+                className="fixed top-9 left-1/2 -translate-x-1/2 w-64 rounded-ui-md shadow-ui-popover p-2 z-50 text-[11px] bg-ui-elevated border border-ui-default text-ui-primary"
+              >
                 <div className="flex items-center justify-between pb-1.5 mb-1.5 border-b border-ui-subtle">
                   <span className="font-medium text-xs">{t('Command Bar')}</span>
                   <button
@@ -580,6 +583,7 @@ export const CommandBar: React.FC<CommandBarProps> = React.memo(({
         {isPresetMenuOpen && (
           <div
             data-testid="workspace-preset-menu"
+            data-native-occluder="true"
             className="absolute top-7 right-0 w-60 rounded-ui-md shadow-ui-popover p-1.5 z-50 text-[11px] bg-ui-elevated border border-ui-default text-ui-primary"
           >
             <div className="px-2 py-0.5 text-[9.5px] uppercase tracking-wider text-ui-muted">

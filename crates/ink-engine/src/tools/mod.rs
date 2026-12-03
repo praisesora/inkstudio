@@ -26,8 +26,9 @@ use std::borrow::Cow;
 
 pub use fill::{
     enclose_and_fill_document, flood_fill_document, lasso_fill_document, paint_unfilled_document,
-    pick_color_document, EncloseFillParams, EncloseTarget, FillOutcome, FillReferMode,
-    FloodFillParams, LassoFillParams, PaintUnfilledParams, PickedColorDto,
+    pick_color_document, pick_color_document_for_layer, EncloseFillParams, EncloseTarget,
+    FillOutcome, FillReferMode, FloodFillParams, LassoFillParams, PaintUnfilledParams,
+    PickedColorDto,
 };
 pub use filters::{
     apply_filter_rgba8, apply_image_op_to_document, apply_tonal_rgba8, compute_layer_histogram,
@@ -143,7 +144,7 @@ pub struct GpuToolPreviewOverlay {
     pipeline: wgpu::RenderPipeline,
     uniform_buf: wgpu::Buffer,
     sampler: wgpu::Sampler,
-    active_tex: Option<(wgpu::Texture, wgpu::TextureView, RectI32, f32)>,
+    active_tex: Option<(wgpu::Texture, wgpu::TextureView, wgpu::BindGroup, RectI32, f32)>,
     /// When set, hides this layer in the base compositor while a live Filter/Tonal replacement preview is shown.
     pub replaced_layer_id: Option<String>,
 }
@@ -289,7 +290,25 @@ impl GpuToolPreviewOverlay {
                 depth_or_array_layers: 1,
             },
         );
-        self.active_tex = Some((tex, view, rect, opacity.clamp(0.0, 1.0)));
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ink-tool-overlay-bg"),
+            layout: &self.bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        });
+        self.active_tex = Some((tex, view, bg, rect, opacity.clamp(0.0, 1.0)));
         self.replaced_layer_id = replaced_layer_id;
     }
 
@@ -299,10 +318,10 @@ impl GpuToolPreviewOverlay {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn render(
+    pub fn encode(
         &self,
-        device: &wgpu::Device,
         queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
         doc_w: u32,
         doc_h: u32,
         camera: &CameraState,
@@ -311,7 +330,7 @@ impl GpuToolPreviewOverlay {
         dpr: f32,
         target_view: &wgpu::TextureView,
     ) {
-        let Some((_, ref view, rect, opacity)) = self.active_tex else {
+        let Some((_, _, ref bg, rect, opacity)) = self.active_tex else {
             return;
         };
         if vp_w == 0 || vp_h == 0 || rect.is_empty() {
@@ -337,48 +356,47 @@ impl GpuToolPreviewOverlay {
             ],
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&u));
-        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("ink-tool-overlay-bg"),
-            layout: &self.bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.uniform_buf.as_entire_binding(),
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("ink-tool-overlay-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
                 },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-            ],
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
         });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, bg, &[]);
+        pass.draw(0..6, 0..1);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        doc_w: u32,
+        doc_h: u32,
+        camera: &CameraState,
+        vp_w: u32,
+        vp_h: u32,
+        dpr: f32,
+        target_view: &wgpu::TextureView,
+    ) {
+        if self.active_tex.is_none() || vp_w == 0 || vp_h == 0 {
+            return;
+        }
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("ink-tool-overlay-enc"),
         });
-        {
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("ink-tool-overlay-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &bg, &[]);
-            pass.draw(0..6, 0..1);
-        }
+        self.encode(queue, &mut enc, doc_w, doc_h, camera, vp_w, vp_h, dpr, target_view);
         queue.submit(Some(enc.finish()));
     }
 }

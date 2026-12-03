@@ -9,6 +9,7 @@ import {
 import { recoveryService } from '../services/recoveryService';
 import { documentStoreActions } from '../stores';
 import {
+  setNativeActiveLayer,
   subscribeNativeThumbnails,
   syncNativeLayers,
 } from '../utils/nativeEngineBridge';
@@ -164,6 +165,10 @@ export function useLayerManager({
       } else {
         setSelectedLayerIds([]);
       }
+      const docId = activeSessionIdRef.current;
+      if (docId) {
+        void setNativeActiveLayer(docId, id || null);
+      }
     },
     [setSelectedLayerIds]
   );
@@ -183,6 +188,10 @@ export function useLayerManager({
       setActiveLayerIdState(res.nextActiveId);
       activeLayerIdRef.current = res.nextActiveId;
       setSelectedLayerIds(res.nextSelectedIds);
+      const docId = activeSessionIdRef.current;
+      if (docId) {
+        void setNativeActiveLayer(docId, res.nextActiveId || null);
+      }
     },
     [setSelectedLayerIds]
   );
@@ -336,6 +345,7 @@ export function useLayerManager({
 
   return {
     layers,
+    layersRef,
     setLayers,
     activeLayerId,
     setActiveLayerId,

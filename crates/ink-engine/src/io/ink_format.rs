@@ -71,6 +71,8 @@ struct InkProjectManifest {
     #[serde(default)]
     perspective_ruler: Option<serde_json::Value>,
     #[serde(default)]
+    straight_ruler: Option<serde_json::Value>,
+    #[serde(default)]
     animation_timeline: Option<serde_json::Value>,
     #[serde(default)]
     timelapse: Option<serde_json::Value>,
@@ -524,6 +526,7 @@ pub fn serialize_ink_document(
         layer_tile_keys,
         masks_meta,
         perspective_ruler: doc.perspective_ruler.clone(),
+        straight_ruler: doc.straight_ruler.clone(),
         animation_timeline: doc.animation_timeline.clone(),
         timelapse: doc.timelapse.clone(),
         work_time_ms: doc.work_time_ms,
@@ -758,7 +761,7 @@ pub fn parse_ink_document(
                 if meta.mask_linked.is_none() {
                     meta.mask_linked = Some(true);
                 }
-                meta.mask_version = Some(grid.layer_version);
+                meta.mask_version = Some(grid.mask_version);
             }
 
             let mut node = LayerNode { meta, grid };
@@ -806,6 +809,7 @@ pub fn parse_ink_document(
         max_history_steps,
     );
     doc.perspective_ruler = manifest.perspective_ruler;
+    doc.straight_ruler = manifest.straight_ruler;
     doc.animation_timeline = manifest.animation_timeline;
     doc.timelapse = manifest.timelapse;
     doc.work_time_ms = manifest.work_time_ms;

@@ -19,7 +19,6 @@ import { artworkTimeTracker } from '../../utils/artworkTimeTracker';
 import { screenToCanvas } from '../../utils/canvasUtils';
 import { enforceColorMode } from '../../utils/colorUtils';
 import { subscribeNativeStrokeCommitted } from '../../utils/nativeEngineBridge';
-import { clearNativePenContact } from '../../utils/nativeTabletInput';
 import { commitVectorStrokeOrErase } from './useVectorDrawing';
 import { LastStrokeEndState, PushHistoryStepFn } from './types';
 
@@ -292,7 +291,9 @@ export function useBrushStrokeSession(
     const handleFocusLoss = () => {
       if (isDrawingRef.current) {
         abortActiveStroke();
-        clearNativePenContact();
+      }
+      if (recoveryService.getIsDrawingActive()) {
+        recoveryService.notifyNativeStrokeEnd();
       }
     };
     window.addEventListener('blur', handleFocusLoss);
@@ -304,8 +305,30 @@ export function useBrushStrokeSession(
   // Subscribe to committed native Rust DX12 strokes for artwork stats, Shift+click anchor & collab sync
   useEffect(() => {
     const unsubCommitted = subscribeNativeStrokeCommitted((ev) => {
+      const curDocId = paramsRef.current.activeSessionId;
+      if (curDocId && ev.docId && ev.docId !== curDocId) return;
       artworkTimeTracker.recordArtworkAction();
-      const pts: Point[] = (ev.points || []).map((p) => ({
+      const rawPts = ev.points;
+      if (rawPts && rawPts.length > 0) {
+        const rawLast = rawPts[rawPts.length - 1];
+        paramsRef.current.lastStrokeEndRef.current = {
+          x: rawLast.x,
+          y: rawLast.y,
+          pressure: rawLast.pressure,
+          width: rawLast.width,
+          layerId: ev.layerId,
+        };
+      }
+      // Avoid allocating/mapping point arrays when not in a multiplayer session
+      if (!multiplayerService.isConnected()) return;
+      if (!rawPts || rawPts.length === 0) return;
+
+      const onStart = paramsRef.current.onCollabStrokeStartRef.current;
+      const onChunk = paramsRef.current.onCollabStrokeChunkRef.current;
+      const onFinish = paramsRef.current.onCollabStrokeFinishRef.current;
+      if (!onStart || !onFinish) return;
+
+      const pts: Point[] = rawPts.map((p) => ({
         x: p.x,
         y: p.y,
         pressure: p.pressure,
@@ -316,34 +339,18 @@ export function useBrushStrokeSession(
         timestamp: p.timestampMs,
         isCorner: p.isCorner,
       }));
-      if (pts.length > 0) {
-        const last = pts[pts.length - 1];
-        paramsRef.current.lastStrokeEndRef.current = {
-          x: last.x,
-          y: last.y,
-          pressure: last.pressure,
-          width: last.width,
-          layerId: ev.layerId,
-        };
-        const onStart = paramsRef.current.onCollabStrokeStartRef.current;
-        const onChunk = paramsRef.current.onCollabStrokeChunkRef.current;
-        const onFinish = paramsRef.current.onCollabStrokeFinishRef.current;
-        if (onStart && onFinish) {
-          const strokeId = ev.entryId || `native-${Date.now()}`;
-          const bs = getBrushSettings();
-          const tool = getTool();
-          onStart(strokeId, ev.layerId, bs, tool, pts[0]);
-          if (pts.length > 2 && onChunk) {
-            onChunk(strokeId, pts.slice(1, -1));
-          }
-          onFinish(strokeId, ev.layerId, last, ev.dirtyRect);
-          if (multiplayerService.isConnected()) {
-            multiplayerService.streamNativeDirtyRectTiles(ev.layerId, ev.dirtyRect, {
-              strokeId,
-            });
-          }
-        }
+      const last = pts[pts.length - 1];
+      const strokeId = ev.entryId || `native-${Date.now()}`;
+      const bs = getBrushSettings();
+      const tool = getTool();
+      onStart(strokeId, ev.layerId, bs, tool, pts[0]);
+      if (pts.length > 2 && onChunk) {
+        onChunk(strokeId, pts.slice(1, -1));
       }
+      onFinish(strokeId, ev.layerId, last, ev.dirtyRect);
+      multiplayerService.streamNativeDirtyRectTiles(ev.layerId, ev.dirtyRect, {
+        strokeId,
+      });
     });
     return () => {
       unsubCommitted();

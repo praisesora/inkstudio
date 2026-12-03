@@ -7,18 +7,20 @@ import {
   useDocumentStore,
   useToolStore,
   useUiStore,
+  useUpdaterStore,
   useWorkspaceStore,
 } from '../stores';
-import { DEFAULT_INTERFACE_SCALE } from '../utils/interfaceScale';
+import {
+  DEFAULT_INTERFACE_SCALE,
+  INTERFACE_SCALE_APPLIED_EVENT,
+} from '../utils/interfaceScale';
 import {
   canNativeEngineHandleBrush,
   classifyNativeTool,
   clearNativeCanvas,
-  getNativeDiagnostics,
   initNativeEngineBridge,
   isNativeCanvasActive,
   isNativeStrokeTool,
-  NativeEngineDiagnostics,
   NativeUiRect,
   NativeWheelNavMode,
   parseCssColorToRgba,
@@ -34,10 +36,11 @@ import {
   setNativeViewport,
   subscribeNativeCamera,
   subscribeNativeCanvasActive,
-  subscribeNativeDiagnostics,
   subscribeNativePointerStat,
+  subscribeNativeViewportInvalidated,
   syncNativeFullBrushConfig,
 } from '../utils/nativeEngineBridge';
+import { recoveryService } from '../services/recoveryService';
 
 export interface UseNativeEngineViewportParams {
   viewportRef: React.RefObject<HTMLDivElement | null>;
@@ -72,6 +75,7 @@ const OCCLUDER_SELECTOR = [
   '[role="dialog"]',
   '[aria-modal="true"]',
   '[role="menu"]',
+  '[role="listbox"]',
   '[data-chrome-floating="true"]',
   '[data-testid="floating-brush-pill"]',
   '[data-testid="quick-brush-panel"]',
@@ -80,7 +84,222 @@ const OCCLUDER_SELECTOR = [
   '[data-testid^="focus-hud"]',
   '[data-testid*="popover"]',
   '[data-testid*="modal"]',
+  '[data-testid*="context-menu"]',
+  '[data-testid*="dropdown"]',
+  '.shadow-ui-popover',
 ].join(',');
+
+const OCCLUDER_MUTATION_THROTTLE_MS = 80;
+
+const MODAL_SELECTOR = '[role="dialog"],[aria-modal="true"],[data-testid*="modal"]';
+const IGNORED_MUTATION_ANCESTOR_SELECTOR = [
+  '[data-testid="status-bar"]',
+  '[data-chrome-bar="status"]',
+  '[data-testid="native-gpu-perf-hud"]',
+  '[data-testid="canvas-interaction-surface"]',
+  '[data-testid="brush-cursor-ring"]',
+  '[data-testid="canvas-artboard"]',
+].join(',');
+
+function isElementNode(node: Node | null | undefined): node is Element {
+  return Boolean(node && node.nodeType === 1);
+}
+
+function getAttrSafe(el: Element, name: string): string | null {
+  return typeof el.getAttribute === 'function' ? el.getAttribute(name) : null;
+}
+
+function isIgnoredMutationTarget(node: Node | null | undefined): boolean {
+  if (!isElementNode(node)) return false;
+  if (typeof node.closest === 'function') {
+    return Boolean(node.closest(IGNORED_MUTATION_ANCESTOR_SELECTOR));
+  }
+  let cur: Node | null = node;
+  while (isElementNode(cur)) {
+    const tid = getAttrSafe(cur, 'data-testid');
+    if (
+      tid === 'status-bar' ||
+      tid === 'native-gpu-perf-hud' ||
+      tid === 'canvas-interaction-surface' ||
+      tid === 'brush-cursor-ring' ||
+      tid === 'canvas-artboard' ||
+      getAttrSafe(cur, 'data-chrome-bar') === 'status'
+    ) {
+      return true;
+    }
+    cur = cur.parentNode;
+  }
+  return false;
+}
+
+function matchesModalElement(el: Element): boolean {
+  if (typeof el.matches === 'function') {
+    try {
+      if (el.matches(MODAL_SELECTOR)) return true;
+    } catch {
+      // Fall through to attribute check
+    }
+  }
+  const role = getAttrSafe(el, 'role');
+  const ariaModal = getAttrSafe(el, 'aria-modal');
+  const tid = getAttrSafe(el, 'data-testid') || '';
+  return role === 'dialog' || ariaModal === 'true' || tid.includes('modal');
+}
+
+function matchesOccluderElement(el: Element): boolean {
+  if (typeof el.matches === 'function') {
+    try {
+      if (el.matches(OCCLUDER_SELECTOR)) return true;
+    } catch {
+      // Fall through to attribute check
+    }
+  }
+  if (
+    getAttrSafe(el, 'data-native-occluder') === 'true' ||
+    getAttrSafe(el, 'data-chrome-floating') === 'true' ||
+    getAttrSafe(el, 'aria-modal') === 'true'
+  ) {
+    return true;
+  }
+  const role = getAttrSafe(el, 'role');
+  if (role === 'dialog' || role === 'menu' || role === 'listbox') return true;
+  const tid = getAttrSafe(el, 'data-testid') || '';
+  if (
+    tid === 'floating-brush-pill' ||
+    tid === 'quick-brush-panel' ||
+    tid === 'collab-room-overlay' ||
+    tid === 'collab-follow-banner' ||
+    tid.startsWith('focus-hud') ||
+    tid.includes('popover') ||
+    tid.includes('modal') ||
+    tid.includes('context-menu') ||
+    tid.includes('dropdown')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function hasOccluderAncestor(el: Element): boolean {
+  if (typeof el.closest === 'function') {
+    try {
+      return Boolean(el.closest(OCCLUDER_SELECTOR));
+    } catch {
+      // Fall through
+    }
+  }
+  let cur: Node | null = el;
+  while (isElementNode(cur)) {
+    if (matchesOccluderElement(cur)) return true;
+    cur = cur.parentNode;
+  }
+  return false;
+}
+
+function nodeContainsOccluder(node: Node): { occluder: boolean; modal: boolean } {
+  if (!isElementNode(node)) return { occluder: false, modal: false };
+  const directModal = matchesModalElement(node);
+  if (directModal) return { occluder: true, modal: true };
+  const directOccluder = matchesOccluderElement(node);
+  if (typeof node.querySelector === 'function') {
+    try {
+      if (node.querySelector(MODAL_SELECTOR)) return { occluder: true, modal: true };
+      if (directOccluder || node.querySelector(OCCLUDER_SELECTOR)) {
+        return { occluder: true, modal: false };
+      }
+    } catch {
+      // Fall through
+    }
+  }
+  return { occluder: directOccluder, modal: false };
+}
+
+/**
+ * Filters `document.body` MutationRecords so high-frequency DOM writes (StatusBar 30 Hz
+ * pressure bar, cursor ring, artboard transforms, perf HUD) NEVER trigger `querySelectorAll`
+ * + `getComputedStyle` + `getBoundingClientRect` forced reflows.
+ */
+export function classifyOccluderMutations(
+  records?: ReadonlyArray<MutationRecord>
+): { shouldScan: boolean; isModalEvent: boolean } {
+  if (!records || records.length === 0) {
+    return { shouldScan: true, isModalEvent: false };
+  }
+  let shouldScan = false;
+  let isModalEvent = false;
+  for (let i = 0; i < records.length; i++) {
+    const rec = records[i];
+    if (!rec) continue;
+    if (rec.type === 'attributes') {
+      if (rec.attributeName === 'style') continue;
+      if (isIgnoredMutationTarget(rec.target)) continue;
+      if (rec.attributeName === 'aria-modal') {
+        shouldScan = true;
+        isModalEvent = true;
+        break;
+      }
+      if (
+        rec.attributeName === 'data-native-occluder' ||
+        rec.attributeName === 'data-chrome-floating'
+      ) {
+        shouldScan = true;
+        continue;
+      }
+      if (isElementNode(rec.target) && hasOccluderAncestor(rec.target)) {
+        shouldScan = true;
+        if (matchesModalElement(rec.target)) {
+          isModalEvent = true;
+          break;
+        }
+      }
+    } else if (rec.type === 'childList') {
+      if (isIgnoredMutationTarget(rec.target)) continue;
+      const checkList = (nodes: NodeList | undefined) => {
+        if (!nodes) return;
+        for (let j = 0; j < nodes.length; j++) {
+          const res = nodeContainsOccluder(nodes[j]);
+          if (res.occluder) shouldScan = true;
+          if (res.modal) {
+            isModalEvent = true;
+            return;
+          }
+        }
+      };
+      checkList(rec.addedNodes);
+      if (isModalEvent) break;
+      checkList(rec.removedNodes);
+      if (isModalEvent) break;
+      if (!shouldScan && isElementNode(rec.target) && hasOccluderAncestor(rec.target)) {
+        shouldScan = true;
+      }
+    }
+  }
+  return { shouldScan, isModalEvent };
+}
+
+const PHYS_EDGE_EPS = 1e-3;
+
+/**
+ * Converts a CSS DOMRect into integer physical pixel bounds with outward epsilon-guarded
+ * floor/ceil rounding so fractional DPR (`1.25`, `1.5`) and WebView zoom (`0.85..1.25`)
+ * never leave 1px transparent cutout border seams while preserving exact integer bounds.
+ */
+export function computePhysicalPixelRect(
+  rect: { left: number; top: number; right: number; bottom: number },
+  dpr: number
+): { xPx: number; yPx: number; widthPx: number; heightPx: number } {
+  const safeDpr = Number.isFinite(dpr) && dpr > 0.05 ? dpr : 1;
+  const xPx = Math.max(0, Math.floor(rect.left * safeDpr + PHYS_EDGE_EPS));
+  const yPx = Math.max(0, Math.floor(rect.top * safeDpr + PHYS_EDGE_EPS));
+  const rightPx = Math.max(xPx, Math.ceil(rect.right * safeDpr - PHYS_EDGE_EPS));
+  const bottomPx = Math.max(yPx, Math.ceil(rect.bottom * safeDpr - PHYS_EDGE_EPS));
+  return {
+    xPx,
+    yPx,
+    widthPx: Math.max(0, rightPx - xPx),
+    heightPx: Math.max(0, bottomPx - yPx),
+  };
+}
 
 function isEditableElement(el: Element | null): boolean {
   if (!el) return false;
@@ -117,10 +336,11 @@ export function useNativeEngineViewport({
   flipY,
 }: UseNativeEngineViewportParams) {
   const [nativeActive, setNativeActive] = useState<boolean>(() => isNativeCanvasActive());
-  const [diagnostics, setDiagnostics] = useState<NativeEngineDiagnostics | null>(null);
   const [textInputFocused, setTextInputFocused] = useState<boolean>(false);
   const [workspaceInteracting, setWorkspaceInteracting] = useState<boolean>(false);
+  const [hasDomModal, setHasDomModal] = useState<boolean>(false);
 
+  const appView = useUiStore((s) => s.appView);
   const interfaceScale = useUiStore(
     (s) => s.appSettings.interfaceScale ?? DEFAULT_INTERFACE_SCALE
   );
@@ -129,9 +349,16 @@ export function useNativeEngineViewport({
   const wheelModeRaw = useUiStore((s) => s.appSettings.modifierKeys?.mouseWheel ?? 'zoom');
   const globalPressureCurve = useUiStore((s) => s.appSettings.pressureCurve);
   const isWebtoonMode = useUiStore((s) => s.isWebtoonMode);
-  const isModalOpen = useUiStore(
-    (s) => selectIsAnyModalOpen(s) || s.isAppearanceStudioOpen || s.is3DLayerOpen
+  const isUpdaterModalOpen = useUpdaterStore((s) => s.isModalOpen);
+  const isUiModalOpen = useUiStore(
+    (s) =>
+      selectIsAnyModalOpen(s) ||
+      s.isBrushStudioModalOpen ||
+      s.isAppearanceStudioOpen ||
+      s.is3DLayerOpen
   );
+  const isModalOpen = isUiModalOpen || isUpdaterModalOpen || hasDomModal;
+  const isWorkspaceVisible = hasOpenDocument && appView === 'workspace';
   const secondaryColor = useToolStore((s) => s.secondaryColor);
   const straightRuler = useDocumentStore((s) => s.straightRuler);
   const perspectiveRuler = useDocumentStore((s) => s.perspectiveRuler);
@@ -139,6 +366,8 @@ export function useNativeEngineViewport({
   const floatingPanelsCount = useWorkspaceStore((s) => s.layout.floatingPanels?.length ?? 0);
   const palettesHidden = useWorkspaceStore((s) => s.palettesHidden);
 
+  const nativeActiveRef = useRef(nativeActive);
+  nativeActiveRef.current = nativeActive;
   const applyingNativeCameraRef = useRef(false);
   const lastViewportSigRef = useRef<string>('');
   const lastOccludedSigRef = useRef<string>('');
@@ -148,7 +377,7 @@ export function useNativeEngineViewport({
 
   const nativeStrokeOwned =
     nativeActive &&
-    hasOpenDocument &&
+    isWorkspaceVisible &&
     canNativeEngineHandleBrush(tool, brushSettings, activeLayer, isMaskMode);
 
   // Detect native Windows DX12 DirectComposition engine once on desktop
@@ -160,11 +389,6 @@ export function useNativeEngineViewport({
     void initNativeEngineBridge().then((active) => {
       if (mounted) {
         setNativeActive(active);
-        if (active) {
-          void getNativeDiagnostics().then((diag) => {
-            if (mounted && diag) setDiagnostics(diag);
-          });
-        }
       }
     });
     return () => {
@@ -173,11 +397,11 @@ export function useNativeEngineViewport({
     };
   }, []);
 
-  // Toggle transparent WebView2 cutout attribute on :root while document is open
+  // Toggle transparent WebView2 cutout attribute on :root strictly while workspace document is visible
   useEffect(() => {
     if (typeof document === 'undefined' || !document.documentElement) return;
     const root = document.documentElement;
-    if (nativeActive && hasOpenDocument) {
+    if (nativeActive && isWorkspaceVisible) {
       if (typeof root.setAttribute === 'function') {
         root.setAttribute('data-native-canvas', 'true');
       } else if (root.dataset) {
@@ -198,24 +422,29 @@ export function useNativeEngineViewport({
         }
       }
     };
-  }, [nativeActive, hasOpenDocument]);
+  }, [nativeActive, isWorkspaceVisible]);
 
-  // Hide DirectComposition visual whenever CanvasArea unmounts or document closes
+  // Hide DirectComposition visual whenever appView !== 'workspace' or !hasOpenDocument
   useEffect(() => {
-    if (!nativeActive) return;
-    if (!hasOpenDocument) {
-      lastViewportSigRef.current = '';
-      void setNativeViewport({
-        xPx: 0,
-        yPx: 0,
-        widthPx: 0,
-        heightPx: 0,
-        dpr: typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1,
-        visible: false,
-      });
-    }
+    if (!nativeActive || isWorkspaceVisible) return;
+    lastViewportSigRef.current = '';
+    lastOccludedSigRef.current = '';
+    void setNativeViewport({
+      xPx: 0,
+      yPx: 0,
+      widthPx: 0,
+      heightPx: 0,
+      dpr: typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1,
+      visible: false,
+    });
+  }, [nativeActive, isWorkspaceVisible]);
+
+  // Always hide DirectComposition visual when CanvasArea unmounts (e.g. switching to WelcomeScreen)
+  useEffect(() => {
     return () => {
+      if (!nativeActiveRef.current) return;
       lastViewportSigRef.current = '';
+      lastOccludedSigRef.current = '';
       void setNativeViewport({
         xPx: 0,
         yPx: 0,
@@ -225,7 +454,7 @@ export function useNativeEngineViewport({
         visible: false,
       });
     };
-  }, [nativeActive, hasOpenDocument]);
+  }, []);
 
   // Track text-input focus and workspace splitter/drag guard on document
   useEffect(() => {
@@ -253,30 +482,33 @@ export function useNativeEngineViewport({
     };
   }, [nativeActive]);
 
-  // Observe canvas viewport physical bounds (ResizeObserver + DPR + interfaceScale + layout)
-  // AND occluded UI rects (modals, popovers, context menus, FloatingBrushPill, floating docks)
+  // Observe canvas viewport physical bounds (ResizeObserver + DPR + interfaceScale + WM_DPICHANGED + layout)
+  // AND occluded UI rects (modals, popovers, dropdowns, context menus, FloatingBrushPill, floating docks)
   useEffect(() => {
-    if (!nativeActive || !hasOpenDocument) return;
+    if (!nativeActive || !isWorkspaceVisible) {
+      setHasDomModal(false);
+      return;
+    }
     const viewport = viewportRef.current;
     if (!viewport || typeof window === 'undefined') return;
 
     let rafId: number | null = null;
+    let throttleTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastOccluderScanMs = 0;
+    let deferredAfterDrawing = false;
     let dprMql: MediaQueryList | null = null;
     let scaleTimer: ReturnType<typeof setTimeout> | null = null;
+    let settleTimer: ReturnType<typeof setTimeout> | null = null;
 
     const pushViewportAndOccluders = () => {
       rafId = null;
+      lastOccluderScanMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
       const vp = viewportRef.current;
       if (!vp) return;
 
       const dpr = window.devicePixelRatio || 1;
       const rect = vp.getBoundingClientRect();
-      const leftPx = Math.round(rect.left * dpr);
-      const topPx = Math.round(rect.top * dpr);
-      const rightPx = Math.round(rect.right * dpr);
-      const bottomPx = Math.round(rect.bottom * dpr);
-      const widthPx = Math.max(0, rightPx - leftPx);
-      const heightPx = Math.max(0, bottomPx - topPx);
+      const { xPx: leftPx, yPx: topPx, widthPx, heightPx } = computePhysicalPixelRect(rect, dpr);
       const visible = widthPx > 0 && heightPx > 0;
 
       const vpSig = `${leftPx},${topPx},${widthPx},${heightPx},${dpr.toFixed(4)},${visible ? 1 : 0}`;
@@ -295,6 +527,7 @@ export function useNativeEngineViewport({
       // Compute physical-pixel UI occlusion rects overlapping the canvas viewport
       const occluded: NativeUiRect[] = [];
       let occSig = '';
+      let detectedDomModal = false;
       if (visible) {
         const nodes = document.querySelectorAll(OCCLUDER_SELECTOR);
         for (let i = 0; i < nodes.length; i++) {
@@ -311,6 +544,9 @@ export function useNativeEngineViewport({
           }
           const r = el.getBoundingClientRect();
           if (r.width <= 0 || r.height <= 0) continue;
+          if (el.getAttribute('aria-modal') === 'true') {
+            detectedDomModal = true;
+          }
           // Only include elements that overlap the viewport bounds
           if (
             r.right <= rect.left ||
@@ -320,16 +556,14 @@ export function useNativeEngineViewport({
           ) {
             continue;
           }
-          const x = Math.round(r.left * dpr);
-          const y = Math.round(r.top * dpr);
-          const w = Math.max(0, Math.round(r.right * dpr) - x);
-          const h = Math.max(0, Math.round(r.bottom * dpr) - y);
+          const { xPx: x, yPx: y, widthPx: w, heightPx: h } = computePhysicalPixelRect(r, dpr);
           if (w > 0 && h > 0) {
             occluded.push({ x, y, width: w, height: h });
             occSig += `${x},${y},${w},${h};`;
           }
         }
       }
+      setHasDomModal((prev) => (prev === detectedDomModal ? prev : detectedDomModal));
 
       if (occSig !== lastOccludedSigRef.current) {
         lastOccludedSigRef.current = occSig;
@@ -342,8 +576,56 @@ export function useNativeEngineViewport({
       rafId = requestAnimationFrame(pushViewportAndOccluders);
     };
 
-    const handleDprChange = () => {
+    const scheduleThrottledOccluderSync = (isModalEvent: boolean) => {
+      // Skip routine occluder rescans during active strokes unless a modal opens
+      if (recoveryService.getIsDrawingActive() && !isModalEvent) {
+        deferredAfterDrawing = true;
+        return;
+      }
+      if (isModalEvent) {
+        if (throttleTimer !== null) {
+          clearTimeout(throttleTimer);
+          throttleTimer = null;
+        }
+        scheduleSync();
+        return;
+      }
+      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const elapsed = now - lastOccluderScanMs;
+      if (elapsed >= OCCLUDER_MUTATION_THROTTLE_MS) {
+        if (throttleTimer !== null) {
+          clearTimeout(throttleTimer);
+          throttleTimer = null;
+        }
+        scheduleSync();
+        return;
+      }
+      if (throttleTimer === null) {
+        throttleTimer = setTimeout(() => {
+          throttleTimer = null;
+          if (recoveryService.getIsDrawingActive()) {
+            deferredAfterDrawing = true;
+            return;
+          }
+          scheduleSync();
+        }, Math.max(16, OCCLUDER_MUTATION_THROTTLE_MS - elapsed));
+      }
+    };
+
+    const forceResyncWithSettle = () => {
+      lastViewportSigRef.current = '';
+      lastOccludedSigRef.current = '';
       scheduleSync();
+      if (settleTimer !== null) clearTimeout(settleTimer);
+      settleTimer = setTimeout(() => {
+        settleTimer = null;
+        lastViewportSigRef.current = '';
+        scheduleSync();
+      }, 60);
+    };
+
+    const handleDprChange = () => {
+      forceResyncWithSettle();
       attachDprListener();
     };
 
@@ -362,7 +644,7 @@ export function useNativeEngineViewport({
     pushViewportAndOccluders();
     attachDprListener();
     // Re-sync after async Tauri setZoom() settles when interfaceScale changes
-    scaleTimer = setTimeout(scheduleSync, 80);
+    scaleTimer = setTimeout(forceResyncWithSettle, 80);
 
     const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(scheduleSync) : null;
     ro?.observe(viewport);
@@ -370,33 +652,62 @@ export function useNativeEngineViewport({
       ro?.observe(document.body);
     }
 
-    const mo = new MutationObserver(scheduleSync);
+    const mo = new MutationObserver((records) => {
+      const { shouldScan, isModalEvent } = classifyOccluderMutations(records);
+      if (!shouldScan) return;
+      scheduleThrottledOccluderSync(isModalEvent);
+    });
+    // Do NOT observe `style` mutations across `document.body` — StatusBar 30 Hz pressure bars,
+    // cursor rings, and artboard pan/zoom transforms would otherwise cause 30–60 Hz forced reflows!
     mo.observe(document.body, {
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ['style', 'class', 'data-native-occluder', 'data-chrome-floating'],
+      attributeFilter: [
+        'class',
+        'role',
+        'aria-modal',
+        'data-native-occluder',
+        'data-chrome-floating',
+      ],
     });
 
+    const unsubDrawing = recoveryService.subscribeDrawingActive((active) => {
+      if (!active && deferredAfterDrawing) {
+        deferredAfterDrawing = false;
+        scheduleSync();
+      }
+    });
+    const unsubInvalidated = subscribeNativeViewportInvalidated(forceResyncWithSettle);
     window.addEventListener('resize', scheduleSync);
+    window.addEventListener(INTERFACE_SCALE_APPLIED_EVENT, forceResyncWithSettle);
+    window.visualViewport?.addEventListener('resize', scheduleSync);
 
     return () => {
       if (rafId !== null) cancelAnimationFrame(rafId);
+      if (throttleTimer !== null) clearTimeout(throttleTimer);
       if (scaleTimer !== null) clearTimeout(scaleTimer);
+      if (settleTimer !== null) clearTimeout(settleTimer);
       dprMql?.removeEventListener?.('change', handleDprChange);
       ro?.disconnect();
       mo.disconnect();
+      unsubDrawing();
+      unsubInvalidated();
       window.removeEventListener('resize', scheduleSync);
+      window.removeEventListener(INTERFACE_SCALE_APPLIED_EVENT, forceResyncWithSettle);
+      window.visualViewport?.removeEventListener('resize', scheduleSync);
     };
   }, [
     nativeActive,
-    hasOpenDocument,
+    isWorkspaceVisible,
     viewportRef,
     interfaceScale,
     palettesHidden,
     floatingPanelsCount,
     openPopover,
-    isModalOpen,
+    isUiModalOpen,
+    isUpdaterModalOpen,
+    workspaceInteracting,
   ]);
 
   // Sync document size
@@ -419,9 +730,11 @@ export function useNativeEngineViewport({
     return () => cancelAnimationFrame(raf);
   }, [nativeActive, hasOpenDocument, themePreset, appearance, showCheckerboard]);
 
-  // Sync full Phase 4 CSP BrushSettings, FG/BG colors & content-hashed tip/paper textures ONLY on change
+  // Sync full Phase 4 CSP BrushSettings, FG/BG colors & content-hashed tip/paper textures ONLY on change.
+  // Skip during interactive Ctrl+Alt+Drag brush resize so 60 Hz size/hardness preview never runs
+  // a 90-field JSON.stringify + full NativeBrushConfig IPC; final config syncs once on pointer-up.
   useEffect(() => {
-    if (!nativeActive || !hasOpenDocument) return;
+    if (!nativeActive || !hasOpenDocument || isResizingBrush) return;
     let sig = '';
     try {
       sig = JSON.stringify([
@@ -547,7 +860,16 @@ export function useNativeEngineViewport({
       (tool === 'eraser' || Boolean(brushSettings.isTransparentInk)) &&
       isBackgroundLayerId(activeLayer?.id ?? '');
     void syncNativeFullBrushConfig(tool, brushSettings, primaryColor, secondaryColor, isBgEraser);
-  }, [nativeActive, hasOpenDocument, tool, primaryColor, secondaryColor, brushSettings, activeLayer?.id]);
+  }, [
+    nativeActive,
+    hasOpenDocument,
+    isResizingBrush,
+    tool,
+    primaryColor,
+    secondaryColor,
+    brushSettings,
+    activeLayer?.id,
+  ]);
 
   // Sync non-destructive layer mask painting mode into native Rust engine
   useEffect(() => {
@@ -614,7 +936,7 @@ export function useNativeEngineViewport({
 
   // Sync interaction policy (tool classification, wheel mode, focus & modal guards)
   useEffect(() => {
-    if (!nativeActive || !hasOpenDocument) return;
+    if (!nativeActive || !isWorkspaceVisible) return;
     const wheelMode: NativeWheelNavMode =
       wheelModeRaw === 'scroll'
         ? 'scroll'
@@ -624,7 +946,7 @@ export function useNativeEngineViewport({
 
     void setNativePolicy({
       activeTool: classifyNativeTool(tool),
-      nativeStrokeEnabled: nativeStrokeOwned,
+      nativeStrokeEnabled: nativeStrokeOwned && !isResizingBrush,
       wheelMode,
       isWebtoonMode,
       textInputFocused,
@@ -633,9 +955,10 @@ export function useNativeEngineViewport({
     });
   }, [
     nativeActive,
-    hasOpenDocument,
+    isWorkspaceVisible,
     tool,
     nativeStrokeOwned,
+    isResizingBrush,
     wheelModeRaw,
     isWebtoonMode,
     textInputFocused,
@@ -701,13 +1024,21 @@ export function useNativeEngineViewport({
     };
   }, [nativeActive, hasOpenDocument, navigation]);
 
-  // Subscribe to throttled GPU diagnostics (~4Hz) and pointer stats (~30Hz) from Rust
+  // Subscribe to throttled pointer stats (~30Hz) from Rust and forward active-pressure
+  // transitions into `recoveryService` so native strokes pause checkpoints, timelapse & disk walks.
+  // (4 Hz GPU diagnostics are consumed solely by the isolated `NativeGpuPerfHud` leaf store.)
   useEffect(() => {
     if (!nativeActive || !hasOpenDocument) return;
-    const unsubDiag = subscribeNativeDiagnostics((diag) => {
-      setDiagnostics(diag);
-    });
+    let wasPressureDown = false;
     const unsubStat = subscribeNativePointerStat((stat) => {
+      const pressureDown = typeof stat.pressure === 'number' && stat.pressure > 0.001;
+      if (pressureDown) {
+        wasPressureDown = true;
+        recoveryService.notifyNativeStrokeStart();
+      } else if (wasPressureDown) {
+        wasPressureDown = false;
+        recoveryService.notifyNativeStrokeEnd();
+      }
       if (typeof window !== 'undefined') {
         window.dispatchEvent(
           new CustomEvent('canvas-pointer-stat', {
@@ -721,7 +1052,10 @@ export function useNativeEngineViewport({
       }
     });
     return () => {
-      unsubDiag();
+      if (wasPressureDown) {
+        wasPressureDown = false;
+        recoveryService.notifyNativeStrokeEnd();
+      }
       unsubStat();
     };
   }, [nativeActive, hasOpenDocument]);
@@ -731,9 +1065,8 @@ export function useNativeEngineViewport({
   }, []);
 
   return {
-    nativeActive: nativeActive && hasOpenDocument,
+    nativeActive: nativeActive && isWorkspaceVisible,
     nativeStrokeOwned,
-    diagnostics,
     onClearNativeCanvas: handleClearNativeCanvas,
   };
 }

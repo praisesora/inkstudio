@@ -159,6 +159,7 @@ pub struct RetouchSession {
     kind: RetouchKind,
     last_pos: Option<[f32; 2]>,
     clone_offset: Option<[f32; 2]>,
+    last_clone_source: Option<[f32; 2]>,
     /// Persistent RGBA float pickup grid (`pickup_dim × pickup_dim`) carried along Smudge strokes.
     smudge_buf: Vec<[f32; 4]>,
     smudge_dim: usize,
@@ -201,8 +202,10 @@ impl RetouchSession {
 
         if matches!(params.settings.kind, RetouchKind::CloneStamp | RetouchKind::Heal) {
             if let Some(src) = params.clone_source {
-                if !params.settings.clone_aligned || self.clone_offset.is_none() {
+                let source_changed = self.last_clone_source != Some(src);
+                if !params.settings.clone_aligned || self.clone_offset.is_none() || source_changed {
                     self.clone_offset = Some([src[0] - params.x, src[1] - params.y]);
+                    self.last_clone_source = Some(src);
                 }
             }
         }
@@ -681,6 +684,7 @@ impl RetouchSession {
                         }
                     }
                     layer.grid.mark_all_lods_dirty();
+                    layer.grid.bump_version();
                     d.dirty_for_render = true;
                 }
             }

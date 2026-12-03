@@ -20,6 +20,7 @@ import {
   SelectionTileSnapshot,
 } from '../../utils/selectionUtils';
 import {
+  fromNativeLayerNodeMeta,
   isNativeCanvasActive,
   nativeDeselect,
   nativeSelectAll,
@@ -48,7 +49,7 @@ import {
   type NativeTransformSessionSnapshot,
   type NativeWandReferMode,
 } from '../../utils/nativeEngineBridge';
-import { useToolStore } from '../../stores';
+import { useDocumentStore, useToolStore } from '../../stores';
 import { t } from '../../i18n';
 import { PushHistoryStepFn } from './types';
 
@@ -57,61 +58,89 @@ export function nativeTransformSnapshotToSession(
   fallbackLayerId: string,
   isSelection: boolean
 ): TransformSession {
-  const cols = Math.max(2, snap.mesh.cols || 4);
-  const rows = Math.max(2, snap.mesh.rows || 4);
+  const srcBounds = snap.sourceBounds ?? { x: 0, y: 0, width: 1, height: 1 };
+  const safeW = Math.max(1, srcBounds.width || 1);
+  const safeH = Math.max(1, srcBounds.height || 1);
+
+  // Rust MeshState stores cell counts (cols, rows) with (rows + 1) * (cols + 1) control points,
+  // while TS TransformSession stores vertex grid counts (meshCols, meshRows).
+  const cellCols = Math.max(1, snap.mesh?.cols || 3);
+  const cellRows = Math.max(1, snap.mesh?.rows || 3);
+  const vCols = cellCols + 1;
+  const vRows = cellRows + 1;
+  const rawMeshPoints = Array.isArray(snap.mesh?.points) ? snap.mesh.points : [];
   const meshPoints: Point2D[][] = [];
-  for (let r = 0; r < rows; r++) {
+  for (let r = 0; r < vRows; r++) {
     const row: Point2D[] = [];
-    for (let c = 0; c < cols; c++) {
-      const pt = snap.mesh.points[r * cols + c] ?? {
-        x: snap.bounds.x + (c / Math.max(1, cols - 1)) * snap.bounds.width,
-        y: snap.bounds.y + (r / Math.max(1, rows - 1)) * snap.bounds.height,
+    for (let c = 0; c < vCols; c++) {
+      const pt = rawMeshPoints[r * vCols + c] ?? {
+        x: srcBounds.x + (c / Math.max(1, cellCols)) * safeW,
+        y: srcBounds.y + (r / Math.max(1, cellRows)) * safeH,
       };
       row.push({ x: pt.x, y: pt.y });
     }
     meshPoints.push(row);
   }
 
-  const scaleX = snap.affine.scaleX || 1;
-  const scaleY = snap.affine.scaleY || 1;
-  const flipH = scaleX < 0;
-  const flipV = scaleY < 0;
-  const absW = Math.max(1, snap.bounds.width * Math.abs(scaleX));
-  const absH = Math.max(1, snap.bounds.height * Math.abs(scaleY));
-  const cx = snap.bounds.x + snap.bounds.width * 0.5 + snap.affine.tx;
-  const cy = snap.bounds.y + snap.bounds.height * 0.5 + snap.affine.ty;
+  const aff = snap.affine ?? {
+    x: srcBounds.x,
+    y: srcBounds.y,
+    width: safeW,
+    height: safeH,
+    rotation: 0,
+    skewX: 0,
+    skewY: 0,
+    flipX: false,
+    flipY: false,
+  };
+  const targetLayerIds =
+    Array.isArray(snap.targetLayerIds) && snap.targetLayerIds.length > 0
+      ? [...snap.targetLayerIds]
+      : [fallbackLayerId];
+  const rawCorners = Array.isArray(snap.corners) && snap.corners.length === 4 ? snap.corners : null;
+  const rawPins = Array.isArray(snap.puppet?.pins) ? snap.puppet.pins : [];
+  const rawCagePoints = Array.isArray(snap.cage?.points) ? snap.cage.points : [];
+  const rawCageRest = Array.isArray(snap.cage?.restPoints) ? snap.cage.restPoints : [];
+  const cageClosed = Boolean(snap.cage?.closed);
 
   return {
     active: snap.active,
     nativeGpuActive: true,
-    layerId: snap.layerIds[0] || fallbackLayerId,
-    layerIds: snap.layerIds.length > 0 ? [...snap.layerIds] : [fallbackLayerId],
+    layerId: targetLayerIds[0] || fallbackLayerId,
+    layerIds: targetLayerIds,
     bounds: {
-      x: snap.bounds.x,
-      y: snap.bounds.y,
-      width: Math.max(1, snap.bounds.width),
-      height: Math.max(1, snap.bounds.height),
+      x: srcBounds.x,
+      y: srcBounds.y,
+      width: safeW,
+      height: safeH,
     },
-    x: cx - absW * 0.5,
-    y: cy - absH * 0.5,
-    width: absW,
-    height: absH,
-    rotation: (snap.affine.rotation * 180) / Math.PI,
-    flipH,
-    flipV,
+    x: Number.isFinite(aff.x) ? aff.x : srcBounds.x,
+    y: Number.isFinite(aff.y) ? aff.y : srcBounds.y,
+    width: Math.max(1, Number.isFinite(aff.width) ? aff.width : safeW),
+    height: Math.max(1, Number.isFinite(aff.height) ? aff.height : safeH),
+    rotation: ((Number.isFinite(aff.rotation) ? aff.rotation : 0) * 180) / Math.PI,
+    flipH: Boolean(aff.flipX),
+    flipV: Boolean(aff.flipY),
     isSelection,
-    mode: snap.mode,
-    perspectiveQuad: [
-      { x: snap.corners[0].x, y: snap.corners[0].y },
-      { x: snap.corners[1].x, y: snap.corners[1].y },
-      { x: snap.corners[2].x, y: snap.corners[2].y },
-      { x: snap.corners[3].x, y: snap.corners[3].y },
-    ],
-    meshCols: cols,
-    meshRows: rows,
+    mode: snap.mode ?? 'affine',
+    perspectiveQuad: rawCorners
+      ? [
+          { x: rawCorners[0].x, y: rawCorners[0].y },
+          { x: rawCorners[1].x, y: rawCorners[1].y },
+          { x: rawCorners[2].x, y: rawCorners[2].y },
+          { x: rawCorners[3].x, y: rawCorners[3].y },
+        ]
+      : [
+          { x: srcBounds.x, y: srcBounds.y },
+          { x: srcBounds.x + safeW, y: srcBounds.y },
+          { x: srcBounds.x + safeW, y: srcBounds.y + safeH },
+          { x: srcBounds.x, y: srcBounds.y + safeH },
+        ],
+    meshCols: vCols,
+    meshRows: vRows,
     meshPoints,
     puppet: {
-      pins: snap.puppet.pins.map((p) => ({
+      pins: rawPins.map((p) => ({
         id: p.id,
         restX: p.restX,
         restY: p.restY,
@@ -120,18 +149,19 @@ export function nativeTransformSnapshotToSession(
         rotation: p.rotation,
         depth: p.depth,
       })),
-      selectedPinId: snap.puppet.pins[0]?.id ?? null,
+      selectedPinId: rawPins[0]?.id ?? null,
       rigidity: 'normal',
       density: 'normal',
       expansion: 6,
-      showMesh: true,
+      showMesh: snap.showMesh !== false,
     },
     cage: {
-      phase: snap.cage.closed ? 'deform' : 'define',
-      points: snap.cage.vertices.map((v, idx) => ({
+      phase: cageClosed ? 'deform' : 'define',
+      closed: cageClosed,
+      points: rawCagePoints.map((v, idx) => ({
         id: `cage-${idx}`,
-        restX: snap.cage.restVertices[idx]?.x ?? v.x,
-        restY: snap.cage.restVertices[idx]?.y ?? v.y,
+        restX: rawCageRest[idx]?.x ?? v.x,
+        restY: rawCageRest[idx]?.y ?? v.y,
         x: v.x,
         y: v.y,
       })),
@@ -220,8 +250,10 @@ export function useSelectionTools({
   selectedLayerIds,
   flushPendingHistoryTasks,
   updateLayerThumbnail,
+  onSyncNativeLayers,
   showToast,
 }: UseSelectionToolsParams): UseSelectionToolsResult {
+  const activeDocumentId = useDocumentStore((s) => s.activeDocumentId);
   const [selection, setSelection] = useState<CanvasSelection | null>(null);
   const [transformSession, setTransformSession] = useState<TransformSession | null>(null);
 
@@ -242,27 +274,45 @@ export function useSelectionTools({
   const isMountedRef = useRef<boolean>(true);
 
   // Keep React selection action-bar metadata synchronized with native Rust SparseSelectionMask
-  // (including SelectPen / SelectEraser strokes painted directly in DX12!)
+  // (including SelectPen / SelectEraser strokes painted directly in DX12 and document tab switches!)
   useEffect(() => {
     isMountedRef.current = true;
     const unsub = subscribeNativeSelectionChanged((ev) => {
       if (!isMountedRef.current) return;
-      const activeDocId = documentStore.getActiveDocumentId();
-      if (activeDocId && ev.docId && ev.docId !== activeDocId) return;
+      const curDocId = documentStore.getActiveDocumentId();
+      if (curDocId && ev.docId && ev.docId !== curDocId) return;
       setSelection(selectionMetaToCanvasSelection(ev.selection));
     });
-    if (isNativeCanvasActive()) {
-      void nativeSelectionGetState(documentStore.getActiveDocumentId())
-        .then((meta) => {
-          if (isMountedRef.current && meta) setSelection(selectionMetaToCanvasSelection(meta));
-        })
-        .catch(() => {});
-    }
     return () => {
       isMountedRef.current = false;
       unsub();
     };
   }, []);
+
+  useEffect(() => {
+    selectRectStartRef.current = null;
+    lassoPointsRef.current = [];
+    selectionDragRef.current = null;
+    if (!activeDocumentId) {
+      setSelection(null);
+      return;
+    }
+    if (!isNativeCanvasActive()) {
+      setSelection(null);
+      return;
+    }
+    let cancelled = false;
+    void nativeSelectionGetState(activeDocumentId)
+      .then((meta) => {
+        if (!cancelled && isMountedRef.current && documentStore.getActiveDocumentId() === activeDocumentId) {
+          setSelection(selectionMetaToCanvasSelection(meta));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeDocumentId]);
 
   const restoreSelectionFromHistory = useCallback((sel: CanvasSelection | null) => {
     selectRectStartRef.current = null;
@@ -369,13 +419,27 @@ export function useSelectionTools({
     void nativeSelectionMoveToNewLayer(newId, activeLayerId, docId)
       .then((snap) => {
         if (snap) {
+          if (Array.isArray(snap.layers) && snap.layers.length > 0) {
+            onSyncNativeLayers?.(
+              snap.layers.map(fromNativeLayerNodeMeta),
+              snap.activeLayerId ?? newId
+            );
+          }
           updateLayerThumbnail(activeLayerId, true);
           updateLayerThumbnail(newId, true);
           showToast(t('Moved selection to new layer'));
         }
       })
       .catch(() => {});
-  }, [selection, activeLayer, activeLayerId, flushPendingHistoryTasks, updateLayerThumbnail, showToast]);
+  }, [
+    selection,
+    activeLayer,
+    activeLayerId,
+    flushPendingHistoryTasks,
+    onSyncNativeLayers,
+    updateLayerThumbnail,
+    showToast,
+  ]);
 
   const handleCopySelectionToNewLayer = useCallback(() => {
     if (!selection) return;
@@ -387,12 +451,26 @@ export function useSelectionTools({
       .then((ok) => (ok ? nativeSelectionPaste(newId, docId) : null))
       .then((snap) => {
         if (snap) {
+          if (Array.isArray(snap.layers) && snap.layers.length > 0) {
+            onSyncNativeLayers?.(
+              snap.layers.map(fromNativeLayerNodeMeta),
+              snap.activeLayerId ?? newId
+            );
+          }
           updateLayerThumbnail(newId, true);
           showToast(t('Copied selection to new layer'));
         }
       })
       .catch(() => {});
-  }, [selection, activeLayer, activeLayerId, flushPendingHistoryTasks, updateLayerThumbnail, showToast]);
+  }, [
+    selection,
+    activeLayer,
+    activeLayerId,
+    flushPendingHistoryTasks,
+    onSyncNativeLayers,
+    updateLayerThumbnail,
+    showToast,
+  ]);
 
   const handleFillSelectionColor = useCallback(() => {
     if (!activeLayer || activeLayer.type !== 'raster' || activeLayer.locked) {

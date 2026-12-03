@@ -156,6 +156,7 @@ fn make_line_pts(x0: f64, y0: f64, x1: f64, y1: f64, count: usize, width: f32) -
 
 #[test]
 fn test_phase6_selection_mask_ops_and_gpu_marching_ants() {
+    let _dx12_guard = crate::lock_dx12_test();
     let mut doc = make_doc("sel-doc", 512, 512);
     let l1 = active_id(&doc);
 
@@ -343,6 +344,7 @@ fn test_phase6_selection_mask_ops_and_gpu_marching_ants() {
 
 #[test]
 fn test_phase6_brush_commit_clipped_by_selection_mask() {
+    let _dx12_guard = crate::lock_dx12_test();
     let Some(mut renderer) = make_headless_renderer(256, 256, 512, 512) else {
         return;
     };
@@ -406,6 +408,7 @@ fn test_phase6_brush_commit_clipped_by_selection_mask() {
 
 #[test]
 fn test_phase6_gpu_liquify_all_8_modes_reconstruct_and_multilayer() {
+    let _dx12_guard = crate::lock_dx12_test();
     let Some(mut renderer) = make_headless_renderer(256, 256, 512, 512) else {
         return;
     };
@@ -667,6 +670,7 @@ fn test_phase6_flood_fill_smart_line_fill_and_eyedropper() {
 
 #[test]
 fn test_phase6_gpu_transform_all_5_modes_and_switch_mode() {
+    let _dx12_guard = crate::lock_dx12_test();
     let Some(mut renderer) = make_headless_renderer(256, 256, 512, 512) else {
         return;
     };
@@ -1224,6 +1228,7 @@ fn test_phase6_filters_tonal_corrections_and_histogram() {
 
 #[test]
 fn test_phase6_collab_gpu_draft_handoff_wire_codec_and_webp() {
+    let _dx12_guard = crate::lock_dx12_test();
     let mut doc_a = make_doc("collab-a", 512, 512);
     let mut doc_b = make_doc("collab-b", 512, 512);
     let lid = active_id(&doc_a);
@@ -1378,6 +1383,7 @@ fn test_phase6_collab_gpu_draft_handoff_wire_codec_and_webp() {
 
 #[test]
 fn test_phase6_4k_8k_performance_and_memory_benchmarks() {
+    let _dx12_guard = crate::lock_dx12_test();
     // 1. 4K (3840x2160, 12 layers) & 8K (7680x4320, 8 layers) Rust Sparse + L2 LZ4 Memory Audit
     let mut mgr4k = DocumentManager::new(
         MemoryBudgetConfig {

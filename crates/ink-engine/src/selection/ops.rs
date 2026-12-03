@@ -97,12 +97,27 @@ pub fn select_lasso(
         max_x = max_x.max(px);
         max_y = max_y.max(py);
     }
+    if !min_x.is_finite() || !min_y.is_finite() || !max_x.is_finite() || !max_y.is_finite() {
+        if mode == SelectionCombineMode::Replace || mode == SelectionCombineMode::Intersect {
+            doc.selection = None;
+            return SelectionMetaSnapshot::empty();
+        }
+        return doc
+            .selection
+            .as_ref()
+            .map(|s| s.snapshot_meta())
+            .unwrap_or_else(SelectionMetaSnapshot::empty);
+    }
     let doc_rect = RectI32::new(0, 0, dw, dh);
     let raw_rect = RectI32::new(
-        min_x.floor() as i32 - 1,
-        min_y.floor() as i32 - 1,
-        ((max_x.ceil() - min_x.floor()) as i32 + 3).max(0) as u32,
-        ((max_y.ceil() - min_y.floor()) as i32 + 3).max(0) as u32,
+        (min_x.floor() as i32).saturating_sub(1),
+        (min_y.floor() as i32).saturating_sub(1),
+        ((max_x.ceil() - min_x.floor()) as i32)
+            .saturating_add(3)
+            .max(0) as u32,
+        ((max_y.ceil() - min_y.floor()) as i32)
+            .saturating_add(3)
+            .max(0) as u32,
     );
     let clipped = raw_rect.intersect(doc_rect);
     if clipped.is_empty() {
@@ -835,6 +850,11 @@ pub fn cut_selection(
     layer_id: &str,
     scratch: Option<&dyn ScratchBackend>,
 ) -> Result<Option<SelectionClipboard>, String> {
+    if let Some(node) = doc.layer(layer_id) {
+        if node.meta.locked || !node.meta.layer_type.has_tiles() {
+            return Ok(None);
+        }
+    }
     let copied = copy_selection(doc, layer_id, scratch)?;
     if copied.is_none() {
         return Ok(None);
@@ -847,13 +867,16 @@ pub fn cut_selection(
     Ok(copied)
 }
 
-/// Pastes a [`SelectionClipboard`] into a brand-new raster layer above the active layer with CoW Undo.
+/// Pastes a [`SelectionClipboard`] into a brand-new raster layer above the active layer with atomic CoW Undo.
 pub fn paste_selection(
     doc: &mut Document,
     clip: &SelectionClipboard,
     new_layer_id: String,
     scratch: Option<&dyn ScratchBackend>,
 ) -> Result<String, String> {
+    let before_layers: Vec<LayerNodeMeta> = doc.layers.iter().map(|l| l.meta.clone()).collect();
+    let before_active = doc.active_layer_id.clone();
+
     let name = format!("{} (Pasted)", clip.source_layer_name);
     let insert_idx = doc
         .active_layer_id
@@ -866,18 +889,27 @@ pub fn paste_selection(
     }
     doc.add_layer(meta, Some(insert_idx), true, false);
     let rect = RectI32::new(clip.x, clip.y, clip.width, clip.height);
-    doc.ingest_dirty_rect(
-        &new_layer_id,
-        rect,
-        &clip.rgba,
-        false,
-        true,
+    if let Some(node) = doc.layer_mut(&new_layer_id) {
+        let thresh = node.meta.mono_threshold.unwrap_or(128);
+        node.grid.write_rgba8_rect(&clip.rgba, rect, thresh, scratch)?;
+    }
+    let after_grid = doc
+        .layer(&new_layer_id)
+        .map(|n| (new_layer_id.clone(), n.grid.clone_cow()))
+        .into_iter()
+        .collect();
+    doc.dirty_for_render = true;
+    doc.record_tree_history(
         "layer",
         "Paste Selection",
+        Some(new_layer_id.clone()),
+        before_layers,
+        before_active,
+        Vec::new(),
+        after_grid,
+        Vec::new(),
         None,
-        None,
-        scratch,
-    )?;
+    );
     Ok(new_layer_id)
 }
 
@@ -888,9 +920,41 @@ pub fn move_selection_to_new_layer(
     new_layer_id: String,
     scratch: Option<&dyn ScratchBackend>,
 ) -> Result<Option<String>, String> {
-    let Some(clip) = cut_selection(doc, src_layer_id, scratch)? else {
+    if let Some(node) = doc.layer(src_layer_id) {
+        if node.meta.locked || !node.meta.layer_type.has_tiles() {
+            return Ok(None);
+        }
+    }
+    let Some(clip) = copy_selection(doc, src_layer_id, scratch)? else {
         return Ok(None);
     };
+    let before_layers: Vec<LayerNodeMeta> = doc.layers.iter().map(|l| l.meta.clone()).collect();
+    let before_active = doc.active_layer_id.clone();
+    let src_before_grid = doc
+        .layer(src_layer_id)
+        .map(|n| (src_layer_id.to_string(), n.grid.clone_cow()));
+
+    // Clear selected region from source layer without recording a separate undo step
+    let rect = RectI32::new(clip.x, clip.y, clip.width, clip.height);
+    if let Some(sel) = doc.selection.clone() {
+        let mask = sel.read_rect(rect);
+        if let Some(node) = doc.layer_mut(src_layer_id) {
+            let mut rgba = node.grid.read_rgba8_rect(rect, false, scratch)?;
+            for (px, &m) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(mask.iter()) {
+                if m == 255 {
+                    px.copy_from_slice(&[0, 0, 0, 0]);
+                } else if m > 0 {
+                    let keep = 255u32 - u32::from(m);
+                    px[3] = ((u32::from(px[3]) * keep + 127) / 255) as u8;
+                }
+            }
+            let thresh = node.meta.mono_threshold.unwrap_or(128);
+            node.grid.write_rgba8_rect(&rgba, rect, thresh, scratch)?;
+        }
+    } else {
+        doc.clear_layer(src_layer_id, false)?;
+    }
+
     let name = format!("{} (Selection)", clip.source_layer_name);
     let insert_idx = doc.layer_index(src_layer_id).unwrap_or(0);
     let mut meta = LayerNodeMeta::new_raster(new_layer_id.clone(), name);
@@ -898,20 +962,34 @@ pub fn move_selection_to_new_layer(
         meta.parent_id = src.meta.parent_id.clone();
     }
     doc.add_layer(meta, Some(insert_idx), true, false);
-    let rect = RectI32::new(clip.x, clip.y, clip.width, clip.height);
-    doc.ingest_dirty_rect(
-        &new_layer_id,
-        rect,
-        &clip.rgba,
-        false,
-        true,
+    if let Some(node) = doc.layer_mut(&new_layer_id) {
+        let thresh = node.meta.mono_threshold.unwrap_or(128);
+        node.grid.write_rgba8_rect(&clip.rgba, rect, thresh, scratch)?;
+    }
+    let mut before_grids = Vec::new();
+    let mut after_grids = Vec::new();
+    if let Some(bg) = src_before_grid {
+        before_grids.push(bg);
+    }
+    if let Some(src) = doc.layer(src_layer_id) {
+        after_grids.push((src_layer_id.to_string(), src.grid.clone_cow()));
+    }
+    if let Some(dst) = doc.layer(&new_layer_id) {
+        after_grids.push((new_layer_id.clone(), dst.grid.clone_cow()));
+    }
+    doc.selection = None;
+    doc.dirty_for_render = true;
+    doc.record_tree_history(
         "selection-move",
         "Move Selection to New Layer",
+        Some(new_layer_id.clone()),
+        before_layers,
+        before_active,
+        before_grids,
+        after_grids,
+        Vec::new(),
         None,
-        None,
-        scratch,
-    )?;
-    doc.selection = None;
+    );
     Ok(Some(new_layer_id))
 }
 
@@ -926,6 +1004,11 @@ pub fn lift_floating_selection(
     };
     if sel.floating.is_some() {
         return Ok(sel.snapshot_meta());
+    }
+    if let Some(node) = doc.layer(layer_id) {
+        if node.meta.locked || !node.meta.layer_type.has_tiles() {
+            return Ok(sel.snapshot_meta());
+        }
     }
     let Some(clip) = copy_selection(doc, layer_id, scratch)? else {
         return Ok(sel.snapshot_meta());

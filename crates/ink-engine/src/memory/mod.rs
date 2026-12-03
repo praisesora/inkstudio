@@ -5,7 +5,11 @@ pub mod gpu_pool;
 pub mod scratch;
 pub mod tiered;
 
-pub use gpu_pool::{GpuPoolStats, GpuTileKey, GpuTilePool, MIPMAP_COMPUTE_WGSL};
+pub use gpu_pool::{
+    compute_lod_tile_version, ensure_grid_lod_tile_recursive, regenerate_grid_lods_batched,
+    uniform_solid_color_for_lod_tile, GpuPoolStats, GpuTileKey, GpuTilePool, MipmapBatchJob,
+    MIPMAP_COMPUTE_WGSL,
+};
 pub use scratch::{FileScratchBackend, InMemoryScratchBackend, ScratchBackend, ScratchTileWrite};
 pub use tiered::{
     EvictionContext, MemoryBudgetConfig, MemoryStats, TieredMemoryManager, ViewportFrustum,

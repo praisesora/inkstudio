@@ -53,12 +53,26 @@ impl RectI32 {
 
     #[inline]
     pub const fn right(&self) -> i32 {
-        self.x + self.width as i32
+        let sum = (self.x as i64) + (self.width as i64);
+        if sum > i32::MAX as i64 {
+            i32::MAX
+        } else if sum < i32::MIN as i64 {
+            i32::MIN
+        } else {
+            sum as i32
+        }
     }
 
     #[inline]
     pub const fn bottom(&self) -> i32 {
-        self.y + self.height as i32
+        let sum = (self.y as i64) + (self.height as i64);
+        if sum > i32::MAX as i64 {
+            i32::MAX
+        } else if sum < i32::MIN as i64 {
+            i32::MIN
+        } else {
+            sum as i32
+        }
     }
 
     #[inline]
@@ -73,7 +87,9 @@ impl RectI32 {
         let y0 = self.y.min(other.y);
         let x1 = self.right().max(other.right());
         let y1 = self.bottom().max(other.bottom());
-        Self::new(x0, y0, (x1 - x0).max(0) as u32, (y1 - y0).max(0) as u32)
+        let w = (x1 as i64 - x0 as i64).clamp(0, u32::MAX as i64) as u32;
+        let h = (y1 as i64 - y0 as i64).clamp(0, u32::MAX as i64) as u32;
+        Self::new(x0, y0, w, h)
     }
 
     #[inline]
@@ -88,7 +104,9 @@ impl RectI32 {
         if x1 <= x0 || y1 <= y0 {
             Self::empty()
         } else {
-            Self::new(x0, y0, (x1 - x0) as u32, (y1 - y0) as u32)
+            let w = (x1 as i64 - x0 as i64).clamp(0, u32::MAX as i64) as u32;
+            let h = (y1 as i64 - y0 as i64).clamp(0, u32::MAX as i64) as u32;
+            Self::new(x0, y0, w, h)
         }
     }
 }
@@ -128,6 +146,9 @@ pub struct SparseLayerGrid {
     pub dirty_lods: [HashSet<TileCoord>; 3],
     /// Monotonic version counter bumped on any raster, mask, or impasto mutation.
     pub layer_version: u64,
+    /// Monotonic version counter bumped ONLY when mask tiles, `has_mask`, or `mask_default_value` mutate
+    /// (NEVER bumped by raster or impasto strokes!).
+    pub mask_version: u64,
     /// Per-tile remote peer mutation epoch for collaborative conflict-aware selective undo.
     pub remote_epochs: HashMap<TileCoord, u64>,
 }
@@ -149,6 +170,7 @@ impl SparseLayerGrid {
             impasto_tiles: HashMap::new(),
             dirty_lods: [HashSet::new(), HashSet::new(), HashSet::new()],
             layer_version: allocate_tile_version(),
+            mask_version: allocate_tile_version(),
             remote_epochs: HashMap::new(),
         }
     }
@@ -164,6 +186,7 @@ impl SparseLayerGrid {
             impasto_tiles: self.impasto_tiles.clone(),
             dirty_lods: self.dirty_lods.clone(),
             layer_version: allocate_tile_version(),
+            mask_version: self.mask_version,
             remote_epochs: self.remote_epochs.clone(),
         }
     }
@@ -171,6 +194,11 @@ impl SparseLayerGrid {
     #[inline]
     pub fn bump_version(&mut self) {
         self.layer_version = allocate_tile_version();
+    }
+
+    #[inline]
+    pub fn bump_mask_version(&mut self) {
+        self.mask_version = allocate_tile_version();
     }
 
     #[inline]
@@ -336,8 +364,14 @@ impl SparseLayerGrid {
                 None
             } else {
                 let mut td = TileData::from_raw_auto_compact(self.format, TileKind::Raster, raw);
-                // Preserve exact GPU atlas slot version so WgpuCompositor skips redundant re-upload!
-                td.version = gpu_ver;
+                // Only preserve GPU atlas slot version for full-precision color tiles;
+                // quantized Monochrome1Bit / Grayscale8Bit tiles must re-upload their quantized pixels!
+                if matches!(
+                    self.format,
+                    TileFormat::Color32Bit | TileFormat::Rgba16Float
+                ) {
+                    td.version = gpu_ver;
+                }
                 let arc = Arc::new(td);
                 self.tiles.insert(coord, Arc::clone(&arc));
                 Some(arc)
@@ -375,12 +409,14 @@ impl SparseLayerGrid {
     pub fn set_mask_tile(&mut self, coord: TileCoord, tile: Arc<TileData>) {
         self.has_mask = true;
         self.mask_tiles.insert(coord, tile);
+        self.bump_mask_version();
         self.bump_version();
     }
 
     pub fn remove_mask_tile(&mut self, coord: TileCoord) -> Option<Arc<TileData>> {
         let prev = self.mask_tiles.remove(&coord);
         if prev.is_some() {
+            self.bump_mask_version();
             self.bump_version();
         }
         prev
@@ -500,6 +536,7 @@ impl SparseLayerGrid {
         }
 
         if !deltas.is_empty() {
+            self.bump_mask_version();
             self.bump_version();
         }
         (deltas, cleared_coords)
@@ -538,17 +575,20 @@ impl SparseLayerGrid {
         self.has_mask = true;
         self.mask_default_value = default_value;
         self.mask_tiles.clear();
+        self.bump_mask_version();
         self.bump_version();
     }
 
     pub fn remove_mask(&mut self) {
         self.has_mask = false;
         self.mask_tiles.clear();
+        self.bump_mask_version();
         self.bump_version();
     }
 
     /// Fills `[0..width, 0..height]` with a uniform RGBA8 color using zero-allocation
-    /// [`TileStorage::SolidColor`] tiles for full interior tiles and exact clipped tiles at edges.
+    /// [`TileStorage::SolidColor`] tiles shared via `Arc` across the entire canvas
+    /// (both GPU shaders and CPU readers clip strictly to `[0..doc_w, 0..doc_h]`).
     pub fn fill_solid_layer(&mut self, width: u32, height: u32, rgba8: [u8; 4]) {
         self.clear_raster();
         if width == 0 || height == 0 || rgba8[3] == 0 {
@@ -556,43 +596,13 @@ impl SparseLayerGrid {
         }
         let max_tx = pixel_to_tile_coord(width as i32 - 1, 0);
         let max_ty = pixel_to_tile_coord(height as i32 - 1, 0);
-        // Share a single Arc<TileData> across EVERY full interior solid tile (O(1) memory!)
+        // Share a single Arc<TileData> across EVERY tile (0 bytes pixel RAM & 1 VRAM slot!)
         let shared_solid = Arc::new(TileData::new_solid(self.format, TileKind::Raster, rgba8));
 
         for ty in 0..=max_ty {
-            let y0 = ty * TILE_SIZE_I32;
-            let valid_h = ((height as i32) - y0).clamp(0, TILE_SIZE_I32) as usize;
             for tx in 0..=max_tx {
-                let x0 = tx * TILE_SIZE_I32;
-                let valid_w = ((width as i32) - x0).clamp(0, TILE_SIZE_I32) as usize;
                 let coord = TileCoord::new(tx, ty);
-                if valid_w == TILE_SIZE && valid_h == TILE_SIZE {
-                    self.tiles.insert(coord, Arc::clone(&shared_solid));
-                } else {
-                    let mut tile_rgba = vec![0u8; BYTES_32BIT];
-                    for ly in 0..valid_h {
-                        let row_start = ly * TILE_SIZE * 4;
-                        for lx in 0..valid_w {
-                            let off = row_start + lx * 4;
-                            tile_rgba[off..off + 4].copy_from_slice(&rgba8);
-                        }
-                    }
-                    let raw = convert_tile_bytes(
-                        &tile_rgba,
-                        TileFormat::Color32Bit,
-                        self.format,
-                        128,
-                        false,
-                    );
-                    self.tiles.insert(
-                        coord,
-                        Arc::new(TileData::from_raw_auto_compact(
-                            self.format,
-                            TileKind::Raster,
-                            raw,
-                        )),
-                    );
-                }
+                self.tiles.insert(coord, Arc::clone(&shared_solid));
                 self.mark_lod_ancestors_dirty(coord);
             }
         }
@@ -979,6 +989,7 @@ impl SparseLayerGrid {
         }
 
         if !touched.is_empty() {
+            self.bump_mask_version();
             self.bump_version();
         }
         Ok(touched)
@@ -1128,6 +1139,7 @@ impl SparseLayerGrid {
                 } else {
                     self.mask_tiles.remove(&delta.coord);
                 }
+                self.bump_mask_version();
             }
             TileKind::ImpastoHeight => {
                 if let Some(tile) = target {
@@ -1572,4 +1584,34 @@ fn bilinear_scale_u8(src: &[u8], old_w: u32, old_h: u32, new_w: u32, new_h: u32)
         }
     }
     dst
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rect_i32_right_and_bottom_saturate_without_overflow() {
+        let near_max = RectI32::new(i32::MAX - 5, i32::MAX - 10, 100, 200);
+        assert_eq!(near_max.right(), i32::MAX);
+        assert_eq!(near_max.bottom(), i32::MAX);
+
+        let huge_dims = RectI32::new(0, 0, u32::MAX, u32::MAX);
+        assert_eq!(huge_dims.right(), i32::MAX);
+        assert_eq!(huge_dims.bottom(), i32::MAX);
+
+        let neg_origin_huge = RectI32::new(-100, -50, u32::MAX, u32::MAX);
+        assert_eq!(neg_origin_huge.right(), i32::MAX);
+        assert_eq!(neg_origin_huge.bottom(), i32::MAX);
+
+        let normal = RectI32::new(-10, 20, 30, 40);
+        assert_eq!(normal.right(), 20);
+        assert_eq!(normal.bottom(), 60);
+
+        let u = normal.union(near_max);
+        assert_eq!(u.x, -10);
+        assert_eq!(u.y, 20);
+        assert_eq!(u.right(), i32::MAX);
+        assert_eq!(u.bottom(), i32::MAX);
+    }
 }

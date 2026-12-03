@@ -390,11 +390,100 @@ export function resetBrushSettingsCache(): void {
   _memorySettingsCache = null;
 }
 
+const SENSOR_KEYS = [
+  'sizeSensor',
+  'opacitySensor',
+  'densitySensor',
+  'thicknessSensor',
+  'angleSensor',
+  'scatterSensor',
+  'intervalSensor',
+  'textureDensitySensor',
+  'bristleSplaySensor',
+  'paintLoadSensor',
+  'grainPenetrationSensor',
+  'amountOfPaintSensor',
+  'densityOfPaintSensor',
+  'colorStretchSensor',
+  'dualAngleSensor',
+] as const;
+
+function sanitizeCurveTupleList(raw: unknown): [number, number][] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const valid: [number, number][] = [];
+  for (const pt of raw) {
+    if (
+      Array.isArray(pt) &&
+      pt.length >= 2 &&
+      typeof pt[0] === 'number' &&
+      typeof pt[1] === 'number' &&
+      Number.isFinite(pt[0]) &&
+      Number.isFinite(pt[1])
+    ) {
+      valid.push([pt[0], pt[1]]);
+    }
+  }
+  return valid.length > 0 ? valid : undefined;
+}
+
+function sanitizePersistedBrushEntry(raw: unknown): BrushPersistentSettings | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const copy = { ...(raw as Record<string, unknown>) };
+
+  for (const curveKey of ['pressureCurve', 'velocityCurve'] as const) {
+    if (curveKey in copy) {
+      const cleaned = sanitizeCurveTupleList(copy[curveKey]);
+      if (cleaned) copy[curveKey] = cleaned;
+      else delete copy[curveKey];
+    }
+  }
+
+  for (const sensorKey of SENSOR_KEYS) {
+    if (!(sensorKey in copy)) continue;
+    const sensor = copy[sensorKey];
+    if (!sensor || typeof sensor !== 'object' || Array.isArray(sensor)) {
+      delete copy[sensorKey];
+      continue;
+    }
+    const cleanSensor = { ...(sensor as Record<string, unknown>) };
+    for (const cKey of ['pressureCurve', 'tiltCurve', 'velocityCurve'] as const) {
+      if (cKey in cleanSensor) {
+        const cleaned = sanitizeCurveTupleList(cleanSensor[cKey]);
+        if (cleaned) cleanSensor[cKey] = cleaned;
+        else delete cleanSensor[cKey];
+      }
+    }
+    copy[sensorKey] = cleanSensor;
+  }
+
+  for (const numKey of ['size', 'minSizeFactor', 'opacity', 'flow', 'spacing', 'hardness', 'stabilization'] as const) {
+    if (numKey in copy && (typeof copy[numKey] !== 'number' || !Number.isFinite(copy[numKey]))) {
+      delete copy[numKey];
+    }
+  }
+
+  if ('dualBrushConfig' in copy) {
+    const cfg = copy.dualBrushConfig;
+    if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) {
+      delete copy.dualBrushConfig;
+    }
+  }
+
+  return copy as BrushPersistentSettings;
+}
+
 export function loadAllSavedBrushSettings(): Record<string, BrushPersistentSettings> {
   if (_memorySettingsCache) return _memorySettingsCache;
   try {
     const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_KEY_SETTINGS) : null;
-    const parsed: Record<string, BrushPersistentSettings> = raw ? JSON.parse(raw) : {};
+    const parsedRaw: unknown = raw ? JSON.parse(raw) : {};
+    const parsed: Record<string, BrushPersistentSettings> = {};
+    if (parsedRaw && typeof parsedRaw === 'object' && !Array.isArray(parsedRaw)) {
+      for (const [id, entry] of Object.entries(parsedRaw as Record<string, unknown>)) {
+        const clean = sanitizePersistedBrushEntry(entry);
+        if (clean) parsed[id] = clean;
+      }
+    }
     if (typeof localStorage !== 'undefined') {
       const storedVer = Number(localStorage.getItem(STORAGE_KEY_PRESET_SCHEMA) || '0');
       if (storedVer < BUILTIN_PRESET_SCHEMA_VERSION) {

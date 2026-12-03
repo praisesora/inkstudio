@@ -14,9 +14,9 @@ const MIN_POINT_SPACING_X = 0.02;
  * Clamps, sorts, and deduplicates pressure curve control points while pinning endpoints at x=0 and x=1.
  */
 export function sanitizePressureCurvePoints(
-  points: readonly PressureCurvePoint[]
+  points?: readonly PressureCurvePoint[] | null
 ): PressureCurvePoint[] {
-  if (!points || points.length < 2) {
+  if (!Array.isArray(points) || points.length < 2) {
     return [
       [0, 0],
       [1, 1],
@@ -28,6 +28,8 @@ export function sanitizePressureCurvePoints(
       (p) =>
         Array.isArray(p) &&
         p.length >= 2 &&
+        typeof p[0] === 'number' &&
+        typeof p[1] === 'number' &&
         Number.isFinite(p[0]) &&
         Number.isFinite(p[1])
     )
@@ -79,16 +81,46 @@ export function sanitizePressureCurvePoints(
 }
 
 /**
+ * Normalizes a potentially missing, legacy, or malformed PressureCurveSettings object.
+ */
+export function normalizePressureCurve(
+  settings?: Partial<PressureCurveSettings> | null
+): PressureCurveSettings {
+  const validPresets: readonly PressureCurvePreset[] = ['linear', 'soft', 'hard', 'custom'];
+  const preset: PressureCurvePreset =
+    settings && typeof settings.preset === 'string' && validPresets.includes(settings.preset)
+      ? settings.preset
+      : 'linear';
+  const enabled = typeof settings?.enabled === 'boolean' ? settings.enabled : true;
+  const points = sanitizePressureCurvePoints(settings?.points);
+  return { enabled, preset, points };
+}
+
+/**
  * Fast identity check to avoid unnecessary LUT lookups on default linear curve.
  */
 export function isLinearPressureCurve(points?: readonly PressureCurvePoint[] | null): boolean {
-  if (!points || points.length < 2) return true;
+  if (!Array.isArray(points) || points.length < 2) return true;
   if (points.length !== 2) return false;
+  const p0 = points[0];
+  const p1 = points[1];
+  if (
+    !Array.isArray(p0) ||
+    !Array.isArray(p1) ||
+    p0.length < 2 ||
+    p1.length < 2 ||
+    !Number.isFinite(p0[0]) ||
+    !Number.isFinite(p0[1]) ||
+    !Number.isFinite(p1[0]) ||
+    !Number.isFinite(p1[1])
+  ) {
+    return true;
+  }
   return (
-    Math.abs(points[0][0]) < 1e-4 &&
-    Math.abs(points[0][1]) < 1e-4 &&
-    Math.abs(points[1][0] - 1) < 1e-4 &&
-    Math.abs(points[1][1] - 1) < 1e-4
+    Math.abs(p0[0]) < 1e-4 &&
+    Math.abs(p0[1]) < 1e-4 &&
+    Math.abs(p1[0] - 1) < 1e-4 &&
+    Math.abs(p1[1] - 1) < 1e-4
   );
 }
 
@@ -131,10 +163,10 @@ export function createPressureCurvePreset(
   preset: Exclude<PressureCurvePreset, 'custom'>,
   enabled: boolean = true
 ): PressureCurveSettings {
-  const pts = PRESSURE_CURVE_PRESETS[preset];
+  const pts = PRESSURE_CURVE_PRESETS[preset] ?? PRESSURE_CURVE_PRESETS.linear;
   return {
     enabled,
-    preset,
+    preset: PRESSURE_CURVE_PRESETS[preset] ? preset : 'linear',
     points: pts.map(([x, y]) => [x, y] as PressureCurvePoint),
   };
 }

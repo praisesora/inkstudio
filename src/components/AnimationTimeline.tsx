@@ -103,35 +103,51 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
     }
   }, [timeline.currentFrame, timeline.cels, onSelectCelLayer]);
 
-  // Handle Scrub Click/Drag
-  const handleScrub = useCallback(
-    (clientX: number) => {
-      if (!scrubberRef.current) return;
-      const rect = scrubberRef.current.getBoundingClientRect();
-      const clickX = Math.max(0, Math.min(rect.width, clientX - rect.left));
-      const frameRatio = clickX / rect.width;
-      const newFrame = Math.max(0, Math.min(timeline.totalFrames - 1, Math.floor(frameRatio * timeline.totalFrames)));
+  const scrubCleanupRef = useRef<(() => void) | null>(null);
 
-      onChangeTimeline({
-        ...timeline,
-        currentFrame: newFrame,
-      });
-    },
-    [timeline, onChangeTimeline]
-  );
+  useEffect(() => {
+    return () => {
+      scrubCleanupRef.current?.();
+      scrubCleanupRef.current = null;
+    };
+  }, []);
+
+  // Handle Scrub Click/Drag
+  const handleScrub = useCallback((clientX: number) => {
+    if (!scrubberRef.current) return;
+    const rect = scrubberRef.current.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const curr = timelineRef.current;
+    const totalFrames = Math.max(1, curr.totalFrames);
+    const clickX = Math.max(0, Math.min(rect.width, clientX - rect.left));
+    const frameRatio = clickX / rect.width;
+    const newFrame = Math.max(0, Math.min(totalFrames - 1, Math.floor(frameRatio * totalFrames)));
+
+    onChangeTimelineRef.current({
+      ...curr,
+      currentFrame: newFrame,
+    });
+  }, []);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
+    scrubCleanupRef.current?.();
     handleScrub(e.clientX);
 
     const onPointerMove = (ev: PointerEvent) => handleScrub(ev.clientX);
-    const onPointerUp = () => {
+    const cleanup = () => {
       window.removeEventListener('pointermove', onPointerMove);
-      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointerup', cleanup);
+      window.removeEventListener('pointercancel', cleanup);
+      if (scrubCleanupRef.current === cleanup) {
+        scrubCleanupRef.current = null;
+      }
     };
 
+    scrubCleanupRef.current = cleanup;
     window.addEventListener('pointermove', onPointerMove);
-    window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointerup', cleanup);
+    window.addEventListener('pointercancel', cleanup);
   };
 
   // Keyboard navigation shortcuts (Alt+Space anywhere, or Space when timeline has focus, avoiding canvas Space-pan collision)

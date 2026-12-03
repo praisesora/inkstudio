@@ -268,12 +268,44 @@ struct FloatingQuadUniforms {
     rect_doc: [f32; 4],
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VpMaskCacheKey {
+    synced_version: u64,
+    atlas_gen: u64,
+    doc_width: u32,
+    doc_height: u32,
+    default_value: u8,
+    vp_w: u32,
+    vp_h: u32,
+    camera_sig: u64,
+    shift_x_bits: u32,
+    shift_y_bits: u32,
+}
+
+#[inline]
+fn hash_sel_camera(camera: &CameraState, dpr: f32) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mix = |h: &mut u64, v: u32| {
+        *h ^= u64::from(v);
+        *h = h.wrapping_mul(0x100000001b3);
+    };
+    let fbits = |f: f32| if f == 0.0 { 0u32 } else { f.to_bits() };
+    mix(&mut h, fbits(camera.pan_x));
+    mix(&mut h, fbits(camera.pan_y));
+    mix(&mut h, fbits(camera.zoom));
+    mix(&mut h, fbits(camera.rotation));
+    mix(&mut h, u32::from(camera.flip_x) | (u32::from(camera.flip_y) << 1));
+    mix(&mut h, fbits(dpr));
+    h
+}
+
 /// Manages sparse `R8Unorm` GPU selection tiles, viewport selection mask projection,
 /// floating selection RGBA preview, and animated GPU marching ants rendering.
 pub struct GpuSelectionOverlay {
     atlas_tex: wgpu::Texture,
     atlas_view: wgpu::TextureView,
     atlas_capacity: u32,
+    atlas_gen: u64,
     coord_to_slot: HashMap<TileCoord, u32>,
     synced_version: u64,
     active: bool,
@@ -285,19 +317,24 @@ pub struct GpuSelectionOverlay {
     vp_view: wgpu::TextureView,
     vp_width: u32,
     vp_height: u32,
+    vp_mask_cache_key: Option<VpMaskCacheKey>,
+    vp_mask_rebuilds: u64,
 
     project_bgl: wgpu::BindGroupLayout,
     project_pipeline: wgpu::RenderPipeline,
     project_uniform_buf: wgpu::Buffer,
+    project_bg: Option<wgpu::BindGroup>,
     inst_buf: wgpu::Buffer,
     inst_cap: usize,
 
     ants_bgl: wgpu::BindGroupLayout,
     ants_pipeline: wgpu::RenderPipeline,
     ants_uniform_buf: wgpu::Buffer,
+    ants_bg: Option<wgpu::BindGroup>,
 
     // Floating selection GPU texture (allocated strictly while floating move is active)
     floating_tex: Option<(wgpu::Texture, wgpu::TextureView, u32, u32, u64)>,
+    floating_bg: Option<wgpu::BindGroup>,
     floating_bgl: wgpu::BindGroupLayout,
     floating_pipeline: wgpu::RenderPipeline,
     floating_uniform_buf: wgpu::Buffer,
@@ -553,6 +590,7 @@ impl GpuSelectionOverlay {
             atlas_tex,
             atlas_view,
             atlas_capacity,
+            atlas_gen: 1,
             coord_to_slot: HashMap::new(),
             synced_version: 0,
             active: false,
@@ -563,15 +601,20 @@ impl GpuSelectionOverlay {
             vp_view,
             vp_width: 1,
             vp_height: 1,
+            vp_mask_cache_key: None,
+            vp_mask_rebuilds: 0,
             project_bgl,
             project_pipeline,
             project_uniform_buf,
+            project_bg: None,
             inst_buf,
             inst_cap,
             ants_bgl,
             ants_pipeline,
             ants_uniform_buf,
+            ants_bg: None,
             floating_tex: None,
+            floating_bg: None,
             floating_bgl,
             floating_pipeline,
             floating_uniform_buf,
@@ -635,6 +678,11 @@ impl GpuSelectionOverlay {
     }
 
     #[inline]
+    pub fn atlas_gen(&self) -> u64 {
+        self.atlas_gen
+    }
+
+    #[inline]
     pub fn default_alpha_f32(&self) -> f32 {
         self.default_value as f32 / 255.0
     }
@@ -650,6 +698,11 @@ impl GpuSelectionOverlay {
         &self.vp_view
     }
 
+    #[inline]
+    pub fn vp_mask_rebuilds(&self) -> u64 {
+        self.vp_mask_rebuilds
+    }
+
     /// Synchronizes a `Document`'s [`SparseSelectionMask`] into GPU `R8Unorm` sparse tiles (O(1) no-op if unchanged).
     pub fn sync_from_mask(
         &mut self,
@@ -661,7 +714,9 @@ impl GpuSelectionOverlay {
             self.active = false;
             self.coord_to_slot.clear();
             self.synced_version = 0;
+            self.vp_mask_cache_key = None;
             self.floating_tex = None;
+            self.floating_bg = None;
             return;
         };
 
@@ -713,9 +768,11 @@ impl GpuSelectionOverlay {
                     },
                 );
                 self.floating_tex = Some((tex, view, fl.width, fl.height, fl.version));
+                self.floating_bg = None;
             }
         } else {
             self.floating_tex = None;
+            self.floating_bg = None;
         }
 
         if self.synced_version == mask.version {
@@ -729,6 +786,8 @@ impl GpuSelectionOverlay {
             self.atlas_tex = tex;
             self.atlas_view = view;
             self.atlas_capacity = new_cap;
+            self.atlas_gen = self.atlas_gen.saturating_add(1);
+            self.project_bg = None;
         }
 
         self.coord_to_slot.clear();
@@ -763,15 +822,20 @@ impl GpuSelectionOverlay {
             self.coord_to_slot.insert(coord, slot_idx as u32);
         }
         self.synced_version = mask.version;
+        self.vp_mask_cache_key = None;
     }
 
     /// Projects sparse `R8Unorm` selection tiles into viewport-resolution `self.vp_view`
-    /// so both `WgpuCompositor` (live stroke clipping) and `render_floating_and_ants` can read it.
+    /// by recording the pass directly into a caller-supplied `CommandEncoder` (zero extra submit).
+    ///
+    /// Cached by `(synced_version, atlas_gen, doc_size, default_value, vp_size, camera_sig, floating_shift)`
+    /// so 240 Hz hover cursor moves and 30 Hz marching-ants ticks do ZERO selection re-projection!
     #[allow(clippy::too_many_arguments)]
-    pub fn project_viewport_mask(
+    pub fn encode_viewport_mask(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
         mask_opt: Option<&SparseSelectionMask>,
         camera: &CameraState,
         vp_w: u32,
@@ -786,44 +850,97 @@ impl GpuSelectionOverlay {
             return;
         };
 
-        if self.vp_width != vp_w || self.vp_height != vp_h {
-            let (t, v) = Self::alloc_vp_mask(device, vp_w, vp_h);
-            self.vp_tex = t;
-            self.vp_view = v;
-            self.vp_width = vp_w;
-            self.vp_height = vp_h;
-        }
-
+        let safe_dpr = dpr.max(0.05);
         let (shift_x, shift_y) = mask
             .floating
             .as_ref()
             .map(|fl| ((fl.x - fl.orig_x) as f32, (fl.y - fl.orig_y) as f32))
             .unwrap_or((0.0, 0.0));
 
-        let mut insts = Vec::with_capacity(self.coord_to_slot.len().max(16));
+        let cache_key = VpMaskCacheKey {
+            synced_version: self.synced_version,
+            atlas_gen: self.atlas_gen,
+            doc_width: self.doc_width,
+            doc_height: self.doc_height,
+            default_value: self.default_value,
+            vp_w,
+            vp_h,
+            camera_sig: hash_sel_camera(camera, safe_dpr),
+            shift_x_bits: if shift_x == 0.0 { 0 } else { shift_x.to_bits() },
+            shift_y_bits: if shift_y == 0.0 { 0 } else { shift_y.to_bits() },
+        };
+
+        if self.vp_width == vp_w
+            && self.vp_height == vp_h
+            && self.vp_mask_cache_key == Some(cache_key)
+        {
+            return;
+        }
+
+        if self.vp_width != vp_w || self.vp_height != vp_h {
+            let (t, v) = Self::alloc_vp_mask(device, vp_w, vp_h);
+            self.vp_tex = t;
+            self.vp_view = v;
+            self.vp_width = vp_w;
+            self.vp_height = vp_h;
+            self.ants_bg = None;
+        }
+
+        // Frustum-cull emitted selection tile quads against the visible document bounds
+        // (critical for inverted selections on 4K–8K canvases!).
+        let frustum = crate::compositor::calculate_visible_doc_bounds(
+            vp_w as f32 / safe_dpr,
+            vp_h as f32 / safe_dpr,
+            camera,
+            self.doc_width,
+            self.doc_height,
+        );
+        let vis_min_tx =
+            ((frustum.min_x as f32 - shift_x).floor() as i32).div_euclid(TILE_SIZE as i32) - 1;
+        let vis_max_tx =
+            ((frustum.max_x as f32 - shift_x).ceil() as i32).div_euclid(TILE_SIZE as i32) + 1;
+        let vis_min_ty =
+            ((frustum.min_y as f32 - shift_y).floor() as i32).div_euclid(TILE_SIZE as i32) - 1;
+        let vis_max_ty =
+            ((frustum.max_y as f32 - shift_y).ceil() as i32).div_euclid(TILE_SIZE as i32) + 1;
+
+        let mut insts = Vec::with_capacity(self.coord_to_slot.len().min(64).max(16));
         if self.default_value > 0 {
             let max_tx = (self.doc_width.saturating_sub(1) / TILE_SIZE as u32) as i32;
             let max_ty = (self.doc_height.saturating_sub(1) / TILE_SIZE as u32) as i32;
-            for ty in 0..=max_ty {
-                for tx in 0..=max_tx {
-                    let coord = TileCoord::new(tx, ty);
-                    let slot = self
-                        .coord_to_slot
-                        .get(&coord)
-                        .map(|&s| s as f32)
-                        .unwrap_or(-1.0);
-                    insts.push(SelTileInst {
-                        tile_origin_doc: [
-                            (tx * TILE_SIZE as i32) as f32 + shift_x,
-                            (ty * TILE_SIZE as i32) as f32 + shift_y,
-                        ],
-                        slot_f: slot,
-                        _pad: 0.0,
-                    });
+            let tx0 = vis_min_tx.clamp(0, max_tx);
+            let tx1 = vis_max_tx.clamp(0, max_tx);
+            let ty0 = vis_min_ty.clamp(0, max_ty);
+            let ty1 = vis_max_ty.clamp(0, max_ty);
+            if !frustum.is_empty() && tx0 <= tx1 && ty0 <= ty1 {
+                for ty in ty0..=ty1 {
+                    for tx in tx0..=tx1 {
+                        let coord = TileCoord::new(tx, ty);
+                        let slot = self
+                            .coord_to_slot
+                            .get(&coord)
+                            .map(|&s| s as f32)
+                            .unwrap_or(-1.0);
+                        insts.push(SelTileInst {
+                            tile_origin_doc: [
+                                (tx * TILE_SIZE as i32) as f32 + shift_x,
+                                (ty * TILE_SIZE as i32) as f32 + shift_y,
+                            ],
+                            slot_f: slot,
+                            _pad: 0.0,
+                        });
+                    }
                 }
             }
-        } else {
+        } else if !frustum.is_empty() {
             for (&coord, &slot) in &self.coord_to_slot {
+                if coord.tx < vis_min_tx
+                    || coord.tx > vis_max_tx
+                    || coord.ty < vis_min_ty
+                    || coord.ty > vis_max_ty
+                {
+                    continue;
+                }
                 insts.push(SelTileInst {
                     tile_origin_doc: [
                         (coord.tx * TILE_SIZE as i32) as f32 + shift_x,
@@ -858,29 +975,31 @@ impl GpuSelectionOverlay {
                 if camera.flip_x { -1.0 } else { 1.0 },
                 if camera.flip_y { -1.0 } else { 1.0 },
             ],
-            dpr: dpr.max(0.05),
+            dpr: safe_dpr,
             default_val: self.default_value as f32 / 255.0,
         };
         queue.write_buffer(&self.project_uniform_buf, 0, bytemuck::bytes_of(&proj_u));
 
-        let proj_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("ink-sel-project-bg"),
-            layout: &self.project_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.project_uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&self.atlas_view),
-                },
-            ],
+        let proj_bgl = &self.project_bgl;
+        let project_uniform_buf = &self.project_uniform_buf;
+        let atlas_view = &self.atlas_view;
+        let proj_bg = self.project_bg.get_or_insert_with(|| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ink-sel-project-bg"),
+                layout: proj_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: project_uniform_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(atlas_view),
+                    },
+                ],
+            })
         });
 
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("ink-sel-project-encoder"),
-        });
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("ink-sel-project-pass"),
@@ -900,21 +1019,47 @@ impl GpuSelectionOverlay {
             });
             if !insts.is_empty() {
                 pass.set_pipeline(&self.project_pipeline);
-                pass.set_bind_group(0, &proj_bg, &[]);
+                pass.set_bind_group(0, &*proj_bg, &[]);
                 pass.set_vertex_buffer(0, self.inst_buf.slice(..));
                 pass.draw(0..6, 0..insts.len() as u32);
             }
         }
-        queue.submit(Some(encoder.finish()));
+        self.vp_mask_cache_key = Some(cache_key);
+        self.vp_mask_rebuilds = self.vp_mask_rebuilds.saturating_add(1);
     }
 
-    /// Renders optional floating selection pixels + animated display-resolution GPU Marching Ants
-    /// onto `target_view` using the already-projected `self.vp_view`.
+    /// Projects sparse `R8Unorm` selection tiles into viewport-resolution `self.vp_view`
+    /// so both `WgpuCompositor` (live stroke clipping) and `render_floating_and_ants` can read it.
     #[allow(clippy::too_many_arguments)]
-    pub fn render_floating_and_ants(
+    pub fn project_viewport_mask(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        mask_opt: Option<&SparseSelectionMask>,
+        camera: &CameraState,
+        vp_w: u32,
+        vp_h: u32,
+        dpr: f32,
+    ) {
+        self.sync_from_mask(device, queue, mask_opt);
+        if !self.active || vp_w == 0 || vp_h == 0 {
+            return;
+        }
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("ink-sel-project-encoder"),
+        });
+        self.encode_viewport_mask(device, queue, &mut encoder, mask_opt, camera, vp_w, vp_h, dpr);
+        queue.submit(Some(encoder.finish()));
+    }
+
+    /// Encodes optional floating selection pixels + animated display-resolution GPU Marching Ants
+    /// onto `target_view` inside a caller-supplied `CommandEncoder` (zero extra submit).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_floating_and_ants(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
         mask_opt: Option<&SparseSelectionMask>,
         camera: &CameraState,
         vp_w: u32,
@@ -941,23 +1086,24 @@ impl GpuSelectionOverlay {
         };
         queue.write_buffer(&self.ants_uniform_buf, 0, bytemuck::bytes_of(&ants_u));
 
-        let ants_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("ink-marching-ants-bg"),
-            layout: &self.ants_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.ants_uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&self.vp_view),
-                },
-            ],
-        });
-
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("ink-sel-ants-encoder"),
+        let ants_bgl = &self.ants_bgl;
+        let ants_uniform_buf = &self.ants_uniform_buf;
+        let vp_view = &self.vp_view;
+        let ants_bg = self.ants_bg.get_or_insert_with(|| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ink-marching-ants-bg"),
+                layout: ants_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: ants_uniform_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(vp_view),
+                    },
+                ],
+            })
         });
 
         // Pass 1: Draw optional floating selection pixels directly onto swapchain target
@@ -978,23 +1124,28 @@ impl GpuSelectionOverlay {
                 rect_doc: [fl.x as f32, fl.y as f32, fl.width as f32, fl.height as f32],
             };
             queue.write_buffer(&self.floating_uniform_buf, 0, bytemuck::bytes_of(&fl_u));
-            let fl_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("ink-sel-floating-bg"),
-                layout: &self.floating_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.floating_uniform_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(fl_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
-                    },
-                ],
+            let floating_bgl = &self.floating_bgl;
+            let floating_uniform_buf = &self.floating_uniform_buf;
+            let linear_sampler = &self.linear_sampler;
+            let fl_bg = self.floating_bg.get_or_insert_with(|| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("ink-sel-floating-bg"),
+                    layout: floating_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: floating_uniform_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(fl_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Sampler(linear_sampler),
+                        },
+                    ],
+                })
             });
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("ink-sel-floating-pass"),
@@ -1013,7 +1164,7 @@ impl GpuSelectionOverlay {
                 multiview_mask: None,
             });
             pass.set_pipeline(&self.floating_pipeline);
-            pass.set_bind_group(0, &fl_bg, &[]);
+            pass.set_bind_group(0, &*fl_bg, &[]);
             pass.draw(0..6, 0..1);
         }
 
@@ -1036,10 +1187,44 @@ impl GpuSelectionOverlay {
                 multiview_mask: None,
             });
             pass.set_pipeline(&self.ants_pipeline);
-            pass.set_bind_group(0, &ants_bg, &[]);
+            pass.set_bind_group(0, &*ants_bg, &[]);
             pass.draw(0..3, 0..1);
         }
+    }
 
+    /// Renders optional floating selection pixels + animated display-resolution GPU Marching Ants
+    /// onto `target_view` using the already-projected `self.vp_view`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_floating_and_ants(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        mask_opt: Option<&SparseSelectionMask>,
+        camera: &CameraState,
+        vp_w: u32,
+        vp_h: u32,
+        dpr: f32,
+        time_sec: f32,
+        target_view: &wgpu::TextureView,
+    ) {
+        if !self.active || vp_w == 0 || vp_h == 0 || mask_opt.is_none() {
+            return;
+        }
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("ink-sel-ants-encoder"),
+        });
+        self.encode_floating_and_ants(
+            device,
+            queue,
+            &mut encoder,
+            mask_opt,
+            camera,
+            vp_w,
+            vp_h,
+            dpr,
+            time_sec,
+            target_view,
+        );
         queue.submit(Some(encoder.finish()));
     }
 

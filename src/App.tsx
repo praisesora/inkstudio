@@ -22,6 +22,7 @@ import {
   addNativeLayer,
   clearNativeLayer,
   nativeSelectionFillColor,
+  updateNativeLayer,
 } from './utils/nativeEngineBridge';
 import { multiplayerService } from './services/multiplayerService';
 import { recoveryService } from './services/recoveryService';
@@ -331,6 +332,17 @@ export function App() {
     []
   );
 
+  const handleSyncNativeLayersFromSelection = useCallback(
+    (nextLayers: LayerItem[], nextActiveLayerId?: string) => {
+      layerMgr.layersRef.current = nextLayers;
+      layerMgr.setLayers(nextLayers);
+      if (nextActiveLayerId) {
+        layerMgr.setActiveLayerId(nextActiveLayerId);
+      }
+    },
+    [layerMgr.layersRef, layerMgr.setLayers, layerMgr.setActiveLayerId]
+  );
+
   // Modular Selection & Transform Tools (mounted before useCanvasDrawing so selection is always synchronous)
   const selectionTools = useSelectionTools({
     dimensions,
@@ -342,6 +354,7 @@ export function App() {
     flushPendingHistoryTasks: stableFlushPendingHistoryTasks,
     updateLayerThumbnail: layerMgr.updateLayerThumbnail,
     pushHistoryStep: stablePushHistoryStep,
+    onSyncNativeLayers: handleSyncNativeLayersFromSelection,
     showToast,
   });
 
@@ -795,11 +808,33 @@ export function App() {
 
   const handleToggleReferenceLayer = useCallback(
     (layerId: string) => {
-      const beforeLayers = layerMgr.layers;
+      if (collab.isConnected || collab.isReconnecting) {
+        if (collab.myRole === 'viewer') {
+          showToast(t('Viewers have read-only access'));
+          return;
+        }
+        const perm = collab.canEditLayerById(layerId);
+        if (!perm.allowed) {
+          showToast(perm.reason || t('Layer is locked by its owner'));
+          return;
+        }
+      }
+      const beforeLayers = layerMgr.layersRef.current;
+      const target = beforeLayers.find((l) => l.id === layerId);
+      if (!target) return;
+      const nextIsReference = !target.isReference;
       const nextLayers = beforeLayers.map((l) =>
-        l.id === layerId ? { ...l, isReference: !l.isReference } : l
+        l.id === layerId ? { ...l, isReference: nextIsReference } : l
       );
+      layerMgr.layersRef.current = nextLayers;
       layerMgr.setLayers(nextLayers);
+      if (activeDocumentId) {
+        void updateNativeLayer(activeDocumentId, layerId, {
+          isReference: nextIsReference,
+          recordHistory: true,
+          historyLabel: t('Toggle Reference Layer'),
+        }).catch(() => {});
+      }
       pushHistoryStepRef.current?.(
         'layer',
         t('Toggle Reference Layer'),
@@ -816,7 +851,15 @@ export function App() {
       );
       documentStoreActions.markDocumentDirty(activeDocumentId, true);
     },
-    [activeDocumentId, layerMgr]
+    [
+      activeDocumentId,
+      collab.isConnected,
+      collab.isReconnecting,
+      collab.myRole,
+      collab.canEditLayerById,
+      layerMgr,
+      showToast,
+    ]
   );
 
   const handleToggleTone = useCallback(
@@ -858,7 +901,10 @@ export function App() {
         return;
       }
       const activeIdx = layerMgr.layers.findIndex((l) => l.id === layerMgr.activeLayerId);
-      const belowLayer = activeIdx >= 0 ? layerMgr.layers[activeIdx + 1] : undefined;
+      const belowLayer =
+        activeIdx >= 0
+          ? layerMgr.layers.slice(activeIdx + 1).find((l) => l.type === 'raster')
+          : undefined;
       if (belowLayer) {
         const belowPerm = collab.canEditLayerById(belowLayer.id);
         if (!belowPerm.allowed) {
@@ -890,6 +936,20 @@ export function App() {
 
   const handleMergeFolder = useCallback(
     (folderId?: string) => {
+      const targetId = folderId || layerMgr.activeLayerId;
+      if (collab.isConnected || collab.isReconnecting) {
+        if (collab.myRole === 'viewer') {
+          showToast(t('Viewers have read-only access'));
+          return;
+        }
+        if (targetId) {
+          const perm = collab.canDeleteLayerById(targetId);
+          if (!perm.allowed) {
+            showToast(perm.reason || t('Cannot merge a protected folder'));
+            return;
+          }
+        }
+      }
       if (selectionTools.selection?.floating) {
         selectionTools.handleCommitFloatingSelection();
       }
@@ -905,7 +965,17 @@ export function App() {
         showToast(t('Cannot merge folder: select an unlocked folder'));
       }
     },
-    [layerMgr.mergeFolder, activeDocumentId, selectionTools, showToast]
+    [
+      collab.isConnected,
+      collab.isReconnecting,
+      collab.myRole,
+      collab.canDeleteLayerById,
+      layerMgr.activeLayerId,
+      layerMgr.mergeFolder,
+      activeDocumentId,
+      selectionTools,
+      showToast,
+    ]
   );
 
   const handleAddDefaultFrameFolder = useCallback(() => {
@@ -1176,7 +1246,7 @@ export function App() {
           layerMgr.runWithoutLayerHistory(() => layerMgr.setOpacity(id, opacity)),
         setVisibility: (id) => layerMgr.runWithoutLayerHistory(() => layerMgr.toggleVisibility(id)),
         setClipping: (id, clipped) => {
-          const existing = layerMgr.layers.find((l) => l.id === id);
+          const existing = layerMgr.layersRef.current.find((l) => l.id === id);
           if (clipped === undefined || Boolean(existing?.clipped) !== clipped) {
             layerMgr.runWithoutLayerHistory(() => layerMgr.toggleClipping(id));
           }
@@ -1187,7 +1257,7 @@ export function App() {
         setLayerColor: (id, enabled, color) => {
           layerMgr.runWithoutLayerHistory(() => {
             if (color) layerMgr.setLayerColor(id, color);
-            const existing = layerMgr.layers.find((l) => l.id === id);
+            const existing = layerMgr.layersRef.current.find((l) => l.id === id);
             if (Boolean(existing?.layerColorEnabled) !== enabled) {
               layerMgr.toggleLayerColor(id);
             }
@@ -1195,7 +1265,7 @@ export function App() {
         },
         setTone: (id, enabled, opts) => {
           layerMgr.runWithoutLayerHistory(() => {
-            const existing = layerMgr.layers.find((l) => l.id === id);
+            const existing = layerMgr.layersRef.current.find((l) => l.id === id);
             if (Boolean(existing?.toneEnabled) !== enabled) {
               layerMgr.toggleTone(id);
             }
@@ -1245,7 +1315,7 @@ export function App() {
             groupLayerTreeDelta ??
             createLayerTreeSnapshotDelta(
               beforeAutoLayers,
-              layerMgr.layers,
+              layerMgr.layersRef.current,
               beforeAutoActiveId,
               currentLayerId
             );
@@ -1369,7 +1439,11 @@ export function App() {
     itemId: null,
   });
   useEffect(() => {
-    const currentItem = drawing.historyList[drawing.historyIndex];
+    const safeHistoryList = Array.isArray(drawing.historyList) ? drawing.historyList : [];
+    const currentItem =
+      drawing.historyIndex >= 0 && drawing.historyIndex < safeHistoryList.length
+        ? safeHistoryList[drawing.historyIndex]
+        : undefined;
     const currentItemId = currentItem?.id ?? null;
     const prev = lastHistoryMetaRef.current;
     if (
@@ -1403,7 +1477,11 @@ export function App() {
     getTimelapseCaptureContext,
   ]);
 
-  // Unified Pointer Dispatcher reading tool imperatively from useToolStore
+  // Unified Pointer Dispatcher reading tool imperatively from useToolStore.
+  // Tracks which tool initiated the current pointer drag so a mid-drag tool switch
+  // never leaves gradient/retouch/pen/vector-edit/selection/shape drag state stuck.
+  const activePointerToolRef = useRef<ReturnType<typeof useToolStore.getState>['tool'] | null>(null);
+
   const handlePointerDown = useCallback(
     (e: React.PointerEvent<HTMLElement>, coalescedEvents?: PointerEvent[]) => {
       if (!hasOpenDocument || e.button !== 0) return;
@@ -1428,13 +1506,17 @@ export function App() {
         }
       }
 
+      activePointerToolRef.current = tool;
+
       if (tool === 'brush' || tool === 'decoration' || tool === 'eraser') {
         const curLayer = layerMgr.activeLayer;
         if (curLayer?.type === 'text' || curLayer?.type === 'balloon') {
+          activePointerToolRef.current = null;
           showToast(t('Use Text/Object tool to edit, or Rasterize Layer to paint directly'));
           return;
         }
         if (curLayer?.type === 'frame-folder') {
+          activePointerToolRef.current = null;
           showToast(t('Select a child layer inside the Frame Border Folder to draw'));
           return;
         }
@@ -1501,7 +1583,7 @@ export function App() {
         drawing.handlePointerMove(e, coalescedEvents, predictedEvents);
         return;
       }
-      const tool = useToolStore.getState().tool;
+      const tool = activePointerToolRef.current ?? useToolStore.getState().tool;
       if (tool === 'brush' || tool === 'decoration' || tool === 'eraser') {
         drawing.handlePointerMove(e, coalescedEvents, predictedEvents);
         return;
@@ -1530,13 +1612,15 @@ export function App() {
 
   const handlePointerUp = useCallback(
     (e: React.PointerEvent<HTMLElement>) => {
+      const startedTool = activePointerToolRef.current;
+      activePointerToolRef.current = null;
       // Always finalize an active brush stroke even if tool changed mid-stroke (e.g. modifier/shortcut)
       // so drawing.isDrawingRef can never be left stranded true.
       if (drawing.isDrawingRef.current) {
         drawing.handlePointerUp(e);
         return;
       }
-      const tool = useToolStore.getState().tool;
+      const tool = startedTool ?? useToolStore.getState().tool;
       if (tool === 'brush' || tool === 'decoration' || tool === 'eraser') {
         drawing.handlePointerUp(e);
         return;

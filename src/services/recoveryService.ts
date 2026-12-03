@@ -359,10 +359,20 @@ export function isTauriEnvironment(): boolean {
   );
 }
 
+const NATIVE_DRAWING_IDLE_GRACE_MS = 1500;
+const NATIVE_STROKE_SAFETY_TIMEOUT_MS = 8000;
+
 class RecoveryService {
   private currentSessionId: string | null = null;
+  private sessionInitializedOnDisk: boolean = false;
   private dirtySinceCheckpoint: boolean = false;
+  private dirtySeq: number = 0;
+  private strokesSinceCheckpoint: number = 0;
   private isDrawingActive: boolean = false;
+  private nativeStrokeInProgress: boolean = false;
+  private nativeDrawingGraceTimer: ReturnType<typeof setTimeout> | null = null;
+  private nativeStrokeSafetyTimer: ReturnType<typeof setTimeout> | null = null;
+  private drawingActiveListeners: Set<(active: boolean) => void> = new Set();
   private checkpointGeneration: number = 0;
   private idleCheckpointTimer: ReturnType<typeof setTimeout> | null = null;
   private layerMutationDebounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -400,17 +410,114 @@ class RecoveryService {
     return this.isDrawingActive;
   }
 
+  /**
+   * Subscribes to drawing-activity transitions (`true` while actively sketching or inside the
+   * post-stroke grace window, `false` once idle) so background subsystems (Navigator preview,
+   * occluder rescans, BrushPreview GPU queue) can flush deferred work cleanly when idle.
+   */
+  public subscribeDrawingActive(listener: (active: boolean) => void): () => void {
+    this.drawingActiveListeners.add(listener);
+    return () => {
+      this.drawingActiveListeners.delete(listener);
+    };
+  }
+
+  private emitDrawingActive(active: boolean): void {
+    for (const listener of Array.from(this.drawingActiveListeners)) {
+      try {
+        listener(active);
+      } catch {
+        // Ignore subscriber errors
+      }
+    }
+  }
+
+  private clearNativeDrawingTimers(): void {
+    if (this.nativeDrawingGraceTimer) {
+      clearTimeout(this.nativeDrawingGraceTimer);
+      this.nativeDrawingGraceTimer = null;
+    }
+    if (this.nativeStrokeSafetyTimer) {
+      clearTimeout(this.nativeStrokeSafetyTimer);
+      this.nativeStrokeSafetyTimer = null;
+    }
+  }
+
   public setDrawingActive(active: boolean): void {
+    const prev = this.isDrawingActive;
+    if (!active) {
+      this.nativeStrokeInProgress = false;
+      this.clearNativeDrawingTimers();
+    }
     this.isDrawingActive = active;
-    artworkTimeTracker.setDrawingActive(active);
+    if (prev !== active) {
+      artworkTimeTracker.setDrawingActive(active);
+      this.emitDrawingActive(active);
+    }
     if (active) {
       if (this.idleCheckpointTimer) {
         clearTimeout(this.idleCheckpointTimer);
         this.idleCheckpointTimer = null;
       }
     } else if (this.dirtySinceCheckpoint && this.currentSessionId && isTauriEnvironment()) {
-      this.resetIdleCheckpointTimer(this.currentSessionId);
+      if (this.strokesSinceCheckpoint >= CHECKPOINT_STROKE_THRESHOLD) {
+        this.strokesSinceCheckpoint = 0;
+        void this.triggerCheckpoint(this.currentSessionId);
+      } else {
+        this.resetIdleCheckpointTimer(this.currentSessionId);
+      }
     }
+  }
+
+  /**
+   * Marks the start or ongoing continuation of a native DX12 stroke (triggered by unoccluded
+   * pointer-down or in-contact native pointer-stat packets). Sets a safety timeout fallback so
+   * a missed pointer-up/window-blur can never leave background tasks paused indefinitely.
+   */
+  public notifyNativeStrokeStart(safetyTimeoutMs: number = NATIVE_STROKE_SAFETY_TIMEOUT_MS): void {
+    this.nativeStrokeInProgress = true;
+    if (this.nativeDrawingGraceTimer) {
+      clearTimeout(this.nativeDrawingGraceTimer);
+      this.nativeDrawingGraceTimer = null;
+    }
+    if (this.nativeStrokeSafetyTimer) {
+      clearTimeout(this.nativeStrokeSafetyTimer);
+    }
+    this.nativeStrokeSafetyTimer = setTimeout(() => {
+      this.nativeStrokeSafetyTimer = null;
+      if (this.nativeStrokeInProgress) {
+        this.notifyNativeStrokeEnd(NATIVE_DRAWING_IDLE_GRACE_MS);
+      }
+    }, Math.max(500, safetyTimeoutMs));
+
+    if (!this.isDrawingActive) {
+      this.setDrawingActive(true);
+    }
+  }
+
+  /**
+   * Marks pen-up / commit of a native DX12 stroke while keeping `isDrawingActive === true` for
+   * an idle grace window (`1500ms` default) so rapid hatching/sketching is never interrupted by
+   * checkpoints, timelapse readbacks, or 2-second scratch-disk walks.
+   */
+  public notifyNativeStrokeEnd(graceMs: number = NATIVE_DRAWING_IDLE_GRACE_MS): void {
+    this.nativeStrokeInProgress = false;
+    if (this.nativeStrokeSafetyTimer) {
+      clearTimeout(this.nativeStrokeSafetyTimer);
+      this.nativeStrokeSafetyTimer = null;
+    }
+    if (!this.isDrawingActive) {
+      this.setDrawingActive(true);
+    }
+    if (this.nativeDrawingGraceTimer) {
+      clearTimeout(this.nativeDrawingGraceTimer);
+    }
+    this.nativeDrawingGraceTimer = setTimeout(() => {
+      this.nativeDrawingGraceTimer = null;
+      if (!this.nativeStrokeInProgress) {
+        this.setDrawingActive(false);
+      }
+    }, Math.max(0, graceMs));
   }
 
   /**
@@ -421,20 +528,26 @@ class RecoveryService {
     manifestProvider: () => DocumentManifest | null,
     _thumbnailProvider?: () => Promise<Uint8Array | null>
   ): Promise<void> {
-    const isSameSession = this.currentSessionId === sessionId;
+    const isSameActiveSession =
+      this.currentSessionId === sessionId && this.sessionInitializedOnDisk;
     this.currentSessionId = sessionId;
     this.manifestProvider = manifestProvider;
 
-    if (isSameSession) {
+    if (isSameActiveSession) {
       return;
     }
 
     this.checkpointGeneration++;
     this.dirtySinceCheckpoint = false;
+    this.strokesSinceCheckpoint = 0;
 
     if (this.idleCheckpointTimer) {
       clearTimeout(this.idleCheckpointTimer);
       this.idleCheckpointTimer = null;
+    }
+    if (this.layerMutationDebounceTimer) {
+      clearTimeout(this.layerMutationDebounceTimer);
+      this.layerMutationDebounceTimer = null;
     }
 
     if (!isTauriEnvironment()) return;
@@ -453,8 +566,35 @@ class RecoveryService {
         sessionId,
         manifestJson,
       });
+      if (this.currentSessionId === sessionId) {
+        this.sessionInitializedOnDisk = true;
+      }
     } catch (err) {
       console.warn('[RecoveryService] Failed to init session in Rust backend:', err);
+    }
+  }
+
+  /**
+   * Notifies the recovery service when a native DX12 raster stroke commits so raster-only
+   * drawing sessions trigger idle and periodic recovery checkpoints even without layer mutations.
+   */
+  public notifyNativeStrokeCommitted(sessionId?: string | null): void {
+    // Keep drawing active across rapid native sketching bursts for the idle grace window so
+    // checkpoints, timelapse captures, and scratch-disk walks never fire mid-sketching.
+    this.notifyNativeStrokeEnd();
+
+    const activeId = sessionId || this.currentSessionId;
+    if (!activeId || !isTauriEnvironment()) return;
+
+    this.dirtySinceCheckpoint = true;
+    this.dirtySeq++;
+    this.strokesSinceCheckpoint++;
+
+    if (!this.isDrawingActive && this.strokesSinceCheckpoint >= CHECKPOINT_STROKE_THRESHOLD) {
+      this.strokesSinceCheckpoint = 0;
+      void this.triggerCheckpoint(activeId);
+    } else if (!this.isDrawingActive) {
+      this.resetIdleCheckpointTimer(activeId);
     }
   }
 
@@ -502,7 +642,7 @@ class RecoveryService {
 
     const gen = this.checkpointGeneration;
 
-    if (vectorDelta && vectorDelta.after && vectorDelta.after.length > 0) {
+    if (vectorDelta && Array.isArray(vectorDelta.after)) {
       const afterStrokes = vectorDelta.after;
       this.enqueueWalTask(async () => {
         if (this.checkpointGeneration !== gen) return;
@@ -522,6 +662,7 @@ class RecoveryService {
     }
 
     this.dirtySinceCheckpoint = true;
+    this.dirtySeq++;
     this.resetIdleCheckpointTimer(activeId);
   }
 
@@ -579,6 +720,7 @@ class RecoveryService {
     );
 
     this.dirtySinceCheckpoint = true;
+    this.dirtySeq++;
     this.resetIdleCheckpointTimer(activeId);
   }
 
@@ -609,9 +751,14 @@ class RecoveryService {
     }
 
     this.isCheckpointing = true;
+    const capturedDirtySeq = this.dirtySeq;
     if (this.idleCheckpointTimer) {
       clearTimeout(this.idleCheckpointTimer);
       this.idleCheckpointTimer = null;
+    }
+    if (this.layerMutationDebounceTimer) {
+      clearTimeout(this.layerMutationDebounceTimer);
+      this.layerMutationDebounceTimer = null;
     }
 
     try {
@@ -626,7 +773,13 @@ class RecoveryService {
           : null;
         const manifestJson = safeManifest ? JSON.stringify(safeManifest) : undefined;
         await nativeRecoveryCheckpoint(activeId, activeId, manifestJson);
-        this.dirtySinceCheckpoint = false;
+        this.checkpointGeneration++;
+        this.sessionInitializedOnDisk = true;
+        if (this.dirtySeq === capturedDirtySeq) {
+          this.dirtySinceCheckpoint = false;
+        } else {
+          this.resetIdleCheckpointTimer(activeId);
+        }
       }
     } catch (err) {
       console.warn('[RecoveryService] Checkpoint failed:', err);
@@ -652,6 +805,10 @@ class RecoveryService {
       this.layerMutationDebounceTimer = null;
     }
     this.dirtySinceCheckpoint = false;
+    this.strokesSinceCheckpoint = 0;
+    if (this.currentSessionId === activeId) {
+      this.sessionInitializedOnDisk = false;
+    }
 
     if (isTauriEnvironment()) {
       try {

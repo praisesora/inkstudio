@@ -15,7 +15,7 @@ use crate::brush::{
     evaluate_csp_sensor, BristleProfilePreset, BristleSettings, BrushRenderMode,
     CompiledSensorLuts, NativeBrushConfig,
 };
-use crate::natural_paint::pigment::MAX_BRISTLES;
+use crate::natural_paint::pigment::{MAX_BRISTLES, UNDERBED_BANDS, UNDERBED_SLOT_BASE};
 use crate::stroke::StrokePoint;
 use bytemuck::{Pod, Zeroable};
 
@@ -108,6 +108,11 @@ pub struct BristleRibbonSimulator {
     settings: BristleSettings,
     strands: Vec<BristleStrand>,
     underbed: Vec<UnderbedBand>,
+
+    // Pre-compiled sensor LUTs (compiled ONCE on stroke start — zero per-frame rebuild!)
+    size_luts: CompiledSensorLuts,
+    op_luts: CompiledSensorLuts,
+    splay_luts: CompiledSensorLuts,
 
     // Parallel-transported stroke frame
     has_frame: bool,
@@ -271,18 +276,18 @@ impl BristleRibbonSimulator {
         }
 
         // 5-band cohesive under-bed spans [-0.72, -0.36, 0.0, +0.36, +0.72] across ferrule
+        // with dedicated reservoir slots (`64..69`) so they NEVER collide with real bristles `0..64`!
         // (skipped for Rake & Fan which should expose discrete bristle gaps!)
         let mut underbed = Vec::new();
         if !matches!(
             bs.profile,
             BristleProfilePreset::Rake | BristleProfilePreset::Fan
         ) {
-            for b in 0..5usize {
-                let u = (b as f32 / 4.0) * 1.44 - 0.72;
-                let nearest_idx = ((u * 0.5 + 0.5) * (count - 1) as f32).round() as usize;
+            for b in 0..UNDERBED_BANDS {
+                let u = (b as f32 / (UNDERBED_BANDS.saturating_sub(1).max(1) as f32)) * 1.44 - 0.72;
                 underbed.push(UnderbedBand {
                     lateral_u: u,
-                    bristle_idx: nearest_idx.min(count - 1),
+                    bristle_idx: UNDERBED_SLOT_BASE + b,
                     prev_x: 0.0,
                     prev_y: 0.0,
                     prev_radius: 1.0,
@@ -298,12 +303,19 @@ impl BristleRibbonSimulator {
                 | crate::brush::CspAngleDynamicsMode::Tilt
         ) || bs.profile != BristleProfilePreset::Round;
 
+        let size_luts = CompiledSensorLuts::from_sensor(config.size_sensor.as_ref());
+        let op_luts = CompiledSensorLuts::from_sensor(config.opacity_sensor.as_ref());
+        let splay_luts = CompiledSensorLuts::from_sensor(config.bristle_splay_sensor.as_ref());
+
         Self {
             profile: bs.profile,
             render_mode: config.render_mode,
             settings: bs,
             strands,
             underbed,
+            size_luts,
+            op_luts,
+            splay_luts,
             has_frame: false,
             last_x: 0.0,
             last_y: 0.0,
@@ -333,18 +345,8 @@ impl BristleRibbonSimulator {
         config: &NativeBrushConfig,
         out_capsules: &mut Vec<GpuBristleCapsule>,
     ) {
-        let size_luts = CompiledSensorLuts::from_sensor(config.size_sensor.as_ref());
-        let op_luts = CompiledSensorLuts::from_sensor(config.opacity_sensor.as_ref());
-        let splay_luts = CompiledSensorLuts::from_sensor(config.bristle_splay_sensor.as_ref());
         for &pt in points {
-            self.step_single_point(
-                pt,
-                config,
-                Some(&size_luts),
-                Some(&op_luts),
-                Some(&splay_luts),
-                out_capsules,
-            );
+            self.step_single_point(pt, config, out_capsules);
         }
     }
 
@@ -352,9 +354,6 @@ impl BristleRibbonSimulator {
         &mut self,
         pt: StrokePoint,
         config: &NativeBrushConfig,
-        size_luts: Option<&CompiledSensorLuts>,
-        op_luts: Option<&CompiledSensorLuts>,
-        splay_luts: Option<&CompiledSensorLuts>,
         out_capsules: &mut Vec<GpuBristleCapsule>,
     ) {
         let px = pt.x as f32;
@@ -389,14 +388,14 @@ impl BristleRibbonSimulator {
         let size_factor = if let Some(ref s) = config.size_sensor {
             evaluate_csp_sensor(
                 s,
-                size_luts,
+                Some(&self.size_luts),
                 pressure,
                 tilt_mag,
                 velocity,
                 self.stroke_distance,
                 0.5,
             )
-            .clamp(config.min_size_factor.max(0.05), 1.5)
+            .clamp(config.min_size_factor.max(0.05), 4.0)
         } else if config.use_pressure {
             let min_f = config.min_size_factor.clamp(0.05, 1.0);
             min_f + (1.0 - min_f) * pressure
@@ -411,7 +410,7 @@ impl BristleRibbonSimulator {
             .map(|s| {
                 evaluate_csp_sensor(
                     s,
-                    splay_luts,
+                    Some(&self.splay_luts),
                     pressure,
                     tilt_mag,
                     velocity,
@@ -435,7 +434,7 @@ impl BristleRibbonSimulator {
         let op_factor = if let Some(ref s) = config.opacity_sensor {
             evaluate_csp_sensor(
                 s,
-                op_luts,
+                Some(&self.op_luts),
                 pressure,
                 tilt_mag,
                 velocity,
@@ -478,9 +477,10 @@ impl BristleRibbonSimulator {
             return;
         }
 
-        // Subdivide large jumps into smooth physical substeps (max step <= max(2.0, brush_radius * 0.18))
-        let max_step = (brush_radius * 0.18).clamp(2.0, 14.0);
-        let steps = ((dist / max_step).ceil() as usize).clamp(1, 32);
+        // Subdivide large jumps into smooth physical substeps without double-subdividing
+        // already-sampled Bezier segments (keeps capsule counts ~150-400/frame instead of 3,000!).
+        let max_step = (brush_radius * 0.28).clamp(3.5, 16.0);
+        let steps = ((dist / max_step).ceil() as usize).clamp(1, 16);
         let prev_x = self.last_x;
         let prev_y = self.last_y;
         let prev_p = self.last_pressure;

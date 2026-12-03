@@ -172,7 +172,7 @@ export function downloadBlob(blob: Blob, filename: string): void {
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 /**
@@ -219,7 +219,9 @@ export async function exportAnimationToVideo(
   docId?: string | null
 ): Promise<Blob> {
   const { fps, totalFrames } = timeline;
-  const maxDim = Math.min(1920, Math.max(dimensions.width, dimensions.height));
+  const safeFps = Math.max(1, Number.isFinite(fps) ? fps : 12);
+  const safeTotalFrames = Math.max(0, Number.isFinite(totalFrames) ? Math.floor(totalFrames) : 0);
+  const maxDim = Math.min(1920, Math.max(1, dimensions.width, dimensions.height));
   const scale = Math.min(1, maxDim / Math.max(1, dimensions.width, dimensions.height));
   const targetW = Math.max(2, Math.round(dimensions.width * scale));
   const targetH = Math.max(2, Math.round(dimensions.height * scale));
@@ -227,8 +229,11 @@ export async function exportAnimationToVideo(
   const canvas = document.createElement('canvas');
   canvas.width = targetW;
   canvas.height = targetH;
-  const ctx = canvas.getContext('2d')!;
-  const stream = canvas.captureStream(fps);
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('Failed to create 2D context for animation video export.');
+  }
+  const stream = canvas.captureStream(safeFps);
 
   const preferredTypes = [
     'video/webm;codecs=vp9',
@@ -248,43 +253,77 @@ export async function exportAnimationToVideo(
     if (e.data && e.data.size > 0) chunks.push(e.data);
   };
 
-  const delayMs = 1000 / fps;
+  const delayMs = 1000 / safeFps;
 
   return new Promise<Blob>((resolve, reject) => {
-    recorder.onstop = () => {
+    let settled = false;
+    const cleanupResources = () => {
+      stream.getTracks().forEach((t) => {
+        try {
+          t.stop();
+        } catch {
+          // Ignore track stop errors
+        }
+      });
       canvas.width = 0;
       canvas.height = 0;
-      resolve(new Blob(chunks, { type: mimeType }));
+    };
+
+    recorder.onstop = () => {
+      cleanupResources();
+      if (!settled) {
+        settled = true;
+        resolve(new Blob(chunks, { type: mimeType }));
+      }
     };
     recorder.onerror = (e) => {
-      canvas.width = 0;
-      canvas.height = 0;
-      reject(e);
+      cleanupResources();
+      if (!settled) {
+        settled = true;
+        reject(e);
+      }
     };
 
     recorder.start();
 
     let frame = 0;
     const renderNext = async () => {
-      if (frame >= totalFrames) {
-        recorder.stop();
-        return;
-      }
+      try {
+        if (frame >= safeTotalFrames) {
+          if (recorder.state !== 'inactive') {
+            recorder.stop();
+          }
+          return;
+        }
 
-      onProgress?.(frame + 1, totalFrames);
-      const flat = await flattenNativeDocument(docId ?? null, {
-        maxDim,
-        celVisibilityOverrides: buildCelVisibilityOverrides(timeline, frame),
-      });
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
-      if (flat) {
-        if (canvas.width !== flat.width) canvas.width = flat.width;
-        if (canvas.height !== flat.height) canvas.height = flat.height;
-        ctx.putImageData(new ImageData(flat.rgba, flat.width, flat.height), 0, 0);
-      }
+        onProgress?.(frame + 1, safeTotalFrames);
+        const flat = await flattenNativeDocument(docId ?? null, {
+          maxDim,
+          celVisibilityOverrides: buildCelVisibilityOverrides(timeline, frame),
+        });
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        if (flat) {
+          if (canvas.width !== flat.width) canvas.width = flat.width;
+          if (canvas.height !== flat.height) canvas.height = flat.height;
+          ctx.putImageData(new ImageData(flat.rgba, flat.width, flat.height), 0, 0);
+        }
 
-      frame++;
-      setTimeout(() => void renderNext(), delayMs);
+        frame++;
+        setTimeout(() => void renderNext(), delayMs);
+      } catch (err) {
+        try {
+          if (recorder.state !== 'inactive') {
+            recorder.stop();
+          }
+        } catch {
+          // Ignore stop errors after failure
+        }
+        cleanupResources();
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
+      }
     };
 
     void renderNext();
@@ -412,7 +451,11 @@ export async function exportAnimationToApng(
   docId?: string | null
 ): Promise<Blob> {
   const { fps, totalFrames } = timeline;
-  const numFrames = totalFrames;
+  const safeFps = Math.max(1, Number.isFinite(fps) ? fps : 12);
+  const numFrames = Math.max(0, Number.isFinite(totalFrames) ? Math.floor(totalFrames) : 0);
+  if (numFrames === 0) {
+    throw new Error('Cannot export an APNG with 0 frames.');
+  }
 
   const framePngBuffers: Uint8Array[] = [];
   for (let f = 0; f < numFrames; f++) {
@@ -489,7 +532,7 @@ export async function exportAnimationToApng(
   fctl0Dv.setUint32(12, 0);
   fctl0Dv.setUint32(16, 0);
   fctl0Dv.setUint16(20, 1);
-  fctl0Dv.setUint16(22, fps);
+  fctl0Dv.setUint16(22, safeFps);
   fctl0Dv.setUint8(24, 0);
   fctl0Dv.setUint8(25, 0);
   outChunks.push(createChunk('fcTL', fctl0));
@@ -520,7 +563,7 @@ export async function exportAnimationToApng(
     fctlDv.setUint32(12, 0);
     fctlDv.setUint32(16, 0);
     fctlDv.setUint16(20, 1);
-    fctlDv.setUint16(22, fps);
+    fctlDv.setUint16(22, safeFps);
     fctlDv.setUint8(24, 0);
     fctlDv.setUint8(25, 0);
     outChunks.push(createChunk('fcTL', fctl));

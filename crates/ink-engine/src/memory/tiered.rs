@@ -29,7 +29,7 @@ pub struct ViewportFrustum {
 pub struct MemoryBudgetConfig {
     /// Hard CPU RAM budget for tile data across all open documents (default 1024 MB).
     pub ram_budget_bytes: u64,
-    /// Target L1 GPU VRAM tile atlas budget (default 128 MB = 256 `Rgba16Float` slots).
+    /// Target L1 GPU VRAM tile atlas budget (default 512 MB = 1024 `Rgba16Float` slots).
     pub vram_budget_bytes: u64,
     /// Maximum history steps retained per document (clamped 10..=200, default 50).
     pub max_history_steps: usize,
@@ -41,7 +41,7 @@ impl Default for MemoryBudgetConfig {
     fn default() -> Self {
         Self {
             ram_budget_bytes: 1024 * 1024 * 1024,
-            vram_budget_bytes: 128 * 1024 * 1024,
+            vram_budget_bytes: 512 * 1024 * 1024,
             max_history_steps: 50,
             offload_inactive_tabs: true,
         }
@@ -86,6 +86,8 @@ pub struct ManagedTileSlot<'a> {
     pub kind: TileKind,
     pub coord: TileCoord,
     pub tile: &'a mut Arc<TileData>,
+    /// True when this slot belongs to an Undo/Redo history snapshot rather than a live layer grid.
+    pub is_history: bool,
 }
 
 /// Coordinates L2 LZ4 RAM compression and L3 Scratch Disk paging.
@@ -162,6 +164,12 @@ impl TieredMemoryManager {
     }
 
     /// Enforces `ram_budget_bytes` across all supplied tiles:
+    /// - Deduplicates CoW-shared `Arc<TileData>` handles by `Arc::as_ptr` so shared tiles are
+    ///   never CoW-cloned via `Arc::make_mut` while another holder retains the original raw buffer.
+    /// - Only demotes a tile group when `Arc::strong_count == group.len()` (every holder is
+    ///   present in `slots` and updated atomically to the compressed/paged `Arc`, genuinely
+    ///   dropping the old raw buffer). External holders with `strong_count > group.len()` are
+    ///   skipped so RAM can NEVER increase.
     /// - Pass 1 (L2): Compresses lowest-priority `Raw` tiles to `CompressedLz4` (or `SolidColor`)
     ///   when total RAM exceeds `soft_target` (80% of budget).
     /// - Pass 2 (L3): Pages lowest-priority remaining `Raw` / `CompressedLz4` tiles to scratch disk
@@ -177,152 +185,279 @@ impl TieredMemoryManager {
         let soft_limit = (budget * 4) / 5; // 80% triggers fast L2 LZ4 compression
         let target_after_evict = (budget * 9) / 10; // 90% target after L3 paging
 
-        let mut total_ram = Self::unique_ram_bytes(&slots);
+        let initial_ram = Self::unique_ram_bytes(&slots);
+        let mut total_ram = initial_ram;
         if total_ram <= soft_limit {
             return Ok((0, 0, 0));
         }
 
-        // Score every slot by 4-tier frustum-aware LRU priority
-        let mut order: Vec<(usize, u8, i64, u64)> = slots
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.tile.ram_bytes() > 0)
-            .map(|(idx, s)| {
-                let (tier, dist) = Self::score_slot(s, ctx);
-                (idx, tier, dist, s.tile.last_access_seq)
-            })
-            .collect();
+        // Deduplicate CoW-shared Arcs by pointer so all holders of the same Arc are managed as one unit.
+        // Group priority = highest (hardest-to-evict) priority among all holders in the group.
+        struct TileGroup {
+            indices: Vec<usize>,
+            tier: u8,
+            dist: i64,
+            last_access_seq: u64,
+        }
 
-        order.sort_by(|a, b| {
-            a.1.cmp(&b.1)
-                .then_with(|| b.2.cmp(&a.2)) // Farthest outside frustum first
-                .then_with(|| a.3.cmp(&b.3)) // Oldest access sequence first
+        let mut ptr_to_group: HashMap<*const TileData, usize> = HashMap::with_capacity(slots.len());
+        let mut groups: Vec<TileGroup> = Vec::with_capacity(slots.len());
+
+        for (idx, s) in slots.iter().enumerate() {
+            if s.tile.ram_bytes() == 0 {
+                continue;
+            }
+            let ptr = Arc::as_ptr(s.tile);
+            let (tier, dist) = Self::score_slot(s, ctx);
+            if let Some(&g_idx) = ptr_to_group.get(&ptr) {
+                let g = &mut groups[g_idx];
+                g.indices.push(idx);
+                // Keep the highest retention priority among all holders (higher tier / closer dist)
+                if tier > g.tier || (tier == g.tier && dist < g.dist) {
+                    g.tier = tier;
+                    g.dist = dist;
+                }
+                g.last_access_seq = g.last_access_seq.max(s.tile.last_access_seq);
+            } else {
+                let g_idx = groups.len();
+                ptr_to_group.insert(ptr, g_idx);
+                groups.push(TileGroup {
+                    indices: vec![idx],
+                    tier,
+                    dist,
+                    last_access_seq: s.tile.last_access_seq,
+                });
+            }
+        }
+
+        groups.sort_by(|a, b| {
+            a.tier
+                .cmp(&b.tier)
+                .then_with(|| b.dist.cmp(&a.dist)) // Farthest outside frustum first
+                .then_with(|| a.last_access_seq.cmp(&b.last_access_seq)) // Oldest access sequence first
         });
 
         let mut lz4_count = 0usize;
         let mut disk_count = 0usize;
-        let mut freed_total = 0u64;
 
         // Pass 1: Demote Raw -> L2 LZ4 RAM (fast, zero disk I/O)
-        for &(idx, _, _, _) in &order {
+        for group in &groups {
             if total_ram <= soft_limit {
                 break;
             }
-            let slot = &mut slots[idx];
-            if !matches!(slot.tile.storage, TileStorage::Raw(_)) {
+            let lead_idx = group.indices[0];
+            if !matches!(slots[lead_idx].tile.storage, TileStorage::Raw(_)) {
                 continue;
             }
-            // Only mutate in-place when uniquely owned or make CoW copy (still shrinks total unique RAM
-            // if the old Arc is no longer held elsewhere).
-            let td = Arc::make_mut(slot.tile);
-            let freed = td.demote_to_lz4() as u64;
-            if freed > 0 {
-                lz4_count += 1;
-                freed_total += freed;
-                total_ram = total_ram.saturating_sub(freed);
+            // Safety invariant: only demote when EVERY strong reference to this Arc is in `group`.
+            // Otherwise an external holder would keep the old Raw buffer alive and cloning would INCREASE RAM!
+            let strong = Arc::strong_count(slots[lead_idx].tile);
+            if strong > group.indices.len() {
+                continue;
+            }
+            if strong == 1 && group.indices.len() == 1 {
+                let td = Arc::make_mut(slots[lead_idx].tile);
+                let freed = td.demote_to_lz4() as u64;
+                if freed > 0 {
+                    lz4_count += 1;
+                    total_ram = total_ram.saturating_sub(freed);
+                }
+            } else if let Some((new_td, freed)) = slots[lead_idx].tile.to_demoted_lz4() {
+                let new_arc = Arc::new(new_td);
+                for &idx in &group.indices {
+                    *slots[idx].tile = Arc::clone(&new_arc);
+                }
+                if freed > 0 {
+                    lz4_count += 1;
+                    total_ram = total_ram.saturating_sub(freed as u64);
+                }
             }
         }
 
         total_ram = Self::unique_ram_bytes(&slots);
         if total_ram <= budget {
-            return Ok((lz4_count, disk_count, freed_total));
+            let actual_freed = initial_ram.saturating_sub(total_ram);
+            return Ok((lz4_count, disk_count, actual_freed));
         }
 
         // Pass 2: Demote L2/Raw -> L3 Scratch Disk (in-process zero-IPC write!)
-        // Group writes by session_id for batched disk I/O
         let mut to_page: Vec<usize> = Vec::new();
         let mut projected = total_ram;
-        for &(idx, _, _, _) in &order {
+        for (g_idx, group) in groups.iter().enumerate() {
             if projected <= target_after_evict {
                 break;
             }
-            let ram = slots[idx].tile.ram_bytes() as u64;
+            let lead_idx = group.indices[0];
+            let ram = slots[lead_idx].tile.ram_bytes() as u64;
             if ram == 0 {
                 continue;
             }
-            to_page.push(idx);
+            if Arc::strong_count(slots[lead_idx].tile) > group.indices.len() {
+                continue;
+            }
+            to_page.push(g_idx);
             projected = projected.saturating_sub(ram);
         }
 
         if !to_page.is_empty() {
             let mut initialized_sessions: HashSet<&str> = HashSet::new();
-            for idx in to_page {
-                let slot = &mut slots[idx];
-                if initialized_sessions.insert(slot.doc_id) {
-                    self.scratch.init_session(slot.doc_id)?;
+            for g_idx in to_page {
+                let group = &groups[g_idx];
+                let lead_idx = group.indices[0];
+                let strong = Arc::strong_count(slots[lead_idx].tile);
+                if strong > group.indices.len() {
+                    continue;
                 }
-                let layer_key = match slot.kind {
-                    TileKind::Raster => slot.layer_id.to_string(),
-                    TileKind::Mask => format!("{}__mask", slot.layer_id),
-                    TileKind::ImpastoHeight => format!("{}__impasto", slot.layer_id),
+                let doc_id = slots[lead_idx].doc_id;
+                let layer_id = slots[lead_idx].layer_id;
+                let kind = slots[lead_idx].kind;
+                let coord = slots[lead_idx].coord;
+                if initialized_sessions.insert(doc_id) {
+                    self.scratch.init_session(doc_id)?;
+                }
+                let layer_key = match kind {
+                    TileKind::Raster => format!("{layer_id}__v{}", slots[lead_idx].tile.version),
+                    TileKind::Mask => {
+                        format!("{layer_id}__mask__v{}", slots[lead_idx].tile.version)
+                    }
+                    TileKind::ImpastoHeight => {
+                        format!("{layer_id}__impasto__v{}", slots[lead_idx].tile.version)
+                    }
                 };
-                let td = Arc::make_mut(slot.tile);
-                let freed = td.demote_to_disk(
-                    slot.doc_id,
+
+                if strong == 1 && group.indices.len() == 1 {
+                    let td = Arc::make_mut(slots[lead_idx].tile);
+                    let freed = td.demote_to_disk(
+                        doc_id,
+                        &layer_key,
+                        coord,
+                        self.scratch.as_ref(),
+                    )? as u64;
+                    if freed > 0 {
+                        disk_count += 1;
+                    }
+                } else if let Some((new_td, freed)) = slots[lead_idx].tile.to_demoted_disk(
+                    doc_id,
                     &layer_key,
-                    slot.coord,
+                    coord,
                     self.scratch.as_ref(),
-                )? as u64;
-                if freed > 0 {
-                    disk_count += 1;
-                    freed_total += freed;
+                )? {
+                    let new_arc = Arc::new(new_td);
+                    for &idx in &group.indices {
+                        *slots[idx].tile = Arc::clone(&new_arc);
+                    }
+                    if freed > 0 {
+                        disk_count += 1;
+                    }
                 }
             }
         }
 
-        Ok((lz4_count, disk_count, freed_total))
+        let final_ram = Self::unique_ram_bytes(&slots);
+        let actual_freed = initial_ram.saturating_sub(final_ram);
+        Ok((lz4_count, disk_count, actual_freed))
     }
 
-    /// Compresses all `Raw` tiles in `slots` to L2 LZ4 RAM (e.g. when switching away from a tab).
+    /// Compresses all eligible `Raw` tiles in `slots` to L2 LZ4 RAM (e.g. when switching away from a tab),
+    /// deduplicating CoW-shared `Arc`s and skipping any `Arc` with external holders so RAM never grows.
     pub fn compress_all_to_lz4(&self, mut slots: Vec<ManagedTileSlot<'_>>) -> (usize, u64) {
+        let initial_ram = Self::unique_ram_bytes(&slots);
+        let mut ptr_to_indices: HashMap<*const TileData, Vec<usize>> =
+            HashMap::with_capacity(slots.len());
+        for (idx, s) in slots.iter().enumerate() {
+            if matches!(s.tile.storage, TileStorage::Raw(_)) {
+                ptr_to_indices
+                    .entry(Arc::as_ptr(s.tile))
+                    .or_default()
+                    .push(idx);
+            }
+        }
         let mut count = 0usize;
-        let mut freed = 0u64;
-        for slot in &mut slots {
-            if matches!(slot.tile.storage, TileStorage::Raw(_)) {
-                let td = Arc::make_mut(slot.tile);
-                let f = td.demote_to_lz4() as u64;
-                if f > 0 {
+        for indices in ptr_to_indices.values() {
+            let lead = indices[0];
+            let strong = Arc::strong_count(slots[lead].tile);
+            if strong > indices.len() {
+                continue;
+            }
+            if strong == 1 && indices.len() == 1 {
+                let td = Arc::make_mut(slots[lead].tile);
+                if td.demote_to_lz4() > 0 {
                     count += 1;
-                    freed += f;
+                }
+            } else if let Some((new_td, freed)) = slots[lead].tile.to_demoted_lz4() {
+                let new_arc = Arc::new(new_td);
+                for &idx in indices {
+                    *slots[idx].tile = Arc::clone(&new_arc);
+                }
+                if freed > 0 {
+                    count += 1;
                 }
             }
         }
-        (count, freed)
+        let final_ram = Self::unique_ram_bytes(&slots);
+        (count, initial_ram.saturating_sub(final_ram))
     }
 
-    /// Pages all eligible tiles in `slots` to L3 Scratch Disk (explicit memory purge / tab offload).
+    /// Pages all eligible tiles in `slots` to L3 Scratch Disk (explicit memory purge / tab offload),
+    /// deduplicating CoW-shared `Arc`s and skipping any `Arc` with external holders so RAM never grows.
     pub fn evict_all_to_disk(
         &self,
         mut slots: Vec<ManagedTileSlot<'_>>,
     ) -> Result<(usize, u64), String> {
-        let mut count = 0usize;
-        let mut freed = 0u64;
-        let mut initialized: HashSet<String> = HashSet::new();
-        for slot in &mut slots {
-            if slot.tile.ram_bytes() == 0 {
-                continue;
-            }
-            if initialized.insert(slot.doc_id.to_string()) {
-                self.scratch.init_session(slot.doc_id)?;
-            }
-            let layer_key = match slot.kind {
-                TileKind::Raster => slot.layer_id.to_string(),
-                TileKind::Mask => format!("{}__mask", slot.layer_id),
-                TileKind::ImpastoHeight => format!("{}__impasto", slot.layer_id),
-            };
-            let td = Arc::make_mut(slot.tile);
-            let f = td.demote_to_disk(
-                slot.doc_id,
-                &layer_key,
-                slot.coord,
-                self.scratch.as_ref(),
-            )? as u64;
-            if f > 0 {
-                count += 1;
-                freed += f;
+        let initial_ram = Self::unique_ram_bytes(&slots);
+        let mut ptr_to_indices: HashMap<*const TileData, Vec<usize>> =
+            HashMap::with_capacity(slots.len());
+        for (idx, s) in slots.iter().enumerate() {
+            if s.tile.ram_bytes() > 0 {
+                ptr_to_indices
+                    .entry(Arc::as_ptr(s.tile))
+                    .or_default()
+                    .push(idx);
             }
         }
-        Ok((count, freed))
+        let mut count = 0usize;
+        let mut initialized: HashSet<String> = HashSet::new();
+        for indices in ptr_to_indices.values() {
+            let lead = indices[0];
+            let strong = Arc::strong_count(slots[lead].tile);
+            if strong > indices.len() {
+                continue;
+            }
+            let doc_id = slots[lead].doc_id;
+            let layer_id = slots[lead].layer_id;
+            let kind = slots[lead].kind;
+            let coord = slots[lead].coord;
+            if initialized.insert(doc_id.to_string()) {
+                self.scratch.init_session(doc_id)?;
+            }
+            let layer_key = match kind {
+                TileKind::Raster => format!("{layer_id}__v{}", slots[lead].tile.version),
+                TileKind::Mask => format!("{layer_id}__mask__v{}", slots[lead].tile.version),
+                TileKind::ImpastoHeight => {
+                    format!("{layer_id}__impasto__v{}", slots[lead].tile.version)
+                }
+            };
+            if strong == 1 && indices.len() == 1 {
+                let td = Arc::make_mut(slots[lead].tile);
+                if td.demote_to_disk(doc_id, &layer_key, coord, self.scratch.as_ref())? > 0 {
+                    count += 1;
+                }
+            } else if let Some((new_td, freed)) =
+                slots[lead]
+                    .tile
+                    .to_demoted_disk(doc_id, &layer_key, coord, self.scratch.as_ref())?
+            {
+                let new_arc = Arc::new(new_td);
+                for &idx in indices {
+                    *slots[idx].tile = Arc::clone(&new_arc);
+                }
+                if freed > 0 {
+                    count += 1;
+                }
+            }
+        }
+        let final_ram = Self::unique_ram_bytes(&slots);
+        Ok((count, initial_ram.saturating_sub(final_ram)))
     }
 
     fn unique_ram_bytes(slots: &[ManagedTileSlot<'_>]) -> u64 {
@@ -335,6 +470,10 @@ impl TieredMemoryManager {
     }
 
     fn score_slot(slot: &ManagedTileSlot<'_>, ctx: &EvictionContext) -> (u8, i64) {
+        if slot.is_history {
+            // Cold undo/redo history snapshots are lowest retention priority (evict before live canvas tiles)
+            return (0, i64::MAX / 4);
+        }
         let is_active_doc = ctx
             .active_doc_id
             .as_deref()

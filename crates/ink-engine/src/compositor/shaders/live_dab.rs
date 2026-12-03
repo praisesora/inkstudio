@@ -14,6 +14,103 @@
 use super::blend_modes::BLEND_MODES_WGSL;
 use super::screentone::SCREENTONE_WGSL;
 
+/// Instanced projector drawing sparse `256×256` `R8Unorm` layer mask tiles from
+/// `GpuTilePool::mask_atlas` directly into a viewport-resolution `R8Unorm` mask target.
+///
+/// Uses `textureLoad` bilinear (or nearest when `u._pad > 0.5`) matching `sample_sparse_mask`
+/// in `layer_tile.rs` identically so 4K–8K masks stay razor-sharp with zero pen-down snap!
+pub const SPARSE_MASK_PROJECT_WGSL: &str = r#"
+struct SparseMaskProjectUniforms {
+    viewport_size_phys: vec2<f32>,
+    doc_size: vec2<f32>,
+    pan_css: vec2<f32>,
+    zoom: f32,
+    rotation_rad: f32,
+    flip: vec2<f32>,
+    dpr: f32,
+    use_nearest: f32,
+};
+
+@group(0) @binding(0) var<uniform> u: SparseMaskProjectUniforms;
+@group(0) @binding(1) var mask_atlas: texture_2d_array<f32>;
+
+struct SparseTileInst {
+    @location(0) tile_origin_doc: vec2<f32>,
+    @location(1) slot_f: f32,
+    @location(2) _pad: f32,
+};
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) doc_coord: vec2<f32>,
+    @location(2) @interpolate(flat) slot_i: i32,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32, inst: SparseTileInst) -> VsOut {
+    var uv: vec2<f32>;
+    switch (vid) {
+        case 0u: { uv = vec2<f32>(0.0, 0.0); }
+        case 1u: { uv = vec2<f32>(1.0, 0.0); }
+        case 2u: { uv = vec2<f32>(0.0, 1.0); }
+        case 3u: { uv = vec2<f32>(0.0, 1.0); }
+        case 4u: { uv = vec2<f32>(1.0, 0.0); }
+        default: { uv = vec2<f32>(1.0, 1.0); }
+    }
+
+    let doc_pos = inst.tile_origin_doc + uv * 256.0;
+    let centered = (doc_pos - u.doc_size * 0.5) * u.flip;
+    let cos_r = cos(u.rotation_rad);
+    let sin_r = sin(u.rotation_rad);
+    let rotated = vec2<f32>(
+        centered.x * cos_r - centered.y * sin_r,
+        centered.x * sin_r + centered.y * cos_r,
+    );
+    let screen_phys = (u.pan_css + rotated * u.zoom) * u.dpr;
+    let ndc = vec2<f32>(
+        (2.0 * screen_phys.x / max(1.0, u.viewport_size_phys.x)) - 1.0,
+        1.0 - (2.0 * screen_phys.y / max(1.0, u.viewport_size_phys.y)),
+    );
+
+    var out: VsOut;
+    out.pos = vec4<f32>(ndc, 0.0, 1.0);
+    out.uv = uv;
+    out.doc_coord = doc_pos;
+    out.slot_i = i32(round(inst.slot_f));
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    if (
+        in.doc_coord.x < 0.0 ||
+        in.doc_coord.y < 0.0 ||
+        in.doc_coord.x >= u.doc_size.x ||
+        in.doc_coord.y >= u.doc_size.y
+    ) {
+        discard;
+    }
+    var m: f32;
+    if (u.use_nearest > 0.5) {
+        let coord = clamp(vec2<i32>(floor(in.uv * 256.0)), vec2<i32>(0), vec2<i32>(255));
+        m = textureLoad(mask_atlas, coord, in.slot_i, 0).r;
+    } else {
+        let p = in.uv * 256.0 - vec2<f32>(0.5);
+        let p_floor = floor(p);
+        let i0 = clamp(vec2<i32>(p_floor), vec2<i32>(0), vec2<i32>(255));
+        let i1 = clamp(i0 + vec2<i32>(1), vec2<i32>(0), vec2<i32>(255));
+        let f = clamp(p - p_floor, vec2<f32>(0.0), vec2<f32>(1.0));
+        let m00 = textureLoad(mask_atlas, i0, in.slot_i, 0).r;
+        let m10 = textureLoad(mask_atlas, vec2<i32>(i1.x, i0.y), in.slot_i, 0).r;
+        let m01 = textureLoad(mask_atlas, vec2<i32>(i0.x, i1.y), in.slot_i, 0).r;
+        let m11 = textureLoad(mask_atlas, i1, in.slot_i, 0).r;
+        m = mix(mix(m00, m10, f.x), mix(m01, m11, f.x), f.y);
+    }
+    return vec4<f32>(m, 0.0, 0.0, 1.0);
+}
+"#;
+
 /// Instanced projector drawing active `256×256` `Rgba16Float` (premultiplied) sparse GPU
 /// stroke tiles into the viewport `live_stroke_surface` with exact camera transform.
 pub const SPARSE_STROKE_PROJECT_WGSL: &str = r#"
@@ -89,14 +186,37 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     ) {
         discard;
     }
+    // When u._pad > 0.5, tiles carry straight RGBA16F complete layer replacements (Phase 5 Natural Paint / Color Mixing):
+    // Use halo-free premultiplied 2x2 bilinear interpolation (matching layer_tile.rs) instead of
+    // hardware bilinear sampling straight-alpha tiles before premultiplying (which creates dark edge halos).
+    if (u._pad > 0.5) {
+        let p = in.uv * 256.0 - vec2<f32>(0.5);
+        let p_floor = floor(p);
+        let i0 = clamp(vec2<i32>(p_floor), vec2<i32>(0), vec2<i32>(255));
+        let i1 = clamp(i0 + vec2<i32>(1), vec2<i32>(0), vec2<i32>(255));
+        let f = clamp(p - p_floor, vec2<f32>(0.0), vec2<f32>(1.0));
+
+        let c00 = textureLoad(stroke_atlas, i0, in.slot_i, 0);
+        let c10 = textureLoad(stroke_atlas, vec2<i32>(i1.x, i0.y), in.slot_i, 0);
+        let c01 = textureLoad(stroke_atlas, vec2<i32>(i0.x, i1.y), in.slot_i, 0);
+        let c11 = textureLoad(stroke_atlas, i1, in.slot_i, 0);
+
+        let a00 = clamp(c00.a, 0.0, 1.0);
+        let a10 = clamp(c10.a, 0.0, 1.0);
+        let a01 = clamp(c01.a, 0.0, 1.0);
+        let a11 = clamp(c11.a, 0.0, 1.0);
+
+        let p00 = vec4<f32>(clamp(c00.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * a00, a00);
+        let p10 = vec4<f32>(clamp(c10.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * a10, a10);
+        let p01 = vec4<f32>(clamp(c01.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * a01, a01);
+        let p11 = vec4<f32>(clamp(c11.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * a11, a11);
+
+        let top = mix(p00, p10, f.x);
+        let bot = mix(p01, p11, f.x);
+        return mix(top, bot, f.y);
+    }
     let sample_uv = clamp(in.uv, vec2<f32>(0.5 / 256.0), vec2<f32>(255.5 / 256.0));
     let px = textureSampleLevel(stroke_atlas, stroke_sampler, sample_uv, in.slot_i, 0.0);
-    // When u._pad > 0.5, tiles carry straight RGBA16F complete layer replacements (Phase 5 Natural Paint):
-    // premultiply and overwrite cleanly without discarding transparent margin pixels!
-    if (u._pad > 0.5) {
-        let a = clamp(px.a, 0.0, 1.0);
-        return vec4<f32>(clamp(px.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * a, a);
-    }
     if (px.a <= 0.0005) {
         discard;
     }
@@ -295,7 +415,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
     let alpha_locked = u.flags0.y != 0u;
     let is_bg_eraser = u.tone_flags.w != 0u;
 
-    if (combine_mode == 32u) {{
+    if (combine_mode == 33u) {{
+        // Live Layer Mask editing mode: keep layer RGB artwork intact and modulate mask alpha below!
+        merged_premul = base_premul;
+    }} else if (combine_mode == 32u) {{
         // Phase 5 Direct Layer Replacement mode (Natural Paint & Color Mixing):
         // `stroke_tex` already holds Base + Mixed Stroke in premultiplied Rgba16Float!
         merged_premul = stroke_raw;
@@ -407,8 +530,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
 
     var mask_a = 1.0;
     if (u.flags0.z != 0u) {{
-        let mask_uv = clamp(in.doc_coord / max(vec2<f32>(1.0), u.doc_size), vec2<f32>(0.0), vec2<f32>(1.0));
+        let mask_uv = clamp(in.pos.xy / max(vec2<f32>(1.0), u.viewport_size_phys), vec2<f32>(0.0), vec2<f32>(1.0));
         mask_a = textureSampleLevel(doc_mask_tex, linear_sampler, mask_uv, 0.0).r;
+    }}
+    if (combine_mode == 33u && stroke_a > 0.0005) {{
+        let stroke_lum = select(
+            0.0,
+            clamp(stroke_raw.r / max(1e-5, stroke_raw.a), 0.0, 1.0),
+            stroke_raw.a > 0.0005,
+        );
+        mask_a = mix(mask_a, stroke_lum, stroke_a);
     }}
 
     if (u.tone_flags.x != 0u) {{

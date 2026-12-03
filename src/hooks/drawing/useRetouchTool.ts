@@ -84,31 +84,42 @@ export function useRetouchTool({
 
   useEffect(() => {
     let prevTool = useToolStore.getState().tool;
-    return useToolStore.subscribe(() => {
+    const unsub = useToolStore.subscribe(() => {
       const curTool = useToolStore.getState().tool;
       if (prevTool === 'retouch' && curTool !== 'retouch') {
         if (isActiveRef.current) {
           isActiveRef.current = false;
-          void nativeRetouchCancel(documentStore.getActiveDocumentId());
+          const docId = documentStore.getActiveDocumentId();
+          stepChainRef.current = stepChainRef.current
+            .then(() => nativeRetouchCancel(docId))
+            .catch(() => {});
         }
         setIsPickingCloneSource(false);
         setLiveSamplePos(null);
       }
       prevTool = curTool;
     });
+    return () => {
+      unsub();
+      if (isActiveRef.current) {
+        isActiveRef.current = false;
+        const docId = documentStore.getActiveDocumentId();
+        stepChainRef.current = stepChainRef.current
+          .then(() => nativeRetouchCancel(docId))
+          .catch(() => {});
+      }
+    };
   }, [setIsPickingCloneSource]);
 
   const queueNativeStep = useCallback(
-    (from: Point2D, to: Point2D, pressure: number, sourceOrigin: [number, number] | null) => {
+    (_from: Point2D, to: Point2D, pressure: number, sourceOrigin: [number, number] | null) => {
       const { retouchSettings, primaryColor } = useToolStore.getState();
       const docId = documentStore.getActiveDocumentId();
       const params = {
-        fromX: from.x,
-        fromY: from.y,
-        toX: to.x,
-        toY: to.y,
+        x: to.x,
+        y: to.y,
         pressure: Math.max(0.05, Math.min(1, pressure || 1.0)),
-        sourceOrigin,
+        cloneSource: sourceOrigin,
         settings: {
           kind: retouchSettings.mode,
           size: retouchSettings.size,
@@ -128,7 +139,7 @@ export function useRetouchTool({
       };
       stepChainRef.current = stepChainRef.current
         .then(() => nativeRetouchStep(params, docId))
-        .catch(() => {});
+        .catch((err) => console.warn('[Retouch] nativeRetouchStep failed:', err));
     },
     []
   );

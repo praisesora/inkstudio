@@ -1,7 +1,7 @@
 import React from 'react';
 import { Smartphone, Archive } from 'lucide-react';
 import { TipOutline } from '../../utils/brushOutline';
-import { toolStoreActions, useToolStore } from '../../stores';
+import { toolStoreActions, useNativeDiagnostics, useToolStore } from '../../stores';
 import { StraightRulerOverlay } from '../StraightRulerOverlay';
 import { PerspectiveRulerOverlay } from '../PerspectiveRulerOverlay';
 import { SmartphoneViewportSimulator } from '../SmartphoneViewportSimulator';
@@ -9,6 +9,110 @@ import { AnimationTimeline } from '../AnimationTimeline';
 import { CanvasAreaProps } from './types';
 import { useI18n } from '../../i18n';
 import type { NativeEngineDiagnostics } from '../../utils/nativeEngineBridge';
+
+interface NativeGpuPerfHudProps {
+  onClearNativeCanvas?: () => void;
+}
+
+/**
+ * Isolated leaf component that subscribes to 4 Hz `native-engine://diagnostics` updates via
+ * `useSyncExternalStore` ONLY while mounted. Keeps `CanvasArea` and `CanvasViewportHud` at
+ * zero re-renders during strokes, and omits `data-native-occluder` with fixed-width numeric
+ * columns so changing FPS/latency digits never trigger `setNativeOccludedRects` IPC.
+ */
+const NativeGpuPerfHud: React.FC<NativeGpuPerfHudProps> = React.memo(({ onClearNativeCanvas }) => {
+  const { t } = useI18n();
+  const nativeDiagnostics = useNativeDiagnostics();
+
+  const renderFpsReadout = () => {
+    if (!nativeDiagnostics) {
+      return (
+        <>
+          <span className="inline-block w-[46px] text-right text-ui-primary">-- FPS</span>
+          <span className="inline-block w-[38px] text-right text-ui-muted">--</span>
+        </>
+      );
+    }
+    const frameMs = nativeDiagnostics.frameTimeMs;
+    const safeActiveFps =
+      nativeDiagnostics.fps < 15 && frameMs > 0 && frameMs < 20
+        ? Math.min(240, Math.round(1000 / Math.max(0.5, frameMs)))
+        : Math.round(nativeDiagnostics.fps);
+    if (nativeDiagnostics.isIdle) {
+      return (
+        <>
+          <span
+            className="inline-block w-[46px] text-right text-ui-muted"
+            title={
+              safeActiveFps > 0
+                ? `On-demand idle (last active: ${safeActiveFps} FPS)`
+                : 'On-demand idle'
+            }
+          >
+            Idle
+          </span>
+          <span className="inline-block w-[38px] text-right text-ui-muted">
+            {frameMs > 0 ? `${frameMs.toFixed(1)}ms` : '--'}
+          </span>
+        </>
+      );
+    }
+    return (
+      <>
+        <span className="inline-block w-[46px] text-right text-ui-primary">{`${safeActiveFps} FPS`}</span>
+        <span className="inline-block w-[38px] text-right text-ui-muted">{`${frameMs.toFixed(1)}ms`}</span>
+      </>
+    );
+  };
+
+  return (
+    <div
+      data-testid="native-gpu-perf-hud"
+      className="pointer-events-none absolute bottom-2.5 right-3 z-40 flex items-center gap-2 px-2.5 py-1 rounded-ui-md bg-ui-floating border border-ui-default shadow-ui-floating text-[10px] font-ui-mono tabular-nums text-ui-secondary select-none"
+      title={
+        nativeDiagnostics
+          ? `${nativeDiagnostics.adapterName} · ${nativeDiagnostics.compositionMode} · ${nativeDiagnostics.presentMode} (latency=${nativeDiagnostics.maxFrameLatency})`
+          : 'Native DX12 Engine'
+      }
+    >
+      <span className="inline-flex items-center gap-1 text-ui-primary font-medium">
+        <span className="w-1.5 h-1.5 rounded-full bg-ui-success" />
+        {nativeDiagnostics?.backend || 'DX12'}
+      </span>
+      <span className="max-w-[160px] truncate text-ui-muted">
+        {nativeDiagnostics?.adapterName || 'Initializing GPU...'}
+      </span>
+      <span className="text-ui-subtle">|</span>
+      {renderFpsReadout()}
+      <span className="text-ui-subtle">|</span>
+      <span
+        className="inline-block w-[68px] text-right text-ui-primary"
+        title="Input-to-present latency"
+      >
+        {nativeDiagnostics
+          ? `I2P ${nativeDiagnostics.inputToPresentMs.toFixed(2)}ms`
+          : 'I2P --'}
+      </span>
+      {onClearNativeCanvas && (
+        <>
+          <span className="text-ui-subtle">|</span>
+          <button
+            type="button"
+            onPointerDown={(e) => e.stopPropagation()}
+            onWheel={(e) => e.stopPropagation()}
+            onClick={onClearNativeCanvas}
+            className="pointer-events-auto px-1.5 py-0.5 rounded-ui-xs bg-ui-control hover:bg-ui-control-hover text-ui-primary border border-ui-subtle transition-colors cursor-pointer"
+            title={t('Clear test GPU stroke canvas')}
+          >
+            {t('Clear')}
+          </button>
+        </>
+      )}
+    </div>
+  );
+});
+
+NativeGpuPerfHud.displayName = 'NativeGpuPerfHud';
 
 export interface CanvasViewportHudProps {
   canvasProps: CanvasAreaProps;
@@ -29,6 +133,7 @@ export interface CanvasViewportHudProps {
   thicknessRatio?: number;
   tipOutline: TipOutline | null;
   isResizingBrush: boolean;
+  liveResizePreview?: { size: number; hardness: number } | null;
   resizePreviewX: number;
   resizePreviewY: number;
   quickPalettePos: { x: number; y: number } | null;
@@ -57,12 +162,12 @@ export const CanvasViewportHud: React.FC<CanvasViewportHudProps> = ({
   thicknessRatio = 1.0,
   tipOutline,
   isResizingBrush,
+  liveResizePreview = null,
   resizePreviewX,
   resizePreviewY,
   quickPalettePos,
   setQuickPalettePos,
   nativeCanvasActive = false,
-  nativeDiagnostics = null,
   onClearNativeCanvas,
 }) => {
   const { t } = useI18n();
@@ -299,28 +404,36 @@ export const CanvasViewportHud: React.FC<CanvasViewportHudProps> = ({
           ) : (
             <>
               {/* Outer diameter & hardness preview circle */}
-              <div
-                className={`w-full h-full ${isSquare ? 'rounded-none' : 'rounded-full'} border-2 border-white shadow-[0_0_0_1px_rgba(0,0,0,0.8),0_4px_16px_rgba(0,0,0,0.5)] transition-[width,height] duration-75`}
-                style={{
-                  background:
-                    (brushSettings.hardness ?? 1.0) < 0.98
-                      ? `radial-gradient(circle, rgba(239, 68, 68, 0.45) 0%, rgba(239, 68, 68, 0.45) ${Math.round(
-                          (brushSettings.hardness ?? 1.0) * 100
-                        )}%, rgba(239, 68, 68, 0.05) 100%)`
-                      : 'rgba(239, 68, 68, 0.38)',
-                }}
-              />
+              {(() => {
+                const previewHardness =
+                  liveResizePreview?.hardness ?? brushSettings.hardness ?? 1.0;
+                return (
+                  <>
+                    <div
+                      className={`w-full h-full ${isSquare ? 'rounded-none' : 'rounded-full'} border-2 border-white shadow-[0_0_0_1px_rgba(0,0,0,0.8),0_4px_16px_rgba(0,0,0,0.5)] transition-[width,height] duration-75`}
+                      style={{
+                        background:
+                          previewHardness < 0.98
+                            ? `radial-gradient(circle, rgba(239, 68, 68, 0.45) 0%, rgba(239, 68, 68, 0.45) ${Math.round(
+                                previewHardness * 100
+                              )}%, rgba(239, 68, 68, 0.05) 100%)`
+                            : 'rgba(239, 68, 68, 0.38)',
+                      }}
+                    />
 
-              {/* Inner hardness boundary indicator if soft brush */}
-              {(brushSettings.hardness ?? 1.0) < 0.98 && (
-                <div
-                  className={`absolute ${isSquare ? 'rounded-none' : 'rounded-full'} border border-dashed border-white/80 pointer-events-none`}
-                  style={{
-                    width: `${Math.max(2, cursorWidth * (brushSettings.hardness ?? 1.0))}px`,
-                    height: `${Math.max(2, cursorHeight * (brushSettings.hardness ?? 1.0))}px`,
-                  }}
-                />
-              )}
+                    {/* Inner hardness boundary indicator if soft brush */}
+                    {previewHardness < 0.98 && (
+                      <div
+                        className={`absolute ${isSquare ? 'rounded-none' : 'rounded-full'} border border-dashed border-white/80 pointer-events-none`}
+                        style={{
+                          width: `${Math.max(2, cursorWidth * previewHardness)}px`,
+                          height: `${Math.max(2, cursorHeight * previewHardness)}px`,
+                        }}
+                      />
+                    )}
+                  </>
+                );
+              })()}
             </>
           )}
 
@@ -332,8 +445,13 @@ export const CanvasViewportHud: React.FC<CanvasViewportHudProps> = ({
             <div className="flex items-center gap-2 text-[11px] font-ui-mono tabular-nums font-medium text-ui-primary">
               <span>
                 {t('Size {size}px', {
-                  size:
-                    tool === 'liquify' && liquifySettings
+                  size: liveResizePreview
+                    ? tool === 'liquify' ||
+                      tool === 'retouch' ||
+                      (tool === 'fill' && fillSettings?.method === 'paint-unfilled')
+                      ? Math.round(liveResizePreview.size)
+                      : liveResizePreview.size
+                    : tool === 'liquify' && liquifySettings
                       ? liquifySettings.size
                       : tool === 'retouch' && retouchSettings
                         ? retouchSettings.size
@@ -348,8 +466,9 @@ export const CanvasViewportHud: React.FC<CanvasViewportHudProps> = ({
                     <span className="text-ui-muted">·</span>
                     <span>
                       {t('Hard {value}%', {
-                        value:
-                          tool === 'retouch' && retouchSettings
+                        value: liveResizePreview
+                          ? Math.round(liveResizePreview.hardness * 100)
+                          : tool === 'retouch' && retouchSettings
                             ? retouchSettings.hardness
                             : Math.round((brushSettings.hardness ?? 1.0) * 100),
                       })}
@@ -488,55 +607,8 @@ export const CanvasViewportHud: React.FC<CanvasViewportHudProps> = ({
         />
       )}
 
-      {/* Native Rust + wgpu (DX12) Perf HUD Readout (Phase 1 Vertical Slice) */}
-      {nativeCanvasActive && (
-        <div
-          data-testid="native-gpu-perf-hud"
-          data-native-occluder="true"
-          onPointerDown={(e) => e.stopPropagation()}
-          onWheel={(e) => e.stopPropagation()}
-          className="absolute bottom-2.5 right-3 z-40 flex items-center gap-2 px-2.5 py-1 rounded-ui-md bg-ui-floating border border-ui-default shadow-ui-floating text-[10px] font-ui-mono tabular-nums text-ui-secondary select-none"
-          title={
-            nativeDiagnostics
-              ? `${nativeDiagnostics.adapterName} · ${nativeDiagnostics.compositionMode} · ${nativeDiagnostics.presentMode} (latency=${nativeDiagnostics.maxFrameLatency})`
-              : 'Native DX12 Engine'
-          }
-        >
-          <span className="inline-flex items-center gap-1 text-ui-primary font-medium">
-            <span className="w-1.5 h-1.5 rounded-full bg-ui-success" />
-            {nativeDiagnostics?.backend || 'DX12'}
-          </span>
-          <span className="max-w-[160px] truncate text-ui-muted">
-            {nativeDiagnostics?.adapterName || 'Initializing GPU...'}
-          </span>
-          <span className="text-ui-subtle">|</span>
-          <span className="text-ui-primary">
-            {nativeDiagnostics ? `${Math.round(nativeDiagnostics.fps)} FPS` : '-- FPS'}
-          </span>
-          <span className="text-ui-muted">
-            {nativeDiagnostics ? `${nativeDiagnostics.frameTimeMs.toFixed(1)}ms` : '--'}
-          </span>
-          <span className="text-ui-subtle">|</span>
-          <span className="text-ui-primary" title="Input-to-present latency">
-            {nativeDiagnostics
-              ? `I2P ${nativeDiagnostics.inputToPresentMs.toFixed(2)}ms`
-              : 'I2P --'}
-          </span>
-          {onClearNativeCanvas && (
-            <>
-              <span className="text-ui-subtle">|</span>
-              <button
-                type="button"
-                onClick={onClearNativeCanvas}
-                className="px-1.5 py-0.5 rounded-ui-xs bg-ui-control hover:bg-ui-control-hover text-ui-primary border border-ui-subtle transition-colors cursor-pointer"
-                title={t('Clear test GPU stroke canvas')}
-              >
-                {t('Clear')}
-              </button>
-            </>
-          )}
-        </div>
-      )}
+      {/* Native Rust + wgpu (DX12) Perf HUD Readout (isolated external store subscriber) */}
+      {nativeCanvasActive && <NativeGpuPerfHud onClearNativeCanvas={onClearNativeCanvas} />}
 
       {/* 2D Frame-by-Frame Animation Timeline Scrubber Dock */}
       {animationTimeline && onUpdateAnimationTimeline && (

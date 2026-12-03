@@ -4,13 +4,17 @@ import { CanvasColorMode } from '../types/editor';
  * Parses any CSS color string (hex, rgb, rgba) into [r, g, b, a] in 0-255 range.
  */
 export function parseRgba(color: string): [number, number, number, number] {
-  if (color === 'transparent') {
+  if (typeof color !== 'string') {
+    return [0, 0, 0, 1];
+  }
+  const trimmed = color.trim();
+  if (trimmed === 'transparent') {
     return [0, 0, 0, 0];
   }
 
   // Hex format (#RGB, #RGBA, #RRGGBB, #RRGGBBAA)
-  if (color.startsWith('#')) {
-    let hex = color.slice(1);
+  if (trimmed.startsWith('#')) {
+    let hex = trimmed.slice(1);
     if (hex.length === 3 || hex.length === 4) {
       hex = hex
         .split('')
@@ -20,18 +24,19 @@ export function parseRgba(color: string): [number, number, number, number] {
     const r = parseInt(hex.slice(0, 2), 16) || 0;
     const g = parseInt(hex.slice(2, 4), 16) || 0;
     const b = parseInt(hex.slice(4, 6), 16) || 0;
-    const a = hex.length >= 8 ? parseInt(hex.slice(6, 8), 16) / 255 : 1;
+    const rawA = hex.length >= 8 ? parseInt(hex.slice(6, 8), 16) : 255;
+    const a = Number.isFinite(rawA) ? rawA / 255 : 1;
     return [r, g, b, a];
   }
 
   // rgb/rgba format
-  const rgbMatch = color.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
+  const rgbMatch = trimmed.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
   if (rgbMatch) {
     const r = parseInt(rgbMatch[1], 10);
     const g = parseInt(rgbMatch[2], 10);
     const b = parseInt(rgbMatch[3], 10);
     const a = rgbMatch[4] !== undefined ? parseFloat(rgbMatch[4]) : 1;
-    return [r, g, b, a];
+    return [r, g, b, Number.isFinite(a) ? a : 1];
   }
 
   return [0, 0, 0, 1];
@@ -48,11 +53,12 @@ export function getLuminance(r: number, g: number, b: number): number {
  * Converts a color string to conform with the given CanvasColorMode.
  */
 export function enforceColorMode(color: string, mode: CanvasColorMode): string {
-  if (mode === 'color' || color === 'transparent') {
-    return color;
+  const safeColor = typeof color === 'string' && color.trim().length > 0 ? color : '#000000';
+  if (mode === 'color' || safeColor === 'transparent') {
+    return safeColor;
   }
 
-  const [r, g, b, a] = parseRgba(color);
+  const [r, g, b, a] = parseRgba(safeColor);
   const lum = getLuminance(r, g, b);
 
   if (mode === 'grayscale') {
@@ -67,7 +73,7 @@ export function enforceColorMode(color: string, mode: CanvasColorMode): string {
     return `#${hex}`;
   }
 
-  return color;
+  return safeColor;
 }
 
 /**
@@ -204,6 +210,9 @@ export interface RGB {
  * Parses a hex string (#RGB, #RRGGBB) to RGB values (0-255).
  */
 export function hexToRgb(hex: string): RGB {
+  if (typeof hex !== 'string') {
+    return { r: 0, g: 0, b: 0 };
+  }
   let clean = hex.replace('#', '').trim();
   if (clean.length === 3) {
     clean = clean
@@ -333,6 +342,7 @@ export function hsvToHex(h: number, s: number, v: number): string {
  * Validates whether a string is a valid 3- or 6-digit hex color.
  */
 export function isValidHex(hex: string): boolean {
+  if (typeof hex !== 'string') return false;
   return /^#?([0-9A-Fa-f]{3}|[0-9A-Fa-f]{6})$/.test(hex.trim());
 }
 

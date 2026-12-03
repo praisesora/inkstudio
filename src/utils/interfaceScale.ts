@@ -48,6 +48,19 @@ export function resetInterfaceScaleState(): void {
   lastAppliedNativeScale = null;
 }
 
+export const INTERFACE_SCALE_APPLIED_EVENT = 'ink-interface-scale-applied';
+
+function notifyInterfaceScaleApplied(scale: number, factor: number): void {
+  if (typeof window === 'undefined' || typeof CustomEvent !== 'function') return;
+  try {
+    window.dispatchEvent(
+      new CustomEvent(INTERFACE_SCALE_APPLIED_EVENT, { detail: { scale, factor } })
+    );
+  } catch {
+    // Ignore synthetic window dispatch failures in tests
+  }
+}
+
 /**
  * Applies the user's interface scale (60%–200%) across the application.
  * - On Tauri desktop, uses the native WebView zoom API (`getCurrentWebview().setZoom`) so all
@@ -73,6 +86,7 @@ export async function applyInterfaceScale(percent: number): Promise<number> {
         activeNativeWebviewZoom = 1;
         lastAppliedNativeScale = null;
         root.style.zoom = clamped === DEFAULT_INTERFACE_SCALE ? '' : String(factor);
+        notifyInterfaceScaleApplied(clamped, factor);
         return clamped;
       }
 
@@ -81,6 +95,7 @@ export async function applyInterfaceScale(percent: number): Promise<number> {
     } else if (!isTauriEnvironment()) {
       activeNativeWebviewZoom = 1;
       lastAppliedNativeScale = null;
+      notifyInterfaceScaleApplied(clamped, factor);
       return clamped;
     }
   }
@@ -95,6 +110,7 @@ export async function applyInterfaceScale(percent: number): Promise<number> {
       } catch (err) {
         console.warn('Failed to apply native WebView interface scale:', err);
       }
+      notifyInterfaceScaleApplied(clamped, factor);
     }
   } else {
     activeNativeWebviewZoom = 1;

@@ -164,7 +164,7 @@ const CAMERA_SYNC_THROTTLE_MS = 50;
 const MASK_FLAG_FULL_REPLACE = 0x01;
 const MASK_FLAG_LZ4 = 0x02;
 const MASK_FLAG_SOLID_FILL = 0x04;
-const MAX_MASK_DECODE_BYTES = 4 * 1024 * 1024; // 4 MB safety ceiling per mask packet
+const MAX_MASK_DECODE_BYTES = 64 * 1024 * 1024; // 64 MB safety ceiling per mask packet (up to 8192×8192 alpha mask)
 
 const MAX_BINARY_PACKET_BYTES = 16 * 1024 * 1024;
 const MAX_JSON_MESSAGE_CHARS = 8 * 1024 * 1024;

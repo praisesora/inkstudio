@@ -69,23 +69,30 @@ function computeAffineQuad(s: TransformSession): [Point2D, Point2D, Point2D, Poi
 function buildUpdatePayload(s: TransformSession): NativeTransformUpdatePayload {
   const mode = s.mode || 'affine';
   if (mode === 'perspective' && s.perspectiveQuad) {
-    return { kind: 'perspective', corners: s.perspectiveQuad };
+    return { mode: 'perspective', corners: s.perspectiveQuad };
   }
-  if (mode === 'mesh' && s.meshPoints) {
-    const rows = s.meshPoints.length;
-    const cols = rows > 0 ? s.meshPoints[0].length : 0;
+  if (mode === 'mesh' && s.meshPoints && s.meshPoints.length >= 2) {
+    const vRows = s.meshPoints.length;
+    const vCols = s.meshPoints[0]?.length ?? 0;
     const flat: Point2D[] = [];
-    for (let r = 0; r < rows; r++) {
-      for (let c = 0; c < cols; c++) {
+    for (let r = 0; r < vRows; r++) {
+      for (let c = 0; c < vCols; c++) {
         flat.push(s.meshPoints[r][c]);
       }
     }
-    return { kind: 'mesh', mesh: { cols, rows, points: flat } };
+    return {
+      mode: 'mesh',
+      mesh: {
+        cols: Math.max(1, vCols - 1),
+        rows: Math.max(1, vRows - 1),
+        points: flat,
+      },
+    };
   }
   if (mode === 'puppet' && s.puppet) {
     return {
-      kind: 'puppet',
-      pins: s.puppet.pins.map((p) => ({
+      mode: 'puppet',
+      puppetPins: s.puppet.pins.map((p) => ({
         id: p.id,
         restX: p.restX,
         restY: p.restY,
@@ -98,31 +105,27 @@ function buildUpdatePayload(s: TransformSession): NativeTransformUpdatePayload {
   }
   if (mode === 'cage' && s.cage) {
     return {
-      kind: 'cage',
-      restVertices: s.cage.points.map((p) => ({ x: p.restX, y: p.restY })),
-      vertices: s.cage.points.map((p) => ({ x: p.x, y: p.y })),
-      closed: s.cage.phase === 'deform',
+      mode: 'cage',
+      cage: {
+        restPoints: s.cage.points.map((p) => ({ x: p.restX, y: p.restY })),
+        points: s.cage.points.map((p) => ({ x: p.x, y: p.y })),
+        closed: s.cage.phase === 'deform' || Boolean(s.cage.closed),
+      },
     };
   }
 
-  const origCx = s.bounds.x + s.bounds.width * 0.5;
-  const origCy = s.bounds.y + s.bounds.height * 0.5;
-  const curCx = s.x + s.width * 0.5;
-  const curCy = s.y + s.height * 0.5;
-  const sx = (s.width / Math.max(1, s.bounds.width)) * (s.flipH ? -1 : 1);
-  const sy = (s.height / Math.max(1, s.bounds.height)) * (s.flipV ? -1 : 1);
   return {
-    kind: 'affine',
-    state: {
-      tx: curCx - origCx,
-      ty: curCy - origCy,
-      scaleX: sx,
-      scaleY: sy,
+    mode: 'affine',
+    affine: {
+      x: s.x,
+      y: s.y,
+      width: Math.max(1, s.width),
+      height: Math.max(1, s.height),
       rotation: (s.rotation * Math.PI) / 180,
       skewX: 0,
       skewY: 0,
-      pivotX: 0.5,
-      pivotY: 0.5,
+      flipX: Boolean(s.flipH),
+      flipY: Boolean(s.flipV),
     },
   };
 }
@@ -153,6 +156,8 @@ export const TransformOverlay: React.FC<TransformOverlayProps> = ({
   const cageIdCounterRef = useRef(100);
   const syncInFlightRef = useRef<boolean>(false);
   const pendingPayloadRef = useRef<NativeTransformUpdatePayload | null>(null);
+  const sessionRef = useRef<TransformSession>(session);
+  sessionRef.current = session;
 
   const flushGpuTransformUpdate = useCallback((payload: NativeTransformUpdatePayload) => {
     if (syncInFlightRef.current) {
@@ -161,7 +166,9 @@ export const TransformOverlay: React.FC<TransformOverlayProps> = ({
     }
     syncInFlightRef.current = true;
     void nativeTransformUpdate(payload)
-      .catch(() => {})
+      .catch((err) => {
+        console.warn('[TransformOverlay] nativeTransformUpdate failed:', err);
+      })
       .finally(() => {
         syncInFlightRef.current = false;
         const queued = pendingPayloadRef.current;
@@ -174,11 +181,10 @@ export const TransformOverlay: React.FC<TransformOverlayProps> = ({
 
   const updateAndSync = useCallback(
     (updater: (prev: TransformSession) => TransformSession) => {
-      onUpdateSession((prev) => {
-        const next = updater(prev);
-        flushGpuTransformUpdate(buildUpdatePayload(next));
-        return next;
-      });
+      const next = updater(sessionRef.current);
+      sessionRef.current = next;
+      onUpdateSession(() => next);
+      flushGpuTransformUpdate(buildUpdatePayload(next));
     },
     [onUpdateSession, flushGpuTransformUpdate]
   );
@@ -191,41 +197,72 @@ export const TransformOverlay: React.FC<TransformOverlayProps> = ({
     };
   }, []);
 
-  // Keyboard shortcuts: Enter = Apply, Escape = Cancel, Delete/Backspace = delete selected puppet pin
+  // Keyboard shortcuts: Enter = Close cage (if defining) or Apply, Escape = Cancel, Delete/Backspace = delete selected pin/point
   useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {
       const target = ev.target as HTMLElement | null;
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
       if (ev.key === 'Enter') {
         ev.preventDefault();
+        const cur = sessionRef.current;
+        if (
+          cur.mode === 'cage' &&
+          cur.cage &&
+          cur.cage.phase !== 'deform' &&
+          !cur.cage.closed &&
+          cur.cage.points.length >= 3
+        ) {
+          updateAndSync((prev) =>
+            prev.cage
+              ? { ...prev, cage: { ...prev.cage, phase: 'deform', closed: true } }
+              : prev
+          );
+          return;
+        }
         onApply();
       } else if (ev.key === 'Escape') {
         ev.preventDefault();
         onCancel();
-      } else if (
-        (ev.key === 'Delete' || ev.key === 'Backspace') &&
-        session.mode === 'puppet' &&
-        session.puppet?.selectedPinId
-      ) {
-        ev.preventDefault();
-        const delId = session.puppet.selectedPinId;
-        updateAndSync((prev) => {
-          if (!prev.puppet) return prev;
-          const remaining = prev.puppet.pins.filter((p) => p.id !== delId);
-          return {
-            ...prev,
-            puppet: {
-              ...prev.puppet,
-              pins: remaining,
-              selectedPinId: remaining[0]?.id ?? null,
-            },
-          };
-        });
+      } else if (ev.key === 'Delete' || ev.key === 'Backspace') {
+        const cur = sessionRef.current;
+        if (cur.mode === 'puppet' && cur.puppet?.selectedPinId) {
+          ev.preventDefault();
+          const delId = cur.puppet.selectedPinId;
+          updateAndSync((prev) => {
+            if (!prev.puppet) return prev;
+            const remaining = prev.puppet.pins.filter((p) => p.id !== delId);
+            return {
+              ...prev,
+              puppet: {
+                ...prev.puppet,
+                pins: remaining,
+                selectedPinId: remaining[0]?.id ?? null,
+              },
+            };
+          });
+        } else if (cur.mode === 'cage' && cur.cage?.selectedPointId) {
+          ev.preventDefault();
+          const delId = cur.cage.selectedPointId;
+          updateAndSync((prev) => {
+            if (!prev.cage) return prev;
+            const isClosed = prev.cage.phase === 'deform' || Boolean(prev.cage.closed);
+            if (isClosed && prev.cage.points.length <= 3) return prev;
+            const remaining = prev.cage.points.filter((pt) => pt.id !== delId);
+            return {
+              ...prev,
+              cage: {
+                ...prev.cage,
+                points: remaining,
+                selectedPointId: null,
+              },
+            };
+          });
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onApply, onCancel, session.mode, session.puppet?.selectedPinId, updateAndSync]);
+  }, [onApply, onCancel, updateAndSync]);
 
   const invZoom = 1 / Math.max(0.05, zoom || 1);
   const mode: TransformMode = session.mode || 'affine';
@@ -467,7 +504,7 @@ export const TransformOverlay: React.FC<TransformOverlayProps> = ({
       const first = cagePoints[0];
       if (Math.hypot(first.x - pt.x, first.y - pt.y) <= 14 * invZoom) {
         updateAndSync((prev) =>
-          prev.cage ? { ...prev, cage: { ...prev.cage, phase: 'deform' } } : prev
+          prev.cage ? { ...prev, cage: { ...prev.cage, phase: 'deform', closed: true } } : prev
         );
         return;
       }
@@ -800,7 +837,7 @@ export const TransformOverlay: React.FC<TransformOverlayProps> = ({
                   if (!cageClosed && idx === 0 && cagePoints.length >= 3) {
                     e.stopPropagation();
                     updateAndSync((prev) =>
-                      prev.cage ? { ...prev, cage: { ...prev.cage, phase: 'deform' } } : prev
+                      prev.cage ? { ...prev, cage: { ...prev.cage, phase: 'deform', closed: true } } : prev
                     );
                     return;
                   }
@@ -832,6 +869,7 @@ export const TransformOverlay: React.FC<TransformOverlayProps> = ({
 
       {/* Floating Transform Mode & Action Toolbar */}
       <div
+        data-native-occluder="true"
         onPointerDown={(e) => e.stopPropagation()}
         className="absolute z-45 pointer-events-auto flex items-center gap-1 px-2 py-1 rounded-ui-md bg-ui-floating border border-ui-default shadow-ui-floating text-[11px] text-ui-primary whitespace-nowrap"
         style={{

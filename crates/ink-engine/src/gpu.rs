@@ -10,11 +10,13 @@ use crate::brush::{
     StrokeDabEmitter,
 };
 use crate::compositor::{
-    CompositorDisplayConfig, DocBounds, FlattenOptions, LiveGpuStrokeOverlay, StackCacheStats,
-    WgpuCompositor,
+    CompositorDisplayConfig, DocBounds, FlattenOptions, LiveGpuStrokeOverlay, ScissorRect,
+    StackCacheStats, WgpuCompositor,
 };
 use crate::document::{CanvasColorMode, CanvasDimensions, Document, LayerNode};
-use crate::memory::{GpuPoolStats, GpuTileKey, GpuTilePool, ScratchBackend};
+use crate::memory::{
+    regenerate_grid_lods_batched, GpuPoolStats, GpuTileKey, GpuTilePool, ScratchBackend,
+};
 use crate::collab::{RemotePeerDraftManager, RemoteStrokePoint, RemoteStrokeStartParams};
 use crate::natural_paint::{
     BristleRibbonSimulator, CommittedNaturalPaintBatch, GpuBristleCapsule, RibbonMeshBuilder,
@@ -33,6 +35,7 @@ use bytemuck::{Pod, Zeroable};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 #[repr(C)]
@@ -76,11 +79,19 @@ pub enum RenderOutcome {
     DeviceLost,
 }
 
+/// Swapchain frame target acquired BEFORE the final post-VSync input drain so samples arriving
+/// during the DXGI frame-latency wait are rendered into the very next display scanout.
+pub enum AcquiredFrame {
+    Surface(wgpu::SurfaceTexture),
+    Headless,
+}
+
 enum OutputTarget {
     Surface {
         surface: wgpu::Surface<'static>,
         config: wgpu::SurfaceConfiguration,
         configured: bool,
+        pending_reconfigure: bool,
         visual_ptr: usize,
         on_configured: Arc<dyn Fn() + Send + Sync>,
     },
@@ -93,10 +104,20 @@ enum OutputTarget {
     },
 }
 
+/// Lazily-allocated Phase 1 PoC single-texture canvas fallback (zero VRAM when a real `Document` exists).
+struct LegacyDocSurface {
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    viewport_bind_group: wgpu::BindGroup,
+    width: u32,
+    height: u32,
+}
+
 pub struct GpuRenderer {
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
     device: wgpu::Device,
+    device_error_flag: Arc<AtomicBool>,
     queue: wgpu::Queue,
     output: OutputTarget,
 
@@ -104,16 +125,14 @@ pub struct GpuRenderer {
     present_mode_label: String,
     composition_mode_label: String,
 
-    // Document canvas surface (single Rgba8Unorm GPU texture for Phase 1 PoC)
+    // Document canvas surface (lazily allocated ONLY for Phase 1 PoC fallback when no Document exists)
     doc_width: u32,
     doc_height: u32,
-    doc_texture: wgpu::Texture,
-    doc_view: wgpu::TextureView,
+    legacy_doc: Option<LegacyDocSurface>,
 
     // Viewport compositor pipeline
     viewport_uniform_buf: wgpu::Buffer,
     viewport_bgl: wgpu::BindGroupLayout,
-    viewport_bind_group: wgpu::BindGroup,
     viewport_pipeline: wgpu::RenderPipeline,
     doc_sampler_linear: wgpu::Sampler,
     doc_sampler_nearest: wgpu::Sampler,
@@ -207,6 +226,15 @@ impl GpuRenderer {
         }))
         .map_err(|e| format!("Failed to create DX12 wgpu device: {e}"))?;
 
+        let device_error_flag = Arc::new(AtomicBool::new(false));
+        {
+            let flag = Arc::clone(&device_error_flag);
+            device.on_uncaptured_error(Arc::new(move |err| {
+                eprintln!("[ink-engine] Uncaptured wgpu device error: {err}");
+                flag.store(true, Ordering::Release);
+            }));
+        }
+
         let (output, surface_format, present_mode_label, composition_mode_label) =
             if let Some(surface) = raw_surface {
                 let caps = surface.get_capabilities(&adapter);
@@ -232,6 +260,7 @@ impl GpuRenderer {
                         surface,
                         config,
                         configured: false,
+                        pending_reconfigure: false,
                         visual_ptr: visual_ptr_opt.unwrap_or(0),
                         on_configured: on_configured_opt.unwrap_or_else(|| Arc::new(|| {})),
                     },
@@ -274,7 +303,6 @@ impl GpuRenderer {
         let max_dim = device.limits().max_texture_dimension_2d.min(16384);
         let doc_w = doc_width.clamp(1, max_dim);
         let doc_h = doc_height.clamp(1, max_dim);
-        let (doc_texture, doc_view) = Self::create_doc_texture(&device, doc_w, doc_h);
 
         let doc_sampler_linear = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("ink-doc-sampler-linear"),
@@ -339,14 +367,6 @@ impl GpuRenderer {
                 },
             ],
         });
-        let viewport_bind_group = Self::create_viewport_bind_group(
-            &device,
-            &viewport_bgl,
-            &viewport_uniform_buf,
-            &doc_view,
-            &doc_sampler_linear,
-            &doc_sampler_nearest,
-        );
         let viewport_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ink-viewport-shader"),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(VIEWPORT_SHADER_WGSL)),
@@ -596,10 +616,11 @@ impl GpuRenderer {
         let tool_preview = GpuToolPreviewOverlay::new(&device, surface_format);
         let remote_drafts = RemotePeerDraftManager::new(&device, surface_format);
 
-        let mut renderer = Self {
+        let renderer = Self {
             instance,
             adapter,
             device,
+            device_error_flag,
             queue,
             output,
             adapter_name,
@@ -607,11 +628,9 @@ impl GpuRenderer {
             composition_mode_label,
             doc_width: doc_w,
             doc_height: doc_h,
-            doc_texture,
-            doc_view,
+            legacy_doc: None,
             viewport_uniform_buf,
             viewport_bgl,
-            viewport_bind_group,
             viewport_pipeline,
             doc_sampler_linear,
             doc_sampler_nearest,
@@ -635,7 +654,6 @@ impl GpuRenderer {
             tool_preview,
             remote_drafts,
         };
-        renderer.clear_canvas();
         Ok(renderer)
     }
 
@@ -680,10 +698,15 @@ impl GpuRenderer {
     }
 
     fn pick_present_mode(modes: &[wgpu::PresentMode]) -> wgpu::PresentMode {
-        if modes.contains(&wgpu::PresentMode::Mailbox) {
+        // Prefer Fifo with `desired_maximum_frame_latency = 1` + DXGI waitable latency object
+        // + post-acquire input drain: paces cleanly to native display refresh rate (60–360 Hz)
+        // with zero discarded Mailbox frames / 100% GPU hover burn and minimal input-to-photon!
+        if modes.contains(&wgpu::PresentMode::Fifo) {
+            wgpu::PresentMode::Fifo
+        } else if modes.contains(&wgpu::PresentMode::Mailbox) {
             wgpu::PresentMode::Mailbox
         } else {
-            wgpu::PresentMode::Fifo
+            modes.first().copied().unwrap_or(wgpu::PresentMode::Fifo)
         }
     }
 
@@ -811,6 +834,18 @@ impl GpuRenderer {
         self.tile_pool.stats()
     }
 
+    pub fn last_composite_scissor(&self) -> Option<ScissorRect> {
+        self.compositor.last_composite_scissor()
+    }
+
+    pub fn doc_mask_rebuilds(&self) -> u64 {
+        self.compositor.doc_mask_rebuilds()
+    }
+
+    pub fn selection_vp_mask_rebuilds(&self) -> u64 {
+        self.selection_overlay.vp_mask_rebuilds()
+    }
+
     pub fn vram_budget_bytes(&self) -> u64 {
         self.vram_budget_bytes
     }
@@ -916,6 +951,10 @@ impl GpuRenderer {
             brush,
             stroke_rand_offset,
         );
+    }
+
+    pub fn touched_stroke_coords(&self) -> Vec<TileCoord> {
+        self.brush_engine.touched_tile_coords()
     }
 
     pub fn stamp_gpu_stroke_dabs(
@@ -1226,6 +1265,12 @@ impl GpuRenderer {
         )
     }
 
+    #[inline]
+    pub fn set_natural_paint_stroke_rand_offset(&mut self, offset: [f32; 2]) {
+        self.brush_engine
+            .set_natural_paint_stroke_rand_offset(offset);
+    }
+
     #[allow(clippy::type_complexity)]
     pub fn dispatch_color_mixing_dabs(
         &mut self,
@@ -1234,19 +1279,33 @@ impl GpuRenderer {
         dabs: &[GpuBrushDab],
         scratch: Option<&dyn ScratchBackend>,
     ) -> (Vec<TileCoord>, Option<(f32, f32, f32, f32)>) {
+        self.dispatch_color_mixing_dabs_with_secondary(doc, active_layer, dabs, &[], scratch)
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn dispatch_color_mixing_dabs_with_secondary(
+        &mut self,
+        doc: &Document,
+        active_layer: &LayerNode,
+        dabs: &[GpuBrushDab],
+        secondary_dabs: &[GpuBrushDab],
+        scratch: Option<&dyn ScratchBackend>,
+    ) -> (Vec<TileCoord>, Option<(f32, f32, f32, f32)>) {
         self.tile_pool.begin_frame();
         self.selection_overlay
             .sync_from_mask(&self.device, &self.queue, doc.selection.as_ref());
-        self.brush_engine.dispatch_color_mixing_dabs_with_selection(
-            &self.device,
-            &self.queue,
-            &mut self.tile_pool,
-            doc,
-            active_layer,
-            dabs,
-            scratch,
-            Some(&self.selection_overlay),
-        )
+        self.brush_engine
+            .dispatch_color_mixing_dabs_with_dual_and_selection(
+                &self.device,
+                &self.queue,
+                &mut self.tile_pool,
+                doc,
+                active_layer,
+                dabs,
+                secondary_dabs,
+                scratch,
+                Some(&self.selection_overlay),
+            )
     }
 
     pub fn commit_natural_paint_to_layer(
@@ -1406,15 +1465,29 @@ impl GpuRenderer {
         } else if preview_brush.is_color_mixing_stamp_brush() {
             let metrics = self.resolve_brush_tip_metrics(&preview_brush);
             let mut emitter = StrokeDabEmitter::new(preview_brush.clone(), 0x51A0_9999, metrics.0, metrics.1);
+            let mut sec_emitter = preview_brush.build_secondary_brush_config().map(|sc| {
+                let sm = self.resolve_brush_tip_metrics(&sc);
+                StrokeDabEmitter::new(sc, 0x51A0_AAAA, sm.0, sm.1)
+            });
             let segs = polyline_to_bezier_segments(&pts, 0.0);
             let mut dabs = Vec::with_capacity(256);
+            let mut s_dabs = Vec::with_capacity(256);
             emitter.emit_initial_point(&pts[0], None, 0.0, &mut dabs);
+            if let Some(ref mut se) = sec_emitter {
+                se.emit_initial_point(&pts[0], None, 0.0, &mut s_dabs);
+            }
             for seg in &segs {
                 emitter.emit_segment(seg, None, 0.0, &mut dabs);
+                if let Some(ref mut se) = sec_emitter {
+                    se.emit_segment(seg, None, 0.0, &mut s_dabs);
+                }
             }
             self.begin_natural_paint_stroke(&doc.id, &layer_id, w, h, preview_brush.clone());
+            self.set_natural_paint_stroke_rand_offset(emitter.stroke_grain_offset);
             if let Some(layer) = doc.layer(&layer_id).cloned() {
-                let _ = self.dispatch_color_mixing_dabs(&doc, &layer, &dabs, None);
+                let _ = self.dispatch_color_mixing_dabs_with_secondary(
+                    &doc, &layer, &dabs, &s_dabs, None,
+                );
             }
             let batch = self.commit_natural_paint_to_layer()?;
             if let Some(layer) = doc.layer_mut(&layer_id) {
@@ -1475,70 +1548,75 @@ impl GpuRenderer {
     }
 
     /// Regenerates dirty LOD 1..3 compute mipmap tiles directly on GPU for `layer_id`
-    /// and evicts any LOD 0 tiles that became completely transparent.
+    /// in **ONE batched `CommandEncoder` + ONE `queue.submit`** and evicts any LOD 0 tiles
+    /// that became completely transparent.
+    ///
+    /// Guarantees every existing sibling child tile in `grid.tiles` (and child LOD 1..2 tiles)
+    /// is resident and pinned before `cs_downsample`, so evicted siblings can NEVER erase
+    /// a quadrant to transparent.
     pub fn regenerate_layer_mipmaps(
         &mut self,
         doc_id: &str,
         layer_id: &str,
         grid: &mut SparseLayerGrid,
         cleared_coords: &[TileCoord],
+        scratch: Option<&dyn ScratchBackend>,
     ) {
-        for &coord in cleared_coords {
-            let key = GpuTileKey {
-                doc_id: doc_id.to_string(),
-                layer_id: layer_id.to_string(),
-                lod: 0,
-                coord,
-            };
-            self.tile_pool.evict_key(&key);
-        }
+        let dirty_lods: [Vec<TileCoord>; 3] = [
+            grid.dirty_lods[0].drain().collect(),
+            grid.dirty_lods[1].drain().collect(),
+            grid.dirty_lods[2].drain().collect(),
+        ];
+        self.regenerate_layer_mipmaps_from_dirty(
+            doc_id,
+            layer_id,
+            grid,
+            &dirty_lods,
+            cleared_coords,
+            scratch,
+        );
+    }
 
-        let ver = grid.layer_version;
-        for lod_idx in 0..3usize {
-            let target_lod = (lod_idx + 1) as u8;
-            let dirty_coords: Vec<TileCoord> = grid.dirty_lods[lod_idx].drain().collect();
-            for parent_coord in dirty_coords {
-                let cx = parent_coord.tx * 2;
-                let cy = parent_coord.ty * 2;
-                let child_coords = [
-                    TileCoord::new(cx, cy),
-                    TileCoord::new(cx + 1, cy),
-                    TileCoord::new(cx, cy + 1),
-                    TileCoord::new(cx + 1, cy + 1),
-                ];
-                let mut child_slots = [None; 4];
-                let mut any_child = false;
-                for (qi, cc) in child_coords.iter().enumerate() {
-                    let ckey = GpuTileKey {
-                        doc_id: doc_id.to_string(),
-                        layer_id: layer_id.to_string(),
-                        lod: target_lod - 1,
-                        coord: *cc,
-                    };
-                    if let Some(slot) = self.tile_pool.get_slot(&ckey) {
-                        child_slots[qi] = Some(slot);
-                        any_child = true;
-                    }
-                }
-                let pkey = GpuTileKey {
-                    doc_id: doc_id.to_string(),
-                    layer_id: layer_id.to_string(),
-                    lod: target_lod,
-                    coord: parent_coord,
+    /// Read-only-grid variant of [`Self::regenerate_layer_mipmaps`] accepting already-drained
+    /// `dirty_lods` so `documents.write()` can be released BEFORE submitting mipmap GPU work.
+    pub fn regenerate_layer_mipmaps_from_dirty(
+        &mut self,
+        doc_id: &str,
+        layer_id: &str,
+        grid: &SparseLayerGrid,
+        dirty_lods: &[Vec<TileCoord>; 3],
+        cleared_coords: &[TileCoord],
+        scratch: Option<&dyn ScratchBackend>,
+    ) {
+        if !cleared_coords.is_empty() {
+            let doc_key = self.tile_pool.intern_doc(doc_id);
+            let layer_key = self.tile_pool.intern_layer(layer_id);
+            for &coord in cleared_coords {
+                let key = GpuTileKey {
+                    doc_id: doc_key,
+                    layer_id: layer_key,
+                    lod: 0,
+                    coord,
                 };
-                if any_child {
-                    self.tile_pool.generate_mipmap_tile(
-                        &self.device,
-                        &self.queue,
-                        pkey,
-                        child_slots,
-                        ver,
-                    );
-                } else {
-                    self.tile_pool.evict_key(&pkey);
-                }
+                self.tile_pool.evict_key(&key);
             }
         }
+
+        let doc_w = self.doc_width;
+        let doc_h = self.doc_height;
+        regenerate_grid_lods_batched(
+            &self.device,
+            &self.queue,
+            &mut self.tile_pool,
+            doc_id,
+            layer_id,
+            grid,
+            doc_w,
+            doc_h,
+            dirty_lods,
+            true,
+            scratch,
+        );
     }
 
     /// Executes headless document-space GPU flattening directly on DX12 using the warm L1 tile pool.
@@ -1656,6 +1734,16 @@ impl GpuRenderer {
         Ok((w, h, rgba))
     }
 
+    /// O(resident_slots) lazy document metadata sync used by the live render loop under a
+    /// read-only `documents.read()` lock: updates document dimensions and evicts any stale/removed
+    /// resident VRAM keys while deferring actual tile uploads to frustum-culled rendering!
+    pub fn sync_document_lazy(&mut self, doc: &Document) {
+        self.doc_width = doc.dimensions.width.max(1);
+        self.doc_height = doc.dimensions.height.max(1);
+        self.tile_pool.prune_stale_document_keys(doc);
+        self.compositor.invalidate_final_scene_cache();
+    }
+
     /// Synchronizes an entire Rust `Document` into L1 GPU VRAM (`GpuTilePool`):
     /// 1. Ensures active visible LOD 0 tiles and 8-bit masks are uploaded into the L1
     ///    `Rgba16Float` / `R8Unorm` `GpuTilePool` texture arrays.
@@ -1672,6 +1760,7 @@ impl GpuRenderer {
 
         self.tile_pool.begin_frame();
         let doc_id = doc.id.clone();
+        let doc_key = self.tile_pool.intern_doc(&doc_id);
 
         // 1. Upload visible layers' tiles into L1 Rgba16Float atlas + generate dirty compute mipmaps
         let visible_ids: Vec<String> = doc
@@ -1685,12 +1774,13 @@ impl GpuRenderer {
             let Some(layer) = doc.layer_mut(layer_id) else {
                 continue;
             };
+            let layer_key = self.tile_pool.intern_layer(layer_id);
 
             // Upload LOD 0 raster tiles (version-checked; skips unchanged tiles in O(1))
             for (&coord, tile_arc) in &layer.grid.tiles {
                 let key = GpuTileKey {
-                    doc_id: doc_id.clone(),
-                    layer_id: layer_id.clone(),
+                    doc_id: doc_key,
+                    layer_id: layer_key,
                     lod: 0,
                     coord,
                 };
@@ -1703,14 +1793,14 @@ impl GpuRenderer {
             if layer.grid.has_mask && layer.meta.mask_enabled.unwrap_or(true) {
                 for (&coord, mask_arc) in &layer.grid.mask_tiles {
                     let key = GpuTileKey {
-                        doc_id: doc_id.clone(),
-                        layer_id: layer_id.clone(),
+                        doc_id: doc_key,
+                        layer_id: layer_key,
                         lod: 0,
                         coord,
                     };
                     let _ = self
                         .tile_pool
-                        .ensure_mask_uploaded(&self.queue, key, mask_arc, scratch);
+                        .ensure_mask_uploaded(&self.device, &self.queue, key, mask_arc, scratch);
                 }
             }
 
@@ -1718,8 +1808,8 @@ impl GpuRenderer {
             if !layer.grid.impasto_tiles.is_empty() {
                 for (&coord, imp_arc) in &layer.grid.impasto_tiles {
                     let key = GpuTileKey {
-                        doc_id: doc_id.clone(),
-                        layer_id: layer_id.clone(),
+                        doc_id: doc_key,
+                        layer_id: layer_key,
                         lod: 0,
                         coord,
                     };
@@ -1733,52 +1823,27 @@ impl GpuRenderer {
                 }
             }
 
-            // Regenerate dirty GPU compute mipmap pyramid levels LOD 1 -> 2 -> 3
-            let ver = layer.grid.layer_version;
-            for lod_idx in 0..3usize {
-                let target_lod = (lod_idx + 1) as u8;
-                let dirty_coords: Vec<TileCoord> =
-                    layer.grid.dirty_lods[lod_idx].drain().collect();
-                for parent_coord in dirty_coords {
-                    let cx = parent_coord.tx * 2;
-                    let cy = parent_coord.ty * 2;
-                    let child_coords = [
-                        TileCoord::new(cx, cy),
-                        TileCoord::new(cx + 1, cy),
-                        TileCoord::new(cx, cy + 1),
-                        TileCoord::new(cx + 1, cy + 1),
-                    ];
-                    let mut child_slots = [None; 4];
-                    let mut any_child = false;
-                    for (qi, cc) in child_coords.iter().enumerate() {
-                        let ckey = GpuTileKey {
-                            doc_id: doc_id.clone(),
-                            layer_id: layer_id.clone(),
-                            lod: target_lod - 1,
-                            coord: *cc,
-                        };
-                        if let Some(slot) = self.tile_pool.get_slot(&ckey) {
-                            child_slots[qi] = Some(slot);
-                            any_child = true;
-                        }
-                    }
-                    if any_child {
-                        let pkey = GpuTileKey {
-                            doc_id: doc_id.clone(),
-                            layer_id: layer_id.clone(),
-                            lod: target_lod,
-                            coord: parent_coord,
-                        };
-                        self.tile_pool.generate_mipmap_tile(
-                            &self.device,
-                            &self.queue,
-                            pkey,
-                            child_slots,
-                            ver,
-                        );
-                    }
-                }
-            }
+            // Regenerate dirty GPU compute mipmap pyramid levels LOD 1 -> 2 -> 3 in ONE batch submit
+            let doc_w = self.doc_width;
+            let doc_h = self.doc_height;
+            let dirty_lods: [Vec<TileCoord>; 3] = [
+                layer.grid.dirty_lods[0].drain().collect(),
+                layer.grid.dirty_lods[1].drain().collect(),
+                layer.grid.dirty_lods[2].drain().collect(),
+            ];
+            regenerate_grid_lods_batched(
+                &self.device,
+                &self.queue,
+                &mut self.tile_pool,
+                &doc_id,
+                layer_id,
+                &layer.grid,
+                doc_w,
+                doc_h,
+                &dirty_lods,
+                true,
+                scratch,
+            );
         }
 
         doc.dirty_for_render = false;
@@ -1815,19 +1880,22 @@ impl GpuRenderer {
                 surface,
                 config,
                 configured,
+                pending_reconfigure,
                 on_configured,
                 ..
             } => {
-                if *configured && config.width == w && config.height == h {
+                if *configured && !*pending_reconfigure && config.width == w && config.height == h {
                     return;
                 }
                 config.width = w;
                 config.height = h;
                 surface.configure(&self.device, config);
                 *configured = true;
+                *pending_reconfigure = false;
                 // Critical for SurfaceTargetUnsafe::CompositionVisual:
                 // wgpu-hal calls visual.SetContent(swapchain) inside configure(),
                 // and the DirectComposition host must call IDCompositionDevice::Commit().
+                // Any staged DComp offset/clip update is also applied atomically here.
                 (on_configured)();
             }
             OutputTarget::Headless {
@@ -1861,21 +1929,61 @@ impl GpuRenderer {
         }
     }
 
-    pub fn force_reconfigure(&mut self) {
+    /// Marks the swapchain for reconfiguration on the next frame acquire (using the latest
+    /// viewport dimensions rather than stale pre-resize dimensions).
+    pub fn schedule_reconfigure(&mut self) {
+        if let OutputTarget::Surface {
+            pending_reconfigure,
+            ..
+        } = &mut self.output
+        {
+            *pending_reconfigure = true;
+        }
+    }
+
+    /// Commits any staged DirectComposition viewport offset/clip update when swapchain dimensions
+    /// did not change (e.g. dock panel shift or visibility toggle).
+    pub fn commit_surface_viewport(&self) {
+        if let OutputTarget::Surface {
+            configured,
+            on_configured,
+            ..
+        } = &self.output
+        {
+            if *configured {
+                (on_configured)();
+            }
+        }
+    }
+
+    pub fn invalidate_layer_tiles(&mut self, doc_id: &str, layer_id: &str) {
+        self.tile_pool.invalidate_layer(doc_id, layer_id);
+    }
+
+    pub fn trim_compositor_on_idle(&mut self) {
+        self.compositor.trim_on_idle(&self.device);
+    }
+
+    pub fn force_reconfigure(&mut self) -> bool {
         if let OutputTarget::Surface {
             surface,
             config,
             configured,
+            pending_reconfigure,
             on_configured,
             ..
         } = &mut self.output
         {
-            if config.width > 0 && config.height > 0 {
+            // Never prematurely configure the initial placeholder 1x1 surface before
+            // the host reports the real physical viewport cutout dimensions.
+            if *configured && config.width > 0 && config.height > 0 {
                 surface.configure(&self.device, config);
-                *configured = true;
+                *pending_reconfigure = false;
                 (on_configured)();
+                return true;
             }
         }
+        false
     }
 
     pub fn set_document_size(&mut self, width: u32, height: u32) {
@@ -1887,21 +1995,66 @@ impl GpuRenderer {
         }
         self.doc_width = w;
         self.doc_height = h;
-        let (tex, view) = Self::create_doc_texture(&self.device, w, h);
-        self.doc_texture = tex;
-        self.doc_view = view;
-        self.viewport_bind_group = Self::create_viewport_bind_group(
-            &self.device,
-            &self.viewport_bgl,
-            &self.viewport_uniform_buf,
-            &self.doc_view,
-            &self.doc_sampler_linear,
-            &self.doc_sampler_nearest,
-        );
-        self.clear_canvas();
+        // Drop any lazily-allocated legacy PoC canvas so it reallocates only if actually used.
+        self.legacy_doc = None;
+    }
+
+    fn ensure_legacy_doc(&mut self) -> &LegacyDocSurface {
+        let w = self.doc_width.max(1);
+        let h = self.doc_height.max(1);
+        let needs_alloc = self
+            .legacy_doc
+            .as_ref()
+            .is_none_or(|d| d.width != w || d.height != h);
+        if needs_alloc {
+            let (tex, view) = Self::create_doc_texture(&self.device, w, h);
+            let bg = Self::create_viewport_bind_group(
+                &self.device,
+                &self.viewport_bgl,
+                &self.viewport_uniform_buf,
+                &view,
+                &self.doc_sampler_linear,
+                &self.doc_sampler_nearest,
+            );
+            let mut encoder =
+                self.device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("ink-clear-legacy-canvas"),
+                    });
+            {
+                let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("ink-clear-legacy-canvas-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+            }
+            self.queue.submit(Some(encoder.finish()));
+            self.legacy_doc = Some(LegacyDocSurface {
+                _texture: tex,
+                view,
+                viewport_bind_group: bg,
+                width: w,
+                height: h,
+            });
+        }
+        self.legacy_doc.as_ref().expect("legacy_doc ensured")
     }
 
     pub fn clear_canvas(&mut self) {
+        let Some(ref legacy) = self.legacy_doc else {
+            return;
+        };
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1911,7 +2064,7 @@ impl GpuRenderer {
             let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("ink-clear-canvas-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.doc_view,
+                    view: &legacy.view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -1979,6 +2132,51 @@ impl GpuRenderer {
         )
     }
 
+    /// Acquires the swapchain surface texture (blocking on DXGI waitable latency object = 1 / VSync)
+    /// BEFORE the caller performs its final non-blocking drain of pending nav/tablet rings, cutting
+    /// up to 1 full scanout period (8–16.6 ms) of input-to-photon latency!
+    pub fn acquire_frame_target(&mut self, viewport: &ViewportRect) -> Result<AcquiredFrame, RenderOutcome> {
+        if self.device_error_flag.load(Ordering::Acquire) {
+            return Err(RenderOutcome::DeviceLost);
+        }
+        if viewport.width_px == 0 || viewport.height_px == 0 {
+            return Err(RenderOutcome::Skipped);
+        }
+
+        self.resize_surface(viewport.width_px, viewport.height_px);
+        let (vp_w, vp_h) = self.swapchain_size();
+        if vp_w == 0 || vp_h == 0 {
+            return Err(RenderOutcome::Skipped);
+        }
+
+        match &mut self.output {
+            OutputTarget::Surface {
+                surface,
+                configured,
+                pending_reconfigure,
+                ..
+            } => {
+                if !*configured {
+                    return Err(RenderOutcome::Skipped);
+                }
+                match surface.get_current_texture() {
+                    wgpu::CurrentSurfaceTexture::Success(tex) => Ok(AcquiredFrame::Surface(tex)),
+                    wgpu::CurrentSurfaceTexture::Suboptimal(tex) => {
+                        // Present `tex` cleanly this frame AND schedule a reconfigure for the next frame.
+                        *pending_reconfigure = true;
+                        Ok(AcquiredFrame::Surface(tex))
+                    }
+                    wgpu::CurrentSurfaceTexture::Timeout
+                    | wgpu::CurrentSurfaceTexture::Occluded => Err(RenderOutcome::Skipped),
+                    wgpu::CurrentSurfaceTexture::Outdated => Err(RenderOutcome::NeedsReconfigure),
+                    wgpu::CurrentSurfaceTexture::Lost
+                    | wgpu::CurrentSurfaceTexture::Validation => Err(RenderOutcome::DeviceLost),
+                }
+            }
+            OutputTarget::Headless { .. } => Ok(AcquiredFrame::Headless),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn render_document_frame_with_brush(
         &mut self,
@@ -1996,43 +2194,62 @@ impl GpuRenderer {
         cursor_local_phys: Option<(f32, f32)>,
         cursor_suppressed: bool,
     ) -> RenderOutcome {
-        if viewport.width_px == 0 || viewport.height_px == 0 {
-            return RenderOutcome::Skipped;
-        }
+        let acquired = match self.acquire_frame_target(viewport) {
+            Ok(frame) => frame,
+            Err(outcome) => return outcome,
+        };
+        self.render_document_frame_into_acquired(
+            acquired,
+            doc,
+            scratch,
+            display,
+            viewport,
+            camera,
+            pending_dabs,
+            dabs_are_eraser,
+            stroke_active,
+            false,
+            predicted_dabs,
+            dirty_doc_bounds,
+            cursor_cfg,
+            cursor_local_phys,
+            cursor_suppressed,
+        )
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_document_frame_into_acquired(
+        &mut self,
+        acquired: AcquiredFrame,
+        doc: &Document,
+        scratch: Option<&dyn ScratchBackend>,
+        display: &CompositorDisplayConfig,
+        viewport: &ViewportRect,
+        camera: &CameraState,
+        pending_dabs: &[DabInstance],
+        dabs_are_eraser: bool,
+        stroke_active: bool,
+        is_mask_stroke: bool,
+        predicted_dabs: &[GpuBrushDab],
+        dirty_doc_bounds: Option<DocBounds>,
+        cursor_cfg: &CursorConfig,
+        cursor_local_phys: Option<(f32, f32)>,
+        cursor_suppressed: bool,
+    ) -> RenderOutcome {
+        if self.device_error_flag.load(Ordering::Acquire) {
+            return RenderOutcome::DeviceLost;
+        }
         self.doc_width = doc.dimensions.width.max(1);
         self.doc_height = doc.dimensions.height.max(1);
-        self.resize_surface(viewport.width_px, viewport.height_px);
 
         let (vp_w, vp_h) = self.swapchain_size();
         if vp_w == 0 || vp_h == 0 {
             return RenderOutcome::Skipped;
         }
 
-        let acquired_surface_tex = match &self.output {
-            OutputTarget::Surface {
-                surface,
-                configured,
-                ..
-            } => {
-                if !*configured {
-                    return RenderOutcome::NeedsReconfigure;
-                }
-                match surface.get_current_texture() {
-                    wgpu::CurrentSurfaceTexture::Success(tex)
-                    | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => Some(tex),
-                    wgpu::CurrentSurfaceTexture::Timeout
-                    | wgpu::CurrentSurfaceTexture::Occluded => return RenderOutcome::Skipped,
-                    wgpu::CurrentSurfaceTexture::Outdated => {
-                        return RenderOutcome::NeedsReconfigure;
-                    }
-                    wgpu::CurrentSurfaceTexture::Lost
-                    | wgpu::CurrentSurfaceTexture::Validation => {
-                        return RenderOutcome::DeviceLost;
-                    }
-                }
-            }
-            OutputTarget::Headless { .. } => None,
+        let acquired_surface_tex = match acquired {
+            AcquiredFrame::Surface(tex) => Some(tex),
+            AcquiredFrame::Headless => None,
         };
 
         let surface_view_owned;
@@ -2047,16 +2264,27 @@ impl GpuRenderer {
             _ => return RenderOutcome::Skipped,
         };
 
+        let dpr = viewport.safe_dpr();
+
+        // Combine selection projection, compositor passes, marching ants, and GPU brush cursor
+        // into ONE CommandEncoder + ONE queue.submit per frame (total <= 2 submits on live strokes)!
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("ink-viewport-frame-encoder"),
+            });
+
         // Project sparse R8Unorm selection mask into viewport space before compositor so live strokes
         // clip accurately to the active selection, then draw floating pixels & GPU Marching Ants after!
-        self.selection_overlay.project_viewport_mask(
+        self.selection_overlay.encode_viewport_mask(
             &self.device,
             &self.queue,
+            &mut encoder,
             doc.selection.as_ref(),
             camera,
             vp_w,
             vp_h,
-            viewport.safe_dpr(),
+            dpr,
         );
 
         let sel_vp_view =
@@ -2074,6 +2302,7 @@ impl GpuRenderer {
                 dirty_doc_bounds,
                 live_impasto: None,
                 selection_vp_mask: sel_vp_view,
+                is_mask_stroke,
             })
         } else {
             None
@@ -2104,9 +2333,10 @@ impl GpuRenderer {
             None
         };
 
-        self.compositor.render_viewport_frame_full(
+        self.compositor.encode_viewport_frame_full(
             &self.device,
             &self.queue,
+            &mut encoder,
             &mut self.tile_pool,
             doc,
             scratch,
@@ -2114,7 +2344,7 @@ impl GpuRenderer {
             camera,
             vp_w,
             vp_h,
-            viewport.safe_dpr(),
+            dpr,
             pending_dabs,
             dabs_are_eraser,
             stroke_active,
@@ -2123,13 +2353,12 @@ impl GpuRenderer {
             target_view,
         );
 
-        let dpr = viewport.safe_dpr();
-
-        // Phase 6: Interactive GPU 5-Mode Transform/Warp live preview
+        // Phase 6: Interactive GPU 5-Mode Transform/Warp live preview (unified into frame encoder!)
         if self.transform_engine.is_active() {
-            self.transform_engine.render_preview(
+            self.transform_engine.encode_preview(
                 &self.device,
                 &self.queue,
+                &mut encoder,
                 camera,
                 vp_w,
                 vp_h,
@@ -2138,11 +2367,11 @@ impl GpuRenderer {
             );
         }
 
-        // Phase 6: Live GPU Gradient / Shape / Filter / Tonal preview overlay
+        // Phase 6: Live GPU Gradient / Shape / Filter / Tonal preview overlay (unified into frame encoder!)
         if self.tool_preview.is_active() {
-            self.tool_preview.render(
-                &self.device,
+            self.tool_preview.encode(
                 &self.queue,
+                &mut encoder,
                 self.doc_width,
                 self.doc_height,
                 camera,
@@ -2153,11 +2382,12 @@ impl GpuRenderer {
             );
         }
 
-        // Phase 6: Multiplayer remote collaborator live GPU draft layers
+        // Phase 6: Multiplayer remote collaborator live GPU draft layers (unified into frame encoder!)
         if self.remote_drafts.has_active_drafts() {
-            self.remote_drafts.render_drafts(
+            self.remote_drafts.encode_drafts(
                 &self.device,
                 &self.queue,
+                &mut encoder,
                 self.doc_width,
                 self.doc_height,
                 camera,
@@ -2171,9 +2401,10 @@ impl GpuRenderer {
         // Phase 6: Floating selection pixels + animated display-resolution GPU Marching Ants
         if self.selection_overlay.is_active() {
             let ants_time = self.ants_start_instant.elapsed().as_secs_f32();
-            self.selection_overlay.render_floating_and_ants(
+            self.selection_overlay.encode_floating_and_ants(
                 &self.device,
                 &self.queue,
+                &mut encoder,
                 doc.selection.as_ref(),
                 camera,
                 vp_w,
@@ -2215,11 +2446,6 @@ impl GpuRenderer {
                 bytemuck::bytes_of(&cursor_uniforms),
             );
 
-            let mut encoder = self
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("ink-cursor-overlay-encoder"),
-                });
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("ink-cursor-overlay-pass"),
@@ -2241,8 +2467,10 @@ impl GpuRenderer {
                 pass.set_bind_group(0, &self.cursor_bind_group, &[]);
                 pass.draw(0..6, 0..1);
             }
-            self.queue.submit(Some(encoder.finish()));
         }
+
+        // Submit the entire frame (selection + compositor + transform/tool/collab overlays + ants + cursor) in ONE submit!
+        self.queue.submit(Some(encoder.finish()));
 
         if let Some(frame) = acquired_surface_tex {
             self.queue.present(frame);
@@ -2267,13 +2495,41 @@ impl GpuRenderer {
         cursor_local_phys: Option<(f32, f32)>,
         cursor_suppressed: bool,
     ) -> RenderOutcome {
-        if viewport.width_px == 0 || viewport.height_px == 0 {
-            return RenderOutcome::Skipped;
+        let acquired = match self.acquire_frame_target(viewport) {
+            Ok(frame) => frame,
+            Err(outcome) => return outcome,
+        };
+        self.render_frame_into_acquired(
+            acquired,
+            viewport,
+            camera,
+            show_checkerboard,
+            matte_color,
+            pending_dabs,
+            dabs_are_eraser,
+            cursor_cfg,
+            cursor_local_phys,
+            cursor_suppressed,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_frame_into_acquired(
+        &mut self,
+        acquired: AcquiredFrame,
+        viewport: &ViewportRect,
+        camera: &CameraState,
+        show_checkerboard: bool,
+        matte_color: [f32; 4],
+        pending_dabs: &[DabInstance],
+        dabs_are_eraser: bool,
+        cursor_cfg: &CursorConfig,
+        cursor_local_phys: Option<(f32, f32)>,
+        cursor_suppressed: bool,
+    ) -> RenderOutcome {
+        if self.device_error_flag.load(Ordering::Acquire) {
+            return RenderOutcome::DeviceLost;
         }
-
-        // Ensure swapchain matches physical viewport cutout bounds
-        self.resize_surface(viewport.width_px, viewport.height_px);
-
         let (vp_w, vp_h) = self.swapchain_size();
         if vp_w == 0 || vp_h == 0 {
             return RenderOutcome::Skipped;
@@ -2343,31 +2599,12 @@ impl GpuRenderer {
             bytemuck::bytes_of(&cursor_uniforms),
         );
 
-        // Acquire swapchain frame (waits on DXGI waitable latency object = 1)
-        let acquired_surface_tex = match &self.output {
-            OutputTarget::Surface {
-                surface,
-                configured,
-                ..
-            } => {
-                if !*configured {
-                    return RenderOutcome::NeedsReconfigure;
-                }
-                match surface.get_current_texture() {
-                    wgpu::CurrentSurfaceTexture::Success(tex)
-                    | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => Some(tex),
-                    wgpu::CurrentSurfaceTexture::Timeout
-                    | wgpu::CurrentSurfaceTexture::Occluded => return RenderOutcome::Skipped,
-                    wgpu::CurrentSurfaceTexture::Outdated => {
-                        return RenderOutcome::NeedsReconfigure;
-                    }
-                    wgpu::CurrentSurfaceTexture::Lost
-                    | wgpu::CurrentSurfaceTexture::Validation => {
-                        return RenderOutcome::DeviceLost;
-                    }
-                }
-            }
-            OutputTarget::Headless { .. } => None,
+        // Lazily allocate the Phase 1 PoC fallback doc texture only when this legacy path runs
+        self.ensure_legacy_doc();
+
+        let acquired_surface_tex = match acquired {
+            AcquiredFrame::Surface(tex) => Some(tex),
+            AcquiredFrame::Headless => None,
         };
 
         let surface_view_owned;
@@ -2382,6 +2619,8 @@ impl GpuRenderer {
             _ => return RenderOutcome::Skipped,
         };
 
+        let legacy = self.legacy_doc.as_ref().expect("legacy_doc ensured");
+
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -2393,7 +2632,7 @@ impl GpuRenderer {
             let mut dab_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("ink-dab-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.doc_view,
+                    view: &legacy.view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -2441,7 +2680,7 @@ impl GpuRenderer {
             });
 
             pass.set_pipeline(&self.viewport_pipeline);
-            pass.set_bind_group(0, &self.viewport_bind_group, &[]);
+            pass.set_bind_group(0, &legacy.viewport_bind_group, &[]);
             pass.draw(0..3, 0..1);
 
             if show_cursor {
@@ -2460,7 +2699,7 @@ impl GpuRenderer {
         }
 
         // Keep references alive through instance/adapter fields
-        let _ = (&self.instance, &self.adapter, &self.doc_texture);
+        let _ = (&self.instance, &self.adapter);
 
         RenderOutcome::Presented
     }

@@ -407,6 +407,7 @@ export const PerspectiveRulerOverlay: React.FC<PerspectiveRulerOverlayProps> = (
         <>
           {/* Horizon Line / Eye Level Pill Handle in Canvas Center */}
           <div
+            data-native-occluder="true"
             onPointerDown={startHorizonDrag}
             title={t('Drag vertically to adjust Eye Level height')}
             className="pointer-events-auto absolute -translate-x-1/2 -translate-y-1/2 cursor-ns-resize z-30 group"
@@ -448,6 +449,7 @@ export const PerspectiveRulerOverlay: React.FC<PerspectiveRulerOverlayProps> = (
               return (
                 <div
                   key={`handle-vp-${vp.id}`}
+                  data-native-occluder="true"
                   onPointerDown={(e) => startVpDrag(e, vp.id)}
                   title={t('Drag {label} Vanishing Point', { label: localizedVpLabel })}
                   className="pointer-events-auto absolute -translate-x-1/2 -translate-y-1/2 cursor-grab active:cursor-grabbing z-30"
@@ -477,6 +479,7 @@ export const PerspectiveRulerOverlay: React.FC<PerspectiveRulerOverlayProps> = (
               return (
                 <div
                   key={`edge-vp-${vp.id}`}
+                  data-native-occluder="true"
                   onPointerDown={(e) => startVpDrag(e, vp.id)}
                   title={t('Drag to reposition {label} ({dist}px off-screen)', {
                     label: localizedVpLabel,
@@ -500,6 +503,8 @@ export const PerspectiveRulerOverlay: React.FC<PerspectiveRulerOverlayProps> = (
 
       {/* Floating Perspective Ruler Toolbar */}
       <div
+        data-native-occluder="true"
+        onPointerDown={(e) => e.stopPropagation()}
         className="pointer-events-auto absolute top-3 right-4 z-40 bg-ui-floating border border-ui-default rounded-ui-md shadow-ui-floating p-1 flex items-center space-x-1 text-[11px] text-ui-primary select-none"
       >
         {/* Toggle Ruler Visibility */}

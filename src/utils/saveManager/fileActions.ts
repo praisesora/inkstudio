@@ -4,6 +4,7 @@ import { buildInkStudioXmpMetadata, sanitizeWorkTimeMs } from '../artworkTimeTra
 import {
   exportNativeDocumentImage,
   saveNativeInkDocument,
+  syncNativeDocumentMeta,
 } from '../nativeEngineBridge';
 import {
   ExportImageOptions,
@@ -289,6 +290,14 @@ export async function promptSaveAs(
         let previewDataUrl: string | undefined;
 
         if (normalized.extension === PRIMARY_PROJECT_EXTENSION && data.tabId) {
+          await syncNativeDocumentMeta(data.tabId, {
+            name: normalized.stem,
+            perspectiveRuler: data.perspectiveRuler ?? null,
+            straightRuler: data.straightRuler ?? null,
+            animationTimeline: data.animationTimeline ?? null,
+            timelapse: data.timelapse ?? null,
+            workTimeMs: data.workTimeMs,
+          }).catch((err) => console.warn('[SaveManager] Failed to sync doc meta before save:', err));
           const nativeSave = await saveNativeInkDocument(data.tabId, chosenPath);
           bytesWritten = nativeSave.bytesWritten;
           previewDataUrl = nativeSave.previewDataUrl ?? undefined;
@@ -372,6 +381,14 @@ export async function saveToExistingHandle(
   const targetExt = normalizeExtension(fileInfo.extension, PRIMARY_PROJECT_EXTENSION);
 
   if (targetExt === PRIMARY_PROJECT_EXTENSION && data.tabId) {
+    await syncNativeDocumentMeta(data.tabId, {
+      name: cleanStem,
+      perspectiveRuler: data.perspectiveRuler ?? null,
+      straightRuler: data.straightRuler ?? null,
+      animationTimeline: data.animationTimeline ?? null,
+      timelapse: data.timelapse ?? null,
+      workTimeMs: data.workTimeMs,
+    }).catch((err) => console.warn('[SaveManager] Failed to sync doc meta before save:', err));
     const nativeSave = await saveNativeInkDocument(data.tabId, fileInfo.path!);
     recoveryService.markCleanSaved(data.tabId).catch(console.warn);
     return {

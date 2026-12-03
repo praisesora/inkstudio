@@ -35,6 +35,12 @@ mod phase4_tests;
 mod phase5_tests;
 #[cfg(test)]
 mod phase6_tests;
+#[cfg(test)]
+mod regression_dx12_tests;
+#[cfg(test)]
+mod brush_parity_dx12_tests;
+#[cfg(test)]
+mod audit_regression_tests;
 
 pub use camera::{
     clamp_zoom, compute_smooth_rotation_delta, doc_to_viewport_css, viewport_css_to_doc,
@@ -49,7 +55,7 @@ pub use document::{
     DocumentManager, DocumentMetaSnapshot, ExpressionColor, LayerColorLabel, LayerId, LayerNode,
     LayerNodeMeta, LayerPropsPatch, LayerType, ToneDensityType, ToneDotShape,
 };
-pub use engine::{EngineConfig, EngineHandle};
+pub use engine::{EngineConfig, EngineHandle, EnginePerfSnapshot};
 pub use history::{
     AppliedHistoryChange, CanvasResizeDelta, HistoryEntry, HistoryItemMeta, HistoryStack,
     HistoryStateSnapshot, LayerTreeMutation, SelectiveUndoOutcome,
@@ -88,6 +94,15 @@ pub use types::{
     SurfaceTarget, ThumbnailUpdate, UiRect, ViewportRect, WheelNavMode,
 };
 
+/// Serializes DX12 GPU test device allocations across all test modules so default parallel
+/// `cargo test --workspace` never oversubscribes integrated GPU VRAM (e.g. Intel Iris Xe).
+#[cfg(test)]
+pub(crate) fn lock_dx12_test() -> std::sync::MutexGuard<'static, ()> {
+    static DX12_TEST_LOCK: std::sync::LazyLock<std::sync::Mutex<()>> =
+        std::sync::LazyLock::new(|| std::sync::Mutex::new(()));
+    DX12_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -95,6 +110,7 @@ mod tests {
 
     #[test]
     fn test_headless_dx12_engine_vertical_slice_stroke_and_camera() {
+        let _dx12_guard = crate::lock_dx12_test();
         let (handle, mut producers) = match EngineHandle::spawn(
             SurfaceTarget::Headless {
                 width: 320,

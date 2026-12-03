@@ -72,6 +72,7 @@ export interface SaveDocumentData {
   isLayerEffectivelyVisible: (layer: LayerItem) => boolean;
   tabId?: string;
   perspectiveRuler?: PerspectiveRuler | null;
+  straightRuler?: unknown;
   animationTimeline?: AnimationTimeline | null;
   timelapse?: InkTimelapseMetadata | null;
   /** Legacy embedded frames (only written if `embedTimelapseFrames` is explicitly true). */

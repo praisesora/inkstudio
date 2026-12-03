@@ -24,8 +24,9 @@
 
 use crate::brush::{
     BristleProfilePreset, BristleSettings, BrushRenderMode, BrushTextureKind, CspDualBrushConfig,
-    CspSensorConfig, CspSubTipOrder, CspTipFlipMode, DualBrushCompositeMode, ImpastoSettings,
-    NativeBrushConfig, NaturalMixingMode, NaturalPaintSettings, RibbonRepeatMode, StrokeDabEmitter,
+    CspPaperTextureMode, CspSensorConfig, CspSubTipOrder, CspTipFlipMode, DualBrushCompositeMode,
+    ImpastoSettings, NativeBrushConfig, NaturalMixingMode, NaturalPaintSettings, RibbonRepeatMode,
+    StrokeDabEmitter,
 };
 use crate::clock;
 use crate::compositor::{CompositorDisplayConfig, FlattenOptions};
@@ -419,6 +420,7 @@ fn test_p5_kubelka_munk_and_oklab_pigment_mixing() {
 
 #[test]
 fn test_p5_gpu_zero_readback_pickup_ground_mix_and_all_4_modes() {
+    let _dx12_guard = crate::lock_dx12_test();
     let Some(mut renderer) = make_headless_renderer(256, 256, 512, 512) else {
         return;
     };
@@ -547,6 +549,7 @@ fn test_p5_gpu_zero_readback_pickup_ground_mix_and_all_4_modes() {
 
 #[test]
 fn test_p5_gpu_spatial_bristle_mixing_depletion_autoclean_and_profiles() {
+    let _dx12_guard = crate::lock_dx12_test();
     let profiles = [
         BristleProfilePreset::Round,
         BristleProfilePreset::Flat,
@@ -662,6 +665,7 @@ fn test_p5_gpu_spatial_bristle_mixing_depletion_autoclean_and_profiles() {
 
 #[test]
 fn test_p5_gpu_dry_brush_valley_skipping_and_watercolor_granulation() {
+    let _dx12_guard = crate::lock_dx12_test();
     let Some(mut renderer) = make_headless_renderer(256, 256, 512, 512) else {
         return;
     };
@@ -739,6 +743,7 @@ fn test_p5_gpu_dry_brush_valley_skipping_and_watercolor_granulation() {
 
 #[test]
 fn test_p5_ribbon_uv_continuity_anti_bowtie_and_gpu_raster() {
+    let _dx12_guard = crate::lock_dx12_test();
     let mut brush = NativeBrushConfig {
         fg_color: [0.15, 0.25, 0.85],
         bg_color: [0.95, 0.75, 0.15],
@@ -895,6 +900,7 @@ fn test_p5_ribbon_uv_continuity_anti_bowtie_and_gpu_raster() {
 
 #[test]
 fn test_p5_gpu_impasto_r16f_cow_undo_ink_roundtrip_and_live_relief_lighting() {
+    let _dx12_guard = crate::lock_dx12_test();
     let (handle, mut producers) = match EngineHandle::spawn(
         SurfaceTarget::Headless {
             width: 512,
@@ -952,7 +958,8 @@ fn test_p5_gpu_impasto_r16f_cow_undo_ink_roundtrip_and_live_relief_lighting() {
     handle.send_command(EngineCommand::SetFullBrushConfig(Box::new(oil_brush)));
 
     // Paint a vertical oil impasto ridge down center (x=256, y=90..420) via lock-free SPSC ring!
-    let now = clock::now_ms();
+    // Use a fixed base timestamp so `stroke_seed` (and bristle clump geometry) is deterministic.
+    let now = 1000.0;
     let steps = 26usize;
     let mut samples = Vec::with_capacity(steps + 1);
     for i in 0..=steps {
@@ -1123,6 +1130,7 @@ fn test_p5_gpu_impasto_r16f_cow_undo_ink_roundtrip_and_live_relief_lighting() {
 
 #[test]
 fn test_p5_native_mask_mode_stroke_and_gpu_brush_preview() {
+    let _dx12_guard = crate::lock_dx12_test();
     let (handle, mut producers) = match EngineHandle::spawn(
         SurfaceTarget::Headless {
             width: 256,
@@ -1300,6 +1308,7 @@ fn test_p5_native_mask_mode_stroke_and_gpu_brush_preview() {
 
 #[test]
 fn test_benchmark_4k_250px_impasto_and_wet_filbert() {
+    let _dx12_guard = crate::lock_dx12_test();
     let Some(mut renderer) = make_headless_renderer(1280, 720, 4096, 4096) else {
         return;
     };
@@ -1464,5 +1473,992 @@ fn test_benchmark_4k_250px_impasto_and_wet_filbert() {
         1000.0 / avg_oil_ms.max(0.01),
         filb_batch.color_tiles.len(),
         1000.0 / avg_filb_ms.max(0.01),
+    );
+}
+
+// ============================================================================
+// 9. ColorMixingStamp Sub-Rect Perf Benchmark & Full CSP/Moko.art Parity Suite
+// ============================================================================
+
+#[test]
+fn test_p5_color_mixing_stamp_subrect_perf_and_csp_parity() {
+    let _dx12_guard = crate::lock_dx12_test();
+    let Some(mut renderer) = make_headless_renderer(512, 512, 512, 512) else {
+        return;
+    };
+
+    // Helper: emit primary (+ optional dual-brush secondary) dabs along a straight line
+    let emit_line_dabs = |renderer: &mut GpuRenderer,
+                          brush: &NativeBrushConfig,
+                          x0: f64,
+                          y0: f64,
+                          x1: f64,
+                          y1: f64,
+                          seed: u64|
+     -> (Vec<crate::brush::GpuBrushDab>, Vec<crate::brush::GpuBrushDab>, [f32; 2]) {
+        let metrics = renderer.resolve_brush_tip_metrics(brush);
+        let mut emitter = StrokeDabEmitter::new(brush.clone(), seed, metrics.0, metrics.1);
+        let mut sec_emitter = brush.build_secondary_brush_config().map(|sc| {
+            let sm = renderer.resolve_brush_tip_metrics(&sc);
+            StrokeDabEmitter::new(sc, seed ^ 0xA5A5_5A5A, sm.0, sm.1)
+        });
+        let pts = make_line_points(x0, y0, x1, y1, 24, brush.size, 0.9);
+        let mut p_dabs = Vec::with_capacity(256);
+        let mut s_dabs = Vec::with_capacity(256);
+        emitter.emit_initial_point(&pts[0], None, 0.0, &mut p_dabs);
+        if let Some(ref mut se) = sec_emitter {
+            se.emit_initial_point(&pts[0], None, 0.0, &mut s_dabs);
+        }
+        for i in 1..pts.len() {
+            let p0 = pts[i.saturating_sub(2)];
+            let p1 = pts[i - 1];
+            let p2 = pts[i];
+            let p3 = pts[(i + 1).min(pts.len() - 1)];
+            let seg = centripetal_catmull_rom_to_bezier(p0, p1, p2, p3, 0.5);
+            emitter.emit_segment(&seg, None, 0.0, &mut p_dabs);
+            if let Some(ref mut se) = sec_emitter {
+                se.emit_segment(&seg, None, 0.0, &mut s_dabs);
+            }
+        }
+        (p_dabs, s_dabs, emitter.stroke_grain_offset)
+    };
+
+    // ------------------------------------------------------------------------
+    // 1 & 2. Fast 300px oil-flat-alla-prima (size=48, spacing=0.05) sub-rect
+    //        efficiency + Blue + Yellow subtractive KM Green + zero BG churn
+    // ------------------------------------------------------------------------
+    let mut doc = make_doc("p5-cmix-subrect-bench", 512, 512);
+    let layer_id = doc.layers[0].meta.id.clone();
+    fill_layer_rect(&mut doc, &layer_id, 40, 180, 400, 140, [0, 45, 215, 255]);
+    let _ = renderer.sync_document(&mut doc, None);
+
+    let oil_brush = NativeBrushConfig {
+        fg_color: [1.0, 0.90, 0.0],
+        size: 48.0,
+        min_size_factor: 0.35,
+        opacity: 1.0,
+        flow: 0.95,
+        brush_density: 0.92,
+        hardness: 0.85,
+        spacing: 0.05,
+        preset_key: Some("oil-flat-alla-prima".to_string()),
+        render_mode: BrushRenderMode::Stamp,
+        color_mixing: true,
+        perceptual_mixing: true,
+        amount_of_paint: 0.52,
+        density_of_paint: 0.90,
+        color_stretch: 0.72,
+        mixing_mode: NaturalMixingMode::Blend,
+        ..NativeBrushConfig::default()
+    };
+    assert!(oil_brush.is_color_mixing_stamp_brush());
+
+    let (dabs_300, _, grain_off) = emit_line_dabs(&mut renderer, &oil_brush, 80.0, 250.0, 380.0, 250.0, 1001);
+    assert!(
+        dabs_300.len() >= 100,
+        "300px stroke at size=48, spacing=0.05 should emit >= 100 raw dabs, got {}",
+        dabs_300.len()
+    );
+
+    renderer.begin_natural_paint_stroke(&doc.id, &layer_id, 512, 512, oil_brush.clone());
+    renderer.set_natural_paint_stroke_rand_offset(grain_off);
+    let layer_snap = doc.layer(&layer_id).cloned().unwrap();
+
+    let t0 = Instant::now();
+    let _ = renderer.dispatch_color_mixing_dabs(&doc, &layer_snap, &dabs_300, None);
+    let subrect_px = renderer.brush_engine().natural_paint.cmix_last_batch_subrect_pixels;
+    let full_tile_px = renderer.brush_engine().natural_paint.cmix_last_batch_full_tile_pixels;
+    let dispatched_dabs = renderer.brush_engine().natural_paint.cmix_last_batch_dispatched_dabs;
+    let bg_rebuilds_after_first = renderer.brush_engine().natural_paint.cmix_bind_group_rebuilds;
+
+    // Dispatch a second batch on the same stroke to verify ZERO BindGroup rebuild churn
+    let (dabs_next, _, _) = emit_line_dabs(&mut renderer, &oil_brush, 380.0, 250.0, 420.0, 250.0, 1002);
+    let _ = renderer.dispatch_color_mixing_dabs(&doc, &layer_snap, &dabs_next, None);
+    let bg_rebuilds_after_second = renderer.brush_engine().natural_paint.cmix_bind_group_rebuilds;
+    let batch_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let batch = renderer
+        .commit_natural_paint_to_layer()
+        .expect("commit oil-flat-alla-prima stroke");
+    let empty_snap = HashMap::new();
+    let _ = doc
+        .layer_mut(&layer_id)
+        .unwrap()
+        .grid
+        .apply_gpu_committed_tiles(&layer_id, batch.color_tiles, &empty_snap, 128);
+
+    let area_ratio = subrect_px as f64 / full_tile_px.max(1) as f64;
+    println!(
+        "\n[COLOR-MIXING SUB-RECT BENCHMARK — Adapter: {}]\n\
+         - oil-flat-alla-prima (300px, size=48, spacing=0.05): raw_dabs={}, dispatched_dabs={}, \
+         subrect_ratio={:.2}% ({subrect_px}/{full_tile_px} px), bg_rebuilds={}->{}, elapsed={batch_ms:.2}ms",
+        renderer.adapter_name(),
+        dabs_300.len(),
+        dispatched_dabs,
+        area_ratio * 100.0,
+        bg_rebuilds_after_first,
+        bg_rebuilds_after_second,
+    );
+
+    assert!(
+        area_ratio < 0.15,
+        "Sub-rect dispatch & copy area must be < 15% of full-tile area! got {:.2}% ({subrect_px}/{full_tile_px})",
+        area_ratio * 100.0
+    );
+    assert!(
+        dispatched_dabs < dabs_300.len(),
+        "Adaptive micro-step coalescing must reduce dense >32-dab frame passes ({dispatched_dabs} vs {})",
+        dabs_300.len()
+    );
+    assert_eq!(
+        bg_rebuilds_after_first, bg_rebuilds_after_second,
+        "Consecutive ColorMixingStamp frames must allocate ZERO new BindGroups!"
+    );
+
+    let (rgb_mix, a_mix, _) = sample_region_mean_rgba(&doc, &layer_id, 130, 240, 320, 260);
+    assert!(a_mix > 0.85, "Mixed stroke must be opaque: a={a_mix}");
+    assert!(
+        rgb_mix[1] > rgb_mix[0] + 0.04 && rgb_mix[1] > rgb_mix[2] && rgb_mix[1] > 0.35,
+        "Fast per-pixel KM Blue+Yellow must produce vivid Green! got={rgb_mix:?}"
+    );
+
+    // ------------------------------------------------------------------------
+    // 3. Zero dark-halo artifact on transparent edges during live strokes
+    //    (SPARSE_STROKE_PROJECT_WGSL halo-free premultiplied 2x2 bilinear)
+    // ------------------------------------------------------------------------
+    let mut doc_halo = make_doc("p5-cmix-halo", 512, 512);
+    let bg_id = doc_halo.layers[0].meta.id.clone();
+    fill_layer_rect(&mut doc_halo, &bg_id, 0, 0, 512, 512, [255, 255, 255, 255]);
+    let _ = doc_halo.add_layer(LayerNodeMeta::new_raster("top-halo", "Top"), Some(0), true, false);
+    let top_id = "top-halo".to_string();
+    doc_halo.active_layer_id = Some(top_id.clone());
+    let _ = renderer.sync_document(&mut doc_halo, None);
+
+    let mut bright_yellow = oil_brush.clone();
+    bright_yellow.fg_color = [1.0, 0.96, 0.0];
+    bright_yellow.size = 44.0;
+    bright_yellow.spacing = 0.12;
+    bright_yellow.hardness = 0.7;
+    bright_yellow.amount_of_paint = 0.95;
+    let (halo_dabs, _, halo_off) =
+        emit_line_dabs(&mut renderer, &bright_yellow, 140.0, 256.0, 360.0, 256.0, 2001);
+
+    renderer.begin_natural_paint_stroke(&doc_halo.id, &top_id, 512, 512, bright_yellow);
+    renderer.set_natural_paint_stroke_rand_offset(halo_off);
+    let top_snap = doc_halo.layer(&top_id).cloned().unwrap();
+    let _ = renderer.dispatch_color_mixing_dabs(&doc_halo, &top_snap, &halo_dabs, None);
+
+    // Render live viewport at fractional zoom (1.37x) to exercise bilinear sampling across edges!
+    let vp = ViewportRect {
+        x_px: 0,
+        y_px: 0,
+        width_px: 512,
+        height_px: 512,
+        dpr: 1.0,
+    };
+    let cam = CameraState {
+        pan_x: 256.3,
+        pan_y: 256.4,
+        zoom: 1.37,
+        rotation: 0.0,
+        flip_x: false,
+        flip_y: false,
+    };
+    let display = CompositorDisplayConfig::default();
+    let cursor_cfg = CursorConfig::default();
+    renderer.render_document_frame_with_brush(
+        &doc_halo,
+        None,
+        &display,
+        &vp,
+        &cam,
+        &[],
+        false,
+        true,
+        &[],
+        None,
+        &cursor_cfg,
+        None,
+        true,
+    );
+    let (rw, rh, fb_rgba) = renderer
+        .readback_headless_rgba8()
+        .expect("readback live viewport framebuffer");
+    assert_eq!((rw, rh), (512, 512));
+
+    // Every pixel in the live yellow-over-white stroke region must stay bright (ZERO dark edge halo!)
+    let mut min_r = 255u8;
+    let mut min_g = 255u8;
+    let mut yellow_edge_pixels = 0usize;
+    for y in 200..312usize {
+        for x in 140..372usize {
+            let off = (y * 512 + x) * 4;
+            let r = fb_rgba[off];
+            let g = fb_rgba[off + 1];
+            let b = fb_rgba[off + 2];
+            if b < 245 && b > 20 {
+                yellow_edge_pixels += 1;
+                min_r = min_r.min(r);
+                min_g = min_g.min(g);
+            }
+        }
+    }
+    let _ = renderer.commit_natural_paint_to_layer();
+    assert!(
+        yellow_edge_pixels > 50,
+        "Expected anti-aliased edge pixels in live stroke viewport, found {yellow_edge_pixels}"
+    );
+    assert!(
+        min_r >= 230 && min_g >= 220,
+        "Live ColorMixingStamp stroke had dark premultiplied alpha halo on transparent edge! min_r={min_r}, min_g={min_g} (expected >= 230, 220)"
+    );
+
+    // ------------------------------------------------------------------------
+    // 4. Paper Texture Mode = Compare vs Multiply AND Dual Brush = true vs false
+    // ------------------------------------------------------------------------
+    let run_cmix_variant =
+        |renderer: &mut GpuRenderer, name: &str, brush: &NativeBrushConfig| -> Vec<u8> {
+            let mut d = make_doc(name, 512, 512);
+            let lid = d.layers[0].meta.id.clone();
+            let _ = renderer.sync_document(&mut d, None);
+            let (pd, sd, goff) =
+                emit_line_dabs(renderer, brush, 90.0, 256.0, 380.0, 256.0, 3001);
+            renderer.begin_natural_paint_stroke(&d.id, &lid, 512, 512, brush.clone());
+            renderer.set_natural_paint_stroke_rand_offset(goff);
+            let lsnap = d.layer(&lid).cloned().unwrap();
+            let _ = renderer.dispatch_color_mixing_dabs_with_secondary(&d, &lsnap, &pd, &sd, None);
+            let b = renderer
+                .commit_natural_paint_to_layer()
+                .expect("commit variant");
+            let es = HashMap::new();
+            let _ = d
+                .layer_mut(&lid)
+                .unwrap()
+                .grid
+                .apply_gpu_committed_tiles(&lid, b.color_tiles, &es, 128);
+            let layer = d.layer(&lid).unwrap();
+            let mut out = Vec::with_capacity((340 * 100 * 4) as usize);
+            for y in 206..306 {
+                for x in 70..410 {
+                    out.extend_from_slice(&layer.grid.get_pixel_rgba8(x, y, None));
+                }
+            }
+            out
+        };
+
+    let mean_abs_diff = |a: &[u8], b: &[u8]| -> f64 {
+        assert_eq!(a.len(), b.len());
+        let sum: u64 = a
+            .iter()
+            .zip(b.iter())
+            .map(|(&x, &y)| x.abs_diff(y) as u64)
+            .sum();
+        sum as f64 / a.len().max(1) as f64
+    };
+
+    // 4a. Paper Texture Mode: Multiply vs Compare
+    let mut paper_mult = oil_brush.clone();
+    paper_mult.fg_color = [0.22, 0.35, 0.78];
+    paper_mult.hardness = 0.45;
+    paper_mult.spacing = 0.16;
+    paper_mult.flow = 0.65;
+    paper_mult.brush_density = 0.65;
+    paper_mult.surface_texture_id = Some("cold-press-watercolor".to_string());
+    paper_mult.grain = 0.85;
+    paper_mult.paper_texture_mode = CspPaperTextureMode::Multiply;
+
+    let mut paper_cmp = paper_mult.clone();
+    paper_cmp.paper_texture_mode = CspPaperTextureMode::Compare;
+
+    let px_mult = run_cmix_variant(&mut renderer, "p5-cmix-paper-mult", &paper_mult);
+    let px_cmp = run_cmix_variant(&mut renderer, "p5-cmix-paper-cmp", &paper_cmp);
+    let paper_diff = mean_abs_diff(&px_mult, &px_cmp);
+    assert!(
+        paper_diff > 2.5,
+        "paper_texture_mode=Compare must produce measurably distinct output from Multiply on ColorMixingStamp! diff={paper_diff:.3}"
+    );
+
+    // 4b. Dual Brush: disabled vs enabled (Multiply with smaller scattered secondary mask)
+    let mut dual_off = oil_brush.clone();
+    dual_off.fg_color = [0.75, 0.22, 0.18];
+    dual_off.spacing = 0.14;
+    dual_off.dual_brush = false;
+    dual_off.dual_brush_config = None;
+
+    let mut dual_on = dual_off.clone();
+    dual_on.dual_brush = true;
+    dual_on.dual_brush_config = Some(CspDualBrushConfig {
+        enabled: true,
+        combine_mode: DualBrushCompositeMode::Multiply,
+        link_size: false,
+        size: 20.0,
+        spacing: 1.4, // wide spacing so secondary leaves clear gaps that carve primary
+        hardness: 0.85,
+        density: 0.85,
+        ..CspDualBrushConfig::default()
+    });
+
+    let px_dual_off = run_cmix_variant(&mut renderer, "p5-cmix-dual-off", &dual_off);
+    let px_dual_on = run_cmix_variant(&mut renderer, "p5-cmix-dual-on", &dual_on);
+    let dual_diff = mean_abs_diff(&px_dual_off, &px_dual_on);
+    assert!(
+        dual_diff > 5.0,
+        "dual_brush=true must produce measurably distinct output on ColorMixingStamp! diff={dual_diff:.3}"
+    );
+
+    // 4c. Stroke-level config.opacity capping & watercolor wet_edge
+    let mut wash_brush = oil_brush.clone();
+    wash_brush.fg_color = [0.15, 0.55, 0.88];
+    wash_brush.opacity = 0.45;
+    wash_brush.spacing = 0.08;
+    wash_brush.wet_edge = 0.0;
+    let px_wash_no_wet = run_cmix_variant(&mut renderer, "p5-cmix-opacity-cap", &wash_brush);
+    let max_alpha = px_wash_no_wet
+        .chunks_exact(4)
+        .map(|c| c[3])
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_alpha > 80 && max_alpha <= 130,
+        "Stroke-level config.opacity=0.45 must cap overlapping stroke alpha near ~115 (got max_alpha={max_alpha})"
+    );
+
+    let mut wash_wet = wash_brush.clone();
+    wash_wet.wet_edge = 0.48;
+    wash_wet.wet_edge_radius = 4.0;
+    let px_wash_wet = run_cmix_variant(&mut renderer, "p5-cmix-wet-edge", &wash_wet);
+    let wet_diff = mean_abs_diff(&px_wash_no_wet, &px_wash_wet);
+    let max_wet_px_diff = px_wash_no_wet
+        .iter()
+        .zip(px_wash_wet.iter())
+        .map(|(&a, &b)| a.abs_diff(b))
+        .max()
+        .unwrap_or(0);
+    let max_alpha_wet = px_wash_wet
+        .chunks_exact(4)
+        .map(|c| c[3])
+        .max()
+        .unwrap_or(0);
+    assert!(
+        wet_diff > 0.2 && max_wet_px_diff >= 6 && max_alpha_wet > max_alpha,
+        "wet_edge=0.48 must produce measurable watercolor edge darkening/pooling on ColorMixingStamp! diff={wet_diff:.3}, max_px_diff={max_wet_px_diff}, max_alpha={max_alpha}->{max_alpha_wet}"
+    );
+}
+
+// ============================================================================
+// 9. Performance & Parity Regression Tests (Binning, Underbed, TiltMax, Ribbon, GPU Pack)
+// ============================================================================
+
+#[test]
+fn test_p5_natural_paint_per_tile_capsule_binning_and_wet_edge() {
+    let _dx12_guard = crate::lock_dx12_test();
+    let Some(mut renderer) = make_headless_renderer(256, 256, 1024, 256) else {
+        return;
+    };
+
+    // Multi-tile horizontal NaturalPaint stroke spanning 4 tiles (x = 40..980)
+    let mut brush = make_wet_filbert_brush([0.12, 0.42, 0.86], 44.0);
+    brush.preset_key = Some("p5-binning-test".to_string());
+    brush.mix_ground_color = false;
+    brush.natural_paint.as_mut().unwrap().auto_clean = true;
+    brush.natural_paint.as_mut().unwrap().spatial_mixing = true;
+    brush.natural_paint.as_mut().unwrap().depletion_rate = 0.0;
+
+    let pts = make_line_points(40.0, 128.0, 980.0, 128.0, 48, 44.0, 0.85);
+    let mut sim = BristleRibbonSimulator::new(&brush, 777);
+    let mut capsules = Vec::new();
+    sim.step_points(&pts, &brush, &mut capsules);
+    assert!(capsules.len() >= 200, "Expected multi-tile capsule batch, got {}", capsules.len());
+
+    // A) Full 4-tile binned dispatch
+    let mut doc_binned = make_doc("p5-np-binned", 1024, 256);
+    let lid_b = doc_binned.layers[0].meta.id.clone();
+    let _ = renderer.sync_document(&mut doc_binned, None);
+    renderer.begin_natural_paint_stroke(&doc_binned.id, &lid_b, 1024, 256, brush.clone());
+    let lsnap_b = doc_binned.layer(&lid_b).cloned().unwrap();
+    let _ = renderer.dispatch_natural_paint_capsules(&doc_binned, &lsnap_b, &capsules, None);
+
+    let binned_checks = renderer.brush_engine().natural_paint.np_last_batch_binned_checks;
+    let unbinned_checks = renderer.brush_engine().natural_paint.np_last_batch_unbinned_checks;
+    let subrect_px = renderer.brush_engine().natural_paint.np_last_batch_subrect_pixels;
+    let bg_rebuilds_1 = renderer.brush_engine().natural_paint.np_bind_group_rebuilds;
+
+    // Second dispatch on same stroke should NOT rebuild cached pickup/raster BindGroups!
+    let _ = renderer.dispatch_natural_paint_capsules(&doc_binned, &lsnap_b, &capsules[..16], None);
+    let bg_rebuilds_2 = renderer.brush_engine().natural_paint.np_bind_group_rebuilds;
+
+    assert!(
+        binned_checks > 0 && binned_checks * 2 < unbinned_checks,
+        "Per-tile capsule binning must check < 50% of unbinned tile×capsule pairs! binned={binned_checks}, unbinned={unbinned_checks}"
+    );
+    assert!(
+        subrect_px < 4 * 256 * 256 / 2,
+        "Tight tile-local sub-rect must cover < 50% of 4 full tiles! subrect_px={subrect_px}"
+    );
+    assert_eq!(
+        bg_rebuilds_1, bg_rebuilds_2,
+        "Cached pickup_bg/raster_bg must incur 0 BindGroup rebuilds on steady-state follow-up batches!"
+    );
+    let _ = renderer.commit_natural_paint_to_layer();
+
+    // B) Verify binned multi-tile rendering is bit-identical to unbinned single-tile reference
+    let mut doc_all = make_doc("p5-np-bin-all", 1024, 256);
+    let lid_all = doc_all.layers[0].meta.id.clone();
+    let _ = renderer.sync_document(&mut doc_all, None);
+    renderer.begin_natural_paint_stroke(&doc_all.id, &lid_all, 1024, 256, brush.clone());
+    let lsnap_all = doc_all.layer(&lid_all).cloned().unwrap();
+    let _ = renderer.dispatch_natural_paint_capsules(&doc_all, &lsnap_all, &capsules, None);
+    let batch_all = renderer.commit_natural_paint_to_layer().expect("commit all");
+    let empty_snap = HashMap::new();
+    let _ = doc_all
+        .layer_mut(&lid_all)
+        .unwrap()
+        .grid
+        .apply_gpu_committed_tiles(&lid_all, batch_all.color_tiles, &empty_snap, 128);
+
+    // Filter strictly to capsules whose AABB overlaps tile (0, 0) (`x < 256`) and dispatch alone
+    let tile0_caps: Vec<_> = capsules
+        .iter()
+        .copied()
+        .filter(|c| {
+            let (x0, _, x1, _) = c.doc_bounds();
+            x0 < 256.0 && x1 >= 0.0
+        })
+        .collect();
+    assert!(tile0_caps.len() < capsules.len() / 2);
+
+    let mut doc_ref = make_doc("p5-np-bin-ref", 1024, 256);
+    let lid_ref = doc_ref.layers[0].meta.id.clone();
+    let _ = renderer.sync_document(&mut doc_ref, None);
+    renderer.begin_natural_paint_stroke(&doc_ref.id, &lid_ref, 1024, 256, brush.clone());
+    let lsnap_ref = doc_ref.layer(&lid_ref).cloned().unwrap();
+    let _ = renderer.dispatch_natural_paint_capsules(&doc_ref, &lsnap_ref, &tile0_caps, None);
+    let batch_ref = renderer.commit_natural_paint_to_layer().expect("commit ref");
+    let _ = doc_ref
+        .layer_mut(&lid_ref)
+        .unwrap()
+        .grid
+        .apply_gpu_committed_tiles(&lid_ref, batch_ref.color_tiles, &empty_snap, 128);
+
+    let l_all = doc_all.layer(&lid_all).unwrap();
+    let l_ref = doc_ref.layer(&lid_ref).unwrap();
+    let mut max_diff = 0u8;
+    let mut painted_px = 0usize;
+    for y in 64..192 {
+        for x in 16..240 {
+            let pa = l_all.grid.get_pixel_rgba8(x, y, None);
+            let pr = l_ref.grid.get_pixel_rgba8(x, y, None);
+            if pa[3] > 20 {
+                painted_px += 1;
+            }
+            for c in 0..4 {
+                max_diff = max_diff.max(pa[c].abs_diff(pr[c]));
+            }
+        }
+    }
+    assert!(painted_px > 2000, "Expected painted pixels in tile 0, got {painted_px}");
+    assert!(
+        max_diff <= 1,
+        "Per-tile capsule binning must match unbinned tile-local reference (max_diff={max_diff})"
+    );
+
+    // C) Verify wet_edge > 0.01 works on NaturalPaint (e.g. granulating-watercolor)
+    let mut wc_off = make_wet_filbert_brush([0.14, 0.48, 0.85], 40.0);
+    wc_off.preset_key = Some("p5-np-wet-off".to_string());
+    wc_off.mix_ground_color = false;
+    wc_off.opacity = 0.55;
+    wc_off.wet_edge = 0.0;
+
+    let mut wc_on = wc_off.clone();
+    wc_on.preset_key = Some("p5-np-wet-on".to_string());
+    wc_on.wet_edge = 0.65;
+    wc_on.wet_edge_radius = 4.0;
+
+    let wc_pts = make_line_points(60.0, 128.0, 260.0, 128.0, 24, 40.0, 0.8);
+    let mut doc_w0 = make_doc("p5-np-wet0", 512, 256);
+    let lw0 = doc_w0.layers[0].meta.id.clone();
+    run_natural_paint_stroke(&mut renderer, &mut doc_w0, &lw0, wc_off, &wc_pts, 801);
+
+    let mut doc_w1 = make_doc("p5-np-wet1", 512, 256);
+    let lw1 = doc_w1.layers[0].meta.id.clone();
+    run_natural_paint_stroke(&mut renderer, &mut doc_w1, &lw1, wc_on, &wc_pts, 801);
+
+    let l0 = doc_w0.layer(&lw0).unwrap();
+    let l1 = doc_w1.layer(&lw1).unwrap();
+    let mut wet_max_diff = 0u8;
+    for y in 90..166 {
+        for x in 45..275 {
+            let p0 = l0.grid.get_pixel_rgba8(x, y, None);
+            let p1 = l1.grid.get_pixel_rgba8(x, y, None);
+            for c in 0..4 {
+                wet_max_diff = wet_max_diff.max(p0[c].abs_diff(p1[c]));
+            }
+        }
+    }
+    assert!(
+        wet_max_diff >= 8,
+        "NaturalPaint with wet_edge=0.65 must produce measurable rim darkening/pooling! wet_max_diff={wet_max_diff}"
+    );
+}
+
+#[test]
+fn test_p5_underbed_bands_do_not_corrupt_bristles_0_to_4() {
+    let _dx12_guard = crate::lock_dx12_test();
+    use crate::natural_paint::{
+        GpuBristleCapsule, MAX_BRISTLES, TOTAL_BRISTLE_SLOTS, UNDERBED_BANDS, UNDERBED_SLOT_BASE,
+    };
+
+    // 1. CPU BristleRibbonSimulator must assign dedicated reservoir indices `64..69` to underbed bands
+    let brush = make_wet_filbert_brush([1.0, 1.0, 1.0], 48.0);
+    let mut sim = BristleRibbonSimulator::new(&brush, 1234);
+    let pts = make_line_points(40.0, 128.0, 220.0, 128.0, 18, 48.0, 0.85);
+    let mut caps = Vec::new();
+    sim.step_points(&pts, &brush, &mut caps);
+
+    let mut underbed_count = 0usize;
+    let mut bristle_count = 0usize;
+    for cap in &caps {
+        let flags = (cap.strand[3] + 0.5) as u32;
+        let idx = (cap.strand[0] + 0.5) as usize;
+        if (flags & 1) != 0 {
+            underbed_count += 1;
+            assert!(
+                idx >= UNDERBED_SLOT_BASE && idx < TOTAL_BRISTLE_SLOTS,
+                "Underbed band must use dedicated slot in {}..{}, got {}",
+                UNDERBED_SLOT_BASE,
+                TOTAL_BRISTLE_SLOTS,
+                idx
+            );
+        } else {
+            bristle_count += 1;
+            assert!(
+                idx < MAX_BRISTLES,
+                "Real bristle must use slot in 0..{}, got {}",
+                MAX_BRISTLES,
+                idx
+            );
+        }
+    }
+    assert!(underbed_count >= UNDERBED_BANDS && bristle_count > 50);
+
+    // 2. GPU verification: real bristles 0..4 pass over pure BLUE, while underbed bands 64..68
+    //    pass over pure RED — assert slots 0..4 stay BLUE and are NEVER corrupted by RED!
+    let Some(mut renderer) = make_headless_renderer(256, 256, 512, 256) else {
+        return;
+    };
+    let mut doc = make_doc("p5-underbed-isolation", 512, 256);
+    let lid = doc.layers[0].meta.id.clone();
+    fill_layer_rect(&mut doc, &lid, 0, 0, 512, 128, [10, 35, 245, 255]); // top half: BLUE
+    fill_layer_rect(&mut doc, &lid, 0, 128, 512, 128, [245, 15, 15, 255]); // bottom half: RED
+    let _ = renderer.sync_document(&mut doc, None);
+
+    let mut iso_brush = make_wet_filbert_brush([1.0, 1.0, 1.0], 32.0);
+    iso_brush.preset_key = Some("p5-underbed-iso-key".to_string());
+    iso_brush.mix_ground_color = false;
+    iso_brush.amount_of_paint = 0.05;
+    iso_brush.natural_paint.as_mut().unwrap().spatial_mixing = true;
+    iso_brush.natural_paint.as_mut().unwrap().auto_clean = true;
+    iso_brush.natural_paint.as_mut().unwrap().wetness = 0.95;
+
+    let mut test_caps = Vec::new();
+    for step in 0..6 {
+        let x0 = 60.0 + step as f32 * 24.0;
+        let x1 = x0 + 24.0;
+        for b in 0..5usize {
+            // Real bristles 0..4 travel across top BLUE half (y = 40..80)
+            let yb = 40.0 + b as f32 * 10.0;
+            test_caps.push(GpuBristleCapsule {
+                p0_p1: [x0, yb, x1, yb],
+                geom: [4.0, 4.0, 0.9, 0.8],
+                strand: [b as f32, 0.1, 0.8, 0.0],
+                motion: [(step as f32 + 1.0) * 24.0, 24.0, 0.0, 0.0],
+            });
+            // Underbed bands 64..68 travel across bottom RED half (y = 160..200)
+            let yu = 160.0 + b as f32 * 10.0;
+            test_caps.push(GpuBristleCapsule {
+                p0_p1: [x0, yu, x1, yu],
+                geom: [8.0, 8.0, 0.9, 0.6],
+                strand: [(UNDERBED_SLOT_BASE + b) as f32, 0.2, 0.45, 1.0],
+                motion: [(step as f32 + 1.0) * 24.0, 24.0, 0.0, 0.0],
+            });
+        }
+    }
+
+    renderer.begin_natural_paint_stroke(&doc.id, &lid, 512, 256, iso_brush);
+    let lsnap = doc.layer(&lid).cloned().unwrap();
+    let _ = renderer.dispatch_natural_paint_capsules(&doc, &lsnap, &test_caps, None);
+    let slots = renderer
+        .brush_engine()
+        .natural_paint
+        .readback_bristle_slots(renderer.device(), renderer.queue(), "p5-underbed-iso-key")
+        .expect("readback bristle + underbed slots");
+    let _ = renderer.commit_natural_paint_to_layer();
+
+    assert_eq!(slots.len(), TOTAL_BRISTLE_SLOTS);
+    for b in 0..5usize {
+        let rgb = slots[b].color_load;
+        assert!(
+            rgb[2] > rgb[0] + 0.20,
+            "Real bristle slot {b} must retain BLUE pickup and NEVER be corrupted by RED underbed! got={rgb:?}"
+        );
+    }
+    for u in 0..UNDERBED_BANDS {
+        let rgb = slots[UNDERBED_SLOT_BASE + u].color_load;
+        assert!(
+            rgb[0] > rgb[2] + 0.20,
+            "Underbed slot {} must independently track RED pickup! got={rgb:?}",
+            UNDERBED_SLOT_BASE + u
+        );
+    }
+}
+
+#[test]
+fn test_p5_size_sensor_tilt_max_grows_brush_size() {
+    use crate::brush::{evaluate_csp_sensor, CompiledSensorLuts};
+
+    // 1. JSON deserialization defaults & explicit tiltMax
+    let explicit: CspSensorConfig =
+        serde_json::from_str(r#"{"useTilt":true,"tiltMin":1.0,"tiltMax":1.5}"#)
+            .expect("deserialize explicit tiltMax");
+    assert!((explicit.tilt_min - 1.0).abs() < 1e-5);
+    assert!((explicit.tilt_max - 1.5).abs() < 1e-5);
+
+    let defaulted: CspSensorConfig =
+        serde_json::from_str(r#"{"useTilt":true,"tiltMin":0.25}"#)
+            .expect("deserialize default tiltMax");
+    assert!((defaulted.tilt_max - 1.0).abs() < 1e-5);
+
+    // 2. Direct evaluate_csp_sensor check
+    let luts = CompiledSensorLuts::from_sensor(Some(&explicit));
+    let upright_mult = evaluate_csp_sensor(&explicit, Some(&luts), 1.0, 0.0, 0.0, 0.0, 0.5);
+    let tilted_mult = evaluate_csp_sensor(&explicit, Some(&luts), 1.0, 1.0, 0.0, 0.0, 0.5);
+    assert!(
+        (upright_mult - 1.0).abs() < 1e-4,
+        "Upright pen must stay 1.0x, got {upright_mult}"
+    );
+    assert!(
+        (tilted_mult - 1.5).abs() < 1e-4,
+        "Full pen tilt with tiltMin=1.0, tiltMax=1.5 must grow size by 1.5x! got {tilted_mult}"
+    );
+
+    // 3. End-to-end StrokeDabEmitter check (G-Pen style brush with sizeSensor tiltMax=1.5)
+    let brush = NativeBrushConfig {
+        size: 20.0,
+        use_pressure: true,
+        use_tilt: true,
+        tilt_scale: 1.0, // Pure sizeSensor tiltMax enlargement
+        size_sensor: Some(explicit),
+        ..NativeBrushConfig::default()
+    };
+    let mut emitter = StrokeDabEmitter::new(brush, 999, 1, 1.0);
+    let mut dabs_upright = Vec::new();
+    let mut dabs_tilted = Vec::new();
+    let pt_up = StrokePoint {
+        x: 100.0,
+        y: 100.0,
+        pressure: 1.0,
+        width: 20.0,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        ..Default::default()
+    };
+    let pt_tilt = StrokePoint {
+        x: 100.0,
+        y: 100.0,
+        pressure: 1.0,
+        width: 20.0,
+        tilt_x: 75.0,
+        tilt_y: 0.0,
+        ..Default::default()
+    };
+    emitter.emit_initial_point(&pt_up, None, 0.0, &mut dabs_upright);
+    emitter.emit_initial_point(&pt_tilt, None, 0.0, &mut dabs_tilted);
+    let hw_up = dabs_upright[0].pos_size[2];
+    let hw_tilt = dabs_tilted[0].pos_size[2];
+    assert!(
+        ((hw_tilt / hw_up) - 1.5).abs() < 1e-3,
+        "StrokeDabEmitter with sizeSensor tiltMin=1.0, tiltMax=1.5 must swell dab width by 1.5x! upright={hw_up}, tilted={hw_tilt}"
+    );
+}
+
+#[test]
+fn test_p5_ribbon_incremental_triangulation_and_paper_contrast() {
+    let _dx12_guard = crate::lock_dx12_test();
+
+    // Build a 40-point curved + sharp-corner stroke
+    let mut pts = Vec::with_capacity(40);
+    for i in 0..40 {
+        let t = i as f64 / 39.0;
+        let (x, y, corner) = if i == 20 {
+            (220.0, 200.0, true)
+        } else if i < 20 {
+            (30.0 + t * 380.0, 90.0 + (t * std::f64::consts::TAU).sin() * 45.0, false)
+        } else {
+            (30.0 + t * 380.0, 170.0 - (t * std::f64::consts::TAU).cos() * 40.0, false)
+        };
+        pts.push(StrokePoint {
+            x,
+            y,
+            pressure: 0.55 + 0.4 * (t as f32),
+            width: 28.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            twist: 0.0,
+            velocity: 0.6,
+            timestamp_ms: i as f64 * 4.0,
+            is_corner: corner,
+        });
+    }
+
+    // 1. Incremental chunked triangulation (3 pts/frame) must match full single-call triangulation
+    //    across ALL 3 RibbonRepeatModes (Repeat, Reverse, Once)!
+    for mode in [
+        RibbonRepeatMode::Repeat,
+        RibbonRepeatMode::Reverse,
+        RibbonRepeatMode::Once,
+    ] {
+        let brush = NativeBrushConfig {
+            fg_color: [0.2, 0.35, 0.85],
+            bg_color: [0.9, 0.7, 0.2],
+            size: 32.0,
+            opacity: 0.9,
+            flow: 1.0,
+            is_ribbon: true,
+            ribbon_repeat_mode: mode,
+            sub_tip_order: CspSubTipOrder::Sequential,
+            flip_h: CspTipFlipMode::Alternate,
+            flip_v: CspTipFlipMode::None,
+            ..NativeBrushConfig::default()
+        };
+
+        let mut full_builder = RibbonMeshBuilder::new(64, 64, 3, 424242);
+        let mut full_verts = Vec::new();
+        full_builder.push_points(&pts, &brush, &mut full_verts);
+        full_builder.finish(&brush, &mut full_verts);
+
+        let mut inc_builder = RibbonMeshBuilder::new(64, 64, 3, 424242);
+        let mut inc_verts = Vec::new();
+        for chunk in pts.chunks(3) {
+            inc_builder.push_points(chunk, &brush, &mut inc_verts);
+        }
+        inc_builder.finish(&brush, &mut inc_verts);
+
+        assert_eq!(
+            inc_verts.len(),
+            full_verts.len(),
+            "[{mode:?}] Incremental ribbon vertex count must match full triangulation!"
+        );
+        for (idx, (iv, fv)) in inc_verts.iter().zip(full_verts.iter()).enumerate() {
+            assert!(
+                (iv.doc_pos[0] - fv.doc_pos[0]).abs() < 1e-3
+                    && (iv.doc_pos[1] - fv.doc_pos[1]).abs() < 1e-3
+                    && (iv.uv[0] - fv.uv[0]).abs() < 1e-3
+                    && (iv.uv[1] - fv.uv[1]).abs() < 1e-3
+                    && (iv.fg_alpha[3] - fv.fg_alpha[3]).abs() < 1e-3
+                    && (iv.sub_bg[0] - fv.sub_bg[0]).abs() < 1e-3,
+                "[{mode:?}] Vertex {idx} mismatch! inc={iv:?}, full={fv:?}"
+            );
+        }
+    }
+
+    // 2. GPU check: RIBBON_MESH_WGSL paper mode Normal (7) + scaled brightness/contrast (-100..100)
+    //    must NOT blow out contrast to pure binary black/white, and must differ cleanly from 0 contrast!
+    let Some(mut renderer) = make_headless_renderer(256, 256, 768, 256) else {
+        return;
+    };
+    let line_pts = make_line_points(40.0, 128.0, 700.0, 128.0, 36, 48.0, 1.0);
+
+    let render_ribbon_strip = |renderer: &mut GpuRenderer,
+                               doc_id: &str,
+                               contrast: f32,
+                               brightness: f32|
+     -> (Vec<u8>, usize, usize) {
+        let brush = NativeBrushConfig {
+            fg_color: [0.15, 0.25, 0.75],
+            size: 48.0,
+            opacity: 1.0,
+            flow: 1.0,
+            is_ribbon: true,
+            ribbon_repeat_mode: RibbonRepeatMode::Repeat,
+            surface_texture_id: Some("rough-cold-press".to_string()),
+            grain: 0.75,
+            paper_texture_apply_each_plot: true,
+            paper_texture_mode: CspPaperTextureMode::Normal,
+            paper_texture_contrast: contrast,
+            paper_texture_brightness: brightness,
+            ..NativeBrushConfig::default()
+        };
+        let mut doc = make_doc(doc_id, 768, 256);
+        let lid = doc.layers[0].meta.id.clone();
+        let _ = renderer.sync_document(&mut doc, None);
+        let mut rb = RibbonMeshBuilder::new(64, 64, 1, 5555);
+        let mut verts = Vec::new();
+        rb.push_points(&line_pts, &brush, &mut verts);
+        rb.finish(&brush, &mut verts);
+        renderer.begin_gpu_stroke(768, 256, false, brush, [0.0, 0.0]);
+        let _ = renderer.stamp_gpu_ribbon_vertices(&verts, &[], false);
+        let binned = renderer.brush_engine().ribbon_pipeline.last_batch_binned_indices;
+        let unbinned = renderer.brush_engine().ribbon_pipeline.last_batch_unbinned_indices;
+        let grid = doc.layer(&lid).unwrap().grid.clone();
+        let batch = renderer
+            .commit_gpu_stroke_to_layer(&doc.id, &lid, &grid, None, false, false)
+            .expect("commit ribbon");
+        let es = HashMap::new();
+        let _ = doc
+            .layer_mut(&lid)
+            .unwrap()
+            .grid
+            .apply_gpu_committed_tiles(&lid, batch.tiles, &es, 128);
+        renderer.clear_live_stroke();
+        let layer = doc.layer(&lid).unwrap();
+        let mut alphas = Vec::with_capacity(600 * 30);
+        for y in 113..143 {
+            for x in 60..660 {
+                alphas.push(layer.grid.get_pixel_rgba8(x, y, None)[3]);
+            }
+        }
+        (alphas, binned, unbinned)
+    };
+
+    let (a_base, binned_idx, unbinned_idx) =
+        render_ribbon_strip(&mut renderer, "p5-rib-contrast-0", 0.0, 0.0);
+    let (a_mod, _, _) = render_ribbon_strip(&mut renderer, "p5-rib-contrast-25", 25.0, 10.0);
+
+    // Per-tile triangle binning must dramatically reduce drawn indices across 3 tiles!
+    assert!(
+        binned_idx > 0 && binned_idx < unbinned_idx / 2,
+        "Ribbon per-tile triangle binning must draw < 50% of unbinned indices! binned={binned_idx}, unbinned={unbinned_idx}"
+    );
+    // Mid-tone alpha values must survive (not blown out to 0 or 255 by unscaled contrast!)
+    let mid_tones = a_mod.iter().filter(|&&a| a > 30 && a < 245).count();
+    assert!(
+        mid_tones > 1000,
+        "RIBBON_MESH_WGSL Normal mode + contrast=25, brightness=10 must preserve rich mid-tone paper grain instead of blowing out to pure 0/255! mid_tones={mid_tones}"
+    );
+    let mean_diff: f64 = a_base
+        .iter()
+        .zip(a_mod.iter())
+        .map(|(&x, &y)| x.abs_diff(y) as f64)
+        .sum::<f64>()
+        / a_base.len() as f64;
+    assert!(
+        mean_diff > 1.0 && mean_diff < 60.0,
+        "Scaled brightness/contrast (+10/+25) must gently shift paper grain without clipping! mean_diff={mean_diff:.2}"
+    );
+}
+
+#[test]
+fn test_p5_natural_paint_gpu_rgba8_pack_matches_cpu_dithered() {
+    let _dx12_guard = crate::lock_dx12_test();
+    use crate::natural_paint::NaturalPaintTilePools;
+    use crate::tiles::format::rgba16f_to_rgba8_dithered;
+    use crate::tiles::{TileCoord, BYTES_16F, BYTES_32BIT, TILE_SIZE};
+
+    let Some(renderer) = make_headless_renderer(256, 256, 256, 256) else {
+        return;
+    };
+
+    // Build a deterministic 256×256 Rgba16Float tile covering exact 0.0, exact 1.0, and smooth fractional gradients
+    let mut raw_16f = vec![0u8; BYTES_16F];
+    for y in 0..TILE_SIZE {
+        for x in 0..TILE_SIZE {
+            let (r, g, b, a) = if y == 0 {
+                (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+            } else if y == 1 {
+                (1.0f32, 1.0f32, 1.0f32, 1.0f32)
+            } else {
+                (
+                    x as f32 / 255.0,
+                    y as f32 / 255.0,
+                    ((x + y) as f32 / 510.0) * 0.85 + 0.05,
+                    ((x * 3 + y * 5) % 256) as f32 / 255.0,
+                )
+            };
+            let off = (y * TILE_SIZE + x) * 8;
+            raw_16f[off..off + 2].copy_from_slice(&half::f16::from_f32(r).to_bits().to_le_bytes());
+            raw_16f[off + 2..off + 4]
+                .copy_from_slice(&half::f16::from_f32(g).to_bits().to_le_bytes());
+            raw_16f[off + 4..off + 6]
+                .copy_from_slice(&half::f16::from_f32(b).to_bits().to_le_bytes());
+            raw_16f[off + 6..off + 8]
+                .copy_from_slice(&half::f16::from_f32(a).to_bits().to_le_bytes());
+        }
+    }
+
+    // CPU reference Bayer-dithered RGBA8
+    let mut cpu_rgba8 = vec![0u8; BYTES_32BIT];
+    rgba16f_to_rgba8_dithered(&raw_16f, &mut cpu_rgba8);
+
+    // Upload raw_16f directly to NaturalPaintTilePools slot 0 and commit via GPU Bayer-dithered pack
+    let mut pools = NaturalPaintTilePools::new(renderer.device(), 32);
+    let coord = TileCoord::new(0, 0);
+    pools.coord_to_slot.insert(coord, 0);
+    renderer.queue().write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &pools.color_tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &raw_16f,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some((TILE_SIZE * 8) as u32),
+            rows_per_image: Some(TILE_SIZE as u32),
+        },
+        wgpu::Extent3d {
+            width: TILE_SIZE as u32,
+            height: TILE_SIZE as u32,
+            depth_or_array_layers: 1,
+        },
+    );
+
+    let mut tile_pool = crate::memory::GpuTilePool::new(renderer.device(), 32);
+    let batch = pools
+        .commit_to_layer_pool(
+            renderer.device(),
+            renderer.queue(),
+            &mut tile_pool,
+            "pack-doc",
+            "pack-layer",
+        )
+        .expect("GPU Bayer-dithered RGBA8 commit");
+
+    assert_eq!(batch.color_tiles.len(), 1);
+    let (out_coord, gpu_rgba8, out_ver) = &batch.color_tiles[0];
+    assert_eq!(*out_coord, coord);
+    assert_eq!(gpu_rgba8.len(), BYTES_32BIT);
+
+    // Verify committed tile is immediately resident in GpuTilePool!
+    let resident_key = tile_pool.make_key("pack-doc", "pack-layer", 0, coord);
+    assert!(
+        tile_pool.get_slot_if_version(&resident_key, *out_ver).is_some(),
+        "Committed tile must be immediately resident in GpuTilePool at pen-up!"
+    );
+
+    // Exact 0.0 -> 0 and 1.0 -> 255 endpoints
+    for x in 0..TILE_SIZE {
+        let off0 = x * 4;
+        assert_eq!(&gpu_rgba8[off0..off0 + 4], &[0, 0, 0, 0], "Exact 0.0 endpoint must stay 0");
+        let off1 = (TILE_SIZE + x) * 4;
+        assert_eq!(
+            &gpu_rgba8[off1..off1 + 4],
+            &[255, 255, 255, 255],
+            "Exact 1.0 endpoint must stay 255"
+        );
+    }
+
+    // Compare all 262,144 channels against CPU Bayer-dithered reference
+    let mut max_diff = 0u8;
+    let mut sum_diff = 0u64;
+    for (&g, &c) in gpu_rgba8.iter().zip(cpu_rgba8.iter()) {
+        let d = g.abs_diff(c);
+        max_diff = max_diff.max(d);
+        sum_diff += d as u64;
+    }
+    let mean_diff = sum_diff as f64 / BYTES_32BIT as f64;
+    assert!(
+        max_diff <= 1 && mean_diff < 0.05,
+        "GPU Bayer-dithered RGBA8 pack must match CPU rgba16f_to_rgba8_dithered! max_diff={max_diff}, mean_diff={mean_diff:.5}"
     );
 }

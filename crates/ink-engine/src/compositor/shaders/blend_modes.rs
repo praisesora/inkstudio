@@ -55,6 +55,35 @@ pub const fn blend_mode_needs_backdrop(mode: BlendMode) -> bool {
     !matches!(mode, BlendMode::Normal | BlendMode::PassThrough)
 }
 
+/// CPU reference implementation matching `clip_color` in `BLEND_MODES_WGSL` (W3C/Photoshop spec).
+pub fn clip_color_cpu(c_in: [f32; 3]) -> [f32; 3] {
+    let mut c = c_in;
+    let l = (0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2]).clamp(0.0, 1.0);
+    let n = c[0].min(c[1]).min(c[2]);
+    if n < 0.0 {
+        let denom = (l - n).max(0.0001);
+        c = [
+            l + ((c[0] - l) * l) / denom,
+            l + ((c[1] - l) * l) / denom,
+            l + ((c[2] - l) * l) / denom,
+        ];
+    }
+    let x = c[0].max(c[1]).max(c[2]);
+    if x > 1.0 {
+        let denom = (x - l).max(0.0001);
+        c = [
+            l + ((c[0] - l) * (1.0 - l)) / denom,
+            l + ((c[1] - l) * (1.0 - l)) / denom,
+            l + ((c[2] - l) * (1.0 - l)) / denom,
+        ];
+    }
+    [
+        c[0].clamp(0.0, 1.0),
+        c[1].clamp(0.0, 1.0),
+        c[2].clamp(0.0, 1.0),
+    ]
+}
+
 /// Shared WGSL routines for all 28 blend modes (`blend_lum`, `clip_color`, `set_lum`,
 /// `blend_sat`, `set_sat`, `blend_channel`, `evaluate_blend_mode`).
 pub const BLEND_MODES_WGSL: &str = r#"
@@ -66,10 +95,10 @@ fn clip_color(c_in: vec3<f32>) -> vec3<f32> {
     var c = c_in;
     let l = clamp(blend_lum(c), 0.0, 1.0);
     let n = min(min(c.r, c.g), c.b);
-    let x = max(max(c.r, c.g), c.b);
     if (n < 0.0) {
         c = vec3<f32>(l) + ((c - vec3<f32>(l)) * l) / max(0.0001, l - n);
     }
+    let x = max(max(c.r, c.g), c.b);
     if (x > 1.0) {
         c = vec3<f32>(l) + ((c - vec3<f32>(l)) * (1.0 - l)) / max(0.0001, x - l);
     }

@@ -127,19 +127,20 @@ export function useLayerPropertiesAndMasks(
 
   const toggleCollapse = useCallback(
     (id: string) => {
-      setLayers((prev) => {
-        const next = prev.map((l) => (l.id === id ? { ...l, collapsed: !l.collapsed } : l));
-        layersRef.current = next;
-        const docId = activeSessionIdRef.current;
-        const updated = next.find((l) => l.id === id);
-        if (docId && updated) {
-          void updateNativeLayer(docId, id, {
-            collapsed: Boolean(updated.collapsed),
-            recordHistory: false,
-          });
-        }
-        return next;
-      });
+      const prev = layersRef.current;
+      const target = prev.find((l) => l.id === id);
+      if (!target) return;
+      const nextCollapsed = !target.collapsed;
+      const next = prev.map((l) => (l.id === id ? { ...l, collapsed: nextCollapsed } : l));
+      layersRef.current = next;
+      setLayers(next);
+      const docId = activeSessionIdRef.current;
+      if (docId) {
+        void updateNativeLayer(docId, id, {
+          collapsed: nextCollapsed,
+          recordHistory: false,
+        });
+      }
     },
     [activeSessionIdRef, layersRef, setLayers]
   );
@@ -268,13 +269,14 @@ export function useLayerPropertiesAndMasks(
       const prev = layersRef.current;
       const target = prev.find((l) => l.id === layerId);
       if (!target || (!target.hasMask && !target.maskCanvas)) return;
-      const next = prev.map((l) => (l.id === layerId ? { ...l, maskEnabled: !l.maskEnabled } : l));
+      const nextEnabled = target.maskEnabled === false;
+      const next = prev.map((l) => (l.id === layerId ? { ...l, maskEnabled: nextEnabled } : l));
       layersRef.current = next;
       setLayers(next);
       const docId = activeSessionIdRef.current;
       if (docId) {
         void updateNativeLayer(docId, layerId, {
-          maskEnabled: !target.maskEnabled,
+          maskEnabled: nextEnabled,
           recordHistory: true,
           historyLabel: t('Toggle Layer Mask'),
         });
@@ -288,13 +290,14 @@ export function useLayerPropertiesAndMasks(
       const prev = layersRef.current;
       const target = prev.find((l) => l.id === layerId);
       if (!target || (!target.hasMask && !target.maskCanvas)) return;
-      const next = prev.map((l) => (l.id === layerId ? { ...l, maskLinked: !l.maskLinked } : l));
+      const nextLinked = target.maskLinked === false;
+      const next = prev.map((l) => (l.id === layerId ? { ...l, maskLinked: nextLinked } : l));
       layersRef.current = next;
       setLayers(next);
       const docId = activeSessionIdRef.current;
       if (docId) {
         void updateNativeLayer(docId, layerId, {
-          maskLinked: !target.maskLinked,
+          maskLinked: nextLinked,
           recordHistory: true,
           historyLabel: t('Toggle Mask Link'),
         });
@@ -414,7 +417,12 @@ export function useLayerPropertiesAndMasks(
         adjustmentData: defaultData,
       };
 
-      const insertIndex = activeIdx >= 0 ? activeIdx : 0;
+      const insertIndex =
+        activeIdx >= 0
+          ? activeLayer && isFolderLikeLayer(activeLayer)
+            ? activeIdx + 1
+            : activeIdx
+          : 0;
       const next = [...prev];
       next.splice(insertIndex, 0, newLayer);
       layersRef.current = next;

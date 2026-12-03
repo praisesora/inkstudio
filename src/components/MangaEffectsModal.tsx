@@ -26,11 +26,24 @@ export const MangaEffectsModal: React.FC<MangaEffectsModalProps> = ({
   const { t } = useI18n();
   const [activeTab, setActiveTab] = useState<'saturated' | 'stream'>('saturated');
 
+  const safeCanvasWidth = Math.max(1, canvasWidth);
+  const safeCanvasHeight = Math.max(1, canvasHeight);
+  const previewMaxW = 300;
+  const previewMaxH = 360;
+  const previewFitScale = Math.min(previewMaxW / safeCanvasWidth, previewMaxH / safeCanvasHeight);
+  const previewWidth = Math.max(40, Math.round(safeCanvasWidth * previewFitScale));
+  const previewHeight = Math.max(40, Math.round(safeCanvasHeight * previewFitScale));
+
+  const prevDimsRef = useRef<{ w: number; h: number }>({
+    w: safeCanvasWidth,
+    h: safeCanvasHeight,
+  });
+
   // Saturated Lines State
   const [satOptions, setSatOptions] = useState<SaturatedLinesOptions>({
-    centerX: Math.round(canvasWidth * 0.5),
-    centerY: Math.round(canvasHeight * 0.5),
-    innerRadius: Math.round(Math.min(canvasWidth, canvasHeight) * 0.2),
+    centerX: Math.round(safeCanvasWidth * 0.5),
+    centerY: Math.round(safeCanvasHeight * 0.5),
+    innerRadius: Math.round(Math.min(safeCanvasWidth, safeCanvasHeight) * 0.2),
     density: 120,
     spacingJitter: 0.5,
     lengthJitter: 0.35,
@@ -43,13 +56,34 @@ export const MangaEffectsModal: React.FC<MangaEffectsModalProps> = ({
   const [streamOptions, setStreamOptions] = useState<StreamLinesOptions>({
     angle: 0,
     density: 80,
-    lineLength: Math.round(Math.min(canvasWidth, canvasHeight) * 0.5),
+    lineLength: Math.round(Math.min(safeCanvasWidth, safeCanvasHeight) * 0.5),
     lengthNoise: 0.4,
     thickness: 3,
     thicknessNoise: 0.5,
     gapNoise: 0.3,
     color: '#000000',
   });
+
+  // Re-sync default center/radius/length whenever the modal opens on a document with different dimensions
+  useEffect(() => {
+    if (!isOpen) return;
+    if (
+      prevDimsRef.current.w !== safeCanvasWidth ||
+      prevDimsRef.current.h !== safeCanvasHeight
+    ) {
+      prevDimsRef.current = { w: safeCanvasWidth, h: safeCanvasHeight };
+      setSatOptions((prev) => ({
+        ...prev,
+        centerX: Math.round(safeCanvasWidth * 0.5),
+        centerY: Math.round(safeCanvasHeight * 0.5),
+        innerRadius: Math.round(Math.min(safeCanvasWidth, safeCanvasHeight) * 0.2),
+      }));
+      setStreamOptions((prev) => ({
+        ...prev,
+        lineLength: Math.round(Math.min(safeCanvasWidth, safeCanvasHeight) * 0.5),
+      }));
+    }
+  }, [isOpen, safeCanvasWidth, safeCanvasHeight]);
 
   const previewCanvasRef = useRef<HTMLCanvasElement>(null);
 
@@ -66,39 +100,41 @@ export const MangaEffectsModal: React.FC<MangaEffectsModalProps> = ({
     ctx.fillRect(0, 0, canvas.width, canvas.height);
 
     // Scaling ratio to fit canvas inside preview box
-    const scale = canvas.width / canvasWidth;
+    const scaleX = canvas.width / safeCanvasWidth;
+    const scaleY = canvas.height / safeCanvasHeight;
+    const strokeScale = Math.max(0.001, Math.min(scaleX, scaleY));
 
     ctx.save();
-    ctx.scale(scale, scale);
+    ctx.scale(scaleX, scaleY);
 
     if (activeTab === 'saturated') {
-      renderSaturatedLines(ctx, canvasWidth, canvasHeight, satOptions);
+      renderSaturatedLines(ctx, safeCanvasWidth, safeCanvasHeight, satOptions);
 
       // Draw faint indicator circle for center cutout
       ctx.strokeStyle = '#38bdf8';
-      ctx.lineWidth = 1.5 / scale;
-      ctx.setLineDash([4 / scale, 4 / scale]);
+      ctx.lineWidth = 1.5 / strokeScale;
+      ctx.setLineDash([4 / strokeScale, 4 / strokeScale]);
       ctx.beginPath();
       ctx.arc(satOptions.centerX, satOptions.centerY, satOptions.innerRadius, 0, Math.PI * 2);
       ctx.stroke();
 
       // Crosshair at center
       ctx.beginPath();
-      ctx.arc(satOptions.centerX, satOptions.centerY, 3 / scale, 0, Math.PI * 2);
+      ctx.arc(satOptions.centerX, satOptions.centerY, 3 / strokeScale, 0, Math.PI * 2);
       ctx.fillStyle = '#38bdf8';
       ctx.fill();
     } else {
-      renderStreamLines(ctx, canvasWidth, canvasHeight, streamOptions);
+      renderStreamLines(ctx, safeCanvasWidth, safeCanvasHeight, streamOptions);
     }
 
     ctx.restore();
-  }, [activeTab, canvasWidth, canvasHeight, satOptions, streamOptions]);
+  }, [activeTab, safeCanvasWidth, safeCanvasHeight, satOptions, streamOptions]);
 
   useEffect(() => {
     if (isOpen) {
       updatePreview();
     }
-  }, [isOpen, updatePreview]);
+  }, [isOpen, updatePreview, previewWidth, previewHeight]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -122,14 +158,14 @@ export const MangaEffectsModal: React.FC<MangaEffectsModalProps> = ({
     const canvas = previewCanvasRef.current;
     if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
-    const clickX = e.clientX - rect.left;
-    const clickY = e.clientY - rect.top;
-    const scale = canvasWidth / canvas.width;
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const clickX = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
+    const clickY = Math.max(0, Math.min(rect.height, e.clientY - rect.top));
 
     setSatOptions((prev) => ({
       ...prev,
-      centerX: Math.round(clickX * scale),
-      centerY: Math.round(clickY * scale),
+      centerX: Math.round((clickX / rect.width) * safeCanvasWidth),
+      centerY: Math.round((clickY / rect.height) * safeCanvasHeight),
     }));
   };
 
@@ -203,8 +239,8 @@ export const MangaEffectsModal: React.FC<MangaEffectsModalProps> = ({
             <div className="relative border border-ui-default rounded-ui-sm overflow-hidden bg-white">
               <canvas
                 ref={previewCanvasRef}
-                width={300}
-                height={Math.round((300 * canvasHeight) / canvasWidth)}
+                width={previewWidth}
+                height={previewHeight}
                 onClick={handlePreviewClick}
                 className="cursor-crosshair block"
                 title={activeTab === 'saturated' ? t('Click on preview to move focus center') : undefined}

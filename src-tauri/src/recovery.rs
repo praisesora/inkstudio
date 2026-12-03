@@ -184,9 +184,7 @@ pub async fn init_session(
     let _wal_guard = WAL_IO_LOCK.lock().await;
     let safe_id = sanitize_session_id(session_id);
     let session_dir = get_recovery_root(app).join(&safe_id);
-    tokio::fs::create_dir_all(&session_dir)
-        .await
-        .map_err(|e| format!("Failed to create recovery dir: {}", e))?;
+    ensure_session_lock(&session_dir).await?;
 
     let lock = SessionLock {
         pid: std::process::id(),
@@ -210,6 +208,27 @@ pub async fn init_session(
         let _ = tokio::fs::write(&wal_path, &[]).await;
     }
 
+    Ok(())
+}
+
+async fn ensure_session_lock(session_dir: &std::path::Path) -> Result<(), String> {
+    tokio::fs::create_dir_all(session_dir)
+        .await
+        .map_err(|e| format!("Failed to create recovery dir: {}", e))?;
+    let lock_path = session_dir.join("session.lock");
+    if !tokio::fs::try_exists(&lock_path).await.unwrap_or(false) {
+        let lock = SessionLock {
+            pid: std::process::id(),
+            timestamp: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0),
+        };
+        let lock_json = serde_json::to_string_pretty(&lock).map_err(|e| e.to_string())?;
+        tokio::fs::write(&lock_path, lock_json.as_bytes())
+            .await
+            .map_err(|e| format!("Failed to write session.lock: {}", e))?;
+    }
     Ok(())
 }
 
@@ -252,6 +271,7 @@ pub async fn append_wal_entry(
     let _wal_guard = WAL_IO_LOCK.lock().await;
     let safe_id = sanitize_session_id(session_id);
     let session_dir = get_recovery_root(app).join(&safe_id);
+    ensure_session_lock(&session_dir).await?;
     let wal_path = session_dir.join("journal.wal");
 
     let mut file = tokio::fs::OpenOptions::new()
@@ -281,9 +301,7 @@ pub async fn checkpoint(
     let _wal_guard = WAL_IO_LOCK.lock().await;
     let safe_id = sanitize_session_id(session_id);
     let session_dir = get_recovery_root(app).join(&safe_id);
-    tokio::fs::create_dir_all(&session_dir)
-        .await
-        .map_err(|e| format!("Failed to create recovery dir: {}", e))?;
+    ensure_session_lock(&session_dir).await?;
 
     let seq = WAL_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 

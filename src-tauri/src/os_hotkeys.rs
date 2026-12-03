@@ -334,123 +334,132 @@ mod win_impl {
         w_param: WPARAM,
         l_param: LPARAM,
     ) -> LRESULT {
-        if n_code < 0 {
+        if n_code < 0 || l_param == 0 {
             return CallNextHookEx(std::ptr::null_mut(), n_code, w_param, l_param);
         }
 
-        let kb = &*(l_param as *const KBDLLHOOKSTRUCT);
-        // Never intercept injected keys (including our own 0xE8 Start Menu suppressor)
-        if (kb.flags & LLKHF_INJECTED) != 0 {
-            return CallNextHookEx(std::ptr::null_mut(), n_code, w_param, l_param);
-        }
+        let consume = std::panic::catch_unwind(|| -> bool {
+            let kb = &*(l_param as *const KBDLLHOOKSTRUCT);
+            // Never intercept injected keys (including our own 0xE8 Start Menu suppressor)
+            if (kb.flags & LLKHF_INJECTED) != 0 {
+                return false;
+            }
 
-        let msg = w_param as u32;
-        let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
-        let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
-        if !is_down && !is_up {
-            return CallNextHookEx(std::ptr::null_mut(), n_code, w_param, l_param);
-        }
+            let msg = w_param as u32;
+            let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+            let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+            if !is_down && !is_up {
+                return false;
+            }
 
-        let vk = kb.vkCode;
-        let is_extended = (kb.flags & LLKHF_EXTENDED) != 0;
+            let vk = kb.vkCode;
+            let is_extended = (kb.flags & LLKHF_EXTENDED) != 0;
 
-        // Track Win key physical press/release cleanly without ever swallowing Win keyup
-        if vk == VK_LWIN as u32 || vk == VK_RWIN as u32 {
-            if is_down {
-                if !WIN_DOWN.swap(true, Ordering::SeqCst) {
+            // Track Win key physical press/release cleanly without ever swallowing Win keyup
+            if vk == VK_LWIN as u32 || vk == VK_RWIN as u32 {
+                if is_down {
+                    if !WIN_DOWN.swap(true, Ordering::SeqCst) {
+                        WIN_COMBO_CONSUMED.store(false, Ordering::SeqCst);
+                    }
+                } else {
+                    WIN_DOWN.store(false, Ordering::SeqCst);
                     WIN_COMBO_CONSUMED.store(false, Ordering::SeqCst);
                 }
-            } else {
-                WIN_DOWN.store(false, Ordering::SeqCst);
-                WIN_COMBO_CONSUMED.store(false, Ordering::SeqCst);
+                return false;
             }
-            return CallNextHookEx(std::ptr::null_mut(), n_code, w_param, l_param);
-        }
 
-        // Release previously consumed key cleanly even if focus changed mid-hold
-        if is_up {
-            let was_consumed = CONSUMED_VKS
-                .try_lock()
-                .map(|mut set| set.remove(&vk))
-                .unwrap_or(false);
-            if was_consumed {
-                if let Some((code, key)) = vk_to_dom_code_and_key(vk, is_extended) {
-                    emit_async(NativeOsHotkeyEvent {
-                        phase: "keyup".to_string(),
-                        code: code.to_string(),
-                        key: key.to_string(),
-                        ctrl_key: is_vk_pressed(VK_CONTROL),
-                        meta_key: WIN_DOWN.load(Ordering::Relaxed)
-                            || is_vk_pressed(VK_LWIN)
-                            || is_vk_pressed(VK_RWIN),
-                        shift_key: is_vk_pressed(VK_SHIFT),
-                        alt_key: is_vk_pressed(VK_MENU),
-                        repeat: false,
-                        is_recording: RECORDING_MODE.load(Ordering::Relaxed),
-                    });
+            // Release previously consumed key cleanly even if focus changed mid-hold
+            if is_up {
+                let was_consumed = CONSUMED_VKS
+                    .try_lock()
+                    .map(|mut set| set.remove(&vk))
+                    .unwrap_or(false);
+                if was_consumed {
+                    if let Some((code, key)) = vk_to_dom_code_and_key(vk, is_extended) {
+                        emit_async(NativeOsHotkeyEvent {
+                            phase: "keyup".to_string(),
+                            code: code.to_string(),
+                            key: key.to_string(),
+                            ctrl_key: is_vk_pressed(VK_CONTROL),
+                            meta_key: WIN_DOWN.load(Ordering::Relaxed)
+                                || is_vk_pressed(VK_LWIN)
+                                || is_vk_pressed(VK_RWIN),
+                            shift_key: is_vk_pressed(VK_SHIFT),
+                            alt_key: is_vk_pressed(VK_MENU),
+                            repeat: false,
+                            is_recording: RECORDING_MODE.load(Ordering::Relaxed),
+                        });
+                    }
+                    return true;
                 }
-                return 1;
+                return false;
             }
-            return CallNextHookEx(std::ptr::null_mut(), n_code, w_param, l_param);
-        }
 
-        // Only evaluate keydowns when Win key is actively held AND Ink Studio is foreground
-        let win_held =
-            WIN_DOWN.load(Ordering::Relaxed) || is_vk_pressed(VK_LWIN) || is_vk_pressed(VK_RWIN);
-        if !win_held || is_pure_modifier_vk(vk) || !is_our_window_foreground() {
-            return CallNextHookEx(std::ptr::null_mut(), n_code, w_param, l_param);
-        }
+            // Only evaluate keydowns when Win key is actively held AND Ink Studio is foreground
+            let win_held =
+                WIN_DOWN.load(Ordering::Relaxed) || is_vk_pressed(VK_LWIN) || is_vk_pressed(VK_RWIN);
+            if !win_held || is_pure_modifier_vk(vk) || !is_our_window_foreground() {
+                return false;
+            }
 
-        let ctrl = is_vk_pressed(VK_CONTROL);
-        let shift = is_vk_pressed(VK_SHIFT);
-        let alt = is_vk_pressed(VK_MENU);
+            let ctrl = is_vk_pressed(VK_CONTROL);
+            let shift = is_vk_pressed(VK_SHIFT);
+            let alt = is_vk_pressed(VK_MENU);
 
-        // Never fight Windows Lock Screen (Win+L without extra modifiers)
-        if vk == 0x4C && !ctrl && !shift && !alt {
-            return CallNextHookEx(std::ptr::null_mut(), n_code, w_param, l_param);
-        }
+            // Never fight Windows Lock Screen (Win+L without extra modifiers)
+            if vk == 0x4C && !ctrl && !shift && !alt {
+                return false;
+            }
 
-        let Some((code, key)) = vk_to_dom_code_and_key(vk, is_extended) else {
-            return CallNextHookEx(std::ptr::null_mut(), n_code, w_param, l_param);
-        };
+            let Some((code, key)) = vk_to_dom_code_and_key(vk, is_extended) else {
+                return false;
+            };
 
-        let is_recording = RECORDING_MODE.load(Ordering::Relaxed);
-        let matched = if is_recording {
-            // Do not capture bare Escape when recording; let user cancel
-            vk != 0x1B
+            let is_recording = RECORDING_MODE.load(Ordering::Relaxed);
+            let matched = if is_recording {
+                // Do not capture bare Escape when recording; let user cancel
+                vk != 0x1B
+            } else {
+                BINDINGS
+                    .try_read()
+                    .map(|set| set.contains(&VkBinding { vk, ctrl, shift, alt }))
+                    .unwrap_or(false)
+            };
+
+            if !matched {
+                return false;
+            }
+
+            let is_repeat = CONSUMED_VKS
+                .try_lock()
+                .map(|mut set| !set.insert(vk))
+                .unwrap_or(false);
+
+            if !WIN_COMBO_CONSUMED.swap(true, Ordering::SeqCst) {
+                suppress_start_menu_tap();
+            }
+
+            emit_async(NativeOsHotkeyEvent {
+                phase: "keydown".to_string(),
+                code: code.to_string(),
+                key: key.to_string(),
+                ctrl_key: ctrl,
+                meta_key: true,
+                shift_key: shift,
+                alt_key: alt,
+                repeat: is_repeat,
+                is_recording,
+            });
+
+            true
+        })
+        .unwrap_or(false);
+
+        if consume {
+            1
         } else {
-            BINDINGS
-                .try_read()
-                .map(|set| set.contains(&VkBinding { vk, ctrl, shift, alt }))
-                .unwrap_or(false)
-        };
-
-        if !matched {
-            return CallNextHookEx(std::ptr::null_mut(), n_code, w_param, l_param);
+            CallNextHookEx(std::ptr::null_mut(), n_code, w_param, l_param)
         }
-
-        let is_repeat = CONSUMED_VKS
-            .try_lock()
-            .map(|mut set| !set.insert(vk))
-            .unwrap_or(false);
-
-        if !WIN_COMBO_CONSUMED.swap(true, Ordering::SeqCst) {
-            suppress_start_menu_tap();
-        }
-
-        emit_async(NativeOsHotkeyEvent {
-            phase: "keydown".to_string(),
-            code: code.to_string(),
-            key: key.to_string(),
-            ctrl_key: ctrl,
-            meta_key: true,
-            shift_key: shift,
-            alt_key: alt,
-            repeat: is_repeat,
-            is_recording,
-        });
-
-        1
     }
 
     fn ensure_hook_running() -> Result<(), String> {

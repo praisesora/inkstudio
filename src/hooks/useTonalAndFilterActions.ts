@@ -286,7 +286,7 @@ export function useTonalAndFilterActions({
             uiStoreActions.setTonalModalState({
               ...current,
               histograms: {
-                rgb: new Uint32Array(h.luminance),
+                rgb: new Uint32Array(h.rgb ?? h.luminance),
                 r: new Uint32Array(h.r),
                 g: new Uint32Array(h.g),
                 b: new Uint32Array(h.b),
@@ -410,14 +410,24 @@ export function useTonalAndFilterActions({
 
   const handleApplyMangaEffects = useCallback(
     (type: 'saturated' | 'stream', options: SaturatedLinesOptions | StreamLinesOptions) => {
-      if (!activeLayerId || activeLayer?.locked || dimensions.width <= 0 || dimensions.height <= 0) {
+      if (!activeLayerId || !activeLayer || dimensions.width <= 0 || dimensions.height <= 0) {
+        return;
+      }
+      if (activeLayer.type !== 'raster' || activeLayer.locked) {
+        showToast(t('Select an unlocked raster layer to apply manga effects.'));
         return;
       }
       const docId = documentStore.getActiveDocumentId();
       if (!docId) return;
 
-      // Render in bounded 512x512 chunks (never allocates a full-doc canvas) and ingest directly into Rust tiles
+      // Render in bounded 512x512 DOM canvas chunks (never allocates a full-doc DOM canvas).
+      // For documents up to 16 MP (e.g. 4096x4096), assemble into one atomic RGBA buffer so Undo/Redo
+      // covers the entire canvas in a single history step instead of only the first 512x512 chunk.
       const CHUNK = 512;
+      const totalPixels = dimensions.width * dimensions.height;
+      const useSingleAtomicIngest = totalPixels <= 16_777_216;
+      const fullRgba = useSingleAtomicIngest ? new Uint8Array(totalPixels * 4) : null;
+
       const chunkCanvas = document.createElement('canvas');
       chunkCanvas.width = Math.min(CHUNK, dimensions.width);
       chunkCanvas.height = Math.min(CHUNK, dimensions.height);
@@ -429,6 +439,7 @@ export function useTonalAndFilterActions({
 
       const tasks: Array<() => Promise<unknown>> = [];
       const effectTypeLabel = tc('mangaEffect', type);
+      const targetLayerId = activeLayerId;
       try {
         for (let cy = 0; cy < dimensions.height; cy += CHUNK) {
           const ch = Math.min(CHUNK, dimensions.height - cy);
@@ -459,34 +470,65 @@ export function useTonalAndFilterActions({
             cCtx.restore();
 
             const img = cCtx.getImageData(0, 0, cw, ch);
-            const bytes = new Uint8Array(img.data.buffer.slice(0));
-            const isFirst = tasks.length === 0;
-            tasks.push(() =>
-              ingestNativeDirtyRect({
-                docId,
-                layerId: activeLayerId,
-                x: cx,
-                y: cy,
-                width: cw,
-                height: ch,
-                bytes,
-                recordHistory: isFirst,
-                actionType: 'brush',
-                label: t('Manga Effect ({type})', { type: effectTypeLabel }),
-              })
-            );
+            if (fullRgba) {
+              const rowBytes = cw * 4;
+              for (let row = 0; row < ch; row++) {
+                const srcOff = row * rowBytes;
+                const dstOff = ((cy + row) * dimensions.width + cx) * 4;
+                fullRgba.set(img.data.subarray(srcOff, srcOff + rowBytes), dstOff);
+              }
+            } else {
+              const bytes = new Uint8Array(img.data.buffer.slice(0));
+              const isFirst = tasks.length === 0;
+              tasks.push(() =>
+                ingestNativeDirtyRect({
+                  docId,
+                  layerId: targetLayerId,
+                  x: cx,
+                  y: cy,
+                  width: cw,
+                  height: ch,
+                  bytes,
+                  recordHistory: isFirst,
+                  actionType: 'brush',
+                  label: t('Manga Effect ({type})', { type: effectTypeLabel }),
+                })
+              );
+            }
           }
         }
       } finally {
         releaseTemporaryCanvas(chunkCanvas);
       }
 
+      if (fullRgba) {
+        tasks.push(() =>
+          ingestNativeDirtyRect({
+            docId,
+            layerId: targetLayerId,
+            x: 0,
+            y: 0,
+            width: dimensions.width,
+            height: dimensions.height,
+            bytes: fullRgba,
+            recordHistory: true,
+            actionType: 'brush',
+            label: t('Manga Effect ({type})', { type: effectTypeLabel }),
+          })
+        );
+      }
+
       void (async () => {
-        for (const run of tasks) {
-          await run();
+        try {
+          for (const run of tasks) {
+            await run();
+          }
+          updateLayerThumbnail(targetLayerId, true);
+          showToast(t('Applied manga {type} lines', { type: effectTypeLabel }));
+        } catch (err) {
+          console.error('[MangaEffects] Failed to apply manga effects:', err);
+          showToast(t('Failed to apply manga effects.'));
         }
-        updateLayerThumbnail(activeLayerId, true);
-        showToast(t('Applied manga {type} lines', { type: effectTypeLabel }));
       })();
     },
     [activeLayerId, activeLayer, dimensions.width, dimensions.height, updateLayerThumbnail, showToast]
@@ -546,16 +588,18 @@ export function useTonalAndFilterActions({
   const handleApplyExpressionColor = useCallback(
     (layerId: string) => {
       const result = applyExpressionColorOfPreview(layerId);
-      if (result && result.tileDeltas.length > 0) {
-        pushHistoryStepRef.current?.(
-          'expression-color',
-          t('Apply Expression Color'),
-          null,
-          null,
-          layerId,
-          undefined,
-          result.tileDeltas
-        );
+      if (result) {
+        if (result.tileDeltas.length > 0) {
+          pushHistoryStepRef.current?.(
+            'expression-color',
+            t('Apply Expression Color'),
+            null,
+            null,
+            layerId,
+            undefined,
+            result.tileDeltas
+          );
+        }
         showToast(t('Applied expression color to layer'));
       }
     },

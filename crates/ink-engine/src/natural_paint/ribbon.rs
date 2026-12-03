@@ -19,8 +19,11 @@ use crate::stroke::StrokePoint;
 use crate::tiles::{TileCoord, TILE_SIZE};
 use bytemuck::{Pod, Zeroable};
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::f32::consts::PI;
+use std::num::NonZeroU64;
+
+const RIBBON_UNIFORM_STRIDE: u64 = 256;
 
 pub const MAX_MITER_RATIO: f32 = 1.45;
 pub const BEVEL_ANGLE_THRESHOLD_RAD: f32 = 0.22;
@@ -112,11 +115,13 @@ fn eval_paper_grain(doc_pos: vec2<f32>, base_alpha: f32) -> f32 {
     let ry = (shifted.x * s + shifted.y * c) / (512.0 * scale);
     let p_uv = fract(vec2<f32>(rx, ry));
     var g = textureSampleLevel(paper_tex, paper_sampler, p_uv, 0.0).r;
+    let b_norm = clamp(u.paper1.z * 0.01, -1.0, 1.0);
+    let c_norm = clamp(u.paper1.w * 0.01, -0.95, 0.99);
+    let contrast = clamp((1.0 + c_norm) / max(0.05, 1.0 - c_norm * 0.85), 0.1, 3.0);
+    g = clamp((g - 0.5) * contrast + 0.5 + b_norm * 0.5, 0.0, 1.0);
     if (u.paper2.x > 0.5) {
         g = 1.0 - g;
     }
-    let contrast = clamp(1.0 + u.paper1.w, 0.1, 3.0);
-    g = clamp((g - 0.5) * contrast + 0.5 + u.paper1.z, 0.0, 1.0);
 
     let density = clamp(u.paper0.x, 0.0, 1.0);
     let mode = u32(u.paper0.y + 0.5);
@@ -146,13 +151,14 @@ fn eval_paper_grain(doc_pos: vec2<f32>, base_alpha: f32) -> f32 {
         let ov = select(1.0 - 2.0 * (1.0 - base_alpha) * (1.0 - g), 2.0 * base_alpha * g, base_alpha < 0.5);
         out_a = mix(base_alpha, ov, density);
     } else if (mode == 7u) {
-        // ColorDodge
-        let cd = clamp(base_alpha / max(1.0 - g * 0.92, 0.08), 0.0, 1.0);
-        out_a = mix(base_alpha, cd, density);
-    } else {
+        // Normal (linear mix toward paper texture density)
+        out_a = mix(base_alpha, base_alpha * g, density * 0.85);
+    } else if (mode == 8u) {
         // ColorBurn
         let cb = clamp(1.0 - (1.0 - base_alpha) / max(g, 0.08), 0.0, 1.0);
         out_a = mix(base_alpha, cb, density);
+    } else {
+        out_a = base_alpha * mix(1.0, g, density);
     }
     return clamp(out_a, 0.0, 1.0);
 }
@@ -271,6 +277,9 @@ struct SpineNode {
 /// bevel corner subdivision, and anti-bowtie guard.
 pub struct RibbonMeshBuilder {
     nodes: Vec<SpineNode>,
+    /// Incremental unit segment tangent directions (`dirs[i]` = unit vector from `nodes[i]` to `nodes[i+1]`).
+    /// Maintained in O(1) per pushed node so `triangulate_range` is strictly `O(new_nodes)`!
+    dirs: Vec<(f32, f32)>,
     emitted_seg_count: usize,
     tip_w: u32,
     tip_h: u32,
@@ -280,12 +289,23 @@ pub struct RibbonMeshBuilder {
     total_arc_len: f32,
     accum_u: f32,
     tile_meta_cache: Vec<(usize, bool, bool)>, // (sub_tip_idx, flip_h, flip_v) per integer tile index
+    /// Pre-compiled CSP sensor LUTs (compiled ONCE on first `push_points`, ZERO per-frame rebuilds!).
+    cached_size_luts: Option<CompiledSensorLuts>,
+    cached_op_luts: Option<CompiledSensorLuts>,
+    luts_initialized: bool,
+    /// Incremental geometry + arc-length cache for `RibbonRepeatMode::Once` so UV re-normalization
+    /// never recomputes finalized segments' miters, bevels, or positions!
+    once_cached_verts: Vec<RibbonVertex>,
+    once_vert_arcs: Vec<f32>,
+    once_finalized_seg_count: usize,
+    once_finalized_vert_count: usize,
 }
 
 impl RibbonMeshBuilder {
     pub fn new(tip_w: u32, tip_h: u32, sub_tip_count: usize, seed: u64) -> Self {
         Self {
             nodes: Vec::with_capacity(256),
+            dirs: Vec::with_capacity(256),
             emitted_seg_count: 0,
             tip_w: tip_w.max(1),
             tip_h: tip_h.max(1),
@@ -295,6 +315,13 @@ impl RibbonMeshBuilder {
             total_arc_len: 0.0,
             accum_u: 0.0,
             tile_meta_cache: Vec::new(),
+            cached_size_luts: None,
+            cached_op_luts: None,
+            luts_initialized: false,
+            once_cached_verts: Vec::new(),
+            once_vert_arcs: Vec::new(),
+            once_finalized_seg_count: 0,
+            once_finalized_vert_count: 0,
         }
     }
 
@@ -317,8 +344,17 @@ impl RibbonMeshBuilder {
             self.tip_w,
             self.tip_h,
         );
-        let size_luts = CompiledSensorLuts::from_sensor(config.size_sensor.as_ref());
-        let op_luts = CompiledSensorLuts::from_sensor(config.opacity_sensor.as_ref());
+        if !self.luts_initialized {
+            self.cached_size_luts = config
+                .size_sensor
+                .as_ref()
+                .map(|s| CompiledSensorLuts::from_sensor(Some(s)));
+            self.cached_op_luts = config
+                .opacity_sensor
+                .as_ref()
+                .map(|s| CompiledSensorLuts::from_sensor(Some(s)));
+            self.luts_initialized = true;
+        }
 
         for &pt in points {
             let px = pt.x as f32;
@@ -335,14 +371,14 @@ impl RibbonMeshBuilder {
             let size_f = if let Some(ref s) = config.size_sensor {
                 evaluate_csp_sensor(
                     s,
-                    Some(&size_luts),
+                    self.cached_size_luts.as_ref(),
                     pressure,
                     tilt_mag,
                     vel,
                     self.total_arc_len,
                     self.rng.next_f32(),
                 )
-                .clamp(config.min_size_factor.max(0.04), 1.5)
+                .clamp(config.min_size_factor.max(0.04), 4.0)
             } else if config.use_pressure {
                 let min_f = config.min_size_factor.clamp(0.04, 1.0);
                 min_f + (1.0 - min_f) * pressure
@@ -353,7 +389,7 @@ impl RibbonMeshBuilder {
             let op_f = if let Some(ref s) = config.opacity_sensor {
                 evaluate_csp_sensor(
                     s,
-                    Some(&op_luts),
+                    self.cached_op_luts.as_ref(),
                     pressure,
                     tilt_mag,
                     vel,
@@ -386,6 +422,7 @@ impl RibbonMeshBuilder {
                 if d < 0.4 {
                     continue;
                 }
+                self.dirs.push((dx / d.max(1e-5), dy / d.max(1e-5)));
                 self.total_arc_len += d;
                 // Keep UV aspect ratio locked locally even as pressure changes brush width!
                 let avg_period = ((last.half_width * 2.0 / metrics_unit.ribbon_width.max(0.05))
@@ -406,17 +443,16 @@ impl RibbonMeshBuilder {
             });
         }
 
-        // For Repeat & Reverse modes we can incrementally emit finalized segments up to `len - 1`
+        // For Repeat & Reverse modes we incrementally emit finalized segments up to `len - 2`
         // (leaving 1 lookahead segment so miter joints stay exact as the next point arrives!).
         if self.nodes.len() < 2 {
             return None;
         }
-        let target_seg_end = if config.ribbon_repeat_mode == RibbonRepeatMode::Once {
-            // Once mode stretches U from 0..1 across full stroke; emit live preview from 0
-            out_verts.clear();
-            self.emitted_seg_count = 0;
-            self.nodes.len() - 1
-        } else if self.nodes.len() >= 3 {
+        if config.ribbon_repeat_mode == RibbonRepeatMode::Once {
+            return self.emit_once_incremental(config, metrics_unit.swap_uv_axes, false, out_verts);
+        }
+
+        let target_seg_end = if self.nodes.len() >= 3 {
             self.nodes.len() - 2
         } else {
             0
@@ -433,9 +469,84 @@ impl RibbonMeshBuilder {
             config,
             metrics_unit.swap_uv_axes,
             out_verts,
+            None,
         );
         self.emitted_seg_count = target_seg_end;
         compute_verts_bounds(&out_verts[start_vert..])
+    }
+
+    /// Incrementally updates geometry for `RibbonRepeatMode::Once` (triangulating ONLY newly
+    /// appended segments + the 1 lookahead tail segment) and re-normalizes ONLY the U coordinate
+    /// across cached vertices in O(V) without recomputing any finalized miters or bevels!
+    fn emit_once_incremental(
+        &mut self,
+        config: &NativeBrushConfig,
+        swap_uv: bool,
+        is_finish: bool,
+        out_verts: &mut Vec<RibbonVertex>,
+    ) -> Option<(f32, f32, f32, f32)> {
+        let total_segs = self.nodes.len().saturating_sub(1);
+        if total_segs == 0 {
+            return None;
+        }
+        // Discard only the previous transient tail segment (keeping all finalized segments intact!)
+        self.once_cached_verts.truncate(self.once_finalized_vert_count);
+        self.once_vert_arcs.truncate(self.once_finalized_vert_count);
+
+        let finalize_end = if is_finish {
+            total_segs
+        } else {
+            total_segs.saturating_sub(1)
+        };
+
+        let mut cached_verts = std::mem::take(&mut self.once_cached_verts);
+        let mut cached_arcs = std::mem::take(&mut self.once_vert_arcs);
+
+        if finalize_end > self.once_finalized_seg_count {
+            self.triangulate_range(
+                self.once_finalized_seg_count,
+                finalize_end,
+                config,
+                swap_uv,
+                &mut cached_verts,
+                Some(&mut cached_arcs),
+            );
+            self.once_finalized_seg_count = finalize_end;
+            self.once_finalized_vert_count = cached_verts.len();
+        }
+        if total_segs > finalize_end {
+            self.triangulate_range(
+                finalize_end,
+                total_segs,
+                config,
+                swap_uv,
+                &mut cached_verts,
+                Some(&mut cached_arcs),
+            );
+        }
+
+        // Fast O(V) UV-only re-normalization across the full stroke (`u = arc_len / total_arc`)
+        let inv_total_arc = 1.0 / self.total_arc_len.max(1e-4);
+        let (_, flip_h, _) = self.tile_meta_for(0, config);
+        for (v, &arc) in cached_verts.iter_mut().zip(cached_arcs.iter()) {
+            let mut lu = (arc * inv_total_arc).clamp(0.0, 1.0);
+            if flip_h {
+                lu = 1.0 - lu;
+            }
+            if swap_uv {
+                v.uv[1] = lu;
+            } else {
+                v.uv[0] = lu;
+            }
+        }
+
+        out_verts.clear();
+        out_verts.extend_from_slice(&cached_verts);
+
+        self.once_cached_verts = cached_verts;
+        self.once_vert_arcs = cached_arcs;
+        self.emitted_seg_count = total_segs;
+        compute_verts_bounds(out_verts)
     }
 
     /// Flushes the final lookahead segment on pointer-up (or full stretch for `Once`).
@@ -456,8 +567,7 @@ impl RibbonMeshBuilder {
             self.tip_h,
         );
         if config.ribbon_repeat_mode == RibbonRepeatMode::Once {
-            out_verts.clear();
-            self.emitted_seg_count = 0;
+            return self.emit_once_incremental(config, metrics_unit.swap_uv_axes, true, out_verts);
         }
         let seg_end = self.nodes.len() - 1;
         if seg_end <= self.emitted_seg_count {
@@ -470,6 +580,7 @@ impl RibbonMeshBuilder {
             config,
             metrics_unit.swap_uv_axes,
             out_verts,
+            None,
         );
         self.emitted_seg_count = seg_end;
         compute_verts_bounds(&out_verts[start_vert..])
@@ -550,6 +661,7 @@ impl RibbonMeshBuilder {
         config: &NativeBrushConfig,
         swap_uv: bool,
         out_verts: &mut Vec<RibbonVertex>,
+        mut out_arcs: Option<&mut Vec<f32>>,
     ) {
         let n = self.nodes.len();
         if n < 2 || seg_start >= seg_end {
@@ -557,21 +669,14 @@ impl RibbonMeshBuilder {
         }
         let total_arc = self.total_arc_len.max(1e-4);
 
-        let mut dirs: Vec<(f32, f32)> = Vec::with_capacity(n - 1);
-        for i in 0..(n - 1) {
-            let dx = self.nodes[i + 1].x - self.nodes[i].x;
-            let dy = self.nodes[i + 1].y - self.nodes[i].y;
-            let len = (dx * dx + dy * dy).sqrt().max(1e-5);
-            dirs.push((dx / len, dy / len));
-        }
-
         for seg in seg_start..seg_end {
             let a = self.nodes[seg];
             let b = self.nodes[seg + 1];
-            let d = dirs[seg];
-            let (mut l0, mut r0, _bev0, _) = Self::compute_node_edges(&self.nodes, &dirs, seg, d);
+            let d = self.dirs[seg];
+            let (mut l0, mut r0, _bev0, _) =
+                Self::compute_node_edges(&self.nodes, &self.dirs, seg, d);
             let (mut l1, mut r1, bev1, _) =
-                Self::compute_node_edges(&self.nodes, &dirs, seg + 1, d);
+                Self::compute_node_edges(&self.nodes, &self.dirs, seg + 1, d);
 
             // Anti-bowtie winding guard: if left or right edge crosses backward along segment tangent,
             // clamp the offending inner corner cleanly to prevent self-intersecting bowtie quads!
@@ -676,12 +781,17 @@ impl RibbonMeshBuilder {
                     RibbonVertex { doc_pos: [pl1.0, pl1.1], uv: uv_l1, fg_alpha: c1, sub_bg },
                     RibbonVertex { doc_pos: [pr1.0, pr1.1], uv: uv_r1, fg_alpha: c1, sub_bg },
                 );
+                if let Some(arcs) = out_arcs.as_deref_mut() {
+                    let arc0 = a.arc_len + (b.arc_len - a.arc_len) * t0;
+                    let arc1 = a.arc_len + (b.arc_len - a.arc_len) * t1;
+                    arcs.extend_from_slice(&[arc0, arc0, arc1, arc0, arc1, arc1]);
+                }
             }
 
             // Emit bevel fan bridge on sharp corners (`seg + 1` joining `dirs[seg]` -> `dirs[seg + 1]`)
-            if bev1 && seg + 1 < dirs.len() {
-                let d0 = dirs[seg];
-                let d1 = dirs[seg + 1];
+            if bev1 && seg + 1 < self.dirs.len() {
+                let d0 = self.dirs[seg];
+                let d1 = self.dirs[seg + 1];
                 let cross = d0.0 * d1.1 - d0.1 * d1.0;
                 if cross.abs() > 1e-4 {
                     let n0 = (-d0.1, d0.0);
@@ -742,6 +852,9 @@ impl RibbonMeshBuilder {
                             fg_alpha: col,
                             sub_bg,
                         });
+                        if let Some(arcs) = out_arcs.as_deref_mut() {
+                            arcs.extend_from_slice(&[b.arc_len, b.arc_len, b.arc_len]);
+                        }
                     }
                 }
             }
@@ -819,7 +932,8 @@ pub fn collect_ribbon_touched_tiles(verts: &[RibbonVertex]) -> HashSet<TileCoord
 }
 
 /// Compiled `wgpu` render pipeline rendering [`RibbonVertex`] meshes directly into sparse
-/// `256×256` `Rgba16Float` stroke tiles (supporting both primary ribbons and Dual Brush ribbons!).
+/// `256×256` `Rgba16Float` stroke tiles (supporting both primary ribbons and Dual Brush ribbons!)
+/// with per-tile triangle index binning and cached `BindGroup`s.
 pub struct GpuRibbonPipeline {
     bgl: wgpu::BindGroupLayout,
     pipeline_alpha_over: wgpu::RenderPipeline,
@@ -827,8 +941,18 @@ pub struct GpuRibbonPipeline {
     linear_sampler: wgpu::Sampler,
     repeat_sampler: wgpu::Sampler,
     uniform_buf: wgpu::Buffer,
+    uniform_cap: usize,
+    uniform_buf_gen: u64,
     vert_buf: wgpu::Buffer,
     vert_capacity: usize,
+    index_buf: wgpu::Buffer,
+    index_capacity: usize,
+    uniform_staging: Vec<u8>,
+    index_staging: Vec<u32>,
+    cached_bg: Option<((u64, u64, u64), wgpu::BindGroup)>,
+    pub last_batch_binned_indices: usize,
+    pub last_batch_unbinned_indices: usize,
+    pub bind_group_rebuilds: u64,
 }
 
 impl GpuRibbonPipeline {
@@ -841,8 +965,10 @@ impl GpuRibbonPipeline {
                     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+                        has_dynamic_offset: true,
+                        min_binding_size: NonZeroU64::new(
+                            std::mem::size_of::<RibbonTileUniforms>() as u64,
+                        ),
                     },
                     count: None,
                 },
@@ -983,9 +1109,10 @@ impl GpuRibbonPipeline {
             ..Default::default()
         });
 
+        let uniform_cap = 64usize;
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ink-ribbon-uniforms"),
-            size: std::mem::size_of::<RibbonTileUniforms>() as u64,
+            label: Some("ink-ribbon-uniforms-dyn"),
+            size: uniform_cap as u64 * RIBBON_UNIFORM_STRIDE,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -996,6 +1123,13 @@ impl GpuRibbonPipeline {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let index_capacity = 8192usize;
+        let index_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ink-ribbon-binned-indices"),
+            size: (index_capacity * std::mem::size_of::<u32>()) as u64,
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
 
         Self {
             bgl,
@@ -1004,29 +1138,39 @@ impl GpuRibbonPipeline {
             linear_sampler,
             repeat_sampler,
             uniform_buf,
+            uniform_cap,
+            uniform_buf_gen: 1,
             vert_buf,
             vert_capacity,
+            index_buf,
+            index_capacity,
+            uniform_staging: Vec::with_capacity(64 * RIBBON_UNIFORM_STRIDE as usize),
+            index_staging: Vec::with_capacity(4096),
+            cached_bg: None,
+            last_batch_binned_indices: 0,
+            last_batch_unbinned_indices: 0,
+            bind_group_rebuilds: 0,
         }
     }
 
-    /// Renders `verts` into a single `256×256` `Rgba16Float` target tile view at `coord`.
+    /// Renders `verts` into a batch of `256×256` `Rgba16Float` target tile views with per-tile
+    /// triangle index binning, cached `BindGroup`, and **ONE vertex upload + ONE index upload +
+    /// ONE dynamic uniform upload + ONE `CommandEncoder` + ONE `queue.submit`**!
     #[allow(clippy::too_many_arguments)]
-    pub fn render_into_tile(
+    pub fn render_into_tiles_batch(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        target_view: &wgpu::TextureView,
-        coord: TileCoord,
+        targets: &[(TileCoord, &wgpu::TextureView, bool)],
         verts: &[RibbonVertex],
         config: &NativeBrushConfig,
         tip_arr: Option<&GpuTipArray>,
         dummy_tip_view: &wgpu::TextureView,
         paper_tex: Option<&GpuPaperTexture>,
         dummy_paper_view: &wgpu::TextureView,
-        clear_first: bool,
         use_max_blend: bool,
     ) {
-        if verts.is_empty() {
+        if verts.is_empty() || targets.is_empty() {
             return;
         }
         if verts.len() > self.vert_capacity {
@@ -1040,6 +1184,66 @@ impl GpuRibbonPipeline {
         }
         queue.write_buffer(&self.vert_buf, 0, bytemuck::cast_slice(verts));
 
+        // 1. Bin triangles strictly into the tiles they overlap (ZERO full-mesh redraw per tile!)
+        let mut target_map: HashMap<TileCoord, usize> = HashMap::with_capacity(targets.len());
+        for (i, &(coord, _, _)) in targets.iter().enumerate() {
+            target_map.insert(coord, i);
+        }
+        let mut tile_bins: Vec<Vec<u32>> = vec![Vec::new(); targets.len()];
+        for (tri_idx, tri) in verts.as_chunks::<3>().0.iter().enumerate() {
+            let min_x = tri[0].doc_pos[0].min(tri[1].doc_pos[0]).min(tri[2].doc_pos[0]) - 1.0;
+            let min_y = tri[0].doc_pos[1].min(tri[1].doc_pos[1]).min(tri[2].doc_pos[1]) - 1.0;
+            let max_x = tri[0].doc_pos[0].max(tri[1].doc_pos[0]).max(tri[2].doc_pos[0]) + 1.0;
+            let max_y = tri[0].doc_pos[1].max(tri[1].doc_pos[1]).max(tri[2].doc_pos[1]) + 1.0;
+            let tx0 = (min_x.floor() as i32).div_euclid(TILE_SIZE as i32);
+            let ty0 = (min_y.floor() as i32).div_euclid(TILE_SIZE as i32);
+            let tx1 = (max_x.ceil() as i32).div_euclid(TILE_SIZE as i32);
+            let ty1 = (max_y.ceil() as i32).div_euclid(TILE_SIZE as i32);
+            let base = (tri_idx * 3) as u32;
+            for ty in ty0..=ty1 {
+                for tx in tx0..=tx1 {
+                    if let Some(&t_idx) = target_map.get(&TileCoord::new(tx, ty)) {
+                        tile_bins[t_idx].extend_from_slice(&[base, base + 1, base + 2]);
+                    }
+                }
+            }
+        }
+
+        self.index_staging.clear();
+        let mut tile_ranges: Vec<(u32, u32)> = Vec::with_capacity(targets.len());
+        for bin in &tile_bins {
+            let start = self.index_staging.len() as u32;
+            let count = bin.len() as u32;
+            self.index_staging.extend_from_slice(bin);
+            tile_ranges.push((start, count));
+        }
+        self.last_batch_binned_indices = self.index_staging.len();
+        self.last_batch_unbinned_indices = targets.len() * verts.len();
+
+        if !self.index_staging.is_empty() {
+            if self.index_staging.len() > self.index_capacity {
+                self.index_capacity = self.index_staging.len().next_power_of_two().max(8192);
+                self.index_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("ink-ribbon-binned-indices"),
+                    size: (self.index_capacity * std::mem::size_of::<u32>()) as u64,
+                    usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+            }
+            queue.write_buffer(&self.index_buf, 0, bytemuck::cast_slice(&self.index_staging));
+        }
+
+        if targets.len() > self.uniform_cap {
+            self.uniform_cap = targets.len().next_power_of_two().max(64);
+            self.uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ink-ribbon-uniforms-dyn"),
+                size: self.uniform_cap as u64 * RIBBON_UNIFORM_STRIDE,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.uniform_buf_gen = self.uniform_buf_gen.saturating_add(1);
+        }
+
         let paper_mode_u = match config.paper_texture_mode {
             CspPaperTextureMode::Multiply => 0.0,
             CspPaperTextureMode::Subtract => 1.0,
@@ -1051,80 +1255,116 @@ impl GpuRibbonPipeline {
             CspPaperTextureMode::Normal => 7.0,
             CspPaperTextureMode::ColorBurn => 8.0,
         };
-        let (tip_view, has_tip, tip_w, tip_h) = match tip_arr {
-            Some(t) => (&t.view, 1u32, t.width as f32, t.height as f32),
-            None => (dummy_tip_view, 0u32, 64.0, 64.0),
+        let (tip_view, tip_id, has_tip, tip_w, tip_h) = match tip_arr {
+            Some(t) => (&t.view, t.id, 1u32, t.width as f32, t.height as f32),
+            None => (dummy_tip_view, 0u64, 0u32, 64.0, 64.0),
         };
-        let (paper_view, has_paper) = match paper_tex {
-            Some(p) if config.effective_grain_strength() > 1e-4 => (&p.view, 1u32),
-            _ => (dummy_paper_view, 0u32),
+        let (paper_view, paper_id, has_paper) = match paper_tex {
+            Some(p) if config.effective_grain_strength() > 1e-4 => (&p.view, p.id, 1u32),
+            _ => (dummy_paper_view, 0u64, 0u32),
         };
 
-        let uniforms = RibbonTileUniforms {
-            tile_rect: [
-                (coord.tx * TILE_SIZE as i32) as f32,
-                (coord.ty * TILE_SIZE as i32) as f32,
-                TILE_SIZE as f32,
-                config.anti_alias as f32,
-            ],
-            flags: [
-                u32::from(config.is_color_tip),
-                u32::from(config.is_dual_tone_tip),
-                has_tip,
-                has_paper,
-            ],
-            paper0: [
-                config.effective_grain_strength(),
-                paper_mode_u,
-                config.paper_texture_scale.max(0.05),
-                config.paper_texture_rotate.to_radians(),
-            ],
-            paper1: [
-                config.paper_texture_offset_x,
-                config.paper_texture_offset_y,
-                config.paper_texture_brightness,
-                config.paper_texture_contrast,
-            ],
-            paper2: [
-                if config.paper_texture_invert { 1.0 } else { 0.0 },
-                if config.emphasize_density { 1.0 } else { 0.0 },
-                tip_w,
-                tip_h,
-            ],
-        };
-        queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+        let stride = RIBBON_UNIFORM_STRIDE as usize;
+        self.uniform_staging.clear();
+        self.uniform_staging.resize(targets.len() * stride, 0u8);
+        for (i, &(coord, _, _)) in targets.iter().enumerate() {
+            let uniforms = RibbonTileUniforms {
+                tile_rect: [
+                    (coord.tx * TILE_SIZE as i32) as f32,
+                    (coord.ty * TILE_SIZE as i32) as f32,
+                    TILE_SIZE as f32,
+                    config.anti_alias as f32,
+                ],
+                flags: [
+                    u32::from(config.is_color_tip),
+                    u32::from(config.is_dual_tone_tip),
+                    has_tip,
+                    has_paper,
+                ],
+                paper0: [
+                    config.effective_grain_strength(),
+                    paper_mode_u,
+                    config.paper_texture_scale.max(0.05),
+                    config.paper_texture_rotate.to_radians(),
+                ],
+                paper1: [
+                    config.paper_texture_offset_x,
+                    config.paper_texture_offset_y,
+                    config.paper_texture_brightness,
+                    config.paper_texture_contrast,
+                ],
+                paper2: [
+                    if config.paper_texture_invert { 1.0 } else { 0.0 },
+                    if config.emphasize_density { 1.0 } else { 0.0 },
+                    tip_w,
+                    tip_h,
+                ],
+            };
+            let src = bytemuck::bytes_of(&uniforms);
+            self.uniform_staging[i * stride..i * stride + src.len()].copy_from_slice(src);
+        }
+        queue.write_buffer(&self.uniform_buf, 0, &self.uniform_staging);
 
-        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("ink-ribbon-bg"),
-            layout: &self.bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(tip_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(paper_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::Sampler(&self.repeat_sampler),
-                },
-            ],
-        });
+        // Cached BindGroup keyed by (uniform_buf_gen, tip_id, paper_id) — ZERO per-frame churn!
+        let bg_key = (self.uniform_buf_gen, tip_id, paper_id);
+        if self
+            .cached_bg
+            .as_ref()
+            .map(|(k, _)| *k != bg_key)
+            .unwrap_or(true)
+        {
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ink-ribbon-bg"),
+                layout: &self.bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &self.uniform_buf,
+                            offset: 0,
+                            size: NonZeroU64::new(std::mem::size_of::<RibbonTileUniforms>() as u64),
+                        }),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(tip_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(paper_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::Sampler(&self.repeat_sampler),
+                    },
+                ],
+            });
+            self.cached_bg = Some((bg_key, bg));
+            self.bind_group_rebuilds += 1;
+        }
+        let bg = &self.cached_bg.as_ref().expect("ribbon bg cached").1;
+
+        let pipeline = if use_max_blend {
+            &self.pipeline_max
+        } else {
+            &self.pipeline_alpha_over
+        };
+        let vert_bytes = std::mem::size_of_val(verts) as u64;
+        let idx_bytes = (self.index_staging.len() * std::mem::size_of::<u32>()) as u64;
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("ink-ribbon-tile-enc"),
+            label: Some("ink-ribbon-batch-enc"),
         });
-        {
+        for (i, &(_, target_view, clear_first)) in targets.iter().enumerate() {
+            let (start_idx, count) = tile_ranges[i];
+            if count == 0 && !clear_first {
+                continue;
+            }
+            let dyn_off = (i as u32) * (RIBBON_UNIFORM_STRIDE as u32);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("ink-ribbon-tile-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1145,15 +1385,45 @@ impl GpuRibbonPipeline {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(if use_max_blend {
-                &self.pipeline_max
-            } else {
-                &self.pipeline_alpha_over
-            });
-            pass.set_bind_group(0, &bg, &[]);
-            pass.set_vertex_buffer(0, self.vert_buf.slice(0..std::mem::size_of_val(verts) as u64));
-            pass.draw(0..verts.len() as u32, 0..1);
+            if count > 0 {
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, bg, &[dyn_off]);
+                pass.set_vertex_buffer(0, self.vert_buf.slice(0..vert_bytes));
+                pass.set_index_buffer(self.index_buf.slice(0..idx_bytes), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(start_idx..(start_idx + count), 0, 0..1);
+            }
         }
         queue.submit(Some(encoder.finish()));
+    }
+
+    /// Renders `verts` into a single `256×256` `Rgba16Float` target tile view at `coord`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_into_tile(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target_view: &wgpu::TextureView,
+        coord: TileCoord,
+        verts: &[RibbonVertex],
+        config: &NativeBrushConfig,
+        tip_arr: Option<&GpuTipArray>,
+        dummy_tip_view: &wgpu::TextureView,
+        paper_tex: Option<&GpuPaperTexture>,
+        dummy_paper_view: &wgpu::TextureView,
+        clear_first: bool,
+        use_max_blend: bool,
+    ) {
+        self.render_into_tiles_batch(
+            device,
+            queue,
+            &[(coord, target_view, clear_first)],
+            verts,
+            config,
+            tip_arr,
+            dummy_tip_view,
+            paper_tex,
+            dummy_paper_view,
+            use_max_blend,
+        );
     }
 }

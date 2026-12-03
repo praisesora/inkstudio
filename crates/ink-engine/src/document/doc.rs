@@ -259,6 +259,21 @@ impl Document {
         alpha
     }
 
+    /// Sets the active layer ID if valid (or clears it when `None`), marking the compositor dirty.
+    pub fn set_active_layer(&mut self, layer_id: Option<LayerId>) -> bool {
+        let next = match layer_id {
+            Some(ref id) if self.layer(id).is_some() => Some(id.clone()),
+            None => None,
+            _ => return false,
+        };
+        if self.active_layer_id == next {
+            return false;
+        }
+        self.active_layer_id = next;
+        self.dirty_for_render = true;
+        true
+    }
+
     /// Builds a compact metadata snapshot for React (ZERO full-res pixel buffers!).
     pub fn snapshot_meta(&self) -> DocumentMetaSnapshot {
         DocumentMetaSnapshot {
@@ -266,6 +281,7 @@ impl Document {
             name: self.name.clone(),
             dimensions: self.dimensions,
             color_mode: self.color_mode,
+            default_tone_frequency: self.default_tone_frequency,
             layers: self.layers.iter().map(|l| l.meta.clone()).collect(),
             active_layer_id: self.active_layer_id.clone(),
             history: self.history.snapshot(),
@@ -279,7 +295,7 @@ impl Document {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn record_tree_history(
+    pub fn record_tree_history(
         &mut self,
         action_type: &str,
         label: impl Into<String>,
@@ -496,7 +512,7 @@ impl Document {
             return Err(format!("Layer not found: {layer_id}"));
         };
 
-        let mut tile_deltas = Vec::new();
+        let tile_deltas = Vec::new();
         let mut visual_changed = false;
 
         if let Some(name) = patch.name {
@@ -624,17 +640,17 @@ impl Document {
             node.meta.impasto_light = Some(light);
             visual_changed = true;
         }
+        let mut before_grids = Vec::new();
+        let mut after_grids = Vec::new();
         if let Some(expr) = patch.expression_color {
             node.meta.expression_color = Some(expr);
             let target_fmt = expr.to_tile_format();
             if node.grid.format != target_fmt && node.meta.layer_type.has_tiles() {
-                let before_snap = node.grid.snapshot_all_cow(TileKind::Raster);
+                before_grids.push((layer_id.to_string(), node.grid.clone_cow()));
                 let threshold = node.meta.mono_threshold.unwrap_or(128);
                 node.grid
                     .convert_format(target_fmt, threshold, true, scratch)?;
-                tile_deltas =
-                    node.grid
-                        .diff_from_full_snapshot(layer_id, TileKind::Raster, &before_snap);
+                after_grids.push((layer_id.to_string(), node.grid.clone_cow()));
             }
             visual_changed = true;
         }
@@ -654,8 +670,8 @@ impl Document {
                 Some(layer_id.to_string()),
                 before_layers,
                 before_active,
-                Vec::new(),
-                Vec::new(),
+                before_grids,
+                after_grids,
                 tile_deltas,
                 patch.coalesce_key,
             );
@@ -760,6 +776,9 @@ impl Document {
         let Some(node) = self.layer_mut(layer_id) else {
             return Err(format!("Layer not found: {layer_id}"));
         };
+        if node.meta.locked {
+            return Err("Target layer is locked".to_string());
+        }
         let before_snap = node.grid.snapshot_all_cow(TileKind::Raster);
         let before_impasto_snap = node.grid.snapshot_all_cow(TileKind::ImpastoHeight);
         if is_bg {
@@ -817,11 +836,13 @@ impl Document {
         let Some(node) = self.layer_mut(layer_id) else {
             return Err(format!("Layer not found: {layer_id}"));
         };
+        let before_grid = (layer_id.to_string(), node.grid.clone_cow());
         node.grid.init_mask(default_value);
         node.meta.has_mask = true;
         node.meta.mask_enabled = Some(true);
         node.meta.mask_linked = Some(true);
-        node.meta.mask_version = Some(node.grid.layer_version);
+        node.meta.mask_version = Some(node.grid.mask_version);
+        let after_grid = (layer_id.to_string(), node.grid.clone_cow());
         let updated = node.meta.clone();
         self.dirty_for_render = true;
 
@@ -832,8 +853,8 @@ impl Document {
                 Some(layer_id.to_string()),
                 before_layers,
                 before_active,
-                Vec::new(),
-                Vec::new(),
+                vec![before_grid],
+                vec![after_grid],
                 Vec::new(),
                 None,
             );
@@ -1001,7 +1022,10 @@ impl Document {
         let Some(folder_idx) = self.layer_index(folder_id) else {
             return Err(format!("Folder not found: {folder_id}"));
         };
-        if self.layers[folder_idx].meta.layer_type != LayerType::Folder {
+        if !matches!(
+            self.layers[folder_idx].meta.layer_type,
+            LayerType::Folder | LayerType::FrameFolder
+        ) {
             return Err(format!("Layer {folder_id} is not a folder"));
         }
 
@@ -1032,7 +1056,7 @@ impl Document {
         let h = self.dimensions.height;
         let rect = RectI32::new(0, 0, w, h);
 
-        // Composite visible descendant raster layers bottom-to-top
+        // Composite visible descendant raster layers bottom-to-top (honoring nested subfolder visibility & opacity)
         let mut merged_rgba = vec![0u8; (w as usize) * (h as usize) * 4];
         for layer in self.layers.iter().rev() {
             if !to_remove.contains(&layer.meta.id)
@@ -1042,8 +1066,27 @@ impl Document {
             {
                 continue;
             }
-            let op = layer.meta.opacity.clamp(0.0, 1.0);
-            if op <= 0.001 || layer.grid.tiles.is_empty() {
+            let mut sub_visible = true;
+            let mut sub_opacity = layer.meta.opacity.clamp(0.0, 1.0);
+            let mut cur_parent = layer.meta.parent_id.as_deref();
+            let mut depth = 0usize;
+            while let Some(pid) = cur_parent {
+                if pid == folder_id || depth > 64 {
+                    break;
+                }
+                depth += 1;
+                if let Some(pnode) = self.layer(pid) {
+                    if !pnode.meta.visible {
+                        sub_visible = false;
+                        break;
+                    }
+                    sub_opacity *= pnode.meta.opacity.clamp(0.0, 1.0);
+                    cur_parent = pnode.meta.parent_id.as_deref();
+                } else {
+                    break;
+                }
+            }
+            if !sub_visible || sub_opacity <= 0.001 || layer.grid.tiles.is_empty() {
                 continue;
             }
             let mut src_rgba = layer.grid.read_rgba8_rect(rect, false, scratch)?;
@@ -1053,7 +1096,7 @@ impl Document {
                     px[3] = ((u32::from(px[3]) * u32::from(m) + 127) / 255) as u8;
                 }
             }
-            compositor_cpu::blend_rgba8_over(&mut merged_rgba, &src_rgba, op, layer.meta.blend_mode);
+            compositor_cpu::blend_rgba8_over(&mut merged_rgba, &src_rgba, sub_opacity, layer.meta.blend_mode);
         }
 
         // Preserve folder mask if present
@@ -1063,13 +1106,18 @@ impl Document {
             new_grid.has_mask = true;
             new_grid.mask_default_value = self.layers[folder_idx].grid.mask_default_value;
             new_grid.mask_tiles = self.layers[folder_idx].grid.mask_tiles.clone();
+            new_grid.mask_version = self.layers[folder_idx].grid.mask_version;
         }
 
         let new_id = new_layer_id.into();
         let mut new_meta = LayerNodeMeta::new_raster(new_id.clone(), folder_meta.name.clone());
         new_meta.visible = folder_meta.visible;
         new_meta.opacity = folder_meta.opacity;
-        new_meta.blend_mode = folder_meta.blend_mode;
+        new_meta.blend_mode = if folder_meta.blend_mode == BlendMode::PassThrough {
+            BlendMode::Normal
+        } else {
+            folder_meta.blend_mode
+        };
         new_meta.clipped = folder_meta.clipped;
         new_meta.parent_id = folder_meta.parent_id.clone();
         new_meta.has_mask = folder_meta.has_mask;
@@ -1164,7 +1212,7 @@ impl Document {
 
         if is_mask {
             node.meta.has_mask = true;
-            node.meta.mask_version = Some(node.grid.layer_version);
+            node.meta.mask_version = Some(node.grid.mask_version);
         }
 
         // Bump remote_epoch on tiles mutated by remote collaboration peers
@@ -1562,7 +1610,7 @@ impl Document {
                 }
                 node.grid.apply_delta(delta, is_undo);
                 if delta.kind == TileKind::Mask {
-                    node.meta.mask_version = Some(node.grid.layer_version);
+                    node.meta.mask_version = Some(node.grid.mask_version);
                 }
                 changed_layer_ids.insert(delta.layer_id.clone());
             }
@@ -1661,6 +1709,51 @@ impl Document {
         )?;
         let png = png_codec::encode_rgba8_to_png(w, h, &rgba)?;
         Ok((w, h, png))
+    }
+
+    /// Zero-copy Copy-on-Write snapshot of document metadata and `Arc<TileData>` grids for
+    /// lock-free background I/O (recovery checkpoints, `.ink` ZIP serialization, GPU/CPU flatten).
+    /// Runs in microseconds under a brief `docs.read()` guard so the guard can be dropped
+    /// immediately before any DEFLATE/ZIP/PNG/GPU readback work begins.
+    pub fn clone_cow_snapshot(&self) -> Self {
+        let layers = self
+            .layers
+            .iter()
+            .map(|l| LayerNode {
+                meta: l.meta.clone(),
+                grid: SparseLayerGrid {
+                    format: l.grid.format,
+                    tiles: l.grid.tiles.clone(),
+                    has_mask: l.grid.has_mask,
+                    mask_default_value: l.grid.mask_default_value,
+                    mask_tiles: l.grid.mask_tiles.clone(),
+                    impasto_tiles: l.grid.impasto_tiles.clone(),
+                    dirty_lods: [HashSet::new(), HashSet::new(), HashSet::new()],
+                    layer_version: l.grid.layer_version,
+                    mask_version: l.grid.mask_version,
+                    remote_epochs: HashMap::new(),
+                },
+            })
+            .collect();
+        Self {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            dimensions: self.dimensions,
+            color_mode: self.color_mode,
+            default_tone_frequency: self.default_tone_frequency,
+            layers,
+            active_layer_id: self.active_layer_id.clone(),
+            history: HistoryStack::new(0),
+            perspective_ruler: self.perspective_ruler.clone(),
+            straight_ruler: self.straight_ruler.clone(),
+            animation_timeline: self.animation_timeline.clone(),
+            timelapse: self.timelapse.clone(),
+            work_time_ms: self.work_time_ms,
+            preview_data_url: None,
+            selection: None,
+            dirty_for_render: false,
+            last_accessed_ms: self.last_accessed_ms,
+        }
     }
 
     /// Collects all `Arc<TileData>` references in this document (layers + history).

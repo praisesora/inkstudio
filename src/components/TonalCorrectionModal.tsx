@@ -184,6 +184,7 @@ export const TonalCorrectionModal: React.FC<TonalCorrectionModalProps> = ({
 
   // Window drag handlers
   const handleDragPointerDown = (e: React.PointerEvent) => {
+    if ((e.target as HTMLElement | null)?.closest('button, input, select, textarea')) return;
     isDraggingRef.current = true;
     dragStartRef.current = {
       startX: e.clientX,
@@ -191,7 +192,11 @@ export const TonalCorrectionModal: React.FC<TonalCorrectionModalProps> = ({
       initX: pos.x,
       initY: pos.y,
     };
-    (e.target as HTMLElement).setPointerCapture(e.pointerId);
+    try {
+      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore synthetic/unsupported pointer capture
+    }
   };
 
   const handleDragPointerMove = (e: React.PointerEvent) => {
@@ -207,7 +212,7 @@ export const TonalCorrectionModal: React.FC<TonalCorrectionModalProps> = ({
   const handleDragPointerUp = (e: React.PointerEvent) => {
     isDraggingRef.current = false;
     try {
-      (e.target as HTMLElement).releasePointerCapture(e.pointerId);
+      (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
     } catch {
       // Ignore
     }
@@ -284,7 +289,12 @@ export const TonalCorrectionModal: React.FC<TonalCorrectionModalProps> = ({
       if (e.key === 'Escape') {
         e.preventDefault();
         onClose();
-      } else if (e.key === 'Enter' && !(e.target instanceof HTMLTextAreaElement)) {
+      } else if (
+        e.key === 'Enter' &&
+        !(e.target instanceof HTMLTextAreaElement) &&
+        !(e.target instanceof HTMLButtonElement) &&
+        !(e.target instanceof HTMLSelectElement)
+      ) {
         e.preventDefault();
         onApply(type, currentParams);
       }
@@ -335,6 +345,7 @@ export const TonalCorrectionModal: React.FC<TonalCorrectionModalProps> = ({
           onPointerDown={handleDragPointerDown}
           onPointerMove={handleDragPointerMove}
           onPointerUp={handleDragPointerUp}
+          onPointerCancel={handleDragPointerUp}
           className="h-10 px-4 bg-ui-header border-b border-ui-subtle flex items-center justify-between cursor-move"
         >
           <span id="tonal-modal-title" className="font-medium text-ui-primary">

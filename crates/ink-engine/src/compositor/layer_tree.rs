@@ -4,6 +4,7 @@
 //! Direct Rust port of `src/utils/compositor/layerTree.ts` with animation cel visibility
 //! override support and index-based tree nodes.
 
+use super::parse_layer_styles;
 use crate::document::{BlendMode, LayerNode, LayerType};
 use std::collections::{HashMap, HashSet};
 
@@ -81,6 +82,19 @@ pub fn is_node_visible(
 #[inline]
 pub fn layer_has_active_mask(layer: &LayerNode) -> bool {
     (layer.grid.has_mask || layer.meta.has_mask) && layer.meta.mask_enabled.unwrap_or(true)
+}
+
+/// Returns true ONLY when a folder-like node truly composites as non-isolated `PassThrough`
+/// (unmasked, unstyled, `opacity == 1.0`, and `blend_mode == PassThrough`).
+/// Any folder with a mask, active styles, or `opacity < 1.0` MUST be isolated so its children
+/// composite as a group and then blend onto the backdrop with `Normal`.
+#[inline]
+pub fn folder_is_true_pass_through(layer: &LayerNode) -> bool {
+    layer.meta.layer_type.is_folder_like()
+        && layer.meta.blend_mode == BlendMode::PassThrough
+        && layer.meta.opacity >= 0.999
+        && !layer_has_active_mask(layer)
+        && !parse_layer_styles(layer.meta.styles.as_ref()).has_active()
 }
 
 /// Builds a hierarchical top-to-bottom tree from InkStudio's flat top-to-bottom `layers` slice.
@@ -193,10 +207,8 @@ pub fn flatten_layer_tree_to_units(
             continue;
         }
 
-        let has_folder_mask = layer_has_active_mask(base_layer);
         if base_layer.meta.layer_type == LayerType::Folder
-            && base_layer.meta.blend_mode == BlendMode::PassThrough
-            && !has_folder_mask
+            && folder_is_true_pass_through(base_layer)
             && group.clipped_nodes.is_empty()
         {
             let nested = flatten_layer_tree_to_units(
@@ -228,6 +240,39 @@ pub fn flatten_layer_tree_to_units(
 /// Returns true if a compositing unit is strictly Porter-Duff source-over associative with
 /// respect to the backdrop below it (safe to pre-bake onto transparent target and composite
 /// with `Normal` blend mode).
+fn subtree_is_normal_associative(
+    node: &LayerTreeNode,
+    layers: &[LayerNode],
+    cel_overrides: &HashMap<String, bool>,
+) -> bool {
+    let Some(layer) = layers.get(node.layer_index) else {
+        return true;
+    };
+    if !is_node_visible(layer, cel_overrides) || layer.meta.opacity <= 0.001 {
+        return true;
+    }
+    if layer.meta.layer_type == LayerType::Adjustment {
+        return false;
+    }
+    if !matches!(
+        layer.meta.blend_mode,
+        BlendMode::Normal | BlendMode::PassThrough
+    ) {
+        return false;
+    }
+    // Only true non-isolated PassThrough folders allow inner blend modes / adjustments
+    // to interact with the backdrop below. Masked, styled, or translucent PassThrough
+    // folders are isolated and composite with Normal -> strictly associative!
+    if folder_is_true_pass_through(layer) {
+        for child in &node.children {
+            if !subtree_is_normal_associative(child, layers, cel_overrides) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 pub fn is_unit_normal_associative(
     unit: &CompositingUnit,
     layers: &[LayerNode],
@@ -239,35 +284,23 @@ pub fn is_unit_normal_associative(
     if base_layer.meta.layer_type == LayerType::Adjustment {
         return false;
     }
-    if base_layer.meta.layer_type.is_folder_like() {
-        return matches!(
-            base_layer.meta.blend_mode,
-            BlendMode::Normal | BlendMode::PassThrough
-        );
-    }
     if !matches!(
         base_layer.meta.blend_mode,
         BlendMode::Normal | BlendMode::PassThrough
     ) {
         return false;
     }
-    for cn in &unit.group.clipped_nodes {
-        let Some(cl) = layers.get(cn.layer_index) else {
-            continue;
-        };
-        if !is_node_visible(cl, cel_overrides)
-            || cl.meta.opacity <= 0.001
-            || cl.meta.layer_type.is_folder_like()
-        {
-            continue;
-        }
-        if !matches!(
-            cl.meta.blend_mode,
-            BlendMode::Normal | BlendMode::PassThrough
-        ) {
-            return false;
+    if folder_is_true_pass_through(base_layer) {
+        for child in &unit.group.base_node.children {
+            if !subtree_is_normal_associative(child, layers, cel_overrides) {
+                return false;
+            }
         }
     }
+    // Because clipped children are composited onto an isolated clip group containing `base`
+    // using `source-atop` and then composited onto `dst` once with `base`'s blend mode,
+    // a clipping chain with Normal/PassThrough base is associative even when clipped children
+    // use non-Normal blend modes or Adjustment layers!
     true
 }
 
@@ -282,6 +315,16 @@ pub fn can_single_unit_bake_with_blend_mode(
     if base_layer.meta.layer_type == LayerType::Adjustment {
         return None;
     }
+    let has_visible_clipped = unit.group.clipped_nodes.iter().any(|cn| {
+        layers.get(cn.layer_index).is_some_and(|cl| {
+            is_node_visible(cl, cel_overrides)
+                && cl.meta.opacity > 0.001
+                && !cl.meta.layer_type.is_folder_like()
+        })
+    });
+    if has_visible_clipped {
+        return None;
+    }
     if base_layer.meta.layer_type.is_folder_like() {
         if !matches!(
             base_layer.meta.blend_mode,
@@ -291,19 +334,10 @@ pub fn can_single_unit_bake_with_blend_mode(
         }
         return None;
     }
-    let has_visible_clipped = unit.group.clipped_nodes.iter().any(|cn| {
-        layers.get(cn.layer_index).is_some_and(|cl| {
-            is_node_visible(cl, cel_overrides)
-                && cl.meta.opacity > 0.001
-                && !cl.meta.layer_type.is_folder_like()
-        })
-    });
-    if !has_visible_clipped
-        && !matches!(
-            base_layer.meta.blend_mode,
-            BlendMode::Normal | BlendMode::PassThrough
-        )
-    {
+    if !matches!(
+        base_layer.meta.blend_mode,
+        BlendMode::Normal | BlendMode::PassThrough
+    ) {
         return Some(base_layer.meta.blend_mode);
     }
     None

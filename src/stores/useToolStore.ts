@@ -146,12 +146,13 @@ function persistRecentColors(colors: string[]): void {
 }
 
 function pushColorHistory(prev: string[], rawColor: string): { list: string[]; changed: boolean } {
+  const safePrev = Array.isArray(prev) ? prev.filter((c): c is string => typeof c === 'string') : [];
   const normalized = normalizeHistoryHex(rawColor);
-  if (!normalized) return { list: prev, changed: false };
-  if (prev.length > 0 && prev[0].toLowerCase() === normalized) {
-    return { list: prev, changed: false };
+  if (!normalized) return { list: safePrev, changed: false };
+  if (safePrev.length > 0 && safePrev[0].toLowerCase() === normalized) {
+    return { list: safePrev, changed: false };
   }
-  const filtered = prev.filter((c) => c.toLowerCase() !== normalized);
+  const filtered = safePrev.filter((c) => c.toLowerCase() !== normalized);
   return {
     list: [normalized, ...filtered].slice(0, MAX_COLOR_HISTORY),
     changed: true,
@@ -195,7 +196,12 @@ function loadInitialLiquifySettings(): LiquifySettings {
   try {
     if (typeof localStorage !== 'undefined') {
       const saved = localStorage.getItem('ink_studio_liquify_settings');
-      if (saved) return { ...defaults, ...(JSON.parse(saved) as Partial<LiquifySettings>) };
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return { ...defaults, ...(parsed as Partial<LiquifySettings>) };
+        }
+      }
     }
   } catch {
     // Ignore storage errors
@@ -207,7 +213,12 @@ function loadInitialShapeSettings(): ShapeSettings {
   try {
     if (typeof localStorage !== 'undefined') {
       const saved = localStorage.getItem('ink_studio_shape_settings');
-      if (saved) return { ...DEFAULT_SHAPE_SETTINGS, ...(JSON.parse(saved) as Partial<ShapeSettings>) };
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return { ...DEFAULT_SHAPE_SETTINGS, ...(parsed as Partial<ShapeSettings>) };
+        }
+      }
     }
   } catch {
     // Ignore storage errors
@@ -231,15 +242,28 @@ function loadInitialGradientSettings(): GradientSettings {
     if (typeof localStorage !== 'undefined') {
       const saved = localStorage.getItem('ink_studio_gradient_settings');
       if (saved) {
-        const parsed = JSON.parse(saved) as Partial<GradientSettings>;
-        return {
-          ...DEFAULT_GRADIENT_SETTINGS,
-          ...parsed,
-          stops:
-            Array.isArray(parsed.stops) && parsed.stops.length >= 2
-              ? parsed.stops
-              : DEFAULT_GRADIENT_SETTINGS.stops.map((s) => ({ ...s })),
-        };
+        const parsed = JSON.parse(saved);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const rec = parsed as Partial<GradientSettings>;
+          const validStops = Array.isArray(rec.stops)
+            ? rec.stops.filter(
+                (s): s is GradientSettings['stops'][number] =>
+                  Boolean(s) &&
+                  typeof s === 'object' &&
+                  typeof s.color === 'string' &&
+                  typeof s.offset === 'number' &&
+                  Number.isFinite(s.offset)
+              )
+            : [];
+          return {
+            ...DEFAULT_GRADIENT_SETTINGS,
+            ...rec,
+            stops:
+              validStops.length >= 2
+                ? validStops
+                : DEFAULT_GRADIENT_SETTINGS.stops.map((s) => ({ ...s })),
+          };
+        }
       }
     }
   } catch {
@@ -255,7 +279,12 @@ function loadInitialRetouchSettings(): RetouchSettings {
   try {
     if (typeof localStorage !== 'undefined') {
       const saved = localStorage.getItem('ink_studio_retouch_settings');
-      if (saved) return { ...DEFAULT_RETOUCH_SETTINGS, ...(JSON.parse(saved) as Partial<RetouchSettings>) };
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return { ...DEFAULT_RETOUCH_SETTINGS, ...(parsed as Partial<RetouchSettings>) };
+        }
+      }
     }
   } catch {
     // Ignore storage errors
@@ -267,7 +296,12 @@ function loadInitialPenSettings(): PenToolSettings {
   try {
     if (typeof localStorage !== 'undefined') {
       const saved = localStorage.getItem('ink_studio_pen_settings');
-      if (saved) return { ...DEFAULT_PEN_SETTINGS, ...(JSON.parse(saved) as Partial<PenToolSettings>) };
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return { ...DEFAULT_PEN_SETTINGS, ...(parsed as Partial<PenToolSettings>) };
+        }
+      }
     }
   } catch {
     // Ignore storage errors

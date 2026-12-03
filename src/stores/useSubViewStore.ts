@@ -136,18 +136,26 @@ function isSafeImageSrc(src: unknown): src is string {
   return false;
 }
 
+let cachedSubViewDbPromise: Promise<IDBDatabase> | null = null;
+let cachedSubViewIdbFactory: IDBFactory | null = null;
+
 function openSubViewDB(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    const idb =
-      typeof indexedDB !== 'undefined'
-        ? indexedDB
-        : typeof window !== 'undefined'
-          ? window.indexedDB
-          : undefined;
-    if (!idb) {
-      reject(new Error('IndexedDB is not available'));
-      return;
-    }
+  const idb =
+    typeof indexedDB !== 'undefined'
+      ? indexedDB
+      : typeof window !== 'undefined'
+        ? window.indexedDB
+        : undefined;
+  if (!idb) {
+    cachedSubViewDbPromise = null;
+    cachedSubViewIdbFactory = null;
+    return Promise.reject(new Error('IndexedDB is not available'));
+  }
+  if (cachedSubViewDbPromise && cachedSubViewIdbFactory === idb) {
+    return cachedSubViewDbPromise;
+  }
+  cachedSubViewIdbFactory = idb;
+  cachedSubViewDbPromise = new Promise<IDBDatabase>((resolve, reject) => {
     const req = idb.open(SUB_VIEW_DB_NAME, SUB_VIEW_DB_VERSION);
     req.onupgradeneeded = (e) => {
       const db = (e.target as IDBOpenDBRequest).result;
@@ -155,9 +163,26 @@ function openSubViewDB(): Promise<IDBDatabase> {
         db.createObjectStore(SUB_VIEW_IMAGE_STORE, { keyPath: 'id' });
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onclose = () => {
+        cachedSubViewDbPromise = null;
+        cachedSubViewIdbFactory = null;
+      };
+      db.onversionchange = () => {
+        db.close();
+        cachedSubViewDbPromise = null;
+        cachedSubViewIdbFactory = null;
+      };
+      resolve(db);
+    };
+    req.onerror = () => {
+      cachedSubViewDbPromise = null;
+      cachedSubViewIdbFactory = null;
+      reject(req.error);
+    };
   });
+  return cachedSubViewDbPromise;
 }
 
 export async function saveSubViewImageToIdb(id: string, src: string): Promise<void> {
@@ -170,6 +195,7 @@ export async function saveSubViewImageToIdb(id: string, src: string): Promise<vo
       req.onerror = () => reject(req.error);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error ?? new Error('IndexedDB transaction aborted'));
     });
   } catch (err) {
     handleIndexedDbError(err, 'References image');
@@ -185,6 +211,7 @@ export async function deleteSubViewImageFromIdb(id: string): Promise<void> {
       tx.objectStore(SUB_VIEW_IMAGE_STORE).delete(id);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error ?? new Error('IndexedDB transaction aborted'));
     });
   } catch {
     // Ignore delete failures when IDB is unavailable
@@ -199,6 +226,7 @@ export async function clearSubViewImagesFromIdb(): Promise<void> {
       tx.objectStore(SUB_VIEW_IMAGE_STORE).clear();
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error ?? new Error('IndexedDB transaction aborted'));
     });
   } catch {
     // Ignore clear failures when IDB is unavailable

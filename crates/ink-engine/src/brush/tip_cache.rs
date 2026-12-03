@@ -11,6 +11,9 @@ use super::procedural_tips::{generate_builtin_paper_texture, generate_builtin_ti
 use crate::io::png_codec::decode_png_rgba8;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_TIP_CACHE_TEX_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Kind of uploaded brush image asset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,6 +32,7 @@ struct CpuImageAsset {
 
 /// GPU-resident tip set (`texture_2d_array<f32>` of `1..=N` sub-tips).
 pub struct GpuTipArray {
+    pub id: u64,
     pub texture: wgpu::Texture,
     pub view: wgpu::TextureView,
     pub width: u32,
@@ -39,20 +43,27 @@ pub struct GpuTipArray {
 
 /// GPU-resident seamless paper / surface texture (`texture_2d<f32>`).
 pub struct GpuPaperTexture {
+    pub id: u64,
     pub texture: wgpu::Texture,
     pub view: wgpu::TextureView,
     pub width: u32,
     pub height: u32,
 }
 
-/// Manages content-hashed CPU+GPU caches for brush tips, sub-tip arrays, and paper textures.
+const MAX_GPU_TIP_ARRAYS: usize = 64;
+const MAX_GPU_PAPERS: usize = 32;
+
+/// Manages content-hashed CPU+GPU caches for brush tips, sub-tip arrays, and paper textures
+/// with true LRU eviction (zero full-cache `.clear()` hitches).
 pub struct TipTextureCache {
     /// Raw uploaded / lazily-generated single images keyed by content hash or built-in key.
     cpu_tips: HashMap<String, CpuImageAsset>,
-    /// Assembled GPU `D2Array` tip sets keyed by canonical joined key list.
-    gpu_tip_arrays: HashMap<String, GpuTipArray>,
-    /// GPU paper textures keyed by content hash or `SurfaceTextureId`.
-    gpu_papers: HashMap<String, GpuPaperTexture>,
+    /// Assembled GPU `D2Array` tip sets keyed by canonical joined key list + monotonic LRU tick.
+    gpu_tip_arrays: HashMap<String, (GpuTipArray, u64)>,
+    /// GPU paper textures keyed by content hash or `SurfaceTextureId` + monotonic LRU tick.
+    gpu_papers: HashMap<String, (GpuPaperTexture, u64)>,
+    /// Monotonic access clock for LRU eviction.
+    lru_clock: u64,
     /// Always-valid fallback 1×1 white tip `D2Array` (1 layer).
     fallback_tip: GpuTipArray,
     /// Always-valid default 512×512 cold-press paper texture.
@@ -71,8 +82,46 @@ impl TipTextureCache {
             cpu_tips: HashMap::new(),
             gpu_tip_arrays: HashMap::new(),
             gpu_papers: HashMap::new(),
+            lru_clock: 1,
             fallback_tip,
             default_paper,
+        }
+    }
+
+    #[inline]
+    fn next_lru_tick(&mut self) -> u64 {
+        let t = self.lru_clock;
+        self.lru_clock = self.lru_clock.wrapping_add(1);
+        t
+    }
+
+    fn evict_lru_tip_arrays_if_needed(&mut self) {
+        while self.gpu_tip_arrays.len() >= MAX_GPU_TIP_ARRAYS {
+            if let Some(oldest_key) = self
+                .gpu_tip_arrays
+                .iter()
+                .min_by_key(|(_, (_, tick))| *tick)
+                .map(|(k, _)| k.clone())
+            {
+                self.gpu_tip_arrays.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn evict_lru_papers_if_needed(&mut self) {
+        while self.gpu_papers.len() >= MAX_GPU_PAPERS {
+            if let Some(oldest_key) = self
+                .gpu_papers
+                .iter()
+                .min_by_key(|(_, (_, tick))| *tick)
+                .map(|(k, _)| k.clone())
+            {
+                self.gpu_papers.remove(&oldest_key);
+            } else {
+                break;
+            }
         }
     }
 
@@ -119,10 +168,8 @@ impl TipTextureCache {
 
         match kind {
             BrushTextureKind::Tip => {
-                // Keep cache bounded reasonably (evict assembled arrays if huge)
-                if self.gpu_tip_arrays.len() > 64 {
-                    self.gpu_tip_arrays.clear();
-                }
+                // Evict only the least-recently-used assembled tip array if at capacity (never .clear()!)
+                self.evict_lru_tip_arrays_if_needed();
                 self.cpu_tips.insert(
                     hash,
                     CpuImageAsset {
@@ -133,11 +180,12 @@ impl TipTextureCache {
                 );
             }
             BrushTextureKind::Paper => {
-                if self.gpu_papers.len() > 32 {
-                    self.gpu_papers.clear();
+                if !self.gpu_papers.contains_key(&hash) {
+                    self.evict_lru_papers_if_needed();
                 }
+                let tick = self.next_lru_tick();
                 let gpu = Self::upload_paper_2d(device, queue, width, height, &rgba8);
-                self.gpu_papers.insert(hash, gpu);
+                self.gpu_papers.insert(hash, (gpu, tick));
             }
         }
         Ok(())
@@ -185,7 +233,10 @@ impl TipTextureCache {
 
         let joined_key = keys.join("|");
         if self.gpu_tip_arrays.contains_key(&joined_key) {
-            return (true, self.gpu_tip_arrays.get(&joined_key).unwrap());
+            let tick = self.next_lru_tick();
+            let entry = self.gpu_tip_arrays.get_mut(&joined_key).unwrap();
+            entry.1 = tick;
+            return (true, &entry.0);
         }
 
         // Ensure every requested key is loaded (either uploaded or lazily generated built-in)
@@ -222,9 +273,11 @@ impl TipTextureCache {
             })
             .collect();
 
+        self.evict_lru_tip_arrays_if_needed();
+        let tick = self.next_lru_tick();
         let gpu = Self::upload_tip_array(device, queue, target_w, target_h, &layers);
-        self.gpu_tip_arrays.insert(joined_key.clone(), gpu);
-        (true, self.gpu_tip_arrays.get(&joined_key).unwrap())
+        self.gpu_tip_arrays.insert(joined_key.clone(), (gpu, tick));
+        (true, &self.gpu_tip_arrays.get(&joined_key).unwrap().0)
     }
 
     /// Resolves a paper / surface heightfield texture (`paper_texture_key` > `surface_texture_id` > default).
@@ -244,25 +297,35 @@ impl TipTextureCache {
         };
 
         if self.gpu_papers.contains_key(key) {
-            return self.gpu_papers.get(key).unwrap();
+            let tick = self.next_lru_tick();
+            let entry = self.gpu_papers.get_mut(key).unwrap();
+            entry.1 = tick;
+            return &entry.0;
         }
 
         // Try built-in procedural surface heightfield / paper texture
         if let Some((w, h, rgba8)) = generate_builtin_paper_texture(key) {
+            self.evict_lru_papers_if_needed();
+            let tick = self.next_lru_tick();
             let gpu = Self::upload_paper_2d(device, queue, w, h, &rgba8);
-            self.gpu_papers.insert(key.to_string(), gpu);
-            return self.gpu_papers.get(key).unwrap();
+            self.gpu_papers.insert(key.to_string(), (gpu, tick));
+            return &self.gpu_papers.get(key).unwrap().0;
         }
 
         // Fall back to surface_id if paper_key wasn't uploaded yet
         if let Some(sid) = surface_id.filter(|s| !s.is_empty() && *s != key) {
             if self.gpu_papers.contains_key(sid) {
-                return self.gpu_papers.get(sid).unwrap();
+                let tick = self.next_lru_tick();
+                let entry = self.gpu_papers.get_mut(sid).unwrap();
+                entry.1 = tick;
+                return &entry.0;
             }
             if let Some((w, h, rgba8)) = generate_builtin_paper_texture(sid) {
+                self.evict_lru_papers_if_needed();
+                let tick = self.next_lru_tick();
                 let gpu = Self::upload_paper_2d(device, queue, w, h, &rgba8);
-                self.gpu_papers.insert(sid.to_string(), gpu);
-                return self.gpu_papers.get(sid).unwrap();
+                self.gpu_papers.insert(sid.to_string(), (gpu, tick));
+                return &self.gpu_papers.get(sid).unwrap().0;
             }
         }
 
@@ -300,18 +363,21 @@ impl TipTextureCache {
         }
         let tip_ref = if is_tex && !keys.is_empty() {
             let joined = keys.join("|");
-            self.gpu_tip_arrays.get(&joined).unwrap_or(&self.fallback_tip)
+            self.gpu_tip_arrays
+                .get(&joined)
+                .map(|(t, _)| t)
+                .unwrap_or(&self.fallback_tip)
         } else {
             &self.fallback_tip
         };
 
         let paper_ref = paper_key
             .filter(|s| !s.is_empty())
-            .and_then(|k| self.gpu_papers.get(k))
+            .and_then(|k| self.gpu_papers.get(k).map(|(p, _)| p))
             .or_else(|| {
                 surface_id
                     .filter(|s| !s.is_empty())
-                    .and_then(|k| self.gpu_papers.get(k))
+                    .and_then(|k| self.gpu_papers.get(k).map(|(p, _)| p))
             })
             .unwrap_or(&self.default_paper);
 
@@ -352,17 +418,20 @@ impl TipTextureCache {
         }
         let tip_ref = if is_tex && !keys.is_empty() {
             let joined = keys.join("|");
-            self.gpu_tip_arrays.get(&joined).unwrap_or(&self.fallback_tip)
+            self.gpu_tip_arrays
+                .get(&joined)
+                .map(|(t, _)| t)
+                .unwrap_or(&self.fallback_tip)
         } else {
             &self.fallback_tip
         };
         let paper_ref = paper_key
             .filter(|s| !s.is_empty())
-            .and_then(|k| self.gpu_papers.get(k))
+            .and_then(|k| self.gpu_papers.get(k).map(|(p, _)| p))
             .or_else(|| {
                 surface_id
                     .filter(|s| !s.is_empty())
-                    .and_then(|k| self.gpu_papers.get(k))
+                    .and_then(|k| self.gpu_papers.get(k).map(|(p, _)| p))
             })
             .unwrap_or(&self.default_paper);
 
@@ -418,18 +487,21 @@ impl TipTextureCache {
         }
         let tip_ref = if is_tex && !keys.is_empty() {
             let joined = keys.join("|");
-            self.gpu_tip_arrays.get(&joined).unwrap_or(&self.fallback_tip)
+            self.gpu_tip_arrays
+                .get(&joined)
+                .map(|(t, _)| t)
+                .unwrap_or(&self.fallback_tip)
         } else {
             &self.fallback_tip
         };
         let paper_ref = paper_key
             .filter(|s| !s.is_empty())
-            .and_then(|k| self.gpu_papers.get(k))
-            .or_else(|| eff_surf.and_then(|k| self.gpu_papers.get(k)))
+            .and_then(|k| self.gpu_papers.get(k).map(|(p, _)| p))
+            .or_else(|| eff_surf.and_then(|k| self.gpu_papers.get(k).map(|(p, _)| p)))
             .unwrap_or(&self.default_paper);
         let dual_ref = dual_surface_id
             .filter(|s| !s.is_empty())
-            .and_then(|k| self.gpu_papers.get(k));
+            .and_then(|k| self.gpu_papers.get(k).map(|(p, _)| p));
 
         (
             is_tex,
@@ -509,6 +581,7 @@ impl TipTextureCache {
         });
 
         GpuTipArray {
+            id: NEXT_TIP_CACHE_TEX_ID.fetch_add(1, Ordering::Relaxed),
             texture,
             view,
             width,
@@ -560,6 +633,7 @@ impl TipTextureCache {
         );
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         GpuPaperTexture {
+            id: NEXT_TIP_CACHE_TEX_ID.fetch_add(1, Ordering::Relaxed),
             texture,
             view,
             width,

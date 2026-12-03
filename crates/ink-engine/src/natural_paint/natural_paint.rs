@@ -14,9 +14,10 @@
 //! - Pass 3 (`cs_color_mix_pickup` + `cs_color_mix_stamp`): Zero-readback GPU 16×16 oriented
 //!   `SpatialTipMixer` for non-bristle CSP `colorMixing` / blender / blur brushes.
 
+use crate::brush::shaders::{DUAL_BRUSH_COMBINE_WGSL, PAPER_GRAIN_WGSL};
 use crate::brush::{
-    evaluate_csp_sensor, CompiledSensorLuts, GpuBrushDab, GpuPaperTexture, GpuTipArray,
-    NativeBrushConfig, NaturalMixingMode, NaturalPaintSettings,
+    evaluate_csp_sensor, CompiledSensorLuts, DualBrushCompositeMode, GpuBrushDab, GpuPaperTexture,
+    GpuTipArray, NativeBrushConfig, NaturalPaintSettings,
 };
 use crate::document::{Document, LayerNode};
 use crate::memory::{GpuTilePool, ScratchBackend};
@@ -24,23 +25,15 @@ use crate::natural_paint::bristle_ribbon::GpuBristleCapsule;
 use crate::natural_paint::impasto::{CommittedNaturalPaintBatch, NaturalPaintTilePools};
 use crate::natural_paint::pigment::{
     DirtyBrushGpuBank, GpuBristleSlot, MAX_BRISTLES, PIGMENT_WGSL, SPATIAL_TIP_GRID,
+    TOTAL_BRISTLE_SLOTS,
 };
 use crate::tiles::{TileCoord, TILE_SIZE};
 use bytemuck::{Pod, Zeroable};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroU64;
 
-const MAX_LOOKUP_TILES: usize = 256;
-
-/// GPU tile lookup entry mapping `(tx, ty) -> pool_slot` for O(1) multi-tile GPU pickup.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-struct TileLookupEntry {
-    tx: i32,
-    ty: i32,
-    slot: i32,
-    _pad: i32,
-}
+const NP_UNIFORM_STRIDE: u64 = 256;
 
 /// Output of `cs_update_bristle_load` consumed by `cs_raster_natural_paint` (`96` bytes).
 #[repr(C)]
@@ -67,16 +60,18 @@ struct PickupUniforms {
     paint1: [f32; 4],
     /// `[mixing_mode_u, spatial_mixing_u, mix_ground_u, capsule_count_u]`
     counts0: [u32; 4],
-    /// `[tile_lookup_count_u, bristle_count_u, use_blur_u, perceptual_u]`
+    /// `[total_slots_u, bristle_count_u, use_blur_u, perceptual_u]`
     counts1: [u32; 4],
     /// `[blur_strength, brush_size, auto_clean_u_f, 0.0]`
     extra: [f32; 4],
+    /// `[grid_ox, grid_oy, grid_w, grid_h]` — O(1) dense bounding-box tile lookup grid
+    grid_info: [i32; 4],
 }
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct RasterTileUniforms {
-    /// `[tile_origin_x, tile_origin_y, tile_slot_f, capsule_count_f]`
+    /// `[tile_origin_x, tile_origin_y, tile_slot_f, 0.0]`
     tile_info: [f32; 4],
     /// `[dry_brush, granulation, penetration_curve, grain_strength]`
     surface0: [f32; 4],
@@ -92,6 +87,10 @@ struct RasterTileUniforms {
     extra: [f32; 4],
     /// `[sel_slot_f (-2=none, -1=default, >=0=tile slot), sel_default_f, 0.0, 0.0]`
     sel_info: [f32; 4],
+    /// `[x0, y0, x1, y1]` — tight tile-local clipped pixel sub-rect in `[0..256]`
+    rect: [u32; 4],
+    /// `[bin_start, bin_count, track_cov_u, 0]` — per-tile binned capsule slice
+    bin_info: [u32; 4],
 }
 
 #[repr(C)]
@@ -116,12 +115,14 @@ struct ColorMixPickupUniforms {
     params0: [f32; 4],
     /// `[fg_r, fg_g, fg_b, pigment_strength]`
     fg_pigment: [f32; 4],
-    /// `[wetness, blur_strength, pressure, brush_opacity]`
+    /// `[wetness, blur_strength, pressure, step_norm]`
     params1: [f32; 4],
-    /// `[mixing_mode_u, mix_ground_u, tile_lookup_count_u, use_blur_u]`
+    /// `[mixing_mode_u, mix_ground_u, _unused, use_blur_u]`
     flags0: [u32; 4],
     /// `[perceptual_u, has_tip_tex_u, sub_tip_slice_u, 0]`
     flags1: [u32; 4],
+    /// `[grid_ox, grid_oy, grid_w, grid_h]` — O(1) dense bounding-box tile lookup grid
+    grid_info: [i32; 4],
 }
 
 #[repr(C)]
@@ -131,29 +132,51 @@ struct ColorMixTileUniforms {
     tile_info: [f32; 4],
     /// `[stamp_x, stamp_y, rx, ry]`
     stamp_pos: [f32; 4],
-    /// `[angle_rad, hardness, opacity, density_of_paint]`
+    /// `[angle_rad, hardness, opacity_dab, density_of_paint]`
     geom: [f32; 4],
     /// `[pigment_strength, blur_strength, grain_strength, paper_scale]`
     fx0: [f32; 4],
-    /// `[paper_rot_rad, sub_tip_slice_f, anti_alias_f, is_smear_f]`
+    /// `[paper_rot_rad, sub_tip_slice_f, pressure, stroke_angle_rad]`
     fx1: [f32; 4],
-    /// `[has_tip_tex_u, has_paper_tex_u, use_blur_u, mixing_mode_u]`
-    flags: [u32; 4],
-    /// `[sel_slot_f (-2=none, -1=default, >=0=tile slot), sel_default_f, 0.0, 0.0]`
-    sel_info: [f32; 4],
+    /// `[paper_size_x, paper_size_y, paper_offset_norm_x, paper_offset_norm_y]`
+    paper0: [f32; 4],
+    /// `[stroke_rand_off_x, stroke_rand_off_y, paper_brightness, paper_contrast]`
+    paper1: [f32; 4],
+    /// `[bg_r, bg_g, bg_b, amount_of_paint]`
+    bg_amount: [f32; 4],
+    /// `[flip_x, flip_y, sel_slot_f (-2=none, -1=default, >=0=tile slot), sel_default_f]`
+    flip_sel: [f32; 4],
+    /// `[x0, y0, x1, y1]` — tight tile-local clipped pixel sub-rect in `[0..256]`
+    rect: [u32; 4],
+    /// `[has_tip_tex_u, has_paper_tex_u, use_blur_u, anti_alias_u]`
+    flags0: [u32; 4],
+    /// `[paper_mode_u, grain_mapping_mode_u, paper_invert_u, emphasize_density_u]`
+    flags1: [u32; 4],
+    /// `[is_color_tip_u, is_dual_tone_tip_u, tip_layer_count_u, track_cov_u]`
+    flags2: [u32; 4],
+    /// `[dual_enabled_i, dual_slot_i, dual_mode_i, mixing_mode_i]`
+    dual_info: [i32; 4],
+    /// `[step_norm, 0.0, 0.0, 0.0]` — spacing-normalized deposition factor (`1.0` at ref spacing 0.25)
+    step_info: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct CmixResolveUniforms {
+    /// `[TL, T, TR, L]` 3×3 neighbor slots in `cmix_cov`
+    n0: [i32; 4],
+    /// `[C, R, BL, B]` (`C` is the tile's own slot)
+    n1: [i32; 4],
+    /// `[BR, radius_px, alpha_lock_i, wet_active_i]`
+    n2: [i32; 4],
+    /// `[wet_edge, opacity_cap, alpha_power, value_power]`
+    params: [f32; 4],
 }
 
 fn build_bristle_pickup_wgsl() -> String {
     format!(
         r#"
 {PIGMENT_WGSL}
-
-struct TileLookupEntry {{
-    tx: i32,
-    ty: i32,
-    slot: i32,
-    _pad: i32,
-}};
 
 struct BristleSlot {{
     color_load: vec4<f32>,
@@ -185,25 +208,25 @@ struct PickupUniforms {{
     counts0: vec4<u32>,
     counts1: vec4<u32>,
     extra: vec4<f32>,
+    grid_info: vec4<i32>,
 }};
 
 @group(0) @binding(0) var<uniform> u: PickupUniforms;
 @group(0) @binding(1) var color_pool: texture_2d_array<f32>;
 @group(0) @binding(2) var ground_pool: texture_2d_array<f32>;
-@group(0) @binding(3) var<storage, read> tile_lookup: array<TileLookupEntry>;
+@group(0) @binding(3) var<storage, read> tile_grid: array<i32>;
 @group(0) @binding(4) var<storage, read> capsules_in: array<RawCapsule>;
 @group(0) @binding(5) var<storage, read_write> bristle_load: array<BristleSlot>;
 @group(0) @binding(6) var<storage, read_write> capsules_out: array<ResolvedCapsule>;
 
+// O(1) dense bounding-box tile slot lookup (1 array load, ZERO O(T) linear scan!)
 fn find_tile_slot(tx: i32, ty: i32) -> i32 {{
-    let n = u.counts1.x;
-    for (var i: u32 = 0u; i < n; i = i + 1u) {{
-        let e = tile_lookup[i];
-        if (e.tx == tx && e.ty == ty) {{
-            return e.slot;
-        }}
+    let gx = tx - u.grid_info.x;
+    let gy = ty - u.grid_info.y;
+    if (gx < 0 || gy < 0 || gx >= u.grid_info.z || gy >= u.grid_info.w) {{
+        return -1;
     }}
-    return -1;
+    return tile_grid[u32(gy * u.grid_info.z + gx)];
 }}
 
 fn div_floor_256(v: i32) -> i32 {{
@@ -263,14 +286,15 @@ fn mix_paint_color(c1: vec3<f32>, c2: vec3<f32>, t: f32) -> vec3<f32> {{
     return lin_to_srgb(mix(srgb_to_lin(c1), srgb_to_lin(c2), clamp(t, 0.0, 1.0)));
 }}
 
-@compute @workgroup_size(64, 1, 1)
+@compute @workgroup_size(128, 1, 1)
 fn cs_update_bristle_load(@builtin(global_invocation_id) gid: vec3<u32>) {{
     let tid = gid.x;
     let is_spatial = (u.counts0.y != 0u);
+    let total_slots = max(u.counts1.x, 69u);
     if (!is_spatial && tid != 0u) {{
         return;
     }}
-    if (tid >= 64u) {{
+    if (tid >= total_slots) {{
         return;
     }}
 
@@ -284,81 +308,99 @@ fn cs_update_bristle_load(@builtin(global_invocation_id) gid: vec3<u32>) {{
     let viscosity = clamp(u.paint1.y, 0.0, 1.0);
     let charge_p = clamp(u.paint1.z, 0.0, 1.0);
     let fg = u.fg_pigment.xyz;
+    let max_slot_f = f32(total_slots - 1u);
 
     var slot = bristle_load[tid];
+    var prev_step_dist = -1e9;
+    var prev_step_pos = vec2<f32>(-1e9, -1e9);
 
     for (var i: u32 = 0u; i < cap_count; i = i + 1u) {{
         let cap = capsules_in[i];
-        let b_idx = u32(clamp(cap.strand.x + 0.5, 0.0, 63.0));
+        let b_idx = u32(clamp(cap.strand.x + 0.5, 0.0, max_slot_f));
         if (is_spatial && b_idx != tid) {{
             continue;
         }}
-
-        let pressure = clamp(cap.geom.z, 0.02, 1.0);
-        let ds = max(cap.motion.y, 0.25);
-        let r = max(cap.geom.x, cap.geom.y);
-        let canvas = sample_canvas_footprint(cap.p0_p1.x, cap.p0_p1.y, r);
 
         var cur_rgb = slot.color_load.rgb;
         var cur_load = clamp(slot.color_load.w, 0.0, 1.0);
         var carry_a = clamp(slot.state_carry.x, 0.0, 1.0);
         var has_canvas = slot.state_carry.y;
 
-        // Pickup strength scaled by mixing mode, step distance, wetness, pressure, and canvas alpha.
-        // Simultaneously feed fresh paint from the loaded belly according to amount_of_paint * cur_load
-        // (except in pure Smear mode) so long strokes over wet ground converge to a rich physical mix
-        // instead of decaying 100% into the canvas color.
-        let step_scale = clamp(ds / 18.0, 0.14, 1.0);
-        if (canvas.a > 0.015) {{
-            var pickup_rate = 0.0;
-            if (mode == 2u) {{
-                // Smear: strong immediate canvas pickup, zero fresh fg
-                pickup_rate = clamp(0.45 + wetness * 0.45 + (1.0 - stretch) * 0.25, 0.2, 0.92);
-                if (has_canvas < 0.5) {{
-                    cur_rgb = canvas.rgb;
+        // When spatial_mixing == false, all strands emitted at the exact same stroke substep share
+        // the single unified reservoir — evaluate pickup & KM once per substep instead of 35x!
+        let same_nonspatial_substep = (!is_spatial)
+            && (i > 0u)
+            && (cap_count > 8u)
+            && (abs(cap.motion.x - prev_step_dist) <= 0.01)
+            && (length(cap.p0_p1.xy - prev_step_pos) <= max(u.extra.y * 1.6, 12.0));
+
+        if (!same_nonspatial_substep) {{
+            prev_step_dist = cap.motion.x;
+            prev_step_pos = cap.p0_p1.xy;
+
+            let pressure = clamp(cap.geom.z, 0.02, 1.0);
+            let ds = max(cap.motion.y, 0.25);
+            let r = max(cap.geom.x, cap.geom.y);
+            let canvas = sample_canvas_footprint(cap.p0_p1.x, cap.p0_p1.y, r);
+
+            let step_scale = clamp(ds / 18.0, 0.14, 1.0);
+            if (canvas.a > 0.015) {{
+                var pickup_rate = 0.0;
+                if (mode == 2u) {{
+                    // Smear: strong immediate canvas pickup, zero fresh fg
+                    pickup_rate = clamp(0.45 + wetness * 0.45 + (1.0 - stretch) * 0.25, 0.2, 0.92);
+                    if (has_canvas < 0.5) {{
+                        cur_rgb = canvas.rgb;
+                        has_canvas = 1.0;
+                    }} else {{
+                        cur_rgb = mix_paint_color(cur_rgb, canvas.rgb, pickup_rate * canvas.a * step_scale);
+                    }}
+                    carry_a = max(carry_a, canvas.a * (0.65 + 0.35 * stretch));
+                }} else if (mode == 1u) {{
+                    // Running Color: fluid high-pickup wet bleeding
+                    pickup_rate = clamp((wetness * 0.65 + (1.0 - amount) * 0.45) * (0.45 + 0.55 * pressure), 0.1, 0.88);
+                    cur_rgb = mix_paint_color(cur_rgb, canvas.rgb, pickup_rate * canvas.a * step_scale * 0.82);
+                    carry_a = max(carry_a, canvas.a * (0.5 + 0.45 * stretch));
+                    has_canvas = 1.0;
+                }} else if (mode == 3u) {{
+                    // Impasto Mix: viscous heavy-body oil swirl
+                    pickup_rate = clamp((wetness * 0.52 + (1.0 - amount) * 0.38) * (1.0 - viscosity * 0.28) * (0.4 + 0.6 * pressure), 0.08, 0.82);
+                    cur_rgb = mix_paint_color(cur_rgb, canvas.rgb, pickup_rate * canvas.a * step_scale * 0.80);
+                    carry_a = max(carry_a, canvas.a * (0.55 + 0.4 * stretch));
                     has_canvas = 1.0;
                 }} else {{
-                    cur_rgb = mix_paint_color(cur_rgb, canvas.rgb, pickup_rate * canvas.a * step_scale);
+                    // Blend: balanced painterly mixing
+                    pickup_rate = clamp((wetness * 0.48 + (1.0 - amount) * 0.42) * (0.45 + 0.55 * pressure), 0.05, 0.80);
+                    cur_rgb = mix_paint_color(cur_rgb, canvas.rgb, pickup_rate * canvas.a * step_scale * 0.80);
+                    carry_a = max(carry_a, canvas.a * (0.45 + 0.45 * stretch));
+                    has_canvas = 1.0;
                 }}
-                carry_a = max(carry_a, canvas.a * (0.65 + 0.35 * stretch));
-            }} else if (mode == 1u) {{
-                // Running Color: fluid high-pickup wet bleeding
-                pickup_rate = clamp((wetness * 0.65 + (1.0 - amount) * 0.45) * (0.45 + 0.55 * pressure), 0.1, 0.88);
-                cur_rgb = mix_paint_color(cur_rgb, canvas.rgb, pickup_rate * canvas.a * step_scale * 0.82);
-                carry_a = max(carry_a, canvas.a * (0.5 + 0.45 * stretch));
-                has_canvas = 1.0;
-            }} else if (mode == 3u) {{
-                // Impasto Mix: viscous heavy-body oil swirl
-                pickup_rate = clamp((wetness * 0.52 + (1.0 - amount) * 0.38) * (1.0 - viscosity * 0.28) * (0.4 + 0.6 * pressure), 0.08, 0.82);
-                cur_rgb = mix_paint_color(cur_rgb, canvas.rgb, pickup_rate * canvas.a * step_scale * 0.80);
-                carry_a = max(carry_a, canvas.a * (0.55 + 0.4 * stretch));
-                has_canvas = 1.0;
+                // Fresh pigment recharge from the loaded brush belly during wet mixing
+                if (mode != 2u && cur_load > 0.02 && amount > 0.01) {{
+                    let fg_feed = clamp(amount * cur_load * step_scale * 0.88, 0.0, 0.55);
+                    cur_rgb = mix_paint_color(cur_rgb, fg, fg_feed);
+                }}
             }} else {{
-                // Blend: balanced painterly mixing
-                pickup_rate = clamp((wetness * 0.48 + (1.0 - amount) * 0.42) * (0.45 + 0.55 * pressure), 0.05, 0.80);
-                cur_rgb = mix_paint_color(cur_rgb, canvas.rgb, pickup_rate * canvas.a * step_scale * 0.80);
-                carry_a = max(carry_a, canvas.a * (0.45 + 0.45 * stretch));
-                has_canvas = 1.0;
+                // Over empty canvas: carry decays smoothly according to color_stretch
+                let decay = clamp(ds / max(18.0 + stretch * 180.0, 12.0), 0.005, 0.35);
+                carry_a = max(0.0, carry_a * (1.0 - decay));
+                // Loaded brushes slowly pull back toward fresh fg paint along empty strokes if amount is high
+                if (mode != 2u && cur_load > 0.08 && amount > 0.2) {{
+                    let recharge = clamp(amount * cur_load * step_scale * 0.06, 0.0, 0.08);
+                    cur_rgb = mix_paint_color(cur_rgb, fg, recharge);
+                }}
             }}
-            // Fresh pigment recharge from the loaded brush belly during wet mixing
-            if (mode != 2u && cur_load > 0.02 && amount > 0.01) {{
-                let fg_feed = clamp(amount * cur_load * step_scale * 0.88, 0.0, 0.55);
-                cur_rgb = mix_paint_color(cur_rgb, fg, fg_feed);
-            }}
-        }} else {{
-            // Over empty canvas: carry decays smoothly according to color_stretch
-            let decay = clamp(ds / max(18.0 + stretch * 180.0, 12.0), 0.005, 0.35);
-            carry_a = max(0.0, carry_a * (1.0 - decay));
-            // Loaded brushes slowly pull back toward fresh fg paint along empty strokes if amount is high
-            if (mode != 2u && cur_load > 0.08 && amount > 0.2) {{
-                let recharge = clamp(amount * cur_load * step_scale * 0.06, 0.0, 0.08);
-                cur_rgb = mix_paint_color(cur_rgb, fg, recharge);
-            }}
-        }}
 
-        // Paint load depletion along stroke distance (reduced by chargePerPressure when pressing hard!)
-        let dep_step = ds * depletion * 0.0018 * (1.0 - charge_p * pressure * 0.45);
-        cur_load = max(0.0, cur_load - dep_step);
+            // Paint load depletion along stroke distance (reduced by chargePerPressure when pressing hard!)
+            let dep_step = ds * depletion * 0.0018 * (1.0 - charge_p * pressure * 0.45);
+            cur_load = max(0.0, cur_load - dep_step);
+
+            slot.color_load = vec4<f32>(cur_rgb, cur_load);
+            slot.dirty_wet = vec4<f32>(cur_rgb, wetness);
+            slot.state_carry = vec4<f32>(carry_a, has_canvas, fg.r, fg.g);
+            slot.fg_meta.x = fg.b;
+            slot.fg_meta.w = 1.0;
+        }}
 
         // Compute effective deposit opacity for this capsule
         var dep_a = cap.geom.w * density;
@@ -369,12 +411,6 @@ fn cs_update_bristle_load(@builtin(global_invocation_id) gid: vec3<u32>) {{
             let load_vis = clamp(0.12 + cur_load * 0.88 + carry_a * 0.42, 0.0, 1.0);
             dep_a = dep_a * load_vis * clamp(0.25 + amount * 0.75 + carry_a * 0.45, 0.0, 1.0);
         }}
-
-        slot.color_load = vec4<f32>(cur_rgb, cur_load);
-        slot.dirty_wet = vec4<f32>(cur_rgb, wetness);
-        slot.state_carry = vec4<f32>(carry_a, has_canvas, fg.r, fg.g);
-        slot.fg_meta.x = fg.b;
-        slot.fg_meta.w = 1.0;
 
         var out_cap: ResolvedCapsule;
         out_cap.p0_p1 = cap.p0_p1;
@@ -415,6 +451,8 @@ struct RasterTileUniforms {{
     flags1: vec4<u32>,
     extra: vec4<f32>,
     sel_info: vec4<f32>,
+    rect: vec4<u32>,
+    bin_info: vec4<u32>,
 }};
 
 @group(0) @binding(0) var<uniform> u: RasterTileUniforms;
@@ -427,6 +465,9 @@ struct RasterTileUniforms {{
 @group(0) @binding(7) var dst_color: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(8) var dst_height: texture_storage_2d<r32float, write>;
 @group(0) @binding(9) var sel_mask_atlas: texture_2d_array<f32>;
+@group(0) @binding(10) var<storage, read> binned_indices: array<u32>;
+@group(0) @binding(11) var cov_pool: texture_2d_array<f32>;
+@group(0) @binding(12) var dst_cov: texture_storage_2d<rgba16float, write>;
 
 fn sample_surface_height(doc_px: vec2<f32>, stroke_dist: f32, tangent_ang: f32) -> f32 {{
     if (u.flags1.x == 0u) {{
@@ -469,17 +510,22 @@ fn sample_surface_height(doc_px: vec2<f32>, stroke_dist: f32, tangent_ang: f32) 
     return clamp(h, 0.0, 1.0);
 }}
 
-@compute @workgroup_size(16, 16, 1)
+@compute @workgroup_size(8, 8, 1)
 fn cs_raster_natural_paint(@builtin(global_invocation_id) gid: vec3<u32>) {{
-    if (gid.x >= 256u || gid.y >= 256u) {{
+    let lx = u.rect.x + gid.x;
+    let ly = u.rect.y + gid.y;
+    if (lx >= u.rect.z || ly >= u.rect.w) {{
         return;
     }}
-    let lp = vec2<i32>(i32(gid.x), i32(gid.y));
+    let lp = vec2<i32>(i32(lx), i32(ly));
     let slot = i32(u.tile_info.z + 0.5);
     var cur_col = textureLoad(color_pool, lp, slot, 0);
     var cur_h = max(textureLoad(height_pool, lp, slot, 0).r, 0.0);
+    let track_cov = (u.bin_info.z != 0u);
+    var cur_cov = select(0.0, textureLoad(cov_pool, lp, slot, 0).r, track_cov);
 
-    let cap_count = u32(u.tile_info.w + 0.5);
+    let bin_start = u.bin_info.x;
+    let bin_count = u.bin_info.y;
     var sel_a = 1.0;
     let sel_slot = i32(round(u.sel_info.x));
     if (sel_slot >= 0) {{
@@ -487,17 +533,22 @@ fn cs_raster_natural_paint(@builtin(global_invocation_id) gid: vec3<u32>) {{
     }} else if (sel_slot == -1) {{
         sel_a = u.sel_info.y;
     }}
-    if (cap_count == 0u || sel_a <= 0.001) {{
+    if (bin_count == 0u || sel_a <= 0.001) {{
         textureStore(dst_color, lp, cur_col);
         textureStore(dst_height, lp, vec4<f32>(cur_h, 0.0, 0.0, 0.0));
+        if (track_cov) {{
+            textureStore(dst_cov, lp, vec4<f32>(cur_cov, 0.0, 0.0, 1.0));
+        }}
         return;
     }}
 
-    let doc_pos = vec2<f32>(u.tile_info.x + f32(gid.x) + 0.5, u.tile_info.y + f32(gid.y) + 0.5);
+    let doc_pos = vec2<f32>(u.tile_info.x + f32(lx) + 0.5, u.tile_info.y + f32(ly) + 0.5);
     let dry_brush = clamp(u.surface0.x, 0.0, 1.0);
     let granulation = clamp(u.surface0.y, 0.0, 1.0);
     let pen_curve = clamp(u.surface0.z, 0.25, 3.0);
+    let pen_is_linear = abs(pen_curve - 1.0) < 0.005;
     let grain_strength = clamp(u.surface0.w, 0.0, 1.0);
+    let need_surf = (dry_brush > 0.005) || (granulation > 0.005) || (grain_strength > 0.005);
 
     let impasto_enabled = (u.flags0.y != 0u);
     let impasto_depth = clamp(u.impasto0.x, 0.0, 2.5);
@@ -509,27 +560,29 @@ fn cs_raster_natural_paint(@builtin(global_invocation_id) gid: vec3<u32>) {{
     let use_blur = (u.flags1.w != 0u) && (u.extra.x > 0.01);
     let blur_str = clamp(u.extra.x, 0.0, 1.0);
     let pigment_str = clamp(u.extra.y, 0.0, 1.0);
+    let soft_edge = mix(0.55, 0.14, hardness);
+    let soft_inner = max(0.0, 1.0 - soft_edge);
 
-    // Precompute 3x3 blurred neighborhood once if CSP useBlur is active
-    var blur_col = cur_col;
-    if (use_blur) {{
-        var sum_rgb = vec3<f32>(0.0);
-        var sum_a = 0.0;
-        for (var oy: i32 = -1; oy <= 1; oy = oy + 1) {{
-            for (var ox: i32 = -1; ox <= 1; ox = ox + 1) {{
-                let sp = clamp(lp + vec2<i32>(ox * 2, oy * 2), vec2<i32>(0), vec2<i32>(255));
-                let c = textureLoad(color_pool, sp, slot, 0);
-                sum_rgb = sum_rgb + c.rgb * c.a;
-                sum_a = sum_a + c.a;
-            }}
-        }}
-        if (sum_a > 1e-4) {{
-            blur_col = vec4<f32>(sum_rgb / sum_a, sum_a / 9.0);
-        }}
-    }}
+    // Lazy ONCE-per-pixel surface heightfield cache (ZERO redundant cos/sin/textureLoad per capsule!)
+    var has_surf_h = false;
+    var surf_h = 0.5;
+    var surf_tooth = 1.0;
 
-    for (var i: u32 = 0u; i < cap_count; i = i + 1u) {{
-        let cap = capsules[i];
+    // Linear premultiplied accumulator for all overlapping capsules at this pixel,
+    // allowing ONE single perceptual/Kubelka-Munk composite against `cur_col` after the loop!
+    var acc_premul = vec3<f32>(0.0);
+    var acc_a = 0.0;
+    var max_blur_f = 0.0;
+
+    // Accumulated 3D impasto sculpt state
+    var imp_hit = false;
+    var imp_max_target = 0.0;
+    var imp_blend_acc = 0.0;
+    var imp_build_acc = 0.0;
+    var imp_smear_cov = 0.0;
+
+    for (var bi: u32 = 0u; bi < bin_count; bi = bi + 1u) {{
+        let cap = capsules[binned_indices[bin_start + bi]];
         let a = cap.p0_p1.xy;
         let b = cap.p0_p1.zw;
         let r_max = max(cap.geom.x, cap.geom.y) + 1.5;
@@ -547,15 +600,16 @@ fn cs_raster_natural_paint(@builtin(global_invocation_id) gid: vec3<u32>) {{
             t = clamp(dot(doc_pos - a, ab) / ab2, 0.0, 1.0);
         }}
         let closest = a + ab * t;
-        let d = length(doc_pos - closest);
+        let diff = doc_pos - closest;
         let r = max(mix(cap.geom.x, cap.geom.y, t), 0.5);
-        if (d >= r) {{
+        let d2 = dot(diff, diff);
+        if (d2 >= r * r) {{
             continue;
         }}
+        let d = sqrt(d2);
 
         let lat = d / r; // 0 at strand core, 1 at outer edge
-        let soft_edge = mix(0.55, 0.14, hardness);
-        var cov = 1.0 - smoothstep(max(0.0, 1.0 - soft_edge), 1.0, lat);
+        var cov = 1.0 - smoothstep(soft_inner, 1.0, lat);
 
         let flags_bits = u32(cap.strand.w + 0.5);
         let is_underbed = ((flags_bits & 1u) != 0u);
@@ -583,17 +637,20 @@ fn cs_raster_natural_paint(@builtin(global_invocation_id) gid: vec3<u32>) {{
             continue;
         }}
 
-        // Surface heightfield evaluation for dry-brush valley skipping, paper grain & granulation
+        // Evaluate surface heightfield AT MOST ONCE per hit pixel
         let pressure = clamp(cap.geom.z, 0.02, 1.0);
         let load = clamp(cap.resolved_state.y, 0.0, 1.0);
-        var surf_h = 0.5;
-        if (dry_brush > 0.005 || granulation > 0.005 || grain_strength > 0.005) {{
+        if (need_surf && !has_surf_h) {{
             surf_h = sample_surface_height(doc_pos, cap.motion.x, cap.motion.w);
+            if (grain_strength > 0.005) {{
+                surf_tooth = mix(1.0, clamp(0.18 + surf_h * 0.95, 0.0, 1.0), grain_strength);
+            }}
+            has_surf_h = true;
         }}
 
         if (dry_brush > 0.005) {{
-            // High pressure + heavy load penetrates deeper into valleys; light/dry brush catches peaks only!
-            let penetration = clamp(pow(pressure, pen_curve) * (0.30 + 0.70 * load), 0.0, 1.0);
+            let p_pow = select(pow(pressure, pen_curve), pressure, pen_is_linear);
+            let penetration = clamp(p_pow * (0.30 + 0.70 * load), 0.0, 1.0);
             let valley_thr = clamp(dry_brush * (1.0 - penetration * 0.72), 0.0, 0.96);
             let contact = smoothstep(valley_thr - 0.08, valley_thr + 0.14, surf_h);
             cov = cov * contact;
@@ -602,44 +659,33 @@ fn cs_raster_natural_paint(@builtin(global_invocation_id) gid: vec3<u32>) {{
             }}
         }}
 
-        if (grain_strength > 0.005) {{
-            let tooth = mix(1.0, clamp(0.18 + surf_h * 0.95, 0.0, 1.0), grain_strength);
-            cov = cov * tooth;
-        }}
-        cov = cov * sel_a;
+        cov = cov * surf_tooth * sel_a;
 
         var paint_rgb = cap.resolved_rgba.rgb;
         var dep_a = clamp(cap.resolved_rgba.a * cov, 0.0, 1.0);
 
         if (granulation > 0.005) {{
-            // Watercolor pigment settles & concentrates inside paper valleys (low surf_h)
             let valley = 1.0 - surf_h;
-            let gran_boost = clamp(1.0 + granulation * (valley * 1.55 - 0.42), 0.22, 1.85);
+            let gran_boost = clamp(1.0 + granulation * (valley * 1.75 - 0.45), 0.18, 2.0);
             dep_a = clamp(dep_a * gran_boost, 0.0, 1.0);
-            // Slight flocculation darkening in deepest pockets
             paint_rgb = clamp(paint_rgb * (1.0 - granulation * valley * 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
         }}
 
-        // Optional GPU blur mixing pass (CSP useBlur)
         if (use_blur && dep_a > 1e-4) {{
-            let bf = clamp(blur_str * cov * 0.55, 0.0, 0.85);
-            cur_col = mix(cur_col, blur_col, bf);
+            max_blur_f = max(max_blur_f, clamp(blur_str * cov * 0.55, 0.0, 0.85));
         }}
 
         if (dep_a > 1e-4) {{
-            let next_col = composite_pigment_over(cur_col, vec4<f32>(paint_rgb, dep_a), pigment_str);
-            if (alpha_lock) {{
-                cur_col = vec4<f32>(next_col.rgb, base_alpha_lock);
-            }} else {{
-                cur_col = next_col;
-            }}
+            let c_lin = srgb_to_lin_fast(paint_rgb);
+            let inv_d = 1.0 - dep_a;
+            acc_premul = c_lin * dep_a + acc_premul * inv_d;
+            acc_a = dep_a + acc_a * inv_d;
         }}
 
-        // Persistent 3D Impasto Heightfield Accumulation in the EXACT same compute pass!
+        // Accumulate 3D Impasto Heightfield target in the same pass
         if (impasto_enabled && impasto_depth > 0.005) {{
             let edge_w = cap.strand.y;
             let groove_s = cap.strand.z;
-            // Macro arched cross-section across brush width (tallest at center, sloped flanks) + crisp bristle grooves + outer bead
             let macro_arch = clamp(1.0 - edge_w * edge_w * 0.82, 0.14, 1.0);
             let crown = (1.0 - lat * lat) * (0.55 + 0.45 * bristle_relief * groove_s);
             let trough = smoothstep(0.55, 0.92, lat) * (1.0 - smoothstep(0.92, 1.0, lat)) * bristle_relief * 0.22;
@@ -655,18 +701,51 @@ fn cs_raster_natural_paint(@builtin(global_invocation_id) gid: vec3<u32>) {{
                     * (0.30 + 0.70 * load)
                     * (0.45 + 0.55 * pressure),
             );
+            imp_hit = true;
+            imp_max_target = max(imp_max_target, target_h);
+            let blend_h = clamp(cov * underbed_scale * 0.42, 0.0, 0.72);
+            imp_blend_acc = 1.0 - (1.0 - imp_blend_acc) * (1.0 - blend_h);
+            imp_build_acc = imp_build_acc + target_h * cov * underbed_scale * 0.025;
+            imp_smear_cov = 1.0 - (1.0 - imp_smear_cov) * (1.0 - cov * 0.45);
+        }}
+    }}
 
-            let mode = u.flags0.w;
-            if (mode == 2u) {{
-                // Smear plows & slightly softens existing wet impasto ridges
-                cur_h = mix(cur_h, max(cur_h * 0.88, target_h * 0.55), cov * 0.45);
-            }} else {{
-                let max_h = 3.0 * impasto_depth;
-                let blend_h = clamp(cov * underbed_scale * 0.42, 0.0, 0.72);
-                // Smoothly sculpt toward the arched target height (preserving sloped flanks without mesa clipping)
-                let sculpted = mix(cur_h, max(cur_h, target_h), blend_h);
-                cur_h = clamp(sculpted + target_h * cov * underbed_scale * 0.025, 0.0, max_h);
+    // Perform optional 3x3 blur + ONE perceptual/subtractive Kubelka-Munk composite per hit pixel!
+    if (acc_a > 1e-4) {{
+        if (use_blur && max_blur_f > 1e-4) {{
+            var sum_rgb = vec3<f32>(0.0);
+            var sum_a = 0.0;
+            for (var oy: i32 = -1; oy <= 1; oy = oy + 1) {{
+                for (var ox: i32 = -1; ox <= 1; ox = ox + 1) {{
+                    let sp = clamp(lp + vec2<i32>(ox * 2, oy * 2), vec2<i32>(0), vec2<i32>(255));
+                    let c = textureLoad(color_pool, sp, slot, 0);
+                    sum_rgb = sum_rgb + c.rgb * c.a;
+                    sum_a = sum_a + c.a;
+                }}
             }}
+            if (sum_a > 1e-4) {{
+                let blur_col = vec4<f32>(sum_rgb / sum_a, sum_a / 9.0);
+                cur_col = mix(cur_col, blur_col, max_blur_f);
+            }}
+        }}
+
+        let eff_a = clamp(acc_a, 0.0, 1.0);
+        let batch_rgb = lin_to_srgb_fast(clamp(acc_premul / max(acc_a, 1e-5), vec3<f32>(0.0), vec3<f32>(1.0)));
+        let next_col = composite_pigment_over(cur_col, vec4<f32>(batch_rgb, eff_a), pigment_str);
+        cur_col = select(next_col, vec4<f32>(next_col.rgb, base_alpha_lock), alpha_lock);
+        if (track_cov) {{
+            cur_cov = clamp(cur_cov + eff_a * (1.0 - cur_cov), 0.0, 1.0);
+        }}
+    }}
+
+    if (imp_hit) {{
+        let mode = u.flags0.w;
+        if (mode == 2u) {{
+            cur_h = mix(cur_h, max(cur_h * 0.88, imp_max_target * 0.55), imp_smear_cov);
+        }} else {{
+            let max_h = 3.0 * impasto_depth;
+            let sculpted = mix(cur_h, max(cur_h, imp_max_target), clamp(imp_blend_acc, 0.0, 0.88));
+            cur_h = clamp(sculpted + imp_build_acc, 0.0, max_h);
         }}
     }}
 
@@ -675,6 +754,9 @@ fn cs_raster_natural_paint(@builtin(global_invocation_id) gid: vec3<u32>) {{
     }}
     textureStore(dst_color, lp, cur_col);
     textureStore(dst_height, lp, vec4<f32>(cur_h, 0.0, 0.0, 0.0));
+    if (track_cov) {{
+        textureStore(dst_cov, lp, vec4<f32>(cur_cov, 0.0, 0.0, 1.0));
+    }}
 }}
 "#
     )
@@ -684,13 +766,6 @@ fn build_color_mix_pickup_wgsl() -> String {
     format!(
         r#"
 {PIGMENT_WGSL}
-
-struct TileLookupEntry {{
-    tx: i32,
-    ty: i32,
-    slot: i32,
-    _pad: i32,
-}};
 
 struct SpatialTipCell {{
     rgba: vec4<f32>,
@@ -704,23 +779,23 @@ struct ColorMixPickupUniforms {{
     params1: vec4<f32>,
     flags0: vec4<u32>,
     flags1: vec4<u32>,
+    grid_info: vec4<i32>,
 }};
 
 @group(0) @binding(0) var<uniform> u: ColorMixPickupUniforms;
 @group(0) @binding(1) var color_pool: texture_2d_array<f32>;
 @group(0) @binding(2) var ground_pool: texture_2d_array<f32>;
-@group(0) @binding(3) var<storage, read> tile_lookup: array<TileLookupEntry>;
+@group(0) @binding(3) var<storage, read> tile_grid: array<i32>;
 @group(0) @binding(4) var<storage, read_write> tip_cells: array<SpatialTipCell>;
 
+// O(1) dense bounding-box tile slot lookup (1 array read, zero linear scan!)
 fn find_tile_slot(tx: i32, ty: i32) -> i32 {{
-    let n = u.flags0.z;
-    for (var i: u32 = 0u; i < n; i = i + 1u) {{
-        let e = tile_lookup[i];
-        if (e.tx == tx && e.ty == ty) {{
-            return e.slot;
-        }}
+    let gx = tx - u.grid_info.x;
+    let gy = ty - u.grid_info.y;
+    if (gx < 0 || gy < 0 || gx >= u.grid_info.z || gy >= u.grid_info.w) {{
+        return -1;
     }}
-    return -1;
+    return tile_grid[u32(gy * u.grid_info.z + gx)];
 }}
 
 fn div_floor_256(v: i32) -> i32 {{
@@ -779,6 +854,9 @@ fn cs_color_mix_pickup(@builtin(global_invocation_id) gid: vec3<u32>) {{
     let p_str = clamp(u.fg_pigment.w, 0.0, 1.0);
     let wetness = clamp(u.params1.x, 0.0, 1.0);
     let pressure = clamp(u.params1.z, 0.02, 1.0);
+    // Step-distance normalization calibrated at reference spacing = 0.25 so spacing 0.04 and 0.25
+    // produce identical lush mixing without over-compounding / muddying!
+    let step_norm = clamp(u.params1.w, 0.08, 2.5);
 
     var cell = tip_cells[idx];
     var cur_rgb = cell.rgba.rgb;
@@ -786,29 +864,33 @@ fn cs_color_mix_pickup(@builtin(global_invocation_id) gid: vec3<u32>) {{
     var has_p = cell.state.x;
 
     if (canvas.a > 0.015) {{
-        let pick = select(
+        let base_pick = select(
             clamp((1.0 - amount) * 0.55 + wetness * 0.35, 0.08, 0.85),
             clamp(0.55 + (1.0 - stretch) * 0.35, 0.25, 0.92),
             mode == 2u
         );
+        let raw_pick = clamp(base_pick * canvas.a, 0.0, 0.96);
+        let eff_pick = clamp(1.0 - pow(1.0 - raw_pick, step_norm), 0.0, 0.96);
         if (has_p < 0.5 && mode == 2u) {{
             cur_rgb = canvas.rgb;
         }} else if (p_str > 0.01) {{
-            cur_rgb = mix_pigments_srgb(cur_rgb, canvas.rgb, pick * canvas.a, p_str);
+            cur_rgb = mix_pigments_srgb(cur_rgb, canvas.rgb, eff_pick, p_str);
         }} else if (u.flags1.x != 0u) {{
-            cur_rgb = mix_oklab_srgb(cur_rgb, canvas.rgb, pick * canvas.a);
+            cur_rgb = mix_oklab_srgb(cur_rgb, canvas.rgb, eff_pick);
         }} else {{
-            cur_rgb = lin_to_srgb(mix(srgb_to_lin(cur_rgb), srgb_to_lin(canvas.rgb), pick * canvas.a));
+            cur_rgb = lin_to_srgb(mix(srgb_to_lin(cur_rgb), srgb_to_lin(canvas.rgb), eff_pick));
         }}
         cur_a = max(cur_a, canvas.a * (0.45 + 0.55 * stretch));
         has_p = 1.0;
     }} else {{
-        cur_a = cur_a * clamp(0.6 + 0.38 * stretch, 0.0, 0.98);
+        let decay_ref = clamp(0.6 + 0.38 * stretch, 0.0, 0.98);
+        cur_a = cur_a * pow(decay_ref, step_norm);
     }}
 
     // Blend in fresh foreground paint according to amountOfPaint (zero for pure Smear!)
     if (mode != 2u && amount > 0.005) {{
-        let fresh_w = clamp(amount * (0.28 + 0.45 * pressure), 0.0, 0.95);
+        let base_fresh = clamp(amount * (0.28 + 0.45 * pressure), 0.0, 0.95);
+        let fresh_w = clamp(1.0 - pow(1.0 - base_fresh, step_norm), 0.0, 0.95);
         if (p_str > 0.01) {{
             cur_rgb = mix_pigments_srgb(cur_rgb, fg, fresh_w, p_str);
         }} else if (u.flags1.x != 0u) {{
@@ -832,6 +914,10 @@ fn build_color_mix_stamp_wgsl() -> String {
         r#"
 {PIGMENT_WGSL}
 
+{PAPER_GRAIN_WGSL}
+
+{DUAL_BRUSH_COMBINE_WGSL}
+
 struct SpatialTipCell {{
     rgba: vec4<f32>,
     state: vec4<f32>,
@@ -843,17 +929,30 @@ struct ColorMixTileUniforms {{
     geom: vec4<f32>,
     fx0: vec4<f32>,
     fx1: vec4<f32>,
-    flags: vec4<u32>,
-    sel_info: vec4<f32>,
+    paper0: vec4<f32>,
+    paper1: vec4<f32>,
+    bg_amount: vec4<f32>,
+    flip_sel: vec4<f32>,
+    rect: vec4<u32>,
+    flags0: vec4<u32>,
+    flags1: vec4<u32>,
+    flags2: vec4<u32>,
+    dual_info: vec4<i32>,
+    step_info: vec4<f32>,
 }};
 
 @group(0) @binding(0) var<uniform> u: ColorMixTileUniforms;
 @group(0) @binding(1) var color_pool: texture_2d_array<f32>;
 @group(0) @binding(2) var tip_array: texture_2d_array<f32>;
-@group(0) @binding(3) var paper_tex: texture_2d<f32>;
-@group(0) @binding(4) var<storage, read> tip_cells: array<SpatialTipCell>;
-@group(0) @binding(5) var dst_color: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(6) var sel_mask_atlas: texture_2d_array<f32>;
+@group(0) @binding(3) var tip_sampler: sampler;
+@group(0) @binding(4) var paper_tex: texture_2d<f32>;
+@group(0) @binding(5) var paper_sampler: sampler;
+@group(0) @binding(6) var<storage, read> tip_cells: array<SpatialTipCell>;
+@group(0) @binding(7) var dst_color: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(8) var sel_mask_atlas: texture_2d_array<f32>;
+@group(0) @binding(9) var dual_pool: texture_2d_array<f32>;
+@group(0) @binding(10) var cov_pool: texture_2d_array<f32>;
+@group(0) @binding(11) var dst_cov: texture_storage_2d<rgba16float, write>;
 
 fn sample_tip_grid_bilinear(uv: vec2<f32>) -> vec4<f32> {{
     let gx = clamp(uv.x * 16.0 - 0.5, 0.0, 15.0);
@@ -873,134 +972,429 @@ fn sample_tip_grid_bilinear(uv: vec2<f32>) -> vec4<f32> {{
     return mix(a, b, fy);
 }}
 
-@compute @workgroup_size(16, 16, 1)
+@compute @workgroup_size(8, 8, 1)
 fn cs_color_mix_stamp(@builtin(global_invocation_id) gid: vec3<u32>) {{
-    if (gid.x >= 256u || gid.y >= 256u) {{
+    let lx = u.rect.x + gid.x;
+    let ly = u.rect.y + gid.y;
+    if (lx >= u.rect.z || ly >= u.rect.w) {{
         return;
     }}
-    let lp = vec2<i32>(i32(gid.x), i32(gid.y));
+    let lp = vec2<i32>(i32(lx), i32(ly));
     let slot = i32(u.tile_info.z + 0.5);
     var cur_col = textureLoad(color_pool, lp, slot, 0);
+    let track_cov = (u.flags2.w != 0u);
+    var cur_cov = select(0.0, textureLoad(cov_pool, lp, slot, 0).r, track_cov);
 
     var sel_a = 1.0;
-    let sel_slot = i32(round(u.sel_info.x));
+    let sel_slot = i32(round(u.flip_sel.z));
     if (sel_slot >= 0) {{
         sel_a = textureLoad(sel_mask_atlas, lp, sel_slot, 0).r;
     }} else if (sel_slot == -1) {{
-        sel_a = u.sel_info.y;
-    }}
-    if (sel_a <= 0.001) {{
-        textureStore(dst_color, lp, cur_col);
-        return;
+        sel_a = u.flip_sel.w;
     }}
 
-    let doc_pos = vec2<f32>(u.tile_info.x + f32(gid.x) + 0.5, u.tile_info.y + f32(gid.y) + 0.5);
-    let rel = doc_pos - u.stamp_pos.xy;
-    let ang = u.geom.x;
-    let ca = cos(-ang);
-    let sa = sin(-ang);
-    let local = vec2<f32>(rel.x * ca - rel.y * sa, rel.x * sa + rel.y * ca);
-    let norm = vec2<f32>(local.x / max(u.stamp_pos.z, 0.5), local.y / max(u.stamp_pos.w, 0.5));
-    let dist = length(norm);
-    if (dist >= 1.0) {{
-        textureStore(dst_color, lp, cur_col);
-        return;
-    }}
+    if (sel_a > 0.001) {{
+        let doc_pos = vec2<f32>(u.tile_info.x + f32(lx) + 0.5, u.tile_info.y + f32(ly) + 0.5);
+        let rel = doc_pos - u.stamp_pos.xy;
+        let ang = u.geom.x;
+        let ca = cos(-ang);
+        let sa = sin(-ang);
+        let local = vec2<f32>(rel.x * ca - rel.y * sa, rel.x * sa + rel.y * ca);
+        let norm = vec2<f32>(local.x / max(u.stamp_pos.z, 0.5), local.y / max(u.stamp_pos.w, 0.5));
+        let has_tip = (u.flags0.x != 0u);
+        let dist = length(norm);
+        let aa_level = u.flags0.w;
+        let min_half = max(0.35, min(u.stamp_pos.z, u.stamp_pos.w));
+        let aa_pad = select(1.5 / min_half, 0.0, aa_level == 0u);
+        let inside = select(
+            dist < 1.0 + aa_pad,
+            abs(norm.x) <= 1.0 && abs(norm.y) <= 1.0,
+            has_tip
+        );
 
-    let tip_uv = norm * 0.5 + vec2<f32>(0.5);
-    var mask_a = 1.0;
-    if (u.flags.x != 0u) {{
-        let tdims = vec2<f32>(textureDimensions(tip_array, 0));
-        let tc = vec2<i32>(clamp(tip_uv * tdims, vec2<f32>(0.0), tdims - vec2<f32>(1.0)));
-        mask_a = textureLoad(tip_array, tc, i32(u.fx1.y + 0.5), 0).a;
-    }} else {{
-        let hardness = clamp(u.geom.y, 0.0, 1.0);
-        let inner = hardness * 0.88;
-        mask_a = 1.0 - smoothstep(inner, 1.0, dist);
-    }}
+        if (inside) {{
+            let grid_uv = clamp(norm * 0.5 + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+            let tip_uv = vec2<f32>(
+                norm.x * u.flip_sel.x * 0.5 + 0.5,
+                norm.y * u.flip_sel.y * 0.5 + 0.5,
+            );
 
-    if (u.flags.y != 0u && u.fx0.z > 0.005) {{
-        let pdims = vec2<f32>(textureDimensions(paper_tex, 0));
-        let sc = max(u.fx0.w, 0.05);
-        let rc = cos(u.fx1.x);
-        let rs = sin(u.fx1.x);
-        let rp = vec2<f32>(doc_pos.x * rc - doc_pos.y * rs, doc_pos.x * rs + doc_pos.y * rc) / sc;
-        let puv = fract(rp / max(pdims, vec2<f32>(1.0)));
-        let ptc = vec2<i32>(clamp(puv * pdims, vec2<f32>(0.0), pdims - vec2<f32>(1.0)));
-        let g = textureLoad(paper_tex, ptc, 0).r;
-        mask_a = mask_a * mix(1.0, g, clamp(u.fx0.z, 0.0, 1.0));
-    }}
+            var mask_a = 1.0;
+            var tip_tex_rgb = vec3<f32>(1.0);
+            if (has_tip) {{
+                let max_layer = max(1u, u.flags2.z) - 1u;
+                let layer_i = i32(clamp(u32(round(u.fx1.y)), 0u, max_layer));
+                let tex = textureSampleLevel(tip_array, tip_sampler, tip_uv, layer_i, 0.0);
+                mask_a = tex.a;
+                tip_tex_rgb = tex.rgb;
+                if (aa_level == 0u) {{
+                    mask_a = step(0.5, mask_a);
+                }} else if (aa_level == 1u) {{
+                    mask_a = smoothstep(0.28, 0.72, mask_a);
+                }}
+            }} else {{
+                let hardness = clamp(u.geom.y, 0.0, 1.0);
+                if (aa_level == 0u) {{
+                    mask_a = select(0.0, 1.0, dist <= 1.0);
+                }} else {{
+                    let aa_width_px = select(select(0.85, 1.35, aa_level == 2u), 2.1, aa_level >= 3u);
+                    let aa_unit = aa_width_px / min_half;
+                    let inner = min(1.0 - aa_unit, hardness * 0.92);
+                    if (hardness >= 0.98) {{
+                        mask_a = 1.0 - smoothstep(max(0.0, 1.0 - aa_unit), 1.0 + aa_unit * 0.35, dist);
+                    }} else {{
+                        let edge_falloff = 1.0 - smoothstep(max(0.0, inner), 1.0 + aa_unit * 0.25, dist);
+                        let softness = 1.0 - hardness;
+                        mask_a = edge_falloff * mix(1.0, edge_falloff, softness * 0.65);
+                    }}
+                }}
+            }}
 
-    mask_a = mask_a * sel_a;
-    if (mask_a <= 1e-4) {{
-        textureStore(dst_color, lp, cur_col);
-        return;
-    }}
+            // All 9 CSP Paper Texture Modes + all 4 GrainMappingModes + brightness/contrast/invert/offset
+            if (u.flags0.y != 0u && u.fx0.z > 0.005 && mask_a > 1e-4) {{
+                let grain_h = sample_paper_grain_height(
+                    paper_tex,
+                    paper_sampler,
+                    doc_pos,
+                    tip_uv,
+                    u.fx1.w,
+                    u.paper0.xy,
+                    u.flags1.y,
+                    u.fx0.w,
+                    u.fx1.x,
+                    u.paper0.zw,
+                    u.paper1.xy,
+                    u.paper1.z,
+                    u.paper1.w,
+                    u.flags1.z,
+                );
+                mask_a = apply_csp_paper_texture_mode(
+                    mask_a,
+                    grain_h,
+                    u.fx0.z,
+                    u.flags1.x,
+                    u.flags1.w,
+                    u.fx1.z,
+                );
+            }}
 
-    // Optional CSP useBlur local kernel softening
-    if (u.flags.z != 0u && u.fx0.y > 0.01) {{
-        let rad = i32(clamp(1.0 + u.fx0.y * 3.0, 1.0, 4.0));
-        var s_rgb = vec3<f32>(0.0);
-        var s_a = 0.0;
-        for (var oy: i32 = -1; oy <= 1; oy = oy + 1) {{
-            for (var ox: i32 = -1; ox <= 1; ox = ox + 1) {{
-                let sp = clamp(lp + vec2<i32>(ox * rad, oy * rad), vec2<i32>(0), vec2<i32>(255));
-                let c = textureLoad(color_pool, sp, slot, 0);
-                s_rgb = s_rgb + c.rgb * c.a;
-                s_a = s_a + c.a;
+            // Dual Brush secondary mask modulation (all 12 CSP DualBrushCompositeModes)
+            if (u.dual_info.x != 0) {{
+                let s_a = select(0.0, textureLoad(dual_pool, lp, u.dual_info.y, 0).a, u.dual_info.y >= 0);
+                mask_a = combine_dual_alpha(mask_a, s_a, u32(max(0, u.dual_info.z)));
+            }}
+
+            if (aa_level == 0u) {{
+                mask_a = step(0.5, mask_a);
+            }}
+            mask_a = mask_a * sel_a;
+
+            if (mask_a > 1e-4) {{
+                // Optional CSP useBlur local kernel softening
+                if (u.flags0.z != 0u && u.fx0.y > 0.01) {{
+                    let rad = i32(clamp(1.0 + u.fx0.y * 3.0, 1.0, 4.0));
+                    var s_rgb = vec3<f32>(0.0);
+                    var s_a = 0.0;
+                    for (var oy: i32 = -1; oy <= 1; oy = oy + 1) {{
+                        for (var ox: i32 = -1; ox <= 1; ox = ox + 1) {{
+                            let sp = clamp(lp + vec2<i32>(ox * rad, oy * rad), vec2<i32>(0), vec2<i32>(255));
+                            let c = textureLoad(color_pool, sp, slot, 0);
+                            s_rgb = s_rgb + c.rgb * c.a;
+                            s_a = s_a + c.a;
+                        }}
+                    }}
+                    if (s_a > 1e-4) {{
+                        let blurred = vec4<f32>(s_rgb / s_a, s_a / 9.0);
+                        let bf = clamp(u.fx0.y * mask_a * u.geom.z * 0.65, 0.0, 0.88);
+                        cur_col = mix(cur_col, blurred, bf);
+                    }}
+                }}
+
+                let mixed = sample_tip_grid_bilinear(grid_uv);
+                var dep_rgb = mixed.rgb;
+                if (has_tip) {{
+                    if (u.flags2.x != 0u) {{
+                        // isColorTip: preserve embedded RGB blended with wet pickup
+                        let amt = clamp(u.bg_amount.w, 0.25, 1.0);
+                        dep_rgb = mix(mixed.rgb, tip_tex_rgb, amt);
+                    }} else if (u.flags2.y != 0u) {{
+                        // isDualToneTip: luminance 0 -> mixed/fg, 1 -> bg_color
+                        let lum = dot(tip_tex_rgb, vec3<f32>(0.299, 0.587, 0.114));
+                        dep_rgb = mix(mixed.rgb, u.bg_amount.rgb, lum);
+                    }}
+                }}
+
+                let raw_dep = clamp(mask_a * u.geom.z * u.geom.w * mixed.a, 0.0, 1.0);
+                // Step-distance normalized deposition (calibrated at ref spacing 0.25, zero pow()!)
+                // prevents tight spacing (0.04..0.08) from overwriting the wet canvas 10x faster than pickup.
+                let s_dep = clamp(u.step_info.x, 0.14, 1.5);
+                let dep_a = clamp(raw_dep * s_dep / (1.0 - raw_dep * (1.0 - s_dep) * 0.62), 0.0, 1.0);
+                if (dep_a > 1e-4) {{
+                    let alpha_lock = (u.tile_info.w > 0.5);
+                    let old_a = cur_col.a;
+                    let next = composite_pigment_over_fast(
+                        cur_col,
+                        vec4<f32>(dep_rgb, dep_a),
+                        clamp(u.fx0.x, 0.0, 1.0),
+                    );
+                    cur_col = select(next, vec4<f32>(next.rgb, old_a), alpha_lock);
+                    if (track_cov) {{
+                        cur_cov = clamp(cur_cov + dep_a * (1.0 - cur_cov), 0.0, 1.0);
+                    }}
+                }}
             }}
         }}
-        if (s_a > 1e-4) {{
-            let blurred = vec4<f32>(s_rgb / s_a, s_a / 9.0);
-            let bf = clamp(u.fx0.y * mask_a * u.geom.z * 0.65, 0.0, 0.88);
-            cur_col = mix(cur_col, blurred, bf);
-        }}
     }}
 
-    let mixed = sample_tip_grid_bilinear(tip_uv);
-    let dep_a = clamp(mask_a * u.geom.z * u.geom.w * mixed.a, 0.0, 1.0);
-    if (dep_a > 1e-4) {{
-        let alpha_lock = (u.tile_info.w > 0.5);
-        let old_a = cur_col.a;
-        let next = composite_pigment_over(cur_col, vec4<f32>(mixed.rgb, dep_a), clamp(u.fx0.x, 0.0, 1.0));
-        cur_col = select(next, vec4<f32>(next.rgb, old_a), alpha_lock);
+    if (track_cov) {{
+        textureStore(dst_cov, lp, vec4<f32>(cur_cov, 0.0, 0.0, 1.0));
     }}
-
     textureStore(dst_color, lp, cur_col);
 }}
 "#
     )
 }
 
+/// Seamless 2-pass ColorMixing post-resolve compute shader (runs ONCE per frame ONLY when
+/// `config.opacity < 0.999` or `config.wet_edge > 0.01`):
+/// - `cs_cmix_wet_horiz`: 3×3 neighbor-aware horizontal Gaussian blur of `cov_pool` into `288×288` scratch
+/// - `cs_cmix_resolve`: vertical wet-edge inner-rim pigment pooling + stroke-level `config.opacity` capping
+///   against `base_pool`, writing straight RGBA16F into `dst_color` (`cmix_display_tex`).
+const CMIX_RESOLVE_WGSL: &str = r#"
+struct CmixResolveUniforms {
+    // 3x3 neighbor slots in cov_pool: n0=[TL,T,TR,L], n1=[C,R,BL,B], n2=[BR, radius_px, alpha_lock, wet_active]
+    n0: vec4<i32>,
+    n1: vec4<i32>,
+    n2: vec4<i32>,
+    // params = [wet_edge, opacity_cap, alpha_power, value_power]
+    params: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: CmixResolveUniforms;
+@group(0) @binding(1) var color_pool: texture_2d_array<f32>;
+@group(0) @binding(2) var base_pool: texture_2d_array<f32>;
+@group(0) @binding(3) var cov_pool: texture_2d_array<f32>;
+@group(0) @binding(4) var padded_in: texture_2d<f32>;
+@group(0) @binding(5) var out_tex: texture_storage_2d<rgba16float, write>;
+
+fn neighbor_slot(ox: i32, oy: i32) -> i32 {
+    let idx = (oy + 1) * 3 + (ox + 1);
+    switch (idx) {
+        case 0: { return u.n0.x; }
+        case 1: { return u.n0.y; }
+        case 2: { return u.n0.z; }
+        case 3: { return u.n0.w; }
+        case 4: { return u.n1.x; }
+        case 5: { return u.n1.y; }
+        case 6: { return u.n1.z; }
+        case 7: { return u.n1.w; }
+        default: { return u.n2.x; }
+    }
+}
+
+fn load_cov_with_neighbors(px: i32, py: i32) -> f32 {
+    var ox = 0;
+    var lx = px;
+    if (lx < 0) {
+        ox = -1;
+        lx += 256;
+    } else if (lx >= 256) {
+        ox = 1;
+        lx -= 256;
+    }
+    var oy = 0;
+    var ly = py;
+    if (ly < 0) {
+        oy = -1;
+        ly += 256;
+    } else if (ly >= 256) {
+        oy = 1;
+        ly -= 256;
+    }
+    let slot = neighbor_slot(ox, oy);
+    if (slot < 0) {
+        return 0.0;
+    }
+    return textureLoad(cov_pool, vec2<i32>(clamp(lx, 0, 255), clamp(ly, 0, 255)), slot, 0).r;
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn cs_cmix_wet_horiz(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= 288u || gid.y >= 288u) {
+        return;
+    }
+    let px = i32(gid.x) - 16;
+    let py = i32(gid.y) - 16;
+    let r = clamp(u.n2.y, 1, 14);
+    let sigma = max(0.8, f32(r) * 0.5);
+    let inv_2s2 = 1.0 / (2.0 * sigma * sigma);
+
+    var sum_a = 0.0;
+    var sum_w = 0.0;
+    for (var dx = -r; dx <= r; dx += 1) {
+        let w = exp(-f32(dx * dx) * inv_2s2);
+        sum_a += load_cov_with_neighbors(px + dx, py) * w;
+        sum_w += w;
+    }
+    let blur_a = sum_a / max(1e-5, sum_w);
+    textureStore(out_tex, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(blur_a, 0.0, 0.0, 1.0));
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn cs_cmix_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= 256u || gid.y >= 256u) {
+        return;
+    }
+    let xy = vec2<i32>(i32(gid.x), i32(gid.y));
+    let slot = u.n1.x;
+    if (slot < 0) {
+        textureStore(out_tex, xy, vec4<f32>(0.0));
+        return;
+    }
+    let base_col = textureLoad(base_pool, xy, slot, 0);
+    var mix_col = textureLoad(color_pool, xy, slot, 0);
+
+    // 1. Watercolor inner-rim wet-edge darkening & alpha boost along stroke coverage edge
+    var rim = 0.0;
+    let wet = clamp(u.params.x, 0.0, 1.0);
+    let alpha_pow = max(0.0, u.params.z);
+    let value_pow = max(0.0, u.params.w);
+    if (u.n2.w != 0) {
+        let cov = textureLoad(cov_pool, xy, slot, 0).r;
+        if (cov > 0.001) {
+            let r = clamp(u.n2.y, 1, 14);
+            let sigma = max(0.8, f32(r) * 0.5);
+            let inv_2s2 = 1.0 / (2.0 * sigma * sigma);
+            let cx = i32(gid.x) + 16;
+            let cy = i32(gid.y) + 16;
+            var sum_a = 0.0;
+            var sum_w = 0.0;
+            for (var dy = -r; dy <= r; dy += 1) {
+                let w = exp(-f32(dy * dy) * inv_2s2);
+                let h_val = textureLoad(padded_in, vec2<i32>(cx, cy + dy), 0).r;
+                sum_a += h_val * w;
+                sum_w += w;
+            }
+            let blur_cov = sum_a / max(1e-5, sum_w);
+            rim = clamp((cov - blur_cov) * 2.6, 0.0, 1.0);
+            let dark_factor = clamp(1.0 - wet * value_pow * rim * 0.44, 0.25, 1.0);
+            mix_col = vec4<f32>(
+                clamp(mix_col.rgb * dark_factor, vec3<f32>(0.0), vec3<f32>(1.0)),
+                clamp(mix_col.a + wet * alpha_pow * rim * 0.42 * (1.0 - mix_col.a * 0.35), 0.0, 1.0),
+            );
+        }
+    }
+
+    // 2. Stroke-level config.opacity cap against pre-stroke base tile (preserving wet-edge rim pooling)
+    let op = clamp(u.params.y, 0.0, 1.0);
+    let eff_op = select(
+        op,
+        clamp(op + wet * alpha_pow * rim * 0.42 * op * (1.0 - op * 0.35), 0.0, 1.0),
+        u.n2.w != 0 && rim > 0.001
+    );
+    var out_col = mix_col;
+    if (eff_op < 0.999) {
+        let ba = clamp(base_col.a, 0.0, 1.0);
+        let ma = clamp(mix_col.a, 0.0, 1.0);
+        let base_p = vec4<f32>(base_col.rgb * ba, ba);
+        let mix_p = vec4<f32>(mix_col.rgb * ma, ma);
+        let out_p = mix(base_p, mix_p, eff_op);
+        if (out_p.a <= 1e-5) {
+            out_col = vec4<f32>(0.0);
+        } else {
+            out_col = vec4<f32>(
+                clamp(out_p.rgb / out_p.a, vec3<f32>(0.0), vec3<f32>(1.0)),
+                clamp(out_p.a, 0.0, 1.0),
+            );
+        }
+    }
+
+    if (u.n2.z != 0) {
+        out_col.a = base_col.a;
+    }
+    textureStore(out_tex, xy, out_col);
+}
+"#;
+
 /// Complete GPU Compute Natural Paint & Color Mixing Engine (`GpuNaturalPaintEngine`).
 pub struct GpuNaturalPaintEngine {
     pub pools: NaturalPaintTilePools,
     pub dirty_bank: DirtyBrushGpuBank,
 
-    // Pass 1: Bristle GPU pickup & load update
+    // Pass 1: Bristle GPU pickup & load update (O(1) dense tile grid + 69 reservoir slots)
     pickup_bgl: wgpu::BindGroupLayout,
     pickup_pipe: wgpu::ComputePipeline,
     pickup_uniform_buf: wgpu::Buffer,
-    tile_lookup_buf: wgpu::Buffer,
+    np_tile_grid_buf: wgpu::Buffer,
+    np_tile_grid_cap: usize,
+    np_tile_grid_gen: u64,
     caps_in_buf: wgpu::Buffer,
     caps_in_cap: usize,
+    caps_in_gen: u64,
     caps_out_buf: wgpu::Buffer,
     caps_out_cap: usize,
+    caps_out_gen: u64,
 
-    // Pass 2: Natural paint multi-bristle capsule + impasto compute rasterizer
+    // Pass 2: Natural paint multi-bristle per-tile binned capsule + impasto compute rasterizer
     raster_bgl: wgpu::BindGroupLayout,
     raster_pipe: wgpu::ComputePipeline,
     raster_uniform_buf: wgpu::Buffer,
+    raster_uniform_cap: usize,
+    raster_uniform_gen: u64,
+    binned_caps_buf: wgpu::Buffer,
+    binned_caps_cap: usize,
+    binned_caps_gen: u64,
 
-    // Pass 3: Standard CSP Color-Mixing 16×16 SpatialTipMixer pickup + stamp compute
+    // Pass 3: Standard CSP Color-Mixing 16×16 SpatialTipMixer pickup + sub-rect stamp + post-resolve
+    cmix_tip_sampler: wgpu::Sampler,
+    cmix_paper_sampler: wgpu::Sampler,
+    cmix_tile_grid_buf: wgpu::Buffer,
+    cmix_tile_grid_cap: usize,
+    cmix_tile_grid_gen: u64,
     cmix_pickup_bgl: wgpu::BindGroupLayout,
     cmix_pickup_pipe: wgpu::ComputePipeline,
     cmix_pickup_uniform_buf: wgpu::Buffer,
+    cmix_pickup_uniform_cap: usize,
+    cmix_pickup_uniform_gen: u64,
     cmix_stamp_bgl: wgpu::BindGroupLayout,
     cmix_stamp_pipe: wgpu::ComputePipeline,
     cmix_stamp_uniform_buf: wgpu::Buffer,
+    cmix_stamp_uniform_cap: usize,
+    cmix_stamp_uniform_gen: u64,
+    cmix_resolve_bgl: wgpu::BindGroupLayout,
+    cmix_wet_horiz_pipe: wgpu::ComputePipeline,
+    cmix_resolve_pipe: wgpu::ComputePipeline,
+    cmix_resolve_uniform_buf: wgpu::Buffer,
+    cmix_resolve_uniform_cap: usize,
+    cmix_resolve_uniform_gen: u64,
+    _cmix_wet_padded_tex: wgpu::Texture,
+    cmix_wet_padded_view: wgpu::TextureView,
+    _dummy_2d_tex: wgpu::Texture,
+    dummy_2d_view: wgpu::TextureView,
     _dummy_sel_tex: wgpu::Texture,
     dummy_sel_view: wgpu::TextureView,
+
+    // Persistent scratch CPU staging buffers & cached BindGroups (ZERO per-frame allocations!)
+    np_tile_grid_staging: Vec<i32>,
+    np_binned_indices_staging: Vec<u32>,
+    np_raster_staging: Vec<u8>,
+    cmix_pick_staging: Vec<u8>,
+    cmix_stamp_staging: Vec<u8>,
+    cmix_tile_grid_staging: Vec<i32>,
+    cmix_resolve_staging: Vec<u8>,
+    cached_np_pickup_bg: Option<((u64, u64, u64, u64, u64), wgpu::BindGroup)>,
+    cached_np_raster_bg: Option<((u64, u64, u64, u64, u64, u64, u64, u64), wgpu::BindGroup)>,
+    cached_cmix_pick_bg: Option<((u64, u64, u64, u64), wgpu::BindGroup)>,
+    cached_cmix_stamp_bg: Option<((u64, u64, u64, u64, u64, u64, u64), wgpu::BindGroup)>,
+    cached_cmix_wet_h_bg: Option<((u64, u64), wgpu::BindGroup)>,
+    cached_cmix_resolve_bg: Option<((u64, u64), wgpu::BindGroup)>,
+
+    // Pre-compiled per-stroke CSP sensor LUTs (compiled ONCE in begin_stroke!)
+    cached_amount_luts: Option<CompiledSensorLuts>,
+    cached_density_luts: Option<CompiledSensorLuts>,
+    cached_stretch_luts: Option<CompiledSensorLuts>,
+    cached_paint_load_luts: Option<CompiledSensorLuts>,
+    cached_grain_pen_luts: Option<CompiledSensorLuts>,
 
     // Active stroke metadata
     active_preset_key: String,
@@ -1008,7 +1402,19 @@ pub struct GpuNaturalPaintEngine {
     active_layer_id: String,
     active: bool,
     active_has_impasto: bool,
+    stroke_rand_offset: [f32; 2],
+    last_cmix_dab_pos: Option<[f32; 2]>,
     pub total_compute_dispatches: u64,
+    pub np_last_batch_binned_checks: usize,
+    pub np_last_batch_unbinned_checks: usize,
+    pub np_last_batch_subrect_pixels: u64,
+    pub np_bind_group_rebuilds: u64,
+    pub cmix_last_batch_subrect_pixels: u64,
+    pub cmix_last_batch_full_tile_pixels: u64,
+    pub cmix_total_subrect_pixels: u64,
+    pub cmix_total_full_tile_pixels: u64,
+    pub cmix_last_batch_dispatched_dabs: usize,
+    pub cmix_bind_group_rebuilds: u64,
 }
 
 impl GpuNaturalPaintEngine {
@@ -1054,9 +1460,10 @@ impl GpuNaturalPaintEngine {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let tile_lookup_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ink-np-tile-lookup"),
-            size: (MAX_LOOKUP_TILES * std::mem::size_of::<TileLookupEntry>()) as u64,
+        let np_tile_grid_cap = 1024usize;
+        let np_tile_grid_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ink-np-tile-grid"),
+            size: (np_tile_grid_cap * std::mem::size_of::<i32>()) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1076,11 +1483,11 @@ impl GpuNaturalPaintEngine {
             mapped_at_creation: false,
         });
 
-        // 2. Natural paint capsule + impasto compute rasterizer
+        // 2. Natural paint per-tile binned capsule + impasto + wet-edge compute rasterizer
         let raster_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ink-np-raster-bgl"),
             entries: &[
-                uniform_compute_entry(0),
+                dyn_uniform_compute_entry(0, std::mem::size_of::<RasterTileUniforms>()),
                 tex_array_compute_entry(1),
                 tex_array_compute_entry(2),
                 tex_2d_compute_entry(3),
@@ -1090,6 +1497,9 @@ impl GpuNaturalPaintEngine {
                 storage_tex_compute_entry(7, wgpu::TextureFormat::Rgba16Float),
                 storage_tex_compute_entry(8, wgpu::TextureFormat::R32Float),
                 tex_array_compute_entry(9),
+                storage_compute_entry(10, true),
+                tex_array_compute_entry(11),
+                storage_tex_compute_entry(12, wgpu::TextureFormat::Rgba16Float),
             ],
         });
         let raster_src = build_natural_paint_raster_wgsl();
@@ -1110,18 +1520,50 @@ impl GpuNaturalPaintEngine {
             compilation_options: Default::default(),
             cache: None,
         });
+        let raster_uniform_cap = 64usize;
         let raster_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ink-np-raster-uniforms"),
-            size: std::mem::size_of::<RasterTileUniforms>() as u64,
+            label: Some("ink-np-raster-uniforms-dyn"),
+            size: raster_uniform_cap as u64 * NP_UNIFORM_STRIDE,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let binned_caps_cap = 4096usize;
+        let binned_caps_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ink-np-binned-caps"),
+            size: (binned_caps_cap * std::mem::size_of::<u32>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
 
-        // 3. Standard CSP Color-Mixing 16×16 SpatialTipMixer compute pipelines
+        // 3. Standard CSP Color-Mixing 16×16 SpatialTipMixer + sub-rect stamp + post-resolve pipelines
+        let cmix_tip_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("ink-np-cmix-tip-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let cmix_paper_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("ink-np-cmix-paper-sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let cmix_tile_grid_cap = 1024usize;
+        let cmix_tile_grid_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ink-np-cmix-tile-grid"),
+            size: (cmix_tile_grid_cap * std::mem::size_of::<i32>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         let cmix_pickup_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ink-np-cmix-pickup-bgl"),
             entries: &[
-                uniform_compute_entry(0),
+                dyn_uniform_compute_entry(0, std::mem::size_of::<ColorMixPickupUniforms>()),
                 tex_array_compute_entry(1),
                 tex_array_compute_entry(2),
                 storage_compute_entry(3, true),
@@ -1146,9 +1588,10 @@ impl GpuNaturalPaintEngine {
             compilation_options: Default::default(),
             cache: None,
         });
+        let cmix_pickup_uniform_cap = 64usize;
         let cmix_pickup_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ink-np-cmix-pickup-uniforms"),
-            size: std::mem::size_of::<ColorMixPickupUniforms>() as u64,
+            label: Some("ink-np-cmix-pickup-uniforms-dyn"),
+            size: cmix_pickup_uniform_cap as u64 * NP_UNIFORM_STRIDE,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1156,13 +1599,18 @@ impl GpuNaturalPaintEngine {
         let cmix_stamp_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ink-np-cmix-stamp-bgl"),
             entries: &[
-                uniform_compute_entry(0),
+                dyn_uniform_compute_entry(0, std::mem::size_of::<ColorMixTileUniforms>()),
                 tex_array_compute_entry(1),
-                tex_array_compute_entry(2),
-                tex_2d_compute_entry(3),
-                storage_compute_entry(4, true),
-                storage_tex_compute_entry(5, wgpu::TextureFormat::Rgba16Float),
-                tex_array_compute_entry(6),
+                tex_array_filterable_compute_entry(2),
+                sampler_compute_entry(3),
+                tex_2d_filterable_compute_entry(4),
+                sampler_compute_entry(5),
+                storage_compute_entry(6, true),
+                storage_tex_compute_entry(7, wgpu::TextureFormat::Rgba16Float),
+                tex_array_compute_entry(8),
+                tex_array_compute_entry(9),
+                tex_array_compute_entry(10),
+                storage_tex_compute_entry(11, wgpu::TextureFormat::Rgba16Float),
             ],
         });
         let cmix_stamp_src = build_color_mix_stamp_wgsl();
@@ -1183,12 +1631,89 @@ impl GpuNaturalPaintEngine {
             compilation_options: Default::default(),
             cache: None,
         });
+        let cmix_stamp_uniform_cap = 128usize;
         let cmix_stamp_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ink-np-cmix-stamp-uniforms"),
-            size: std::mem::size_of::<ColorMixTileUniforms>() as u64,
+            label: Some("ink-np-cmix-stamp-uniforms-dyn"),
+            size: cmix_stamp_uniform_cap as u64 * NP_UNIFORM_STRIDE,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+
+        let cmix_resolve_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ink-np-cmix-resolve-bgl"),
+            entries: &[
+                dyn_uniform_compute_entry(0, std::mem::size_of::<CmixResolveUniforms>()),
+                tex_array_compute_entry(1),
+                tex_array_compute_entry(2),
+                tex_array_compute_entry(3),
+                tex_2d_compute_entry(4),
+                storage_tex_compute_entry(5, wgpu::TextureFormat::Rgba16Float),
+            ],
+        });
+        let cmix_resolve_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ink-np-cmix-resolve-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(CMIX_RESOLVE_WGSL)),
+        });
+        let cmix_resolve_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ink-np-cmix-resolve-pl"),
+            bind_group_layouts: &[Some(&cmix_resolve_bgl)],
+            immediate_size: 0,
+        });
+        let cmix_wet_horiz_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("ink-np-cmix-wet-horiz-pipe"),
+            layout: Some(&cmix_resolve_pl),
+            module: &cmix_resolve_shader,
+            entry_point: Some("cs_cmix_wet_horiz"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let cmix_resolve_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("ink-np-cmix-resolve-pipe"),
+            layout: Some(&cmix_resolve_pl),
+            module: &cmix_resolve_shader,
+            entry_point: Some("cs_cmix_resolve"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let cmix_resolve_uniform_cap = 64usize;
+        let cmix_resolve_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ink-np-cmix-resolve-uniforms-dyn"),
+            size: cmix_resolve_uniform_cap as u64 * NP_UNIFORM_STRIDE,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let cmix_wet_padded_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ink-np-cmix-wet-padded"),
+            size: wgpu::Extent3d {
+                width: 288,
+                height: 288,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let cmix_wet_padded_view =
+            cmix_wet_padded_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let dummy_2d_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ink-np-dummy-2d-rgba16f"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let dummy_2d_view = dummy_2d_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
         let dummy_sel_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("ink-np-dummy-sel-r8-array"),
             size: wgpu::Extent3d {
@@ -1216,28 +1741,86 @@ impl GpuNaturalPaintEngine {
             pickup_bgl,
             pickup_pipe,
             pickup_uniform_buf,
-            tile_lookup_buf,
+            np_tile_grid_buf,
+            np_tile_grid_cap,
+            np_tile_grid_gen: 1,
             caps_in_buf,
             caps_in_cap: init_caps,
+            caps_in_gen: 1,
             caps_out_buf,
             caps_out_cap: init_caps,
+            caps_out_gen: 1,
             raster_bgl,
             raster_pipe,
             raster_uniform_buf,
+            raster_uniform_cap,
+            raster_uniform_gen: 1,
+            binned_caps_buf,
+            binned_caps_cap,
+            binned_caps_gen: 1,
+            cmix_tip_sampler,
+            cmix_paper_sampler,
+            cmix_tile_grid_buf,
+            cmix_tile_grid_cap,
+            cmix_tile_grid_gen: 1,
             cmix_pickup_bgl,
             cmix_pickup_pipe,
             cmix_pickup_uniform_buf,
+            cmix_pickup_uniform_cap,
+            cmix_pickup_uniform_gen: 1,
             cmix_stamp_bgl,
             cmix_stamp_pipe,
             cmix_stamp_uniform_buf,
+            cmix_stamp_uniform_cap,
+            cmix_stamp_uniform_gen: 1,
+            cmix_resolve_bgl,
+            cmix_wet_horiz_pipe,
+            cmix_resolve_pipe,
+            cmix_resolve_uniform_buf,
+            cmix_resolve_uniform_cap,
+            cmix_resolve_uniform_gen: 1,
+            _cmix_wet_padded_tex: cmix_wet_padded_tex,
+            cmix_wet_padded_view,
+            _dummy_2d_tex: dummy_2d_tex,
+            dummy_2d_view,
             _dummy_sel_tex: dummy_sel_tex,
             dummy_sel_view,
+            np_tile_grid_staging: Vec::with_capacity(256),
+            np_binned_indices_staging: Vec::with_capacity(2048),
+            np_raster_staging: Vec::with_capacity(64 * NP_UNIFORM_STRIDE as usize),
+            cmix_pick_staging: Vec::with_capacity(64 * NP_UNIFORM_STRIDE as usize),
+            cmix_stamp_staging: Vec::with_capacity(128 * NP_UNIFORM_STRIDE as usize),
+            cmix_tile_grid_staging: Vec::with_capacity(256),
+            cmix_resolve_staging: Vec::with_capacity(64 * NP_UNIFORM_STRIDE as usize),
+            cached_np_pickup_bg: None,
+            cached_np_raster_bg: None,
+            cached_cmix_pick_bg: None,
+            cached_cmix_stamp_bg: None,
+            cached_cmix_wet_h_bg: None,
+            cached_cmix_resolve_bg: None,
+            cached_amount_luts: None,
+            cached_density_luts: None,
+            cached_stretch_luts: None,
+            cached_paint_load_luts: None,
+            cached_grain_pen_luts: None,
             active_preset_key: String::new(),
             active_doc_id: String::new(),
             active_layer_id: String::new(),
             active: false,
             active_has_impasto: false,
+            stroke_rand_offset: [0.0, 0.0],
+            last_cmix_dab_pos: None,
             total_compute_dispatches: 0,
+            np_last_batch_binned_checks: 0,
+            np_last_batch_unbinned_checks: 0,
+            np_last_batch_subrect_pixels: 0,
+            np_bind_group_rebuilds: 0,
+            cmix_last_batch_subrect_pixels: 0,
+            cmix_last_batch_full_tile_pixels: 0,
+            cmix_total_subrect_pixels: 0,
+            cmix_total_full_tile_pixels: 0,
+            cmix_last_batch_dispatched_dabs: 0,
+            cmix_bind_group_rebuilds: 0,
         }
     }
 
@@ -1266,6 +1849,35 @@ impl GpuNaturalPaintEngine {
         self.active_doc_id = doc_id.to_string();
         self.active_layer_id = layer_id.to_string();
         self.active_has_impasto = config.impasto.is_some_and(|i| i.enabled && i.depth > 0.001);
+        self.last_cmix_dab_pos = None;
+        self.np_last_batch_binned_checks = 0;
+        self.np_last_batch_unbinned_checks = 0;
+        self.np_last_batch_subrect_pixels = 0;
+        self.cmix_last_batch_subrect_pixels = 0;
+        self.cmix_last_batch_full_tile_pixels = 0;
+        self.cmix_last_batch_dispatched_dabs = 0;
+
+        // Pre-compile all CSP sensor LUTs ONCE on pen-down (ZERO per-frame LUT rebuilds!)
+        self.cached_amount_luts = config
+            .amount_of_paint_sensor
+            .as_ref()
+            .map(|s| CompiledSensorLuts::from_sensor(Some(s)));
+        self.cached_density_luts = config
+            .density_of_paint_sensor
+            .as_ref()
+            .map(|s| CompiledSensorLuts::from_sensor(Some(s)));
+        self.cached_stretch_luts = config
+            .color_stretch_sensor
+            .as_ref()
+            .map(|s| CompiledSensorLuts::from_sensor(Some(s)));
+        self.cached_paint_load_luts = config
+            .paint_load_sensor
+            .as_ref()
+            .map(|s| CompiledSensorLuts::from_sensor(Some(s)));
+        self.cached_grain_pen_luts = config
+            .grain_penetration_sensor
+            .as_ref()
+            .map(|s| CompiledSensorLuts::from_sensor(Some(s)));
 
         let preset_key = config
             .preset_key
@@ -1287,7 +1899,10 @@ impl GpuNaturalPaintEngine {
         let auto_clean = if np.enabled { np.auto_clean } else { true };
 
         if config.is_natural_paint_brush() {
-            let _ = self.dirty_bank.acquire_bristle_buffer(
+            let need_wet = config.wet_edge > 0.01;
+            self.pools
+                .configure_cmix_post_pools(device, need_wet, need_wet);
+            let _ = self.dirty_bank.acquire_bristle_buffer_with_id(
                 device,
                 queue,
                 &preset_key,
@@ -1297,7 +1912,11 @@ impl GpuNaturalPaintEngine {
                 auto_clean,
             );
         } else {
-            let _ = self.dirty_bank.acquire_tip_mixer_buffer(
+            let need_cov = config.wet_edge > 0.01;
+            let need_display = need_cov || config.opacity < 0.999;
+            self.pools
+                .configure_cmix_post_pools(device, need_display, need_cov);
+            let _ = self.dirty_bank.acquire_tip_mixer_buffer_with_id(
                 device,
                 queue,
                 &preset_key,
@@ -1309,15 +1928,23 @@ impl GpuNaturalPaintEngine {
         }
     }
 
+    #[inline]
+    pub fn set_stroke_rand_offset(&mut self, offset: [f32; 2]) {
+        self.stroke_rand_offset = offset;
+    }
+
     /// Cancels an active stroke without committing to the layer.
     pub fn cancel_stroke(&mut self) {
         self.active = false;
         self.active_has_impasto = false;
+        self.last_cmix_dab_pos = None;
         self.pools.reset_for_stroke();
     }
 
-    /// Dispatches GPU zero-readback canvas pickup + multi-bristle capsule rasterization +
-    /// simultaneous `R16Float` impasto heightfield accumulation for a batch of [`GpuBristleCapsule`]s!
+    /// Dispatches GPU zero-readback canvas pickup (O(1) tile grid, 69 slots) + per-tile binned
+    /// tight sub-rect `@workgroup_size(8,8,1)` multi-bristle capsule rasterization +
+    /// simultaneous `R16Float` impasto heightfield accumulation + optional watercolor wet-edge
+    /// resolve in **ONE `CommandEncoder` + ONE `queue.submit`**!
     ///
     /// Returns the newly dirtied document-space AABB `(min_x, min_y, max_x, max_y)` for tight scissor updates.
     #[allow(clippy::too_many_arguments)]
@@ -1342,14 +1969,14 @@ impl GpuNaturalPaintEngine {
             return None;
         }
 
-        // 1. Collect all touched 256×256 tiles & compute dirty AABB
-        let mut touched_tiles: HashSet<TileCoord> = HashSet::new();
+        // 1. Per-tile CPU capsule binning + tight tile-local sub-rect `[x0, y0, x1, y1]`
+        let mut tile_bins: HashMap<TileCoord, ([u32; 4], Vec<u32>)> = HashMap::new();
         let mut min_x = f32::INFINITY;
         let mut min_y = f32::INFINITY;
         let mut max_x = f32::NEG_INFINITY;
         let mut max_y = f32::NEG_INFINITY;
 
-        for cap in capsules {
+        for (cap_idx, cap) in capsules.iter().enumerate() {
             let (x0, y0, x1, y1) = cap.doc_bounds();
             min_x = min_x.min(x0);
             min_y = min_y.min(y0);
@@ -1362,39 +1989,87 @@ impl GpuNaturalPaintEngine {
             let ty1 = (y1.ceil() as i32).div_euclid(TILE_SIZE as i32);
             for ty in ty0..=ty1 {
                 for tx in tx0..=tx1 {
-                    touched_tiles.insert(TileCoord::new(tx, ty));
+                    let tile_ox = tx * TILE_SIZE as i32;
+                    let tile_oy = ty * TILE_SIZE as i32;
+                    let lx0 = ((x0.floor() as i32) - tile_ox).clamp(0, TILE_SIZE as i32) as u32;
+                    let ly0 = ((y0.floor() as i32) - tile_oy).clamp(0, TILE_SIZE as i32) as u32;
+                    let lx1 = ((x1.ceil() as i32) - tile_ox).clamp(0, TILE_SIZE as i32) as u32;
+                    let ly1 = ((y1.ceil() as i32) - tile_oy).clamp(0, TILE_SIZE as i32) as u32;
+                    if lx0 >= lx1 || ly0 >= ly1 {
+                        continue;
+                    }
+                    let coord = TileCoord::new(tx, ty);
+                    let entry = tile_bins
+                        .entry(coord)
+                        .or_insert_with(|| ([TILE_SIZE as u32, TILE_SIZE as u32, 0, 0], Vec::with_capacity(32)));
+                    entry.0[0] = entry.0[0].min(lx0);
+                    entry.0[1] = entry.0[1].min(ly0);
+                    entry.0[2] = entry.0[2].max(lx1);
+                    entry.0[3] = entry.0[3].max(ly1);
+                    entry.1.push(cap_idx as u32);
                 }
             }
         }
-        if touched_tiles.is_empty() {
+        if tile_bins.is_empty() {
             return None;
         }
 
-        // 2. Lazily initialize every newly touched tile purely on GPU (ZERO CPU readPixels!)
-        for &coord in &touched_tiles {
-            self.pools.ensure_tile_initialized(
-                device,
-                queue,
-                tile_pool,
-                doc,
-                active_layer,
-                coord,
-                config.mix_ground_color,
-                scratch,
-            );
-        }
+        // 2. Prepare batched GPU tile initialization (ZERO per-tile queue.submit!)
+        let mut touched_vec: Vec<TileCoord> = tile_bins.keys().copied().collect();
+        touched_vec.sort_by_key(|c| (c.ty, c.tx));
+        let init_plan = self.pools.prepare_init_tiles_batch(
+            device,
+            queue,
+            tile_pool,
+            doc,
+            active_layer,
+            &touched_vec,
+            config.mix_ground_color,
+            scratch,
+        );
 
-        // 3. Upload active tile lookup table for O(1) GPU pickup sampling
-        let mut lookup: Vec<TileLookupEntry> = Vec::with_capacity(self.pools.coord_to_slot.len().min(MAX_LOOKUP_TILES));
-        for (&coord, &slot) in self.pools.coord_to_slot.iter().take(MAX_LOOKUP_TILES) {
-            lookup.push(TileLookupEntry {
-                tx: coord.tx,
-                ty: coord.ty,
-                slot: slot as i32,
-                _pad: 0,
-            });
+        // 3. Build O(1) dense bounding-box tile lookup grid for ALL active stroke tiles
+        let mut grid_min_tx = i32::MAX;
+        let mut grid_min_ty = i32::MAX;
+        let mut grid_max_tx = i32::MIN;
+        let mut grid_max_ty = i32::MIN;
+        for &coord in self.pools.coord_to_slot.keys() {
+            grid_min_tx = grid_min_tx.min(coord.tx);
+            grid_min_ty = grid_min_ty.min(coord.ty);
+            grid_max_tx = grid_max_tx.max(coord.tx);
+            grid_max_ty = grid_max_ty.max(coord.ty);
         }
-        queue.write_buffer(&self.tile_lookup_buf, 0, bytemuck::cast_slice(&lookup));
+        if grid_min_tx > grid_max_tx || grid_min_ty > grid_max_ty {
+            self.pools.unpin_init_plan(tile_pool, init_plan);
+            return None;
+        }
+        let grid_w = (grid_max_tx - grid_min_tx + 1).max(1);
+        let grid_h = (grid_max_ty - grid_min_ty + 1).max(1);
+        let grid_len = (grid_w as usize).saturating_mul(grid_h as usize);
+        if grid_len > self.np_tile_grid_cap {
+            let new_cap = grid_len.next_power_of_two().max(1024);
+            self.np_tile_grid_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ink-np-tile-grid"),
+                size: (new_cap * std::mem::size_of::<i32>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.np_tile_grid_cap = new_cap;
+            self.np_tile_grid_gen = self.np_tile_grid_gen.saturating_add(1);
+        }
+        self.np_tile_grid_staging.clear();
+        self.np_tile_grid_staging.resize(grid_len, -1i32);
+        for (&coord, &slot) in &self.pools.coord_to_slot {
+            let gx = (coord.tx - grid_min_tx) as usize;
+            let gy = (coord.ty - grid_min_ty) as usize;
+            self.np_tile_grid_staging[gy * (grid_w as usize) + gx] = slot as i32;
+        }
+        queue.write_buffer(
+            &self.np_tile_grid_buf,
+            0,
+            bytemuck::cast_slice(&self.np_tile_grid_staging),
+        );
+        let grid_info = [grid_min_tx, grid_min_ty, grid_w, grid_h];
 
         // 4. Grow & upload capsule buffers if needed
         if capsules.len() > self.caps_in_cap {
@@ -1405,6 +2080,7 @@ impl GpuNaturalPaintEngine {
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
+            self.caps_in_gen = self.caps_in_gen.saturating_add(1);
         }
         if capsules.len() > self.caps_out_cap {
             self.caps_out_cap = capsules.len().next_power_of_two();
@@ -1416,10 +2092,11 @@ impl GpuNaturalPaintEngine {
                     | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             });
+            self.caps_out_gen = self.caps_out_gen.saturating_add(1);
         }
         queue.write_buffer(&self.caps_in_buf, 0, bytemuck::cast_slice(capsules));
 
-        // Evaluate CSP paint sensors using batch average pressure/tilt
+        // Evaluate CSP paint sensors using cached pre-compiled LUTs (ZERO per-frame LUT rebuilds!)
         let avg_p = capsules.iter().map(|c| c.geom[2]).sum::<f32>() / capsules.len() as f32;
         let avg_tilt = capsules.iter().map(|c| c.motion[2]).sum::<f32>() / capsules.len() as f32;
         let avg_dist = capsules.last().map(|c| c.motion[0]).unwrap_or(0.0);
@@ -1427,9 +2104,16 @@ impl GpuNaturalPaintEngine {
             .amount_of_paint_sensor
             .as_ref()
             .map(|s| {
-                let luts = CompiledSensorLuts::from_sensor(Some(s));
                 config.amount_of_paint
-                    * evaluate_csp_sensor(s, Some(&luts), avg_p, avg_tilt, 0.0, avg_dist, 0.5)
+                    * evaluate_csp_sensor(
+                        s,
+                        self.cached_amount_luts.as_ref(),
+                        avg_p,
+                        avg_tilt,
+                        0.0,
+                        avg_dist,
+                        0.5,
+                    )
             })
             .unwrap_or(config.amount_of_paint)
             .clamp(0.0, 1.0);
@@ -1437,9 +2121,16 @@ impl GpuNaturalPaintEngine {
             .density_of_paint_sensor
             .as_ref()
             .map(|s| {
-                let luts = CompiledSensorLuts::from_sensor(Some(s));
                 config.density_of_paint
-                    * evaluate_csp_sensor(s, Some(&luts), avg_p, avg_tilt, 0.0, avg_dist, 0.5)
+                    * evaluate_csp_sensor(
+                        s,
+                        self.cached_density_luts.as_ref(),
+                        avg_p,
+                        avg_tilt,
+                        0.0,
+                        avg_dist,
+                        0.5,
+                    )
             })
             .unwrap_or(config.density_of_paint)
             .clamp(0.01, 1.0);
@@ -1447,9 +2138,16 @@ impl GpuNaturalPaintEngine {
             .color_stretch_sensor
             .as_ref()
             .map(|s| {
-                let luts = CompiledSensorLuts::from_sensor(Some(s));
                 config.color_stretch
-                    * evaluate_csp_sensor(s, Some(&luts), avg_p, avg_tilt, 0.0, avg_dist, 0.5)
+                    * evaluate_csp_sensor(
+                        s,
+                        self.cached_stretch_luts.as_ref(),
+                        avg_p,
+                        avg_tilt,
+                        0.0,
+                        avg_dist,
+                        0.5,
+                    )
             })
             .unwrap_or(config.color_stretch)
             .clamp(0.0, 1.0);
@@ -1469,16 +2167,30 @@ impl GpuNaturalPaintEngine {
             .paint_load_sensor
             .as_ref()
             .map(|s| {
-                let luts = CompiledSensorLuts::from_sensor(Some(s));
-                evaluate_csp_sensor(s, Some(&luts), avg_p, avg_tilt, 0.0, avg_dist, 0.5)
+                evaluate_csp_sensor(
+                    s,
+                    self.cached_paint_load_luts.as_ref(),
+                    avg_p,
+                    avg_tilt,
+                    0.0,
+                    avg_dist,
+                    0.5,
+                )
             })
             .unwrap_or(1.0);
         let eff_dry_brush = config
             .grain_penetration_sensor
             .as_ref()
             .map(|s| {
-                let luts = CompiledSensorLuts::from_sensor(Some(s));
-                let pen = evaluate_csp_sensor(s, Some(&luts), avg_p, avg_tilt, 0.0, avg_dist, 0.5);
+                let pen = evaluate_csp_sensor(
+                    s,
+                    self.cached_grain_pen_luts.as_ref(),
+                    avg_p,
+                    avg_tilt,
+                    0.0,
+                    avg_dist,
+                    0.5,
+                );
                 (np.dry_brush * (1.25 - 0.5 * pen)).clamp(0.0, 1.0)
             })
             .unwrap_or(np.dry_brush);
@@ -1505,7 +2217,7 @@ impl GpuNaturalPaintEngine {
                 capsules.len() as u32,
             ],
             counts1: [
-                lookup.len() as u32,
+                TOTAL_BRISTLE_SLOTS as u32,
                 bs.count.clamp(4, MAX_BRISTLES as u32),
                 u32::from(config.use_blur),
                 u32::from(config.perceptual_mixing),
@@ -1520,105 +2232,67 @@ impl GpuNaturalPaintEngine {
                 if np.auto_clean { 1.0 } else { 0.0 },
                 0.0,
             ],
+            grid_info,
         };
         queue.write_buffer(&self.pickup_uniform_buf, 0, bytemuck::bytes_of(&pickup_u));
 
-        // 5. Acquire persistent GPU bristle buffer and dispatch Pass 1 (Pickup + Mixing)
-        let (bristle_buf, _) = self.dirty_bank.acquire_bristle_buffer(
-            device,
-            queue,
-            &self.active_preset_key,
-            config.fg_color,
-            np.paint_load,
-            np.wetness,
-            false, // never wipe mid-stroke!
-        );
-
-        let pickup_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("ink-np-pickup-bg"),
-            layout: &self.pickup_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.pickup_uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&self.pools.color_array_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&self.pools.ground_array_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: self.tile_lookup_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: self.caps_in_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: bristle_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: self.caps_out_buf.as_entire_binding(),
-                },
-            ],
-        });
-
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("ink-np-pickup-and-raster-enc"),
-        });
-        {
-            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("ink-np-pickup-pass"),
-                timestamp_writes: None,
-            });
-            cpass.set_pipeline(&self.pickup_pipe);
-            cpass.set_bind_group(0, &pickup_bg, &[]);
-            cpass.dispatch_workgroups(1, 1, 1); // 64 threads = all 64 bristle reservoirs in parallel!
-        }
-        queue.submit(Some(encoder.finish()));
-        self.total_compute_dispatches += 1;
-
-        // 6. Dispatch Pass 2 per touched 256×256 tile (Color + Simultaneous R16F Impasto Heightfield!)
-        let (surf_view, has_surf) = match surface_tex {
-            Some(s) => (&s.view, 1u32),
-            None => (dummy_paper_view, 0u32),
+        // 5. Flatten per-tile binned capsule indices & pack Pass 2 dynamic uniforms
+        let (surf_view, surf_id, has_surf) = match surface_tex {
+            Some(s) => (&s.view, s.id, 1u32),
+            None => (dummy_paper_view, 0u64, 0u32),
         };
-        let (dual_surf_view, has_dual_surf) = match dual_surface_tex {
-            Some(s) if config.dual_grain_depth > 0.005 => (&s.view, 1u32),
-            _ => (dummy_paper_view, 0u32),
+        let (dual_surf_view, dual_surf_id, has_dual_surf) = match dual_surface_tex {
+            Some(s) if config.dual_grain_depth > 0.005 => (&s.view, s.id, 1u32),
+            _ => (dummy_paper_view, 0u64, 0u32),
         };
-        let (tip_view, has_tip) = match tip_arr {
-            Some(t) => (&t.view, 1u32),
-            None => (dummy_tip_view, 0u32),
+        let (tip_view, tip_id, has_tip) = match tip_arr {
+            Some(t) => (&t.view, t.id, 1u32),
+            None => (dummy_tip_view, 0u64, 0u32),
         };
         let grain_mode_u = config.grain_mapping_mode.as_u32();
         let alpha_lock = active_layer.meta.alpha_locked.unwrap_or(false);
         let active_sel = selection.filter(|s| s.is_active());
-        let sel_atlas_view = active_sel
-            .map(|s| s.atlas_view())
-            .unwrap_or(&self.dummy_sel_view);
+        let (sel_atlas_view, sel_gen) = match active_sel {
+            Some(s) => (s.atlas_view(), s.atlas_gen()),
+            None => (&self.dummy_sel_view, 0u64),
+        };
         let sel_default_f = active_sel.map(|s| s.default_alpha_f32()).unwrap_or(1.0);
+        let track_cov = self.pools.use_cmix_cov;
+        let need_wet_resolve = self.pools.use_cmix_display && track_cov;
 
-        for coord in touched_tiles {
+        self.np_binned_indices_staging.clear();
+        let mut raster_jobs: Vec<(u32, [u32; 4])> = Vec::with_capacity(touched_vec.len());
+        let mut raster_uniforms: Vec<RasterTileUniforms> = Vec::with_capacity(touched_vec.len());
+        let mut total_binned_checks = 0usize;
+        let mut total_subrect_pixels = 0u64;
+
+        for &coord in &touched_vec {
             let Some(&slot) = self.pools.coord_to_slot.get(&coord) else {
                 continue;
             };
+            let Some((rect, indices)) = tile_bins.get(&coord) else {
+                continue;
+            };
+            if indices.is_empty() || rect[0] >= rect[2] || rect[1] >= rect[3] {
+                continue;
+            }
+            let bin_start = self.np_binned_indices_staging.len() as u32;
+            let bin_count = indices.len() as u32;
+            self.np_binned_indices_staging.extend_from_slice(indices);
+            total_binned_checks += indices.len();
+            total_subrect_pixels += (rect[2] - rect[0]) as u64 * (rect[3] - rect[1]) as u64;
+
             let sel_slot_f = match active_sel {
                 Some(s) => s.tile_slot(&coord).map(|v| v as f32).unwrap_or(-1.0),
                 None => -2.0,
             };
-            let raster_u = RasterTileUniforms {
+            raster_jobs.push((slot, *rect));
+            raster_uniforms.push(RasterTileUniforms {
                 tile_info: [
                     (coord.tx * TILE_SIZE as i32) as f32,
                     (coord.ty * TILE_SIZE as i32) as f32,
                     slot as f32,
-                    capsules.len() as f32,
+                    0.0,
                 ],
                 surface0: [
                     eff_dry_brush,
@@ -1661,16 +2335,85 @@ impl GpuNaturalPaintEngine {
                     config.opacity.clamp(0.01, 1.0),
                 ],
                 sel_info: [sel_slot_f, sel_default_f, 0.0, 0.0],
-            };
-            queue.write_buffer(&self.raster_uniform_buf, 0, bytemuck::bytes_of(&raster_u));
+                rect: *rect,
+                bin_info: [bin_start, bin_count, u32::from(track_cov), 0],
+            });
+        }
 
-            let raster_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("ink-np-raster-bg"),
-                layout: &self.raster_bgl,
+        self.np_last_batch_binned_checks = total_binned_checks;
+        self.np_last_batch_unbinned_checks = raster_jobs.len() * capsules.len();
+        self.np_last_batch_subrect_pixels = total_subrect_pixels;
+
+        if !self.np_binned_indices_staging.is_empty() {
+            if self.np_binned_indices_staging.len() > self.binned_caps_cap {
+                self.binned_caps_cap = self.np_binned_indices_staging.len().next_power_of_two().max(4096);
+                self.binned_caps_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("ink-np-binned-caps"),
+                    size: (self.binned_caps_cap * std::mem::size_of::<u32>()) as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                self.binned_caps_gen = self.binned_caps_gen.saturating_add(1);
+            }
+            queue.write_buffer(
+                &self.binned_caps_buf,
+                0,
+                bytemuck::cast_slice(&self.np_binned_indices_staging),
+            );
+        }
+
+        let stride = NP_UNIFORM_STRIDE as usize;
+        if !raster_uniforms.is_empty() {
+            if ensure_dyn_uniform_buf(
+                device,
+                &mut self.raster_uniform_buf,
+                &mut self.raster_uniform_cap,
+                raster_uniforms.len(),
+                "ink-np-raster-uniforms-dyn",
+            ) {
+                self.raster_uniform_gen = self.raster_uniform_gen.saturating_add(1);
+            }
+            let rlen = raster_uniforms.len() * stride;
+            self.np_raster_staging.clear();
+            self.np_raster_staging.resize(rlen, 0u8);
+            for (i, u) in raster_uniforms.iter().enumerate() {
+                let src = bytemuck::bytes_of(u);
+                self.np_raster_staging[i * stride..i * stride + src.len()].copy_from_slice(src);
+            }
+            queue.write_buffer(&self.raster_uniform_buf, 0, &self.np_raster_staging);
+        }
+
+        // 6. Acquire persistent GPU bristle buffer + cached BindGroups (ZERO per-frame BG churn!)
+        let (bristle_buf, bristle_buf_id, _) = self.dirty_bank.acquire_bristle_buffer_with_id(
+            device,
+            queue,
+            &self.active_preset_key,
+            config.fg_color,
+            np.paint_load,
+            np.wetness,
+            false, // never wipe mid-stroke!
+        );
+
+        let pick_key = (
+            self.pools.atlas_gen,
+            self.np_tile_grid_gen,
+            self.caps_in_gen,
+            self.caps_out_gen,
+            bristle_buf_id,
+        );
+        if self
+            .cached_np_pickup_bg
+            .as_ref()
+            .map(|(k, _)| *k != pick_key)
+            .unwrap_or(true)
+        {
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ink-np-pickup-bg"),
+                layout: &self.pickup_bgl,
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: self.raster_uniform_buf.as_entire_binding(),
+                        resource: self.pickup_uniform_buf.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
@@ -1678,66 +2421,410 @@ impl GpuNaturalPaintEngine {
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
-                        resource: wgpu::BindingResource::TextureView(&self.pools.height_array_view),
+                        resource: wgpu::BindingResource::TextureView(&self.pools.ground_array_view),
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
-                        resource: wgpu::BindingResource::TextureView(surf_view),
+                        resource: self.np_tile_grid_buf.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 4,
-                        resource: wgpu::BindingResource::TextureView(dual_surf_view),
+                        resource: self.caps_in_buf.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 5,
-                        resource: wgpu::BindingResource::TextureView(tip_view),
+                        resource: bristle_buf.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 6,
                         resource: self.caps_out_buf.as_entire_binding(),
                     },
-                    wgpu::BindGroupEntry {
-                        binding: 7,
-                        resource: wgpu::BindingResource::TextureView(
-                            &self.pools.color_scratch_view,
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 8,
-                        resource: wgpu::BindingResource::TextureView(
-                            &self.pools.height_scratch_r32f_view,
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 9,
-                        resource: wgpu::BindingResource::TextureView(sel_atlas_view),
-                    },
                 ],
             });
-
-            let mut tile_enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("ink-np-tile-raster-enc"),
-            });
-            {
-                let mut cpass = tile_enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("ink-np-tile-raster-pass"),
-                    timestamp_writes: None,
-                });
-                cpass.set_pipeline(&self.raster_pipe);
-                cpass.set_bind_group(0, &raster_bg, &[]);
-                cpass.dispatch_workgroups(16, 16, 1);
-            }
-            self.pools
-                .flush_scratch_to_slot(device, &mut tile_enc, slot, impasto_enabled);
-            queue.submit(Some(tile_enc.finish()));
-            self.total_compute_dispatches += 1;
+            self.cached_np_pickup_bg = Some((pick_key, bg));
+            self.np_bind_group_rebuilds += 1;
         }
+
+        if !raster_jobs.is_empty() {
+            let raster_key = (
+                self.pools.atlas_gen,
+                self.raster_uniform_gen,
+                surf_id,
+                dual_surf_id,
+                tip_id,
+                self.caps_out_gen,
+                self.binned_caps_gen,
+                sel_gen,
+            );
+            if self
+                .cached_np_raster_bg
+                .as_ref()
+                .map(|(k, _)| *k != raster_key)
+                .unwrap_or(true)
+            {
+                let cov_view = self.pools.cmix_cov_array_view();
+                let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("ink-np-raster-bg"),
+                    layout: &self.raster_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &self.raster_uniform_buf,
+                                offset: 0,
+                                size: NonZeroU64::new(
+                                    std::mem::size_of::<RasterTileUniforms>() as u64,
+                                ),
+                            }),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(
+                                &self.pools.color_array_view,
+                            ),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(
+                                &self.pools.height_array_view,
+                            ),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::TextureView(surf_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: wgpu::BindingResource::TextureView(dual_surf_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: wgpu::BindingResource::TextureView(tip_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: self.caps_out_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 7,
+                            resource: wgpu::BindingResource::TextureView(
+                                &self.pools.color_scratch_view,
+                            ),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 8,
+                            resource: wgpu::BindingResource::TextureView(
+                                &self.pools.height_scratch_r32f_view,
+                            ),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 9,
+                            resource: wgpu::BindingResource::TextureView(sel_atlas_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 10,
+                            resource: self.binned_caps_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 11,
+                            resource: wgpu::BindingResource::TextureView(cov_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 12,
+                            resource: wgpu::BindingResource::TextureView(
+                                &self.pools.cmix_cov_scratch_view,
+                            ),
+                        },
+                    ],
+                });
+                self.cached_np_raster_bg = Some((raster_key, bg));
+                self.np_bind_group_rebuilds += 1;
+            }
+        }
+
+        // Optional once-per-frame watercolor wet-edge resolve for NaturalPaint presets (e.g. granulating-watercolor)
+        let mut resolve_slots: Vec<u32> = Vec::new();
+        if need_wet_resolve {
+            let mut post_set: HashSet<TileCoord> = HashSet::with_capacity(touched_vec.len() * 2);
+            for &c in &touched_vec {
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        let nb = TileCoord::new(c.tx + dx, c.ty + dy);
+                        if self.pools.coord_to_slot.contains_key(&nb) {
+                            post_set.insert(nb);
+                        }
+                    }
+                }
+            }
+            let mut post_coords: Vec<TileCoord> = post_set.into_iter().collect();
+            post_coords.sort_by_key(|c| (c.ty, c.tx));
+            let radius_px = (config.wet_edge_radius.round() as i32).clamp(1, 14);
+            let mut resolve_uniforms: Vec<CmixResolveUniforms> =
+                Vec::with_capacity(post_coords.len());
+            for &coord in &post_coords {
+                let Some(&center_slot) = self.pools.coord_to_slot.get(&coord) else {
+                    continue;
+                };
+                let mut nb = [-1i32; 9];
+                for oy in -1..=1 {
+                    for ox in -1..=1 {
+                        let nc = TileCoord::new(coord.tx + ox, coord.ty + oy);
+                        nb[((oy + 1) * 3 + (ox + 1)) as usize] = self
+                            .pools
+                            .coord_to_slot
+                            .get(&nc)
+                            .map(|&s| s as i32)
+                            .unwrap_or(-1);
+                    }
+                }
+                resolve_slots.push(center_slot);
+                resolve_uniforms.push(CmixResolveUniforms {
+                    n0: [nb[0], nb[1], nb[2], nb[3]],
+                    n1: [nb[4], nb[5], nb[6], nb[7]],
+                    n2: [nb[8], radius_px, i32::from(alpha_lock), 1],
+                    params: [
+                        config.wet_edge.clamp(0.0, 1.0),
+                        1.0, // NaturalPaint already modulates capsule deposit alpha by config.opacity
+                        config.wet_edge_alpha_power.clamp(0.0, 4.0),
+                        config.wet_edge_value_power.clamp(0.0, 4.0),
+                    ],
+                });
+            }
+            if !resolve_uniforms.is_empty() {
+                if ensure_dyn_uniform_buf(
+                    device,
+                    &mut self.cmix_resolve_uniform_buf,
+                    &mut self.cmix_resolve_uniform_cap,
+                    resolve_uniforms.len(),
+                    "ink-np-cmix-resolve-uniforms-dyn",
+                ) {
+                    self.cmix_resolve_uniform_gen = self.cmix_resolve_uniform_gen.saturating_add(1);
+                }
+                let rlen = resolve_uniforms.len() * stride;
+                self.cmix_resolve_staging.clear();
+                self.cmix_resolve_staging.resize(rlen, 0u8);
+                for (i, u) in resolve_uniforms.iter().enumerate() {
+                    let src = bytemuck::bytes_of(u);
+                    self.cmix_resolve_staging[i * stride..i * stride + src.len()]
+                        .copy_from_slice(src);
+                }
+                queue.write_buffer(&self.cmix_resolve_uniform_buf, 0, &self.cmix_resolve_staging);
+
+                let rkey = (self.pools.atlas_gen, self.cmix_resolve_uniform_gen);
+                let base_view = self
+                    .pools
+                    .cmix_base
+                    .as_ref()
+                    .map(|b| &b.array_view)
+                    .unwrap_or(&self.pools.dummy_rgba16f_array_view);
+                let cov_view = self.pools.cmix_cov_array_view();
+                if self
+                    .cached_cmix_wet_h_bg
+                    .as_ref()
+                    .map(|(k, _)| *k != rkey)
+                    .unwrap_or(true)
+                {
+                    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("ink-np-cmix-wet-h-bg"),
+                        layout: &self.cmix_resolve_bgl,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer: &self.cmix_resolve_uniform_buf,
+                                    offset: 0,
+                                    size: NonZeroU64::new(
+                                        std::mem::size_of::<CmixResolveUniforms>() as u64,
+                                    ),
+                                }),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(
+                                    &self.pools.color_array_view,
+                                ),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::TextureView(base_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: wgpu::BindingResource::TextureView(cov_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: wgpu::BindingResource::TextureView(&self.dummy_2d_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 5,
+                                resource: wgpu::BindingResource::TextureView(
+                                    &self.cmix_wet_padded_view,
+                                ),
+                            },
+                        ],
+                    });
+                    self.cached_cmix_wet_h_bg = Some((rkey, bg));
+                }
+                if self
+                    .cached_cmix_resolve_bg
+                    .as_ref()
+                    .map(|(k, _)| *k != rkey)
+                    .unwrap_or(true)
+                {
+                    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("ink-np-cmix-resolve-bg"),
+                        layout: &self.cmix_resolve_bgl,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer: &self.cmix_resolve_uniform_buf,
+                                    offset: 0,
+                                    size: NonZeroU64::new(
+                                        std::mem::size_of::<CmixResolveUniforms>() as u64,
+                                    ),
+                                }),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(
+                                    &self.pools.color_array_view,
+                                ),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::TextureView(base_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: wgpu::BindingResource::TextureView(cov_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: wgpu::BindingResource::TextureView(
+                                    &self.cmix_wet_padded_view,
+                                ),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 5,
+                                resource: wgpu::BindingResource::TextureView(
+                                    &self.pools.color_scratch_view,
+                                ),
+                            },
+                        ],
+                    });
+                    self.cached_cmix_resolve_bg = Some((rkey, bg));
+                }
+            }
+        }
+
+        // 7. Encode Tile Inits + Pass 1 (Pickup) + ALL tiles' binned sub-rect Pass 2 (Raster + Impasto)
+        //    + optional wet-edge resolve into ONE CommandEncoder + ONE queue.submit!
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("ink-np-pickup-and-raster-batch-enc"),
+        });
+
+        self.pools
+            .encode_init_tiles_plan(device, tile_pool, &mut encoder, &init_plan);
+
+        let pickup_bg = &self
+            .cached_np_pickup_bg
+            .as_ref()
+            .expect("pickup_bg cached")
+            .1;
+        {
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("ink-np-pickup-pass"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(&self.pickup_pipe);
+            cpass.set_bind_group(0, pickup_bg, &[]);
+            cpass.dispatch_workgroups(1, 1, 1); // 128 threads = all 64 bristles + 5 underbed slots in parallel!
+        }
+        self.total_compute_dispatches += 1;
+
+        if !raster_jobs.is_empty() {
+            if let Some((_, ref rbg)) = self.cached_np_raster_bg {
+                for (i, &(slot, rect)) in raster_jobs.iter().enumerate() {
+                    let rw = rect[2] - rect[0];
+                    let rh = rect[3] - rect[1];
+                    let wg_x = rw.div_ceil(8);
+                    let wg_y = rh.div_ceil(8);
+                    let dyn_off = (i as u32) * (NP_UNIFORM_STRIDE as u32);
+                    {
+                        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("ink-np-tile-raster-subrect-pass"),
+                            timestamp_writes: None,
+                        });
+                        cpass.set_pipeline(&self.raster_pipe);
+                        cpass.set_bind_group(0, rbg, &[dyn_off]);
+                        cpass.dispatch_workgroups(wg_x, wg_y, 1);
+                    }
+                    self.pools.flush_scratch_subrect_to_slot(
+                        &mut encoder,
+                        slot,
+                        rect[0],
+                        rect[1],
+                        rw,
+                        rh,
+                        impasto_enabled,
+                    );
+                    if track_cov {
+                        self.pools.flush_cov_scratch_subrect_to_slot(
+                            &mut encoder,
+                            slot,
+                            rect[0],
+                            rect[1],
+                            rw,
+                            rh,
+                        );
+                    }
+                    self.total_compute_dispatches += 1;
+                }
+            }
+        }
+
+        if need_wet_resolve && !resolve_slots.is_empty() {
+            if let (Some((_, ref wh_bg)), Some((_, ref res_bg))) =
+                (self.cached_cmix_wet_h_bg.as_ref(), self.cached_cmix_resolve_bg.as_ref())
+            {
+                for (i, &slot) in resolve_slots.iter().enumerate() {
+                    let dyn_off = (i as u32) * (NP_UNIFORM_STRIDE as u32);
+                    {
+                        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("ink-np-wet-horiz"),
+                            timestamp_writes: None,
+                        });
+                        cpass.set_pipeline(&self.cmix_wet_horiz_pipe);
+                        cpass.set_bind_group(0, wh_bg, &[dyn_off]);
+                        cpass.dispatch_workgroups(18, 18, 1);
+                    }
+                    {
+                        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("ink-np-wet-resolve"),
+                            timestamp_writes: None,
+                        });
+                        cpass.set_pipeline(&self.cmix_resolve_pipe);
+                        cpass.set_bind_group(0, res_bg, &[dyn_off]);
+                        cpass.dispatch_workgroups(16, 16, 1);
+                    }
+                    self.pools
+                        .flush_color_scratch_to_display_slot(&mut encoder, slot);
+                    self.total_compute_dispatches += 1;
+                }
+            }
+        }
+
+        queue.submit(Some(encoder.finish()));
+        self.pools.unpin_init_plan(tile_pool, init_plan);
 
         Some((min_x, min_y, max_x, max_y))
     }
 
-    /// Dispatches zero-readback GPU 16×16 `SpatialTipMixer` pickup + stamp deposition for
-    /// non-bristle CSP `colorMixing` / watercolor / oil-blender / blur brushes!
+    /// Dispatches zero-readback GPU 16×16 `SpatialTipMixer` pickup + tight sub-rect `@workgroup_size(8,8,1)`
+    /// stamp deposition + optional single-pass opacity/wet-edge post-resolve for non-bristle CSP
+    /// `colorMixing` / watercolor / oil-blender / blur brushes in **ONE `CommandEncoder` + ONE `queue.submit`**!
     #[allow(clippy::too_many_arguments)]
     pub fn dispatch_color_mixing_dabs(
         &mut self,
@@ -1754,6 +2841,12 @@ impl GpuNaturalPaintEngine {
         dummy_paper_view: &wgpu::TextureView,
         scratch: Option<&dyn ScratchBackend>,
         selection: Option<&crate::selection::GpuSelectionOverlay>,
+        dual_secondary: Option<(
+            &wgpu::TextureView,
+            u64,
+            &HashMap<TileCoord, u32>,
+            DualBrushCompositeMode,
+        )>,
     ) -> Option<(f32, f32, f32, f32)> {
         if !self.active || dabs.is_empty() {
             return None;
@@ -1763,79 +2856,208 @@ impl GpuNaturalPaintEngine {
         let mut max_x = f32::NEG_INFINITY;
         let mut max_y = f32::NEG_INFINITY;
 
-        let (tip_view, has_tip) = match tip_arr {
-            Some(t) => (&t.view, 1u32),
-            None => (dummy_tip_view, 0u32),
+        // 0. Adaptive micro-step coalescing when a fast frame emits >32 dabs so dense spacing
+        //    never explodes into 250 serialized passes/frame while preserving smooth coverage & step_dist.
+        let mut active_dabs: Vec<(GpuBrushDab, f32)> = Vec::with_capacity(dabs.len().min(128));
+        let coalesce = dabs.len() > 32;
+        let extra_scale = if coalesce {
+            (dabs.len() as f32 / 48.0).clamp(1.0, 2.25)
+        } else {
+            1.0
         };
-        let (paper_view, has_paper) = match paper_tex {
-            Some(p) if config.effective_grain_strength() > 0.005 => (&p.view, 1u32),
-            _ => (dummy_paper_view, 0u32),
+        let mut prev_pos = self.last_cmix_dab_pos;
+        let last_idx = dabs.len() - 1;
+        for (i, &orig_dab) in dabs.iter().enumerate() {
+            let cx = orig_dab.pos_size[0];
+            let cy = orig_dab.pos_size[1];
+            let radius = orig_dab.pos_size[2].max(orig_dab.pos_size[3]).max(0.5);
+            let diam = (radius * 2.0).max(2.0);
+
+            if coalesce && i > 0 && i < last_idx {
+                if let Some([px, py]) = prev_pos {
+                    let dist = (cx - px).hypot(cy - py);
+                    let min_step = (radius * 0.08 * extra_scale).max(1.0);
+                    if dist < min_step {
+                        continue;
+                    }
+                }
+            }
+
+            let step_dist = match prev_pos {
+                Some([px, py]) => (cx - px).hypot(cy - py),
+                None => diam * 0.25, // Initial dab calibrated at reference spacing 0.25
+            };
+            active_dabs.push((orig_dab, step_dist));
+            prev_pos = Some([cx, cy]);
+        }
+        self.last_cmix_dab_pos = prev_pos;
+        if active_dabs.is_empty() {
+            return None;
+        }
+
+        // 1. Collect all touched tiles & exact per-(dab, tile) clipped pixel sub-rects `[x0, y0, x1, y1]`
+        let mut all_touched: HashSet<TileCoord> = HashSet::new();
+        let mut dab_tile_rects: Vec<Vec<(TileCoord, [u32; 4])>> =
+            Vec::with_capacity(active_dabs.len());
+        for &(dab, _) in &active_dabs {
+            let (dx0, dy0, dx1, dy1) = dab.doc_bounds();
+            min_x = min_x.min(dx0);
+            min_y = min_y.min(dy0);
+            max_x = max_x.max(dx1);
+            max_y = max_y.max(dy1);
+
+            let tx0 = (dx0.floor() as i32).div_euclid(TILE_SIZE as i32);
+            let ty0 = (dy0.floor() as i32).div_euclid(TILE_SIZE as i32);
+            let tx1 = (dx1.ceil() as i32).div_euclid(TILE_SIZE as i32);
+            let ty1 = (dy1.ceil() as i32).div_euclid(TILE_SIZE as i32);
+            let mut rects = Vec::with_capacity(((tx1 - tx0 + 1) * (ty1 - ty0 + 1)).max(1) as usize);
+            for ty in ty0..=ty1 {
+                for tx in tx0..=tx1 {
+                    let tile_ox = tx * TILE_SIZE as i32;
+                    let tile_oy = ty * TILE_SIZE as i32;
+                    let x0 = ((dx0.floor() as i32) - tile_ox).clamp(0, TILE_SIZE as i32) as u32;
+                    let y0 = ((dy0.floor() as i32) - tile_oy).clamp(0, TILE_SIZE as i32) as u32;
+                    let x1 = ((dx1.ceil() as i32) - tile_ox).clamp(0, TILE_SIZE as i32) as u32;
+                    let y1 = ((dy1.ceil() as i32) - tile_oy).clamp(0, TILE_SIZE as i32) as u32;
+                    if x0 >= x1 || y0 >= y1 {
+                        continue;
+                    }
+                    let c = TileCoord::new(tx, ty);
+                    all_touched.insert(c);
+                    rects.push((c, [x0, y0, x1, y1]));
+                }
+            }
+            dab_tile_rects.push(rects);
+        }
+        if all_touched.is_empty() {
+            return None;
+        }
+
+        // 2. Prepare batched GPU tile initialization for all touched tiles ONCE
+        let mut touched_vec: Vec<TileCoord> = all_touched.into_iter().collect();
+        touched_vec.sort_by_key(|c| (c.ty, c.tx));
+        let init_plan = self.pools.prepare_init_tiles_batch(
+            device,
+            queue,
+            tile_pool,
+            doc,
+            active_layer,
+            &touched_vec,
+            config.mix_ground_color,
+            scratch,
+        );
+
+        // 3. Build O(1) dense bounding-box tile lookup grid for ALL active stroke tiles
+        //    (1 indexed array load in WGSL, zero linear scan!)
+        let mut grid_min_tx = i32::MAX;
+        let mut grid_min_ty = i32::MAX;
+        let mut grid_max_tx = i32::MIN;
+        let mut grid_max_ty = i32::MIN;
+        for &coord in self.pools.coord_to_slot.keys() {
+            grid_min_tx = grid_min_tx.min(coord.tx);
+            grid_min_ty = grid_min_ty.min(coord.ty);
+            grid_max_tx = grid_max_tx.max(coord.tx);
+            grid_max_ty = grid_max_ty.max(coord.ty);
+        }
+        if grid_min_tx > grid_max_tx || grid_min_ty > grid_max_ty {
+            self.pools.unpin_init_plan(tile_pool, init_plan);
+            return None;
+        }
+        let grid_w = (grid_max_tx - grid_min_tx + 1).max(1);
+        let grid_h = (grid_max_ty - grid_min_ty + 1).max(1);
+        let grid_len = (grid_w as usize).saturating_mul(grid_h as usize);
+        if grid_len > self.cmix_tile_grid_cap {
+            let new_cap = grid_len.next_power_of_two().max(1024);
+            self.cmix_tile_grid_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ink-np-cmix-tile-grid"),
+                size: (new_cap * std::mem::size_of::<i32>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.cmix_tile_grid_cap = new_cap;
+            self.cmix_tile_grid_gen = self.cmix_tile_grid_gen.saturating_add(1);
+        }
+        self.cmix_tile_grid_staging.clear();
+        self.cmix_tile_grid_staging.resize(grid_len, -1i32);
+        for (&coord, &slot) in &self.pools.coord_to_slot {
+            let gx = (coord.tx - grid_min_tx) as usize;
+            let gy = (coord.ty - grid_min_ty) as usize;
+            self.cmix_tile_grid_staging[gy * (grid_w as usize) + gx] = slot as i32;
+        }
+        queue.write_buffer(
+            &self.cmix_tile_grid_buf,
+            0,
+            bytemuck::cast_slice(&self.cmix_tile_grid_staging),
+        );
+        let grid_info = [grid_min_tx, grid_min_ty, grid_w, grid_h];
+
+        let (tip_view, tip_id, has_tip, tip_layers) = match tip_arr {
+            Some(t) => (&t.view, t.id, 1u32, t.layer_count.max(1)),
+            None => (dummy_tip_view, 0u64, 0u32, 1u32),
+        };
+        let (paper_view, paper_id, paper_size, has_paper) = match paper_tex {
+            Some(p) if config.effective_grain_strength() > 0.005 => (
+                &p.view,
+                p.id,
+                [p.width.max(1) as f32, p.height.max(1) as f32],
+                1u32,
+            ),
+            _ => (dummy_paper_view, 0u64, [512.0, 512.0], 0u32),
         };
         let alpha_lock = active_layer.meta.alpha_locked.unwrap_or(false);
         let active_sel = selection.filter(|s| s.is_active());
-        let sel_atlas_view = active_sel
-            .map(|s| s.atlas_view())
-            .unwrap_or(&self.dummy_sel_view);
+        let (sel_atlas_view, sel_gen) = match active_sel {
+            Some(s) => (s.atlas_view(), s.atlas_gen()),
+            None => (&self.dummy_sel_view, 0u64),
+        };
         let sel_default_f = active_sel.map(|s| s.default_alpha_f32()).unwrap_or(1.0);
+        let (dual_view, dual_gen, dual_map, dual_enabled, dual_mode_i) = match dual_secondary {
+            Some((v, g, map, mode)) => (v, g, Some(map), 1i32, mode.as_u32() as i32),
+            None => (&self.pools.dummy_rgba16f_array_view, 0u64, None, 0i32, 0i32),
+        };
         let pigment_str = config.effective_pigment_strength();
         let wetness = config
             .natural_paint
             .map(|n| n.wetness)
             .unwrap_or((1.0 - config.amount_of_paint * 0.5).clamp(0.2, 0.95));
+        let track_cov = self.pools.use_cmix_cov;
+        let need_post = self.pools.use_cmix_display;
+        let paper_offset_norm = [
+            config.paper_texture_offset_x / paper_size[0].max(1.0),
+            config.paper_texture_offset_y / paper_size[1].max(1.0),
+        ];
 
-        for dab in dabs {
-            let (x0, y0, x1, y1) = dab.doc_bounds();
-            min_x = min_x.min(x0);
-            min_y = min_y.min(y0);
-            max_x = max_x.max(x1);
-            max_y = max_y.max(y1);
+        // Reuse pre-compiled sensor LUTs cached in `begin_stroke` (ZERO per-frame LUT rebuilds!)
+        let amount_luts = self.cached_amount_luts.as_ref();
+        let density_luts = self.cached_density_luts.as_ref();
+        let stretch_luts = self.cached_stretch_luts.as_ref();
 
-            let tx0 = (x0.floor() as i32).div_euclid(TILE_SIZE as i32);
-            let ty0 = (y0.floor() as i32).div_euclid(TILE_SIZE as i32);
-            let tx1 = (x1.ceil() as i32).div_euclid(TILE_SIZE as i32);
-            let ty1 = (y1.ceil() as i32).div_euclid(TILE_SIZE as i32);
+        // 4. Pack ALL dabs' pickup uniforms & tight sub-rect per-tile stamp uniforms
+        let mut pickup_uniforms: Vec<ColorMixPickupUniforms> =
+            Vec::with_capacity(active_dabs.len());
+        let mut stamp_uniforms: Vec<ColorMixTileUniforms> =
+            Vec::with_capacity(active_dabs.len() * 2);
+        let mut stamp_jobs: Vec<(u32, [u32; 4])> = Vec::with_capacity(active_dabs.len() * 2);
+        let mut dab_stamp_ranges: Vec<(usize, usize)> = Vec::with_capacity(active_dabs.len());
+        let mut batch_subrect_pixels: u64 = 0;
+        let mut batch_full_tile_pixels: u64 = 0;
 
-            let mut dab_tiles = Vec::new();
-            for ty in ty0..=ty1 {
-                for tx in tx0..=tx1 {
-                    let coord = TileCoord::new(tx, ty);
-                    let slot = self.pools.ensure_tile_initialized(
-                        device,
-                        queue,
-                        tile_pool,
-                        doc,
-                        active_layer,
-                        coord,
-                        config.mix_ground_color,
-                        scratch,
-                    );
-                    dab_tiles.push((coord, slot));
-                }
-            }
-            if dab_tiles.is_empty() {
+        for (&(dab, step_dist), rects) in active_dabs.iter().zip(dab_tile_rects.iter()) {
+            if rects.is_empty() {
                 continue;
             }
-
-            let lookup: Vec<TileLookupEntry> = dab_tiles
-                .iter()
-                .map(|&(coord, slot)| TileLookupEntry {
-                    tx: coord.tx,
-                    ty: coord.ty,
-                    slot: slot as i32,
-                    _pad: 0,
-                })
-                .collect();
-            queue.write_buffer(&self.tile_lookup_buf, 0, bytemuck::cast_slice(&lookup));
-
             let pressure = dab.extra[2].clamp(0.05, 1.0);
             let angle_rad = dab.rot_tip[1].atan2(dab.rot_tip[0]);
+            let diam = (dab.pos_size[2].max(dab.pos_size[3]) * 2.0).max(2.0);
+            let step_ratio = (step_dist / diam).clamp(0.02, 1.0);
+            let step_norm = (step_ratio / 0.25).clamp(0.08, 2.5);
+
             let eff_amount = config
                 .amount_of_paint_sensor
                 .as_ref()
                 .map(|s| {
-                    let luts = CompiledSensorLuts::from_sensor(Some(s));
                     config.amount_of_paint
-                        * evaluate_csp_sensor(s, Some(&luts), pressure, 0.0, 0.0, 0.0, 0.5)
+                        * evaluate_csp_sensor(s, amount_luts, pressure, 0.0, 0.0, 0.0, 0.5)
                 })
                 .unwrap_or(config.amount_of_paint)
                 .clamp(0.0, 1.0);
@@ -1843,9 +3065,16 @@ impl GpuNaturalPaintEngine {
                 .density_of_paint_sensor
                 .as_ref()
                 .map(|s| {
-                    let luts = CompiledSensorLuts::from_sensor(Some(s));
                     config.density_of_paint
-                        * evaluate_csp_sensor(s, Some(&luts), pressure, 0.0, 0.0, 0.0, 0.5)
+                        * evaluate_csp_sensor(
+                            s,
+                            density_luts,
+                            pressure,
+                            0.0,
+                            0.0,
+                            0.0,
+                            0.5,
+                        )
                 })
                 .unwrap_or(config.density_of_paint)
                 .clamp(0.01, 1.0);
@@ -1853,110 +3082,56 @@ impl GpuNaturalPaintEngine {
                 .color_stretch_sensor
                 .as_ref()
                 .map(|s| {
-                    let luts = CompiledSensorLuts::from_sensor(Some(s));
                     config.color_stretch
-                        * evaluate_csp_sensor(s, Some(&luts), pressure, 0.0, 0.0, 0.0, 0.5)
+                        * evaluate_csp_sensor(
+                            s,
+                            stretch_luts,
+                            pressure,
+                            0.0,
+                            0.0,
+                            0.0,
+                            0.5,
+                        )
                 })
                 .unwrap_or(config.color_stretch)
                 .clamp(0.0, 1.0);
 
-            let pick_u = ColorMixPickupUniforms {
-                stamp_pos: [
-                    dab.pos_size[0],
-                    dab.pos_size[1],
-                    dab.pos_size[2].max(0.5),
-                    dab.pos_size[3].max(0.5),
-                ],
-                params0: [angle_rad, eff_amount, eff_density, eff_stretch],
-                fg_pigment: [
-                    dab.color_rgba[0],
-                    dab.color_rgba[1],
-                    dab.color_rgba[2],
-                    pigment_str,
-                ],
-                params1: [
-                    wetness,
-                    if config.use_blur {
-                        config.blur_strength.clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    },
-                    pressure,
-                    dab.color_rgba[3].clamp(0.01, 1.0),
-                ],
-                flags0: [
-                    config.mixing_mode.as_u32(),
-                    u32::from(config.mix_ground_color),
-                    lookup.len() as u32,
-                    u32::from(config.use_blur),
-                ],
-                flags1: [
-                    u32::from(config.perceptual_mixing),
-                    has_tip,
-                    dab.rot_tip[2].max(0.0) as u32,
-                    0,
-                ],
+            let dab_grain = if dab.bg_grain[3] > 0.001 {
+                dab.bg_grain[3]
+            } else {
+                config.effective_grain_strength()
             };
-            queue.write_buffer(&self.cmix_pickup_uniform_buf, 0, bytemuck::bytes_of(&pick_u));
+            let flip_x = if dab.extra[0].abs() > 0.5 {
+                dab.extra[0]
+            } else {
+                1.0
+            };
+            let flip_y = if dab.extra[1].abs() > 0.5 {
+                dab.extra[1]
+            } else {
+                1.0
+            };
 
-            let (tip_buf, _) = self.dirty_bank.acquire_tip_mixer_buffer(
-                device,
-                queue,
-                &self.active_preset_key,
-                config.fg_color,
-                eff_amount,
-                wetness,
-                false,
-            );
-
-            let pick_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("ink-np-cmix-pickup-bg"),
-                layout: &self.cmix_pickup_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.cmix_pickup_uniform_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&self.pools.color_array_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(&self.pools.ground_array_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: self.tile_lookup_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: tip_buf.as_entire_binding(),
-                    },
-                ],
-            });
-
-            let mut pick_enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("ink-np-cmix-pickup-enc"),
-            });
-            {
-                let mut cpass = pick_enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("ink-np-cmix-pickup-pass"),
-                    timestamp_writes: None,
-                });
-                cpass.set_pipeline(&self.cmix_pickup_pipe);
-                cpass.set_bind_group(0, &pick_bg, &[]);
-                cpass.dispatch_workgroups(1, 1, 1); // 16×16 spatial tip cells!
-            }
-            queue.submit(Some(pick_enc.finish()));
-            self.total_compute_dispatches += 1;
-
-            for &(coord, slot) in &dab_tiles {
+            let stamp_start = stamp_uniforms.len();
+            for &(coord, rect) in rects {
+                let Some(&slot) = self.pools.coord_to_slot.get(&coord) else {
+                    continue;
+                };
                 let sel_slot_f = match active_sel {
                     Some(s) => s.tile_slot(&coord).map(|v| v as f32).unwrap_or(-1.0),
                     None => -2.0,
                 };
-                let stamp_u = ColorMixTileUniforms {
+                let dual_slot_i = dual_map
+                    .and_then(|m| m.get(&coord).copied())
+                    .map(|s| s as i32)
+                    .unwrap_or(-1);
+                let rw = rect[2] - rect[0];
+                let rh = rect[3] - rect[1];
+                batch_subrect_pixels += (rw as u64) * (rh as u64);
+                batch_full_tile_pixels += (TILE_SIZE as u64) * (TILE_SIZE as u64);
+
+                stamp_jobs.push((slot, rect));
+                stamp_uniforms.push(ColorMixTileUniforms {
                     tile_info: [
                         (coord.tx * TILE_SIZE as i32) as f32,
                         (coord.ty * TILE_SIZE as i32) as f32,
@@ -1982,86 +3157,592 @@ impl GpuNaturalPaintEngine {
                         } else {
                             0.0
                         },
-                        config.effective_grain_strength(),
-                        config.paper_texture_scale.max(0.05),
+                        dab_grain,
+                        config.paper_texture_scale.clamp(0.05, 10.0),
                     ],
                     fx1: [
                         config.paper_texture_rotate.to_radians(),
                         dab.rot_tip[2],
-                        config.anti_alias as f32,
-                        if config.mixing_mode == NaturalMixingMode::Smear {
-                            1.0
-                        } else {
-                            0.0
-                        },
+                        pressure,
+                        dab.extra[3],
                     ],
-                    flags: [
+                    paper0: [
+                        paper_size[0],
+                        paper_size[1],
+                        paper_offset_norm[0],
+                        paper_offset_norm[1],
+                    ],
+                    paper1: [
+                        self.stroke_rand_offset[0],
+                        self.stroke_rand_offset[1],
+                        config.paper_texture_brightness,
+                        config.paper_texture_contrast,
+                    ],
+                    bg_amount: [
+                        dab.bg_grain[0],
+                        dab.bg_grain[1],
+                        dab.bg_grain[2],
+                        eff_amount,
+                    ],
+                    flip_sel: [flip_x, flip_y, sel_slot_f, sel_default_f],
+                    rect,
+                    flags0: [
                         has_tip,
                         has_paper,
                         u32::from(config.use_blur),
-                        config.mixing_mode.as_u32(),
+                        config.anti_alias.min(3) as u32,
                     ],
-                    sel_info: [sel_slot_f, sel_default_f, 0.0, 0.0],
+                    flags1: [
+                        config.paper_texture_mode.as_u32(),
+                        config.grain_mapping_mode.as_u32(),
+                        u32::from(config.paper_texture_invert),
+                        u32::from(config.emphasize_density),
+                    ],
+                    flags2: [
+                        u32::from(config.is_color_tip),
+                        u32::from(config.is_dual_tone_tip),
+                        tip_layers,
+                        u32::from(track_cov),
+                    ],
+                    dual_info: [
+                        dual_enabled,
+                        dual_slot_i,
+                        dual_mode_i,
+                        config.mixing_mode.as_u32() as i32,
+                    ],
+                    step_info: [step_norm, 0.0, 0.0, 0.0],
+                });
+            }
+            let stamp_count = stamp_uniforms.len() - stamp_start;
+            if stamp_count == 0 {
+                continue;
+            }
+            pickup_uniforms.push(ColorMixPickupUniforms {
+                stamp_pos: [
+                    dab.pos_size[0],
+                    dab.pos_size[1],
+                    dab.pos_size[2].max(0.5),
+                    dab.pos_size[3].max(0.5),
+                ],
+                params0: [angle_rad, eff_amount, eff_density, eff_stretch],
+                fg_pigment: [
+                    dab.color_rgba[0],
+                    dab.color_rgba[1],
+                    dab.color_rgba[2],
+                    pigment_str,
+                ],
+                params1: [
+                    wetness,
+                    if config.use_blur {
+                        config.blur_strength.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    },
+                    pressure,
+                    step_norm,
+                ],
+                flags0: [
+                    config.mixing_mode.as_u32(),
+                    u32::from(config.mix_ground_color),
+                    0,
+                    u32::from(config.use_blur),
+                ],
+                flags1: [
+                    u32::from(config.perceptual_mixing),
+                    has_tip,
+                    dab.rot_tip[2].max(0.0) as u32,
+                    0,
+                ],
+                grid_info,
+            });
+            dab_stamp_ranges.push((stamp_start, stamp_count));
+        }
+
+        if pickup_uniforms.is_empty() {
+            self.pools.unpin_init_plan(tile_pool, init_plan);
+            return None;
+        }
+
+        self.cmix_last_batch_subrect_pixels = batch_subrect_pixels;
+        self.cmix_last_batch_full_tile_pixels = batch_full_tile_pixels;
+        self.cmix_total_subrect_pixels += batch_subrect_pixels;
+        self.cmix_total_full_tile_pixels += batch_full_tile_pixels;
+        self.cmix_last_batch_dispatched_dabs = pickup_uniforms.len();
+
+        if ensure_dyn_uniform_buf(
+            device,
+            &mut self.cmix_pickup_uniform_buf,
+            &mut self.cmix_pickup_uniform_cap,
+            pickup_uniforms.len(),
+            "ink-np-cmix-pickup-uniforms-dyn",
+        ) {
+            self.cmix_pickup_uniform_gen = self.cmix_pickup_uniform_gen.saturating_add(1);
+        }
+        if ensure_dyn_uniform_buf(
+            device,
+            &mut self.cmix_stamp_uniform_buf,
+            &mut self.cmix_stamp_uniform_cap,
+            stamp_uniforms.len(),
+            "ink-np-cmix-stamp-uniforms-dyn",
+        ) {
+            self.cmix_stamp_uniform_gen = self.cmix_stamp_uniform_gen.saturating_add(1);
+        }
+
+        // Pack into persistent scratch Vec<u8> buffers (ZERO per-frame heap allocations!)
+        let stride = NP_UNIFORM_STRIDE as usize;
+        let pick_len = pickup_uniforms.len() * stride;
+        self.cmix_pick_staging.clear();
+        self.cmix_pick_staging.resize(pick_len, 0u8);
+        for (i, u) in pickup_uniforms.iter().enumerate() {
+            let src = bytemuck::bytes_of(u);
+            self.cmix_pick_staging[i * stride..i * stride + src.len()].copy_from_slice(src);
+        }
+        queue.write_buffer(&self.cmix_pickup_uniform_buf, 0, &self.cmix_pick_staging);
+
+        let stamp_len = stamp_uniforms.len() * stride;
+        self.cmix_stamp_staging.clear();
+        self.cmix_stamp_staging.resize(stamp_len, 0u8);
+        for (i, u) in stamp_uniforms.iter().enumerate() {
+            let src = bytemuck::bytes_of(u);
+            self.cmix_stamp_staging[i * stride..i * stride + src.len()].copy_from_slice(src);
+        }
+        queue.write_buffer(&self.cmix_stamp_uniform_buf, 0, &self.cmix_stamp_staging);
+
+        let (tip_buf, tip_buf_id, _) = self.dirty_bank.acquire_tip_mixer_buffer_with_id(
+            device,
+            queue,
+            &self.active_preset_key,
+            config.fg_color,
+            config.amount_of_paint,
+            wetness,
+            false,
+        );
+
+        // Cached BindGroups keyed by resource generations/IDs (ZERO BindGroup churn on consecutive frames!)
+        let pick_key = (
+            self.pools.atlas_gen,
+            self.cmix_pickup_uniform_gen,
+            self.cmix_tile_grid_gen,
+            tip_buf_id,
+        );
+        let rebuild_pick = self
+            .cached_cmix_pick_bg
+            .as_ref()
+            .map(|(k, _)| *k != pick_key)
+            .unwrap_or(true);
+        if rebuild_pick {
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ink-np-cmix-pickup-bg"),
+                layout: &self.cmix_pickup_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &self.cmix_pickup_uniform_buf,
+                            offset: 0,
+                            size: NonZeroU64::new(
+                                std::mem::size_of::<ColorMixPickupUniforms>() as u64,
+                            ),
+                        }),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&self.pools.color_array_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&self.pools.ground_array_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: self.cmix_tile_grid_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: tip_buf.as_entire_binding(),
+                    },
+                ],
+            });
+            self.cached_cmix_pick_bg = Some((pick_key, bg));
+            self.cmix_bind_group_rebuilds += 1;
+        }
+
+        let stamp_key = (
+            self.pools.atlas_gen,
+            self.cmix_stamp_uniform_gen,
+            tip_id,
+            paper_id,
+            tip_buf_id,
+            sel_gen,
+            dual_gen,
+        );
+        let rebuild_stamp = self
+            .cached_cmix_stamp_bg
+            .as_ref()
+            .map(|(k, _)| *k != stamp_key)
+            .unwrap_or(true);
+        if rebuild_stamp {
+            let cov_view = self.pools.cmix_cov_array_view();
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ink-np-cmix-stamp-bg"),
+                layout: &self.cmix_stamp_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &self.cmix_stamp_uniform_buf,
+                            offset: 0,
+                            size: NonZeroU64::new(
+                                std::mem::size_of::<ColorMixTileUniforms>() as u64,
+                            ),
+                        }),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&self.pools.color_array_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(tip_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::Sampler(&self.cmix_tip_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(paper_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::Sampler(&self.cmix_paper_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: tip_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: wgpu::BindingResource::TextureView(&self.pools.color_scratch_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: wgpu::BindingResource::TextureView(sel_atlas_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 9,
+                        resource: wgpu::BindingResource::TextureView(dual_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 10,
+                        resource: wgpu::BindingResource::TextureView(cov_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 11,
+                        resource: wgpu::BindingResource::TextureView(
+                            &self.pools.cmix_cov_scratch_view,
+                        ),
+                    },
+                ],
+            });
+            self.cached_cmix_stamp_bg = Some((stamp_key, bg));
+            self.cmix_bind_group_rebuilds += 1;
+        }
+
+        // Prepare optional once-per-frame post-resolve (opacity cap + watercolor wet edge)
+        let mut resolve_slots: Vec<u32> = Vec::new();
+        if need_post {
+            let mut post_set: HashSet<TileCoord> = HashSet::with_capacity(touched_vec.len() * 2);
+            if track_cov {
+                for &c in &touched_vec {
+                    for dy in -1..=1 {
+                        for dx in -1..=1 {
+                            let nb = TileCoord::new(c.tx + dx, c.ty + dy);
+                            if self.pools.coord_to_slot.contains_key(&nb) {
+                                post_set.insert(nb);
+                            }
+                        }
+                    }
+                }
+            } else {
+                for &c in &touched_vec {
+                    if self.pools.coord_to_slot.contains_key(&c) {
+                        post_set.insert(c);
+                    }
+                }
+            }
+
+            let mut post_coords: Vec<TileCoord> = post_set.into_iter().collect();
+            post_coords.sort_by_key(|c| (c.ty, c.tx));
+            let radius_px = (config.wet_edge_radius.round() as i32).clamp(1, 14);
+            let mut resolve_uniforms: Vec<CmixResolveUniforms> =
+                Vec::with_capacity(post_coords.len());
+            for &coord in &post_coords {
+                let Some(&center_slot) = self.pools.coord_to_slot.get(&coord) else {
+                    continue;
                 };
-                queue.write_buffer(&self.cmix_stamp_uniform_buf, 0, bytemuck::bytes_of(&stamp_u));
-
-                let stamp_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("ink-np-cmix-stamp-bg"),
-                    layout: &self.cmix_stamp_bgl,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: self.cmix_stamp_uniform_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(
-                                &self.pools.color_array_view,
-                            ),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::TextureView(tip_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: wgpu::BindingResource::TextureView(paper_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: tip_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 5,
-                            resource: wgpu::BindingResource::TextureView(
-                                &self.pools.color_scratch_view,
-                            ),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 6,
-                            resource: wgpu::BindingResource::TextureView(sel_atlas_view),
-                        },
+                let mut nb = [-1i32; 9];
+                if track_cov {
+                    for oy in -1..=1 {
+                        for ox in -1..=1 {
+                            let nc = TileCoord::new(coord.tx + ox, coord.ty + oy);
+                            nb[((oy + 1) * 3 + (ox + 1)) as usize] = self
+                                .pools
+                                .coord_to_slot
+                                .get(&nc)
+                                .map(|&s| s as i32)
+                                .unwrap_or(-1);
+                        }
+                    }
+                } else {
+                    nb[4] = center_slot as i32;
+                }
+                resolve_slots.push(center_slot);
+                resolve_uniforms.push(CmixResolveUniforms {
+                    n0: [nb[0], nb[1], nb[2], nb[3]],
+                    n1: [nb[4], nb[5], nb[6], nb[7]],
+                    n2: [nb[8], radius_px, i32::from(alpha_lock), i32::from(track_cov)],
+                    params: [
+                        config.wet_edge.clamp(0.0, 1.0),
+                        config.opacity.clamp(0.0, 1.0),
+                        config.wet_edge_alpha_power.clamp(0.0, 4.0),
+                        config.wet_edge_value_power.clamp(0.0, 4.0),
                     ],
                 });
+            }
 
-                let mut st_enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("ink-np-cmix-stamp-enc"),
-                });
+            if !resolve_uniforms.is_empty() {
+                if ensure_dyn_uniform_buf(
+                    device,
+                    &mut self.cmix_resolve_uniform_buf,
+                    &mut self.cmix_resolve_uniform_cap,
+                    resolve_uniforms.len(),
+                    "ink-np-cmix-resolve-uniforms-dyn",
+                ) {
+                    self.cmix_resolve_uniform_gen = self.cmix_resolve_uniform_gen.saturating_add(1);
+                }
+                let rlen = resolve_uniforms.len() * stride;
+                self.cmix_resolve_staging.clear();
+                self.cmix_resolve_staging.resize(rlen, 0u8);
+                for (i, u) in resolve_uniforms.iter().enumerate() {
+                    let src = bytemuck::bytes_of(u);
+                    self.cmix_resolve_staging[i * stride..i * stride + src.len()]
+                        .copy_from_slice(src);
+                }
+                queue.write_buffer(&self.cmix_resolve_uniform_buf, 0, &self.cmix_resolve_staging);
+
+                let rkey = (self.pools.atlas_gen, self.cmix_resolve_uniform_gen);
+                let base_view = self
+                    .pools
+                    .cmix_base
+                    .as_ref()
+                    .map(|b| &b.array_view)
+                    .unwrap_or(&self.pools.dummy_rgba16f_array_view);
+                let cov_view = self.pools.cmix_cov_array_view();
+                if track_cov
+                    && self
+                        .cached_cmix_wet_h_bg
+                        .as_ref()
+                        .map(|(k, _)| *k != rkey)
+                        .unwrap_or(true)
                 {
-                    let mut cpass = st_enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("ink-np-cmix-stamp-pass"),
+                    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("ink-np-cmix-wet-h-bg"),
+                        layout: &self.cmix_resolve_bgl,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer: &self.cmix_resolve_uniform_buf,
+                                    offset: 0,
+                                    size: NonZeroU64::new(
+                                        std::mem::size_of::<CmixResolveUniforms>() as u64,
+                                    ),
+                                }),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(
+                                    &self.pools.color_array_view,
+                                ),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::TextureView(base_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: wgpu::BindingResource::TextureView(cov_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: wgpu::BindingResource::TextureView(&self.dummy_2d_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 5,
+                                resource: wgpu::BindingResource::TextureView(
+                                    &self.cmix_wet_padded_view,
+                                ),
+                            },
+                        ],
+                    });
+                    self.cached_cmix_wet_h_bg = Some((rkey, bg));
+                }
+                if self
+                    .cached_cmix_resolve_bg
+                    .as_ref()
+                    .map(|(k, _)| *k != rkey)
+                    .unwrap_or(true)
+                {
+                    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("ink-np-cmix-resolve-bg"),
+                        layout: &self.cmix_resolve_bgl,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer: &self.cmix_resolve_uniform_buf,
+                                    offset: 0,
+                                    size: NonZeroU64::new(
+                                        std::mem::size_of::<CmixResolveUniforms>() as u64,
+                                    ),
+                                }),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(
+                                    &self.pools.color_array_view,
+                                ),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::TextureView(base_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: wgpu::BindingResource::TextureView(cov_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: wgpu::BindingResource::TextureView(
+                                    &self.cmix_wet_padded_view,
+                                ),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 5,
+                                resource: wgpu::BindingResource::TextureView(
+                                    &self.pools.color_scratch_view,
+                                ),
+                            },
+                        ],
+                    });
+                    self.cached_cmix_resolve_bg = Some((rkey, bg));
+                }
+            }
+        }
+
+        // 5. Encode Tile Inits + ALL dabs' Pickup & Tight Sub-Rect Stamp passes (+ optional Post-Resolve)
+        //    into ONE CommandEncoder + ONE queue.submit!
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("ink-np-cmix-batch-enc"),
+        });
+
+        self.pools
+            .encode_init_tiles_plan(device, tile_pool, &mut encoder, &init_plan);
+
+        let pick_bg = &self.cached_cmix_pick_bg.as_ref().expect("pick_bg cached").1;
+        let stamp_bg = &self
+            .cached_cmix_stamp_bg
+            .as_ref()
+            .expect("stamp_bg cached")
+            .1;
+
+        for (dab_idx, &(stamp_start, stamp_count)) in dab_stamp_ranges.iter().enumerate() {
+            let pick_off = (dab_idx as u32) * (NP_UNIFORM_STRIDE as u32);
+            {
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("ink-np-cmix-pickup-pass"),
+                    timestamp_writes: None,
+                });
+                cpass.set_pipeline(&self.cmix_pickup_pipe);
+                cpass.set_bind_group(0, pick_bg, &[pick_off]);
+                cpass.dispatch_workgroups(1, 1, 1); // 16×16 spatial tip cells!
+            }
+            self.total_compute_dispatches += 1;
+
+            for s_idx in stamp_start..(stamp_start + stamp_count) {
+                let (slot, rect) = stamp_jobs[s_idx];
+                let rw = rect[2] - rect[0];
+                let rh = rect[3] - rect[1];
+                let wg_x = rw.div_ceil(8);
+                let wg_y = rh.div_ceil(8);
+                let st_off = (s_idx as u32) * (NP_UNIFORM_STRIDE as u32);
+                {
+                    let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("ink-np-cmix-stamp-subrect-pass"),
                         timestamp_writes: None,
                     });
                     cpass.set_pipeline(&self.cmix_stamp_pipe);
-                    cpass.set_bind_group(0, &stamp_bg, &[]);
-                    cpass.dispatch_workgroups(16, 16, 1);
+                    cpass.set_bind_group(0, stamp_bg, &[st_off]);
+                    cpass.dispatch_workgroups(wg_x, wg_y, 1);
                 }
-                self.pools
-                    .flush_scratch_to_slot(device, &mut st_enc, slot, false);
-                queue.submit(Some(st_enc.finish()));
+                self.pools.flush_color_scratch_subrect_to_slot(
+                    &mut encoder,
+                    slot,
+                    rect[0],
+                    rect[1],
+                    rw,
+                    rh,
+                );
+                if track_cov {
+                    self.pools.flush_cov_scratch_subrect_to_slot(
+                        &mut encoder,
+                        slot,
+                        rect[0],
+                        rect[1],
+                        rw,
+                        rh,
+                    );
+                }
                 self.total_compute_dispatches += 1;
             }
         }
+
+        // Optional once-per-frame opacity-cap / watercolor wet-edge post-resolve into cmix_display
+        if need_post && !resolve_slots.is_empty() {
+            if let Some((_, ref res_bg)) = self.cached_cmix_resolve_bg {
+                for (i, &slot) in resolve_slots.iter().enumerate() {
+                    let dyn_off = (i as u32) * (NP_UNIFORM_STRIDE as u32);
+                    if track_cov {
+                        if let Some((_, ref wh_bg)) = self.cached_cmix_wet_h_bg {
+                            let mut cpass =
+                                encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                    label: Some("ink-np-cmix-wet-horiz"),
+                                    timestamp_writes: None,
+                                });
+                            cpass.set_pipeline(&self.cmix_wet_horiz_pipe);
+                            cpass.set_bind_group(0, wh_bg, &[dyn_off]);
+                            cpass.dispatch_workgroups(18, 18, 1);
+                        }
+                    }
+                    {
+                        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("ink-np-cmix-resolve"),
+                            timestamp_writes: None,
+                        });
+                        cpass.set_pipeline(&self.cmix_resolve_pipe);
+                        cpass.set_bind_group(0, res_bg, &[dyn_off]);
+                        cpass.dispatch_workgroups(16, 16, 1);
+                    }
+                    self.pools
+                        .flush_color_scratch_to_display_slot(&mut encoder, slot);
+                    self.total_compute_dispatches += 1;
+                }
+            }
+        }
+
+        queue.submit(Some(encoder.finish()));
+        self.pools.unpin_init_plan(tile_pool, init_plan);
 
         if min_x.is_finite() {
             Some((min_x, min_y, max_x, max_y))
@@ -2080,6 +3761,7 @@ impl GpuNaturalPaintEngine {
     ) -> Result<CommittedNaturalPaintBatch, String> {
         self.active = false;
         self.active_has_impasto = false;
+        self.last_cmix_dab_pos = None;
         let doc_id = self.active_doc_id.clone();
         let layer_id = self.active_layer_id.clone();
         self.pools
@@ -2089,7 +3771,10 @@ impl GpuNaturalPaintEngine {
     /// Returns `(color_array_view, coord_to_slot)` for live viewport overlay projection!
     #[inline]
     pub fn active_color_atlas(&self) -> (&wgpu::TextureView, &HashMap<TileCoord, u32>) {
-        (&self.pools.color_array_view, &self.pools.coord_to_slot)
+        (
+            self.pools.active_display_color_view(),
+            &self.pools.coord_to_slot,
+        )
     }
 
     /// Returns `(height_array_view, coord_to_slot)` for live 120 FPS impasto relief lighting!
@@ -2101,6 +3786,9 @@ impl GpuNaturalPaintEngine {
     /// Explicitly cleans one preset's or all presets' persistent dirty GPU brush reservoirs.
     pub fn clean_dirty_brush(&mut self, preset_key: Option<&str>) {
         self.dirty_bank.clean(preset_key);
+        self.cached_np_pickup_bg = None;
+        self.cached_cmix_pick_bg = None;
+        self.cached_cmix_stamp_bg = None;
     }
 
     /// Test helper: reads back the 64 GPU bristle slots for `preset_key`.
@@ -2128,6 +3816,40 @@ fn uniform_compute_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
+fn dyn_uniform_compute_entry(binding: u32, size_bytes: usize) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: true,
+            min_binding_size: NonZeroU64::new(size_bytes as u64),
+        },
+        count: None,
+    }
+}
+
+fn ensure_dyn_uniform_buf(
+    device: &wgpu::Device,
+    buf: &mut wgpu::Buffer,
+    cap: &mut usize,
+    needed: usize,
+    label: &str,
+) -> bool {
+    if needed <= *cap {
+        return false;
+    }
+    let new_cap = needed.next_power_of_two().max(64);
+    *buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: new_cap as u64 * NP_UNIFORM_STRIDE,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    *cap = new_cap;
+    true
+}
+
 fn storage_compute_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
@@ -2137,6 +3859,15 @@ fn storage_compute_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayout
             has_dynamic_offset: false,
             min_binding_size: None,
         },
+        count: None,
+    }
+}
+
+fn sampler_compute_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
         count: None,
     }
 }
@@ -2154,12 +3885,38 @@ fn tex_2d_compute_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
+fn tex_2d_filterable_compute_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
 fn tex_array_compute_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
         ty: wgpu::BindingType::Texture {
             sample_type: wgpu::TextureSampleType::Float { filterable: false },
+            view_dimension: wgpu::TextureViewDimension::D2Array,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+fn tex_array_filterable_compute_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
             view_dimension: wgpu::TextureViewDimension::D2Array,
             multisampled: false,
         },

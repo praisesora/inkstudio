@@ -648,27 +648,28 @@ function normalizeFloatingZIndices(panels: FloatingPanelState[]): FloatingPanelS
 }
 
 export function getGroupCells(group: DockGroup): DockSplitCell[] {
-  if (group.splitCells && group.splitCells.length > 1) {
+  if (Array.isArray(group?.splitCells) && group.splitCells.length > 1) {
     return group.splitCells;
   }
   return [
     {
-      id: group.id,
-      panelIds: group.panelIds,
-      activePanelId: group.activePanelId,
+      id: group?.id ?? 'group',
+      panelIds: Array.isArray(group?.panelIds) ? group.panelIds : [],
+      activePanelId: group?.activePanelId,
       widthRatio: 1,
-      collapsed: group.collapsed,
+      collapsed: group?.collapsed,
     },
   ];
 }
 
 export function isGroupSplit(group: DockGroup): boolean {
-  return Boolean(group.splitCells && group.splitCells.length > 1);
+  return Boolean(Array.isArray(group?.splitCells) && group.splitCells.length > 1);
 }
 
 function normalizeSplitCells(cells: DockSplitCell[]): DockSplitCell[] {
+  if (!Array.isArray(cells)) return [];
   const nonEmpty = cells
-    .filter((c) => c.panelIds.length > 0)
+    .filter((c) => c && Array.isArray(c.panelIds) && c.panelIds.length > 0)
     .map((c) => ({
       ...c,
       panelIds: [...c.panelIds],
@@ -1235,18 +1236,21 @@ export function movePanelInLayout(
     const grpIdx = col ? col.groups.findIndex((g) => g.id === target.targetGroupId) : -1;
     if (col && grpIdx >= 0) {
       const grp = col.groups[grpIdx];
-      if (grp.splitCells && grp.splitCells.length > 1) {
+      if (Array.isArray(grp.splitCells) && grp.splitCells.length > 1) {
         const targetCell =
           (target.targetCellId
             ? grp.splitCells.find((c) => c.id === target.targetCellId)
             : undefined) ?? grp.splitCells[0];
-        if (!targetCell.panelIds.includes(panelId)) {
-          targetCell.panelIds.push(panelId);
+        if (targetCell) {
+          if (!Array.isArray(targetCell.panelIds)) targetCell.panelIds = [];
+          if (!targetCell.panelIds.includes(panelId)) {
+            targetCell.panelIds.push(panelId);
+          }
+          targetCell.activePanelId = panelId;
+          targetCell.collapsed = false;
         }
-        targetCell.activePanelId = panelId;
-        targetCell.collapsed = false;
         grp.collapsed = false;
-        grp.panelIds = grp.splitCells.flatMap((c) => c.panelIds);
+        grp.panelIds = grp.splitCells.flatMap((c) => (Array.isArray(c.panelIds) ? c.panelIds : []));
       } else {
         if (!grp.panelIds.includes(panelId)) {
           grp.panelIds.push(panelId);
@@ -1360,7 +1364,7 @@ export function setGroupActivePanelInLayout(
                 return {
                   ...g,
                   collapsed: false,
-                  activePanelId: nextCells[0].activePanelId,
+                  activePanelId: nextCells[0]?.activePanelId ?? g.activePanelId,
                   splitCells: nextCells,
                 };
               }
@@ -1785,7 +1789,9 @@ export function dockFloatingPanelInLayout(
         const preferredCol = sideCols.find(
           (c) =>
             !(
+              Array.isArray(c.groups) &&
               c.groups.length === 1 &&
+              Array.isArray(c.groups[0]?.panelIds) &&
               c.groups[0].panelIds.length === 1 &&
               c.groups[0].panelIds[0] === 'tools'
             )
@@ -2005,7 +2011,14 @@ export function togglePanelInLayout(
   }
   const targetCols = targetSide === 'left' ? layout.leftDocks : layout.rightDocks;
   const preferredCol = targetCols.find(
-    (c) => !(c.groups.length === 1 && c.groups[0].panelIds.length === 1 && c.groups[0].panelIds[0] === 'tools')
+    (c) =>
+      !(
+        Array.isArray(c.groups) &&
+        c.groups.length === 1 &&
+        Array.isArray(c.groups[0]?.panelIds) &&
+        c.groups[0].panelIds.length === 1 &&
+        c.groups[0].panelIds[0] === 'tools'
+      )
   );
   if (preferredCol && panelId !== 'tools') {
     return movePanelInLayout(layout, panelId, {

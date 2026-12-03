@@ -6,7 +6,11 @@
 
 use crate::document::{BlendMode, Document, LayerNode, LayerType};
 use crate::memory::ScratchBackend;
-use crate::tiles::{parse_hex_rgba8, RectI32, TileStorage, TILE_SIZE, TILE_SIZE_I32};
+use crate::tiles::{
+    parse_hex_rgba8, RectI32, TileCoord, TileData, TileStorage, TILE_SIZE, TILE_SIZE_I32,
+};
+use std::collections::HashMap;
+use std::sync::Arc;
 
 #[inline]
 fn blend_channel(mode: BlendMode, cb: f32, cs: f32) -> f32 {
@@ -156,23 +160,9 @@ pub fn fit_thumbnail_dims(doc_w: u32, doc_h: u32, max_w: u32, max_h: u32) -> (u3
     (tw, th)
 }
 
-/// Renders a downscaled RGBA8 thumbnail directly from a layer's populated sparse tiles
-/// (zero full-canvas intermediate buffer!).
-pub fn render_layer_thumbnail_rgba(
-    layer: &LayerNode,
-    doc_w: u32,
-    doc_h: u32,
-    max_w: u32,
-    max_h: u32,
-    scratch: Option<&dyn ScratchBackend>,
-) -> Result<(u32, u32, Vec<u8>), String> {
-    let (tw, th) = fit_thumbnail_dims(doc_w, doc_h, max_w, max_h);
-    let mut out = vec![0u8; (tw as usize) * (th as usize) * 4];
-    if layer.grid.tiles.is_empty() || doc_w == 0 || doc_h == 0 {
-        return Ok((tw, th, out));
-    }
-
-    let tint = if layer.meta.layer_color_enabled.unwrap_or(false) {
+/// Extracts optional two-tone layer tint `(primary_rgba8, sub_rgba8)` from a `LayerNode`.
+pub fn extract_layer_tint(layer: &LayerNode) -> Option<([u8; 4], [u8; 4])> {
+    if layer.meta.layer_color_enabled.unwrap_or(false) {
         let primary = layer
             .meta
             .layer_color
@@ -188,7 +178,46 @@ pub fn render_layer_thumbnail_rgba(
         Some((primary, sub))
     } else {
         None
-    };
+    }
+}
+
+/// Renders a downscaled RGBA8 thumbnail directly from a layer's populated sparse tiles
+/// (zero full-canvas intermediate buffer!).
+pub fn render_layer_thumbnail_rgba(
+    layer: &LayerNode,
+    doc_w: u32,
+    doc_h: u32,
+    max_w: u32,
+    max_h: u32,
+    scratch: Option<&dyn ScratchBackend>,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    render_layer_thumbnail_rgba_from_tiles(
+        &layer.grid.tiles,
+        extract_layer_tint(layer),
+        doc_w,
+        doc_h,
+        max_w,
+        max_h,
+        scratch,
+    )
+}
+
+/// Renders a downscaled RGBA8 thumbnail directly from a zero-copy `Arc<TileData>` snapshot
+/// (safe to run completely off the DX12 render thread without holding any document locks!).
+pub fn render_layer_thumbnail_rgba_from_tiles(
+    tiles: &HashMap<TileCoord, Arc<TileData>>,
+    tint: Option<([u8; 4], [u8; 4])>,
+    doc_w: u32,
+    doc_h: u32,
+    max_w: u32,
+    max_h: u32,
+    scratch: Option<&dyn ScratchBackend>,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    let (tw, th) = fit_thumbnail_dims(doc_w, doc_h, max_w, max_h);
+    let mut out = vec![0u8; (tw as usize) * (th as usize) * 4];
+    if tiles.is_empty() || doc_w == 0 || doc_h == 0 {
+        return Ok((tw, th, out));
+    }
 
     let scale_x = tw as f64 / doc_w as f64;
     let scale_y = th as f64 / doc_h as f64;
@@ -201,7 +230,7 @@ pub fn render_layer_thumbnail_rgba(
     let mut acc_a = vec![0.0f32; pixel_count];
     let mut acc_w = vec![0.0f32; pixel_count];
 
-    for (&coord, tile) in &layer.grid.tiles {
+    for (&coord, tile) in tiles {
         let tile_x0 = coord.tx * TILE_SIZE_I32;
         let tile_y0 = coord.ty * TILE_SIZE_I32;
         let tile_x1 = tile_x0 + TILE_SIZE_I32;
@@ -310,17 +339,57 @@ pub fn render_mask_thumbnail_rgba(
     max_h: u32,
     scratch: Option<&dyn ScratchBackend>,
 ) -> Result<(u32, u32, Vec<u8>), String> {
+    render_mask_thumbnail_rgba_from_tiles(
+        &layer.grid.mask_tiles,
+        layer.grid.mask_default_value,
+        doc_w,
+        doc_h,
+        max_w,
+        max_h,
+        scratch,
+    )
+}
+
+/// Renders a downscaled RGBA8 mask thumbnail directly from a zero-copy `Arc<TileData>` snapshot.
+pub fn render_mask_thumbnail_rgba_from_tiles(
+    mask_tiles: &HashMap<TileCoord, Arc<TileData>>,
+    mask_default_value: u8,
+    doc_w: u32,
+    doc_h: u32,
+    max_w: u32,
+    max_h: u32,
+    scratch: Option<&dyn ScratchBackend>,
+) -> Result<(u32, u32, Vec<u8>), String> {
     let (tw, th) = fit_thumbnail_dims(doc_w, doc_h, max_w, max_h);
     let mut out = vec![0u8; (tw as usize) * (th as usize) * 4];
+    if doc_w == 0 || doc_h == 0 {
+        return Ok((tw, th, out));
+    }
+
+    // Materialize populated mask tiles once so pixel lookups are O(1)
+    let mut materialized: HashMap<TileCoord, Vec<u8>> = HashMap::with_capacity(mask_tiles.len());
+    for (&coord, tile) in mask_tiles {
+        if let Ok(raw) = tile.materialize_raw(scratch) {
+            materialized.insert(coord, raw);
+        }
+    }
+
     for py in 0..th {
         let doc_y = ((py as f64 + 0.5) * (doc_h as f64 / th as f64))
             .floor()
             .clamp(0.0, (doc_h.saturating_sub(1)) as f64) as i32;
+        let ty = doc_y.div_euclid(TILE_SIZE_I32);
+        let ly = doc_y.rem_euclid(TILE_SIZE_I32) as usize;
         for px in 0..tw {
             let doc_x = ((px as f64 + 0.5) * (doc_w as f64 / tw as f64))
                 .floor()
                 .clamp(0.0, (doc_w.saturating_sub(1)) as f64) as i32;
-            let v = layer.grid.get_mask_alpha(doc_x, doc_y, scratch);
+            let tx = doc_x.div_euclid(TILE_SIZE_I32);
+            let lx = doc_x.rem_euclid(TILE_SIZE_I32) as usize;
+            let v = materialized
+                .get(&TileCoord::new(tx, ty))
+                .and_then(|raw| raw.get(ly * TILE_SIZE + lx).copied())
+                .unwrap_or(mask_default_value);
             let off = ((py * tw + px) as usize) * 4;
             out[off] = v;
             out[off + 1] = v;

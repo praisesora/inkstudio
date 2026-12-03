@@ -116,6 +116,7 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
       {!selection.isDraftPreview &&
         createPortal(
           <div
+            data-native-occluder="true"
             className="fixed bottom-10 left-1/2 -translate-x-1/2 z-50 max-w-[95vw] bg-ui-floating border border-ui-default rounded-ui-md shadow-ui-floating px-2 py-1 flex flex-wrap items-center justify-center gap-1 select-none text-[11px] text-ui-primary"
             onPointerDown={(e) => e.stopPropagation()}
           >

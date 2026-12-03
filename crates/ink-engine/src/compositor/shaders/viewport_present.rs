@@ -290,4 +290,79 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     return vec4<f32>(out_rgb, 1.0);
 }
+
+fn bayer_4x4(px: vec2<i32>) -> f32 {
+    let x = u32(px.x) & 3u;
+    let y = u32(px.y) & 3u;
+    let idx = (y << 2u) | x;
+    switch idx {
+        case 0u:  { return 0.0 / 16.0; }
+        case 1u:  { return 8.0 / 16.0; }
+        case 2u:  { return 2.0 / 16.0; }
+        case 3u:  { return 10.0 / 16.0; }
+        case 4u:  { return 12.0 / 16.0; }
+        case 5u:  { return 4.0 / 16.0; }
+        case 6u:  { return 14.0 / 16.0; }
+        case 7u:  { return 6.0 / 16.0; }
+        case 8u:  { return 3.0 / 16.0; }
+        case 9u:  { return 11.0 / 16.0; }
+        case 10u: { return 1.0 / 16.0; }
+        case 11u: { return 9.0 / 16.0; }
+        case 12u: { return 15.0 / 16.0; }
+        case 13u: { return 7.0 / 16.0; }
+        case 14u: { return 13.0 / 16.0; }
+        default:  { return 5.0 / 16.0; }
+    }
+}
+
+/// GPU Rgba16Float -> straight RGBA8 export/readback fragment entry point.
+/// Performs unpremultiplication, display color passes, and 4x4 ordered Bayer dithering
+/// directly on the GPU so readback transfers 4 B/px (`Rgba8Unorm`) instead of 8 B/px!
+@fragment
+fn fs_export_rgba8(in: VsOut) -> @location(0) vec4<f32> {
+    let px_coord = clamp(
+        vec2<i32>(in.pos.xy),
+        vec2<i32>(0),
+        max(vec2<i32>(0), vec2<i32>(u.viewport_size_phys) - vec2<i32>(1)),
+    );
+    let scene_premul = textureLoad(scene_tex, px_coord, 0);
+    let dither = (bayer_4x4(px_coord) - 0.5) * (0.5 / 255.0);
+
+    // Transparent straight-alpha export (PNG with transparency, brush previews, layer thumbnails)
+    if (u.flags1.w != 0u) {
+        let a = clamp(scene_premul.a, 0.0, 1.0);
+        if (a <= 0.0001) {
+            return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        }
+        let rgb = clamp(scene_premul.rgb / a, vec3<f32>(0.0), vec3<f32>(1.0));
+        let out_rgb = apply_display_color_passes(rgb);
+        return vec4<f32>(
+            clamp(out_rgb + vec3<f32>(dither), vec3<f32>(0.0), vec3<f32>(1.0)),
+            a,
+        );
+    }
+
+    // Opaque artboard background (white paper or 16px checkerboard)
+    let doc_coord = phys_to_doc(in.pos.xy);
+    var bg_rgb: vec3<f32>;
+    if (u.flags0.x != 0u) {
+        let check_coord = floor(doc_coord / 16.0);
+        let check = abs((check_coord.x + check_coord.y) - 2.0 * floor((check_coord.x + check_coord.y) * 0.5));
+        if (check > 0.5) {
+            bg_rgb = vec3<f32>(0.157, 0.157, 0.157);
+        } else {
+            bg_rgb = vec3<f32>(0.125, 0.125, 0.125);
+        }
+    } else {
+        bg_rgb = vec3<f32>(1.0, 1.0, 1.0);
+    }
+
+    let art_a = clamp(scene_premul.a, 0.0, 1.0);
+    let art_rgb = clamp(scene_premul.rgb + bg_rgb * (1.0 - art_a), vec3<f32>(0.0), vec3<f32>(1.0));
+    let out_rgb = apply_display_color_passes(art_rgb);
+    return vec4<f32>(
+        clamp(out_rgb + vec3<f32>(dither), vec3<f32>(0.0), vec3<f32>(1.0)),
+        1.0,
+    );
+}
 "#;

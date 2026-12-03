@@ -358,7 +358,7 @@ export const uiStoreActions = {
     };
     applyAppearanceToDocument(nextAppearance, {
       themePreset: nextSettings.themePreset,
-      legacyAccent: nextAppearance.accent,
+      legacyAccent: nextModernAccent,
     });
     useUiStore.setState({ appSettings: nextSettings });
     if (options.persist !== false) {
@@ -384,7 +384,7 @@ export const uiStoreActions = {
     };
     applyAppearanceToDocument(nextAppearance, {
       themePreset: nextSettings.themePreset,
-      legacyAccent: nextAppearance.accent,
+      legacyAccent: nextModernAccent,
     });
     useUiStore.setState({ appSettings: nextSettings });
     if (options.persist !== false) {

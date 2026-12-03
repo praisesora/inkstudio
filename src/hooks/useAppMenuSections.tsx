@@ -703,24 +703,24 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
             submenu: [
               {
                 id: 'layer-mask-add',
-                label: activeLayer?.maskCanvas
+                label: Boolean(activeLayer?.hasMask || activeLayer?.maskCanvas)
                   ? t('Mask Already Present')
                   : t('Add Layer Mask (Reveal All)'),
-                disabled: Boolean(activeLayer?.maskCanvas),
+                disabled: Boolean(activeLayer?.hasMask || activeLayer?.maskCanvas),
                 onClick: () => addLayerMask(activeLayerId),
               },
               {
                 id: 'layer-mask-delete',
                 label: t('Delete Layer Mask'),
                 danger: true,
-                disabled: !activeLayer?.maskCanvas,
+                disabled: !Boolean(activeLayer?.hasMask || activeLayer?.maskCanvas),
                 onClick: () => removeLayerMask(activeLayerId),
               },
               {
                 id: 'layer-mask-toggle',
                 label:
                   activeLayer?.maskEnabled === false ? t('Enable Layer Mask') : t('Disable Layer Mask'),
-                disabled: !activeLayer?.maskCanvas,
+                disabled: !Boolean(activeLayer?.hasMask || activeLayer?.maskCanvas),
                 onClick: () => toggleLayerMask(activeLayerId),
               },
               {
@@ -729,7 +729,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
                   activeLayer?.maskLinked === false
                     ? t('Link Mask to Layer')
                     : t('Unlink Mask from Layer'),
-                disabled: !activeLayer?.maskCanvas,
+                disabled: !Boolean(activeLayer?.hasMask || activeLayer?.maskCanvas),
                 onClick: () => toggleMaskLinked(activeLayerId),
               },
             ],

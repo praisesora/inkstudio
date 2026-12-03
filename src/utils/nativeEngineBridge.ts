@@ -111,6 +111,7 @@ export interface NativeEngineDiagnostics {
   gpuTilesCapacity?: number;
   stackCacheHits?: number;
   stackCacheRebuilds?: number;
+  isIdle?: boolean;
 }
 
 export interface NativeSoftProofConfig {
@@ -247,10 +248,25 @@ export interface NativeLayerPropsPatch {
 }
 
 export interface NativeHistoryStateSnapshot {
-  items: HistoryItemMeta[];
+  entries: HistoryItemMeta[];
+  /** Legacy alias kept optional for mocks/backward compatibility. */
+  items?: HistoryItemMeta[];
   index: number;
   canUndo: boolean;
   canRedo: boolean;
+}
+
+/**
+ * Safely extracts the ordered history entry list from a Rust `HistoryStateSnapshot`
+ * (which serializes `entries`, while older TS mocks may supply `items`).
+ */
+export function getHistorySnapshotEntries(
+  snap: NativeHistoryStateSnapshot | null | undefined
+): HistoryItemMeta[] {
+  if (!snap) return [];
+  if (Array.isArray(snap.entries)) return snap.entries;
+  if (Array.isArray(snap.items)) return snap.items;
+  return [];
 }
 
 export interface NativeDocumentMetaSnapshot {
@@ -384,10 +400,51 @@ const EVENT_HISTORY = 'native-engine://history';
 const EVENT_THUMBNAILS = 'native-engine://thumbnails';
 const EVENT_STROKE_COMMITTED = 'native-engine://stroke-committed';
 const EVENT_SELECTION_CHANGED = 'native-engine://selection-changed';
+const EVENT_VIEWPORT_INVALIDATED = 'native-engine://viewport-invalidated';
+
+type TauriInvokeFn = typeof import('@tauri-apps/api/core').invoke;
+type TauriListenFn = typeof import('@tauri-apps/api/event').listen;
 
 let cachedNativeActive = false;
 let initPromise: Promise<boolean> | null = null;
 const activeListeners = new Set<(active: boolean) => void>();
+
+let cachedTauriInvoke: TauriInvokeFn | null = null;
+let tauriInvokePromise: Promise<TauriInvokeFn> | null = null;
+let cachedTauriListen: TauriListenFn | null = null;
+let tauriListenPromise: Promise<TauriListenFn> | null = null;
+
+async function getTauriInvoke(): Promise<TauriInvokeFn> {
+  if (cachedTauriInvoke) return cachedTauriInvoke;
+  if (!tauriInvokePromise) {
+    tauriInvokePromise = import('@tauri-apps/api/core')
+      .then((m) => {
+        cachedTauriInvoke = m.invoke;
+        return m.invoke;
+      })
+      .catch((err) => {
+        tauriInvokePromise = null;
+        throw err;
+      });
+  }
+  return tauriInvokePromise;
+}
+
+async function getTauriListen(): Promise<TauriListenFn> {
+  if (cachedTauriListen) return cachedTauriListen;
+  if (!tauriListenPromise) {
+    tauriListenPromise = import('@tauri-apps/api/event')
+      .then((m) => {
+        cachedTauriListen = m.listen;
+        return m.listen;
+      })
+      .catch((err) => {
+        tauriListenPromise = null;
+        throw err;
+      });
+  }
+  return tauriListenPromise;
+}
 
 export function isTauriDesktopRuntime(): boolean {
   if (typeof window === 'undefined') return false;
@@ -463,6 +520,7 @@ export function vramBudgetMbFromPreset(preset?: string): number {
   switch (preset) {
     case 'low':
       return 128;
+    case 'balanced':
     case 'medium':
       return 256;
     case 'high':
@@ -530,7 +588,7 @@ export async function initNativeEngineBridge(): Promise<boolean> {
 
   initPromise = (async () => {
     try {
-      const { invoke } = await import('@tauri-apps/api/core');
+      const invoke = await getTauriInvoke();
       const active = await invoke<boolean>('native_engine_is_active');
       const resolved = Boolean(active);
       setCachedNativeActive(resolved);
@@ -552,8 +610,18 @@ export function parseCssColorToRgba(
   cssColor: string | null | undefined,
   fallback: [number, number, number, number] = [0.086, 0.086, 0.086, 1.0]
 ): [number, number, number, number] {
-  if (!cssColor) return fallback;
+  const safeFallback: [number, number, number, number] =
+    Array.isArray(fallback) && fallback.length >= 4
+      ? [
+          Number.isFinite(fallback[0]) ? fallback[0] : 0.086,
+          Number.isFinite(fallback[1]) ? fallback[1] : 0.086,
+          Number.isFinite(fallback[2]) ? fallback[2] : 0.086,
+          Number.isFinite(fallback[3]) ? fallback[3] : 1.0,
+        ]
+      : [0.086, 0.086, 0.086, 1.0];
+  if (typeof cssColor !== 'string') return safeFallback;
   const raw = cssColor.trim();
+  if (!raw) return safeFallback;
   if (raw.startsWith('#')) {
     const hex = raw.slice(1);
     if (hex.length === 3) {
@@ -572,7 +640,7 @@ export function parseCssColorToRgba(
         return [r / 255, g / 255, b / 255, a / 255];
       }
     }
-    return fallback;
+    return safeFallback;
   }
 
   const match = raw.match(
@@ -587,13 +655,13 @@ export function parseCssColorToRgba(
       return [r, g, b, a];
     }
   }
-  return fallback;
+  return safeFallback;
 }
 
 async function invokeFireAndForget(cmd: string, args?: Record<string, unknown>): Promise<void> {
   if (!cachedNativeActive || !isTauriDesktopRuntime()) return;
   try {
-    const { invoke } = await import('@tauri-apps/api/core');
+    const invoke = await getTauriInvoke();
     await invoke(cmd, args);
   } catch {
     // Ignore transient IPC errors during window teardown
@@ -601,7 +669,7 @@ async function invokeFireAndForget(cmd: string, args?: Record<string, unknown>):
 }
 
 async function invokeNative<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
-  const { invoke } = await import('@tauri-apps/api/core');
+  const invoke = await getTauriInvoke();
   return invoke<T>(cmd, args);
 }
 
@@ -819,7 +887,7 @@ export async function ensureNativeTextureUploaded(
   }
 
   try {
-    const { invoke } = await import('@tauri-apps/api/core');
+    const invoke = await getTauriInvoke();
     const pngPrefix = 'data:image/png;base64,';
     if (dataUrl.startsWith(pngPrefix)) {
       const pngBytes = decodeBase64ToBytes(dataUrl.slice(pngPrefix.length));
@@ -879,6 +947,16 @@ export function setNativeMaskMode(enabled: boolean): Promise<void> {
 }
 
 /**
+ * Enables or disables embedding the full `points` array on `native-engine://stroke-committed`
+ * events. Keep disabled during solo sketching to avoid per-stroke cloning & JSON serialization.
+ */
+export function setNativeCollabPointsEnabled(enabled: boolean): Promise<void> {
+  return invokeFireAndForget('native_engine_set_collab_points_enabled', {
+    enabled: Boolean(enabled),
+  });
+}
+
+/**
  * Renders a GPU-accelerated S-curve brush preview directly on DX12 via `ink-engine`.
  */
 export async function renderNativeBrushPreview(
@@ -903,21 +981,41 @@ export async function renderNativeBrushPreview(
   }
 }
 
+function sanitizeOptionalCurveForNative(curve: unknown): [number, number][] | null {
+  if (!Array.isArray(curve) || curve.length === 0) return null;
+  const valid: [number, number][] = [];
+  for (const pt of curve) {
+    if (
+      Array.isArray(pt) &&
+      pt.length >= 2 &&
+      typeof pt[0] === 'number' &&
+      typeof pt[1] === 'number' &&
+      Number.isFinite(pt[0]) &&
+      Number.isFinite(pt[1])
+    ) {
+      valid.push([Math.max(0, Math.min(1, pt[0])), Math.max(0, Math.min(1, pt[1]))]);
+    }
+  }
+  return valid.length > 0 ? valid : null;
+}
+
 export function setNativePressureCurve(curve: PressureCurveSettings | null | undefined): Promise<void> {
-  const payload = curve
-    ? {
-        enabled: Boolean(curve.enabled),
-        points: Array.isArray(curve.points) ? curve.points : [[0, 0], [1, 1]],
-        gamma: 1.0,
-      }
-    : {
-        enabled: false,
-        points: [
-          [0, 0],
-          [1, 1],
-        ],
-        gamma: 1.0,
-      };
+  const validPoints = sanitizeOptionalCurveForNative(curve?.points);
+  const payload =
+    curve && typeof curve === 'object'
+      ? {
+          enabled: Boolean(curve.enabled),
+          points: validPoints && validPoints.length >= 2 ? validPoints : [[0, 0], [1, 1]],
+          gamma: 1.0,
+        }
+      : {
+          enabled: false,
+          points: [
+            [0, 0],
+            [1, 1],
+          ],
+          gamma: 1.0,
+        };
   return invokeFireAndForget('native_engine_set_pressure_curve', { curve: payload });
 }
 
@@ -961,18 +1059,19 @@ export function setNativeRulers(
 }
 
 function mapSensorToNative(sensor: BrushSettings['sizeSensor']): Record<string, unknown> | null {
-  if (!sensor) return null;
+  if (!sensor || typeof sensor !== 'object') return null;
   return {
     usePressure: Boolean(sensor.usePressure),
     pressureMin: sensor.pressureMin ?? 0,
-    pressureCurve: sensor.pressureCurve ?? null,
+    pressureCurve: sanitizeOptionalCurveForNative(sensor.pressureCurve),
     useTilt: Boolean(sensor.useTilt),
     tiltMin: sensor.tiltMin ?? 0,
-    tiltCurve: sensor.tiltCurve ?? null,
+    tiltMax: sensor.tiltMax ?? 1.0,
+    tiltCurve: sanitizeOptionalCurveForNative(sensor.tiltCurve),
     useVelocity: Boolean(sensor.useVelocity),
     velocityMin: sensor.velocityMin ?? 0,
     velocityInvert: Boolean(sensor.invertVelocity),
-    velocityCurve: sensor.velocityCurve ?? null,
+    velocityCurve: sanitizeOptionalCurveForNative(sensor.velocityCurve),
     useRandom: Boolean(sensor.useRandom),
     randomMin: sensor.randomMin ?? 0,
     useDistance: Boolean(sensor.useDistance),
@@ -1022,45 +1121,48 @@ function mapSprayToNative(spray: BrushSettings['spray']): Record<string, unknown
  */
 export async function buildNativeBrushConfigPayload(
   tool: ToolType,
-  bs: BrushSettings,
+  bs: BrushSettings | Partial<BrushSettings> | null | undefined,
   primaryColor: string,
   secondaryColor: string,
   isBgEraser = false
 ): Promise<Record<string, unknown>> {
+  const safeBs = (bs && typeof bs === 'object' ? bs : {}) as Partial<BrushSettings>;
   const fg = parseCssColorToRgba(primaryColor, [0.05, 0.05, 0.05, 1.0]);
   const bg = parseCssColorToRgba(secondaryColor, [1.0, 1.0, 1.0, 1.0]);
 
-  const primaryTipDataUrl = bs.customTipDataUrl || bs.customTipImage?.src;
+  const primaryTipDataUrl = safeBs.customTipDataUrl || safeBs.customTipImage?.src;
   const tipKey = await ensureNativeTextureUploaded(primaryTipDataUrl, 'tip');
 
   const subTipKeys: string[] = [];
-  if (bs.subTips && bs.subTips.length > 0) {
-    for (const st of bs.subTips) {
+  if (Array.isArray(safeBs.subTips) && safeBs.subTips.length > 0) {
+    for (const st of safeBs.subTips) {
+      if (!st || typeof st !== 'object') continue;
       const k = await ensureNativeTextureUploaded(st.dataUrl, 'tip');
       if (k) subTipKeys.push(k);
     }
-  } else if (bs.subTipImages && bs.subTipImages.length > 0) {
-    for (const img of bs.subTipImages) {
+  } else if (Array.isArray(safeBs.subTipImages) && safeBs.subTipImages.length > 0) {
+    for (const img of safeBs.subTipImages) {
       const k = await ensureNativeTextureUploaded(img?.src, 'tip');
       if (k) subTipKeys.push(k);
     }
   }
 
-  const paperKey = await ensureNativeTextureUploaded(bs.paperTexture, 'paper');
+  const paperKey = await ensureNativeTextureUploaded(safeBs.paperTexture, 'paper');
 
   // Dual brush secondary tip(s)
-  const dualCfg = resolveDualBrushConfig(bs);
+  const dualCfg = resolveDualBrushConfig(safeBs as BrushSettings);
   let dualPayload: Record<string, unknown> | null = null;
   if (dualCfg && dualCfg.enabled) {
     const dualTipDataUrl = dualCfg.tipDataUrl || dualCfg.tipImage?.src;
     const dualTipKey = await ensureNativeTextureUploaded(dualTipDataUrl, 'tip');
     const dualSubTipKeys: string[] = [];
-    if (dualCfg.subTips && dualCfg.subTips.length > 0) {
+    if (Array.isArray(dualCfg.subTips) && dualCfg.subTips.length > 0) {
       for (const st of dualCfg.subTips) {
+        if (!st || typeof st !== 'object') continue;
         const k = await ensureNativeTextureUploaded(st.dataUrl, 'tip');
         if (k) dualSubTipKeys.push(k);
       }
-    } else if (dualCfg.subTipImages && dualCfg.subTipImages.length > 0) {
+    } else if (Array.isArray(dualCfg.subTipImages) && dualCfg.subTipImages.length > 0) {
       for (const img of dualCfg.subTipImages) {
         const k = await ensureNativeTextureUploaded(img?.src, 'tip');
         if (k) dualSubTipKeys.push(k);
@@ -1069,11 +1171,11 @@ export async function buildNativeBrushConfigPayload(
     dualPayload = {
       enabled: true,
       combineMode: dualCfg.compositeMode ?? 'multiply',
-      size: dualCfg.size ?? bs.size,
+      size: dualCfg.size ?? safeBs.size ?? 12,
       linkSize: dualCfg.linkSizeWithMain !== false,
-      sizeRatio: dualCfg.sizeRatio ?? bs.dualScale ?? 1.0,
-      spacing: dualCfg.spacing ?? bs.spacing ?? 0.15,
-      hardness: dualCfg.hardness ?? bs.hardness ?? 0.8,
+      sizeRatio: dualCfg.sizeRatio ?? safeBs.dualScale ?? 1.0,
+      spacing: dualCfg.spacing ?? safeBs.spacing ?? 0.15,
+      hardness: dualCfg.hardness ?? safeBs.hardness ?? 0.8,
       thickness: dualCfg.thickness ?? 1.0,
       thicknessVertical: Boolean(dualCfg.thicknessVertical),
       angle: dualCfg.angle ?? 0,
@@ -1099,161 +1201,174 @@ export async function buildNativeBrushConfigPayload(
     };
   }
 
-  const taperPayload = bs.taper
+  const taperPayload = safeBs.taper
     ? {
-        useIn: Boolean(bs.taper.useIn),
-        inLength: bs.taper.inLength ?? 0,
-        inRatio: bs.taper.inRatio ?? 0,
-        useOut: Boolean(bs.taper.useOut),
-        outLength: bs.taper.outLength ?? 0,
-        outRatio: bs.taper.outRatio ?? 0,
-        inOutType: bs.taper.inOutType ?? 2,
-        inOutBySpeed: Boolean(bs.taper.inOutBySpeed),
-        startingSharpness: bs.taper.startingSharpness ?? 0.5,
-        endingSharpness: bs.taper.endingSharpness ?? 0.5,
-        affectSize: bs.taper.affectSize !== false,
-        minSizeRatio: bs.taper.minSizeRatio ?? 0,
-        affectOpacity: Boolean(bs.taper.affectOpacity),
-        affectDensity: Boolean(bs.taper.affectDensity),
-        minDensityRatio: bs.taper.minDensityRatio ?? 0,
-        affectAmountOfPaint: Boolean(bs.taper.affectAmountOfPaint),
-        minAmountRatio: bs.taper.minAmountRatio ?? 0,
-        affectDensityOfPaint: Boolean(bs.taper.affectDensityOfPaint),
-        minPaintDensityRatio: bs.taper.minPaintDensityRatio ?? 0,
-        affectLoad: Boolean(bs.taper.affectLoad),
+        useIn: Boolean(safeBs.taper.useIn),
+        inLength: safeBs.taper.inLength ?? 0,
+        inRatio: safeBs.taper.inRatio ?? 0,
+        useOut: Boolean(safeBs.taper.useOut),
+        outLength: safeBs.taper.outLength ?? 0,
+        outRatio: safeBs.taper.outRatio ?? 0,
+        inOutType: safeBs.taper.inOutType ?? 2,
+        inOutBySpeed: Boolean(safeBs.taper.inOutBySpeed),
+        startingSharpness: safeBs.taper.startingSharpness ?? 0.5,
+        endingSharpness: safeBs.taper.endingSharpness ?? 0.5,
+        affectSize: safeBs.taper.affectSize !== false,
+        minSizeRatio: safeBs.taper.minSizeRatio ?? 0,
+        affectOpacity: Boolean(safeBs.taper.affectOpacity),
+        affectDensity: Boolean(safeBs.taper.affectDensity),
+        minDensityRatio: safeBs.taper.minDensityRatio ?? 0,
+        affectAmountOfPaint: Boolean(safeBs.taper.affectAmountOfPaint),
+        minAmountRatio: safeBs.taper.minAmountRatio ?? 0,
+        affectDensityOfPaint: Boolean(safeBs.taper.affectDensityOfPaint),
+        minPaintDensityRatio: safeBs.taper.minPaintDensityRatio ?? 0,
+        affectLoad: Boolean(safeBs.taper.affectLoad),
       }
     : null;
 
-  const isEraser = tool === 'eraser' || Boolean(bs.isTransparentInk);
+  const isEraser = tool === 'eraser' || Boolean(safeBs.isTransparentInk);
 
   return {
-    fgColor: [fg[0], fg[1], fg[2]],
-    bgColor: [bg[0], bg[1], bg[2]],
-    size: Math.max(0.5, bs.size || 12),
-    minSizeFactor: Math.max(0, Math.min(1, bs.minSizeFactor ?? 0.05)),
-    opacity: Math.max(0.01, Math.min(1, bs.opacity ?? 1.0)),
-    flow: Math.max(0.01, Math.min(1, bs.flow ?? 1.0)),
-    brushDensity: Math.max(0.01, Math.min(1, bs.brushDensity ?? 1.0)),
-    adjustDensityByGap: Boolean(bs.adjustDensityByGap),
-    hardness: Math.max(0, Math.min(1, bs.hardness ?? 0.9)),
-    antiAlias: Math.max(0, Math.min(3, Math.round(bs.antiAlias ?? 2))),
-    spacing: Math.max(0.02, Math.min(4.0, bs.spacing || 0.1)),
-    stabilization: Math.max(0, Math.min(50, bs.stabilization ?? 0)),
-    sharpCorners: Boolean(bs.sharpCorners),
-    postCorrection: Math.max(0, Math.min(5, Math.round(bs.postCorrection ?? 0))),
-    smoothing: bs.smoothing !== false,
-    usePressure: Boolean(bs.sizeSensor?.usePressure ?? bs.usePressure ?? true),
-    useTilt: Boolean(bs.useTilt),
-    tiltScale: bs.tiltScale ?? 1.0,
-    pressureCurveGamma: bs.pressureCurveGamma ?? 1.0,
-    pressureCurve: bs.pressureCurve ?? null,
+    fgColor: [fg?.[0] ?? 0.05, fg?.[1] ?? 0.05, fg?.[2] ?? 0.05],
+    bgColor: [bg?.[0] ?? 1.0, bg?.[1] ?? 1.0, bg?.[2] ?? 1.0],
+    size: Math.max(0.5, Number.isFinite(safeBs.size) ? (safeBs.size as number) : 12),
+    minSizeFactor: Math.max(0, Math.min(1, safeBs.minSizeFactor ?? 0.05)),
+    opacity: Math.max(0.01, Math.min(1, safeBs.opacity ?? 1.0)),
+    flow: Math.max(0.01, Math.min(1, safeBs.flow ?? 1.0)),
+    brushDensity: Math.max(0.01, Math.min(1, safeBs.brushDensity ?? 1.0)),
+    adjustDensityByGap: Boolean(safeBs.adjustDensityByGap),
+    hardness: Math.max(0, Math.min(1, safeBs.hardness ?? 0.9)),
+    antiAlias: Math.max(0, Math.min(3, Math.round(safeBs.antiAlias ?? 2))),
+    spacing: Math.max(0.02, Math.min(4.0, safeBs.spacing || 0.1)),
+    stabilization: Math.max(0, Math.min(50, safeBs.stabilization ?? 0)),
+    sharpCorners: Boolean(safeBs.sharpCorners),
+    postCorrection: Math.max(0, Math.min(5, Math.round(safeBs.postCorrection ?? 0))),
+    smoothing: safeBs.smoothing !== false,
+    usePressure: Boolean(safeBs.sizeSensor?.usePressure ?? safeBs.usePressure ?? true),
+    useTilt: Boolean(safeBs.useTilt),
+    tiltScale: safeBs.tiltScale ?? 1.0,
+    pressureCurveGamma: safeBs.pressureCurveGamma ?? 1.0,
+    pressureCurve: sanitizeOptionalCurveForNative(safeBs.pressureCurve),
     isEraser,
-    isTransparentInk: Boolean(bs.isTransparentInk),
+    isTransparentInk: Boolean(safeBs.isTransparentInk),
     isBgEraser: Boolean(isBgEraser),
-    enableFlickTaper: Boolean(bs.sharpCorners && (bs.taper?.useOut || bs.taper?.inOutBySpeed)),
+    enableFlickTaper: Boolean(safeBs.sharpCorners && (safeBs.taper?.useOut || safeBs.taper?.inOutBySpeed)),
     tipKey,
     subTipKeys,
-    subTipOrder: bs.subTipOrder ?? 'sequential',
-    isColorTip: Boolean(bs.isColorTip),
-    isDualToneTip: Boolean(bs.isDualToneTip),
-    thickness: Math.max(0.1, Math.min(1.0, bs.thickness ?? 1.0)),
-    thicknessVertical: Boolean(bs.thicknessVertical),
-    customTipAngle: bs.customTipAngle ?? 0,
-    customTipAngleDynamics: bs.customTipAngleDynamics ?? 'none',
-    customTipRotationRandomScale: bs.customTipRotationRandomScale ?? 0,
-    flipH: bs.flipH ?? 'none',
-    flipV: bs.flipV ?? 'none',
-    blendTipsMode: bs.blendTipsMode ?? 'normal',
-    brushCombineMode: bs.brushCombineMode ?? 'normal',
+    subTipOrder: safeBs.subTipOrder ?? 'sequential',
+    isColorTip: Boolean(safeBs.isColorTip),
+    isDualToneTip: Boolean(safeBs.isDualToneTip),
+    thickness: Math.max(0.1, Math.min(1.0, safeBs.thickness ?? 1.0)),
+    thicknessVertical: Boolean(safeBs.thicknessVertical),
+    customTipAngle: safeBs.customTipAngle ?? 0,
+    customTipAngleDynamics: safeBs.customTipAngleDynamics ?? 'none',
+    customTipRotationRandomScale: safeBs.customTipRotationRandomScale ?? 0,
+    flipH: safeBs.flipH ?? 'none',
+    flipV: safeBs.flipV ?? 'none',
+    blendTipsMode: safeBs.blendTipsMode ?? 'normal',
+    brushCombineMode: safeBs.brushCombineMode ?? 'normal',
     paperTextureKey: paperKey,
-    surfaceTextureId: bs.surfaceTextureId ?? null,
-    grain: bs.grain ?? 0,
-    textureDensity: bs.textureDensity ?? 0,
-    paperTextureMode: bs.paperTextureMode ?? 'subtract',
-    grainMappingMode: bs.grainMappingMode ?? 'canvas-locked',
-    paperTextureScale: bs.paperTextureScale ?? 1.0,
-    paperTextureRotate: bs.paperTextureRotate ?? 0,
-    paperTextureOffsetX: bs.paperTextureOffsetX ?? 0,
-    paperTextureOffsetY: bs.paperTextureOffsetY ?? 0,
-    paperTextureBrightness: bs.paperTextureBrightness ?? 0,
-    paperTextureContrast: bs.paperTextureContrast ?? 0,
-    paperTextureInvert: Boolean(bs.paperTextureInverted),
-    paperTextureApplyEachPlot: bs.paperTextureApplyEachPlot !== false,
-    emphasizeDensity: Boolean(bs.paperTextureEmphasizeDensity),
-    wetEdge: bs.wetEdge ?? 0,
-    wetEdgeRadius: bs.wetEdgeRadius ?? 3.0,
-    wetEdgeAlphaPower: bs.wetEdgeAlphaPower ?? 1.0,
-    wetEdgeValuePower: bs.wetEdgeValuePower ?? 1.0,
-    sizeSensor: mapSensorToNative(bs.sizeSensor),
-    opacitySensor: mapSensorToNative(bs.opacitySensor),
-    densitySensor: mapSensorToNative(bs.densitySensor),
-    thicknessSensor: mapSensorToNative(bs.thicknessSensor),
-    intervalSensor: mapSensorToNative(bs.intervalSensor),
-    textureDensitySensor: mapSensorToNative(bs.textureDensitySensor),
-    dynamics: mapDynamicsToNative(bs.dynamics),
-    spray: mapSprayToNative(bs.spray),
+    surfaceTextureId: safeBs.surfaceTextureId ?? null,
+    grain: safeBs.grain ?? 0,
+    textureDensity: safeBs.textureDensity ?? 0,
+    paperTextureMode: safeBs.paperTextureMode ?? 'subtract',
+    grainMappingMode: safeBs.grainMappingMode ?? 'canvas-locked',
+    paperTextureScale: safeBs.paperTextureScale ?? 1.0,
+    paperTextureRotate: safeBs.paperTextureRotate ?? 0,
+    paperTextureOffsetX: safeBs.paperTextureOffsetX ?? 0,
+    paperTextureOffsetY: safeBs.paperTextureOffsetY ?? 0,
+    paperTextureBrightness: safeBs.paperTextureBrightness ?? 0,
+    paperTextureContrast: safeBs.paperTextureContrast ?? 0,
+    paperTextureInvert: Boolean(safeBs.paperTextureInverted),
+    paperTextureApplyEachPlot: safeBs.paperTextureApplyEachPlot !== false,
+    emphasizeDensity: Boolean(safeBs.paperTextureEmphasizeDensity),
+    wetEdge: safeBs.wetEdge ?? 0,
+    wetEdgeRadius: safeBs.wetEdgeRadius ?? 3.0,
+    wetEdgeAlphaPower: safeBs.wetEdgeAlphaPower ?? 1.0,
+    wetEdgeValuePower: safeBs.wetEdgeValuePower ?? 1.0,
+    sizeSensor: mapSensorToNative(safeBs.sizeSensor),
+    opacitySensor: mapSensorToNative(safeBs.opacitySensor),
+    densitySensor: mapSensorToNative(safeBs.densitySensor),
+    thicknessSensor: mapSensorToNative(safeBs.thicknessSensor),
+    intervalSensor: mapSensorToNative(safeBs.intervalSensor),
+    textureDensitySensor: mapSensorToNative(safeBs.textureDensitySensor),
+    dynamics: mapDynamicsToNative(safeBs.dynamics),
+    spray: mapSprayToNative(safeBs.spray),
     taper: taperPayload,
     dualBrush: Boolean(dualPayload),
     dualBrushConfig: dualPayload,
     // Phase 5: Natural Paint, Pigment Mixing, Bristle Ribbon, Continuous Ribbon & Impasto
-    presetKey: bs.preset ?? bs.brushName ?? null,
-    renderMode: bs.renderMode ?? 'stamp',
-    isRibbon: Boolean(bs.isRibbon),
-    ribbonRepeatMode: bs.ribbonRepeatMode ?? 'repeat',
-    colorMixing: Boolean(bs.colorMixing),
-    perceptualMixing: bs.perceptualMixing !== false,
-    amountOfPaint: bs.amountOfPaint ?? 0.75,
-    densityOfPaint: bs.densityOfPaint ?? 0.85,
-    colorStretch: bs.colorStretch ?? 0.5,
-    mixGroundColor: Boolean(bs.mixGroundColor),
-    useBlur: Boolean(bs.useBlur),
-    blurStrength: bs.blurStrength ?? 0.35,
-    mixingMode: bs.mixingMode ?? 'blend',
-    amountOfPaintSensor: mapSensorToNative(bs.amountOfPaintSensor),
-    densityOfPaintSensor: mapSensorToNative(bs.densityOfPaintSensor),
-    colorStretchSensor: mapSensorToNative(bs.colorStretchSensor),
-    bristleSplaySensor: mapSensorToNative(bs.bristleSplaySensor),
-    paintLoadSensor: mapSensorToNative(bs.paintLoadSensor),
-    grainPenetrationSensor: mapSensorToNative(bs.grainPenetrationSensor),
-    dualSurfaceTextureId: bs.dualSurfaceTextureId ?? null,
-    dualGrainDepth: bs.dualGrainDepth ?? 0.0,
-    bristle: bs.bristle
+    presetKey: safeBs.preset ?? safeBs.brushName ?? null,
+    renderMode: safeBs.renderMode ?? 'stamp',
+    isRibbon: Boolean(safeBs.isRibbon),
+    ribbonRepeatMode: safeBs.ribbonRepeatMode ?? 'repeat',
+    colorMixing: Boolean(safeBs.colorMixing),
+    perceptualMixing: safeBs.perceptualMixing !== false,
+    amountOfPaint: safeBs.amountOfPaint ?? 0.75,
+    densityOfPaint: safeBs.densityOfPaint ?? 0.85,
+    colorStretch: safeBs.colorStretch ?? 0.5,
+    mixGroundColor: Boolean(safeBs.mixGroundColor),
+    useBlur: Boolean(safeBs.useBlur),
+    blurStrength: safeBs.blurStrength ?? 0.35,
+    mixingMode: safeBs.mixingMode ?? 'blend',
+    amountOfPaintSensor: mapSensorToNative(safeBs.amountOfPaintSensor),
+    densityOfPaintSensor: mapSensorToNative(safeBs.densityOfPaintSensor),
+    colorStretchSensor: mapSensorToNative(safeBs.colorStretchSensor),
+    bristleSplaySensor: mapSensorToNative(safeBs.bristleSplaySensor),
+    paintLoadSensor: mapSensorToNative(safeBs.paintLoadSensor),
+    grainPenetrationSensor: mapSensorToNative(safeBs.grainPenetrationSensor),
+    dualSurfaceTextureId: safeBs.dualSurfaceTextureId ?? null,
+    dualGrainDepth: safeBs.dualGrainDepth ?? 0.0,
+    bristle: safeBs.bristle
       ? {
-          profile: bs.bristle.profile ?? 'filbert',
-          count: Math.max(4, Math.min(64, Math.round(bs.bristle.count ?? 24))),
-          clumping: bs.bristle.clumping ?? 0.35,
-          stiffness: bs.bristle.stiffness ?? 0.55,
-          length: bs.bristle.length ?? 1.0,
-          splay: bs.bristle.splay ?? 0.4,
-          irregularity: bs.bristle.irregularity ?? 0.3,
-          edgeRidge: bs.bristle.edgeRidge ?? 0.45,
+          profile: safeBs.bristle.profile ?? 'filbert',
+          count: Math.max(4, Math.min(64, Math.round(safeBs.bristle.count ?? 24))),
+          clumping: safeBs.bristle.clumping ?? 0.35,
+          stiffness: safeBs.bristle.stiffness ?? 0.55,
+          length: safeBs.bristle.length ?? 1.0,
+          splay: safeBs.bristle.splay ?? 0.4,
+          irregularity: safeBs.bristle.irregularity ?? 0.3,
+          edgeRidge: safeBs.bristle.edgeRidge ?? 0.45,
         }
       : null,
-    naturalPaint: bs.naturalPaint
+    naturalPaint: safeBs.naturalPaint
       ? {
-          enabled: Boolean(bs.naturalPaint.enabled),
-          spatialMixing: bs.naturalPaint.spatialMixing !== false,
-          pigmentMixingStrength: bs.naturalPaint.pigmentMixingStrength ?? 0.85,
-          paintLoad: bs.naturalPaint.paintLoad ?? 0.85,
-          depletionRate: bs.naturalPaint.depletionRate ?? 0.25,
-          wetness: bs.naturalPaint.wetness ?? 0.45,
-          viscosity: bs.naturalPaint.viscosity ?? 0.5,
-          autoClean: bs.naturalPaint.autoClean !== false,
-          chargePerPressure: bs.naturalPaint.chargePerPressure ?? 0.5,
-          dryBrush: bs.naturalPaint.dryBrush ?? 0.0,
-          granulation: bs.naturalPaint.granulation ?? 0.0,
-          penetrationCurve: bs.naturalPaint.penetrationCurve ?? 1.0,
+          enabled: Boolean(safeBs.naturalPaint.enabled),
+          spatialMixing: safeBs.naturalPaint.spatialMixing !== false,
+          pigmentMixingStrength: safeBs.naturalPaint.pigmentMixingStrength ?? 0.85,
+          paintLoad: safeBs.naturalPaint.paintLoad ?? 0.85,
+          depletionRate: safeBs.naturalPaint.depletionRate ?? 0.25,
+          wetness: safeBs.naturalPaint.wetness ?? 0.45,
+          viscosity: safeBs.naturalPaint.viscosity ?? 0.5,
+          autoClean: safeBs.naturalPaint.autoClean !== false,
+          chargePerPressure: safeBs.naturalPaint.chargePerPressure ?? 0.5,
+          dryBrush: safeBs.naturalPaint.dryBrush ?? 0.0,
+          granulation: safeBs.naturalPaint.granulation ?? 0.0,
+          penetrationCurve:
+            typeof safeBs.naturalPaint.penetrationCurve === 'number' &&
+            Number.isFinite(safeBs.naturalPaint.penetrationCurve)
+              ? safeBs.naturalPaint.penetrationCurve
+              : Array.isArray(safeBs.naturalPaint.penetrationCurve) &&
+                  safeBs.naturalPaint.penetrationCurve.length > 0
+                ? (() => {
+                    const pts = safeBs.naturalPaint.penetrationCurve as [number, number][];
+                    const mid = pts[Math.floor(pts.length / 2)];
+                    const my = Array.isArray(mid) && typeof mid[1] === 'number' ? mid[1] : 0.5;
+                    const clampedY = Math.max(0.05, Math.min(0.95, my));
+                    return Math.max(0.25, Math.min(4.0, Math.log(clampedY) / Math.log(0.5)));
+                  })()
+                : 1.0,
         }
       : null,
-    impasto: bs.impasto
+    impasto: safeBs.impasto
       ? {
-          enabled: Boolean(bs.impasto.enabled),
-          depth: bs.impasto.depth ?? 0.72,
-          bristleRelief: bs.impasto.bristleRelief ?? 0.78,
-          gloss: bs.impasto.gloss ?? 0.42,
-          reliefContrast: bs.impasto.reliefContrast ?? 1.15,
-          lightAzimuth: bs.impasto.lightAzimuth ?? 315,
-          lightElevation: bs.impasto.lightElevation ?? 50,
+          enabled: Boolean(safeBs.impasto.enabled),
+          depth: safeBs.impasto.depth ?? 0.72,
+          bristleRelief: safeBs.impasto.bristleRelief ?? 0.78,
+          gloss: safeBs.impasto.gloss ?? 0.42,
+          reliefContrast: safeBs.impasto.reliefContrast ?? 1.15,
+          lightAzimuth: safeBs.impasto.lightAzimuth ?? 315,
+          lightElevation: safeBs.impasto.lightElevation ?? 50,
         }
       : null,
   };
@@ -1265,20 +1380,24 @@ export async function buildNativeBrushConfigPayload(
  */
 export async function syncNativeFullBrushConfig(
   tool: ToolType,
-  bs: BrushSettings,
+  bs: BrushSettings | Partial<BrushSettings> | null | undefined,
   primaryColor: string,
   secondaryColor: string,
   isBgEraser = false
 ): Promise<void> {
-  if (!cachedNativeActive || !isTauriDesktopRuntime()) return;
-  const payload = await buildNativeBrushConfigPayload(
-    tool,
-    bs,
-    primaryColor,
-    secondaryColor,
-    isBgEraser
-  );
-  await setNativeFullBrush(payload);
+  if (!cachedNativeActive || !isTauriDesktopRuntime() || !bs) return;
+  try {
+    const payload = await buildNativeBrushConfigPayload(
+      tool,
+      bs,
+      primaryColor,
+      secondaryColor,
+      isBgEraser
+    );
+    await setNativeFullBrush(payload);
+  } catch {
+    // Ignore transient IPC / malformed brush config errors during sync
+  }
 }
 
 export function setNativePolicy(policy: NativeInteractionPolicy): Promise<void> {
@@ -1310,15 +1429,56 @@ export async function createNativeDocument(params: {
   backgroundHex?: string;
   defaultToneFrequency?: number;
 }): Promise<NativeDocumentMetaSnapshot | null> {
-  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
-  return invokeNative<NativeDocumentMetaSnapshot>('native_engine_create_document', {
-    docId: params.docId,
-    name: params.name,
-    dimensions: params.dimensions,
-    colorMode: params.colorMode ?? 'color',
-    backgroundHex: params.backgroundHex ?? '#ffffff',
-    defaultToneFrequency: params.defaultToneFrequency ?? 60,
-  });
+  if (!cachedNativeActive || !isTauriDesktopRuntime() || !params || typeof params !== 'object') {
+    return null;
+  }
+  try {
+    const safeDims: CanvasDimensions = {
+      width:
+        typeof params.dimensions?.width === 'number' &&
+        Number.isFinite(params.dimensions.width) &&
+        params.dimensions.width >= 1
+          ? Math.round(params.dimensions.width)
+          : 1920,
+      height:
+        typeof params.dimensions?.height === 'number' &&
+        Number.isFinite(params.dimensions.height) &&
+        params.dimensions.height >= 1
+          ? Math.round(params.dimensions.height)
+          : 1080,
+      dpi:
+        typeof params.dimensions?.dpi === 'number' &&
+        Number.isFinite(params.dimensions.dpi) &&
+        params.dimensions.dpi >= 1
+          ? Math.round(params.dimensions.dpi)
+          : 300,
+    };
+    const snap = await invokeNative<NativeDocumentMetaSnapshot | null | undefined>(
+      'native_engine_create_document',
+      {
+        docId: typeof params.docId === 'string' && params.docId ? params.docId : `doc-${Date.now()}`,
+        name: typeof params.name === 'string' && params.name ? params.name : 'Untitled*',
+        dimensions: safeDims,
+        colorMode: params.colorMode ?? 'color',
+        backgroundHex:
+          typeof params.backgroundHex === 'string' && params.backgroundHex.trim().length > 0
+            ? params.backgroundHex
+            : '#ffffff',
+        defaultToneFrequency:
+          typeof params.defaultToneFrequency === 'number' &&
+          Number.isFinite(params.defaultToneFrequency)
+            ? params.defaultToneFrequency
+            : 60,
+      }
+    );
+    if (!snap || typeof snap !== 'object') return null;
+    return {
+      ...snap,
+      layers: Array.isArray(snap.layers) ? snap.layers : [],
+    };
+  } catch {
+    return null;
+  }
 }
 
 export async function openNativeDocumentFromPath(
@@ -1336,7 +1496,7 @@ export async function openNativeDocumentBytes(
   fileName: string,
   bytes: Uint8Array
 ): Promise<NativeOpenDocumentResult> {
-  const { invoke } = await import('@tauri-apps/api/core');
+  const invoke = await getTauriInvoke();
   const payload =
     bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
       ? bytes
@@ -1485,13 +1645,52 @@ export async function updateNativeLayer(
 export async function syncNativeLayers(
   docId: string,
   layers: LayerItem[],
-  activeLayerId?: string | null
+  activeLayerId?: string | null,
+  options?: { recordHistory?: boolean; historyLabel?: string }
 ): Promise<NativeDocumentMetaSnapshot | null> {
   if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
   return invokeNative<NativeDocumentMetaSnapshot>('native_engine_sync_layers', {
     docId,
     layers: layers.map(toNativeLayerNodeMeta),
     activeLayerId: activeLayerId ?? null,
+    recordHistory: options?.recordHistory ?? false,
+    historyLabel: options?.historyLabel ?? null,
+  });
+}
+
+export function setNativeActiveLayer(
+  docId: string,
+  layerId: string | null
+): Promise<void> {
+  if (!cachedNativeActive || !isTauriDesktopRuntime() || !docId) return Promise.resolve();
+  return invokeFireAndForget('native_engine_set_active_layer', {
+    docId,
+    layerId: layerId ?? null,
+  });
+}
+
+export async function syncNativeDocumentMeta(
+  docId: string,
+  meta: {
+    name?: string;
+    perspectiveRuler?: unknown;
+    straightRuler?: unknown;
+    animationTimeline?: unknown;
+    timelapse?: unknown;
+    workTimeMs?: number;
+  }
+): Promise<void> {
+  if (!cachedNativeActive || !isTauriDesktopRuntime() || !docId) return;
+  await invokeNative<void>('native_engine_sync_document_meta', {
+    docId,
+    name: meta.name ?? null,
+    perspectiveRuler: meta.perspectiveRuler === undefined ? null : meta.perspectiveRuler,
+    straightRuler: meta.straightRuler === undefined ? null : meta.straightRuler,
+    animationTimeline: meta.animationTimeline === undefined ? null : meta.animationTimeline,
+    timelapse: meta.timelapse === undefined ? null : meta.timelapse,
+    workTimeMs: typeof meta.workTimeMs === 'number' && Number.isFinite(meta.workTimeMs)
+      ? Math.max(0, Math.round(meta.workTimeMs))
+      : null,
   });
 }
 
@@ -1603,7 +1802,7 @@ export async function ingestNativeDirtyRect(params: {
   strokeId?: string;
 }): Promise<NativeDocumentMetaSnapshot | null> {
   if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
-  const { invoke } = await import('@tauri-apps/api/core');
+  const invoke = await getTauriInvoke();
   const payload =
     params.bytes.byteOffset === 0 && params.bytes.byteLength === params.bytes.buffer.byteLength
       ? params.bytes
@@ -1808,8 +2007,8 @@ function subscribeTauriEvent<T>(eventName: string, handler: (payload: T) => void
   let unlistenFn: (() => void) | null = null;
   let disposed = false;
 
-  void import('@tauri-apps/api/event')
-    .then(({ listen }) =>
+  void getTauriListen()
+    .then((listen) =>
       listen<T>(eventName, (event) => {
         if (!disposed) {
           handler(event.payload);
@@ -1860,6 +2059,10 @@ export function subscribeNativeStrokeCommitted(
   cb: (ev: NativeStrokeCommittedEvent) => void
 ): () => void {
   return subscribeTauriEvent<NativeStrokeCommittedEvent>(EVENT_STROKE_COMMITTED, cb);
+}
+
+export function subscribeNativeViewportInvalidated(cb: () => void): () => void {
+  return subscribeTauriEvent<unknown>(EVENT_VIEWPORT_INVALIDATED, () => cb());
 }
 
 // ---------------------------------------------------------------------------
@@ -2144,17 +2347,22 @@ export type NativeLiquifyMode =
   | 'twirl-ccw'
   | 'reconstruct';
 
+export interface NativeLiquifySettings {
+  mode: NativeLiquifyMode;
+  size: number;
+  strength: number;
+  hardness: number;
+  usePressure: boolean;
+  multiLayer?: boolean;
+}
+
 export interface NativeLiquifyStepParams {
   fromX: number;
   fromY: number;
   toX: number;
   toY: number;
-  mode: NativeLiquifyMode;
-  size: number;
-  strength: number;
-  hardness: number;
   pressure: number;
-  usePressure: boolean;
+  settings: NativeLiquifySettings;
 }
 
 export async function nativeLiquifyBegin(
@@ -2356,15 +2564,15 @@ export interface NativePoint2D {
 }
 
 export interface NativeAffineState {
-  tx: number;
-  ty: number;
-  scaleX: number;
-  scaleY: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
   rotation: number;
   skewX: number;
   skewY: number;
-  pivotX: number;
-  pivotY: number;
+  flipX: boolean;
+  flipY: boolean;
 }
 
 export interface NativeMeshState {
@@ -2385,38 +2593,38 @@ export interface NativePuppetPin {
 
 export interface NativePuppetState {
   pins: NativePuppetPin[];
-  triangleCount: number;
+  meshVertices: NativePoint2D[];
+  meshTriangles: [number, number, number][];
 }
 
 export interface NativeCageState {
-  restVertices: NativePoint2D[];
-  vertices: NativePoint2D[];
+  restPoints: NativePoint2D[];
+  points: NativePoint2D[];
   closed: boolean;
 }
 
 export interface NativeTransformSessionSnapshot {
   active: boolean;
+  docId: string;
   mode: NativeTransformMode;
-  bounds: NativeRectI32;
-  layerIds: string[];
+  targetLayerIds: string[];
+  sourceBounds: NativeRectI32;
   affine: NativeAffineState;
   corners: [NativePoint2D, NativePoint2D, NativePoint2D, NativePoint2D];
   mesh: NativeMeshState;
   puppet: NativePuppetState;
   cage: NativeCageState;
+  showMesh: boolean;
 }
 
-export type NativeTransformUpdatePayload =
-  | { kind: 'affine'; state: NativeAffineState }
-  | { kind: 'perspective'; corners: [NativePoint2D, NativePoint2D, NativePoint2D, NativePoint2D] }
-  | { kind: 'mesh'; mesh: NativeMeshState }
-  | { kind: 'puppet'; pins: NativePuppetPin[] }
-  | {
-      kind: 'cage';
-      restVertices: NativePoint2D[];
-      vertices: NativePoint2D[];
-      closed: boolean;
-    };
+export interface NativeTransformUpdatePayload {
+  mode: NativeTransformMode;
+  affine?: NativeAffineState;
+  corners?: [NativePoint2D, NativePoint2D, NativePoint2D, NativePoint2D];
+  mesh?: NativeMeshState;
+  puppetPins?: NativePuppetPin[];
+  cage?: NativeCageState;
+}
 
 export interface NativeTransformCommitResult {
   modified: boolean;
@@ -2476,12 +2684,10 @@ export type NativeRetouchKind =
   | 'heal';
 
 export interface NativeRetouchStepParams {
-  fromX: number;
-  fromY: number;
-  toX: number;
-  toY: number;
+  x: number;
+  y: number;
   pressure: number;
-  sourceOrigin?: [number, number] | null;
+  cloneSource?: [number, number] | null;
   settings: {
     kind: NativeRetouchKind;
     size: number;
@@ -2683,10 +2889,14 @@ export type NativeImageOpSpec =
   | { category: 'tonal'; tonal: NativeTonalSpec };
 
 export interface NativeLayerHistogram {
+  rgb: number[];
+  /** Compatibility alias populated from `rgb` so legacy callers reading `.luminance` still work. */
   luminance: number[];
   r: number[];
   g: number[];
   b: number[];
+  totalOpaquePixels: number;
+  /** Compatibility alias populated from `totalOpaquePixels`. */
   pixelCount: number;
 }
 
@@ -2724,10 +2934,31 @@ export async function nativeLayerHistogram(
   docId?: string | null
 ): Promise<NativeLayerHistogram | null> {
   if (!isTauriDesktopRuntime()) return null;
-  return invokeNative<NativeLayerHistogram>('native_layer_histogram', {
+  const raw = await invokeNative<Partial<NativeLayerHistogram>>('native_layer_histogram', {
     docId: docId ?? null,
     layerId: layerId ?? null,
   });
+  if (!raw) return null;
+  const rgb = Array.isArray(raw.rgb)
+    ? raw.rgb
+    : Array.isArray(raw.luminance)
+      ? raw.luminance
+      : new Array<number>(256).fill(0);
+  const totalOpaquePixels =
+    typeof raw.totalOpaquePixels === 'number'
+      ? raw.totalOpaquePixels
+      : typeof raw.pixelCount === 'number'
+        ? raw.pixelCount
+        : 0;
+  return {
+    rgb,
+    luminance: rgb,
+    r: Array.isArray(raw.r) ? raw.r : new Array<number>(256).fill(0),
+    g: Array.isArray(raw.g) ? raw.g : new Array<number>(256).fill(0),
+    b: Array.isArray(raw.b) ? raw.b : new Array<number>(256).fill(0),
+    totalOpaquePixels,
+    pixelCount: totalOpaquePixels,
+  };
 }
 
 // --- 8. Vector Layer & Bézier Pen Fast Rasterization ---
@@ -2836,7 +3067,7 @@ export async function nativeCollabEncodeTiles(
   docId?: string | null
 ): Promise<Uint8Array[]> {
   if (!isTauriDesktopRuntime()) return [];
-  const { invoke } = await import('@tauri-apps/api/core');
+  const invoke = await getTauriInvoke();
   const raw = await invoke<ArrayBuffer>('native_collab_encode_tiles', {
     docId: docId ?? null,
     layerId,
@@ -2865,7 +3096,7 @@ export async function nativeCollabApplyTileDelta(
   docId?: string | null
 ): Promise<{ layerId: string; tx: number; ty: number; codec: number; cleared: boolean } | null> {
   if (!isTauriDesktopRuntime()) return null;
-  const { invoke } = await import('@tauri-apps/api/core');
+  const invoke = await getTauriInvoke();
   const payload =
     packet.byteOffset === 0 && packet.byteLength === packet.buffer.byteLength
       ? packet
@@ -2883,7 +3114,7 @@ export async function nativeCollabEncodeMask(
   docId?: string | null
 ): Promise<Uint8Array | null> {
   if (!isTauriDesktopRuntime()) return null;
-  const { invoke } = await import('@tauri-apps/api/core');
+  const invoke = await getTauriInvoke();
   const raw = await invoke<ArrayBuffer>('native_collab_encode_mask', {
     docId: docId ?? null,
     layerId,
@@ -2897,7 +3128,7 @@ export async function nativeCollabApplyMask(
   docId?: string | null
 ): Promise<void> {
   if (!isTauriDesktopRuntime()) return;
-  const { invoke } = await import('@tauri-apps/api/core');
+  const invoke = await getTauriInvoke();
   const payload =
     packet.byteOffset === 0 && packet.byteLength === packet.buffer.byteLength
       ? packet
@@ -2923,7 +3154,7 @@ export async function exportNativeDocumentImage(params: {
   options?: NativeFlattenOptions;
 }): Promise<Uint8Array | null> {
   if (!isTauriDesktopRuntime()) return null;
-  const { invoke } = await import('@tauri-apps/api/core');
+  const invoke = await getTauriInvoke();
   const raw = await invoke<ArrayBuffer>('native_engine_export_image', {
     docId: params.docId ?? null,
     format: params.format,
@@ -2943,7 +3174,7 @@ export async function importNativeImageLayer(params: {
   recordHistory?: boolean;
 }): Promise<NativeDocumentMetaSnapshot | null> {
   if (!isTauriDesktopRuntime()) return null;
-  const { invoke } = await import('@tauri-apps/api/core');
+  const invoke = await getTauriInvoke();
   const payload =
     params.bytes.byteOffset === 0 && params.bytes.byteLength === params.bytes.buffer.byteLength
       ? params.bytes
@@ -2966,7 +3197,7 @@ export async function readNativeLayerBoundsRgba(
   docId?: string | null
 ): Promise<{ x: number; y: number; width: number; height: number; rgba: Uint8ClampedArray<ArrayBuffer> } | null> {
   if (!isTauriDesktopRuntime()) return null;
-  const { invoke } = await import('@tauri-apps/api/core');
+  const invoke = await getTauriInvoke();
   const raw = await invoke<ArrayBuffer>('native_engine_read_layer_rgba', {
     docId: docId ?? null,
     layerId,
@@ -2988,7 +3219,7 @@ export async function readNativeLayerMaskRgba(
   docId?: string | null
 ): Promise<{ width: number; height: number; defaultColor: number; rgba: Uint8ClampedArray<ArrayBuffer> } | null> {
   if (!isTauriDesktopRuntime()) return null;
-  const { invoke } = await import('@tauri-apps/api/core');
+  const invoke = await getTauriInvoke();
   const raw = await invoke<ArrayBuffer>('native_engine_read_layer_mask_rgba', {
     docId: docId ?? null,
     layerId,

@@ -451,6 +451,7 @@ export const StraightRulerOverlay: React.FC<StraightRulerOverlayProps> = ({
           <div
             ref={moveHandleRef}
             data-testid="straight-ruler-move-handle"
+            data-native-occluder="true"
             onPointerDown={(e) => startHandleDrag('move', e)}
             title={t('Drag to move ruler')}
             className="absolute top-0 left-0 pointer-events-auto cursor-move group"
@@ -463,6 +464,7 @@ export const StraightRulerOverlay: React.FC<StraightRulerOverlayProps> = ({
           <div
             ref={rotLeftHandleRef}
             data-testid="straight-ruler-rotate-left"
+            data-native-occluder="true"
             onPointerDown={(e) => startHandleDrag('rotate-left', e)}
             title={t('Drag to rotate ruler (hold Shift for 15° snap)')}
             className="absolute top-0 left-0 pointer-events-auto cursor-grab active:cursor-grabbing group"
@@ -475,6 +477,7 @@ export const StraightRulerOverlay: React.FC<StraightRulerOverlayProps> = ({
           <div
             ref={rotRightHandleRef}
             data-testid="straight-ruler-rotate-right"
+            data-native-occluder="true"
             onPointerDown={(e) => startHandleDrag('rotate-right', e)}
             title={t('Drag to rotate ruler (hold Shift for 15° snap)')}
             className="absolute top-0 left-0 pointer-events-auto cursor-grab active:cursor-grabbing group"
@@ -489,6 +492,7 @@ export const StraightRulerOverlay: React.FC<StraightRulerOverlayProps> = ({
       {/* Compact Top-Center Ruler Control Pill */}
       <div
         data-testid="straight-ruler-controls"
+        data-native-occluder="true"
         onPointerDown={(e) => e.stopPropagation()}
         onWheel={(e) => {
           if (ruler.locked) return;

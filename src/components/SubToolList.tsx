@@ -1149,10 +1149,11 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
         );
       }
       if (builtin) {
-        if (builtin.staticTips && builtin.staticTips.length > 0) {
+        const firstStaticTip = Array.isArray(builtin.staticTips) ? builtin.staticTips[0] : undefined;
+        if (firstStaticTip?.assetPath) {
           return (
             <img
-              src={resolveStaticBrushAssetUrl(builtin.staticTips[0].assetPath)}
+              src={resolveStaticBrushAssetUrl(firstStaticTip.assetPath)}
               alt=""
               draggable={false}
               className={`${sizeClass} object-contain shrink-0 pointer-events-none ${

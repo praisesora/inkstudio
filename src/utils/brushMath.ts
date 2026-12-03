@@ -139,14 +139,30 @@ const curveStringCache = new Map<string, Float32Array>();
 const MAX_STRING_CURVE_CACHE = 128;
 
 export function getCompiledCurveLut(curve?: readonly [number, number][]): Float32Array | null {
-  if (!curve || curve.length === 0) return null;
+  if (!Array.isArray(curve) || curve.length === 0) return null;
 
   const weakHit = curveWeakCache.get(curve);
   if (weakHit) return weakHit;
 
-  let key = '';
+  const validPts: [number, number][] = [];
   for (let i = 0; i < curve.length; i++) {
-    key += `${curve[i][0].toFixed(4)},${curve[i][1].toFixed(4)};`;
+    const p = curve[i];
+    if (
+      Array.isArray(p) &&
+      p.length >= 2 &&
+      typeof p[0] === 'number' &&
+      typeof p[1] === 'number' &&
+      Number.isFinite(p[0]) &&
+      Number.isFinite(p[1])
+    ) {
+      validPts.push([p[0], p[1]]);
+    }
+  }
+  if (validPts.length === 0) return null;
+
+  let key = '';
+  for (let i = 0; i < validPts.length; i++) {
+    key += `${validPts[i][0].toFixed(4)},${validPts[i][1].toFixed(4)};`;
   }
   const strHit = curveStringCache.get(key);
   if (strHit) {
@@ -155,7 +171,7 @@ export function getCompiledCurveLut(curve?: readonly [number, number][]): Float3
   }
 
   const lut = new Float32Array(LUT_SIZE);
-  const pts = curve.slice().sort((a, b) => a[0] - b[0]);
+  const pts = validPts.slice().sort((a, b) => a[0] - b[0]);
   const dedup: [number, number][] = [pts[0]];
   for (let i = 1; i < pts.length; i++) {
     if (pts[i][0] - dedup[dedup.length - 1][0] > 1e-5) {
@@ -275,8 +291,8 @@ export function getCompiledCurveLut(curve?: readonly [number, number][]): Float3
 }
 
 export function evaluateFastSpline(x: number, curve?: readonly [number, number][]): number {
-  const clamped = x <= 0 ? 0 : x >= 1 ? 1 : x;
-  if (!curve || curve.length === 0) return clamped;
+  const clamped = !Number.isFinite(x) ? 0 : x <= 0 ? 0 : x >= 1 ? 1 : x;
+  if (!Array.isArray(curve) || curve.length === 0) return clamped;
   const lut = getCompiledCurveLut(curve);
   if (!lut) return clamped;
 

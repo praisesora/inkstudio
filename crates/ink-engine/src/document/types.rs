@@ -482,6 +482,18 @@ impl LayerNodeMeta {
     }
 }
 
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
+fn default_doc_tone_frequency() -> f32 {
+    60.0
+}
+
 /// Partial property update sent from React layer panel / sliders to Rust.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -494,6 +506,7 @@ pub struct LayerPropsPatch {
     pub alpha_locked: Option<bool>,
     pub clipped: Option<bool>,
     pub collapsed: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub parent_id: Option<Option<LayerId>>,
     pub is_reference: Option<bool>,
     pub color_label: Option<LayerColorLabel>,
@@ -536,6 +549,8 @@ pub struct DocumentMetaSnapshot {
     pub name: String,
     pub dimensions: CanvasDimensions,
     pub color_mode: CanvasColorMode,
+    #[serde(default = "default_doc_tone_frequency")]
+    pub default_tone_frequency: f32,
     pub layers: Vec<LayerNodeMeta>,
     pub active_layer_id: Option<LayerId>,
     pub history: HistoryStateSnapshot,

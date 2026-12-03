@@ -30,19 +30,20 @@ export async function exportNativeWebtoonChapterZip(
   totalHeight: number,
   options: WebtoonSliceOptions = {}
 ): Promise<Uint8Array> {
-  const sliceHeight = options.sliceHeight || 1280;
+  const safeTotalWidth = Math.max(1, Math.round(totalWidth) || 1);
+  const safeTotalHeight = Math.max(1, Math.round(totalHeight) || 1);
+  const sliceHeight = Math.max(1, Math.round(options.sliceHeight || 1280));
   const format = options.format || 'jpg';
   const quality = options.quality ?? 0.92;
   const filePrefix = options.filePrefix || 'slice_';
   const ext = format === 'jpg' ? 'jpg' : 'png';
-  const sliceWidth = options.sliceWidth || totalWidth;
-  const totalSlices = Math.max(1, Math.ceil(totalHeight / sliceHeight));
+  const totalSlices = Math.max(1, Math.ceil(safeTotalHeight / sliceHeight));
 
   const zipFiles: Record<string, Uint8Array> = {};
 
   for (let i = 0; i < totalSlices; i++) {
     const srcY = i * sliceHeight;
-    const currentSliceH = Math.min(sliceHeight, totalHeight - srcY);
+    const currentSliceH = Math.max(1, Math.min(sliceHeight, safeTotalHeight - srcY));
 
     const bytes = await exportNativeDocumentImage({
       docId: docId ?? null,
@@ -52,7 +53,7 @@ export async function exportNativeWebtoonChapterZip(
         region: {
           x: 0,
           y: srcY,
-          width: sliceWidth,
+          width: safeTotalWidth,
           height: currentSliceH,
         },
         fillWhiteBackground: format === 'jpg',

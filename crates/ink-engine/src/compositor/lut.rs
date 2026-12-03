@@ -453,10 +453,13 @@ pub fn build_adjustment_lut_rgba8(adj: &ParsedAdjustment) -> (u32, [u8; 1024]) {
     }
 }
 
+static NEXT_LUT_VIEW_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// GPU 256×1 `Rgba8Unorm` LUT texture cache keyed per adjustment layer ID & content hash.
 pub struct CachedLutEntry {
     pub texture: wgpu::Texture,
     pub view: wgpu::TextureView,
+    pub view_id: u64,
     pub hash: u64,
     pub adj_mode: u32,
 }
@@ -505,6 +508,7 @@ impl AdjustmentLutCache {
                 CachedLutEntry {
                     texture,
                     view,
+                    view_id: NEXT_LUT_VIEW_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                     hash: u64::MAX,
                     adj_mode: 0,
                 },
@@ -541,6 +545,10 @@ impl AdjustmentLutCache {
 
     pub fn get_view(&self, layer_id: &str) -> Option<&wgpu::TextureView> {
         self.entries.get(layer_id).map(|e| &e.view)
+    }
+
+    pub fn get_view_with_id(&self, layer_id: &str) -> Option<(&wgpu::TextureView, u64)> {
+        self.entries.get(layer_id).map(|e| (&e.view, e.view_id))
     }
 
     pub fn retain_layers(&mut self, valid_ids: &std::collections::HashSet<&str>) {

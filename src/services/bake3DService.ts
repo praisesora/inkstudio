@@ -381,64 +381,65 @@ export async function bake3DToRasterLayer(options: Bake3DOptions): Promise<Bake3
     }
   }
 
-  // Clamp & verify offscreen renderer size against GPU + Chromium DrawingBuffer limits
-  configureSafeBakeRendererSize(offscreenRenderer, targetWidth, targetHeight);
-  offscreenRenderer.setClearColor(0x000000, 0);
-  if (activeRenderer && 'toneMapping' in activeRenderer && 'toneMapping' in offscreenRenderer) {
-    offscreenRenderer.toneMapping = activeRenderer.toneMapping;
-    offscreenRenderer.toneMappingExposure = activeRenderer.toneMappingExposure;
-  }
-  if (offscreenRenderer.shadowMap && activeRenderer?.shadowMap) {
-    offscreenRenderer.shadowMap.enabled = activeRenderer.shadowMap.enabled;
-    offscreenRenderer.shadowMap.type = activeRenderer.shadowMap.type;
-  }
+  let rasterCanvas: HTMLCanvasElement;
+  let dataUrl: string;
+  try {
+    // Clamp & verify offscreen renderer size against GPU + Chromium DrawingBuffer limits
+    configureSafeBakeRendererSize(offscreenRenderer, targetWidth, targetHeight);
+    offscreenRenderer.setClearColor(0x000000, 0);
+    if (activeRenderer && 'toneMapping' in activeRenderer && 'toneMapping' in offscreenRenderer) {
+      offscreenRenderer.toneMapping = activeRenderer.toneMapping;
+      offscreenRenderer.toneMappingExposure = activeRenderer.toneMappingExposure;
+    }
+    if (offscreenRenderer.shadowMap && activeRenderer?.shadowMap) {
+      offscreenRenderer.shadowMap.enabled = activeRenderer.shadowMap.enabled;
+      offscreenRenderer.shadowMap.type = activeRenderer.shadowMap.type;
+    }
 
-  // Synchronize camera projection aspect ratio & world matrix with document geometry
-  if (typeof camera.updateMatrixWorld === 'function') {
-    camera.updateMatrixWorld(true);
-  }
-  const renderCamera = camera.clone();
-  if ('aspect' in renderCamera) {
-    (renderCamera as THREE.PerspectiveCamera).aspect = targetWidth / targetHeight;
-    (renderCamera as THREE.PerspectiveCamera).updateProjectionMatrix();
-  } else if ('left' in renderCamera) {
-    (renderCamera as THREE.OrthographicCamera).updateProjectionMatrix();
-  }
-  if (typeof renderCamera.updateMatrixWorld === 'function') {
-    renderCamera.updateMatrixWorld(true);
-  }
+    // Synchronize camera projection aspect ratio & world matrix with document geometry
+    if (typeof camera.updateMatrixWorld === 'function') {
+      camera.updateMatrixWorld(true);
+    }
+    const renderCamera = camera.clone();
+    if ('aspect' in renderCamera) {
+      (renderCamera as THREE.PerspectiveCamera).aspect = targetWidth / targetHeight;
+      (renderCamera as THREE.PerspectiveCamera).updateProjectionMatrix();
+    } else if ('left' in renderCamera) {
+      (renderCamera as THREE.OrthographicCamera).updateProjectionMatrix();
+    }
+    if (typeof renderCamera.updateMatrixWorld === 'function') {
+      renderCamera.updateMatrixWorld(true);
+    }
 
-  offscreenRenderer.render(scene, renderCamera);
+    offscreenRenderer.render(scene, renderCamera);
 
-  // 2. Transfer WebGL frame buffer to standard 2D document layer
-  const rasterCanvas = document.createElement('canvas');
-  rasterCanvas.width = targetWidth;
-  rasterCanvas.height = targetHeight;
+    // 2. Transfer WebGL frame buffer to standard 2D document layer
+    rasterCanvas = document.createElement('canvas');
+    rasterCanvas.width = targetWidth;
+    rasterCanvas.height = targetHeight;
 
-  const ctx = rasterCanvas.getContext('2d', { willReadFrequently: false });
-  if (!ctx) {
-    if (!reusedActiveRenderer) {
+    const ctx = rasterCanvas.getContext('2d', { willReadFrequently: false });
+    if (!ctx) {
+      throw new Error(t('Unable to create 2D canvas context for 3D rasterization'));
+    }
+
+    ctx.drawImage(offscreenRenderer.domElement, 0, 0, targetWidth, targetHeight);
+    dataUrl = rasterCanvas.toDataURL('image/png');
+  } finally {
+    // 3. Memory Cleanup: Free offscreen WebGL context; preserve live scene if disposeOnComplete=false
+    if (disposeOnComplete) {
+      disposeThreeResources(scene, offscreenRenderer);
+      if (activeRenderer && !reusedActiveRenderer) {
+        disposeThreeResources(null, activeRenderer);
+      }
+    } else if (reusedActiveRenderer) {
+      offscreenRenderer.setPixelRatio(savedActivePixelRatio);
+      if (savedActiveSize.x > 0 && savedActiveSize.y > 0) {
+        offscreenRenderer.setSize(savedActiveSize.x, savedActiveSize.y, false);
+      }
+    } else {
       disposeThreeResources(null, offscreenRenderer);
     }
-    throw new Error(t('Unable to create 2D canvas context for 3D rasterization'));
-  }
-
-  ctx.drawImage(offscreenRenderer.domElement, 0, 0, targetWidth, targetHeight);
-  const dataUrl = rasterCanvas.toDataURL('image/png');
-
-  // 3. Memory Cleanup: Free offscreen WebGL context; preserve live scene if disposeOnComplete=false
-  if (disposeOnComplete) {
-    disposeThreeResources(scene, offscreenRenderer);
-    if (activeRenderer && !reusedActiveRenderer) {
-      disposeThreeResources(null, activeRenderer);
-    }
-  } else if (reusedActiveRenderer) {
-    offscreenRenderer.setPixelRatio(savedActivePixelRatio);
-    if (savedActiveSize.x > 0 && savedActiveSize.y > 0) {
-      offscreenRenderer.setSize(savedActiveSize.x, savedActiveSize.y, false);
-    }
-  } else {
-    disposeThreeResources(null, offscreenRenderer);
   }
 
   // 4. Construct standard document raster layer
@@ -770,106 +771,154 @@ export async function bake3DToLineAndTone(options: Bake3DLTOptions): Promise<Bak
     type: THREE.UnsignedByteType,
   });
 
+  let lineTarget: THREE.WebGLRenderTarget | null = null;
+  let quadGeo: THREE.PlaneGeometry | null = null;
+  let sobelMaterial: THREE.ShaderMaterial | null = null;
+  let displayMaterial: THREE.ShaderMaterial | null = null;
+  let lineCanvas!: HTMLCanvasElement;
+  let diffData!: Uint8ClampedArray;
+
   try {
-    for (const mesh of savedMaterials.keys()) {
-      mesh.material = normalMat;
+    try {
+      for (const mesh of savedMaterials.keys()) {
+        mesh.material = normalMat;
+      }
+
+      offscreenRenderer.setRenderTarget(targetA);
+      offscreenRenderer.clear();
+      offscreenRenderer.render(scene, renderCamera);
+
+      // 2. Offscreen Render Target B: Diffuse Lighting Buffer
+      for (const [mesh, origMat] of savedMaterials.entries()) {
+        mesh.material = origMat;
+      }
+
+      offscreenRenderer.setRenderTarget(targetB);
+      offscreenRenderer.clear();
+      offscreenRenderer.render(scene, renderCamera);
+    } finally {
+      for (const [mesh, origMat] of savedMaterials.entries()) {
+        mesh.material = origMat;
+      }
+      for (const helper of hiddenHelpers) {
+        helper.visible = true;
+      }
     }
 
-    offscreenRenderer.setRenderTarget(targetA);
-    offscreenRenderer.clear();
-    offscreenRenderer.render(scene, renderCamera);
+    // 3. GLSL Fragment Sobel Edge Detection Pass over Target A (Normals + Depth)
+    lineTarget = new THREE.WebGLRenderTarget(renderWidth, renderHeight, {
+      minFilter: THREE.NearestFilter,
+      magFilter: THREE.NearestFilter,
+      format: THREE.RGBAFormat,
+      type: THREE.UnsignedByteType,
+    });
 
-    // 2. Offscreen Render Target B: Diffuse Lighting Buffer
-    for (const [mesh, origMat] of savedMaterials.entries()) {
-      mesh.material = origMat;
+    const postScene = new THREE.Scene();
+    const postCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+    quadGeo = new THREE.PlaneGeometry(2, 2);
+
+    sobelMaterial = new THREE.ShaderMaterial({
+      vertexShader: sobelVertexShader,
+      fragmentShader: sobelFragmentShader,
+      uniforms: {
+        tNormal: { value: targetA.texture },
+        tDepth: { value: targetA.depthTexture },
+        uResolution: { value: new THREE.Vector2(renderWidth, renderHeight) },
+        uThreshold: { value: lineThreshold },
+        uLineWidth: { value: lineWidth },
+        uCameraNear: { value: cameraNear },
+        uCameraFar: { value: cameraFar },
+        uIsPerspective: { value: isPerspective },
+        uAntiAliasing: { value: antiAliasing ? 1 : 0 },
+      },
+      depthTest: false,
+      depthWrite: false,
+      transparent: true,
+    });
+
+    const sobelQuad = new THREE.Mesh(quadGeo, sobelMaterial);
+    postScene.add(sobelQuad);
+
+    offscreenRenderer.setRenderTarget(lineTarget);
+    offscreenRenderer.clear();
+    offscreenRenderer.render(postScene, postCamera);
+
+    // Transfer rendered line target to lineCanvas at target document dimensions
+    lineCanvas = document.createElement('canvas');
+    lineCanvas.width = targetWidth;
+    lineCanvas.height = targetHeight;
+    const lineCtx = lineCanvas.getContext('2d', { willReadFrequently: true });
+    if (!lineCtx) {
+      throw new Error(t('Unable to create 2D canvas context for 3D rasterization'));
     }
 
-    offscreenRenderer.setRenderTarget(targetB);
+    displayMaterial = new THREE.ShaderMaterial({
+      vertexShader: displayVertexShader,
+      fragmentShader: displayFragmentShader,
+      uniforms: { tSource: { value: lineTarget.texture } },
+      depthTest: false,
+      depthWrite: false,
+      transparent: true,
+    });
+    sobelQuad.material = displayMaterial;
+
+    offscreenRenderer.setRenderTarget(null);
     offscreenRenderer.clear();
-    offscreenRenderer.render(scene, renderCamera);
+    offscreenRenderer.render(postScene, postCamera);
+    lineCtx.imageSmoothingEnabled = false;
+    lineCtx.drawImage(offscreenRenderer.domElement, 0, 0, targetWidth, targetHeight);
+
+    // 4. Capture Diffuse Lighting Buffer for Shadow Tier Posterization
+    displayMaterial.uniforms.tSource.value = targetB.texture;
+    offscreenRenderer.setRenderTarget(null);
+    offscreenRenderer.clear();
+    offscreenRenderer.render(postScene, postCamera);
+
+    const diffuseCanvas = document.createElement('canvas');
+    diffuseCanvas.width = renderWidth;
+    diffuseCanvas.height = renderHeight;
+    const diffCtx = diffuseCanvas.getContext('2d', { willReadFrequently: true });
+    if (!diffCtx) {
+      throw new Error(t('Unable to create 2D canvas context for 3D rasterization'));
+    }
+    diffCtx.imageSmoothingEnabled = false;
+    diffCtx.drawImage(offscreenRenderer.domElement, 0, 0, renderWidth, renderHeight);
+    const diffImageData = diffCtx.getImageData(0, 0, renderWidth, renderHeight);
+    diffData = diffImageData.data;
   } finally {
-    for (const [mesh, origMat] of savedMaterials.entries()) {
-      mesh.material = origMat;
-    }
-    for (const helper of hiddenHelpers) {
-      helper.visible = true;
+    // Immediate Cleanup of Offscreen WebGL Resources even if rendering/readback throws
+    normalMat.dispose();
+    quadGeo?.dispose();
+    sobelMaterial?.dispose();
+    displayMaterial?.dispose();
+    targetA.texture.dispose();
+    targetA.depthTexture?.dispose();
+    targetA.dispose();
+    targetB.texture.dispose();
+    targetB.dispose();
+    lineTarget?.texture.dispose();
+    lineTarget?.dispose();
+
+    if (effectiveDisposeOnComplete) {
+      disposeThreeResources(scene, offscreenRenderer);
+      if (activeRenderer && !reusedActiveRenderer) {
+        disposeThreeResources(null, activeRenderer);
+      }
+    } else if (reusedActiveRenderer) {
+      offscreenRenderer.setRenderTarget(null);
+      offscreenRenderer.setPixelRatio(savedActivePixelRatio);
+      if (savedActiveSize.x > 0 && savedActiveSize.y > 0) {
+        offscreenRenderer.setSize(savedActiveSize.x, savedActiveSize.y, false);
+      }
+    } else {
+      try {
+        if (typeof offscreenRenderer.forceContextLoss === 'function') {
+          offscreenRenderer.forceContextLoss();
+        }
+      } catch {}
+      offscreenRenderer.dispose();
     }
   }
-
-  // 3. GLSL Fragment Sobel Edge Detection Pass over Target A (Normals + Depth)
-  const lineTarget = new THREE.WebGLRenderTarget(renderWidth, renderHeight, {
-    minFilter: THREE.NearestFilter,
-    magFilter: THREE.NearestFilter,
-    format: THREE.RGBAFormat,
-    type: THREE.UnsignedByteType,
-  });
-
-  const postScene = new THREE.Scene();
-  const postCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
-  const quadGeo = new THREE.PlaneGeometry(2, 2);
-
-  const sobelMaterial = new THREE.ShaderMaterial({
-    vertexShader: sobelVertexShader,
-    fragmentShader: sobelFragmentShader,
-    uniforms: {
-      tNormal: { value: targetA.texture },
-      tDepth: { value: targetA.depthTexture },
-      uResolution: { value: new THREE.Vector2(renderWidth, renderHeight) },
-      uThreshold: { value: lineThreshold },
-      uLineWidth: { value: lineWidth },
-      uCameraNear: { value: cameraNear },
-      uCameraFar: { value: cameraFar },
-      uIsPerspective: { value: isPerspective },
-      uAntiAliasing: { value: antiAliasing ? 1 : 0 },
-    },
-    depthTest: false,
-    depthWrite: false,
-    transparent: true,
-  });
-
-  const sobelQuad = new THREE.Mesh(quadGeo, sobelMaterial);
-  postScene.add(sobelQuad);
-
-  offscreenRenderer.setRenderTarget(lineTarget);
-  offscreenRenderer.clear();
-  offscreenRenderer.render(postScene, postCamera);
-
-  // Transfer rendered line target to lineCanvas at target document dimensions
-  const lineCanvas = document.createElement('canvas');
-  lineCanvas.width = targetWidth;
-  lineCanvas.height = targetHeight;
-  const lineCtx = lineCanvas.getContext('2d', { willReadFrequently: true })!;
-
-  const displayMaterial = new THREE.ShaderMaterial({
-    vertexShader: displayVertexShader,
-    fragmentShader: displayFragmentShader,
-    uniforms: { tSource: { value: lineTarget.texture } },
-    depthTest: false,
-    depthWrite: false,
-    transparent: true,
-  });
-  sobelQuad.material = displayMaterial;
-
-  offscreenRenderer.setRenderTarget(null);
-  offscreenRenderer.clear();
-  offscreenRenderer.render(postScene, postCamera);
-  lineCtx.imageSmoothingEnabled = false;
-  lineCtx.drawImage(offscreenRenderer.domElement, 0, 0, targetWidth, targetHeight);
-
-  // 4. Capture Diffuse Lighting Buffer for Shadow Tier Posterization
-  displayMaterial.uniforms.tSource.value = targetB.texture;
-  offscreenRenderer.setRenderTarget(null);
-  offscreenRenderer.clear();
-  offscreenRenderer.render(postScene, postCamera);
-
-  const diffuseCanvas = document.createElement('canvas');
-  diffuseCanvas.width = renderWidth;
-  diffuseCanvas.height = renderHeight;
-  const diffCtx = diffuseCanvas.getContext('2d', { willReadFrequently: true })!;
-  diffCtx.imageSmoothingEnabled = false;
-  diffCtx.drawImage(offscreenRenderer.domElement, 0, 0, renderWidth, renderHeight);
-  const diffImageData = diffCtx.getImageData(0, 0, renderWidth, renderHeight);
-  const diffData = diffImageData.data;
 
   // Group Folder Name Resolution
   const rawModelName = modelName || baseLayerName || 'Model';
@@ -1099,39 +1148,6 @@ export async function bake3DToLineAndTone(options: Bake3DLTOptions): Promise<Bak
     collapsed: false,
     parentId: null,
   };
-
-  // 8. Immediate Cleanup of Offscreen WebGL Resources
-  normalMat.dispose();
-  quadGeo.dispose();
-  sobelMaterial.dispose();
-  displayMaterial.dispose();
-  targetA.texture.dispose();
-  targetA.depthTexture?.dispose();
-  targetA.dispose();
-  targetB.texture.dispose();
-  targetB.dispose();
-  lineTarget.texture.dispose();
-  lineTarget.dispose();
-
-  if (effectiveDisposeOnComplete) {
-    disposeThreeResources(scene, offscreenRenderer);
-    if (activeRenderer && !reusedActiveRenderer) {
-      disposeThreeResources(null, activeRenderer);
-    }
-  } else if (reusedActiveRenderer) {
-    offscreenRenderer.setRenderTarget(null);
-    offscreenRenderer.setPixelRatio(savedActivePixelRatio);
-    if (savedActiveSize.x > 0 && savedActiveSize.y > 0) {
-      offscreenRenderer.setSize(savedActiveSize.x, savedActiveSize.y, false);
-    }
-  } else {
-    try {
-      if (typeof offscreenRenderer.forceContextLoss === 'function') {
-        offscreenRenderer.forceContextLoss();
-      }
-    } catch {}
-    offscreenRenderer.dispose();
-  }
 
   // Render and Stack Hierarchy:
   // Folder containing: 3D Outline on top, then Deep shadow tones below, then Light shadow tone

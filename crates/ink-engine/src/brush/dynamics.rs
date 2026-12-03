@@ -112,10 +112,10 @@ impl CompiledSensorLuts {
     }
 }
 
-/// Evaluates a multi-axis [`CspSensorConfig`] returning a combined multiplier in `[0.0, 1.0]`.
+/// Evaluates a multi-axis [`CspSensorConfig`] returning a combined multiplier.
 ///
-/// Exact parity with `BrushEngine.ts` `evaluateCspSensor`:
-/// Each active channel computes `min + (1 - min) * curved_input` and multiplies cleanly.
+/// Supports CSP `tilt_min..tilt_max` enlargement ceilings (e.g. `tilt_min: 1.0, tilt_max: 1.5`
+/// for pen tilt swell on G-Pen, Real G-Pen, Rough Pen, and Sumi Brush Pen).
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_csp_sensor(
     sensor: &CspSensorConfig,
@@ -126,9 +126,33 @@ pub fn evaluate_csp_sensor(
     arc_distance_doc: f32,
     rand_01: f32,
 ) -> f32 {
-    let mut factor = 1.0f32;
+    evaluate_csp_sensor_channels(
+        sensor,
+        luts,
+        pressure,
+        tilt_mag,
+        velocity_doc_per_ms,
+        arc_distance_doc,
+        rand_01,
+        false,
+    )
+}
 
-    if sensor.use_pressure {
+#[allow(clippy::too_many_arguments)]
+fn evaluate_csp_sensor_channels(
+    sensor: &CspSensorConfig,
+    luts: Option<&CompiledSensorLuts>,
+    pressure: f32,
+    tilt_mag: f32,
+    velocity_doc_per_ms: f32,
+    arc_distance_doc: f32,
+    rand_01: f32,
+    skip_pressure: bool,
+) -> f32 {
+    let mut factor = 1.0f32;
+    let mut max_cap = 1.0f32;
+
+    if !skip_pressure && sensor.use_pressure {
         let raw = pressure.clamp(0.0, 1.0);
         let mapped = luts
             .and_then(|l| l.pressure_lut.as_ref())
@@ -144,8 +168,14 @@ pub fn evaluate_csp_sensor(
             .and_then(|l| l.tilt_lut.as_ref())
             .map(|lut| lut.evaluate(raw))
             .unwrap_or(raw);
-        let lo = sensor.tilt_min.clamp(0.0, 1.0);
-        factor *= lo + (1.0 - lo) * mapped;
+        let lo = sensor.tilt_min.clamp(0.0, 10.0);
+        let hi = if sensor.tilt_max > 0.0 {
+            sensor.tilt_max.clamp(lo, 10.0)
+        } else {
+            1.0f32.max(lo)
+        };
+        factor *= lo + (hi - lo) * mapped;
+        max_cap = max_cap.max(hi);
     }
 
     if sensor.use_velocity {
@@ -177,7 +207,7 @@ pub fn evaluate_csp_sensor(
         factor *= lo + (1.0 - lo) * raw;
     }
 
-    factor.clamp(0.0, 1.0)
+    factor.clamp(0.0, max_cap)
 }
 
 /// Computes stamp half-extents `(half_w, half_h)` preserving tip natural aspect ratio
@@ -571,16 +601,19 @@ impl StrokeDabEmitter {
         exit_vel: f64,
         out: &mut Vec<GpuBrushDab>,
     ) {
-        let base_spacing = self.config.spacing.clamp(0.02, 4.0);
-        let thickness = self.config.thickness.clamp(0.10, 1.0);
-        let thickness_vert = self.config.thickness_vertical;
+        let config = &self.config;
+        let base_spacing = config.spacing.clamp(0.02, 4.0);
+        let thickness = config.thickness.clamp(0.10, 1.0);
+        let thickness_vert = config.thickness_vertical;
         let tip_aspect = self.tip_aspect;
-        let base_angle_deg = self.config.custom_tip_angle;
-        let angle_mode = self.config.custom_tip_angle_dynamics;
-        let interval_sensor = self.config.interval_sensor.clone();
-        let interval_luts = self.interval_luts.clone();
-        let use_tilt = self.config.use_tilt;
-        let tilt_scale = self.config.tilt_scale.clamp(0.2, 4.0);
+        let base_angle_deg = config.custom_tip_angle;
+        let angle_mode = config.custom_tip_angle_dynamics;
+        let interval_sensor = config.interval_sensor.as_ref();
+        let interval_luts = &self.interval_luts;
+        let use_tilt = config.use_tilt
+            || interval_sensor.is_some_and(|s| s.use_tilt)
+            || config.size_sensor.as_ref().is_some_and(|s| s.use_tilt);
+        let tilt_scale = config.tilt_scale.clamp(0.2, 4.0);
         let current_arc = self.resampler.total_arc_length;
 
         let samples = self.resampler.resample_segment(seg, |pt, angle_rad| {
@@ -597,11 +630,11 @@ impl StrokeDabEmitter {
                 }
                 _ => (base_angle_deg as f64).to_radians(),
             };
-            let interval_mult = if let Some(ref isen) = interval_sensor {
+            let interval_mult = if let Some(isen) = interval_sensor {
                 if isen.is_any_enabled() {
                     evaluate_csp_sensor(
                         isen,
-                        Some(&interval_luts),
+                        Some(interval_luts),
                         pt.pressure,
                         tilt_mag,
                         pt.velocity as f32,
@@ -641,7 +674,13 @@ impl StrokeDabEmitter {
         exit_vel: f64,
         out: &mut Vec<GpuBrushDab>,
     ) {
-        let tilt_mag = if self.config.use_tilt {
+        let any_tilt = self.config.use_tilt
+            || self.config.size_sensor.as_ref().is_some_and(|s| s.use_tilt)
+            || self.config.opacity_sensor.as_ref().is_some_and(|s| s.use_tilt)
+            || self.config.density_sensor.as_ref().is_some_and(|s| s.use_tilt)
+            || self.config.thickness_sensor.as_ref().is_some_and(|s| s.use_tilt)
+            || self.config.texture_density_sensor.as_ref().is_some_and(|s| s.use_tilt);
+        let tilt_mag = if any_tilt {
             compute_csp_tilt_magnitude(pt.tilt_x, pt.tilt_y)
         } else {
             0.0
@@ -657,29 +696,23 @@ impl StrokeDabEmitter {
             .map(|t| evaluate_csp_taper_factors(t, arc_dist, total_length, exit_vel))
             .unwrap_or_default();
 
-        // 2. Size sensor + tilt spread + taper
+        // 2. Size sensor + tilt spread + taper (borrowed by reference — ZERO per-dab clone!)
         let mut diameter = pt.width.max(0.2);
         if let Some(ref ss) = self.config.size_sensor {
-            if ss.is_any_enabled() {
-                // Note: pt.width already incorporated primary brush pressure curve if use_pressure=true;
-                // apply non-pressure channels (tilt, velocity, random, distance) plus sensor pressure when pressure was disabled
-                let mut non_p = ss.clone();
-                if self.config.use_pressure {
-                    non_p.use_pressure = false;
-                }
-                if non_p.is_any_enabled() {
-                    let r = self.rng.next_f32();
-                    let mult = evaluate_csp_sensor(
-                        &non_p,
-                        Some(&self.size_luts),
-                        pt.pressure,
-                        tilt_mag,
-                        vel,
-                        arc_f,
-                        r,
-                    );
-                    diameter *= mult;
-                }
+            let skip_pressure = self.config.use_pressure;
+            if ss.is_any_enabled_channels(skip_pressure) {
+                let r = self.rng.next_f32();
+                let mult = evaluate_csp_sensor_channels(
+                    ss,
+                    Some(&self.size_luts),
+                    pt.pressure,
+                    tilt_mag,
+                    vel,
+                    arc_f,
+                    r,
+                    skip_pressure,
+                );
+                diameter *= mult;
             }
         }
         if self.config.use_tilt && tilt_mag > 0.01 {
@@ -768,8 +801,8 @@ impl StrokeDabEmitter {
             stroke_angle_rad
         };
 
-        // 6. Spraying Effect mode (emits radial particle burst within brush diameter)
-        if let Some(spray) = self.config.spray.clone() {
+        // 6. Spraying Effect mode (borrowed by reference — ZERO per-dab clone!)
+        if let Some(ref spray) = self.config.spray {
             if spray.enabled {
                 let spray_radius = (diameter * 0.5).max(1.0);
                 let mut p_count_f = spray.density.clamp(1.0, 20.0);
@@ -859,7 +892,8 @@ impl StrokeDabEmitter {
                         self.rng.next_f32(),
                         self.rng.next_f32(),
                     );
-                    let dab_rgb = self.eval_dab_color();
+                    let dab_rgb =
+                        Self::eval_dab_color_split(&self.config, self.stroke_color, &mut self.rng);
                     let flow_j = 1.0 - self.rng.next_f32() * self.config.dynamics.flow_jitter.clamp(0.0, 0.95);
                     let dab_a = (alpha * flow_j).clamp(0.004, 1.0);
                     self.dab_counter = self.dab_counter.wrapping_add(1);
@@ -978,19 +1012,28 @@ impl StrokeDabEmitter {
 
     #[inline]
     fn eval_dab_color(&mut self) -> [f32; 3] {
-        if self.config.dynamics.color_jitter_enabled && self.config.dynamics.color_jitter_per_dab {
+        Self::eval_dab_color_split(&self.config, self.stroke_color, &mut self.rng)
+    }
+
+    #[inline]
+    fn eval_dab_color_split(
+        config: &NativeBrushConfig,
+        stroke_color: [f32; 3],
+        rng: &mut Xoshiro256StarStar,
+    ) -> [f32; 3] {
+        if config.dynamics.color_jitter_enabled && config.dynamics.color_jitter_per_dab {
             apply_color_dynamics(
-                self.config.fg_color,
-                self.config.bg_color,
-                &self.config.dynamics,
-                self.rng.next_f32(),
-                self.rng.next_signed_f32(),
-                self.rng.next_signed_f32(),
-                self.rng.next_signed_f32(),
-                self.rng.next_signed_f32(),
+                config.fg_color,
+                config.bg_color,
+                &config.dynamics,
+                rng.next_f32(),
+                rng.next_signed_f32(),
+                rng.next_signed_f32(),
+                rng.next_signed_f32(),
+                rng.next_signed_f32(),
             )
         } else {
-            self.stroke_color
+            stroke_color
         }
     }
 }

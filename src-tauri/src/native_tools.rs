@@ -26,7 +26,8 @@ use ink_engine::tiles::{parse_hex_rgba8, RectI32, TileCoord};
 use ink_engine::tools::{
     apply_image_op_to_document, commit_gradient_to_document, commit_shape_to_document,
     compute_layer_histogram, enclose_and_fill_document, flood_fill_document, lasso_fill_document,
-    paint_unfilled_document, pick_color_document, rasterize_bezier_path, rasterize_vector_layer,
+    paint_unfilled_document, pick_color_document_for_layer, rasterize_bezier_path,
+    rasterize_vector_layer,
     recognize_quick_shape, render_gradient_rgba8, render_image_op_preview_rgba, render_shape_rgba8,
     shape_bounds, BezierPathParams, EncloseFillParams, FillOutcome, FilterApplyResult,
     FloodFillParams, GradientCommitResult, GradientParams, ImageOpSpec, LassoFillParams,
@@ -102,7 +103,7 @@ fn notify_after_doc_mutation(app: &tauri::AppHandle, doc_id: &str, dirty_layer_i
 // ============================================================================
 
 #[tauri::command]
-pub fn native_select_rect(
+pub async fn native_select_rect(
     app: tauri::AppHandle,
     doc_id: Option<String>,
     x: i32,
@@ -111,51 +112,65 @@ pub fn native_select_rect(
     height: u32,
     mode: Option<SelectionCombineMode>,
 ) -> Result<SelectionMetaSnapshot, String> {
-    let did = resolve_doc_id(doc_id.as_deref())?;
-    let snap = {
-        let docs = documents_handle();
-        let mut mgr = docs.write();
-        let doc = mgr
-            .get_document_mut(&did)
-            .ok_or_else(|| format!("Document not found: {did}"))?;
-        let s = select_rect(
-            doc,
-            RectI32::new(x, y, width, height),
-            mode.unwrap_or(SelectionCombineMode::Replace),
-        );
-        doc.dirty_for_render = true;
-        s
-    };
+    let (did, snap) = tauri::async_runtime::spawn_blocking(
+        move || -> Result<(String, SelectionMetaSnapshot), String> {
+            let did = resolve_doc_id(doc_id.as_deref())?;
+            let snap = {
+                let docs = documents_handle();
+                let mut mgr = docs.write();
+                let doc = mgr
+                    .get_document_mut(&did)
+                    .ok_or_else(|| format!("Document not found: {did}"))?;
+                let s = select_rect(
+                    doc,
+                    RectI32::new(x, y, width, height),
+                    mode.unwrap_or(SelectionCombineMode::Replace),
+                );
+                doc.dirty_for_render = true;
+                s
+            };
+            Ok((did, snap))
+        },
+    )
+    .await
+    .map_err(|e| format!("Select rect worker failed: {e}"))??;
     native_engine::sync_active_document();
     emit_selection_event(&app, did, &snap);
     Ok(snap)
 }
 
 #[tauri::command]
-pub fn native_select_lasso(
+pub async fn native_select_lasso(
     app: tauri::AppHandle,
     doc_id: Option<String>,
     points: Vec<[f32; 2]>,
     anti_alias: Option<bool>,
     mode: Option<SelectionCombineMode>,
 ) -> Result<SelectionMetaSnapshot, String> {
-    let did = resolve_doc_id(doc_id.as_deref())?;
-    let poly: Vec<(f32, f32)> = points.into_iter().map(|p| (p[0], p[1])).collect();
-    let snap = {
-        let docs = documents_handle();
-        let mut mgr = docs.write();
-        let doc = mgr
-            .get_document_mut(&did)
-            .ok_or_else(|| format!("Document not found: {did}"))?;
-        let s = select_lasso(
-            doc,
-            &poly,
-            anti_alias.unwrap_or(true),
-            mode.unwrap_or(SelectionCombineMode::Replace),
-        );
-        doc.dirty_for_render = true;
-        s
-    };
+    let (did, snap) = tauri::async_runtime::spawn_blocking(
+        move || -> Result<(String, SelectionMetaSnapshot), String> {
+            let did = resolve_doc_id(doc_id.as_deref())?;
+            let poly: Vec<(f32, f32)> = points.into_iter().map(|p| (p[0], p[1])).collect();
+            let snap = {
+                let docs = documents_handle();
+                let mut mgr = docs.write();
+                let doc = mgr
+                    .get_document_mut(&did)
+                    .ok_or_else(|| format!("Document not found: {did}"))?;
+                let s = select_lasso(
+                    doc,
+                    &poly,
+                    anti_alias.unwrap_or(true),
+                    mode.unwrap_or(SelectionCombineMode::Replace),
+                );
+                doc.dirty_for_render = true;
+                s
+            };
+            Ok((did, snap))
+        },
+    )
+    .await
+    .map_err(|e| format!("Select lasso worker failed: {e}"))??;
     native_engine::sync_active_document();
     emit_selection_event(&app, did, &snap);
     Ok(snap)
@@ -174,29 +189,30 @@ pub async fn native_select_magic_wand(
     refer_mode: Option<WandReferMode>,
     mode: Option<SelectionCombineMode>,
 ) -> Result<SelectionMetaSnapshot, String> {
-    let did = resolve_doc_id(doc_id.as_deref())?;
-    let did_clone = did.clone();
-    let snap = tokio::task::spawn_blocking(move || -> Result<SelectionMetaSnapshot, String> {
-        let docs = documents_handle();
-        let mut mgr = docs.write();
-        let scratch = std::sync::Arc::clone(mgr.scratch_backend());
-        let doc = mgr
-            .get_document_mut(&did_clone)
-            .ok_or_else(|| format!("Document not found: {did_clone}"))?;
-        let s = select_magic_wand(
-            doc,
-            x,
-            y,
-            tolerance.unwrap_or(32.0),
-            contiguous.unwrap_or(true),
-            anti_alias.unwrap_or(true),
-            refer_mode.unwrap_or(WandReferMode::Active),
-            mode.unwrap_or(SelectionCombineMode::Replace),
-            Some(scratch.as_ref()),
-        )?;
-        doc.dirty_for_render = true;
-        Ok(s)
-    })
+    let (did, snap) = tauri::async_runtime::spawn_blocking(
+        move || -> Result<(String, SelectionMetaSnapshot), String> {
+            let did = resolve_doc_id(doc_id.as_deref())?;
+            let docs = documents_handle();
+            let mut mgr = docs.write();
+            let scratch = std::sync::Arc::clone(mgr.scratch_backend());
+            let doc = mgr
+                .get_document_mut(&did)
+                .ok_or_else(|| format!("Document not found: {did}"))?;
+            let s = select_magic_wand(
+                doc,
+                x,
+                y,
+                tolerance.unwrap_or(32.0),
+                contiguous.unwrap_or(true),
+                anti_alias.unwrap_or(true),
+                refer_mode.unwrap_or(WandReferMode::Active),
+                mode.unwrap_or(SelectionCombineMode::Replace),
+                Some(scratch.as_ref()),
+            )?;
+            doc.dirty_for_render = true;
+            Ok((did, s))
+        },
+    )
     .await
     .map_err(|e| format!("Magic wand worker failed: {e}"))??;
     native_engine::sync_active_document();
@@ -205,86 +221,106 @@ pub async fn native_select_magic_wand(
 }
 
 #[tauri::command]
-pub fn native_select_all(
+pub async fn native_select_all(
     app: tauri::AppHandle,
     doc_id: Option<String>,
 ) -> Result<SelectionMetaSnapshot, String> {
-    let did = resolve_doc_id(doc_id.as_deref())?;
-    let snap = {
-        let docs = documents_handle();
-        let mut mgr = docs.write();
-        let doc = mgr
-            .get_document_mut(&did)
-            .ok_or_else(|| format!("Document not found: {did}"))?;
-        let sel = SparseSelectionMask::new_all(doc.dimensions.width, doc.dimensions.height);
-        let s = sel.snapshot_meta();
-        doc.selection = Some(sel);
-        doc.dirty_for_render = true;
-        s
-    };
+    let (did, snap) = tauri::async_runtime::spawn_blocking(
+        move || -> Result<(String, SelectionMetaSnapshot), String> {
+            let did = resolve_doc_id(doc_id.as_deref())?;
+            let snap = {
+                let docs = documents_handle();
+                let mut mgr = docs.write();
+                let doc = mgr
+                    .get_document_mut(&did)
+                    .ok_or_else(|| format!("Document not found: {did}"))?;
+                let sel = SparseSelectionMask::new_all(doc.dimensions.width, doc.dimensions.height);
+                let s = sel.snapshot_meta();
+                doc.selection = Some(sel);
+                doc.dirty_for_render = true;
+                s
+            };
+            Ok((did, snap))
+        },
+    )
+    .await
+    .map_err(|e| format!("Select all worker failed: {e}"))??;
     native_engine::sync_active_document();
     emit_selection_event(&app, did, &snap);
     Ok(snap)
 }
 
 #[tauri::command]
-pub fn native_deselect(
+pub async fn native_deselect(
     app: tauri::AppHandle,
     doc_id: Option<String>,
 ) -> Result<SelectionMetaSnapshot, String> {
-    let did = resolve_doc_id(doc_id.as_deref())?;
-    let mut dirty_layers = Vec::new();
-    {
-        let docs = documents_handle();
-        let mut mgr = docs.write();
-        let scratch = std::sync::Arc::clone(mgr.scratch_backend());
-        let doc = mgr
-            .get_document_mut(&did)
-            .ok_or_else(|| format!("Document not found: {did}"))?;
-        if let Some(ref sel) = doc.selection {
-            if let Some(ref fl) = sel.floating {
-                dirty_layers.push(fl.layer_id.clone());
+    let app_for_worker = app.clone();
+    let did = tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+        let did = resolve_doc_id(doc_id.as_deref())?;
+        let mut dirty_layers = Vec::new();
+        {
+            let docs = documents_handle();
+            let mut mgr = docs.write();
+            let scratch = std::sync::Arc::clone(mgr.scratch_backend());
+            let doc = mgr
+                .get_document_mut(&did)
+                .ok_or_else(|| format!("Document not found: {did}"))?;
+            if let Some(ref sel) = doc.selection {
+                if let Some(ref fl) = sel.floating {
+                    dirty_layers.push(fl.layer_id.clone());
+                }
             }
+            if !dirty_layers.is_empty() {
+                let _ = commit_floating_selection(doc, Some(scratch.as_ref()));
+            }
+            doc.selection = None;
+            doc.dirty_for_render = true;
         }
-        if !dirty_layers.is_empty() {
-            let _ = commit_floating_selection(doc, Some(scratch.as_ref()));
-        }
-        doc.selection = None;
-        doc.dirty_for_render = true;
-    }
+        notify_after_doc_mutation(&app_for_worker, &did, dirty_layers);
+        Ok(did)
+    })
+    .await
+    .map_err(|e| format!("Deselect worker failed: {e}"))??;
     let empty = SelectionMetaSnapshot::empty();
-    notify_after_doc_mutation(&app, &did, dirty_layers);
     emit_selection_event(&app, did, &empty);
     Ok(empty)
 }
 
 #[tauri::command]
-pub fn native_selection_invert(
+pub async fn native_selection_invert(
     app: tauri::AppHandle,
     doc_id: Option<String>,
 ) -> Result<SelectionMetaSnapshot, String> {
-    let did = resolve_doc_id(doc_id.as_deref())?;
-    let snap = {
-        let docs = documents_handle();
-        let mut mgr = docs.write();
-        let doc = mgr
-            .get_document_mut(&did)
-            .ok_or_else(|| format!("Document not found: {did}"))?;
-        let w = doc.dimensions.width;
-        let h = doc.dimensions.height;
-        let sel = doc
-            .selection
-            .get_or_insert_with(|| SparseSelectionMask::new_empty(w, h));
-        sel.invert();
-        let s = if sel.is_empty() {
-            doc.selection = None;
-            SelectionMetaSnapshot::empty()
-        } else {
-            sel.snapshot_meta()
-        };
-        doc.dirty_for_render = true;
-        s
-    };
+    let (did, snap) = tauri::async_runtime::spawn_blocking(
+        move || -> Result<(String, SelectionMetaSnapshot), String> {
+            let did = resolve_doc_id(doc_id.as_deref())?;
+            let snap = {
+                let docs = documents_handle();
+                let mut mgr = docs.write();
+                let doc = mgr
+                    .get_document_mut(&did)
+                    .ok_or_else(|| format!("Document not found: {did}"))?;
+                let w = doc.dimensions.width;
+                let h = doc.dimensions.height;
+                let sel = doc
+                    .selection
+                    .get_or_insert_with(|| SparseSelectionMask::new_empty(w, h));
+                sel.invert();
+                let s = if sel.is_empty() {
+                    doc.selection = None;
+                    SelectionMetaSnapshot::empty()
+                } else {
+                    sel.snapshot_meta()
+                };
+                doc.dirty_for_render = true;
+                s
+            };
+            Ok((did, snap))
+        },
+    )
+    .await
+    .map_err(|e| format!("Selection invert worker failed: {e}"))??;
     native_engine::sync_active_document();
     emit_selection_event(&app, did, &snap);
     Ok(snap)
@@ -296,28 +332,29 @@ pub async fn native_selection_expand(
     doc_id: Option<String>,
     pixels: i32,
 ) -> Result<SelectionMetaSnapshot, String> {
-    let did = resolve_doc_id(doc_id.as_deref())?;
-    let did_clone = did.clone();
-    let snap = tokio::task::spawn_blocking(move || -> Result<SelectionMetaSnapshot, String> {
-        let docs = documents_handle();
-        let mut mgr = docs.write();
-        let doc = mgr
-            .get_document_mut(&did_clone)
-            .ok_or_else(|| format!("Document not found: {did_clone}"))?;
-        let s = if let Some(ref mut sel) = doc.selection {
-            sel.expand_or_contract(pixels);
-            if sel.is_empty() {
-                doc.selection = None;
-                SelectionMetaSnapshot::empty()
+    let (did, snap) = tauri::async_runtime::spawn_blocking(
+        move || -> Result<(String, SelectionMetaSnapshot), String> {
+            let did = resolve_doc_id(doc_id.as_deref())?;
+            let docs = documents_handle();
+            let mut mgr = docs.write();
+            let doc = mgr
+                .get_document_mut(&did)
+                .ok_or_else(|| format!("Document not found: {did}"))?;
+            let s = if let Some(ref mut sel) = doc.selection {
+                sel.expand_or_contract(pixels);
+                if sel.is_empty() {
+                    doc.selection = None;
+                    SelectionMetaSnapshot::empty()
+                } else {
+                    sel.snapshot_meta()
+                }
             } else {
-                sel.snapshot_meta()
-            }
-        } else {
-            SelectionMetaSnapshot::empty()
-        };
-        doc.dirty_for_render = true;
-        Ok(s)
-    })
+                SelectionMetaSnapshot::empty()
+            };
+            doc.dirty_for_render = true;
+            Ok((did, s))
+        },
+    )
     .await
     .map_err(|e| format!("Selection expand worker failed: {e}"))??;
     native_engine::sync_active_document();
@@ -331,28 +368,29 @@ pub async fn native_selection_feather(
     doc_id: Option<String>,
     radius: f32,
 ) -> Result<SelectionMetaSnapshot, String> {
-    let did = resolve_doc_id(doc_id.as_deref())?;
-    let did_clone = did.clone();
-    let snap = tokio::task::spawn_blocking(move || -> Result<SelectionMetaSnapshot, String> {
-        let docs = documents_handle();
-        let mut mgr = docs.write();
-        let doc = mgr
-            .get_document_mut(&did_clone)
-            .ok_or_else(|| format!("Document not found: {did_clone}"))?;
-        let s = if let Some(ref mut sel) = doc.selection {
-            sel.feather(radius);
-            if sel.is_empty() {
-                doc.selection = None;
-                SelectionMetaSnapshot::empty()
+    let (did, snap) = tauri::async_runtime::spawn_blocking(
+        move || -> Result<(String, SelectionMetaSnapshot), String> {
+            let did = resolve_doc_id(doc_id.as_deref())?;
+            let docs = documents_handle();
+            let mut mgr = docs.write();
+            let doc = mgr
+                .get_document_mut(&did)
+                .ok_or_else(|| format!("Document not found: {did}"))?;
+            let s = if let Some(ref mut sel) = doc.selection {
+                sel.feather(radius);
+                if sel.is_empty() {
+                    doc.selection = None;
+                    SelectionMetaSnapshot::empty()
+                } else {
+                    sel.snapshot_meta()
+                }
             } else {
-                sel.snapshot_meta()
-            }
-        } else {
-            SelectionMetaSnapshot::empty()
-        };
-        doc.dirty_for_render = true;
-        Ok(s)
-    })
+                SelectionMetaSnapshot::empty()
+            };
+            doc.dirty_for_render = true;
+            Ok((did, s))
+        },
+    )
     .await
     .map_err(|e| format!("Selection feather worker failed: {e}"))??;
     native_engine::sync_active_document();
@@ -361,284 +399,351 @@ pub async fn native_selection_feather(
 }
 
 #[tauri::command]
-pub fn native_selection_clear_pixels(
+pub async fn native_selection_clear_pixels(
     app: tauri::AppHandle,
     doc_id: Option<String>,
     layer_id: Option<String>,
 ) -> Result<SelectionFillResult, String> {
-    let did = resolve_doc_id(doc_id.as_deref())?;
-    let (res, lid) = {
-        let docs = documents_handle();
-        let mut mgr = docs.write();
-        let scratch = std::sync::Arc::clone(mgr.scratch_backend());
-        let doc = mgr
-            .get_document_mut(&did)
-            .ok_or_else(|| format!("Document not found: {did}"))?;
-        let lid = layer_id
-            .or_else(|| doc.active_layer_id.clone())
-            .ok_or_else(|| "No active layer".to_string())?;
-        let r = clear_selection_pixels(doc, &lid, Some(scratch.as_ref()))?;
-        (r, lid)
-    };
-    if res.modified {
-        notify_after_doc_mutation(&app, &did, vec![lid]);
-    }
-    Ok(res)
-}
-
-#[tauri::command]
-pub fn native_selection_clear_outside(
-    app: tauri::AppHandle,
-    doc_id: Option<String>,
-    layer_id: Option<String>,
-) -> Result<SelectionFillResult, String> {
-    let did = resolve_doc_id(doc_id.as_deref())?;
-    let (res, lid) = {
-        let docs = documents_handle();
-        let mut mgr = docs.write();
-        let scratch = std::sync::Arc::clone(mgr.scratch_backend());
-        let doc = mgr
-            .get_document_mut(&did)
-            .ok_or_else(|| format!("Document not found: {did}"))?;
-        let lid = layer_id
-            .or_else(|| doc.active_layer_id.clone())
-            .ok_or_else(|| "No active layer".to_string())?;
-        let r = clear_outside_selection(doc, &lid, Some(scratch.as_ref()))?;
-        (r, lid)
-    };
-    if res.modified {
-        notify_after_doc_mutation(&app, &did, vec![lid]);
-    }
-    Ok(res)
-}
-
-#[tauri::command]
-pub fn native_selection_fill_color(
-    app: tauri::AppHandle,
-    doc_id: Option<String>,
-    layer_id: Option<String>,
-    color: String,
-    opacity: Option<f32>,
-) -> Result<SelectionFillResult, String> {
-    let did = resolve_doc_id(doc_id.as_deref())?;
-    let rgba8 = parse_hex_rgba8(&color).unwrap_or([0, 0, 0, 255]);
-    let (res, lid) = {
-        let docs = documents_handle();
-        let mut mgr = docs.write();
-        let scratch = std::sync::Arc::clone(mgr.scratch_backend());
-        let doc = mgr
-            .get_document_mut(&did)
-            .ok_or_else(|| format!("Document not found: {did}"))?;
-        let lid = layer_id
-            .or_else(|| doc.active_layer_id.clone())
-            .ok_or_else(|| "No active layer".to_string())?;
-        let r = fill_selection_color(doc, &lid, rgba8, opacity.unwrap_or(1.0), Some(scratch.as_ref()))?;
-        (r, lid)
-    };
-    if res.modified {
-        notify_after_doc_mutation(&app, &did, vec![lid]);
-    }
-    Ok(res)
-}
-
-#[tauri::command]
-pub fn native_selection_copy(
-    doc_id: Option<String>,
-    layer_id: Option<String>,
-) -> Result<bool, String> {
-    let did = resolve_doc_id(doc_id.as_deref())?;
-    let docs = documents_handle();
-    let mut mgr = docs.write();
-    let scratch = mgr.scratch_backend();
-    let clip = {
-        let doc = mgr
-            .get_document(&did)
-            .ok_or_else(|| format!("Document not found: {did}"))?;
-        let lid = layer_id
-            .or_else(|| doc.active_layer_id.clone())
-            .ok_or_else(|| "No active layer".to_string())?;
-        copy_selection(doc, &lid, Some(scratch.as_ref()))?
-    };
-    let ok = clip.is_some();
-    if let Some(c) = clip {
-        mgr.clipboard = Some(c);
-    }
-    Ok(ok)
-}
-
-#[tauri::command]
-pub fn native_selection_cut(
-    app: tauri::AppHandle,
-    doc_id: Option<String>,
-    layer_id: Option<String>,
-) -> Result<bool, String> {
-    let did = resolve_doc_id(doc_id.as_deref())?;
-    let (ok, lid) = {
-        let docs = documents_handle();
-        let mut mgr = docs.write();
-        let scratch = std::sync::Arc::clone(mgr.scratch_backend());
-        let (clip, lid) = {
+    tauri::async_runtime::spawn_blocking(move || -> Result<SelectionFillResult, String> {
+        let did = resolve_doc_id(doc_id.as_deref())?;
+        let (res, lid) = {
+            let docs = documents_handle();
+            let mut mgr = docs.write();
+            let scratch = std::sync::Arc::clone(mgr.scratch_backend());
             let doc = mgr
                 .get_document_mut(&did)
                 .ok_or_else(|| format!("Document not found: {did}"))?;
             let lid = layer_id
                 .or_else(|| doc.active_layer_id.clone())
                 .ok_or_else(|| "No active layer".to_string())?;
-            let c = cut_selection(doc, &lid, Some(scratch.as_ref()))?;
-            (c, lid)
+            let r = clear_selection_pixels(doc, &lid, Some(scratch.as_ref()))?;
+            (r, lid)
+        };
+        if res.modified {
+            notify_after_doc_mutation(&app, &did, vec![lid]);
+        }
+        Ok(res)
+    })
+    .await
+    .map_err(|e| format!("Selection clear pixels worker failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn native_selection_clear_outside(
+    app: tauri::AppHandle,
+    doc_id: Option<String>,
+    layer_id: Option<String>,
+) -> Result<SelectionFillResult, String> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<SelectionFillResult, String> {
+        let did = resolve_doc_id(doc_id.as_deref())?;
+        let (res, lid) = {
+            let docs = documents_handle();
+            let mut mgr = docs.write();
+            let scratch = std::sync::Arc::clone(mgr.scratch_backend());
+            let doc = mgr
+                .get_document_mut(&did)
+                .ok_or_else(|| format!("Document not found: {did}"))?;
+            let lid = layer_id
+                .or_else(|| doc.active_layer_id.clone())
+                .ok_or_else(|| "No active layer".to_string())?;
+            let r = clear_outside_selection(doc, &lid, Some(scratch.as_ref()))?;
+            (r, lid)
+        };
+        if res.modified {
+            notify_after_doc_mutation(&app, &did, vec![lid]);
+        }
+        Ok(res)
+    })
+    .await
+    .map_err(|e| format!("Selection clear outside worker failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn native_selection_fill_color(
+    app: tauri::AppHandle,
+    doc_id: Option<String>,
+    layer_id: Option<String>,
+    color: String,
+    opacity: Option<f32>,
+) -> Result<SelectionFillResult, String> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<SelectionFillResult, String> {
+        let did = resolve_doc_id(doc_id.as_deref())?;
+        let rgba8 = parse_hex_rgba8(&color).unwrap_or([0, 0, 0, 255]);
+        let (res, lid) = {
+            let docs = documents_handle();
+            let mut mgr = docs.write();
+            let scratch = std::sync::Arc::clone(mgr.scratch_backend());
+            let doc = mgr
+                .get_document_mut(&did)
+                .ok_or_else(|| format!("Document not found: {did}"))?;
+            let lid = layer_id
+                .or_else(|| doc.active_layer_id.clone())
+                .ok_or_else(|| "No active layer".to_string())?;
+            let r = fill_selection_color(
+                doc,
+                &lid,
+                rgba8,
+                opacity.unwrap_or(1.0),
+                Some(scratch.as_ref()),
+            )?;
+            (r, lid)
+        };
+        if res.modified {
+            notify_after_doc_mutation(&app, &did, vec![lid]);
+        }
+        Ok(res)
+    })
+    .await
+    .map_err(|e| format!("Selection fill color worker failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn native_selection_copy(
+    doc_id: Option<String>,
+    layer_id: Option<String>,
+) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<bool, String> {
+        let did = resolve_doc_id(doc_id.as_deref())?;
+        let docs = documents_handle();
+        let mut mgr = docs.write();
+        let scratch = mgr.scratch_backend();
+        let clip = {
+            let doc = mgr
+                .get_document(&did)
+                .ok_or_else(|| format!("Document not found: {did}"))?;
+            let lid = layer_id
+                .or_else(|| doc.active_layer_id.clone())
+                .ok_or_else(|| "No active layer".to_string())?;
+            copy_selection(doc, &lid, Some(scratch.as_ref()))?
         };
         let ok = clip.is_some();
         if let Some(c) = clip {
             mgr.clipboard = Some(c);
         }
-        (ok, lid)
-    };
-    if ok {
-        notify_after_doc_mutation(&app, &did, vec![lid]);
-    }
-    Ok(ok)
+        Ok(ok)
+    })
+    .await
+    .map_err(|e| format!("Selection copy worker failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn native_selection_paste(
+pub async fn native_selection_cut(
+    app: tauri::AppHandle,
+    doc_id: Option<String>,
+    layer_id: Option<String>,
+) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<bool, String> {
+        let did = resolve_doc_id(doc_id.as_deref())?;
+        let (ok, lid) = {
+            let docs = documents_handle();
+            let mut mgr = docs.write();
+            let scratch = std::sync::Arc::clone(mgr.scratch_backend());
+            let (clip, lid) = {
+                let doc = mgr
+                    .get_document_mut(&did)
+                    .ok_or_else(|| format!("Document not found: {did}"))?;
+                let lid = layer_id
+                    .or_else(|| doc.active_layer_id.clone())
+                    .ok_or_else(|| "No active layer".to_string())?;
+                let c = cut_selection(doc, &lid, Some(scratch.as_ref()))?;
+                (c, lid)
+            };
+            let ok = clip.is_some();
+            if let Some(c) = clip {
+                mgr.clipboard = Some(c);
+            }
+            (ok, lid)
+        };
+        if ok {
+            notify_after_doc_mutation(&app, &did, vec![lid]);
+        }
+        Ok(ok)
+    })
+    .await
+    .map_err(|e| format!("Selection cut worker failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn native_selection_paste(
     app: tauri::AppHandle,
     doc_id: Option<String>,
     new_layer_id: String,
 ) -> Result<Option<DocumentMetaSnapshot>, String> {
-    let did = resolve_doc_id(doc_id.as_deref())?;
-    let (snap, pasted_id) = {
-        let docs = documents_handle();
-        let mut mgr = docs.write();
-        let Some(clip) = mgr.clipboard.clone() else {
-            return Ok(None);
-        };
-        let scratch = std::sync::Arc::clone(mgr.scratch_backend());
-        let doc = mgr
-            .get_document_mut(&did)
-            .ok_or_else(|| format!("Document not found: {did}"))?;
-        let lid = paste_selection(doc, &clip, new_layer_id, Some(scratch.as_ref()))?;
-        (Some(doc.snapshot_meta()), Some(lid))
-    };
-    if let Some(lid) = pasted_id {
-        notify_after_doc_mutation(&app, &did, vec![lid]);
-    }
-    Ok(snap)
+    tauri::async_runtime::spawn_blocking(
+        move || -> Result<Option<DocumentMetaSnapshot>, String> {
+            let did = resolve_doc_id(doc_id.as_deref())?;
+            let (snap, pasted_id) = {
+                let docs = documents_handle();
+                let mut mgr = docs.write();
+                let Some(clip) = mgr.clipboard.clone() else {
+                    return Ok(None);
+                };
+                let scratch = std::sync::Arc::clone(mgr.scratch_backend());
+                let doc = mgr
+                    .get_document_mut(&did)
+                    .ok_or_else(|| format!("Document not found: {did}"))?;
+                let lid = paste_selection(doc, &clip, new_layer_id, Some(scratch.as_ref()))?;
+                (Some(doc.snapshot_meta()), Some(lid))
+            };
+            if let Some(lid) = pasted_id {
+                notify_after_doc_mutation(&app, &did, vec![lid]);
+            }
+            Ok(snap)
+        },
+    )
+    .await
+    .map_err(|e| format!("Selection paste worker failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn native_selection_move_to_new_layer(
+pub async fn native_selection_move_to_new_layer(
     app: tauri::AppHandle,
     doc_id: Option<String>,
     src_layer_id: Option<String>,
     new_layer_id: String,
 ) -> Result<Option<DocumentMetaSnapshot>, String> {
-    let did = resolve_doc_id(doc_id.as_deref())?;
-    let (snap, dirty) = {
-        let docs = documents_handle();
-        let mut mgr = docs.write();
-        let scratch = std::sync::Arc::clone(mgr.scratch_backend());
-        let doc = mgr
-            .get_document_mut(&did)
-            .ok_or_else(|| format!("Document not found: {did}"))?;
-        let src_id = src_layer_id
-            .or_else(|| doc.active_layer_id.clone())
-            .ok_or_else(|| "No active layer".to_string())?;
-        let moved = move_selection_to_new_layer(doc, &src_id, new_layer_id, Some(scratch.as_ref()))?;
-        if let Some(new_id) = moved {
-            (Some(doc.snapshot_meta()), vec![src_id, new_id])
-        } else {
-            (None, Vec::new())
-        }
-    };
-    if !dirty.is_empty() {
-        notify_after_doc_mutation(&app, &did, dirty);
-    }
-    Ok(snap)
+    tauri::async_runtime::spawn_blocking(
+        move || -> Result<Option<DocumentMetaSnapshot>, String> {
+            let did = resolve_doc_id(doc_id.as_deref())?;
+            let (snap, dirty) = {
+                let docs = documents_handle();
+                let mut mgr = docs.write();
+                let scratch = std::sync::Arc::clone(mgr.scratch_backend());
+                let doc = mgr
+                    .get_document_mut(&did)
+                    .ok_or_else(|| format!("Document not found: {did}"))?;
+                let src_id = src_layer_id
+                    .or_else(|| doc.active_layer_id.clone())
+                    .ok_or_else(|| "No active layer".to_string())?;
+                let moved =
+                    move_selection_to_new_layer(doc, &src_id, new_layer_id, Some(scratch.as_ref()))?;
+                if let Some(new_id) = moved {
+                    (Some(doc.snapshot_meta()), vec![src_id, new_id])
+                } else {
+                    (None, Vec::new())
+                }
+            };
+            if !dirty.is_empty() {
+                notify_after_doc_mutation(&app, &did, dirty);
+            }
+            Ok(snap)
+        },
+    )
+    .await
+    .map_err(|e| format!("Selection move to new layer worker failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn native_selection_lift_floating(
+pub async fn native_selection_lift_floating(
     app: tauri::AppHandle,
     doc_id: Option<String>,
     layer_id: Option<String>,
 ) -> Result<SelectionMetaSnapshot, String> {
-    let did = resolve_doc_id(doc_id.as_deref())?;
-    let snap = {
-        let docs = documents_handle();
-        let mut mgr = docs.write();
-        let scratch = std::sync::Arc::clone(mgr.scratch_backend());
-        let doc = mgr
-            .get_document_mut(&did)
-            .ok_or_else(|| format!("Document not found: {did}"))?;
-        let lid = layer_id
-            .or_else(|| doc.active_layer_id.clone())
-            .ok_or_else(|| "No active layer".to_string())?;
-        lift_floating_selection(doc, &lid, Some(scratch.as_ref()))?
-    };
+    let (did, snap) = tauri::async_runtime::spawn_blocking(
+        move || -> Result<(String, SelectionMetaSnapshot), String> {
+            let did = resolve_doc_id(doc_id.as_deref())?;
+            let snap = {
+                let docs = documents_handle();
+                let mut mgr = docs.write();
+                let scratch = std::sync::Arc::clone(mgr.scratch_backend());
+                let doc = mgr
+                    .get_document_mut(&did)
+                    .ok_or_else(|| format!("Document not found: {did}"))?;
+                let lid = layer_id
+                    .or_else(|| doc.active_layer_id.clone())
+                    .ok_or_else(|| "No active layer".to_string())?;
+                lift_floating_selection(doc, &lid, Some(scratch.as_ref()))?
+            };
+            Ok((did, snap))
+        },
+    )
+    .await
+    .map_err(|e| format!("Selection lift floating worker failed: {e}"))??;
     native_engine::sync_active_document();
     emit_selection_event(&app, did, &snap);
     Ok(snap)
 }
 
 #[tauri::command]
-pub fn native_selection_move_floating(
+pub async fn native_selection_move_floating(
     app: tauri::AppHandle,
     doc_id: Option<String>,
     x: i32,
     y: i32,
 ) -> Result<SelectionMetaSnapshot, String> {
-    let did = resolve_doc_id(doc_id.as_deref())?;
-    let snap = {
-        let docs = documents_handle();
-        let mut mgr = docs.write();
-        let doc = mgr
-            .get_document_mut(&did)
-            .ok_or_else(|| format!("Document not found: {did}"))?;
-        move_floating_selection(doc, x, y)
-    };
+    let (did, snap) = tauri::async_runtime::spawn_blocking(
+        move || -> Result<(String, SelectionMetaSnapshot), String> {
+            let did = resolve_doc_id(doc_id.as_deref())?;
+            let snap = {
+                let docs = documents_handle();
+                let mut mgr = docs.write();
+                let doc = mgr
+                    .get_document_mut(&did)
+                    .ok_or_else(|| format!("Document not found: {did}"))?;
+                move_floating_selection(doc, x, y)
+            };
+            Ok((did, snap))
+        },
+    )
+    .await
+    .map_err(|e| format!("Selection move floating worker failed: {e}"))??;
     native_engine::sync_active_document();
     emit_selection_event(&app, did, &snap);
     Ok(snap)
 }
 
 #[tauri::command]
-pub fn native_selection_commit_floating(
+pub async fn native_selection_commit_floating(
     app: tauri::AppHandle,
     doc_id: Option<String>,
 ) -> Result<SelectionMetaSnapshot, String> {
-    let did = resolve_doc_id(doc_id.as_deref())?;
-    let (snap, dirty) = {
-        let docs = documents_handle();
-        let mut mgr = docs.write();
-        let scratch = std::sync::Arc::clone(mgr.scratch_backend());
-        let doc = mgr
-            .get_document_mut(&did)
-            .ok_or_else(|| format!("Document not found: {did}"))?;
-        let fl_layer = doc
-            .selection
-            .as_ref()
-            .and_then(|s| s.floating.as_ref().map(|f| f.layer_id.clone()));
-        let s = commit_floating_selection(doc, Some(scratch.as_ref()))?;
-        (s, fl_layer.into_iter().collect::<Vec<_>>())
-    };
-    notify_after_doc_mutation(&app, &did, dirty);
+    let app_for_worker = app.clone();
+    let (did, snap) = tauri::async_runtime::spawn_blocking(
+        move || -> Result<(String, SelectionMetaSnapshot), String> {
+            let did = resolve_doc_id(doc_id.as_deref())?;
+            let (snap, dirty) = {
+                let docs = documents_handle();
+                let mut mgr = docs.write();
+                let scratch = std::sync::Arc::clone(mgr.scratch_backend());
+                let doc = mgr
+                    .get_document_mut(&did)
+                    .ok_or_else(|| format!("Document not found: {did}"))?;
+                let fl_layer = doc
+                    .selection
+                    .as_ref()
+                    .and_then(|s| s.floating.as_ref().map(|f| f.layer_id.clone()));
+                let s = commit_floating_selection(doc, Some(scratch.as_ref()))?;
+                (s, fl_layer.into_iter().collect::<Vec<_>>())
+            };
+            notify_after_doc_mutation(&app_for_worker, &did, dirty);
+            Ok((did, snap))
+        },
+    )
+    .await
+    .map_err(|e| format!("Selection commit floating worker failed: {e}"))??;
     emit_selection_event(&app, did, &snap);
     Ok(snap)
 }
 
 #[tauri::command]
-pub fn native_selection_get_state(doc_id: Option<String>) -> Result<SelectionMetaSnapshot, String> {
-    let did = resolve_doc_id(doc_id.as_deref())?;
-    let docs = documents_handle();
-    let mgr = docs.read();
-    let doc = mgr
-        .get_document(&did)
-        .ok_or_else(|| format!("Document not found: {did}"))?;
-    Ok(doc
-        .selection
-        .as_ref()
-        .map(|s| s.snapshot_meta())
-        .unwrap_or_else(SelectionMetaSnapshot::empty))
+pub async fn native_selection_get_state(
+    doc_id: Option<String>,
+) -> Result<SelectionMetaSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<SelectionMetaSnapshot, String> {
+        let did = resolve_doc_id(doc_id.as_deref())?;
+        let docs = documents_handle();
+        let mgr = docs.read();
+        let doc = mgr
+            .get_document(&did)
+            .ok_or_else(|| format!("Document not found: {did}"))?;
+        Ok(doc
+            .selection
+            .as_ref()
+            .map(|s| s.snapshot_meta())
+            .unwrap_or_else(SelectionMetaSnapshot::empty))
+    })
+    .await
+    .map_err(|e| format!("Selection get state worker failed: {e}"))?
 }
 
 // ============================================================================
@@ -792,27 +897,32 @@ pub async fn native_paint_unfilled_doc(
 }
 
 #[tauri::command]
-pub fn native_pick_color(
+pub async fn native_pick_color(
     doc_id: Option<String>,
     x: i32,
     y: i32,
     sample_all_layers: Option<bool>,
-    _layer_id: Option<String>,
+    layer_id: Option<String>,
 ) -> Result<PickedColorDto, String> {
-    let did = resolve_doc_id(doc_id.as_deref())?;
-    let docs = documents_handle();
-    let mgr = docs.read();
-    let scratch = mgr.scratch_backend();
-    let doc = mgr
-        .get_document(&did)
-        .ok_or_else(|| format!("Document not found: {did}"))?;
-    Ok(pick_color_document(
-        doc,
-        x,
-        y,
-        sample_all_layers.unwrap_or(true),
-        Some(scratch.as_ref()),
-    ))
+    tauri::async_runtime::spawn_blocking(move || -> Result<PickedColorDto, String> {
+        let did = resolve_doc_id(doc_id.as_deref())?;
+        let docs = documents_handle();
+        let mgr = docs.read();
+        let scratch = mgr.scratch_backend();
+        let doc = mgr
+            .get_document(&did)
+            .ok_or_else(|| format!("Document not found: {did}"))?;
+        Ok(pick_color_document_for_layer(
+            doc,
+            x,
+            y,
+            sample_all_layers.unwrap_or(true),
+            layer_id.as_deref(),
+            Some(scratch.as_ref()),
+        ))
+    })
+    .await
+    .map_err(|e| format!("Pick color worker failed: {e}"))?
 }
 
 // ============================================================================
@@ -899,43 +1009,51 @@ pub async fn native_retouch_step(
 }
 
 #[tauri::command]
-pub fn native_retouch_commit(
+pub async fn native_retouch_commit(
     app: tauri::AppHandle,
     doc_id: Option<String>,
 ) -> Result<RetouchCommitResult, String> {
-    let did = resolve_doc_id(doc_id.as_deref())?;
-    let res = {
+    tauri::async_runtime::spawn_blocking(move || -> Result<RetouchCommitResult, String> {
+        let did = resolve_doc_id(doc_id.as_deref())?;
+        let res = {
+            let sess_arc = native_engine::retouch_session();
+            let mut sess = sess_arc
+                .lock()
+                .map_err(|_| "Retouch session lock poisoned".to_string())?;
+            let docs = documents_handle();
+            let mut mgr = docs.write();
+            let doc = mgr
+                .get_document_mut(&did)
+                .ok_or_else(|| format!("Document not found: {did}"))?;
+            sess.commit(doc)
+        };
+        if res.modified {
+            notify_after_doc_mutation(&app, &did, vec![res.layer_id.clone()]);
+        }
+        Ok(res)
+    })
+    .await
+    .map_err(|e| format!("Retouch commit worker failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn native_retouch_cancel(doc_id: Option<String>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        let did = resolve_doc_id(doc_id.as_deref()).ok();
         let sess_arc = native_engine::retouch_session();
         let mut sess = sess_arc
             .lock()
             .map_err(|_| "Retouch session lock poisoned".to_string())?;
         let docs = documents_handle();
         let mut mgr = docs.write();
-        let doc = mgr
-            .get_document_mut(&did)
-            .ok_or_else(|| format!("Document not found: {did}"))?;
-        sess.commit(doc)
-    };
-    if res.modified {
-        notify_after_doc_mutation(&app, &did, vec![res.layer_id.clone()]);
-    }
-    Ok(res)
-}
-
-#[tauri::command]
-pub fn native_retouch_cancel(doc_id: Option<String>) -> Result<(), String> {
-    let did = resolve_doc_id(doc_id.as_deref()).ok();
-    let sess_arc = native_engine::retouch_session();
-    let mut sess = sess_arc
-        .lock()
-        .map_err(|_| "Retouch session lock poisoned".to_string())?;
-    let docs = documents_handle();
-    let mut mgr = docs.write();
-    let doc_opt = did.as_deref().and_then(|id| mgr.get_document_mut(id));
-    sess.cancel(doc_opt);
-    drop(mgr);
-    native_engine::sync_active_document();
-    Ok(())
+        let doc_opt = did.as_deref().and_then(|id| mgr.get_document_mut(id));
+        sess.cancel(doc_opt);
+        drop(mgr);
+        native_engine::sync_active_document();
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Retouch cancel worker failed: {e}"))?
 }
 
 // ============================================================================
@@ -1288,7 +1406,7 @@ pub async fn native_collab_encode_tiles(
 /// Applies a single binary `CODE_TILE_DELTA` packet directly into Rust's `SparseLayerGrid`,
 /// notifies the DX12 GPU remote draft manager for zero-flicker handoff, and triggers redraw!
 #[tauri::command]
-pub fn native_collab_apply_tile_delta(
+pub async fn native_collab_apply_tile_delta(
     app: tauri::AppHandle,
     request: tauri::ipc::Request<'_>,
 ) -> Result<AppliedTileDeltaInfo, String> {
@@ -1312,24 +1430,28 @@ pub fn native_collab_apply_tile_delta(
         .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
         .unwrap_or(true);
     let body = match request.body() {
-        tauri::ipc::InvokeBody::Raw(bytes) => bytes.as_slice(),
+        tauri::ipc::InvokeBody::Raw(bytes) => bytes.to_vec(),
         _ => return Err("Expected raw binary tile delta body".to_string()),
     };
 
-    let did = resolve_doc_id(doc_id_hdr.as_deref())?;
-    let info = {
-        let docs = documents_handle();
-        let mut mgr = docs.write();
-        let scratch = std::sync::Arc::clone(mgr.scratch_backend());
-        let doc = mgr
-            .get_document_mut(&did)
-            .ok_or_else(|| format!("Document not found: {did}"))?;
-        apply_tile_delta_packet(doc, &layer_id, body, bump_epoch, Some(scratch.as_ref()))?
-    };
-    native_engine::remote_notify_tile_delta(layer_id.clone());
-    native_engine::sync_active_document();
-    native_docs::spawn_thumbnail_generation(app, did, vec![layer_id]);
-    Ok(info)
+    tauri::async_runtime::spawn_blocking(move || -> Result<AppliedTileDeltaInfo, String> {
+        let did = resolve_doc_id(doc_id_hdr.as_deref())?;
+        let info = {
+            let docs = documents_handle();
+            let mut mgr = docs.write();
+            let scratch = std::sync::Arc::clone(mgr.scratch_backend());
+            let doc = mgr
+                .get_document_mut(&did)
+                .ok_or_else(|| format!("Document not found: {did}"))?;
+            apply_tile_delta_packet(doc, &layer_id, &body, bump_epoch, Some(scratch.as_ref()))?
+        };
+        native_engine::remote_notify_tile_delta(layer_id.clone());
+        native_engine::sync_active_document();
+        native_docs::spawn_thumbnail_generation(app, did, vec![layer_id]);
+        Ok(info)
+    })
+    .await
+    .map_err(|e| format!("Collab apply tile delta worker failed: {e}"))?
 }
 
 #[tauri::command]
@@ -1337,8 +1459,8 @@ pub async fn native_collab_encode_mask(
     doc_id: Option<String>,
     layer_id: String,
 ) -> Result<tauri::ipc::Response, String> {
-    let did = resolve_doc_id(doc_id.as_deref())?;
-    let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+    let bytes = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<u8>, String> {
+        let did = resolve_doc_id(doc_id.as_deref())?;
         let docs = documents_handle();
         let mgr = docs.read();
         let scratch = std::sync::Arc::clone(mgr.scratch_backend());
@@ -1353,7 +1475,7 @@ pub async fn native_collab_encode_mask(
 }
 
 #[tauri::command]
-pub fn native_collab_apply_mask(
+pub async fn native_collab_apply_mask(
     app: tauri::AppHandle,
     request: tauri::ipc::Request<'_>,
 ) -> Result<(), String> {
@@ -1371,23 +1493,27 @@ pub fn native_collab_apply_mask(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "Missing x-layer-id header".to_string())?;
     let body = match request.body() {
-        tauri::ipc::InvokeBody::Raw(bytes) => bytes.as_slice(),
+        tauri::ipc::InvokeBody::Raw(bytes) => bytes.to_vec(),
         _ => return Err("Expected raw binary layer mask body".to_string()),
     };
 
-    let did = resolve_doc_id(doc_id_hdr.as_deref())?;
-    {
-        let docs = documents_handle();
-        let mut mgr = docs.write();
-        let scratch = std::sync::Arc::clone(mgr.scratch_backend());
-        let doc = mgr
-            .get_document_mut(&did)
-            .ok_or_else(|| format!("Document not found: {did}"))?;
-        apply_layer_mask_packet(doc, &layer_id, body, Some(scratch.as_ref()))?;
-    }
-    native_engine::sync_active_document();
-    native_docs::spawn_thumbnail_generation(app, did, vec![layer_id]);
-    Ok(())
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        let did = resolve_doc_id(doc_id_hdr.as_deref())?;
+        {
+            let docs = documents_handle();
+            let mut mgr = docs.write();
+            let scratch = std::sync::Arc::clone(mgr.scratch_backend());
+            let doc = mgr
+                .get_document_mut(&did)
+                .ok_or_else(|| format!("Document not found: {did}"))?;
+            apply_layer_mask_packet(doc, &layer_id, &body, Some(scratch.as_ref()))?;
+        }
+        native_engine::sync_active_document();
+        native_docs::spawn_thumbnail_generation(app, did, vec![layer_id]);
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Collab apply mask worker failed: {e}"))?
 }
 
 #[tauri::command]
@@ -1429,6 +1555,7 @@ pub async fn native_engine_export_image(
 
 #[tauri::command]
 pub async fn native_engine_import_image_layer(
+    app: tauri::AppHandle,
     request: tauri::ipc::Request<'_>,
 ) -> Result<DocumentMetaSnapshot, String> {
     let doc_id_hdr = request
@@ -1472,7 +1599,8 @@ pub async fn native_engine_import_image_layer(
         _ => return Err("Expected raw binary image bytes".to_string()),
     };
     let did = resolve_doc_id(doc_id_hdr.as_deref())?;
-    tokio::task::spawn_blocking(move || {
+    let did_for_emit = did.clone();
+    let snap = tokio::task::spawn_blocking(move || {
         native_docs::import_image_as_layer(
             &did,
             layer_id,
@@ -1484,7 +1612,17 @@ pub async fn native_engine_import_image_layer(
         )
     })
     .await
-    .map_err(|e| format!("Image import worker failed: {e}"))?
+    .map_err(|e| format!("Image import worker failed: {e}"))??;
+    if record_history {
+        let _ = app.emit(
+            native_engine::EVENT_HISTORY,
+            native_engine::NativeHistoryEventPayload {
+                doc_id: did_for_emit,
+                history: snap.history.clone(),
+            },
+        );
+    }
+    Ok(snap)
 }
 
 /// Returns tight non-empty layer pixels as `[has: u8, x: i32 LE, y: i32 LE, w: u32 LE, h: u32 LE, rgba8...]`

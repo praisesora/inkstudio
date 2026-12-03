@@ -76,7 +76,12 @@ export function isLegacySoraV2Bytes(input: Uint8Array | ArrayBuffer): boolean {
  */
 export function parseLegacySoraV1Json(jsonText: string): LegacySoraV1Project {
   const cleanText = jsonText.charCodeAt(0) === 0xfeff ? jsonText.slice(1) : jsonText;
-  const parsed = JSON.parse(cleanText);
+  let parsed: any;
+  try {
+    parsed = JSON.parse(cleanText);
+  } catch {
+    throw new Error('Invalid legacy .sora project payload: malformed JSON');
+  }
   if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.layers)) {
     throw new Error('Invalid legacy .sora project payload: missing layers array');
   }

@@ -408,14 +408,18 @@ const DockCellPanel: React.FC<DockCellPanelProps> = React.memo(({
     };
   }, [menuOpen, computeMenuPosition]);
 
-  const activePanelId = cell.panelIds.includes(cell.activePanelId)
+  const safePanelIds = Array.isArray(cell?.panelIds)
+    ? cell.panelIds.filter((pid) => Boolean(DOCK_PANEL_META[pid]))
+    : [];
+  const activePanelId = safePanelIds.includes(cell.activePanelId)
     ? cell.activePanelId
-    : cell.panelIds[0];
+    : safePanelIds[0];
 
   const handleDetachActivePanel = useCallback(() => {
-    if (lockMove) return;
+    if (lockMove || !activePanelId) return;
     const rect = cellRootRef.current?.getBoundingClientRect();
     const meta = DOCK_PANEL_META[activePanelId];
+    if (!meta) return;
     if (rect && typeof window !== 'undefined') {
       const offsetX =
         side === 'left'
@@ -459,7 +463,11 @@ const DockCellPanel: React.FC<DockCellPanelProps> = React.memo(({
     onEndDragPanel();
   };
 
-  const canSplitActiveTab = cell.panelIds.length > 1;
+  if (!activePanelId || !DOCK_PANEL_META[activePanelId]) {
+    return null;
+  }
+
+  const canSplitActiveTab = safePanelIds.length > 1;
 
   return (
     <div
@@ -505,8 +513,9 @@ const DockCellPanel: React.FC<DockCellPanelProps> = React.memo(({
         }`}
       >
         <div className="flex items-center gap-0.5 min-w-0 overflow-x-auto no-scrollbar h-full">
-          {cell.panelIds.map((pid) => {
+          {safePanelIds.map((pid) => {
             const meta = DOCK_PANEL_META[pid];
+            if (!meta) return null;
             const isActive = pid === activePanelId;
             return (
               <button
@@ -516,7 +525,7 @@ const DockCellPanel: React.FC<DockCellPanelProps> = React.memo(({
                 onPointerDown={(e) => {
                   if (e.button !== 0 || lockMove) return;
                   e.stopPropagation();
-                  onStartPointerTabDrag?.(e, pid, colId, rowId, cell.panelIds.length, cell.id);
+                  onStartPointerTabDrag?.(e, pid, colId, rowId, safePanelIds.length, cell.id);
                 }}
                 onDragStart={(e) => {
                   if (lockMove) {
@@ -550,12 +559,12 @@ const DockCellPanel: React.FC<DockCellPanelProps> = React.memo(({
                 {renderPanelIcon(pid, 'w-3 h-3 shrink-0')}
                 {!isCompactToolOnly && (
                   <span className="truncate max-w-[84px]">
-                    {cell.panelIds.length > 1 || isSplitRow
+                    {safePanelIds.length > 1 || isSplitRow
                       ? td(meta.shortTitle, 'panelShort')
                       : td(meta.title)}
                   </span>
                 )}
-                {isActive && cell.panelIds.length > 1 && (
+                {isActive && safePanelIds.length > 1 && (
                   <span className="absolute bottom-0 left-1 right-1 h-[2px] bg-ui-accent rounded-full" />
                 )}
               </button>
@@ -893,19 +902,21 @@ export const DockGroupView: React.FC<DockGroupViewProps> = React.memo(({
   const cells = getGroupCells(group);
   const isSplitRow = cells.length > 1;
   const isCollapsed = Boolean(group.collapsed);
+  const groupPanelIds = Array.isArray(group.panelIds) ? group.panelIds : [];
   const isCompactToolOnly =
     !isSplitRow &&
     col.width <= 64 &&
-    group.panelIds.length === 1 &&
-    group.panelIds[0] === 'tools';
+    groupPanelIds.length === 1 &&
+    groupPanelIds[0] === 'tools';
 
   const adjacentRowForSideSplit = React.useMemo(() => {
-    if (col.groups.length <= 1) return null;
-    if (groupIndex > 0) {
-      return { id: col.groups[groupIndex - 1].id, direction: 'above' as const };
+    const groups = Array.isArray(col.groups) ? col.groups : [];
+    if (groups.length <= 1) return null;
+    if (groupIndex > 0 && groups[groupIndex - 1]) {
+      return { id: groups[groupIndex - 1].id, direction: 'above' as const };
     }
-    if (groupIndex + 1 < col.groups.length) {
-      return { id: col.groups[groupIndex + 1].id, direction: 'below' as const };
+    if (groupIndex + 1 < groups.length && groups[groupIndex + 1]) {
+      return { id: groups[groupIndex + 1].id, direction: 'below' as const };
     }
     return null;
   }, [col.groups, groupIndex]);
@@ -1276,20 +1287,22 @@ const DockColumnView: React.FC<DockColumnViewProps> = React.memo(({
       cellId: string;
       cellPanelCount: number;
     }> = [];
-    for (const grp of col.groups) {
+    for (const grp of Array.isArray(col.groups) ? col.groups : []) {
       for (const cell of getGroupCells(grp)) {
-        for (const pid of cell.panelIds) {
+        const pids = Array.isArray(cell.panelIds) ? cell.panelIds : [];
+        for (const pid of pids) {
+          if (!DOCK_PANEL_META[pid]) continue;
           panelOwners.push({
             panelId: pid,
             groupId: grp.id,
             cellId: cell.id,
-            cellPanelCount: cell.panelIds.length,
+            cellPanelCount: pids.length,
           });
         }
       }
     }
     const popoverWidth = Math.max(204, col.width);
-    const firstGroupId = col.groups[0]?.id ?? '';
+    const firstGroupId = col.groups?.[0]?.id ?? '';
 
     return (
       <div
@@ -1360,7 +1373,7 @@ const DockColumnView: React.FC<DockColumnViewProps> = React.memo(({
         </div>
 
         {/* CSP Pop-out Floating Palette Popover */}
-        {activePopoverPanelId && (
+        {activePopoverPanelId && DOCK_PANEL_META[activePopoverPanelId] && (
           <div
             data-testid={`dock-popover-${activePopoverPanelId}`}
             style={{ width: popoverWidth }}
@@ -2070,7 +2083,8 @@ export function detectDockDropTarget(
   }
   if (bestFloatingMatch) {
     const targetFp = (layout.floatingPanels ?? []).find((p) => p.id === bestFloatingMatch!.id);
-    const title = targetFp ? translateData(DOCK_PANEL_META[targetFp.activePanelId].title) : translate('Panel');
+    const targetMeta = targetFp ? DOCK_PANEL_META[targetFp.activePanelId] : undefined;
+    const title = targetMeta ? translateData(targetMeta.title) : translate('Panel');
     return {
       kind: 'floating-tab',
       targetFloatingId: bestFloatingMatch.id,
@@ -3130,7 +3144,7 @@ export const DockWorkspace: React.FC<DockWorkspaceProps> = React.memo(({
           data-testid="left-dock-zone"
           className="flex h-full shrink-0 gap-px relative z-20"
         >
-          {layout.leftDocks.map((col, colIdx) => (
+          {(layout?.leftDocks ?? []).map((col, colIdx) => (
             <DockColumnView
               key={col.id}
               side="left"
@@ -3257,7 +3271,7 @@ export const DockWorkspace: React.FC<DockWorkspaceProps> = React.memo(({
             />
           )}
 
-          {layout.rightDocks.map((col, colIdx) => (
+          {(layout?.rightDocks ?? []).map((col, colIdx) => (
             <DockColumnView
               key={col.id}
               side="right"

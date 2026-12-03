@@ -13,6 +13,7 @@ use crate::tiles::{
 use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
 use flate2::Compression;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -66,6 +67,15 @@ struct LayerMutationWalPayload {
     active_layer_id: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VectorStrokeWalPayload {
+    #[serde(default)]
+    layer_id: Option<String>,
+    #[serde(default)]
+    strokes: Vec<serde_json::Value>,
+}
+
 fn deflate_fast(raw: &[u8]) -> Result<Vec<u8>, String> {
     let mut enc = DeflateEncoder::new(Vec::with_capacity(raw.len() / 3 + 32), Compression::fast());
     enc.write_all(raw)
@@ -75,19 +85,35 @@ fn deflate_fast(raw: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 fn inflate_or_raw(bytes: &[u8], expected_magic: &[u8]) -> Result<Vec<u8>, String> {
-    if bytes.starts_with(expected_magic) {
+    // Multi-byte binary magic headers ("TD", "INKG") cannot collide reliably with valid deflate,
+    // whereas single-byte JSON prefix ("{", 0x7B) is a valid fixed-Huffman DEFLATE lead byte.
+    // For single-byte prefixes, try inflating first and fall back to raw bytes if valid!
+    if expected_magic.len() >= 2 && bytes.starts_with(expected_magic) {
         return Ok(bytes.to_vec());
     }
     let mut dec = DeflateDecoder::new(bytes);
     let mut out = Vec::new();
     let mut limited = dec.by_ref().take((MAX_DECOMPRESSED_BYTES + 1) as u64);
-    limited
-        .read_to_end(&mut out)
-        .map_err(|e| format!("WAL inflate error: {e}"))?;
-    if out.len() > MAX_DECOMPRESSED_BYTES {
-        return Err("WAL payload exceeded safety ceiling".to_string());
+    match limited.read_to_end(&mut out) {
+        Ok(_) => {
+            if out.len() > MAX_DECOMPRESSED_BYTES {
+                return Err("WAL payload exceeded safety ceiling".to_string());
+            }
+            if expected_magic.is_empty() || out.starts_with(expected_magic) {
+                return Ok(out);
+            }
+            if bytes.starts_with(expected_magic) {
+                return Ok(bytes.to_vec());
+            }
+            Ok(out)
+        }
+        Err(e) => {
+            if !expected_magic.is_empty() && bytes.starts_with(expected_magic) {
+                return Ok(bytes.to_vec());
+            }
+            Err(format!("WAL inflate error: {e}"))
+        }
     }
-    Ok(out)
 }
 
 /// Encodes CoW tile deltas directly into deflate-compressed `TD v1` WAL frame payload bytes
@@ -167,60 +193,103 @@ pub fn encode_document_checkpoint(
     }
 
     // Tiles section (raster tiles + mask tiles encoded under `<layerId>__mask`)
-    let mut tile_count = 0u32;
-    let count_pos = inkg.len();
-    inkg.extend_from_slice(&0u32.to_le_bytes());
+    enum WalTileKind {
+        Raster { io_fmt: TileFormat, thresh: u8 },
+        Mask,
+        Impasto,
+    }
+    struct WalTileTask {
+        key: String,
+        coord: TileCoord,
+        kind: WalTileKind,
+        tile: Arc<TileData>,
+    }
 
+    let mut tasks: Vec<WalTileTask> = Vec::new();
     for layer in &doc.layers {
         let io_fmt = layer.grid.format.io_storage_format();
         let thresh = layer.meta.mono_threshold.unwrap_or(128);
-        let kb = layer.meta.id.as_bytes();
         for (&coord, tile) in &layer.grid.tiles {
-            let raw = tile.to_format_raw(io_fmt, thresh, true, scratch)?;
-            inkg.extend_from_slice(&(kb.len() as u16).to_le_bytes());
-            inkg.extend_from_slice(kb);
-            inkg.extend_from_slice(&coord.tx.to_le_bytes());
-            inkg.extend_from_slice(&coord.ty.to_le_bytes());
-            inkg.push(io_fmt.to_ink_byte());
-            inkg.extend_from_slice(&(tile.version as u32).to_le_bytes());
-            inkg.extend_from_slice(&(raw.len() as u32).to_le_bytes());
-            inkg.extend_from_slice(&raw);
-            tile_count += 1;
+            tasks.push(WalTileTask {
+                key: layer.meta.id.clone(),
+                coord,
+                kind: WalTileKind::Raster { io_fmt, thresh },
+                tile: Arc::clone(tile),
+            });
         }
         if layer.grid.has_mask {
             let mask_key = format!("{}__mask", layer.meta.id);
-            let mkb = mask_key.as_bytes();
             for (&coord, tile) in &layer.grid.mask_tiles {
-                let raw = tile.materialize_raw(scratch)?;
-                inkg.extend_from_slice(&(mkb.len() as u16).to_le_bytes());
-                inkg.extend_from_slice(mkb);
-                inkg.extend_from_slice(&coord.tx.to_le_bytes());
-                inkg.extend_from_slice(&coord.ty.to_le_bytes());
-                inkg.push(TileFormat::Grayscale8Bit.to_ink_byte());
-                inkg.extend_from_slice(&(tile.version as u32).to_le_bytes());
-                inkg.extend_from_slice(&(raw.len() as u32).to_le_bytes());
-                inkg.extend_from_slice(&raw);
-                tile_count += 1;
+                tasks.push(WalTileTask {
+                    key: mask_key.clone(),
+                    coord,
+                    kind: WalTileKind::Mask,
+                    tile: Arc::clone(tile),
+                });
             }
         }
         if !layer.grid.impasto_tiles.is_empty() {
             let imp_key = format!("{}__impasto", layer.meta.id);
-            let ikb = imp_key.as_bytes();
             for (&coord, tile) in &layer.grid.impasto_tiles {
-                let raw = tile.to_r16f(scratch)?;
-                inkg.extend_from_slice(&(ikb.len() as u16).to_le_bytes());
-                inkg.extend_from_slice(ikb);
-                inkg.extend_from_slice(&coord.tx.to_le_bytes());
-                inkg.extend_from_slice(&coord.ty.to_le_bytes());
-                inkg.push(TileFormat::Height16Float.to_ink_byte());
-                inkg.extend_from_slice(&(tile.version as u32).to_le_bytes());
-                inkg.extend_from_slice(&(raw.len() as u32).to_le_bytes());
-                inkg.extend_from_slice(&raw);
-                tile_count += 1;
+                tasks.push(WalTileTask {
+                    key: imp_key.clone(),
+                    coord,
+                    kind: WalTileKind::Impasto,
+                    tile: Arc::clone(tile),
+                });
             }
         }
     }
-    inkg[count_pos..count_pos + 4].copy_from_slice(&tile_count.to_le_bytes());
+
+    let materialize = |task: WalTileTask| -> Result<(String, TileCoord, u8, u32, Vec<u8>), String> {
+        let (fmt_byte, raw) = match task.kind {
+            WalTileKind::Raster { io_fmt, thresh } => (
+                io_fmt.to_ink_byte(),
+                task.tile.to_format_raw(io_fmt, thresh, true, scratch)?,
+            ),
+            WalTileKind::Mask => (
+                TileFormat::Grayscale8Bit.to_ink_byte(),
+                task.tile.materialize_raw(scratch)?,
+            ),
+            WalTileKind::Impasto => (
+                TileFormat::Height16Float.to_ink_byte(),
+                task.tile.to_r16f(scratch)?,
+            ),
+        };
+        Ok((
+            task.key,
+            task.coord,
+            fmt_byte,
+            task.tile.version as u32,
+            raw,
+        ))
+    };
+
+    let encoded_tiles: Vec<(String, TileCoord, u8, u32, Vec<u8>)> = if tasks.len() >= 8 {
+        tasks
+            .into_par_iter()
+            .map(materialize)
+            .collect::<Result<Vec<_>, String>>()?
+    } else {
+        tasks
+            .into_iter()
+            .map(materialize)
+            .collect::<Result<Vec<_>, String>>()?
+    };
+
+    let tile_count = encoded_tiles.len() as u32;
+    inkg.extend_from_slice(&tile_count.to_le_bytes());
+    for (key, coord, fmt_byte, version, raw) in &encoded_tiles {
+        let kb = key.as_bytes();
+        inkg.extend_from_slice(&(kb.len() as u16).to_le_bytes());
+        inkg.extend_from_slice(kb);
+        inkg.extend_from_slice(&coord.tx.to_le_bytes());
+        inkg.extend_from_slice(&coord.ty.to_le_bytes());
+        inkg.push(*fmt_byte);
+        inkg.extend_from_slice(&version.to_le_bytes());
+        inkg.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        inkg.extend_from_slice(raw);
+    }
 
     let compressed_snapshot = deflate_fast(&inkg)?;
 
@@ -311,13 +380,47 @@ pub fn replay_recovery_into_document(
                     }
                 }
             }
+            WAL_ENTRY_VECTOR_STROKE => {
+                if let Ok(raw_json) = inflate_or_raw(&entry.payload, b"{") {
+                    if let Ok(vec_payload) =
+                        serde_json::from_slice::<VectorStrokeWalPayload>(&raw_json)
+                    {
+                        if let Some(lid) = vec_payload.layer_id.as_deref() {
+                            if let Some(layer_meta) =
+                                current_layers.iter_mut().find(|l| l.id == lid)
+                            {
+                                layer_meta.vector_strokes =
+                                    Some(serde_json::Value::Array(vec_payload.strokes));
+                                strokes_replayed += 1;
+                            }
+                        }
+                    }
+                }
+            }
             WAL_ENTRY_LAYER_MUTATION => {
                 if let Ok(raw_json) = inflate_or_raw(&entry.payload, b"{") {
                     if let Ok(mut_payload) =
                         serde_json::from_slice::<LayerMutationWalPayload>(&raw_json)
                     {
                         if !mut_payload.layers.is_empty() {
-                            current_layers = mut_payload.layers;
+                            // Preserve vectorStrokes when layer mutation WAL frames stripped them
+                            let prev_vectors: HashMap<String, serde_json::Value> = current_layers
+                                .iter()
+                                .filter_map(|l| {
+                                    l.vector_strokes
+                                        .as_ref()
+                                        .map(|vs| (l.id.clone(), vs.clone()))
+                                })
+                                .collect();
+                            let mut next_layers = mut_payload.layers;
+                            for l in &mut next_layers {
+                                if l.vector_strokes.is_none() {
+                                    if let Some(vs) = prev_vectors.get(&l.id) {
+                                        l.vector_strokes = Some(vs.clone());
+                                    }
+                                }
+                            }
+                            current_layers = next_layers;
                             if mut_payload.active_layer_id.is_some() {
                                 active_layer_id = mut_payload.active_layer_id;
                             }
@@ -337,9 +440,12 @@ pub fn replay_recovery_into_document(
                 .expression_color
                 .map(ExpressionColor::to_tile_format)
                 .unwrap_or(TileFormat::Color32Bit);
-            let grid = grids_by_layer
+            let mut grid = grids_by_layer
                 .remove(&meta.id)
                 .unwrap_or_else(|| SparseLayerGrid::new(fmt));
+            if meta.has_mask && !grid.has_mask {
+                grid.init_mask(255);
+            }
             LayerNode { meta, grid }
         })
         .collect();
@@ -573,6 +679,7 @@ fn apply_td_wal_frame(
             let g = grids
                 .entry(raw_lid.to_string())
                 .or_insert_with(|| SparseLayerGrid::new(fmt));
+            g.format = fmt;
             if let Some(d) = after_data {
                 if d.len() == fmt.byte_size() {
                     g.set_tile(

@@ -9,7 +9,7 @@ use crate::types::BrushParams;
 use serde::{Deserialize, Serialize};
 
 /// Per-parameter CSP multi-sensor dynamics (`CspSensorConfig`).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CspSensorConfig {
     #[serde(default)]
@@ -23,6 +23,8 @@ pub struct CspSensorConfig {
     pub use_tilt: bool,
     #[serde(default)]
     pub tilt_min: f32,
+    #[serde(default = "default_tilt_max")]
+    pub tilt_max: f32,
     #[serde(default)]
     pub tilt_curve: Option<Vec<[f32; 2]>>,
 
@@ -50,14 +52,51 @@ pub struct CspSensorConfig {
     pub distance_invert: bool,
 }
 
+fn default_tilt_max() -> f32 {
+    1.0
+}
+
 fn default_distance_max() -> f32 {
     300.0
+}
+
+impl Default for CspSensorConfig {
+    fn default() -> Self {
+        Self {
+            use_pressure: false,
+            pressure_min: 0.0,
+            pressure_curve: None,
+            use_tilt: false,
+            tilt_min: 0.0,
+            tilt_max: default_tilt_max(),
+            tilt_curve: None,
+            use_velocity: false,
+            velocity_min: 0.0,
+            velocity_invert: false,
+            velocity_curve: None,
+            use_random: false,
+            random_min: 0.0,
+            use_distance: false,
+            distance_min: 0.0,
+            distance_max_px: default_distance_max(),
+            distance_invert: false,
+        }
+    }
 }
 
 impl CspSensorConfig {
     #[inline]
     pub fn is_any_enabled(&self) -> bool {
         self.use_pressure || self.use_tilt || self.use_velocity || self.use_random || self.use_distance
+    }
+
+    #[inline]
+    pub fn is_any_enabled_channels(&self, skip_pressure: bool) -> bool {
+        (!skip_pressure && self.use_pressure)
+            || self.use_tilt
+            || self.use_velocity
+            || self.use_random
+            || self.use_distance
     }
 }
 
@@ -289,6 +328,7 @@ impl DualBrushCompositeMode {
 #[serde(rename_all = "kebab-case")]
 pub enum CspBrushCombineMode {
     #[default]
+    #[serde(alias = "pass-through")]
     Normal,
     Multiply,
     Screen,
@@ -308,6 +348,7 @@ pub enum CspBrushCombineMode {
     LinearBurn,
     LinearDodge,
     AddGlow,
+    #[serde(alias = "color-dodge-glow")]
     GlowDodge,
     VividLight,
     LinearLight,

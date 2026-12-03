@@ -70,18 +70,26 @@ function stripForLocalStorage(doc: RecentDocument): RecentDocument {
   return lightweight;
 }
 
+let cachedRecentDbPromise: Promise<IDBDatabase> | null = null;
+let cachedRecentIdbFactory: IDBFactory | null = null;
+
 function openDB(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    const idb =
-      typeof indexedDB !== 'undefined'
-        ? indexedDB
-        : typeof window !== 'undefined'
-          ? window.indexedDB
-          : undefined;
-    if (!idb) {
-      reject(new Error('IndexedDB not available'));
-      return;
-    }
+  const idb =
+    typeof indexedDB !== 'undefined'
+      ? indexedDB
+      : typeof window !== 'undefined'
+        ? window.indexedDB
+        : undefined;
+  if (!idb) {
+    cachedRecentDbPromise = null;
+    cachedRecentIdbFactory = null;
+    return Promise.reject(new Error('IndexedDB not available'));
+  }
+  if (cachedRecentDbPromise && cachedRecentIdbFactory === idb) {
+    return cachedRecentDbPromise;
+  }
+  cachedRecentIdbFactory = idb;
+  cachedRecentDbPromise = new Promise<IDBDatabase>((resolve, reject) => {
     const req = idb.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = (e) => {
       const db = (e.target as IDBOpenDBRequest).result;
@@ -91,9 +99,26 @@ function openDB(): Promise<IDBDatabase> {
         store.createIndex('isStarred', 'isStarred', { unique: false });
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onclose = () => {
+        cachedRecentDbPromise = null;
+        cachedRecentIdbFactory = null;
+      };
+      db.onversionchange = () => {
+        db.close();
+        cachedRecentDbPromise = null;
+        cachedRecentIdbFactory = null;
+      };
+      resolve(db);
+    };
+    req.onerror = () => {
+      cachedRecentDbPromise = null;
+      cachedRecentIdbFactory = null;
+      reject(req.error);
+    };
   });
+  return cachedRecentDbPromise;
 }
 
 function writeFallbackDocs(docs: RecentDocument[]): void {
@@ -284,6 +309,8 @@ export async function toggleStarDocument(id: string): Promise<boolean> {
         }
       };
       req.onerror = () => resolve(false);
+      tx.onerror = () => resolve(false);
+      tx.onabort = () => resolve(false);
     });
   } catch {
     const current = getFallbackDocs();
@@ -305,6 +332,7 @@ export async function removeRecentDocument(id: string): Promise<void> {
       tx.objectStore(STORE_NAME).delete(id);
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
     });
   } catch {
     // ignore

@@ -18,12 +18,13 @@ export interface AutoActionStoreState {
 }
 
 const createInitialAutoActionState = (): AutoActionStoreState => {
-  const sets = loadAutoActionSets();
+  const rawSets = loadAutoActionSets();
+  const sets = Array.isArray(rawSets) ? rawSets : [];
   const activeSet = sets[0];
   return {
     sets,
     activeSetId: activeSet?.id ?? 'set-manga-default',
-    selectedActionId: activeSet?.actions[0]?.id ?? null,
+    selectedActionId: Array.isArray(activeSet?.actions) ? (activeSet.actions[0]?.id ?? null) : null,
     isRecording: false,
     recordingActionId: null,
     isPlaying: false,
@@ -43,7 +44,7 @@ export const autoActionStoreActions = {
     if (!found) return;
     useAutoActionStore.setState({
       activeSetId: setId,
-      selectedActionId: found.actions[0]?.id ?? null,
+      selectedActionId: Array.isArray(found.actions) ? (found.actions[0]?.id ?? null) : null,
     });
   },
 
@@ -69,18 +70,24 @@ export const autoActionStoreActions = {
   createAction(name?: string, setId?: string): AutoAction {
     const state = useAutoActionStore.getState();
     const targetSetId = setId ?? state.activeSetId;
-    const targetSet = state.sets.find((s) => s.id === targetSetId) ?? state.sets[0];
-    const cleanName =
-      name?.trim() || `Auto Action ${(targetSet?.actions.length ?? 0) + 1}`;
+    let targetSet = state.sets.find((s) => s.id === targetSetId) ?? state.sets[0];
+    if (!targetSet) {
+      targetSet = autoActionStoreActions.createSet('Default Actions');
+    }
+    const existingActions = Array.isArray(targetSet.actions) ? targetSet.actions : [];
+    const cleanName = name?.trim() || `Auto Action ${existingActions.length + 1}`;
     const action: AutoAction = {
       id: `action-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
       name: cleanName,
       steps: [],
       createdAt: Date.now(),
     };
+    const resolvedSetId = targetSet.id;
     useAutoActionStore.setState((prev) => {
       const sets = prev.sets.map((s) =>
-        s.id === targetSet.id ? { ...s, actions: [...s.actions, action] } : s
+        s.id === resolvedSetId
+          ? { ...s, actions: [...(Array.isArray(s.actions) ? s.actions : []), action] }
+          : s
       );
       persist(sets);
       return { sets, selectedActionId: action.id };
@@ -92,7 +99,7 @@ export const autoActionStoreActions = {
     useAutoActionStore.setState((prev) => {
       const sets = prev.sets.map((s) => ({
         ...s,
-        actions: s.actions.filter((a) => a.id !== actionId),
+        actions: (Array.isArray(s.actions) ? s.actions : []).filter((a) => a.id !== actionId),
       }));
       persist(sets);
       const isRecTarget = prev.recordingActionId === actionId;
@@ -138,8 +145,10 @@ export const autoActionStoreActions = {
     useAutoActionStore.setState((prev) => {
       const sets = prev.sets.map((s) => ({
         ...s,
-        actions: s.actions.map((a) =>
-          a.id === prev.recordingActionId ? { ...a, steps: [...a.steps, step] } : a
+        actions: (Array.isArray(s.actions) ? s.actions : []).map((a) =>
+          a.id === prev.recordingActionId
+            ? { ...a, steps: [...(Array.isArray(a.steps) ? a.steps : []), step] }
+            : a
         ),
       }));
       persist(sets);
@@ -151,11 +160,11 @@ export const autoActionStoreActions = {
     useAutoActionStore.setState((prev) => {
       const sets = prev.sets.map((s) => ({
         ...s,
-        actions: s.actions.map((a) =>
+        actions: (Array.isArray(s.actions) ? s.actions : []).map((a) =>
           a.id === actionId
             ? {
                 ...a,
-                steps: a.steps.map((st) =>
+                steps: (Array.isArray(a.steps) ? a.steps : []).map((st) =>
                   st.id === stepId ? { ...st, enabled: st.enabled === false } : st
                 ),
               }
@@ -171,9 +180,12 @@ export const autoActionStoreActions = {
     useAutoActionStore.setState((prev) => {
       const sets = prev.sets.map((s) => ({
         ...s,
-        actions: s.actions.map((a) =>
+        actions: (Array.isArray(s.actions) ? s.actions : []).map((a) =>
           a.id === actionId
-            ? { ...a, steps: a.steps.filter((st) => st.id !== stepId) }
+            ? {
+                ...a,
+                steps: (Array.isArray(a.steps) ? a.steps : []).filter((st) => st.id !== stepId),
+              }
             : a
         ),
       }));
@@ -183,11 +195,12 @@ export const autoActionStoreActions = {
   },
 
   replaceSets(sets: AutoActionSet[]): void {
-    persist(sets);
+    const safeSets = Array.isArray(sets) ? sets : [];
+    persist(safeSets);
     useAutoActionStore.setState({
-      sets,
-      activeSetId: sets[0]?.id ?? '',
-      selectedActionId: sets[0]?.actions[0]?.id ?? null,
+      sets: safeSets,
+      activeSetId: safeSets[0]?.id ?? '',
+      selectedActionId: Array.isArray(safeSets[0]?.actions) ? (safeSets[0].actions[0]?.id ?? null) : null,
       isRecording: false,
       recordingActionId: null,
     });

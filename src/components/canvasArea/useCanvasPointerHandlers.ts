@@ -1,4 +1,4 @@
-import React, { useRef } from 'react';
+import React, { useEffect, useRef } from 'react';
 import {
   BrushSettings,
   CanvasDimensions,
@@ -11,10 +11,10 @@ import { ModifierAction } from '../../types/settings';
 import { CanvasNavigationHandle } from '../../hooks/useCanvasNavigation';
 import { screenToCanvas } from '../../utils/canvasUtils';
 import { resolvePointerModifierAction } from '../../utils/shortcutManager';
-import { shouldSuppressDomPointerEvent } from '../../utils/nativeTabletInput';
 import { isNativeStrokeTool } from '../../utils/nativeEngineBridge';
 import { isWorkspaceInteractionActive } from '../../utils/workspacePointerGuard';
 import { artworkTimeTracker } from '../../utils/artworkTimeTracker';
+import { recoveryService } from '../../services/recoveryService';
 import { toolStoreActions, uiStoreActions, useToolStore, useUiStore } from '../../stores';
 import { extractCoalescedEvents, extractPredictedEvents } from './types';
 
@@ -118,11 +118,22 @@ export function useCanvasPointerHandlers({
     };
   };
 
+  const modifierEyedropperCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      modifierEyedropperCleanupRef.current?.();
+      modifierEyedropperCleanupRef.current = null;
+    };
+  }, []);
+
   // Start continuous eyedropper sampling for modifier buttons (e.g. Right Click / Barrel Button)
   const startModifierEyedropper = (e: React.PointerEvent) => {
     if (!onSampleColor || !viewportRef.current) return;
     e.preventDefault();
     e.stopPropagation();
+
+    modifierEyedropperCleanupRef.current?.();
 
     let lastClientX = e.clientX;
     let lastClientY = e.clientY;
@@ -155,17 +166,29 @@ export function useCanvasPointerHandlers({
       lastClientY = ev.clientY;
       sampleAtClient(lastClientX, lastClientY, false);
     };
+    const cleanup = () => {
+      window.removeEventListener('pointermove', handleMove);
+      window.removeEventListener('pointerup', handleUp);
+      window.removeEventListener('pointercancel', handleCancel);
+      window.removeEventListener('blur', handleCancel);
+      if (modifierEyedropperCleanupRef.current === cleanup) {
+        modifierEyedropperCleanupRef.current = null;
+      }
+    };
     const handleUp = (ev: PointerEvent) => {
       lastClientX = ev.clientX;
       lastClientY = ev.clientY;
       sampleAtClient(lastClientX, lastClientY, true);
-      window.removeEventListener('pointermove', handleMove);
-      window.removeEventListener('pointerup', handleUp);
-      window.removeEventListener('pointercancel', handleUp);
+      cleanup();
     };
+    const handleCancel = () => {
+      cleanup();
+    };
+    modifierEyedropperCleanupRef.current = cleanup;
     window.addEventListener('pointermove', handleMove, { passive: true });
     window.addEventListener('pointerup', handleUp);
-    window.addEventListener('pointercancel', handleUp);
+    window.addEventListener('pointercancel', handleCancel);
+    window.addEventListener('blur', handleCancel);
   };
 
   // Open floating Quick Palette near cursor when mapped to 'quick-palette'
@@ -344,18 +367,11 @@ export function useCanvasPointerHandlers({
     }
 
     // When native DX12 `ink-engine` owns Brush/Decoration/Eraser strokes directly via lock-free SPSC
-    // rings (WinTab/Windows Ink/native mouse), skip JS stroke dispatch completely (zero IPC).
+    // rings (WinTab/Windows Ink/native mouse), notify recoveryService of active native drawing so
+    // checkpoints, timelapse readbacks & scratch-disk walks pause, then skip JS stroke dispatch.
     const isNativeOwned = nativeStrokeOwned ?? (nativeCanvasActive && isNativeStrokeTool(tool));
     if (isNativeOwned) {
-      return;
-    }
-
-    // Native WinTab / Windows Ink channel owns pen brush/eraser strokes; skip duplicate DOM
-    // pen events AND WinTab CXO_SYSTEM-synthesized mouse events (which carry constant pressure=0.5).
-    if (
-      (tool === 'brush' || tool === 'decoration' || tool === 'eraser') &&
-      shouldSuppressDomPointerEvent(e.pointerType, e.clientX, e.clientY)
-    ) {
+      recoveryService.notifyNativeStrokeStart();
       return;
     }
 
@@ -384,14 +400,6 @@ export function useCanvasPointerHandlers({
     if (isNativeOwned && activeDomPointerIdRef.current !== e.pointerId) {
       return;
     }
-    const isTrackedDomStroke = activeDomPointerIdRef.current === e.pointerId;
-    if (
-      !isTrackedDomStroke &&
-      (tool === 'brush' || tool === 'decoration' || tool === 'eraser') &&
-      shouldSuppressDomPointerEvent(e.pointerType, e.clientX, e.clientY)
-    ) {
-      return;
-    }
     const coalesced = extractCoalescedEvents(e);
     const predicted = extractPredictedEvents(e);
     (e as any).coalescedEvents = coalesced;
@@ -409,6 +417,7 @@ export function useCanvasPointerHandlers({
       activeDomPointerIdRef.current = null;
     }
     if (nativeCanvasActive && isNativeStrokeTool(tool) && !isTrackedDomStroke) {
+      recoveryService.notifyNativeStrokeEnd();
       if (tempEraserPrevToolRef.current !== null) {
         const prev = tempEraserPrevToolRef.current;
         tempEraserPrevToolRef.current = null;
@@ -416,16 +425,8 @@ export function useCanvasPointerHandlers({
       }
       return;
     }
-    if (
-      isTrackedDomStroke ||
-      !(
-        (tool === 'brush' || tool === 'decoration' || tool === 'eraser') &&
-        shouldSuppressDomPointerEvent(e.pointerType, e.clientX, e.clientY)
-      )
-    ) {
-      onPointerUp(e);
-      uiStoreActions.setIsDrawing(false);
-    }
+    onPointerUp(e);
+    uiStoreActions.setIsDrawing(false);
     try {
       const target = e.currentTarget as HTMLElement | null;
       if (target?.hasPointerCapture?.(e.pointerId)) {

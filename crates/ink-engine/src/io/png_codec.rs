@@ -187,6 +187,9 @@ pub fn decode_png_rgba8(png: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     if bit_depth != 8 && bit_depth != 16 {
         return Err(format!("Unsupported PNG bit depth: {bit_depth}"));
     }
+    if color_type == 3 && bit_depth != 8 {
+        return Err(format!("Unsupported indexed PNG bit depth: {bit_depth}"));
+    }
 
     let channels: usize = match color_type {
         0 => 1, // Grayscale
@@ -204,7 +207,8 @@ pub fn decode_png_rgba8(png: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
         .ok_or_else(|| "PNG buffer overflow".to_string())?;
 
     let mut raw = Vec::with_capacity(expected_raw);
-    let mut decoder = ZlibDecoder::new(idat.as_slice());
+    let max_decode = (expected_raw as u64).saturating_add(64);
+    let mut decoder = ZlibDecoder::new(idat.as_slice()).take(max_decode);
     decoder
         .read_to_end(&mut raw)
         .map_err(|e| format!("PNG zlib decode error: {e}"))?;
@@ -305,7 +309,11 @@ pub fn decode_png_rgba8(png: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
                     rgba[d + 2] = rgb[2];
                     rgba[d + 3] = a;
                 }
-                _ => unreachable!(),
+                _ => {
+                    return Err(format!(
+                        "Unsupported PNG color type/bit depth combination: {color_type}/{bit_depth}"
+                    ));
+                }
             }
         }
         std::mem::swap(&mut prev_row, &mut cur_row);

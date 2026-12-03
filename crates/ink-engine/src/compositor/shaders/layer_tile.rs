@@ -182,7 +182,7 @@ fn evaluate_mask_alpha(in: VsOut, use_nearest: bool) -> f32 {{
     if (mask_mode == 1u) {{
         return sample_sparse_mask(in.tex_uv, in.mask_slice, in.mask_default, use_nearest);
     }} else if (mask_mode == 2u) {{
-        let mask_uv = clamp(in.doc_coord / max(vec2<f32>(1.0), u.doc_size), vec2<f32>(0.0), vec2<f32>(1.0));
+        let mask_uv = clamp(in.pos.xy / max(vec2<f32>(1.0), u.viewport_size_phys), vec2<f32>(0.0), vec2<f32>(1.0));
         return textureSampleLevel(doc_mask_tex, linear_sampler, mask_uv, 0.0).r;
     }}
     return 1.0;
@@ -263,8 +263,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
         final_color.a *= mask_alpha * u.layer_opacity;
     }}
 
-    // Continuous-alpha clipping mask against base layer silhouette (when clipped == true)
-    if (u.flags0.z != 0u) {{
+    // Continuous-alpha clip mask (flags0.z == 1u: comic frame mask; 2u: hardware source-atop)
+    let clip_mode = u.flags0.z;
+    if (clip_mode == 1u) {{
         let px_coord = clamp(
             vec2<i32>(in.pos.xy),
             vec2<i32>(0),
@@ -293,8 +294,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
         }}
         let cs = clamp(final_color.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
         let blended = evaluate_blend_mode(cb, cs, blend_mode);
-        let dst_a = clamp(dst_premul.a, 0.0, 1.0);
-        final_color = vec4<f32>(mix(cs, blended, dst_a), final_color.a);
+        if (clip_mode == 2u) {{
+            // Hardware source-atop multiplies output RGB by dst_a, so no src-outside-dst mix!
+            final_color = vec4<f32>(blended, final_color.a);
+        }} else {{
+            let dst_a = clamp(dst_premul.a, 0.0, 1.0);
+            final_color = vec4<f32>(mix(cs, blended, dst_a), final_color.a);
+        }}
     }}
 
     return vec4<f32>(final_color.rgb * final_color.a, final_color.a);
