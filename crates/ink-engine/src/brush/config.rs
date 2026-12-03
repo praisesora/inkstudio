@@ -1222,6 +1222,36 @@ impl NativeBrushConfig {
         })
     }
 
+    /// Makes this stroke use the relief lighting a layer already established.
+    ///
+    /// Impasto relief is lit per *layer* at composite time (the stored heightfield is brush-agnostic),
+    /// so every stroke on a layer is shaded with one shared light. Without this, each new stroke
+    /// overwrote the layer light with the active brush's depth / gloss / contrast / angle and thereby
+    /// re-lit all previously painted strokes, which made old paint change its texture whenever the
+    /// brush was switched. Only the *lighting* fields are replaced: `enabled` and `bristle_relief`
+    /// (the part that shapes how this brush deposits height) are left untouched, so the brush still
+    /// paints exactly the same relief.
+    ///
+    /// No-op (returns `false`) when the brush has no active impasto or the layer light is switched
+    /// off / flat, in which case adopting it would make this brush's relief invisible.
+    pub fn adopt_layer_impasto_light(&mut self, light: &crate::document::ImpastoLayerLight) -> bool {
+        if !light.enabled || light.depth <= 0.001 || light.relief_contrast <= 0.001 {
+            return false;
+        }
+        let Some(imp) = self.impasto.as_mut() else {
+            return false;
+        };
+        if !imp.enabled {
+            return false;
+        }
+        imp.depth = light.depth;
+        imp.gloss = light.gloss;
+        imp.relief_contrast = light.relief_contrast;
+        imp.light_azimuth = light.light_azimuth;
+        imp.light_elevation = light.light_elevation;
+        true
+    }
+
     /// Effective pigment mixing strength (`0..=1`) honoring both `perceptual_mixing` and `natural_paint.pigment_mixing_strength`.
     #[inline]
     pub fn effective_pigment_strength(&self) -> f32 {
@@ -1323,5 +1353,60 @@ impl NativeBrushConfig {
                 .as_ref()
                 .map(|t| t.is_active() && t.use_out)
                 .unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod impasto_light_adoption_tests {
+    use super::*;
+    use crate::document::ImpastoLayerLight;
+
+    fn brush_with(depth: f32, gloss: f32, contrast: f32, elev: f32, relief: f32) -> NativeBrushConfig {
+        NativeBrushConfig {
+            impasto: Some(ImpastoSettings {
+                enabled: true,
+                depth,
+                bristle_relief: relief,
+                gloss,
+                relief_contrast: contrast,
+                light_azimuth: 225.0,
+                light_elevation: elev,
+            }),
+            ..NativeBrushConfig::default()
+        }
+    }
+
+    /// Regression: switching from a "filbert"-like brush to a "blender"-like brush must not re-light
+    /// the paint already on the layer. The blender adopts the layer's light, so the value committed
+    /// back to the layer is unchanged, while its own relief shaping (`bristle_relief`) is preserved.
+    #[test]
+    fn second_brush_adopts_layer_light_and_keeps_relief_shaping() {
+        let filbert = brush_with(0.66, 0.56, 0.60, 34.0, 0.72);
+        let layer_light = filbert.impasto_layer_light().unwrap();
+
+        let mut blender = brush_with(0.45, 0.32, 0.48, 36.0, 0.68);
+        assert_ne!(blender.impasto_layer_light().unwrap(), layer_light);
+
+        assert!(blender.adopt_layer_impasto_light(&layer_light));
+        assert_eq!(blender.impasto_layer_light().unwrap(), layer_light);
+        let imp = blender.impasto.unwrap();
+        assert!(imp.enabled);
+        assert_eq!(imp.bristle_relief, 0.68, "relief shaping must stay the brush's own");
+    }
+
+    #[test]
+    fn no_adoption_when_layer_light_is_off_or_brush_has_no_impasto() {
+        let mut b = brush_with(0.45, 0.32, 0.48, 36.0, 0.68);
+        let before = b.clone();
+        let off = ImpastoLayerLight { enabled: false, ..ImpastoLayerLight::default() };
+        let flat = ImpastoLayerLight { depth: 0.0, ..ImpastoLayerLight::default() };
+        assert!(!b.adopt_layer_impasto_light(&off));
+        assert!(!b.adopt_layer_impasto_light(&flat));
+        assert_eq!(b.impasto, before.impasto);
+
+        let mut none = NativeBrushConfig::default();
+        none.impasto = None;
+        assert!(!none.adopt_layer_impasto_light(&ImpastoLayerLight::default()));
+        assert!(none.impasto.is_none());
     }
 }

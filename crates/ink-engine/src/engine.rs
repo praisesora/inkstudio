@@ -1132,6 +1132,12 @@ impl EngineThreadState {
                 && !is_selection_stroke
                 && (layer.grid.format == TileFormat::Monochrome1Bit
                     || matches!(layer.meta.expression_color, Some(ExpressionColor::Monochrome)));
+            // Relief light the layer already carries (only meaningful once it holds impasto paint).
+            let layer_impasto_light = if layer.grid.has_impasto() {
+                layer.meta.impasto_light
+            } else {
+                None
+            };
             (
                 doc.id.clone(),
                 layer_id,
@@ -1139,10 +1145,12 @@ impl EngineThreadState {
                 doc.dimensions.height.max(1),
                 is_mono,
                 is_mask_stroke,
+                layer_impasto_light,
             )
         };
 
-        let (doc_id, layer_id, doc_w, doc_h, mono_layer, is_mask_stroke) = target_info;
+        let (doc_id, layer_id, doc_w, doc_h, mono_layer, is_mask_stroke, layer_impasto_light) =
+            target_info;
 
         let mut stroke_brush = self.full_brush.clone();
         if inverted_eraser && !is_selection_stroke {
@@ -1183,6 +1191,15 @@ impl EngineThreadState {
             stroke_brush.impasto = None;
             stroke_brush.render_mode = crate::brush::BrushRenderMode::Stamp;
             stroke_brush.brush_combine_mode = crate::brush::CspBrushCombineMode::Normal;
+        }
+
+        // Impasto relief is lit per layer, not per stroke: keep painting with the light the layer
+        // already has so switching brushes never re-lights (re-textures) the existing paint. The
+        // live overlay and the commit both read the light from this brush config, so they agree.
+        if !is_selection_stroke && !is_mask_stroke {
+            if let Some(light) = layer_impasto_light.as_ref() {
+                stroke_brush.adopt_layer_impasto_light(light);
+            }
         }
 
         self.stroke_id_counter = self.stroke_id_counter.wrapping_add(1);
