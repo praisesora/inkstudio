@@ -353,7 +353,8 @@ fn cs_update_bristle_load(@builtin(global_invocation_id) gid: vec3<u32>) {{
         let seg_vec = cap.p0_p1.zw - cap.p0_p1.xy;
         let ds = length(seg_vec);
         let length_f = clamp(cap.phys.w, 0.32, 1.0);
-        let flank_drop = clamp(cap.strand.z, 0.25, 1.0);
+        // Per-capsule paint-contact factor (outer-flank feathering x staggered touchdown entry)
+        let flank_drop = clamp(cap.strand.z, 0.05, 1.0);
         let flags_bits = u32(cap.strand.w + 0.5);
         let is_underbed = ((flags_bits & 1u) != 0u);
 
@@ -435,22 +436,29 @@ fn cs_update_bristle_load(@builtin(global_invocation_id) gid: vec3<u32>) {{
                     let load_ratio = select(0.0, min(1.0, cur_load / init_load), init_load > 0.05);
                     let depletion_pickup_boost = (1.0 - load_ratio) * 0.40 * (1.0 - eff_amount * 0.50);
 
-                    let w_canvas = 2.05
+                    // Bristle-scale wet pickup vs. the brush's own fresh paint reservoir: a well
+                    // loaded brush keeps its color and only gradually marbles in the wet canvas paint.
+                    let w_canvas = 1.35
                         * wetness
                         * canvas.a
                         * viscosity_resist
                         * mode_pickup_mult
                         * bristle_pickup_mod
-                        * (amount_allowance + depletion_pickup_boost)
+                        * (0.30 + amount_allowance * 0.70 + depletion_pickup_boost)
                         * (0.55 + 0.45 * pressure);
                     let w_fresh = eff_amount
-                        * (0.48 + 0.52 * cur_load)
-                        * select(1.0, 0.72, mode == 1u);
+                        * (0.40 + 0.60 * cur_load)
+                        * select(2.1, 1.6, mode == 1u);
                     let w_total = w_canvas + w_fresh;
                     let eq_fresh_ratio = select(1.0, w_fresh / w_total, w_total > 1e-4);
 
                     let eq_color = mix_paint_color(canvas.rgb, fg, eq_fresh_ratio);
-                    let char_dist = (11.0 + stretch * 28.0) * (0.70 + viscosity * 0.55);
+                    // Large paint reservoirs (heavy load, big brushes) change color slowly along the stroke
+                    let size_scale = clamp(u.extra.y / 60.0, 0.5, 3.0);
+                    let char_dist = (48.0 + stretch * 130.0)
+                        * (0.70 + viscosity * 0.55)
+                        * (0.45 + 1.1 * eff_amount * max(load_ratio, 0.25))
+                        * size_scale;
                     let step_rate = select(
                         min(0.35, (1.0 - eq_fresh_ratio) * 0.50 * canvas.a),
                         1.0 - exp(-(ds * max(0.45, w_total)) / char_dist),
@@ -494,7 +502,7 @@ fn cs_update_bristle_load(@builtin(global_invocation_id) gid: vec3<u32>) {{
             carry_a,
             is_pure_blender
         );
-        let pressure_alpha = 0.34 + 0.66 * pow(pressure, 0.78);
+        let pressure_alpha = 0.50 + 0.50 * pow(pressure, 0.70);
         let step_a = clamp(density * load_cov * pressure_alpha, 0.0, 1.0);
 
         // If pure blender hasn't touched canvas paint yet, emit zero alpha
@@ -646,31 +654,50 @@ fn sample_surface_height(
     return clamp(g, 0.0, 1.0);
 }}
 
-// Physical Paint <-> Canvas Tooth contact evaluation:
-// - Firm pressure + heavy paint load -> fills canvas valleys 100% smoothly like butter (zero waffle grid!)
-// - Light pressure / low load / outer flanks / dryBrush / pastel -> skips valleys & catches crisp woven peaks!
+// Physical paint <-> canvas tooth contact.
+// `avail` is the paint actually available at the contact patch (bristle load x pressure x tilt):
+// - loaded bristles under real pressure flood every canvas valley (solid buttery body, zero grid)
+// - as paint runs out (stroke tails, touchdown, flicked outer hairs, dry brush) only the raised
+//   weave peaks are caught, breaking the stroke into the crisp dotted "dry brush" texture.
 fn evaluate_tooth_contact(
     h_canvas: f32,
-    eff_load: f32,
-    curved_p: f32,
-    tilt_reduction: f32,
+    avail: f32,
     grain_depth: f32,
     dry_brush: f32,
-    effective_dry: f32,
-    softness_inv: f32,
 ) -> f32 {{
-    let c_load = clamp(eff_load, 0.0, 1.0);
-    let penetration = clamp((curved_p * 0.50 + c_load * 0.50) * (0.38 + 0.62 * c_load) * tilt_reduction, 0.0, 1.0);
-    let valley_fill = smoothstep(0.45, 0.84, penetration);
-    let cutoff = effective_dry * (1.0 - penetration * 0.82) * 0.82;
-    let ct = clamp((h_canvas - cutoff) * softness_inv, 0.0, 1.0);
-    let smooth_t = ct * ct * (3.0 - 2.0 * ct);
-    let mask_strength = clamp(
-        (grain_depth + dry_brush) * (1.0 - valley_fill * 0.96),
+    let a = clamp(avail, 0.0, 1.0);
+    let starve = 1.0 - a;
+    let dryness = clamp(
+        starve * starve * (0.62 + dry_brush * 0.95) + starve * (dry_brush * 0.30 + grain_depth * 0.16) - 0.05,
         0.0,
         1.0,
     );
-    return 1.0 - mask_strength + mask_strength * smooth_t;
+    if (dryness <= 0.001) {{
+        return 1.0;
+    }}
+    // Threshold rises toward the weave peaks as the brush dries out
+    let cutoff = dryness * 1.02 - 0.10;
+    let soft = 0.10 + (1.0 - dryness) * 0.10;
+    let caught = smoothstep(cutoff - soft, cutoff + soft, h_canvas);
+    return mix(1.0, caught, clamp(dryness * 2.4, 0.0, 1.0));
+}}
+
+// Fraction of the wet relief that survives under a brush pass of coverage `a`
+// (0.92 contact x 78% flattening; full coverage keeps 28% of the old body).
+fn np_relief_keep(a: f32) -> f32 {{
+    return max(1.0 - 0.7176 * clamp(a, 0.0, 1.0), 0.05);
+}}
+
+fn np_hash11(p: f32) -> f32 {{
+    return fract(sin(p * 127.1 + 311.7) * 43758.5453);
+}}
+
+// Smooth 1D value noise (C1) used for along-stroke paint clumping on every bristle track
+fn np_vnoise1(x: f32) -> f32 {{
+    let i = floor(x);
+    let f = x - i;
+    let w = f * f * (3.0 - 2.0 * f);
+    return mix(np_hash11(i), np_hash11(i + 1.0), w);
 }}
 
 @compute @workgroup_size(8, 8, 1)
@@ -686,10 +713,13 @@ fn cs_raster_natural_paint(@builtin(global_invocation_id) gid: vec3<u32>) {{
     var cur_h = max(textureLoad(height_pool, lp, slot, 0).r, 0.0);
     let track_cov = (u.bin_info.z != 0u);
     let meta_in = select(vec4<f32>(0.0), textureLoad(cov_pool, lp, slot, 0), track_cov);
-    var cur_cov = meta_in.r;
+    // Per-pixel stroke state (cleared when a tile is first touched by a stroke):
+    //   r: accumulated stroke coverage, g: last arc position, b: last bristle,
+    //   a: relief height at the start of the current pass (order-independent re-sculpting)
+    var stroke_a = meta_in.r;
     var last_arc_u = select(-9999.0, (meta_in.g - 1.0) * 10.0, meta_in.g > 0.5);
     var last_bristle = i32(round(meta_in.b)) - 2; // -2=none, -1=underbed, 0..63=bristle
-    var stroke_a = meta_in.a;
+    var pass_base_h = meta_in.a;
 
     let bin_start = u.bin_info.x;
     let bin_count = u.bin_info.y;
@@ -719,33 +749,30 @@ fn cs_raster_natural_paint(@builtin(global_invocation_id) gid: vec3<u32>) {{
     let need_surf = has_grain_or_dry || (granulation > 0.005);
     let has_static_grain = (u.flags0.x == 0u) || (u.flags0.x == 3u);
 
-    let effective_dry = max(dry_brush, grain_depth * 0.68);
-    let softness_inv = 1.0 / max(0.06, 0.14 + (1.0 - effective_dry) * 0.22);
-
     let impasto_enabled = (u.flags0.y != 0u);
-    let impasto_depth = clamp(u.impasto0.x, 0.0, 2.5);
     let bristle_relief = select(0.40, clamp(u.impasto0.y, 0.0, 1.5), impasto_enabled);
+    let hardness = clamp(u.impasto0.w, 0.0, 1.0);
     let alpha_lock = (u.flags0.z != 0u);
     let mode = u.flags0.w;
     let base_alpha_lock = cur_col.a;
     let use_blur = (u.flags1.w != 0u) && (u.extra.x > 0.01);
     let blur_str = clamp(u.extra.x, 0.0, 1.0);
     let pigment_str = clamp(u.extra.y, 0.0, 1.0);
-    let use_pigment_blend = pigment_str > 0.005;
 
     let half_brush_w = max(2.0, u.surface1.w * 0.5);
     let self_pass_window = max(14.0, half_brush_w * 0.90);
-    let edge_soft = clamp(1.4 + (1.0 - bristle_relief) * 1.0, 1.25, 2.5);
-    let half_edge_soft = edge_soft * 0.5;
-    let inv_edge_soft = 1.0 / edge_soft;
-    let pi = 3.14159265;
+    // Anti-aliased strand edge width in px (softer brushes -> softer bristle edges)
+    let edge_soft = clamp(1.05 + (1.0 - hardness) * 1.1, 1.0, 2.4);
+    // Bristle crest width relative to the strand's coverage radius: narrow crests carve visible
+    // parallel grooves between neighboring bristles while coverage stays solid.
+    let crest_frac = clamp(0.94 - bristle_relief * 0.26, 0.62, 0.94);
+    let inv_crest = 1.0 / crest_frac;
 
-    // Cache static canvas tooth once per hit pixel
     var has_static_h = false;
     var static_h_canvas = 0.5;
-    var last_h_canvas = 0.5;
+    var has_gran_h = false;
+    var gran_h = 0.5;
     var did_paint_hit = false;
-    var did_impasto_hit = false;
     var max_blur_f = 0.0;
 
     for (var bi: u32 = 0u; bi < bin_count; bi = bi + 1u) {{
@@ -758,7 +785,7 @@ fn cs_raster_natural_paint(@builtin(global_invocation_id) gid: vec3<u32>) {{
 
         let p0 = cap.p0_p1.xy;
         let p1 = cap.p0_p1.zw;
-        let r_max = max(cap.geom.x, cap.geom.y) + 1.5;
+        let r_max = max(cap.geom.x, cap.geom.y) + edge_soft + 0.5;
         if (doc_pos.x < min(p0.x, p1.x) - r_max || doc_pos.x > max(p0.x, p1.x) + r_max ||
             doc_pos.y < min(p0.y, p1.y) - r_max || doc_pos.y > max(p0.y, p1.y) + r_max) {{
             continue;
@@ -773,8 +800,8 @@ fn cs_raster_natural_paint(@builtin(global_invocation_id) gid: vec3<u32>) {{
         let closest = p0 + ab * t;
         let diff = doc_pos - closest;
         let rad = max(mix(cap.geom.x, cap.geom.y, t), 0.5);
-        let max_r = rad + 0.85;
         let dist2 = dot(diff, diff);
+        let max_r = rad + edge_soft * 0.5;
         if (dist2 >= max_r * max_r) {{
             continue;
         }}
@@ -795,37 +822,28 @@ fn cs_raster_natural_paint(@builtin(global_invocation_id) gid: vec3<u32>) {{
 
         let pressure = clamp(cap.geom.z, 0.05, 1.0);
         let tilt_mag = clamp(cap.motion.z, 0.0, 1.0);
-        let load = mix(cap.load_h.x, cap.load_h.y, t);
-        let raw_h = mix(cap.load_h.z, cap.load_h.w, t);
+        let load = clamp(mix(cap.load_h.x, cap.load_h.y, t), 0.0, 1.0);
+        let raw_h = max(mix(cap.load_h.z, cap.load_h.w, t), 0.0);
         let interp_a = mix(a0, a1, t);
+        let dist = sqrt(dist2);
+        let norm_d = dist / rad;
 
         var base_alpha = 0.0;
-        var groove_crown = 1.0;
-        var trough_carve = 0.0;
-        var eff_load_for_tooth = load;
-        var max_local_h = raw_h;
-
+        var crest = 0.0;
+        var avail_scale = 1.0;
         if (is_underbed) {{
-            let core_r = rad * 0.62;
-            if (dist2 <= core_r * core_r) {{
-                base_alpha = interp_a;
-                groove_crown = 1.0;
-            }} else {{
-                let norm_d = sqrt(dist2) / rad;
-                let flank_t = clamp((norm_d - 0.62) / 0.38, 0.0, 1.0);
-                let core_env = 1.0 - flank_t * flank_t * (3.0 - 2.0 * flank_t);
-                base_alpha = interp_a * core_env;
-                groove_crown = 0.55 + 0.45 * core_env;
-                eff_load_for_tooth = load * (0.28 + 0.72 * core_env);
-            }}
-            max_local_h = raw_h * groove_crown;
+            // Cohesive paint body: flat plateau with a soft shoulder
+            let flank_t = clamp((norm_d - 0.55) / 0.45, 0.0, 1.0);
+            let core_env = 1.0 - flank_t * flank_t * (3.0 - 2.0 * flank_t);
+            base_alpha = interp_a * core_env;
+            crest = core_env;
+            avail_scale = 0.35 + 0.65 * core_env;
         }} else {{
-            let dist = sqrt(dist2);
-            let norm_d = dist / rad;
-            let aa_edge = 1.0 - clamp((dist - (rad - half_edge_soft)) * inv_edge_soft, 0.0, 1.0);
+            // Smooth anti-aliased coverage footprint
+            let aa_edge = 1.0 - smoothstep(rad - edge_soft * 0.5, rad + edge_soft * 0.5, dist);
             base_alpha = interp_a * aa_edge;
 
-            // BristleHybrid mode: modulate hybrid stamp capsule by brush tip texture (or soft radial falloff)
+            // BristleHybrid: modulate the hybrid stamp capsule by the brush tip texture (or soft falloff)
             if (is_hybrid) {{
                 if (u.flags1.z != 0u) {{
                     let ang = cap.motion.w;
@@ -846,12 +864,12 @@ fn cs_raster_natural_paint(@builtin(global_invocation_id) gid: vec3<u32>) {{
                 }}
             }}
 
-            let u_crown = max(0.0, 1.0 - norm_d * norm_d);
-            groove_crown = select(0.0, sqrt(u_crown) * (0.35 + 0.65 * u_crown), u_crown > 0.0);
-            if (norm_d > 0.60 && norm_d < 0.98) {{
-                trough_carve = sin(((norm_d - 0.60) / 0.38) * pi) * 0.36 * bristle_relief;
-            }}
-            max_local_h = raw_h * (0.14 + 1.02 * groove_crown * (0.42 + 0.58 * bristle_relief));
+            // Bristle ridge: broad rounded top carved by a narrow groove at its foot (a combed
+            // paint body, not a bundle of round wires)
+            let cd = min(norm_d * inv_crest, 1.0);
+            let cd2 = cd * cd;
+            let c1 = 1.0 - cd2 * cd;
+            crest = c1 * (0.55 + 0.45 * c1);
         }}
 
         base_alpha = base_alpha * sel_a;
@@ -859,17 +877,43 @@ fn cs_raster_natural_paint(@builtin(global_invocation_id) gid: vec3<u32>) {{
             continue;
         }}
 
-        // Same-bristle / same-pass underbed conservative early-out
-        if (is_underbed && is_same_pass && stroke_a >= base_alpha && (!impasto_enabled || cur_h >= max_local_h)) {{
+        // Along-stroke paint clumping: each bristle track thickens & thins organically
+        var clump = 1.0;
+        if (!is_underbed && (flags_bits & 4u) != 0u) {{
+            // Palette knife: a smooth troweled plateau with only long, faint chatter striations
+            clump = 0.95 + 0.07 * np_vnoise1(arc_u * 0.03 + f32(bristle_idx) * 3.7);
+        }} else if (!is_underbed) {{
+            let seed = f32(bristle_idx) * 7.137 + 3.1;
+            let n1 = np_vnoise1(arc_u * 0.042 + seed);
+            let n2 = np_vnoise1(arc_u * 0.13 + seed * 1.7 + 11.0);
+            clump = 0.76 + 0.34 * n1 + 0.10 * (n2 - 0.5);
+        }}
+
+        let max_local_h = select(
+            raw_h * (0.16 + 0.84 * crest) * clump,
+            raw_h * (0.30 + 0.70 * crest),
+            is_underbed
+        );
+
+        // Conservative early-outs (already fully covered & sculpted by this same pass)
+        // (Only this pass's fresh film counts against the ridge; the retained old relief does not.)
+        let pass_film = select(
+            cur_h,
+            cur_h - pass_base_h * np_relief_keep(stroke_a),
+            mode != 2u
+        );
+        // (+0.05 covers the largest thin-film weave term a capsule can add)
+        let film_done = !impasto_enabled || pass_film >= max_local_h + 0.05;
+        if (is_underbed && is_same_pass && stroke_a >= base_alpha && film_done) {{
             last_arc_u = arc_u;
             continue;
         }}
-        if (is_same_bristle && stroke_a >= base_alpha && (!impasto_enabled || cur_h >= max_local_h)) {{
+        if (is_same_bristle && stroke_a >= base_alpha && film_done) {{
             last_arc_u = arc_u;
             continue;
         }}
 
-        // Sample high-DPI canvas surface heightfield (cached across capsules for static modes!)
+        // High-DPI canvas surface heightfield (cached once per pixel for static mappings)
         var h_canvas = 0.5;
         if (need_surf) {{
             if (has_static_grain) {{
@@ -884,48 +928,59 @@ fn cs_raster_natural_paint(@builtin(global_invocation_id) gid: vec3<u32>) {{
                 let seg_sin = select(0.0, ab.y / seg_len, seg_len > 1e-4);
                 h_canvas = sample_surface_height(doc_pos, arc_u, cap.strand.y, half_brush_w, seg_cos, seg_sin);
             }}
-            last_h_canvas = h_canvas;
         }}
 
         var tooth_contact = 1.0;
         if (has_grain_or_dry) {{
             let curved_p = select(pow(pressure, pen_curve), pressure, pen_is_linear);
-            let tilt_red = 1.0 - tilt_mag * 0.45;
-            tooth_contact = evaluate_tooth_contact(
-                h_canvas,
-                eff_load_for_tooth,
-                curved_p,
-                tilt_red,
-                grain_depth,
-                dry_brush,
-                effective_dry,
-                softness_inv,
+            let tilt_red = 1.0 - tilt_mag * 0.40;
+            let avail = clamp(
+                (0.30 + 0.70 * curved_p) * pow(max(load * avail_scale, 0.0), 0.65) * tilt_red * 1.32,
+                0.0,
+                1.0,
             );
+            tooth_contact = evaluate_tooth_contact(h_canvas, avail, grain_depth, dry_brush);
         }}
 
         var src_a = base_alpha * tooth_contact;
         var sr_rgb = mix(cap.rgba0.rgb, cap.rgba1.rgb, t);
-        // Watercolor granulation (per-capsule, non-compounding): pigment settles out of suspension
-        // into recessed cold-press valleys and drains lightly off raised peaks!
+        // Watercolor granulation: pigment settles into recessed paper valleys and drains off peaks
         if (granulation > 0.005) {{
-            let valley = 1.0 - h_canvas;
-            let gran_boost = clamp(1.0 + granulation * (valley * 2.35 - 0.44), 0.16, 2.75);
+            // Pigment settles over the paper's dome/valley structure, not its per-texel fiber
+            // noise: low-pass the heightfield (5-tap, ~1.6 px) so granulation reads as soft
+            // pooled pigment instead of digital speckle. Cached per pixel for static mappings.
+            if (!has_gran_h) {{
+                let o = 1.6;
+                let s1 = sample_surface_height(doc_pos + vec2<f32>(o, 0.55), arc_u, cap.strand.y, half_brush_w, 1.0, 0.0);
+                let s2 = sample_surface_height(doc_pos + vec2<f32>(-o, -0.55), arc_u, cap.strand.y, half_brush_w, 1.0, 0.0);
+                let s3 = sample_surface_height(doc_pos + vec2<f32>(-0.55, o), arc_u, cap.strand.y, half_brush_w, 1.0, 0.0);
+                let s4 = sample_surface_height(doc_pos + vec2<f32>(0.55, -o), arc_u, cap.strand.y, half_brush_w, 1.0, 0.0);
+                gran_h = h_canvas * 0.36 + (s1 + s2 + s3 + s4) * 0.16;
+                has_gran_h = has_static_grain;
+            }}
+            let valley = 1.0 - gran_h;
+            // Dense, heavily charged washes saturate: settling shows mostly in lighter glazes
+            let gran_eff = granulation * (1.0 - 0.45 * clamp(src_a, 0.0, 1.0));
+            let gran_boost = clamp(1.0 + gran_eff * (valley * 1.75 - 0.34), 0.45, 2.4);
             src_a = clamp(src_a * gran_boost, 0.0, 1.0);
-            sr_rgb = clamp(sr_rgb * (1.0 - granulation * valley * 0.22), vec3<f32>(0.0), vec3<f32>(1.0));
+            sr_rgb = clamp(sr_rgb * (1.0 - gran_eff * valley * 0.22), vec3<f32>(0.0), vec3<f32>(1.0));
         }}
         if (src_a <= 0.002) {{
             continue;
         }}
-        var strand_h = select(
-            max_local_h * (0.35 + 0.65 * tooth_contact),
-            max_local_h * (0.45 + 0.55 * tooth_contact),
-            is_underbed
-        );
-        // Subtle non-compounding canvas weave relief ONLY on thin outer paint fringes (buried under thick oil!)
+
+        // Paint thickness that actually lands: starved contacts leave thin scumbled films
+        var strand_h = max_local_h * (0.30 + 0.70 * tooth_contact);
         if (impasto_enabled && grain_depth > 0.01 && strand_h > 0.001) {{
-            let paint_cover = clamp(strand_h * 1.45, 0.0, 1.0);
-            let thin_weave = pow(1.0 - paint_cover, 2.2) * grain_depth;
-            strand_h = max(0.0, strand_h + (h_canvas - 0.5) * thin_weave * 0.06);
+            // Canvas weave telegraphs only through genuinely thin paint films: judged by the whole
+            // film this bristle lays (its crest thickness), never by the groove between two
+            // thick bristles (a loaded body buries the weave completely).
+            // Only where the bristle actually starves on the tooth (dry-brush scumble) does the
+            // weave print into the film; a loaded contact floods the valleys completely.
+            let film = raw_h * clump * (0.30 + 0.70 * tooth_contact);
+            let starved = clamp((1.0 - tooth_contact) * 2.5, 0.0, 1.0);
+            let thin = pow(clamp(1.0 - film * 1.6, 0.0, 1.0), 2.0) * starved;
+            strand_h = max(0.0, strand_h + (h_canvas - 0.5) * thin * grain_depth * 0.10);
         }}
 
         did_paint_hit = true;
@@ -933,120 +988,62 @@ fn cs_raster_natural_paint(@builtin(global_invocation_id) gid: vec3<u32>) {{
             max_blur_f = max(max_blur_f, clamp(blur_str * src_a * 0.55, 0.0, 0.85));
         }}
 
-        // Exact pre-Rust same-bristle / same-pass / cross-pass accumulation & 3D trough carving!
-        if (is_underbed) {{
-            if (is_same_pass) {{
-                if (src_a > stroke_a) {{
-                    if (last_bristle < 0) {{
-                        // Blend onto existing canvas if cur_col had underlying paint, else overwrite stroke color
-                        if (cur_col.a > stroke_a + 0.01) {{
-                            let inc_a = clamp((src_a - stroke_a) / max(0.001, 1.0 - stroke_a), 0.0, 1.0);
-                            cur_col = composite_pigment_over(cur_col, vec4<f32>(sr_rgb, inc_a), pigment_str);
-                        }} else {{
-                            cur_col = vec4<f32>(sr_rgb, max(cur_col.a, src_a));
-                        }}
-                    }} else {{
-                        let fill_w = (src_a - stroke_a) / max(0.001, src_a);
-                        cur_col = vec4<f32>(mix(cur_col.rgb, sr_rgb, fill_w), max(cur_col.a, src_a));
-                    }}
-                    stroke_a = src_a;
-                    cur_cov = max(cur_cov, src_a);
-                }}
-                if (impasto_enabled && strand_h > cur_h) {{
-                    cur_h = strand_h;
-                    did_impasto_hit = true;
-                }}
-            }} else {{
-                let deposit_a = min(1.0, src_a * 0.94);
-                cur_col = composite_pigment_over(cur_col, vec4<f32>(sr_rgb, deposit_a), pigment_str);
-                stroke_a = min(1.0, deposit_a + stroke_a * (1.0 - deposit_a));
-                cur_cov = min(1.0, cur_cov + deposit_a * (1.0 - cur_cov));
-                if (impasto_enabled) {{
-                    if (mode == 2u) {{
-                        cur_h = mix(cur_h, max(cur_h * 0.86, strand_h), deposit_a * 0.65);
-                    }} else {{
-                        cur_h = cur_h * (1.0 - deposit_a * 0.72) + strand_h * (0.28 + deposit_a * 0.72);
-                    }}
-                    did_impasto_hit = true;
-                }}
-                last_bristle = -1;
-            }}
-        }} else if (is_same_bristle) {{
-            if (src_a > stroke_a) {{
-                if (cur_col.a > stroke_a + 0.01) {{
-                    let inc_a = clamp((src_a - stroke_a) / max(0.001, 1.0 - stroke_a), 0.0, 1.0);
-                    cur_col = composite_pigment_over(cur_col, vec4<f32>(sr_rgb, inc_a), pigment_str);
-                }} else {{
-                    cur_col = vec4<f32>(sr_rgb, max(cur_col.a, src_a));
-                }}
-                stroke_a = src_a;
-                cur_cov = max(cur_cov, src_a);
-            }}
-            if (impasto_enabled && strand_h > cur_h) {{
-                cur_h = strand_h;
-                did_impasto_hit = true;
-            }}
-        }} else if (is_same_pass) {{
-            let over_bed = (last_bristle == -1);
-            let max_a = max(stroke_a, src_a);
-            let min_a = min(stroke_a, src_a);
-            let overlap_pool = select(0.25, 0.35, over_bed) + granulation * 0.65;
-            let target_a = min(1.0, max_a + min_a * overlap_pool);
-            if (target_a > 0.0005) {{
-                let blend_w = select(
-                    src_a / max(0.001, src_a + stroke_a),
-                    min(0.92, src_a * 1.15),
-                    over_bed
-                );
-                let diff_c = sr_rgb - cur_col.rgb;
-                let dist_c2 = dot(diff_c, diff_c);
-                var next_rgb: vec3<f32>;
-                if (!over_bed && use_pigment_blend && cur_col.a > 0.002 && dist_c2 > 0.038) {{
-                    next_rgb = mix_pigments_fast_srgb(cur_col.rgb, sr_rgb, blend_w, pigment_str);
-                }} else {{
-                    next_rgb = mix(cur_col.rgb, sr_rgb, blend_w);
-                }}
-                cur_col = vec4<f32>(next_rgb, max(cur_col.a, target_a));
-                stroke_a = target_a;
-                cur_cov = max(cur_cov, target_a);
-            }}
-            if (impasto_enabled) {{
-                if (over_bed) {{
-                    if (trough_carve > 0.01) {{
-                        cur_h = max(cur_h * (1.0 - trough_carve), strand_h);
-                    }} else {{
-                        cur_h = max(cur_h, cur_h * 0.42 + strand_h);
-                    }}
-                    if (groove_crown > 0.25) {{
-                        last_bristle = bristle_idx;
-                    }}
-                }} else {{
-                    if (trough_carve > 0.01 && strand_h < cur_h) {{
-                        cur_h = cur_h * (1.0 - trough_carve * 0.35);
-                    }} else if (strand_h > cur_h) {{
-                        cur_h = strand_h;
-                        last_bristle = bristle_idx;
-                    }}
-                }}
-                did_impasto_hit = true;
-            }}
-        }} else {{
-            // Cross-pass (new stroke over existing paint or looping pass!):
-            // Full 8-band Kubelka-Munk composite + physical wet-paint height re-sculpting!
-            let deposit_a = min(1.0, src_a * 0.97);
-            cur_col = composite_pigment_over(cur_col, vec4<f32>(sr_rgb, deposit_a), pigment_str);
-            stroke_a = min(1.0, deposit_a + stroke_a * (1.0 - deposit_a));
-            cur_cov = min(1.0, cur_cov + deposit_a * (1.0 - cur_cov));
+        if (!is_same_pass) {{
+            // First contact of this pass: lay new paint over whatever is on the canvas
+            // (Kubelka-Munk wet-into-wet only where the film is thin) and re-sculpt the wet relief.
+            let deposit_a = min(1.0, src_a);
+            let km = pigment_str * (0.35 + 0.65 * (1.0 - deposit_a));
+            cur_col = composite_pigment_over(cur_col, vec4<f32>(sr_rgb, deposit_a), km);
+            stroke_a = min(1.0, stroke_a + deposit_a * (1.0 - stroke_a));
+            pass_base_h = cur_h;
             if (impasto_enabled) {{
                 if (mode == 2u) {{
-                    // Pure blender smears & carves subtle bristle grooves into existing impasto
-                    cur_h = mix(cur_h, max(cur_h * 0.85, strand_h), deposit_a * 0.72);
+                    // Pure blender drags existing ridges and carves its own bristle tracks
+                    cur_h = mix(cur_h, max(cur_h * 0.80, strand_h + cur_h * 0.30), deposit_a * 0.75);
                 }} else {{
-                    cur_h = cur_h * (1.0 - deposit_a * 0.78) + strand_h * (0.22 + deposit_a * 0.85);
+                    // Wet relief under the brush is flattened in proportion to coverage and the new
+                    // paint film lands on top of it: h = base * keep(coverage) + film.
+                    cur_h = pass_base_h * np_relief_keep(stroke_a) + strand_h * deposit_a;
                 }}
-                did_impasto_hit = true;
             }}
             last_bristle = bristle_idx;
+        }} else {{
+            // Same pass: overlapping bristles/body build up paint coverage (a continuous bristle
+            // re-crossing its own track only extends coverage, never double-deposits)
+            // Neighboring bristles of one pass close the body (the brush opacity still caps it)
+            let overlap_gain = select(0.85, 0.0, is_same_bristle);
+            let opacity_cap = max(src_a, clamp(u.extra.w, 0.01, 1.0));
+            let target_a = min(opacity_cap, max(src_a, stroke_a + src_a * (1.0 - stroke_a) * overlap_gain));
+            let a_before = stroke_a;
+            if (target_a > stroke_a + 1e-4) {{
+                let inc_a = clamp((target_a - stroke_a) / max(0.001, 1.0 - stroke_a), 0.0, 1.0);
+                cur_col = composite_pigment_over(cur_col, vec4<f32>(sr_rgb, inc_a), pigment_str * 0.5);
+                stroke_a = target_a;
+            }}
+            if (impasto_enabled && mode != 2u) {{
+                // Order-independent re-sculpting: h = base * keep(coverage) + max(bristle films).
+                // The relief retained under this pass depends only on the pass's accumulated
+                // coverage and the fresh film is the union (max) of every bristle ridge, so the
+                // result never depends on which capsule touched the pixel first (no joint
+                // artifacts), and overlapping bristles of one pass never shave each other.
+                let film = max(cur_h - pass_base_h * np_relief_keep(a_before), 0.0);
+                cur_h = pass_base_h * np_relief_keep(stroke_a) + max(film, strand_h * src_a);
+            }}
+            if (!is_same_bristle && !is_underbed && last_bristle != -2) {{
+                // Interleave neighboring bristles' individually picked-up colors (multi-color streaks)
+                let w = clamp(src_a * crest * 0.85, 0.0, 0.85);
+                if (w > 0.002) {{
+                    cur_col = vec4<f32>(mix(cur_col.rgb, sr_rgb, w), cur_col.a);
+                }}
+            }}
+            if (impasto_enabled && mode == 2u) {{
+                cur_h = max(cur_h, mix(cur_h, strand_h, 0.6));
+            }}
+            if (!is_underbed && crest > 0.25) {{
+                last_bristle = bristle_idx;
+            }} else if (last_bristle == -2) {{
+                last_bristle = bristle_idx;
+            }}
         }}
         last_arc_u = arc_u;
     }}
@@ -1083,7 +1080,7 @@ fn cs_raster_natural_paint(@builtin(global_invocation_id) gid: vec3<u32>) {{
     if (track_cov) {{
         let enc_arc = select(0.0, clamp(last_arc_u * 0.1 + 1.0, 1.0, 65000.0), last_arc_u > -9000.0);
         let enc_br = f32(clamp(last_bristle + 2, 0, 66));
-        textureStore(dst_cov, lp, vec4<f32>(cur_cov, enc_arc, enc_br, stroke_a));
+        textureStore(dst_cov, lp, vec4<f32>(stroke_a, enc_arc, enc_br, pass_base_h));
     }}
 }}
 "#
@@ -2230,7 +2227,7 @@ impl GpuNaturalPaintEngine {
         if config.is_natural_paint_brush() {
             let need_wet = config.wet_edge > 0.01;
             // Always enable cmix_cov (Rgba16Float) for NaturalPaint so cs_raster_natural_paint tracks
-            // exact per-pixel (cov, last_arc_u, last_bristle, stroke_a) same-pass/cross-pass state!
+            // exact per-pixel (cov, last_arc_u, last_bristle, pass_base_height) same-pass/cross-pass state!
             self.pools.configure_cmix_post_pools(device, need_wet, true);
             let _ = self.dirty_bank.acquire_bristle_buffer_with_id(
                 device,

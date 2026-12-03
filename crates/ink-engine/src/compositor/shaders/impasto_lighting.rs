@@ -3,15 +3,12 @@
 //! 1. `IMPASTO_HEIGHT_PROJECT_WGSL`: Projects sparse `256×256` `R16Float` impasto heightfield
 //!    tiles (from `GpuTilePool::impasto_atlas` and/or an active live stroke's height tiles)
 //!    into a viewport-space `R16Float` heightfield target.
-//! 2. `IMPASTO_LIGHTING_WGSL`: Exact GPU port of InkStudio's sculptural 3D impasto relief shader
-//!    (`NaturalPaintRenderer.ts`):
-//!    - Hardware-bilinear 2D separable `[0.22, 0.56, 0.22]` pre-smoothed heightfield (silky oil crests!)
-//!    - Document-space-invariant 3×3 Sobel normal derivation + centered directional diffuse
-//!    - 5-tap directional 3D ray-marched cast self-shadows on paint ridges AND spatial cast drop
-//!      shadows onto bare canvas / lower layers & semi-transparent paint edges
-//!    - Bristle-valley micro-AO, subsurface scattering shadow floor, and chromatic shadow deepening
-//!    - Specular shadow suppression, adaptive dark-pigment oil sheen + warm studio key lift, and
-//!      two-lobe oil gloss (broad satin wrap + crisp glossy crest catchlights).
+//! 2. `IMPASTO_LIGHTING_WGSL`: Sculptural 3D impasto relief shader:
+//!    - Bilinear pre-smoothed heightfield interpreted as physical paint thickness (document px)
+//!    - Document-space-invariant normalized 3×3 Sobel slopes (normals never saturate)
+//!    - Flat-normalized Lambert diffuse, soft ray-marched self shadows and groove AO
+//!    - Two-lobe oil sheen (satin + crisp wet catchlights on bristle crests)
+//!    - Soft drop shadows onto bare canvas / lower layers & semi-transparent paint edges
 
 /// Projects sparse `256×256` `R16Float` height tiles (from both base layer atlas and optional live
 /// stroke atlas) into a viewport `R16Float` surface with seamless cross-tile 3×3 neighbor bilinear
@@ -169,7 +166,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 "#;
 
 /// Fullscreen scissored Impasto 3D Relief Lighting + Spatial Cast Shadows pass
-/// (`Rgba16Float` color + `R16Float` height -> lit `Rgba16Float`).
+/// (`Rgba16Float` premultiplied color + `R16Float` height -> lit `Rgba16Float`).
+///
+/// Height is interpreted as physical paint thickness: `h * depth_px` document pixels. All slopes are
+/// true `dh/dx` derivatives (normalized Sobel), so normals never saturate and the relief keeps smooth,
+/// continuous gradients at every zoom level. Shading model:
+/// - Lambert diffuse normalized to flat paint (flat paint keeps its exact pigment color)
+/// - Two-lobe Blinn-Phong oil sheen (soft satin + crisp wet catchlights on bristle crests)
+/// - Soft ray-marched self-shadowing along the light direction + gentle groove ambient occlusion
+/// - Subtle drop shadows cast by thick ridges onto bare canvas / thin paint edges
 pub const IMPASTO_LIGHTING_WGSL: &str = r#"
 struct ImpastoLightUniforms {
     viewport_size_phys: vec2<f32>,
@@ -210,69 +215,41 @@ fn sample_raw_h(uv: vec2<f32>, min_uv: vec2<f32>, max_uv: vec2<f32>) -> f32 {
     return max(textureSampleLevel(height_tex, lin_sampler, clamp(uv, min_uv, max_uv), 0.0).r, 0.0);
 }
 
-// Exact hardware-bilinear 2D separable Gaussian smoothing in 4 taps!
-// Eliminates single-pixel stair-stepping so oil crests look buttery, liquid, and sculptural.
-fn sample_smooth_h(
-    uv: vec2<f32>,
-    doc_step: vec2<f32>,
-    min_uv: vec2<f32>,
-    max_uv: vec2<f32>,
-    depth_scale: f32,
-) -> f32 {
-    let o = doc_step * 0.52;
+// 4-tap bilinear box (~[1 2 1] tent at document scale): removes single-texel stair steps so paint
+// crests stay buttery while every bristle groove survives.
+fn sample_smooth_h(uv: vec2<f32>, doc_step: vec2<f32>, min_uv: vec2<f32>, max_uv: vec2<f32>) -> f32 {
+    let o = doc_step * 0.5;
     let a = sample_raw_h(uv + vec2<f32>(-o.x, -o.y), min_uv, max_uv);
     let b = sample_raw_h(uv + vec2<f32>( o.x, -o.y), min_uv, max_uv);
     let c = sample_raw_h(uv + vec2<f32>(-o.x,  o.y), min_uv, max_uv);
     let d = sample_raw_h(uv + vec2<f32>( o.x,  o.y), min_uv, max_uv);
-    return (a + b + c + d) * 0.25 * depth_scale;
+    return (a + b + c + d) * 0.25;
 }
 
-// 6-tap directional 3D heightfield cast-shadow raymarcher with soft physical penumbra
-fn eval_cast_shadow(
+// Soft heightfield shadow: marches toward the light and measures how far nearby paint rises above
+// the light ray (in document px of paint thickness). Returns occlusion in [0, 1].
+fn eval_shadow(
     uv: vec2<f32>,
-    h_origin: f32,
+    h0_px: f32,
     dl_uv: vec2<f32>,
-    ray_slope: f32,
-    shadow_scale: f32,
+    tan_elev: f32,
+    depth_px: f32,
     doc_step: vec2<f32>,
     min_uv: vec2<f32>,
     max_uv: vec2<f32>,
-    depth_scale: f32,
 ) -> f32 {
-    var max_occ = 0.0;
-
-    // Tap 0: 1.2 doc px (tight contact occlusion right next to thick ridge walls)
-    var occ = sample_smooth_h(uv + dl_uv * 1.2, doc_step, min_uv, max_uv, depth_scale) - (h_origin + ray_slope * 1.2);
-    if (occ > 0.0) {
-        max_occ = max(max_occ, occ * 0.94);
+    var occ = 0.0;
+    var d = 1.0;
+    for (var i: i32 = 0; i < 7; i = i + 1) {
+        let h_s = sample_smooth_h(uv + dl_uv * d, doc_step, min_uv, max_uv) * depth_px;
+        let above = h_s - (h0_px + d * tan_elev);
+        // Penumbra widens with distance -> soft, physically plausible contact shadows
+        let pen = 0.22 + d * 0.11;
+        let falloff = 1.0 - d / 13.0;
+        occ = max(occ, clamp(above / pen, 0.0, 1.0) * falloff);
+        d = d + 1.0 + f32(i) * 0.35;
     }
-    // Tap 1: 2.5 doc px
-    occ = sample_smooth_h(uv + dl_uv * 2.5, doc_step, min_uv, max_uv, depth_scale) - (h_origin + ray_slope * 2.5);
-    if (occ > 0.0) {
-        max_occ = max(max_occ, occ * 0.72);
-    }
-    // Tap 2: 4.1 doc px
-    occ = sample_smooth_h(uv + dl_uv * 4.1, doc_step, min_uv, max_uv, depth_scale) - (h_origin + ray_slope * 4.1);
-    if (occ > 0.0) {
-        max_occ = max(max_occ, occ * 0.48);
-    }
-    // Tap 3: 5.9 doc px
-    occ = sample_smooth_h(uv + dl_uv * 5.9, doc_step, min_uv, max_uv, depth_scale) - (h_origin + ray_slope * 5.9);
-    if (occ > 0.0) {
-        max_occ = max(max_occ, occ * 0.26);
-    }
-    // Tap 4: 7.8 doc px
-    occ = sample_smooth_h(uv + dl_uv * 7.8, doc_step, min_uv, max_uv, depth_scale) - (h_origin + ray_slope * 7.8);
-    if (occ > 0.0) {
-        max_occ = max(max_occ, occ * 0.11);
-    }
-    // Tap 5: 9.6 doc px (soft far penumbra tail for tall palette-knife & impasto walls)
-    occ = sample_smooth_h(uv + dl_uv * 9.6, doc_step, min_uv, max_uv, depth_scale) - (h_origin + ray_slope * 9.6);
-    if (occ > 0.0) {
-        max_occ = max(max_occ, occ * 0.035);
-    }
-
-    return clamp(max_occ * shadow_scale, 0.0, 1.0);
+    return occ;
 }
 
 @fragment
@@ -287,7 +264,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (imp_depth <= 0.01) {
         return base;
     }
-
     let imp_gloss = clamp(u.params0.y, 0.0, 1.5);
     let imp_contrast = clamp(u.params0.z, 0.0, 3.0);
     let zoom_scale = clamp(u.params0.w, 0.25, 4.0);
@@ -298,153 +274,113 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let max_uv = max(min_uv, (u.viewport_size_phys - vec2<f32>(0.5)) * inv_tex);
     let uv = in.clip_pos.xy * inv_tex;
 
-    // Document-space 1px step in UV space so normals & spatial cast shadows stay locked to artwork at every zoom!
+    // One document pixel in UV space -> relief stays locked to the artwork at every zoom level.
     let doc_step = inv_tex * zoom_scale;
-    let depth_scale = imp_depth * 1.75;
+    // Paint thickness scale: stored height 1.0 == `depth_px` document pixels of oil.
+    let depth_px = 0.45 + imp_depth * 3.1;
 
     let l = normalize(u.light_dir.xyz);
     let horiz_len = max(length(l.xy), 1e-4);
-    let dl = l.xy / horiz_len;
-    let dl_uv = dl * doc_step;
-    let ray_slope = (l.z / horiz_len) * 0.088;
+    let dl_uv = (l.xy / horiz_len) * doc_step;
+    let tan_elev = l.z / horiz_len;
+    let shadow_rgb = vec3<f32>(0.075, 0.066, 0.095);
 
-    let shadow_scale = 1.65 + imp_contrast * 1.50;
-    let under_shadow_scale = 0.14 + imp_depth * 0.22;
-    let shadow_rgb = vec3<f32>(24.0 / 255.0, 21.0 / 255.0, 32.0 / 255.0);
-
-    // 1. Bare canvas / lower-layer pixel: thick impasto ridges cast real 3D spatial drop shadows!
+    // 1. Bare canvas / lower-layer pixel: thick ridges cast soft drop shadows onto the support.
     if (base.a <= 0.003) {
-        if (imp_depth > 0.22) {
-            let cast_s = eval_cast_shadow(
-                uv,
-                0.0,
-                dl_uv,
-                ray_slope,
-                shadow_scale,
-                doc_step,
-                min_uv,
-                max_uv,
-                depth_scale,
-            );
-            if (cast_s > 0.05) {
-                let shadow_a = min(0.28, pow(cast_s, 1.25) * under_shadow_scale);
+        if (imp_depth > 0.2) {
+            let s = eval_shadow(uv, 0.0, dl_uv, tan_elev, depth_px, doc_step, min_uv, max_uv);
+            let shadow_a = s * (0.08 + imp_contrast * 0.10) * min(1.0, imp_depth);
+            if (shadow_a > 0.004) {
                 return vec4<f32>(shadow_rgb * shadow_a, shadow_a);
             }
         }
         return base;
     }
 
-    // 2. Painted pixel: 3x3 smoothed Sobel normals + centered diffuse + 5-tap self-shadow +
-    //    micro-AO + chromatic shadow deepening + adaptive dark-oil satin sheen & 2-lobe gloss!
+    // 2. Painted pixel: normalized Sobel slope (true dh/dx in px/px)
     let dx = doc_step.x;
     let dy = doc_step.y;
-    let h_tl = sample_smooth_h(uv + vec2<f32>(-dx, -dy), doc_step, min_uv, max_uv, depth_scale);
-    let h_t  = sample_smooth_h(uv + vec2<f32>(0.0, -dy), doc_step, min_uv, max_uv, depth_scale);
-    let h_tr = sample_smooth_h(uv + vec2<f32>( dx, -dy), doc_step, min_uv, max_uv, depth_scale);
-    let h_l  = sample_smooth_h(uv + vec2<f32>(-dx, 0.0), doc_step, min_uv, max_uv, depth_scale);
-    let h_c  = sample_smooth_h(uv,                        doc_step, min_uv, max_uv, depth_scale);
-    let h_r  = sample_smooth_h(uv + vec2<f32>( dx, 0.0), doc_step, min_uv, max_uv, depth_scale);
-    let h_bl = sample_smooth_h(uv + vec2<f32>(-dx,  dy), doc_step, min_uv, max_uv, depth_scale);
-    let h_b  = sample_smooth_h(uv + vec2<f32>(0.0,  dy), doc_step, min_uv, max_uv, depth_scale);
-    let h_br = sample_smooth_h(uv + vec2<f32>( dx,  dy), doc_step, min_uv, max_uv, depth_scale);
+    let h_tl = sample_smooth_h(uv + vec2<f32>(-dx, -dy), doc_step, min_uv, max_uv);
+    let h_t  = sample_smooth_h(uv + vec2<f32>(0.0, -dy), doc_step, min_uv, max_uv);
+    let h_tr = sample_smooth_h(uv + vec2<f32>( dx, -dy), doc_step, min_uv, max_uv);
+    let h_l  = sample_smooth_h(uv + vec2<f32>(-dx, 0.0), doc_step, min_uv, max_uv);
+    let h_c  = sample_smooth_h(uv,                        doc_step, min_uv, max_uv);
+    let h_r  = sample_smooth_h(uv + vec2<f32>( dx, 0.0), doc_step, min_uv, max_uv);
+    let h_bl = sample_smooth_h(uv + vec2<f32>(-dx,  dy), doc_step, min_uv, max_uv);
+    let h_b  = sample_smooth_h(uv + vec2<f32>(0.0,  dy), doc_step, min_uv, max_uv);
+    let h_br = sample_smooth_h(uv + vec2<f32>( dx,  dy), doc_step, min_uv, max_uv);
 
-    let gx_paint = (h_tr + 2.0 * h_r + h_br) - (h_tl + 2.0 * h_l + h_bl);
-    let gy_paint = (h_bl + 2.0 * h_b + h_br) - (h_tl + 2.0 * h_t + h_tr);
+    let gx = ((h_tr + 2.0 * h_r + h_br) - (h_tl + 2.0 * h_l + h_bl)) * (0.125 * depth_px);
+    let gy = ((h_bl + 2.0 * h_b + h_br) - (h_tl + 2.0 * h_t + h_tr)) * (0.125 * depth_px);
 
-    if (h_c < 1e-4 && abs(gx_paint) + abs(gy_paint) < 1e-4) {
+    if (h_c < 1e-4 && abs(gx) + abs(gy) < 1e-4) {
         return base;
     }
 
-    let hp_raw = sample_raw_h(uv, min_uv, max_uv);
-    let relief_scale = 4.0 + imp_depth * 8.0;
-    let nx = -(gx_paint * relief_scale);
-    let ny = -(gy_paint * relief_scale);
-    let inv_nlen = inverseSqrt(nx * nx + ny * ny + 1.0);
-    let n = vec3<f32>(nx * inv_nlen, ny * inv_nlen, inv_nlen);
-
-    let grad_mag = sqrt(gx_paint * gx_paint + gy_paint * gy_paint);
-    let slope_mask = min(1.0, grad_mag * 2.8);
-
-    // Centered directional diffuse: flat paint (0,0,1) produces delta=0 (preserves true pigment hue!)
-    let n_dot_l = dot(n, l);
-    let raw_diff = n_dot_l - l.z;
-    let diff_amp = 0.36 + imp_contrast * 0.52;
-    let diffuse_delta = raw_diff * diff_amp;
-
-    // Real directional 3D cast self-shadow from neighboring taller bristle ridges
-    let cast_shadow = eval_cast_shadow(
-        uv,
-        h_c,
-        dl_uv,
-        ray_slope,
-        shadow_scale,
-        doc_step,
-        min_uv,
-        max_uv,
-        depth_scale,
-    );
-    let cast_darken_scale = 0.30 + imp_contrast * 0.26;
-    let cast_darken = cast_shadow * cast_darken_scale;
-
-    // Deep bristle-valley micro-AO
-    let avg_h = (h_t + h_b + h_l + h_r + (h_tl + h_tr + h_bl + h_br) * 0.5) * (1.0 / 6.0);
-    let concavity = max(0.0, avg_h - h_c);
-    let ao_scale = 1.0 + imp_contrast * 1.5;
-    let ao = min(0.28, concavity * ao_scale);
-
     // Unpremultiply base color (straight sRGB 0..1)
     let alpha_in = clamp(base.a, 0.0, 1.0);
-    let inv_a = 1.0 / max(alpha_in, 1e-5);
-    var rgb = clamp(base.rgb * inv_a, vec3<f32>(0.0), vec3<f32>(1.0));
-    let base_lum = dot(rgb, vec3<f32>(0.299, 0.587, 0.114));
+    var rgb = clamp(base.rgb / max(alpha_in, 1e-5), vec3<f32>(0.0), vec3<f32>(1.0));
+    let base_lum = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
 
-    // Physical oil subsurface scattering floor: light translucent pigments hold rich luminous shadows!
-    let sss_floor = 0.44 + base_lum * 0.18;
-    let shade_mult = clamp(1.0 + diffuse_delta - ao - cast_darken, sss_floor, 1.28);
+    // Relief contrast exaggerates perceived slope without ever saturating the normal
+    let slope_gain = 0.85 + imp_contrast * 0.55;
+    let n = normalize(vec3<f32>(-gx * slope_gain, -gy * slope_gain, 1.0));
+    let n_dot_l = dot(n, l);
 
-    // Chromatic richness in shadows: real oil crevices & cast shadows deepen in chroma instead of muddying!
-    let shadow_amt = 1.0 - shade_mult;
-    if (shadow_amt > 0.02) {
-        let sat_boost = 1.0 + shadow_amt * 0.50;
-        rgb = clamp(vec3<f32>(base_lum) + (rgb - vec3<f32>(base_lum)) * sat_boost, vec3<f32>(0.0), vec3<f32>(1.0));
+    // Lambert relative to flat paint: flat == 1.0 (keeps true pigment hue), lit flanks brighten,
+    // flanks turned away from the light fall into soft shade.
+    let lambert = max(n_dot_l, 0.0) / max(l.z, 0.05);
+    let diff_amp = 0.48 + imp_contrast * 0.30;
+    var shade = 1.0 + (lambert - 1.0) * diff_amp;
+
+    // Soft self-shadow from taller neighboring ridges
+    let h_c_px = h_c * depth_px;
+    let shadow = eval_shadow(uv, h_c_px, dl_uv, tan_elev, depth_px, doc_step, min_uv, max_uv);
+    shade = shade * (1.0 - shadow * (0.24 + imp_contrast * 0.18));
+
+    // Groove ambient occlusion (concavity in px of paint)
+    let ring = (h_t + h_b + h_l + h_r) * 0.25 * 0.6 + (h_tl + h_tr + h_bl + h_br) * 0.25 * 0.4;
+    let concavity = max(0.0, ring - h_c) * depth_px;
+    shade = shade * (1.0 - min(0.22, concavity * (0.45 + imp_contrast * 0.35)));
+
+    // Translucent oil keeps luminous shadows (never crushes to black)
+    shade = clamp(shade, 0.50 + base_lum * 0.14, 1.45);
+
+    // Slightly richer chroma inside shadows instead of muddy gray
+    let shadow_amt = clamp(1.0 - shade, 0.0, 1.0);
+    if (shadow_amt > 0.01) {
+        rgb = clamp(vec3<f32>(base_lum) + (rgb - vec3<f32>(base_lum)) * (1.0 + shadow_amt * 0.35), vec3<f32>(0.0), vec3<f32>(1.0));
     }
 
-    // Physically suppress specular reflections inside real directional cast shadows!
-    let spec_vis = max(0.06, 1.0 - cast_shadow * 0.88);
-    let oil_thickness_mask = min(1.0, 0.24 + hp_raw * 1.15) * spec_vis;
-
-    // Adaptive sheen: dark/Prussian oil gets crisp sculptural studio sheen; bright oil gets soft creamy luster!
-    let dark_sheen_boost = 1.55 - base_lum * 0.94;
-    let spec_factor = slope_mask * oil_thickness_mask * dark_sheen_boost;
-    let key_lift_base = (0.20 + imp_gloss * 0.30) * (0.45 + imp_contrast * 0.55) * (110.0 / 255.0);
-    let key_lift = max(0.0, raw_diff) * spec_factor * key_lift_base;
-
-    // Two-lobe oil sheen (broad satin wrap + crisp glossy crest catchlights)
+    // Oil sheen: specular only where there is real paint body and the surface is lit
     let h_vec = normalize(l + vec3<f32>(0.0, 0.0, 1.0));
-    let n_dot_h = max(0.0, dot(n, h_vec));
-    var total_spec = key_lift;
-    if (n_dot_h > 0.0) {
-        let satin_amp = (0.12 + imp_gloss * 0.24) * (0.45 + imp_depth * 0.60);
-        let gloss_amp = imp_gloss * (0.24 + imp_depth * 0.44);
-        let satin_exp = 10.0 + imp_gloss * 11.0;
-        let gloss_exp = 30.0 + imp_gloss * 46.0;
-        let s_pow = pow(n_dot_h, satin_exp);
-        let g_pow = pow(n_dot_h, gloss_exp);
-        total_spec = total_spec + (s_pow * satin_amp * (124.0 / 255.0) + g_pow * gloss_amp * (195.0 / 255.0)) * spec_factor;
-    }
+    let n_dot_h = max(dot(n, h_vec), 0.0);
+    let body = smoothstep(0.02, 0.30, h_c_px / max(depth_px, 0.001) + 0.08) * smoothstep(0.05, 0.6, alpha_in);
+    let lit_vis = (1.0 - shadow * 0.9) * smoothstep(-0.05, 0.25, n_dot_l);
+    let satin_exp = 10.0 + imp_gloss * 14.0;
+    let gloss_exp = 34.0 + imp_gloss * 70.0;
+    let satin = pow(n_dot_h, satin_exp) * (0.06 + imp_gloss * 0.20);
+    let catch_light = pow(n_dot_h, gloss_exp) * (0.22 + imp_gloss * 0.85);
+    // Flat paint facing the viewer shows only a faint satin haze; crests catch crisp highlights
+    let flat_h = pow(h_vec.z, satin_exp) * (0.06 + imp_gloss * 0.20);
+    let spec = max(0.0, satin - flat_h * 0.85 + catch_light) * body * lit_vis * min(1.0, 0.45 + imp_depth * 0.65);
 
-    // Warm studio highlight tint (#fffbf2) + rich sculpted shadows
+    // Lit flanks of saturated paint cannot brighten by scaling alone (channels clip): real paint
+    // turned toward the light reads lighter and slightly toward the light's color.
+    let lift = max(shade - 1.0, 0.0);
     let warm_tint = vec3<f32>(1.0, 0.985, 0.955);
-    var lit = clamp(rgb * shade_mult + warm_tint * total_spec, vec3<f32>(0.0), vec3<f32>(1.0));
+    let diffuse = rgb * shade + (warm_tint - rgb) * clamp(lift * 0.38, 0.0, 0.35);
+    var lit = clamp(diffuse + warm_tint * spec, vec3<f32>(0.0), vec3<f32>(1.0));
     var out_a = alpha_in;
 
-    // Subtle under-edge spatial cast shadow behind thick impasto edges (never darkens thin blended edges!)
-    if (out_a < 0.98 && imp_depth > 0.22 && cast_shadow > 0.06) {
-        let under_a = min(0.24, pow(cast_shadow, 1.25) * under_shadow_scale);
-        let comb_a = out_a + under_a * (1.0 - out_a);
-        if (comb_a > 0.001) {
+    // Drop shadow under thin / semi-transparent paint edges next to thick ridges
+    if (out_a < 0.98 && imp_depth > 0.2) {
+        let s_under = eval_shadow(uv, 0.0, dl_uv, tan_elev, depth_px, doc_step, min_uv, max_uv);
+        let under_a = s_under * (0.08 + imp_contrast * 0.10) * min(1.0, imp_depth);
+        if (under_a > 0.004) {
+            let comb_a = out_a + under_a * (1.0 - out_a);
             let bg_w = under_a * (1.0 - out_a);
-            lit = clamp((lit * out_a + shadow_rgb * bg_w) / comb_a, vec3<f32>(0.0), vec3<f32>(1.0));
+            lit = clamp((lit * out_a + shadow_rgb * bg_w) / max(comb_a, 1e-5), vec3<f32>(0.0), vec3<f32>(1.0));
             out_a = comb_a;
         }
     }

@@ -361,7 +361,7 @@ describe('Decoration tool group (CSP-style)', () => {
     container = null;
   });
 
-  it('keeps only the 6 core pen built-in brushes and zero built-in decoration brushes', () => {
+  it('keeps the 6 core pens + 13 Natural Paint built-in brushes and zero built-in decoration brushes', () => {
     expect(BUILTIN_BRUSHES.map((b) => b.id)).toEqual([
       'g-pen',
       'real-g-pen',
@@ -369,6 +369,19 @@ describe('Decoration tool group (CSP-style)', () => {
       'rough-pen',
       'dot-pen',
       'calligraphy',
+      'impasto-bristle-oil',
+      'wet-mixing-filbert',
+      'dry-bristle-rake',
+      'heavy-body-acrylic',
+      'palette-knife-impasto',
+      'velvet-gouache',
+      'granulating-watercolor',
+      'oil-bristle-blender',
+      'pastel-stick-canvas',
+      'wide-hog-flat-oil',
+      'splayed-fan-foliage',
+      'sumi-ink-wash-natural',
+      'matte-casein-tempera',
     ]);
     expect(DECORATION_BRUSH_SECTIONS.map((s) => s.label)).toEqual([
       'Background',

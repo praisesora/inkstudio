@@ -11,6 +11,23 @@ import {
   type BrushSettings,
 } from '../../types/editor';
 
+// Must match `NATURAL_PAINT_PRESET_IDS` in crates/ink-engine/src/phase5_tests/natural_paint_presets.rs
+const NATURAL_PAINT_PRESET_IDS = [
+  'impasto-bristle-oil',
+  'wet-mixing-filbert',
+  'dry-bristle-rake',
+  'heavy-body-acrylic',
+  'palette-knife-impasto',
+  'velvet-gouache',
+  'granulating-watercolor',
+  'oil-bristle-blender',
+  'pastel-stick-canvas',
+  'wide-hog-flat-oil',
+  'splayed-fan-foliage',
+  'sumi-ink-wash-natural',
+  'matte-casein-tempera',
+];
+
 describe('Phase 5: 100% Native Rust + wgpu Brush Routing & Serialization', () => {
   const rasterLayer = { type: 'raster' as const, locked: false, visible: true };
   const vectorLayer = { type: 'vector' as const, locked: false, visible: true };
@@ -23,6 +40,7 @@ describe('Phase 5: 100% Native Rust + wgpu Brush Routing & Serialization', () =>
       'rough-pen',
       'dot-pen',
       'calligraphy',
+      ...NATURAL_PAINT_PRESET_IDS,
     ]);
     for (const preset of BUILTIN_BRUSHES) {
       const cfg = getBuiltinBrushConfig(preset.id);
@@ -90,5 +108,48 @@ describe('Phase 5: 100% Native Rust + wgpu Brush Routing & Serialization', () =>
     expect(payload.naturalPaint).toBeTruthy();
     expect(payload.impasto).toBeTruthy();
     expect((payload.impasto as Record<string, unknown>).enabled).toBe(true);
+  });
+
+  it('serializes every built-in Natural Paint preset as a native bristle-ribbon brush', async () => {
+    for (const id of NATURAL_PAINT_PRESET_IDS) {
+      const def = BUILTIN_BRUSHES.find((b) => b.id === id);
+      expect(def, id).toBeTruthy();
+      expect(def!.category).toBe('natural-paint');
+      const cfg = getBuiltinBrushConfig(id)!;
+      const s = def!.settings;
+      const bs: BrushSettings = {
+        size: 24,
+        minSizeFactor: 0.2,
+        color: '#112233',
+        opacity: 1,
+        flow: 1,
+        spacing: 0.1,
+        hardness: 0.9,
+        usePressure: true,
+        smoothing: true,
+        stabilization: 0,
+        preset: id,
+        ...cfg,
+      };
+      const payload = await buildNativeBrushConfigPayload('brush', bs, '#112233', '#ffffff', false);
+      expect(payload.presetKey, id).toBe(id);
+      expect(['bristle-ribbon', 'bristle-hybrid']).toContain(payload.renderMode);
+      expect(payload.renderMode, id).toBe(s.renderMode);
+      expect(payload.size, id).toBe(s.size);
+      expect(payload.mixingMode, id).toBe(s.mixingMode);
+      expect(payload.surfaceTextureId, id).toBe(s.surfaceTextureId);
+      expect(payload.grainMappingMode, id).toBe('canvas-locked');
+      expect(payload.textureDensity, id).toBe(s.textureDensity);
+      const bristle = payload.bristle as Record<string, unknown>;
+      expect(bristle.profile, id).toBe(s.bristle!.profile);
+      expect(bristle.count, id).toBe(s.bristle!.count);
+      const np = payload.naturalPaint as Record<string, unknown>;
+      expect(np.enabled, id).toBe(true);
+      expect(np.paintLoad, id).toBe(s.naturalPaint!.paintLoad);
+      expect(np.dryBrush, id).toBe(s.naturalPaint!.dryBrush);
+      const imp = payload.impasto as Record<string, unknown>;
+      expect(imp.enabled, id).toBe(s.impasto!.enabled);
+      expect(imp.depth, id).toBe(s.impasto!.depth);
+    }
   });
 });

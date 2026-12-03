@@ -161,6 +161,7 @@ export const CanvasArtboardOverlays: React.FC<CanvasArtboardOverlaysProps> = ({
           zoom={liveZoom}
           flipX={liveFlipX}
           flipY={liveFlipY}
+          hideActionBar={Boolean(transformSession?.active)}
           onDeselect={onDeselect || (() => {})}
           onTransformSelection={onTransformSelection || (() => {})}
           onFillScreentone={onFillScreentone || (() => {})}
@@ -187,6 +188,16 @@ export const CanvasArtboardOverlays: React.FC<CanvasArtboardOverlaysProps> = ({
           flipX={liveFlipX}
           flipY={liveFlipY}
           isSpaceDown={canvasProps.isSpaceDown}
+          isNavigationActive={Boolean(
+            canvasProps.isSpaceDown ||
+              canvasProps.isPanning ||
+              canvasProps.isRotating ||
+              canvasProps.isZoomDragging ||
+              canvasProps.isRotateModifier ||
+              canvasProps.heldModifierAction === 'pan' ||
+              canvasProps.heldModifierAction === 'rotate' ||
+              canvasProps.heldModifierAction === 'zoom-drag'
+          )}
           onUpdateSession={onUpdateTransformSession || (() => {})}
           onApply={onApplyTransform || (() => {})}
           onCancel={onCancelTransform || (() => {})}

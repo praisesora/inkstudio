@@ -50,6 +50,8 @@ use crate::types::{
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+mod natural_paint_presets;
+
 fn make_headless_renderer(w: u32, h: u32, doc_w: u32, doc_h: u32) -> Option<GpuRenderer> {
     match GpuRenderer::new(
         SurfaceTarget::Headless {
@@ -2547,9 +2549,15 @@ fn test_p5_natural_paint_gpu_rgba8_pack_matches_cpu_dithered() {
 #[ignore]
 fn test_p5_visual_natural_paint_verification() {
     let _dx12_guard = crate::lock_dx12_test();
-    let out_dir = std::path::PathBuf::from(
-        r"C:\Users\sora\.gemini\antigravity\brain\d8d4cafd-4d41-415e-8dcd-c9ac7ae877bf\scratch\renders",
-    );
+    let out_dir = std::env::var_os("INK_VISUAL_OUT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("..")
+                .join("target")
+                .join("natural_paint_renders")
+        });
     let _ = std::fs::create_dir_all(&out_dir);
 
     let save_doc = |renderer: &mut GpuRenderer, doc: &Document, name: &str| {

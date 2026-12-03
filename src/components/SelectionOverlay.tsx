@@ -22,6 +22,7 @@ interface SelectionOverlayProps {
   zoom: number;
   flipX?: boolean;
   flipY?: boolean;
+  hideActionBar?: boolean;
   onDeselect: () => void;
   onTransformSelection: () => void;
   onFillScreentone: () => void;
@@ -52,6 +53,7 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
   selection,
   dimensions,
   zoom,
+  hideActionBar = false,
   onDeselect,
   onTransformSelection,
   onFillScreentone,
@@ -114,6 +116,7 @@ export const SelectionOverlay: React.FC<SelectionOverlayProps> = ({
 
       {/* Viewport-anchored Selection Action Bar */}
       {!selection.isDraftPreview &&
+        !hideActionBar &&
         createPortal(
           <div
             data-native-occluder="true"

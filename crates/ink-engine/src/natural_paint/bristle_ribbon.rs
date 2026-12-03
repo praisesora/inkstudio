@@ -24,6 +24,11 @@ use crate::natural_paint::pigment::{MAX_BRISTLES, UNDERBED_BANDS, UNDERBED_SLOT_
 use crate::stroke::StrokePoint;
 use bytemuck::{Pod, Zeroable};
 
+/// Outermost under-bed band center, in brush half-widths.
+const UNDERBED_SPAN: f32 = 0.62;
+/// Under-bed band radius, in brush half-widths (solid cores of neighbouring bands overlap).
+const UNDERBED_BAND_RADIUS: f32 = 0.30;
+
 /// GPU-ready bristle capsule segment (`80` bytes, 16-byte aligned) passed directly into
 /// `cs_update_bristle_load` and `cs_raster_natural_paint`.
 #[repr(C)]
@@ -80,6 +85,13 @@ impl BristleRand {
         x ^= x >> 16;
         (x as f32) / 4_294_967_296.0
     }
+}
+
+/// Hermite smoothstep of `x` clamped to `[0, 1]`.
+#[inline]
+fn smoothstep01(x: f32) -> f32 {
+    let t = x.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 #[inline]
@@ -356,7 +368,7 @@ impl BristleRibbonSimulator {
                 let u_band = (b as f32 / (UNDERBED_BANDS.saturating_sub(1).max(1) as f32)) * 2.0 - 1.0;
                 underbed.push(UnderbedBand {
                     u_band,
-                    raw_band_off: u_band * 0.70,
+                    raw_band_off: u_band * UNDERBED_SPAN,
                     bristle_idx: UNDERBED_SLOT_BASE + b,
                     prev_x: 0.0,
                     prev_y: 0.0,
@@ -707,7 +719,9 @@ impl BristleRibbonSimulator {
         } else if is_knife {
             1.18
         } else {
-            1.82
+            // The solid under-bed carries coverage, so strands stay narrow enough for every
+            // bristle groove to survive inside the macro clump ribs (no merged "fabric" hills).
+            1.48
         };
         let irreg = self.settings.irregularity.clamp(0.0, 1.0);
         let strand_flags = if is_knife { 4.0 } else { 0.0 };
@@ -837,7 +851,10 @@ impl BristleRibbonSimulator {
             // 1. Emit cohesive 5-band flat-ribbon under-bed FIRST (so bristles rasterize & carve ON TOP!)
             //    Slightly recessed behind leading bristle tips so organic staggered hairs always form the end edge!
             if !self.underbed.is_empty() {
-                let band_rad = (half_w * 0.19).max(1.2);
+                // Adjacent bands' solid cores (55% of the radius) overlap -> one continuous paint
+                // body under the bristle clumps at every brush size; the outermost shoulder ends
+                // inside the bristle fringe (0.62 + 0.30 = 0.92 half-width) so ragged hairs form the edge.
+                let band_rad = (half_w * UNDERBED_BAND_RADIUS).max(1.2);
                 let recess = sw * 0.14;
                 let bed_cx = cx - self.tangent_x * recess;
                 let bed_cy = cy - self.tangent_y * recess;
@@ -861,8 +878,10 @@ impl BristleRibbonSimulator {
                         / (entry_zone * 0.55).max(8.0))
                         .clamp(0.0, 1.0);
                     let bed_pressure_lift = ((sp - (0.16 + abs_ub * 0.14)) / 0.28).clamp(0.0, 1.0);
-                    let a_cur = (eff_opacity * 0.95 * bed_entry * bed_pressure_lift).clamp(0.0, 0.98);
+                    let bed_touch = smoothstep01(bed_entry / 0.5);
+                    let a_cur = (eff_opacity * 0.95 * bed_touch * bed_pressure_lift).clamp(0.0, 0.98);
                     let h_cur = 0.26 * bed_entry * bed_pressure_lift;
+                    let bed_contact = (1.0 - abs_ub * 0.25) * (0.30 + 0.70 * bed_entry);
 
                     if !band.initialized {
                         band.prev_x = prev_bed_cx + self.normal_x * local_band_span;
@@ -881,7 +900,7 @@ impl BristleRibbonSimulator {
                             strand: [
                                 band.bristle_idx as f32,
                                 band.raw_band_off,
-                                1.0 - abs_ub * 0.25,
+                                bed_contact,
                                 1.0, // bit 0: is_underbed
                             ],
                             motion: [band.prev_arc_u, self.stroke_distance, st_mag, tangent_angle],
@@ -996,15 +1015,21 @@ impl BristleRibbonSimulator {
                 };
 
                 let contact_env = entry_ramp * smooth_lift;
-                let eff_alpha = eff_opacity * contact_env * (0.50 + 0.50 * flank_drop);
-                let eff_rad = (strand_rad * (0.58 + 0.42 * contact_env)).max(0.70);
-                let eff_h_scale = st.groove_weight * contact_env * ridge_breath;
+                // Bristles reach full coverage quickly on touchdown but start *dry*: early contact
+                // leaves a thin film broken up by the canvas tooth (crisp ragged starts, no blur).
+                let touch = smoothstep01(contact_env / 0.30);
+                let eff_alpha = eff_opacity * touch * (0.72 + 0.28 * flank_drop);
+                let eff_rad = (strand_rad * (0.62 + 0.38 * contact_env)).max(0.70);
+                let eff_h_scale =
+                    st.groove_weight * (0.25 + 0.75 * contact_env) * ridge_breath * touch;
+                // Paint-contact factor consumed by the GPU pickup as a per-capsule load multiplier
+                let contact_load = (1.0 - (1.0 - flank_drop) * 0.40) * (0.22 + 0.78 * contact_env);
 
                 if (eff_alpha > 0.003 || st.prev_alpha > 0.003) && strand_dist > 0.05 {
                     out_capsules.push(GpuBristleCapsule {
                         p0_p1: [st.prev_x, st.prev_y, bx, by],
                         geom: [st.prev_radius, eff_rad, sp, eff_alpha],
-                        strand: [st.index as f32, raw_off, flank_drop, strand_flags],
+                        strand: [st.index as f32, raw_off, contact_load, strand_flags],
                         motion: [st.prev_arc_u, self.stroke_distance, st_mag, tangent_angle],
                         phys: [st.prev_alpha, st.prev_h_scale, eff_h_scale, st.length_factor],
                     });

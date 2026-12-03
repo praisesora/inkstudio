@@ -94,7 +94,11 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
 
   const artboardRef = useRef<HTMLDivElement | null>(null);
 
-  const isNativeBrushOrEraser = tool === 'brush' || tool === 'decoration' || tool === 'eraser';
+  const isTransformActive = Boolean(props.transformSession?.active);
+  const effectiveTool = isTransformActive ? 'transform' : tool;
+
+  const isNativeBrushOrEraser =
+    effectiveTool === 'brush' || effectiveTool === 'decoration' || effectiveTool === 'eraser';
   const {
     nativeActive,
     nativeStrokeOwned,
@@ -105,7 +109,7 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
     dimensions,
     showCheckerboard,
     hasOpenDocument,
-    tool,
+    tool: effectiveTool,
     brushSettings,
     primaryColor,
     activeLayer,
@@ -152,7 +156,7 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
     onUpdateLiquifySettings,
     retouchSettings,
     onUpdateRetouchSettings,
-    tool,
+    tool: effectiveTool,
     liveZoom,
     liveRotation,
     liveFlipX,
@@ -220,7 +224,7 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
     fillSettings,
     liquifySettings,
     retouchSettings,
-    tool,
+    tool: effectiveTool,
     navigation,
     pan,
     zoom,
@@ -255,7 +259,7 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
     isPanning,
     isSpaceDown,
     isResizeCanvasOpen,
-    tool,
+    tool: effectiveTool,
     fillMethod: fillSettings?.method,
   };
 
@@ -281,14 +285,15 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
   const showFloatingPill =
     !palettesHidden &&
     !isResizeCanvasOpen &&
-    (tool === 'brush' ||
-      tool === 'decoration' ||
-      tool === 'eraser' ||
-      tool === 'liquify' ||
-      tool === 'retouch' ||
-      tool === 'select-pen' ||
-      tool === 'select-eraser' ||
-      (tool === 'fill' && fillSettings?.method === 'paint-unfilled'));
+    !isTransformActive &&
+    (effectiveTool === 'brush' ||
+      effectiveTool === 'decoration' ||
+      effectiveTool === 'eraser' ||
+      effectiveTool === 'liquify' ||
+      effectiveTool === 'retouch' ||
+      effectiveTool === 'select-pen' ||
+      effectiveTool === 'select-eraser' ||
+      (effectiveTool === 'fill' && fillSettings?.method === 'paint-unfilled'));
 
   const canvasCursorStyle = getCursorStyle({ ...cursorStyleBase, isOverCanvas: true });
 

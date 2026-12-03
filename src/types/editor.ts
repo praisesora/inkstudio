@@ -186,6 +186,20 @@ export type BrushPresetId =
   | 'rough-pen'
   | 'dot-pen'
   | 'calligraphy'
+  // Natural Paint section
+  | 'impasto-bristle-oil'
+  | 'wet-mixing-filbert'
+  | 'dry-bristle-rake'
+  | 'heavy-body-acrylic'
+  | 'palette-knife-impasto'
+  | 'velvet-gouache'
+  | 'granulating-watercolor'
+  | 'oil-bristle-blender'
+  | 'pastel-stick-canvas'
+  | 'wide-hog-flat-oil'
+  | 'splayed-fan-foliage'
+  | 'sumi-ink-wash-natural'
+  | 'matte-casein-tempera'
   | string;
 
 export interface CspEffectorCurvePoint {

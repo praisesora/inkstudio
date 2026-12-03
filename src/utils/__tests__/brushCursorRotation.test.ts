@@ -80,7 +80,7 @@ describe('Rotating Brush Cursor & "This brush rotates" Setting', () => {
     });
 
     // 3. Fixed / non-directional built-in pen presets do NOT auto-rotate
-    expect(BUILTIN_BRUSHES.map((b) => b.id)).toEqual([
+    expect(BUILTIN_BRUSHES.filter((b) => b.category === 'pen').map((b) => b.id)).toEqual([
       'g-pen',
       'real-g-pen',
       'textured-pen',
@@ -92,6 +92,16 @@ describe('Rotating Brush Cursor & "This brush rotates" Setting', () => {
       const cfg = getBuiltinBrushConfig(id)!;
       expect(resolveBrushCursorRotationSpec(cfg, 'brush').enabled, `${id} should not auto-rotate`).toBe(
         false
+      );
+    }
+
+    // 4. Every built-in Natural Paint bristle brush rotates its cursor with the stroke
+    const naturalPaint = BUILTIN_BRUSHES.filter((b) => b.category === 'natural-paint');
+    expect(naturalPaint).toHaveLength(13);
+    for (const b of naturalPaint) {
+      const cfg = getBuiltinBrushConfig(b.id)!;
+      expect(resolveBrushCursorRotationSpec(cfg, 'brush').enabled, `${b.id} should auto-rotate`).toBe(
+        true
       );
     }
   });
