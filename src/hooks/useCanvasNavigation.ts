@@ -24,7 +24,7 @@ export interface CameraTransformState {
   flipY: boolean;
 }
 
-export type CameraChangeSource = 'user' | 'resize' | 'programmatic';
+export type CameraChangeSource = 'user' | 'resize' | 'programmatic' | 'native';
 
 export interface CameraChangeMeta {
   source: CameraChangeSource;
@@ -278,13 +278,23 @@ export function useCanvasNavigation({
   // Direct rAF-coalesced camera broadcast to CanvasArea DOM & ViewportCompositor (ZERO React setState calls)
   const scheduleCameraBroadcast = useCallback(
     (source: CameraChangeSource = 'user') => {
-      // Preserve higher-priority user intent if multiple updates coalesce into the same frame
+      // Preserve higher-priority intent if multiple updates coalesce into the same frame:
+      // 'user' > 'resize' > 'programmatic' > 'native'
       if (cameraBroadcastRafRef.current === null) {
         pendingCameraSourceRef.current = source;
       } else if (source === 'user') {
         pendingCameraSourceRef.current = 'user';
-      } else if (source === 'resize' && pendingCameraSourceRef.current === 'programmatic') {
+      } else if (
+        source === 'resize' &&
+        (pendingCameraSourceRef.current === 'programmatic' ||
+          pendingCameraSourceRef.current === 'native')
+      ) {
         pendingCameraSourceRef.current = 'resize';
+      } else if (
+        source === 'programmatic' &&
+        pendingCameraSourceRef.current === 'native'
+      ) {
+        pendingCameraSourceRef.current = 'programmatic';
       }
       if (cameraBroadcastRafRef.current !== null) return;
       cameraBroadcastRafRef.current = requestAnimationFrame(() => {
@@ -458,7 +468,11 @@ export function useCanvasNavigation({
         commitNavStateImmediate();
       } else {
         scheduleCameraBroadcast(source);
-        scheduleNavStateCommit();
+        // Native Rust gestures emit an explicit `commit: true` on GestureEnd / wheel settle;
+        // avoid triggering React tree re-renders mid-drag when the user briefly pauses.
+        if (source !== 'native') {
+          scheduleNavStateCommit();
+        }
       }
     },
     [broadcastCameraImmediate, commitNavStateImmediate, scheduleCameraBroadcast, scheduleNavStateCommit]

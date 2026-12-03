@@ -41,6 +41,8 @@ mod regression_dx12_tests;
 mod brush_parity_dx12_tests;
 #[cfg(test)]
 mod audit_regression_tests;
+#[cfg(test)]
+mod brush_feel_tests;
 
 pub use camera::{
     clamp_zoom, compute_smooth_rotation_delta, doc_to_viewport_css, viewport_css_to_doc,
@@ -91,7 +93,8 @@ pub use tiles::{
 pub use types::{
     BrushParams, CameraState, CursorConfig, EngineCommand, EngineDiagnostics, EngineEvent,
     InteractionPolicy, NativeInputSample, NativeNavEvent, NativeNavGesture, NativeToolKind,
-    SurfaceTarget, ThumbnailUpdate, UiRect, ViewportRect, WheelNavMode,
+    ScratchpadStrokeInput, ScratchpadStrokePoint, SurfaceTarget, ThumbnailUpdate, UiRect,
+    ViewportRect, WheelNavMode,
 };
 
 /// Serializes DX12 GPU test device allocations across all test modules so default parallel

@@ -604,7 +604,8 @@ describe('Custom SubTool Groups (CSP-style) & Instrument Navigation', () => {
   it('moves brushes freely between built-in groups, reorders within them, and persists across reload', () => {
     const importedBrush = createSampleCustomBrush('inkb-imported-1', 'Imported Pen');
 
-    // Move built-in 'g-pen' from Pen -> Sketch
+    // Move built-in 'real-g-pen' and 'g-pen' from Pen -> Sketch
+    expect(subToolGroupStoreActions.moveBrushToGroup('real-g-pen', 'sketch')).toBe(true);
     expect(subToolGroupStoreActions.moveBrushToGroup('g-pen', 'sketch')).toBe(true);
     // Move imported brush from Imported -> Pen
     expect(subToolGroupStoreActions.moveBrushToGroup(importedBrush.id, 'pen')).toBe(true);
@@ -627,12 +628,13 @@ describe('Custom SubTool Groups (CSP-style) & Instrument Navigation', () => {
     expect(penIds).not.toContain('g-pen');
     expect(penIds).toContain(importedBrush.id);
     expect(sketchIds).toContain('g-pen');
+    expect(sketchIds).toContain('real-g-pen');
 
-    // Reorder 'g-pen' right before 'mechanical-pencil' inside Sketch
+    // Reorder 'g-pen' right before 'real-g-pen' inside Sketch
     subToolGroupStoreActions.reorderBrushInGroup(
       'sketch',
       'g-pen',
-      'mechanical-pencil',
+      'real-g-pen',
       'before',
       sketchIds
     );
@@ -645,7 +647,7 @@ describe('Custom SubTool Groups (CSP-style) & Instrument Navigation', () => {
       reloaded.builtinGroupOrders
     );
     expect(sketchAfter[0]).toBe('g-pen');
-    expect(sketchAfter[1]).toBe('mechanical-pencil');
+    expect(sketchAfter[1]).toBe('real-g-pen');
 
     // Resetting 'g-pen' returns it to its factory Pen group
     subToolGroupStoreActions.removeBrushFromAllGroups('g-pen');

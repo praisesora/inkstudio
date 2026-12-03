@@ -330,7 +330,10 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
 
           {/* Center Interactive Live Scratchpad */}
           <div className="flex-1 min-w-[320px] flex flex-col min-h-0">
-            <BrushStudioScratchpad brushSettings={brushSettings} />
+            <BrushStudioScratchpad
+              brushSettings={brushSettings}
+              onPatchSettings={handlePatchSettings}
+            />
           </div>
 
           {/* Right Parameter Inspector (Hairline SectionDisclosure stack) */}

@@ -150,13 +150,15 @@ fn write_gray_height_pixel(rgba: &mut [u8], off: usize, height: f32) {
 }
 
 // =============================================================================
-// 1. SEAMLESS 512×512 SURFACE & PAPER HEIGHTFIELDS
+// 1. SEAMLESS 1024×1024 HIGH-DPI (2×) SURFACE & PAPER HEIGHTFIELDS
 // =============================================================================
 
 /// Generates any of InkStudio's 7 built-in seamless `SurfaceTextureId` heightfields
-/// or 6 procedural paper textures natively in Rust as a 512×512 RGBA8 grayscale tile.
+/// or 6 procedural paper textures natively in Rust as a 1024×1024 high-DPI (2× oversampled)
+/// RGBA8 grayscale tile matching `buildSurfaceHeightField` in `src/utils/proceduralBrushTips.ts`.
 pub fn generate_builtin_paper_texture(id: &str) -> Option<(u32, u32, Vec<u8>)> {
-    let size = 512usize;
+    let size = 1024usize;
+    let inv_size = 1.0f32 / size as f32;
     let mut rgba = vec![0u8; size * size * 4];
     match id {
         "default" | "cold-press-default" => {
@@ -165,11 +167,13 @@ pub fn generate_builtin_paper_texture(id: &str) -> Option<(u32, u32, Vec<u8>)> {
             let n_med = make_periodic_grid(48, &mut rng);
             let n_fine = make_periodic_grid(128, &mut rng);
             for y in 0..size {
+                let ny = y as f32 * inv_size;
                 let row = y * size * 4;
                 for x in 0..size {
-                    let c = sample_periodic(&n_coarse, 16, x as f32 / 32.0, y as f32 / 32.0);
-                    let m = sample_periodic(&n_med, 48, x as f32 / (512.0 / 48.0), y as f32 / (512.0 / 48.0));
-                    let f = sample_periodic(&n_fine, 128, x as f32 / 4.0, y as f32 / 4.0);
+                    let nx = x as f32 * inv_size;
+                    let c = sample_periodic(&n_coarse, 16, nx * 16.0, ny * 16.0);
+                    let m = sample_periodic(&n_med, 48, nx * 48.0, ny * 48.0);
+                    let f = sample_periodic(&n_fine, 128, nx * 128.0, ny * 128.0);
                     let h = clamp01(c * 0.45 + m * 0.35 + f * 0.20);
                     write_gray_height_pixel(&mut rgba, row + x * 4, h);
                 }
@@ -177,156 +181,264 @@ pub fn generate_builtin_paper_texture(id: &str) -> Option<(u32, u32, Vec<u8>)> {
             Some((size as u32, size as u32, rgba))
         }
         "linen-canvas" | "canvas-weave" => {
-            let mut rng = Sfc32::new(0x11AE_CA45);
-            let n_slub = make_periodic_grid(32, &mut rng);
-            let n_micro = make_periodic_grid(128, &mut rng);
-            let tau = std::f32::consts::TAU;
-            let threads = 32.0f32;
+            // 80 Belgian linen threads across 1024 high-DPI texels (12.8 texels/thread -> ~5.5px at scale=0.85)
+            // Purely continuous, band-limited cylindrical yarn geometry (ZERO per-texel white noise -> silky 3D normals!)
+            let mut rng = Sfc32::new(0x07A1_1F01);
+            let threads = 80usize;
+            let threads_f = threads as f32;
+            let mut warp_slub = vec![0.0f32; threads];
+            let mut weft_slub = vec![0.0f32; threads];
+            let mut warp_jitter = vec![0.0f32; threads];
+            let mut weft_jitter = vec![0.0f32; threads];
+            let mut warp_height = vec![0.0f32; threads];
+            let mut weft_height = vec![0.0f32; threads];
+            for i in 0..threads {
+                warp_slub[i] = 0.82 + rng.next_f32() * 0.30;
+                weft_slub[i] = 0.82 + rng.next_f32() * 0.30;
+                warp_jitter[i] = (rng.next_f32() - 0.5) * 0.18;
+                weft_jitter[i] = (rng.next_f32() - 0.5) * 0.18;
+                warp_height[i] = 0.90 + rng.next_f32() * 0.15;
+                weft_height[i] = 0.88 + rng.next_f32() * 0.15;
+            }
+            let g_fiber = make_periodic_grid(128, &mut rng);
+            let g_undul = make_periodic_grid(32, &mut rng);
+            let g_drift = make_periodic_grid(16, &mut rng);
+            let pi = std::f32::consts::PI;
+            let half_pi = std::f32::consts::FRAC_PI_2;
+
             for y in 0..size {
-                let v = y as f32 / size as f32;
+                let ny = y as f32 * inv_size;
                 let row = y * size * 4;
                 for x in 0..size {
-                    let u = x as f32 / size as f32;
-                    let warp_phase = u * threads * tau;
-                    let weft_phase = v * threads * tau;
-                    let slub_x = sample_periodic(&n_slub, 32, u * 32.0, v * 8.0) - 0.5;
-                    let slub_y = sample_periodic(&n_slub, 32, u * 8.0, v * 32.0) - 0.5;
-                    let warp = 0.5 + 0.5 * (warp_phase + slub_x * 0.45).sin();
-                    let weft = 0.5 + 0.5 * (weft_phase + slub_y * 0.45).sin();
-                    // Over-under plain weave alternation
-                    let checker = ((u * threads).floor() as i32 + (v * threads).floor() as i32) & 1;
-                    let weave = if checker == 0 {
-                        warp * 0.72 + weft * 0.28
+                    let nx = x as f32 * inv_size;
+                    let drift_x = (sample_periodic(&g_drift, 16, nx * 16.0, ny * 16.0) - 0.5) * 0.24;
+                    let drift_y =
+                        (sample_periodic(&g_drift, 16, nx * 16.0 + 7.3, ny * 16.0 + 4.9) - 0.5)
+                            * 0.24;
+
+                    let tx = (nx * threads_f + drift_x).rem_euclid(threads_f);
+                    let ty = (ny * threads_f + drift_y).rem_euclid(threads_f);
+                    let col_cell = (tx.floor() as usize) % threads;
+                    let row_cell = (ty.floor() as usize) % threads;
+                    let frac_x = tx - tx.floor();
+                    let frac_y = ty - ty.floor();
+
+                    let parity = ((row_cell + col_cell) & 1) == 0;
+                    let dx = (frac_x - 0.5 + warp_jitter[col_cell] * 0.15) * 2.0;
+                    let dy = (frac_y - 0.5 + weft_jitter[row_cell] * 0.15) * 2.0;
+
+                    let warp_cyl =
+                        ((dx.abs() / warp_slub[col_cell].max(0.60)).min(1.0) * half_pi).cos();
+                    let weft_cyl =
+                        ((dy.abs() / weft_slub[row_cell].max(0.60)).min(1.0) * half_pi).cos();
+
+                    let warp_twist =
+                        0.93 + 0.07 * ((frac_x * 2.2 + ny * threads_f * 2.5) * pi).sin();
+                    let weft_twist =
+                        0.93 + 0.07 * ((frac_y * 2.2 - nx * threads_f * 2.5) * pi).sin();
+
+                    let warp_arch = warp_cyl
+                        * (0.64 + 0.36 * (dy * half_pi).cos())
+                        * warp_twist
+                        * warp_height[col_cell];
+                    let weft_arch = weft_cyl
+                        * (0.64 + 0.36 * (dx * half_pi).cos())
+                        * weft_twist
+                        * weft_height[row_cell];
+
+                    let over = if parity { warp_arch } else { weft_arch };
+                    let under = if parity {
+                        weft_arch * 0.44
                     } else {
-                        weft * 0.72 + warp * 0.28
+                        warp_arch * 0.44
                     };
-                    let micro = sample_periodic(&n_micro, 128, u * 128.0, v * 128.0);
-                    let h = clamp01(weave * 0.82 + micro * 0.18);
+                    let base_weave = over.max(under);
+
+                    let fiber = sample_periodic(&g_fiber, 128, nx * 128.0, ny * 128.0);
+                    let undul = sample_periodic(&g_undul, 32, nx * 32.0, ny * 32.0);
+                    let h = clamp01(base_weave * 0.82 + fiber * 0.11 + undul * 0.07).powf(0.95);
                     write_gray_height_pixel(&mut rgba, row + x * 4, h);
                 }
             }
             Some((size as u32, size as u32, rgba))
         }
         "coarse-burlap" => {
-            let mut rng = Sfc32::new(0xB041_AF02);
-            let n_slub = make_periodic_grid(24, &mut rng);
-            let n_fiber = make_periodic_grid(96, &mut rng);
-            let tau = std::f32::consts::TAU;
-            let threads = 16.0f32;
+            // 64 heavy twisted jute/burlap threads across 1024 high-DPI texels (16 texels/thread!)
+            let mut rng = Sfc32::new(0x07A2_2B02);
+            let threads = 64usize;
+            let threads_f = threads as f32;
+            let mut warp_thick = vec![0.0f32; threads];
+            let mut weft_thick = vec![0.0f32; threads];
+            for i in 0..threads {
+                warp_thick[i] = 0.72 + rng.next_f32() * 0.42;
+                weft_thick[i] = 0.72 + rng.next_f32() * 0.42;
+            }
+            let g_rough = make_periodic_grid(256, &mut rng);
+            let g_drift = make_periodic_grid(32, &mut rng);
+            let pi = std::f32::consts::PI;
+            let half_pi = std::f32::consts::FRAC_PI_2;
+
             for y in 0..size {
-                let v = y as f32 / size as f32;
+                let ny = y as f32 * inv_size;
                 let row = y * size * 4;
                 for x in 0..size {
-                    let u = x as f32 / size as f32;
-                    let sx = sample_periodic(&n_slub, 24, u * 24.0, v * 6.0) - 0.5;
-                    let sy = sample_periodic(&n_slub, 24, u * 6.0, v * 24.0) - 0.5;
-                    let warp = (0.5 + 0.5 * (u * threads * tau + sx * 0.8).sin()).powf(0.75);
-                    let weft = (0.5 + 0.5 * (v * threads * tau + sy * 0.8).sin()).powf(0.75);
-                    let checker = ((u * threads).floor() as i32 + (v * threads).floor() as i32) & 1;
-                    let weave = if checker == 0 {
-                        warp.max(weft * 0.6)
+                    let nx = x as f32 * inv_size;
+                    let drift_x = (sample_periodic(&g_drift, 32, nx * 32.0, ny * 32.0) - 0.5) * 0.25;
+                    let drift_y =
+                        (sample_periodic(&g_drift, 32, nx * 32.0 + 13.0, ny * 32.0 + 5.0) - 0.5)
+                            * 0.25;
+                    let tx = (nx * threads_f + drift_x).rem_euclid(threads_f);
+                    let ty = (ny * threads_f + drift_y).rem_euclid(threads_f);
+                    let c_cell = (tx.floor() as usize) % threads;
+                    let r_cell = (ty.floor() as usize) % threads;
+                    let fx = (tx - tx.floor() - 0.5) * 2.0;
+                    let fy = (ty - ty.floor() - 0.5) * 2.0;
+                    let parity = ((r_cell + c_cell) & 1) == 0;
+                    let twist_w = 0.84 + 0.16 * ((ny * threads_f * 4.0 + fx * 2.2) * pi).sin();
+                    let twist_h = 0.84 + 0.16 * ((nx * threads_f * 4.0 - fy * 2.2) * pi).sin();
+                    let warp_c =
+                        ((fx.abs() / warp_thick[c_cell].max(0.55)).min(1.0) * half_pi).cos()
+                            * twist_w;
+                    let weft_c =
+                        ((fy.abs() / weft_thick[r_cell].max(0.55)).min(1.0) * half_pi).cos()
+                            * twist_h;
+                    let weave = if parity {
+                        warp_c.max(weft_c * 0.40)
                     } else {
-                        weft.max(warp * 0.6)
+                        weft_c.max(warp_c * 0.40)
                     };
-                    let pocket = smoothstep(0.15, 0.52, warp.max(weft));
-                    let fiber = sample_periodic(&n_fiber, 96, u * 96.0, v * 96.0);
-                    let h = clamp01((weave * 0.78 + fiber * 0.22) * (0.25 + 0.75 * pocket));
+                    let rough = sample_periodic(&g_rough, 256, nx * 256.0, ny * 256.0);
+                    let h = clamp01(weave * 0.82 + rough * 0.18 - 0.04).powf(1.04);
                     write_gray_height_pixel(&mut rgba, row + x * 4, h);
                 }
             }
             Some((size as u32, size as u32, rgba))
         }
         "fine-cotton" | "fine-paper" => {
-            let mut rng = Sfc32::new(0xF1AE_C077);
-            let n_low = make_periodic_grid(24, &mut rng);
-            let n_med = make_periodic_grid(64, &mut rng);
-            let n_hi = make_periodic_grid(128, &mut rng);
+            let mut rng = Sfc32::new(0x07A3_3C03);
+            let threads = 160.0f32;
+            let tau = std::f32::consts::TAU;
+            let g_gesso = make_periodic_grid(128, &mut rng);
+            let g_micro = make_periodic_grid(256, &mut rng);
             for y in 0..size {
-                let v = y as f32 / size as f32;
+                let ny = y as f32 * inv_size;
+                let wy = (ny * tau * threads).sin();
                 let row = y * size * 4;
                 for x in 0..size {
-                    let u = x as f32 / size as f32;
-                    let lo = sample_periodic(&n_low, 24, u * 24.0, v * 24.0);
-                    let md = sample_periodic(&n_med, 64, u * 64.0, v * 64.0);
-                    let hi = sample_periodic(&n_hi, 128, u * 128.0, v * 128.0);
-                    let h = clamp01(0.32 + lo * 0.22 + md * 0.26 + hi * 0.20);
+                    let nx = x as f32 * inv_size;
+                    let wx = (nx * tau * threads).sin();
+                    let checker = ((nx + ny) * tau * (threads * 0.5)).sin() * 0.16;
+                    let weave = (wx * 0.5 + 0.5) * 0.36 + (wy * 0.5 + 0.5) * 0.36 + 0.14 + checker;
+                    let gesso = sample_periodic(&g_gesso, 128, nx * 128.0, ny * 128.0);
+                    let micro = sample_periodic(&g_micro, 256, nx * 256.0, ny * 256.0);
+                    let h = clamp01(weave * 0.58 + gesso * 0.24 + micro * 0.14 + rng.next_f32() * 0.04);
                     write_gray_height_pixel(&mut rgba, row + x * 4, h);
                 }
             }
             Some((size as u32, size as u32, rgba))
         }
-        "cold-press-watercolor" => {
-            let mut rng = Sfc32::new(0xCA1D_F4E5);
-            let domes = make_cellular_dome_field(size, 36, &mut rng, 1.15);
-            let n_med = make_periodic_grid(48, &mut rng);
-            let n_fine = make_periodic_grid(128, &mut rng);
+        "cold-press-watercolor" | "rough-cold-press" => {
+            let mut rng = Sfc32::new(0x07A4_4D04);
+            let coarse_domes = make_cellular_dome_field(256, 48, &mut rng, 1.15);
+            let fine_domes = make_cellular_dome_field(256, 96, &mut rng, 1.15);
+            let g_fiber = make_periodic_grid(256, &mut rng);
+            let g_undul = make_periodic_grid(64, &mut rng);
             for y in 0..size {
-                let v = y as f32 / size as f32;
+                let ny = y as f32 * inv_size;
+                let sy = ny * 256.0;
+                let y0 = (sy.floor() as usize) & 255;
+                let y1 = (y0 + 1) & 255;
+                let ty = sy - sy.floor();
                 let row = y * size * 4;
                 for x in 0..size {
-                    let u = x as f32 / size as f32;
-                    let d = domes[y * size + x];
-                    let m = sample_periodic(&n_med, 48, u * 48.0, v * 48.0);
-                    let f = sample_periodic(&n_fine, 128, u * 128.0, v * 128.0);
-                    let h = clamp01(d * 0.56 + m * 0.28 + f * 0.16);
+                    let nx = x as f32 * inv_size;
+                    let sx = nx * 256.0;
+                    let x0 = (sx.floor() as usize) & 255;
+                    let x1 = (x0 + 1) & 255;
+                    let tx = sx - sx.floor();
+                    let c_top = coarse_domes[y0 * 256 + x0] * (1.0 - tx)
+                        + coarse_domes[y0 * 256 + x1] * tx;
+                    let c_bot = coarse_domes[y1 * 256 + x0] * (1.0 - tx)
+                        + coarse_domes[y1 * 256 + x1] * tx;
+                    let d1 = c_top * (1.0 - ty) + c_bot * ty;
+                    let f_top =
+                        fine_domes[y0 * 256 + x0] * (1.0 - tx) + fine_domes[y0 * 256 + x1] * tx;
+                    let f_bot =
+                        fine_domes[y1 * 256 + x0] * (1.0 - tx) + fine_domes[y1 * 256 + x1] * tx;
+                    let d2 = f_top * (1.0 - ty) + f_bot * ty;
+                    let fiber = sample_periodic(&g_fiber, 256, nx * 256.0, ny * 256.0);
+                    let undul = sample_periodic(&g_undul, 64, nx * 64.0, ny * 64.0);
+                    let raw = d1 * 0.48 + d2 * 0.26 + fiber * 0.14 + undul * 0.08 + rng.next_f32() * 0.04;
+                    let h = clamp01((raw - 0.12) / 0.74).powf(1.06);
                     write_gray_height_pixel(&mut rgba, row + x * 4, h);
                 }
             }
             Some((size as u32, size as u32, rgba))
         }
         "rough-pastel" | "charcoal-paper" | "painterly-chalk-grain" => {
-            let mut rng = Sfc32::new(0x9A57_E104);
-            let domes = make_cellular_dome_field(size, 52, &mut rng, 1.35);
-            let n_rib = make_periodic_grid(32, &mut rng);
-            let n_tooth = make_periodic_grid(128, &mut rng);
+            let mut rng = Sfc32::new(0x07A5_5E05);
+            let domes = make_cellular_dome_field(256, 60, &mut rng, 1.35);
+            let g_grit = make_periodic_grid(256, &mut rng);
             let tau = std::f32::consts::TAU;
             for y in 0..size {
-                let v = y as f32 / size as f32;
+                let ny = y as f32 * inv_size;
+                let rib = (ny * tau * 96.0).sin() * 0.15;
+                let sy = ny * 256.0;
+                let y0 = (sy.floor() as usize) & 255;
+                let y1 = (y0 + 1) & 255;
+                let ty = sy - sy.floor();
                 let row = y * size * 4;
                 for x in 0..size {
-                    let u = x as f32 / size as f32;
-                    let d = domes[y * size + x];
-                    let laid = 0.5 + 0.5 * (v * 40.0 * tau).sin();
-                    let r = sample_periodic(&n_rib, 32, u * 32.0, v * 32.0);
-                    let t = sample_periodic(&n_tooth, 128, u * 128.0, v * 128.0);
-                    let h = clamp01(d * 0.44 + laid * 0.22 + r * 0.16 + t * 0.18);
+                    let nx = x as f32 * inv_size;
+                    let chain = (nx * tau * 16.0).sin() * 0.06;
+                    let sx = nx * 256.0;
+                    let x0 = (sx.floor() as usize) & 255;
+                    let x1 = (x0 + 1) & 255;
+                    let tx = sx - sx.floor();
+                    let top = domes[y0 * 256 + x0] * (1.0 - tx) + domes[y0 * 256 + x1] * tx;
+                    let bot = domes[y1 * 256 + x0] * (1.0 - tx) + domes[y1 * 256 + x1] * tx;
+                    let d = top * (1.0 - ty) + bot * ty;
+                    let grit = sample_periodic(&g_grit, 256, nx * 256.0, ny * 256.0);
+                    let raw = d * 0.48 + grit * 0.30 + rng.next_f32() * 0.14 + rib + chain;
+                    let h = clamp01((raw - 0.14) / 0.72).powf(1.15);
                     write_gray_height_pixel(&mut rgba, row + x * 4, h);
                 }
             }
             Some((size as u32, size as u32, rgba))
         }
         "gesso-board" | "sketch-paper" => {
-            let mut rng = Sfc32::new(0x6E55_0B0A);
-            let n_brush = make_periodic_grid(24, &mut rng);
-            let n_fine = make_periodic_grid(96, &mut rng);
+            let mut rng = Sfc32::new(0x07A6_6F06);
+            let g_brush_h = make_periodic_grid(128, &mut rng);
+            let g_brush_v = make_periodic_grid(128, &mut rng);
+            let g_micro = make_periodic_grid(256, &mut rng);
             for y in 0..size {
-                let v = y as f32 / size as f32;
+                let ny = y as f32 * inv_size;
                 let row = y * size * 4;
                 for x in 0..size {
-                    let u = x as f32 / size as f32;
-                    // Subtle anisotropic gesso brush streaks + mineral tooth
-                    let streak_h = sample_periodic(&n_brush, 24, u * 8.0, v * 24.0);
-                    let streak_v = sample_periodic(&n_brush, 24, u * 24.0, v * 8.0);
-                    let fine = sample_periodic(&n_fine, 96, u * 96.0, v * 96.0);
-                    let h = clamp01(0.24 + streak_h * 0.28 + streak_v * 0.22 + fine * 0.26);
+                    let nx = x as f32 * inv_size;
+                    let h_streak = sample_periodic(&g_brush_h, 128, nx * 28.0, ny * 220.0);
+                    let v_streak = sample_periodic(&g_brush_v, 128, nx * 220.0, ny * 28.0);
+                    let micro = sample_periodic(&g_micro, 256, nx * 256.0, ny * 256.0);
+                    let raw = h_streak * 0.38 + v_streak * 0.30 + micro * 0.24 + rng.next_f32() * 0.08;
+                    let h = clamp01((raw - 0.12) / 0.76);
                     write_gray_height_pixel(&mut rgba, row + x * 4, h);
                 }
             }
             Some((size as u32, size as u32, rgba))
         }
         "stipple-grain" | "noise-grain" => {
-            let mut rng = Sfc32::new(0x5719_91E7);
-            let n_med = make_periodic_grid(64, &mut rng);
-            let n_hi = make_periodic_grid(128, &mut rng);
+            let mut rng = Sfc32::new(0x07A7_7007);
+            let g_med = make_periodic_grid(128, &mut rng);
+            let g_fine = make_periodic_grid(256, &mut rng);
             for y in 0..size {
-                let v = y as f32 / size as f32;
+                let ny = y as f32 * inv_size;
                 let row = y * size * 4;
                 for x in 0..size {
-                    let u = x as f32 / size as f32;
-                    let m = sample_periodic(&n_med, 64, u * 64.0, v * 64.0);
-                    let hi = sample_periodic(&n_hi, 128, u * 128.0, v * 128.0);
-                    let speckle = rng.next_f32();
-                    let h = clamp01(m * 0.28 + hi * 0.34 + speckle * 0.38);
+                    let nx = x as f32 * inv_size;
+                    let m = sample_periodic(&g_med, 128, nx * 128.0, ny * 128.0);
+                    let f = sample_periodic(&g_fine, 256, nx * 256.0, ny * 256.0);
+                    let raw = m * 0.28 + f * 0.36 + rng.next_f32() * 0.36;
+                    let h = clamp01((raw - 0.14) / 0.72);
                     write_gray_height_pixel(&mut rgba, row + x * 4, h);
                 }
             }

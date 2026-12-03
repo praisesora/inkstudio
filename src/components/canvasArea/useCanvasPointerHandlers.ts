@@ -280,6 +280,28 @@ export function useCanvasPointerHandlers({
     }
   };
 
+  // Native DX12 engine owns Space+drag (pan/rotate/zoom-drag) directly at 120–240 Hz for
+  // both mouse (WH_MOUSE_LL) and stylus (WinTab/Windows Ink). Skip duplicate JS drag loops
+  // so WebView2 never fights Rust over camera coordinates.
+  const isNativeOwnedSpaceNav = (
+    resolved: { slot: string; action: ModifierAction },
+    e: React.PointerEvent<HTMLElement>
+  ): boolean => {
+    if (!nativeCanvasActive || e.pointerType === 'touch') return false;
+    if (
+      resolved.slot !== 'space' &&
+      resolved.slot !== 'shiftSpace' &&
+      resolved.slot !== 'ctrlSpace'
+    ) {
+      return false;
+    }
+    return (
+      resolved.action === 'pan' ||
+      resolved.action === 'rotate' ||
+      resolved.action === 'zoom-drag'
+    );
+  };
+
   // Viewport background pointer down (fallback if an unstopped event bubbles past interaction surface)
   const handleViewportPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.defaultPrevented || isWorkspaceInteractionActive()) return;
@@ -308,6 +330,11 @@ export function useCanvasPointerHandlers({
         ) {
           dispatchModifierAction(resolved.action, e, false);
         }
+        return;
+      }
+      if (isNativeOwnedSpaceNav(resolved, e)) {
+        e.preventDefault();
+        e.stopPropagation();
         return;
       }
       if (dispatchModifierAction(resolved.action, e, false)) {
@@ -348,6 +375,11 @@ export function useCanvasPointerHandlers({
             return;
           }
         }
+        return;
+      }
+      if (isNativeOwnedSpaceNav(resolved, e)) {
+        e.preventDefault();
+        e.stopPropagation();
         return;
       }
       if (dispatchModifierAction(resolved.action, e, true)) {

@@ -53,69 +53,42 @@ describe('Rotating Brush Cursor & "This brush rotates" Setting', () => {
     resetBrushSettingsCache();
   });
 
-  it('auto-enables rotating cursor for all rake brushes and other rotating built-in presets', () => {
-    // 1. Natural Paint Dry Bristle Rake (bristle-ribbon): rotates with +90° perpendicular alignment
-    const natRake = getBuiltinBrushConfig('dry-bristle-rake')!;
-    expect(resolveBrushCursorRotationSpec(natRake, 'brush')).toEqual({
+  it('auto-enables rotating cursor for bristle-ribbon and directional stamp brushes while keeping fixed pens non-rotating', () => {
+    // 1. Natural Paint bristle-ribbon / bristle-hybrid configs rotate with +90° perpendicular alignment
+    expect(
+      resolveBrushCursorRotationSpec({ renderMode: 'bristle-ribbon' }, 'brush')
+    ).toEqual({
+      enabled: true,
+      source: 'direction',
+      orientationOffsetDeg: 90,
+    });
+    expect(
+      resolveBrushCursorRotationSpec({ renderMode: 'bristle-hybrid' }, 'brush')
+    ).toEqual({
       enabled: true,
       source: 'direction',
       orientationOffsetDeg: 90,
     });
 
-    // 2. All Natural Paint bristle-ribbon / bristle-hybrid presets rotate perpendicular to stroke
-    const naturalPresets = BUILTIN_BRUSHES.filter((b) => b.category === 'natural-paint');
-    expect(naturalPresets.length).toBeGreaterThan(0);
-    for (const def of naturalPresets) {
-      const cfg = getBuiltinBrushConfig(def.id)!;
-      const spec = resolveBrushCursorRotationSpec(cfg, 'brush');
-      expect(spec.enabled, `Natural Paint brush ${def.id} should rotate`).toBe(true);
-      expect(spec.source).toBe('direction');
-      expect(spec.orientationOffsetDeg).toBe(90);
-    }
-
-    // 3. Brush & Blend Rake presets (stamp directional brushes): rotate with 0° offset
-    const paintRake = getBuiltinBrushConfig('dry-bristle-rake-paint')!;
-    expect(resolveBrushCursorRotationSpec(paintRake, 'brush')).toEqual({
+    // 2. Directional stamp brushes rotate with 0° offset
+    expect(
+      resolveBrushCursorRotationSpec({ customTipAngleDynamics: 'direction' }, 'brush')
+    ).toEqual({
       enabled: true,
       source: 'direction',
       orientationOffsetDeg: 0,
     });
 
-    const blendRake = getBuiltinBrushConfig('blend-rake-hair')!;
-    expect(resolveBrushCursorRotationSpec(blendRake, 'brush')).toEqual({
-      enabled: true,
-      source: 'direction',
-      orientationOffsetDeg: 0,
-    });
-
-    // 4. Other directional stamp brushes auto-rotate
-    for (const id of [
-      'thick-oil-impasto',
-      'fine-detail-filbert',
-      'blend-oil-bristle',
-      'blend-matte-chalk',
-      'blend-canvas-scumble',
-      'blend-fingertip',
-      'pencil-6b-8b',
-      'standard-chalk',
-    ]) {
-      const cfg = getBuiltinBrushConfig(id)!;
-      expect(resolveBrushCursorRotationSpec(cfg, 'brush').enabled, `${id} should rotate`).toBe(true);
-    }
-
-    // 5. Fixed / non-directional brushes do NOT auto-rotate
-    for (const id of [
+    // 3. Fixed / non-directional built-in pen presets do NOT auto-rotate
+    expect(BUILTIN_BRUSHES.map((b) => b.id)).toEqual([
       'g-pen',
-      'calligraphy',
-      'oil-flat-alla-prima',
-      'concept-matte-chalk',
-      'silky-portrait-round',
-      'soft-glaze-airbrush',
       'real-g-pen',
       'textured-pen',
-      'charcoal-pencil',
-      'blend-velvet-soft',
-    ]) {
+      'rough-pen',
+      'dot-pen',
+      'calligraphy',
+    ]);
+    for (const id of ['g-pen', 'real-g-pen', 'textured-pen', 'dot-pen', 'calligraphy']) {
       const cfg = getBuiltinBrushConfig(id)!;
       expect(resolveBrushCursorRotationSpec(cfg, 'brush').enabled, `${id} should not auto-rotate`).toBe(
         false
@@ -146,7 +119,7 @@ describe('Rotating Brush Cursor & "This brush rotates" Setting', () => {
   });
 
   it('respects explicit per-brush rotateCursor ("This brush rotates") overrides and tool gating', () => {
-    const natRake = getBuiltinBrushConfig('dry-bristle-rake')!;
+    const natRake: Partial<BrushSettings> = { renderMode: 'bristle-ribbon' };
     expect(resolveBrushCursorRotationSpec({ ...natRake, rotateCursor: false }, 'brush')).toEqual({
       enabled: false,
       source: 'none',
@@ -322,27 +295,45 @@ describe('Rotating Brush Cursor & "This brush rotates" Setting', () => {
   });
 
   it('persists rotateCursor per brush, clears manual override back to auto, and round-trips through .inkb', () => {
-    saveBrushSettingsImmediately('dry-bristle-rake', { rotateCursor: false });
-    let eff = getEffectiveBrushSettings('dry-bristle-rake');
+    const customRake: CspBrush = {
+      id: 'inkb-custom-rake',
+      name: 'Custom Rake',
+      size: 24,
+      minSizeFactor: 0.2,
+      flow: 1,
+      opacity: 1,
+      spacing: 0.1,
+      hardness: 1,
+      thickness: 1,
+      angle: 0,
+      smoothing: true,
+      stabilization: 0,
+      usePressure: true,
+      useVelocity: false,
+      renderMode: 'bristle-ribbon',
+      importedAt: Date.now(),
+    };
+    saveBrushSettingsImmediately(customRake.id, { rotateCursor: false });
+    let eff = getEffectiveBrushSettings(customRake.id, [customRake]);
     expect(eff.rotateCursor).toBe(false);
     expect(resolveBrushCursorRotationSpec(eff, 'brush').enabled).toBe(false);
 
     // Clearing override with explicit undefined returns to auto-detected rotating state
-    saveBrushSettingsImmediately('dry-bristle-rake', { rotateCursor: undefined });
-    eff = getEffectiveBrushSettings('dry-bristle-rake');
+    saveBrushSettingsImmediately(customRake.id, { rotateCursor: undefined });
+    eff = getEffectiveBrushSettings(customRake.id, [customRake]);
     expect(eff.rotateCursor).toBeUndefined();
     expect(resolveBrushCursorRotationSpec(eff, 'brush').enabled).toBe(true);
 
     // Enabling on a fixed brush persists and survives .inkb export/import round-trip
-    saveBrushSettingsImmediately('oil-flat-alla-prima', { rotateCursor: true });
-    const exported: CspBrush = buildExportableBrush('oil-flat-alla-prima', [], {
-      preset: 'oil-flat-alla-prima',
+    saveBrushSettingsImmediately('g-pen', { rotateCursor: true });
+    const exported: CspBrush = buildExportableBrush('g-pen', [], {
+      preset: 'g-pen',
       rotateCursor: true,
     } as Partial<BrushSettings>);
     expect(exported.rotateCursor).toBe(true);
 
     const bytes = serializeInkbBrush(exported);
-    const parsed = parseInkbFile(toArrayBuffer(bytes), 'Oil Flat.inkb');
+    const parsed = parseInkbFile(toArrayBuffer(bytes), 'G-Pen.inkb');
     expect(parsed.rotateCursor).toBe(true);
   });
 });

@@ -61,12 +61,7 @@ export const BrushSizePalette: React.FC<BrushSizePaletteProps> = React.memo(({
     if (tool === 'decoration') {
       return <Sparkles className="w-3.5 h-3.5 text-ui-accent shrink-0" />;
     }
-    if (
-      presetId?.startsWith('pencil') ||
-      presetId === 'mechanical-pencil' ||
-      presetId === 'charcoal-pencil' ||
-      presetId === 'standard-chalk'
-    ) {
+    if (presetId?.startsWith('pencil')) {
       return <Pencil className="w-3.5 h-3.5 text-ui-warning shrink-0" />;
     }
     if (presetId === 'square-digital') {

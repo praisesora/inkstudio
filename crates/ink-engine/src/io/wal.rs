@@ -679,8 +679,11 @@ fn apply_td_wal_frame(
             let g = grids
                 .entry(raw_lid.to_string())
                 .or_insert_with(|| SparseLayerGrid::new(fmt));
-            g.format = fmt;
             if let Some(d) = after_data {
+                // Only a frame that carries pixels may define the layer's storage format. A
+                // removal-only frame (eraser cleared a tile) encodes a placeholder format and
+                // used to silently convert 1-bit/grayscale layers to 32-bit color on recovery.
+                g.format = fmt;
                 if d.len() == fmt.byte_size() {
                     g.set_tile(
                         coord,

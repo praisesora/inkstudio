@@ -1373,6 +1373,8 @@ fn test_dx12_frame_arenas_mid_frame_flush_preserves_uniform_offsets() {
         mask_slice: -1,
         mask_default: 1.0,
         _pad: 0.0,
+        neighbors_cardinal: [-2; 4],
+        neighbors_diag: [-2; 4],
     };
 
     // Draw 1: fits cleanly in initial capacity (0 flushes)
@@ -1795,4 +1797,113 @@ fn test_dx12_compositor_targets_lazy_allocation_and_export_cleanup() {
         !renderer.compositor().has_export_targets(),
         "export_targets MUST be freed immediately after render_layer_thumbnail_gpu!"
     );
+}
+
+/// Regression Test: Thin black stroke crossing tile boundaries (`x=256`, `x=512`) must render
+/// smoothly without cuts, dropouts, or left-edge sawtooth notches when zoomed out (LOD 0/1/2).
+#[test]
+fn test_dx12_zoomed_out_thin_line_across_tile_seam_has_no_cuts() {
+    let _dx12_guard = crate::lock_dx12_test();
+    let Some(mut renderer) = try_headless_renderer(512, 512) else {
+        return;
+    };
+
+    let mut doc = make_empty_doc("doc-tile-seam-cut-regression", 1024, 1024);
+    doc.layers.push(LayerNode {
+        meta: LayerNodeMeta::new_raster("l1", "Lineart"),
+        grid: SparseLayerGrid::new(TileFormat::Color32Bit),
+    });
+
+    // Draw a 4px-thick black horizontal band across x = 200..800 at y = 510..514,
+    // crossing both x=256 (LOD-0 seam) and x=512 (LOD-0 + LOD-1 seam) cleanly!
+    fill_layer_rect(
+        &mut doc,
+        "l1",
+        RectI32::new(200, 510, 600, 4),
+        [0, 0, 0, 255],
+    );
+    // Also draw a 4px-thick black diagonal crossing x=512 around y=256 (seam intersection!)
+    for step in 0..200 {
+        let x = 412 + step;
+        let y = 156 + step;
+        fill_layer_rect(
+            &mut doc,
+            "l1",
+            RectI32::new(x, y, 4, 4),
+            [0, 0, 0, 255],
+        );
+    }
+
+    let _ = renderer.sync_document(&mut doc, None);
+    let vp = ViewportRect {
+        x_px: 0,
+        y_px: 0,
+        width_px: 512,
+        height_px: 512,
+        dpr: 1.0,
+    };
+
+    // Test at zoom = 0.5 (LOD 1), zoom = 0.42 (LOD 1 + non-power-of-two supersampling),
+    // and zoom = 0.6 (LOD 0 + non-power-of-two supersampling) with fractional pan offsets
+    // that place the tile seam right on subpixel edges.
+    for &(zoom, pan_x, pan_y) in &[
+        (0.5f32, 256.25f32, 256.25f32),
+        (0.42f32, 256.3f32, 256.1f32),
+        (0.6f32, 256.4f32, 256.2f32),
+    ] {
+        let cam = CameraState {
+            pan_x,
+            pan_y,
+            zoom,
+            ..CameraState::default()
+        };
+        let _ = renderer.render_document_frame(
+            &doc,
+            None,
+            &CompositorDisplayConfig::default(),
+            &vp,
+            &cam,
+            &[],
+            false,
+            false,
+            &CursorConfig::default(),
+            None,
+            true,
+        );
+        let (_, _, rgba) = renderer
+            .readback_headless_rgba8()
+            .expect("headless readback");
+
+        // Project the horizontal stroke center (doc_y = 512) into screen Y and check continuity
+        // across the x = 512 seam (which projects to screen_x = pan_x).
+        let sy_center = (pan_y + (512.0 - 512.0) * zoom).round() as usize;
+        let sx_seam = pan_x.round() as usize;
+        let mut column_mins = Vec::new();
+        for sx in (sx_seam - 20)..=(sx_seam + 20) {
+            let mut min_luma = 255u8;
+            for dy in -2i32..=2i32 {
+                let sy = (sy_center as i32 + dy).clamp(0, 511) as usize;
+                let idx = (sy * 512 + sx) * 4;
+                min_luma = min_luma.min(rgba[idx]);
+            }
+            column_mins.push((sx, min_luma));
+        }
+
+        let avg_away: f32 = column_mins
+            .iter()
+            .filter(|(sx, _)| (*sx as i32 - sx_seam as i32).abs() >= 6)
+            .map(|(_, v)| *v as f32)
+            .sum::<f32>()
+            / column_mins
+                .iter()
+                .filter(|(sx, _)| (*sx as i32 - sx_seam as i32).abs() >= 6)
+                .count() as f32;
+
+        for (sx, luma) in &column_mins {
+            assert!(
+                (*luma as f32 - avg_away).abs() <= 18.0,
+                "Detected tile seam cut/notch at zoom={zoom}, sx={sx} (seam={sx_seam}): luma={luma}, avg_away={avg_away:.1}"
+            );
+        }
+    }
 }

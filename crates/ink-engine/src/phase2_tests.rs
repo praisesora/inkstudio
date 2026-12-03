@@ -14,7 +14,8 @@ use crate::memory::{
 };
 use crate::tiles::{
     pack_rgba8_to_1bit, pack_rgba8_to_8bit, rgba16f_to_rgba8_dithered, rgba16f_to_rgba8_lossless,
-    rgba8_to_rgba16f, unpack_1bit_to_rgba8, unpack_8bit_to_rgba8, RectI32, SparseLayerGrid,
+    rgba8_to_rgba16f, unpack_1bit_to_rgba8, unpack_8bit_to_rgba8, CowTileDelta, RectI32,
+    SparseLayerGrid,
     TileCoord, TileData, TileFormat, TileKind, TileStorage, BYTES_16F, BYTES_1BIT, BYTES_32BIT,
     BYTES_8BIT, TILE_PIXELS, TILE_SIZE,
 };
@@ -939,6 +940,54 @@ fn test_zero_copy_ink_roundtrip_wal_recovery_and_timelapse_png() {
         .read_rgba8_rect(RectI32::new(200, 200, 1, 1), false, None)
         .unwrap();
     assert_eq!(wal_px, [0, 0, 0, 255], "Post-checkpoint WAL stroke must replay accurately");
+
+    // 2b. Raster-journal style frames (current state only, no `before`) followed by an eraser
+    // that clears the whole tile: replay must remove the tile WITHOUT converting the 1-bit
+    // layer to 32-bit color (removal frames carry only a placeholder format byte).
+    let mono_fmt = doc.layer("layer-mono").unwrap().grid.format;
+    let journal_stroke: Vec<CowTileDelta> = wal_deltas
+        .iter()
+        .map(|d| CowTileDelta {
+            before: None,
+            ..d.clone()
+        })
+        .collect();
+    let erased_coord = journal_stroke[0].coord;
+    let journal_erase = vec![CowTileDelta {
+        layer_id: "layer-mono".to_string(),
+        kind: TileKind::Raster,
+        coord: erased_coord,
+        before: None,
+        after: None,
+        remote_epoch: 0,
+    }];
+    let (recovered2, replayed2, _) = replay_recovery_into_document(
+        "doc-recovered-2",
+        &manifest_json,
+        Some(&checkpoint_bytes),
+        &[
+            WalRawEntry {
+                entry_type: 1,
+                payload: encode_cow_deltas_to_wal_payload(&journal_stroke, None).unwrap(),
+            },
+            WalRawEntry {
+                entry_type: 1,
+                payload: encode_cow_deltas_to_wal_payload(&journal_erase, None).unwrap(),
+            },
+        ],
+        50,
+    )
+    .expect("journal replay failed");
+    assert_eq!(replayed2, 2);
+    let mono_rec = recovered2.layer("layer-mono").unwrap();
+    assert_eq!(
+        mono_rec.grid.format, mono_fmt,
+        "eraser removal frame must not change the layer's storage format"
+    );
+    assert!(
+        mono_rec.grid.get_tile(erased_coord).is_none(),
+        "erased tile must be removed on replay"
+    );
 
     // 3. Flattened PNG timelapse frame generation
     let (fw, fh, png) = doc

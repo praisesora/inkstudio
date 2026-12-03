@@ -62,6 +62,7 @@ const mockBridge = vi.hoisted(() => ({
   viewportInvalidatedListeners: new Set<() => void>(),
   strokeCommittedListeners: new Set<(ev: any) => void>(),
   historyListeners: new Set<(ev: any) => void>(),
+  cameraListeners: new Set<(ev: any) => void>(),
 }));
 
 vi.mock('../nativeEngineBridge', async (importOriginal) => {
@@ -90,7 +91,10 @@ vi.mock('../nativeEngineBridge', async (importOriginal) => {
     nativeUndo: (...args: any[]) => (mockBridge.nativeUndo as any)(...args),
     nativeRedo: (...args: any[]) => (mockBridge.nativeRedo as any)(...args),
     subscribeNativeCanvasActive: () => () => {},
-    subscribeNativeCamera: () => () => {},
+    subscribeNativeCamera: (cb: (ev: any) => void) => {
+      mockBridge.cameraListeners.add(cb);
+      return () => mockBridge.cameraListeners.delete(cb);
+    },
     subscribeNativeDiagnostics: () => () => {},
     subscribeNativePointerStat: () => () => {},
     subscribeNativeViewportInvalidated: (cb: () => void) => {
@@ -324,6 +328,7 @@ describe('DirectComposition physical-pixel alignment, occlusion & StrokeCommitte
     mockBridge.viewportInvalidatedListeners.clear();
     mockBridge.strokeCommittedListeners.clear();
     mockBridge.historyListeners.clear();
+    mockBridge.cameraListeners.clear();
     MiniMutationObserver.instances = [];
     pendingRafs = new Map();
     nextRafId = 1;
@@ -666,5 +671,115 @@ describe('DirectComposition physical-pixel alignment, occlusion & StrokeCommitte
     expect(mockBridge.setNativeViewport).toHaveBeenLastCalledWith(
       expect.objectContaining({ widthPx: 0, heightPx: 0, visible: false })
     );
+  });
+
+  it('never echoes native Space+drag camera events back to Rust via setNativeCamera after rAF broadcast', () => {
+    const viewportEl = miniDoc.createElement('div');
+    viewportEl.rect = { left: 240, top: 64, right: 1200, bottom: 784, width: 960, height: 720 };
+
+    const cameraSubs = new Set<(cam: any, meta?: any) => void>();
+    let liveCam = { pan: { x: 500, y: 400 }, zoom: 1, rotation: 0, flipX: false, flipY: false };
+    let pendingSource: any = 'user';
+    let rafPending = false;
+    const mockNav: any = {
+      getCameraState: () => liveCam,
+      subscribeCamera: (cb: any) => {
+        cameraSubs.add(cb);
+        return () => cameraSubs.delete(cb);
+      },
+      setCameraLive: (next: any, commit = false, source = 'programmatic') => {
+        liveCam = { ...liveCam, ...next };
+        if (commit) {
+          cameraSubs.forEach((cb) => cb(liveCam, { source }));
+        } else {
+          pendingSource = source;
+          if (!rafPending) {
+            rafPending = true;
+            requestAnimationFrame(() => {
+              rafPending = false;
+              const emitSrc = pendingSource;
+              cameraSubs.forEach((cb) => cb(liveCam, { source: emitSrc }));
+            });
+          }
+        }
+      },
+    };
+
+    const brushSettings: BrushSettings = { ...useToolStore.getState().brushSettings };
+    const layer = useDocumentStore.getState().documents[0].layers[0];
+
+    function CameraSyncHarness() {
+      const vpRef = useRef<HTMLDivElement | null>(viewportEl as any);
+      useNativeEngineViewport({
+        viewportRef: vpRef,
+        navigation: mockNav,
+        dimensions: { width: 1024, height: 1024, dpi: 300 },
+        showCheckerboard: true,
+        hasOpenDocument: true,
+        tool: 'brush',
+        brushSettings,
+        primaryColor: '#000000',
+        activeLayer: layer,
+        isMaskMode: false,
+        isSquare: false,
+        thicknessRatio: 1,
+        thicknessVertical: false,
+        tipAngleDeg: 0,
+        isResizingBrush: false,
+        isSpaceDown: true,
+        isPanning: false,
+        isRotating: false,
+        isZoomDragging: false,
+        isRotateModifier: false,
+        pan: { x: 500, y: 400 },
+        zoom: 1,
+        rotation: 0,
+        flipX: false,
+        flipY: false,
+      });
+      return null;
+    }
+
+    root = createRoot(hostEl as any);
+    act(() => {
+      root!.render(<CameraSyncHarness />);
+    });
+
+    // Clear initial mount camera push
+    mockBridge.setNativeCamera.mockClear();
+
+    // Simulate Rust emitting live Space+drag camera updates (commit: false) followed by rAF flush
+    act(() => {
+      for (const cb of mockBridge.cameraListeners) {
+        cb({ panX: 520, panY: 410, zoom: 1, rotation: 0, flipX: false, flipY: false, commit: false });
+      }
+      flushRaf();
+      for (const cb of mockBridge.cameraListeners) {
+        cb({ panX: 560, panY: 430, zoom: 1, rotation: 0, flipX: false, flipY: false, commit: false });
+      }
+      flushRaf();
+      for (const cb of mockBridge.cameraListeners) {
+        cb({ panX: 590, panY: 445, zoom: 1, rotation: 0, flipX: false, flipY: false, commit: true });
+      }
+    });
+
+    // Zero stale camera echoes sent back to Rust during native drag!
+    expect(mockBridge.setNativeCamera).not.toHaveBeenCalled();
+
+    // User-initiated React camera change (e.g. Navigator drag) MUST still push to Rust
+    act(() => {
+      cameraSubs.forEach((cb) =>
+        cb({ pan: { x: 700, y: 500 }, zoom: 1.5, rotation: 0, flipX: false, flipY: false }, { source: 'user' })
+      );
+    });
+    expect(mockBridge.setNativeCamera).toHaveBeenCalledTimes(1);
+    expect(mockBridge.setNativeCamera).toHaveBeenCalledWith({
+      panX: 700,
+      panY: 500,
+      zoom: 1.5,
+      rotation: 0,
+      flipX: false,
+      flipY: false,
+    });
   });
 });

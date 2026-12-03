@@ -60,6 +60,12 @@ struct TileInstance {{
     @location(3) mask_slice: i32,
     @location(4) mask_default: f32,
     @location(5) _pad: f32,
+    // Adjacent tile atlas slices for seamless cross-tile bilinear / supersampled filtering:
+    //   >= 0: resident neighbor atlas slice
+    //   -1  : genuinely empty in-bounds sparse neighbor tile (samples as transparent vec4(0.0))
+    //   -2  : document border or off-frustum neighbor (clamps cleanly to center tile edge)
+    @location(6) neighbors_cardinal: vec4<i32>, // (L, R, T, B)
+    @location(7) neighbors_diag: vec4<i32>,     // (TL, TR, BL, BR)
 }};
 
 struct VsOut {{
@@ -69,6 +75,8 @@ struct VsOut {{
     @location(2) @interpolate(flat) atlas_slice: i32,
     @location(3) @interpolate(flat) mask_slice: i32,
     @location(4) @interpolate(flat) mask_default: f32,
+    @location(5) @interpolate(flat) neighbors_cardinal: vec4<i32>,
+    @location(6) @interpolate(flat) neighbors_diag: vec4<i32>,
 }};
 
 @vertex
@@ -104,6 +112,8 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: TileInstance) -> VsOut {{
     out.atlas_slice = inst.atlas_slice;
     out.mask_slice = inst.mask_slice;
     out.mask_default = inst.mask_default;
+    out.neighbors_cardinal = inst.neighbors_cardinal;
+    out.neighbors_diag = inst.neighbors_diag;
     return out;
 }}
 
@@ -111,25 +121,83 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: TileInstance) -> VsOut {{
 
 {SCREENTONE_WGSL}
 
-fn sample_tile_straight(uv: vec2<f32>, slice: i32, use_nearest: bool) -> vec4<f32> {{
-    if (slice < 0) {{
+fn load_tile_texel_with_neighbors(
+    lx: i32,
+    ly: i32,
+    slot_c: i32,
+    card: vec4<i32>,
+    diag: vec4<i32>,
+) -> vec4<f32> {{
+    var enc = slot_c;
+    var px = lx;
+    var py = ly;
+    if (lx < 0) {{
+        px = lx + 256;
+        if (ly < 0) {{
+            py = ly + 256;
+            enc = diag.x; // TL
+        }} else if (ly >= 256) {{
+            py = ly - 256;
+            enc = diag.z; // BL
+        }} else {{
+            enc = card.x; // L
+        }}
+    }} else if (lx >= 256) {{
+        px = lx - 256;
+        if (ly < 0) {{
+            py = ly + 256;
+            enc = diag.y; // TR
+        }} else if (ly >= 256) {{
+            py = ly - 256;
+            enc = diag.w; // BR
+        }} else {{
+            enc = card.y; // R
+        }}
+    }} else if (ly < 0) {{
+        py = ly + 256;
+        enc = card.z; // T
+    }} else if (ly >= 256) {{
+        py = ly - 256;
+        enc = card.w; // B
+    }}
+
+    if (enc == -1) {{
         return vec4<f32>(0.0);
     }}
-    if (use_nearest) {{
-        let coord = clamp(vec2<i32>(floor(uv * 256.0)), vec2<i32>(0), vec2<i32>(255));
-        return textureLoad(tile_atlas, coord, slice, 0);
+    if (enc < -1) {{
+        // Document border or off-frustum fallback: clamp cleanly to center tile edge
+        return textureLoad(
+            tile_atlas,
+            clamp(vec2<i32>(lx, ly), vec2<i32>(0), vec2<i32>(255)),
+            slot_c,
+            0,
+        );
     }}
-    // Halo-free premultiplied 2x2 bilinear interpolation over straight-alpha Rgba16Float tiles
+    return textureLoad(
+        tile_atlas,
+        clamp(vec2<i32>(px, py), vec2<i32>(0), vec2<i32>(255)),
+        enc,
+        0,
+    );
+}}
+
+fn sample_tile_bilinear_premul(
+    uv: vec2<f32>,
+    slot_c: i32,
+    card: vec4<i32>,
+    diag: vec4<i32>,
+) -> vec4<f32> {{
+    // Halo-free premultiplied 2x2 bilinear interpolation seamlessly crossing tile boundaries
     let p = uv * 256.0 - vec2<f32>(0.5);
     let p_floor = floor(p);
-    let i0 = clamp(vec2<i32>(p_floor), vec2<i32>(0), vec2<i32>(255));
-    let i1 = clamp(i0 + vec2<i32>(1), vec2<i32>(0), vec2<i32>(255));
+    let i0 = vec2<i32>(p_floor);
+    let i1 = i0 + vec2<i32>(1, 1);
     let f = clamp(p - p_floor, vec2<f32>(0.0), vec2<f32>(1.0));
 
-    let c00 = textureLoad(tile_atlas, i0, slice, 0);
-    let c10 = textureLoad(tile_atlas, vec2<i32>(i1.x, i0.y), slice, 0);
-    let c01 = textureLoad(tile_atlas, vec2<i32>(i0.x, i1.y), slice, 0);
-    let c11 = textureLoad(tile_atlas, i1, slice, 0);
+    let c00 = load_tile_texel_with_neighbors(i0.x, i0.y, slot_c, card, diag);
+    let c10 = load_tile_texel_with_neighbors(i1.x, i0.y, slot_c, card, diag);
+    let c01 = load_tile_texel_with_neighbors(i0.x, i1.y, slot_c, card, diag);
+    let c11 = load_tile_texel_with_neighbors(i1.x, i1.y, slot_c, card, diag);
 
     let p00 = vec4<f32>(c00.rgb * c00.a, c00.a);
     let p10 = vec4<f32>(c10.rgb * c10.a, c10.a);
@@ -138,7 +206,43 @@ fn sample_tile_straight(uv: vec2<f32>, slice: i32, use_nearest: bool) -> vec4<f3
 
     let top = mix(p00, p10, f.x);
     let bot = mix(p01, p11, f.x);
-    let premul = mix(top, bot, f.y);
+    return mix(top, bot, f.y);
+}}
+
+fn sample_tile_straight(
+    uv: vec2<f32>,
+    d_uv_x: vec2<f32>,
+    d_uv_y: vec2<f32>,
+    slice: i32,
+    card: vec4<i32>,
+    diag: vec4<i32>,
+    use_nearest: bool,
+) -> vec4<f32> {{
+    if (slice < 0) {{
+        return vec4<f32>(0.0);
+    }}
+    if (use_nearest) {{
+        let coord = clamp(vec2<i32>(floor(uv * 256.0)), vec2<i32>(0), vec2<i32>(255));
+        return textureLoad(tile_atlas, coord, slice, 0);
+    }}
+
+    // When zoomed out between LOD levels (1.05..2+ tile texels per physical pixel),
+    // 2x2 subpixel supersampling eliminates thin-line breaks, cuts, and shimmering.
+    let texels_per_px = max(length(d_uv_x), length(d_uv_y)) * 256.0;
+    var premul: vec4<f32>;
+    if (texels_per_px > 1.05) {{
+        let ox = d_uv_x * 0.25;
+        let oy = d_uv_y * 0.25;
+        premul = (
+            sample_tile_bilinear_premul(uv - ox - oy, slice, card, diag) +
+            sample_tile_bilinear_premul(uv + ox - oy, slice, card, diag) +
+            sample_tile_bilinear_premul(uv - ox + oy, slice, card, diag) +
+            sample_tile_bilinear_premul(uv + ox + oy, slice, card, diag)
+        ) * 0.25;
+    }} else {{
+        premul = sample_tile_bilinear_premul(uv, slice, card, diag);
+    }}
+
     if (premul.a <= 0.0001) {{
         return vec4<f32>(0.0);
     }}
@@ -158,8 +262,9 @@ fn sample_sparse_mask(uv: vec2<f32>, mask_slice: i32, mask_default: f32, use_nea
     }}
     let p = uv * 256.0 - vec2<f32>(0.5);
     let p_floor = floor(p);
-    let i0 = clamp(vec2<i32>(p_floor), vec2<i32>(0), vec2<i32>(255));
-    let i1 = clamp(i0 + vec2<i32>(1), vec2<i32>(0), vec2<i32>(255));
+    let p_i = vec2<i32>(p_floor);
+    let i0 = clamp(p_i, vec2<i32>(0), vec2<i32>(255));
+    let i1 = clamp(p_i + vec2<i32>(1), vec2<i32>(0), vec2<i32>(255));
     let f = clamp(p - p_floor, vec2<f32>(0.0), vec2<f32>(1.0));
     let m00 = textureLoad(mask_atlas, i0, mask_slice, 0).r;
     let m10 = textureLoad(mask_atlas, vec2<i32>(i1.x, i0.y), mask_slice, 0).r;
@@ -193,6 +298,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
     // Compute derivatives in strictly uniform control flow BEFORE any early discard
     let d_doc_x = dpdx(in.doc_coord);
     let d_doc_y = dpdy(in.doc_coord);
+    let d_uv_x = dpdx(in.tex_uv);
+    let d_uv_y = dpdy(in.tex_uv);
 
     if (
         in.doc_coord.x < 0.0 ||
@@ -204,7 +311,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
     }}
 
     let use_nearest = u.tone_flags.w != 0u;
-    var final_color = sample_tile_straight(in.tex_uv, in.atlas_slice, use_nearest);
+    var final_color = sample_tile_straight(
+        in.tex_uv,
+        d_uv_x,
+        d_uv_y,
+        in.atlas_slice,
+        in.neighbors_cardinal,
+        in.neighbors_diag,
+        use_nearest,
+    );
     if (final_color.a < 0.002) {{
         discard;
     }}

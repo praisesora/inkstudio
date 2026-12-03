@@ -45,6 +45,7 @@ struct InkPointerState {
 pub struct InkPointerDecision {
     pub emit_phase: u8,
     pub prev_perf_cutoff: u64,
+    pub prev_frame_id: u32,
     pub prev_ts_ms: f64,
 }
 
@@ -177,8 +178,13 @@ impl InkStateMachine {
             _ => return None,
         };
 
-        let prev_perf_cutoff = if emit_phase == 2 {
+        let prev_perf_cutoff = if emit_phase == 2 || emit_phase == 3 {
             st.last_perf_count
+        } else {
+            0
+        };
+        let prev_frame_id = if emit_phase == 2 || emit_phase == 3 {
+            st.last_frame_id
         } else {
             0
         };
@@ -195,6 +201,7 @@ impl InkStateMachine {
         Some(InkPointerDecision {
             emit_phase,
             prev_perf_cutoff,
+            prev_frame_id,
             prev_ts_ms,
         })
     }
@@ -217,7 +224,8 @@ impl InkStateMachine {
 
 /// WinTab tip-contact hysteresis state machine.
 /// Debounces single-packet zero-pressure micro-dips while the stylus remains in proximity
-/// (requiring >= 2 consecutive zero-contact packets or >= 12ms before emitting pen-up phase = 3).
+/// WITHOUT emitting post-lift hover coordinates into the active stroke (requiring >= 2
+/// consecutive zero-contact packets or >= 12ms before emitting pen-up phase = 3).
 #[derive(Default, Clone, Copy, Debug)]
 pub struct WintabContactState {
     pub was_down: bool,
@@ -234,17 +242,19 @@ impl WintabContactState {
         self.last_nonzero_pressure = 0.0;
     }
 
-    /// Processes a WinTab packet and returns `(phase, effective_pressure, effective_tip_down)`.
+    /// Processes a WinTab packet and returns `Some((phase, effective_pressure, effective_tip_down))`
+    /// or `None` when holding through a single-packet zero-pressure debounce window (suppressing
+    /// post-lift hover coordinates so pen-up never draws a stray hook).
     pub fn step(
         &mut self,
         out_of_proximity: bool,
         raw_pressure: f32,
         tip_button_down: bool,
         timestamp_ms: f64,
-    ) -> (u8, f32, bool) {
+    ) -> Option<(u8, f32, bool)> {
         if out_of_proximity {
             self.reset();
-            return (4, 0.0, false);
+            return Some((4, 0.0, false));
         }
 
         let raw_tip_down = raw_pressure > 0.0 || tip_button_down;
@@ -257,17 +267,17 @@ impl WintabContactState {
             let eff_p = raw_pressure.max(0.006);
             if !self.was_down {
                 self.was_down = true;
-                (1, eff_p, true)
+                Some((1, eff_p, true))
             } else {
-                (2, eff_p, true)
+                Some((2, eff_p, true))
             }
         } else if self.was_down {
             if self.zero_contact_streak == 0 {
                 // First zero-pressure packet while still in proximity: hold stroke active
+                // WITHOUT emitting this hover packet's coordinates into the stroke.
                 self.zero_contact_streak = 1;
                 self.zero_contact_start_ms = timestamp_ms;
-                let hold_p = self.last_nonzero_pressure.clamp(0.006, 0.03);
-                (2, hold_p, true)
+                None
             } else {
                 self.zero_contact_streak = self.zero_contact_streak.saturating_add(1);
                 let elapsed_ms = (timestamp_ms - self.zero_contact_start_ms).max(0.0);
@@ -275,14 +285,13 @@ impl WintabContactState {
                     self.was_down = false;
                     self.zero_contact_streak = 0;
                     self.zero_contact_start_ms = 0.0;
-                    (3, 0.0, false)
+                    Some((3, 0.0, false))
                 } else {
-                    let hold_p = self.last_nonzero_pressure.clamp(0.006, 0.03);
-                    (2, hold_p, true)
+                    None
                 }
             }
         } else {
-            (0, 0.0, false)
+            Some((0, 0.0, false))
         }
     }
 }
@@ -382,14 +391,14 @@ impl WintabCoordMapper {
         };
 
         // Guard against monitor/DPI layout changes or driver quirks:
-        // Once orientation is locked, use a wide 240px tolerance so fast manga flicks (where Win32
+        // Once orientation is locked, use a wide 600px ceiling so fast manga flicks (where Win32
         // GetCursorPos lags behind the high-frequency WinTab packet queue) never snap backward to
         // lagged integer cursor coordinates!
         if let Some((cx, cy)) = cursor_pos {
             let cur_x = cx as f64;
             let cur_y = cy as f64;
             let guard_px = if self.locked_y_mode.is_some() {
-                240.0
+                600.0
             } else {
                 48.0
             };
@@ -1311,14 +1320,18 @@ mod win_impl {
             };
 
             if let Some(raw_phase_code) = phase {
-                // In "auto" dual-hook mode, defer to WinTab whenever WinTab is actively delivering packets.
+                // In "auto" dual-hook mode, defer to WinTab whenever WinTab is actively delivering packets
+                // or the stylus is in WinTab proximity (3s window avoids stroke-start collisions on brief pauses).
                 if WINTAB_RUNNING.load(Ordering::Relaxed) {
+                    let wt_prox = WINTAB_IN_PROXIMITY.load(Ordering::Acquire);
                     let last_wt_bits = LAST_WINTAB_PACKET_MS_BITS.load(Ordering::Relaxed);
-                    if last_wt_bits != 0 {
-                        let last_wt_ms = f64::from_bits(last_wt_bits);
-                        if qpc_now_ms() - last_wt_ms < 500.0 {
-                            return;
+                    let wt_recent = last_wt_bits != 0
+                        && (qpc_now_ms() - f64::from_bits(last_wt_bits)) < 3000.0;
+                    if wt_prox || wt_recent {
+                        if let Ok(mut dedup) = INK_DEDUP.try_lock() {
+                            let _ = dedup.force_end_all_active();
                         }
+                        return;
                     }
                 }
                 let pointer_id = (wparam & 0xFFFF) as u32;
@@ -1363,6 +1376,7 @@ mod win_impl {
                                 };
                                 let phase_code = decision.emit_phase;
                                 let prev_perf_cutoff = decision.prev_perf_cutoff;
+                                let prev_frame_id = decision.prev_frame_id;
                                 let prev_ts_ms = decision.prev_ts_ms;
                                 let mut max_perf_emitted = prev_perf_cutoff;
                                 let mut running_ts = prev_ts_ms;
@@ -1393,13 +1407,22 @@ mod win_impl {
                                     let info = &history[idx];
                                     let pinfo = &info.pointerInfo;
 
-                                    // Skip already-emitted overlapping history samples during drag
-                                    if phase_code == 2
-                                        && prev_perf_cutoff > 0
-                                        && pinfo.PerformanceCount > 0
-                                        && pinfo.PerformanceCount <= prev_perf_cutoff
-                                    {
-                                        continue;
+                                    // Skip already-emitted overlapping history samples during drag or pen-up
+                                    // (always keep idx == 0 on phase_code == 3 so pen-up itself is never dropped).
+                                    if phase_code == 2 || (phase_code == 3 && idx > 0) {
+                                        if prev_perf_cutoff > 0
+                                            && pinfo.PerformanceCount > 0
+                                            && pinfo.PerformanceCount <= prev_perf_cutoff
+                                        {
+                                            continue;
+                                        }
+                                        if pinfo.PerformanceCount == 0
+                                            && prev_frame_id != 0
+                                            && pinfo.frameId != 0
+                                            && (pinfo.frameId.wrapping_sub(prev_frame_id) as i32) <= 0
+                                        {
+                                            continue;
+                                        }
                                     }
                                     if pinfo.PerformanceCount > max_perf_emitted {
                                         max_perf_emitted = pinfo.PerformanceCount;
@@ -1675,6 +1698,9 @@ mod win_impl {
         sys_ext_y: i32,
         coord_mapper: WintabCoordMapper,
         contact: WintabContactState,
+        last_contact_phys: (f32, f32),
+        last_contact_css: (f32, f32),
+        has_contact_pos: bool,
         was_foreground: bool,
         last_ts_ms: f64,
         engine_tx: Option<ink_engine::TabletRingProducer>,
@@ -2040,14 +2066,42 @@ mod win_impl {
 
                         let out_of_proximity = (pkt.pk_status & TPS_PROXIMITY) != 0;
                         let tip_button_down = (pkt.pk_buttons & 1) != 0;
-                        let (phase, pressure, eff_tip_down) = rt.contact.step(
+                        let Some((phase, pressure, eff_tip_down)) = rt.contact.step(
                             out_of_proximity,
                             raw_pressure,
                             tip_button_down,
                             sample_ts,
-                        );
+                        ) else {
+                            // Single-packet zero-pressure debounce hold: keep stroke alive without
+                            // feeding post-lift hover coordinates into the stroke.
+                            WINTAB_IN_PROXIMITY.store(!out_of_proximity, Ordering::Release);
+                            STYLUS_IN_CONTACT.store(true, Ordering::Release);
+                            continue;
+                        };
                         WINTAB_IN_PROXIMITY.store(!out_of_proximity, Ordering::Release);
                         STYLUS_IN_CONTACT.store(eff_tip_down, Ordering::Release);
+
+                        // Record exact last in-contact coordinates and anchor pen-up (phase 3)
+                        // there so post-lift hover recoil never injects a hook at stroke end.
+                        let (emit_phys_x, emit_phys_y, emit_cx, emit_cy) = if phase == 1 || phase == 2 {
+                            rt.last_contact_phys = (phys_x, phys_y);
+                            rt.last_contact_css = (cx, cy);
+                            rt.has_contact_pos = true;
+                            (phys_x, phys_y, cx, cy)
+                        } else if phase == 3 && rt.has_contact_pos {
+                            rt.has_contact_pos = false;
+                            (
+                                rt.last_contact_phys.0,
+                                rt.last_contact_phys.1,
+                                rt.last_contact_css.0,
+                                rt.last_contact_css.1,
+                            )
+                        } else {
+                            if phase == 4 {
+                                rt.has_contact_pos = false;
+                            }
+                            (phys_x, phys_y, cx, cy)
+                        };
 
                         let mut buttons: u16 = 0;
                         if eff_tip_down {
@@ -2064,8 +2118,8 @@ mod win_impl {
                         }
 
                         let ns = ink_engine::NativeInputSample {
-                            phys_x,
-                            phys_y,
+                            phys_x: emit_phys_x,
+                            phys_y: emit_phys_y,
                             pressure,
                             tilt_x,
                             tilt_y,
@@ -2093,8 +2147,8 @@ mod win_impl {
 
                         if has_js_sink && !owned_by_engine {
                             rt.scratch_forward_js.push(TabletSample {
-                                client_x: cx,
-                                client_y: cy,
+                                client_x: emit_cx,
+                                client_y: emit_cy,
                                 pressure,
                                 tilt_x,
                                 tilt_y,
@@ -2356,6 +2410,9 @@ mod win_impl {
                         sys_ext_y: lc.lc_sys_ext_y,
                         coord_mapper: WintabCoordMapper::default(),
                         contact: WintabContactState::default(),
+                        last_contact_phys: (0.0, 0.0),
+                        last_contact_css: (0.0, 0.0),
+                        has_contact_pos: false,
                         was_foreground: GetForegroundWindow() == main_hwnd as HWND,
                         last_ts_ms: 0.0,
                         engine_tx,
@@ -2851,40 +2908,38 @@ mod tests {
         let mut wt = WintabContactState::default();
 
         // 1. Light pen down (e.g. 4 / 8192 = 0.000488, previously dropped by > 0.001 check!)
-        let (p1, pr1, down1) = wt.step(false, 0.0005, false, 100.0);
+        let (p1, pr1, down1) = wt.step(false, 0.0005, false, 100.0).unwrap();
         assert_eq!(p1, 1);
         assert!(down1);
         assert!(pr1 >= 0.006);
 
         // 2. Normal drag
-        let (p2, pr2, down2) = wt.step(false, 0.35, true, 104.0);
+        let (p2, pr2, down2) = wt.step(false, 0.35, true, 104.0).unwrap();
         assert_eq!(p2, 2);
         assert!(down2);
         assert!((pr2 - 0.35).abs() < 1e-5);
 
-        // 3. Single-packet zero-pressure micro-dip while still in proximity -> MUST NOT end stroke!
-        let (p3, pr3, down3) = wt.step(false, 0.0, false, 108.0);
-        assert_eq!(p3, 2);
-        assert!(down3);
-        assert!(pr3 >= 0.006);
+        // 3. Single-packet zero-pressure micro-dip while still in proximity -> held silently
+        //    (does NOT end stroke AND does NOT emit post-lift hover coordinates into the stroke!)
+        assert!(wt.step(false, 0.0, false, 108.0).is_none());
+        assert!(wt.was_down);
 
         // 4. Next packet recovers light pressure -> continues seamlessly as phase=2
-        let (p4, pr4, down4) = wt.step(false, 0.02, false, 112.0);
+        let (p4, pr4, down4) = wt.step(false, 0.02, false, 112.0).unwrap();
         assert_eq!(p4, 2);
         assert!(down4);
         assert!((pr4 - 0.02).abs() < 1e-5);
 
-        // 5. Genuine lift: 2 consecutive zero-pressure packets cleanly emit phase=3 on the 2nd packet
-        let (p5, _, down5) = wt.step(false, 0.0, false, 116.0);
-        assert_eq!(p5, 2);
-        assert!(down5);
-        let (p6, pr6, down6) = wt.step(false, 0.0, false, 120.0);
+        // 5. Genuine lift: 1st zero-pressure packet is suppressed (no hover hook),
+        //    2nd consecutive zero-pressure packet cleanly emits phase=3
+        assert!(wt.step(false, 0.0, false, 116.0).is_none());
+        let (p6, pr6, down6) = wt.step(false, 0.0, false, 120.0).unwrap();
         assert_eq!(p6, 3);
         assert!(!down6);
         assert_eq!(pr6, 0.0);
 
         // 6. Hover packets stay phase=0
-        let (p7, pr7, down7) = wt.step(false, 0.0, false, 124.0);
+        let (p7, pr7, down7) = wt.step(false, 0.0, false, 124.0).unwrap();
         assert_eq!(p7, 0);
         assert!(!down7);
         assert_eq!(pr7, 0.0);
@@ -3167,5 +3222,29 @@ mod tests {
             &mut was_hovering,
         );
         assert!(ring_outside_again.is_none());
+    }
+
+    #[test]
+    fn test_ink_state_machine_carries_perf_and_frame_cutoff_into_pointer_up() {
+        let mut sm = InkStateMachine::default();
+        let main_hwnd: isize = 1000;
+        let pid: u32 = 99;
+
+        let d1 = sm.process_message(main_hwnd, main_hwnd, pid, 1, 50, true).unwrap();
+        assert_eq!(d1.emit_phase, 1);
+        sm.record_emitted(pid, 1, 1000, 10.0);
+
+        let d2 = sm.process_message(main_hwnd, main_hwnd, pid, 2, 51, true).unwrap();
+        assert_eq!(d2.emit_phase, 2);
+        assert_eq!(d2.prev_perf_cutoff, 1000);
+        assert_eq!(d2.prev_frame_id, 50);
+        sm.record_emitted(pid, 2, 2000, 14.0);
+
+        // WM_POINTERUP MUST receive prior perf & frame cutoffs so overlapping coalesced history
+        // samples from frame 51 are never replayed backward at the end of the stroke!
+        let d3 = sm.process_message(main_hwnd, main_hwnd, pid, 3, 52, false).unwrap();
+        assert_eq!(d3.emit_phase, 3);
+        assert_eq!(d3.prev_perf_cutoff, 2000);
+        assert_eq!(d3.prev_frame_id, 51);
     }
 }

@@ -25,8 +25,8 @@ use ink_engine::{
     BrushParams, BrushTextureKind, CameraState, CommittedStrokePoint, CompositorDisplayConfig,
     CursorConfig, EngineCommand, EngineDiagnostics, FlattenOptions, GlobalPressureCurve,
     GpuPoolStats, HistoryStateSnapshot, InteractionPolicy, NativeBrushConfig,
-    PerspectiveRulerConfig, RectI32, SelectionMetaSnapshot, StraightRulerConfig, ThumbnailUpdate,
-    UiRect, ViewportRect,
+    PerspectiveRulerConfig, RectI32, ScratchpadStrokeInput, SelectionMetaSnapshot,
+    StraightRulerConfig, ThumbnailUpdate, UiRect, ViewportRect,
 };
 use serde::Serialize;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -297,9 +297,14 @@ mod win_host {
             return true;
         }
         // WinTab CXO_SYSTEM synthesizes Win32 mouse events without MI_WP_SIGNATURE while
-        // the stylus is in proximity; gate with the same 100ms window as `ink-engine`.
+        // the stylus is in proximity (or briefly between rapid strokes); gate against both
+        // WinTab and Windows Ink stylus activity so synthesized clicks never collide with strokes.
         let last_wt = tablet_input::last_wintab_activity_ms();
-        last_wt > 0.0 && (now_ms - last_wt) < 100.0
+        if last_wt > 0.0 && (now_ms - last_wt) < 150.0 {
+            return true;
+        }
+        let last_stylus = tablet_input::last_stylus_activity_ms();
+        last_stylus > 0.0 && (now_ms - last_stylus) < 150.0
     }
 
     /// Clamps a physical viewport rect strictly inside `main_hwnd`'s current client rect.
@@ -580,7 +585,10 @@ mod win_host {
                             return true;
                         }
                         // Space + Left Drag -> native Pan / Shift+Rotate / Ctrl+ZoomDrag
-                        if is_vk_pressed(VK_SPACE)
+                        // Skip pen-synthesized clicks: WinTab/Windows Ink stylus packets handle
+                        // Space+Stylus navigation directly in `engine.rs` at full tablet Hz.
+                        if !is_pen_or_touch_synthesized(ms.dwExtraInfo, now_ms)
+                            && is_vk_pressed(VK_SPACE)
                             && !hit_test.try_text_input_focused()
                             && hit_test.try_should_capture_native_nav(px, py)
                         {
@@ -1000,6 +1008,7 @@ mod win_host {
                             );
                         }
                         EngineEvent::HistoryChanged { doc_id, history } => {
+                            crate::raster_journal::notify_history_changed();
                             let _ = app_handle.emit(
                                 EVENT_HISTORY,
                                 NativeHistoryEventPayload { doc_id, history },
@@ -1019,6 +1028,7 @@ mod win_host {
                             history,
                             points,
                         } => {
+                            crate::raster_journal::notify_history_changed();
                             let _ = app_handle.emit(
                                 EVENT_STROKE_COMMITTED,
                                 NativeStrokeCommittedEventPayload {
@@ -1331,6 +1341,33 @@ mod win_host {
             .map_err(|_| "Timed out waiting for GPU brush preview".to_string())?
     }
 
+    pub fn render_scratchpad_preview(
+        brush: NativeBrushConfig,
+        strokes: Vec<ScratchpadStrokeInput>,
+        width: u32,
+        height: u32,
+    ) -> Result<(u32, u32, Vec<u8>), String> {
+        let rx = {
+            let guard = RUNTIME
+                .lock()
+                .map_err(|_| "Native engine runtime lock poisoned".to_string())?;
+            let Some(rt) = guard.as_ref() else {
+                return Err("Native DX12 engine is not active".to_string());
+            };
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            rt.engine.send_command(EngineCommand::RenderScratchpadPreview {
+                brush: Box::new(brush),
+                strokes,
+                width,
+                height,
+                reply: tx,
+            });
+            rx
+        };
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| "Timed out waiting for GPU scratchpad preview".to_string())?
+    }
+
     pub fn set_pressure_curve(curve: GlobalPressureCurve) {
         if let Ok(guard) = RUNTIME.lock() {
             if let Some(rt) = guard.as_ref() {
@@ -1404,6 +1441,8 @@ mod win_host {
     }
 
     pub fn sync_active_document() {
+        // Every native document mutation path funnels through here: journal its pixels.
+        crate::raster_journal::notify_history_changed();
         if let Ok(guard) = RUNTIME.lock() {
             if let Some(rt) = guard.as_ref() {
                 rt.engine.send_command(EngineCommand::SyncActiveDocument);
@@ -1753,6 +1792,14 @@ mod win_host {
     ) -> Result<(u32, u32, Vec<u8>), String> {
         Err("Native DX12 engine is not supported on this OS".to_string())
     }
+    pub fn render_scratchpad_preview(
+        _brush: NativeBrushConfig,
+        _strokes: Vec<ScratchpadStrokeInput>,
+        _width: u32,
+        _height: u32,
+    ) -> Result<(u32, u32, Vec<u8>), String> {
+        Err("Native DX12 engine is not supported on this OS".to_string())
+    }
     pub fn set_pressure_curve(_curve: GlobalPressureCurve) {}
     pub fn set_rulers(
         _straight: Option<StraightRulerConfig>,
@@ -1771,7 +1818,9 @@ mod win_host {
     pub fn set_policy(_policy: InteractionPolicy) {}
     pub fn set_collab_points_enabled(_enabled: bool) {}
     pub fn clear_canvas() {}
-    pub fn sync_active_document() {}
+    pub fn sync_active_document() {
+        crate::raster_journal::notify_history_changed();
+    }
     pub fn set_vram_budget(_budget_bytes: u64) {}
     pub fn flush_gpu_pool() {}
     pub fn gpu_pool_stats() -> GpuPoolStats {
@@ -1844,7 +1893,7 @@ pub use win_host::{
     liquify_begin, liquify_cancel, liquify_commit, liquify_step, remote_notify_tile_delta,
     remote_peer_dispose, remote_stroke_chunk, remote_stroke_dispose, remote_stroke_finish,
     remote_stroke_start, render_brush_preview, render_document_flattened,
-    render_layer_thumbnail_gpu, retouch_session, set_appearance, set_brush, set_camera,
+    render_layer_thumbnail_gpu, render_scratchpad_preview, retouch_session, set_appearance, set_brush, set_camera,
     set_collab_points_enabled, set_cursor, set_display_config, set_document, set_full_brush,
     set_mask_mode, set_occluded_rects, set_policy, set_pressure_curve, set_rulers,
     set_tool_preview_rgba8, set_viewport, set_vram_budget, shutdown, sync_active_document,

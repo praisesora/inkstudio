@@ -985,8 +985,11 @@ export function useNativeEngineViewport({
     });
 
     const unsubReactCam = navigation
-      ? navigation.subscribeCamera((cam) => {
-          if (applyingNativeCameraRef.current) return;
+      ? navigation.subscribeCamera((cam, meta) => {
+          // Never echo native Rust camera events back over IPC (their rAF broadcast fires
+          // asynchronously after `applyingNativeCameraRef` resets, which would otherwise
+          // overwrite Rust's live gesture camera with 16-32ms stale coordinates -> ghosting/lag).
+          if (applyingNativeCameraRef.current || meta?.source === 'native') return;
           void setNativeCamera({
             panX: cam.pan.x,
             panY: cam.pan.y,
@@ -1011,7 +1014,7 @@ export function useNativeEngineViewport({
             flipY: ev.flipY,
           },
           ev.commit,
-          'programmatic'
+          'native'
         );
       } finally {
         applyingNativeCameraRef.current = false;

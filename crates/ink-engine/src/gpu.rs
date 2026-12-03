@@ -1547,6 +1547,332 @@ impl GpuRenderer {
         res
     }
 
+    /// Re-renders user-drawn Brush Studio scratchpad strokes on DX12 with the live-edited
+    /// [`NativeBrushConfig`] (full fidelity for Size, Pressure Curve, Stabilization, Taper,
+    /// Dual Brush, Grain/Texture, Natural Paint Bristles, Color Mixing, Wet Edge, and Impasto).
+    pub fn render_scratchpad_preview_rgba8(
+        &mut self,
+        brush: &NativeBrushConfig,
+        strokes: &[crate::types::ScratchpadStrokeInput],
+        width: u32,
+        height: u32,
+        global_pressure_curve: &crate::stroke::GlobalPressureCurve,
+        global_pressure_lut: Option<&crate::stroke::CompiledCurveLut>,
+    ) -> Result<(u32, u32, Vec<u8>), String> {
+        let w = width.clamp(32, 1024);
+        let h = height.clamp(32, 1024);
+
+        if strokes.is_empty() {
+            return Ok((w, h, vec![0u8; (w as usize) * (h as usize) * 4]));
+        }
+
+        if self.brush_engine.is_active() {
+            return Err("Cannot render scratchpad preview during active stroke".to_string());
+        }
+
+        let mut doc = Document::new_blank(
+            "__studio_scratchpad_doc__",
+            "Brush Studio Scratchpad",
+            CanvasDimensions {
+                width: w,
+                height: h,
+                dpi: 72,
+            },
+            CanvasColorMode::Color,
+            "transparent",
+            60.0,
+            1,
+        );
+        doc.layers
+            .retain(|l| !Document::is_background_layer_id(&l.meta.id));
+        if doc.layers.is_empty() {
+            let _ = doc.add_layer(
+                crate::document::LayerNodeMeta::new_raster("scratchpad-layer", "Scratchpad"),
+                None,
+                true,
+                false,
+            );
+        }
+        let doc_id = doc.id.clone();
+        let layer_id = doc.layers[0].meta.id.clone();
+        doc.active_layer_id = Some(layer_id.clone());
+
+        let brush_pressure_lut = brush
+            .pressure_curve
+            .as_ref()
+            .filter(|pts| pts.len() >= 2)
+            .map(|pts| crate::stroke::CompiledCurveLut::compile(pts));
+
+        // Reset ephemeral dirty brush state before replaying the scratchpad sequence
+        self.clean_dirty_brush(Some("__studio_scratchpad__"));
+
+        for (stroke_idx, stroke_in) in strokes.iter().enumerate() {
+            if stroke_in.points.is_empty() {
+                continue;
+            }
+            let mut preview_brush = brush.clone();
+            preview_brush.size = preview_brush.size.clamp(0.5, 220.0);
+            if preview_brush.is_effective_eraser() {
+                preview_brush.is_eraser = false;
+                preview_brush.is_transparent_ink = false;
+                preview_brush.brush_combine_mode = crate::brush::CspBrushCombineMode::Normal;
+            }
+            preview_brush.fg_color = [
+                stroke_in.color[0].clamp(0.0, 1.0),
+                stroke_in.color[1].clamp(0.0, 1.0),
+                stroke_in.color[2].clamp(0.0, 1.0),
+            ];
+            preview_brush.preset_key = Some("__studio_scratchpad__".to_string());
+
+            let pipe_cfg = crate::stroke::StrokePipelineConfig {
+                base_size: preview_brush.size,
+                min_size_factor: preview_brush.min_size_factor,
+                use_pressure: preview_brush.use_pressure,
+                pressure_curve_gamma: preview_brush.pressure_curve_gamma,
+                brush_pressure_lut: brush_pressure_lut.clone(),
+                global_pressure_curve: global_pressure_curve.clone(),
+                global_pressure_lut: global_pressure_lut.cloned(),
+                stabilization: preview_brush.stabilization,
+                sharp_corners: preview_brush.sharp_corners,
+                post_correction: preview_brush.post_correction,
+                smoothing: preview_brush.smoothing,
+                enable_flick_taper: preview_brush.enable_flick_taper,
+                zoom: 1.0,
+                straight_ruler: None,
+                perspective_ruler: None,
+            };
+
+            let mut pipeline = crate::stroke::NativeStrokePipeline::new();
+            let first = stroke_in.points[0];
+            let first_ts = if first.timestamp_ms.is_finite() && first.timestamp_ms > 0.0 {
+                first.timestamp_ms
+            } else {
+                0.0
+            };
+            let _ = pipeline.begin(
+                first.x as f64,
+                first.y as f64,
+                first.pressure,
+                first.tilt_x,
+                first.tilt_y,
+                first.twist,
+                first_ts,
+                false,
+                None,
+                pipe_cfg,
+            );
+            let mut last_ts = first_ts;
+            for (pt_idx, pt) in stroke_in.points.iter().enumerate().skip(1) {
+                let ts = if pt.timestamp_ms.is_finite() && pt.timestamp_ms > last_ts {
+                    pt.timestamp_ms
+                } else {
+                    last_ts + 4.0 + (pt_idx as f64) * 0.001
+                };
+                last_ts = ts;
+                let _ = pipeline.push_move(
+                    pt.x as f64,
+                    pt.y as f64,
+                    pt.pressure,
+                    pt.tilt_x,
+                    pt.tilt_y,
+                    pt.twist,
+                    ts,
+                    false,
+                );
+            }
+            let end_step = pipeline.end(last_ts + 4.0);
+            let pts = end_step
+                .finalized_points
+                .unwrap_or_else(|| pipeline.committed_points().to_vec());
+            if pts.is_empty() {
+                continue;
+            }
+
+            let total_len: f64 = pts
+                .windows(2)
+                .map(|win| (win[1].x - win[0].x).hypot(win[1].y - win[0].y))
+                .sum();
+            let exit_vel = pts.last().map(|p| p.velocity).unwrap_or(0.0);
+            let seed = if stroke_in.seed != 0 {
+                stroke_in.seed
+            } else {
+                0x51A0_0001u64.wrapping_add((stroke_idx as u64).wrapping_mul(0x9E37_79B9))
+            };
+
+            if preview_brush.is_natural_paint_brush() {
+                let mut sim = BristleRibbonSimulator::new(&preview_brush, seed as u32);
+                let mut caps = Vec::with_capacity(512);
+                sim.step_points(&pts, &preview_brush, &mut caps);
+                sim.flush_pending_tap(&preview_brush, &mut caps);
+                self.begin_natural_paint_stroke(&doc_id, &layer_id, w, h, preview_brush.clone());
+                if let Some(layer) = doc.layer(&layer_id).cloned() {
+                    let _ = self.dispatch_natural_paint_capsules(&doc, &layer, &caps, None);
+                }
+                let batch = self.commit_natural_paint_to_layer()?;
+                if let Some(layer) = doc.layer_mut(&layer_id) {
+                    let empty_snap = HashMap::new();
+                    let _ = layer.grid.apply_gpu_committed_tiles(
+                        &layer_id,
+                        batch.color_tiles,
+                        &empty_snap,
+                        128,
+                    );
+                    if !batch.impasto_tiles.is_empty() {
+                        let _ = layer.grid.apply_gpu_committed_impasto_tiles(
+                            &layer_id,
+                            batch.impasto_tiles,
+                            &empty_snap,
+                        );
+                        layer.meta.impasto_light = preview_brush.impasto_layer_light();
+                    }
+                }
+            } else if preview_brush.is_ribbon_brush() {
+                let (tw, th, sub_c) = self.resolve_ribbon_tip_dims(&preview_brush);
+                let mut rb = RibbonMeshBuilder::new(tw, th, sub_c, seed);
+                let mut verts = Vec::with_capacity(512);
+                let segs = polyline_to_bezier_segments(&pts, 0.0);
+                let mut sampled = Vec::with_capacity(pts.len() * 2);
+                sampled.push(pts[0]);
+                for seg in &segs {
+                    let chord = (seg.p3.x - seg.p0.x).hypot(seg.p3.y - seg.p0.y);
+                    let steps = ((chord / 3.5).ceil() as usize).clamp(2, 16);
+                    for s in 1..=steps {
+                        sampled.push(seg.sample_point(s as f64 / steps as f64));
+                    }
+                }
+                let _ = rb.push_points(&sampled, &preview_brush, &mut verts);
+                let _ = rb.finish(&preview_brush, &mut verts);
+                let mut sec_verts = Vec::new();
+                if let Some(scfg) = preview_brush.build_secondary_brush_config() {
+                    if scfg.is_ribbon {
+                        let (stw, sth, ssub) = self.resolve_ribbon_tip_dims(&scfg);
+                        let mut srb =
+                            RibbonMeshBuilder::new(stw, sth, ssub, seed ^ 0xA5A5_5A5A_F0F0_0F0F);
+                        let _ = srb.push_points(&sampled, &scfg, &mut sec_verts);
+                        let _ = srb.finish(&scfg, &mut sec_verts);
+                    }
+                }
+                self.begin_gpu_stroke(w, h, false, preview_brush.clone(), [0.0, 0.0]);
+                let is_once =
+                    preview_brush.ribbon_repeat_mode == crate::brush::RibbonRepeatMode::Once;
+                let _ = self.stamp_gpu_ribbon_vertices(&verts, &sec_verts, is_once);
+                if let Some(layer) = doc.layer_mut(&layer_id) {
+                    let batch = self.commit_gpu_stroke_to_layer(
+                        &doc_id,
+                        &layer_id,
+                        &layer.grid,
+                        None,
+                        false,
+                        false,
+                    )?;
+                    let empty_snap = HashMap::new();
+                    let _ = layer
+                        .grid
+                        .apply_gpu_committed_tiles(&layer_id, batch.tiles, &empty_snap, 128);
+                }
+                self.clear_live_stroke();
+            } else if preview_brush.is_color_mixing_stamp_brush() {
+                let metrics = self.resolve_brush_tip_metrics(&preview_brush);
+                let mut emitter =
+                    StrokeDabEmitter::new(preview_brush.clone(), seed, metrics.0, metrics.1);
+                let mut sec_emitter = preview_brush.build_secondary_brush_config().map(|sc| {
+                    let sm = self.resolve_brush_tip_metrics(&sc);
+                    StrokeDabEmitter::new(sc, seed ^ 0xA5A5_5A5A_F0F0_0F0F, sm.0, sm.1)
+                });
+                let mut dabs = Vec::with_capacity(256);
+                let mut s_dabs = Vec::with_capacity(256);
+                if pts.len() < 2 {
+                    emitter.emit_initial_point(&pts[0], Some(total_len), exit_vel, &mut dabs);
+                    if let Some(ref mut se) = sec_emitter {
+                        se.emit_initial_point(&pts[0], Some(total_len), exit_vel, &mut s_dabs);
+                    }
+                } else {
+                    let segs = polyline_to_bezier_segments(&pts, 0.0);
+                    for seg in &segs {
+                        emitter.emit_segment(seg, Some(total_len), exit_vel, &mut dabs);
+                        if let Some(ref mut se) = sec_emitter {
+                            se.emit_segment(seg, Some(total_len), exit_vel, &mut s_dabs);
+                        }
+                    }
+                }
+                self.begin_natural_paint_stroke(&doc_id, &layer_id, w, h, preview_brush.clone());
+                self.set_natural_paint_stroke_rand_offset(emitter.stroke_grain_offset);
+                if let Some(layer) = doc.layer(&layer_id).cloned() {
+                    let _ = self.dispatch_color_mixing_dabs_with_secondary(
+                        &doc, &layer, &dabs, &s_dabs, None,
+                    );
+                }
+                let batch = self.commit_natural_paint_to_layer()?;
+                if let Some(layer) = doc.layer_mut(&layer_id) {
+                    let empty_snap = HashMap::new();
+                    let _ = layer.grid.apply_gpu_committed_tiles(
+                        &layer_id,
+                        batch.color_tiles,
+                        &empty_snap,
+                        128,
+                    );
+                }
+            } else {
+                let metrics = self.resolve_brush_tip_metrics(&preview_brush);
+                let mut emitter =
+                    StrokeDabEmitter::new(preview_brush.clone(), seed, metrics.0, metrics.1);
+                let mut sec_emitter = preview_brush.build_secondary_brush_config().map(|sc| {
+                    let sm = self.resolve_brush_tip_metrics(&sc);
+                    StrokeDabEmitter::new(sc, seed ^ 0xA5A5_5A5A_F0F0_0F0F, sm.0, sm.1)
+                });
+                let mut p_dabs = Vec::with_capacity(256);
+                let mut s_dabs = Vec::with_capacity(256);
+                if pts.len() < 2 {
+                    emitter.emit_initial_point(&pts[0], Some(total_len), exit_vel, &mut p_dabs);
+                    if let Some(ref mut se) = sec_emitter {
+                        se.emit_initial_point(&pts[0], Some(total_len), exit_vel, &mut s_dabs);
+                    }
+                } else {
+                    let segs = polyline_to_bezier_segments(&pts, 0.0);
+                    for seg in &segs {
+                        emitter.emit_segment(seg, Some(total_len), exit_vel, &mut p_dabs);
+                        if let Some(ref mut se) = sec_emitter {
+                            se.emit_segment(seg, Some(total_len), exit_vel, &mut s_dabs);
+                        }
+                    }
+                }
+                self.begin_gpu_stroke(
+                    w,
+                    h,
+                    false,
+                    preview_brush.clone(),
+                    emitter.stroke_grain_offset,
+                );
+                let _ = self.stamp_gpu_stroke_dabs(&p_dabs, &s_dabs);
+                if let Some(layer) = doc.layer_mut(&layer_id) {
+                    let batch = self.commit_gpu_stroke_to_layer(
+                        &doc_id,
+                        &layer_id,
+                        &layer.grid,
+                        None,
+                        false,
+                        false,
+                    )?;
+                    let empty_snap = HashMap::new();
+                    let _ = layer
+                        .grid
+                        .apply_gpu_committed_tiles(&layer_id, batch.tiles, &empty_snap, 128);
+                }
+                self.clear_live_stroke();
+            }
+        }
+
+        let opts = FlattenOptions {
+            fill_white_background: false,
+            show_checkerboard: false,
+            ..Default::default()
+        };
+        let res = self.render_document_flattened(&doc, None, &opts);
+        self.tile_pool.invalidate_document(&doc.id);
+        self.clean_dirty_brush(Some("__studio_scratchpad__"));
+        res
+    }
+
     /// Regenerates dirty LOD 1..3 compute mipmap tiles directly on GPU for `layer_id`
     /// in **ONE batched `CommandEncoder` + ONE `queue.submit`** and evicts any LOD 0 tiles
     /// that became completely transparent.

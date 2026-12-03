@@ -4,14 +4,26 @@ import {
   buildNativeBrushConfigPayload,
   canNativeEngineHandleBrush,
 } from '../nativeEngineBridge';
-import type { BrushSettings } from '../../types/editor';
+import {
+  DEFAULT_BRISTLE_SETTINGS,
+  DEFAULT_IMPASTO_SETTINGS,
+  DEFAULT_NATURAL_PAINT_SETTINGS,
+  type BrushSettings,
+} from '../../types/editor';
 
 describe('Phase 5: 100% Native Rust + wgpu Brush Routing & Serialization', () => {
   const rasterLayer = { type: 'raster' as const, locked: false, visible: true };
   const vectorLayer = { type: 'vector' as const, locked: false, visible: true };
 
   it('routes 100% of built-in brush presets natively on raster layers and mask mode', () => {
-    expect(BUILTIN_BRUSHES.length).toBeGreaterThan(20);
+    expect(BUILTIN_BRUSHES.map((b) => b.id)).toEqual([
+      'g-pen',
+      'real-g-pen',
+      'textured-pen',
+      'rough-pen',
+      'dot-pen',
+      'calligraphy',
+    ]);
     for (const preset of BUILTIN_BRUSHES) {
       const cfg = getBuiltinBrushConfig(preset.id);
       const bs: BrushSettings = {
@@ -36,9 +48,7 @@ describe('Phase 5: 100% Native Rust + wgpu Brush Routing & Serialization', () =>
   });
 
   it('serializes all Phase 5 Natural Paint, Bristle, Impasto, Ribbon, and Color Mixing fields for ink-engine', async () => {
-    const impastoPreset = BUILTIN_BRUSHES.find((b) => getBuiltinBrushConfig(b.id)?.impasto?.enabled);
-    expect(impastoPreset).toBeDefined();
-    const cfg = getBuiltinBrushConfig(impastoPreset!.id);
+    const cfg = getBuiltinBrushConfig('g-pen');
 
     const bs: BrushSettings = {
       size: 64,
@@ -51,8 +61,12 @@ describe('Phase 5: 100% Native Rust + wgpu Brush Routing & Serialization', () =>
       usePressure: true,
       smoothing: true,
       stabilization: 4,
-      preset: impastoPreset!.id,
+      preset: 'g-pen',
       ...cfg,
+      renderMode: 'bristle-ribbon',
+      bristle: { ...DEFAULT_BRISTLE_SETTINGS },
+      naturalPaint: { ...DEFAULT_NATURAL_PAINT_SETTINGS },
+      impasto: { ...DEFAULT_IMPASTO_SETTINGS, enabled: true },
       colorMixing: true,
       perceptualMixing: true,
       mixGroundColor: true,
@@ -64,7 +78,7 @@ describe('Phase 5: 100% Native Rust + wgpu Brush Routing & Serialization', () =>
     };
 
     const payload = await buildNativeBrushConfigPayload('brush', bs, '#1d4ed8', '#facc15', false);
-    expect(payload.presetKey).toBe(impastoPreset!.id);
+    expect(payload.presetKey).toBe('g-pen');
     expect(payload.colorMixing).toBe(true);
     expect(payload.perceptualMixing).toBe(true);
     expect(payload.mixGroundColor).toBe(true);

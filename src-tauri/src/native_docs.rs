@@ -1626,6 +1626,9 @@ pub async fn recovery_checkpoint_document(
     session_id: String,
     manifest_override: Option<String>,
 ) -> Result<NativeRecoveryCheckpointResult, String> {
+    // Take the WAL watermark BEFORE capturing the snapshot: frames below it are contained in
+    // the snapshot; frames journaled while it encodes are kept (see `recovery::checkpoint`).
+    let wal_watermark = recovery::wal_watermark(app, &session_id).await;
     let (generated_manifest, snapshot_bytes, thumb_png) =
         tokio::task::spawn_blocking(move || -> Result<(String, Vec<u8>, Vec<u8>), String> {
             let docs = documents_handle();
@@ -1643,9 +1646,10 @@ pub async fn recovery_checkpoint_document(
     recovery::checkpoint(
         app,
         &session_id,
-        &snapshot_bytes,
-        &manifest_json,
-        &thumb_png,
+        snapshot_bytes,
+        manifest_json,
+        thumb_png,
+        Some(wal_watermark),
     )
     .await?;
 

@@ -1302,6 +1302,84 @@ fn test_p5_native_mask_mode_stroke_and_gpu_brush_preview() {
     handle.shutdown();
 }
 
+#[test]
+fn test_p5_brush_studio_live_scratchpad_preview_replays_edits() {
+    let _dx12_guard = crate::lock_dx12_test();
+    let (handle, _producers) = match EngineHandle::spawn(
+        SurfaceTarget::Headless {
+            width: 320,
+            height: 240,
+        },
+        EngineConfig {
+            doc_width: 512,
+            doc_height: 512,
+            ..Default::default()
+        },
+    ) {
+        Ok(pair) => pair,
+        Err(err) => {
+            eprintln!("Skipping DX12 scratchpad preview test (no adapter): {err}");
+            return;
+        }
+    };
+
+    let stroke = crate::types::ScratchpadStrokeInput {
+        points: (0..=24)
+            .map(|i| {
+                let t = i as f32 / 24.0;
+                crate::types::ScratchpadStrokePoint {
+                    x: 40.0 + t * 200.0,
+                    y: 90.0 + (t * std::f32::consts::TAU).sin() * 26.0,
+                    pressure: 0.75,
+                    tilt_x: 0.0,
+                    tilt_y: 0.0,
+                    twist: 0.0,
+                    timestamp_ms: i as f64 * 4.0,
+                }
+            })
+            .collect(),
+        color: [0.1, 0.25, 0.85],
+        seed: 0x1234_5678,
+    };
+
+    let render_with_size = |size: f32| -> usize {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        handle.send_command(EngineCommand::RenderScratchpadPreview {
+            brush: Box::new(NativeBrushConfig {
+                size,
+                opacity: 1.0,
+                flow: 1.0,
+                hardness: 1.0,
+                spacing: 0.08,
+                ..NativeBrushConfig::default()
+            }),
+            strokes: vec![stroke.clone()],
+            width: 280,
+            height: 180,
+            reply: tx,
+        });
+        let (pw, ph, rgba) = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("receive scratchpad preview")
+            .expect("scratchpad preview ok");
+        assert_eq!((pw, ph), (280, 180));
+        rgba.as_chunks::<4>().0.iter().filter(|p| p[3] > 20).count()
+    };
+
+    let thin_px = render_with_size(6.0);
+    let thick_px = render_with_size(36.0);
+    assert!(
+        thin_px > 200,
+        "thin scratchpad stroke must render visible pixels (got {thin_px})"
+    );
+    assert!(
+        thick_px > thin_px * 3,
+        "editing brush size from 6px to 36px must visibly widen the recorded stroke ({thin_px} -> {thick_px})"
+    );
+
+    handle.shutdown();
+}
+
 // ============================================================================
 // 8. 4096×4096 Heavy 250px Impasto Oil & Wet Mixing Filbert Benchmark
 // ============================================================================
@@ -2070,16 +2148,18 @@ fn test_p5_underbed_bands_do_not_corrupt_bristles_0_to_4() {
             test_caps.push(GpuBristleCapsule {
                 p0_p1: [x0, yb, x1, yb],
                 geom: [4.0, 4.0, 0.9, 0.8],
-                strand: [b as f32, 0.1, 0.8, 0.0],
-                motion: [(step as f32 + 1.0) * 24.0, 24.0, 0.0, 0.0],
+                strand: [b as f32, 0.1, 1.0, 0.0],
+                motion: [step as f32 * 24.0, (step as f32 + 1.0) * 24.0, 0.0, 0.0],
+                phys: [0.8, 0.8, 0.8, 1.0],
             });
             // Underbed bands 64..68 travel across bottom RED half (y = 160..200)
             let yu = 160.0 + b as f32 * 10.0;
             test_caps.push(GpuBristleCapsule {
                 p0_p1: [x0, yu, x1, yu],
                 geom: [8.0, 8.0, 0.9, 0.6],
-                strand: [(UNDERBED_SLOT_BASE + b) as f32, 0.2, 0.45, 1.0],
-                motion: [(step as f32 + 1.0) * 24.0, 24.0, 0.0, 0.0],
+                strand: [(UNDERBED_SLOT_BASE + b) as f32, 0.2, 1.0, 1.0],
+                motion: [step as f32 * 24.0, (step as f32 + 1.0) * 24.0, 0.0, 0.0],
+                phys: [0.6, 0.36, 0.36, 1.0],
             });
         }
     }
@@ -2461,4 +2541,499 @@ fn test_p5_natural_paint_gpu_rgba8_pack_matches_cpu_dithered() {
         max_diff <= 1 && mean_diff < 0.05,
         "GPU Bayer-dithered RGBA8 pack must match CPU rgba16f_to_rgba8_dithered! max_diff={max_diff}, mean_diff={mean_diff:.5}"
     );
+}
+
+#[test]
+#[ignore]
+fn test_p5_visual_natural_paint_verification() {
+    let _dx12_guard = crate::lock_dx12_test();
+    let out_dir = std::path::PathBuf::from(
+        r"C:\Users\sora\.gemini\antigravity\brain\d8d4cafd-4d41-415e-8dcd-c9ac7ae877bf\scratch\renders",
+    );
+    let _ = std::fs::create_dir_all(&out_dir);
+
+    let save_doc = |renderer: &mut GpuRenderer, doc: &Document, name: &str| {
+        let opts = FlattenOptions {
+            fill_white_background: true,
+            show_checkerboard: false,
+            ..Default::default()
+        };
+        let (w, h, rgba) = renderer
+            .render_document_flattened(doc, None, &opts)
+            .expect("flatten visual doc");
+        let png = crate::io::png_codec::encode_rgba8_to_png(w, h, &rgba).expect("encode png");
+        std::fs::write(out_dir.join(name), png).expect("write png");
+    };
+
+    let make_curve_pts = |x0: f64, y0: f64, x1: f64, y1: f64, amp: f64, n: usize, w: f32, p0: f32, p1: f32| {
+        let mut pts = Vec::with_capacity(n);
+        for i in 0..n {
+            let t = i as f64 / (n - 1).max(1) as f64;
+            let x = x0 + (x1 - x0) * t;
+            let y = y0 + (y1 - y0) * t + (t * std::f64::consts::PI).sin() * amp;
+            let pressure = (p0 + (p1 - p0) * t as f32) * (0.45 + 0.55 * (t * std::f64::consts::PI).sin() as f32).clamp(0.35, 1.0);
+            pts.push(StrokePoint {
+                x,
+                y,
+                pressure: pressure.clamp(0.12, 1.0),
+                width: w,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                twist: 0.0,
+                velocity: 0.4,
+                timestamp_ms: i as f64 * 4.0,
+                is_corner: false,
+            });
+        }
+        pts
+    };
+
+    // Scene 1: Deep Prussian Blue overlapping strokes (Ref Image 1)
+    {
+        let Some(mut renderer) = make_headless_renderer(768, 512, 768, 512) else {
+            return;
+        };
+        let mut doc = make_doc("vis-blue", 768, 512);
+        let lid = doc.layers[0].meta.id.clone();
+        let prussian = [0.04, 0.20, 0.42];
+        let mut oil = make_oil_impasto_brush(prussian, 64.0);
+        oil.bristle = Some(BristleSettings {
+            profile: BristleProfilePreset::Filbert,
+            count: 24,
+            clumping: 0.56,
+            stiffness: 0.64,
+            length: 1.0,
+            splay: 0.34,
+            irregularity: 0.44,
+            edge_ridge: 0.32,
+        });
+        oil.impasto = Some(ImpastoSettings {
+            enabled: true,
+            depth: 0.86,
+            bristle_relief: 0.90,
+            gloss: 0.50,
+            relief_contrast: 0.72,
+            light_azimuth: 225.0,
+            light_elevation: 32.0,
+        });
+        oil.surface_texture_id = Some("linen-canvas".to_string());
+        oil.grain = 0.46;
+        oil.texture_density = 0.46;
+        oil.paper_texture_scale = 0.85;
+        oil.paper_texture_contrast = 24.0;
+        oil.natural_paint.as_mut().unwrap().dry_brush = 0.32;
+
+        for (k, (y0, y1, amp)) in [
+            (160.0, 90.0, -30.0),
+            (230.0, 140.0, -20.0),
+            (310.0, 200.0, -15.0),
+            (380.0, 260.0, 10.0),
+            (430.0, 320.0, 20.0),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let pts = make_curve_pts(80.0 + k as f64 * 25.0, *y0, 620.0 + k as f64 * 12.0, *y1, *amp, 40, 64.0, 0.88, 0.82);
+            run_natural_paint_stroke(&mut renderer, &mut doc, &lid, oil.clone(), &pts, 100 + k as u32);
+        }
+        save_doc(&mut renderer, &doc, "scene1_blue_strokes.png");
+    }
+
+    // Scene 2: Red & Blue parallel bars (Ref Image 2)
+    {
+        let Some(mut renderer) = make_headless_renderer(768, 512, 768, 512) else {
+            return;
+        };
+        let mut doc = make_doc("vis-redblue", 768, 512);
+        let lid = doc.layers[0].meta.id.clone();
+
+        let make_flat = |fg: [f32; 3]| {
+            let mut b = make_oil_impasto_brush(fg, 92.0);
+            b.bristle = Some(BristleSettings {
+                profile: BristleProfilePreset::Flat,
+                count: 38,
+                clumping: 0.44,
+                stiffness: 0.72,
+                length: 0.95,
+                splay: 0.30,
+                irregularity: 0.36,
+                edge_ridge: 0.42,
+            });
+            b.impasto = Some(ImpastoSettings {
+                enabled: true,
+                depth: 0.84,
+                bristle_relief: 0.86,
+                gloss: 0.48,
+                relief_contrast: 0.74,
+                light_azimuth: 225.0,
+                light_elevation: 32.0,
+            });
+            b.surface_texture_id = Some("linen-canvas".to_string());
+            b.grain = 0.42;
+            b.texture_density = 0.42;
+            b.paper_texture_scale = 0.85;
+            b.paper_texture_contrast = 24.0;
+            b
+        };
+        let red_b = make_flat([0.92, 0.08, 0.06]);
+        let blue_b = make_flat([0.04, 0.36, 0.84]);
+        let p_red1 = make_line_points(90.0, 140.0, 720.0, 140.0, 48, 92.0, 0.92);
+        let p_red2 = make_line_points(95.0, 200.0, 720.0, 200.0, 48, 92.0, 0.92);
+        let p_blu1 = make_line_points(90.0, 290.0, 720.0, 290.0, 48, 92.0, 0.92);
+        let p_blu2 = make_line_points(95.0, 355.0, 720.0, 355.0, 48, 92.0, 0.92);
+        run_natural_paint_stroke(&mut renderer, &mut doc, &lid, red_b.clone(), &p_red1, 201);
+        run_natural_paint_stroke(&mut renderer, &mut doc, &lid, red_b, &p_red2, 202);
+        run_natural_paint_stroke(&mut renderer, &mut doc, &lid, blue_b.clone(), &p_blu1, 203);
+        run_natural_paint_stroke(&mut renderer, &mut doc, &lid, blue_b, &p_blu2, 204);
+        save_doc(&mut renderer, &doc, "scene2_red_blue_bars.png");
+    }
+
+    // Scene 3: Circular Blue Impasto + Yellow Mixing Over Wet Blue (Ref Images 3 & 4)
+    {
+        let Some(mut renderer) = make_headless_renderer(768, 768, 768, 768) else {
+            return;
+        };
+        let mut doc = make_doc("vis-circle-mix", 768, 768);
+        let lid = doc.layers[0].meta.id.clone();
+
+        let mut blue_oil = make_oil_impasto_brush([0.04, 0.24, 0.56], 82.0);
+        blue_oil.impasto = Some(ImpastoSettings {
+            enabled: true,
+            depth: 0.86,
+            bristle_relief: 0.90,
+            gloss: 0.52,
+            relief_contrast: 0.74,
+            light_azimuth: 225.0,
+            light_elevation: 32.0,
+        });
+        blue_oil.surface_texture_id = Some("linen-canvas".to_string());
+        blue_oil.grain = 0.44;
+        blue_oil.texture_density = 0.44;
+        blue_oil.paper_texture_scale = 0.85;
+        blue_oil.paper_texture_contrast = 24.0;
+
+        // Spiral circle of deep blue oil
+        let mut circle_pts = Vec::new();
+        for i in 0..140 {
+            let t = i as f64 / 139.0;
+            let ang = t * std::f64::consts::TAU * 2.2;
+            let rad = 220.0 - t * 110.0;
+            circle_pts.push(StrokePoint {
+                x: 384.0 + ang.cos() * rad,
+                y: 384.0 + ang.sin() * rad,
+                pressure: 0.90,
+                width: 82.0,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                twist: 0.0,
+                velocity: 0.4,
+                timestamp_ms: i as f64 * 4.0,
+                is_corner: false,
+            });
+        }
+        run_natural_paint_stroke(&mut renderer, &mut doc, &lid, blue_oil, &circle_pts, 301);
+
+        // Now paint bright Yellow over wet Blue with Creamy Oil Filbert (yellow + blue -> vivid green streaks!)
+        let mut yellow_filbert = make_wet_filbert_brush([1.0, 0.92, 0.04], 84.0);
+        yellow_filbert.amount_of_paint = 0.72;
+        yellow_filbert.color_stretch = 0.85;
+        yellow_filbert.natural_paint.as_mut().unwrap().paint_load = 0.72;
+        yellow_filbert.natural_paint.as_mut().unwrap().wetness = 0.82;
+        yellow_filbert.natural_paint.as_mut().unwrap().pigment_mixing_strength = 0.95;
+        yellow_filbert.impasto = Some(ImpastoSettings {
+            enabled: true,
+            depth: 0.76,
+            bristle_relief: 0.82,
+            gloss: 0.54,
+            relief_contrast: 0.68,
+            light_azimuth: 225.0,
+            light_elevation: 32.0,
+        });
+        yellow_filbert.surface_texture_id = Some("linen-canvas".to_string());
+        yellow_filbert.grain = 0.36;
+        yellow_filbert.texture_density = 0.36;
+        yellow_filbert.paper_texture_scale = 0.85;
+
+        let mut yellow_pts = Vec::new();
+        for i in 0..80 {
+            let t = i as f64 / 79.0;
+            let x = 150.0 + t * 440.0 + (t * std::f64::consts::TAU).sin() * 25.0;
+            let y = 480.0 - t * 230.0 + (t * std::f64::consts::TAU * 1.5).cos() * 28.0;
+            yellow_pts.push(StrokePoint {
+                x,
+                y,
+                pressure: 0.88,
+                width: 84.0,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                twist: 0.0,
+                velocity: 0.4,
+                timestamp_ms: i as f64 * 4.0,
+                is_corner: false,
+            });
+        }
+        run_natural_paint_stroke(&mut renderer, &mut doc, &lid, yellow_filbert, &yellow_pts, 302);
+        save_doc(&mut renderer, &doc, "scene3_circle_and_yellow_mix.png");
+    }
+
+    // Scene 4: Showcase of distinct Natural Paint brushes (Rake, Knife, Gouache, Watercolor, Fan, Pastel, Blender)
+    {
+        let Some(mut renderer) = make_headless_renderer(1024, 1024, 1024, 1024) else {
+            return;
+        };
+        let mut doc = make_doc("vis-showcase", 1024, 1024);
+        let lid = doc.layers[0].meta.id.clone();
+
+        // Vertical blue wet paint strip on right side (x=660..840) to test mixing/blending on every brush!
+        let mut base_blue = make_oil_impasto_brush([0.08, 0.28, 0.72], 90.0);
+        base_blue.impasto.as_mut().unwrap().depth = 0.70;
+        let strip_pts = make_line_points(740.0, 50.0, 740.0, 970.0, 64, 90.0, 0.90);
+        run_natural_paint_stroke(&mut renderer, &mut doc, &lid, base_blue, &strip_pts, 400);
+
+        // 1. Impasto Bristle Oil (Crimson)
+        let mut b1 = make_oil_impasto_brush([0.85, 0.14, 0.16], 56.0);
+        b1.grain = 0.46;
+        b1.texture_density = 0.46;
+        run_natural_paint_stroke(&mut renderer, &mut doc, &lid, b1, &make_line_points(70.0, 100.0, 920.0, 100.0, 50, 56.0, 0.88), 401);
+
+        // 2. Dry Bristle Rake (Prussian Blue)
+        let mut b2 = make_oil_impasto_brush([0.06, 0.24, 0.52], 56.0);
+        b2.bristle.as_mut().unwrap().profile = BristleProfilePreset::Rake;
+        b2.bristle.as_mut().unwrap().count = 34;
+        b2.bristle.as_mut().unwrap().clumping = 0.58;
+        b2.bristle.as_mut().unwrap().irregularity = 0.52;
+        b2.natural_paint.as_mut().unwrap().dry_brush = 0.38;
+        b2.grain = 0.38;
+        b2.texture_density = 0.38;
+        run_natural_paint_stroke(&mut renderer, &mut doc, &lid, b2, &make_line_points(70.0, 220.0, 920.0, 220.0, 50, 56.0, 0.85), 402);
+
+        // 3. Palette Knife (Warm Ochre Yellow)
+        let mut b3 = make_oil_impasto_brush([0.96, 0.76, 0.12], 62.0);
+        b3.bristle = Some(BristleSettings {
+            profile: BristleProfilePreset::Knife,
+            count: 16,
+            clumping: 0.05,
+            stiffness: 0.96,
+            length: 0.65,
+            splay: 0.15,
+            irregularity: 0.18,
+            edge_ridge: 0.92,
+        });
+        b3.impasto = Some(ImpastoSettings {
+            enabled: true,
+            depth: 0.92,
+            bristle_relief: 0.32,
+            gloss: 0.68,
+            relief_contrast: 0.82,
+            light_azimuth: 225.0,
+            light_elevation: 30.0,
+        });
+        b3.surface_texture_id = Some("coarse-burlap".to_string());
+        b3.grain = 0.44;
+        b3.texture_density = 0.44;
+        b3.natural_paint.as_mut().unwrap().dry_brush = 0.44;
+        run_natural_paint_stroke(&mut renderer, &mut doc, &lid, b3, &make_line_points(70.0, 350.0, 920.0, 350.0, 50, 62.0, 0.92), 403);
+
+        // 4. Splayed Bristle Fan (Forest Green)
+        let mut b4 = make_oil_impasto_brush([0.14, 0.54, 0.24], 66.0);
+        b4.bristle = Some(BristleSettings {
+            profile: BristleProfilePreset::Fan,
+            count: 36,
+            clumping: 0.64,
+            stiffness: 0.78,
+            length: 1.25,
+            splay: 0.56,
+            irregularity: 0.58,
+            edge_ridge: 0.16,
+        });
+        b4.surface_texture_id = Some("coarse-burlap".to_string());
+        b4.grain = 0.46;
+        b4.texture_density = 0.46;
+        b4.natural_paint.as_mut().unwrap().dry_brush = 0.48;
+        run_natural_paint_stroke(&mut renderer, &mut doc, &lid, b4, &make_line_points(70.0, 480.0, 920.0, 480.0, 50, 66.0, 0.86), 404);
+
+        // 5. Soft Oil Pastel (Coral Orange)
+        let mut b5 = make_oil_impasto_brush([0.94, 0.42, 0.18], 46.0);
+        b5.render_mode = BrushRenderMode::BristleHybrid;
+        b5.bristle.as_mut().unwrap().profile = BristleProfilePreset::Flat;
+        b5.surface_texture_id = Some("rough-pastel".to_string());
+        b5.grain = 0.78;
+        b5.texture_density = 0.78;
+        b5.paper_texture_contrast = 36.0;
+        b5.natural_paint.as_mut().unwrap().dry_brush = 0.66;
+        run_natural_paint_stroke(&mut renderer, &mut doc, &lid, b5, &make_line_points(70.0, 610.0, 920.0, 610.0, 50, 46.0, 0.72), 405);
+
+        // 6. Dry Bristle Blender (Smearing right across the blue strip!)
+        let mut b6 = make_oil_impasto_brush([1.0, 1.0, 1.0], 62.0);
+        b6.bristle.as_mut().unwrap().profile = BristleProfilePreset::Fan;
+        b6.mixing_mode = NaturalMixingMode::Smear;
+        b6.amount_of_paint = 0.0;
+        b6.color_stretch = 0.85;
+        b6.natural_paint.as_mut().unwrap().paint_load = 0.0;
+        b6.natural_paint.as_mut().unwrap().depletion_rate = 0.0;
+        b6.natural_paint.as_mut().unwrap().wetness = 0.92;
+        run_natural_paint_stroke(&mut renderer, &mut doc, &lid, b6, &make_line_points(680.0, 740.0, 960.0, 740.0, 40, 62.0, 0.88), 406);
+
+        // 7. Granulating Watercolor (Turquoise on separate layer so no impasto lighting)
+        let mut b7 = make_wet_filbert_brush([0.08, 0.56, 0.74], 54.0);
+        b7.bristle.as_mut().unwrap().profile = BristleProfilePreset::Round;
+        b7.flow = 0.58;
+        b7.opacity = 0.72;
+        b7.density_of_paint = 0.65;
+        b7.wet_edge = 0.58;
+        b7.wet_edge_radius = 3.0;
+        b7.impasto = None;
+        b7.surface_texture_id = Some("cold-press-watercolor".to_string());
+        b7.grain = 0.56;
+        b7.texture_density = 0.56;
+        b7.natural_paint.as_mut().unwrap().granulation = 0.76;
+        run_natural_paint_stroke(&mut renderer, &mut doc, &lid, b7, &make_line_points(70.0, 880.0, 640.0, 880.0, 50, 54.0, 0.82), 407);
+
+        // Keep strong impasto light on showcase layer
+        doc.layer_mut(&lid).unwrap().meta.impasto_light = Some(ImpastoLayerLight {
+            enabled: true,
+            depth: 0.82,
+            gloss: 0.50,
+            relief_contrast: 0.72,
+            light_azimuth: 225.0,
+            light_elevation: 32.0,
+        });
+        save_doc(&mut renderer, &doc, "scene4_showcase.png");
+    }
+
+    // Scene 5: Aqueous & Matte Natural Paint brushes (Watercolor, Sumi Ink, Velvet Gouache, Matte Casein, Heavy Body Acrylic, Wide Hog Flat)
+    {
+        let Some(mut renderer) = make_headless_renderer(1024, 1024, 1024, 1024) else {
+            return;
+        };
+        let mut doc = make_doc("vis-matte-water", 1024, 1024);
+        let lid = doc.layers[0].meta.id.clone();
+
+        // 1. Granulating Watercolor (Cerulean Blue + overlapping Magenta wash -> granulation + wet edge + purple mix!)
+        let mut wc1 = make_wet_filbert_brush([0.08, 0.46, 0.78], 62.0);
+        wc1.bristle = Some(BristleSettings {
+            profile: BristleProfilePreset::Round,
+            count: 28,
+            clumping: 0.14,
+            stiffness: 0.32,
+            length: 1.35,
+            splay: 0.52,
+            irregularity: 0.22,
+            edge_ridge: 0.05,
+        });
+        wc1.flow = 0.58;
+        wc1.opacity = 0.72;
+        wc1.density_of_paint = 0.65;
+        wc1.wet_edge = 0.58;
+        wc1.wet_edge_radius = 3.0;
+        wc1.impasto = None;
+        wc1.surface_texture_id = Some("cold-press-watercolor".to_string());
+        wc1.grain = 0.56;
+        wc1.texture_density = 0.56;
+        wc1.natural_paint.as_mut().unwrap().dry_brush = 0.14;
+        wc1.natural_paint.as_mut().unwrap().granulation = 0.76;
+        run_natural_paint_stroke(&mut renderer, &mut doc, &lid, wc1.clone(), &make_line_points(80.0, 120.0, 920.0, 120.0, 48, 62.0, 0.78), 501);
+        wc1.fg_color = [0.82, 0.18, 0.48];
+        run_natural_paint_stroke(&mut renderer, &mut doc, &lid, wc1, &make_line_points(280.0, 80.0, 740.0, 180.0, 40, 56.0, 0.72), 502);
+
+        // 2. Sumi Ink Wash (Deep Carbon Sumi with dry flying-white tail!)
+        let mut sumi = make_wet_filbert_brush([0.06, 0.07, 0.09], 56.0);
+        sumi.bristle = Some(BristleSettings {
+            profile: BristleProfilePreset::Round,
+            count: 26,
+            clumping: 0.32,
+            stiffness: 0.42,
+            length: 1.4,
+            splay: 0.48,
+            irregularity: 0.36,
+            edge_ridge: 0.08,
+        });
+        sumi.flow = 0.82;
+        sumi.opacity = 0.90;
+        sumi.density_of_paint = 0.86;
+        sumi.wet_edge = 0.48;
+        sumi.wet_edge_radius = 2.5;
+        sumi.impasto = None;
+        sumi.surface_texture_id = Some("cold-press-watercolor".to_string());
+        sumi.grain = 0.50;
+        sumi.texture_density = 0.50;
+        sumi.natural_paint.as_mut().unwrap().depletion_rate = 0.38;
+        sumi.natural_paint.as_mut().unwrap().dry_brush = 0.42;
+        sumi.natural_paint.as_mut().unwrap().granulation = 0.58;
+        let sumi_pts: Vec<StrokePoint> = (0..56).map(|i| {
+            let t = i as f32 / 55.0;
+            StrokePoint {
+                x: (80.0 + t * 860.0) as f64,
+                y: (310.0 + (t * 4.5).sin() * 22.0) as f64,
+                pressure: (0.95 - t * 0.55).max(0.25),
+                width: 56.0,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                twist: 0.0,
+                velocity: 0.5,
+                timestamp_ms: i as f64 * 4.0,
+                is_corner: false,
+            }
+        }).collect();
+        run_natural_paint_stroke(&mut renderer, &mut doc, &lid, sumi, &sumi_pts, 503);
+
+        // 3. Velvet Gouache (Rich Opaque Matte Terracotta + Cream overlap)
+        let mut gouache = make_wet_filbert_brush([0.78, 0.32, 0.20], 54.0);
+        gouache.bristle = Some(BristleSettings {
+            profile: BristleProfilePreset::Filbert,
+            count: 34,
+            clumping: 0.18,
+            stiffness: 0.48,
+            length: 1.05,
+            splay: 0.32,
+            irregularity: 0.20,
+            edge_ridge: 0.08,
+        });
+        gouache.amount_of_paint = 0.88;
+        gouache.density_of_paint = 0.96;
+        gouache.impasto = None;
+        gouache.surface_texture_id = Some("gesso-board".to_string());
+        gouache.grain = 0.28;
+        gouache.texture_density = 0.28;
+        gouache.natural_paint.as_mut().unwrap().paint_load = 0.88;
+        gouache.natural_paint.as_mut().unwrap().dry_brush = 0.18;
+        run_natural_paint_stroke(&mut renderer, &mut doc, &lid, gouache.clone(), &make_line_points(80.0, 500.0, 920.0, 500.0, 48, 54.0, 0.88), 504);
+        gouache.fg_color = [0.95, 0.88, 0.72];
+        run_natural_paint_stroke(&mut renderer, &mut doc, &lid, gouache, &make_line_points(260.0, 465.0, 720.0, 535.0, 40, 46.0, 0.80), 505);
+
+        // 4. Matte Casein & Tempera (Deep Emerald + Gold Ochre)
+        let mut casein = make_wet_filbert_brush([0.12, 0.42, 0.32], 54.0);
+        casein.render_mode = BrushRenderMode::BristleHybrid;
+        casein.amount_of_paint = 0.86;
+        casein.density_of_paint = 0.96;
+        casein.impasto = None;
+        casein.surface_texture_id = Some("gesso-board".to_string());
+        casein.grain = 0.36;
+        casein.texture_density = 0.36;
+        casein.natural_paint.as_mut().unwrap().paint_load = 0.86;
+        casein.natural_paint.as_mut().unwrap().dry_brush = 0.36;
+        run_natural_paint_stroke(&mut renderer, &mut doc, &lid, casein, &make_line_points(80.0, 690.0, 920.0, 690.0, 48, 54.0, 0.85), 506);
+
+        // 5. Heavy Body Acrylic (Cobalt Blue on separate subtle satin impasto layer? Draw flat + Wide Hog Flat below)
+        let mut acrylic = make_oil_impasto_brush([0.16, 0.34, 0.82], 58.0);
+        acrylic.bristle = Some(BristleSettings {
+            profile: BristleProfilePreset::Flat,
+            count: 30,
+            clumping: 0.38,
+            stiffness: 0.76,
+            length: 0.90,
+            splay: 0.25,
+            irregularity: 0.30,
+            edge_ridge: 0.28,
+        });
+        acrylic.impasto = None;
+        acrylic.surface_texture_id = Some("fine-cotton".to_string());
+        acrylic.grain = 0.32;
+        acrylic.texture_density = 0.32;
+        run_natural_paint_stroke(&mut renderer, &mut doc, &lid, acrylic, &make_line_points(80.0, 860.0, 920.0, 860.0, 48, 58.0, 0.88), 507);
+
+        // Keep layer matte (no impasto light) so Watercolor, Sumi, Gouache, Casein show true matte/water look
+        doc.layer_mut(&lid).unwrap().meta.impasto_light = None;
+        save_doc(&mut renderer, &doc, "scene5_matte_and_water.png");
+    }
 }

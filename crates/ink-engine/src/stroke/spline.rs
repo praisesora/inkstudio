@@ -120,7 +120,7 @@ pub fn centripetal_catmull_rom_to_bezier(
     let scale = (1.0 - tension.clamp(0.0, 1.0)).max(0.0);
 
     // Incoming tangent at p1
-    let (mut t1x, mut t1y) = if left_corner || d01 < 1e-3 {
+    let (t1x, t1y) = if left_corner || d01 < 1e-3 {
         ((p2.x - p1.x) * scale, (p2.y - p1.y) * scale)
     } else {
         let m1x = ((p1.x - p0.x) / dt0 - (p2.x - p0.x) / (dt0 + dt1) + (p2.x - p1.x) / dt1) * dt1;
@@ -129,7 +129,7 @@ pub fn centripetal_catmull_rom_to_bezier(
     };
 
     // Outgoing tangent at p2
-    let (mut t2x, mut t2y) = if right_corner || d23 < 1e-3 {
+    let (t2x, t2y) = if right_corner || d23 < 1e-3 {
         ((p2.x - p1.x) * scale, (p2.y - p1.y) * scale)
     } else {
         let m2x = ((p2.x - p1.x) / dt1 - (p3.x - p1.x) / (dt1 + dt2) + (p3.x - p2.x) / dt2) * dt1;
@@ -137,32 +137,47 @@ pub fn centripetal_catmull_rom_to_bezier(
         (m2x * scale, m2y * scale)
     };
 
-    // Clamp handle lengths to 0.48 * d12 to completely eliminate cusps and overshoot loops
+    // Clamp handle lengths to 0.48 * d12 and prevent backward-pointing handles (hairpin
+    // overshoot loops when two knots nearly reverse without an explicit sharp corner).
+    let chord_ux = (p2.x - p1.x) / d12;
+    let chord_uy = (p2.y - p1.y) / d12;
     let max_handle = 0.48 * d12;
-    let h1x = t1x / 3.0;
-    let h1y = t1y / 3.0;
+
+    let mut h1x = t1x / 3.0;
+    let mut h1y = t1y / 3.0;
+    let h1_fwd = h1x * chord_ux + h1y * chord_uy;
+    if h1_fwd < 0.0 {
+        // Project out backward component so cp1 never shoots behind p1 to create a loop
+        h1x -= h1_fwd * chord_ux;
+        h1y -= h1_fwd * chord_uy;
+    }
     let h1_len = h1x.hypot(h1y);
     if h1_len > max_handle && h1_len > 1e-6 {
         let f = max_handle / h1_len;
-        t1x *= f;
-        t1y *= f;
+        h1x *= f;
+        h1y *= f;
     }
 
-    let h2x = t2x / 3.0;
-    let h2y = t2y / 3.0;
+    let mut h2x = t2x / 3.0;
+    let mut h2y = t2y / 3.0;
+    let h2_fwd = h2x * chord_ux + h2y * chord_uy;
+    if h2_fwd < 0.0 {
+        h2x -= h2_fwd * chord_ux;
+        h2y -= h2_fwd * chord_uy;
+    }
     let h2_len = h2x.hypot(h2y);
     if h2_len > max_handle && h2_len > 1e-6 {
         let f = max_handle / h2_len;
-        t2x *= f;
-        t2y *= f;
+        h2x *= f;
+        h2y *= f;
     }
 
     CubicBezierSegment {
         p0: p1,
-        cp1x: p1.x + t1x / 3.0,
-        cp1y: p1.y + t1y / 3.0,
-        cp2x: p2.x - t2x / 3.0,
-        cp2y: p2.y - t2y / 3.0,
+        cp1x: p1.x + h1x,
+        cp1y: p1.y + h1y,
+        cp2x: p2.x - h2x,
+        cp2y: p2.y - h2y,
         p3: p2,
     }
 }
@@ -197,8 +212,15 @@ pub fn generate_provisional_segment(
     let m1y = ((p1.y - prev.y) / dt0 - (p2.y - prev.y) / (dt0 + dt1) + (p2.y - p1.y) / dt1) * dt1;
 
     let max_handle = 0.48 * d12;
+    let chord_ux = chord_x / d12;
+    let chord_uy = chord_y / d12;
     let mut h1x = m1x / 3.0;
     let mut h1y = m1y / 3.0;
+    let h1_fwd = h1x * chord_ux + h1y * chord_uy;
+    if h1_fwd < 0.0 {
+        h1x -= h1_fwd * chord_ux;
+        h1y -= h1_fwd * chord_uy;
+    }
     let h1_len = h1x.hypot(h1y);
     if h1_len > max_handle && h1_len > 1e-6 {
         let f = max_handle / h1_len;

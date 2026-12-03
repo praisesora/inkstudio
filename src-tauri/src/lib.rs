@@ -7,6 +7,7 @@ mod native_engine;
 mod native_tools;
 mod os_hotkeys;
 mod psd_parser;
+mod raster_journal;
 mod raster_ops;
 mod recovery;
 mod save_dialog;
@@ -486,7 +487,9 @@ async fn recovery_init_session(
     session_id: String,
     manifest_json: String,
 ) -> Result<(), String> {
-    recovery::init_session(&app, &session_id, &manifest_json).await
+    recovery::init_session(&app, &session_id, &manifest_json).await?;
+    raster_journal::baseline(&session_id);
+    Ok(())
 }
 
 #[tauri::command]
@@ -511,9 +514,10 @@ async fn recovery_checkpoint(
     recovery::checkpoint(
         &app,
         &session_id,
-        base_snapshot,
-        manifest_json,
-        thumbnail_png,
+        base_snapshot.to_vec(),
+        manifest_json.to_string(),
+        thumbnail_png.to_vec(),
+        None,
     )
     .await
 }
@@ -966,6 +970,21 @@ async fn native_engine_render_brush_preview(
     })
     .await
     .map_err(|e| format!("Brush preview worker failed: {e}"))??;
+    Ok(pack_rgba_ipc_response(w, h, rgba))
+}
+
+#[tauri::command]
+async fn native_engine_render_scratchpad_preview(
+    brush: ink_engine::NativeBrushConfig,
+    strokes: Vec<ink_engine::ScratchpadStrokeInput>,
+    width: u32,
+    height: u32,
+) -> Result<tauri::ipc::Response, String> {
+    let (w, h, rgba) = tauri::async_runtime::spawn_blocking(move || {
+        native_engine::render_scratchpad_preview(brush, strokes, width, height)
+    })
+    .await
+    .map_err(|e| format!("Scratchpad preview worker failed: {e}"))??;
     Ok(pack_rgba_ipc_response(w, h, rgba))
 }
 
@@ -2032,6 +2051,7 @@ pub fn run() {
             native_engine_clean_dirty_brush,
             native_engine_set_mask_mode,
             native_engine_render_brush_preview,
+            native_engine_render_scratchpad_preview,
             native_engine_set_pressure_curve,
             native_engine_set_rulers,
             native_engine_upload_brush_texture,

@@ -102,6 +102,8 @@ pub(crate) struct TileInstanceGpu {
     pub(crate) mask_slice: i32,
     pub(crate) mask_default: f32,
     pub(crate) _pad: f32,
+    pub(crate) neighbors_cardinal: [i32; 4], // (L, R, T, B); -1 = empty, -2 = clamp-to-self
+    pub(crate) neighbors_diag: [i32; 4],     // (TL, TR, BL, BR)
 }
 
 #[repr(C)]
@@ -827,6 +829,8 @@ impl CompositorPipelines {
                 wgpu::VertexAttribute { offset: 20, shader_location: 3, format: wgpu::VertexFormat::Sint32 },
                 wgpu::VertexAttribute { offset: 24, shader_location: 4, format: wgpu::VertexFormat::Float32 },
                 wgpu::VertexAttribute { offset: 28, shader_location: 5, format: wgpu::VertexFormat::Float32 },
+                wgpu::VertexAttribute { offset: 32, shader_location: 6, format: wgpu::VertexFormat::Sint32x4 },
+                wgpu::VertexAttribute { offset: 48, shader_location: 7, format: wgpu::VertexFormat::Sint32x4 },
             ],
         };
         let layer_tile_blend = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -1670,7 +1674,7 @@ impl FrameRenderView {
         let lod = if force_lod_zero {
             0
         } else {
-            select_lod_for_zoom(camera.zoom)
+            select_lod_for_zoom(camera.zoom * safe_dpr)
         };
         let mut h = Fnv1a64::new();
         hash_camera_and_viewport(
@@ -2476,7 +2480,22 @@ impl WgpuCompositor {
                     }
 
                     if let Some(overlay) = gpu_stroke_overlay.as_mut().filter(|ov| ov.brush_engine.is_active()) {
+                        let has_impasto_shadow = overlay.live_impasto.is_some()
+                            || overlay.brush_engine.active_impasto_overlay_with_id().is_some()
+                            || active_layer.grid.has_impasto();
+                        let imp_pad = if has_impasto_shadow {
+                            ((12.0 * view.camera.zoom * view.dpr).ceil() as u32).clamp(12, 48)
+                        } else {
+                            0
+                        };
                         let update_scissor = precomputed_gpu_update_scissor
+                            .map(|s| {
+                                if imp_pad > 0 {
+                                    s.expand(imp_pad, view.viewport_w, view.viewport_h)
+                                } else {
+                                    s
+                                }
+                            })
                             .unwrap_or(full_scissor)
                             .clamp(view.viewport_w, view.viewport_h);
                         let clamped_pred_scissor = precomputed_pred_scissor;
@@ -2615,9 +2634,10 @@ impl WgpuCompositor {
                                 .as_ref()
                                 .map(|li| (0u64, li.height_atlas_view, li.height_tile_map))
                                 .or_else(|| engine_imp_overlay.map(|(id, v, m, _)| (id, v, m)));
-                            // Scissored impasto height projection (expanded >= 22 px so 18 px raymarch samples valid heights!)
+                            // Scissored impasto height projection (expanded for 7.8 doc-px directional cast-shadow reach!)
+                            let height_pad = ((12.0 * view.camera.zoom * view.dpr).ceil() as u32).clamp(22, 64);
                             let height_scissor =
-                                update_scissor.expand(22, view.viewport_w, view.viewport_h);
+                                update_scissor.expand(height_pad, view.viewport_w, view.viewport_h);
                             project_impasto_height_tiles(
                                 device,
                                 queue,
@@ -5673,7 +5693,8 @@ fn render_raster_layer_tiles(
             false,
             scissor,
         );
-        let height_scissor = scissor.expand(22, ctx.view.viewport_w, ctx.view.viewport_h);
+        let height_pad = ((12.0 * ctx.view.camera.zoom * ctx.view.dpr).ceil() as u32).clamp(22, 64);
+        let height_scissor = scissor.expand(height_pad, ctx.view.viewport_w, ctx.view.viewport_h);
         project_impasto_height_tiles(
             ctx.device,
             ctx.queue,
@@ -5935,6 +5956,12 @@ fn render_raster_layer_tiles_direct(
                 } else {
                     -1
                 };
+                let lookup_warped = |dx: i32, dy: i32| -> i32 {
+                    warped_map
+                        .get(&TileCoord::new(coord.tx + dx, coord.ty + dy))
+                        .map(|&s| s as i32)
+                        .unwrap_or(-2)
+                };
                 TileInstanceGpu {
                     tile_origin_doc: [
                         (coord.tx * TILE_SIZE as i32) as f32,
@@ -5945,6 +5972,18 @@ fn render_raster_layer_tiles_direct(
                     mask_slice,
                     mask_default,
                     _pad: 0.0,
+                    neighbors_cardinal: [
+                        lookup_warped(-1, 0),
+                        lookup_warped(1, 0),
+                        lookup_warped(0, -1),
+                        lookup_warped(0, 1),
+                    ],
+                    neighbors_diag: [
+                        lookup_warped(-1, -1),
+                        lookup_warped(1, -1),
+                        lookup_warped(-1, 1),
+                        lookup_warped(1, 1),
+                    ],
                 }
             })
             .collect();
@@ -6184,8 +6223,13 @@ fn collect_visible_tile_instances(
     let doc_key = tile_pool.intern_doc(&doc.id);
     let layer_key = tile_pool.intern_layer(&layer.meta.id);
 
+    let max_doc_tx = (doc.dimensions.width.max(1) as i32 - 1).div_euclid(span);
+    let max_doc_ty = (doc.dimensions.height.max(1) as i32 - 1).div_euclid(span);
+
     if view.lod == 0 {
         let mask_default = layer.grid.mask_default_value as f32 / 255.0;
+        let mut visible_entries: Vec<(TileCoord, i32, i32)> = Vec::new();
+        let mut visible_slots: HashMap<TileCoord, i32> = HashMap::new();
         for (&coord, tile) in &layer.grid.tiles {
             if coord.tx < min_tx || coord.tx > max_tx || coord.ty < min_ty || coord.ty > max_ty {
                 continue;
@@ -6194,7 +6238,7 @@ fn collect_visible_tile_instances(
                 let Some(s) = tile_pool.get_solid_color_slot(solid_16f) else {
                     continue;
                 };
-                s
+                s as i32
             } else {
                 let key = GpuTileKey {
                     doc_id: doc_key,
@@ -6205,8 +6249,9 @@ fn collect_visible_tile_instances(
                 let Some(s) = tile_pool.get_slot(&key) else {
                     continue;
                 };
-                s
+                s as i32
             };
+            visible_slots.insert(coord, atlas_slice);
             let mask_slice = if use_sparse_mask {
                 let mkey = GpuTileKey {
                     doc_id: doc_key,
@@ -6227,26 +6272,77 @@ fn collect_visible_tile_instances(
             } else {
                 -1
             };
+            visible_entries.push((coord, atlas_slice, mask_slice));
+        }
 
+        let mut lookup_neighbor = |tx: i32, ty: i32| -> i32 {
+            if tx < 0 || ty < 0 || tx > max_doc_tx || ty > max_doc_ty {
+                return -2;
+            }
+            let nc = TileCoord::new(tx, ty);
+            if let Some(&s) = visible_slots.get(&nc) {
+                return s;
+            }
+            match layer.grid.tiles.get(&nc) {
+                None => -1,
+                Some(tile) => {
+                    if let Some(solid_16f) = tile.solid_rgba16f() {
+                        tile_pool
+                            .get_solid_color_slot(solid_16f)
+                            .map(|s| s as i32)
+                            .unwrap_or(-2)
+                    } else {
+                        tile_pool
+                            .get_slot(&GpuTileKey {
+                                doc_id: doc_key,
+                                layer_id: layer_key,
+                                lod: 0,
+                                coord: nc,
+                            })
+                            .map(|s| s as i32)
+                            .unwrap_or(-2)
+                    }
+                }
+            }
+        };
+
+        instances.reserve(visible_entries.len());
+        for (coord, atlas_slice, mask_slice) in visible_entries {
             instances.push(TileInstanceGpu {
                 tile_origin_doc: [(coord.tx * span) as f32, (coord.ty * span) as f32],
                 tile_size_doc: [span as f32, span as f32],
-                atlas_slice: atlas_slice as i32,
+                atlas_slice,
                 mask_slice,
                 mask_default,
                 _pad: 0.0,
+                neighbors_cardinal: [
+                    lookup_neighbor(coord.tx - 1, coord.ty),
+                    lookup_neighbor(coord.tx + 1, coord.ty),
+                    lookup_neighbor(coord.tx, coord.ty - 1),
+                    lookup_neighbor(coord.tx, coord.ty + 1),
+                ],
+                neighbors_diag: [
+                    lookup_neighbor(coord.tx - 1, coord.ty - 1),
+                    lookup_neighbor(coord.tx + 1, coord.ty - 1),
+                    lookup_neighbor(coord.tx - 1, coord.ty + 1),
+                    lookup_neighbor(coord.tx + 1, coord.ty + 1),
+                ],
             });
         }
     } else {
+        let mut all_parents: HashSet<TileCoord> = HashSet::new();
         let mut parent_coords: HashSet<TileCoord> = HashSet::new();
         for &coord in layer.grid.tiles.keys() {
             let ptx = coord.tx.div_euclid(scale);
             let pty = coord.ty.div_euclid(scale);
+            let pcoord = TileCoord::new(ptx, pty);
+            all_parents.insert(pcoord);
             if ptx >= min_tx && ptx <= max_tx && pty >= min_ty && pty <= max_ty {
-                parent_coords.insert(TileCoord::new(ptx, pty));
+                parent_coords.insert(pcoord);
             }
         }
-        for pcoord in parent_coords {
+        let mut visible_slots: HashMap<TileCoord, i32> = HashMap::with_capacity(parent_coords.len());
+        for &pcoord in &parent_coords {
             let atlas_slice = if let Some(solid_16f) = uniform_solid_color_for_lod_tile(
                 &layer.grid,
                 view.lod,
@@ -6257,7 +6353,7 @@ fn collect_visible_tile_instances(
                 let Some(s) = tile_pool.get_solid_color_slot(solid_16f) else {
                     continue;
                 };
-                s
+                s as i32
             } else {
                 let key = GpuTileKey {
                     doc_id: doc_key,
@@ -6268,15 +6364,67 @@ fn collect_visible_tile_instances(
                 let Some(s) = tile_pool.get_slot(&key) else {
                     continue;
                 };
-                s
+                s as i32
             };
+            visible_slots.insert(pcoord, atlas_slice);
+        }
+
+        let mut lookup_neighbor = |tx: i32, ty: i32| -> i32 {
+            if tx < 0 || ty < 0 || tx > max_doc_tx || ty > max_doc_ty {
+                return -2;
+            }
+            let nc = TileCoord::new(tx, ty);
+            if let Some(&s) = visible_slots.get(&nc) {
+                return s;
+            }
+            if !all_parents.contains(&nc) {
+                return -1;
+            }
+            if let Some(solid_16f) = uniform_solid_color_for_lod_tile(
+                &layer.grid,
+                view.lod,
+                nc,
+                doc.dimensions.width,
+                doc.dimensions.height,
+            ) {
+                tile_pool
+                    .get_solid_color_slot(solid_16f)
+                    .map(|s| s as i32)
+                    .unwrap_or(-2)
+            } else {
+                tile_pool
+                    .get_slot(&GpuTileKey {
+                        doc_id: doc_key,
+                        layer_id: layer_key,
+                        lod: view.lod,
+                        coord: nc,
+                    })
+                    .map(|s| s as i32)
+                    .unwrap_or(-2)
+            }
+        };
+
+        instances.reserve(visible_slots.len());
+        for (&pcoord, &atlas_slice) in &visible_slots {
             instances.push(TileInstanceGpu {
                 tile_origin_doc: [(pcoord.tx * span) as f32, (pcoord.ty * span) as f32],
                 tile_size_doc: [span as f32, span as f32],
-                atlas_slice: atlas_slice as i32,
+                atlas_slice,
                 mask_slice: -1,
                 mask_default: 1.0,
                 _pad: 0.0,
+                neighbors_cardinal: [
+                    lookup_neighbor(pcoord.tx - 1, pcoord.ty),
+                    lookup_neighbor(pcoord.tx + 1, pcoord.ty),
+                    lookup_neighbor(pcoord.tx, pcoord.ty - 1),
+                    lookup_neighbor(pcoord.tx, pcoord.ty + 1),
+                ],
+                neighbors_diag: [
+                    lookup_neighbor(pcoord.tx - 1, pcoord.ty - 1),
+                    lookup_neighbor(pcoord.tx + 1, pcoord.ty - 1),
+                    lookup_neighbor(pcoord.tx - 1, pcoord.ty + 1),
+                    lookup_neighbor(pcoord.tx + 1, pcoord.ty + 1),
+                ],
             });
         }
     }

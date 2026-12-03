@@ -98,8 +98,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     } else {
         let p = in.uv * 256.0 - vec2<f32>(0.5);
         let p_floor = floor(p);
-        let i0 = clamp(vec2<i32>(p_floor), vec2<i32>(0), vec2<i32>(255));
-        let i1 = clamp(i0 + vec2<i32>(1), vec2<i32>(0), vec2<i32>(255));
+        let p_i = vec2<i32>(p_floor);
+        let i0 = clamp(p_i, vec2<i32>(0), vec2<i32>(255));
+        let i1 = clamp(p_i + vec2<i32>(1), vec2<i32>(0), vec2<i32>(255));
         let f = clamp(p - p_floor, vec2<f32>(0.0), vec2<f32>(1.0));
         let m00 = textureLoad(mask_atlas, i0, in.slot_i, 0).r;
         let m10 = textureLoad(mask_atlas, vec2<i32>(i1.x, i0.y), in.slot_i, 0).r;
@@ -192,8 +193,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (u._pad > 0.5) {
         let p = in.uv * 256.0 - vec2<f32>(0.5);
         let p_floor = floor(p);
-        let i0 = clamp(vec2<i32>(p_floor), vec2<i32>(0), vec2<i32>(255));
-        let i1 = clamp(i0 + vec2<i32>(1), vec2<i32>(0), vec2<i32>(255));
+        let p_i = vec2<i32>(p_floor);
+        let i0 = clamp(p_i, vec2<i32>(0), vec2<i32>(255));
+        let i1 = clamp(p_i + vec2<i32>(1), vec2<i32>(0), vec2<i32>(255));
         let f = clamp(p - p_floor, vec2<f32>(0.0), vec2<f32>(1.0));
 
         let c00 = textureLoad(stroke_atlas, i0, in.slot_i, 0);

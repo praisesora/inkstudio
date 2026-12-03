@@ -1,7 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use tauri::Manager;
-use tokio::io::AsyncWriteExt;
 
 pub const WAL_MAGIC: &[u8; 4] = b"INKW";
 pub const REPLAY_MAGIC: &[u8; 4] = b"INKR";
@@ -150,7 +149,20 @@ pub struct RecoveryReplayData {
     pub wal_entries: Vec<WalEntryData>,
 }
 
+/// Recovery root resolved once from the `AppHandle`, so non-async workers (the native raster
+/// journal thread) can locate session folders without holding an `AppHandle`.
+static RECOVERY_ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
 pub fn get_recovery_root(app: &tauri::AppHandle) -> PathBuf {
+    if let Some(root) = RECOVERY_ROOT.get() {
+        return root.clone();
+    }
+    let root = compute_recovery_root(app);
+    let _ = RECOVERY_ROOT.set(root.clone());
+    root
+}
+
+fn compute_recovery_root(app: &tauri::AppHandle) -> PathBuf {
     #[cfg(target_os = "windows")]
     {
         if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
@@ -162,6 +174,174 @@ pub fn get_recovery_root(app: &tauri::AppHandle) -> PathBuf {
     } else {
         std::env::temp_dir().join("inkstudio_recovery")
     }
+}
+
+#[cfg(test)]
+pub fn recovery_root_for_tests() -> PathBuf {
+    RECOVERY_ROOT
+        .get_or_init(|| {
+            std::env::temp_dir().join(format!("inkstudio_recovery_test_root_{}", std::process::id()))
+        })
+        .clone()
+}
+
+/// Returns the session folder only when a recovery session has been initialized for it
+/// (`manifest.json` present). Journaling into a folder without a manifest would produce a
+/// "crashed session" that can never be restored.
+pub fn journal_ready_session_dir(session_id: &str) -> Option<PathBuf> {
+    let root = RECOVERY_ROOT.get()?;
+    let dir = root.join(sanitize_session_id(session_id));
+    if dir.join("manifest.json").is_file() {
+        Some(dir)
+    } else {
+        None
+    }
+}
+
+fn build_wal_frame(entry_type: u8, payload: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(13 + payload.len());
+    frame.extend_from_slice(WAL_MAGIC);
+    frame.push(entry_type);
+    frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&compute_crc32(payload).to_le_bytes());
+    frame.extend_from_slice(payload);
+    frame
+}
+
+/// Appends one complete frame and makes it durable. If the write fails part-way (disk full,
+/// I/O error) the file is rolled back to its previous length: the WAL reader stops at the
+/// first damaged frame, so a torn frame left in the middle would silently hide every frame
+/// appended after it.
+fn append_frame_durable(wal_path: &std::path::Path, frame: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(wal_path)
+        .map_err(|e| format!("Failed to open journal.wal for appending: {}", e))?;
+    let prev_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let res = file
+        .write_all(frame)
+        .and_then(|_| file.sync_data())
+        .map_err(|e| format!("Failed to write WAL frame: {}", e));
+    if res.is_err() {
+        let _ = file.set_len(prev_len);
+        let _ = file.sync_data();
+    }
+    res
+}
+
+/// Replaces `dst` with `src`, retrying briefly when antivirus/indexers hold a transient handle.
+/// Never deletes `dst` first, so there is no window in which neither version exists.
+fn replace_file(src: &std::path::Path, dst: &std::path::Path) -> Result<(), String> {
+    let mut last_err = None;
+    for attempt in 0..6 {
+        match std::fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(15 * (attempt + 1)));
+            }
+        }
+    }
+    let _ = std::fs::remove_file(src);
+    Err(format!(
+        "Failed to replace {}: {}",
+        dst.to_string_lossy(),
+        last_err.map(|e| e.to_string()).unwrap_or_default()
+    ))
+}
+
+/// Writes `data` to a fsync'd sibling temp file, then atomically replaces `dir/name`.
+fn write_atomic_blocking(dir: &std::path::Path, name: &str, data: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let seq = WAL_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!("{}.{}.{}.tmp", name, std::process::id(), seq));
+    let written = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("Failed to write {}: {}", name, e));
+    }
+    replace_file(&tmp, &dir.join(name))
+}
+
+/// Drops the WAL prefix below `mark` (state already contained in a checkpoint snapshot) and
+/// keeps every frame appended at or after it.
+pub fn compact_wal(wal: Vec<u8>, mark: u64) -> Vec<u8> {
+    let mark = mark as usize;
+    if mark <= wal.len() {
+        wal[mark..].to_vec()
+    } else {
+        // WAL shrank since the watermark (another checkpoint already compacted it):
+        // everything left postdates that compaction, so keep it all.
+        wal
+    }
+}
+
+/// Parses consecutive `INKW` frames, stopping at the first torn, oversized or corrupt frame.
+pub fn parse_wal_frames(wal_bytes: &[u8]) -> Vec<WalEntryData> {
+    let mut wal_entries = Vec::new();
+    let mut offset = 0;
+    let total_len = wal_bytes.len();
+    while offset + 13 <= total_len {
+        if &wal_bytes[offset..offset + 4] != WAL_MAGIC {
+            break;
+        }
+        let entry_type = wal_bytes[offset + 4];
+        let payload_len =
+            u32::from_le_bytes(wal_bytes[offset + 5..offset + 9].try_into().unwrap()) as usize;
+        let expected_crc =
+            u32::from_le_bytes(wal_bytes[offset + 9..offset + 13].try_into().unwrap());
+        if payload_len > MAX_WAL_FRAME_PAYLOAD_BYTES || offset + 13 + payload_len > total_len {
+            break;
+        }
+        let payload = &wal_bytes[offset + 13..offset + 13 + payload_len];
+        if compute_crc32(payload) != expected_crc {
+            break;
+        }
+        wal_entries.push(WalEntryData {
+            entry_type,
+            payload: payload.to_vec(),
+        });
+        offset += 13 + payload_len;
+    }
+    wal_entries
+}
+
+/// Synchronous WAL append for non-async worker threads (must NOT be called on a Tokio worker).
+pub fn append_wal_entry_blocking(
+    session_dir: &std::path::Path,
+    entry_type: u8,
+    payload: &[u8],
+) -> Result<(), String> {
+    if payload.len() > MAX_WAL_FRAME_PAYLOAD_BYTES {
+        return Err("WAL payload exceeds 64 MB safety ceiling".to_string());
+    }
+    let frame = build_wal_frame(entry_type, payload);
+    let _wal_guard = WAL_IO_LOCK.blocking_lock();
+    if !session_dir.join("manifest.json").is_file() {
+        // Session was closed (clean save) while this frame was being encoded.
+        return Ok(());
+    }
+    append_frame_durable(&session_dir.join("journal.wal"), &frame)
+}
+
+/// Current byte length of a session's WAL. Taken *before* a checkpoint snapshot is captured:
+/// every frame below this offset describes state the snapshot already contains, so a
+/// checkpoint may drop exactly that prefix and must keep everything appended afterwards.
+pub async fn wal_watermark(app: &tauri::AppHandle, session_id: &str) -> u64 {
+    let _wal_guard = WAL_IO_LOCK.lock().await;
+    let wal_path = get_recovery_root(app)
+        .join(sanitize_session_id(session_id))
+        .join("journal.wal");
+    tokio::fs::metadata(&wal_path)
+        .await
+        .map(|m| m.len())
+        .unwrap_or(0)
 }
 
 fn sanitize_session_id(session_id: &str) -> String {
@@ -195,18 +375,21 @@ pub async fn init_session(
     };
 
     let lock_json = serde_json::to_string_pretty(&lock).map_err(|e| e.to_string())?;
-    tokio::fs::write(session_dir.join("session.lock"), lock_json.as_bytes())
-        .await
-        .map_err(|e| format!("Failed to write session.lock: {}", e))?;
-
-    tokio::fs::write(session_dir.join("manifest.json"), manifest_json.as_bytes())
-        .await
-        .map_err(|e| format!("Failed to write manifest.json: {}", e))?;
-
-    let wal_path = session_dir.join("journal.wal");
-    if !tokio::fs::try_exists(&wal_path).await.unwrap_or(false) {
-        let _ = tokio::fs::write(&wal_path, &[]).await;
-    }
+    let manifest = manifest_json.to_string();
+    let dir = session_dir.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        write_atomic_blocking(&dir, "session.lock", lock_json.as_bytes())?;
+        // Atomic + fsync'd: a crash mid-write must never leave a half-written manifest,
+        // which would make the whole session unrecoverable.
+        write_atomic_blocking(&dir, "manifest.json", manifest.as_bytes())?;
+        let wal_path = dir.join("journal.wal");
+        if !wal_path.exists() {
+            let _ = std::fs::File::create(&wal_path);
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Recovery init worker failed: {}", e))??;
 
     Ok(())
 }
@@ -245,27 +428,11 @@ pub async fn append_wal_entry(
     // Build WAL frame and compute CRC32 outside WAL_IO_LOCK (and off Tokio worker threads for large payloads)
     let frame = if payload.len() >= 262_144 {
         let owned = payload.to_vec();
-        tokio::task::spawn_blocking(move || {
-            let mut frame = Vec::with_capacity(13 + owned.len());
-            frame.extend_from_slice(WAL_MAGIC);
-            frame.push(entry_type);
-            frame.extend_from_slice(&(owned.len() as u32).to_le_bytes());
-            let crc = compute_crc32(&owned);
-            frame.extend_from_slice(&crc.to_le_bytes());
-            frame.extend_from_slice(&owned);
-            frame
-        })
-        .await
-        .map_err(|e| format!("WAL framing worker failed: {}", e))?
+        tokio::task::spawn_blocking(move || build_wal_frame(entry_type, &owned))
+            .await
+            .map_err(|e| format!("WAL framing worker failed: {}", e))?
     } else {
-        let mut frame = Vec::with_capacity(13 + payload.len());
-        frame.extend_from_slice(WAL_MAGIC);
-        frame.push(entry_type);
-        frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        let crc = compute_crc32(payload);
-        frame.extend_from_slice(&crc.to_le_bytes());
-        frame.extend_from_slice(payload);
-        frame
+        build_wal_frame(entry_type, payload)
     };
 
     let _wal_guard = WAL_IO_LOCK.lock().await;
@@ -274,76 +441,58 @@ pub async fn append_wal_entry(
     ensure_session_lock(&session_dir).await?;
     let wal_path = session_dir.join("journal.wal");
 
-    let mut file = tokio::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&wal_path)
+    // Durable append (fsync + torn-write rollback) off the async executor.
+    tokio::task::spawn_blocking(move || append_frame_durable(&wal_path, &frame))
         .await
-        .map_err(|e| format!("Failed to open journal.wal for appending: {}", e))?;
-
-    file.write_all(&frame)
-        .await
-        .map_err(|e| format!("Failed to write WAL frame: {}", e))?;
-    file.flush()
-        .await
-        .map_err(|e| format!("Failed to flush WAL frame: {}", e))?;
-
-    Ok(())
+        .map_err(|e| format!("WAL append worker failed: {}", e))?
 }
 
+/// Writes a crash-recovery checkpoint.
+///
+/// Crash-consistency rules (each step is fsync'd before the next):
+/// 1. snapshot + manifest are fully written to temp files first;
+/// 2. snapshot, then manifest, are atomically swapped in;
+/// 3. only then is the WAL compacted, and only the prefix below `wal_watermark` is dropped.
+///
+/// A crash at any point leaves a (snapshot, manifest, WAL) triple that replays to the latest
+/// journaled state: WAL frames are idempotent "tile = after" writes, so replaying frames the
+/// snapshot already contains is harmless, while frames journaled *during* snapshot encoding
+/// (which can take seconds on large multi-layer canvases) are preserved instead of wiped.
+///
+/// `wal_watermark = None` keeps the legacy behavior of clearing the whole WAL (for snapshots
+/// built by the caller whose capture point relative to the WAL is unknown).
 pub async fn checkpoint(
     app: &tauri::AppHandle,
     session_id: &str,
-    base_snapshot: &[u8],
-    manifest_json: &str,
-    thumbnail_png: &[u8],
+    base_snapshot: Vec<u8>,
+    manifest_json: String,
+    thumbnail_png: Vec<u8>,
+    wal_watermark: Option<u64>,
 ) -> Result<(), String> {
     let _wal_guard = WAL_IO_LOCK.lock().await;
     let safe_id = sanitize_session_id(session_id);
     let session_dir = get_recovery_root(app).join(&safe_id);
     ensure_session_lock(&session_dir).await?;
 
-    let seq = WAL_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        write_atomic_blocking(&session_dir, "base_snapshot.bin", &base_snapshot)?;
+        drop(base_snapshot);
+        write_atomic_blocking(&session_dir, "manifest.json", manifest_json.as_bytes())?;
 
-    // 1. Atomically overwrite base_snapshot.bin (write to temp file, then rename)
-    let snapshot_path = session_dir.join("base_snapshot.bin");
-    let temp_snapshot_path = session_dir.join(format!("base_snapshot.bin.{}.{}.tmp", std::process::id(), seq));
-    tokio::fs::write(&temp_snapshot_path, base_snapshot)
-        .await
-        .map_err(|e| format!("Failed to write temp snapshot: {}", e))?;
+        let wal_path = session_dir.join("journal.wal");
+        let tail = match wal_watermark {
+            Some(mark) => compact_wal(std::fs::read(&wal_path).unwrap_or_default(), mark),
+            None => Vec::new(),
+        };
+        write_atomic_blocking(&session_dir, "journal.wal", &tail)?;
 
-    if tokio::fs::rename(&temp_snapshot_path, &snapshot_path).await.is_err() {
-        let _ = tokio::fs::remove_file(&snapshot_path).await;
-        tokio::fs::rename(&temp_snapshot_path, &snapshot_path)
-            .await
-            .map_err(|e| format!("Failed to atomically rename snapshot: {}", e))?;
-    }
-
-    // 2. Truncate journal.wal to zero bytes while holding WAL_IO_LOCK
-    let wal_path = session_dir.join("journal.wal");
-    tokio::fs::write(&wal_path, &[])
-        .await
-        .map_err(|e| format!("Failed to truncate journal.wal: {}", e))?;
-
-    // 3. Updates manifest.json and thumbnail.png
-    let manifest_path = session_dir.join("manifest.json");
-    let temp_manifest_path = session_dir.join(format!("manifest.json.{}.{}.tmp", std::process::id(), seq));
-    tokio::fs::write(&temp_manifest_path, manifest_json.as_bytes())
-        .await
-        .map_err(|e| format!("Failed to write temp manifest.json: {}", e))?;
-    if tokio::fs::rename(&temp_manifest_path, &manifest_path).await.is_err() {
-        let _ = tokio::fs::remove_file(&manifest_path).await;
-        tokio::fs::rename(&temp_manifest_path, &manifest_path)
-            .await
-            .map_err(|e| format!("Failed to rename manifest.json: {}", e))?;
-    }
-
-    if !thumbnail_png.is_empty() {
-        let thumb_path = session_dir.join("thumbnail.png");
-        let _ = tokio::fs::write(&thumb_path, thumbnail_png).await;
-    }
-
-    Ok(())
+        if !thumbnail_png.is_empty() {
+            let _ = write_atomic_blocking(&session_dir, "thumbnail.png", &thumbnail_png);
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Recovery checkpoint writer failed: {}", e))?
 }
 
 pub async fn close_session(app: &tauri::AppHandle, session_id: &str) -> Result<(), String> {
@@ -444,51 +593,10 @@ pub async fn load_session_data(
     let base_snapshot = tokio::fs::read(&snapshot_path).await.ok();
 
     let wal_path = session_dir.join("journal.wal");
-    let mut wal_entries = Vec::new();
-
-    if let Ok(wal_bytes) = tokio::fs::read(&wal_path).await {
-        let mut offset = 0;
-        let total_len = wal_bytes.len();
-
-        while offset + 13 <= total_len {
-            if &wal_bytes[offset..offset + 4] != WAL_MAGIC {
-                // Bad magic header; discard remainder safely
-                break;
-            }
-
-            let entry_type = wal_bytes[offset + 4];
-            let payload_len = u32::from_le_bytes(
-                wal_bytes[offset + 5..offset + 9]
-                    .try_into()
-                    .unwrap(),
-            ) as usize;
-            let expected_crc = u32::from_le_bytes(
-                wal_bytes[offset + 9..offset + 13]
-                    .try_into()
-                    .unwrap(),
-            );
-
-            // Incomplete or oversized frame tail (process killed mid-write or corrupt length)
-            if payload_len > MAX_WAL_FRAME_PAYLOAD_BYTES || offset + 13 + payload_len > total_len {
-                break;
-            }
-
-            let payload = &wal_bytes[offset + 13..offset + 13 + payload_len];
-            let actual_crc = compute_crc32(payload);
-
-            // CRC32 mismatch (corrupted chunk)
-            if actual_crc != expected_crc {
-                break;
-            }
-
-            wal_entries.push(WalEntryData {
-                entry_type,
-                payload: payload.to_vec(),
-            });
-
-            offset += 13 + payload_len;
-        }
-    }
+    let wal_entries = match tokio::fs::read(&wal_path).await {
+        Ok(wal_bytes) => parse_wal_frames(&wal_bytes),
+        Err(_) => Vec::new(),
+    };
 
     Ok(RecoveryReplayData {
         session_id: session_id.to_string(),
@@ -759,6 +867,72 @@ mod tests {
 
         assert_eq!(valid_entries.len(), 1);
         assert_eq!(valid_entries[0].1, payload1);
+    }
+
+    fn temp_session_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "inkstudio_recovery_test_{}_{}_{}",
+            tag,
+            std::process::id(),
+            WAL_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn test_durable_append_and_parse_roundtrip() {
+        let dir = temp_session_dir("append");
+        std::fs::write(dir.join("manifest.json"), b"{}").unwrap();
+        for i in 0..5u8 {
+            append_wal_entry_blocking(&dir, 1, &vec![i; 100 + i as usize]).unwrap();
+        }
+        let frames = parse_wal_frames(&std::fs::read(dir.join("journal.wal")).unwrap());
+        assert_eq!(frames.len(), 5);
+        assert_eq!(frames[3].payload, vec![3u8; 103]);
+
+        // Session closed (manifest removed) while a frame was in flight: append is a no-op,
+        // never resurrecting an unrecoverable session.
+        std::fs::remove_file(dir.join("manifest.json")).unwrap();
+        append_wal_entry_blocking(&dir, 1, b"late").unwrap();
+        let frames = parse_wal_frames(&std::fs::read(dir.join("journal.wal")).unwrap());
+        assert_eq!(frames.len(), 5);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_checkpoint_compaction_keeps_frames_journaled_during_snapshot() {
+        // Frames A, B exist when the watermark is taken; C, D are journaled while the
+        // snapshot encodes. Compaction must drop exactly A, B and keep C, D.
+        let mut wal = Vec::new();
+        wal.extend(build_wal_frame(1, b"A"));
+        wal.extend(build_wal_frame(1, b"B"));
+        let mark = wal.len() as u64;
+        wal.extend(build_wal_frame(1, b"C"));
+        wal.extend(build_wal_frame(3, b"D"));
+        let kept = parse_wal_frames(&compact_wal(wal.clone(), mark));
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].payload, b"C");
+        assert_eq!(kept[1].entry_type, 3);
+
+        // Watermark beyond current length (already compacted elsewhere) keeps everything.
+        let all = parse_wal_frames(&compact_wal(wal.clone(), wal.len() as u64 + 99));
+        assert_eq!(all.len(), 4);
+    }
+
+    #[test]
+    fn test_atomic_write_replaces_without_leftovers() {
+        let dir = temp_session_dir("atomic");
+        write_atomic_blocking(&dir, "manifest.json", b"{\"v\":1}").unwrap();
+        write_atomic_blocking(&dir, "manifest.json", b"{\"v\":2}").unwrap();
+        assert_eq!(std::fs::read(dir.join("manifest.json")).unwrap(), b"{\"v\":2}");
+        let leftovers = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftovers, 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

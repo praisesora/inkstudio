@@ -725,25 +725,30 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
         removeOrphanShortcut(getSubToolCommandId(brush.id));
         setCustomBrushes((prev) => prev.filter((b) => b.id !== brush.id));
         if (activePreset === brush.id) {
-          handleSelectBrushPreset(
-            isDecorationMode ? DEFAULT_DECORATION_PRESET_ID : DEFAULT_BRUSH_PRESET_ID
-          );
+          const fallbackId = isDecorationMode
+            ? DEFAULT_DECORATION_PRESET_ID ||
+              customBrushes.find((b) => b.id !== brush.id && isDecorationCategory(b.category))?.id ||
+              DEFAULT_BRUSH_PRESET_ID
+            : DEFAULT_BRUSH_PRESET_ID;
+          handleSelectBrushPreset(fallbackId);
         }
       }
     };
 
     const handleCreateNewBrush = async () => {
       const id = `inkb-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-      const base = buildExportableBrush('impasto-bristle-oil', customBrushes);
+      const base = buildExportableBrush(DEFAULT_BRUSH_PRESET_ID, customBrushes);
       const targetCategory: BrushCategory = isDecorationMode
         ? isDecorationCategory(effectiveActiveDecorationTab)
           ? effectiveActiveDecorationTab
           : 'deco-effect'
-        : 'natural-paint';
+        : isBuiltinGroupTab(effectiveActiveTab) && !isDecorationCategory(effectiveActiveTab)
+          ? effectiveActiveTab
+          : 'pen';
       const newBrush: CspBrush = {
         ...base,
         id,
-        name: isDecorationMode ? t('New Decoration Brush') : t('New Natural Brush'),
+        name: isDecorationMode ? t('New Decoration Brush') : t('New Brush'),
         category: targetCategory,
         badge: isDecorationMode ? 'Decoration' : 'Studio',
         importedAt: Date.now(),
@@ -1975,7 +1980,9 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
               onClick={() =>
                 handleExportBrush(
                   activePreset ||
-                    (isDecorationMode ? DEFAULT_DECORATION_PRESET_ID : DEFAULT_BRUSH_PRESET_ID)
+                    (isDecorationMode
+                      ? DEFAULT_DECORATION_PRESET_ID || DEFAULT_BRUSH_PRESET_ID
+                      : DEFAULT_BRUSH_PRESET_ID)
                 )
               }
               title={t('Export Active Brush (.inkb)')}
@@ -2423,6 +2430,19 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
             scopedCustomGroups.map((group, idx) => renderCustomGroupSection(group, idx, false))}
 
           {/* Decoration Tool Group Sections (Background, Clothing, Effect — CSP-style) */}
+          {isDecorationMode &&
+            effectiveActiveDecorationTab === 'all' &&
+            decorationCustomGroups.length === 0 &&
+            !activeBrushDrag &&
+            DECORATION_BRUSH_SECTIONS.every((sec) => builtinGroupMemberIds[sec.id].length === 0) && (
+              <div
+                data-testid="subtool-decoration-empty-state"
+                className="px-2 py-4 text-[10px] text-ui-muted text-center border border-dashed border-ui-default rounded-ui-sm"
+              >
+                {t('No decoration brushes. Import (.inkb / .sut) or click New to add one.')}
+              </div>
+            )}
+
           {isDecorationMode &&
             (effectiveActiveDecorationTab === 'all' ||
               isDecorationCategory(effectiveActiveDecorationTab)) &&

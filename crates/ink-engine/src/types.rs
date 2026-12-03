@@ -346,6 +346,33 @@ pub enum NativeNavEvent {
     },
 }
 
+/// Recorded stylus sample point for Brush Studio live scratchpad replay.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScratchpadStrokePoint {
+    pub x: f32,
+    pub y: f32,
+    pub pressure: f32,
+    #[serde(default)]
+    pub tilt_x: f32,
+    #[serde(default)]
+    pub tilt_y: f32,
+    #[serde(default)]
+    pub twist: f32,
+    #[serde(default)]
+    pub timestamp_ms: f64,
+}
+
+/// Recorded Brush Studio scratchpad stroke re-rendered live when brush parameters change.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScratchpadStrokeInput {
+    pub points: Vec<ScratchpadStrokePoint>,
+    pub color: [f32; 3],
+    #[serde(default)]
+    pub seed: u64,
+}
+
 /// Reply channel for offscreen GPU RGBA8 image renders (`(width, height, rgba8)`).
 pub type Rgba8ImageReply = crossbeam_channel::Sender<Result<(u32, u32, Vec<u8>), String>>;
 
@@ -381,6 +408,14 @@ pub enum EngineCommand {
     /// Renders an authentic GPU S-curve brush preview card on the DX12 render thread.
     RenderBrushPreview {
         brush: Box<crate::brush::NativeBrushConfig>,
+        width: u32,
+        height: u32,
+        reply: Rgba8ImageReply,
+    },
+    /// Renders Brush Studio live scratchpad strokes on DX12 with the live-edited brush config.
+    RenderScratchpadPreview {
+        brush: Box<crate::brush::NativeBrushConfig>,
+        strokes: Vec<ScratchpadStrokeInput>,
         width: u32,
         height: u32,
         reply: Rgba8ImageReply,

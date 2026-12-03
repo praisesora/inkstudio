@@ -35,7 +35,7 @@ use std::num::NonZeroU64;
 
 const NP_UNIFORM_STRIDE: u64 = 256;
 
-/// Output of `cs_update_bristle_load` consumed by `cs_raster_natural_paint` (`96` bytes).
+/// Output of `cs_update_bristle_load` consumed by `cs_raster_natural_paint` (`128` bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct GpuResolvedCapsule {
@@ -43,10 +43,14 @@ struct GpuResolvedCapsule {
     geom: [f32; 4],
     strand: [f32; 4],
     motion: [f32; 4],
-    /// `[r, g, b, deposit_alpha]` resolved on GPU after canvas pickup + KM mixing.
-    resolved_rgba: [f32; 4],
-    /// `[wetness, load, pigment_strength, blur_strength]`
-    resolved_state: [f32; 4],
+    /// `[r0, g0, b0, eff_alpha0]` — start-of-segment sRGB color & alpha.
+    rgba0: [f32; 4],
+    /// `[r1, g1, b1, eff_alpha1]` — end-of-segment sRGB color & alpha.
+    rgba1: [f32; 4],
+    /// `[load0, load1, h0, h1]` — start/end squeezed paint load & sculptural height.
+    load_h: [f32; 4],
+    /// `[wetness, pigment_strength, blur_strength, length_factor]`
+    meta: [f32; 4],
 }
 
 #[repr(C)]
@@ -62,7 +66,7 @@ struct PickupUniforms {
     counts0: [u32; 4],
     /// `[total_slots_u, bristle_count_u, use_blur_u, perceptual_u]`
     counts1: [u32; 4],
-    /// `[blur_strength, brush_size, auto_clean_u_f, 0.0]`
+    /// `[blur_strength, brush_size, auto_clean_u_f, init_paint_load]`
     extra: [f32; 4],
     /// `[grid_ox, grid_oy, grid_w, grid_h]` — O(1) dense bounding-box tile lookup grid
     grid_info: [i32; 4],
@@ -91,6 +95,10 @@ struct RasterTileUniforms {
     rect: [u32; 4],
     /// `[bin_start, bin_count, track_cov_u, 0]` — per-tile binned capsule slice
     bin_info: [u32; 4],
+    /// `[contrast_factor, brightness_norm, inverted_f, rand_cos]`
+    paper_fx: [f32; 4],
+    /// `[stroke_off_x, stroke_off_y, rand_sin, 0.0]`
+    paper_off: [f32; 4],
 }
 
 #[repr(C)]
@@ -190,6 +198,7 @@ struct RawCapsule {{
     geom: vec4<f32>,
     strand: vec4<f32>,
     motion: vec4<f32>,
+    phys: vec4<f32>,
 }};
 
 struct ResolvedCapsule {{
@@ -197,8 +206,10 @@ struct ResolvedCapsule {{
     geom: vec4<f32>,
     strand: vec4<f32>,
     motion: vec4<f32>,
-    resolved_rgba: vec4<f32>,
-    resolved_state: vec4<f32>,
+    rgba0: vec4<f32>,
+    rgba1: vec4<f32>,
+    load_h: vec4<f32>,
+    cap_meta: vec4<f32>,
 }};
 
 struct PickupUniforms {{
@@ -300,7 +311,7 @@ fn cs_update_bristle_load(@builtin(global_invocation_id) gid: vec3<u32>) {{
 
     let cap_count = u.counts0.w;
     let mode = u.counts0.x;
-    let amount = clamp(u.paint0.x, 0.0, 1.0);
+    let eff_amount = clamp(u.paint0.x, 0.0, 1.0);
     let density = clamp(u.paint0.y, 0.0, 1.0);
     let stretch = clamp(u.paint0.z, 0.0, 1.0);
     let wetness = clamp(u.paint0.w, 0.0, 1.0);
@@ -308,11 +319,23 @@ fn cs_update_bristle_load(@builtin(global_invocation_id) gid: vec3<u32>) {{
     let viscosity = clamp(u.paint1.y, 0.0, 1.0);
     let charge_p = clamp(u.paint1.z, 0.0, 1.0);
     let fg = u.fg_pigment.xyz;
+    let init_load = clamp(u.extra.w, 0.0, 1.0);
     let max_slot_f = f32(total_slots - 1u);
+
+    let is_pure_blender = (mode == 2u) || (eff_amount <= 0.005);
+    let is_full_fresh = (!is_pure_blender) && (eff_amount >= 0.995);
+    let viscosity_resist = 1.0 - viscosity * 0.50;
+    let mode_pickup_mult = select(select(0.90, 1.35, mode == 1u), 1.05, mode == 3u);
 
     var slot = bristle_load[tid];
     var prev_step_dist = -1e9;
     var prev_step_pos = vec2<f32>(-1e9, -1e9);
+
+    var prev_out_rgb = slot.color_load.rgb;
+    var prev_out_load = clamp(slot.color_load.w, 0.0, 1.0);
+    if (is_pure_blender) {{
+        prev_out_load = clamp(slot.state_carry.x, 0.0, 1.0);
+    }}
 
     for (var i: u32 = 0u; i < cap_count; i = i + 1u) {{
         let cap = capsules_in[i];
@@ -326,74 +349,132 @@ fn cs_update_bristle_load(@builtin(global_invocation_id) gid: vec3<u32>) {{
         var carry_a = clamp(slot.state_carry.x, 0.0, 1.0);
         var has_canvas = slot.state_carry.y;
 
-        // When spatial_mixing == false, all strands emitted at the exact same stroke substep share
-        // the single unified reservoir — evaluate pickup & KM once per substep instead of 35x!
+        let pressure = clamp(cap.geom.z, 0.05, 1.0);
+        let seg_vec = cap.p0_p1.zw - cap.p0_p1.xy;
+        let ds = length(seg_vec);
+        let length_f = clamp(cap.phys.w, 0.32, 1.0);
+        let flank_drop = clamp(cap.strand.z, 0.25, 1.0);
+        let flags_bits = u32(cap.strand.w + 0.5);
+        let is_underbed = ((flags_bits & 1u) != 0u);
+
         let same_nonspatial_substep = (!is_spatial)
             && (i > 0u)
             && (cap_count > 8u)
-            && (abs(cap.motion.x - prev_step_dist) <= 0.01)
-            && (length(cap.p0_p1.xy - prev_step_pos) <= max(u.extra.y * 1.6, 12.0));
+            && (abs(cap.motion.y - prev_step_dist) <= 0.01)
+            && (length(cap.p0_p1.zw - prev_step_pos) <= max(u.extra.y * 1.6, 12.0));
+
+        let start_rgb = prev_out_rgb;
+        let start_load = prev_out_load;
 
         if (!same_nonspatial_substep) {{
-            prev_step_dist = cap.motion.x;
-            prev_step_pos = cap.p0_p1.xy;
+            prev_step_dist = cap.motion.y;
+            prev_step_pos = cap.p0_p1.zw;
 
-            let pressure = clamp(cap.geom.z, 0.02, 1.0);
-            let ds = max(cap.motion.y, 0.25);
-            let r = max(cap.geom.x, cap.geom.y);
-            let canvas = sample_canvas_footprint(cap.p0_p1.x, cap.p0_p1.y, r);
-
-            let step_scale = clamp(ds / 18.0, 0.14, 1.0);
-            if (canvas.a > 0.015) {{
-                var pickup_rate = 0.0;
-                if (mode == 2u) {{
-                    // Smear: strong immediate canvas pickup, zero fresh fg
-                    pickup_rate = clamp(0.45 + wetness * 0.45 + (1.0 - stretch) * 0.25, 0.2, 0.92);
-                    if (has_canvas < 0.5) {{
-                        cur_rgb = canvas.rgb;
-                        has_canvas = 1.0;
-                    }} else {{
-                        cur_rgb = mix_paint_color(cur_rgb, canvas.rgb, pickup_rate * canvas.a * step_scale);
-                    }}
-                    carry_a = max(carry_a, canvas.a * (0.65 + 0.35 * stretch));
-                }} else if (mode == 1u) {{
-                    // Running Color: fluid high-pickup wet bleeding
-                    pickup_rate = clamp((wetness * 0.65 + (1.0 - amount) * 0.45) * (0.45 + 0.55 * pressure), 0.1, 0.88);
-                    cur_rgb = mix_paint_color(cur_rgb, canvas.rgb, pickup_rate * canvas.a * step_scale * 0.82);
-                    carry_a = max(carry_a, canvas.a * (0.5 + 0.45 * stretch));
-                    has_canvas = 1.0;
-                }} else if (mode == 3u) {{
-                    // Impasto Mix: viscous heavy-body oil swirl
-                    pickup_rate = clamp((wetness * 0.52 + (1.0 - amount) * 0.38) * (1.0 - viscosity * 0.28) * (0.4 + 0.6 * pressure), 0.08, 0.82);
-                    cur_rgb = mix_paint_color(cur_rgb, canvas.rgb, pickup_rate * canvas.a * step_scale * 0.80);
-                    carry_a = max(carry_a, canvas.a * (0.55 + 0.4 * stretch));
-                    has_canvas = 1.0;
-                }} else {{
-                    // Blend: balanced painterly mixing
-                    pickup_rate = clamp((wetness * 0.48 + (1.0 - amount) * 0.42) * (0.45 + 0.55 * pressure), 0.05, 0.80);
-                    cur_rgb = mix_paint_color(cur_rgb, canvas.rgb, pickup_rate * canvas.a * step_scale * 0.80);
-                    carry_a = max(carry_a, canvas.a * (0.45 + 0.45 * stretch));
-                    has_canvas = 1.0;
-                }}
-                // Fresh pigment recharge from the loaded brush belly during wet mixing
-                if (mode != 2u && cur_load > 0.02 && amount > 0.01) {{
-                    let fg_feed = clamp(amount * cur_load * step_scale * 0.88, 0.0, 0.55);
-                    cur_rgb = mix_paint_color(cur_rgb, fg, fg_feed);
-                }}
-            }} else {{
-                // Over empty canvas: carry decays smoothly according to color_stretch
-                let decay = clamp(ds / max(18.0 + stretch * 180.0, 12.0), 0.005, 0.35);
-                carry_a = max(0.0, carry_a * (1.0 - decay));
-                // Loaded brushes slowly pull back toward fresh fg paint along empty strokes if amount is high
-                if (mode != 2u && cur_load > 0.08 && amount > 0.2) {{
-                    let recharge = clamp(amount * cur_load * step_scale * 0.06, 0.0, 0.08);
-                    cur_rgb = mix_paint_color(cur_rgb, fg, recharge);
-                }}
+            // 1. Per-bristle paint depletion along stroke arc (shorter outer bristles exhaust earlier -> dry-brush tail!)
+            if (!is_pure_blender && depletion > 0.001 && ds > 0.0) {{
+                let exhaust_dist = 110.0 + (1.0 - depletion) * 1150.0;
+                let load_endurance = 1.0 - eff_amount * 0.25;
+                let drop = (ds / exhaust_dist)
+                    * depletion
+                    * (1.0 / length_f)
+                    * load_endurance
+                    * (1.15 - charge_p * pressure * 0.45);
+                cur_load = max(0.0, cur_load - drop);
             }}
 
-            // Paint load depletion along stroke distance (reduced by chargePerPressure when pressing hard!)
-            let dep_step = ds * depletion * 0.0018 * (1.0 - charge_p * pressure * 0.45);
-            cur_load = max(0.0, cur_load - dep_step);
+            // 2. Sample LEADING tip `p1` (+ slight forward lookahead) so forward motion reads TRUE
+            //    underlying canvas pigment without self-dilution, while loops pick up earlier passes!
+            var canvas = vec4<f32>(0.0);
+            if (!is_full_fresh) {{
+                let r = max(cap.geom.x, cap.geom.y);
+                var sample_pt = cap.p0_p1.zw;
+                if (ds > 0.25) {{
+                    let dir = seg_vec / ds;
+                    sample_pt = sample_pt + dir * min(r * 0.35, 2.5);
+                }}
+                canvas = sample_canvas_footprint(sample_pt.x, sample_pt.y, r);
+            }}
+
+            // 3. Exact pre-Rust continuous-distance equilibrium pigment mixing (`SpatialBristleReservoir::stepBristle`)
+            if (is_full_fresh) {{
+                cur_rgb = fg;
+                carry_a = 1.0;
+            }} else if (canvas.a > 0.015 && (wetness > 0.005 || is_pure_blender)) {{
+                if (is_pure_blender) {{
+                    if (has_canvas < 0.5) {{
+                        cur_rgb = canvas.rgb;
+                        carry_a = canvas.a;
+                        has_canvas = 1.0;
+                    }} else {{
+                        let smudge_dist = (7.0 + stretch * 46.0) * (0.70 + viscosity * 0.55);
+                        let pickup = select(
+                            min(0.75, canvas.a * viscosity_resist * 0.45),
+                            1.0 - exp(-(ds * canvas.a * viscosity_resist * (0.55 + 0.45 * pressure)) / smudge_dist),
+                            ds > 0.0
+                        );
+                        cur_rgb = mix_paint_color(cur_rgb, canvas.rgb, pickup);
+                        carry_a = min(1.0, carry_a * 0.72 + canvas.a * 0.28);
+                    }}
+                }} else {{
+                    // Loaded brush crossing wet paint: true physical equilibrium between canvas & fresh fg!
+                    // Per-bristle marbled pickup variation: outer bristles & protruding hairs pick up rich
+                    // underlying pigment (vivid green halo & picked-up streaks), while thick loaded belly
+                    // tufts preserve luminous fresh color (just like real hog-bristle oil!).
+                    let abs_off = abs(cap.strand.y);
+                    let br_hash = fract(sin(f32(tid) * 12.9898 + 4.1414) * 43758.5453);
+                    let edge_boost = 0.72 + abs_off * abs_off * 0.90;
+                    let strand_var = 0.56 + br_hash * 0.88;
+                    let length_pick = 0.85 + length_f * 0.30;
+                    let bristle_pickup_mod = select(
+                        clamp(edge_boost * strand_var * length_pick, 0.42, 1.85),
+                        0.72,
+                        is_underbed
+                    );
+
+                    let amount_allowance = max(0.0, 1.0 - pow(eff_amount, 1.9));
+                    let load_ratio = select(0.0, min(1.0, cur_load / init_load), init_load > 0.05);
+                    let depletion_pickup_boost = (1.0 - load_ratio) * 0.40 * (1.0 - eff_amount * 0.50);
+
+                    let w_canvas = 2.05
+                        * wetness
+                        * canvas.a
+                        * viscosity_resist
+                        * mode_pickup_mult
+                        * bristle_pickup_mod
+                        * (amount_allowance + depletion_pickup_boost)
+                        * (0.55 + 0.45 * pressure);
+                    let w_fresh = eff_amount
+                        * (0.48 + 0.52 * cur_load)
+                        * select(1.0, 0.72, mode == 1u);
+                    let w_total = w_canvas + w_fresh;
+                    let eq_fresh_ratio = select(1.0, w_fresh / w_total, w_total > 1e-4);
+
+                    let eq_color = mix_paint_color(canvas.rgb, fg, eq_fresh_ratio);
+                    let char_dist = (11.0 + stretch * 28.0) * (0.70 + viscosity * 0.55);
+                    let step_rate = select(
+                        min(0.35, (1.0 - eq_fresh_ratio) * 0.50 * canvas.a),
+                        1.0 - exp(-(ds * max(0.45, w_total)) / char_dist),
+                        ds > 0.0
+                    );
+                    cur_rgb = mix_paint_color(cur_rgb, eq_color, step_rate);
+                    carry_a = min(1.0, max(carry_a, 0.50 + cur_load * 0.50));
+                    has_canvas = 1.0;
+                }}
+            }} else if (ds > 0.0) {{
+                // Moving over dry / unpainted canvas
+                if (is_pure_blender) {{
+                    if (has_canvas >= 0.5) {{
+                        let drag_dist = max(28.0, stretch * 720.0);
+                        let decay = 1.0 - exp(-ds / drag_dist);
+                        carry_a = max(0.0, carry_a * (1.0 - decay * 1.45));
+                    }}
+                }} else if (has_canvas >= 0.5 && cur_load > 0.02) {{
+                    // Smoothly recover toward loaded fg color as picked-up streaks trail off
+                    let recover_dist = max(24.0, (0.20 + stretch * 0.80) * (220.0 / max(0.18, eff_amount)));
+                    let recover = 1.0 - exp(-ds / recover_dist);
+                    cur_rgb = mix_paint_color(cur_rgb, fg, recover);
+                }}
+            }}
 
             slot.color_load = vec4<f32>(cur_rgb, cur_load);
             slot.dirty_wet = vec4<f32>(cur_rgb, wetness);
@@ -402,23 +483,44 @@ fn cs_update_bristle_load(@builtin(global_invocation_id) gid: vec3<u32>) {{
             slot.fg_meta.w = 1.0;
         }}
 
-        // Compute effective deposit opacity for this capsule
-        var dep_a = cap.geom.w * density;
-        if (mode == 2u) {{
-            // Smear deposits only carried canvas pigment!
-            dep_a = dep_a * clamp(carry_a * (0.55 + 0.45 * stretch), 0.0, 1.0);
-        }} else {{
-            let load_vis = clamp(0.12 + cur_load * 0.88 + carry_a * 0.42, 0.0, 1.0);
-            dep_a = dep_a * load_vis * clamp(0.25 + amount * 0.75 + carry_a * 0.45, 0.0, 1.0);
-        }}
+        // Effective squeezed load under stylus pressure
+        let squeezed_load = select(
+            clamp(cur_load * (1.0 - charge_p * 0.32 + charge_p * 0.62 * pressure), 0.0, 1.0),
+            carry_a,
+            is_pure_blender
+        );
+        let load_cov = select(
+            min(1.0, pow(max(0.0, squeezed_load), 0.58) * 1.12),
+            carry_a,
+            is_pure_blender
+        );
+        let pressure_alpha = 0.34 + 0.66 * pow(pressure, 0.78);
+        let step_a = clamp(density * load_cov * pressure_alpha, 0.0, 1.0);
+
+        // If pure blender hasn't touched canvas paint yet, emit zero alpha
+        let blender_gate = select(1.0, select(0.0, 1.0, has_canvas >= 0.5), is_pure_blender);
+        let eff_a0 = clamp(step_a * cap.phys.x * blender_gate, 0.0, 1.0);
+        let eff_a1 = clamp(step_a * cap.geom.w * blender_gate, 0.0, 1.0);
+
+        let eff_load0 = clamp(start_load * flank_drop * blender_gate, 0.0, 1.0);
+        let eff_load1 = clamp(squeezed_load * flank_drop * blender_gate, 0.0, 1.0);
+
+        let h_mod = (0.28 + 0.72 * squeezed_load) * (0.45 + 0.55 * pressure) * blender_gate;
+        let h0 = select(cap.phys.y * h_mod, eff_load0 * cap.phys.y, is_underbed);
+        let h1 = select(cap.phys.z * h_mod, eff_load1 * cap.phys.z, is_underbed);
+
+        prev_out_rgb = cur_rgb;
+        prev_out_load = squeezed_load;
 
         var out_cap: ResolvedCapsule;
         out_cap.p0_p1 = cap.p0_p1;
         out_cap.geom = cap.geom;
         out_cap.strand = cap.strand;
         out_cap.motion = cap.motion;
-        out_cap.resolved_rgba = vec4<f32>(cur_rgb, clamp(dep_a, 0.0, 1.0));
-        out_cap.resolved_state = vec4<f32>(wetness, cur_load, u.fg_pigment.w, u.extra.x);
+        out_cap.rgba0 = vec4<f32>(start_rgb, eff_a0);
+        out_cap.rgba1 = vec4<f32>(cur_rgb, eff_a1);
+        out_cap.load_h = vec4<f32>(eff_load0, eff_load1, h0, h1);
+        out_cap.cap_meta = vec4<f32>(wetness, u.fg_pigment.w, u.extra.x, length_f);
         capsules_out[i] = out_cap;
     }}
 
@@ -438,8 +540,10 @@ struct ResolvedCapsule {{
     geom: vec4<f32>,
     strand: vec4<f32>,
     motion: vec4<f32>,
-    resolved_rgba: vec4<f32>,
-    resolved_state: vec4<f32>,
+    rgba0: vec4<f32>,
+    rgba1: vec4<f32>,
+    load_h: vec4<f32>,
+    cap_meta: vec4<f32>,
 }};
 
 struct RasterTileUniforms {{
@@ -453,6 +557,8 @@ struct RasterTileUniforms {{
     sel_info: vec4<f32>,
     rect: vec4<u32>,
     bin_info: vec4<u32>,
+    paper_fx: vec4<f32>,
+    paper_off: vec4<f32>,
 }};
 
 @group(0) @binding(0) var<uniform> u: RasterTileUniforms;
@@ -468,46 +574,103 @@ struct RasterTileUniforms {{
 @group(0) @binding(10) var<storage, read> binned_indices: array<u32>;
 @group(0) @binding(11) var cov_pool: texture_2d_array<f32>;
 @group(0) @binding(12) var dst_cov: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(13) var surface_sampler: sampler;
 
-fn sample_surface_height(doc_px: vec2<f32>, stroke_dist: f32, tangent_ang: f32) -> f32 {{
+// High-DPI 2x oversampled bilinear + 2-tap rotated-grid anti-aliased surface heightfield lookup
+// matching `evaluateMappedSurfaceHeight` in `NaturalPaintRenderer.ts`!
+fn sample_surface_height(
+    doc_px: vec2<f32>,
+    arc_u: f32,
+    across_v: f32,
+    half_brush_w: f32,
+    seg_cos: f32,
+    seg_sin: f32,
+) -> f32 {{
     if (u.flags1.x == 0u) {{
         return 0.5;
     }}
-    let dims = vec2<f32>(textureDimensions(surface_tex, 0));
-    let scale = max(u.surface1.x, 0.05);
+    let dims = max(vec2<f32>(textureDimensions(surface_tex, 0)), vec2<f32>(1.0));
+    let inv_scale = 1.0 / max(u.surface1.x, 0.05);
     let rot = u.surface1.y;
     let mode = u.flags0.x;
 
     var p = doc_px;
     if (mode == 1u) {{
-        // StrokeAligned: rotate world coordinates into stroke tangent frame
-        let ca = cos(-tangent_ang);
-        let sa = sin(-tangent_ang);
-        p = vec2<f32>(doc_px.x * ca - doc_px.y * sa, doc_px.x * sa + doc_px.y * ca);
+        // BrushAligned: brush-local tangent/normal frame
+        p = vec2<f32>(
+            doc_px.x * seg_cos + doc_px.y * seg_sin,
+            -doc_px.x * seg_sin + doc_px.y * seg_cos,
+        );
     }} else if (mode == 2u) {{
-        // BrushScale: scale paper tooth inversely with brush size
-        let bs = clamp(u.surface1.w / 48.0, 0.35, 3.5);
-        p = doc_px / bs;
+        // StrokeFlow: continuous UV along stroke arcLength & across brush width
+        p = vec2<f32>(arc_u, across_v * max(8.0, half_brush_w));
     }} else if (mode == 3u) {{
-        // OrganicDrift: gentle drift along stroke length to eliminate repetitive tiling
-        p = doc_px + vec2<f32>(stroke_dist * 0.13, stroke_dist * 0.07);
+        // RandomPerStroke: deterministic random rotation & offset per stroke
+        let rc = u.paper_fx.w;
+        let rs = u.paper_off.z;
+        p = vec2<f32>(
+            doc_px.x * rc - doc_px.y * rs + u.paper_off.x,
+            doc_px.x * rs + doc_px.y * rc + u.paper_off.y,
+        );
     }}
 
-    let c = cos(rot);
-    let s = sin(rot);
-    let rp = vec2<f32>(p.x * c - p.y * s, p.x * s + p.y * c) / scale;
-    let uv = fract(rp / max(dims, vec2<f32>(1.0)));
-    let tc = vec2<i32>(clamp(uv * dims, vec2<f32>(0.0), dims - vec2<f32>(1.0)));
-    var h = textureLoad(surface_tex, tc, 0).r;
-
-    if (u.flags1.y != 0u && u.surface1.z > 0.005) {{
-        let d2 = vec2<f32>(textureDimensions(dual_surface_tex, 0));
-        let uv2 = fract((rp * 1.73) / max(d2, vec2<f32>(1.0)));
-        let tc2 = vec2<i32>(clamp(uv2 * d2, vec2<f32>(0.0), d2 - vec2<f32>(1.0)));
-        let h2 = textureLoad(dual_surface_tex, tc2, 0).r;
-        h = mix(h, h2, clamp(u.surface1.z, 0.0, 1.0));
+    var tp = p * inv_scale;
+    if (abs(rot) > 1e-4) {{
+        let c = cos(rot);
+        let s = sin(rot);
+        tp = vec2<f32>(tp.x * c - tp.y * s, tp.x * s + tp.y * c);
     }}
-    return clamp(h, 0.0, 1.0);
+
+    // 2x-DPI oversampled texels (`SURFACE_TEXELS_PER_PX = 2.0`) with 2-tap rotated-grid AA (zero moire!)
+    let texels_per_px = select(1.0, 2.0, dims.x >= 768.0);
+    let htp = tp * texels_per_px;
+    let inv_dims = vec2<f32>(1.0) / dims;
+    let uv_a = (htp + vec2<f32>(-0.32, 0.24)) * inv_dims;
+    let uv_b = (htp + vec2<f32>(0.32, -0.24)) * inv_dims;
+    let g_a = textureSampleLevel(surface_tex, surface_sampler, uv_a, 0.0).r;
+    let g_b = textureSampleLevel(surface_tex, surface_sampler, uv_b, 0.0).r;
+    var g = (g_a + g_b) * 0.5;
+
+    if (u.flags1.y != 0u && u.surface1.z > 0.01) {{
+        let d2 = max(vec2<f32>(textureDimensions(dual_surface_tex, 0)), vec2<f32>(1.0));
+        let uv2 = (htp * 1.35) / d2;
+        let dg = textureSampleLevel(dual_surface_tex, surface_sampler, uv2, 0.0).r;
+        g = mix(g, dg, clamp(u.surface1.z * 0.5, 0.0, 0.5));
+    }}
+
+    if (u.paper_fx.z > 0.5) {{
+        g = 1.0 - g;
+    }}
+    g = g + u.paper_fx.y;
+    g = (g - 0.5) * u.paper_fx.x + 0.5;
+    return clamp(g, 0.0, 1.0);
+}}
+
+// Physical Paint <-> Canvas Tooth contact evaluation:
+// - Firm pressure + heavy paint load -> fills canvas valleys 100% smoothly like butter (zero waffle grid!)
+// - Light pressure / low load / outer flanks / dryBrush / pastel -> skips valleys & catches crisp woven peaks!
+fn evaluate_tooth_contact(
+    h_canvas: f32,
+    eff_load: f32,
+    curved_p: f32,
+    tilt_reduction: f32,
+    grain_depth: f32,
+    dry_brush: f32,
+    effective_dry: f32,
+    softness_inv: f32,
+) -> f32 {{
+    let c_load = clamp(eff_load, 0.0, 1.0);
+    let penetration = clamp((curved_p * 0.50 + c_load * 0.50) * (0.38 + 0.62 * c_load) * tilt_reduction, 0.0, 1.0);
+    let valley_fill = smoothstep(0.45, 0.84, penetration);
+    let cutoff = effective_dry * (1.0 - penetration * 0.82) * 0.82;
+    let ct = clamp((h_canvas - cutoff) * softness_inv, 0.0, 1.0);
+    let smooth_t = ct * ct * (3.0 - 2.0 * ct);
+    let mask_strength = clamp(
+        (grain_depth + dry_brush) * (1.0 - valley_fill * 0.96),
+        0.0,
+        1.0,
+    );
+    return 1.0 - mask_strength + mask_strength * smooth_t;
 }}
 
 @compute @workgroup_size(8, 8, 1)
@@ -522,7 +685,11 @@ fn cs_raster_natural_paint(@builtin(global_invocation_id) gid: vec3<u32>) {{
     var cur_col = textureLoad(color_pool, lp, slot, 0);
     var cur_h = max(textureLoad(height_pool, lp, slot, 0).r, 0.0);
     let track_cov = (u.bin_info.z != 0u);
-    var cur_cov = select(0.0, textureLoad(cov_pool, lp, slot, 0).r, track_cov);
+    let meta_in = select(vec4<f32>(0.0), textureLoad(cov_pool, lp, slot, 0), track_cov);
+    var cur_cov = meta_in.r;
+    var last_arc_u = select(-9999.0, (meta_in.g - 1.0) * 10.0, meta_in.g > 0.5);
+    var last_bristle = i32(round(meta_in.b)) - 2; // -2=none, -1=underbed, 0..63=bristle
+    var stroke_a = meta_in.a;
 
     let bin_start = u.bin_info.x;
     let bin_count = u.bin_info.y;
@@ -537,7 +704,7 @@ fn cs_raster_natural_paint(@builtin(global_invocation_id) gid: vec3<u32>) {{
         textureStore(dst_color, lp, cur_col);
         textureStore(dst_height, lp, vec4<f32>(cur_h, 0.0, 0.0, 0.0));
         if (track_cov) {{
-            textureStore(dst_cov, lp, vec4<f32>(cur_cov, 0.0, 0.0, 1.0));
+            textureStore(dst_cov, lp, meta_in);
         }}
         return;
     }}
@@ -547,171 +714,345 @@ fn cs_raster_natural_paint(@builtin(global_invocation_id) gid: vec3<u32>) {{
     let granulation = clamp(u.surface0.y, 0.0, 1.0);
     let pen_curve = clamp(u.surface0.z, 0.25, 3.0);
     let pen_is_linear = abs(pen_curve - 1.0) < 0.005;
-    let grain_strength = clamp(u.surface0.w, 0.0, 1.0);
-    let need_surf = (dry_brush > 0.005) || (granulation > 0.005) || (grain_strength > 0.005);
+    let grain_depth = clamp(u.surface0.w, 0.0, 1.0);
+    let has_grain_or_dry = (grain_depth > 0.005) || (dry_brush > 0.005);
+    let need_surf = has_grain_or_dry || (granulation > 0.005);
+    let has_static_grain = (u.flags0.x == 0u) || (u.flags0.x == 3u);
+
+    let effective_dry = max(dry_brush, grain_depth * 0.68);
+    let softness_inv = 1.0 / max(0.06, 0.14 + (1.0 - effective_dry) * 0.22);
 
     let impasto_enabled = (u.flags0.y != 0u);
     let impasto_depth = clamp(u.impasto0.x, 0.0, 2.5);
-    let bristle_relief = clamp(u.impasto0.y, 0.0, 1.5);
-    let edge_ridge = clamp(u.impasto0.z, 0.0, 1.5);
-    let hardness = clamp(u.impasto0.w, 0.0, 1.0);
+    let bristle_relief = select(0.40, clamp(u.impasto0.y, 0.0, 1.5), impasto_enabled);
     let alpha_lock = (u.flags0.z != 0u);
+    let mode = u.flags0.w;
     let base_alpha_lock = cur_col.a;
     let use_blur = (u.flags1.w != 0u) && (u.extra.x > 0.01);
     let blur_str = clamp(u.extra.x, 0.0, 1.0);
     let pigment_str = clamp(u.extra.y, 0.0, 1.0);
-    let soft_edge = mix(0.55, 0.14, hardness);
-    let soft_inner = max(0.0, 1.0 - soft_edge);
+    let use_pigment_blend = pigment_str > 0.005;
 
-    // Lazy ONCE-per-pixel surface heightfield cache (ZERO redundant cos/sin/textureLoad per capsule!)
-    var has_surf_h = false;
-    var surf_h = 0.5;
-    var surf_tooth = 1.0;
+    let half_brush_w = max(2.0, u.surface1.w * 0.5);
+    let self_pass_window = max(14.0, half_brush_w * 0.90);
+    let edge_soft = clamp(1.4 + (1.0 - bristle_relief) * 1.0, 1.25, 2.5);
+    let half_edge_soft = edge_soft * 0.5;
+    let inv_edge_soft = 1.0 / edge_soft;
+    let pi = 3.14159265;
 
-    // Linear premultiplied accumulator for all overlapping capsules at this pixel,
-    // allowing ONE single perceptual/Kubelka-Munk composite against `cur_col` after the loop!
-    var acc_premul = vec3<f32>(0.0);
-    var acc_a = 0.0;
+    // Cache static canvas tooth once per hit pixel
+    var has_static_h = false;
+    var static_h_canvas = 0.5;
+    var last_h_canvas = 0.5;
+    var did_paint_hit = false;
+    var did_impasto_hit = false;
     var max_blur_f = 0.0;
-
-    // Accumulated 3D impasto sculpt state
-    var imp_hit = false;
-    var imp_max_target = 0.0;
-    var imp_blend_acc = 0.0;
-    var imp_build_acc = 0.0;
-    var imp_smear_cov = 0.0;
 
     for (var bi: u32 = 0u; bi < bin_count; bi = bi + 1u) {{
         let cap = capsules[binned_indices[bin_start + bi]];
-        let a = cap.p0_p1.xy;
-        let b = cap.p0_p1.zw;
-        let r_max = max(cap.geom.x, cap.geom.y) + 1.5;
-
-        // Fast AABB reject per capsule
-        if (doc_pos.x < min(a.x, b.x) - r_max || doc_pos.x > max(a.x, b.x) + r_max ||
-            doc_pos.y < min(a.y, b.y) - r_max || doc_pos.y > max(a.y, b.y) + r_max) {{
+        let a0 = cap.rgba0.a;
+        let a1 = cap.rgba1.a;
+        if (a0 <= 0.002 && a1 <= 0.002) {{
             continue;
         }}
 
-        let ab = b - a;
+        let p0 = cap.p0_p1.xy;
+        let p1 = cap.p0_p1.zw;
+        let r_max = max(cap.geom.x, cap.geom.y) + 1.5;
+        if (doc_pos.x < min(p0.x, p1.x) - r_max || doc_pos.x > max(p0.x, p1.x) + r_max ||
+            doc_pos.y < min(p0.y, p1.y) - r_max || doc_pos.y > max(p0.y, p1.y) + r_max) {{
+            continue;
+        }}
+
+        let ab = p1 - p0;
         let ab2 = dot(ab, ab);
         var t = 0.0;
-        if (ab2 > 1e-5) {{
-            t = clamp(dot(doc_pos - a, ab) / ab2, 0.0, 1.0);
+        if (ab2 > 1e-6) {{
+            t = clamp(dot(doc_pos - p0, ab) / ab2, 0.0, 1.0);
         }}
-        let closest = a + ab * t;
+        let closest = p0 + ab * t;
         let diff = doc_pos - closest;
-        let r = max(mix(cap.geom.x, cap.geom.y, t), 0.5);
-        let d2 = dot(diff, diff);
-        if (d2 >= r * r) {{
+        let rad = max(mix(cap.geom.x, cap.geom.y, t), 0.5);
+        let max_r = rad + 0.85;
+        let dist2 = dot(diff, diff);
+        if (dist2 >= max_r * max_r) {{
             continue;
         }}
-        let d = sqrt(d2);
-
-        let lat = d / r; // 0 at strand core, 1 at outer edge
-        var cov = 1.0 - smoothstep(soft_inner, 1.0, lat);
 
         let flags_bits = u32(cap.strand.w + 0.5);
         let is_underbed = ((flags_bits & 1u) != 0u);
         let is_hybrid = ((flags_bits & 2u) != 0u);
-        let is_knife = ((flags_bits & 4u) != 0u);
+        let bristle_idx = select(i32(round(cap.strand.x)), -1, is_underbed);
 
-        // BristleHybrid mode: modulate hybrid stamp capsule by brush tip texture
-        if (is_hybrid && u.flags1.z != 0u) {{
-            let ang = cap.motion.w;
-            let ca = cos(-ang);
-            let sa = sin(-ang);
-            let rel = (doc_pos - a) / max(r, 1.0);
-            let rot_rel = vec2<f32>(rel.x * ca - rel.y * sa, rel.x * sa + rel.y * ca);
-            let tip_uv = rot_rel * 0.5 + vec2<f32>(0.5);
-            if (tip_uv.x < 0.0 || tip_uv.x > 1.0 || tip_uv.y < 0.0 || tip_uv.y > 1.0) {{
-                continue;
-            }}
-            let tdims = vec2<f32>(textureDimensions(tip_array, 0));
-            let tcoord = vec2<i32>(clamp(tip_uv * tdims, vec2<f32>(0.0), tdims - vec2<f32>(1.0)));
-            let tip_a = textureLoad(tip_array, tcoord, 0, 0).a;
-            cov = cov * tip_a;
-        }}
+        let arc_u = mix(cap.motion.x, cap.motion.y, t);
+        let is_same_pass = (last_arc_u > -9000.0) && (abs(arc_u - last_arc_u) < self_pass_window);
+        let is_same_bristle = is_same_pass && (!is_underbed) && (last_bristle == bristle_idx);
 
-        if (cov <= 1e-4) {{
+        // Skip exact duplicate trailing endcap of the same continuous bristle
+        if (is_same_bristle && t <= 0.0001) {{
             continue;
         }}
 
-        // Evaluate surface heightfield AT MOST ONCE per hit pixel
-        let pressure = clamp(cap.geom.z, 0.02, 1.0);
-        let load = clamp(cap.resolved_state.y, 0.0, 1.0);
-        if (need_surf && !has_surf_h) {{
-            surf_h = sample_surface_height(doc_pos, cap.motion.x, cap.motion.w);
-            if (grain_strength > 0.005) {{
-                surf_tooth = mix(1.0, clamp(0.18 + surf_h * 0.95, 0.0, 1.0), grain_strength);
+        let pressure = clamp(cap.geom.z, 0.05, 1.0);
+        let tilt_mag = clamp(cap.motion.z, 0.0, 1.0);
+        let load = mix(cap.load_h.x, cap.load_h.y, t);
+        let raw_h = mix(cap.load_h.z, cap.load_h.w, t);
+        let interp_a = mix(a0, a1, t);
+
+        var base_alpha = 0.0;
+        var groove_crown = 1.0;
+        var trough_carve = 0.0;
+        var eff_load_for_tooth = load;
+        var max_local_h = raw_h;
+
+        if (is_underbed) {{
+            let core_r = rad * 0.62;
+            if (dist2 <= core_r * core_r) {{
+                base_alpha = interp_a;
+                groove_crown = 1.0;
+            }} else {{
+                let norm_d = sqrt(dist2) / rad;
+                let flank_t = clamp((norm_d - 0.62) / 0.38, 0.0, 1.0);
+                let core_env = 1.0 - flank_t * flank_t * (3.0 - 2.0 * flank_t);
+                base_alpha = interp_a * core_env;
+                groove_crown = 0.55 + 0.45 * core_env;
+                eff_load_for_tooth = load * (0.28 + 0.72 * core_env);
             }}
-            has_surf_h = true;
-        }}
+            max_local_h = raw_h * groove_crown;
+        }} else {{
+            let dist = sqrt(dist2);
+            let norm_d = dist / rad;
+            let aa_edge = 1.0 - clamp((dist - (rad - half_edge_soft)) * inv_edge_soft, 0.0, 1.0);
+            base_alpha = interp_a * aa_edge;
 
-        if (dry_brush > 0.005) {{
-            let p_pow = select(pow(pressure, pen_curve), pressure, pen_is_linear);
-            let penetration = clamp(p_pow * (0.30 + 0.70 * load), 0.0, 1.0);
-            let valley_thr = clamp(dry_brush * (1.0 - penetration * 0.72), 0.0, 0.96);
-            let contact = smoothstep(valley_thr - 0.08, valley_thr + 0.14, surf_h);
-            cov = cov * contact;
-            if (cov <= 1e-4) {{
-                continue;
+            // BristleHybrid mode: modulate hybrid stamp capsule by brush tip texture (or soft radial falloff)
+            if (is_hybrid) {{
+                if (u.flags1.z != 0u) {{
+                    let ang = cap.motion.w;
+                    let ca = cos(-ang);
+                    let sa = sin(-ang);
+                    let rel = (doc_pos - p0) / max(rad, 1.0);
+                    let rot_rel = vec2<f32>(rel.x * ca - rel.y * sa, rel.x * sa + rel.y * ca);
+                    let tip_uv = rot_rel * 0.5 + vec2<f32>(0.5);
+                    if (tip_uv.x < 0.0 || tip_uv.x > 1.0 || tip_uv.y < 0.0 || tip_uv.y > 1.0) {{
+                        continue;
+                    }}
+                    let tdims = vec2<f32>(textureDimensions(tip_array, 0));
+                    let tcoord = vec2<i32>(clamp(tip_uv * tdims, vec2<f32>(0.0), tdims - vec2<f32>(1.0)));
+                    let tip_a = textureLoad(tip_array, tcoord, 0, 0).a;
+                    base_alpha = base_alpha * tip_a;
+                }} else {{
+                    base_alpha = base_alpha * (1.0 - smoothstep(0.35, 1.0, norm_d));
+                }}
             }}
+
+            let u_crown = max(0.0, 1.0 - norm_d * norm_d);
+            groove_crown = select(0.0, sqrt(u_crown) * (0.35 + 0.65 * u_crown), u_crown > 0.0);
+            if (norm_d > 0.60 && norm_d < 0.98) {{
+                trough_carve = sin(((norm_d - 0.60) / 0.38) * pi) * 0.36 * bristle_relief;
+            }}
+            max_local_h = raw_h * (0.14 + 1.02 * groove_crown * (0.42 + 0.58 * bristle_relief));
         }}
 
-        cov = cov * surf_tooth * sel_a;
-
-        var paint_rgb = cap.resolved_rgba.rgb;
-        var dep_a = clamp(cap.resolved_rgba.a * cov, 0.0, 1.0);
-
-        if (granulation > 0.005) {{
-            let valley = 1.0 - surf_h;
-            let gran_boost = clamp(1.0 + granulation * (valley * 1.75 - 0.45), 0.18, 2.0);
-            dep_a = clamp(dep_a * gran_boost, 0.0, 1.0);
-            paint_rgb = clamp(paint_rgb * (1.0 - granulation * valley * 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
+        base_alpha = base_alpha * sel_a;
+        if (base_alpha <= 0.002) {{
+            continue;
         }}
 
-        if (use_blur && dep_a > 1e-4) {{
-            max_blur_f = max(max_blur_f, clamp(blur_str * cov * 0.55, 0.0, 0.85));
+        // Same-bristle / same-pass underbed conservative early-out
+        if (is_underbed && is_same_pass && stroke_a >= base_alpha && (!impasto_enabled || cur_h >= max_local_h)) {{
+            last_arc_u = arc_u;
+            continue;
+        }}
+        if (is_same_bristle && stroke_a >= base_alpha && (!impasto_enabled || cur_h >= max_local_h)) {{
+            last_arc_u = arc_u;
+            continue;
         }}
 
-        if (dep_a > 1e-4) {{
-            let c_lin = srgb_to_lin_fast(paint_rgb);
-            let inv_d = 1.0 - dep_a;
-            acc_premul = c_lin * dep_a + acc_premul * inv_d;
-            acc_a = dep_a + acc_a * inv_d;
+        // Sample high-DPI canvas surface heightfield (cached across capsules for static modes!)
+        var h_canvas = 0.5;
+        if (need_surf) {{
+            if (has_static_grain) {{
+                if (!has_static_h) {{
+                    static_h_canvas = sample_surface_height(doc_pos, arc_u, cap.strand.y, half_brush_w, 1.0, 0.0);
+                    has_static_h = true;
+                }}
+                h_canvas = static_h_canvas;
+            }} else {{
+                let seg_len = sqrt(ab2);
+                let seg_cos = select(1.0, ab.x / seg_len, seg_len > 1e-4);
+                let seg_sin = select(0.0, ab.y / seg_len, seg_len > 1e-4);
+                h_canvas = sample_surface_height(doc_pos, arc_u, cap.strand.y, half_brush_w, seg_cos, seg_sin);
+            }}
+            last_h_canvas = h_canvas;
         }}
 
-        // Accumulate 3D Impasto Heightfield target in the same pass
-        if (impasto_enabled && impasto_depth > 0.005) {{
-            let edge_w = cap.strand.y;
-            let groove_s = cap.strand.z;
-            let macro_arch = clamp(1.0 - edge_w * edge_w * 0.82, 0.14, 1.0);
-            let crown = (1.0 - lat * lat) * (0.55 + 0.45 * bristle_relief * groove_s);
-            let trough = smoothstep(0.55, 0.92, lat) * (1.0 - smoothstep(0.92, 1.0, lat)) * bristle_relief * 0.22;
-            let ridge_bump = edge_w * edge_ridge * smoothstep(0.35, 0.88, lat) * 0.35;
-            let knife_flat = select(1.0, 0.65 + ridge_bump * 1.4, is_knife);
-            let underbed_scale = select(1.0, 0.55, is_underbed);
-            let target_h = max(
-                0.0,
-                (crown * macro_arch - trough * 0.55 + ridge_bump)
-                    * knife_flat
-                    * impasto_depth
-                    * 2.4
-                    * (0.30 + 0.70 * load)
-                    * (0.45 + 0.55 * pressure),
+        var tooth_contact = 1.0;
+        if (has_grain_or_dry) {{
+            let curved_p = select(pow(pressure, pen_curve), pressure, pen_is_linear);
+            let tilt_red = 1.0 - tilt_mag * 0.45;
+            tooth_contact = evaluate_tooth_contact(
+                h_canvas,
+                eff_load_for_tooth,
+                curved_p,
+                tilt_red,
+                grain_depth,
+                dry_brush,
+                effective_dry,
+                softness_inv,
             );
-            imp_hit = true;
-            imp_max_target = max(imp_max_target, target_h);
-            let blend_h = clamp(cov * underbed_scale * 0.42, 0.0, 0.72);
-            imp_blend_acc = 1.0 - (1.0 - imp_blend_acc) * (1.0 - blend_h);
-            imp_build_acc = imp_build_acc + target_h * cov * underbed_scale * 0.025;
-            imp_smear_cov = 1.0 - (1.0 - imp_smear_cov) * (1.0 - cov * 0.45);
         }}
+
+        var src_a = base_alpha * tooth_contact;
+        var sr_rgb = mix(cap.rgba0.rgb, cap.rgba1.rgb, t);
+        // Watercolor granulation (per-capsule, non-compounding): pigment settles out of suspension
+        // into recessed cold-press valleys and drains lightly off raised peaks!
+        if (granulation > 0.005) {{
+            let valley = 1.0 - h_canvas;
+            let gran_boost = clamp(1.0 + granulation * (valley * 2.35 - 0.44), 0.16, 2.75);
+            src_a = clamp(src_a * gran_boost, 0.0, 1.0);
+            sr_rgb = clamp(sr_rgb * (1.0 - granulation * valley * 0.22), vec3<f32>(0.0), vec3<f32>(1.0));
+        }}
+        if (src_a <= 0.002) {{
+            continue;
+        }}
+        var strand_h = select(
+            max_local_h * (0.35 + 0.65 * tooth_contact),
+            max_local_h * (0.45 + 0.55 * tooth_contact),
+            is_underbed
+        );
+        // Subtle non-compounding canvas weave relief ONLY on thin outer paint fringes (buried under thick oil!)
+        if (impasto_enabled && grain_depth > 0.01 && strand_h > 0.001) {{
+            let paint_cover = clamp(strand_h * 1.45, 0.0, 1.0);
+            let thin_weave = pow(1.0 - paint_cover, 2.2) * grain_depth;
+            strand_h = max(0.0, strand_h + (h_canvas - 0.5) * thin_weave * 0.06);
+        }}
+
+        did_paint_hit = true;
+        if (use_blur) {{
+            max_blur_f = max(max_blur_f, clamp(blur_str * src_a * 0.55, 0.0, 0.85));
+        }}
+
+        // Exact pre-Rust same-bristle / same-pass / cross-pass accumulation & 3D trough carving!
+        if (is_underbed) {{
+            if (is_same_pass) {{
+                if (src_a > stroke_a) {{
+                    if (last_bristle < 0) {{
+                        // Blend onto existing canvas if cur_col had underlying paint, else overwrite stroke color
+                        if (cur_col.a > stroke_a + 0.01) {{
+                            let inc_a = clamp((src_a - stroke_a) / max(0.001, 1.0 - stroke_a), 0.0, 1.0);
+                            cur_col = composite_pigment_over(cur_col, vec4<f32>(sr_rgb, inc_a), pigment_str);
+                        }} else {{
+                            cur_col = vec4<f32>(sr_rgb, max(cur_col.a, src_a));
+                        }}
+                    }} else {{
+                        let fill_w = (src_a - stroke_a) / max(0.001, src_a);
+                        cur_col = vec4<f32>(mix(cur_col.rgb, sr_rgb, fill_w), max(cur_col.a, src_a));
+                    }}
+                    stroke_a = src_a;
+                    cur_cov = max(cur_cov, src_a);
+                }}
+                if (impasto_enabled && strand_h > cur_h) {{
+                    cur_h = strand_h;
+                    did_impasto_hit = true;
+                }}
+            }} else {{
+                let deposit_a = min(1.0, src_a * 0.94);
+                cur_col = composite_pigment_over(cur_col, vec4<f32>(sr_rgb, deposit_a), pigment_str);
+                stroke_a = min(1.0, deposit_a + stroke_a * (1.0 - deposit_a));
+                cur_cov = min(1.0, cur_cov + deposit_a * (1.0 - cur_cov));
+                if (impasto_enabled) {{
+                    if (mode == 2u) {{
+                        cur_h = mix(cur_h, max(cur_h * 0.86, strand_h), deposit_a * 0.65);
+                    }} else {{
+                        cur_h = cur_h * (1.0 - deposit_a * 0.72) + strand_h * (0.28 + deposit_a * 0.72);
+                    }}
+                    did_impasto_hit = true;
+                }}
+                last_bristle = -1;
+            }}
+        }} else if (is_same_bristle) {{
+            if (src_a > stroke_a) {{
+                if (cur_col.a > stroke_a + 0.01) {{
+                    let inc_a = clamp((src_a - stroke_a) / max(0.001, 1.0 - stroke_a), 0.0, 1.0);
+                    cur_col = composite_pigment_over(cur_col, vec4<f32>(sr_rgb, inc_a), pigment_str);
+                }} else {{
+                    cur_col = vec4<f32>(sr_rgb, max(cur_col.a, src_a));
+                }}
+                stroke_a = src_a;
+                cur_cov = max(cur_cov, src_a);
+            }}
+            if (impasto_enabled && strand_h > cur_h) {{
+                cur_h = strand_h;
+                did_impasto_hit = true;
+            }}
+        }} else if (is_same_pass) {{
+            let over_bed = (last_bristle == -1);
+            let max_a = max(stroke_a, src_a);
+            let min_a = min(stroke_a, src_a);
+            let overlap_pool = select(0.25, 0.35, over_bed) + granulation * 0.65;
+            let target_a = min(1.0, max_a + min_a * overlap_pool);
+            if (target_a > 0.0005) {{
+                let blend_w = select(
+                    src_a / max(0.001, src_a + stroke_a),
+                    min(0.92, src_a * 1.15),
+                    over_bed
+                );
+                let diff_c = sr_rgb - cur_col.rgb;
+                let dist_c2 = dot(diff_c, diff_c);
+                var next_rgb: vec3<f32>;
+                if (!over_bed && use_pigment_blend && cur_col.a > 0.002 && dist_c2 > 0.038) {{
+                    next_rgb = mix_pigments_fast_srgb(cur_col.rgb, sr_rgb, blend_w, pigment_str);
+                }} else {{
+                    next_rgb = mix(cur_col.rgb, sr_rgb, blend_w);
+                }}
+                cur_col = vec4<f32>(next_rgb, max(cur_col.a, target_a));
+                stroke_a = target_a;
+                cur_cov = max(cur_cov, target_a);
+            }}
+            if (impasto_enabled) {{
+                if (over_bed) {{
+                    if (trough_carve > 0.01) {{
+                        cur_h = max(cur_h * (1.0 - trough_carve), strand_h);
+                    }} else {{
+                        cur_h = max(cur_h, cur_h * 0.42 + strand_h);
+                    }}
+                    if (groove_crown > 0.25) {{
+                        last_bristle = bristle_idx;
+                    }}
+                }} else {{
+                    if (trough_carve > 0.01 && strand_h < cur_h) {{
+                        cur_h = cur_h * (1.0 - trough_carve * 0.35);
+                    }} else if (strand_h > cur_h) {{
+                        cur_h = strand_h;
+                        last_bristle = bristle_idx;
+                    }}
+                }}
+                did_impasto_hit = true;
+            }}
+        }} else {{
+            // Cross-pass (new stroke over existing paint or looping pass!):
+            // Full 8-band Kubelka-Munk composite + physical wet-paint height re-sculpting!
+            let deposit_a = min(1.0, src_a * 0.97);
+            cur_col = composite_pigment_over(cur_col, vec4<f32>(sr_rgb, deposit_a), pigment_str);
+            stroke_a = min(1.0, deposit_a + stroke_a * (1.0 - deposit_a));
+            cur_cov = min(1.0, cur_cov + deposit_a * (1.0 - cur_cov));
+            if (impasto_enabled) {{
+                if (mode == 2u) {{
+                    // Pure blender smears & carves subtle bristle grooves into existing impasto
+                    cur_h = mix(cur_h, max(cur_h * 0.85, strand_h), deposit_a * 0.72);
+                }} else {{
+                    cur_h = cur_h * (1.0 - deposit_a * 0.78) + strand_h * (0.22 + deposit_a * 0.85);
+                }}
+                did_impasto_hit = true;
+            }}
+            last_bristle = bristle_idx;
+        }}
+        last_arc_u = arc_u;
     }}
 
-    // Perform optional 3x3 blur + ONE perceptual/subtractive Kubelka-Munk composite per hit pixel!
-    if (acc_a > 1e-4) {{
+    if (did_paint_hit) {{
+        // Optional 3x3 local softening blur when useBlur is enabled
         if (use_blur && max_blur_f > 1e-4) {{
             var sum_rgb = vec3<f32>(0.0);
             var sum_a = 0.0;
@@ -729,33 +1070,20 @@ fn cs_raster_natural_paint(@builtin(global_invocation_id) gid: vec3<u32>) {{
             }}
         }}
 
-        let eff_a = clamp(acc_a, 0.0, 1.0);
-        let batch_rgb = lin_to_srgb_fast(clamp(acc_premul / max(acc_a, 1e-5), vec3<f32>(0.0), vec3<f32>(1.0)));
-        let next_col = composite_pigment_over(cur_col, vec4<f32>(batch_rgb, eff_a), pigment_str);
-        cur_col = select(next_col, vec4<f32>(next_col.rgb, base_alpha_lock), alpha_lock);
-        if (track_cov) {{
-            cur_cov = clamp(cur_cov + eff_a * (1.0 - cur_cov), 0.0, 1.0);
+        if (alpha_lock) {{
+            cur_col.a = base_alpha_lock;
+        }}
+        if (u.extra.z < 0.5) {{
+            cur_col.a = select(0.0, 1.0, cur_col.a >= 0.5);
         }}
     }}
 
-    if (imp_hit) {{
-        let mode = u.flags0.w;
-        if (mode == 2u) {{
-            cur_h = mix(cur_h, max(cur_h * 0.88, imp_max_target * 0.55), imp_smear_cov);
-        }} else {{
-            let max_h = 3.0 * impasto_depth;
-            let sculpted = mix(cur_h, max(cur_h, imp_max_target), clamp(imp_blend_acc, 0.0, 0.88));
-            cur_h = clamp(sculpted + imp_build_acc, 0.0, max_h);
-        }}
-    }}
-
-    if (u.extra.z < 0.5) {{
-        cur_col.a = select(0.0, 1.0, cur_col.a >= 0.5);
-    }}
     textureStore(dst_color, lp, cur_col);
     textureStore(dst_height, lp, vec4<f32>(cur_h, 0.0, 0.0, 0.0));
     if (track_cov) {{
-        textureStore(dst_cov, lp, vec4<f32>(cur_cov, 0.0, 0.0, 1.0));
+        let enc_arc = select(0.0, clamp(last_arc_u * 0.1 + 1.0, 1.0, 65000.0), last_arc_u > -9000.0);
+        let enc_br = f32(clamp(last_bristle + 2, 0, 66));
+        textureStore(dst_cov, lp, vec4<f32>(cur_cov, enc_arc, enc_br, stroke_a));
     }}
 }}
 "#
@@ -1490,8 +1818,8 @@ impl GpuNaturalPaintEngine {
                 dyn_uniform_compute_entry(0, std::mem::size_of::<RasterTileUniforms>()),
                 tex_array_compute_entry(1),
                 tex_array_compute_entry(2),
-                tex_2d_compute_entry(3),
-                tex_2d_compute_entry(4),
+                tex_2d_filterable_compute_entry(3),
+                tex_2d_filterable_compute_entry(4),
                 tex_array_compute_entry(5),
                 storage_compute_entry(6, true),
                 storage_tex_compute_entry(7, wgpu::TextureFormat::Rgba16Float),
@@ -1500,6 +1828,7 @@ impl GpuNaturalPaintEngine {
                 storage_compute_entry(10, true),
                 tex_array_compute_entry(11),
                 storage_tex_compute_entry(12, wgpu::TextureFormat::Rgba16Float),
+                sampler_compute_entry(13),
             ],
         });
         let raster_src = build_natural_paint_raster_wgsl();
@@ -1900,8 +2229,9 @@ impl GpuNaturalPaintEngine {
 
         if config.is_natural_paint_brush() {
             let need_wet = config.wet_edge > 0.01;
-            self.pools
-                .configure_cmix_post_pools(device, need_wet, need_wet);
+            // Always enable cmix_cov (Rgba16Float) for NaturalPaint so cs_raster_natural_paint tracks
+            // exact per-pixel (cov, last_arc_u, last_bristle, stroke_a) same-pass/cross-pass state!
+            self.pools.configure_cmix_post_pools(device, need_wet, true);
             let _ = self.dirty_bank.acquire_bristle_buffer_with_id(
                 device,
                 queue,
@@ -2099,7 +2429,7 @@ impl GpuNaturalPaintEngine {
         // Evaluate CSP paint sensors using cached pre-compiled LUTs (ZERO per-frame LUT rebuilds!)
         let avg_p = capsules.iter().map(|c| c.geom[2]).sum::<f32>() / capsules.len() as f32;
         let avg_tilt = capsules.iter().map(|c| c.motion[2]).sum::<f32>() / capsules.len() as f32;
-        let avg_dist = capsules.last().map(|c| c.motion[0]).unwrap_or(0.0);
+        let avg_dist = capsules.last().map(|c| c.motion[1]).unwrap_or(0.0);
         let eff_amount = config
             .amount_of_paint_sensor
             .as_ref()
@@ -2195,6 +2525,11 @@ impl GpuNaturalPaintEngine {
             })
             .unwrap_or(np.dry_brush);
 
+        let init_paint_load = if np.enabled {
+            np.paint_load.clamp(0.0, 1.0)
+        } else {
+            config.amount_of_paint.clamp(0.0, 1.0)
+        };
         let pigment_str = config.effective_pigment_strength();
         let pickup_u = PickupUniforms {
             fg_pigment: [
@@ -2230,7 +2565,7 @@ impl GpuNaturalPaintEngine {
                 },
                 config.size,
                 if np.auto_clean { 1.0 } else { 0.0 },
-                0.0,
+                init_paint_load,
             ],
             grid_info,
         };
@@ -2286,6 +2621,14 @@ impl GpuNaturalPaintEngine {
                 Some(s) => s.tile_slot(&coord).map(|v| v as f32).unwrap_or(-1.0),
                 None => -2.0,
             };
+            let contrast_factor = if config.paper_texture_contrast.abs() > 1e-4 {
+                (1.0 + config.paper_texture_contrast / 100.0).max(0.05).powi(2)
+            } else {
+                1.0
+            };
+            let brightness_norm = config.paper_texture_brightness / 100.0;
+            let rand_rot = (self.stroke_rand_offset[0] * 17.31 + self.stroke_rand_offset[1] * 11.73)
+                * std::f32::consts::TAU;
             raster_jobs.push((slot, *rect));
             raster_uniforms.push(RasterTileUniforms {
                 tile_info: [
@@ -2337,6 +2680,18 @@ impl GpuNaturalPaintEngine {
                 sel_info: [sel_slot_f, sel_default_f, 0.0, 0.0],
                 rect: *rect,
                 bin_info: [bin_start, bin_count, u32::from(track_cov), 0],
+                paper_fx: [
+                    contrast_factor,
+                    brightness_norm,
+                    if config.paper_texture_invert { 1.0 } else { 0.0 },
+                    rand_rot.cos(),
+                ],
+                paper_off: [
+                    self.stroke_rand_offset[0] * 512.0,
+                    self.stroke_rand_offset[1] * 512.0,
+                    rand_rot.sin(),
+                    0.0,
+                ],
             });
         }
 
@@ -2534,6 +2889,10 @@ impl GpuNaturalPaintEngine {
                             resource: wgpu::BindingResource::TextureView(
                                 &self.pools.cmix_cov_scratch_view,
                             ),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 13,
+                            resource: wgpu::BindingResource::Sampler(&self.cmix_paper_sampler),
                         },
                     ],
                 });

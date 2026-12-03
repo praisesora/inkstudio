@@ -13,6 +13,7 @@ import type {
 import type { PerspectiveRuler, StraightRuler } from '../types/perspective';
 import type { PressureCurveSettings } from '../types/settings';
 import { resolveDualBrushConfig } from './dualBrushConfig';
+import { isBuiltinSurfaceTextureUrl } from './proceduralBrushTips';
 
 type ToneDotShape = NonNullable<LayerItem['toneDotShape']>;
 type ToneDensityType = NonNullable<LayerItem['toneDensityType']>;
@@ -956,6 +957,22 @@ export function setNativeCollabPointsEnabled(enabled: boolean): Promise<void> {
   });
 }
 
+export interface NativeScratchpadStrokePoint {
+  x: number;
+  y: number;
+  pressure: number;
+  tiltX: number;
+  tiltY: number;
+  twist: number;
+  timestampMs: number;
+}
+
+export interface NativeScratchpadStrokeInput {
+  points: NativeScratchpadStrokePoint[];
+  color: [number, number, number];
+  seed: number;
+}
+
 /**
  * Renders a GPU-accelerated S-curve brush preview directly on DX12 via `ink-engine`.
  */
@@ -975,6 +992,37 @@ export async function renderNativeBrushPreview(
       width: Math.max(32, Math.min(1024, Math.round(width))),
       height: Math.max(16, Math.min(512, Math.round(height))),
     });
+    return decodePackedRgbaResponse(raw);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Re-renders Brush Studio scratchpad strokes directly on DX12 via `ink-engine`
+ * with the live-edited BrushSettings so every parameter change updates in real time.
+ */
+export async function renderNativeScratchpadPreview(
+  tool: ToolType,
+  bs: BrushSettings,
+  primaryColor: string,
+  secondaryColor: string,
+  strokes: NativeScratchpadStrokeInput[],
+  width: number,
+  height: number
+): Promise<NativeFlattenedImage | null> {
+  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  try {
+    const config = await buildNativeBrushConfigPayload(tool, bs, primaryColor, secondaryColor, false);
+    const raw = await invokeNative<ArrayBuffer | Uint8Array>(
+      'native_engine_render_scratchpad_preview',
+      {
+        brush: config,
+        strokes,
+        width: Math.max(32, Math.min(1024, Math.round(width))),
+        height: Math.max(32, Math.min(1024, Math.round(height))),
+      }
+    );
     return decodePackedRgbaResponse(raw);
   } catch {
     return null;
@@ -1147,7 +1195,12 @@ export async function buildNativeBrushConfigPayload(
     }
   }
 
-  const paperKey = await ensureNativeTextureUploaded(safeBs.paperTexture, 'paper');
+  const isBuiltinSurfacePaper = Boolean(
+    safeBs.surfaceTextureId && (!safeBs.paperTexture || isBuiltinSurfaceTextureUrl(safeBs.paperTexture))
+  );
+  const paperKey = isBuiltinSurfacePaper
+    ? null
+    : await ensureNativeTextureUploaded(safeBs.paperTexture, 'paper');
 
   // Dual brush secondary tip(s)
   const dualCfg = resolveDualBrushConfig(safeBs as BrushSettings);

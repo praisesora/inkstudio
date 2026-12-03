@@ -710,6 +710,7 @@ struct EngineThreadState {
     policy: InteractionPolicy,
 
     navigator: NativeCameraNavigator,
+    stylus_nav_backend: u8,
 
     // Phase 4 full native stroke & GPU brush state
     stroke_pipeline: NativeStrokePipeline,
@@ -832,6 +833,7 @@ impl EngineThreadState {
             perspective_ruler: None,
             policy: InteractionPolicy::default(),
             navigator: NativeCameraNavigator::default(),
+            stylus_nav_backend: 0,
             stroke_pipeline: NativeStrokePipeline::new(),
             active_gpu_stroke: None,
             frame_dirty_doc_bounds: None,
@@ -1529,16 +1531,21 @@ impl EngineThreadState {
                 }
             }
             ActiveStrokeKind::NaturalPaint { simulator, .. } => {
-                if self.pending_np_pts.is_empty() {
+                if self.pending_np_pts.is_empty() && !finish_ribbon {
                     return;
                 }
                 self.pending_np_capsules.clear();
-                simulator.step_points(
-                    &self.pending_np_pts,
-                    &active.brush,
-                    &mut self.pending_np_capsules,
-                );
-                self.pending_np_pts.clear();
+                if !self.pending_np_pts.is_empty() {
+                    simulator.step_points(
+                        &self.pending_np_pts,
+                        &active.brush,
+                        &mut self.pending_np_capsules,
+                    );
+                    self.pending_np_pts.clear();
+                }
+                if finish_ribbon {
+                    simulator.flush_pending_tap(&active.brush, &mut self.pending_np_capsules);
+                }
                 if self.pending_np_capsules.is_empty() {
                     return;
                 }
@@ -2491,6 +2498,23 @@ impl EngineThreadState {
                     .render_brush_preview_rgba8(&brush, width, height);
                 let _ = reply.send(res);
             }
+            EngineCommand::RenderScratchpadPreview {
+                brush,
+                strokes,
+                width,
+                height,
+                reply,
+            } => {
+                let res = self.renderer.render_scratchpad_preview_rgba8(
+                    &brush,
+                    &strokes,
+                    width,
+                    height,
+                    &self.global_pressure_curve,
+                    self.global_pressure_lut.as_ref(),
+                );
+                let _ = reply.send(res);
+            }
             _ => {}
         }
     }
@@ -2570,6 +2594,11 @@ impl EngineThreadState {
                     }
                 }
                 EngineCommand::SetCamera(cam) => {
+                    // Never allow an in-flight async JS camera echo to snap `self.camera`
+                    // backward while the native 120-240 Hz navigator actively owns a gesture.
+                    if self.navigator.is_active() {
+                        continue;
+                    }
                     let sanitized = CameraState {
                         zoom: clamp_zoom(cam.zoom),
                         ..cam
@@ -2605,7 +2634,8 @@ impl EngineThreadState {
                 EngineCommand::SetMaskMode(enabled) => {
                     self.mask_mode = enabled;
                 }
-                cmd @ EngineCommand::RenderBrushPreview { .. } => {
+                cmd @ EngineCommand::RenderBrushPreview { .. }
+                | cmd @ EngineCommand::RenderScratchpadPreview { .. } => {
                     if self.is_any_stroke_active() {
                         self.deferred_readback_cmds.push_back(cmd);
                     } else {
@@ -2660,6 +2690,7 @@ impl EngineThreadState {
                                 self.finish_and_commit_gpu_stroke(clock::now_ms());
                             }
                             self.navigator.cancel();
+                            self.stylus_nav_backend = 0;
                             self.cursor_local_phys = None;
                             self.newest_input_timestamp_ms = 0.0;
                         } else {
@@ -2957,6 +2988,14 @@ impl EngineThreadState {
         }
 
         if sample.phase == 4 {
+            if self.stylus_nav_backend != 0 && self.stylus_nav_backend == sample.backend {
+                self.stylus_nav_backend = 0;
+                if self.navigator.end() {
+                    self.pending_camera_emit = true;
+                    self.pending_camera_commit = true;
+                    self.dirty = true;
+                }
+            }
             if self.is_any_stroke_active()
                 && (self.active_stroke_backend == 0 || self.active_stroke_backend == sample.backend)
             {
@@ -3004,6 +3043,37 @@ impl EngineThreadState {
         self.latest_pointer_pressure = sample.pressure;
         self.pointer_stat_dirty = true;
 
+        if self.stylus_nav_backend != 0 {
+            if sample.backend != self.stylus_nav_backend {
+                return;
+            }
+            match sample.phase {
+                2 => {
+                    let snap_15_deg = (sample.buttons & (0x0200 | 0x0800)) != 0;
+                    if self.navigator.update(
+                        local_css_x,
+                        local_css_y,
+                        snap_15_deg,
+                        self.policy.is_webtoon_mode,
+                        &mut self.camera,
+                    ) {
+                        self.dirty = true;
+                        self.pending_camera_emit = true;
+                    }
+                }
+                3 | 0 => {
+                    self.stylus_nav_backend = 0;
+                    if self.navigator.end() {
+                        self.pending_camera_emit = true;
+                        self.pending_camera_commit = true;
+                        self.dirty = true;
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
         if self.navigator.is_active() {
             if self.is_any_stroke_active() {
                 self.finish_and_commit_gpu_stroke(sample.timestamp_ms);
@@ -3017,8 +3087,38 @@ impl EngineThreadState {
 
         match sample.phase {
             1 => {
-                // Never start a brush stroke while Space navigation or Ctrl/Shift+Alt brush resize is held
-                if space_held || ctrl_or_shift_with_alt {
+                // Space + Stylus Drag -> native 120-240 Hz Pan / Shift+Rotate / Ctrl+ZoomDrag
+                if space_held && !ctrl_or_shift_with_alt {
+                    if (sample.backend == 1 || sample.backend == 2)
+                        && self
+                            .hit_test
+                            .should_capture_native_nav(sample.phys_x, sample.phys_y)
+                    {
+                        if self.is_any_stroke_active() {
+                            self.finish_and_commit_gpu_stroke(sample.timestamp_ms);
+                        }
+                        let gesture = if (sample.buttons & 0x0800) != 0 {
+                            crate::types::NativeNavGesture::ZoomDrag
+                        } else if (sample.buttons & 0x0100) != 0 {
+                            crate::types::NativeNavGesture::Rotate
+                        } else {
+                            crate::types::NativeNavGesture::Pan
+                        };
+                        self.navigator.begin(
+                            gesture,
+                            local_css_x,
+                            local_css_y,
+                            self.viewport.css_width(),
+                            self.viewport.css_height(),
+                            &self.camera,
+                        );
+                        self.stylus_nav_backend = sample.backend;
+                        self.dirty = true;
+                    }
+                    return;
+                }
+                // Never start a brush stroke while Ctrl/Shift+Alt brush resize is held
+                if ctrl_or_shift_with_alt {
                     return;
                 }
                 // Never let a stray mouse down interrupt an active stylus stroke
@@ -3145,6 +3245,7 @@ impl EngineThreadState {
                         self.finish_and_commit_gpu_stroke(timestamp_ms);
                     }
                     let (lx, ly) = self.viewport.phys_to_local_css(phys_x, phys_y);
+                    self.stylus_nav_backend = 0;
                     self.navigator.begin(
                         gesture,
                         lx,
@@ -3180,6 +3281,7 @@ impl EngineThreadState {
                     if timestamp_ms > self.newest_input_timestamp_ms {
                         self.newest_input_timestamp_ms = timestamp_ms;
                     }
+                    self.stylus_nav_backend = 0;
                     if self.navigator.end() {
                         self.pending_camera_emit = true;
                         self.pending_camera_commit = true;
@@ -3237,13 +3339,13 @@ impl EngineThreadState {
                         continue;
                     }
                     // Always deliver move/up for an already-active mouse stroke so hover packets
-                    // never drop drag/release; gate only fresh mouse-down against WinTab CXO_SYSTEM
-                    // echo using the same 100ms window as `ll_mouse_proc` (Windows Ink synthesized
-                    // mouse events carry MI_WP_SIGNATURE and are already filtered in `ll_mouse_proc`).
+                    // never drop drag/release; gate fresh mouse-down against recent stylus packets
+                    // (both WinTab CXO_SYSTEM echo and Windows Ink) using the same 150ms window as `ll_mouse_proc`.
                     let is_active_mouse_continuation =
                         (phase == 2 || phase == 3) && self.active_stroke_backend == 3;
                     if !is_active_mouse_continuation
-                        && timestamp_ms - self.last_wintab_sample_ms < 100.0
+                        && (timestamp_ms - self.last_wintab_sample_ms < 150.0
+                            || timestamp_ms - self.last_tablet_sample_ms < 150.0)
                     {
                         continue;
                     }

@@ -518,17 +518,17 @@ describe('Quick-Access Brush Panel State, Persistence, Shortcuts & UI', () => {
       // Add brushes and verify clicking a brush tile selects that brush in useToolStore
       act(() => {
         workspaceStoreActions.addQuickBrush('g-pen');
-        workspaceStoreActions.addQuickBrush('soft-glaze-airbrush');
+        workspaceStoreActions.addQuickBrush('real-g-pen');
       });
-      const airbrushTile = dom.container.findByAttr(
+      const realGPenTile = dom.container.findByAttr(
         'data-testid',
-        'quick-brush-tile-soft-glaze-airbrush'
+        'quick-brush-tile-real-g-pen'
       );
       act(() => {
-        invokeReactProp(airbrushTile, 'onClick');
+        invokeReactProp(realGPenTile, 'onClick');
       });
       expect(useToolStore.getState().tool).toBe('brush');
-      expect(useToolStore.getState().activePresetId).toBe('soft-glaze-airbrush');
+      expect(useToolStore.getState().activePresetId).toBe('real-g-pen');
 
       // Pinning and clicking Eraser activates eraser tool
       act(() => {

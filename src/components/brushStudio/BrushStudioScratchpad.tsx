@@ -1,12 +1,27 @@
-import React, { useRef, useState, useCallback } from 'react';
-import { Eraser, Droplets, Sun, Moon, Square } from 'lucide-react';
-import type { BrushSettings, Point } from '../../types/editor';
+import React, { useRef, useState, useCallback, useEffect } from 'react';
+import { Eraser, Droplets, Sun, Moon, Square, Radio, Spline } from 'lucide-react';
+import type { BrushSettings } from '../../types/editor';
 import { IconButton, SegmentedControl } from '../ui';
-import { isNaturalPaintBrush } from '../../utils/brushMath';
-import { cleanNativeDirtyBrush } from '../../utils/nativeEngineBridge';
+import {
+  cleanNativeDirtyBrush,
+  isNativeCanvasActive,
+  renderNativeScratchpadPreview,
+} from '../../utils/nativeEngineBridge';
+import {
+  buildDefaultSampleStroke,
+  RecordedScratchpadStroke,
+  renderScratchpadStrokes2D,
+  renderSingleScratchpadStroke2D,
+  ScratchpadSamplePoint,
+  toNativeScratchpadStrokes,
+} from '../../utils/scratchpadRenderer';
 import { useI18n } from '../../i18n';
 
 type ScratchpadBg = 'dark' | 'gray' | 'white';
+
+const SCRATCHPAD_W = 560;
+const SCRATCHPAD_H = 440;
+const MAX_RECORDED_STROKES = 24;
 
 const BG_COLORS: Record<ScratchpadBg, string> = {
   dark: '#18181b',
@@ -30,10 +45,12 @@ const QUICK_SWATCHES = [
 
 export interface BrushStudioScratchpadProps {
   brushSettings: BrushSettings;
+  onPatchSettings?: (patch: Partial<BrushSettings>) => void;
 }
 
 export const BrushStudioScratchpad: React.FC<BrushStudioScratchpadProps> = ({
   brushSettings,
+  onPatchSettings,
 }) => {
   const { t, tc } = useI18n();
   const baseCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -41,29 +58,201 @@ export const BrushStudioScratchpad: React.FC<BrushStudioScratchpadProps> = ({
   const [bgMode, setBgMode] = useState<ScratchpadBg>('white');
   const [testColor, setTestColor] = useState<string>(brushSettings.color || '#1d4ed8');
   const [useActiveColor, setUseActiveColor] = useState<boolean>(true);
+  const [livePreview, setLivePreview] = useState<boolean>(true);
+  const [showSampleStroke, setShowSampleStroke] = useState<boolean>(true);
+  const [strokeCount, setStrokeCount] = useState<number>(0);
+  const [renderRevision, setRenderRevision] = useState<number>(0);
 
   const activeColor = useActiveColor ? brushSettings.color || '#1d4ed8' : testColor;
+
+  const strokesRef = useRef<RecordedScratchpadStroke[]>([]);
+  const showSampleStrokeRef = useRef<boolean>(true);
+  const nextStrokeIdRef = useRef<number>(1);
+  const renderTokenRef = useRef<number>(0);
+  const gpuInFlightRef = useRef<boolean>(false);
+  const gpuPendingRef = useRef<{
+    token: number;
+    bs: BrushSettings;
+    color: string;
+    strokes: RecordedScratchpadStroke[];
+  } | null>(null);
 
   const sessionRef = useRef<{
     drawing: boolean;
     pointerId: number;
-    lastPoint: Point | null;
-    randState: number;
+    activeStroke: RecordedScratchpadStroke | null;
+    clearedSampleOnDown: boolean;
   }>({
     drawing: false,
     pointerId: -1,
-    lastPoint: null,
-    randState: 0x2468ace1,
+    activeStroke: null,
+    clearedSampleOnDown: false,
   });
 
+  const paintRgbaToBase = useCallback((rgba: Uint8ClampedArray<ArrayBuffer>, w: number, h: number) => {
+    const base = baseCanvasRef.current;
+    if (!base) return;
+    const bCtx = base.getContext('2d');
+    if (!bCtx) return;
+    if (typeof ImageData !== 'undefined') {
+      const imgData = new ImageData(rgba, w, h);
+      if (w === base.width && h === base.height) {
+        bCtx.clearRect(0, 0, base.width, base.height);
+        bCtx.putImageData(imgData, 0, 0);
+      } else {
+        const tmp = document.createElement('canvas');
+        tmp.width = w;
+        tmp.height = h;
+        tmp.getContext('2d')?.putImageData(imgData, 0, 0);
+        bCtx.clearRect(0, 0, base.width, base.height);
+        bCtx.drawImage(tmp, 0, 0, base.width, base.height);
+      }
+    }
+  }, []);
+
+  const clearDraftIfIdle = useCallback(() => {
+    if (sessionRef.current.drawing) return;
+    const draft = draftCanvasRef.current;
+    draft?.getContext('2d')?.clearRect(0, 0, draft.width, draft.height);
+  }, []);
+
+  const dispatchGpuRender = useCallback(
+    (
+      token: number,
+      bs: BrushSettings,
+      color: string,
+      strokes: RecordedScratchpadStroke[]
+    ) => {
+      if (gpuInFlightRef.current) {
+        gpuPendingRef.current = { token, bs, color, strokes };
+        return;
+      }
+      gpuInFlightRef.current = true;
+      const nativeStrokes = toNativeScratchpadStrokes(strokes, color);
+      void renderNativeScratchpadPreview(
+        'brush',
+        bs,
+        color,
+        bs.secondaryColor || '#ffffff',
+        nativeStrokes,
+        SCRATCHPAD_W,
+        SCRATCHPAD_H
+      )
+        .then((img) => {
+          const isCleared = strokesRef.current.length === 0 && !showSampleStrokeRef.current;
+          if (isCleared) return;
+          if (img) {
+            // Paint the latest finished frame if it hasn't been superseded by a newer clear/reset
+            if (token >= renderTokenRef.current - 1) {
+              paintRgbaToBase(img.rgba, img.width, img.height);
+              clearDraftIfIdle();
+            }
+          } else {
+            // Native renderer unavailable — fall back cleanly to 2D canvas replay
+            const base = baseCanvasRef.current;
+            const bCtx = base?.getContext('2d');
+            if (base && bCtx) {
+              renderScratchpadStrokes2D(bCtx, base.width, base.height, strokes, bs, color);
+              clearDraftIfIdle();
+            }
+          }
+        })
+        .finally(() => {
+          gpuInFlightRef.current = false;
+          const pending = gpuPendingRef.current;
+          if (pending) {
+            gpuPendingRef.current = null;
+            dispatchGpuRender(pending.token, pending.bs, pending.color, pending.strokes);
+          }
+        });
+    },
+    [clearDraftIfIdle, paintRgbaToBase]
+  );
+
+  // Re-render once custom tip image finishes async browser decode
+  useEffect(() => {
+    const img = brushSettings.customTipImage;
+    if (!img || (img.complete && (img.naturalWidth || img.width) > 0)) return;
+    const onLoad = () => setRenderRevision((r) => r + 1);
+    if (typeof img.addEventListener === 'function') {
+      img.addEventListener('load', onLoad, { once: true });
+      return () => img.removeEventListener('load', onLoad);
+    }
+    return undefined;
+  }, [brushSettings.customTipImage]);
+
+  // Live re-render whenever brushSettings, activeColor, recorded strokes, or sample state changes
+  useEffect(() => {
+    const base = baseCanvasRef.current;
+    if (!base) return;
+    const bCtx = base.getContext('2d');
+    if (!bCtx) return;
+
+    const userStrokes = strokesRef.current;
+    const strokesToRender =
+      userStrokes.length > 0
+        ? userStrokes
+        : showSampleStroke
+          ? [buildDefaultSampleStroke(base.width, base.height, activeColor)]
+          : [];
+
+    if (strokesToRender.length === 0) {
+      renderTokenRef.current += 1;
+      gpuPendingRef.current = null;
+      bCtx.clearRect(0, 0, base.width, base.height);
+      return;
+    }
+
+    // When Live preview is toggled OFF, only re-render on explicit stroke additions / sample toggle,
+    // leaving existing strokes frozen for side-by-side comparison.
+    if (!livePreview && userStrokes.length > 0) {
+      return;
+    }
+
+    const token = ++renderTokenRef.current;
+    if (isNativeCanvasActive()) {
+      dispatchGpuRender(token, brushSettings, activeColor, strokesToRender);
+    } else {
+      renderScratchpadStrokes2D(bCtx, base.width, base.height, strokesToRender, brushSettings, activeColor);
+      clearDraftIfIdle();
+    }
+  }, [
+    brushSettings,
+    activeColor,
+    livePreview,
+    showSampleStroke,
+    strokeCount,
+    renderRevision,
+    dispatchGpuRender,
+    clearDraftIfIdle,
+  ]);
+
   const clearScratchpad = useCallback(() => {
+    renderTokenRef.current += 1;
+    gpuPendingRef.current = null;
+    strokesRef.current = [];
+    showSampleStrokeRef.current = false;
+    setStrokeCount(0);
+    setShowSampleStroke(false);
     const base = baseCanvasRef.current;
     const draft = draftCanvasRef.current;
     base?.getContext('2d')?.clearRect(0, 0, base.width, base.height);
     draft?.getContext('2d')?.clearRect(0, 0, draft.width, draft.height);
   }, []);
 
-  const toCanvasPoint = (e: React.PointerEvent<HTMLCanvasElement>): Point => {
+  const restoreSampleStroke = useCallback(() => {
+    renderTokenRef.current += 1;
+    gpuPendingRef.current = null;
+    strokesRef.current = [];
+    showSampleStrokeRef.current = true;
+    setStrokeCount(0);
+    setShowSampleStroke(true);
+    setRenderRevision((r) => r + 1);
+  }, []);
+
+  const extractSamplePoint = (
+    e: PointerEvent | React.PointerEvent<HTMLCanvasElement>
+  ): ScratchpadSamplePoint => {
     const canvas = draftCanvasRef.current!;
     const rect = canvas.getBoundingClientRect();
     const scaleX = canvas.width / Math.max(1, rect.width);
@@ -72,119 +261,23 @@ export const BrushStudioScratchpad: React.FC<BrushStudioScratchpadProps> = ({
     const y = (e.clientY - rect.top) * scaleY;
     const pressure =
       e.pointerType === 'mouse' ? 0.72 : Math.max(0.05, Math.min(1, e.pressure || 0.5));
-    const minFactor = brushSettings.minSizeFactor ?? 0.25;
-    const baseSize = Math.min(110, Math.max(2, brushSettings.size || 24));
-    const width =
-      brushSettings.usePressure !== false
-        ? baseSize * (minFactor + (1 - minFactor) * pressure)
-        : baseSize;
     return {
       x,
       y,
       pressure,
-      width,
       tiltX: e.tiltX ?? 0,
       tiltY: e.tiltY ?? 0,
       twist: e.twist ?? 0,
-      timestamp: e.timeStamp,
+      timestampMs: e.timeStamp || performance.now(),
     };
   };
 
-  const nextRand = () => {
-    const s = sessionRef.current;
-    s.randState = (Math.imul(s.randState, 1664525) + 1013904223) >>> 0;
-    return s.randState / 4294967296;
-  };
-
-  const stampSegment = (ctx: CanvasRenderingContext2D, p0: Point, p1: Point) => {
-    const naturalMode = isNaturalPaintBrush(brushSettings);
-    const isSpray = Boolean(brushSettings.spray?.enabled);
-    const flow = Math.max(0.08, Math.min(1, brushSettings.flow ?? 1.0));
-    const hardness = Math.max(0.05, Math.min(1, brushSettings.hardness ?? 0.9));
-    const tipImg = brushSettings.customTipImage;
-
-    ctx.save();
-    ctx.fillStyle = activeColor;
-    ctx.strokeStyle = activeColor;
-    ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
-
-    const dist = Math.hypot(p1.x - p0.x, p1.y - p0.y);
-    if (isSpray) {
-      const steps = Math.max(1, Math.ceil(dist / Math.max(4, p1.width * 0.25)));
-      const particles = Math.max(3, Math.min(14, Math.round((brushSettings.spray?.density ?? 3) * 2)));
-      ctx.globalAlpha = flow * 0.7;
-      for (let i = 0; i <= steps; i++) {
-        const t = steps > 0 ? i / steps : 1;
-        const cx = p0.x + (p1.x - p0.x) * t;
-        const cy = p0.y + (p1.y - p0.y) * t;
-        const rad = Math.max(2, (p0.width + (p1.width - p0.width) * t) * 0.55);
-        for (let j = 0; j < particles; j++) {
-          const ang = nextRand() * Math.PI * 2;
-          const r = Math.sqrt(nextRand()) * rad;
-          const pr = Math.max(0.8, (brushSettings.spray?.particleSize ?? 3) * 0.35 * (0.4 + nextRand()));
-          ctx.beginPath();
-          ctx.arc(cx + Math.cos(ang) * r, cy + Math.sin(ang) * r, pr, 0, Math.PI * 2);
-          ctx.fill();
-        }
-      }
-      ctx.restore();
-      return;
-    }
-
-    if (naturalMode) {
-      const strands = Math.max(6, Math.min(18, Math.round((brushSettings.bristle?.count ?? 20) * 0.5)));
-      const dx = p1.x - p0.x;
-      const dy = p1.y - p0.y;
-      const len = Math.hypot(dx, dy) || 1;
-      const nx = -dy / len;
-      const ny = dx / len;
-      const avgW = (p0.width + p1.width) * 0.5;
-      for (let b = 0; b < strands; b++) {
-        const frac = strands > 1 ? (b / (strands - 1)) * 2 - 1 : 0;
-        const off = frac * avgW * 0.44;
-        ctx.globalAlpha = flow * (0.42 + 0.45 * (1 - Math.abs(frac) * 0.4));
-        ctx.lineWidth = Math.max(1.0, (avgW / strands) * 1.35);
-        ctx.beginPath();
-        ctx.moveTo(p0.x + nx * off, p0.y + ny * off);
-        ctx.lineTo(p1.x + nx * off, p1.y + ny * off);
-        ctx.stroke();
-      }
-      ctx.restore();
-      return;
-    }
-
-    if (tipImg && tipImg.complete && (tipImg.naturalWidth || tipImg.width) > 0) {
-      const sp = Math.max(1.5, Math.max(p0.width, p1.width) * Math.max(0.06, brushSettings.spacing ?? 0.12));
-      const steps = Math.max(1, Math.ceil(dist / sp));
-      ctx.globalAlpha = flow;
-      for (let i = 0; i <= steps; i++) {
-        const t = steps > 0 ? i / steps : 1;
-        const x = p0.x + (p1.x - p0.x) * t;
-        const y = p0.y + (p1.y - p0.y) * t;
-        const w = p0.width + (p1.width - p0.width) * t;
-        ctx.drawImage(tipImg, x - w * 0.5, y - w * 0.5, w, w);
-      }
-      ctx.restore();
-      return;
-    }
-
-    const avgW = Math.max(1, (p0.width + p1.width) * 0.5);
-    if (hardness < 0.75) {
-      ctx.globalAlpha = flow * 0.32;
-      ctx.lineWidth = avgW * 1.25;
-      ctx.beginPath();
-      ctx.moveTo(p0.x, p0.y);
-      ctx.lineTo(p1.x, p1.y);
-      ctx.stroke();
-    }
-    ctx.globalAlpha = flow;
-    ctx.lineWidth = avgW;
-    ctx.beginPath();
-    ctx.moveTo(p0.x, p0.y);
-    ctx.lineTo(p1.x, p1.y);
-    ctx.stroke();
-    ctx.restore();
+  const repaintActiveDraft = (stroke: RecordedScratchpadStroke) => {
+    const draft = draftCanvasRef.current;
+    const dCtx = draft?.getContext('2d');
+    if (!draft || !dCtx) return;
+    dCtx.clearRect(0, 0, draft.width, draft.height);
+    renderSingleScratchpadStroke2D(dCtx, stroke, brushSettings, activeColor);
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -195,54 +288,107 @@ export const BrushStudioScratchpad: React.FC<BrushStudioScratchpadProps> = ({
     const dCtx = draft.getContext('2d');
     if (!dCtx) return;
 
-    draft.setPointerCapture(e.pointerId);
-    dCtx.clearRect(0, 0, draft.width, draft.height);
-    const pt = toCanvasPoint(e);
-    sessionRef.current.drawing = true;
-    sessionRef.current.pointerId = e.pointerId;
-    sessionRef.current.lastPoint = pt;
-    stampSegment(dCtx, pt, { ...pt, x: pt.x + 0.1, y: pt.y + 0.1 });
+    try {
+      draft.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore synthetic pointer capture errors in tests
+    }
+
+    // Clear the starter sample stroke from base canvas the moment the user starts drawing
+    let clearedSample = false;
+    if (strokesRef.current.length === 0 && showSampleStrokeRef.current) {
+      clearedSample = true;
+      showSampleStrokeRef.current = false;
+      setShowSampleStroke(false);
+      const base = baseCanvasRef.current;
+      base?.getContext('2d')?.clearRect(0, 0, base.width, base.height);
+    }
+
+    const pt = extractSamplePoint(e);
+    const id = nextStrokeIdRef.current++;
+    const stroke: RecordedScratchpadStroke = {
+      id,
+      points: [pt],
+      color: activeColor,
+      followActiveColor: useActiveColor,
+      seed: ((id * 2654435761) ^ 0x2468ace1) >>> 0,
+    };
+
+    sessionRef.current = {
+      drawing: true,
+      pointerId: e.pointerId,
+      activeStroke: stroke,
+      clearedSampleOnDown: clearedSample,
+    };
+
+    repaintActiveDraft(stroke);
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const s = sessionRef.current;
-    if (!s.drawing || e.pointerId !== s.pointerId) return;
-    const draft = draftCanvasRef.current;
-    const dCtx = draft?.getContext('2d');
-    if (!draft || !dCtx || !s.lastPoint) return;
+    if (!s.drawing || e.pointerId !== s.pointerId || !s.activeStroke) return;
 
-    const pt = toCanvasPoint(e);
-    stampSegment(dCtx, s.lastPoint, pt);
-    s.lastPoint = pt;
+    const nativeEv = e.nativeEvent as PointerEvent | undefined;
+    const coalesced =
+      typeof nativeEv?.getCoalescedEvents === 'function' ? nativeEv.getCoalescedEvents() : null;
+
+    if (coalesced && coalesced.length > 0) {
+      for (const ce of coalesced) {
+        s.activeStroke.points.push(extractSamplePoint(ce));
+      }
+    } else {
+      s.activeStroke.points.push(extractSamplePoint(e));
+    }
+
+    repaintActiveDraft(s.activeStroke);
   };
 
   const finishStroke = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const s = sessionRef.current;
     if (!s.drawing || e.pointerId !== s.pointerId) return;
+    const finished = s.activeStroke;
     s.drawing = false;
     s.pointerId = -1;
-    s.lastPoint = null;
+    s.activeStroke = null;
+    s.clearedSampleOnDown = false;
 
     const base = baseCanvasRef.current;
     const draft = draftCanvasRef.current;
-    if (draft?.hasPointerCapture(e.pointerId)) {
+    if (draft?.hasPointerCapture?.(e.pointerId)) {
       try {
         draft.releasePointerCapture(e.pointerId);
       } catch {
         // Ignore release errors
       }
     }
-    if (base && draft) {
-      const bCtx = base.getContext('2d');
-      const dCtx = draft.getContext('2d');
-      if (bCtx && dCtx) {
-        bCtx.save();
-        bCtx.globalAlpha = Math.max(0.01, Math.min(1, brushSettings.opacity ?? 1.0));
-        bCtx.drawImage(draft, 0, 0);
-        bCtx.restore();
-        dCtx.clearRect(0, 0, draft.width, draft.height);
-      }
+
+    if (!finished || finished.points.length === 0) {
+      draft?.getContext('2d')?.clearRect(0, 0, draft.width, draft.height);
+      return;
     }
+
+    if (!livePreview) {
+      // Frozen comparison mode: bake stroke straight onto base canvas
+      if (base && draft) {
+        const bCtx = base.getContext('2d');
+        const dCtx = draft.getContext('2d');
+        if (bCtx && dCtx) {
+          bCtx.save();
+          bCtx.globalAlpha = Math.max(0.01, Math.min(1, brushSettings.opacity ?? 1.0));
+          bCtx.drawImage(draft, 0, 0);
+          bCtx.restore();
+          dCtx.clearRect(0, 0, draft.width, draft.height);
+        }
+      }
+      strokesRef.current = [...strokesRef.current, finished].slice(-MAX_RECORDED_STROKES);
+      setStrokeCount(strokesRef.current.length);
+      return;
+    }
+
+    // Live Preview mode: record stroke and trigger real-time replay (DX12 GPU or 2D)
+    strokesRef.current = [...strokesRef.current, finished].slice(-MAX_RECORDED_STROKES);
+    setStrokeCount(strokesRef.current.length);
+    setRenderRevision((r) => r + 1);
   };
 
   return (
@@ -250,7 +396,7 @@ export const BrushStudioScratchpad: React.FC<BrushStudioScratchpadProps> = ({
       data-testid="brush-studio-scratchpad"
       className="flex flex-col h-full bg-ui-void"
     >
-      {/* Compact Top Scratchpad Toolbar: Ink Swatches | Background Switcher | Clear */}
+      {/* Compact Top Scratchpad Toolbar: Ink Swatches | Surface | Live & Sample | Clear */}
       <div className="px-2.5 py-1.5 border-b border-ui-subtle flex items-center justify-between gap-2 bg-ui-header shrink-0">
         <div className="flex items-center gap-1.5 min-w-0">
           <button
@@ -295,6 +441,38 @@ export const BrushStudioScratchpad: React.FC<BrushStudioScratchpadProps> = ({
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            data-testid="scratchpad-live-toggle"
+            aria-pressed={livePreview}
+            onClick={() => setLivePreview((v) => !v)}
+            title={
+              livePreview
+                ? t('Live Preview ON — edits update drawn strokes in real time')
+                : t('Live Preview OFF — strokes stay frozen for comparison')
+            }
+            className={`h-6 px-2 rounded-ui-xs border text-[10px] font-medium flex items-center gap-1 cursor-pointer transition-colors ${
+              livePreview
+                ? 'bg-ui-accent-subtle border-ui-accent-border/50 text-ui-primary'
+                : 'bg-ui-control border-ui-subtle text-ui-muted hover:text-ui-secondary'
+            }`}
+          >
+            <Radio className={`w-2.5 h-2.5 ${livePreview ? 'text-ui-accent' : 'text-ui-muted'}`} />
+            <span>{t('Live')}</span>
+          </button>
+
+          {strokeCount === 0 && !showSampleStroke && (
+            <IconButton
+              size="xs"
+              variant="subtle"
+              data-testid="scratchpad-sample-btn"
+              onClick={restoreSampleStroke}
+              title={t('Show Sample S-Curve Stroke')}
+              icon={<Spline className="w-3 h-3" />}
+              label={t('Sample')}
+            />
+          )}
+
           <SegmentedControl<ScratchpadBg>
             size="xs"
             aria-label={t('Scratchpad Surface')}
@@ -353,14 +531,16 @@ export const BrushStudioScratchpad: React.FC<BrushStudioScratchpadProps> = ({
         >
           <canvas
             ref={baseCanvasRef}
-            width={560}
-            height={440}
+            data-testid="scratchpad-base-canvas"
+            width={SCRATCHPAD_W}
+            height={SCRATCHPAD_H}
             className="absolute inset-0 w-full h-full pointer-events-none"
           />
           <canvas
             ref={draftCanvasRef}
-            width={560}
-            height={440}
+            data-testid="scratchpad-draft-canvas"
+            width={SCRATCHPAD_W}
+            height={SCRATCHPAD_H}
             onPointerDown={handlePointerDown}
             onPointerMove={handlePointerMove}
             onPointerUp={finishStroke}
@@ -370,6 +550,68 @@ export const BrushStudioScratchpad: React.FC<BrushStudioScratchpadProps> = ({
           />
         </div>
       </div>
+
+      {/* Live Quick-Tune Bar (Size, Opacity, Flow) for instant visual feedback from any tab */}
+      {onPatchSettings && (
+        <div
+          data-testid="scratchpad-quick-controls"
+          className="px-3 py-1.5 bg-ui-panel border-t border-ui-subtle flex items-center gap-3 shrink-0 text-[10px]"
+        >
+          <label className="flex-1 flex items-center gap-2 min-w-0">
+            <span className="text-ui-muted shrink-0">{t('Size')}</span>
+            <input
+              type="range"
+              data-testid="scratchpad-size-slider"
+              aria-label={t('Brush Size')}
+              min={1}
+              max={200}
+              step={1}
+              value={Math.round(Math.max(1, Math.min(200, brushSettings.size ?? 14)))}
+              onChange={(e) => onPatchSettings({ size: Number(e.target.value) })}
+              className="flex-1 min-w-0 accent-[var(--ui-accent)] h-1 cursor-pointer"
+            />
+            <span className="font-ui-mono tabular-nums text-ui-secondary w-9 text-right shrink-0">
+              {Math.round(brushSettings.size ?? 14)}px
+            </span>
+          </label>
+          <div className="w-px h-3.5 bg-ui-subtle shrink-0" />
+          <label className="w-28 flex items-center gap-1.5 shrink-0">
+            <span className="text-ui-muted shrink-0">{t('Opacity')}</span>
+            <input
+              type="range"
+              data-testid="scratchpad-opacity-slider"
+              aria-label={t('Opacity')}
+              min={1}
+              max={100}
+              step={1}
+              value={Math.round(Math.max(1, Math.min(100, (brushSettings.opacity ?? 1) * 100)))}
+              onChange={(e) => onPatchSettings({ opacity: Number(e.target.value) / 100 })}
+              className="flex-1 min-w-0 accent-[var(--ui-accent)] h-1 cursor-pointer"
+            />
+            <span className="font-ui-mono tabular-nums text-ui-secondary w-7 text-right shrink-0">
+              {Math.round((brushSettings.opacity ?? 1) * 100)}%
+            </span>
+          </label>
+          <div className="w-px h-3.5 bg-ui-subtle shrink-0" />
+          <label className="w-24 flex items-center gap-1.5 shrink-0">
+            <span className="text-ui-muted shrink-0">{t('Flow')}</span>
+            <input
+              type="range"
+              data-testid="scratchpad-flow-slider"
+              aria-label={t('Flow')}
+              min={5}
+              max={100}
+              step={1}
+              value={Math.round(Math.max(5, Math.min(100, (brushSettings.flow ?? 1) * 100)))}
+              onChange={(e) => onPatchSettings({ flow: Number(e.target.value) / 100 })}
+              className="flex-1 min-w-0 accent-[var(--ui-accent)] h-1 cursor-pointer"
+            />
+            <span className="font-ui-mono tabular-nums text-ui-secondary w-7 text-right shrink-0">
+              {Math.round((brushSettings.flow ?? 1) * 100)}%
+            </span>
+          </label>
+        </div>
+      )}
 
       {/* Clean Bottom Micro-Status Readout */}
       <div className="h-6 px-3 bg-ui-header border-t border-ui-subtle flex items-center justify-between gap-2 shrink-0 text-[10px]">
