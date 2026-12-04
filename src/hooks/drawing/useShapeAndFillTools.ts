@@ -8,7 +8,6 @@ import {
   LayerItem,
   LayerTreeDelta,
   ShapeDragPreview,
-  SpeechBalloon,
   TextLayerData,
   TextSettings,
   TileDelta,
@@ -16,6 +15,9 @@ import {
 import { documentStore } from '../../utils/documentStore';
 import { computeShapeGeometry, resolveShapeFillColor } from '../../utils/shapeEngine';
 import {
+  EYEDROPPER_LOUPE_EVENT,
+  EYEDROPPER_OPTIONS_CHANGE_EVENT,
+  dispatchEyedropperLoupe,
   nativeClearToolPreview,
   nativeEncloseFillDoc,
   nativeFloodFillDoc,
@@ -31,7 +33,6 @@ import {
   type NativeFillReferMode,
   type NativeShapeParams,
 } from '../../utils/nativeEngineBridge';
-import { createDefaultSpeechBalloon } from '../../utils/balloonEngine';
 import {
   createRectFrame,
   doesCutSegmentCrossFrame,
@@ -45,6 +46,112 @@ import { extractPersistableTextStyle, normalizeTextSettings } from '../../utils/
 import { useToolStore, toolStoreActions } from '../../stores';
 import { t } from '../../i18n';
 import { PushHistoryStepFn } from './types';
+
+export type EyedropperSampleRadius = 0 | 1 | 2 | 5;
+
+export interface EyedropperSampleOptions {
+  /** `true` = sample flattened display (all visible layers); `false` = sample current active layer only. */
+  sampleAllLayers: boolean;
+  /** Averaging radius in document px: `0` = 1x1 point, `1` = 3x3 average, `2` = 5x5 average, `5` = 11x11 average. */
+  sampleRadius: EyedropperSampleRadius;
+}
+
+export interface SampleColorCallOptions {
+  clientX?: number;
+  clientY?: number;
+  immediate?: boolean;
+  sampleAllLayers?: boolean;
+  sampleRadius?: EyedropperSampleRadius;
+  currentColor?: string;
+}
+
+export const EYEDROPPER_OPTIONS_STORAGE_KEY = 'ink_studio_eyedropper_options_v1';
+export { EYEDROPPER_OPTIONS_CHANGE_EVENT };
+
+let cachedEyedropperOptions: EyedropperSampleOptions | null = null;
+let lastEyedropperStorageRaw: string | null | undefined = undefined;
+
+function sanitizeSampleRadius(raw: unknown): EyedropperSampleRadius {
+  if (raw === 1 || raw === 2 || raw === 5) return raw;
+  return 0;
+}
+
+export function sanitizeEyedropperOptions(
+  raw: unknown,
+  fallback: EyedropperSampleOptions = { sampleAllLayers: true, sampleRadius: 0 }
+): EyedropperSampleOptions {
+  if (!raw || typeof raw !== 'object') return { ...fallback };
+  const src = raw as Partial<EyedropperSampleOptions>;
+  return {
+    sampleAllLayers:
+      typeof src.sampleAllLayers === 'boolean' ? src.sampleAllLayers : fallback.sampleAllLayers,
+    sampleRadius:
+      src.sampleRadius !== undefined
+        ? sanitizeSampleRadius(src.sampleRadius)
+        : fallback.sampleRadius,
+  };
+}
+
+export function getEyedropperOptions(): EyedropperSampleOptions {
+  const defaults: EyedropperSampleOptions = { sampleAllLayers: true, sampleRadius: 0 };
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const raw = localStorage.getItem(EYEDROPPER_OPTIONS_STORAGE_KEY);
+      if (raw === lastEyedropperStorageRaw && cachedEyedropperOptions) {
+        return { ...cachedEyedropperOptions };
+      }
+      lastEyedropperStorageRaw = raw;
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<EyedropperSampleOptions>;
+        cachedEyedropperOptions = sanitizeEyedropperOptions(parsed, defaults);
+        return { ...cachedEyedropperOptions };
+      }
+      if (cachedEyedropperOptions) {
+        return { ...cachedEyedropperOptions };
+      }
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  if (cachedEyedropperOptions) return { ...cachedEyedropperOptions };
+  cachedEyedropperOptions = defaults;
+  return { ...defaults };
+}
+
+function applyEyedropperOptions(
+  patch: Partial<EyedropperSampleOptions>,
+  persistToStorage: boolean
+): EyedropperSampleOptions {
+  const prev = getEyedropperOptions();
+  const next = sanitizeEyedropperOptions(patch, prev);
+  cachedEyedropperOptions = next;
+  if (persistToStorage) {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        const serialized = JSON.stringify(next);
+        lastEyedropperStorageRaw = serialized;
+        localStorage.setItem(EYEDROPPER_OPTIONS_STORAGE_KEY, serialized);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }
+  return { ...next };
+}
+
+export function setEyedropperOptions(
+  patch: Partial<EyedropperSampleOptions>
+): EyedropperSampleOptions {
+  const next = applyEyedropperOptions(patch, true);
+  if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+    window.dispatchEvent(
+      new CustomEvent<EyedropperSampleOptions>(EYEDROPPER_OPTIONS_CHANGE_EVENT, {
+        detail: { ...next },
+      })
+    );
+  }
+  return next;
+}
 
 export interface TextPlacementSession {
   x: number;
@@ -88,7 +195,6 @@ export interface UseShapeAndFillToolsParams {
   getCanvasCoords: (e: React.PointerEvent<HTMLElement> | PointerEvent) => { x: number; y: number };
   setActiveLayerId: (id: string) => void;
   upsertTextLayer: (textData: TextLayerData, editingLayerId?: string | null) => LayerItem;
-  upsertBalloonLayer: (balloonData: SpeechBalloon, editingLayerId?: string | null) => LayerItem;
   createFrameFolder: (
     frames: ComicFrame[],
     customName?: string,
@@ -111,19 +217,19 @@ export interface UseShapeAndFillToolsResult {
   textSession: TextPlacementSession | null;
   setTextSession: React.Dispatch<React.SetStateAction<TextPlacementSession | null>>;
   textDragPreview: TextDragPreview | null;
-  activeBalloon: SpeechBalloon | null;
-  setActiveBalloon: React.Dispatch<React.SetStateAction<SpeechBalloon | null>>;
   frameDragPreview: FrameDragPreview | null;
   shapeDragPreview: ShapeDragPreview | null;
   lassoFillPreview: LassoFillPreview | null;
   openLayerForEditing: (layer: LayerItem) => boolean;
   isPipetteSamplingRef: React.MutableRefObject<boolean>;
-  handleSampleColor: (pt: { x: number; y: number }, commit?: boolean) => void;
+  handleSampleColor: (
+    pt: { x: number; y: number },
+    commit?: boolean,
+    opts?: SampleColorCallOptions
+  ) => void;
   handleConfirmText: () => void;
   handleCancelText: () => void;
   handleDeleteText: () => void;
-  handleConfirmBalloon: () => void;
-  handleDeleteBalloon: () => void;
   handleShapeFillPointerDown: (
     e: React.PointerEvent<HTMLElement>,
     pt: { x: number; y: number }
@@ -195,7 +301,6 @@ export function useShapeAndFillTools({
   getCanvasCoords,
   setActiveLayerId,
   upsertTextLayer,
-  upsertBalloonLayer,
   createFrameFolder,
   divideFrameFolder,
   deleteLayer,
@@ -205,8 +310,6 @@ export function useShapeAndFillTools({
 }: UseShapeAndFillToolsParams): UseShapeAndFillToolsResult {
   const [textSession, setTextSession] = useState<TextPlacementSession | null>(null);
   const [textDragPreview, setTextDragPreview] = useState<TextDragPreview | null>(null);
-  const [activeBalloon, setActiveBalloon] = useState<SpeechBalloon | null>(null);
-  const [editingBalloonLayerId, setEditingBalloonLayerId] = useState<string | null>(null);
   const [frameDragPreview, setFrameDragPreview] = useState<FrameDragPreview | null>(null);
   const [shapeDragPreview, setShapeDragPreview] = useState<ShapeDragPreview | null>(null);
   const [lassoFillPreview, setLassoFillPreview] = useState<LassoFillPreview | null>(null);
@@ -218,6 +321,17 @@ export function useShapeAndFillTools({
   const textDragRef = useRef<{ start: { x: number; y: number }; end: { x: number; y: number } } | null>(null);
 
   const isPipetteSamplingRef = useRef<boolean>(false);
+  const activePipettePointerIdRef = useRef<number | null>(null);
+  const eyedropperSeqRef = useRef<number>(0);
+  const eyedropperRafRef = useRef<number | null>(null);
+  const eyedropperPendingRef = useRef<{
+    pt: { x: number; y: number };
+    commit: boolean;
+    opts?: SampleColorCallOptions;
+  } | null>(null);
+  const eyedropperInitialColorRef = useRef<string>('#000000');
+  const activeLayerIdRef = useRef<string>(activeLayerId);
+  activeLayerIdRef.current = activeLayerId;
   const lassoFillPointsRef = useRef<Array<{ x: number; y: number }>>([]);
   const activeSmartFillModeRef = useRef<'lasso' | 'enclose-and-fill' | 'paint-unfilled' | null>(null);
   const frameStartRef = useRef<{ x: number; y: number } | null>(null);
@@ -370,8 +484,6 @@ export function useShapeAndFillTools({
       }
       if (layer.type === 'text' && layer.textData) {
         setActiveLayerId(layer.id);
-        setActiveBalloon(null);
-        setEditingBalloonLayerId(null);
         const td = layer.textData;
         const normalized = normalizeTextSettings(td);
         toolStoreActions.updateTextSettings(extractPersistableTextStyle(normalized));
@@ -381,13 +493,6 @@ export function useShapeAndFillTools({
           editingLayerId: layer.id,
           settings: normalized,
         });
-        return true;
-      }
-      if (layer.type === 'balloon' && layer.balloonData) {
-        setActiveLayerId(layer.id);
-        setTextSession(null);
-        setEditingBalloonLayerId(layer.id);
-        setActiveBalloon(JSON.parse(JSON.stringify(layer.balloonData)));
         return true;
       }
       return false;
@@ -415,6 +520,23 @@ export function useShapeAndFillTools({
     const unsub = useToolStore.subscribe(() => {
       const state = useToolStore.getState();
       const curTool = state.tool;
+      if (prevTool === 'pipette' && curTool !== 'pipette' && isPipetteSamplingRef.current) {
+        isPipetteSamplingRef.current = false;
+        activePipettePointerIdRef.current = null;
+        eyedropperSeqRef.current += 1;
+        eyedropperPendingRef.current = null;
+        if (eyedropperRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(eyedropperRafRef.current);
+          eyedropperRafRef.current = null;
+        }
+        dispatchEyedropperLoupe({
+          active: false,
+          x: 0,
+          y: 0,
+          sampledColor: state.primaryColor,
+          currentColor: eyedropperInitialColorRef.current,
+        });
+      }
       if (prevTool === 'liquify' && curTool !== 'liquify' && isLiquifyingRef.current) {
         isLiquifyingRef.current = false;
         if (liquifyRafIdRef.current) {
@@ -458,6 +580,23 @@ export function useShapeAndFillTools({
     });
     return () => {
       unsub();
+      if (eyedropperRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(eyedropperRafRef.current);
+        eyedropperRafRef.current = null;
+      }
+      eyedropperPendingRef.current = null;
+      if (isPipetteSamplingRef.current) {
+        isPipetteSamplingRef.current = false;
+        activePipettePointerIdRef.current = null;
+        eyedropperSeqRef.current += 1;
+        dispatchEyedropperLoupe({
+          active: false,
+          x: 0,
+          y: 0,
+          sampledColor: useToolStore.getState().primaryColor,
+          currentColor: eyedropperInitialColorRef.current,
+        });
+      }
       if (liquifyRafIdRef.current) {
         cancelAnimationFrame(liquifyRafIdRef.current);
         liquifyRafIdRef.current = null;
@@ -471,24 +610,116 @@ export function useShapeAndFillTools({
     };
   }, [commitTextSession]);
 
-  // Instant <0.1 ms native Rust Eyedropper / Pipette directly on sparse tile grid
-  const handleSampleColor = useCallback(
-    (pt: { x: number; y: number }, commit = true) => {
+  // Track live loupe visibility across BOTH pipette tool & modifier/long-press eyedropper (#24.3)
+  // so stale in-flight `!commit` nativePickColor IPCs never re-open a dismissed loupe.
+  const loupeActiveRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleLoupeEvent = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ active?: boolean }>).detail;
+      loupeActiveRef.current = Boolean(detail?.active);
+    };
+    const handleEyedropperOptionsChange = (ev: Event) => {
+      const detail = (ev as CustomEvent<Partial<EyedropperSampleOptions>>).detail;
+      if (detail && typeof detail === 'object') {
+        applyEyedropperOptions(detail, true);
+      } else {
+        lastEyedropperStorageRaw = undefined;
+        getEyedropperOptions();
+      }
+    };
+    const handleStorageChange = (ev: StorageEvent) => {
+      if (ev.key === EYEDROPPER_OPTIONS_STORAGE_KEY) {
+        lastEyedropperStorageRaw = undefined;
+        getEyedropperOptions();
+      }
+    };
+    window.addEventListener(EYEDROPPER_LOUPE_EVENT, handleLoupeEvent);
+    window.addEventListener(EYEDROPPER_OPTIONS_CHANGE_EVENT, handleEyedropperOptionsChange);
+    window.addEventListener('ink:eyedropper-options-changed', handleEyedropperOptionsChange);
+    window.addEventListener('storage', handleStorageChange);
+    return () => {
+      window.removeEventListener(EYEDROPPER_LOUPE_EVENT, handleLoupeEvent);
+      window.removeEventListener(EYEDROPPER_OPTIONS_CHANGE_EVENT, handleEyedropperOptionsChange);
+      window.removeEventListener('ink:eyedropper-options-changed', handleEyedropperOptionsChange);
+      window.removeEventListener('storage', handleStorageChange);
+      loupeActiveRef.current = false;
+    };
+  }, []);
+
+  // Sequenced, rAF-throttled native Rust Eyedropper / Pipette with layer-scope & averaging support (#5.8)
+  const executeSampleColor = useCallback(
+    (pt: { x: number; y: number }, commit: boolean, opts?: SampleColorCallOptions) => {
+      const reqSeq = ++eyedropperSeqRef.current;
       const docId = documentStore.getActiveDocumentId();
+      const storedOpts = getEyedropperOptions();
+      const sampleAllLayers = opts?.sampleAllLayers ?? storedOpts.sampleAllLayers;
+      const sampleRadius = opts?.sampleRadius ?? storedOpts.sampleRadius;
+      const targetLayerId = sampleAllLayers ? null : activeLayerIdRef.current || null;
+      const compareColor = opts?.currentColor ?? eyedropperInitialColorRef.current;
+
       void nativePickColor({
         x: Math.floor(pt.x),
         y: Math.floor(pt.y),
-        sampleAllLayers: true,
+        sampleAllLayers,
+        layerId: targetLayerId,
+        sampleRadius,
         docId,
       })
         .then((picked) => {
+          // Latest-wins monotonic guard: discard out-of-order / post-dismissal IPC responses
+          if (reqSeq !== eyedropperSeqRef.current) return;
           if (picked?.hex) {
-            toolStoreActions.setPrimaryColor(picked.hex, commit, colorMode);
+            if (commit || loupeActiveRef.current) {
+              toolStoreActions.setPrimaryColor(picked.hex, commit, colorMode);
+            }
+            if (
+              !commit &&
+              loupeActiveRef.current &&
+              typeof opts?.clientX === 'number' &&
+              typeof opts?.clientY === 'number'
+            ) {
+              dispatchEyedropperLoupe({
+                active: true,
+                x: opts.clientX,
+                y: opts.clientY,
+                sampledColor: picked.hex,
+                currentColor: compareColor,
+              });
+            }
           }
         })
         .catch(() => {});
     },
     [colorMode]
+  );
+
+  const handleSampleColor = useCallback(
+    (pt: { x: number; y: number }, commit = true, opts?: SampleColorCallOptions) => {
+      if (commit || opts?.immediate || typeof requestAnimationFrame !== 'function') {
+        if (eyedropperRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(eyedropperRafRef.current);
+          eyedropperRafRef.current = null;
+        }
+        eyedropperPendingRef.current = null;
+        executeSampleColor(pt, commit, opts);
+        return;
+      }
+
+      eyedropperPendingRef.current = { pt, commit: false, opts };
+      if (eyedropperRafRef.current === null) {
+        eyedropperRafRef.current = requestAnimationFrame(() => {
+          eyedropperRafRef.current = null;
+          const pending = eyedropperPendingRef.current;
+          eyedropperPendingRef.current = null;
+          if (pending) {
+            executeSampleColor(pending.pt, pending.commit, pending.opts);
+          }
+        });
+      }
+    },
+    [executeSampleColor]
   );
 
   const handleConfirmText = useCallback(() => {
@@ -507,21 +738,6 @@ export function useShapeAndFillTools({
     }
     setTextSession(null);
   }, [deleteLayer]);
-
-  const handleConfirmBalloon = useCallback(() => {
-    if (!activeBalloon) return;
-    upsertBalloonLayer(activeBalloon, editingBalloonLayerId);
-    setActiveBalloon(null);
-    setEditingBalloonLayerId(null);
-  }, [activeBalloon, editingBalloonLayerId, upsertBalloonLayer]);
-
-  const handleDeleteBalloon = useCallback(() => {
-    if (editingBalloonLayerId && deleteLayer) {
-      deleteLayer(editingBalloonLayerId);
-    }
-    setActiveBalloon(null);
-    setEditingBalloonLayerId(null);
-  }, [editingBalloonLayerId, deleteLayer]);
 
   const queueLiquifyStep = useCallback(
     (from: { x: number; y: number }, to: { x: number; y: number }, pressure: number) => {
@@ -569,7 +785,6 @@ export function useShapeAndFillTools({
         tool,
         primaryColor,
         fillSettings,
-        balloonSettings,
         liquifySettings,
         shapeSettings,
       } = useToolStore.getState();
@@ -581,8 +796,22 @@ export function useShapeAndFillTools({
         } catch {
           // Ignore
         }
+        activePipettePointerIdRef.current = e.pointerId;
         isPipetteSamplingRef.current = true;
-        handleSampleColor(pt, false);
+        eyedropperInitialColorRef.current = primaryColor;
+        dispatchEyedropperLoupe({
+          active: true,
+          x: e.clientX,
+          y: e.clientY,
+          sampledColor: primaryColor,
+          currentColor: primaryColor,
+        });
+        handleSampleColor(pt, false, {
+          clientX: e.clientX,
+          clientY: e.clientY,
+          immediate: true,
+          currentColor: primaryColor,
+        });
         return true;
       }
 
@@ -782,7 +1011,7 @@ export function useShapeAndFillTools({
         if (hit) {
           openLayerForEditing(hit);
         } else {
-          showToast?.(t('Click a Text or Speech Balloon layer to edit'));
+          showToast?.(t('Click a Text layer to edit'));
         }
         return true;
       }
@@ -803,8 +1032,6 @@ export function useShapeAndFillTools({
           return true;
         }
 
-        setActiveBalloon(null);
-        setEditingBalloonLayerId(null);
         try {
           (e.currentTarget as HTMLElement)?.setPointerCapture?.(e.pointerId);
         } catch {
@@ -812,34 +1039,6 @@ export function useShapeAndFillTools({
         }
         textDragRef.current = { start: pt, end: pt };
         setTextDragPreview(null);
-        return true;
-      }
-
-      if (tool === 'balloon') {
-        e.preventDefault();
-        const hitBalloon = hitTestEditableVectorLayer(
-          layers,
-          pt,
-          isLayerEffectivelyVisible,
-          'balloon'
-        );
-        if (hitBalloon && openLayerForEditing(hitBalloon)) {
-          return true;
-        }
-        setTextSession(null);
-        const newBalloon = createDefaultSpeechBalloon(
-          Math.round(pt.x - 100),
-          Math.round(pt.y - 70),
-          200,
-          140,
-          balloonSettings.shape
-        );
-        newBalloon.strokeWidth = balloonSettings.strokeWidth;
-        newBalloon.strokeColor = primaryColor || '#000000';
-        newBalloon.fillColor = balloonSettings.fillColor || '#ffffff';
-        newBalloon.vertical = balloonSettings.vertical;
-        setEditingBalloonLayerId(null);
-        setActiveBalloon(newBalloon);
         return true;
       }
 
@@ -870,8 +1069,24 @@ export function useShapeAndFillTools({
       const { tool, fillSettings, shapeSettings } = useToolStore.getState();
 
       if (tool === 'pipette') {
-        if (isPipetteSamplingRef.current) {
-          handleSampleColor(getCanvasCoords(e), false);
+        if (
+          isPipetteSamplingRef.current &&
+          (activePipettePointerIdRef.current === null ||
+            activePipettePointerIdRef.current === e.pointerId)
+        ) {
+          const curPrimary = useToolStore.getState().primaryColor;
+          dispatchEyedropperLoupe({
+            active: true,
+            x: e.clientX,
+            y: e.clientY,
+            sampledColor: curPrimary,
+            currentColor: eyedropperInitialColorRef.current,
+          });
+          handleSampleColor(getCanvasCoords(e), false, {
+            clientX: e.clientX,
+            clientY: e.clientY,
+            currentColor: eyedropperInitialColorRef.current,
+          });
         }
         return true;
       }
@@ -977,15 +1192,45 @@ export function useShapeAndFillTools({
         shapeSettings,
       } = useToolStore.getState();
 
+      const isCancel = e.type === 'pointercancel' || e.type === 'lostpointercapture';
+
       if (tool === 'pipette') {
+        if (
+          activePipettePointerIdRef.current !== null &&
+          e.pointerId !== activePipettePointerIdRef.current
+        ) {
+          return true;
+        }
         try {
           (e.target as HTMLElement).releasePointerCapture(e.pointerId);
         } catch {
           // Ignore
         }
+        activePipettePointerIdRef.current = null;
         if (isPipetteSamplingRef.current) {
           isPipetteSamplingRef.current = false;
-          handleSampleColor(pt, true);
+          if (isCancel) {
+            eyedropperSeqRef.current += 1;
+            eyedropperPendingRef.current = null;
+            if (eyedropperRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+              cancelAnimationFrame(eyedropperRafRef.current);
+              eyedropperRafRef.current = null;
+            }
+          } else {
+            handleSampleColor(pt, true, {
+              clientX: e.clientX,
+              clientY: e.clientY,
+              immediate: true,
+              currentColor: eyedropperInitialColorRef.current,
+            });
+          }
+          dispatchEyedropperLoupe({
+            active: false,
+            x: e.clientX,
+            y: e.clientY,
+            sampledColor: useToolStore.getState().primaryColor,
+            currentColor: eyedropperInitialColorRef.current,
+          });
         }
         return true;
       }
@@ -999,7 +1244,7 @@ export function useShapeAndFillTools({
         const drag = shapeDragRef.current;
         shapeDragRef.current = null;
         setShapeDragPreview(null);
-        if (!drag) {
+        if (isCancel || !drag) {
           void nativeClearToolPreview();
           return true;
         }
@@ -1054,17 +1299,23 @@ export function useShapeAndFillTools({
           isLiquifyingRef.current = false;
           prevLiquifyPointRef.current = null;
           liquifyLastPointerPosRef.current = null;
-          const docId = documentStore.getActiveDocumentId();
-          liquifyChainRef.current = liquifyChainRef.current
-            .then(() => nativeLiquifyCommit(docId))
-            .then((res) => {
-              if (res?.layerIds?.length) {
-                for (const lid of res.layerIds) {
-                  updateLayerThumbnail(lid, true);
+          if (isCancel) {
+            liquifyChainRef.current = liquifyChainRef.current
+              .then(() => nativeLiquifyCancel())
+              .catch(() => {});
+          } else {
+            const docId = documentStore.getActiveDocumentId();
+            liquifyChainRef.current = liquifyChainRef.current
+              .then(() => nativeLiquifyCommit(docId))
+              .then((res) => {
+                if (res?.layerIds?.length) {
+                  for (const lid of res.layerIds) {
+                    updateLayerThumbnail(lid, true);
+                  }
                 }
-              }
-            })
-            .catch(() => {});
+              })
+              .catch(() => {});
+          }
         }
         return true;
       }
@@ -1086,6 +1337,9 @@ export function useShapeAndFillTools({
         lassoFillPointsRef.current = [];
         activeSmartFillModeRef.current = null;
         setLassoFillPreview(null);
+        if (isCancel) {
+          return true;
+        }
         if (activeMethod !== 'paint-unfilled' && pts.length < 3) {
           return true;
         }
@@ -1175,6 +1429,9 @@ export function useShapeAndFillTools({
         const s = frameStartRef.current;
         frameStartRef.current = null;
         setFrameDragPreview(null);
+        if (isCancel) {
+          return true;
+        }
         const mode = frameSettings.mode ?? 'create';
         const dpi = dimensions.dpi ?? 600;
 
@@ -1285,6 +1542,9 @@ export function useShapeAndFillTools({
         const drag = textDragRef.current;
         textDragRef.current = null;
         setTextDragPreview(null);
+        if (isCancel) {
+          return true;
+        }
 
         const latestTextSettings = useToolStore.getState().textSettings;
         const dragW = Math.abs(pt.x - drag.start.x);
@@ -1329,8 +1589,6 @@ export function useShapeAndFillTools({
     textSession,
     setTextSession,
     textDragPreview,
-    activeBalloon,
-    setActiveBalloon,
     frameDragPreview,
     shapeDragPreview,
     lassoFillPreview,
@@ -1340,8 +1598,6 @@ export function useShapeAndFillTools({
     handleConfirmText,
     handleCancelText,
     handleDeleteText,
-    handleConfirmBalloon,
-    handleDeleteBalloon,
     handleShapeFillPointerDown,
     handleShapeFillPointerMove,
     handleShapeFillPointerUp,

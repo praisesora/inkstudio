@@ -4,6 +4,7 @@ import { isBackgroundLayerId } from './drawing/types';
 import { CanvasNavigationHandle } from './useCanvasNavigation';
 import {
   selectIsAnyModalOpen,
+  uiStoreActions,
   useDocumentStore,
   useToolStore,
   useUiStore,
@@ -15,32 +16,66 @@ import {
   INTERFACE_SCALE_APPLIED_EVENT,
 } from '../utils/interfaceScale';
 import {
+  CURSOR_PRO_OPTIONS_CHANGE_EVENT,
+  CURSOR_PRO_OPTIONS_STORAGE_KEY,
+  OCCLUDERS_DIRTY_EVENT,
+  STABILIZER_MODE_CHANGE_EVENT,
+  STABILIZER_MODE_STORAGE_KEY,
+  SYMMETRY_RULER_CHANGE_EVENT,
+  SYMMETRY_RULER_STORAGE_KEY,
   canNativeEngineHandleBrush,
   classifyNativeTool,
   clearNativeCanvas,
+  clearUploadedBrushTextureCache,
+  extractNativeModifierKeyBindings,
+  fnv1aHashHex,
   initNativeEngineBridge,
   isNativeCanvasActive,
   isNativeStrokeTool,
+  loadCursorProOptions,
+  loadStabilizerModeConfig,
+  loadSymmetryRulerPref,
+  NativeCursorProOptions,
+  NativeStabilizerModeConfig,
+  NativeSymmetryRulerConfig,
   NativeUiRect,
   NativeWheelNavMode,
   parseCssColorToRgba,
+  sanitizeCursorProOptions,
+  sanitizeStabilizerModeConfig,
+  sanitizeSymmetryRulerPref,
   setNativeAppearance,
   setNativeCamera,
   setNativeCursor,
+  setNativeCursorProOptions,
+  setNativeCursorShape,
   setNativeDocument,
   setNativeMaskMode,
   setNativeOccludedRects,
   setNativePolicy,
   setNativePressureCurve,
   setNativeRulers,
+  setNativeStabilizerMode,
+  setNativeSymmetryRuler,
   setNativeViewport,
   subscribeNativeCamera,
   subscribeNativeCanvasActive,
+  subscribeNativeDeviceRecovered,
   subscribeNativePointerStat,
+  subscribeNativeStrokeCommitted,
   subscribeNativeViewportInvalidated,
   syncNativeFullBrushConfig,
+  toDocSpaceSymmetryRuler,
 } from '../utils/nativeEngineBridge';
 import { recoveryService } from '../services/recoveryService';
+import {
+  getBrushTipCursorShape,
+  resolveBrushTipDataUrl,
+  resolveBrushTipImage,
+  TipCursorShape,
+} from '../utils/brushOutline';
+import { preloadTipImage } from '../utils/brushStorage';
+import { resolveBrushCursorRotationSpec } from '../components/canvasArea/types';
 
 export interface UseNativeEngineViewportParams {
   viewportRef: React.RefObject<HTMLDivElement | null>;
@@ -70,6 +105,17 @@ export interface UseNativeEngineViewportParams {
   flipY: boolean;
 }
 
+const FOCUS_HUD_TESTIDS = new Set([
+  'focus-exit-cluster',
+  'focus-tool-rail',
+  'focus-brush-sliders-hud',
+  'focus-quick-action-dock',
+  'focus-color-card',
+  'focus-view-state-indicators',
+  'focus-hud-settings-popover',
+  'focus-quick-action-customize-popover',
+]);
+
 const OCCLUDER_SELECTOR = [
   '[data-native-occluder="true"]',
   '[role="dialog"]',
@@ -82,6 +128,13 @@ const OCCLUDER_SELECTOR = [
   '[data-testid="collab-room-overlay"]',
   '[data-testid="collab-follow-banner"]',
   '[data-testid^="focus-hud"]',
+  '[data-testid="focus-exit-cluster"]',
+  '[data-testid="focus-tool-rail"]',
+  '[data-testid="focus-brush-sliders-hud"]',
+  '[data-testid="focus-quick-action-dock"]',
+  '[data-testid="focus-color-card"]',
+  '[data-testid="focus-view-state-indicators"]',
+  '[data-testid="focus-quick-action-customize-popover"]',
   '[data-testid*="popover"]',
   '[data-testid*="modal"]',
   '[data-testid*="context-menu"]',
@@ -170,6 +223,7 @@ function matchesOccluderElement(el: Element): boolean {
     tid === 'collab-room-overlay' ||
     tid === 'collab-follow-banner' ||
     tid.startsWith('focus-hud') ||
+    FOCUS_HUD_TESTIDS.has(tid) ||
     tid.includes('popover') ||
     tid.includes('modal') ||
     tid.includes('context-menu') ||
@@ -301,11 +355,213 @@ export function computePhysicalPixelRect(
   };
 }
 
-function isEditableElement(el: Element | null): boolean {
+const NON_TEXT_INPUT_TYPES = new Set([
+  'range',
+  'checkbox',
+  'radio',
+  'color',
+  'button',
+  'submit',
+  'reset',
+  'file',
+  'image',
+]);
+
+/**
+ * Returns `true` ONLY when `el` is an actively editable free-text control (matching
+ * `GlobalShortcutListener.tsx`'s `NON_TEXT_INPUT_TYPES`). Excludes sliders, checkboxes,
+ * radios, buttons, color pickers, and `<select>` dropdowns so focusing UI controls never
+ * sets `text_input_focused = true` in Rust or traps Space-pan / wheel zoom.
+ */
+export function isEditableElement(el: Element | null): boolean {
   if (!el) return false;
-  const tag = el.tagName;
-  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
-  return Boolean((el as HTMLElement).isContentEditable);
+  if (Boolean((el as HTMLElement).isContentEditable)) return true;
+  const tag = (el.tagName || '').toUpperCase();
+  if (tag === 'TEXTAREA') return true;
+  if (tag === 'INPUT') {
+    const propType = (el as HTMLInputElement).type;
+    const attrType = typeof el.getAttribute === 'function' ? el.getAttribute('type') : null;
+    const inputType = ((typeof propType === 'string' && propType) || attrType || 'text').toLowerCase();
+    return !NON_TEXT_INPUT_TYPES.has(inputType);
+  }
+  return false;
+}
+
+/**
+ * Computes a collision-free content-hashed sync signature for the active native brush config.
+ * Uses full `fnv1aHashHex` for custom tips/sub-tips/paper textures (never `.slice(0, 64)` which
+ * collides on identical PNG headers) and includes every `dualBrushConfig` sensor & dynamics key.
+ */
+export function computeNativeBrushSyncSignature(
+  tool: ToolType,
+  brushSettings: BrushSettings,
+  primaryColor: string,
+  secondaryColor: string,
+  isBgLayer: boolean
+): string {
+  const dualCfg = brushSettings.dualBrushConfig as
+    | (NonNullable<BrushSettings['dualBrushConfig']> & {
+        rotationRandomScale?: number;
+        adjustDensityByGap?: boolean;
+        ribbonRepeatMode?: string;
+        sizeSensor?: unknown;
+        densitySensor?: unknown;
+        thicknessSensor?: unknown;
+        intervalSensor?: unknown;
+        dynamics?: unknown;
+      })
+    | undefined;
+  const bsExt = brushSettings as BrushSettings & {
+    dualFlipH?: unknown;
+    dualFlipV?: unknown;
+    dualThicknessVertical?: unknown;
+    dualSubTipOrder?: unknown;
+    dualSpray?: unknown;
+    dualAngleSensor?: unknown;
+  };
+  try {
+    return JSON.stringify([
+      tool,
+      primaryColor,
+      secondaryColor,
+      brushSettings.size,
+      brushSettings.minSizeFactor,
+      brushSettings.opacity,
+      brushSettings.flow,
+      brushSettings.brushDensity,
+      brushSettings.adjustDensityByGap,
+      brushSettings.hardness,
+      brushSettings.antiAlias,
+      brushSettings.spacing,
+      brushSettings.stabilization,
+      brushSettings.sharpCorners,
+      brushSettings.postCorrection,
+      brushSettings.smoothing,
+      brushSettings.usePressure,
+      brushSettings.useTilt,
+      brushSettings.tiltScale,
+      brushSettings.pressureCurveGamma,
+      brushSettings.pressureCurve,
+      brushSettings.pressureSmoothing,
+      brushSettings.pressureInputMin,
+      brushSettings.pressureInputMax,
+      brushSettings.ignoreGlobalPressureCurve,
+      brushSettings.isTransparentInk,
+      isBgLayer,
+      brushSettings.customTipDataUrl ? fnv1aHashHex(brushSettings.customTipDataUrl) : '',
+      brushSettings.subTips?.map(
+        (t) => `${t.width}x${t.height}:${t.dataUrl ? fnv1aHashHex(t.dataUrl) : ''}`
+      ),
+      brushSettings.subTipOrder,
+      brushSettings.isColorTip,
+      brushSettings.isDualToneTip,
+      brushSettings.thickness,
+      brushSettings.thicknessVertical,
+      brushSettings.customTipAngle,
+      brushSettings.customTipAngleDynamics,
+      brushSettings.customTipRotationRandomScale,
+      brushSettings.flipH,
+      brushSettings.flipV,
+      brushSettings.blendTipsMode,
+      brushSettings.brushCombineMode,
+      brushSettings.paperTexture ? fnv1aHashHex(brushSettings.paperTexture) : '',
+      brushSettings.surfaceTextureId,
+      brushSettings.grain,
+      brushSettings.textureDensity,
+      brushSettings.paperTextureMode,
+      brushSettings.grainMappingMode,
+      brushSettings.paperTextureScale,
+      brushSettings.paperTextureRotate,
+      brushSettings.paperTextureOffsetX,
+      brushSettings.paperTextureOffsetY,
+      brushSettings.paperTextureBrightness,
+      brushSettings.paperTextureContrast,
+      brushSettings.paperTextureInverted,
+      brushSettings.paperTextureApplyEachPlot,
+      brushSettings.paperTextureEmphasizeDensity,
+      brushSettings.wetEdge,
+      brushSettings.wetEdgeRadius,
+      brushSettings.wetEdgeAlphaPower,
+      brushSettings.wetEdgeValuePower,
+      brushSettings.sizeSensor,
+      brushSettings.opacitySensor,
+      brushSettings.densitySensor,
+      brushSettings.thicknessSensor,
+      brushSettings.intervalSensor,
+      brushSettings.textureDensitySensor,
+      brushSettings.dynamics,
+      brushSettings.spray,
+      brushSettings.taper,
+      brushSettings.dualBrush,
+      dualCfg?.enabled,
+      dualCfg?.compositeMode,
+      dualCfg?.size,
+      dualCfg?.sizeRatio,
+      dualCfg?.linkSizeWithMain,
+      dualCfg?.spacing,
+      dualCfg?.scatter,
+      dualCfg?.thickness,
+      dualCfg?.thicknessVertical,
+      dualCfg?.angle,
+      dualCfg?.angleDynamics,
+      dualCfg?.angleSensor,
+      dualCfg?.rotationRandomScale,
+      dualCfg?.flipH,
+      dualCfg?.flipV,
+      dualCfg?.hardness,
+      dualCfg?.density,
+      dualCfg?.adjustDensityByGap,
+      dualCfg?.tipDataUrl ? fnv1aHashHex(dualCfg.tipDataUrl) : '',
+      dualCfg?.subTips?.map(
+        (t) => `${t.width}x${t.height}:${t.dataUrl ? fnv1aHashHex(t.dataUrl) : ''}`
+      ),
+      dualCfg?.subTipOrder,
+      dualCfg?.spray,
+      dualCfg?.sizeSensor,
+      dualCfg?.densitySensor,
+      dualCfg?.thicknessSensor,
+      dualCfg?.intervalSensor,
+      dualCfg?.dynamics,
+      dualCfg?.isRibbon,
+      dualCfg?.ribbonRepeatMode,
+      brushSettings.dualScale,
+      brushSettings.dualTipDataUrl ? fnv1aHashHex(brushSettings.dualTipDataUrl) : '',
+      bsExt.dualFlipH,
+      bsExt.dualFlipV,
+      bsExt.dualThicknessVertical,
+      bsExt.dualSubTipOrder,
+      bsExt.dualSpray,
+      bsExt.dualAngleSensor,
+      // Phase 5: Natural Paint, Pigment Mixing, Bristle Ribbon, Continuous Ribbon & Impasto
+      brushSettings.preset,
+      brushSettings.brushName,
+      brushSettings.renderMode,
+      brushSettings.isRibbon,
+      brushSettings.ribbonRepeatMode,
+      brushSettings.colorMixing,
+      brushSettings.perceptualMixing,
+      brushSettings.amountOfPaint,
+      brushSettings.densityOfPaint,
+      brushSettings.colorStretch,
+      brushSettings.mixGroundColor,
+      brushSettings.useBlur,
+      brushSettings.blurStrength,
+      brushSettings.mixingMode,
+      brushSettings.amountOfPaintSensor,
+      brushSettings.densityOfPaintSensor,
+      brushSettings.colorStretchSensor,
+      brushSettings.bristleSplaySensor,
+      brushSettings.paintLoadSensor,
+      brushSettings.grainPenetrationSensor,
+      brushSettings.dualSurfaceTextureId,
+      brushSettings.dualGrainDepth,
+      brushSettings.bristle,
+      brushSettings.naturalPaint,
+      brushSettings.impasto,
+    ]);
+  } catch {
+    return `${Date.now()}`;
+  }
 }
 
 export function useNativeEngineViewport({
@@ -346,9 +602,9 @@ export function useNativeEngineViewport({
   );
   const themePreset = useUiStore((s) => s.appSettings.themePreset);
   const appearance = useUiStore((s) => s.appSettings.appearance);
-  const wheelModeRaw = useUiStore((s) => s.appSettings.modifierKeys?.mouseWheel ?? 'zoom');
+  const modifierKeys = useUiStore((s) => s.appSettings.modifierKeys);
+  const wheelModeRaw = modifierKeys?.mouseWheel ?? 'zoom';
   const globalPressureCurve = useUiStore((s) => s.appSettings.pressureCurve);
-  const isWebtoonMode = useUiStore((s) => s.isWebtoonMode);
   const isUpdaterModalOpen = useUpdaterStore((s) => s.isModalOpen);
   const isUiModalOpen = useUiStore(
     (s) =>
@@ -365,10 +621,32 @@ export function useNativeEngineViewport({
   const openPopover = useWorkspaceStore((s) => s.openPopover);
   const floatingPanelsCount = useWorkspaceStore((s) => s.layout.floatingPanels?.length ?? 0);
   const palettesHidden = useWorkspaceStore((s) => s.palettesHidden);
+  const quickBrushPanelPosSig = useWorkspaceStore((s) => {
+    const qbp = s.quickBrushPanel;
+    if (!qbp) return '';
+    return `${qbp.visible ? 1 : 0}|${qbp.orientation}|${qbp.position?.x ?? 'auto'},${qbp.position?.y ?? 'auto'}`;
+  });
+  const focusHudPosSig = useWorkspaceStore((s) => {
+    const fh = s.focusHud;
+    if (!fh) return '';
+    const p = fh.hudPositions ?? {};
+    return [
+      fh.showToolRail ? 1 : 0,
+      fh.showBrushSlidersHud ? 1 : 0,
+      fh.showQuickActionDock ? 1 : 0,
+      fh.showFloatingColorWheel ? 1 : 0,
+      fh.keepQuickBrushPanel ? 1 : 0,
+      `${p.toolRail?.x ?? ''},${p.toolRail?.y ?? ''}`,
+      `${p.brushSliders?.x ?? ''},${p.brushSliders?.y ?? ''}`,
+      `${p.quickActionDock?.x ?? ''},${p.quickActionDock?.y ?? ''}`,
+      `${p.colorWheel?.x ?? ''},${p.colorWheel?.y ?? ''}`,
+    ].join('|');
+  });
 
   const nativeActiveRef = useRef(nativeActive);
   nativeActiveRef.current = nativeActive;
   const applyingNativeCameraRef = useRef(false);
+  const scheduleOccluderSyncRef = useRef<(() => void) | null>(null);
   const lastViewportSigRef = useRef<string>('');
   const lastOccludedSigRef = useRef<string>('');
   const lastBrushSyncSigRef = useRef<string>('');
@@ -499,6 +777,75 @@ export function useNativeEngineViewport({
     let dprMql: MediaQueryList | null = null;
     let scaleTimer: ReturnType<typeof setTimeout> | null = null;
     let settleTimer: ReturnType<typeof setTimeout> | null = null;
+    const observedOccluderEls = new Set<Element>();
+    const observedAttrEls = new Set<Element>();
+
+    let ro: ResizeObserver | null = null;
+    let occluderAttrObserver: MutationObserver | null = null;
+
+    const syncObservedOccluders = (discovered: Element[]) => {
+      const nextSet = new Set<Element>(discovered);
+      // Unobserve removed occluders from ResizeObserver
+      if (ro && typeof ro.unobserve === 'function') {
+        for (const prev of observedOccluderEls) {
+          if (!nextSet.has(prev)) {
+            try {
+              ro.unobserve(prev);
+            } catch {
+              // Ignore
+            }
+            observedOccluderEls.delete(prev);
+          }
+        }
+      }
+      // Observe newly added occluders with ResizeObserver
+      if (ro) {
+        for (const el of nextSet) {
+          if (el !== viewport && el !== document.body && !observedOccluderEls.has(el)) {
+            try {
+              ro.observe(el);
+              observedOccluderEls.add(el);
+            } catch {
+              // Ignore
+            }
+          }
+        }
+      }
+      // Observe style/class position updates directly on floating `[data-native-occluder="true"]`
+      // elements ONLY (never on document.body, so StatusBar 30Hz bars cause zero reflows).
+      if (occluderAttrObserver) {
+        let attrSetChanged = false;
+        const nextAttrEls: Element[] = [];
+        for (const el of nextSet) {
+          if (
+            el !== viewport &&
+            el !== document.body &&
+            !isIgnoredMutationTarget(el) &&
+            (getAttrSafe(el, 'data-native-occluder') === 'true' ||
+              FOCUS_HUD_TESTIDS.has(getAttrSafe(el, 'data-testid') || ''))
+          ) {
+            nextAttrEls.push(el);
+            if (!observedAttrEls.has(el)) attrSetChanged = true;
+          }
+        }
+        if (nextAttrEls.length !== observedAttrEls.size) attrSetChanged = true;
+        if (attrSetChanged) {
+          occluderAttrObserver.disconnect();
+          observedAttrEls.clear();
+          for (const el of nextAttrEls) {
+            try {
+              occluderAttrObserver.observe(el, {
+                attributes: true,
+                attributeFilter: ['style', 'class'],
+              });
+              observedAttrEls.add(el);
+            } catch {
+              // Ignore
+            }
+          }
+        }
+      }
+    };
 
     const pushViewportAndOccluders = () => {
       rafId = null;
@@ -526,6 +873,7 @@ export function useNativeEngineViewport({
 
       // Compute physical-pixel UI occlusion rects overlapping the canvas viewport
       const occluded: NativeUiRect[] = [];
+      const discoveredOccluders: Element[] = [];
       let occSig = '';
       let detectedDomModal = false;
       if (visible) {
@@ -533,6 +881,7 @@ export function useNativeEngineViewport({
         for (let i = 0; i < nodes.length; i++) {
           const el = nodes[i] as HTMLElement;
           if (!el || el === vp) continue;
+          discoveredOccluders.push(el);
           const style = window.getComputedStyle(el);
           if (
             style.display === 'none' ||
@@ -563,6 +912,7 @@ export function useNativeEngineViewport({
           }
         }
       }
+      syncObservedOccluders(discoveredOccluders);
       setHasDomModal((prev) => (prev === detectedDomModal ? prev : detectedDomModal));
 
       if (occSig !== lastOccludedSigRef.current) {
@@ -575,6 +925,11 @@ export function useNativeEngineViewport({
       if (rafId !== null) return;
       rafId = requestAnimationFrame(pushViewportAndOccluders);
     };
+    scheduleOccluderSyncRef.current = scheduleSync;
+
+    ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(scheduleSync) : null;
+    occluderAttrObserver =
+      typeof MutationObserver !== 'undefined' ? new MutationObserver(scheduleSync) : null;
 
     const scheduleThrottledOccluderSync = (isModalEvent: boolean) => {
       // Skip routine occluder rescans during active strokes unless a modal opens
@@ -646,7 +1001,6 @@ export function useNativeEngineViewport({
     // Re-sync after async Tauri setZoom() settles when interfaceScale changes
     scaleTimer = setTimeout(forceResyncWithSettle, 80);
 
-    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(scheduleSync) : null;
     ro?.observe(viewport);
     if (document.body) {
       ro?.observe(document.body);
@@ -672,6 +1026,10 @@ export function useNativeEngineViewport({
       ],
     });
 
+    const handleOccludersDirty = () => {
+      scheduleSync();
+    };
+
     const unsubDrawing = recoveryService.subscribeDrawingActive((active) => {
       if (!active && deferredAfterDrawing) {
         deferredAfterDrawing = false;
@@ -681,20 +1039,26 @@ export function useNativeEngineViewport({
     const unsubInvalidated = subscribeNativeViewportInvalidated(forceResyncWithSettle);
     window.addEventListener('resize', scheduleSync);
     window.addEventListener(INTERFACE_SCALE_APPLIED_EVENT, forceResyncWithSettle);
+    window.addEventListener(OCCLUDERS_DIRTY_EVENT, handleOccludersDirty);
     window.visualViewport?.addEventListener('resize', scheduleSync);
 
     return () => {
+      scheduleOccluderSyncRef.current = null;
       if (rafId !== null) cancelAnimationFrame(rafId);
       if (throttleTimer !== null) clearTimeout(throttleTimer);
       if (scaleTimer !== null) clearTimeout(scaleTimer);
       if (settleTimer !== null) clearTimeout(settleTimer);
       dprMql?.removeEventListener?.('change', handleDprChange);
       ro?.disconnect();
+      occluderAttrObserver?.disconnect();
+      observedOccluderEls.clear();
+      observedAttrEls.clear();
       mo.disconnect();
       unsubDrawing();
       unsubInvalidated();
       window.removeEventListener('resize', scheduleSync);
       window.removeEventListener(INTERFACE_SCALE_APPLIED_EVENT, forceResyncWithSettle);
+      window.removeEventListener(OCCLUDERS_DIRTY_EVENT, handleOccludersDirty);
       window.visualViewport?.removeEventListener('resize', scheduleSync);
     };
   }, [
@@ -709,6 +1073,16 @@ export function useNativeEngineViewport({
     isUpdaterModalOpen,
     workspaceInteracting,
   ]);
+
+  // Trigger an rAF-coalesced occluder resync whenever QuickBrushPanel or Focus HUD positions change
+  const prevFloatingHudPosRef = useRef<string>(`${quickBrushPanelPosSig}::${focusHudPosSig}`);
+  useEffect(() => {
+    const combined = `${quickBrushPanelPosSig}::${focusHudPosSig}`;
+    if (combined === prevFloatingHudPosRef.current) return;
+    prevFloatingHudPosRef.current = combined;
+    if (!nativeActive || !isWorkspaceVisible) return;
+    scheduleOccluderSyncRef.current?.();
+  }, [nativeActive, isWorkspaceVisible, quickBrushPanelPosSig, focusHudPosSig]);
 
   // Sync document size
   useEffect(() => {
@@ -733,132 +1107,35 @@ export function useNativeEngineViewport({
   // Sync full Phase 4 CSP BrushSettings, FG/BG colors & content-hashed tip/paper textures ONLY on change.
   // Skip during interactive Ctrl+Alt+Drag brush resize so 60 Hz size/hardness preview never runs
   // a 90-field JSON.stringify + full NativeBrushConfig IPC; final config syncs once on pointer-up.
+  const latestBrushSyncRef = useRef({
+    tool,
+    brushSettings,
+    primaryColor,
+    secondaryColor,
+    activeLayerId: activeLayer?.id ?? '',
+  });
+  latestBrushSyncRef.current = {
+    tool,
+    brushSettings,
+    primaryColor,
+    secondaryColor,
+    activeLayerId: activeLayer?.id ?? '',
+  };
+
   useEffect(() => {
     if (!nativeActive || !hasOpenDocument || isResizingBrush) return;
-    let sig = '';
-    try {
-      sig = JSON.stringify([
-        tool,
-        primaryColor,
-        secondaryColor,
-        brushSettings.size,
-        brushSettings.minSizeFactor,
-        brushSettings.opacity,
-        brushSettings.flow,
-        brushSettings.brushDensity,
-        brushSettings.adjustDensityByGap,
-        brushSettings.hardness,
-        brushSettings.antiAlias,
-        brushSettings.spacing,
-        brushSettings.stabilization,
-        brushSettings.sharpCorners,
-        brushSettings.postCorrection,
-        brushSettings.smoothing,
-        brushSettings.usePressure,
-        brushSettings.useTilt,
-        brushSettings.tiltScale,
-        brushSettings.pressureCurveGamma,
-        brushSettings.pressureCurve,
-        brushSettings.isTransparentInk,
-        isBackgroundLayerId(activeLayer?.id ?? ''),
-        brushSettings.customTipDataUrl?.length ?? 0,
-        brushSettings.customTipDataUrl?.slice(0, 64) ?? '',
-        brushSettings.subTips?.map((t) => `${t.width}x${t.height}:${t.dataUrl?.length ?? 0}`),
-        brushSettings.subTipOrder,
-        brushSettings.isColorTip,
-        brushSettings.isDualToneTip,
-        brushSettings.thickness,
-        brushSettings.thicknessVertical,
-        brushSettings.customTipAngle,
-        brushSettings.customTipAngleDynamics,
-        brushSettings.customTipRotationRandomScale,
-        brushSettings.flipH,
-        brushSettings.flipV,
-        brushSettings.blendTipsMode,
-        brushSettings.brushCombineMode,
-        brushSettings.paperTexture?.length ?? 0,
-        brushSettings.paperTexture?.slice(0, 64) ?? '',
-        brushSettings.surfaceTextureId,
-        brushSettings.grain,
-        brushSettings.textureDensity,
-        brushSettings.paperTextureMode,
-        brushSettings.grainMappingMode,
-        brushSettings.paperTextureScale,
-        brushSettings.paperTextureRotate,
-        brushSettings.paperTextureOffsetX,
-        brushSettings.paperTextureOffsetY,
-        brushSettings.paperTextureBrightness,
-        brushSettings.paperTextureContrast,
-        brushSettings.paperTextureInverted,
-        brushSettings.paperTextureApplyEachPlot,
-        brushSettings.paperTextureEmphasizeDensity,
-        brushSettings.wetEdge,
-        brushSettings.wetEdgeRadius,
-        brushSettings.wetEdgeAlphaPower,
-        brushSettings.wetEdgeValuePower,
-        brushSettings.sizeSensor,
-        brushSettings.opacitySensor,
-        brushSettings.densitySensor,
-        brushSettings.thicknessSensor,
-        brushSettings.intervalSensor,
-        brushSettings.textureDensitySensor,
-        brushSettings.dynamics,
-        brushSettings.spray,
-        brushSettings.taper,
-        brushSettings.dualBrush,
-        brushSettings.dualBrushConfig?.enabled,
-        brushSettings.dualBrushConfig?.compositeMode,
-        brushSettings.dualBrushConfig?.size,
-        brushSettings.dualBrushConfig?.sizeRatio,
-        brushSettings.dualBrushConfig?.linkSizeWithMain,
-        brushSettings.dualBrushConfig?.spacing,
-        brushSettings.dualBrushConfig?.scatter,
-        brushSettings.dualBrushConfig?.thickness,
-        brushSettings.dualBrushConfig?.angle,
-        brushSettings.dualBrushConfig?.angleDynamics,
-        brushSettings.dualBrushConfig?.hardness,
-        brushSettings.dualBrushConfig?.density,
-        brushSettings.dualBrushConfig?.tipDataUrl?.length ?? 0,
-        brushSettings.dualBrushConfig?.subTips?.length ?? 0,
-        brushSettings.dualBrushConfig?.isRibbon,
-        brushSettings.dualScale,
-        brushSettings.dualTipDataUrl?.length ?? 0,
-        // Phase 5: Natural Paint, Pigment Mixing, Bristle Ribbon, Continuous Ribbon & Impasto
-        brushSettings.preset,
-        brushSettings.brushName,
-        brushSettings.renderMode,
-        brushSettings.isRibbon,
-        brushSettings.ribbonRepeatMode,
-        brushSettings.colorMixing,
-        brushSettings.perceptualMixing,
-        brushSettings.amountOfPaint,
-        brushSettings.densityOfPaint,
-        brushSettings.colorStretch,
-        brushSettings.mixGroundColor,
-        brushSettings.useBlur,
-        brushSettings.blurStrength,
-        brushSettings.mixingMode,
-        brushSettings.amountOfPaintSensor,
-        brushSettings.densityOfPaintSensor,
-        brushSettings.colorStretchSensor,
-        brushSettings.bristleSplaySensor,
-        brushSettings.paintLoadSensor,
-        brushSettings.grainPenetrationSensor,
-        brushSettings.dualSurfaceTextureId,
-        brushSettings.dualGrainDepth,
-        brushSettings.bristle,
-        brushSettings.naturalPaint,
-        brushSettings.impasto,
-      ]);
-    } catch {
-      sig = `${Date.now()}`;
-    }
+    const isBgLayer = isBackgroundLayerId(activeLayer?.id ?? '');
+    const sig = computeNativeBrushSyncSignature(
+      tool,
+      brushSettings,
+      primaryColor,
+      secondaryColor,
+      isBgLayer
+    );
     if (sig === lastBrushSyncSigRef.current) return;
     lastBrushSyncSigRef.current = sig;
 
-    const isBgEraser =
-      (tool === 'eraser' || Boolean(brushSettings.isTransparentInk)) &&
-      isBackgroundLayerId(activeLayer?.id ?? '');
+    const isBgEraser = (tool === 'eraser' || Boolean(brushSettings.isTransparentInk)) && isBgLayer;
     void syncNativeFullBrushConfig(tool, brushSettings, primaryColor, secondaryColor, isBgEraser);
   }, [
     nativeActive,
@@ -886,6 +1163,102 @@ export function useNativeEngineViewport({
     void setNativePressureCurve(globalPressureCurve);
   }, [nativeActive, hasOpenDocument, globalPressureCurve]);
 
+  // Wave 3 Pro Engine Controls: Symmetry Ruler, Stabilizer Mode (Pull-String / CSP EMA), & GPU Cursor Pro Options
+  const docDimsRef = useRef<{ width: number; height: number }>({
+    width: dimensions.width,
+    height: dimensions.height,
+  });
+  docDimsRef.current = { width: dimensions.width, height: dimensions.height };
+
+  const symmetryPrefRef = useRef<NativeSymmetryRulerConfig | null>(null);
+  const stabilizerModeRef = useRef<NativeStabilizerModeConfig | null>(null);
+  const cursorProRef = useRef<NativeCursorProOptions | null>(null);
+  const lastSymmetryDimsSigRef = useRef<string>('');
+
+  const readLatestWave3Prefs = useCallback(() => {
+    const hasStorageKey = (key: string): boolean => {
+      try {
+        return typeof localStorage !== 'undefined' && localStorage.getItem(key) !== null;
+      } catch {
+        return false;
+      }
+    };
+    if (!symmetryPrefRef.current || hasStorageKey(SYMMETRY_RULER_STORAGE_KEY)) {
+      symmetryPrefRef.current = loadSymmetryRulerPref();
+    }
+    if (!stabilizerModeRef.current || hasStorageKey(STABILIZER_MODE_STORAGE_KEY)) {
+      stabilizerModeRef.current = loadStabilizerModeConfig();
+    }
+    if (!cursorProRef.current || hasStorageKey(CURSOR_PRO_OPTIONS_STORAGE_KEY)) {
+      cursorProRef.current = loadCursorProOptions();
+    }
+    return {
+      symmetry: symmetryPrefRef.current,
+      stabilizer: stabilizerModeRef.current,
+      cursorPro: cursorProRef.current,
+    };
+  }, []);
+
+  // Load persisted Symmetry Ruler, Stabilizer Mode, and GPU Cursor Pro options on engine ready
+  // and listen for live studio UI changes via DOM events.
+  useEffect(() => {
+    if (!nativeActive || !hasOpenDocument) return;
+
+    const initial = readLatestWave3Prefs();
+    const { width, height } = docDimsRef.current;
+    lastSymmetryDimsSigRef.current = `${width}x${height}`;
+    void setNativeSymmetryRuler(toDocSpaceSymmetryRuler(initial.symmetry, width, height));
+    void setNativeStabilizerMode(initial.stabilizer.mode, initial.stabilizer.pullStringRadiusPx);
+    void setNativeCursorProOptions(initial.cursorPro);
+
+    if (typeof window === 'undefined') return;
+
+    const handleSymmetryChange = (ev: Event) => {
+      const detail = (ev as CustomEvent).detail;
+      const next =
+        detail !== undefined ? sanitizeSymmetryRulerPref(detail) : loadSymmetryRulerPref();
+      symmetryPrefRef.current = next;
+      const dims = docDimsRef.current;
+      void setNativeSymmetryRuler(toDocSpaceSymmetryRuler(next, dims.width, dims.height));
+    };
+
+    const handleStabilizerModeChange = (ev: Event) => {
+      const detail = (ev as CustomEvent).detail;
+      const next =
+        detail !== undefined ? sanitizeStabilizerModeConfig(detail) : loadStabilizerModeConfig();
+      stabilizerModeRef.current = next;
+      void setNativeStabilizerMode(next.mode, next.pullStringRadiusPx);
+    };
+
+    const handleCursorProChange = (ev: Event) => {
+      const detail = (ev as CustomEvent).detail;
+      const next =
+        detail !== undefined ? sanitizeCursorProOptions(detail) : loadCursorProOptions();
+      cursorProRef.current = next;
+      void setNativeCursorProOptions(next);
+    };
+
+    window.addEventListener(SYMMETRY_RULER_CHANGE_EVENT, handleSymmetryChange);
+    window.addEventListener(STABILIZER_MODE_CHANGE_EVENT, handleStabilizerModeChange);
+    window.addEventListener(CURSOR_PRO_OPTIONS_CHANGE_EVENT, handleCursorProChange);
+    return () => {
+      window.removeEventListener(SYMMETRY_RULER_CHANGE_EVENT, handleSymmetryChange);
+      window.removeEventListener(STABILIZER_MODE_CHANGE_EVENT, handleStabilizerModeChange);
+      window.removeEventListener(CURSOR_PRO_OPTIONS_CHANGE_EVENT, handleCursorProChange);
+    };
+  }, [nativeActive, hasOpenDocument, readLatestWave3Prefs]);
+
+  // Re-project normalized Symmetry Ruler center [0..1] into document pixels when active doc dimensions change
+  useEffect(() => {
+    if (!nativeActive || !hasOpenDocument) return;
+    const dimsSig = `${dimensions.width}x${dimensions.height}`;
+    if (dimsSig === lastSymmetryDimsSigRef.current) return;
+    lastSymmetryDimsSigRef.current = dimsSig;
+    const pref = symmetryPrefRef.current ?? loadSymmetryRulerPref();
+    symmetryPrefRef.current = pref;
+    void setNativeSymmetryRuler(toDocSpaceSymmetryRuler(pref, dimensions.width, dimensions.height));
+  }, [nativeActive, hasOpenDocument, dimensions.width, dimensions.height]);
+
   // Sync straight ruler & perspective ruler ONLY when changed
   useEffect(() => {
     if (!nativeActive || !hasOpenDocument) return;
@@ -894,6 +1267,169 @@ export function useNativeEngineViewport({
     lastRulerSyncSigRef.current = sig;
     void setNativeRulers(straightRuler, perspectiveRuler);
   }, [nativeActive, hasOpenDocument, straightRuler, perspectiveRuler]);
+
+  // Brush-tip silhouette for the GPU cursor (same tip image & threshold as the DOM outline),
+  // so custom-tip brushes show their real shape instead of a plain ellipse.
+  const isTipCursorTool = tool === 'brush' || tool === 'decoration' || tool === 'eraser';
+  const tipCursorEligible = isTipCursorTool && !brushSettings.isRibbon && !isSquare;
+  const cursorTipImage = tipCursorEligible ? resolveBrushTipImage(brushSettings) : undefined;
+  const cursorTipDataUrl = tipCursorEligible ? resolveBrushTipDataUrl(brushSettings) : undefined;
+  const [cursorTipShape, setCursorTipShape] = useState<TipCursorShape | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    const img = cursorTipImage;
+    const fallbackUrl = cursorTipDataUrl;
+
+    const applyImage = (targetImg: HTMLImageElement) => {
+      if (!cancelled) {
+        setCursorTipShape(getBrushTipCursorShape(targetImg));
+      }
+    };
+
+    const loadFromDataUrl = (url: string | undefined) => {
+      if (!url) {
+        if (!cancelled) setCursorTipShape(null);
+        return;
+      }
+      setCursorTipShape(null);
+      preloadTipImage(url)
+        .then((loadedImg) => {
+          applyImage(loadedImg);
+        })
+        .catch(() => {
+          if (!cancelled) setCursorTipShape(null);
+        });
+    };
+
+    if (img) {
+      if (img.complete) {
+        if ((img.naturalWidth || img.width) > 0) {
+          applyImage(img);
+          return () => {
+            cancelled = true;
+          };
+        }
+        // Decoded image has zero dimensions (e.g. broken preload): retry via dataUrl if present
+        loadFromDataUrl(fallbackUrl);
+        return () => {
+          cancelled = true;
+        };
+      }
+
+      setCursorTipShape(null);
+      const onLoad = () => applyImage(img);
+      const onError = () => loadFromDataUrl(fallbackUrl);
+      img.addEventListener('load', onLoad, { once: true });
+      img.addEventListener('error', onError, { once: true });
+      return () => {
+        cancelled = true;
+        img.removeEventListener('load', onLoad);
+        img.removeEventListener('error', onError);
+      };
+    }
+
+    if (fallbackUrl) {
+      loadFromDataUrl(fallbackUrl);
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    setCursorTipShape(null);
+    return () => {
+      cancelled = true;
+    };
+  }, [cursorTipImage, cursorTipDataUrl]);
+
+  const lastCursorShapeKeyRef = useRef<string | null | undefined>(undefined);
+  const latestCursorTipShapeRef = useRef<TipCursorShape | null>(null);
+  latestCursorTipShapeRef.current = cursorTipShape;
+  useEffect(() => {
+    if (!nativeActive || !hasOpenDocument) {
+      lastCursorShapeKeyRef.current = undefined;
+      return;
+    }
+    const key = cursorTipShape?.key ?? null;
+    if (key === lastCursorShapeKeyRef.current) return;
+    lastCursorShapeKeyRef.current = key;
+    void setNativeCursorShape(
+      cursorTipShape
+        ? {
+            width: cursorTipShape.width,
+            height: cursorTipShape.height,
+            sdf: cursorTipShape.sdf,
+            contentScale: cursorTipShape.contentScale,
+          }
+        : null
+    );
+  }, [nativeActive, hasOpenDocument, cursorTipShape]);
+
+  // Handle DX12 DeviceRecovered: clear JS uploaded-texture hash cache and re-upload active
+  // brush tip/sub-tip/dual-tip/paper textures and cursor silhouette onto the fresh GPU device.
+  useEffect(() => {
+    if (!nativeActive || !hasOpenDocument) return;
+    const handleDeviceRecovered = () => {
+      clearUploadedBrushTextureCache();
+      lastBrushSyncSigRef.current = '';
+      lastCursorShapeKeyRef.current = undefined;
+
+      // Ensure Focus Mode autoFade & recovery state are cleanly restored if device lost mid-stroke
+      recoveryService.notifyNativeStrokeEnd();
+      if (useUiStore.getState().isDrawing) {
+        uiStoreActions.setIsDrawing(false);
+      }
+
+      const cur = latestBrushSyncRef.current;
+      const isBgLayer = isBackgroundLayerId(cur.activeLayerId);
+      const isBgEraser =
+        (cur.tool === 'eraser' || Boolean(cur.brushSettings.isTransparentInk)) && isBgLayer;
+      lastBrushSyncSigRef.current = computeNativeBrushSyncSignature(
+        cur.tool,
+        cur.brushSettings,
+        cur.primaryColor,
+        cur.secondaryColor,
+        isBgLayer
+      );
+      void syncNativeFullBrushConfig(
+        cur.tool,
+        cur.brushSettings,
+        cur.primaryColor,
+        cur.secondaryColor,
+        isBgEraser
+      );
+
+      const tipShape = latestCursorTipShapeRef.current;
+      if (tipShape) {
+        lastCursorShapeKeyRef.current = tipShape.key;
+        void setNativeCursorShape({
+          width: tipShape.width,
+          height: tipShape.height,
+          sdf: tipShape.sdf,
+          contentScale: tipShape.contentScale,
+        });
+      }
+
+      // Re-sync Wave 3 Symmetry Ruler, Stabilizer Mode, and GPU Cursor Pro options onto recovered GPU device
+      const wave3 = readLatestWave3Prefs();
+      const dims = docDimsRef.current;
+      void setNativeSymmetryRuler(toDocSpaceSymmetryRuler(wave3.symmetry, dims.width, dims.height));
+      void setNativeStabilizerMode(wave3.stabilizer.mode, wave3.stabilizer.pullStringRadiusPx);
+      void setNativeCursorProOptions(wave3.cursorPro);
+    };
+
+    const unsubRecovered = subscribeNativeDeviceRecovered(handleDeviceRecovered);
+    if (typeof window !== 'undefined') {
+      window.addEventListener('ink:native-device-recovered', handleDeviceRecovered);
+    }
+    return () => {
+      unsubRecovered();
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('ink:native-device-recovered', handleDeviceRecovered);
+      }
+    };
+  }, [nativeActive, hasOpenDocument, readLatestWave3Prefs]);
+
+  const cursorRotationSpec = resolveBrushCursorRotationSpec(brushSettings, tool);
 
   // Sync GPU brush cursor config
   useEffect(() => {
@@ -910,11 +1446,18 @@ export function useNativeEngineViewport({
 
     void setNativeCursor({
       size: Math.max(0.5, brushSettings.size || 12),
-      thicknessRatio: Math.max(0.05, Math.min(1.0, thicknessRatio || 1.0)),
+      thicknessRatio: Math.max(
+        0.05,
+        Math.min(20.0, Number.isFinite(thicknessRatio) && thicknessRatio > 0 ? thicknessRatio : 1.0)
+      ),
       thicknessVertical,
       tipAngleDeg,
       isSquare,
       visible: !hideCursor,
+      useTipShape: Boolean(cursorTipShape),
+      tipAspect: cursorTipShape?.aspect ?? 1,
+      rotationSource: cursorRotationSpec.enabled ? cursorRotationSpec.source : 'none',
+      orientationOffsetDeg: cursorRotationSpec.orientationOffsetDeg,
     });
   }, [
     nativeActive,
@@ -925,6 +1468,10 @@ export function useNativeEngineViewport({
     thicknessVertical,
     tipAngleDeg,
     isSquare,
+    cursorTipShape,
+    cursorRotationSpec.enabled,
+    cursorRotationSpec.source,
+    cursorRotationSpec.orientationOffsetDeg,
     isModalOpen,
     isSpaceDown,
     isPanning,
@@ -948,10 +1495,10 @@ export function useNativeEngineViewport({
       activeTool: classifyNativeTool(tool),
       nativeStrokeEnabled: nativeStrokeOwned && !isResizingBrush,
       wheelMode,
-      isWebtoonMode,
       textInputFocused,
       workspaceInteracting,
       modalOpen: isModalOpen || Boolean(openPopover),
+      modifierKeys: extractNativeModifierKeyBindings(modifierKeys),
     });
   }, [
     nativeActive,
@@ -960,7 +1507,7 @@ export function useNativeEngineViewport({
     nativeStrokeOwned,
     isResizingBrush,
     wheelModeRaw,
-    isWebtoonMode,
+    modifierKeys,
     textInputFocused,
     workspaceInteracting,
     isModalOpen,
@@ -1027,20 +1574,36 @@ export function useNativeEngineViewport({
     };
   }, [nativeActive, hasOpenDocument, navigation]);
 
-  // Subscribe to throttled pointer stats (~30Hz) from Rust and forward active-pressure
-  // transitions into `recoveryService` so native strokes pause checkpoints, timelapse & disk walks.
+  // Subscribe to throttled pointer stats (~30Hz) & stroke commits from Rust and forward active-pressure
+  // transitions into BOTH `recoveryService` and `uiStoreActions.setIsDrawing` so native DX12 strokes
+  // pause checkpoints/timelapse AND smoothly fade Focus Mode HUDs (`autoFadeWhileDrawing`).
   // (4 Hz GPU diagnostics are consumed solely by the isolated `NativeGpuPerfHud` leaf store.)
   useEffect(() => {
     if (!nativeActive || !hasOpenDocument) return;
     let wasPressureDown = false;
+
+    const endNativeDrawingState = () => {
+      if (wasPressureDown || recoveryService.getIsDrawingActive()) {
+        wasPressureDown = false;
+        recoveryService.notifyNativeStrokeEnd();
+      }
+      if (useUiStore.getState().isDrawing) {
+        uiStoreActions.setIsDrawing(false);
+      }
+    };
+
     const unsubStat = subscribeNativePointerStat((stat) => {
       const pressureDown = typeof stat.pressure === 'number' && stat.pressure > 0.001;
       if (pressureDown) {
-        wasPressureDown = true;
+        if (!wasPressureDown) {
+          wasPressureDown = true;
+          if (!useUiStore.getState().isDrawing) {
+            uiStoreActions.setIsDrawing(true);
+          }
+        }
         recoveryService.notifyNativeStrokeStart();
       } else if (wasPressureDown) {
-        wasPressureDown = false;
-        recoveryService.notifyNativeStrokeEnd();
+        endNativeDrawingState();
       }
       if (typeof window !== 'undefined') {
         window.dispatchEvent(
@@ -1054,12 +1617,25 @@ export function useNativeEngineViewport({
         );
       }
     });
+
+    const unsubStrokeCommitted = subscribeNativeStrokeCommitted(() => {
+      endNativeDrawingState();
+    });
+
+    const handleWindowBlur = () => {
+      endNativeDrawingState();
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('blur', handleWindowBlur);
+    }
+
     return () => {
-      if (wasPressureDown) {
-        wasPressureDown = false;
-        recoveryService.notifyNativeStrokeEnd();
-      }
+      endNativeDrawingState();
       unsubStat();
+      unsubStrokeCommitted();
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('blur', handleWindowBlur);
+      }
     };
   }, [nativeActive, hasOpenDocument]);
 

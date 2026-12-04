@@ -55,7 +55,6 @@ export interface CollabRoomOverlayProps {
   onDismissGrabbedBrush: () => void;
   onOpenHostModal: () => void;
   diagnostics?: CollabDiagnostics | null;
-  isWebtoonMode?: boolean;
 }
 
 function formatByteRate(bytesPerSec: number): string {
@@ -147,7 +146,6 @@ export const CollabRoomOverlay: React.FC<CollabRoomOverlayProps> = React.memo(
     onDismissGrabbedBrush,
     onOpenHostModal,
     diagnostics = null,
-    isWebtoonMode = false,
   }) => {
     const { t, td } = useI18n();
     const [isMinimized, setIsMinimized] = useState(false);
@@ -189,7 +187,6 @@ export const CollabRoomOverlay: React.FC<CollabRoomOverlayProps> = React.memo(
 
     const roomTitle = hostInfo?.roomName || t('Collab Room');
     const totalCount = peers.length + 1;
-    const topOffsetClass = isWebtoonMode ? 'top-12' : 'top-3';
 
     const showNetworkPill = Boolean(diagnostics && isConnected);
     const networkTransportLabel =
@@ -283,7 +280,7 @@ export const CollabRoomOverlay: React.FC<CollabRoomOverlayProps> = React.memo(
           data-collab-overlay="true"
           onPointerDown={(e) => e.stopPropagation()}
           onContextMenu={(e) => e.stopPropagation()}
-          className={`absolute ${topOffsetClass} right-3 z-35 select-none`}
+          className="absolute top-3 right-3 z-35 select-none"
         >
           {isMinimized ? (
             <div

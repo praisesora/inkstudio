@@ -10,7 +10,12 @@ import {
   isCommandDisabled,
   renderCommandIcon,
 } from '../CommandBar';
-import { FocusGripDots, getFocusHudSurfaceStyle, useFocusHudDrag } from './focusHudUtils';
+import {
+  FocusGripDots,
+  getFocusHudSurfaceStyle,
+  notifyOccludersDirty,
+  useFocusHudDrag,
+} from './focusHudUtils';
 import { isImeComposing, useI18n } from '../../i18n';
 
 export interface FocusQuickActionDockProps {
@@ -22,6 +27,129 @@ export interface FocusQuickActionDockProps {
 
 const POPOVER_WIDTH = 256;
 const POPOVER_EST_HEIGHT = 336;
+const SYMMETRY_RULER_STORAGE_KEY = 'inkstudio:symmetryRuler';
+const SYMMETRY_RULER_CHANGE_EVENT = 'ink:symmetry-ruler-change';
+
+interface FocusSymmetryState {
+  enabled: boolean;
+  visible: boolean;
+  mode: 'off' | 'vertical' | 'horizontal' | 'quadrant' | 'radial' | 'kaleidoscope';
+  centerX: number;
+  centerY: number;
+  angleDeg: number;
+  radialCount: number;
+}
+
+const DEFAULT_FOCUS_SYMMETRY: FocusSymmetryState = {
+  enabled: false,
+  visible: true,
+  mode: 'vertical',
+  centerX: 0.5,
+  centerY: 0.5,
+  angleDeg: 0,
+  radialCount: 6,
+};
+
+function readFocusSymmetryState(): FocusSymmetryState {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const raw = localStorage.getItem(SYMMETRY_RULER_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<FocusSymmetryState>;
+        if (parsed && typeof parsed === 'object') {
+          return {
+            enabled: Boolean(parsed.enabled),
+            visible: parsed.visible !== false,
+            mode: parsed.mode || 'vertical',
+            centerX: Number.isFinite(parsed.centerX) ? Number(parsed.centerX) : 0.5,
+            centerY: Number.isFinite(parsed.centerY) ? Number(parsed.centerY) : 0.5,
+            angleDeg: Number.isFinite(parsed.angleDeg) ? Number(parsed.angleDeg) : 0,
+            radialCount: Number.isFinite(parsed.radialCount) ? Number(parsed.radialCount) : 6,
+          };
+        }
+      }
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+  return { ...DEFAULT_FOCUS_SYMMETRY };
+}
+
+const FocusSymmetryQuickToggle: React.FC<{ disabled: boolean }> = React.memo(({ disabled }) => {
+  const { t } = useI18n();
+  const [symmetry, setSymmetry] = useState<FocusSymmetryState>(readFocusSymmetryState);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleChange = (ev: Event) => {
+      const detail = (ev as CustomEvent<FocusSymmetryState>).detail;
+      if (detail && typeof detail === 'object') {
+        setSymmetry({ ...DEFAULT_FOCUS_SYMMETRY, ...detail });
+      }
+    };
+    const handleStorage = () => setSymmetry(readFocusSymmetryState());
+    window.addEventListener(SYMMETRY_RULER_CHANGE_EVENT, handleChange);
+    window.addEventListener('storage', handleStorage);
+    return () => {
+      window.removeEventListener(SYMMETRY_RULER_CHANGE_EVENT, handleChange);
+      window.removeEventListener('storage', handleStorage);
+    };
+  }, []);
+
+  const isActive = symmetry.enabled && symmetry.mode !== 'off';
+
+  const handleToggle = () => {
+    if (disabled) return;
+    const current = readFocusSymmetryState();
+    const nextEnabled = !(current.enabled && current.mode !== 'off');
+    const next: FocusSymmetryState = {
+      ...current,
+      enabled: nextEnabled,
+      mode: nextEnabled && current.mode === 'off' ? 'vertical' : current.mode,
+    };
+    setSymmetry(next);
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(SYMMETRY_RULER_STORAGE_KEY, JSON.stringify(next));
+      }
+    } catch {
+      // Ignore storage write errors
+    }
+    if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+      window.dispatchEvent(new CustomEvent(SYMMETRY_RULER_CHANGE_EVENT, { detail: { ...next } }));
+    }
+  };
+
+  return (
+    <button
+      type="button"
+      data-testid="focus-quick-action-symmetry"
+      disabled={disabled}
+      onClick={handleToggle}
+      aria-label={t('Toggle Symmetry Ruler')}
+      aria-pressed={isActive}
+      title={
+        isActive
+          ? t('Symmetry Ruler: ON ({mode}) — Click to disable', { mode: symmetry.mode })
+          : t('Toggle Symmetry Ruler')
+      }
+      className={`w-7 h-7 rounded-full flex items-center justify-center transition-colors shrink-0 ${
+        disabled
+          ? 'opacity-35 cursor-not-allowed text-ui-disabled'
+          : isActive
+            ? 'bg-ui-control-active text-ui-accent border border-ui-accent-border cursor-pointer'
+            : 'text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover border border-transparent cursor-pointer'
+      }`}
+    >
+      <svg viewBox="0 0 16 16" fill="none" aria-hidden="true" className="w-3.5 h-3.5">
+        <line x1="8" y1="1.5" x2="8" y2="14.5" stroke="currentColor" strokeWidth="1.4" strokeDasharray="2 1.5" />
+        <path d="M5.5 4.5L2.5 8L5.5 11.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+        <path d="M10.5 4.5L13.5 8L10.5 11.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+      </svg>
+    </button>
+  );
+});
+FocusSymmetryQuickToggle.displayName = 'FocusSymmetryQuickToggle';
 
 export const FocusQuickActionDock: React.FC<FocusQuickActionDockProps> = React.memo(
   ({ commandHandlers, floatingOpacity, isAutoFaded, customPosition }) => {
@@ -51,6 +179,11 @@ export const FocusQuickActionDock: React.FC<FocusQuickActionDockProps> = React.m
       customPosition,
       handleDragStartExtra
     );
+
+    useEffect(() => {
+      notifyOccludersDirty();
+      return () => notifyOccludersDirty();
+    }, [customizeOpen, quickActionIds.length, customPosition?.x, customPosition?.y]);
 
     const catalogById = useMemo(
       () => new Map(COMMAND_CATALOG.map((entry) => [entry.id, entry])),
@@ -140,6 +273,7 @@ export const FocusQuickActionDock: React.FC<FocusQuickActionDockProps> = React.m
           role="toolbar"
           aria-label={t('Focus Quick Actions')}
           data-testid="focus-quick-action-dock"
+          data-native-occluder="true"
           data-anchor-side={isFixed ? 'custom' : 'bottom-center'}
           data-hud-blur={floatingOpacity < 0.98 ? 'true' : 'false'}
           data-auto-faded={String(effectiveAutoFade)}
@@ -203,6 +337,9 @@ export const FocusQuickActionDock: React.FC<FocusQuickActionDockProps> = React.m
 
           <span aria-hidden="true" className="h-4 w-px bg-ui-subtle shrink-0 mx-0.5" />
 
+          {/* Compact Symmetry Ruler Quick Toggle */}
+          <FocusSymmetryQuickToggle disabled={!commandHandlers.hasOpenDocument} />
+
           {/* Inline Customize (+) Popover Trigger */}
           <button
             ref={customizeBtnRef}
@@ -239,6 +376,7 @@ export const FocusQuickActionDock: React.FC<FocusQuickActionDockProps> = React.m
               role="dialog"
               aria-label={t('Customize Focus Quick Actions')}
               data-testid="focus-quick-action-customize-popover"
+              data-native-occluder="true"
               onPointerDown={(e) => e.stopPropagation()}
               onWheel={(e) => e.stopPropagation()}
               style={{

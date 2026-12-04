@@ -11,7 +11,7 @@ import {
   splitCubicBezier,
   toggleBezierAnchorSmooth,
 } from '../bezierEngine';
-import { computeStrokeBounds, pinchVectorStroke, tessellateStroke } from '../vectorEngine';
+import { computeStrokeBounds, tessellateStroke } from '../vectorEngine';
 import type { VectorKnot, VectorStroke } from '../../types/editor';
 
 describe('True Cubic Bézier Pen Engine & VectorStroke Integration', () => {
@@ -146,7 +146,7 @@ describe('True Cubic Bézier Pen Engine & VectorStroke Integration', () => {
     expect(toggledCorner[0].handleOut).toBeNull();
   });
 
-  it('integrates true Bézier strokes with VectorStroke bounds, tessellation, SVG path, and pinchVectorStroke', () => {
+  it('integrates true Bézier strokes with VectorStroke bounds, tessellation, and SVG path', () => {
     const knots: VectorKnot[] = [
       {
         x: 0,
@@ -193,12 +193,6 @@ describe('True Cubic Bézier Pen Engine & VectorStroke Integration', () => {
 
     const svgD = buildBezierSvgPath(knots, false);
     expect(svgD).toBe('M 0 0 C 0 100, 100 100, 100 0');
-
-    // Pinching knot translates its handleOut along with it
-    const pinched = pinchVectorStroke(stroke, { x: 0, y: 0 }, 20, { x: 10, y: 5 });
-    expect(pinched.knots[0].x).toBeCloseTo(10);
-    expect(pinched.knots[0].handleOut?.x).toBeCloseTo(10);
-    expect(pinched.knots[0].handleOut?.y).toBeCloseTo(105);
-    expect(computeBezierPathBounds(pinched.knots, false).maxY).toBeGreaterThan(75);
+    expect(computeBezierPathBounds(knots, false).maxY).toBeCloseTo(77, 1);
   });
 });

@@ -109,6 +109,7 @@ struct SlotRecord {
     version: u64,
     last_access_seq: u64,
     pin_count: u32,
+    in_flight_gen: u64,
     ref_bit: bool,
 }
 
@@ -121,6 +122,7 @@ impl SlotRecord {
             version: 0,
             last_access_seq: 0,
             pin_count: 0,
+            in_flight_gen: 0,
             ref_bit: false,
         }
     }
@@ -129,20 +131,31 @@ impl SlotRecord {
     fn is_free(&self) -> bool {
         self.key.is_none() && self.solid_color.is_none() && self.pin_count == 0
     }
+
+    #[inline]
+    fn is_protected(&self, active_in_flight_gen: u64) -> bool {
+        self.pin_count > 0
+            || (active_in_flight_gen != 0 && self.in_flight_gen == active_in_flight_gen)
+    }
 }
 
-/// O(1) amortized Clock (Second-Chance LRU) victim selector that strictly skips pinned slots.
-/// Returns `None` if every single slot in `slots` currently has `pin_count > 0`.
-fn select_clock_victim(slots: &mut [SlotRecord], hand: &mut usize) -> Option<usize> {
+/// O(1) amortized Clock (Second-Chance LRU) victim selector that strictly skips pinned
+/// and current-frame in-flight slots.
+/// Returns `None` if every single slot in `slots` is currently pinned or in-flight.
+fn select_clock_victim(
+    slots: &mut [SlotRecord],
+    hand: &mut usize,
+    active_in_flight_gen: u64,
+) -> Option<usize> {
     let n = slots.len();
     if n == 0 {
         return None;
     }
     let mut idx = *hand % n;
-    // Two full revolutions guarantee finding any unpinned slot (first pass clears ref_bit, second evicts).
+    // Two full revolutions guarantee finding any unpinned/non-in-flight slot (first pass clears ref_bit, second evicts).
     for _ in 0..(n * 2) {
         let rec = &mut slots[idx];
-        if rec.pin_count == 0 {
+        if !rec.is_protected(active_in_flight_gen) {
             if !rec.ref_bit {
                 *hand = (idx + 1) % n;
                 return Some(idx);
@@ -157,18 +170,43 @@ fn select_clock_victim(slots: &mut [SlotRecord], hand: &mut usize) -> Option<usi
     None
 }
 
-/// Extreme fallback only if every slot in the atlas is simultaneously pinned and cannot grow.
-/// Picks the oldest slot WITHOUT resetting its `pin_count` (preserving caller ref-counting).
-fn select_oldest_pinned_fallback(slots: &[SlotRecord]) -> usize {
-    let mut fallback_idx = 0usize;
-    let mut oldest = u64::MAX;
+/// Extreme fallback only if every slot in the atlas is simultaneously pinned/in-flight and cannot grow.
+/// Strictly prefers unpinned (`pin_count == 0`) slots over pinned slots, and non-in-flight over in-flight,
+/// and NEVER resets `pin_count` (preserving caller ref-counting).
+fn select_oldest_pinned_fallback(slots: &[SlotRecord], active_in_flight_gen: u64) -> usize {
+    let mut best_unpinned_non_inflight: Option<(usize, u64)> = None;
+    let mut best_unpinned_inflight: Option<(usize, u64)> = None;
+    let mut best_pinned_non_inflight: Option<(usize, u64)> = None;
+    let mut best_any: Option<(usize, u64)> = None;
+
     for (i, rec) in slots.iter().enumerate() {
-        if rec.last_access_seq < oldest {
-            oldest = rec.last_access_seq;
-            fallback_idx = i;
+        let is_pinned = rec.pin_count > 0;
+        let is_inflight = active_in_flight_gen != 0 && rec.in_flight_gen == active_in_flight_gen;
+        let seq = rec.last_access_seq;
+        if !is_pinned && !is_inflight {
+            if best_unpinned_non_inflight.map_or(true, |(_, s)| seq < s) {
+                best_unpinned_non_inflight = Some((i, seq));
+            }
+        } else if !is_pinned {
+            if best_unpinned_inflight.map_or(true, |(_, s)| seq < s) {
+                best_unpinned_inflight = Some((i, seq));
+            }
+        } else if !is_inflight {
+            if best_pinned_non_inflight.map_or(true, |(_, s)| seq < s) {
+                best_pinned_non_inflight = Some((i, seq));
+            }
+        }
+        if best_any.map_or(true, |(_, s)| seq < s) {
+            best_any = Some((i, seq));
         }
     }
-    fallback_idx
+
+    best_unpinned_non_inflight
+        .or(best_unpinned_inflight)
+        .or(best_pinned_non_inflight)
+        .or(best_any)
+        .map(|(i, _)| i)
+        .unwrap_or(0)
 }
 
 fn pop_free_slot(slots: &[SlotRecord], free_list: &mut Vec<u32>) -> Option<usize> {
@@ -218,6 +256,7 @@ pub struct GpuTilePool {
     atlas_texture: wgpu::Texture,
     atlas_array_view: wgpu::TextureView,
     capacity: u32,
+    max_grow_capacity: u32,
 
     // Dedicated 256×256 Rgba16Float storage target for compute mipmap output (512 KB)
     mipmap_scratch_tex: wgpu::Texture,
@@ -263,9 +302,13 @@ pub struct GpuTilePool {
     key_to_slot: HashMap<GpuTileKey, u32>,
     solid_color_to_slot: HashMap<[u16; 4], u32>,
     pinned_slots_count: u32,
+    in_flight_gen: u64,
+    next_in_flight_gen: u64,
     access_seq: u64,
     frame_counter: u64,
     evictions: u64,
+    color_atlas_evictions: u64,
+    color_atlas_grows: u64,
     mipmaps_generated: u64,
     mipmap_submits: u64,
 }
@@ -277,6 +320,11 @@ impl GpuTilePool {
         let max_layers = device.limits().max_texture_array_layers.max(16);
         let desired_slots = (vram_budget_bytes / BYTES_16F as u64).clamp(16, max_layers as u64) as u32;
         let capacity = desired_slots.min(max_layers);
+        let max_grow_capacity = (vram_budget_bytes
+            .saturating_mul(4)
+            .max(1024 * 1024 * 1024)
+            / BYTES_16F as u64)
+            .clamp(capacity as u64, max_layers as u64) as u32;
         let mask_capacity = (capacity / 4).clamp(16, max_layers);
 
         let (atlas_texture, atlas_array_view) = Self::create_atlas_texture(device, capacity);
@@ -386,6 +434,7 @@ impl GpuTilePool {
             atlas_texture,
             atlas_array_view,
             capacity,
+            max_grow_capacity,
             mipmap_scratch_tex,
             mipmap_scratch_view,
             mipmap_bgl,
@@ -420,9 +469,13 @@ impl GpuTilePool {
             key_to_slot: HashMap::with_capacity(capacity as usize),
             solid_color_to_slot: HashMap::with_capacity(8),
             pinned_slots_count: 0,
+            in_flight_gen: 0,
+            next_in_flight_gen: 1,
             access_seq: 1,
             frame_counter: 1,
             evictions: 0,
+            color_atlas_evictions: 0,
+            color_atlas_grows: 0,
             mipmaps_generated: 0,
             mipmap_submits: 0,
         }
@@ -683,6 +736,56 @@ impl GpuTilePool {
         self.frame_counter = self.frame_counter.saturating_add(1);
     }
 
+    /// Marks the start of a render `CommandEncoder` recording pass. Any color slot uploaded,
+    /// pinned, or looked up until [`Self::end_frame_in_flight`] (or [`Self::unpin_all_pinned`])
+    /// is protected from LRU eviction so earlier draw calls in the unsubmitted encoder can never
+    /// have their backing slice overwritten.
+    #[inline]
+    pub fn begin_frame_in_flight(&mut self) {
+        let gen = self.next_in_flight_gen.max(1);
+        self.next_in_flight_gen = gen.wrapping_add(1).max(1);
+        self.in_flight_gen = gen;
+    }
+
+    /// Releases current-frame in-flight slot protection after command submission completes.
+    #[inline]
+    pub fn end_frame_in_flight(&mut self) {
+        self.in_flight_gen = 0;
+    }
+
+    /// Returns whether a color atlas slot is referenced by the current unsubmitted encoder.
+    #[inline]
+    pub fn is_slot_in_flight(&self, slot: u32) -> bool {
+        self.in_flight_gen != 0
+            && self
+                .slots
+                .get(slot as usize)
+                .is_some_and(|rec| rec.in_flight_gen == self.in_flight_gen)
+    }
+
+    /// Total color atlas LRU evictions recorded (separate from mask/impasto pools).
+    #[inline]
+    pub fn color_atlas_evictions(&self) -> u64 {
+        self.color_atlas_evictions
+    }
+
+    /// Total times the color `Rgba16Float` atlas dynamically grew to prevent dropping in-flight tiles.
+    #[inline]
+    pub fn color_atlas_grows(&self) -> u64 {
+        self.color_atlas_grows
+    }
+
+    /// Maximum slot capacity the color atlas may grow to under multi-layer VRAM pressure.
+    #[inline]
+    pub fn max_grow_capacity(&self) -> u32 {
+        self.max_grow_capacity
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_max_grow_capacity_for_test(&mut self, cap: u32) {
+        self.max_grow_capacity = cap.max(self.capacity);
+    }
+
     #[inline]
     fn next_access_seq(&mut self) -> u64 {
         self.access_seq = self.access_seq.saturating_add(1);
@@ -693,11 +796,15 @@ impl GpuTilePool {
     /// Reference-counted so overlapping/nested pin scopes compose cleanly.
     #[inline]
     pub fn pin_slot(&mut self, slot: u32) {
+        let gen = self.in_flight_gen;
         if let Some(rec) = self.slots.get_mut(slot as usize) {
             if rec.pin_count == 0 {
                 self.pinned_slots_count = self.pinned_slots_count.saturating_add(1);
             }
             rec.pin_count = rec.pin_count.saturating_add(1);
+            if gen != 0 {
+                rec.in_flight_gen = gen;
+            }
         }
     }
 
@@ -764,12 +871,14 @@ impl GpuTilePool {
         }
     }
 
-    /// Releases all pins across color, mask, and impasto pools (typically at frame end).
+    /// Releases all pins and in-flight frame protection across color, mask, and impasto pools
+    /// (typically at frame end).
     pub fn unpin_all_pinned(&mut self) {
         for rec in &mut self.slots {
             rec.pin_count = 0;
         }
         self.pinned_slots_count = 0;
+        self.in_flight_gen = 0;
         for rec in &mut self.mask_slots {
             rec.pin_count = 0;
         }
@@ -819,11 +928,14 @@ impl GpuTilePool {
     }
 
     /// Ensures the `R16Float` impasto atlas is allocated and returns a reference to its texture.
+    /// Increments `impasto_atlas_id` on lazy creation so cached bind groups rebind away from the 1×1 dummy!
     pub fn ensure_impasto_atlas_texture(&mut self, device: &wgpu::Device) -> &wgpu::Texture {
         let cap = self.impasto_desired_capacity;
-        let atlas = self
-            .impasto_atlas
-            .get_or_insert_with(|| Self::create_impasto_atlas(device, cap));
+        let impasto_id = &mut self.impasto_atlas_id;
+        let atlas = self.impasto_atlas.get_or_insert_with(|| {
+            *impasto_id = NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed);
+            Self::create_impasto_atlas(device, cap)
+        });
         &atlas.texture
     }
 
@@ -835,6 +947,11 @@ impl GpuTilePool {
     #[inline]
     pub fn capacity(&self) -> u32 {
         self.capacity
+    }
+
+    #[inline]
+    pub fn mask_capacity(&self) -> u32 {
+        self.mask_capacity
     }
 
     pub fn stats(&self) -> GpuPoolStats {
@@ -867,9 +984,13 @@ impl GpuTilePool {
     pub fn get_slot(&mut self, key: &GpuTileKey) -> Option<u32> {
         let &slot = self.key_to_slot.get(key)?;
         let seq = self.next_access_seq();
+        let gen = self.in_flight_gen;
         let rec = &mut self.slots[slot as usize];
         rec.last_access_seq = seq;
         rec.ref_bit = true;
+        if gen != 0 {
+            rec.in_flight_gen = gen;
+        }
         Some(slot)
     }
 
@@ -877,19 +998,44 @@ impl GpuTilePool {
     pub fn get_solid_color_slot(&mut self, rgba16f: [u16; 4]) -> Option<u32> {
         let &slot = self.solid_color_to_slot.get(&rgba16f)?;
         let seq = self.next_access_seq();
+        let gen = self.in_flight_gen;
         let rec = &mut self.slots[slot as usize];
         rec.last_access_seq = seq;
         rec.ref_bit = true;
+        if gen != 0 {
+            rec.in_flight_gen = gen;
+        }
         Some(slot)
     }
 
     /// Ensures a single shared `Rgba16Float` VRAM slot exists for uniform `rgba16f` solid color,
     /// uploading once per unique solid color so full-canvas solid backgrounds consume 1 slot total.
     pub fn ensure_solid_color_slot(&mut self, queue: &wgpu::Queue, rgba16f: [u16; 4]) -> u32 {
+        self.ensure_solid_color_slot_inner(None, queue, rgba16f)
+    }
+
+    /// Growable variant of [`Self::ensure_solid_color_slot`] that dynamically expands the color
+    /// atlas instead of overwriting pinned or in-flight slots.
+    pub fn ensure_solid_color_slot_growable(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        rgba16f: [u16; 4],
+    ) -> u32 {
+        self.ensure_solid_color_slot_inner(Some(device), queue, rgba16f)
+    }
+
+    fn ensure_solid_color_slot_inner(
+        &mut self,
+        device: Option<&wgpu::Device>,
+        queue: &wgpu::Queue,
+        rgba16f: [u16; 4],
+    ) -> u32 {
         if let Some(slot) = self.get_solid_color_slot(rgba16f) {
             return slot;
         }
-        let slot = self.acquire_solid_color_slot(rgba16f);
+        let grow = device.map(|d| (d, queue));
+        let slot = self.acquire_solid_color_slot_inner(grow, rgba16f);
         self.upload_rgba16f_scratch.resize(BYTES_16F, 0);
         let mut px = [0u8; 8];
         px[0..2].copy_from_slice(&rgba16f[0].to_le_bytes());
@@ -910,9 +1056,13 @@ impl GpuTilePool {
             return None;
         }
         let seq = self.next_access_seq();
+        let gen = self.in_flight_gen;
         let rec = &mut self.slots[slot as usize];
         rec.last_access_seq = seq;
         rec.ref_bit = true;
+        if gen != 0 {
+            rec.in_flight_gen = gen;
+        }
         Some(slot)
     }
 
@@ -1055,6 +1205,67 @@ impl GpuTilePool {
         true
     }
 
+    /// Grows the `Rgba16Float` color atlas texture array when all slots are pinned or in-flight,
+    /// preserving all resident slices via GPU copy and rebuilding the compute mipmap bind group.
+    pub fn try_grow_color_atlas(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
+        let max_layers = device
+            .limits()
+            .max_texture_array_layers
+            .max(16)
+            .min(self.max_grow_capacity.max(self.capacity));
+        if self.capacity >= max_layers {
+            return false;
+        }
+        let old_cap = self.capacity;
+        let new_cap = (old_cap.saturating_mul(2)).min(max_layers);
+        if new_cap <= old_cap {
+            return false;
+        }
+        let (new_tex, new_view) = Self::create_atlas_texture(device, new_cap);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("ink-color-atlas-grow-copy"),
+        });
+        encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.atlas_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: &new_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width: TILE_SIZE as u32,
+                height: TILE_SIZE as u32,
+                depth_or_array_layers: old_cap,
+            },
+        );
+        queue.submit(Some(encoder.finish()));
+
+        self.atlas_texture = new_tex;
+        self.atlas_array_view = new_view;
+        self.capacity = new_cap;
+        self.slots
+            .resize_with(new_cap as usize, SlotRecord::empty);
+        for s in (old_cap..new_cap).rev() {
+            self.free_slots.push(s);
+        }
+        self.mipmap_bind_group = Self::create_mipmap_bind_group(
+            device,
+            &self.mipmap_bgl,
+            &self.mipmap_uniform_buf,
+            &self.atlas_array_view,
+            &self.mipmap_scratch_view,
+        );
+        self.atlas_id = NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed);
+        self.color_atlas_grows = self.color_atlas_grows.saturating_add(1);
+        true
+    }
+
     /// Lazily allocates an `R16Float` impasto heightfield slot (creating the atlas on first use).
     pub fn acquire_impasto_slot(
         &mut self,
@@ -1063,6 +1274,18 @@ impl GpuTilePool {
         version: u64,
     ) -> u32 {
         self.acquire_impasto_slot_inner(device, None, key, version)
+    }
+
+    /// Lazily allocates an `R16Float` impasto heightfield slot, cleanly growing the impasto atlas
+    /// if all existing slots are currently pinned.
+    pub fn acquire_impasto_slot_growable(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        key: GpuTileKey,
+        version: u64,
+    ) -> u32 {
+        self.acquire_impasto_slot_inner(device, Some(queue), key, version)
     }
 
     fn acquire_impasto_slot_inner(
@@ -1097,7 +1320,7 @@ impl GpuTilePool {
             return free_idx as u32;
         }
 
-        let victim_opt = select_clock_victim(&mut atlas.slots, &mut atlas.clock_hand);
+        let victim_opt = select_clock_victim(&mut atlas.slots, &mut atlas.clock_hand, 0);
         let victim = match victim_opt {
             Some(v) => v,
             None => {
@@ -1118,7 +1341,7 @@ impl GpuTilePool {
                     }
                 }
                 let atlas = self.impasto_atlas.as_mut().expect("impasto atlas exists");
-                select_oldest_pinned_fallback(&atlas.slots)
+                select_oldest_pinned_fallback(&atlas.slots, 0)
             }
         };
 
@@ -1228,66 +1451,122 @@ impl GpuTilePool {
         }
     }
 
-    fn allocate_color_victim(&mut self) -> usize {
+    fn allocate_color_victim_inner(
+        &mut self,
+        grow: Option<(&wgpu::Device, &wgpu::Queue)>,
+    ) -> usize {
         if let Some(free_idx) = pop_free_slot(&self.slots, &mut self.free_slots) {
             return free_idx;
         }
-        let victim_idx = match select_clock_victim(&mut self.slots, &mut self.clock_hand) {
+        let active_gen = self.in_flight_gen;
+        let victim_idx = match select_clock_victim(&mut self.slots, &mut self.clock_hand, active_gen)
+        {
             Some(idx) => idx,
             None => {
-                // Extreme fallback: every slot in the color atlas is simultaneously pinned.
+                // Every color slot is currently pinned or in-flight in the active encoder:
+                // grow the color atlas cleanly when device+queue are provided so zero visible
+                // tiles are dropped and zero in-flight draw calls are overwritten!
+                if let Some((device, queue)) = grow {
+                    if self.try_grow_color_atlas(device, queue) {
+                        if let Some(free_idx) = pop_free_slot(&self.slots, &mut self.free_slots) {
+                            return free_idx;
+                        }
+                    }
+                }
+                // Extreme fallback: hardware max_texture_array_layers reached and all slots pinned.
                 // NEVER reset `pin_count` or decrement `pinned_slots_count` here so active
                 // pin-scope holders' subsequent `unpin_slot()` calls remain balanced!
-                select_oldest_pinned_fallback(&self.slots)
+                select_oldest_pinned_fallback(&self.slots, active_gen)
             }
         };
         if let Some(old_key) = self.slots[victim_idx].key.take() {
             self.key_to_slot.remove(&old_key);
             self.evictions = self.evictions.saturating_add(1);
+            self.color_atlas_evictions = self.color_atlas_evictions.saturating_add(1);
         } else if let Some(old_solid) = self.slots[victim_idx].solid_color.take() {
             self.solid_color_to_slot.remove(&old_solid);
             self.evictions = self.evictions.saturating_add(1);
+            self.color_atlas_evictions = self.color_atlas_evictions.saturating_add(1);
         }
         victim_idx
     }
 
-    fn acquire_solid_color_slot(&mut self, rgba16f: [u16; 4]) -> u32 {
+    fn acquire_solid_color_slot_inner(
+        &mut self,
+        grow: Option<(&wgpu::Device, &wgpu::Queue)>,
+        rgba16f: [u16; 4],
+    ) -> u32 {
         let seq = self.next_access_seq();
+        let gen = self.in_flight_gen;
         if let Some(&existing) = self.solid_color_to_slot.get(&rgba16f) {
             let rec = &mut self.slots[existing as usize];
             rec.last_access_seq = seq;
             rec.ref_bit = true;
+            if gen != 0 {
+                rec.in_flight_gen = gen;
+            }
             return existing;
         }
-        let victim_idx = self.allocate_color_victim();
+        let victim_idx = self.allocate_color_victim_inner(grow);
         let rec = &mut self.slots[victim_idx];
         rec.key = None;
         rec.solid_color = Some(rgba16f);
         rec.version = 0;
         rec.last_access_seq = seq;
         rec.ref_bit = true;
+        if gen != 0 {
+            rec.in_flight_gen = gen;
+        }
         self.solid_color_to_slot.insert(rgba16f, victim_idx as u32);
         victim_idx as u32
     }
 
     /// Allocates a free slot or evicts the least-recently-used unpinned slot from the L1 VRAM pool.
     pub fn acquire_slot(&mut self, key: GpuTileKey, version: u64) -> u32 {
+        self.acquire_slot_inner(None, key, version)
+    }
+
+    /// Growable variant of [`Self::acquire_slot`] that dynamically expands the color atlas
+    /// when all slots are pinned or referenced in the current unsubmitted encoder.
+    pub fn acquire_slot_growable(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        key: GpuTileKey,
+        version: u64,
+    ) -> u32 {
+        self.acquire_slot_inner(Some((device, queue)), key, version)
+    }
+
+    fn acquire_slot_inner(
+        &mut self,
+        grow: Option<(&wgpu::Device, &wgpu::Queue)>,
+        key: GpuTileKey,
+        version: u64,
+    ) -> u32 {
         let seq = self.next_access_seq();
+        let gen = self.in_flight_gen;
         if let Some(&existing) = self.key_to_slot.get(&key) {
             let rec = &mut self.slots[existing as usize];
             rec.version = version;
             rec.last_access_seq = seq;
             rec.ref_bit = true;
+            if gen != 0 {
+                rec.in_flight_gen = gen;
+            }
             return existing;
         }
 
-        let victim_idx = self.allocate_color_victim();
+        let victim_idx = self.allocate_color_victim_inner(grow);
         let rec = &mut self.slots[victim_idx];
         rec.key = Some(key);
         rec.solid_color = None;
         rec.version = version;
         rec.last_access_seq = seq;
         rec.ref_bit = true;
+        if gen != 0 {
+            rec.in_flight_gen = gen;
+        }
         self.key_to_slot.insert(key, victim_idx as u32);
         victim_idx as u32
     }
@@ -1303,26 +1582,56 @@ impl GpuTilePool {
         tile: &TileData,
         scratch: Option<&dyn ScratchBackend>,
     ) -> Result<u32, String> {
+        self.ensure_tile_uploaded_inner(None, queue, key, tile, scratch)
+    }
+
+    /// Growable variant of [`Self::ensure_tile_uploaded`] that dynamically expands the color atlas
+    /// when all slots are pinned/in-flight instead of dropping or corrupting visible tiles.
+    pub fn ensure_tile_uploaded_growable(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        key: GpuTileKey,
+        tile: &TileData,
+        scratch: Option<&dyn ScratchBackend>,
+    ) -> Result<u32, String> {
+        self.ensure_tile_uploaded_inner(Some(device), queue, key, tile, scratch)
+    }
+
+    fn ensure_tile_uploaded_inner(
+        &mut self,
+        device: Option<&wgpu::Device>,
+        queue: &wgpu::Queue,
+        key: GpuTileKey,
+        tile: &TileData,
+        scratch: Option<&dyn ScratchBackend>,
+    ) -> Result<u32, String> {
         if let Some(solid_16f) = tile.solid_rgba16f() {
             // If this key previously held a non-solid per-tile slot, release it.
             self.evict_key(&key);
-            return Ok(self.ensure_solid_color_slot(queue, solid_16f));
+            return Ok(self.ensure_solid_color_slot_inner(device, queue, solid_16f));
         }
 
         if let Some(&slot) = self.key_to_slot.get(&key) {
             let seq = self.next_access_seq();
+            let gen = self.in_flight_gen;
             let rec = &mut self.slots[slot as usize];
             rec.last_access_seq = seq;
             rec.ref_bit = true;
+            if gen != 0 {
+                rec.in_flight_gen = gen;
+            }
             if rec.version == tile.version {
                 return Ok(slot);
             }
         }
 
+        let grow = device.map(|d| (d, queue));
+
         // Fast zero-copy path when tile is already Raw Rgba16Float
         if tile.format == TileFormat::Rgba16Float {
             if let crate::tiles::TileStorage::Raw(ref raw_16f) = tile.storage {
-                let slot = self.acquire_slot(key, tile.version);
+                let slot = self.acquire_slot_inner(grow, key, tile.version);
                 Self::write_rgba16f_slice(&self.atlas_texture, queue, slot, raw_16f);
                 return Ok(slot);
             }
@@ -1333,7 +1642,7 @@ impl GpuTilePool {
             &mut self.upload_rgba16f_scratch,
             &mut self.upload_rgba8_scratch,
         )?;
-        let slot = self.acquire_slot(key, tile.version);
+        let slot = self.acquire_slot_inner(grow, key, tile.version);
         Self::write_rgba16f_slice(&self.atlas_texture, queue, slot, &self.upload_rgba16f_scratch);
         Ok(slot)
     }
@@ -1460,7 +1769,7 @@ impl GpuTilePool {
             self.mask_key_to_slot.insert(key, free_idx as u32);
             return free_idx as u32;
         }
-        let victim = match select_clock_victim(&mut self.mask_slots, &mut self.mask_clock_hand) {
+        let victim = match select_clock_victim(&mut self.mask_slots, &mut self.mask_clock_hand, 0) {
             Some(v) => v,
             None => {
                 if self.try_grow_mask_atlas(device, queue) {
@@ -1477,7 +1786,7 @@ impl GpuTilePool {
                         return free_idx as u32;
                     }
                 }
-                select_oldest_pinned_fallback(&self.mask_slots)
+                select_oldest_pinned_fallback(&self.mask_slots, 0)
             }
         };
         if let Some(old) = self.mask_slots[victim].key.take() {
@@ -1586,7 +1895,10 @@ impl GpuTilePool {
         let mut chunk_pins: Vec<u32> = Vec::with_capacity(jobs.len() * 5);
 
         for job in jobs {
-            if self.unpinned_slot_count() <= 5 && !dispatches.is_empty() {
+            if self.unpinned_slot_count() <= 5
+                && !dispatches.is_empty()
+                && self.capacity >= self.max_grow_capacity
+            {
                 self.submit_mipmap_jobs(device, queue, &dispatches);
                 dispatches.clear();
                 for s in chunk_pins.drain(..) {
@@ -1597,7 +1909,7 @@ impl GpuTilePool {
                 self.pin_slot(s);
                 chunk_pins.push(s);
             }
-            let dst_slot = self.acquire_slot(job.parent_key.clone(), job.version);
+            let dst_slot = self.acquire_slot_growable(device, queue, job.parent_key, job.version);
             self.pin_slot(dst_slot);
             chunk_pins.push(dst_slot);
             dst_slots.push(dst_slot);
@@ -1714,6 +2026,7 @@ impl GpuTilePool {
             let rec = &mut self.slots[slot as usize];
             rec.key = None;
             rec.version = 0;
+            rec.in_flight_gen = 0;
             rec.ref_bit = false;
             if rec.pin_count > 0 {
                 rec.pin_count = 0;
@@ -1734,6 +2047,7 @@ impl GpuTilePool {
                 let rec = &mut self.slots[slot as usize];
                 rec.key = None;
                 rec.version = 0;
+                rec.in_flight_gen = 0;
                 rec.ref_bit = false;
                 if rec.pin_count > 0 {
                     rec.pin_count = 0;
@@ -1790,6 +2104,7 @@ impl GpuTilePool {
                 let rec = &mut self.slots[slot as usize];
                 rec.key = None;
                 rec.version = 0;
+                rec.in_flight_gen = 0;
                 rec.ref_bit = false;
                 if rec.pin_count > 0 {
                     rec.pin_count = 0;
@@ -1872,6 +2187,7 @@ impl GpuTilePool {
                 let rec = &mut slots[slot as usize];
                 rec.key = None;
                 rec.version = 0;
+                rec.in_flight_gen = 0;
                 rec.ref_bit = false;
                 if rec.pin_count > 0 {
                     rec.pin_count = 0;
@@ -1939,6 +2255,7 @@ impl GpuTilePool {
         self.key_to_slot.clear();
         self.solid_color_to_slot.clear();
         self.pinned_slots_count = 0;
+        self.in_flight_gen = 0;
         for rec in &mut self.slots {
             *rec = SlotRecord::empty();
         }
@@ -2088,7 +2405,9 @@ fn ensure_grid_lod_tile_recursive_interned(
             lod: 0,
             coord,
         };
-        return tile_pool.ensure_tile_uploaded(queue, key, tile, scratch).ok();
+        return tile_pool
+            .ensure_tile_uploaded_growable(device, queue, key, tile, scratch)
+            .ok();
     }
 
     let key = GpuTileKey {
@@ -2100,7 +2419,7 @@ fn ensure_grid_lod_tile_recursive_interned(
 
     if let Some(solid_16f) = uniform_solid_color_for_lod_tile(grid, lod, coord, doc_w, doc_h) {
         tile_pool.evict_key(&key);
-        return Some(tile_pool.ensure_solid_color_slot(queue, solid_16f));
+        return Some(tile_pool.ensure_solid_color_slot_growable(device, queue, solid_16f));
     }
 
     let expected_ver = compute_lod_tile_version(grid, lod, coord);
@@ -2242,7 +2561,7 @@ pub fn regenerate_grid_lods_batched(
             if let Some(solid_16f) = uniform_solid_color_for_lod_tile(grid, lod, coord, doc_w, doc_h)
             {
                 tile_pool.evict_key(&key);
-                let _ = tile_pool.ensure_solid_color_slot(queue, solid_16f);
+                let _ = tile_pool.ensure_solid_color_slot_growable(device, queue, solid_16f);
                 levels[lod_idx].remove(&coord);
                 continue;
             }
@@ -2273,11 +2592,15 @@ pub fn regenerate_grid_lods_batched(
         }
     }
 
-    // 3. Emit LOD 1 -> 2 -> 3 bottom-up into ONE dynamic-uniform CommandEncoder + queue.submit!
+    // 3. Emit LOD 1 -> 2 -> 3 bottom-up into ONE dynamic-uniform CommandEncoder + queue.submit
+    //    (chunking early whenever unpinned slots get tight so throwaway LOD 0..2 children reuse
+    //     existing atlas slots instead of growing VRAM to 1 GB or evicting other layers' pinned LODs).
     let mut dispatches: Vec<(MipmapUniforms, u32)> = Vec::with_capacity(
         levels[0].len() + levels[1].len() + levels[2].len(),
     );
-    let mut chunk_pins: Vec<u32> = Vec::with_capacity(dispatches.capacity() * 5);
+    let mut pending_submit_pins: Vec<u32> = Vec::with_capacity(dispatches.capacity() * 4);
+    let mut prev_level_pins: Vec<u32> = Vec::new();
+    let mut cur_level_pins: Vec<u32> = Vec::new();
 
     for (lod_idx, level_set) in levels.iter().enumerate() {
         if level_set.is_empty() {
@@ -2299,12 +2622,22 @@ pub fn regenerate_grid_lods_batched(
                 .copied()
                 .unwrap_or_else(|| compute_lod_tile_version(grid, lod, coord));
 
-            // If pool unpinned space is tight, submit current batch and release pins first
-            if tile_pool.unpinned_slot_count() <= 5 && !dispatches.is_empty() {
+            // Flush accumulated dispatches and release consumed child pins BEFORE growing the atlas
+            // so transient LOD 0..2 scratch tiles stay bounded inside the existing VRAM budget.
+            let flush_margin = (tile_pool.capacity() / 8).clamp(5, 32);
+            if tile_pool.unpinned_slot_count() <= flush_margin && !dispatches.is_empty() {
                 tile_pool.submit_mipmap_jobs(device, queue, &dispatches);
                 dispatches.clear();
-                for s in chunk_pins.drain(..) {
+                for s in pending_submit_pins.drain(..) {
                     tile_pool.unpin_slot(s);
+                }
+                if tile_pool.unpinned_slot_count() <= flush_margin {
+                    for s in prev_level_pins.drain(..) {
+                        tile_pool.unpin_slot(s);
+                    }
+                    for s in cur_level_pins.drain(..) {
+                        tile_pool.unpin_slot(s);
+                    }
                 }
             }
 
@@ -2325,19 +2658,20 @@ pub fn regenerate_grid_lods_batched(
                             lod: 0,
                             coord: *cc,
                         };
-                        if let Ok(slot) = tile_pool.ensure_tile_uploaded(queue, ckey, tile, scratch)
+                        if let Ok(slot) = tile_pool
+                            .ensure_tile_uploaded_growable(device, queue, ckey, tile, scratch)
                         {
                             tile_pool.pin_slot(slot);
-                            chunk_pins.push(slot);
+                            pending_submit_pins.push(slot);
                             child_slots[qi] = Some(slot);
                         }
                     }
                 } else if let Some(solid_16f) =
                     uniform_solid_color_for_lod_tile(grid, lod - 1, *cc, doc_w, doc_h)
                 {
-                    let slot = tile_pool.ensure_solid_color_slot(queue, solid_16f);
+                    let slot = tile_pool.ensure_solid_color_slot_growable(device, queue, solid_16f);
                     tile_pool.pin_slot(slot);
-                    chunk_pins.push(slot);
+                    pending_submit_pins.push(slot);
                     child_slots[qi] = Some(slot);
                 } else {
                     let ckey = GpuTileKey {
@@ -2353,7 +2687,7 @@ pub fn regenerate_grid_lods_batched(
                     if child_ver != 0 {
                         if let Some(slot) = tile_pool.get_slot_if_version(&ckey, child_ver) {
                             tile_pool.pin_slot(slot);
-                            chunk_pins.push(slot);
+                            pending_submit_pins.push(slot);
                             child_slots[qi] = Some(slot);
                         } else {
                             // Only reachable under ultra-tight VRAM chunk eviction: flush pending batch
@@ -2361,13 +2695,13 @@ pub fn regenerate_grid_lods_batched(
                             if !dispatches.is_empty() {
                                 tile_pool.submit_mipmap_jobs(device, queue, &dispatches);
                                 dispatches.clear();
-                                for s in chunk_pins.drain(..) {
+                                for s in pending_submit_pins.drain(..) {
                                     tile_pool.unpin_slot(s);
                                 }
                                 // Re-pin earlier quadrants of this tile so they stay protected
                                 for prev_s in child_slots.iter().take(qi).flatten() {
                                     tile_pool.pin_slot(*prev_s);
-                                    chunk_pins.push(*prev_s);
+                                    pending_submit_pins.push(*prev_s);
                                 }
                             }
                             if let Some(slot) = ensure_grid_lod_tile_recursive_interned(
@@ -2384,7 +2718,7 @@ pub fn regenerate_grid_lods_batched(
                                 scratch,
                             ) {
                                 tile_pool.pin_slot(slot);
-                                chunk_pins.push(slot);
+                                pending_submit_pins.push(slot);
                                 child_slots[qi] = Some(slot);
                             }
                         }
@@ -2393,9 +2727,10 @@ pub fn regenerate_grid_lods_batched(
             }
 
             if child_slots.iter().any(|s| s.is_some()) {
-                let dst_slot = tile_pool.acquire_slot(parent_key, parent_ver);
+                let dst_slot =
+                    tile_pool.acquire_slot_growable(device, queue, parent_key, parent_ver);
                 tile_pool.pin_slot(dst_slot);
-                chunk_pins.push(dst_slot);
+                cur_level_pins.push(dst_slot);
                 dispatches.push((
                     MipmapUniforms {
                         child_slots: [
@@ -2412,12 +2747,22 @@ pub fn regenerate_grid_lods_batched(
                 tile_pool.evict_key(&parent_key);
             }
         }
+
+        // Outputs from `lod - 1` are no longer needed once the current level's dispatches submit.
+        pending_submit_pins.extend(prev_level_pins.drain(..));
+        std::mem::swap(&mut prev_level_pins, &mut cur_level_pins);
     }
 
     if !dispatches.is_empty() {
         tile_pool.submit_mipmap_jobs(device, queue, &dispatches);
     }
-    for s in chunk_pins {
+    for s in pending_submit_pins {
+        tile_pool.unpin_slot(s);
+    }
+    for s in prev_level_pins {
+        tile_pool.unpin_slot(s);
+    }
+    for s in cur_level_pins {
         tile_pool.unpin_slot(s);
     }
 }

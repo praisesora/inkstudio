@@ -202,7 +202,7 @@ export function matchesLayerFilter(layer: LayerItem, criteria: LayerFilterCriter
     case 'folder':
       return isFolderLikeLayer(layer);
     case 'text':
-      return layer.type === 'text' || layer.type === 'balloon';
+      return layer.type === 'text';
     case 'adjustment':
       return layer.type === 'adjustment';
     case 'tone':

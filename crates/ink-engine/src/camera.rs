@@ -195,7 +195,6 @@ impl NativeCameraNavigator {
         local_css_x: f32,
         local_css_y: f32,
         snap_15_deg: bool,
-        is_webtoon_mode: bool,
         cam: &mut CameraState,
     ) -> bool {
         let Some(state) = self.active.as_mut() else {
@@ -211,13 +210,12 @@ impl NativeCameraNavigator {
             } => {
                 let dx = local_css_x - *start_css_x;
                 let dy = local_css_y - *start_css_y;
-                cam.pan_x = if is_webtoon_mode {
-                    *start_pan_x
-                } else {
-                    *start_pan_x + dx
-                };
-                cam.pan_y = *start_pan_y + dy;
-                true
+                let next_x = *start_pan_x + dx;
+                let next_y = *start_pan_y + dy;
+                let changed = (next_x - cam.pan_x).abs() > 1e-4 || (next_y - cam.pan_y).abs() > 1e-4;
+                cam.pan_x = next_x;
+                cam.pan_y = next_y;
+                changed
             }
             ActiveGestureState::Rotate {
                 last_css_x,
@@ -249,10 +247,15 @@ impl NativeCameraNavigator {
                 let (sin, cos) = d_rad.sin_cos();
                 let rx = *start_pan_x - *center_x;
                 let ry = *start_pan_y - *center_y;
+                let next_pan_x = *center_x + rx * cos - ry * sin;
+                let next_pan_y = *center_y + rx * sin + ry * cos;
+                let changed = (next_rot - cam.rotation).abs() > 1e-4
+                    || (next_pan_x - cam.pan_x).abs() > 1e-4
+                    || (next_pan_y - cam.pan_y).abs() > 1e-4;
                 cam.rotation = next_rot;
-                cam.pan_x = *center_x + rx * cos - ry * sin;
-                cam.pan_y = *center_y + rx * sin + ry * cos;
-                true
+                cam.pan_x = next_pan_x;
+                cam.pan_y = next_pan_y;
+                changed
             }
             ActiveGestureState::ZoomDrag {
                 start_css_x,
@@ -265,10 +268,15 @@ impl NativeCameraNavigator {
                 let dx = local_css_x - *start_css_x;
                 let next_zoom = clamp_zoom(*start_zoom * (dx * 0.007).exp());
                 let ratio = next_zoom / (*start_zoom).max(MIN_ZOOM);
+                let next_pan_x = *anchor_x - (*anchor_x - *start_pan_x) * ratio;
+                let next_pan_y = *anchor_y - (*anchor_y - *start_pan_y) * ratio;
+                let changed = (next_zoom - cam.zoom).abs() > 1e-5
+                    || (next_pan_x - cam.pan_x).abs() > 1e-4
+                    || (next_pan_y - cam.pan_y).abs() > 1e-4;
                 cam.zoom = next_zoom;
-                cam.pan_x = *anchor_x - (*anchor_x - *start_pan_x) * ratio;
-                cam.pan_y = *anchor_y - (*anchor_y - *start_pan_y) * ratio;
-                true
+                cam.pan_x = next_pan_x;
+                cam.pan_y = next_pan_y;
+                changed
             }
         }
     }
@@ -298,12 +306,11 @@ impl NativeCameraNavigator {
         true
     }
 
-    /// Applies mouse-wheel scroll panning (used when wheel mode is `scroll` or Webtoon mode).
+    /// Applies mouse-wheel scroll panning (used when wheel mode is `scroll`).
     pub fn apply_wheel_scroll(
         delta_x: f32,
         delta_y: f32,
         shift_held: bool,
-        is_webtoon_mode: bool,
         cam: &mut CameraState,
     ) -> bool {
         let scroll_x = if shift_held { delta_y } else { delta_x };
@@ -311,9 +318,7 @@ impl NativeCameraNavigator {
         if scroll_x.abs() < 1e-5 && scroll_y.abs() < 1e-5 {
             return false;
         }
-        if !is_webtoon_mode {
-            cam.pan_x -= scroll_x;
-        }
+        cam.pan_x -= scroll_x;
         cam.pan_y -= scroll_y;
         true
     }
@@ -423,5 +428,28 @@ mod tests {
         assert!((far - 90.0).abs() < 1e-3);
         let near = compute_smooth_rotation_delta(16.0, 0.0, 0.0, 16.0, 0.0, 0.0);
         assert!(near > 0.0 && near < far * 0.3);
+    }
+
+    #[test]
+    fn test_navigator_pan_update_returns_false_on_stationary_packets() {
+        let mut cam = CameraState {
+            pan_x: 400.0,
+            pan_y: 300.0,
+            zoom: 1.0,
+            rotation: 0.0,
+            flip_x: false,
+            flip_y: false,
+        };
+        let mut nav = NativeCameraNavigator::default();
+        nav.begin(NativeNavGesture::Pan, 100.0, 100.0, 800.0, 600.0, &cam);
+        // Stationary packet at exact start coordinates must not mark camera dirty
+        assert!(!nav.update(100.0, 100.0, false, &mut cam));
+        // Actual pan movement returns true and updates pan
+        assert!(nav.update(145.0, 120.0, false, &mut cam));
+        assert!((cam.pan_x - 445.0).abs() < 1e-4);
+        assert!((cam.pan_y - 320.0).abs() < 1e-4);
+        // Repeated stationary packet at new position returns false
+        assert!(!nav.update(145.0, 120.0, false, &mut cam));
+        assert!(nav.end());
     }
 }

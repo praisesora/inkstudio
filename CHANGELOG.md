@@ -1,5 +1,48 @@
 # Changelog
 
+## v2.0.0
+
+### New
+- Ink Studio now runs on a brand-new native drawing engine built in Rust. The canvas, brushes, layers, selections, fill, transform, liquify, filters, and collaboration all run directly on your graphics card instead of inside the app window
+- Added Japanese language support. Switch between `English`, `日本語`, or `Auto` in `Preferences` -> `Appearance`
+- Added a new `Pressure` tab in Brush Studio so every brush can have its own pressure curve, sensitivity, start threshold, max pressure, and pressure smoothing
+- Added Size, Opacity, and Flow by Pressure controls with their own minimum values for each brush
+- Added Copy, Paste, and Reset for brush pressure settings so you can quickly move your pressure setup from one brush to another
+- Added a `Bypass Global Curve` option so a brush can use only its own pressure curve and ignore the global tablet curve
+- Added 4 new paper textures: `Sketch Tooth`, `Sanded Pastel`, `Portrait Linen`, and `Primed Panel`
+- Added a new loading screen
+- Added protection against accidental reloads (`Ctrl+R`, `F5`, `Alt+Left` / `Alt+Right`) so you no longer lose unsaved artwork by pressing the wrong key
+
+### Improvements
+- Lines now follow your pen much faster with a lot less delay
+- Panning, zooming, and rotating the canvas is much smoother, even on big canvases with many layers
+- Large 4K and 8K canvases now use far less memory
+- Undo and Redo are now instant, even on big canvases
+- The Eyedropper now picks colors instantly
+- Liquify is much smoother on large canvases
+- Faster PNG and JPEG export
+- Natural Paint and color mixing now run in the new engine
+- Cleaned up the built-in brush set to 50 brushes. Old brushes in your Quick Brush panel and saved settings automatically switch to the closest new brush
+- `Ctrl+Z` / `Ctrl+Y` now also work for selections, Layer Solo, rulers, animation cels, and crop changes in Resize Canvas
+
+### Bug Fixes
+- Fixed drawing sometimes getting stuck until you pressed `Ctrl+Z`
+- Fixed pen strokes sometimes not starting after the tablet missed a pen lift
+- Fixed the `Alt` eyedropper sometimes staying on after letting go of `Alt`
+- Fixed strokes disappearing when an empty selection was active
+- Fixed resizing the canvas leaving transparent borders in the saved `.ink` file
+- Fixed undoing a canvas resize also wiping earlier strokes
+- Fixed dark edges around artwork after scaling the canvas
+- Fixed parts of very large canvases going missing after a resize
+
+### Other
+- Removed the Manga Effect Lines Generator
+- Removed Webtoon chapter slice export (`.zip`). Webtoon canvas presets are still available in New Canvas
+- Removed the Speech Balloon tool and balloon layers
+- Removed the Correct Line tool for vector layers
+- Removed the Smartphone preview
+- Removed the `Texture & FX` brush category and the built-in decoration brushes (lace, background, and effect stamps)
+
 ## v1.2.2
 
 ### Improvements

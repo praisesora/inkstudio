@@ -1,6 +1,5 @@
 import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react';
 import {
-  Menu,
   Sliders,
   ChevronUp,
   ChevronDown,
@@ -20,6 +19,8 @@ import {
   isValidHex,
 } from '../utils/colorUtils';
 import { safeLocalStorageGetItem, safeLocalStorageSetItem } from '../utils/safeStorage';
+import { acquireWorkspaceInteractionLock } from '../utils/workspacePointerGuard';
+import { toolStoreActions, useToolStore } from '../stores';
 import { isImeComposing, useI18n } from '../i18n';
 
 export interface ColorSliderProps {
@@ -31,6 +32,8 @@ export interface ColorSliderProps {
   colorMode?: CanvasColorMode;
   currentTool?: ToolType;
   onSelectTool?: (tool: ToolType) => void;
+  isTransparentColor?: boolean;
+  onToggleTransparentColor?: () => void;
   recentColors?: string[];
   containerWidth?: number;
   containerHeight?: number;
@@ -60,8 +63,10 @@ export const ColorSlider: React.FC<ColorSliderProps> = ({
   onSecondaryColorChange,
   onSwapColors,
   colorMode = 'color',
-  currentTool = 'brush',
-  onSelectTool,
+  currentTool: _currentTool = 'brush',
+  onSelectTool: _onSelectTool,
+  isTransparentColor: controlledTransparentColor,
+  onToggleTransparentColor,
   recentColors = [],
   containerWidth = 320,
   containerHeight,
@@ -71,6 +76,8 @@ export const ColorSlider: React.FC<ColorSliderProps> = ({
   compact = false,
 }) => {
   const { t } = useI18n();
+  const storeIsTransparent = useToolStore((s) => s.isTransparentColor);
+  const isTransparentActive = controlledTransparentColor ?? storeIsTransparent;
   // Target swatch being edited: 'primary' or 'secondary'
   const [internalActiveTarget, setInternalActiveTarget] = useState<'primary' | 'secondary'>('primary');
   const activeTarget = controlledActiveTarget ?? internalActiveTarget;
@@ -104,10 +111,14 @@ export const ColorSlider: React.FC<ColorSliderProps> = ({
   const draggingChannelRef = useRef<string | null>(null);
   draggingChannelRef.current = draggingChannel;
 
-  // Active channel values cache to prevent drift while dragging
+  // Active channel values cache to prevent drift while dragging + synchronous refs for fast-tap commit
   const [rgbValues, setRgbValues] = useState(() => hexToRgb(activeColor));
   const [hsvValues, setHsvValues] = useState(() => hexToHsv(activeColor));
   const [cmykValues, setCmykValues] = useState(() => hexToCmyk(activeColor));
+  const latestRgbRef = useRef(rgbValues);
+  const latestHsvRef = useRef(hsvValues);
+  const latestCmykRef = useRef(cmykValues);
+  const latestDraggedValueRef = useRef<{ channelId: string; value: number } | null>(null);
 
   // Container sizing
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -148,9 +159,14 @@ export const ColorSlider: React.FC<ColorSliderProps> = ({
     if (draggingChannelRef.current) return;
     const cleanHex = activeColor.startsWith('#') ? activeColor : `#${activeColor}`;
     const rgb = hexToRgb(cleanHex);
+    const hsv = hexToHsv(cleanHex);
+    const cmyk = hexToCmyk(cleanHex);
+    latestRgbRef.current = rgb;
+    latestHsvRef.current = hsv;
+    latestCmykRef.current = cmyk;
     setRgbValues(rgb);
-    setHsvValues(hexToHsv(cleanHex));
-    setCmykValues(hexToCmyk(cleanHex));
+    setHsvValues(hsv);
+    setCmykValues(cmyk);
     setHexDraft(cleanHex.replace('#', '').toUpperCase());
   }, [activeColor]);
 
@@ -170,37 +186,59 @@ export const ColorSlider: React.FC<ColorSliderProps> = ({
     [activeTarget, colorMode, onPrimaryColorChange, onSecondaryColorChange]
   );
 
-  // Channel update handler
+  // Channel update handler (updates synchronous refs so fast pointerdown+pointerup taps never revert)
   const handleChannelChange = (channelId: string, newValue: number, commit = false) => {
     if (mode === 'rgb') {
       const clamped = Math.max(0, Math.min(255, Math.round(newValue)));
-      const nextRgb = { ...rgbValues, [channelId]: clamped };
-      setRgbValues(nextRgb);
+      const nextRgb = { ...latestRgbRef.current, [channelId]: clamped };
       const nextHex = rgbToHex(nextRgb.r, nextRgb.g, nextRgb.b);
-      setHsvValues(hexToHsv(nextHex));
-      setCmykValues(hexToCmyk(nextHex));
+      const nextHsv = hexToHsv(nextHex);
+      const nextCmyk = hexToCmyk(nextHex);
+      latestRgbRef.current = nextRgb;
+      latestHsvRef.current = nextHsv;
+      latestCmykRef.current = nextCmyk;
+      latestDraggedValueRef.current = { channelId, value: clamped };
+      setRgbValues(nextRgb);
+      setHsvValues(nextHsv);
+      setCmykValues(nextCmyk);
       commitHexColor(nextHex, commit);
     } else if (mode === 'hsv') {
-      let nextHsv = { ...hsvValues };
+      const nextHsv = { ...latestHsvRef.current };
+      let storedVal = Math.round(newValue);
       if (channelId === 'h') {
-        nextHsv.h = Math.max(0, Math.min(359, Math.round(newValue)));
+        storedVal = Math.max(0, Math.min(359, Math.round(newValue)));
+        nextHsv.h = storedVal;
       } else if (channelId === 's') {
-        nextHsv.s = Math.max(0, Math.min(100, Math.round(newValue))) / 100;
+        storedVal = Math.max(0, Math.min(100, Math.round(newValue)));
+        nextHsv.s = storedVal / 100;
       } else if (channelId === 'v') {
-        nextHsv.v = Math.max(0, Math.min(100, Math.round(newValue))) / 100;
+        storedVal = Math.max(0, Math.min(100, Math.round(newValue)));
+        nextHsv.v = storedVal / 100;
       }
-      setHsvValues(nextHsv);
       const nextHex = hsvToHex(nextHsv.h, nextHsv.s, nextHsv.v);
-      setRgbValues(hexToRgb(nextHex));
-      setCmykValues(hexToCmyk(nextHex));
+      const nextRgb = hexToRgb(nextHex);
+      const nextCmyk = hexToCmyk(nextHex);
+      latestHsvRef.current = nextHsv;
+      latestRgbRef.current = nextRgb;
+      latestCmykRef.current = nextCmyk;
+      latestDraggedValueRef.current = { channelId, value: storedVal };
+      setHsvValues(nextHsv);
+      setRgbValues(nextRgb);
+      setCmykValues(nextCmyk);
       commitHexColor(nextHex, commit);
     } else if (mode === 'cmyk') {
       const clamped = Math.max(0, Math.min(100, Math.round(newValue)));
-      const nextCmyk = { ...cmykValues, [channelId]: clamped };
-      setCmykValues(nextCmyk);
+      const nextCmyk = { ...latestCmykRef.current, [channelId]: clamped };
       const nextHex = cmykToHex(nextCmyk.c, nextCmyk.m, nextCmyk.y, nextCmyk.k);
-      setRgbValues(hexToRgb(nextHex));
-      setHsvValues(hexToHsv(nextHex));
+      const nextRgb = hexToRgb(nextHex);
+      const nextHsv = hexToHsv(nextHex);
+      latestCmykRef.current = nextCmyk;
+      latestRgbRef.current = nextRgb;
+      latestHsvRef.current = nextHsv;
+      latestDraggedValueRef.current = { channelId, value: clamped };
+      setCmykValues(nextCmyk);
+      setRgbValues(nextRgb);
+      setHsvValues(nextHsv);
       commitHexColor(nextHex, commit);
     }
   };
@@ -317,42 +355,92 @@ export const ColorSlider: React.FC<ColorSliderProps> = ({
 
   // Pointer dragging on slider tracks
   const trackRefs = useRef<{ [key: string]: HTMLDivElement | null }>({});
+  const lockReleaseRef = useRef<(() => void) | null>(null);
+
+  const releaseInteractionLock = useCallback(() => {
+    if (lockReleaseRef.current) {
+      const release = lockReleaseRef.current;
+      lockReleaseRef.current = null;
+      release();
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      releaseInteractionLock();
+    };
+  }, [releaseInteractionLock]);
 
   const handlePointerDown = (channelId: string, min: number, max: number, e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
     e.preventDefault();
+    e.stopPropagation();
+    releaseInteractionLock();
+    lockReleaseRef.current = acquireWorkspaceInteractionLock(`color-slider-${channelId}`);
+    draggingChannelRef.current = channelId;
     setDraggingChannel(channelId);
-    e.currentTarget.setPointerCapture(e.pointerId);
+    try {
+      e.currentTarget.setPointerCapture?.(e.pointerId);
+    } catch {
+      // Ignore synthetic events
+    }
 
     const track = trackRefs.current[channelId];
     if (!track) return;
     const rect = track.getBoundingClientRect();
-    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const width = Math.max(1, rect.width);
+    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / width));
     const val = min + ratio * (max - min);
     handleChannelChange(channelId, val, false);
   };
 
   const handlePointerMove = (channelId: string, min: number, max: number, e: React.PointerEvent<HTMLDivElement>) => {
-    if (draggingChannel !== channelId) return;
+    if (draggingChannelRef.current !== channelId) return;
     const track = trackRefs.current[channelId];
     if (!track) return;
     const rect = track.getBoundingClientRect();
-    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const width = Math.max(1, rect.width);
+    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / width));
     const val = min + ratio * (max - min);
     handleChannelChange(channelId, val, false);
   };
 
-  const handlePointerUp = (channelId: string, e: React.PointerEvent<HTMLDivElement>) => {
-    if (draggingChannel === channelId) {
-      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-        e.currentTarget.releasePointerCapture(e.pointerId);
+  const finishChannelDrag = (
+    channelId: string,
+    e: React.PointerEvent<HTMLDivElement>,
+    commit: boolean
+  ) => {
+    if (draggingChannelRef.current !== channelId && !lockReleaseRef.current) return;
+    try {
+      if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+        e.currentTarget.releasePointerCapture?.(e.pointerId);
       }
-      setDraggingChannel(null);
-      // Final commit on release
-      const ch = channels.find((c) => c.id === channelId);
-      if (ch) {
-        handleChannelChange(channelId, ch.value, true);
+    } catch {
+      // Ignore capture release failures
+    }
+    const wasChannel = draggingChannelRef.current === channelId;
+    draggingChannelRef.current = null;
+    setDraggingChannel(null);
+    releaseInteractionLock();
+    const latestDragged = latestDraggedValueRef.current;
+    latestDraggedValueRef.current = null;
+    if (wasChannel && commit) {
+      const valueToCommit =
+        latestDragged && latestDragged.channelId === channelId
+          ? latestDragged.value
+          : channels.find((c) => c.id === channelId)?.value;
+      if (valueToCommit !== undefined) {
+        handleChannelChange(channelId, valueToCommit, true);
       }
     }
+  };
+
+  const handlePointerUp = (channelId: string, e: React.PointerEvent<HTMLDivElement>) => {
+    finishChannelDrag(channelId, e, true);
+  };
+
+  const handlePointerCancel = (channelId: string, e: React.PointerEvent<HTMLDivElement>) => {
+    finishChannelDrag(channelId, e, false);
   };
 
   const handleStep = (channelId: string, delta: number) => {
@@ -391,15 +479,12 @@ export const ColorSlider: React.FC<ColorSliderProps> = ({
     setTimeout(() => setCopiedHex(false), 1500);
   };
 
-  // Transparent Color Toggle (CSP checkered button)
-  const isTransparentActive = currentTool === 'eraser';
+  // Transparent Color Toggle (CSP checkered button — toggles transparent ink instead of switching to eraser)
   const handleToggleTransparent = () => {
-    if (onSelectTool) {
-      if (isTransparentActive) {
-        onSelectTool('brush');
-      } else {
-        onSelectTool('eraser');
-      }
+    if (onToggleTransparentColor) {
+      onToggleTransparentColor();
+    } else {
+      toolStoreActions.toggleTransparentColor();
     }
   };
 
@@ -414,12 +499,9 @@ export const ColorSlider: React.FC<ColorSliderProps> = ({
       {/* Optional Standalone Header if rendered outside ColorPanel */}
       {!hideHeader && (
         <div className="bg-ui-header px-3 py-1.5 border-b border-ui-subtle flex items-center justify-between shrink-0">
-          <div className="flex items-center space-x-2 text-xs font-medium text-ui-primary">
-            <Menu className="w-3.5 h-3.5 text-ui-icon-muted cursor-pointer hover:text-ui-primary transition-colors" />
-            <div className="flex items-center space-x-1.5">
-              <Sliders className="w-3.5 h-3.5 text-ui-accent" />
-              <span className="font-medium tracking-wide">{t('Color Slider')}</span>
-            </div>
+          <div className="flex items-center space-x-1.5 text-xs font-medium text-ui-primary">
+            <Sliders className="w-3.5 h-3.5 text-ui-accent" />
+            <span className="font-medium tracking-wide">{t('Color Slider')}</span>
           </div>
 
           {onSwapColors && (
@@ -512,11 +594,13 @@ export const ColorSlider: React.FC<ColorSliderProps> = ({
 
                 {/* Track + Caret Section */}
                 <div
+                  data-testid={`color-slider-track-${channel.id}`}
                   className="flex-1 flex flex-col justify-center cursor-pointer touch-none select-none"
                   onPointerDown={(e) => handlePointerDown(channel.id, channel.min, channel.max, e)}
                   onPointerMove={(e) => handlePointerMove(channel.id, channel.min, channel.max, e)}
                   onPointerUp={(e) => handlePointerUp(channel.id, e)}
-                  onPointerCancel={(e) => handlePointerUp(channel.id, e)}
+                  onPointerCancel={(e) => handlePointerCancel(channel.id, e)}
+                  onLostPointerCapture={(e) => handlePointerCancel(channel.id, e)}
                 >
                   {/* Track Bar */}
                   <div
@@ -591,9 +675,10 @@ export const ColorSlider: React.FC<ColorSliderProps> = ({
             <div className="flex items-center space-x-2 pt-0.5">
               <button
                 type="button"
+                data-testid="color-slider-primary-swatch"
                 onClick={() => {
                   setActiveTarget('primary');
-                  if (currentTool === 'eraser' && onSelectTool) onSelectTool('brush');
+                  if (isTransparentActive) handleToggleTransparent();
                 }}
                 title={t('Primary Color: {color} (Click to select & edit)', {
                   color: primaryColor,
@@ -608,9 +693,10 @@ export const ColorSlider: React.FC<ColorSliderProps> = ({
 
               <button
                 type="button"
+                data-testid="color-slider-secondary-swatch"
                 onClick={() => {
                   setActiveTarget('secondary');
-                  if (currentTool === 'eraser' && onSelectTool) onSelectTool('brush');
+                  if (isTransparentActive) handleToggleTransparent();
                 }}
                 title={t('Secondary Color: {color} (Click to select & edit)', {
                   color: secondaryColor,
@@ -625,8 +711,10 @@ export const ColorSlider: React.FC<ColorSliderProps> = ({
 
               <button
                 type="button"
+                data-testid="color-slider-transparent-swatch"
+                aria-pressed={isTransparentActive}
                 onClick={handleToggleTransparent}
-                title={t('Transparent Color / Eraser Mode (C)')}
+                title={t('Transparent Color (C)')}
                 className={`flex-1 ${swatchHeight} rounded-ui-sm cursor-pointer transition-all relative overflow-hidden ${
                   isTransparentActive
                     ? 'ring-1 ring-ui-accent ring-offset-1 ring-offset-ui-panel border border-ui-strong z-10'

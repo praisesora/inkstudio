@@ -79,7 +79,7 @@ describe('Rotating Brush Cursor & "This brush rotates" Setting', () => {
       orientationOffsetDeg: 0,
     });
 
-    // 3. Fixed / non-directional built-in pen presets do NOT auto-rotate
+    // 3. Pen presets: fixed pens stay non-rotating; directional pens auto-rotate with 0° offset
     expect(BUILTIN_BRUSHES.filter((b) => b.category === 'pen').map((b) => b.id)).toEqual([
       'g-pen',
       'real-g-pen',
@@ -87,22 +87,89 @@ describe('Rotating Brush Cursor & "This brush rotates" Setting', () => {
       'rough-pen',
       'dot-pen',
       'calligraphy',
+      'clean-lineart-inker',
+      'blender-ink-rough',
+      'blender-marker-chisel',
+      'blender-marker-bold',
     ]);
-    for (const id of ['g-pen', 'real-g-pen', 'textured-pen', 'dot-pen', 'calligraphy']) {
+    for (const id of [
+      'g-pen',
+      'real-g-pen',
+      'textured-pen',
+      'dot-pen',
+      'calligraphy',
+      'blender-marker-chisel',
+    ]) {
       const cfg = getBuiltinBrushConfig(id)!;
       expect(resolveBrushCursorRotationSpec(cfg, 'brush').enabled, `${id} should not auto-rotate`).toBe(
         false
       );
     }
+    for (const id of ['clean-lineart-inker', 'blender-ink-rough', 'blender-marker-bold']) {
+      const cfg = getBuiltinBrushConfig(id)!;
+      expect(resolveBrushCursorRotationSpec(cfg, 'brush'), `${id} should rotate along stroke`).toEqual({
+        enabled: true,
+        source: 'direction',
+        orientationOffsetDeg: 0,
+      });
+    }
 
-    // 4. Every built-in Natural Paint bristle brush rotates its cursor with the stroke
+    // 4. Every built-in Natural Paint bristle brush rotates its cursor with the stroke;
+    // standard profiles apply +90° perpendicular alignment while custom profile ('gilded-trowel-knife') uses 0°
     const naturalPaint = BUILTIN_BRUSHES.filter((b) => b.category === 'natural-paint');
-    expect(naturalPaint).toHaveLength(13);
+    expect(naturalPaint).toHaveLength(14);
     for (const b of naturalPaint) {
       const cfg = getBuiltinBrushConfig(b.id)!;
-      expect(resolveBrushCursorRotationSpec(cfg, 'brush').enabled, `${b.id} should auto-rotate`).toBe(
-        true
-      );
+      const spec = resolveBrushCursorRotationSpec(cfg, 'brush');
+      expect(spec.enabled, `${b.id} should auto-rotate`).toBe(true);
+      expect(spec.source, `${b.id} should track stroke direction`).toBe('direction');
+      if (b.id === 'gilded-trowel-knife') {
+        expect(cfg.bristle?.profile).toBe('custom');
+        expect(spec.orientationOffsetDeg).toBe(0);
+      } else {
+        expect(spec.orientationOffsetDeg).toBe(90);
+      }
+    }
+
+    // 5. Directional and tilt-driven brushes across sketch, brush & blend rotate accurately
+    for (const id of [
+      'sketch-pencil-2b',
+      'soft-6b-shading-pencil',
+      'conte-wax-pencil',
+      'academic-charcoal-stick',
+      'dusty-sidewalk-chalk',
+      'square-conte-chalk',
+    ]) {
+      const cfg = getBuiltinBrushConfig(id)!;
+      expect(resolveBrushCursorRotationSpec(cfg, 'brush'), `${id} should track tilt`).toEqual({
+        enabled: true,
+        source: 'tilt',
+        orientationOffsetDeg: 0,
+      });
+    }
+    for (const id of [
+      'compressed-pastel-chalk',
+      'textured-chalk-layin',
+      'toned-chalk-scumble',
+      'alla-prima-portrait-flat',
+      'classical-impasto-filbert',
+      'comfy-flat-gouache',
+      'silky-hair-wisp',
+      'blender-clay-strip-planar',
+      'lost-and-found-wedge',
+      'splash-speed-rake',
+      'kolinsky-detail-sable',
+      'chalk-grain-blender',
+      'blender-oil-smear',
+      'feathered-soften-mop',
+      'hair-fur-rake-smudge',
+    ]) {
+      const cfg = getBuiltinBrushConfig(id)!;
+      expect(resolveBrushCursorRotationSpec(cfg, 'brush'), `${id} should track stroke direction`).toEqual({
+        enabled: true,
+        source: 'direction',
+        orientationOffsetDeg: 0,
+      });
     }
   });
 

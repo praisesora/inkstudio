@@ -470,8 +470,6 @@ export const JA_COLOR: TranslationDictionary = {
   'Lasso': '投げなわ',
   'Magic Wand': '自動選択',
   'Frame Border': 'コマ枠',
-  'Speech Balloon': 'フキダシ',
-  'Correct Line': '線修正',
 
   // Contextual homonym disambiguations
   'subView::Reference': '資料',

@@ -10,8 +10,8 @@ use super::config::{
 };
 use super::dynamics::GpuBrushDab;
 use super::shaders::{
-    build_brush_dab_wgsl, build_stroke_post_tile_wgsl, build_tile_commit_compute_wgsl,
-    STROKE_DARKEN_MERGE_WGSL, WET_EDGE_TILE_WGSL,
+    build_brush_dab_wgsl, build_stroke_dab_compute_wgsl, build_stroke_post_tile_wgsl,
+    build_tile_commit_compute_wgsl, build_wet_edge_tile_wgsl,
 };
 use super::tip_cache::{BrushTextureKind, TipTextureCache};
 use crate::document::{Document, ImpastoLayerLight, LayerNode};
@@ -53,15 +53,29 @@ pub struct DabPassUniforms {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
-struct DarkenParamsUniform {
-    dst_slot: i32,
-    _pad: [i32; 3],
+struct DabComputeUniforms {
+    tile_origin_doc: [f32; 2],
+    doc_size: [f32; 2],
+    paper_size: [f32; 2],
+    paper_offset_norm: [f32; 2],
+    stroke_rand_offset: [f32; 2],
+    paper_scale: f32,
+    paper_rot_rad: f32,
+    paper_brightness: f32,
+    paper_contrast: f32,
+    _pad0: f32,
+    _pad1: f32,
+    flags0: [u32; 4],
+    flags1: [u32; 4],
+    flags2: [u32; 4],
+    range: [i32; 4],
 }
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct StrokePostUniforms {
     tile_origin_doc: [f32; 2],
+    stroke_origin_doc: [f32; 2],
     paper_size: [f32; 2],
     paper_offset_norm: [f32; 2],
     stroke_rand_offset: [f32; 2],
@@ -73,6 +87,8 @@ struct StrokePostUniforms {
     avg_pressure: f32,
     stroke_angle_rad: f32,
     _pad0: f32,
+    _pad1: f32,
+    _pad2: f32,
     slots: [i32; 4],
     paper_flags: [u32; 4],
     extra_flags: [u32; 4],
@@ -249,6 +265,33 @@ impl SparseStrokePool {
     fn get_slot(&self, coord: &TileCoord) -> Option<u32> {
         self.coord_to_slot.get(coord).copied()
     }
+
+    /// Shrinks an idle oversized sparse stroke pool back to `target_capacity` so large strokes
+    /// never permanently leak multi-hundred-MB VRAM arrays.
+    fn shrink_if_oversized(&mut self, device: &wgpu::Device, target_capacity: u32) -> bool {
+        if self.next_slot != 0 {
+            return false;
+        }
+        let clamped_target =
+            target_capacity.clamp(4, device.limits().max_texture_array_layers.max(4));
+        if self.capacity <= clamped_target {
+            return false;
+        }
+        let (new_tex, new_array_view, new_slices) =
+            Self::alloc_texture(device, self.label, clamped_target);
+        self.texture = new_tex;
+        self.array_view = new_array_view;
+        self.slice_views = new_slices;
+        self.capacity = clamped_target;
+        self.coord_to_slot = HashMap::with_capacity(clamped_target as usize);
+        self.gen = self.gen.saturating_add(1);
+        true
+    }
+
+    #[inline]
+    fn allocated_vram_bytes(&self) -> u64 {
+        self.capacity as u64 * (TILE_SIZE * TILE_SIZE * 8) as u64
+    }
 }
 
 /// Result returned by [`GpuBrushEngine::commit_to_layer_pool`].
@@ -269,9 +312,13 @@ pub struct GpuBrushEngine {
     // Instanced dab rendering pipelines (tile-space & viewport-prediction-space)
     dab_bgl: wgpu::BindGroupLayout,
     dab_tile_normal_pipeline: wgpu::RenderPipeline,
-    dab_tile_compare_pipeline: wgpu::RenderPipeline,
     dab_viewport_normal_pipeline: wgpu::RenderPipeline,
     dab_viewport_compare_pipeline: wgpu::RenderPipeline,
+    dab_viewport_dst_over_pipeline: wgpu::RenderPipeline,
+    dab_compute_bgl: wgpu::BindGroupLayout,
+    dab_compute_pipeline: wgpu::ComputePipeline,
+    dab_compute_uniform_buf: wgpu::Buffer,
+    dab_compute_uniform_cap: usize,
     dab_instance_buf: wgpu::Buffer,
     dab_instance_cap: usize,
     dab_uniform_buf: wgpu::Buffer,
@@ -280,13 +327,9 @@ pub struct GpuBrushEngine {
     cached_dab_bgs: [Option<((u64, u64, u64), wgpu::BindGroup)>; 2],
     dab_bg_next_evict: usize,
 
-    // Darken tip-blend helper (256×256 batch scratch + compute merge)
-    darken_bgl: wgpu::BindGroupLayout,
-    darken_pipeline: wgpu::ComputePipeline,
-    darken_uniform_buf: wgpu::Buffer,
-    darken_uniform_cap: usize,
-    _darken_batch_tex: wgpu::Texture,
-    darken_batch_view: wgpu::TextureView,
+    // Dummy 256×256 input view bound during Pass 1 of wet-edge blur
+    _wet_dummy_tex: wgpu::Texture,
+    wet_dummy_view: wgpu::TextureView,
 
     // Dual brush combine + per-stroke paper grain compute pipeline
     post_bgl: wgpu::BindGroupLayout,
@@ -336,6 +379,10 @@ pub struct GpuBrushEngine {
     mono_1bit: bool,
     active_brush: NativeBrushConfig,
     stroke_rand_offset: [f32; 2],
+    frozen_stroke_origin_doc: [f32; 2],
+    has_frozen_stroke_origin: bool,
+    frozen_stroke_angle_rad: f32,
+    has_frozen_stroke_angle: bool,
     last_stroke_angle_rad: f32,
     avg_pressure: f32,
     dirty_post_tiles: HashSet<TileCoord>,
@@ -353,6 +400,7 @@ impl GpuBrushEngine {
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
         let paper_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -361,6 +409,7 @@ impl GpuBrushEngine {
             address_mode_v: wgpu::AddressMode::Repeat,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
 
@@ -502,37 +551,36 @@ impl GpuBrushEngine {
             "vs_tile",
             wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
         );
-        let dab_tile_compare_pipeline =
-            make_dab_pipeline("ink-brush-dab-tile-compare", "vs_tile", compare_blend);
         let dab_viewport_normal_pipeline = make_dab_pipeline(
             "ink-brush-dab-viewport-normal",
             "vs_viewport",
             wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
         );
+        let dst_over_blend = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::OneMinusDstAlpha,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::OneMinusDstAlpha,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        };
         let dab_viewport_compare_pipeline = make_dab_pipeline(
             "ink-brush-dab-viewport-compare",
             "vs_viewport",
             compare_blend,
         );
+        let dab_viewport_dst_over_pipeline = make_dab_pipeline(
+            "ink-brush-dab-viewport-dst-over",
+            "vs_viewport",
+            dst_over_blend,
+        );
 
-        let dab_instance_cap = 4096usize;
-        let dab_instance_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ink-brush-dab-instances"),
-            size: (dab_instance_cap * std::mem::size_of::<GpuBrushDab>()) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let dab_uniform_cap = 256usize;
-        let dab_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ink-brush-dab-uniforms"),
-            size: dab_uniform_cap as u64 * UNIFORM_STRIDE,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        // 2. Darken Merge Compute Pipeline
-        let darken_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("ink-brush-darken-bgl"),
+        let dab_compute_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ink-brush-dab-compute-bgl"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
@@ -547,10 +595,10 @@ impl GpuBrushEngine {
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
                     visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2Array,
-                        multisampled: false,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
                     },
                     count: None,
                 },
@@ -559,13 +607,45 @@ impl GpuBrushEngine {
                     visibility: wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
                         multisampled: false,
                     },
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
                     visibility: wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::StorageTexture {
                         access: wgpu::StorageTextureAccess::WriteOnly,
@@ -576,32 +656,52 @@ impl GpuBrushEngine {
                 },
             ],
         });
-        let darken_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("ink-brush-darken-shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(STROKE_DARKEN_MERGE_WGSL)),
+        let dab_compute_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ink-brush-dab-compute-shader"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Owned(build_stroke_dab_compute_wgsl())),
         });
-        let darken_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("ink-brush-darken-pl"),
-            bind_group_layouts: &[Some(&darken_bgl)],
+        let dab_compute_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ink-brush-dab-compute-pl"),
+            bind_group_layouts: &[Some(&dab_compute_bgl)],
             immediate_size: 0,
         });
-        let darken_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("ink-brush-darken-pipeline"),
-            layout: Some(&darken_pl),
-            module: &darken_shader,
-            entry_point: Some("cs_main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        let darken_uniform_cap = 256usize;
-        let darken_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ink-brush-darken-uniforms"),
-            size: darken_uniform_cap as u64 * UNIFORM_STRIDE,
+        let dab_compute_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("ink-brush-dab-compute-pipeline"),
+                layout: Some(&dab_compute_pl),
+                module: &dab_compute_shader,
+                entry_point: Some("cs_stamp"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        let dab_compute_uniform_cap = 256usize;
+        let dab_compute_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ink-brush-dab-compute-uniforms"),
+            size: dab_compute_uniform_cap as u64 * UNIFORM_STRIDE,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let darken_batch_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("ink-brush-darken-batch-256"),
+
+        let dab_instance_cap = 4096usize;
+        let dab_instance_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ink-brush-dab-instances"),
+            size: (dab_instance_cap * std::mem::size_of::<GpuBrushDab>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX
+                | wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let dab_uniform_cap = 256usize;
+        let dab_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ink-brush-dab-uniforms"),
+            size: dab_uniform_cap as u64 * UNIFORM_STRIDE,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        // 2. Dummy 256×256 view bound to `padded_in` during wet-edge Pass 1
+        let wet_dummy_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ink-brush-wet-dummy-256"),
             size: wgpu::Extent3d {
                 width: TILE_SIZE as u32,
                 height: TILE_SIZE as u32,
@@ -611,11 +711,10 @@ impl GpuBrushEngine {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
-        let darken_batch_view =
-            darken_batch_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let wet_dummy_view = wet_dummy_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
         // 3. Dual Brush + Per-Stroke Paper Post-Pass Compute Pipeline
         let post_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -768,7 +867,7 @@ impl GpuBrushEngine {
         });
         let wet_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ink-brush-wet-shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(WET_EDGE_TILE_WGSL)),
+            source: wgpu::ShaderSource::Wgsl(Cow::Owned(build_wet_edge_tile_wgsl())),
         });
         let wet_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("ink-brush-wet-pl"),
@@ -799,10 +898,10 @@ impl GpuBrushEngine {
             mapped_at_creation: false,
         });
         let wet_padded_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("ink-brush-wet-padded-288"),
+            label: Some("ink-brush-wet-padded-320"),
             size: wgpu::Extent3d {
-                width: 288,
-                height: 288,
+                width: 320,
+                height: 320,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -999,9 +1098,13 @@ impl GpuBrushEngine {
             paper_sampler,
             dab_bgl,
             dab_tile_normal_pipeline,
-            dab_tile_compare_pipeline,
             dab_viewport_normal_pipeline,
             dab_viewport_compare_pipeline,
+            dab_viewport_dst_over_pipeline,
+            dab_compute_bgl,
+            dab_compute_pipeline,
+            dab_compute_uniform_buf,
+            dab_compute_uniform_cap,
             dab_instance_buf,
             dab_instance_cap,
             dab_uniform_buf,
@@ -1009,12 +1112,8 @@ impl GpuBrushEngine {
             dab_uniform_buf_gen: 1,
             cached_dab_bgs: [None, None],
             dab_bg_next_evict: 0,
-            darken_bgl,
-            darken_pipeline,
-            darken_uniform_buf,
-            darken_uniform_cap,
-            _darken_batch_tex: darken_batch_tex,
-            darken_batch_view,
+            _wet_dummy_tex: wet_dummy_tex,
+            wet_dummy_view,
             post_bgl,
             post_pipeline,
             post_uniform_buf,
@@ -1052,6 +1151,10 @@ impl GpuBrushEngine {
             mono_1bit: false,
             active_brush: NativeBrushConfig::default(),
             stroke_rand_offset: [0.0, 0.0],
+            frozen_stroke_origin_doc: [0.0, 0.0],
+            has_frozen_stroke_origin: false,
+            frozen_stroke_angle_rad: 0.0,
+            has_frozen_stroke_angle: false,
             last_stroke_angle_rad: 0.0,
             avg_pressure: 0.5,
             dirty_post_tiles: HashSet::new(),
@@ -1548,6 +1651,10 @@ impl GpuBrushEngine {
         let use_max = self.active_brush.blend_tips_mode == CspBlendTipsMode::Compare;
 
         if !primary_verts.is_empty() {
+            if !self.has_frozen_stroke_origin {
+                self.frozen_stroke_origin_doc = primary_verts[0].doc_pos;
+                self.has_frozen_stroke_origin = true;
+            }
             let brush = self.active_brush.clone();
             let touched = collect_ribbon_touched_tiles(primary_verts);
             let (is_tex, tip_arr, paper_tex, fallback_tip, default_paper) =
@@ -1678,6 +1785,10 @@ impl GpuBrushEngine {
         self.mono_1bit = mono_1bit || brush.anti_alias == 0;
         self.active_brush = brush;
         self.stroke_rand_offset = stroke_rand_offset;
+        self.frozen_stroke_origin_doc = [0.0, 0.0];
+        self.has_frozen_stroke_origin = false;
+        self.frozen_stroke_angle_rad = 0.0;
+        self.has_frozen_stroke_angle = false;
         self.last_stroke_angle_rad = 0.0;
         self.avg_pressure = 0.5;
         self.use_resolved_output = self.needs_post_pass();
@@ -1692,6 +1803,8 @@ impl GpuBrushEngine {
         self.resolved_pool.reset();
         self.dirty_post_tiles.clear();
         self.natural_paint.cancel_stroke();
+        self.has_frozen_stroke_origin = false;
+        self.has_frozen_stroke_angle = false;
         self.active = false;
         self.use_resolved_output = false;
     }
@@ -1720,6 +1833,18 @@ impl GpuBrushEngine {
             return Vec::new();
         }
 
+        if !self.has_frozen_stroke_origin {
+            if let Some(first) = primary_dabs.first().or_else(|| secondary_dabs.first()) {
+                self.frozen_stroke_origin_doc = [first.pos_size[0], first.pos_size[1]];
+                self.has_frozen_stroke_origin = true;
+            }
+        }
+        if !self.has_frozen_stroke_angle {
+            if let Some(d) = primary_dabs.iter().find(|d| d.extra[3].abs() > 1e-4) {
+                self.frozen_stroke_angle_rad = d.extra[3];
+                self.has_frozen_stroke_angle = true;
+            }
+        }
         if let Some(last) = primary_dabs.last() {
             self.avg_pressure = self.avg_pressure * 0.7 + last.extra[2] * 0.3;
             self.last_stroke_angle_rad = last.extra[3];
@@ -1784,62 +1909,55 @@ impl GpuBrushEngine {
             return newly_touched;
         }
 
-        // 2. Upload combined instance buffer + combined dynamic dab uniforms in 2 single writes
+        // Route through programmable compute rasterizer whenever:
+        // - `blendTipsMode` is `Darken` (frame-rate-independent per-dab Darken!) or `Compare`
+        //   (premul-safe Compare preserving `rgb <= a`!), OR
+        // - any dab carries a per-dab Opacity ceiling (`abs(extra[0]) < 0.999`, i.e., Opacity
+        //   sensor / taper opacity active).
+        // Uncapped `Normal` stamping stays on the ultra-fast hardware instanced render pass.
+        let primary_use_compute = !primary_jobs.is_empty()
+            && (primary_brush.blend_tips_mode != CspBlendTipsMode::Normal
+                || primary_dabs.iter().any(|d| d.extra[0].abs() < 0.999));
+        let secondary_use_compute = !secondary_jobs.is_empty()
+            && secondary_dabs.iter().any(|d| d.extra[0].abs() < 0.999);
+
         let mut prim_bg_slot: Option<usize> = None;
         let mut sec_bg_slot: Option<usize> = None;
-        let mut darken_bg: Option<wgpu::BindGroup> = None;
-        let use_darken =
-            !primary_jobs.is_empty() && primary_brush.blend_tips_mode == CspBlendTipsMode::Darken;
+        let mut prim_compute_bg: Option<wgpu::BindGroup> = None;
+        let mut sec_compute_bg: Option<wgpu::BindGroup> = None;
 
         if total_tile_jobs > 0 {
             self.ensure_instance_buf(device, flat_instances.len());
-            if Self::ensure_uniform_buf(
-                device,
-                &mut self.dab_uniform_buf,
-                &mut self.dab_uniform_cap,
-                total_tile_jobs,
-                "ink-brush-dab-uniforms",
-            ) {
-                self.dab_uniform_buf_gen = self.dab_uniform_buf_gen.saturating_add(1);
-                self.cached_dab_bgs = [None, None];
-            }
             queue.write_buffer(
                 &self.dab_instance_buf,
                 0,
                 bytemuck::cast_slice(&flat_instances),
             );
 
-            let mut uniform_bytes = vec![0u8; total_tile_jobs * UNIFORM_STRIDE as usize];
-            if !primary_jobs.is_empty() {
-                let (slot, is_textured, tip_layers, paper_size) =
-                    self.resolve_and_cache_dab_bg_protected(device, queue, &primary_brush, None);
-                prim_bg_slot = Some(slot);
-                for (i, (coord, _, _, _, _)) in primary_jobs.iter().enumerate() {
-                    let u = self.build_dab_uniforms(
-                        &primary_brush,
-                        [
-                            (coord.tx * TILE_SIZE as i32) as f32,
-                            (coord.ty * TILE_SIZE as i32) as f32,
-                        ],
-                        is_textured,
-                        tip_layers,
-                        paper_size,
-                        true,
-                    );
-                    let off = i * UNIFORM_STRIDE as usize;
-                    let src = bytemuck::bytes_of(&u);
-                    uniform_bytes[off..off + src.len()].copy_from_slice(src);
+            let hw_job_count = (if primary_use_compute { 0 } else { primary_jobs.len() })
+                + (if secondary_use_compute { 0 } else { secondary_jobs.len() });
+            let compute_job_count = (if primary_use_compute { primary_jobs.len() } else { 0 })
+                + (if secondary_use_compute { secondary_jobs.len() } else { 0 });
+
+            if hw_job_count > 0 {
+                if Self::ensure_uniform_buf(
+                    device,
+                    &mut self.dab_uniform_buf,
+                    &mut self.dab_uniform_cap,
+                    total_tile_jobs,
+                    "ink-brush-dab-uniforms",
+                ) {
+                    self.dab_uniform_buf_gen = self.dab_uniform_buf_gen.saturating_add(1);
+                    self.cached_dab_bgs = [None, None];
                 }
-            }
-            if !secondary_jobs.is_empty() {
-                if let Some(ref sec_brush) = secondary_brush {
-                    let (slot, is_textured, tip_layers, paper_size) = self
-                        .resolve_and_cache_dab_bg_protected(device, queue, sec_brush, prim_bg_slot);
-                    sec_bg_slot = Some(slot);
-                    let base_idx = primary_jobs.len();
-                    for (j, (coord, _, _, _, _)) in secondary_jobs.iter().enumerate() {
+                let mut uniform_bytes = vec![0u8; total_tile_jobs * UNIFORM_STRIDE as usize];
+                if !primary_jobs.is_empty() && !primary_use_compute {
+                    let (slot, is_textured, tip_layers, paper_size) =
+                        self.resolve_and_cache_dab_bg_protected(device, queue, &primary_brush, None);
+                    prim_bg_slot = Some(slot);
+                    for (i, (coord, _, _, _, _)) in primary_jobs.iter().enumerate() {
                         let u = self.build_dab_uniforms(
-                            sec_brush,
+                            &primary_brush,
                             [
                                 (coord.tx * TILE_SIZE as i32) as f32,
                                 (coord.ty * TILE_SIZE as i32) as f32,
@@ -1847,65 +1965,116 @@ impl GpuBrushEngine {
                             is_textured,
                             tip_layers,
                             paper_size,
-                            false,
+                            true,
                         );
-                        let off = (base_idx + j) * UNIFORM_STRIDE as usize;
+                        let off = i * UNIFORM_STRIDE as usize;
                         let src = bytemuck::bytes_of(&u);
                         uniform_bytes[off..off + src.len()].copy_from_slice(src);
                     }
                 }
+                if !secondary_jobs.is_empty() && !secondary_use_compute {
+                    if let Some(ref sec_brush) = secondary_brush {
+                        let (slot, is_textured, tip_layers, paper_size) = self
+                            .resolve_and_cache_dab_bg_protected(
+                                device,
+                                queue,
+                                sec_brush,
+                                prim_bg_slot,
+                            );
+                        sec_bg_slot = Some(slot);
+                        let base_idx = primary_jobs.len();
+                        for (j, (coord, _, _, _, _)) in secondary_jobs.iter().enumerate() {
+                            let u = self.build_dab_uniforms(
+                                sec_brush,
+                                [
+                                    (coord.tx * TILE_SIZE as i32) as f32,
+                                    (coord.ty * TILE_SIZE as i32) as f32,
+                                ],
+                                is_textured,
+                                tip_layers,
+                                paper_size,
+                                false,
+                            );
+                            let off = (base_idx + j) * UNIFORM_STRIDE as usize;
+                            let src = bytemuck::bytes_of(&u);
+                            uniform_bytes[off..off + src.len()].copy_from_slice(src);
+                        }
+                    }
+                }
+                queue.write_buffer(&self.dab_uniform_buf, 0, &uniform_bytes);
             }
-            queue.write_buffer(&self.dab_uniform_buf, 0, &uniform_bytes);
 
-            if use_darken && primary_jobs.iter().any(|&(_, _, is_new, _, _)| !is_new) {
+            if compute_job_count > 0 {
                 Self::ensure_uniform_buf(
                     device,
-                    &mut self.darken_uniform_buf,
-                    &mut self.darken_uniform_cap,
-                    primary_jobs.len(),
-                    "ink-brush-darken-uniforms",
+                    &mut self.dab_compute_uniform_buf,
+                    &mut self.dab_compute_uniform_cap,
+                    total_tile_jobs,
+                    "ink-brush-dab-compute-uniforms",
                 );
-                let mut darken_bytes = vec![0u8; primary_jobs.len() * UNIFORM_STRIDE as usize];
-                for (i, &(_, slot, _, _, _)) in primary_jobs.iter().enumerate() {
-                    let dp = DarkenParamsUniform {
-                        dst_slot: slot as i32,
-                        _pad: [0; 3],
+                let mut compute_ubytes = vec![0u8; total_tile_jobs * UNIFORM_STRIDE as usize];
+                if primary_use_compute {
+                    let (bg, is_textured, tip_layers, paper_size) =
+                        self.build_dab_compute_bg(device, queue, true, &primary_brush);
+                    prim_compute_bg = Some(bg);
+                    let blend_code = match primary_brush.blend_tips_mode {
+                        CspBlendTipsMode::Normal => 0u32,
+                        CspBlendTipsMode::Darken => 1u32,
+                        CspBlendTipsMode::Compare => 2u32,
                     };
-                    let off = i * UNIFORM_STRIDE as usize;
-                    let src = bytemuck::bytes_of(&dp);
-                    darken_bytes[off..off + src.len()].copy_from_slice(src);
+                    for (i, &(coord, slot, is_new, start, count)) in primary_jobs.iter().enumerate()
+                    {
+                        let u = self.build_dab_compute_uniforms(
+                            &primary_brush,
+                            [
+                                (coord.tx * TILE_SIZE as i32) as f32,
+                                (coord.ty * TILE_SIZE as i32) as f32,
+                            ],
+                            is_textured,
+                            tip_layers,
+                            paper_size,
+                            true,
+                            blend_code,
+                            if is_new { -1 } else { slot as i32 },
+                            start,
+                            count,
+                        );
+                        let off = i * UNIFORM_STRIDE as usize;
+                        let src = bytemuck::bytes_of(&u);
+                        compute_ubytes[off..off + src.len()].copy_from_slice(src);
+                    }
                 }
-                queue.write_buffer(&self.darken_uniform_buf, 0, &darken_bytes);
-                darken_bg = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("ink-brush-darken-bg"),
-                    layout: &self.darken_bgl,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer: &self.darken_uniform_buf,
-                                offset: 0,
-                                size: wgpu::BufferSize::new(
-                                    std::mem::size_of::<DarkenParamsUniform>() as u64,
-                                ),
-                            }),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(
-                                &self.primary_pool.array_view,
-                            ),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::TextureView(&self.darken_batch_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: wgpu::BindingResource::TextureView(&self.post_scratch_view),
-                        },
-                    ],
-                }));
+                if secondary_use_compute {
+                    if let Some(ref sec_brush) = secondary_brush {
+                        let (bg, is_textured, tip_layers, paper_size) =
+                            self.build_dab_compute_bg(device, queue, false, sec_brush);
+                        sec_compute_bg = Some(bg);
+                        let base_idx = primary_jobs.len();
+                        for (j, &(coord, slot, is_new, start, count)) in
+                            secondary_jobs.iter().enumerate()
+                        {
+                            let u = self.build_dab_compute_uniforms(
+                                sec_brush,
+                                [
+                                    (coord.tx * TILE_SIZE as i32) as f32,
+                                    (coord.ty * TILE_SIZE as i32) as f32,
+                                ],
+                                is_textured,
+                                tip_layers,
+                                paper_size,
+                                false,
+                                0u32,
+                                if is_new { -1 } else { slot as i32 },
+                                start,
+                                count,
+                            );
+                            let off = (base_idx + j) * UNIFORM_STRIDE as usize;
+                            let src = bytemuck::bytes_of(&u);
+                            compute_ubytes[off..off + src.len()].copy_from_slice(src);
+                        }
+                    }
+                }
+                queue.write_buffer(&self.dab_compute_uniform_buf, 0, &compute_ubytes);
             }
         }
 
@@ -1915,47 +2084,17 @@ impl GpuBrushEngine {
             label: Some("ink-brush-unified-stamp-and-post-encoder"),
         });
 
-        if let Some(p_bg_idx) = prim_bg_slot {
-            let p_bg = &self.cached_dab_bgs[p_bg_idx]
-                .as_ref()
-                .expect("cached primary dab_bg")
-                .1;
-            let p_pipe = match primary_brush.blend_tips_mode {
-                CspBlendTipsMode::Compare => &self.dab_tile_compare_pipeline,
-                _ => &self.dab_tile_normal_pipeline,
-            };
-            for (i, &(_, slot, is_new, start, count)) in primary_jobs.iter().enumerate() {
-                let dyn_off = (i as u32) * (UNIFORM_STRIDE as u32);
-                if use_darken && !is_new {
+        if primary_use_compute {
+            if let Some(ref cbg) = prim_compute_bg {
+                for (i, &(_, slot, _, _, _)) in primary_jobs.iter().enumerate() {
+                    let dyn_off = (i as u32) * (UNIFORM_STRIDE as u32);
                     {
-                        let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                            label: Some("ink-brush-darken-batch"),
-                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                view: &self.darken_batch_view,
-                                depth_slice: None,
-                                resolve_target: None,
-                                ops: wgpu::Operations {
-                                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                                    store: wgpu::StoreOp::Store,
-                                },
-                            })],
-                            depth_stencil_attachment: None,
-                            timestamp_writes: None,
-                            occlusion_query_set: None,
-                            multiview_mask: None,
-                        });
-                        rp.set_pipeline(p_pipe);
-                        rp.set_bind_group(0, p_bg, &[dyn_off]);
-                        rp.set_vertex_buffer(0, self.dab_instance_buf.slice(..));
-                        rp.draw(0..6, start..(start + count));
-                    }
-                    if let Some(dbg) = darken_bg.as_ref() {
                         let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                            label: Some("ink-brush-darken-merge"),
+                            label: Some("ink-brush-dab-compute-primary"),
                             timestamp_writes: None,
                         });
-                        cp.set_pipeline(&self.darken_pipeline);
-                        cp.set_bind_group(0, dbg, &[dyn_off]);
+                        cp.set_pipeline(&self.dab_compute_pipeline);
+                        cp.set_bind_group(0, cbg, &[dyn_off]);
                         cp.dispatch_workgroups(16, 16, 1);
                     }
                     encoder.copy_texture_to_texture(
@@ -1981,36 +2120,82 @@ impl GpuBrushEngine {
                             depth_or_array_layers: 1,
                         },
                     );
-                } else {
-                    let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("ink-brush-tile-stamp"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &self.primary_pool.slice_views[slot as usize],
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: if is_new {
-                                    wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
-                                } else {
-                                    wgpu::LoadOp::Load
-                                },
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                        multiview_mask: None,
-                    });
-                    rp.set_pipeline(p_pipe);
-                    rp.set_bind_group(0, p_bg, &[dyn_off]);
-                    rp.set_vertex_buffer(0, self.dab_instance_buf.slice(..));
-                    rp.draw(0..6, start..(start + count));
                 }
+            }
+        } else if let Some(p_bg_idx) = prim_bg_slot {
+            let p_bg = &self.cached_dab_bgs[p_bg_idx]
+                .as_ref()
+                .expect("cached primary dab_bg")
+                .1;
+            for (i, &(_, slot, is_new, start, count)) in primary_jobs.iter().enumerate() {
+                let dyn_off = (i as u32) * (UNIFORM_STRIDE as u32);
+                let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("ink-brush-tile-stamp"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &self.primary_pool.slice_views[slot as usize],
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: if is_new {
+                                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+                            } else {
+                                wgpu::LoadOp::Load
+                            },
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                rp.set_pipeline(&self.dab_tile_normal_pipeline);
+                rp.set_bind_group(0, p_bg, &[dyn_off]);
+                rp.set_vertex_buffer(0, self.dab_instance_buf.slice(..));
+                rp.draw(0..6, start..(start + count));
             }
         }
 
-        if let Some(s_bg_idx) = sec_bg_slot {
+        if secondary_use_compute {
+            if let Some(ref cbg) = sec_compute_bg {
+                let base_idx = primary_jobs.len();
+                for (j, &(_, slot, _, _, _)) in secondary_jobs.iter().enumerate() {
+                    let dyn_off = ((base_idx + j) as u32) * (UNIFORM_STRIDE as u32);
+                    {
+                        let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("ink-brush-dab-compute-secondary"),
+                            timestamp_writes: None,
+                        });
+                        cp.set_pipeline(&self.dab_compute_pipeline);
+                        cp.set_bind_group(0, cbg, &[dyn_off]);
+                        cp.dispatch_workgroups(16, 16, 1);
+                    }
+                    encoder.copy_texture_to_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &self.post_scratch_tex,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &self.secondary_pool.texture,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d {
+                                x: 0,
+                                y: 0,
+                                z: slot,
+                            },
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::Extent3d {
+                            width: TILE_SIZE as u32,
+                            height: TILE_SIZE as u32,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                }
+            }
+        } else if let Some(s_bg_idx) = sec_bg_slot {
             let s_bg = &self.cached_dab_bgs[s_bg_idx]
                 .as_ref()
                 .expect("cached secondary dab_bg")
@@ -2116,10 +2301,135 @@ impl GpuBrushEngine {
         self.dab_instance_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ink-brush-dab-instances"),
             size: (new_cap * std::mem::size_of::<GpuBrushDab>()) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::VERTEX
+                | wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         self.dab_instance_cap = new_cap;
+    }
+
+    fn build_dab_compute_bg(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        is_primary: bool,
+        brush: &NativeBrushConfig,
+    ) -> (wgpu::BindGroup, bool, u32, [f32; 2]) {
+        let (is_tex, tip_arr, paper) = self.tip_cache.resolve_tip_and_paper(
+            device,
+            queue,
+            brush.tip_key.as_deref(),
+            &brush.sub_tip_keys,
+            brush.paper_texture_key.as_deref(),
+            brush.surface_texture_id.as_deref(),
+        );
+        let tip_layers = tip_arr.layer_count;
+        let paper_size = [paper.width as f32, paper.height as f32];
+        let acc_view = if is_primary {
+            &self.primary_pool.array_view
+        } else {
+            &self.secondary_pool.array_view
+        };
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ink-brush-dab-compute-bg"),
+            layout: &self.dab_compute_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &self.dab_compute_uniform_buf,
+                        offset: 0,
+                        size: wgpu::BufferSize::new(
+                            std::mem::size_of::<DabComputeUniforms>() as u64,
+                        ),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.dab_instance_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(acc_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&tip_arr.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(&self.tip_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&paper.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::Sampler(&self.paper_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::TextureView(&self.post_scratch_view),
+                },
+            ],
+        });
+        (bg, is_tex, tip_layers, paper_size)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_dab_compute_uniforms(
+        &self,
+        brush: &NativeBrushConfig,
+        tile_origin_doc: [f32; 2],
+        is_textured: bool,
+        tip_layers: u32,
+        paper_size: [f32; 2],
+        allow_per_dab_paper: bool,
+        blend_mode: u32,
+        dst_slot: i32,
+        dab_start: u32,
+        dab_count: u32,
+    ) -> DabComputeUniforms {
+        let apply_per_dab = allow_per_dab_paper
+            && brush.paper_texture_apply_each_plot
+            && brush.effective_grain_strength() > 0.001;
+        DabComputeUniforms {
+            tile_origin_doc,
+            doc_size: [self.doc_width as f32, self.doc_height as f32],
+            paper_size,
+            paper_offset_norm: [
+                brush.paper_texture_offset_x / paper_size[0].max(1.0),
+                brush.paper_texture_offset_y / paper_size[1].max(1.0),
+            ],
+            stroke_rand_offset: self.stroke_rand_offset,
+            paper_scale: brush.paper_texture_scale.clamp(0.05, 10.0),
+            paper_rot_rad: brush.paper_texture_rotate.to_radians(),
+            paper_brightness: brush.paper_texture_brightness,
+            paper_contrast: brush.paper_texture_contrast,
+            _pad0: 0.0,
+            _pad1: 0.0,
+            flags0: [
+                u32::from(is_textured),
+                u32::from(brush.is_color_tip),
+                u32::from(brush.is_dual_tone_tip),
+                brush.anti_alias.min(3) as u32,
+            ],
+            flags1: [
+                u32::from(apply_per_dab),
+                brush.paper_texture_mode.as_u32(),
+                brush.grain_mapping_mode.as_u32(),
+                u32::from(brush.paper_texture_invert),
+            ],
+            flags2: [
+                u32::from(brush.emphasize_density),
+                tip_layers.max(1),
+                u32::from(self.mono_1bit),
+                blend_mode,
+            ],
+            range: [dst_slot, dab_start as i32, dab_count as i32, 0],
+        }
     }
 
     fn ensure_uniform_buf(
@@ -2342,146 +2652,73 @@ impl GpuBrushEngine {
             return newly_touched;
         }
 
-        // 3. Upload flattened instance buffer + dynamic uniform table in 2 single writes
+        // 3. Upload flattened instance buffer & stamp via programmable compute (Darken/Compare/Opacity-cap)
+        //    or hardware instanced render pass (uncapped Normal fast-path).
         self.ensure_instance_buf(device, flat_instances.len());
-        if Self::ensure_uniform_buf(
-            device,
-            &mut self.dab_uniform_buf,
-            &mut self.dab_uniform_cap,
-            tile_jobs.len(),
-            "ink-brush-dab-uniforms",
-        ) {
-            self.dab_uniform_buf_gen = self.dab_uniform_buf_gen.saturating_add(1);
-            self.cached_dab_bgs = [None, None];
-        }
         queue.write_buffer(&self.dab_instance_buf, 0, bytemuck::cast_slice(&flat_instances));
 
-        // Resolve tip array + paper texture ONCE and fetch cached `dab_bg` (zero per-stamp churn!)
-        let (dab_bg_slot, is_textured, tip_layers, paper_size) =
-            self.resolve_and_cache_dab_bg(device, queue, brush);
-
-        let mut uniform_bytes = vec![0u8; tile_jobs.len() * UNIFORM_STRIDE as usize];
-        for (i, (coord, _, _, _, _)) in tile_jobs.iter().enumerate() {
-            let u = self.build_dab_uniforms(
-                brush,
-                [
-                    (coord.tx * TILE_SIZE as i32) as f32,
-                    (coord.ty * TILE_SIZE as i32) as f32,
-                ],
-                is_textured,
-                tip_layers,
-                paper_size,
-                allow_per_dab_paper,
-            );
-            let off = i * UNIFORM_STRIDE as usize;
-            let src = bytemuck::bytes_of(&u);
-            uniform_bytes[off..off + src.len()].copy_from_slice(src);
-        }
-        queue.write_buffer(&self.dab_uniform_buf, 0, &uniform_bytes);
-
-        let use_darken = is_primary && brush.blend_tips_mode == CspBlendTipsMode::Darken;
-        let pipeline = match brush.blend_tips_mode {
-            CspBlendTipsMode::Compare if is_primary => &self.dab_tile_compare_pipeline,
-            _ => &self.dab_tile_normal_pipeline,
-        };
-
-        // Upload all DarkenParamsUniform slots in ONE dynamic uniform buffer write BEFORE the loop
-        // so every tile in a multi-tile Darken stroke reads its own `dst_slot`.
-        let darken_bg = if use_darken && tile_jobs.iter().any(|&(_, _, is_new, _, _)| !is_new) {
-            Self::ensure_uniform_buf(
-                device,
-                &mut self.darken_uniform_buf,
-                &mut self.darken_uniform_cap,
-                tile_jobs.len(),
-                "ink-brush-darken-uniforms",
-            );
-            let mut darken_bytes = vec![0u8; tile_jobs.len() * UNIFORM_STRIDE as usize];
-            for (i, &(_, slot, _, _, _)) in tile_jobs.iter().enumerate() {
-                let dp = DarkenParamsUniform {
-                    dst_slot: slot as i32,
-                    _pad: [0; 3],
-                };
-                let off = i * UNIFORM_STRIDE as usize;
-                let src = bytemuck::bytes_of(&dp);
-                darken_bytes[off..off + src.len()].copy_from_slice(src);
-            }
-            queue.write_buffer(&self.darken_uniform_buf, 0, &darken_bytes);
-            Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("ink-brush-darken-bg"),
-                layout: &self.darken_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &self.darken_uniform_buf,
-                            offset: 0,
-                            size: wgpu::BufferSize::new(
-                                std::mem::size_of::<DarkenParamsUniform>() as u64,
-                            ),
-                        }),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(
-                            &self.primary_pool.array_view,
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(&self.darken_batch_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(&self.post_scratch_view),
-                    },
-                ],
-            }))
-        } else {
-            None
-        };
-
-        let dab_bg = &self.cached_dab_bgs[dab_bg_slot]
-            .as_ref()
-            .expect("cached dab_bg")
-            .1;
+        let use_compute = (is_primary && brush.blend_tips_mode != CspBlendTipsMode::Normal)
+            || dabs.iter().any(|d| d.extra[0].abs() < 0.999);
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("ink-brush-stamp-encoder"),
         });
 
-        for (i, &(_, slot, is_new, start, count)) in tile_jobs.iter().enumerate() {
-            let dyn_off = (i as u32) * (UNIFORM_STRIDE as u32);
-            if use_darken && !is_new {
-                // Render batch into scratch 256×256 then compute-merge Darken into primary_pool[slot]
-                {
-                    let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("ink-brush-darken-batch"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &self.darken_batch_view,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                        multiview_mask: None,
-                    });
-                    rp.set_pipeline(pipeline);
-                    rp.set_bind_group(0, dab_bg, &[dyn_off]);
-                    rp.set_vertex_buffer(0, self.dab_instance_buf.slice(..));
-                    rp.draw(0..6, start..(start + count));
+        if use_compute {
+            Self::ensure_uniform_buf(
+                device,
+                &mut self.dab_compute_uniform_buf,
+                &mut self.dab_compute_uniform_cap,
+                tile_jobs.len(),
+                "ink-brush-dab-compute-uniforms",
+            );
+            let (cbg, is_textured, tip_layers, paper_size) =
+                self.build_dab_compute_bg(device, queue, is_primary, brush);
+            let blend_code = if is_primary {
+                match brush.blend_tips_mode {
+                    CspBlendTipsMode::Normal => 0u32,
+                    CspBlendTipsMode::Darken => 1u32,
+                    CspBlendTipsMode::Compare => 2u32,
                 }
-                if let Some(dbg) = darken_bg.as_ref() {
+            } else {
+                0u32
+            };
+            let mut ubytes = vec![0u8; tile_jobs.len() * UNIFORM_STRIDE as usize];
+            for (i, &(coord, slot, is_new, start, count)) in tile_jobs.iter().enumerate() {
+                let u = self.build_dab_compute_uniforms(
+                    brush,
+                    [
+                        (coord.tx * TILE_SIZE as i32) as f32,
+                        (coord.ty * TILE_SIZE as i32) as f32,
+                    ],
+                    is_textured,
+                    tip_layers,
+                    paper_size,
+                    allow_per_dab_paper,
+                    blend_code,
+                    if is_new { -1 } else { slot as i32 },
+                    start,
+                    count,
+                );
+                let off = i * UNIFORM_STRIDE as usize;
+                let src = bytemuck::bytes_of(&u);
+                ubytes[off..off + src.len()].copy_from_slice(src);
+            }
+            queue.write_buffer(&self.dab_compute_uniform_buf, 0, &ubytes);
+            let dst_tex = if is_primary {
+                &self.primary_pool.texture
+            } else {
+                &self.secondary_pool.texture
+            };
+            for (i, &(_, slot, _, _, _)) in tile_jobs.iter().enumerate() {
+                let dyn_off = (i as u32) * (UNIFORM_STRIDE as u32);
+                {
                     let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("ink-brush-darken-merge"),
+                        label: Some("ink-brush-dab-compute-stream"),
                         timestamp_writes: None,
                     });
-                    cp.set_pipeline(&self.darken_pipeline);
-                    cp.set_bind_group(0, dbg, &[dyn_off]);
+                    cp.set_pipeline(&self.dab_compute_pipeline);
+                    cp.set_bind_group(0, &cbg, &[dyn_off]);
                     cp.dispatch_workgroups(16, 16, 1);
                 }
                 encoder.copy_texture_to_texture(
@@ -2492,7 +2729,7 @@ impl GpuBrushEngine {
                         aspect: wgpu::TextureAspect::All,
                     },
                     wgpu::TexelCopyTextureInfo {
-                        texture: &self.primary_pool.texture,
+                        texture: dst_tex,
                         mip_level: 0,
                         origin: wgpu::Origin3d {
                             x: 0,
@@ -2507,7 +2744,46 @@ impl GpuBrushEngine {
                         depth_or_array_layers: 1,
                     },
                 );
-            } else {
+            }
+        } else {
+            if Self::ensure_uniform_buf(
+                device,
+                &mut self.dab_uniform_buf,
+                &mut self.dab_uniform_cap,
+                tile_jobs.len(),
+                "ink-brush-dab-uniforms",
+            ) {
+                self.dab_uniform_buf_gen = self.dab_uniform_buf_gen.saturating_add(1);
+                self.cached_dab_bgs = [None, None];
+            }
+            let (dab_bg_slot, is_textured, tip_layers, paper_size) =
+                self.resolve_and_cache_dab_bg(device, queue, brush);
+
+            let mut uniform_bytes = vec![0u8; tile_jobs.len() * UNIFORM_STRIDE as usize];
+            for (i, (coord, _, _, _, _)) in tile_jobs.iter().enumerate() {
+                let u = self.build_dab_uniforms(
+                    brush,
+                    [
+                        (coord.tx * TILE_SIZE as i32) as f32,
+                        (coord.ty * TILE_SIZE as i32) as f32,
+                    ],
+                    is_textured,
+                    tip_layers,
+                    paper_size,
+                    allow_per_dab_paper,
+                );
+                let off = i * UNIFORM_STRIDE as usize;
+                let src = bytemuck::bytes_of(&u);
+                uniform_bytes[off..off + src.len()].copy_from_slice(src);
+            }
+            queue.write_buffer(&self.dab_uniform_buf, 0, &uniform_bytes);
+
+            let dab_bg = &self.cached_dab_bgs[dab_bg_slot]
+                .as_ref()
+                .expect("cached dab_bg")
+                .1;
+            for (i, &(_, slot, is_new, start, count)) in tile_jobs.iter().enumerate() {
+                let dyn_off = (i as u32) * (UNIFORM_STRIDE as u32);
                 let target_view = if is_primary {
                     &self.primary_pool.slice_views[slot as usize]
                 } else {
@@ -2533,7 +2809,7 @@ impl GpuBrushEngine {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-                rp.set_pipeline(pipeline);
+                rp.set_pipeline(&self.dab_tile_normal_pipeline);
                 rp.set_bind_group(0, dab_bg, &[dyn_off]);
                 rp.set_vertex_buffer(0, self.dab_instance_buf.slice(..));
                 rp.draw(0..6, start..(start + count));
@@ -2624,6 +2900,7 @@ impl GpuBrushEngine {
                         (coord.tx * TILE_SIZE as i32) as f32,
                         (coord.ty * TILE_SIZE as i32) as f32,
                     ],
+                    stroke_origin_doc: self.frozen_stroke_origin_doc,
                     paper_size,
                     paper_offset_norm: [
                         self.active_brush.paper_texture_offset_x / paper_size[0].max(1.0),
@@ -2636,8 +2913,14 @@ impl GpuBrushEngine {
                     paper_contrast: self.active_brush.paper_texture_contrast,
                     grain_strength: self.active_brush.effective_grain_strength(),
                     avg_pressure: self.avg_pressure,
-                    stroke_angle_rad: self.last_stroke_angle_rad,
+                    stroke_angle_rad: if self.has_frozen_stroke_angle {
+                        self.frozen_stroke_angle_rad
+                    } else {
+                        self.last_stroke_angle_rad
+                    },
                     _pad0: 0.0,
+                    _pad1: 0.0,
+                    _pad2: 0.0,
                     slots: [p_slot, s_slot, i32::from(dual_enabled), dual_mode],
                     paper_flags: [
                         u32::from(apply_stroke_paper),
@@ -2783,7 +3066,7 @@ impl GpuBrushEngine {
                     }
                 }
 
-                let radius_px = (self.active_brush.wet_edge_radius.round() as i32).clamp(1, 14);
+                let radius_px = (self.active_brush.wet_edge_radius.round() as i32).clamp(1, 30);
                 let mut ubytes = vec![0u8; wet_jobs.len() * UNIFORM_STRIDE as usize];
                 for (i, &(coord, _)) in wet_jobs.iter().enumerate() {
                     let mut nb = [-1i32; 9];
@@ -2843,7 +3126,7 @@ impl GpuBrushEngine {
                         },
                         wgpu::BindGroupEntry {
                             binding: 2,
-                            resource: wgpu::BindingResource::TextureView(&self.darken_batch_view),
+                            resource: wgpu::BindingResource::TextureView(&self.wet_dummy_view),
                         },
                         wgpu::BindGroupEntry {
                             binding: 3,
@@ -2891,7 +3174,7 @@ impl GpuBrushEngine {
                         });
                         cp.set_pipeline(&self.wet_horiz_pipeline);
                         cp.set_bind_group(0, &wet_h_bg, &[dyn_off]);
-                        cp.dispatch_workgroups(18, 18, 1);
+                        cp.dispatch_workgroups(20, 20, 1);
                     }
                     {
                         let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -2989,13 +3272,20 @@ impl GpuBrushEngine {
 
         let pipeline = if is_direct_replace {
             // Direct-replace LiveStroke already contains ActiveBase + stroke tiles;
-            // always overlay transient predicted head with Source-Over!
+            // overlay transient predicted head with Source-Over.
             &self.dab_viewport_normal_pipeline
+        } else if brush.is_color_tip
+            || brush.is_dual_tone_tip
+            || (brush.dynamics.color_jitter_enabled && brush.dynamics.color_jitter_per_dab)
+        {
+            // Multi-color / per-dab color-jitter brushes: paint predicted tip strictly behind
+            // already-committed stroke pixels (DstOver) so overlapping tip never double-alpha pops
+            // or corrupts committed colors via channel-wise Max.
+            &self.dab_viewport_dst_over_pipeline
         } else {
-            match brush.blend_tips_mode {
-                CspBlendTipsMode::Compare => &self.dab_viewport_compare_pipeline,
-                _ => &self.dab_viewport_normal_pipeline,
-            }
+            // Uniform-color brushes: Max blend prevents double-alpha overlap popping over
+            // already-committed semi-transparent stroke tiles at the brush tip!
+            &self.dab_viewport_compare_pipeline
         };
 
         let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -3249,8 +3539,13 @@ impl GpuBrushEngine {
                     coord,
                 };
                 let base_slot: i32 = if let Some(existing_tile) = layer_grid.tiles.get(&coord) {
-                    match gpu_pool.ensure_tile_uploaded(queue, key, existing_tile, scratch)
-                    {
+                    match gpu_pool.ensure_tile_uploaded_growable(
+                        device,
+                        queue,
+                        key,
+                        existing_tile,
+                        scratch,
+                    ) {
                         Ok(bs) => {
                             gpu_pool.pin_slot(bs);
                             chunk_pins.push(bs);
@@ -3275,7 +3570,7 @@ impl GpuBrushEngine {
                     -1
                 };
                 let new_ver = crate::tiles::allocate_tile_version();
-                let dst_slot = gpu_pool.acquire_slot(key, new_ver);
+                let dst_slot = gpu_pool.acquire_slot_growable(device, queue, key, new_ver);
                 gpu_pool.pin_slot(dst_slot);
                 chunk_pins.push(dst_slot);
                 resolved_jobs.push((coord, base_slot, stroke_slot, dst_slot, new_ver));
@@ -3475,5 +3770,73 @@ impl GpuBrushEngine {
             out.push((coord, alpha));
         }
         Ok(out)
+    }
+
+    /// Shrinks oversized idle sparse stroke pools and commit staging buffers back to baseline
+    /// capacities so large strokes never permanently leak multi-hundred-MB VRAM allocations.
+    ///
+    /// Safe no-op while a stroke is actively in progress (`self.active || self.natural_paint.is_active()`).
+    pub fn shrink_pools_if_oversized(&mut self, device: &wgpu::Device, force_baseline: bool) -> bool {
+        if self.active || self.natural_paint.is_active() {
+            return false;
+        }
+        let mut shrunk = false;
+        let prim_thresh = if force_baseline { 32 } else { 64 };
+        let aux_thresh = if force_baseline { 16 } else { 32 };
+        if self.primary_pool.capacity > prim_thresh {
+            shrunk |= self.primary_pool.shrink_if_oversized(device, 32);
+        }
+        if self.secondary_pool.capacity > aux_thresh {
+            shrunk |= self.secondary_pool.shrink_if_oversized(device, 16);
+        }
+        if self.mid_pool.capacity > aux_thresh {
+            shrunk |= self.mid_pool.shrink_if_oversized(device, 16);
+        }
+        if self.resolved_pool.capacity > aux_thresh {
+            shrunk |= self.resolved_pool.shrink_if_oversized(device, 16);
+        }
+
+        let commit_thresh = if force_baseline { 32 } else { 64 };
+        if self.commit_buf_tile_cap > commit_thresh {
+            let base_cap = 32usize;
+            let bytes = (base_cap * TILE_SIZE * TILE_SIZE * 4) as u64;
+            self.commit_rgba8_storage_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ink-tile-commit-rgba8-storage"),
+                size: bytes,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            self.commit_rgba8_readback_bufs = [
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("ink-tile-commit-rgba8-readback-0"),
+                    size: bytes,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("ink-tile-commit-rgba8-readback-1"),
+                    size: bytes,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+            ];
+            self.commit_buf_tile_cap = base_cap;
+            shrunk = true;
+        }
+        shrunk |= self.natural_paint.pools.shrink_if_oversized(device, force_baseline);
+        shrunk
+    }
+
+    /// Estimated VRAM bytes currently occupied by sparse stroke pools, commit staging buffers,
+    /// and Natural Paint / Impasto working tile pools.
+    pub fn stroke_pools_vram_bytes(&self) -> u64 {
+        let commit_bytes = (self.commit_buf_tile_cap * TILE_SIZE * TILE_SIZE * 4) as u64 * 3;
+        self.primary_pool
+            .allocated_vram_bytes()
+            .saturating_add(self.secondary_pool.allocated_vram_bytes())
+            .saturating_add(self.mid_pool.allocated_vram_bytes())
+            .saturating_add(self.resolved_pool.allocated_vram_bytes())
+            .saturating_add(commit_bytes)
+            .saturating_add(self.natural_paint.pools.allocated_vram_bytes())
     }
 }

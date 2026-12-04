@@ -5,9 +5,13 @@
 //! 1. **L2 Demotion (Raw -> LZ4 RAM):** Cold tiles are LZ4-compressed in place via `lz4_flex`,
 //!    reclaiming 5–20× memory with zero disk I/O.
 //! 2. **L3 Eviction (LZ4/Raw -> Scratch Disk):** When compressed RAM still exceeds the budget,
-//!    lowest-priority tiles are written directly in-process to [`ScratchBackend`].
+//!    lowest-priority tiles are written directly in-process to [`ScratchBackend`] keyed by
+//!    `(layer_key, tx, ty, version)` inside a block-allocated arena (zero per-tile file leaks!).
+//! 3. **Off-Lock Staged Paging:** [`TieredMemoryManager::plan_budget_demotions`] +
+//!    [`TieredMemoryManager::execute_demotion_plan`] run all LZ4 compression and disk writes
+//!    completely outside any `documents.write()` lock, then atomically swap unchanged `Arc`s.
 
-use super::scratch::ScratchBackend;
+use super::scratch::{ScratchBackend, ScratchTileWrite};
 use crate::tiles::{pixel_to_tile_coord, TileCoord, TileData, TileKind, TileStorage};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -76,7 +80,17 @@ pub struct EvictionContext {
     pub active_doc_id: Option<String>,
     pub active_layer_id: Option<String>,
     pub frustum: Option<ViewportFrustum>,
-    pub hidden_layers: HashSet<(String, String)>, // (doc_id, layer_id)
+    /// `doc_id -> set of hidden layer_ids` for O(1) zero-allocation lookup during scoring.
+    pub hidden_layers: HashMap<String, HashSet<String>>,
+}
+
+impl EvictionContext {
+    #[inline]
+    pub fn is_layer_hidden(&self, doc_id: &str, layer_id: &str) -> bool {
+        self.hidden_layers
+            .get(doc_id)
+            .is_some_and(|layers| layers.contains(layer_id))
+    }
 }
 
 /// Mutable tile reference item passed into [`TieredMemoryManager::enforce_budget`].
@@ -88,6 +102,63 @@ pub struct ManagedTileSlot<'a> {
     pub tile: &'a mut Arc<TileData>,
     /// True when this slot belongs to an Undo/Redo history snapshot rather than a live layer grid.
     pub is_history: bool,
+}
+
+/// Read-only tile reference item passed into [`TieredMemoryManager::plan_budget_demotions`].
+pub struct ReadOnlyTileSlot<'a> {
+    pub doc_id: &'a str,
+    pub layer_id: &'a str,
+    pub kind: TileKind,
+    pub coord: TileCoord,
+    pub tile: &'a Arc<TileData>,
+    pub is_history: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DemotionTarget {
+    Lz4,
+    Disk,
+}
+
+/// Single tile group selected for off-lock compression or L3 scratch arena eviction.
+pub struct PlannedDemotion {
+    pub doc_id: String,
+    pub layer_id: String,
+    pub kind: TileKind,
+    pub coord: TileCoord,
+    pub original: Arc<TileData>,
+    pub target: DemotionTarget,
+}
+
+/// Off-lock work plan snapshotted under a brief read lock and executed completely without holding
+/// any document lock.
+pub struct BudgetDemotionPlan {
+    pub candidates: Vec<PlannedDemotion>,
+    pub scratch: Arc<dyn ScratchBackend>,
+}
+
+/// Result of off-lock LZ4 compression / L3 arena writes ready to swap into `DocumentManager`
+/// under a microsecond write lock ONLY where `Arc::ptr_eq` still matches.
+pub struct ExecutedDemotionBatch {
+    pub replacements: Vec<ExecutedDemotionEntry>,
+    pub scratch: Arc<dyn ScratchBackend>,
+}
+
+pub struct ExecutedDemotionEntry {
+    pub original: Arc<TileData>,
+    pub demoted: Arc<TileData>,
+    pub target: DemotionTarget,
+}
+
+/// Stable per-layer scratch key (no per-tile version suffix; version is stored as a native `u64`
+/// component of the arena key `(layer_key, tx, ty, version)`).
+#[inline]
+pub fn stable_scratch_layer_key(layer_id: &str, kind: TileKind) -> String {
+    match kind {
+        TileKind::Raster => layer_id.to_string(),
+        TileKind::Mask => format!("{layer_id}__mask"),
+        TileKind::ImpastoHeight => format!("{layer_id}__impasto"),
+    }
 }
 
 /// Coordinates L2 LZ4 RAM compression and L3 Scratch Disk paging.
@@ -163,19 +234,268 @@ impl TieredMemoryManager {
         stats
     }
 
-    /// Enforces `ram_budget_bytes` across all supplied tiles:
-    /// - Deduplicates CoW-shared `Arc<TileData>` handles by `Arc::as_ptr` so shared tiles are
-    ///   never CoW-cloned via `Arc::make_mut` while another holder retains the original raw buffer.
-    /// - Only demotes a tile group when `Arc::strong_count == group.len()` (every holder is
-    ///   present in `slots` and updated atomically to the compressed/paged `Arc`, genuinely
-    ///   dropping the old raw buffer). External holders with `strong_count > group.len()` are
-    ///   skipped so RAM can NEVER increase.
-    /// - Pass 1 (L2): Compresses lowest-priority `Raw` tiles to `CompressedLz4` (or `SolidColor`)
-    ///   when total RAM exceeds `soft_target` (80% of budget).
-    /// - Pass 2 (L3): Pages lowest-priority remaining `Raw` / `CompressedLz4` tiles to scratch disk
-    ///   when total RAM still exceeds `ram_budget_bytes` (down to 90% of budget).
-    ///
-    /// Returns `(lz4_compressed_count, disk_paged_count, bytes_freed)`.
+    /// Phase 1 (brief read-only scan): identifies lowest-priority tiles exceeding `ram_budget_bytes`
+    /// and returns an off-lock [`BudgetDemotionPlan`] (or `None` when already within soft budget).
+    pub fn plan_budget_demotions(
+        &self,
+        slots: Vec<ReadOnlyTileSlot<'_>>,
+        ctx: &EvictionContext,
+    ) -> Option<BudgetDemotionPlan> {
+        let budget = self.config.ram_budget_bytes.max(1);
+        let soft_limit = (budget * 4) / 5;
+        let target_after_evict = (budget * 9) / 10;
+
+        let mut seen: HashMap<*const TileData, usize> = HashMap::with_capacity(slots.len());
+        for s in &slots {
+            seen.entry(Arc::as_ptr(s.tile))
+                .or_insert_with(|| s.tile.ram_bytes());
+        }
+        let initial_ram: u64 = seen.values().map(|&b| b as u64).sum();
+        if initial_ram <= soft_limit {
+            return None;
+        }
+
+        struct Group {
+            lead_idx: usize,
+            count: usize,
+            tier: u8,
+            dist: i64,
+            last_access_seq: u64,
+        }
+
+        let mut ptr_to_group: HashMap<*const TileData, usize> = HashMap::with_capacity(slots.len());
+        let mut groups: Vec<Group> = Vec::with_capacity(slots.len());
+
+        for (idx, s) in slots.iter().enumerate() {
+            if s.tile.ram_bytes() == 0 {
+                continue;
+            }
+            let ptr = Arc::as_ptr(s.tile);
+            let (tier, dist) = Self::score_meta(s.doc_id, s.layer_id, s.coord, s.is_history, ctx);
+            if let Some(&g_idx) = ptr_to_group.get(&ptr) {
+                let g = &mut groups[g_idx];
+                g.count += 1;
+                if tier > g.tier || (tier == g.tier && dist < g.dist) {
+                    g.tier = tier;
+                    g.dist = dist;
+                }
+                g.last_access_seq = g.last_access_seq.max(s.tile.last_access_seq);
+            } else {
+                let g_idx = groups.len();
+                ptr_to_group.insert(ptr, g_idx);
+                groups.push(Group {
+                    lead_idx: idx,
+                    count: 1,
+                    tier,
+                    dist,
+                    last_access_seq: s.tile.last_access_seq,
+                });
+            }
+        }
+
+        groups.sort_by(|a, b| {
+            a.tier
+                .cmp(&b.tier)
+                .then_with(|| b.dist.cmp(&a.dist))
+                .then_with(|| a.last_access_seq.cmp(&b.last_access_seq))
+        });
+
+        let mut candidates = Vec::new();
+        let mut projected_ram = initial_ram;
+        let mut chosen_ptrs: HashSet<*const TileData> = HashSet::new();
+
+        // Pass 1: estimate L2 LZ4 savings (~75% reduction on Raw tiles)
+        for g in &groups {
+            if projected_ram <= soft_limit {
+                break;
+            }
+            let s = &slots[g.lead_idx];
+            if !matches!(s.tile.storage, TileStorage::Raw(_)) {
+                continue;
+            }
+            if Arc::strong_count(s.tile) > g.count {
+                continue;
+            }
+            let raw_bytes = s.tile.ram_bytes() as u64;
+            let est_saved = (raw_bytes * 3) / 4;
+            projected_ram = projected_ram.saturating_sub(est_saved);
+            chosen_ptrs.insert(Arc::as_ptr(s.tile));
+            candidates.push(PlannedDemotion {
+                doc_id: s.doc_id.to_string(),
+                layer_id: s.layer_id.to_string(),
+                kind: s.kind,
+                coord: s.coord,
+                original: Arc::clone(s.tile),
+                target: DemotionTarget::Lz4,
+            });
+        }
+
+        // Pass 2: if projected RAM still exceeds hard budget, promote lowest-priority groups to Disk
+        if projected_ram > budget {
+            for g in &groups {
+                if projected_ram <= target_after_evict {
+                    break;
+                }
+                let s = &slots[g.lead_idx];
+                let ram = s.tile.ram_bytes() as u64;
+                if ram == 0 || Arc::strong_count(s.tile) > g.count {
+                    continue;
+                }
+                let ptr = Arc::as_ptr(s.tile);
+                if chosen_ptrs.contains(&ptr) {
+                    // Upgrade already-queued Lz4 candidate to Disk and account for remaining ~25%
+                    if let Some(existing) = candidates
+                        .iter_mut()
+                        .find(|c| Arc::ptr_eq(&c.original, s.tile))
+                    {
+                        existing.target = DemotionTarget::Disk;
+                        let rem = ram - (ram * 3) / 4;
+                        projected_ram = projected_ram.saturating_sub(rem);
+                    }
+                } else {
+                    chosen_ptrs.insert(ptr);
+                    projected_ram = projected_ram.saturating_sub(ram);
+                    candidates.push(PlannedDemotion {
+                        doc_id: s.doc_id.to_string(),
+                        layer_id: s.layer_id.to_string(),
+                        kind: s.kind,
+                        coord: s.coord,
+                        original: Arc::clone(s.tile),
+                        target: DemotionTarget::Disk,
+                    });
+                }
+            }
+        }
+
+        if candidates.is_empty() {
+            None
+        } else {
+            Some(BudgetDemotionPlan {
+                candidates,
+                scratch: Arc::clone(&self.scratch),
+            })
+        }
+    }
+
+    /// Phase 2 (ZERO locks held): compresses planned tiles with LZ4 and writes L3 disk candidates
+    /// in batched per-session arena writes completely off the render/document locks.
+    pub fn execute_demotion_plan(plan: BudgetDemotionPlan) -> Result<ExecutedDemotionBatch, String> {
+        let mut replacements = Vec::with_capacity(plan.candidates.len());
+        let mut disk_batches: HashMap<String, Vec<ScratchTileWrite>> = HashMap::new();
+        let mut disk_replacements: Vec<ExecutedDemotionEntry> = Vec::new();
+
+        for item in plan.candidates {
+            match item.target {
+                DemotionTarget::Lz4 => {
+                    if let Some((new_td, _freed)) = item.original.to_demoted_lz4() {
+                        replacements.push(ExecutedDemotionEntry {
+                            original: item.original,
+                            demoted: Arc::new(new_td),
+                            target: DemotionTarget::Lz4,
+                        });
+                    }
+                }
+                DemotionTarget::Disk => {
+                    if item.original.is_solid() || item.original.is_paged_to_disk() {
+                        continue;
+                    }
+                    let Ok(raw) = item.original.materialize_raw(Some(plan.scratch.as_ref())) else {
+                        continue;
+                    };
+                    let uncompressed_len = raw.len() as u32;
+                    let layer_key = stable_scratch_layer_key(&item.layer_id, item.kind);
+                    disk_batches
+                        .entry(item.doc_id.clone())
+                        .or_default()
+                        .push(ScratchTileWrite {
+                            layer_key: layer_key.clone(),
+                            tx: item.coord.tx,
+                            ty: item.coord.ty,
+                            version: item.original.version,
+                            data: raw,
+                        });
+                    let demoted = TileData {
+                        format: item.original.format,
+                        kind: item.original.kind,
+                        storage: TileStorage::PagedToDisk {
+                            session_id: item.doc_id,
+                            layer_key,
+                            tx: item.coord.tx,
+                            ty: item.coord.ty,
+                            uncompressed_len,
+                        },
+                        version: item.original.version,
+                        remote_epoch: item.original.remote_epoch,
+                        last_access_seq: item.original.last_access_seq,
+                    };
+                    disk_replacements.push(ExecutedDemotionEntry {
+                        original: item.original,
+                        demoted: Arc::new(demoted),
+                        target: DemotionTarget::Disk,
+                    });
+                }
+            }
+        }
+
+        // Flush all L3 disk tiles per session in ONE batched write per document (off-lock!).
+        for (doc_id, writes) in disk_batches {
+            plan.scratch.init_session(&doc_id)?;
+            plan.scratch.write_tiles(&doc_id, writes)?;
+        }
+        replacements.extend(disk_replacements);
+
+        Ok(ExecutedDemotionBatch {
+            replacements,
+            scratch: plan.scratch,
+        })
+    }
+
+    /// Phase 3 (brief write lock): swaps demoted `Arc<TileData>`s into `slots` ONLY where the
+    /// exact original `Arc` pointer is still live and unshared outside `slots` + `batch`.
+    pub fn apply_executed_demotions(
+        slots: &mut [ManagedTileSlot<'_>],
+        batch: ExecutedDemotionBatch,
+    ) -> (usize, usize, u64) {
+        if batch.replacements.is_empty() {
+            return (0, 0, 0);
+        }
+        let initial_ram = Self::unique_ram_bytes(slots);
+        let mut ptr_to_indices: HashMap<*const TileData, Vec<usize>> =
+            HashMap::with_capacity(slots.len());
+        for (idx, s) in slots.iter().enumerate() {
+            ptr_to_indices
+                .entry(Arc::as_ptr(s.tile))
+                .or_default()
+                .push(idx);
+        }
+
+        let mut lz4_count = 0usize;
+        let mut disk_count = 0usize;
+        for entry in batch.replacements {
+            let orig_ptr = Arc::as_ptr(&entry.original);
+            let Some(indices) = ptr_to_indices.get(&orig_ptr) else {
+                continue;
+            };
+            // `entry.original` holds 1 strong ref + each slot in `indices` holds 1 strong ref.
+            // Only swap when NO external snapshot/worker is holding the old uncompressed buffer.
+            let expected_strong = indices.len() + 1;
+            if Arc::strong_count(&entry.original) != expected_strong {
+                continue;
+            }
+            for &idx in indices {
+                *slots[idx].tile = Arc::clone(&entry.demoted);
+            }
+            match entry.target {
+                DemotionTarget::Lz4 => lz4_count += 1,
+                DemotionTarget::Disk => disk_count += 1,
+            }
+        }
+        let final_ram = Self::unique_ram_bytes(slots);
+        (lz4_count, disk_count, initial_ram.saturating_sub(final_ram))
+    }
+
+    /// Enforces `ram_budget_bytes` across all supplied tiles synchronously (used by tests and
+    /// explicit `set_memory_budget` calls).
     pub fn enforce_budget(
         &self,
         mut slots: Vec<ManagedTileSlot<'_>>,
@@ -191,8 +511,6 @@ impl TieredMemoryManager {
             return Ok((0, 0, 0));
         }
 
-        // Deduplicate CoW-shared Arcs by pointer so all holders of the same Arc are managed as one unit.
-        // Group priority = highest (hardest-to-evict) priority among all holders in the group.
         struct TileGroup {
             indices: Vec<usize>,
             tier: u8,
@@ -212,7 +530,6 @@ impl TieredMemoryManager {
             if let Some(&g_idx) = ptr_to_group.get(&ptr) {
                 let g = &mut groups[g_idx];
                 g.indices.push(idx);
-                // Keep the highest retention priority among all holders (higher tier / closer dist)
                 if tier > g.tier || (tier == g.tier && dist < g.dist) {
                     g.tier = tier;
                     g.dist = dist;
@@ -233,8 +550,8 @@ impl TieredMemoryManager {
         groups.sort_by(|a, b| {
             a.tier
                 .cmp(&b.tier)
-                .then_with(|| b.dist.cmp(&a.dist)) // Farthest outside frustum first
-                .then_with(|| a.last_access_seq.cmp(&b.last_access_seq)) // Oldest access sequence first
+                .then_with(|| b.dist.cmp(&a.dist))
+                .then_with(|| a.last_access_seq.cmp(&b.last_access_seq))
         });
 
         let mut lz4_count = 0usize;
@@ -249,8 +566,6 @@ impl TieredMemoryManager {
             if !matches!(slots[lead_idx].tile.storage, TileStorage::Raw(_)) {
                 continue;
             }
-            // Safety invariant: only demote when EVERY strong reference to this Arc is in `group`.
-            // Otherwise an external holder would keep the old Raw buffer alive and cloning would INCREASE RAM!
             let strong = Arc::strong_count(slots[lead_idx].tile);
             if strong > group.indices.len() {
                 continue;
@@ -280,7 +595,7 @@ impl TieredMemoryManager {
             return Ok((lz4_count, disk_count, actual_freed));
         }
 
-        // Pass 2: Demote L2/Raw -> L3 Scratch Disk (in-process zero-IPC write!)
+        // Pass 2: Demote L2/Raw -> L3 Scratch Disk (batched per session, stable layer key + version!)
         let mut to_page: Vec<usize> = Vec::new();
         let mut projected = total_ram;
         for (g_idx, group) in groups.iter().enumerate() {
@@ -315,15 +630,7 @@ impl TieredMemoryManager {
                 if initialized_sessions.insert(doc_id) {
                     self.scratch.init_session(doc_id)?;
                 }
-                let layer_key = match kind {
-                    TileKind::Raster => format!("{layer_id}__v{}", slots[lead_idx].tile.version),
-                    TileKind::Mask => {
-                        format!("{layer_id}__mask__v{}", slots[lead_idx].tile.version)
-                    }
-                    TileKind::ImpastoHeight => {
-                        format!("{layer_id}__impasto__v{}", slots[lead_idx].tile.version)
-                    }
-                };
+                let layer_key = stable_scratch_layer_key(layer_id, kind);
 
                 if strong == 1 && group.indices.len() == 1 {
                     let td = Arc::make_mut(slots[lead_idx].tile);
@@ -430,13 +737,7 @@ impl TieredMemoryManager {
             if initialized.insert(doc_id.to_string()) {
                 self.scratch.init_session(doc_id)?;
             }
-            let layer_key = match kind {
-                TileKind::Raster => format!("{layer_id}__v{}", slots[lead].tile.version),
-                TileKind::Mask => format!("{layer_id}__mask__v{}", slots[lead].tile.version),
-                TileKind::ImpastoHeight => {
-                    format!("{layer_id}__impasto__v{}", slots[lead].tile.version)
-                }
-            };
+            let layer_key = stable_scratch_layer_key(layer_id, kind);
             if strong == 1 && indices.len() == 1 {
                 let td = Arc::make_mut(slots[lead].tile);
                 if td.demote_to_disk(doc_id, &layer_key, coord, self.scratch.as_ref())? > 0 {
@@ -469,23 +770,32 @@ impl TieredMemoryManager {
         seen.values().map(|&b| b as u64).sum()
     }
 
+    #[inline]
     fn score_slot(slot: &ManagedTileSlot<'_>, ctx: &EvictionContext) -> (u8, i64) {
-        if slot.is_history {
+        Self::score_meta(slot.doc_id, slot.layer_id, slot.coord, slot.is_history, ctx)
+    }
+
+    #[inline]
+    fn score_meta(
+        doc_id: &str,
+        layer_id: &str,
+        coord: TileCoord,
+        is_history: bool,
+        ctx: &EvictionContext,
+    ) -> (u8, i64) {
+        if is_history {
             // Cold undo/redo history snapshots are lowest retention priority (evict before live canvas tiles)
             return (0, i64::MAX / 4);
         }
         let is_active_doc = ctx
             .active_doc_id
             .as_deref()
-            .map(|id| id == slot.doc_id)
+            .map(|id| id == doc_id)
             .unwrap_or(true);
         if !is_active_doc {
             return (0, i64::MAX / 2);
         }
-        let is_hidden = ctx
-            .hidden_layers
-            .contains(&(slot.doc_id.to_string(), slot.layer_id.to_string()));
-        if is_hidden {
+        if ctx.is_layer_hidden(doc_id, layer_id) {
             return (0, 0);
         }
 
@@ -494,17 +804,17 @@ impl TieredMemoryManager {
             let max_tx = pixel_to_tile_coord(f.max_x, 0);
             let min_ty = pixel_to_tile_coord(f.min_y, 0);
             let max_ty = pixel_to_tile_coord(f.max_y, 0);
-            let dx = if slot.coord.tx < min_tx {
-                (min_tx - slot.coord.tx) as i64
-            } else if slot.coord.tx > max_tx {
-                (slot.coord.tx - max_tx) as i64
+            let dx = if coord.tx < min_tx {
+                (min_tx - coord.tx) as i64
+            } else if coord.tx > max_tx {
+                (coord.tx - max_tx) as i64
             } else {
                 0
             };
-            let dy = if slot.coord.ty < min_ty {
-                (min_ty - slot.coord.ty) as i64
-            } else if slot.coord.ty > max_ty {
-                (slot.coord.ty - max_ty) as i64
+            let dy = if coord.ty < min_ty {
+                (min_ty - coord.ty) as i64
+            } else if coord.ty > max_ty {
+                (coord.ty - max_ty) as i64
             } else {
                 0
             };
@@ -520,7 +830,7 @@ impl TieredMemoryManager {
         let is_active_layer = ctx
             .active_layer_id
             .as_deref()
-            .map(|id| id == slot.layer_id)
+            .map(|id| id == layer_id)
             .unwrap_or(false);
         if is_active_layer {
             (3, 0)

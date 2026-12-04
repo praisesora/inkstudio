@@ -233,13 +233,14 @@ export function sanitizeSubToolGroupsState(raw: unknown): PersistedSubToolGroups
       rec.brushGroupOverrides as Record<string, unknown>
     )) {
       const norm = normalizeBrushIdForGroup(rawBrushId);
+      const normalizedTarget = rawTarget === 'texture-fx' ? 'brush' : rawTarget;
       if (
         norm &&
         !claimedBrushIds.has(norm) &&
-        typeof rawTarget === 'string' &&
-        isBuiltinTargetGroupId(rawTarget)
+        typeof normalizedTarget === 'string' &&
+        isBuiltinTargetGroupId(normalizedTarget)
       ) {
-        brushGroupOverrides[norm] = rawTarget;
+        brushGroupOverrides[norm] = normalizedTarget;
       }
     }
   }
@@ -267,7 +268,7 @@ export function sanitizeSubToolGroupsState(raw: unknown): PersistedSubToolGroups
 
   let activeTab: ActiveSubToolGroupTab = 'all';
   if (typeof rec.activeTab === 'string') {
-    const t = rec.activeTab;
+    const t = rec.activeTab === 'texture-fx' ? 'brush' : rec.activeTab;
     if (
       t === 'all' ||
       t === 'custom' ||

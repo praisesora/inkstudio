@@ -10,7 +10,6 @@ import {
   FillMethod,
   FillSettings,
   LiquifySettings,
-  SpeechBalloon,
   SoftProofSettings,
   CanvasColorMode,
   ShapeDragPreview,
@@ -127,13 +126,6 @@ export interface CanvasAreaProps {
   onSwapColors?: () => void;
   showCursorCoordinates?: boolean;
   showPressureInStatusBar?: boolean;
-  isWebtoonMode?: boolean;
-  onToggleWebtoonMode?: () => void;
-  onOpenWebtoonExport?: () => void;
-  activeBalloon?: SpeechBalloon | null;
-  onUpdateBalloon?: (updater: (prev: SpeechBalloon) => SpeechBalloon) => void;
-  onConfirmBalloon?: () => void;
-  onDeleteBalloon?: () => void;
   frameDragPreview?: { mode: 'create' | 'divide'; start: { x: number; y: number }; end: { x: number; y: number } } | null;
   shapeDragPreview?: ShapeDragPreview | null;
   quickShapePreview?: QuickShapePreviewState | null;

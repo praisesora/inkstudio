@@ -7,8 +7,6 @@ import {
   FillSettings,
   TextSettings,
   FrameSettings,
-  BalloonSettings,
-  VectorEditSettings,
   LiquifySettings,
   ShapeSettings,
   GradientSettings,
@@ -81,8 +79,6 @@ export interface ToolStoreState {
   fillSettings: FillSettings;
   textSettings: TextSettings;
   frameSettings: FrameSettings;
-  balloonSettings: BalloonSettings;
-  vectorEditSettings: VectorEditSettings;
   liquifySettings: LiquifySettings;
   shapeSettings: ShapeSettings;
   gradientSettings: GradientSettings;
@@ -357,23 +353,6 @@ const createInitialToolState = (): ToolStoreState => {
       strokeColor: '#000000',
       gutterVerticalMm: 3.0,
       gutterHorizontalMm: 5.0,
-    },
-    balloonSettings: {
-      shape: 'ellipse',
-      fillColor: '#ffffff',
-      strokeColor: '#000000',
-      strokeWidth: 3,
-      text: '',
-      fontFamily: "'Neucha', 'Anime Ace', 'Comic Sans MS', sans-serif",
-      fontSize: 22,
-      vertical: false,
-    },
-    vectorEditSettings: {
-      mode: 'pinch',
-      radius: 35,
-      pinchStrength: 1.0,
-      widthFactor: 1.5,
-      simplifyTolerance: 2.0,
     },
     liquifySettings: loadInitialLiquifySettings(),
     shapeSettings: loadInitialShapeSettings(),
@@ -935,18 +914,6 @@ export const toolStoreActions = {
   updateFrameSettings(patch: Partial<FrameSettings>): void {
     useToolStore.setState((prev) => ({
       frameSettings: { ...prev.frameSettings, ...patch },
-    }));
-  },
-
-  updateBalloonSettings(patch: Partial<BalloonSettings>): void {
-    useToolStore.setState((prev) => ({
-      balloonSettings: { ...prev.balloonSettings, ...patch },
-    }));
-  },
-
-  updateVectorEditSettings(patch: Partial<VectorEditSettings>): void {
-    useToolStore.setState((prev) => ({
-      vectorEditSettings: { ...prev.vectorEditSettings, ...patch },
     }));
   },
 

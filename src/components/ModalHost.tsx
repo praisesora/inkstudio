@@ -13,7 +13,6 @@ import { ParsedCollabTarget } from '../services/multiplayerService';
 import { CrashedSessionInfo } from '../services/recoveryService';
 import { TonalCorrectionType } from '../utils/toolConfigs';
 import { AnyFilterParams, AnyTonalParams } from '../hooks/useTonalAndFilterActions';
-import { SaturatedLinesOptions, StreamLinesOptions } from '../utils/mangaEffectsEngine';
 import { useDocumentStore, useUiStore, uiStoreActions } from '../stores';
 import { CrashRecoveryModal } from './CrashRecoveryModal';
 import { NewCanvasModal } from './NewCanvasModal';
@@ -27,8 +26,6 @@ import { SimpleToneModal, SimpleToneSettings } from './SimpleToneModal';
 import { HostModal } from './HostModal';
 import { ClipboardInviteToast } from './ClipboardInviteToast';
 import { WebLandingModal } from './WebLandingModal';
-import { MangaEffectsModal } from './MangaEffectsModal';
-import { WebtoonExportModal } from './WebtoonExportModal';
 import { TimelapseExportModal } from './TimelapseExportModal';
 import { UpdateModal } from './UpdateModal';
 import { UpdateToast } from './UpdateToast';
@@ -67,10 +64,6 @@ export interface ModalHostProps {
   ) => void;
   handleApplyLayerStyles: (styles: LayerStyles) => void;
   handleConfirmTone: (settings: SimpleToneSettings) => void;
-  handleApplyMangaEffects: (
-    type: 'saturated' | 'stream',
-    options: SaturatedLinesOptions | StreamLinesOptions
-  ) => void;
   // Multiplayer modal props
   isHostModalOpen: boolean;
   setIsHostModalOpen: (open: boolean) => void;
@@ -152,7 +145,6 @@ export const ModalHost: React.FC<ModalHostProps> = React.memo(
     handleApplyAdjustment,
     handleApplyLayerStyles,
     handleConfirmTone,
-    handleApplyMangaEffects,
     isHostModalOpen,
     setIsHostModalOpen,
     isCollabHost,
@@ -205,8 +197,6 @@ export const ModalHost: React.FC<ModalHostProps> = React.memo(
     const adjustmentModalState = useUiStore((s) => s.adjustmentModalState);
     const layerStylesModalState = useUiStore((s) => s.layerStylesModalState);
     const isToneModalOpen = useUiStore((s) => s.isToneModalOpen);
-    const isMangaEffectsModalOpen = useUiStore((s) => s.isMangaEffectsModalOpen);
-    const isWebtoonExportModalOpen = useUiStore((s) => s.isWebtoonExportModalOpen);
     const isTimelapseExportModalOpen = useUiStore((s) => s.isTimelapseExportModalOpen);
     const isBrushStudioModalOpen = useUiStore((s) => s.isBrushStudioModalOpen);
     const isLoadingFile = useUiStore((s) => s.isLoadingFile);
@@ -413,23 +403,6 @@ export const ModalHost: React.FC<ModalHostProps> = React.memo(
             <span className="font-medium">{toastMessage}</span>
           </div>
         )}
-
-        <MangaEffectsModal
-          isOpen={isMangaEffectsModalOpen}
-          onClose={() => uiStoreActions.setMangaEffectsModalOpen(false)}
-          canvasWidth={dimensions.width}
-          canvasHeight={dimensions.height}
-          onApply={handleApplyMangaEffects}
-        />
-
-        <WebtoonExportModal
-          isOpen={isWebtoonExportModalOpen}
-          onClose={() => uiStoreActions.setWebtoonExportModalOpen(false)}
-          documentId={activeDocumentId}
-          canvasWidth={dimensions.width}
-          canvasHeight={dimensions.height}
-          documentTitle={activeDoc?.name || 'webtoon_chapter'}
-        />
 
         <TimelapseExportModal
           isOpen={isTimelapseExportModalOpen}

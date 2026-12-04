@@ -223,12 +223,55 @@ impl GlobalPressureCurve {
     }
 }
 
+/// Applies per-pen input pressure range remap (`[input_min, input_max] -> [0, 1]`) and
+/// sensitivity exponent (`gamma`: `< 1.0` = softer/more sensitive, `> 1.0` = firmer).
+///
+/// Exact identity when `input_min == 0.0`, `input_max == 1.0`, and `gamma == 1.0`.
+#[inline]
+pub fn apply_pen_pressure_input_calibration(
+    pressure: f32,
+    input_min: f32,
+    input_max: f32,
+    gamma: f32,
+) -> f32 {
+    if !pressure.is_finite() || pressure <= 0.0 {
+        return 0.0;
+    }
+    let p = pressure.clamp(0.0, 1.0);
+    let lo = if input_min.is_finite() {
+        input_min.clamp(0.0, 0.95)
+    } else {
+        0.0
+    };
+    let hi = if input_max.is_finite() {
+        input_max.clamp(lo + 0.05, 1.0)
+    } else {
+        1.0
+    };
+    let ranged = if lo > 1e-4 || hi < 1.0 - 1e-4 {
+        ((p - lo) / (hi - lo)).clamp(0.0, 1.0)
+    } else {
+        p
+    };
+    let g = if gamma.is_finite() {
+        gamma.clamp(0.2, 5.0)
+    } else {
+        1.0
+    };
+    if (g - 1.0).abs() > 1e-4 {
+        ranged.clamp(0.0, 1.0).powf(g).clamp(0.0, 1.0)
+    } else {
+        ranged
+    }
+}
+
 /// Evaluates effective brush width from pressure, base size, min-size factor, gamma,
 /// and optional compiled brush pressure curve.
 ///
 /// Mirrors `calculateStrokeWidth` in `src/utils/canvasUtils.ts`:
 /// - When `use_pressure == false`: returns `base_size`.
-/// - Applies optional brush `pressure_curve` LUT and `pressure_curve_gamma`.
+/// - Composes `pressure_curve_gamma` with optional brush `pressure_curve` LUT cleanly
+///   (gamma applies to input before LUT lookup so curve endpoints remain pinned).
 /// - Preserves real light-pressure contact (`raw_pressure > 0.005`) from collapsing to
 ///   zero while allowing `raw_pressure <= 0.005` to taper cleanly down to `0.1px`.
 pub fn calculate_stroke_width(
@@ -247,26 +290,33 @@ pub fn calculate_stroke_width(
     let p = raw_pressure.clamp(0.0, 1.0);
     let min_factor = min_size_factor.clamp(0.0, 1.0);
 
-    // Apply brush pressure curve LUT if provided, else gamma
-    let mapped = if let Some(lut) = brush_curve_lut {
-        lut.evaluate(p)
+    // Apply gamma sensitivity first, then brush curve LUT if provided (exact identity when gamma == 1.0)
+    let g = if pressure_curve_gamma.is_finite() {
+        pressure_curve_gamma.clamp(0.2, 5.0)
     } else {
-        let g = pressure_curve_gamma.clamp(0.2, 5.0);
-        if (g - 1.0).abs() > 1e-4 {
-            p.powf(g)
-        } else {
-            p
-        }
+        1.0
+    };
+    let gamma_p = if (g - 1.0).abs() > 1e-4 {
+        p.powf(g).clamp(0.0, 1.0)
+    } else {
+        p
+    };
+    let mapped = if let Some(lut) = brush_curve_lut {
+        lut.evaluate(gamma_p)
+    } else {
+        gamma_p
     };
 
     let factor = min_factor + (1.0 - min_factor) * mapped;
     let raw_width = base * factor;
 
-    // Light-pressure anti-collapse floor (matches strokeStabilizerAndTabletResilience.test.ts):
-    // Genuine stylus contact (> 0.005) retains a perceptible minimum hairline instead of collapsing
-    // to 0.1px on steep S-curves; zero/near-zero exit pressure (<= 0.005) tapers cleanly to 0.1px.
+    // Light-pressure anti-collapse floor:
+    // Genuine stylus contact (> 0.005) retains a perceptible 0.25px minimum hairline instead of
+    // collapsing to 0.1px on steep S-curves, while honoring `min_size_factor == 0.0` cleanly
+    // without forcing a 2% floor (which would bloat a 300px brush hairline to 6px).
+    // Zero/near-zero exit pressure (<= 0.005) tapers cleanly down to 0.1px.
     if p > 0.005 {
-        let contact_floor = (base * min_factor.max(0.02)).min(base).max(0.25);
+        let contact_floor = (base * min_factor).min(base).max(0.25);
         raw_width.max(contact_floor).min(base * 2.0)
     } else {
         raw_width.max(0.1)

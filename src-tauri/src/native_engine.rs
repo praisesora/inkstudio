@@ -23,10 +23,11 @@ use ink_engine::tools::{
 };
 use ink_engine::{
     BrushParams, BrushTextureKind, CameraState, CommittedStrokePoint, CompositorDisplayConfig,
-    CursorConfig, EngineCommand, EngineDiagnostics, FlattenOptions, GlobalPressureCurve,
-    GpuPoolStats, HistoryStateSnapshot, InteractionPolicy, NativeBrushConfig,
-    PerspectiveRulerConfig, RectI32, ScratchpadStrokeInput, SelectionMetaSnapshot,
-    StraightRulerConfig, ThumbnailUpdate, UiRect, ViewportRect,
+    CursorConfig, CursorProConfig, EngineCommand, EngineDiagnostics, FlattenOptions,
+    GlobalPressureCurve, GpuPoolStats, HistoryStateSnapshot, InteractionPolicy, ModifierAction,
+    NativeBrushConfig, PerspectiveRulerConfig, RectI32, ScratchpadStrokeInput,
+    SelectionMetaSnapshot, StabilizerMode, StraightRulerConfig, SymmetryRulerConfig,
+    ThumbnailUpdate, UiRect, ViewportRect,
 };
 use serde::Serialize;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -91,9 +92,33 @@ pub const EVENT_THUMBNAILS: &str = "native-engine://thumbnails";
 pub const EVENT_STROKE_COMMITTED: &str = "native-engine://stroke-committed";
 pub const EVENT_SELECTION_CHANGED: &str = "native-engine://selection-changed";
 pub const EVENT_VIEWPORT_INVALIDATED: &str = "native-engine://viewport-invalidated";
+pub const EVENT_DEVICE_RECOVERED: &str = "native-engine://device-recovered";
 
 static FALLBACK_RETOUCH_SESSION: LazyLock<Arc<Mutex<RetouchSession>>> =
     LazyLock::new(|| Arc::new(Mutex::new(RetouchSession::default())));
+
+static ENGINE_INIT_DONE: LazyLock<tokio::sync::watch::Sender<bool>> =
+    LazyLock::new(|| tokio::sync::watch::channel(false).0);
+
+/// Signals that background DX12 / DirectComposition initialization has completed
+/// (successfully or via fallback) so awaiting startup IPC commands can proceed.
+pub fn mark_init_finished() {
+    let _ = ENGINE_INIT_DONE.send(true);
+}
+
+/// Asynchronously waits until `init_for_main_window` finishes background DX12 startup.
+/// Returns immediately once initialization is complete.
+pub async fn wait_for_init() {
+    let mut rx = ENGINE_INIT_DONE.subscribe();
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+}
 
 #[cfg(target_os = "windows")]
 mod win_host {
@@ -135,6 +160,8 @@ mod win_host {
     const WM_APP_RESET_MOUSE_STATE: u32 = WM_APP + 1;
     const MI_WP_SIGNATURE: usize = 0xFF51_5700;
     const MI_WP_MASK: usize = 0xFFFF_FF00;
+    const MI_WP_TOUCH_BIT: usize = 0x0000_0080;
+    const LLMHF_INJECTED: u32 = 0x0000_0001;
     const WHEEL_DELTA_NORM: f32 = 100.0 / 120.0;
 
     struct NativeEngineRuntime {
@@ -151,17 +178,90 @@ mod win_host {
     static RUNTIME: LazyLock<Mutex<Option<NativeEngineRuntime>>> =
         LazyLock::new(|| Mutex::new(None));
     static ENGINE_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
     static MAIN_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
     static WINDOW_MINIMIZED: AtomicBool = AtomicBool::new(false);
     static MOUSE_HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
     static MOUSE_HOOK_RUNNING: AtomicBool = AtomicBool::new(false);
     static MOUSE_STATE_RESET_REQUESTED: AtomicBool = AtomicBool::new(false);
 
+    const LIFECYCLE_BIT_MINIMIZED: u32 = 1 << 0;
+    const LIFECYCLE_BIT_RESTORED: u32 = 1 << 1;
+    const LIFECYCLE_BIT_SURFACE_INVALIDATED: u32 = 1 << 2;
+
+    static LIFECYCLE_PENDING_BITS: AtomicU32 = AtomicU32::new(0);
+    static LIFECYCLE_RESTORE_HWND: AtomicIsize = AtomicIsize::new(0);
+    static LIFECYCLE_NOTIFY_TX: LazyLock<
+        parking_lot::RwLock<Option<crossbeam_channel::Sender<()>>>,
+    > = LazyLock::new(|| parking_lot::RwLock::new(None));
+
     // Non-blocking handles mirrored for the dedicated WH_MOUSE_LL hook thread & background tasks
     static HOOK_HIT_TEST: LazyLock<Mutex<Option<SharedHitTest>>> =
         LazyLock::new(|| Mutex::new(None));
     static STROKE_ACTIVE_FLAG: LazyLock<parking_lot::RwLock<Option<Arc<AtomicBool>>>> =
         LazyLock::new(|| parking_lot::RwLock::new(None));
+
+    #[inline]
+    fn enqueue_lifecycle_signal(bit: u32, restore_hwnd: Option<isize>) {
+        if let Some(h) = restore_hwnd {
+            LIFECYCLE_RESTORE_HWND.store(h, Ordering::Release);
+        }
+        // Clear mutually-exclusive minimize/restore bit so rapid toggle keeps latest state
+        if bit == LIFECYCLE_BIT_MINIMIZED {
+            LIFECYCLE_PENDING_BITS.fetch_and(!LIFECYCLE_BIT_RESTORED, Ordering::AcqRel);
+        } else if bit == LIFECYCLE_BIT_RESTORED {
+            LIFECYCLE_PENDING_BITS.fetch_and(!LIFECYCLE_BIT_MINIMIZED, Ordering::AcqRel);
+        }
+        LIFECYCLE_PENDING_BITS.fetch_or(bit, Ordering::Release);
+        if let Some(guard) = LIFECYCLE_NOTIFY_TX.try_read() {
+            if let Some(tx) = guard.as_ref() {
+                let _ = tx.try_send(());
+            }
+        }
+    }
+
+    fn drain_pending_lifecycle_signals() {
+        let bits = LIFECYCLE_PENDING_BITS.swap(0, Ordering::AcqRel);
+        if bits == 0 {
+            return;
+        }
+        let runtime_snapshot = RUNTIME.lock().ok().and_then(|guard| {
+            guard.as_ref().map(|rt| {
+                (
+                    Arc::clone(&rt.dcomp),
+                    Arc::clone(&rt.engine),
+                    rt.last_viewport,
+                    rt.ui_visible,
+                    rt.main_hwnd,
+                )
+            })
+        });
+        let Some((dcomp, engine, last_viewport, ui_visible, main_hwnd)) = runtime_snapshot else {
+            return;
+        };
+
+        if (bits & LIFECYCLE_BIT_MINIMIZED) != 0 {
+            engine.send_command(EngineCommand::SetVisible(false));
+            let _ = dcomp.set_canvas_viewport(0, 0, 0, 0, false);
+        } else if (bits & LIFECYCLE_BIT_RESTORED) != 0 {
+            let hwnd_raw = LIFECYCLE_RESTORE_HWND.load(Ordering::Acquire);
+            let hwnd = if hwnd_raw != 0 { hwnd_raw } else { main_hwnd } as HWND;
+            let (clamped_vp, non_empty) = clamp_viewport_to_client_rect(hwnd, last_viewport);
+            let vis = ui_visible && non_empty;
+            let _ = dcomp.stage_canvas_viewport(
+                clamped_vp.x_px,
+                clamped_vp.y_px,
+                clamped_vp.width_px,
+                clamped_vp.height_px,
+                vis,
+            );
+            engine.send_command(EngineCommand::SetViewport(clamped_vp));
+            engine.send_command(EngineCommand::SetVisible(vis));
+            engine.send_command(EngineCommand::NotifySurfaceInvalidated);
+        } else if (bits & LIFECYCLE_BIT_SURFACE_INVALIDATED) != 0 {
+            engine.send_command(EngineCommand::NotifySurfaceInvalidated);
+        }
+    }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum ActiveNavButton {
@@ -175,6 +275,7 @@ mod win_host {
         hit_test: Option<SharedHitTest>,
         nav_button: ActiveNavButton,
         nav_down_ms: f64,
+        nav_saw_vk_down: bool,
         mouse_drawing: bool,
         mouse_down_ms: f64,
         last_mouse_phys: (f32, f32),
@@ -188,12 +289,34 @@ mod win_host {
                 hit_test: None,
                 nav_button: ActiveNavButton::None,
                 nav_down_ms: 0.0,
+                nav_saw_vk_down: false,
                 mouse_drawing: false,
                 mouse_down_ms: 0.0,
                 last_mouse_phys: (0.0, 0.0),
                 was_hovering_canvas: false,
             })
         };
+    }
+
+    /// Evaluates whether an active swallowed `WH_MOUSE_LL` navigation button (`Middle` or
+    /// `LeftSpaceNav`) missed its release event.
+    ///
+    /// Because `ll_mouse_proc` consumes `WM_LBUTTONDOWN` / `WM_MBUTTONDOWN` by returning `1`,
+    /// Windows drops the event BEFORE updating `GetAsyncKeyState`, so `vk_down` stays `false`
+    /// throughout the entire drag! Only treat `!vk_down` as a missed release if `vk_down` was
+    /// previously observed `true` during this gesture; otherwise rely on global `WM_LBUTTONUP` /
+    /// `WM_MBUTTONUP`, focus loss, and cancel/capture hooks.
+    #[inline]
+    pub(super) fn should_trigger_nav_missed_release(
+        elapsed_ms: f64,
+        vk_down: bool,
+        saw_vk_down: &mut bool,
+    ) -> bool {
+        if vk_down {
+            *saw_vk_down = true;
+            return false;
+        }
+        *saw_vk_down && elapsed_ms > 50.0
     }
 
     #[inline]
@@ -236,12 +359,14 @@ mod win_host {
                         phys_y: py,
                         phase: 3,
                         shift_held: false,
+                        alt_held: false,
                         timestamp_ms: now_ms,
                     });
                 }
             }
             if st.nav_button != ActiveNavButton::None {
                 st.nav_button = ActiveNavButton::None;
+                st.nav_saw_vk_down = false;
                 if let Some(nav_tx) = st.nav_tx.as_mut() {
                     nav_tx.push(NativeNavEvent::GestureEnd {
                         timestamp_ms: now_ms,
@@ -289,22 +414,26 @@ mod win_host {
     }
 
     #[inline]
-    fn is_pen_or_touch_synthesized(extra_info: usize, now_ms: f64) -> bool {
+    fn is_pen_or_touch_synthesized(extra_info: usize, flags: u32) -> bool {
+        // Filter OS-synthesized Windows Ink / Touch mouse echoes (`MI_WP_SIGNATURE`), active
+        // physical stylus contact, active WinTab proximity (including stationary hover > 100 ms),
+        // AND recent stylus hover/activity across WinTab / Win32 Ink / WebView2 pen bridge:
+        // Tablet drivers (e.g. XP-Pen Deco 01 v2) often emit `WM_LBUTTONDOWN` with
+        // `dwExtraInfo == 0` BEFORE async WebView2 pen IPC or WinTab `WT_PACKET` sets
+        // `STYLUS_IN_CONTACT = true`, which would otherwise start a 100%-pressure `MouseDraw`
+        // stroke! Injected driver clicks (`LLMHF_INJECTED`) use a wider window than physical mice.
         if (extra_info & MI_WP_MASK) == MI_WP_SIGNATURE {
             return true;
         }
-        if tablet_input::is_stylus_in_contact() {
+        if tablet_input::is_stylus_in_contact() || tablet_input::is_wintab_in_proximity_recently() {
             return true;
         }
-        // WinTab CXO_SYSTEM synthesizes Win32 mouse events without MI_WP_SIGNATURE while
-        // the stylus is in proximity (or briefly between rapid strokes); gate against both
-        // WinTab and Windows Ink stylus activity so synthesized clicks never collide with strokes.
-        let last_wt = tablet_input::last_wintab_activity_ms();
-        if last_wt > 0.0 && (now_ms - last_wt) < 150.0 {
-            return true;
-        }
-        let last_stylus = tablet_input::last_stylus_activity_ms();
-        last_stylus > 0.0 && (now_ms - last_stylus) < 150.0
+        let window_ms = if (flags & LLMHF_INJECTED) != 0 {
+            600.0
+        } else {
+            150.0
+        };
+        tablet_input::is_stylus_recently_active(window_ms)
     }
 
     /// Clamps a physical viewport rect strictly inside `main_hwnd`'s current client rect.
@@ -382,6 +511,7 @@ mod win_host {
                     hit_test,
                     nav_button,
                     nav_down_ms,
+                    nav_saw_vk_down,
                     mouse_drawing,
                     mouse_down_ms,
                     last_mouse_phys,
@@ -408,17 +538,19 @@ mod win_host {
                     WM_MOUSEMOVE => {
                         if *nav_button != ActiveNavButton::None {
                             let focus_lost = !is_main_window_foreground(main_hwnd);
-                            let missed_release = (now_ms - *nav_down_ms) > 50.0
-                                && match *nav_button {
-                                    ActiveNavButton::Middle => !is_vk_pressed(VK_MBUTTON),
-                                    ActiveNavButton::LeftSpaceNav => {
-                                        !is_primary_mouse_button_down()
-                                            && !tablet_input::is_stylus_in_contact()
-                                    }
-                                    ActiveNavButton::None => false,
-                                };
+                            let vk_down = match *nav_button {
+                                ActiveNavButton::Middle => is_vk_pressed(VK_MBUTTON),
+                                ActiveNavButton::LeftSpaceNav => is_primary_mouse_button_down(),
+                                ActiveNavButton::None => false,
+                            };
+                            let missed_release = should_trigger_nav_missed_release(
+                                now_ms - *nav_down_ms,
+                                vk_down,
+                                nav_saw_vk_down,
+                            );
                             if focus_lost || missed_release {
                                 *nav_button = ActiveNavButton::None;
+                                *nav_saw_vk_down = false;
                                 nav_tx.push(NativeNavEvent::GestureEnd {
                                     timestamp_ms: now_ms,
                                 });
@@ -436,7 +568,8 @@ mod win_host {
                         }
                         if *mouse_drawing {
                             let focus_lost = !is_main_window_foreground(main_hwnd);
-                            let stylus_took_over = tablet_input::is_stylus_in_contact();
+                            let stylus_took_over = tablet_input::is_stylus_in_contact()
+                                || (ms.dwExtraInfo & MI_WP_MASK) == MI_WP_SIGNATURE;
                             let missed_release =
                                 (now_ms - *mouse_down_ms) > 50.0 && !is_primary_mouse_button_down();
                             if focus_lost || missed_release || stylus_took_over {
@@ -446,6 +579,7 @@ mod win_host {
                                     phys_y: py,
                                     phase: 3,
                                     shift_held: false,
+                                    alt_held: false,
                                     timestamp_ms: now_ms,
                                 });
                                 return false;
@@ -455,14 +589,26 @@ mod win_host {
                                 phys_y: py,
                                 phase: 2,
                                 shift_held: is_vk_pressed(VK_SHIFT),
+                                alt_held: is_vk_pressed(VK_MENU),
                                 timestamp_ms: now_ms,
                             });
                             return false;
                         }
 
-                        // Hover tracking for 120–240 Hz GPU brush cursor (skip pen-synthesized
-                        // mouse moves while WinTab / Windows Ink is already feeding sub-pixel pen hover).
-                        if is_pen_or_touch_synthesized(ms.dwExtraInfo, now_ms) {
+                        // Hover tracking for 120–240 Hz GPU brush cursor:
+                        // - Always skip touch-synthesized moves (`MI_WP_SIGNATURE` with `0x80` bit).
+                        // - Skip while stylus is in contact, or while WinTab / native Win32 WM_POINTER*
+                        //   is actively streaming hover packets directly (< 100 ms ago).
+                        // - Allow pen-synthesized `WM_MOUSEMOVE` (Windows Ink over cross-process WebView2)
+                        //   so the GPU brush tip follows the hovering stylus at full 120–240 Hz just like a mouse!
+                        let is_synth = (ms.dwExtraInfo & MI_WP_MASK) == MI_WP_SIGNATURE;
+                        let is_touch_synth = is_synth && (ms.dwExtraInfo & MI_WP_TOUCH_BIT) != 0;
+                        let is_pen_synth = is_synth && (ms.dwExtraInfo & MI_WP_TOUCH_BIT) == 0;
+                        if is_touch_synth
+                            || tablet_input::is_stylus_in_contact()
+                            || tablet_input::is_wintab_feeding_hover_recently()
+                            || (is_pen_synth && tablet_input::is_native_win32_ink_active_recently())
+                        {
                             return false;
                         }
                         // Foreground already verified above when !has_active_capture.
@@ -487,6 +633,11 @@ mod win_host {
                         {
                             return false;
                         }
+                        // Ignore OS-synthesized Windows Ink Pen Panning / DirectManipulation
+                        // wheel events while stylus is in contact so they never zoom/scroll mid-pan.
+                        if is_pen_or_touch_synthesized(ms.dwExtraInfo, ms.flags) {
+                            return false;
+                        }
                         if hit_test.try_wheel_mode() == WheelNavMode::BrushSize {
                             // Let React handle brush-size wheel stepping
                             return false;
@@ -507,6 +658,7 @@ mod win_host {
                                 phys_y: py,
                                 phase: 3,
                                 shift_held: false,
+                                alt_held: false,
                                 timestamp_ms: now_ms,
                             });
                         }
@@ -533,8 +685,28 @@ mod win_host {
                             return false;
                         }
                         if *nav_button != ActiveNavButton::None {
-                            return true;
+                            // A fresh WM_MBUTTONDOWN proves any prior Middle nav missed its up;
+                            // only LeftSpaceNav can legitimately still be active.
+                            let still_held = match *nav_button {
+                                ActiveNavButton::LeftSpaceNav => {
+                                    !*nav_saw_vk_down || is_primary_mouse_button_down()
+                                }
+                                ActiveNavButton::Middle | ActiveNavButton::None => false,
+                            };
+                            if still_held {
+                                return true;
+                            }
+                            *nav_button = ActiveNavButton::None;
+                            *nav_saw_vk_down = false;
+                            nav_tx.push(NativeNavEvent::GestureEnd {
+                                timestamp_ms: now_ms,
+                            });
                         }
+                        let mk = hit_test.try_modifier_keys();
+                        let Some(base_gesture) = mk.middle_click.to_nav_gesture() else {
+                            // User remapped middle-click away from navigation: let React handle it
+                            return false;
+                        };
                         if !hit_test.try_should_capture_native_nav(px, py) {
                             return false;
                         }
@@ -545,6 +717,7 @@ mod win_host {
                                 phys_y: py,
                                 phase: 3,
                                 shift_held: false,
+                                alt_held: false,
                                 timestamp_ms: now_ms,
                             });
                         }
@@ -553,10 +726,11 @@ mod win_host {
                         } else if is_vk_pressed(VK_CONTROL) {
                             NativeNavGesture::ZoomDrag
                         } else {
-                            NativeNavGesture::Pan
+                            base_gesture
                         };
                         *nav_button = ActiveNavButton::Middle;
                         *nav_down_ms = now_ms;
+                        *nav_saw_vk_down = false;
                         nav_tx.push(NativeNavEvent::GestureStart {
                             gesture,
                             phys_x: px,
@@ -568,6 +742,7 @@ mod win_host {
                     WM_MBUTTONUP => {
                         if *nav_button == ActiveNavButton::Middle {
                             *nav_button = ActiveNavButton::None;
+                            *nav_saw_vk_down = false;
                             nav_tx.push(NativeNavEvent::GestureEnd {
                                 timestamp_ms: now_ms,
                             });
@@ -582,49 +757,68 @@ mod win_host {
                             return false;
                         }
                         if *nav_button != ActiveNavButton::None {
-                            return true;
-                        }
-                        // Space + Left Drag -> native Pan / Shift+Rotate / Ctrl+ZoomDrag
-                        // Skip pen-synthesized clicks: WinTab/Windows Ink stylus packets handle
-                        // Space+Stylus navigation directly in `engine.rs` at full tablet Hz.
-                        if !is_pen_or_touch_synthesized(ms.dwExtraInfo, now_ms)
-                            && is_vk_pressed(VK_SPACE)
-                            && !hit_test.try_text_input_focused()
-                            && hit_test.try_should_capture_native_nav(px, py)
-                        {
-                            if *mouse_drawing {
-                                *mouse_drawing = false;
-                                nav_tx.push(NativeNavEvent::MouseDraw {
-                                    phys_x: px,
-                                    phys_y: py,
-                                    phase: 3,
-                                    shift_held: false,
-                                    timestamp_ms: now_ms,
-                                });
-                            }
-                            let gesture = if is_vk_pressed(VK_CONTROL) {
-                                NativeNavGesture::ZoomDrag
-                            } else if is_vk_pressed(VK_SHIFT) {
-                                NativeNavGesture::Rotate
-                            } else {
-                                NativeNavGesture::Pan
+                            // A fresh WM_LBUTTONDOWN proves any prior LeftSpaceNav missed its up;
+                            // only Middle nav can legitimately still be active.
+                            let still_held = match *nav_button {
+                                ActiveNavButton::Middle => {
+                                    !*nav_saw_vk_down || is_vk_pressed(VK_MBUTTON)
+                                }
+                                ActiveNavButton::LeftSpaceNav | ActiveNavButton::None => false,
                             };
-                            *nav_button = ActiveNavButton::LeftSpaceNav;
-                            *nav_down_ms = now_ms;
-                            nav_tx.push(NativeNavEvent::GestureStart {
-                                gesture,
-                                phys_x: px,
-                                phys_y: py,
+                            if still_held {
+                                return true;
+                            }
+                            *nav_button = ActiveNavButton::None;
+                            *nav_saw_vk_down = false;
+                            nav_tx.push(NativeNavEvent::GestureEnd {
                                 timestamp_ms: now_ms,
                             });
-                            return true;
+                        }
+                        if is_pen_or_touch_synthesized(ms.dwExtraInfo, ms.flags) {
+                            return false;
+                        }
+                        let mk = hit_test.try_modifier_keys();
+                        let space = is_vk_pressed(VK_SPACE);
+                        let ctrl = is_vk_pressed(VK_CONTROL);
+                        let shift = is_vk_pressed(VK_SHIFT);
+                        let alt = is_vk_pressed(VK_MENU);
+                        let kbd_action = if hit_test.try_text_input_focused() {
+                            ModifierAction::None
+                        } else {
+                            mk.resolve_keyboard_chord(space, ctrl, shift, alt)
+                        };
+
+                        // Configured modifier + Left Drag -> native Pan / Rotate / ZoomDrag
+                        if let Some(gesture) = kbd_action.to_nav_gesture() {
+                            if hit_test.try_should_capture_native_nav(px, py) {
+                                if *mouse_drawing {
+                                    *mouse_drawing = false;
+                                    nav_tx.push(NativeNavEvent::MouseDraw {
+                                        phys_x: px,
+                                        phys_y: py,
+                                        phase: 3,
+                                        shift_held: false,
+                                        alt_held: false,
+                                        timestamp_ms: now_ms,
+                                    });
+                                }
+                                *nav_button = ActiveNavButton::LeftSpaceNav;
+                                *nav_down_ms = now_ms;
+                                *nav_saw_vk_down = false;
+                                nav_tx.push(NativeNavEvent::GestureStart {
+                                    gesture,
+                                    phys_x: px,
+                                    phys_y: py,
+                                    timestamp_ms: now_ms,
+                                });
+                                return true;
+                            }
                         }
 
-                        // Mouse stroke on unoccluded canvas (skip pen-synthesized clicks so
-                        // WinTab/Windows Ink remains sole owner of stylus strokes, and skip Alt
-                        // modifier drags like Alt+Click eyedropper / Ctrl+Alt brush resize).
-                        if !is_pen_or_touch_synthesized(ms.dwExtraInfo, now_ms)
-                            && !is_vk_pressed(VK_MENU)
+                        // Mouse stroke on unoccluded canvas (skip any configured blocking modifier
+                        // like default Alt Eyedropper / Ctrl+Alt brush resize; pass `alt_held` so
+                        // remapped Alt or mid-stroke Alt overrides Straight/Perspective rulers!).
+                        if !kbd_action.blocks_native_stroke()
                             && hit_test.try_should_capture_native_stroke(px, py)
                         {
                             if *mouse_drawing {
@@ -634,6 +828,7 @@ mod win_host {
                                     phys_y: py,
                                     phase: 3,
                                     shift_held: false,
+                                    alt_held: false,
                                     timestamp_ms: now_ms,
                                 });
                             }
@@ -643,7 +838,8 @@ mod win_host {
                                 phys_x: px,
                                 phys_y: py,
                                 phase: 1,
-                                shift_held: is_vk_pressed(VK_SHIFT),
+                                shift_held: shift,
+                                alt_held: alt,
                                 timestamp_ms: now_ms,
                             });
                             // Do NOT swallow WM_LBUTTONDOWN here so DOM focus/blur & non-modal
@@ -655,6 +851,7 @@ mod win_host {
                     WM_LBUTTONUP => {
                         if *nav_button == ActiveNavButton::LeftSpaceNav {
                             *nav_button = ActiveNavButton::None;
+                            *nav_saw_vk_down = false;
                             nav_tx.push(NativeNavEvent::GestureEnd {
                                 timestamp_ms: now_ms,
                             });
@@ -666,6 +863,7 @@ mod win_host {
                                 phys_y: py,
                                 phase: 3,
                                 shift_held: false,
+                                alt_held: false,
                                 timestamp_ms: now_ms,
                             });
                         }
@@ -705,6 +903,7 @@ mod win_host {
                     st.hit_test = Some(hit_test);
                     st.nav_button = ActiveNavButton::None;
                     st.nav_down_ms = 0.0;
+                    st.nav_saw_vk_down = false;
                     st.mouse_drawing = false;
                     st.mouse_down_ms = 0.0;
                     st.last_mouse_phys = (0.0, 0.0);
@@ -743,6 +942,7 @@ mod win_host {
                     st.hit_test = None;
                     st.nav_button = ActiveNavButton::None;
                     st.nav_down_ms = 0.0;
+                    st.nav_saw_vk_down = false;
                     st.mouse_drawing = false;
                     st.mouse_down_ms = 0.0;
                     st.last_mouse_phys = (0.0, 0.0);
@@ -799,44 +999,10 @@ mod win_host {
                 let prev = WINDOW_MINIMIZED.swap(minimized, Ordering::SeqCst);
                 if minimized && !prev {
                     request_mouse_hook_state_reset();
-                    let handles = RUNTIME.try_lock().ok().and_then(|guard| {
-                        guard.as_ref().map(|rt| {
-                            (
-                                Arc::clone(&rt.dcomp),
-                                Arc::clone(&rt.engine),
-                            )
-                        })
-                    });
-                    if let Some((dcomp, engine)) = handles {
-                        engine.send_command(EngineCommand::SetVisible(false));
-                        let _ = dcomp.set_canvas_viewport(0, 0, 0, 0, false);
-                    }
+                    // Lock-free atomic lifecycle queue: NEVER `RUNTIME.try_lock()` and drop!
+                    enqueue_lifecycle_signal(LIFECYCLE_BIT_MINIMIZED, None);
                 } else if !minimized && prev {
-                    let state = RUNTIME.try_lock().ok().and_then(|guard| {
-                        guard.as_ref().map(|rt| {
-                            (
-                                Arc::clone(&rt.dcomp),
-                                Arc::clone(&rt.engine),
-                                rt.last_viewport,
-                                rt.ui_visible,
-                            )
-                        })
-                    });
-                    if let Some((dcomp, engine, last_viewport, ui_visible)) = state {
-                        let (clamped_vp, non_empty) =
-                            clamp_viewport_to_client_rect(hwnd, last_viewport);
-                        let vis = ui_visible && non_empty;
-                        let _ = dcomp.stage_canvas_viewport(
-                            clamped_vp.x_px,
-                            clamped_vp.y_px,
-                            clamped_vp.width_px,
-                            clamped_vp.height_px,
-                            vis,
-                        );
-                        engine.send_command(EngineCommand::SetViewport(clamped_vp));
-                        engine.send_command(EngineCommand::SetVisible(vis));
-                        engine.send_command(EngineCommand::NotifySurfaceInvalidated);
-                    }
+                    enqueue_lifecycle_signal(LIFECYCLE_BIT_RESTORED, Some(hwnd as isize));
                 }
                 // Note: during normal non-minimized drag resizes, do NOT force-reconfigure
                 // the swapchain with stale old dimensions on every WM_SIZE pixel; React's
@@ -856,13 +1022,8 @@ mod win_host {
                 }
             }
             WM_DPICHANGED | WM_DISPLAYCHANGE => {
-                let engine = RUNTIME
-                    .try_lock()
-                    .ok()
-                    .and_then(|guard| guard.as_ref().map(|rt| Arc::clone(&rt.engine)));
-                if let Some(engine) = engine {
-                    engine.send_command(EngineCommand::NotifySurfaceInvalidated);
-                }
+                tablet_input::notify_display_metrics_changed();
+                enqueue_lifecycle_signal(LIFECYCLE_BIT_SURFACE_INVALIDATED, None);
             }
             WM_NCDESTROY => {
                 RemoveWindowSubclass(hwnd, Some(lifecycle_subclass_proc), uid_subclass);
@@ -879,84 +1040,91 @@ mod win_host {
         DefSubclassProc(hwnd, msg, wparam, lparam)
     }
 
-    pub fn init_for_main_window(
+    pub fn init_for_main_window<F>(
         app_handle: tauri::AppHandle,
         main_window: &tauri::WebviewWindow,
-    ) -> Result<(), String> {
-        let hwnd = main_window
-            .hwnd()
-            .map_err(|e| format!("Failed to acquire main window HWND: {e}"))?;
+        on_complete: F,
+    ) -> Result<(), String>
+    where
+        F: FnOnce(bool) + Send + 'static,
+    {
+        SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+
+        let hwnd = match main_window.hwnd() {
+            Ok(h) => h,
+            Err(e) => {
+                mark_init_finished();
+                return Err(format!("Failed to acquire main window HWND: {e}"));
+            }
+        };
         let main_hwnd_raw = hwnd.0 as isize;
         MAIN_HWND_RAW.store(main_hwnd_raw, Ordering::SeqCst);
 
-        let dcomp = Arc::new(DCompHost::new(main_hwnd_raw)?);
+        let dcomp = match DCompHost::new(main_hwnd_raw) {
+            Ok(d) => Arc::new(d),
+            Err(e) => {
+                mark_init_finished();
+                return Err(e);
+            }
+        };
         let dcomp_for_webview = Arc::clone(&dcomp);
         let composition_mode_cell = Arc::new(Mutex::new("DirectComposition (Underlay)".to_string()));
         let mode_clone = Arc::clone(&composition_mode_cell);
 
-        // Configure WebView2 transparent background + disable browser accelerator keys on UI thread
-        main_window
-            .with_webview(move |webview| {
-                use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings3;
-                use windows_core::Interface;
+        // Fast main-thread WebView2 transparent background + accelerator key setup
+        if let Err(e) = main_window.with_webview(move |webview| {
+            use webview2_com::Microsoft::Web::WebView2::Win32::{
+                ICoreWebView2Settings3, ICoreWebView2Settings5, ICoreWebView2Settings6,
+            };
+            use windows_core::Interface;
 
-                let controller = webview.controller();
-                let mode = dcomp_for_webview.configure_webview2_controller(&controller);
-                if let Ok(mut g) = mode_clone.lock() {
-                    *g = mode;
-                }
+            let controller = webview.controller();
+            let mode = dcomp_for_webview.configure_webview2_controller(&controller);
+            if let Ok(mut g) = mode_clone.lock() {
+                *g = mode;
+            }
 
-                unsafe {
-                    if let Ok(core) = controller.CoreWebView2() {
-                        if let Ok(settings) = core.Settings() {
-                            if let Ok(settings3) = settings.cast::<ICoreWebView2Settings3>() {
-                                let _ = settings3.SetAreBrowserAcceleratorKeysEnabled(false);
-                            }
+            unsafe {
+                if let Ok(core) = controller.CoreWebView2() {
+                    if let Ok(settings) = core.Settings() {
+                        if let Ok(settings3) = settings.cast::<ICoreWebView2Settings3>() {
+                            let _ = settings3.SetAreBrowserAcceleratorKeysEnabled(false);
+                        }
+                        if let Ok(settings5) = settings.cast::<ICoreWebView2Settings5>() {
+                            let _ = settings5.SetIsPinchZoomEnabled(false);
+                        }
+                        if let Ok(settings6) = settings.cast::<ICoreWebView2Settings6>() {
+                            let _ = settings6.SetIsSwipeNavigationEnabled(false);
                         }
                     }
                 }
-            })
-            .map_err(|e| format!("with_webview setup failed: {e}"))?;
+            }
+        }) {
+            dcomp.clear_content();
+            mark_init_finished();
+            return Err(format!("with_webview setup failed: {e}"));
+        }
 
         let composition_mode = composition_mode_cell
             .lock()
             .map(|g| g.clone())
             .unwrap_or_else(|_| "DirectComposition (Underlay)".to_string());
 
-        let visual_raw = dcomp.canvas_visual_raw()?;
-        let dcomp_commit = Arc::clone(&dcomp);
-        let target = unsafe {
-            SurfaceTarget::from_composition_visual(
-                visual_raw,
-                Arc::new(move || {
-                    dcomp_commit.commit();
-                }),
-            )
-        };
-
-        let engine_cfg = EngineConfig {
-            scratch_backend: Some(Arc::new(crate::native_docs::TauriScratchDiskBackend)),
-            ..EngineConfig::default()
-        };
-        let (engine, producers) = EngineHandle::spawn(target, engine_cfg)?;
-        *STROKE_ACTIVE_FLAG.write() = Some(engine.stroke_active_flag());
-        crate::native_docs::attach_engine_documents(engine.documents());
-        let hit_test = engine.hit_test();
-
-        // Wire lock-free SPSC WinTab & Windows Ink rings directly into `tablet_input.rs`
-        tablet_input::attach_engine_rings(producers.wintab, producers.winink, hit_test.clone());
-        tablet_input::start_native_only_if_idle(main_hwnd_raw);
-
-        // Spawn dedicated high-priority WH_MOUSE_LL zero-IPC nav & hover hook thread
-        let mouse_hook_thread = match spawn_mouse_hook_thread(producers.nav, hit_test.clone()) {
-            Ok(h) => Some(h),
-            Err(err) => {
-                eprintln!("[native_engine] WH_MOUSE_LL hook unavailable: {err}");
-                None
+        let visual_raw = match dcomp.canvas_visual_raw() {
+            Ok(ptr) => ptr as usize,
+            Err(e) => {
+                dcomp.clear_content();
+                mark_init_finished();
+                return Err(e);
             }
         };
 
-        // Install main_hwnd Win32 lifecycle subclass on main UI thread
+        // Install lock-free lifecycle wake channel & Win32 subclass on the main UI thread
+        let (lifecycle_tx, lifecycle_rx) = crossbeam_channel::bounded::<()>(16);
+        LIFECYCLE_PENDING_BITS.store(0, Ordering::SeqCst);
+        LIFECYCLE_RESTORE_HWND.store(0, Ordering::SeqCst);
+        *LIFECYCLE_NOTIFY_TX.write() = Some(lifecycle_tx);
+
         let subclass_hwnd = main_hwnd_raw;
         let _ = main_window.run_on_main_thread(move || unsafe {
             let _ = SetWindowSubclass(
@@ -967,112 +1135,207 @@ mod win_host {
             );
         });
 
-        // Bridge throttled EngineEvents back to React
-        let event_rx = engine.events().clone();
-        let mode_for_events = composition_mode.clone();
-        let event_thread = std::thread::Builder::new()
-            .name("inkstudio-engine-events".to_string())
+        let main_window_bg = main_window.clone();
+        // Run heavy DX12 device / WGSL pipeline compilation off the UI thread so the splash
+        // screen paints and stays responsive while graphics & WebView2 initialize in parallel.
+        let spawn_res = std::thread::Builder::new()
+            .name("inkstudio-engine-init".to_string())
             .spawn(move || {
-                while let Ok(evt) = event_rx.recv() {
-                    match evt {
-                        EngineEvent::CameraChanged { camera, commit } => {
-                            let _ = app_handle.emit(
-                                EVENT_CAMERA,
-                                NativeCameraEventPayload {
-                                    pan_x: camera.pan_x,
-                                    pan_y: camera.pan_y,
-                                    zoom: camera.zoom,
-                                    rotation: camera.rotation,
-                                    flip_x: camera.flip_x,
-                                    flip_y: camera.flip_y,
-                                    commit,
-                                },
-                            );
-                        }
-                        EngineEvent::Diagnostics(mut diag) => {
-                            diag.composition_mode = mode_for_events.clone();
-                            let _ = app_handle.emit(EVENT_DIAGNOSTICS, diag);
-                        }
-                        EngineEvent::PointerStat {
-                            doc_x,
-                            doc_y,
-                            pressure,
-                        } => {
-                            let _ = app_handle.emit(
-                                EVENT_POINTER_STAT,
-                                NativePointerStatPayload {
-                                    doc_x,
-                                    doc_y,
-                                    pressure,
-                                },
-                            );
-                        }
-                        EngineEvent::HistoryChanged { doc_id, history } => {
-                            crate::raster_journal::notify_history_changed();
-                            let _ = app_handle.emit(
-                                EVENT_HISTORY,
-                                NativeHistoryEventPayload { doc_id, history },
-                            );
-                        }
-                        EngineEvent::ThumbnailsUpdated { doc_id, updates } => {
-                            let _ = app_handle.emit(
-                                EVENT_THUMBNAILS,
-                                NativeThumbnailsEventPayload { doc_id, updates },
-                            );
-                        }
-                        EngineEvent::StrokeCommitted {
-                            doc_id,
-                            layer_id,
-                            entry_id,
-                            dirty_rect,
-                            history,
-                            points,
-                        } => {
-                            crate::raster_journal::notify_history_changed();
-                            let _ = app_handle.emit(
-                                EVENT_STROKE_COMMITTED,
-                                NativeStrokeCommittedEventPayload {
-                                    doc_id,
-                                    layer_id,
-                                    entry_id,
-                                    dirty_rect,
-                                    history,
-                                    points,
-                                },
-                            );
-                        }
-                        EngineEvent::SelectionChanged { doc_id, selection } => {
-                            let _ = app_handle.emit(
-                                EVENT_SELECTION_CHANGED,
-                                NativeSelectionChangedPayload { doc_id, selection },
-                            );
-                        }
-                        EngineEvent::ViewportInvalidated => {
-                            let _ = app_handle.emit(EVENT_VIEWPORT_INVALIDATED, ());
-                        }
-                    }
-                }
-            })
-            .ok();
+                let dcomp_commit = Arc::clone(&dcomp);
+                let target = unsafe {
+                    SurfaceTarget::from_composition_visual(
+                        visual_raw as *mut std::ffi::c_void,
+                        Arc::new(move || {
+                            dcomp_commit.commit();
+                        }),
+                    )
+                };
 
-        if let Ok(mut guard) = RUNTIME.lock() {
-            *guard = Some(NativeEngineRuntime {
-                dcomp,
-                engine: Arc::new(engine),
-                main_hwnd: main_hwnd_raw,
-                composition_mode,
-                event_thread,
-                mouse_hook_thread,
-                last_viewport: ViewportRect::default(),
-                ui_visible: false,
+                let engine_cfg = EngineConfig {
+                    scratch_backend: Some(Arc::new(crate::native_docs::TauriScratchDiskBackend)),
+                    ..EngineConfig::default()
+                };
+                let (engine, producers) = match EngineHandle::spawn(target, engine_cfg) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        eprintln!("[native_engine] initialization failed (falling back): {err}");
+                        dcomp.clear_content();
+                        mark_init_finished();
+                        on_complete(false);
+                        return;
+                    }
+                };
+
+                if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+                    engine.shutdown();
+                    dcomp.clear_content();
+                    mark_init_finished();
+                    on_complete(false);
+                    return;
+                }
+
+                *STROKE_ACTIVE_FLAG.write() = Some(engine.stroke_active_flag());
+                crate::native_docs::attach_engine_documents(engine.documents());
+                let hit_test = engine.hit_test();
+
+                // Wire lock-free SPSC WinTab & Windows Ink rings; subclass Win32 hooks on UI thread
+                tablet_input::attach_engine_rings(
+                    producers.wintab,
+                    producers.winink,
+                    hit_test.clone(),
+                );
+                let tablet_hwnd = main_hwnd_raw;
+                let _ = main_window_bg.run_on_main_thread(move || {
+                    tablet_input::start_native_only_if_idle(tablet_hwnd);
+                });
+
+                // Spawn dedicated high-priority WH_MOUSE_LL zero-IPC nav & hover hook thread
+                let mouse_hook_thread = match spawn_mouse_hook_thread(producers.nav, hit_test) {
+                    Ok(h) => Some(h),
+                    Err(err) => {
+                        eprintln!("[native_engine] WH_MOUSE_LL hook unavailable: {err}");
+                        None
+                    }
+                };
+
+                // Bridge throttled & lossless EngineEvents back to React AND drain lifecycle signals
+                let event_rx = engine.events().clone();
+                let mode_for_events = composition_mode.clone();
+                let event_thread = std::thread::Builder::new()
+                    .name("inkstudio-engine-events".to_string())
+                    .spawn(move || {
+                        loop {
+                            // Always drain any pending lock-free lifecycle bits promptly
+                            if LIFECYCLE_PENDING_BITS.load(Ordering::Acquire) != 0 {
+                                drain_pending_lifecycle_signals();
+                            }
+                            crossbeam_channel::select! {
+                                recv(lifecycle_rx) -> msg => {
+                                    if msg.is_ok() {
+                                        while lifecycle_rx.try_recv().is_ok() {}
+                                        drain_pending_lifecycle_signals();
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                recv(event_rx) -> msg => {
+                                    let Ok(evt) = msg else {
+                                        break;
+                                    };
+                                    match evt {
+                                        EngineEvent::CameraChanged { camera, commit } => {
+                                            let _ = app_handle.emit(
+                                                EVENT_CAMERA,
+                                                NativeCameraEventPayload {
+                                                    pan_x: camera.pan_x,
+                                                    pan_y: camera.pan_y,
+                                                    zoom: camera.zoom,
+                                                    rotation: camera.rotation,
+                                                    flip_x: camera.flip_x,
+                                                    flip_y: camera.flip_y,
+                                                    commit,
+                                                },
+                                            );
+                                        }
+                                        EngineEvent::Diagnostics(mut diag) => {
+                                            diag.composition_mode = mode_for_events.clone();
+                                            let _ = app_handle.emit(EVENT_DIAGNOSTICS, diag);
+                                        }
+                                        EngineEvent::PointerStat {
+                                            doc_x,
+                                            doc_y,
+                                            pressure,
+                                        } => {
+                                            let _ = app_handle.emit(
+                                                EVENT_POINTER_STAT,
+                                                NativePointerStatPayload {
+                                                    doc_x,
+                                                    doc_y,
+                                                    pressure,
+                                                },
+                                            );
+                                        }
+                                        EngineEvent::HistoryChanged { doc_id, history } => {
+                                            crate::raster_journal::notify_history_changed();
+                                            let _ = app_handle.emit(
+                                                EVENT_HISTORY,
+                                                NativeHistoryEventPayload { doc_id, history },
+                                            );
+                                        }
+                                        EngineEvent::ThumbnailsUpdated { doc_id, updates } => {
+                                            let _ = app_handle.emit(
+                                                EVENT_THUMBNAILS,
+                                                NativeThumbnailsEventPayload { doc_id, updates },
+                                            );
+                                        }
+                                        EngineEvent::StrokeCommitted {
+                                            doc_id,
+                                            layer_id,
+                                            entry_id,
+                                            dirty_rect,
+                                            history,
+                                            points,
+                                        } => {
+                                            crate::raster_journal::notify_history_changed();
+                                            let _ = app_handle.emit(
+                                                EVENT_STROKE_COMMITTED,
+                                                NativeStrokeCommittedEventPayload {
+                                                    doc_id,
+                                                    layer_id,
+                                                    entry_id,
+                                                    dirty_rect,
+                                                    history,
+                                                    points,
+                                                },
+                                            );
+                                        }
+                                        EngineEvent::SelectionChanged { doc_id, selection } => {
+                                            let _ = app_handle.emit(
+                                                EVENT_SELECTION_CHANGED,
+                                                NativeSelectionChangedPayload { doc_id, selection },
+                                            );
+                                        }
+                                        EngineEvent::ViewportInvalidated => {
+                                            let _ = app_handle.emit(EVENT_VIEWPORT_INVALIDATED, ());
+                                        }
+                                        EngineEvent::DeviceRecovered => {
+                                            let _ = app_handle.emit(EVENT_DEVICE_RECOVERED, ());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    })
+                    .ok();
+
+                if let Ok(mut guard) = RUNTIME.lock() {
+                    *guard = Some(NativeEngineRuntime {
+                        dcomp,
+                        engine: Arc::new(engine),
+                        main_hwnd: main_hwnd_raw,
+                        composition_mode,
+                        event_thread,
+                        mouse_hook_thread,
+                        last_viewport: ViewportRect::default(),
+                        ui_visible: false,
+                    });
+                }
+                ENGINE_ACTIVE.store(true, Ordering::SeqCst);
+                mark_init_finished();
+                on_complete(true);
             });
+
+        if let Err(e) = spawn_res {
+            mark_init_finished();
+            return Err(format!("Failed to spawn native engine init thread: {e}"));
         }
-        ENGINE_ACTIVE.store(true, Ordering::SeqCst);
         Ok(())
     }
 
     pub fn shutdown() {
+        SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
         ENGINE_ACTIVE.store(false, Ordering::SeqCst);
+        mark_init_finished();
         *STROKE_ACTIVE_FLAG.write() = None;
         crate::native_docs::detach_engine_documents();
         tablet_input::detach_engine_rings();
@@ -1101,6 +1364,8 @@ mod win_host {
 
         // 3. STRICT ORDER: Shut down and join ink-engine thread FIRST (drops wgpu::Surface &
         //    DXGI swapchain) BEFORE detaching and dropping DirectComposition visuals/device.
+        *LIFECYCLE_NOTIFY_TX.write() = None;
+        LIFECYCLE_PENDING_BITS.store(0, Ordering::SeqCst);
         rt.engine.shutdown();
 
         if let Some(ev_thread) = rt.event_thread.take() {
@@ -1122,6 +1387,18 @@ mod win_host {
             .read()
             .as_ref()
             .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
+    /// Synchronous engine-thread stroke barrier: flushes (or cancels) any active native stroke
+    /// WITHOUT holding `RUNTIME` during wait so mid-stroke undo/layer edits never deadlock or race.
+    pub fn barrier_flush_active_stroke(commit: bool) {
+        let engine = RUNTIME
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|rt| Arc::clone(&rt.engine)));
+        if let Some(engine) = engine {
+            engine.barrier_flush_active_stroke(commit);
+        }
     }
 
     pub fn set_viewport(viewport: ViewportRect, visible: bool) -> Result<(), String> {
@@ -1160,6 +1437,41 @@ mod win_host {
         engine.send_command(EngineCommand::SetViewport(clamped_vp));
         engine.send_command(EngineCommand::SetVisible(effective_visible));
         Ok(())
+    }
+
+    /// Synchronizes DirectComposition clip/offset and schedules DX12 swapchain
+    /// re-configuration + frontend viewport re-measurement after `main` transitions
+    /// from hidden (`visible: false`) to visible/maximized.
+    pub fn notify_window_shown() {
+        let snapshot = RUNTIME.lock().ok().and_then(|guard| {
+            guard.as_ref().map(|rt| {
+                (
+                    Arc::clone(&rt.dcomp),
+                    Arc::clone(&rt.engine),
+                    rt.last_viewport,
+                    rt.ui_visible,
+                    rt.main_hwnd,
+                )
+            })
+        });
+        let Some((dcomp, engine, last_viewport, ui_visible, main_hwnd)) = snapshot else {
+            return;
+        };
+
+        let (clamped_vp, non_empty) =
+            clamp_viewport_to_client_rect(main_hwnd as HWND, last_viewport);
+        let vis = ui_visible && !WINDOW_MINIMIZED.load(Ordering::Acquire) && non_empty;
+        let _ = dcomp.stage_canvas_viewport(
+            clamped_vp.x_px,
+            clamped_vp.y_px,
+            clamped_vp.width_px,
+            clamped_vp.height_px,
+            vis,
+        );
+        engine.send_command(EngineCommand::SetViewport(clamped_vp));
+        engine.send_command(EngineCommand::SetVisible(vis));
+        engine.send_command(EngineCommand::NotifySurfaceInvalidated);
+        dcomp.commit();
     }
 
     pub fn set_occluded_rects(rects: Vec<UiRect>) {
@@ -1281,6 +1593,15 @@ mod win_host {
         }
     }
 
+    pub fn set_cursor_shape(shape: Option<ink_engine::CursorShape>) {
+        if let Ok(guard) = RUNTIME.lock() {
+            if let Some(rt) = guard.as_ref() {
+                rt.engine
+                    .send_command(EngineCommand::SetCursorShape(shape.map(Box::new)));
+            }
+        }
+    }
+
     pub fn set_brush(params: BrushParams) {
         if let Ok(guard) = RUNTIME.lock() {
             if let Some(rt) = guard.as_ref() {
@@ -1387,6 +1708,35 @@ mod win_host {
                     straight,
                     perspective,
                 });
+            }
+        }
+    }
+
+    pub fn set_symmetry_ruler(config: Option<SymmetryRulerConfig>) {
+        if let Ok(guard) = RUNTIME.lock() {
+            if let Some(rt) = guard.as_ref() {
+                rt.engine
+                    .send_command(EngineCommand::SetSymmetryRuler(config));
+            }
+        }
+    }
+
+    pub fn set_stabilizer_mode(mode: StabilizerMode, pull_string_radius_px: f32) {
+        if let Ok(guard) = RUNTIME.lock() {
+            if let Some(rt) = guard.as_ref() {
+                rt.engine.send_command(EngineCommand::SetStabilizerMode {
+                    mode,
+                    pull_string_radius_px,
+                });
+            }
+        }
+    }
+
+    pub fn set_cursor_pro_options(options: CursorProConfig) {
+        if let Ok(guard) = RUNTIME.lock() {
+            if let Some(rt) = guard.as_ref() {
+                rt.engine
+                    .send_command(EngineCommand::SetCursorProOptions(options.into()));
             }
         }
     }
@@ -1745,10 +2095,16 @@ mod win_host {
 #[cfg(not(target_os = "windows"))]
 mod win_host {
     use super::*;
-    pub fn init_for_main_window(
+    pub fn init_for_main_window<F>(
         _app_handle: tauri::AppHandle,
         _main_window: &tauri::WebviewWindow,
-    ) -> Result<(), String> {
+        on_complete: F,
+    ) -> Result<(), String>
+    where
+        F: FnOnce(bool) + Send + 'static,
+    {
+        mark_init_finished();
+        on_complete(false);
         Ok(())
     }
     pub fn shutdown() {}
@@ -1758,9 +2114,11 @@ mod win_host {
     pub fn is_stroke_active() -> bool {
         false
     }
+    pub fn barrier_flush_active_stroke(_commit: bool) {}
     pub fn set_viewport(_viewport: ViewportRect, _visible: bool) -> Result<(), String> {
         Ok(())
     }
+    pub fn notify_window_shown() {}
     pub fn set_occluded_rects(_rects: Vec<UiRect>) {}
     pub fn set_document(_width: u32, _height: u32, _show_checkerboard: bool) {}
     pub fn set_appearance(_matte_rgba: [f32; 4], _show_checkerboard: bool) {}
@@ -1781,6 +2139,7 @@ mod win_host {
     }
     pub fn set_camera(_camera: CameraState) {}
     pub fn set_cursor(_config: CursorConfig) {}
+    pub fn set_cursor_shape(_shape: Option<ink_engine::CursorShape>) {}
     pub fn set_brush(_params: BrushParams) {}
     pub fn set_full_brush(_config: NativeBrushConfig) {}
     pub fn clean_dirty_brush(_preset_key: Option<String>) {}
@@ -1806,6 +2165,9 @@ mod win_host {
         _perspective: Option<PerspectiveRulerConfig>,
     ) {
     }
+    pub fn set_symmetry_ruler(_config: Option<SymmetryRulerConfig>) {}
+    pub fn set_stabilizer_mode(_mode: StabilizerMode, _pull_string_radius_px: f32) {}
+    pub fn set_cursor_pro_options(_options: CursorProConfig) {}
     pub fn upload_brush_texture(
         _hash: String,
         _kind: BrushTextureKind,
@@ -1888,15 +2250,42 @@ mod win_host {
 
 #[allow(unused_imports)]
 pub use win_host::{
-    clean_dirty_brush, clear_canvas, clear_tool_preview, flush_gpu_pool, get_diagnostics,
-    gpu_pool_stats, init_for_main_window, invalidate_compositor_cache, is_active, is_stroke_active,
-    liquify_begin, liquify_cancel, liquify_commit, liquify_step, remote_notify_tile_delta,
-    remote_peer_dispose, remote_stroke_chunk, remote_stroke_dispose, remote_stroke_finish,
-    remote_stroke_start, render_brush_preview, render_document_flattened,
-    render_layer_thumbnail_gpu, render_scratchpad_preview, retouch_session, set_appearance, set_brush, set_camera,
-    set_collab_points_enabled, set_cursor, set_display_config, set_document, set_full_brush,
-    set_mask_mode, set_occluded_rects, set_policy, set_pressure_curve, set_rulers,
+    barrier_flush_active_stroke, clean_dirty_brush, clear_canvas, clear_tool_preview,
+    flush_gpu_pool, get_diagnostics, gpu_pool_stats, init_for_main_window,
+    invalidate_compositor_cache, is_active, is_stroke_active, liquify_begin, liquify_cancel,
+    liquify_commit, liquify_step, notify_window_shown, remote_notify_tile_delta,
+    remote_peer_dispose,
+    remote_stroke_chunk, remote_stroke_dispose, remote_stroke_finish, remote_stroke_start,
+    render_brush_preview, render_document_flattened, render_layer_thumbnail_gpu,
+    render_scratchpad_preview, retouch_session, set_appearance, set_brush, set_camera,
+    set_collab_points_enabled, set_cursor, set_cursor_pro_options, set_cursor_shape,
+    set_display_config, set_document, set_full_brush, set_mask_mode, set_occluded_rects,
+    set_policy, set_pressure_curve, set_rulers, set_stabilizer_mode, set_symmetry_ruler,
     set_tool_preview_rgba8, set_viewport, set_vram_budget, shutdown, sync_active_document,
     transform_begin, transform_cancel, transform_commit, transform_switch_mode, transform_update,
     upload_brush_texture,
 };
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use super::win_host::should_trigger_nav_missed_release;
+
+    #[test]
+    fn test_swallowed_nav_button_missed_release_never_kills_active_pan_at_50ms() {
+        // When WH_MOUSE_LL swallows WM_LBUTTONDOWN / WM_MBUTTONDOWN, Windows leaves
+        // GetAsyncKeyState == 0 (vk_down = false) throughout the drag. Must NEVER falsely
+        // abort the pan at > 50 ms!
+        let mut saw_vk_down = false;
+        assert!(!should_trigger_nav_missed_release(10.0, false, &mut saw_vk_down));
+        assert!(!should_trigger_nav_missed_release(60.0, false, &mut saw_vk_down));
+        assert!(!should_trigger_nav_missed_release(500.0, false, &mut saw_vk_down));
+        assert!(!saw_vk_down);
+
+        // If the OS DOES report vk_down == true during the gesture and later drops to false
+        // after 50 ms (genuine missed release), missed_release triggers cleanly.
+        assert!(!should_trigger_nav_missed_release(20.0, true, &mut saw_vk_down));
+        assert!(saw_vk_down);
+        assert!(!should_trigger_nav_missed_release(30.0, false, &mut saw_vk_down));
+        assert!(should_trigger_nav_missed_release(65.0, false, &mut saw_vk_down));
+    }
+}

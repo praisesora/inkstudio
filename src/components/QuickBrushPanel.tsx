@@ -37,6 +37,8 @@ import {
 } from '../utils/quickBrushUtils';
 import { BrushPreview } from './BrushPreview';
 import { QuickBrushPanelSettings } from './QuickBrushPanelSettings';
+import { notifyOccludersDirty } from './focus/focusHudUtils';
+import { acquireWorkspaceInteractionLock } from '../utils/workspacePointerGuard';
 import { isImeComposing, useI18n } from '../i18n';
 
 export interface QuickBrushPanelProps {
@@ -252,6 +254,31 @@ export const QuickBrushPanel: React.FC<QuickBrushPanelProps> = React.memo(({ cus
     }
   }, [isShouldRender]);
 
+  const activeDragCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      activeDragCleanupRef.current?.();
+      activeDragCleanupRef.current = null;
+    };
+  }, []);
+
+  // Re-sync native occluders whenever panel visibility, geometry, or popovers change
+  useEffect(() => {
+    notifyOccludersDirty();
+    return () => notifyOccludersDirty();
+  }, [
+    isShouldRender,
+    settingsOpen,
+    Boolean(tileContextMenu),
+    config.position?.x,
+    config.position?.y,
+    config.orientation,
+    config.columns,
+    config.tileSize,
+    resolvedBrushes.length,
+  ]);
+
   // Keep custom-positioned floating bar clamped inside viewport on window resize or orientation change
   useEffect(() => {
     if (!isShouldRender || !config.position) return;
@@ -263,6 +290,7 @@ export const QuickBrushPanel: React.FC<QuickBrushPanelProps> = React.memo(({ cus
       const clamped = clampQuickBrushPosition(curPos.x, curPos.y, rect.width, rect.height);
       if (clamped.x !== curPos.x || clamped.y !== curPos.y) {
         workspaceStoreActions.setQuickBrushPanelPosition(clamped, false);
+        notifyOccludersDirty();
       }
     };
     const raf = requestAnimationFrame(clampNow);
@@ -308,6 +336,17 @@ export const QuickBrushPanel: React.FC<QuickBrushPanelProps> = React.memo(({ cus
       e.preventDefault();
       e.stopPropagation();
 
+      activeDragCleanupRef.current?.();
+
+      const handleEl = e.currentTarget;
+      const pointerId = e.pointerId;
+      const releaseLock = acquireWorkspaceInteractionLock('quick-brush-panel-drag');
+      try {
+        handleEl.setPointerCapture?.(pointerId);
+      } catch {
+        // Ignore synthetic events
+      }
+
       const rect = el.getBoundingClientRect();
       const startX = e.clientX;
       const startY = e.clientY;
@@ -316,8 +355,12 @@ export const QuickBrushPanel: React.FC<QuickBrushPanelProps> = React.memo(({ cus
       const panelW = rect.width;
       const panelH = rect.height;
       let moved = false;
+      let cleanedUp = false;
 
       const onMove = (ev: PointerEvent) => {
+        if (ev.pointerId !== undefined && pointerId !== undefined && ev.pointerId !== pointerId) {
+          return;
+        }
         const dx = ev.clientX - startX;
         const dy = ev.clientY - startY;
         if (!moved) {
@@ -329,16 +372,35 @@ export const QuickBrushPanel: React.FC<QuickBrushPanelProps> = React.memo(({ cus
         }
         const nextPos = clampQuickBrushPosition(origX + dx, origY + dy, panelW, panelH);
         workspaceStoreActions.setQuickBrushPanelPosition(nextPos, false);
+        notifyOccludersDirty();
       };
 
       const cleanup = () => {
+        if (cleanedUp) return;
+        cleanedUp = true;
         window.removeEventListener('pointermove', onMove);
         window.removeEventListener('pointerup', onUp);
         window.removeEventListener('pointercancel', onCancel);
+        handleEl.removeEventListener?.('lostpointercapture', onCancel);
+        try {
+          if (handleEl.hasPointerCapture?.(pointerId)) {
+            handleEl.releasePointerCapture?.(pointerId);
+          }
+        } catch {
+          // Ignore release failures on detached elements
+        }
+        if (activeDragCleanupRef.current === cleanup) {
+          activeDragCleanupRef.current = null;
+        }
+        releaseLock();
         setIsDraggingPanel(false);
+        notifyOccludersDirty();
       };
 
       const onUp = (ev: PointerEvent) => {
+        if (ev.pointerId !== undefined && pointerId !== undefined && ev.pointerId !== pointerId) {
+          return;
+        }
         const wasMoved = moved;
         cleanup();
         if (wasMoved) {
@@ -349,6 +411,7 @@ export const QuickBrushPanel: React.FC<QuickBrushPanelProps> = React.memo(({ cus
             panelH
           );
           workspaceStoreActions.setQuickBrushPanelPosition(finalPos, true);
+          notifyOccludersDirty();
         }
       };
 
@@ -356,9 +419,11 @@ export const QuickBrushPanel: React.FC<QuickBrushPanelProps> = React.memo(({ cus
         cleanup();
       };
 
+      activeDragCleanupRef.current = cleanup;
       window.addEventListener('pointermove', onMove);
       window.addEventListener('pointerup', onUp);
       window.addEventListener('pointercancel', onCancel);
+      handleEl.addEventListener?.('lostpointercapture', onCancel);
     },
     [config.locked]
   );
@@ -520,6 +585,7 @@ export const QuickBrushPanel: React.FC<QuickBrushPanelProps> = React.memo(({ cus
     <div
       ref={panelRef}
       data-testid="quick-brush-panel"
+      data-native-occluder="true"
       data-orientation={config.orientation}
       data-locked={String(config.locked)}
       data-auto-faded={String(isAutoFaded)}
@@ -821,6 +887,7 @@ export const QuickBrushPanel: React.FC<QuickBrushPanelProps> = React.memo(({ cus
           <div
             ref={contextMenuRef}
             data-testid="quick-brush-tile-context-menu"
+            data-native-occluder="true"
             style={{
               position: 'fixed',
               left: tileContextMenu.x,

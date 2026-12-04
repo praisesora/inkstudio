@@ -37,7 +37,9 @@ struct SparseMaskProjectUniforms {
 struct SparseTileInst {
     @location(0) tile_origin_doc: vec2<f32>,
     @location(1) slot_f: f32,
-    @location(2) _pad: f32,
+    @location(2) aux_f: f32,
+    @location(3) neighbors_cardinal: vec4<i32>, // (L, R, T, B); -1 = default, -2 = clamp-to-self
+    @location(4) neighbors_diag: vec4<i32>,     // (TL, TR, BL, BR)
 };
 
 struct VsOut {
@@ -45,6 +47,9 @@ struct VsOut {
     @location(0) uv: vec2<f32>,
     @location(1) doc_coord: vec2<f32>,
     @location(2) @interpolate(flat) slot_i: i32,
+    @location(3) @interpolate(flat) mask_default: f32,
+    @location(4) @interpolate(flat) neighbors_cardinal: vec4<i32>,
+    @location(5) @interpolate(flat) neighbors_diag: vec4<i32>,
 };
 
 @vertex
@@ -78,7 +83,70 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: SparseTileInst) -> VsOut {
     out.uv = uv;
     out.doc_coord = doc_pos;
     out.slot_i = i32(round(inst.slot_f));
+    out.mask_default = inst.aux_f;
+    out.neighbors_cardinal = inst.neighbors_cardinal;
+    out.neighbors_diag = inst.neighbors_diag;
     return out;
+}
+
+fn load_mask_texel(
+    lx: i32,
+    ly: i32,
+    slot_c: i32,
+    mask_default: f32,
+    card: vec4<i32>,
+    diag: vec4<i32>,
+) -> f32 {
+    var enc = slot_c;
+    var px = lx;
+    var py = ly;
+    if (lx < 0) {
+        px = lx + 256;
+        if (ly < 0) {
+            py = ly + 256;
+            enc = diag.x; // TL
+        } else if (ly >= 256) {
+            py = ly - 256;
+            enc = diag.z; // BL
+        } else {
+            enc = card.x; // L
+        }
+    } else if (lx >= 256) {
+        px = lx - 256;
+        if (ly < 0) {
+            py = ly + 256;
+            enc = diag.y; // TR
+        } else if (ly >= 256) {
+            py = ly - 256;
+            enc = diag.w; // BR
+        } else {
+            enc = card.y; // R
+        }
+    } else if (ly < 0) {
+        py = ly + 256;
+        enc = card.z; // T
+    } else if (ly >= 256) {
+        py = ly - 256;
+        enc = card.w; // B
+    }
+
+    if (enc == -1) {
+        return mask_default;
+    }
+    if (enc < -1) {
+        return textureLoad(
+            mask_atlas,
+            clamp(vec2<i32>(lx, ly), vec2<i32>(0), vec2<i32>(255)),
+            slot_c,
+            0,
+        ).r;
+    }
+    return textureLoad(
+        mask_atlas,
+        clamp(vec2<i32>(px, py), vec2<i32>(0), vec2<i32>(255)),
+        enc,
+        0,
+    ).r;
 }
 
 @fragment
@@ -98,22 +166,22 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     } else {
         let p = in.uv * 256.0 - vec2<f32>(0.5);
         let p_floor = floor(p);
-        let p_i = vec2<i32>(p_floor);
-        let i0 = clamp(p_i, vec2<i32>(0), vec2<i32>(255));
-        let i1 = clamp(p_i + vec2<i32>(1), vec2<i32>(0), vec2<i32>(255));
+        let i0 = vec2<i32>(p_floor);
+        let i1 = i0 + vec2<i32>(1, 1);
         let f = clamp(p - p_floor, vec2<f32>(0.0), vec2<f32>(1.0));
-        let m00 = textureLoad(mask_atlas, i0, in.slot_i, 0).r;
-        let m10 = textureLoad(mask_atlas, vec2<i32>(i1.x, i0.y), in.slot_i, 0).r;
-        let m01 = textureLoad(mask_atlas, vec2<i32>(i0.x, i1.y), in.slot_i, 0).r;
-        let m11 = textureLoad(mask_atlas, i1, in.slot_i, 0).r;
+        let m00 = load_mask_texel(i0.x, i0.y, in.slot_i, in.mask_default, in.neighbors_cardinal, in.neighbors_diag);
+        let m10 = load_mask_texel(i1.x, i0.y, in.slot_i, in.mask_default, in.neighbors_cardinal, in.neighbors_diag);
+        let m01 = load_mask_texel(i0.x, i1.y, in.slot_i, in.mask_default, in.neighbors_cardinal, in.neighbors_diag);
+        let m11 = load_mask_texel(i1.x, i1.y, in.slot_i, in.mask_default, in.neighbors_cardinal, in.neighbors_diag);
         m = mix(mix(m00, m10, f.x), mix(m01, m11, f.x), f.y);
     }
     return vec4<f32>(m, 0.0, 0.0, 1.0);
 }
 "#;
 
-/// Instanced projector drawing active `256×256` `Rgba16Float` (premultiplied) sparse GPU
-/// stroke tiles into the viewport `live_stroke_surface` with exact camera transform.
+/// Instanced projector drawing active `256×256` `Rgba16Float` (premultiplied or straight) sparse GPU
+/// stroke tiles into the viewport `live_stroke_surface` with exact camera transform, cross-tile
+/// neighbor filtering, nearest parity (`zoom >= 4.0` / Mono / Tone), and 2×2 SSAA at `zoom < 0.5`.
 pub const SPARSE_STROKE_PROJECT_WGSL: &str = r#"
 struct SparseStrokeProjectUniforms {
     viewport_size_phys: vec2<f32>,
@@ -123,7 +191,8 @@ struct SparseStrokeProjectUniforms {
     rotation_rad: f32,
     flip: vec2<f32>,
     dpr: f32,
-    _pad: f32,
+    // Packed flags: bit 0 = premultiply_straight, bit 1 = use_nearest
+    flags_f: f32,
 };
 
 @group(0) @binding(0) var<uniform> u: SparseStrokeProjectUniforms;
@@ -133,7 +202,9 @@ struct SparseStrokeProjectUniforms {
 struct SparseTileInst {
     @location(0) tile_origin_doc: vec2<f32>,
     @location(1) slot_f: f32,
-    @location(2) _pad: f32,
+    @location(2) aux_f: f32,
+    @location(3) neighbors_cardinal: vec4<i32>, // (L, R, T, B); -1 = empty, -2 = clamp-to-self
+    @location(4) neighbors_diag: vec4<i32>,     // (TL, TR, BL, BR)
 };
 
 struct VsOut {
@@ -141,6 +212,8 @@ struct VsOut {
     @location(0) uv: vec2<f32>,
     @location(1) doc_coord: vec2<f32>,
     @location(2) @interpolate(flat) slot_i: i32,
+    @location(3) @interpolate(flat) neighbors_cardinal: vec4<i32>,
+    @location(4) @interpolate(flat) neighbors_diag: vec4<i32>,
 };
 
 @vertex
@@ -174,11 +247,107 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: SparseTileInst) -> VsOut {
     out.uv = uv;
     out.doc_coord = doc_pos;
     out.slot_i = i32(round(inst.slot_f));
+    out.neighbors_cardinal = inst.neighbors_cardinal;
+    out.neighbors_diag = inst.neighbors_diag;
     return out;
+}
+
+fn load_stroke_texel_premul(
+    lx: i32,
+    ly: i32,
+    slot_c: i32,
+    card: vec4<i32>,
+    diag: vec4<i32>,
+    premul_straight: bool,
+) -> vec4<f32> {
+    var enc = slot_c;
+    var px = lx;
+    var py = ly;
+    if (lx < 0) {
+        px = lx + 256;
+        if (ly < 0) {
+            py = ly + 256;
+            enc = diag.x; // TL
+        } else if (ly >= 256) {
+            py = ly - 256;
+            enc = diag.z; // BL
+        } else {
+            enc = card.x; // L
+        }
+    } else if (lx >= 256) {
+        px = lx - 256;
+        if (ly < 0) {
+            py = ly + 256;
+            enc = diag.y; // TR
+        } else if (ly >= 256) {
+            py = ly - 256;
+            enc = diag.w; // BR
+        } else {
+            enc = card.y; // R
+        }
+    } else if (ly < 0) {
+        py = ly + 256;
+        enc = card.z; // T
+    } else if (ly >= 256) {
+        py = ly - 256;
+        enc = card.w; // B
+    }
+
+    if (enc == -1) {
+        return vec4<f32>(0.0);
+    }
+    var c: vec4<f32>;
+    if (enc < -1) {
+        c = textureLoad(
+            stroke_atlas,
+            clamp(vec2<i32>(lx, ly), vec2<i32>(0), vec2<i32>(255)),
+            slot_c,
+            0,
+        );
+    } else {
+        c = textureLoad(
+            stroke_atlas,
+            clamp(vec2<i32>(px, py), vec2<i32>(0), vec2<i32>(255)),
+            enc,
+            0,
+        );
+    }
+    if (premul_straight) {
+        let a = clamp(c.a, 0.0, 1.0);
+        return vec4<f32>(clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * a, a);
+    }
+    return c;
+}
+
+fn sample_stroke_bilinear_premul(
+    uv: vec2<f32>,
+    slot_c: i32,
+    card: vec4<i32>,
+    diag: vec4<i32>,
+    premul_straight: bool,
+) -> vec4<f32> {
+    let p = uv * 256.0 - vec2<f32>(0.5);
+    let p_floor = floor(p);
+    let i0 = vec2<i32>(p_floor);
+    let i1 = i0 + vec2<i32>(1, 1);
+    let f = clamp(p - p_floor, vec2<f32>(0.0), vec2<f32>(1.0));
+
+    let p00 = load_stroke_texel_premul(i0.x, i0.y, slot_c, card, diag, premul_straight);
+    let p10 = load_stroke_texel_premul(i1.x, i0.y, slot_c, card, diag, premul_straight);
+    let p01 = load_stroke_texel_premul(i0.x, i1.y, slot_c, card, diag, premul_straight);
+    let p11 = load_stroke_texel_premul(i1.x, i1.y, slot_c, card, diag, premul_straight);
+
+    let top = mix(p00, p10, f.x);
+    let bot = mix(p01, p11, f.x);
+    return mix(top, bot, f.y);
 }
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    // Compute derivatives in strictly uniform control flow BEFORE any early discard
+    let d_uv_x = dpdx(in.uv);
+    let d_uv_y = dpdy(in.uv);
+
     if (
         in.doc_coord.x < 0.0 ||
         in.doc_coord.y < 0.0 ||
@@ -187,39 +356,40 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     ) {
         discard;
     }
-    // When u._pad > 0.5, tiles carry straight RGBA16F complete layer replacements (Phase 5 Natural Paint / Color Mixing):
-    // Use halo-free premultiplied 2x2 bilinear interpolation (matching layer_tile.rs) instead of
-    // hardware bilinear sampling straight-alpha tiles before premultiplying (which creates dark edge halos).
-    if (u._pad > 0.5) {
-        let p = in.uv * 256.0 - vec2<f32>(0.5);
-        let p_floor = floor(p);
-        let p_i = vec2<i32>(p_floor);
-        let i0 = clamp(p_i, vec2<i32>(0), vec2<i32>(255));
-        let i1 = clamp(p_i + vec2<i32>(1), vec2<i32>(0), vec2<i32>(255));
-        let f = clamp(p - p_floor, vec2<f32>(0.0), vec2<f32>(1.0));
 
-        let c00 = textureLoad(stroke_atlas, i0, in.slot_i, 0);
-        let c10 = textureLoad(stroke_atlas, vec2<i32>(i1.x, i0.y), in.slot_i, 0);
-        let c01 = textureLoad(stroke_atlas, vec2<i32>(i0.x, i1.y), in.slot_i, 0);
-        let c11 = textureLoad(stroke_atlas, i1, in.slot_i, 0);
+    let flags = u32(round(max(0.0, u.flags_f)));
+    let premul_straight = (flags & 1u) != 0u;
+    let use_nearest = (flags & 2u) != 0u;
 
-        let a00 = clamp(c00.a, 0.0, 1.0);
-        let a10 = clamp(c10.a, 0.0, 1.0);
-        let a01 = clamp(c01.a, 0.0, 1.0);
-        let a11 = clamp(c11.a, 0.0, 1.0);
-
-        let p00 = vec4<f32>(clamp(c00.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * a00, a00);
-        let p10 = vec4<f32>(clamp(c10.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * a10, a10);
-        let p01 = vec4<f32>(clamp(c01.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * a01, a01);
-        let p11 = vec4<f32>(clamp(c11.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * a11, a11);
-
-        let top = mix(p00, p10, f.x);
-        let bot = mix(p01, p11, f.x);
-        return mix(top, bot, f.y);
+    var px: vec4<f32>;
+    if (use_nearest) {
+        let coord = clamp(vec2<i32>(floor(in.uv * 256.0)), vec2<i32>(0), vec2<i32>(255));
+        let c = textureLoad(stroke_atlas, coord, in.slot_i, 0);
+        if (premul_straight) {
+            let a = clamp(c.a, 0.0, 1.0);
+            px = vec4<f32>(clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * a, a);
+        } else {
+            px = c;
+        }
+    } else {
+        // 2x2 subpixel supersampling when zoomed out (zoom < 0.5 / texels_per_px > 1.05)
+        // matches committed `layer_tile.rs` LOD filtering so pen-up never pops or shimmers!
+        let texels_per_px = max(length(d_uv_x), length(d_uv_y)) * 256.0;
+        if (texels_per_px > 1.05 || u.zoom < 0.5) {
+            let ox = d_uv_x * 0.25;
+            let oy = d_uv_y * 0.25;
+            px = (
+                sample_stroke_bilinear_premul(in.uv - ox - oy, in.slot_i, in.neighbors_cardinal, in.neighbors_diag, premul_straight) +
+                sample_stroke_bilinear_premul(in.uv + ox - oy, in.slot_i, in.neighbors_cardinal, in.neighbors_diag, premul_straight) +
+                sample_stroke_bilinear_premul(in.uv - ox + oy, in.slot_i, in.neighbors_cardinal, in.neighbors_diag, premul_straight) +
+                sample_stroke_bilinear_premul(in.uv + ox + oy, in.slot_i, in.neighbors_cardinal, in.neighbors_diag, premul_straight)
+            ) * 0.25;
+        } else {
+            px = sample_stroke_bilinear_premul(in.uv, in.slot_i, in.neighbors_cardinal, in.neighbors_diag, premul_straight);
+        }
     }
-    let sample_uv = clamp(in.uv, vec2<f32>(0.5 / 256.0), vec2<f32>(255.5 / 256.0));
-    let px = textureSampleLevel(stroke_atlas, stroke_sampler, sample_uv, in.slot_i, 0.0);
-    if (px.a <= 0.0005) {
+
+    if (!premul_straight && px.a <= 0.0005) {
         discard;
     }
     return px;
@@ -461,10 +631,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
                 merged_premul = vec4<f32>(base_premul.rgb + src_rgb * stroke_a * inv_da, out_a);
             }}
         }} else if (combine_mode == 31u) {{
-            // Compare Density
+            // Compare Density (matches Wave 1 TILE_COMMIT_COMPUTE_WGSL Porter-Duff RGB blend!)
             let target_a = select(max(dst_a, stroke_a), dst_a, alpha_locked);
             if (target_a > 0.0005) {{
-                let blend_t = select(stroke_a / max(1e-5, target_a), stroke_a, alpha_locked);
+                let over_a = stroke_a + dst_a * (1.0 - stroke_a);
+                let blend_t = select(stroke_a / max(1e-5, over_a), stroke_a, alpha_locked);
                 let out_rgb = mix(dst_rgb, src_rgb, clamp(blend_t, 0.0, 1.0));
                 merged_premul = vec4<f32>(out_rgb * target_a, target_a);
             }}

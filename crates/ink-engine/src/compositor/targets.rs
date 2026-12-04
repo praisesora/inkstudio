@@ -279,7 +279,10 @@ struct CachedDocMask {
 
 #[derive(Default)]
 pub struct DocMaskCache {
-    entries: HashMap<String, CachedDocMask>,
+    /// Two-level `(doc_id -> layer_id -> CachedDocMask)` map prevents cross-document collisions
+    /// when different tabs share identical layer IDs (e.g. imported PSD/CLIP docs) while keeping
+    /// per-frame lookups completely allocation-free.
+    entries: HashMap<String, HashMap<String, CachedDocMask>>,
     pub rebuilds: u64,
 }
 
@@ -289,26 +292,32 @@ impl DocMaskCache {
     }
 
     #[inline]
-    pub fn needs_update(&self, layer_id: &str, sig: DocMaskSig) -> bool {
+    pub fn needs_update(&self, doc_id: &str, layer_id: &str, sig: DocMaskSig) -> bool {
         self.entries
-            .get(layer_id)
+            .get(doc_id)
+            .and_then(|m| m.get(layer_id))
             .map(|e| e.sig != sig || e.width != sig.vp_w || e.height != sig.vp_h)
             .unwrap_or(true)
     }
 
-    /// Allocates or resizes the viewport-resolution `R8Unorm` render target for `layer_id`,
+    /// Allocates or resizes the viewport-resolution `R8Unorm` render target for `(doc_id, layer_id)`,
     /// records `sig`, increments `self.rebuilds`, and returns its `TextureView` ready for
     /// GPU sparse-tile projection.
     pub fn prepare_render_target(
         &mut self,
         device: &wgpu::Device,
+        doc_id: &str,
         layer_id: &str,
         sig: DocMaskSig,
     ) -> &wgpu::TextureView {
         let tex_w = sig.vp_w.max(1);
         let tex_h = sig.vp_h.max(1);
-        let recreate = self
-            .entries
+        let doc_map = if self.entries.contains_key(doc_id) {
+            self.entries.get_mut(doc_id).expect("doc_id present")
+        } else {
+            self.entries.entry(doc_id.to_string()).or_default()
+        };
+        let recreate = doc_map
             .get(layer_id)
             .map(|e| e.width != tex_w || e.height != tex_h)
             .unwrap_or(true);
@@ -330,7 +339,7 @@ impl DocMaskCache {
                 view_formats: &[],
             });
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            self.entries.insert(
+            doc_map.insert(
                 layer_id.to_string(),
                 CachedDocMask {
                     _texture: texture,
@@ -341,27 +350,57 @@ impl DocMaskCache {
                     sig,
                 },
             );
-        } else if let Some(entry) = self.entries.get_mut(layer_id) {
+        } else if let Some(entry) = doc_map.get_mut(layer_id) {
             entry.sig = sig;
         }
         self.rebuilds = self.rebuilds.saturating_add(1);
-        &self.entries.get(layer_id).expect("mask target prepared").view
+        &doc_map.get(layer_id).expect("mask target prepared").view
     }
 
-    pub fn get_cached_view(&self, layer_id: &str) -> Option<&wgpu::TextureView> {
-        self.entries.get(layer_id).map(|e| &e.view)
+    pub fn get_cached_view(&self, doc_id: &str, layer_id: &str) -> Option<&wgpu::TextureView> {
+        self.entries
+            .get(doc_id)
+            .and_then(|m| m.get(layer_id))
+            .map(|e| &e.view)
     }
 
-    pub fn get_cached_view_with_id(&self, layer_id: &str) -> Option<(&wgpu::TextureView, u64)> {
-        self.entries.get(layer_id).map(|e| (&e.view, e.view_id))
+    pub fn get_cached_view_with_id(
+        &self,
+        doc_id: &str,
+        layer_id: &str,
+    ) -> Option<(&wgpu::TextureView, u64)> {
+        self.entries
+            .get(doc_id)
+            .and_then(|m| m.get(layer_id))
+            .map(|e| (&e.view, e.view_id))
     }
 
-    pub fn retain_layers(&mut self, valid_ids: &HashSet<&str>) {
-        self.entries.retain(|k, _| valid_ids.contains(k.as_str()));
+    pub fn retain_layers(&mut self, doc_id: &str, valid_ids: &HashSet<&str>) {
+        if let Some(doc_map) = self.entries.get_mut(doc_id) {
+            doc_map.retain(|k, _| valid_ids.contains(k.as_str()));
+            if doc_map.is_empty() {
+                self.entries.remove(doc_id);
+            }
+        }
+    }
+
+    pub fn invalidate_document(&mut self, doc_id: &str) {
+        self.entries.remove(doc_id);
     }
 
     pub fn clear(&mut self) {
         self.entries.clear();
+    }
+
+    /// Estimated VRAM bytes currently occupied by all cached `R8Unorm` viewport masks.
+    pub fn allocated_vram_bytes(&self) -> u64 {
+        let mut total = 0u64;
+        for doc_map in self.entries.values() {
+            for e in doc_map.values() {
+                total = total.saturating_add((e.width as u64) * (e.height as u64));
+            }
+        }
+        total
     }
 }
 
@@ -468,6 +507,15 @@ impl StyledLayerCache {
 
     pub fn retain_layers(&mut self, valid_ids: &HashSet<&str>) {
         self.entries.retain(|k, _| valid_ids.contains(k.as_str()));
+    }
+
+    /// Estimated VRAM bytes currently occupied by all cached `Rgba16Float` styled layer targets.
+    pub fn allocated_vram_bytes(&self) -> u64 {
+        let mut total = 0u64;
+        for e in self.entries.values() {
+            total = total.saturating_add((e.surface.width as u64) * (e.surface.height as u64) * 8);
+        }
+        total
     }
 }
 

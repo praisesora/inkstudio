@@ -7,6 +7,8 @@ export const JA_BRUSHES: TranslationDictionary = {
   'pressure::linear': 'リニア',
   'pressure::soft': '柔らかめ',
   'pressure::hard': '硬め',
+  'pressure::G-Pen': 'Gペン',
+  'pressure::Firm': 'やや硬め',
 
   'pressureShort::Lin': '直線',
   'pressureShort::G': 'G',
@@ -78,15 +80,6 @@ export const JA_BRUSHES: TranslationDictionary = {
   'lineJoin::Round': 'ラウンド（丸）',
   'lineJoin::Bevel': 'ベベル（面取り）',
 
-  'balloonShape::ellipse': '楕円',
-  'balloonShape::rounded rect': '角丸長方形',
-  'balloonShape::jagged flash': 'ギザギザ（フラッシュ）',
-  'balloonShape::thought': '心の声（もくもく）',
-
-  'vectorEditMode::pinch': '線つまみ',
-  'vectorEditMode::width': '線幅修正',
-  'vectorEditMode::simplify': '線の単純化',
-
   'tool::brush': 'ブラシ',
   'tool::eraser': '消しゴム',
   'tool::decoration': 'デコレーション',
@@ -110,8 +103,6 @@ export const JA_BRUSHES: TranslationDictionary = {
   'tool::transform': '変形',
   'tool::object': 'オブジェクト',
   'tool::frame': 'コマ枠',
-  'tool::balloon': 'フキダシ',
-  'tool::vector-edit': '線修正',
   'tool::3d': '3D',
   'tool::ruler': '定規',
   'tool::perspective-ruler': 'パース定規',
@@ -140,6 +131,7 @@ export const JA_BRUSHES: TranslationDictionary = {
   'Standard Eraser Tool': '標準の消しゴムツール',
 
   // Badges
+  'brushBadge::Sketch': 'スケッチ',
   Oil: '油彩',
   Dry: 'ドライ',
   Acrylic: 'アクリル',
@@ -155,6 +147,19 @@ export const JA_BRUSHES: TranslationDictionary = {
   Texture: 'テクスチャ',
   Sky: 'スカイブルー',
   Glow: '発光',
+  Lineart: '線画',
+  Blender: 'Blender',
+  Everyday: '定番',
+  Charcoal: '木炭',
+  Chalk: 'チョーク',
+  Splash: 'スプラッシュ',
+  Glaze: 'グレーズ',
+  Detail: '細部',
+  'Dry Blend': 'ドライ混色',
+  Concept: 'コンセプト',
+  Atmosphere: '空気感',
+  Patina: 'マチエール',
+  Impasto: '厚塗り',
 
   // Group Tag Swatches & Quick Colors
   Default: '標準',
@@ -309,6 +314,264 @@ export const JA_BRUSHES: TranslationDictionary = {
   'Soft Oil Pastel': 'ソフトオイルパステル',
   'Creamy Oil Pastel with Broad Stylus Tilt Shading & Crisp Coverage Across Rough Paper Peaks':
     'クリーミーなオイルパステル。傾きによる広い面塗りと粗い紙の凹凸への鮮やかな乗りが特徴です。',
+
+  // ===========================================================================
+  // 3b. Pro & Blender Expanded Built-in Preset Brushes (28 New Presets)
+  // ===========================================================================
+  'Clean Lineart Inker': 'クリーン線画ペン',
+  'Ultra-Predictable Pointed Kolinsky Drop — Silky Tapered Manga & Anime Lineart':
+    '素直な描き味のコリンスキー水滴ペン先。滑らかな入り抜きで漫画・アニメの線画に最適です。',
+
+  'Rough Ink Pen': 'ラフインクペン',
+  'Expressive Hand-Cut Rough Nib — Dynamic Ink-Bleed Tooth for Comics & Concept Lines':
+    '手削りの荒いペン先。にじみと引っかかりのある表情豊かなコミック・コンセプト線画を描けます。',
+
+  'Chisel Marker': 'チゼルマーカー',
+  'Beveled Felt Chisel Marker — Layered Translucent Multiply Glaze for Copic-Style Shading':
+    '斜めカットのフェルト平芯マーカー。乗算の重ね塗りでコピック風の透明感ある着彩ができます。',
+
+  'Bold Concept Marker': '太字コンセプトマーカー',
+  'Wide Opaque Chisel Marker — Bold Graphic Silhouette & Thumbnail Blocking':
+    '幅広の不透明チゼルマーカー。力強いシルエット描きやサムネイルの面構成に最適です。',
+
+  'Silky Sketcher': 'シルキースケッチ鉛筆',
+  'Forgiving Everyday Graphite Pencil — Smooth Pressure Response & Warm Cotton Tooth':
+    '扱いやすい定番グラファイト鉛筆。素直な筆圧応答と心地よいコットン紙の肌理を備えます。',
+
+  'Textured Graphite Pencil': '質感グラファイト鉛筆',
+  'Classic 2B/4B Wooden Pencil — Responsive Pen-Tilt Broad Shading Over Crisp Tooth':
+    '定番の2B/4B木製鉛筆。ペンの傾きに応じた広い陰影塗りとシャープな紙目を再現します。',
+
+  'Soft 6B Shading Pencil': '柔らか6B陰影鉛筆',
+  'Rich Velvety 6B Graphite Lead — Expressive Life Drawing, Hatching & Deep Tonal Shadows':
+    '濃く滑らかな6B軟質黒鉛。クロッキー、ハッチング、深みのある陰影表現に最適です。',
+
+  'Academic Charcoal Stick': 'デッサン木炭スティック',
+  'Broad Snapped Charcoal Bar — Sweeping Side-of-Stick Figure Shading Over Rough Paper Tooth':
+    '幅広の折れ木炭スティック。側面を使った大胆な人物デッサンの面塗りと荒目紙のかすれを再現します。',
+
+  'Compressed Charcoal': 'コンプレスド木炭',
+  'Crisp Compressed Charcoal Point — Razor Anatomy Construction Lines & Deep Core Shadows':
+    '硬質な圧縮木炭ポイント。鋭いアタリ線・構造線から漆黒のコアシャドウまで自在に描けます。',
+
+  'White Chalk Scumble': 'ホワイトチョーク擦り',
+  'Worn Beveled Conte & Chalk Wedge — Luminous Opaque Highlights Across Toned Paper Grain':
+    '角の削れたコンテ・チョーク片。トーン紙の凹凸に不透明なハイライトを擦り乗せる表現に最適です。',
+
+  'Planar Clay Strip': '面取りクレイストリップ',
+  'Chamfered Sculptural Clay Strip — Architectural Planes, Portrait Blocking & Clean Form Facets':
+    '面取りされた彫刻風クレイストリップ。立体面のブロックインやシャープな形態把握に最適です。',
+
+  'Lost & Found Edge': 'ロスト＆ファウンドエッジ',
+  'Half-Hard / Half-Soft Crescent Wedge — Carve Razor Silhouettes & Soft Form Shadows in One Stroke':
+    '片側が硬く片側が柔らかい三日月ウェッジ筆。鋭い輪郭と柔らかな影を1ストロークで描き分けられます。',
+
+  'Soft Sculpt Paint': 'ソフトスカルプトペイント',
+  'Buttery Soft Velvet Shader — Effortless Forgiving Tonal Modeling with Zero Digital Banding':
+    'バターのように滑らかなベルベット調ペイント。バンディングのない自然な立体モデリングができます。',
+
+  'Comfy Flat Gouache': 'コンフィ平ガッシュ',
+  'Creamy Opaque Matte Gouache — Dual-Brush Mineral Tooth for Vibrant Everyday Illustration':
+    'クリーミーで不透明なマットガッシュ。デュアルブラシの粒子感で鮮やかな普段使いイラストに最適です。',
+
+  'Alla Prima Portrait Flat': 'アラプリマ人物平筆',
+  'Expressive Hog-Bristle Portrait Flat — Crisp Leading Edge, Feathered Tail & Pigment Mixing':
+    '表情豊かな豚毛ポートレート平筆。鋭い先端エッジ、柔らかい抜け、自然な顔料混色を両立します。',
+
+  'Classical Oil Filbert': '古典油彩フィルバート',
+  'Loaded Multi-Tuft Hog Filbert — Lush Parallel Oil Ridges & Creamy Running-Color Blending':
+    '絵具をたっぷり含んだ豚毛フィルバート。豊かな平行筆跡と滑らかな色延び混色を実現します。',
+
+  'Splash Speed Rake': 'スプラッシュ剛毛レーキ',
+  'Multi-Tine Organic Bristle Rake — Dramatic Hair Streaks, Hatching & Sweeping Motion Energy':
+    '複数の毛束に分かれた剛毛レーキ筆。髪の流れやハッチング、勢いのある動きを力強く描けます。',
+
+  'Old Master Sfumato Glaze': '古典スフマートグレーズ',
+  'Whisper-Soft Velvety Airbrush Glaze — Luminous Atmospheric Rim Glow & Banding-Free Shadows':
+    '繊細なベルベット調グレーズエアブラシ。光の滲みや空気感、階調飛びのない柔らかい影に最適です。',
+
+  'Kolinsky Detail Sable': 'コリンスキー細密セーブル',
+  'Needle-Pointed Kolinsky Sable — Precision Highlights, Eyelashes, Filigree & Final Polish':
+    '針先のように鋭いコリンスキーセーブル細筆。瞳のハイライト、まつ毛、装飾細部の仕上げに最適です。',
+
+  'Painterly Oil Smear': '絵画調オイルスメア',
+  'Directional Oil-Bristle Smear — Pushes Thick Wet Paint in Tactile Trails Without Mush':
+    '方向性のある油彩剛毛スメア。濁らせずに濡れた絵具を筆跡ごと押し広げて馴染ませます。',
+
+  'Feathered Soften Mop': 'フェザーソフトモップ',
+  'Fanned Goat-Hair Feather Mop — Melts Hard Edges Into Gossamer Hair, Wings & Ethereal Blur':
+    '扇状に広がる山羊毛モップ筆。硬い境界を柔らかな髪や羽根のような繊細なボケへ溶かし込みます。',
+
+  'Charcoal Tortillon': '木炭用擦筆（トーション）',
+  'Rolled Paper Blending Stump — Velvety Charcoal & Chalk Shading Preserving Paper Grain':
+    '紙巻きの擦筆（トーション）。紙目を潰さずに木炭やチョークを滑らかな陰影へ擦り広げます。',
+
+  'Hair & Fur Rake Smudge': '髪・毛並みレーキスマッジ',
+  'Multi-Strand Fine Hair Rake — Pulls Wispy Curls, Feathers, Fur & Painterly Edge Breakup':
+    '繊細な多毛レーキスマッジ。巻き髪の後れ毛や羽根・毛並み、絵画的なエッジの崩しに活躍します。',
+
+  'Craggy Rock & Cliff': '岩肌・断崖テクスチャ',
+  'Fractured Angular Cliff Shards — Instant Environment Silhouettes & Weathered Stone Facets':
+    '角張った砕岩・断崖シェイプ。背景の岩山シルエットや風化した石肌を一気に構成できます。',
+
+  'Eclipse Smoke & Mist': '黒煙・ミスト雲',
+  'Billowing Multi-Lobed Cloud & Smoke Puffs — Volumetric Mist, Fog & Backlit Atmosphere':
+    '幾重にも膨らむ雲・煙の塊ブラシ。立体的な霧や黒煙、逆光の空気感を自在に演出できます。',
+
+  'Ember & Dust Spatter': '火の粉・ダスト飛沫',
+  'Organic Multi-Drop Flick Spatter — Glowing Embers, Dust Motes, Sea Spray & Paint Specks':
+    '有機的な飛沫スプラッター。舞う火の粉、光る塵、水しぶき、絵具の飛び散り表現に最適です。',
+
+  'Raw Canvas Scumble': '生キャンバス・スカンブル',
+  'Broken-Color Old Master Canvas Scumble — Mottled Stone Wash & Painterly Ground Patina':
+    '古典画風のドライ擦り塗りブラシ。まだらな石壁ウォッシュや味わい深い下地マチエールを作れます。',
+
+  'Gilded Trowel Knife': '金箔トロウェルナイフ',
+  'Pointed Diamond Trowel Blade — Crisp Metallic Impasto Scrapes & Sculptural Specular Flecks':
+    'ひし形先端のトロウェルナイフ。鋭い金属調の厚塗り削りや彫刻的なハイライト表現に最適です。',
+
+  // ===========================================================================
+  // 3c. v6 Expanded Chalk, Realistic Pencil & Master Painterly Catalog
+  // ===========================================================================
+  'Mechanical Drafting 0.3mm': '製図シャープ 0.3mm',
+  'Precision 0.3mm Polymer Graphite — Crisp Technical Drafting Lines & Subtle Paper Tooth':
+    '精密な0.3mmポリマー芯。シャープな製図・構造線と繊細な紙の引っかかりを再現します。',
+
+  'Fine HB Graphite': 'HB 細密グラファイト鉛筆',
+  'Classic Studio HB Wooden Pencil — Crisp Tapered Construction Lines & Natural Tooth Buildup':
+    '王道のHB木製鉛筆。シャープな入り抜き線と自然な紙目の濃淡積み上げに最適です。',
+
+  'Soft 2B Sketching Pencil': '2B スケッチ鉛筆',
+  'Hand-Sharpened 2B Artist Pencil — Crisp Upright Sketching & Broad Side-of-Lead Tilt Shading':
+    '手削りの2B画用鉛筆。立て描きでは繊細な線、寝かせ描きでは豊かな面シェーディングができます。',
+
+  'Velvety 6B Shading Pencil': 'ベルベット 6B 陰影鉛筆',
+  'Lush Velvety 6B Graphite Lead — Broad Side-of-Lead Shading, Hatching & Deep Tonal Shadows':
+    '濃く滑らかな6B軟質黒鉛。側面による広い陰影塗り、ハッチング、深い暗部描写に最適です。',
+
+  'Charcoal & Conté Pencil': '木炭＆コンテ鉛筆',
+  'Dense Velvety Conté & Wax Pencil — Rich Matte Darks Catching Sanded Paper Tooth':
+    '濃密でマットなコンテ＆ワックス鉛筆。サンデッド紙の凹凸を拾う豊かな黒と質感が特徴です。',
+
+  'Dry Vine Charcoal': 'ドライ柳木炭',
+  'Snapped Vine Charcoal Bar — Airy Velvety Figure Blocking Over Laid Paper Tooth':
+    '折った柳木炭スティック。荒目紙の上を軽やかに滑る、柔らかな人物デッサンの面構成に最適です。',
+
+  'Crisp Compressed Charcoal Point — Razor Anatomy Lines & Deep Core Shadows':
+    '硬質な圧縮木炭ポイント。鋭い骨格・構造線から漆黒のコアシャドウまで自在に描けます。',
+
+  'Dusty Sidewalk Chalk': 'ダスティチョーク',
+  'Porous Fractured Calcium Chalk — Airy Mineral Tooth, Crumble Edges & Progressive Pressure Fill':
+    '多孔質のドライチョーク。鉱物粒子のかすれ、欠けた縁、筆圧で紙目を埋める質感を再現します。',
+
+  'Compressed Pastel Chalk': 'ハードパステルチョーク',
+  'Velvety Artist Pastel Chalk — Creamy Dense Pigment Laydown Catching Sanded Board Peaks':
+    '滑らかで発色の良い画用パステルチョーク。サンデッドボードの山に濃密な顔料が乗ります。',
+
+  'Square Conté Chalk Stick': '角型コンテ・チョーク',
+  'Chamfered Square Conté Block — Crisp Architectural Edge Lines Upright & Wide Planar Shading on Tilt':
+    '面取り角型コンテブロック。立てて鋭いエッジ線、傾けて幅広の面塗りを自在に切り替えられます。',
+
+  'Textured Chalk Lay-in': '質感チョーク下塗り',
+  'Broad Broken-Tooth Chalk Bar — Sweeping Tonal Planes & Chiaroscuro Atmospheric Underlays':
+    '幅広の荒目チョークバー。ダイナミックな明暗の面構成や空気感のある下塗りに最適です。',
+
+  'Worn Beveled Chalk Wedge — Luminous Opaque Highlights Across Toned Paper Grain':
+    '角の削れたチョーク片。トーン紙の紙目越しに明るい不透明ハイライトを擦り乗せられます。',
+
+  'Alla-Prima Portrait Hog Flat': 'アラプリマ人物豚毛平筆',
+  'Directional Hog-Bristle Portrait Flat — Confident Anatomical Planes, Splayed Bristle Edges & Wet Mixing':
+    '方向性のある豚毛ポートレート平筆。立体面の筆致、毛先の割れ、自然なウェット混色を両立します。',
+
+  'Loaded Multi-Tuft Hog Filbert — Buttery Parallel Oil Ridges & Luminous Wet-Into-Wet Flesh Shifts':
+    '絵具をたっぷり含んだ豚毛フィルバート。滑らかな平行筆跡と艶やかな肌色のウェット混色を実現します。',
+
+  'Woven-Linen Dry Scumble': '麻布ドライスカンブル',
+  'Frayed Dry-Brush Scumble Tuft — Airy Broken Highlights Catching Raised Portrait Linen Weave':
+    '毛先の割れたドライスカンブル筆。麻布の織り目の山を拾う軽やかなかすれハイライトを描けます。',
+
+  'Luminous Translucent Classical Glaze — Silky Multi-Pass Flesh Warmth & Deep Umbers Over Linen Tooth':
+    '古典画風の透明グレーズ筆。麻布の質感を活かしながら温かみのある肌や深い暗部を重ねられます。',
+
+  'Planar Gouache Bright': '面取りガッシュ平筆',
+  'Crisp Matte Gouache Bright Chisel — Angular Realist Planes & Velvet Opaque Body on Primed Panel':
+    'エッジの効いたマットガッシュ平筆。下地パネル上で写実的な面分割とベルベット調の不透明塗りを作れます。',
+
+  'Silky Feathered Hair & Wisp': 'シルキー毛先・細髪ブラシ',
+  'Tapered Multi-Strand Sable Wisp — Expressive Stray Curls, Eyelashes, Brows & Feathered Hair Edges':
+    '繊細な多毛セーブル筆。後れ毛、まつ毛、眉、羽根のように軽やかな髪のエッジ描写に最適です。',
+
+  'Needle-Pointed Kolinsky Sable — Precision Highlights, Crisp Accents, Filigree & Final Polish':
+    '針先のように鋭いコリンスキーセーブル細筆。精密なハイライト、装飾細部、最終仕上げに最適です。',
+
+  'Chalk Grain Blender': 'チョーク質感ブレンダー',
+  'Folded Chamois Chalk Blender — Smoothly Blends Pastel & Chalk Transitions While Preserving Dry Tooth':
+    '折り畳みセーム革チョークブレンダー。ドライな紙目と粒子感を残したままパステル・チョークを滑らかに馴染ませます。',
+
+  'Charcoal & Chalk Tortillon': '木炭・チョーク用擦筆',
+  'Rolled Paper Blending Stump — Tooth-Preserving Dry Smudge for Charcoal, Graphite & Pastel':
+    '紙巻きの擦筆（トーション）。紙目を潰さずに木炭・鉛筆・パステルを繊細に擦り伸ばします。',
+
+  'Velvet Chamois Softener': 'ベルベットセームぼかし',
+  'Supple Suede Chamois Pad — Delicate Tonal Graphite & Portrait Chalk Blending on Sketch Paper':
+    '柔らかなスエードセームパッド。画用紙上の鉛筆・チョークの階調を優しく均一に馴染ませます。',
+
+  'Luminous Sfumato Mop': 'スフマートモップ筆',
+  'Fanned Goat-Hair Sfumato Mop — Melts Hard Edges Into Seamless Classical Skin & Atmospheric Glow':
+    '扇状に広がる山羊毛スフマートモップ筆。硬い境界を古典絵画のような滑らかな肌と空気感へ溶け込ませます。',
+
+  'Sculptural Impasto Oil': '厚塗りインパスト油彩',
+  'Creamy Alla-Prima Oil Impasto — Tactile 3D Bristle Ridges, Matte-Satin Sheen & Portrait Linen Tooth':
+    'クリーミーなアラプリマ厚塗り油彩。立体的な剛毛マチエール、落ち着いたサテン光沢、麻布の噛みつきを再現します。',
+
+  'Buttery Portrait Oil Filbert — Velvety Wet-Into-Wet Temperature Shifts & Soft Satin Bristle Flow':
+    'バターのように滑らかな人物用油彩フィルバート。暖色・寒色のウェット混色と柔らかな筆流れを実現します。',
+
+  'Stiff Separated Bristles — Crisp Parallel Tracks, Paint Exhaustion & Classical Linen Breakup':
+    '硬く分かれた剛毛の平行スジ、自然な絵具切れ、古典麻布のかすれを忠実に再現します。',
+
+  'Opaque Springy Flat Bristle Acrylic — Crisp Planar Edges, Low-Glare Satin Relief & Primed Panel Tooth':
+    '不透明でコシのあるアクリル平筆。シャープな面エッジ、抑えたサテン凹凸、パネル地の質感を両立します。',
+
+  'Broken Palette Knife': 'ブロークン・パレットナイフ',
+  'Sharp-Edged Painting Knife — Clean Impasto Ridges, Painterly Edge Break & Tactile Satin Scrape':
+    '鋭いエッジのペインティングナイフ。潔い厚塗りエッジ、絵画的なかすれ、立体的な削り塗りに最適です。',
+
+  'Smooth Matte Opaque Gouache — Gentle Wet Reactivation & Velvety Primed Panel Finish':
+    '滑らかで不透明なマットガッシュ。柔らかな再溶解と下地パネル上のベルベット質感を備えます。',
+
+  'Granulating Watercolor Bloom': '分離水彩ブルーム',
+  'Translucent Watercolor Bloom — Delicate Wet-Edge Rim & Organic Pigment Settling into Cold-Press Valleys':
+    '繊細な水彩境界と中目水彩紙の凹みに顔料が沈殿する自然なグラニュレーションを再現します。',
+
+  'Woven-Canvas Oil Pastel': 'キャンバス・オイルパステル',
+  'Creamy Artist Oil Pastel — Rich Toothy Drag Across Woven Portrait Linen with Broad Tilt Shading':
+    'クリーミーな画用オイルパステル。麻布の織り目を捉える豊かな質感と傾きによる面塗りが可能です。',
+
+  'Alla-Prima Hog Flat': 'アラプリマ豚毛平筆',
+  'Broad Chiseled Alla-Prima Hog Flat — Bold Matte-Satin Oil Planes & Tactile Canvas Weave':
+    '幅広カットの豚毛平筆。大胆なマットサテン調の油彩面とキャンバス織り目の手触りを表現します。',
+
+  'Velvety Zero-Gloss Casein Illustration Paint — Opaque Creamy Coverage & Primed Panel Scumble':
+    '艶消しのベルベット調カゼイン絵具。不透明でクリーミーな発色とパネル地の擦れ塗りが特徴です。',
+
+  'Pointed Diamond Trowel Blade — Sculptural Impasto Ridges & Tasteful Satin Highlight Scrapes':
+    'ひし形先端のトロウェルナイフ。立体的な厚塗り盛り上げと上品なサテンハイライトの削り入れに最適です。',
+
+  'Organic Sponge Stipple': '海綿スポンジ点描',
+  'Porous Natural Sea-Sponge Stipple — Organic Foliage, Skin Texture, Mottled Washes & Patina':
+    '天然海綿スポンジの多孔質スタンプ。木葉、肌理、まだらウォッシュ、味わい深いマチエール作りに最適です。',
+
+  'Painterly Pigment Spatter': '絵画調顔料スパッタリング',
+  'Organic Multi-Drop Flick Spatter — Glowing Embers, Paint Flecks, Sea Spray & Dust Motes':
+    '有機的な多粒飛沫スパッタリング。火の粉、絵具の飛沫、水しぶき、空気中の塵の表現に活躍します。',
+
+  'Broken-Color Old Master Canvas Scumble — Mottled Stone Wash & Painterly Linen Ground Patina':
+    '古典画風のドライ擦り塗りブラシ。まだらな石肌ウォッシュや麻布の下地マチエールを作れます。',
+
+  'Chalk Dust Atmosphere': 'チョークダスト空気感',
+  'Airy Powdery Chalk Haze — Soft Scattered Pastel Grain for Sunbeams, Atmospheric Depth & Soft Vignettes':
+    '粉のように柔らかなチョーク霞ブラシ。光の筋、空気遠近、優しいパステル調のビネット表現に最適です。',
 
   // ===========================================================================
   // 4. Built-in Pro Preset Brushes (proPresetBrushes.ts — 36 Presets)
@@ -586,6 +849,8 @@ export const JA_BRUSHES: TranslationDictionary = {
   'Rough Pastel': '荒目パステル紙',
   'Toothy laid charcoal and pastel paper with crisp ridges':
     'シャープな畝と強い引っかかりを持つ木炭・パステル向け荒目紙です。',
+  'Toothy laid charcoal and pastel paper with organic hand-drifted ribs':
+    '自然な手漉きの畝と強い引っかかりを持つ木炭・パステル向け荒目紙です。',
 
   'Gesso Board': 'ジェッソボード',
   'Cross-brushed primed wood panel with fine bristle striations':
@@ -594,6 +859,24 @@ export const JA_BRUSHES: TranslationDictionary = {
   'Stipple Grain': '点描グレイン',
   'Organic high-DPI mineral & fine film grain':
     '高精細な鉱物粒子と微細なフィルムグレインの紙質です。',
+
+  'Sketch Tooth': 'スケッチ画用紙',
+  'Natural dual-scale cold-press cotton graphite drawing paper':
+    '大小2層の自然な凹凸を持つコットン画用紙。鉛筆スケッチの紙目表現に最適です。',
+
+  'Sanded Pastel': 'サンデッドパステル紙',
+  'Fine mineral-grit sanded chalk and pastel board with crisp micro-peaks':
+    '微細な鉱物粒子を塗布したサンデッド紙。チョークやパステルがシャープに引っかかります。',
+
+  'Portrait Linen': 'ポートレート麻布',
+  'Tight classical portrait linen with organic hand-loomed weave':
+    '古典肖像画向けのきめ細かな手織り麻キャンバスです。',
+
+  'Primed Panel': '下地塗り木パネル',
+  'Gessoed vertical wood painting panel with subtle luminous grain':
+    '繊細な縦木目と柔らかな光沢感を持つジェッソ下地塗り木製パネルです。',
+
+  'Surface Texture': '紙質テクスチャ',
 
   // Gradient Presets
   'FG to BG': '描画色から背景色',
@@ -1016,6 +1299,7 @@ export const JA_BRUSHES: TranslationDictionary = {
   // Primary Tabs — Texture & Grain
   'Surface Texture Library': '紙質ライブラリ',
   '512 × 512 seamless grain': '512×512 シームレス紙質',
+  '1024 × 1024 seamless grain': '1024×1024 シームレス紙質',
   'Upload PNG': 'PNGを読み込み',
   'Grain & Paper Physics': '紙質・グレイン設定',
   'Grain Depth / Intensity': '紙質濃度',
@@ -1469,8 +1753,8 @@ export const JA_BRUSHES: TranslationDictionary = {
 
   'Object Tool': 'オブジェクトツール',
   Object: 'オブジェクト',
-  'Click any non-destructive Text or Speech Balloon layer on the canvas to reopen its editor without quality loss.':
-    'キャンバス上のテキストやフキダシレイヤーをクリックすると、画質を損なわずエディターを再編集できます。',
+  'Click any non-destructive Text layer on the canvas to reopen its editor without quality loss.':
+    'キャンバス上のテキストレイヤーをクリックすると、画質を損なわずエディターを再編集できます。',
 
   'Frame Border Folder': 'コマ枠フォルダー',
   'Frame Mode': 'コマ枠モード',
@@ -1485,11 +1769,6 @@ export const JA_BRUSHES: TranslationDictionary = {
   Empty: '項目なし',
 
   Border: '枠線',
-  'Correct Line': '線修正',
-  'Pinch Level': 'つまみレベル',
-  'Adjust Width': '線幅調整',
-  Simplify: '単純化',
-  'Effect Lines...': '効果線...',
 
   '3D Tool Mode': '3D操作モード',
   '3D Stage': '3Dステージ',
@@ -1528,6 +1807,50 @@ export const JA_BRUSHES: TranslationDictionary = {
   'In & Out': '入り抜き',
   Lead: '先頭',
   Track: '追従',
+
+  // Per-pen pressure sensitivity customization
+  'Reset Curve': 'カーブをリセット',
+  'Copied pressure settings': '筆圧設定をコピーしました',
+  'Pasted pressure settings': '筆圧設定をペーストしました',
+  'Pressure settings reset to pen default': '筆圧設定をペンの初期値にリセットしました',
+  'Copy pressure settings from this pen': 'このペンの筆圧設定をコピー',
+  'Paste pressure settings onto this pen': 'このペンに筆圧設定をペースト',
+  'Reset pressure settings to this pen default': 'このペンの筆圧設定を初期値にリセット',
+  Sensitivity: '筆圧感度',
+  'Adjust how lightly or firmly you need to press with this pen':
+    'このペンで必要な筆圧の強さ（軽め・重め）を調整します',
+  Firmer: '硬め',
+  Lighter: '軽め',
+  'Min Size': '最小サイズ',
+  'Opacity by Pressure': '筆圧で不透明度を変化',
+  'Min Opacity': '最小不透明度',
+  'Flow by Pressure': '筆圧でインク濃度を変化',
+  'Min Flow': '最小インク濃度',
+  'Start Threshold': '開始しきい値',
+  'Ignore ultra-light stylus touches below this pressure threshold':
+    'このしきい値未満のごく弱い筆圧を無視します',
+  'Max Pressure': '最大筆圧',
+  'Reach full 100% output at this input pressure (lower = easier to reach max size)':
+    'この入力筆圧で出力100%に到達します（低いほど軽い力で最大サイズになります）',
+  'Pressure Smoothing': '筆圧スムージング',
+  'Smooth out pen pressure jitter (0% = raw instantaneous response)':
+    '筆圧の細かなブレを滑らかにします（0%＝生の即時反応）',
+  'Bypass Global Curve': '共通カーブを無視',
+  'Use only this pen pressure curve and ignore the global tablet curve in Settings':
+    '環境設定の共通筆圧カーブを無視し、このペン独自の筆圧カーブのみを使用します',
+  'Pen Pressure Curve': 'ペン別筆圧カーブ',
+  'Enable Pen Pressure': '筆圧を有効にする',
+  'Draw on the scratchpad to monitor live input':
+    '試し描きパッドに描くと入力筆圧をリアルタイム表示します',
+  'Pressure Targets': '筆圧の影響先',
+  'Input Range & Smoothing': '入力範囲とスムージング',
+  'Open Pressure tab in Brush Studio': 'ブラシスタジオの筆圧タブを開く',
+  'Pen Pressure Sensitivity Settings': 'ペン別筆圧感度の設定',
+  'Customize Pressure Sensitivity for {name}': '{name} の筆圧感度をカスタマイズ',
+  '{name} — Pressure': '{name} — 筆圧',
+  'Pressure Sensitivity...': '筆圧感度の設定...',
+  'Applies globally to all pens. Each pen can also customize its own pressure curve, sensitivity, input range, smoothing, or bypass this global curve in Tool Properties or Brush Studio.':
+    'すべてのペンに共通で適用されます。各ペンごとにツールプロパティやブラシスタジオで独自の筆圧カーブ・感度・入力範囲・スムージングを設定したり、共通カーブを無視することもできます。',
 
   // Contextual homonym disambiguations
   'brushName::Feather': '羽根',

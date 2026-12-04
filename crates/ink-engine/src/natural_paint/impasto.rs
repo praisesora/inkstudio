@@ -12,7 +12,12 @@
 //! - On stroke finish (`commit_to_layer`), writes updated tiles straight into `GpuTilePool`
 //!   and produces `(color_tiles, impasto_height_tiles)` for CoW `SparseLayerGrid` + Undo/Redo.
 
-use crate::document::{Document, LayerNode};
+use crate::compositor::layer_tree::{
+    build_layer_tree, folder_is_true_pass_through, group_tree_nodes_for_compositing,
+    layer_has_active_mask, LayerTreeNode,
+};
+use crate::compositor::shaders::{blend_mode_to_code, BLEND_MODES_WGSL};
+use crate::document::{BlendMode, Document, LayerNode, LayerType};
 use crate::memory::{GpuTileKey, GpuTilePool, ScratchBackend};
 use crate::tiles::{allocate_tile_version, TileCoord, BYTES_32BIT, BYTES_R16F, TILE_SIZE};
 use bytemuck::{Pod, Zeroable};
@@ -43,46 +48,86 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 }
 "#;
 
-/// GPU compute shader compositing one lower visible layer tile (`src_slot` in `GpuTilePool`)
-/// onto a `256×256` `Rgba16Float` ground accumulation tile (exact 1:1 document space for `mixGroundColor`).
-const GROUND_COMPOSITE_WGSL: &str = r#"
-struct GroundLayerUniforms {
+/// Builds the GPU compute shader compositing one lower visible layer tile (`src_slot` in
+/// `GpuTilePool`) or an isolated group texture (`src_slot < 0` -> `src_group_tex`) onto a
+/// `256×256` `Rgba16Float` ground accumulation tile (exact 1:1 document space for `mixGroundColor`),
+/// honoring all 28 blend modes, effective folder opacity, sparse layer masks, and clipping masks!
+fn build_ground_composite_wgsl() -> String {
+    format!(
+        r#"
+struct GroundLayerUniforms {{
     src_slot: i32,
     opacity: f32,
     is_first: u32,
+    blend_mode: u32,
+    mask_slot: i32,
+    mask_default: f32,
+    source_atop: u32,
     _pad: u32,
-};
+}};
 
 @group(0) @binding(0) var<uniform> u: GroundLayerUniforms;
 @group(0) @binding(1) var pool_atlas: texture_2d_array<f32>;
-@group(0) @binding(2) var prev_ground: texture_2d<f32>;
-@group(0) @binding(3) var dst_ground: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(2) var mask_atlas: texture_2d_array<f32>;
+@group(0) @binding(3) var src_group_tex: texture_2d<f32>;
+@group(0) @binding(4) var prev_ground: texture_2d<f32>;
+@group(0) @binding(5) var dst_ground: texture_storage_2d<rgba16float, write>;
+
+{BLEND_MODES_WGSL}
 
 @compute @workgroup_size(16, 16, 1)
-fn cs_composite_ground(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (gid.x >= 256u || gid.y >= 256u) {
+fn cs_composite_ground(@builtin(global_invocation_id) gid: vec3<u32>) {{
+    if (gid.x >= 256u || gid.y >= 256u) {{
         return;
-    }
+    }}
     let p = vec2<i32>(i32(gid.x), i32(gid.y));
     var dst = vec4<f32>(0.0);
-    if (u.is_first == 0u) {
+    if (u.is_first == 0u) {{
         dst = textureLoad(prev_ground, p, 0);
-    }
-    if (u.src_slot >= 0) {
-        let src_raw = textureLoad(pool_atlas, p, u.src_slot, 0);
-        let sa = clamp(src_raw.a * u.opacity, 0.0, 1.0);
-        if (sa > 1e-5) {
-            // GpuTilePool stores straight sRGB RGBA16F
-            let out_a = sa + dst.a * (1.0 - sa);
-            if (out_a > 1e-5) {
-                let rgb = (src_raw.rgb * sa + dst.rgb * dst.a * (1.0 - sa)) / out_a;
+    }}
+
+    var src_raw = vec4<f32>(0.0);
+    if (u.src_slot >= 0) {{
+        src_raw = textureLoad(pool_atlas, p, u.src_slot, 0);
+    }} else {{
+        src_raw = textureLoad(src_group_tex, p, 0);
+    }}
+
+    var mask_v = u.mask_default;
+    if (u.mask_slot >= 0) {{
+        mask_v = textureLoad(mask_atlas, p, u.mask_slot, 0).r;
+    }}
+    let sa = clamp(src_raw.a * u.opacity * clamp(mask_v, 0.0, 1.0), 0.0, 1.0);
+    if (sa > 1e-5) {{
+        // Both GpuTilePool and ground_tex store straight sRGB RGBA16F.
+        let cs = clamp(src_raw.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+        let da = clamp(dst.a, 0.0, 1.0);
+        let cb = clamp(dst.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+        var blended_cs = cs;
+        if (u.blend_mode != 0u && u.blend_mode != 12u && da > 1e-5) {{
+            blended_cs = evaluate_blend_mode(cb, cs, u.blend_mode);
+        }}
+
+        if (u.source_atop != 0u) {{
+            // Clipped layer (source-atop): strictly preserve base alpha `da`, blend RGB inside it.
+            if (da > 1e-5) {{
+                let rgb = mix(cb, blended_cs, sa);
+                dst = vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), da);
+            }}
+        }} else {{
+            let out_a = sa + da * (1.0 - sa);
+            if (out_a > 1e-5) {{
+                let cs_eff = mix(cs, blended_cs, da);
+                let rgb = (cs_eff * sa + cb * da * (1.0 - sa)) / out_a;
                 dst = vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), out_a);
-            }
-        }
-    }
+            }}
+        }}
+    }}
     textureStore(dst_ground, p, dst);
+}}
+"#
+    )
 }
-"#;
 
 /// GPU compute shader packing straight `Rgba16Float` tiles directly into 4×4 Bayer-dithered
 /// packed `u32` RGBA8 (256 KB/tile instead of 512 KB/tile) so pen-up commit cuts PCIe readback
@@ -149,7 +194,21 @@ struct GroundLayerUniforms {
     src_slot: i32,
     opacity: f32,
     is_first: u32,
+    blend_mode: u32,
+    mask_slot: i32,
+    mask_default: f32,
+    source_atop: u32,
     _pad: u32,
+}
+
+#[derive(Clone, Copy)]
+enum GroundStepOp {
+    /// Composite a tile from `pool_atlas` directly onto the main ground scratch (`A <-> B`).
+    LayerToMain { uniform_idx: usize },
+    /// Composite a tile from `pool_atlas` onto the isolated group scratch (`C <-> D`).
+    LayerToGroup { uniform_idx: usize },
+    /// Composite the active isolated group scratch (`C` or `D`) onto the main ground scratch (`A <-> B`).
+    FlushGroupToMain { uniform_idx: usize },
 }
 
 /// Prepared GPU tile-initialization plan encoded into the caller's single `CommandEncoder`.
@@ -157,6 +216,7 @@ pub struct InitTilesPlan {
     tile_inits: Vec<TileInitOp>,
     ground_inits: Vec<GroundInitOp>,
     pinned_color_slots: Vec<u32>,
+    pinned_mask_slots: Vec<u32>,
     pinned_impasto_slots: Vec<u32>,
 }
 
@@ -168,8 +228,8 @@ struct TileInitOp {
 
 struct GroundInitOp {
     dst_slot: u32,
-    start_uniform_idx: usize,
-    layer_count: usize,
+    steps: Vec<GroundStepOp>,
+    has_main_write: bool,
 }
 
 /// Output of committing an active GPU natural-paint / impasto stroke back to CPU CoW tiles.
@@ -225,6 +285,12 @@ pub struct NaturalPaintTilePools {
     pub ground_scratch_a_view: wgpu::TextureView,
     pub ground_scratch_b_tex: wgpu::Texture,
     pub ground_scratch_b_view: wgpu::TextureView,
+    pub ground_scratch_c_tex: wgpu::Texture,
+    pub ground_scratch_c_view: wgpu::TextureView,
+    pub ground_scratch_d_tex: wgpu::Texture,
+    pub ground_scratch_d_view: wgpu::TextureView,
+    _dummy_rgba16f_2d_tex: wgpu::Texture,
+    dummy_rgba16f_2d_view: wgpu::TextureView,
 
     /// Hardware `R32Float -> R16Float` blit pipeline + ground layer composite + GPU RGBA8 pack pipeline.
     r32_to_r16_bg: wgpu::BindGroup,
@@ -322,6 +388,26 @@ impl NaturalPaintTilePools {
             mk_rgba16f_scratch("ink-np-ground-scratch-a");
         let (ground_scratch_b_tex, ground_scratch_b_view) =
             mk_rgba16f_scratch("ink-np-ground-scratch-b");
+        let (ground_scratch_c_tex, ground_scratch_c_view) =
+            mk_rgba16f_scratch("ink-np-ground-scratch-c");
+        let (ground_scratch_d_tex, ground_scratch_d_view) =
+            mk_rgba16f_scratch("ink-np-ground-scratch-d");
+        let dummy_rgba16f_2d_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ink-np-dummy-rgba16f-2d"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let dummy_rgba16f_2d_view =
+            dummy_rgba16f_2d_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
         let height_scratch_r32f_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("ink-np-height-scratch-r32f"),
@@ -429,13 +515,33 @@ impl NaturalPaintTilePools {
                     visibility: wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
                         multisampled: false,
                     },
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
                     visibility: wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::StorageTexture {
                         access: wgpu::StorageTextureAccess::WriteOnly,
@@ -446,9 +552,10 @@ impl NaturalPaintTilePools {
                 },
             ],
         });
+        let ground_wgsl = build_ground_composite_wgsl();
         let ground_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ink-np-ground-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(GROUND_COMPOSITE_WGSL)),
+            source: wgpu::ShaderSource::Wgsl(Cow::Owned(ground_wgsl)),
         });
         let ground_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("ink-np-ground-pl"),
@@ -560,6 +667,12 @@ impl NaturalPaintTilePools {
             ground_scratch_a_view,
             ground_scratch_b_tex,
             ground_scratch_b_view,
+            ground_scratch_c_tex,
+            ground_scratch_c_view,
+            ground_scratch_d_tex,
+            ground_scratch_d_view,
+            _dummy_rgba16f_2d_tex: dummy_rgba16f_2d_tex,
+            dummy_rgba16f_2d_view,
             r32_to_r16_bg,
             r32_to_r16_pipe,
             ground_bgl,
@@ -665,6 +778,141 @@ impl NaturalPaintTilePools {
             })
             .collect();
         (tex, arr_view, slices)
+    }
+
+    /// Current tile-slot capacity of the working `color`/`height`/`ground` pools.
+    #[inline]
+    pub fn capacity(&self) -> u32 {
+        self.capacity
+    }
+
+    /// Total GPU VRAM bytes currently allocated by this `NaturalPaintTilePools` instance
+    /// (working texture arrays, lazy ColorMixing arrays, scratch textures, and commit staging buffers).
+    pub fn allocated_vram_bytes(&self) -> u64 {
+        let tile_rgba16f = (TILE_SIZE * TILE_SIZE * 8) as u64; // 512 KB
+        let tile_r16f = (TILE_SIZE * TILE_SIZE * 2) as u64; // 128 KB
+        let tile_r32f = (TILE_SIZE * TILE_SIZE * 4) as u64; // 256 KB
+        let cap = self.capacity as u64;
+        // Core pools: color + ground (Rgba16Float) + height (R16Float)
+        let mut bytes = cap * (tile_rgba16f * 2 + tile_r16f);
+        if self.cmix_base.is_some() {
+            bytes += cap * tile_rgba16f;
+        }
+        if self.cmix_display.is_some() {
+            bytes += cap * tile_rgba16f;
+        }
+        if self.cmix_cov.is_some() {
+            bytes += cap * tile_rgba16f;
+        }
+        // 6 Rgba16Float 256×256 scratch textures + 1 R32Float scratch texture
+        bytes += 6 * tile_rgba16f + tile_r32f;
+        // Commit storage & double-buffered readback staging buffers
+        if let Some(ref b) = self.commit_rgba8_storage {
+            bytes += b.size();
+        }
+        for b in self.commit_color_staging.iter().flatten() {
+            bytes += b.size();
+        }
+        for b in self.commit_height_staging.iter().flatten() {
+            bytes += b.size();
+        }
+        bytes += (self.ground_uniform_cap + self.pack_uniform_cap) as u64 * NP_UNIFORM_STRIDE;
+        bytes
+    }
+
+    /// Shrinks oversized idle NaturalPaint working texture pools & commit readback buffers back to
+    /// baseline capacity so VRAM is reclaimed after huge strokes or on `flush_gpu_pool()`.
+    /// Safe no-op while a stroke is active (`!self.coord_to_slot.is_empty()`).
+    pub fn shrink_if_oversized(&mut self, device: &wgpu::Device, force_baseline: bool) -> bool {
+        if !self.coord_to_slot.is_empty() {
+            return false;
+        }
+        const BASELINE_CAP: u32 = 64;
+        const IDLE_SHRINK_THRESHOLD: u32 = 128;
+        let mut shrunk = false;
+
+        let should_shrink_arrays =
+            (force_baseline && self.capacity > BASELINE_CAP) || self.capacity > IDLE_SHRINK_THRESHOLD;
+        if should_shrink_arrays {
+            let (new_color, new_color_v, new_color_slices) =
+                Self::create_rgba16f_array(device, "ink-np-color-pool", BASELINE_CAP);
+            let (new_height, new_height_v, new_height_slices) =
+                Self::create_r16f_array(device, "ink-np-height-pool", BASELINE_CAP);
+            let (new_ground, new_ground_v, new_ground_slices) =
+                Self::create_rgba16f_array(device, "ink-np-ground-pool", BASELINE_CAP);
+            self.color_tex = new_color;
+            self.color_array_view = new_color_v;
+            self.color_slice_views = new_color_slices;
+            self.height_tex = new_height;
+            self.height_array_view = new_height_v;
+            self.height_slice_views = new_height_slices;
+            self.ground_tex = new_ground;
+            self.ground_array_view = new_ground_v;
+            self.ground_slice_views = new_ground_slices;
+            self.capacity = BASELINE_CAP;
+            shrunk = true;
+        }
+
+        // Release lazy ColorMixing auxiliary pools when forced or when array capacity shrank
+        if (force_baseline || should_shrink_arrays)
+            && (self.cmix_base.is_some()
+                || self.cmix_display.is_some()
+                || self.cmix_cov.is_some())
+        {
+            self.cmix_base = None;
+            self.cmix_display = None;
+            self.cmix_cov = None;
+            self.use_cmix_display = false;
+            self.use_cmix_cov = false;
+            shrunk = true;
+        }
+
+        // Release oversized commit storage + staging buffers (recreated lazily on next commit)
+        if force_baseline || self.commit_color_staging_cap > 32 {
+            if self.commit_rgba8_storage.is_some() || self.commit_color_staging[0].is_some() {
+                self.commit_rgba8_storage = None;
+                self.commit_color_staging = [None, None];
+                self.commit_color_staging_cap = 0;
+                self.commit_rgba8_storage_gen = self.commit_rgba8_storage_gen.saturating_add(1);
+                self.cached_pack_bg = None;
+                shrunk = true;
+            }
+        }
+        if force_baseline || self.commit_height_staging_cap > 32 {
+            if self.commit_height_staging[0].is_some() {
+                self.commit_height_staging = [None, None];
+                self.commit_height_staging_cap = 0;
+                shrunk = true;
+            }
+        }
+        if force_baseline && self.ground_uniform_cap > 64 {
+            self.ground_uniform_cap = 64;
+            self.ground_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ink-np-ground-uniforms-dyn"),
+                size: self.ground_uniform_cap as u64 * NP_UNIFORM_STRIDE,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            shrunk = true;
+        }
+        if force_baseline && self.pack_uniform_cap > 64 {
+            self.pack_uniform_cap = 64;
+            self.pack_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ink-np-pack-uniforms-dyn"),
+                size: self.pack_uniform_cap as u64 * NP_UNIFORM_STRIDE,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.pack_uniform_gen = self.pack_uniform_gen.saturating_add(1);
+            self.cached_pack_bg = None;
+            shrunk = true;
+        }
+
+        if shrunk {
+            self.atlas_gen = self.atlas_gen.saturating_add(1);
+            self.cached_pack_bg = None;
+        }
+        shrunk
     }
 
     /// Resets touched tile mappings at the beginning of a new stroke (0 VRAM reallocations!).
@@ -969,15 +1217,17 @@ impl NaturalPaintTilePools {
             self.grow_if_needed(device, queue, needed);
         }
 
-        let active_idx = doc
-            .layers
-            .iter()
-            .position(|l| l.meta.id == active_layer.meta.id);
+        let tree = if mix_ground_color {
+            Some(build_layer_tree(&doc.layers))
+        } else {
+            None
+        };
 
         let mut tile_inits = Vec::new();
         let mut ground_inits = Vec::new();
         let mut ground_uniforms: Vec<GroundLayerUniforms> = Vec::new();
         let mut pinned_color_slots = Vec::new();
+        let mut pinned_mask_slots = Vec::new();
         let mut pinned_impasto_slots = Vec::new();
         let mut has_any_impasto_copy = false;
 
@@ -1001,7 +1251,9 @@ impl NaturalPaintTilePools {
                         lod: 0,
                         coord,
                     };
-                    tile_pool.ensure_tile_uploaded(queue, key, tile, scratch).ok()
+                    tile_pool
+                        .ensure_tile_uploaded_growable(device, queue, key, tile, scratch)
+                        .ok()
                 });
                 if let Some(s) = color_src_slot {
                     tile_pool.pin_slot(s);
@@ -1033,50 +1285,33 @@ impl NaturalPaintTilePools {
             }
 
             if mix_ground_color && !self.ground_populated.get(&coord).copied().unwrap_or(false) {
-                let mut lower_slots: Vec<(u32, f32)> = Vec::new();
-                if let Some(aidx) = active_idx {
+                let mut steps = Vec::new();
+                let mut has_main_write = false;
+                if let Some(ref roots) = tree {
                     let doc_key = tile_pool.intern_doc(&doc.id);
-                    for layer in doc.layers[aidx + 1..].iter().rev() {
-                        if !doc.is_layer_effectively_visible(&layer.meta.id)
-                            || !layer.meta.layer_type.has_tiles()
-                        {
-                            continue;
-                        }
-                        let eff_op = doc.effective_opacity(&layer.meta.id);
-                        if eff_op <= 0.001 {
-                            continue;
-                        }
-                        if let Some(tile) = layer.grid.get_tile(coord) {
-                            let layer_key = tile_pool.intern_layer(&layer.meta.id);
-                            let key = GpuTileKey {
-                                doc_id: doc_key,
-                                layer_id: layer_key,
-                                lod: 0,
-                                coord,
-                            };
-                            if let Ok(src_slot) =
-                                tile_pool.ensure_tile_uploaded(queue, key, tile, scratch)
-                            {
-                                tile_pool.pin_slot(src_slot);
-                                pinned_color_slots.push(src_slot);
-                                lower_slots.push((src_slot, eff_op));
-                            }
-                        }
-                    }
-                }
-                let start_uniform_idx = ground_uniforms.len();
-                for (idx, &(src_slot, opacity)) in lower_slots.iter().enumerate() {
-                    ground_uniforms.push(GroundLayerUniforms {
-                        src_slot: src_slot as i32,
-                        opacity,
-                        is_first: u32::from(idx == 0),
-                        _pad: 0,
-                    });
+                    let mut gctx = GroundCollectCtx {
+                        device,
+                        queue,
+                        tile_pool,
+                        doc,
+                        doc_key,
+                        coord,
+                        active_id: active_layer.meta.id.as_str(),
+                        scratch,
+                        uniforms: &mut ground_uniforms,
+                        steps: &mut steps,
+                        pinned_color_slots: &mut pinned_color_slots,
+                        pinned_mask_slots: &mut pinned_mask_slots,
+                        main_written: false,
+                        group_written: false,
+                    };
+                    gctx.collect_siblings(roots, false, 1.0);
+                    has_main_write = gctx.main_written;
                 }
                 ground_inits.push(GroundInitOp {
                     dst_slot: slot,
-                    start_uniform_idx,
-                    layer_count: lower_slots.len(),
+                    steps,
+                    has_main_write,
                 });
                 self.ground_populated.insert(coord, true);
             }
@@ -1101,6 +1336,7 @@ impl NaturalPaintTilePools {
             tile_inits,
             ground_inits,
             pinned_color_slots,
+            pinned_mask_slots,
             pinned_impasto_slots,
         }
     }
@@ -1296,48 +1532,119 @@ impl NaturalPaintTilePools {
             return;
         }
 
-        let needs_compute = plan.ground_inits.iter().any(|g| g.layer_count > 0);
-        let (bg_b_to_a, bg_a_to_b) = if needs_compute {
-            let mk_bg = |read_view: &wgpu::TextureView, write_view: &wgpu::TextureView| {
-                device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("ink-np-ground-bg"),
-                    layout: &self.ground_bgl,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer: &self.ground_uniform_buf,
-                                offset: 0,
-                                size: NonZeroU64::new(
-                                    std::mem::size_of::<GroundLayerUniforms>() as u64,
-                                ),
-                            }),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(tile_pool.atlas_view()),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::TextureView(read_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: wgpu::BindingResource::TextureView(write_view),
-                        },
-                    ],
-                })
-            };
+        let needs_compute = plan.ground_inits.iter().any(|g| !g.steps.is_empty());
+        let needs_group = plan.ground_inits.iter().any(|g| {
+            g.steps.iter().any(|s| {
+                matches!(
+                    s,
+                    GroundStepOp::LayerToGroup { .. } | GroundStepOp::FlushGroupToMain { .. }
+                )
+            })
+        });
+
+        let mk_bg = |src_group_view: &wgpu::TextureView,
+                     read_view: &wgpu::TextureView,
+                     write_view: &wgpu::TextureView| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ink-np-ground-bg"),
+                layout: &self.ground_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &self.ground_uniform_buf,
+                            offset: 0,
+                            size: NonZeroU64::new(
+                                std::mem::size_of::<GroundLayerUniforms>() as u64,
+                            ),
+                        }),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(tile_pool.atlas_view()),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(tile_pool.mask_atlas_view()),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(src_group_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(read_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::TextureView(write_view),
+                    },
+                ],
+            })
+        };
+
+        let (bg_main_b_to_a, bg_main_a_to_b) = if needs_compute {
             (
-                Some(mk_bg(&self.ground_scratch_b_view, &self.ground_scratch_a_view)),
-                Some(mk_bg(&self.ground_scratch_a_view, &self.ground_scratch_b_view)),
+                Some(mk_bg(
+                    &self.dummy_rgba16f_2d_view,
+                    &self.ground_scratch_b_view,
+                    &self.ground_scratch_a_view,
+                )),
+                Some(mk_bg(
+                    &self.dummy_rgba16f_2d_view,
+                    &self.ground_scratch_a_view,
+                    &self.ground_scratch_b_view,
+                )),
             )
         } else {
             (None, None)
         };
+        let (
+            bg_grp_d_to_c,
+            bg_grp_c_to_d,
+            bg_flush_c_b_to_a,
+            bg_flush_c_a_to_b,
+            bg_flush_d_b_to_a,
+            bg_flush_d_a_to_b,
+        ) = if needs_group {
+            (
+                Some(mk_bg(
+                    &self.dummy_rgba16f_2d_view,
+                    &self.ground_scratch_d_view,
+                    &self.ground_scratch_c_view,
+                )),
+                Some(mk_bg(
+                    &self.dummy_rgba16f_2d_view,
+                    &self.ground_scratch_c_view,
+                    &self.ground_scratch_d_view,
+                )),
+                Some(mk_bg(
+                    &self.ground_scratch_c_view,
+                    &self.ground_scratch_b_view,
+                    &self.ground_scratch_a_view,
+                )),
+                Some(mk_bg(
+                    &self.ground_scratch_c_view,
+                    &self.ground_scratch_a_view,
+                    &self.ground_scratch_b_view,
+                )),
+                Some(mk_bg(
+                    &self.ground_scratch_d_view,
+                    &self.ground_scratch_b_view,
+                    &self.ground_scratch_a_view,
+                )),
+                Some(mk_bg(
+                    &self.ground_scratch_d_view,
+                    &self.ground_scratch_a_view,
+                    &self.ground_scratch_b_view,
+                )),
+            )
+        } else {
+            (None, None, None, None, None, None)
+        };
 
         for gop in &plan.ground_inits {
-            if gop.layer_count == 0 {
+            if !gop.has_main_write || gop.steps.is_empty() {
                 let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("ink-np-ground-clear-pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1357,27 +1664,58 @@ impl NaturalPaintTilePools {
                 continue;
             }
 
-            let mut ping = false;
-            for idx in 0..gop.layer_count {
-                let dyn_off = ((gop.start_uniform_idx + idx) as u32) * (NP_UNIFORM_STRIDE as u32);
-                let bg = if !ping {
-                    bg_b_to_a.as_ref().expect("bg_b_to_a")
-                } else {
-                    bg_a_to_b.as_ref().expect("bg_a_to_b")
+            let mut main_ping = false;
+            let mut group_ping = false;
+            for &step in &gop.steps {
+                let (bg, uniform_idx) = match step {
+                    GroundStepOp::LayerToMain { uniform_idx } => {
+                        let bg = if !main_ping {
+                            bg_main_b_to_a.as_ref().expect("bg_main_b_to_a")
+                        } else {
+                            bg_main_a_to_b.as_ref().expect("bg_main_a_to_b")
+                        };
+                        main_ping = !main_ping;
+                        (bg, uniform_idx)
+                    }
+                    GroundStepOp::LayerToGroup { uniform_idx } => {
+                        let bg = if !group_ping {
+                            bg_grp_d_to_c.as_ref().expect("bg_grp_d_to_c")
+                        } else {
+                            bg_grp_c_to_d.as_ref().expect("bg_grp_c_to_d")
+                        };
+                        group_ping = !group_ping;
+                        (bg, uniform_idx)
+                    }
+                    GroundStepOp::FlushGroupToMain { uniform_idx } => {
+                        let bg = match (group_ping, main_ping) {
+                            (true, false) => {
+                                bg_flush_c_b_to_a.as_ref().expect("bg_flush_c_b_to_a")
+                            }
+                            (true, true) => {
+                                bg_flush_c_a_to_b.as_ref().expect("bg_flush_c_a_to_b")
+                            }
+                            (false, false) => {
+                                bg_flush_d_b_to_a.as_ref().expect("bg_flush_d_b_to_a")
+                            }
+                            (false, true) => {
+                                bg_flush_d_a_to_b.as_ref().expect("bg_flush_d_a_to_b")
+                            }
+                        };
+                        main_ping = !main_ping;
+                        (bg, uniform_idx)
+                    }
                 };
-                {
-                    let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("ink-np-ground-comp-pass"),
-                        timestamp_writes: None,
-                    });
-                    cpass.set_pipeline(&self.ground_pipe);
-                    cpass.set_bind_group(0, bg, &[dyn_off]);
-                    cpass.dispatch_workgroups(16, 16, 1);
-                }
-                ping = !ping;
+                let dyn_off = (uniform_idx as u32) * (NP_UNIFORM_STRIDE as u32);
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("ink-np-ground-comp-pass"),
+                    timestamp_writes: None,
+                });
+                cpass.set_pipeline(&self.ground_pipe);
+                cpass.set_bind_group(0, bg, &[dyn_off]);
+                cpass.dispatch_workgroups(16, 16, 1);
             }
 
-            let final_tex = if ping {
+            let final_tex = if main_ping {
                 &self.ground_scratch_a_tex
             } else {
                 &self.ground_scratch_b_tex
@@ -1412,6 +1750,9 @@ impl NaturalPaintTilePools {
     pub fn unpin_init_plan(&self, tile_pool: &mut GpuTilePool, plan: InitTilesPlan) {
         for s in plan.pinned_color_slots {
             tile_pool.unpin_slot(s);
+        }
+        for s in plan.pinned_mask_slots {
+            tile_pool.unpin_mask_slot(s);
         }
         for s in plan.pinned_impasto_slots {
             tile_pool.unpin_impasto_slot(s);
@@ -1854,7 +2195,7 @@ impl NaturalPaintTilePools {
                     lod: 0,
                     coord,
                 };
-                let c_slot = tile_pool.acquire_slot(c_key, c_ver);
+                let c_slot = tile_pool.acquire_slot_growable(device, queue, c_key, c_ver);
                 tile_pool.pin_slot(c_slot);
                 dst_color_slots.push(c_slot);
                 color_versions.push(c_ver);
@@ -1867,7 +2208,8 @@ impl NaturalPaintTilePools {
                         lod: 0,
                         coord,
                     };
-                    let h_slot = tile_pool.acquire_impasto_slot(device, h_key, h_ver);
+                    let h_slot =
+                        tile_pool.acquire_impasto_slot_growable(device, queue, h_key, h_ver);
                     tile_pool.pin_impasto_slot(h_slot);
                     dst_height_slots.push(h_slot);
                     height_versions.push(h_ver);
@@ -1907,8 +2249,8 @@ impl NaturalPaintTilePools {
                 .as_ref()
                 .expect("commit_color_staging allocated");
 
+            // 1. Batch all GPU->GPU color copies into GpuTilePool (immediately resident for next frame!)
             for (i, &(_coord, src_slot)) in chunk.iter().enumerate() {
-                // 1. GPU->GPU copy color into GpuTilePool (immediately resident for next frame!)
                 encoder.copy_texture_to_texture(
                     wgpu::TexelCopyTextureInfo {
                         texture: src_color_tex,
@@ -1936,15 +2278,20 @@ impl NaturalPaintTilePools {
                         depth_or_array_layers: 1,
                     },
                 );
-                // 2. GPU Bayer-dithered Rgba16Float -> packed RGBA8 compute pass
-                let dyn_off = (i as u32) * (NP_UNIFORM_STRIDE as u32);
+            }
+            // 2. Single batched compute pass for all GPU Bayer-dithered Rgba16Float -> packed RGBA8
+            //    dispatches (reads color atlas, writes disjoint slices of rgba8_storage — zero UAV hazard!)
+            {
                 let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("ink-np-pack-rgba8-pass"),
+                    label: Some("ink-np-pack-rgba8-batch-pass"),
                     timestamp_writes: None,
                 });
                 cpass.set_pipeline(&pools.pack_pipe);
-                cpass.set_bind_group(0, pack_bg, &[dyn_off]);
-                cpass.dispatch_workgroups(16, 16, 1);
+                for i in 0..cn {
+                    let dyn_off = (i as u32) * (NP_UNIFORM_STRIDE as u32);
+                    cpass.set_bind_group(0, pack_bg, &[dyn_off]);
+                    cpass.dispatch_workgroups(16, 16, 1);
+                }
             }
 
             // 3. Single packed buffer copy (256 KB/tile instead of 512 KB/tile!)
@@ -2158,5 +2505,353 @@ impl NaturalPaintTilePools {
             color_tiles,
             impasto_tiles,
         })
+    }
+}
+
+struct GroundCollectCtx<'a> {
+    device: &'a wgpu::Device,
+    queue: &'a wgpu::Queue,
+    tile_pool: &'a mut GpuTilePool,
+    doc: &'a Document,
+    doc_key: u32,
+    coord: TileCoord,
+    active_id: &'a str,
+    scratch: Option<&'a dyn ScratchBackend>,
+    uniforms: &'a mut Vec<GroundLayerUniforms>,
+    steps: &'a mut Vec<GroundStepOp>,
+    pinned_color_slots: &'a mut Vec<u32>,
+    pinned_mask_slots: &'a mut Vec<u32>,
+    main_written: bool,
+    group_written: bool,
+}
+
+impl<'a> GroundCollectCtx<'a> {
+    fn subtree_contains(node: &LayerTreeNode, layers: &[LayerNode], target_id: &str) -> bool {
+        if let Some(l) = layers.get(node.layer_index) {
+            if l.meta.id == target_id {
+                return true;
+            }
+        }
+        node.children
+            .iter()
+            .any(|c| Self::subtree_contains(c, layers, target_id))
+    }
+
+    fn resolve_mask(&mut self, layer: &LayerNode) -> Option<(i32, f32)> {
+        if !layer_has_active_mask(layer) {
+            return Some((-1, 1.0));
+        }
+        let mask_default = layer.grid.mask_default_value as f32 / 255.0;
+        if let Some(mask_tile) = layer.grid.mask_tiles.get(&self.coord) {
+            let layer_key = self.tile_pool.intern_layer(&layer.meta.id);
+            let mkey = GpuTileKey {
+                doc_id: self.doc_key,
+                layer_id: layer_key,
+                lod: 0,
+                coord: self.coord,
+            };
+            if let Ok(mslot) = self.tile_pool.ensure_mask_uploaded(
+                self.device,
+                self.queue,
+                mkey,
+                mask_tile,
+                self.scratch,
+            ) {
+                self.tile_pool.pin_mask_slot(mslot);
+                self.pinned_mask_slots.push(mslot);
+                return Some((mslot as i32, mask_default));
+            }
+        }
+        if mask_default <= 0.001 {
+            None
+        } else {
+            Some((-1, mask_default))
+        }
+    }
+
+    fn emit_raster(
+        &mut self,
+        layer: &LayerNode,
+        to_group: bool,
+        blend: BlendMode,
+        opacity: f32,
+        source_atop: bool,
+    ) {
+        if !layer.meta.layer_type.has_tiles() || opacity <= 0.001 {
+            return;
+        }
+        let is_first = if to_group {
+            !self.group_written
+        } else {
+            !self.main_written
+        };
+        if source_atop && is_first {
+            return;
+        }
+        let Some(tile) = layer.grid.get_tile(self.coord) else {
+            return;
+        };
+        let Some((mask_slot, mask_default)) = self.resolve_mask(layer) else {
+            return;
+        };
+        let layer_key = self.tile_pool.intern_layer(&layer.meta.id);
+        let key = GpuTileKey {
+            doc_id: self.doc_key,
+            layer_id: layer_key,
+            lod: 0,
+            coord: self.coord,
+        };
+        let Ok(src_slot) = self.tile_pool.ensure_tile_uploaded_growable(
+            self.device,
+            self.queue,
+            key,
+            tile,
+            self.scratch,
+        ) else {
+            return;
+        };
+        self.tile_pool.pin_slot(src_slot);
+        self.pinned_color_slots.push(src_slot);
+
+        let uniform_idx = self.uniforms.len();
+        self.uniforms.push(GroundLayerUniforms {
+            src_slot: src_slot as i32,
+            opacity: opacity.clamp(0.0, 1.0),
+            is_first: u32::from(is_first),
+            blend_mode: blend_mode_to_code(blend),
+            mask_slot,
+            mask_default,
+            source_atop: u32::from(source_atop),
+            _pad: 0,
+        });
+        if to_group {
+            self.steps.push(GroundStepOp::LayerToGroup { uniform_idx });
+            self.group_written = true;
+        } else {
+            self.steps.push(GroundStepOp::LayerToMain { uniform_idx });
+            self.main_written = true;
+        }
+    }
+
+    fn emit_flush_group(&mut self, blend: BlendMode, opacity: f32, mask: (i32, f32)) {
+        if !self.group_written || opacity <= 0.001 {
+            self.group_written = false;
+            return;
+        }
+        let is_first = !self.main_written;
+        let uniform_idx = self.uniforms.len();
+        self.uniforms.push(GroundLayerUniforms {
+            src_slot: -1,
+            opacity: opacity.clamp(0.0, 1.0),
+            is_first: u32::from(is_first),
+            blend_mode: blend_mode_to_code(blend),
+            mask_slot: mask.0,
+            mask_default: mask.1,
+            source_atop: 0,
+            _pad: 0,
+        });
+        self.steps
+            .push(GroundStepOp::FlushGroupToMain { uniform_idx });
+        self.main_written = true;
+        self.group_written = false;
+    }
+
+    fn emit_clipped_subtree(&mut self, node: &LayerTreeNode, inherited_opacity: f32) -> bool {
+        let Some(layer) = self.doc.layers.get(node.layer_index) else {
+            return false;
+        };
+        if layer.meta.id == self.active_id {
+            return true;
+        }
+        if !layer.meta.visible || layer.meta.opacity <= 0.001 {
+            return Self::subtree_contains(node, &self.doc.layers, self.active_id);
+        }
+        if layer.meta.layer_type.is_folder_like() {
+            for child in node.children.iter().rev() {
+                if self.emit_clipped_subtree(child, inherited_opacity * layer.meta.opacity) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        self.emit_raster(
+            layer,
+            true,
+            layer.meta.blend_mode,
+            layer.meta.opacity * inherited_opacity,
+            true,
+        );
+        false
+    }
+
+    fn collect_siblings(
+        &mut self,
+        nodes_top_to_bottom: &[LayerTreeNode],
+        to_group: bool,
+        inherited_opacity: f32,
+    ) -> bool {
+        let siblings_b2t: Vec<LayerTreeNode> =
+            nodes_top_to_bottom.iter().rev().cloned().collect();
+        let groups = group_tree_nodes_for_compositing(siblings_b2t, &self.doc.layers);
+
+        for group in &groups {
+            let Some(base_layer) = self.doc.layers.get(group.base_node.layer_index) else {
+                continue;
+            };
+            if base_layer.meta.id == self.active_id {
+                return true;
+            }
+            let base_has_active =
+                Self::subtree_contains(&group.base_node, &self.doc.layers, self.active_id);
+            let clipped_has_active = group
+                .clipped_nodes
+                .iter()
+                .any(|cn| Self::subtree_contains(cn, &self.doc.layers, self.active_id));
+
+            if !base_layer.meta.visible || base_layer.meta.opacity <= 0.001 {
+                if base_has_active || clipped_has_active {
+                    return true;
+                }
+                continue;
+            }
+
+            if base_layer.meta.layer_type.is_folder_like() && base_has_active {
+                self.collect_siblings(
+                    &group.base_node.children,
+                    to_group,
+                    inherited_opacity * base_layer.meta.opacity,
+                );
+                return true;
+            }
+
+            let has_active_clipped = clipped_has_active
+                || group.clipped_nodes.iter().any(|cn| {
+                    self.doc.layers.get(cn.layer_index).is_some_and(|l| {
+                        l.meta.visible && l.meta.opacity > 0.001
+                    })
+                });
+
+            if !has_active_clipped {
+                if base_layer.meta.layer_type == LayerType::Folder
+                    && folder_is_true_pass_through(base_layer)
+                {
+                    if self.collect_siblings(
+                        &group.base_node.children,
+                        to_group,
+                        inherited_opacity * base_layer.meta.opacity,
+                    ) {
+                        return true;
+                    }
+                } else if base_layer.meta.layer_type.is_folder_like() {
+                    if !to_group {
+                        if let Some(fmask) = self.resolve_mask(base_layer) {
+                            self.group_written = false;
+                            self.collect_siblings(&group.base_node.children, true, 1.0);
+                            let fblend = if base_layer.meta.blend_mode == BlendMode::PassThrough {
+                                BlendMode::Normal
+                            } else {
+                                base_layer.meta.blend_mode
+                            };
+                            self.emit_flush_group(
+                                fblend,
+                                base_layer.meta.opacity * inherited_opacity,
+                                fmask,
+                            );
+                        }
+                    } else {
+                        self.collect_siblings(
+                            &group.base_node.children,
+                            true,
+                            inherited_opacity * base_layer.meta.opacity,
+                        );
+                    }
+                } else {
+                    self.emit_raster(
+                        base_layer,
+                        to_group,
+                        base_layer.meta.blend_mode,
+                        base_layer.meta.opacity * inherited_opacity,
+                        false,
+                    );
+                }
+                continue;
+            }
+
+            // Clipping-mask group (`base_node` + visible `clipped_nodes`)
+            if !to_group {
+                self.group_written = false;
+                let base_blend = if base_layer.meta.layer_type.is_folder_like()
+                    && base_layer.meta.blend_mode == BlendMode::PassThrough
+                {
+                    BlendMode::Normal
+                } else {
+                    base_layer.meta.blend_mode
+                };
+                if base_layer.meta.layer_type.is_folder_like() {
+                    if let Some(fmask) = self.resolve_mask(base_layer) {
+                        self.collect_siblings(&group.base_node.children, true, 1.0);
+                        let mut hit_active = false;
+                        for cn in &group.clipped_nodes {
+                            if self.emit_clipped_subtree(cn, inherited_opacity) {
+                                hit_active = true;
+                                break;
+                            }
+                        }
+                        self.emit_flush_group(
+                            base_blend,
+                            base_layer.meta.opacity * inherited_opacity,
+                            fmask,
+                        );
+                        if hit_active {
+                            return true;
+                        }
+                    } else if clipped_has_active {
+                        return true;
+                    }
+                } else {
+                    self.emit_raster(
+                        base_layer,
+                        true,
+                        BlendMode::Normal,
+                        base_layer.meta.opacity * inherited_opacity,
+                        false,
+                    );
+                    let mut hit_active = false;
+                    for cn in &group.clipped_nodes {
+                        if self.emit_clipped_subtree(cn, inherited_opacity) {
+                            hit_active = true;
+                            break;
+                        }
+                    }
+                    self.emit_flush_group(base_blend, 1.0, (-1, 1.0));
+                    if hit_active {
+                        return true;
+                    }
+                }
+            } else {
+                // Inside an isolated folder group: emit base then clipped siblings onto `Group`
+                if base_layer.meta.layer_type.is_folder_like() {
+                    self.collect_siblings(
+                        &group.base_node.children,
+                        true,
+                        inherited_opacity * base_layer.meta.opacity,
+                    );
+                } else {
+                    self.emit_raster(
+                        base_layer,
+                        true,
+                        base_layer.meta.blend_mode,
+                        base_layer.meta.opacity * inherited_opacity,
+                        false,
+                    );
+                }
+                for cn in &group.clipped_nodes {
+                    if self.emit_clipped_subtree(cn, inherited_opacity) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 }

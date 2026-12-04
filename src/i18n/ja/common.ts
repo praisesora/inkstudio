@@ -197,7 +197,6 @@ export const JA_COMMON: TranslationDictionary = {
   'Decoration': 'デコレーション',
   'Ruler': '定規',
   'Frame': 'コマ枠',
-  'Balloon': 'フキダシ',
   'Tone': 'トーン',
   'Animation': 'アニメーション',
   'Timelapse': 'タイムラプス',

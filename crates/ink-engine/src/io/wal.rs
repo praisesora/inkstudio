@@ -4,7 +4,7 @@
 //! (zero JS serialization or IPC pixel transfers!).
 
 use crate::document::{
-    CanvasColorMode, CanvasDimensions, Document, ExpressionColor, LayerNode, LayerNodeMeta,
+    CanvasColorMode, CanvasDimensions, Document, LayerNode, LayerNodeMeta,
 };
 use crate::memory::ScratchBackend;
 use crate::tiles::{
@@ -346,11 +346,7 @@ pub fn replay_recovery_into_document(
 
     let mut grids_by_layer: HashMap<String, SparseLayerGrid> = HashMap::new();
     for l in &manifest.layers {
-        let fmt = l
-            .expression_color
-            .map(ExpressionColor::to_tile_format)
-            .unwrap_or(TileFormat::Color32Bit);
-        let mut g = SparseLayerGrid::new(fmt);
+        let mut g = SparseLayerGrid::new(TileFormat::Color32Bit);
         if l.has_mask {
             g.init_mask(255);
         }
@@ -436,13 +432,9 @@ pub fn replay_recovery_into_document(
     let nodes: Vec<LayerNode> = current_layers
         .into_iter()
         .map(|meta| {
-            let fmt = meta
-                .expression_color
-                .map(ExpressionColor::to_tile_format)
-                .unwrap_or(TileFormat::Color32Bit);
             let mut grid = grids_by_layer
                 .remove(&meta.id)
-                .unwrap_or_else(|| SparseLayerGrid::new(fmt));
+                .unwrap_or_else(|| SparseLayerGrid::new(TileFormat::Color32Bit));
             if meta.has_mask && !grid.has_mask {
                 grid.init_mask(255);
             }

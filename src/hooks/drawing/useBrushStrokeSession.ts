@@ -12,11 +12,15 @@ import {
 } from '../../types/editor';
 import { PerspectiveRuler, StraightRuler, ConstraintAxis } from '../../types/perspective';
 import { QuickShapePreviewState } from '../../utils/quickShapeEngine';
-import { useToolStore, uiStoreActions } from '../../stores';
+import { useToolStore, useUiStore, uiStoreActions } from '../../stores';
 import { multiplayerService } from '../../services/multiplayerService';
 import { recoveryService } from '../../services/recoveryService';
 import { artworkTimeTracker } from '../../utils/artworkTimeTracker';
 import { screenToCanvas } from '../../utils/canvasUtils';
+import {
+  evaluatePenPressureCurve,
+  resolveEffectiveBrushPressureCurve,
+} from '../../utils/pressureCurve';
 import { enforceColorMode } from '../../utils/colorUtils';
 import { subscribeNativeStrokeCommitted } from '../../utils/nativeEngineBridge';
 import { commitVectorStrokeOrErase } from './useVectorDrawing';
@@ -204,17 +208,32 @@ export function useBrushStrokeSession(
           )
         : { x: e.clientX, y: e.clientY };
       const bs = getBrushSettings();
-      const pressure =
+      const rawPressure =
         e.pointerType === 'mouse' ? 0.8 : Math.max(0.02, Math.min(1, e.pressure || 0.5));
+      const globalCurve = useUiStore.getState().appSettings.pressureCurve;
+      const mappedPressure =
+        bs.usePressure !== false
+          ? evaluatePenPressureCurve(
+              rawPressure,
+              {
+                pressureCurve: resolveEffectiveBrushPressureCurve(bs),
+                pressureCurveGamma: bs.pressureCurveGamma,
+                pressureInputMin: bs.pressureInputMin,
+                pressureInputMax: bs.pressureInputMax,
+                ignoreGlobalPressureCurve: bs.ignoreGlobalPressureCurve,
+              },
+              globalCurve
+            )
+          : rawPressure;
       const minF = bs.minSizeFactor ?? 0.1;
       const width =
         bs.usePressure !== false
-          ? Math.max(0.5, (bs.size || 10) * (minF + (1 - minF) * pressure))
+          ? Math.max(0.5, (bs.size || 10) * (minF + (1 - minF) * mappedPressure))
           : Math.max(0.5, bs.size || 10);
       return {
         x: pos.x,
         y: pos.y,
-        pressure,
+        pressure: mappedPressure,
         width,
         tiltX: e.tiltX ?? 0,
         tiltY: e.tiltY ?? 0,

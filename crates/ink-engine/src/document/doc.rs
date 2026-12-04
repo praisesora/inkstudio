@@ -13,8 +13,8 @@ use crate::io::compositor_cpu;
 use crate::io::png_codec;
 use crate::memory::ScratchBackend;
 use crate::tiles::{
-    parse_hex_rgba8, CowTileDelta, RectI32, SparseLayerGrid, TileCoord, TileData, TileFormat,
-    TileKind,
+    convert_tile_bytes, is_raw_empty, parse_hex_rgba8, CowTileDelta, RectI32, SparseLayerGrid,
+    TileCoord, TileData, TileFormat, TileKind, BYTES_32BIT, BYTES_R16F,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -91,10 +91,7 @@ impl Document {
             CanvasColorMode::Grayscale => ExpressionColor::Gray,
             CanvasColorMode::Color => ExpressionColor::Color,
         };
-        let top_fmt = match color_mode {
-            CanvasColorMode::Monochrome => TileFormat::Monochrome1Bit,
-            _ => TileFormat::Color32Bit,
-        };
+        let top_fmt = TileFormat::Color32Bit;
 
         let mut top_meta = LayerNodeMeta::new_raster(&top_id, "Layer 1");
         top_meta.tone_frequency = Some(default_tone_frequency.clamp(20.0, 85.0));
@@ -356,11 +353,7 @@ impl Document {
             self.layers.iter().map(|l| l.meta.clone()).collect();
         let before_active = self.active_layer_id.clone();
 
-        let fmt = match layer_meta.expression_color {
-            Some(ExpressionColor::Monochrome) => TileFormat::Monochrome1Bit,
-            Some(ExpressionColor::Gray) => TileFormat::Grayscale8Bit,
-            _ => TileFormat::Color32Bit,
-        };
+        let fmt = TileFormat::Color32Bit;
         let id = layer_meta.id.clone();
         let node = LayerNode::new(layer_meta.clone(), fmt);
 
@@ -502,7 +495,7 @@ impl Document {
         &mut self,
         layer_id: &str,
         patch: LayerPropsPatch,
-        scratch: Option<&dyn ScratchBackend>,
+        _scratch: Option<&dyn ScratchBackend>,
     ) -> Result<LayerNodeMeta, String> {
         let before_layers: Vec<LayerNodeMeta> =
             self.layers.iter().map(|l| l.meta.clone()).collect();
@@ -628,10 +621,6 @@ impl Document {
             node.meta.text_data = Some(v);
             visual_changed = true;
         }
-        if let Some(v) = patch.balloon_data {
-            node.meta.balloon_data = Some(v);
-            visual_changed = true;
-        }
         if let Some(v) = patch.vector_strokes {
             node.meta.vector_strokes = Some(v);
             visual_changed = true;
@@ -640,18 +629,13 @@ impl Document {
             node.meta.impasto_light = Some(light);
             visual_changed = true;
         }
-        let mut before_grids = Vec::new();
-        let mut after_grids = Vec::new();
+        let before_grids = Vec::new();
+        let after_grids = Vec::new();
         if let Some(expr) = patch.expression_color {
+            // Keep raster tiles in lossless Color32Bit RGBA8 and evaluate expression_color
+            // non-destructively on the GPU (matching CSP so switching Gray/Monochrome never
+            // destroys black ink, white ink, or anti-aliased alpha until explicitly baked).
             node.meta.expression_color = Some(expr);
-            let target_fmt = expr.to_tile_format();
-            if node.grid.format != target_fmt && node.meta.layer_type.has_tiles() {
-                before_grids.push((layer_id.to_string(), node.grid.clone_cow()));
-                let threshold = node.meta.mono_threshold.unwrap_or(128);
-                node.grid
-                    .convert_format(target_fmt, threshold, true, scratch)?;
-                after_grids.push((layer_id.to_string(), node.grid.clone_cow()));
-            }
             visual_changed = true;
         }
 
@@ -748,11 +732,7 @@ impl Document {
         self.layers = incoming_layers
             .into_iter()
             .map(|meta| {
-                let fmt = match meta.expression_color {
-                    Some(ExpressionColor::Monochrome) => TileFormat::Monochrome1Bit,
-                    Some(ExpressionColor::Gray) => TileFormat::Grayscale8Bit,
-                    _ => TileFormat::Color32Bit,
-                };
+                let fmt = TileFormat::Color32Bit;
                 let mut grid = existing_grids
                     .remove(&meta.id)
                     .unwrap_or_else(|| SparseLayerGrid::new(fmt));
@@ -931,8 +911,56 @@ impl Document {
         Ok(updated)
     }
 
-    /// Merges `src_layer_id` down onto the nearest raster layer below it in Rust,
-    /// recording atomic CoW undo deltas for both removed and destination layers.
+    fn write_rgba8_tile_to_grid(
+        grid: &mut SparseLayerGrid,
+        coord: TileCoord,
+        rgba8: Vec<u8>,
+        mono_threshold: u8,
+    ) {
+        let raw = if grid.format == TileFormat::Color32Bit {
+            rgba8
+        } else {
+            convert_tile_bytes(
+                &rgba8,
+                TileFormat::Color32Bit,
+                grid.format,
+                mono_threshold,
+                false,
+            )
+        };
+        if is_raw_empty(grid.format, &raw) {
+            grid.remove_tile(coord);
+        } else {
+            grid.set_tile(
+                coord,
+                Arc::new(TileData::from_raw_auto_compact(
+                    grid.format,
+                    TileKind::Raster,
+                    raw,
+                )),
+            );
+        }
+    }
+
+    fn write_impasto_tile_to_grid(grid: &mut SparseLayerGrid, coord: TileCoord, r16f: Vec<u8>) {
+        if is_raw_empty(TileFormat::Height16Float, &r16f) {
+            grid.remove_impasto_tile(coord);
+        } else {
+            grid.set_impasto_tile(
+                coord,
+                Arc::new(TileData::from_raw_auto_compact(
+                    TileFormat::Height16Float,
+                    TileKind::ImpastoHeight,
+                    r16f,
+                )),
+            );
+        }
+    }
+
+    /// Merges `src_layer_id` down onto the nearest raster layer below it in Rust using
+    /// sparse tile-chunked compositing (zero full-canvas RGBA8 allocation), preserving
+    /// clipping masks, layer masks, layer color tint, adjustment layers, and impasto heightfields,
+    /// while recording atomic CoW undo deltas for both removed and destination layers.
     pub fn merge_down(
         &mut self,
         src_layer_id: &str,
@@ -941,7 +969,8 @@ impl Document {
         let Some(src_idx) = self.layer_index(src_layer_id) else {
             return Err(format!("Layer not found: {src_layer_id}"));
         };
-        if self.layers[src_idx].meta.layer_type != LayerType::Raster
+        let src_type = self.layers[src_idx].meta.layer_type;
+        if (!matches!(src_type, LayerType::Raster | LayerType::Adjustment))
             || self.layers[src_idx].meta.locked
         {
             return Err("Source layer cannot be merged down".to_string());
@@ -960,38 +989,177 @@ impl Document {
         let src_id = self.layers[src_idx].meta.id.clone();
         let dst_id = self.layers[dst_idx].meta.id.clone();
         let src_before_grid = (src_id.clone(), self.layers[src_idx].grid.clone_cow());
-        let dst_before_snap = self.layers[dst_idx].grid.snapshot_all_cow(TileKind::Raster);
-
-        let w = self.dimensions.width;
-        let h = self.dimensions.height;
-        let rect = RectI32::new(0, 0, w, h);
+        let dst_before_raster = self.layers[dst_idx].grid.snapshot_all_cow(TileKind::Raster);
+        let dst_before_impasto = self.layers[dst_idx]
+            .grid
+            .snapshot_all_cow(TileKind::ImpastoHeight);
 
         let src_visible = self.layers[src_idx].meta.visible;
         let src_opacity = self.layers[src_idx].meta.opacity.clamp(0.0, 1.0);
-        if src_visible && src_opacity > 0.001 && !self.layers[src_idx].grid.tiles.is_empty() {
-            let mut src_rgba = self.layers[src_idx].grid.read_rgba8_rect(rect, false, scratch)?;
-            if self.layers[src_idx].grid.has_mask
-                && self.layers[src_idx].meta.mask_enabled.unwrap_or(true)
+        let blend_mode = self.layers[src_idx].meta.blend_mode;
+        let dst_thresh = self.layers[dst_idx].meta.mono_threshold.unwrap_or(128);
+
+        if src_visible && src_opacity > 0.001 {
+            if src_type == LayerType::Adjustment {
+                if let Some(adj) =
+                    compositor_cpu::CompiledAdjustment::from_meta(&self.layers[src_idx].meta)
+                {
+                    let dst_coords: Vec<TileCoord> =
+                        self.layers[dst_idx].grid.tiles.keys().copied().collect();
+                    for coord in dst_coords {
+                        let Some(mut dst_rgba) = compositor_cpu::read_layer_tile_rgba8(
+                            &self.layers[dst_idx],
+                            coord,
+                            scratch,
+                        )?
+                        else {
+                            continue;
+                        };
+                        let mask = compositor_cpu::read_layer_mask_tile_8bit(
+                            &self.layers[src_idx],
+                            coord,
+                            scratch,
+                        )?;
+                        adj.apply_to_tile(
+                            &mut dst_rgba,
+                            src_opacity,
+                            blend_mode,
+                            mask.as_deref(),
+                            None,
+                        );
+                        Self::write_rgba8_tile_to_grid(
+                            &mut self.layers[dst_idx].grid,
+                            coord,
+                            dst_rgba,
+                            dst_thresh,
+                        );
+                    }
+                }
+            } else if !self.layers[src_idx].grid.tiles.is_empty()
+                || !self.layers[src_idx].grid.impasto_tiles.is_empty()
             {
-                let mask = self.layers[src_idx].grid.read_mask8_rect(rect, scratch)?;
-                for (px, &m) in src_rgba.chunks_exact_mut(4).zip(mask.iter()) {
-                    px[3] = ((u32::from(px[3]) * u32::from(m) + 127) / 255) as u8;
+                let clip_to_dst = self.layers[src_idx].meta.clipped.unwrap_or(false)
+                    && !self.layers[dst_idx].meta.clipped.unwrap_or(false);
+                let src_tint = compositor_cpu::extract_layer_tint(&self.layers[src_idx]);
+                let src_impasto_light = self.layers[src_idx].meta.impasto_light;
+                let src_has_impasto = !self.layers[src_idx].grid.impasto_tiles.is_empty();
+
+                let mut candidate_coords: HashSet<TileCoord> = self.layers[src_idx]
+                    .grid
+                    .tiles
+                    .keys()
+                    .copied()
+                    .collect();
+                candidate_coords.extend(self.layers[src_idx].grid.impasto_tiles.keys().copied());
+
+                for coord in candidate_coords {
+                    if clip_to_dst && !self.layers[dst_idx].grid.tiles.contains_key(&coord) {
+                        continue;
+                    }
+                    let mut src_rgba = compositor_cpu::read_layer_tile_rgba8(
+                        &self.layers[src_idx],
+                        coord,
+                        scratch,
+                    )?;
+                    let mut dst_rgba = compositor_cpu::read_layer_tile_rgba8(
+                        &self.layers[dst_idx],
+                        coord,
+                        scratch,
+                    )?
+                    .unwrap_or_else(|| vec![0u8; BYTES_32BIT]);
+
+                    if let Some(ref mut s) = src_rgba {
+                        if let Some(tint) = src_tint {
+                            compositor_cpu::apply_layer_color_tint_tile(s, tint);
+                        }
+                        if let Some(mask) = compositor_cpu::read_layer_mask_tile_8bit(
+                            &self.layers[src_idx],
+                            coord,
+                            scratch,
+                        )? {
+                            for (px, &m) in s.as_chunks_mut::<4>().0.iter_mut().zip(mask.iter()) {
+                                px[3] = ((u32::from(px[3]) * u32::from(m) + 127) / 255) as u8;
+                            }
+                        }
+                        if clip_to_dst {
+                            // True Porter-Duff source-atop: preserves semi-transparent dst alpha
+                            // without bloating alpha or washing out clipped RGB (matching GPU compositor).
+                            compositor_cpu::blend_rgba8_atop(
+                                &mut dst_rgba,
+                                s,
+                                src_opacity,
+                                blend_mode,
+                            );
+                            // Modulate s[3] by dst alpha AFTER color blending so clipped-out
+                            // impasto heightfield pixels stay 0 without corrupting color blend!
+                            for (spx, dpx) in s
+                                .as_chunks_mut::<4>()
+                                .0
+                                .iter_mut()
+                                .zip(dst_rgba.as_chunks::<4>().0.iter())
+                            {
+                                spx[3] = ((u32::from(spx[3]) * u32::from(dpx[3]) + 127) / 255) as u8;
+                            }
+                        } else {
+                            compositor_cpu::blend_rgba8_over(
+                                &mut dst_rgba,
+                                s,
+                                src_opacity,
+                                blend_mode,
+                            );
+                        }
+                        Self::write_rgba8_tile_to_grid(
+                            &mut self.layers[dst_idx].grid,
+                            coord,
+                            dst_rgba,
+                            dst_thresh,
+                        );
+                    }
+
+                    if let Some(src_imp) = compositor_cpu::read_layer_impasto_tile_r16f(
+                        &self.layers[src_idx],
+                        coord,
+                        scratch,
+                    )? {
+                        let mut dst_imp = compositor_cpu::read_layer_impasto_tile_r16f(
+                            &self.layers[dst_idx],
+                            coord,
+                            scratch,
+                        )?
+                        .unwrap_or_else(|| vec![0u8; BYTES_R16F]);
+                        compositor_cpu::blend_impasto_height_tile(
+                            &mut dst_imp,
+                            &src_imp,
+                            src_rgba.as_deref(),
+                            src_opacity,
+                        );
+                        Self::write_impasto_tile_to_grid(
+                            &mut self.layers[dst_idx].grid,
+                            coord,
+                            dst_imp,
+                        );
+                    }
+                }
+
+                if src_has_impasto
+                    && self.layers[dst_idx].meta.impasto_light.is_none()
+                    && src_impasto_light.is_some()
+                {
+                    self.layers[dst_idx].meta.impasto_light = src_impasto_light;
                 }
             }
-            let mut dst_rgba = self.layers[dst_idx].grid.read_rgba8_rect(rect, false, scratch)?;
-            let blend_mode = self.layers[src_idx].meta.blend_mode;
-            compositor_cpu::blend_rgba8_over(&mut dst_rgba, &src_rgba, src_opacity, blend_mode);
-            let thresh = self.layers[dst_idx].meta.mono_threshold.unwrap_or(128);
-            self.layers[dst_idx]
-                .grid
-                .write_rgba8_rect(&dst_rgba, rect, thresh, scratch)?;
         }
 
-        let dst_deltas = self.layers[dst_idx].grid.diff_from_full_snapshot(
+        let mut dst_deltas = self.layers[dst_idx].grid.diff_from_full_snapshot(
             &dst_id,
             TileKind::Raster,
-            &dst_before_snap,
+            &dst_before_raster,
         );
+        dst_deltas.extend(self.layers[dst_idx].grid.diff_from_full_snapshot(
+            &dst_id,
+            TileKind::ImpastoHeight,
+            &dst_before_impasto,
+        ));
 
         self.layers.remove(src_idx);
         self.active_layer_id = Some(dst_id.clone());
@@ -1012,7 +1180,9 @@ impl Document {
     }
 
     /// Flattens a folder layer and all of its descendants into a single raster layer in-place
-    /// with an atomic CoW undo step.
+    /// using sparse tile-chunked compositing (zero full-canvas RGBA8 allocation), preserving
+    /// clipping masks, layer masks, nested subfolder masks, layer color tint, adjustment layers,
+    /// and impasto heightfields with an atomic CoW undo step.
     pub fn merge_folder(
         &mut self,
         folder_id: &str,
@@ -1052,22 +1222,36 @@ impl Document {
         }
 
         let folder_meta = self.layers[folder_idx].meta.clone();
-        let w = self.dimensions.width;
-        let h = self.dimensions.height;
-        let rect = RectI32::new(0, 0, w, h);
 
-        // Composite visible descendant raster layers bottom-to-top (honoring nested subfolder visibility & opacity)
-        let mut merged_rgba = vec![0u8; (w as usize) * (h as usize) * 4];
-        for layer in self.layers.iter().rev() {
-            if !to_remove.contains(&layer.meta.id)
-                || layer.meta.id == folder_id
-                || !layer.meta.layer_type.has_tiles()
-                || !layer.meta.visible
-            {
+        struct MergeChildPlan {
+            layer_idx: usize,
+            sub_opacity: f32,
+            is_adjustment: bool,
+            clipped: bool,
+            tint: Option<([u8; 4], [u8; 4])>,
+            adjustment: Option<compositor_cpu::CompiledAdjustment>,
+            ancestor_mask_indices: Vec<usize>,
+        }
+
+        // Collect visible active descendants bottom-to-top and union all populated TileCoords.
+        let mut child_plans: Vec<MergeChildPlan> = Vec::new();
+        let mut populated_coords: HashSet<TileCoord> = HashSet::new();
+        let mut merged_impasto_light = None;
+
+        for (idx, layer) in self.layers.iter().enumerate().rev() {
+            if !to_remove.contains(&layer.meta.id) || layer.meta.id == folder_id {
+                continue;
+            }
+            let is_adjustment = layer.meta.layer_type == LayerType::Adjustment;
+            if !layer.meta.layer_type.has_tiles() && !is_adjustment {
+                continue;
+            }
+            if !layer.meta.visible {
                 continue;
             }
             let mut sub_visible = true;
             let mut sub_opacity = layer.meta.opacity.clamp(0.0, 1.0);
+            let mut ancestor_mask_indices = Vec::new();
             let mut cur_parent = layer.meta.parent_id.as_deref();
             let mut depth = 0usize;
             while let Some(pid) = cur_parent {
@@ -1075,33 +1259,221 @@ impl Document {
                     break;
                 }
                 depth += 1;
-                if let Some(pnode) = self.layer(pid) {
+                if let Some(pidx) = self.layer_index(pid) {
+                    let pnode = &self.layers[pidx];
                     if !pnode.meta.visible {
                         sub_visible = false;
                         break;
                     }
                     sub_opacity *= pnode.meta.opacity.clamp(0.0, 1.0);
+                    if pnode.grid.has_mask && pnode.meta.mask_enabled.unwrap_or(true) {
+                        ancestor_mask_indices.push(pidx);
+                    }
                     cur_parent = pnode.meta.parent_id.as_deref();
                 } else {
                     break;
                 }
             }
-            if !sub_visible || sub_opacity <= 0.001 || layer.grid.tiles.is_empty() {
+            if !sub_visible || sub_opacity <= 0.001 {
                 continue;
             }
-            let mut src_rgba = layer.grid.read_rgba8_rect(rect, false, scratch)?;
-            if layer.grid.has_mask && layer.meta.mask_enabled.unwrap_or(true) {
-                let mask = layer.grid.read_mask8_rect(rect, scratch)?;
-                for (px, &m) in src_rgba.chunks_exact_mut(4).zip(mask.iter()) {
-                    px[3] = ((u32::from(px[3]) * u32::from(m) + 127) / 255) as u8;
+
+            let adjustment = if is_adjustment {
+                compositor_cpu::CompiledAdjustment::from_meta(&layer.meta)
+            } else {
+                None
+            };
+            if is_adjustment && adjustment.is_none() {
+                continue;
+            }
+
+            if !is_adjustment {
+                populated_coords.extend(layer.grid.tiles.keys().copied());
+                populated_coords.extend(layer.grid.impasto_tiles.keys().copied());
+                if !layer.grid.impasto_tiles.is_empty() && layer.meta.impasto_light.is_some() {
+                    // Bottom-to-top iteration: overwrite so topmost impasto layer wins.
+                    merged_impasto_light = layer.meta.impasto_light;
                 }
             }
-            compositor_cpu::blend_rgba8_over(&mut merged_rgba, &src_rgba, sub_opacity, layer.meta.blend_mode);
+
+            child_plans.push(MergeChildPlan {
+                layer_idx: idx,
+                sub_opacity,
+                is_adjustment,
+                clipped: layer.meta.clipped.unwrap_or(false),
+                tint: compositor_cpu::extract_layer_tint(layer),
+                adjustment,
+                ancestor_mask_indices,
+            });
+        }
+
+        // Sparse tile-by-tile compositing over ONLY populated TileCoords
+        let mut new_grid = SparseLayerGrid::new(TileFormat::Color32Bit);
+        let mut sorted_coords: Vec<TileCoord> = populated_coords.into_iter().collect();
+        sorted_coords.sort();
+
+        for coord in sorted_coords {
+            let mut merged_rgba = vec![0u8; BYTES_32BIT];
+            let mut merged_impasto: Option<Vec<u8>> = None;
+
+            let read_combined_mask = |plan: &MergeChildPlan| -> Result<Option<Vec<u8>>, String> {
+                let layer = &self.layers[plan.layer_idx];
+                let mut combined_mask =
+                    compositor_cpu::read_layer_mask_tile_8bit(layer, coord, scratch)?;
+                for &anc_idx in &plan.ancestor_mask_indices {
+                    if let Some(anc_m) = compositor_cpu::read_layer_mask_tile_8bit(
+                        &self.layers[anc_idx],
+                        coord,
+                        scratch,
+                    )? {
+                        match combined_mask {
+                            Some(ref mut cur) => {
+                                for (c, &a) in cur.iter_mut().zip(anc_m.iter()) {
+                                    *c = ((u32::from(*c) * u32::from(a) + 127) / 255) as u8;
+                                }
+                            }
+                            None => combined_mask = Some(anc_m),
+                        }
+                    }
+                }
+                Ok(combined_mask)
+            };
+
+            let mut idx = 0usize;
+            while idx < child_plans.len() {
+                let plan = &child_plans[idx];
+                // Skip orphan clipped layers with no preceding unclipped base
+                if plan.clipped {
+                    idx += 1;
+                    continue;
+                }
+
+                let layer = &self.layers[plan.layer_idx];
+                let combined_mask = read_combined_mask(plan)?;
+
+                if plan.is_adjustment {
+                    if let Some(ref adj) = plan.adjustment {
+                        adj.apply_to_tile(
+                            &mut merged_rgba,
+                            plan.sub_opacity,
+                            layer.meta.blend_mode,
+                            combined_mask.as_deref(),
+                            None,
+                        );
+                    }
+                    idx += 1;
+                    continue;
+                }
+
+                // Group this unclipped base with any contiguous clipped descendants right above it
+                let mut chain_end = idx + 1;
+                while chain_end < child_plans.len() && child_plans[chain_end].clipped {
+                    chain_end += 1;
+                }
+
+                let src_rgba_opt = compositor_cpu::read_layer_tile_rgba8(layer, coord, scratch)?;
+                let Some(mut base_rgba) = src_rgba_opt else {
+                    idx = chain_end;
+                    continue;
+                };
+
+                if let Some(tint) = plan.tint {
+                    compositor_cpu::apply_layer_color_tint_tile(&mut base_rgba, tint);
+                }
+                if let Some(ref mask) = combined_mask {
+                    for (px, &m) in base_rgba.as_chunks_mut::<4>().0.iter_mut().zip(mask.iter()) {
+                        px[3] = ((u32::from(px[3]) * u32::from(m) + 127) / 255) as u8;
+                    }
+                }
+
+                if let Some(src_imp) =
+                    compositor_cpu::read_layer_impasto_tile_r16f(layer, coord, scratch)?
+                {
+                    let dst_imp = merged_impasto.get_or_insert_with(|| vec![0u8; BYTES_R16F]);
+                    compositor_cpu::blend_impasto_height_tile(
+                        dst_imp,
+                        &src_imp,
+                        Some(&base_rgba),
+                        plan.sub_opacity,
+                    );
+                }
+
+                // When clipped children follow this base, composite them onto isolated `base_rgba`
+                // with true `source-atop` (matching GPU `compositor/renderer.rs:4680`) so semi-
+                // transparent base alpha never bloats and clipped color never washes out!
+                for clip_plan in &child_plans[idx + 1..chain_end] {
+                    let clip_layer = &self.layers[clip_plan.layer_idx];
+                    let clip_mask = read_combined_mask(clip_plan)?;
+                    if clip_plan.is_adjustment {
+                        if let Some(ref adj) = clip_plan.adjustment {
+                            adj.apply_to_tile(
+                                &mut base_rgba,
+                                clip_plan.sub_opacity,
+                                clip_layer.meta.blend_mode,
+                                clip_mask.as_deref(),
+                                None,
+                            );
+                        }
+                        continue;
+                    }
+                    let Some(mut clip_rgba) =
+                        compositor_cpu::read_layer_tile_rgba8(clip_layer, coord, scratch)?
+                    else {
+                        continue;
+                    };
+                    if let Some(tint) = clip_plan.tint {
+                        compositor_cpu::apply_layer_color_tint_tile(&mut clip_rgba, tint);
+                    }
+                    if let Some(ref mask) = clip_mask {
+                        for (px, &m) in clip_rgba.as_chunks_mut::<4>().0.iter_mut().zip(mask.iter())
+                        {
+                            px[3] = ((u32::from(px[3]) * u32::from(m) + 127) / 255) as u8;
+                        }
+                    }
+                    compositor_cpu::blend_rgba8_atop(
+                        &mut base_rgba,
+                        &clip_rgba,
+                        clip_plan.sub_opacity,
+                        clip_layer.meta.blend_mode,
+                    );
+                    if let Some(src_imp) =
+                        compositor_cpu::read_layer_impasto_tile_r16f(clip_layer, coord, scratch)?
+                    {
+                        // Modulate clipped impasto by base alpha after color blending
+                        for (cpx, bpx) in clip_rgba
+                            .as_chunks_mut::<4>()
+                            .0
+                            .iter_mut()
+                            .zip(base_rgba.as_chunks::<4>().0.iter())
+                        {
+                            cpx[3] = ((u32::from(cpx[3]) * u32::from(bpx[3]) + 127) / 255) as u8;
+                        }
+                        let dst_imp = merged_impasto.get_or_insert_with(|| vec![0u8; BYTES_R16F]);
+                        compositor_cpu::blend_impasto_height_tile(
+                            dst_imp,
+                            &src_imp,
+                            Some(&clip_rgba),
+                            clip_plan.sub_opacity * plan.sub_opacity,
+                        );
+                    }
+                }
+
+                compositor_cpu::blend_rgba8_over(
+                    &mut merged_rgba,
+                    &base_rgba,
+                    plan.sub_opacity,
+                    layer.meta.blend_mode,
+                );
+                idx = chain_end;
+            }
+
+            Self::write_rgba8_tile_to_grid(&mut new_grid, coord, merged_rgba, 128);
+            if let Some(imp) = merged_impasto {
+                Self::write_impasto_tile_to_grid(&mut new_grid, coord, imp);
+            }
         }
 
         // Preserve folder mask if present
-        let mut new_grid = SparseLayerGrid::new(TileFormat::Color32Bit);
-        new_grid.write_rgba8_rect(&merged_rgba, rect, 128, scratch)?;
         if self.layers[folder_idx].grid.has_mask {
             new_grid.has_mask = true;
             new_grid.mask_default_value = self.layers[folder_idx].grid.mask_default_value;
@@ -1123,6 +1495,9 @@ impl Document {
         new_meta.has_mask = folder_meta.has_mask;
         new_meta.mask_enabled = folder_meta.mask_enabled;
         new_meta.mask_linked = folder_meta.mask_linked;
+        if !new_grid.impasto_tiles.is_empty() {
+            new_meta.impasto_light = merged_impasto_light;
+        }
 
         let mut removed_grids = Vec::new();
         for l in &self.layers {
@@ -1571,11 +1946,7 @@ impl Document {
                     } else if let Some(existing) = existing_grids.remove(&meta.id) {
                         existing
                     } else {
-                        let fmt = meta
-                            .expression_color
-                            .map(|e| e.to_tile_format())
-                            .unwrap_or(TileFormat::Color32Bit);
-                        SparseLayerGrid::new(fmt)
+                        SparseLayerGrid::new(TileFormat::Color32Bit)
                     };
                     changed_layer_ids.insert(meta.id.clone());
                     LayerNode {

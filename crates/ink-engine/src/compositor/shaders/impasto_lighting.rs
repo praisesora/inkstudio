@@ -266,7 +266,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
     let imp_gloss = clamp(u.params0.y, 0.0, 1.5);
     let imp_contrast = clamp(u.params0.z, 0.0, 3.0);
-    let zoom_scale = clamp(u.params0.w, 0.25, 4.0);
+    let zoom_scale = clamp(u.params0.w, 0.25, 32.0);
 
     let tex_dims = max(vec2<f32>(1.0), vec2<f32>(textureDimensions(height_tex)));
     let inv_tex = vec2<f32>(1.0) / tex_dims;
@@ -352,25 +352,31 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         rgb = clamp(vec3<f32>(base_lum) + (rgb - vec3<f32>(base_lum)) * (1.0 + shadow_amt * 0.35), vec3<f32>(0.0), vec3<f32>(1.0));
     }
 
-    // Oil sheen: specular only where there is real paint body and the surface is lit
+    // Matte-satin to wet oil sheen: scales cleanly to zero at matte gloss=0 (no plastic spikes
+    // on matte gouache/alla-prima oil), stays velvety satin in 0.15..0.38, and adds crisp
+    // wet linseed catchlights only at higher gloss!
     let h_vec = normalize(l + vec3<f32>(0.0, 0.0, 1.0));
     let n_dot_h = max(dot(n, h_vec), 0.0);
     let body = smoothstep(0.02, 0.30, h_c_px / max(depth_px, 0.001) + 0.08) * smoothstep(0.05, 0.6, alpha_in);
     let lit_vis = (1.0 - shadow * 0.9) * smoothstep(-0.05, 0.25, n_dot_l);
-    let satin_exp = 10.0 + imp_gloss * 14.0;
-    let gloss_exp = 34.0 + imp_gloss * 70.0;
-    let satin = pow(n_dot_h, satin_exp) * (0.06 + imp_gloss * 0.20);
-    let catch_light = pow(n_dot_h, gloss_exp) * (0.22 + imp_gloss * 0.85);
-    // Flat paint facing the viewer shows only a faint satin haze; crests catch crisp highlights
-    let flat_h = pow(h_vec.z, satin_exp) * (0.06 + imp_gloss * 0.20);
+    let gloss_norm = clamp(imp_gloss, 0.0, 1.5);
+    let satin_exp = 8.0 + gloss_norm * 12.0;
+    let gloss_exp = 24.0 + gloss_norm * 42.0;
+    let satin_amp = smoothstep(0.02, 0.45, gloss_norm) * (0.04 + gloss_norm * 0.16);
+    let wet_amp = pow(clamp(gloss_norm, 0.0, 1.3), 1.85) * 0.92;
+    let satin = pow(n_dot_h, satin_exp) * satin_amp;
+    let catch_light = pow(n_dot_h, gloss_exp) * wet_amp;
+    // Flat paint facing the viewer shows only a faint satin haze; crests catch subtle highlights
+    let flat_h = pow(h_vec.z, satin_exp) * satin_amp;
     let spec = max(0.0, satin - flat_h * 0.85 + catch_light) * body * lit_vis * min(1.0, 0.45 + imp_depth * 0.65);
 
     // Lit flanks of saturated paint cannot brighten by scaling alone (channels clip): real paint
     // turned toward the light reads lighter and slightly toward the light's color.
     let lift = max(shade - 1.0, 0.0);
     let warm_tint = vec3<f32>(1.0, 0.985, 0.955);
+    let spec_tint = mix(rgb, warm_tint, 0.84);
     let diffuse = rgb * shade + (warm_tint - rgb) * clamp(lift * 0.38, 0.0, 0.35);
-    var lit = clamp(diffuse + warm_tint * spec, vec3<f32>(0.0), vec3<f32>(1.0));
+    var lit = clamp(diffuse + spec_tint * spec, vec3<f32>(0.0), vec3<f32>(1.0));
     var out_a = alpha_in;
 
     // Drop shadow under thin / semi-transparent paint edges next to thick ridges

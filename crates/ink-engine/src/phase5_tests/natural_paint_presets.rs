@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 
 /// Built-in Natural Paint preset ids (must match `presetBrushes.ts`).
-pub(super) const NATURAL_PAINT_PRESET_IDS: [&str; 13] = [
+pub(super) const NATURAL_PAINT_PRESET_IDS: [&str; 14] = [
     "impasto-bristle-oil",
     "wet-mixing-filbert",
     "dry-bristle-rake",
@@ -33,6 +33,7 @@ pub(super) const NATURAL_PAINT_PRESET_IDS: [&str; 13] = [
     "splayed-fan-foliage",
     "sumi-ink-wash-natural",
     "matte-casein-tempera",
+    "gilded-trowel-knife",
 ];
 
 #[allow(clippy::too_many_arguments)]
@@ -232,6 +233,20 @@ pub(super) fn natural_preset(id: &str, fg: [f32; 3]) -> NativeBrushConfig {
             impasto(true, 0.24, 0.36, 0.02, 0.34, 225.0, 42.0),
             "gesso-board", 0.36, "compare", 0.9, 20.0,
         ),
+        "gilded-trowel-knife" => {
+            let mut v = preset_json(
+                id, 46.0, 0.34, 0.96, 1.0, 0.98, 0.045, 1.25, "bristle-hybrid",
+                bristle("custom", 14, 0.06, 0.95, 0.62, 0.12, 0.16, 0.88),
+                "impasto_mix", 0.88, 0.98, 0.68,
+                natural(0.90, 0.88, 0.28, 0.58, 0.76, 0.55, 0.34, 0.0),
+                impasto(true, 0.86, 0.26, 0.74, 0.82, 225.0, 32.0),
+                "linen-canvas", 0.34, "compare", 0.85, 22.0,
+            );
+            v["sharpCorners"] = json!(true);
+            v["customTipAngleDynamics"] = json!("direction");
+            v["tipKey"] = json!("tip:gilded-trowel-knife-256");
+            v
+        }
         other => panic!("unknown natural paint preset {other}"),
     };
     if id == "palette-knife-impasto" {
@@ -400,8 +415,14 @@ fn test_np_every_builtin_preset_paints_solid_textured_strokes() {
         if *id != "oil-bristle-blender" {
             let opaque = matches!(
                 *id,
-                "impasto-bristle-oil" | "heavy-body-acrylic" | "palette-knife-impasto" | "wide-hog-flat-oil"
-                    | "velvet-gouache" | "matte-casein-tempera" | "wet-mixing-filbert"
+                "impasto-bristle-oil"
+                    | "heavy-body-acrylic"
+                    | "palette-knife-impasto"
+                    | "wide-hog-flat-oil"
+                    | "velvet-gouache"
+                    | "matte-casein-tempera"
+                    | "wet-mixing-filbert"
+                    | "gilded-trowel-knife"
             );
             if opaque {
                 assert!(cov > 0.85, "{id}: opaque body paint must cover the canvas (coverage {cov:.3})");
@@ -607,14 +628,14 @@ fn test_np_visual_preset_scenes() {
 
     // D. Every built-in Natural Paint preset: one stroke each, crossing a wet umber strip
     if want("D_") {
-        if let Some(mut renderer) = make_headless_renderer(1100, 1400, 1100, 1400) {
-            let mut doc = make_doc("np-vis-d", 1100, 1400);
+        if let Some(mut renderer) = make_headless_renderer(1100, 1500, 1100, 1500) {
+            let mut doc = make_doc("np-vis-d", 1100, 1500);
             let lid = doc.layers[0].meta.id.clone();
             let mut strip = natural_preset("wide-hog-flat-oil", [0.36, 0.22, 0.12]);
             strip.size = 120.0;
-            let pts = tablet_stroke(|t| (880.0, 40.0 + t * 1320.0), 3.0, 0.95, 0.95, 120.0);
+            let pts = tablet_stroke(|t| (880.0, 40.0 + t * 1420.0), 3.0, 0.95, 0.95, 120.0);
             paint_stroke(&mut renderer, &mut doc, &lid, &strip, &pts, 400);
-            let colors: [[f32; 3]; 13] = [
+            let colors: [[f32; 3]; 14] = [
                 [0.78, 0.12, 0.14],
                 [0.98, 0.78, 0.10],
                 [0.08, 0.24, 0.52],
@@ -628,6 +649,7 @@ fn test_np_visual_preset_scenes() {
                 [0.20, 0.52, 0.22],
                 [0.06, 0.06, 0.08],
                 [0.14, 0.42, 0.34],
+                [0.88, 0.70, 0.22],
             ];
             for (i, id) in NATURAL_PAINT_PRESET_IDS.iter().enumerate() {
                 let y = 60.0 + i as f64 * 102.0;
@@ -648,4 +670,493 @@ fn test_np_visual_preset_scenes() {
             save(&mut renderer, &doc, "D_all_presets.png");
         }
     }
+}
+
+#[test]
+fn test_all_new_and_upgraded_surfaces_are_1024_seamless_and_band_limited() {
+    use crate::brush::procedural_tips::generate_builtin_paper_texture;
+
+    let ids = [
+        "fine-cotton",
+        "rough-pastel",
+        "stipple-grain",
+        "sketch-tooth",
+        "sanded-pastel",
+        "portrait-linen",
+        "primed-panel",
+    ];
+    for id in ids {
+        let (w, h, rgba) = generate_builtin_paper_texture(id)
+            .unwrap_or_else(|| panic!("surface texture '{id}' must be built-in"));
+        assert_eq!((w, h), (1024, 1024), "{id}: must be 1024x1024 2x high-DPI");
+        assert_eq!(rgba.len(), 1024 * 1024 * 4);
+
+        let mut min_v = 255u8;
+        let mut max_v = 0u8;
+        let mut sum = 0.0f64;
+        let mut sum_sq = 0.0f64;
+        let n = (w * h) as f64;
+        for px in rgba.chunks_exact(4) {
+            let v = px[0];
+            assert_eq!(px[0], px[1], "{id}: heightfield must be grayscale");
+            assert_eq!(px[0], px[2], "{id}: heightfield must be grayscale");
+            assert_eq!(px[3], 255, "{id}: heightfield alpha must be 255");
+            min_v = min_v.min(v);
+            max_v = max_v.max(v);
+            sum += v as f64;
+            sum_sq += (v as f64) * (v as f64);
+        }
+        let mean = sum / n;
+        let std_dev = (sum_sq / n - mean * mean).max(0.0).sqrt();
+        assert!(
+            max_v.saturating_sub(min_v) >= 130,
+            "{id}: dynamic range too narrow ({min_v}..{max_v})"
+        );
+        assert!(
+            std_dev >= 16.0,
+            "{id}: texture too flat (std_dev={std_dev:.2}, mean={mean:.1})"
+        );
+        assert!(
+            (45.0..=210.0).contains(&mean),
+            "{id}: mean height out of balanced range ({mean:.1})"
+        );
+
+        // Verify seamless wrap across both X (col 0 <-> col 1023) and Y (row 0 <-> row 1023)
+        let mut seam_x = 0.0f64;
+        let mut interior_x = 0.0f64;
+        for y in 0..1024usize {
+            let left = rgba[y * 1024 * 4] as f64;
+            let right = rgba[(y * 1024 + 1023) * 4] as f64;
+            let mid0 = rgba[(y * 1024 + 511) * 4] as f64;
+            let mid1 = rgba[(y * 1024 + 512) * 4] as f64;
+            seam_x += (left - right).abs();
+            interior_x += (mid0 - mid1).abs();
+        }
+        seam_x /= 1024.0;
+        interior_x /= 1024.0;
+
+        let mut seam_y = 0.0f64;
+        let mut interior_y = 0.0f64;
+        for x in 0..1024usize {
+            let top = rgba[x * 4] as f64;
+            let bot = rgba[(1023 * 1024 + x) * 4] as f64;
+            let mid0 = rgba[(511 * 1024 + x) * 4] as f64;
+            let mid1 = rgba[(512 * 1024 + x) * 4] as f64;
+            seam_y += (top - bot).abs();
+            interior_y += (mid0 - mid1).abs();
+        }
+        seam_y /= 1024.0;
+        interior_y /= 1024.0;
+
+        assert!(
+            seam_x <= (interior_x * 1.45).max(8.0),
+            "{id}: horizontal tile seam detected (seam_x={seam_x:.2} vs interior_x={interior_x:.2})"
+        );
+        assert!(
+            seam_y <= (interior_y * 1.45).max(8.0),
+            "{id}: vertical tile seam detected (seam_y={seam_y:.2} vs interior_y={interior_y:.2})"
+        );
+        // Band-limited smoothness check: adjacent high-DPI texels must not be raw white-noise static
+        assert!(
+            interior_x < 28.0 && interior_y < 28.0,
+            "{id}: excessive per-texel white-noise static (dx={interior_x:.2}, dy={interior_y:.2})"
+        );
+    }
+}
+
+fn paint_stamp_stroke(
+    renderer: &mut GpuRenderer,
+    doc: &mut Document,
+    layer_id: &str,
+    brush: &NativeBrushConfig,
+    pts: &[StrokePoint],
+    seed: u64,
+) {
+    let metrics = renderer.resolve_brush_tip_metrics(brush);
+    let mut emitter = crate::brush::StrokeDabEmitter::new(brush.clone(), seed, metrics.0, metrics.1);
+    let segs = crate::stroke::polyline_to_bezier_segments(pts, 0.0);
+    let mut dabs = Vec::with_capacity(256);
+    emitter.emit_initial_point(&pts[0], None, 0.0, &mut dabs);
+    for seg in &segs {
+        emitter.emit_segment(seg, None, 0.0, &mut dabs);
+    }
+    renderer.begin_gpu_stroke(
+        doc.dimensions.width,
+        doc.dimensions.height,
+        false,
+        brush.clone(),
+        emitter.stroke_grain_offset,
+    );
+    let _ = renderer.stamp_gpu_stroke_dabs(&dabs, &[]);
+    let doc_id = doc.id.clone();
+    if let Some(layer) = doc.layer_mut(layer_id) {
+        let batch = renderer
+            .commit_gpu_stroke_to_layer(&doc_id, layer_id, &layer.grid, None, false, false)
+            .expect("commit stamp stroke");
+        let empty = HashMap::new();
+        let _ = layer
+            .grid
+            .apply_gpu_committed_tiles(layer_id, batch.tiles, &empty, 128);
+    }
+    renderer.clear_live_stroke();
+}
+
+fn paint_cmix_stroke(
+    renderer: &mut GpuRenderer,
+    doc: &mut Document,
+    layer_id: &str,
+    brush: &NativeBrushConfig,
+    pts: &[StrokePoint],
+    seed: u64,
+) {
+    let metrics = renderer.resolve_brush_tip_metrics(brush);
+    let mut emitter = crate::brush::StrokeDabEmitter::new(brush.clone(), seed, metrics.0, metrics.1);
+    let segs = crate::stroke::polyline_to_bezier_segments(pts, 0.0);
+    let mut dabs = Vec::with_capacity(256);
+    emitter.emit_initial_point(&pts[0], None, 0.0, &mut dabs);
+    for seg in &segs {
+        emitter.emit_segment(seg, None, 0.0, &mut dabs);
+    }
+    renderer.begin_natural_paint_stroke(
+        &doc.id,
+        layer_id,
+        doc.dimensions.width,
+        doc.dimensions.height,
+        brush.clone(),
+    );
+    renderer.set_natural_paint_stroke_rand_offset(emitter.stroke_grain_offset);
+    if let Some(layer) = doc.layer(layer_id).cloned() {
+        let _ = renderer.dispatch_color_mixing_dabs_with_secondary(doc, &layer, &dabs, &[], None);
+    }
+    let batch = renderer
+        .commit_natural_paint_to_layer()
+        .expect("commit cmix stroke");
+    if let Some(layer) = doc.layer_mut(layer_id) {
+        let empty = HashMap::new();
+        let _ = layer
+            .grid
+            .apply_gpu_committed_tiles(layer_id, batch.color_tiles, &empty, 128);
+    }
+}
+
+#[test]
+fn test_height_paper_grain_pressure_to_tooth_progression_dx12() {
+    let _dx12_guard = crate::lock_dx12_test();
+    let Some(mut renderer) = make_headless_renderer(512, 256, 512, 256) else {
+        return;
+    };
+    let mut doc = make_doc("grain-height-tooth", 512, 256);
+    let lid = doc.layers[0].meta.id.clone();
+
+    let mut pencil: NativeBrushConfig = serde_json::from_value(json!({
+        "size": 36.0,
+        "minSizeFactor": 0.45,
+        "flow": 0.42,
+        "opacity": 0.92,
+        "hardness": 0.72,
+        "spacing": 0.08,
+        "usePressure": true,
+        "blendTipsMode": "normal",
+        "surfaceTextureId": "sketch-tooth",
+        "grainMappingMode": "canvas-locked",
+        "grain": 0.78,
+        "textureDensity": 0.78,
+        "paperTextureMode": "height",
+        "paperTextureScale": 1.0,
+        "paperTextureApplyEachPlot": true,
+        "paperTextureEmphasizeDensity": true,
+        "fgColor": [0.12, 0.12, 0.14]
+    }))
+    .expect("deserialize pencil config");
+    pencil.preset_key = Some("test-pencil-tooth".to_string());
+
+    let light_pts = tablet_stroke(|t| (60.0 + t * 380.0, 72.0), 3.0, 0.22, 0.22, 26.0);
+    let heavy_pts = tablet_stroke(|t| (60.0 + t * 380.0, 184.0), 3.0, 0.92, 0.92, 34.0);
+    paint_stamp_stroke(&mut renderer, &mut doc, &lid, &pencil, &light_pts, 401);
+    paint_stamp_stroke(&mut renderer, &mut doc, &lid, &pencil, &heavy_pts, 402);
+
+    let (_, light_cov, _) = mean_region(&doc, &lid, 150, 62, 350, 82);
+    let (_, heavy_cov, _) = mean_region(&doc, &lid, 150, 174, 350, 194);
+    assert!(
+        light_cov > 0.05 && light_cov < 0.75,
+        "light pencil pressure should catch paper peaks lightly without mud (cov={light_cov:.3})"
+    );
+    assert!(
+        heavy_cov > light_cov + 0.15,
+        "firm pressure must push graphite deeper into valleys (light={light_cov:.3}, heavy={heavy_cov:.3})"
+    );
+}
+
+#[test]
+fn test_chalk_blender_preserves_tooth_and_gaussian_blur_blends_cleanly_dx12() {
+    let _dx12_guard = crate::lock_dx12_test();
+    let Some(mut renderer) = make_headless_renderer(512, 256, 512, 256) else {
+        return;
+    };
+    let mut doc = make_doc("chalk-blender-tooth", 512, 256);
+    let lid = doc.layers[0].meta.id.clone();
+
+    // Seed two contrasting chalk halves (warm ochre left, cool light right)
+    let mut base = vec![0u8; 512 * 256 * 4];
+    for y in 40..216usize {
+        for x in 40..472usize {
+            let off = (y * 512 + x) * 4;
+            if x < 256 {
+                base[off] = 215;
+                base[off + 1] = 85;
+                base[off + 2] = 52;
+                base[off + 3] = 240;
+            } else {
+                base[off] = 240;
+                base[off + 1] = 228;
+                base[off + 2] = 195;
+                base[off + 3] = 240;
+            }
+        }
+    }
+    doc.layer_mut(&lid)
+        .unwrap()
+        .grid
+        .write_rgba8_rect(&base, crate::tiles::RectI32::new(0, 0, 512, 256), 128, None)
+        .expect("seed base chalk bands");
+
+    // 1. Tooth-preserving Chalk Grain Blender across top band (y = 88)
+    let chalk_blender: NativeBrushConfig = serde_json::from_value(json!({
+        "size": 48.0,
+        "minSizeFactor": 0.4,
+        "flow": 0.85,
+        "opacity": 1.0,
+        "hardness": 0.55,
+        "spacing": 0.08,
+        "usePressure": true,
+        "colorMixing": true,
+        "perceptualMixing": true,
+        "mixingMode": "smear",
+        "amountOfPaint": 0.02,
+        "densityOfPaint": 0.86,
+        "colorStretch": 0.80,
+        "useBlur": false,
+        "surfaceTextureId": "sanded-pastel",
+        "grainMappingMode": "canvas-locked",
+        "grain": 0.72,
+        "textureDensity": 0.72,
+        "paperTextureMode": "height",
+        "paperTextureScale": 1.0,
+        "paperTextureEmphasizeDensity": true,
+        "presetKey": "test-chalk-blender"
+    }))
+    .expect("deserialize chalk blender");
+
+    let blend_pts = tablet_stroke(|t| (140.0 + t * 230.0, 88.0), 3.0, 0.55, 0.55, 44.0);
+    paint_cmix_stroke(&mut renderer, &mut doc, &lid, &chalk_blender, &blend_pts, 501);
+
+    // Measure color pulled across the x=256 boundary into x=264..310 (must shift warmer/redder than pure cream!)
+    let (pulled_rgb, pulled_cov, _) = mean_region(&doc, &lid, 264, 78, 310, 98);
+    assert!(pulled_cov > 0.7, "chalk blender must keep strong coverage (cov={pulled_cov:.3})");
+    assert!(
+        pulled_rgb[1] < 0.85 && pulled_rgb[2] < 0.72,
+        "chalk blender must pull ochre pigment across seam into cream side (got {pulled_rgb:?})"
+    );
+    // Measure micro-tooth variance in the blended zone (proves chalk tooth survived instead of flat mush!)
+    let layer = doc.layer(&lid).unwrap();
+    let mut lum_sum = 0.0f64;
+    let mut lum_sq = 0.0f64;
+    let mut cnt = 0.0f64;
+    for y in 78..98i32 {
+        for x in 262..306i32 {
+            let p = layer.grid.get_pixel_rgba8(x, y, None);
+            let l = p[0] as f64 * 0.299 + p[1] as f64 * 0.587 + p[2] as f64 * 0.114;
+            lum_sum += l;
+            lum_sq += l * l;
+            cnt += 1.0;
+        }
+    }
+    let lum_mean = lum_sum / cnt;
+    let lum_std = (lum_sq / cnt - lum_mean * lum_mean).max(0.0).sqrt();
+    assert!(
+        lum_std > 2.2,
+        "chalk blender must preserve crisp dry paper tooth variation (lum_std={lum_std:.2})"
+    );
+
+    // 2. Silky 13-tap Gaussian blur blender across bottom band (y = 170)
+    let blur_mop: NativeBrushConfig = serde_json::from_value(json!({
+        "size": 48.0,
+        "minSizeFactor": 0.4,
+        "flow": 0.75,
+        "opacity": 1.0,
+        "hardness": 0.25,
+        "spacing": 0.10,
+        "usePressure": true,
+        "colorMixing": true,
+        "perceptualMixing": true,
+        "mixingMode": "blend",
+        "amountOfPaint": 0.0,
+        "densityOfPaint": 0.55,
+        "colorStretch": 0.55,
+        "useBlur": true,
+        "blurStrength": 0.80,
+        "presetKey": "test-gaussian-mop"
+    }))
+    .expect("deserialize gaussian mop");
+
+    let blur_pts = tablet_stroke(|t| (200.0 + t * 112.0, 170.0), 3.0, 0.7, 0.7, 46.0);
+    paint_cmix_stroke(&mut renderer, &mut doc, &lid, &blur_mop, &blur_pts, 502);
+
+    let (soft_seam, soft_cov, _) = mean_region(&doc, &lid, 250, 162, 262, 178);
+    assert!(soft_cov > 0.75, "gaussian mop must preserve coverage (cov={soft_cov:.3})");
+    assert!(
+        soft_seam[0] > 0.75 && soft_seam[1] > 0.40 && soft_seam[1] < 0.85,
+        "gaussian mop must smoothly blend seam without black fringing (got {soft_seam:?})"
+    );
+}
+
+#[test]
+fn test_pure_blender_preview_renders_visible_smear_dx12() {
+    let _dx12_guard = crate::lock_dx12_test();
+    let Some(mut renderer) = make_headless_renderer(256, 64, 256, 64) else {
+        return;
+    };
+
+    let chalk_blender: NativeBrushConfig = serde_json::from_value(json!({
+        "size": 28.0,
+        "flow": 0.85,
+        "opacity": 1.0,
+        "hardness": 0.55,
+        "spacing": 0.08,
+        "usePressure": true,
+        "colorMixing": true,
+        "mixingMode": "smear",
+        "amountOfPaint": 0.02,
+        "densityOfPaint": 0.85,
+        "colorStretch": 0.78,
+        "surfaceTextureId": "sanded-pastel",
+        "grain": 0.68,
+        "textureDensity": 0.68,
+        "paperTextureMode": "height",
+        "paperTextureEmphasizeDensity": true
+    }))
+    .expect("deserialize chalk blender preview");
+
+    let blur_mop: NativeBrushConfig = serde_json::from_value(json!({
+        "size": 30.0,
+        "flow": 0.75,
+        "opacity": 1.0,
+        "hardness": 0.2,
+        "spacing": 0.1,
+        "usePressure": true,
+        "colorMixing": true,
+        "mixingMode": "blend",
+        "amountOfPaint": 0.0,
+        "densityOfPaint": 0.5,
+        "colorStretch": 0.5,
+        "useBlur": true,
+        "blurStrength": 0.75
+    }))
+    .expect("deserialize blur mop preview");
+
+    let oil_blender = natural_preset("oil-bristle-blender", [1.0, 1.0, 1.0]);
+
+    for (label, brush) in [
+        ("chalk-blender", &chalk_blender),
+        ("gaussian-mop", &blur_mop),
+        ("oil-bristle-blender", &oil_blender),
+    ] {
+        let (pw, ph, rgba) = renderer
+            .render_brush_preview_rgba8(brush, 220, 48)
+            .unwrap_or_else(|e| panic!("{label}: render_brush_preview_rgba8 failed: {e}"));
+        assert_eq!((pw, ph), (220, 48));
+        let visible_px = rgba.chunks_exact(4).filter(|p| p[3] > 24).count();
+        assert!(
+            visible_px > 1200,
+            "{label}: pure blender preview must be visibly populated, not blank (visible_px={visible_px})"
+        );
+    }
+}
+
+#[test]
+fn test_matte_satin_impasto_avoids_plastic_glare_and_portrait_linen_tooth_shows_dx12() {
+    let _dx12_guard = crate::lock_dx12_test();
+    let Some(mut renderer) = make_headless_renderer(512, 256, 512, 256) else {
+        return;
+    };
+
+    // Compare matte impasto (gloss=0.0) vs wet glossy impasto (gloss=0.95) on dark crimson paint
+    let render_max_lum = |renderer: &mut GpuRenderer, gloss: f32| -> f32 {
+        let mut doc = make_doc(&format!("impasto-gloss-{gloss}"), 512, 256);
+        let lid = doc.layers[0].meta.id.clone();
+        let mut b = natural_preset("impasto-bristle-oil", [0.45, 0.08, 0.10]);
+        b.size = 64.0;
+        if let Some(ref mut imp) = b.impasto {
+            imp.gloss = gloss;
+            imp.depth = 0.80;
+            imp.relief_contrast = 0.65;
+        }
+        let pts = tablet_stroke(|t| (80.0 + t * 350.0, 128.0), 3.0, 0.90, 0.85, 64.0);
+        paint_stroke(renderer, &mut doc, &lid, &b, &pts, 701);
+        let opts = FlattenOptions {
+            fill_white_background: false,
+            show_checkerboard: false,
+            ..Default::default()
+        };
+        let (_, _, rgba) = renderer
+            .render_document_flattened(&doc, None, &opts)
+            .expect("flatten impasto gloss doc");
+        let mut max_lum = 0.0f32;
+        for y in 108..148usize {
+            for x in 150..360usize {
+                let off = (y * 512 + x) * 4;
+                if rgba[off + 3] > 200 {
+                    let lum = rgba[off] as f32 * 0.2126
+                        + rgba[off + 1] as f32 * 0.7152
+                        + rgba[off + 2] as f32 * 0.0722;
+                    max_lum = max_lum.max(lum);
+                }
+            }
+        }
+        max_lum
+    };
+
+    let matte_peak = render_max_lum(&mut renderer, 0.0);
+    let glossy_peak = render_max_lum(&mut renderer, 0.95);
+    assert!(
+        matte_peak < 180.0,
+        "matte impasto (gloss=0) must not emit harsh white plastic specular spikes (matte_peak={matte_peak:.1})"
+    );
+    assert!(
+        glossy_peak > matte_peak + 8.0,
+        "wet glossy impasto should catch brighter highlights than matte (matte={matte_peak:.1}, glossy={glossy_peak:.1})"
+    );
+
+    // Mid-pressure dry scumble on portrait-linen must visibly catch canvas tooth
+    let mut doc_scumble = make_doc("portrait-linen-scumble", 512, 256);
+    let lid = doc_scumble.layers[0].meta.id.clone();
+    let mut scumble = natural_preset("dry-bristle-rake", [0.92, 0.84, 0.70]);
+    scumble.surface_texture_id = Some("portrait-linen".to_string());
+    scumble.grain = 0.72;
+    scumble.texture_density = 0.72;
+    if let Some(ref mut np) = scumble.natural_paint {
+        np.dry_brush = 0.72;
+        np.paint_load = 0.68;
+    }
+    let pts = tablet_stroke(|t| (80.0 + t * 350.0, 128.0), 3.0, 0.55, 0.55, 56.0);
+    paint_stroke(&mut renderer, &mut doc_scumble, &lid, &scumble, &pts, 702);
+
+    let layer = doc_scumble.layer(&lid).unwrap();
+    let mut a_sum = 0.0f64;
+    let mut a_sq = 0.0f64;
+    let mut n = 0.0f64;
+    for y in 114..142i32 {
+        for x in 150..360i32 {
+            let a = layer.grid.get_pixel_rgba8(x, y, None)[3] as f64;
+            a_sum += a;
+            a_sq += a * a;
+            n += 1.0;
+        }
+    }
+    let a_mean = a_sum / n;
+    let a_std = (a_sq / n - a_mean * a_mean).max(0.0).sqrt();
+    assert!(
+        a_mean > 40.0 && a_std > 12.0,
+        "mid-pressure portrait-linen dry scumble must visibly break over canvas tooth (mean={a_mean:.1}, std={a_std:.1})"
+    );
 }

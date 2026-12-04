@@ -6,10 +6,10 @@
 //! `SparseSelectionMask` clipping, `alphaLocked`, pressure sensitivity, and atomic CoW Undo!
 
 use crate::document::{Document, LayerId};
-use crate::io::compositor_cpu;
 use crate::memory::ScratchBackend;
 use crate::natural_paint::pigment::mix_pigments_srgb;
 use crate::tiles::{parse_hex_rgba8, CowTileDelta, RectI32, TileCoord, TileData, TileKind};
+use crate::tools::fill::{composite_document_rect_rgba, CompositeLayerFilter};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -158,9 +158,13 @@ pub struct RetouchSession {
     layer_id: LayerId,
     kind: RetouchKind,
     last_pos: Option<[f32; 2]>,
+    /// Normalized spacing remainder carried across consecutive pointer moves (`[0.0, 1.0)`).
+    spacing_phase: f32,
+    has_stamped: bool,
     clone_offset: Option<[f32; 2]>,
     last_clone_source: Option<[f32; 2]>,
-    /// Persistent RGBA float pickup grid (`pickup_dim × pickup_dim`) carried along Smudge strokes.
+    /// Persistent **premultiplied** RGBA float pickup grid (`smudge_dim × smudge_dim`) carried
+    /// along Smudge strokes so transparent canvas pixels never inject black into the carry buffer.
     smudge_buf: Vec<[f32; 4]>,
     smudge_dim: usize,
     before_tiles: HashMap<TileCoord, Option<Arc<TileData>>>,
@@ -195,6 +199,8 @@ impl RetouchSession {
         self.layer_id = layer_id;
         self.kind = params.settings.kind;
         self.last_pos = Some([params.x, params.y]);
+        self.spacing_phase = 0.0;
+        self.has_stamped = false;
         self.before_tiles.clear();
         self.dirty_rect = RectI32::empty();
         self.smudge_buf.clear();
@@ -222,21 +228,23 @@ impl RetouchSession {
             let mut pickup = vec![[0.0f32; 4]; dim * dim];
             if params.settings.smudge_finger_painting {
                 let fg = parse_hex_rgba8(&params.settings.fg_color).unwrap_or([0, 0, 0, 255]);
+                let fa = fg[3] as f32 / 255.0;
                 let c = [
-                    fg[0] as f32 / 255.0,
-                    fg[1] as f32 / 255.0,
-                    fg[2] as f32 / 255.0,
-                    1.0,
+                    (fg[0] as f32 / 255.0) * fa,
+                    (fg[1] as f32 / 255.0) * fa,
+                    (fg[2] as f32 / 255.0) * fa,
+                    fa,
                 ];
                 pickup.fill(c);
             } else {
                 let rgba = layer.grid.read_rgba8_rect(rect, false, scratch)?;
                 for (dst, px) in pickup.iter_mut().zip(rgba.as_chunks::<4>().0.iter()) {
+                    let a = px[3] as f32 / 255.0;
                     *dst = [
-                        px[0] as f32 / 255.0,
-                        px[1] as f32 / 255.0,
-                        px[2] as f32 / 255.0,
-                        px[3] as f32 / 255.0,
+                        (px[0] as f32 / 255.0) * a,
+                        (px[1] as f32 / 255.0) * a,
+                        (px[2] as f32 / 255.0) * a,
+                        a,
                     ];
                 }
             }
@@ -247,6 +255,8 @@ impl RetouchSession {
     }
 
     /// Applies a single interpolated retouch stroke segment directly onto `Document`'s sparse tiles!
+    /// Carries spacing remainder smoothly across consecutive pointer moves so dab cadence is
+    /// invariant to pointer event frequency (60 Hz mouse vs 240 Hz stylus).
     pub fn apply_step(
         &mut self,
         doc: &mut Document,
@@ -263,15 +273,51 @@ impl RetouchSession {
         let dist = dx.hypot(dy);
         let radius = (params.settings.size * 0.5).clamp(1.5, 256.0);
         let spacing = (radius * 0.28).max(1.5);
-        let steps = ((dist / spacing).ceil() as usize).clamp(1, 64);
 
         let mut step_dirty = RectI32::empty();
-        for s in 1..=steps {
-            let t = s as f32 / steps as f32;
-            let cx = prev[0] + dx * t;
-            let cy = prev[1] + dy * t;
-            let r = self.apply_dab(doc, cx, cy, params, scratch)?;
+
+        // Always deposit the initial dab on the first event of a stroke (preserving single clicks).
+        if !self.has_stamped {
+            let r = self.apply_dab(doc, prev[0], prev[1], params, scratch)?;
             step_dirty = step_dirty.union(r);
+            self.has_stamped = true;
+            self.spacing_phase = 0.0;
+        }
+
+        if dist >= 1e-4 {
+            let mut d_needed = (1.0 - self.spacing_phase.clamp(0.0, 0.9999)) * spacing;
+            let max_dabs = 64usize;
+            let step_dist = if dist >= d_needed {
+                let est = 1.0 + ((dist - d_needed) / spacing).floor();
+                if est > max_dabs as f32 {
+                    (dist / max_dabs as f32).max(spacing)
+                } else {
+                    spacing
+                }
+            } else {
+                spacing
+            };
+
+            let mut walked = 0.0f32;
+            let mut remaining = dist;
+            let mut dabs_done = 0usize;
+            while remaining + 1e-4 >= d_needed && dabs_done < max_dabs {
+                walked += d_needed;
+                remaining = (dist - walked).max(0.0);
+                let t = (walked / dist).clamp(0.0, 1.0);
+                let cx = prev[0] + dx * t;
+                let cy = prev[1] + dy * t;
+                let r = self.apply_dab(doc, cx, cy, params, scratch)?;
+                step_dirty = step_dirty.union(r);
+                dabs_done += 1;
+                d_needed = step_dist;
+            }
+
+            self.spacing_phase = if dabs_done == 0 {
+                (self.spacing_phase + dist / spacing).clamp(0.0, 0.9999)
+            } else {
+                (remaining / step_dist).clamp(0.0, 0.9999)
+            };
         }
 
         self.last_pos = Some([params.x, params.y]);
@@ -332,23 +378,12 @@ impl RetouchSession {
                     work_rect.height,
                 );
                 if params.settings.clone_sample_mode == CloneSampleMode::AllVisible {
-                    let mut comp = vec![0u8; w * h * 4];
-                    for l in doc.layers.iter().rev() {
-                        if !l.meta.layer_type.has_tiles()
-                            || !doc.is_layer_effectively_visible(&l.meta.id)
-                            || l.grid.tiles.is_empty()
-                        {
-                            continue;
-                        }
-                        let src = l.grid.read_rgba8_rect(src_rect, false, scratch)?;
-                        compositor_cpu::blend_rgba8_over(
-                            &mut comp,
-                            &src,
-                            l.meta.opacity.clamp(0.0, 1.0),
-                            l.meta.blend_mode,
-                        );
-                    }
-                    Some(comp)
+                    Some(composite_document_rect_rgba(
+                        doc,
+                        src_rect,
+                        CompositeLayerFilter::AllVisible,
+                        scratch,
+                    )?)
                 } else {
                     let l = doc
                         .layer(&self.layer_id)
@@ -442,36 +477,95 @@ impl RetouchSession {
                                 .clamp(0, self.smudge_dim as i32 - 1)
                                 as usize;
                             let cell = &mut self.smudge_buf[sy * self.smudge_dim + sx];
-                            let out_a = if alpha_locked {
-                                da
+                            let dpr = dr * da;
+                            let dpg = dg * da;
+                            let dpb = db * da;
+                            let ca = cell[3].clamp(0.0, 1.0);
+
+                            if alpha_locked {
+                                if da > 1e-4 && ca > 1e-4 {
+                                    let cr = (cell[0] / ca).clamp(0.0, 1.0);
+                                    let cg = (cell[1] / ca).clamp(0.0, 1.0);
+                                    let cb = (cell[2] / ca).clamp(0.0, 1.0);
+                                    let eff_w = (weight * ca).clamp(0.0, 1.0);
+                                    let out_rgb = if params.settings.pigment_blending {
+                                        mix_pigments_srgb(
+                                            [dr, dg, db],
+                                            [cr, cg, cb],
+                                            eff_w,
+                                            params.settings.pigment_strength,
+                                        )
+                                    } else {
+                                        [
+                                            dr + (cr - dr) * eff_w,
+                                            dg + (cg - dg) * eff_w,
+                                            db + (cb - db) * eff_w,
+                                        ]
+                                    };
+                                    dst[idx] = (out_rgb[0] * 255.0).round().clamp(0.0, 255.0) as u8;
+                                    dst[idx + 1] =
+                                        (out_rgb[1] * 255.0).round().clamp(0.0, 255.0) as u8;
+                                    dst[idx + 2] =
+                                        (out_rgb[2] * 255.0).round().clamp(0.0, 255.0) as u8;
+                                }
                             } else {
-                                (da + (cell[3] - da) * weight).clamp(0.0, 1.0)
-                            };
-                            let out_rgb = if params.settings.pigment_blending {
-                                mix_pigments_srgb(
-                                    [dr, dg, db],
-                                    [cell[0], cell[1], cell[2]],
-                                    weight,
-                                    params.settings.pigment_strength,
-                                )
-                            } else {
-                                [
-                                    dr + (cell[0] - dr) * weight,
-                                    dg + (cell[1] - dg) * weight,
-                                    db + (cell[2] - db) * weight,
-                                ]
-                            };
-                            if out_a > 1e-4 {
-                                dst[idx] = (out_rgb[0] * 255.0).round().clamp(0.0, 255.0) as u8;
-                                dst[idx + 1] = (out_rgb[1] * 255.0).round().clamp(0.0, 255.0) as u8;
-                                dst[idx + 2] = (out_rgb[2] * 255.0).round().clamp(0.0, 255.0) as u8;
-                                dst[idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                                // Blend in premultiplied RGBA so smudging into transparent pixels
+                                // produces pure-hue semi-transparent gradients with zero black halo.
+                                let out_a = (da + (ca - da) * weight).clamp(0.0, 1.0);
+                                if out_a > 1e-4 {
+                                    let out_rgb = if params.settings.pigment_blending {
+                                        let w_dst = da * (1.0 - weight);
+                                        let w_src = ca * weight;
+                                        if w_dst <= 1e-5 && ca > 1e-4 {
+                                            [
+                                                (cell[0] / ca).clamp(0.0, 1.0),
+                                                (cell[1] / ca).clamp(0.0, 1.0),
+                                                (cell[2] / ca).clamp(0.0, 1.0),
+                                            ]
+                                        } else if w_src <= 1e-5 {
+                                            [dr, dg, db]
+                                        } else {
+                                            let cr = (cell[0] / ca).clamp(0.0, 1.0);
+                                            let cg = (cell[1] / ca).clamp(0.0, 1.0);
+                                            let cb = (cell[2] / ca).clamp(0.0, 1.0);
+                                            let mix_t = (w_src / out_a).clamp(0.0, 1.0);
+                                            mix_pigments_srgb(
+                                                [dr, dg, db],
+                                                [cr, cg, cb],
+                                                mix_t,
+                                                params.settings.pigment_strength,
+                                            )
+                                        }
+                                    } else {
+                                        let out_pr = (dpr + (cell[0] - dpr) * weight).clamp(0.0, 1.0);
+                                        let out_pg = (dpg + (cell[1] - dpg) * weight).clamp(0.0, 1.0);
+                                        let out_pb = (dpb + (cell[2] - dpb) * weight).clamp(0.0, 1.0);
+                                        [
+                                            (out_pr / out_a).clamp(0.0, 1.0),
+                                            (out_pg / out_a).clamp(0.0, 1.0),
+                                            (out_pb / out_a).clamp(0.0, 1.0),
+                                        ]
+                                    };
+                                    dst[idx] = (out_rgb[0] * 255.0).round().clamp(0.0, 255.0) as u8;
+                                    dst[idx + 1] =
+                                        (out_rgb[1] * 255.0).round().clamp(0.0, 255.0) as u8;
+                                    dst[idx + 2] =
+                                        (out_rgb[2] * 255.0).round().clamp(0.0, 255.0) as u8;
+                                    dst[idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                                } else {
+                                    dst[idx] = 0;
+                                    dst[idx + 1] = 0;
+                                    dst[idx + 2] = 0;
+                                    dst[idx + 3] = 0;
+                                }
                             }
-                            // Update carried smudge pigment buffer from canvas
+
+                            // Update carried smudge buffer in premultiplied RGBA so transparent
+                            // pixels decay carried alpha without contaminating RGB with black.
                             let pickup_t = (1.0 - eff_strength * 0.75).clamp(0.08, 0.85) * falloff;
-                            cell[0] += (dr - cell[0]) * pickup_t;
-                            cell[1] += (dg - cell[1]) * pickup_t;
-                            cell[2] += (db - cell[2]) * pickup_t;
+                            cell[0] += (dpr - cell[0]) * pickup_t;
+                            cell[1] += (dpg - cell[1]) * pickup_t;
+                            cell[2] += (dpb - cell[2]) * pickup_t;
                             cell[3] += (da - cell[3]) * pickup_t;
                         }
                     }
@@ -495,21 +589,48 @@ impl RetouchSession {
                                 wt += 1.0;
                             }
                         }
-                        let ba = sa / wt.max(1.0);
-                        let (br, bg, bb) = if sa > 1e-4 {
-                            (sr / sa, sg / sa, sb / sa)
+                        let inv_wt = 1.0 / wt.max(1.0);
+                        let bpr = sr * inv_wt;
+                        let bpg = sg * inv_wt;
+                        let bpb = sb * inv_wt;
+                        let ba = sa * inv_wt;
+                        if alpha_locked {
+                            if da > 1e-4 && sa > 1e-4 {
+                                let br = (sr / sa).clamp(0.0, 1.0);
+                                let bg = (sg / sa).clamp(0.0, 1.0);
+                                let bb = (sb / sa).clamp(0.0, 1.0);
+                                dst[idx] =
+                                    ((dr + (br - dr) * weight) * 255.0).round().clamp(0.0, 255.0)
+                                        as u8;
+                                dst[idx + 1] =
+                                    ((dg + (bg - dg) * weight) * 255.0).round().clamp(0.0, 255.0)
+                                        as u8;
+                                dst[idx + 2] =
+                                    ((db + (bb - db) * weight) * 255.0).round().clamp(0.0, 255.0)
+                                        as u8;
+                            }
                         } else {
-                            (dr, dg, db)
-                        };
-                        let oa = if alpha_locked {
-                            da
-                        } else {
-                            da + (ba - da) * weight
-                        };
-                        dst[idx] = ((dr + (br - dr) * weight) * 255.0).round().clamp(0.0, 255.0) as u8;
-                        dst[idx + 1] = ((dg + (bg - dg) * weight) * 255.0).round().clamp(0.0, 255.0) as u8;
-                        dst[idx + 2] = ((db + (bb - db) * weight) * 255.0).round().clamp(0.0, 255.0) as u8;
-                        dst[idx + 3] = (oa * 255.0).round().clamp(0.0, 255.0) as u8;
+                            let dpr = dr * da;
+                            let dpg = dg * da;
+                            let dpb = db * da;
+                            let out_a = (da + (ba - da) * weight).clamp(0.0, 1.0);
+                            if out_a > 1e-4 {
+                                let out_pr = (dpr + (bpr - dpr) * weight).clamp(0.0, 1.0);
+                                let out_pg = (dpg + (bpg - dpg) * weight).clamp(0.0, 1.0);
+                                let out_pb = (dpb + (bpb - dpb) * weight).clamp(0.0, 1.0);
+                                dst[idx] = ((out_pr / out_a) * 255.0).round().clamp(0.0, 255.0) as u8;
+                                dst[idx + 1] =
+                                    ((out_pg / out_a) * 255.0).round().clamp(0.0, 255.0) as u8;
+                                dst[idx + 2] =
+                                    ((out_pb / out_a) * 255.0).round().clamp(0.0, 255.0) as u8;
+                                dst[idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                            } else {
+                                dst[idx] = 0;
+                                dst[idx + 1] = 0;
+                                dst[idx + 2] = 0;
+                                dst[idx + 3] = 0;
+                            }
+                        }
                     }
                     RetouchKind::Dodge | RetouchKind::Burn => {
                         if da <= 1e-4 {
@@ -660,6 +781,8 @@ impl RetouchSession {
         self.active = false;
         self.before_tiles.clear();
         self.last_pos = None;
+        self.spacing_phase = 0.0;
+        self.has_stamped = false;
         self.smudge_buf.clear();
         self.dirty_rect = RectI32::empty();
         RetouchCommitResult {
@@ -692,6 +815,8 @@ impl RetouchSession {
         self.active = false;
         self.before_tiles.clear();
         self.last_pos = None;
+        self.spacing_phase = 0.0;
+        self.has_stamped = false;
         self.smudge_buf.clear();
         self.dirty_rect = RectI32::empty();
     }

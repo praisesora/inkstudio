@@ -48,11 +48,19 @@ function sanitizeDualBrushConfigForStorage(
   };
 }
 
+function normalizePersistedBrushCategory(brush: CspBrush): CspBrush {
+  if ((brush.category as string | undefined) === 'texture-fx') {
+    return { ...brush, category: 'brush' };
+  }
+  return brush;
+}
+
 function sanitizeBrushForIndexedDb(brush: CspBrush): CspBrush {
-  if (!brush.dualBrushConfig) return brush;
+  const normalized = normalizePersistedBrushCategory(brush);
+  if (!normalized.dualBrushConfig) return normalized;
   return {
-    ...brush,
-    dualBrushConfig: sanitizeDualBrushConfigForStorage(brush.dualBrushConfig, false),
+    ...normalized,
+    dualBrushConfig: sanitizeDualBrushConfigForStorage(normalized.dualBrushConfig, false),
   };
 }
 
@@ -217,15 +225,17 @@ export async function loadCustomBrushes(): Promise<CspBrush[]> {
 
     const byId = new Map<string, CspBrush>();
     for (const b of idbBrushes) {
-      byId.set(b.id, b);
+      const normalized = normalizePersistedBrushCategory(b);
+      byId.set(normalized.id, normalized);
     }
 
     // Migrate any legacy brushes that still exist only in localStorage into IndexedDB
     const toMigrate: CspBrush[] = [];
     for (const legacy of rawLegacy) {
-      if (!byId.has(legacy.id)) {
-        byId.set(legacy.id, legacy);
-        toMigrate.push(legacy);
+      const normalizedLegacy = normalizePersistedBrushCategory(legacy);
+      if (!byId.has(normalizedLegacy.id)) {
+        byId.set(normalizedLegacy.id, normalizedLegacy);
+        toMigrate.push(normalizedLegacy);
       }
     }
 
@@ -363,7 +373,7 @@ function loadRawFromLocalStorage(): CspBrush[] {
     const data = safeLocalStorageGetItem(BRUSH_INDEX_LS_KEY);
     if (!data) return [];
     const parsed = JSON.parse(data);
-    return Array.isArray(parsed) ? parsed : [];
+    return Array.isArray(parsed) ? parsed.map(normalizePersistedBrushCategory) : [];
   } catch {
     return [];
   }
@@ -476,6 +486,11 @@ export async function prepareBrushSettingsForCsp(brush: CspBrush): Promise<Parti
     subTipOrder: brush.subTipOrder,
     subTipImages,
     pressureCurve: brush.pressureCurve,
+    pressureCurveGamma: brush.pressureCurveGamma ?? 1.0,
+    pressureSmoothing: brush.pressureSmoothing ?? 0.35,
+    pressureInputMin: brush.pressureInputMin ?? 0.0,
+    pressureInputMax: brush.pressureInputMax ?? 1.0,
+    ignoreGlobalPressureCurve: brush.ignoreGlobalPressureCurve ?? false,
     velocityCurve: brush.velocityCurve,
     usePressure: brush.usePressure,
     useVelocity: brush.useVelocity,

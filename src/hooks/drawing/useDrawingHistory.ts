@@ -14,8 +14,11 @@ import {
 import { multiplayerService } from '../../services/multiplayerService';
 import {
   clearNativeLayer,
+  dispatchActionToast,
+  ensureNativeStrokeFlushedBeforeHistory,
   fromNativeLayerNodeMeta,
   getHistorySnapshotEntries,
+  isTauriDesktopRuntime,
   nativeGetHistory,
   nativeJumpHistory,
   nativePushHistoryMeta,
@@ -31,7 +34,7 @@ import {
   subscribeNativeStrokeCommitted,
 } from '../../utils/nativeEngineBridge';
 import { recoveryService } from '../../services/recoveryService';
-import { documentStoreActions } from '../../stores';
+import { documentStoreActions, useUiStore } from '../../stores';
 import {
   ApplyDocumentStateDeltaFn,
   ApplyLayerTreeDeltaFn,
@@ -115,22 +118,41 @@ export function useDrawingHistory({
   const activeSessionIdRef = useRef<string | null>(activeSessionId ?? null);
   const initializedHistoryDocRef = useRef<string | null>(null);
   const historyIndexRef = useRef<number>(-1);
+  const historyEntriesRef = useRef<HistoryItemMeta[]>([]);
   const lastHistorySigRef = useRef<string>('');
   const pendingHistoryTasksRef = useRef<Array<() => void>>([]);
+
+  // Serialized FIFO history mutation queue + monotonic revision & document generation guards (#6.3/#6.25)
+  const historyOpInFlightRef = useRef<boolean>(false);
+  const historyOpQueueRef = useRef<Array<{ run: () => Promise<void>; cancel: () => void }>>([]);
+  const mutationSeqRef = useRef<number>(0);
+  const lastAppliedSeqRef = useRef<number>(0);
+  const docGenerationRef = useRef<number>(0);
 
   const [historyList, setHistoryList] = useState<HistoryItemMeta[]>([]);
   const [historyIndex, setHistoryIndex] = useState<number>(-1);
   const [canUndo, setCanUndo] = useState(false);
   const [canRedo, setCanRedo] = useState(false);
 
+  const resolveSnapshotIndex = useCallback(
+    (snap: NativeHistoryStateSnapshot, entries: HistoryItemMeta[]): number => {
+      if (typeof snap.index === 'number' && Number.isFinite(snap.index)) {
+        return snap.index;
+      }
+      const legacyIndex = (snap as NativeHistoryStateSnapshot & { currentIndex?: number }).currentIndex;
+      if (typeof legacyIndex === 'number' && Number.isFinite(legacyIndex)) {
+        return legacyIndex;
+      }
+      return entries.length - 1;
+    },
+    []
+  );
+
   const applyNativeHistorySnapshot = useCallback(
     (snap: NativeHistoryStateSnapshot | null | undefined) => {
       if (!snap || typeof snap !== 'object') return;
       const entries = getHistorySnapshotEntries(snap);
-      const safeIndex =
-        typeof snap.index === 'number' && Number.isFinite(snap.index)
-          ? snap.index
-          : entries.length - 1;
+      const safeIndex = resolveSnapshotIndex(snap, entries);
       const lastEntryId = entries.length > 0 ? entries[entries.length - 1]?.id ?? '' : '';
       const currentEntryId =
         safeIndex >= 0 && safeIndex < entries.length ? entries[safeIndex]?.id ?? '' : '';
@@ -141,19 +163,29 @@ export function useDrawingHistory({
       lastHistorySigRef.current = sig;
 
       historyIndexRef.current = safeIndex;
+      historyEntriesRef.current = entries;
       setHistoryIndex(safeIndex);
       setCanUndo(nextCanUndo);
       setCanRedo(nextCanRedo);
       setHistoryList(entries);
     },
-    []
+    [resolveSnapshotIndex]
   );
 
   const applyNativeMutationResult = useCallback(
-    (res: NativeHistoryMutationResult | null, direction: 'undo' | 'redo' = 'redo') => {
-      if (!res || !res.doc) return;
+    (
+      res: NativeHistoryMutationResult | null,
+      direction: 'undo' | 'redo' = 'redo',
+      guard?: { opSeq: number; docGen: number }
+    ): boolean => {
+      if (!res || !res.doc) return false;
+      if (guard) {
+        if (guard.docGen !== docGenerationRef.current) return false;
+        if (guard.opSeq < lastAppliedSeqRef.current) return false;
+        lastAppliedSeqRef.current = guard.opSeq;
+      }
       if (activeSessionIdRef.current && res.doc.id && res.doc.id !== activeSessionIdRef.current) {
-        return;
+        return false;
       }
       applyNativeHistorySnapshot(res.doc.history);
       if (res.documentStateDelta) {
@@ -193,6 +225,7 @@ export function useDrawingHistory({
       ) {
         documentStoreActions.markDocumentDirty(res.doc.id, true);
       }
+      return true;
     },
     [
       activeLayerIdRef,
@@ -203,6 +236,41 @@ export function useDrawingHistory({
       onApplyLayerTreeDeltaRef,
     ]
   );
+
+  const clearHistoryOpQueue = useCallback(() => {
+    const queued = historyOpQueueRef.current.splice(0);
+    for (const job of queued) {
+      try {
+        job.cancel();
+      } catch {
+        // Ignore cancellation errors
+      }
+    }
+  }, []);
+
+  const drainHistoryOpQueue = useCallback(() => {
+    if (historyOpInFlightRef.current) return;
+    const nextJob = historyOpQueueRef.current.shift();
+    if (!nextJob) return;
+    historyOpInFlightRef.current = true;
+    let p: Promise<void>;
+    try {
+      p = nextJob.run();
+    } catch {
+      try {
+        nextJob.cancel();
+      } catch {
+        // Ignore
+      }
+      historyOpInFlightRef.current = false;
+      drainHistoryOpQueue();
+      return;
+    }
+    void p.finally(() => {
+      historyOpInFlightRef.current = false;
+      drainHistoryOpQueue();
+    });
+  }, []);
 
   // Subscribe to live Rust CoW history updates & committed native strokes so history,
   // undo/redo buttons, and the dirty-document (`*`) indicator always stay synchronized.
@@ -292,71 +360,160 @@ export function useDrawingHistory({
     });
   }, []);
 
+  const enqueueSerializedHistoryOp = useCallback(
+    <T,>(
+      executor: (ctx: { docId: string; opSeq: number; docGen: number }) => Promise<T | null>
+    ): Promise<T | null> => {
+      const docId = activeSessionIdRef.current;
+      if (!docId) return Promise.resolve(null);
+      const docGen = docGenerationRef.current;
+      const opSeq = ++mutationSeqRef.current;
+
+      return new Promise<T | null>((resolve) => {
+        let settled = false;
+        const finish = (value: T | null) => {
+          if (settled) return;
+          settled = true;
+          resolve(value);
+        };
+
+        const runJob = async () => {
+          if (docGen !== docGenerationRef.current || activeSessionIdRef.current !== docId) {
+            finish(null);
+            return;
+          }
+          flushPendingHistoryTasks();
+          if (isDrawingRef.current) {
+            abortActiveStrokeRef.current();
+          }
+          const needsNativeBarrier =
+            isTauriDesktopRuntime() ||
+            recoveryService.getIsDrawingActive() ||
+            useUiStore.getState().isDrawing;
+          if (needsNativeBarrier) {
+            await ensureNativeStrokeFlushedBeforeHistory();
+            if (docGen !== docGenerationRef.current || activeSessionIdRef.current !== docId) {
+              finish(null);
+              return;
+            }
+          }
+          try {
+            const result = await executor({ docId, opSeq, docGen });
+            finish(result);
+          } catch (err) {
+            console.warn('[History] Serialized native history op failed:', err);
+            finish(null);
+          }
+        };
+
+        historyOpQueueRef.current.push({
+          run: runJob,
+          cancel: () => finish(null),
+        });
+        drainHistoryOpQueue();
+      });
+    },
+    [abortActiveStrokeRef, drainHistoryOpQueue, flushPendingHistoryTasks, isDrawingRef]
+  );
+
+  const emitHistoryActionToast = useCallback(
+    (
+      direction: 'undo' | 'redo',
+      prevIndex: number,
+      candidateLabel: string,
+      res: NativeHistoryMutationResult
+    ) => {
+      const nextEntries = getHistorySnapshotEntries(res.doc.history);
+      const nextIndex = resolveSnapshotIndex(res.doc.history, nextEntries);
+      const didMutate =
+        nextIndex !== prevIndex ||
+        res.changedLayerIds.length > 0 ||
+        res.layersChanged ||
+        res.dimensionsChanged ||
+        Boolean(res.documentStateDelta);
+      if (!didMutate) return;
+      const resolvedLabel =
+        candidateLabel ||
+        (direction === 'undo'
+          ? nextEntries[nextIndex + 1]?.label
+          : nextIndex >= 0
+            ? nextEntries[nextIndex]?.label
+            : '') ||
+        '';
+      const prefix = direction === 'undo' ? t('Undo') : t('Redo');
+      dispatchActionToast(resolvedLabel ? `${prefix}: ${resolvedLabel}` : prefix, 'history');
+    },
+    [resolveSnapshotIndex]
+  );
+
   const jumpToHistoryIndex = useCallback(
     async (targetIndex: number) => {
       if (multiplayerService.isConnected() && multiplayerService.getLocalRole() === 'viewer') return;
-      flushPendingHistoryTasks();
-      if (isDrawingRef.current) {
-        abortActiveStrokeRef.current();
-      }
-      const docId = activeSessionIdRef.current;
-      if (!docId) return;
-      const direction: 'undo' | 'redo' = targetIndex < historyIndexRef.current ? 'undo' : 'redo';
-      try {
+      await enqueueSerializedHistoryOp(async ({ docId, opSeq, docGen }) => {
+        const prevIndex = historyIndexRef.current;
+        const prevEntries = historyEntriesRef.current;
+        const direction: 'undo' | 'redo' = targetIndex < prevIndex ? 'undo' : 'redo';
+        const candidateLabel =
+          (targetIndex >= 0 && targetIndex < prevEntries.length
+            ? prevEntries[targetIndex]?.label
+            : '') || '';
         const res = await nativeJumpHistory(docId, targetIndex);
-        applyNativeMutationResult(res, direction);
-      } catch (err) {
-        console.warn('[History] Native jumpToHistoryIndex failed:', err);
-      }
+        if (res && applyNativeMutationResult(res, direction, { opSeq, docGen })) {
+          emitHistoryActionToast(direction, prevIndex, candidateLabel, res);
+        }
+        return res;
+      });
     },
-    [abortActiveStrokeRef, applyNativeMutationResult, flushPendingHistoryTasks, isDrawingRef]
+    [applyNativeMutationResult, emitHistoryActionToast, enqueueSerializedHistoryOp]
   );
 
   const undo = useCallback(() => {
     if (multiplayerService.isConnected() && multiplayerService.getLocalRole() === 'viewer') return;
-    flushPendingHistoryTasks();
-    if (isDrawingRef.current) {
-      abortActiveStrokeRef.current();
-    }
-    const docId = activeSessionIdRef.current;
-    if (!docId) return;
-    void nativeUndo(docId)
-      .then((res) => applyNativeMutationResult(res, 'undo'))
-      .catch((err) => console.warn('[History] Native undo failed:', err));
-  }, [abortActiveStrokeRef, applyNativeMutationResult, flushPendingHistoryTasks, isDrawingRef]);
+    void enqueueSerializedHistoryOp(async ({ docId, opSeq, docGen }) => {
+      const prevIndex = historyIndexRef.current;
+      const prevEntries = historyEntriesRef.current;
+      const candidateLabel =
+        prevIndex >= 0 && prevIndex < prevEntries.length ? prevEntries[prevIndex]?.label ?? '' : '';
+      const res = await nativeUndo(docId);
+      if (res && applyNativeMutationResult(res, 'undo', { opSeq, docGen })) {
+        emitHistoryActionToast('undo', prevIndex, candidateLabel, res);
+      }
+      return res;
+    });
+  }, [applyNativeMutationResult, emitHistoryActionToast, enqueueSerializedHistoryOp]);
 
   const redo = useCallback(() => {
     if (multiplayerService.isConnected() && multiplayerService.getLocalRole() === 'viewer') return;
-    flushPendingHistoryTasks();
-    if (isDrawingRef.current) {
-      abortActiveStrokeRef.current();
-    }
-    const docId = activeSessionIdRef.current;
-    if (!docId) return;
-    void nativeRedo(docId)
-      .then((res) => applyNativeMutationResult(res, 'redo'))
-      .catch((err) => console.warn('[History] Native redo failed:', err));
-  }, [abortActiveStrokeRef, applyNativeMutationResult, flushPendingHistoryTasks, isDrawingRef]);
+    void enqueueSerializedHistoryOp(async ({ docId, opSeq, docGen }) => {
+      const prevIndex = historyIndexRef.current;
+      const prevEntries = historyEntriesRef.current;
+      const candidateLabel =
+        prevIndex + 1 >= 0 && prevIndex + 1 < prevEntries.length
+          ? prevEntries[prevIndex + 1]?.label ?? ''
+          : '';
+      const res = await nativeRedo(docId);
+      if (res && applyNativeMutationResult(res, 'redo', { opSeq, docGen })) {
+        emitHistoryActionToast('redo', prevIndex, candidateLabel, res);
+      }
+      return res;
+    });
+  }, [applyNativeMutationResult, emitHistoryActionToast, enqueueSerializedHistoryOp]);
 
   const selectiveUndo = useCallback(
     async (
       peerIdToUndo?: string | number,
       strokeIdToUndo?: string
     ): Promise<SelectiveUndoResult | null> => {
-      flushPendingHistoryTasks();
-      if (isDrawingRef.current) {
-        abortActiveStrokeRef.current();
-      }
-      const docId = activeSessionIdRef.current;
-      if (!docId) return null;
-      try {
+      return enqueueSerializedHistoryOp(async ({ docId, opSeq, docGen }) => {
+        const prevIndex = historyIndexRef.current;
         const res = await nativeSelectiveUndo(
           docId,
           peerIdToUndo !== undefined ? String(peerIdToUndo) : undefined,
           strokeIdToUndo
         );
         if (!res) return null;
-        applyNativeMutationResult(res, 'undo');
+        if (!applyNativeMutationResult(res, 'undo', { opSeq, docGen })) return null;
+        emitHistoryActionToast('undo', prevIndex, '', res);
         if (multiplayerService.isConnected() && (!peerIdToUndo || peerIdToUndo === 'local')) {
           for (const lid of res.changedLayerIds) {
             multiplayerService.streamNativeLayerTiles(lid);
@@ -368,29 +525,22 @@ export function useDrawingHistory({
           changedLayerIds: res.changedLayerIds,
           syncedRemotely: true,
         };
-      } catch (err) {
-        console.warn('[History] Native selectiveUndo failed:', err);
-        return null;
-      }
+      });
     },
-    [abortActiveStrokeRef, activeLayerId, applyNativeMutationResult, flushPendingHistoryTasks, isDrawingRef]
+    [activeLayerId, applyNativeMutationResult, emitHistoryActionToast, enqueueSerializedHistoryOp]
   );
 
   const selectiveRedo = useCallback(
     async (peerIdToRedo?: string | number): Promise<SelectiveUndoResult | null> => {
-      flushPendingHistoryTasks();
-      if (isDrawingRef.current) {
-        abortActiveStrokeRef.current();
-      }
-      const docId = activeSessionIdRef.current;
-      if (!docId) return null;
-      try {
+      return enqueueSerializedHistoryOp(async ({ docId, opSeq, docGen }) => {
+        const prevIndex = historyIndexRef.current;
         const res = await nativeSelectiveRedo(
           docId,
           peerIdToRedo !== undefined ? String(peerIdToRedo) : undefined
         );
         if (!res) return null;
-        applyNativeMutationResult(res, 'redo');
+        if (!applyNativeMutationResult(res, 'redo', { opSeq, docGen })) return null;
+        emitHistoryActionToast('redo', prevIndex, '', res);
         if (multiplayerService.isConnected() && (!peerIdToRedo || peerIdToRedo === 'local')) {
           for (const lid of res.changedLayerIds) {
             multiplayerService.streamNativeLayerTiles(lid);
@@ -401,12 +551,9 @@ export function useDrawingHistory({
           changedLayerIds: res.changedLayerIds,
           syncedRemotely: true,
         };
-      } catch (err) {
-        console.warn('[History] Native selectiveRedo failed:', err);
-        return null;
-      }
+      });
     },
-    [abortActiveStrokeRef, activeLayerId, applyNativeMutationResult, flushPendingHistoryTasks, isDrawingRef]
+    [activeLayerId, applyNativeMutationResult, emitHistoryActionToast, enqueueSerializedHistoryOp]
   );
 
   const clearCanvas = useCallback(() => {
@@ -430,9 +577,15 @@ export function useDrawingHistory({
     (targetDocumentId?: string) => {
       flushPendingHistoryTasks();
       const docId = targetDocumentId ?? activeSessionIdRef.current;
+      if (!targetDocumentId || targetDocumentId === activeSessionIdRef.current) {
+        docGenerationRef.current += 1;
+        clearHistoryOpQueue();
+        lastAppliedSeqRef.current = 0;
+      }
       if (!docId) {
         lastHistorySigRef.current = '';
         historyIndexRef.current = -1;
+        historyEntriesRef.current = [];
         setHistoryList([]);
         setHistoryIndex(-1);
         setCanUndo(false);
@@ -448,8 +601,16 @@ export function useDrawingHistory({
         })
         .catch((err) => console.warn('[History] Native resetHistory failed:', err));
     },
-    [applyNativeHistorySnapshot, flushPendingHistoryTasks]
+    [applyNativeHistorySnapshot, clearHistoryOpQueue, flushPendingHistoryTasks]
   );
+
+  // Cancel any queued history promises on unmount so awaited callers never hang
+  useEffect(() => {
+    return () => {
+      docGenerationRef.current += 1;
+      clearHistoryOpQueue();
+    };
+  }, [clearHistoryOpQueue]);
 
   // Sync history list from Rust whenever the active document tab changes (including initial mount)
   useEffect(() => {
@@ -459,6 +620,9 @@ export function useDrawingHistory({
     if (prevDocId === nextDocId && alreadyInitialized) return;
 
     if (prevDocId !== nextDocId) {
+      docGenerationRef.current += 1;
+      clearHistoryOpQueue();
+      lastAppliedSeqRef.current = 0;
       flushPendingHistoryTasks();
       if (isDrawingRef.current) {
         abortActiveStrokeRef.current();
@@ -472,6 +636,7 @@ export function useDrawingHistory({
 
     if (!nextDocId) {
       historyIndexRef.current = -1;
+      historyEntriesRef.current = [];
       setHistoryList([]);
       setHistoryIndex(-1);
       setCanUndo(false);
@@ -479,9 +644,14 @@ export function useDrawingHistory({
       return;
     }
 
+    const fetchDocGen = docGenerationRef.current;
     void nativeGetHistory(nextDocId)
       .then((snap) => {
-        if (snap && activeSessionIdRef.current === nextDocId) {
+        if (
+          snap &&
+          fetchDocGen === docGenerationRef.current &&
+          activeSessionIdRef.current === nextDocId
+        ) {
           applyNativeHistorySnapshot(snap);
         }
       })
@@ -490,6 +660,7 @@ export function useDrawingHistory({
     abortActiveStrokeRef,
     activeSessionId,
     applyNativeHistorySnapshot,
+    clearHistoryOpQueue,
     flushPendingHistoryTasks,
     isDrawingRef,
     lastStrokeEndRef,

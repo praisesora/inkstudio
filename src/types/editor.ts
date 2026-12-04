@@ -42,9 +42,7 @@ export type ToolType =
   | 'pen'
   | 'text'
   | 'frame'
-  | 'balloon'
   | 'object'
-  | 'vector-edit'
   | 'liquify'
   | '3d';
 
@@ -76,7 +74,6 @@ export type BrushCategory =
   | 'brush'
   | 'blend'
   | 'natural-paint'
-  | 'texture-fx'
   | DecorationCategory;
 
 export type BrushRenderMode = 'stamp' | 'bristle-ribbon' | 'bristle-hybrid';
@@ -94,7 +91,11 @@ export type SurfaceTextureId =
   | 'cold-press-watercolor'
   | 'rough-pastel'
   | 'gesso-board'
-  | 'stipple-grain';
+  | 'stipple-grain'
+  | 'sketch-tooth'
+  | 'sanded-pastel'
+  | 'portrait-linen'
+  | 'primed-panel';
 
 export type BristleProfilePreset =
   | 'round'
@@ -512,7 +513,11 @@ export interface CspBrush {
   ribbonRepeatMode?: 'repeat' | 'reverse' | 'once';
   isColorTip?: boolean;
   isDualToneTip?: boolean;
-  pressureCurveGamma?: number; // CSP Pressure response curve gamma
+  pressureCurveGamma?: number; // CSP / Per-pen pressure response sensitivity gamma (0.4 soft .. 2.5 firm)
+  pressureSmoothing?: number; // 0.0 to 1.0 (default 0.35) per-pen 1-Euro pressure jitter smoothing
+  pressureInputMin?: number; // 0.0 to 0.95 (default 0.0) per-pen activation threshold / deadzone
+  pressureInputMax?: number; // 0.05 to 1.0 (default 1.0) per-pen full-pressure saturation ceiling
+  ignoreGlobalPressureCurve?: boolean; // true = calibrate this pen directly on raw stylus pressure
   velocityDynamics?: boolean; // Velocity-based taper
   dynamics?: BrushDynamics; // Multi-axis jitter matrix
   // Natural Paint Engine (v2)
@@ -643,7 +648,11 @@ export interface BrushSettings {
   dualGrainDepth?: number;
   dualTipDataUrl?: string;
   dualTipImage?: HTMLImageElement;
-  pressureCurveGamma?: number; // 0.4 (soft) to 2.5 (hard) response curve
+  pressureCurveGamma?: number; // 0.4 (soft) to 2.5 (hard) response curve sensitivity
+  pressureSmoothing?: number; // 0.0 to 1.0 (default 0.35) per-pen 1-Euro pressure smoothing
+  pressureInputMin?: number; // 0.0 to 0.95 (default 0.0) per-pen pressure activation deadzone
+  pressureInputMax?: number; // 0.05 to 1.0 (default 1.0) per-pen pressure saturation ceiling
+  ignoreGlobalPressureCurve?: boolean; // Bypass global pressure curve for this pen
   velocityDynamics?: boolean;
   useGpu?: boolean; // Run brush mathematics on GPU video card by default
   isTransparentInk?: boolean; // Transparent Ink mode (CSP 'C' key toggle)
@@ -712,7 +721,6 @@ export type HistoryActionType =
   | 'fill'
   | 'shape'
   | 'text'
-  | 'balloon'
   | 'frame'
   | 'screentone'
   | 'selection-move'
@@ -803,58 +811,6 @@ export interface TextSettings {
 export interface TextLayerData extends TextSettings {
   x: number;
   y: number;
-}
-
-export interface SpeechBalloonTail {
-  start: Point;
-  control1: Point;
-  control2: Point;
-  tip: Point;
-}
-
-export interface SpeechBalloon {
-  id: string;
-  shape: 'ellipse' | 'rounded-rect' | 'jagged-flash' | 'thought';
-  bounds: { x: number; y: number; width: number; height: number };
-  tail: SpeechBalloonTail;
-  fillColor: string;
-  strokeColor: string;
-  strokeWidth: number;
-  text: string;
-  fontFamily: string;
-  fontSize: number;
-  lineSpacing?: number;
-  textColor?: string;
-  vertical: boolean;
-}
-
-export interface BalloonSettings {
-  shape: 'ellipse' | 'rounded-rect' | 'jagged-flash' | 'thought';
-  fillColor: string;
-  strokeColor: string;
-  strokeWidth: number;
-  text: string;
-  fontFamily: string;
-  fontSize: number;
-  vertical: boolean;
-}
-
-export interface WebtoonSettings {
-  enabled: boolean;
-  viewportAspect: '9:16';
-  smartphoneMockup: boolean;
-  sliceHeight: number;
-  sliceFormat: 'jpg' | 'png';
-}
-
-export type VectorEditMode = 'pinch' | 'width' | 'simplify';
-
-export interface VectorEditSettings {
-  mode: VectorEditMode;
-  radius: number;
-  pinchStrength: number;
-  widthFactor: number;
-  simplifyTolerance: number;
 }
 
 export type FrameToolMode = 'create' | 'divide';
@@ -1300,8 +1256,7 @@ export type LayerType =
   | 'vector'
   | 'frame'
   | 'adjustment'
-  | 'text'
-  | 'balloon';
+  | 'text';
 
 export interface LayerItem {
   id: string;
@@ -1353,10 +1308,6 @@ export interface LayerItem {
   comicFrames?: ComicFrame[];
   // Non-destructive Text Layer Data
   textData?: TextLayerData;
-  // Non-destructive Speech Balloon Data
-  balloonData?: SpeechBalloon;
-  // Legacy Speech Balloon array
-  balloons?: SpeechBalloon[];
   // Collaborative Layer Ownership & Owner-Locking
   ownerPeerId?: string | number;
   ownerPeerName?: string;
@@ -1398,8 +1349,7 @@ export function hasTileBackedLayer(layer: Pick<LayerItem, 'type'> | null | undef
     layer?.type === 'raster' ||
     layer?.type === 'vector' ||
     layer?.type === 'frame' ||
-    layer?.type === 'text' ||
-    layer?.type === 'balloon'
+    layer?.type === 'text'
   );
 }
 

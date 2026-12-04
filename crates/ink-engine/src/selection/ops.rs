@@ -1052,7 +1052,7 @@ pub fn lift_floating_selection(
             y: clip.y,
             width: clip.width,
             height: clip.height,
-            rgba: clip.rgba,
+            rgba: Arc::from(clip.rgba),
             before_tiles,
             version: crate::tiles::allocate_tile_version(),
         });

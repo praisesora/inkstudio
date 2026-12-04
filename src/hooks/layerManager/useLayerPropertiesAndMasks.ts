@@ -1,4 +1,4 @@
-import { useCallback } from 'react';
+import { useCallback, useRef } from 'react';
 import {
   AdjustmentLayerData,
   BlendMode,
@@ -7,6 +7,11 @@ import {
   LayerStyles,
   isFolderLikeLayer,
 } from '../../types/editor';
+
+export interface SetBlendModeOptions {
+  /** When true, updates the live compositor preview without recording an Undo history entry. */
+  preview?: boolean;
+}
 import { computeBatchColorLabel } from '../../utils/layerOrganization';
 import {
   addNativeLayer,
@@ -82,24 +87,149 @@ export function useLayerPropertiesAndMasks(
     [activeSessionIdRef, layersRef, setLayers]
   );
 
+  // Track pre-preview blend mode per layer so hover/arrow preview updates the compositor
+  // with `recordHistory: false` and committing records ONE accurate Undo entry (original -> final).
+  const blendPreviewOriginRef = useRef<Map<string, { docId: string; originalMode: BlendMode }>>(
+    new Map()
+  );
+  // FIFO async chain so rapid preview -> preview -> commit IPCs never reorder in Rust.
+  const blendSyncChainRef = useRef<Promise<unknown> | null>(null);
+
+  const enqueueBlendSync = useCallback((task: () => Promise<unknown> | void) => {
+    const prev = blendSyncChainRef.current;
+    if (!prev) {
+      let result: Promise<unknown> | void;
+      try {
+        result = task();
+      } catch {
+        return;
+      }
+      if (result && typeof (result as Promise<unknown>).then === 'function') {
+        const tracked = (result as Promise<unknown>)
+          .catch(() => {})
+          .finally(() => {
+            if (blendSyncChainRef.current === tracked) {
+              blendSyncChainRef.current = null;
+            }
+          });
+        blendSyncChainRef.current = tracked;
+      }
+      return;
+    }
+    const next = prev
+      .then(() => task())
+      .catch(() => {})
+      .finally(() => {
+        if (blendSyncChainRef.current === next) {
+          blendSyncChainRef.current = null;
+        }
+      });
+    blendSyncChainRef.current = next;
+  }, []);
+
   const setBlendMode = useCallback(
-    (id: string, blendMode: BlendMode) => {
+    (id: string, blendMode: BlendMode, options?: SetBlendModeOptions) => {
       const prev = layersRef.current;
       const target = prev.find((l) => l.id === id);
-      if (!target || target.blendMode === blendMode) return;
+      if (!target) return;
+
+      const docId = activeSessionIdRef.current;
+      const isPreview = Boolean(options?.preview);
+      const existingOrigin = blendPreviewOriginRef.current.get(id);
+      const validOrigin =
+        existingOrigin && (!docId || existingOrigin.docId === docId) ? existingOrigin : undefined;
+
+      if (isPreview) {
+        if (!validOrigin && target.blendMode === blendMode) return;
+        const originMode = validOrigin ? validOrigin.originalMode : target.blendMode;
+        if (blendMode === originMode) {
+          blendPreviewOriginRef.current.delete(id);
+        } else if (!validOrigin) {
+          blendPreviewOriginRef.current.set(id, {
+            docId: docId ?? '',
+            originalMode: originMode,
+          });
+        }
+
+        if (target.blendMode !== blendMode) {
+          const next = prev.map((l) => (l.id === id ? { ...l, blendMode } : l));
+          layersRef.current = next;
+          setLayers(next);
+          if (docId) {
+            enqueueBlendSync(() =>
+              updateNativeLayer(docId, id, {
+                blendMode,
+                recordHistory: false,
+              })
+            );
+          }
+        }
+        return;
+      }
+
+      // Commit path (click / Enter / wheel / direct call)
+      blendPreviewOriginRef.current.delete(id);
+
+      if (validOrigin) {
+        const originalMode = validOrigin.originalMode;
+        if (blendMode === originalMode) {
+          // User previewed other modes and committed back to the original mode: restore without Undo entry.
+          if (target.blendMode !== blendMode) {
+            const next = prev.map((l) => (l.id === id ? { ...l, blendMode } : l));
+            layersRef.current = next;
+            setLayers(next);
+            if (docId) {
+              enqueueBlendSync(() =>
+                updateNativeLayer(docId, id, {
+                  blendMode,
+                  recordHistory: false,
+                })
+              );
+            }
+          }
+          return;
+        }
+
+        if (target.blendMode !== blendMode) {
+          const next = prev.map((l) => (l.id === id ? { ...l, blendMode } : l));
+          layersRef.current = next;
+          setLayers(next);
+        }
+        if (docId) {
+          // Restore Rust baseline to pre-preview mode without history, then apply final mode
+          // with `recordHistory: true` so Undo restores `originalMode` cleanly in one step.
+          enqueueBlendSync(async () => {
+            await updateNativeLayer(docId, id, {
+              blendMode: originalMode,
+              recordHistory: false,
+            });
+            await updateNativeLayer(docId, id, {
+              blendMode,
+              recordHistory: true,
+              historyLabel: t('Blend Mode ({mode})', { mode: tc('blendModeId', blendMode) }),
+              coalesceKey: `blendMode:${id}`,
+            });
+          });
+        }
+        return;
+      }
+
+      if (target.blendMode === blendMode) return;
       const next = prev.map((l) => (l.id === id ? { ...l, blendMode } : l));
       layersRef.current = next;
       setLayers(next);
-      const docId = activeSessionIdRef.current;
       if (docId) {
-        void updateNativeLayer(docId, id, {
-          blendMode,
-          recordHistory: true,
-          historyLabel: t('Blend Mode ({mode})', { mode: tc('blendModeId', blendMode) }),
-        });
+        enqueueBlendSync(() =>
+          updateNativeLayer(docId, id, {
+            blendMode,
+            recordHistory: true,
+            historyLabel: t('Blend Mode ({mode})', { mode: tc('blendModeId', blendMode) }),
+            coalesceKey: `blendMode:${id}`,
+          })
+        );
       }
     },
-    [activeSessionIdRef, layersRef, setLayers]
+    [activeSessionIdRef, enqueueBlendSync, layersRef, setLayers]
   );
 
   const toggleLock = useCallback(

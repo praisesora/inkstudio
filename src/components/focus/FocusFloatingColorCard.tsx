@@ -1,10 +1,15 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { ArrowLeftRight, ChevronDown, Minus, X } from 'lucide-react';
 import { CanvasColorMode } from '../../types/editor';
 import { FocusHudPoint } from '../../types/workspace';
 import { toolStoreActions, useToolStore, workspaceStoreActions } from '../../stores';
 import { ColorWheel } from '../ColorWheel';
-import { FocusGripDots, getFocusHudSurfaceStyle, useFocusHudDrag } from './focusHudUtils';
+import {
+  FocusGripDots,
+  getFocusHudSurfaceStyle,
+  notifyOccludersDirty,
+  useFocusHudDrag,
+} from './focusHudUtils';
 import { useI18n } from '../../i18n';
 
 export interface FocusFloatingColorCardProps {
@@ -34,6 +39,11 @@ export const FocusFloatingColorCard: React.FC<FocusFloatingColorCardProps> = Rea
       customPosition
     );
 
+    useEffect(() => {
+      notifyOccludersDirty();
+      return () => notifyOccludersDirty();
+    }, [collapsed, leftHandedMode, customPosition?.x, customPosition?.y]);
+
     const activeHex = (activeTarget === 'primary' ? primaryColor : secondaryColor).toUpperCase();
     const isFixed = Boolean(customPosition);
     const anchorSide = isFixed ? 'custom' : leftHandedMode ? 'left' : 'right';
@@ -62,6 +72,7 @@ export const FocusFloatingColorCard: React.FC<FocusFloatingColorCardProps> = Rea
         role="region"
         aria-label={t('Focus Color Wheel')}
         data-testid="focus-color-card"
+        data-native-occluder="true"
         data-anchor-side={anchorSide}
         data-collapsed={String(collapsed)}
         data-hud-blur={floatingOpacity < 0.98 ? 'true' : 'false'}

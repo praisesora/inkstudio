@@ -420,6 +420,10 @@ const ScrubSliderInner: React.FC<ScrubSliderProps> = ({
         }
       }
 
+      // Blur after pointer drag so Arrow keys return to canvas/selection nudging
+      // while keyboard Tab focus remains fully accessible.
+      sliderElRef.current?.blur?.();
+
       if (!cancelled) {
         onCommit?.(finalVal);
       }
@@ -603,6 +607,7 @@ const ScrubSliderInner: React.FC<ScrubSliderProps> = ({
         onPointerMove={handleTrackPointerMove}
         onPointerUp={(e) => finishDrag(e, false)}
         onPointerCancel={(e) => finishDrag(e, true)}
+        onLostPointerCapture={(e) => finishDrag(e, true)}
         onDoubleClick={handleDoubleClick}
         onKeyDown={handleKeyDown}
         className={`group select-none touch-none focus:outline-none ${
@@ -718,6 +723,7 @@ const ScrubSliderInner: React.FC<ScrubSliderProps> = ({
       onPointerMove={handleTrackPointerMove}
       onPointerUp={(e) => finishDrag(e, false)}
       onPointerCancel={(e) => finishDrag(e, true)}
+      onLostPointerCapture={(e) => finishDrag(e, true)}
       onDoubleClick={handleDoubleClick}
       onKeyDown={handleKeyDown}
       className={`group relative w-full ${SCRUBBER_HEIGHT_CLASSES[size]} rounded-ui-sm border overflow-hidden select-none touch-none transition-colors focus:outline-none focus-visible:border-ui-focus ${

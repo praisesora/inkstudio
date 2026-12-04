@@ -1,28 +1,396 @@
-import React from 'react';
-import { Smartphone, Archive } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { TipOutline } from '../../utils/brushOutline';
 import { toolStoreActions, useNativeDiagnostics, useToolStore } from '../../stores';
 import { StraightRulerOverlay } from '../StraightRulerOverlay';
 import { PerspectiveRulerOverlay } from '../PerspectiveRulerOverlay';
-import { SmartphoneViewportSimulator } from '../SmartphoneViewportSimulator';
 import { AnimationTimeline } from '../AnimationTimeline';
+import { notifyOccludersDirty } from '../focus/focusHudUtils';
+import {
+  CAMERA_CHANGE_EVENT,
+  CameraTransformState,
+  CanvasNavigationHandle,
+} from '../../hooks/useCanvasNavigation';
+import { getCanvasToViewportMatrix } from '../../utils/canvasUtils';
+import { CanvasDimensions } from '../../types/editor';
 import { CanvasAreaProps } from './types';
 import { useI18n } from '../../i18n';
 import type { NativeEngineDiagnostics } from '../../utils/nativeEngineBridge';
 
-interface NativeGpuPerfHudProps {
-  onClearNativeCanvas?: () => void;
+export const DEBUG_PERF_HUD_STORAGE_KEY = 'inkstudio:debugPerfHud';
+const SYMMETRY_RULER_STORAGE_KEY = 'inkstudio:symmetryRuler';
+const SYMMETRY_RULER_CHANGE_EVENT = 'ink:symmetry-ruler-change';
+
+type Wave2BDiagnostics = NativeEngineDiagnostics & {
+  colorAtlasGrows?: number;
+  colorAtlasEvictions?: number;
+  validationErrorCount?: number;
+  totalAllocatedVramBytes?: number;
+  syncReadbackMs?: number;
+  droppedEvents?: number;
+};
+
+export interface SymmetryGuideConfig {
+  enabled: boolean;
+  visible: boolean;
+  mode: 'off' | 'vertical' | 'horizontal' | 'quadrant' | 'radial' | 'kaleidoscope';
+  centerX: number;
+  centerY: number;
+  angleDeg: number;
+  radialCount: number;
+}
+
+export interface SymmetryGuideSegment {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  isRay: boolean;
+}
+
+const DEFAULT_SYMMETRY_GUIDE: SymmetryGuideConfig = {
+  enabled: false,
+  visible: true,
+  mode: 'vertical',
+  centerX: 0.5,
+  centerY: 0.5,
+  angleDeg: 0,
+  radialCount: 6,
+};
+
+function readSymmetryGuideConfig(): SymmetryGuideConfig {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const raw = localStorage.getItem(SYMMETRY_RULER_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<SymmetryGuideConfig>;
+        if (parsed && typeof parsed === 'object') {
+          return {
+            enabled: Boolean(parsed.enabled),
+            visible: parsed.visible !== false,
+            mode: parsed.mode || 'vertical',
+            centerX: Number.isFinite(parsed.centerX)
+              ? Math.max(0, Math.min(1, Number(parsed.centerX)))
+              : 0.5,
+            centerY: Number.isFinite(parsed.centerY)
+              ? Math.max(0, Math.min(1, Number(parsed.centerY)))
+              : 0.5,
+            angleDeg: Number.isFinite(parsed.angleDeg) ? Number(parsed.angleDeg) : 0,
+            radialCount: Number.isFinite(parsed.radialCount)
+              ? Math.max(2, Math.min(16, Math.round(Number(parsed.radialCount))))
+              : 6,
+          };
+        }
+      }
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+  return { ...DEFAULT_SYMMETRY_GUIDE };
+}
+
+/**
+ * Pure document-space symmetry guide line generator matching `crates/ink-engine/src/stroke/rulers.rs`.
+ */
+export function computeSymmetryGuideAxes(
+  config: SymmetryGuideConfig,
+  dimensions: Pick<CanvasDimensions, 'width' | 'height'>
+): { cx: number; cy: number; segments: SymmetryGuideSegment[] } {
+  const cx = config.centerX * dimensions.width;
+  const cy = config.centerY * dimensions.height;
+  if (!config.enabled || !config.visible || config.mode === 'off') {
+    return { cx, cy, segments: [] };
+  }
+  const extent = Math.max(512, Math.hypot(dimensions.width, dimensions.height) * 2.5);
+  const phi = (config.angleDeg * Math.PI) / 180;
+  const vertAxis = phi + Math.PI / 2;
+
+  const fullLine = (angleRad: number): SymmetryGuideSegment => {
+    const dx = Math.cos(angleRad) * extent;
+    const dy = Math.sin(angleRad) * extent;
+    return { x1: cx - dx, y1: cy - dy, x2: cx + dx, y2: cy + dy, isRay: false };
+  };
+
+  const ray = (angleRad: number): SymmetryGuideSegment => {
+    const dx = Math.cos(angleRad) * extent;
+    const dy = Math.sin(angleRad) * extent;
+    return { x1: cx, y1: cy, x2: cx + dx, y2: cy + dy, isRay: true };
+  };
+
+  switch (config.mode) {
+    case 'vertical':
+      return { cx, cy, segments: [fullLine(vertAxis)] };
+    case 'horizontal':
+      return { cx, cy, segments: [fullLine(phi)] };
+    case 'quadrant':
+      return { cx, cy, segments: [fullLine(vertAxis), fullLine(phi)] };
+    case 'radial': {
+      const n = Math.max(2, Math.min(16, Math.round(config.radialCount || 6)));
+      const step = (Math.PI * 2) / n;
+      const segments: SymmetryGuideSegment[] = [];
+      for (let k = 0; k < n; k++) {
+        segments.push(ray(vertAxis + k * step));
+      }
+      return { cx, cy, segments };
+    }
+    case 'kaleidoscope': {
+      const n = Math.max(2, Math.min(16, Math.round(config.radialCount || 6)));
+      const step = Math.PI / n;
+      const segments: SymmetryGuideSegment[] = [];
+      for (let k = 0; k < n; k++) {
+        segments.push(fullLine(vertAxis + k * step));
+      }
+      return { cx, cy, segments };
+    }
+    default:
+      return { cx, cy, segments: [] };
+  }
+}
+
+/**
+ * Isolated, zero-rerender Symmetry Axis SVG guide layer.
+ * Tracks live `CAMERA_CHANGE_EVENT` (pan/zoom/rotation/flip) directly on DOM SVG transform attributes.
+ */
+const SymmetryRulerGuides: React.FC<{
+  dimensions: CanvasDimensions;
+  livePan: { x: number; y: number };
+  liveZoom: number;
+  liveRotation: number;
+  liveFlipX: boolean;
+  liveFlipY: boolean;
+  navigation?: CanvasNavigationHandle;
+}> = React.memo(
+  ({ dimensions, livePan, liveZoom, liveRotation, liveFlipX, liveFlipY, navigation }) => {
+    const [config, setConfig] = useState<SymmetryGuideConfig>(readSymmetryGuideConfig);
+    const matrixGroupRef = useRef<SVGGElement>(null);
+    const centerHubRef = useRef<SVGGElement>(null);
+
+    const cameraRef = useRef<CameraTransformState>(
+      navigation
+        ? navigation.getCameraState()
+        : {
+            pan: livePan,
+            zoom: liveZoom,
+            rotation: liveRotation,
+            flipX: liveFlipX,
+            flipY: liveFlipY,
+          }
+    );
+
+    useEffect(() => {
+      if (typeof window === 'undefined') return;
+      const handleSymChange = (ev: Event) => {
+        const detail = (ev as CustomEvent<SymmetryGuideConfig>).detail;
+        if (detail && typeof detail === 'object') {
+          setConfig({ ...DEFAULT_SYMMETRY_GUIDE, ...detail });
+        }
+      };
+      const handleStorage = () => setConfig(readSymmetryGuideConfig());
+      window.addEventListener(SYMMETRY_RULER_CHANGE_EVENT, handleSymChange);
+      window.addEventListener('storage', handleStorage);
+      return () => {
+        window.removeEventListener(SYMMETRY_RULER_CHANGE_EVENT, handleSymChange);
+        window.removeEventListener('storage', handleStorage);
+      };
+    }, []);
+
+    const isVisible = config.enabled && config.visible && config.mode !== 'off';
+    const { cx, cy, segments } = useMemo(
+      () => computeSymmetryGuideAxes(config, dimensions),
+      [config, dimensions]
+    );
+
+    const dimsRef = useRef(dimensions);
+    dimsRef.current = dimensions;
+    const centerDocRef = useRef({ cx, cy });
+    centerDocRef.current = { cx, cy };
+
+    const applyCameraToDom = (cam: CameraTransformState) => {
+      if (!matrixGroupRef.current && !centerHubRef.current) return;
+      const m = getCanvasToViewportMatrix(
+        cam.pan,
+        cam.zoom,
+        cam.rotation,
+        dimsRef.current,
+        1,
+        1,
+        cam.flipX,
+        cam.flipY
+      );
+      if (matrixGroupRef.current) {
+        matrixGroupRef.current.setAttribute(
+          'transform',
+          `matrix(${m.a} ${m.b} ${m.c} ${m.d} ${m.e} ${m.f})`
+        );
+      }
+      if (centerHubRef.current) {
+        const { cx: docX, cy: docY } = centerDocRef.current;
+        const sx = Math.round((m.a * docX + m.c * docY + m.e) * 100) / 100;
+        const sy = Math.round((m.b * docX + m.d * docY + m.f) * 100) / 100;
+        centerHubRef.current.setAttribute('transform', `translate(${sx} ${sy})`);
+      }
+    };
+
+    // Sync camera props into cameraRef ONLY when camera props or navigation handle actually change
+    // (never on config-only re-renders, so live CAMERA_CHANGE_EVENT state is never clobbered).
+    useEffect(() => {
+      const nextCam = navigation
+        ? navigation.getCameraState()
+        : {
+            pan: livePan,
+            zoom: liveZoom,
+            rotation: liveRotation,
+            flipX: liveFlipX,
+            flipY: liveFlipY,
+          };
+      cameraRef.current = nextCam;
+      applyCameraToDom(nextCam);
+    }, [navigation, livePan.x, livePan.y, liveZoom, liveRotation, liveFlipX, liveFlipY]);
+
+    // Re-apply latest live camera when visibility, center hub coordinates, or document dimensions change.
+    useEffect(() => {
+      if (!isVisible) return;
+      const latestCam = navigation ? navigation.getCameraState() : cameraRef.current;
+      cameraRef.current = latestCam;
+      applyCameraToDom(latestCam);
+    }, [isVisible, cx, cy, dimensions.width, dimensions.height, navigation]);
+
+    // Subscribe to live zero-rerender camera updates even while hidden so toggling Symmetry ON never sees stale cameraRef.
+    useEffect(() => {
+      const cleanups: Array<() => void> = [];
+      if (navigation && typeof navigation.subscribeCamera === 'function') {
+        cleanups.push(
+          navigation.subscribeCamera((cam) => {
+            cameraRef.current = cam;
+            applyCameraToDom(cam);
+          })
+        );
+      }
+      if (typeof window !== 'undefined') {
+        const handleCamera = (ev: Event) => {
+          const detail = (ev as CustomEvent<CameraTransformState>).detail;
+          if (!detail) return;
+          cameraRef.current = detail;
+          applyCameraToDom(detail);
+        };
+        window.addEventListener(CAMERA_CHANGE_EVENT, handleCamera);
+        cleanups.push(() => window.removeEventListener(CAMERA_CHANGE_EVENT, handleCamera));
+      }
+      return () => {
+        for (const fn of cleanups) fn();
+      };
+    }, [navigation]);
+
+    if (!isVisible || segments.length === 0) return null;
+
+    const activeCam = navigation ? navigation.getCameraState() : cameraRef.current;
+    const initialMatrix = getCanvasToViewportMatrix(
+      activeCam.pan,
+      activeCam.zoom,
+      activeCam.rotation,
+      dimensions,
+      1,
+      1,
+      activeCam.flipX,
+      activeCam.flipY
+    );
+    const initSx = Math.round((initialMatrix.a * cx + initialMatrix.c * cy + initialMatrix.e) * 100) / 100;
+    const initSy = Math.round((initialMatrix.b * cx + initialMatrix.d * cy + initialMatrix.f) * 100) / 100;
+
+    return (
+      <svg
+        data-testid="symmetry-ruler-guides"
+        data-symmetry-mode={config.mode}
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0 z-[25] w-full h-full overflow-hidden select-none"
+      >
+        <g
+          ref={matrixGroupRef}
+          data-testid="symmetry-ruler-matrix-group"
+          transform={`matrix(${initialMatrix.a} ${initialMatrix.b} ${initialMatrix.c} ${initialMatrix.d} ${initialMatrix.e} ${initialMatrix.f})`}
+        >
+          {segments.map((seg, idx) => (
+            <React.Fragment key={idx}>
+              <line
+                x1={seg.x1}
+                y1={seg.y1}
+                x2={seg.x2}
+                y2={seg.y2}
+                stroke="rgba(0, 0, 0, 0.45)"
+                strokeWidth={2.5}
+                strokeDasharray={seg.isRay ? '5 4' : '7 4'}
+                vectorEffect="non-scaling-stroke"
+              />
+              <line
+                data-testid={`symmetry-guide-axis-${idx}`}
+                x1={seg.x1}
+                y1={seg.y1}
+                x2={seg.x2}
+                y2={seg.y2}
+                stroke="rgba(56, 189, 248, 0.88)"
+                strokeWidth={1.25}
+                strokeDasharray={seg.isRay ? '5 4' : '7 4'}
+                vectorEffect="non-scaling-stroke"
+              />
+            </React.Fragment>
+          ))}
+        </g>
+
+        {/* Constant screen-size center hub reticle */}
+        <g
+          ref={centerHubRef}
+          data-testid="symmetry-ruler-center"
+          transform={`translate(${initSx} ${initSy})`}
+        >
+          <polygon
+            points="0,-6 6,0 0,6 -6,0"
+            fill="rgba(56, 189, 248, 0.18)"
+            stroke="rgba(0, 0, 0, 0.72)"
+            strokeWidth={2.2}
+          />
+          <polygon
+            points="0,-6 6,0 0,6 -6,0"
+            fill="none"
+            stroke="rgba(56, 189, 248, 0.95)"
+            strokeWidth={1.2}
+          />
+          <circle cx={0} cy={0} r={1.5} fill="rgba(255, 255, 255, 0.95)" />
+        </g>
+      </svg>
+    );
+  }
+);
+SymmetryRulerGuides.displayName = 'SymmetryRulerGuides';
+
+export interface EyedropperLoupeEventDetail {
+  active: boolean;
+  x?: number;
+  y?: number;
+  sampledColor?: string;
+  currentColor?: string;
+}
+
+export interface ActionToastEventDetail {
+  message: string;
+  kind?: 'history' | 'nav' | 'tool';
+}
+
+function readDebugPerfHudEnabled(): boolean {
+  try {
+    return typeof localStorage !== 'undefined' && localStorage.getItem(DEBUG_PERF_HUD_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
 }
 
 /**
  * Isolated leaf component that subscribes to 4 Hz `native-engine://diagnostics` updates via
- * `useSyncExternalStore` ONLY while mounted. Keeps `CanvasArea` and `CanvasViewportHud` at
- * zero re-renders during strokes, and omits `data-native-occluder` with fixed-width numeric
- * columns so changing FPS/latency digits never trigger `setNativeOccludedRects` IPC.
+ * `useSyncExternalStore` ONLY while mounted. Gated behind `localStorage['inkstudio:debugPerfHud'] === '1'`
+ * so production artists never see a debug telemetry strip or accidental clear button, and stays
+ * strictly `pointer-events-none` without `data-native-occluder` so 4 Hz digit updates never
+ * trigger `setNativeOccludedRects` IPC or block canvas drawing underneath.
  */
-const NativeGpuPerfHud: React.FC<NativeGpuPerfHudProps> = React.memo(({ onClearNativeCanvas }) => {
-  const { t } = useI18n();
-  const nativeDiagnostics = useNativeDiagnostics();
+const NativeGpuPerfHud: React.FC = React.memo(() => {
+  const nativeDiagnostics = useNativeDiagnostics() as Wave2BDiagnostics | null;
 
   const renderFpsReadout = () => {
     if (!nativeDiagnostics) {
@@ -65,6 +433,16 @@ const NativeGpuPerfHud: React.FC<NativeGpuPerfHudProps> = React.memo(({ onClearN
     );
   };
 
+  const hasWave2BCounters = Boolean(
+    nativeDiagnostics &&
+      (typeof nativeDiagnostics.totalAllocatedVramBytes === 'number' ||
+        typeof nativeDiagnostics.colorAtlasGrows === 'number' ||
+        typeof nativeDiagnostics.colorAtlasEvictions === 'number' ||
+        typeof nativeDiagnostics.syncReadbackMs === 'number' ||
+        typeof nativeDiagnostics.validationErrorCount === 'number' ||
+        typeof nativeDiagnostics.droppedEvents === 'number')
+  );
+
   return (
     <div
       data-testid="native-gpu-perf-hud"
@@ -93,26 +471,229 @@ const NativeGpuPerfHud: React.FC<NativeGpuPerfHudProps> = React.memo(({ onClearN
           ? `I2P ${nativeDiagnostics.inputToPresentMs.toFixed(2)}ms`
           : 'I2P --'}
       </span>
-      {onClearNativeCanvas && (
-        <>
-          <span className="text-ui-subtle">|</span>
-          <button
-            type="button"
-            onPointerDown={(e) => e.stopPropagation()}
-            onWheel={(e) => e.stopPropagation()}
-            onClick={onClearNativeCanvas}
-            className="pointer-events-auto px-1.5 py-0.5 rounded-ui-xs bg-ui-control hover:bg-ui-control-hover text-ui-primary border border-ui-subtle transition-colors cursor-pointer"
-            title={t('Clear test GPU stroke canvas')}
-          >
-            {t('Clear')}
-          </button>
-        </>
+      {hasWave2BCounters && nativeDiagnostics && (
+        <span
+          data-testid="native-gpu-perf-wave2b"
+          className="inline-flex items-center gap-1.5 pl-1.5 border-l border-ui-subtle text-ui-muted"
+        >
+          {typeof nativeDiagnostics.totalAllocatedVramBytes === 'number' && (
+            <span title="Total allocated GPU VRAM">
+              {`vramMB ${(nativeDiagnostics.totalAllocatedVramBytes / (1024 * 1024)).toFixed(0)}`}
+            </span>
+          )}
+          {typeof nativeDiagnostics.colorAtlasGrows === 'number' && (
+            <span title="Color tile atlas grows">{`atlasGrow ${nativeDiagnostics.colorAtlasGrows}`}</span>
+          )}
+          {typeof nativeDiagnostics.colorAtlasEvictions === 'number' && (
+            <span title="Color tile atlas evictions">{`evict ${nativeDiagnostics.colorAtlasEvictions}`}</span>
+          )}
+          {typeof nativeDiagnostics.syncReadbackMs === 'number' && (
+            <span title="Synchronous GPU readback time">
+              {`readbackMs ${nativeDiagnostics.syncReadbackMs.toFixed(1)}`}
+            </span>
+          )}
+          {typeof nativeDiagnostics.validationErrorCount === 'number' && (
+            <span
+              className={nativeDiagnostics.validationErrorCount > 0 ? 'text-ui-danger font-medium' : undefined}
+              title="wgpu validation errors"
+            >
+              {`valErr ${nativeDiagnostics.validationErrorCount}`}
+            </span>
+          )}
+          {typeof nativeDiagnostics.droppedEvents === 'number' && (
+            <span
+              className={nativeDiagnostics.droppedEvents > 0 ? 'text-ui-warning font-medium' : undefined}
+              title="Dropped telemetry events"
+            >
+              {`dropEvt ${nativeDiagnostics.droppedEvents}`}
+            </span>
+          )}
+        </span>
       )}
     </div>
   );
 });
 
 NativeGpuPerfHud.displayName = 'NativeGpuPerfHud';
+
+interface LoupeState {
+  x: number;
+  y: number;
+  sampledColor: string;
+  currentColor: string;
+}
+
+/**
+ * Isolated Eyedropper Color Loupe ring: listens to `ink:eyedropper-loupe` without re-rendering
+ * `CanvasViewportHud`. Top half = newly sampled color, bottom half = current foreground color,
+ * double light+dark border for contrast on both dark and white canvases.
+ */
+const EyedropperColorLoupe: React.FC = React.memo(() => {
+  const [loupe, setLoupe] = useState<LoupeState | null>(null);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleLoupe = (ev: Event) => {
+      const detail = (ev as CustomEvent<EyedropperLoupeEventDetail>).detail;
+      if (!detail || !detail.active) {
+        setLoupe(null);
+        return;
+      }
+      const x = Number.isFinite(detail.x) ? Number(detail.x) : 0;
+      const y = Number.isFinite(detail.y) ? Number(detail.y) : 0;
+      const sampledColor = detail.sampledColor || '#000000';
+      const currentColor = detail.currentColor || useToolStore.getState().primaryColor || '#000000';
+      setLoupe({ x, y, sampledColor, currentColor });
+    };
+    window.addEventListener('ink:eyedropper-loupe', handleLoupe);
+    return () => window.removeEventListener('ink:eyedropper-loupe', handleLoupe);
+  }, []);
+
+  if (!loupe) return null;
+
+  const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+  const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+  const clampedX = Math.max(54, Math.min(Math.max(54, vw - 54), loupe.x));
+  const clampedY = Math.max(54, Math.min(Math.max(54, vh - 76), loupe.y));
+  const hexLabel = loupe.sampledColor.toUpperCase();
+
+  return (
+    <div
+      data-testid="eyedropper-color-loupe"
+      data-sampled-color={hexLabel}
+      data-current-color={loupe.currentColor.toUpperCase()}
+      className="pointer-events-none fixed z-[70] select-none w-[96px] h-[96px]"
+      style={{
+        left: `${clampedX}px`,
+        top: `${clampedY}px`,
+        transform: 'translate(-50%, -50%)',
+      }}
+    >
+      <svg
+        width={96}
+        height={96}
+        viewBox="0 0 96 96"
+        aria-hidden="true"
+        className="block overflow-visible drop-shadow-[0_3px_10px_rgba(0,0,0,0.45)]"
+      >
+        {/* Top semicircle: new sampled color */}
+        <path
+          data-testid="eyedropper-loupe-sampled-arc"
+          d="M 10 48 A 38 38 0 0 1 86 48"
+          fill="none"
+          stroke={loupe.sampledColor}
+          strokeWidth={12}
+          strokeLinecap="butt"
+        />
+        {/* Bottom semicircle: current foreground color */}
+        <path
+          data-testid="eyedropper-loupe-current-arc"
+          d="M 86 48 A 38 38 0 0 1 10 48"
+          fill="none"
+          stroke={loupe.currentColor}
+          strokeWidth={12}
+          strokeLinecap="butt"
+        />
+        {/* Crisp horizontal divider seams between new (top) and current (bottom) */}
+        <line x1={4} y1={48} x2={16} y2={48} stroke="rgba(0,0,0,0.75)" strokeWidth={1.2} />
+        <line x1={80} y1={48} x2={92} y2={48} stroke="rgba(0,0,0,0.75)" strokeWidth={1.2} />
+        {/* Outer double border (dark + light) */}
+        <circle cx={48} cy={48} r={44.5} fill="none" stroke="rgba(0,0,0,0.78)" strokeWidth={1.25} />
+        <circle cx={48} cy={48} r={43.5} fill="none" stroke="rgba(255,255,255,0.92)" strokeWidth={1} />
+        {/* Inner double border around transparent sampling window */}
+        <circle cx={48} cy={48} r={32} fill="none" stroke="rgba(255,255,255,0.92)" strokeWidth={1} />
+        <circle cx={48} cy={48} r={31} fill="none" stroke="rgba(0,0,0,0.75)" strokeWidth={1.25} />
+        {/* Center pixel precision crosshair */}
+        <line x1={43} y1={48} x2={53} y2={48} stroke="rgba(255,255,255,0.95)" strokeWidth={2} />
+        <line x1={48} y1={43} x2={48} y2={53} stroke="rgba(255,255,255,0.95)" strokeWidth={2} />
+        <line x1={43} y1={48} x2={53} y2={48} stroke="rgba(0,0,0,0.9)" strokeWidth={1} />
+        <line x1={48} y1={43} x2={48} y2={53} stroke="rgba(0,0,0,0.9)" strokeWidth={1} />
+      </svg>
+      <div
+        data-testid="eyedropper-loupe-hex"
+        className="absolute left-1/2 top-[calc(100%+4px)] px-2 py-0.5 rounded-full bg-ui-floating border border-ui-default shadow-ui-floating text-[10px] font-ui-mono tabular-nums text-ui-primary tracking-wide whitespace-nowrap"
+        style={{ transform: 'translateX(-50%)' }}
+      >
+        {hexLabel}
+      </div>
+    </div>
+  );
+});
+EyedropperColorLoupe.displayName = 'EyedropperColorLoupe';
+
+interface ActionToastState {
+  message: string;
+  kind: 'history' | 'nav' | 'tool';
+  fading: boolean;
+}
+
+const ACTION_TOAST_FADE_MS = 920;
+const ACTION_TOAST_HIDE_MS = 1150;
+
+/**
+ * Isolated transient studio feedback pill listening to `ink:action-toast` (e.g. Undo/Redo,
+ * rotation detent snap, view reset). Non-blocking (`pointer-events-none`) and auto-fades cleanly.
+ */
+const StudioActionToast: React.FC = React.memo(() => {
+  const [toast, setToast] = useState<ActionToastState | null>(null);
+  const fadeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const clearTimers = () => {
+      if (fadeTimerRef.current !== null) {
+        clearTimeout(fadeTimerRef.current);
+        fadeTimerRef.current = null;
+      }
+      if (hideTimerRef.current !== null) {
+        clearTimeout(hideTimerRef.current);
+        hideTimerRef.current = null;
+      }
+    };
+
+    const handleToast = (ev: Event) => {
+      const detail = (ev as CustomEvent<ActionToastEventDetail>).detail;
+      const msg = detail?.message?.trim();
+      if (!msg) return;
+      clearTimers();
+      const kind = detail.kind ?? 'tool';
+      setToast({ message: msg, kind, fading: false });
+      fadeTimerRef.current = setTimeout(() => {
+        setToast((prev) => (prev ? { ...prev, fading: true } : null));
+      }, ACTION_TOAST_FADE_MS);
+      hideTimerRef.current = setTimeout(() => {
+        setToast(null);
+      }, ACTION_TOAST_HIDE_MS);
+    };
+
+    window.addEventListener('ink:action-toast', handleToast);
+    return () => {
+      window.removeEventListener('ink:action-toast', handleToast);
+      clearTimers();
+    };
+  }, []);
+
+  if (!toast) return null;
+
+  return (
+    <div
+      data-testid="canvas-action-toast"
+      data-toast-kind={toast.kind}
+      data-fading={String(toast.fading)}
+      role="status"
+      aria-live="polite"
+      className={`pointer-events-none absolute bottom-14 left-1/2 z-[65] px-3 py-1 rounded-full bg-ui-floating border border-ui-default shadow-ui-floating text-[11px] font-medium text-ui-primary flex items-center gap-1.5 whitespace-nowrap select-none transition-opacity duration-200 ${
+        toast.fading ? 'opacity-0' : 'opacity-100'
+      }`}
+      style={{ transform: 'translateX(-50%)' }}
+    >
+      <span aria-hidden="true" className="w-1.5 h-1.5 rounded-full bg-ui-accent shrink-0" />
+      <span>{toast.message}</span>
+    </div>
+  );
+});
+StudioActionToast.displayName = 'StudioActionToast';
 
 export interface CanvasViewportHudProps {
   canvasProps: CanvasAreaProps;
@@ -146,7 +727,7 @@ export interface CanvasViewportHudProps {
 export const CanvasViewportHud: React.FC<CanvasViewportHudProps> = ({
   canvasProps,
   cursorRingRef,
-  pointerStatRef,
+  pointerStatRef: _pointerStatRef,
   livePan,
   liveZoom,
   liveRotation,
@@ -168,9 +749,22 @@ export const CanvasViewportHud: React.FC<CanvasViewportHudProps> = ({
   quickPalettePos,
   setQuickPalettePos,
   nativeCanvasActive = false,
-  onClearNativeCanvas,
+  onClearNativeCanvas: _onClearNativeCanvas,
 }) => {
   const { t } = useI18n();
+  const [debugPerfHudEnabled, setDebugPerfHudEnabled] = useState<boolean>(readDebugPerfHudEnabled);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const syncDebugFlag = () => setDebugPerfHudEnabled(readDebugPerfHudEnabled());
+    window.addEventListener('storage', syncDebugFlag);
+    return () => window.removeEventListener('storage', syncDebugFlag);
+  }, []);
+
+  useEffect(() => {
+    notifyOccludersDirty();
+  }, [quickPalettePos?.x, quickPalettePos?.y, Boolean(quickPalettePos)]);
+
   const {
     viewportRef,
     dimensions,
@@ -190,11 +784,6 @@ export const CanvasViewportHud: React.FC<CanvasViewportHudProps> = ({
     onUndo,
     onRedo,
     onFlipHorizontal,
-    isWebtoonMode = false,
-    onToggleWebtoonMode,
-    onOpenWebtoonExport,
-    showCursorCoordinates = false,
-    showPressureInStatusBar = false,
     animationTimeline = null,
     onUpdateAnimationTimeline,
     layers,
@@ -204,6 +793,12 @@ export const CanvasViewportHud: React.FC<CanvasViewportHudProps> = ({
     isExternalFileDropActive = false,
     externalFileDropKind,
   } = canvasProps;
+
+  const resizeAngleRad = (totalAngleDeg * Math.PI) / 180;
+  const resizePreviewHalfH =
+    (Math.abs(cursorWidth * Math.sin(resizeAngleRad)) +
+      Math.abs(cursorHeight * Math.cos(resizeAngleRad))) /
+    2;
 
   const showCircleDirectionTick =
     isCursorRotating && !isCustomTip && !isSquare && Math.abs(thicknessRatio - 1) < 0.08;
@@ -216,6 +811,17 @@ export const CanvasViewportHud: React.FC<CanvasViewportHudProps> = ({
 
   return (
     <>
+      {/* Live Non-Blocking Symmetry Axis SVG Guide Lines (zero React re-renders on camera moves) */}
+      <SymmetryRulerGuides
+        dimensions={dimensions}
+        livePan={livePan}
+        liveZoom={liveZoom}
+        liveRotation={liveRotation}
+        liveFlipX={liveFlipX}
+        liveFlipY={liveFlipY}
+        navigation={navigation}
+      />
+
       {/* Interactive Straight Ruler Overlay */}
       {straightRuler && straightRuler.enabled && onUpdateStraightRuler && (
         <StraightRulerOverlay
@@ -367,80 +973,96 @@ export const CanvasViewportHud: React.FC<CanvasViewportHudProps> = ({
       {/* Floating Visual Preview for On-Canvas Brush Resizing (Ctrl + Alt + Drag) */}
       {isResizingBrush && (
         <div
-          className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 z-50 flex items-center justify-center"
+          data-testid="brush-resize-preview-anchor"
+          className="pointer-events-none absolute z-50"
           style={{
             left: `${resizePreviewX}px`,
             top: `${resizePreviewY}px`,
-            width: `${cursorWidth}px`,
-            height: `${cursorHeight}px`,
-            transform: `translate(-50%, -50%) rotate(${totalAngleDeg}deg)`,
-            transformOrigin: 'center center',
           }}
         >
-          {isCustomTip && tipOutline ? (
-            <svg
-              viewBox={tipOutline.viewBox}
-              preserveAspectRatio="none"
-              className="w-full h-full overflow-visible pointer-events-none"
-              style={{ display: 'block' }}
-            >
-              <path
-                d={tipOutline.path}
-                fill="rgba(239, 68, 68, 0.35)"
-                stroke="rgba(255, 255, 255, 0.95)"
-                strokeWidth="2.5"
-                strokeLinejoin="round"
-                vectorEffect="non-scaling-stroke"
-              />
-              <path
-                d={tipOutline.path}
-                fill="none"
-                stroke="rgba(0, 0, 0, 0.9)"
-                strokeWidth="1"
-                strokeLinejoin="round"
-                vectorEffect="non-scaling-stroke"
-              />
-            </svg>
-          ) : (
-            <>
-              {/* Outer diameter & hardness preview circle */}
-              {(() => {
-                const previewHardness =
-                  liveResizePreview?.hardness ?? brushSettings.hardness ?? 1.0;
-                return (
-                  <>
-                    <div
-                      className={`w-full h-full ${isSquare ? 'rounded-none' : 'rounded-full'} border-2 border-white shadow-[0_0_0_1px_rgba(0,0,0,0.8),0_4px_16px_rgba(0,0,0,0.5)] transition-[width,height] duration-75`}
-                      style={{
-                        background:
-                          previewHardness < 0.98
-                            ? `radial-gradient(circle, rgba(239, 68, 68, 0.45) 0%, rgba(239, 68, 68, 0.45) ${Math.round(
-                                previewHardness * 100
-                              )}%, rgba(239, 68, 68, 0.05) 100%)`
-                            : 'rgba(239, 68, 68, 0.38)',
-                      }}
-                    />
-
-                    {/* Inner hardness boundary indicator if soft brush */}
-                    {previewHardness < 0.98 && (
+          {/* Rotated ring centered strictly via single style.transform (never paired with Tailwind -translate-x-1/2) */}
+          <div
+            data-testid="brush-resize-preview-ring"
+            className="pointer-events-none absolute top-0 left-0 flex items-center justify-center"
+            style={{
+              width: `${cursorWidth}px`,
+              height: `${cursorHeight}px`,
+              transform: `translate(-50%, -50%) rotate(${totalAngleDeg}deg)`,
+              transformOrigin: 'center center',
+            }}
+          >
+            {isCustomTip && tipOutline ? (
+              <svg
+                viewBox={tipOutline.viewBox}
+                preserveAspectRatio="none"
+                className="w-full h-full overflow-visible pointer-events-none"
+                style={{ display: 'block' }}
+              >
+                <path
+                  d={tipOutline.path}
+                  fill="rgba(239, 68, 68, 0.35)"
+                  stroke="rgba(255, 255, 255, 0.95)"
+                  strokeWidth="2.5"
+                  strokeLinejoin="round"
+                  vectorEffect="non-scaling-stroke"
+                />
+                <path
+                  d={tipOutline.path}
+                  fill="none"
+                  stroke="rgba(0, 0, 0, 0.9)"
+                  strokeWidth="1"
+                  strokeLinejoin="round"
+                  vectorEffect="non-scaling-stroke"
+                />
+              </svg>
+            ) : (
+              <>
+                {/* Outer diameter & hardness preview circle (0-frame lag: no CSS width/height transition) */}
+                {(() => {
+                  const previewHardness =
+                    liveResizePreview?.hardness ?? brushSettings.hardness ?? 1.0;
+                  return (
+                    <>
                       <div
-                        className={`absolute ${isSquare ? 'rounded-none' : 'rounded-full'} border border-dashed border-white/80 pointer-events-none`}
+                        data-testid="brush-resize-preview-disc"
+                        className={`w-full h-full ${isSquare ? 'rounded-none' : 'rounded-full'} border-2 border-white shadow-[0_0_0_1px_rgba(0,0,0,0.8),0_4px_16px_rgba(0,0,0,0.5)]`}
                         style={{
-                          width: `${Math.max(2, cursorWidth * previewHardness)}px`,
-                          height: `${Math.max(2, cursorHeight * previewHardness)}px`,
+                          background:
+                            previewHardness < 0.98
+                              ? `radial-gradient(circle, rgba(239, 68, 68, 0.45) 0%, rgba(239, 68, 68, 0.45) ${Math.round(
+                                  previewHardness * 100
+                                )}%, rgba(239, 68, 68, 0.05) 100%)`
+                              : 'rgba(239, 68, 68, 0.38)',
                         }}
                       />
-                    )}
-                  </>
-                );
-              })()}
-            </>
-          )}
 
-          {/* Floating HUD Tooltip Card */}
+                      {/* Inner hardness boundary indicator if soft brush */}
+                      {previewHardness < 0.98 && (
+                        <div
+                          className={`absolute ${isSquare ? 'rounded-none' : 'rounded-full'} border border-dashed border-white/80 pointer-events-none`}
+                          style={{
+                            width: `${Math.max(2, cursorWidth * previewHardness)}px`,
+                            height: `${Math.max(2, cursorHeight * previewHardness)}px`,
+                          }}
+                        />
+                      )}
+                    </>
+                  );
+                })()}
+              </>
+            )}
+          </div>
+
+          {/* Upright HUD Tooltip Pill — sibling outside the rotated ring wrapper so it never rotates */}
           <div
-            className="absolute top-full mt-3 bg-ui-floating border border-ui-default text-ui-primary px-3 py-1.5 rounded-ui-md shadow-ui-floating flex flex-col items-center pointer-events-none whitespace-nowrap min-w-36"
-            style={{ zIndex: 60 }}
+            data-testid="brush-resize-preview-tooltip"
+            className="pointer-events-none absolute bg-ui-floating border border-ui-default text-ui-primary px-3 py-1.5 rounded-ui-md shadow-ui-floating flex flex-col items-center whitespace-nowrap min-w-36"
+            style={{
+              left: 0,
+              top: `${Math.round(resizePreviewHalfH) + 14}px`,
+              transform: 'translateX(-50%)',
+              zIndex: 60,
+            }}
           >
             <div className="flex items-center gap-2 text-[11px] font-ui-mono tabular-nums font-medium text-ui-primary">
               <span>
@@ -563,52 +1185,14 @@ export const CanvasViewportHud: React.FC<CanvasViewportHudProps> = ({
         </div>
       )}
 
-      {/* Floating Webtoon Mode Controls (only shown when Webtoon Mode is active) */}
-      {isWebtoonMode && (
-        <div
-          data-native-occluder="true"
-          className="absolute top-3 right-3 z-40 flex items-center gap-1.5 select-none"
-        >
-          <button
-            onClick={onToggleWebtoonMode}
-            className="px-2.5 py-1 rounded-full text-[11px] font-medium flex items-center gap-1.5 bg-ui-floating hover:bg-ui-control-hover border border-ui-default text-ui-primary shadow-ui-floating transition-colors cursor-pointer"
-            title={t('Exit Webtoon Studio Mode')}
-          >
-            <Smartphone className="w-3.5 h-3.5 text-ui-accent" />
-            <span>{t('Exit Webtoon')}</span>
-          </button>
+      {/* Live Eyedropper Color Loupe Ring (isolated listener for ink:eyedropper-loupe) */}
+      <EyedropperColorLoupe />
 
-          {onOpenWebtoonExport && (
-            <button
-              onClick={onOpenWebtoonExport}
-              className="px-2.5 py-1 rounded-full text-[11px] font-medium bg-ui-floating hover:bg-ui-control-hover border border-ui-default text-ui-primary flex items-center gap-1.5 shadow-ui-floating transition-colors cursor-pointer"
-              title={t('Export Chapter Slices (.zip)')}
-            >
-              <Archive className="w-3.5 h-3.5 text-ui-icon-muted" />
-              <span>{t('Export Slices')}</span>
-            </button>
-          )}
-        </div>
-      )}
+      {/* Transient Non-Blocking Studio Feedback Toast (isolated listener for ink:action-toast) */}
+      <StudioActionToast />
 
-      {/* Subtle Zero-Height Canvas Coordinate / Pressure Readout (only shown if bottom StatusBar is hidden) */}
-      {false && (showCursorCoordinates || showPressureInStatusBar) && (
-        <div
-          ref={pointerStatRef}
-          className="pointer-events-none absolute bottom-2 right-3 z-30 text-[10px] font-ui-mono tabular-nums text-ui-muted select-none"
-        />
-      )}
-
-      {/* Smartphone Viewport Simulator in Webtoon Mode */}
-      {isWebtoonMode && (
-        <SmartphoneViewportSimulator
-          visible={true}
-          onToggleVisible={onToggleWebtoonMode || (() => {})}
-        />
-      )}
-
-      {/* Native Rust + wgpu (DX12) Perf HUD Readout (isolated external store subscriber) */}
-      {nativeCanvasActive && <NativeGpuPerfHud onClearNativeCanvas={onClearNativeCanvas} />}
+      {/* Native Rust + wgpu (DX12) Debug Perf HUD (opt-in via localStorage inkstudio:debugPerfHud=1) */}
+      {nativeCanvasActive && debugPerfHudEnabled && <NativeGpuPerfHud />}
 
       {/* 2D Frame-by-Frame Animation Timeline Scrubber Dock */}
       {animationTimeline && onUpdateAnimationTimeline && (

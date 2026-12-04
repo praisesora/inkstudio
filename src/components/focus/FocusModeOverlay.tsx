@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Eye, RotateCcw, Settings2, X } from 'lucide-react';
+import { Contrast, Eye, FlipHorizontal, RotateCcw, Settings2, X } from 'lucide-react';
 import { CanvasColorMode } from '../../types/editor';
 import {
   uiStoreActions,
@@ -8,13 +8,14 @@ import {
   useWorkspaceStore,
   workspaceStoreActions,
 } from '../../stores';
+import { CAMERA_CHANGE_EVENT, CameraTransformState } from '../../hooks/useCanvasNavigation';
 import { WorkspaceCommandHandlers } from '../CommandBar';
 import { ToggleSwitch } from '../ui';
 import { FocusBrushSlidersHud } from './FocusBrushSlidersHud';
 import { FocusQuickActionDock } from './FocusQuickActionDock';
 import { FocusFloatingColorCard } from './FocusFloatingColorCard';
 import { FocusToolRail } from './FocusToolRail';
-import { getFocusHudSurfaceStyle } from './focusHudUtils';
+import { getFocusHudSurfaceStyle, notifyOccludersDirty } from './focusHudUtils';
 import { isImeComposing, useI18n } from '../../i18n';
 
 export interface FocusModeOverlayProps {
@@ -36,6 +37,10 @@ const FocusModeOverlayActive: React.FC<FocusModeOverlayProps> = React.memo(
     const isDrawing = useUiStore((s) => s.isDrawing);
 
     const [gearOpen, setGearOpen] = useState(false);
+    const [liveFlip, setLiveFlip] = useState<{ flipX: boolean; flipY: boolean }>({
+      flipX: Boolean(commandHandlers.flipX),
+      flipY: Boolean(commandHandlers.flipY),
+    });
     const [popoverPos, setPopoverPos] = useState<{ top: number; left: number }>({
       top: 44,
       left: 16,
@@ -45,6 +50,45 @@ const FocusModeOverlayActive: React.FC<FocusModeOverlayProps> = React.memo(
 
     const isAutoFaded = focusHud.autoFadeWhileDrawing && isDrawing && !gearOpen;
     const hasCustomPositions = Object.keys(focusHud.hudPositions).length > 0;
+    const showFlipBadge = focusHud.hideHeaderInFocus && (liveFlip.flipX || liveFlip.flipY);
+    const showValueBadge = focusHud.hideHeaderInFocus && Boolean(commandHandlers.valueCheckEnabled);
+    const showViewIndicators = showFlipBadge || showValueBadge;
+
+    useEffect(() => {
+      setLiveFlip({
+        flipX: Boolean(commandHandlers.flipX),
+        flipY: Boolean(commandHandlers.flipY),
+      });
+    }, [commandHandlers.flipX, commandHandlers.flipY]);
+
+    useEffect(() => {
+      if (typeof window === 'undefined') return;
+      const handleCameraChange = (ev: Event) => {
+        const detail = (ev as CustomEvent<CameraTransformState>).detail;
+        if (!detail) return;
+        const nextX = Boolean(detail.flipX);
+        const nextY = Boolean(detail.flipY);
+        setLiveFlip((prev) =>
+          prev.flipX === nextX && prev.flipY === nextY ? prev : { flipX: nextX, flipY: nextY }
+        );
+      };
+      window.addEventListener(CAMERA_CHANGE_EVENT, handleCameraChange);
+      return () => window.removeEventListener(CAMERA_CHANGE_EVENT, handleCameraChange);
+    }, []);
+
+    useEffect(() => {
+      notifyOccludersDirty();
+      return () => notifyOccludersDirty();
+    }, [
+      gearOpen,
+      leftHandedMode,
+      showViewIndicators,
+      focusHud.showToolRail,
+      focusHud.showBrushSlidersHud,
+      focusHud.showQuickActionDock,
+      focusHud.showFloatingColorWheel,
+      focusHud.hideHeaderInFocus,
+    ]);
 
     const computeGearPopoverPos = useCallback(() => {
       if (typeof window === 'undefined') return { top: 44, left: 16 };
@@ -107,6 +151,7 @@ const FocusModeOverlayActive: React.FC<FocusModeOverlayProps> = React.memo(
         {/* Unobtrusive Top-Right (or Top-Left in LH) Exit Focus Pill + Focus HUD Gear */}
         <div
           data-testid="focus-exit-cluster"
+          data-native-occluder="true"
           data-anchor-side={leftHandedMode ? 'left' : 'right'}
           data-auto-faded={String(isAutoFaded)}
           onPointerDown={(e) => e.stopPropagation()}
@@ -157,6 +202,56 @@ const FocusModeOverlayActive: React.FC<FocusModeOverlayProps> = React.memo(
           </button>
         </div>
 
+        {/* Minimal View-State Warning Badges when Top Header is Hidden in Focus Mode */}
+        {showViewIndicators && (
+          <div
+            data-testid="focus-view-state-indicators"
+            data-native-occluder="true"
+            data-auto-faded={String(isAutoFaded)}
+            onPointerDown={(e) => e.stopPropagation()}
+            onWheel={(e) => e.stopPropagation()}
+            style={exitClusterStyle}
+            className="absolute top-3 left-1/2 -translate-x-1/2 z-45 h-7 px-1.5 rounded-full border border-ui-accent-border shadow-ui-floating flex items-center gap-1 transition-opacity duration-150 ui-icon-stroke"
+          >
+            {showFlipBadge && (
+              <button
+                type="button"
+                data-testid="focus-flip-indicator"
+                onClick={() => {
+                  if (liveFlip.flipX) commandHandlers.onFlipHorizontal?.();
+                  if (liveFlip.flipY) commandHandlers.onFlipVertical?.();
+                }}
+                title={t('View Mirror is active — click to reset view flip')}
+                className="h-5 px-1.5 rounded-full text-[10px] font-ui-mono uppercase text-ui-accent hover:bg-ui-control-hover flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <FlipHorizontal className="w-3 h-3 shrink-0" />
+                <span>
+                  {liveFlip.flipX && liveFlip.flipY
+                    ? t('Flip H+V')
+                    : liveFlip.flipX
+                      ? t('Flip H')
+                      : t('Flip V')}
+                </span>
+              </button>
+            )}
+            {showFlipBadge && showValueBadge && (
+              <span aria-hidden="true" className="h-3.5 w-px bg-ui-subtle shrink-0" />
+            )}
+            {showValueBadge && (
+              <button
+                type="button"
+                data-testid="focus-value-check-indicator"
+                onClick={() => commandHandlers.onToggleValueCheck?.()}
+                title={t('Live Value Check (B/W) is active — click or press Shift+Y to return to Color')}
+                className="h-5 px-1.5 rounded-full text-[10px] font-ui-mono uppercase text-ui-accent hover:bg-ui-control-hover flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <Contrast className="w-3 h-3 shrink-0" />
+                <span>{t('Value B/W')}</span>
+              </button>
+            )}
+          </div>
+        )}
+
         {/* On-the-Spot Focus HUD Toggles Popover */}
         {gearOpen &&
           typeof document !== 'undefined' &&
@@ -166,6 +261,7 @@ const FocusModeOverlayActive: React.FC<FocusModeOverlayProps> = React.memo(
               role="dialog"
               aria-label={t('Focus Mode HUD Options')}
               data-testid="focus-hud-settings-popover"
+              data-native-occluder="true"
               onPointerDown={(e) => e.stopPropagation()}
               onWheel={(e) => e.stopPropagation()}
               style={{

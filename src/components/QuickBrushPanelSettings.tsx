@@ -38,6 +38,7 @@ import {
 } from '../stores';
 import { resolveAppearanceTokens } from '../utils/themeEngine';
 import { getCategoryAccentStyle, resolveQuickBrush } from '../utils/quickBrushUtils';
+import { notifyOccludersDirty } from './focus/focusHudUtils';
 import { isImeComposing, useI18n } from '../i18n';
 
 export interface QuickBrushPanelSettingsProps {
@@ -98,6 +99,11 @@ export const QuickBrushPanelSettings: React.FC<QuickBrushPanelSettingsProps> = R
     };
 
     const [pos, setPos] = useState<{ top: number; left: number }>(() => computePos());
+
+    useEffect(() => {
+      notifyOccludersDirty();
+      return () => notifyOccludersDirty();
+    }, [pos.top, pos.left, activeTab]);
 
     useEffect(() => {
       setPos(computePos());
@@ -190,6 +196,7 @@ export const QuickBrushPanelSettings: React.FC<QuickBrushPanelSettingsProps> = R
       <div
         ref={popoverRef}
         data-testid="quick-brush-settings-popover"
+        data-native-occluder="true"
         role="dialog"
         aria-label={t('Quick-Access Brush Panel Settings')}
         onPointerDown={(e) => e.stopPropagation()}

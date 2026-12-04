@@ -3,7 +3,7 @@
  *
  * Lets the user choose the exact destination folder & filename whenever saving/exporting
  * brushes (.inkb), workspaces (.inkworkspace), themes (.inktheme), color sets (.inkcolorset.json),
- * auto actions (.json), time-lapses (.mp4/.webm), webtoon archives (.zip), animations, etc.
+ * auto actions (.json), time-lapses (.mp4/.webm), animations, etc.
  *
  * Priority chain:
  * 1. Tauri Desktop native OS Save As dialog (`native_save_file_with_dialog`) — supports arbitrary
@@ -24,7 +24,6 @@ export type ExportFileCategory =
   | 'color-set'
   | 'auto-action'
   | 'timelapse'
-  | 'webtoon'
   | 'animation'
   | 'project'
   | 'other';

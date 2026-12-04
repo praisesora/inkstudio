@@ -426,7 +426,6 @@ export function useLayerManager({
     updateAdjustmentData: propertiesAndMasks.updateAdjustmentData,
     updateLayerStyles: propertiesAndMasks.updateLayerStyles,
     upsertTextLayer: specialLayers.upsertTextLayer,
-    upsertBalloonLayer: specialLayers.upsertBalloonLayer,
     createFrameFolder: specialLayers.createFrameFolder,
     divideFrameFolder: specialLayers.divideFrameFolder,
     applyLayerTreeDelta: applyLayerTreeDeltaWithSoloSync,

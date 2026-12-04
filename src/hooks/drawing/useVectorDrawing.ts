@@ -1,7 +1,5 @@
-import React, { useRef, useCallback } from 'react';
 import {
   BrushSettings,
-  CanvasColorMode,
   CanvasDimensions,
   LayerItem,
   Point,
@@ -17,13 +15,9 @@ import { multiplayerService } from '../../services/multiplayerService';
 import {
   applyVectorEraser,
   computeStrokeBounds,
-  modifyStrokeWidth,
-  pinchVectorStroke,
   simplifyPathPoints,
-  simplifyVectorStroke,
 } from '../../utils/vectorEngine';
-import { useToolStore } from '../../stores';
-import { t, tc, td } from '../../i18n';
+import { t, td } from '../../i18n';
 import { PushHistoryStepFn } from './types';
 
 export function toNativeVectorStrokes(strokes: VectorStroke[]): NativeVectorStrokePath[] {
@@ -170,160 +164,4 @@ export function commitVectorStrokeOrErase({
   );
 
   return newStroke;
-}
-
-export interface UseVectorDrawingParams {
-  activeLayer: LayerItem | undefined;
-  activeLayerId: string;
-  dimensions: CanvasDimensions;
-  colorMode: CanvasColorMode;
-  getCanvasCoords: (e: React.PointerEvent<HTMLElement> | PointerEvent) => { x: number; y: number };
-  updateLayerThumbnail: (layerId: string, immediate?: boolean) => void;
-  pushHistoryStep: PushHistoryStepFn;
-  showToast: (msg: string) => void;
-}
-
-export interface UseVectorDrawingResult {
-  commitVectorStrokeOrErase: typeof commitVectorStrokeOrErase;
-  handleVectorEditPointerDown: (
-    e: React.PointerEvent<HTMLElement>,
-    pt: { x: number; y: number }
-  ) => boolean;
-  handleVectorEditPointerMove: (e: React.PointerEvent<HTMLElement>) => boolean;
-  handleVectorEditPointerUp: () => boolean;
-}
-
-export function useVectorDrawing({
-  activeLayer,
-  activeLayerId,
-  getCanvasCoords,
-  updateLayerThumbnail,
-  pushHistoryStep,
-  showToast,
-}: UseVectorDrawingParams): UseVectorDrawingResult {
-  const isVectorEditingRef = useRef<boolean>(false);
-  const lastVectorEditPtRef = useRef<{ x: number; y: number } | null>(null);
-  const vectorEditBeforeStrokesRef = useRef<VectorStroke[] | null>(null);
-  const rasterInFlightRef = useRef<boolean>(false);
-
-  const flushVectorEditRaster = useCallback(
-    (recordHistory: boolean = false) => {
-      if (!activeLayer?.vectorStrokes) return;
-      if (!recordHistory && rasterInFlightRef.current) return;
-      const docId = documentStore.getActiveDocumentId();
-      rasterInFlightRef.current = true;
-      void nativeRasterizeVectorLayer(
-        activeLayerId,
-        toNativeVectorStrokes(activeLayer.vectorStrokes),
-        recordHistory,
-        docId
-      )
-        .catch(() => {})
-        .finally(() => {
-          rasterInFlightRef.current = false;
-        });
-    },
-    [activeLayer, activeLayerId]
-  );
-
-  const handleVectorEditPointerDown = useCallback(
-    (e: React.PointerEvent<HTMLElement>, pt: { x: number; y: number }): boolean => {
-      e.preventDefault();
-      if (!activeLayer || activeLayer.type !== 'vector' || !activeLayer.vectorStrokes) {
-        showToast(t('Select a Vector Layer to use Correct Line tools'));
-        return true;
-      }
-      isVectorEditingRef.current = true;
-      lastVectorEditPtRef.current = pt;
-      vectorEditBeforeStrokesRef.current = activeLayer.vectorStrokes.map((st) => ({
-        ...st,
-        knots: st.knots.map((k) => ({ ...k })),
-        bounds: st.bounds ? { ...st.bounds } : st.bounds,
-      }));
-      return true;
-    },
-    [activeLayer, showToast]
-  );
-
-  const handleVectorEditPointerMove = useCallback(
-    (e: React.PointerEvent<HTMLElement>): boolean => {
-      if (!isVectorEditingRef.current || !activeLayer?.vectorStrokes) return true;
-      const pt = getCanvasCoords(e);
-      const lastPt = lastVectorEditPtRef.current || pt;
-      const delta = { x: pt.x - lastPt.x, y: pt.y - lastPt.y };
-      lastVectorEditPtRef.current = pt;
-
-      const vectorEditSettings = useToolStore.getState().vectorEditSettings;
-      const radius = vectorEditSettings.radius || 35;
-      let updated = false;
-
-      const newStrokes = activeLayer.vectorStrokes.map((stroke) => {
-        if (stroke.deleted) return stroke;
-        if (
-          pt.x < stroke.bounds.minX - radius ||
-          pt.x > stroke.bounds.maxX + radius ||
-          pt.y < stroke.bounds.minY - radius ||
-          pt.y > stroke.bounds.maxY + radius
-        ) {
-          return stroke;
-        }
-        if (vectorEditSettings.mode === 'pinch') {
-          if (Math.hypot(delta.x, delta.y) > 0.05) {
-            updated = true;
-            return pinchVectorStroke(stroke, pt, radius, delta);
-          }
-        } else if (vectorEditSettings.mode === 'width') {
-          updated = true;
-          return modifyStrokeWidth(stroke, pt, radius, vectorEditSettings.widthFactor);
-        } else if (vectorEditSettings.mode === 'simplify') {
-          updated = true;
-          return simplifyVectorStroke(stroke, vectorEditSettings.simplifyTolerance);
-        }
-        return stroke;
-      });
-
-      if (updated) {
-        activeLayer.vectorStrokes = newStrokes;
-        flushVectorEditRaster(false);
-      }
-      return true;
-    },
-    [activeLayer, flushVectorEditRaster, getCanvasCoords]
-  );
-
-  const handleVectorEditPointerUp = useCallback((): boolean => {
-    if (!isVectorEditingRef.current) return false;
-    isVectorEditingRef.current = false;
-    flushVectorEditRaster(true);
-    const vectorEditSettings = useToolStore.getState().vectorEditSettings;
-    if (activeLayer?.vectorStrokes && vectorEditBeforeStrokesRef.current) {
-      const updatedStrokes = [...activeLayer.vectorStrokes];
-      pushHistoryStep(
-        'brush',
-        t('Correct Line ({mode})', { mode: tc('vectorEditMode', vectorEditSettings.mode) }),
-        null,
-        null,
-        activeLayerId,
-        undefined,
-        undefined,
-        {
-          before: vectorEditBeforeStrokesRef.current,
-          after: updatedStrokes,
-        }
-      );
-      if (multiplayerService.isConnected()) {
-        multiplayerService.sendLayerUpdate(activeLayerId, { vectorStrokes: updatedStrokes });
-      }
-      updateLayerThumbnail(activeLayerId);
-    }
-    vectorEditBeforeStrokesRef.current = null;
-    return true;
-  }, [activeLayer, activeLayerId, flushVectorEditRaster, pushHistoryStep, updateLayerThumbnail]);
-
-  return {
-    commitVectorStrokeOrErase,
-    handleVectorEditPointerDown,
-    handleVectorEditPointerMove,
-    handleVectorEditPointerUp,
-  };
 }

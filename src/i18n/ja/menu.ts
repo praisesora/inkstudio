@@ -5,7 +5,6 @@ export const JA_MENU: TranslationDictionary = {
   'Application Menu': 'アプリケーションメニュー',
   'Empty': '項目なし',
   'File': 'ファイル',
-  'Manga': '漫画',
   'Window': 'ウィンドウ',
 
   // File menu
@@ -19,7 +18,6 @@ export const JA_MENU: TranslationDictionary = {
   'Failed to export brush.': 'ブラシの書き出しに失敗しました。',
   'Import 3D Model (.glb, .obj)...': '3Dモデルを読み込み (.glb, .obj)...',
   'Export Image...': '画像を書き出し...',
-  'Export Webtoon Chapter Slices (.zip)...': 'Webtoon縦長画像を分割書き出し (.zip)...',
   'Time-lapse': 'タイムラプス',
   'Pause Time-lapse Recording': 'タイムラプス記録を一時停止',
   'Record Time-lapse': 'タイムラプスを記録',
@@ -148,20 +146,12 @@ export const JA_MENU: TranslationDictionary = {
   'Unlock Straight Ruler': '直線定規のロックを解除',
   'Disable Perspective Snapping': 'パース定規へのスナップを無効',
   'Enable Perspective Snapping': 'パース定規へのスナップを有効',
-  'Exit Webtoon Studio Mode': 'Webtoon スタジオモードを終了',
-  'Webtoon Studio Mode (9:16 Mockup)': 'Webtoonスタジオモード (9:16 プレビュー)',
-  'Webtoon Studio Mode (9:16 Simulator)': 'Webtoonスタジオモード (9:16 シミュレーター)',
   'Proof Setup': 'カラープロファイル設定',
   'Working CMYK - U.S. Web Coated (SWOP) v2': '作業用 CMYK - U.S. Web Coated (SWOP) v2',
   'Japan Color 2001 Coated': 'Japan Color 2001 Coated',
   'ISO Coated v2 (ECI)': 'ISO Coated v2 (ECI)',
   'Proof Colors': 'カラープロファイルプレビュー',
   'Gamut Warning': '色域外警告',
-
-  // Manga menu
-  'Manga Effect Lines Generator...': '集中線・流線ジェネレーター...',
-  'Parametric Speech Balloon Tool': 'フキダシツール',
-  'Correct Line (Vector Pinch/Width/Simplify)': '線修正ツール（つまみ・線幅・単純化）',
 
   // Animation menu
   'Hide Animation Timeline': 'タイムラインを非表示',
@@ -367,8 +357,6 @@ export const JA_MENU: TranslationDictionary = {
   'Object (O)': 'オブジェクト (O)',
   'Text (T)': 'テキスト (T)',
   'Frame Border (F)': 'コマ枠 (F)',
-  'Speech Balloon': 'フキダシ',
-  'Correct Line': '線修正',
   '3D Object & Camera Tool (K)': '3Dオブジェクト・カメラツール (K)',
   'Straight Ruler (R)': '直線定規 (R)',
   'Secondary: {color} (X to swap, D to reset)': 'サブカラー: {color}（Xで入替、Dで初期化）',
@@ -425,7 +413,7 @@ export const JA_MENU: TranslationDictionary = {
   'Cannot merge folder: select an unlocked folder': 'フォルダーを結合できません：ロックされていないフォルダーを選択してください',
   'Created Frame Border Folder': 'コマ枠フォルダーを作成しました',
   'Layer rasterized': 'レイヤーをラスタライズしました',
-  'Only Text, Speech Balloon, or Vector layers can be rasterized': 'テキスト・フキダシ・ベクターレイヤーのみラスタライズできます',
+  'Only Text or Vector layers can be rasterized': 'テキスト・ベクターレイヤーのみラスタライズできます',
   'Create Folder': 'フォルダーを作成',
   'Create Layer': 'レイヤーを作成',
   'Blend Mode: {mode}': '合成モード: {mode}',
@@ -460,9 +448,7 @@ export const JA_MENU: TranslationDictionary = {
   'toolId::pen': 'ベクターペン',
   'toolId::text': 'テキスト',
   'toolId::frame': 'コマ枠',
-  'toolId::balloon': 'フキダシ',
   'toolId::object': 'オブジェクト',
-  'toolId::vector-edit': '線修正',
   'toolId::liquify': 'ゆがみ',
   'toolId::3d': '3D',
 

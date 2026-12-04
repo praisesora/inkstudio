@@ -1,5 +1,12 @@
-import type { BrushSettings, CspTaperSettings } from '../types/editor';
+import type { BrushSettings, CspSensorConfig, CspTaperSettings } from '../types/editor';
+import type { PressureCurveSettings } from '../types/settings';
 import { evaluateFastSpline, isNaturalPaintBrush } from './brushMath';
+import {
+  applyPenPressureInputCalibration,
+  evaluateGlobalPressureCurve,
+  evaluatePenPressureCurve,
+  resolveEffectiveBrushPressureCurve,
+} from './pressureCurve';
 import type { NativeScratchpadStrokeInput } from './nativeEngineBridge';
 
 export interface ScratchpadSamplePoint {
@@ -113,18 +120,76 @@ function createPrng(seed: number): () => number {
   };
 }
 
-function evalBrushWidth(bs: BrushSettings, rawPressure: number): number {
+function evalPenCalibratedPressure(
+  bs: BrushSettings,
+  rawPressure: number,
+  globalCurve?: PressureCurveSettings | null
+): number {
+  const afterGlobal =
+    bs.ignoreGlobalPressureCurve || !globalCurve
+      ? clamp(rawPressure, 0, 1)
+      : evaluateGlobalPressureCurve(rawPressure, globalCurve);
+  return applyPenPressureInputCalibration(
+    afterGlobal,
+    bs.pressureInputMin,
+    bs.pressureInputMax,
+    bs.pressureCurveGamma
+  );
+}
+
+function evalBrushWidth(
+  bs: BrushSettings,
+  rawPressure: number,
+  globalCurve?: PressureCurveSettings | null
+): number {
   const baseSize = clamp(bs.size || 14, 1, 220);
   if (bs.usePressure === false) return baseSize;
-  const p = clamp(rawPressure, 0, 1);
-  let mapped = p;
-  if (bs.pressureCurve && bs.pressureCurve.length >= 2) {
-    mapped = clamp(evaluateFastSpline(p, bs.pressureCurve), 0, 1);
-  } else if (bs.pressureCurveGamma && Math.abs(bs.pressureCurveGamma - 1) > 1e-3) {
-    mapped = Math.pow(p, clamp(bs.pressureCurveGamma, 0.2, 5));
-  }
+  const effectiveCurve = resolveEffectiveBrushPressureCurve(bs);
+  const mapped = evaluatePenPressureCurve(
+    rawPressure,
+    {
+      pressureCurve: effectiveCurve,
+      pressureCurveGamma: bs.pressureCurveGamma,
+      pressureInputMin: bs.pressureInputMin,
+      pressureInputMax: bs.pressureInputMax,
+      ignoreGlobalPressureCurve: bs.ignoreGlobalPressureCurve,
+    },
+    globalCurve
+  );
   const minF = clamp(bs.minSizeFactor ?? 0.1, 0, 1);
   return Math.max(0.6, baseSize * (minF + (1 - minF) * mapped));
+}
+
+function evalSensorPressureFactor(
+  sensor: CspSensorConfig | undefined,
+  calibratedPressure: number,
+  fallbackCurve?: readonly [number, number][]
+): number {
+  if (!sensor || !sensor.usePressure) return 1.0;
+  const curve =
+    Array.isArray(sensor.pressureCurve) && sensor.pressureCurve.length >= 2
+      ? sensor.pressureCurve
+      : fallbackCurve;
+  const mapped =
+    curve && curve.length >= 2
+      ? clamp(evaluateFastSpline(calibratedPressure, curve), 0, 1)
+      : calibratedPressure;
+  const minF = clamp(sensor.pressureMin ?? 0, 0, 1);
+  return minF + (1 - minF) * mapped;
+}
+
+function evalBrushAlpha(
+  bs: BrushSettings,
+  baseFlow: number,
+  rawPressure: number,
+  taperOpacity: number,
+  globalCurve?: PressureCurveSettings | null
+): number {
+  const calP = evalPenCalibratedPressure(bs, rawPressure, globalCurve);
+  const fallbackCurve = resolveEffectiveBrushPressureCurve(bs);
+  const opFactor = evalSensorPressureFactor(bs.opacitySensor, calP, fallbackCurve);
+  const densFactor = evalSensorPressureFactor(bs.densitySensor, calP, fallbackCurve);
+  return clamp(baseFlow * opFactor * densFactor * taperOpacity, 0.01, 1.0);
 }
 
 function shapeTaperRamp(t: number, sharpness: number): number {
@@ -229,7 +294,8 @@ export function renderSingleScratchpadStroke2D(
   ctx: CanvasRenderingContext2D,
   stroke: RecordedScratchpadStroke,
   bs: BrushSettings,
-  activeColor: string
+  activeColor: string,
+  globalCurve?: PressureCurveSettings | null
 ): void {
   const rawPts = stroke.points;
   if (rawPts.length === 0) return;
@@ -417,14 +483,21 @@ export function renderSingleScratchpadStroke2D(
       arcAcc += segLen;
       const nx = -dy / segLen;
       const ny = dx / segLen;
-      const w0 = evalBrushWidth(bs, p0.pressure) * taper.size;
-      const w1 = evalBrushWidth(bs, p1.pressure) * taper.size;
+      const w0 = evalBrushWidth(bs, p0.pressure, globalCurve) * taper.size;
+      const w1 = evalBrushWidth(bs, p1.pressure, globalCurve) * taper.size;
       const avgW = (w0 + w1) * 0.5 * (1 + splay * 0.25);
+      const segAlpha = evalBrushAlpha(
+        bs,
+        flow,
+        (p0.pressure + p1.pressure) * 0.5,
+        taper.opacity,
+        globalCurve
+      );
       for (let b = 0; b < strands; b++) {
         const frac = strands > 1 ? (b / (strands - 1)) * 2 - 1 : 0;
         const off = frac * avgW * 0.45;
         ctx.globalAlpha = clamp(
-          flow * taper.opacity * (0.4 + 0.5 * (1 - Math.abs(frac) * 0.4)),
+          segAlpha * (0.4 + 0.5 * (1 - Math.abs(frac) * 0.4)),
           0.02,
           1
         );
@@ -442,8 +515,8 @@ export function renderSingleScratchpadStroke2D(
   // Single-point tap
   if (pts.length === 1 || totalLen < 0.25) {
     const p = pts[0];
-    const diam = evalBrushWidth(bs, p.pressure);
-    drawDab(p.x, p.y, diam, initialAngle, flow);
+    const diam = evalBrushWidth(bs, p.pressure, globalCurve);
+    drawDab(p.x, p.y, diam, initialAngle, evalBrushAlpha(bs, flow, p.pressure, 1, globalCurve));
     ctx.restore();
     return;
   }
@@ -455,9 +528,9 @@ export function renderSingleScratchpadStroke2D(
   drawDab(
     pts[0].x,
     pts[0].y,
-    evalBrushWidth(bs, pts[0].pressure) * firstTaper.size,
+    evalBrushWidth(bs, pts[0].pressure, globalCurve) * firstTaper.size,
     initialAngle,
-    flow * firstTaper.opacity
+    evalBrushAlpha(bs, flow, pts[0].pressure, firstTaper.opacity, globalCurve)
   );
 
   for (let i = 1; i < pts.length; i++) {
@@ -478,10 +551,16 @@ export function renderSingleScratchpadStroke2D(
       const y = p0.y + dy * t;
       const pressure = p0.pressure + (p1.pressure - p0.pressure) * t;
       const taper = evalTaperFactors(bs.taper, arcAcc + s, totalLen);
-      const diam = evalBrushWidth(bs, pressure) * taper.size;
+      const diam = evalBrushWidth(bs, pressure, globalCurve) * taper.size;
       const step = Math.max(1.0, diam * spacingRatio);
       if (s > 0 || residual > 0) {
-        drawDab(x, y, diam, segAngle, flow * taper.opacity);
+        drawDab(
+          x,
+          y,
+          diam,
+          segAngle,
+          evalBrushAlpha(bs, flow, pressure, taper.opacity, globalCurve)
+        );
       }
       s += step;
     }
@@ -502,7 +581,8 @@ export function renderScratchpadStrokes2D(
   height: number,
   strokes: RecordedScratchpadStroke[],
   bs: BrushSettings,
-  activeColor: string
+  activeColor: string,
+  globalCurve?: PressureCurveSettings | null
 ): void {
   ctx.clearRect(0, 0, width, height);
   if (strokes.length === 0) return;
@@ -512,7 +592,7 @@ export function renderScratchpadStrokes2D(
 
   if (!canOffscreen) {
     for (const stroke of strokes) {
-      renderSingleScratchpadStroke2D(ctx, stroke, bs, activeColor);
+      renderSingleScratchpadStroke2D(ctx, stroke, bs, activeColor, globalCurve);
     }
     return;
   }
@@ -523,14 +603,14 @@ export function renderScratchpadStrokes2D(
   const oCtx = off.getContext('2d');
   if (!oCtx) {
     for (const stroke of strokes) {
-      renderSingleScratchpadStroke2D(ctx, stroke, bs, activeColor);
+      renderSingleScratchpadStroke2D(ctx, stroke, bs, activeColor, globalCurve);
     }
     return;
   }
 
   for (const stroke of strokes) {
     oCtx.clearRect(0, 0, width, height);
-    renderSingleScratchpadStroke2D(oCtx, stroke, bs, activeColor);
+    renderSingleScratchpadStroke2D(oCtx, stroke, bs, activeColor, globalCurve);
     ctx.save();
     ctx.globalAlpha = strokeOpacity;
     ctx.drawImage(off, 0, 0);

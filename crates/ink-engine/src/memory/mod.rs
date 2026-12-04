@@ -12,5 +12,6 @@ pub use gpu_pool::{
 };
 pub use scratch::{FileScratchBackend, InMemoryScratchBackend, ScratchBackend, ScratchTileWrite};
 pub use tiered::{
-    EvictionContext, MemoryBudgetConfig, MemoryStats, TieredMemoryManager, ViewportFrustum,
+    BudgetDemotionPlan, DemotionTarget, EvictionContext, ExecutedDemotionBatch, MemoryBudgetConfig,
+    MemoryStats, ReadOnlyTileSlot, TieredMemoryManager, ViewportFrustum,
 };

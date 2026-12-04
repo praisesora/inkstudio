@@ -4,7 +4,6 @@ import {
   ComicFrame,
   LayerItem,
   LayerTreeDelta,
-  SpeechBalloon,
   TextLayerData,
   TileDelta,
   VectorStroke,
@@ -209,47 +208,6 @@ function transformTextDataForResize(
   };
 }
 
-function transformBalloonForResize(
-  balloon: SpeechBalloon,
-  scaleContent: boolean,
-  offsetX: number,
-  offsetY: number,
-  scaleX: number,
-  scaleY: number
-): SpeechBalloon {
-  const avgScale = (scaleX + scaleY) * 0.5;
-  const bPos = transformPoint(
-    balloon.bounds.x,
-    balloon.bounds.y,
-    scaleContent,
-    offsetX,
-    offsetY,
-    scaleX,
-    scaleY
-  );
-  const mapTailPt = (pt: SpeechBalloon['tail']['start']) => {
-    const mapped = transformPoint(pt.x, pt.y, scaleContent, offsetX, offsetY, scaleX, scaleY);
-    return { ...pt, x: mapped.x, y: mapped.y };
-  };
-  return {
-    ...balloon,
-    bounds: {
-      x: bPos.x,
-      y: bPos.y,
-      width: scaleContent ? Math.max(4, balloon.bounds.width * scaleX) : balloon.bounds.width,
-      height: scaleContent ? Math.max(4, balloon.bounds.height * scaleY) : balloon.bounds.height,
-    },
-    tail: {
-      start: mapTailPt(balloon.tail.start),
-      control1: mapTailPt(balloon.tail.control1),
-      control2: mapTailPt(balloon.tail.control2),
-      tip: mapTailPt(balloon.tail.tip),
-    },
-    strokeWidth: scaleContent ? Math.max(0.5, balloon.strokeWidth * avgScale) : balloon.strokeWidth,
-    fontSize: scaleContent ? Math.max(4, Math.round(balloon.fontSize * avgScale)) : balloon.fontSize,
-  };
-}
-
 export function useLayerResize(ctx: LayerManagerContext) {
   const {
     dimensions,
@@ -320,9 +278,7 @@ export function useLayerResize(ctx: LayerManagerContext) {
           Boolean(
             l.comicFrames?.length ||
               l.vectorStrokes?.length ||
-              l.textData ||
-              l.balloonData ||
-              l.balloons?.length
+              l.textData
           );
         if (!hasCoordMeta) return l;
         return {
@@ -363,25 +319,6 @@ export function useLayerResize(ctx: LayerManagerContext) {
                 ),
               }
             : {}),
-          ...(l.balloonData
-            ? {
-                balloonData: transformBalloonForResize(
-                  l.balloonData,
-                  scaleContent,
-                  offsetX,
-                  offsetY,
-                  scaleX,
-                  scaleY
-                ),
-              }
-            : {}),
-          ...(l.balloons?.length
-            ? {
-                balloons: l.balloons.map((b) =>
-                  transformBalloonForResize(b, scaleContent, offsetX, offsetY, scaleX, scaleY)
-                ),
-              }
-            : {}),
         };
       });
 
@@ -415,7 +352,7 @@ export function useLayerResize(ctx: LayerManagerContext) {
             if (activeSessionIdRef.current !== docId) return;
             await syncNativeLayers(docId, nextLayers, curActiveLayerId);
             for (const layer of nextLayers) {
-              if ((layer.type === 'text' && layer.textData) || (layer.type === 'balloon' && layer.balloonData)) {
+              if (layer.type === 'text' && layer.textData) {
                 await syncVectorObjectLayerToGrid(layer, newDims, docId, false);
               } else if (layer.type === 'vector' && layer.vectorStrokes && layer.vectorStrokes.length > 0) {
                 await nativeRasterizeVectorLayer(

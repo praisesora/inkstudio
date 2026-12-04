@@ -5,7 +5,6 @@ import {
   LayerItem,
   LayerTreeDelta,
   LayerType,
-  SpeechBalloon,
   TextLayerData,
   TileDelta,
 } from '../../types/editor';
@@ -123,87 +122,6 @@ export function useLayerSpecialLayers(
         createLayerTreeSnapshotDelta(beforeLayers, layersRef.current, beforeActiveLayerId, created.id),
         undefined,
         'text'
-      );
-      return withData;
-    },
-    [
-      activeLayerIdRef,
-      activeSessionIdRef,
-      addLayer,
-      dimensionsRef,
-      layersRef,
-      recordLayerHistory,
-      setLayers,
-      suppressHistoryDepthRef,
-      updateLayerThumbnail,
-    ]
-  );
-
-  const upsertBalloonLayer = useCallback(
-    (balloonData: SpeechBalloon, editingLayerId?: string | null): LayerItem => {
-      const dims = dimensionsRef.current;
-      const docId = activeSessionIdRef.current;
-      const clonedBalloon: SpeechBalloon = JSON.parse(JSON.stringify(balloonData));
-      const snippet = clonedBalloon.text.trim().replace(/\s+/g, ' ').slice(0, 18);
-      const label = snippet ? t('Balloon: {text}', { text: snippet }) : undefined;
-      const beforeLayers = layersRef.current;
-      const beforeActiveLayerId = activeLayerIdRef.current;
-
-      if (editingLayerId) {
-        const existing = beforeLayers.find((l) => l.id === editingLayerId);
-        if (existing && existing.type === 'balloon') {
-          const updated: LayerItem = {
-            ...existing,
-            name: label || existing.name,
-            balloonData: clonedBalloon,
-          };
-          const nextLayers = beforeLayers.map((l) => (l.id === editingLayerId ? updated : l));
-          layersRef.current = nextLayers;
-          setLayers(nextLayers);
-          if (docId) {
-            void syncNativeLayers(docId, nextLayers, activeLayerIdRef.current)
-              .then(() => syncVectorObjectLayerToGrid(updated, dims, docId, true))
-              .then(() => updateLayerThumbnail(editingLayerId, true))
-              .catch(() => {});
-          } else {
-            void syncVectorObjectLayerToGrid(updated, dims, docId, true);
-            updateLayerThumbnail(editingLayerId, true);
-          }
-          return updated;
-        }
-      }
-
-      suppressHistoryDepthRef.current += 1;
-      let created: LayerItem;
-      try {
-        created = addLayer('balloon', undefined, label, undefined, true);
-      } finally {
-        suppressHistoryDepthRef.current = Math.max(0, suppressHistoryDepthRef.current - 1);
-      }
-      const withData: LayerItem = {
-        ...created,
-        balloonData: clonedBalloon,
-      };
-      const nextLayers = layersRef.current.map((l) =>
-        l.id === created.id ? { ...l, balloonData: clonedBalloon } : l
-      );
-      layersRef.current = nextLayers;
-      setLayers(nextLayers);
-      if (docId) {
-        void syncNativeLayers(docId, nextLayers, created.id)
-          .then(() => syncVectorObjectLayerToGrid(withData, dims, docId, false))
-          .then(() => updateLayerThumbnail(created.id, true))
-          .catch(() => {});
-      } else {
-        void syncVectorObjectLayerToGrid(withData, dims, docId, false);
-        updateLayerThumbnail(created.id, true);
-      }
-      recordLayerHistory(
-        t('Add Speech Balloon'),
-        created.id,
-        createLayerTreeSnapshotDelta(beforeLayers, layersRef.current, beforeActiveLayerId, created.id),
-        undefined,
-        'balloon'
       );
       return withData;
     },
@@ -416,7 +334,6 @@ export function useLayerSpecialLayers(
           id: cloneId,
           parentId: newFolderId,
           textData: child.textData ? JSON.parse(JSON.stringify(child.textData)) : undefined,
-          balloonData: child.balloonData ? JSON.parse(JSON.stringify(child.balloonData)) : undefined,
           vectorStrokes: child.vectorStrokes
             ? JSON.parse(JSON.stringify(child.vectorStrokes))
             : undefined,
@@ -492,19 +409,19 @@ export function useLayerSpecialLayers(
       const beforeLayers = layersRef.current;
       const target = beforeLayers.find((l) => l.id === id);
       if (!target) return false;
-      if (target.type !== 'text' && target.type !== 'balloon' && target.type !== 'vector') {
+      if (target.type !== 'text' && target.type !== 'vector') {
         return false;
       }
 
       const dims = dimensionsRef.current;
       const docId = activeSessionIdRef.current;
-      if (target.type === 'text' || target.type === 'balloon') {
+      if (target.type === 'text') {
         syncVectorObjectLayerToGrid(target, dims, docId);
       }
 
       const nextLayers = beforeLayers.map((l) => {
         if (l.id !== id) return l;
-        const { textData: _td, balloonData: _bd, vectorStrokes: _vs, ...rest } = l;
+        const { textData: _td, vectorStrokes: _vs, ...rest } = l;
         return {
           ...rest,
           type: 'raster' as const,
@@ -531,7 +448,6 @@ export function useLayerSpecialLayers(
 
   return {
     upsertTextLayer,
-    upsertBalloonLayer,
     createFrameFolder,
     divideFrameFolder,
     applyLayerTreeDelta,

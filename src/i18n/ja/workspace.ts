@@ -605,10 +605,6 @@ export const JA_WORKSPACE: TranslationDictionary = {
   'Size {size}px': 'サイズ {size}px',
   'Hard {value}%': '硬さ {value}%',
   'Quick Palette': 'クイックパレット',
-  'Export Chapter Slices (.zip)': 'チャプター画像をスライス書き出し (.zip)',
-  'Export Slices': 'スライス書き出し',
-  'Exit Webtoon Studio Mode': 'Webtoon スタジオモードを終了',
-  'Exit Webtoon': 'Webtoon 終了',
   'Drop 3D model (.glb, .gltf, .obj) to load':
     '3Dモデル（.glb / .gltf / .obj）をドロップして読み込み',
   'Drop image to import as layer': '画像をドロップしてレイヤーとして読み込み',

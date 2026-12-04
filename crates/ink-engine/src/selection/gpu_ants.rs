@@ -315,6 +315,7 @@ pub struct GpuSelectionOverlay {
 
     vp_tex: wgpu::Texture,
     vp_view: wgpu::TextureView,
+    vp_mask_view_id: u64,
     vp_width: u32,
     vp_height: u32,
     vp_mask_cache_key: Option<VpMaskCacheKey>,
@@ -331,6 +332,8 @@ pub struct GpuSelectionOverlay {
     ants_pipeline: wgpu::RenderPipeline,
     ants_uniform_buf: wgpu::Buffer,
     ants_bg: Option<wgpu::BindGroup>,
+    last_ants_render_ms: f64,
+    last_ants_uniform_key: Option<(u32, u32, u32, u64)>,
 
     // Floating selection GPU texture (allocated strictly while floating move is active)
     floating_tex: Option<(wgpu::Texture, wgpu::TextureView, u32, u32, u64)>,
@@ -599,6 +602,7 @@ impl GpuSelectionOverlay {
             doc_height: 1,
             vp_tex,
             vp_view,
+            vp_mask_view_id: 1,
             vp_width: 1,
             vp_height: 1,
             vp_mask_cache_key: None,
@@ -613,6 +617,8 @@ impl GpuSelectionOverlay {
             ants_pipeline,
             ants_uniform_buf,
             ants_bg: None,
+            last_ants_render_ms: -1e9,
+            last_ants_uniform_key: None,
             floating_tex: None,
             floating_bg: None,
             floating_bgl,
@@ -693,14 +699,49 @@ impl GpuSelectionOverlay {
         self.coord_to_slot.get(coord).copied()
     }
 
+    /// Idle marching-ants cadence (~18 Hz) so static selections stay visually smooth while keeping GPU cool.
+    pub const ANTS_IDLE_HZ: f32 = 18.0;
+    /// Minimum interval in milliseconds between idle marching-ants redraw ticks (~55.56 ms).
+    pub const ANTS_IDLE_INTERVAL_MS: f64 = 1000.0 / 18.0;
+
     #[inline]
     pub fn viewport_mask_view(&self) -> &wgpu::TextureView {
         &self.vp_view
     }
 
+    /// Monotonic identifier bumped whenever the viewport selection mask `TextureView` is reallocated.
+    /// Used by `WgpuCompositor` to cache `live_merge` bind groups with zero per-frame allocations!
+    #[inline]
+    pub fn vp_mask_view_id(&self) -> u64 {
+        self.vp_mask_view_id
+    }
+
     #[inline]
     pub fn vp_mask_rebuilds(&self) -> u64 {
         self.vp_mask_rebuilds
+    }
+
+    /// Quantizes continuous elapsed seconds to crisp ~18 Hz marching-ants animation steps.
+    #[inline]
+    pub fn quantized_ants_time(time_sec: f32) -> f32 {
+        let clamped = if time_sec.is_finite() && time_sec > 0.0 {
+            time_sec
+        } else {
+            0.0
+        };
+        (clamped * Self::ANTS_IDLE_HZ).floor() / Self::ANTS_IDLE_HZ
+    }
+
+    /// Returns true if an active selection needs an idle marching-ants redraw tick at `now_ms`.
+    #[inline]
+    pub fn should_redraw_ants_idle(&self, now_ms: f64) -> bool {
+        self.active && (now_ms - self.last_ants_render_ms) >= Self::ANTS_IDLE_INTERVAL_MS
+    }
+
+    /// Records that a marching-ants frame was presented at `now_ms`.
+    #[inline]
+    pub fn mark_ants_rendered(&mut self, now_ms: f64) {
+        self.last_ants_render_ms = now_ms;
     }
 
     /// Synchronizes a `Document`'s [`SparseSelectionMask`] into GPU `R8Unorm` sparse tiles (O(1) no-op if unchanged).
@@ -881,9 +922,11 @@ impl GpuSelectionOverlay {
             let (t, v) = Self::alloc_vp_mask(device, vp_w, vp_h);
             self.vp_tex = t;
             self.vp_view = v;
+            self.vp_mask_view_id = self.vp_mask_view_id.saturating_add(1);
             self.vp_width = vp_w;
             self.vp_height = vp_h;
             self.ants_bg = None;
+            self.last_ants_uniform_key = None;
         }
 
         // Frustum-cull emitted selection tile quads against the visible document bounds
@@ -1075,16 +1118,23 @@ impl GpuSelectionOverlay {
             return;
         };
 
-        let ants_u = MarchingAntsUniforms {
-            viewport_size_phys: [vp_w as f32, vp_h as f32],
-            dpr: dpr.max(0.05),
-            time_sec,
-            active_flag: 1,
-            _pad0: 0,
-            _pad1: 0,
-            _pad2: 0,
-        };
-        queue.write_buffer(&self.ants_uniform_buf, 0, bytemuck::bytes_of(&ants_u));
+        let q_time = Self::quantized_ants_time(time_sec);
+        let ants_step = (q_time * Self::ANTS_IDLE_HZ).round() as u64;
+        let safe_dpr = dpr.max(0.05);
+        let u_key = (vp_w, vp_h, safe_dpr.to_bits(), ants_step);
+        if self.last_ants_uniform_key != Some(u_key) {
+            let ants_u = MarchingAntsUniforms {
+                viewport_size_phys: [vp_w as f32, vp_h as f32],
+                dpr: safe_dpr,
+                time_sec: q_time,
+                active_flag: 1,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
+            };
+            queue.write_buffer(&self.ants_uniform_buf, 0, bytemuck::bytes_of(&ants_u));
+            self.last_ants_uniform_key = Some(u_key);
+        }
 
         let ants_bgl = &self.ants_bgl;
         let ants_uniform_buf = &self.ants_uniform_buf;

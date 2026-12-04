@@ -22,7 +22,9 @@ use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
-const MAX_LIQUIFY_LOOKUP: usize = 512;
+use std::time::Instant;
+
+const INITIAL_TILE_GRID_CAP: usize = 1024;
 const LIQUIFY_UNIFORM_STRIDE: u64 = 256;
 
 /// All 8 InkStudio Liquify brush modes matching `src/types/editor.ts`.
@@ -128,28 +130,27 @@ struct DisplaceUniforms {
     brush: [f32; 4],
     /// `[sel_slot_f (-2=none, -1=default, >=0=tile slot), sel_default_f, doc_w, doc_h]`
     sel_doc: [f32; 4],
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-struct TileLookupEntry {
-    tx: i32,
-    ty: i32,
-    slot: i32,
-    _pad: i32,
+    /// `[rate_scale, 0.0, 0.0, 0.0]`
+    advect: [f32; 4],
+    /// `[min_tx, min_ty, grid_w, grid_h]` — O(1) dense displacement tile-slot grid
+    disp_grid: [i32; 4],
 }
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct WarpUniforms {
-    /// `[tile_origin_x, tile_origin_y, disp_slot_f, lookup_count_f]`
+    /// `[tile_origin_x, tile_origin_y, disp_slot_f, 0.0]`
     tile_info: [f32; 4],
     /// `[doc_w, doc_h, out_tile_idx_f, write_rgba8_f]`
     doc_out: [f32; 4],
+    /// `[min_tx, min_ty, grid_w, grid_h]` — O(1) dense base tile-slot grid
+    grid_info: [i32; 4],
 }
 
 /// WGSL fullscreen render shader updating sparse `256×256` `Rg16Float` displacement tiles (`dx, dy`)
-/// for all 8 Liquify modes with smooth cubic/hardness falloff and selection mask clipping.
+/// for all 8 Liquify modes using cross-tile Lagrangian bilinear advection (`disp_new(p) =
+/// sample_bilinear(disp_in, p - step) + step`), rate-independent Expand/Pinch/Twirl/Reconstruct,
+/// Y-down-correct PushLeft/PushRight, smooth cubic/hardness falloff, and selection mask clipping.
 /// Uses `RENDER_ATTACHMENT` on `Rg16Float` (core WebGPU/DX12 spec — zero adapter-specific storage flags!).
 pub const LIQUIFY_DISPLACE_WGSL: &str = r#"
 struct DisplaceUniforms {
@@ -157,11 +158,60 @@ struct DisplaceUniforms {
     seg: vec4<f32>,
     brush: vec4<f32>,
     sel_doc: vec4<f32>,
+    advect: vec4<f32>,
+    disp_grid: vec4<i32>,
 };
 
 @group(0) @binding(0) var<uniform> u: DisplaceUniforms;
 @group(0) @binding(1) var disp_in_atlas: texture_2d_array<f32>;
 @group(0) @binding(2) var sel_mask_atlas: texture_2d_array<f32>;
+@group(0) @binding(3) var<storage, read> disp_tile_grid: array<i32>;
+
+fn div_floor_256(v: i32) -> i32 {
+    if (v >= 0) { return v / 256; }
+    return -(((-v) + 255) / 256);
+}
+
+fn find_disp_slot(tx: i32, ty: i32) -> i32 {
+    let gx = tx - u.disp_grid.x;
+    let gy = ty - u.disp_grid.y;
+    if (gx < 0 || gy < 0 || gx >= u.disp_grid.z || gy >= u.disp_grid.w) {
+        return -1;
+    }
+    return disp_tile_grid[u32(gy * u.disp_grid.z + gx)];
+}
+
+fn load_disp_at_pixel(ix: i32, iy: i32) -> vec2<f32> {
+    let dw = i32(round(u.sel_doc.z));
+    let dh = i32(round(u.sel_doc.w));
+    if (ix < 0 || iy < 0 || ix >= dw || iy >= dh) {
+        return vec2<f32>(0.0);
+    }
+    let tx = div_floor_256(ix);
+    let ty = div_floor_256(iy);
+    let s = find_disp_slot(tx, ty);
+    if (s < 0) {
+        return vec2<f32>(0.0);
+    }
+    let lx = clamp(ix - tx * 256, 0, 255);
+    let ly = clamp(iy - ty * 256, 0, 255);
+    return textureLoad(disp_in_atlas, vec2<i32>(lx, ly), s, 0).xy;
+}
+
+fn sample_disp_bilinear(doc_pos: vec2<f32>) -> vec2<f32> {
+    // Pixel centers live at (ix + 0.5, iy + 0.5), so subtracting 0.5 guarantees zero drift
+    // when step == (0, 0) while interpolating smoothly across tile boundaries!
+    let tc = doc_pos - vec2<f32>(0.5, 0.5);
+    let ix = i32(floor(tc.x));
+    let iy = i32(floor(tc.y));
+    let fx = clamp(tc.x - f32(ix), 0.0, 1.0);
+    let fy = clamp(tc.y - f32(iy), 0.0, 1.0);
+    let d00 = load_disp_at_pixel(ix, iy);
+    let d10 = load_disp_at_pixel(ix + 1, iy);
+    let d01 = load_disp_at_pixel(ix, iy + 1);
+    let d11 = load_disp_at_pixel(ix + 1, iy + 1);
+    return mix(mix(d00, d10, fx), mix(d01, d11, fx), fy);
+}
 
 @vertex
 fn vs_liquify_displace(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
@@ -188,6 +238,7 @@ fn fs_liquify_displace(@builtin(position) frag_pos: vec4<f32>) -> @location(0) v
     let strength = clamp(u.brush.y, 0.01, 1.0);
     let hardness = clamp(u.brush.z, 0.0, 1.0);
     let pressure = clamp(u.brush.w, 0.05, 1.0);
+    let rate_scale = clamp(u.advect.x, 0.01, 4.0);
 
     // Distance to segment [p0, p1] (smooth capsule stroke for fast drags)
     let ab_len2 = dot(delta, delta);
@@ -224,38 +275,48 @@ fn fs_liquify_displace(@builtin(position) frag_pos: vec4<f32>) -> @location(0) v
     var next_disp = cur;
 
     if (mode == 7u) {
-        // Reconstruct: smoothly relax displacement field back toward original (0, 0)
-        let decay = clamp(weight * 0.55, 0.0, 0.95);
+        // Reconstruct: rate-independent exponential relaxation back toward original (0, 0)
+        let base_decay = clamp(weight * 0.55, 0.0, 0.95);
+        let decay = 1.0 - pow(1.0 - base_decay, rate_scale);
         next_disp = cur * (1.0 - decay);
-    } else if (mode == 0u) {
-        // Push: shift pixels along cursor motion vector
-        next_disp = cur + delta * (weight * 0.85);
-    } else if (mode == 1u) {
-        // Push Left: shift perpendicular left to stroke direction
-        let perp = vec2<f32>(-delta.y, delta.x);
-        next_disp = cur + perp * (weight * 0.75);
-    } else if (mode == 2u) {
-        // Push Right: shift perpendicular right to stroke direction
-        let perp = vec2<f32>(delta.y, -delta.x);
-        next_disp = cur + perp * (weight * 0.75);
-    } else if (mode == 3u) {
-        // Expand / Bloat: push pixels radially outward from brush center
-        let dir = select(vec2<f32>(0.0), rel / max(dist, 1e-4), dist > 0.25);
-        let mag = radius * 0.14 * weight * (1.0 - r_norm * 0.35);
-        next_disp = cur + dir * mag;
-    } else if (mode == 4u) {
-        // Pinch / Pucker: pull pixels radially inward toward brush center
-        let dir = select(vec2<f32>(0.0), rel / max(dist, 1e-4), dist > 0.25);
-        let mag = radius * 0.14 * weight * (1.0 - r_norm * 0.35);
-        next_disp = cur - dir * mag;
-    } else if (mode == 5u || mode == 6u) {
-        // Twirl CW (5) / Twirl CCW (6): rotate local vector around brush center
-        let sign = select(-1.0, 1.0, mode == 5u);
-        let ang = sign * weight * 0.32;
-        let c = cos(ang);
-        let s = sin(ang);
-        let rot = vec2<f32>(rel.x * c - rel.y * s, rel.x * s + rel.y * c);
-        next_disp = cur + (rot - rel);
+    } else {
+        var step_vec = vec2<f32>(0.0);
+        if (mode == 0u) {
+            // Push: shift pixels along cursor motion vector
+            step_vec = delta * (weight * 0.85);
+        } else if (mode == 1u) {
+            // Push Left (Y-down screen/doc coords): dragging right (+X) shifts pixels UP (-Y)!
+            let perp_left = vec2<f32>(delta.y, -delta.x);
+            step_vec = perp_left * (weight * 0.75);
+        } else if (mode == 2u) {
+            // Push Right (Y-down screen/doc coords): dragging right (+X) shifts pixels DOWN (+Y)!
+            let perp_right = vec2<f32>(-delta.y, delta.x);
+            step_vec = perp_right * (weight * 0.75);
+        } else if (mode == 3u) {
+            // Expand / Bloat: push pixels radially outward from brush center (rate-independent)
+            let dir = select(vec2<f32>(0.0), rel / max(dist, 1e-4), dist > 0.25);
+            let mag = radius * 0.14 * weight * (1.0 - r_norm * 0.35) * rate_scale;
+            step_vec = dir * mag;
+        } else if (mode == 4u) {
+            // Pinch / Pucker: pull pixels radially inward toward brush center (rate-independent)
+            let dir = select(vec2<f32>(0.0), rel / max(dist, 1e-4), dist > 0.25);
+            let mag = radius * 0.14 * weight * (1.0 - r_norm * 0.35) * rate_scale;
+            step_vec = -dir * mag;
+        } else if (mode == 5u || mode == 6u) {
+            // Twirl CW (5) / Twirl CCW (6): exact backward-pull rigid rotation `q = center + R(-ang)*rel`
+            // so repeated twirls compose cleanly with zero radial bloat (rate-independent)!
+            let sign = select(-1.0, 1.0, mode == 5u);
+            let ang = sign * weight * 0.32 * rate_scale;
+            let c = cos(ang);
+            let s = sin(ang);
+            let inv_rot = vec2<f32>(rel.x * c + rel.y * s, -rel.x * s + rel.y * c);
+            step_vec = rel - inv_rot;
+        }
+
+        // Lagrangian bilinear advection: compose new warp over pre-step displacement field
+        // `disp_new(p) = sample_bilinear(disp_in, p - step) + step`
+        let prev_disp = sample_disp_bilinear(px - step_vec);
+        next_disp = prev_disp + step_vec;
     }
 
     // Clamp displacement within safe float16 precision bounds
@@ -266,36 +327,29 @@ fn fs_liquify_displace(@builtin(position) frag_pos: vec4<f32>) -> @location(0) v
 "#;
 
 /// WGSL compute shader resampling original `GpuTilePool` `Rgba16Float` tiles through the
-/// `RG16Float` displacement field using premultiplied 4×4 Catmull-Rom bicubic interpolation.
+/// `RG16Float` displacement field using O(1) dense tile-grid lookup, premultiplied 4×4
+/// Catmull-Rom bicubic interpolation, and zero-mean 4×4 Bayer dithering on RGBA8 commit.
 pub const LIQUIFY_WARP_TILE_WGSL: &str = r#"
-struct TileLookupEntry {
-    tx: i32,
-    ty: i32,
-    slot: i32,
-    _pad: i32,
-};
-
 struct WarpUniforms {
     tile_info: vec4<f32>,
     doc_out: vec4<f32>,
+    grid_info: vec4<i32>,
 };
 
 @group(0) @binding(0) var<uniform> u: WarpUniforms;
 @group(0) @binding(1) var base_pool: texture_2d_array<f32>;
 @group(0) @binding(2) var disp_atlas: texture_2d_array<f32>;
-@group(0) @binding(3) var<storage, read> tile_lookup: array<TileLookupEntry>;
+@group(0) @binding(3) var<storage, read> base_tile_grid: array<i32>;
 @group(0) @binding(4) var dst_tile_16f: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(5) var<storage, read_write> out_rgba8_buf: array<u32>;
 
 fn find_base_slot(tx: i32, ty: i32) -> i32 {
-    let n = u32(round(u.tile_info.w));
-    for (var i: u32 = 0u; i < n; i = i + 1u) {
-        let e = tile_lookup[i];
-        if (e.tx == tx && e.ty == ty) {
-            return e.slot;
-        }
+    let gx = tx - u.grid_info.x;
+    let gy = ty - u.grid_info.y;
+    if (gx < 0 || gy < 0 || gx >= u.grid_info.z || gy >= u.grid_info.w) {
+        return -1;
     }
-    return -1;
+    return base_tile_grid[u32(gy * u.grid_info.z + gx)];
 }
 
 fn div_floor_256(v: i32) -> i32 {
@@ -332,11 +386,35 @@ fn catmull_rom(x: f32) -> f32 {
     return 0.0;
 }
 
-fn pack_rgba8(c: vec4<f32>) -> u32 {
-    let r = u32(clamp(round(c.r * 255.0), 0.0, 255.0));
-    let g = u32(clamp(round(c.g * 255.0), 0.0, 255.0));
-    let b = u32(clamp(round(c.b * 255.0), 0.0, 255.0));
-    let a = u32(clamp(round(c.a * 255.0), 0.0, 255.0));
+fn bayer4x4(p: vec2<u32>) -> f32 {
+    let x = p.x & 3u;
+    let y = p.y & 3u;
+    var m = array<f32, 16>(
+         0.0,  8.0,  2.0, 10.0,
+        12.0,  4.0, 14.0,  6.0,
+         3.0, 11.0,  1.0,  9.0,
+        15.0,  7.0, 13.0,  5.0,
+    );
+    // Scale zero-mean Bayer amplitude to 0.72 LSB (max |d| = 0.3375 LSB), leaving >0.16 LSB
+    // headroom above worst-case f16 rounding error (0.1245 LSB) so all 256 exact 8-bit flat
+    // colors round-trip bit-exactly while fractional gradients still dither smoothly.
+    return ((m[y * 4u + x] + 0.5) / 16.0 - 0.5) * 0.72;
+}
+
+fn pack_rgba8(c: vec4<f32>, doc_px: vec2<u32>, dither: bool) -> u32 {
+    let a_f = clamp(c.a, 0.0, 1.0);
+    if (a_f <= 0.0005) {
+        return 0u;
+    }
+    let d = select(0.0, bayer4x4(doc_px), dither);
+    let r = u32(clamp(floor(clamp(c.r, 0.0, 1.0) * 255.0 + d + 0.5), 0.0, 255.0));
+    let g = u32(clamp(floor(clamp(c.g, 0.0, 1.0) * 255.0 + d + 0.5), 0.0, 255.0));
+    let b = u32(clamp(floor(clamp(c.b, 0.0, 1.0) * 255.0 + d + 0.5), 0.0, 255.0));
+    let a = select(
+        u32(clamp(floor(a_f * 255.0 + d + 0.5), 0.0, 255.0)),
+        255u,
+        a_f >= 0.9995,
+    );
     return r | (g << 8u) | (b << 16u) | (a << 24u);
 }
 
@@ -410,7 +488,10 @@ fn cs_liquify_warp(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (u.doc_out.w > 0.5) {
         let tile_idx = u32(max(0.0, round(u.doc_out.z)));
         let flat = tile_idx * 65536u + gid.y * 256u + gid.x;
-        out_rgba8_buf[flat] = pack_rgba8(out_straight);
+        let gx = u32(max(0, i32(round(u.tile_info.x)) + i32(gid.x)));
+        let gy = u32(max(0, i32(round(u.tile_info.y)) + i32(gid.y)));
+        let warped = abs(disp.x) >= 1e-4 || abs(disp.y) >= 1e-4;
+        out_rgba8_buf[flat] = pack_rgba8(out_straight, vec2<u32>(gx, gy), warped);
     }
 }
 "#;
@@ -523,8 +604,13 @@ pub struct GpuLiquifyEngine {
     disp_pipe: wgpu::RenderPipeline,
     disp_uniform_buf: wgpu::Buffer,
     disp_uniform_cap: usize,
+    disp_grid_buf: wgpu::Buffer,
+    disp_grid_cap: usize,
+    /// Multi-slice scratch array so all tiles in a step read pre-step `disp_atlas_tex` atomically
+    /// before copying updated displacement tiles back (zero cross-tile double-advection!).
     disp_scratch_tex: wgpu::Texture,
-    disp_scratch_view: wgpu::TextureView,
+    disp_scratch_slice_views: Vec<wgpu::TextureView>,
+    disp_scratch_cap: u32,
     _dummy_sel_tex: wgpu::Texture,
     dummy_sel_view: wgpu::TextureView,
 
@@ -532,7 +618,8 @@ pub struct GpuLiquifyEngine {
     warp_pipe: wgpu::ComputePipeline,
     warp_uniform_buf: wgpu::Buffer,
     warp_uniform_cap: usize,
-    lookup_buf: wgpu::Buffer,
+    base_grid_buf: wgpu::Buffer,
+    base_grid_cap: usize,
     warp_scratch_tex: wgpu::Texture,
     warp_scratch_view: wgpu::TextureView,
     readback_storage_buf: wgpu::Buffer,
@@ -553,6 +640,7 @@ pub struct GpuLiquifyEngine {
     doc_width: u32,
     doc_height: u32,
     layers: Vec<LayerWarpState>,
+    last_step_instant: Option<Instant>,
     pub total_steps_dispatched: u64,
 }
 
@@ -590,6 +678,16 @@ impl GpuLiquifyEngine {
                         sample_type: wgpu::TextureSampleType::Float { filterable: false },
                         view_dimension: wgpu::TextureViewDimension::D2Array,
                         multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
                     },
                     count: None,
                 },
@@ -636,22 +734,16 @@ impl GpuLiquifyEngine {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let disp_scratch_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("ink-liquify-disp-scratch"),
-            size: wgpu::Extent3d {
-                width: TILE_SIZE as u32,
-                height: TILE_SIZE as u32,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rg16Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
+        let disp_grid_cap = INITIAL_TILE_GRID_CAP;
+        let disp_grid_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ink-liquify-disp-tile-grid"),
+            size: (disp_grid_cap * std::mem::size_of::<i32>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
-        let disp_scratch_view =
-            disp_scratch_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let disp_scratch_cap = 16u32;
+        let (disp_scratch_tex, disp_scratch_slice_views) =
+            Self::alloc_disp_scratch_array(device, disp_scratch_cap);
 
         let dummy_sel_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("ink-liquify-dummy-sel"),
@@ -765,9 +857,10 @@ impl GpuLiquifyEngine {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let lookup_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ink-liquify-tile-lookup"),
-            size: (MAX_LIQUIFY_LOOKUP * std::mem::size_of::<TileLookupEntry>()) as u64,
+        let base_grid_cap = INITIAL_TILE_GRID_CAP;
+        let base_grid_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ink-liquify-base-tile-grid"),
+            size: (base_grid_cap * std::mem::size_of::<i32>()) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -811,15 +904,19 @@ impl GpuLiquifyEngine {
             disp_pipe,
             disp_uniform_buf,
             disp_uniform_cap,
+            disp_grid_buf,
+            disp_grid_cap,
             disp_scratch_tex,
-            disp_scratch_view,
+            disp_scratch_slice_views,
+            disp_scratch_cap,
             _dummy_sel_tex: dummy_sel_tex,
             dummy_sel_view,
             warp_bgl,
             warp_pipe,
             warp_uniform_buf,
             warp_uniform_cap,
-            lookup_buf,
+            base_grid_buf,
+            base_grid_cap,
             warp_scratch_tex,
             warp_scratch_view,
             readback_storage_buf,
@@ -836,8 +933,83 @@ impl GpuLiquifyEngine {
             doc_width: 1,
             doc_height: 1,
             layers: Vec::new(),
+            last_step_instant: None,
             total_steps_dispatched: 0,
         }
+    }
+
+    fn alloc_disp_scratch_array(
+        device: &wgpu::Device,
+        cap: u32,
+    ) -> (wgpu::Texture, Vec<wgpu::TextureView>) {
+        let layers = cap.clamp(4, device.limits().max_texture_array_layers.max(4));
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ink-liquify-disp-scratch-array"),
+            size: wgpu::Extent3d {
+                width: TILE_SIZE as u32,
+                height: TILE_SIZE as u32,
+                depth_or_array_layers: layers,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rg16Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let views = (0..layers)
+            .map(|z| {
+                tex.create_view(&wgpu::TextureViewDescriptor {
+                    dimension: Some(wgpu::TextureViewDimension::D2),
+                    base_array_layer: z,
+                    array_layer_count: Some(1),
+                    ..Default::default()
+                })
+            })
+            .collect();
+        (tex, views)
+    }
+
+    fn ensure_disp_scratch_cap(&mut self, device: &wgpu::Device, needed: usize) {
+        let needed_u32 = (needed as u32).max(1);
+        if needed_u32 <= self.disp_scratch_cap {
+            return;
+        }
+        let new_cap = needed_u32
+            .next_power_of_two()
+            .max(16)
+            .min(device.limits().max_texture_array_layers.max(needed_u32));
+        let (tex, views) = Self::alloc_disp_scratch_array(device, new_cap);
+        self.disp_scratch_tex = tex;
+        self.disp_scratch_slice_views = views;
+        self.disp_scratch_cap = new_cap;
+    }
+
+    /// Builds an O(1) dense `i32` tile-slot grid (`-1` = absent) over the active tile bounding box.
+    fn build_dense_tile_grid(entries: &[(TileCoord, i32)]) -> ([i32; 4], Vec<i32>) {
+        if entries.is_empty() {
+            return ([0, 0, 0, 0], vec![-1i32]);
+        }
+        let mut min_tx = i32::MAX;
+        let mut min_ty = i32::MAX;
+        let mut max_tx = i32::MIN;
+        let mut max_ty = i32::MIN;
+        for &(c, _) in entries {
+            min_tx = min_tx.min(c.tx);
+            min_ty = min_ty.min(c.ty);
+            max_tx = max_tx.max(c.tx);
+            max_ty = max_ty.max(c.ty);
+        }
+        let grid_w = (max_tx - min_tx + 1).max(1);
+        let grid_h = (max_ty - min_ty + 1).max(1);
+        let len = (grid_w as usize).saturating_mul(grid_h as usize);
+        let mut grid = vec![-1i32; len.max(1)];
+        for &(c, slot) in entries {
+            let gx = (c.tx - min_tx) as usize;
+            let gy = (c.ty - min_ty) as usize;
+            grid[gy * (grid_w as usize) + gx] = slot;
+        }
+        ([min_tx, min_ty, grid_w, grid_h], grid)
     }
 
     fn alloc_disp_atlas(device: &wgpu::Device, cap: u32) -> (wgpu::Texture, wgpu::TextureView) {
@@ -1013,6 +1185,7 @@ impl GpuLiquifyEngine {
             .iter()
             .map(|id| LayerWarpState::new(device, id.clone()))
             .collect();
+        self.last_step_instant = None;
         self.active = true;
         Ok(target_ids)
     }
@@ -1028,6 +1201,23 @@ impl GpuLiquifyEngine {
         scratch: Option<&dyn ScratchBackend>,
         selection: Option<&GpuSelectionOverlay>,
         step: LiquifyStepParams,
+    ) -> Result<RectI32, String> {
+        self.apply_step_with_dt(device, queue, tile_pool, doc, scratch, selection, step, None)
+    }
+
+    /// Applies one interactive GPU Liquify step with optional explicit elapsed `dt_ms` for
+    /// deterministic rate-independent `Expand`, `Pinch`, `Twirl`, and `Reconstruct` warps.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_step_with_dt(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tile_pool: &mut GpuTilePool,
+        doc: &Document,
+        scratch: Option<&dyn ScratchBackend>,
+        selection: Option<&GpuSelectionOverlay>,
+        step: LiquifyStepParams,
+        dt_ms: Option<f32>,
     ) -> Result<RectI32, String> {
         if !self.active || self.doc_id != doc.id {
             self.begin_session(device, doc, step.settings.multi_layer, None)?;
@@ -1054,6 +1244,54 @@ impl GpuLiquifyEngine {
             return Ok(RectI32::empty());
         }
 
+        let dist = (step.to_x - step.from_x).hypot(step.to_y - step.from_y);
+        let is_rate_mode = matches!(
+            step.settings.mode,
+            LiquifyMode::Expand
+                | LiquifyMode::Pinch
+                | LiquifyMode::TwirlCw
+                | LiquifyMode::TwirlCcw
+                | LiquifyMode::Reconstruct
+        );
+        let (substeps, sub_rate_scale) = if is_rate_mode {
+            // Normalize per-event strength against 60 Hz (16.6667ms) or physical step arc length
+            // so 240 Hz tablet packets and 60 Hz mouse moves warp at identical physical speed!
+            let total_rate = if let Some(dt) = dt_ms {
+                (dt / 16.6667).clamp(0.02, 4.0)
+            } else if dist > 0.25 {
+                let ref_step = (radius * 0.25).max(4.0);
+                (dist / ref_step).clamp(0.02, 4.0)
+            } else {
+                let elapsed_ms = self
+                    .last_step_instant
+                    .map(|t| t.elapsed().as_secs_f32() * 1000.0)
+                    .unwrap_or(16.6667);
+                let eff_dt = if elapsed_ms > 120.0 {
+                    16.6667
+                } else {
+                    elapsed_ms.clamp(1.0, 66.7)
+                };
+                (eff_dt / 16.6667).clamp(0.06, 4.0)
+            };
+            // Subdivide large rate steps into <=0.25 increments so 1x60Hz and 4x240Hz compose
+            // identically under Lagrangian advection!
+            let subs = if total_rate > 0.30 {
+                (total_rate / 0.25).ceil().clamp(1.0, 8.0) as usize
+            } else {
+                1usize
+            };
+            (subs, total_rate / subs as f32)
+        } else {
+            let max_sub_dist = (radius * 0.4).max(4.0);
+            let subs = if dist > max_sub_dist {
+                (dist / max_sub_dist).ceil().clamp(1.0, 8.0) as usize
+            } else {
+                1usize
+            };
+            (subs, 1.0f32)
+        };
+        self.last_step_instant = Some(Instant::now());
+
         let active_sel = selection.filter(|s| s.is_active());
         let sel_default = active_sel.map(|s| s.default_alpha_f32()).unwrap_or(1.0);
 
@@ -1064,15 +1302,35 @@ impl GpuLiquifyEngine {
             }
         }
 
-        // 1. Pre-allocate all displacement slots & pack ALL DisplaceUniforms into dynamic buffer
+        // 1. Pre-allocate all displacement slots, ensure atomic multi-tile scratch capacity,
+        //    upload O(1) dense displacement tile-slot grid, and pack ALL substep DisplaceUniforms
         let mut disp_jobs: Vec<(TileCoord, u32)> = Vec::with_capacity(touched_coords.len());
         for &coord in &touched_coords {
             let slot = self.get_or_alloc_disp_slot(device, queue, coord);
             disp_jobs.push((coord, slot));
         }
+        self.ensure_disp_scratch_cap(device, disp_jobs.len());
 
-        if disp_jobs.len() > self.disp_uniform_cap {
-            self.disp_uniform_cap = disp_jobs.len().next_power_of_two().max(64);
+        let disp_entries: Vec<(TileCoord, i32)> = self
+            .disp_coord_to_slot
+            .iter()
+            .map(|(&c, &s)| (c, s as i32))
+            .collect();
+        let (disp_grid_info, disp_grid_data) = Self::build_dense_tile_grid(&disp_entries);
+        if disp_grid_data.len() > self.disp_grid_cap {
+            self.disp_grid_cap = disp_grid_data.len().next_power_of_two().max(INITIAL_TILE_GRID_CAP);
+            self.disp_grid_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ink-liquify-disp-tile-grid"),
+                size: (self.disp_grid_cap * std::mem::size_of::<i32>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+        queue.write_buffer(&self.disp_grid_buf, 0, bytemuck::cast_slice(&disp_grid_data));
+
+        let total_disp_uniforms = substeps * disp_jobs.len();
+        if total_disp_uniforms > self.disp_uniform_cap {
+            self.disp_uniform_cap = total_disp_uniforms.next_power_of_two().max(64);
             self.disp_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("ink-liquify-disp-uniforms-dyn"),
                 size: self.disp_uniform_cap as u64 * LIQUIFY_UNIFORM_STRIDE,
@@ -1081,35 +1339,47 @@ impl GpuLiquifyEngine {
             });
         }
         let stride = LIQUIFY_UNIFORM_STRIDE as usize;
-        let mut disp_bytes = vec![0u8; disp_jobs.len() * stride];
-        for (i, &(coord, slot)) in disp_jobs.iter().enumerate() {
-            let sel_slot_f = match active_sel {
-                Some(s) => s.tile_slot(&coord).map(|v| v as f32).unwrap_or(-1.0),
-                None => -2.0,
-            };
-            let u = DisplaceUniforms {
-                tile_info: [
-                    (coord.tx * TILE_SIZE as i32) as f32,
-                    (coord.ty * TILE_SIZE as i32) as f32,
-                    slot as f32,
-                    step.settings.mode.as_u32() as f32,
-                ],
-                seg: [step.from_x, step.from_y, step.to_x, step.to_y],
-                brush: [
-                    radius,
-                    step.settings.strength.clamp(0.01, 1.0),
-                    step.settings.hardness.clamp(0.0, 1.0),
-                    eff_pressure,
-                ],
-                sel_doc: [
-                    sel_slot_f,
-                    sel_default,
-                    self.doc_width as f32,
-                    self.doc_height as f32,
-                ],
-            };
-            let src = bytemuck::bytes_of(&u);
-            disp_bytes[i * stride..i * stride + src.len()].copy_from_slice(src);
+        let mut disp_bytes = vec![0u8; total_disp_uniforms * stride];
+        let mut u_idx = 0usize;
+        for sub in 0..substeps {
+            let t0 = sub as f32 / substeps as f32;
+            let t1 = (sub + 1) as f32 / substeps as f32;
+            let sx0 = step.from_x + (step.to_x - step.from_x) * t0;
+            let sy0 = step.from_y + (step.to_y - step.from_y) * t0;
+            let sx1 = step.from_x + (step.to_x - step.from_x) * t1;
+            let sy1 = step.from_y + (step.to_y - step.from_y) * t1;
+            for &(coord, slot) in &disp_jobs {
+                let sel_slot_f = match active_sel {
+                    Some(s) => s.tile_slot(&coord).map(|v| v as f32).unwrap_or(-1.0),
+                    None => -2.0,
+                };
+                let u = DisplaceUniforms {
+                    tile_info: [
+                        (coord.tx * TILE_SIZE as i32) as f32,
+                        (coord.ty * TILE_SIZE as i32) as f32,
+                        slot as f32,
+                        step.settings.mode.as_u32() as f32,
+                    ],
+                    seg: [sx0, sy0, sx1, sy1],
+                    brush: [
+                        radius,
+                        step.settings.strength.clamp(0.01, 1.0),
+                        step.settings.hardness.clamp(0.0, 1.0),
+                        eff_pressure,
+                    ],
+                    sel_doc: [
+                        sel_slot_f,
+                        sel_default,
+                        self.doc_width as f32,
+                        self.doc_height as f32,
+                    ],
+                    advect: [sub_rate_scale, 0.0, 0.0, 0.0],
+                    disp_grid: disp_grid_info,
+                };
+                let src = bytemuck::bytes_of(&u);
+                disp_bytes[u_idx * stride..u_idx * stride + src.len()].copy_from_slice(src);
+                u_idx += 1;
+            }
         }
         queue.write_buffer(&self.disp_uniform_buf, 0, &disp_bytes);
 
@@ -1136,10 +1406,14 @@ impl GpuLiquifyEngine {
                     binding: 2,
                     resource: wgpu::BindingResource::TextureView(sel_view),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: self.disp_grid_buf.as_entire_binding(),
+                },
             ],
         });
 
-        // 2. Encode ALL displacement updates + Layer 0 warp passes into ONE CommandEncoder + ONE queue.submit!
+        // 2. Encode ALL displacement substeps + Layer 0 warp passes into ONE CommandEncoder + ONE queue.submit!
         //    (Additional layers in multi-layer sessions each batch ALL their tiles into 1 submit.)
         if touched_coords.len() > self.warp_uniform_cap {
             self.warp_uniform_cap = touched_coords.len().next_power_of_two().max(64);
@@ -1156,14 +1430,20 @@ impl GpuLiquifyEngine {
         let doc_h = self.doc_height;
         let mut disp_encoded = false;
 
+        let disp_pipe = &self.disp_pipe;
+        let disp_scratch_tex = &self.disp_scratch_tex;
+        let disp_scratch_views = &self.disp_scratch_slice_views;
+        let disp_atlas_tex = &self.disp_atlas_tex;
+
         let encode_disp_passes = |enc: &mut wgpu::CommandEncoder| {
-            for (i, &(_, slot)) in disp_jobs.iter().enumerate() {
-                let dyn_off = (i as u32) * (LIQUIFY_UNIFORM_STRIDE as u32);
-                {
+            for sub in 0..substeps {
+                // Phase A: Render ALL touched displacement tiles reading pre-substep `disp_atlas_tex`
+                for (i, _) in disp_jobs.iter().enumerate() {
+                    let dyn_off = ((sub * disp_jobs.len() + i) as u32) * (LIQUIFY_UNIFORM_STRIDE as u32);
                     let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("ink-liquify-disp-pass"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &self.disp_scratch_view,
+                            view: &disp_scratch_views[i],
                             depth_slice: None,
                             resolve_target: None,
                             ops: wgpu::Operations {
@@ -1176,33 +1456,40 @@ impl GpuLiquifyEngine {
                         occlusion_query_set: None,
                         multiview_mask: None,
                     });
-                    rp.set_pipeline(&self.disp_pipe);
+                    rp.set_pipeline(disp_pipe);
                     rp.set_bind_group(0, &disp_bg, &[dyn_off]);
                     rp.draw(0..3, 0..1);
                 }
-                enc.copy_texture_to_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &self.disp_scratch_tex,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &self.disp_atlas_tex,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d {
-                            x: 0,
-                            y: 0,
-                            z: slot,
+                // Phase B: Copy all newly advected slices atomically back into `disp_atlas_tex`
+                for (i, &(_, slot)) in disp_jobs.iter().enumerate() {
+                    enc.copy_texture_to_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: disp_scratch_tex,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d {
+                                x: 0,
+                                y: 0,
+                                z: i as u32,
+                            },
+                            aspect: wgpu::TextureAspect::All,
                         },
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::Extent3d {
-                        width: TILE_SIZE as u32,
-                        height: TILE_SIZE as u32,
-                        depth_or_array_layers: 1,
-                    },
-                );
+                        wgpu::TexelCopyTextureInfo {
+                            texture: disp_atlas_tex,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d {
+                                x: 0,
+                                y: 0,
+                                z: slot,
+                            },
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::Extent3d {
+                            width: TILE_SIZE as u32,
+                            height: TILE_SIZE as u32,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                }
             }
         };
 
@@ -1210,12 +1497,12 @@ impl GpuLiquifyEngine {
             let Some(layer_node) = doc.layer(&ls.layer_id) else {
                 continue;
             };
-            let mut lookup: Vec<TileLookupEntry> =
-                Vec::with_capacity(layer_node.grid.tiles.len().min(MAX_LIQUIFY_LOOKUP));
-            let mut pinned_base_slots: Vec<u32> = Vec::with_capacity(lookup.capacity());
+            let mut base_entries: Vec<(TileCoord, i32)> =
+                Vec::with_capacity(layer_node.grid.tiles.len());
+            let mut pinned_base_slots: Vec<u32> = Vec::with_capacity(layer_node.grid.tiles.len());
             let doc_key = tile_pool.intern_doc(&doc_id);
             let layer_key = tile_pool.intern_layer(&ls.layer_id);
-            for (&c, tile_arc) in layer_node.grid.tiles.iter().take(MAX_LIQUIFY_LOOKUP) {
+            for (&c, tile_arc) in &layer_node.grid.tiles {
                 let key = GpuTileKey {
                     doc_id: doc_key,
                     layer_id: layer_key,
@@ -1226,17 +1513,23 @@ impl GpuLiquifyEngine {
                 {
                     tile_pool.pin_slot(base_slot);
                     pinned_base_slots.push(base_slot);
-                    lookup.push(TileLookupEntry {
-                        tx: c.tx,
-                        ty: c.ty,
-                        slot: base_slot as i32,
-                        _pad: 0,
-                    });
+                    base_entries.push((c, base_slot as i32));
                 }
             }
-            if !lookup.is_empty() {
-                queue.write_buffer(&self.lookup_buf, 0, bytemuck::cast_slice(&lookup));
+            let (base_grid_info, base_grid_data) = Self::build_dense_tile_grid(&base_entries);
+            if base_grid_data.len() > self.base_grid_cap {
+                self.base_grid_cap = base_grid_data
+                    .len()
+                    .next_power_of_two()
+                    .max(INITIAL_TILE_GRID_CAP);
+                self.base_grid_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("ink-liquify-base-tile-grid"),
+                    size: (self.base_grid_cap * std::mem::size_of::<i32>()) as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
             }
+            queue.write_buffer(&self.base_grid_buf, 0, bytemuck::cast_slice(&base_grid_data));
 
             let mut warp_dst_slots: Vec<u32> = Vec::with_capacity(touched_coords.len());
             let mut warp_bytes = vec![0u8; touched_coords.len() * stride];
@@ -1256,9 +1549,10 @@ impl GpuLiquifyEngine {
                         (coord.tx * TILE_SIZE as i32) as f32,
                         (coord.ty * TILE_SIZE as i32) as f32,
                         disp_slot,
-                        lookup.len() as f32,
+                        0.0,
                     ],
                     doc_out: [doc_w as f32, doc_h as f32, 0.0, 0.0],
+                    grid_info: base_grid_info,
                 };
                 let src = bytemuck::bytes_of(&wu);
                 warp_bytes[i * stride..i * stride + src.len()].copy_from_slice(src);
@@ -1287,7 +1581,7 @@ impl GpuLiquifyEngine {
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
-                        resource: self.lookup_buf.as_entire_binding(),
+                        resource: self.base_grid_buf.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 4,
@@ -1418,12 +1712,12 @@ impl GpuLiquifyEngine {
                 continue;
             };
             let mono_thresh = layer_node.meta.mono_threshold.unwrap_or(128);
-            let mut lookup: Vec<TileLookupEntry> =
-                Vec::with_capacity(layer_node.grid.tiles.len().min(MAX_LIQUIFY_LOOKUP));
-            let mut pinned_base_slots: Vec<u32> = Vec::with_capacity(lookup.capacity());
+            let mut base_entries: Vec<(TileCoord, i32)> =
+                Vec::with_capacity(layer_node.grid.tiles.len());
+            let mut pinned_base_slots: Vec<u32> = Vec::with_capacity(layer_node.grid.tiles.len());
             let doc_key = tile_pool.intern_doc(&doc.id);
             let layer_key = tile_pool.intern_layer(&ls.layer_id);
-            for (&c, tile_arc) in layer_node.grid.tiles.iter().take(MAX_LIQUIFY_LOOKUP) {
+            for (&c, tile_arc) in &layer_node.grid.tiles {
                 let key = GpuTileKey {
                     doc_id: doc_key,
                     layer_id: layer_key,
@@ -1434,17 +1728,23 @@ impl GpuLiquifyEngine {
                 {
                     tile_pool.pin_slot(base_slot);
                     pinned_base_slots.push(base_slot);
-                    lookup.push(TileLookupEntry {
-                        tx: c.tx,
-                        ty: c.ty,
-                        slot: base_slot as i32,
-                        _pad: 0,
-                    });
+                    base_entries.push((c, base_slot as i32));
                 }
             }
-            if !lookup.is_empty() {
-                queue.write_buffer(&self.lookup_buf, 0, bytemuck::cast_slice(&lookup));
+            let (base_grid_info, base_grid_data) = Self::build_dense_tile_grid(&base_entries);
+            if base_grid_data.len() > self.base_grid_cap {
+                self.base_grid_cap = base_grid_data
+                    .len()
+                    .next_power_of_two()
+                    .max(INITIAL_TILE_GRID_CAP);
+                self.base_grid_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("ink-liquify-base-tile-grid"),
+                    size: (self.base_grid_cap * std::mem::size_of::<i32>()) as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
             }
+            queue.write_buffer(&self.base_grid_buf, 0, bytemuck::cast_slice(&base_grid_data));
 
             if coords.len() > self.warp_uniform_cap {
                 self.warp_uniform_cap = coords.len().next_power_of_two().max(64);
@@ -1470,7 +1770,7 @@ impl GpuLiquifyEngine {
                         (coord.tx * TILE_SIZE as i32) as f32,
                         (coord.ty * TILE_SIZE as i32) as f32,
                         disp_slot,
-                        lookup.len() as f32,
+                        0.0,
                     ],
                     doc_out: [
                         self.doc_width as f32,
@@ -1478,6 +1778,7 @@ impl GpuLiquifyEngine {
                         idx as f32,
                         1.0,
                     ],
+                    grid_info: base_grid_info,
                 };
                 let src = bytemuck::bytes_of(&wu);
                 warp_bytes[idx * stride..idx * stride + src.len()].copy_from_slice(src);
@@ -1506,7 +1807,7 @@ impl GpuLiquifyEngine {
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
-                        resource: self.lookup_buf.as_entire_binding(),
+                        resource: self.base_grid_buf.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 4,
@@ -1624,6 +1925,7 @@ impl GpuLiquifyEngine {
         self.layers.clear();
         self.disp_coord_to_slot.clear();
         self.disp_next_slot = 0;
+        self.last_step_instant = None;
     }
 
     /// Utility to inspect touched displacement tile count (for diagnostics & tests).

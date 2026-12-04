@@ -11,11 +11,11 @@
 //!   all 9 `CspPaperTextureMode` paper grain blends, AA `0..=3`, and Dual Brush ribbons!
 
 use crate::brush::{
-    apply_color_dynamics, evaluate_csp_sensor, resolve_tip_flip_signs, select_sub_tip_index,
-    CompiledSensorLuts, CspPaperTextureMode, GpuPaperTexture, GpuTipArray, NativeBrushConfig,
-    RibbonRepeatMode, Xoshiro256StarStar,
+    apply_color_dynamics, compute_csp_tilt_magnitude, evaluate_csp_sensor_channels,
+    resolve_tip_flip_signs, select_sub_tip_index, CompiledSensorLuts, CspPaperTextureMode,
+    GpuPaperTexture, GpuTipArray, NativeBrushConfig, RibbonRepeatMode, Xoshiro256StarStar,
 };
-use crate::stroke::StrokePoint;
+use crate::stroke::{evaluate_csp_taper_factors, CompiledCurveLut, StrokePoint};
 use crate::tiles::{TileCoord, TILE_SIZE};
 use bytemuck::{Pod, Zeroable};
 use std::borrow::Cow;
@@ -110,11 +110,13 @@ fn eval_paper_grain(doc_pos: vec2<f32>, base_alpha: f32) -> f32 {
     let rot = u.paper0.w;
     let c = cos(rot);
     let s = sin(rot);
+    let p_dims = max(vec2<f32>(textureDimensions(paper_tex, 0)), vec2<f32>(1.0));
     let shifted = doc_pos - vec2<f32>(u.paper1.x, u.paper1.y);
-    let rx = (shifted.x * c - shifted.y * s) / (512.0 * scale);
-    let ry = (shifted.x * s + shifted.y * c) / (512.0 * scale);
+    let rx = (shifted.x * c - shifted.y * s) / (p_dims.x * scale);
+    let ry = (shifted.x * s + shifted.y * c) / (p_dims.y * scale);
     let p_uv = fract(vec2<f32>(rx, ry));
-    var g = textureSampleLevel(paper_tex, paper_sampler, p_uv, 0.0).r;
+    let p_lod = max(0.0, log2(1.0 / scale));
+    var g = textureSampleLevel(paper_tex, paper_sampler, p_uv, p_lod).r;
     let b_norm = clamp(u.paper1.z * 0.01, -1.0, 1.0);
     let c_norm = clamp(u.paper1.w * 0.01, -0.95, 0.99);
     let contrast = clamp((1.0 + c_norm) / max(0.05, 1.0 - c_norm * 0.85), 0.1, 3.0);
@@ -165,22 +167,32 @@ fn eval_paper_grain(doc_pos: vec2<f32>, base_alpha: f32) -> f32 {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    // Compute screen-space UV derivatives unconditionally in uniform control flow for trilinear mip LOD
+    let duv_dx = dpdx(in.uv);
+    let duv_dy = dpdy(in.uv);
     let uv = clamp(in.uv, vec2<f32>(0.0), vec2<f32>(1.0));
     var out_rgb = in.fg_alpha.rgb;
     var mask_a = 1.0;
 
     if (u.flags.z != 0u) {
         let slice = i32(in.sub_bg.x + 0.5);
-        let tex = textureSampleLevel(tip_array, lin_sampler, uv, slice, 0.0);
+        let tdims = max(vec2<f32>(textureDimensions(tip_array, 0)), vec2<f32>(1.0));
+        let rho = max(length(duv_dx * tdims), length(duv_dy * tdims));
+        let tip_lod = max(0.0, log2(max(rho, 1e-4)));
+        let tex = textureSampleLevel(tip_array, lin_sampler, uv, slice, tip_lod);
+        // Tip textures are uploaded premultiplied (with premultiplied mipmaps), so unpremultiplying
+        // recovers exact straight RGB with ZERO white or dark edge halos!
+        let straight = select(
+            vec3<f32>(0.0),
+            clamp(tex.rgb / max(tex.a, 1e-5), vec3<f32>(0.0), vec3<f32>(1.0)),
+            tex.a > 1e-5,
+        );
         if (u.flags.x != 0u) {
             // Full-color tip image (`isColorTip`)
-            let inv_a = 1.0 / max(tex.a, 1e-5);
-            out_rgb = clamp(tex.rgb * inv_a, vec3<f32>(0.0), vec3<f32>(1.0));
+            out_rgb = straight;
             mask_a = tex.a;
         } else if (u.flags.y != 0u) {
             // Dual-tone tip (`isDualToneTip`: dark luminance -> fg, bright luminance -> bg)
-            let inv_a = 1.0 / max(tex.a, 1e-5);
-            let straight = clamp(tex.rgb * inv_a, vec3<f32>(0.0), vec3<f32>(1.0));
             let lum = dot(straight, vec3<f32>(0.299, 0.587, 0.114));
             out_rgb = mix(in.fg_alpha.rgb, in.sub_bg.yzw, lum);
             mask_a = tex.a;
@@ -236,7 +248,7 @@ pub fn compute_ribbon_metrics(
     let rotated_90 =
         ((norm_angle - 90.0).abs() < 45.0) || ((norm_angle - 270.0).abs() < 45.0);
 
-    let eff_thick = thickness.clamp(0.05, 1.0);
+    let eff_thick = thickness.clamp(0.05, 20.0);
     let (mut w_px, mut l_px) = if rotated_90 {
         // Tip X runs along stroke length, tip Y runs across ribbon width
         let width = brush_size;
@@ -250,9 +262,12 @@ pub fn compute_ribbon_metrics(
     };
 
     if thickness_vertical {
-        l_px = (l_px * eff_thick).max(2.0);
+        l_px = (l_px * eff_thick).clamp(2.0, (brush_size * 20.0).max(2.0));
+    } else if eff_thick <= 1.0 {
+        w_px = (w_px * eff_thick).max(0.5);
     } else {
-        w_px = (w_px * eff_thick).max(1.0);
+        // Preserve aspect ratio for CSP thickness > 100% (e.g., Rough Pen 1.5, .sut up to 2000%)
+        l_px = (l_px / eff_thick).max(2.0);
     }
 
     RibbonMetrics {
@@ -286,12 +301,16 @@ pub struct RibbonMeshBuilder {
     sub_tip_count: usize,
     last_sub_tip: usize,
     rng: Xoshiro256StarStar,
+    viewport_zoom: f32,
+    frozen_stroke_color: Option<[f32; 3]>,
     total_arc_len: f32,
     accum_u: f32,
     tile_meta_cache: Vec<(usize, bool, bool)>, // (sub_tip_idx, flip_h, flip_v) per integer tile index
     /// Pre-compiled CSP sensor LUTs (compiled ONCE on first `push_points`, ZERO per-frame rebuilds!).
+    cached_brush_pressure_lut: Option<CompiledCurveLut>,
     cached_size_luts: Option<CompiledSensorLuts>,
     cached_op_luts: Option<CompiledSensorLuts>,
+    cached_density_luts: Option<CompiledSensorLuts>,
     luts_initialized: bool,
     /// Incremental geometry + arc-length cache for `RibbonRepeatMode::Once` so UV re-normalization
     /// never recomputes finalized segments' miters, bevels, or positions!
@@ -312,11 +331,15 @@ impl RibbonMeshBuilder {
             sub_tip_count: sub_tip_count.max(1),
             last_sub_tip: 0,
             rng: Xoshiro256StarStar::seed_from_u64(seed),
+            viewport_zoom: 1.0,
+            frozen_stroke_color: None,
             total_arc_len: 0.0,
             accum_u: 0.0,
             tile_meta_cache: Vec::new(),
+            cached_brush_pressure_lut: None,
             cached_size_luts: None,
             cached_op_luts: None,
+            cached_density_luts: None,
             luts_initialized: false,
             once_cached_verts: Vec::new(),
             once_vert_arcs: Vec::new(),
@@ -325,12 +348,29 @@ impl RibbonMeshBuilder {
         }
     }
 
+    #[inline]
+    pub fn set_viewport_zoom(&mut self, zoom: f32) {
+        self.viewport_zoom = zoom.clamp(0.05, 64.0);
+    }
+
     /// Appends stabilized spine points and returns newly triangulated [`RibbonVertex`] triangles
     /// plus the touched document AABB. For `RibbonRepeatMode::Once`, call `finish` on finalize.
     pub fn push_points(
         &mut self,
         points: &[StrokePoint],
         config: &NativeBrushConfig,
+        out_verts: &mut Vec<RibbonVertex>,
+    ) -> Option<(f32, f32, f32, f32)> {
+        self.push_points_with_taper(points, config, None, 0.0, out_verts)
+    }
+
+    /// Appends stabilized spine points with optional CSP Starting/Ending taper finalize context.
+    pub fn push_points_with_taper(
+        &mut self,
+        points: &[StrokePoint],
+        config: &NativeBrushConfig,
+        total_length: Option<f64>,
+        exit_vel_doc: f64,
         out_verts: &mut Vec<RibbonVertex>,
     ) -> Option<(f32, f32, f32, f32)> {
         if points.is_empty() {
@@ -345,75 +385,161 @@ impl RibbonMeshBuilder {
             self.tip_h,
         );
         if !self.luts_initialized {
-            self.cached_size_luts = config
-                .size_sensor
-                .as_ref()
-                .map(|s| CompiledSensorLuts::from_sensor(Some(s)));
-            self.cached_op_luts = config
-                .opacity_sensor
-                .as_ref()
-                .map(|s| CompiledSensorLuts::from_sensor(Some(s)));
+            self.cached_brush_pressure_lut = config
+                .effective_pressure_curve()
+                .map(CompiledCurveLut::compile);
+            self.cached_size_luts = config.size_sensor.as_ref().map(|s| {
+                CompiledSensorLuts::from_sensor_with_fallback(
+                    Some(s),
+                    self.cached_brush_pressure_lut.as_ref(),
+                )
+            });
+            self.cached_op_luts = config.opacity_sensor.as_ref().map(|s| {
+                CompiledSensorLuts::from_sensor_with_fallback(
+                    Some(s),
+                    self.cached_brush_pressure_lut.as_ref(),
+                )
+            });
+            self.cached_density_luts = config.density_sensor.as_ref().map(|s| {
+                CompiledSensorLuts::from_sensor_with_fallback(
+                    Some(s),
+                    self.cached_brush_pressure_lut.as_ref(),
+                )
+            });
+            if config.dynamics.color_jitter_enabled && !config.dynamics.color_jitter_per_dab {
+                self.frozen_stroke_color = Some(apply_color_dynamics(
+                    config.fg_color,
+                    config.bg_color,
+                    &config.dynamics,
+                    self.rng.next_f32(),
+                    self.rng.next_signed_f32(),
+                    self.rng.next_signed_f32(),
+                    self.rng.next_signed_f32(),
+                    self.rng.next_signed_f32(),
+                ));
+            }
             self.luts_initialized = true;
         }
+
+        let exit_vel_screen = exit_vel_doc * (self.viewport_zoom as f64);
 
         for &pt in points {
             let px = pt.x as f32;
             let py = pt.y as f32;
             let pressure = if config.use_pressure {
-                pt.pressure.clamp(0.02, 1.0)
+                pt.pressure.clamp(0.0, 1.0)
             } else {
                 1.0
             };
-            let tilt_mag =
-                ((pt.tilt_x * pt.tilt_x + pt.tilt_y * pt.tilt_y).sqrt() / 90.0).clamp(0.0, 1.0);
-            let vel = (pt.velocity as f32).clamp(0.0, 10.0);
+            let raw_sensor_pressure = pt.pressure.clamp(0.0, 1.0);
+            let tilt_mag = compute_csp_tilt_magnitude(pt.tilt_x, pt.tilt_y);
+            let vel_screen = ((pt.velocity as f32) * self.viewport_zoom).clamp(0.0, 20.0);
 
-            let size_f = if let Some(ref s) = config.size_sensor {
-                evaluate_csp_sensor(
+            let mut size_f = if let Some(ref s) = config.size_sensor {
+                let skip_pressure = !config.use_pressure;
+                let base_min = if config.use_pressure {
+                    config.min_size_factor.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                evaluate_csp_sensor_channels(
                     s,
                     self.cached_size_luts.as_ref(),
                     pressure,
                     tilt_mag,
-                    vel,
+                    vel_screen,
                     self.total_arc_len,
                     self.rng.next_f32(),
+                    skip_pressure,
                 )
-                .clamp(config.min_size_factor.max(0.04), 4.0)
+                .clamp(base_min, 4.0)
             } else if config.use_pressure {
-                let min_f = config.min_size_factor.clamp(0.04, 1.0);
-                min_f + (1.0 - min_f) * pressure
+                let min_f = config.min_size_factor.clamp(0.0, 1.0);
+                let curved = self
+                    .cached_brush_pressure_lut
+                    .as_ref()
+                    .map(|lut| lut.evaluate(pressure))
+                    .unwrap_or(pressure);
+                min_f + (1.0 - min_f) * curved
             } else {
                 1.0
             };
+            if config.use_tilt && tilt_mag > 0.01 {
+                let spread = 1.0 + tilt_mag * (config.tilt_scale.clamp(0.5, 4.0) - 1.0).max(0.0);
+                size_f *= spread;
+            }
+
+            let taper_factors = config
+                .taper
+                .as_ref()
+                .map(|t| {
+                    evaluate_csp_taper_factors(
+                        t,
+                        self.total_arc_len as f64,
+                        total_length,
+                        exit_vel_screen,
+                    )
+                })
+                .unwrap_or_default();
 
             let op_f = if let Some(ref s) = config.opacity_sensor {
-                evaluate_csp_sensor(
+                evaluate_csp_sensor_channels(
                     s,
                     self.cached_op_luts.as_ref(),
-                    pressure,
+                    raw_sensor_pressure,
                     tilt_mag,
-                    vel,
+                    vel_screen,
                     self.total_arc_len,
                     self.rng.next_f32(),
+                    !config.use_pressure,
                 )
             } else {
                 1.0
             };
-            let brush_size = (config.size * size_f).clamp(1.0, 2000.0);
-            let half_w = (brush_size * metrics_unit.ribbon_width * 0.5).max(0.5);
-            let period = (brush_size * metrics_unit.tile_period).max(2.0);
-            let eff_opacity = (config.opacity * config.flow * op_f).clamp(0.01, 1.0);
+            let dens_f = if let Some(ref s) = config.density_sensor {
+                evaluate_csp_sensor_channels(
+                    s,
+                    self.cached_density_luts.as_ref(),
+                    raw_sensor_pressure,
+                    tilt_mag,
+                    vel_screen,
+                    self.total_arc_len,
+                    self.rng.next_f32(),
+                    !config.use_pressure,
+                )
+            } else {
+                1.0
+            };
 
-            let fg_rgb = apply_color_dynamics(
-                config.fg_color,
-                config.bg_color,
-                &config.dynamics,
-                self.rng.next_f32(),
-                self.rng.next_signed_f32(),
-                self.rng.next_signed_f32(),
-                self.rng.next_signed_f32(),
-                self.rng.next_signed_f32(),
-            );
+            let brush_size = (config.size * size_f * taper_factors.size).clamp(0.25, 2000.0);
+            let half_w = (brush_size * metrics_unit.ribbon_width * 0.5).max(0.25);
+            let period = (brush_size * metrics_unit.tile_period).max(2.0);
+            // Do NOT multiply `config.opacity` here: `TILE_COMMIT_COMPUTE_WGSL` & `LIVE_STROKE_MERGE_WGSL`
+            // apply stroke-level `config.opacity` ONCE (fixing the `opacity^2` double-application bug!).
+            let eff_opacity = (config.flow.clamp(0.01, 1.0)
+                * config.brush_density.clamp(0.01, 1.0)
+                * op_f
+                * dens_f
+                * taper_factors.opacity
+                * taper_factors.density)
+                .clamp(0.004, 1.0);
+
+            let fg_rgb = if let Some(frozen) = self.frozen_stroke_color {
+                frozen
+            } else if config.dynamics.color_jitter_enabled && config.dynamics.color_jitter_per_dab {
+                apply_color_dynamics(
+                    config.fg_color,
+                    config.bg_color,
+                    &config.dynamics,
+                    self.rng.next_f32(),
+                    self.rng.next_signed_f32(),
+                    self.rng.next_signed_f32(),
+                    self.rng.next_signed_f32(),
+                    self.rng.next_signed_f32(),
+                )
+            } else {
+                config.fg_color
+            };
 
             if let Some(last) = self.nodes.last() {
                 let dx = px - last.x;
@@ -527,7 +653,12 @@ impl RibbonMeshBuilder {
 
         // Fast O(V) UV-only re-normalization across the full stroke (`u = arc_len / total_arc`)
         let inv_total_arc = 1.0 / self.total_arc_len.max(1e-4);
-        let (_, flip_h, _) = self.tile_meta_for(0, config);
+        let init_ang = self
+            .dirs
+            .first()
+            .map(|d| (d.1 as f64).atan2(d.0 as f64))
+            .unwrap_or(0.0);
+        let (_, flip_h, _) = self.tile_meta_for(0, init_ang, config);
         for (v, &arc) in cached_verts.iter_mut().zip(cached_arcs.iter()) {
             let mut lu = (arc * inv_total_arc).clamp(0.0, 1.0);
             if flip_h {
@@ -586,7 +717,12 @@ impl RibbonMeshBuilder {
         compute_verts_bounds(&out_verts[start_vert..])
     }
 
-    fn tile_meta_for(&mut self, tile_idx: usize, config: &NativeBrushConfig) -> (usize, bool, bool) {
+    fn tile_meta_for(
+        &mut self,
+        tile_idx: usize,
+        stroke_angle_rad: f64,
+        config: &NativeBrushConfig,
+    ) -> (usize, bool, bool) {
         while self.tile_meta_cache.len() <= tile_idx {
             let idx = self.tile_meta_cache.len();
             let sub = select_sub_tip_index(
@@ -594,7 +730,7 @@ impl RibbonMeshBuilder {
                 config.sub_tip_order,
                 idx as u32,
                 self.last_sub_tip,
-                0.0,
+                stroke_angle_rad,
                 self.rng.next_f32(),
             );
             self.last_sub_tip = sub;
@@ -728,7 +864,8 @@ impl RibbonMeshBuilder {
                 let ua = u0_raw + u_span * t0;
                 let ub = u0_raw + u_span * t1;
                 let tile_idx = (ua + 1e-5).floor().max(0.0) as usize;
-                let (sub_tip, flip_h, flip_v) = self.tile_meta_for(tile_idx, config);
+                let seg_angle_rad = (d.1 as f64).atan2(d.0 as f64);
+                let (sub_tip, flip_h, flip_v) = self.tile_meta_for(tile_idx, seg_angle_rad, config);
 
                 let mut lu0 = (ua - tile_idx as f32).clamp(0.0, 1.0);
                 let mut lu1 = (ub - tile_idx as f32).clamp(0.0, 1.0);
@@ -809,7 +946,9 @@ impl RibbonMeshBuilder {
                     }
                     let steps = ((delta.abs() / BEVEL_ANGLE_THRESHOLD_RAD).ceil() as usize).clamp(1, 8);
                     let tile_idx = (u1_raw + 1e-5).floor().max(0.0) as usize;
-                    let (sub_tip, flip_h, flip_v) = self.tile_meta_for(tile_idx, config);
+                    let bevel_angle_rad = (d0.1 as f64).atan2(d0.0 as f64);
+                    let (sub_tip, flip_h, flip_v) =
+                        self.tile_meta_for(tile_idx, bevel_angle_rad, config);
                     let mut u_corner = (u1_raw - tile_idx as f32).clamp(0.0, 1.0);
                     if config.ribbon_repeat_mode == RibbonRepeatMode::Reverse && (tile_idx & 1) == 1 {
                         u_corner = 1.0 - u_corner;
@@ -1098,6 +1237,7 @@ impl GpuRibbonPipeline {
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
         let repeat_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -1106,6 +1246,7 @@ impl GpuRibbonPipeline {
             address_mode_v: wgpu::AddressMode::Repeat,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
 

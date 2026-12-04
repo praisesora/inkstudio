@@ -237,24 +237,6 @@ export const DEFAULT_COMMANDS: readonly CommandDefinition[] = [
     springLoaded: true,
   },
   {
-    id: 'tool.balloon',
-    label: 'Speech Balloon',
-    description: 'Draw parametric speech balloons',
-    category: 'Tools',
-    defaultShortcut: 'O',
-    toolId: 'balloon',
-    springLoaded: true,
-  },
-  {
-    id: 'tool.vectorEdit',
-    label: 'Vector Edit Tool',
-    description: 'Pinch, simplify, and adjust vector strokes',
-    category: 'Tools',
-    defaultShortcut: 'Y',
-    toolId: 'vector-edit',
-    springLoaded: true,
-  },
-  {
     id: 'tool.3d',
     label: '3D Object & Camera Tool',
     description: 'Manipulate 3D models, lighting, camera, and poses on the canvas',
@@ -275,7 +257,7 @@ export const DEFAULT_COMMANDS: readonly CommandDefinition[] = [
   {
     id: 'tool.object',
     label: 'Object Tool',
-    description: 'Select and manipulate vector, balloon, and frame objects',
+    description: 'Select and manipulate vector and frame objects',
     category: 'Tools',
     defaultShortcut: '',
     toolId: 'object',
@@ -1456,7 +1438,9 @@ export function resolvePointerModifierAction(
       const action = settings.stylusButton1;
       return action !== 'none' ? { slot: 'stylusButton1', action } : null;
     }
-    if (ctx.button === 5 || ctx.button === 4) {
+    // Per W3C Pointer Events Level 2/3, button === 5 on `pointerType === 'pen'` is the
+    // Pen Eraser (PEN_FLAG_ERASER), NOT Stylus Barrel Button 2 — never map it to 'pan'.
+    if (ctx.button === 4) {
       const action = settings.stylusButton2;
       return action !== 'none' ? { slot: 'stylusButton2', action } : null;
     }

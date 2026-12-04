@@ -63,7 +63,6 @@ export function useLayerCrud(ctx: LayerManagerContext) {
           vector: 'Vector {n}',
           frame: 'Frame {n}',
           text: 'Text {n}',
-          balloon: 'Balloon {n}',
           adjustment: 'Adjustment {n}',
           raster: 'Layer {n}',
         };
@@ -160,10 +159,6 @@ export function useLayerCrud(ctx: LayerManagerContext) {
             ? JSON.parse(JSON.stringify(source.comicFrames))
             : undefined,
           textData: source.textData ? JSON.parse(JSON.stringify(source.textData)) : undefined,
-          balloonData: source.balloonData
-            ? JSON.parse(JSON.stringify(source.balloonData))
-            : undefined,
-          balloons: source.balloons ? JSON.parse(JSON.stringify(source.balloons)) : undefined,
           adjustmentData: source.adjustmentData
             ? JSON.parse(JSON.stringify(source.adjustmentData))
             : undefined,
@@ -215,9 +210,6 @@ export function useLayerCrud(ctx: LayerManagerContext) {
                 ? JSON.parse(JSON.stringify(child.vectorStrokes))
                 : undefined,
               textData: child.textData ? JSON.parse(JSON.stringify(child.textData)) : undefined,
-              balloonData: child.balloonData
-                ? JSON.parse(JSON.stringify(child.balloonData))
-                : undefined,
               adjustmentData: child.adjustmentData
                 ? JSON.parse(JSON.stringify(child.adjustmentData))
                 : undefined,

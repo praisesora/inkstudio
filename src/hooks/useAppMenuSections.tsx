@@ -60,7 +60,6 @@ export interface UseAppMenuSectionsParams {
   canRedo: boolean;
   flipX: boolean;
   flipY: boolean;
-  isWebtoonMode: boolean;
   perspectiveRuler: PerspectiveRuler | null;
   straightRuler?: StraightRuler | null;
   softProofSettings: SoftProofSettings;
@@ -141,7 +140,6 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
     canRedo,
     flipX,
     flipY,
-    isWebtoonMode,
     perspectiveRuler,
     straightRuler,
     softProofSettings,
@@ -318,12 +316,6 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
             label: t('Export Image...'),
             disabled: !hasOpenDocument,
             onClick: handleExportImage,
-          },
-          {
-            id: 'file-export-webtoon',
-            label: t('Export Webtoon Chapter Slices (.zip)...'),
-            disabled: !hasOpenDocument,
-            onClick: () => uiStoreActions.setWebtoonExportModalOpen(true),
           },
           {
             id: 'file-timelapse-submenu',
@@ -746,9 +738,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
             disabled:
               !hasOpenDocument ||
               !activeLayer ||
-              (activeLayer.type !== 'text' &&
-                activeLayer.type !== 'balloon' &&
-                activeLayer.type !== 'vector'),
+              (activeLayer.type !== 'text' && activeLayer.type !== 'vector'),
             onClick: () => activeLayer && handleRasterizeLayer?.(activeLayer.id),
           },
           {
@@ -1247,15 +1237,6 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
                 prev ? { ...prev, snapEnabled: !prev.snapEnabled } : null
               ),
           },
-          { id: 'view-div-webtoon', label: '', divider: true },
-          {
-            id: 'view-webtoon-mode',
-            label: isWebtoonMode
-              ? t('Exit Webtoon Studio Mode')
-              : t('Webtoon Studio Mode (9:16 Mockup)'),
-            disabled: !hasOpenDocument,
-            onClick: () => uiStoreActions.toggleWebtoonMode(),
-          },
           { id: 'view-div-soft-proof', label: '', divider: true },
           {
             id: 'view-proof-setup',
@@ -1301,45 +1282,6 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
             checked: softProofSettings.gamutWarning,
             disabled: !hasOpenDocument,
             onClick: () => documentStoreActions.toggleGamutWarning(),
-          },
-        ],
-      },
-      {
-        id: 'manga',
-        label: t('Manga'),
-        items: [
-          {
-            id: 'manga-effects-generator',
-            label: t('Manga Effect Lines Generator...'),
-            disabled: !hasOpenDocument,
-            onClick: () => uiStoreActions.setMangaEffectsModalOpen(true),
-          },
-          {
-            id: 'manga-balloon-tool',
-            label: t('Parametric Speech Balloon Tool'),
-            disabled: !hasOpenDocument,
-            onClick: () => toolStoreActions.selectTool('balloon'),
-          },
-          {
-            id: 'manga-correct-line',
-            label: t('Correct Line (Vector Pinch/Width/Simplify)'),
-            disabled: !hasOpenDocument,
-            onClick: () => toolStoreActions.selectTool('vector-edit'),
-          },
-          { id: 'manga-div-webtoon', label: '', divider: true },
-          {
-            id: 'manga-webtoon-toggle',
-            label: isWebtoonMode
-              ? t('Exit Webtoon Studio Mode')
-              : t('Webtoon Studio Mode (9:16 Simulator)'),
-            disabled: !hasOpenDocument,
-            onClick: () => uiStoreActions.toggleWebtoonMode(),
-          },
-          {
-            id: 'manga-webtoon-export',
-            label: t('Export Webtoon Chapter Slices (.zip)...'),
-            disabled: !hasOpenDocument,
-            onClick: () => uiStoreActions.setWebtoonExportModalOpen(true),
           },
         ],
       },
@@ -1653,7 +1595,6 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
       hasOpenDocument,
       isAppearanceStudioOpen,
       isTimelapseRecording,
-      isWebtoonMode,
       layers,
       leftHandedMode,
       navigatorPreviewMode,

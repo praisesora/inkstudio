@@ -8,6 +8,7 @@ import {
   quantizeValue,
   roundToDecimals,
 } from './sliderMath';
+import { acquireWorkspaceInteractionLock } from '../../utils/workspacePointerGuard';
 import { isImeComposing, useI18n } from '../../i18n';
 
 export interface PrecisionNumberInputProps {
@@ -73,6 +74,7 @@ const PrecisionNumberInputInner: React.FC<PrecisionNumberInputProps> = ({
     accumulatedPx: number;
     lastClientX: number;
     latestValue: number;
+    releaseGuard: (() => void) | null;
   }>({
     active: false,
     pointerId: null,
@@ -80,7 +82,15 @@ const PrecisionNumberInputInner: React.FC<PrecisionNumberInputProps> = ({
     accumulatedPx: 0,
     lastClientX: 0,
     latestValue: clamped,
+    releaseGuard: null,
   });
+
+  useEffect(() => {
+    return () => {
+      scrubRef.current.releaseGuard?.();
+      scrubRef.current.releaseGuard = null;
+    };
+  }, []);
 
   useEffect(() => {
     if (!isFocused) {
@@ -146,6 +156,7 @@ const PrecisionNumberInputInner: React.FC<PrecisionNumberInputProps> = ({
         // Safe in synthetic tests
       }
 
+      scrubRef.current.releaseGuard?.();
       scrubRef.current = {
         active: true,
         pointerId: e.pointerId,
@@ -153,6 +164,7 @@ const PrecisionNumberInputInner: React.FC<PrecisionNumberInputProps> = ({
         accumulatedPx: 0,
         lastClientX: e.clientX,
         latestValue: clamped,
+        releaseGuard: acquireWorkspaceInteractionLock('precision-number-scrub'),
       };
       setIsScrubbing(true);
     },
@@ -189,12 +201,15 @@ const PrecisionNumberInputInner: React.FC<PrecisionNumberInputProps> = ({
   const finishScrub = useCallback(
     (e: React.PointerEvent<HTMLSpanElement>, cancelled = false) => {
       const scrub = scrubRef.current;
-      if (!scrub.active) return;
+      if (!scrub.active && !scrub.releaseGuard) return;
       e.stopPropagation();
       const pid = scrub.pointerId;
+      const wasActive = scrub.active;
       const finalVal = scrub.latestValue;
       scrub.active = false;
       scrub.pointerId = null;
+      scrub.releaseGuard?.();
+      scrub.releaseGuard = null;
       setIsScrubbing(false);
       if (pid !== null) {
         try {
@@ -208,7 +223,7 @@ const PrecisionNumberInputInner: React.FC<PrecisionNumberInputProps> = ({
           // Ignore in synthetic tests
         }
       }
-      if (!cancelled) {
+      if (wasActive && !cancelled) {
         onCommit?.(finalVal);
       }
     },
@@ -244,6 +259,7 @@ const PrecisionNumberInputInner: React.FC<PrecisionNumberInputProps> = ({
           onPointerMove={handleLabelPointerMove}
           onPointerUp={(e) => finishScrub(e, false)}
           onPointerCancel={(e) => finishScrub(e, true)}
+          onLostPointerCapture={(e) => finishScrub(e, true)}
           onDoubleClick={handleLabelDoubleClick}
           title={
             defaultValue !== undefined

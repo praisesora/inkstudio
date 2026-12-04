@@ -236,7 +236,7 @@ impl TileData {
                         "Tile ({layer_key} [{tx},{ty}]) is paged to scratch disk but no ScratchBackend was provided"
                     )
                 })?;
-                let raw = backend.read_tile(session_id, layer_key, *tx, *ty)?;
+                let raw = backend.read_tile_versioned(session_id, layer_key, *tx, *ty, self.version)?;
                 if raw.len() != *uncompressed_len as usize {
                     return Err(format!(
                         "Scratch disk tile length mismatch: expected {}, got {}",
@@ -404,6 +404,7 @@ impl TileData {
                 layer_key: layer_key.to_string(),
                 tx: coord.tx,
                 ty: coord.ty,
+                version: self.version,
                 data: raw,
             }],
         )?;
@@ -447,6 +448,7 @@ impl TileData {
                 layer_key: layer_key.to_string(),
                 tx: coord.tx,
                 ty: coord.ty,
+                version: self.version,
                 data: raw,
             }],
         )?;

@@ -645,6 +645,10 @@ pub struct DirtyBrushGpuBank {
     bristle_buffers: HashMap<String, (u64, wgpu::Buffer)>,
     /// Per-preset GPU spatial tip mixer buffers (`256 * 32` bytes = 8,192 bytes each), with unique IDs.
     tip_mixer_buffers: HashMap<String, (u64, wgpu::Buffer)>,
+    /// Pre-stroke GPU snapshot of a dirty bristle reservoir (`None` inner buffer = didn't exist before stroke).
+    bristle_reraster_snapshot: Option<(String, Option<wgpu::Buffer>)>,
+    /// Pre-stroke GPU snapshot of a dirty 16×16 spatial tip mixer (`None` inner buffer = didn't exist before stroke).
+    tip_mixer_reraster_snapshot: Option<(String, Option<wgpu::Buffer>)>,
     next_bristle_buf_id: u64,
     next_tip_buf_id: u64,
 }
@@ -660,9 +664,157 @@ impl DirtyBrushGpuBank {
         Self {
             bristle_buffers: HashMap::new(),
             tip_mixer_buffers: HashMap::new(),
+            bristle_reraster_snapshot: None,
+            tip_mixer_reraster_snapshot: None,
             next_bristle_buf_id: 1,
             next_tip_buf_id: 1,
         }
+    }
+
+    /// Snapshots a preset's pre-stroke GPU bristle reservoir (GPU-to-GPU copy, zero CPU readback)
+    /// so finalize re-raster (`post_correction` / `useOut`) can rewind to the exact pre-stroke state
+    /// instead of double-contaminating `autoClean: false` brushes!
+    pub fn snapshot_bristle_for_reraster(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        preset_key: &str,
+    ) {
+        let snap = if let Some((_, src_buf)) = self.bristle_buffers.get(preset_key) {
+            let size = (TOTAL_BRISTLE_SLOTS * std::mem::size_of::<GpuBristleSlot>()) as u64;
+            let dst = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ink-np-bristle-reraster-snap"),
+                size,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("ink-np-bristle-snap-enc"),
+            });
+            enc.copy_buffer_to_buffer(src_buf, 0, &dst, 0, size);
+            queue.submit(Some(enc.finish()));
+            Some(dst)
+        } else {
+            None
+        };
+        self.bristle_reraster_snapshot = Some((preset_key.to_string(), snap));
+    }
+
+    /// Restores the pre-stroke bristle reservoir snapshot before finalize re-raster.
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore_bristle_from_reraster(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        preset_key: &str,
+        fg_color: [f32; 3],
+        paint_load: f32,
+        wetness: f32,
+    ) -> bool {
+        let Some((snap_key, snap_buf)) = self.bristle_reraster_snapshot.as_ref() else {
+            return false;
+        };
+        if snap_key != preset_key {
+            return false;
+        }
+        if let Some(src_snap) = snap_buf {
+            if let Some((_, dst_buf)) = self.bristle_buffers.get(preset_key) {
+                let size = (TOTAL_BRISTLE_SLOTS * std::mem::size_of::<GpuBristleSlot>()) as u64;
+                let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("ink-np-bristle-restore-enc"),
+                });
+                enc.copy_buffer_to_buffer(src_snap, 0, dst_buf, 0, size);
+                queue.submit(Some(enc.finish()));
+                return true;
+            }
+        } else {
+            // Did not exist before stroke -> reset clean to fg_color
+            let _ = self.acquire_bristle_buffer_with_id(
+                device,
+                queue,
+                preset_key,
+                fg_color,
+                paint_load,
+                wetness,
+                true,
+            );
+            return true;
+        }
+        false
+    }
+
+    /// Snapshots a preset's pre-stroke GPU 16×16 `SpatialTipMixer` buffer for finalize re-raster.
+    pub fn snapshot_tip_mixer_for_reraster(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        preset_key: &str,
+    ) {
+        let snap = if let Some((_, src_buf)) = self.tip_mixer_buffers.get(preset_key) {
+            let size = (SPATIAL_TIP_CELLS * std::mem::size_of::<GpuSpatialTipCell>()) as u64;
+            let dst = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ink-np-tip-reraster-snap"),
+                size,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("ink-np-tip-snap-enc"),
+            });
+            enc.copy_buffer_to_buffer(src_buf, 0, &dst, 0, size);
+            queue.submit(Some(enc.finish()));
+            Some(dst)
+        } else {
+            None
+        };
+        self.tip_mixer_reraster_snapshot = Some((preset_key.to_string(), snap));
+    }
+
+    /// Restores the pre-stroke 16×16 `SpatialTipMixer` snapshot before finalize re-raster.
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore_tip_mixer_from_reraster(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        preset_key: &str,
+        fg_color: [f32; 3],
+        paint_load: f32,
+        wetness: f32,
+    ) -> bool {
+        let Some((snap_key, snap_buf)) = self.tip_mixer_reraster_snapshot.as_ref() else {
+            return false;
+        };
+        if snap_key != preset_key {
+            return false;
+        }
+        if let Some(src_snap) = snap_buf {
+            if let Some((_, dst_buf)) = self.tip_mixer_buffers.get(preset_key) {
+                let size = (SPATIAL_TIP_CELLS * std::mem::size_of::<GpuSpatialTipCell>()) as u64;
+                let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("ink-np-tip-restore-enc"),
+                });
+                enc.copy_buffer_to_buffer(src_snap, 0, dst_buf, 0, size);
+                queue.submit(Some(enc.finish()));
+                return true;
+            }
+        } else {
+            let _ = self.acquire_tip_mixer_buffer_with_id(
+                device,
+                queue,
+                preset_key,
+                fg_color,
+                paint_load,
+                wetness,
+                true,
+            );
+            return true;
+        }
+        false
+    }
+
+    pub fn clear_reraster_snapshots(&mut self) {
+        self.bristle_reraster_snapshot = None;
+        self.tip_mixer_reraster_snapshot = None;
     }
 
     /// Returns (or creates) the persistent GPU bristle `BrushLoadBuffer` + unique buffer ID for `preset_key`.

@@ -1,5 +1,5 @@
-//! Headless DX12 regression & stress tests for:
-//! 1. 4K (`3840×2160`) & Manga B4 (`6071×8598`) tight `64 MB` VRAM pool stress at `zoom = 0.25`,
+﻿//! Headless DX12 regression & stress tests for:
+//! 1. 4K (`3840Ã—2160`) & Manga B4 (`6071Ã—8598`) tight `64 MB` VRAM pool stress at `zoom = 0.25`,
 //!    solid-color deduplication (`<= 4` slots for 816-tile solid Background), chunked stroke commit,
 //!    and pixel-accurate parity against an unconstrained `512 MB` reference.
 //! 2. Mouse 120 Hz input stream (`NativeNavEvent::MouseDraw` spaced `8 ms` apart) proving zero
@@ -630,6 +630,7 @@ fn test_dx12_mouse_120hz_stream_and_active_mouse_up_never_dropped() {
             phys_y: y as f32,
             phase,
             shift_held: false,
+            alt_held: false,
             timestamp_ms: base_ts + i as f64 * 8.0,
         }));
     }
@@ -684,6 +685,7 @@ fn test_dx12_mouse_120hz_stream_and_active_mouse_up_never_dropped() {
         phys_y: 500.0,
         phase: 1,
         shift_held: false,
+        alt_held: false,
         timestamp_ms: t2,
     }));
     for step in 1..=10 {
@@ -692,6 +694,7 @@ fn test_dx12_mouse_120hz_stream_and_active_mouse_up_never_dropped() {
             phys_y: 500.0,
             phase: 2,
             shift_held: false,
+            alt_held: false,
             timestamp_ms: t2 + step as f64 * 8.0,
         }));
     }
@@ -716,6 +719,7 @@ fn test_dx12_mouse_120hz_stream_and_active_mouse_up_never_dropped() {
         phys_y: 500.0,
         phase: 3,
         shift_held: false,
+        alt_held: false,
         timestamp_ms: t2 + 90.0,
     }));
 
@@ -762,7 +766,7 @@ fn test_dx12_multi_tile_darken_brush_distinct_tiles() {
     );
     let lid = doc.active_layer_id.clone().unwrap();
 
-    // Non-45° diagonal so every crossed 256x256 tile has a DISTINCT local pixel geometry!
+    // Non-45Â° diagonal so every crossed 256x256 tile has a DISTINCT local pixel geometry!
     // Slope ~0.78 crosses (0,0), (1,0)/(1,1), (2,1)/(2,2), (3,2)/(3,3) cleanly at distinct offsets.
     let mut brush = NativeBrushConfig {
         fg_color: [0.85, 0.55, 0.30],
@@ -935,7 +939,7 @@ fn test_dx12_mipmap_preserves_evicted_sibling_and_live_scissor_dpr() {
     let evict_key = renderer.tile_pool_mut().make_key(&doc.id, &lid, 0, TileCoord::new(0, 0));
     renderer.tile_pool_mut().evict_key(&evict_key);
 
-    // Stroke 2: bright BLUE inside sibling tile (1, 0) — triggers regenerate_layer_mipmaps for LOD 1 (0, 0)!
+    // Stroke 2: bright BLUE inside sibling tile (1, 0) â€” triggers regenerate_layer_mipmaps for LOD 1 (0, 0)!
     let blue_brush = NativeBrushConfig {
         fg_color: [0.05, 0.10, 0.95],
         size: 90.0,
@@ -1093,7 +1097,7 @@ fn test_dx12_mipmap_preserves_evicted_sibling_and_live_scissor_dpr() {
     }
 }
 
-/// Headless DX12 benchmark & regression test for the full live-stroke pipeline on a 4K (`3840×2160`) canvas:
+/// Headless DX12 benchmark & regression test for the full live-stroke pipeline on a 4K (`3840Ã—2160`) canvas:
 /// 1. Simulates 100 consecutive live-stroke frames with 5 tablet input samples per frame (500 samples total),
 ///    proving all 5 samples per frame are batched into ONE GPU stamp dispatch per frame (not 5).
 /// 2. Intentionally inserts a 380 ms idle gap before the stroke to reproduce the historical `3 FPS` HUD bug,
@@ -1546,7 +1550,7 @@ fn test_hover_and_marching_ants_perform_zero_recompositing_passes() {
     );
 }
 
-/// Regression 2: A 1-tile stroke on a 4×4-tile layer must regenerate strictly <= 3 LOD tiles
+/// Regression 2: A 1-tile stroke on a 4Ã—4-tile layer must regenerate strictly <= 3 LOD tiles
 /// (1 per LOD 1..3) in ONE batched `queue.submit`, with ZERO invalidation of untouched siblings.
 #[test]
 fn test_mipmap_1_tile_stroke_regenerates_at_most_3_lods_in_1_submit() {
@@ -1574,7 +1578,7 @@ fn test_mipmap_1_tile_stroke_regenerates_at_most_3_lods_in_1_submit() {
     doc.add_layer(LayerNodeMeta::new_raster(&lid, "4x4 Grid"), None, false, false);
     doc.active_layer_id = Some(lid.clone());
 
-    // Populate all 4×4 LOD-0 tiles with non-solid textured pixels (so none take the SolidColor shortcut)
+    // Populate all 4Ã—4 LOD-0 tiles with non-solid textured pixels (so none take the SolidColor shortcut)
     {
         let layer = doc.layer_mut(&lid).unwrap();
         for ty in 0..4i32 {
@@ -1742,7 +1746,7 @@ fn test_raster_strokes_on_masked_layer_do_not_rebuild_mask() {
     doc.add_layer(LayerNodeMeta::new_raster(&lid, "Masked"), None, false, false);
     doc.active_layer_id = Some(lid.clone());
 
-    // Attach a non-destructive 8-bit mask with a crisp 128×128 reveal hole
+    // Attach a non-destructive 8-bit mask with a crisp 128Ã—128 reveal hole
     doc.add_layer_mask(&lid, 0, false).unwrap();
     let reveal_box = vec![255u8; 128 * 128];
     doc.layer_mut(&lid)
@@ -1870,7 +1874,7 @@ fn test_raster_strokes_on_masked_layer_do_not_rebuild_mask() {
 }
 
 /// Regression 4: Active-stroke frames with NO newly sealed segments (`dirty_doc_bounds == None`)
-/// and NO predicted dabs (`predicted_dabs.is_empty()`) — e.g. during stabilizer hold — must NOT
+/// and NO predicted dabs (`predicted_dabs.is_empty()`) â€” e.g. during stabilizer hold â€” must NOT
 /// fall back to `full_scissor`!
 #[test]
 fn test_active_stroke_no_new_segments_does_not_fallback_to_full_scissor() {
@@ -1976,7 +1980,7 @@ fn test_active_stroke_no_new_segments_does_not_fallback_to_full_scissor() {
         "First live-stroke frame should initialize with full_scissor"
     );
 
-    // Frame 2: stabilizer hold — stroke is active, pointer moved slightly, ZERO new sealed
+    // Frame 2: stabilizer hold â€” stroke is active, pointer moved slightly, ZERO new sealed
     // segments (`dirty_doc_bounds = None`) and ZERO predicted dabs (`&[]`)!
     let skips_before = renderer.stack_cache_stats().live_stroke_zero_skips;
     let _ = renderer.render_document_frame_with_brush(
@@ -2007,4 +2011,517 @@ fn test_active_stroke_no_new_segments_does_not_fallback_to_full_scissor() {
         skips_before + 1,
         "live_stroke_zero_skips must increment on zero-change active-stroke frame"
     );
+}
+
+/// Builds a `size`x`size` cursor SDF of an axis-aligned bar (half extents `hx`, `hy` in
+/// tip-normalized units) with `pad` texels of outside padding on every side.
+fn bar_cursor_shape(size: u32, pad: u32, hx: f32, hy: f32) -> crate::types::CursorShape {
+    let inner = (size - 2 * pad) as f32;
+    let half_inner = inner * 0.5;
+    let center = size as f32 * 0.5;
+    let mut sdf = Vec::with_capacity((size * size) as usize);
+    for y in 0..size {
+        for x in 0..size {
+            let u = ((x as f32 + 0.5) - center) / half_inner;
+            let v = ((y as f32 + 0.5) - center) / half_inner;
+            let qx = u.abs() - hx;
+            let qy = v.abs() - hy;
+            let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
+            let d_norm = outside + qx.max(qy).min(0.0);
+            sdf.push((d_norm * half_inner * 16.0).round() as i16);
+        }
+    }
+    crate::types::CursorShape {
+        width: size,
+        height: size,
+        sdf,
+        content_scale: [inner / size as f32, inner / size as f32],
+    }
+}
+
+/// The native GPU cursor must trace the uploaded brush-tip silhouette (not a generic ellipse)
+/// and rotate it with the tip angle.
+#[test]
+fn test_gpu_cursor_draws_brush_tip_silhouette() {
+    let _dx12_guard = lock_dx12();
+    let Some(mut renderer) = make_headless_renderer_vram(256, 256, 256, 256, 64 * 1024 * 1024)
+    else {
+        return;
+    };
+    let doc = make_white_doc("cursor-shape", 256, 256);
+    let display = CompositorDisplayConfig {
+        layer_stack_caching: true,
+        ..Default::default()
+    };
+    let vp = ViewportRect {
+        x_px: 0,
+        y_px: 0,
+        width_px: 256,
+        height_px: 256,
+        dpr: 1.0,
+    };
+    let cam = CameraState {
+        pan_x: 128.0,
+        pan_y: 128.0,
+        zoom: 1.0,
+        rotation: 0.0,
+        flip_x: false,
+        flip_y: false,
+    };
+    renderer.set_cursor_shape(Some(&bar_cursor_shape(64, 4, 0.9, 0.3)));
+
+    let render_dark_mask = |renderer: &mut GpuRenderer, tip_angle_deg: f32| -> Vec<bool> {
+        let cursor = CursorConfig {
+            visible: true,
+            size: 64.0,
+            use_tip_shape: true,
+            tip_aspect: 1.0,
+            tip_angle_deg,
+            ..Default::default()
+        };
+        let _ = renderer.render_document_frame(
+            &doc,
+            None,
+            &display,
+            &vp,
+            &cam,
+            &[],
+            false,
+            false,
+            &cursor,
+            Some((128.0, 128.0)),
+            false,
+        );
+        let (_, _, rgba) = renderer
+            .readback_headless_rgba8()
+            .expect("headless DX12 viewport readback must succeed");
+        rgba.chunks_exact(4)
+            .map(|p| (p[0] as u32 + p[1] as u32 + p[2] as u32) < 3 * 140)
+            .collect()
+    };
+    let any_dark = |mask: &[bool], x: std::ops::Range<u32>, y: std::ops::Range<u32>| {
+        y.clone()
+            .any(|yy| x.clone().any(|xx| mask[(yy * 256 + xx) as usize]))
+    };
+
+    // Horizontal bar: top edge at y = 128 - 0.3 * 32 â‰ˆ 118.4, ends at x = 128 Â± 28.8.
+    let flat = render_dark_mask(&mut renderer, 0.0);
+    assert!(any_dark(&flat, 126..131, 115..122), "bar top edge must be outlined");
+    assert!(any_dark(&flat, 154..160, 124..133), "bar right end must be outlined");
+    assert!(
+        !any_dark(&flat, 120..137, 93..100),
+        "no circular ring where the bar has no ink (top of a 64px circle)"
+    );
+    assert!(!any_dark(&flat, 124..133, 124..133), "outline only, interior stays clear");
+
+    // Rotated 90 degrees: the bar becomes vertical.
+    let upright = render_dark_mask(&mut renderer, 90.0);
+    assert!(any_dark(&upright, 124..133, 96..103), "rotated bar end must be outlined");
+    assert!(!any_dark(&upright, 154..160, 124..133), "rotated bar has no ink at the old end");
+
+    // Clearing the shape falls back to the classic ellipse ring.
+    renderer.set_cursor_shape(None);
+    let ellipse = render_dark_mask(&mut renderer, 0.0);
+    assert!(any_dark(&ellipse, 124..133, 93..100), "ellipse fallback draws the full ring");
+}
+
+/// Felzenszwalb-Huttenlocher 1D squared distance transform matching `edt1d` in `brushOutline.ts`.
+fn edt_1d(f: &[f64], n: usize, d: &mut [f64], v: &mut [isize], z: &mut [f64]) {
+    const INF: f64 = 1e20;
+    let mut k: usize = 0;
+    v[0] = 0;
+    z[0] = -INF;
+    z[1] = INF;
+    for q in 1..n {
+        let qf = q as f64;
+        let mut vk = v[k] as usize;
+        let mut s = ((f[q] + qf * qf) - (f[vk] + (vk as f64) * (vk as f64)))
+            / (2.0 * qf - 2.0 * vk as f64);
+        while s <= z[k] {
+            k -= 1;
+            vk = v[k] as usize;
+            s = ((f[q] + qf * qf) - (f[vk] + (vk as f64) * (vk as f64)))
+                / (2.0 * qf - 2.0 * vk as f64);
+        }
+        k += 1;
+        v[k] = q as isize;
+        z[k] = s;
+        z[k + 1] = INF;
+    }
+    k = 0;
+    for q in 0..n {
+        let qf = q as f64;
+        while z[k + 1] < qf {
+            k += 1;
+        }
+        let dq = qf - v[k] as f64;
+        d[q] = dq * dq + f[v[k] as usize];
+    }
+}
+
+/// Euclidean distance transform to cells where `feature == 1` (`distanceToFeature` in `brushOutline.ts`).
+fn distance_to_feature(feature: &[u8], w: usize, h: usize) -> Vec<f64> {
+    const INF: f64 = 1e20;
+    let mut grid: Vec<f64> = feature
+        .iter()
+        .map(|&b| if b != 0 { 0.0 } else { INF })
+        .collect();
+    let n = w.max(h);
+    let mut f = vec![0.0f64; n];
+    let mut d = vec![0.0f64; n];
+    let mut v = vec![0isize; n];
+    let mut z = vec![0.0f64; n + 1];
+    for x in 0..w {
+        for y in 0..h {
+            f[y] = grid[y * w + x];
+        }
+        edt_1d(&f, h, &mut d, &mut v, &mut z);
+        for y in 0..h {
+            grid[y * w + x] = d[y];
+        }
+    }
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            f[x] = grid[row + x];
+        }
+        edt_1d(&f, w, &mut d, &mut v, &mut z);
+        for x in 0..w {
+            grid[row + x] = d[x].sqrt();
+        }
+    }
+    grid
+}
+
+/// Builds a `CursorShape` SDF directly from a 256×256 RGBA8 procedural tip buffer using the exact
+/// same 128² downsample, 15% maxAlpha threshold, 4-texel island removal, 6-texel padding, and
+/// quantized `* 16` 2D Euclidean SDF pipeline as `getBrushTipCursorShape` in `brushOutline.ts`.
+fn cursor_shape_from_tip_rgba(w: u32, h: u32, rgba: &[u8]) -> Option<crate::types::CursorShape> {
+    assert_eq!((w, h), (256, 256));
+    let grid = 128usize;
+    let pad = 6usize;
+    let mut alpha_128 = vec![0u8; grid * grid];
+    let mut max_a = 0u8;
+    for y in 0..grid {
+        for x in 0..grid {
+            let sx = x * 2;
+            let sy = y * 2;
+            let a = (rgba[((sy * 256 + sx) * 4) + 3] as u32
+                + rgba[((sy * 256 + sx + 1) * 4) + 3] as u32
+                + rgba[(((sy + 1) * 256 + sx) * 4) + 3] as u32
+                + rgba[(((sy + 1) * 256 + sx + 1) * 4) + 3] as u32
+                + 2)
+                / 4;
+            let a8 = a as u8;
+            alpha_128[y * grid + x] = a8;
+            max_a = max_a.max(a8);
+        }
+    }
+    let cutoff = ((max_a as f32 * 0.15).round() as u8).max(16);
+    let mut mask: Vec<u8> = alpha_128
+        .iter()
+        .map(|&a| if a >= cutoff { 1 } else { 0 })
+        .collect();
+
+    // Strip micro-islands < 4 texels (exact parity with `removeTinyIslands(..., 4)`).
+    let mut seen = vec![false; grid * grid];
+    let mut stack = Vec::with_capacity(256);
+    let mut island = Vec::with_capacity(256);
+    for start in 0..(grid * grid) {
+        if mask[start] == 0 || seen[start] {
+            continue;
+        }
+        island.clear();
+        stack.push(start);
+        seen[start] = true;
+        while let Some(p) = stack.pop() {
+            island.push(p);
+            let x = p % grid;
+            let y = p / grid;
+            if x > 0 && mask[p - 1] != 0 && !seen[p - 1] {
+                seen[p - 1] = true;
+                stack.push(p - 1);
+            }
+            if x + 1 < grid && mask[p + 1] != 0 && !seen[p + 1] {
+                seen[p + 1] = true;
+                stack.push(p + 1);
+            }
+            if y > 0 && mask[p - grid] != 0 && !seen[p - grid] {
+                seen[p - grid] = true;
+                stack.push(p - grid);
+            }
+            if y + 1 < grid && mask[p + grid] != 0 && !seen[p + grid] {
+                seen[p + grid] = true;
+                stack.push(p + grid);
+            }
+        }
+        if island.len() < 4 {
+            for &p in &island {
+                mask[p] = 0;
+            }
+        }
+    }
+
+    let fw = grid + pad * 2;
+    let fh = grid + pad * 2;
+    let mut inside = vec![0u8; fw * fh];
+    let mut any = false;
+    for y in 0..grid {
+        for x in 0..grid {
+            if mask[y * grid + x] != 0 {
+                inside[(y + pad) * fw + (x + pad)] = 1;
+                any = true;
+            }
+        }
+    }
+    if !any {
+        return None;
+    }
+    let outside: Vec<u8> = inside.iter().map(|&v| if v != 0 { 0 } else { 1 }).collect();
+    let to_inside = distance_to_feature(&inside, fw, fh);
+    let to_outside = distance_to_feature(&outside, fw, fh);
+    let mut sdf = Vec::with_capacity(fw * fh);
+    for i in 0..(fw * fh) {
+        let dist = if inside[i] != 0 {
+            -(to_outside[i] - 0.5)
+        } else {
+            to_inside[i] - 0.5
+        };
+        sdf.push((dist * 16.0).round().clamp(-32767.0, 32767.0) as i16);
+    }
+    Some(crate::types::CursorShape {
+        width: fw as u32,
+        height: fh as u32,
+        sdf,
+        content_scale: [grid as f32 / fw as f32, grid as f32 / fh as f32],
+    })
+}
+
+/// Representative Pro & Blender procedural tips (chisel marker, academic charcoal stick,
+/// half-hard lost-and-found wedge, ember spatter, velvet airbrush, gilded trowel knife)
+/// must upload cleanly to `set_cursor_shape` and render distinctive non-oval outlines
+/// on the real DX12 swapchain.
+#[test]
+fn test_gpu_cursor_draws_pro_procedural_tip_silhouettes() {
+    let _dx12_guard = lock_dx12();
+    let Some(mut renderer) = make_headless_renderer_vram(256, 256, 256, 256, 64 * 1024 * 1024)
+    else {
+        return;
+    };
+    let doc = make_white_doc("cursor-pro-tips", 256, 256);
+    let display = CompositorDisplayConfig {
+        layer_stack_caching: true,
+        ..Default::default()
+    };
+    let vp = ViewportRect {
+        x_px: 0,
+        y_px: 0,
+        width_px: 256,
+        height_px: 256,
+        dpr: 1.0,
+    };
+    let cam = CameraState {
+        pan_x: 128.0,
+        pan_y: 128.0,
+        zoom: 1.0,
+        rotation: 0.0,
+        flip_x: false,
+        flip_y: false,
+    };
+
+    let render_dark_mask = |renderer: &mut GpuRenderer, tip_angle_deg: f32| -> Vec<bool> {
+        let cursor = CursorConfig {
+            visible: true,
+            size: 112.0,
+            use_tip_shape: true,
+            tip_aspect: 1.0,
+            tip_angle_deg,
+            ..Default::default()
+        };
+        let _ = renderer.render_document_frame(
+            &doc,
+            None,
+            &display,
+            &vp,
+            &cam,
+            &[],
+            false,
+            false,
+            &cursor,
+            Some((128.0, 128.0)),
+            false,
+        );
+        let (_, _, rgba) = renderer
+            .readback_headless_rgba8()
+            .expect("headless DX12 viewport readback must succeed");
+        rgba.chunks_exact(4)
+            .map(|p| (p[0] as u32 + p[1] as u32 + p[2] as u32) < 3 * 140)
+            .collect()
+    };
+
+    let mask_iou = |a: &[bool], b: &[bool]| -> f32 {
+        let mut inter = 0usize;
+        let mut union = 0usize;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            if x && y {
+                inter += 1;
+            }
+            if x || y {
+                union += 1;
+            }
+        }
+        inter as f32 / union.max(1) as f32
+    };
+
+    let mask_bbox = |m: &[bool]| -> (u32, u32, u32, u32, usize) {
+        let (mut min_x, mut max_x, mut min_y, mut max_y, mut count) = (256u32, 0u32, 256u32, 0u32, 0usize);
+        for y in 0..256u32 {
+            for x in 0..256u32 {
+                if m[(y * 256 + x) as usize] {
+                    count += 1;
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        (min_x, max_x, min_y, max_y, count)
+    };
+
+    // Baseline fallback ellipse ring (`set_cursor_shape(None)`).
+    renderer.set_cursor_shape(None);
+    let ellipse_mask = render_dark_mask(&mut renderer, 0.0);
+    let (_, _, _, _, ellipse_count) = mask_bbox(&ellipse_mask);
+    assert!(
+        ellipse_count >= 250,
+        "ellipse fallback baseline must render a visible ring (got {ellipse_count} dark px)"
+    );
+
+    const REPRESENTATIVE_TIPS: &[&str] = &[
+        "tip:chisel-marker-256",
+        "tip:academic-charcoal-stick-256",
+        "tip:half-hard-wedge-256",
+        "tip:ember-spatter-256-v0",
+        "tip:velvet-airbrush-256",
+        "tip:gilded-trowel-knife-256",
+    ];
+
+    let mut rendered_masks: Vec<(&str, Vec<bool>)> = Vec::with_capacity(REPRESENTATIVE_TIPS.len());
+
+    for &key in REPRESENTATIVE_TIPS {
+        let (tw, th, rgba) = crate::brush::procedural_tips::generate_builtin_tip(key)
+            .unwrap_or_else(|| panic!("missing procedural tip {key}"));
+        let shape = cursor_shape_from_tip_rgba(tw, th, &rgba)
+            .unwrap_or_else(|| panic!("{key}: cursor SDF extraction must not return None"));
+        renderer.set_cursor_shape(Some(&shape));
+
+        let mask = render_dark_mask(&mut renderer, 0.0);
+        let (min_x, max_x, min_y, max_y, count) = mask_bbox(&mask);
+        assert!(
+            count >= 140,
+            "{key}: DX12 GPU cursor must render a clear outline (got {count} dark px)"
+        );
+        let iou_vs_ellipse = mask_iou(&mask, &ellipse_mask);
+        assert!(
+            iou_vs_ellipse < 0.35,
+            "{key}: DX12 cursor silhouette must be visually distinct from ellipse fallback (IoU={iou_vs_ellipse:.3})"
+        );
+
+        let span_x = (max_x - min_x + 1) as f32;
+        let span_y = (max_y - min_y + 1) as f32;
+        match key {
+            "tip:chisel-marker-256" => {
+                assert!(
+                    span_x > span_y * 1.55,
+                    "{key}: elongated chisel bar outline expected (span={span_x}x{span_y})"
+                );
+            }
+            "tip:academic-charcoal-stick-256" => {
+                // Wide snapped charcoal bar plus 5 chunky satellite carbon crumbs above/below.
+                assert!(
+                    span_x > span_y * 1.25,
+                    "{key}: wide charcoal stick outline expected (span={span_x}x{span_y})"
+                );
+                let top_circle_arc_dark = (70..77u32)
+                    .flat_map(|y| (122..135u32).map(move |x| (x, y)))
+                    .any(|(x, y)| mask[(y * 256 + x) as usize]);
+                assert!(
+                    !top_circle_arc_dark,
+                    "{key}: must not draw a circular ring arc at the top of the 112px circle"
+                );
+            }
+            "tip:half-hard-wedge-256" => {
+                // Verify top (-Y crisp arc) vs bottom (+Y scalloped soft tail) vertical asymmetry.
+                let mut flipped = vec![false; 256 * 256];
+                for y in 0..256usize {
+                    for x in 0..256usize {
+                        flipped[y * 256 + x] = mask[(255 - y) * 256 + x];
+                    }
+                }
+                let sym_iou = mask_iou(&mask, &flipped);
+                assert!(
+                    sym_iou < 0.45,
+                    "{key}: lost-and-found wedge outline must clearly distinguish crisp top vs scalloped bottom (mirror IoU={sym_iou:.3})"
+                );
+            }
+            "tip:ember-spatter-256-v0" => {
+                // Spatter draws outlines around interior droplets (ellipse ring is hollow inside r < 40).
+                let interior_dark = (0..256u32)
+                    .flat_map(|y| (0..256u32).map(move |x| (x, y)))
+                    .filter(|&(x, y)| {
+                        let d = (x as f32 - 128.0).hypot(y as f32 - 128.0);
+                        d < 36.0 && mask[(y * 256 + x) as usize]
+                    })
+                    .count();
+                assert!(
+                    interior_dark >= 60,
+                    "{key}: spatter constellation must draw interior drop outlines (got {interior_dark} interior dark px)"
+                );
+            }
+            "tip:velvet-airbrush-256" => {
+                // 5-lobe scalloped velvet puff: outline pixels must vary in radius from center (not a uniform ring).
+                let radii: Vec<f32> = (0..256u32)
+                    .flat_map(|y| (0..256u32).map(move |x| (x, y)))
+                    .filter(|&(x, y)| mask[(y * 256 + x) as usize])
+                    .map(|(x, y)| (x as f32 - 128.0).hypot(y as f32 - 128.0))
+                    .collect();
+                let mean = radii.iter().sum::<f32>() / radii.len() as f32;
+                let var = radii.iter().map(|&r| (r - mean).powi(2)).sum::<f32>() / radii.len() as f32;
+                let cv = var.sqrt() / mean.max(1e-5);
+                assert!(
+                    cv >= 0.06,
+                    "{key}: scalloped velvet puff outline must have non-circular radius variation (cv={cv:.4})"
+                );
+            }
+            "tip:gilded-trowel-knife-256" => {
+                assert!(
+                    span_x > span_y * 1.20,
+                    "{key}: diamond trowel outline must be elongated along +X (span={span_x}x{span_y})"
+                );
+                let rotated = render_dark_mask(&mut renderer, 90.0);
+                let rot_iou = mask_iou(&mask, &rotated);
+                assert!(
+                    rot_iou < 0.30,
+                    "{key}: rotating diamond trowel cursor by 90 deg must visibly rotate its silhouette (IoU={rot_iou:.3})"
+                );
+            }
+            _ => {}
+        }
+
+        rendered_masks.push((key, mask));
+    }
+
+    // Confirm all 6 rendered tip silhouettes are mutually distinct on DX12.
+    for i in 0..rendered_masks.len() {
+        for j in (i + 1)..rendered_masks.len() {
+            let pair_iou = mask_iou(&rendered_masks[i].1, &rendered_masks[j].1);
+            assert!(
+                pair_iou < 0.55,
+                "DX12 cursor silhouettes for {} and {} should look visually distinct (IoU={pair_iou:.3})",
+                rendered_masks[i].0,
+                rendered_masks[j].0
+            );
+        }
+    }
 }

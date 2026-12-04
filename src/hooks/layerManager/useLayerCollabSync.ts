@@ -76,10 +76,7 @@ export function useLayerCollabSync(
 
       if (docId) {
         void addNativeLayer(docId, hydrated, insertIndex, false).then(() => {
-          if (
-            (hydrated.type === 'text' && hydrated.textData) ||
-            (hydrated.type === 'balloon' && hydrated.balloonData)
-          ) {
+          if (hydrated.type === 'text' && hydrated.textData) {
             syncVectorObjectLayerToGrid(hydrated, dims, docId);
           } else if (hydrated.type === 'vector' && hydrated.vectorStrokes?.length) {
             void nativeRasterizeVectorLayer(
@@ -145,7 +142,7 @@ export function useLayerCollabSync(
       const docId = activeSessionIdRef.current;
       const prev = layersRef.current;
       let found = false;
-      let needsTextBalloonRender: LayerItem | null = null;
+      let needsTextRender: LayerItem | null = null;
       let needsVectorRender: LayerItem | null = null;
 
       const next = prev.map((l) => {
@@ -153,14 +150,11 @@ export function useLayerCollabSync(
         found = true;
         const updated = applyRemoteLayerPatch(l, patch, clearedFields, dims);
         if (
-          (updated.type === 'text' &&
-            updated.textData &&
-            !deepEqualWireValue(l.textData, updated.textData)) ||
-          (updated.type === 'balloon' &&
-            updated.balloonData &&
-            !deepEqualWireValue(l.balloonData, updated.balloonData))
+          updated.type === 'text' &&
+          updated.textData &&
+          !deepEqualWireValue(l.textData, updated.textData)
         ) {
-          needsTextBalloonRender = updated;
+          needsTextRender = updated;
         }
         if (
           updated.type === 'vector' &&
@@ -184,8 +178,8 @@ export function useLayerCollabSync(
       if (docId) {
         void syncNativeLayers(docId, next, activeLayerIdRef.current)
           .then(() => {
-            if (needsTextBalloonRender) {
-              syncVectorObjectLayerToGrid(needsTextBalloonRender, dims, docId);
+            if (needsTextRender) {
+              syncVectorObjectLayerToGrid(needsTextRender, dims, docId);
               updateLayerThumbnail?.(layerId, true);
             } else if (needsVectorRender) {
               const vr = needsVectorRender as LayerItem;
@@ -223,7 +217,7 @@ export function useLayerCollabSync(
         }
       }
 
-      const toRenderTextBalloon = mergeResult.toRenderTextBalloon;
+      const toRenderText = mergeResult.toRenderText;
       const toRenderVector = mergeResult.toRenderVector;
       const next = mergeResult.nextLayers;
       const mergedIds = new Set(next.map((l) => l.id));
@@ -251,7 +245,7 @@ export function useLayerCollabSync(
       if (docId) {
         void syncNativeLayers(docId, next, nextActiveId)
           .then(() => {
-            for (const layer of toRenderTextBalloon) {
+            for (const layer of toRenderText) {
               syncVectorObjectLayerToGrid(layer, dims, docId);
               updateLayerThumbnail?.(layer.id, true);
             }
@@ -388,10 +382,7 @@ export function useLayerCollabSync(
       }).then(async () => {
         await syncNativeLayers(docId, hydratedLayers, resolvedActive);
         for (const layer of hydratedLayers) {
-          if (
-            (layer.type === 'text' && layer.textData) ||
-            (layer.type === 'balloon' && layer.balloonData)
-          ) {
+          if (layer.type === 'text' && layer.textData) {
             syncVectorObjectLayerToGrid(layer, dims, docId);
           } else if (layer.type === 'vector' && layer.vectorStrokes?.length) {
             await nativeRasterizeVectorLayer(

@@ -1,8 +1,19 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { FocusHudPoint, FocusHudWidgetId } from '../../types/workspace';
 import { useWorkspaceStore, workspaceStoreActions } from '../../stores';
+import { acquireWorkspaceInteractionLock } from '../../utils/workspacePointerGuard';
 
 export const FOCUS_HUD_MARGIN = 12;
+
+/**
+ * Signals the native DX12 viewport bridge (`useNativeEngineViewport`) that floating HUD
+ * or popover geometry changed and occluded rects should be re-synced.
+ */
+export function notifyOccludersDirty(): void {
+  if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+    window.dispatchEvent(new CustomEvent('ink:occluders-dirty'));
+  }
+}
 
 export function clampFocusHudPosition(
   x: number,
@@ -55,6 +66,15 @@ export function useFocusHudDrag(
   onDragStartExtra?: () => void
 ) {
   const [isDragging, setIsDragging] = useState(false);
+  const activeCleanupRef = useRef<(() => void) | null>(null);
+
+  // Release any active drag listeners & interaction lock unconditionally on unmount
+  useEffect(() => {
+    return () => {
+      activeCleanupRef.current?.();
+      activeCleanupRef.current = null;
+    };
+  }, []);
 
   // Clamp saved custom position inside viewport on window resize
   useEffect(() => {
@@ -67,6 +87,7 @@ export function useFocusHudDrag(
       const clamped = clampFocusHudPosition(curPos.x, curPos.y, rect.width, rect.height);
       if (clamped.x !== curPos.x || clamped.y !== curPos.y) {
         workspaceStoreActions.setFocusHudPosition(widgetId, clamped, false);
+        notifyOccludersDirty();
       }
     };
     const raf =
@@ -91,6 +112,17 @@ export function useFocusHudDrag(
       e.preventDefault();
       e.stopPropagation();
 
+      activeCleanupRef.current?.();
+
+      const handleEl = e.currentTarget;
+      const pointerId = e.pointerId;
+      const releaseLock = acquireWorkspaceInteractionLock(`focus-hud-drag-${widgetId}`);
+      try {
+        handleEl.setPointerCapture?.(pointerId);
+      } catch {
+        // Ignore synthetic events without active pointer
+      }
+
       const rect = el.getBoundingClientRect();
       const startX = e.clientX;
       const startY = e.clientY;
@@ -99,8 +131,12 @@ export function useFocusHudDrag(
       const w = rect.width;
       const h = rect.height;
       let moved = false;
+      let cleanedUp = false;
 
       const onMove = (ev: PointerEvent) => {
+        if (ev.pointerId !== undefined && pointerId !== undefined && ev.pointerId !== pointerId) {
+          return;
+        }
         const dx = ev.clientX - startX;
         const dy = ev.clientY - startY;
         if (!moved) {
@@ -111,16 +147,35 @@ export function useFocusHudDrag(
         }
         const nextPos = clampFocusHudPosition(origX + dx, origY + dy, w, h);
         workspaceStoreActions.setFocusHudPosition(widgetId, nextPos, false);
+        notifyOccludersDirty();
       };
 
       const cleanup = () => {
+        if (cleanedUp) return;
+        cleanedUp = true;
         window.removeEventListener('pointermove', onMove);
         window.removeEventListener('pointerup', onUp);
         window.removeEventListener('pointercancel', onCancel);
+        handleEl.removeEventListener?.('lostpointercapture', onCancel);
+        try {
+          if (handleEl.hasPointerCapture?.(pointerId)) {
+            handleEl.releasePointerCapture?.(pointerId);
+          }
+        } catch {
+          // Ignore release failures on detached elements
+        }
+        if (activeCleanupRef.current === cleanup) {
+          activeCleanupRef.current = null;
+        }
+        releaseLock();
         setIsDragging(false);
+        notifyOccludersDirty();
       };
 
       const onUp = (ev: PointerEvent) => {
+        if (ev.pointerId !== undefined && pointerId !== undefined && ev.pointerId !== pointerId) {
+          return;
+        }
         const wasMoved = moved;
         cleanup();
         if (wasMoved) {
@@ -131,6 +186,7 @@ export function useFocusHudDrag(
             h
           );
           workspaceStoreActions.setFocusHudPosition(widgetId, finalPos, true);
+          notifyOccludersDirty();
         }
       };
 
@@ -138,15 +194,18 @@ export function useFocusHudDrag(
         cleanup();
       };
 
+      activeCleanupRef.current = cleanup;
       window.addEventListener('pointermove', onMove);
       window.addEventListener('pointerup', onUp);
       window.addEventListener('pointercancel', onCancel);
+      handleEl.addEventListener?.('lostpointercapture', onCancel);
     },
     [containerRef, onDragStartExtra, widgetId]
   );
 
   const handleResetWidgetPosition = useCallback(() => {
     workspaceStoreActions.setFocusHudPosition(widgetId, null, true);
+    notifyOccludersDirty();
   }, [widgetId]);
 
   return {

@@ -37,13 +37,30 @@ pub struct GpuBrushDab {
     pub color_rgba: [f32; 4],
     /// `[bg_r, bg_g, bg_b, grain_strength]` (BG color for dual-tone tips + effective per-dab grain)
     pub bg_grain: [f32; 4],
-    /// `[flip_x_sign, flip_y_sign, pressure, stroke_angle_rad]`
+    /// `[flip_x_sign * opacity_ceiling, flip_y_sign, pressure, stroke_angle_rad]`
+    ///
+    /// Sign of `extra[0]` encodes horizontal tip flip (`+1` or `-1`); `abs(extra[0])` encodes the
+    /// per-dab stroke Opacity ceiling (`0.004..=1.0`, default `1.0` = uncapped).
     pub extra: [f32; 4],
 }
 
 impl GpuBrushDab {
+    #[inline]
+    pub fn flip_x_sign(&self) -> f32 {
+        if self.extra[0] < 0.0 {
+            -1.0
+        } else {
+            1.0
+        }
+    }
+
+    #[inline]
+    pub fn opacity_ceiling(&self) -> f32 {
+        self.extra[0].abs().clamp(0.004, 1.0)
+    }
+
     /// Axis-aligned document-space bounding box `(min_x, min_y, max_x, max_y)` including
-    /// a small anti-aliasing & filter margin.
+    /// dynamic anti-aliasing & filter margin (covers up to `aa_level = 3` quad pad).
     #[inline]
     pub fn doc_bounds(&self) -> (f32, f32, f32, f32) {
         let cx = self.pos_size[0];
@@ -52,9 +69,37 @@ impl GpuBrushDab {
         let hh = self.pos_size[3].abs();
         let c = self.rot_tip[0].abs();
         let s = self.rot_tip[1].abs();
-        let ex = hw * c + hh * s + 2.0;
-        let ey = hw * s + hh * c + 2.0;
+        let ex = hw * c + hh * s + 3.0;
+        let ey = hw * s + hh * c + 3.0;
         (cx - ex, cy - ey, cx + ex, cy + ey)
+    }
+}
+
+/// Per-dab physical telemetry side-channel recorded 1:1 with [`GpuBrushDab`] instances so
+/// ColorMixingStamp & Natural Paint sensors receive exact tilt, screen velocity, arc distance,
+/// un-scattered spine step distance, and CSP taper multipliers.
+#[derive(Debug, Clone, Copy)]
+pub struct DabPaintTelemetry {
+    pub tilt_mag: f32,
+    pub velocity_screen: f32,
+    pub arc_distance: f32,
+    pub spine_step_dist: f32,
+    pub taper_amount: f32,
+    pub taper_density: f32,
+    pub taper_load: f32,
+}
+
+impl Default for DabPaintTelemetry {
+    fn default() -> Self {
+        Self {
+            tilt_mag: 0.0,
+            velocity_screen: 0.0,
+            arc_distance: 0.0,
+            spine_step_dist: 0.0,
+            taper_amount: 1.0,
+            taper_density: 1.0,
+            taper_load: 1.0,
+        }
     }
 }
 
@@ -89,15 +134,24 @@ pub struct CompiledSensorLuts {
 
 impl CompiledSensorLuts {
     pub fn from_sensor(sensor: Option<&CspSensorConfig>) -> Self {
+        Self::from_sensor_with_fallback(sensor, None)
+    }
+
+    pub fn from_sensor_with_fallback(
+        sensor: Option<&CspSensorConfig>,
+        fallback_pressure_lut: Option<&CompiledCurveLut>,
+    ) -> Self {
         let Some(s) = sensor else {
             return Self::default();
         };
+        let pressure_lut = s
+            .pressure_curve
+            .as_ref()
+            .filter(|c| c.len() >= 2)
+            .map(|c| CompiledCurveLut::compile(c))
+            .or_else(|| fallback_pressure_lut.cloned());
         Self {
-            pressure_lut: s
-                .pressure_curve
-                .as_ref()
-                .filter(|c| c.len() >= 2)
-                .map(|c| CompiledCurveLut::compile(c)),
+            pressure_lut,
             tilt_lut: s
                 .tilt_curve
                 .as_ref()
@@ -139,7 +193,7 @@ pub fn evaluate_csp_sensor(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn evaluate_csp_sensor_channels(
+pub(crate) fn evaluate_csp_sensor_channels(
     sensor: &CspSensorConfig,
     luts: Option<&CompiledSensorLuts>,
     pressure: f32,
@@ -163,19 +217,39 @@ fn evaluate_csp_sensor_channels(
     }
 
     if sensor.use_tilt {
-        let raw = tilt_mag.clamp(0.0, 1.0);
-        let mapped = luts
-            .and_then(|l| l.tilt_lut.as_ref())
-            .map(|lut| lut.evaluate(raw))
-            .unwrap_or(raw);
-        let lo = sensor.tilt_min.clamp(0.0, 10.0);
-        let hi = if sensor.tilt_max > 0.0 {
-            sensor.tilt_max.clamp(lo, 10.0)
-        } else {
-            1.0f32.max(lo)
-        };
-        factor *= lo + (hi - lo) * mapped;
-        max_cap = max_cap.max(hi);
+        let raw_mag = tilt_mag.clamp(0.0, 1.0);
+        // Bypass tilt scaling when no stylus tilt is present (mouse / upright zero-tilt hardware)
+        if raw_mag > 1e-4 {
+            let has_tilt_curve = luts.and_then(|l| l.tilt_lut.as_ref()).is_some()
+                || sensor.tilt_curve.as_ref().is_some_and(|c| c.len() >= 2);
+            // CSP tilt curves (`tilt_curve` present, e.g. G-Pen, Real G-Pen, Rough Pen, .sut)
+            // are authored in CSP altitude convention: x = 0 (flat/90°) .. x = 1 (upright/0°).
+            // Linear tilt-without-curve presets (built-in Sketch/Pencil & unit tests) use raw
+            // inclination magnitude: 0 = upright -> tilt_min, 1 = flat -> tilt_max.
+            let mut input_t = if has_tilt_curve {
+                1.0 - raw_mag
+            } else {
+                raw_mag
+            };
+            if sensor.tilt_invert {
+                input_t = 1.0 - input_t;
+            }
+            let mapped = if let Some(lut) = luts.and_then(|l| l.tilt_lut.as_ref()) {
+                lut.evaluate(input_t)
+            } else if let Some(curve) = sensor.tilt_curve.as_ref().filter(|c| c.len() >= 2) {
+                crate::stroke::evaluate_fast_spline(curve, input_t)
+            } else {
+                input_t
+            };
+            let lo = sensor.tilt_min.clamp(0.0, 10.0);
+            let hi = if sensor.tilt_max > 0.0 {
+                sensor.tilt_max.clamp(lo, 10.0)
+            } else {
+                1.0f32.max(lo)
+            };
+            factor *= lo + (hi - lo) * mapped;
+            max_cap = max_cap.max(hi);
+        }
     }
 
     if sensor.use_velocity {
@@ -211,7 +285,9 @@ fn evaluate_csp_sensor_channels(
 }
 
 /// Computes stamp half-extents `(half_w, half_h)` preserving tip natural aspect ratio
-/// (`tip_w / tip_h`), CSP `thickness` (0.10..=1.0), and `thickness_vertical`.
+/// (`tip_w / tip_h`), CSP `thickness` (`0.05..=20.0`, matching `brushMath.ts` `maxRaw`
+/// normalization so `Rough Pen` `1.5` and `.sut` tips up to `2000%` are never squashed),
+/// and `thickness_vertical`.
 #[inline]
 pub fn compute_tip_stamp_dimensions(
     diameter: f32,
@@ -220,22 +296,25 @@ pub fn compute_tip_stamp_dimensions(
     tip_aspect_w_over_h: f32,
 ) -> (f32, f32) {
     let d = diameter.max(0.25);
-    let thick = thickness.clamp(0.10, 1.0);
-    let aspect = tip_aspect_w_over_h.clamp(0.05, 20.0);
+    let eff_thick = thickness.clamp(0.05, 20.0);
+    let safe_w = tip_aspect_w_over_h.clamp(0.05, 20.0);
+    let safe_h = 1.0f32;
 
-    let (mut w, mut h) = if aspect >= 1.0 {
-        (d, d / aspect)
+    let raw_w = if thickness_vertical {
+        safe_w * eff_thick
     } else {
-        (d * aspect, d)
+        safe_w
     };
-
-    if thickness_vertical {
-        w *= thick;
+    let raw_h = if thickness_vertical {
+        safe_h
     } else {
-        h *= thick;
-    }
+        safe_h * eff_thick
+    };
+    let max_raw = raw_w.max(raw_h).max(1e-4);
+    let w = (d * raw_w) / max_raw;
+    let h = (d * raw_h) / max_raw;
 
-    ((w * 0.5).max(0.25), (h * 0.5).max(0.25))
+    ((w * 0.5).max(0.125), (h * 0.5).max(0.125))
 }
 
 /// Computes CSP-accurate elliptical step distance projected along the stroke direction so
@@ -373,6 +452,37 @@ pub fn resolve_dab_angle_rad(
     twist_deg: f32,
     rand_signed: f32,
 ) -> f64 {
+    resolve_dab_angle_rad_independent(
+        base_angle_deg,
+        mode,
+        rotation_random_scale,
+        angle_jitter,
+        stroke_angle_rad,
+        initial_angle_rad,
+        tilt_x,
+        tilt_y,
+        twist_deg,
+        rand_signed,
+        rand_signed,
+    )
+}
+
+/// Resolves dab rotation using independent random draws for `Random`/`DirectionRandom` mode
+/// and `angle_jitter` so combined randomization is never artificially correlated.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_dab_angle_rad_independent(
+    base_angle_deg: f32,
+    mode: CspAngleDynamicsMode,
+    rotation_random_scale: f32,
+    angle_jitter: f32,
+    stroke_angle_rad: f64,
+    initial_angle_rad: f64,
+    tilt_x: f32,
+    tilt_y: f32,
+    twist_deg: f32,
+    rand_mode_signed: f32,
+    rand_jitter_signed: f32,
+) -> f64 {
     let base = (base_angle_deg as f64).to_radians();
     let dyn_rad = match mode {
         CspAngleDynamicsMode::None => 0.0,
@@ -386,14 +496,15 @@ pub fn resolve_dab_angle_rad(
             } else {
                 1.0
             };
-            (rand_signed as f64) * std::f64::consts::PI * scale
+            (rand_mode_signed as f64) * std::f64::consts::PI * scale
         }
         CspAngleDynamicsMode::DirectionRandom => {
             let scale = rotation_random_scale.clamp(0.0, 1.0) as f64;
-            stroke_angle_rad + (rand_signed as f64) * std::f64::consts::PI * scale
+            stroke_angle_rad + (rand_mode_signed as f64) * std::f64::consts::PI * scale
         }
     };
-    let jitter_rad = (rand_signed as f64) * std::f64::consts::PI * (angle_jitter.clamp(0.0, 1.0) as f64);
+    let jitter_rad =
+        (rand_jitter_signed as f64) * std::f64::consts::PI * (angle_jitter.clamp(0.0, 1.0) as f64);
     base + dyn_rad + jitter_rad
 }
 
@@ -504,6 +615,7 @@ pub struct StrokeDabEmitter {
     config: NativeBrushConfig,
     tip_count: usize,
     tip_aspect: f32,
+    viewport_zoom: f32,
     resampler: ArcLengthResampler,
     rng: Xoshiro256StarStar,
     size_luts: CompiledSensorLuts,
@@ -511,6 +623,7 @@ pub struct StrokeDabEmitter {
     density_luts: CompiledSensorLuts,
     thickness_luts: CompiledSensorLuts,
     interval_luts: CompiledSensorLuts,
+    angle_luts: CompiledSensorLuts,
     tex_density_luts: CompiledSensorLuts,
     spray_size_luts: CompiledSensorLuts,
     spray_density_luts: CompiledSensorLuts,
@@ -518,6 +631,9 @@ pub struct StrokeDabEmitter {
     pub stroke_grain_offset: [f32; 2],
     last_tip_idx: usize,
     dab_counter: u32,
+    pending_initial_point: Option<StrokePoint>,
+    record_telemetry: bool,
+    last_batch_telemetry: Vec<DabPaintTelemetry>,
 }
 
 impl StrokeDabEmitter {
@@ -544,11 +660,25 @@ impl StrokeDabEmitter {
         };
         let stroke_grain_offset = [rng.next_f32(), rng.next_f32()];
 
-        let size_luts = CompiledSensorLuts::from_sensor(config.size_sensor.as_ref());
-        let opacity_luts = CompiledSensorLuts::from_sensor(config.opacity_sensor.as_ref());
-        let density_luts = CompiledSensorLuts::from_sensor(config.density_sensor.as_ref());
+        let brush_pressure_lut = config
+            .effective_pressure_curve()
+            .map(CompiledCurveLut::compile);
+
+        let size_luts = CompiledSensorLuts::from_sensor_with_fallback(
+            config.size_sensor.as_ref(),
+            brush_pressure_lut.as_ref(),
+        );
+        let opacity_luts = CompiledSensorLuts::from_sensor_with_fallback(
+            config.opacity_sensor.as_ref(),
+            brush_pressure_lut.as_ref(),
+        );
+        let density_luts = CompiledSensorLuts::from_sensor_with_fallback(
+            config.density_sensor.as_ref(),
+            brush_pressure_lut.as_ref(),
+        );
         let thickness_luts = CompiledSensorLuts::from_sensor(config.thickness_sensor.as_ref());
         let interval_luts = CompiledSensorLuts::from_sensor(config.interval_sensor.as_ref());
+        let angle_luts = CompiledSensorLuts::from_sensor(config.angle_sensor.as_ref());
         let tex_density_luts = CompiledSensorLuts::from_sensor(config.texture_density_sensor.as_ref());
         let spray_size_luts = CompiledSensorLuts::from_sensor(
             config.spray.as_ref().and_then(|s| s.size_sensor.as_ref()),
@@ -557,10 +687,14 @@ impl StrokeDabEmitter {
             config.spray.as_ref().and_then(|s| s.density_sensor.as_ref()),
         );
 
+        let record_telemetry =
+            config.is_color_mixing_stamp_brush() && config.secondary_size_mode.is_none();
+
         Self {
             config,
             tip_count: tip_count.max(1),
             tip_aspect: tip_aspect_w_over_h.clamp(0.05, 20.0),
+            viewport_zoom: 1.0,
             resampler: ArcLengthResampler::new(),
             rng,
             size_luts,
@@ -568,6 +702,7 @@ impl StrokeDabEmitter {
             density_luts,
             thickness_luts,
             interval_luts,
+            angle_luts,
             tex_density_luts,
             spray_size_luts,
             spray_density_luts,
@@ -575,14 +710,102 @@ impl StrokeDabEmitter {
             stroke_grain_offset,
             last_tip_idx: 0,
             dab_counter: 0,
+            pending_initial_point: None,
+            record_telemetry,
+            last_batch_telemetry: Vec::new(),
         }
+    }
+
+    /// Sets current camera zoom so velocity sensors and `in_out_by_speed` tapers calibrate
+    /// zoom-invariantly in physical screen pixels per millisecond.
+    #[inline]
+    pub fn set_viewport_zoom(&mut self, zoom: f32) {
+        self.viewport_zoom = zoom.clamp(0.05, 64.0);
+    }
+
+    /// Enables or disables recording per-dab physical telemetry (`last_batch_telemetry`).
+    /// Enabled automatically ONLY for primary `ColorMixingStamp` emitters; disabled on standard
+    /// `Stamp` and secondary Dual Brush emitters so memory never grows unboundedly.
+    #[inline]
+    pub fn set_record_telemetry(&mut self, enabled: bool) {
+        self.record_telemetry = enabled;
+        if !enabled {
+            self.last_batch_telemetry.clear();
+        }
+    }
+
+    /// Lightweight clone for 120–240 Hz ephemeral prediction: never clones `last_batch_telemetry`
+    /// and disables telemetry recording on the temporary prediction emitter.
+    pub fn clone_for_prediction(&self) -> Self {
+        Self {
+            config: self.config.clone(),
+            tip_count: self.tip_count,
+            tip_aspect: self.tip_aspect,
+            viewport_zoom: self.viewport_zoom,
+            resampler: self.resampler.clone(),
+            rng: self.rng,
+            size_luts: self.size_luts.clone(),
+            opacity_luts: self.opacity_luts.clone(),
+            density_luts: self.density_luts.clone(),
+            thickness_luts: self.thickness_luts.clone(),
+            interval_luts: self.interval_luts.clone(),
+            angle_luts: self.angle_luts.clone(),
+            tex_density_luts: self.tex_density_luts.clone(),
+            spray_size_luts: self.spray_size_luts.clone(),
+            spray_density_luts: self.spray_density_luts.clone(),
+            stroke_color: self.stroke_color,
+            stroke_grain_offset: self.stroke_grain_offset,
+            last_tip_idx: self.last_tip_idx,
+            dab_counter: self.dab_counter,
+            pending_initial_point: self.pending_initial_point,
+            record_telemetry: false,
+            last_batch_telemetry: Vec::new(),
+        }
+    }
+
+    /// Drains per-dab physical telemetry recorded since the last call (1:1 with emitted dabs).
+    #[inline]
+    pub fn take_telemetry(&mut self) -> Vec<DabPaintTelemetry> {
+        std::mem::take(&mut self.last_batch_telemetry)
+    }
+
+    #[inline]
+    pub fn clear_telemetry(&mut self) {
+        self.last_batch_telemetry.clear();
     }
 
     pub fn config(&self) -> &NativeBrushConfig {
         &self.config
     }
 
-    /// Emits dab(s) for a single contact point (pointer-down dot before any drag).
+    #[inline]
+    fn needs_deferred_initial_dab(&self) -> bool {
+        matches!(
+            self.config.custom_tip_angle_dynamics,
+            CspAngleDynamicsMode::Direction
+                | CspAngleDynamicsMode::InitialDirection
+                | CspAngleDynamicsMode::DirectionRandom
+        ) || self.config.sub_tip_order == CspSubTipOrder::Direction
+            || self.config.spray.as_ref().is_some_and(|s| {
+                s.enabled
+                    && matches!(
+                        s.direction_dynamics,
+                        CspAngleDynamicsMode::Direction
+                            | CspAngleDynamicsMode::InitialDirection
+                            | CspAngleDynamicsMode::DirectionRandom
+                    )
+            })
+    }
+
+    /// Emits dab(s) for a single contact point (pointer-down dot before any drag, or stationary
+    /// press-and-swell update).
+    ///
+    /// - For directional tips (`Direction`, `InitialDirection`, `DirectionRandom`, directional
+    ///   sub-tip order/spray), defers stamping until the first segment establishes the real initial
+    ///   tangent (or `flush_pending_initial_point` is called on pen-up tap), eliminating the
+    ///   0-degree horizontal bowtie artifact!
+    /// - Whenever an initial dab is stamped, advances resampler state via `mark_initial_dab_stamped`
+    ///   so `emit_segment` never double-stamps `s = 0.0`!
     pub fn emit_initial_point(
         &mut self,
         pt: &StrokePoint,
@@ -590,10 +813,119 @@ impl StrokeDabEmitter {
         exit_vel: f64,
         out: &mut Vec<GpuBrushDab>,
     ) {
-        self.emit_at_sample(pt, 0.0, 0.0, total_length, exit_vel, out);
+        if !self.resampler.has_emitted_first {
+            if self.needs_deferred_initial_dab() {
+                self.pending_initial_point = Some(*pt);
+                return;
+            }
+            self.emit_at_sample(pt, 0.0, 0.0, 0.0, total_length, exit_vel, out);
+            self.resampler.mark_initial_dab_stamped();
+        } else {
+            // Stationary press-and-swell or explicit repeated single-point stamp
+            let ang = if self.resampler.has_last_angle {
+                self.resampler.last_angle_rad
+            } else {
+                0.0
+            };
+            let arc = self.resampler.total_arc_length;
+            self.emit_at_sample(pt, ang, arc, 0.0, total_length, exit_vel, out);
+        }
     }
 
-    /// Resamples a sealed cubic Bézier segment and appends GPU dabs to `out`.
+    /// Flushes a deferred directional initial contact point on pen-up tap when no motion segments
+    /// were ever produced. No-op if the stroke already moved or stamped.
+    pub fn flush_pending_initial_point(
+        &mut self,
+        total_length: Option<f64>,
+        exit_vel: f64,
+        out: &mut Vec<GpuBrushDab>,
+    ) {
+        if let Some(pt) = self.pending_initial_point.take() {
+            if !self.resampler.has_emitted_first {
+                self.emit_at_sample(&pt, 0.0, 0.0, 0.0, total_length, exit_vel, out);
+                self.resampler.mark_initial_dab_stamped();
+            }
+        }
+    }
+
+    /// Computes true post-sensor, post-taper, secondary-scaled `(diameter, thickness)` for a point.
+    #[allow(clippy::too_many_arguments)]
+    fn eval_diameter_and_thickness(
+        config: &NativeBrushConfig,
+        size_luts: &CompiledSensorLuts,
+        thickness_luts: &CompiledSensorLuts,
+        pt: &StrokePoint,
+        tilt_mag: f32,
+        vel_screen: f32,
+        arc_f: f32,
+        taper_size: f32,
+        r_size: f32,
+        r_thick: f32,
+    ) -> (f32, f32) {
+        let mut diameter = if let Some((primary_base, link_size, has_own_size_sensor)) =
+            config.secondary_size_mode
+        {
+            if !link_size || has_own_size_sensor {
+                // Independent Dual Brush size (link_size == false) or dedicated Dual Brush sizeSensor:
+                // start from secondary base size directly instead of primary pressure-scaled width.
+                config.size.max(0.25)
+            } else {
+                // Linked Dual Brush without dedicated sensor: scale primary live width proportionally.
+                let ratio = config.size.max(0.25) / primary_base.max(0.25);
+                (pt.width * ratio).max(0.2)
+            }
+        } else {
+            pt.width.max(0.2)
+        };
+
+        if let Some(ref ss) = config.size_sensor {
+            let skip_pressure = match config.secondary_size_mode {
+                Some((_, _, true)) => !config.use_pressure,
+                _ => true,
+            };
+            if ss.is_any_enabled_channels(skip_pressure) {
+                let mult = evaluate_csp_sensor_channels(
+                    ss,
+                    Some(size_luts),
+                    pt.pressure,
+                    tilt_mag,
+                    vel_screen,
+                    arc_f,
+                    r_size,
+                    skip_pressure,
+                );
+                diameter *= mult;
+            }
+        }
+        if config.use_tilt && tilt_mag > 0.01 {
+            let spread = 1.0 + tilt_mag * (config.tilt_scale.clamp(0.5, 4.0) - 1.0).max(0.0);
+            diameter *= spread;
+        }
+        diameter = (diameter * taper_size).max(0.25);
+
+        let skip_pressure = !config.use_pressure;
+        let mut thickness = config.thickness.clamp(0.05, 20.0);
+        if let Some(ref ts) = config.thickness_sensor {
+            if ts.is_any_enabled_channels(skip_pressure) {
+                let mult = evaluate_csp_sensor_channels(
+                    ts,
+                    Some(thickness_luts),
+                    pt.pressure,
+                    tilt_mag,
+                    vel_screen,
+                    arc_f,
+                    r_thick,
+                    skip_pressure,
+                );
+                thickness = (thickness * mult).clamp(0.05, 20.0);
+            }
+        }
+
+        (diameter, thickness)
+    }
+
+    /// Resamples a sealed cubic Bézier segment using dimensionless normalized spacing phase
+    /// against true post-sensor, post-taper, secondary-scaled dab dimensions and appends GPU dabs.
     pub fn emit_segment(
         &mut self,
         seg: &CubicBezierSegment,
@@ -603,30 +935,64 @@ impl StrokeDabEmitter {
     ) {
         let config = &self.config;
         let base_spacing = config.spacing.clamp(0.02, 4.0);
-        let thickness = config.thickness.clamp(0.10, 1.0);
         let thickness_vert = config.thickness_vertical;
         let tip_aspect = self.tip_aspect;
         let base_angle_deg = config.custom_tip_angle;
         let angle_mode = config.custom_tip_angle_dynamics;
         let interval_sensor = config.interval_sensor.as_ref();
         let interval_luts = &self.interval_luts;
-        let use_tilt = config.use_tilt
+        let size_luts = &self.size_luts;
+        let thickness_luts = &self.thickness_luts;
+        let viewport_zoom = self.viewport_zoom;
+        let exit_vel_screen = exit_vel * (viewport_zoom as f64);
+        let has_init_ang = self.resampler.has_initial_angle;
+        let init_ang_rad = self.resampler.initial_angle_rad;
+        let any_tilt = config.use_tilt
             || interval_sensor.is_some_and(|s| s.use_tilt)
-            || config.size_sensor.as_ref().is_some_and(|s| s.use_tilt);
-        let tilt_scale = config.tilt_scale.clamp(0.2, 4.0);
-        let current_arc = self.resampler.total_arc_length;
+            || config.size_sensor.as_ref().is_some_and(|s| s.use_tilt)
+            || config.thickness_sensor.as_ref().is_some_and(|s| s.use_tilt);
 
-        let samples = self.resampler.resample_segment(seg, |pt, angle_rad| {
-            let tilt_mag = if use_tilt {
+        let samples = self.resampler.resample_segment_with_arc(seg, |pt, angle_rad, arc_dist| {
+            let tilt_mag = if any_tilt {
                 compute_csp_tilt_magnitude(pt.tilt_x, pt.tilt_y)
             } else {
                 0.0
             };
-            let eff_diam = pt.width * (1.0 + tilt_mag * (tilt_scale - 1.0).max(0.0));
-            let (hw, hh) = compute_tip_stamp_dimensions(eff_diam, thickness, thickness_vert, tip_aspect);
+            let vel_screen = (pt.velocity as f32) * viewport_zoom;
+            let arc_f = arc_dist as f32;
+            let taper_size = config
+                .taper
+                .as_ref()
+                .map(|t| evaluate_csp_taper_factors(t, arc_dist, total_length, exit_vel_screen).size)
+                .unwrap_or(1.0);
+            let (eff_diam, eff_thick) = Self::eval_diameter_and_thickness(
+                config,
+                size_luts,
+                thickness_luts,
+                pt,
+                tilt_mag,
+                vel_screen,
+                arc_f,
+                taper_size,
+                0.5,
+                0.5,
+            );
+            let (hw, hh) =
+                compute_tip_stamp_dimensions(eff_diam, eff_thick, thickness_vert, tip_aspect);
             let approx_tip_angle = match angle_mode {
                 CspAngleDynamicsMode::Direction | CspAngleDynamicsMode::DirectionRandom => {
                     angle_rad + (base_angle_deg as f64).to_radians()
+                }
+                CspAngleDynamicsMode::InitialDirection => {
+                    (if has_init_ang { init_ang_rad } else { angle_rad })
+                        + (base_angle_deg as f64).to_radians()
+                }
+                CspAngleDynamicsMode::Tilt => {
+                    (compute_tilt_azimuth_rad(pt.tilt_x, pt.tilt_y) as f64)
+                        + (base_angle_deg as f64).to_radians()
+                }
+                CspAngleDynamicsMode::Twist => {
+                    (pt.twist as f64).to_radians() + (base_angle_deg as f64).to_radians()
                 }
                 _ => (base_angle_deg as f64).to_radians(),
             };
@@ -637,8 +1003,8 @@ impl StrokeDabEmitter {
                         Some(interval_luts),
                         pt.pressure,
                         tilt_mag,
-                        pt.velocity as f32,
-                        current_arc as f32,
+                        vel_screen,
+                        arc_f,
                         0.5,
                     )
                     .max(0.15)
@@ -648,14 +1014,25 @@ impl StrokeDabEmitter {
             } else {
                 1.0
             };
-            compute_elliptical_step_distance(hw, hh, base_spacing * interval_mult, angle_rad, approx_tip_angle)
+            compute_elliptical_step_distance(
+                hw,
+                hh,
+                base_spacing * interval_mult,
+                angle_rad,
+                approx_tip_angle,
+            )
         });
+
+        if !samples.is_empty() {
+            self.pending_initial_point = None;
+        }
 
         for s in samples {
             self.emit_at_sample(
                 &s.point,
                 s.angle_rad,
                 s.arc_distance,
+                s.step_distance,
                 total_length,
                 exit_vel,
                 out,
@@ -665,11 +1042,13 @@ impl StrokeDabEmitter {
 
     /// Evaluates all CSP sensors, taper, jitter, spray, color dynamics, flip, and sub-tip selection
     /// for a single resampled point and appends 1..N [`GpuBrushDab`]s to `out`.
+    #[allow(clippy::too_many_arguments)]
     fn emit_at_sample(
         &mut self,
         pt: &StrokePoint,
         stroke_angle_rad: f64,
         arc_dist: f64,
+        step_dist: f64,
         total_length: Option<f64>,
         exit_vel: f64,
         out: &mut Vec<GpuBrushDab>,
@@ -679,117 +1058,142 @@ impl StrokeDabEmitter {
             || self.config.opacity_sensor.as_ref().is_some_and(|s| s.use_tilt)
             || self.config.density_sensor.as_ref().is_some_and(|s| s.use_tilt)
             || self.config.thickness_sensor.as_ref().is_some_and(|s| s.use_tilt)
-            || self.config.texture_density_sensor.as_ref().is_some_and(|s| s.use_tilt);
+            || self.config.angle_sensor.as_ref().is_some_and(|s| s.use_tilt)
+            || self.config.texture_density_sensor.as_ref().is_some_and(|s| s.use_tilt)
+            || self.config.color_mixing;
         let tilt_mag = if any_tilt {
             compute_csp_tilt_magnitude(pt.tilt_x, pt.tilt_y)
         } else {
             0.0
         };
-        let vel = pt.velocity as f32;
+        let vel_screen = (pt.velocity as f32) * self.viewport_zoom;
+        let exit_vel_screen = exit_vel * (self.viewport_zoom as f64);
         let arc_f = arc_dist as f32;
 
-        // 1. Evaluate CSP Starting/Ending Taper factors
+        // 1. Evaluate CSP Starting/Ending Taper factors (zoom-invariant screen exit velocity)
         let taper_factors = self
             .config
             .taper
             .as_ref()
-            .map(|t| evaluate_csp_taper_factors(t, arc_dist, total_length, exit_vel))
+            .map(|t| evaluate_csp_taper_factors(t, arc_dist, total_length, exit_vel_screen))
             .unwrap_or_default();
 
-        // 2. Size sensor + tilt spread + taper (borrowed by reference — ZERO per-dab clone!)
-        let mut diameter = pt.width.max(0.2);
-        if let Some(ref ss) = self.config.size_sensor {
-            let skip_pressure = self.config.use_pressure;
-            if ss.is_any_enabled_channels(skip_pressure) {
-                let r = self.rng.next_f32();
-                let mult = evaluate_csp_sensor_channels(
-                    ss,
-                    Some(&self.size_luts),
-                    pt.pressure,
-                    tilt_mag,
-                    vel,
-                    arc_f,
-                    r,
-                    skip_pressure,
-                );
-                diameter *= mult;
-            }
-        }
-        if self.config.use_tilt && tilt_mag > 0.01 {
-            let spread = 1.0 + tilt_mag * (self.config.tilt_scale.clamp(0.5, 4.0) - 1.0).max(0.0);
-            diameter *= spread;
-        }
-        diameter = (diameter * taper_factors.size).max(0.25);
+        // 2 & 3. Size & Thickness sensors + secondary Dual Brush sizing + tilt + taper
+        let r_size = self.rng.next_f32();
+        let r_thick = self.rng.next_f32();
+        let (diameter, thickness) = Self::eval_diameter_and_thickness(
+            &self.config,
+            &self.size_luts,
+            &self.thickness_luts,
+            pt,
+            tilt_mag,
+            vel_screen,
+            arc_f,
+            taper_factors.size,
+            r_size,
+            r_thick,
+        );
 
-        // 3. Thickness + thickness sensor (CSP 0.10 floor)
-        let mut thickness = self.config.thickness.clamp(0.10, 1.0);
-        if let Some(ref ts) = self.config.thickness_sensor {
-            if ts.is_any_enabled() {
-                let r = self.rng.next_f32();
-                let mult = evaluate_csp_sensor(
-                    ts,
-                    Some(&self.thickness_luts),
-                    pt.pressure,
-                    tilt_mag,
-                    vel,
-                    arc_f,
-                    r,
-                );
-                thickness = (thickness * mult).clamp(0.10, 1.0);
-            }
-        }
+        let skip_pressure = !self.config.use_pressure;
 
-        // 4. Opacity / Flow / Brush Density sensors + gap adjustment + taper
-        let mut alpha = self.config.flow.clamp(0.01, 1.0) * self.config.brush_density.clamp(0.01, 1.0);
-        if let Some(ref os) = self.config.opacity_sensor {
-            if os.is_any_enabled() {
-                let r = self.rng.next_f32();
-                alpha *= evaluate_csp_sensor(
-                    os,
-                    Some(&self.opacity_luts),
-                    pt.pressure,
-                    tilt_mag,
-                    vel,
-                    arc_f,
-                    r,
-                );
-            }
-        }
+        // 4. Separate per-dab Flow buildup from stroke-level Opacity ceiling!
+        // - Flow (`flow * brush_density * density_sensor * taper.density`, gap-adjusted by actual
+        //   step / diameter / count) controls per-dab accumulation rate.
+        // - Opacity ceiling (`opacity_sensor * taper.opacity`) caps maximum alpha so overlapping
+        //   dabs never pile up past the sensor-modulated ceiling.
+        let mut flow_base =
+            self.config.flow.clamp(0.01, 1.0) * self.config.brush_density.clamp(0.01, 1.0);
         if let Some(ref ds) = self.config.density_sensor {
-            if ds.is_any_enabled() {
+            if ds.is_any_enabled_channels(skip_pressure) {
                 let r = self.rng.next_f32();
-                alpha *= evaluate_csp_sensor(
+                flow_base *= evaluate_csp_sensor_channels(
                     ds,
                     Some(&self.density_luts),
                     pt.pressure,
                     tilt_mag,
-                    vel,
+                    vel_screen,
                     arc_f,
                     r,
+                    skip_pressure,
                 );
             }
         }
-        alpha *= taper_factors.opacity * taper_factors.density;
-        alpha = compute_gap_adjusted_alpha(
-            alpha,
-            self.config.spacing,
+        flow_base *= taper_factors.density;
+
+        let mut op_ceiling = taper_factors.opacity;
+        if let Some(ref os) = self.config.opacity_sensor {
+            if os.is_any_enabled_channels(skip_pressure) {
+                let r = self.rng.next_f32();
+                op_ceiling *= evaluate_csp_sensor_channels(
+                    os,
+                    Some(&self.opacity_luts),
+                    pt.pressure,
+                    tilt_mag,
+                    vel_screen,
+                    arc_f,
+                    r,
+                    skip_pressure,
+                );
+            }
+        }
+        op_ceiling = op_ceiling.clamp(0.004, 1.0);
+
+        let count_f = self.config.dynamics.count.clamp(1, 10) as f32;
+        let is_spray = self.config.spray.as_ref().is_some_and(|s| s.enabled);
+        let actual_spacing_ratio = if step_dist > 1e-4 {
+            let base_r = step_dist as f32 / diameter.max(0.25);
+            if is_spray {
+                base_r
+            } else {
+                base_r / count_f
+            }
+        } else if is_spray {
+            self.config.spacing.clamp(0.02, 4.0)
+        } else {
+            self.config.spacing.clamp(0.02, 4.0) / count_f
+        };
+        let flow_alpha = compute_gap_adjusted_alpha(
+            flow_base,
+            actual_spacing_ratio,
             self.config.adjust_density_by_gap,
         );
+
+        let extra_angle_rad = if let Some(ref asen) = self.config.angle_sensor {
+            if asen.is_any_enabled_channels(skip_pressure) {
+                let r = self.rng.next_f32();
+                let mult = evaluate_csp_sensor_channels(
+                    asen,
+                    Some(&self.angle_luts),
+                    pt.pressure,
+                    tilt_mag,
+                    vel_screen,
+                    arc_f,
+                    r,
+                    skip_pressure,
+                );
+                (mult as f64) * std::f64::consts::TAU
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
 
         // 5. Texture density sensor
         let mut grain_strength = self.config.effective_grain_strength();
         if grain_strength > 0.001 {
             if let Some(ref tds) = self.config.texture_density_sensor {
-                if tds.is_any_enabled() {
+                if tds.is_any_enabled_channels(skip_pressure) {
                     let r = self.rng.next_f32();
-                    grain_strength *= evaluate_csp_sensor(
+                    grain_strength *= evaluate_csp_sensor_channels(
                         tds,
                         Some(&self.tex_density_luts),
                         pt.pressure,
                         tilt_mag,
-                        vel,
+                        vel_screen,
                         arc_f,
                         r,
+                        skip_pressure,
                     );
                 }
             }
@@ -799,6 +1203,16 @@ impl StrokeDabEmitter {
             self.resampler.initial_angle_rad
         } else {
             stroke_angle_rad
+        };
+
+        let telemetry = DabPaintTelemetry {
+            tilt_mag,
+            velocity_screen: vel_screen,
+            arc_distance: arc_f,
+            spine_step_dist: step_dist as f32,
+            taper_amount: taper_factors.amount_of_paint,
+            taper_density: taper_factors.density_of_paint,
+            taper_load: taper_factors.load,
         };
 
         // 6. Spraying Effect mode (borrowed by reference — ZERO per-dab clone!)
@@ -814,7 +1228,7 @@ impl StrokeDabEmitter {
                             Some(&self.spray_density_luts),
                             pt.pressure,
                             tilt_mag,
-                            vel,
+                            vel_screen,
                             arc_f,
                             r,
                         );
@@ -834,7 +1248,7 @@ impl StrokeDabEmitter {
                             Some(&self.spray_size_luts),
                             pt.pressure,
                             tilt_mag,
-                            vel,
+                            vel_screen,
                             arc_f,
                             r,
                         );
@@ -856,7 +1270,8 @@ impl StrokeDabEmitter {
                     let px = pt.x as f32 + theta.cos() * dist;
                     let py = pt.y as f32 + theta.sin() * dist;
 
-                    let size_j = 1.0 - self.rng.next_f32() * self.config.dynamics.size_jitter.clamp(0.0, 0.95);
+                    let size_j =
+                        1.0 - self.rng.next_f32() * self.config.dynamics.size_jitter.clamp(0.0, 0.95);
                     let d = (p_diam * size_j).max(0.4);
                     let (hw, hh) = compute_tip_stamp_dimensions(
                         d,
@@ -864,7 +1279,9 @@ impl StrokeDabEmitter {
                         self.config.thickness_vertical,
                         self.tip_aspect,
                     );
-                    let angle_rad = resolve_dab_angle_rad(
+                    let r_ang_mode = self.rng.next_signed_f32();
+                    let r_ang_jitter = self.rng.next_signed_f32();
+                    let angle_rad = resolve_dab_angle_rad_independent(
                         spray.direction,
                         spray.direction_dynamics,
                         1.0,
@@ -874,8 +1291,9 @@ impl StrokeDabEmitter {
                         pt.tilt_x,
                         pt.tilt_y,
                         pt.twist,
-                        self.rng.next_signed_f32(),
-                    );
+                        r_ang_mode,
+                        r_ang_jitter,
+                    ) + extra_angle_rad;
                     let sub_idx = select_sub_tip_index(
                         self.tip_count,
                         self.config.sub_tip_order,
@@ -894,8 +1312,9 @@ impl StrokeDabEmitter {
                     );
                     let dab_rgb =
                         Self::eval_dab_color_split(&self.config, self.stroke_color, &mut self.rng);
-                    let flow_j = 1.0 - self.rng.next_f32() * self.config.dynamics.flow_jitter.clamp(0.0, 0.95);
-                    let dab_a = (alpha * flow_j).clamp(0.004, 1.0);
+                    let flow_j =
+                        1.0 - self.rng.next_f32() * self.config.dynamics.flow_jitter.clamp(0.0, 0.95);
+                    let dab_a = (flow_alpha * op_ceiling * flow_j).clamp(0.004, 1.0);
                     self.dab_counter = self.dab_counter.wrapping_add(1);
 
                     out.push(GpuBrushDab {
@@ -913,8 +1332,11 @@ impl StrokeDabEmitter {
                             self.config.bg_color[2],
                             grain_strength,
                         ],
-                        extra: [fx, fy, pt.pressure, stroke_angle_rad as f32],
+                        extra: [fx * op_ceiling, fy, pt.pressure, stroke_angle_rad as f32],
                     });
+                    if self.record_telemetry {
+                        self.last_batch_telemetry.push(telemetry);
+                    }
                 }
                 return;
             }
@@ -942,12 +1364,15 @@ impl StrokeDabEmitter {
                 }
             }
 
-            let size_j = 1.0 - self.rng.next_f32() * self.config.dynamics.size_jitter.clamp(0.0, 0.95);
-            let round_j = 1.0 - self.rng.next_f32() * self.config.dynamics.roundness_jitter.clamp(0.0, 0.90);
-            let flow_j = 1.0 - self.rng.next_f32() * self.config.dynamics.flow_jitter.clamp(0.0, 0.95);
+            let size_j =
+                1.0 - self.rng.next_f32() * self.config.dynamics.size_jitter.clamp(0.0, 0.95);
+            let round_j =
+                1.0 - self.rng.next_f32() * self.config.dynamics.roundness_jitter.clamp(0.0, 0.90);
+            let flow_j =
+                1.0 - self.rng.next_f32() * self.config.dynamics.flow_jitter.clamp(0.0, 0.95);
 
             let eff_d = (diameter * size_j).max(0.25);
-            let eff_thick = (thickness * round_j).clamp(0.10, 1.0);
+            let eff_thick = (thickness * round_j).clamp(0.05, 20.0);
             let (hw, hh) = compute_tip_stamp_dimensions(
                 eff_d,
                 eff_thick,
@@ -955,7 +1380,9 @@ impl StrokeDabEmitter {
                 self.tip_aspect,
             );
 
-            let angle_rad = resolve_dab_angle_rad(
+            let r_ang_mode = self.rng.next_signed_f32();
+            let r_ang_jitter = self.rng.next_signed_f32();
+            let angle_rad = resolve_dab_angle_rad_independent(
                 self.config.custom_tip_angle,
                 self.config.custom_tip_angle_dynamics,
                 self.config.custom_tip_rotation_random_scale,
@@ -965,8 +1392,9 @@ impl StrokeDabEmitter {
                 pt.tilt_x,
                 pt.tilt_y,
                 pt.twist,
-                self.rng.next_signed_f32(),
-            );
+                r_ang_mode,
+                r_ang_jitter,
+            ) + extra_angle_rad;
 
             let sub_idx = select_sub_tip_index(
                 self.tip_count,
@@ -987,7 +1415,7 @@ impl StrokeDabEmitter {
             );
 
             let dab_rgb = self.eval_dab_color();
-            let dab_a = (alpha * flow_j).clamp(0.004, 1.0);
+            let dab_a = (flow_alpha * op_ceiling * flow_j).clamp(0.004, 1.0);
             self.dab_counter = self.dab_counter.wrapping_add(1);
 
             out.push(GpuBrushDab {
@@ -1005,8 +1433,11 @@ impl StrokeDabEmitter {
                     self.config.bg_color[2],
                     grain_strength,
                 ],
-                extra: [fx, fy, pt.pressure, stroke_angle_rad as f32],
+                extra: [fx * op_ceiling, fy, pt.pressure, stroke_angle_rad as f32],
             });
+            if self.record_telemetry {
+                self.last_batch_telemetry.push(telemetry);
+            }
         }
     }
 

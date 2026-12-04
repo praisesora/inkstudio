@@ -66,6 +66,8 @@ struct TileInstance {{
     //   -2  : document border or off-frustum neighbor (clamps cleanly to center tile edge)
     @location(6) neighbors_cardinal: vec4<i32>, // (L, R, T, B)
     @location(7) neighbors_diag: vec4<i32>,     // (TL, TR, BL, BR)
+    @location(8) mask_neighbors_cardinal: vec4<i32>, // (L, R, T, B); -1 = mask_default, -2 = clamp
+    @location(9) mask_neighbors_diag: vec4<i32>,     // (TL, TR, BL, BR)
 }};
 
 struct VsOut {{
@@ -77,6 +79,8 @@ struct VsOut {{
     @location(4) @interpolate(flat) mask_default: f32,
     @location(5) @interpolate(flat) neighbors_cardinal: vec4<i32>,
     @location(6) @interpolate(flat) neighbors_diag: vec4<i32>,
+    @location(7) @interpolate(flat) mask_neighbors_cardinal: vec4<i32>,
+    @location(8) @interpolate(flat) mask_neighbors_diag: vec4<i32>,
 }};
 
 @vertex
@@ -114,6 +118,8 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: TileInstance) -> VsOut {{
     out.mask_default = inst.mask_default;
     out.neighbors_cardinal = inst.neighbors_cardinal;
     out.neighbors_diag = inst.neighbors_diag;
+    out.mask_neighbors_cardinal = inst.mask_neighbors_cardinal;
+    out.mask_neighbors_diag = inst.mask_neighbors_diag;
     return out;
 }}
 
@@ -252,24 +258,93 @@ fn sample_tile_straight(
     );
 }}
 
-fn sample_sparse_mask(uv: vec2<f32>, mask_slice: i32, mask_default: f32, use_nearest: bool) -> f32 {{
-    if (mask_slice < 0) {{
+fn load_mask_texel_with_neighbors(
+    lx: i32,
+    ly: i32,
+    slot_c: i32,
+    mask_default: f32,
+    card: vec4<i32>,
+    diag: vec4<i32>,
+) -> f32 {{
+    var enc = slot_c;
+    var px = lx;
+    var py = ly;
+    if (lx < 0) {{
+        px = lx + 256;
+        if (ly < 0) {{
+            py = ly + 256;
+            enc = diag.x; // TL
+        }} else if (ly >= 256) {{
+            py = ly - 256;
+            enc = diag.z; // BL
+        }} else {{
+            enc = card.x; // L
+        }}
+    }} else if (lx >= 256) {{
+        px = lx - 256;
+        if (ly < 0) {{
+            py = ly + 256;
+            enc = diag.y; // TR
+        }} else if (ly >= 256) {{
+            py = ly - 256;
+            enc = diag.w; // BR
+        }} else {{
+            enc = card.y; // R
+        }}
+    }} else if (ly < 0) {{
+        py = ly + 256;
+        enc = card.z; // T
+    }} else if (ly >= 256) {{
+        py = ly - 256;
+        enc = card.w; // B
+    }}
+
+    if (enc == -1) {{
         return mask_default;
     }}
+    if (enc < -1) {{
+        if (slot_c < 0) {{
+            return mask_default;
+        }}
+        return textureLoad(
+            mask_atlas,
+            clamp(vec2<i32>(lx, ly), vec2<i32>(0), vec2<i32>(255)),
+            slot_c,
+            0,
+        ).r;
+    }}
+    return textureLoad(
+        mask_atlas,
+        clamp(vec2<i32>(px, py), vec2<i32>(0), vec2<i32>(255)),
+        enc,
+        0,
+    ).r;
+}}
+
+fn sample_sparse_mask(
+    uv: vec2<f32>,
+    mask_slice: i32,
+    mask_default: f32,
+    card: vec4<i32>,
+    diag: vec4<i32>,
+    use_nearest: bool,
+) -> f32 {{
     if (use_nearest) {{
+        if (mask_slice < 0) {{
+            return mask_default;
+        }}
         let coord = clamp(vec2<i32>(floor(uv * 256.0)), vec2<i32>(0), vec2<i32>(255));
         return textureLoad(mask_atlas, coord, mask_slice, 0).r;
     }}
     let p = uv * 256.0 - vec2<f32>(0.5);
     let p_floor = floor(p);
-    let p_i = vec2<i32>(p_floor);
-    let i0 = clamp(p_i, vec2<i32>(0), vec2<i32>(255));
-    let i1 = clamp(p_i + vec2<i32>(1), vec2<i32>(0), vec2<i32>(255));
+    let i0 = vec2<i32>(p_floor);
+    let i1 = i0 + vec2<i32>(1, 1);
     let f = clamp(p - p_floor, vec2<f32>(0.0), vec2<f32>(1.0));
-    let m00 = textureLoad(mask_atlas, i0, mask_slice, 0).r;
-    let m10 = textureLoad(mask_atlas, vec2<i32>(i1.x, i0.y), mask_slice, 0).r;
-    let m01 = textureLoad(mask_atlas, vec2<i32>(i0.x, i1.y), mask_slice, 0).r;
-    let m11 = textureLoad(mask_atlas, i1, mask_slice, 0).r;
+    let m00 = load_mask_texel_with_neighbors(i0.x, i0.y, mask_slice, mask_default, card, diag);
+    let m10 = load_mask_texel_with_neighbors(i1.x, i0.y, mask_slice, mask_default, card, diag);
+    let m01 = load_mask_texel_with_neighbors(i0.x, i1.y, mask_slice, mask_default, card, diag);
+    let m11 = load_mask_texel_with_neighbors(i1.x, i1.y, mask_slice, mask_default, card, diag);
     return mix(mix(m00, m10, f.x), mix(m01, m11, f.x), f.y);
 }}
 
@@ -285,7 +360,14 @@ fn apply_layer_tint(color: vec4<f32>) -> vec4<f32> {{
 fn evaluate_mask_alpha(in: VsOut, use_nearest: bool) -> f32 {{
     let mask_mode = u.flags0.w;
     if (mask_mode == 1u) {{
-        return sample_sparse_mask(in.tex_uv, in.mask_slice, in.mask_default, use_nearest);
+        return sample_sparse_mask(
+            in.tex_uv,
+            in.mask_slice,
+            in.mask_default,
+            in.mask_neighbors_cardinal,
+            in.mask_neighbors_diag,
+            use_nearest,
+        );
     }} else if (mask_mode == 2u) {{
         let mask_uv = clamp(in.pos.xy / max(vec2<f32>(1.0), u.viewport_size_phys), vec2<f32>(0.0), vec2<f32>(1.0));
         return textureSampleLevel(doc_mask_tex, linear_sampler, mask_uv, 0.0).r;

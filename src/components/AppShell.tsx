@@ -9,7 +9,6 @@ import {
   LayerItem,
   MenuSection,
   NewCanvasOptions,
-  SpeechBalloon,
   TransformSession,
   ShapeDragPreview,
   GradientDragPreview,
@@ -151,10 +150,6 @@ interface CanvasAreaContainerProps {
   onCancelText: () => void;
   onDeleteText?: () => void;
   onInsertRasterLayer: (layer: LayerItem, canvas: HTMLCanvasElement) => void;
-  activeBalloon: SpeechBalloon | null;
-  setActiveBalloon: React.Dispatch<React.SetStateAction<SpeechBalloon | null>>;
-  onConfirmBalloon: () => void;
-  onDeleteBalloon: () => void;
   frameDragPreview?: FrameDragPreview | null;
   shapeDragPreview?: ShapeDragPreview | null;
   quickShapePreview?: QuickShapePreviewState | null;
@@ -210,7 +205,6 @@ const CanvasAreaContainer: React.FC<CanvasAreaContainerProps> = React.memo((prop
   const showPressureInStatusBar = useUiStore((s) => s.appSettings.showPressureInStatusBar);
   const is3DLayerOpen = useUiStore((s) => s.is3DLayerOpen);
   const initial3DFile = useUiStore((s) => s.initial3DFile);
-  const isWebtoonMode = useUiStore((s) => s.isWebtoonMode);
 
   const handleClose3DLayer = useCallback(() => {
     uiStoreActions.set3DLayerOpen(false, null);
@@ -219,14 +213,6 @@ const CanvasAreaContainer: React.FC<CanvasAreaContainerProps> = React.memo((prop
     if (useToolStore.getState().tool === '3d') {
       toolStoreActions.selectTool((prevTool as import('../types/editor').ToolType) || 'brush');
     }
-  }, []);
-
-  const handleToggleWebtoon = useCallback(() => {
-    uiStoreActions.toggleWebtoonMode();
-  }, []);
-
-  const handleOpenWebtoonExport = useCallback(() => {
-    uiStoreActions.setWebtoonExportModalOpen(true);
   }, []);
 
   const handleUpdateTransformSession = useCallback(
@@ -269,13 +255,6 @@ const CanvasAreaContainer: React.FC<CanvasAreaContainerProps> = React.memo((prop
       props.setTextSession((prev) => (prev ? { ...prev, x: newX, y: newY } : null));
     },
     [props.setTextSession]
-  );
-
-  const handleUpdateBalloon = useCallback(
-    (updater: (prev: SpeechBalloon) => SpeechBalloon) => {
-      props.setActiveBalloon((prev) => (prev ? updater(prev) : null));
-    },
-    [props.setActiveBalloon]
   );
 
   return (
@@ -371,13 +350,6 @@ const CanvasAreaContainer: React.FC<CanvasAreaContainerProps> = React.memo((prop
       initial3DFile={initial3DFile}
       onClose3DLayer={handleClose3DLayer}
       onInsertRasterLayer={props.onInsertRasterLayer}
-      isWebtoonMode={isWebtoonMode}
-      onToggleWebtoonMode={handleToggleWebtoon}
-      onOpenWebtoonExport={handleOpenWebtoonExport}
-      activeBalloon={props.activeBalloon}
-      onUpdateBalloon={handleUpdateBalloon}
-      onConfirmBalloon={props.onConfirmBalloon}
-      onDeleteBalloon={props.onDeleteBalloon}
       frameDragPreview={props.frameDragPreview}
       shapeDragPreview={props.shapeDragPreview}
       quickShapePreview={props.quickShapePreview}
@@ -499,7 +471,7 @@ export interface AppShellProps {
   isCollabReconnecting?: boolean;
   collabPeerCount: number;
   onOpenCollabModal: () => void;
-  collabRoomOverlayProps?: Omit<CollabRoomOverlayProps, 'isWebtoonMode'>;
+  collabRoomOverlayProps?: CollabRoomOverlayProps;
   // Welcome props
   handleTriggerOpenFile: () => void;
   handleSelectWelcomeDocument: (doc: RecentDocument) => void;
@@ -527,7 +499,7 @@ export interface AppShellProps {
   handleExitSoloLayer?: () => void;
   setLayerColorLabel?: (id: string, colorLabel: LayerColorLabel) => void;
   handleSetOpacity: (id: string, opacity: number) => void;
-  setBlendMode: (id: string, blendMode: BlendMode) => void;
+  setBlendMode: (id: string, blendMode: BlendMode, options?: { preview?: boolean }) => void;
   toggleLock: (id: string) => void;
   toggleOwnerLock?: (id: string) => void;
   toggleAlphaLock: (id: string) => void;
@@ -686,7 +658,6 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
     );
     const showCheckerboard = useUiStore((s) => s.appSettings.showCheckerboard);
     const userName = useUiStore((s) => s.appSettings.userName);
-    const isWebtoonMode = useUiStore((s) => s.isWebtoonMode);
     const isAppearanceStudioOpen = useUiStore((s) => s.isAppearanceStudioOpen);
     const showStatusBar = useWorkspaceStore((s) => s.showStatusBar);
     const showDocumentTabs = useWorkspaceStore((s) => s.showDocumentTabs);
@@ -1223,12 +1194,7 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
                       : undefined
                   }
                 />
-                {collabRoomOverlayProps && (
-                  <CollabRoomOverlay
-                    {...collabRoomOverlayProps}
-                    isWebtoonMode={isWebtoonMode}
-                  />
-                )}
+                {collabRoomOverlayProps && <CollabRoomOverlay {...collabRoomOverlayProps} />}
               </div>
             </DockWorkspace>
           )}

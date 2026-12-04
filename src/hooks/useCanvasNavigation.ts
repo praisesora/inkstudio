@@ -5,7 +5,11 @@ import { stepBrushSizePreset } from '../utils/brushPresetManager';
 import {
   detectShortcutPlatform,
   resolveHeldKeyModifierAction,
+  shortcutManager,
 } from '../utils/shortcutManager';
+import { dispatchActionToast } from '../utils/nativeEngineBridge';
+import { isWorkspaceInteractionActive } from '../utils/workspacePointerGuard';
+import { recoveryService } from '../services/recoveryService';
 
 export const MIN_ZOOM = 0.01; // 1%
 export const MAX_ZOOM = 32.0; // 3200%
@@ -84,6 +88,512 @@ export const ROTATE_CURSOR_SVG = `data:image/svg+xml;utf8,<svg xmlns="http://www
 export const ROTATE_CURSOR_CSS = `url('${ROTATE_CURSOR_SVG}') 16 16, crosshair`;
 
 export const ROTATION_CENTER_DAMP_RADIUS = 64;
+
+export const TRACKPAD_PINCH_GAIN = 0.0085;
+export const MOUSE_WHEEL_ZOOM_GAIN = 0.0018;
+export const ZOOM_SOFT_DETENT_THRESHOLD = 0.045;
+export const ROTATION_DETENT_ENTER_DEG = 3.5;
+export const ROTATION_DETENT_EXIT_DEG = 5.0;
+export const TOUCH_TAP_MAX_DURATION_MS = 280;
+export const TOUCH_TAP_MAX_MOVE_PX = 16;
+export const TOUCH_TRANSFORM_MIN_PAN_PX = 8;
+export const TOUCH_TRANSFORM_MIN_SCALE_DELTA = 0.05;
+export const TOUCH_ROTATION_ENGAGE_DEG = 8;
+export const TOUCH_PALM_MAX_CONTACT_PX = 56;
+
+const NON_TEXT_INPUT_TYPES = new Set([
+  'range',
+  'checkbox',
+  'radio',
+  'color',
+  'button',
+  'submit',
+  'reset',
+  'file',
+  'image',
+]);
+
+/**
+ * Matches `GlobalShortcutListener.tsx` & `useNativeEngineViewport.ts`: returns `true` ONLY
+ * for free-text inputs (`<textarea>`, text `<input>`, `contentEditable`). Sliders, checkboxes,
+ * radios, buttons, color pickers, and `<select>` dropdowns return `false` so Spacebar pan
+ * and wheel zoom are never trapped.
+ */
+export function isEditableNavElement(el: Element | null): boolean {
+  if (!el) return false;
+  if (Boolean((el as HTMLElement).isContentEditable)) return true;
+  const tag = (el.tagName || '').toUpperCase();
+  if (tag === 'TEXTAREA') return true;
+  if (tag === 'INPUT') {
+    const propType = (el as HTMLInputElement).type;
+    const attrType = typeof el.getAttribute === 'function' ? el.getAttribute('type') : null;
+    const inputType = ((typeof propType === 'string' && propType) || attrType || 'text').toLowerCase();
+    return !NON_TEXT_INPUT_TYPES.has(inputType);
+  }
+  return false;
+}
+
+export function isNonTextFocusableControl(el: Element | null): boolean {
+  if (!el) return false;
+  const tag = (el.tagName || '').toUpperCase();
+  if (tag === 'SELECT' || tag === 'BUTTON') return true;
+  const role =
+    typeof el.getAttribute === 'function' ? (el.getAttribute('role') || '').toLowerCase() : '';
+  if (role === 'slider' || role === 'checkbox' || role === 'switch' || role === 'radio') {
+    return true;
+  }
+  if (tag === 'INPUT') {
+    const propType = (el as HTMLInputElement).type;
+    const attrType = typeof el.getAttribute === 'function' ? el.getAttribute('type') : null;
+    const inputType = ((typeof propType === 'string' && propType) || attrType || 'text').toLowerCase();
+    return NON_TEXT_INPUT_TYPES.has(inputType);
+  }
+  return false;
+}
+
+export interface WheelGestureClassification {
+  kind: 'pinch-zoom' | 'smooth-zoom' | 'pan' | 'brush-size';
+  gain: number;
+  isTrackpadPan: boolean;
+}
+
+/**
+ * Distinguishes trackpad pinch (`ctrlKey` + small pixel deltas), trackpad two-finger scroll pan
+ * (horizontal delta or sub-notch pixel deltas), and discrete mouse wheel notches cleanly.
+ */
+export function classifyWheelGesture(
+  e: {
+    deltaX: number;
+    deltaY: number;
+    deltaMode: number;
+    ctrlKey: boolean;
+    metaKey: boolean;
+    shiftKey: boolean;
+  },
+  wheelAction: 'zoom' | 'scroll' | 'brush-size',
+  recentTrackpadPan: boolean = false
+): WheelGestureClassification {
+  const absX = Math.abs(e.deltaX || 0);
+  const absY = Math.abs(e.deltaY || 0);
+
+  if (e.ctrlKey || e.metaKey) {
+    // Chromium/WebView2 trackpad pinch sends `ctrlKey: true`, `deltaMode: 0`, small fractional/sub-50 deltaY
+    const isTrackpadPinch = e.ctrlKey && e.deltaMode === 0 && absY < 50;
+    return {
+      kind: isTrackpadPinch ? 'pinch-zoom' : 'smooth-zoom',
+      gain: isTrackpadPinch ? TRACKPAD_PINCH_GAIN : MOUSE_WHEEL_ZOOM_GAIN,
+      isTrackpadPan: false,
+    };
+  }
+
+  if (wheelAction === 'brush-size') {
+    return { kind: 'brush-size', gain: 0, isTrackpadPan: false };
+  }
+
+  if (wheelAction === 'scroll') {
+    return { kind: 'pan', gain: 1, isTrackpadPan: false };
+  }
+
+  // Default `zoom` mode: detect precision trackpad two-finger scroll pan vs discrete mouse wheel.
+  // Never classify large fractional mouse-wheel notches (e.g. -90.909px at 110% UI scale / 125%-175% DPI)
+  // as trackpad pan solely because deltaY is non-integer: require strictly small pixel magnitude (< 40px).
+  const hasHorizontal = absX > 0.01;
+  const isSmallPixelDelta = e.deltaMode === 0 && absY > 0 && absY < 40;
+  const isMomentumTail = recentTrackpadPan && e.deltaMode === 0 && absY < 80;
+  if (hasHorizontal || isSmallPixelDelta || isMomentumTail) {
+    return { kind: 'pan', gain: 1, isTrackpadPan: true };
+  }
+
+  return { kind: 'smooth-zoom', gain: MOUSE_WHEEL_ZOOM_GAIN, isTrackpadPan: false };
+}
+
+/**
+ * Applies a subtle soft detent near 100% zoom so scrolling near 1.0 lands cleanly on exact 100%,
+ * while allowing the subsequent notch to move effortlessly past 100%.
+ */
+export function applyZoomSoftDetent(
+  prevRawZoom: number,
+  nextRawZoom: number
+): { zoom: number; snappedTo100: boolean } {
+  const wasAt100 = Math.abs(prevRawZoom - 1.0) <= 0.001;
+  if (wasAt100) {
+    return { zoom: nextRawZoom, snappedTo100: false };
+  }
+  if (Math.abs(nextRawZoom - 1.0) <= ZOOM_SOFT_DETENT_THRESHOLD) {
+    return { zoom: 1.0, snappedTo100: true };
+  }
+  const crossedUp = prevRawZoom >= 0.82 && prevRawZoom < 1.0 && nextRawZoom > 1.0 && nextRawZoom <= 1.22;
+  const crossedDown = prevRawZoom <= 1.22 && prevRawZoom > 1.0 && nextRawZoom < 1.0 && nextRawZoom >= 0.82;
+  if (crossedUp || crossedDown) {
+    return { zoom: 1.0, snappedTo100: true };
+  }
+  return { zoom: nextRawZoom, snappedTo100: false };
+}
+
+export interface RotationDetentResult {
+  angleDeg: number;
+  snappedCardinal: number | null;
+  newlySnapped: boolean;
+  displayCardinalDeg: number | null;
+}
+
+/**
+ * Applies magnetic cardinal detents at 0° / 90° / 180° / 270° with hysteresis during free rotation,
+ * or exact 15° steps when `stepSnapActive` (Alt/Ctrl) is held.
+ */
+export function applyRotationDetent(
+  rawAngleDeg: number,
+  prevSnappedCardinal: number | null,
+  stepSnapActive: boolean
+): RotationDetentResult {
+  if (stepSnapActive) {
+    return {
+      angleDeg: Math.round(rawAngleDeg / 15) * 15,
+      snappedCardinal: null,
+      newlySnapped: false,
+      displayCardinalDeg: null,
+    };
+  }
+  if (
+    prevSnappedCardinal !== null &&
+    Math.abs(rawAngleDeg - prevSnappedCardinal) <= ROTATION_DETENT_EXIT_DEG
+  ) {
+    const displayDeg = ((prevSnappedCardinal % 360) + 360) % 360;
+    return {
+      angleDeg: prevSnappedCardinal,
+      snappedCardinal: prevSnappedCardinal,
+      newlySnapped: false,
+      displayCardinalDeg: displayDeg,
+    };
+  }
+  const nearestCardinal = Math.round(rawAngleDeg / 90) * 90;
+  if (Math.abs(rawAngleDeg - nearestCardinal) <= ROTATION_DETENT_ENTER_DEG) {
+    const displayDeg = ((nearestCardinal % 360) + 360) % 360;
+    return {
+      angleDeg: nearestCardinal,
+      snappedCardinal: nearestCardinal,
+      newlySnapped: prevSnappedCardinal !== nearestCardinal,
+      displayCardinalDeg: displayDeg,
+    };
+  }
+  return {
+    angleDeg: rawAngleDeg,
+    snappedCardinal: null,
+    newlySnapped: false,
+    displayCardinalDeg: null,
+  };
+}
+
+export interface TouchContactSample {
+  pointerId: number;
+  clientX: number;
+  clientY: number;
+  timestampMs: number;
+  width?: number;
+  height?: number;
+}
+
+interface TrackedTouchContact {
+  pointerId: number;
+  startX: number;
+  startY: number;
+  x: number;
+  y: number;
+  maxMovePx: number;
+  downMs: number;
+}
+
+export interface MultiTouchMoveOutput {
+  transformActive: boolean;
+  deltaPanX: number;
+  deltaPanY: number;
+  scaleFactor: number;
+  deltaAngleDeg: number;
+  midX: number;
+  midY: number;
+}
+
+export interface MultiTouchEndOutput {
+  tapAction: 'undo' | 'redo' | null;
+  endedTransform: boolean;
+  gestureActive: boolean;
+}
+
+function normalizeSignedAngleDelta(deg: number): number {
+  let d = deg;
+  while (d > 180) d -= 360;
+  while (d < -180) d += 360;
+  return d;
+}
+
+/**
+ * Pure state machine for pro studio multi-touch canvas gestures:
+ * - 2-finger pinch-zoom + pan + rotation around midpoint (with twist engagement threshold)
+ * - 2-finger quick tap Undo & 3-finger quick tap Redo with strict movement, time & palm guards
+ */
+export class MultiTouchGestureRecognizer {
+  private contacts = new Map<number, TrackedTouchContact>();
+  private clusterStartMs = 0;
+  private peakFingerCount = 0;
+  private maxFingerMovePx = 0;
+  private palmRejected = false;
+  private transformActive = false;
+  private rotationUnlocked = false;
+  private cumulativeTwistDeg = 0;
+  private pairIds: [number, number] | null = null;
+  private pairStartMidX = 0;
+  private pairStartMidY = 0;
+  private pairStartDist = 0;
+  private prevMidX = 0;
+  private prevMidY = 0;
+  private prevDist = 0;
+  private prevAngleDeg = 0;
+
+  public reset(): void {
+    this.contacts.clear();
+    this.clusterStartMs = 0;
+    this.peakFingerCount = 0;
+    this.maxFingerMovePx = 0;
+    this.palmRejected = false;
+    this.transformActive = false;
+    this.rotationUnlocked = false;
+    this.cumulativeTwistDeg = 0;
+    this.pairIds = null;
+  }
+
+  public getActiveTouchCount(): number {
+    return this.contacts.size;
+  }
+
+  public isGestureActive(): boolean {
+    return this.transformActive || this.contacts.size >= 2;
+  }
+
+  private initPairState(): void {
+    if (this.contacts.size !== 2) {
+      this.pairIds = null;
+      return;
+    }
+    const iter = Array.from(this.contacts.values());
+    const a = iter[0];
+    const b = iter[1];
+    this.pairIds = [a.pointerId, b.pointerId];
+    const midX = (a.x + b.x) * 0.5;
+    const midY = (a.y + b.y) * 0.5;
+    const dist = Math.max(1, Math.hypot(b.x - a.x, b.y - a.y));
+    const angleDeg = (Math.atan2(b.y - a.y, b.x - a.x) * 180) / Math.PI;
+    this.pairStartMidX = midX;
+    this.pairStartMidY = midY;
+    this.pairStartDist = dist;
+    this.prevMidX = midX;
+    this.prevMidY = midY;
+    this.prevDist = dist;
+    this.prevAngleDeg = angleDeg;
+    this.rotationUnlocked = false;
+    this.cumulativeTwistDeg = 0;
+  }
+
+  public onPointerDown(sample: TouchContactSample): { gestureActive: boolean } {
+    if (this.contacts.size === 0) {
+      this.clusterStartMs = sample.timestampMs;
+      this.peakFingerCount = 0;
+      this.maxFingerMovePx = 0;
+      this.palmRejected = false;
+      this.transformActive = false;
+    }
+    if (
+      (typeof sample.width === 'number' && sample.width > TOUCH_PALM_MAX_CONTACT_PX) ||
+      (typeof sample.height === 'number' && sample.height > TOUCH_PALM_MAX_CONTACT_PX)
+    ) {
+      this.palmRejected = true;
+    }
+    this.contacts.set(sample.pointerId, {
+      pointerId: sample.pointerId,
+      startX: sample.clientX,
+      startY: sample.clientY,
+      x: sample.clientX,
+      y: sample.clientY,
+      maxMovePx: 0,
+      downMs: sample.timestampMs,
+    });
+    if (this.contacts.size > this.peakFingerCount) {
+      this.peakFingerCount = this.contacts.size;
+    }
+    if (this.contacts.size === 2) {
+      this.initPairState();
+    } else {
+      this.pairIds = null;
+    }
+    return { gestureActive: this.isGestureActive() };
+  }
+
+  public onPointerMove(sample: TouchContactSample): MultiTouchMoveOutput {
+    const contact = this.contacts.get(sample.pointerId);
+    if (!contact) {
+      return {
+        transformActive: false,
+        deltaPanX: 0,
+        deltaPanY: 0,
+        scaleFactor: 1,
+        deltaAngleDeg: 0,
+        midX: 0,
+        midY: 0,
+      };
+    }
+    if (
+      (typeof sample.width === 'number' && sample.width > TOUCH_PALM_MAX_CONTACT_PX) ||
+      (typeof sample.height === 'number' && sample.height > TOUCH_PALM_MAX_CONTACT_PX)
+    ) {
+      this.palmRejected = true;
+    }
+    contact.x = sample.clientX;
+    contact.y = sample.clientY;
+    const travel = Math.hypot(contact.x - contact.startX, contact.y - contact.startY);
+    if (travel > contact.maxMovePx) contact.maxMovePx = travel;
+    if (travel > this.maxFingerMovePx) this.maxFingerMovePx = travel;
+
+    if (this.contacts.size !== 2 || !this.pairIds) {
+      return {
+        transformActive: false,
+        deltaPanX: 0,
+        deltaPanY: 0,
+        scaleFactor: 1,
+        deltaAngleDeg: 0,
+        midX: 0,
+        midY: 0,
+      };
+    }
+    const a = this.contacts.get(this.pairIds[0]);
+    const b = this.contacts.get(this.pairIds[1]);
+    if (!a || !b) {
+      return {
+        transformActive: false,
+        deltaPanX: 0,
+        deltaPanY: 0,
+        scaleFactor: 1,
+        deltaAngleDeg: 0,
+        midX: 0,
+        midY: 0,
+      };
+    }
+
+    const midX = (a.x + b.x) * 0.5;
+    const midY = (a.y + b.y) * 0.5;
+    const dist = Math.max(1, Math.hypot(b.x - a.x, b.y - a.y));
+    const angleDeg = (Math.atan2(b.y - a.y, b.x - a.x) * 180) / Math.PI;
+    const stepAngleDeg = normalizeSignedAngleDelta(angleDeg - this.prevAngleDeg);
+
+    if (!this.transformActive) {
+      const panFromStart = Math.hypot(midX - this.pairStartMidX, midY - this.pairStartMidY);
+      const scaleChange = Math.abs(dist / Math.max(1, this.pairStartDist) - 1);
+      this.cumulativeTwistDeg += stepAngleDeg;
+      if (
+        panFromStart >= TOUCH_TRANSFORM_MIN_PAN_PX ||
+        scaleChange >= TOUCH_TRANSFORM_MIN_SCALE_DELTA ||
+        Math.abs(this.cumulativeTwistDeg) >= TOUCH_ROTATION_ENGAGE_DEG
+      ) {
+        this.transformActive = true;
+        if (Math.abs(this.cumulativeTwistDeg) >= TOUCH_ROTATION_ENGAGE_DEG) {
+          this.rotationUnlocked = true;
+        }
+      } else {
+        this.prevMidX = midX;
+        this.prevMidY = midY;
+        this.prevDist = dist;
+        this.prevAngleDeg = angleDeg;
+        return {
+          transformActive: false,
+          deltaPanX: 0,
+          deltaPanY: 0,
+          scaleFactor: 1,
+          deltaAngleDeg: 0,
+          midX,
+          midY,
+        };
+      }
+    }
+
+    const deltaPanX = midX - this.prevMidX;
+    const deltaPanY = midY - this.prevMidY;
+    const scaleFactor = dist / Math.max(1, this.prevDist);
+
+    let emitAngleDeg = 0;
+    if (this.rotationUnlocked) {
+      emitAngleDeg = stepAngleDeg;
+    } else {
+      this.cumulativeTwistDeg += stepAngleDeg;
+      if (Math.abs(this.cumulativeTwistDeg) >= TOUCH_ROTATION_ENGAGE_DEG) {
+        this.rotationUnlocked = true;
+        emitAngleDeg = stepAngleDeg;
+      }
+    }
+
+    this.prevMidX = midX;
+    this.prevMidY = midY;
+    this.prevDist = dist;
+    this.prevAngleDeg = angleDeg;
+
+    return {
+      transformActive: true,
+      deltaPanX,
+      deltaPanY,
+      scaleFactor,
+      deltaAngleDeg: emitAngleDeg,
+      midX,
+      midY,
+    };
+  }
+
+  public onPointerUp(pointerId: number, timestampMs: number): MultiTouchEndOutput {
+    const existed = this.contacts.delete(pointerId);
+    if (!existed) {
+      return { tapAction: null, endedTransform: false, gestureActive: this.isGestureActive() };
+    }
+    const wasTransforming = this.transformActive;
+    if (this.contacts.size === 2) {
+      this.initPairState();
+      return { tapAction: null, endedTransform: false, gestureActive: true };
+    }
+    this.pairIds = null;
+
+    if (this.contacts.size === 0) {
+      const durationMs = Math.max(0, timestampMs - this.clusterStartMs);
+      let tapAction: 'undo' | 'redo' | null = null;
+      if (
+        !wasTransforming &&
+        !this.palmRejected &&
+        durationMs <= TOUCH_TAP_MAX_DURATION_MS &&
+        this.maxFingerMovePx <= TOUCH_TAP_MAX_MOVE_PX
+      ) {
+        if (this.peakFingerCount === 2) tapAction = 'undo';
+        else if (this.peakFingerCount === 3) tapAction = 'redo';
+      }
+      this.reset();
+      return { tapAction, endedTransform: wasTransforming, gestureActive: false };
+    }
+
+    return { tapAction: null, endedTransform: false, gestureActive: this.isGestureActive() };
+  }
+
+  public onPointerCancel(pointerId: number): MultiTouchEndOutput {
+    this.contacts.delete(pointerId);
+    const wasTransforming = this.transformActive;
+    this.palmRejected = true;
+    if (this.contacts.size === 0) {
+      this.reset();
+      return { tapAction: null, endedTransform: wasTransforming, gestureActive: false };
+    }
+    this.pairIds = null;
+    return { tapAction: null, endedTransform: false, gestureActive: this.isGestureActive() };
+  }
+}
+
+let activeCanvasMultiTouchCount = 0;
+
+/** Returns `true` while a multi-touch navigation gesture (2+ fingers) is active on the canvas. */
+export function isCanvasMultiTouchActive(): boolean {
+  return activeCanvasMultiTouchCount >= 2;
+}
 
 /**
  * Matches Space across physical keyboards, IME layouts, and tablet driver synthetic SendInput
@@ -184,16 +694,22 @@ export function calculateAdaptiveZoom(
 
 interface UseCanvasNavigationProps {
   dimensions?: CanvasDimensions;
-  isWebtoonMode?: boolean;
   activeDocumentId?: string | null;
+  onUndo?: () => void;
+  onRedo?: () => void;
 }
 
 export function useCanvasNavigation({
   dimensions,
-  isWebtoonMode = false,
   activeDocumentId = null,
+  onUndo,
+  onRedo,
 }: UseCanvasNavigationProps = {}) {
   const viewportRef = useRef<HTMLDivElement | null>(null);
+  const onUndoRef = useRef(onUndo);
+  onUndoRef.current = onUndo;
+  const onRedoRef = useRef(onRedo);
+  onRedoRef.current = onRedo;
 
   const [zoom, setZoomState] = useState<number>(1.0);
   const [pan, setPanState] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
@@ -203,9 +719,6 @@ export function useCanvasNavigation({
 
   const dimensionsRef = useRef<CanvasDimensions | undefined>(dimensions);
   dimensionsRef.current = dimensions;
-
-  const isWebtoonModeRef = useRef<boolean>(isWebtoonMode);
-  isWebtoonModeRef.current = isWebtoonMode;
 
   const [isSpaceDown, setIsSpaceDown] = useState<boolean>(false);
   const [isShiftDown, setIsShiftDown] = useState<boolean>(false);
@@ -235,6 +748,34 @@ export function useCanvasNavigation({
   const pendingCameraSourceRef = useRef<CameraChangeSource>('user');
   const navCommitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const activeDragCleanupRef = useRef<(() => void) | null>(null);
+
+  // Smooth exponential wheel-zoom interpolation state (#5.17)
+  const wheelZoomAnimRef = useRef<{
+    rafId: number | null;
+    active: boolean;
+    targetZoom: number;
+    rawZoomTarget: number;
+    anchorX: number;
+    anchorY: number;
+    lastTs: number;
+  }>({
+    rafId: null,
+    active: false,
+    targetZoom: 1.0,
+    rawZoomTarget: 1.0,
+    anchorX: 0,
+    anchorY: 0,
+    lastTs: 0,
+  });
+
+  const cancelSmoothWheelZoom = useCallback(() => {
+    const anim = wheelZoomAnimRef.current;
+    if (anim.rafId !== null) {
+      cancelAnimationFrame(anim.rafId);
+      anim.rafId = null;
+    }
+    anim.active = false;
+  }, []);
 
   const setNavBodyCursor = useCallback((cursor: string | null) => {
     if (typeof document === 'undefined') return;
@@ -344,7 +885,14 @@ export function useCanvasNavigation({
   }, [commitNavStateImmediate]);
 
   useEffect(() => {
+    const unsubDrawing = recoveryService.subscribeDrawingActive((active) => {
+      if (active) {
+        cancelSmoothWheelZoom();
+      }
+    });
     return () => {
+      unsubDrawing();
+      cancelSmoothWheelZoom();
       activeDragCleanupRef.current?.();
       activeDragCleanupRef.current = null;
       if (cameraBroadcastRafRef.current !== null) {
@@ -356,7 +904,7 @@ export function useCanvasNavigation({
         navCommitTimerRef.current = null;
       }
     };
-  }, []);
+  }, [cancelSmoothWheelZoom]);
 
   const panStartRef = useRef<{ clientX: number; clientY: number; panX: number; panY: number }>({
     clientX: 0,
@@ -403,6 +951,7 @@ export function useCanvasNavigation({
 
   const setZoom = useCallback(
     (newZoomOrFn: number | ((prev: number) => number)) => {
+      cancelSmoothWheelZoom();
       const next = typeof newZoomOrFn === 'function' ? newZoomOrFn(zoomRef.current) : newZoomOrFn;
       const safe = Number.isFinite(next) ? next : 1.0;
       const clamped = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, safe));
@@ -410,22 +959,24 @@ export function useCanvasNavigation({
       setZoomState(clamped);
       broadcastCameraImmediate();
     },
-    [broadcastCameraImmediate]
+    [broadcastCameraImmediate, cancelSmoothWheelZoom]
   );
 
   const setPan = useCallback(
     (newPanOrFn: { x: number; y: number } | ((prev: { x: number; y: number }) => { x: number; y: number })) => {
+      cancelSmoothWheelZoom();
       const next = typeof newPanOrFn === 'function' ? newPanOrFn(panRef.current) : newPanOrFn;
       panRef.current = { x: next.x, y: next.y };
       setPanState(panRef.current);
       broadcastCameraImmediate();
     },
-    [broadcastCameraImmediate]
+    [broadcastCameraImmediate, cancelSmoothWheelZoom]
   );
 
   /** Zero-React-rerender live pan update for smooth 60-240Hz Navigator drag. */
   const setPanLive = useCallback(
     (nextPan: { x: number; y: number }, commit = false) => {
+      cancelSmoothWheelZoom();
       if (!Number.isFinite(nextPan.x) || !Number.isFinite(nextPan.y)) return;
       panRef.current = { x: nextPan.x, y: nextPan.y };
       if (commit) {
@@ -435,7 +986,7 @@ export function useCanvasNavigation({
         scheduleCameraBroadcast();
       }
     },
-    [broadcastCameraImmediate, commitNavStateImmediate, scheduleCameraBroadcast]
+    [broadcastCameraImmediate, cancelSmoothWheelZoom, commitNavStateImmediate, scheduleCameraBroadcast]
   );
 
   /**
@@ -448,6 +999,7 @@ export function useCanvasNavigation({
       commit = false,
       source: CameraChangeSource = 'programmatic'
     ) => {
+      cancelSmoothWheelZoom();
       if (next.pan && Number.isFinite(next.pan.x) && Number.isFinite(next.pan.y)) {
         panRef.current = { x: next.pan.x, y: next.pan.y };
       }
@@ -475,7 +1027,13 @@ export function useCanvasNavigation({
         }
       }
     },
-    [broadcastCameraImmediate, commitNavStateImmediate, scheduleCameraBroadcast, scheduleNavStateCommit]
+    [
+      broadcastCameraImmediate,
+      cancelSmoothWheelZoom,
+      commitNavStateImmediate,
+      scheduleCameraBroadcast,
+      scheduleNavStateCommit,
+    ]
   );
 
   const setRotation = useCallback(
@@ -520,6 +1078,7 @@ export function useCanvasNavigation({
 
   const centerCanvas = useCallback(
     (targetZoom: number = zoomRef.current) => {
+      cancelSmoothWheelZoom();
       const viewport = viewportRef.current;
       let vw = viewport?.clientWidth ?? 0;
       let vh = viewport?.clientHeight ?? 0;
@@ -546,15 +1105,18 @@ export function useCanvasNavigation({
       setZoomState(clampedZoom);
       broadcastCameraImmediate();
     },
-    [broadcastCameraImmediate]
+    [broadcastCameraImmediate, cancelSmoothWheelZoom]
   );
 
   /**
    * Reset zoom based on layer/canvas dimensions.
    * Validates customDims so passing a React MouseEvent directly from onClick never produces NaN.
+   * Programmatic resets (passing explicit customDims or `{ silent: true }`) suppress the
+   * transient "View Fit" action toast so opening/switching documents stays uncluttered.
    */
   const resetZoomAndCenter = useCallback(
-    (customDims?: CanvasDimensions) => {
+    (customDims?: CanvasDimensions, options?: { silent?: boolean }) => {
+      cancelSmoothWheelZoom();
       const isValidCustom =
         customDims &&
         typeof (customDims as CanvasDimensions).width === 'number' &&
@@ -567,16 +1129,23 @@ export function useCanvasNavigation({
       setRotationState(0.0);
       hasInitializedCenterRef.current = true;
       centerCanvas(targetZoom);
+      const isSilent = options?.silent ?? Boolean(isValidCustom);
+      if (!isSilent) {
+        dispatchActionToast(`View Fit (${formatZoomPercent(targetZoom)})`, 'nav');
+      }
     },
-    [centerCanvas]
+    [cancelSmoothWheelZoom, centerCanvas]
   );
 
   const resetRotation = useCallback(() => {
+    cancelSmoothWheelZoom();
     const viewport = viewportRef.current;
     if (!viewport) {
+      const hadRot = Math.abs(rotationRef.current) >= 0.0001;
       rotationRef.current = 0.0;
       setRotationState(0.0);
       broadcastCameraImmediate();
+      if (hadRot) dispatchActionToast('Rotation 0°', 'nav');
       return;
     }
 
@@ -599,7 +1168,8 @@ export function useCanvasNavigation({
     setRotationState(0.0);
     setPanState({ x: newPanX, y: newPanY });
     broadcastCameraImmediate();
-  }, [broadcastCameraImmediate]);
+    dispatchActionToast('Rotation 0°', 'nav');
+  }, [broadcastCameraImmediate, cancelSmoothWheelZoom]);
 
   /**
    * Non-destructive horizontal view reflection across the viewport vertical midline (CSP-style).
@@ -682,6 +1252,7 @@ export function useCanvasNavigation({
 
   const zoomToViewportCenter = useCallback(
     (targetZoom: number) => {
+      cancelSmoothWheelZoom();
       const viewport = viewportRef.current;
       if (!viewport) return;
 
@@ -705,12 +1276,13 @@ export function useCanvasNavigation({
       setPanState({ x: newPanX, y: newPanY });
       broadcastCameraImmediate();
     },
-    [broadcastCameraImmediate]
+    [broadcastCameraImmediate, cancelSmoothWheelZoom]
   );
 
   /** Zero-React-rerender live zoom around viewport center (for Navigator slider scrubbing). */
   const setZoomLive = useCallback(
     (targetZoom: number, commit = false) => {
+      cancelSmoothWheelZoom();
       if (!Number.isFinite(targetZoom)) return;
       const currentZoom = zoomRef.current;
       const clampedZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, targetZoom));
@@ -732,7 +1304,7 @@ export function useCanvasNavigation({
         scheduleCameraBroadcast();
       }
     },
-    [broadcastCameraImmediate, commitNavStateImmediate, scheduleCameraBroadcast]
+    [broadcastCameraImmediate, cancelSmoothWheelZoom, commitNavStateImmediate, scheduleCameraBroadcast]
   );
 
   const zoomIn = useCallback(() => {
@@ -757,11 +1329,13 @@ export function useCanvasNavigation({
 
   const resetZoomTo100 = useCallback(() => {
     setZoomLive(1.0, true);
+    dispatchActionToast('Zoom 100%', 'nav');
   }, [setZoomLive]);
 
   const startPan = useCallback(
     (e: React.PointerEvent | PointerEvent) => {
       e.preventDefault();
+      cancelSmoothWheelZoom();
       activeDragCleanupRef.current?.();
       activeDragCleanupRef.current = null;
 
@@ -811,7 +1385,7 @@ export function useCanvasNavigation({
         const dx = ev.clientX - panStartRef.current.clientX;
         const dy = ev.clientY - panStartRef.current.clientY;
         panRef.current = {
-          x: isWebtoonModeRef.current ? panStartRef.current.panX : panStartRef.current.panX + dx,
+          x: panStartRef.current.panX + dx,
           y: panStartRef.current.panY + dy,
         };
         scheduleCameraBroadcast();
@@ -843,12 +1417,19 @@ export function useCanvasNavigation({
       setNavBodyCursor('grabbing');
       setIsPanning(true);
     },
-    [broadcastCameraImmediate, commitNavStateImmediate, scheduleCameraBroadcast, setNavBodyCursor]
+    [
+      broadcastCameraImmediate,
+      cancelSmoothWheelZoom,
+      commitNavStateImmediate,
+      scheduleCameraBroadcast,
+      setNavBodyCursor,
+    ]
   );
 
   const startRotate = useCallback(
     (e: React.PointerEvent | PointerEvent) => {
       e.preventDefault();
+      cancelSmoothWheelZoom();
       const viewport = viewportRef.current;
       if (!viewport) return;
 
@@ -877,6 +1458,10 @@ export function useCanvasNavigation({
       const activePointerId = typeof e.pointerId === 'number' ? e.pointerId : null;
       let smoothRafId: number | null = null;
       let lastFrameTs = performance.now();
+      let snappedCardinal: number | null =
+        Math.abs(rotationRef.current - Math.round(rotationRef.current / 90) * 90) < 0.05
+          ? Math.round(rotationRef.current / 90) * 90
+          : null;
 
       const applyRotationToCamera = (angleDeg: number) => {
         const { center, startCanvasRotation, startPan } = rotateStartRef.current;
@@ -982,14 +1567,16 @@ export function useCanvasNavigation({
         rotateStartRef.current.lastY = curY;
         rotateStartRef.current.totalAngleDelta += diff;
 
-        let nextTarget =
+        const rawTarget =
           rotateStartRef.current.startCanvasRotation + rotateStartRef.current.totalAngleDelta;
 
-        if (ev.altKey || ev.ctrlKey) {
-          nextTarget = Math.round(nextTarget / 15) * 15;
+        const detent = applyRotationDetent(rawTarget, snappedCardinal, Boolean(ev.altKey || ev.ctrlKey));
+        snappedCardinal = detent.snappedCardinal;
+        if (detent.newlySnapped && detent.displayCardinalDeg !== null) {
+          dispatchActionToast(`Rotation ${detent.displayCardinalDeg}°`, 'nav');
         }
 
-        rotateStartRef.current.targetRotation = nextTarget;
+        rotateStartRef.current.targetRotation = detent.angleDeg;
         ensureSmoothLoop();
       };
 
@@ -1020,12 +1607,19 @@ export function useCanvasNavigation({
       setNavBodyCursor(ROTATE_CURSOR_CSS);
       setIsRotating(true);
     },
-    [broadcastCameraImmediate, commitNavStateImmediate, emitCameraToSubscribers, setNavBodyCursor]
+    [
+      broadcastCameraImmediate,
+      cancelSmoothWheelZoom,
+      commitNavStateImmediate,
+      emitCameraToSubscribers,
+      setNavBodyCursor,
+    ]
   );
 
   const startZoomDrag = useCallback(
     (e: React.PointerEvent | PointerEvent) => {
       e.preventDefault();
+      cancelSmoothWheelZoom();
       const viewport = viewportRef.current;
       if (!viewport) return;
 
@@ -1116,7 +1710,13 @@ export function useCanvasNavigation({
       setNavBodyCursor('zoom-in');
       setIsZoomDragging(true);
     },
-    [broadcastCameraImmediate, commitNavStateImmediate, scheduleCameraBroadcast, setNavBodyCursor]
+    [
+      broadcastCameraImmediate,
+      cancelSmoothWheelZoom,
+      commitNavStateImmediate,
+      scheduleCameraBroadcast,
+      setNavBodyCursor,
+    ]
   );
 
   useEffect(() => {
@@ -1164,18 +1764,83 @@ export function useCanvasNavigation({
     return () => ro.disconnect();
   }, [centerCanvas, scheduleCameraBroadcast, scheduleNavStateCommit, activeDocumentId]);
 
-  // Mouse wheel zoom centered on cursor position (live camera via rAF broadcast; React state debounced after wheel/inertia)
+  // Mouse wheel smooth exponential zoom + 100% soft detent + trackpad pinch & two-finger pan (#5.7, #5.17)
   useEffect(() => {
     const viewport = viewportRef.current;
     if (!viewport) return;
 
     let cachedWheelRect: DOMRect | null = viewport.getBoundingClientRect();
+    let lastTrackpadPanMs = -1;
+    let lastZoomDetentToastMs = -1;
+    const activePenIds = new Set<number>();
+    let lastPenContactLiftMs = -Infinity;
+    const trackPenDown = (ev: PointerEvent) => {
+      if (ev.pointerType === 'pen') {
+        activePenIds.add(ev.pointerId);
+      }
+    };
+    const trackPenEnd = (ev: PointerEvent) => {
+      if (ev.pointerType === 'pen' && activePenIds.delete(ev.pointerId)) {
+        lastPenContactLiftMs =
+          typeof performance !== 'undefined' ? performance.now() : Date.now();
+      }
+    };
+    const resetPenTracking = () => {
+      if (activePenIds.size > 0) {
+        activePenIds.clear();
+        lastPenContactLiftMs =
+          typeof performance !== 'undefined' ? performance.now() : Date.now();
+      }
+    };
     const refreshWheelRect = () => {
       cachedWheelRect = viewport.getBoundingClientRect();
     };
     const wheelRo = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(refreshWheelRect) : null;
     wheelRo?.observe(viewport);
     window.addEventListener('resize', refreshWheelRect);
+    window.addEventListener('pointerdown', trackPenDown, true);
+    window.addEventListener('pointerup', trackPenEnd, true);
+    window.addEventListener('pointercancel', trackPenEnd, true);
+    window.addEventListener('blur', resetPenTracking);
+
+    const stepSmoothWheelZoom = (now: number) => {
+      const anim = wheelZoomAnimRef.current;
+      anim.rafId = null;
+      if (!anim.active) return;
+
+      const dt = Math.min(0.05, Math.max(0.001, (now - anim.lastTs) / 1000));
+      anim.lastTs = now;
+
+      const cur = zoomRef.current;
+      const target = anim.targetZoom;
+      const logDiff = Math.log(target) - Math.log(cur);
+
+      if (Math.abs(logDiff) < 0.0005) {
+        if (Math.abs(target - cur) > 1e-6) {
+          const ratio = target / cur;
+          panRef.current = {
+            x: anim.anchorX - (anim.anchorX - panRef.current.x) * ratio,
+            y: anim.anchorY - (anim.anchorY - panRef.current.y) * ratio,
+          };
+          zoomRef.current = target;
+        }
+        anim.active = false;
+        broadcastCameraImmediate();
+        commitNavStateImmediate();
+        return;
+      }
+
+      const alpha = 1 - Math.exp(-dt * 24);
+      const nextZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Math.exp(Math.log(cur) + logDiff * alpha)));
+      const ratio = nextZoom / cur;
+      panRef.current = {
+        x: anim.anchorX - (anim.anchorX - panRef.current.x) * ratio,
+        y: anim.anchorY - (anim.anchorY - panRef.current.y) * ratio,
+      };
+      zoomRef.current = nextZoom;
+      emitCameraToSubscribers();
+      anim.rafId = requestAnimationFrame(stepSmoothWheelZoom);
+    };
 
     const handleWheel = (e: WheelEvent) => {
       e.preventDefault();
@@ -1184,17 +1849,35 @@ export function useCanvasNavigation({
       const mouseX = e.clientX - viewportRect.left;
       const mouseY = e.clientY - viewportRect.top;
 
-      let delta = e.deltaY;
+      let deltaY = e.deltaY;
+      let deltaX = e.deltaX;
       if (e.deltaMode === 1) {
-        delta *= 28;
+        deltaY *= 28;
+        deltaX *= 28;
       } else if (e.deltaMode === 2) {
-        delta *= 500;
+        deltaY *= 500;
+        deltaX *= 500;
       }
 
+      const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const recentTrackpadPan = lastTrackpadPanMs > 0 && nowMs - lastTrackpadPanMs < 180;
       const wheelAction = useUiStore.getState().appSettings.modifierKeys.mouseWheel;
+      const gesture = classifyWheelGesture(
+        {
+          deltaX: e.deltaX,
+          deltaY: e.deltaY,
+          deltaMode: e.deltaMode,
+          ctrlKey: Boolean(e.ctrlKey),
+          metaKey: Boolean(e.metaKey),
+          shiftKey: Boolean(e.shiftKey),
+        },
+        wheelAction,
+        recentTrackpadPan
+      );
 
-      if (wheelAction === 'brush-size' && !e.ctrlKey && !e.metaKey) {
-        const dir: -1 | 1 = delta < 0 ? 1 : -1;
+      if (gesture.kind === 'brush-size') {
+        cancelSmoothWheelZoom();
+        const dir: -1 | 1 = deltaY < 0 ? 1 : -1;
         const toolState = useToolStore.getState();
         if (toolState.tool === 'liquify') {
           const nextSize = Math.max(
@@ -1221,14 +1904,25 @@ export function useCanvasNavigation({
         return;
       }
 
-      if ((wheelAction === 'scroll' || isWebtoonModeRef.current) && !e.ctrlKey && !e.metaKey) {
-        let deltaX = e.deltaX;
-        if (e.deltaMode === 1) deltaX *= 28;
-        else if (e.deltaMode === 2) deltaX *= 500;
-        const scrollX = e.shiftKey ? delta : deltaX;
-        const scrollY = e.shiftKey ? 0 : delta;
+      if (gesture.kind === 'pan') {
+        // Windows 10/11 Pen Panning / DirectManipulation synthesizes small-delta pixel wheel
+        // events during stylus drags under Windows Ink. Never hijack active stylus strokes into Pan!
+        const isPenContactActive =
+          activePenIds.size > 0 ||
+          (lastPenContactLiftMs > 0 && nowMs - lastPenContactLiftMs < 80);
+        const isSmallSyntheticPenWheel =
+          e.deltaMode === 0 && (Math.abs(e.deltaX) > 0 || Math.abs(e.deltaY) < 40);
+        if (isPenContactActive && (gesture.isTrackpadPan || isSmallSyntheticPenWheel)) {
+          return;
+        }
+        cancelSmoothWheelZoom();
+        if (gesture.isTrackpadPan) {
+          lastTrackpadPanMs = nowMs;
+        }
+        const scrollX = e.shiftKey && Math.abs(deltaX) < 0.01 ? deltaY : deltaX;
+        const scrollY = e.shiftKey && Math.abs(deltaX) < 0.01 ? 0 : deltaY;
         panRef.current = {
-          x: isWebtoonModeRef.current ? panRef.current.x : panRef.current.x - scrollX,
+          x: panRef.current.x - scrollX,
           y: panRef.current.y - scrollY,
         };
         scheduleCameraBroadcast();
@@ -1236,29 +1930,240 @@ export function useCanvasNavigation({
         return;
       }
 
-      const zoomFactor = Math.exp(-delta * 0.0018);
-      const currentZoom = zoomRef.current;
-      const nextZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, currentZoom * zoomFactor));
+      if (gesture.kind === 'pinch-zoom') {
+        // Trackpad pinch: immediate direct zoom with responsive gain (zero interpolation lag)
+        cancelSmoothWheelZoom();
+        const currentZoom = zoomRef.current;
+        const rawNext = Math.min(
+          MAX_ZOOM,
+          Math.max(MIN_ZOOM, currentZoom * Math.exp(-deltaY * gesture.gain))
+        );
+        if (Math.abs(rawNext - currentZoom) > 0.00001) {
+          const ratio = rawNext / currentZoom;
+          zoomRef.current = rawNext;
+          panRef.current = {
+            x: mouseX - (mouseX - panRef.current.x) * ratio,
+            y: mouseY - (mouseY - panRef.current.y) * ratio,
+          };
+          scheduleCameraBroadcast();
+          scheduleNavStateCommit();
+        }
+        return;
+      }
 
-      if (Math.abs(nextZoom - currentZoom) > 0.00001) {
-        const ratio = nextZoom / currentZoom;
-        const nextPanX = mouseX - (mouseX - panRef.current.x) * ratio;
-        const nextPanY = mouseY - (mouseY - panRef.current.y) * ratio;
+      // Discrete mouse wheel zoom: rAF-driven smooth exponential interpolation + 100% soft detent
+      const anim = wheelZoomAnimRef.current;
+      const baseRaw = anim.active ? anim.rawZoomTarget : zoomRef.current;
+      const nextRaw = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, baseRaw * Math.exp(-deltaY * gesture.gain)));
+      const detent = applyZoomSoftDetent(baseRaw, nextRaw);
+      const targetZoom = detent.zoom;
 
-        zoomRef.current = nextZoom;
-        panRef.current = { x: nextPanX, y: nextPanY };
-        scheduleCameraBroadcast();
+      if (detent.snappedTo100 && nowMs - lastZoomDetentToastMs > 450) {
+        lastZoomDetentToastMs = nowMs;
+        dispatchActionToast('Zoom 100%', 'nav');
+      }
+
+      if (Math.abs(targetZoom - zoomRef.current) > 0.00001) {
+        anim.targetZoom = targetZoom;
+        anim.rawZoomTarget = targetZoom;
+        anim.anchorX = mouseX;
+        anim.anchorY = mouseY;
+        if (!anim.active) {
+          anim.active = true;
+          anim.lastTs = nowMs;
+        }
+        if (anim.rafId === null) {
+          anim.rafId = requestAnimationFrame(stepSmoothWheelZoom);
+        }
         scheduleNavStateCommit();
       }
     };
 
     viewport.addEventListener('wheel', handleWheel, { passive: false });
     return () => {
+      cancelSmoothWheelZoom();
       wheelRo?.disconnect();
       window.removeEventListener('resize', refreshWheelRect);
+      window.removeEventListener('pointerdown', trackPenDown, true);
+      window.removeEventListener('pointerup', trackPenEnd, true);
+      window.removeEventListener('pointercancel', trackPenEnd, true);
+      window.removeEventListener('blur', resetPenTracking);
       viewport.removeEventListener('wheel', handleWheel);
     };
-  }, [activeDocumentId, scheduleCameraBroadcast, scheduleNavStateCommit]);
+  }, [
+    activeDocumentId,
+    broadcastCameraImmediate,
+    cancelSmoothWheelZoom,
+    commitNavStateImmediate,
+    emitCameraToSubscribers,
+    scheduleCameraBroadcast,
+    scheduleNavStateCommit,
+  ]);
+
+  // Multi-touch studio gestures: 2-finger pinch/pan/rotate around midpoint + 2-finger tap Undo & 3-finger tap Redo (#5.7)
+  useEffect(() => {
+    const viewport = viewportRef.current;
+    if (!viewport) return;
+
+    const recognizer = new MultiTouchGestureRecognizer();
+    let cachedRect: DOMRect | null = null;
+    let touchSnappedCardinal: number | null = null;
+    let touchRawRotation = 0;
+
+    const syncGlobalTouchCount = () => {
+      activeCanvasMultiTouchCount = recognizer.getActiveTouchCount();
+    };
+
+    const handleTouchDown = (e: PointerEvent) => {
+      if (e.pointerType !== 'touch') return;
+      if (isWorkspaceInteractionActive()) return;
+      if (
+        document.querySelector('[role="dialog"]:not([data-allow-canvas-nav="true"])') ||
+        useUiStore.getState().isSettingsModalOpen
+      ) {
+        return;
+      }
+
+      const res = recognizer.onPointerDown({
+        pointerId: e.pointerId,
+        clientX: e.clientX,
+        clientY: e.clientY,
+        timestampMs: typeof performance !== 'undefined' ? performance.now() : Date.now(),
+        width: e.width,
+        height: e.height,
+      });
+      syncGlobalTouchCount();
+
+      if (res.gestureActive) {
+        e.preventDefault();
+        cancelSmoothWheelZoom();
+        cachedRect = viewport.getBoundingClientRect();
+        touchRawRotation = rotationRef.current;
+        touchSnappedCardinal =
+          Math.abs(touchRawRotation - Math.round(touchRawRotation / 90) * 90) < 0.05
+            ? Math.round(touchRawRotation / 90) * 90
+            : null;
+      }
+    };
+
+    const handleTouchMove = (e: PointerEvent) => {
+      if (e.pointerType !== 'touch') return;
+      if (recognizer.getActiveTouchCount() === 0) return;
+
+      const out = recognizer.onPointerMove({
+        pointerId: e.pointerId,
+        clientX: e.clientX,
+        clientY: e.clientY,
+        timestampMs: typeof performance !== 'undefined' ? performance.now() : Date.now(),
+        width: e.width,
+        height: e.height,
+      });
+      if (!out.transformActive) return;
+
+      e.preventDefault();
+      cancelSmoothWheelZoom();
+      const rect = cachedRect || viewport.getBoundingClientRect();
+      const anchorX = out.midX - rect.left;
+      const anchorY = out.midY - rect.top;
+
+      // 1. Pan
+      let panX = panRef.current.x + out.deltaPanX;
+      let panY = panRef.current.y + out.deltaPanY;
+
+      // 2. Pinch zoom around two-finger midpoint
+      const curZoom = zoomRef.current;
+      const nextZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, curZoom * out.scaleFactor));
+      if (Math.abs(nextZoom - curZoom) > 0.00001) {
+        const ratio = nextZoom / curZoom;
+        panX = anchorX - (anchorX - panX) * ratio;
+        panY = anchorY - (anchorY - panY) * ratio;
+        zoomRef.current = nextZoom;
+      }
+
+      // 3. Rotation around two-finger midpoint (with magnetic 0/90/180/270 cardinal detent)
+      if (Math.abs(out.deltaAngleDeg) > 0.0001) {
+        touchRawRotation += out.deltaAngleDeg;
+        const detent = applyRotationDetent(touchRawRotation, touchSnappedCardinal, false);
+        touchSnappedCardinal = detent.snappedCardinal;
+        if (detent.newlySnapped && detent.displayCardinalDeg !== null) {
+          dispatchActionToast(`Rotation ${detent.displayCardinalDeg}°`, 'nav');
+        }
+        const appliedDelta = detent.angleDeg - rotationRef.current;
+        if (Math.abs(appliedDelta) > 0.0001) {
+          const dRad = (appliedDelta * Math.PI) / 180;
+          const cos = Math.cos(dRad);
+          const sin = Math.sin(dRad);
+          const rx = panX - anchorX;
+          const ry = panY - anchorY;
+          panX = anchorX + rx * cos - ry * sin;
+          panY = anchorY + rx * sin + ry * cos;
+          rotationRef.current = detent.angleDeg;
+        }
+      }
+
+      panRef.current = { x: panX, y: panY };
+      scheduleCameraBroadcast();
+    };
+
+    const handleTouchUp = (e: PointerEvent) => {
+      if (e.pointerType !== 'touch') return;
+      const out = recognizer.onPointerUp(
+        e.pointerId,
+        typeof performance !== 'undefined' ? performance.now() : Date.now()
+      );
+      syncGlobalTouchCount();
+      if (out.endedTransform) {
+        cachedRect = null;
+        broadcastCameraImmediate();
+        commitNavStateImmediate();
+      }
+      if (out.tapAction === 'undo') {
+        if (onUndoRef.current) onUndoRef.current();
+        else shortcutManager.executeCommand('edit.undo');
+      } else if (out.tapAction === 'redo') {
+        if (onRedoRef.current) onRedoRef.current();
+        else shortcutManager.executeCommand('edit.redo');
+      }
+    };
+
+    const handleTouchCancel = (e: PointerEvent) => {
+      if (e.pointerType !== 'touch') return;
+      const out = recognizer.onPointerCancel(e.pointerId);
+      syncGlobalTouchCount();
+      if (out.endedTransform) {
+        cachedRect = null;
+        broadcastCameraImmediate();
+        commitNavStateImmediate();
+      }
+    };
+
+    const handleResetTouch = () => {
+      recognizer.reset();
+      cachedRect = null;
+      syncGlobalTouchCount();
+    };
+
+    viewport.addEventListener('pointerdown', handleTouchDown, { capture: true });
+    window.addEventListener('pointermove', handleTouchMove, { passive: false });
+    window.addEventListener('pointerup', handleTouchUp, true);
+    window.addEventListener('pointercancel', handleTouchCancel, true);
+    window.addEventListener('blur', handleResetTouch);
+
+    return () => {
+      handleResetTouch();
+      viewport.removeEventListener('pointerdown', handleTouchDown, { capture: true });
+      window.removeEventListener('pointermove', handleTouchMove);
+      window.removeEventListener('pointerup', handleTouchUp, true);
+      window.removeEventListener('pointercancel', handleTouchCancel, true);
+      window.removeEventListener('blur', handleResetTouch);
+    };
+  }, [
+    activeDocumentId,
+    broadcastCameraImmediate,
+    cancelSmoothWheelZoom,
+    commitNavStateImmediate,
+    scheduleCameraBroadcast,
+  ]);
 
   // Modifier state tracking (Space, Shift, Ctrl, Alt) for navigation & modifier-key drag modes
   useEffect(() => {
@@ -1279,10 +2184,7 @@ export function useCanvasNavigation({
 
     const handleKeyDown = (e: KeyboardEvent) => {
       const targetEl = e.target as HTMLElement | null;
-      if (
-        targetEl &&
-        (['INPUT', 'TEXTAREA', 'SELECT'].includes(targetEl.tagName) || targetEl.isContentEditable)
-      ) {
+      if (isEditableNavElement(targetEl)) {
         return;
       }
       if (
@@ -1304,9 +2206,14 @@ export function useCanvasNavigation({
       const nextAlt = e.key === 'Alt' ? true : Boolean(e.altKey);
       syncModifierState(nextShift, nextCtrl, nextAlt);
 
-      // Space key for Pan / Rotate / Scrubby Zoom (skip Alt+Space so Animation playback can use it)
+      // Space key for Pan / Rotate / Scrubby Zoom (skip Alt+Space so Animation playback can use it).
+      // Blur focused non-text controls (checkbox, range, select, button) so Space NEVER toggles
+      // checkboxes or reopens dropdowns when initiating canvas Space-pan (#5.3).
       if (isSpaceKeyEvent(e) && !e.altKey) {
         e.preventDefault();
+        if (targetEl && isNonTextFocusableControl(targetEl)) {
+          targetEl.blur?.();
+        }
         if (!isSpaceDownRef.current) {
           isSpaceDownRef.current = true;
           setIsSpaceDown(true);
@@ -1334,6 +2241,7 @@ export function useCanvasNavigation({
     };
 
     const resetAllNavState = () => {
+      cancelSmoothWheelZoom();
       const wasInteracting =
         isPanningRef.current || isRotatingRef.current || isZoomDraggingRef.current;
       activeDragCleanupRef.current?.();
@@ -1380,7 +2288,7 @@ export function useCanvasNavigation({
       window.removeEventListener('blur', resetAllNavState);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [broadcastCameraImmediate, commitNavStateImmediate, setNavBodyCursor]);
+  }, [broadcastCameraImmediate, cancelSmoothWheelZoom, commitNavStateImmediate, setNavBodyCursor]);
 
   useEffect(() => {
     const handleAuxClick = (e: MouseEvent) => {

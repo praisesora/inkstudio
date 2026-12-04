@@ -1,0 +1,43 @@
+﻿<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 720px; height: 430px; overflow: hidden; background: #080902; }
+  .root {
+    position: relative; width: 720px; height: 430px; overflow: hidden; background: #080902;
+    font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+    color: #f1eee6;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .art {
+    position: absolute; left: 168px; top: -50px; height: 630px;
+    -webkit-mask-image: linear-gradient(to right, transparent 0, #000 160px);
+  }
+
+  .brand { position: absolute; left: 40px; top: 38px; }
+  .wordmark {
+    font-family: "Segoe UI Variable Display", "Segoe UI", sans-serif;
+    font-weight: 700; font-size: 38px; line-height: 1; letter-spacing: -0.035em;
+    font-variation-settings: "opsz" 36;
+  }
+  .wordmark .ver { font-weight: 300; letter-spacing: -0.02em; color: rgba(241, 238, 230, 0.42); margin-left: 6px; }
+  .tagline { margin-top: 10px; font-size: 12.5px; font-weight: 400; color: rgba(241, 238, 230, 0.56); letter-spacing: 0.005em; }
+</style>
+<!-- Source for public/splash-screen.png. Status, version line and progress bar live in /splash.html.
+     Edit the version in <span class="ver"> below, then run render-splash.ps1. -->
+
+</head>
+<body>
+  <div class="root">
+    <img class="art" src="art.jpg">
+    <div class="brand">
+      <div class="wordmark">Ink Studio<span class="ver">2.0</span></div>
+      <div class="tagline">Collaborative drawing studio</div>
+    </div>
+  </div>
+</body>
+</html>
+

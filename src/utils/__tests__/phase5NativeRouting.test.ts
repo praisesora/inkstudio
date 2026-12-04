@@ -26,6 +26,7 @@ const NATURAL_PAINT_PRESET_IDS = [
   'splayed-fan-foliage',
   'sumi-ink-wash-natural',
   'matte-casein-tempera',
+  'gilded-trowel-knife',
 ];
 
 describe('Phase 5: 100% Native Rust + wgpu Brush Routing & Serialization', () => {
@@ -34,12 +35,47 @@ describe('Phase 5: 100% Native Rust + wgpu Brush Routing & Serialization', () =>
 
   it('routes 100% of built-in brush presets natively on raster layers and mask mode', () => {
     expect(BUILTIN_BRUSHES.map((b) => b.id)).toEqual([
+      // Pen (10)
       'g-pen',
       'real-g-pen',
       'textured-pen',
       'rough-pen',
       'dot-pen',
       'calligraphy',
+      'clean-lineart-inker',
+      'blender-ink-rough',
+      'blender-marker-chisel',
+      'blender-marker-bold',
+      // Sketch (12)
+      'mechanical-pencil-03',
+      'hb-graphite-pencil',
+      'sketch-pencil-2b',
+      'soft-6b-shading-pencil',
+      'conte-wax-pencil',
+      'academic-charcoal-stick',
+      'compressed-charcoal-point',
+      'dusty-sidewalk-chalk',
+      'compressed-pastel-chalk',
+      'square-conte-chalk',
+      'textured-chalk-layin',
+      'toned-chalk-scumble',
+      // Brush (8)
+      'alla-prima-portrait-flat',
+      'classical-impasto-filbert',
+      'comfy-flat-gouache',
+      'silky-hair-wisp',
+      'blender-clay-strip-planar',
+      'lost-and-found-wedge',
+      'splash-speed-rake',
+      'kolinsky-detail-sable',
+      // Blend (6)
+      'chalk-grain-blender',
+      'charcoal-paper-tortillon',
+      'chamois-soft-blush',
+      'feathered-soften-mop',
+      'blender-oil-smear',
+      'hair-fur-rake-smudge',
+      // Natural Paint (14)
       ...NATURAL_PAINT_PRESET_IDS,
     ]);
     for (const preset of BUILTIN_BRUSHES) {

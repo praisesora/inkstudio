@@ -343,53 +343,79 @@ impl TaperEngine {
         brush_size_doc: f64,
         config: FlickTaperConfig,
     ) -> Vec<StrokePoint> {
+        Self::compute_flick_taper_with_raw_motion(
+            recent_points,
+            lift_timestamp_ms,
+            zoom,
+            brush_size_doc,
+            config,
+            None,
+        )
+    }
+
+    /// Computes ballistic exit flick extrapolation using optional pre-catch-up raw stylus exit
+    /// telemetry `(raw_doc_speed, dir_x, dir_y, dwell_ms)` so stabilizer catch-up never masks a
+    /// pre-lift dwell pause or fabricates artificial exit velocity.
+    pub fn compute_flick_taper_with_raw_motion(
+        recent_points: &[StrokePoint],
+        lift_timestamp_ms: f64,
+        zoom: f64,
+        brush_size_doc: f64,
+        config: FlickTaperConfig,
+        raw_exit_motion: Option<(f64, f64, f64, f64)>,
+    ) -> Vec<StrokePoint> {
         if recent_points.len() < 3 {
             return Vec::new();
         }
         let last = recent_points[recent_points.len() - 1];
 
-        // Find last meaningfully moving point to measure exit dwell accurately
-        let mut last_moving_idx = recent_points.len() - 1;
-        while last_moving_idx > 0 {
-            let a = recent_points[last_moving_idx - 1];
-            let b = recent_points[last_moving_idx];
-            if (b.x - a.x).hypot(b.y - a.y) > 0.25 {
-                break;
+        let safe_zoom = zoom.clamp(0.05, 64.0);
+        let (doc_speed, dir_x, dir_y, dwell_ms) = if let Some(raw) = raw_exit_motion {
+            raw
+        } else {
+            // Find last meaningfully moving point to measure exit dwell accurately
+            let mut last_moving_idx = recent_points.len() - 1;
+            while last_moving_idx > 0 {
+                let a = recent_points[last_moving_idx - 1];
+                let b = recent_points[last_moving_idx];
+                if (b.x - a.x).hypot(b.y - a.y) * safe_zoom > 0.25 {
+                    break;
+                }
+                last_moving_idx -= 1;
             }
-            last_moving_idx -= 1;
-        }
-        let moving_end = recent_points[last_moving_idx];
-        let dwell_ms = (lift_timestamp_ms - moving_end.timestamp_ms).max(0.0);
+            let moving_end = recent_points[last_moving_idx];
+            let dwell = (lift_timestamp_ms - moving_end.timestamp_ms).max(0.0);
+
+            // Measure exit velocity & tangent over last ~24ms window (up to 5 points)
+            let window_start = last_moving_idx.saturating_sub(4);
+            let anchor = recent_points[window_start];
+            let dx = moving_end.x - anchor.x;
+            let dy = moving_end.y - anchor.y;
+            let dist_doc = dx.hypot(dy);
+            let dt_ms = (moving_end.timestamp_ms - anchor.timestamp_ms).max(1.0);
+            if dist_doc * safe_zoom < 1.0 {
+                return Vec::new();
+            }
+            (dist_doc / dt_ms, dx / dist_doc, dy / dist_doc, dwell)
+        };
+
         if dwell_ms > config.max_dwell_ms {
             return Vec::new();
         }
 
-        // Measure exit velocity & tangent over last ~24ms window (up to 5 points)
-        let window_start = last_moving_idx.saturating_sub(4);
-        let anchor = recent_points[window_start];
-        let dx = moving_end.x - anchor.x;
-        let dy = moving_end.y - anchor.y;
-        let dist_doc = dx.hypot(dy);
-        let dt_ms = (moving_end.timestamp_ms - anchor.timestamp_ms).max(1.0);
-        if dist_doc < 1.0 {
-            return Vec::new();
-        }
-
-        let safe_zoom = zoom.clamp(0.05, 64.0);
-        let doc_speed = dist_doc / dt_ms;
         let screen_speed = doc_speed * safe_zoom;
         if screen_speed < config.min_screen_speed_px_per_ms {
             return Vec::new();
         }
 
-        let dir_x = dx / dist_doc;
-        let dir_y = dy / dist_doc;
-
         // Tail length scales with excess screen velocity, converted back to document space,
-        // and tightly capped so zoomed-out strokes never produce wild runaways
+        // and tightly capped so zoomed-out strokes never produce wild runaways and high-zoom
+        // strokes (> 400%) never panic on clamp(min > max).
         let excess = (screen_speed - config.min_screen_speed_px_per_ms).min(3.0);
         let raw_tail_screen = (excess * 18.0).clamp(4.0, config.max_tail_px);
-        let max_tail_doc = (brush_size_doc * 2.5).clamp(12.0, config.max_tail_px / safe_zoom.max(0.5));
+        let max_cap_doc = (config.max_tail_px / safe_zoom.max(0.5)).max(1.0);
+        let min_cap_doc = (12.0 / safe_zoom.max(1.0)).min(max_cap_doc);
+        let max_tail_doc = (brush_size_doc * 2.5).clamp(min_cap_doc, max_cap_doc);
         let tail_doc = (raw_tail_screen / safe_zoom).min(max_tail_doc);
 
         let steps = ((tail_doc / 3.0).ceil() as usize).clamp(3, 8);

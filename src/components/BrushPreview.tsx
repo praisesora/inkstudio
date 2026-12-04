@@ -355,6 +355,11 @@ export const BrushPreview: React.FC<BrushPreviewProps> = React.memo(({
         adjustDensityByGap: settings?.adjustDensityByGap,
         antiAlias: settings?.antiAlias,
         pressureCurve: settings?.pressureCurve,
+        pressureCurveGamma: settings?.pressureCurveGamma,
+        pressureSmoothing: settings?.pressureSmoothing,
+        pressureInputMin: settings?.pressureInputMin,
+        pressureInputMax: settings?.pressureInputMax,
+        ignoreGlobalPressureCurve: settings?.ignoreGlobalPressureCurve,
         velocityCurve: settings?.velocityCurve,
         sizeSensor: settings?.sizeSensor,
         opacitySensor: settings?.opacitySensor,
@@ -393,6 +398,8 @@ export const BrushPreview: React.FC<BrushPreviewProps> = React.memo(({
         amountOfPaintSensor: settings?.amountOfPaintSensor,
         densityOfPaintSensor: settings?.densityOfPaintSensor,
         colorStretchSensor: settings?.colorStretchSensor,
+        useBlur: settings?.useBlur,
+        blurStrength: settings?.blurStrength,
         mixingMode: settings?.mixingMode,
         wetEdge: settings?.wetEdge,
         wetEdgeRadius: settings?.wetEdgeRadius,
@@ -402,8 +409,8 @@ export const BrushPreview: React.FC<BrushPreviewProps> = React.memo(({
         dualBrushConfig: settings?.dualBrushConfig
           ? {
               ...settings.dualBrushConfig,
-              tipImage: resolvedDualTipImg,
-              subTipImages: resolvedDualSubTipImgs,
+              ...(resolvedDualTipImg ? { tipImage: resolvedDualTipImg } : {}),
+              ...(resolvedDualSubTipImgs ? { subTipImages: resolvedDualSubTipImgs } : {}),
             }
           : undefined,
         dualBrushCompositeMode: settings?.dualBrushCompositeMode,

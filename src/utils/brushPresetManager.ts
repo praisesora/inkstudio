@@ -66,7 +66,7 @@ export const STORAGE_KEY_ACTIVE_PRESET = 'ink_studio_active_brush_preset';
 export const STORAGE_KEY_ACTIVE_DECORATION_PRESET = 'ink_studio_active_decoration_preset';
 export const STORAGE_KEY_BOTTOM_TAB = 'ink_studio_left_bottom_tab';
 const STORAGE_KEY_PRESET_SCHEMA = 'ink_studio_brush_preset_schema_v';
-export const BUILTIN_PRESET_SCHEMA_VERSION = 4;
+export const BUILTIN_PRESET_SCHEMA_VERSION = 7;
 const SKETCH_PRESET_IDS = [
   'mechanical-pencil',
   'pencil-hb-2b',
@@ -83,18 +83,53 @@ const CHALK_REWORK_PRESET_IDS = [
 ];
 
 /**
- * Maps legacy built-in brush preset IDs (removed/upgraded in schema v4)
- * to their direct modern equivalents so saved active presets and Quick Access
- * shortcuts migrate seamlessly.
+ * Maps legacy built-in brush preset IDs (removed/upgraded across schema v1–v7)
+ * to their direct modern v7 equivalents so saved active presets, Quick Access,
+ * and Sub Tool group overrides migrate seamlessly without losing custom brushes.
  */
 export const LEGACY_PRESET_ID_MAP: Readonly<Record<string, BrushPresetId>> = {
-  'oil-painting': 'oil-flat-alla-prima',
-  'thick-oil-painting': 'thick-oil-impasto',
-  'chalk-painting': 'concept-matte-chalk',
-  'blend-brush': 'blend-velvet-soft',
-  'blend-chalk-brush': 'blend-matte-chalk',
-  'soft-round': 'soft-glaze-airbrush',
-  'noise-shader': 'atmospheric-grain-shader',
+  // v1–v3 legacy IDs
+  'oil-painting': 'alla-prima-portrait-flat',
+  'thick-oil-painting': 'classical-impasto-filbert',
+  'chalk-painting': 'comfy-flat-gouache',
+  'blend-brush': 'feathered-soften-mop',
+  'blend-chalk-brush': 'chalk-grain-blender',
+  'soft-round': 'lost-and-found-wedge',
+  'noise-shader': 'toned-chalk-scumble',
+  'mechanical-pencil': 'mechanical-pencil-03',
+  'pencil-hb-2b': 'sketch-pencil-2b',
+  'pencil-6b-8b': 'soft-6b-shading-pencil',
+  'charcoal-pencil': 'conte-wax-pencil',
+  'standard-chalk': 'dusty-sidewalk-chalk',
+  // Retired v4 IDs redirected cleanly to surviving Pro collection
+  'oil-flat-alla-prima': 'alla-prima-portrait-flat',
+  'thick-oil-impasto': 'classical-impasto-filbert',
+  'dry-bristle-rake-paint': 'splash-speed-rake',
+  'concept-matte-chalk': 'comfy-flat-gouache',
+  'silky-portrait-round': 'lost-and-found-wedge',
+  'canvas-scumble-oil': 'alla-prima-portrait-flat',
+  'soft-glaze-airbrush': 'lost-and-found-wedge',
+  'atmospheric-grain-shader': 'toned-chalk-scumble',
+  'fine-detail-filbert': 'kolinsky-detail-sable',
+  'blend-velvet-soft': 'feathered-soften-mop',
+  'blend-oil-bristle': 'blender-oil-smear',
+  'blend-matte-chalk': 'chalk-grain-blender',
+  'blend-rake-hair': 'hair-fur-rake-smudge',
+  'blend-canvas-scumble': 'chalk-grain-blender',
+  'blend-fingertip': 'feathered-soften-mop',
+  // Retired v5 IDs redirected cleanly to dedicated pencils
+  'silky-sketcher': 'hb-graphite-pencil',
+  'blender-textured-pencil': 'sketch-pencil-2b',
+  // Retired v6 IDs (3 removed Brush presets + entire Texture & FX category)
+  'linen-dry-scumble': 'alla-prima-portrait-flat',
+  'old-master-sfumato-glaze': 'lost-and-found-wedge',
+  'blender-paint-soft': 'lost-and-found-wedge',
+  'organic-sponge-stipple': 'toned-chalk-scumble',
+  'craggy-rock-concept': 'blender-clay-strip-planar',
+  'eclipse-smoke-mist': 'feathered-soften-mop',
+  'ember-dust-spatter': 'splash-speed-rake',
+  'raw-canvas-scumble': 'alla-prima-portrait-flat',
+  'dry-chalk-dust-veil': 'toned-chalk-scumble',
 };
 
 const V4_UPGRADED_PRESET_IDS = [
@@ -127,6 +162,128 @@ const V4_UPGRADED_PRESET_IDS = [
   'blend-rake-hair',
   'blend-canvas-scumble',
   'blend-fingertip',
+];
+
+/**
+ * IDs cleared on v4 -> v5 upgrade: ONLY remapped legacy/retired IDs plus the
+ * 28 newly introduced v5 presets so existing custom brushes and unmodified
+ * built-in user tweaks remain 100% preserved.
+ */
+const V5_MIGRATED_PRESET_IDS = [
+  ...Object.keys(LEGACY_PRESET_ID_MAP),
+  // 28 new v5 built-in presets
+  'clean-lineart-inker',
+  'blender-ink-rough',
+  'blender-marker-chisel',
+  'blender-marker-bold',
+  'silky-sketcher',
+  'blender-textured-pencil',
+  'soft-6b-shading-pencil',
+  'academic-charcoal-stick',
+  'compressed-charcoal-point',
+  'toned-chalk-scumble',
+  'blender-clay-strip-planar',
+  'lost-and-found-wedge',
+  'blender-paint-soft',
+  'comfy-flat-gouache',
+  'alla-prima-portrait-flat',
+  'classical-impasto-filbert',
+  'splash-speed-rake',
+  'old-master-sfumato-glaze',
+  'kolinsky-detail-sable',
+  'blender-oil-smear',
+  'feathered-soften-mop',
+  'charcoal-paper-tortillon',
+  'hair-fur-rake-smudge',
+  'craggy-rock-concept',
+  'eclipse-smoke-mist',
+  'ember-dust-spatter',
+  'raw-canvas-scumble',
+  'gilded-trowel-knife',
+];
+
+/**
+ * IDs cleared on v5 -> v6 upgrade: remapped legacy IDs plus newly added/re-tuned v6 presets
+ * (dry-media height-tooth calibration, Chalk Blender, Pencils, Matte-Satin Natural Paint)
+ * while 100% preserving user custom brushes (`csp-*`, `inkb-*`) and unmodified core inking pens.
+ */
+const V6_MIGRATED_PRESET_IDS = [
+  ...Object.keys(LEGACY_PRESET_ID_MAP),
+  // Re-tuned Pen presets
+  'blender-ink-rough',
+  'blender-marker-chisel',
+  'blender-marker-bold',
+  // Full v6 Sketch suite (5 Pencils, 2 Charcoals, 5 Chalks)
+  'mechanical-pencil-03',
+  'hb-graphite-pencil',
+  'sketch-pencil-2b',
+  'soft-6b-shading-pencil',
+  'conte-wax-pencil',
+  'academic-charcoal-stick',
+  'compressed-charcoal-point',
+  'dusty-sidewalk-chalk',
+  'compressed-pastel-chalk',
+  'square-conte-chalk',
+  'textured-chalk-layin',
+  'toned-chalk-scumble',
+  // Full v6 Brush suite
+  'alla-prima-portrait-flat',
+  'classical-impasto-filbert',
+  'linen-dry-scumble',
+  'old-master-sfumato-glaze',
+  'comfy-flat-gouache',
+  'silky-hair-wisp',
+  'blender-clay-strip-planar',
+  'lost-and-found-wedge',
+  'blender-paint-soft',
+  'splash-speed-rake',
+  'kolinsky-detail-sable',
+  // Full v6 Blend suite
+  'chalk-grain-blender',
+  'charcoal-paper-tortillon',
+  'chamois-soft-blush',
+  'feathered-soften-mop',
+  'blender-oil-smear',
+  'hair-fur-rake-smudge',
+  // Re-tuned matte-satin Natural Paint suite
+  'impasto-bristle-oil',
+  'wet-mixing-filbert',
+  'dry-bristle-rake',
+  'heavy-body-acrylic',
+  'palette-knife-impasto',
+  'velvet-gouache',
+  'granulating-watercolor',
+  'oil-bristle-blender',
+  'pastel-stick-canvas',
+  'wide-hog-flat-oil',
+  'splayed-fan-foliage',
+  'sumi-ink-wash-natural',
+  'matte-casein-tempera',
+  'gilded-trowel-knife',
+  // Full v6 Texture & FX suite
+  'organic-sponge-stipple',
+  'craggy-rock-concept',
+  'eclipse-smoke-mist',
+  'ember-dust-spatter',
+  'raw-canvas-scumble',
+  'dry-chalk-dust-veil',
+];
+
+/**
+ * IDs cleared on v6 -> v7 upgrade: ONLY the 9 removed built-in presets
+ * (3 Brush presets + all 6 Texture & FX presets) so existing custom brushes
+ * (`csp-*`, `inkb-*`) and user tweaks to surviving built-ins stay 100% preserved.
+ */
+const V7_MIGRATED_PRESET_IDS = [
+  'linen-dry-scumble',
+  'old-master-sfumato-glaze',
+  'blender-paint-soft',
+  'organic-sponge-stipple',
+  'craggy-rock-concept',
+  'eclipse-smoke-mist',
+  'ember-dust-spatter',
+  'raw-canvas-scumble',
+  'dry-chalk-dust-veil',
 ];
 
 export function migrateLegacyPresetId(presetId: string): string {
@@ -201,6 +358,11 @@ export interface BrushPersistentSettings {
   paperTextureEmphasizeDensity?: boolean;
   paperTextureInverted?: boolean;
   pressureCurve?: [number, number][];
+  pressureCurveGamma?: number;
+  pressureSmoothing?: number;
+  pressureInputMin?: number;
+  pressureInputMax?: number;
+  ignoreGlobalPressureCurve?: boolean;
   velocityCurve?: [number, number][];
   sizeSensor?: CspSensorConfig;
   opacitySensor?: CspSensorConfig;
@@ -248,7 +410,7 @@ export const NEUTRAL_BRUSH_DEFAULTS: Partial<BrushSettings> = {
   brushSizeSpecifiedByScreen: undefined,
   brushDensity: undefined,
   adjustDensityByGap: false,
-  blendTipsMode: 'darken',
+  blendTipsMode: 'normal',
   brushCombineMode: undefined,
   useTilt: false,
   tiltScale: 1.0,
@@ -288,6 +450,10 @@ export const NEUTRAL_BRUSH_DEFAULTS: Partial<BrushSettings> = {
   pressureCurve: undefined,
   velocityCurve: undefined,
   pressureCurveGamma: 1.0,
+  pressureSmoothing: 0.35,
+  pressureInputMin: 0.0,
+  pressureInputMax: 1.0,
+  ignoreGlobalPressureCurve: false,
   spray: undefined,
   taper: undefined,
   isRibbon: false,
@@ -456,10 +622,25 @@ function sanitizePersistedBrushEntry(raw: unknown): BrushPersistentSettings | nu
     copy[sensorKey] = cleanSensor;
   }
 
-  for (const numKey of ['size', 'minSizeFactor', 'opacity', 'flow', 'spacing', 'hardness', 'stabilization'] as const) {
+  for (const numKey of [
+    'size',
+    'minSizeFactor',
+    'opacity',
+    'flow',
+    'spacing',
+    'hardness',
+    'stabilization',
+    'pressureCurveGamma',
+    'pressureSmoothing',
+    'pressureInputMin',
+    'pressureInputMax',
+  ] as const) {
     if (numKey in copy && (typeof copy[numKey] !== 'number' || !Number.isFinite(copy[numKey]))) {
       delete copy[numKey];
     }
+  }
+  if ('ignoreGlobalPressureCurve' in copy && typeof copy.ignoreGlobalPressureCurve !== 'boolean') {
+    delete copy.ignoreGlobalPressureCurve;
   }
 
   if ('dualBrushConfig' in copy) {
@@ -506,6 +687,30 @@ export function loadAllSavedBrushSettings(): Record<string, BrushPersistentSetti
         }
         if (storedVer < 4) {
           for (const id of V4_UPGRADED_PRESET_IDS) {
+            if (parsed[id]) {
+              delete parsed[id];
+              mutated = true;
+            }
+          }
+        }
+        if (storedVer < 5) {
+          for (const id of V5_MIGRATED_PRESET_IDS) {
+            if (parsed[id]) {
+              delete parsed[id];
+              mutated = true;
+            }
+          }
+        }
+        if (storedVer < 6) {
+          for (const id of V6_MIGRATED_PRESET_IDS) {
+            if (parsed[id]) {
+              delete parsed[id];
+              mutated = true;
+            }
+          }
+        }
+        if (storedVer < 7) {
+          for (const id of V7_MIGRATED_PRESET_IDS) {
             if (parsed[id]) {
               delete parsed[id];
               mutated = true;
@@ -595,6 +800,11 @@ const PERSISTENT_KEYS: (keyof BrushPersistentSettings)[] = [
   'paperTextureEmphasizeDensity',
   'paperTextureInverted',
   'pressureCurve',
+  'pressureCurveGamma',
+  'pressureSmoothing',
+  'pressureInputMin',
+  'pressureInputMax',
+  'ignoreGlobalPressureCurve',
   'velocityCurve',
   'sizeSensor',
   'opacitySensor',
@@ -730,6 +940,45 @@ export function resetBrushSettingsToDefault(
     flushMemoryCacheToStorage();
   }
   return getEffectiveBrushSettings(presetId, customBrushes);
+}
+
+/**
+ * Returns the unmodified factory defaults for a built-in brush, eraser, or custom brush
+ * (without applying user overrides from `STORAGE_KEY_SETTINGS`), useful for per-pen pressure
+ * customization indicators and selective pressure resets.
+ */
+export function getFactoryBrushDefaults(
+  presetId: string,
+  customBrushes?: CspBrush[]
+): Partial<BrushSettings> | null {
+  const resolvedPresetId = migrateLegacyPresetId(presetId);
+  if (resolvedPresetId === ERASER_PRESET_ID || resolvedPresetId === 'eraser') {
+    return { ...DEFAULT_ERASER_SETTINGS };
+  }
+  const builtinCfg = getBuiltinBrushConfig(resolvedPresetId as BrushPresetId);
+  if (builtinCfg) {
+    return { ...NEUTRAL_BRUSH_DEFAULTS, ...builtinCfg };
+  }
+  const effectiveCustomList =
+    customBrushes && customBrushes.length > 0 ? customBrushes : getCachedCustomBrushes();
+  const custom = effectiveCustomList.find((b) => b.id === presetId);
+  if (custom) {
+    return {
+      ...NEUTRAL_BRUSH_DEFAULTS,
+      usePressure: custom.usePressure,
+      minSizeFactor: custom.minSizeFactor,
+      pressureCurve: custom.pressureCurve,
+      pressureCurveGamma: custom.pressureCurveGamma ?? 1.0,
+      pressureSmoothing: custom.pressureSmoothing ?? 0.35,
+      pressureInputMin: custom.pressureInputMin ?? 0.0,
+      pressureInputMax: custom.pressureInputMax ?? 1.0,
+      ignoreGlobalPressureCurve: custom.ignoreGlobalPressureCurve ?? false,
+      sizeSensor: custom.sizeSensor,
+      opacitySensor: custom.opacitySensor,
+      densitySensor: custom.densitySensor,
+    };
+  }
+  return null;
 }
 
 export function getActivePresetId(): string {
@@ -889,6 +1138,11 @@ export function getEffectiveBrushSettings(
         subTipOrder: cspMatch.subTipOrder,
         subTipImages,
         pressureCurve: cspMatch.pressureCurve,
+        pressureCurveGamma: cspMatch.pressureCurveGamma ?? 1.0,
+        pressureSmoothing: cspMatch.pressureSmoothing ?? 0.35,
+        pressureInputMin: cspMatch.pressureInputMin ?? 0.0,
+        pressureInputMax: cspMatch.pressureInputMax ?? 1.0,
+        ignoreGlobalPressureCurve: cspMatch.ignoreGlobalPressureCurve ?? false,
         velocityCurve: cspMatch.velocityCurve,
         usePressure: cspMatch.usePressure,
         useVelocity: cspMatch.useVelocity,

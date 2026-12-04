@@ -1,6 +1,7 @@
 import React, { useRef, useState, useCallback, useEffect } from 'react';
 import { Eraser, Droplets, Sun, Moon, Square, Radio, Spline } from 'lucide-react';
 import type { BrushSettings } from '../../types/editor';
+import { useUiStore } from '../../stores';
 import { IconButton, SegmentedControl } from '../ui';
 import {
   cleanNativeDirtyBrush,
@@ -46,13 +47,16 @@ const QUICK_SWATCHES = [
 export interface BrushStudioScratchpadProps {
   brushSettings: BrushSettings;
   onPatchSettings?: (patch: Partial<BrushSettings>) => void;
+  onLivePressureChange?: (rawPressure: number | null) => void;
 }
 
 export const BrushStudioScratchpad: React.FC<BrushStudioScratchpadProps> = ({
   brushSettings,
   onPatchSettings,
+  onLivePressureChange,
 }) => {
   const { t, tc } = useI18n();
+  const globalPressureCurve = useUiStore((s) => s.appSettings.pressureCurve);
   const baseCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const draftCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const [bgMode, setBgMode] = useState<ScratchpadBg>('white');
@@ -152,7 +156,15 @@ export const BrushStudioScratchpad: React.FC<BrushStudioScratchpadProps> = ({
             const base = baseCanvasRef.current;
             const bCtx = base?.getContext('2d');
             if (base && bCtx) {
-              renderScratchpadStrokes2D(bCtx, base.width, base.height, strokes, bs, color);
+              renderScratchpadStrokes2D(
+                bCtx,
+                base.width,
+                base.height,
+                strokes,
+                bs,
+                color,
+                globalPressureCurve
+              );
               clearDraftIfIdle();
             }
           }
@@ -166,7 +178,7 @@ export const BrushStudioScratchpad: React.FC<BrushStudioScratchpadProps> = ({
           }
         });
     },
-    [clearDraftIfIdle, paintRgbaToBase]
+    [clearDraftIfIdle, globalPressureCurve, paintRgbaToBase]
   );
 
   // Re-render once custom tip image finishes async browser decode
@@ -213,12 +225,21 @@ export const BrushStudioScratchpad: React.FC<BrushStudioScratchpadProps> = ({
     if (isNativeCanvasActive()) {
       dispatchGpuRender(token, brushSettings, activeColor, strokesToRender);
     } else {
-      renderScratchpadStrokes2D(bCtx, base.width, base.height, strokesToRender, brushSettings, activeColor);
+      renderScratchpadStrokes2D(
+        bCtx,
+        base.width,
+        base.height,
+        strokesToRender,
+        brushSettings,
+        activeColor,
+        globalPressureCurve
+      );
       clearDraftIfIdle();
     }
   }, [
     brushSettings,
     activeColor,
+    globalPressureCurve,
     livePreview,
     showSampleStroke,
     strokeCount,
@@ -277,7 +298,7 @@ export const BrushStudioScratchpad: React.FC<BrushStudioScratchpadProps> = ({
     const dCtx = draft?.getContext('2d');
     if (!draft || !dCtx) return;
     dCtx.clearRect(0, 0, draft.width, draft.height);
-    renderSingleScratchpadStroke2D(dCtx, stroke, brushSettings, activeColor);
+    renderSingleScratchpadStroke2D(dCtx, stroke, brushSettings, activeColor, globalPressureCurve);
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -305,6 +326,7 @@ export const BrushStudioScratchpad: React.FC<BrushStudioScratchpadProps> = ({
     }
 
     const pt = extractSamplePoint(e);
+    onLivePressureChange?.(pt.pressure);
     const id = nextStrokeIdRef.current++;
     const stroke: RecordedScratchpadStroke = {
       id,
@@ -333,11 +355,17 @@ export const BrushStudioScratchpad: React.FC<BrushStudioScratchpadProps> = ({
       typeof nativeEv?.getCoalescedEvents === 'function' ? nativeEv.getCoalescedEvents() : null;
 
     if (coalesced && coalesced.length > 0) {
+      let lastP = 0.5;
       for (const ce of coalesced) {
-        s.activeStroke.points.push(extractSamplePoint(ce));
+        const pt = extractSamplePoint(ce);
+        lastP = pt.pressure;
+        s.activeStroke.points.push(pt);
       }
+      onLivePressureChange?.(lastP);
     } else {
-      s.activeStroke.points.push(extractSamplePoint(e));
+      const pt = extractSamplePoint(e);
+      s.activeStroke.points.push(pt);
+      onLivePressureChange?.(pt.pressure);
     }
 
     repaintActiveDraft(s.activeStroke);
@@ -346,6 +374,7 @@ export const BrushStudioScratchpad: React.FC<BrushStudioScratchpadProps> = ({
   const finishStroke = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const s = sessionRef.current;
     if (!s.drawing || e.pointerId !== s.pointerId) return;
+    onLivePressureChange?.(null);
     const finished = s.activeStroke;
     s.drawing = false;
     s.pointerId = -1;

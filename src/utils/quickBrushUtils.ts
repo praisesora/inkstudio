@@ -78,12 +78,6 @@ export function getCategoryAccentStyle(category: QuickBrushCategory): CategoryAc
         cardTint: 'rgba(90, 180, 168, 0.15)',
         label: 'Natural Paint',
       };
-    case 'texture-fx':
-      return {
-        barColor: '#b388eb',
-        cardTint: 'rgba(179, 136, 235, 0.14)',
-        label: 'Texture & FX',
-      };
     case 'deco-background':
       return {
         barColor: '#34d399',
@@ -171,10 +165,13 @@ export function resolveQuickBrush(
     const tipDataUrl = custom.tipDataUrl || custom.subTips?.[0]?.dataUrl;
     const staticAngle =
       !custom.angleDynamics || custom.angleDynamics === 'none' ? (custom.angle ?? 0) : 0;
+    const rawCustomCategory = custom.category as string | undefined;
+    const normalizedCategory: QuickBrushCategory =
+      rawCustomCategory === 'texture-fx' ? 'brush' : custom.category || 'custom';
     return {
       id: custom.id,
       name: custom.name,
-      category: custom.category || 'custom',
+      category: normalizedCategory,
       desc: custom.badge ? `${custom.badge} brush` : 'Custom brush',
       tipDataUrl,
       isColorTip: Boolean(custom.isColorTip),

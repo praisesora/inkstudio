@@ -228,6 +228,81 @@ fn sd_rounded_box(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) 
     qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - cr
 }
 
+/// Exact continuous clockwise perimeter arc length along a rectangle or rounded rectangle
+/// centered at `(cx, cy)` with half-extents `(hx, hy)` and corner radius `r`.
+/// Starts at `0` at the top-left tangent `(cx - (hx - cr), cy - hy)` and progresses smoothly
+/// through Top -> TR arc -> Right -> BR arc -> Bottom -> BL arc -> Left -> TL arc up to
+/// `4 * (hx - cr) + 4 * (hy - cr) + 2 * PI * cr`, keeping dashed cadence seamless across corners.
+#[inline]
+pub(crate) fn rounded_rect_perimeter_arc(
+    px: f32,
+    py: f32,
+    cx: f32,
+    cy: f32,
+    hx: f32,
+    hy: f32,
+    r: f32,
+) -> f32 {
+    let cr = r.clamp(0.0, hx.min(hy));
+    let sx = (hx - cr).max(0.0);
+    let sy = (hy - cr).max(0.0);
+    let top_len = 2.0 * sx;
+    let side_len = 2.0 * sy;
+    let q = 0.5 * PI * cr;
+
+    let lx = px - cx;
+    let ly = py - cy;
+
+    // Corner quarter-circle Voronoi sectors (also covers exterior sharp-corner fans when cr == 0).
+    if lx > sx && ly < -sy {
+        let theta = if cr > 1e-5 {
+            (lx - sx).atan2(-(ly + sy)).clamp(0.0, PI * 0.5)
+        } else {
+            0.0
+        };
+        return top_len + cr * theta;
+    }
+    if lx > sx && ly > sy {
+        let theta = if cr > 1e-5 {
+            (ly - sy).atan2(lx - sx).clamp(0.0, PI * 0.5)
+        } else {
+            0.0
+        };
+        return top_len + q + side_len + cr * theta;
+    }
+    if lx < -sx && ly > sy {
+        let theta = if cr > 1e-5 {
+            (-(lx + sx)).atan2(ly - sy).clamp(0.0, PI * 0.5)
+        } else {
+            0.0
+        };
+        return 2.0 * top_len + 2.0 * q + side_len + cr * theta;
+    }
+    if lx < -sx && ly < -sy {
+        let theta = if cr > 1e-5 {
+            (-(ly + sy)).atan2(-(lx + sx)).clamp(0.0, PI * 0.5)
+        } else {
+            0.0
+        };
+        return 2.0 * top_len + 3.0 * q + 2.0 * side_len + cr * theta;
+    }
+
+    // Straight-edge Voronoi regions: project onto the closest horizontal or vertical edge.
+    let dx_edge = hx - lx.abs();
+    let dy_edge = hy - ly.abs();
+    if dy_edge <= dx_edge {
+        if ly <= 0.0 {
+            (lx + sx).clamp(0.0, top_len)
+        } else {
+            top_len + 2.0 * q + side_len + (sx - lx).clamp(0.0, top_len)
+        }
+    } else if lx >= 0.0 {
+        top_len + q + (ly + sy).clamp(0.0, side_len)
+    } else {
+        2.0 * top_len + 3.0 * q + side_len + (sy - ly).clamp(0.0, side_len)
+    }
+}
+
 #[inline]
 fn sd_ellipse_approx(px: f32, py: f32, cx: f32, cy: f32, rx: f32, ry: f32) -> f32 {
     let dx = px - cx;
@@ -339,7 +414,7 @@ pub fn render_shape_rgba8(params: &ShapeParams, rect: RectI32) -> Vec<u8> {
                         };
                         let sd = sd_rounded_box(px, py, cx, cy, hx, hy, r);
                         let fc = (0.5 - sd / aa).clamp(0.0, 1.0);
-                        let arc = (px - x0).abs() + (py - y0).abs();
+                        let arc = rounded_rect_perimeter_arc(px, py, cx, cy, hx, hy, r);
                         (fc, sd.abs(), arc)
                     }
                     ShapeKind::Ellipse => {

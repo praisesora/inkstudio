@@ -10,7 +10,11 @@ pub const SEPARABLE_ALPHA_BLUR_WGSL: &str = r#"
 struct BlurUniforms {
     viewport_size_phys: vec2<f32>,
     direction: vec2<f32>, // (1, 0) for horizontal pass, (0, 1) for vertical pass
-    params: vec4<f32>,    // x = radius_px
+    params: vec4<f32>,    // x = radius_px, y = zoom, z = rotation_rad, w = dpr
+    doc_size: vec2<f32>,
+    pan_css: vec2<f32>,
+    flip: vec2<f32>,
+    _pad: vec2<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: BlurUniforms;
@@ -90,7 +94,11 @@ pub const STROKE_SDF_HORIZ_WGSL: &str = r#"
 struct BlurUniforms {
     viewport_size_phys: vec2<f32>,
     direction: vec2<f32>,
-    params: vec4<f32>, // x = radius_px
+    params: vec4<f32>, // x = radius_px, y = zoom, z = rotation_rad, w = dpr
+    doc_size: vec2<f32>,
+    pan_css: vec2<f32>,
+    flip: vec2<f32>,
+    _pad: vec2<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: BlurUniforms;
@@ -112,6 +120,18 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
     return out;
 }
 
+fn is_outside_doc_bounds(phys: vec2<f32>) -> bool {
+    let safe_dpr = max(0.05, u.params.w);
+    let safe_zoom = max(0.0001, u.params.y);
+    let css = phys / safe_dpr;
+    let rel = (css - u.pan_css) / safe_zoom;
+    let c = cos(u.params.z);
+    let s = sin(u.params.z);
+    let unrot = vec2<f32>(rel.x * c + rel.y * s, -rel.x * s + rel.y * c);
+    let doc = unrot * u.flip + u.doc_size * 0.5;
+    return doc.x < 0.0 || doc.y < 0.0 || doc.x >= u.doc_size.x || doc.y >= u.doc_size.y;
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let vp_w = max(1, i32(u.viewport_size_phys.x));
@@ -119,8 +139,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let px = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), vec2<i32>(vp_w - 1, vp_h - 1));
     let center_in = textureLoad(src_tex, px, 0).a >= 0.5;
 
-    let radius = clamp(u.params.x, 0.5, 128.0);
-    let max_steps = 48;
+    let radius = clamp(u.params.x, 0.5, 256.0);
+    let max_steps = 128;
     let step_px = max(1.0, ceil(radius) / f32(max_steps));
     let steps = min(max_steps, i32(ceil(radius / step_px)) + 1);
 
@@ -132,8 +152,20 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let di = i32(round(d));
             let xr = px.x + di;
             let xl = px.x - di;
-            let out_r = xr >= vp_w || textureLoad(src_tex, vec2<i32>(xr, px.y), 0).a < 0.5;
-            let out_l = xl < 0 || textureLoad(src_tex, vec2<i32>(xl, px.y), 0).a < 0.5;
+            // Only treat off-viewport samples as "outside" when they also lie outside the document bounds,
+            // preventing phantom inside strokes along the monitor/viewport edges when zoomed in!
+            var out_r = false;
+            if (xr >= vp_w) {
+                out_r = is_outside_doc_bounds(vec2<f32>(f32(xr) + 0.5, f32(px.y) + 0.5));
+            } else {
+                out_r = textureLoad(src_tex, vec2<i32>(xr, px.y), 0).a < 0.5;
+            }
+            var out_l = false;
+            if (xl < 0) {
+                out_l = is_outside_doc_bounds(vec2<f32>(f32(xl) + 0.5, f32(px.y) + 0.5));
+            } else {
+                out_l = textureLoad(src_tex, vec2<i32>(xl, px.y), 0).a < 0.5;
+            }
             if (out_r || out_l) {
                 dx_out = d;
                 break;
@@ -165,7 +197,11 @@ pub const STROKE_SDF_VERT_WGSL: &str = r#"
 struct BlurUniforms {
     viewport_size_phys: vec2<f32>,
     direction: vec2<f32>,
-    params: vec4<f32>, // x = radius_px
+    params: vec4<f32>, // x = radius_px, y = zoom, z = rotation_rad, w = dpr
+    doc_size: vec2<f32>,
+    pan_css: vec2<f32>,
+    flip: vec2<f32>,
+    _pad: vec2<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: BlurUniforms;
@@ -187,14 +223,26 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
     return out;
 }
 
+fn is_outside_doc_bounds(phys: vec2<f32>) -> bool {
+    let safe_dpr = max(0.05, u.params.w);
+    let safe_zoom = max(0.0001, u.params.y);
+    let css = phys / safe_dpr;
+    let rel = (css - u.pan_css) / safe_zoom;
+    let c = cos(u.params.z);
+    let s = sin(u.params.z);
+    let unrot = vec2<f32>(rel.x * c + rel.y * s, -rel.x * s + rel.y * c);
+    let doc = unrot * u.flip + u.doc_size * 0.5;
+    return doc.x < 0.0 || doc.y < 0.0 || doc.x >= u.doc_size.x || doc.y >= u.doc_size.y;
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let vp_w = max(1, i32(u.viewport_size_phys.x));
     let vp_h = max(1, i32(u.viewport_size_phys.y));
     let px = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), vec2<i32>(vp_w - 1, vp_h - 1));
 
-    let radius = clamp(u.params.x, 0.5, 128.0);
-    let max_steps = 48;
+    let radius = clamp(u.params.x, 0.5, 256.0);
+    let max_steps = 128;
     let step_px = max(1.0, ceil(radius) / f32(max_steps));
     let steps = min(max_steps, i32(ceil(radius / step_px)) + 1);
 
@@ -215,7 +263,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let hp = textureLoad(src_tex, vec2<i32>(px.x, yp), 0).rg;
             min_in_sq = min(min_in_sq, hp.x * hp.x + dy2);
             min_out_sq = min(min_out_sq, hp.y * hp.y + dy2);
-        } else {
+        } else if (is_outside_doc_bounds(vec2<f32>(f32(px.x) + 0.5, f32(yp) + 0.5))) {
             min_out_sq = min(min_out_sq, dy2);
         }
 
@@ -224,7 +272,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let hn = textureLoad(src_tex, vec2<i32>(px.x, yn), 0).rg;
             min_in_sq = min(min_in_sq, hn.x * hn.x + dy2);
             min_out_sq = min(min_out_sq, hn.y * hn.y + dy2);
-        } else {
+        } else if (is_outside_doc_bounds(vec2<f32>(f32(px.x) + 0.5, f32(yn) + 0.5))) {
             min_out_sq = min(min_out_sq, dy2);
         }
     }

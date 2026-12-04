@@ -44,6 +44,32 @@ export function makePeriodicGrid(res: number, rand: () => number): Float32Array 
   return g;
 }
 
+function makePeriodicGrid2D(w: number, h: number, rand: () => number): Float32Array {
+  const g = new Float32Array(w * h);
+  for (let i = 0; i < g.length; i++) g[i] = rand();
+  return g;
+}
+
+function samplePeriodic2D(grid: Float32Array, w: number, h: number, nx: number, ny: number): number {
+  const gx = (((nx % 1) + 1) % 1) * w;
+  const gy = (((ny % 1) + 1) % 1) * h;
+  const x0 = Math.floor(gx) % w;
+  const y0 = Math.floor(gy) % h;
+  const x1 = (x0 + 1) % w;
+  const y1 = (y0 + 1) % h;
+  const fx = gx - Math.floor(gx);
+  const fy = gy - Math.floor(gy);
+  const sx = fx * fx * (3 - 2 * fx);
+  const sy = fy * fy * (3 - 2 * fy);
+  const v00 = grid[y0 * w + x0];
+  const v10 = grid[y0 * w + x1];
+  const v01 = grid[y1 * w + x0];
+  const v11 = grid[y1 * w + x1];
+  const top = v00 + (v10 - v00) * sx;
+  const bot = v01 + (v11 - v01) * sx;
+  return top + (bot - top) * sy;
+}
+
 /**
  * Tileable periodic Worley / cellular dome height field.
  * Models physical 3D cotton paper fiber bumps: rounded peaks with sharp recessed crevices between domes.
@@ -2012,10 +2038,14 @@ export interface SurfaceTextureMeta {
 
 export const SURFACE_TEXTURE_CATALOG: SurfaceTextureMeta[] = [
   { id: 'linen-canvas', label: 'Linen Canvas', desc: 'High-DPI woven primed Belgian linen with spun fibers & slubs' },
+  { id: 'portrait-linen', label: 'Portrait Linen', desc: 'Tight classical portrait linen with organic hand-loomed weave' },
   { id: 'coarse-burlap', label: 'Coarse Burlap', desc: 'Heavy twisted-yarn rustic canvas weave with deep valleys' },
   { id: 'fine-cotton', label: 'Fine Cotton', desc: 'Smooth tight-weave primed cotton duck with gesso micro-tooth' },
+  { id: 'primed-panel', label: 'Primed Panel', desc: 'Gessoed vertical wood painting panel with subtle luminous grain' },
+  { id: 'sketch-tooth', label: 'Sketch Tooth', desc: 'Natural dual-scale cold-press cotton graphite drawing paper' },
   { id: 'cold-press-watercolor', label: 'Cold-Press Paper', desc: 'Domed cotton fibers with granulating micro-valleys' },
-  { id: 'rough-pastel', label: 'Rough Pastel', desc: 'Toothy laid charcoal and pastel paper with crisp ridges' },
+  { id: 'sanded-pastel', label: 'Sanded Pastel', desc: 'Fine mineral-grit sanded chalk and pastel board with crisp micro-peaks' },
+  { id: 'rough-pastel', label: 'Rough Pastel', desc: 'Toothy laid charcoal and pastel paper with organic hand-drifted ribs' },
   { id: 'gesso-board', label: 'Gesso Board', desc: 'Cross-brushed primed wood panel with fine bristle striations' },
   { id: 'stipple-grain', label: 'Stipple Grain', desc: 'Organic high-DPI mineral & fine film grain' },
 ];
@@ -2137,23 +2167,170 @@ function buildSurfaceHeightField(id: SurfaceTextureId): Uint8Array {
     return out;
   }
 
-  if (id === 'fine-cotton') {
-    const rand = createPrng(0x7a33c03);
-    const threads = 160; // Ultra-tight primed cotton duck across 1024 high-DPI texels
-    const gGesso = makePeriodicGrid(128, rand);
-    const gMicro = makePeriodicGrid(256, rand);
+  if (id === 'portrait-linen') {
+    // 1:1 parity with Rust `procedural_tips.rs`: 116-thread cylindrical oil-primed Belgian portrait linen
+    const rand = createPrng(0x90270303);
+    const threads = 116;
+    const warpSlub = new Float32Array(threads);
+    const weftSlub = new Float32Array(threads);
+    const warpJitter = new Float32Array(threads);
+    const weftJitter = new Float32Array(threads);
+    const warpHeight = new Float32Array(threads);
+    const weftHeight = new Float32Array(threads);
+    for (let i = 0; i < threads; i++) {
+      warpSlub[i] = 0.86 + rand() * 0.28;
+      weftSlub[i] = 0.86 + rand() * 0.28;
+      warpJitter[i] = (rand() - 0.5) * 0.14;
+      weftJitter[i] = (rand() - 0.5) * 0.14;
+      warpHeight[i] = 0.92 + rand() * 0.14;
+      weftHeight[i] = 0.9 + rand() * 0.14;
+    }
+    const gPriming = makePeriodicGrid(128, rand);
+    const gUndul = makePeriodicGrid(32, rand);
+    const gDrift = makePeriodicGrid2D(24, 24, rand);
+
     for (let y = 0; y < size; y++) {
       const row = y * size;
       const ny = y * invSize;
-      const wy = Math.sin(ny * Math.PI * 2 * threads);
       for (let x = 0; x < size; x++) {
         const nx = x * invSize;
-        const wx = Math.sin(nx * Math.PI * 2 * threads);
-        const checker = Math.sin((nx + ny) * Math.PI * 2 * (threads * 0.5)) * 0.16;
-        const weave = (wx * 0.5 + 0.5) * 0.36 + (wy * 0.5 + 0.5) * 0.36 + 0.14 + checker;
-        const gesso = samplePeriodic(gGesso, 128, nx * 128, ny * 128);
+        const driftX = (samplePeriodic2D(gDrift, 24, 24, nx, ny) - 0.5) * 0.2;
+        const driftY = (samplePeriodic2D(gDrift, 24, 24, nx + 9.1 / 24, ny + 5.7 / 24) - 0.5) * 0.2;
+        const tx = ((nx * threads + driftX) % threads + threads) % threads;
+        const ty = ((ny * threads + driftY) % threads + threads) % threads;
+        const cCell = Math.floor(tx) % threads;
+        const rCell = Math.floor(ty) % threads;
+        const fracX = tx - Math.floor(tx);
+        const fracY = ty - Math.floor(ty);
+        const parity = ((rCell + cCell) & 1) === 0;
+        const dx = (fracX - 0.5 + warpJitter[cCell] * 0.14) * 2.0;
+        const dy = (fracY - 0.5 + weftJitter[rCell] * 0.14) * 2.0;
+
+        const warpCyl = Math.cos(Math.min(1, Math.abs(dx) / Math.max(0.65, warpSlub[cCell])) * Math.PI * 0.5);
+        const weftCyl = Math.cos(Math.min(1, Math.abs(dy) / Math.max(0.65, weftSlub[rCell])) * Math.PI * 0.5);
+        const warpTwist = 0.95 + 0.05 * Math.sin((fracX * 2.0 + ny * threads * 2.0) * Math.PI);
+        const weftTwist = 0.95 + 0.05 * Math.sin((fracY * 2.0 - nx * threads * 2.0) * Math.PI);
+        const warpArch = warpCyl * (0.68 + 0.32 * Math.cos(dy * Math.PI * 0.5)) * warpTwist * warpHeight[cCell];
+        const weftArch = weftCyl * (0.68 + 0.32 * Math.cos(dx * Math.PI * 0.5)) * weftTwist * weftHeight[rCell];
+        const over = parity ? warpArch : weftArch;
+        const under = parity ? weftArch * 0.48 : warpArch * 0.48;
+        const primedWeave = 0.22 + 0.78 * Math.max(over, under);
+        const priming = samplePeriodic(gPriming, 128, nx * 128, ny * 128);
+        const undul = samplePeriodic(gUndul, 32, nx * 32, ny * 32);
+        const h = clamp01(primedWeave * 0.78 + priming * 0.14 + undul * 0.08);
+        out[row + x] = Math.round(Math.pow(h, 0.96) * 255);
+      }
+    }
+    return out;
+  }
+
+  if (id === 'primed-panel') {
+    // 1:1 parity with Rust `procedural_tips.rs`: vertical gessoed wood panel with subtle cross-priming
+    const rand = createPrng(0x9a1e0404);
+    const gDrift = makePeriodicGrid(16, rand);
+    const gWoodC = makePeriodicGrid2D(96, 12, rand);
+    const gWoodF = makePeriodicGrid2D(192, 24, rand);
+    const gCross = makePeriodicGrid2D(24, 144, rand);
+    const gChalk = makePeriodicGrid(256, rand);
+    const gMicro = makePeriodicGrid(512, rand);
+    for (let y = 0; y < size; y++) {
+      const row = y * size;
+      const ny = y * invSize;
+      for (let x = 0; x < size; x++) {
+        const nx = x * invSize;
+        const drift = (samplePeriodic(gDrift, 16, nx * 16, ny * 16) - 0.5) * 0.015;
+        const wx = ((nx + drift) % 1 + 1) % 1;
+        const woodC = samplePeriodic2D(gWoodC, 96, 12, wx, ny);
+        const woodF = samplePeriodic2D(gWoodF, 192, 24, wx, ny);
+        const cross = samplePeriodic2D(gCross, 24, 144, nx, ny);
+        const chalk = samplePeriodic(gChalk, 256, nx * 256, ny * 256);
+        const micro = samplePeriodic(gMicro, 512, nx * 512, ny * 512);
+        const raw = woodC * 0.3 + woodF * 0.24 + cross * 0.12 + chalk * 0.22 + micro * 0.12;
+        const h = clamp01((raw - 0.18) / 0.64);
+        out[row + x] = Math.round(h * 255);
+      }
+    }
+    return out;
+  }
+
+  if (id === 'sketch-tooth') {
+    // 1:1 parity with Rust `procedural_tips.rs`: dual-scale natural cold-press graphite sketching paper
+    const rand = createPrng(0x5c370101);
+    const domesMed = makeCellularDomeField(256, 64, rand);
+    const domesFine = makeCellularDomeField(256, 108, rand);
+    const gSheet = makePeriodicGrid(32, rand);
+    const gFiber = makePeriodicGrid2D(128, 64, rand);
+    const gMicro = makePeriodicGrid(256, rand);
+    const gTooth = makePeriodicGrid(512, rand);
+    for (let y = 0; y < size; y++) {
+      const row = y * size;
+      const ny = y * invSize;
+      for (let x = 0; x < size; x++) {
+        const nx = x * invSize;
+        const dMed = sampleFieldBilinear(domesMed, 256, nx, ny);
+        const dFine = sampleFieldBilinear(domesFine, 256, nx, ny);
+        const sheet = samplePeriodic(gSheet, 32, nx * 32, ny * 32);
+        const fiber = samplePeriodic2D(gFiber, 128, 64, nx, ny);
         const micro = samplePeriodic(gMicro, 256, nx * 256, ny * 256);
-        const h = clamp01(weave * 0.58 + gesso * 0.24 + micro * 0.14 + rand() * 0.04);
+        const tooth = samplePeriodic(gTooth, 512, nx * 512, ny * 512);
+        const raw = dMed * 0.36 + dFine * 0.26 + fiber * 0.12 + micro * 0.14 + tooth * 0.07 + sheet * 0.05;
+        const h = clamp01((raw - 0.14) / 0.7);
+        out[row + x] = Math.round(Math.pow(h, 1.02) * 255);
+      }
+    }
+    return out;
+  }
+
+  if (id === 'sanded-pastel') {
+    // 1:1 parity with Rust `procedural_tips.rs`: fine mineral abrasive sanded pastel/chalk board
+    const rand = createPrng(0x5a1d0202);
+    const sandA = makeCellularDomeField(256, 84, rand);
+    const sandB = makeCellularDomeField(256, 120, rand);
+    const gFacet1 = makePeriodicGrid(256, rand);
+    const gFacet2 = makePeriodicGrid(512, rand);
+    const gBase = makePeriodicGrid(64, rand);
+    for (let y = 0; y < size; y++) {
+      const row = y * size;
+      const ny = y * invSize;
+      for (let x = 0; x < size; x++) {
+        const nx = x * invSize;
+        const sa = sampleFieldBilinear(sandA, 256, nx, ny);
+        const sb = sampleFieldBilinear(sandB, 256, nx, ny);
+        const f1Raw = samplePeriodic(gFacet1, 256, nx * 256, ny * 256);
+        const f2Raw = samplePeriodic(gFacet2, 512, nx * 512, ny * 512);
+        const f1 = 1.0 - Math.abs(2.0 * f1Raw - 1.0);
+        const f2 = 1.0 - Math.abs(2.0 * f2Raw - 1.0);
+        const base = samplePeriodic(gBase, 64, nx * 64, ny * 64);
+        const raw = sa * 0.34 + sb * 0.3 + f1 * 0.16 + f2 * 0.14 + base * 0.06;
+        const h = clamp01((raw - 0.16) / 0.68);
+        out[row + x] = Math.round(Math.pow(h, 1.06) * 255);
+      }
+    }
+    return out;
+  }
+
+  if (id === 'fine-cotton') {
+    // 1:1 parity with Rust `procedural_tips.rs`: smooth hot-press 100% cotton rag (zero sine moire/white noise)
+    const rand = createPrng(0x7a33c03);
+    const gMacro = makePeriodicGrid(32, rand);
+    const gFeltH = makePeriodicGrid2D(128, 32, rand);
+    const gFeltV = makePeriodicGrid2D(32, 128, rand);
+    const gMid = makePeriodicGrid(128, rand);
+    const gMicro = makePeriodicGrid(256, rand);
+    const gTooth = makePeriodicGrid(512, rand);
+    for (let y = 0; y < size; y++) {
+      const row = y * size;
+      const ny = y * invSize;
+      for (let x = 0; x < size; x++) {
+        const nx = x * invSize;
+        const macroV = samplePeriodic(gMacro, 32, nx * 32, ny * 32);
+        const feltH = samplePeriodic2D(gFeltH, 128, 32, nx, ny);
+        const feltV = samplePeriodic2D(gFeltV, 32, 128, nx, ny);
+        const mid = samplePeriodic(gMid, 128, nx * 128, ny * 128);
+        const micro = samplePeriodic(gMicro, 256, nx * 256, ny * 256);
+        const tooth = samplePeriodic(gTooth, 512, nx * 512, ny * 512);
+        const raw = macroV * 0.24 + feltH * 0.16 + feltV * 0.16 + mid * 0.18 + micro * 0.16 + tooth * 0.1;
+        const h = clamp01((raw - 0.18) / 0.64);
         out[row + x] = Math.round(h * 255);
       }
     }
@@ -2187,7 +2364,7 @@ function buildSurfaceHeightField(id: SurfaceTextureId): Uint8Array {
         const d2 = fTop * (1 - ty) + fBot * ty;
         const fiber = samplePeriodic(gFiber, 256, nx * 256, ny * 256);
         const undul = samplePeriodic(gUndul, 64, nx * 64, ny * 64);
-        const raw = d1 * 0.48 + d2 * 0.26 + fiber * 0.14 + undul * 0.08 + rand() * 0.04;
+        const raw = d1 * 0.48 + d2 * 0.28 + fiber * 0.16 + undul * 0.08;
         const h = clamp01((raw - 0.12) / 0.74);
         out[row + x] = Math.round(Math.pow(h, 1.06) * 255);
       }
@@ -2196,31 +2373,28 @@ function buildSurfaceHeightField(id: SurfaceTextureId): Uint8Array {
   }
 
   if (id === 'rough-pastel') {
+    // 1:1 parity with Rust `procedural_tips.rs`: organic laid Ingres / Mi-Teintes pastel paper
     const rand = createPrng(0x7a55e05);
-    const domes = makeCellularDomeField(256, 60, rand);
+    const domesCoarse = makeCellularDomeField(256, 56, rand);
+    const domesFine = makeCellularDomeField(256, 96, rand);
+    const gDrift = makePeriodicGrid(16, rand);
+    const gLaid = makePeriodicGrid2D(16, 96, rand);
     const gGrit = makePeriodicGrid(256, rand);
+    const gMicro = makePeriodicGrid(512, rand);
     for (let y = 0; y < size; y++) {
       const row = y * size;
       const ny = y * invSize;
-      const rib = Math.sin(ny * Math.PI * 2 * 96) * 0.15;
-      const sy = ny * 256;
-      const y0 = Math.floor(sy) & 255;
-      const y1 = (y0 + 1) & 255;
-      const ty = sy - Math.floor(sy);
       for (let x = 0; x < size; x++) {
         const nx = x * invSize;
-        const chain = Math.sin(nx * Math.PI * 2 * 16) * 0.06;
-        const sx = nx * 256;
-        const x0 = Math.floor(sx) & 255;
-        const x1 = (x0 + 1) & 255;
-        const tx = sx - Math.floor(sx);
-        const top = domes[y0 * 256 + x0] * (1 - tx) + domes[y0 * 256 + x1] * tx;
-        const bot = domes[y1 * 256 + x0] * (1 - tx) + domes[y1 * 256 + x1] * tx;
-        const d = top * (1 - ty) + bot * ty;
+        const drift = (samplePeriodic(gDrift, 16, nx * 16, ny * 16) - 0.5) * 0.012;
+        const d1 = sampleFieldBilinear(domesCoarse, 256, nx, ny);
+        const d2 = sampleFieldBilinear(domesFine, 256, nx, ny);
+        const laid = samplePeriodic2D(gLaid, 16, 96, nx, ((ny + drift) % 1 + 1) % 1);
         const grit = samplePeriodic(gGrit, 256, nx * 256, ny * 256);
-        const raw = d * 0.48 + grit * 0.30 + rand() * 0.14 + rib + chain;
-        const h = clamp01((raw - 0.14) / 0.72);
-        out[row + x] = Math.round(Math.pow(h, 1.15) * 255);
+        const micro = samplePeriodic(gMicro, 512, nx * 512, ny * 512);
+        const raw = d1 * 0.4 + d2 * 0.24 + grit * 0.18 + micro * 0.1 + laid * 0.08;
+        const h = clamp01((raw - 0.15) / 0.68);
+        out[row + x] = Math.round(Math.pow(h, 1.08) * 255);
       }
     }
     return out;
@@ -2239,7 +2413,7 @@ function buildSurfaceHeightField(id: SurfaceTextureId): Uint8Array {
         const hStreak = samplePeriodic(gBrushH, 128, nx * 28, ny * 220);
         const vStreak = samplePeriodic(gBrushV, 128, nx * 220, ny * 28);
         const micro = samplePeriodic(gMicro, 256, nx * 256, ny * 256);
-        const raw = hStreak * 0.38 + vStreak * 0.30 + micro * 0.24 + rand() * 0.08;
+        const raw = hStreak * 0.4 + vStreak * 0.32 + micro * 0.28;
         const h = clamp01((raw - 0.12) / 0.76);
         out[row + x] = Math.round(h * 255);
       }
@@ -2247,20 +2421,26 @@ function buildSurfaceHeightField(id: SurfaceTextureId): Uint8Array {
     return out;
   }
 
-  // 'stipple-grain'
+  // 'stipple-grain' — 1:1 parity with Rust `procedural_tips.rs`: band-limited mineral stipple
   const rand = createPrng(0x7a77007);
+  const poresA = makeCellularDomeField(256, 72, rand);
+  const poresB = makeCellularDomeField(256, 112, rand);
   const gMed = makePeriodicGrid(128, rand);
   const gFine = makePeriodicGrid(256, rand);
+  const gMicro = makePeriodicGrid(512, rand);
   for (let y = 0; y < size; y++) {
     const row = y * size;
     const ny = y * invSize;
     for (let x = 0; x < size; x++) {
       const nx = x * invSize;
+      const pa = sampleFieldBilinear(poresA, 256, nx, ny);
+      const pb = sampleFieldBilinear(poresB, 256, nx, ny);
       const m = samplePeriodic(gMed, 128, nx * 128, ny * 128);
       const f = samplePeriodic(gFine, 256, nx * 256, ny * 256);
-      const raw = m * 0.28 + f * 0.36 + rand() * 0.36;
-      const h = clamp01((raw - 0.14) / 0.72);
-      out[row + x] = Math.round(h * 255);
+      const u = samplePeriodic(gMicro, 512, nx * 512, ny * 512);
+      const raw = pa * 0.34 + pb * 0.28 + m * 0.14 + f * 0.14 + u * 0.1;
+      const h = clamp01((raw - 0.16) / 0.68);
+      out[row + x] = Math.round(Math.pow(h, 1.04) * 255);
     }
   }
   return out;
@@ -2539,6 +2719,1758 @@ export function generateNaturalTipByProfile(profile: BristleProfilePreset): stri
         }
         if (accum > 0.02) {
           writeAlphaPixel(data, row + x * 4, accum);
+        }
+      }
+    }
+  });
+}
+
+// -------------------------------------------------------------
+// PRO & BLENDER COLLECTION PROCEDURAL TIP GENERATORS (256x256)
+// Every tip guarantees a distinct non-circular silhouette at
+// alpha >= 0.15 * maxAlpha and anchor clusters >= 10px at 256^2
+// so BOTH DX12 SDF and DOM SVG cursors never fall back to ovals.
+// -------------------------------------------------------------
+
+/**
+ * Chisel Marker (256x256):
+ * Slanted beveled felt chisel parallelogram (22° end bevel, superellipse p=8)
+ * with subtle felt-fiber micro-tooth along the perimeter.
+ */
+export function generateChiselMarkerTip(): string {
+  return buildCachedPng('tip:chisel-marker-256', HI_TIP_SIZE, (data, size) => {
+    const rand = createPrng(0x20a1c);
+    const nMed = makePeriodicGrid(32, rand);
+    const nFine = makePeriodicGrid(64, rand);
+    const half = size * 0.5;
+    const rx = size * 0.44;
+    const ry = size * 0.19;
+    const tanBevel = Math.tan((22 * Math.PI) / 180);
+
+    for (let y = 0; y < size; y++) {
+      const dy = y - half + 0.5;
+      const row = y * size * 4;
+      for (let x = 0; x < size; x++) {
+        const dx = x - half + 0.5;
+        // Slanted parallelogram shear along X for authentic beveled felt chisel ends
+        const sx = dx - dy * tanBevel;
+        const tooth = (samplePeriodic(nMed, 32, x * 0.22, y * 0.22) - 0.5) * 0.022;
+        const nx = Math.abs(sx) / (rx * (1.0 + tooth));
+        const ny = Math.abs(dy) / (ry * (1.0 + tooth * 0.8));
+        const d = Math.pow(Math.pow(nx, 8) + Math.pow(ny, 8), 1 / 8);
+        if (d >= 1.03) continue;
+
+        const env = 1.0 - smoothstep(0.91, 1.01, d);
+        const feltMicro = 0.91 + 0.09 * samplePeriodic(nFine, 64, x * 0.45, y * 0.35);
+        const alpha = env * feltMicro;
+        if (alpha > 0.004) {
+          writeAlphaPixel(data, row + x * 4, alpha);
+        }
+      }
+    }
+  });
+}
+
+/**
+ * Rough Ink Nib (256x256):
+ * Expressive hand-cut fountain/reed nib — asymmetric organic polygon core
+ * with 6 fused angular ink-bleed notches and zero detached tiny dust.
+ */
+export function generateRoughInkNibTip(): string {
+  return buildCachedPng('tip:ink-rough-nib-256', HI_TIP_SIZE, (data, size) => {
+    const rand = createPrng(0x21b3e);
+    const nCoarse = makePeriodicGrid(16, rand);
+    const nMed = makePeriodicGrid(32, rand);
+    const nFine = makePeriodicGrid(64, rand);
+    const half = size * 0.5;
+    const rx = size * 0.41;
+    const ry = size * 0.35;
+
+    // 6 angular ink-bleed bites/notches around the nib perimeter
+    const notches = [
+      { ang: -2.45, width: 0.28, depth: 0.22 },
+      { ang: -1.15, width: 0.24, depth: 0.19 },
+      { ang: -0.28, width: 0.20, depth: -0.11 }, // slight protruding nib burr
+      { ang: 0.62, width: 0.26, depth: 0.23 },
+      { ang: 1.72, width: 0.22, depth: 0.18 },
+      { ang: 2.68, width: 0.25, depth: 0.20 },
+    ];
+
+    for (let y = 0; y < size; y++) {
+      const dy = y - half + 0.5;
+      const ny = dy / ry;
+      const row = y * size * 4;
+      for (let x = 0; x < size; x++) {
+        const dx = x - half + 0.5;
+        // Subtle directional nib taper toward +X
+        const taper = 1.0 - 0.12 * clamp01(dx / rx);
+        const nx = dx / rx;
+        const dist = Math.hypot(nx, ny / taper);
+        if (dist > 1.28) continue;
+
+        const angle = Math.atan2(ny, nx);
+        // Faceted polygon + organic rough ink perimeter
+        const poly =
+          Math.cos(angle * 3 - 0.5) * 0.065 +
+          Math.sin(angle * 5 + 0.8) * 0.055 +
+          Math.cos(angle * 7 - 1.2) * 0.035;
+        let notchDelta = 0;
+        for (let i = 0; i < notches.length; i++) {
+          const n = notches[i];
+          let da = angle - n.ang;
+          while (da > Math.PI) da -= Math.PI * 2;
+          while (da < -Math.PI) da += Math.PI * 2;
+          const g = Math.exp(-(da * da) / (2 * n.width * n.width));
+          notchDelta -= g * n.depth;
+        }
+
+        const warp =
+          (samplePeriodic(nCoarse, 16, x * 0.075, y * 0.075) - 0.5) * 0.14 +
+          (samplePeriodic(nMed, 32, x * 0.19, y * 0.19) - 0.5) * 0.08;
+        const radius = 0.94 + poly + notchDelta + warp;
+        const env = 1.0 - smoothstep(radius - 0.085, radius + 0.025, dist);
+        if (env <= 0.004) continue;
+
+        const paperPore = 0.86 + 0.14 * samplePeriodic(nFine, 64, x * 0.34, y * 0.34);
+        writeAlphaPixel(data, row + x * 4, env * paperPore);
+      }
+    }
+  });
+}
+
+/**
+ * Clean Liner Drop (256x256):
+ * Precision kolinsky-sable teardrop pointing +X (rounded heel on -X,
+ * smooth concave-tapered needle point toward +X) for crisp manga/anime lineart & detail.
+ */
+export function generateCleanLinerDropTip(): string {
+  return buildCachedPng('tip:clean-liner-drop-256', HI_TIP_SIZE, (data, size) => {
+    const half = size * 0.5;
+    const scaleX = size * 0.45;
+    const scaleY = size * 0.33;
+
+    for (let y = 0; y < size; y++) {
+      const dy = y - half + 0.5;
+      const uy = Math.abs(dy) / scaleY;
+      const row = y * size * 4;
+      for (let x = 0; x < size; x++) {
+        const dx = x - half + 0.5;
+        // Shift slightly left so center of mass feels balanced around cursor center
+        const ux = (dx + size * 0.04) / scaleX;
+        if (ux < -0.84 || ux > 1.04) continue;
+
+        let halfW: number;
+        if (ux <= 0) {
+          // Rounded kolinsky heel (-0.82 .. 0)
+          const t = ux / 0.82;
+          halfW = Math.sqrt(Math.max(0, 1.0 - t * t));
+        } else {
+          // Graceful concave-tapered needle point (0 .. +1.0)
+          const t = clamp01(ux / 1.0);
+          halfW = Math.pow(1.0 - t, 1.48) * (1.0 + 0.28 * t);
+        }
+
+        // Preserve a crisp ~2.5px tip radius right near the needle apex so SDF renders cleanly
+        const tipCap = ux > 0.94 ? 1.0 - smoothstep(0.94, 1.01, ux) : 1.0;
+        const effectiveW = Math.max(0.025, halfW);
+        const normY = uy / effectiveW;
+        if (normY >= 1.15) continue;
+
+        // Constant ~2.5px anti-aliased edge regardless of local taper width
+        const aaBand = Math.max(0.055, 2.2 / Math.max(3.0, effectiveW * scaleY));
+        const edgeY = 1.0 - smoothstep(1.0 - aaBand, 1.0 + aaBand * 0.25, normY);
+        const heelEdge = ux < -0.76 ? smoothstep(-0.83, -0.75, ux) : 1.0;
+        const alpha = edgeY * tipCap * heelEdge;
+        if (alpha > 0.004) {
+          writeAlphaPixel(data, row + x * 4, alpha);
+        }
+      }
+    }
+  });
+}
+
+/**
+ * Academic Charcoal Stick (256x256):
+ * Wide snapped charcoal bar with jagged broken ends, diagonal carbon fissures,
+ * chipped rims, and 5 chunky (10-14px) satellite carbon crumbs that survive SDF island filtering.
+ */
+export function generateAcademicCharcoalStickTip(): string {
+  return buildCachedPng('tip:academic-charcoal-stick-256', HI_TIP_SIZE, (data, size) => {
+    const rand = createPrng(0x22c49);
+    const nCoarse = makePeriodicGrid(16, rand);
+    const nMed = makePeriodicGrid(32, rand);
+    const nFine = makePeriodicGrid(64, rand);
+    const domes = makeCellularDomeField(128, 36, rand);
+    const half = size * 0.5;
+    const rx = size * 0.455;
+    const ry = size * 0.215;
+
+    // 5 chunky satellite carbon crumbs (10-14px diameter -> >=5 texels at 128^2)
+    const crumbs = [
+      { cx: half - rx * 0.56, cy: half - ry * 1.48, rx: 6.4, ry: 4.8, rot: -0.35, str: 0.88 },
+      { cx: half + rx * 0.18, cy: half - ry * 1.56, rx: 5.8, ry: 4.6, rot: 0.28, str: 0.84 },
+      { cx: half + rx * 0.68, cy: half - ry * 1.38, rx: 5.5, ry: 5.0, rot: -0.52, str: 0.82 },
+      { cx: half - rx * 0.32, cy: half + ry * 1.50, rx: 6.8, ry: 4.9, rot: 0.42, str: 0.86 },
+      { cx: half + rx * 0.48, cy: half + ry * 1.44, rx: 5.6, ry: 4.5, rot: -0.22, str: 0.80 },
+    ];
+
+    const invSize = 1 / size;
+    for (let y = 0; y < size; y++) {
+      const dy = y - half + 0.5;
+      const row = y * size * 4;
+      for (let x = 0; x < size; x++) {
+        const dx = x - half + 0.5;
+        // Jagged snapped-bar ends (stronger X break modulation on -X and +X)
+        const endJag =
+          (samplePeriodic(nCoarse, 16, x * 0.05, y * 0.14) - 0.5) * 0.18 +
+          (samplePeriodic(nMed, 32, x * 0.11, y * 0.26) - 0.5) * 0.09;
+        const rimChip =
+          (samplePeriodic(nCoarse, 16, x * 0.12, y * 0.06) - 0.5) * 0.20 +
+          (samplePeriodic(nMed, 32, x * 0.24, y * 0.16) - 0.5) * 0.11;
+
+        const nx = Math.abs(dx) / (rx * (1.0 + endJag));
+        const ny = Math.abs(dy) / (ry * (1.0 + rimChip));
+        const d = Math.pow(Math.pow(nx, 6.0) + Math.pow(ny, 6.0), 1 / 6.0);
+
+        let alpha = 0;
+        if (d < 1.06) {
+          const env = 1.0 - smoothstep(0.84, 1.03, d);
+          const dome = sampleFieldBilinear(domes, 128, x * invSize, y * invSize);
+          // Diagonal carbon fracture fissures running across the snapped bar
+          const diagU = (x * 0.65 + y * 0.76) * 0.09;
+          const diagV = (-x * 0.76 + y * 0.65) * 0.035;
+          const fissureRaw = samplePeriodic(nMed, 32, diagU, diagV);
+          const fissure = smoothstep(0.18, 0.34, fissureRaw);
+          const carbonGrain = samplePeriodic(nFine, 64, x * 0.36, y * 0.36);
+
+          const mineral = dome * 0.44 + carbonGrain * 0.34 + fissure * 0.22;
+          const edgeDry = smoothstep(0.55, 1.0, d) * 0.28;
+          const body = smoothstep(0.08 + edgeDry, 0.36 + edgeDry, mineral);
+          const coreSupport = (1.0 - smoothstep(0.72, 0.96, d)) * 0.68;
+          alpha = env * Math.max(coreSupport * (0.65 + 0.35 * fissure), body * (0.76 + 0.24 * dome));
+        }
+
+        // Evaluate chunky satellite carbon crumbs
+        for (let i = 0; i < crumbs.length; i++) {
+          const c = crumbs[i];
+          const cdx = x - c.cx;
+          const cdy = y - c.cy;
+          if (Math.abs(cdx) > 10 || Math.abs(cdy) > 10) continue;
+          const cs = Math.cos(c.rot);
+          const sn = Math.sin(c.rot);
+          const lx = (cdx * cs + cdy * sn) / c.rx;
+          const ly = (-cdx * sn + cdy * cs) / c.ry;
+          const cd = Math.hypot(lx, ly);
+          if (cd < 1.15) {
+            const cNoise = (samplePeriodic(nMed, 32, x * 0.3, y * 0.3) - 0.5) * 0.28;
+            const ca = (1.0 - smoothstep(0.68 + cNoise, 1.02 + cNoise, cd)) * c.str;
+            if (ca > alpha) alpha = ca;
+          }
+        }
+
+        if (alpha > 0.004) {
+          writeAlphaPixel(data, row + x * 4, alpha);
+        }
+      }
+    }
+  });
+}
+
+/**
+ * Dry Chalk Wedge (256x256):
+ * Worn diagonal beveled conte/chalk block (35° angled top bevel,
+ * cellular mineral pores & serrated chalk rim) for opaque toned-paper highlights.
+ */
+export function generateDryChalkWedgeTip(): string {
+  return buildCachedPng('tip:dry-chalk-wedge-256', HI_TIP_SIZE, (data, size) => {
+    const rand = createPrng(0x23d5a);
+    const nCoarse = makePeriodicGrid(16, rand);
+    const nMed = makePeriodicGrid(32, rand);
+    const nFine = makePeriodicGrid(64, rand);
+    const domes = makeCellularDomeField(128, 40, rand);
+    const half = size * 0.5;
+    const rx = size * 0.44;
+    const ry = size * 0.30;
+    const cos35 = Math.cos((35 * Math.PI) / 180);
+    const sin35 = Math.sin((35 * Math.PI) / 180);
+    const invSize = 1 / size;
+
+    for (let y = 0; y < size; y++) {
+      const dy = y - half + 0.5;
+      const row = y * size * 4;
+      for (let x = 0; x < size; x++) {
+        const dx = x - half + 0.5;
+        const serrate =
+          (samplePeriodic(nCoarse, 16, x * 0.08, y * 0.08) - 0.5) * 0.13 +
+          (samplePeriodic(nMed, 32, x * 0.22, y * 0.22) - 0.5) * 0.08;
+
+        const nx = Math.abs(dx) / (rx * (1.0 + serrate));
+        const ny = Math.abs(dy) / (ry * (1.0 + serrate * 0.9));
+        const rectD = Math.pow(Math.pow(nx, 5.5) + Math.pow(ny, 5.5), 1 / 5.5);
+
+        // 35° angled worn bevel slicing the upper-right (+X, -Y) corner into a distinct wedge
+        const bevelProj = (dx * sin35 - dy * cos35) / (size * 0.24 * (1.0 + serrate * 0.6));
+        const d = Math.max(rectD, bevelProj);
+        if (d >= 1.05) continue;
+
+        const env = 1.0 - smoothstep(0.84, 1.02, d);
+        const dome = sampleFieldBilinear(domes, 128, x * invSize, y * invSize);
+        const chalkDust = samplePeriodic(nFine, 64, x * 0.34, y * 0.34);
+        const drag = samplePeriodic(nMed, 32, x * 0.06, y * 0.24);
+        const mineral = dome * 0.45 + drag * 0.25 + chalkDust * 0.30;
+
+        const rimWear = smoothstep(0.58, 1.0, d) * 0.26;
+        const chalkMask = smoothstep(0.06 + rimWear, 0.32 + rimWear, mineral);
+        const core = (1.0 - smoothstep(0.68, 0.95, d)) * 0.86;
+        const alpha = env * Math.max(core, chalkMask * (0.85 + 0.15 * dome));
+        if (alpha > 0.004) {
+          writeAlphaPixel(data, row + x * 4, alpha);
+        }
+      }
+    }
+  });
+}
+
+/**
+ * Silky Graphite Tip (256x256):
+ * Conical graphite pencil lead worn flat on one diagonal facet — asymmetric
+ * faceted hexagonal-drop silhouette with diagonal graphite striations and toothy rim.
+ */
+export function generateSilkyGraphiteTip(): string {
+  return buildCachedPng('tip:silky-graphite-tip-256', HI_TIP_SIZE, (data, size) => {
+    const rand = createPrng(0x24e6b);
+    const nCoarse = makePeriodicGrid(16, rand);
+    const nMed = makePeriodicGrid(32, rand);
+    const nFine = makePeriodicGrid(64, rand);
+    const half = size * 0.5;
+    const rx = size * 0.43;
+    const ry = size * 0.30;
+
+    for (let y = 0; y < size; y++) {
+      const dy = y - half + 0.5;
+      const row = y * size * 4;
+      for (let x = 0; x < size; x++) {
+        const dx = x - half + 0.5;
+        const tooth =
+          (samplePeriodic(nCoarse, 16, x * 0.09, y * 0.09) - 0.5) * 0.10 +
+          (samplePeriodic(nMed, 32, x * 0.24, y * 0.24) - 0.5) * 0.06;
+
+        const ux = dx / (rx * (1.0 + tooth));
+        const uy = dy / (ry * (1.0 + tooth));
+        if (ux < -1.06 || ux > 1.06 || Math.abs(uy) > 1.15) continue;
+
+        // Asymmetric pencil-lead half-widths: upper side worn to a straight diagonal facet,
+        // lower side fuller rounded graphite belly tapering into a faceted tip at +X
+        let topLimit: number;
+        let botLimit: number;
+        if (ux < -0.20) {
+          const backT = clamp01((-ux - 0.20) / 0.78);
+          const heel = Math.sqrt(Math.max(0, 1.0 - backT * backT * 0.96));
+          topLimit = 0.88 * heel;
+          botLimit = 0.94 * heel;
+        } else {
+          const fwdT = clamp01((ux + 0.20) / 1.16);
+          // Flat worn graphite facet on upper edge (-Y)
+          topLimit = Math.max(0.05, 0.88 * (1.0 - fwdT * 0.93));
+          // Slightly fuller convex lower shoulder (+Y) meeting tip point
+          botLimit = Math.max(0.05, 0.94 * Math.pow(1.0 - fwdT * 0.92, 0.72));
+        }
+
+        const normY = uy < 0 ? -uy / topLimit : uy / botLimit;
+        const endCap = ux > 0.82 ? (ux - 0.82) / 0.16 : ux < -0.84 ? (-ux - 0.84) / 0.15 : 0;
+        const d = Math.max(normY, endCap);
+        if (d >= 1.06) continue;
+
+        const env = 1.0 - smoothstep(0.76, 1.02, d);
+        // Diagonal graphite lead striations
+        const stria = samplePeriodic(nMed, 32, (x * 0.82 - y * 0.57) * 0.08, (x * 0.57 + y * 0.82) * 0.26);
+        const micro = samplePeriodic(nFine, 64, x * 0.38, y * 0.38);
+        const toothMix = 0.72 + 0.18 * stria + 0.10 * micro;
+        const rimBreak = 1.0 - smoothstep(0.65, 1.0, d) * (0.28 * (1.0 - micro));
+        const alpha = env * toothMix * rimBreak;
+        if (alpha > 0.004) {
+          writeAlphaPixel(data, row + x * 4, alpha);
+        }
+      }
+    }
+  });
+}
+
+/**
+ * Clay Strip Planar (256x256):
+ * Sculptural chamfered rectangular clay strip (superellipse p=6.5)
+ * with stepped parallel clay-rib grooves and crisp planar bevel corners.
+ */
+export function generateClayStripPlanarTip(): string {
+  return buildCachedPng('tip:clay-strip-planar-256', HI_TIP_SIZE, (data, size) => {
+    const rand = createPrng(0x25f7c);
+    const nMed = makePeriodicGrid(32, rand);
+    const nFine = makePeriodicGrid(64, rand);
+    const half = size * 0.5;
+    const rx = size * 0.46;
+    const ry = size * 0.27;
+
+    for (let y = 0; y < size; y++) {
+      const dy = y - half + 0.5;
+      const row = y * size * 4;
+      for (let x = 0; x < size; x++) {
+        const dx = x - half + 0.5;
+        const microWarp = (samplePeriodic(nMed, 32, x * 0.12, y * 0.18) - 0.5) * 0.032;
+        const nx = Math.abs(dx) / (rx * (1.0 + microWarp));
+        const ny = Math.abs(dy) / (ry * (1.0 + microWarp));
+
+        // Planar rectangle with organic sculptural corner chamfers
+        const rectD = Math.pow(Math.pow(nx, 6.5) + Math.pow(ny, 6.5), 1 / 6.5);
+        const chamferD = (nx * 0.72 + ny * 0.72) / 1.18;
+        const d = Math.max(rectD, chamferD);
+        if (d >= 1.04) continue;
+
+        const env = 1.0 - smoothstep(0.88, 1.01, d);
+        // Subtle stepped clay-rib grooves across the flat width
+        const ribWave = 0.5 + 0.5 * Math.cos((dy / ry) * Math.PI * 7.0);
+        const clayTooth = samplePeriodic(nFine, 64, x * 0.24, y * 0.42);
+        const surface = 0.84 + 0.10 * ribWave + 0.06 * clayTooth;
+        const alpha = env * surface;
+        if (alpha > 0.004) {
+          writeAlphaPixel(data, row + x * 4, alpha);
+        }
+      }
+    }
+  });
+}
+
+/**
+ * Half-Hard Lost & Found Wedge (256x256):
+ * Signature splash-art asymmetric crescent wedge:
+ * - -Y side: razor-crisp arced blade (1.0 -> 0 over ~3px)
+ * - +Y side: feathers smoothly over 65% height into scalloped soft-bristle waves
+ *   holding >= 0.20 alpha before tapering to 0, so the cursor clearly displays
+ *   the crisp D-edge vs scalloped soft tail live!
+ */
+export function generateHalfHardWedgeTip(): string {
+  return buildCachedPng('tip:half-hard-wedge-256', HI_TIP_SIZE, (data, size) => {
+    const rand = createPrng(0x2608d);
+    const nMed = makePeriodicGrid(32, rand);
+    const nFine = makePeriodicGrid(64, rand);
+    const half = size * 0.5;
+    const rx = size * 0.45;
+    const ry = size * 0.40;
+
+    for (let y = 0; y < size; y++) {
+      const dy = y - half + 0.5;
+      const row = y * size * 4;
+      for (let x = 0; x < size; x++) {
+        const dx = x - half + 0.5;
+        const ux = dx / rx;
+        if (Math.abs(ux) >= 1.02) continue;
+
+        const arch = Math.sqrt(Math.max(0, 1.0 - ux * ux));
+        // Razor-crisp arced blade on -Y side
+        const yTop = -ry * (0.64 * arch + 0.12 * (1.0 - ux * ux));
+
+        // Scalloped soft-bristle waves on +Y side (5 clear organic tufts)
+        const scallop =
+          0.16 * Math.sin(ux * Math.PI * 5.0 + 0.35) +
+          0.08 * Math.cos(ux * Math.PI * 3.0 - 0.4);
+        const yBot = ry * (0.72 * arch * (0.86 + scallop) + 0.08 * arch);
+
+        const span = Math.max(4.0, yBot - yTop);
+        if (dy < yTop - 3.5 || dy > yBot + 4.0) continue;
+
+        // Crisp 3px blade edge on -Y
+        const hardTop = smoothstep(-0.5, 3.0, dy - yTop);
+        // Taper clean corners at left/right tips
+        const xCap = 1.0 - smoothstep(0.90, 1.0, Math.abs(ux));
+
+        // Normalized position from crisp spine (t=0) to scalloped soft bottom (t=1)
+        const t = clamp01((dy - yTop) / span);
+        // Smooth painterly falloff down to 0.23 at the scalloped edge, then clean feather 0.23 -> 0
+        const softRamp = Math.pow(1.0 - t, 1.35) * 0.77 + 0.23;
+        const botFeather = 1.0 - smoothstep(0.86, 1.03, (dy - yTop) / span);
+
+        const bristleStreak = 0.88 + 0.12 * samplePeriodic(nFine, 64, x * 0.42, y * 0.15);
+        const softGrain = 0.92 + 0.08 * samplePeriodic(nMed, 32, x * 0.16, y * 0.16);
+        const alpha = hardTop * xCap * softRamp * botFeather * bristleStreak * softGrain;
+        if (alpha > 0.004) {
+          writeAlphaPixel(data, row + x * 4, alpha);
+        }
+      }
+    }
+  });
+}
+
+/**
+ * Craggy Rock & Cliff Sub-Tip (256x256, 3 variants 0..2):
+ * Fractured angular slate/cliff shard polygons with Voronoi ridge planes,
+ * stepped ledges, and bold >=12px edge facets for instant environment blocking.
+ */
+export function generateCraggyRockSubTip(variant: number): string {
+  const v = ((Math.floor(variant) % 3) + 3) % 3;
+  return buildCachedPng(`tip:craggy-rock-256-v${v}`, HI_TIP_SIZE, (data, size) => {
+    const rand = createPrng(0x2719e + v * 0x1357);
+    const nCoarse = makePeriodicGrid(16, rand);
+    const nMed = makePeriodicGrid(32, rand);
+    const domes = makeCellularDomeField(128, 14 + v * 3, rand);
+    const half = size * 0.5;
+    const invSize = 1 / size;
+
+    // 3 distinct fractured angular cliff silhouettes (polar polygon vertices: angle, radius)
+    const vertexSets: Array<Array<[number, number]>> = [
+      [
+        [-Math.PI, 0.72],
+        [-2.55, 0.92],
+        [-1.95, 0.56],
+        [-1.32, 0.84],
+        [-0.68, 0.62],
+        [-0.12, 0.95],
+        [0.48, 0.70],
+        [1.15, 0.88],
+        [1.82, 0.52],
+        [2.45, 0.82],
+      ],
+      [
+        [-Math.PI, 0.84],
+        [-2.42, 0.54],
+        [-1.78, 0.90],
+        [-1.08, 0.68],
+        [-0.45, 0.94],
+        [0.18, 0.58],
+        [0.86, 0.91],
+        [1.58, 0.64],
+        [2.28, 0.86],
+      ],
+      [
+        [-Math.PI, 0.64],
+        [-2.62, 0.88],
+        [-2.02, 0.74],
+        [-1.44, 0.94],
+        [-0.78, 0.50],
+        [-0.08, 0.88],
+        [0.58, 0.78],
+        [1.26, 0.54],
+        [1.96, 0.92],
+        [2.58, 0.68],
+      ],
+    ];
+    const verts = vertexSets[v];
+    const maxR = size * 0.45;
+    const aspectY = v === 0 ? 0.78 : v === 1 ? 0.86 : 0.74;
+
+    const polyRadiusAt = (ang: number): number => {
+      const n = verts.length;
+      for (let i = 0; i < n; i++) {
+        const a0 = verts[i][0];
+        const r0 = verts[i][1];
+        const a1 = i + 1 < n ? verts[i + 1][0] : verts[0][0] + Math.PI * 2;
+        const r1 = i + 1 < n ? verts[i + 1][1] : verts[0][1];
+        let a = ang;
+        if (a < a0) a += Math.PI * 2;
+        if (a >= a0 && a <= a1) {
+          // Straight polygonal edge interpolation between vertices
+          const t = (a - a0) / Math.max(1e-5, a1 - a0);
+          return r0 + (r1 - r0) * t;
+        }
+      }
+      return verts[0][1];
+    };
+
+    for (let y = 0; y < size; y++) {
+      const dy = (y - half + 0.5) / aspectY;
+      const row = y * size * 4;
+      for (let x = 0; x < size; x++) {
+        const dx = x - half + 0.5;
+        const dist = Math.hypot(dx, dy) / maxR;
+        if (dist > 1.05) continue;
+
+        const ang = Math.atan2(dy, dx);
+        const facetNoise = (samplePeriodic(nCoarse, 16, x * 0.08, y * 0.08) - 0.5) * 0.08;
+        const limit = polyRadiusAt(ang) + facetNoise;
+        if (dist > limit + 0.04) continue;
+
+        const env = 1.0 - smoothstep(limit - 0.045, limit + 0.015, dist);
+        // Stepped angular stone strata & fractured Voronoi planes
+        const voronoi = sampleFieldBilinear(domes, 128, x * invSize, y * invSize);
+        const strata = samplePeriodic(nMed, 32, (x * 0.78 + y * 0.62) * 0.05, (-x * 0.62 + y * 0.78) * 0.16);
+        const ledgeStep = Math.floor(voronoi * 4.0) / 4.0;
+        const rockBody = 0.66 + 0.22 * ledgeStep + 0.12 * strata;
+        // Occasional sharp crevice bite near outer rim
+        const crack = smoothstep(0.12, 0.28, voronoi + (1.0 - dist / Math.max(0.1, limit)) * 0.45);
+        const alpha = env * rockBody * (0.55 + 0.45 * crack);
+        if (alpha > 0.004) {
+          writeAlphaPixel(data, row + x * 4, alpha);
+        }
+      }
+    }
+  });
+}
+
+/**
+ * Solar Mist & Eclipse Cloud Sub-Tip (256x256, 3 variants 0..2):
+ * Multi-lobed billowing cumulus/smoke puffs (6-7 asymmetric overlapping fBm lobes)
+ * with silky volumetric core and distinctly lobed perimeter holding >= 0.18 alpha
+ * before feathering smoothly to 0 so the cursor shows a crisp cloud/mist silhouette.
+ */
+export function generateSolarMistCloudSubTip(variant: number): string {
+  const v = ((Math.floor(variant) % 3) + 3) % 3;
+  return buildCachedPng(`tip:solar-mist-cloud-256-v${v}`, HI_TIP_SIZE, (data, size) => {
+    const rand = createPrng(0x282af + v * 0x2468);
+    const nCoarse = makePeriodicGrid(16, rand);
+    const nMed = makePeriodicGrid(32, rand);
+    const half = size * 0.5;
+
+    // 6-7 asymmetric billowing cloud lobes per variant (strongly non-circular cumulus cluster)
+    const lobeConfigs: Array<Array<{ cx: number; cy: number; rx: number; ry: number; w: number }>> = [
+      [
+        { cx: -0.42, cy: 0.14, rx: 0.36, ry: 0.26, w: 0.82 },
+        { cx: -0.14, cy: -0.22, rx: 0.34, ry: 0.30, w: 0.95 },
+        { cx: 0.24, cy: -0.10, rx: 0.38, ry: 0.28, w: 0.90 },
+        { cx: 0.52, cy: 0.16, rx: 0.30, ry: 0.22, w: 0.78 },
+        { cx: 0.04, cy: 0.22, rx: 0.42, ry: 0.24, w: 0.88 },
+        { cx: -0.56, cy: -0.06, rx: 0.24, ry: 0.20, w: 0.72 },
+      ],
+      [
+        { cx: -0.48, cy: -0.16, rx: 0.32, ry: 0.24, w: 0.80 },
+        { cx: -0.06, cy: -0.28, rx: 0.36, ry: 0.28, w: 0.94 },
+        { cx: 0.36, cy: -0.18, rx: 0.30, ry: 0.26, w: 0.84 },
+        { cx: 0.46, cy: 0.20, rx: 0.34, ry: 0.22, w: 0.82 },
+        { cx: -0.20, cy: 0.20, rx: 0.38, ry: 0.25, w: 0.90 },
+        { cx: 0.12, cy: 0.04, rx: 0.32, ry: 0.28, w: 0.96 },
+      ],
+      [
+        { cx: -0.46, cy: 0.20, rx: 0.34, ry: 0.24, w: 0.84 },
+        { cx: -0.24, cy: -0.18, rx: 0.30, ry: 0.28, w: 0.88 },
+        { cx: 0.14, cy: -0.24, rx: 0.38, ry: 0.26, w: 0.92 },
+        { cx: 0.50, cy: -0.02, rx: 0.30, ry: 0.24, w: 0.80 },
+        { cx: 0.26, cy: 0.24, rx: 0.34, ry: 0.22, w: 0.82 },
+        { cx: -0.02, cy: 0.10, rx: 0.34, ry: 0.26, w: 0.94 },
+      ],
+    ];
+    const lobes = lobeConfigs[v];
+    const radScale = size * 0.46;
+
+    for (let y = 0; y < size; y++) {
+      const ny = (y - half + 0.5) / radScale;
+      const row = y * size * 4;
+      for (let x = 0; x < size; x++) {
+        const nx = (x - half + 0.5) / radScale;
+        // Domain-warped fBm billows
+        const w1 = samplePeriodic(nCoarse, 16, x * 0.045, y * 0.045) - 0.5;
+        const w2 = samplePeriodic(nMed, 32, x * 0.10, y * 0.10) - 0.5;
+        const wx = nx + w1 * 0.14 + w2 * 0.05;
+        const wy = ny + w2 * 0.12 - w1 * 0.06;
+
+        let minD = 99;
+        let peakVal = 0;
+        for (let i = 0; i < lobes.length; i++) {
+          const lb = lobes[i];
+          const d = Math.hypot((wx - lb.cx) / lb.rx, (wy - lb.cy) / lb.ry);
+          if (d < minD) minD = d;
+          if (d < 1.06) {
+            // Silky volumetric puff: soft core + sculpted perimeter holding >=0.22 before outer feather
+            const coreGlow = Math.exp(-d * d * 2.1) * 0.72;
+            const puffSkirt = (1.0 - smoothstep(0.76, 1.03, d)) * 0.28;
+            const vLobe = (coreGlow + puffSkirt) * lb.w;
+            if (vLobe > peakVal) peakVal = vLobe;
+          }
+        }
+        if (peakVal <= 0.004 || minD >= 1.06) continue;
+
+        const wispNoise = 0.84 + 0.16 * (0.65 * (w1 + 0.5) + 0.35 * (w2 + 0.5));
+        const alpha = clamp01(peakVal * wispNoise);
+        if (alpha > 0.004) {
+          writeAlphaPixel(data, row + x * 4, alpha);
+        }
+      }
+    }
+  });
+}
+
+/**
+ * Ember & Dust Spatter Sub-Tip (256x256, 3 variants 0..2):
+ * Organic paint-flick constellations: 6 chunky anchor drops (13-24px diameter,
+ * guaranteed >= 6 texels at 128^2) + directional flick tails + fine satellite droplets.
+ */
+export function generateEmberSpatterSubTip(variant: number): string {
+  const v = ((Math.floor(variant) % 3) + 3) % 3;
+  return buildCachedPng(`tip:ember-spatter-256-v${v}`, HI_TIP_SIZE, (data, size) => {
+    const rand = createPrng(0x293b0 + v * 0x3579);
+    const nMed = makePeriodicGrid(32, rand);
+    const half = size * 0.5;
+
+    interface SpatterDrop {
+      cx: number;
+      cy: number;
+      rx: number;
+      ry: number;
+      rot: number;
+      alpha: number;
+    }
+    const drops: SpatterDrop[] = [];
+
+    // 6 chunky anchor drops per variant (radius 6.8..11.8px -> 13.6..23.6px diameter!)
+    const anchorSets: Array<Array<[number, number, number, number, number]>> = [
+      [
+        [-0.36, -0.28, 10.8, 8.6, 0.32],
+        [0.12, -0.34, 8.2, 6.8, -0.45],
+        [0.44, -0.06, 11.4, 8.2, 0.18],
+        [-0.08, 0.08, 9.6, 8.4, -0.25],
+        [-0.44, 0.30, 8.0, 6.8, 0.62],
+        [0.26, 0.36, 9.2, 7.2, -0.38],
+      ],
+      [
+        [-0.42, -0.12, 10.2, 7.8, -0.28],
+        [-0.04, -0.38, 11.2, 8.4, 0.42],
+        [0.38, -0.24, 8.4, 7.0, 0.15],
+        [0.14, 0.12, 10.0, 8.2, -0.52],
+        [-0.24, 0.38, 8.8, 7.2, 0.24],
+        [0.46, 0.28, 7.8, 6.8, -0.18],
+      ],
+      [
+        [-0.28, -0.36, 9.8, 7.6, 0.50],
+        [0.24, -0.28, 11.0, 8.6, -0.22],
+        [-0.46, 0.06, 8.6, 7.0, 0.12],
+        [0.02, -0.02, 9.4, 7.8, -0.44],
+        [0.42, 0.14, 8.2, 6.8, 0.36],
+        [-0.12, 0.38, 10.4, 8.0, -0.30],
+      ],
+    ];
+    const span = size * 0.43;
+    const anchors = anchorSets[v];
+    for (let i = 0; i < anchors.length; i++) {
+      const [ax, ay, rx, ry, rot] = anchors[i];
+      const cx = half + ax * span;
+      const cy = half + ay * span;
+      drops.push({ cx, cy, rx, ry, rot, alpha: 0.90 + rand() * 0.10 });
+      // Add elongated directional flick tail on first 3 anchor drops
+      if (i < 3) {
+        const tailDir = rot + (rand() - 0.5) * 0.3;
+        drops.push({
+          cx: cx + Math.cos(tailDir) * (rx * 1.15),
+          cy: cy + Math.sin(tailDir) * (rx * 1.15),
+          rx: rx * 0.95,
+          ry: ry * 0.42,
+          rot: tailDir,
+          alpha: 0.78 + rand() * 0.16,
+        });
+      }
+    }
+
+    // 16 organic satellite droplets for lively spatter density
+    for (let i = 0; i < 16; i++) {
+      const ang = rand() * Math.PI * 2;
+      const dist = (0.14 + Math.sqrt(rand()) * 0.78) * span;
+      const r = 2.6 + rand() * 3.8;
+      drops.push({
+        cx: half + Math.cos(ang) * dist,
+        cy: half + Math.sin(ang) * dist,
+        rx: r * (0.9 + rand() * 0.45),
+        ry: r * (0.75 + rand() * 0.3),
+        rot: rand() * Math.PI,
+        alpha: 0.56 + rand() * 0.38,
+      });
+    }
+
+    for (let y = 0; y < size; y++) {
+      const row = y * size * 4;
+      for (let x = 0; x < size; x++) {
+        let accum = 0;
+        for (let i = 0; i < drops.length; i++) {
+          const dr = drops[i];
+          const dx = x - dr.cx;
+          const dy = y - dr.cy;
+          const bound = Math.max(dr.rx, dr.ry) * 1.25;
+          if (Math.abs(dx) > bound || Math.abs(dy) > bound) continue;
+          const cs = Math.cos(dr.rot);
+          const sn = Math.sin(dr.rot);
+          const lx = (dx * cs + dy * sn) / dr.rx;
+          const ly = (-dx * sn + dy * cs) / dr.ry;
+          const d = Math.hypot(lx, ly);
+          if (d < 1.12) {
+            const wobble = (samplePeriodic(nMed, 32, x * 0.25, y * 0.25) - 0.5) * 0.18;
+            const a = (1.0 - smoothstep(0.62 + wobble, 1.02 + wobble, d)) * dr.alpha;
+            if (a > accum) accum = a;
+          }
+        }
+        if (accum > 0.004) {
+          writeAlphaPixel(data, row + x * 4, accum);
+        }
+      }
+    }
+  });
+}
+
+/**
+ * Velvet Airbrush (256x256):
+ * Soft-feathered 5-lobe velvet/cotton puff — Gaussian smooth core for zero-ring
+ * glazing + asymmetric scalloped 5-lobe perimeter holding 0.19-0.28 alpha before
+ * feathering softly to 0, guaranteeing a distinctive scalloped puff cursor (NOT a circle!).
+ */
+export function generateVelvetAirbrushTip(): string {
+  return buildCachedPng('tip:velvet-airbrush-256', HI_TIP_SIZE, (data, size) => {
+    const rand = createPrng(0x2a4c1);
+    const nCoarse = makePeriodicGrid(16, rand);
+    const nFine = makePeriodicGrid(64, rand);
+    const half = size * 0.5;
+    const baseR = size * 0.45;
+
+    for (let y = 0; y < size; y++) {
+      const dy = y - half + 0.5;
+      const row = y * size * 4;
+      for (let x = 0; x < size; x++) {
+        const dx = x - half + 0.5;
+        const dist = Math.hypot(dx, dy) / baseR;
+        if (dist >= 1.06) continue;
+
+        const ang = Math.atan2(dy, dx);
+        // Sculpted 5-lobe asymmetric velvet cotton puff silhouette
+        const lobeR =
+          0.74 +
+          0.165 * Math.sin(ang * 5 + 0.45) +
+          0.075 * Math.cos(ang * 3 - 0.85) +
+          0.055 * Math.sin(ang * 2 + 1.15);
+        const softWarp = (samplePeriodic(nCoarse, 16, x * 0.05, y * 0.05) - 0.5) * 0.07;
+        const effR = lobeR + softWarp;
+        const nd = dist / Math.max(0.2, effR);
+        if (nd >= 1.05) continue;
+
+        // Silky Gaussian core (zero banding) + soft scalloped velvet skirt >= 0.21 before outer fade
+        const core = Math.exp(-nd * nd * 2.55) * 0.76;
+        const velvetSkirt = (1.0 - smoothstep(0.80, 1.03, nd)) * 0.24;
+        const microGrain = 0.94 + 0.06 * samplePeriodic(nFine, 64, x * 0.35, y * 0.35);
+        const alpha = clamp01((core + velvetSkirt) * microGrain);
+        if (alpha > 0.004) {
+          writeAlphaPixel(data, row + x * 4, alpha);
+        }
+      }
+    }
+  });
+}
+
+/**
+ * Feathered Wing Mop (256x256):
+ * Fanned goat-hair feather plume — narrow rounded heel on -X fanning toward +X
+ * into 8 distinct soft tapered quill wisps for feathery hair/wing softening.
+ */
+export function generateFeatheredWingMopTip(): string {
+  return buildCachedPng('tip:feathered-wing-mop-256', HI_TIP_SIZE, (data, size) => {
+    const rand = createPrng(0x2b5d2);
+    const nFine = makePeriodicGrid(64, rand);
+    const half = size * 0.5;
+    // Pivot ferrule sits on the left (-X) so wisps fan gracefully across +X
+    const pivotX = half - size * 0.38;
+    const pivotY = half;
+    const maxLen = size * 0.82;
+
+    // 8 fanned quill wisps spanning -42° .. +42° with varied natural feather lengths
+    const wisps = [
+      { ang: -0.74, len: 0.76, halfAng: 0.062, str: 0.78 },
+      { ang: -0.52, len: 0.88, halfAng: 0.066, str: 0.86 },
+      { ang: -0.31, len: 0.96, halfAng: 0.068, str: 0.92 },
+      { ang: -0.11, len: 1.00, halfAng: 0.072, str: 0.96 },
+      { ang: 0.10, len: 0.99, halfAng: 0.070, str: 0.95 },
+      { ang: 0.30, len: 0.94, halfAng: 0.068, str: 0.90 },
+      { ang: 0.51, len: 0.85, halfAng: 0.064, str: 0.84 },
+      { ang: 0.73, len: 0.74, halfAng: 0.060, str: 0.76 },
+    ];
+
+    for (let y = 0; y < size; y++) {
+      const dy = y - pivotY + 0.5;
+      const row = y * size * 4;
+      for (let x = 0; x < size; x++) {
+        const dx = x - pivotX + 0.5;
+        const r = Math.hypot(dx, dy);
+        const nr = r / maxLen;
+        if (nr > 1.04) continue;
+
+        let accum = 0;
+        // Soft rounded ferrule heel binding the quill bases near pivotX
+        const heelD = Math.hypot((dx - 16) / 28, dy / 22);
+        if (heelD < 1.05) {
+          accum = Math.max(accum, (1.0 - smoothstep(0.55, 1.02, heelD)) * 0.86);
+        }
+
+        if (dx > -10) {
+          const ang = Math.atan2(dy, dx);
+          for (let i = 0; i < wisps.length; i++) {
+            const w = wisps[i];
+            const da = Math.abs(ang - w.ang);
+            // Taper angular width smoothly toward the feather tip so valleys separate cleanly
+            const lenT = clamp01(nr / w.len);
+            const localAngW = w.halfAng * (1.15 - 0.55 * lenT);
+            if (da > localAngW * 1.35 || nr > w.len * 1.03) continue;
+
+            const radialEnv = smoothstep(0.04, 0.16, nr) * (1.0 - smoothstep(w.len * 0.58, w.len * 1.02, nr));
+            const angEnv = 1.0 - smoothstep(localAngW * 0.42, localAngW * 1.25, da);
+            // Keep feathered quill silhouette >= 0.24 before soft tip taper
+            const plumeVal = radialEnv * angEnv * w.str;
+            if (plumeVal > accum) accum = plumeVal;
+          }
+        }
+
+        if (accum > 0.004) {
+          const silky = 0.88 + 0.12 * samplePeriodic(nFine, 64, x * 0.24, y * 0.45);
+          writeAlphaPixel(data, row + x * 4, clamp01(accum * silky));
+        }
+      }
+    }
+  });
+}
+
+/**
+ * Gilded Trowel Knife (256x256):
+ * Classical diamond-pointed painting trowel blade oriented along +X
+ * (rounded heel tang on -X, beveled widest shoulders at -0.22X, crisp diamond point on +X)
+ * with subtle steel-scrape edge ridges for sculptural metallic impasto.
+ */
+export function generateGildedTrowelKnifeTip(): string {
+  return buildCachedPng('tip:gilded-trowel-knife-256', HI_TIP_SIZE, (data, size) => {
+    const rand = createPrng(0x2c6e3);
+    const nFine = makePeriodicGrid(64, rand);
+    const half = size * 0.5;
+    const scaleX = size * 0.46;
+    const scaleY = size * 0.34;
+    const shoulderX = -0.24;
+
+    for (let y = 0; y < size; y++) {
+      const dy = y - half + 0.5;
+      const uy = Math.abs(dy) / scaleY;
+      const row = y * size * 4;
+      for (let x = 0; x < size; x++) {
+        const dx = x - half + 0.5;
+        const ux = dx / scaleX;
+        if (ux < -0.92 || ux > 1.02) continue;
+
+        let halfW: number;
+        if (ux < shoulderX) {
+          // Back beveled trowel heel tapering from shoulder (-0.24) to tang (-0.88)
+          const t = clamp01((shoulderX - ux) / (shoulderX - -0.88));
+          halfW = 0.20 + 0.80 * Math.pow(1.0 - t, 0.82);
+        } else {
+          // Crisp straight-to-slightly-convex diamond taper to sharp point (+0.96)
+          const t = clamp01((ux - shoulderX) / (0.96 - shoulderX));
+          halfW = Math.pow(1.0 - t, 1.08);
+        }
+
+        const effectiveW = Math.max(0.022, halfW);
+        const normY = uy / effectiveW;
+        if (normY >= 1.15) continue;
+
+        const aaBand = Math.max(0.045, 2.0 / Math.max(3.0, effectiveW * scaleY));
+        const yEnv = 1.0 - smoothstep(1.0 - aaBand, 1.0 + aaBand * 0.25, normY);
+        const backCap = ux < -0.82 ? smoothstep(-0.90, -0.82, ux) : 1.0;
+        const frontCap = ux > 0.90 ? 1.0 - smoothstep(0.90, 0.98, ux) : 1.0;
+
+        // Subtle steel-scrape edge ridge & loaded paint bead along beveled rim
+        const edgeRidge = 0.88 + 0.12 * smoothstep(0.55, 0.94, normY);
+        const microSteel = 0.94 + 0.06 * samplePeriodic(nFine, 64, x * 0.18, y * 0.55);
+        const alpha = yEnv * backCap * frontCap * edgeRidge * microSteel;
+        if (alpha > 0.004) {
+          writeAlphaPixel(data, row + x * 4, alpha);
+        }
+      }
+    }
+  });
+}
+
+/**
+ * Tortillon Blending Stump (256x256):
+ * Tapered rolled paper blending stump oriented at -35° inside the 256^2 frame,
+ * with fibrous beveled tip, faint spiral wrap creases, and velvety dry-paper tooth.
+ */
+export function generateTortillonStumpTip(): string {
+  return buildCachedPng('tip:tortillon-stump-256', HI_TIP_SIZE, (data, size) => {
+    const rand = createPrng(0x2d7f4);
+    const nMed = makePeriodicGrid(32, rand);
+    const nFine = makePeriodicGrid(64, rand);
+    const half = size * 0.5;
+    const rad = (-35 * Math.PI) / 180;
+    const cs = Math.cos(rad);
+    const sn = Math.sin(rad);
+    const lenScale = size * 0.45;
+    const widScale = size * 0.22;
+
+    for (let y = 0; y < size; y++) {
+      const dy = y - half + 0.5;
+      const row = y * size * 4;
+      for (let x = 0; x < size; x++) {
+        const dx = x - half + 0.5;
+        // Transform into stump-local space (rotated -35°)
+        const lx = (dx * cs + dy * sn) / lenScale;
+        const ly = (-dx * sn + dy * cs) / widScale;
+        if (lx < -0.96 || lx > 1.00 || Math.abs(ly) > 1.25) continue;
+
+        const paperEdge = (samplePeriodic(nMed, 32, x * 0.18, y * 0.18) - 0.5) * 0.08;
+        let halfW: number;
+        if (lx < 0.05) {
+          // Rolled cylindrical paper body on back half (-0.88 .. +0.05)
+          const backCap = lx < -0.72 ? Math.sqrt(Math.max(0.05, 1.0 - Math.pow((-lx - 0.72) / 0.20, 2))) : 1.0;
+          halfW = (0.94 + 0.06 * lx) * backCap;
+        } else {
+          // Tapered conical paper stump point (+0.05 .. +0.94) with slight asymmetric worn tip
+          const t = clamp01((lx - 0.05) / 0.89);
+          halfW = Math.max(0.08, 0.94 * (1.0 - t * 0.86));
+        }
+
+        const normY = Math.abs(ly) / (halfW * (1.0 + paperEdge));
+        const backEnv = lx < -0.82 ? smoothstep(-0.92, -0.82, lx) : 1.0;
+        // Angled worn bevel right at the blending tip
+        const tipBevel = 1.0 - smoothstep(0.84, 0.96, lx + ly * 0.14);
+        const sideEnv = 1.0 - smoothstep(0.76, 1.04, normY);
+        const env = sideEnv * backEnv * tipBevel;
+        if (env <= 0.004) continue;
+
+        // Subtle rolled-paper spiral wrap creases + fibrous cotton grain
+        const spiral = 0.5 + 0.5 * Math.sin((lx * 9.5 + ly * 2.2) * Math.PI);
+        const fiber = samplePeriodic(nFine, 64, x * 0.34, y * 0.34);
+        const body = 0.78 + 0.09 * spiral + 0.13 * fiber;
+        writeAlphaPixel(data, row + x * 4, env * body);
+      }
+    }
+  });
+}
+
+// =============================================================================
+// v6 STUDIO PRO PROCEDURAL BRUSH TIPS (256x256)
+// Dedicated Chalk Suite, Ultra-Realistic Pencil Suite & Old Master Painterly Suite
+// =============================================================================
+
+/**
+ * Dusty Sidewalk Chalk Slab Sub-Tip (256x256, 3 variants 0..2):
+ * Porous snapped calcium-chalk bar with fractured mineral facets, recessed air pockets,
+ * and 3 chunky satellite chalk crumbs so the brush feels genuinely powdery & dry.
+ */
+export function generateDustySidewalkChalkSubTip(variant: number): string {
+  const v = ((Math.floor(variant) % 3) + 3) % 3;
+  return buildCachedPng(`tip:dusty-sidewalk-chalk-256-v${v}`, HI_TIP_SIZE, (data, size) => {
+    const rand = createPrng(0x31a01 + v * 0x1729);
+    const domes = makeCellularDomeField(128, 22 + v * 4, rand);
+    const nMed = makePeriodicGrid(32, rand);
+    const nFine = makePeriodicGrid(64, rand);
+    const half = size * 0.5;
+    const invSize = 1 / size;
+    const angleRad = ((-22 + v * 9) * Math.PI) / 180;
+    const cs = Math.cos(angleRad);
+    const sn = Math.sin(angleRad);
+    const rx = size * 0.43;
+    const ry = size * (0.24 + v * 0.018);
+
+    const crumbs: Array<[number, number, number, number]> = [
+      [0.36, -0.34, 8.6, 6.8],
+      [-0.38, 0.34, 9.2, 6.6],
+      [0.44, 0.30, 7.6, 6.4],
+    ];
+
+    for (let y = 0; y < size; y++) {
+      const dy = y - half + 0.5;
+      const row = y * size * 4;
+      for (let x = 0; x < size; x++) {
+        const dx = x - half + 0.5;
+        const lx = (dx * cs + dy * sn) / rx;
+        const ly = (-dx * sn + dy * cs) / ry;
+
+        const chip = (samplePeriodic(nMed, 32, x * 0.14, y * 0.14) - 0.5) * 0.22;
+        const bite = (samplePeriodic(nFine, 64, x * 0.28, y * 0.28) - 0.5) * 0.10;
+        const boxD = Math.pow(Math.pow(Math.abs(lx), 3.6) + Math.pow(Math.abs(ly), 3.6), 1 / 3.6);
+        let alpha = 0;
+        if (boxD < 1.18) {
+          const env = 1.0 - smoothstep(0.76 + chip + bite, 1.02 + chip, boxD);
+          const pore = sampleFieldBilinear(domes, 128, x * invSize, y * invSize);
+          const chalkGrain = samplePeriodic(nFine, 64, x * 0.38, y * 0.38);
+          // Internal mineral air cavities & dry chalky edge crumble
+          const cavity = smoothstep(0.14, 0.44, pore * 0.72 + chalkGrain * 0.28);
+          const coreKeep = smoothstep(0.95, 0.35, boxD) * 0.36;
+          alpha = env * clamp01(coreKeep + (1.0 - coreKeep) * cavity) * (0.76 + 0.24 * chalkGrain);
+        }
+
+        // Chunky satellite chalk crumbs (diameter >= 12px so SDF cursor preserves them)
+        for (let i = 0; i < crumbs.length; i++) {
+          const [cxN, cyN, crx, cry] = crumbs[i];
+          const cx = half + (cxN * (v === 1 ? -1 : 1)) * size * 0.92;
+          const cy = half + (cyN * (v === 2 ? -1 : 1)) * size * 0.92;
+          const cd = Math.hypot((x - cx) / crx, (y - cy) / cry);
+          if (cd < 1.15) {
+            const cWob = (samplePeriodic(nFine, 64, x * 0.32, y * 0.32) - 0.5) * 0.2;
+            const ca = (1.0 - smoothstep(0.55 + cWob, 1.02 + cWob, cd)) * 0.86;
+            if (ca > alpha) alpha = ca;
+          }
+        }
+
+        if (alpha > 0.004) {
+          writeAlphaPixel(data, row + x * 4, clamp01(alpha));
+        }
+      }
+    }
+  });
+}
+
+/**
+ * Compressed Artist Pastel Chalk Tip (256x256):
+ * Worn cylindrical artist pastel nub with beveled wear facet, velvety dense center,
+ * and porous powdery rim for rich compressed chalk & woven-canvas oil pastel strokes.
+ */
+export function generateCompressedPastelTip(): string {
+  return buildCachedPng('tip:compressed-pastel-256', HI_TIP_SIZE, (data, size) => {
+    const rand = createPrng(0x32b12);
+    const domes = makeCellularDomeField(128, 26, rand);
+    const nMed = makePeriodicGrid(32, rand);
+    const nFine = makePeriodicGrid(64, rand);
+    const half = size * 0.5;
+    const invSize = 1 / size;
+    const rad = (-26 * Math.PI) / 180;
+    const cs = Math.cos(rad);
+    const sn = Math.sin(rad);
+    const rx = size * 0.44;
+    const ry = size * 0.28;
+
+    for (let y = 0; y < size; y++) {
+      const dy = y - half + 0.5;
+      const row = y * size * 4;
+      for (let x = 0; x < size; x++) {
+        const dx = x - half + 0.5;
+        const lx = (dx * cs + dy * sn) / rx;
+        const ly = (-dx * sn + dy * cs) / ry;
+
+        // Asymmetric worn flat facet along +ly edge + rounded cylinder heel along -ly
+        const flatCut = ly > 0.48 ? (ly - 0.48) * 1.45 : 0;
+        const d = Math.hypot(lx, ly + flatCut * 0.55);
+        if (d > 1.16) continue;
+
+        const edgeChip = (samplePeriodic(nMed, 32, x * 0.16, y * 0.16) - 0.5) * 0.14;
+        const env = 1.0 - smoothstep(0.76 + edgeChip, 1.02 + edgeChip, d);
+        const pore = sampleFieldBilinear(domes, 128, x * invSize, y * invSize);
+        const micro = samplePeriodic(nFine, 64, x * 0.34, y * 0.34);
+        const velvetyBody = 0.72 + 0.18 * pore + 0.10 * micro;
+        const edgeBreak = smoothstep(0.10, 0.36, pore + (1.0 - d) * 0.55);
+        const alpha = env * velvetyBody * (0.58 + 0.42 * edgeBreak);
+        if (alpha > 0.004) {
+          writeAlphaPixel(data, row + x * 4, clamp01(alpha));
+        }
+      }
+    }
+  });
+}
+
+/**
+ * Square Conté Chalk Stick Tip (256x256):
+ * Crisp chamfered architectural square Conté/chalk block rotated -16° with subtle notched
+ * mineral corners and dry internal grain — sharp angular lines upright, wide planes on tilt.
+ */
+export function generateSquareConteChalkTip(): string {
+  return buildCachedPng('tip:square-conte-chalk-256', HI_TIP_SIZE, (data, size) => {
+    const rand = createPrng(0x33c23);
+    const domes = makeCellularDomeField(128, 28, rand);
+    const nMed = makePeriodicGrid(32, rand);
+    const nFine = makePeriodicGrid(64, rand);
+    const half = size * 0.5;
+    const invSize = 1 / size;
+    const rad = (-16 * Math.PI) / 180;
+    const cs = Math.cos(rad);
+    const sn = Math.sin(rad);
+    const hx = size * 0.36;
+    const hy = size * 0.31;
+
+    for (let y = 0; y < size; y++) {
+      const dy = y - half + 0.5;
+      const row = y * size * 4;
+      for (let x = 0; x < size; x++) {
+        const dx = x - half + 0.5;
+        const lx = Math.abs(dx * cs + dy * sn) / hx;
+        const ly = Math.abs(-dx * sn + dy * cs) / hy;
+
+        // Sharp chamfered square SDF: max(lx, ly) with subtle beveled corner cut
+        const sq = Math.max(lx, ly);
+        const chamfer = (lx + ly) * 0.56;
+        const d = Math.max(sq, chamfer);
+        if (d > 1.12) continue;
+
+        const notch = (samplePeriodic(nMed, 32, x * 0.18, y * 0.18) - 0.5) * 0.08;
+        const env = 1.0 - smoothstep(0.90 + notch, 1.02 + notch, d);
+        const pore = sampleFieldBilinear(domes, 128, x * invSize, y * invSize);
+        const grit = samplePeriodic(nFine, 64, x * 0.36, y * 0.36);
+        // Slightly denser along crisp leading edges where the Conté corner bites paper
+        const rimPress = 0.82 + 0.18 * smoothstep(0.60, 0.92, d);
+        const texture = 0.68 + 0.20 * pore + 0.12 * grit;
+        const alpha = env * rimPress * texture;
+        if (alpha > 0.004) {
+          writeAlphaPixel(data, row + x * 4, clamp01(alpha));
+        }
+      }
+    }
+  });
+}
+
+/**
+ * Broad Chalk Lay-in Sub-Tip (256x256, 3 variants 0..2):
+ * Wide broken-edge atmospheric chalk lay-in slab with horizontal fractured striations
+ * for sweeping tonal planes and chiaroscuro underlays.
+ */
+export function generateBroadChalkLayinSubTip(variant: number): string {
+  const v = ((Math.floor(variant) % 3) + 3) % 3;
+  return buildCachedPng(`tip:broad-chalk-layin-256-v${v}`, HI_TIP_SIZE, (data, size) => {
+    const rand = createPrng(0x34d34 + v * 0x1931);
+    const domes = makeCellularDomeField(128, 24 + v * 3, rand);
+    const nCoarse = makePeriodicGrid(16, rand);
+    const nFine = makePeriodicGrid(64, rand);
+    const half = size * 0.5;
+    const invSize = 1 / size;
+    const rx = size * 0.46;
+    const ry = size * 0.21;
+
+    for (let y = 0; y < size; y++) {
+      const dy = y - half + 0.5;
+      const uy = dy / ry;
+      if (Math.abs(uy) > 1.24) continue;
+      const row = y * size * 4;
+      for (let x = 0; x < size; x++) {
+        const dx = x - half + 0.5;
+        const ux = dx / rx;
+        if (Math.abs(ux) > 1.08) continue;
+
+        const waveY = (samplePeriodic(nCoarse, 16, x * 0.08 + v * 3.1, y * 0.12) - 0.5) * 0.28;
+        const barD = Math.pow(Math.pow(Math.abs(ux), 4.2) + Math.pow(Math.abs(uy + waveY), 3.0), 1 / 3.4);
+        if (barD > 1.12) continue;
+
+        const env = 1.0 - smoothstep(0.76, 1.02, barD);
+        // Broken dry chalk ridges along the wide slab face
+        const striation = 0.5 + 0.5 * Math.sin((uy * 3.8 + waveY * 2.4 + v * 1.1) * Math.PI);
+        const pore = sampleFieldBilinear(domes, 128, x * invSize, y * invSize);
+        const dust = samplePeriodic(nFine, 64, x * 0.34, y * 0.26);
+        const brokenBody = 0.52 + 0.24 * striation + 0.16 * pore + 0.08 * dust;
+        const alpha = env * brokenBody;
+        if (alpha > 0.004) {
+          writeAlphaPixel(data, row + x * 4, clamp01(alpha));
+        }
+      }
+    }
+  });
+}
+
+/**
+ * Chamois Leather Chalk Blender Pad (256x256):
+ * Asymmetric pinched-teardrop folded chamois/suede pad with soft velvet nap pores —
+ * unmistakably distinct from a tortillon or circle, tailored for tooth-preserving chalk blending.
+ */
+export function generateChamoisChalkBlenderTip(): string {
+  return buildCachedPng('tip:chamois-chalk-blender-256', HI_TIP_SIZE, (data, size) => {
+    const rand = createPrng(0x35e45);
+    const nMed = makePeriodicGrid(32, rand);
+    const nFine = makePeriodicGrid(64, rand);
+    const half = size * 0.5;
+    const rad = (-28 * Math.PI) / 180;
+    const cs = Math.cos(rad);
+    const sn = Math.sin(rad);
+    const rx = size * 0.44;
+    const ry = size * 0.29;
+
+    for (let y = 0; y < size; y++) {
+      const dy = y - half + 0.5;
+      const row = y * size * 4;
+      for (let x = 0; x < size; x++) {
+        const dx = x - half + 0.5;
+        const lx = (dx * cs + dy * sn) / rx;
+        const ly = (-dx * sn + dy * cs) / ry;
+
+        // Pinched suede fold: wider plump cushion on -lx, tapered pinched crease toward +lx
+        const pinch = 1.0 - clamp01((lx + 0.25) / 1.25) * 0.48;
+        const creaseIndent = lx > 0.1 ? Math.exp(-Math.pow(ly * 3.2, 2)) * (lx - 0.1) * 0.18 : 0;
+        const d = Math.hypot(lx, ly / Math.max(0.32, pinch)) + creaseIndent;
+        if (d > 1.08) continue;
+
+        const foldWob = (samplePeriodic(nMed, 32, x * 0.12, y * 0.12) - 0.5) * 0.08;
+        const nd = d + foldWob;
+        if (nd > 1.04) continue;
+
+        // Soft velvety core + suede skirt holding >= 0.24 alpha for crisp SDF cursor silhouette
+        const core = Math.exp(-nd * nd * 1.9) * 0.72;
+        const skirt = (1.0 - smoothstep(0.76, 1.02, nd)) * 0.28;
+        const suedeNap = 0.84 + 0.16 * samplePeriodic(nFine, 64, x * 0.36, y * 0.36);
+        const alpha = clamp01((core + skirt) * suedeNap);
+        if (alpha > 0.004) {
+          writeAlphaPixel(data, row + x * 4, alpha);
+        }
+      }
+    }
+  });
+}
+
+/**
+ * Mechanical Drafting 0.3mm Polymer-Graphite Lead Tip (256x256):
+ * Compact crystalline micro-faceted graphite nib with subtle beveled chisel wear —
+ * precision razor-clean drafting lines with authentic micro-tooth (non-circular faceted core).
+ */
+export function generateMechanicalLead03Tip(): string {
+  return buildCachedPng('tip:mechanical-lead-03-256', HI_TIP_SIZE, (data, size) => {
+    const rand = createPrng(0x36f56);
+    const nMed = makePeriodicGrid(32, rand);
+    const nFine = makePeriodicGrid(64, rand);
+    const half = size * 0.5;
+    const rad = (-32 * Math.PI) / 180;
+    const cs = Math.cos(rad);
+    const sn = Math.sin(rad);
+    const rx = size * 0.42;
+    const ry = size * 0.30;
+
+    for (let y = 0; y < size; y++) {
+      const dy = y - half + 0.5;
+      const row = y * size * 4;
+      for (let x = 0; x < size; x++) {
+        const dx = x - half + 0.5;
+        const lx = (dx * cs + dy * sn) / rx;
+        const ly = (-dx * sn + dy * cs) / ry;
+        const dist = Math.hypot(lx, ly);
+        if (dist > 1.08) continue;
+
+        const ang = Math.atan2(ly, lx);
+        // Subtle 5-facet crystalline worn mechanical-lead wear profile
+        const facet = 0.90 + 0.085 * Math.cos(ang * 5 + 0.5) + 0.045 * Math.sin(ang * 3 - 0.7);
+        const microChip = (samplePeriodic(nMed, 32, x * 0.18, y * 0.18) - 0.5) * 0.06;
+        const nd = dist / Math.max(0.3, facet + microChip);
+        if (nd > 1.04) continue;
+
+        const env = 1.0 - smoothstep(0.84, 1.01, nd);
+        const graphite = 0.84 + 0.16 * samplePeriodic(nFine, 64, x * 0.38, y * 0.38);
+        const alpha = env * graphite;
+        if (alpha > 0.004) {
+          writeAlphaPixel(data, row + x * 4, clamp01(alpha));
+        }
+      }
+    }
+  });
+}
+
+/**
+ * Fine HB Wooden Graphite Pencil Tip (256x256):
+ * Asymmetric hand-sharpened teardrop-bevel HB lead — crisp precise leading point
+ * with gentle fibrous graphite shoulder for balanced studio sketching & tonal control.
+ */
+export function generateFineHbGraphiteTip(): string {
+  return buildCachedPng('tip:fine-hb-graphite-256', HI_TIP_SIZE, (data, size) => {
+    const rand = createPrng(0x37067);
+    const domes = makeCellularDomeField(128, 30, rand);
+    const nMed = makePeriodicGrid(32, rand);
+    const nFine = makePeriodicGrid(64, rand);
+    const half = size * 0.5;
+    const invSize = 1 / size;
+    const rad = (-36 * Math.PI) / 180;
+    const cs = Math.cos(rad);
+    const sn = Math.sin(rad);
+    const rx = size * 0.44;
+    const ry = size * 0.27;
+
+    for (let y = 0; y < size; y++) {
+      const dy = y - half + 0.5;
+      const row = y * size * 4;
+      for (let x = 0; x < size; x++) {
+        const dx = x - half + 0.5;
+        const lx = (dx * cs + dy * sn) / rx;
+        const ly = (-dx * sn + dy * cs) / ry;
+        if (lx < -1.04 || lx > 1.04) continue;
+
+        // Sharpened teardrop point on +lx, fuller worn wood-pencil heel on -lx
+        const taper = lx > -0.1 ? Math.max(0.18, 1.0 - Math.pow((lx + 0.1) / 1.08, 1.35) * 0.78) : 1.0;
+        const d = Math.hypot(lx, ly / taper);
+        if (d > 1.10) continue;
+
+        const wob = (samplePeriodic(nMed, 32, x * 0.18, y * 0.18) - 0.5) * 0.10;
+        const env = 1.0 - smoothstep(0.76 + wob, 1.02 + wob, d);
+        const pore = sampleFieldBilinear(domes, 128, x * invSize, y * invSize);
+        const grain = samplePeriodic(nFine, 64, x * 0.36, y * 0.36);
+        const core = 0.74 + 0.16 * pore + 0.10 * grain;
+        const alpha = env * core;
+        if (alpha > 0.004) {
+          writeAlphaPixel(data, row + x * 4, clamp01(alpha));
+        }
+      }
+    }
+  });
+}
+
+/**
+ * Soft 2B Oblique Broad-Shading Pencil Sub-Tip (256x256, 3 variants 0..2):
+ * Hand-whittled artist 2B pencil lead with crisp drawing apex and elongated side-of-lead
+ * shading bevel — crisp sketch lines upright, velvety broad tonal shading on stylus tilt.
+ */
+export function generateSoft2bBroadLeadSubTip(variant: number): string {
+  const v = ((Math.floor(variant) % 3) + 3) % 3;
+  return buildCachedPng(`tip:soft-2b-broad-lead-256-v${v}`, HI_TIP_SIZE, (data, size) => {
+    const rand = createPrng(0x38178 + v * 0x1b43);
+    const domes = makeCellularDomeField(128, 26 + v * 3, rand);
+    const nMed = makePeriodicGrid(32, rand);
+    const nFine = makePeriodicGrid(64, rand);
+    const half = size * 0.5;
+    const invSize = 1 / size;
+    const rad = ((-28 + v * 4) * Math.PI) / 180;
+    const cs = Math.cos(rad);
+    const sn = Math.sin(rad);
+    const rx = size * 0.46;
+    const ry = size * 0.24;
+
+    for (let y = 0; y < size; y++) {
+      const dy = y - half + 0.5;
+      const row = y * size * 4;
+      for (let x = 0; x < size; x++) {
+        const dx = x - half + 0.5;
+        const lx = (dx * cs + dy * sn) / rx;
+        const ly = (-dx * sn + dy * cs) / ry;
+
+        // Oblique chiseled graphite bevel: narrower sharp point on +lx, wide velvety flat on -lx
+        const widthProfile = lx > 0 ? Math.max(0.24, 1.0 - lx * 0.64) : 1.0 + lx * 0.12;
+        const d = Math.hypot(lx, ly / Math.max(0.24, widthProfile));
+        if (d > 1.12) continue;
+
+        const edgeNoise = (samplePeriodic(nMed, 32, x * 0.16, y * 0.16) - 0.5) * 0.14;
+        const env = 1.0 - smoothstep(0.70 + edgeNoise, 1.02 + edgeNoise, d);
+        const pore = sampleFieldBilinear(domes, 128, x * invSize, y * invSize);
+        const grain = samplePeriodic(nFine, 64, x * 0.34, y * 0.34);
+        // Stronger graphite deposition near the sharp point (+lx), softer feathery shade on the flat heel (-lx)
+        const bevelGrad = 0.72 + 0.28 * clamp01((lx + 0.8) / 1.6);
+        const tooth = 0.62 + 0.26 * pore + 0.12 * grain;
+        const alpha = env * bevelGrad * tooth;
+        if (alpha > 0.004) {
+          writeAlphaPixel(data, row + x * 4, clamp01(alpha));
+        }
+      }
+    }
+  });
+}
+
+/**
+ * Charcoal / Wax Conté Pencil Tip (256x256):
+ * Rich porous Conté/charcoal-wax core with irregular faceted shoulders & deep mineral pockets —
+ * intense velvety darks with expressive paper-tooth catch.
+ */
+export function generateConteWaxPencilTip(): string {
+  return buildCachedPng('tip:conte-wax-pencil-256', HI_TIP_SIZE, (data, size) => {
+    const rand = createPrng(0x39289);
+    const domes = makeCellularDomeField(128, 22, rand);
+    const nMed = makePeriodicGrid(32, rand);
+    const nFine = makePeriodicGrid(64, rand);
+    const half = size * 0.5;
+    const invSize = 1 / size;
+    const rad = (-22 * Math.PI) / 180;
+    const cs = Math.cos(rad);
+    const sn = Math.sin(rad);
+    const rx = size * 0.44;
+    const ry = size * 0.29;
+
+    for (let y = 0; y < size; y++) {
+      const dy = y - half + 0.5;
+      const row = y * size * 4;
+      for (let x = 0; x < size; x++) {
+        const dx = x - half + 0.5;
+        const lx = (dx * cs + dy * sn) / rx;
+        const ly = (-dx * sn + dy * cs) / ry;
+        const dist = Math.hypot(lx, ly);
+        if (dist > 1.14) continue;
+
+        const ang = Math.atan2(ly, lx);
+        const crag = 0.86 + 0.11 * Math.sin(ang * 4 + 0.4) + 0.07 * Math.cos(ang * 7 - 0.9);
+        const wob = (samplePeriodic(nMed, 32, x * 0.16, y * 0.16) - 0.5) * 0.15;
+        const nd = dist / Math.max(0.25, crag + wob);
+        if (nd > 1.06) continue;
+
+        const env = 1.0 - smoothstep(0.74, 1.03, nd);
+        const pore = sampleFieldBilinear(domes, 128, x * invSize, y * invSize);
+        const micro = samplePeriodic(nFine, 64, x * 0.36, y * 0.36);
+        const waxyPore = smoothstep(0.12, 0.42, pore * 0.78 + micro * 0.22);
+        const centerSolid = smoothstep(0.92, 0.30, nd) * 0.48;
+        const alpha = env * clamp01(centerSolid + (1.0 - centerSolid) * waxyPore) * (0.80 + 0.20 * micro);
+        if (alpha > 0.004) {
+          writeAlphaPixel(data, row + x * 4, clamp01(alpha));
+        }
+      }
+    }
+  });
+}
+
+/**
+ * Classic Hog-Bristle Portrait Flat Tip (256x256):
+ * Inspired by Sargent/Sorolla alla-prima brushwork — oriented perpendicular to +X stroke
+ * tangent (`ry = 0.45` wide across Y, `rx = 0.26` along X) so `direction` strokes drag
+ * 10 uneven splayed hog-bristle clumps across full brush width with crisp parallel X grooves.
+ */
+export function generatePortraitHogFlatTip(): string {
+  return buildCachedPng('tip:portrait-hog-flat-256-v2', HI_TIP_SIZE, (data, size) => {
+    const rand = createPrng(0x3a39a);
+    const nFine = makePeriodicGrid(64, rand);
+    const half = size * 0.5;
+    const rx = size * 0.26;
+    const ry = size * 0.45;
+
+    // 10 uneven hog-bristle tufts spanning the full flat width along Y (perpendicular to +X travel)
+    const tufts = [
+      { uy: -0.88, w: 0.12, len: 0.82, str: 0.84 },
+      { uy: -0.70, w: 0.13, len: 0.94, str: 0.92 },
+      { uy: -0.50, w: 0.14, len: 1.00, str: 0.96 },
+      { uy: -0.30, w: 0.13, len: 0.90, str: 0.90 },
+      { uy: -0.10, w: 0.15, len: 1.02, str: 0.98 },
+      { uy: 0.11, w: 0.14, len: 0.96, str: 0.95 },
+      { uy: 0.31, w: 0.14, len: 0.92, str: 0.92 },
+      { uy: 0.51, w: 0.13, len: 0.98, str: 0.95 },
+      { uy: 0.70, w: 0.13, len: 0.88, str: 0.88 },
+      { uy: 0.88, w: 0.11, len: 0.78, str: 0.80 },
+    ];
+
+    for (let y = 0; y < size; y++) {
+      const dy = y - half + 0.5;
+      const uy = dy / ry;
+      if (Math.abs(uy) > 1.08) continue;
+      const row = y * size * 4;
+      for (let x = 0; x < size; x++) {
+        const dx = x - half + 0.5;
+        const ux = dx / rx;
+        if (Math.abs(ux) > 1.25) continue;
+
+        // Crisp squared paint ferrule heel on -ux transitioning into separated bristle tufts on +ux
+        let accum = 0;
+        const heelD = Math.pow(
+          Math.pow(Math.abs(uy), 5.0) + Math.pow(Math.abs((ux + 0.34) / 0.62), 4.0),
+          0.22
+        );
+        if (heelD < 1.06) {
+          accum = Math.max(accum, (1.0 - smoothstep(0.84, 1.02, heelD)) * 0.94);
+        }
+
+        for (let i = 0; i < tufts.length; i++) {
+          const t = tufts[i];
+          const ty = (uy - t.uy) / t.w;
+          if (Math.abs(ty) > 1.25) continue;
+          const backX = -0.80;
+          const frontX = 0.98 * t.len;
+          if (ux < backX - 0.1 || ux > frontX + 0.15) continue;
+          const xSpan = (ux - backX) / (frontX - backX);
+          // Slight splay separation near the leading edge (+ux)
+          const localW = 1.0 - 0.36 * smoothstep(0.42, 1.0, xSpan);
+          const yEnv = 1.0 - smoothstep(localW * 0.52, localW * 1.12, Math.abs(ty));
+          const xEnv = smoothstep(0.0, 0.12, xSpan) * (1.0 - smoothstep(0.76, 1.02, xSpan));
+          const val = yEnv * xEnv * t.str;
+          if (val > accum) accum = val;
+        }
+
+        if (accum > 0.004) {
+          // Fine parallel hog-hair tracks running along X (high frequency across Y!)
+          const grooves = 0.74 + 0.26 * samplePeriodic(nFine, 64, x * 0.10, y * 0.54);
+          writeAlphaPixel(data, row + x * 4, clamp01(accum * grooves));
+        }
+      }
+    }
+  });
+}
+
+/**
+ * Woven-Linen Dry-Brush Scumble Pad Sub-Tip (256x256, 3 variants 0..2):
+ * Inspired by Bouguereau/Leighton scumbled linen highlights — a broad, continuous,
+ * irregularly frayed dry-bristle pad (~75% coverage with fine directional bristle grooves
+ * and ZERO isolated polka-dot clumps) so portrait-linen weave breaks the stroke naturally.
+ */
+export function generateLinenScumbleTuftSubTip(variant: number): string {
+  const v = ((Math.floor(variant) % 3) + 3) % 3;
+  return buildCachedPng(`tip:linen-scumble-tuft-256-v${v}-pad`, HI_TIP_SIZE, (data, size) => {
+    const rand = createPrng(0x3b4ab + v * 0x2153);
+    const nCoarse = makePeriodicGrid(16, rand);
+    const nMed = makePeriodicGrid(32, rand);
+    const nFine = makePeriodicGrid(64, rand);
+    const half = size * 0.5;
+    // Broad across Y (`ry = 0.44`) and moderate along stroke tangent X (`rx = 0.30`)
+    const rx = size * (0.29 + v * 0.015);
+    const ry = size * (0.44 - v * 0.012);
+
+    // Subtle organic multi-tuft fringe harmonics around the perimeter (continuous pad, zero dots)
+    const ph1 = v * 1.35 + 0.4;
+    const ph2 = v * 2.1 - 0.7;
+
+    for (let y = 0; y < size; y++) {
+      const dy = y - half + 0.5;
+      const uy = dy / ry;
+      if (Math.abs(uy) > 1.18) continue;
+      const row = y * size * 4;
+      for (let x = 0; x < size; x++) {
+        const dx = x - half + 0.5;
+        const ux = dx / rx;
+        if (Math.abs(ux) > 1.2) continue;
+
+        const dist = Math.hypot(ux, uy);
+        if (dist > 1.18) continue;
+
+        const ang = Math.atan2(uy, ux);
+        const coarseWarp = (samplePeriodic(nCoarse, 16, x * 0.06 + v * 4.1, y * 0.06) - 0.5) * 0.16;
+        const edgeFray = (samplePeriodic(nMed, 32, x * 0.16, y * 0.24) - 0.5) * 0.14;
+        const lobeProfile =
+          0.84 +
+          0.09 * Math.sin(ang * 3 + ph1) +
+          0.07 * Math.cos(ang * 5 + ph2) +
+          0.05 * Math.sin(ang * 7 - ph1);
+        const effR = Math.max(0.4, lobeProfile + coarseWarp + edgeFray);
+        const nd = dist / effR;
+        if (nd > 1.06) continue;
+
+        // Broad continuous pad with soft dry-bristle frayed rim
+        const env = 1.0 - smoothstep(0.68, 1.04, nd);
+        // Fine directional hog-bristle grooves along X + subtle organic dry-pad mottling
+        const grooves = 0.72 + 0.28 * samplePeriodic(nFine, 64, x * 0.12 + v * 7.3, y * 0.46);
+        const padMottle = 0.78 + 0.22 * samplePeriodic(nMed, 32, x * 0.14, y * 0.14);
+        // Slightly airier outer rim so edge feathers smoothly across canvas weave
+        const coreBody = 0.72 + 0.28 * (1.0 - smoothstep(0.25, 0.92, nd));
+        const alpha = env * grooves * padMottle * coreBody;
+        if (alpha > 0.004) {
+          writeAlphaPixel(data, row + x * 4, clamp01(alpha));
+        }
+      }
+    }
+  });
+}
+
+/**
+ * Silky Feathered Hair & Wisp Tip (256x256):
+ * Inspired by wispy dark hair edges, curls & eyelashes across all 3 reference artworks —
+ * tapered slender curved sable cluster splitting into 5 delicate feathered hair tips.
+ */
+export function generateFeatheredHairWispTip(): string {
+  return buildCachedPng('tip:feathered-hair-wisp-256', HI_TIP_SIZE, (data, size) => {
+    const rand = createPrng(0x3c5bc);
+    const nFine = makePeriodicGrid(64, rand);
+    const half = size * 0.5;
+
+    // 5 slender converging sable hair strands fanning gently along +X
+    const strands = [
+      { yOff: -0.58, curve: -0.18, len: 0.82, thick: 0.14, str: 0.78 },
+      { yOff: -0.28, curve: -0.09, len: 0.94, thick: 0.16, str: 0.90 },
+      { yOff: 0.0, curve: 0.02, len: 1.0, thick: 0.18, str: 0.98 },
+      { yOff: 0.29, curve: 0.10, len: 0.93, thick: 0.16, str: 0.88 },
+      { yOff: 0.56, curve: 0.19, len: 0.80, thick: 0.14, str: 0.76 },
+    ];
+    const rx = size * 0.46;
+    const ry = size * 0.22;
+
+    for (let y = 0; y < size; y++) {
+      const dy = y - half + 0.5;
+      const uy = dy / ry;
+      if (Math.abs(uy) > 1.35) continue;
+      const row = y * size * 4;
+      for (let x = 0; x < size; x++) {
+        const dx = x - half + 0.5;
+        const ux = dx / rx;
+        if (ux < -0.96 || ux > 1.02) continue;
+
+        const t = clamp01((ux + 0.92) / 1.88);
+        let accum = 0;
+        for (let i = 0; i < strands.length; i++) {
+          const st = strands[i];
+          if (t > st.len + 0.04) continue;
+          const nt = t / st.len;
+          // Strands bundle tightly at the heel (t=0) and feather gracefully apart toward the tip (t=1)
+          const centerY = st.yOff * (0.28 + 0.72 * nt) + st.curve * nt * nt;
+          const localHalfH = st.thick * (1.15 - 0.62 * nt) * smoothstep(0.0, 0.14, nt);
+          const distY = Math.abs(uy - centerY) / Math.max(0.04, localHalfH);
+          if (distY > 1.25) continue;
+          const yEnv = 1.0 - smoothstep(0.42, 1.08, distY);
+          const xEnv = smoothstep(0.0, 0.12, nt) * (1.0 - smoothstep(0.72, 1.02, nt));
+          const val = yEnv * xEnv * st.str;
+          if (val > accum) accum = val;
+        }
+
+        if (accum > 0.004) {
+          const silk = 0.88 + 0.12 * samplePeriodic(nFine, 64, x * 0.18, y * 0.48);
+          writeAlphaPixel(data, row + x * 4, clamp01(accum * silk));
+        }
+      }
+    }
+  });
+}
+
+/**
+ * Matte Planar Gouache Bright Chisel Tip (256x256):
+ * Inspired by contemporary realist angular planar brushwork (Ref #3) —
+ * oriented perpendicular to +X stroke tangent (`ry = 0.45` full blade height along Y,
+ * `rx = 0.25` along X) with razor crisp +X leading edge & subtly frayed -X trailing bristles.
+ */
+export function generateGouacheBrightChiselTip(): string {
+  return buildCachedPng('tip:gouache-bright-chisel-256-v2', HI_TIP_SIZE, (data, size) => {
+    const rand = createPrng(0x3d6cd);
+    const nMed = makePeriodicGrid(32, rand);
+    const nFine = makePeriodicGrid(64, rand);
+    const half = size * 0.5;
+    const rx = size * 0.25;
+    const ry = size * 0.45;
+
+    for (let y = 0; y < size; y++) {
+      const dy = y - half + 0.5;
+      const uy = dy / ry;
+      if (Math.abs(uy) > 1.1) continue;
+      const row = y * size * 4;
+      for (let x = 0; x < size; x++) {
+        const dx = x - half + 0.5;
+        const ux = dx / rx;
+        if (Math.abs(ux) > 1.2) continue;
+
+        // Slight slanted bright-brush parallelogram shear along Y for expressive planar corners
+        const sy = uy + ux * 0.10;
+        const notchBack = ux < -0.3 ? (samplePeriodic(nMed, 32, x * 0.12, y * 0.24) - 0.5) * 0.22 : 0;
+        const frontEdge = 0.92;
+        const backEdge = -0.92 + notchBack;
+
+        if (ux > frontEdge + 0.08 || ux < backEdge - 0.12 || Math.abs(sy) > 1.02) continue;
+        // Razor crisp leading chisel blade on +X, slightly softer dry-bristle heel on -X
+        const frontEnv = 1.0 - smoothstep(frontEdge - 0.05, frontEdge + 0.03, ux);
+        const backEnv = smoothstep(backEdge - 0.05, backEdge + 0.16, ux);
+        const sideEnv = 1.0 - smoothstep(0.90, 1.0, Math.abs(sy));
+        const matteBody =
+          0.86 +
+          0.08 * samplePeriodic(nFine, 64, x * 0.16, y * 0.44) +
+          0.06 * samplePeriodic(nMed, 32, x * 0.18, y * 0.18);
+        const alpha = frontEnv * backEnv * sideEnv * matteBody;
+        if (alpha > 0.004) {
+          writeAlphaPixel(data, row + x * 4, clamp01(alpha));
+        }
+      }
+    }
+  });
+}
+
+/**
+ * Organic Sea-Sponge Stipple Sub-Tip (256x256, 3 variants 0..2):
+ * Porous natural sponge cross-section with organic cellular voids and mottled lobes —
+ * ideal for foliage, freckles, skin texture, patina, and painterly atmospheric stipple.
+ */
+export function generateOrganicSpongeStippleSubTip(variant: number): string {
+  const v = ((Math.floor(variant) % 3) + 3) % 3;
+  return buildCachedPng(`tip:organic-sponge-stipple-256-v${v}`, HI_TIP_SIZE, (data, size) => {
+    const rand = createPrng(0x3e7de + v * 0x2671);
+    const poresCoarse = makeCellularDomeField(128, 12 + v * 2, rand);
+    const poresFine = makeCellularDomeField(128, 28 + v * 3, rand);
+    const nCoarse = makePeriodicGrid(16, rand);
+    const half = size * 0.5;
+    const invSize = 1 / size;
+    const rx = size * 0.44;
+    const ry = size * (0.34 + v * 0.02);
+
+    for (let y = 0; y < size; y++) {
+      const dy = y - half + 0.5;
+      const row = y * size * 4;
+      for (let x = 0; x < size; x++) {
+        const dx = x - half + 0.5;
+        const ux = dx / rx;
+        const uy = dy / ry;
+        const dist = Math.hypot(ux, uy);
+        if (dist > 1.12) continue;
+
+        const ang = Math.atan2(uy, ux);
+        const lobe =
+          0.78 +
+          0.14 * Math.sin(ang * 4 + v * 1.4) +
+          0.09 * Math.cos(ang * 3 - v * 0.9) +
+          (samplePeriodic(nCoarse, 16, x * 0.06, y * 0.06) - 0.5) * 0.14;
+        const nd = dist / Math.max(0.28, lobe);
+        if (nd > 1.05) continue;
+
+        const env = 1.0 - smoothstep(0.72, 1.02, nd);
+        const cPore = sampleFieldBilinear(poresCoarse, 128, x * invSize, y * invSize);
+        const fPore = sampleFieldBilinear(poresFine, 128, x * invSize, y * invSize);
+        // Sea-sponge network: crisp dark hollow cavities (low cPore) separated by solid fibrous ribs
+        const spongeWeb = smoothstep(0.24, 0.56, cPore * 0.68 + fPore * 0.32);
+        const alpha = env * spongeWeb * (0.70 + 0.30 * fPore);
+        if (alpha > 0.004) {
+          writeAlphaPixel(data, row + x * 4, clamp01(alpha));
         }
       }
     }

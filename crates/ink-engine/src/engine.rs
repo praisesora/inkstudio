@@ -2,32 +2,36 @@
 //! zero-IPC ring buffer ingestion, native camera navigation, Phase 4 native stroke &
 //! GPU instanced brush engine, sub-millisecond tile commits, and throttled event emission.
 
-use crate::brush::{GpuBrushDab, NativeBrushConfig, RibbonRepeatMode, StrokeDabEmitter};
-use crate::camera::{clamp_zoom, viewport_css_to_doc, NativeCameraNavigator};
+use crate::brush::{
+    CspAngleDynamicsMode, GpuBrushDab, NativeBrushConfig, RibbonRepeatMode, StrokeDabEmitter,
+};
+use crate::camera::{clamp_zoom, doc_to_viewport_css, viewport_css_to_doc, NativeCameraNavigator};
 use crate::clock;
 use crate::compositor::{
     calculate_visible_doc_bounds, CompositorDisplayConfig, DocBounds, FlattenOptions,
 };
 use crate::document::{DocumentManager, ExpressionColor};
-use crate::gpu::{GpuRenderer, RenderOutcome};
+use crate::gpu::{CursorProOptions, GpuRenderer, RenderOutcome};
 use crate::hit_test::SharedHitTest;
 use crate::memory::{
-    GpuPoolStats, InMemoryScratchBackend, MemoryBudgetConfig, ScratchBackend, ViewportFrustum,
+    GpuPoolStats, InMemoryScratchBackend, MemoryBudgetConfig, ScratchBackend, TieredMemoryManager,
+    ViewportFrustum,
 };
 use crate::natural_paint::{
     BristleRibbonSimulator, GpuBristleCapsule, RibbonMeshBuilder, RibbonVertex,
 };
 use crate::ring::{create_input_rings, InputConsumers, InputProducers, WakeSignal};
 use crate::stroke::{
-    polyline_to_bezier_segments, CommittedStrokePoint, CompiledCurveLut, CubicBezierSegment,
-    DabInstance, GlobalPressureCurve, NativeStrokePipeline, PerspectiveRulerConfig,
-    StraightRulerConfig, StrokeDabGenerator, StrokePipelineConfig, StrokePoint,
+    polyline_to_bezier_segments, transform_screen_tilt_twist_to_doc, CommittedStrokePoint,
+    CompiledCurveLut, CubicBezierSegment, DabInstance, GlobalPressureCurve, NativeStrokePipeline,
+    PerspectiveRulerConfig, StabilizerMode, StraightRulerConfig, StrokeDabGenerator,
+    StrokePipelineConfig, StrokePoint, SymmetryBranch, SymmetryRulerConfig,
 };
 use crate::tiles::{RectI32, SparseLayerGrid, TileCoord, TileData, TileFormat, TileKind, TILE_SIZE};
 use crate::types::{
-    BrushParams, CameraState, CursorConfig, EngineCommand, EngineDiagnostics, EngineEvent,
-    InteractionPolicy, NativeInputSample, NativeNavEvent, SurfaceTarget, ThumbnailUpdate,
-    ViewportRect, WheelNavMode,
+    BrushParams, CameraState, CursorConfig, CursorRotationSource, CursorShape, EngineCommand,
+    EngineDiagnostics, EngineEvent, InteractionPolicy, ModifierAction, NativeInputSample,
+    NativeNavEvent, SurfaceTarget, ThumbnailUpdate, ViewportRect, WheelNavMode,
 };
 use crossbeam_channel::{Receiver, Sender};
 use parking_lot::RwLock;
@@ -95,6 +99,10 @@ pub struct EngineHandle {
     diagnostics: Arc<Mutex<EngineDiagnostics>>,
     perf_counters: Arc<EnginePerfCounters>,
     stroke_active: Arc<AtomicBool>,
+    has_selection_cache: Arc<AtomicBool>,
+    dropped_events: Arc<AtomicU64>,
+    #[cfg(test)]
+    force_device_lost_test: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -108,7 +116,11 @@ impl EngineHandle {
         let wake = WakeSignal::new();
         let (producers, consumers) = create_input_rings(&wake);
         let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded::<EngineCommand>();
-        let (event_tx, event_rx) = crossbeam_channel::bounded::<EngineEvent>(512);
+        // Unbounded channel so lossless critical state events (`StrokeCommitted`, `HistoryChanged`,
+        // `SelectionChanged`, `DeviceRecovered`, `ViewportInvalidated`, `ThumbnailsUpdated`) NEVER
+        // drop; high-frequency telemetry (`PointerStat`, `Diagnostics`, non-commit `CameraChanged`)
+        // is strictly capped at queue length 128 via `send_throttled_event`.
+        let (event_tx, event_rx) = crossbeam_channel::unbounded::<EngineEvent>();
         let hit_test = SharedHitTest::new();
         let scratch: Arc<dyn ScratchBackend> = config
             .scratch_backend
@@ -128,6 +140,10 @@ impl EngineHandle {
         }));
         let perf_counters = Arc::new(EnginePerfCounters::default());
         let stroke_active = Arc::new(AtomicBool::new(false));
+        let has_selection_cache = Arc::new(AtomicBool::new(false));
+        let dropped_events = Arc::new(AtomicU64::new(0));
+        #[cfg(test)]
+        let force_device_lost_test = Arc::new(AtomicBool::new(false));
         let running = Arc::new(AtomicBool::new(true));
 
         let (init_tx, init_rx) = crossbeam_channel::bounded::<Result<EngineDiagnostics, String>>(1);
@@ -139,6 +155,10 @@ impl EngineHandle {
         let diag_thread = Arc::clone(&diagnostics);
         let perf_thread = Arc::clone(&perf_counters);
         let stroke_active_thread = Arc::clone(&stroke_active);
+        let has_selection_thread = Arc::clone(&has_selection_cache);
+        let dropped_events_thread = Arc::clone(&dropped_events);
+        #[cfg(test)]
+        let force_device_lost_thread = Arc::clone(&force_device_lost_test);
         let running_thread = Arc::clone(&running);
 
         let handle = std::thread::Builder::new()
@@ -176,12 +196,16 @@ impl EngineHandle {
                     gpu_vram_budget_bytes: pool_stats.capacity_bytes,
                     gpu_tiles_resident: pool_stats.slots_used,
                     gpu_tiles_capacity: pool_stats.slots_capacity,
+                    color_atlas_grows: renderer.color_atlas_grows(),
+                    color_atlas_evictions: renderer.color_atlas_evictions(),
+                    validation_error_count: renderer.validation_error_count(),
+                    total_allocated_vram_bytes: renderer.total_allocated_vram_bytes(),
                     ..Default::default()
                 };
                 if let Ok(mut g) = diag_thread.lock() {
                     *g = initial_diag.clone();
                 }
-                let _ = event_tx.try_send(EngineEvent::Diagnostics(initial_diag.clone()));
+                let _ = event_tx.send(EngineEvent::Diagnostics(initial_diag.clone()));
                 let _ = init_tx.send(Ok(initial_diag));
 
                 let mut state = EngineThreadState::new(
@@ -197,6 +221,10 @@ impl EngineHandle {
                     diag_thread,
                     perf_thread,
                     stroke_active_thread,
+                    has_selection_thread,
+                    dropped_events_thread,
+                    #[cfg(test)]
+                    force_device_lost_thread,
                     running_thread,
                 );
                 state.run_loop();
@@ -216,6 +244,10 @@ impl EngineHandle {
                     diagnostics,
                     perf_counters,
                     stroke_active,
+                    has_selection_cache,
+                    dropped_events,
+                    #[cfg(test)]
+                    force_device_lost_test,
                     running,
                     thread: Mutex::new(Some(handle)),
                 },
@@ -272,6 +304,38 @@ impl EngineHandle {
     /// Returns the shared lock-free `stroke_active` atomic flag for background tasks.
     pub fn stroke_active_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.stroke_active)
+    }
+
+    /// Synchronous engine-thread stroke barrier: flushes (commits when `commit == true`) or
+    /// cancels any active native GPU stroke and waits until the DX12 render thread acknowledges
+    /// completion. Call BEFORE taking `documents.write()` in `undo`, `redo`, `delete_layer`,
+    /// `merge_down`, `merge_folder`, `ingest_dirty_rect`, and collab tile mutations!
+    pub fn barrier_flush_active_stroke(&self, commit: bool) {
+        if !self.is_running() {
+            return;
+        }
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.send_command(EngineCommand::BarrierFlushOrCancelStroke { commit, reply: tx });
+        let _ = rx.recv_timeout(Duration::from_secs(5));
+    }
+
+    /// Notifies the cached lock-free selection presence flag after external selection changes.
+    #[inline]
+    pub fn set_has_selection_hint(&self, has_selection: bool) {
+        self.has_selection_cache
+            .store(has_selection, Ordering::Release);
+    }
+
+    /// Returns total telemetry events shed due to consumer backpressure (reliable events never drop).
+    #[inline]
+    pub fn dropped_events_count(&self) -> u64 {
+        self.dropped_events.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn simulate_device_lost_for_test(&self) {
+        self.force_device_lost_test.store(true, Ordering::Release);
+        self.wake.wake();
     }
 
     /// Returns a shared thread-safe handle to the multi-tab Rust [`DocumentManager`].
@@ -472,6 +536,18 @@ fn elevate_render_thread_priority() {
 #[cfg(not(target_os = "windows"))]
 fn elevate_render_thread_priority() {}
 
+/// Wraps an angle in degrees into `(-180, 180]`.
+fn normalize_angle_deg(deg: f32) -> f32 {
+    let mut a = deg % 360.0;
+    if a > 180.0 {
+        a -= 360.0;
+    }
+    if a <= -180.0 {
+        a += 360.0;
+    }
+    a
+}
+
 /// Active Phase 4 GPU stroke session state owned strictly by the engine thread.
 enum ActiveStrokeKind {
     /// Phase 4 instanced stamp / dual-brush / spray / wet-edge / binary ink / eraser.
@@ -507,12 +583,15 @@ struct ActiveGpuStroke {
     secondary_tip_metrics: Option<(usize, f32)>,
     primary_emitter: StrokeDabEmitter,
     secondary_emitter: Option<StrokeDabEmitter>,
+    /// Mirrored / rotated secondary symmetry branches captured at stroke start (empty when off).
+    symmetry_branches: Vec<SymmetryBranch>,
     /// Lazy Copy-on-Write tile snapshots captured BEFORE the first dab touches `(tx, ty)`.
     before_tiles: HashMap<TileCoord, Option<Arc<TileData>>>,
     /// Lazy Copy-on-Write mask tile snapshots when `is_mask_stroke == true`.
     before_mask_tiles: HashMap<TileCoord, Option<Arc<TileData>>>,
 }
 
+/// Lightweight metadata-only thumbnail job (ZERO `layer.grid.tiles` HashMap clone on pen-up!).
 struct ThumbnailJob {
     doc_id: String,
     layer_id: String,
@@ -520,10 +599,6 @@ struct ThumbnailJob {
     doc_h: u32,
     layer_version: u64,
     is_mask: bool,
-    tiles: HashMap<TileCoord, Arc<TileData>>,
-    mask_default_value: u8,
-    tint: Option<([u8; 4], [u8; 4])>,
-    scratch: Arc<dyn ScratchBackend>,
 }
 
 fn spawn_thumbnail_worker(
@@ -550,15 +625,43 @@ fn spawn_thumbnail_worker(
                 }
 
                 for (_, job) in latest {
+                    // Snapshot Arc<TileData> refs under a brief off-render-thread read lock ONLY
+                    // once per coalesced job (zero HashMap clone on the DX12 render thread!).
+                    let snap = {
+                        let mgr = documents.read();
+                        let scratch = Arc::clone(mgr.scratch_backend());
+                        mgr.get_document(&job.doc_id)
+                            .and_then(|doc| doc.layer(&job.layer_id))
+                            .and_then(|l| {
+                                if l.grid.layer_version != job.layer_version {
+                                    return None;
+                                }
+                                let tiles = if job.is_mask {
+                                    l.grid.mask_tiles.clone()
+                                } else {
+                                    l.grid.tiles.clone()
+                                };
+                                let tint = if job.is_mask {
+                                    None
+                                } else {
+                                    crate::io::compositor_cpu::extract_layer_tint(l)
+                                };
+                                Some((tiles, l.grid.mask_default_value, tint, scratch))
+                            })
+                    };
+                    let Some((tiles, mask_default_value, tint, scratch)) = snap else {
+                        continue;
+                    };
+
                     let encoded = if job.is_mask {
                         crate::io::compositor_cpu::render_mask_thumbnail_rgba_from_tiles(
-                            &job.tiles,
-                            job.mask_default_value,
+                            &tiles,
+                            mask_default_value,
                             job.doc_w,
                             job.doc_h,
                             64,
                             64,
-                            Some(job.scratch.as_ref()),
+                            Some(scratch.as_ref()),
                         )
                         .and_then(|(tw, th, rgba)| {
                             crate::io::png_codec::encode_rgba8_to_png(tw, th, &rgba)
@@ -567,13 +670,13 @@ fn spawn_thumbnail_worker(
                         .ok()
                     } else {
                         crate::io::compositor_cpu::render_layer_thumbnail_rgba_from_tiles(
-                            &job.tiles,
-                            job.tint,
+                            &tiles,
+                            tint,
                             job.doc_w,
                             job.doc_h,
                             64,
                             64,
-                            Some(job.scratch.as_ref()),
+                            Some(scratch.as_ref()),
                         )
                         .and_then(|(tw, th, rgba)| {
                             crate::io::png_codec::encode_rgba8_to_png(tw, th, &rgba)
@@ -619,7 +722,8 @@ fn spawn_thumbnail_worker(
                             mask_thumbnail_url: None,
                         }
                     };
-                    let _ = event_tx.try_send(EngineEvent::ThumbnailsUpdated {
+                    // Lossless reliable state event (unbounded channel)
+                    let _ = event_tx.send(EngineEvent::ThumbnailsUpdated {
                         doc_id: job.doc_id,
                         updates: vec![update],
                     });
@@ -633,11 +737,84 @@ fn spawn_thumbnail_worker(
     }
 }
 
+/// Spawns the off-render-thread tiered memory budget worker so LZ4 compression and L3 scratch
+/// disk arena paging NEVER execute inside `documents.write()` or stall the DX12 render thread.
+fn spawn_memory_pager_worker(
+    documents: Arc<RwLock<DocumentManager>>,
+    stroke_active: Arc<AtomicBool>,
+) -> (Option<Sender<()>>, Option<JoinHandle<()>>) {
+    let (tx, rx) = crossbeam_channel::bounded::<()>(1);
+    let worker = std::thread::Builder::new()
+        .name("inkstudio-memory-pager".to_string())
+        .spawn(move || {
+            while rx.recv().is_ok() {
+                // Drain coalesced wakeups and skip if a live stroke is actively painting.
+                while rx.try_recv().is_ok() {}
+                if stroke_active.load(Ordering::Acquire) {
+                    continue;
+                }
+
+                // Phase 1: Microsecond read-only scan under `documents.read()`
+                let plan = {
+                    let mgr = documents.read();
+                    mgr.plan_memory_budget_demotions()
+                };
+
+                // Phase 2: ZERO locks held during LZ4 compression and L3 arena disk I/O!
+                if let Some(plan) = plan {
+                    match TieredMemoryManager::execute_demotion_plan(plan) {
+                        Ok(batch) => {
+                            // Phase 3: Microsecond write lock to swap ONLY unmodified Arcs
+                            if !stroke_active.load(Ordering::Acquire) {
+                                let mut mgr = documents.write();
+                                let _ = mgr.apply_executed_demotions(batch);
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("[ink-engine] background memory pager failed: {err}");
+                        }
+                    }
+                }
+
+                // Phase 4: Reclaim dead/orphaned L3 scratch arena blocks off-lock
+                let (live_paged, scratch) = {
+                    let mgr = documents.read();
+                    (mgr.collect_live_paged_keys(), Arc::clone(mgr.scratch_backend()))
+                };
+                for (session_id, live_keys) in live_paged {
+                    let _ = scratch.retain_session_tiles(&session_id, &live_keys);
+                }
+            }
+        })
+        .ok();
+    match worker {
+        Some(handle) => (Some(tx), Some(handle)),
+        None => (None, None),
+    }
+}
+
+/// Retained raw CPU texture payload for automatic re-upload across DX12 device-lost recovery.
+struct CachedBrushTexture {
+    kind: crate::brush::BrushTextureKind,
+    is_png: bool,
+    width: u32,
+    height: u32,
+    data: Vec<u8>,
+}
+
 /// Maximum gap between two consecutive rendered frames to count as an active continuous
 /// frame interval (gaps >= 150 ms are on-demand idle pauses and must never drag FPS down).
 const ACTIVE_FRAME_GAP_THRESHOLD_MS: f64 = 150.0;
 /// Time since the last rendered frame after which the HUD enters explicit Idle state.
 const IDLE_DISPLAY_TIMEOUT_MS: f64 = 350.0;
+/// Hysteresis delay before aggressively trimming baked compositor stacks / bg_cache on idle
+/// (keeps caches warm across short 0.5–15s pauses between strokes!).
+const IDLE_VRAM_TRIM_HYSTERESIS_MS: f64 = 20_000.0;
+/// Post-camera-settle delay before warming the 3-slice compositor stack cache so next pen-down
+/// after pan/zoom never hitches.
+const CAMERA_SETTLE_WARMUP_DELAY_MS: f64 = 120.0;
+/// Soft queue depth cap for lossy/coalesced high-frequency telemetry (reliable events never drop).
+const TELEMETRY_QUEUE_SOFT_CAP: usize = 128;
 /// Upper cap for reported active display FPS.
 const MAX_DISPLAY_FPS: f32 = 240.0;
 
@@ -686,11 +863,20 @@ struct EngineThreadState {
     shared_diag: Arc<Mutex<EngineDiagnostics>>,
     perf_counters: Arc<EnginePerfCounters>,
     stroke_active: Arc<AtomicBool>,
+    has_selection_cache: Arc<AtomicBool>,
+    dropped_events: Arc<AtomicU64>,
+    #[cfg(test)]
+    force_device_lost_test: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
     thumb_tx: Option<Sender<ThumbnailJob>>,
     thumb_worker: Option<JoinHandle<()>>,
+    memory_pager_tx: Option<Sender<()>>,
+    memory_pager_worker: Option<JoinHandle<()>>,
     collab_points_enabled: bool,
     deferred_readback_cmds: VecDeque<EngineCommand>,
+    /// Retained CPU bytes for custom brush tips & paper textures, re-uploaded automatically on
+    /// DX12 device-lost recovery.
+    uploaded_brush_textures: HashMap<String, CachedBrushTexture>,
 
     viewport: ViewportRect,
     visible: bool,
@@ -699,6 +885,7 @@ struct EngineThreadState {
     display_config: CompositorDisplayConfig,
     camera: CameraState,
     cursor_cfg: CursorConfig,
+    cursor_pro_options: CursorProOptions,
     brush_params: BrushParams,
     full_brush: NativeBrushConfig,
     mask_mode: bool,
@@ -707,6 +894,7 @@ struct EngineThreadState {
     global_pressure_lut: Option<CompiledCurveLut>,
     straight_ruler: Option<StraightRulerConfig>,
     perspective_ruler: Option<PerspectiveRulerConfig>,
+    symmetry_ruler: Option<SymmetryRulerConfig>,
     policy: InteractionPolicy,
 
     navigator: NativeCameraNavigator,
@@ -718,6 +906,10 @@ struct EngineThreadState {
     frame_dirty_doc_bounds: Option<DocBounds>,
     last_stroke_end_point: Option<StrokePoint>,
     stroke_id_counter: u64,
+    /// True strictly while a DXGI swapchain backbuffer is acquired (`acquire_frame_target..present`).
+    /// Pen-up commits triggered during post-acquire drain are deferred until right after `present()`.
+    inside_acquired_frame: bool,
+    pending_post_present_commit_ms: Option<f64>,
 
     // Per-frame stroke batching scratch buffers (flushed ONCE right before render_and_present,
     // or immediately before pen-up / stroke-cancel so 200-300 Hz packets = 1 GPU submit/frame!)
@@ -737,17 +929,31 @@ struct EngineThreadState {
 
     cursor_local_phys: Option<(f32, f32)>,
     cursor_over_occluded: bool,
+    /// Last uploaded brush-tip cursor silhouette (re-applied after device-loss recovery).
+    cursor_shape: Option<Box<CursorShape>>,
+    /// Live cursor rotation (canvas-space degrees) for rotating brushes.
+    cursor_dyn_angle_deg: f32,
+    cursor_dyn_has_angle: bool,
+    /// Local-phys anchor of the last direction sample (direction-following cursors).
+    cursor_dir_anchor: Option<(f32, f32)>,
     last_tablet_sample_ms: f64,
     last_wintab_sample_ms: f64,
     /// Owning input backend for the currently active stroke: 0=none, 1=wintab, 2=windows-ink, 3=mouse.
     active_stroke_backend: u8,
+    /// `(timestamp_ms, phys_x, phys_y)` of an active `MouseDraw` (`backend == 3`) stroke start,
+    /// used to cancel a raced 100%-pressure mouse echo if a real stylus `phase == 1` arrives
+    /// immediately afterward at the same contact point.
+    active_mouse_stroke_start: Option<(f64, f32, f32)>,
 
-    // Throttling & telemetry
+    // Throttling, frame pacing & telemetry
     dirty: bool,
     pending_doc_sync: bool,
     pending_camera_emit: bool,
     pending_camera_commit: bool,
     pending_wheel_commit_deadline_ms: Option<f64>,
+    camera_settle_warmup_deadline_ms: Option<f64>,
+    skipped_retry_after_ms: f64,
+    compositor_trimmed_since_last_present: bool,
     last_camera_emit_ms: f64,
     last_diag_emit_ms: f64,
     last_pointer_stat_ms: f64,
@@ -758,6 +964,7 @@ struct EngineThreadState {
     newest_input_timestamp_ms: f64,
     ema_frame_time_ms: f32,
     ema_input_latency_ms: f32,
+    ema_sync_readback_ms: f32,
     last_present_ms: f64,
     ema_active_frame_interval_ms: f32,
     active_interval_count: u32,
@@ -783,6 +990,9 @@ impl EngineThreadState {
         shared_diag: Arc<Mutex<EngineDiagnostics>>,
         perf_counters: Arc<EnginePerfCounters>,
         stroke_active: Arc<AtomicBool>,
+        has_selection_cache: Arc<AtomicBool>,
+        dropped_events: Arc<AtomicU64>,
+        #[cfg(test)] force_device_lost_test: Arc<AtomicBool>,
         running: Arc<AtomicBool>,
     ) -> Self {
         let now = clock::now_ms();
@@ -793,6 +1003,8 @@ impl EngineThreadState {
             event_tx.clone(),
             Arc::clone(&perf_counters),
         );
+        let (memory_pager_tx, memory_pager_worker) =
+            spawn_memory_pager_worker(Arc::clone(&documents), Arc::clone(&stroke_active));
         Self {
             renderer: RendererSlot(Some(renderer)),
             pending_recovery: None,
@@ -807,11 +1019,18 @@ impl EngineThreadState {
             shared_diag,
             perf_counters,
             stroke_active,
+            has_selection_cache,
+            dropped_events,
+            #[cfg(test)]
+            force_device_lost_test,
             running,
             thumb_tx,
             thumb_worker,
+            memory_pager_tx,
+            memory_pager_worker,
             collab_points_enabled: false,
             deferred_readback_cmds: VecDeque::new(),
+            uploaded_brush_textures: HashMap::new(),
             viewport: ViewportRect::default(),
             visible: false,
             show_checkerboard: config.show_checkerboard,
@@ -823,6 +1042,7 @@ impl EngineThreadState {
             },
             camera: CameraState::default(),
             cursor_cfg: CursorConfig::default(),
+            cursor_pro_options: CursorProOptions::default(),
             brush_params: default_params,
             full_brush,
             mask_mode: false,
@@ -831,6 +1051,7 @@ impl EngineThreadState {
             global_pressure_lut: None,
             straight_ruler: None,
             perspective_ruler: None,
+            symmetry_ruler: None,
             policy: InteractionPolicy::default(),
             navigator: NativeCameraNavigator::default(),
             stylus_nav_backend: 0,
@@ -839,6 +1060,8 @@ impl EngineThreadState {
             frame_dirty_doc_bounds: None,
             last_stroke_end_point: None,
             stroke_id_counter: 1,
+            inside_acquired_frame: false,
+            pending_post_present_commit_ms: None,
             pending_stamp_primary_dabs: Vec::with_capacity(256),
             pending_stamp_secondary_dabs: Vec::with_capacity(128),
             pending_cmix_dabs: Vec::with_capacity(128),
@@ -852,14 +1075,22 @@ impl EngineThreadState {
             stashed_nav_events: VecDeque::with_capacity(16),
             cursor_local_phys: None,
             cursor_over_occluded: false,
+            cursor_shape: None,
+            cursor_dyn_angle_deg: 0.0,
+            cursor_dyn_has_angle: false,
+            cursor_dir_anchor: None,
             last_tablet_sample_ms: f64::NEG_INFINITY,
             last_wintab_sample_ms: f64::NEG_INFINITY,
             active_stroke_backend: 0,
+            active_mouse_stroke_start: None,
             dirty: false,
             pending_doc_sync: false,
             pending_camera_emit: false,
             pending_camera_commit: false,
             pending_wheel_commit_deadline_ms: None,
+            camera_settle_warmup_deadline_ms: None,
+            skipped_retry_after_ms: 0.0,
+            compositor_trimmed_since_last_present: false,
             last_camera_emit_ms: 0.0,
             last_diag_emit_ms: now,
             last_pointer_stat_ms: 0.0,
@@ -869,6 +1100,7 @@ impl EngineThreadState {
             newest_input_timestamp_ms: 0.0,
             ema_frame_time_ms: 0.0,
             ema_input_latency_ms: 0.0,
+            ema_sync_readback_ms: 0.0,
             last_present_ms: 0.0,
             ema_active_frame_interval_ms: 0.0,
             active_interval_count: 0,
@@ -891,6 +1123,23 @@ impl EngineThreadState {
             .store(self.is_any_stroke_active(), Ordering::Release);
     }
 
+    #[inline]
+    fn trigger_memory_pager(&self) {
+        if let Some(ref tx) = self.memory_pager_tx {
+            let _ = tx.try_send(());
+        }
+    }
+
+    #[inline]
+    fn refresh_has_selection_cache(&self) {
+        let has_sel = self
+            .documents
+            .read()
+            .active_document()
+            .is_some_and(|d| d.selection.as_ref().is_some_and(|s| !s.is_empty()));
+        self.has_selection_cache.store(has_sel, Ordering::Release);
+    }
+
     fn clear_pending_stroke_batch(&mut self) {
         self.pending_stamp_primary_dabs.clear();
         self.pending_stamp_secondary_dabs.clear();
@@ -904,24 +1153,111 @@ impl EngineThreadState {
     fn cancel_active_stroke(&mut self) {
         self.active_gpu_stroke = None;
         self.active_stroke_backend = 0;
+        self.active_mouse_stroke_start = None;
+        self.pending_post_present_commit_ms = None;
         self.clear_pending_stroke_batch();
         self.stroke_pipeline.reset();
         self.legacy_stroke_gen.reset();
         self.legacy_pending_dabs.clear();
         self.frame_dirty_doc_bounds = None;
-        self.renderer.clear_live_stroke();
+        if let Some(r) = self.renderer.0.as_mut() {
+            r.clear_live_stroke();
+            r.set_cursor_tether(None);
+        }
         self.stroke_active.store(false, Ordering::Release);
         self.dirty = true;
     }
 
-    /// Sends high-frequency telemetry events ONLY while queue headroom remains so critical
-    /// state-sync events (`StrokeCommitted`, `HistoryChanged`, `ThumbnailsUpdated`,
-    /// `SelectionChanged`, `ViewportInvalidated`) can never be starved or dropped.
+    /// Sends lossless critical state-sync events (`StrokeCommitted`, `HistoryChanged`,
+    /// `SelectionChanged`, `ViewportInvalidated`, `DeviceRecovered`, `CameraChanged { commit: true }`)
+    /// over the unbounded event channel so state updates are NEVER dropped on burst.
+    #[inline]
+    fn send_reliable_event(&self, evt: EngineEvent) {
+        let _ = self.event_tx.send(evt);
+    }
+
+    /// Sends high-frequency coalescable telemetry (`PointerStat`, `Diagnostics`, non-commit
+    /// `CameraChanged`) ONLY while queue depth is below `TELEMETRY_QUEUE_SOFT_CAP`; counts any
+    /// shed telemetry frames in `dropped_events`.
     #[inline]
     fn send_throttled_event(&self, evt: EngineEvent) {
-        if self.event_tx.len() < 448 {
-            let _ = self.event_tx.try_send(evt);
+        if self.event_tx.len() < TELEMETRY_QUEUE_SOFT_CAP {
+            let _ = self.event_tx.send(evt);
+        } else {
+            self.dropped_events.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// Expands a dab slice in place with mirrored/rotated copies for all secondary symmetry branches.
+    fn expand_dabs_for_symmetry(dabs: &mut Vec<GpuBrushDab>, branches: &[SymmetryBranch]) {
+        if branches.is_empty() || dabs.is_empty() {
+            return;
+        }
+        let orig_len = dabs.len();
+        dabs.reserve(orig_len * branches.len());
+        for branch in branches {
+            for i in 0..orig_len {
+                let transformed = branch.transform_dab(&dabs[i]);
+                dabs.push(transformed);
+            }
+        }
+    }
+
+    /// Expands natural-paint bristle capsules in place for all secondary symmetry branches.
+    fn expand_capsules_for_symmetry(
+        capsules: &mut Vec<GpuBristleCapsule>,
+        branches: &[SymmetryBranch],
+    ) {
+        if branches.is_empty() || capsules.is_empty() {
+            return;
+        }
+        let orig_len = capsules.len();
+        capsules.reserve(orig_len * branches.len());
+        for branch in branches {
+            for i in 0..orig_len {
+                let transformed = branch.transform_capsule(&capsules[i]);
+                capsules.push(transformed);
+            }
+        }
+    }
+
+    /// Returns ribbon vertices plus mirrored/rotated symmetry branches into `out`.
+    fn expand_ribbon_verts_for_symmetry(
+        src: &[RibbonVertex],
+        branches: &[SymmetryBranch],
+    ) -> Vec<RibbonVertex> {
+        let mut out = Vec::with_capacity(src.len() * (1 + branches.len()));
+        out.extend_from_slice(src);
+        for branch in branches {
+            branch.transform_ribbon_vertices(src, &mut out);
+        }
+        out
+    }
+
+    fn union_symmetry_bounds(
+        mut base: Option<(f32, f32, f32, f32)>,
+        branches: &[SymmetryBranch],
+    ) -> Option<(f32, f32, f32, f32)> {
+        let Some((x0, y0, x1, y1)) = base else {
+            return None;
+        };
+        if branches.is_empty() {
+            return base;
+        }
+        let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
+        for branch in branches {
+            for &(cx, cy) in &corners {
+                let (nx, ny) = branch.transform_point(cx as f64, cy as f64);
+                let (nxf, nyf) = (nx as f32, ny as f32);
+                if let Some(ref mut b) = base {
+                    b.0 = b.0.min(nxf);
+                    b.1 = b.1.min(nyf);
+                    b.2 = b.2.max(nxf);
+                    b.3 = b.3.max(nyf);
+                }
+            }
+        }
+        base
     }
 
     fn sync_viewport_frustum_locked(&self, mgr: &mut DocumentManager) {
@@ -965,9 +1301,13 @@ impl EngineThreadState {
         // uploads visible tiles lazily on demand!
         let mgr = self.documents.read();
         if let Some(doc) = mgr.active_document() {
+            let has_sel = doc.selection.as_ref().is_some_and(|s| !s.is_empty());
+            self.has_selection_cache.store(has_sel, Ordering::Release);
             self.renderer.sync_document_lazy(doc);
             *self.shared_pool_stats.write() = self.renderer.gpu_pool_stats();
             self.dirty = true;
+        } else {
+            self.has_selection_cache.store(false, Ordering::Release);
         }
     }
 
@@ -1051,17 +1391,17 @@ impl EngineThreadState {
         }
     }
 
-    /// Coarse curvature-preserving Bezier sampling for `BristleRibbonSimulator` (which already
-    /// performs physical substepping), eliminating redundant double-subdivision!
+    /// Adaptive curvature-preserving Bezier sampling for `BristleRibbonSimulator` so fast curved
+    /// strokes stay silky smooth without polygonal facets while still avoiding redundant over-subdivision.
     fn sample_segments_for_natural_paint(
         segs: &[CubicBezierSegment],
         brush_size: f32,
         out: &mut Vec<StrokePoint>,
     ) {
-        let target_step = (brush_size as f64 * 0.22).clamp(5.0, 18.0);
+        let target_step = (brush_size as f64 * 0.16).clamp(3.0, 12.0);
         for seg in segs {
             let chord = (seg.p3.x - seg.p0.x).hypot(seg.p3.y - seg.p0.y);
-            let steps = ((chord / target_step).ceil() as usize).clamp(1, 8);
+            let steps = ((chord / target_step).ceil() as usize).clamp(2, 24);
             for s in 1..=steps {
                 let t = s as f64 / steps as f64;
                 let (x, y, _, _) = seg.eval_pos_tangent(t);
@@ -1083,16 +1423,41 @@ impl EngineThreadState {
         }
     }
 
+    /// Transforms screen-space stylus `(tilt_x, tilt_y, twist)` into document space using the
+    /// current camera rotation and flip flags (`#7.3`), while guarding zero-twist non-Art-Pen
+    /// styluses against spurious rotation on rotated canvases.
+    #[inline]
+    fn transform_sample_tilt_twist(&self, sample: &NativeInputSample) -> (f32, f32, f32) {
+        let brush = self
+            .active_gpu_stroke
+            .as_ref()
+            .map(|s| &s.brush)
+            .unwrap_or(&self.full_brush);
+        let transform_twist = sample.twist.abs() > 1e-4
+            || brush.custom_tip_angle_dynamics == CspAngleDynamicsMode::Twist
+            || self.cursor_cfg.rotation_source == CursorRotationSource::Twist;
+        transform_screen_tilt_twist_to_doc(
+            sample.tilt_x,
+            sample.tilt_y,
+            sample.twist,
+            self.camera.rotation,
+            self.camera.flip_x,
+            self.camera.flip_y,
+            transform_twist,
+        )
+    }
+
     /// Starts a Phase 4/5 native GPU stroke on the active editable raster layer (or 8-bit layer mask / selection mask).
     fn begin_native_gpu_stroke(
         &mut self,
         doc_x: f64,
         doc_y: f64,
         sample: NativeInputSample,
+        force_temp_eraser: bool,
+        straight_line_anchor: bool,
     ) {
-        let shift_held = (sample.buttons & 0x0100) != 0;
         let alt_held = (sample.buttons & 0x0200) != 0;
-        let inverted_eraser = (sample.buttons & 8) != 0;
+        let inverted_eraser = (sample.buttons & 8) != 0 || force_temp_eraser;
         let is_selection_stroke = self.policy.active_tool.is_selection_brush_tool();
         let is_selection_erase =
             self.policy.active_tool == crate::types::NativeToolKind::SelectEraser || inverted_eraser;
@@ -1209,22 +1574,24 @@ impl EngineThreadState {
             ^ (sample.timestamp_ms.to_bits());
 
         let primary_metrics = self.renderer.resolve_brush_tip_metrics(&stroke_brush);
-        let primary_emitter = StrokeDabEmitter::new(
+        let mut primary_emitter = StrokeDabEmitter::new(
             stroke_brush.clone(),
             stroke_seed,
             primary_metrics.0,
             primary_metrics.1,
         );
+        primary_emitter.set_viewport_zoom(self.camera.zoom);
 
         let (secondary_metrics, secondary_emitter) =
             if let Some(sec_cfg) = stroke_brush.build_secondary_brush_config() {
                 let sm = self.renderer.resolve_brush_tip_metrics(&sec_cfg);
-                let se = StrokeDabEmitter::new(
+                let mut se = StrokeDabEmitter::new(
                     sec_cfg,
                     stroke_seed ^ 0xA5A5_5A5A_F0F0_0F0F,
                     sm.0,
                     sm.1,
                 );
+                se.set_viewport_zoom(self.camera.zoom);
                 (Some(sm), Some(se))
             } else {
                 (None, None)
@@ -1239,8 +1606,12 @@ impl EngineThreadState {
                 doc_h,
                 stroke_brush.clone(),
             );
+            self.renderer
+                .set_natural_paint_stroke_rand_offset(grain_offset);
+            let mut simulator = BristleRibbonSimulator::new(&stroke_brush, stroke_seed as u32);
+            simulator.set_viewport_zoom(self.camera.zoom);
             ActiveStrokeKind::NaturalPaint {
-                simulator: BristleRibbonSimulator::new(&stroke_brush, stroke_seed as u32),
+                simulator,
                 before_impasto_tiles: HashMap::with_capacity(16),
             }
         } else if !is_mask_stroke && stroke_brush.is_color_mixing_stamp_brush() {
@@ -1263,20 +1634,20 @@ impl EngineThreadState {
                 grain_offset,
             );
             let (tw, th, sub_c) = self.renderer.resolve_ribbon_tip_dims(&stroke_brush);
-            let primary = RibbonMeshBuilder::new(tw, th, sub_c, stroke_seed);
+            let mut primary = RibbonMeshBuilder::new(tw, th, sub_c, stroke_seed);
+            primary.set_viewport_zoom(self.camera.zoom);
             let (secondary, secondary_cfg) =
                 if let Some(sec_cfg) = stroke_brush.build_secondary_brush_config() {
                     if sec_cfg.is_ribbon {
                         let (stw, sth, ssub) = self.renderer.resolve_ribbon_tip_dims(&sec_cfg);
-                        (
-                            Some(RibbonMeshBuilder::new(
-                                stw,
-                                sth,
-                                ssub,
-                                stroke_seed ^ 0xA5A5_5A5A_F0F0_0F0F,
-                            )),
-                            Some(Box::new(sec_cfg)),
-                        )
+                        let mut sec = RibbonMeshBuilder::new(
+                            stw,
+                            sth,
+                            ssub,
+                            stroke_seed ^ 0xA5A5_5A5A_F0F0_0F0F,
+                        );
+                        sec.set_viewport_zoom(self.camera.zoom);
+                        (Some(sec), Some(Box::new(sec_cfg)))
                     } else {
                         (None, None)
                     }
@@ -1308,6 +1679,10 @@ impl EngineThreadState {
             use_pressure: stroke_brush.use_pressure,
             pressure_curve_gamma: stroke_brush.pressure_curve_gamma,
             brush_pressure_lut: self.brush_pressure_lut.clone(),
+            pressure_smoothing: stroke_brush.pressure_smoothing,
+            pressure_input_min: stroke_brush.pressure_input_min,
+            pressure_input_max: stroke_brush.pressure_input_max,
+            ignore_global_pressure_curve: stroke_brush.ignore_global_pressure_curve,
             global_pressure_curve: self.global_pressure_curve.clone(),
             global_pressure_lut: self.global_pressure_lut.clone(),
             stabilization: stroke_brush.stabilization,
@@ -1320,24 +1695,36 @@ impl EngineThreadState {
             perspective_ruler: self.perspective_ruler.clone(),
         };
 
-        let shift_anchor = if shift_held {
+        let shift_anchor = if straight_line_anchor {
             self.last_stroke_end_point
         } else {
             None
         };
 
+        self.stroke_pipeline.set_stabilizer_mode(
+            stroke_brush.stabilizer_mode,
+            stroke_brush.pull_string_radius,
+        );
+        let (doc_tilt_x, doc_tilt_y, doc_twist) = self.transform_sample_tilt_twist(&sample);
         let step = self.stroke_pipeline.begin(
             doc_x,
             doc_y,
             sample.pressure,
-            sample.tilt_x,
-            sample.tilt_y,
-            sample.twist,
+            doc_tilt_x,
+            doc_tilt_y,
+            doc_twist,
             sample.timestamp_ms,
             alt_held,
             shift_anchor,
             pipe_cfg,
         );
+
+        let symmetry_branches = self
+            .symmetry_ruler
+            .as_ref()
+            .filter(|cfg| cfg.is_active())
+            .map(SymmetryRulerConfig::mirrored_branches)
+            .unwrap_or_default();
 
         let mut active = ActiveGpuStroke {
             doc_id,
@@ -1353,6 +1740,7 @@ impl EngineThreadState {
             secondary_tip_metrics: secondary_metrics,
             primary_emitter,
             secondary_emitter,
+            symmetry_branches,
             before_tiles: HashMap::with_capacity(32),
             before_mask_tiles: HashMap::with_capacity(16),
         };
@@ -1463,14 +1851,42 @@ impl EngineThreadState {
     ) {
         match &mut active.kind {
             ActiveStrokeKind::Stamp => {
+                if finish_ribbon {
+                    active.primary_emitter.flush_pending_initial_point(
+                        None,
+                        0.0,
+                        &mut self.pending_stamp_primary_dabs,
+                    );
+                    if let Some(ref mut se) = active.secondary_emitter {
+                        se.flush_pending_initial_point(
+                            None,
+                            0.0,
+                            &mut self.pending_stamp_secondary_dabs,
+                        );
+                    }
+                }
                 if self.pending_stamp_primary_dabs.is_empty()
                     && self.pending_stamp_secondary_dabs.is_empty()
                 {
                     return;
                 }
+                if !active.symmetry_branches.is_empty() {
+                    Self::expand_dabs_for_symmetry(
+                        &mut self.pending_stamp_primary_dabs,
+                        &active.symmetry_branches,
+                    );
+                    Self::expand_dabs_for_symmetry(
+                        &mut self.pending_stamp_secondary_dabs,
+                        &active.symmetry_branches,
+                    );
+                }
                 self.active_stroke_dabs += self.pending_stamp_primary_dabs.len() as u64;
                 let mut union_bounds: Option<(f32, f32, f32, f32)> = None;
-                for d in &self.pending_stamp_primary_dabs {
+                for d in self
+                    .pending_stamp_primary_dabs
+                    .iter()
+                    .chain(self.pending_stamp_secondary_dabs.iter())
+                {
                     let b = d.doc_bounds();
                     union_bounds = Some(match union_bounds {
                         Some(p) => (p.0.min(b.0), p.1.min(b.1), p.2.max(b.2), p.3.max(b.3)),
@@ -1507,16 +1923,8 @@ impl EngineThreadState {
                     secondary_verts.clear();
                 }
                 let mut bounds: Option<(f32, f32, f32, f32)> = None;
-                if !self.pending_ribbon_pts.is_empty() {
-                    bounds =
-                        primary.push_points(&self.pending_ribbon_pts, &active.brush, primary_verts);
-                    if let (Some(sec), Some(scfg)) = (secondary.as_mut(), secondary_cfg.as_ref()) {
-                        let _ = sec.push_points(&self.pending_ribbon_pts, scfg, secondary_verts);
-                    }
-                    self.pending_ribbon_pts.clear();
-                }
-                if finish_ribbon {
-                    if let Some(fb) = primary.finish(&active.brush, primary_verts) {
+                let mut merge_bounds = |fb: Option<(f32, f32, f32, f32)>| {
+                    if let Some(fb) = fb {
                         bounds = Some(match bounds {
                             Some(p) => (
                                 p.0.min(fb.0),
@@ -1527,17 +1935,50 @@ impl EngineThreadState {
                             None => fb,
                         });
                     }
+                };
+                if !self.pending_ribbon_pts.is_empty() {
+                    merge_bounds(primary.push_points(
+                        &self.pending_ribbon_pts,
+                        &active.brush,
+                        primary_verts,
+                    ));
                     if let (Some(sec), Some(scfg)) = (secondary.as_mut(), secondary_cfg.as_ref()) {
-                        let _ = sec.finish(scfg, secondary_verts);
+                        merge_bounds(sec.push_points(
+                            &self.pending_ribbon_pts,
+                            scfg,
+                            secondary_verts,
+                        ));
+                    }
+                    self.pending_ribbon_pts.clear();
+                }
+                if finish_ribbon {
+                    merge_bounds(primary.finish(&active.brush, primary_verts));
+                    if let (Some(sec), Some(scfg)) = (secondary.as_mut(), secondary_cfg.as_ref()) {
+                        merge_bounds(sec.finish(scfg, secondary_verts));
                     }
                 }
                 if !primary_verts.is_empty() || !secondary_verts.is_empty() {
-                    self.active_stroke_dabs += (primary_verts.len() / 6) as u64;
-                    let newly_touched = self.renderer.stamp_gpu_ribbon_vertices(
-                        primary_verts,
-                        secondary_verts,
-                        is_once,
-                    );
+                    let newly_touched = if active.symmetry_branches.is_empty() {
+                        self.active_stroke_dabs += (primary_verts.len() / 6) as u64;
+                        self.renderer.stamp_gpu_ribbon_vertices(
+                            primary_verts,
+                            secondary_verts,
+                            is_once,
+                        )
+                    } else {
+                        let exp_p = Self::expand_ribbon_verts_for_symmetry(
+                            primary_verts,
+                            &active.symmetry_branches,
+                        );
+                        let exp_s = Self::expand_ribbon_verts_for_symmetry(
+                            secondary_verts,
+                            &active.symmetry_branches,
+                        );
+                        self.active_stroke_dabs += (exp_p.len() / 6) as u64;
+                        bounds = Self::union_symmetry_bounds(bounds, &active.symmetry_branches);
+                        self.renderer
+                            .stamp_gpu_ribbon_vertices(&exp_p, &exp_s, is_once)
+                    };
                     self.perf_counters
                         .stamp_dispatches
                         .fetch_add(1, Ordering::Relaxed);
@@ -1566,7 +2007,18 @@ impl EngineThreadState {
                 if self.pending_np_capsules.is_empty() {
                     return;
                 }
+                if !active.symmetry_branches.is_empty() {
+                    Self::expand_capsules_for_symmetry(
+                        &mut self.pending_np_capsules,
+                        &active.symmetry_branches,
+                    );
+                }
                 self.active_stroke_dabs += self.pending_np_capsules.len() as u64;
+                let (avg_vel_screen, avg_taper) = simulator.take_batch_context();
+                self.renderer
+                    .brush_engine_mut()
+                    .natural_paint
+                    .set_pending_bristle_context(avg_vel_screen, avg_taper);
                 let (newly_touched, bounds) = {
                     let mgr = self.documents.read();
                     let scratch = Arc::clone(mgr.scratch_backend());
@@ -1595,11 +2047,40 @@ impl EngineThreadState {
                 }
             }
             ActiveStrokeKind::ColorMixingStamp => {
+                if finish_ribbon {
+                    active.primary_emitter.flush_pending_initial_point(
+                        None,
+                        0.0,
+                        &mut self.pending_cmix_dabs,
+                    );
+                    if let Some(ref mut se) = active.secondary_emitter {
+                        se.flush_pending_initial_point(
+                            None,
+                            0.0,
+                            &mut self.pending_cmix_secondary_dabs,
+                        );
+                    }
+                }
                 if self.pending_cmix_dabs.is_empty() && self.pending_cmix_secondary_dabs.is_empty() {
                     return;
                 }
+                if !active.symmetry_branches.is_empty() {
+                    Self::expand_dabs_for_symmetry(
+                        &mut self.pending_cmix_dabs,
+                        &active.symmetry_branches,
+                    );
+                    Self::expand_dabs_for_symmetry(
+                        &mut self.pending_cmix_secondary_dabs,
+                        &active.symmetry_branches,
+                    );
+                }
                 self.active_stroke_dabs += self.pending_cmix_dabs.len() as u64;
-                let (newly_touched, bounds) = {
+                let cmix_tel = active.primary_emitter.take_telemetry();
+                self.renderer
+                    .brush_engine_mut()
+                    .natural_paint
+                    .set_pending_cmix_telemetry(cmix_tel);
+                let (newly_touched, mut bounds) = {
                     let mgr = self.documents.read();
                     let scratch = Arc::clone(mgr.scratch_backend());
                     if let Some(doc) = mgr.get_document(&active.doc_id) {
@@ -1618,6 +2099,13 @@ impl EngineThreadState {
                         (Vec::new(), None)
                     }
                 };
+                for d in &self.pending_cmix_secondary_dabs {
+                    let b = d.doc_bounds();
+                    bounds = Some(match bounds {
+                        Some(p) => (p.0.min(b.0), p.1.min(b.1), p.2.max(b.2), p.3.max(b.3)),
+                        None => b,
+                    });
+                }
                 self.perf_counters
                     .stamp_dispatches
                     .fetch_add(1, Ordering::Relaxed);
@@ -1661,24 +2149,25 @@ impl EngineThreadState {
         }
 
         let alt_held = (sample.buttons & 0x0200) != 0;
+        let (doc_tilt_x, doc_tilt_y, doc_twist) = self.transform_sample_tilt_twist(&sample);
         let step = self.stroke_pipeline.push_move(
             doc_x,
             doc_y,
             sample.pressure,
-            sample.tilt_x,
-            sample.tilt_y,
-            sample.twist,
+            doc_tilt_x,
+            doc_tilt_y,
+            doc_twist,
             sample.timestamp_ms,
             alt_held,
         );
 
-        if step.sealed_segments.is_empty() {
+        if step.initial_point.is_none() && step.sealed_segments.is_empty() {
             self.dirty = true;
             return;
         }
 
         if let Some(mut active) = self.active_gpu_stroke.take() {
-            self.accumulate_stroke_step(&mut active, None, &step.sealed_segments);
+            self.accumulate_stroke_step(&mut active, step.initial_point, &step.sealed_segments);
             self.active_gpu_stroke = Some(active);
         }
         self.dirty = true;
@@ -1693,6 +2182,8 @@ impl EngineThreadState {
 
     fn finish_and_commit_gpu_stroke_inner(&mut self, lift_timestamp_ms: f64) {
         self.active_stroke_backend = 0;
+        self.active_mouse_stroke_start = None;
+        self.renderer.set_cursor_tether(None);
         let Some(mut active) = self.active_gpu_stroke.take() else {
             if self.legacy_stroke_gen.is_active() {
                 self.legacy_stroke_gen.end();
@@ -1716,96 +2207,272 @@ impl EngineThreadState {
             ActiveStrokeKind::NaturalPaint { .. } | ActiveStrokeKind::ColorMixingStamp
         );
 
-        if matches!(
-            active.kind,
-            ActiveStrokeKind::Stamp | ActiveStrokeKind::ColorMixingStamp
-        ) && active.brush.requires_finalize_reraster()
-            && finalized_points.len() >= 2
-        {
+        if active.brush.requires_finalize_reraster() && finalized_points.len() >= 2 {
             self.clear_pending_stroke_batch();
             let segs = polyline_to_bezier_segments(&finalized_points, 0.0);
             let total_len: f64 = finalized_points
                 .windows(2)
                 .map(|w| (w[1].x - w[0].x).hypot(w[1].y - w[0].y))
                 .sum();
-
-            let mut p_emitter = StrokeDabEmitter::new(
-                active.brush.clone(),
-                active.stroke_seed,
-                active.primary_tip_metrics.0,
-                active.primary_tip_metrics.1,
-            );
-            let mut s_emitter = active.brush.build_secondary_brush_config().map(|sec_cfg| {
-                let sm = active.secondary_tip_metrics.unwrap_or((1, 1.0));
-                StrokeDabEmitter::new(
-                    sec_cfg,
-                    active.stroke_seed ^ 0xA5A5_5A5A_F0F0_0F0F,
-                    sm.0,
-                    sm.1,
-                )
-            });
-
-            let mut p_dabs = Vec::with_capacity(256);
-            let mut s_dabs = Vec::with_capacity(256);
-            for seg in &segs {
-                p_emitter.emit_segment(seg, Some(total_len), exit_vel, &mut p_dabs);
-                if let Some(ref mut se) = s_emitter {
-                    se.emit_segment(seg, Some(total_len), exit_vel, &mut s_dabs);
-                }
-            }
-
             let (doc_w, doc_h) = self.renderer.doc_size();
-            if matches!(active.kind, ActiveStrokeKind::ColorMixingStamp) {
-                self.renderer.begin_natural_paint_stroke(
-                    &active.doc_id,
-                    &active.layer_id,
-                    doc_w,
-                    doc_h,
-                    active.brush.clone(),
-                );
-                self.renderer
-                    .set_natural_paint_stroke_rand_offset(p_emitter.stroke_grain_offset);
-                if !p_dabs.is_empty() || !s_dabs.is_empty() {
-                    let newly_touched = {
-                        let mgr = self.documents.read();
-                        let scratch = Arc::clone(mgr.scratch_backend());
-                        if let Some(doc) = mgr.get_document(&active.doc_id) {
-                            if let Some(layer) = doc.layer(&active.layer_id) {
-                                self.renderer
-                                    .dispatch_color_mixing_dabs_with_secondary(
-                                        doc,
-                                        layer,
-                                        &p_dabs,
-                                        &s_dabs,
-                                        Some(scratch.as_ref()),
-                                    )
-                                    .0
+            let grain_offset = active.primary_emitter.stroke_grain_offset;
+
+            match &active.kind {
+                ActiveStrokeKind::Stamp | ActiveStrokeKind::ColorMixingStamp => {
+                    let mut p_emitter = StrokeDabEmitter::new(
+                        active.brush.clone(),
+                        active.stroke_seed,
+                        active.primary_tip_metrics.0,
+                        active.primary_tip_metrics.1,
+                    );
+                    p_emitter.set_viewport_zoom(self.camera.zoom);
+                    let mut s_emitter = active.brush.build_secondary_brush_config().map(|sec_cfg| {
+                        let sm = active.secondary_tip_metrics.unwrap_or((1, 1.0));
+                        let mut se = StrokeDabEmitter::new(
+                            sec_cfg,
+                            active.stroke_seed ^ 0xA5A5_5A5A_F0F0_0F0F,
+                            sm.0,
+                            sm.1,
+                        );
+                        se.set_viewport_zoom(self.camera.zoom);
+                        se
+                    });
+
+                    let mut p_dabs = Vec::with_capacity(256);
+                    let mut s_dabs = Vec::with_capacity(256);
+                    if let Some(first_pt) = finalized_points.first() {
+                        p_emitter.emit_initial_point(
+                            first_pt,
+                            Some(total_len),
+                            exit_vel,
+                            &mut p_dabs,
+                        );
+                        if let Some(ref mut se) = s_emitter {
+                            se.emit_initial_point(
+                                first_pt,
+                                Some(total_len),
+                                exit_vel,
+                                &mut s_dabs,
+                            );
+                        }
+                    }
+                    for seg in &segs {
+                        p_emitter.emit_segment(seg, Some(total_len), exit_vel, &mut p_dabs);
+                        if let Some(ref mut se) = s_emitter {
+                            se.emit_segment(seg, Some(total_len), exit_vel, &mut s_dabs);
+                        }
+                    }
+                    p_emitter.flush_pending_initial_point(Some(total_len), exit_vel, &mut p_dabs);
+                    if let Some(ref mut se) = s_emitter {
+                        se.flush_pending_initial_point(Some(total_len), exit_vel, &mut s_dabs);
+                    }
+                    if !active.symmetry_branches.is_empty() {
+                        Self::expand_dabs_for_symmetry(&mut p_dabs, &active.symmetry_branches);
+                        Self::expand_dabs_for_symmetry(&mut s_dabs, &active.symmetry_branches);
+                    }
+
+                    if matches!(active.kind, ActiveStrokeKind::ColorMixingStamp) {
+                        self.renderer
+                            .brush_engine_mut()
+                            .natural_paint
+                            .prepare_finalize_reraster();
+                        self.renderer.begin_natural_paint_stroke(
+                            &active.doc_id,
+                            &active.layer_id,
+                            doc_w,
+                            doc_h,
+                            active.brush.clone(),
+                        );
+                        self.renderer
+                            .set_natural_paint_stroke_rand_offset(p_emitter.stroke_grain_offset);
+                        if !p_dabs.is_empty() || !s_dabs.is_empty() {
+                            let cmix_tel = p_emitter.take_telemetry();
+                            self.renderer
+                                .brush_engine_mut()
+                                .natural_paint
+                                .set_pending_cmix_telemetry(cmix_tel);
+                            let newly_touched = {
+                                let mgr = self.documents.read();
+                                let scratch = Arc::clone(mgr.scratch_backend());
+                                if let Some(doc) = mgr.get_document(&active.doc_id) {
+                                    if let Some(layer) = doc.layer(&active.layer_id) {
+                                        self.renderer
+                                            .dispatch_color_mixing_dabs_with_secondary(
+                                                doc,
+                                                layer,
+                                                &p_dabs,
+                                                &s_dabs,
+                                                Some(scratch.as_ref()),
+                                            )
+                                            .0
+                                    } else {
+                                        Vec::new()
+                                    }
+                                } else {
+                                    Vec::new()
+                                }
+                            };
+                            self.perf_counters
+                                .stamp_dispatches
+                                .fetch_add(1, Ordering::Relaxed);
+                            self.capture_cow_before_tiles(&mut active, &newly_touched);
+                        }
+                    } else {
+                        self.renderer.begin_gpu_stroke(
+                            doc_w,
+                            doc_h,
+                            active.mono_layer,
+                            active.brush.clone(),
+                            p_emitter.stroke_grain_offset,
+                        );
+                        self.renderer
+                            .set_selection_brush_stroke(active.is_selection_stroke);
+                        if !p_dabs.is_empty() || !s_dabs.is_empty() {
+                            let newly_touched =
+                                self.renderer.stamp_gpu_stroke_dabs(&p_dabs, &s_dabs);
+                            self.perf_counters
+                                .stamp_dispatches
+                                .fetch_add(1, Ordering::Relaxed);
+                            self.capture_cow_before_tiles(&mut active, &newly_touched);
+                        }
+                    }
+                }
+                ActiveStrokeKind::Ribbon { .. } => {
+                    let mut pts = Vec::with_capacity(finalized_points.len() * 4);
+                    if let Some(&first_pt) = finalized_points.first() {
+                        pts.push(first_pt);
+                    }
+                    Self::sample_segments_to_points(&segs, &mut pts);
+                    self.renderer.begin_gpu_stroke(
+                        doc_w,
+                        doc_h,
+                        active.mono_layer,
+                        active.brush.clone(),
+                        grain_offset,
+                    );
+                    self.renderer
+                        .set_selection_brush_stroke(active.is_selection_stroke);
+                    let (tw, th, sub_c) = self.renderer.resolve_ribbon_tip_dims(&active.brush);
+                    let mut p_builder =
+                        RibbonMeshBuilder::new(tw, th, sub_c, active.stroke_seed);
+                    p_builder.set_viewport_zoom(self.camera.zoom);
+                    let mut p_verts = Vec::with_capacity(pts.len() * 6);
+                    let _ = p_builder.push_points_with_taper(
+                        &pts,
+                        &active.brush,
+                        Some(total_len),
+                        exit_vel,
+                        &mut p_verts,
+                    );
+                    let _ = p_builder.finish(&active.brush, &mut p_verts);
+
+                    let mut s_verts = Vec::new();
+                    if let Some(sec_cfg) = active.brush.build_secondary_brush_config() {
+                        if sec_cfg.is_ribbon {
+                            let (stw, sth, ssub) = self.renderer.resolve_ribbon_tip_dims(&sec_cfg);
+                            let mut s_builder = RibbonMeshBuilder::new(
+                                stw,
+                                sth,
+                                ssub,
+                                active.stroke_seed ^ 0xA5A5_5A5A_F0F0_0F0F,
+                            );
+                            s_builder.set_viewport_zoom(self.camera.zoom);
+                            s_verts.reserve(pts.len() * 6);
+                            let _ = s_builder.push_points_with_taper(
+                                &pts,
+                                &sec_cfg,
+                                Some(total_len),
+                                exit_vel,
+                                &mut s_verts,
+                            );
+                            let _ = s_builder.finish(&sec_cfg, &mut s_verts);
+                        }
+                    }
+
+                    if !p_verts.is_empty() || !s_verts.is_empty() {
+                        let newly_touched = if active.symmetry_branches.is_empty() {
+                            self.renderer
+                                .stamp_gpu_ribbon_vertices(&p_verts, &s_verts, true)
+                        } else {
+                            let exp_p = Self::expand_ribbon_verts_for_symmetry(
+                                &p_verts,
+                                &active.symmetry_branches,
+                            );
+                            let exp_s = Self::expand_ribbon_verts_for_symmetry(
+                                &s_verts,
+                                &active.symmetry_branches,
+                            );
+                            self.renderer.stamp_gpu_ribbon_vertices(&exp_p, &exp_s, true)
+                        };
+                        self.perf_counters
+                            .stamp_dispatches
+                            .fetch_add(1, Ordering::Relaxed);
+                        self.capture_cow_before_tiles(&mut active, &newly_touched);
+                    }
+                }
+                ActiveStrokeKind::NaturalPaint { .. } => {
+                    let mut pts = Vec::with_capacity(finalized_points.len() * 4);
+                    if let Some(&first_pt) = finalized_points.first() {
+                        pts.push(first_pt);
+                    }
+                    Self::sample_segments_for_natural_paint(&segs, active.brush.size, &mut pts);
+                    self.renderer
+                        .brush_engine_mut()
+                        .natural_paint
+                        .prepare_finalize_reraster();
+                    self.renderer.begin_natural_paint_stroke(
+                        &active.doc_id,
+                        &active.layer_id,
+                        doc_w,
+                        doc_h,
+                        active.brush.clone(),
+                    );
+                    self.renderer
+                        .set_natural_paint_stroke_rand_offset(grain_offset);
+                    let mut sim =
+                        BristleRibbonSimulator::new(&active.brush, active.stroke_seed as u32);
+                    sim.set_viewport_zoom(self.camera.zoom);
+                    sim.set_finalize_taper(Some(total_len), exit_vel);
+                    let mut capsules = Vec::with_capacity(pts.len() * 8);
+                    sim.step_points(&pts, &active.brush, &mut capsules);
+                    sim.flush_pending_tap(&active.brush, &mut capsules);
+                    if !active.symmetry_branches.is_empty() {
+                        Self::expand_capsules_for_symmetry(
+                            &mut capsules,
+                            &active.symmetry_branches,
+                        );
+                    }
+                    if !capsules.is_empty() {
+                        let (avg_vel_screen, avg_taper) = sim.take_batch_context();
+                        self.renderer
+                            .brush_engine_mut()
+                            .natural_paint
+                            .set_pending_bristle_context(avg_vel_screen, avg_taper);
+                        let newly_touched = {
+                            let mgr = self.documents.read();
+                            let scratch = Arc::clone(mgr.scratch_backend());
+                            if let Some(doc) = mgr.get_document(&active.doc_id) {
+                                if let Some(layer) = doc.layer(&active.layer_id) {
+                                    self.renderer
+                                        .dispatch_natural_paint_capsules(
+                                            doc,
+                                            layer,
+                                            &capsules,
+                                            Some(scratch.as_ref()),
+                                        )
+                                        .0
+                                } else {
+                                    Vec::new()
+                                }
                             } else {
                                 Vec::new()
                             }
-                        } else {
-                            Vec::new()
-                        }
-                    };
-                    self.perf_counters
-                        .stamp_dispatches
-                        .fetch_add(1, Ordering::Relaxed);
-                    self.capture_cow_before_tiles(&mut active, &newly_touched);
-                }
-            } else {
-                self.renderer.begin_gpu_stroke(
-                    doc_w,
-                    doc_h,
-                    active.mono_layer,
-                    active.brush.clone(),
-                    p_emitter.stroke_grain_offset,
-                );
-                if !p_dabs.is_empty() || !s_dabs.is_empty() {
-                    let newly_touched = self.renderer.stamp_gpu_stroke_dabs(&p_dabs, &s_dabs);
-                    self.perf_counters
-                        .stamp_dispatches
-                        .fetch_add(1, Ordering::Relaxed);
-                    self.capture_cow_before_tiles(&mut active, &newly_touched);
+                        };
+                        self.perf_counters
+                            .stamp_dispatches
+                            .fetch_add(1, Ordering::Relaxed);
+                        self.capture_cow_before_tiles(&mut active, &newly_touched);
+                    }
                 }
             }
         } else {
@@ -1860,7 +2527,9 @@ impl EngineThreadState {
             self.frame_dirty_doc_bounds = None;
             self.dirty = true;
             if let Some(selection) = sel_snap {
-                let _ = self.event_tx.try_send(EngineEvent::SelectionChanged {
+                self.has_selection_cache
+                    .store(selection.active, Ordering::Release);
+                self.send_reliable_event(EngineEvent::SelectionChanged {
                     doc_id: active.doc_id,
                     selection,
                 });
@@ -1881,6 +2550,7 @@ impl EngineThreadState {
                 mask_tiles: HashMap<TileCoord, Arc<TileData>>,
                 touched_coords: Vec<TileCoord>,
                 mask_default_value: u8,
+                doc_selection: Option<crate::selection::SparseSelectionMask>,
             },
             Raster {
                 scratch: Arc<dyn ScratchBackend>,
@@ -1933,6 +2603,7 @@ impl EngineThreadState {
                     mask_tiles,
                     touched_coords,
                     mask_default_value: layer.grid.mask_default_value,
+                    doc_selection: doc.selection.as_ref().map(|s| s.clone_without_floating()),
                 }
             } else {
                 // O(touched) Arc::clone of ONLY base tiles touched by this stroke (zero pixel copies!)
@@ -1946,13 +2617,14 @@ impl EngineThreadState {
                     scratch,
                     alpha_locked,
                     mono_thresh,
-                    doc_selection: doc.selection.clone(),
+                    doc_selection: doc.selection.as_ref().map(|s| s.clone_without_floating()),
                     base_subset,
                 }
             }
         };
 
         // Execute GPU commit + staging readback completely OUTSIDE documents.write()!
+        let readback_start_ms = clock::now_ms();
         enum GpuCommitResult {
             NaturalPaint {
                 batch: crate::natural_paint::CommittedNaturalPaintBatch,
@@ -1994,6 +2666,7 @@ impl EngineThreadState {
                 mask_tiles,
                 touched_coords,
                 mask_default_value,
+                doc_selection,
             } => {
                 // Build temporary RGBA base grid ONLY for mask tiles touched by this stroke off the doc lock
                 let mut mask_base = SparseLayerGrid::new(TileFormat::Color32Bit);
@@ -2022,10 +2695,11 @@ impl EngineThreadState {
                     });
                 }
                 let mask_tmp_id = format!("{}__mask_tmp", active.layer_id);
-                let commit_res = self.renderer.commit_gpu_stroke_to_layer(
+                let commit_res = self.renderer.commit_gpu_stroke_to_layer_with_selection(
                     &active.doc_id,
                     &mask_tmp_id,
                     &mask_base,
+                    doc_selection.as_ref(),
                     Some(scratch.as_ref()),
                     false,
                     false,
@@ -2069,10 +2743,16 @@ impl EngineThreadState {
                 }
             },
         };
+        let readback_elapsed_ms = (clock::now_ms() - readback_start_ms).max(0.0) as f32;
+        self.ema_sync_readback_ms = if self.ema_sync_readback_ms <= 0.001 {
+            readback_elapsed_ms
+        } else {
+            self.ema_sync_readback_ms * 0.75 + readback_elapsed_ms * 0.25
+        };
 
         // Step B: Tight, microsecond documents.write() lock ONLY for applying committed tiles,
-        // recording CoW history deltas, draining dirty LOD coords, and taking a zero-copy
-        // Arc<TileData> snapshot for off-thread PNG thumbnail encoding!
+        // recording CoW history deltas, draining dirty LOD coords, and queueing a lightweight
+        // metadata-only thumbnail job (ZERO HashMap clone or memory-budget disk I/O under lock!).
         struct PostCommitWork {
             doc_id: String,
             layer_id: String,
@@ -2194,7 +2874,7 @@ impl EngineThreadState {
             if deltas.is_empty() {
                 None
             } else {
-                // Zero-copy O(N) Arc<TileData> snapshot for background thumbnail worker!
+                // Metadata-only job: ZERO `layer.grid.tiles` HashMap clone on the DX12 render thread!
                 let thumb_job = ThumbnailJob {
                     doc_id: active.doc_id.clone(),
                     layer_id: active.layer_id.clone(),
@@ -2202,18 +2882,6 @@ impl EngineThreadState {
                     doc_h,
                     layer_version: layer.grid.layer_version,
                     is_mask: mask_changed,
-                    tiles: if mask_changed {
-                        layer.grid.mask_tiles.clone()
-                    } else {
-                        layer.grid.tiles.clone()
-                    },
-                    mask_default_value: layer.grid.mask_default_value,
-                    tint: if mask_changed {
-                        None
-                    } else {
-                        crate::io::compositor_cpu::extract_layer_tint(layer)
-                    },
-                    scratch: Arc::clone(&scratch),
                 };
 
                 let is_eraser = active.brush.is_effective_eraser();
@@ -2234,7 +2902,6 @@ impl EngineThreadState {
                 );
                 let history = doc.history.snapshot();
                 self.sync_viewport_frustum_locked(&mut mgr);
-                let _ = mgr.enforce_memory_budget();
 
                 Some(PostCommitWork {
                     doc_id: active.doc_id,
@@ -2252,7 +2919,8 @@ impl EngineThreadState {
         };
 
         // Step C: Outside documents.write() — batch mipmaps (1 submit!), clear live stroke,
-        // dispatch off-thread thumbnail job (ZERO render-thread PNG encoding!), and emit events!
+        // wake off-lock background memory pager, dispatch lightweight thumbnail job, and emit
+        // lossless reliable state events!
         self.frame_dirty_doc_bounds = None;
 
         if let Some(work) = post_work {
@@ -2278,6 +2946,9 @@ impl EngineThreadState {
             *self.shared_pool_stats.write() = self.renderer.gpu_pool_stats();
             self.dirty = true;
 
+            // Offload L2 LZ4 / L3 scratch disk budget enforcement off the render thread & write lock!
+            self.trigger_memory_pager();
+
             // Offload PNG thumbnail generation to dedicated background worker thread
             if let Some(ref tx) = self.thumb_tx {
                 let _ = tx.send(work.thumb_job);
@@ -2292,7 +2963,7 @@ impl EngineThreadState {
                 Vec::new()
             };
             if let Some(eid) = work.entry_id {
-                let _ = self.event_tx.try_send(EngineEvent::StrokeCommitted {
+                self.send_reliable_event(EngineEvent::StrokeCommitted {
                     doc_id: work.doc_id,
                     layer_id: work.layer_id,
                     entry_id: eid,
@@ -2301,7 +2972,7 @@ impl EngineThreadState {
                     points: committed_pts,
                 });
             } else {
-                let _ = self.event_tx.try_send(EngineEvent::HistoryChanged {
+                self.send_reliable_event(EngineEvent::HistoryChanged {
                     doc_id: work.doc_id,
                     history: work.history,
                 });
@@ -2312,27 +2983,38 @@ impl EngineThreadState {
         }
     }
 
-    /// Generates ephemeral predicted-head dabs for ALL brush types (`Stamp`, `ColorMixingStamp`,
-    /// `NaturalPaint`, and `Ribbon`) WITHOUT mutating active stroke state or PRNG.
-    fn build_ephemeral_predicted_dabs(&self) -> Vec<GpuBrushDab> {
+    /// Generates ephemeral predicted-head dabs WITHOUT mutating active stroke state or PRNG.
+    /// Skips brushes whose visual geometry cannot be faithfully approximated by single-dab stamps
+    /// (`NaturalPaint`, `Ribbon`, Dual Brush, Wet Edge, Per-Stroke Paper Grain, pure `Smear`),
+    /// and passes `now_ms` for stationary-dwell decay so prediction never spears past a stopped pen.
+    fn build_ephemeral_predicted_dabs(&self, now_ms: f64) -> Vec<GpuBrushDab> {
         let Some(ref active) = self.active_gpu_stroke else {
             return Vec::new();
         };
-        let is_direct_replace = matches!(
+        if matches!(
             active.kind,
-            ActiveStrokeKind::NaturalPaint { .. } | ActiveStrokeKind::ColorMixingStamp
-        );
-        // Pure smear brushes pick up canvas pigment rather than depositing fg_color; skip fg preview
-        if is_direct_replace
-            && active.brush.mixing_mode == crate::brush::NaturalMixingMode::Smear
+            ActiveStrokeKind::NaturalPaint { .. } | ActiveStrokeKind::Ribbon { .. }
+        ) {
+            return Vec::new();
+        }
+        let is_cmix = matches!(active.kind, ActiveStrokeKind::ColorMixingStamp);
+        if is_cmix && active.brush.mixing_mode == crate::brush::NaturalMixingMode::Smear {
+            return Vec::new();
+        }
+        // Dual brush, wet edge, and per-stroke paper grain apply post-tile effects that raw
+        // viewport dabs cannot match -> skip ephemeral prediction to avoid ghost pops.
+        if active.secondary_emitter.is_some()
+            || active.brush.wet_edge > 0.01
+            || (active.brush.effective_grain_strength() > 0.005
+                && !active.brush.paper_texture_apply_each_plot)
         {
             return Vec::new();
         }
-        let pred_segs = self.stroke_pipeline.build_predicted_head();
+        let pred_segs = self.stroke_pipeline.build_predicted_head_at(now_ms);
         if pred_segs.is_empty() {
             return Vec::new();
         }
-        let mut temp_emitter = active.primary_emitter.clone();
+        let mut temp_emitter = active.primary_emitter.clone_for_prediction();
         let mut out = Vec::with_capacity(32);
         for seg in &pred_segs {
             temp_emitter.emit_segment(seg, None, 0.0, &mut out);
@@ -2341,8 +3023,8 @@ impl EngineThreadState {
                 break;
             }
         }
-        // Keep predicted head lightweight and visually matched on NaturalPaint / ColorMixingStamp
-        if is_direct_replace {
+        // Keep predicted head lightweight and visually matched on ColorMixingStamp
+        if is_cmix {
             let paint_scale = (active.brush.opacity.clamp(0.05, 1.0)
                 * active.brush.density_of_paint.clamp(0.15, 1.0)
                 * (0.35 + 0.65 * active.brush.amount_of_paint.clamp(0.0, 1.0)))
@@ -2351,11 +3033,19 @@ impl EngineThreadState {
                 dab.color_rgba[3] = (dab.color_rgba[3] * paint_scale).clamp(0.02, 0.92);
             }
         }
+        if !active.symmetry_branches.is_empty() {
+            Self::expand_dabs_for_symmetry(&mut out, &active.symmetry_branches);
+        }
         out
     }
 
     fn run_loop(&mut self) {
         while self.running.load(Ordering::Relaxed) {
+            #[cfg(test)]
+            if self.force_device_lost_test.swap(false, Ordering::AcqRel) {
+                self.recover_from_device_lost();
+                continue;
+            }
             if !self.renderer.is_present() {
                 self.recover_from_device_lost();
                 continue;
@@ -2377,30 +3067,34 @@ impl EngineThreadState {
 
             let now = clock::now_ms();
 
-            // Smoothly animate GPU marching ants (~30 Hz) ONLY when a selection is active & visible
-            let has_active_sel = self.visible
-                && self
-                    .documents
-                    .read()
-                    .active_document()
-                    .is_some_and(|d| d.selection.as_ref().is_some_and(|s| !s.is_empty()));
-            if has_active_sel {
+            // Post-camera-settle (~120 ms) stack cache warm-up so pan/zoom stop never hitches on next pen-down
+            if let Some(warmup_at) = self.camera_settle_warmup_deadline_ms {
+                if now >= warmup_at && !self.navigator.is_active() && !self.is_any_stroke_active() {
+                    self.camera_settle_warmup_deadline_ms = None;
+                    self.sync_viewport_frustum();
+                    self.dirty = true;
+                }
+            }
+
+            // Animate GPU marching ants at Wave 2A's 18 Hz idle cadence using lock-free cached
+            // selection presence (ZERO `documents.read()` per wake solely to poll selection!).
+            let has_active_sel =
+                self.visible && self.has_selection_cache.load(Ordering::Relaxed);
+            if has_active_sel && self.renderer.should_redraw_marching_ants_idle(now) {
                 self.dirty = true;
             }
 
             let can_render =
                 self.visible && self.viewport.width_px > 0 && self.viewport.height_px > 0;
-            if self.dirty && can_render {
+            if self.dirty && can_render && now >= self.skipped_retry_after_ms {
                 self.render_and_present(now);
-            } else {
+            } else if !self.dirty || !can_render {
                 if !self.legacy_pending_dabs.is_empty() {
                     self.legacy_pending_dabs.clear();
                 }
-                if !self.dirty || !can_render {
-                    // Prevent stale non-rendering hover/out-of-viewport timestamps from polluting
-                    // the next active stroke frame's input-to-present latency (I2P).
-                    self.newest_input_timestamp_ms = 0.0;
-                }
+                // Prevent stale non-rendering hover/out-of-viewport timestamps from polluting
+                // the next active stroke frame's input-to-present latency (I2P).
+                self.newest_input_timestamp_ms = 0.0;
             }
 
             self.flush_throttled_events(clock::now_ms());
@@ -2413,15 +3107,22 @@ impl EngineThreadState {
                 }
             }
 
-            let pending_render = self.dirty && can_render;
+            let now_after = clock::now_ms();
+            let waiting_skipped_backoff = self.dirty && can_render && now_after < self.skipped_retry_after_ms;
+            let pending_render = self.dirty && can_render && !waiting_skipped_backoff;
             let has_stashed_inputs =
                 !self.merged_samples.is_empty() || !self.stashed_nav_events.is_empty();
             let has_deferred_readback =
                 !self.deferred_readback_cmds.is_empty() && !self.is_any_stroke_active();
             if has_deferred_readback || has_stashed_inputs {
                 // Immediately continue next iteration without sleeping
+            } else if waiting_skipped_backoff {
+                let wait_ms = (self.skipped_retry_after_ms - now_after).clamp(1.0, 16.0) as u64;
+                self.wake.wait_timeout(Duration::from_millis(wait_ms));
             } else if has_active_sel && !pending_render {
-                self.wake.wait_timeout(Duration::from_millis(33));
+                self.wake.wait_timeout(Duration::from_millis(55));
+            } else if !pending_render && self.camera_settle_warmup_deadline_ms.is_some() {
+                self.wake.wait_timeout(Duration::from_millis(20));
             } else if !pending_render
                 && !self.pending_camera_emit
                 && !self.pending_camera_commit
@@ -2437,9 +3138,13 @@ impl EngineThreadState {
         self.stroke_active.store(false, Ordering::SeqCst);
         self.running.store(false, Ordering::SeqCst);
         self.deferred_readback_cmds.clear();
-        // Gracefully drain & stop the background thumbnail worker thread on engine shutdown
+        // Gracefully drain & stop background worker threads on engine shutdown
         self.thumb_tx.take();
         if let Some(worker) = self.thumb_worker.take() {
+            let _ = worker.join();
+        }
+        self.memory_pager_tx.take();
+        if let Some(worker) = self.memory_pager_worker.take() {
             let _ = worker.join();
         }
     }
@@ -2623,14 +3328,26 @@ impl EngineThreadState {
                     if self.camera != sanitized {
                         self.camera = sanitized;
                         self.sync_viewport_frustum();
+                        self.camera_settle_warmup_deadline_ms =
+                            Some(clock::now_ms() + CAMERA_SETTLE_WARMUP_DELAY_MS);
                         self.dirty = true;
                     }
                 }
                 EngineCommand::SetCursorConfig(cfg) => {
                     if self.cursor_cfg != cfg {
+                        if self.cursor_cfg.rotation_source != cfg.rotation_source {
+                            self.reset_cursor_rotation(true);
+                        }
                         self.cursor_cfg = cfg;
                         self.dirty = true;
                     }
+                }
+                EngineCommand::SetCursorShape(shape) => {
+                    self.renderer.set_cursor_shape(shape.as_deref());
+                    self.cursor_shape = shape;
+                    // A new brush tip starts upright; direction re-acquires on the next movement.
+                    self.reset_cursor_rotation(true);
+                    self.dirty = true;
                 }
                 EngineCommand::SetBrushParams(params) => {
                     self.brush_params = params;
@@ -2639,10 +3356,8 @@ impl EngineThreadState {
                 }
                 EngineCommand::SetFullBrushConfig(cfg) => {
                     self.brush_pressure_lut = cfg
-                        .pressure_curve
-                        .as_ref()
-                        .filter(|pts| pts.len() >= 2)
-                        .map(|pts| CompiledCurveLut::compile(pts));
+                        .effective_pressure_curve()
+                        .map(CompiledCurveLut::compile);
                     self.full_brush = *cfg;
                 }
                 EngineCommand::CleanDirtyBrush(preset_key) => {
@@ -2670,6 +3385,42 @@ impl EngineThreadState {
                     self.straight_ruler = straight;
                     self.perspective_ruler = perspective;
                 }
+                EngineCommand::SetSymmetryRuler(cfg) => {
+                    self.symmetry_ruler = cfg;
+                }
+                EngineCommand::SetStabilizerMode {
+                    mode,
+                    pull_string_radius_px,
+                } => {
+                    let r = pull_string_radius_px.max(0.0);
+                    self.full_brush.stabilizer_mode = mode;
+                    self.full_brush.pull_string_radius = r;
+                    self.stroke_pipeline.set_stabilizer_mode(mode, r);
+                    if mode != StabilizerMode::PullString {
+                        self.renderer.set_cursor_tether(None);
+                    }
+                    self.dirty = true;
+                }
+                EngineCommand::SetCursorProOptions(opts) => {
+                    self.cursor_pro_options = opts;
+                    self.renderer.set_cursor_pro_options(opts);
+                    self.dirty = true;
+                }
+                EngineCommand::BarrierFlushOrCancelStroke { commit, reply } => {
+                    if commit {
+                        if let Some(ts) = self.pending_post_present_commit_ms.take() {
+                            self.finish_and_commit_gpu_stroke(ts);
+                        } else if self.is_any_stroke_active() {
+                            self.finish_and_commit_gpu_stroke(clock::now_ms());
+                        }
+                    } else {
+                        self.pending_post_present_commit_ms = None;
+                        self.cancel_active_stroke();
+                    }
+                    self.sync_stroke_active_flag();
+                    self.refresh_has_selection_cache();
+                    let _ = reply.send(());
+                }
                 EngineCommand::UploadBrushTexture {
                     hash,
                     kind,
@@ -2678,6 +3429,18 @@ impl EngineThreadState {
                     height,
                     data,
                 } => {
+                    // Retain raw CPU bytes so DX12 device-lost recovery re-uploads custom tips
+                    // and paper textures automatically without requiring a frontend restart.
+                    self.uploaded_brush_textures.insert(
+                        hash.clone(),
+                        CachedBrushTexture {
+                            kind,
+                            is_png,
+                            width,
+                            height,
+                            data: data.clone(),
+                        },
+                    );
                     if let Err(err) = self
                         .renderer
                         .upload_brush_texture(hash, kind, is_png, width, height, data)
@@ -2732,7 +3495,8 @@ impl EngineThreadState {
                     };
                     if let Some((doc_id, history)) = cleared_info {
                         self.pending_doc_sync = true;
-                        let _ = self.event_tx.try_send(EngineEvent::HistoryChanged {
+                        self.refresh_has_selection_cache();
+                        self.send_reliable_event(EngineEvent::HistoryChanged {
                             doc_id,
                             history,
                         });
@@ -2743,6 +3507,7 @@ impl EngineThreadState {
                 }
                 EngineCommand::SyncActiveDocument => {
                     self.pending_doc_sync = true;
+                    self.refresh_has_selection_cache();
                     self.dirty = true;
                 }
                 EngineCommand::SetVramBudget(budget_bytes) => {
@@ -2760,7 +3525,7 @@ impl EngineThreadState {
                     self.renderer.schedule_reconfigure();
                     self.viewport_commit_pending = true;
                     self.dirty = true;
-                    let _ = self.event_tx.try_send(EngineEvent::ViewportInvalidated);
+                    self.send_reliable_event(EngineEvent::ViewportInvalidated);
                 }
                 EngineCommand::LiquifyBegin {
                     multi_layer,
@@ -2941,12 +3706,25 @@ impl EngineThreadState {
         true
     }
 
+    /// Commits the active stroke immediately when outside an acquired DXGI swapchain frame,
+    /// OR defers finalize/readback/commit strictly until after `present()` when called during
+    /// the post-acquire drain (preventing any swapchain stall on pen-up!).
+    fn commit_or_defer_active_stroke(&mut self, lift_timestamp_ms: f64) {
+        if self.inside_acquired_frame {
+            self.flush_pending_stroke_batch();
+            self.pending_post_present_commit_ms = Some(lift_timestamp_ms);
+            self.dirty = true;
+        } else {
+            self.finish_and_commit_gpu_stroke(lift_timestamp_ms);
+        }
+    }
+
     fn drain_tablet_rings(&mut self) -> bool {
         self.drain_tablet_rings_inner(true)
     }
 
     fn drain_tablet_rings_inner(&mut self, allow_commands: bool) -> bool {
-        if !allow_commands && !self.cmd_rx.is_empty() {
+        if !allow_commands && (!self.cmd_rx.is_empty() || self.pending_post_present_commit_ms.is_some()) {
             return true;
         }
         while let Ok(s) = self.consumers.wintab.pop() {
@@ -2982,15 +3760,115 @@ impl EngineThreadState {
         }
 
         let mut samples = std::mem::take(&mut self.merged_samples);
+        let mut consumed = 0usize;
         for sample in &samples {
-            self.process_tablet_sample(*sample);
+            let deferred_for_replay = self.process_tablet_sample(*sample);
+            if deferred_for_replay {
+                // Incoming `phase == 1` deferred an active stroke commit until after `present()`;
+                // keep this sample at the head of `self.merged_samples` for immediate replay!
+                break;
+            }
+            consumed += 1;
+            if self.inside_acquired_frame && self.pending_post_present_commit_ms.is_some() {
+                // Pen-up commit was deferred until after `present()`; stash any subsequent
+                // samples in this burst (e.g. rapid next stroke) for immediately after commit!
+                break;
+            }
+        }
+        if consumed < samples.len() {
+            self.merged_samples.extend_from_slice(&samples[consumed..]);
         }
         samples.clear();
-        self.merged_samples = samples;
+        if self.merged_samples.is_empty() {
+            self.merged_samples = samples;
+        }
         true
     }
 
-    fn process_tablet_sample(&mut self, sample: NativeInputSample) {
+    fn set_cursor_dyn_angle(&mut self, angle_deg: f32) {
+        self.cursor_dyn_angle_deg = angle_deg;
+        self.cursor_dyn_has_angle = true;
+        if let Some(renderer) = self.renderer.0.as_mut() {
+            renderer.set_cursor_dynamic_angle(angle_deg);
+        }
+    }
+
+    fn reset_cursor_rotation(&mut self, clear_angle: bool) {
+        self.cursor_dir_anchor = None;
+        self.cursor_dyn_has_angle = false;
+        if clear_angle {
+            self.cursor_dyn_angle_deg = 0.0;
+            if let Some(renderer) = self.renderer.0.as_mut() {
+                renderer.set_cursor_dynamic_angle(0.0);
+            }
+        }
+    }
+
+    /// Rotates the brush-tip cursor like the stroke will: along the drag direction, the pen's
+    /// tilt azimuth, or its barrel twist (mirrors the UI's `computeNextDynamicCursorAngleDeg`).
+    fn update_cursor_rotation(&mut self, local_phys: (f32, f32), pen: Option<(f32, f32, f32)>) {
+        match self.cursor_cfg.rotation_source {
+            CursorRotationSource::None => {}
+            CursorRotationSource::Twist => {
+                if let Some((_, _, twist)) = pen.filter(|p| p.2.is_finite()) {
+                    self.set_cursor_dyn_angle(normalize_angle_deg(twist));
+                    self.dirty = true;
+                }
+            }
+            CursorRotationSource::Tilt => {
+                if let Some((tx, ty, _)) = pen {
+                    if tx.hypot(ty) > 3.0 {
+                        let target = tx.atan2(-ty).to_degrees();
+                        let next = if self.cursor_dyn_has_angle {
+                            let delta = normalize_angle_deg(target - self.cursor_dyn_angle_deg);
+                            normalize_angle_deg(self.cursor_dyn_angle_deg + delta * 0.65)
+                        } else {
+                            normalize_angle_deg(target)
+                        };
+                        self.set_cursor_dyn_angle(next);
+                        self.dirty = true;
+                    }
+                }
+            }
+            CursorRotationSource::Direction => {
+                let Some(anchor) = self.cursor_dir_anchor else {
+                    self.cursor_dir_anchor = Some(local_phys);
+                    return;
+                };
+                let dpr = self.viewport.safe_dpr().max(0.01);
+                let sdx = (local_phys.0 - anchor.0) / dpr;
+                let sdy = (local_phys.1 - anchor.1) / dpr;
+                let dist_sq = sdx * sdx + sdy * sdy;
+                if dist_sq < 9.0 {
+                    return;
+                }
+                let dist = dist_sq.sqrt();
+                let rad = (-self.camera.rotation).to_radians();
+                let (s, c) = rad.sin_cos();
+                let fx = if self.camera.flip_x { -1.0 } else { 1.0 };
+                let fy = if self.camera.flip_y { -1.0 } else { 1.0 };
+                let cdx = (sdx * c - sdy * s) * fx;
+                let cdy = (sdx * s + sdy * c) * fy;
+                let target = cdy.atan2(cdx).to_degrees();
+                let next = if self.cursor_dyn_has_angle {
+                    let delta = normalize_angle_deg(target - self.cursor_dyn_angle_deg);
+                    let blend = (0.35 + dist * 0.03).min(0.85);
+                    normalize_angle_deg(self.cursor_dyn_angle_deg + delta * blend)
+                } else {
+                    normalize_angle_deg(target)
+                };
+                self.set_cursor_dyn_angle(next);
+                self.cursor_dir_anchor = Some(local_phys);
+                self.dirty = true;
+            }
+        }
+    }
+
+    /// Processes a single stylus or mouse input sample.
+    /// Returns `true` (`deferred_for_replay`) when `inside_acquired_frame` deferred an active
+    /// stroke commit before processing a new `phase == 1` sample, signaling the caller to keep
+    /// this sample unconsumed so it replays immediately after post-present commit completes.
+    fn process_tablet_sample(&mut self, sample: NativeInputSample) -> bool {
         if sample.backend == 1 || sample.backend == 2 {
             self.last_tablet_sample_ms = sample.timestamp_ms;
             if sample.backend == 1 {
@@ -3010,15 +3888,17 @@ impl EngineThreadState {
                 if self.navigator.end() {
                     self.pending_camera_emit = true;
                     self.pending_camera_commit = true;
+                    self.camera_settle_warmup_deadline_ms =
+                        Some(clock::now_ms() + CAMERA_SETTLE_WARMUP_DELAY_MS);
                     self.dirty = true;
                 }
             }
             if self.is_any_stroke_active()
                 && (self.active_stroke_backend == 0 || self.active_stroke_backend == sample.backend)
             {
-                self.finish_and_commit_gpu_stroke(sample.timestamp_ms);
+                self.commit_or_defer_active_stroke(sample.timestamp_ms);
             }
-            if !self.is_any_stroke_active() {
+            if !self.is_any_stroke_active() || self.pending_post_present_commit_ms.is_some() {
                 if self.cursor_local_phys.is_some() {
                     self.cursor_local_phys = None;
                     self.dirty = true;
@@ -3028,7 +3908,7 @@ impl EngineThreadState {
                 self.latest_pointer_pressure = 0.0;
                 self.pointer_stat_dirty = true;
             }
-            return;
+            return false;
         }
 
         let in_unoccluded = self
@@ -3039,10 +3919,21 @@ impl EngineThreadState {
             let local_phys = self.viewport.phys_to_local_phys(sample.phys_x, sample.phys_y);
             self.cursor_local_phys = Some(local_phys);
             self.cursor_over_occluded = !in_unoccluded;
-            self.dirty = true;
+            // While an active camera navigation gesture (Space+Pan/Rotate/ZoomDrag) owns the
+            // stylus, the brush cursor is hidden: do NOT unconditionally mark `self.dirty = true`
+            // on stationary 200-300 Hz tablet packets (only actual camera movement in
+            // `navigator.update()` should schedule a frame!).
+            if !self.navigator.is_active() {
+                let (doc_tx, doc_ty, doc_tw) = self.transform_sample_tilt_twist(&sample);
+                self.update_cursor_rotation(local_phys, Some((doc_tx, doc_ty, doc_tw)));
+                self.dirty = true;
+            }
         } else if self.cursor_local_phys.is_some() {
             self.cursor_local_phys = None;
-            self.dirty = true;
+            self.reset_cursor_rotation(false);
+            if !self.navigator.is_active() {
+                self.dirty = true;
+            }
         }
 
         let (local_css_x, local_css_y) =
@@ -3061,108 +3952,189 @@ impl EngineThreadState {
         self.pointer_stat_dirty = true;
 
         if self.stylus_nav_backend != 0 {
-            if sample.backend != self.stylus_nav_backend {
-                return;
-            }
-            match sample.phase {
-                2 => {
-                    let snap_15_deg = (sample.buttons & (0x0200 | 0x0800)) != 0;
-                    if self.navigator.update(
-                        local_css_x,
-                        local_css_y,
-                        snap_15_deg,
-                        self.policy.is_webtoon_mode,
-                        &mut self.camera,
-                    ) {
-                        self.dirty = true;
-                        self.pending_camera_emit = true;
-                    }
+            if sample.phase == 1 {
+                // A fresh touch-down means any previous stylus nav gesture missed its lift:
+                // cleanly terminate the stale nav lock and fall through so this new stroke
+                // evaluates modifiers fresh instead of staying stuck in Hand/Pan!
+                self.stylus_nav_backend = 0;
+                if self.navigator.end() {
+                    self.pending_camera_emit = true;
+                    self.pending_camera_commit = true;
+                    self.camera_settle_warmup_deadline_ms =
+                        Some(clock::now_ms() + CAMERA_SETTLE_WARMUP_DELAY_MS);
+                    self.dirty = true;
                 }
-                3 | 0 => {
-                    self.stylus_nav_backend = 0;
-                    if self.navigator.end() {
-                        self.pending_camera_emit = true;
-                        self.pending_camera_commit = true;
-                        self.dirty = true;
-                    }
+            } else {
+                if sample.backend != self.stylus_nav_backend {
+                    return false;
                 }
-                _ => {}
+                match sample.phase {
+                    2 => {
+                        let snap_15_deg = (sample.buttons & (0x0200 | 0x0800)) != 0;
+                        if self.navigator.update(
+                            local_css_x,
+                            local_css_y,
+                            snap_15_deg,
+                            &mut self.camera,
+                        ) {
+                            self.dirty = true;
+                            self.pending_camera_emit = true;
+                        }
+                    }
+                    3 | 0 => {
+                        self.stylus_nav_backend = 0;
+                        if self.navigator.end() {
+                            self.pending_camera_emit = true;
+                            self.pending_camera_commit = true;
+                            self.camera_settle_warmup_deadline_ms =
+                                Some(clock::now_ms() + CAMERA_SETTLE_WARMUP_DELAY_MS);
+                            self.dirty = true;
+                        }
+                    }
+                    _ => {}
+                }
+                return false;
             }
-            return;
         }
 
         if self.navigator.is_active() {
             if self.is_any_stroke_active() {
-                self.finish_and_commit_gpu_stroke(sample.timestamp_ms);
+                self.commit_or_defer_active_stroke(sample.timestamp_ms);
             }
-            return;
+            return false;
         }
 
-        let space_held = (sample.buttons & 0x0400) != 0 && !self.hit_test.text_input_focused();
-        let ctrl_or_shift_with_alt =
-            (sample.buttons & 0x0200) != 0 && (sample.buttons & (0x0100 | 0x0800)) != 0;
+        let is_stylus = sample.backend == 1 || sample.backend == 2;
+        let text_focused = self.hit_test.text_input_focused();
+        let shift_held = (sample.buttons & 0x0100) != 0;
+        let alt_held = (sample.buttons & 0x0200) != 0;
+        let space_held = (sample.buttons & 0x0400) != 0 && !text_focused;
+        let ctrl_held = (sample.buttons & 0x0800) != 0;
+        let barrel1_held = is_stylus && (sample.buttons & 2) != 0;
+        let barrel2_held = is_stylus && (sample.buttons & 4) != 0;
+        let any_barrel_held = barrel1_held || barrel2_held;
+
+        let mk = self.policy.modifier_keys;
+        let barrel_action = if barrel2_held {
+            mk.stylus_button2
+        } else if barrel1_held {
+            mk.stylus_button1
+        } else {
+            ModifierAction::None
+        };
+        let kbd_action = if text_focused {
+            ModifierAction::None
+        } else {
+            mk.resolve_keyboard_chord(space_held, ctrl_held, shift_held, alt_held)
+        };
+        let effective_action = if any_barrel_held {
+            barrel_action
+        } else {
+            kbd_action
+        };
 
         match sample.phase {
             1 => {
-                // Space + Stylus Drag -> native 120-240 Hz Pan / Shift+Rotate / Ctrl+ZoomDrag
-                if space_held && !ctrl_or_shift_with_alt {
-                    if (sample.backend == 1 || sample.backend == 2)
-                        && self
+                // Native 120-240 Hz stylus navigation for configured Space/Chord/Barrel Pan/Rotate/ZoomDrag
+                if is_stylus {
+                    if let Some(gesture) = effective_action.to_nav_gesture() {
+                        if self
                             .hit_test
                             .should_capture_native_nav(sample.phys_x, sample.phys_y)
-                    {
-                        if self.is_any_stroke_active() {
-                            self.finish_and_commit_gpu_stroke(sample.timestamp_ms);
+                        {
+                            if self.is_any_stroke_active() {
+                                self.commit_or_defer_active_stroke(sample.timestamp_ms);
+                                if self.inside_acquired_frame {
+                                    return true;
+                                }
+                            }
+                            self.navigator.begin(
+                                gesture,
+                                local_css_x,
+                                local_css_y,
+                                self.viewport.css_width(),
+                                self.viewport.css_height(),
+                                &self.camera,
+                            );
+                            self.stylus_nav_backend = sample.backend;
+                            self.dirty = true;
                         }
-                        let gesture = if (sample.buttons & 0x0800) != 0 {
-                            crate::types::NativeNavGesture::ZoomDrag
-                        } else if (sample.buttons & 0x0100) != 0 {
-                            crate::types::NativeNavGesture::Rotate
-                        } else {
-                            crate::types::NativeNavGesture::Pan
-                        };
-                        self.navigator.begin(
-                            gesture,
-                            local_css_x,
-                            local_css_y,
-                            self.viewport.css_width(),
-                            self.viewport.css_height(),
-                            &self.camera,
-                        );
-                        self.stylus_nav_backend = sample.backend;
-                        self.dirty = true;
+                        return false;
                     }
-                    return;
                 }
-                // Never start a brush stroke while Ctrl/Shift+Alt brush resize is held
-                if ctrl_or_shift_with_alt {
-                    return;
+
+                // Suppress stylus stroke start when a barrel button is mapped to a blocking action
+                // (e.g. Eyedropper/Pan), while allowing `None` (unmapped) and `TempEraser` to draw!
+                if any_barrel_held && barrel_action.blocks_native_stroke() {
+                    return false;
                 }
+
+                // Suppress stylus/mouse stroke start synchronously when a blocking modifier action
+                // is active (including bare `Alt` Eyedropper by default, `Ctrl+Alt`/`Shift+Alt`
+                // brush resize, QuickPalette, or any user-remapped blocking chord) so ZERO stray
+                // dot ever paints before frontend IPC completes!
+                if effective_action.blocks_native_stroke() {
+                    return false;
+                }
+
                 // Never let a stray mouse down interrupt an active stylus stroke
                 if sample.backend == 3
                     && self.is_any_stroke_active()
                     && (self.active_stroke_backend == 1 || self.active_stroke_backend == 2)
                 {
-                    return;
+                    return false;
                 }
                 if self
                     .hit_test
                     .should_capture_native_stroke(sample.phys_x, sample.phys_y)
                 {
-                    // Cleanly commit any previous active stroke (e.g. Mouse -> Stylus handoff)
-                    // before beginning the new stroke so no stroke or CoW undo entry is ever dropped.
+                    // If a real stylus `phase == 1` arrives right after a raced `MouseDraw` echo
+                    // (< 50 ms & within 32 px), cancel that 100%-pressure mouse blob cleanly instead
+                    // of committing it onto the layer before starting the pressure-sensitive stroke.
                     if self.is_any_stroke_active() {
-                        self.finish_and_commit_gpu_stroke(sample.timestamp_ms);
+                        let is_raced_mouse_echo = is_stylus
+                            && self.active_stroke_backend == 3
+                            && self.active_mouse_stroke_start.is_some_and(|(mt, mx, my)| {
+                                (sample.timestamp_ms - mt).abs() <= 50.0
+                                    && (sample.phys_x - mx).hypot(sample.phys_y - my) <= 32.0
+                            });
+                        if is_raced_mouse_echo {
+                            self.pending_post_present_commit_ms = None;
+                            self.cancel_active_stroke();
+                        } else {
+                            self.commit_or_defer_active_stroke(sample.timestamp_ms);
+                            if self.inside_acquired_frame {
+                                return true;
+                            }
+                        }
                     }
-                    self.begin_native_gpu_stroke(doc_x as f64, doc_y as f64, sample);
+                    let force_temp_eraser = effective_action == ModifierAction::TempEraser;
+                    let straight_line_anchor =
+                        effective_action == ModifierAction::StraightLine
+                            || (shift_held && mk.shift == ModifierAction::StraightLine);
+                    self.begin_native_gpu_stroke(
+                        doc_x as f64,
+                        doc_y as f64,
+                        sample,
+                        force_temp_eraser,
+                        straight_line_anchor,
+                    );
                     self.active_stroke_backend = if self.is_any_stroke_active() {
                         sample.backend
                     } else {
                         0
                     };
+                    self.active_mouse_stroke_start = if self.active_stroke_backend == 3 {
+                        Some((sample.timestamp_ms, sample.phys_x, sample.phys_y))
+                    } else {
+                        None
+                    };
                 }
             }
             2 => {
+                if any_barrel_held && barrel_action.blocks_native_stroke() {
+                    return false;
+                }
                 if self.is_any_stroke_active()
                     && (self.active_stroke_backend == 0
                         || self.active_stroke_backend == sample.backend)
@@ -3175,11 +4147,12 @@ impl EngineThreadState {
                     && (self.active_stroke_backend == 0
                         || self.active_stroke_backend == sample.backend)
                 {
-                    self.finish_and_commit_gpu_stroke(sample.timestamp_ms);
+                    self.commit_or_defer_active_stroke(sample.timestamp_ms);
                 }
             }
             _ => {}
         }
+        false
     }
 
     fn drain_nav_ring(&mut self) -> bool {
@@ -3188,6 +4161,9 @@ impl EngineThreadState {
 
     fn drain_nav_ring_inner(&mut self, allow_commands: bool) -> bool {
         loop {
+            if !allow_commands && self.pending_post_present_commit_ms.is_some() {
+                break;
+            }
             let evt = if let Some(stashed) = self.stashed_nav_events.pop_front() {
                 stashed
             } else if let Ok(e) = self.consumers.nav.pop() {
@@ -3211,7 +4187,10 @@ impl EngineThreadState {
                     phys_y,
                     timestamp_ms,
                 } => {
-                    if timestamp_ms - self.last_tablet_sample_ms < 120.0 {
+                    if self.active_stroke_backend == 1
+                        || self.active_stroke_backend == 2
+                        || timestamp_ms - self.last_tablet_sample_ms < 25.0
+                    {
                         continue;
                     }
                     let in_vp = self.viewport.contains_phys(phys_x, phys_y);
@@ -3225,6 +4204,7 @@ impl EngineThreadState {
                         let local_phys = self.viewport.phys_to_local_phys(phys_x, phys_y);
                         self.cursor_local_phys = Some(local_phys);
                         self.cursor_over_occluded = !in_unoccluded;
+                        self.update_cursor_rotation(local_phys, None);
                         let (lx, ly) = self.viewport.phys_to_local_css(phys_x, phys_y);
                         let (doc_w, doc_h) = self.renderer.doc_size();
                         let (dx, dy) =
@@ -3242,6 +4222,7 @@ impl EngineThreadState {
                 }
                 NativeNavEvent::HoverLeave => {
                     self.newest_input_timestamp_ms = 0.0;
+                    self.reset_cursor_rotation(false);
                     if self.cursor_local_phys.is_some() {
                         self.cursor_local_phys = None;
                         self.latest_pointer_doc = None;
@@ -3259,10 +4240,15 @@ impl EngineThreadState {
                         self.newest_input_timestamp_ms = timestamp_ms;
                     }
                     if self.is_any_stroke_active() {
-                        self.finish_and_commit_gpu_stroke(timestamp_ms);
+                        self.commit_or_defer_active_stroke(timestamp_ms);
+                        if self.inside_acquired_frame {
+                            self.stashed_nav_events.push_front(evt);
+                            break;
+                        }
                     }
                     let (lx, ly) = self.viewport.phys_to_local_css(phys_x, phys_y);
                     self.stylus_nav_backend = 0;
+                    self.camera_settle_warmup_deadline_ms = None;
                     self.navigator.begin(
                         gesture,
                         lx,
@@ -3287,7 +4273,6 @@ impl EngineThreadState {
                         lx,
                         ly,
                         snap_15_deg,
-                        self.policy.is_webtoon_mode,
                         &mut self.camera,
                     ) {
                         self.dirty = true;
@@ -3302,6 +4287,8 @@ impl EngineThreadState {
                     if self.navigator.end() {
                         self.pending_camera_emit = true;
                         self.pending_camera_commit = true;
+                        self.camera_settle_warmup_deadline_ms =
+                            Some(clock::now_ms() + CAMERA_SETTLE_WARMUP_DELAY_MS);
                         self.dirty = true;
                     }
                 }
@@ -3319,29 +4306,31 @@ impl EngineThreadState {
                     }
                     // Commit any active stroke cleanly before camera zoom/scroll moves the canvas.
                     if self.is_any_stroke_active() {
-                        self.finish_and_commit_gpu_stroke(timestamp_ms);
+                        self.commit_or_defer_active_stroke(timestamp_ms);
+                        if self.inside_acquired_frame {
+                            self.stashed_nav_events.push_front(evt);
+                            break;
+                        }
                     }
                     let (lx, ly) = self.viewport.phys_to_local_css(phys_x, phys_y);
-                    let changed = if (self.policy.wheel_mode == WheelNavMode::Scroll
-                        || self.policy.is_webtoon_mode)
-                        && !ctrl_held
-                    {
+                    let changed = if self.policy.wheel_mode == WheelNavMode::Scroll && !ctrl_held {
                         NativeCameraNavigator::apply_wheel_scroll(
                             delta_x,
                             delta_y,
                             shift_held,
-                            self.policy.is_webtoon_mode,
                             &mut self.camera,
                         )
                     } else {
                         NativeCameraNavigator::apply_wheel_zoom(lx, ly, delta_y, &mut self.camera)
                     };
                     if changed {
+                        let now_w = clock::now_ms();
                         self.dirty = true;
                         self.pending_camera_emit = true;
-                        // Debounce React state commit (~120ms after last wheel tick) so wheel
-                        // zooming stays 120–240Hz without forcing App re-renders per notch.
-                        self.pending_wheel_commit_deadline_ms = Some(clock::now_ms() + 120.0);
+                        // Debounce React state commit (~120ms after last wheel tick) & warm stack cache
+                        self.pending_wheel_commit_deadline_ms = Some(now_w + 120.0);
+                        self.camera_settle_warmup_deadline_ms =
+                            Some(now_w + CAMERA_SETTLE_WARMUP_DELAY_MS);
                     }
                 }
                 NativeNavEvent::MouseDraw {
@@ -3349,28 +4338,23 @@ impl EngineThreadState {
                     phys_y,
                     phase,
                     shift_held,
+                    alt_held,
                     timestamp_ms,
                 } => {
-                    // Never allow mouse events to interfere with an active stylus stroke.
+                    // Never allow mouse events to interfere with an actively painting stylus stroke.
+                    // OS-synthesized pen-mouse echoes are filtered upstream via `MI_WP_SIGNATURE`
+                    // + `is_stylus_in_contact()`, allowing instant 0ms Pen -> Mouse handoff on lift!
                     if self.active_stroke_backend == 1 || self.active_stroke_backend == 2 {
-                        continue;
-                    }
-                    // Always deliver move/up for an already-active mouse stroke so hover packets
-                    // never drop drag/release; gate fresh mouse-down against recent stylus packets
-                    // (both WinTab CXO_SYSTEM echo and Windows Ink) using the same 150ms window as `ll_mouse_proc`.
-                    let is_active_mouse_continuation =
-                        (phase == 2 || phase == 3) && self.active_stroke_backend == 3;
-                    if !is_active_mouse_continuation
-                        && (timestamp_ms - self.last_wintab_sample_ms < 150.0
-                            || timestamp_ms - self.last_tablet_sample_ms < 150.0)
-                    {
                         continue;
                     }
                     let mut buttons: u16 = if phase == 3 { 0 } else { 1 };
                     if shift_held {
                         buttons |= 0x0100;
                     }
-                    self.process_tablet_sample(NativeInputSample {
+                    if alt_held {
+                        buttons |= 0x0200;
+                    }
+                    let deferred_for_replay = self.process_tablet_sample(NativeInputSample {
                         phys_x,
                         phys_y,
                         pressure: if phase == 3 { 0.0 } else { 1.0 },
@@ -3382,6 +4366,10 @@ impl EngineThreadState {
                         phase,
                         backend: 3,
                     });
+                    if deferred_for_replay {
+                        self.stashed_nav_events.push_front(evt);
+                        break;
+                    }
                 }
             }
         }
@@ -3398,8 +4386,19 @@ impl EngineThreadState {
             Err(outcome) => {
                 match outcome {
                     RenderOutcome::Skipped => {
-                        self.dirty = false;
-                        self.newest_input_timestamp_ms = 0.0;
+                        let (sw, sh) = self.renderer.swapchain_size();
+                        if self.viewport.width_px == 0
+                            || self.viewport.height_px == 0
+                            || sw == 0
+                            || sh == 0
+                        {
+                            self.dirty = false;
+                            self.newest_input_timestamp_ms = 0.0;
+                        } else {
+                            // SurfaceError::Timeout / Occluded: NEVER permanently drop a dirty
+                            // frame! Keep `self.dirty = true` with a short 8ms retry backoff.
+                            self.skipped_retry_after_ms = clock::now_ms() + 8.0;
+                        }
                     }
                     RenderOutcome::NeedsReconfigure => {
                         if !self.renderer.force_reconfigure() {
@@ -3418,6 +4417,11 @@ impl EngineThreadState {
         // Measure pure CPU+GPU frame render time starting right after VSync acquire
         let frame_start_ms = clock::now_ms();
 
+        // Guard: NEVER run `finish_and_commit_gpu_stroke` while holding an acquired swapchain
+        // texture! Pen-up events arriving in the post-acquire drain defer commit to right after
+        // `present()`, guaranteeing zero swapchain-held readback or budget stalls.
+        self.inside_acquired_frame = true;
+
         // Final non-blocking post-acquire drain (safe: skips cmd_rx so swapchain cannot reconfigure)
         if self.cmd_rx.is_empty() {
             let _ = self.drain_nav_ring_inner(false);
@@ -3426,8 +4430,12 @@ impl EngineThreadState {
             self.sync_active_document_if_needed();
         }
 
+        let is_navigating = self.navigator.is_active();
+        if let Some(renderer) = self.renderer.0.as_mut() {
+            renderer.set_camera_navigating(is_navigating);
+        }
         let cursor_suppressed =
-            self.cursor_over_occluded || self.navigator.is_active() || self.policy.modal_open;
+            self.cursor_over_occluded || is_navigating || self.policy.modal_open;
         let stroke_active = self.is_any_stroke_active();
         let is_mask_stroke = self
             .active_gpu_stroke
@@ -3438,8 +4446,35 @@ impl EngineThreadState {
             .as_ref()
             .map(|s| s.brush.is_effective_eraser())
             .unwrap_or_else(|| self.legacy_stroke_gen.stroke_is_eraser());
-        let predicted_dabs = self.build_ephemeral_predicted_dabs();
+        // Suppress ephemeral prediction & pull-string tether once pen-up is already queued for
+        // post-present commit so lifted tips never overshoot by 1 frame.
+        let predicted_dabs = if self.pending_post_present_commit_ms.is_some() {
+            Vec::new()
+        } else {
+            self.build_ephemeral_predicted_dabs(frame_start_ms)
+        };
         let dirty_doc_bounds = self.frame_dirty_doc_bounds.take();
+
+        // Wire Wave 2A's Pull-String ("Lazy Mouse") cursor tether line during active PullString strokes!
+        if self.active_gpu_stroke.is_some()
+            && self.pending_post_present_commit_ms.is_none()
+            && self.stroke_pipeline.stabilizer().mode() == StabilizerMode::PullString
+        {
+            let (doc_w, doc_h) = self.renderer.doc_size();
+            let (ax_doc, ay_doc) = self.stroke_pipeline.stabilizer().last_output();
+            let (ax_css, ay_css) = doc_to_viewport_css(
+                ax_doc as f32,
+                ay_doc as f32,
+                doc_w as f32,
+                doc_h as f32,
+                &self.camera,
+            );
+            let dpr = self.viewport.safe_dpr();
+            self.renderer
+                .set_cursor_tether(Some((ax_css * dpr, ay_css * dpr)));
+        } else {
+            self.renderer.set_cursor_tether(None);
+        }
 
         let outcome = {
             let mgr = self.documents.read();
@@ -3478,6 +4513,9 @@ impl EngineThreadState {
             }
         };
 
+        // Swapchain backbuffer has now been presented & released!
+        self.inside_acquired_frame = false;
+
         match outcome {
             RenderOutcome::Presented => {
                 if self.viewport_commit_pending {
@@ -3486,8 +4524,13 @@ impl EngineThreadState {
                 }
                 self.legacy_pending_dabs.clear();
                 self.dirty = false;
+                self.skipped_retry_after_ms = 0.0;
+                self.compositor_trimmed_since_last_present = false;
 
                 let after_ms = clock::now_ms();
+                if self.has_selection_cache.load(Ordering::Relaxed) {
+                    self.renderer.mark_marching_ants_rendered(after_ms);
+                }
                 let frame_ms = (after_ms - frame_start_ms).max(0.01) as f32;
                 self.ema_frame_time_ms = if self.ema_frame_time_ms <= 0.001 {
                     frame_ms
@@ -3556,6 +4599,11 @@ impl EngineThreadState {
                 // so handle.diagnostics() reflects rendered frames immediately without IPC spam.
                 let (sw, sh) = self.renderer.swapchain_size();
                 let (dw, dh) = self.renderer.doc_size();
+                let color_grows = self.renderer.color_atlas_grows();
+                let color_evictions = self.renderer.color_atlas_evictions();
+                let val_errs = self.renderer.validation_error_count();
+                let total_vram = self.renderer.total_allocated_vram_bytes();
+                let dropped = self.dropped_events.load(Ordering::Relaxed);
                 if let Ok(mut g) = self.shared_diag.lock() {
                     g.ready = true;
                     g.fps = self.measured_fps;
@@ -3568,11 +4616,26 @@ impl EngineThreadState {
                     g.active_stroke_dabs = self.active_stroke_dabs;
                     g.total_frames_rendered = self.total_frames;
                     g.is_idle = false;
+                    g.color_atlas_grows = color_grows;
+                    g.color_atlas_evictions = color_evictions;
+                    g.validation_error_count = val_errs;
+                    g.total_allocated_vram_bytes = total_vram;
+                    g.sync_readback_ms = self.ema_sync_readback_ms;
+                    g.dropped_events = dropped;
                 }
             }
             RenderOutcome::Skipped => {
-                self.dirty = false;
-                self.newest_input_timestamp_ms = 0.0;
+                let (sw, sh) = self.renderer.swapchain_size();
+                if self.viewport.width_px == 0
+                    || self.viewport.height_px == 0
+                    || sw == 0
+                    || sh == 0
+                {
+                    self.dirty = false;
+                    self.newest_input_timestamp_ms = 0.0;
+                } else {
+                    self.skipped_retry_after_ms = clock::now_ms() + 8.0;
+                }
             }
             RenderOutcome::NeedsReconfigure => {
                 if !self.renderer.force_reconfigure() {
@@ -3582,8 +4645,15 @@ impl EngineThreadState {
                 }
             }
             RenderOutcome::DeviceLost => {
+                self.pending_post_present_commit_ms = None;
                 self.recover_from_device_lost();
+                return;
             }
+        }
+
+        // Execute any deferred pen-up stroke commit STRICTLY AFTER `present()` has completed!
+        if let Some(commit_ts) = self.pending_post_present_commit_ms.take() {
+            self.finish_and_commit_gpu_stroke(commit_ts);
         }
     }
 
@@ -3610,12 +4680,39 @@ impl EngineThreadState {
                     fresh.resize_surface(self.viewport.width_px, self.viewport.height_px);
                 }
                 self.renderer.0 = Some(fresh);
+                if let Some(shape) = self.cursor_shape.as_deref() {
+                    self.renderer.set_cursor_shape(Some(shape));
+                }
+                self.renderer.set_cursor_dynamic_angle(self.cursor_dyn_angle_deg);
+                self.renderer.set_cursor_pro_options(self.cursor_pro_options);
+
+                // Re-upload all retained custom brush tips & paper textures automatically!
+                let cached_textures: Vec<(String, crate::brush::BrushTextureKind, bool, u32, u32, Vec<u8>)> = self
+                    .uploaded_brush_textures
+                    .iter()
+                    .map(|(h, t)| (h.clone(), t.kind, t.is_png, t.width, t.height, t.data.clone()))
+                    .collect();
+                for (hash, kind, is_png, width, height, data) in cached_textures {
+                    if let Err(err) = self
+                        .renderer
+                        .upload_brush_texture(hash, kind, is_png, width, height, data)
+                    {
+                        eprintln!("[ink-engine] device recovery texture re-upload failed: {err}");
+                    }
+                }
+
                 *self.shared_pool_stats.write() = self.renderer.gpu_pool_stats();
                 self.device_lost_recoveries = self.device_lost_recoveries.saturating_add(1);
+                if let Ok(mut g) = self.shared_diag.lock() {
+                    g.device_lost_recoveries = self.device_lost_recoveries;
+                }
                 self.cancel_active_stroke();
                 self.pending_doc_sync = true;
                 self.viewport_commit_pending = true;
                 self.dirty = true;
+                // Lossless state notification so frontend clears uploaded texture hash caches
+                // and refreshes any GPU-backed UI previews cleanly.
+                self.send_reliable_event(EngineEvent::DeviceRecovered);
             }
             Err(_) => {
                 self.pending_recovery = Some((doc_w, doc_h, vram_budget, target_retry));
@@ -3646,7 +4743,7 @@ impl EngineThreadState {
             };
             if commit {
                 self.sync_viewport_frustum();
-                let _ = self.event_tx.try_send(evt);
+                self.send_reliable_event(evt);
             } else {
                 self.send_throttled_event(evt);
             }
@@ -3666,14 +4763,33 @@ impl EngineThreadState {
             });
         }
 
+        let idle_elapsed_ms = if self.last_present_ms > 0.0 {
+            (now_ms - self.last_present_ms).max(0.0)
+        } else {
+            0.0
+        };
         let is_idle = self.total_frames == 0
-            || (self.last_present_ms > 0.0
-                && now_ms - self.last_present_ms >= IDLE_DISPLAY_TIMEOUT_MS);
+            || (self.last_present_ms > 0.0 && idle_elapsed_ms >= IDLE_DISPLAY_TIMEOUT_MS);
         let idle_changed = is_idle != self.was_idle_diag;
-        if is_idle && !self.was_idle_diag && self.total_frames > 0 && !self.is_any_stroke_active() {
-            // Reclaim oversized resize slack & unused nested compositor stacks once idle.
-            self.renderer.trim_compositor_on_idle();
+
+        // Separate lightweight idle power sleep (350 ms) from aggressive VRAM trimming (20 s
+        // hysteresis or >= 90% GPU VRAM pressure) so short pauses between strokes NEVER evict
+        // warm compositor stack caches or stutter on next pen-down!
+        if !self.compositor_trimmed_since_last_present
+            && self.total_frames > 0
+            && !self.is_any_stroke_active()
+            && !self.navigator.is_active()
+        {
+            let pool_stats = self.renderer.gpu_pool_stats();
+            let vram_high = pool_stats.capacity_bytes > 0
+                && pool_stats.used_bytes.saturating_mul(10)
+                    >= pool_stats.capacity_bytes.saturating_mul(9);
+            if idle_elapsed_ms >= IDLE_VRAM_TRIM_HYSTERESIS_MS || (is_idle && vram_high) {
+                self.renderer.trim_compositor_on_idle();
+                self.compositor_trimmed_since_last_present = true;
+            }
         }
+
         let should_emit_diag = now_ms - self.last_diag_emit_ms >= 250.0
             || (idle_changed && now_ms - self.last_diag_emit_ms >= 50.0);
 
@@ -3714,6 +4830,12 @@ impl EngineThreadState {
                 stack_cache_hits: cache_stats.cache_hits,
                 stack_cache_rebuilds: cache_stats.below_rebuilds + cache_stats.above_rebuilds,
                 is_idle,
+                color_atlas_grows: self.renderer.color_atlas_grows(),
+                color_atlas_evictions: self.renderer.color_atlas_evictions(),
+                validation_error_count: self.renderer.validation_error_count(),
+                total_allocated_vram_bytes: self.renderer.total_allocated_vram_bytes(),
+                sync_readback_ms: self.ema_sync_readback_ms,
+                dropped_events: self.dropped_events.load(Ordering::Relaxed),
             };
             if let Ok(mut g) = self.shared_diag.lock() {
                 *g = diag.clone();

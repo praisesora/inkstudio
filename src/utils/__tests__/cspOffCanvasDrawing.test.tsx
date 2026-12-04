@@ -383,7 +383,6 @@ describe('CSP-Style Off-Canvas Drawing & Manga Bleed Frames', () => {
         pushHistoryStep: () => {},
         setActiveLayerId: () => {},
         upsertTextLayer: () => BASE_LAYER,
-        upsertBalloonLayer: () => BASE_LAYER,
         createFrameFolder: mockCreateFrameFolder as any,
         divideFrameFolder: () => ({ divided: false }),
       });

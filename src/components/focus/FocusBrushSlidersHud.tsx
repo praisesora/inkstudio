@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, ChevronUp, Eraser, Paintbrush, Redo2, Undo2 } from 'lucide-react';
 import { isPaintTool } from '../../types/editor';
 import { FocusHudPoint } from '../../types/workspace';
@@ -7,7 +7,12 @@ import { DEFAULT_BRUSH_PRESET_ID, migrateLegacyPresetId } from '../../utils/brus
 import { toolStoreActions, useToolStore } from '../../stores';
 import { ScrubSlider } from '../ui';
 import { WorkspaceCommandHandlers } from '../CommandBar';
-import { FocusGripDots, getFocusHudSurfaceStyle, useFocusHudDrag } from './focusHudUtils';
+import {
+  FocusGripDots,
+  getFocusHudSurfaceStyle,
+  notifyOccludersDirty,
+  useFocusHudDrag,
+} from './focusHudUtils';
 import { useI18n } from '../../i18n';
 
 export interface FocusBrushSlidersHudProps {
@@ -38,6 +43,11 @@ export const FocusBrushSlidersHud: React.FC<FocusBrushSlidersHudProps> = React.m
       customPosition
     );
 
+    useEffect(() => {
+      notifyOccludersDirty();
+      return () => notifyOccludersDirty();
+    }, [collapsed, leftHandedMode, customPosition?.x, customPosition?.y]);
+
     const isEraser = tool === 'eraser';
     const isLiquify = tool === 'liquify';
     const isRetouch = tool === 'retouch';
@@ -45,7 +55,7 @@ export const FocusBrushSlidersHud: React.FC<FocusBrushSlidersHudProps> = React.m
     const usesStrength = isLiquify || isRetouch;
 
     const minSize = isLiquify ? 5 : isRetouch || isPaintUnfilled ? 2 : 0.5;
-    const maxSize = isLiquify ? 500 : isRetouch || isPaintUnfilled ? 300 : 500;
+    const maxSize = isLiquify ? 500 : isRetouch || isPaintUnfilled ? 300 : 1000;
     const defaultSize = isLiquify ? 80 : isRetouch ? 40 : isPaintUnfilled ? 24 : 12;
 
     const currentSize = isLiquify
@@ -147,6 +157,7 @@ export const FocusBrushSlidersHud: React.FC<FocusBrushSlidersHudProps> = React.m
         role="region"
         aria-label={t('Focus Brush Controls')}
         data-testid="focus-brush-sliders-hud"
+        data-native-occluder="true"
         data-anchor-side={anchorSide}
         data-collapsed={String(collapsed)}
         data-hud-blur={floatingOpacity < 0.98 ? 'true' : 'false'}

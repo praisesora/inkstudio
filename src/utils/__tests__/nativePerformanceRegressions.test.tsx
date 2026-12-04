@@ -492,140 +492,169 @@ describe('Native Engine Bridge Performance Regressions', () => {
   });
 
   it('1. emitting 10 native-engine://diagnostics events causes 0 re-renders of CanvasArea subtree while updating NativeGpuPerfHud leaf without data-native-occluder', () => {
-    const viewportEl = miniDoc.createElement('div');
-    const brushSettings: BrushSettings = { ...useToolStore.getState().brushSettings };
-    const layer = useDocumentStore.getState().documents[0].layers[0];
-    let canvasAreaRenderCount = 0;
+    const g = globalThis as Record<string, unknown>;
+    const prevLocalStorage = g.localStorage;
+    const memStore = new Map<string, string>();
+    g.localStorage = {
+      getItem: (k: string) => (memStore.has(k) ? memStore.get(k)! : null),
+      setItem: (k: string, v: string) => {
+        memStore.set(k, String(v));
+      },
+      removeItem: (k: string) => {
+        memStore.delete(k);
+      },
+      clear: () => memStore.clear(),
+    };
 
-    function SimulatedCanvasArea() {
-      canvasAreaRenderCount += 1;
-      const vpRef = useRef<HTMLDivElement | null>(viewportEl as any);
-      const cursorRingRef = useRef<HTMLDivElement | null>(null);
-      const pointerStatRef = useRef<HTMLDivElement | null>(null);
-      const { nativeActive, onClearNativeCanvas } = useNativeEngineViewport({
-        viewportRef: vpRef,
-        dimensions: { width: 1024, height: 1024, dpi: 300 },
-        showCheckerboard: true,
-        hasOpenDocument: true,
-        tool: 'brush',
-        brushSettings,
-        primaryColor: '#111111',
-        activeLayer: layer,
-        isMaskMode: false,
-        isSquare: false,
-        thicknessRatio: 1,
-        thicknessVertical: false,
-        tipAngleDeg: 0,
-        isResizingBrush: false,
-        isSpaceDown: false,
-        isPanning: false,
-        isRotating: false,
-        isZoomDragging: false,
-        isRotateModifier: false,
-        pan: { x: 0, y: 0 },
-        zoom: 1,
-        rotation: 0,
-        flipX: false,
-        flipY: false,
+    try {
+      const viewportEl = miniDoc.createElement('div');
+      const brushSettings: BrushSettings = { ...useToolStore.getState().brushSettings };
+      const layer = useDocumentStore.getState().documents[0].layers[0];
+      let canvasAreaRenderCount = 0;
+
+      function SimulatedCanvasArea() {
+        canvasAreaRenderCount += 1;
+        const vpRef = useRef<HTMLDivElement | null>(viewportEl as any);
+        const cursorRingRef = useRef<HTMLDivElement | null>(null);
+        const pointerStatRef = useRef<HTMLDivElement | null>(null);
+        const { nativeActive, onClearNativeCanvas } = useNativeEngineViewport({
+          viewportRef: vpRef,
+          dimensions: { width: 1024, height: 1024, dpi: 300 },
+          showCheckerboard: true,
+          hasOpenDocument: true,
+          tool: 'brush',
+          brushSettings,
+          primaryColor: '#111111',
+          activeLayer: layer,
+          isMaskMode: false,
+          isSquare: false,
+          thicknessRatio: 1,
+          thicknessVertical: false,
+          tipAngleDeg: 0,
+          isResizingBrush: false,
+          isSpaceDown: false,
+          isPanning: false,
+          isRotating: false,
+          isZoomDragging: false,
+          isRotateModifier: false,
+          pan: { x: 0, y: 0 },
+          zoom: 1,
+          rotation: 0,
+          flipX: false,
+          flipY: false,
+        });
+
+        return (
+          <CanvasViewportHud
+            canvasProps={
+              {
+                viewportRef: vpRef,
+                dimensions: { width: 1024, height: 1024, dpi: 300 },
+                brushSettings,
+                onUpdateBrushSettings: () => {},
+                zoom: 1,
+                pan: { x: 0, y: 0 },
+                rotation: 0,
+                isSpaceDown: false,
+                isShiftDown: false,
+                isRotateModifier: false,
+                isPanning: false,
+                isRotating: false,
+                isHovering: false,
+                cursorPos: null,
+                onStartPan: () => {},
+                onStartRotate: () => {},
+                onPointerDown: () => {},
+                onPointerMove: () => {},
+                onPointerUp: () => {},
+                onPointerEnter: () => {},
+                onPointerLeave: () => {},
+                layers: [layer],
+                activeLayerId: layer.id,
+              } as unknown as CanvasAreaProps
+            }
+            cursorRingRef={cursorRingRef}
+            pointerStatRef={pointerStatRef}
+            livePan={{ x: 0, y: 0 }}
+            liveZoom={1}
+            liveRotation={0}
+            liveFlipX={false}
+            liveFlipY={false}
+            cursorWidth={20}
+            cursorHeight={20}
+            totalAngleDeg={0}
+            isCustomTip={false}
+            isSquare={false}
+            tipOutline={null}
+            isResizingBrush={false}
+            resizePreviewX={0}
+            resizePreviewY={0}
+            quickPalettePos={null}
+            setQuickPalettePos={() => {}}
+            nativeCanvasActive={nativeActive}
+            onClearNativeCanvas={onClearNativeCanvas}
+          />
+        );
+      }
+
+      root = createRoot(hostEl as any);
+      act(() => {
+        root!.render(<SimulatedCanvasArea />);
       });
 
-      return (
-        <CanvasViewportHud
-          canvasProps={
-            {
-              viewportRef: vpRef,
-              dimensions: { width: 1024, height: 1024, dpi: 300 },
-              brushSettings,
-              onUpdateBrushSettings: () => {},
-              zoom: 1,
-              pan: { x: 0, y: 0 },
-              rotation: 0,
-              isSpaceDown: false,
-              isShiftDown: false,
-              isRotateModifier: false,
-              isPanning: false,
-              isRotating: false,
-              isHovering: false,
-              cursorPos: null,
-              onStartPan: () => {},
-              onStartRotate: () => {},
-              onPointerDown: () => {},
-              onPointerMove: () => {},
-              onPointerUp: () => {},
-              onPointerEnter: () => {},
-              onPointerLeave: () => {},
-              layers: [layer],
-              activeLayerId: layer.id,
-            } as unknown as CanvasAreaProps
-          }
-          cursorRingRef={cursorRingRef}
-          pointerStatRef={pointerStatRef}
-          livePan={{ x: 0, y: 0 }}
-          liveZoom={1}
-          liveRotation={0}
-          liveFlipX={false}
-          liveFlipY={false}
-          cursorWidth={20}
-          cursorHeight={20}
-          totalAngleDeg={0}
-          isCustomTip={false}
-          isSquare={false}
-          tipOutline={null}
-          isResizingBrush={false}
-          resizePreviewX={0}
-          resizePreviewY={0}
-          quickPalettePos={null}
-          setQuickPalettePos={() => {}}
-          nativeCanvasActive={nativeActive}
-          onClearNativeCanvas={onClearNativeCanvas}
-        />
-      );
+      // By default (debug flag unset), NativeGpuPerfHud is unmounted with 0 diagnostics listeners
+      expect(mockBridge.diagnosticsListeners.size).toBe(0);
+      expect(hostEl.findByAttr('data-testid', 'native-gpu-perf-hud')).toBeNull();
+
+      // Opt into debug perf HUD via localStorage and verify leaf isolation + zero occluder attribute
+      memStore.set('inkstudio:debugPerfHud', '1');
+      act(() => {
+        miniWin.dispatchEvent(new Event('storage'));
+      });
+
+      const rendersAfterMount = canvasAreaRenderCount;
+      expect(mockBridge.diagnosticsListeners.size).toBe(1);
+
+      const hudEl = hostEl.findByAttr('data-testid', 'native-gpu-perf-hud');
+      expect(hudEl).not.toBeNull();
+      // Perf HUD must NOT have data-native-occluder="true" so digit changes never trigger occlusion IPC
+      expect(hudEl!.getAttribute('data-native-occluder')).toBeNull();
+
+      // Emit 10 rapid 4 Hz diagnostics updates
+      act(() => {
+        for (let i = 1; i <= 10; i++) {
+          const diag = {
+            ready: true,
+            adapterName: 'RTX 4090',
+            backend: 'DX12',
+            presentMode: 'Immediate',
+            fps: 120 + i,
+            frameTimeMs: 4.2,
+            inputToPresentMs: 2.1 + i * 0.1,
+            swapchainWidth: 1920,
+            swapchainHeight: 1080,
+            docWidth: 1024,
+            docHeight: 1024,
+            activeStrokeDabs: i * 10,
+            totalFramesRendered: i * 30,
+            deviceLostRecoveries: 0,
+            maxFrameLatency: 1,
+            compositionMode: 'DirectComposition',
+            isIdle: false,
+          };
+          for (const cb of mockBridge.diagnosticsListeners) cb(diag);
+        }
+      });
+
+      // Zero CanvasArea re-renders across all 10 diagnostics events!
+      expect(canvasAreaRenderCount).toBe(rendersAfterMount);
+      // Leaf HUD reflects the latest 10th diagnostics snapshot directly
+      expect(hudEl!.textContent).toContain('130 FPS');
+      expect(hudEl!.textContent).toContain('I2P 3.10ms');
+    } finally {
+      if (prevLocalStorage === undefined) delete g.localStorage;
+      else g.localStorage = prevLocalStorage;
     }
-
-    root = createRoot(hostEl as any);
-    act(() => {
-      root!.render(<SimulatedCanvasArea />);
-    });
-
-    const rendersAfterMount = canvasAreaRenderCount;
-    expect(mockBridge.diagnosticsListeners.size).toBe(1);
-
-    const hudEl = hostEl.findByAttr('data-testid', 'native-gpu-perf-hud');
-    expect(hudEl).not.toBeNull();
-    // Perf HUD must NOT have data-native-occluder="true" so digit changes never trigger occlusion IPC
-    expect(hudEl!.getAttribute('data-native-occluder')).toBeNull();
-
-    // Emit 10 rapid 4 Hz diagnostics updates
-    act(() => {
-      for (let i = 1; i <= 10; i++) {
-        const diag = {
-          ready: true,
-          adapterName: 'RTX 4090',
-          backend: 'DX12',
-          presentMode: 'Immediate',
-          fps: 120 + i,
-          frameTimeMs: 4.2,
-          inputToPresentMs: 2.1 + i * 0.1,
-          swapchainWidth: 1920,
-          swapchainHeight: 1080,
-          docWidth: 1024,
-          docHeight: 1024,
-          activeStrokeDabs: i * 10,
-          totalFramesRendered: i * 30,
-          deviceLostRecoveries: 0,
-          maxFrameLatency: 1,
-          compositionMode: 'DirectComposition',
-          isIdle: false,
-        };
-        for (const cb of mockBridge.diagnosticsListeners) cb(diag);
-      }
-    });
-
-    // Zero CanvasArea re-renders across all 10 diagnostics events!
-    expect(canvasAreaRenderCount).toBe(rendersAfterMount);
-    // Leaf HUD reflects the latest 10th diagnostics snapshot directly
-    expect(hudEl!.textContent).toContain('130 FPS');
-    expect(hudEl!.textContent).toContain('I2P 3.10ms');
   });
 
   it('2. mutating StatusBar pressure bar style.width does NOT trigger setNativeOccludedRects', () => {

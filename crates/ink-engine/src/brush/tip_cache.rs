@@ -30,7 +30,7 @@ struct CpuImageAsset {
     rgba8: Vec<u8>,
 }
 
-/// GPU-resident tip set (`texture_2d_array<f32>` of `1..=N` sub-tips).
+/// GPU-resident tip set (`texture_2d_array<f32>` of `1..=N` sub-tips, premultiplied RGBA8 with full mipmap chain).
 pub struct GpuTipArray {
     pub id: u64,
     pub texture: wgpu::Texture,
@@ -38,16 +38,18 @@ pub struct GpuTipArray {
     pub width: u32,
     pub height: u32,
     pub layer_count: u32,
+    pub mip_level_count: u32,
     pub aspect_w_over_h: f32,
 }
 
-/// GPU-resident seamless paper / surface texture (`texture_2d<f32>`).
+/// GPU-resident seamless paper / surface texture (`texture_2d<f32>`, with full seamless mipmap chain).
 pub struct GpuPaperTexture {
     pub id: u64,
     pub texture: wgpu::Texture,
     pub view: wgpu::TextureView,
     pub width: u32,
     pub height: u32,
+    pub mip_level_count: u32,
 }
 
 const MAX_GPU_TIP_ARRAYS: usize = 64;
@@ -259,16 +261,19 @@ impl TipTextureCache {
             return (false, &self.fallback_tip);
         }
 
-        // Target array dimensions = max width & max height across sub-tips (clamped to 1024)
+        // Target array dimensions = max width & max height across sub-tips (clamped to 1024).
+        // Premultiply every sub-tip before bilinear resize & mipmap generation so semi-transparent
+        // edges never develop dark or white filtering halos!
         let target_w = images.iter().map(|i| i.width).max().unwrap_or(256).clamp(1, 1024);
         let target_h = images.iter().map(|i| i.height).max().unwrap_or(256).clamp(1, 1024);
         let layers: Vec<Vec<u8>> = images
             .iter()
             .map(|img| {
+                let premul = premultiply_rgba8(&img.rgba8);
                 if img.width == target_w && img.height == target_h {
-                    img.rgba8.clone()
+                    premul
                 } else {
-                    resize_rgba8_bilinear(&img.rgba8, img.width, img.height, target_w, target_h)
+                    resize_rgba8_bilinear(&premul, img.width, img.height, target_w, target_h)
                 }
             })
             .collect();
@@ -528,9 +533,10 @@ impl TipTextureCache {
         queue: &wgpu::Queue,
         width: u32,
         height: u32,
-        layers: &[Vec<u8>],
+        premul_layers: &[Vec<u8>],
     ) -> GpuTipArray {
-        let layer_count = layers.len().max(1) as u32;
+        let layer_count = premul_layers.len().max(1) as u32;
+        let mip_level_count = compute_mip_levels(width, height);
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("ink-brush-tip-array"),
             size: wgpu::Extent3d {
@@ -538,7 +544,7 @@ impl TipTextureCache {
                 height,
                 depth_or_array_layers: layer_count,
             },
-            mip_level_count: 1,
+            mip_level_count,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
@@ -546,30 +552,42 @@ impl TipTextureCache {
             view_formats: &[],
         });
 
-        for (i, pixels) in layers.iter().enumerate() {
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d {
-                        x: 0,
-                        y: 0,
-                        z: i as u32,
+        for (i, base_pixels) in premul_layers.iter().enumerate() {
+            let mut cur_w = width;
+            let mut cur_h = height;
+            let mut cur_pixels = base_pixels.clone();
+            for mip in 0..mip_level_count {
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &texture,
+                        mip_level: mip,
+                        origin: wgpu::Origin3d {
+                            x: 0,
+                            y: 0,
+                            z: i as u32,
+                        },
+                        aspect: wgpu::TextureAspect::All,
                     },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                pixels,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(width * 4),
-                    rows_per_image: Some(height),
-                },
-                wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-            );
+                    &cur_pixels,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(cur_w * 4),
+                        rows_per_image: Some(cur_h),
+                    },
+                    wgpu::Extent3d {
+                        width: cur_w,
+                        height: cur_h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                if mip + 1 < mip_level_count {
+                    let (nw, nh, next_pixels) =
+                        downsample_2x2_rgba8(&cur_pixels, cur_w, cur_h, false);
+                    cur_w = nw;
+                    cur_h = nh;
+                    cur_pixels = next_pixels;
+                }
+            }
         }
 
         let view = texture.create_view(&wgpu::TextureViewDescriptor {
@@ -587,6 +605,7 @@ impl TipTextureCache {
             width,
             height,
             layer_count,
+            mip_level_count,
             aspect_w_over_h: (width as f32 / height.max(1) as f32).clamp(0.05, 20.0),
         }
     }
@@ -598,6 +617,7 @@ impl TipTextureCache {
         height: u32,
         rgba8: &[u8],
     ) -> GpuPaperTexture {
+        let mip_level_count = compute_mip_levels(width, height);
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("ink-paper-grain-tex"),
             size: wgpu::Extent3d {
@@ -605,32 +625,46 @@ impl TipTextureCache {
                 height,
                 depth_or_array_layers: 1,
             },
-            mip_level_count: 1,
+            mip_level_count,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            rgba8,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width * 4),
-                rows_per_image: Some(height),
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
+
+        let mut cur_w = width;
+        let mut cur_h = height;
+        let mut cur_pixels = rgba8.to_vec();
+        for mip in 0..mip_level_count {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: mip,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &cur_pixels,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(cur_w * 4),
+                    rows_per_image: Some(cur_h),
+                },
+                wgpu::Extent3d {
+                    width: cur_w,
+                    height: cur_h,
+                    depth_or_array_layers: 1,
+                },
+            );
+            if mip + 1 < mip_level_count {
+                let (nw, nh, next_pixels) =
+                    downsample_2x2_rgba8(&cur_pixels, cur_w, cur_h, true);
+                cur_w = nw;
+                cur_h = nh;
+                cur_pixels = next_pixels;
+            }
+        }
+
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         GpuPaperTexture {
             id: NEXT_TIP_CACHE_TEX_ID.fetch_add(1, Ordering::Relaxed),
@@ -638,8 +672,70 @@ impl TipTextureCache {
             view,
             width,
             height,
+            mip_level_count,
         }
     }
+}
+
+#[inline]
+fn compute_mip_levels(width: u32, height: u32) -> u32 {
+    let max_dim = width.max(height).max(1);
+    32 - max_dim.leading_zeros()
+}
+
+fn premultiply_rgba8(src: &[u8]) -> Vec<u8> {
+    let mut dst = vec![0u8; src.len()];
+    let (dst_chunks, _) = dst.as_chunks_mut::<4>();
+    let (src_chunks, _) = src.as_chunks::<4>();
+    for (d, s) in dst_chunks.iter_mut().zip(src_chunks.iter()) {
+        let a = s[3] as u32;
+        if a == 255 {
+            *d = *s;
+        } else if a == 0 {
+            *d = [0, 0, 0, 0];
+        } else {
+            d[0] = ((s[0] as u32 * a + 127) / 255) as u8;
+            d[1] = ((s[1] as u32 * a + 127) / 255) as u8;
+            d[2] = ((s[2] as u32 * a + 127) / 255) as u8;
+            d[3] = s[3];
+        }
+    }
+    dst
+}
+
+fn downsample_2x2_rgba8(src: &[u8], sw: u32, sh: u32, wrap: bool) -> (u32, u32, Vec<u8>) {
+    let dw = (sw / 2).max(1);
+    let dh = (sh / 2).max(1);
+    let mut dst = vec![0u8; (dw as usize) * (dh as usize) * 4];
+    for y in 0..dh {
+        let sy0 = (y * 2).min(sh - 1);
+        let sy1 = if wrap {
+            (y * 2 + 1) % sh
+        } else {
+            (y * 2 + 1).min(sh - 1)
+        };
+        for x in 0..dw {
+            let sx0 = (x * 2).min(sw - 1);
+            let sx1 = if wrap {
+                (x * 2 + 1) % sw
+            } else {
+                (x * 2 + 1).min(sw - 1)
+            };
+            let i00 = ((sy0 * sw + sx0) * 4) as usize;
+            let i10 = ((sy0 * sw + sx1) * 4) as usize;
+            let i01 = ((sy1 * sw + sx0) * 4) as usize;
+            let i11 = ((sy1 * sw + sx1) * 4) as usize;
+            let di = ((y * dw + x) * 4) as usize;
+            for c in 0..4 {
+                let sum = src[i00 + c] as u32
+                    + src[i10 + c] as u32
+                    + src[i01 + c] as u32
+                    + src[i11 + c] as u32;
+                dst[di + c] = ((sum + 2) >> 2) as u8;
+            }
+        }
+    }
+    (dw, dh, dst)
 }
 
 fn resize_rgba8_bilinear(

@@ -38,7 +38,11 @@ fn sample_paper_grain_height(
     invert_flag: u32,
 ) -> f32 {
     let safe_scale = max(0.05, scale);
-    let inv_size = 1.0 / max(vec2<f32>(1.0), paper_size * safe_scale);
+    // Built-in surface heightfields are 1024x1024 (2x high-DPI for 512x512 logical doc px),
+    // matching NaturalPaint's `texels_per_px = select(1.0, 2.0, dims.x >= 768.0)`.
+    let texels_per_px = select(1.0, 2.0, paper_size.x >= 768.0);
+    let logical_size = max(vec2<f32>(1.0), paper_size / texels_per_px);
+    let inv_size = 1.0 / max(vec2<f32>(1.0), logical_size * safe_scale);
 
     var base_uv: vec2<f32>;
     switch (mapping_mode) {
@@ -73,7 +77,22 @@ fn sample_paper_grain_height(
         base_uv.x * s + base_uv.y * c,
     ) + offset_norm;
 
-    let sample_rgba = textureSampleLevel(paper_tex, paper_sampler, rot_uv, 0.0);
+    // 2x high-DPI mipmapped LOD + 2-tap rotated-grid AA matching NaturalPaint
+    let paper_lod = max(0.0, log2(max(0.25, texels_per_px / safe_scale)));
+    let inv_dims = vec2<f32>(1.0) / max(paper_size, vec2<f32>(1.0));
+    let sample_a = textureSampleLevel(
+        paper_tex,
+        paper_sampler,
+        rot_uv + vec2<f32>(-0.32, 0.24) * inv_dims,
+        paper_lod,
+    );
+    let sample_b = textureSampleLevel(
+        paper_tex,
+        paper_sampler,
+        rot_uv + vec2<f32>(0.32, -0.24) * inv_dims,
+        paper_lod,
+    );
+    let sample_rgba = (sample_a + sample_b) * 0.5;
     var h = dot(sample_rgba.rgb, vec3<f32>(0.299, 0.587, 0.114));
 
     // Apply brightness (-100..100 normalized to -1..1) and contrast (-100..100)
@@ -102,10 +121,12 @@ fn apply_csp_paper_texture_mode(
         return a_in;
     }
     let s = clamp(strength, 0.0, 1.0);
-    // Higher stylus pressure penetrates further into paper valleys when emphasizeDensity is active
+    // Higher stylus pressure penetrates progressively deeper into paper valleys when
+    // emphasizeDensity is active, while retaining a subtle micro-tooth floor for dry media.
     var eff_s = s;
+    let p_clamped = clamp(pressure, 0.0, 1.0);
     if (emphasize_density != 0u) {
-        eff_s = clamp(s * (1.28 - clamp(pressure, 0.0, 1.0) * 0.45), 0.0, 1.0);
+        eff_s = clamp(s * (1.26 - pow(p_clamped, 0.85) * 0.68), s * 0.28, 1.0);
     }
     // Paper tooth darkness `t` (0 = valley/unpainted, 1 = peak/tooth catching pigment)
     let h = clamp(h_raw, 0.0, 1.0);
@@ -158,15 +179,127 @@ fn apply_csp_paper_texture_mode(
             mod_a = mix(a_in, lb, eff_s);
         }
         case 8u: {
-            // height: physical dry-media heightfield threshold (peaks fill first, valleys fill at high density/pressure)
-            let fill = clamp(a_in * (1.0 + (1.0 - eff_s) * 0.5) - inv_h * eff_s * 1.15, 0.0, 1.0);
-            mod_a = smoothstep(0.0, 0.35 + (1.0 - eff_s) * 0.35, fill) * a_in;
+            // height: physical dry-media heightfield tooth contact.
+            // Light pressure catches only upper paper peaks cleanly without multi-dab valley bleed;
+            // firm pressure progressively packs valleys while preserving an organic micro-tooth floor.
+            let penetration = select(
+                clamp(a_in * 0.88 + 0.08, 0.0, 1.0),
+                clamp(pow(p_clamped, 0.90) * 0.78 + a_in * 0.22, 0.0, 1.0),
+                emphasize_density != 0u,
+            );
+            let cutoff = mix(0.88, 0.08, penetration) * (0.28 + 0.72 * s);
+            let band = 0.065 + (1.0 - s) * 0.075;
+            let tooth_catch = smoothstep(cutoff - band, cutoff + band, h);
+            let micro_relief = mix(1.0, 0.74 + 0.38 * h, s * (0.85 - 0.38 * penetration));
+            let tooth_factor = mix(1.0, tooth_catch * micro_relief, smoothstep(0.0, 0.20, s));
+            mod_a = a_in * tooth_factor;
         }
         default: {
             mod_a = a_in * mix(1.0, h, eff_s);
         }
     }
     return clamp(mod_a, 0.0, 1.0);
+}
+"#;
+
+/// Shared analytical elliptical SDF AA + C1-continuous hardness falloff WGSL helper.
+/// Used identically across `BRUSH_DAB_TILE_WGSL`, `STROKE_DAB_COMPUTE_WGSL`, and `cs_color_mix_stamp`.
+pub const ANALYTICAL_ELLIPSE_SDF_WGSL: &str = r#"
+fn eval_analytical_ellipse_shape(
+    local_unit: vec2<f32>,
+    half_size: vec2<f32>,
+    hardness: f32,
+    aa_level: u32,
+    mono_1bit: bool,
+) -> f32 {
+    let r = length(local_unit);
+    if (aa_level == 0u || mono_1bit) {
+        return select(0.0, 1.0, r <= 1.0);
+    }
+    let safe_half = max(half_size, vec2<f32>(0.125));
+    let grad_len = length(local_unit / safe_half);
+    // Exact first-order Euclidean SDF distance (in doc px) to the ellipse boundary:
+    // negative inside, 0 on boundary, positive outside — equal AA width on major & minor axes!
+    let pixel_dist = select(
+        -min(safe_half.x, safe_half.y),
+        (r - 1.0) * r / max(grad_len, 1e-5),
+        r > 1e-5,
+    );
+    let aa_width_px = select(select(0.85, 1.35, aa_level == 2u), 2.1, aa_level >= 3u);
+    let half_aa = aa_width_px * 0.5;
+    if (pixel_dist > half_aa + 0.25) {
+        return 0.0;
+    }
+    let aa_mask = 1.0 - smoothstep(-half_aa, half_aa, pixel_dist);
+    let h = clamp(hardness, 0.0, 1.0);
+    let softness = 1.0 - h;
+    if (softness <= 1e-4) {
+        return aa_mask;
+    }
+    let soft_edge = 1.0 - smoothstep(h, 1.0, r);
+    let soft_bell = pow(clamp(soft_edge, 0.0, 1.0), 1.0 + softness * 0.85);
+    let hard_blend = smoothstep(0.0, 0.06, softness);
+    return aa_mask * mix(1.0, soft_bell, hard_blend);
+}
+"#;
+
+/// Shared perceptual OKLab watercolor wet-edge chroma-deepening WGSL helper.
+/// Prevents bright yellows from turning muddy olive when darkened along watercolor edges.
+pub const OKLAB_WET_EDGE_WGSL: &str = r#"
+fn wet_srgb_to_linear_ch(c: f32) -> f32 {
+    return select(pow((c + 0.055) / 1.055, 2.4), c / 12.92, c <= 0.04045);
+}
+fn wet_linear_to_srgb_ch(c: f32) -> f32 {
+    let x = clamp(c, 0.0, 1.0);
+    return select(1.055 * pow(x, 1.0 / 2.4) - 0.055, 12.92 * x, x <= 0.0031308);
+}
+fn wet_srgb_to_oklab(srgb: vec3<f32>) -> vec3<f32> {
+    let lin = vec3<f32>(
+        wet_srgb_to_linear_ch(srgb.r),
+        wet_srgb_to_linear_ch(srgb.g),
+        wet_srgb_to_linear_ch(srgb.b),
+    );
+    let l = 0.4122214708 * lin.r + 0.5363325363 * lin.g + 0.0514459929 * lin.b;
+    let m = 0.2119034982 * lin.r + 0.6806995451 * lin.g + 0.1073969566 * lin.b;
+    let s = 0.0883024619 * lin.r + 0.2817188376 * lin.g + 0.6299787005 * lin.b;
+    let l_ = pow(max(0.0, l), 1.0 / 3.0);
+    let m_ = pow(max(0.0, m), 1.0 / 3.0);
+    let s_ = pow(max(0.0, s), 1.0 / 3.0);
+    return vec3<f32>(
+        0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
+        1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
+        0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_,
+    );
+}
+fn wet_oklab_to_srgb(lab: vec3<f32>) -> vec3<f32> {
+    let l_ = lab.x + 0.3963377774 * lab.y + 0.2158037573 * lab.z;
+    let m_ = lab.x - 0.1055613458 * lab.y - 0.0638541728 * lab.z;
+    let s_ = lab.x - 0.0894841775 * lab.y - 1.2914855480 * lab.z;
+    let l = l_ * l_ * l_;
+    let m = m_ * m_ * m_;
+    let s = s_ * s_ * s_;
+    let r =  4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s;
+    let g = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s;
+    let b = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s;
+    return vec3<f32>(
+        wet_linear_to_srgb_ch(r),
+        wet_linear_to_srgb_ch(g),
+        wet_linear_to_srgb_ch(b),
+    );
+}
+fn apply_watercolor_wet_edge_color(orig_rgb: vec3<f32>, strength: f32) -> vec3<f32> {
+    let s = clamp(strength, 0.0, 0.85);
+    var lab = wet_srgb_to_oklab(orig_rgb);
+    // Deepen perceptual lightness while boosting watercolor pigment chroma
+    lab.x = clamp(lab.x * (1.0 - s * 0.34), 0.0, 1.0);
+    let chroma = length(lab.yz);
+    let chroma_boost = 1.0 + s * 0.42;
+    lab.y *= chroma_boost;
+    lab.z *= chroma_boost;
+    // Gently shift bright yellows toward warm golden amber instead of muddy olive green
+    let yellow_w = smoothstep(0.06, 0.16, lab.z) * (1.0 - smoothstep(0.06, 0.16, abs(lab.y)));
+    lab.y += yellow_w * s * 0.048 * clamp(chroma * 5.0, 0.0, 1.0);
+    return wet_oklab_to_srgb(lab);
 }
 "#;
 
@@ -239,12 +372,22 @@ fn quad_corner(vid: u32) -> vec2<f32> {{
     }}
 }}
 
+fn dynamic_quad_pad() -> f32 {{
+    let aa_level = u.flags0.w;
+    let mono_1bit = u.flags2.z != 0u;
+    return select(
+        select(select(1.5, 2.0, aa_level == 2u), 2.75, aa_level >= 3u),
+        1.0,
+        aa_level == 0u || mono_1bit,
+    );
+}}
+
 @vertex
 fn vs_tile(@builtin(vertex_index) vid: u32, inst: DabInstance) -> VsOut {{
     let corner = quad_corner(vid);
-    let pad = 1.5;
-    let hw = max(0.25, inst.pos_size.z);
-    let hh = max(0.25, inst.pos_size.w);
+    let pad = dynamic_quad_pad();
+    let hw = max(0.125, inst.pos_size.z);
+    let hh = max(0.125, inst.pos_size.w);
     let local_px = vec2<f32>(corner.x * (hw + pad), corner.y * (hh + pad));
     let c = inst.rot_tip.x;
     let s = inst.rot_tip.y;
@@ -274,9 +417,10 @@ fn vs_tile(@builtin(vertex_index) vid: u32, inst: DabInstance) -> VsOut {{
 @vertex
 fn vs_viewport(@builtin(vertex_index) vid: u32, inst: DabInstance) -> VsOut {{
     let corner = quad_corner(vid);
-    let pad = max(1.5, 1.5 / max(0.05, u.zoom));
-    let hw = max(0.25, inst.pos_size.z);
-    let hh = max(0.25, inst.pos_size.w);
+    let base_pad = dynamic_quad_pad();
+    let pad = max(base_pad, base_pad / max(0.05, u.zoom));
+    let hw = max(0.125, inst.pos_size.z);
+    let hh = max(0.125, inst.pos_size.w);
     let local_px = vec2<f32>(corner.x * (hw + pad), corner.y * (hh + pad));
     let c = inst.rot_tip.x;
     let s = inst.rot_tip.y;
@@ -313,6 +457,8 @@ fn vs_viewport(@builtin(vertex_index) vid: u32, inst: DabInstance) -> VsOut {{
 
 {PAPER_GRAIN_WGSL}
 
+{ANALYTICAL_ELLIPSE_SDF_WGSL}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
     if (
@@ -328,26 +474,35 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
     let mono_1bit = u.flags2.z != 0u;
     var rgb = in.color_rgba.rgb;
     var shape_a = 0.0;
+    let flip_x = select(-1.0, 1.0, in.extra.x >= 0.0);
     let uv = vec2<f32>(
-        in.local_unit.x * in.extra.x * 0.5 + 0.5,
+        in.local_unit.x * flip_x * 0.5 + 0.5,
         in.local_unit.y * in.extra.y * 0.5 + 0.5,
     );
 
     if (u.flags0.x != 0u) {{
-        // Textured tip (single or multi-subTip array)
+        // Textured tip (single or multi-subTip premultiplied mipmap array)
         if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {{
             discard;
         }}
         let max_layer = max(1u, u.flags2.y) - 1u;
         let layer_i = i32(clamp(u32(round(in.tip_params.x)), 0u, max_layer));
-        let tex = textureSampleLevel(tip_tex_array, tip_sampler, uv, layer_i, 0.0);
+        let tip_dims = vec2<f32>(textureDimensions(tip_tex_array, 0));
+        let dab_diam = max(vec2<f32>(0.5), in.half_size * 2.0);
+        let tip_lod = max(0.0, log2(max(tip_dims.x / dab_diam.x, tip_dims.y / dab_diam.y)));
+        let tex = textureSampleLevel(tip_tex_array, tip_sampler, uv, layer_i, tip_lod);
         shape_a = tex.a;
+        let straight_rgb = select(
+            vec3<f32>(0.0),
+            clamp(tex.rgb / max(tex.a, 1e-5), vec3<f32>(0.0), vec3<f32>(1.0)),
+            tex.a > 1e-5,
+        );
         if (u.flags0.y != 0u) {{
-            // Color tip preserves embedded RGB directly
-            rgb = tex.rgb;
+            // Color tip preserves unpremultiplied embedded RGB with zero edge fringe
+            rgb = straight_rgb;
         }} else if (u.flags0.z != 0u) {{
             // Dual-tone tip maps luminance 0 -> fg_color, 1 -> bg_color
-            let lum = dot(tex.rgb, vec3<f32>(0.299, 0.587, 0.114));
+            let lum = dot(straight_rgb, vec3<f32>(0.299, 0.587, 0.114));
             rgb = mix(in.color_rgba.rgb, in.bg_grain.rgb, lum);
         }}
         // Anti-aliasing shaping for textured tips (0 = binary 1-bit crisp manga ink)
@@ -357,30 +512,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
             shape_a = smoothstep(0.28, 0.72, shape_a);
         }}
     }} else {{
-        // Analytical circular / elliptical tip with hardness & anti-aliasing 0..3
-        let r = length(in.local_unit);
-        let min_half = max(0.35, min(in.half_size.x, in.half_size.y));
-        let px_aa = select(1.0 / min_half, 0.0, aa_level == 0u || mono_1bit);
-        if (r > 1.0 + px_aa * 1.5) {{
+        // Analytical circular / elliptical tip with exact ellipse SDF AA & C1 hardness
+        shape_a = eval_analytical_ellipse_shape(
+            in.local_unit,
+            in.half_size,
+            in.tip_params.y,
+            aa_level,
+            mono_1bit,
+        );
+        if (shape_a <= 0.0005) {{
             discard;
-        }}
-
-        let h = clamp(in.tip_params.y, 0.0, 1.0);
-        if (aa_level == 0u || mono_1bit) {{
-            // Crisp 1-bit binary manga inking (zero intermediate alpha fringe)
-            shape_a = select(0.0, 1.0, r <= 1.0);
-        }} else {{
-            let aa_width_px = select(select(0.85, 1.35, aa_level == 2u), 2.1, aa_level >= 3u);
-            let aa_unit = aa_width_px / min_half;
-            let inner = min(1.0 - aa_unit, h * 0.96);
-            if (h >= 0.98) {{
-                shape_a = 1.0 - smoothstep(max(0.0, 1.0 - aa_unit), 1.0 + aa_unit * 0.35, r);
-            }} else {{
-                let edge_falloff = 1.0 - smoothstep(max(0.0, inner), 1.0 + aa_unit * 0.25, r);
-                // Smooth perceptual Gaussian-like bell for soft airbrushes (hardness near 0)
-                let softness = 1.0 - h;
-                shape_a = pow(clamp(edge_falloff, 0.0, 1.0), 1.0 + softness * 0.85);
-            }}
         }}
     }}
 
@@ -421,6 +562,245 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
         discard;
     }}
     return vec4<f32>(rgb * alpha, alpha);
+}}
+"#
+    )
+}
+
+/// Programmable per-dab compute rasterizer into `256×256` `Rgba16Float` sparse stroke tiles.
+/// Supports:
+/// - Mode 0 (`Normal` with per-dab Opacity Ceiling): builds up via Flow without exceeding `op_cap`,
+/// - Mode 1 (`Darken`): frame-rate-independent per-dab Darken (identical on `is_new` & finalize),
+/// - Mode 2 (`Compare`): premul-safe Compare Density (`rgb <= a` strictly preserved, zero magenta/white corruption).
+pub fn build_stroke_dab_compute_wgsl() -> String {
+    format!(
+        r#"
+struct DabComputeUniforms {{
+    tile_origin_doc: vec2<f32>,
+    doc_size: vec2<f32>,
+    paper_size: vec2<f32>,
+    paper_offset_norm: vec2<f32>,
+    stroke_rand_offset: vec2<f32>,
+    paper_scale: f32,
+    paper_rot_rad: f32,
+    paper_brightness: f32,
+    paper_contrast: f32,
+    _pad0: f32,
+    _pad1: f32,
+    // flags0 = [use_tip_tex, is_color_tip, is_dual_tone_tip, anti_alias]
+    flags0: vec4<u32>,
+    // flags1 = [paper_apply_per_dab, paper_mode, grain_mapping_mode, paper_invert]
+    flags1: vec4<u32>,
+    // flags2 = [emphasize_density, tip_layer_count, mono_1bit, blend_mode (0=NormalCap, 1=Darken, 2=Compare)]
+    flags2: vec4<u32>,
+    // range = [dst_slot (-1 if is_new), dab_start, dab_count, _pad]
+    range: vec4<i32>,
+}};
+
+struct GpuBrushDab {{
+    pos_size: vec4<f32>,
+    rot_tip: vec4<f32>,
+    color_rgba: vec4<f32>,
+    bg_grain: vec4<f32>,
+    extra: vec4<f32>,
+}};
+
+@group(0) @binding(0) var<uniform> u: DabComputeUniforms;
+@group(0) @binding(1) var<storage, read> dabs: array<GpuBrushDab>;
+@group(0) @binding(2) var acc_pool: texture_2d_array<f32>;
+@group(0) @binding(3) var tip_tex_array: texture_2d_array<f32>;
+@group(0) @binding(4) var tip_sampler: sampler;
+@group(0) @binding(5) var paper_tex: texture_2d<f32>;
+@group(0) @binding(6) var paper_sampler: sampler;
+@group(0) @binding(7) var out_tile: texture_storage_2d<rgba16float, write>;
+
+{PAPER_GRAIN_WGSL}
+
+{ANALYTICAL_ELLIPSE_SDF_WGSL}
+
+@compute @workgroup_size(16, 16, 1)
+fn cs_stamp(@builtin(global_invocation_id) gid: vec3<u32>) {{
+    if (gid.x >= 256u || gid.y >= 256u) {{
+        return;
+    }}
+    let xy = vec2<i32>(i32(gid.x), i32(gid.y));
+    let doc_coord = u.tile_origin_doc + vec2<f32>(f32(gid.x) + 0.5, f32(gid.y) + 0.5);
+    var acc = select(vec4<f32>(0.0), textureLoad(acc_pool, xy, u.range.x, 0), u.range.x >= 0);
+
+    if (
+        doc_coord.x < 0.0 ||
+        doc_coord.y < 0.0 ||
+        doc_coord.x >= u.doc_size.x ||
+        doc_coord.y >= u.doc_size.y
+    ) {{
+        textureStore(out_tile, xy, acc);
+        return;
+    }}
+
+    let aa_level = u.flags0.w;
+    let mono_1bit = u.flags2.z != 0u;
+    let blend_mode = u.flags2.w;
+    let pad = select(
+        select(select(1.5, 2.0, aa_level == 2u), 2.75, aa_level >= 3u),
+        1.0,
+        aa_level == 0u || mono_1bit,
+    );
+    let dab_start = u32(max(0, u.range.y));
+    let dab_count = u32(max(0, u.range.z));
+    let tip_dims = vec2<f32>(textureDimensions(tip_tex_array, 0));
+    let max_layer = max(1u, u.flags2.y) - 1u;
+
+    for (var i = 0u; i < dab_count; i += 1u) {{
+        let dab = dabs[dab_start + i];
+        let hw = max(0.125, dab.pos_size.z);
+        let hh = max(0.125, dab.pos_size.w);
+        let c = dab.rot_tip.x;
+        let s = dab.rot_tip.y;
+        let dx = doc_coord.x - dab.pos_size.x;
+        let dy = doc_coord.y - dab.pos_size.y;
+        let ex = hw * abs(c) + hh * abs(s) + pad;
+        let ey = hw * abs(s) + hh * abs(c) + pad;
+        if (abs(dx) > ex || abs(dy) > ey) {{
+            continue;
+        }}
+
+        let lx = dx * c + dy * s;
+        let ly = -dx * s + dy * c;
+        let local_unit = vec2<f32>(lx / hw, ly / hh);
+        let flip_x = select(-1.0, 1.0, dab.extra.x >= 0.0);
+        let uv = vec2<f32>(
+            local_unit.x * flip_x * 0.5 + 0.5,
+            local_unit.y * dab.extra.y * 0.5 + 0.5,
+        );
+
+        var rgb = dab.color_rgba.rgb;
+        var shape_a = 0.0;
+        if (u.flags0.x != 0u) {{
+            if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {{
+                continue;
+            }}
+            let layer_i = i32(clamp(u32(round(dab.rot_tip.z)), 0u, max_layer));
+            let dab_diam = max(vec2<f32>(0.5), vec2<f32>(hw, hh) * 2.0);
+            let tip_lod = max(0.0, log2(max(tip_dims.x / dab_diam.x, tip_dims.y / dab_diam.y)));
+            let tex = textureSampleLevel(tip_tex_array, tip_sampler, uv, layer_i, tip_lod);
+            shape_a = tex.a;
+            let straight_rgb = select(
+                vec3<f32>(0.0),
+                clamp(tex.rgb / max(tex.a, 1e-5), vec3<f32>(0.0), vec3<f32>(1.0)),
+                tex.a > 1e-5,
+            );
+            if (u.flags0.y != 0u) {{
+                rgb = straight_rgb;
+            }} else if (u.flags0.z != 0u) {{
+                let lum = dot(straight_rgb, vec3<f32>(0.299, 0.587, 0.114));
+                rgb = mix(dab.color_rgba.rgb, dab.bg_grain.rgb, lum);
+            }}
+            if (aa_level == 0u || mono_1bit) {{
+                shape_a = step(0.5, shape_a);
+            }} else if (aa_level == 1u) {{
+                shape_a = smoothstep(0.28, 0.72, shape_a);
+            }}
+        }} else {{
+            shape_a = eval_analytical_ellipse_shape(
+                local_unit,
+                vec2<f32>(hw, hh),
+                dab.rot_tip.w,
+                aa_level,
+                mono_1bit,
+            );
+        }}
+
+        if (shape_a <= 0.0005) {{
+            continue;
+        }}
+
+        var alpha = clamp(shape_a * dab.color_rgba.a, 0.0, 1.0);
+        if (u.flags1.x != 0u && dab.bg_grain.w > 0.001 && alpha > 0.001) {{
+            let grain_h = sample_paper_grain_height(
+                paper_tex,
+                paper_sampler,
+                doc_coord,
+                uv,
+                dab.extra.w,
+                u.paper_size,
+                u.flags1.z,
+                u.paper_scale,
+                u.paper_rot_rad,
+                u.paper_offset_norm,
+                u.stroke_rand_offset,
+                u.paper_brightness,
+                u.paper_contrast,
+                u.flags1.w,
+            );
+            alpha = apply_csp_paper_texture_mode(
+                alpha,
+                grain_h,
+                dab.bg_grain.w,
+                u.flags1.y,
+                u.flags2.x,
+                dab.extra.z,
+            );
+        }}
+
+        if (aa_level == 0u || mono_1bit) {{
+            alpha = step(0.5, alpha);
+        }}
+        if (alpha <= 0.0005) {{
+            continue;
+        }}
+
+        let op_cap = clamp(abs(dab.extra.x), 0.004, 1.0);
+        if (blend_mode == 2u) {{
+            // Premul-safe Compare Density: alpha takes max without compounding, RGB blends
+            // convexly so premultiplied invariant `rgb <= a` is NEVER violated!
+            let target_a = max(acc.a, alpha);
+            if (acc.a <= 0.0005) {{
+                acc = vec4<f32>(rgb * target_a, target_a);
+            }} else {{
+                let d_rgb = clamp(acc.rgb / acc.a, vec3<f32>(0.0), vec3<f32>(1.0));
+                let delta_a = max(0.0, alpha - acc.a);
+                let mix_t = clamp((delta_a + alpha * 0.25) / max(1e-5, target_a + alpha * 0.25), 0.0, 1.0);
+                let out_rgb = mix(d_rgb, rgb, mix_t);
+                acc = vec4<f32>(out_rgb * target_a, target_a);
+            }}
+        }} else if (blend_mode == 1u) {{
+            // Frame-rate-independent per-dab Darken + Opacity Ceiling
+            if (acc.a <= 0.0005) {{
+                let out_a = min(alpha, op_cap);
+                acc = vec4<f32>(rgb * out_a, out_a);
+            }} else {{
+                let d_rgb = clamp(acc.rgb / acc.a, vec3<f32>(0.0), vec3<f32>(1.0));
+                let dark_rgb = min(d_rgb, rgb);
+                let raw_over_a = clamp(alpha + acc.a * (1.0 - alpha), 0.0, 1.0);
+                let cap_a = max(acc.a, op_cap);
+                let out_a = min(raw_over_a, cap_a);
+                let eff_a = select(
+                    alpha,
+                    clamp((out_a - acc.a) / max(1e-5, 1.0 - acc.a), 0.0, alpha),
+                    raw_over_a > cap_a + 1e-6,
+                );
+                let out_rgb =
+                    dark_rgb * (eff_a * acc.a)
+                    + rgb * (eff_a * (1.0 - acc.a))
+                    + d_rgb * (acc.a * (1.0 - eff_a));
+                acc = vec4<f32>(min(out_rgb, vec3<f32>(out_a)), out_a);
+            }}
+        }} else {{
+            // Normal accumulation with per-dab Opacity Ceiling (Flow builds up, Opacity caps!)
+            let raw_over_a = clamp(acc.a + alpha * (1.0 - acc.a), 0.0, 1.0);
+            let cap_a = max(acc.a, op_cap);
+            let out_a = min(raw_over_a, cap_a);
+            let eff_a = select(
+                alpha,
+                clamp((out_a - acc.a) / max(1e-5, 1.0 - acc.a), 0.0, alpha),
+                raw_over_a > cap_a + 1e-6,
+            );
+            let out_rgb = rgb * eff_a + acc.rgb * (1.0 - eff_a);
+            acc = vec4<f32>(min(out_rgb, vec3<f32>(out_a)), out_a);
+        }}
+    }}
+
+    textureStore(out_tile, xy, acc);
 }}
 "#
     )
@@ -543,6 +923,7 @@ pub fn build_stroke_post_tile_wgsl() -> String {
         r#"
 struct StrokePostUniforms {{
     tile_origin_doc: vec2<f32>,
+    stroke_origin_doc: vec2<f32>,
     paper_size: vec2<f32>,
     paper_offset_norm: vec2<f32>,
     stroke_rand_offset: vec2<f32>,
@@ -554,6 +935,8 @@ struct StrokePostUniforms {{
     avg_pressure: f32,
     stroke_angle_rad: f32,
     _pad0: f32,
+    _pad1: f32,
+    _pad2: f32,
     // slots = [primary_slot, secondary_slot, dual_enabled, dual_mode]
     slots: vec4<i32>,
     // paper_flags = [apply_stroke_paper, paper_mode, mapping_mode, invert_flag]
@@ -597,13 +980,21 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {{
     }}
 
     // 2. Per-Stroke Paper Grain (`paperTextureApplyEachPlot == false`)
+    // Uses continuous document-relative BrushAligned coordinates anchored to frozen `stroke_origin_doc`
+    // and frozen `stroke_angle_rad` (eliminating 256px tile seams & mid-stroke grain swimming!),
+    // and drives `emphasize_density` from per-pixel `out_a` rather than drifting global `avg_pressure`.
     if (u.paper_flags.x != 0u && u.grain_strength > 0.001 && out_a > 0.0005) {{
         let doc_coord = u.tile_origin_doc + vec2<f32>(f32(gid.x) + 0.5, f32(gid.y) + 0.5);
+        let rel = doc_coord - u.stroke_origin_doc;
+        let cs = cos(-u.stroke_angle_rad);
+        let sn = sin(-u.stroke_angle_rad);
+        let brush_rel = vec2<f32>(rel.x * cs - rel.y * sn, rel.x * sn + rel.y * cs);
+        let brush_uv = brush_rel / max(vec2<f32>(1.0), u.paper_size) + vec2<f32>(0.5);
         let h = sample_paper_grain_height(
             paper_tex,
             paper_sampler,
             doc_coord,
-            vec2<f32>(f32(gid.x), f32(gid.y)) / 256.0,
+            brush_uv,
             u.stroke_angle_rad,
             u.paper_size,
             u.paper_flags.z,
@@ -621,7 +1012,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {{
             u.grain_strength,
             u.paper_flags.y,
             u.extra_flags.x,
-            u.avg_pressure,
+            out_a,
         );
     }}
 
@@ -654,8 +1045,13 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {{
 /// - Pass 2 (`cs_wet_vert`): dispatches `16×16` workgroups (`256×256` pixels), performs vertical
 ///   Gaussian blur on `padded_blur_h`, computes inner-rim pigment concentration, and writes final
 ///   wet-edge darkened premult RGBA16F to `out_tile`! Zero extra pool memory, 100% seamless across tiles!
-pub const WET_EDGE_TILE_WGSL: &str = r#"
-struct WetEdgeUniforms {
+///
+/// Builds the seamless 2-pass separable Gaussian alpha-blur + OKLab watercolor inner-rim
+/// darkening & alpha-boost compute shader (`320×320` padded scratch, radius up to `30px`!).
+pub fn build_wet_edge_tile_wgsl() -> String {
+    format!(
+        r#"
+struct WetEdgeUniforms {{
     // 3×3 neighbor slots in src_pool:
     // n0 = [TL, T, TR, L], n1 = [C, R, BL, B], n2 = [BR, radius_px, 0, 0]
     n0: vec4<i32>,
@@ -663,113 +1059,115 @@ struct WetEdgeUniforms {
     n2: vec4<i32>,
     // params = [wet_edge, radius_f, alpha_power, value_power]
     params: vec4<f32>,
-};
+}};
 
 @group(0) @binding(0) var<uniform> u: WetEdgeUniforms;
 @group(0) @binding(1) var src_pool: texture_2d_array<f32>;
 @group(0) @binding(2) var padded_in: texture_2d<f32>;
 @group(0) @binding(3) var out_tex: texture_storage_2d<rgba16float, write>;
 
-fn neighbor_slot(ox: i32, oy: i32) -> i32 {
-    let idx = (oy + 1) * 3 + (ox + 1);
-    switch (idx) {
-        case 0: { return u.n0.x; }
-        case 1: { return u.n0.y; }
-        case 2: { return u.n0.z; }
-        case 3: { return u.n0.w; }
-        case 4: { return u.n1.x; }
-        case 5: { return u.n1.y; }
-        case 6: { return u.n1.z; }
-        case 7: { return u.n1.w; }
-        default: { return u.n2.x; }
-    }
-}
+{OKLAB_WET_EDGE_WGSL}
 
-fn load_src_with_neighbors(px: i32, py: i32) -> vec4<f32> {
+fn neighbor_slot(ox: i32, oy: i32) -> i32 {{
+    let idx = (oy + 1) * 3 + (ox + 1);
+    switch (idx) {{
+        case 0: {{ return u.n0.x; }}
+        case 1: {{ return u.n0.y; }}
+        case 2: {{ return u.n0.z; }}
+        case 3: {{ return u.n0.w; }}
+        case 4: {{ return u.n1.x; }}
+        case 5: {{ return u.n1.y; }}
+        case 6: {{ return u.n1.z; }}
+        case 7: {{ return u.n1.w; }}
+        default: {{ return u.n2.x; }}
+    }}
+}}
+
+fn load_src_with_neighbors(px: i32, py: i32) -> vec4<f32> {{
     var ox = 0;
     var lx = px;
-    if (lx < 0) {
+    if (lx < 0) {{
         ox = -1;
         lx += 256;
-    } else if (lx >= 256) {
+    }} else if (lx >= 256) {{
         ox = 1;
         lx -= 256;
-    }
+    }}
 
     var oy = 0;
     var ly = py;
-    if (ly < 0) {
+    if (ly < 0) {{
         oy = -1;
         ly += 256;
-    } else if (ly >= 256) {
+    }} else if (ly >= 256) {{
         oy = 1;
         ly -= 256;
-    }
+    }}
 
     let slot = neighbor_slot(ox, oy);
-    if (slot < 0) {
+    if (slot < 0) {{
         return vec4<f32>(0.0);
-    }
+    }}
     return textureLoad(src_pool, vec2<i32>(clamp(lx, 0, 255), clamp(ly, 0, 255)), slot, 0);
-}
+}}
 
-// Pass 1: Horizontal separable Gaussian alpha blur over 288×288 padded window (pad = 16 px).
+// Pass 1: Horizontal separable Gaussian alpha blur over 320×320 padded window (pad = 32 px, r <= 30).
 @compute @workgroup_size(16, 16, 1)
-fn cs_wet_horiz(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (gid.x >= 288u || gid.y >= 288u) {
+fn cs_wet_horiz(@builtin(global_invocation_id) gid: vec3<u32>) {{
+    if (gid.x >= 320u || gid.y >= 320u) {{
         return;
-    }
-    let px = i32(gid.x) - 16;
-    let py = i32(gid.y) - 16;
-    let r = clamp(u.n2.y, 1, 14);
+    }}
+    let px = i32(gid.x) - 32;
+    let py = i32(gid.y) - 32;
+    let r = clamp(u.n2.y, 1, 30);
     let sigma = max(0.8, f32(r) * 0.5);
     let inv_2s2 = 1.0 / (2.0 * sigma * sigma);
 
     var sum_a = 0.0;
     var sum_w = 0.0;
-    for (var dx = -r; dx <= r; dx += 1) {
+    for (var dx = -r; dx <= r; dx += 1) {{
         let w = exp(-f32(dx * dx) * inv_2s2);
         let s = load_src_with_neighbors(px + dx, py);
         sum_a += s.a * w;
         sum_w += w;
-    }
+    }}
     let blur_a = sum_a / max(1e-5, sum_w);
     textureStore(out_tex, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(blur_a, 0.0, 0.0, 1.0));
-}
+}}
 
-// Pass 2: Vertical separable Gaussian alpha blur + watercolor inner-rim darkening & alpha boost.
+// Pass 2: Vertical separable Gaussian alpha blur + OKLab watercolor inner-rim darkening & alpha boost.
 @compute @workgroup_size(16, 16, 1)
-fn cs_wet_vert(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (gid.x >= 256u || gid.y >= 256u) {
+fn cs_wet_vert(@builtin(global_invocation_id) gid: vec3<u32>) {{
+    if (gid.x >= 256u || gid.y >= 256u) {{
         return;
-    }
+    }}
     let xy = vec2<i32>(i32(gid.x), i32(gid.y));
     let center_slot = u.n1.x;
-    if (center_slot < 0) {
+    if (center_slot < 0) {{
         textureStore(out_tex, xy, vec4<f32>(0.0));
         return;
-    }
+    }}
     let src = textureLoad(src_pool, xy, center_slot, 0);
-    if (src.a <= 0.001) {
+    if (src.a <= 0.001) {{
         // Strictly preserve transparent exterior (zero outer halo!)
         textureStore(out_tex, xy, vec4<f32>(0.0));
         return;
-    }
+    }}
 
-    let r = clamp(u.n2.y, 1, 14);
+    let r = clamp(u.n2.y, 1, 30);
     let sigma = max(0.8, f32(r) * 0.5);
     let inv_2s2 = 1.0 / (2.0 * sigma * sigma);
-    let cx = i32(gid.x) + 16;
-    let cy = i32(gid.y) + 16;
+    let cx = i32(gid.x) + 32;
+    let cy = i32(gid.y) + 32;
 
     var sum_a = 0.0;
     var sum_w = 0.0;
-    for (var dy = -r; dy <= r; dy += 1) {
+    for (var dy = -r; dy <= r; dy += 1) {{
         let w = exp(-f32(dy * dy) * inv_2s2);
         let h_val = textureLoad(padded_in, vec2<i32>(cx, cy + dy), 0).r;
         sum_a += h_val * w;
         sum_w += w;
-    }
+    }}
     let blur_a = sum_a / max(1e-5, sum_w);
 
     // Inner-rim pigment pooling: positive where stroke edge transitions into empty paper
@@ -779,14 +1177,14 @@ fn cs_wet_vert(@builtin(global_invocation_id) gid: vec3<u32>) {
     let rim = clamp((src.a - blur_a) * 2.6, 0.0, 1.0);
 
     let orig_rgb = clamp(src.rgb / src.a, vec3<f32>(0.0), vec3<f32>(1.0));
-    // Darken value slightly while gently enriching chroma along the watercolor border
-    let dark_factor = clamp(1.0 - wet * value_pow * rim * 0.44, 0.25, 1.0);
-    let rim_rgb = clamp(orig_rgb * dark_factor, vec3<f32>(0.0), vec3<f32>(1.0));
+    let rim_rgb = apply_watercolor_wet_edge_color(orig_rgb, wet * value_pow * rim * 0.58);
     let rim_a = clamp(src.a + wet * alpha_pow * rim * 0.42 * (1.0 - src.a * 0.35), 0.0, 1.0);
 
     textureStore(out_tex, xy, vec4<f32>(rim_rgb * rim_a, rim_a));
+}}
+"#
+    )
 }
-"#;
 
 /// Sub-millisecond GPU-to-GPU stroke tile commit compute shader:
 /// Composites one resolved `256×256` sparse stroke tile onto a layer's LOD 0 `Rgba16Float`
@@ -820,11 +1218,30 @@ struct TileCommitUniforms {{
 
 {BLEND_MODES_WGSL}
 
-fn pack_rgba8(c: vec4<f32>) -> u32 {{
-    let r = u32(clamp(round(c.r * 255.0), 0.0, 255.0));
-    let g = u32(clamp(round(c.g * 255.0), 0.0, 255.0));
-    let b = u32(clamp(round(c.b * 255.0), 0.0, 255.0));
-    let a = u32(clamp(round(c.a * 255.0), 0.0, 255.0));
+fn bayer_4x4(xy: vec2<u32>) -> f32 {{
+    let idx = (xy.y & 3u) * 4u + (xy.x & 3u);
+    var m = array<f32, 16>(
+         0.0,  8.0,  2.0, 10.0,
+        12.0,  4.0, 14.0,  6.0,
+         3.0, 11.0,  1.0,  9.0,
+        15.0,  7.0, 13.0,  5.0,
+    );
+    // Zero-mean ordered dither in [-0.46875, +0.46875] LSB
+    return (m[idx] + 0.5) / 16.0 - 0.5;
+}}
+
+fn dither_channel_u8(val: f32, d: f32) -> u32 {{
+    if (val <= 0.0001) {{ return 0u; }}
+    if (val >= 0.9999) {{ return 255u; }}
+    return u32(clamp(round(val * 255.0 + d), 0.0, 255.0));
+}}
+
+fn pack_rgba8_dithered(c: vec4<f32>, xy: vec2<u32>, enable_dither: bool) -> u32 {{
+    let d = select(0.0, bayer_4x4(xy), enable_dither);
+    let r = dither_channel_u8(c.r, d);
+    let g = dither_channel_u8(c.g, d);
+    let b = dither_channel_u8(c.b, d);
+    let a = dither_channel_u8(c.a, d);
     return r | (g << 8u) | (b << 16u) | (a << 24u);
 }}
 
@@ -888,10 +1305,13 @@ fn cs_commit(@builtin(global_invocation_id) gid: vec3<u32>) {{
                 }}
             }}
         }} else if (combine_mode == 31u) {{
-            // Compare Density: keeps maximum alpha without compounding semi-transparent layers
+            // Compare Density: keeps maximum alpha without compounding semi-transparent layers,
+            // while blending RGB with smooth Porter-Duff weighting (never jumping to 1.0 overwrite
+            // when stroke_a == dst_a!).
             let target_a = select(max(dst_a, stroke_a), dst_a, alpha_locked);
             if (target_a > 0.0005) {{
-                let blend_t = select(stroke_a / max(1e-5, target_a), stroke_a, alpha_locked);
+                let over_a = stroke_a + dst_a * (1.0 - stroke_a);
+                let blend_t = select(stroke_a / max(1e-5, over_a), stroke_a, alpha_locked);
                 let out_rgb = mix(dst_rgb, src_rgb, clamp(blend_t, 0.0, 1.0));
                 out_straight = vec4<f32>(clamp(out_rgb, vec3<f32>(0.0), vec3<f32>(1.0)), target_a);
             }}
@@ -937,7 +1357,7 @@ fn cs_commit(@builtin(global_invocation_id) gid: vec3<u32>) {{
 
     let tile_idx = u32(max(0, u.slots.w));
     let flat = tile_idx * 65536u + gid.y * 256u + gid.x;
-    out_rgba8_buf[flat] = pack_rgba8(out_straight);
+    out_rgba8_buf[flat] = pack_rgba8_dithered(out_straight, gid.xy, u.flags.w == 0u);
 }}
 "#
     )

@@ -25,11 +25,12 @@ pub mod stack_cache;
 pub mod targets;
 
 pub use renderer::{
-    LiveGpuStrokeOverlay, LiveImpastoOverlay, WgpuCompositor,
+    InStackOverlays, LiveGpuStrokeOverlay, LiveImpastoOverlay, WgpuCompositor,
 };
 pub use stack_cache::{
-    calculate_visible_doc_bounds, doc_bounds_to_scissor, select_lod_for_zoom, DocBounds,
-    LayerStackCacheTracker, ScissorRect, StackCacheEvaluation, StackCacheStats,
+    calculate_visible_doc_bounds, doc_bounds_to_scissor, select_lod_for_zoom,
+    tile_intersects_viewport, DocBounds, LayerStackCacheTracker, ScissorRect,
+    StackCacheEvaluation, StackCacheStats,
 };
 
 use crate::tiles::{parse_hex_rgba8, RectI32};

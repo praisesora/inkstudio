@@ -83,7 +83,8 @@ pub struct FloatingSelection {
     pub width: u32,
     pub height: u32,
     /// Straight RGBA8 pixels (`width * height * 4`), already masked by the selection alpha.
-    pub rgba: Vec<u8>,
+    /// Wrapped in `Arc<[u8]>` so snapshots never deep-copy multi-megabyte floating buffers.
+    pub rgba: Arc<[u8]>,
     /// CoW snapshot of the source layer's tiles captured BEFORE lifting pixels.
     pub before_tiles: HashMap<TileCoord, Option<Arc<TileData>>>,
     pub version: u64,
@@ -153,6 +154,20 @@ impl SparseSelectionMask {
     #[inline]
     pub fn bump_version(&mut self) {
         self.version = allocate_tile_version();
+    }
+
+    /// Lightweight clone containing only the sparse selection mask tiles & bounds (omitting
+    /// `floating`), used during raster/mask stroke commits so floating pixel buffers are never cloned.
+    pub fn clone_without_floating(&self) -> Self {
+        Self {
+            doc_width: self.doc_width,
+            doc_height: self.doc_height,
+            default_value: self.default_value,
+            tiles: self.tiles.clone(),
+            bounds: self.bounds,
+            version: self.version,
+            floating: None,
+        }
     }
 
     pub fn snapshot_meta(&self) -> SelectionMetaSnapshot {

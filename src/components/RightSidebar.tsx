@@ -1,5 +1,7 @@
-import React, { useState, useRef, useEffect, useMemo } from 'react';
+import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react';
+import { createPortal } from 'react-dom';
 import {
+  Check,
   Eye,
   EyeOff,
   Lock,
@@ -20,7 +22,6 @@ import {
   SlidersHorizontal,
   Frame,
   Type,
-  MessageSquare,
   Shield,
   Layers,
   Scaling,
@@ -52,6 +53,8 @@ import {
   getLayerColorLabelPreset,
 } from '../utils/layerOrganization';
 import { ColorPanel } from './ColorPanel';
+import { notifyOccludersDirty } from './focus/focusHudUtils';
+import { acquireWorkspaceInteractionLock } from '../utils/workspacePointerGuard';
 import { useToolStore, toolStoreActions, useUiStore } from '../stores';
 import type { LayerThumbSize } from '../types/appearance';
 import {
@@ -163,7 +166,7 @@ export interface RightSidebarProps {
   onExitSoloLayer?: () => void;
   onSetLayerColorLabel?: (id: string, colorLabel: LayerColorLabel) => void;
   onSetOpacity: (id: string, opacity: number) => void;
-  onSetBlendMode: (id: string, blendMode: BlendMode) => void;
+  onSetBlendMode: (id: string, blendMode: BlendMode, options?: { preview?: boolean }) => void;
   onToggleLock: (id: string) => void;
   onToggleOwnerLock?: (id: string) => void;
   isCollabActive?: boolean;
@@ -407,6 +410,180 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
   const [contextMenu, setContextMenu] = useState<{ layerId: string; x: number; y: number } | null>(null);
   const contextMenuRef = useRef<HTMLDivElement>(null);
 
+  // Custom accessible Blend Mode popover with live canvas hover preview & mouse-wheel cycling
+  const [blendMenuOpen, setBlendMenuOpen] = useState(false);
+  const [blendMenuPos, setBlendMenuPos] = useState<{ top: number; left: number; width: number }>({
+    top: 80,
+    left: 80,
+    width: 148,
+  });
+  const blendTriggerRef = useRef<HTMLButtonElement>(null);
+  const blendPopoverRef = useRef<HTMLDivElement>(null);
+  const blendPreviewOriginRef = useRef<{
+    layerId: string;
+    originalMode: BlendMode;
+    currentMode: BlendMode;
+    committed: boolean;
+  } | null>(null);
+
+  // Click-and-drag visibility eye-rail swipe state
+  const layersRef = useRef(layers);
+  layersRef.current = layers;
+  const onToggleVisibilityRef = useRef(onToggleVisibility);
+  onToggleVisibilityRef.current = onToggleVisibility;
+  const onSetBlendModeRef = useRef(onSetBlendMode);
+  onSetBlendModeRef.current = onSetBlendMode;
+
+  const eyeSwipeRef = useRef<{
+    active: boolean;
+    targetVisible: boolean;
+    visitedIds: Set<string>;
+    cleanup: (() => void) | null;
+  }>({
+    active: false,
+    targetVisible: false,
+    visitedIds: new Set(),
+    cleanup: null,
+  });
+  const eyeSwipeSuppressClickRef = useRef(false);
+
+  const applyEyeSwipeToLayer = useCallback((layerId: string) => {
+    const swipe = eyeSwipeRef.current;
+    if (!swipe.active || swipe.visitedIds.has(layerId)) return;
+    swipe.visitedIds.add(layerId);
+    const target = layersRef.current.find((l) => l.id === layerId);
+    if (target && target.visible !== swipe.targetVisible) {
+      onToggleVisibilityRef.current(target.id);
+    }
+  }, []);
+
+  const endEyeSwipe = useCallback(() => {
+    const swipe = eyeSwipeRef.current;
+    if (!swipe.active && !swipe.cleanup) return;
+    swipe.active = false;
+    swipe.visitedIds.clear();
+    const cleanup = swipe.cleanup;
+    swipe.cleanup = null;
+    cleanup?.();
+    if (eyeSwipeSuppressClickRef.current) {
+      setTimeout(() => {
+        eyeSwipeSuppressClickRef.current = false;
+      }, 0);
+    }
+  }, []);
+
+  const startEyeSwipe = useCallback(
+    (initialLayerId: string, targetVisible: boolean) => {
+      endEyeSwipe();
+      const releaseLock = acquireWorkspaceInteractionLock('layer-eye-swipe');
+      const handlePointerMove = (ev: PointerEvent) => {
+        if (!eyeSwipeRef.current.active || typeof document === 'undefined') return;
+        const hit =
+          typeof document.elementFromPoint === 'function'
+            ? (document.elementFromPoint(ev.clientX, ev.clientY) as HTMLElement | null)
+            : null;
+        const eyeEl = hit?.closest?.('[data-eye-layer-id]') as HTMLElement | null;
+        const hitLayerId = eyeEl?.getAttribute?.('data-eye-layer-id');
+        if (hitLayerId) {
+          applyEyeSwipeToLayer(hitLayerId);
+        }
+      };
+      const handleEnd = () => {
+        endEyeSwipe();
+      };
+      const cleanup = () => {
+        window.removeEventListener('pointermove', handlePointerMove);
+        window.removeEventListener('pointerup', handleEnd);
+        window.removeEventListener('pointercancel', handleEnd);
+        window.removeEventListener('blur', handleEnd);
+        releaseLock();
+      };
+      eyeSwipeRef.current = {
+        active: true,
+        targetVisible,
+        visitedIds: new Set([initialLayerId]),
+        cleanup,
+      };
+      window.addEventListener('pointermove', handlePointerMove);
+      window.addEventListener('pointerup', handleEnd);
+      window.addEventListener('pointercancel', handleEnd);
+      window.addEventListener('blur', handleEnd);
+    },
+    [applyEyeSwipeToLayer, endEyeSwipe]
+  );
+
+  const closeBlendMenu = useCallback((revertIfUncommitted = true) => {
+    const origin = blendPreviewOriginRef.current;
+    blendPreviewOriginRef.current = null;
+    if (
+      revertIfUncommitted &&
+      origin &&
+      !origin.committed &&
+      origin.currentMode !== origin.originalMode
+    ) {
+      onSetBlendModeRef.current(origin.layerId, origin.originalMode, { preview: true });
+    }
+    setBlendMenuOpen(false);
+  }, []);
+
+  const computeBlendMenuPos = useCallback(() => {
+    if (typeof window === 'undefined') return { top: 80, left: 80, width: 148 };
+    const btn = blendTriggerRef.current;
+    if (!btn) return { top: 80, left: 80, width: 148 };
+    const rect = btn.getBoundingClientRect();
+    const menuWidth = Math.max(148, Math.round(rect.width));
+    const estHeight = 264;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const left = Math.max(8, Math.min(vw - menuWidth - 8, Math.round(rect.left)));
+    let top = Math.round(rect.bottom + 4);
+    if (top + estHeight > vh - 8) {
+      top = Math.max(8, Math.round(rect.top - estHeight - 4));
+    }
+    return { top, left, width: menuWidth };
+  }, []);
+
+  useEffect(() => {
+    notifyOccludersDirty();
+    return () => notifyOccludersDirty();
+  }, [Boolean(contextMenu), isColorLabelPickerOpen, blendMenuOpen]);
+
+  useEffect(() => {
+    if (!blendMenuOpen) return;
+    const handleOutside = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (blendTriggerRef.current?.contains(target) || blendPopoverRef.current?.contains(target)) {
+        return;
+      }
+      closeBlendMenu(true);
+    };
+    const handleKey = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        closeBlendMenu(true);
+      }
+    };
+    window.addEventListener('pointerdown', handleOutside);
+    window.addEventListener('keydown', handleKey);
+    return () => {
+      window.removeEventListener('pointerdown', handleOutside);
+      window.removeEventListener('keydown', handleKey);
+    };
+  }, [blendMenuOpen, closeBlendMenu]);
+
+  useEffect(() => {
+    return () => {
+      endEyeSwipe();
+      const origin = blendPreviewOriginRef.current;
+      blendPreviewOriginRef.current = null;
+      if (origin && !origin.committed && origin.currentMode !== origin.originalMode) {
+        onSetBlendModeRef.current(origin.layerId, origin.originalMode, { preview: true });
+      }
+    };
+  }, [endEyeSwipe]);
+
   useEffect(() => {
     if (!isColorLabelPickerOpen) return;
     const handleOutside = (e: MouseEvent) => {
@@ -448,20 +625,40 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
   const [isResizing, setIsResizing] = useState(false);
   const startXRef = useRef(0);
   const startWidthRef = useRef(width);
+  const resizeHandleRef = useRef<HTMLDivElement>(null);
+  const resizePointerIdRef = useRef<number | null>(null);
 
   useEffect(() => {
     if (!isResizing) return;
+    const releaseLock = acquireWorkspaceInteractionLock('right-sidebar-resize');
     const handlePointerMove = (e: PointerEvent) => {
       const delta = startXRef.current - e.clientX;
       const newWidth = Math.max(164, Math.min(360, Math.round(startWidthRef.current + delta)));
       onWidthChange?.(newWidth);
     };
-    const handlePointerUp = () => setIsResizing(false);
+    const handleEndResize = () => setIsResizing(false);
     window.addEventListener('pointermove', handlePointerMove);
-    window.addEventListener('pointerup', handlePointerUp);
+    window.addEventListener('pointerup', handleEndResize);
+    window.addEventListener('pointercancel', handleEndResize);
+    window.addEventListener('blur', handleEndResize);
     return () => {
       window.removeEventListener('pointermove', handlePointerMove);
-      window.removeEventListener('pointerup', handlePointerUp);
+      window.removeEventListener('pointerup', handleEndResize);
+      window.removeEventListener('pointercancel', handleEndResize);
+      window.removeEventListener('blur', handleEndResize);
+      const handleEl = resizeHandleRef.current;
+      const pid = resizePointerIdRef.current;
+      resizePointerIdRef.current = null;
+      if (handleEl && pid !== null) {
+        try {
+          if (handleEl.hasPointerCapture?.(pid)) {
+            handleEl.releasePointerCapture?.(pid);
+          }
+        } catch {
+          // Ignore release failures on detached elements
+        }
+      }
+      releaseLock();
     };
   }, [isResizing, onWidthChange]);
 
@@ -472,6 +669,15 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
   const thumbMetrics = LAYER_THUMB_METRICS[layerThumbSize] ?? LAYER_THUMB_METRICS.standard;
 
   const activeLayer = hasOpenDocument ? layers.find((l) => l.id === activeLayerId) || layers[0] : undefined;
+
+  // Close and cleanly revert any uncommitted blend mode preview if activeLayer changes
+  useEffect(() => {
+    if (!blendMenuOpen) return;
+    const origin = blendPreviewOriginRef.current;
+    if (origin && origin.layerId !== activeLayer?.id) {
+      closeBlendMenu(true);
+    }
+  }, [activeLayer?.id, blendMenuOpen, closeBlendMenu]);
   const activeLayerColorPreset = getLayerColorLabelPreset(activeLayer?.colorLabel);
   const soloedLayer = useMemo(
     () => (soloLayerId ? layers.find((l) => l.id === soloLayerId) ?? null : null),
@@ -553,8 +759,18 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
     activeDragCleanupRef.current?.();
     activeDragCleanupRef.current = null;
 
+    const rowEl = e.currentTarget;
+    const pointerId = e.pointerId;
+    const releaseLock = acquireWorkspaceInteractionLock('layer-reorder-drag');
+    try {
+      rowEl.setPointerCapture?.(pointerId);
+    } catch {
+      // Ignore synthetic pointer events
+    }
+
     dragRef.current = { active: false, layerId, startX: e.clientX, startY: e.clientY };
     dropIndicatorRef.current = null;
+    let cleanedUp = false;
 
     let autoScrollTimer: number | null = null;
     const stopAutoScroll = () => {
@@ -656,15 +872,34 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
     };
 
     const cleanupListeners = () => {
+      if (cleanedUp) return;
+      cleanedUp = true;
       window.removeEventListener('pointermove', handlePointerMove);
       window.removeEventListener('pointerup', handlePointerUp);
-      window.removeEventListener('pointercancel', handlePointerUp);
+      window.removeEventListener('pointercancel', handlePointerCancel);
+      rowEl.removeEventListener?.('lostpointercapture', handlePointerCancel);
+      try {
+        if (rowEl.hasPointerCapture?.(pointerId)) {
+          rowEl.releasePointerCapture?.(pointerId);
+        }
+      } catch {
+        // Ignore release failures on detached rows
+      }
       stopAutoScroll();
       document.body.style.userSelect = '';
       document.body.style.cursor = '';
       if (activeDragCleanupRef.current === cleanupListeners) {
         activeDragCleanupRef.current = null;
       }
+      releaseLock();
+    };
+
+    const handlePointerCancel = () => {
+      cleanupListeners();
+      dragRef.current = { active: false, layerId: null, startX: 0, startY: 0 };
+      dropIndicatorRef.current = null;
+      setDraggedLayerId(null);
+      setDropIndicator(null);
     };
 
     const handlePointerUp = () => {
@@ -693,7 +928,8 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
     activeDragCleanupRef.current = cleanupListeners;
     window.addEventListener('pointermove', handlePointerMove);
     window.addEventListener('pointerup', handlePointerUp);
-    window.addEventListener('pointercancel', handlePointerUp);
+    window.addEventListener('pointercancel', handlePointerCancel);
+    rowEl.addEventListener?.('lostpointercapture', handlePointerCancel);
   };
 
   return (
@@ -708,14 +944,24 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
       {/* Left Resize Seam */}
       {!isDockedSingle && (
         <div
-          onMouseDown={(e) => {
+          ref={resizeHandleRef}
+          onPointerDown={(e) => {
+            if (e.button !== 0) return;
             e.preventDefault();
+            e.stopPropagation();
+            resizePointerIdRef.current = e.pointerId;
+            try {
+              e.currentTarget.setPointerCapture?.(e.pointerId);
+            } catch {
+              // Ignore synthetic events
+            }
             setIsResizing(true);
             startXRef.current = e.clientX;
             startWidthRef.current = width;
           }}
+          onLostPointerCapture={() => setIsResizing(false)}
           title={t('Resize sidebar')}
-          className="absolute left-0 top-0 bottom-0 w-1 cursor-col-resize hover:bg-ui-accent/40 transition-colors z-30"
+          className="absolute left-0 top-0 bottom-0 w-1 cursor-col-resize hover:bg-ui-accent/40 transition-colors z-30 touch-none"
         />
       )}
 
@@ -831,21 +1077,200 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                     data-testid="layers-sticky-header"
                     className="px-2 py-1.5 space-y-1.5 shrink-0 bg-ui-panel border-b border-ui-subtle"
                   >
-                    {/* Row 1: Blend Mode dropdown + tactile Opacity ScrubSlider */}
+                    {/* Row 1: Custom Accessible Blend Mode Popover (live hover preview + wheel cycling) + Opacity */}
                     <div className="flex items-center gap-1.5">
-                      <select
-                        value={activeLayer.blendMode}
-                        onChange={(e) => onSetBlendMode(activeLayer.id, e.target.value as BlendMode)}
-                        aria-label={t('Blend Mode')}
-                        className="w-[46%] min-w-0 h-[var(--ui-control-height)] bg-ui-input text-ui-primary border border-ui-subtle hover:border-ui-default text-[11px] px-1.5 rounded-ui-sm cursor-pointer truncate transition-colors"
-                        title={t('Blend Mode')}
-                      >
-                        {BLEND_MODES.map((mode) => (
-                          <option key={mode.value} value={mode.value} className="bg-ui-elevated text-ui-primary">
-                            {tc('blendMode', mode.label)}
-                          </option>
-                        ))}
-                      </select>
+                      {(() => {
+                        const currentBlendEntry =
+                          BLEND_MODES.find((m) => m.value === activeLayer.blendMode) ??
+                          BLEND_MODES[0];
+                        const stepBlendMode = (delta: number, previewOnly = false) => {
+                          const origin = blendPreviewOriginRef.current;
+                          const baseMode =
+                            previewOnly && origin && origin.layerId === activeLayer.id
+                              ? origin.currentMode
+                              : activeLayer.blendMode;
+                          const curIdx = BLEND_MODES.findIndex((m) => m.value === baseMode);
+                          const safeIdx = curIdx >= 0 ? curIdx : 0;
+                          const nextIdx = Math.max(
+                            0,
+                            Math.min(BLEND_MODES.length - 1, safeIdx + delta)
+                          );
+                          const nextMode = BLEND_MODES[nextIdx];
+                          if (!nextMode || nextMode.value === baseMode) return;
+                          if (previewOnly) {
+                            onSetBlendMode(activeLayer.id, nextMode.value, { preview: true });
+                          } else {
+                            onSetBlendMode(activeLayer.id, nextMode.value);
+                          }
+                          if (origin && origin.layerId === activeLayer.id) {
+                            if (previewOnly) {
+                              origin.currentMode = nextMode.value;
+                            } else {
+                              origin.originalMode = nextMode.value;
+                              origin.currentMode = nextMode.value;
+                              origin.committed = true;
+                            }
+                          }
+                        };
+                        return (
+                          <>
+                            <button
+                              ref={blendTriggerRef}
+                              type="button"
+                              role="combobox"
+                              aria-haspopup="listbox"
+                              aria-expanded={blendMenuOpen}
+                              aria-label={t('Blend Mode')}
+                              data-testid="layer-blend-mode-trigger"
+                              data-blend-mode={activeLayer.blendMode}
+                              onClick={() => {
+                                if (blendMenuOpen) {
+                                  closeBlendMenu(true);
+                                } else {
+                                  blendPreviewOriginRef.current = {
+                                    layerId: activeLayer.id,
+                                    originalMode: activeLayer.blendMode,
+                                    currentMode: activeLayer.blendMode,
+                                    committed: false,
+                                  };
+                                  setBlendMenuPos(computeBlendMenuPos());
+                                  setBlendMenuOpen(true);
+                                }
+                              }}
+                              onWheel={(e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                stepBlendMode(e.deltaY > 0 ? 1 : -1, false);
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'ArrowDown') {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  stepBlendMode(1, blendMenuOpen);
+                                } else if (e.key === 'ArrowUp') {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  stepBlendMode(-1, blendMenuOpen);
+                                } else if ((e.key === 'Enter' || e.key === ' ') && blendMenuOpen) {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  const origin = blendPreviewOriginRef.current;
+                                  if (origin) {
+                                    origin.committed = true;
+                                    if (origin.currentMode !== origin.originalMode) {
+                                      onSetBlendMode(origin.layerId, origin.currentMode);
+                                    }
+                                  }
+                                  closeBlendMenu(false);
+                                  blendTriggerRef.current?.blur?.();
+                                } else if (e.key === 'Escape' && blendMenuOpen) {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  closeBlendMenu(true);
+                                }
+                              }}
+                              className={`w-[46%] min-w-0 h-[var(--ui-control-height)] bg-ui-input text-ui-primary border text-[11px] px-1.5 rounded-ui-sm cursor-pointer flex items-center justify-between gap-1 transition-colors ${
+                                blendMenuOpen
+                                  ? 'border-ui-accent-border bg-ui-control-active'
+                                  : 'border-ui-subtle hover:border-ui-default'
+                              }`}
+                              title={t('Blend Mode (Click for live preview · Scroll wheel to cycle)')}
+                            >
+                              <span className="truncate">
+                                {tc('blendMode', currentBlendEntry.label)}
+                              </span>
+                              <ChevronDown className="w-3 h-3 text-ui-muted shrink-0" />
+                            </button>
+
+                            {blendMenuOpen &&
+                              typeof document !== 'undefined' &&
+                              createPortal(
+                                <div
+                                  ref={blendPopoverRef}
+                                  role="listbox"
+                                  aria-label={t('Blend Mode')}
+                                  data-testid="layer-blend-mode-popover"
+                                  data-native-occluder="true"
+                                  onPointerDown={(e) => e.stopPropagation()}
+                                  onWheel={(e) => e.stopPropagation()}
+                                  onMouseLeave={() => {
+                                    const origin = blendPreviewOriginRef.current;
+                                    if (
+                                      origin &&
+                                      !origin.committed &&
+                                      origin.currentMode !== origin.originalMode
+                                    ) {
+                                      origin.currentMode = origin.originalMode;
+                                      onSetBlendMode(origin.layerId, origin.originalMode, {
+                                        preview: true,
+                                      });
+                                    }
+                                  }}
+                                  style={{
+                                    position: 'fixed',
+                                    top: blendMenuPos.top,
+                                    left: blendMenuPos.left,
+                                    width: blendMenuPos.width,
+                                    zIndex: 1000,
+                                  }}
+                                  className="max-h-64 overflow-y-auto rounded-ui-md bg-ui-elevated border border-ui-default shadow-ui-popover p-1 text-[11px] text-ui-primary select-none space-y-0.5"
+                                >
+                                  {BLEND_MODES.map((mode) => {
+                                    const isSelected = activeLayer.blendMode === mode.value;
+                                    return (
+                                      <button
+                                        key={mode.value}
+                                        type="button"
+                                        role="option"
+                                        aria-selected={isSelected}
+                                        data-testid={`layer-blend-option-${mode.value}`}
+                                        onPointerEnter={() => {
+                                          const origin = blendPreviewOriginRef.current;
+                                          if (origin && origin.currentMode !== mode.value) {
+                                            origin.currentMode = mode.value;
+                                            onSetBlendMode(activeLayer.id, mode.value, {
+                                              preview: true,
+                                            });
+                                          }
+                                        }}
+                                        onClick={() => {
+                                          const origin = blendPreviewOriginRef.current;
+                                          const prevCurrent = origin?.currentMode ?? activeLayer.blendMode;
+                                          if (origin) {
+                                            origin.committed = true;
+                                            origin.currentMode = mode.value;
+                                          }
+                                          if (!origin || mode.value !== origin.originalMode) {
+                                            onSetBlendMode(activeLayer.id, mode.value);
+                                          } else if (prevCurrent !== origin.originalMode) {
+                                            onSetBlendMode(activeLayer.id, mode.value, {
+                                              preview: true,
+                                            });
+                                          }
+                                          closeBlendMenu(false);
+                                          blendTriggerRef.current?.blur?.();
+                                        }}
+                                        className={`w-full flex items-center justify-between gap-1.5 px-2 py-1 rounded-ui-xs text-left cursor-pointer transition-colors ${
+                                          isSelected
+                                            ? 'bg-ui-control-active text-ui-accent font-medium'
+                                            : 'text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover'
+                                        }`}
+                                      >
+                                        <span className="truncate">
+                                          {tc('blendMode', mode.label)}
+                                        </span>
+                                        {isSelected && (
+                                          <Check className="w-3 h-3 text-ui-accent shrink-0" />
+                                        )}
+                                      </button>
+                                    );
+                                  })}
+                                </div>,
+                                document.body
+                              )}
+                          </>
+                        );
+                      })()}
 
                       <ScrubSlider
                         aria-label={t('Layer Opacity')}
@@ -956,6 +1381,8 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                             {isColorLabelPickerOpen && (
                               <div
                                 data-testid="active-layer-color-label-popover"
+                                data-native-occluder="true"
+                                onPointerDown={(e) => e.stopPropagation()}
                                 className="absolute left-0 top-6 z-40 p-1.5 rounded-ui-md bg-ui-elevated border border-ui-default shadow-ui-popover flex items-center gap-1"
                               >
                                 {LAYER_COLOR_LABEL_PRESETS.map((preset) => {
@@ -1195,7 +1622,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                           <option value="all" className="bg-ui-elevated text-ui-primary">{t('All Kinds')}</option>
                           <option value="raster" className="bg-ui-elevated text-ui-primary">{t('Raster Layers')}</option>
                           <option value="folder" className="bg-ui-elevated text-ui-primary">{t('Folders')}</option>
-                          <option value="text" className="bg-ui-elevated text-ui-primary">{t('Text / Balloons')}</option>
+                          <option value="text" className="bg-ui-elevated text-ui-primary">{t('Text')}</option>
                           <option value="adjustment" className="bg-ui-elevated text-ui-primary">{t('Adjustments')}</option>
                           <option value="tone" className="bg-ui-elevated text-ui-primary">{t('Screentone')}</option>
                           <option value="masked" className="bg-ui-elevated text-ui-primary">{t('Masked')}</option>
@@ -1366,7 +1793,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                         onDoubleClick={() => {
                           if (layer.type === 'adjustment') {
                             onOpenAdjustmentModal?.(layer.id, layer.adjustmentData?.type);
-                          } else if ((layer.type === 'text' || layer.type === 'balloon') && onEditVectorLayer) {
+                          } else if (layer.type === 'text' && onEditVectorLayer) {
                             onEditVectorLayer(layer);
                           } else {
                             startRename(layer);
@@ -1413,13 +1840,38 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                           <div className="absolute -bottom-0.5 left-0 right-0 h-[2px] rounded-full z-30 pointer-events-none bg-ui-accent" />
                         )}
 
-                        {/* Fixed Left-Aligned Visibility Eye Rail (Alt+Click = Solo/Isolate Layer) */}
+                        {/* Fixed Left-Aligned Visibility Eye Rail (Drag to swipe across layers · Alt+Click = Solo) */}
                         <button
                           type="button"
                           data-testid={`layer-eye-${layer.id}`}
+                          data-eye-layer-id={layer.id}
+                          data-no-drag="true"
                           data-solo-active={isSoloed ? 'true' : undefined}
+                          onPointerDown={(e) => {
+                            if (e.button !== 0) return;
+                            e.preventDefault();
+                            e.stopPropagation();
+                            eyeSwipeSuppressClickRef.current = true;
+                            if (e.altKey && onSoloLayer) {
+                              onSoloLayer(layer.id);
+                              setTimeout(() => {
+                                eyeSwipeSuppressClickRef.current = false;
+                              }, 0);
+                              return;
+                            }
+                            const nextVisible = !layer.visible;
+                            onToggleVisibility(layer.id);
+                            startEyeSwipe(layer.id, nextVisible);
+                          }}
+                          onPointerEnter={() => {
+                            applyEyeSwipeToLayer(layer.id);
+                          }}
                           onClick={(e) => {
                             e.stopPropagation();
+                            if (eyeSwipeSuppressClickRef.current) {
+                              eyeSwipeSuppressClickRef.current = false;
+                              return;
+                            }
                             if (e.altKey && onSoloLayer) {
                               onSoloLayer(layer.id);
                             } else {
@@ -1430,10 +1882,10 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                             isSoloed
                               ? t('Soloed — Alt+Click to Restore All')
                               : layer.visible
-                                ? t('Hide Layer (Alt+Click to Solo)')
-                                : t('Show Layer (Alt+Click to Solo)')
+                                ? t('Hide Layer (Drag across rail to batch toggle · Alt+Click to Solo)')
+                                : t('Show Layer (Drag across rail to batch toggle · Alt+Click to Solo)')
                           }
-                          className={`p-0.5 rounded-ui-xs transition-colors shrink-0 cursor-pointer ${
+                          className={`p-0.5 rounded-ui-xs transition-colors shrink-0 cursor-pointer touch-none ${
                             isSoloed
                               ? 'text-ui-warning bg-ui-warning/15 ring-1 ring-ui-warning/60'
                               : layer.visible
@@ -1544,28 +1996,6 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                                 }`}
                               >
                                 <Type className={`${thumbMetrics.iconClass} text-ui-accent`} />
-                              </div>
-                            ) : layer.type === 'balloon' ? (
-                              <div
-                                style={thumbBoxStyle}
-                                data-testid={`layer-thumb-${layer.id}`}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  onSelectLayer(layer.id);
-                                  onSelectEditTarget?.('layer');
-                                }}
-                                onDoubleClick={(e) => {
-                                  e.stopPropagation();
-                                  onEditVectorLayer?.(layer);
-                                }}
-                                title={t('Non-destructive Speech Balloon (Double-click to edit)')}
-                                className={`rounded-ui-xs bg-ui-input flex items-center justify-center shrink-0 ${
-                                  isActive && activeEditTarget !== 'mask'
-                                    ? 'ring-1 ring-ui-accent'
-                                    : 'ring-1 ring-ui-warning/40'
-                                }`}
-                              >
-                                <MessageSquare className={`${thumbMetrics.iconClass} text-ui-warning`} />
                               </div>
                             ) : (
                               <div
@@ -2300,7 +2730,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                 </>
               )}
 
-              {(targetLayer.type === 'text' || targetLayer.type === 'balloon') && onEditVectorLayer && (
+              {targetLayer.type === 'text' && onEditVectorLayer && (
                 <button
                   type="button"
                   onClick={() => {
@@ -2309,13 +2739,11 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                   }}
                   className="w-full text-left px-2.5 py-1 rounded-ui-xs hover:bg-ui-control-hover text-ui-accent cursor-pointer"
                 >
-                  {targetLayer.type === 'text' ? t('Edit Text...') : t('Edit Speech Balloon...')}
+                  {t('Edit Text...')}
                 </button>
               )}
 
-              {(targetLayer.type === 'text' ||
-                targetLayer.type === 'balloon' ||
-                targetLayer.type === 'vector') &&
+              {(targetLayer.type === 'text' || targetLayer.type === 'vector') &&
                 onRasterizeLayer && (
                   <button
                     type="button"

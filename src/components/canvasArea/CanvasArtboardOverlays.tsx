@@ -3,7 +3,6 @@ import { buildShapeSvgPaths, isOpenShape, resolveShapeFillColor } from '../../ut
 import { SelectionOverlay } from '../SelectionOverlay';
 import { TransformOverlay } from '../TransformOverlay';
 import { TextEditorOverlay } from '../TextEditorOverlay';
-import { SpeechBalloonOverlay } from '../SpeechBalloonOverlay';
 import { Local3DContainer } from '../Local3DContainer';
 import { GradientOverlay } from '../GradientOverlay';
 import { PenPathOverlay } from '../PenPathOverlay';
@@ -62,10 +61,6 @@ export const CanvasArtboardOverlays: React.FC<CanvasArtboardOverlaysProps> = ({
     onCancelText,
     onDeleteText,
     textDragPreview = null,
-    activeBalloon = null,
-    onUpdateBalloon,
-    onConfirmBalloon,
-    onDeleteBalloon,
     frameDragPreview = null,
     shapeDragPreview = null,
     quickShapePreview = null,
@@ -242,20 +237,6 @@ export const CanvasArtboardOverlays: React.FC<CanvasArtboardOverlaysProps> = ({
             strokeDasharray={`${5 / liveZoom},${3 / liveZoom}`}
           />
         </svg>
-      )}
-
-      {/* Parametric Speech Balloon Overlay */}
-      {activeBalloon && (
-        <SpeechBalloonOverlay
-          balloon={activeBalloon}
-          zoom={liveZoom}
-          rotation={liveRotation}
-          flipX={liveFlipX}
-          flipY={liveFlipY}
-          onUpdateBalloon={onUpdateBalloon || (() => {})}
-          onConfirmBalloon={onConfirmBalloon || (() => {})}
-          onDeleteBalloon={onDeleteBalloon || (() => {})}
-        />
       )}
 
       {/* Frame Border Folder Create / Divide Live Preview */}

@@ -141,9 +141,7 @@ fn emit_line_stroke_gpu(
         spline.push_knot(first);
         primary.emit_initial_point(&first, None, 0.0, &mut p_dabs);
         if let Some(sec) = secondary.as_mut() {
-            let mut sp = first;
-            sp.width = sec.config().size * first.pressure.max(0.2);
-            sec.emit_initial_point(&sp, None, 0.0, &mut s_dabs);
+            sec.emit_initial_point(&first, None, 0.0, &mut s_dabs);
         }
     }
     for &pt in pts.iter().skip(1) {
@@ -151,22 +149,14 @@ fn emit_line_stroke_gpu(
         for seg in &segs {
             primary.emit_segment(seg, None, 0.0, &mut p_dabs);
             if let Some(sec) = secondary.as_mut() {
-                let mut sseg = *seg;
-                let ratio = (sec.config().size / brush.size.max(0.5)).clamp(0.05, 8.0);
-                sseg.p0.width *= ratio;
-                sseg.p3.width *= ratio;
-                sec.emit_segment(&sseg, None, 0.0, &mut s_dabs);
+                sec.emit_segment(seg, None, 0.0, &mut s_dabs);
             }
         }
     }
     for seg in spline.finish() {
         primary.emit_segment(&seg, None, 0.0, &mut p_dabs);
         if let Some(sec) = secondary.as_mut() {
-            let mut sseg = seg;
-            let ratio = (sec.config().size / brush.size.max(0.5)).clamp(0.05, 8.0);
-            sseg.p0.width *= ratio;
-            sseg.p3.width *= ratio;
-            sec.emit_segment(&sseg, None, 0.0, &mut s_dabs);
+            sec.emit_segment(&seg, None, 0.0, &mut s_dabs);
         }
     }
 
@@ -789,7 +779,7 @@ fn test_p4_procedural_tips_seamless_surfaces_and_png_roundtrip() {
     assert_eq!((dw, dh), (16, 16));
     assert_eq!(decoded, src);
 
-    // 2. All 7 seamless 512x512 surface heightfields have rich dynamic range & periodic wrap
+    // 2. All 7 seamless 1024x1024 high-DPI surface heightfields have rich dynamic range & periodic wrap
     let surfaces = [
         "linen-canvas",
         "coarse-burlap",
@@ -802,7 +792,7 @@ fn test_p4_procedural_tips_seamless_surfaces_and_png_roundtrip() {
     for id in surfaces {
         let (w, h, rgba) = generate_builtin_paper_texture(id)
             .unwrap_or_else(|| panic!("Missing built-in surface texture {id}"));
-        assert_eq!((w, h), (512, 512));
+        assert_eq!((w, h), (1024, 1024));
         let mut min_v = 255u8;
         let mut max_v = 0u8;
         for px in rgba.chunks_exact(4) {
@@ -829,6 +819,274 @@ fn test_p4_procedural_tips_seamless_surfaces_and_png_roundtrip() {
         assert!(
             non_zero > 500,
             "Built-in tip {tip_id} must contain visible alpha"
+        );
+    }
+}
+
+/// Evaluates the exact cursor silhouette extraction pipeline (`src/utils/brushOutline.ts`)
+/// on a 256×256 RGBA8 tip buffer: 2×2 downsample to 128×128, threshold at
+/// `max(16, round(max_alpha * 0.15))`, connected-component island filter (`min_area = 4`),
+/// and returns `(surviving_texels, component_count, aspect, radial_cv, circle_iou)`.
+fn measure_tip_cursor_silhouette(
+    w: u32,
+    h: u32,
+    rgba: &[u8],
+) -> (usize, usize, f32, f32, f32) {
+    assert_eq!((w, h), (256, 256));
+    let n = 128usize;
+    let mut alpha_128 = vec![0u8; n * n];
+    let mut max_alpha = 0u8;
+    for y in 0..n {
+        for x in 0..n {
+            let sx = x * 2;
+            let sy = y * 2;
+            let a00 = rgba[((sy * 256 + sx) * 4) + 3] as u32;
+            let a10 = rgba[((sy * 256 + sx + 1) * 4) + 3] as u32;
+            let a01 = rgba[(((sy + 1) * 256 + sx) * 4) + 3] as u32;
+            let a11 = rgba[(((sy + 1) * 256 + sx + 1) * 4) + 3] as u32;
+            let avg = ((a00 + a10 + a01 + a11 + 2) / 4) as u8;
+            alpha_128[y * n + x] = avg;
+            if avg > max_alpha {
+                max_alpha = avg;
+            }
+        }
+    }
+    let threshold = ((max_alpha as f32 * 0.15).round() as u8).max(16);
+    let mut mask: Vec<u8> = alpha_128
+        .iter()
+        .map(|&a| if a >= threshold { 1 } else { 0 })
+        .collect();
+
+    // Remove islands smaller than 4 texels (exact match with `removeTinyIslands(mask, 128, 128, 4)`).
+    let mut visited = vec![false; n * n];
+    let mut queue = Vec::with_capacity(256);
+    let mut comp = Vec::with_capacity(256);
+    let mut component_count = 0usize;
+    for idx in 0..(n * n) {
+        if mask[idx] == 0 || visited[idx] {
+            continue;
+        }
+        queue.clear();
+        comp.clear();
+        visited[idx] = true;
+        queue.push(idx);
+        let mut head = 0usize;
+        while head < queue.len() {
+            let cur = queue[head];
+            head += 1;
+            comp.push(cur);
+            let cx = cur % n;
+            let cy = cur / n;
+            let neighbors = [
+                (cx > 0).then_some(cur.wrapping_sub(1)),
+                (cx + 1 < n).then_some(cur + 1),
+                (cy > 0).then_some(cur.wrapping_sub(n)),
+                (cy + 1 < n).then_some(cur + n),
+            ];
+            for nb in neighbors.into_iter().flatten() {
+                if mask[nb] != 0 && !visited[nb] {
+                    visited[nb] = true;
+                    queue.push(nb);
+                }
+            }
+        }
+        if comp.len() < 4 {
+            for &p in &comp {
+                mask[p] = 0;
+            }
+        } else {
+            component_count += 1;
+        }
+    }
+
+    let mut count = 0usize;
+    let mut sum_x = 0.0f64;
+    let mut sum_y = 0.0f64;
+    let (mut min_x, mut max_x, mut min_y, mut max_y) = (n, 0usize, n, 0usize);
+    for y in 0..n {
+        for x in 0..n {
+            if mask[y * n + x] != 0 {
+                count += 1;
+                sum_x += x as f64;
+                sum_y += y as f64;
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    if count == 0 {
+        return (0, 0, 1.0, 0.0, 1.0);
+    }
+    let cx = sum_x / count as f64;
+    let cy = sum_y / count as f64;
+    let bw = (max_x - min_x + 1) as f32;
+    let bh = (max_y - min_y + 1) as f32;
+    let aspect = (bw / bh).max(bh / bw);
+
+    // Boundary radii from centroid
+    let mut radii = Vec::with_capacity(512);
+    for y in 0..n {
+        for x in 0..n {
+            if mask[y * n + x] == 0 {
+                continue;
+            }
+            let is_boundary = x == 0
+                || y == 0
+                || x + 1 == n
+                || y + 1 == n
+                || mask[y * n + (x - 1)] == 0
+                || mask[y * n + (x + 1)] == 0
+                || mask[(y - 1) * n + x] == 0
+                || mask[(y + 1) * n + x] == 0;
+            if is_boundary {
+                radii.push((x as f64 - cx).hypot(y as f64 - cy));
+            }
+        }
+    }
+    let mean_r = radii.iter().sum::<f64>() / radii.len().max(1) as f64;
+    let var_r = radii
+        .iter()
+        .map(|&r| (r - mean_r).powi(2))
+        .sum::<f64>()
+        / radii.len().max(1) as f64;
+    let radial_cv = (var_r.sqrt() / mean_r.max(1e-6)) as f32;
+
+    // IoU against an area-matched circle centered at (cx, cy)
+    let eq_r = (count as f64 / std::f64::consts::PI).sqrt();
+    let eq_r2 = eq_r * eq_r;
+    let mut inter = 0usize;
+    let mut union = 0usize;
+    for y in 0..n {
+        for x in 0..n {
+            let in_mask = mask[y * n + x] != 0;
+            let dx = x as f64 - cx;
+            let dy = y as f64 - cy;
+            let in_circle = (dx * dx + dy * dy) <= eq_r2;
+            if in_mask && in_circle {
+                inter += 1;
+            }
+            if in_mask || in_circle {
+                union += 1;
+            }
+        }
+    }
+    let circle_iou = inter as f32 / union.max(1) as f32;
+    (count, component_count, aspect, radial_cv, circle_iou)
+}
+
+#[test]
+fn test_p4_all_pro_and_blender_procedural_tips_non_circular_silhouettes() {
+    // Sanity-check: a plain filled circle must look circular under our silhouette detector.
+    let mut plain_circle = vec![0u8; 256 * 256 * 4];
+    for y in 0..256usize {
+        for x in 0..256usize {
+            let dx = x as f32 - 127.5;
+            let dy = y as f32 - 127.5;
+            if dx.hypot(dy) <= 100.0 {
+                let off = (y * 256 + x) * 4;
+                plain_circle[off..off + 4].copy_from_slice(&[255, 255, 255, 255]);
+            }
+        }
+    }
+    let (_, c_comps, c_aspect, c_cv, c_iou) =
+        measure_tip_cursor_silhouette(256, 256, &plain_circle);
+    assert_eq!(c_comps, 1);
+    assert!(c_aspect < 1.03 && c_cv < 0.02 && c_iou > 0.97);
+
+    // All 15 new Pro & Blender tip families (21 canonical keys) + 7 parity tip families (10 keys).
+    const ALL_NEW_TIP_KEYS: &[&str] = &[
+        // Section 2A: 15 new tip families (21 keys)
+        "tip:chisel-marker-256",
+        "tip:ink-rough-nib-256",
+        "tip:clean-liner-drop-256",
+        "tip:academic-charcoal-stick-256",
+        "tip:dry-chalk-wedge-256",
+        "tip:silky-graphite-tip-256",
+        "tip:clay-strip-planar-256",
+        "tip:half-hard-wedge-256",
+        "tip:craggy-rock-256-v0",
+        "tip:craggy-rock-256-v1",
+        "tip:craggy-rock-256-v2",
+        "tip:solar-mist-cloud-256-v0",
+        "tip:solar-mist-cloud-256-v1",
+        "tip:solar-mist-cloud-256-v2",
+        "tip:ember-spatter-256-v0",
+        "tip:ember-spatter-256-v1",
+        "tip:ember-spatter-256-v2",
+        "tip:velvet-airbrush-256",
+        "tip:feathered-wing-mop-256",
+        "tip:gilded-trowel-knife-256",
+        "tip:tortillon-stump-256",
+        // Section 2B: 7 previously unmirrored TS tip families (10 keys)
+        "tip:oil-flat-alla-prima-256",
+        "tip:thick-oil-impasto-256",
+        "tip:dry-bristle-rake-paint-256",
+        "tip:concept-matte-chalk-256",
+        "tip:canvas-scumble-256-v0",
+        "tip:canvas-scumble-256-v1",
+        "tip:canvas-scumble-256-v2",
+        "tip:canvas-scumble-256-v3",
+        "tip:blend-oil-bristle-256",
+        "tip:blend-rake-hair-256",
+    ];
+
+    for &key in ALL_NEW_TIP_KEYS {
+        let (w, h, rgba) = generate_builtin_tip(key)
+            .unwrap_or_else(|| panic!("Missing Rust procedural tip mirror for {key}"));
+        assert_eq!((w, h), (256, 256), "{key}: must be 256x256");
+        assert_eq!(rgba.len(), 256 * 256 * 4, "{key}: invalid RGBA8 length");
+
+        let mut max_a = 0u8;
+        let mut visible_px = 0usize;
+        for px in rgba.chunks_exact(4) {
+            if px[3] > 0 {
+                assert_eq!(
+                    (px[0], px[1], px[2]),
+                    (255, 255, 255),
+                    "{key}: procedural tip RGB must stay pure white"
+                );
+                if px[3] > max_a {
+                    max_a = px[3];
+                }
+            }
+        }
+        assert!(
+            max_a >= 140,
+            "{key}: peak alpha too faint ({max_a}) for crisp stamp & cursor silhouette"
+        );
+        let cutoff = ((max_a as f32 * 0.15).round() as u8).max(16);
+        for px in rgba.chunks_exact(4) {
+            if px[3] >= cutoff {
+                visible_px += 1;
+            }
+        }
+        assert!(
+            visible_px >= 900,
+            "{key}: too few visible pixels above 15% maxAlpha ({visible_px})"
+        );
+
+        let (surviving_128, components, aspect, radial_cv, circle_iou) =
+            measure_tip_cursor_silhouette(w, h, &rgba);
+        assert!(
+            surviving_128 >= 200 && components >= 1,
+            "{key}: must survive 128x128 cursor island filter (texels={surviving_128}, comps={components})"
+        );
+        assert!(
+            circle_iou < 0.94 && (radial_cv >= 0.06 || aspect >= 1.15 || components >= 2),
+            "{key}: cursor silhouette collapsed too close to a plain circle (aspect={aspect:.3}, radial_cv={radial_cv:.4}, circle_iou={circle_iou:.4}, comps={components})"
+        );
+    }
+
+    // Verify ember-spatter variants specifically preserve multiple chunky anchor islands (>= 4).
+    for v in 0..3 {
+        let key = format!("tip:ember-spatter-256-v{v}");
+        let (w, h, rgba) = generate_builtin_tip(&key).unwrap();
+        let (_, comps, _, _, _) = measure_tip_cursor_silhouette(w, h, &rgba);
+        assert!(
+            comps >= 4,
+            "{key}: spatter constellation must retain >=4 chunky anchor islands at 128^2 (got {comps})"
         );
     }
 }

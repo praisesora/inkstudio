@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::ipc::{Channel, InvokeResponseBody};
 
 #[derive(Debug, Clone, Serialize)]
@@ -26,7 +26,605 @@ pub struct TabletSample {
     pub backend: u8, // 1=wintab, 2=windows-ink
 }
 
+/// High-precision pen sample forwarded from WebView2 DOM `PointerEvent`s (`pointerType === 'pen'`)
+/// strictly as a fallback when neither WinTab nor same-process Win32 `WM_POINTER*` is delivering
+/// packets (e.g. Windows Ink enabled over cross-process `Chrome_RenderWidgetHostHWND`).
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebviewPenSample {
+    pub phys_x: f32,
+    pub phys_y: f32,
+    pub pressure: f32,
+    pub tilt_x: f32,
+    pub tilt_y: f32,
+    pub twist: f32,
+    pub timestamp_ms: f64,
+    pub phase: u8, // 0=hover, 1=down, 2=move, 3=up, 4=leave
+    #[serde(default)]
+    pub is_eraser: bool,
+    #[serde(default)]
+    pub space_key: bool,
+    #[serde(default)]
+    pub ctrl_key: bool,
+    #[serde(default)]
+    pub shift_key: bool,
+    #[serde(default)]
+    pub alt_key: bool,
+}
+
+/// Decoded WinTab packet normalized across drivers that omit optional axes such as `PK_ORIENTATION`
+/// (tilt) or `PK_CURSOR`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DecodedWtPacket {
+    pub pk_status: u32,
+    pub pk_time: u32,
+    pub pk_cursor: u32,
+    pub pk_buttons: u32,
+    pub pk_x: i32,
+    pub pk_y: i32,
+    pub pk_normal_pressure: u32,
+    pub or_azimuth: i32,
+    pub or_altitude: i32,
+    pub or_twist: i32,
+}
+
+pub const WT_PK_CONTEXT: u32 = 0x0001;
+pub const WT_PK_STATUS: u32 = 0x0002;
+pub const WT_PK_TIME: u32 = 0x0004;
+pub const WT_PK_CHANGED: u32 = 0x0008;
+pub const WT_PK_SERIAL_NUMBER: u32 = 0x0010;
+pub const WT_PK_CURSOR: u32 = 0x0020;
+pub const WT_PK_BUTTONS: u32 = 0x0040;
+pub const WT_PK_X: u32 = 0x0080;
+pub const WT_PK_Y: u32 = 0x0100;
+pub const WT_PK_Z: u32 = 0x0200;
+pub const WT_PK_NORMAL_PRESSURE: u32 = 0x0400;
+pub const WT_PK_TANGENT_PRESSURE: u32 = 0x0800;
+pub const WT_PK_ORIENTATION: u32 = 0x1000;
+pub const WT_PK_ROTATION: u32 = 0x2000;
+const WT_KNOWN_PK_MASK: u32 = WT_PK_CONTEXT
+    | WT_PK_STATUS
+    | WT_PK_TIME
+    | WT_PK_CHANGED
+    | WT_PK_SERIAL_NUMBER
+    | WT_PK_CURSOR
+    | WT_PK_BUTTONS
+    | WT_PK_X
+    | WT_PK_Y
+    | WT_PK_Z
+    | WT_PK_NORMAL_PRESSURE
+    | WT_PK_TANGENT_PRESSURE
+    | WT_PK_ORIENTATION
+    | WT_PK_ROTATION;
+
+/// Dynamic byte-offset layout for WinTab 1.4 packets matching the exact `lcPktData` bitmask
+/// returned by the driver's `WTOpenW`/`WTGetW` call. Allows non-tilt tablets (which strip
+/// `PK_ORIENTATION` from `lcPktData`) to open WinTab cleanly instead of failing back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WintabPacketLayout {
+    pub mask: u32,
+    pub stride: usize,
+    pub off_status: Option<usize>,
+    pub off_time: Option<usize>,
+    pub off_cursor: Option<usize>,
+    pub off_buttons: Option<usize>,
+    pub off_x: usize,
+    pub off_y: usize,
+    pub off_normal_pressure: Option<usize>,
+    pub off_orientation: Option<usize>,
+}
+
+impl WintabPacketLayout {
+    pub fn from_mask(mask: u32) -> Option<Self> {
+        if (mask & !WT_KNOWN_PK_MASK) != 0 {
+            return None;
+        }
+        if (mask & (WT_PK_X | WT_PK_Y)) != (WT_PK_X | WT_PK_Y) {
+            return None;
+        }
+        let mut offset = 0usize;
+        let mut max_align = 4usize;
+
+        let mut advance = |size: usize, align: usize| -> usize {
+            max_align = max_align.max(align);
+            let rem = offset % align;
+            if rem != 0 {
+                offset += align - rem;
+            }
+            let pos = offset;
+            offset += size;
+            pos
+        };
+
+        if (mask & WT_PK_CONTEXT) != 0 {
+            let _ = advance(std::mem::size_of::<usize>(), std::mem::align_of::<usize>());
+        }
+        let off_status = ((mask & WT_PK_STATUS) != 0).then(|| advance(4, 4));
+        let off_time = ((mask & WT_PK_TIME) != 0).then(|| advance(4, 4));
+        if (mask & WT_PK_CHANGED) != 0 {
+            let _ = advance(4, 4);
+        }
+        if (mask & WT_PK_SERIAL_NUMBER) != 0 {
+            let _ = advance(4, 4);
+        }
+        let off_cursor = ((mask & WT_PK_CURSOR) != 0).then(|| advance(4, 4));
+        let off_buttons = ((mask & WT_PK_BUTTONS) != 0).then(|| advance(4, 4));
+        let off_x = advance(4, 4);
+        let off_y = advance(4, 4);
+        if (mask & WT_PK_Z) != 0 {
+            let _ = advance(4, 4);
+        }
+        let off_normal_pressure = ((mask & WT_PK_NORMAL_PRESSURE) != 0).then(|| advance(4, 4));
+        if (mask & WT_PK_TANGENT_PRESSURE) != 0 {
+            let _ = advance(4, 4);
+        }
+        let off_orientation = ((mask & WT_PK_ORIENTATION) != 0).then(|| advance(12, 4));
+        if (mask & WT_PK_ROTATION) != 0 {
+            let _ = advance(12, 4);
+        }
+
+        let rem = offset % max_align;
+        let stride = if rem != 0 {
+            offset + (max_align - rem)
+        } else {
+            offset
+        };
+        if stride == 0 {
+            return None;
+        }
+
+        Some(Self {
+            mask,
+            stride,
+            off_status,
+            off_time,
+            off_cursor,
+            off_buttons,
+            off_x,
+            off_y,
+            off_normal_pressure,
+            off_orientation,
+        })
+    }
+
+    #[inline]
+    fn read_u32(buf: &[u8], off: usize) -> u32 {
+        u32::from_ne_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+    }
+
+    #[inline]
+    fn read_i32(buf: &[u8], off: usize) -> i32 {
+        i32::from_ne_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+    }
+
+    #[inline]
+    pub fn decode_packet(&self, raw: &[u8]) -> Option<DecodedWtPacket> {
+        if raw.len() < self.stride {
+            return None;
+        }
+        let (or_azimuth, or_altitude, or_twist) = if let Some(off) = self.off_orientation {
+            (
+                Self::read_i32(raw, off),
+                Self::read_i32(raw, off + 4),
+                Self::read_i32(raw, off + 8),
+            )
+        } else {
+            (0, 0, 0)
+        };
+        Some(DecodedWtPacket {
+            pk_status: self.off_status.map_or(0, |o| Self::read_u32(raw, o)),
+            pk_time: self.off_time.map_or(0, |o| Self::read_u32(raw, o)),
+            pk_cursor: self.off_cursor.map_or(0, |o| Self::read_u32(raw, o)),
+            pk_buttons: self.off_buttons.map_or(0, |o| Self::read_u32(raw, o)),
+            pk_x: Self::read_i32(raw, self.off_x),
+            pk_y: Self::read_i32(raw, self.off_y),
+            pk_normal_pressure: self
+                .off_normal_pressure
+                .map_or(0, |o| Self::read_u32(raw, o)),
+            or_azimuth,
+            or_altitude,
+            or_twist,
+        })
+    }
+}
+
+/// Maps a WebView2 DOM pen contact/eraser sample into `NativeInputSample::buttons` (low 8 bits).
+/// Never sets barrel bits (2 | 4) during tip/eraser contact so ordinary stylus drawing can never
+/// be hijacked into Hand/Pan.
+#[inline]
+pub fn decode_webview_pen_buttons(phase: u8, is_eraser: bool) -> u16 {
+    let mut buttons: u16 = 0;
+    if phase == 1 || phase == 2 {
+        buttons |= 1;
+    }
+    if is_eraser {
+        buttons |= 8;
+    }
+    buttons
+}
+
+/// Encodes DOM-captured keyboard modifiers from a `WebviewPenSample` into the high modifier byte
+/// of `NativeInputSample::buttons`, matching `query_modifier_bits()`.
+#[inline]
+pub fn decode_webview_pen_modifiers(sample: &WebviewPenSample) -> u16 {
+    let mut mod_bits = 0u16;
+    if sample.shift_key {
+        mod_bits |= 0x0100;
+    }
+    if sample.alt_key {
+        mod_bits |= 0x0200;
+    }
+    if sample.space_key {
+        mod_bits |= 0x0400;
+    }
+    if sample.ctrl_key {
+        mod_bits |= 0x0800;
+    }
+    mod_bits
+}
+
+/// Assigns strictly monotonic QPC-anchored timestamps (ms) for a burst of coalesced WebView2
+/// DOM `PointerEvent` pen samples while preserving genuine inter-sample spacing and avoiding
+/// synthetic velocity spikes when DOM timestamps tie.
+pub fn assign_webview_burst_timestamps(
+    dom_timestamps: &[f64],
+    now_qpc_ms: f64,
+    last_qpc_ts_ms: f64,
+    last_dom_ts_ms: f64,
+    cadence: &mut PacketCadenceEstimator,
+) -> Vec<f64> {
+    let n = dom_timestamps.len();
+    if n == 0 {
+        return Vec::new();
+    }
+
+    if last_dom_ts_ms > 0.0 && dom_timestamps[0].is_finite() {
+        let dt0 = dom_timestamps[0] - last_dom_ts_ms;
+        if (1.0..=20.0).contains(&dt0) {
+            cadence.record_interval(dt0);
+        }
+    }
+    for i in 1..n {
+        if dom_timestamps[i].is_finite() && dom_timestamps[i - 1].is_finite() {
+            let dt = dom_timestamps[i] - dom_timestamps[i - 1];
+            if (1.0..=20.0).contains(&dt) {
+                cadence.record_interval(dt);
+            }
+        }
+    }
+
+    let med = cadence.median_ms();
+    let mut dts = Vec::with_capacity(n);
+    for i in 0..n {
+        let dt = if i == 0 {
+            if last_dom_ts_ms > 0.0 && dom_timestamps[0].is_finite() {
+                let raw = dom_timestamps[0] - last_dom_ts_ms;
+                if (0.25..=100.0).contains(&raw) {
+                    raw
+                } else {
+                    med
+                }
+            } else {
+                med
+            }
+        } else if dom_timestamps[i].is_finite() && dom_timestamps[i - 1].is_finite() {
+            let raw = dom_timestamps[i] - dom_timestamps[i - 1];
+            if (0.25..=50.0).contains(&raw) {
+                raw
+            } else {
+                med
+            }
+        } else {
+            med
+        };
+        dts.push(dt);
+    }
+
+    let internal_span: f64 = dts.iter().skip(1).copied().sum::<f64>().min(60.0);
+    let mut start_ts = now_qpc_ms - internal_span;
+    if last_qpc_ts_ms > 0.0 && start_ts < last_qpc_ts_ms + 0.25 {
+        start_ts = last_qpc_ts_ms + dts[0].min(med);
+    }
+
+    let mut out = Vec::with_capacity(n);
+    let mut cur = start_ts;
+    out.push(cur);
+    for &dt in dts.iter().skip(1) {
+        cur += dt;
+        out.push(cur);
+    }
+    out
+}
+
 pub const SAMPLE_WIRE_BYTES: usize = 36;
+
+/// Rolling-window median estimator for hardware digitizer packet cadence (in ms).
+/// Used when WinTab integer `pk_time` or Windows Ink `PerformanceCount` ties occur so
+/// tied timestamps advance by the device's true report cadence instead of `+0.5 ms`
+/// (which would synthesize a fake 2000 Hz = 8x velocity spike).
+#[derive(Clone, Copy, Debug)]
+pub struct PacketCadenceEstimator {
+    samples: [f64; 16],
+    len: usize,
+    cursor: usize,
+}
+
+impl Default for PacketCadenceEstimator {
+    fn default() -> Self {
+        Self {
+            samples: [4.0; 16],
+            len: 0,
+            cursor: 0,
+        }
+    }
+}
+
+impl PacketCadenceEstimator {
+    pub const DEFAULT_CADENCE_MS: f64 = 4.0;
+
+    #[allow(dead_code)]
+    pub fn reset(&mut self) {
+        self.len = 0;
+        self.cursor = 0;
+    }
+
+    #[inline]
+    pub fn record_interval(&mut self, dt_ms: f64) {
+        if dt_ms.is_finite() && (1.0..=20.0).contains(&dt_ms) {
+            self.samples[self.cursor] = dt_ms;
+            self.cursor = (self.cursor + 1) % self.samples.len();
+            if self.len < self.samples.len() {
+                self.len += 1;
+            }
+        }
+    }
+
+    pub fn median_ms(&self) -> f64 {
+        if self.len == 0 {
+            return Self::DEFAULT_CADENCE_MS;
+        }
+        let mut sorted = [0.0f64; 16];
+        sorted[..self.len].copy_from_slice(&self.samples[..self.len]);
+        sorted[..self.len].sort_by(|a, b| a.total_cmp(b));
+        if self.len % 2 == 1 {
+            sorted[self.len / 2]
+        } else {
+            0.5 * (sorted[self.len / 2 - 1] + sorted[self.len / 2])
+        }
+    }
+}
+
+/// Assigns smooth, strictly monotonic timestamps (ms) for a burst of WinTab packets using
+/// hardware `pk_time` deltas and rolling median packet cadence whenever integer `pk_time`
+/// ties or clock collisions occur (zero `+0.5 ms` = 2000 Hz velocity spikes).
+pub fn assign_wintab_burst_timestamps_into(
+    pk_times: &[u32],
+    ts_now: f64,
+    last_ts_ms: f64,
+    cadence: &mut PacketCadenceEstimator,
+    out: &mut Vec<f64>,
+) {
+    out.clear();
+    let count = pk_times.len();
+    if count == 0 {
+        return;
+    }
+
+    // Learn genuine positive inter-packet intervals from hardware pk_time (or single-packet delta).
+    if count > 1 {
+        for i in 1..count {
+            let dt = pk_times[i].wrapping_sub(pk_times[i - 1]) as f64;
+            if (1.0..=20.0).contains(&dt) {
+                cadence.record_interval(dt);
+            }
+        }
+    } else if last_ts_ms > 0.0 {
+        let dt = ts_now - last_ts_ms;
+        if (1.0..=20.0).contains(&dt) {
+            cadence.record_interval(dt);
+        }
+    }
+
+    let step_ms = cadence.median_ms().clamp(1.0, 20.0);
+
+    if count == 1 {
+        let ts = if last_ts_ms > 0.0 && ts_now < last_ts_ms + 0.25 {
+            last_ts_ms + step_ms
+        } else {
+            ts_now
+        };
+        out.push(ts);
+        return;
+    }
+
+    let newest_pk = pk_times[count - 1];
+    let oldest_pk = pk_times[0];
+    let pk_span = newest_pk.wrapping_sub(oldest_pk);
+    let has_valid_pk_span = pk_span > 0 && pk_span <= 200;
+
+    if has_valid_pk_span {
+        for &pk in pk_times {
+            let age_ms = newest_pk.wrapping_sub(pk).min(200) as f64;
+            out.push(ts_now - age_ms);
+        }
+        // Spread runs of tied integer pk_time values evenly across their enclosing interval
+        // (or by median cadence for trailing ties) so ties never collapse to 0 ms / 0.5 ms.
+        let mut i = 0usize;
+        while i < count {
+            let mut j = i + 1;
+            while j < count && pk_times[j] == pk_times[i] {
+                j += 1;
+            }
+            let run_len = j - i;
+            if run_len > 1 {
+                if j < count {
+                    let span = (out[j] - out[i]).max(0.0);
+                    let dt = (span / (run_len as f64)).max(step_ms * 0.5);
+                    for k in 1..run_len {
+                        out[i + k] = out[i] + dt * (k as f64);
+                    }
+                } else {
+                    // Trailing tied run: step backward from out[i] anchor or forward by cadence.
+                    let base = if i > 0 {
+                        let prev = out[i - 1];
+                        let avail = (out[i] - prev).max(step_ms * (run_len as f64));
+                        let dt = (avail / (run_len as f64)).max(step_ms * 0.5);
+                        for k in 0..run_len {
+                            out[i + k] = prev + dt * ((k + 1) as f64);
+                        }
+                        None
+                    } else {
+                        Some(out[count - 1])
+                    };
+                    if let Some(end_ts) = base {
+                        for k in 0..run_len {
+                            let back = (run_len - 1 - k) as f64;
+                            out[i + k] = end_ts - back * step_ms;
+                        }
+                    }
+                }
+            }
+            i = j;
+        }
+    } else {
+        // Tied or invalid pk_time span across whole burst: space evenly by true cadence.
+        let natural_span = ((count - 1) as f64) * step_ms;
+        let start = if last_ts_ms > 0.0 {
+            let min_start = last_ts_ms + step_ms;
+            let ideal_start = ts_now - natural_span;
+            ideal_start.max(min_start)
+        } else {
+            ts_now - natural_span
+        };
+        let end = ts_now.max(start + natural_span);
+        let dt = ((end - start) / ((count - 1) as f64)).max(step_ms * 0.5);
+        for idx in 0..count {
+            out.push(start + dt * (idx as f64));
+        }
+    }
+
+    // Final strict monotonicity guard using median cadence (never `+0.5 ms`!)
+    let mut prev = last_ts_ms;
+    for t in out.iter_mut() {
+        if prev > 0.0 && *t < prev + 0.25 {
+            *t = prev + step_ms;
+        }
+        prev = *t;
+    }
+}
+
+/// Dynamically promotes a digitizer's pressure ceiling when a driver emits raw pressure values
+/// above its advertised `ax_max` (or above `1024` in Windows Ink `POINTER_PEN_INFO`), preventing
+/// 8192/16384-level tablets (such as XP-Pen Deco 01 v2) from clamping light/medium strokes to 100%.
+#[inline]
+pub fn promote_pressure_ceiling(current_max: u32, raw_pressure: u32) -> u32 {
+    let cur = current_max.max(1);
+    if raw_pressure <= cur {
+        return cur;
+    }
+    // Off-by-one inclusive maximum (e.g. 0..=8192 on an advertised 0..=8191 axis) must NOT jump
+    // to the next power-of-two tier (16383) and halve full-pressure output.
+    if raw_pressure == cur.saturating_add(1) {
+        return raw_pressure;
+    }
+    const STANDARD_CEILINGS: [u32; 6] = [2047, 4095, 8191, 16383, 32767, 65535];
+    for &c in &STANDARD_CEILINGS {
+        if raw_pressure <= c {
+            return c;
+        }
+    }
+    raw_pressure
+}
+
+/// Resolves Windows Ink pressure without injecting a `0.006 -> 0.5` discontinuity when
+/// `PEN_MASK_PRESSURE` is omitted (e.g. non-pressure stylus or mid-stroke masked packet).
+#[inline]
+pub fn resolve_ink_pressure(
+    has_pressure_mask: bool,
+    raw_pressure: u32,
+    in_contact: bool,
+    last_known_pressure: &mut Option<f32>,
+    device_reported_pressure: bool,
+) -> f32 {
+    resolve_ink_pressure_with_max(
+        has_pressure_mask,
+        raw_pressure,
+        1024,
+        in_contact,
+        last_known_pressure,
+        device_reported_pressure,
+    )
+}
+
+/// Resolves Windows Ink pressure against an explicit (auto-calibrating) `max_pressure` ceiling
+/// (default `1024` per Win32 `POINTER_PEN_INFO`, auto-promoted if a driver emits raw 8192+ units).
+#[inline]
+pub fn resolve_ink_pressure_with_max(
+    has_pressure_mask: bool,
+    raw_pressure: u32,
+    max_pressure: u32,
+    in_contact: bool,
+    last_known_pressure: &mut Option<f32>,
+    device_reported_pressure: bool,
+) -> f32 {
+    if has_pressure_mask {
+        let denom = max_pressure.max(1) as f32;
+        let p = (raw_pressure as f32 / denom).clamp(0.0, 1.0);
+        if in_contact {
+            let eff = p.max(0.006);
+            *last_known_pressure = Some(eff);
+            eff
+        } else {
+            p
+        }
+    } else if in_contact {
+        if let Some(prev) = *last_known_pressure {
+            prev
+        } else if device_reported_pressure {
+            // Digitizer supports pressure: keep light initial floor until mask populates.
+            0.006
+        } else {
+            // Non-pressure stylus: consistent 0.5 from phase 1 onward (zero 0.006 -> 0.5 jump).
+            0.5
+        }
+    } else {
+        0.0
+    }
+}
+
+/// Detects WinTab inverted tail eraser from EITHER `TPS_INVERT` (`0x0010`) OR negative
+/// `pkOrientation.orAltitude` (several Wacom/Huion/XP-Pen drivers signal inversion via
+/// negative altitude without setting `TPS_INVERT`).
+#[inline]
+pub fn wintab_is_inverted_eraser(pk_status: u32, or_altitude: i32) -> bool {
+    (pk_status & 0x0010) != 0 || or_altitude < 0
+}
+
+/// Maps WinTab `WTI_DEFSYSCTX` (`CXO_SYSTEM`) packet contact/eraser state into `NativeInputSample::buttons`.
+///
+/// Crucially, NEVER forwards raw `(pk_buttons & 2)` / `(pk_buttons & 4)` as stylus barrel buttons:
+/// across real Huion, XP-Pen, Gaomon, Veikk, and Wacom drivers in `CXO_SYSTEM` mode, `pk_buttons`
+/// often carries logical/system button masks (e.g. bit 2 = `0x0004` or bit 1 = `0x0002`) during
+/// ordinary pen-tip contact — forwarding them caused `engine.rs` (`stylus_button2 = Pan`) to hijack
+/// normal pen drawing into Hand/Pan! Meanwhile, `CXO_SYSTEM` already translates driver-configured
+/// barrel buttons into standard OS mouse/keyboard events cleanly.
+#[inline]
+pub fn decode_wintab_buttons(
+    eff_tip_down: bool,
+    pk_status: u32,
+    or_altitude: i32,
+    has_altitude_axis: bool,
+) -> u16 {
+    let mut buttons: u16 = 0;
+    if eff_tip_down {
+        buttons |= 1;
+    }
+    let safe_alt = if has_altitude_axis { or_altitude } else { 0 };
+    if wintab_is_inverted_eraser(pk_status, safe_alt) {
+        buttons |= 8;
+    }
+    buttons
+}
 
 /// Per-pointer contact & frame deduplication state for Windows Ink WM_POINTER messages.
 /// Prevents child/parent WebView2 HWND message duplication or child-HWND WM_POINTERLEAVE
@@ -39,6 +637,9 @@ struct InkPointerState {
     last_phase: u8,
     last_perf_count: u64,
     last_ts_ms: f64,
+    last_known_pressure: Option<f32>,
+    last_contact_phys: Option<(f32, f32)>,
+    cadence: PacketCadenceEstimator,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -49,30 +650,105 @@ pub struct InkPointerDecision {
     pub prev_ts_ms: f64,
 }
 
-#[derive(Default)]
 pub struct InkStateMachine {
     pointers: std::collections::HashMap<u32, InkPointerState>,
+    device_reported_pressure: bool,
+    max_pressure: u32,
+}
+
+impl Default for InkStateMachine {
+    fn default() -> Self {
+        Self {
+            pointers: std::collections::HashMap::new(),
+            device_reported_pressure: false,
+            max_pressure: 1024,
+        }
+    }
 }
 
 impl InkStateMachine {
     pub fn reset(&mut self) {
         self.pointers.clear();
+        self.max_pressure = 1024;
+    }
+
+    pub fn device_reported_pressure(&self) -> bool {
+        self.device_reported_pressure
+    }
+
+    pub fn mark_device_reported_pressure(&mut self) {
+        self.device_reported_pressure = true;
+    }
+
+    #[inline]
+    pub fn observe_raw_pressure(&mut self, raw_pressure: u32) -> u32 {
+        if raw_pressure > self.max_pressure {
+            self.max_pressure = promote_pressure_ceiling(self.max_pressure, raw_pressure);
+        }
+        self.max_pressure
+    }
+
+    #[inline]
+    pub fn max_pressure(&self) -> u32 {
+        self.max_pressure
+    }
+
+    pub fn pointer_last_pressure_mut(&mut self, pointer_id: u32) -> Option<&mut Option<f32>> {
+        self.pointers
+            .get_mut(&pointer_id)
+            .map(|st| &mut st.last_known_pressure)
+    }
+
+    pub fn pointer_cadence_mut(
+        &mut self,
+        pointer_id: u32,
+    ) -> Option<&mut PacketCadenceEstimator> {
+        self.pointers.get_mut(&pointer_id).map(|st| &mut st.cadence)
+    }
+
+    pub fn update_contact_anchor(&mut self, pointer_id: u32, phys: (f32, f32)) {
+        if let Some(st) = self.pointers.get_mut(&pointer_id) {
+            st.last_contact_phys = Some(phys);
+        }
+    }
+
+    pub fn take_contact_anchor(&mut self, pointer_id: u32) -> Option<(f32, f32)> {
+        self.pointers
+            .get_mut(&pointer_id)
+            .and_then(|st| st.last_contact_phys.take())
+    }
+
+    /// Force-ends all currently in-contact pointers (e.g. on window deactivation / focus loss).
+    /// Returns `Some(last_contact_phys)` if at least one pointer was actively in contact.
+    pub fn force_end_all_active_with_anchor(&mut self) -> Option<Option<(f32, f32)>> {
+        let mut had_active = false;
+        let mut anchor = None;
+        for st in self.pointers.values_mut() {
+            if st.in_contact {
+                had_active = true;
+                if anchor.is_none() {
+                    anchor = st.last_contact_phys.take();
+                } else {
+                    st.last_contact_phys = None;
+                }
+                st.in_contact = false;
+                st.consecutive_no_contact = 0;
+                st.last_phase = 3;
+                st.last_perf_count = 0;
+                st.last_known_pressure = None;
+            }
+        }
+        if had_active {
+            Some(anchor)
+        } else {
+            None
+        }
     }
 
     /// Force-ends all currently in-contact pointers (e.g. on window deactivation / focus loss).
     /// Returns `true` if at least one pointer was actively in contact.
     pub fn force_end_all_active(&mut self) -> bool {
-        let mut had_active = false;
-        for st in self.pointers.values_mut() {
-            if st.in_contact {
-                had_active = true;
-                st.in_contact = false;
-                st.consecutive_no_contact = 0;
-                st.last_phase = 3;
-                st.last_perf_count = 0;
-            }
-        }
-        had_active
+        self.force_end_all_active_with_anchor().is_some()
     }
 
     pub fn process_message(
@@ -194,8 +870,16 @@ impl InkStateMachine {
             st.last_frame_id = newest_frame_id;
         }
         st.last_phase = emit_phase;
-        if emit_phase == 1 || emit_phase == 3 || emit_phase == 4 {
+        if emit_phase == 1 {
             st.last_perf_count = 0;
+            st.last_known_pressure = None;
+            st.last_contact_phys = None;
+        } else if emit_phase == 3 || emit_phase == 4 {
+            st.last_perf_count = 0;
+            st.last_known_pressure = None;
+            if emit_phase == 4 {
+                st.last_contact_phys = None;
+            }
         }
 
         Some(InkPointerDecision {
@@ -240,6 +924,29 @@ impl WintabContactState {
         self.zero_contact_streak = 0;
         self.zero_contact_start_ms = 0.0;
         self.last_nonzero_pressure = 0.0;
+    }
+
+    /// Returns `true` while holding a 1-packet zero-pressure lift debounce awaiting
+    /// either a recovery packet, a 2nd zero-pressure packet, or the 12 ms lift timeout.
+    #[inline]
+    pub fn is_debouncing_lift(&self) -> bool {
+        self.was_down && self.zero_contact_streak > 0
+    }
+
+    /// Completes a clean pen-up (`phase = 3`) if the digitizer stopped sending hover packets
+    /// after the first zero-pressure lift packet (0-packet clean lift timeout debounce).
+    pub fn poll_timeout(&mut self, now_ms: f64) -> Option<(u8, f32, bool)> {
+        if self.was_down
+            && self.zero_contact_streak > 0
+            && (now_ms - self.zero_contact_start_ms) >= 12.0
+        {
+            self.was_down = false;
+            self.zero_contact_streak = 0;
+            self.zero_contact_start_ms = 0.0;
+            Some((3, 0.0, false))
+        } else {
+            None
+        }
     }
 
     /// Processes a WinTab packet and returns `Some((phase, effective_pressure, effective_tip_down))`
@@ -318,13 +1025,133 @@ pub struct WintabCoordMapper {
 }
 
 impl WintabCoordMapper {
+    #[allow(dead_code)]
     pub fn locked_mode(&self) -> Option<WintabYMode> {
         self.locked_y_mode
     }
 
+    /// Resets locked Y orientation (called on `WM_DISPLAYCHANGE` / `WM_DPICHANGED`
+    /// so virtual screen geometry changes re-calibrate cleanly).
+    pub fn reset(&mut self) {
+        self.locked_y_mode = None;
+    }
+
+    #[inline]
+    fn eval_y(
+        mode: WintabYMode,
+        pk_y: i32,
+        out_org_y: i32,
+        abs_ext_y: f64,
+        sys_org_y: i32,
+        sys_ext_y: i32,
+    ) -> f64 {
+        let dy = (pk_y as i64 - out_org_y as i64) as f64;
+        let ny = match mode {
+            WintabYMode::StandardPos => dy / abs_ext_y,
+            WintabYMode::FlippedPos => 1.0 - (dy / abs_ext_y),
+            WintabYMode::SignedNeg => dy / (-abs_ext_y),
+        };
+        sys_org_y as f64 + ny * (sys_ext_y as f64)
+    }
+
+    fn pick_best_mode(
+        pk_y: i32,
+        out_org_y: i32,
+        abs_ext_y: f64,
+        sys_org_y: i32,
+        sys_ext_y: i32,
+        cur_y: f64,
+    ) -> (WintabYMode, f64, f64) {
+        let candidates = [
+            WintabYMode::StandardPos,
+            WintabYMode::FlippedPos,
+            WintabYMode::SignedNeg,
+        ];
+        let mut best_mode = WintabYMode::StandardPos;
+        let mut best_sy = Self::eval_y(best_mode, pk_y, out_org_y, abs_ext_y, sys_org_y, sys_ext_y);
+        let mut best_err = (best_sy - cur_y).abs();
+        for &m in &candidates[1..] {
+            let sy = Self::eval_y(m, pk_y, out_org_y, abs_ext_y, sys_org_y, sys_ext_y);
+            let err = (sy - cur_y).abs();
+            if err < best_err {
+                best_err = err;
+                best_mode = m;
+                best_sy = sy;
+            }
+        }
+        (best_mode, best_sy, best_err)
+    }
+
+    /// Resolves ONE consistent [`WintabYMode`] for an entire `WT_PACKET` burst using the newest
+    /// packet and Win32 cursor reference. Applying this single mode to every packet `0..count`
+    /// prevents split-mode mapping and eliminates the 48 px center-screen recoil hook when the
+    /// stroke begins near the vertical screen midpoint before orientation locks.
     #[allow(clippy::too_many_arguments)]
-    pub fn map_to_screen(
+    pub fn resolve_burst_mode(
         &mut self,
+        _newest_pk_x: i32,
+        newest_pk_y: i32,
+        _out_org_x: i32,
+        out_org_y: i32,
+        _out_ext_x: i32,
+        out_ext_y: i32,
+        _sys_org_x: i32,
+        sys_org_y: i32,
+        _sys_ext_x: i32,
+        sys_ext_y: i32,
+        cursor_pos: Option<(i32, i32)>,
+    ) -> WintabYMode {
+        let abs_ext_y = (out_ext_y as i64).abs().max(1) as f64;
+        if let Some(mode) = self.locked_y_mode {
+            if let Some((_, cy)) = cursor_pos {
+                let cur_y = cy as f64;
+                let sy = Self::eval_y(mode, newest_pk_y, out_org_y, abs_ext_y, sys_org_y, sys_ext_y);
+                if (sy - cur_y).abs() > 600.0 {
+                    let (best_mode, _, best_err) = Self::pick_best_mode(
+                        newest_pk_y,
+                        out_org_y,
+                        abs_ext_y,
+                        sys_org_y,
+                        sys_ext_y,
+                        cur_y,
+                    );
+                    if best_err <= 24.0 {
+                        self.locked_y_mode = Some(best_mode);
+                        return best_mode;
+                    }
+                }
+            }
+            return mode;
+        }
+
+        if let Some((_, cy)) = cursor_pos {
+            let cur_y = cy as f64;
+            let (best_mode, _, best_err) = Self::pick_best_mode(
+                newest_pk_y,
+                out_org_y,
+                abs_ext_y,
+                sys_org_y,
+                sys_ext_y,
+                cur_y,
+            );
+            let mid_y = sys_org_y as f64 + (sys_ext_y as f64) * 0.5;
+            let off_center = (cur_y - mid_y).abs() > (sys_ext_y.unsigned_abs() as f64) * 0.06;
+            if best_err <= 24.0 && (off_center || best_mode == WintabYMode::SignedNeg) {
+                self.locked_y_mode = Some(best_mode);
+            }
+            best_mode
+        } else if out_ext_y < 0 && newest_pk_y < out_org_y.saturating_sub(16) {
+            WintabYMode::SignedNeg
+        } else {
+            WintabYMode::StandardPos
+        }
+    }
+
+    /// Maps a single WinTab packet using an already-resolved burst [`WintabYMode`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn map_to_screen_with_mode(
+        &self,
+        mode: WintabYMode,
         pk_x: i32,
         pk_y: i32,
         out_org_x: i32,
@@ -341,80 +1168,62 @@ impl WintabCoordMapper {
         let abs_ext_y = (out_ext_y as i64).abs().max(1) as f64;
         let nx = (pk_x as i64 - out_org_x as i64) as f64 / abs_ext_x;
         let sx = sys_org_x as f64 + nx * (sys_ext_x as f64);
+        let sy = Self::eval_y(mode, pk_y, out_org_y, abs_ext_y, sys_org_y, sys_ext_y);
 
-        let eval_y = |mode: WintabYMode| -> f64 {
-            let dy = (pk_y as i64 - out_org_y as i64) as f64;
-            let ny = match mode {
-                WintabYMode::StandardPos => dy / abs_ext_y,
-                WintabYMode::FlippedPos => 1.0 - (dy / abs_ext_y),
-                WintabYMode::SignedNeg => dy / (-abs_ext_y),
-            };
-            sys_org_y as f64 + ny * (sys_ext_y as f64)
-        };
-
-        let pick_best_mode = |cur_y: f64| -> (WintabYMode, f64, f64) {
-            let candidates = [
-                WintabYMode::StandardPos,
-                WintabYMode::FlippedPos,
-                WintabYMode::SignedNeg,
-            ];
-            let mut best_mode = WintabYMode::StandardPos;
-            let mut best_sy = eval_y(best_mode);
-            let mut best_err = (best_sy - cur_y).abs();
-            for &m in &candidates[1..] {
-                let sy = eval_y(m);
-                let err = (sy - cur_y).abs();
-                if err < best_err {
-                    best_err = err;
-                    best_mode = m;
-                    best_sy = sy;
-                }
-            }
-            (best_mode, best_sy, best_err)
-        };
-
-        let mut sy = if let Some(mode) = self.locked_y_mode {
-            eval_y(mode)
-        } else if let Some((_, cy)) = cursor_pos {
-            let cur_y = cy as f64;
-            let (best_mode, best_sy, best_err) = pick_best_mode(cur_y);
-            let mid_y = sys_org_y as f64 + (sys_ext_y as f64) * 0.5;
-            let off_center = (cur_y - mid_y).abs() > (sys_ext_y.unsigned_abs() as f64) * 0.06;
-            if best_err <= 24.0 && (off_center || best_mode == WintabYMode::SignedNeg) {
-                self.locked_y_mode = Some(best_mode);
-            }
-            best_sy
-        } else if out_ext_y < 0 && pk_y < out_org_y.saturating_sub(16) {
-            eval_y(WintabYMode::SignedNeg)
-        } else {
-            eval_y(WintabYMode::StandardPos)
-        };
-
-        // Guard against monitor/DPI layout changes or driver quirks:
-        // Once orientation is locked, use a wide 600px ceiling so fast manga flicks (where Win32
-        // GetCursorPos lags behind the high-frequency WinTab packet queue) never snap backward to
-        // lagged integer cursor coordinates!
+        // Wide 600px sanity guard against completely broken multi-monitor driver extents without
+        // ever snapping fast manga flicks or center-screen strokes back to lagged Win32 GetCursorPos!
         if let Some((cx, cy)) = cursor_pos {
             let cur_x = cx as f64;
             let cur_y = cy as f64;
-            let guard_px = if self.locked_y_mode.is_some() {
-                600.0
-            } else {
-                48.0
-            };
-            if (sy - cur_y).abs() > guard_px {
-                let (best_mode, best_sy, best_err) = pick_best_mode(cur_y);
-                if best_err <= 24.0 {
-                    self.locked_y_mode = Some(best_mode);
-                    sy = best_sy;
-                }
-            }
-            if (sx - cur_x).abs() > guard_px || (sy - cur_y).abs() > guard_px {
+            if (sx - cur_x).abs() > 600.0 || (sy - cur_y).abs() > 600.0 {
                 return (cur_x, cur_y);
             }
         }
-
         (sx, sy)
+    }
+
+    #[allow(clippy::too_many_arguments, dead_code)]
+    pub fn map_to_screen(
+        &mut self,
+        pk_x: i32,
+        pk_y: i32,
+        out_org_x: i32,
+        out_org_y: i32,
+        out_ext_x: i32,
+        out_ext_y: i32,
+        sys_org_x: i32,
+        sys_org_y: i32,
+        sys_ext_x: i32,
+        sys_ext_y: i32,
+        cursor_pos: Option<(i32, i32)>,
+    ) -> (f64, f64) {
+        let mode = self.resolve_burst_mode(
+            pk_x,
+            pk_y,
+            out_org_x,
+            out_org_y,
+            out_ext_x,
+            out_ext_y,
+            sys_org_x,
+            sys_org_y,
+            sys_ext_x,
+            sys_ext_y,
+            cursor_pos,
+        );
+        self.map_to_screen_with_mode(
+            mode,
+            pk_x,
+            pk_y,
+            out_org_x,
+            out_org_y,
+            out_ext_x,
+            out_ext_y,
+            sys_org_x,
+            sys_org_y,
+            sys_ext_x,
+            sys_ext_y,
+            cursor_pos,
+        )
     }
 }
 
@@ -476,6 +1285,41 @@ pub fn assign_coalesced_ink_sample_phase(
     }
 }
 
+/// Returns `true` when a stylus `phase == 1` sample triggers a native DX12 camera navigation
+/// gesture (Space+drag Pan, Shift+Space Rotate, Ctrl+Space ZoomDrag, or barrel Pan/Rotate/ZoomDrag)
+/// over an unoccluded canvas point — even when the active tool is a non-native tool (Lasso,
+/// Liquify, Transform, Fill, Shape, etc.) or `native_stroke_enabled` is false.
+#[inline]
+pub fn is_native_stylus_nav_sample(
+    sample: &ink_engine::NativeInputSample,
+    ht: &ink_engine::SharedHitTest,
+) -> bool {
+    if sample.backend != 1 && sample.backend != 2 {
+        return false;
+    }
+    if !ht.try_should_capture_native_nav(sample.phys_x, sample.phys_y) {
+        return false;
+    }
+    let text_focused = ht.try_text_input_focused();
+    let shift_held = (sample.buttons & 0x0100) != 0;
+    let alt_held = (sample.buttons & 0x0200) != 0;
+    let space_held = (sample.buttons & 0x0400) != 0 && !text_focused;
+    let ctrl_held = (sample.buttons & 0x0800) != 0;
+    let barrel1_held = (sample.buttons & 2) != 0;
+    let barrel2_held = (sample.buttons & 4) != 0;
+    let mk = ht.try_modifier_keys();
+    let effective_action = if barrel2_held {
+        mk.stylus_button2
+    } else if barrel1_held {
+        mk.stylus_button1
+    } else if text_focused {
+        ink_engine::ModifierAction::None
+    } else {
+        mk.resolve_keyboard_chord(space_held, ctrl_held, shift_held, alt_held)
+    };
+    effective_action.to_nav_gesture().is_some()
+}
+
 /// Routes a stylus sample between the DX12 `rtrb` ring and JS fallback using non-blocking
 /// `SharedHitTest::try_*` (`try_read()`) queries.
 ///
@@ -498,7 +1342,8 @@ pub fn route_and_filter_native_sample(
     };
     match sample.phase {
         1 => {
-            let owned = ht.try_should_capture_native_stroke(sample.phys_x, sample.phys_y);
+            let owned = ht.try_should_capture_native_stroke(sample.phys_x, sample.phys_y)
+                || is_native_stylus_nav_sample(&sample, ht);
             *native_stroke_owned = owned;
             if owned {
                 *was_hovering_canvas = false;
@@ -607,7 +1452,7 @@ mod win_impl {
     };
     use windows_sys::Win32::UI::Input::Pointer::{
         GetPointerPenInfoHistory, GetPointerType, POINTER_FLAG_FIRSTBUTTON,
-        POINTER_FLAG_INCONTACT, POINTER_FLAG_SECONDBUTTON, POINTER_PEN_INFO,
+        POINTER_FLAG_INCONTACT, POINTER_PEN_INFO,
     };
 
     const PEN_FLAG_BARREL: u32 = 0x0000_0001;
@@ -622,17 +1467,19 @@ mod win_impl {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumChildWindows,
-        GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
-        GetWindowThreadProcessId, IsWindow, PostMessageW, PostThreadMessageW, RegisterClassW,
-        TranslateMessage, HWND_MESSAGE, MSG, PT_PEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WM_ACTIVATE, WM_ACTIVATEAPP, WM_APP, WM_CREATE,
-        WM_DISPLAYCHANGE, WM_DPICHANGED, WM_NCACTIVATE, WM_NCDESTROY, WM_PARENTNOTIFY,
-        WM_POINTERDOWN, WM_POINTERENTER, WM_POINTERLEAVE, WM_POINTERUP, WM_POINTERUPDATE, WM_QUIT,
-        WM_SETFOCUS, WNDCLASSW,
+        GetAncestor, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
+        GetWindowThreadProcessId, IsWindow, KillTimer, PostMessageW, PostThreadMessageW,
+        RegisterClassW, SetTimer, TranslateMessage, GA_ROOT, HWND_MESSAGE, MSG, PT_PEN,
+        SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WM_ACTIVATE,
+        WM_ACTIVATEAPP, WM_APP, WM_CREATE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_NCACTIVATE,
+        WM_NCDESTROY, WM_PARENTNOTIFY, WM_POINTERDOWN, WM_POINTERENTER, WM_POINTERLEAVE,
+        WM_POINTERUP, WM_POINTERUPDATE, WM_QUIT, WM_SETFOCUS, WM_TIMER, WNDCLASSW,
     };
 
     const WM_APP_WINTAB_FOCUS: u32 = WM_APP + 1;
     const WM_APP_WINTAB_BLUR: u32 = WM_APP + 2;
+    const WM_APP_WINTAB_DISPLAY_CHANGE: u32 = WM_APP + 3;
+    const WINTAB_LIFT_TIMER_ID: usize = 1;
     const WINTAB_FOCUS_SUBCLASS_ID: usize = 0x494E_4B57; // "INKW"
 
     // --- WinTab ABI constants & types ---
@@ -656,17 +1503,17 @@ mod win_impl {
     const PK_NORMAL_PRESSURE: u32 = 0x0400;
     const PK_ORIENTATION: u32 = 0x1000;
 
-    const PACKET_DATA_MASK: u32 = PK_STATUS
+    const PACKET_DATA_MASK_BASE: u32 = PK_STATUS
         | PK_TIME
         | PK_CURSOR
         | PK_BUTTONS
         | PK_X
         | PK_Y
-        | PK_NORMAL_PRESSURE
-        | PK_ORIENTATION;
+        | PK_NORMAL_PRESSURE;
+
+    const PACKET_DATA_MASK: u32 = PACKET_DATA_MASK_BASE | PK_ORIENTATION;
 
     const TPS_PROXIMITY: u32 = 0x0001;
-    const TPS_INVERT: u32 = 0x0010;
     const WT_PACKET: u32 = 0x7FF0;
     const WT_PROXIMITY: u32 = 0x7FF5;
 
@@ -728,22 +1575,10 @@ mod win_impl {
         lc_sys_sens_y: u32,
     }
 
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct WtPacket {
-        pk_status: u32,
-        pk_time: u32,
-        pk_cursor: u32,
-        pk_buttons: u32,
-        pk_x: i32,
-        pk_y: i32,
-        pk_normal_pressure: u32,
-        pk_orientation: Orientation,
-    }
-
     type FnWTInfoW = unsafe extern "system" fn(u32, u32, *mut c_void) -> u32;
     type FnWTOpenW = unsafe extern "system" fn(HWND, *mut LogContextW, BOOL) -> HCTX;
     type FnWTGetW = unsafe extern "system" fn(HCTX, *mut LogContextW) -> BOOL;
+    type FnWTSetW = unsafe extern "system" fn(HCTX, *mut LogContextW) -> BOOL;
     type FnWTClose = unsafe extern "system" fn(HCTX) -> BOOL;
     type FnWTPacketsGet = unsafe extern "system" fn(HCTX, i32, *mut c_void) -> i32;
     type FnWTOverlap = unsafe extern "system" fn(HCTX, BOOL) -> BOOL;
@@ -755,6 +1590,7 @@ mod win_impl {
         wt_info: FnWTInfoW,
         wt_open: FnWTOpenW,
         wt_get: Option<FnWTGetW>,
+        wt_set: Option<FnWTSetW>,
         wt_close: FnWTClose,
         wt_packets_get: FnWTPacketsGet,
         wt_overlap: Option<FnWTOverlap>,
@@ -775,6 +1611,7 @@ mod win_impl {
             let wt_info = GetProcAddress(module, b"WTInfoW\0".as_ptr())?;
             let wt_open = GetProcAddress(module, b"WTOpenW\0".as_ptr())?;
             let wt_get = GetProcAddress(module, b"WTGetW\0".as_ptr());
+            let wt_set = GetProcAddress(module, c"WTSetW".as_ptr().cast::<u8>());
             let wt_close = GetProcAddress(module, b"WTClose\0".as_ptr())?;
             let wt_packets_get = GetProcAddress(module, b"WTPacketsGet\0".as_ptr())?;
             let wt_overlap = GetProcAddress(module, b"WTOverlap\0".as_ptr());
@@ -786,6 +1623,7 @@ mod win_impl {
                 wt_info: std::mem::transmute(wt_info),
                 wt_open: std::mem::transmute(wt_open),
                 wt_get: wt_get.map(|f| std::mem::transmute(f)),
+                wt_set: wt_set.map(|f| std::mem::transmute(f)),
                 wt_close: std::mem::transmute(wt_close),
                 wt_packets_get: std::mem::transmute(wt_packets_get),
                 wt_overlap: wt_overlap.map(|f| std::mem::transmute(f)),
@@ -1003,6 +1841,7 @@ mod win_impl {
     /// Thread-local scratch buffers & per-`sourceDevice` `GetPointerDeviceRects` cache
     /// reused across every `WM_POINTER*` message (zero per-message heap allocations!).
     struct WinInkTlsScratch {
+        seen_display_gen: u64,
         device_rects_cache: Vec<(isize, Option<PointerDeviceRects>)>,
         ring_samples: Vec<ink_engine::NativeInputSample>,
         forward_js: Vec<TabletSample>,
@@ -1010,6 +1849,11 @@ mod win_impl {
 
     impl WinInkTlsScratch {
         fn resolve_device_rects(&mut self, source_device: HANDLE) -> Option<PointerDeviceRects> {
+            let gen = DISPLAY_METRICS_GEN.load(Ordering::Acquire);
+            if self.seen_display_gen != gen {
+                self.device_rects_cache.clear();
+                self.seen_display_gen = gen;
+            }
             let key = source_device as isize;
             if key == 0 {
                 return None;
@@ -1031,6 +1875,7 @@ mod win_impl {
     thread_local! {
         static WININK_SCRATCH: std::cell::RefCell<WinInkTlsScratch> = const {
             std::cell::RefCell::new(WinInkTlsScratch {
+                seen_display_gen: 0,
                 device_rects_cache: Vec::new(),
                 ring_samples: Vec::new(),
                 forward_js: Vec::new(),
@@ -1076,9 +1921,11 @@ mod win_impl {
     static WINTAB_MSG_HWND: AtomicIsize = AtomicIsize::new(0);
     static WINTAB_FOCUS_SUBCLASS_HWND: AtomicIsize = AtomicIsize::new(0);
     static LAST_WINTAB_PACKET_MS_BITS: AtomicU64 = AtomicU64::new(0);
+    static LAST_WIN32_INK_PACKET_MS_BITS: AtomicU64 = AtomicU64::new(0);
     static LAST_STYLUS_ACTIVITY_MS_BITS: AtomicU64 = AtomicU64::new(0);
     static STYLUS_IN_CONTACT: AtomicBool = AtomicBool::new(false);
     static WINTAB_IN_PROXIMITY: AtomicBool = AtomicBool::new(false);
+    static DISPLAY_METRICS_GEN: AtomicU64 = AtomicU64::new(0);
     static WINTAB_THREAD: LazyLock<Mutex<Option<JoinHandle<()>>>> =
         LazyLock::new(|| Mutex::new(None));
 
@@ -1097,6 +1944,11 @@ mod win_impl {
         hit_test: Option<ink_engine::SharedHitTest>,
         native_stroke_owned: bool,
         was_hovering_canvas: bool,
+        webview_cadence: PacketCadenceEstimator,
+        webview_last_ts_ms: f64,
+        webview_last_dom_ts_ms: f64,
+        webview_last_contact_phys: Option<(f32, f32)>,
+        webview_stroke_active: bool,
     }
 
     static WININK_ENGINE_SHARED: LazyLock<parking_lot::Mutex<WinInkEngineShared>> =
@@ -1106,6 +1958,11 @@ mod win_impl {
                 hit_test: None,
                 native_stroke_owned: false,
                 was_hovering_canvas: false,
+                webview_cadence: PacketCadenceEstimator::default(),
+                webview_last_ts_ms: 0.0,
+                webview_last_dom_ts_ms: 0.0,
+                webview_last_contact_phys: None,
+                webview_stroke_active: false,
             })
         });
 
@@ -1126,6 +1983,11 @@ mod win_impl {
             ink_eng.hit_test = Some(hit_test);
             ink_eng.native_stroke_owned = false;
             ink_eng.was_hovering_canvas = false;
+            ink_eng.webview_cadence.reset();
+            ink_eng.webview_last_ts_ms = 0.0;
+            ink_eng.webview_last_dom_ts_ms = 0.0;
+            ink_eng.webview_last_contact_phys = None;
+            ink_eng.webview_stroke_active = false;
         }
         WINTAB_RING_PENDING.store(true, Ordering::Release);
         ENGINE_ATTACHED.store(true, Ordering::Release);
@@ -1146,7 +2008,157 @@ mod win_impl {
             ink_eng.hit_test = None;
             ink_eng.native_stroke_owned = false;
             ink_eng.was_hovering_canvas = false;
+            ink_eng.webview_cadence.reset();
+            ink_eng.webview_last_ts_ms = 0.0;
+            ink_eng.webview_last_dom_ts_ms = 0.0;
+            ink_eng.webview_last_contact_phys = None;
+            ink_eng.webview_stroke_active = false;
         }
+    }
+
+    /// Accepts WebView2 DOM `PointerEvent` pen samples as a live fallback into the DX12
+    /// `ink-engine` SPSC ring ONLY when neither WinTab nor same-process Win32 `WM_POINTER*`
+    /// is actively delivering on-canvas pen packets. Returns `true` if accepted, `false` if a
+    /// native hardware tablet pipeline already owns stylus delivery.
+    pub fn push_webview_pen_samples(samples: &[WebviewPenSample]) -> bool {
+        if !ENGINE_ATTACHED.load(Ordering::Acquire) {
+            return false;
+        }
+        let now_ms = qpc_now_ms();
+        if WINTAB_RUNNING.load(Ordering::Relaxed) {
+            let wt_prox = WINTAB_IN_PROXIMITY.load(Ordering::Acquire);
+            let last_wt_bits = LAST_WINTAB_PACKET_MS_BITS.load(Ordering::Relaxed);
+            let wt_recent =
+                last_wt_bits != 0 && (now_ms - f64::from_bits(last_wt_bits)) < 2500.0;
+            if wt_prox || wt_recent {
+                return false;
+            }
+        }
+        let last_win32_ink_bits = LAST_WIN32_INK_PACKET_MS_BITS.load(Ordering::Relaxed);
+        if last_win32_ink_bits != 0 && (now_ms - f64::from_bits(last_win32_ink_bits)) < 1000.0 {
+            return false;
+        }
+        if samples.is_empty() {
+            return true;
+        }
+
+        let mod_bits = unsafe { query_modifier_bits() };
+        let dom_ts: Vec<f64> = samples.iter().map(|s| s.timestamp_ms).collect();
+
+        let mut eng_guard = WININK_ENGINE_SHARED.lock();
+        let eng = &mut *eng_guard;
+        if eng.tx.is_none() {
+            return false;
+        }
+
+        let last_qpc = eng.webview_last_ts_ms;
+        let last_dom = eng.webview_last_dom_ts_ms;
+        let timestamps = assign_webview_burst_timestamps(
+            &dom_ts,
+            now_ms,
+            last_qpc,
+            last_dom,
+            &mut eng.webview_cadence,
+        );
+        if let Some(&final_ts) = timestamps.last() {
+            eng.webview_last_ts_ms = final_ts;
+        }
+        if let Some(last_valid_dom) = dom_ts.iter().rev().copied().find(|t| t.is_finite()) {
+            eng.webview_last_dom_ts_ms = last_valid_dom;
+        }
+
+        let mut batch = Vec::with_capacity(samples.len());
+        let mut last_phase: Option<u8> = None;
+
+        for (idx, s) in samples.iter().enumerate() {
+            if !s.phys_x.is_finite() || !s.phys_y.is_finite() {
+                continue;
+            }
+            let phase = s.phase.min(4);
+            let (emit_x, emit_y) = if phase == 1 || phase == 2 {
+                eng.webview_last_contact_phys = Some((s.phys_x, s.phys_y));
+                eng.webview_stroke_active = true;
+                (s.phys_x, s.phys_y)
+            } else if phase == 3 {
+                eng.webview_stroke_active = false;
+                eng.webview_last_contact_phys
+                    .take()
+                    .unwrap_or((s.phys_x, s.phys_y))
+            } else {
+                if phase == 4 {
+                    eng.webview_stroke_active = false;
+                    eng.webview_last_contact_phys = None;
+                }
+                (s.phys_x, s.phys_y)
+            };
+
+            let pressure = if phase == 1 || phase == 2 {
+                if s.pressure.is_finite() && s.pressure > 0.0 {
+                    s.pressure.clamp(0.006, 1.0)
+                } else {
+                    0.006
+                }
+            } else {
+                0.0
+            };
+            let tilt_x = if s.tilt_x.is_finite() {
+                s.tilt_x.clamp(-90.0, 90.0)
+            } else {
+                0.0
+            };
+            let tilt_y = if s.tilt_y.is_finite() {
+                s.tilt_y.clamp(-90.0, 90.0)
+            } else {
+                0.0
+            };
+            let twist = if s.twist.is_finite() {
+                s.twist.rem_euclid(360.0)
+            } else {
+                0.0
+            };
+            let buttons = decode_webview_pen_buttons(phase, s.is_eraser)
+                | mod_bits
+                | decode_webview_pen_modifiers(s);
+            let ns = ink_engine::NativeInputSample {
+                phys_x: emit_x,
+                phys_y: emit_y,
+                pressure,
+                tilt_x,
+                tilt_y,
+                twist,
+                timestamp_ms: timestamps[idx],
+                buttons,
+                phase,
+                backend: 2,
+            };
+
+            let (ring_opt, _owned) = route_and_filter_native_sample(
+                ns,
+                eng.hit_test.as_ref(),
+                &mut eng.native_stroke_owned,
+                &mut eng.was_hovering_canvas,
+            );
+            if let Some(filtered) = ring_opt {
+                batch.push(filtered);
+            }
+            last_phase = Some(phase);
+        }
+
+        if let Some(lp) = last_phase {
+            if lp == 4 {
+                LAST_STYLUS_ACTIVITY_MS_BITS.store(0, Ordering::Relaxed);
+            } else {
+                LAST_STYLUS_ACTIVITY_MS_BITS.store(now_ms.to_bits(), Ordering::Relaxed);
+            }
+            STYLUS_IN_CONTACT.store(eng.webview_stroke_active, Ordering::Release);
+        }
+
+        if !batch.is_empty() {
+            if let Some(tx) = eng.tx.as_mut() {
+                tx.push_batch(&batch);
+            }
+        }
+        true
     }
 
     #[inline]
@@ -1160,6 +2172,7 @@ mod win_impl {
     }
 
     #[inline]
+    #[allow(dead_code)]
     pub fn last_wintab_activity_ms() -> f64 {
         if !WINTAB_IN_PROXIMITY.load(Ordering::Acquire) {
             return 0.0;
@@ -1175,6 +2188,67 @@ mod win_impl {
     #[inline]
     pub fn is_stylus_in_contact() -> bool {
         STYLUS_IN_CONTACT.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn is_wintab_in_proximity() -> bool {
+        WINTAB_IN_PROXIMITY.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn is_wintab_feeding_hover_recently() -> bool {
+        if !WINTAB_IN_PROXIMITY.load(Ordering::Acquire) {
+            return false;
+        }
+        let bits = LAST_WINTAB_PACKET_MS_BITS.load(Ordering::Relaxed);
+        bits != 0 && (qpc_now_ms() - f64::from_bits(bits)) < 100.0
+    }
+
+    /// Returns `true` when WinTab has the stylus actively in proximity (even if hovering
+    /// stationary for > 100 ms before touching down) or delivered a packet very recently.
+    /// Prevents `WH_MOUSE_LL` from racing WinTab `CXO_SYSTEM` clicks and emitting 100%-pressure
+    /// `MouseDraw` strokes.
+    #[inline]
+    pub fn is_wintab_in_proximity_recently() -> bool {
+        let bits = LAST_WINTAB_PACKET_MS_BITS.load(Ordering::Relaxed);
+        if bits == 0 {
+            return false;
+        }
+        let age = qpc_now_ms() - f64::from_bits(bits);
+        if WINTAB_IN_PROXIMITY.load(Ordering::Acquire) {
+            age < 1500.0
+        } else {
+            age < 150.0
+        }
+    }
+
+    /// Returns `true` when any stylus backend (WinTab, Win32 Windows Ink, or WebView2 pen bridge)
+    /// reported hover or contact within `window_ms`. Used by `WH_MOUSE_LL` to suppress tablet
+    /// driver-synthesized `WM_LBUTTONDOWN` clicks (`dwExtraInfo == 0`) from hijacking a pen stroke
+    /// into a 100%-pressure `MouseDraw` before async pen IPC or `WT_PACKET` arrives.
+    #[inline]
+    pub fn is_stylus_recently_active(window_ms: f64) -> bool {
+        let bits = LAST_STYLUS_ACTIVITY_MS_BITS.load(Ordering::Relaxed);
+        bits != 0 && (qpc_now_ms() - f64::from_bits(bits)) < window_ms
+    }
+
+    #[inline]
+    pub fn is_native_win32_ink_active_recently() -> bool {
+        let bits = LAST_WIN32_INK_PACKET_MS_BITS.load(Ordering::Relaxed);
+        bits != 0 && (qpc_now_ms() - f64::from_bits(bits)) < 100.0
+    }
+
+    /// Notifies both Windows Ink (`GetPointerDeviceRects` cache) and WinTab (virtual screen
+    /// bounds `SM_XVIRTUALSCREEN..SM_CYVIRTUALSCREEN` + `WintabCoordMapper`) that monitor
+    /// layout or DPI changed (`WM_DISPLAYCHANGE` / `WM_DPICHANGED`).
+    pub fn notify_display_metrics_changed() {
+        DISPLAY_METRICS_GEN.fetch_add(1, Ordering::AcqRel);
+        let wt_hwnd = WINTAB_MSG_HWND.load(Ordering::Acquire);
+        if wt_hwnd != 0 {
+            unsafe {
+                PostMessageW(wt_hwnd as HWND, WM_APP_WINTAB_DISPLAY_CHANGE, 0, 0);
+            }
+        }
     }
 
     fn take_wintab_engine_binding() -> (
@@ -1242,6 +2316,7 @@ mod win_impl {
             }
             let main_hwnd = dw_ref_data as HWND;
             if msg == WM_DISPLAYCHANGE || msg == WM_DPICHANGED {
+                notify_display_metrics_changed();
                 WININK_SCRATCH.with(|cell| {
                     cell.borrow_mut().device_rects_cache.clear();
                 });
@@ -1261,51 +2336,57 @@ mod win_impl {
                     || (msg == WM_ACTIVATEAPP && wparam == 0))
             {
                 STYLUS_IN_CONTACT.store(false, Ordering::Release);
-                let had_active = INK_DEDUP
+                let forced_end = INK_DEDUP
                     .lock()
-                    .map(|mut dedup| dedup.force_end_all_active())
-                    .unwrap_or(false);
-                if had_active {
-                    let ts = qpc_now_ms();
-                    let was_native = {
-                        let mut eng_guard = WININK_ENGINE_SHARED.lock();
-                        let eng = &mut *eng_guard;
-                        let need_end = eng.native_stroke_owned || eng.was_hovering_canvas;
-                        if need_end {
-                            if let Some(tx) = eng.tx.as_mut() {
-                                tx.push(ink_engine::NativeInputSample {
-                                    phys_x: 0.0,
-                                    phys_y: 0.0,
-                                    pressure: 0.0,
-                                    tilt_x: 0.0,
-                                    tilt_y: 0.0,
-                                    twist: 0.0,
-                                    timestamp_ms: ts,
-                                    buttons: 0,
-                                    phase: 3,
-                                    backend: 2,
-                                });
-                            }
+                    .ok()
+                    .and_then(|mut dedup| dedup.force_end_all_active_with_anchor());
+                let ts = qpc_now_ms();
+                let (was_native, fallback_anchor) = {
+                    let mut eng_guard = WININK_ENGINE_SHARED.lock();
+                    let eng = &mut *eng_guard;
+                    let has_active_contact =
+                        forced_end.is_some() || eng.native_stroke_owned || eng.webview_stroke_active;
+                    let anchor = forced_end
+                        .flatten()
+                        .or(eng.webview_last_contact_phys)
+                        .unwrap_or((0.0, 0.0));
+                    if has_active_contact || eng.was_hovering_canvas {
+                        if let Some(tx) = eng.tx.as_mut() {
+                            tx.push(ink_engine::NativeInputSample {
+                                phys_x: anchor.0,
+                                phys_y: anchor.1,
+                                pressure: 0.0,
+                                tilt_x: 0.0,
+                                tilt_y: 0.0,
+                                twist: 0.0,
+                                timestamp_ms: ts,
+                                buttons: 0,
+                                phase: if has_active_contact { 3 } else { 4 },
+                                backend: 2,
+                            });
                         }
-                        let owned = eng.native_stroke_owned;
-                        eng.native_stroke_owned = false;
-                        eng.was_hovering_canvas = false;
-                        owned
-                    };
-                    if !was_native {
-                        send_samples(&[TabletSample {
-                            client_x: 0.0,
-                            client_y: 0.0,
-                            pressure: 0.0,
-                            tilt_x: 0.0,
-                            tilt_y: 0.0,
-                            twist: 0.0,
-                            timestamp_ms: ts,
-                            buttons: 0,
-                            phase: 3,
-                            backend: 2,
-                        }]);
                     }
+                    let owned = eng.native_stroke_owned || eng.webview_stroke_active;
+                    eng.native_stroke_owned = false;
+                    eng.was_hovering_canvas = false;
+                    eng.webview_stroke_active = false;
+                    eng.webview_last_contact_phys = None;
+                    (owned, anchor)
+                };
+                if forced_end.is_some() && !was_native {
+                    let coord_xform = WindowCoordTransform::for_hwnd(main_hwnd);
+                    send_samples(&[TabletSample {
+                        client_x: (fallback_anchor.0 as f64 * coord_xform.inv_scale) as f32,
+                        client_y: (fallback_anchor.1 as f64 * coord_xform.inv_scale) as f32,
+                        pressure: 0.0,
+                        tilt_x: 0.0,
+                        tilt_y: 0.0,
+                        twist: 0.0,
+                        timestamp_ms: ts,
+                        buttons: 0,
+                        phase: 3,
+                        backend: 2,
+                    }]);
                 }
                 return;
             }
@@ -1390,11 +2471,15 @@ mod win_impl {
                                 );
 
                                 // Fallback span when hardware PerformanceCount is unavailable
+                                let cadence_step = dedup
+                                    .pointer_cadence_mut(pointer_id)
+                                    .map(|c| c.median_ms())
+                                    .unwrap_or(PacketCadenceEstimator::DEFAULT_CADENCE_MS);
                                 let fallback_span = if prev_ts_ms > 0.0 && ts_now > prev_ts_ms + 0.5
                                 {
                                     (ts_now - prev_ts_ms).min(40.0)
                                 } else {
-                                    (n as f64) * 4.0
+                                    (n as f64) * cadence_step
                                 };
                                 let fallback_start = ts_now - fallback_span;
 
@@ -1455,15 +2540,50 @@ mod win_impl {
                                         &mut emitted_down,
                                     );
 
-                                    let pressure = if (info.penMask & PEN_MASK_PRESSURE) != 0 {
-                                        let p = (info.pressure as f32 / 1024.0).clamp(0.0, 1.0);
-                                        if in_contact { p.max(0.006) } else { p }
-                                    } else if in_contact {
-                                        // Never fabricate a fake 0.5 pressure spike on initial WM_POINTERDOWN
-                                        // before the pen digitizer populates PEN_MASK_PRESSURE.
-                                        if sample_phase == 1 { 0.006 } else { 0.5 }
+                                    // Record exact last in-contact coordinates and anchor pen-up (phase 3)
+                                    // there so post-lift hover recoil never injects a hook at stroke end.
+                                    let (emit_phys_x, emit_phys_y) =
+                                        if sample_phase == 1 || sample_phase == 2 {
+                                            dedup.update_contact_anchor(pointer_id, (phys_x, phys_y));
+                                            (phys_x, phys_y)
+                                        } else if sample_phase == 3 {
+                                            dedup
+                                                .take_contact_anchor(pointer_id)
+                                                .unwrap_or((phys_x, phys_y))
+                                        } else {
+                                            (phys_x, phys_y)
+                                        };
+
+                                    let has_pressure_mask =
+                                        (info.penMask & PEN_MASK_PRESSURE) != 0;
+                                    let max_ink_p = if has_pressure_mask {
+                                        dedup.mark_device_reported_pressure();
+                                        dedup.observe_raw_pressure(info.pressure)
                                     } else {
-                                        0.0
+                                        dedup.max_pressure()
+                                    };
+                                    let dev_has_pressure = dedup.device_reported_pressure();
+                                    let pressure = if let Some(last_p) =
+                                        dedup.pointer_last_pressure_mut(pointer_id)
+                                    {
+                                        resolve_ink_pressure_with_max(
+                                            has_pressure_mask,
+                                            info.pressure,
+                                            max_ink_p,
+                                            in_contact,
+                                            last_p,
+                                            dev_has_pressure,
+                                        )
+                                    } else {
+                                        let mut tmp = None;
+                                        resolve_ink_pressure_with_max(
+                                            has_pressure_mask,
+                                            info.pressure,
+                                            max_ink_p,
+                                            in_contact,
+                                            &mut tmp,
+                                            dev_has_pressure,
+                                        )
                                     };
 
                                     let tilt_x = if (info.penMask & PEN_MASK_TILT_X) != 0 {
@@ -1488,14 +2608,25 @@ mod win_impl {
                                     {
                                         buttons |= 1;
                                     }
-                                    if (info.penFlags & PEN_FLAG_BARREL) != 0
-                                        || (pinfo.pointerFlags & POINTER_FLAG_SECONDBUTTON) != 0
-                                    {
+                                    // Use strictly the dedicated Win32 `PEN_FLAG_BARREL` flag (never
+                                    // raw `POINTER_FLAG_SECONDBUTTON`, which some tablet drivers assert
+                                    // spuriously alongside tip contact).
+                                    if (info.penFlags & PEN_FLAG_BARREL) != 0 {
                                         buttons |= 2;
                                     }
                                     if (info.penFlags & (PEN_FLAG_ERASER | PEN_FLAG_INVERTED)) != 0
                                     {
                                         buttons |= 8;
+                                    }
+                                    #[cfg(debug_assertions)]
+                                    if sample_phase == 1 {
+                                        static WININK_LOGGED: AtomicBool = AtomicBool::new(false);
+                                        if !WININK_LOGGED.swap(true, Ordering::Relaxed) {
+                                            eprintln!(
+                                                "[ink-tablet] winink first contact: penFlags=0x{:X} pointerFlags=0x{:X} buttons=0x{:X} mod=0x{:X} pressure={:.3}",
+                                                info.penFlags, pinfo.pointerFlags, buttons, mod_bits, pressure
+                                            );
+                                        }
                                     }
 
                                     let raw_sample_ts = if pinfo.PerformanceCount > 0 {
@@ -1507,15 +2638,26 @@ mod win_impl {
                                     let sample_ts = if running_ts > 0.0
                                         && raw_sample_ts < running_ts + 0.25
                                     {
-                                        running_ts + 0.5
+                                        let step = dedup
+                                            .pointer_cadence_mut(pointer_id)
+                                            .map(|c| c.median_ms())
+                                            .unwrap_or(PacketCadenceEstimator::DEFAULT_CADENCE_MS);
+                                        running_ts + step
                                     } else {
+                                        if running_ts > 0.0 {
+                                            if let Some(cadence) =
+                                                dedup.pointer_cadence_mut(pointer_id)
+                                            {
+                                                cadence.record_interval(raw_sample_ts - running_ts);
+                                            }
+                                        }
                                         raw_sample_ts
                                     };
                                     running_ts = sample_ts;
 
                                     scratch.ring_samples.push(ink_engine::NativeInputSample {
-                                        phys_x,
-                                        phys_y,
+                                        phys_x: emit_phys_x,
+                                        phys_y: emit_phys_y,
                                         pressure,
                                         tilt_x,
                                         tilt_y,
@@ -1561,6 +2703,17 @@ mod win_impl {
                                             (None, false)
                                         };
                                         if let Some(filtered) = ring_opt {
+                                            // Only mark same-process Win32 Ink as owning stylus
+                                            // delivery on genuine IN-CONTACT packets (phase 1 or 2).
+                                            // Hover/enter (`phase == 0`) on `main_hwnd` must NEVER
+                                            // lock out the WebView2 pen bridge for cross-process
+                                            // `Chrome_RenderWidgetHostHWND` strokes!
+                                            if owned_by_engine
+                                                && (filtered.phase == 1 || filtered.phase == 2)
+                                            {
+                                                LAST_WIN32_INK_PACKET_MS_BITS
+                                                    .store(ts_now.to_bits(), Ordering::Relaxed);
+                                            }
                                             scratch.ring_samples[write_idx] = filtered;
                                             write_idx += 1;
                                         }
@@ -1675,6 +2828,12 @@ mod win_impl {
         if let Ok(mut dedup) = INK_DEDUP.lock() {
             dedup.reset();
         }
+        LAST_WIN32_INK_PACKET_MS_BITS.store(0, Ordering::Relaxed);
+        {
+            let mut ink_eng = WININK_ENGINE_SHARED.lock();
+            ink_eng.webview_stroke_active = false;
+            ink_eng.webview_last_contact_phys = None;
+        }
     }
 
     // --- WinTab dedicated high-priority message-window thread ---
@@ -1684,10 +2843,15 @@ mod win_impl {
         lib: WintabLib,
         hctx: HCTX,
         main_hwnd: HWND,
+        min_pressure: u32,
         max_pressure: u32,
+        pkt_mode: u32,
+        pkt_layout: WintabPacketLayout,
         az_max: i32,
         alt_max: i32,
         twist_max: i32,
+        #[cfg(debug_assertions)]
+        logged_first_contact: bool,
         out_org_x: i32,
         out_org_y: i32,
         out_ext_x: i32,
@@ -1698,6 +2862,8 @@ mod win_impl {
         sys_ext_y: i32,
         coord_mapper: WintabCoordMapper,
         contact: WintabContactState,
+        cadence: PacketCadenceEstimator,
+        lift_timer_armed: bool,
         last_contact_phys: (f32, f32),
         last_contact_css: (f32, f32),
         has_contact_pos: bool,
@@ -1707,7 +2873,10 @@ mod win_impl {
         hit_test: Option<ink_engine::SharedHitTest>,
         native_stroke_owned: bool,
         was_hovering_canvas: bool,
-        scratch_pkts: Vec<WtPacket>,
+        scratch_raw_words: Vec<u64>,
+        scratch_pkts: Vec<DecodedWtPacket>,
+        scratch_pk_times: Vec<u32>,
+        scratch_timestamps: Vec<f64>,
         scratch_ring_samples: Vec<ink_engine::NativeInputSample>,
         scratch_forward_js: Vec<TabletSample>,
     }
@@ -1733,6 +2902,10 @@ mod win_impl {
                     Ordering::SeqCst,
                     Ordering::SeqCst,
                 );
+                return;
+            }
+            if msg == WM_DISPLAYCHANGE || msg == WM_DPICHANGED {
+                notify_display_metrics_changed();
                 return;
             }
             let should_raise = match msg {
@@ -1812,6 +2985,116 @@ mod win_impl {
                     }
                     rt.was_foreground = true;
                 });
+            } else if msg == WM_APP_WINTAB_DISPLAY_CHANGE {
+                WT_RT.with(|cell| {
+                    let mut borrow = cell.borrow_mut();
+                    let Some(rt) = borrow.as_mut() else { return };
+                    let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+                    let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+                    let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+                    let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+                    rt.sys_org_x = vx;
+                    rt.sys_org_y = vy;
+                    rt.sys_ext_x = vw;
+                    rt.sys_ext_y = vh;
+                    if let (Some(wt_get), Some(wt_set)) = (rt.lib.wt_get, rt.lib.wt_set) {
+                        let mut lc: LogContextW = std::mem::zeroed();
+                        if wt_get(rt.hctx, &mut lc) != 0 {
+                            lc.lc_out_org_x = 0;
+                            lc.lc_out_org_y = 0;
+                            lc.lc_out_ext_x = vw.saturating_mul(WINTAB_SUBPIXEL_SCALE);
+                            lc.lc_out_ext_y = (-vh).saturating_mul(WINTAB_SUBPIXEL_SCALE);
+                            lc.lc_sys_org_x = vx;
+                            lc.lc_sys_org_y = vy;
+                            lc.lc_sys_ext_x = vw;
+                            lc.lc_sys_ext_y = vh;
+                            let _ = wt_set(rt.hctx, &mut lc);
+                            let mut active_lc: LogContextW = std::mem::zeroed();
+                            if wt_get(rt.hctx, &mut active_lc) != 0 {
+                                rt.out_org_x = active_lc.lc_out_org_x;
+                                rt.out_org_y = active_lc.lc_out_org_y;
+                                rt.out_ext_x = active_lc.lc_out_ext_x;
+                                rt.out_ext_y = active_lc.lc_out_ext_y;
+                                rt.sys_org_x = active_lc.lc_sys_org_x;
+                                rt.sys_org_y = active_lc.lc_sys_org_y;
+                                rt.sys_ext_x = active_lc.lc_sys_ext_x;
+                                rt.sys_ext_y = active_lc.lc_sys_ext_y;
+                            }
+                        }
+                    }
+                    rt.coord_mapper.reset();
+                });
+            } else if msg == WM_TIMER && wparam == WINTAB_LIFT_TIMER_ID {
+                WT_RT.with(|cell| {
+                    let mut borrow = cell.borrow_mut();
+                    let Some(rt) = borrow.as_mut() else { return };
+                    let now_ms = qpc_now_ms();
+                    if let Some((phase, pressure, eff_tip_down)) = rt.contact.poll_timeout(now_ms) {
+                        if rt.lift_timer_armed {
+                            KillTimer(hwnd, WINTAB_LIFT_TIMER_ID);
+                            rt.lift_timer_armed = false;
+                        }
+                        STYLUS_IN_CONTACT.store(eff_tip_down, Ordering::Release);
+                        let (ax, ay) = if rt.has_contact_pos {
+                            rt.has_contact_pos = false;
+                            rt.last_contact_phys
+                        } else {
+                            (0.0, 0.0)
+                        };
+                        let (cx, cy) = rt.last_contact_css;
+                        let sample_ts = if rt.last_ts_ms > 0.0 && now_ms < rt.last_ts_ms + 0.25 {
+                            rt.last_ts_ms + rt.cadence.median_ms()
+                        } else {
+                            now_ms
+                        };
+                        rt.last_ts_ms = sample_ts;
+                        let ns = ink_engine::NativeInputSample {
+                            phys_x: ax,
+                            phys_y: ay,
+                            pressure,
+                            tilt_x: 0.0,
+                            tilt_y: 0.0,
+                            twist: 0.0,
+                            timestamp_ms: sample_ts,
+                            buttons: 0,
+                            phase,
+                            backend: 1,
+                        };
+                        let has_engine = rt.engine_tx.is_some();
+                        let (ring_opt, owned_by_engine) = if has_engine {
+                            route_and_filter_native_sample(
+                                ns,
+                                rt.hit_test.as_ref(),
+                                &mut rt.native_stroke_owned,
+                                &mut rt.was_hovering_canvas,
+                            )
+                        } else {
+                            (None, false)
+                        };
+                        if let Some(filtered) = ring_opt {
+                            if let Some(tx) = rt.engine_tx.as_mut() {
+                                tx.push(filtered);
+                            }
+                        }
+                        if HAS_JS_SINK.load(Ordering::Relaxed) && !owned_by_engine {
+                            send_samples(&[TabletSample {
+                                client_x: cx,
+                                client_y: cy,
+                                pressure,
+                                tilt_x: 0.0,
+                                tilt_y: 0.0,
+                                twist: 0.0,
+                                timestamp_ms: sample_ts,
+                                buttons: 0,
+                                phase,
+                                backend: 1,
+                            }]);
+                        }
+                    } else if !rt.contact.is_debouncing_lift() && rt.lift_timer_armed {
+                        KillTimer(hwnd, WINTAB_LIFT_TIMER_ID);
+                        rt.lift_timer_armed = false;
+                    }
+                });
             } else if msg == WM_APP_WINTAB_BLUR {
                 STYLUS_IN_CONTACT.store(false, Ordering::Release);
                 WINTAB_IN_PROXIMITY.store(false, Ordering::Release);
@@ -1819,17 +3102,28 @@ mod win_impl {
                     let mut borrow = cell.borrow_mut();
                     let Some(rt) = borrow.as_mut() else { return };
                     rt.was_foreground = false;
+                    if rt.lift_timer_armed {
+                        KillTimer(hwnd, WINTAB_LIFT_TIMER_ID);
+                        rt.lift_timer_armed = false;
+                    }
                     if rt.contact.was_down {
                         rt.contact.reset();
                         let ts = qpc_now_ms();
+                        let (ax, ay) = if rt.has_contact_pos {
+                            rt.has_contact_pos = false;
+                            rt.last_contact_phys
+                        } else {
+                            (0.0, 0.0)
+                        };
+                        let (cx, cy) = rt.last_contact_css;
                         let was_native = rt.native_stroke_owned;
                         rt.native_stroke_owned = false;
                         rt.was_hovering_canvas = false;
                         if was_native {
                             if let Some(tx) = rt.engine_tx.as_mut() {
                                 tx.push(ink_engine::NativeInputSample {
-                                    phys_x: 0.0,
-                                    phys_y: 0.0,
+                                    phys_x: ax,
+                                    phys_y: ay,
                                     pressure: 0.0,
                                     tilt_x: 0.0,
                                     tilt_y: 0.0,
@@ -1842,8 +3136,8 @@ mod win_impl {
                             }
                         } else {
                             send_samples(&[TabletSample {
-                                client_x: 0.0,
-                                client_y: 0.0,
+                                client_x: cx,
+                                client_y: cy,
                                 pressure: 0.0,
                                 tilt_x: 0.0,
                                 tilt_y: 0.0,
@@ -1893,7 +3187,9 @@ mod win_impl {
 
                     // Only assert WinTab Z-order overlap when foreground transitions to our window
                     // (avoid calling WTOverlap at 250Hz inside every WT_PACKET, which stalls some drivers)
-                    let is_fg = GetForegroundWindow() == rt.main_hwnd;
+                    let fg = GetForegroundWindow();
+                    let is_fg = fg == rt.main_hwnd
+                        || (!fg.is_null() && GetAncestor(fg, GA_ROOT) == rt.main_hwnd);
                     if is_fg && !rt.was_foreground {
                         if let Some(overlap) = rt.lib.wt_overlap {
                             overlap(rt.hctx, 1);
@@ -1901,18 +3197,39 @@ mod win_impl {
                     }
                     rt.was_foreground = is_fg;
 
-                    // Drain full WinTab queue (up to 4 x 64 = 256 packets) so a 128-packet queue
-                    // is never half-drained under load.
+                    // Drain full WinTab queue (up to 4 x 64 = 256 packets) into an 8-byte-aligned
+                    // dynamic packet buffer matching `rt.pkt_layout.stride`, so both tilt-capable
+                    // and non-tilt tablets decode cleanly without stack struct mismatch.
                     rt.scratch_pkts.clear();
-                    let mut buf: [WtPacket; 64] = std::mem::zeroed();
+                    let stride = rt.pkt_layout.stride;
+                    const MAX_BATCH: usize = 64;
+                    let needed_words = (stride * MAX_BATCH).div_ceil(std::mem::size_of::<u64>());
+                    if rt.scratch_raw_words.len() < needed_words {
+                        rt.scratch_raw_words.resize(needed_words, 0);
+                    }
                     for _ in 0..4 {
-                        let n = (rt.lib.wt_packets_get)(rt.hctx, 64, buf.as_mut_ptr() as *mut c_void);
+                        let n = (rt.lib.wt_packets_get)(
+                            rt.hctx,
+                            MAX_BATCH as i32,
+                            rt.scratch_raw_words.as_mut_ptr() as *mut c_void,
+                        );
                         if n <= 0 {
                             break;
                         }
-                        let got = (n as usize).min(buf.len());
-                        rt.scratch_pkts.extend_from_slice(&buf[..got]);
-                        if got < buf.len() {
+                        let got = (n as usize).min(MAX_BATCH);
+                        let raw_bytes = std::slice::from_raw_parts(
+                            rt.scratch_raw_words.as_ptr() as *const u8,
+                            got * stride,
+                        );
+                        for i in 0..got {
+                            if let Some(decoded) = rt
+                                .pkt_layout
+                                .decode_packet(&raw_bytes[i * stride..(i + 1) * stride])
+                            {
+                                rt.scratch_pkts.push(decoded);
+                            }
+                        }
+                        if got < MAX_BATCH {
                             break;
                         }
                     }
@@ -1926,14 +3243,24 @@ mod win_impl {
                     if !is_fg {
                         STYLUS_IN_CONTACT.store(false, Ordering::Release);
                         WINTAB_IN_PROXIMITY.store(false, Ordering::Release);
+                        if rt.lift_timer_armed {
+                            KillTimer(hwnd, WINTAB_LIFT_TIMER_ID);
+                            rt.lift_timer_armed = false;
+                        }
                         if rt.contact.was_down {
                             rt.contact.reset();
                             let ts = qpc_now_ms();
+                            let (ax, ay) = if rt.has_contact_pos {
+                                rt.has_contact_pos = false;
+                                rt.last_contact_phys
+                            } else {
+                                (0.0, 0.0)
+                            };
                             if rt.native_stroke_owned {
                                 if let Some(tx) = rt.engine_tx.as_mut() {
                                     tx.push(ink_engine::NativeInputSample {
-                                        phys_x: 0.0,
-                                        phys_y: 0.0,
+                                        phys_x: ax,
+                                        phys_y: ay,
                                         pressure: 0.0,
                                         tilt_x: 0.0,
                                         tilt_y: 0.0,
@@ -1978,7 +3305,6 @@ mod win_impl {
 
                     rt.scratch_ring_samples.clear();
                     rt.scratch_forward_js.clear();
-                    let denom_p = (rt.max_pressure.max(1)) as f32;
 
                     let mut cur_pt = POINT { x: 0, y: 0 };
                     let cursor_pos = if GetCursorPos(&mut cur_pt) != 0 {
@@ -1987,45 +3313,52 @@ mod win_impl {
                         None
                     };
 
-                    // Pre-calibrate Y-axis orientation on newest packet (which aligns with GetCursorPos)
-                    // before mapping older packets in this burst.
-                    if rt.coord_mapper.locked_mode().is_none() {
-                        let newest = rt.scratch_pkts[count - 1];
-                        let _ = rt.coord_mapper.map_to_screen(
-                            newest.pk_x,
-                            newest.pk_y,
-                            rt.out_org_x,
-                            rt.out_org_y,
-                            rt.out_ext_x,
-                            rt.out_ext_y,
-                            rt.sys_org_x,
-                            rt.sys_org_y,
-                            rt.sys_ext_x,
-                            rt.sys_ext_y,
-                            cursor_pos,
-                        );
-                    }
+                    // Resolve ONE consistent Y-orientation mode across the ENTIRE packet burst
+                    // (eliminating the 48px center-screen recoil hook when strokes begin near
+                    // the vertical midpoint before orientation locks).
+                    let newest = rt.scratch_pkts[count - 1];
+                    let burst_y_mode = rt.coord_mapper.resolve_burst_mode(
+                        newest.pk_x,
+                        newest.pk_y,
+                        rt.out_org_x,
+                        rt.out_org_y,
+                        rt.out_ext_x,
+                        rt.out_ext_y,
+                        rt.sys_org_x,
+                        rt.sys_org_y,
+                        rt.sys_ext_x,
+                        rt.sys_ext_y,
+                        cursor_pos,
+                    );
 
-                    // Resolve true hardware packet timestamps from pk_time (with clean even interpolation fallback)
-                    let newest_pk_time = rt.scratch_pkts[count - 1].pk_time;
-                    let oldest_pk_time = rt.scratch_pkts[0].pk_time;
-                    let pk_span = newest_pk_time.wrapping_sub(oldest_pk_time);
-                    let has_valid_pk_span = count > 1 && pk_span > 0 && pk_span <= 200;
-                    let fallback_span = if rt.last_ts_ms > 0.0 && ts_now > rt.last_ts_ms + 0.5 {
-                        (ts_now - rt.last_ts_ms).min(40.0)
-                    } else {
-                        (count as f64) * 4.0
-                    };
-                    let fallback_start = ts_now - fallback_span;
+                    // Compute burst timestamps via rolling median hardware packet cadence
+                    // (eliminating `+0.5 ms` = 2000 Hz = 8x velocity spikes on integer pk_time ties).
+                    rt.scratch_pk_times.clear();
+                    rt.scratch_pk_times
+                        .extend(rt.scratch_pkts.iter().map(|p| p.pk_time));
+                    let prev_ts = rt.last_ts_ms;
+                    let mut cadence = rt.cadence;
+                    assign_wintab_burst_timestamps_into(
+                        &rt.scratch_pk_times,
+                        ts_now,
+                        prev_ts,
+                        &mut cadence,
+                        &mut rt.scratch_timestamps,
+                    );
+                    rt.cadence = cadence;
+                    if let Some(&final_ts) = rt.scratch_timestamps.last() {
+                        rt.last_ts_ms = final_ts;
+                    }
                     let has_engine = rt.engine_tx.is_some();
 
                     for idx in 0..count {
                         let pkt = rt.scratch_pkts[idx];
+                        let sample_ts = rt.scratch_timestamps[idx];
                         // Map WinTab high-res output space -> sub-pixel virtual screen -> physical + CSS client pixels.
-                        // Pass cursor_pos only for the newest packet in the burst so older history points
-                        // preserve exact sub-pixel positions while still guarding against driver quirks.
+                        // Every packet in the burst uses the exact same `burst_y_mode`.
                         let pkt_cursor = if idx + 1 == count { cursor_pos } else { None };
-                        let (sx, sy) = rt.coord_mapper.map_to_screen(
+                        let (sx, sy) = rt.coord_mapper.map_to_screen_with_mode(
+                            burst_y_mode,
                             pkt.pk_x,
                             pkt.pk_y,
                             rt.out_org_x,
@@ -2040,32 +3373,94 @@ mod win_impl {
                         );
                         let ((phys_x, phys_y), (cx, cy)) = coord_xform.map(sx, sy);
 
-                        let raw_pressure = (pkt.pk_normal_pressure as f32 / denom_p).clamp(0.0, 1.0);
-                        let (tilt_x, tilt_y, twist) = wintab_orientation_to_tilt(
-                            pkt.pk_orientation,
-                            rt.az_max,
-                            rt.alt_max,
-                            rt.twist_max,
-                        );
-
-                        let raw_sample_ts = if has_valid_pk_span {
-                            let age_ms = newest_pk_time.wrapping_sub(pkt.pk_time).min(200) as f64;
-                            ts_now - age_ms
-                        } else if count > 1 {
-                            fallback_start + fallback_span * ((idx + 1) as f64 / (count as f64))
+                        let tip_button_down = rt.pkt_layout.off_buttons.is_some()
+                            && (rt.pkt_mode & PK_BUTTONS) == 0
+                            && (pkt.pk_buttons & 1) != 0;
+                        let raw_pressure = if rt.pkt_layout.off_normal_pressure.is_some() {
+                            if pkt.pk_normal_pressure > rt.max_pressure {
+                                rt.max_pressure =
+                                    promote_pressure_ceiling(rt.max_pressure, pkt.pk_normal_pressure);
+                            }
+                            let span = rt.max_pressure.saturating_sub(rt.min_pressure).max(1) as f32;
+                            let shifted = pkt.pk_normal_pressure.saturating_sub(rt.min_pressure) as f32;
+                            (shifted / span).clamp(0.0, 1.0)
+                        } else if tip_button_down {
+                            0.5
                         } else {
-                            ts_now
+                            0.0
                         };
-                        let sample_ts = if rt.last_ts_ms > 0.0 && raw_sample_ts < rt.last_ts_ms + 0.25
-                        {
-                            rt.last_ts_ms + 0.5
+                        let (tilt_x, tilt_y, twist) = if rt.pkt_layout.off_orientation.is_some() {
+                            wintab_orientation_to_tilt(
+                                Orientation {
+                                    or_azimuth: pkt.or_azimuth,
+                                    or_altitude: pkt.or_altitude,
+                                    or_twist: pkt.or_twist,
+                                },
+                                rt.az_max,
+                                rt.alt_max,
+                                rt.twist_max,
+                            )
                         } else {
-                            raw_sample_ts
+                            (0.0, 0.0, 0.0)
                         };
-                        rt.last_ts_ms = sample_ts;
 
                         let out_of_proximity = (pkt.pk_status & TPS_PROXIMITY) != 0;
-                        let tip_button_down = (pkt.pk_buttons & 1) != 0;
+
+                        // If the stylus leaves proximity directly while still marked down (0-packet
+                        // lift into proximity leave), emit an anchored phase=3 cleanly before phase=4.
+                        if out_of_proximity && rt.contact.was_down {
+                            let (ax, ay, acx, acy) = if rt.has_contact_pos {
+                                rt.has_contact_pos = false;
+                                (
+                                    rt.last_contact_phys.0,
+                                    rt.last_contact_phys.1,
+                                    rt.last_contact_css.0,
+                                    rt.last_contact_css.1,
+                                )
+                            } else {
+                                (phys_x, phys_y, cx, cy)
+                            };
+                            let up_ns = ink_engine::NativeInputSample {
+                                phys_x: ax,
+                                phys_y: ay,
+                                pressure: 0.0,
+                                tilt_x,
+                                tilt_y,
+                                twist,
+                                timestamp_ms: sample_ts,
+                                buttons: mod_bits,
+                                phase: 3,
+                                backend: 1,
+                            };
+                            let (up_ring, up_owned) = if has_engine {
+                                route_and_filter_native_sample(
+                                    up_ns,
+                                    rt.hit_test.as_ref(),
+                                    &mut rt.native_stroke_owned,
+                                    &mut rt.was_hovering_canvas,
+                                )
+                            } else {
+                                (None, false)
+                            };
+                            if let Some(filtered) = up_ring {
+                                rt.scratch_ring_samples.push(filtered);
+                            }
+                            if has_js_sink && !up_owned {
+                                rt.scratch_forward_js.push(TabletSample {
+                                    client_x: acx,
+                                    client_y: acy,
+                                    pressure: 0.0,
+                                    tilt_x,
+                                    tilt_y,
+                                    twist,
+                                    timestamp_ms: sample_ts,
+                                    buttons: 0,
+                                    phase: 3,
+                                    backend: 1,
+                                });
+                            }
+                        }
+
                         let Some((phase, pressure, eff_tip_down)) = rt.contact.step(
                             out_of_proximity,
                             raw_pressure,
@@ -2103,18 +3498,27 @@ mod win_impl {
                             (phys_x, phys_y, cx, cy)
                         };
 
-                        let mut buttons: u16 = 0;
-                        if eff_tip_down {
-                            buttons |= 1;
-                        }
-                        if (pkt.pk_buttons & 2) != 0 {
-                            buttons |= 2;
-                        }
-                        if (pkt.pk_buttons & 4) != 0 {
-                            buttons |= 4;
-                        }
-                        if (pkt.pk_status & TPS_INVERT) != 0 {
-                            buttons |= 8;
+                        let buttons = decode_wintab_buttons(
+                            eff_tip_down,
+                            pkt.pk_status,
+                            pkt.or_altitude,
+                            rt.alt_max > 0 && rt.pkt_layout.off_orientation.is_some(),
+                        );
+                        #[cfg(debug_assertions)]
+                        if phase == 1 && !rt.logged_first_contact {
+                            rt.logged_first_contact = true;
+                            eprintln!(
+                                "[ink-tablet] wintab first contact: pk_mask=0x{:X} pk_buttons=0x{:X} pkt_mode=0x{:X} pk_status=0x{:X} or_alt={} alt_max={} buttons=0x{:X} mod=0x{:X} pressure={:.3}",
+                                rt.pkt_layout.mask,
+                                pkt.pk_buttons,
+                                rt.pkt_mode,
+                                pkt.pk_status,
+                                pkt.or_altitude,
+                                rt.alt_max,
+                                buttons,
+                                mod_bits,
+                                pressure
+                            );
                         }
 
                         let ns = ink_engine::NativeInputSample {
@@ -2161,6 +3565,18 @@ mod win_impl {
                         }
                     }
 
+                    // Arm/disarm the 14 ms lift debounce timer so 0-follow-up-packet clean lifts
+                    // always finish cleanly instead of hanging in contact until the next touch.
+                    if rt.contact.is_debouncing_lift() {
+                        if !rt.lift_timer_armed {
+                            SetTimer(hwnd, WINTAB_LIFT_TIMER_ID, 14, None);
+                            rt.lift_timer_armed = true;
+                        }
+                    } else if rt.lift_timer_armed {
+                        KillTimer(hwnd, WINTAB_LIFT_TIMER_ID);
+                        rt.lift_timer_armed = false;
+                    }
+
                     // Lock-free SPSC push directly into `ink-engine` ONLY when there are samples
                     // relevant to the canvas (zero wakeups when hovering sidebars/toolbars!)
                     if !rt.scratch_ring_samples.is_empty() {
@@ -2178,18 +3594,44 @@ mod win_impl {
                 if !entering {
                     STYLUS_IN_CONTACT.store(false, Ordering::Release);
                     let ts = qpc_now_ms();
-                    let was_native = WT_RT.with(|cell| {
+                    let (was_native, was_down, anchor_css) = WT_RT.with(|cell| {
                         if let Some(rt) = cell.borrow_mut().as_mut() {
+                            if rt.lift_timer_armed {
+                                KillTimer(hwnd, WINTAB_LIFT_TIMER_ID);
+                                rt.lift_timer_armed = false;
+                            }
+                            let was_down = rt.contact.was_down;
                             rt.contact.reset();
+                            let (ax, ay) = if rt.has_contact_pos {
+                                rt.has_contact_pos = false;
+                                rt.last_contact_phys
+                            } else {
+                                (0.0, 0.0)
+                            };
+                            let acss = rt.last_contact_css;
                             let owned = rt.native_stroke_owned;
                             let was_hovering = rt.was_hovering_canvas;
                             rt.native_stroke_owned = false;
                             rt.was_hovering_canvas = false;
                             if owned || was_hovering {
                                 if let Some(tx) = rt.engine_tx.as_mut() {
+                                    if was_down && owned {
+                                        tx.push(ink_engine::NativeInputSample {
+                                            phys_x: ax,
+                                            phys_y: ay,
+                                            pressure: 0.0,
+                                            tilt_x: 0.0,
+                                            tilt_y: 0.0,
+                                            twist: 0.0,
+                                            timestamp_ms: ts,
+                                            buttons: 0,
+                                            phase: 3,
+                                            backend: 1,
+                                        });
+                                    }
                                     tx.push(ink_engine::NativeInputSample {
-                                        phys_x: 0.0,
-                                        phys_y: 0.0,
+                                        phys_x: ax,
+                                        phys_y: ay,
                                         pressure: 0.0,
                                         tilt_x: 0.0,
                                         tilt_y: 0.0,
@@ -2201,15 +3643,30 @@ mod win_impl {
                                     });
                                 }
                             }
-                            owned
+                            (owned, was_down, acss)
                         } else {
-                            false
+                            (false, false, (0.0, 0.0))
                         }
                     });
                     if !was_native {
-                        send_samples(&[TabletSample {
-                            client_x: 0.0,
-                            client_y: 0.0,
+                        let mut js_end = Vec::with_capacity(2);
+                        if was_down {
+                            js_end.push(TabletSample {
+                                client_x: anchor_css.0,
+                                client_y: anchor_css.1,
+                                pressure: 0.0,
+                                tilt_x: 0.0,
+                                tilt_y: 0.0,
+                                twist: 0.0,
+                                timestamp_ms: ts,
+                                buttons: 0,
+                                phase: 3,
+                                backend: 1,
+                            });
+                        }
+                        js_end.push(TabletSample {
+                            client_x: anchor_css.0,
+                            client_y: anchor_css.1,
                             pressure: 0.0,
                             tilt_x: 0.0,
                             tilt_y: 0.0,
@@ -2218,7 +3675,8 @@ mod win_impl {
                             buttons: 0,
                             phase: 4,
                             backend: 1,
-                        }]);
+                        });
+                        send_samples(&js_end);
                     }
                 }
             }
@@ -2275,19 +3733,25 @@ mod win_impl {
                 }
 
                 let device_name = query_wintab_device_name(&lib);
+                let dvc_cat = WTI_DEVICES.saturating_add(lc.lc_device);
 
                 let mut p_axis: Axis = std::mem::zeroed();
-                let max_pressure = if query_wintab_struct(&lib, WTI_DEVICES, DVC_NPRESSURE, &mut p_axis)
-                    && p_axis.ax_max > 0
-                {
-                    p_axis.ax_max as u32
+                let has_p_axis = (query_wintab_struct(&lib, dvc_cat, DVC_NPRESSURE, &mut p_axis)
+                    || (dvc_cat != WTI_DEVICES
+                        && query_wintab_struct(&lib, WTI_DEVICES, DVC_NPRESSURE, &mut p_axis)))
+                    && p_axis.ax_max > 0;
+                let (min_pressure, max_pressure) = if has_p_axis {
+                    let lo = p_axis.ax_min.max(0) as u32;
+                    let hi = (p_axis.ax_max as u32).max(lo.saturating_add(1));
+                    (lo, hi)
                 } else {
-                    1024
+                    (0, 1024)
                 };
 
                 let mut ori_axes: [Axis; 3] = std::mem::zeroed();
-                let has_ori =
-                    query_wintab_struct(&lib, WTI_DEVICES, DVC_ORIENTATION, &mut ori_axes);
+                let has_ori = query_wintab_struct(&lib, dvc_cat, DVC_ORIENTATION, &mut ori_axes)
+                    || (dvc_cat != WTI_DEVICES
+                        && query_wintab_struct(&lib, WTI_DEVICES, DVC_ORIENTATION, &mut ori_axes));
                 let (az_max, alt_max, twist_max) = if has_ori {
                     (ori_axes[0].ax_max, ori_axes[1].ax_max, ori_axes[2].ax_max)
                 } else {
@@ -2300,10 +3764,17 @@ mod win_impl {
                 let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
                 let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
 
+                let has_ori_axes = has_ori && (az_max > 0 || alt_max > 0 || twist_max > 0);
+                let desired_pkt_mask = if has_ori_axes {
+                    PACKET_DATA_MASK
+                } else {
+                    PACKET_DATA_MASK_BASE
+                };
+
                 lc.lc_options |= CXO_SYSTEM | CXO_MESSAGES;
-                lc.lc_pkt_data = PACKET_DATA_MASK;
+                lc.lc_pkt_data = desired_pkt_mask;
                 lc.lc_pkt_mode = 0;
-                lc.lc_move_mask = PACKET_DATA_MASK;
+                lc.lc_move_mask = desired_pkt_mask;
                 lc.lc_btn_dn_mask = u32::MAX;
                 lc.lc_btn_up_mask = u32::MAX;
                 lc.lc_out_org_x = 0;
@@ -2351,7 +3822,13 @@ mod win_impl {
                     return;
                 }
 
-                let hctx = (lib.wt_open)(msg_hwnd, &mut lc, 1);
+                let mut hctx = (lib.wt_open)(msg_hwnd, &mut lc, 1);
+                if hctx.is_null() && lc.lc_pkt_data != PACKET_DATA_MASK_BASE {
+                    // Retry without PK_ORIENTATION for drivers that reject tilt masks during WTOpenW
+                    lc.lc_pkt_data = PACKET_DATA_MASK_BASE;
+                    lc.lc_move_mask = PACKET_DATA_MASK_BASE;
+                    hctx = (lib.wt_open)(msg_hwnd, &mut lc, 1);
+                }
                 if hctx.is_null() {
                     DestroyWindow(msg_hwnd);
                     let _ = tx.send(Err("WTOpenW failed to open WinTab context".to_string()));
@@ -2359,24 +3836,25 @@ mod win_impl {
                     return;
                 }
 
-                // Re-verify active packet format matches our #[repr(C)] WtPacket layout
-                // so WTPacketsGet can never write mismatched struct fields onto the stack.
+                // Re-query the active packet format returned by the driver and compute a dynamic
+                // WinTab 1.4 byte-offset layout (accepts non-tilt tablets that strip PK_ORIENTATION
+                // or drivers that enforce extra standard fields like PK_CONTEXT).
                 if let Some(wt_get) = lib.wt_get {
                     let mut active_lc: LogContextW = std::mem::zeroed();
                     if wt_get(hctx, &mut active_lc) != 0 {
                         lc = active_lc;
                     }
                 }
-                if lc.lc_pkt_data != PACKET_DATA_MASK {
+                let Some(pkt_layout) = WintabPacketLayout::from_mask(lc.lc_pkt_data) else {
                     (lib.wt_close)(hctx);
                     DestroyWindow(msg_hwnd);
                     let _ = tx.send(Err(format!(
-                        "WinTab driver returned incompatible packet mask: 0x{:08X} (expected 0x{:08X})",
-                        lc.lc_pkt_data, PACKET_DATA_MASK
+                        "WinTab driver returned unsupported packet mask: 0x{:08X}",
+                        lc.lc_pkt_data
                     )));
                     WINTAB_RUNNING.store(false, Ordering::SeqCst);
                     return;
-                }
+                };
 
                 if let Some(qset) = lib.wt_queue_size_set {
                     qset(hctx, 128);
@@ -2391,15 +3869,21 @@ mod win_impl {
 
                 let (engine_tx, hit_test) = take_wintab_engine_binding();
 
+                let raw_word_cap = (pkt_layout.stride * 64).div_ceil(std::mem::size_of::<u64>());
                 WT_RT.with(|cell| {
                     *cell.borrow_mut() = Some(WintabRuntime {
                         lib,
                         hctx,
                         main_hwnd: main_hwnd as HWND,
+                        min_pressure,
                         max_pressure,
+                        pkt_mode: lc.lc_pkt_mode,
+                        pkt_layout,
                         az_max,
                         alt_max,
                         twist_max,
+                        #[cfg(debug_assertions)]
+                        logged_first_contact: false,
                         out_org_x: lc.lc_out_org_x,
                         out_org_y: lc.lc_out_org_y,
                         out_ext_x: lc.lc_out_ext_x,
@@ -2410,6 +3894,8 @@ mod win_impl {
                         sys_ext_y: lc.lc_sys_ext_y,
                         coord_mapper: WintabCoordMapper::default(),
                         contact: WintabContactState::default(),
+                        cadence: PacketCadenceEstimator::default(),
+                        lift_timer_armed: false,
                         last_contact_phys: (0.0, 0.0),
                         last_contact_css: (0.0, 0.0),
                         has_contact_pos: false,
@@ -2419,7 +3905,10 @@ mod win_impl {
                         hit_test,
                         native_stroke_owned: false,
                         was_hovering_canvas: false,
+                        scratch_raw_words: vec![0u64; raw_word_cap],
                         scratch_pkts: Vec::with_capacity(128),
+                        scratch_pk_times: Vec::with_capacity(128),
+                        scratch_timestamps: Vec::with_capacity(128),
                         scratch_ring_samples: Vec::with_capacity(128),
                         scratch_forward_js: Vec::with_capacity(64),
                     });
@@ -2680,6 +4169,10 @@ mod fallback_impl {
             max_pressure: 1024,
         }
     }
+
+    pub fn push_webview_pen_samples(_samples: &[WebviewPenSample]) -> bool {
+        false
+    }
 }
 
 pub fn start_tablet_input(
@@ -2715,6 +4208,17 @@ pub fn get_tablet_status() -> TabletStatus {
     }
 }
 
+pub fn push_webview_pen_samples(samples: &[WebviewPenSample]) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        win_impl::push_webview_pen_samples(samples)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        fallback_impl::push_webview_pen_samples(samples)
+    }
+}
+
 #[cfg(target_os = "windows")]
 pub fn attach_engine_rings(
     wintab_tx: ink_engine::TabletRingProducer,
@@ -2741,6 +4245,7 @@ pub fn last_stylus_activity_ms() -> f64 {
 }
 
 #[cfg(target_os = "windows")]
+#[allow(dead_code)]
 pub fn last_wintab_activity_ms() -> f64 {
     win_impl::last_wintab_activity_ms()
 }
@@ -2748,6 +4253,37 @@ pub fn last_wintab_activity_ms() -> f64 {
 #[cfg(target_os = "windows")]
 pub fn is_stylus_in_contact() -> bool {
     win_impl::is_stylus_in_contact()
+}
+
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+pub fn is_wintab_in_proximity() -> bool {
+    win_impl::is_wintab_in_proximity()
+}
+
+#[cfg(target_os = "windows")]
+pub fn is_wintab_feeding_hover_recently() -> bool {
+    win_impl::is_wintab_feeding_hover_recently()
+}
+
+#[cfg(target_os = "windows")]
+pub fn is_wintab_in_proximity_recently() -> bool {
+    win_impl::is_wintab_in_proximity_recently()
+}
+
+#[cfg(target_os = "windows")]
+pub fn is_stylus_recently_active(window_ms: f64) -> bool {
+    win_impl::is_stylus_recently_active(window_ms)
+}
+
+#[cfg(target_os = "windows")]
+pub fn is_native_win32_ink_active_recently() -> bool {
+    win_impl::is_native_win32_ink_active_recently()
+}
+
+#[cfg(target_os = "windows")]
+pub fn notify_display_metrics_changed() {
+    win_impl::notify_display_metrics_changed();
 }
 
 #[cfg(test)]
@@ -3246,5 +4782,433 @@ mod tests {
         assert_eq!(d3.emit_phase, 3);
         assert_eq!(d3.prev_perf_cutoff, 2000);
         assert_eq!(d3.prev_frame_id, 51);
+    }
+
+    #[test]
+    fn test_packet_cadence_estimator_eliminates_half_ms_velocity_spikes() {
+        let mut cadence = PacketCadenceEstimator::default();
+        let mut ts = Vec::new();
+
+        // Warm up with a 250 Hz (4 ms) burst
+        assign_wintab_burst_timestamps_into(&[1000, 1004, 1008, 1012], 512.0, 0.0, &mut cadence, &mut ts);
+        assert_eq!(ts.len(), 4);
+        assert!((cadence.median_ms() - 4.0).abs() < 1e-6);
+        for w in ts.windows(2) {
+            let dt = w[1] - w[0];
+            assert!((dt - 4.0).abs() < 0.01, "expected 4ms spacing, got {dt}");
+        }
+
+        // Tied integer pk_time in middle of burst: [1016, 1016, 1024] -> smooth 4ms intervals, never 0.5ms!
+        let prev = *ts.last().unwrap();
+        assign_wintab_burst_timestamps_into(&[1016, 1016, 1024], 524.0, prev, &mut cadence, &mut ts);
+        assert_eq!(ts.len(), 3);
+        let mut last = prev;
+        for &t in &ts {
+            let dt = t - last;
+            assert!(dt >= 2.0, "tied pk_time produced velocity spike dt={dt}ms");
+            last = t;
+        }
+
+        // All-tied burst arriving on top of previous timestamp -> advances by median cadence (~4ms), never +0.5ms!
+        assign_wintab_burst_timestamps_into(&[1024, 1024, 1024], last, last, &mut cadence, &mut ts);
+        assert_eq!(ts.len(), 3);
+        for &t in &ts {
+            let dt = t - last;
+            assert!(
+                (dt - 4.0).abs() < 0.5,
+                "all-tied burst should space by median cadence (~4ms), got dt={dt}ms"
+            );
+            last = t;
+        }
+    }
+
+    #[test]
+    fn test_wintab_burst_mode_eliminates_center_screen_recoil_hook() {
+        // Bottom-up FlippedPos driver on 2560x1600 display, stroke begins right near vertical
+        // center (y = 810, within 6% of mid_y = 800 so orientation does not permanently lock yet).
+        let mut mapper = WintabCoordMapper::default();
+        let pk_xs = [1200 * 16, 1210 * 16, 1220 * 16, 1230 * 16];
+        // Bottom-up pk_y values corresponding to screen y = [800, 804, 808, 812]
+        let pk_ys = [(1600 - 800) * 16, (1600 - 804) * 16, (1600 - 808) * 16, (1600 - 812) * 16];
+        // Lagged cursor_pos near newest packet (screen y = 812)
+        let cursor_pos = Some((1225, 812));
+
+        let burst_mode = mapper.resolve_burst_mode(
+            pk_xs[3],
+            pk_ys[3],
+            0,
+            0,
+            2560 * 16,
+            -1600 * 16,
+            0,
+            0,
+            2560,
+            1600,
+            cursor_pos,
+        );
+        assert_eq!(burst_mode, WintabYMode::FlippedPos);
+
+        let mut mapped_ys = Vec::new();
+        for i in 0..4 {
+            let pkt_cursor = if i == 3 { cursor_pos } else { None };
+            let (_, sy) = mapper.map_to_screen_with_mode(
+                burst_mode,
+                pk_xs[i],
+                pk_ys[i],
+                0,
+                0,
+                2560 * 16,
+                -1600 * 16,
+                0,
+                0,
+                2560,
+                1600,
+                pkt_cursor,
+            );
+            mapped_ys.push(sy);
+        }
+        // Every packet in the burst must smoothly ascend 800 -> 804 -> 808 -> 812 with ZERO recoil hook!
+        assert!((mapped_ys[0] - 800.0).abs() < 1e-4);
+        assert!((mapped_ys[1] - 804.0).abs() < 1e-4);
+        assert!((mapped_ys[2] - 808.0).abs() < 1e-4);
+        assert!((mapped_ys[3] - 812.0).abs() < 1e-4);
+
+        // Display change reset clears locked orientation cleanly
+        let _ = mapper.resolve_burst_mode(
+            500 * 16,
+            1300 * 16,
+            0,
+            0,
+            2560 * 16,
+            -1600 * 16,
+            0,
+            0,
+            2560,
+            1600,
+            Some((500, 300)),
+        );
+        assert_eq!(mapper.locked_mode(), Some(WintabYMode::FlippedPos));
+        mapper.reset();
+        assert_eq!(mapper.locked_mode(), None);
+    }
+
+    #[test]
+    fn test_wintab_inverted_eraser_checks_negative_altitude_and_tps_invert() {
+        assert!(!wintab_is_inverted_eraser(0, 450));
+        assert!(wintab_is_inverted_eraser(0x0010, 450)); // TPS_INVERT
+        assert!(wintab_is_inverted_eraser(0, -300)); // Negative or_altitude
+        assert!(wintab_is_inverted_eraser(0x0010, -300)); // Both
+    }
+
+    #[test]
+    fn test_wintab_contact_zero_packet_clean_lift_timeout() {
+        let mut wt = WintabContactState::default();
+        assert_eq!(wt.step(false, 0.4, true, 100.0).unwrap().0, 1);
+        assert!(!wt.is_debouncing_lift());
+
+        // Single zero-pressure lift packet followed by ZERO hover packets:
+        assert!(wt.step(false, 0.0, false, 104.0).is_none());
+        assert!(wt.is_debouncing_lift());
+        assert!(wt.poll_timeout(110.0).is_none()); // Only 6ms elapsed
+
+        // At >= 12ms after lift packet, timeout timer cleanly emits phase=3!
+        let (phase, p, down) = wt.poll_timeout(117.0).expect("lift timeout must emit phase=3");
+        assert_eq!(phase, 3);
+        assert_eq!(p, 0.0);
+        assert!(!down);
+        assert!(!wt.was_down);
+        assert!(!wt.is_debouncing_lift());
+    }
+
+    #[test]
+    fn test_winink_pressure_removes_non_pressure_jump_and_anchors_pen_up() {
+        // 1. Non-pressure stylus: consistent 0.5 from phase 1 onward (no 0.006 -> 0.5 jump!)
+        let mut last_p = None;
+        let p1 = resolve_ink_pressure(false, 0, true, &mut last_p, false);
+        let p2 = resolve_ink_pressure(false, 0, true, &mut last_p, false);
+        assert_eq!(p1, 0.5);
+        assert_eq!(p2, 0.5);
+
+        // 2. Pressure-capable digitizer omitting PEN_MASK_PRESSURE mid-stroke holds previous real pressure!
+        let mut last_p2 = None;
+        let p_down = resolve_ink_pressure(true, 128, true, &mut last_p2, true);
+        assert!((p_down - 0.125).abs() < 1e-4);
+        let p_drop = resolve_ink_pressure(false, 0, true, &mut last_p2, true);
+        assert!((p_drop - p_down).abs() < 1e-6, "mid-stroke missing mask must hold prior pressure");
+
+        // 3. InkStateMachine anchors pen-up and focus-loss deactivation at last contact position
+        let mut sm = InkStateMachine::default();
+        let _ = sm.process_message(100, 100, 7, 1, 1, true).unwrap();
+        sm.update_contact_anchor(7, (420.5, 310.25));
+        assert_eq!(sm.take_contact_anchor(7), Some((420.5, 310.25)));
+
+        // Focus loss deactivation returns last contact anchor instead of (0, 0)
+        let _ = sm.process_message(100, 100, 7, 1, 2, true).unwrap();
+        sm.update_contact_anchor(7, (512.0, 256.0));
+        let forced = sm.force_end_all_active_with_anchor();
+        assert_eq!(forced, Some(Some((512.0, 256.0))));
+    }
+
+    #[test]
+    fn test_wintab_decode_buttons_never_emits_spurious_barrel_or_no_tilt_eraser() {
+        // Normal contact: only tip bit (1), never barrel bits (2 | 4) that could trigger Pan/Hand
+        assert_eq!(decode_wintab_buttons(true, 0, 450, true), 1);
+        assert_eq!(decode_wintab_buttons(false, 0, 450, true), 0);
+        // Non-tilt tablets (has_altitude_axis == false) with junk negative or_altitude must NOT trigger eraser!
+        assert_eq!(decode_wintab_buttons(true, 0, -1, false), 1);
+        // Genuine inverted eraser via TPS_INVERT or real negative altitude on tilt-capable tablet:
+        assert_eq!(decode_wintab_buttons(true, 0x0010, 450, true), 1 | 8);
+        assert_eq!(decode_wintab_buttons(true, 0, -300, true), 1 | 8);
+    }
+
+    #[test]
+    fn test_wintab_packet_layout_decodes_full_non_tilt_and_context_masks() {
+        // 1. Full mask (with PK_ORIENTATION): stride == 40 bytes
+        let full_mask = WT_PK_STATUS
+            | WT_PK_TIME
+            | WT_PK_CURSOR
+            | WT_PK_BUTTONS
+            | WT_PK_X
+            | WT_PK_Y
+            | WT_PK_NORMAL_PRESSURE
+            | WT_PK_ORIENTATION;
+        let full = WintabPacketLayout::from_mask(full_mask).expect("full mask must parse");
+        assert_eq!(full.stride, 40);
+        assert_eq!(full.off_orientation, Some(28));
+
+        let mut raw_full = vec![0u8; full.stride];
+        raw_full[0..4].copy_from_slice(&0x0010u32.to_ne_bytes()); // pk_status
+        raw_full[4..8].copy_from_slice(&12345u32.to_ne_bytes()); // pk_time
+        raw_full[8..12].copy_from_slice(&2u32.to_ne_bytes()); // pk_cursor
+        raw_full[12..16].copy_from_slice(&1u32.to_ne_bytes()); // pk_buttons
+        raw_full[16..20].copy_from_slice(&6400i32.to_ne_bytes()); // pk_x
+        raw_full[20..24].copy_from_slice(&3200i32.to_ne_bytes()); // pk_y
+        raw_full[24..28].copy_from_slice(&4096u32.to_ne_bytes()); // pk_normal_pressure
+        raw_full[28..32].copy_from_slice(&900i32.to_ne_bytes()); // or_azimuth
+        raw_full[32..36].copy_from_slice(&600i32.to_ne_bytes()); // or_altitude
+        raw_full[36..40].copy_from_slice(&45i32.to_ne_bytes()); // or_twist
+        let dec_full = full.decode_packet(&raw_full).unwrap();
+        assert_eq!(dec_full.pk_status, 0x0010);
+        assert_eq!(dec_full.pk_time, 12345);
+        assert_eq!(dec_full.pk_cursor, 2);
+        assert_eq!(dec_full.pk_buttons, 1);
+        assert_eq!(dec_full.pk_x, 6400);
+        assert_eq!(dec_full.pk_y, 3200);
+        assert_eq!(dec_full.pk_normal_pressure, 4096);
+        assert_eq!(dec_full.or_azimuth, 900);
+        assert_eq!(dec_full.or_altitude, 600);
+        assert_eq!(dec_full.or_twist, 45);
+
+        // 2. Non-tilt tablet mask (driver strips PK_ORIENTATION): must succeed with stride == 28!
+        let no_tilt_mask = full_mask & !WT_PK_ORIENTATION;
+        let no_tilt = WintabPacketLayout::from_mask(no_tilt_mask).expect("non-tilt mask must parse");
+        assert_eq!(no_tilt.stride, 28);
+        assert_eq!(no_tilt.off_orientation, None);
+        let dec_nt = no_tilt.decode_packet(&raw_full[..28]).unwrap();
+        assert_eq!(dec_nt.pk_x, 6400);
+        assert_eq!(dec_nt.pk_y, 3200);
+        assert_eq!(dec_nt.pk_normal_pressure, 4096);
+        assert_eq!((dec_nt.or_azimuth, dec_nt.or_altitude, dec_nt.or_twist), (0, 0, 0));
+
+        // 3. Driver enforcing PK_CONTEXT aligns to pointer size and decodes X/Y/pressure accurately
+        let ctx_mask = WT_PK_CONTEXT | WT_PK_X | WT_PK_Y | WT_PK_NORMAL_PRESSURE;
+        let ctx_layout = WintabPacketLayout::from_mask(ctx_mask).expect("context mask must parse");
+        let ptr_sz = std::mem::size_of::<usize>();
+        assert_eq!(ctx_layout.off_x, ptr_sz);
+        assert_eq!(ctx_layout.off_y, ptr_sz + 4);
+        assert_eq!(ctx_layout.off_normal_pressure, Some(ptr_sz + 8));
+        assert_eq!(ctx_layout.stride % std::mem::align_of::<usize>(), 0);
+
+        // 4. Invalid masks rejected cleanly
+        assert!(WintabPacketLayout::from_mask(WT_PK_X).is_none());
+        assert!(WintabPacketLayout::from_mask(WT_PK_X | WT_PK_Y | 0x8000_0000).is_none());
+    }
+
+    #[test]
+    fn test_webview_pen_buttons_and_burst_timestamps() {
+        // Tip & eraser contact never emit barrel/pan bits (2 | 4)
+        assert_eq!(decode_webview_pen_buttons(1, false), 1);
+        assert_eq!(decode_webview_pen_buttons(2, false), 1);
+        assert_eq!(decode_webview_pen_buttons(1, true), 1 | 8);
+        assert_eq!(decode_webview_pen_buttons(2, true), 1 | 8);
+        assert_eq!(decode_webview_pen_buttons(3, false), 0);
+        assert_eq!(decode_webview_pen_buttons(0, true), 8);
+
+        // Burst timestamp assignment preserves genuine 4ms coalesced intervals and smoothly spaces ties
+        let mut cadence = PacketCadenceEstimator::default();
+        let ts1 = assign_webview_burst_timestamps(&[100.0], 500.0, 0.0, 0.0, &mut cadence);
+        assert_eq!(ts1, vec![500.0]);
+
+        let ts2 = assign_webview_burst_timestamps(
+            &[104.0, 108.0, 112.0, 116.0],
+            516.0,
+            ts1[0],
+            100.0,
+            &mut cadence,
+        );
+        assert_eq!(ts2.len(), 4);
+        for w in ts2.windows(2) {
+            assert!((w[1] - w[0] - 4.0).abs() < 1e-6);
+        }
+
+        // Tied DOM timestamps advance monotonically by median cadence (~4ms), zero velocity spike
+        let prev = *ts2.last().unwrap();
+        let ts3 = assign_webview_burst_timestamps(
+            &[116.0, 116.0, 116.0],
+            prev,
+            prev,
+            116.0,
+            &mut cadence,
+        );
+        let mut last = prev;
+        for &t in &ts3 {
+            assert!(t - last >= 3.5, "tied DOM timestamp must not spike velocity: dt={}", t - last);
+            last = t;
+        }
+    }
+
+    #[test]
+    fn test_route_and_filter_routes_stylus_space_pan_on_non_native_tools_and_decodes_modifiers() {
+        // 1. Modifier decoding matches query_modifier_bits() bit layout
+        let wps = WebviewPenSample {
+            phys_x: 300.0,
+            phys_y: 200.0,
+            pressure: 0.5,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            twist: 0.0,
+            timestamp_ms: 100.0,
+            phase: 1,
+            is_eraser: false,
+            space_key: true,
+            ctrl_key: false,
+            shift_key: true,
+            alt_key: false,
+        };
+        assert_eq!(decode_webview_pen_modifiers(&wps), 0x0400 | 0x0100);
+
+        // 2. Non-native tool (e.g. Selection / Lasso / Liquify) with native_stroke_enabled = false:
+        //    - Ordinary stylus pen-down MUST NOT be captured by native ring.
+        //    - Space+stylus pen-down/move/up MUST be routed into DX12 ring for smooth native pan!
+        let ht = ink_engine::SharedHitTest::new();
+        ht.set_visible(true);
+        ht.set_viewport(ink_engine::ViewportRect {
+            x_px: 0,
+            y_px: 0,
+            width_px: 1200,
+            height_px: 800,
+            dpr: 1.0,
+        });
+        ht.set_policy(ink_engine::InteractionPolicy {
+            active_tool: ink_engine::NativeToolKind::Other,
+            native_stroke_enabled: false,
+            ..Default::default()
+        });
+
+        let mut owned = false;
+        let mut hovering = false;
+
+        let normal_down = ink_engine::NativeInputSample {
+            phys_x: 400.0,
+            phys_y: 300.0,
+            pressure: 0.6,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            twist: 0.0,
+            timestamp_ms: 10.0,
+            buttons: 1,
+            phase: 1,
+            backend: 1,
+        };
+        let (ring_opt, is_owned) =
+            route_and_filter_native_sample(normal_down, Some(&ht), &mut owned, &mut hovering);
+        assert!(ring_opt.is_none());
+        assert!(!is_owned);
+        assert!(!owned);
+
+        let space_down = ink_engine::NativeInputSample {
+            buttons: 1 | 0x0400, // Tip + Space
+            ..normal_down
+        };
+        let (ring_down, owned_down) =
+            route_and_filter_native_sample(space_down, Some(&ht), &mut owned, &mut hovering);
+        assert!(ring_down.is_some(), "Space+stylus pan down must route to DX12 even on non-native tools");
+        assert!(owned_down);
+        assert!(owned);
+
+        let space_move = ink_engine::NativeInputSample {
+            phys_x: 460.0,
+            phys_y: 340.0,
+            timestamp_ms: 18.0,
+            buttons: 1 | 0x0400,
+            phase: 2,
+            ..normal_down
+        };
+        let (ring_move, owned_move) =
+            route_and_filter_native_sample(space_move, Some(&ht), &mut owned, &mut hovering);
+        assert!(ring_move.is_some());
+        assert!(owned_move);
+
+        let space_up = ink_engine::NativeInputSample {
+            phys_x: 460.0,
+            phys_y: 340.0,
+            pressure: 0.0,
+            timestamp_ms: 26.0,
+            buttons: 0x0400,
+            phase: 3,
+            ..normal_down
+        };
+        let (ring_up, owned_up) =
+            route_and_filter_native_sample(space_up, Some(&ht), &mut owned, &mut hovering);
+        assert!(ring_up.is_some());
+        assert!(owned_up);
+        assert!(!owned);
+    }
+
+    #[test]
+    fn test_pressure_ceiling_auto_promotes_for_8192_and_16384_digitizers() {
+        // Default Windows Ink ceiling is 1024. If a driver emits 8192-level raw pressure
+        // (e.g. XP-Pen Deco 01 v2), auto-promotion must raise the ceiling to 8191 so medium
+        // pressure (~4096) maps to ~0.5 instead of clamping to 100% (1.0).
+        assert_eq!(promote_pressure_ceiling(1024, 512), 1024);
+        assert_eq!(promote_pressure_ceiling(1024, 1024), 1024);
+        assert_eq!(promote_pressure_ceiling(1024, 2000), 2047);
+        assert_eq!(promote_pressure_ceiling(1024, 2500), 4095);
+        assert_eq!(promote_pressure_ceiling(1024, 5000), 8191);
+        // Off-by-one inclusive max (8192 on 8191 axis) stays 8192 instead of jumping to 16383
+        assert_eq!(promote_pressure_ceiling(8191, 8192), 8192);
+        assert_eq!(promote_pressure_ceiling(8192, 10000), 16383);
+        assert_eq!(promote_pressure_ceiling(16383, 30000), 32767);
+
+        let mut sm = InkStateMachine::default();
+        assert_eq!(sm.max_pressure(), 1024);
+        let mut last_known: Option<f32> = None;
+        // Simulate a driver reporting raw pressure = 4500 (>4095 -> promotes to 8191 tier)
+        let ceil = sm.observe_raw_pressure(4500);
+        assert_eq!(ceil, 8191);
+        let p_mid = resolve_ink_pressure_with_max(true, 4096, ceil, true, &mut last_known, true);
+        assert!(
+            (p_mid - 0.5).abs() < 0.01,
+            "4096 / 8191 must resolve to ~0.5 pressure, not 1.0 (got {})",
+            p_mid
+        );
+        let p_light = resolve_ink_pressure_with_max(
+            true,
+            1024,
+            sm.max_pressure(),
+            true,
+            &mut last_known,
+            true,
+        );
+        assert!(
+            (p_light - 0.125).abs() < 0.01,
+            "1024 / 8191 must resolve to ~0.125 pressure, not 1.0 (got {})",
+            p_light
+        );
+        // Hover with no contact still yields 0.0
+        assert_eq!(
+            resolve_ink_pressure_with_max(true, 0, sm.max_pressure(), false, &mut last_known, true),
+            0.0
+        );
     }
 }

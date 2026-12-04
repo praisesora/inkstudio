@@ -4,7 +4,7 @@ import { ModifierAction } from '../../types/settings';
 import { getBrushTipOutline, resolveBrushTipImage, TipOutline } from '../../utils/brushOutline';
 import { computeTipStampDimensions, isNaturalPaintBrush } from '../../utils/brushMath';
 import { preloadTipImage } from '../../utils/brushStorage';
-import { isNativeStrokeTool, setNativeCursor } from '../../utils/nativeEngineBridge';
+import { isNativeStrokeTool } from '../../utils/nativeEngineBridge';
 import { useUiStore } from '../../stores';
 import {
   computeEffectiveCursorAngleDeg,
@@ -588,17 +588,6 @@ export function useCanvasEffects({
     const flushPreview = () => {
       rafId = null;
       setLiveResizePreview({ size: pendingSize, hardness: pendingHardness });
-      if (nativeCanvasActiveRef.current && isNativeStrokeTool(tool)) {
-        const cfg = cursorConfigRef.current;
-        void setNativeCursor({
-          size: Math.max(0.5, pendingSize),
-          thicknessRatio: Math.max(0.05, Math.min(1.0, cfg.thicknessRatio || 1.0)),
-          thicknessVertical: cfg.thicknessVertical,
-          tipAngleDeg: cfg.tipAngleDeg,
-          isSquare: isSquare,
-          visible: false,
-        });
-      }
     };
 
     const commitFinalSettings = () => {

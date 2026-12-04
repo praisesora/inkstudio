@@ -100,6 +100,10 @@ const VALID_SURFACE_TEXTURES = new Set<SurfaceTextureId>([
   'rough-pastel',
   'gesso-board',
   'stipple-grain',
+  'sketch-tooth',
+  'sanded-pastel',
+  'portrait-linen',
+  'primed-panel',
 ]);
 const VALID_BRISTLE_PROFILES = new Set<BristleProfilePreset>([
   'round',
@@ -116,7 +120,6 @@ const VALID_CATEGORIES = new Set<BrushCategory | 'custom'>([
   'brush',
   'blend',
   'natural-paint',
-  'texture-fx',
   'deco-background',
   'deco-clothing',
   'deco-effect',
@@ -644,6 +647,10 @@ export function buildExportableBrush(
     isColorTip: merged.isColorTip,
     isDualToneTip: merged.isDualToneTip,
     pressureCurveGamma: merged.pressureCurveGamma,
+    pressureSmoothing: merged.pressureSmoothing,
+    pressureInputMin: merged.pressureInputMin,
+    pressureInputMax: merged.pressureInputMax,
+    ignoreGlobalPressureCurve: merged.ignoreGlobalPressureCurve,
     velocityDynamics: merged.velocityDynamics,
     dynamics: merged.dynamics,
     renderMode: merged.renderMode,
@@ -741,9 +748,11 @@ export function parseInkbFile(buffer: ArrayBuffer, fileName: string = 'Brush.ink
     id: `inkb-${idSuffix}`,
     name,
     category:
-      typeof b.category === 'string' && VALID_CATEGORIES.has(b.category as BrushCategory | 'custom')
-        ? (b.category as BrushCategory | 'custom')
-        : undefined,
+      b.category === 'texture-fx'
+        ? 'brush'
+        : typeof b.category === 'string' && VALID_CATEGORIES.has(b.category as BrushCategory | 'custom')
+          ? (b.category as BrushCategory | 'custom')
+          : undefined,
     badge: 'INKB',
     desc: typeof b.desc === 'string' ? b.desc.replace(/[\x00-\x1f\x7f]/g, '').slice(0, 200) : undefined,
     tipDataUrl: sanitizeDataUrl(b.tipDataUrl),
@@ -920,6 +929,10 @@ export function parseInkbFile(buffer: ArrayBuffer, fileName: string = 'Brush.ink
     isColorTip: optBool(b.isColorTip),
     isDualToneTip: optBool(b.isDualToneTip),
     pressureCurveGamma: optNum(b.pressureCurveGamma, 0.1, 5),
+    pressureSmoothing: optNum(b.pressureSmoothing, 0, 1),
+    pressureInputMin: optNum(b.pressureInputMin, 0, 0.95),
+    pressureInputMax: optNum(b.pressureInputMax, 0.05, 1),
+    ignoreGlobalPressureCurve: optBool(b.ignoreGlobalPressureCurve),
     velocityDynamics: optBool(b.velocityDynamics),
     dynamics: sanitizeDynamics(b.dynamics),
     renderMode:

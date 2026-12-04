@@ -2,7 +2,6 @@ import React, { act } from 'react';
 import { createRoot, Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CanvasArea } from '../../components/CanvasArea';
-import { SpeechBalloonOverlay } from '../../components/SpeechBalloonOverlay';
 import { DockGroupView, renderPanelIcon } from '../../components/DockWorkspace';
 import { FloatingPanelWindow } from '../../components/FloatingPanelWindow';
 import { PressureCurveEditor } from '../../components/PressureCurveEditor';
@@ -32,7 +31,6 @@ import {
   BrushSettings,
   LayerItem,
   NewCanvasOptions,
-  SpeechBalloon,
 } from '../../types/editor';
 import { loadAppSettings } from '../../types/settings';
 import {
@@ -562,69 +560,6 @@ describe('Create New Canvas crash & Rules-of-Hooks regressions', () => {
         });
         act(() => {
           root!.render(React.createElement(CanvasArea, makeCanvasProps(true)));
-        });
-      }).not.toThrow();
-
-      const hookErrors = errorSpy.mock.calls.filter((call) =>
-        String(call[0] ?? '').toLowerCase().includes('more hooks')
-      );
-      expect(hookErrors).toHaveLength(0);
-    } finally {
-      errorSpy.mockRestore();
-    }
-  });
-
-  it('transitions SpeechBalloonOverlay across balloon={null} -> valid balloon -> null with zero React hook errors', () => {
-    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
-
-    const sampleBalloon: SpeechBalloon = {
-      id: 'balloon-1',
-      shape: 'ellipse',
-      bounds: { x: 100, y: 100, width: 220, height: 120 },
-      tail: {
-        start: { x: 180, y: 220, pressure: 0.5, width: 2 },
-        control1: { x: 170, y: 260, pressure: 0.5, width: 2 },
-        control2: { x: 140, y: 280, pressure: 0.5, width: 2 },
-        tip: { x: 120, y: 310, pressure: 0.5, width: 2 },
-      },
-      fillColor: '#ffffff',
-      strokeColor: '#000000',
-      strokeWidth: 3,
-      text: 'Hello!',
-      fontFamily: 'sans-serif',
-      fontSize: 20,
-      vertical: false,
-    };
-
-    const baseProps = {
-      zoom: 1,
-      onUpdateBalloon: vi.fn(),
-      onConfirmBalloon: vi.fn(),
-      onDeleteBalloon: vi.fn(),
-    };
-
-    try {
-      expect(() => {
-        act(() => {
-          root!.render(
-            React.createElement(SpeechBalloonOverlay, { ...baseProps, balloon: null })
-          );
-        });
-      }).not.toThrow();
-
-      expect(() => {
-        act(() => {
-          root!.render(
-            React.createElement(SpeechBalloonOverlay, { ...baseProps, balloon: sampleBalloon })
-          );
-        });
-      }).not.toThrow();
-
-      expect(() => {
-        act(() => {
-          root!.render(
-            React.createElement(SpeechBalloonOverlay, { ...baseProps, balloon: null })
-          );
         });
       }).not.toThrow();
 

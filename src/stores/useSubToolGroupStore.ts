@@ -97,7 +97,8 @@ function stripBrushFromCustomGroups(
 
 export const subToolGroupStoreActions = {
   setActiveTab(tab: ActiveSubToolGroupTab): void {
-    useSubToolGroupStore.setState({ activeTab: tab });
+    const resolvedTab: ActiveSubToolGroupTab = tab === 'texture-fx' ? 'brush' : tab;
+    useSubToolGroupStore.setState({ activeTab: resolvedTab });
     persistCurrentState();
   },
 
@@ -248,37 +249,38 @@ export const subToolGroupStoreActions = {
   ): boolean {
     const norm = normalizeBrushIdForGroup(presetId);
     if (!norm) return false;
+    const resolvedTargetGroupId = targetGroupId === 'texture-fx' ? 'brush' : targetGroupId;
     const state = useSubToolGroupStore.getState();
 
     // Case 1: Target is a built-in / Imported group
-    if (isBuiltinTargetGroupId(targetGroupId)) {
+    if (isBuiltinTargetGroupId(resolvedTargetGroupId)) {
       const nextGroups = stripBrushFromCustomGroups(state.groups, norm);
       const nextOverrides: BrushGroupOverridesMap = { ...state.brushGroupOverrides };
       const factoryGroup = getFactoryGroupIdForBrush(norm);
-      if (targetGroupId === factoryGroup) {
+      if (resolvedTargetGroupId === factoryGroup) {
         delete nextOverrides[norm];
       } else {
-        nextOverrides[norm] = targetGroupId;
+        nextOverrides[norm] = resolvedTargetGroupId;
       }
 
       let nextBuiltinOrders = stripBrushFromBuiltinOrders(
         state.builtinGroupOrders,
         norm,
-        targetGroupId
+        resolvedTargetGroupId
       );
       const baseList = existingTargetOrder
         ? existingTargetOrder
             .map((id) => normalizeBrushIdForGroup(id))
             .filter((id): id is BrushPresetId => Boolean(id && id !== norm))
-        : (nextBuiltinOrders[targetGroupId] ?? []).filter((id) => id !== norm);
+        : (nextBuiltinOrders[resolvedTargetGroupId] ?? []).filter((id) => id !== norm);
 
       if (insertIndex !== undefined && Number.isFinite(insertIndex)) {
         const clamped = Math.max(0, Math.min(baseList.length, Math.round(insertIndex)));
         baseList.splice(clamped, 0, norm);
-        nextBuiltinOrders = { ...nextBuiltinOrders, [targetGroupId]: baseList };
-      } else if (existingTargetOrder || nextBuiltinOrders[targetGroupId]) {
+        nextBuiltinOrders = { ...nextBuiltinOrders, [resolvedTargetGroupId]: baseList };
+      } else if (existingTargetOrder || nextBuiltinOrders[resolvedTargetGroupId]) {
         baseList.push(norm);
-        nextBuiltinOrders = { ...nextBuiltinOrders, [targetGroupId]: baseList };
+        nextBuiltinOrders = { ...nextBuiltinOrders, [resolvedTargetGroupId]: baseList };
       }
 
       useSubToolGroupStore.setState({

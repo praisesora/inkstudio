@@ -1,9 +1,11 @@
+use parking_lot::{Mutex as FastMutex, RwLock as FastRwLock};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::io::{Read, Seek, Write};
+use std::collections::{HashMap, HashSet};
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, LazyLock, RwLock};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -14,31 +16,166 @@ pub struct TileWritePayload {
     pub tile_x: i32,
     #[serde(alias = "tile_y", alias = "tileY")]
     pub tile_y: i32,
+    #[serde(default)]
+    pub version: u64,
     pub data: Vec<u8>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-pub struct TileIndexEntry {
-    pub tile_x: i32,
-    pub tile_y: i32,
-    pub offset: u64,
-    pub compressed_len: u32,
-    pub uncompressed_len: u32,
+/// Arena block metadata for a single `(layer_id, tile_x, tile_y, version)` entry inside
+/// a session's single `arena.bin` backing file.
+#[derive(Debug, Clone, Copy)]
+struct ArenaBlockEntry {
+    offset: u64,
+    capacity: u64,
+    compressed_len: u32,
+    uncompressed_len: u32,
 }
 
-// Global in-memory index table: session_id -> layer_id -> (tile_x, tile_y) -> TileIndexEntry
-type ScratchRegistry = Mutex<HashMap<String, HashMap<String, HashMap<(i32, i32), TileIndexEntry>>>>;
+#[derive(Debug, Clone, Copy)]
+struct FreeSpan {
+    offset: u64,
+    len: u64,
+}
 
-static SCRATCH_REGISTRY: std::sync::LazyLock<ScratchRegistry> =
-    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+type ArenaTileKey = (String, i32, i32, u64);
 
-static SCRATCH_IO_LOCK: std::sync::LazyLock<Mutex<()>> =
-    std::sync::LazyLock::new(|| Mutex::new(()));
+/// Per-session block-allocated scratch arena.
+///
+/// Key properties:
+/// - **Zero per-tile/per-version NTFS file leaks:** every layer and version for a session shares
+///   a single `arena.bin` file inside `get_scratch_root(session_id)`.
+/// - **Zero global `SCRATCH_IO_LOCK` serialization:** each session holds its own independent mutex
+///   and cached open `File` handle, so concurrent sessions never serialize on each other.
+/// - **Free-list block allocator with adjacent-span coalescing & tail truncation:** overwriting or
+///   GC-reclaiming orphaned history versions immediately recycles space and shrinks the arena file.
+struct SessionArena {
+    session_dir: PathBuf,
+    arena_path: PathBuf,
+    file: Option<File>,
+    end_offset: u64,
+    entries: HashMap<ArenaTileKey, ArenaBlockEntry>,
+    free_list: Vec<FreeSpan>,
+}
 
-static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+impl SessionArena {
+    fn new(session_id: &str) -> Self {
+        let session_dir = get_scratch_root(session_id);
+        let arena_path = session_dir.join("arena.bin");
+        Self {
+            session_dir,
+            arena_path,
+            file: None,
+            end_offset: 0,
+            entries: HashMap::new(),
+            free_list: Vec::new(),
+        }
+    }
 
-static CUSTOM_SCRATCH_BASE: std::sync::LazyLock<RwLock<Option<PathBuf>>> =
-    std::sync::LazyLock::new(|| RwLock::new(None));
+    fn ensure_open(&mut self) -> Result<&mut File, String> {
+        if self.file.is_none() {
+            if !self.session_dir.exists() {
+                std::fs::create_dir_all(&self.session_dir)
+                    .map_err(|e| format!("Failed to create scratch dir: {}", e))?;
+            }
+            let f = OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(&self.arena_path)
+                .map_err(|e| {
+                    format!(
+                        "Failed to open scratch arena {}: {}",
+                        self.arena_path.display(),
+                        e
+                    )
+                })?;
+            if self.entries.is_empty() && self.free_list.is_empty() {
+                // Truncate any leftover dead prefix from a prior crashed session before indexing.
+                let _ = f.set_len(0);
+                self.end_offset = 0;
+            } else {
+                self.end_offset = f.metadata().map(|m| m.len()).unwrap_or(0);
+            }
+            self.file = Some(f);
+        }
+        Ok(self.file.as_mut().unwrap())
+    }
+
+    fn release_block(&mut self, offset: u64, capacity: u64) {
+        if capacity == 0 {
+            return;
+        }
+        self.free_list.push(FreeSpan {
+            offset,
+            len: capacity,
+        });
+        self.coalesce_and_truncate_tail();
+    }
+
+    fn coalesce_and_truncate_tail(&mut self) {
+        if self.free_list.is_empty() {
+            return;
+        }
+        self.free_list.sort_by_key(|s| s.offset);
+        let mut merged: Vec<FreeSpan> = Vec::with_capacity(self.free_list.len());
+        for span in self.free_list.drain(..) {
+            if let Some(last) = merged.last_mut() {
+                if last.offset.saturating_add(last.len) >= span.offset {
+                    let end = (last.offset + last.len).max(span.offset + span.len);
+                    last.len = end - last.offset;
+                    continue;
+                }
+            }
+            merged.push(span);
+        }
+        while let Some(last) = merged.last() {
+            if last.offset + last.len >= self.end_offset {
+                self.end_offset = last.offset;
+                merged.pop();
+            } else {
+                break;
+            }
+        }
+        self.free_list = merged;
+        if let Some(ref f) = self.file {
+            let _ = f.set_len(self.end_offset);
+        }
+    }
+
+    fn alloc_block(&mut self, need: u64) -> (u64, u64) {
+        let mut best_idx: Option<usize> = None;
+        let mut best_len = u64::MAX;
+        for (i, span) in self.free_list.iter().enumerate() {
+            if span.len >= need && span.len < best_len {
+                best_len = span.len;
+                best_idx = Some(i);
+            }
+        }
+        if let Some(idx) = best_idx {
+            let span = self.free_list.swap_remove(idx);
+            let rem = span.len - need;
+            if rem >= 64 {
+                self.free_list.push(FreeSpan {
+                    offset: span.offset + need,
+                    len: rem,
+                });
+                (span.offset, need)
+            } else {
+                (span.offset, span.len)
+            }
+        } else {
+            let off = self.end_offset;
+            self.end_offset = self.end_offset.saturating_add(need);
+            (off, need)
+        }
+    }
+}
+
+static SCRATCH_SESSIONS: LazyLock<FastRwLock<HashMap<String, Arc<FastMutex<SessionArena>>>>> =
+    LazyLock::new(|| FastRwLock::new(HashMap::new()));
+
+static CUSTOM_SCRATCH_BASE: LazyLock<RwLock<Option<PathBuf>>> = LazyLock::new(|| RwLock::new(None));
 
 static SCRATCH_LZ4_ENABLED: AtomicBool = AtomicBool::new(true);
 
@@ -69,9 +206,20 @@ pub fn get_scratch_base_dir() -> PathBuf {
 }
 
 const MAX_UNCOMPRESSED_TILE_BYTES: usize = 4 * 1024 * 1024; // 4 MB max per 256x256 tile
-const MAX_COMPRESSED_TILE_BYTES: u32 = 8 * 1024 * 1024;     // 8 MB max compressed payload
+const MAX_COMPRESSED_TILE_BYTES: u32 = 8 * 1024 * 1024; // 8 MB max compressed payload
 const MAX_TILES_PER_BATCH: usize = 4096;
 const MIN_TILE_RECORD_BYTES: usize = 2 + 4 + 4 + 4; // layerIdLen(u16) + tx(i32) + ty(i32) + dataLen(u32)
+
+fn get_or_create_session_arena(session_id: &str) -> Arc<FastMutex<SessionArena>> {
+    if let Some(existing) = SCRATCH_SESSIONS.read().get(session_id) {
+        return Arc::clone(existing);
+    }
+    let mut map = SCRATCH_SESSIONS.write();
+    Arc::clone(
+        map.entry(session_id.to_string())
+            .or_insert_with(|| Arc::new(FastMutex::new(SessionArena::new(session_id)))),
+    )
+}
 
 /// Packs a batch of tiles into the compact binary frame:
 /// `[count:u32][layerIdLen:u16, layerId(utf8), tx:i32, ty:i32, dataLen:u32, data]...` (all LE)
@@ -133,7 +281,8 @@ pub fn unpack_tile_batch(bytes: &[u8]) -> Result<Vec<TileWritePayload>, String> 
             .checked_add(2)
             .filter(|&end| end <= bytes.len())
             .ok_or_else(|| "Truncated tile record layerIdLen".to_string())?;
-        let layer_id_len = u16::from_le_bytes(bytes[offset..lid_len_end].try_into().unwrap()) as usize;
+        let layer_id_len =
+            u16::from_le_bytes(bytes[offset..lid_len_end].try_into().unwrap()) as usize;
         offset = lid_len_end;
 
         let lid_end = offset
@@ -151,7 +300,8 @@ pub fn unpack_tile_batch(bytes: &[u8]) -> Result<Vec<TileWritePayload>, String> 
             .ok_or_else(|| "Truncated tile record metadata".to_string())?;
         let tile_x = i32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
         let tile_y = i32::from_le_bytes(bytes[offset + 4..offset + 8].try_into().unwrap());
-        let data_len = u32::from_le_bytes(bytes[offset + 8..offset + 12].try_into().unwrap()) as usize;
+        let data_len =
+            u32::from_le_bytes(bytes[offset + 8..offset + 12].try_into().unwrap()) as usize;
         offset = meta_end;
 
         if data_len > MAX_UNCOMPRESSED_TILE_BYTES {
@@ -169,6 +319,7 @@ pub fn unpack_tile_batch(bytes: &[u8]) -> Result<Vec<TileWritePayload>, String> 
             layer_id,
             tile_x,
             tile_y,
+            version: 0,
             data,
         });
     }
@@ -188,7 +339,13 @@ pub fn get_scratch_root(session_id: &str) -> PathBuf {
 fn sanitize_layer_id(layer_id: &str) -> String {
     let s: String = layer_id
         .chars()
-        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     if s.is_empty() {
         "default_layer".to_string()
@@ -203,14 +360,7 @@ pub fn init_scratch_disk_sync(session_id: &str) -> Result<PathBuf, String> {
     let dir = get_scratch_root(session_id);
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("Failed to create scratch directory: {}", e))?;
-
-    {
-        let mut reg = SCRATCH_REGISTRY
-            .lock()
-            .map_err(|_| "Failed to acquire scratch registry lock".to_string())?;
-        reg.entry(session_id.to_string()).or_default();
-    }
-
+    let _ = get_or_create_session_arena(session_id);
     Ok(dir)
 }
 
@@ -222,15 +372,14 @@ pub async fn init_scratch_disk(session_id: &str) -> Result<PathBuf, String> {
         .map_err(|e| format!("Scratch disk init worker failed: {}", e))?
 }
 
-struct CompressedTileWrite {
-    tile_x: i32,
-    tile_y: i32,
+struct PreparedArenaWrite {
+    key: ArenaTileKey,
     uncompressed_len: u32,
-    compressed: Vec<u8>,
+    payload: Vec<u8>,
 }
 
-/// Synchronous in-process scratch disk tile writer used directly by `ink-engine`'s L3 tier
-/// (zero Tauri IPC) and delegated to by the async Tauri command wrapper.
+/// Synchronous in-process scratch disk tile writer used directly by `ink-engine`'s L3 tier.
+/// Compresses off-lock and writes into the session's cached single-file block arena (`arena.bin`).
 pub fn write_tiles_sync(
     session_id: &str,
     tiles: Vec<TileWritePayload>,
@@ -241,7 +390,9 @@ pub fn write_tiles_sync(
 
     let use_lz4 = is_scratch_compression_enabled();
     let count_written = tiles.len();
-    let mut tiles_by_layer: HashMap<String, Vec<CompressedTileWrite>> = HashMap::new();
+    let mut prepared = Vec::with_capacity(count_written);
+
+    // Perform LZ4 compression completely outside any session mutex!
     for tile in tiles {
         if tile.data.len() > MAX_UNCOMPRESSED_TILE_BYTES {
             return Err("Tile uncompressed payload exceeds 4 MB safety ceiling".to_string());
@@ -252,137 +403,54 @@ pub fn write_tiles_sync(
         } else {
             (raw_len | RAW_TILE_FLAG, tile.data)
         };
-        tiles_by_layer
-            .entry(tile.layer_id)
-            .or_default()
-            .push(CompressedTileWrite {
-                tile_x: tile.tile_x,
-                tile_y: tile.tile_y,
-                uncompressed_len,
-                compressed: payload,
-            });
+        if payload.len() as u32 > MAX_COMPRESSED_TILE_BYTES {
+            return Err("Compressed tile payload exceeds 8 MB safety ceiling".to_string());
+        }
+        prepared.push(PreparedArenaWrite {
+            key: (tile.layer_id, tile.tile_x, tile.tile_y, tile.version),
+            uncompressed_len,
+            payload,
+        });
     }
 
-    let _io_guard = SCRATCH_IO_LOCK
-        .lock()
-        .map_err(|_| "Failed to acquire scratch disk I/O lock".to_string())?;
+    let arena_arc = get_or_create_session_arena(session_id);
+    let mut arena = arena_arc.lock();
+    let _ = arena.ensure_open()?;
 
-    let scratch_dir = get_scratch_root(session_id);
-    if !scratch_dir.exists() {
-        std::fs::create_dir_all(&scratch_dir)
-            .map_err(|e| format!("Failed to create scratch dir: {}", e))?;
-    }
-
-    for (layer_id, layer_tiles) in tiles_by_layer {
-        let safe_name = sanitize_layer_id(&layer_id);
-        let bucket_path = scratch_dir.join(format!("bucket_{}.bin", safe_name));
-        let index_path = scratch_dir.join(format!("index_{}.bin", safe_name));
-        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let index_tmp_path = scratch_dir.join(format!("index_{}_{}.tmp", safe_name, seq));
-
-        let existing_layer_entries = {
-            let reg = SCRATCH_REGISTRY
-                .lock()
-                .map_err(|_| "Failed to lock scratch registry".to_string())?;
-            reg.get(session_id)
-                .and_then(|sm| sm.get(&layer_id))
-                .cloned()
-                .unwrap_or_default()
+    for item in prepared {
+        let compressed_len = item.payload.len() as u32;
+        let need = compressed_len as u64;
+        let (write_offset, capacity) = if let Some(prev) = arena.entries.remove(&item.key) {
+            if need <= prev.capacity {
+                (prev.offset, prev.capacity)
+            } else {
+                arena.release_block(prev.offset, prev.capacity);
+                arena.alloc_block(need)
+            }
+        } else {
+            arena.alloc_block(need)
         };
 
-        let mut bucket_file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&bucket_path)
-            .map_err(|e| format!("Failed to open bucket file {}: {}", bucket_path.display(), e))?;
+        let f = arena.ensure_open()?;
+        f.seek(SeekFrom::Start(write_offset))
+            .map_err(|e| format!("Failed to seek scratch arena: {}", e))?;
+        f.write_all(&item.payload)
+            .map_err(|e| format!("Failed to write scratch arena: {}", e))?;
 
-        let mut end_offset = bucket_file
-            .seek(std::io::SeekFrom::End(0))
-            .map_err(|e| format!("Failed to seek bucket file: {}", e))?;
-
-        let mut new_entries: Vec<TileIndexEntry> = Vec::with_capacity(layer_tiles.len());
-
-        for tile in layer_tiles {
-            let compressed_len = tile.compressed.len() as u32;
-
-            let write_offset =
-                if let Some(prev) = existing_layer_entries.get(&(tile.tile_x, tile.tile_y)) {
-                    if compressed_len <= prev.compressed_len {
-                        bucket_file
-                            .seek(std::io::SeekFrom::Start(prev.offset))
-                            .map_err(|e| format!("Failed to seek bucket file: {}", e))?;
-                        prev.offset
-                    } else {
-                        bucket_file
-                            .seek(std::io::SeekFrom::Start(end_offset))
-                            .map_err(|e| format!("Failed to seek bucket file: {}", e))?;
-                        let off = end_offset;
-                        end_offset += compressed_len as u64;
-                        off
-                    }
-                } else {
-                    bucket_file
-                        .seek(std::io::SeekFrom::Start(end_offset))
-                        .map_err(|e| format!("Failed to seek bucket file: {}", e))?;
-                    let off = end_offset;
-                    end_offset += compressed_len as u64;
-                    off
-                };
-
-            bucket_file
-                .write_all(&tile.compressed)
-                .map_err(|e| format!("Failed to write to bucket file: {}", e))?;
-
-            new_entries.push(TileIndexEntry {
-                tile_x: tile.tile_x,
-                tile_y: tile.tile_y,
+        arena.entries.insert(
+            item.key,
+            ArenaBlockEntry {
                 offset: write_offset,
+                capacity,
                 compressed_len,
-                uncompressed_len: tile.uncompressed_len,
-            });
-        }
+                uncompressed_len: item.uncompressed_len,
+            },
+        );
+    }
 
-        bucket_file
-            .flush()
-            .map_err(|e| format!("Failed to flush bucket file: {}", e))?;
-
-        let index_bytes = {
-            let mut reg = SCRATCH_REGISTRY
-                .lock()
-                .map_err(|_| "Failed to lock scratch registry".to_string())?;
-
-            let session_map = reg.entry(session_id.to_string()).or_default();
-            let layer_map = session_map.entry(layer_id.clone()).or_default();
-
-            for entry in &new_entries {
-                layer_map.insert((entry.tile_x, entry.tile_y), *entry);
-            }
-
-            let total_entries = layer_map.len();
-            let mut bytes = Vec::with_capacity(4 + total_entries * 24);
-            bytes.extend_from_slice(&(total_entries as u32).to_le_bytes());
-
-            for entry in layer_map.values() {
-                bytes.extend_from_slice(&entry.tile_x.to_le_bytes());
-                bytes.extend_from_slice(&entry.tile_y.to_le_bytes());
-                bytes.extend_from_slice(&entry.offset.to_le_bytes());
-                bytes.extend_from_slice(&entry.compressed_len.to_le_bytes());
-                bytes.extend_from_slice(&entry.uncompressed_len.to_le_bytes());
-            }
-
-            bytes
-        };
-
-        std::fs::write(&index_tmp_path, &index_bytes)
-            .map_err(|e| format!("Failed to write index temp file: {}", e))?;
-
-        if std::fs::rename(&index_tmp_path, &index_path).is_err() {
-            let _ = std::fs::remove_file(&index_path);
-            std::fs::rename(&index_tmp_path, &index_path)
-                .map_err(|e| format!("Failed to atomically update index file: {}", e))?;
-        }
+    if let Some(ref mut f) = arena.file {
+        f.flush()
+            .map_err(|e| format!("Failed to flush scratch arena: {}", e))?;
     }
 
     Ok(count_written)
@@ -402,133 +470,74 @@ pub async fn write_tiles(
         .map_err(|e| format!("Scratch disk write worker failed: {}", e))?
 }
 
-/// Synchronous in-process scratch disk tile reader used directly by `ink-engine`'s L3 tier
-/// (zero Tauri IPC).
-pub fn read_tile_sync(
+/// Synchronous in-process versioned scratch disk tile reader (zero Tauri IPC).
+/// Reads from the session's cached `arena.bin` handle and LZ4-decompresses completely off-lock.
+pub fn read_tile_versioned_sync(
     session_id: &str,
     layer_id: &str,
     tile_x: i32,
     tile_y: i32,
+    version: u64,
 ) -> Result<Vec<u8>, String> {
+    let arena_arc = {
+        SCRATCH_SESSIONS
+            .read()
+            .get(session_id)
+            .cloned()
+            .ok_or_else(|| {
+                format!(
+                    "Scratch session not found (session={}, layer={}, tile=[{}, {}], v={})",
+                    session_id, layer_id, tile_x, tile_y, version
+                )
+            })?
+    };
+
     let (entry, compressed_buf) = {
-        let _io_guard = SCRATCH_IO_LOCK
-            .lock()
-            .map_err(|_| "Failed to acquire scratch disk I/O lock".to_string())?;
-
-        // 1. Look up in in-memory registry first
-        let entry = {
-            let reg = SCRATCH_REGISTRY
-                .lock()
-                .map_err(|_| "Failed to lock scratch registry".to_string())?;
-
-            reg.get(session_id)
-                .and_then(|sm| sm.get(layer_id))
-                .and_then(|lm| lm.get(&(tile_x, tile_y)).copied())
-        };
-
-        let entry = match entry {
-            Some(e) => e,
-            None => {
-                // Not in memory; attempt to load index table from disk
-                let safe_name = sanitize_layer_id(layer_id);
-                let index_path =
-                    get_scratch_root(session_id).join(format!("index_{}.bin", safe_name));
-                if !index_path.exists() {
-                    return Err(format!(
-                        "Tile index not found for layer {} (tile=[{}, {}])",
-                        layer_id, tile_x, tile_y
-                    ));
+        let mut arena = arena_arc.lock();
+        let entry = arena
+            .entries
+            .get(&(layer_id.to_string(), tile_x, tile_y, version))
+            .copied()
+            .or_else(|| {
+                if version == 0 {
+                    arena
+                        .entries
+                        .iter()
+                        .find(|((lid, tx, ty, _), _)| {
+                            lid == layer_id && *tx == tile_x && *ty == tile_y
+                        })
+                        .map(|(_, e)| *e)
+                } else {
+                    None
                 }
-
-                let data = std::fs::read(&index_path)
-                    .map_err(|e| format!("Failed to read index file: {}", e))?;
-
-                if data.len() < 4 {
-                    return Err("Corrupt index table: header too short".to_string());
-                }
-
-                let count = u32::from_le_bytes(data[0..4].try_into().unwrap()) as usize;
-                let mut offset = 4;
-                let mut found_entry: Option<TileIndexEntry> = None;
-
-                {
-                    let mut reg = SCRATCH_REGISTRY
-                        .lock()
-                        .map_err(|_| "Failed to lock scratch registry".to_string())?;
-
-                    let session_map = reg.entry(session_id.to_string()).or_default();
-                    let layer_map = session_map.entry(layer_id.to_string()).or_default();
-
-                    for _ in 0..count {
-                        if offset + 24 <= data.len() {
-                            let tx =
-                                i32::from_le_bytes(data[offset..offset + 4].try_into().unwrap());
-                            let ty = i32::from_le_bytes(
-                                data[offset + 4..offset + 8].try_into().unwrap(),
-                            );
-                            let off = u64::from_le_bytes(
-                                data[offset + 8..offset + 16].try_into().unwrap(),
-                            );
-                            let clen = u32::from_le_bytes(
-                                data[offset + 16..offset + 20].try_into().unwrap(),
-                            );
-                            let ulen = u32::from_le_bytes(
-                                data[offset + 20..offset + 24].try_into().unwrap(),
-                            );
-                            offset += 24;
-
-                            let ent = TileIndexEntry {
-                                tile_x: tx,
-                                tile_y: ty,
-                                offset: off,
-                                compressed_len: clen,
-                                uncompressed_len: ulen,
-                            };
-
-                            if tx == tile_x && ty == tile_y {
-                                found_entry = Some(ent);
-                            }
-
-                            layer_map.insert((tx, ty), ent);
-                        }
-                    }
-                }
-
-                found_entry.ok_or_else(|| {
-                    format!(
-                        "Tile not found in index (session={}, layer={}, tile=[{}, {}])",
-                        session_id, layer_id, tile_x, tile_y
-                    )
-                })?
-            }
-        };
+            })
+            .ok_or_else(|| {
+                format!(
+                    "Tile not found in scratch arena (session={}, layer={}, tile=[{}, {}], v={})",
+                    session_id, layer_id, tile_x, tile_y, version
+                )
+            })?;
 
         let logical_uncompressed_len = (entry.uncompressed_len & RAW_TILE_LEN_MASK) as usize;
         if entry.compressed_len == 0
             || entry.compressed_len > MAX_COMPRESSED_TILE_BYTES
             || logical_uncompressed_len > MAX_UNCOMPRESSED_TILE_BYTES
         {
-            return Err("Corrupt or oversized tile index entry".to_string());
+            return Err("Corrupt or oversized tile arena entry".to_string());
         }
 
-        let safe_name = sanitize_layer_id(layer_id);
-        let bucket_path = get_scratch_root(session_id).join(format!("bucket_{}.bin", safe_name));
-
-        let mut bucket_file = std::fs::File::open(&bucket_path)
-            .map_err(|e| format!("Failed to open bucket file {}: {}", bucket_path.display(), e))?;
-
-        bucket_file
-            .seek(std::io::SeekFrom::Start(entry.offset))
+        let f = arena.ensure_open()?;
+        f.seek(SeekFrom::Start(entry.offset))
             .map_err(|e| format!("Failed to seek to tile offset {}: {}", entry.offset, e))?;
 
         let mut buf = vec![0u8; entry.compressed_len as usize];
-        bucket_file
-            .read_exact(&mut buf)
+        f.read_exact(&mut buf)
             .map_err(|e| format!("Failed to read compressed tile bytes: {}", e))?;
 
         (entry, buf)
     };
 
+    // LZ4 decompression runs completely outside the per-session arena mutex!
     let is_raw_tile = (entry.uncompressed_len & RAW_TILE_FLAG) != 0;
     if is_raw_tile {
         return Ok(compressed_buf);
@@ -547,6 +556,48 @@ pub fn read_tile_sync(
         .map_err(|e| format!("LZ4 decompression failed: {}", e))
 }
 
+/// Backward-compatible unversioned tile read (looks up version `0` or matching `(layer_id, tx, ty)`).
+pub fn read_tile_sync(
+    session_id: &str,
+    layer_id: &str,
+    tile_x: i32,
+    tile_y: i32,
+) -> Result<Vec<u8>, String> {
+    read_tile_versioned_sync(session_id, layer_id, tile_x, tile_y, 0)
+}
+
+/// Reclaims dead/orphaned versioned entries in `session_id`'s arena that are no longer in
+/// `live_keys`, coalescing freed spans and truncating trailing free space off `arena.bin`.
+pub fn retain_session_tiles_sync(
+    session_id: &str,
+    live_keys: &HashSet<(String, i32, i32, u64)>,
+) -> Result<usize, String> {
+    let maybe_arc = SCRATCH_SESSIONS.read().get(session_id).cloned();
+    let Some(arena_arc) = maybe_arc else {
+        return Ok(0);
+    };
+    let mut arena = arena_arc.lock();
+    let dead_keys: Vec<ArenaTileKey> = arena
+        .entries
+        .keys()
+        .filter(|k| !live_keys.contains(*k))
+        .cloned()
+        .collect();
+    let removed = dead_keys.len();
+    for key in dead_keys {
+        if let Some(entry) = arena.entries.remove(&key) {
+            arena.free_list.push(FreeSpan {
+                offset: entry.offset,
+                len: entry.capacity,
+            });
+        }
+    }
+    if removed > 0 {
+        arena.coalesce_and_truncate_tail();
+    }
+    Ok(removed)
+}
+
 #[cfg(test)]
 pub async fn read_tile(
     session_id: &str,
@@ -563,12 +614,12 @@ pub async fn read_tile(
 
 /// Synchronous in-process scratch disk cleanup used directly by `ink-engine`.
 pub fn clear_scratch_disk_sync(session_id: &str) -> Result<(), String> {
-    let _io_guard = SCRATCH_IO_LOCK
-        .lock()
-        .map_err(|_| "Failed to acquire scratch disk I/O lock".to_string())?;
-
-    if let Ok(mut reg) = SCRATCH_REGISTRY.lock() {
-        reg.remove(session_id);
+    if let Some(arena_arc) = SCRATCH_SESSIONS.write().remove(session_id) {
+        let mut arena = arena_arc.lock();
+        // Close cached File handle BEFORE removing directory on Windows (prevents sharing violation!)
+        arena.file.take();
+        arena.entries.clear();
+        arena.free_list.clear();
     }
 
     let dir = get_scratch_root(session_id);
@@ -595,8 +646,14 @@ mod tests {
 
     #[tokio::test]
     async fn test_scratch_disk_roundtrip() {
-        let session_id = format!("test_session_{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
-        
+        let session_id = format!(
+            "test_session_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+
         let _ = init_scratch_disk(&session_id).await.expect("init failed");
 
         let test_data_1 = vec![42u8; 8192]; // 1-bit tile 8KB
@@ -608,18 +665,21 @@ mod tests {
                 layer_id: "layer_mono".to_string(),
                 tile_x: 0,
                 tile_y: 0,
+                version: 1,
                 data: test_data_1.clone(),
             },
             TileWritePayload {
                 layer_id: "layer_gray".to_string(),
                 tile_x: 1,
                 tile_y: 0,
+                version: 2,
                 data: test_data_2.clone(),
             },
             TileWritePayload {
                 layer_id: "layer_color".to_string(),
                 tile_x: 0,
                 tile_y: 1,
+                version: 3,
                 data: test_data_3.clone(),
             },
         ];
@@ -628,18 +688,98 @@ mod tests {
         assert_eq!(count, 3);
 
         // Read each back
-        let read_1 = read_tile(&session_id, "layer_mono", 0, 0).await.expect("read 1 failed");
+        let read_1 = read_tile(&session_id, "layer_mono", 0, 0)
+            .await
+            .expect("read 1 failed");
         assert_eq!(read_1, test_data_1);
 
-        let read_2 = read_tile(&session_id, "layer_gray", 1, 0).await.expect("read 2 failed");
+        let read_2 = read_tile(&session_id, "layer_gray", 1, 0)
+            .await
+            .expect("read 2 failed");
         assert_eq!(read_2, test_data_2);
 
-        let read_3 = read_tile(&session_id, "layer_color", 0, 1).await.expect("read 3 failed");
+        let read_3 = read_tile(&session_id, "layer_color", 0, 1)
+            .await
+            .expect("read 3 failed");
         assert_eq!(read_3, test_data_3);
+
+        // Verify ONLY 1 arena.bin file exists in session root (zero per-layer / per-version NTFS leaks!)
+        let files: Vec<_> = std::fs::read_dir(get_scratch_root(&session_id))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(
+            files.len(),
+            1,
+            "Session scratch directory must contain exactly one arena.bin file"
+        );
 
         // Clear scratch disk
         clear_scratch_disk(&session_id).await.expect("clear failed");
         assert!(!get_scratch_root(&session_id).exists());
+    }
+
+    #[tokio::test]
+    async fn test_scratch_disk_versioned_arena_freelist_gc_zero_file_leaks() {
+        let session_id = format!(
+            "test_arena_gc_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let _ = init_scratch_disk(&session_id).await.expect("init failed");
+
+        // Write 100 distinct versions across multiple layers — must create ONLY 1 arena.bin file!
+        let mut batch = Vec::new();
+        for v in 1u64..=100 {
+            let mut data = vec![0u8; 4096];
+            for (i, b) in data.iter_mut().enumerate() {
+                *b = ((i as u64).wrapping_mul(31).wrapping_add(v * 17)) as u8;
+            }
+            batch.push(TileWritePayload {
+                layer_id: format!("layer_{}", v % 4),
+                tile_x: (v % 3) as i32,
+                tile_y: (v / 3) as i32,
+                version: v,
+                data,
+            });
+        }
+        assert_eq!(write_tiles(&session_id, batch).await.unwrap(), 100);
+
+        let root = get_scratch_root(&session_id);
+        let entries_on_disk: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(
+            entries_on_disk.len(),
+            1,
+            "100 tile versions across 4 layers must stay in 1 arena.bin file, never 200 files!"
+        );
+        let size_before_gc = std::fs::metadata(root.join("arena.bin")).unwrap().len();
+        assert!(size_before_gc > 0);
+
+        // Retain ONLY versions 1..=5; versions 6..=100 must be GC'd & tail truncated!
+        let mut live = HashSet::new();
+        for v in 1u64..=5 {
+            live.insert((format!("layer_{}", v % 4), (v % 3) as i32, (v / 3) as i32, v));
+        }
+        let reclaimed = retain_session_tiles_sync(&session_id, &live).unwrap();
+        assert_eq!(reclaimed, 95);
+
+        let size_after_gc = std::fs::metadata(root.join("arena.bin")).unwrap().len();
+        assert!(
+            size_after_gc < size_before_gc,
+            "Arena file must shrink after tail-block GC ({size_after_gc} < {size_before_gc})"
+        );
+
+        // Surviving versions read back bit-exact; GC'd versions return Err
+        let v3 = read_tile_versioned_sync(&session_id, "layer_3", 0, 1, 3).unwrap();
+        assert_eq!(v3.len(), 4096);
+        assert!(read_tile_versioned_sync(&session_id, "layer_0", 2, 2, 8).is_err());
+
+        clear_scratch_disk(&session_id).await.expect("clear failed");
     }
 
     #[tokio::test]
@@ -660,6 +800,7 @@ mod tests {
                 layer_id: "raw_layer".to_string(),
                 tile_x: 2,
                 tile_y: 3,
+                version: 7,
                 data: payload.clone(),
             }],
         )
@@ -667,8 +808,7 @@ mod tests {
         .expect("raw write failed");
         assert_eq!(count, 1);
 
-        let read_back = read_tile(&session_id, "raw_layer", 2, 3)
-            .await
+        let read_back = read_tile_versioned_sync(&session_id, "raw_layer", 2, 3, 7)
             .expect("raw read failed");
         assert_eq!(read_back, payload);
 
@@ -683,18 +823,21 @@ mod tests {
                 layer_id: "layer_alpha".to_string(),
                 tile_x: -5,
                 tile_y: 12,
+                version: 0,
                 data: vec![0, 1, 2, 255, 128],
             },
             TileWritePayload {
                 layer_id: "レイヤー_2".to_string(),
                 tile_x: 0,
                 tile_y: -999,
+                version: 0,
                 data: vec![42u8; 8192],
             },
             TileWritePayload {
                 layer_id: "empty_tile".to_string(),
                 tile_x: 3,
                 tile_y: 4,
+                version: 0,
                 data: Vec::new(),
             },
         ];
@@ -713,7 +856,9 @@ mod tests {
         // Empty batch roundtrip
         let empty = pack_tile_batch(&[]).expect("pack empty failed");
         assert_eq!(empty, 0u32.to_le_bytes());
-        assert!(unpack_tile_batch(&empty).expect("unpack empty failed").is_empty());
+        assert!(unpack_tile_batch(&empty)
+            .expect("unpack empty failed")
+            .is_empty());
     }
 
     #[test]
@@ -731,6 +876,7 @@ mod tests {
             layer_id: "l1".to_string(),
             tile_x: 1,
             tile_y: 2,
+            version: 0,
             data: vec![10, 20, 30],
         }])
         .unwrap();

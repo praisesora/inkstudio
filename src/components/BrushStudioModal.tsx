@@ -1,8 +1,9 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import {
   X,
   Paintbrush,
   Spline,
+  Gauge,
   Grid3X3,
   Layers,
   Droplets,
@@ -12,15 +13,18 @@ import {
   RotateCcw,
 } from 'lucide-react';
 import type { BrushCategory, BrushSettings, CspBrush } from '../types/editor';
-import { useToolStore, toolStoreActions } from '../stores';
+import { useToolStore, toolStoreActions, useUiStore } from '../stores';
 import { IconButton } from './ui';
 import { ALL_BUILTIN_BRUSHES } from '../utils/presetBrushes';
 import {
   DEFAULT_BRUSH_PRESET_ID,
   NEUTRAL_BRUSH_DEFAULTS,
+  getFactoryBrushDefaults,
   resetBrushSettingsToDefault,
   saveActivePresetId,
 } from '../utils/brushPresetManager';
+import { hasCustomPenPressure } from '../utils/pressureCurve';
+import { PenPressurePanel } from './PenPressurePanel';
 import {
   getCachedCustomBrushes,
   prepareBrushSettingsForCsp,
@@ -50,6 +54,7 @@ import { isImeComposing, useI18n } from '../i18n';
 type StudioTabId =
   | 'shape'
   | 'stroke'
+  | 'pressure'
   | 'texture'
   | 'dual'
   | 'mixing'
@@ -60,6 +65,7 @@ type StudioTabId =
 const STUDIO_TABS: Array<{ id: StudioTabId; label: string; icon: React.ReactNode }> = [
   { id: 'shape', label: 'Shape & Bristles', icon: <Paintbrush className="w-3.5 h-3.5" /> },
   { id: 'stroke', label: 'Stroke & Taper', icon: <Spline className="w-3.5 h-3.5" /> },
+  { id: 'pressure', label: 'Pressure', icon: <Gauge className="w-3.5 h-3.5" /> },
   { id: 'texture', label: 'Texture & Grain', icon: <Grid3X3 className="w-3.5 h-3.5" /> },
   { id: 'dual', label: 'Dual Brush', icon: <Layers className="w-3.5 h-3.5" /> },
   { id: 'mixing', label: 'Natural Paint', icon: <Droplets className="w-3.5 h-3.5" /> },
@@ -67,6 +73,8 @@ const STUDIO_TABS: Array<{ id: StudioTabId; label: string; icon: React.ReactNode
   { id: 'dynamics', label: 'Sensor Matrix', icon: <Sliders className="w-3.5 h-3.5" /> },
   { id: 'about', label: 'About & Presets', icon: <Info className="w-3.5 h-3.5" /> },
 ];
+
+const VALID_STUDIO_TAB_IDS = new Set<StudioTabId>(STUDIO_TABS.map((tab) => tab.id));
 
 export interface BrushStudioModalProps {
   isOpen: boolean;
@@ -79,21 +87,34 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
   onClose,
   showToast,
 }) => {
-  const { t, tc, td } = useI18n();
+  const { t, td } = useI18n();
   const brushSettings = useToolStore((s) => s.brushSettings);
   const activePreset = useToolStore((s) => s.activePresetId) || DEFAULT_BRUSH_PRESET_ID;
+  const initialStudioTab = useUiStore((s) => s.brushStudioInitialTab);
 
   const [activeTab, setActiveTab] = useState<StudioTabId>('shape');
+  const [liveScratchpadPressure, setLiveScratchpadPressure] = useState<number | null>(null);
   const [brushName, setBrushName] = useState<string>(brushSettings.brushName || 'Brush');
   const [category, setCategory] = useState<BrushCategory | 'custom'>('natural-paint');
   const [description, setDescription] = useState<string>('');
+
+  useEffect(() => {
+    if (!isOpen) {
+      setLiveScratchpadPressure(null);
+      return;
+    }
+    if (initialStudioTab && VALID_STUDIO_TAB_IDS.has(initialStudioTab as StudioTabId)) {
+      setActiveTab(initialStudioTab as StudioTabId);
+    }
+  }, [isOpen, initialStudioTab]);
 
   useEffect(() => {
     if (!isOpen) return;
     const builtin = ALL_BUILTIN_BRUSHES.find((b) => b.id === activePreset);
     const custom = getCachedCustomBrushes().find((b) => b.id === activePreset);
     setBrushName(custom?.name || builtin?.name || brushSettings.brushName || 'Custom Brush');
-    setCategory(custom?.category || builtin?.category || 'custom');
+    const resolvedCategory = custom?.category || builtin?.category || 'custom';
+    setCategory((resolvedCategory as string) === 'texture-fx' ? 'brush' : resolvedCategory);
     setDescription(custom?.desc || builtin?.desc || '');
   }, [isOpen, activePreset, brushSettings.brushName]);
 
@@ -207,11 +228,22 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
     }
   };
 
+  const hasCustomizedPressure = useMemo(
+    () =>
+      hasCustomPenPressure(
+        brushSettings,
+        getFactoryBrushDefaults(activePreset, getCachedCustomBrushes())
+      ),
+    [activePreset, brushSettings]
+  );
+
   if (!isOpen) return null;
 
   const displayBrushName = td(brushName, 'brushName');
   const isTabFeatureActive = (tabId: StudioTabId): boolean => {
     switch (tabId) {
+      case 'pressure':
+        return hasCustomizedPressure;
       case 'texture':
         return (brushSettings.grain ?? brushSettings.textureDensity ?? 0) > 0.01;
       case 'dual':
@@ -252,9 +284,6 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
                 {displayBrushName}
               </h2>
             </div>
-            <span className="text-[9.5px] font-ui-mono px-1.5 py-0.5 rounded-ui-xs bg-ui-input border border-ui-subtle text-ui-secondary uppercase shrink-0">
-              {tc('renderMode', brushSettings.renderMode ?? 'stamp')}
-            </span>
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
@@ -333,6 +362,7 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
             <BrushStudioScratchpad
               brushSettings={brushSettings}
               onPatchSettings={handlePatchSettings}
+              onLivePressureChange={setLiveScratchpadPressure}
             />
           </div>
 
@@ -343,6 +373,17 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
             )}
             {activeTab === 'stroke' && (
               <StrokeTaperTab bs={brushSettings} onPatch={handlePatchSettings} />
+            )}
+            {activeTab === 'pressure' && (
+              <PenPressurePanel
+                layout="studio"
+                brushSettings={brushSettings}
+                presetId={activePreset}
+                customBrushes={getCachedCustomBrushes()}
+                onPatch={handlePatchSettings}
+                liveInputPressure={liveScratchpadPressure}
+                showToast={showToast}
+              />
             )}
             {activeTab === 'texture' && (
               <TextureGrainTab bs={brushSettings} onPatch={handlePatchSettings} />

@@ -137,7 +137,6 @@ export interface UiStoreState {
   isLeftPanelHidden: boolean;
   rightSidebarWidth: number;
   isRightSidebarHidden: boolean;
-  isWebtoonMode: boolean;
   is3DLayerOpen: boolean;
   initial3DFile: File | null;
   appSettings: AppSettings;
@@ -151,10 +150,9 @@ export interface UiStoreState {
   isAppearanceStudioOpen: boolean;
   isAboutModalOpen: boolean;
   isToneModalOpen: boolean;
-  isMangaEffectsModalOpen: boolean;
-  isWebtoonExportModalOpen: boolean;
   isTimelapseExportModalOpen: boolean;
   isBrushStudioModalOpen: boolean;
+  brushStudioInitialTab: string | null;
   isRecoveryModalOpen: boolean;
   crashedSessions: CrashedSessionInfo[];
   tonalModalState: TonalModalState;
@@ -211,7 +209,6 @@ const createInitialUiState = (): UiStoreState => {
     isLeftPanelHidden: false,
     rightSidebarWidth: readStoredNumber('ink_right_sidebar_width_v3', 162),
     isRightSidebarHidden: false,
-    isWebtoonMode: false,
     is3DLayerOpen: false,
     initial3DFile: null,
     appSettings: initialSettings,
@@ -224,10 +221,9 @@ const createInitialUiState = (): UiStoreState => {
     isAppearanceStudioOpen: false,
     isAboutModalOpen: false,
     isToneModalOpen: false,
-    isMangaEffectsModalOpen: false,
-    isWebtoonExportModalOpen: false,
     isTimelapseExportModalOpen: false,
     isBrushStudioModalOpen: false,
+    brushStudioInitialTab: null,
     isRecoveryModalOpen: false,
     crashedSessions: [],
     tonalModalState: { ...DEFAULT_TONAL_MODAL_STATE },
@@ -288,14 +284,6 @@ export const uiStoreActions = {
         isRightSidebarHidden: nextHidden,
       };
     });
-  },
-
-  setWebtoonMode(enabled: boolean): void {
-    useUiStore.setState({ isWebtoonMode: enabled });
-  },
-
-  toggleWebtoonMode(): void {
-    useUiStore.setState((prev) => ({ isWebtoonMode: !prev.isWebtoonMode }));
   },
 
   set3DLayerOpen(open: boolean, initialFile: File | null = null): void {
@@ -472,20 +460,15 @@ export const uiStoreActions = {
     useUiStore.setState({ isToneModalOpen: open });
   },
 
-  setMangaEffectsModalOpen(open: boolean): void {
-    useUiStore.setState({ isMangaEffectsModalOpen: open });
-  },
-
-  setWebtoonExportModalOpen(open: boolean): void {
-    useUiStore.setState({ isWebtoonExportModalOpen: open });
-  },
-
   setTimelapseExportModalOpen(open: boolean): void {
     useUiStore.setState({ isTimelapseExportModalOpen: open });
   },
 
-  setBrushStudioModalOpen(open: boolean): void {
-    useUiStore.setState({ isBrushStudioModalOpen: open });
+  setBrushStudioModalOpen(open: boolean, initialTab?: string | null): void {
+    useUiStore.setState({
+      isBrushStudioModalOpen: open,
+      brushStudioInitialTab: open ? (initialTab ?? null) : null,
+    });
   },
 
   setRecoveryModal(open: boolean, sessions?: CrashedSessionInfo[]): void {
@@ -622,8 +605,6 @@ export function selectIsAnyModalOpen(
     state.isSettingsModalOpen ||
     state.isAboutModalOpen ||
     state.isToneModalOpen ||
-    state.isMangaEffectsModalOpen ||
-    state.isWebtoonExportModalOpen ||
     state.isTimelapseExportModalOpen ||
     state.isRecoveryModalOpen ||
     state.tonalModalState.isOpen ||

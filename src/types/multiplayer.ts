@@ -195,8 +195,6 @@ export type LayerClearableField =
   | 'vectorStrokes'
   | 'comicFrames'
   | 'textData'
-  | 'balloonData'
-  | 'balloons'
   | 'ownerPeerId'
   | 'ownerPeerName'
   | 'reservedByPeerId'

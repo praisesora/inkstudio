@@ -4,11 +4,17 @@
 //! Operates directly on populated sparse tiles without allocating full-resolution canvases
 //! when rendering downscaled thumbnails or previews.
 
-use crate::document::{BlendMode, Document, LayerNode, LayerType};
+use crate::compositor::lut::{
+    build_adjustment_lut_rgba8, evaluate_color_balance_pixel, parse_adjustment_data,
+    ParsedAdjustment,
+};
+use crate::document::{BlendMode, Document, LayerNode, LayerNodeMeta, LayerType};
 use crate::memory::ScratchBackend;
 use crate::tiles::{
-    parse_hex_rgba8, RectI32, TileCoord, TileData, TileStorage, TILE_SIZE, TILE_SIZE_I32,
+    parse_hex_rgba8, RectI32, TileCoord, TileData, TileFormat, TileStorage, BYTES_32BIT,
+    BYTES_8BIT, BYTES_R16F, TILE_PIXELS, TILE_SIZE, TILE_SIZE_I32,
 };
+use half::f16;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -147,6 +153,46 @@ pub fn blend_rgba8_over(dst: &mut [u8], src: &[u8], opacity: f32, mode: BlendMod
         d[1] = ((cg / out_a) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
         d[2] = ((cb / out_a) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
         d[3] = (out_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+    }
+}
+
+/// Composites straight-alpha `src` over straight-alpha `dst` using true `source-atop`
+/// (Porter-Duff `atop` / clipping-mask semantics, matching GPU `compositor/renderer.rs`):
+/// preserves `dst` alpha unchanged and blends straight RGB strictly inside `dst` alpha
+/// without bloating semi-transparent base alpha or washing out clipped color.
+pub fn blend_rgba8_atop(dst: &mut [u8], src: &[u8], opacity: f32, mode: BlendMode) {
+    let op = opacity.clamp(0.0, 1.0);
+    if op <= 0.001 {
+        return;
+    }
+    for (d, s) in dst
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(src.as_chunks::<4>().0.iter())
+    {
+        if d[3] == 0 {
+            continue;
+        }
+        let sa = (s[3] as f32 / 255.0) * op;
+        if sa <= 0.001 {
+            continue;
+        }
+        let dr = d[0] as f32 / 255.0;
+        let dg = d[1] as f32 / 255.0;
+        let db = d[2] as f32 / 255.0;
+        let sr = s[0] as f32 / 255.0;
+        let sg = s[1] as f32 / 255.0;
+        let sb = s[2] as f32 / 255.0;
+
+        let br = blend_channel(mode, dr, sr);
+        let bg = blend_channel(mode, dg, sg);
+        let bb = blend_channel(mode, db, sb);
+
+        let inv = 1.0 - sa;
+        d[0] = ((inv * dr + sa * br) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        d[1] = ((inv * dg + sa * bg) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        d[2] = ((inv * db + sa * bb) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
     }
 }
 
@@ -569,7 +615,7 @@ pub fn composite_document_full_rgba(
 }
 
 #[inline]
-fn apply_layer_color_tint(px: [u8; 4], tint: Option<([u8; 4], [u8; 4])>) -> [u8; 4] {
+pub fn apply_layer_color_tint(px: [u8; 4], tint: Option<([u8; 4], [u8; 4])>) -> [u8; 4] {
     let Some((primary, sub)) = tint else {
         return px;
     };
@@ -579,4 +625,217 @@ fn apply_layer_color_tint(px: [u8; 4], tint: Option<([u8; 4], [u8; 4])>) -> [u8;
     let g = (primary[1] as f32 * (1.0 - lum) + sub[1] as f32 * lum + 0.5).clamp(0.0, 255.0) as u8;
     let b = (primary[2] as f32 * (1.0 - lum) + sub[2] as f32 * lum + 0.5).clamp(0.0, 255.0) as u8;
     [r, g, b, px[3]]
+}
+
+/// Applies CSP Layer Color tint in-place across a straight-alpha RGBA8 tile buffer.
+pub fn apply_layer_color_tint_tile(rgba: &mut [u8], tint: ([u8; 4], [u8; 4])) {
+    for px in rgba.as_chunks_mut::<4>().0 {
+        if px[3] > 0 {
+            *px = apply_layer_color_tint(*px, Some(tint));
+        }
+    }
+}
+
+/// Materializes ONE sparse `256×256` raster tile from `layer` as straight-alpha RGBA8 (`262,144` bytes).
+/// Returns `Ok(None)` when `coord` is absent (transparent) without allocating.
+pub fn read_layer_tile_rgba8(
+    layer: &LayerNode,
+    coord: TileCoord,
+    scratch: Option<&dyn ScratchBackend>,
+) -> Result<Option<Vec<u8>>, String> {
+    let Some(tile_arc) = layer.grid.tiles.get(&coord) else {
+        return Ok(None);
+    };
+    let thresh = layer.meta.mono_threshold.unwrap_or(128);
+    let raw = tile_arc.to_format_raw(TileFormat::Color32Bit, thresh, false, scratch)?;
+    debug_assert_eq!(raw.len(), BYTES_32BIT);
+    Ok(Some(raw))
+}
+
+/// Materializes ONE sparse `256×256` 8-bit mask tile from `layer` (`65,536` bytes).
+/// Returns `Ok(None)` when the layer has no active mask or the tile is uniform `255` (full reveal).
+pub fn read_layer_mask_tile_8bit(
+    layer: &LayerNode,
+    coord: TileCoord,
+    scratch: Option<&dyn ScratchBackend>,
+) -> Result<Option<Vec<u8>>, String> {
+    if !layer.grid.has_mask || !layer.meta.mask_enabled.unwrap_or(true) {
+        return Ok(None);
+    }
+    if let Some(mask_arc) = layer.grid.mask_tiles.get(&coord) {
+        let raw = mask_arc.to_format_raw(TileFormat::Grayscale8Bit, 128, false, scratch)?;
+        debug_assert_eq!(raw.len(), BYTES_8BIT);
+        Ok(Some(raw))
+    } else if layer.grid.mask_default_value == 255 {
+        Ok(None)
+    } else {
+        Ok(Some(vec![layer.grid.mask_default_value; BYTES_8BIT]))
+    }
+}
+
+/// Materializes ONE sparse `256×256` `R16Float` impasto heightfield tile (`131,072` bytes).
+pub fn read_layer_impasto_tile_r16f(
+    layer: &LayerNode,
+    coord: TileCoord,
+    scratch: Option<&dyn ScratchBackend>,
+) -> Result<Option<Vec<u8>>, String> {
+    let Some(imp_arc) = layer.grid.impasto_tiles.get(&coord) else {
+        return Ok(None);
+    };
+    let raw = imp_arc.to_format_raw(TileFormat::Height16Float, 128, false, scratch)?;
+    debug_assert_eq!(raw.len(), BYTES_R16F);
+    Ok(Some(raw))
+}
+
+/// Blends a source `R16Float` impasto heightfield tile onto a destination `R16Float` tile
+/// weighted by the source pixel coverage (`src_rgba` alpha * `opacity`, already mask/clip adjusted).
+pub fn blend_impasto_height_tile(
+    dst_r16f: &mut [u8],
+    src_r16f: &[u8],
+    src_rgba: Option<&[u8]>,
+    opacity: f32,
+) {
+    let op = opacity.clamp(0.0, 1.0);
+    if op <= 0.001 {
+        return;
+    }
+    debug_assert_eq!(dst_r16f.len(), BYTES_R16F);
+    debug_assert_eq!(src_r16f.len(), BYTES_R16F);
+    for i in 0..TILE_PIXELS {
+        let off = i * 2;
+        let sh = f16::from_le_bytes([src_r16f[off], src_r16f[off + 1]]).to_f32();
+        if sh <= 1e-5 || !sh.is_finite() {
+            continue;
+        }
+        let eff_a = if let Some(rgba) = src_rgba {
+            (rgba[i * 4 + 3] as f32 / 255.0) * op
+        } else {
+            op
+        };
+        if eff_a <= 0.001 {
+            continue;
+        }
+        let dh = f16::from_le_bytes([dst_r16f[off], dst_r16f[off + 1]]).to_f32();
+        let dh_safe = if dh.is_finite() { dh.max(0.0) } else { 0.0 };
+        let out_h = (dh_safe + sh * eff_a).clamp(0.0, 4.0);
+        let bits = f16::from_f32(out_h).to_le_bytes();
+        dst_r16f[off] = bits[0];
+        dst_r16f[off + 1] = bits[1];
+    }
+}
+
+/// Pre-compiled non-destructive Adjustment Layer evaluator matching the GPU compositor LUTs
+/// (`compositor::lut`) bit-for-bit, designed for zero-overhead per-tile sparse merges.
+pub enum CompiledAdjustment {
+    PerChannelLut([u8; 1024]),
+    GradientMapLut([u8; 1024]),
+    ColorBalance {
+        shadows: [f32; 3],
+        midtones: [f32; 3],
+        highlights: [f32; 3],
+        preserve_luminosity: bool,
+    },
+}
+
+impl CompiledAdjustment {
+    pub fn from_meta(meta: &LayerNodeMeta) -> Option<Self> {
+        let val = meta.adjustment_data.as_ref()?;
+        let parsed = parse_adjustment_data(val)?;
+        match parsed {
+            ParsedAdjustment::ColorBalance {
+                shadows,
+                midtones,
+                highlights,
+                preserve_luminosity,
+            } => Some(Self::ColorBalance {
+                shadows,
+                midtones,
+                highlights,
+                preserve_luminosity,
+            }),
+            other => {
+                let (mode, lut) = build_adjustment_lut_rgba8(&other);
+                if mode == 1 {
+                    Some(Self::GradientMapLut(lut))
+                } else {
+                    Some(Self::PerChannelLut(lut))
+                }
+            }
+        }
+    }
+
+    /// Evaluates this adjustment in-place over non-transparent pixels of a `256×256` RGBA8 tile,
+    /// honoring layer opacity, blend mode, optional 8-bit layer mask, and optional clipping alpha.
+    pub fn apply_to_tile(
+        &self,
+        dst_rgba: &mut [u8],
+        opacity: f32,
+        blend_mode: BlendMode,
+        mask: Option<&[u8]>,
+        clip_alpha: Option<&[u8]>,
+    ) {
+        let op = opacity.clamp(0.0, 1.0);
+        if op <= 0.001 {
+            return;
+        }
+        let is_normal = matches!(blend_mode, BlendMode::Normal | BlendMode::PassThrough);
+        for (i, px) in dst_rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            if px[3] == 0 {
+                continue;
+            }
+            let mut strength = op;
+            if let Some(m) = mask {
+                strength *= m[i] as f32 / 255.0;
+            }
+            if let Some(ca) = clip_alpha {
+                strength *= ca[i] as f32 / 255.0;
+            }
+            if strength <= 0.001 {
+                continue;
+            }
+            let [r, g, b] = [px[0], px[1], px[2]];
+            let [ar, ag, ab] = match self {
+                Self::PerChannelLut(lut) => [
+                    lut[usize::from(r) * 4],
+                    lut[usize::from(g) * 4 + 1],
+                    lut[usize::from(b) * 4 + 2],
+                ],
+                Self::GradientMapLut(lut) => {
+                    let lum = ((u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114 + 500)
+                        / 1000)
+                        .min(255) as usize;
+                    [lut[lum * 4], lut[lum * 4 + 1], lut[lum * 4 + 2]]
+                }
+                Self::ColorBalance {
+                    shadows,
+                    midtones,
+                    highlights,
+                    preserve_luminosity,
+                } => evaluate_color_balance_pixel(
+                    r,
+                    g,
+                    b,
+                    *shadows,
+                    *midtones,
+                    *highlights,
+                    *preserve_luminosity,
+                ),
+            };
+
+            let (tr, tg, tb) = if is_normal {
+                (ar as f32 / 255.0, ag as f32 / 255.0, ab as f32 / 255.0)
+            } else {
+                (
+                    blend_channel(blend_mode, r as f32 / 255.0, ar as f32 / 255.0),
+                    blend_channel(blend_mode, g as f32 / 255.0, ag as f32 / 255.0),
+                    blend_channel(blend_mode, b as f32 / 255.0, ab as f32 / 255.0),
+                )
+            };
+
+            let inv = 1.0 - strength;
+            px[0] = ((r as f32 * inv + tr * 255.0 * strength) + 0.5).clamp(0.0, 255.0) as u8;
+            px[1] = ((g as f32 * inv + tg * 255.0 * strength) + 0.5).clamp(0.0, 255.0) as u8;
+            px[2] = ((b as f32 * inv + tb * 255.0 * strength) + 0.5).clamp(0.0, 255.0) as u8;
+        }
+    }
 }

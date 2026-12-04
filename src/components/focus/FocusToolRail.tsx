@@ -1,4 +1,4 @@
-import React, { useRef } from 'react';
+import React, { useEffect, useRef } from 'react';
 import {
   Blend,
   BoxSelect,
@@ -16,7 +16,12 @@ import { ToolType } from '../../types/editor';
 import { FocusHudPoint } from '../../types/workspace';
 import { toolStoreActions, useToolStore } from '../../stores';
 import { LiquifyIcon } from '../LiquifyIcon';
-import { FocusGripDots, getFocusHudSurfaceStyle, useFocusHudDrag } from './focusHudUtils';
+import {
+  FocusGripDots,
+  getFocusHudSurfaceStyle,
+  notifyOccludersDirty,
+  useFocusHudDrag,
+} from './focusHudUtils';
 import { useI18n } from '../../i18n';
 
 export interface FocusToolRailProps {
@@ -49,6 +54,11 @@ export const FocusToolRail: React.FC<FocusToolRailProps> = React.memo(
       railRef,
       customPosition
     );
+
+    useEffect(() => {
+      notifyOccludersDirty();
+      return () => notifyOccludersDirty();
+    }, [leftHandedMode, customPosition?.x, customPosition?.y]);
 
     const tools: Array<{
       id: ToolType;
@@ -106,6 +116,7 @@ export const FocusToolRail: React.FC<FocusToolRailProps> = React.memo(
         aria-label={t('Focus Tool Rail')}
         aria-orientation="vertical"
         data-testid="focus-tool-rail"
+        data-native-occluder="true"
         data-anchor-side={anchorSide}
         data-hud-blur={floatingOpacity < 0.98 ? 'true' : 'false'}
         data-auto-faded={String(isAutoFaded)}

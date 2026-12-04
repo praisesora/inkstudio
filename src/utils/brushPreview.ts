@@ -25,7 +25,8 @@ import {
   SurfaceTextureId,
 } from '../types/editor';
 import { getBuiltinBrushConfig } from './presetBrushes';
-import { evaluateFastSpline, getLegacyPencilPresetDefaults } from './brushMath';
+import { getLegacyPencilPresetDefaults } from './brushMath';
+import { evaluatePenPressureCurve, resolveEffectiveBrushPressureCurve } from './pressureCurve';
 import { resolveDualBrushConfig } from './dualBrushConfig';
 import { isNativeCanvasActive, renderNativeBrushPreview } from './nativeEngineBridge';
 import { recoveryService } from '../services/recoveryService';
@@ -83,6 +84,11 @@ export interface BrushPreviewOptions {
   adjustDensityByGap?: boolean;
   antiAlias?: number;
   pressureCurve?: [number, number][];
+  pressureCurveGamma?: number;
+  pressureSmoothing?: number;
+  pressureInputMin?: number;
+  pressureInputMax?: number;
+  ignoreGlobalPressureCurve?: boolean;
   velocityCurve?: [number, number][];
   sizeSensor?: CspSensorConfig;
   opacitySensor?: CspSensorConfig;
@@ -346,8 +352,40 @@ function enqueueNativePreviewTask(task: NativePreviewTask, debounceMs: number): 
   }
 }
 
+const assetFingerprintCache = new Map<string, string>();
+const MAX_ASSET_FINGERPRINT_ENTRIES = 256;
+
+function fingerprintDataUrl(value?: string): string {
+  if (!value) return '';
+  const cached = assetFingerprintCache.get(value);
+  if (cached !== undefined) return cached;
+  let h = 0x811c9dc5;
+  for (let i = 0; i < value.length; i++) {
+    h ^= value.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  const fp = `${h.toString(16)}_${value.length}`;
+  if (assetFingerprintCache.size >= MAX_ASSET_FINGERPRINT_ENTRIES) {
+    const firstKey = assetFingerprintCache.keys().next().value;
+    if (firstKey !== undefined) assetFingerprintCache.delete(firstKey);
+  }
+  assetFingerprintCache.set(value, fp);
+  return fp;
+}
+
 function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
+}
+
+function stripUndefined<T extends object>(obj: T): Partial<T> {
+  const out: Partial<T> = {};
+  for (const key of Object.keys(obj) as Array<keyof T>) {
+    const value = obj[key];
+    if (value !== undefined) {
+      out[key] = value;
+    }
+  }
+  return out;
 }
 
 function buildCacheKey(
@@ -371,14 +409,42 @@ function buildCacheKey(
     options.renderMode ?? 'stamp',
     Boolean(options.isRibbon),
     Boolean(options.colorMixing),
+    Math.round((options.amountOfPaint ?? 0.7) * 100),
+    Boolean(options.useBlur),
+    Math.round((options.blurStrength ?? 0) * 100),
     Boolean(options.dualBrush),
     Boolean(options.spray?.enabled),
     options.bristle?.profile ?? '',
     options.bristle?.count ?? 0,
     options.naturalPaint?.enabled ?? false,
     options.impasto?.enabled ?? false,
-    options.customTipDataUrl?.slice(0, 40) ?? '',
+    fingerprintDataUrl(options.customTipDataUrl || options.subTips?.[0]?.dataUrl),
     options.subTips?.length ?? 0,
+    fingerprintDataUrl(options.dualTipDataUrl ?? options.dualBrushConfig?.tipDataUrl),
+    options.surfaceTextureId ?? fingerprintDataUrl(options.paperTexture),
+    options.paperTextureMode ?? '',
+    Boolean(options.paperTextureEmphasizeDensity),
+    Boolean(options.paperTextureApplyEachPlot),
+    Boolean(options.paperTextureInverted),
+    Math.round((options.paperTextureContrast ?? 0) * 100),
+    Math.round((options.paperTextureBrightness ?? 0) * 100),
+    Math.round((options.paperTextureScale ?? 100) * 10),
+    Math.round((options.paperTextureRotate ?? 0) * 10),
+    Math.round((options.paperTextureOffsetX ?? 0) * 10),
+    Math.round((options.paperTextureOffsetY ?? 0) * 10),
+    options.grainMappingMode ?? '',
+    options.dualSurfaceTextureId ?? '',
+    Math.round((options.dualGrainDepth ?? 0) * 100),
+    Math.round((options.customTipAngle ?? 0) * 10),
+    Math.round((options.thickness ?? 1) * 100),
+    options.usePressure !== false,
+    Math.round((options.minSizeFactor ?? 0.15) * 100),
+    Math.round((options.pressureCurveGamma ?? 1.0) * 100),
+    Math.round((options.pressureInputMin ?? 0) * 100),
+    Math.round((options.pressureInputMax ?? 1) * 100),
+    options.pressureCurve ?? options.sizeSensor?.pressureCurve ?? null,
+    options.opacitySensor?.usePressure ? Math.round((options.opacitySensor.pressureMin ?? 0) * 100) : -1,
+    options.densitySensor?.usePressure ? Math.round((options.densitySensor.pressureMin ?? 0) * 100) : -1,
     strokeColor,
     bgColor,
   ]);
@@ -390,20 +456,28 @@ function buildScurvePoints(
   displayWidth: number,
   minSizeFactor: number,
   usePressure: boolean,
-  pressureCurve?: [number, number][]
+  options: BrushPreviewOptions
 ): Point[] {
   const steps = 48;
   const padX = Math.max(8, width * 0.1);
   const spanX = Math.max(16, width - padX * 2);
   const midY = height * 0.5;
   const ampY = Math.max(4, height * 0.28);
+  const effectiveCurve = resolveEffectiveBrushPressureCurve(options);
+  const calibration = {
+    pressureCurve: effectiveCurve,
+    pressureCurveGamma: options.pressureCurveGamma,
+    pressureInputMin: options.pressureInputMin,
+    pressureInputMax: options.pressureInputMax,
+    ignoreGlobalPressureCurve: true,
+  };
   const pts: Point[] = [];
   for (let i = 0; i <= steps; i++) {
     const t = i / steps;
     const x = padX + spanX * t;
     const y = midY - Math.sin(t * Math.PI * 2) * ampY;
     const rawP = clamp(Math.pow(Math.sin(t * Math.PI), 0.65), 0.08, 1.0);
-    const p = pressureCurve ? evaluateFastSpline(rawP, pressureCurve) : rawP;
+    const p = evaluatePenPressureCurve(rawP, calibration, null);
     const w = usePressure ? displayWidth * (minSizeFactor + (1 - minSizeFactor) * p) : displayWidth;
     pts.push({
       x,
@@ -423,6 +497,129 @@ export function calculatePreviewWidth(size: number, height: number, dpr: number 
   return clamp(size * dpr * 0.75, 2.0 * dpr, Math.max(4, height * 0.54));
 }
 
+function applyDeterministicGrainBreakup(
+  ctx: CanvasRenderingContext2D,
+  pts: Point[],
+  grainStrength: number
+): void {
+  if (grainStrength <= 0.18 || pts.length === 0) return;
+  let seed = 0x51f15e1d;
+  const rand = () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+  ctx.save();
+  ctx.globalCompositeOperation = 'destination-out';
+  const poresPerPt = Math.max(3, Math.min(14, Math.round(grainStrength * 14)));
+  const poreAlpha = clamp(grainStrength * 0.48, 0.12, 0.52);
+  ctx.fillStyle = '#000000';
+  for (let i = 0; i < pts.length; i++) {
+    const pt = pts[i];
+    const spread = Math.max(1.5, pt.width * 0.56);
+    const pressureFill = clamp(1.15 - pt.pressure * 0.55, 0.35, 1.0);
+    for (let j = 0; j < poresPerPt; j++) {
+      const ox = (rand() * 2 - 1) * spread;
+      const oy = (rand() * 2 - 1) * spread;
+      const r = Math.max(0.45, (0.55 + rand() * 0.95) * (pt.width * 0.075 + 0.45));
+      ctx.globalAlpha = poreAlpha * pressureFill * (0.45 + rand() * 0.55);
+      ctx.beginPath();
+      ctx.arc(pt.x + ox, pt.y + oy, r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  ctx.restore();
+}
+
+function renderLightweightBlenderPreview(
+  ctx: CanvasRenderingContext2D,
+  pts: Point[],
+  strokeColor: string,
+  options: BrushPreviewOptions,
+  displayWidth: number
+): void {
+  const opacity = clamp(options.opacity ?? 1.0, 0.2, 1.0);
+  const grainStrength = clamp(options.grain ?? options.textureDensity ?? 0, 0, 1);
+  const isDryToothBlend = grainStrength > 0.25 && !options.useBlur;
+  const stretch = clamp(options.colorStretch ?? 0.65, 0.15, 1.0);
+
+  ctx.save();
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  ctx.fillStyle = strokeColor;
+  ctx.strokeStyle = strokeColor;
+
+  // Soft seeded pigment cloud on the entry half of the S-curve to show tonal pickup & smear
+  const firstPt = pts[0];
+  const midPt = pts[Math.floor(pts.length * 0.32)] ?? firstPt;
+  if (firstPt && midPt) {
+    const patchR = Math.max(4, displayWidth * 0.72);
+    ctx.globalAlpha = opacity * 0.2;
+    ctx.beginPath();
+    ctx.arc(firstPt.x + (midPt.x - firstPt.x) * 0.35, firstPt.y, patchR, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Soft outer feathered blend ribbon tapering smoothly from picked-up pigment to wispy dissolve
+  const passes = options.useBlur
+    ? [
+        { scale: 1.48, alpha: 0.14 },
+        { scale: 1.12, alpha: 0.24 },
+        { scale: 0.72, alpha: 0.34 },
+      ]
+    : [
+        { scale: 1.24, alpha: 0.18 },
+        { scale: 0.88, alpha: 0.36 },
+      ];
+
+  for (const pass of passes) {
+    for (let i = 1; i < pts.length; i++) {
+      const p0 = pts[i - 1];
+      const p1 = pts[i];
+      const t = i / Math.max(1, pts.length - 1);
+      // Pigment fades along stroke length according to colorStretch
+      const carry = clamp(1.0 - t * (1.05 - stretch * 0.65), 0.12, 1.0);
+      ctx.globalAlpha = clamp(opacity * pass.alpha * carry, 0.03, 0.78);
+      ctx.beginPath();
+      ctx.moveTo(p0.x, p0.y);
+      ctx.lineTo(p1.x, p1.y);
+      ctx.lineWidth = Math.max(1.0, ((p0.width + p1.width) * 0.5) * pass.scale);
+      ctx.stroke();
+    }
+  }
+
+  // Directional smear filaments (fine hair/oil/chalk drag streaks)
+  const strands = isDryToothBlend ? 7 : options.useBlur ? 4 : 6;
+  for (let s = 0; s < strands; s++) {
+    const frac = strands > 1 ? (s / (strands - 1)) * 2 - 1 : 0;
+    ctx.beginPath();
+    for (let i = 0; i < pts.length; i++) {
+      const pt = pts[i];
+      const prev = pts[Math.max(0, i - 1)];
+      const next = pts[Math.min(pts.length - 1, i + 1)];
+      const tx = next.x - prev.x;
+      const ty = next.y - prev.y;
+      const len = Math.hypot(tx, ty) || 1;
+      const nx = -ty / len;
+      const ny = tx / len;
+      const off = frac * pt.width * 0.38;
+      const sx = pt.x + nx * off;
+      const sy = pt.y + ny * off;
+      if (i === 0) ctx.moveTo(sx, sy);
+      else ctx.lineTo(sx, sy);
+    }
+    ctx.globalAlpha = opacity * (isDryToothBlend ? 0.32 : 0.24) * (1 - Math.abs(frac) * 0.45);
+    ctx.lineWidth = Math.max(0.7, (displayWidth / strands) * (isDryToothBlend ? 0.85 : 0.7));
+    ctx.stroke();
+  }
+
+  ctx.restore();
+
+  // Preserve crisp chalk/pastel dry tooth across blended smudge for dry-media blenders
+  if (isDryToothBlend) {
+    applyDeterministicGrainBreakup(ctx, pts, clamp(grainStrength * 1.15, 0.35, 0.95));
+  }
+}
+
 function renderLightweightScurvePreview(
   ctx: CanvasRenderingContext2D,
   pts: Point[],
@@ -432,14 +629,33 @@ function renderLightweightScurvePreview(
 ): void {
   const hardness = clamp(options.hardness ?? 0.9, 0.05, 1.0);
   const opacity = clamp(options.opacity ?? 1.0, 0.08, 1.0);
+  const grainStrength = clamp(options.grain ?? options.textureDensity ?? 0, 0, 1);
+  const isPureBlender =
+    Boolean(options.colorMixing) &&
+    (options.amountOfPaint ?? 0.7) < 0.15 &&
+    !options.naturalPaint?.enabled;
   const isBristle =
     options.renderMode === 'bristle-ribbon' ||
     options.renderMode === 'bristle-hybrid' ||
     Boolean(options.naturalPaint?.enabled) ||
     Boolean(options.impasto?.enabled);
   const isSpray = Boolean(options.spray?.enabled);
-  const tipImg = options.customTipImage;
+  const tipImg = options.customTipImage ?? options.subTipImages?.[0];
+  const readySubTips = (options.subTipImages ?? []).filter(
+    (img) => img && img.complete && (img.naturalWidth || img.width) > 0
+  );
+  const tipPool =
+    readySubTips.length > 0
+      ? readySubTips
+      : tipImg && tipImg.complete && (tipImg.naturalWidth || tipImg.width) > 0
+        ? [tipImg]
+        : [];
   const spacingPx = Math.max(1.2, displayWidth * clamp(options.spacing ?? 0.12, 0.05, 0.85));
+
+  if (isPureBlender) {
+    renderLightweightBlenderPreview(ctx, pts, strokeColor, options, displayWidth);
+    return;
+  }
 
   ctx.save();
   ctx.globalAlpha = opacity;
@@ -496,11 +712,21 @@ function renderLightweightScurvePreview(
       ctx.stroke();
     }
     ctx.restore();
+    if (grainStrength > 0.25) {
+      applyDeterministicGrainBreakup(ctx, pts, grainStrength * 0.65);
+    }
     return;
   }
 
-  if (tipImg && tipImg.complete && (tipImg.naturalWidth || tipImg.width) > 0) {
+  if (tipPool.length > 0) {
+    const tipThickness = clamp(options.thickness ?? 1, 0.15, 1.0);
+    const angleRad = ((options.customTipAngle ?? 0) * Math.PI) / 180;
+    const canTransform =
+      Math.abs(angleRad) > 0.001 &&
+      typeof ctx.translate === 'function' &&
+      typeof ctx.rotate === 'function';
     let acc = 0;
+    let stampIdx = 0;
     for (let i = 1; i < pts.length; i++) {
       const p0 = pts[i - 1];
       const p1 = pts[i];
@@ -511,23 +737,53 @@ function renderLightweightScurvePreview(
         const x = p0.x + (p1.x - p0.x) * t;
         const y = p0.y + (p1.y - p0.y) * t;
         const w = p0.width + (p1.width - p0.width) * t;
-        ctx.drawImage(tipImg, x - w * 0.5, y - w * 0.5, w, w);
+        const h = w * tipThickness;
+        const stampImg = tipPool[stampIdx % tipPool.length];
+        stampIdx += 1;
+        if (canTransform) {
+          ctx.save();
+          ctx.translate(x, y);
+          ctx.rotate(angleRad);
+          ctx.drawImage(stampImg, -w * 0.5, -h * 0.5, w, h);
+          ctx.restore();
+        } else {
+          ctx.drawImage(stampImg, x - w * 0.5, y - h * 0.5, w, h);
+        }
       }
       acc = 0;
     }
+    if (!options.isColorTip) {
+      ctx.globalCompositeOperation = 'source-in';
+      ctx.globalAlpha = 1.0;
+      ctx.fillStyle = strokeColor;
+      ctx.fillRect(0, 0, ctx.canvas.width, ctx.canvas.height);
+    }
     ctx.restore();
+    if (grainStrength > 0.22) {
+      applyDeterministicGrainBreakup(ctx, pts, grainStrength);
+    }
     return;
   }
 
-  // Smooth tapered soft/hard S-curve stamp preview
+  // Smooth tapered soft/hard S-curve stamp preview (with optional pressure opacity modulation)
+  const useOpPressure = Boolean(options.opacitySensor?.usePressure || options.densitySensor?.usePressure);
+  const opMin = options.opacitySensor?.usePressure
+    ? clamp(options.opacitySensor.pressureMin ?? 0, 0, 1)
+    : options.densitySensor?.usePressure
+      ? clamp(options.densitySensor.pressureMin ?? 0, 0, 1)
+      : 1;
   const blurPasses = hardness < 0.75 ? 2 : 1;
   for (let pass = 0; pass < blurPasses; pass++) {
     const scale = pass === 0 && blurPasses === 2 ? 1.28 : 1.0;
-    const alpha = pass === 0 && blurPasses === 2 ? opacity * 0.35 : opacity;
-    ctx.globalAlpha = alpha;
+    const passAlpha = pass === 0 && blurPasses === 2 ? opacity * 0.35 : opacity;
     for (let i = 1; i < pts.length; i++) {
       const p0 = pts[i - 1];
       const p1 = pts[i];
+      const avgP = (p0.pressure + p1.pressure) * 0.5;
+      const segAlpha = useOpPressure
+        ? clamp(passAlpha * (opMin + (1 - opMin) * avgP), 0.03, 1)
+        : passAlpha;
+      ctx.globalAlpha = segAlpha;
       ctx.beginPath();
       ctx.moveTo(p0.x, p0.y);
       ctx.lineTo(p1.x, p1.y);
@@ -536,6 +792,9 @@ function renderLightweightScurvePreview(
     }
   }
   ctx.restore();
+  if (grainStrength > 0.22) {
+    applyDeterministicGrainBreakup(ctx, pts, grainStrength);
+  }
 }
 
 export function renderBrushStrokePreview(
@@ -573,13 +832,23 @@ export function renderBrushPreview(
 
   const builtinCfg = options.preset ? getBuiltinBrushConfig(options.preset) : undefined;
   const legacyPencil = getLegacyPencilPresetDefaults(options.preset);
-  const merged = { ...legacyPencil, ...builtinCfg, ...options };
+  const definedBuiltin: Partial<BrushPreviewOptions> | undefined = builtinCfg
+    ? stripUndefined(builtinCfg)
+    : undefined;
+  const definedOptions: Partial<BrushPreviewOptions> = stripUndefined(options);
+  const merged: BrushPreviewOptions = { ...legacyPencil, ...definedBuiltin, ...definedOptions };
+  if (definedBuiltin?.dualBrushConfig && definedOptions.dualBrushConfig) {
+    merged.dualBrushConfig = {
+      ...definedBuiltin.dualBrushConfig,
+      ...stripUndefined(definedOptions.dualBrushConfig),
+    };
+  }
 
-  const isEraser = options.tool === 'eraser';
+  const isEraser = merged.tool === 'eraser';
   const strokeColor =
-    options.color ??
-    (isEraser ? '#9ca3af' : options.isSelected ? '#ffffff' : '#e4e4e7');
-  const bgColor = options.backgroundColor ?? 'transparent';
+    merged.color ??
+    (isEraser ? '#9ca3af' : merged.isSelected ? '#ffffff' : '#e4e4e7');
+  const bgColor = merged.backgroundColor ?? 'transparent';
 
   const cacheKey = buildCacheKey(merged, targetWidth, targetHeight, strokeColor, bgColor);
   const cached = previewCache.get(cacheKey);
@@ -603,7 +872,7 @@ export function renderBrushPreview(
       displayWidth,
       minSizeFactor,
       usePressure,
-      merged.pressureCurve
+      merged
     );
 
     const offscreen = document.createElement('canvas');
@@ -613,15 +882,56 @@ export function renderBrushPreview(
     if (!offCtx) return;
 
     if (bgColor && bgColor !== 'transparent') {
+      const strokeLayer = document.createElement('canvas');
+      strokeLayer.width = targetWidth;
+      strokeLayer.height = targetHeight;
+      const strokeCtx = strokeLayer.getContext('2d');
       offCtx.fillStyle = bgColor;
       offCtx.fillRect(0, 0, targetWidth, targetHeight);
+      if (strokeCtx) {
+        renderLightweightScurvePreview(strokeCtx, pts, strokeColor, merged, displayWidth);
+        offCtx.drawImage(strokeLayer, 0, 0);
+      } else {
+        renderLightweightScurvePreview(offCtx, pts, strokeColor, merged, displayWidth);
+      }
+    } else {
+      renderLightweightScurvePreview(offCtx, pts, strokeColor, merged, displayWidth);
     }
-    renderLightweightScurvePreview(offCtx, pts, strokeColor, merged, displayWidth);
 
     ctx.clearRect(0, 0, targetWidth, targetHeight);
     ctx.drawImage(offscreen, 0, 0);
 
-    setCachedPreview(cacheKey, offscreen, false);
+    // Avoid caching a provisional round-stroke fallback while a procedural/custom tip PNG
+    // is still decoding asynchronously; once decode completes, the re-render caches the real tip.
+    const usesTipImageInCanvas2d =
+      !(
+        Boolean(merged.colorMixing) &&
+        (merged.amountOfPaint ?? 0.7) < 0.15 &&
+        !merged.naturalPaint?.enabled
+      ) &&
+      !Boolean(merged.spray?.enabled) &&
+      !(
+        merged.renderMode === 'bristle-ribbon' ||
+        merged.renderMode === 'bristle-hybrid' ||
+        Boolean(merged.naturalPaint?.enabled) ||
+        Boolean(merged.impasto?.enabled)
+      );
+    const expectsTipImage = Boolean(
+      merged.customTipDataUrl || (merged.subTips && merged.subTips.length > 0)
+    );
+    const hasReadyTipImage = Boolean(
+      (merged.customTipImage &&
+        merged.customTipImage.complete &&
+        (merged.customTipImage.naturalWidth || merged.customTipImage.width) > 0) ||
+        merged.subTipImages?.some(
+          (img) => img && img.complete && (img.naturalWidth || img.width) > 0
+        )
+    );
+    const isProvisionalCanvas2d = usesTipImageInCanvas2d && expectsTipImage && !hasReadyTipImage;
+
+    if (!isProvisionalCanvas2d) {
+      setCachedPreview(cacheKey, offscreen, false);
+    }
   }
 
   // On Windows Desktop with native DX12 engine active, queue a concurrency-limited GPU upgrade
@@ -654,6 +964,11 @@ export function renderBrushPreview(
       postCorrection: 0,
       sharpCorners: true,
       pressureCurve: merged.pressureCurve,
+      pressureCurveGamma: merged.pressureCurveGamma,
+      pressureSmoothing: merged.pressureSmoothing,
+      pressureInputMin: merged.pressureInputMin,
+      pressureInputMax: merged.pressureInputMax,
+      ignoreGlobalPressureCurve: merged.ignoreGlobalPressureCurve,
       sizeSensor: merged.sizeSensor,
       opacitySensor: merged.opacitySensor,
       densitySensor: merged.densitySensor,
@@ -694,6 +1009,13 @@ export function renderBrushPreview(
       paperTextureMode: merged.paperTextureMode,
       paperTextureScale: merged.paperTextureScale,
       paperTextureRotate: merged.paperTextureRotate,
+      paperTextureOffsetX: merged.paperTextureOffsetX,
+      paperTextureOffsetY: merged.paperTextureOffsetY,
+      paperTextureContrast: merged.paperTextureContrast,
+      paperTextureBrightness: merged.paperTextureBrightness,
+      paperTextureApplyEachPlot: merged.paperTextureApplyEachPlot,
+      paperTextureEmphasizeDensity: merged.paperTextureEmphasizeDensity,
+      paperTextureInverted: merged.paperTextureInverted,
       dualBrush: Boolean(dualCfg?.enabled),
       dualBrushConfig: dualCfg ?? undefined,
       dualSurfaceTextureId: merged.dualSurfaceTextureId,

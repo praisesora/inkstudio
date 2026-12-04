@@ -711,7 +711,7 @@ describe('canvasResizeCrop geometry & draft engine', () => {
 // ---------------------------------------------------------------------------
 
 describe('useLayerResize custom crop offsets & non-raster layer transform', () => {
-  it('shifts comic frames, vectors, text, and balloons by exact manual offset on crop and expand', () => {
+  it('shifts comic frames, vectors, and text by exact manual offset on crop and expand', () => {
     const dom = installMiniDom();
     try {
       const origDims: CanvasDimensions = { width: 400, height: 300, dpi: 300 };

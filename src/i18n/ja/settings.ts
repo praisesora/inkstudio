@@ -205,18 +205,14 @@ export const JA_SETTINGS: TranslationDictionary = {
   'Place and edit manga typography': 'テキストの配置と編集',
   'Manga Frame Tool': 'コマ枠ツール',
   'Create panel borders': '漫画のコマ枠を作成',
-  'Speech Balloon': 'フキダシ',
-  'Draw parametric speech balloons': 'パラメトリックなフキダシを作成',
-  'Vector Edit Tool': '線修正ツール',
-  'Pinch, simplify, and adjust vector strokes': 'ベクター線のつまみ・単純化・線幅調整',
   '3D Object & Camera Tool': '3Dオブジェクト・カメラツール',
   'Manipulate 3D models, lighting, camera, and poses on the canvas':
     'キャンバス上で3Dモデル・光源・カメラ・ポーズを操作',
   'Selection Pen': '選択ペン',
   'Paint freehand selection mask strokes': 'ブラシのように描いて選択範囲を作成',
   'Object Tool': 'オブジェクトツール',
-  'Select and manipulate vector, balloon, and frame objects':
-    'ベクター線・フキダシ・コマ枠オブジェクトを選択して操作',
+  'Select and manipulate vector and frame objects':
+    'ベクター線・コマ枠オブジェクトを選択して操作',
   'Previous Sub Tool': '前のサブツール',
   'Switch to the previous sub tool in the active group':
     '現在のグループ内の前のサブツールに切り替え',
@@ -906,7 +902,6 @@ export const JA_SETTINGS: TranslationDictionary = {
   'Bézier Pen': 'ベジェ曲線ペン',
   'Frame Border': 'コマ枠',
   'Object': 'オブジェクト',
-  'Correct Line': '線修正',
   '3D Object & Camera': '3Dオブジェクト・カメラ',
 
   // =========================================================================

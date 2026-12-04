@@ -317,9 +317,7 @@ pub fn can_single_unit_bake_with_blend_mode(
     }
     let has_visible_clipped = unit.group.clipped_nodes.iter().any(|cn| {
         layers.get(cn.layer_index).is_some_and(|cl| {
-            is_node_visible(cl, cel_overrides)
-                && cl.meta.opacity > 0.001
-                && !cl.meta.layer_type.is_folder_like()
+            is_node_visible(cl, cel_overrides) && cl.meta.opacity > 0.001
         })
     });
     if has_visible_clipped {

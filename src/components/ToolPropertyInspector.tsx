@@ -37,6 +37,7 @@ import {
   CspTipFlipMode,
   CspTaperSettings,
   CspSpraySettings,
+  SurfaceTextureId,
   ShapeKind,
   ShapeDrawMode,
   ShapeFillColorMode,
@@ -63,14 +64,24 @@ import {
 } from '../utils/toolConfigs';
 import { saveCustomBrushDebounced } from '../utils/brushStorage';
 import { resolveBrushTipImage } from '../utils/brushOutline';
-import { ALL_BUILTIN_BRUSHES } from '../utils/presetBrushes';
+import { ALL_BUILTIN_BRUSHES, getPreloadedBuiltinTipImage } from '../utils/presetBrushes';
 import {
+  SURFACE_TEXTURE_CATALOG,
+  getSurfaceTextureDataUrl,
+} from '../utils/proceduralBrushTips';
+import {
+  getFactoryBrushDefaults,
   resetBrushSettingsToDefault,
   ERASER_PRESET_ID,
   DEFAULT_BRUSH_PRESET_ID,
 } from '../utils/brushPresetManager';
 import { renderBrushStrokePreview } from '../utils/brushPreview';
-import { CSP_PRESSURE_CURVE_PRESETS } from '../utils/brushMath';
+import {
+  detectMatchingPressurePreset,
+  hasCustomPenPressure,
+  pressureGammaToSensitivity,
+  resolveEffectiveBrushPressureCurve,
+} from '../utils/pressureCurve';
 import {
   useToolStore,
   toolStoreActions,
@@ -80,6 +91,7 @@ import {
 } from '../stores';
 import { Tool3DPropertyInspector } from './Tool3DPropertyInspector';
 import { PigmentBlendControl } from './PigmentBlendControl';
+import { PenPressurePanel } from './PenPressurePanel';
 import { resolveBrushCursorRotationSpec } from './canvasArea/types';
 import { resolveAppearanceTokens } from '../utils/themeEngine';
 import {
@@ -181,7 +193,7 @@ const LIQUIFY_MODES: Array<{ id: LiquifyMode; label: string }> = [
   { id: 'reconstruct', label: 'Reconstruct' },
 ];
 
-type InspectorAccordionId = 'ink' | 'tip' | 'stroke' | 'mixing' | 'texture' | 'dynamics';
+type InspectorAccordionId = 'ink' | 'tip' | 'pressure' | 'stroke' | 'mixing' | 'texture' | 'dynamics';
 
 const DEFAULT_TAPER: CspTaperSettings = {
   useIn: false,
@@ -258,8 +270,6 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
     const primaryColor = useToolStore((s) => s.primaryColor);
     const secondaryColor = useToolStore((s) => s.secondaryColor);
     const isTransparentColor = useToolStore((s) => s.isTransparentColor);
-    const balloonSettings = useToolStore((s) => s.balloonSettings);
-    const vectorEditSettings = useToolStore((s) => s.vectorEditSettings);
     const wandSettings = useToolStore((s) => s.wandSettings);
     const isHidden = useUiStore((s) => s.isLeftPanelHidden);
     const appearance = useUiStore((s) => s.appSettings.appearance);
@@ -348,6 +358,11 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
             adjustDensityByGap: brushSettings.adjustDensityByGap,
             antiAlias: brushSettings.antiAlias,
             pressureCurve: brushSettings.pressureCurve,
+            pressureCurveGamma: brushSettings.pressureCurveGamma,
+            pressureSmoothing: brushSettings.pressureSmoothing,
+            pressureInputMin: brushSettings.pressureInputMin,
+            pressureInputMax: brushSettings.pressureInputMax,
+            ignoreGlobalPressureCurve: brushSettings.ignoreGlobalPressureCurve,
             velocityCurve: brushSettings.velocityCurve,
             sizeSensor: brushSettings.sizeSensor,
             opacitySensor: brushSettings.opacitySensor,
@@ -466,9 +481,36 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
           flipV: newSettings.flipV ?? activeCustomBrush.flipV,
           isRibbon: newSettings.isRibbon ?? activeCustomBrush.isRibbon,
           usePressure: newSettings.usePressure ?? activeCustomBrush.usePressure,
+          minSizeFactor: newSettings.minSizeFactor ?? activeCustomBrush.minSizeFactor,
           useTilt: newSettings.useTilt ?? activeCustomBrush.useTilt,
           useVelocity: newSettings.useVelocity ?? activeCustomBrush.useVelocity,
           pressureCurve: newSettings.pressureCurve ?? activeCustomBrush.pressureCurve,
+          pressureCurveGamma:
+            newSettings.pressureCurveGamma ?? activeCustomBrush.pressureCurveGamma,
+          pressureSmoothing:
+            newSettings.pressureSmoothing ?? activeCustomBrush.pressureSmoothing,
+          pressureInputMin:
+            newSettings.pressureInputMin ?? activeCustomBrush.pressureInputMin,
+          pressureInputMax:
+            newSettings.pressureInputMax ?? activeCustomBrush.pressureInputMax,
+          ignoreGlobalPressureCurve:
+            newSettings.ignoreGlobalPressureCurve ?? activeCustomBrush.ignoreGlobalPressureCurve,
+          sizeSensor:
+            'sizeSensor' in newSettings
+              ? newSettings.sizeSensor
+              : activeCustomBrush.sizeSensor,
+          opacitySensor:
+            'opacitySensor' in newSettings
+              ? newSettings.opacitySensor
+              : activeCustomBrush.opacitySensor,
+          densitySensor:
+            'densitySensor' in newSettings
+              ? newSettings.densitySensor
+              : activeCustomBrush.densitySensor,
+          thicknessSensor:
+            'thicknessSensor' in newSettings
+              ? newSettings.thicknessSensor
+              : activeCustomBrush.thicknessSensor,
           taper: newSettings.taper ?? activeCustomBrush.taper,
           spray: newSettings.spray ?? activeCustomBrush.spray,
           colorMixing: newSettings.colorMixing ?? activeCustomBrush.colorMixing,
@@ -481,6 +523,14 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
           wetEdge: newSettings.wetEdge ?? activeCustomBrush.wetEdge,
           wetEdgeRadius: newSettings.wetEdgeRadius ?? activeCustomBrush.wetEdgeRadius,
           textureDensity: newSettings.grain ?? activeCustomBrush.textureDensity,
+          surfaceTextureId:
+            'surfaceTextureId' in newSettings
+              ? newSettings.surfaceTextureId
+              : activeCustomBrush.surfaceTextureId,
+          paperTexture:
+            'paperTexture' in newSettings
+              ? newSettings.paperTexture
+              : activeCustomBrush.paperTexture,
           paperTextureMode: newSettings.paperTextureMode ?? activeCustomBrush.paperTextureMode,
           paperTextureScale: newSettings.paperTextureScale ?? activeCustomBrush.paperTextureScale,
           paperTextureInverted:
@@ -2382,7 +2432,7 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
           <div className="p-2.5 space-y-2.5 overflow-y-auto flex-1">
             <div className="text-[11px] font-medium text-ui-primary">{t('Object Tool')}</div>
             <p className="text-[10px] text-ui-muted leading-relaxed">
-              {t('Click any non-destructive Text or Speech Balloon layer on the canvas to reopen its editor without quality loss.')}
+              {t('Click any non-destructive Text layer on the canvas to reopen its editor without quality loss.')}
             </p>
           </div>
         );
@@ -2505,115 +2555,6 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
         );
       }
 
-      if (currentTool === 'balloon') {
-        return (
-          <div className="p-2.5 space-y-3 overflow-y-auto flex-1">
-            <div className="text-[11px] font-medium text-ui-primary">{t('Balloon')}</div>
-            <div className="space-y-0.5">
-              {(['ellipse', 'rounded-rect', 'jagged-flash', 'thought'] as const).map((shape) => (
-                <button
-                  key={shape}
-                  type="button"
-                  onClick={() => toolStoreActions.updateBalloonSettings({ shape })}
-                  className={`w-full px-2 py-1 rounded-ui-sm text-left text-[11px] capitalize cursor-pointer ${
-                    balloonSettings.shape === shape
-                      ? 'bg-ui-control-active text-ui-primary font-medium'
-                      : 'text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover'
-                  }`}
-                >
-                  {tc('balloonShape', shape.replace('-', ' '))}
-                </button>
-              ))}
-            </div>
-            <CompactSlider
-              label={t('Border')}
-              valueLabel={`${balloonSettings.strokeWidth ?? 3}px`}
-              min={1}
-              max={15}
-              value={balloonSettings.strokeWidth ?? 3}
-              onChange={(v) => toolStoreActions.updateBalloonSettings({ strokeWidth: v })}
-            />
-          </div>
-        );
-      }
-
-      if (currentTool === 'vector-edit') {
-        const activeMode = vectorEditSettings.mode || 'pinch';
-        return (
-          <div className="p-2.5 space-y-3 overflow-y-auto flex-1">
-            <div className="text-[11px] font-medium text-ui-primary">{t('Correct Line')}</div>
-            <div className="space-y-0.5">
-              {(['pinch', 'width', 'simplify'] as const).map((m) => (
-                <button
-                  key={m}
-                  type="button"
-                  onClick={() => toolStoreActions.updateVectorEditSettings({ mode: m })}
-                  className={`w-full px-2 py-1 rounded-ui-sm text-left text-[11px] capitalize cursor-pointer ${
-                    activeMode === m
-                      ? 'bg-ui-control-active text-ui-primary font-medium'
-                      : 'text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover'
-                  }`}
-                >
-                  {tc('vectorEditMode', m)}
-                </button>
-              ))}
-            </div>
-            <CompactSlider
-              label={t('Radius')}
-              valueLabel={`${vectorEditSettings.radius ?? 30}px`}
-              min={5}
-              max={150}
-              value={vectorEditSettings.radius ?? 30}
-              onChange={(v) => toolStoreActions.updateVectorEditSettings({ radius: v })}
-            />
-            {activeMode === 'pinch' && (
-              <CompactSlider
-                label={t('Pinch Level')}
-                valueLabel={`${Math.round((vectorEditSettings.pinchStrength ?? 0.65) * 100)}%`}
-                min={10}
-                max={100}
-                value={Math.round((vectorEditSettings.pinchStrength ?? 0.65) * 100)}
-                onChange={(v) =>
-                  toolStoreActions.updateVectorEditSettings({ pinchStrength: v / 100 })
-                }
-              />
-            )}
-            {activeMode === 'width' && (
-              <CompactSlider
-                label={t('Adjust Width')}
-                valueLabel={`${(vectorEditSettings.widthFactor ?? 1.2) >= 1 ? '+' : ''}${Math.round(((vectorEditSettings.widthFactor ?? 1.2) - 1) * 100)}%`}
-                min={50}
-                max={200}
-                value={Math.round((vectorEditSettings.widthFactor ?? 1.2) * 100)}
-                onChange={(v) =>
-                  toolStoreActions.updateVectorEditSettings({ widthFactor: v / 100 })
-                }
-              />
-            )}
-            {activeMode === 'simplify' && (
-              <CompactSlider
-                label={t('Simplify')}
-                valueLabel={`${(vectorEditSettings.simplifyTolerance ?? 2.0).toFixed(1)}px`}
-                min={0.5}
-                max={12}
-                step={0.5}
-                value={vectorEditSettings.simplifyTolerance ?? 2.0}
-                onChange={(v) =>
-                  toolStoreActions.updateVectorEditSettings({ simplifyTolerance: v })
-                }
-              />
-            )}
-            <button
-              type="button"
-              onClick={() => uiStoreActions.setMangaEffectsModalOpen(true)}
-              className="w-full py-1.5 px-2 rounded-ui-sm bg-ui-control border border-ui-subtle hover:bg-ui-control-hover text-[11px] text-ui-primary cursor-pointer"
-            >
-              {t('Effect Lines...')}
-            </button>
-          </div>
-        );
-      }
-
       return (
         <div className="p-2.5 text-[11px] text-ui-muted">
           <div className="text-ui-primary font-medium capitalize mb-1">
@@ -2625,6 +2566,34 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
     }
 
     const currentAntiAlias = brushSettings.antiAlias ?? 2;
+    const pressurePresetId =
+      currentTool === 'eraser'
+        ? ERASER_PRESET_ID
+        : brushSettings.preset || DEFAULT_BRUSH_PRESET_ID;
+    const pressureFactoryDefaults = getFactoryBrushDefaults(pressurePresetId, customBrushes);
+    const isPressureCustomized = hasCustomPenPressure(brushSettings, pressureFactoryDefaults);
+    const pressureSensitivityPct = pressureGammaToSensitivity(brushSettings.pressureCurveGamma);
+    const matchedPressureCurvePreset = detectMatchingPressurePreset(
+      resolveEffectiveBrushPressureCurve(brushSettings),
+      'pen'
+    );
+    const pressurePresetDisplayLabel =
+      matchedPressureCurvePreset === 'g-pen'
+        ? tc('pressure', 'G-Pen')
+        : matchedPressureCurvePreset === 'soft'
+          ? tc('pressure', 'Soft')
+          : matchedPressureCurvePreset === 'firm'
+            ? tc('pressure', 'Firm')
+            : matchedPressureCurvePreset === 'chisel'
+              ? tc('pressure', 'Hard')
+              : matchedPressureCurvePreset === 'linear'
+                ? tc('pressure', 'Linear')
+                : t('Custom');
+    const pressureSummary = !brushSettings.usePressure
+      ? t('Off')
+      : pressureSensitivityPct !== 0
+        ? `${pressureSensitivityPct > 0 ? '+' : ''}${pressureSensitivityPct}%`
+        : pressurePresetDisplayLabel;
     const activeImportWarnings =
       isPaintTool(currentTool)
         ? activeCustomBrush?.importWarnings?.length
@@ -2908,6 +2877,30 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
             />
           </SectionDisclosure>
 
+          {/* 2b. Per-Pen Pressure Sensitivity */}
+          <SectionDisclosure
+            title={t('Pen Pressure')}
+            dense
+            open={openAccordion === 'pressure'}
+            onToggle={() => toggleAccordion('pressure')}
+            summary={pressureSummary}
+            summaryTone={brushSettings.usePressure && isPressureCustomized ? 'accent' : 'muted'}
+          >
+            <PenPressurePanel
+              layout="inspector"
+              brushSettings={brushSettings}
+              presetId={pressurePresetId}
+              customBrushes={customBrushes}
+              onPatch={handleUpdateBrushSettings}
+              onOpenStudioPressure={
+                isPaintTool(currentTool)
+                  ? () => uiStoreActions.setBrushStudioModalOpen(true, 'pressure')
+                  : undefined
+              }
+              showToast={(msg) => uiStoreActions.showToast(msg)}
+            />
+          </SectionDisclosure>
+
           {/* 3. Stroke & Stabilization */}
           <SectionDisclosure
             title={t('Stabilization & Stroke')}
@@ -2968,61 +2961,6 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                 value={Math.round(brushSettings.taper?.outLength ?? 32)}
                 onChange={(v) => handleUpdateTaper({ inLength: v, outLength: v })}
               />
-            )}
-
-            <ToggleSwitch
-              size="xs"
-              label={t('Pen Pressure')}
-              checked={brushSettings.usePressure}
-              onChange={(checked) =>
-                handleUpdateBrushSettings({ usePressure: checked })
-              }
-            />
-            {brushSettings.usePressure && (
-              <>
-                <ScrubSlider
-                  label={t('Min Width')}
-                  min={0}
-                  max={95}
-                  step={1}
-                  defaultValue={0}
-                  unit="%"
-                  value={Math.round(brushSettings.minSizeFactor * 100)}
-                  onChange={(v) => handleUpdateBrushSettings({ minSizeFactor: v / 100 })}
-                />
-                <div className="space-y-1">
-                  <span className="text-[10px] text-ui-muted">{t('Pressure Curve')}</span>
-                  <div className="grid grid-cols-5 gap-0.5 bg-ui-input border border-ui-subtle p-0.5 rounded-ui-sm">
-                    {(
-                      [
-                        { id: 'linear', short: 'Lin' },
-                        { id: 'g-pen', short: 'G' },
-                        { id: 'soft', short: 'Soft' },
-                        { id: 'firm', short: 'Firm' },
-                        { id: 'chisel', short: 'Hard' },
-                      ] as const
-                    ).map((p) => (
-                      <button
-                        key={p.id}
-                        type="button"
-                        title={
-                          CSP_PRESSURE_CURVE_PRESETS[p.id]?.label
-                            ? td(CSP_PRESSURE_CURVE_PRESETS[p.id].label)
-                            : undefined
-                        }
-                        onClick={() =>
-                          handleUpdateBrushSettings({
-                            pressureCurve: CSP_PRESSURE_CURVE_PRESETS[p.id]?.points,
-                          })
-                        }
-                        className="py-0.5 rounded-ui-xs text-[9px] text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover cursor-pointer"
-                      >
-                        {tc('pressureShort', p.short)}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              </>
             )}
 
             <ToggleSwitch
@@ -3251,6 +3189,44 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                 handleUpdateBrushSettings({ grain: v / 100, textureDensity: v / 100 })
               }
             />
+            <div className="space-y-1">
+              <span className="text-[10.5px] text-ui-muted">{t('Surface Texture')}</span>
+              <select
+                data-testid="inspector-surface-texture-select"
+                aria-label={t('Surface Texture')}
+                value={brushSettings.surfaceTextureId ?? ''}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  if (!raw) {
+                    handleUpdateBrushSettings({
+                      surfaceTextureId: undefined,
+                      paperTexture: undefined,
+                      paperTextureImage: undefined,
+                    });
+                    return;
+                  }
+                  const id = raw as SurfaceTextureId;
+                  const url = getSurfaceTextureDataUrl(id);
+                  const img = url ? getPreloadedBuiltinTipImage(url) : undefined;
+                  const nextGrain = Math.max(brushSettings.grain ?? brushSettings.textureDensity ?? 0, 0.35);
+                  handleUpdateBrushSettings({
+                    surfaceTextureId: id,
+                    paperTexture: url || undefined,
+                    paperTextureImage: img,
+                    grain: nextGrain,
+                    textureDensity: nextGrain,
+                  });
+                }}
+                className="w-full h-6 bg-ui-input border border-ui-subtle text-ui-primary text-[10px] px-1.5 rounded-ui-sm cursor-pointer"
+              >
+                <option value="">{t('None')}</option>
+                {SURFACE_TEXTURE_CATALOG.map((tex) => (
+                  <option key={tex.id} value={tex.id}>
+                    {td(tex.label)}
+                  </option>
+                ))}
+              </select>
+            </div>
             {(brushSettings.grain ?? 0) > 0.005 && (
               <>
                 <div className="space-y-1">

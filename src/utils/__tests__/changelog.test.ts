@@ -8,12 +8,26 @@ import {
 } from '../changelog';
 
 describe('changelog parser', () => {
-  it('parses bundled CHANGELOG.md including v1.2.2, v1.2.1, v1.2.0, v1.1.0, v1.0.4, v1.0.3, v1.0.2, and v1.0.1 sections', () => {
+  it('parses bundled CHANGELOG.md including v2.0.0, v1.2.2, v1.2.1, v1.2.0, v1.1.0, v1.0.4, v1.0.3, v1.0.2, and v1.0.1 sections', () => {
     const entries = getChangelogEntries();
-    expect(entries.length).toBeGreaterThanOrEqual(8);
+    expect(entries.length).toBeGreaterThanOrEqual(9);
 
     const latest = getChangelogForVersion();
-    expect(latest?.version).toBe('1.2.2');
+    expect(latest?.version).toBe('2.0.0');
+
+    const v200 = getChangelogForVersion('2.0.0');
+    expect(v200).toBeDefined();
+    expect(v200?.version).toBe('2.0.0');
+    expect(v200?.sections.map((s) => s.title)).toEqual([
+      'New',
+      'Improvements',
+      'Bug Fixes',
+      'Other',
+    ]);
+    expect(v200?.sections[0].items).toContain('Added a new loading screen');
+    expect(v200?.sections[2].items).toContain(
+      'Fixed drawing sometimes getting stuck until you pressed `Ctrl+Z`'
+    );
 
     const v122 = getChangelogForVersion('1.2.2');
     expect(v122).toBeDefined();

@@ -1,5 +1,6 @@
 import { Point, CanvasDimensions, BlendMode } from '../types/editor';
 import { evaluateFastSpline } from './brushMath';
+import { applyPenPressureInputCalibration } from './pressureCurve';
 import { getActiveCssZoom } from './interfaceScale';
 
 export const CANVAS_2D_CONTEXT_OPTIONS: CanvasRenderingContext2DSettings = {
@@ -39,7 +40,9 @@ export function calculateStrokeWidth(
   pointerType: string,
   pressureCurveGamma: number = 1.0,
   velocityScale: number = 1.0,
-  pressureCurve?: [number, number][]
+  pressureCurve?: [number, number][],
+  pressureInputMin: number = 0.0,
+  pressureInputMax: number = 1.0
 ): number {
   if (!usePressure) {
     return Math.max(0.2, baseSize * velocityScale);
@@ -55,12 +58,16 @@ export function calculateStrokeWidth(
     effectivePressure = Math.max(0, Math.min(1.0, effectivePressure));
   }
 
-  let curvePressure = effectivePressure;
-  if (pressureCurve && pressureCurve.length > 0) {
-    curvePressure = evaluateFastSpline(effectivePressure, pressureCurve);
-  } else if (pressureCurveGamma !== 1.0) {
-    curvePressure = Math.pow(Math.max(0, effectivePressure), pressureCurveGamma);
-  }
+  const calibratedPressure = applyPenPressureInputCalibration(
+    effectivePressure,
+    pressureInputMin,
+    pressureInputMax,
+    pressureCurveGamma
+  );
+  const curvePressure =
+    pressureCurve && pressureCurve.length >= 2
+      ? evaluateFastSpline(calibratedPressure, pressureCurve)
+      : calibratedPressure;
 
   const minRatio = Math.max(0, Math.min(1.0, minSizeFactor ?? 0));
   const dynamicWidth = baseSize * (minRatio + (1.0 - minRatio) * curvePressure) * velocityScale;

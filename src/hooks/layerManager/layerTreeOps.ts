@@ -460,8 +460,6 @@ export function cloneLayerItemForHistory(
     comicFrames: layer.comicFrames ? cloneComicFrames(layer.comicFrames) : undefined,
     vectorStrokes: layer.vectorStrokes ? JSON.parse(JSON.stringify(layer.vectorStrokes)) : undefined,
     textData: layer.textData ? JSON.parse(JSON.stringify(layer.textData)) : undefined,
-    balloonData: layer.balloonData ? JSON.parse(JSON.stringify(layer.balloonData)) : undefined,
-    balloons: layer.balloons ? JSON.parse(JSON.stringify(layer.balloons)) : undefined,
     adjustmentData: layer.adjustmentData ? JSON.parse(JSON.stringify(layer.adjustmentData)) : undefined,
     styles: layer.styles ? JSON.parse(JSON.stringify(layer.styles)) : undefined,
   };

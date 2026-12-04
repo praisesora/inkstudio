@@ -16,8 +16,6 @@ import {
   Wand2,
   Type,
   Frame,
-  MessageSquare,
-  Spline,
   Scaling,
   SlidersHorizontal,
   Palette,
@@ -62,8 +60,6 @@ const QUICK_TOOL_CATALOG: Array<{ id: ToolType; label: string }> = [
   { id: 'transform', label: 'Transform' },
   { id: 'text', label: 'Text' },
   { id: 'frame', label: 'Frame Border' },
-  { id: 'balloon', label: 'Speech Balloon' },
-  { id: 'vector-edit', label: 'Correct Line' },
 ];
 
 function renderToolIcon(tool: ToolType): React.ReactNode {
@@ -98,10 +94,6 @@ function renderToolIcon(tool: ToolType): React.ReactNode {
       return <Type className={cls} />;
     case 'frame':
       return <Frame className={cls} />;
-    case 'balloon':
-      return <MessageSquare className={cls} />;
-    case 'vector-edit':
-      return <Spline className={cls} />;
     default:
       return <Paintbrush className={cls} />;
   }

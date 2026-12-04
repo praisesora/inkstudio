@@ -199,6 +199,18 @@ impl PerspectiveSnapSession {
         start_y: f64,
         alt_override: bool,
     ) -> Self {
+        Self::begin_with_zoom(ruler, start_x, start_y, 1.0, alt_override)
+    }
+
+    /// Zoom-invariant perspective ruler lock threshold (~6 screen px scaled by `1 / zoom`).
+    pub fn begin_with_zoom(
+        ruler: &PerspectiveRulerConfig,
+        start_x: f64,
+        start_y: f64,
+        zoom: f64,
+        alt_override: bool,
+    ) -> Self {
+        let lock_threshold_doc = (6.0 / zoom.clamp(0.05, 64.0)).clamp(1.0, 24.0);
         if !ruler.enabled || !ruler.visible || !ruler.snap_enabled || alt_override {
             return Self {
                 active: false,
@@ -206,7 +218,7 @@ impl PerspectiveSnapSession {
                 start_y,
                 candidate_axes: Vec::new(),
                 locked_axis: None,
-                lock_threshold_doc: 4.0,
+                lock_threshold_doc,
             };
         }
 
@@ -255,7 +267,7 @@ impl PerspectiveSnapSession {
             start_y,
             candidate_axes: axes,
             locked_axis: None,
-            lock_threshold_doc: 4.0,
+            lock_threshold_doc,
         }
     }
 
@@ -332,7 +344,7 @@ impl ActiveRulerSession {
             }
         }
         if let Some(pr) = perspective {
-            let sess = PerspectiveSnapSession::begin(pr, start_x, start_y, alt_override);
+            let sess = PerspectiveSnapSession::begin_with_zoom(pr, start_x, start_y, zoom, alt_override);
             if sess.active {
                 return Self::Perspective(sess);
             }
@@ -352,5 +364,327 @@ impl ActiveRulerSession {
     #[inline]
     pub fn is_active(&self) -> bool {
         !matches!(self, Self::None)
+    }
+}
+
+/// Symmetry / Mirror / Radial / Kaleidoscope ruler mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SymmetryMode {
+    #[default]
+    Off,
+    /// Mirror across the vertical axis through `(center_x, center_y)` (rotated by `angle_deg`).
+    Vertical,
+    /// Mirror across the horizontal axis through `(center_x, center_y)` (rotated by `angle_deg`).
+    Horizontal,
+    /// Four-way vertical + horizontal + 180° quadrant symmetry.
+    Quadrant,
+    /// N-fold rotational symmetry (`2..=16` sectors).
+    Radial,
+    /// 2N-fold dihedral kaleidoscope symmetry (`2..=16` rotational sectors + mirror reflections).
+    Kaleidoscope,
+}
+
+/// Document-space symmetry ruler configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SymmetryRulerConfig {
+    pub enabled: bool,
+    pub visible: bool,
+    pub mode: SymmetryMode,
+    /// Center X in document pixels.
+    pub center_x: f64,
+    /// Center Y in document pixels.
+    pub center_y: f64,
+    /// Axis rotation angle in degrees (clockwise in document Y-down coordinates).
+    pub angle_deg: f64,
+    /// Sector count for `Radial` and `Kaleidoscope` modes (clamped to `2..=16`).
+    pub radial_count: u32,
+}
+
+impl Default for SymmetryRulerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            visible: true,
+            mode: SymmetryMode::Off,
+            center_x: 0.0,
+            center_y: 0.0,
+            angle_deg: 0.0,
+            radial_count: 6,
+        }
+    }
+}
+
+/// A single 2D orthogonal affine symmetry branch (rotation or reflection) centered at `(cx, cy)`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SymmetryBranch {
+    pub cx: f64,
+    pub cy: f64,
+    /// Linear 2x2 orthogonal matrix `[[m00, m01], [m10, m11]]`.
+    pub m00: f64,
+    pub m01: f64,
+    pub m10: f64,
+    pub m11: f64,
+    /// Pure rotation angle (when `!is_reflection`) or `2 * mirror_axis_angle` (when `is_reflection`).
+    pub angle_param_rad: f64,
+    pub is_reflection: bool,
+}
+
+/// Transformed point + directional/tilt attributes produced by a [`SymmetryBranch`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TransformedSymmetryPoint {
+    pub x: f64,
+    pub y: f64,
+    pub angle_rad: f64,
+    pub flip_x: bool,
+    pub tilt_x: f32,
+    pub tilt_y: f32,
+}
+
+impl SymmetryBranch {
+    #[inline]
+    pub fn identity(cx: f64, cy: f64) -> Self {
+        Self {
+            cx,
+            cy,
+            m00: 1.0,
+            m01: 0.0,
+            m10: 0.0,
+            m11: 1.0,
+            angle_param_rad: 0.0,
+            is_reflection: false,
+        }
+    }
+
+    #[inline]
+    pub fn rotation(cx: f64, cy: f64, theta_rad: f64) -> Self {
+        let (s, c) = theta_rad.sin_cos();
+        Self {
+            cx,
+            cy,
+            m00: c,
+            m01: -s,
+            m10: s,
+            m11: c,
+            angle_param_rad: theta_rad,
+            is_reflection: false,
+        }
+    }
+
+    /// Reflection across the line passing through `(cx, cy)` at angle `axis_angle_rad`.
+    #[inline]
+    pub fn reflection(cx: f64, cy: f64, axis_angle_rad: f64) -> Self {
+        let two_psi = 2.0 * axis_angle_rad;
+        let (s, c) = two_psi.sin_cos();
+        Self {
+            cx,
+            cy,
+            m00: c,
+            m01: s,
+            m10: s,
+            m11: -c,
+            angle_param_rad: two_psi,
+            is_reflection: true,
+        }
+    }
+
+    #[inline]
+    pub fn transform_point(&self, x: f64, y: f64) -> (f64, f64) {
+        let dx = x - self.cx;
+        let dy = y - self.cy;
+        (
+            self.cx + self.m00 * dx + self.m01 * dy,
+            self.cy + self.m10 * dx + self.m11 * dy,
+        )
+    }
+
+    #[inline]
+    pub fn transform_vec(&self, vx: f64, vy: f64) -> (f64, f64) {
+        (
+            self.m00 * vx + self.m01 * vy,
+            self.m10 * vx + self.m11 * vy,
+        )
+    }
+
+    /// Transforms an oriented stroke/dab sample `(x, y, angle_rad, flip_x, tilt_x, tilt_y)`.
+    #[inline]
+    pub fn transform_sample(
+        &self,
+        x: f64,
+        y: f64,
+        angle_rad: f64,
+        flip_x: bool,
+        tilt_x: f32,
+        tilt_y: f32,
+    ) -> TransformedSymmetryPoint {
+        let (nx, ny) = self.transform_point(x, y);
+        let (ntx, nty) = self.transform_vec(tilt_x as f64, tilt_y as f64);
+        let (new_angle, new_flip_x) = if self.is_reflection {
+            // Reflecting local axes across `psi`: rotate by `(2*psi - angle + PI)` and toggle `flip_x`.
+            (self.angle_param_rad - angle_rad + std::f64::consts::PI, !flip_x)
+        } else {
+            (angle_rad + self.angle_param_rad, flip_x)
+        };
+        TransformedSymmetryPoint {
+            x: nx,
+            y: ny,
+            angle_rad: new_angle,
+            flip_x: new_flip_x,
+            tilt_x: ntx as f32,
+            tilt_y: nty as f32,
+        }
+    }
+
+    /// Transforms a `GpuBrushDab` (position, rotation, flip_x sign, and stroke tangent angle).
+    #[inline]
+    pub fn transform_dab(&self, dab: &crate::brush::GpuBrushDab) -> crate::brush::GpuBrushDab {
+        let mut out = *dab;
+        let (nx, ny) = self.transform_point(dab.pos_size[0] as f64, dab.pos_size[1] as f64);
+        out.pos_size[0] = nx as f32;
+        out.pos_size[1] = ny as f32;
+
+        let theta = (dab.rot_tip[1] as f64).atan2(dab.rot_tip[0] as f64);
+        let (new_theta, flip_mul) = if self.is_reflection {
+            (self.angle_param_rad - theta + std::f64::consts::PI, -1.0f32)
+        } else {
+            (theta + self.angle_param_rad, 1.0f32)
+        };
+        let (s, c) = new_theta.sin_cos();
+        out.rot_tip[0] = c as f32;
+        out.rot_tip[1] = s as f32;
+        out.extra[0] *= flip_mul;
+
+        let stroke_ang = dab.extra[3] as f64;
+        let new_stroke_ang = if self.is_reflection {
+            self.angle_param_rad - stroke_ang
+        } else {
+            stroke_ang + self.angle_param_rad
+        };
+        out.extra[3] = new_stroke_ang as f32;
+        out
+    }
+
+    /// Transforms a `GpuBristleCapsule` (endpoints, tangent angle, and mirrored ferrule `across_v`).
+    #[inline]
+    pub fn transform_capsule(
+        &self,
+        cap: &crate::natural_paint::GpuBristleCapsule,
+    ) -> crate::natural_paint::GpuBristleCapsule {
+        let mut out = *cap;
+        let (x0, y0) = self.transform_point(cap.p0_p1[0] as f64, cap.p0_p1[1] as f64);
+        let (x1, y1) = self.transform_point(cap.p0_p1[2] as f64, cap.p0_p1[3] as f64);
+        out.p0_p1 = [x0 as f32, y0 as f32, x1 as f32, y1 as f32];
+
+        let tangent = cap.motion[3] as f64;
+        out.motion[3] = if self.is_reflection {
+            (self.angle_param_rad - tangent) as f32
+        } else {
+            (tangent + self.angle_param_rad) as f32
+        };
+        if self.is_reflection {
+            out.strand[1] = -out.strand[1];
+        }
+        out
+    }
+
+    /// Transforms a triangle list of `RibbonVertex`es into `out`, reversing triangle winding
+    /// on reflections so face orientation stays consistent.
+    pub fn transform_ribbon_vertices(
+        &self,
+        src: &[crate::natural_paint::RibbonVertex],
+        out: &mut Vec<crate::natural_paint::RibbonVertex>,
+    ) {
+        out.reserve(src.len());
+        if self.is_reflection {
+            for tri in src.as_chunks::<3>().0 {
+                let mut v0 = tri[0];
+                let mut v1 = tri[1];
+                let mut v2 = tri[2];
+                let (x0, y0) = self.transform_point(v0.doc_pos[0] as f64, v0.doc_pos[1] as f64);
+                let (x1, y1) = self.transform_point(v1.doc_pos[0] as f64, v1.doc_pos[1] as f64);
+                let (x2, y2) = self.transform_point(v2.doc_pos[0] as f64, v2.doc_pos[1] as f64);
+                v0.doc_pos = [x0 as f32, y0 as f32];
+                v1.doc_pos = [x1 as f32, y1 as f32];
+                v2.doc_pos = [x2 as f32, y2 as f32];
+                out.push(v0);
+                out.push(v2);
+                out.push(v1);
+            }
+        } else {
+            for v in src {
+                let mut tv = *v;
+                let (x, y) = self.transform_point(v.doc_pos[0] as f64, v.doc_pos[1] as f64);
+                tv.doc_pos = [x as f32, y as f32];
+                out.push(tv);
+            }
+        }
+    }
+}
+
+impl SymmetryRulerConfig {
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.enabled && self.mode != SymmetryMode::Off
+    }
+
+    /// Returns all active symmetry branches, ALWAYS starting with the identity branch at index `0`.
+    pub fn branches(&self) -> Vec<SymmetryBranch> {
+        let cx = self.center_x;
+        let cy = self.center_y;
+        let id = SymmetryBranch::identity(cx, cy);
+        if !self.is_active() {
+            return vec![id];
+        }
+        let phi = self.angle_deg.to_radians();
+        let vert_axis = phi + std::f64::consts::FRAC_PI_2;
+        match self.mode {
+            SymmetryMode::Off => vec![id],
+            SymmetryMode::Vertical => vec![id, SymmetryBranch::reflection(cx, cy, vert_axis)],
+            SymmetryMode::Horizontal => vec![id, SymmetryBranch::reflection(cx, cy, phi)],
+            SymmetryMode::Quadrant => vec![
+                id,
+                SymmetryBranch::reflection(cx, cy, vert_axis),
+                SymmetryBranch::reflection(cx, cy, phi),
+                SymmetryBranch::rotation(cx, cy, std::f64::consts::PI),
+            ],
+            SymmetryMode::Radial => {
+                let n = self.radial_count.clamp(2, 16);
+                let step = std::f64::consts::TAU / (n as f64);
+                let mut out = Vec::with_capacity(n as usize);
+                out.push(id);
+                for k in 1..n {
+                    out.push(SymmetryBranch::rotation(cx, cy, (k as f64) * step));
+                }
+                out
+            }
+            SymmetryMode::Kaleidoscope => {
+                let n = self.radial_count.clamp(2, 16);
+                let rot_step = std::f64::consts::TAU / (n as f64);
+                let mirror_step = std::f64::consts::PI / (n as f64);
+                let mut out = Vec::with_capacity((n * 2) as usize);
+                out.push(id);
+                for k in 1..n {
+                    out.push(SymmetryBranch::rotation(cx, cy, (k as f64) * rot_step));
+                }
+                for k in 0..n {
+                    out.push(SymmetryBranch::reflection(
+                        cx,
+                        cy,
+                        vert_axis + (k as f64) * mirror_step,
+                    ));
+                }
+                out
+            }
+        }
+    }
+
+    /// Returns only the secondary mirrored/rotated branches (excluding index 0 identity).
+    pub fn mirrored_branches(&self) -> Vec<SymmetryBranch> {
+        let mut all = self.branches();
+        if !all.is_empty() {
+            all.remove(0);
+        }
+        all
     }
 }

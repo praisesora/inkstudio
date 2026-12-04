@@ -817,7 +817,13 @@ fn tablet_get_status() -> tablet_input::TabletStatus {
 }
 
 #[tauri::command]
-fn native_engine_is_active() -> bool {
+fn native_engine_push_pen_samples(samples: Vec<tablet_input::WebviewPenSample>) -> bool {
+    tablet_input::push_webview_pen_samples(&samples)
+}
+
+#[tauri::command]
+async fn native_engine_is_active() -> bool {
+    native_engine::wait_for_init().await;
     native_engine::is_active()
 }
 
@@ -940,6 +946,11 @@ fn native_engine_set_cursor(config: ink_engine::CursorConfig) {
 }
 
 #[tauri::command]
+fn native_engine_set_cursor_shape(shape: Option<ink_engine::CursorShape>) {
+    native_engine::set_cursor_shape(shape);
+}
+
+#[tauri::command]
 fn native_engine_set_brush(params: ink_engine::BrushParams) {
     native_engine::set_brush(params);
 }
@@ -999,6 +1010,31 @@ fn native_engine_set_rulers(
     perspective: Option<ink_engine::PerspectiveRulerConfig>,
 ) {
     native_engine::set_rulers(straight, perspective);
+}
+
+#[tauri::command]
+async fn native_flush_active_stroke(commit: Option<bool>) -> Result<(), String> {
+    let should_commit = commit.unwrap_or(true);
+    tauri::async_runtime::spawn_blocking(move || {
+        native_engine::barrier_flush_active_stroke(should_commit);
+    })
+    .await
+    .map_err(|e| format!("Stroke barrier worker failed: {e}"))
+}
+
+#[tauri::command]
+fn native_set_symmetry_ruler(config: Option<ink_engine::SymmetryRulerConfig>) {
+    native_engine::set_symmetry_ruler(config);
+}
+
+#[tauri::command]
+fn native_set_stabilizer_mode(mode: ink_engine::StabilizerMode, pull_string_radius_px: f32) {
+    native_engine::set_stabilizer_mode(mode, pull_string_radius_px);
+}
+
+#[tauri::command]
+fn native_set_cursor_pro_options(options: ink_engine::CursorProConfig) {
+    native_engine::set_cursor_pro_options(options);
 }
 
 #[tauri::command]
@@ -1084,6 +1120,7 @@ async fn native_engine_create_document(
     background_hex: Option<String>,
     default_tone_frequency: Option<f32>,
 ) -> Result<ink_engine::DocumentMetaSnapshot, String> {
+    native_engine::wait_for_init().await;
     tauri::async_runtime::spawn_blocking(move || {
         native_docs::create_document(
             doc_id,
@@ -1104,6 +1141,7 @@ async fn native_engine_open_file(
     doc_id: String,
     path: String,
 ) -> Result<native_docs::OpenNativeDocumentResult, String> {
+    native_engine::wait_for_init().await;
     let allowed_dirs = get_allowed_base_dirs(&app);
     let (canonical, _) = validate_read_path(&path, &allowed_dirs).await?;
     let file_name = canonical
@@ -1131,6 +1169,7 @@ async fn native_engine_open_file_bytes(
         return Err("File exceeds 512 MB safety limit".to_string());
     }
     let owned = body.to_vec();
+    native_engine::wait_for_init().await;
     tokio::task::spawn_blocking(move || {
         native_docs::open_document_from_bytes(doc_id, file_name, &owned)
     })
@@ -1147,31 +1186,20 @@ async fn native_engine_save_ink(
     let allowed_dirs = get_allowed_base_dirs(&app);
     let target = validate_write_path(&path, &allowed_dirs).await?;
     let doc_id_clone = doc_id.clone();
-    let serialized = tokio::task::spawn_blocking(move || {
-        native_docs::serialize_document_ink(&doc_id_clone)
-    })
-    .await
-    .map_err(|e| format!("Native .ink serialize worker failed: {e}"))??;
-
-    let bytes_written = serialized.bytes.len();
-    let preview_data_url = serialized.preview_data_url;
-    let tile_count = serialized.tile_count;
-    let mask_count = serialized.mask_count;
-    let zip_bytes = serialized.bytes;
     let target_for_write = target.clone();
-    tokio::task::spawn_blocking(move || {
-        save_dialog::write_file_atomic(&target_for_write, &zip_bytes)
+    let streamed = tokio::task::spawn_blocking(move || {
+        native_docs::save_document_ink_streaming(&doc_id_clone, &target_for_write)
     })
     .await
-    .map_err(|e| format!("Atomic .ink save worker failed: {e}"))??;
+    .map_err(|e| format!("Streaming .ink save worker failed: {e}"))??;
 
     register_allowed_path(&target);
     Ok(native_docs::SaveNativeInkResult {
         path: Some(target.to_string_lossy().into_owned()),
-        bytes_written,
-        preview_data_url,
-        tile_count,
-        mask_count,
+        bytes_written: streamed.bytes_written,
+        preview_data_url: streamed.preview_data_url,
+        tile_count: streamed.tile_count,
+        mask_count: streamed.mask_count,
     })
 }
 
@@ -1230,6 +1258,7 @@ async fn native_engine_close_document(doc_id: String) -> Result<bool, String> {
 async fn native_engine_get_document_state(
     doc_id: Option<String>,
 ) -> Result<Option<ink_engine::DocumentMetaSnapshot>, String> {
+    native_engine::wait_for_init().await;
     tauri::async_runtime::spawn_blocking(move || {
         native_docs::get_document_state(doc_id.as_deref())
     })
@@ -1400,6 +1429,7 @@ async fn native_engine_sync_layers(
     record_history: Option<bool>,
     history_label: Option<String>,
 ) -> Result<ink_engine::DocumentMetaSnapshot, String> {
+    native_engine::wait_for_init().await;
     let rec = record_history.unwrap_or(false);
     let doc_id_emit = doc_id.clone();
     let snap = tauri::async_runtime::spawn_blocking(move || {
@@ -1756,6 +1786,7 @@ async fn native_engine_recovery_restore(
     session_id: String,
     doc_id: String,
 ) -> Result<ink_engine::DocumentMetaSnapshot, String> {
+    native_engine::wait_for_init().await;
     native_docs::recovery_restore_document(&app, session_id, doc_id).await
 }
 
@@ -1855,12 +1886,136 @@ async fn purge_unused_scratch_files(active_session_ids: Vec<String>) -> Result<u
     .map_err(|e| format!("Failed to purge unused scratch files: {}", e))?
 }
 
-fn focus_main_window(app: &tauri::AppHandle) {
-    if let Some(main_window) = app.get_webview_window("main") {
+const SPLASH_WINDOW_LABEL: &str = "splash";
+const MAIN_WINDOW_LABEL: &str = "main";
+const SPLASH_PROGRESS_EVENT: &str = "splash-progress";
+const SPLASH_FADE_OUT_MS: u64 = 140;
+const SPLASH_WATCHDOG_SECS: u64 = 12;
+
+static SPLASH_PROGRESS_PCT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static SPLASH_HANDOFF_STARTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static MAIN_WINDOW_REVEALED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SplashProgressPayload {
+    progress: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
+    fade_out: bool,
+}
+
+fn emit_splash_progress(
+    app: &tauri::AppHandle,
+    progress: u8,
+    label: Option<&str>,
+    fade_out: bool,
+) {
+    use std::sync::atomic::Ordering;
+    if MAIN_WINDOW_REVEALED.load(Ordering::Acquire) {
+        return;
+    }
+    let clamped = progress.min(100);
+    let prev = SPLASH_PROGRESS_PCT.fetch_max(clamped, Ordering::AcqRel);
+    if clamped < prev && !fade_out {
+        return;
+    }
+    if app.get_webview_window(SPLASH_WINDOW_LABEL).is_none() {
+        return;
+    }
+    let _ = app.emit_to(
+        SPLASH_WINDOW_LABEL,
+        SPLASH_PROGRESS_EVENT,
+        SplashProgressPayload {
+            progress: clamped.max(prev),
+            label: label.map(|s| s.to_string()),
+            fade_out,
+        },
+    );
+}
+
+fn reveal_main_and_close_splash(app: &tauri::AppHandle) {
+    use std::sync::atomic::Ordering;
+    let already_revealed = MAIN_WINDOW_REVEALED.swap(true, Ordering::AcqRel);
+    SPLASH_HANDOFF_STARTED.store(true, Ordering::Release);
+
+    if let Some(main_window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
         let _ = main_window.unminimize();
         let _ = main_window.show();
+        if !already_revealed && !main_window.is_maximized().unwrap_or(false) {
+            let _ = main_window.maximize();
+        }
+        if let Some(splash_window) = app.get_webview_window(SPLASH_WINDOW_LABEL) {
+            let _ = splash_window.destroy();
+        }
         let _ = main_window.set_focus();
+        if !already_revealed {
+            // Synchronize with the UI event loop so ShowWindow(SW_MAXIMIZE) has applied
+            // before reading GetClientRect and re-syncing DX12 / DirectComposition.
+            let _ = main_window.inner_size();
+            native_engine::notify_window_shown();
+            let _ = app.emit_to(
+                MAIN_WINDOW_LABEL,
+                native_engine::EVENT_VIEWPORT_INVALIDATED,
+                (),
+            );
+        }
+    } else if let Some(splash_window) = app.get_webview_window(SPLASH_WINDOW_LABEL) {
+        let _ = splash_window.destroy();
     }
+}
+
+async fn finish_splash_handoff(app: tauri::AppHandle, with_fade: bool) {
+    use std::sync::atomic::Ordering;
+    if SPLASH_HANDOFF_STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if with_fade && app.get_webview_window(SPLASH_WINDOW_LABEL).is_some() {
+        emit_splash_progress(&app, 100, None, true);
+        tokio::time::sleep(std::time::Duration::from_millis(SPLASH_FADE_OUT_MS)).await;
+    }
+    if !MAIN_WINDOW_REVEALED.load(Ordering::Acquire) {
+        reveal_main_and_close_splash(&app);
+    } else if let Some(splash_window) = app.get_webview_window(SPLASH_WINDOW_LABEL) {
+        let _ = splash_window.destroy();
+    }
+}
+
+#[tauri::command]
+fn splash_report_progress(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    progress: u8,
+    label: Option<String>,
+) {
+    if window.label() != MAIN_WINDOW_LABEL {
+        return;
+    }
+    emit_splash_progress(&app, progress, label.as_deref(), false);
+}
+
+#[tauri::command]
+async fn splash_app_ready(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    immediate: Option<bool>,
+) {
+    if window.label() != MAIN_WINDOW_LABEL {
+        return;
+    }
+    let is_immediate = immediate.unwrap_or(false);
+    if !is_immediate {
+        // Ensure background DX12 / DirectComposition engine startup finished before revealing
+        // `main` (skipped on ErrorBoundary immediate reveal so crash UI shows instantly).
+        native_engine::wait_for_init().await;
+    }
+    finish_splash_handoff(app, !is_immediate).await;
+}
+
+fn focus_main_window(app: &tauri::AppHandle) {
+    reveal_main_and_close_splash(app);
 }
 
 fn deliver_open_files(app: &tauri::AppHandle, paths: Vec<String>) {
@@ -1954,20 +2109,64 @@ pub fn run() {
 
             #[cfg(desktop)]
             {
+                emit_splash_progress(
+                    app.handle(),
+                    20,
+                    Some("Starting graphics engine..."),
+                    false,
+                );
+
+                // Safety watchdog: never allow `main` to stay hidden if frontend startup stalls
+                let watchdog_app = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(SPLASH_WATCHDOG_SECS)).await;
+                    if !MAIN_WINDOW_REVEALED.load(std::sync::atomic::Ordering::Acquire) {
+                        eprintln!(
+                            "[splash] watchdog triggered after {}s — forcing main window visible",
+                            SPLASH_WATCHDOG_SECS
+                        );
+                        SPLASH_HANDOFF_STARTED.store(true, std::sync::atomic::Ordering::Release);
+                        reveal_main_and_close_splash(&watchdog_app);
+                    }
+                });
+
                 app.handle()
                     .plugin(tauri_plugin_updater::Builder::new().build())?;
-                if let Some(main_window) = app.get_webview_window("main") {
-                    let _ = main_window.maximize();
+                if let Some(main_window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
                     #[cfg(target_os = "windows")]
                     {
+                        let on_engine_done_app = app.handle().clone();
                         if let Err(err) = native_engine::init_for_main_window(
                             app.handle().clone(),
                             &main_window,
+                            move |engine_ok| {
+                                emit_splash_progress(
+                                    &on_engine_done_app,
+                                    55,
+                                    Some("Loading studio..."),
+                                    false,
+                                );
+                                if engine_ok
+                                    && MAIN_WINDOW_REVEALED
+                                        .load(std::sync::atomic::Ordering::Acquire)
+                                {
+                                    native_engine::notify_window_shown();
+                                    let _ = on_engine_done_app.emit_to(
+                                        MAIN_WINDOW_LABEL,
+                                        native_engine::EVENT_VIEWPORT_INVALIDATED,
+                                        (),
+                                    );
+                                }
+                            },
                         ) {
                             eprintln!("[native_engine] initialization failed (falling back): {err}");
+                            emit_splash_progress(app.handle(), 55, Some("Loading studio..."), false);
                             // Still disable built-in browser accelerator keys if native engine failed
                             let _ = main_window.with_webview(|webview| {
-                                use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings3;
+                                use webview2_com::Microsoft::Web::WebView2::Win32::{
+                                    ICoreWebView2Settings3, ICoreWebView2Settings5,
+                                    ICoreWebView2Settings6,
+                                };
                                 use windows_core::Interface;
                                 unsafe {
                                     if let Ok(core) = webview.controller().CoreWebView2() {
@@ -1978,20 +2177,45 @@ pub fn run() {
                                                 let _ = settings3
                                                     .SetAreBrowserAcceleratorKeysEnabled(false);
                                             }
+                                            if let Ok(settings5) =
+                                                settings.cast::<ICoreWebView2Settings5>()
+                                            {
+                                                let _ = settings5.SetIsPinchZoomEnabled(false);
+                                            }
+                                            if let Ok(settings6) =
+                                                settings.cast::<ICoreWebView2Settings6>()
+                                            {
+                                                let _ = settings6.SetIsSwipeNavigationEnabled(false);
+                                            }
                                         }
                                     }
                                 }
                             });
                         }
                     }
+                    #[cfg(not(target_os = "windows"))]
+                    {
+                        native_engine::mark_init_finished();
+                        emit_splash_progress(app.handle(), 55, Some("Loading studio..."), false);
+                    }
+                } else {
+                    native_engine::mark_init_finished();
                 }
             }
             Ok(())
         })
-        .on_window_event(|_window, event| {
+        .on_window_event(|window, event| {
             if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
                 for p in paths {
                     register_allowed_path(p);
+                }
+            } else if let tauri::WindowEvent::Destroyed = event {
+                if window.label() == MAIN_WINDOW_LABEL {
+                    if let Some(splash_window) =
+                        window.app_handle().get_webview_window(SPLASH_WINDOW_LABEL)
+                    {
+                        let _ = splash_window.destroy();
+                    }
                 }
             }
         })
@@ -2033,6 +2257,7 @@ pub fn run() {
             tablet_start_input,
             tablet_stop_input,
             tablet_get_status,
+            native_engine_push_pen_samples,
             native_engine_is_active,
             native_engine_is_stroke_active,
             native_engine_set_viewport,
@@ -2046,6 +2271,7 @@ pub fn run() {
             native_engine_render_navigator_preview,
             native_engine_set_camera,
             native_engine_set_cursor,
+            native_engine_set_cursor_shape,
             native_engine_set_brush,
             native_engine_set_full_brush,
             native_engine_clean_dirty_brush,
@@ -2054,6 +2280,10 @@ pub fn run() {
             native_engine_render_scratchpad_preview,
             native_engine_set_pressure_curve,
             native_engine_set_rulers,
+            native_flush_active_stroke,
+            native_set_symmetry_ruler,
+            native_set_stabilizer_mode,
+            native_set_cursor_pro_options,
             native_engine_upload_brush_texture,
             native_engine_set_policy,
             native_engine_set_collab_points_enabled,
@@ -2163,7 +2393,9 @@ pub fn run() {
             get_system_hardware_info,
             get_scratch_disk_usage,
             apply_performance_config,
-            purge_unused_scratch_files
+            purge_unused_scratch_files,
+            splash_report_progress,
+            splash_app_ready
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

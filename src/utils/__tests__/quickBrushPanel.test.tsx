@@ -12,7 +12,7 @@ import {
   sanitizeQuickBrushPanelState,
 } from '../workspacePresets';
 import { DEFAULT_COMMANDS, findShortcutConflicts } from '../shortcutManager';
-import { ERASER_PRESET_ID } from '../brushPresetManager';
+import { ERASER_PRESET_ID, migrateLegacyPresetId } from '../brushPresetManager';
 import { useWorkspaceStore, workspaceStoreActions } from '../../stores/useWorkspaceStore';
 import { useToolStore } from '../../stores/useToolStore';
 import { useUiStore } from '../../stores/useUiStore';
@@ -386,7 +386,7 @@ describe('Quick-Access Brush Panel State, Persistence, Shortcuts & UI', () => {
     expect(sanitized.columns).toBe(1);
     expect(sanitized.opacity).toBe(0.4);
     expect(sanitized.position).toBeNull();
-    expect(sanitized.brushIds).toEqual(['oil-flat-alla-prima']);
+    expect(sanitized.brushIds).toEqual(['alla-prima-portrait-flat']);
 
     // Corrupt localStorage still recovers safely to empty quick brushes
     localStorage.setItem(WORKSPACE_STORAGE_KEY, '{broken');
@@ -413,7 +413,10 @@ describe('Quick-Access Brush Panel State, Persistence, Shortcuts & UI', () => {
     expect(migrated.quickBrushPanel?.brushIds).toEqual([]);
     expect(migrated.migratedQuickBrushDefaults).toBe(true);
 
-    // 3. Once migrated, manually pinning the exact legacy brushes again is preserved across reloads
+    // 3. Once migrated, manually pinning the migrated legacy brushes again is preserved across reloads
+    const expectedMigratedLegacy = Array.from(
+      new Set(LEGACY_DEFAULT_QUICK_BRUSH_IDS.map((id) => migrateLegacyPresetId(id)))
+    );
     const rePinned = {
       ...migrated,
       quickBrushPanel: {
@@ -422,7 +425,7 @@ describe('Quick-Access Brush Panel State, Persistence, Shortcuts & UI', () => {
       },
     };
     localStorage.setItem(WORKSPACE_STORAGE_KEY, JSON.stringify(rePinned));
-    expect(loadWorkspaceState().quickBrushPanel?.brushIds).toEqual(LEGACY_DEFAULT_QUICK_BRUSH_IDS);
+    expect(loadWorkspaceState().quickBrushPanel?.brushIds).toEqual(expectedMigratedLegacy);
 
     // 4. Updating from a prior version where the user customized Quick Brushes preserves their list
     const customizedLegacy = createDefaultPersistedWorkspace();

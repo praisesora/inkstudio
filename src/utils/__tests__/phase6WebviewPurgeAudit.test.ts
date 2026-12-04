@@ -95,7 +95,6 @@ describe('Phase 6 WebView2 Purge, Zero Full-Canvas Allocation & Engine Decouplin
       'src/components/CanvasArea.tsx',
       'src/components/DocumentLifecycleManager.tsx',
       'src/components/TransformOverlay.tsx',
-      'src/components/WebtoonExportModal.tsx',
       'src/hooks/useCanvasNavigation.ts',
       'src/hooks/useNativeEngineViewport.ts',
       'src/hooks/useCanvasDrawing.ts',
@@ -116,7 +115,6 @@ describe('Phase 6 WebView2 Purge, Zero Full-Canvas Allocation & Engine Decouplin
       'src/utils/cspParser.ts',
       'src/utils/psdParser.ts',
       'src/utils/legacySoraMigrator.ts',
-      'src/utils/webtoonExporter.ts',
       'src/services/recoveryService.ts',
       'src/services/multiplayerService.ts',
     ];

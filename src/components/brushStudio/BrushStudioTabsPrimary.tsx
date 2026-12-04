@@ -613,7 +613,7 @@ export const TextureGrainTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }) 
 
   return (
     <div className="divide-y divide-ui-subtle">
-      {/* Built-in 512x512 Seamless Surface Texture Gallery */}
+      {/* Built-in 1024x1024 Seamless Surface Texture Gallery */}
       <StudioSection
         title={t('Surface Texture Library')}
         summary={activeTexLabel}
@@ -623,7 +623,7 @@ export const TextureGrainTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }) 
       >
         <div className="flex items-center justify-between gap-2">
           <span className="text-[10px] font-ui-mono tabular-nums text-ui-muted">
-            {t('512 × 512 seamless grain')}
+            {t('1024 × 1024 seamless grain')}
           </span>
           <button
             type="button"
@@ -751,6 +751,7 @@ export const TextureGrainTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }) 
           label={t('Texture Blend Mode')}
           value={bs.paperTextureMode ?? 'compare'}
           options={[
+            { id: 'height', label: tc('textureMode', 'Height') },
             { id: 'compare', label: tc('textureMode', 'Compare') },
             { id: 'multiply', label: tc('blendMode', 'Multiply') },
             { id: 'subtract', label: tc('blendMode', 'Subtract') },
@@ -811,6 +812,12 @@ export const TextureGrainTab: React.FC<BrushStudioTabProps> = ({ bs, onPatch }) 
         divider={false}
       >
         <PressureCurveEditor
+          variant="compact"
+          presets="pen"
+          showHeader={false}
+          showEnabledToggle={false}
+          showTestStrip={false}
+          height={144}
           value={{
             enabled: true,
             preset: 'custom',

@@ -10,7 +10,8 @@ pub mod wal;
 
 pub use image_codec::encode_rgba8_to_webp;
 pub use ink_format::{
-    extract_ink_preview, parse_ink_document, serialize_ink_document, SerializedInkResult,
+    extract_ink_preview, parse_ink_document, serialize_ink_document, write_ink_document_to_file,
+    SerializedInkResult, StreamedInkSaveResult,
 };
 pub use png_codec::{decode_png_rgba8, encode_rgba8_to_png, png_bytes_to_data_url, to_base64};
 pub use wal::{

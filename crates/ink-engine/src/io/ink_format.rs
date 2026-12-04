@@ -10,7 +10,7 @@
 //! - `masks/<safeKey>.bin` (`[width:u32 LE][height:u32 LE][alpha8Bytes]`)
 
 use crate::document::{
-    CanvasColorMode, CanvasDimensions, Document, ExpressionColor, LayerNode, LayerNodeMeta,
+    CanvasColorMode, CanvasDimensions, Document, LayerNode, LayerNodeMeta,
 };
 use crate::history::unix_now_ms;
 use crate::io::png_codec;
@@ -25,7 +25,10 @@ use flate2::Compression;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::io::{Read, Write};
+use std::fs::File;
+use std::io::{BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 const TILE_BINARY_HEADER_BYTES: usize = 9;
@@ -34,6 +37,13 @@ const MAX_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
 const MAX_DOCUMENT_DIM: u32 = 65536;
 const MAX_TILE_ENTRIES: usize = 120_000;
 const PREVIEW_MAX_DIM: u32 = 512;
+const STREAM_CHUNK_TILES: usize = 64;
+
+static STREAM_SAVE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn default_mask_value() -> u8 {
+    255
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -49,6 +59,10 @@ struct MaskManifestMeta {
     width: u32,
     height: u32,
     format: String,
+    #[serde(default = "default_mask_value")]
+    default_value: u8,
+    #[serde(default)]
+    sparse: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -88,6 +102,16 @@ struct InkProjectManifest {
 #[derive(Debug, Clone)]
 pub struct SerializedInkResult {
     pub bytes: Vec<u8>,
+    pub preview_png: Option<Vec<u8>>,
+    pub preview_data_url: Option<String>,
+    pub tile_count: usize,
+    pub mask_count: usize,
+}
+
+/// Result of streaming `.ink` v2 ZIP file save (zero full-archive Vec allocation in RAM).
+#[derive(Debug, Clone)]
+pub struct StreamedInkSaveResult {
+    pub bytes_written: usize,
     pub preview_png: Option<Vec<u8>>,
     pub preview_data_url: Option<String>,
     pub tile_count: usize,
@@ -164,18 +188,46 @@ fn prepare_zip_entry(name: String, raw: &[u8], deflate_level: Option<u32>) -> Re
     })
 }
 
-/// Assembles pre-compressed entries into a standards-compliant ZIP archive.
-fn assemble_zip(entries: Vec<PreparedZipEntry>) -> Result<Vec<u8>, String> {
-    let est_size: usize = entries
-        .iter()
-        .map(|e| 96 + e.name.len() * 2 + e.compressed_data.len())
-        .sum::<usize>()
-        + 64;
-    let mut out = Vec::with_capacity(est_size);
-    let mut cd_records: Vec<(u32, PreparedZipEntry)> = Vec::with_capacity(entries.len());
+struct CentralDirRecord {
+    local_offset: u32,
+    name: String,
+    compression_method: u16,
+    crc32: u32,
+    compressed_len: u32,
+    uncompressed_len: u32,
+}
 
-    for entry in entries {
-        let local_offset = u32::try_from(out.len())
+/// Streaming standards-compliant ZIP writer: emits local file headers + compressed payloads
+/// directly into any `Write` sink and immediately drops entry buffers, retaining only compact
+/// Central Directory metadata (~64 bytes/entry) until `finish()`.
+struct StreamingZipWriter<W: Write> {
+    writer: W,
+    bytes_written: u64,
+    cd_records: Vec<CentralDirRecord>,
+}
+
+impl<W: Write> StreamingZipWriter<W> {
+    fn new(writer: W) -> Self {
+        Self {
+            writer,
+            bytes_written: 0,
+            cd_records: Vec::new(),
+        }
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> Result<(), String> {
+        self.writer
+            .write_all(buf)
+            .map_err(|e| format!("Failed to write .ink ZIP stream: {e}"))?;
+        self.bytes_written = self
+            .bytes_written
+            .checked_add(buf.len() as u64)
+            .ok_or_else(|| "ZIP stream length overflow".to_string())?;
+        Ok(())
+    }
+
+    fn write_entry(&mut self, entry: PreparedZipEntry) -> Result<(), String> {
+        let local_offset = u32::try_from(self.bytes_written)
             .map_err(|_| "ZIP archive exceeds 4 GB standard offset limit".to_string())?;
         let name_bytes = entry.name.as_bytes();
         let name_len = u16::try_from(name_bytes.len())
@@ -183,68 +235,73 @@ fn assemble_zip(entries: Vec<PreparedZipEntry>) -> Result<Vec<u8>, String> {
         let comp_len = u32::try_from(entry.compressed_data.len())
             .map_err(|_| "ZIP compressed entry exceeds 4 GB".to_string())?;
 
-        // Local file header (30 bytes + name)
-        out.extend_from_slice(&0x0403_4B50u32.to_le_bytes()); // PK\x03\x04
-        out.extend_from_slice(&20u16.to_le_bytes()); // version needed 2.0
-        out.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 filename flag
-        out.extend_from_slice(&entry.compression_method.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes()); // mod time
-        out.extend_from_slice(&0u16.to_le_bytes()); // mod date
-        out.extend_from_slice(&entry.crc32.to_le_bytes());
-        out.extend_from_slice(&comp_len.to_le_bytes());
-        out.extend_from_slice(&entry.uncompressed_len.to_le_bytes());
-        out.extend_from_slice(&name_len.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
-        out.extend_from_slice(name_bytes);
-        out.extend_from_slice(&entry.compressed_data);
+        let mut hdr = [0u8; 30];
+        hdr[0..4].copy_from_slice(&0x0403_4B50u32.to_le_bytes()); // PK\x03\x04
+        hdr[4..6].copy_from_slice(&20u16.to_le_bytes()); // version needed 2.0
+        hdr[6..8].copy_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 filename flag
+        hdr[8..10].copy_from_slice(&entry.compression_method.to_le_bytes());
+        hdr[14..18].copy_from_slice(&entry.crc32.to_le_bytes());
+        hdr[18..22].copy_from_slice(&comp_len.to_le_bytes());
+        hdr[22..26].copy_from_slice(&entry.uncompressed_len.to_le_bytes());
+        hdr[26..28].copy_from_slice(&name_len.to_le_bytes());
 
-        cd_records.push((local_offset, entry));
+        self.write_all(&hdr)?;
+        self.write_all(name_bytes)?;
+        self.write_all(&entry.compressed_data)?;
+
+        self.cd_records.push(CentralDirRecord {
+            local_offset,
+            name: entry.name,
+            compression_method: entry.compression_method,
+            crc32: entry.crc32,
+            compressed_len: comp_len,
+            uncompressed_len: entry.uncompressed_len,
+        });
+        Ok(())
     }
 
-    let cd_offset = u32::try_from(out.len())
-        .map_err(|_| "ZIP central directory exceeds 4 GB offset limit".to_string())?;
-    let entry_count = u16::try_from(cd_records.len())
-        .map_err(|_| "ZIP entry count exceeds 65535 limit".to_string())?;
+    fn finish(mut self) -> Result<(W, u64), String> {
+        let cd_offset = u32::try_from(self.bytes_written)
+            .map_err(|_| "ZIP central directory exceeds 4 GB offset limit".to_string())?;
+        let entry_count = u16::try_from(self.cd_records.len())
+            .map_err(|_| "ZIP entry count exceeds 65535 limit".to_string())?;
 
-    for (local_offset, entry) in &cd_records {
-        let name_bytes = entry.name.as_bytes();
-        let name_len = name_bytes.len() as u16;
-        let comp_len = entry.compressed_data.len() as u32;
+        let records = std::mem::take(&mut self.cd_records);
+        for rec in &records {
+            let name_bytes = rec.name.as_bytes();
+            let name_len = name_bytes.len() as u16;
 
-        // Central directory header (46 bytes + name)
-        out.extend_from_slice(&0x0201_4B50u32.to_le_bytes()); // PK\x01\x02
-        out.extend_from_slice(&20u16.to_le_bytes()); // version made by
-        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
-        out.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 flag
-        out.extend_from_slice(&entry.compression_method.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes()); // mod time
-        out.extend_from_slice(&0u16.to_le_bytes()); // mod date
-        out.extend_from_slice(&entry.crc32.to_le_bytes());
-        out.extend_from_slice(&comp_len.to_le_bytes());
-        out.extend_from_slice(&entry.uncompressed_len.to_le_bytes());
-        out.extend_from_slice(&name_len.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
-        out.extend_from_slice(&0u16.to_le_bytes()); // comment len
-        out.extend_from_slice(&0u16.to_le_bytes()); // disk number
-        out.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
-        out.extend_from_slice(&0u32.to_le_bytes()); // external attrs
-        out.extend_from_slice(&local_offset.to_le_bytes());
-        out.extend_from_slice(name_bytes);
+            let mut cd = [0u8; 46];
+            cd[0..4].copy_from_slice(&0x0201_4B50u32.to_le_bytes()); // PK\x01\x02
+            cd[4..6].copy_from_slice(&20u16.to_le_bytes()); // version made by
+            cd[6..8].copy_from_slice(&20u16.to_le_bytes()); // version needed
+            cd[8..10].copy_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 flag
+            cd[10..12].copy_from_slice(&rec.compression_method.to_le_bytes());
+            cd[16..20].copy_from_slice(&rec.crc32.to_le_bytes());
+            cd[20..24].copy_from_slice(&rec.compressed_len.to_le_bytes());
+            cd[24..28].copy_from_slice(&rec.uncompressed_len.to_le_bytes());
+            cd[28..30].copy_from_slice(&name_len.to_le_bytes());
+            cd[42..46].copy_from_slice(&rec.local_offset.to_le_bytes());
+
+            self.write_all(&cd)?;
+            self.write_all(name_bytes)?;
+        }
+
+        let cd_size = (self.bytes_written as u32).saturating_sub(cd_offset);
+
+        let mut eocd = [0u8; 22];
+        eocd[0..4].copy_from_slice(&0x0605_4B50u32.to_le_bytes()); // PK\x05\x06
+        eocd[8..10].copy_from_slice(&entry_count.to_le_bytes());
+        eocd[10..12].copy_from_slice(&entry_count.to_le_bytes());
+        eocd[12..16].copy_from_slice(&cd_size.to_le_bytes());
+        eocd[16..20].copy_from_slice(&cd_offset.to_le_bytes());
+        self.write_all(&eocd)?;
+
+        self.writer
+            .flush()
+            .map_err(|e| format!("Failed to flush .ink ZIP stream: {e}"))?;
+        Ok((self.writer, self.bytes_written))
     }
-
-    let cd_size = (out.len() as u32).saturating_sub(cd_offset);
-
-    // End of Central Directory (22 bytes)
-    out.extend_from_slice(&0x0605_4B50u32.to_le_bytes()); // PK\x05\x06
-    out.extend_from_slice(&0u16.to_le_bytes()); // disk num
-    out.extend_from_slice(&0u16.to_le_bytes()); // cd start disk
-    out.extend_from_slice(&entry_count.to_le_bytes());
-    out.extend_from_slice(&entry_count.to_le_bytes());
-    out.extend_from_slice(&cd_size.to_le_bytes());
-    out.extend_from_slice(&cd_offset.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes()); // comment len
-
-    Ok(out)
 }
 
 #[derive(Debug, Clone)]
@@ -382,28 +439,27 @@ pub fn extract_ink_preview(zip_bytes: &[u8]) -> Option<Vec<u8>> {
     inflate_zip_entry(preview, 16 * 1024 * 1024).ok()
 }
 
-/// Serializes `doc` directly from Rust's sparse tile grids into a `.ink` v2 ZIP archive
-/// using Rayon multi-core parallel DEFLATE compression (zero JS pixel IPC!).
-pub fn serialize_ink_document(
+struct TileWorkItem {
+    zip_path: String,
+    storage_format: TileFormat,
+    mono_threshold: u8,
+    tile: Arc<TileData>,
+}
+
+fn write_ink_to_writer<W: Write>(
     doc: &Document,
+    writer: W,
     compression_level: u32,
     scratch: Option<&dyn ScratchBackend>,
-) -> Result<SerializedInkResult, String> {
+) -> Result<(W, StreamedInkSaveResult), String> {
     let level = compression_level.min(6);
     let mut used_keys = HashSet::new();
     let mut layer_tile_keys = HashMap::new();
     let mut layer_formats = HashMap::new();
     let mut masks_meta = HashMap::new();
 
-    struct TileWorkItem {
-        zip_path: String,
-        storage_format: TileFormat,
-        mono_threshold: u8,
-        tile: Arc<TileData>,
-    }
-
     let mut tile_work: Vec<TileWorkItem> = Vec::new();
-    let mut mask_work: Vec<(String, u32, u32, Vec<u8>)> = Vec::new();
+    let mut mask_count = 0usize;
     let mut manifest_layers: Vec<LayerNodeMeta> = Vec::with_capacity(doc.layers.len());
 
     for layer in &doc.layers {
@@ -432,70 +488,43 @@ pub fn serialize_ink_document(
             }
         }
 
+        // Persist layer masks sparsely (`mask_tiles/{safeKey}/{tx}_{ty}.bin`) — zero dense w*h allocation!
         if layer.grid.has_mask && doc.dimensions.width > 0 && doc.dimensions.height > 0 {
-            let mask_bytes = layer.grid.read_mask8_rect(
-                RectI32::new(0, 0, doc.dimensions.width, doc.dimensions.height),
-                scratch,
-            )?;
+            mask_count += 1;
             masks_meta.insert(
                 layer.meta.id.clone(),
                 MaskManifestMeta {
                     width: doc.dimensions.width,
                     height: doc.dimensions.height,
                     format: "alpha-8bit".to_string(),
+                    default_value: layer.grid.mask_default_value,
+                    sparse: true,
                 },
             );
-            mask_work.push((
-                format!("masks/{safe_key}.bin"),
-                doc.dimensions.width,
-                doc.dimensions.height,
-                mask_bytes,
-            ));
+            for (&coord, mask_arc) in &layer.grid.mask_tiles {
+                tile_work.push(TileWorkItem {
+                    zip_path: format!("mask_tiles/{safe_key}/{}_{}.bin", coord.tx, coord.ty),
+                    storage_format: TileFormat::Grayscale8Bit,
+                    mono_threshold: 128,
+                    tile: Arc::clone(mask_arc),
+                });
+            }
         }
 
-        manifest_layers.push(layer.meta.clone());
+        // Strip redundant base64 thumbnails from manifest.json (`parse_ink_document` regenerates
+        // 64x64 layer & mask thumbnails in parallel on load).
+        let mut clean_meta = layer.meta.clone();
+        clean_meta.thumbnail_url = None;
+        clean_meta.mask_thumbnail_url = None;
+        manifest_layers.push(clean_meta);
     }
 
     let tile_count = tile_work.len();
-    let mask_count = mask_work.len();
 
     // Generate preview.png directly in Rust from live tiles
     let preview = doc
         .render_flattened_png(PREVIEW_MAX_DIM, true, scratch)
         .ok();
-
-    // Parallel-encode and deflate all tiles via Rayon
-    let tile_entries: Result<Vec<PreparedZipEntry>, String> = tile_work
-        .into_par_iter()
-        .map(|item| {
-            let raw = item.tile.to_format_raw(
-                item.storage_format,
-                item.mono_threshold,
-                true, // Bayer-dither Rgba16Float -> Rgba8 on save boundary
-                scratch,
-            )?;
-            let mut record = Vec::with_capacity(TILE_BINARY_HEADER_BYTES + raw.len());
-            record.push(item.storage_format.to_ink_byte());
-            record.extend_from_slice(&(item.tile.version as u32).to_le_bytes());
-            record.extend_from_slice(&(raw.len() as u32).to_le_bytes());
-            record.extend_from_slice(&raw);
-            prepare_zip_entry(item.zip_path, &record, Some(level))
-        })
-        .collect();
-    let tile_entries = tile_entries?;
-
-    // Parallel-encode and deflate all masks via Rayon
-    let mask_entries: Result<Vec<PreparedZipEntry>, String> = mask_work
-        .into_par_iter()
-        .map(|(path, mw, mh, alpha)| {
-            let mut record = Vec::with_capacity(MASK_BINARY_HEADER_BYTES + alpha.len());
-            record.extend_from_slice(&mw.to_le_bytes());
-            record.extend_from_slice(&mh.to_le_bytes());
-            record.extend_from_slice(&alpha);
-            prepare_zip_entry(path, &record, Some(level))
-        })
-        .collect();
-    let mask_entries = mask_entries?;
 
     let (preview_manifest, preview_png, preview_data_url) = if let Some((pw, ph, png_bytes)) = preview
     {
@@ -513,6 +542,43 @@ pub fn serialize_ink_document(
         (None, None, None)
     };
 
+    let mut zip = StreamingZipWriter::new(writer);
+
+    // 1. Stream preview.png (stored without re-deflation)
+    if let Some(ref png_bytes) = preview_png {
+        zip.write_entry(prepare_zip_entry(
+            "preview.png".to_string(),
+            png_bytes,
+            None,
+        )?)?;
+    }
+
+    // 2. Compress & stream raster, impasto, and sparse mask tiles in bounded Rayon chunks
+    //    so peak memory stays tiny even on multi-gigabyte 8K projects.
+    for chunk in tile_work.chunks(STREAM_CHUNK_TILES) {
+        let compressed_chunk: Result<Vec<PreparedZipEntry>, String> = chunk
+            .par_iter()
+            .map(|item| {
+                let raw = item.tile.to_format_raw(
+                    item.storage_format,
+                    item.mono_threshold,
+                    true, // Bayer-dither Rgba16Float -> Rgba8 on save boundary
+                    scratch,
+                )?;
+                let mut record = Vec::with_capacity(TILE_BINARY_HEADER_BYTES + raw.len());
+                record.push(item.storage_format.to_ink_byte());
+                record.extend_from_slice(&(item.tile.version as u32).to_le_bytes());
+                record.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+                record.extend_from_slice(&raw);
+                prepare_zip_entry(item.zip_path.clone(), &record, Some(level))
+            })
+            .collect();
+        for entry in compressed_chunk? {
+            zip.write_entry(entry)?;
+        }
+    }
+
+    // 3. Stream compact manifest.json (no base64 thumbnail bloat)
     let manifest = InkProjectManifest {
         format: "ink-v2".to_string(),
         app: "Ink Studio".to_string(),
@@ -535,26 +601,148 @@ pub fn serialize_ink_document(
     };
     let manifest_bytes = serde_json::to_vec(&manifest)
         .map_err(|e| format!("Failed to serialize .ink manifest.json: {e}"))?;
-
-    let mut all_entries = Vec::with_capacity(2 + tile_entries.len() + mask_entries.len());
-    if let Some(ref png_bytes) = preview_png {
-        all_entries.push(prepare_zip_entry("preview.png".to_string(), png_bytes, None)?);
-    }
-    all_entries.extend(tile_entries);
-    all_entries.extend(mask_entries);
-    all_entries.push(prepare_zip_entry(
+    zip.write_entry(prepare_zip_entry(
         "manifest.json".to_string(),
         &manifest_bytes,
         Some(6),
-    )?);
+    )?)?;
 
-    let zip_bytes = assemble_zip(all_entries)?;
+    let (writer, bytes_written) = zip.finish()?;
+    Ok((
+        writer,
+        StreamedInkSaveResult {
+            bytes_written: bytes_written as usize,
+            preview_png,
+            preview_data_url,
+            tile_count,
+            mask_count,
+        },
+    ))
+}
+
+fn atomic_replace_file(tmp_path: &Path, target_path: &Path) -> Result<(), String> {
+    match std::fs::rename(tmp_path, target_path) {
+        Ok(()) => Ok(()),
+        Err(first_err) => {
+            if !target_path.exists() {
+                let _ = std::fs::remove_file(tmp_path);
+                return Err(format!(
+                    "Failed to finalize .ink file {}: {first_err}",
+                    target_path.display()
+                ));
+            }
+            let seq = STREAM_SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let fname = target_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("project.ink");
+            let backup_path: PathBuf = target_path.with_file_name(format!(
+                ".{fname}.inkbak.{}.{seq}",
+                std::process::id()
+            ));
+            std::fs::rename(target_path, &backup_path).map_err(|e| {
+                let _ = std::fs::remove_file(tmp_path);
+                format!(
+                    "Failed to stage existing .ink file {}: {e}",
+                    target_path.display()
+                )
+            })?;
+            match std::fs::rename(tmp_path, target_path) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&backup_path);
+                    Ok(())
+                }
+                Err(replace_err) => {
+                    let _ = std::fs::rename(&backup_path, target_path);
+                    let _ = std::fs::remove_file(tmp_path);
+                    Err(format!(
+                        "Failed to replace .ink file {}: {replace_err}",
+                        target_path.display()
+                    ))
+                }
+            }
+        }
+    }
+}
+
+/// Streams a `.ink` v2 ZIP archive directly to `target_path` via a sibling temporary file
+/// and atomic rename, compressing sparse raster/impasto/mask tiles in bounded Rayon chunks
+/// with zero full-archive RAM buffering!
+pub fn write_ink_document_to_file(
+    doc: &Document,
+    target_path: &Path,
+    compression_level: u32,
+    scratch: Option<&dyn ScratchBackend>,
+) -> Result<StreamedInkSaveResult, String> {
+    if let Some(parent) = target_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "Failed to create parent directory {}: {e}",
+                    parent.display()
+                )
+            })?;
+        }
+    }
+
+    let seq = STREAM_SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let fname = target_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("project.ink");
+    let tmp_path = target_path.with_file_name(format!(
+        ".{fname}.inktmp.{}.{seq}",
+        std::process::id()
+    ));
+
+    let write_res: Result<StreamedInkSaveResult, String> = (|| {
+        let file = File::create(&tmp_path).map_err(|e| {
+            format!(
+                "Failed to create temp .ink file {}: {e}",
+                tmp_path.display()
+            )
+        })?;
+        let buffered = BufWriter::with_capacity(256 * 1024, file);
+        let (mut buffered, result) =
+            write_ink_to_writer(doc, buffered, compression_level, scratch)?;
+        buffered
+            .flush()
+            .map_err(|e| format!("Failed to flush .ink file buffer: {e}"))?;
+        let file = buffered
+            .into_inner()
+            .map_err(|e| format!("Failed to finish .ink file buffer: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("Failed to sync .ink file to disk: {e}"))?;
+        drop(file);
+        Ok(result)
+    })();
+
+    let result = match write_res {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+    };
+
+    atomic_replace_file(&tmp_path, target_path)?;
+    Ok(result)
+}
+
+/// Serializes `doc` directly from Rust's sparse tile grids into a `.ink` v2 ZIP archive
+/// using Rayon multi-core parallel DEFLATE compression (zero JS pixel IPC!).
+pub fn serialize_ink_document(
+    doc: &Document,
+    compression_level: u32,
+    scratch: Option<&dyn ScratchBackend>,
+) -> Result<SerializedInkResult, String> {
+    let (bytes, res) = write_ink_to_writer(doc, Vec::new(), compression_level, scratch)?;
     Ok(SerializedInkResult {
-        bytes: zip_bytes,
-        preview_png,
-        preview_data_url,
-        tile_count,
-        mask_count,
+        bytes,
+        preview_png: res.preview_png,
+        preview_data_url: res.preview_data_url,
+        tile_count: res.tile_count,
+        mask_count: res.mask_count,
     })
 }
 
@@ -623,6 +811,20 @@ pub fn parse_ink_document(
                             key_to_layer_id.get(safe_key),
                         ) {
                             tile_refs.push((entry, lid.clone(), tx, ty, TileKind::ImpastoHeight));
+                        }
+                    }
+                }
+            }
+        } else if let Some(rest) = entry.name.strip_prefix("mask_tiles/") {
+            if let Some((safe_key, file_part)) = rest.split_once('/') {
+                if let Some(stem) = file_part.strip_suffix(".bin") {
+                    if let Some((tx_s, ty_s)) = stem.split_once('_') {
+                        if let (Ok(tx), Ok(ty), Some(lid)) = (
+                            tx_s.parse::<i32>(),
+                            ty_s.parse::<i32>(),
+                            key_to_layer_id.get(safe_key),
+                        ) {
+                            tile_refs.push((entry, lid.clone(), tx, ty, TileKind::Mask));
                         }
                     }
                 }
@@ -708,15 +910,19 @@ pub fn parse_ink_document(
         .collect();
     let decoded_masks = decoded_masks?;
 
-    // Group decoded tiles, impasto height tiles, & masks by layer ID
+    // Group decoded tiles, impasto height tiles, sparse mask tiles, & legacy dense masks by layer ID
     let mut tiles_by_layer: HashMap<String, Vec<(TileCoord, TileData)>> = HashMap::new();
     let mut impasto_by_layer: HashMap<String, Vec<(TileCoord, TileData)>> = HashMap::new();
+    let mut mask_tiles_by_layer: HashMap<String, Vec<(TileCoord, TileData)>> = HashMap::new();
     for (lid, kind, coord, td) in decoded_tiles {
         match kind {
             TileKind::ImpastoHeight => {
                 impasto_by_layer.entry(lid).or_default().push((coord, td));
             }
-            _ => {
+            TileKind::Mask => {
+                mask_tiles_by_layer.entry(lid).or_default().push((coord, td));
+            }
+            TileKind::Raster => {
                 tiles_by_layer.entry(lid).or_default().push((coord, td));
             }
         }
@@ -735,7 +941,6 @@ pub fn parse_ink_document(
                 .layer_formats
                 .get(&meta.id)
                 .copied()
-                .or_else(|| meta.expression_color.map(ExpressionColor::to_tile_format))
                 .unwrap_or(TileFormat::Color32Bit);
             let mut grid = SparseLayerGrid::new(fmt);
             if let Some(layer_tiles) = tiles_by_layer.get(&meta.id) {
@@ -751,7 +956,26 @@ pub fn parse_ink_document(
                     grid.set_impasto_tile(*coord, Arc::new(td.clone()));
                 }
             }
-            if let Some((mw, mh, mask_bytes)) = masks_by_layer.get(&meta.id) {
+            let sparse_meta = manifest.masks_meta.get(&meta.id).filter(|m| m.sparse);
+            let sparse_tiles = mask_tiles_by_layer.get(&meta.id);
+            if sparse_meta.is_some() || sparse_tiles.is_some() {
+                let default_val = sparse_meta.map(|m| m.default_value).unwrap_or(255);
+                grid.init_mask(default_val);
+                if let Some(mtiles) = sparse_tiles {
+                    for (coord, td) in mtiles {
+                        grid.set_mask_tile(*coord, Arc::new(td.clone()));
+                    }
+                }
+                meta.has_mask = true;
+                if meta.mask_enabled.is_none() {
+                    meta.mask_enabled = Some(true);
+                }
+                if meta.mask_linked.is_none() {
+                    meta.mask_linked = Some(true);
+                }
+                meta.mask_version = Some(grid.mask_version);
+            } else if let Some((mw, mh, mask_bytes)) = masks_by_layer.get(&meta.id) {
+                // Legacy dense `masks/{safeKey}.bin` archive fallback
                 grid.init_mask(255);
                 let _ = grid.write_mask8_rect(mask_bytes, RectI32::new(0, 0, *mw, *mh), None);
                 meta.has_mask = true;

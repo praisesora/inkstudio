@@ -280,10 +280,13 @@ describe('Modifier Key Resolution', () => {
       action: 'eyedropper',
     });
 
-    expect(resolvePointerModifierAction({ ...base, pointerType: 'pen', button: 5 })).toEqual({
+    expect(resolvePointerModifierAction({ ...base, pointerType: 'pen', button: 4 })).toEqual({
       slot: 'stylusButton2',
       action: 'pan',
     });
+
+    // W3C Pointer Events: button === 5 on pen is Pen Eraser (PEN_FLAG_ERASER), NEVER Hand/Pan!
+    expect(resolvePointerModifierAction({ ...base, pointerType: 'pen', button: 5 })).toBeNull();
   });
 
   it('respects remapped modifier actions for pointer and held-key states', () => {

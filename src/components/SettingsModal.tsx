@@ -1140,6 +1140,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   value={localSettings.pressureCurve}
                   onChange={(nextCurve) => handleChange('pressureCurve', nextCurve)}
                 />
+                <p className="text-[10.5px] text-ui-muted -mt-2 leading-relaxed">
+                  {t(
+                    'Applies globally to all pens. Each pen can also customize its own pressure curve, sensitivity, input range, smoothing, or bypass this global curve in Tool Properties or Brush Studio.'
+                  )}
+                </p>
 
                 <section className="space-y-2">
                   <div className="flex items-center justify-between">

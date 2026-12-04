@@ -26,7 +26,7 @@ use ink_engine::tiles::{parse_hex_rgba8, RectI32, TileCoord};
 use ink_engine::tools::{
     apply_image_op_to_document, commit_gradient_to_document, commit_shape_to_document,
     compute_layer_histogram, enclose_and_fill_document, flood_fill_document, lasso_fill_document,
-    paint_unfilled_document, pick_color_document_for_layer, rasterize_bezier_path,
+    paint_unfilled_document, pick_color_document_for_layer_with_radius, rasterize_bezier_path,
     rasterize_vector_layer,
     recognize_quick_shape, render_gradient_rgba8, render_image_op_preview_rgba, render_shape_rgba8,
     shape_bounds, BezierPathParams, EncloseFillParams, FillOutcome, FilterApplyResult,
@@ -903,6 +903,7 @@ pub async fn native_pick_color(
     y: i32,
     sample_all_layers: Option<bool>,
     layer_id: Option<String>,
+    sample_radius: Option<u32>,
 ) -> Result<PickedColorDto, String> {
     tauri::async_runtime::spawn_blocking(move || -> Result<PickedColorDto, String> {
         let did = resolve_doc_id(doc_id.as_deref())?;
@@ -912,12 +913,13 @@ pub async fn native_pick_color(
         let doc = mgr
             .get_document(&did)
             .ok_or_else(|| format!("Document not found: {did}"))?;
-        Ok(pick_color_document_for_layer(
+        Ok(pick_color_document_for_layer_with_radius(
             doc,
             x,
             y,
             sample_all_layers.unwrap_or(true),
             layer_id.as_deref(),
+            sample_radius.unwrap_or(0),
             Some(scratch.as_ref()),
         ))
     })

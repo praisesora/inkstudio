@@ -2,6 +2,7 @@ import React, { Component, ErrorInfo, ReactNode } from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
 import { markIntentionalReload } from "./utils/reloadGuard";
+import { notifySplashAppReady, reportSplashProgress } from "./utils/splashBridge";
 import { t } from "./i18n";
 import "./index.css";
 
@@ -37,6 +38,8 @@ export class ErrorBoundary extends Component<Props, State> {
 
   public componentDidCatch(error: Error, errorInfo: ErrorInfo) {
     console.error("Uncaught runtime error:", error, errorInfo);
+    // Immediately reveal the main window if a startup crash occurred while splash is open
+    void notifySplashAppReady(true);
     const stack = errorInfo?.componentStack?.trim() || null;
     if (stack) {
       this.setState({ componentStack: stack });
@@ -181,6 +184,7 @@ export class ErrorBoundary extends Component<Props, State> {
 
 const rootElement = typeof document !== "undefined" ? document.getElementById("root") : null;
 if (rootElement) {
+  void reportSplashProgress(55, "Loading studio...");
   ReactDOM.createRoot(rootElement).render(
     <React.StrictMode>
       <ErrorBoundary>

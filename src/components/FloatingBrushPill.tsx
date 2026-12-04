@@ -1,7 +1,9 @@
-import React, { useState, useRef, useCallback } from 'react';
+import React, { useState, useRef, useCallback, useEffect } from 'react';
 import { ToolType, BrushSettings, FillSettings, LiquifySettings, RetouchSettings } from '../types/editor';
 import { useUiStore, useWorkspaceStore } from '../stores';
-import { clampNumber } from './ui/sliderMath';
+import { clampNumber, ratioToValue, valueToRatio } from './ui/sliderMath';
+import { acquireWorkspaceInteractionLock } from '../utils/workspacePointerGuard';
+import { notifyOccludersDirty } from './focus/focusHudUtils';
 import { useI18n } from '../i18n';
 
 interface FloatingBrushPillProps {
@@ -20,17 +22,15 @@ interface FloatingBrushPillProps {
 }
 
 const MIN_BRUSH_SIZE = 0.5;
-const MAX_BRUSH_SIZE = 250;
+export const MAX_BRUSH_SIZE = 1000;
 const FINE_PRECISION_SCALE = 0.1;
 
 function sizeToRatio(size: number, min: number, max: number): number {
-  const clamped = clampNumber(size, min, max);
-  return Math.sqrt((clamped - min) / (max - min));
+  return valueToRatio(size, min, max, true);
 }
 
 function ratioToSize(ratio: number, min: number, max: number): number {
-  const r = clampNumber(ratio, 0, 1);
-  const raw = min + r * r * (max - min);
+  const raw = ratioToValue(ratio, min, max, true);
   if (raw < 10) return Math.round(raw * 2) / 2;
   return Math.round(raw);
 }
@@ -84,6 +84,26 @@ export const FloatingBrushPill: React.FC<FloatingBrushPillProps> = React.memo(({
     lastClientY: 0,
     ratio: 0,
   });
+  const lockReleaseRef = useRef<(() => void) | null>(null);
+
+  const releaseInteractionLock = useCallback(() => {
+    if (lockReleaseRef.current) {
+      const release = lockReleaseRef.current;
+      lockReleaseRef.current = null;
+      release();
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      releaseInteractionLock();
+    };
+  }, [releaseInteractionLock]);
+
+  useEffect(() => {
+    notifyOccludersDirty();
+    return () => notifyOccludersDirty();
+  }, [leftHandedMode]);
 
   const isLiquify = tool === 'liquify';
   const isRetouch = tool === 'retouch';
@@ -193,6 +213,9 @@ export const FloatingBrushPill: React.FC<FloatingBrushPillProps> = React.memo(({
         // Ignore in synthetic pointer events
       }
 
+      releaseInteractionLock();
+      lockReleaseRef.current = acquireWorkspaceInteractionLock(`floating-brush-pill-${kind}`);
+
       dragRef.current = {
         kind,
         pointerId: e.pointerId,
@@ -209,6 +232,7 @@ export const FloatingBrushPill: React.FC<FloatingBrushPillProps> = React.memo(({
       maxSize,
       minSize,
       opacityRatio,
+      releaseInteractionLock,
       sizeRatio,
       usesStrength,
     ]
@@ -238,11 +262,14 @@ export const FloatingBrushPill: React.FC<FloatingBrushPillProps> = React.memo(({
   const endVerticalDrag = useCallback(
     (kind: 'size' | 'opacity', e: React.PointerEvent<HTMLDivElement>) => {
       const drag = dragRef.current;
-      if (drag.kind !== kind) return;
+      if (drag.kind !== kind && !lockReleaseRef.current) return;
       const pid = drag.pointerId;
-      drag.kind = null;
-      drag.pointerId = null;
-      setActiveDrag(null);
+      if (drag.kind === kind) {
+        drag.kind = null;
+        drag.pointerId = null;
+        setActiveDrag(null);
+      }
+      releaseInteractionLock();
       if (pid !== null) {
         try {
           if (
@@ -256,7 +283,7 @@ export const FloatingBrushPill: React.FC<FloatingBrushPillProps> = React.memo(({
         }
       }
     },
-    []
+    [releaseInteractionLock]
   );
 
   const handleSizeKeyDown = useCallback(
@@ -331,6 +358,7 @@ export const FloatingBrushPill: React.FC<FloatingBrushPillProps> = React.memo(({
         onPointerMove={(e) => moveVerticalDrag('size', e)}
         onPointerUp={(e) => endVerticalDrag('size', e)}
         onPointerCancel={(e) => endVerticalDrag('size', e)}
+        onLostPointerCapture={(e) => endVerticalDrag('size', e)}
         onDoubleClick={(e) => {
           e.stopPropagation();
           applySizeValue(defaultSize);
@@ -438,6 +466,7 @@ export const FloatingBrushPill: React.FC<FloatingBrushPillProps> = React.memo(({
         onPointerMove={(e) => moveVerticalDrag('opacity', e)}
         onPointerUp={(e) => endVerticalDrag('opacity', e)}
         onPointerCancel={(e) => endVerticalDrag('opacity', e)}
+        onLostPointerCapture={(e) => endVerticalDrag('opacity', e)}
         onDoubleClick={(e) => {
           e.stopPropagation();
           applyOpacityRatio(usesStrength ? 0.5 : 1);

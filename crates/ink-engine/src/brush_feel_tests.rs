@@ -6,8 +6,11 @@
 //! 2. Taper: how thin the ends of a fast stroke really get when the pen lifts mid-motion.
 //! 3. Stabilizer: lag, settle time after the hand stops, and the shape of the pen-up tail.
 
+use crate::brush::{CspSensorConfig, NativeBrushConfig, StrokeDabEmitter};
+use crate::natural_paint::{BristleRibbonSimulator, RibbonMeshBuilder};
 use crate::stroke::{
-    calculate_stroke_width, InputStabilizer, NativeStrokePipeline, StabilizerConfig,
+    apply_pen_pressure_input_calibration, calculate_stroke_width, CompiledCurveLut,
+    GlobalPressureCurve, InputStabilizer, NativeStrokePipeline, StabilizerConfig,
     StrokePipelineConfig, StrokePoint,
 };
 
@@ -455,5 +458,1117 @@ fn brush_feel_intentional_240hz_sharp_corner_still_snaps_cleanly() {
     assert!(
         (ax - apex_x).abs() < 4.0 && (ay - 100.0).abs() < 4.0,
         "corner apex drifted too far: ({ax}, {ay}) vs ({apex_x}, 100.0)"
+    );
+}
+
+#[test]
+fn per_pen_pressure_input_calibration_handles_deadzone_ceiling_and_gamma() {
+    // Defaults are exact identity
+    for p in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+        let out = apply_pen_pressure_input_calibration(p, 0.0, 1.0, 1.0);
+        assert!((out - p).abs() < 1e-6, "identity failed at {p}: {out}");
+    }
+
+    // Deadzone [0.2, 0.8]
+    assert_eq!(apply_pen_pressure_input_calibration(0.15, 0.2, 0.8, 1.0), 0.0);
+    assert!((apply_pen_pressure_input_calibration(0.5, 0.2, 0.8, 1.0) - 0.5).abs() < 1e-5);
+    assert_eq!(apply_pen_pressure_input_calibration(0.85, 0.2, 0.8, 1.0), 1.0);
+
+    // Sensitivity gamma composes with custom brush curve LUT in calculate_stroke_width
+    let gpen_lut = CompiledCurveLut::compile(&[
+        [0.0, 0.0],
+        [0.25, 0.12],
+        [0.5, 0.35],
+        [0.75, 0.7],
+        [1.0, 1.0],
+    ]);
+    let w_neutral = calculate_stroke_width(0.4, 40.0, true, 0.05, 1.0, Some(&gpen_lut));
+    let w_soft = calculate_stroke_width(0.4, 40.0, true, 0.05, 0.55, Some(&gpen_lut));
+    let w_firm = calculate_stroke_width(0.4, 40.0, true, 0.05, 1.85, Some(&gpen_lut));
+    assert!(
+        w_soft > w_neutral + 4.0,
+        "soft gamma must increase width even with custom LUT: soft={w_soft}, neutral={w_neutral}"
+    );
+    assert!(
+        w_firm < w_neutral - 3.0,
+        "firm gamma must decrease width even with custom LUT: firm={w_firm}, neutral={w_neutral}"
+    );
+}
+
+#[test]
+fn per_pen_pressure_pipeline_honors_gamma_input_range_smoothing_and_global_bypass() {
+    let global_hard_curve = GlobalPressureCurve {
+        enabled: true,
+        points: vec![[0.0, 0.0], [0.6, 0.18], [1.0, 1.0]],
+        gamma: 1.0,
+    };
+    let global_hard_lut = global_hard_curve.compile_lut();
+    let steady_trace: Vec<(f64, f64, f32, f64)> = (0..=40)
+        .map(|i| (100.0 + i as f64 * 4.0, 120.0, 0.45f32, i as f64 * DT))
+        .collect();
+
+    // 1. Global curve applied vs bypassed per pen
+    let run_with_global = |ignore_global: bool, gamma: f32, in_min: f32, in_max: f32| {
+        let mut pipe = NativeStrokePipeline::new();
+        let cfg = StrokePipelineConfig {
+            base_size: 40.0,
+            min_size_factor: 0.05,
+            use_pressure: true,
+            pressure_curve_gamma: gamma,
+            pressure_input_min: in_min,
+            pressure_input_max: in_max,
+            ignore_global_pressure_curve: ignore_global,
+            global_pressure_curve: global_hard_curve.clone(),
+            global_pressure_lut: global_hard_lut.clone(),
+            stabilization: 0.0,
+            enable_flick_taper: false,
+            zoom: 1.0,
+            ..Default::default()
+        };
+        let (x0, y0, p0, t0) = steady_trace[0];
+        pipe.begin(x0, y0, p0, 0.0, 0.0, 0.0, t0, false, None, cfg);
+        for &(x, y, p, t) in &steady_trace[1..] {
+            pipe.push_move(x, y, p, 0.0, 0.0, 0.0, t, false);
+        }
+        let pts = pipe
+            .end(steady_trace.last().unwrap().3 + DT)
+            .finalized_points
+            .unwrap();
+        pts[pts.len() / 2]
+    };
+
+    let with_global = run_with_global(false, 1.0, 0.0, 1.0);
+    let bypassed = run_with_global(true, 1.0, 0.0, 1.0);
+    assert!(
+        bypassed.width > with_global.width + 6.0,
+        "ignore_global_pressure_curve must bypass global hard curve: bypassed={} vs with_global={}",
+        bypassed.width,
+        with_global.width
+    );
+
+    // 2. Per-pen soft vs firm gamma & ceiling saturation
+    let soft_pen = run_with_global(true, 0.55, 0.0, 0.85);
+    let firm_pen = run_with_global(true, 1.85, 0.0, 1.0);
+    assert!(
+        soft_pen.width > bypassed.width + 6.0 && bypassed.width > firm_pen.width + 6.0,
+        "per-pen sensitivity gamma/range must differentiate pens: soft={}, neutral={}, firm={}",
+        soft_pen.width,
+        bypassed.width,
+        firm_pen.width
+    );
+
+    // 3. Deadzone input_min suppresses light touches below threshold
+    let deadzone_pt = run_with_global(true, 1.0, 0.55, 1.0);
+    assert!(
+        deadzone_pt.pressure <= 1e-4,
+        "input below pressure_input_min must clamp to 0.0, got {}",
+        deadzone_pt.pressure
+    );
+
+    // 4. Per-pen pressure_smoothing controls ripple suppression
+    let measure_ripple = |smoothing: f32| -> f32 {
+        let mut pipe = NativeStrokePipeline::new();
+        let cfg = StrokePipelineConfig {
+            base_size: 20.0,
+            min_size_factor: 0.0,
+            use_pressure: true,
+            pressure_smoothing: smoothing,
+            stabilization: 0.0,
+            enable_flick_taper: false,
+            zoom: 1.0,
+            ..Default::default()
+        };
+        pipe.begin(100.0, 100.0, 0.5, 0.0, 0.0, 0.0, 0.0, false, None, cfg);
+        for i in 1..=120 {
+            let noise = if i % 2 == 0 { 0.04 } else { -0.04 };
+            pipe.push_move(100.0 + i as f64 * 2.0, 100.0, 0.5 + noise, 0.0, 0.0, 0.0, i as f64 * DT, false);
+        }
+        let pts = pipe.end(121.0 * DT).finalized_points.unwrap();
+        let slice = &pts[pts.len() / 3..];
+        let max = slice.iter().map(|p| p.pressure).fold(f32::MIN, f32::max);
+        let min = slice.iter().map(|p| p.pressure).fold(f32::MAX, f32::min);
+        max - min
+    };
+    let raw_ripple = measure_ripple(0.0);
+    let smooth_ripple = measure_ripple(0.9);
+    assert!(
+        smooth_ripple < raw_ripple * 0.5,
+        "high pressure_smoothing must attenuate ripple: smooth={smooth_ripple}, raw={raw_ripple}"
+    );
+}
+
+#[test]
+fn per_pen_pressure_use_pressure_false_and_curves_propagate_across_stamp_ribbon_bristle() {
+    let soft_curve = vec![[0.0, 0.0], [0.3, 0.85], [1.0, 1.0]];
+    let firm_curve = vec![[0.0, 0.0], [0.7, 0.15], [1.0, 1.0]];
+
+    let make_pt = |x: f64, p: f32, width: f32, t: f64| StrokePoint {
+        x,
+        y: 100.0,
+        pressure: p,
+        width,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        twist: 0.0,
+        velocity: 0.2,
+        timestamp_ms: t,
+        is_corner: false,
+    };
+
+    // 1. Stamp emitter: use_pressure = false MUST override size_sensor.use_pressure = true & opacity_sensor.use_pressure = true!
+    let mut disabled_cfg = NativeBrushConfig::default();
+    disabled_cfg.size = 30.0;
+    disabled_cfg.use_pressure = false;
+    disabled_cfg.min_size_factor = 0.05;
+    disabled_cfg.size_sensor = Some(CspSensorConfig {
+        use_pressure: true,
+        pressure_min: 0.05,
+        ..Default::default()
+    });
+    disabled_cfg.opacity_sensor = Some(CspSensorConfig {
+        use_pressure: true,
+        pressure_min: 0.1,
+        ..Default::default()
+    });
+
+    let mut emitter = StrokeDabEmitter::new(disabled_cfg.clone(), 42, 1, 1.0);
+    let mut low_dabs = Vec::new();
+    let mut high_dabs = Vec::new();
+    emitter.emit_initial_point(&make_pt(10.0, 0.15, 30.0, 0.0), None, 0.0, &mut low_dabs);
+    let mut emitter_hi = StrokeDabEmitter::new(disabled_cfg, 42, 1, 1.0);
+    emitter_hi.emit_initial_point(&make_pt(10.0, 0.95, 30.0, 0.0), None, 0.0, &mut high_dabs);
+    assert!(
+        (low_dabs[0].pos_size[2] - high_dabs[0].pos_size[2]).abs() < 1e-4,
+        "Stamp size must ignore pressure when use_pressure=false: low={} vs high={}",
+        low_dabs[0].pos_size[2],
+        high_dabs[0].pos_size[2]
+    );
+    assert!(
+        (low_dabs[0].color_rgba[3] - high_dabs[0].color_rgba[3]).abs() < 1e-4,
+        "Stamp alpha must ignore pressure when use_pressure=false: low={} vs high={}",
+        low_dabs[0].color_rgba[3],
+        high_dabs[0].color_rgba[3]
+    );
+
+    // 2. Stamp emitter: per-pen pressure_curve falls back cleanly into opacity_sensor when sensor has no custom curve
+    let mut op_soft = NativeBrushConfig::default();
+    op_soft.size = 24.0;
+    op_soft.use_pressure = true;
+    op_soft.pressure_curve = Some(soft_curve.clone());
+    op_soft.opacity_sensor = Some(CspSensorConfig {
+        use_pressure: true,
+        pressure_min: 0.0,
+        ..Default::default()
+    });
+    let mut op_firm = op_soft.clone();
+    op_firm.pressure_curve = Some(firm_curve.clone());
+
+    let mut e_soft = StrokeDabEmitter::new(op_soft, 7, 1, 1.0);
+    let mut e_firm = StrokeDabEmitter::new(op_firm, 7, 1, 1.0);
+    let mut d_soft = Vec::new();
+    let mut d_firm = Vec::new();
+    e_soft.emit_initial_point(&make_pt(20.0, 0.35, 16.0, 0.0), None, 0.0, &mut d_soft);
+    e_firm.emit_initial_point(&make_pt(20.0, 0.35, 16.0, 0.0), None, 0.0, &mut d_firm);
+    assert!(
+        d_soft[0].color_rgba[3] > d_firm[0].color_rgba[3] + 0.35,
+        "Per-pen pressure_curve must modulate opacity_sensor fallback: soft={} vs firm={}",
+        d_soft[0].color_rgba[3],
+        d_firm[0].color_rgba[3]
+    );
+
+    // 3. RibbonMeshBuilder honors per-pen pressure_curve (size_sensor = None) and use_pressure = false
+    let ribbon_span_y = |cfg: &NativeBrushConfig, p: f32| -> f32 {
+        let mut rb = RibbonMeshBuilder::new(64, 64, 1, 99);
+        let mut verts = Vec::new();
+        let pts = [
+            make_pt(10.0, p, cfg.size, 0.0),
+            make_pt(60.0, p, cfg.size, 8.0),
+            make_pt(110.0, p, cfg.size, 16.0),
+        ];
+        rb.push_points(&pts, cfg, &mut verts);
+        rb.finish(cfg, &mut verts);
+        let min_y = verts.iter().map(|v| v.doc_pos[1]).fold(f32::MAX, f32::min);
+        let max_y = verts.iter().map(|v| v.doc_pos[1]).fold(f32::MIN, f32::max);
+        max_y - min_y
+    };
+
+    let mut rib_soft = NativeBrushConfig::default();
+    rib_soft.size = 40.0;
+    rib_soft.is_ribbon = true;
+    rib_soft.use_pressure = true;
+    rib_soft.min_size_factor = 0.05;
+    rib_soft.pressure_curve = Some(soft_curve.clone());
+    let mut rib_firm = rib_soft.clone();
+    rib_firm.pressure_curve = Some(firm_curve.clone());
+    assert!(
+        ribbon_span_y(&rib_soft, 0.35) > ribbon_span_y(&rib_firm, 0.35) + 12.0,
+        "RibbonMeshBuilder must honor per-pen pressure_curve"
+    );
+
+    let mut rib_off = rib_soft.clone();
+    rib_off.use_pressure = false;
+    rib_off.size_sensor = Some(CspSensorConfig {
+        use_pressure: true,
+        pressure_min: 0.05,
+        ..Default::default()
+    });
+    assert!(
+        (ribbon_span_y(&rib_off, 0.15) - ribbon_span_y(&rib_off, 0.95)).abs() < 1e-3,
+        "RibbonMeshBuilder must ignore pressure when use_pressure=false"
+    );
+
+    // 4. BristleRibbonSimulator honors per-pen pressure_curve and use_pressure = false
+    let bristle_span_y = |cfg: &NativeBrushConfig, p: f32| -> f32 {
+        let mut sim = BristleRibbonSimulator::new(cfg, 123);
+        let mut caps = Vec::new();
+        let pts = [
+            make_pt(20.0, p, cfg.size, 0.0),
+            make_pt(50.0, p, cfg.size, 8.0),
+            make_pt(80.0, p, cfg.size, 16.0),
+        ];
+        sim.step_points(&pts, cfg, &mut caps);
+        let min_y = caps
+            .iter()
+            .map(|c| c.p0_p1[1].min(c.p0_p1[3]))
+            .fold(f32::MAX, f32::min);
+        let max_y = caps
+            .iter()
+            .map(|c| c.p0_p1[1].max(c.p0_p1[3]))
+            .fold(f32::MIN, f32::max);
+        max_y - min_y
+    };
+
+    let mut br_soft = NativeBrushConfig::default();
+    br_soft.size = 44.0;
+    br_soft.use_pressure = true;
+    br_soft.min_size_factor = 0.05;
+    br_soft.pressure_curve = Some(soft_curve);
+    let mut br_firm = br_soft.clone();
+    br_firm.pressure_curve = Some(firm_curve);
+    assert!(
+        bristle_span_y(&br_soft, 0.35) > bristle_span_y(&br_firm, 0.35) + 10.0,
+        "BristleRibbonSimulator must honor per-pen pressure_curve"
+    );
+
+    let mut br_off = br_soft.clone();
+    br_off.use_pressure = false;
+    br_off.size_sensor = Some(CspSensorConfig {
+        use_pressure: true,
+        pressure_min: 0.05,
+        ..Default::default()
+    });
+    assert!(
+        (bristle_span_y(&br_off, 0.15) - bristle_span_y(&br_off, 0.95)).abs() < 1e-2,
+        "BristleRibbonSimulator must ignore pressure when use_pressure=false"
+    );
+}
+
+#[test]
+fn native_brush_config_deserializes_legacy_and_per_pen_pressure_json() {
+    let legacy_json = r#"{"size": 16.0, "usePressure": true}"#;
+    let legacy: NativeBrushConfig =
+        serde_json::from_str(legacy_json).expect("legacy NativeBrushConfig json must parse");
+    assert!((legacy.pressure_smoothing - 0.35).abs() < 1e-5);
+    assert!((legacy.pressure_input_min - 0.0).abs() < 1e-5);
+    assert!((legacy.pressure_input_max - 1.0).abs() < 1e-5);
+    assert!(!legacy.ignore_global_pressure_curve);
+
+    let custom_json = r#"{
+        "size": 22.0,
+        "usePressure": true,
+        "pressureCurveGamma": 0.62,
+        "pressureSmoothing": 0.78,
+        "pressureInputMin": 0.12,
+        "pressureInputMax": 0.84,
+        "ignoreGlobalPressureCurve": true
+    }"#;
+    let custom: NativeBrushConfig =
+        serde_json::from_str(custom_json).expect("custom NativeBrushConfig json must parse");
+    assert!((custom.pressure_curve_gamma - 0.62).abs() < 1e-5);
+    assert!((custom.pressure_smoothing - 0.78).abs() < 1e-5);
+    assert!((custom.pressure_input_min - 0.12).abs() < 1e-5);
+    assert!((custom.pressure_input_max - 0.84).abs() < 1e-5);
+    assert!(custom.ignore_global_pressure_curve);
+}
+
+// ============================================================================
+// Wave 1 Brush & Stroke Engine Feel Regression Tests (#7, #9, #12, #17)
+// ============================================================================
+
+fn mk_pt(x: f64, y: f64, pressure: f32, width: f32, timestamp_ms: f64) -> StrokePoint {
+    StrokePoint {
+        x,
+        y,
+        pressure,
+        width,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        twist: 0.0,
+        velocity: 0.0,
+        timestamp_ms,
+        is_corner: false,
+    }
+}
+
+#[test]
+fn wave1_no_double_start_dab_and_no_directional_bowtie() {
+    use crate::brush::CspAngleDynamicsMode;
+    use crate::stroke::polyline_to_bezier_segments;
+
+    // 1. Round non-directional brush: emit_initial_point + emit_segment must NEVER double-stamp s=0
+    let round_cfg = NativeBrushConfig {
+        size: 20.0,
+        spacing: 0.25,
+        use_pressure: false,
+        ..Default::default()
+    };
+    let pts = [
+        mk_pt(50.0, 50.0, 0.8, 20.0, 0.0),
+        mk_pt(150.0, 50.0, 0.8, 20.0, 20.0),
+    ];
+    let segs = polyline_to_bezier_segments(&pts, 0.0);
+    let mut emitter = StrokeDabEmitter::new(round_cfg, 101, 1, 1.0);
+    let mut dabs = Vec::new();
+    emitter.emit_initial_point(&pts[0], None, 0.0, &mut dabs);
+    for seg in &segs {
+        emitter.emit_segment(seg, None, 0.0, &mut dabs);
+    }
+    assert!(dabs.len() >= 10, "expected >= 10 dabs, got {}", dabs.len());
+    let d01 = (dabs[1].pos_size[0] - dabs[0].pos_size[0])
+        .hypot(dabs[1].pos_size[1] - dabs[0].pos_size[1]);
+    assert!(
+        d01 >= 4.0,
+        "No double start dab at s=0! dist(dab0, dab1)={d01:.3} (expected ~5.0)"
+    );
+
+    // 2. Directional flat nib dragged vertically (90 deg): initial dab defers until tangent is known!
+    let dir_cfg = NativeBrushConfig {
+        size: 32.0,
+        thickness: 0.25,
+        spacing: 0.25,
+        use_pressure: false,
+        custom_tip_angle_dynamics: CspAngleDynamicsMode::Direction,
+        ..Default::default()
+    };
+    let v_pts = [
+        mk_pt(100.0, 50.0, 0.8, 32.0, 0.0),
+        mk_pt(100.0, 200.0, 0.8, 32.0, 30.0),
+    ];
+    let v_segs = polyline_to_bezier_segments(&v_pts, 0.0);
+    let mut dir_em = StrokeDabEmitter::new(dir_cfg.clone(), 202, 1, 1.0);
+    let mut v_dabs = Vec::new();
+    dir_em.emit_initial_point(&v_pts[0], None, 0.0, &mut v_dabs);
+    assert_eq!(
+        v_dabs.len(),
+        0,
+        "Directional tip must defer initial dab until first tangent is known"
+    );
+    for seg in &v_segs {
+        dir_em.emit_segment(seg, None, 0.0, &mut v_dabs);
+    }
+    assert!(!v_dabs.is_empty());
+    let first_ang = v_dabs[0].rot_tip[1].atan2(v_dabs[0].rot_tip[0]);
+    assert!(
+        (first_ang.abs() - std::f32::consts::FRAC_PI_2).abs() < 0.15,
+        "First dab on vertical stroke must align with 90 deg tangent (no horizontal bowtie!), got {:.1} deg",
+        first_ang.to_degrees()
+    );
+
+    // 3. Pure pen-up tap without motion still flushes 1 dab
+    let mut tap_em = StrokeDabEmitter::new(dir_cfg, 303, 1, 1.0);
+    let mut tap_dabs = Vec::new();
+    tap_em.emit_initial_point(&v_pts[0], None, 0.0, &mut tap_dabs);
+    assert_eq!(tap_dabs.len(), 0);
+    tap_em.flush_pending_initial_point(None, 0.0, &mut tap_dabs);
+    assert_eq!(
+        tap_dabs.len(),
+        1,
+        "Pen-up tap without drag must flush deferred initial dab"
+    );
+}
+
+#[test]
+fn wave1_csp_tilt_curves_altitude_linear_invert_and_mouse_bypass() {
+    use crate::brush::{evaluate_csp_sensor, CompiledSensorLuts};
+
+    // 1. CSP altitude convention when tilt_curve is present: x=0 is flat, x=1 is upright
+    let gpen_tilt = CspSensorConfig {
+        use_tilt: true,
+        tilt_min: 0.0,
+        tilt_max: 1.5,
+        tilt_curve: Some(vec![[0.0, 1.0], [1.0, 0.6667]]),
+        ..Default::default()
+    };
+    let gpen_luts = CompiledSensorLuts::from_sensor(Some(&gpen_tilt));
+    let upright_v = evaluate_csp_sensor(&gpen_tilt, Some(&gpen_luts), 0.8, 0.05, 0.0, 0.0, 0.5);
+    let flat_v = evaluate_csp_sensor(&gpen_tilt, Some(&gpen_luts), 0.8, 0.90, 0.0, 0.0, 0.5);
+    assert!(
+        flat_v > upright_v + 0.35,
+        "CSP tilt curve must evaluate in altitude convention (flat > upright): flat={flat_v:.3}, upright={upright_v:.3}"
+    );
+
+    // 2. Mouse / zero-tilt input bypasses tilt scaling completely
+    let mouse_v = evaluate_csp_sensor(&gpen_tilt, Some(&gpen_luts), 0.8, 0.0, 0.0, 0.0, 0.5);
+    assert!(
+        (mouse_v - 1.0).abs() < 1e-4,
+        "Zero-tilt mouse input must bypass tilt scaling (=1.0), got {mouse_v:.4}"
+    );
+
+    // 3. Linear tilt preset (NO tilt_curve): raw tilt_mag (upright -> tilt_min, flat -> tilt_max)
+    let linear_tilt = CspSensorConfig {
+        use_tilt: true,
+        tilt_min: 0.3,
+        tilt_max: 1.0,
+        tilt_curve: None,
+        ..Default::default()
+    };
+    let lin_upright = evaluate_csp_sensor(&linear_tilt, None, 0.8, 0.05, 0.0, 0.0, 0.5);
+    let lin_flat = evaluate_csp_sensor(&linear_tilt, None, 0.8, 0.95, 0.0, 0.0, 0.5);
+    assert!(
+        lin_flat > lin_upright + 0.5,
+        "Linear tilt preset without curve must grow with tilt_mag: flat={lin_flat:.3}, upright={lin_upright:.3}"
+    );
+
+    // 4. tilt_invert (and TS alias invertTilt) flips evaluation direction cleanly
+    let inv_json = r#"{"useTilt":true,"tiltMin":0.2,"tiltMax":1.0,"invertTilt":true}"#;
+    let inv_sensor: CspSensorConfig =
+        serde_json::from_str(inv_json).expect("invertTilt alias must deserialize");
+    assert!(inv_sensor.tilt_invert);
+    let inv_upright = evaluate_csp_sensor(&inv_sensor, None, 0.8, 0.05, 0.0, 0.0, 0.5);
+    let inv_flat = evaluate_csp_sensor(&inv_sensor, None, 0.8, 0.95, 0.0, 0.0, 0.5);
+    assert!(
+        inv_upright > inv_flat + 0.5,
+        "tilt_invert=true must flip tilt response: upright={inv_upright:.3}, flat={inv_flat:.3}"
+    );
+}
+
+#[test]
+fn wave1_canvas_rotation_and_flip_transforms_tilt_and_twist() {
+    use crate::stroke::transform_screen_tilt_twist_to_doc;
+
+    // 90 deg CW canvas rotation: tilting pen right (+30, 0) on screen points UP (0, -30) in doc space
+    let (tx90, ty90, tw90) =
+        transform_screen_tilt_twist_to_doc(30.0, 0.0, 45.0, 90.0, false, false, true);
+    assert!(tx90.abs() < 1e-3 && (ty90 + 30.0).abs() < 1e-3, "got ({tx90}, {ty90})");
+    assert!((tw90 - 315.0).abs() < 1e-2 || (tw90 + 45.0).abs() < 1e-2, "got tw={tw90}");
+
+    // Horizontal flip mirrors tilt_x and negates twist sign
+    let (txf, tyf, twf) =
+        transform_screen_tilt_twist_to_doc(25.0, 10.0, 30.0, 0.0, true, false, true);
+    assert!((txf + 25.0).abs() < 1e-3 && (tyf - 10.0).abs() < 1e-3);
+    assert!((twf - 330.0).abs() < 1e-2 || (twf + 30.0).abs() < 1e-2, "got twf={twf}");
+
+    // Combined rot = +90 deg CW + flip_x = true (must match Camera::viewport_css_to_doc: Flip * R(-rot)):
+    // screen (+30, 0) -> R(-90) -> (0, -30) -> Flip(-1, 1) -> (0, -30) (NOT (0, +30)!)
+    let (tx_rfx, ty_rfx, _) =
+        transform_screen_tilt_twist_to_doc(30.0, 0.0, 0.0, 90.0, true, false, false);
+    assert!(
+        tx_rfx.abs() < 1e-3 && (ty_rfx + 30.0).abs() < 1e-3,
+        "rot=90 + flip_x must apply R(-rot) BEFORE flip (matching viewport_css_to_doc), got ({tx_rfx}, {ty_rfx})"
+    );
+    // Combined rot = +90 deg CW + flip_y = true: screen (+30, 0) -> R(-90) -> (0, -30) -> Flip(1, -1) -> (0, +30)
+    let (tx_rfy, ty_rfy, _) =
+        transform_screen_tilt_twist_to_doc(30.0, 0.0, 0.0, 90.0, false, true, false);
+    assert!(
+        tx_rfy.abs() < 1e-3 && (ty_rfy - 30.0).abs() < 1e-3,
+        "rot=90 + flip_y must yield (0, +30), got ({tx_rfy}, {ty_rfy})"
+    );
+
+    // Non-Art-Pen guard: transform_twist=false preserves zero twist on rotated canvas
+    let (_, _, tw_guard) =
+        transform_screen_tilt_twist_to_doc(20.0, 0.0, 0.0, 120.0, false, false, false);
+    assert!(
+        tw_guard.abs() < 1e-6,
+        "Zero-twist non-Art-Pen stylus must stay 0.0 when transform_twist=false, got {tw_guard}"
+    );
+}
+
+#[test]
+fn wave1_dimensionless_resampler_taper_no_beads_and_8k_non_truncation() {
+    use crate::stroke::polyline_to_bezier_segments;
+
+    // 1. Rapid 200px -> 4px taper: normalized phase must keep continuous spacing (no dotty beads!)
+    let taper_cfg = NativeBrushConfig {
+        size: 200.0,
+        spacing: 0.2,
+        min_size_factor: 0.0,
+        use_pressure: true,
+        ..Default::default()
+    };
+    let taper_pts = [
+        mk_pt(0.0, 100.0, 1.0, 200.0, 0.0),
+        mk_pt(400.0, 100.0, 0.02, 4.0, 40.0),
+    ];
+    let taper_segs = polyline_to_bezier_segments(&taper_pts, 0.0);
+    let mut em = StrokeDabEmitter::new(taper_cfg, 404, 1, 1.0);
+    let mut dabs = Vec::new();
+    em.emit_initial_point(&taper_pts[0], None, 0.0, &mut dabs);
+    for seg in &taper_segs {
+        em.emit_segment(seg, None, 0.0, &mut dabs);
+    }
+    assert!(dabs.len() >= 15);
+    for w in dabs.windows(2) {
+        let dist = (w[1].pos_size[0] - w[0].pos_size[0]).hypot(w[1].pos_size[1] - w[0].pos_size[1]);
+        let avg_diam = (w[0].pos_size[2] + w[1].pos_size[2]).max(0.5);
+        let ratio = dist / (avg_diam * 0.2);
+        assert!(
+            (0.55..=1.65).contains(&ratio),
+            "Taper spacing ratio must stay smooth without beads! dist={dist:.2}, avg_diam={avg_diam:.2}, ratio={ratio:.2}"
+        );
+    }
+    let last_x = dabs.last().unwrap().pos_size[0];
+    assert!(last_x >= 395.0, "Taper must reach end of segment: last_x={last_x}");
+
+    // 2. 4K/8K Shift-line non-truncation (#17.2): 3500px fine 2px brush (> 2048 dabs!)
+    let fine_cfg = NativeBrushConfig {
+        size: 2.0,
+        spacing: 0.25, // step = 0.5px -> ~7000 dabs across 3500px!
+        use_pressure: false,
+        ..Default::default()
+    };
+    let long_pts = [
+        mk_pt(0.0, 0.0, 1.0, 2.0, 0.0),
+        mk_pt(3500.0, 0.0, 1.0, 2.0, 100.0),
+    ];
+    let long_segs = polyline_to_bezier_segments(&long_pts, 0.0);
+    let mut fine_em = StrokeDabEmitter::new(fine_cfg, 505, 1, 1.0);
+    let mut fine_dabs = Vec::new();
+    fine_em.emit_initial_point(&long_pts[0], None, 0.0, &mut fine_dabs);
+    for seg in &long_segs {
+        fine_em.emit_segment(seg, None, 0.0, &mut fine_dabs);
+    }
+    assert!(
+        fine_dabs.len() > 5000,
+        "3500px fine line must emit >5000 dabs without 2048 cap, got {}",
+        fine_dabs.len()
+    );
+    let end_x = fine_dabs.last().unwrap().pos_size[0];
+    assert!(
+        end_x >= 3495.0,
+        "3500px fine straight line must reach x>=3495 without truncation, got {end_x}"
+    );
+}
+
+#[test]
+fn wave1_dual_brush_sizing_unclamped_thickness_and_no_white_halo() {
+    use crate::brush::{compute_tip_stamp_dimensions, CspDualBrushConfig, DualBrushCompositeMode};
+    use crate::stroke::polyline_to_bezier_segments;
+
+    // 1. Secondary brush preserves fg_color/bg_color (#17.3) & respects independent size (#7.8)
+    let primary = NativeBrushConfig {
+        fg_color: [0.85, 0.15, 0.25],
+        bg_color: [0.1, 0.2, 0.9],
+        size: 80.0,
+        dual_brush: true,
+        dual_brush_config: Some(CspDualBrushConfig {
+            enabled: true,
+            combine_mode: DualBrushCompositeMode::Screen,
+            link_size: false,
+            size: 16.0,
+            spacing: 0.25,
+            scatter: 0.3,
+            thickness: 1.8,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let sec = primary
+        .build_secondary_brush_config()
+        .expect("secondary brush config");
+    assert_eq!(sec.fg_color, primary.fg_color, "Secondary must preserve fg_color (no white halo!)");
+    assert_eq!(sec.bg_color, primary.bg_color);
+    assert!((sec.dynamics.scatter - 0.3).abs() < 1e-5);
+    assert!((sec.thickness - 1.8).abs() < 1e-5, "Secondary thickness > 1.0 must not be clamped");
+
+    // Emit secondary dabs from primary-width segment (width = 80.0): secondary must still be ~16px!
+    let pts = [
+        mk_pt(0.0, 0.0, 1.0, 80.0, 0.0),
+        mk_pt(100.0, 0.0, 1.0, 80.0, 20.0),
+    ];
+    let segs = polyline_to_bezier_segments(&pts, 0.0);
+    let mut sec_em = StrokeDabEmitter::new(sec, 606, 1, 1.0);
+    let mut s_dabs = Vec::new();
+    sec_em.emit_initial_point(&pts[0], None, 0.0, &mut s_dabs);
+    for seg in &segs {
+        sec_em.emit_segment(seg, None, 0.0, &mut s_dabs);
+    }
+    assert!(!s_dabs.is_empty());
+    let max_diam = s_dabs
+        .iter()
+        .map(|d| d.pos_size[2].max(d.pos_size[3]) * 2.0)
+        .fold(0.0_f32, f32::max);
+    assert!(
+        (max_diam - 16.0).abs() < 1.5,
+        "Unlinked Dual Brush size=16 on primary=80 must emit ~16px dabs, got {max_diam:.2}"
+    );
+
+    // 2. Unclamped thickness > 1.0 (#17.4): Rough Pen (1.5) & .sut (4.0) produce elongated ellipses
+    let (hw15, hh15) = compute_tip_stamp_dimensions(40.0, 1.5, false, 1.0);
+    assert!(
+        (hh15 / hw15 - 1.5).abs() < 0.05,
+        "thickness=1.5 must elongate vertical axis: hw={hw15:.2}, hh={hh15:.2}"
+    );
+    let (hw40, hh40) = compute_tip_stamp_dimensions(40.0, 4.0, false, 1.0);
+    assert!(
+        (hh40 / hw40 - 4.0).abs() < 0.1,
+        "thickness=4.0 (.sut) must preserve 4:1 ratio: hw={hw40:.2}, hh={hh40:.2}"
+    );
+
+    // 3. Backward-compatible camelCase TS serde aliases
+    let ts_json = r#"{
+        "size": 24.0,
+        "stabilizerMode": "pull-string",
+        "pullStringRadius": 18.0,
+        "dualBrush": true,
+        "dualBrushConfig": {
+            "enabled": true,
+            "compositeMode": "subtract",
+            "linkSizeWithMain": false,
+            "size": 14.0,
+            "scatter": 0.4
+        },
+        "naturalPaint": {
+            "enabled": true,
+            "penetrationCurvePoints": [[0.0, 0.0], [0.5, 0.72], [1.0, 1.0]]
+        }
+    }"#;
+    let parsed: NativeBrushConfig =
+        serde_json::from_str(ts_json).expect("TS camelCase aliases must deserialize");
+    assert_eq!(parsed.stabilizer_mode, crate::stroke::StabilizerMode::PullString);
+    assert!((parsed.pull_string_radius - 18.0).abs() < 1e-4);
+    let dc = parsed.dual_brush_config.unwrap();
+    assert_eq!(dc.combine_mode, DualBrushCompositeMode::Subtract);
+    assert!(!dc.link_size);
+    assert!((dc.scatter - 0.4).abs() < 1e-4);
+    assert_eq!(
+        parsed.natural_paint.unwrap().penetration_curve_points.unwrap().len(),
+        3
+    );
+}
+
+#[test]
+fn wave1_flick_taper_high_zoom_no_panic_and_honest_dwell_gate() {
+    use crate::stroke::{FlickTaperConfig, TaperEngine};
+
+    // 1. P0 #17.1 regression: flick taper at zoom=8.0, 32.0, 64.0 must NEVER panic and must taper!
+    for &zoom in &[1.0_f64, 4.0, 8.0, 32.0, 64.0] {
+        let mut pts = Vec::new();
+        for i in 0..=16 {
+            let t = i as f64 * 4.0;
+            // Fast 2.5 screen-px/ms motion scaled to doc space at `zoom`
+            let x = 100.0 + (2.5 / zoom) * t;
+            pts.push(mk_pt(x, 100.0, 0.6, 12.0, t));
+        }
+        let lift_ms = pts.last().unwrap().timestamp_ms + 4.0;
+        let tail = TaperEngine::compute_flick_taper_with_raw_motion(
+            &pts,
+            lift_ms,
+            zoom,
+            12.0,
+            FlickTaperConfig::default(),
+            None,
+        );
+        assert!(
+            !tail.is_empty(),
+            "Fast flick at zoom={zoom} must produce a tapered tail without panicking!"
+        );
+        assert!(
+            tail.last().unwrap().width < pts.last().unwrap().width * 0.4,
+            "Flick tail at zoom={zoom} must narrow toward a point"
+        );
+    }
+
+    // 2. Honest pre-catch-up dwell gate (#7.12): pausing 65ms before pen-up suppresses flick
+    //    even under heavy stabilization where flush_catch_up generates trailing points!
+    let mut pipe = NativeStrokePipeline::new();
+    pipe.begin(100.0, 200.0, 0.8, 0.0, 0.0, 0.0, 0.0, false, None, gpen_cfg(45.0));
+    for i in 1..=25 {
+        let t = i as f64 * DT;
+        pipe.push_move(100.0 + 3.0 * t, 200.0, 0.8, 0.0, 0.0, 0.0, t, false);
+    }
+    let last_move_x = 100.0 + 3.0 * 25.0 * DT;
+    let last_move_t = 25.0 * DT;
+    // Hold stationary for 65ms before lifting
+    for k in 1..=15 {
+        pipe.push_move(last_move_x, 200.0, 0.8, 0.0, 0.0, 0.0, last_move_t + k as f64 * DT, false);
+    }
+    let finalized = pipe.end(last_move_t + 70.0).finalized_points.unwrap();
+    let end_x = finalized.last().unwrap().x;
+    assert!(
+        end_x <= last_move_x + 4.0,
+        "Paused pen-up must NOT fire a ballistic flick tail! end_x={end_x:.2} vs stop={last_move_x:.2}"
+    );
+}
+
+#[test]
+fn wave1_stabilizer_circular_twist_pull_string_stationary_swell_post_correction_and_ruler_zoom() {
+    use crate::brush::resolve_dab_angle_rad_independent;
+    use crate::stroke::{
+        PerspectiveMode, PerspectiveRulerConfig, PerspectiveSnapSession, StabilizerMode,
+        VanishingPoint,
+    };
+
+    // 1. Circular twist EMA across 350 -> 10 deg wrap passes cleanly through 0 deg (not 180 deg!)
+    let mut stab = InputStabilizer::new(StabilizerConfig::default());
+    stab.reset();
+    let _ = stab.process(100.0, 100.0, 0.7, 0.0, 0.0, 350.0, 0.0);
+    let mut last_twist = 350.0;
+    for i in 1..=12 {
+        let s = stab.process(100.0 + i as f64 * 4.0, 100.0, 0.7, 0.0, 0.0, 10.0, i as f64 * 8.0);
+        last_twist = s.twist;
+        assert!(
+            !(90.0..270.0).contains(&last_twist),
+            "Twist EMA must wrap shortest-arc across 0/360, never sweep through 180! got {last_twist}"
+        );
+    }
+    assert!(last_twist < 25.0 || last_twist > 345.0, "got {last_twist}");
+
+    // 2. Pull-String ("Lazy Mouse") mode holds inside radius, then follows cleanly outside
+    let mut pipe = NativeStrokePipeline::new();
+    pipe.set_stabilizer_mode(StabilizerMode::PullString, 20.0);
+    pipe.begin(100.0, 100.0, 0.8, 0.0, 0.0, 0.0, 0.0, false, None, gpen_cfg(0.0));
+    let s_inside = pipe.push_move(110.0, 100.0, 0.8, 0.0, 0.0, 0.0, 8.0, false);
+    assert!(
+        s_inside.sealed_segments.is_empty() && pipe.committed_points().len() == 1,
+        "Pull-String must not advance inside pull_string_radius"
+    );
+    assert!(
+        pipe.build_predicted_head_at(8.0).is_empty(),
+        "Pull-String must not emit spear prediction"
+    );
+    let _ = pipe.push_move(160.0, 100.0, 0.8, 0.0, 0.0, 0.0, 16.0, false);
+    assert_eq!(
+        pipe.committed_points().len(),
+        2,
+        "Pull-String must advance committed knot once pointer exceeds radius"
+    );
+    let s_outside = pipe.push_move(200.0, 100.0, 0.8, 0.0, 0.0, 0.0, 24.0, false);
+    assert!(
+        !s_outside.sealed_segments.is_empty(),
+        "Pull-String must seal spline segments cleanly as pointer drags past radius"
+    );
+
+    // 3. Stationary press-and-swell emits initial_point with wider width
+    let mut swell_pipe = NativeStrokePipeline::new();
+    swell_pipe.begin(200.0, 200.0, 0.15, 0.0, 0.0, 0.0, 0.0, false, None, gpen_cfg(10.0));
+    let mut swelled_width = 0.0_f32;
+    for i in 1..=8 {
+        let p = (0.15 + i as f32 * 0.1).min(0.95);
+        let st = swell_pipe.push_move(200.0, 200.0, p, 0.0, 0.0, 0.0, i as f64 * 10.0, false);
+        if let Some(pt) = st.initial_point {
+            swelled_width = swelled_width.max(pt.width);
+        }
+    }
+    assert!(
+        swelled_width > 8.0,
+        "Stationary press-and-swell must emit wider initial_point (got {swelled_width:.2})"
+    );
+
+    // 4. Hairline width with min_size_factor == 0.0 has NO 0.02 bloat on large 200px brush (#7.23)
+    let hairline_w = calculate_stroke_width(0.002, 200.0, true, 0.0, 1.0, None);
+    assert!(
+        hairline_w < 1.0,
+        "200px brush at p=0.002 with min_size_factor=0.0 must stay hairline (<1px, not 4px!), got {hairline_w:.3}"
+    );
+
+    // 5. Post-correction recomputes exact width via calculate_stroke_width
+    let mut pc_cfg = gpen_cfg(10.0);
+    pc_cfg.post_correction = 8;
+    let trace: Vec<_> = (0..=20)
+        .map(|i| {
+            let t = i as f64 * 5.0;
+            let p = if i < 10 { 0.2 + i as f32 * 0.07 } else { 0.9 - (i - 10) as f32 * 0.08 };
+            (50.0 + i as f64 * 10.0, 50.0 + (i as f64 * 0.4).sin() * 5.0, p, t)
+        })
+        .collect();
+    let pc_pts = run_trace(&trace, pc_cfg);
+    assert!(pc_pts.len() >= 10);
+    for pt in &pc_pts {
+        let expected_w = calculate_stroke_width(pt.pressure, 12.0, true, 0.0, 1.0, None);
+        assert!(
+            (pt.width - expected_w).abs() < 0.05,
+            "Post-corrected width must match smoothed pressure exactly: w={:.3} vs expected={:.3}",
+            pt.width,
+            expected_w
+        );
+    }
+
+    // 6. Independent RNG draws for angle_random vs angle_jitter (#7.27)
+    let a_no_j = resolve_dab_angle_rad_independent(
+        0.0,
+        crate::brush::CspAngleDynamicsMode::Random,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.4,
+        -0.7,
+    );
+    let a_with_j = resolve_dab_angle_rad_independent(
+        0.0,
+        crate::brush::CspAngleDynamicsMode::Random,
+        1.0,
+        0.5,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.4,
+        -0.7,
+    );
+    assert!(
+        (a_no_j - a_with_j).abs() > 0.5,
+        "angle_jitter must perturb independently from angle_random"
+    );
+
+    // 7. Perspective ruler lock threshold scales inversely with zoom (#17.5)
+    let pr = PerspectiveRulerConfig {
+        enabled: true,
+        visible: true,
+        snap_enabled: true,
+        mode: PerspectiveMode::TwoPoint,
+        horizon_angle: 0.0,
+        vanishing_points: vec![
+            VanishingPoint {
+                id: "vp1".to_string(),
+                x: 500.0,
+                y: 0.0,
+                enabled: true,
+            },
+            VanishingPoint {
+                id: "vp2".to_string(),
+                x: 0.0,
+                y: 500.0,
+                enabled: true,
+            },
+        ],
+    };
+    let mut sess_1x = PerspectiveSnapSession::begin_with_zoom(&pr, 100.0, 100.0, 1.0, false);
+    let mut sess_8x = PerspectiveSnapSession::begin_with_zoom(&pr, 100.0, 100.0, 8.0, false);
+    // Move 2.5 doc px (= 20 screen px at 8x, only 2.5 screen px at 1x)
+    let _ = sess_1x.snap(102.5, 100.0, false);
+    let _ = sess_8x.snap(102.5, 100.0, false);
+    assert!(
+        sess_8x.locked_axis().is_some() && sess_1x.locked_axis().is_none(),
+        "Perspective ruler lock threshold must scale inversely with zoom (locked at 8x, unlocked at 1x)"
+    );
+}
+
+#[test]
+fn wave1_ephemeral_prediction_dwell_decay_and_curvature_damping() {
+    let mut pipe = NativeStrokePipeline::new();
+    pipe.begin(100.0, 100.0, 0.8, 0.0, 0.0, 0.0, 0.0, false, None, gpen_cfg(25.0));
+    for i in 1..=20 {
+        let t = i as f64 * DT;
+        pipe.push_move(100.0 + i as f64 * 12.0, 100.0, 0.8, 0.0, 0.0, 0.0, t, false);
+    }
+    let last_t = 20.0 * DT;
+    let committed_tip_x = pipe.committed_points().last().unwrap().x;
+    let pred_fresh = pipe.build_predicted_head_at(last_t);
+    let pred_stale = pipe.build_predicted_head_at(last_t + 80.0);
+    let lead_past_tip = |segs: &[crate::stroke::CubicBezierSegment]| -> f64 {
+        segs.last()
+            .map(|s| (s.p3.x - committed_tip_x).max(0.0))
+            .unwrap_or(0.0)
+    };
+    let fresh_lead = lead_past_tip(&pred_fresh);
+    let stale_lead = lead_past_tip(&pred_stale);
+    assert!(
+        fresh_lead > 10.0,
+        "Fresh prediction should lead beyond committed tip, got {fresh_lead:.2}"
+    );
+    assert!(
+        stale_lead < 1.0,
+        "Stationary dwell (80ms) must decay speculative prediction lead to ~0: fresh={fresh_lead:.2}, stale={stale_lead:.2}"
+    );
+}
+
+#[test]
+fn wave1_ribbon_single_opacity_taper_color_jitter_and_tangent_subtip() {
+    use crate::brush::{BrushDynamics, CspSubTipOrder};
+    use crate::stroke::CspTaperSettings;
+
+    let mut cfg = NativeBrushConfig {
+        size: 32.0,
+        opacity: 0.45,
+        flow: 1.0,
+        brush_density: 1.0,
+        use_pressure: false,
+        is_ribbon: true,
+        sub_tip_order: CspSubTipOrder::Direction,
+        dynamics: BrushDynamics {
+            color_jitter_enabled: true,
+            color_jitter_per_dab: false,
+            hue_jitter: 0.4,
+            ..Default::default()
+        },
+        taper: Some(CspTaperSettings {
+            use_in: true,
+            use_out: true,
+            in_length: 40.0,
+            out_length: 40.0,
+            in_out_type: 2,
+            affect_size: true,
+            min_size_ratio: 0.1,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    cfg.fg_color = [0.9, 0.2, 0.2];
+
+    let pts: Vec<StrokePoint> = (0..=20)
+        .map(|i| {
+            let x = if i <= 10 { i as f64 * 12.0 } else { 120.0 };
+            let y = if i <= 10 { 100.0 } else { 100.0 + (i - 10) as f64 * 12.0 };
+            mk_pt(x, y, 1.0, 32.0, i as f64 * 8.0)
+        })
+        .collect();
+    let total_len = 240.0;
+    let mut rb = RibbonMeshBuilder::new(64, 64, 4, 777);
+    let mut verts = Vec::new();
+    let _ = rb.push_points_with_taper(&pts, &cfg, Some(total_len), 0.0, &mut verts);
+    let _ = rb.finish(&cfg, &mut verts);
+    assert!(verts.len() >= 12);
+
+    // 1. Single opacity: vertex fg_alpha[3] must NOT bake config.opacity=0.45 (TILE_COMMIT applies it ONCE!)
+    let max_vert_a = verts.iter().map(|v| v.fg_alpha[3]).fold(0.0_f32, f32::max);
+    assert!(
+        max_vert_a > 0.90,
+        "Ribbon vertex alpha must stay near flow*density (~1.0), NOT multiply config.opacity^2! got {max_vert_a:.3}"
+    );
+
+    // 2. Per-stroke color jitter stays uniform across all vertices
+    let first_rgb = [verts[0].fg_alpha[0], verts[0].fg_alpha[1], verts[0].fg_alpha[2]];
+    for v in &verts {
+        assert!((v.fg_alpha[0] - first_rgb[0]).abs() < 1e-4);
+        assert!((v.fg_alpha[1] - first_rgb[1]).abs() < 1e-4);
+        assert!((v.fg_alpha[2] - first_rgb[2]).abs() < 1e-4);
+    }
+
+    // 3. Real tangent passed to sub_tip_order=Direction produces distinct sub-tip indices on 0 vs 90 deg legs
+    let first_sub = verts.first().unwrap().sub_bg[0];
+    let last_sub = verts.last().unwrap().sub_bg[0];
+    assert!(
+        (first_sub - last_sub).abs() > 0.5,
+        "Direction sub-tip selection must respond to real ribbon tangent: first={first_sub}, last={last_sub}"
+    );
+}
+
+#[test]
+fn wave1_telemetry_no_leak_and_hybrid_accum_no_windup() {
+    use crate::brush::{BrushRenderMode, CspDualBrushConfig, NaturalPaintSettings};
+    use crate::stroke::polyline_to_bezier_segments;
+
+    let pts = [
+        mk_pt(0.0, 100.0, 0.9, 24.0, 0.0),
+        mk_pt(400.0, 100.0, 0.9, 24.0, 40.0),
+    ];
+    let segs = polyline_to_bezier_segments(&pts, 0.0);
+
+    // 1. Standard Stamp primary & Dual Brush secondary emitters never accumulate telemetry
+    let stamp_cfg = NativeBrushConfig {
+        size: 24.0,
+        spacing: 0.1,
+        dual_brush: true,
+        dual_brush_config: Some(CspDualBrushConfig {
+            enabled: true,
+            spacing: 0.1,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut stamp_em = StrokeDabEmitter::new(stamp_cfg.clone(), 1, 1, 1.0);
+    let mut sec_em = StrokeDabEmitter::new(stamp_cfg.build_secondary_brush_config().unwrap(), 2, 1, 1.0);
+    let mut dabs = Vec::new();
+    let mut s_dabs = Vec::new();
+    stamp_em.emit_initial_point(&pts[0], None, 0.0, &mut dabs);
+    sec_em.emit_initial_point(&pts[0], None, 0.0, &mut s_dabs);
+    for seg in &segs {
+        stamp_em.emit_segment(seg, None, 0.0, &mut dabs);
+        sec_em.emit_segment(seg, None, 0.0, &mut s_dabs);
+    }
+    assert!(dabs.len() > 100 && s_dabs.len() > 100);
+    assert!(
+        stamp_em.take_telemetry().is_empty(),
+        "Standard Stamp emitter must never accumulate telemetry"
+    );
+    assert!(
+        sec_em.take_telemetry().is_empty(),
+        "Secondary Dual Brush emitter must never accumulate telemetry"
+    );
+
+    // 2. ColorMixingStamp primary records 1:1 telemetry while clone_for_prediction is O(1) empty
+    let cmix_cfg = NativeBrushConfig {
+        size: 24.0,
+        spacing: 0.1,
+        color_mixing: true,
+        ..Default::default()
+    };
+    let mut cmix_em = StrokeDabEmitter::new(cmix_cfg, 3, 1, 1.0);
+    let mut cm_dabs = Vec::new();
+    cmix_em.emit_initial_point(&pts[0], None, 0.0, &mut cm_dabs);
+    for seg in &segs {
+        cmix_em.emit_segment(seg, None, 0.0, &mut cm_dabs);
+    }
+    let mut pred_em = cmix_em.clone_for_prediction();
+    assert!(
+        pred_em.take_telemetry().is_empty(),
+        "clone_for_prediction must not clone accumulated telemetry"
+    );
+    let mut pred_dabs = Vec::new();
+    pred_em.emit_segment(&segs[0], None, 0.0, &mut pred_dabs);
+    assert!(
+        pred_em.take_telemetry().is_empty(),
+        "prediction emitter must keep telemetry recording disabled"
+    );
+    assert_eq!(
+        cmix_em.take_telemetry().len(),
+        cm_dabs.len(),
+        "ColorMixingStamp primary must preserve exact 1:1 telemetry"
+    );
+
+    // 3. BristleHybrid accumulator never winds up across fast strokes & dumps no backlog on slow end
+    let hybrid_cfg = NativeBrushConfig {
+        size: 40.0,
+        spacing: 0.12,
+        render_mode: BrushRenderMode::BristleHybrid,
+        natural_paint: Some(NaturalPaintSettings {
+            enabled: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut sim = BristleRibbonSimulator::new(&hybrid_cfg, 42);
+    let fast_pts: Vec<StrokePoint> = (0..=20)
+        .map(|i| mk_pt(i as f64 * 35.0, 100.0, 0.85, 40.0, i as f64 * 4.0))
+        .collect();
+    let mut fast_caps = Vec::new();
+    sim.step_points(&fast_pts, &hybrid_cfg, &mut fast_caps);
+    let fast_hybrid = fast_caps
+        .iter()
+        .filter(|c| (c.strand[3] as u32 & 2) != 0)
+        .count();
+    assert!(
+        fast_hybrid >= 80,
+        "700px BristleHybrid stroke at spacing=0.12 (~4.8px) must emit ~145 hybrid stamps during fast motion (not 1/substep!), got {fast_hybrid}"
+    );
+    // Slow tiny final step (3px < hybrid_spacing 4.8px) must emit at most 1 hybrid stamp (zero backlog dump!)
+    let mut slow_caps = Vec::new();
+    sim.step_points(
+        &[mk_pt(703.0, 100.0, 0.85, 40.0, 100.0)],
+        &hybrid_cfg,
+        &mut slow_caps,
+    );
+    let slow_hybrid = slow_caps
+        .iter()
+        .filter(|c| (c.strand[3] as u32 & 2) != 0)
+        .count();
+    assert!(
+        slow_hybrid <= 1,
+        "Slow 3px step after fast BristleHybrid stroke must NOT dump backlog stamps! got {slow_hybrid}"
     );
 }

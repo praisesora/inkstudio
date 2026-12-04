@@ -14,6 +14,7 @@ import {
   FolderDown,
   FolderPlus,
   Folder,
+  Gauge,
   ChevronDown,
   ChevronRight,
   Sliders,
@@ -50,6 +51,8 @@ import {
   deleteCustomBrush,
   saveCustomBrush,
 } from '../utils/brushStorage';
+import { acquireWorkspaceInteractionLock } from '../utils/workspacePointerGuard';
+import { notifyOccludersDirty } from './focus/focusHudUtils';
 import {
   ALL_BUILTIN_BRUSHES,
   ALL_BUILTIN_BRUSH_SECTIONS,
@@ -139,6 +142,33 @@ interface ActiveGroupTabPointerDrag {
   targetGroupId: string | null;
 }
 
+function resolveBuiltinTipThumbnailUrl(builtin: BuiltinBrushDefinition): string | undefined {
+  const firstStaticTip = Array.isArray(builtin.staticTips) ? builtin.staticTips[0] : undefined;
+  if (firstStaticTip?.assetPath) {
+    return resolveStaticBrushAssetUrl(firstStaticTip.assetPath);
+  }
+  if (builtin.settings.isRibbon) {
+    return undefined;
+  }
+  if (builtin.tipGenerator) {
+    try {
+      const url = builtin.tipGenerator();
+      if (url) return url;
+    } catch {
+      // Fallback gracefully to Lucide icon when canvas context is unavailable
+    }
+  }
+  if (builtin.subTipGenerators && builtin.subTipGenerators.length > 0) {
+    try {
+      const url = builtin.subTipGenerators[0]();
+      if (url) return url;
+    } catch {
+      // Fallback gracefully to Lucide icon when canvas context is unavailable
+    }
+  }
+  return undefined;
+}
+
 function renderBuiltinIcon(icon: BuiltinBrushDefinition['icon']) {
   if (icon === 'pen') return <PenTool className="w-3 h-3 shrink-0 opacity-80" />;
   if (icon === 'pencil') return <Pencil className="w-3 h-3 shrink-0 opacity-80" />;
@@ -156,6 +186,15 @@ function buildCustomBrushPreviewSettings(custom: CspBrush): Partial<BrushSetting
     brushName: custom.name,
     size: custom.size,
     minSizeFactor: custom.minSizeFactor,
+    usePressure: custom.usePressure,
+    pressureCurve: custom.pressureCurve,
+    pressureCurveGamma: custom.pressureCurveGamma,
+    pressureInputMin: custom.pressureInputMin,
+    pressureInputMax: custom.pressureInputMax,
+    ignoreGlobalPressureCurve: custom.ignoreGlobalPressureCurve,
+    sizeSensor: custom.sizeSensor,
+    opacitySensor: custom.opacitySensor,
+    densitySensor: custom.densitySensor,
     flow: custom.flow,
     opacity: custom.opacity,
     spacing: custom.spacing,
@@ -244,7 +283,6 @@ function renderGroupIcon(icon: SubToolGroupIconId | undefined, color?: string | 
 
 function shortBuiltinTabLabel(id: BrushCategory, fallback: string): string {
   if (id === 'natural-paint') return 'Natural';
-  if (id === 'texture-fx') return 'FX';
   return fallback;
 }
 
@@ -527,7 +565,6 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
         brush: [],
         blend: [],
         'natural-paint': [],
-        'texture-fx': [],
         'deco-background': [],
         'deco-clothing': [],
         'deco-effect': [],
@@ -897,6 +934,20 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
       });
     };
 
+    const activePointerDragCleanupRef = useRef<(() => void) | null>(null);
+
+    useEffect(() => {
+      return () => {
+        activePointerDragCleanupRef.current?.();
+        activePointerDragCleanupRef.current = null;
+      };
+    }, []);
+
+    useEffect(() => {
+      notifyOccludersDirty();
+      return () => notifyOccludersDirty();
+    }, [Boolean(brushContextMenu), Boolean(groupContextMenu)]);
+
     // Unified Pointer-Event Drag for Brush Rows (works in Tauri 2 Windows WebView2 + Browser + Stylus!)
     const startBrushPointerDrag = useCallback(
       (
@@ -909,16 +960,42 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
         // Never hijack clicks on inner action buttons (Pin star, menu, export, delete)
         if ((e.target as HTMLElement | null)?.closest?.('button, input')) return;
 
+        activePointerDragCleanupRef.current?.();
+
+        const dragEl = e.currentTarget;
+        const pointerId = e.pointerId;
+        const releaseLock = acquireWorkspaceInteractionLock('subtool-brush-drag');
+        try {
+          dragEl.setPointerCapture?.(pointerId);
+        } catch {
+          // Ignore synthetic events
+        }
+
         const startX = e.clientX;
         const startY = e.clientY;
         let isDragging = false;
+        let cleanedUp = false;
         let latestTarget: BrushPointerDropTarget | null = null;
 
         const cleanup = () => {
+          if (cleanedUp) return;
+          cleanedUp = true;
           window.removeEventListener('pointermove', onMove);
           window.removeEventListener('pointerup', onUp);
           window.removeEventListener('pointercancel', onCancel);
           window.removeEventListener('keydown', onKeyDown);
+          dragEl.removeEventListener?.('lostpointercapture', onCancel);
+          try {
+            if (dragEl.hasPointerCapture?.(pointerId)) {
+              dragEl.releasePointerCapture?.(pointerId);
+            }
+          } catch {
+            // Ignore capture release failures
+          }
+          if (activePointerDragCleanupRef.current === cleanup) {
+            activePointerDragCleanupRef.current = null;
+          }
+          releaseLock();
           if (typeof document !== 'undefined' && document.body?.style) {
             document.body.style.cursor = '';
           }
@@ -1047,10 +1124,12 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
           }
         };
 
+        activePointerDragCleanupRef.current = cleanup;
         window.addEventListener('pointermove', onMove);
         window.addEventListener('pointerup', onUp);
         window.addEventListener('pointercancel', onCancel);
         window.addEventListener('keydown', onKeyDown);
+        dragEl.addEventListener?.('lostpointercapture', onCancel);
       },
       [handleCreateGroupFromBrush, t, td]
     );
@@ -1059,16 +1138,42 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
     const startCustomGroupTabDrag = useCallback(
       (e: React.PointerEvent<HTMLButtonElement>, group: CustomSubToolGroup) => {
         if (e.button !== 0) return;
+        activePointerDragCleanupRef.current?.();
+
+        const dragEl = e.currentTarget;
+        const pointerId = e.pointerId;
+        const releaseLock = acquireWorkspaceInteractionLock('subtool-group-drag');
+        try {
+          dragEl.setPointerCapture?.(pointerId);
+        } catch {
+          // Ignore synthetic events
+        }
+
         const startX = e.clientX;
         const startY = e.clientY;
         let isDragging = false;
+        let cleanedUp = false;
         let latestTargetGroupId: string | null = null;
 
         const cleanup = () => {
+          if (cleanedUp) return;
+          cleanedUp = true;
           window.removeEventListener('pointermove', onMove);
           window.removeEventListener('pointerup', onUp);
           window.removeEventListener('pointercancel', onCancel);
           window.removeEventListener('keydown', onKeyDown);
+          dragEl.removeEventListener?.('lostpointercapture', onCancel);
+          try {
+            if (dragEl.hasPointerCapture?.(pointerId)) {
+              dragEl.releasePointerCapture?.(pointerId);
+            }
+          } catch {
+            // Ignore capture release failures
+          }
+          if (activePointerDragCleanupRef.current === cleanup) {
+            activePointerDragCleanupRef.current = null;
+          }
+          releaseLock();
           setActiveGroupDrag(null);
         };
 
@@ -1115,10 +1220,12 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
           }
         };
 
+        activePointerDragCleanupRef.current = cleanup;
         window.addEventListener('pointermove', onMove);
         window.addEventListener('pointerup', onUp);
         window.addEventListener('pointercancel', onCancel);
         window.addEventListener('keydown', onKeyDown);
+        dragEl.addEventListener?.('lostpointercapture', onCancel);
       },
       []
     );
@@ -1140,13 +1247,18 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
       sizeClass = 'w-3.5 h-3.5'
     ) => {
       if (custom) {
-        return custom.tipDataUrl ? (
+        const customTipUrl = custom.tipDataUrl || custom.subTips?.[0]?.dataUrl;
+        return customTipUrl ? (
           <img
-            src={custom.tipDataUrl}
+            src={customTipUrl}
             alt=""
             draggable={false}
-            className={`${sizeClass} object-contain shrink-0 pointer-events-none ${
-              custom.isColorTip ? '' : isLightScheme ? 'invert' : 'brightness-125'
+            className={`${sizeClass} object-contain shrink-0 pointer-events-none select-none ${
+              custom.isColorTip
+                ? ''
+                : isLightScheme
+                  ? 'invert'
+                  : 'brightness-125 drop-shadow-[0_1px_1.5px_rgba(0,0,0,0.45)]'
             }`}
           />
         ) : (
@@ -1154,15 +1266,36 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
         );
       }
       if (builtin) {
-        const firstStaticTip = Array.isArray(builtin.staticTips) ? builtin.staticTips[0] : undefined;
-        if (firstStaticTip?.assetPath) {
+        const tipThumbUrl = resolveBuiltinTipThumbnailUrl(builtin);
+        if (tipThumbUrl) {
+          const thickness = builtin.settings.thickness ?? 1;
+          const thicknessVertical = Boolean(builtin.settings.thicknessVertical);
+          const angleDynamics = builtin.settings.customTipAngleDynamics;
+          const staticAngle =
+            !angleDynamics || angleDynamics === 'none'
+              ? (builtin.settings.customTipAngle ?? 0)
+              : 0;
+          const scaleX = thicknessVertical ? Math.max(0.35, Math.min(1, thickness)) : 1;
+          const scaleY = !thicknessVertical ? Math.max(0.35, Math.min(1, thickness)) : 1;
+          const transformParts: string[] = [];
+          if (staticAngle) transformParts.push(`rotate(${staticAngle}deg)`);
+          if (scaleX !== 1 || scaleY !== 1) transformParts.push(`scale(${scaleX}, ${scaleY})`);
+
           return (
             <img
-              src={resolveStaticBrushAssetUrl(firstStaticTip.assetPath)}
+              data-testid={`subtool-tip-thumb-${builtin.id}`}
+              src={tipThumbUrl}
               alt=""
               draggable={false}
-              className={`${sizeClass} object-contain shrink-0 pointer-events-none ${
-                builtin.settings.isColorTip ? '' : isLightScheme ? 'invert' : 'brightness-110'
+              style={
+                transformParts.length > 0 ? { transform: transformParts.join(' ') } : undefined
+              }
+              className={`${sizeClass} object-contain shrink-0 pointer-events-none select-none ${
+                builtin.settings.isColorTip
+                  ? ''
+                  : isLightScheme
+                    ? 'invert'
+                    : 'brightness-125 drop-shadow-[0_1px_1.5px_rgba(0,0,0,0.45)]'
               }`}
             />
           );
@@ -1271,8 +1404,8 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                 className="w-full"
               />
 
-              {/* Miniature tip glyph top-left */}
-              <span className="pointer-events-none absolute top-1 left-1 opacity-75 flex items-center justify-center">
+              {/* Miniature tip silhouette top-left */}
+              <span className="pointer-events-none absolute top-1 left-1 w-4 h-4 rounded-ui-xs bg-ui-panel/75 border border-ui-subtle/60 flex items-center justify-center">
                 {renderBrushTipIcon(builtin, custom, 'w-3 h-3')}
               </span>
 
@@ -1317,27 +1450,31 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
             </div>
 
             {/* Label & Shortcut Footer */}
-            <div className="flex items-center justify-between gap-1 min-w-0 px-0.5">
-              <span className="text-[10.5px] leading-tight truncate flex-1">{displayName}</span>
-              {custom?.importWarnings && custom.importWarnings.length > 0 && (
-                <span
-                  title={custom.importWarnings.join('\n')}
-                  className="text-ui-warning shrink-0"
-                  aria-label={t('Import warning')}
-                >
-                  <AlertTriangle className="w-2.5 h-2.5" />
-                </span>
-              )}
+            <div className="flex flex-col gap-0.5 min-w-0 px-0.5">
+              <div className="flex items-center justify-between gap-1 min-w-0">
+                <span className="text-[10.5px] leading-tight truncate flex-1">{displayName}</span>
+                {custom?.importWarnings && custom.importWarnings.length > 0 && (
+                  <span
+                    title={custom.importWarnings.join('\n')}
+                    className="text-ui-warning shrink-0"
+                    aria-label={t('Import warning')}
+                  >
+                    <AlertTriangle className="w-2.5 h-2.5" />
+                  </span>
+                )}
+              </div>
               {boundShortcut && (
-                <span
-                  data-testid={`subtool-shortcut-badge-${presetId}`}
-                  className="text-[8px] font-ui-mono tabular-nums px-1 py-px rounded-ui-xs bg-ui-input text-ui-accent border border-ui-subtle shrink-0"
-                  title={t('Shortcut: {shortcut}', {
-                    shortcut: formatShortcutLabel(boundShortcut),
-                  })}
-                >
-                  {formatShortcutLabel(boundShortcut)}
-                </span>
+                <div className="flex items-center justify-end gap-1 min-w-0">
+                  <span
+                    data-testid={`subtool-shortcut-badge-${presetId}`}
+                    className="text-[8px] font-ui-mono tabular-nums px-1 py-px rounded-ui-xs bg-ui-input text-ui-accent border border-ui-subtle shrink-0 ml-auto"
+                    title={t('Shortcut: {shortcut}', {
+                      shortcut: formatShortcutLabel(boundShortcut),
+                    })}
+                  >
+                    {formatShortcutLabel(boundShortcut)}
+                  </span>
+                </div>
               )}
             </div>
           </div>
@@ -1388,7 +1525,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
               />
             )}
 
-            <span className="w-3.5 h-3.5 flex items-center justify-center shrink-0">
+            <span className="w-4 h-4 rounded-ui-xs bg-ui-input/45 flex items-center justify-center shrink-0">
               {renderBrushTipIcon(builtin, custom, 'w-3 h-3')}
             </span>
 
@@ -1522,66 +1659,70 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
             />
           )}
 
-          {/* Miniature tip icon slot */}
+          {/* Miniature tip silhouette well */}
           <span
-            className={`w-4 h-4 rounded-ui-xs flex items-center justify-center shrink-0 ${
-              isSelected ? 'text-ui-primary' : 'text-ui-icon-muted group-hover:text-ui-primary'
+            className={`w-5 h-5 rounded-ui-xs bg-ui-input/55 border border-ui-subtle/60 flex items-center justify-center shrink-0 ${
+              isSelected ? 'text-ui-primary border-ui-accent-border/40' : 'text-ui-icon-muted group-hover:text-ui-primary'
             }`}
           >
             {renderBrushTipIcon(builtin, custom, 'w-3.5 h-3.5')}
           </span>
 
-          {/* Clean single-line name + optional warning/shortcut/star */}
-          <div className="flex-1 min-w-0 flex items-center gap-1">
-            <span className="text-[11px] truncate leading-tight">{displayName}</span>
+          {/* Clean name + optional shortcut & star */}
+          <div className="flex-1 min-w-0 flex flex-col justify-center gap-0.5">
+            <div className="flex items-center gap-1 min-w-0">
+              <span className="text-[11px] truncate leading-tight">{displayName}</span>
 
-            {custom?.importWarnings && custom.importWarnings.length > 0 && (
-              <span
-                title={custom.importWarnings.join('\n')}
-                className="text-ui-warning shrink-0"
-                aria-label={t('Import warning')}
+              {custom?.importWarnings && custom.importWarnings.length > 0 && (
+                <span
+                  title={custom.importWarnings.join('\n')}
+                  className="text-ui-warning shrink-0"
+                  aria-label={t('Import warning')}
+                >
+                  <AlertTriangle className="w-2.5 h-2.5" />
+                </span>
+              )}
+
+              <button
+                type="button"
+                data-testid={`subtool-quick-pin-${presetId}`}
+                onClick={(e) => handleTogglePinToQuickPanel(presetId, name, e)}
+                title={
+                  isPinned
+                    ? t('Remove {name} from Quick Brush Panel', { name: displayName })
+                    : t('Add {name} to Quick Brush Panel', { name: displayName })
+                }
+                aria-label={
+                  isPinned
+                    ? t('Remove {name} from Quick Brush Panel', { name: displayName })
+                    : t('Add {name} to Quick Brush Panel', { name: displayName })
+                }
+                aria-pressed={isPinned}
+                className={`shrink-0 cursor-pointer transition-opacity ${
+                  isPinned
+                    ? 'opacity-95 text-ui-warning'
+                    : isSelected
+                      ? 'opacity-50 hover:opacity-100 text-ui-muted hover:text-ui-warning'
+                      : 'opacity-0 group-hover:opacity-100 focus:opacity-100 text-ui-muted hover:text-ui-warning'
+                }`}
               >
-                <AlertTriangle className="w-2.5 h-2.5" />
-              </span>
-            )}
+                <Star className="w-2.5 h-2.5" fill={isPinned ? 'currentColor' : 'none'} />
+              </button>
+            </div>
 
             {boundShortcut && (
-              <span
-                data-testid={`subtool-shortcut-badge-${presetId}`}
-                className="text-[8.5px] font-ui-mono tabular-nums px-1 py-px rounded-ui-xs bg-ui-input text-ui-accent border border-ui-subtle shrink-0"
-                title={t('Shortcut: {shortcut}', {
-                  shortcut: formatShortcutLabel(boundShortcut),
-                })}
-              >
-                {formatShortcutLabel(boundShortcut)}
-              </span>
+              <div className="flex items-center gap-1 min-w-0">
+                <span
+                  data-testid={`subtool-shortcut-badge-${presetId}`}
+                  className="text-[8px] font-ui-mono tabular-nums px-1 py-px rounded-ui-xs bg-ui-input text-ui-accent border border-ui-subtle shrink-0"
+                  title={t('Shortcut: {shortcut}', {
+                    shortcut: formatShortcutLabel(boundShortcut),
+                  })}
+                >
+                  {formatShortcutLabel(boundShortcut)}
+                </span>
+              </div>
             )}
-
-            <button
-              type="button"
-              data-testid={`subtool-quick-pin-${presetId}`}
-              onClick={(e) => handleTogglePinToQuickPanel(presetId, name, e)}
-              title={
-                isPinned
-                  ? t('Remove {name} from Quick Brush Panel', { name: displayName })
-                  : t('Add {name} to Quick Brush Panel', { name: displayName })
-              }
-              aria-label={
-                isPinned
-                  ? t('Remove {name} from Quick Brush Panel', { name: displayName })
-                  : t('Add {name} to Quick Brush Panel', { name: displayName })
-              }
-              aria-pressed={isPinned}
-              className={`shrink-0 cursor-pointer transition-opacity ${
-                isPinned
-                  ? 'opacity-95 text-ui-warning'
-                  : isSelected
-                    ? 'opacity-50 hover:opacity-100 text-ui-muted hover:text-ui-warning'
-                    : 'opacity-0 group-hover:opacity-100 focus:opacity-100 text-ui-muted hover:text-ui-warning'
-              }`}
-            >
-              <Star className="w-2.5 h-2.5" fill={isPinned ? 'currentColor' : 'none'} />
-            </button>
           </div>
 
           {/* Crisp Theme-Adaptive Stroke Curve Preview */}
@@ -2681,6 +2822,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
             <div
               ref={contextMenuRef}
               data-testid="subtool-brush-context-menu"
+              data-native-occluder="true"
               style={{
                 position: 'fixed',
                 left: brushContextMenu.x,
@@ -2878,6 +3020,21 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
 
               <button
                 type="button"
+                data-testid="subtool-ctx-pressure"
+                onClick={() => {
+                  const target = brushContextMenu;
+                  setBrushContextMenu(null);
+                  activateSubToolPreset(target.presetId, customBrushes);
+                  uiStoreActions.setBrushStudioModalOpen(true, 'pressure');
+                }}
+                className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm hover:bg-ui-control-hover cursor-pointer text-left"
+              >
+                <Gauge className="w-3 h-3 text-ui-accent" />
+                <span>{t('Pressure Sensitivity...')}</span>
+              </button>
+
+              <button
+                type="button"
                 onClick={() => {
                   const target = brushContextMenu;
                   setBrushContextMenu(null);
@@ -2944,6 +3101,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
             <div
               ref={contextMenuRef}
               data-testid="subtool-group-context-menu"
+              data-native-occluder="true"
               style={{
                 position: 'fixed',
                 left: groupContextMenu.x,

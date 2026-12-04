@@ -10,6 +10,7 @@ import {
   Eraser,
   FlipHorizontal,
   FlipVertical,
+  Gauge,
   Grid3x3,
   Italic,
   Magnet,
@@ -23,7 +24,6 @@ import {
   Shapes,
   Sliders,
   Sparkles,
-  Spline,
   SquareDashed,
   Type,
   Underline,
@@ -32,6 +32,7 @@ import {
 } from 'lucide-react';
 import {
   BrushCategory,
+  BrushSettings,
   CspBrush,
   CspBrushCombineMode,
   FillMethod,
@@ -51,13 +52,19 @@ import { ALL_BUILTIN_BRUSHES } from '../utils/presetBrushes';
 import {
   DEFAULT_BRUSH_PRESET_ID,
   ERASER_PRESET_ID,
+  getFactoryBrushDefaults,
   migrateLegacyPresetId,
 } from '../utils/brushPresetManager';
 import {
   CUSTOM_BRUSHES_CHANGED_EVENT,
   getCachedCustomBrushes,
   loadCustomBrushes,
+  saveCustomBrushDebounced,
 } from '../utils/brushStorage';
+import { buildExportableBrush } from '../utils/inkbBrushFormat';
+import { buildPenPressureTogglePatch, hasCustomPenPressure } from '../utils/pressureCurve';
+import { PenPressurePanel } from './PenPressurePanel';
+import { notifyOccludersDirty } from './focus/focusHudUtils';
 import { activateQuickBrush, resolveQuickBrush } from '../utils/quickBrushUtils';
 import { getTextFontOptions, queryInstalledSystemFonts } from '../utils/textSettings';
 import { Gizmo3DMode, Shading3DMode, Tool3DMode } from '../utils/tool3DRules';
@@ -156,7 +163,6 @@ const BRUSH_FILTER_TABS: ReadonlyArray<{ id: 'all' | BrushCategory | 'custom'; l
   { id: 'brush', label: 'Brush' },
   { id: 'blend', label: 'Blend' },
   { id: 'natural-paint', label: 'Paint' },
-  { id: 'texture-fx', label: 'FX' },
   { id: 'custom', label: 'Custom' },
 ];
 
@@ -237,11 +243,21 @@ const BrushOptionsSegment: React.FC<{ tool: ToolType }> = React.memo(({ tool }) 
   const [customBrushes, setCustomBrushes] = useState<CspBrush[]>(() => getCachedCustomBrushes());
   const [pickerOpen, setPickerOpen] = useState(false);
   const [pickerPos, setPickerPos] = useState<{ top: number; left: number } | null>(null);
+  const [pressureOpen, setPressureOpen] = useState(false);
+  const [pressurePos, setPressurePos] = useState<{ top: number; left: number } | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [filterCat, setFilterCat] = useState<'all' | BrushCategory | 'custom'>('all');
 
   const triggerRef = useRef<HTMLButtonElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const pressureTriggerRef = useRef<HTMLButtonElement>(null);
+  const pressurePopoverRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    notifyOccludersDirty();
+    return () => notifyOccludersDirty();
+  }, [pickerOpen, pressureOpen]);
 
   useEffect(() => {
     let active = true;
@@ -270,6 +286,7 @@ const BrushOptionsSegment: React.FC<{ tool: ToolType }> = React.memo(({ tool }) 
 
   useEffect(() => {
     if (!pickerOpen) return;
+    searchInputRef.current?.focus();
     const onOutside = (e: MouseEvent) => {
       const target = e.target as Node;
       if (triggerRef.current?.contains(target) || popoverRef.current?.contains(target)) return;
@@ -287,9 +304,73 @@ const BrushOptionsSegment: React.FC<{ tool: ToolType }> = React.memo(({ tool }) 
     };
   }, [pickerOpen]);
 
+  const computePressurePopoverPosition = useCallback(() => {
+    const btn = pressureTriggerRef.current;
+    if (!btn || typeof window === 'undefined') return null;
+    const rect = btn.getBoundingClientRect();
+    const width = 268;
+    const left = Math.max(8, Math.min(window.innerWidth - width - 8, rect.left));
+    const top = Math.min(window.innerHeight - 160, rect.bottom + 4);
+    return { top, left };
+  }, []);
+
+  useEffect(() => {
+    if (!pressureOpen) return;
+    const onOutside = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (
+        pressureTriggerRef.current?.contains(target) ||
+        pressurePopoverRef.current?.contains(target)
+      ) {
+        return;
+      }
+      setPressureOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
+      if (e.key === 'Escape') setPressureOpen(false);
+    };
+    window.addEventListener('mousedown', onOutside);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onOutside);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [pressureOpen]);
+
   const isEraser = tool === 'eraser';
   const normalizedPresetId = migrateLegacyPresetId(
     isEraser ? ERASER_PRESET_ID : brushSettings.preset || activePresetId || DEFAULT_BRUSH_PRESET_ID
+  );
+
+  const handlePatchBrushSettings = useCallback(
+    (patch: Partial<BrushSettings>) => {
+      toolStoreActions.updateBrushSettings(patch);
+      if (isEraser) return;
+      const custom = customBrushes.find((b) => b.id === normalizedPresetId);
+      if (custom) {
+        const merged = { ...useToolStore.getState().brushSettings, ...patch };
+        const updated: CspBrush = {
+          ...buildExportableBrush(normalizedPresetId, customBrushes, merged),
+          id: custom.id,
+          name: custom.name,
+          category: custom.category,
+          desc: custom.desc,
+          badge: custom.badge,
+        };
+        saveCustomBrushDebounced(updated);
+      }
+    },
+    [customBrushes, isEraser, normalizedPresetId]
+  );
+
+  const isPressureCustomized = useMemo(
+    () =>
+      hasCustomPenPressure(
+        brushSettings,
+        getFactoryBrushDefaults(normalizedPresetId, customBrushes)
+      ),
+    [brushSettings, customBrushes, normalizedPresetId]
   );
 
   const activeBrushName = useMemo(() => {
@@ -357,6 +438,7 @@ const BrushOptionsSegment: React.FC<{ tool: ToolType }> = React.memo(({ tool }) 
           setPickerOpen((prev) => {
             if (!prev) {
               setPickerPos(computePopoverPosition());
+              setPressureOpen(false);
               setSearchQuery('');
               return true;
             }
@@ -384,6 +466,9 @@ const BrushOptionsSegment: React.FC<{ tool: ToolType }> = React.memo(({ tool }) 
           <div
             ref={popoverRef}
             data-testid="tool-options-brush-popover"
+            data-native-occluder="true"
+            onPointerDown={(e) => e.stopPropagation()}
+            onWheel={(e) => e.stopPropagation()}
             style={{
               position: 'fixed',
               top: pickerPos?.top ?? 68,
@@ -394,7 +479,10 @@ const BrushOptionsSegment: React.FC<{ tool: ToolType }> = React.memo(({ tool }) 
             <div className="relative mb-1.5">
               <Search className="w-3 h-3 text-ui-muted absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
+                ref={searchInputRef}
+                data-testid="tool-options-brush-search"
                 type="text"
+                autoFocus
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder={t('Search brushes...')}
@@ -440,9 +528,6 @@ const BrushOptionsSegment: React.FC<{ tool: ToolType }> = React.memo(({ tool }) 
                       }`}
                     >
                       <span className="truncate">{item.isCustom ? item.name : td(item.name, 'brushName')}</span>
-                      <span className="text-[9px] uppercase font-ui-mono text-ui-muted shrink-0">
-                        {item.isCustom ? t('Custom') : td(item.category, 'brushCategory')}
-                      </span>
                     </button>
                   );
                 })
@@ -463,7 +548,7 @@ const BrushOptionsSegment: React.FC<{ tool: ToolType }> = React.memo(({ tool }) 
               data-testid="tool-options-blend-mode"
               value={combineMode}
               onChange={(e) =>
-                toolStoreActions.updateBrushSettings({
+                handlePatchBrushSettings({
                   brushCombineMode: e.target.value as CspBrushCombineMode,
                 })
               }
@@ -490,13 +575,13 @@ const BrushOptionsSegment: React.FC<{ tool: ToolType }> = React.memo(({ tool }) 
           variant="size"
           logarithmic
           min={0.5}
-          max={500}
+          max={1000}
           step={0.5}
           defaultValue={12}
           unit="px"
           formatValue={(v) => `${v < 10 ? v.toFixed(1) : Math.round(v)}px`}
           value={sizeVal}
-          onChange={(v) => toolStoreActions.updateBrushSettings({ size: v })}
+          onChange={(v) => handlePatchBrushSettings({ size: v })}
         />
       </div>
 
@@ -513,7 +598,7 @@ const BrushOptionsSegment: React.FC<{ tool: ToolType }> = React.memo(({ tool }) 
           defaultValue={100}
           unit="%"
           value={opacityPct}
-          onChange={(v) => toolStoreActions.updateBrushSettings({ opacity: v / 100 })}
+          onChange={(v) => handlePatchBrushSettings({ opacity: v / 100 })}
         />
       </div>
 
@@ -531,7 +616,7 @@ const BrushOptionsSegment: React.FC<{ tool: ToolType }> = React.memo(({ tool }) 
           unit="%"
           value={flowPct}
           onChange={(v) =>
-            toolStoreActions.updateBrushSettings({ flow: v / 100, brushDensity: v / 100 })
+            handlePatchBrushSettings({ flow: v / 100, brushDensity: v / 100 })
           }
         />
       </div>
@@ -547,22 +632,109 @@ const BrushOptionsSegment: React.FC<{ tool: ToolType }> = React.memo(({ tool }) 
           step={1}
           defaultValue={0}
           value={stabVal}
-          onChange={(v) => toolStoreActions.updateBrushSettings({ stabilization: v })}
+          onChange={(v) => handlePatchBrushSettings({ stabilization: v })}
         />
       </div>
 
       <BarDivider />
 
       {/* Quick Ergonomic Toggles */}
-      <ToggleChip
-        data-testid="tool-options-pressure-toggle"
-        active={Boolean(brushSettings.usePressure)}
-        label={t('Pressure')}
-        title={t('Toggle Stylus Pressure Sensitivity')}
-        onClick={() =>
-          toolStoreActions.updateBrushSettings({ usePressure: !brushSettings.usePressure })
-        }
-      />
+      <div className="flex items-center shrink-0">
+        <ToggleChip
+          data-testid="tool-options-pressure-toggle"
+          active={Boolean(brushSettings.usePressure)}
+          label={t('Pressure')}
+          title={t('Toggle Stylus Pressure Sensitivity')}
+          onClick={() =>
+            handlePatchBrushSettings(
+              buildPenPressureTogglePatch(brushSettings, !brushSettings.usePressure)
+            )
+          }
+        />
+        <button
+          ref={pressureTriggerRef}
+          type="button"
+          data-testid="tool-options-pressure-popover-trigger"
+          aria-expanded={pressureOpen}
+          aria-label={t('Pen Pressure Sensitivity Settings')}
+          title={t('Customize Pressure Sensitivity for {name}', { name: activeBrushName })}
+          onClick={() => {
+            setPressureOpen((prev) => {
+              if (!prev) {
+                setPressurePos(computePressurePopoverPosition());
+                setPickerOpen(false);
+                return true;
+              }
+              return false;
+            });
+          }}
+          className={`relative ml-0.5 h-[22px] w-[22px] rounded-ui-xs border flex items-center justify-center transition-colors shrink-0 cursor-pointer ${
+            pressureOpen
+              ? 'bg-ui-control-active border-ui-accent-border text-ui-accent'
+              : 'bg-ui-input border-ui-subtle text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover'
+          }`}
+        >
+          <Gauge className="w-3 h-3" />
+          {isPressureCustomized && (
+            <span
+              aria-hidden="true"
+              className="absolute top-0.5 right-0.5 w-1.5 h-1.5 rounded-full bg-ui-accent"
+            />
+          )}
+        </button>
+      </div>
+
+      {pressureOpen &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            ref={pressurePopoverRef}
+            data-testid="tool-options-pressure-popover"
+            data-native-occluder="true"
+            onPointerDown={(e) => e.stopPropagation()}
+            onWheel={(e) => e.stopPropagation()}
+            style={{
+              position: 'fixed',
+              top: pressurePos?.top ?? 68,
+              left: pressurePos?.left ?? 8,
+            }}
+            className="w-[268px] max-h-[80vh] overflow-y-auto rounded-ui-md bg-ui-elevated border border-ui-default shadow-ui-popover p-2.5 z-[1000] text-[11px] text-ui-primary select-none"
+          >
+            <div className="flex items-center justify-between gap-2 pb-1.5 mb-2 border-b border-ui-subtle">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <Gauge className="w-3.5 h-3.5 text-ui-accent shrink-0" />
+                <span className="text-[11px] font-medium truncate">
+                  {t('{name} — Pressure', { name: activeBrushName })}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPressureOpen(false)}
+                aria-label={t('Close')}
+                className="p-0.5 rounded-ui-xs text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover cursor-pointer"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </div>
+            <PenPressurePanel
+              layout="popover"
+              brushSettings={brushSettings}
+              presetId={normalizedPresetId}
+              customBrushes={customBrushes}
+              onPatch={handlePatchBrushSettings}
+              onOpenStudioPressure={
+                isPaintTool(tool)
+                  ? () => {
+                      setPressureOpen(false);
+                      uiStoreActions.setBrushStudioModalOpen(true, 'pressure');
+                    }
+                  : undefined
+              }
+              showToast={(msg) => uiStoreActions.showToast(msg)}
+            />
+          </div>,
+          document.body
+        )}
 
       <ToggleChip
         data-testid="tool-options-smoothing-toggle"
@@ -570,7 +742,7 @@ const BrushOptionsSegment: React.FC<{ tool: ToolType }> = React.memo(({ tool }) 
         label={t('Smooth')}
         title={t('Toggle Bézier Stroke Smoothing')}
         onClick={() =>
-          toolStoreActions.updateBrushSettings({ smoothing: !brushSettings.smoothing })
+          handlePatchBrushSettings({ smoothing: !brushSettings.smoothing })
         }
       />
 
@@ -1622,11 +1794,197 @@ const RetouchOptionsSegment: React.FC = React.memo(() => {
 });
 RetouchOptionsSegment.displayName = 'RetouchOptionsSegment';
 
+export type EyedropperSampleRadiusOption = 0 | 1 | 2 | 5;
+
+export interface EyedropperOptionsState {
+  sampleAllLayers: boolean;
+  sampleRadius: EyedropperSampleRadiusOption;
+}
+
+export const EYEDROPPER_OPTIONS_STORAGE_KEY = 'ink_studio_eyedropper_options_v1';
+export const EYEDROPPER_OPTIONS_CHANGE_EVENT = 'ink:eyedropper-options-change';
+
+const EYEDROPPER_AREA_OPTIONS: ReadonlyArray<{
+  radius: EyedropperSampleRadiusOption;
+  label: string;
+}> = [
+  { radius: 0, label: 'Point 1×1' },
+  { radius: 1, label: '3×3' },
+  { radius: 2, label: '5×5' },
+  { radius: 5, label: '11×11' },
+];
+
+function sanitizeEyedropperRadius(raw: unknown): EyedropperSampleRadiusOption {
+  if (raw === 1 || raw === 2 || raw === 5) return raw;
+  return 0;
+}
+
+function readEyedropperOptionsState(): EyedropperOptionsState {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const raw = localStorage.getItem(EYEDROPPER_OPTIONS_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<EyedropperOptionsState>;
+        if (parsed && typeof parsed === 'object') {
+          return {
+            sampleAllLayers: parsed.sampleAllLayers !== false,
+            sampleRadius: sanitizeEyedropperRadius(parsed.sampleRadius),
+          };
+        }
+      }
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+  return { sampleAllLayers: true, sampleRadius: 0 };
+}
+
+function writeEyedropperOptionsState(next: EyedropperOptionsState): EyedropperOptionsState {
+  const clean: EyedropperOptionsState = {
+    sampleAllLayers: Boolean(next.sampleAllLayers),
+    sampleRadius: sanitizeEyedropperRadius(next.sampleRadius),
+  };
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(EYEDROPPER_OPTIONS_STORAGE_KEY, JSON.stringify(clean));
+    }
+  } catch {
+    // Ignore storage write errors
+  }
+  if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+    window.dispatchEvent(
+      new CustomEvent(EYEDROPPER_OPTIONS_CHANGE_EVENT, { detail: { ...clean } })
+    );
+  }
+  return clean;
+}
+
+const EyedropperOptionsSegment: React.FC = React.memo(() => {
+  const { t } = useI18n();
+  const [opts, setOpts] = useState<EyedropperOptionsState>(readEyedropperOptionsState);
+  const optsRef = useRef<EyedropperOptionsState>(opts);
+  optsRef.current = opts;
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleChange = (ev: Event) => {
+      const detail = (ev as CustomEvent<Partial<EyedropperOptionsState>>).detail;
+      if (detail && typeof detail === 'object') {
+        const next: EyedropperOptionsState = {
+          sampleAllLayers:
+            typeof detail.sampleAllLayers === 'boolean'
+              ? detail.sampleAllLayers
+              : optsRef.current.sampleAllLayers,
+          sampleRadius:
+            detail.sampleRadius !== undefined
+              ? sanitizeEyedropperRadius(detail.sampleRadius)
+              : optsRef.current.sampleRadius,
+        };
+        optsRef.current = next;
+        setOpts(next);
+      }
+    };
+    const handleStorage = () => {
+      const next = readEyedropperOptionsState();
+      optsRef.current = next;
+      setOpts(next);
+    };
+    window.addEventListener(EYEDROPPER_OPTIONS_CHANGE_EVENT, handleChange);
+    window.addEventListener('ink:eyedropper-options-changed', handleChange);
+    window.addEventListener('storage', handleStorage);
+    return () => {
+      window.removeEventListener(EYEDROPPER_OPTIONS_CHANGE_EVENT, handleChange);
+      window.removeEventListener('ink:eyedropper-options-changed', handleChange);
+      window.removeEventListener('storage', handleStorage);
+    };
+  }, []);
+
+  const updateOpts = useCallback((patch: Partial<EyedropperOptionsState>) => {
+    const clean = writeEyedropperOptionsState({ ...optsRef.current, ...patch });
+    optsRef.current = clean;
+    setOpts(clean);
+  }, []);
+
+  return (
+    <>
+      <ToolLabelBadge icon={<Pipette className="w-3 h-3" />} label={t('Eyedropper')} />
+
+      <BarDivider />
+
+      {/* Sample Source: All Layers vs Current Layer */}
+      <div className="flex items-center gap-1 shrink-0">
+        <span className="text-[10px] text-ui-muted">{t('Source')}</span>
+        <div className="flex items-center bg-ui-input border border-ui-subtle rounded-ui-xs p-0.5 gap-0.5">
+          <button
+            type="button"
+            data-testid="tool-options-eyedropper-all-layers"
+            aria-pressed={opts.sampleAllLayers}
+            onClick={() => updateOpts({ sampleAllLayers: true })}
+            className={`h-[18px] px-1.5 rounded-ui-xs text-[10px] font-medium transition-colors cursor-pointer ${
+              opts.sampleAllLayers
+                ? 'bg-ui-control-active text-ui-accent'
+                : 'text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover'
+            }`}
+          >
+            {t('All Layers')}
+          </button>
+          <button
+            type="button"
+            data-testid="tool-options-eyedropper-current-layer"
+            aria-pressed={!opts.sampleAllLayers}
+            onClick={() => updateOpts({ sampleAllLayers: false })}
+            className={`h-[18px] px-1.5 rounded-ui-xs text-[10px] font-medium transition-colors cursor-pointer ${
+              !opts.sampleAllLayers
+                ? 'bg-ui-control-active text-ui-accent'
+                : 'text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover'
+            }`}
+          >
+            {t('Current Layer')}
+          </button>
+        </div>
+      </div>
+
+      <BarDivider />
+
+      {/* Sample Area: Point 1x1, 3x3, 5x5, 11x11 */}
+      <div className="flex items-center gap-1 shrink-0">
+        <span className="text-[10px] text-ui-muted">{t('Area')}</span>
+        <div className="flex items-center bg-ui-input border border-ui-subtle rounded-ui-xs p-0.5 gap-0.5">
+          {EYEDROPPER_AREA_OPTIONS.map((opt) => {
+            const active = opts.sampleRadius === opt.radius;
+            return (
+              <button
+                key={opt.radius}
+                type="button"
+                data-testid={`tool-options-eyedropper-radius-${opt.radius}`}
+                aria-pressed={active}
+                onClick={() => updateOpts({ sampleRadius: opt.radius })}
+                className={`h-[18px] px-1.5 rounded-ui-xs text-[10px] font-ui-mono tabular-nums transition-colors cursor-pointer ${
+                  active
+                    ? 'bg-ui-control-active text-ui-accent font-medium'
+                    : 'text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover'
+                }`}
+              >
+                {t(opt.label)}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      <BarDivider />
+
+      <span className="text-[10px] text-ui-muted truncate">
+        {t('Hold Alt with any brush for quick eyedropper')}
+      </span>
+    </>
+  );
+});
+EyedropperOptionsSegment.displayName = 'EyedropperOptionsSegment';
+
 const MiscToolOptionsSegment: React.FC<{ tool: ToolType }> = React.memo(({ tool }) => {
-  const { t, tc } = useI18n();
+  const { t } = useI18n();
   const frameSettings = useToolStore((s) => s.frameSettings);
-  const balloonSettings = useToolStore((s) => s.balloonSettings);
-  const vectorEditSettings = useToolStore((s) => s.vectorEditSettings);
 
   if (tool === 'frame') {
     return (
@@ -1656,78 +2014,7 @@ const MiscToolOptionsSegment: React.FC<{ tool: ToolType }> = React.memo(({ tool 
     );
   }
 
-  if (tool === 'balloon') {
-    return (
-      <>
-        <ToolLabelBadge icon={<Type className="w-3 h-3" />} label={t('Balloon')} />
-        <div className="w-[104px] shrink-0">
-          <ScrubSlider
-            label={tc('layerStyle', 'Stroke')}
-            size="xs"
-            min={1}
-            max={20}
-            step={1}
-            defaultValue={3}
-            unit="px"
-            value={balloonSettings.strokeWidth}
-            onChange={(v) => toolStoreActions.updateBalloonSettings({ strokeWidth: v })}
-          />
-        </div>
-        <div className="w-[98px] shrink-0">
-          <ScrubSlider
-            label={t('Font')}
-            size="xs"
-            min={10}
-            max={96}
-            step={1}
-            defaultValue={22}
-            unit="px"
-            value={balloonSettings.fontSize}
-            onChange={(v) => toolStoreActions.updateBalloonSettings({ fontSize: v })}
-          />
-        </div>
-        <ToggleChip
-          active={balloonSettings.vertical}
-          label={t('Vertical')}
-          onClick={() =>
-            toolStoreActions.updateBalloonSettings({ vertical: !balloonSettings.vertical })
-          }
-        />
-      </>
-    );
-  }
-
-  if (tool === 'vector-edit') {
-    return (
-      <>
-        <ToolLabelBadge icon={<Spline className="w-3 h-3" />} label={t('Correct Line')} />
-        <div className="w-[106px] shrink-0">
-          <ScrubSlider
-            label={t('Radius')}
-            size="xs"
-            min={5}
-            max={160}
-            step={1}
-            defaultValue={35}
-            unit="px"
-            value={vectorEditSettings.radius}
-            onChange={(v) => toolStoreActions.updateVectorEditSettings({ radius: v })}
-          />
-        </div>
-      </>
-    );
-  }
-
-  return (
-    <>
-      <ToolLabelBadge icon={<Pipette className="w-3 h-3" />} label={t('Eyedropper')} />
-      <span className="text-[10.5px] text-ui-muted">
-        {t(
-          'Click or drag on canvas to sample color · Hold Alt with any brush for temporary eyedropper'
-        )}
-      </span>
-    </>
-  );
+  return <EyedropperOptionsSegment />;
 });
 MiscToolOptionsSegment.displayName = 'MiscToolOptionsSegment';
 

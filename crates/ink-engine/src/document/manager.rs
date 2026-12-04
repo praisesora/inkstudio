@@ -5,12 +5,14 @@ use super::doc::Document;
 use super::types::{
     CanvasColorMode, CanvasDimensions, DocumentId, DocumentMetaSnapshot,
 };
-use crate::memory::tiered::ManagedTileSlot;
+use crate::memory::tiered::{
+    BudgetDemotionPlan, ExecutedDemotionBatch, ManagedTileSlot, ReadOnlyTileSlot,
+};
 use crate::memory::{
     EvictionContext, InMemoryScratchBackend, MemoryBudgetConfig, MemoryStats, ScratchBackend,
     TieredMemoryManager, ViewportFrustum,
 };
-use crate::tiles::TileKind;
+use crate::tiles::{TileKind, TileStorage};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -150,6 +152,144 @@ fn collect_doc_managed_slots<'a>(
                 }
                 for (&coord, tile) in &mut grid.impasto_tiles {
                     slots.push(ManagedTileSlot {
+                        doc_id,
+                        layer_id: lid,
+                        kind: TileKind::ImpastoHeight,
+                        coord,
+                        tile,
+                        is_history: true,
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn collect_doc_readonly_slots<'a>(
+    doc_id: &'a str,
+    doc: &'a Document,
+    slots: &mut Vec<ReadOnlyTileSlot<'a>>,
+) {
+    for layer in &doc.layers {
+        let lid = layer.meta.id.as_str();
+        for (&coord, tile) in &layer.grid.tiles {
+            slots.push(ReadOnlyTileSlot {
+                doc_id,
+                layer_id: lid,
+                kind: TileKind::Raster,
+                coord,
+                tile,
+                is_history: false,
+            });
+        }
+        for (&coord, tile) in &layer.grid.mask_tiles {
+            slots.push(ReadOnlyTileSlot {
+                doc_id,
+                layer_id: lid,
+                kind: TileKind::Mask,
+                coord,
+                tile,
+                is_history: false,
+            });
+        }
+        for (&coord, tile) in &layer.grid.impasto_tiles {
+            slots.push(ReadOnlyTileSlot {
+                doc_id,
+                layer_id: lid,
+                kind: TileKind::ImpastoHeight,
+                coord,
+                tile,
+                is_history: false,
+            });
+        }
+    }
+
+    for entry in doc.history.entries() {
+        for delta in &entry.tile_deltas {
+            let lid = delta.layer_id.as_str();
+            let kind = delta.kind;
+            let coord = delta.coord;
+            if let Some(ref before) = delta.before {
+                slots.push(ReadOnlyTileSlot {
+                    doc_id,
+                    layer_id: lid,
+                    kind,
+                    coord,
+                    tile: before,
+                    is_history: true,
+                });
+            }
+            if let Some(ref after) = delta.after {
+                slots.push(ReadOnlyTileSlot {
+                    doc_id,
+                    layer_id: lid,
+                    kind,
+                    coord,
+                    tile: after,
+                    is_history: true,
+                });
+            }
+        }
+        if let Some(ref lt) = entry.layer_tree_delta {
+            for (lid, grid) in lt.before_grids.iter().chain(lt.after_grids.iter()) {
+                let lid = lid.as_str();
+                for (&coord, tile) in &grid.tiles {
+                    slots.push(ReadOnlyTileSlot {
+                        doc_id,
+                        layer_id: lid,
+                        kind: TileKind::Raster,
+                        coord,
+                        tile,
+                        is_history: true,
+                    });
+                }
+                for (&coord, tile) in &grid.mask_tiles {
+                    slots.push(ReadOnlyTileSlot {
+                        doc_id,
+                        layer_id: lid,
+                        kind: TileKind::Mask,
+                        coord,
+                        tile,
+                        is_history: true,
+                    });
+                }
+                for (&coord, tile) in &grid.impasto_tiles {
+                    slots.push(ReadOnlyTileSlot {
+                        doc_id,
+                        layer_id: lid,
+                        kind: TileKind::ImpastoHeight,
+                        coord,
+                        tile,
+                        is_history: true,
+                    });
+                }
+            }
+        }
+        if let Some(ref cr) = entry.canvas_resize_delta {
+            for (lid, grid) in cr.before_grids.iter().chain(cr.after_grids.iter()) {
+                let lid = lid.as_str();
+                for (&coord, tile) in &grid.tiles {
+                    slots.push(ReadOnlyTileSlot {
+                        doc_id,
+                        layer_id: lid,
+                        kind: TileKind::Raster,
+                        coord,
+                        tile,
+                        is_history: true,
+                    });
+                }
+                for (&coord, tile) in &grid.mask_tiles {
+                    slots.push(ReadOnlyTileSlot {
+                        doc_id,
+                        layer_id: lid,
+                        kind: TileKind::Mask,
+                        coord,
+                        tile,
+                        is_history: true,
+                    });
+                }
+                for (&coord, tile) in &grid.impasto_tiles {
+                    slots.push(ReadOnlyTileSlot {
                         doc_id,
                         layer_id: lid,
                         kind: TileKind::ImpastoHeight,
@@ -345,11 +485,14 @@ impl DocumentManager {
     }
 
     fn build_eviction_context(&self) -> EvictionContext {
-        let mut hidden_layers = HashSet::new();
+        let mut hidden_layers: HashMap<String, HashSet<String>> = HashMap::new();
         for (doc_id, doc) in &self.documents {
             for layer in &doc.layers {
                 if !doc.is_layer_effectively_visible(&layer.meta.id) {
-                    hidden_layers.insert((doc_id.clone(), layer.meta.id.clone()));
+                    hidden_layers
+                        .entry(doc_id.clone())
+                        .or_default()
+                        .insert(layer.meta.id.clone());
                 }
             }
         }
@@ -364,14 +507,72 @@ impl DocumentManager {
         }
     }
 
-    /// Enforces the shared CPU RAM budget across all open documents (live layers + undo history).
+    /// Collects all currently live `PagedToDisk` scratch keys per document session so orphaned
+    /// history/overwritten versions can be garbage-collected back into the scratch arena free-list.
+    pub fn collect_live_paged_keys(&self) -> HashMap<String, HashSet<(String, i32, i32, u64)>> {
+        let mut by_session: HashMap<String, HashSet<(String, i32, i32, u64)>> = HashMap::new();
+        let mut refs = Vec::new();
+        for (doc_id, doc) in &self.documents {
+            by_session.entry(doc_id.clone()).or_default();
+            refs.clear();
+            doc.collect_all_tile_refs(&mut refs);
+            for tile in &refs {
+                if let TileStorage::PagedToDisk {
+                    session_id,
+                    layer_key,
+                    tx,
+                    ty,
+                    ..
+                } = &tile.storage
+                {
+                    by_session
+                        .entry(session_id.clone())
+                        .or_default()
+                        .insert((layer_key.clone(), *tx, *ty, tile.version));
+                }
+            }
+        }
+        by_session
+    }
+
+    /// Phase 1 (read-only lock): builds an off-lock memory budget demotion plan without mutating
+    /// any document state or holding locks during LZ4 compression / scratch disk I/O.
+    pub fn plan_memory_budget_demotions(&self) -> Option<BudgetDemotionPlan> {
+        let ctx = self.build_eviction_context();
+        let mut slots = Vec::new();
+        for (doc_id, doc) in &self.documents {
+            collect_doc_readonly_slots(doc_id.as_str(), doc, &mut slots);
+        }
+        self.memory.plan_budget_demotions(slots, &ctx)
+    }
+
+    /// Phase 3 (microsecond write lock): swaps off-lock demoted `Arc<TileData>`s wherever the
+    /// original `Arc` pointer is still live and unmodified.
+    pub fn apply_executed_demotions(
+        &mut self,
+        batch: ExecutedDemotionBatch,
+    ) -> (usize, usize, u64) {
+        let mut slots = Vec::new();
+        for (doc_id, doc) in &mut self.documents {
+            collect_doc_managed_slots(doc_id.as_str(), doc, &mut slots);
+        }
+        TieredMemoryManager::apply_executed_demotions(&mut slots, batch)
+    }
+
+    /// Enforces the shared CPU RAM budget across all open documents (live layers + undo history)
+    /// and reclaims any orphaned L3 scratch arena blocks.
     pub fn enforce_memory_budget(&mut self) -> Result<(usize, usize, u64), String> {
         let ctx = self.build_eviction_context();
         let mut slots = Vec::new();
         for (doc_id, doc) in &mut self.documents {
             collect_doc_managed_slots(doc_id.as_str(), doc, &mut slots);
         }
-        self.memory.enforce_budget(slots, &ctx)
+        let outcome = self.memory.enforce_budget(slots, &ctx)?;
+        let live_paged = self.collect_live_paged_keys();
+        for (session_id, keys) in live_paged {
+            let _ = self.memory.scratch_ref().retain_session_tiles(&session_id, &keys);
+        }
+        Ok(outcome)
     }
 
     /// Explicitly purges tile memory (compressing active tab to L2 LZ4 and offloading inactive

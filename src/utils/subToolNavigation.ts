@@ -54,8 +54,6 @@ export const TOOL_CYCLE_ORDER: readonly ToolType[] = [
   'object',
   'text',
   'frame',
-  'balloon',
-  'vector-edit',
   '3d',
 ];
 
@@ -77,9 +75,7 @@ export const TOOL_DISPLAY_LABELS: Record<ToolType, string> = {
   pen: 'Bézier Pen',
   text: 'Text',
   frame: 'Frame Border',
-  balloon: 'Speech Balloon',
   object: 'Object',
-  'vector-edit': 'Correct Line',
   liquify: 'Liquify',
   '3d': '3D Object & Camera',
 };

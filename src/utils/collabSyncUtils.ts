@@ -9,7 +9,6 @@ import {
   LayerItem,
   LayerStyles,
   LayerType,
-  SpeechBalloon,
   TextLayerData,
   VectorStroke,
   hasTileBackedLayer,
@@ -36,7 +35,6 @@ const ALLOWED_LAYER_TYPES = new Set<LayerType>([
   'frame',
   'adjustment',
   'text',
-  'balloon',
 ]);
 
 const ALLOWED_BLEND_MODES = new Set<BlendMode>(ALL_BLEND_MODES);
@@ -83,8 +81,6 @@ const CLEARABLE_FIELDS_SET = new Set<LayerClearableField>([
   'vectorStrokes',
   'comicFrames',
   'textData',
-  'balloonData',
-  'balloons',
   'ownerPeerId',
   'ownerPeerName',
   'reservedByPeerId',
@@ -126,8 +122,6 @@ const SYNCED_LAYER_KEYS: ReadonlyArray<keyof WireLayerItem> = [
   'vectorStrokes',
   'comicFrames',
   'textData',
-  'balloonData',
-  'balloons',
   'ownerPeerId',
   'ownerPeerName',
   'reservedByPeerId',
@@ -358,14 +352,6 @@ export function sanitizeWireLayerPatch(raw: unknown): Partial<WireLayerItem> {
   if (src.textData && typeof src.textData === 'object') {
     const safeText = cloneSafeJson<TextLayerData>(src.textData);
     if (safeText && typeof safeText.text === 'string') out.textData = safeText;
-  }
-  if (src.balloonData && typeof src.balloonData === 'object') {
-    const safeBalloon = cloneSafeJson<SpeechBalloon>(src.balloonData);
-    if (safeBalloon && safeBalloon.bounds) out.balloonData = safeBalloon;
-  }
-  if (Array.isArray(src.balloons) && src.balloons.length <= 256) {
-    const safeBalloons = cloneSafeJson<SpeechBalloon[]>(src.balloons);
-    if (safeBalloons) out.balloons = safeBalloons;
   }
   if (typeof src.ownerPeerId === 'string' || typeof src.ownerPeerId === 'number') {
     out.ownerPeerId =
@@ -860,7 +846,7 @@ export function diffWireLayerTrees(
       const maskCreated = !a.hasMask && Boolean(b.hasMask);
       const maskRemoved = Boolean(a.hasMask) && !b.hasMask;
       const rasterized =
-        b.type === 'raster' && (a.type === 'text' || a.type === 'balloon' || a.type === 'vector');
+        b.type === 'raster' && (a.type === 'text' || a.type === 'vector');
 
       return {
         kind: 'single-update',
@@ -975,7 +961,7 @@ export interface MergeRemoteLayerTreeResult {
   preservedIds: string[];
   newlyAddedTileLayers: LayerItem[];
   newlyCreatedMaskLayers: LayerItem[];
-  toRenderTextBalloon: LayerItem[];
+  toRenderText: LayerItem[];
   toRenderVector: LayerItem[];
 }
 
@@ -1040,7 +1026,7 @@ export function mergeRemoteLayerTree(
 
   const newlyAddedTileLayers: LayerItem[] = [];
   const newlyCreatedMaskLayers: LayerItem[] = [];
-  const toRenderTextBalloon: LayerItem[] = [];
+  const toRenderText: LayerItem[] = [];
   const toRenderVector: LayerItem[] = [];
 
   const nextLayers: LayerItem[] = wireLayers.map((wire) => {
@@ -1053,14 +1039,11 @@ export function mergeRemoteLayerTree(
       newlyCreatedMaskLayers.push(merged);
     }
     if (
-      (merged.type === 'text' &&
-        merged.textData &&
-        (!existing || !deepEqualWireValue(existing.textData, merged.textData))) ||
-      (merged.type === 'balloon' &&
-        merged.balloonData &&
-        (!existing || !deepEqualWireValue(existing.balloonData, merged.balloonData)))
+      merged.type === 'text' &&
+      merged.textData &&
+      (!existing || !deepEqualWireValue(existing.textData, merged.textData))
     ) {
-      toRenderTextBalloon.push(merged);
+      toRenderText.push(merged);
     }
     if (
       merged.type === 'vector' &&
@@ -1188,7 +1171,7 @@ export function mergeRemoteLayerTree(
     preservedIds,
     newlyAddedTileLayers,
     newlyCreatedMaskLayers,
-    toRenderTextBalloon,
+    toRenderText,
     toRenderVector,
   };
 }

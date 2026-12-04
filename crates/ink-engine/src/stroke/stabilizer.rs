@@ -15,10 +15,38 @@
 //! - CSP Post-Correction (`apply_csp_post_correction`, 0..5 passes preserving sharp corners)
 
 use super::StrokePoint;
+use serde::{Deserialize, Serialize};
+
+/// Selectable stabilizer physics algorithm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StabilizerMode {
+    /// Classic CSP 0..50 3-stage isotropic velocity-adaptive exponential cascade.
+    #[default]
+    WeightedEma,
+    /// True Pull-String ("Lazy Mouse") fixed-radius deadzone string for ultra-clean comic inking.
+    PullString,
+}
 
 #[inline]
 fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
     v.clamp(lo, hi)
+}
+
+#[inline]
+fn exp_ema_alpha(dt_ms: f64, tau_ms: f64) -> f64 {
+    1.0 - (-dt_ms.max(0.1) / tau_ms.max(0.1)).exp()
+}
+
+#[inline]
+fn wrap_angle_delta_deg(delta: f32) -> f32 {
+    let mut d = delta % 360.0;
+    if d > 180.0 {
+        d -= 360.0;
+    } else if d <= -180.0 {
+        d += 360.0;
+    }
+    d
 }
 
 #[inline]
@@ -115,6 +143,10 @@ pub struct StabilizedSample {
     pub should_emit: bool,
     /// Optional bounded convergence sub-steps before the corner vertex itself.
     pub corner_convergence: Option<CornerConvergencePlan>,
+    /// Optional outgoing post-apex point emitted in the same step as a sharp-corner snap.
+    pub corner_outgoing: Option<(f64, f64)>,
+    /// True when emission was triggered by a stationary pressure change (press-and-swell).
+    pub is_stationary_pressure_update: bool,
 }
 
 /// Bounded sub-path bridging the lagged stabilizer point smoothly into a detected
@@ -131,12 +163,15 @@ pub struct CornerConvergencePlan {
 struct RawEntry {
     x: f64,
     y: f64,
+    ts_ms: f64,
 }
 
-/// CSP-calibrated input stabilizer matching `InputStabilizer.ts`.
+/// CSP-calibrated input stabilizer matching `InputStabilizer.ts` plus Pull-String ("Lazy Mouse") mode.
 #[derive(Debug, Clone)]
 pub struct InputStabilizer {
     config: StabilizerConfig,
+    mode: StabilizerMode,
+    pull_string_radius_px: f32,
     pressure_filter: OneEuroAxis,
 
     // 3-stage isotropic exponential smoothing cascade (in document space)
@@ -153,14 +188,19 @@ pub struct InputStabilizer {
     last_raw_x: f64,
     last_raw_y: f64,
     last_timestamp_ms: f64,
+    /// Timestamp of the last genuine raw stylus motion (never inflated by stationary rest or catch-up).
+    last_motion_ts_ms: f64,
     last_pressure: f32,
+    last_emitted_pressure: f32,
     last_raw_pressure: f32,
+    pressure_falling_streak: u32,
     last_tilt_x: f32,
     last_tilt_y: f32,
     last_twist: f32,
 
-    // Velocity & tangent tracking (used for lookahead & spike rejection, never anisotropic damping)
+    // Velocity, tangent & curvature tracking (all time-normalized EMAs)
     ema_vel_doc_per_ms: f64,
+    angular_rate_rad_per_ms: f64,
     tangent_x: f64,
     tangent_y: f64,
     has_tangent: bool,
@@ -176,12 +216,30 @@ pub struct InputStabilizer {
 }
 
 impl InputStabilizer {
+    fn pressure_filter_params(pressure_smoothing: f32) -> (f64, f64) {
+        let p_smooth = pressure_smoothing.clamp(0.0, 1.0) as f64;
+        // Exact factory default at 0.35 -> (min_cutoff = 4.6 Hz, beta = 14.0)
+        // preserving calibrated low-latency G-Pen attack/release & jitter suppression.
+        if p_smooth <= 0.35 {
+            let t = p_smooth / 0.35;
+            let min_cutoff = 40.0 * (4.6 / 40.0_f64).powf(t);
+            let beta = 36.0 + (14.0 - 36.0) * t;
+            (min_cutoff, beta)
+        } else {
+            let t = (p_smooth - 0.35) / 0.65;
+            let min_cutoff = 4.6 * (1.2 / 4.6_f64).powf(t);
+            let beta = 14.0 * (3.5 / 14.0_f64).powf(t);
+            (min_cutoff, beta)
+        }
+    }
+
     pub fn new(config: StabilizerConfig) -> Self {
-        let p_smooth = config.pressure_smoothing.clamp(0.0, 1.0) as f64;
-        let min_cutoff = 6.0 - 4.0 * p_smooth;
+        let (min_cutoff, beta) = Self::pressure_filter_params(config.pressure_smoothing);
         Self {
             config,
-            pressure_filter: OneEuroAxis::new(min_cutoff, 14.0, 1.5),
+            mode: StabilizerMode::WeightedEma,
+            pull_string_radius_px: 0.0,
+            pressure_filter: OneEuroAxis::new(min_cutoff, beta, 1.5),
             s1_x: 0.0,
             s1_y: 0.0,
             s2_x: 0.0,
@@ -193,12 +251,16 @@ impl InputStabilizer {
             last_raw_x: 0.0,
             last_raw_y: 0.0,
             last_timestamp_ms: 0.0,
+            last_motion_ts_ms: 0.0,
             last_pressure: 0.5,
+            last_emitted_pressure: 0.5,
             last_raw_pressure: 0.5,
+            pressure_falling_streak: 0,
             last_tilt_x: 0.0,
             last_tilt_y: 0.0,
             last_twist: 0.0,
             ema_vel_doc_per_ms: 0.0,
+            angular_rate_rad_per_ms: 0.0,
             tangent_x: 1.0,
             tangent_y: 0.0,
             has_tangent: false,
@@ -212,6 +274,24 @@ impl InputStabilizer {
         }
     }
 
+    /// Configures stabilizer mode (`WeightedEma` vs `PullString` "Lazy Mouse") and optional
+    /// explicit pull-string radius in screen pixels (0 = derive from `stabilization` slider).
+    pub fn with_mode(mut self, mode: StabilizerMode, pull_string_radius_px: f32) -> Self {
+        self.mode = mode;
+        self.pull_string_radius_px = pull_string_radius_px.max(0.0);
+        self
+    }
+
+    pub fn set_mode(&mut self, mode: StabilizerMode, pull_string_radius_px: f32) {
+        self.mode = mode;
+        self.pull_string_radius_px = pull_string_radius_px.max(0.0);
+    }
+
+    #[inline]
+    pub fn mode(&self) -> StabilizerMode {
+        self.mode
+    }
+
     pub fn update_config(&mut self, config: StabilizerConfig) {
         self.config = config;
     }
@@ -222,6 +302,10 @@ impl InputStabilizer {
         self.has_tangent = false;
         self.total_travel_screen = 0.0;
         self.ema_vel_doc_per_ms = 0.0;
+        self.angular_rate_rad_per_ms = 0.0;
+        self.last_motion_ts_ms = 0.0;
+        self.last_emitted_pressure = 0.5;
+        self.pressure_falling_streak = 0;
         self.recent_raw.clear();
         self.backtrack_hold_count = 0;
         self.liftoff_hold_count = 0;
@@ -240,13 +324,87 @@ impl InputStabilizer {
     }
 
     #[inline]
+    pub fn last_raw_pressure(&self) -> f32 {
+        self.last_raw_pressure
+    }
+
+    #[inline]
+    pub fn last_timestamp_ms(&self) -> f64 {
+        self.last_timestamp_ms
+    }
+
+    /// Timestamp of the last genuine pre-catch-up raw stylus motion (`ms`).
+    #[inline]
+    pub fn last_motion_timestamp_ms(&self) -> f64 {
+        self.last_motion_ts_ms
+    }
+
+    #[inline]
     pub fn velocity_doc_per_ms(&self) -> f64 {
         self.ema_vel_doc_per_ms
+    }
+
+    /// Time-normalized EMA of turn rate (`rad/ms`) for prediction curvature damping.
+    #[inline]
+    pub fn angular_rate_rad_per_ms(&self) -> f64 {
+        self.angular_rate_rad_per_ms
+    }
+
+    #[inline]
+    pub fn stabilization_level(&self) -> f32 {
+        self.config.stabilization
+    }
+
+    /// Intermediate 3-stage cascade control points `((s2_x, s2_y), (s1_x, s1_y))` for curved
+    /// ephemeral prediction bridges.
+    #[inline]
+    pub fn cascade_control_points(&self) -> ((f64, f64), (f64, f64)) {
+        ((self.s2_x, self.s2_y), (self.s1_x, self.s1_y))
     }
 
     #[inline]
     pub fn tangent(&self) -> (f64, f64, bool) {
         (self.tangent_x, self.tangent_y, self.has_tangent)
+    }
+
+    /// Computes pre-catch-up exit speed (`doc px/ms`), unit direction `(dir_x, dir_y)`, and
+    /// genuine dwell duration (`ms`) strictly from raw stylus motion samples before `flush_catch_up`.
+    pub fn raw_exit_motion(&self, lift_timestamp_ms: f64) -> Option<(f64, f64, f64, f64)> {
+        if !self.initialized {
+            return None;
+        }
+        let safe_zoom = (self.config.zoom as f64).clamp(0.05, 64.0);
+        let dwell_ms = (lift_timestamp_ms - self.last_motion_ts_ms).max(0.0);
+        if self.recent_raw.len() < 2 {
+            // Explicitly report stationary raw velocity so TaperEngine never falls back to flush_catch_up!
+            return Some((0.0, 1.0, 0.0, dwell_ms));
+        }
+        // Find last genuinely moving raw sample (measured in screen px so 1600% zoom flicks work)
+        let mut end_idx = self.recent_raw.len() - 1;
+        while end_idx > 0 {
+            let a = self.recent_raw[end_idx - 1];
+            let b = self.recent_raw[end_idx];
+            if (b.x - a.x).hypot(b.y - a.y) * safe_zoom > 0.25 {
+                break;
+            }
+            end_idx -= 1;
+        }
+        let end = self.recent_raw[end_idx];
+        // Window spanning ~24 ms (up to 6 raw samples back)
+        let mut start_idx = end_idx.saturating_sub(1);
+        while start_idx > 0 && end_idx - start_idx < 6 && (end.ts_ms - self.recent_raw[start_idx].ts_ms) < 24.0 {
+            start_idx -= 1;
+        }
+        let start = self.recent_raw[start_idx];
+        let dx = end.x - start.x;
+        let dy = end.y - start.y;
+        let dist = dx.hypot(dy);
+        let dt_ms = (end.ts_ms - start.ts_ms).max(1.0);
+        if dist * safe_zoom < 1.0 {
+            // Recent raw samples were all stationary: return explicit 0 speed + dwell so flick stays suppressed!
+            return Some((0.0, 1.0, 0.0, dwell_ms));
+        }
+        Some((dist / dt_ms, dx / dist, dy / dist, dwell_ms))
     }
 
     /// Computes CSP-calibrated rope/cascade length in screen pixels (`level` in `0..=50`).
@@ -301,11 +459,21 @@ impl InputStabilizer {
             self.last_raw_x = raw_x;
             self.last_raw_y = raw_y;
             self.last_timestamp_ms = timestamp_ms;
-            self.last_pressure = safe_p;
+            self.last_motion_ts_ms = timestamp_ms;
+            let p_out = if self.config.pressure_smoothing <= 0.005 {
+                safe_p
+            } else {
+                (self.pressure_filter.filter(safe_p as f64, 0.008) as f32).clamp(0.0, 1.0)
+            };
+            self.last_pressure = p_out;
+            self.last_emitted_pressure = p_out;
             self.last_raw_pressure = safe_p;
+            self.pressure_falling_streak = 0;
             self.last_tilt_x = tilt_x;
             self.last_tilt_y = tilt_y;
             self.last_twist = twist;
+            self.ema_vel_doc_per_ms = 0.0;
+            self.angular_rate_rad_per_ms = 0.0;
             self.total_travel_screen = 0.0;
             self.backtrack_hold_count = 0;
             self.liftoff_hold_count = 0;
@@ -314,12 +482,12 @@ impl InputStabilizer {
             self.recent_raw.push(RawEntry {
                 x: raw_x,
                 y: raw_y,
+                ts_ms: timestamp_ms,
             });
-            let p_out = self.pressure_filter.filter(safe_p as f64, 0.008) as f32;
             return StabilizedSample {
                 x: raw_x,
                 y: raw_y,
-                pressure: p_out.clamp(0.0, 1.0),
+                pressure: p_out,
                 tilt_x,
                 tilt_y,
                 twist,
@@ -328,6 +496,8 @@ impl InputStabilizer {
                 is_corner: false,
                 should_emit: true,
                 corner_convergence: None,
+                corner_outgoing: None,
+                is_stationary_pressure_update: false,
             };
         }
 
@@ -340,18 +510,26 @@ impl InputStabilizer {
         let raw_dist_doc = raw_dx.hypot(raw_dy);
         let raw_dist_screen = raw_dist_doc * safe_zoom;
 
+        // Track strictly falling pressure streak so constant light sketching (e.g. p = 0.012)
+        // never triggers lift-off freeze or suppresses sharp corners.
+        if safe_p < self.last_raw_pressure - 0.003 {
+            self.pressure_falling_streak = self.pressure_falling_streak.saturating_add(1);
+        } else if safe_p > self.last_raw_pressure + 0.003 {
+            self.pressure_falling_streak = 0;
+        }
+
         // 1. Targeted hardware spike & stylus lift-off twitch guards:
         // (a) Single-packet backward reversal during brisk motion (>= 141 deg): hold for 1 sample
         //     so isolated digitizer jump-backs never inject a V-glitch hook.
-        // (b) Stylus lift-off wobble: when pressure collapses sharply to near-zero (nib breaking
-        //     contact with the tablet) and the coil reports a sudden sharp sideways/backward jump
-        //     (> 75 deg from the stroke trajectory), hold so pen-up never draws a hook.
-        //     Clean tapered flicks along the stroke direction (fwd_dot > 0.25) pass untouched.
+        // (b) Stylus lift-off wobble: restricted strictly to falling pressure near pen-up so
+        //     continuous light sketching is unaffected while pen-up coil jumps are suppressed.
         let mut eff_x = raw_x;
         let mut eff_y = raw_y;
         let mut held_glitch = false;
         let is_liftoff_pressure = (safe_p <= 0.035 && self.last_raw_pressure > 0.06)
-            || (safe_p <= 0.015 && self.last_raw_pressure <= 0.035);
+            || (safe_p <= 0.015
+                && self.pressure_falling_streak >= 1
+                && safe_p < self.last_raw_pressure);
 
         if self.has_tangent && self.total_travel_screen >= 6.0 && raw_dist_screen > 1.5 {
             let ux = raw_dx / raw_dist_doc.max(1e-6);
@@ -390,31 +568,55 @@ impl InputStabilizer {
         let step_dist_doc = step_dx.hypot(step_dy);
         let step_dist_screen = step_dist_doc * safe_zoom;
         self.total_travel_screen += step_dist_screen;
-        let inst_vel = step_dist_doc / dt_ms;
-        self.ema_vel_doc_per_ms = self.ema_vel_doc_per_ms * 0.72 + inst_vel * 0.28;
+        if !held_glitch && step_dist_screen >= 0.35 {
+            self.last_motion_ts_ms = timestamp_ms;
+        }
 
-        // Pressure 1-Euro filtering
-        let filtered_p = (self.pressure_filter.filter(safe_p as f64, dt_sec) as f32).clamp(0.0, 1.0);
-        // Subtle tilt smoothing
-        let tilt_alpha = 0.55f32;
+        // Time-normalized EMAs (rate-invariant across 60 Hz mouse, 240 Hz WinInk, 500+ Hz WinTab)
+        let inst_vel = step_dist_doc / dt_ms;
+        let vel_alpha = exp_ema_alpha(dt_ms, 12.0);
+        self.ema_vel_doc_per_ms += (inst_vel - self.ema_vel_doc_per_ms) * vel_alpha;
+
+        // Pressure 1-Euro filtering (0% smoothing = raw instantaneous zero-latency stylus response)
+        let filtered_p = if self.config.pressure_smoothing <= 0.005 {
+            safe_p
+        } else {
+            (self.pressure_filter.filter(safe_p as f64, dt_sec) as f32).clamp(0.0, 1.0)
+        };
+        // Time-normalized tilt smoothing (tau = 5 ms)
+        let tilt_alpha = exp_ema_alpha(dt_ms, 5.0) as f32;
         let smooth_tx = self.last_tilt_x + (tilt_x - self.last_tilt_x) * tilt_alpha;
         let smooth_ty = self.last_tilt_y + (tilt_y - self.last_tilt_y) * tilt_alpha;
         self.last_tilt_x = smooth_tx;
         self.last_tilt_y = smooth_ty;
-        self.last_twist = twist;
+        // Time-normalized circular EMA for barrel twist (tau = 6 ms, wraps cleanly across 0/360)
+        let smooth_twist = if (twist - self.last_twist).abs() < 1e-6 {
+            twist
+        } else {
+            let twist_alpha = exp_ema_alpha(dt_ms, 6.0) as f32;
+            let d_twist = wrap_angle_delta_deg(twist - self.last_twist);
+            (self.last_twist + d_twist * twist_alpha).rem_euclid(360.0)
+        };
+        self.last_twist = smooth_twist;
         self.last_pressure = filtered_p;
         self.last_raw_pressure = safe_p;
 
         let level = self.config.stabilization.clamp(0.0, 50.0);
+        let tan_alpha = exp_ema_alpha(dt_ms, 7.0);
+        let ang_alpha = exp_ema_alpha(dt_ms, 16.0);
 
-        // Zero stabilization fast-path: pass raw pointer directly
-        if level <= 0.001 {
+        // Zero stabilization fast-path (WeightedEma mode only): pass raw pointer directly
+        if self.mode == StabilizerMode::WeightedEma && level <= 0.001 {
             if step_dist_doc > 1e-4 && self.total_travel_screen >= 2.0 {
                 let nx = step_dx / step_dist_doc;
                 let ny = step_dy / step_dist_doc;
                 if self.has_tangent {
-                    let bx = self.tangent_x * 0.55 + nx * 0.45;
-                    let by = self.tangent_y * 0.55 + ny * 0.45;
+                    let dot = (self.tangent_x * nx + self.tangent_y * ny).clamp(-1.0, 1.0);
+                    let d_theta = dot.acos();
+                    self.angular_rate_rad_per_ms +=
+                        ((d_theta / dt_ms) - self.angular_rate_rad_per_ms) * ang_alpha;
+                    let bx = self.tangent_x * (1.0 - tan_alpha) + nx * tan_alpha;
+                    let by = self.tangent_y * (1.0 - tan_alpha) + ny * tan_alpha;
                     let blen = bx.hypot(by);
                     if blen > 1e-5 {
                         self.tangent_x = bx / blen;
@@ -425,6 +627,8 @@ impl InputStabilizer {
                     self.tangent_y = ny;
                     self.has_tangent = true;
                 }
+            } else {
+                self.angular_rate_rad_per_ms *= 1.0 - ang_alpha;
             }
             self.s1_x = eff_x;
             self.s1_y = eff_y;
@@ -438,7 +642,14 @@ impl InputStabilizer {
             self.last_raw_y = eff_y;
             self.last_timestamp_ms = timestamp_ms;
             if !held_glitch {
-                self.push_raw_history(eff_x, eff_y);
+                self.push_raw_history(eff_x, eff_y, timestamp_ms);
+            }
+            let moved = step_dist_doc > 0.05;
+            let pressure_changed = (filtered_p - self.last_emitted_pressure).abs() > 0.03;
+            let should_emit = !held_glitch && (moved || pressure_changed);
+            let is_stationary_pressure_update = !held_glitch && !moved && pressure_changed;
+            if should_emit {
+                self.last_emitted_pressure = filtered_p;
             }
             return StabilizedSample {
                 x: eff_x,
@@ -446,13 +657,104 @@ impl InputStabilizer {
                 pressure: filtered_p,
                 tilt_x: smooth_tx,
                 tilt_y: smooth_ty,
-                twist,
+                twist: smooth_twist,
                 timestamp_ms,
                 velocity: self.ema_vel_doc_per_ms,
                 is_corner: false,
-                should_emit: !held_glitch
-                    && (step_dist_doc > 0.05 || (safe_p - filtered_p).abs() > 0.05),
+                should_emit,
                 corner_convergence: None,
+                corner_outgoing: None,
+                is_stationary_pressure_update,
+            };
+        }
+
+        // Pull-String ("Lazy Mouse") mode: tip rests inside fixed deadzone radius until string pulls taut.
+        if self.mode == StabilizerMode::PullString {
+            let radius_screen = if self.pull_string_radius_px > 0.5 {
+                self.pull_string_radius_px as f64
+            } else {
+                Self::csp_base_length_px(level)
+            };
+            let radius_doc = (radius_screen / safe_zoom).max(0.0);
+            let dx = eff_x - self.s3_x;
+            let dy = eff_y - self.s3_y;
+            let dist = dx.hypot(dy);
+            if dist > radius_doc && dist > 1e-6 {
+                let pull = (dist - radius_doc) / dist;
+                self.s3_x += dx * pull;
+                self.s3_y += dy * pull;
+                self.s1_x = self.s3_x;
+                self.s1_y = self.s3_y;
+                self.s2_x = self.s3_x;
+                self.s2_y = self.s3_y;
+            }
+            let out_dx = self.s3_x - self.last_out_x;
+            let out_dy = self.s3_y - self.last_out_y;
+            let out_dist_doc = out_dx.hypot(out_dy);
+            if out_dist_doc > (0.5 / safe_zoom) {
+                let nx = out_dx / out_dist_doc;
+                let ny = out_dy / out_dist_doc;
+                if self.has_tangent {
+                    let dot = (self.tangent_x * nx + self.tangent_y * ny).clamp(-1.0, 1.0);
+                    let d_theta = dot.acos();
+                    self.angular_rate_rad_per_ms +=
+                        ((d_theta / dt_ms) - self.angular_rate_rad_per_ms) * ang_alpha;
+                    let bx = self.tangent_x * (1.0 - tan_alpha) + nx * tan_alpha;
+                    let by = self.tangent_y * (1.0 - tan_alpha) + ny * tan_alpha;
+                    let blen = bx.hypot(by);
+                    if blen > 1e-5 {
+                        self.tangent_x = bx / blen;
+                        self.tangent_y = by / blen;
+                    }
+                } else {
+                    self.tangent_x = nx;
+                    self.tangent_y = ny;
+                    self.has_tangent = true;
+                }
+            } else {
+                self.angular_rate_rad_per_ms *= 1.0 - ang_alpha;
+            }
+            let min_emit_doc = (0.35 / safe_zoom).max(0.05);
+            let moved = out_dist_doc >= min_emit_doc;
+            let pressure_changed =
+                !held_glitch && (filtered_p - self.last_emitted_pressure).abs() > 0.03;
+            let should_emit = moved || pressure_changed;
+            let is_stationary_pressure_update = !moved && pressure_changed;
+            if moved {
+                self.last_out_x = self.s3_x;
+                self.last_out_y = self.s3_y;
+            }
+            if should_emit {
+                self.last_emitted_pressure = filtered_p;
+            }
+            self.last_raw_x = eff_x;
+            self.last_raw_y = eff_y;
+            self.last_timestamp_ms = timestamp_ms;
+            if !held_glitch {
+                self.push_raw_history(eff_x, eff_y, timestamp_ms);
+            }
+            return StabilizedSample {
+                x: if is_stationary_pressure_update {
+                    self.last_out_x
+                } else {
+                    self.s3_x
+                },
+                y: if is_stationary_pressure_update {
+                    self.last_out_y
+                } else {
+                    self.s3_y
+                },
+                pressure: filtered_p,
+                tilt_x: smooth_tx,
+                tilt_y: smooth_ty,
+                twist: smooth_twist,
+                timestamp_ms,
+                velocity: self.ema_vel_doc_per_ms,
+                is_corner: false,
+                should_emit,
+                corner_convergence: None,
+                corner_outgoing: None,
+                is_stationary_pressure_update,
             };
         }
 
@@ -487,7 +789,7 @@ impl InputStabilizer {
                 self.s2_y = apex_y;
                 self.s3_x = apex_x;
                 self.s3_y = apex_y;
-                // Update tangent to outgoing leg direction
+                // Update tangent to outgoing leg direction & advance cascade onto outgoing leg
                 let out_dx = eff_x - apex_x;
                 let out_dy = eff_y - apex_y;
                 let out_len = out_dx.hypot(out_dy);
@@ -496,8 +798,31 @@ impl InputStabilizer {
                     self.tangent_y = out_dy / out_len;
                     self.has_tangent = true;
                 }
-                self.last_out_x = apex_x;
-                self.last_out_y = apex_y;
+                let base_len_screen = Self::csp_base_length_px(level);
+                let vel_screen_per_ms = self.ema_vel_doc_per_ms * safe_zoom;
+                let vel_tighten = 1.0 / (1.0 + (vel_screen_per_ms * 0.42).powf(1.3));
+                let eff_len_doc =
+                    (base_len_screen * (0.45 + 0.55 * vel_tighten)).max(0.5) / safe_zoom;
+                let stage_len = (eff_len_doc / 3.0).max(1e-4);
+                let k_out = clamp_f64(out_len / (out_len + stage_len), 0.15, 0.92);
+                self.s1_x += (eff_x - self.s1_x) * k_out;
+                self.s1_y += (eff_y - self.s1_y) * k_out;
+                self.s2_x += (self.s1_x - self.s2_x) * k_out;
+                self.s2_y += (self.s1_y - self.s2_y) * k_out;
+                self.s3_x += (self.s2_x - self.s3_x) * k_out;
+                self.s3_y += (self.s2_y - self.s3_y) * k_out;
+                let min_emit_doc = (0.35 / safe_zoom).max(0.05);
+                let post_out_dist = (self.s3_x - apex_x).hypot(self.s3_y - apex_y);
+                let corner_outgoing = if post_out_dist >= min_emit_doc {
+                    self.last_out_x = self.s3_x;
+                    self.last_out_y = self.s3_y;
+                    Some((self.s3_x, self.s3_y))
+                } else {
+                    self.last_out_x = apex_x;
+                    self.last_out_y = apex_y;
+                    None
+                };
+                self.last_emitted_pressure = filtered_p;
                 self.last_raw_x = eff_x;
                 self.last_raw_y = eff_y;
                 self.last_timestamp_ms = timestamp_ms;
@@ -506,20 +831,27 @@ impl InputStabilizer {
                 self.recent_raw.push(RawEntry {
                     x: apex_x,
                     y: apex_y,
+                    ts_ms: (timestamp_ms - 1.0).max(0.0),
                 });
-                self.recent_raw.push(RawEntry { x: eff_x, y: eff_y });
+                self.recent_raw.push(RawEntry {
+                    x: eff_x,
+                    y: eff_y,
+                    ts_ms: timestamp_ms,
+                });
                 return StabilizedSample {
                     x: apex_x,
                     y: apex_y,
                     pressure: filtered_p,
                     tilt_x: smooth_tx,
                     tilt_y: smooth_ty,
-                    twist,
+                    twist: smooth_twist,
                     timestamp_ms,
                     velocity: self.ema_vel_doc_per_ms,
                     is_corner: true,
                     should_emit: true,
                     corner_convergence,
+                    corner_outgoing,
+                    is_stationary_pressure_update: false,
                 };
             }
         }
@@ -552,13 +884,7 @@ impl InputStabilizer {
         let stage_len = (eff_len_doc / 3.0).max(1e-4);
         let dist_to_target = (eff_x - self.s1_x).hypot(eff_y - self.s1_y);
         let ds = effective_step_doc.max(dist_to_target * 0.12);
-        // Time-based convergence floor. The distance-driven gain above tends to zero as the
-        // residual lag shrinks, so once the hand slows or stops the line used to creep toward
-        // the pen asymptotically (~400 ms at level 6) — the "rubbery" drag inkers complain
-        // about. A per-millisecond time constant guarantees a bounded settle time and makes the
-        // settle feel identical at 60 Hz mouse, 240 Hz Windows Ink, and 1 kHz WinTab rates.
-        // While the pen is still travelling (slow careful lines, tremor) the floor relaxes 2.5x so
-        // jitter smoothing is preserved; it bites fully only once the pen has actually stopped.
+        // Time-based convergence floor guarantees bounded settle time identical across polling rates.
         let motion = clamp_f64(inst_vel * safe_zoom / 0.08, 0.0, 1.0);
         let settle_tau_ms = Self::settle_tau_ms(level) * (1.0 + 1.5 * motion);
         let k_time = 1.0 - (-dt_ms / settle_tau_ms).exp();
@@ -590,14 +916,17 @@ impl InputStabilizer {
         let out_dy = self.s3_y - self.last_out_y;
         let out_dist_doc = out_dx.hypot(out_dy);
 
-        // Update smooth tangent ONLY from meaningful stabilized output motion (never from a
-        // 0.5px raw touchdown micro-step, which can point in an arbitrary quantized direction).
+        // Update smooth time-normalized tangent & angular rate ONLY from meaningful stabilized motion
         if out_dist_doc > (0.5 / safe_zoom) && self.total_travel_screen >= 3.0 {
             let nx = out_dx / out_dist_doc;
             let ny = out_dy / out_dist_doc;
             if self.has_tangent {
-                let bx = self.tangent_x * 0.55 + nx * 0.45;
-                let by = self.tangent_y * 0.55 + ny * 0.45;
+                let dot = (self.tangent_x * nx + self.tangent_y * ny).clamp(-1.0, 1.0);
+                let d_theta = dot.acos();
+                self.angular_rate_rad_per_ms +=
+                    ((d_theta / dt_ms) - self.angular_rate_rad_per_ms) * ang_alpha;
+                let bx = self.tangent_x * (1.0 - tan_alpha) + nx * tan_alpha;
+                let by = self.tangent_y * (1.0 - tan_alpha) + ny * tan_alpha;
                 let blen = bx.hypot(by);
                 if blen > 1e-5 {
                     self.tangent_x = bx / blen;
@@ -608,41 +937,60 @@ impl InputStabilizer {
                 self.tangent_y = ny;
                 self.has_tangent = true;
             }
+        } else {
+            self.angular_rate_rad_per_ms *= 1.0 - ang_alpha;
         }
 
         let min_emit_doc = (0.35 / safe_zoom).max(0.05);
-        let should_emit = out_dist_doc >= min_emit_doc;
-        if should_emit {
+        let moved = out_dist_doc >= min_emit_doc;
+        let pressure_changed =
+            !held_glitch && (filtered_p - self.last_emitted_pressure).abs() > 0.03;
+        let should_emit = moved || pressure_changed;
+        let is_stationary_pressure_update = !moved && pressure_changed;
+        if moved {
             self.last_out_x = self.s3_x;
             self.last_out_y = self.s3_y;
+        }
+        if should_emit {
+            self.last_emitted_pressure = filtered_p;
         }
 
         self.last_raw_x = eff_x;
         self.last_raw_y = eff_y;
         self.last_timestamp_ms = timestamp_ms;
         if !held_glitch {
-            self.push_raw_history(eff_x, eff_y);
+            self.push_raw_history(eff_x, eff_y, timestamp_ms);
         }
 
         StabilizedSample {
-            x: self.s3_x,
-            y: self.s3_y,
+            x: if is_stationary_pressure_update {
+                self.last_out_x
+            } else {
+                self.s3_x
+            },
+            y: if is_stationary_pressure_update {
+                self.last_out_y
+            } else {
+                self.s3_y
+            },
             pressure: filtered_p,
             tilt_x: smooth_tx,
             tilt_y: smooth_ty,
-            twist,
+            twist: smooth_twist,
             timestamp_ms,
             velocity: self.ema_vel_doc_per_ms,
             is_corner: false,
             should_emit,
             corner_convergence: None,
+            corner_outgoing: None,
+            is_stationary_pressure_update,
         }
     }
 
     /// Returns the full-tail catch-up target when the pen lifts, converging the lagged
     /// stabilized tip smoothly all the way to the exact final raw stylus coordinate.
     pub fn get_catch_up_target(&self) -> Option<(f64, f64, f64)> {
-        if !self.initialized {
+        if !self.initialized || self.mode == StabilizerMode::PullString {
             return None;
         }
         let dx = self.last_raw_x - self.last_out_x;
@@ -657,7 +1005,8 @@ impl InputStabilizer {
     /// Generates curvature-preserving cubic Bézier catch-up samples from `last_out` (`s3`)
     /// through the cascade state `(s2, s1)` to `last_raw` on pen-up.
     /// Guarantees C1 tangent continuity at `last_out`, zero overshoot (convex hull property),
-    /// and exact convergence onto the final lift coordinate without straight-chord corner cutting.
+    /// smooth pressure tapering toward `last_raw_pressure` (no clubbed stroke ends), and
+    /// honest motion timestamps that never mask a pre-lift dwell pause.
     pub fn flush_catch_up(&mut self, final_timestamp_ms: f64) -> Vec<StabilizedSample> {
         let Some((tx, ty, dist)) = self.get_catch_up_target() else {
             return Vec::new();
@@ -673,7 +1022,15 @@ impl InputStabilizer {
         let p2x = self.s1_x;
         let p2y = self.s1_y;
         let start_t = self.last_timestamp_ms;
-        let dt_total = (final_timestamp_ms - start_t).max(1.0);
+        // Never advance catch-up timestamps past a genuine dwell pause (> 32 ms since last motion)
+        let end_t = if final_timestamp_ms - self.last_motion_ts_ms > 32.0 {
+            self.last_motion_ts_ms.max(start_t)
+        } else {
+            final_timestamp_ms.max(start_t)
+        };
+        let dt_total = (end_t - start_t).max(0.0);
+        let p_start = self.last_pressure;
+        let p_end = self.last_raw_pressure;
 
         for i in 1..=steps {
             let u = i as f64 / steps as f64;
@@ -684,10 +1041,11 @@ impl InputStabilizer {
             let b3 = u * u * u;
             let x = b0 * p0x + b1 * p1x + b2 * p2x + b3 * tx;
             let y = b0 * p0y + b1 * p1y + b2 * p2y + b3 * ty;
+            let p_u = (p_start + (p_end - p_start) * (u as f32)).clamp(0.0, 1.0);
             out.push(StabilizedSample {
                 x,
                 y,
-                pressure: self.last_pressure,
+                pressure: p_u,
                 tilt_x: self.last_tilt_x,
                 tilt_y: self.last_tilt_y,
                 twist: self.last_twist,
@@ -696,6 +1054,8 @@ impl InputStabilizer {
                 is_corner: false,
                 should_emit: true,
                 corner_convergence: None,
+                corner_outgoing: None,
+                is_stationary_pressure_update: false,
             });
         }
 
@@ -707,11 +1067,13 @@ impl InputStabilizer {
         self.s3_y = ty;
         self.last_out_x = tx;
         self.last_out_y = ty;
+        self.last_pressure = p_end;
+        self.last_emitted_pressure = p_end;
         out
     }
 
-    fn push_raw_history(&mut self, x: f64, y: f64) {
-        self.recent_raw.push(RawEntry { x, y });
+    fn push_raw_history(&mut self, x: f64, y: f64, ts_ms: f64) {
+        self.recent_raw.push(RawEntry { x, y, ts_ms });
         if self.recent_raw.len() > 14 {
             self.recent_raw.remove(0);
         }
@@ -861,10 +1223,12 @@ pub fn apply_csp_post_correction(points: &[StrokePoint], level: u8) -> Vec<Strok
             let avg_x = 0.25 * cur[i - 1].x + 0.5 * cur[i].x + 0.25 * cur[i + 1].x;
             let avg_y = 0.25 * cur[i - 1].y + 0.5 * cur[i].y + 0.25 * cur[i + 1].y;
             let avg_p = 0.25 * cur[i - 1].pressure + 0.5 * cur[i].pressure + 0.25 * cur[i + 1].pressure;
+            let avg_w = 0.25 * cur[i - 1].width + 0.5 * cur[i].width + 0.25 * cur[i + 1].width;
             next[i] = cur[i];
             next[i].x = cur[i].x + (avg_x - cur[i].x) * weight;
             next[i].y = cur[i].y + (avg_y - cur[i].y) * weight;
             next[i].pressure = cur[i].pressure + (avg_p - cur[i].pressure) * (weight as f32 * 0.5);
+            next[i].width = cur[i].width + (avg_w - cur[i].width) * (weight as f32 * 0.5);
         }
         std::mem::swap(&mut cur, &mut next);
     }

@@ -43,6 +43,8 @@ mod brush_parity_dx12_tests;
 mod audit_regression_tests;
 #[cfg(test)]
 mod brush_feel_tests;
+#[cfg(test)]
+mod wave2b_tests;
 
 pub use camera::{
     clamp_zoom, compute_smooth_rotation_delta, doc_to_viewport_css, viewport_css_to_doc,
@@ -84,15 +86,17 @@ pub use brush::{
 pub use stroke::{
     CommittedStrokePoint, CompiledCurveLut, CspTaperSettings, DabInstance, GlobalPressureCurve,
     InputStabilizer, NativeStrokePipeline, PerspectiveMode, PerspectiveRulerConfig,
-    SplineGenerator, StraightRulerConfig, StrokeDabGenerator, StrokePoint, TaperEngine,
+    SplineGenerator, StabilizerMode, StraightRulerConfig, StrokeDabGenerator, StrokePoint,
+    SymmetryBranch, SymmetryMode, SymmetryRulerConfig, TaperEngine, TransformedSymmetryPoint,
 };
 pub use tiles::{
     CowTileDelta, RectI32, SparseLayerGrid, TileCoord, TileData, TileFormat, TileKey, TileKind,
     TileStorage, TILE_PIXELS, TILE_SIZE,
 };
 pub use types::{
-    BrushParams, CameraState, CursorConfig, EngineCommand, EngineDiagnostics, EngineEvent,
-    InteractionPolicy, NativeInputSample, NativeNavEvent, NativeNavGesture, NativeToolKind,
+    BrushParams, CameraState, CursorConfig, CursorProConfig, CursorRotationSource, CursorShape,
+    EngineCommand, EngineDiagnostics, EngineEvent, InteractionPolicy, ModifierAction,
+    ModifierKeyBindings, NativeInputSample, NativeNavEvent, NativeNavGesture, NativeToolKind,
     ScratchpadStrokeInput, ScratchpadStrokePoint, SurfaceTarget, ThumbnailUpdate, UiRect,
     ViewportRect, WheelNavMode,
 };

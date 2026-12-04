@@ -74,9 +74,6 @@ export const JA_LAYERS: TranslationDictionary = {
   'filterName::unsharp mask': 'アンシャープマスク',
   'filterName::film grain': 'フィルム粒子',
 
-  'mangaEffect::saturated': '集中線',
-  'mangaEffect::stream': '流線',
-
   'expressionColor::color': 'カラー',
   'expressionColor::gray': 'グレー',
   'expressionColor::monochrome': 'モノクロ',
@@ -101,10 +98,6 @@ export const JA_LAYERS: TranslationDictionary = {
   'liquifyMode::Twirl-cw': '右回転',
   'liquifyMode::Twirl-ccw': '左回転',
   'liquifyMode::Reconstruct': '復元',
-
-  'vectorEditMode::pinch': '線つまみ',
-  'vectorEditMode::width': '線幅修正',
-  'vectorEditMode::simplify': '線の単純化',
 
   // =========================================================================
   // RightSidebar (Layers & History Panel)
@@ -148,7 +141,6 @@ export const JA_LAYERS: TranslationDictionary = {
   'All Kinds': 'すべての種類',
   'Raster Layers': 'ラスターレイヤー',
   'Folders': 'フォルダー',
-  'Text / Balloons': 'テキスト／フキダシ',
   'Adjustments': '色調補正',
   'Screentone': 'トーン',
   'Masked': 'マスク付き',
@@ -164,7 +156,6 @@ export const JA_LAYERS: TranslationDictionary = {
   'Color Label: {name}': 'カラーラベル: {name}',
   'Clipped to layer below': '下のレイヤーでクリッピング中',
   'Non-destructive Text Layer (Double-click to edit)': 'テキストレイヤー（ダブルクリックで編集）',
-  'Non-destructive Speech Balloon (Double-click to edit)': 'フキダシレイヤー（ダブルクリックで編集）',
   'Layer Mask': 'レイヤーマスク',
   'Alpha Locked': '透明ピクセルをロック中',
   'Locked by {owner}': '{owner} がロック中',
@@ -211,7 +202,6 @@ export const JA_LAYERS: TranslationDictionary = {
   'Delete Mask': 'マスクを削除',
   'Edit Adjustment...': '色調補正を編集...',
   'Edit Text...': 'テキストを編集...',
-  'Edit Speech Balloon...': 'フキダシを編集...',
   'Rasterize Layer': 'レイヤーをラスタライズ',
   'Layer Styles...': 'レイヤースタイル...',
   'Merge Folder': 'フォルダーを結合',
@@ -509,8 +499,6 @@ export const JA_LAYERS: TranslationDictionary = {
   'Selected layer is empty. Draw or open an image first.': '選択中のレイヤーが空です。描画するか画像を開いてください。',
   'Applied {label}': '{label}を適用しました',
   'Inverted colors (Reverse Gradient)': '色を反転しました（階調の反転）',
-  'Manga Effect ({type})': '効果線（{type}）',
-  'Applied manga {type} lines': '効果線（{type}）を適用しました',
   'Added 3D layer "{name}".': '3Dレイヤー「{name}」を追加しました。',
   'Screentone ({density}%)': 'スクリーントーン ({density}%)',
   'Created Screentone Layer ({density}%)': 'トーンレイヤー（{density}%）を作成しました',
@@ -590,7 +578,7 @@ export const JA_LAYERS: TranslationDictionary = {
   'Erase Fill': '透明色で塗りつぶし',
   'Bucket Fill': '塗りつぶし',
   'Fill failed': '塗りつぶしに失敗しました',
-  'Click a Text or Speech Balloon layer to edit': '編集するテキストまたはフキダシをクリックしてください',
+  'Click a Text layer to edit': '編集するテキストをクリックしてください',
   'Shape: {name}': '図形: {name}',
   'Liquify ({count} layers): {mode}': 'ゆがみ（{count}レイヤー）: {mode}',
   'Liquify: {mode}': 'ゆがみ: {mode}',
@@ -638,9 +626,6 @@ export const JA_LAYERS: TranslationDictionary = {
   'Vector Eraser': 'ベクター消しゴム',
   'Vector Pencil': 'ベクター鉛筆',
   'Vector Pen': 'ベクターペン',
-  'Select a Vector Layer to use Correct Line tools':
-    '線修正ツールを使うにはベクターレイヤーを選択してください',
-  'Correct Line ({mode})': '線修正（{mode}）',
 
   // History & Layer CRUD / Clipboard / Masks / Special Layers
   'New Document': '新規ドキュメント',
@@ -683,16 +668,12 @@ export const JA_LAYERS: TranslationDictionary = {
   'Color Balance {n}': 'カラーバランス {n}',
   'Vector {n}': 'ベクター {n}',
   'Text {n}': 'テキスト {n}',
-  'Balloon {n}': 'フキダシ {n}',
   'Adjustment {n}': '色調補正 {n}',
   'Add {name}': '{name}を追加',
   'Update Adjustment': '色調補正を更新',
   'Layer Styles': 'レイヤースタイル',
   'Edit Text Layer': 'テキストレイヤーを編集',
   'Add Text Layer': 'テキストレイヤーを追加',
-  'Balloon: {text}': 'フキダシ: {text}',
-  'Edit Speech Balloon': 'フキダシを編集',
-  'Add Speech Balloon': 'フキダシを追加',
   'Frame {n}': 'コマ枠 {n}',
   'Panel Layer': 'コマ内レイヤー',
   '{name} B': '{name} B',

@@ -10,8 +10,8 @@ use crate::brush::{
     StrokeDabEmitter,
 };
 use crate::compositor::{
-    CompositorDisplayConfig, DocBounds, FlattenOptions, LiveGpuStrokeOverlay, ScissorRect,
-    StackCacheStats, WgpuCompositor,
+    CompositorDisplayConfig, DocBounds, FlattenOptions, InStackOverlays, LiveGpuStrokeOverlay,
+    ScissorRect, StackCacheStats, WgpuCompositor,
 };
 use crate::document::{CanvasColorMode, CanvasDimensions, Document, LayerNode};
 use crate::memory::{
@@ -35,7 +35,7 @@ use bytemuck::{Pod, Zeroable};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 #[repr(C)]
@@ -69,7 +69,158 @@ struct CursorUniforms {
     dpr: f32,
     is_square: u32,
     visible: u32,
-    _pad: [u32; 2],
+    use_shape: u32,
+    pro_flags: u32,
+    flip: [f32; 2],
+    shape_content_scale: [f32; 2],
+    tether_anchor_phys: [f32; 2],
+    pro_params: [f32; 2],
+}
+
+/// Optional pro GPU brush-cursor visual features (backward-compatible defaults).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CursorProOptions {
+    /// Show a crisp 1px dual-tone center dot when cursor radius >= `center_dot_min_radius_css`.
+    pub show_center_dot: bool,
+    /// Show a compact 1px dual-tone center crosshair instead of a single dot.
+    pub show_crosshair: bool,
+    /// Show a radial direction tick on circular/elliptical cursors (`None` = auto when rotating).
+    pub show_direction_tick: Option<bool>,
+    /// Minimum radius in CSS px before showing center dot/crosshair (keeps 2px–15px nibs hollow).
+    pub center_dot_min_radius_css: f32,
+}
+
+impl Default for CursorProOptions {
+    fn default() -> Self {
+        Self {
+            show_center_dot: false,
+            show_crosshair: false,
+            show_direction_tick: None,
+            center_dot_min_radius_css: 8.0,
+        }
+    }
+}
+
+/// Uploaded brush-tip silhouette SDF for the GPU cursor.
+struct CursorShapeGpu {
+    _texture: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+    content_scale: [f32; 2],
+}
+
+/// Creates a filterable `R16Float` signed-distance texture for the GPU brush cursor.
+fn create_cursor_sdf_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    width: u32,
+    height: u32,
+    distances: &[f32],
+) -> wgpu::Texture {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("ink-cursor-shape-sdf"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R16Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let texels: Vec<u16> = distances
+        .iter()
+        .map(|&d| half::f16::from_f32(d).to_bits())
+        .collect();
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        bytemuck::cast_slice(&texels),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(width * 2),
+            rows_per_image: Some(height),
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    texture
+}
+
+fn create_cursor_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    uniforms: &wgpu::Buffer,
+    shape_texture: &wgpu::Texture,
+    sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+    let view = shape_texture.create_view(&wgpu::TextureViewDescriptor::default());
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("ink-cursor-bg"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniforms.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    })
+}
+
+/// Cursor silhouette extent in CSS px for a brush of `diam_css`, matching Wave 1's
+/// `compute_tip_stamp_dimensions` (tip aspect + `0.05..=20.0` thickness, longest side = brush size).
+pub(crate) fn cursor_extent_css(cfg: &CursorConfig, diam_css: f32) -> (f32, f32) {
+    let thick = cfg.thickness_ratio.clamp(0.05, 20.0);
+    let aspect = if cfg.use_tip_shape && cfg.tip_aspect.is_finite() {
+        cfg.tip_aspect.clamp(0.02, 50.0)
+    } else {
+        1.0
+    };
+    let (raw_w, raw_h) = if cfg.thickness_vertical {
+        (thick, aspect)
+    } else {
+        (1.0, aspect * thick)
+    };
+    let max_raw = raw_w.max(raw_h).max(1e-4);
+    (diam_css * raw_w / max_raw, diam_css * raw_h / max_raw)
+}
+
+/// Computes the screen-space cursor rotation in radians matching `dynamics.rs` dab orientation
+/// under camera rotation, horizontal/vertical flips, and stylus tilt (`atan2(ty, tx)`).
+pub(crate) fn compute_cursor_total_angle_rad(
+    cursor_cfg: &CursorConfig,
+    camera: &CameraState,
+    dynamic_angle_deg: f32,
+) -> f32 {
+    let flip_sign = if camera.flip_x ^ camera.flip_y { -1.0 } else { 1.0 };
+    let dynamic = match cursor_cfg.rotation_source {
+        crate::types::CursorRotationSource::None => 0.0,
+        // `engine.rs` computes tilt azimuth as `tx.atan2(-ty)` (+90° ahead of `dynamics.rs`
+        // `compute_tilt_azimuth_rad` = `ty.atan2(tx)`). Subtract 90° so the cursor silhouette
+        // matches stamped brush dabs 1:1 across rotated & flipped canvases!
+        crate::types::CursorRotationSource::Tilt => dynamic_angle_deg - 90.0,
+        crate::types::CursorRotationSource::Direction
+        | crate::types::CursorRotationSource::Twist => dynamic_angle_deg,
+    };
+    let tip_angle = cursor_cfg.tip_angle_deg + cursor_cfg.orientation_offset_deg + dynamic;
+    (camera.rotation + flip_sign * tip_angle).to_radians()
 }
 
 pub enum RenderOutcome {
@@ -118,6 +269,7 @@ pub struct GpuRenderer {
     adapter: wgpu::Adapter,
     device: wgpu::Device,
     device_error_flag: Arc<AtomicBool>,
+    validation_error_count: Arc<AtomicU64>,
     queue: wgpu::Queue,
     output: OutputTarget,
 
@@ -149,6 +301,15 @@ pub struct GpuRenderer {
     cursor_uniform_buf: wgpu::Buffer,
     cursor_bind_group: wgpu::BindGroup,
     cursor_pipeline: wgpu::RenderPipeline,
+    cursor_bgl: wgpu::BindGroupLayout,
+    cursor_sampler: wgpu::Sampler,
+    cursor_shape: Option<CursorShapeGpu>,
+    /// Live cursor rotation (canvas-space degrees) driven by stroke direction / tilt / twist.
+    cursor_dynamic_angle_deg: f32,
+    /// Pro cursor display options (center dot, crosshair, direction tick).
+    cursor_pro_options: CursorProOptions,
+    /// Optional Pull-String / Lazy-Mouse tether anchor in viewport-local physical pixels.
+    cursor_tether_anchor_phys: Option<(f32, f32)>,
 
     // Phase 2: L1 GPU VRAM Rgba16Float tile atlas pool + compute mipmap pyramid
     tile_pool: GpuTilePool,
@@ -217,21 +378,40 @@ impl GpuRenderer {
             adapter_info.name.clone()
         };
 
+        let adapter_limits = adapter.limits();
+        let mut required_limits = wgpu::Limits::default().using_resolution(adapter_limits.clone());
+        // `using_resolution` only copies 1D/2D/3D texture dimensions and leaves
+        // `max_texture_array_layers` at the WebGPU default (256), artificially capping
+        // `GpuTilePool` at 256 slots (128 MB) instead of the adapter's hardware limit (2048 on DX12).
+        required_limits.max_texture_array_layers = adapter_limits.max_texture_array_layers;
+
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("ink-engine-dx12-device"),
             required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+            required_limits,
             memory_hints: wgpu::MemoryHints::Performance,
             ..Default::default()
         }))
         .map_err(|e| format!("Failed to create DX12 wgpu device: {e}"))?;
 
         let device_error_flag = Arc::new(AtomicBool::new(false));
+        let validation_error_count = Arc::new(AtomicU64::new(0));
         {
             let flag = Arc::clone(&device_error_flag);
+            let val_count = Arc::clone(&validation_error_count);
             device.on_uncaptured_error(Arc::new(move |err| {
-                eprintln!("[ink-engine] Uncaptured wgpu device error: {err}");
-                flag.store(true, Ordering::Release);
+                // Separate non-fatal Validation errors from fatal DeviceLost / OutOfMemory errors
+                // so a shader/binding validation issue logs cleanly without triggering infinite
+                // device-rebuild recovery loops!
+                if matches!(err, wgpu::Error::Validation { .. }) {
+                    val_count.fetch_add(1, Ordering::Relaxed);
+                    eprintln!(
+                        "[ink-engine] Non-fatal wgpu validation error (device retained): {err}"
+                    );
+                } else {
+                    eprintln!("[ink-engine] Fatal wgpu device error (triggering recovery): {err}");
+                    flag.store(true, Ordering::Release);
+                }
             }));
         }
 
@@ -547,25 +727,47 @@ impl GpuRenderer {
         });
         let cursor_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ink-cursor-bgl"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
         });
-        let cursor_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("ink-cursor-bg"),
-            layout: &cursor_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: cursor_uniform_buf.as_entire_binding(),
-            }],
+        let cursor_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("ink-cursor-shape-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
         });
+        // 1x1 "far outside" placeholder so the ellipse/square cursor binds a valid texture.
+        let cursor_placeholder = create_cursor_sdf_texture(&device, &queue, 1, 1, &[64.0]);
+        let cursor_bind_group =
+            create_cursor_bind_group(&device, &cursor_bgl, &cursor_uniform_buf, &cursor_placeholder, &cursor_sampler);
         let cursor_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ink-cursor-shader"),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(CURSOR_SHADER_WGSL)),
@@ -601,26 +803,36 @@ impl GpuRenderer {
             cache: None,
         });
 
-        let tile_pool = GpuTilePool::new(&device, vram_budget_bytes);
-
         let (init_w, init_h) = match &output {
             OutputTarget::Headless { width, height, .. } => (*width, *height),
             OutputTarget::Surface { .. } => (1, 1),
         };
         let compositor = WgpuCompositor::new(&device, &queue, surface_format, init_w, init_h);
+        // Account for compositor targets/caches inside `vram_budget_bytes` while always preserving
+        // a healthy floor (>= 50% of budget and >= 16 tile slots) for the tile atlas!
+        let compositor_vram = compositor.total_compositor_vram_bytes();
+        let tile_pool_budget = vram_budget_bytes
+            .saturating_sub(compositor_vram)
+            .max((vram_budget_bytes / 2).max(16 * 512 * 1024));
+        let tile_pool = GpuTilePool::new(&device, tile_pool_budget);
         let brush_engine = GpuBrushEngine::new(&device, &queue);
         let selection_overlay = GpuSelectionOverlay::new(&device, surface_format);
         let ants_start_instant = std::time::Instant::now();
         let liquify_engine = GpuLiquifyEngine::new(&device);
-        let transform_engine = GpuTransformEngine::new(&device, surface_format);
-        let tool_preview = GpuToolPreviewOverlay::new(&device, surface_format);
-        let remote_drafts = RemotePeerDraftManager::new(&device, surface_format);
+        // Route interactive Transform, Tool Preview, and Multiplayer Remote Drafts through
+        // `WgpuCompositor`'s in-stack `Rgba16Float` compositing pass so upper layers, blend modes,
+        // clipping masks, adjustment layers, Value Check, CMYK Soft Proof, Pixel Grid, and Bayer
+        // dithering apply identically!
+        let transform_engine = GpuTransformEngine::new(&device, wgpu::TextureFormat::Rgba16Float);
+        let tool_preview = GpuToolPreviewOverlay::new(&device, wgpu::TextureFormat::Rgba16Float);
+        let remote_drafts = RemotePeerDraftManager::new(&device, wgpu::TextureFormat::Rgba16Float);
 
         let renderer = Self {
             instance,
             adapter,
             device,
             device_error_flag,
+            validation_error_count,
             queue,
             output,
             adapter_name,
@@ -643,6 +855,12 @@ impl GpuRenderer {
             cursor_uniform_buf,
             cursor_bind_group,
             cursor_pipeline,
+            cursor_bgl,
+            cursor_sampler,
+            cursor_shape: None,
+            cursor_dynamic_angle_deg: 0.0,
+            cursor_pro_options: CursorProOptions::default(),
+            cursor_tether_anchor_phys: None,
             tile_pool,
             vram_budget_bytes,
             compositor,
@@ -831,7 +1049,56 @@ impl GpuRenderer {
     }
 
     pub fn gpu_pool_stats(&self) -> GpuPoolStats {
-        self.tile_pool.stats()
+        let mut stats = self.tile_pool.stats();
+        let comp_bytes = self.compositor.total_compositor_vram_bytes();
+        let stroke_bytes = self.brush_engine.stroke_pools_vram_bytes();
+        stats.used_bytes = stats
+            .used_bytes
+            .saturating_add(comp_bytes)
+            .saturating_add(stroke_bytes);
+        stats.capacity_bytes = self
+            .vram_budget_bytes
+            .max(stats.capacity_bytes.saturating_add(comp_bytes));
+        stats
+    }
+
+    /// Total estimated VRAM bytes currently allocated across tile pool, compositor targets/caches,
+    /// and brush / natural-paint working pools.
+    pub fn total_allocated_vram_bytes(&self) -> u64 {
+        self.gpu_pool_stats().used_bytes
+    }
+
+    pub fn compositor_vram_bytes(&self) -> u64 {
+        self.compositor.total_compositor_vram_bytes()
+    }
+
+    pub fn color_atlas_evictions(&self) -> u64 {
+        self.tile_pool.color_atlas_evictions()
+    }
+
+    pub fn color_atlas_grows(&self) -> u64 {
+        self.tile_pool.color_atlas_grows()
+    }
+
+    pub fn validation_error_count(&self) -> u64 {
+        self.validation_error_count.load(Ordering::Relaxed)
+    }
+
+    pub fn live_merge_bg_cache_stats(&self) -> (u64, u64) {
+        self.compositor.live_merge_bg_cache_stats()
+    }
+
+    pub fn tree_cache_stats(&self) -> (u64, u64) {
+        self.compositor.tree_cache_stats()
+    }
+
+    /// Returns true if an active selection needs an idle marching-ants tick (~18 Hz) at `now_ms`.
+    pub fn should_redraw_marching_ants_idle(&self, now_ms: f64) -> bool {
+        self.selection_overlay.should_redraw_ants_idle(now_ms)
+    }
+
+    pub fn mark_marching_ants_rendered(&mut self, now_ms: f64) {
+        self.selection_overlay.mark_ants_rendered(now_ms);
     }
 
     pub fn last_composite_scissor(&self) -> Option<ScissorRect> {
@@ -854,7 +1121,11 @@ impl GpuRenderer {
         let clamped = budget_bytes.max(16 * 512 * 1024);
         if clamped != self.vram_budget_bytes {
             self.vram_budget_bytes = clamped;
-            self.tile_pool = GpuTilePool::new(&self.device, clamped);
+            let comp_vram = self.compositor.total_compositor_vram_bytes();
+            let pool_budget = clamped
+                .saturating_sub(comp_vram)
+                .max((clamped / 2).max(16 * 512 * 1024));
+            self.tile_pool = GpuTilePool::new(&self.device, pool_budget);
             self.compositor.invalidate_all_caches();
         }
     }
@@ -862,6 +1133,134 @@ impl GpuRenderer {
     pub fn flush_gpu_pool(&mut self) {
         self.tile_pool.flush_all();
         self.compositor.invalidate_all_caches();
+        self.brush_engine.shrink_pools_if_oversized(&self.device, true);
+    }
+
+    /// Uploads (or clears) the brush-tip silhouette SDF the GPU cursor draws when
+    /// `CursorConfig::use_tip_shape` is set.
+    pub fn set_cursor_shape(&mut self, shape: Option<&crate::types::CursorShape>) {
+        let Some(shape) = shape else {
+            self.cursor_shape = None;
+            return;
+        };
+        let (w, h) = (shape.width, shape.height);
+        if w == 0 || h == 0 || w > 1024 || h > 1024 || shape.sdf.len() != (w * h) as usize {
+            self.cursor_shape = None;
+            return;
+        }
+        let distances: Vec<f32> = shape.sdf.iter().map(|&q| q as f32 / 16.0).collect();
+        let texture = create_cursor_sdf_texture(&self.device, &self.queue, w, h, &distances);
+        let bind_group = create_cursor_bind_group(
+            &self.device,
+            &self.cursor_bgl,
+            &self.cursor_uniform_buf,
+            &texture,
+            &self.cursor_sampler,
+        );
+        let sanitize = |v: f32| if v.is_finite() { v.clamp(0.05, 1.0) } else { 1.0 };
+        self.cursor_shape = Some(CursorShapeGpu {
+            _texture: texture,
+            bind_group,
+            content_scale: [sanitize(shape.content_scale[0]), sanitize(shape.content_scale[1])],
+        });
+    }
+
+    /// Sets the live cursor rotation (canvas-space degrees) tracked from pointer input.
+    pub fn set_cursor_dynamic_angle(&mut self, angle_deg: f32) {
+        self.cursor_dynamic_angle_deg = if angle_deg.is_finite() { angle_deg } else { 0.0 };
+    }
+
+    /// Configures optional pro GPU cursor features (center dot, crosshair, direction tick).
+    pub fn set_cursor_pro_options(&mut self, options: CursorProOptions) {
+        self.cursor_pro_options = options;
+    }
+
+    pub fn cursor_pro_options(&self) -> CursorProOptions {
+        self.cursor_pro_options
+    }
+
+    /// Sets or clears the Pull-String / Lazy-Mouse tether anchor point (viewport-local physical px).
+    pub fn set_cursor_tether(&mut self, anchor_local_phys: Option<(f32, f32)>) {
+        self.cursor_tether_anchor_phys = anchor_local_phys
+            .filter(|(x, y)| x.is_finite() && y.is_finite());
+    }
+
+    pub fn cursor_tether(&self) -> Option<(f32, f32)> {
+        self.cursor_tether_anchor_phys
+    }
+
+    /// Builds the cursor uniform block and returns the bind group the cursor pass should use.
+    fn prepare_cursor_uniforms(
+        &self,
+        cursor_cfg: &CursorConfig,
+        camera: &CameraState,
+        vp_size_phys: [f32; 2],
+        center_phys: (f32, f32),
+        dpr: f32,
+        visible: bool,
+    ) -> &wgpu::BindGroup {
+        let shape = self
+            .cursor_shape
+            .as_ref()
+            .filter(|_| cursor_cfg.use_tip_shape && !cursor_cfg.is_square);
+        let safe_dpr = dpr.max(1.0);
+        let diam_css = (cursor_cfg.size * camera.zoom.max(0.01)).max(2.0);
+        let shape_cfg = CursorConfig {
+            use_tip_shape: shape.is_some(),
+            ..*cursor_cfg
+        };
+        let (w_css, h_css) = cursor_extent_css(&shape_cfg, diam_css);
+        let total_angle_rad =
+            compute_cursor_total_angle_rad(cursor_cfg, camera, self.cursor_dynamic_angle_deg);
+
+        let mut pro_flags = 0u32;
+        if self.cursor_pro_options.show_center_dot {
+            pro_flags |= 1u32;
+        }
+        if self.cursor_pro_options.show_crosshair {
+            pro_flags |= 2u32;
+        }
+        let show_tick = self.cursor_pro_options.show_direction_tick.unwrap_or(
+            cursor_cfg.rotation_source != crate::types::CursorRotationSource::None
+                && !cursor_cfg.is_square,
+        );
+        if show_tick {
+            pro_flags |= 4u32;
+        }
+        let tether_anchor = if let Some((tx, ty)) = self.cursor_tether_anchor_phys {
+            pro_flags |= 8u32;
+            [tx, ty]
+        } else {
+            [center_phys.0, center_phys.1]
+        };
+
+        let uniforms = CursorUniforms {
+            viewport_size_phys: vp_size_phys,
+            center_phys: [center_phys.0, center_phys.1],
+            half_extents_phys: [
+                (w_css * 0.5 * safe_dpr).max(1.0),
+                (h_css * 0.5 * safe_dpr).max(1.0),
+            ],
+            angle_rad: total_angle_rad,
+            dpr: safe_dpr,
+            is_square: u32::from(cursor_cfg.is_square),
+            visible: u32::from(visible),
+            use_shape: u32::from(shape.is_some()),
+            pro_flags,
+            flip: [
+                if camera.flip_x { -1.0 } else { 1.0 },
+                if camera.flip_y { -1.0 } else { 1.0 },
+            ],
+            shape_content_scale: shape.map_or([1.0, 1.0], |s| s.content_scale),
+            tether_anchor_phys: tether_anchor,
+            pro_params: [
+                self.cursor_pro_options.center_dot_min_radius_css.max(4.0) * safe_dpr,
+                4.5 * safe_dpr,
+            ],
+        };
+        self.queue
+            .write_buffer(&self.cursor_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+        shape.map_or(&self.cursor_bind_group, |s| &s.bind_group)
     }
 
     pub fn compositor(&self) -> &WgpuCompositor {
@@ -870,6 +1269,10 @@ impl GpuRenderer {
 
     pub fn compositor_mut(&mut self) -> &mut WgpuCompositor {
         &mut self.compositor
+    }
+
+    pub fn set_camera_navigating(&mut self, active: bool) {
+        self.compositor.set_camera_navigating(active);
     }
 
     pub fn stack_cache_stats(&self) -> StackCacheStats {
@@ -888,6 +1291,8 @@ impl GpuRenderer {
         self.compositor.clear_live_stroke();
         self.brush_engine.set_selection_brush_stroke(false);
         self.brush_engine.clear_stroke();
+        self.brush_engine
+            .shrink_pools_if_oversized(&self.device, false);
     }
 
     pub fn brush_engine(&self) -> &GpuBrushEngine {
@@ -979,7 +1384,7 @@ impl GpuRenderer {
         mono_layer: bool,
     ) -> Result<CommittedTileBatch, String> {
         self.tile_pool.begin_frame();
-        self.brush_engine.commit_to_layer_pool(
+        let res = self.brush_engine.commit_to_layer_pool(
             &self.device,
             &self.queue,
             &mut self.tile_pool,
@@ -989,7 +1394,10 @@ impl GpuRenderer {
             scratch,
             alpha_locked,
             mono_layer,
-        )
+        );
+        self.brush_engine
+            .shrink_pools_if_oversized(&self.device, false);
+        res
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1006,7 +1414,7 @@ impl GpuRenderer {
         self.tile_pool.begin_frame();
         self.selection_overlay
             .sync_from_mask(&self.device, &self.queue, selection);
-        self.brush_engine.commit_to_layer_pool_with_selection(
+        let res = self.brush_engine.commit_to_layer_pool_with_selection(
             &self.device,
             &self.queue,
             &mut self.tile_pool,
@@ -1017,7 +1425,10 @@ impl GpuRenderer {
             alpha_locked,
             mono_layer,
             Some(&self.selection_overlay),
-        )
+        );
+        self.brush_engine
+            .shrink_pools_if_oversized(&self.device, false);
+        res
     }
 
     pub fn readback_stroke_alpha_tiles(&mut self) -> Result<Vec<(TileCoord, Vec<u8>)>, String> {
@@ -1312,8 +1723,11 @@ impl GpuRenderer {
         &mut self,
     ) -> Result<CommittedNaturalPaintBatch, String> {
         self.tile_pool.begin_frame();
+        let res = self.brush_engine
+            .commit_natural_paint_to_layer(&self.device, &self.queue, &mut self.tile_pool);
         self.brush_engine
-            .commit_natural_paint_to_layer(&self.device, &self.queue, &mut self.tile_pool)
+            .shrink_pools_if_oversized(&self.device, false);
+        res
     }
 
     pub fn clean_dirty_brush(&mut self, preset_key: Option<&str>) {
@@ -1380,7 +1794,74 @@ impl GpuRenderer {
         let layer_id = doc.layers[0].meta.id.clone();
         doc.active_layer_id = Some(layer_id.clone());
 
-        // Generate smooth pressure-tapered S-curve points across the preview strip
+        // Pure blenders (smudge / chalk blender / tortillon / sfumato mop with amountOfPaint < 0.08)
+        // carry little or no fresh paint of their own, so stroking an empty transparent layer yields
+        // blank alpha. Seed a clean two-tone tapered pigment ribbon across the card center first so
+        // the S-curve visibly demonstrates the brush's exact smear, Gaussian soften, or chalk tooth!
+        let is_pure_blender = (preview_brush.is_color_mixing_stamp_brush()
+            && preview_brush.amount_of_paint < 0.08)
+            || (preview_brush.is_natural_paint_brush()
+                && (preview_brush.mixing_mode == crate::brush::NaturalMixingMode::Smear
+                    || preview_brush.amount_of_paint < 0.08));
+        if is_pure_blender {
+            let mut swab = vec![0u8; (w as usize) * (h as usize) * 4];
+            let pad_swab_x = (w as f32 * 0.12).max(8.0);
+            let span_swab_x = (w as f32 - pad_swab_x * 2.0).max(8.0);
+            let mid_swab_y = h as f32 * 0.5;
+            let wave_amp = (h as f32 * 0.14).max(2.0);
+            let sigma_y = (h as f32 * 0.20).max(3.5);
+            let smooth01 = |e0: f32, e1: f32, x: f32| -> f32 {
+                let t = ((x - e0) / (e1 - e0).max(1e-5)).clamp(0.0, 1.0);
+                t * t * (3.0 - 2.0 * t)
+            };
+            for py in 0..h {
+                let fy = py as f32 + 0.5;
+                for px in 0..w {
+                    let fx = px as f32 + 0.5;
+                    let u = (fx - pad_swab_x) / span_swab_x;
+                    if u <= -0.04 || u >= 1.04 {
+                        continue;
+                    }
+                    // Soft organic tapered cloud counter-waving across the blender S-curve
+                    // (zero boxy horizontal bar edges!)
+                    let cy = mid_swab_y + (u * std::f32::consts::TAU).sin() * wave_amp;
+                    let dy = (fy - cy) / sigma_y;
+                    let vy = (-dy * dy * 1.15).exp();
+                    let vx = smooth01(0.0, 0.22, u) * (1.0 - smooth01(0.78, 1.0, u));
+                    let a = (vx * vy * 0.90).clamp(0.0, 1.0);
+                    if a <= 0.008 {
+                        continue;
+                    }
+                    // High-contrast two-tone pigment seam (warm chalk cream <-> cool slate blue)
+                    // sliced cleanly by the S-curve so chalk tooth drag, Gaussian sfumato melt,
+                    // and directional bristle smears read immediately on the brush card!
+                    let slant = u + (fy - mid_swab_y) / (w as f32).max(1.0) * 0.45;
+                    let right_side = smooth01(0.45, 0.51, slant);
+                    let r = 0.96 + (0.34 - 0.96) * right_side;
+                    let g = 0.93 + (0.42 - 0.93) * right_side;
+                    let b = 0.88 + (0.56 - 0.88) * right_side;
+                    let off = ((py * w + px) * 4) as usize;
+                    swab[off] = (r * 255.0 + 0.5) as u8;
+                    swab[off + 1] = (g * 255.0 + 0.5) as u8;
+                    swab[off + 2] = (b * 255.0 + 0.5) as u8;
+                    swab[off + 3] = (a * 255.0 + 0.5) as u8;
+                }
+            }
+            if let Some(layer) = doc.layer_mut(&layer_id) {
+                let _ = layer.grid.write_rgba8_rect(
+                    &swab,
+                    RectI32::new(0, 0, w, h),
+                    128,
+                    None,
+                );
+            }
+        }
+
+        // Generate smooth pressure-tapered S-curve points across the preview strip,
+        // honoring the pen's custom pressure sensitivity (curve, gamma, input range, min size).
+        let preview_pressure_lut = preview_brush
+            .effective_pressure_curve()
+            .map(crate::stroke::CompiledCurveLut::compile);
         let steps = 48usize;
         let pad_x = (w as f32 * 0.10).max(8.0);
         let span_x = (w as f32 - pad_x * 2.0).max(16.0);
@@ -1391,16 +1872,30 @@ impl GpuRenderer {
             let t = i as f32 / steps as f32;
             let x = pad_x + span_x * t;
             let y = mid_y - (t * std::f32::consts::TAU).sin() * amp_y;
-            let pressure = (t * std::f32::consts::PI)
+            let raw_p = (t * std::f32::consts::PI)
                 .sin()
                 .max(0.0)
                 .powf(0.65)
                 .clamp(0.08, 1.0);
+            let cal_p = crate::stroke::apply_pen_pressure_input_calibration(
+                raw_p,
+                preview_brush.pressure_input_min,
+                preview_brush.pressure_input_max,
+                preview_brush.pressure_curve_gamma,
+            );
+            let width = crate::stroke::calculate_stroke_width(
+                cal_p,
+                preview_brush.size,
+                preview_brush.use_pressure,
+                preview_brush.min_size_factor,
+                1.0,
+                preview_pressure_lut.as_ref(),
+            );
             pts.push(StrokePoint {
                 x: x as f64,
                 y: y as f64,
-                pressure,
-                width: preview_brush.size * pressure,
+                pressure: cal_p,
+                width,
                 tilt_x: 0.0,
                 tilt_y: 0.0,
                 twist: 0.0,
@@ -1416,133 +1911,139 @@ impl GpuRenderer {
             return Err("Cannot render brush preview during active stroke".to_string());
         }
 
-        if preview_brush.is_natural_paint_brush() {
-            let mut sim = BristleRibbonSimulator::new(&preview_brush, 0x51A0_1234);
-            let mut caps = Vec::with_capacity(512);
-            sim.step_points(&pts, &preview_brush, &mut caps);
-            self.begin_natural_paint_stroke(&doc.id, &layer_id, w, h, preview_brush.clone());
-            if let Some(layer) = doc.layer(&layer_id).cloned() {
-                let _ = self.dispatch_natural_paint_capsules(&doc, &layer, &caps, None);
-            }
-            let batch = self.commit_natural_paint_to_layer()?;
-            if let Some(layer) = doc.layer_mut(&layer_id) {
-                let empty_snap = HashMap::new();
-                let _ = layer
-                    .grid
-                    .apply_gpu_committed_tiles(&layer_id, batch.color_tiles, &empty_snap, 128);
-                if !batch.impasto_tiles.is_empty() {
-                    let _ = layer.grid.apply_gpu_committed_impasto_tiles(
+        // Guaranteed cleanup scope: even if any `?` step fails mid-preview, always reset live
+        // stroke state, invalidate ephemeral preview tiles, and clean the preview brush reservoir!
+        let res = (|| -> Result<(u32, u32, Vec<u8>), String> {
+            if preview_brush.is_natural_paint_brush() {
+                let mut sim = BristleRibbonSimulator::new(&preview_brush, 0x51A0_1234);
+                let mut caps = Vec::with_capacity(512);
+                sim.step_points(&pts, &preview_brush, &mut caps);
+                self.begin_natural_paint_stroke(&doc.id, &layer_id, w, h, preview_brush.clone());
+                if let Some(layer) = doc.layer(&layer_id).cloned() {
+                    let _ = self.dispatch_natural_paint_capsules(&doc, &layer, &caps, None);
+                }
+                let batch = self.commit_natural_paint_to_layer()?;
+                if let Some(layer) = doc.layer_mut(&layer_id) {
+                    let empty_snap = HashMap::new();
+                    let _ = layer
+                        .grid
+                        .apply_gpu_committed_tiles(&layer_id, batch.color_tiles, &empty_snap, 128);
+                    if !batch.impasto_tiles.is_empty() {
+                        let _ = layer.grid.apply_gpu_committed_impasto_tiles(
+                            &layer_id,
+                            batch.impasto_tiles,
+                            &empty_snap,
+                        );
+                        layer.meta.impasto_light = preview_brush.impasto_layer_light();
+                    }
+                }
+            } else if preview_brush.is_ribbon_brush() {
+                let (tw, th, sub_c) = self.resolve_ribbon_tip_dims(&preview_brush);
+                let mut rb = RibbonMeshBuilder::new(tw, th, sub_c, 0x51A0_5678);
+                let mut verts = Vec::with_capacity(512);
+                rb.push_points(&pts, &preview_brush, &mut verts);
+                rb.finish(&preview_brush, &mut verts);
+                self.begin_gpu_stroke(w, h, false, preview_brush.clone(), [0.0, 0.0]);
+                let _ = self.stamp_gpu_ribbon_vertices(&verts, &[], false);
+                if let Some(layer) = doc.layer_mut(&layer_id) {
+                    let batch = self.commit_gpu_stroke_to_layer(
+                        &doc_id,
                         &layer_id,
-                        batch.impasto_tiles,
-                        &empty_snap,
+                        &layer.grid,
+                        None,
+                        false,
+                        false,
+                    )?;
+                    let empty_snap = HashMap::new();
+                    let _ = layer
+                        .grid
+                        .apply_gpu_committed_tiles(&layer_id, batch.tiles, &empty_snap, 128);
+                }
+                self.clear_live_stroke();
+            } else if preview_brush.is_color_mixing_stamp_brush() {
+                let metrics = self.resolve_brush_tip_metrics(&preview_brush);
+                let mut emitter = StrokeDabEmitter::new(preview_brush.clone(), 0x51A0_9999, metrics.0, metrics.1);
+                let mut sec_emitter = preview_brush.build_secondary_brush_config().map(|sc| {
+                    let sm = self.resolve_brush_tip_metrics(&sc);
+                    StrokeDabEmitter::new(sc, 0x51A0_AAAA, sm.0, sm.1)
+                });
+                let segs = polyline_to_bezier_segments(&pts, 0.0);
+                let mut dabs = Vec::with_capacity(256);
+                let mut s_dabs = Vec::with_capacity(256);
+                emitter.emit_initial_point(&pts[0], None, 0.0, &mut dabs);
+                if let Some(ref mut se) = sec_emitter {
+                    se.emit_initial_point(&pts[0], None, 0.0, &mut s_dabs);
+                }
+                for seg in &segs {
+                    emitter.emit_segment(seg, None, 0.0, &mut dabs);
+                    if let Some(ref mut se) = sec_emitter {
+                        se.emit_segment(seg, None, 0.0, &mut s_dabs);
+                    }
+                }
+                self.begin_natural_paint_stroke(&doc.id, &layer_id, w, h, preview_brush.clone());
+                self.set_natural_paint_stroke_rand_offset(emitter.stroke_grain_offset);
+                if let Some(layer) = doc.layer(&layer_id).cloned() {
+                    let _ = self.dispatch_color_mixing_dabs_with_secondary(
+                        &doc, &layer, &dabs, &s_dabs, None,
                     );
-                    layer.meta.impasto_light = preview_brush.impasto_layer_light();
                 }
-            }
-        } else if preview_brush.is_ribbon_brush() {
-            let (tw, th, sub_c) = self.resolve_ribbon_tip_dims(&preview_brush);
-            let mut rb = RibbonMeshBuilder::new(tw, th, sub_c, 0x51A0_5678);
-            let mut verts = Vec::with_capacity(512);
-            rb.push_points(&pts, &preview_brush, &mut verts);
-            rb.finish(&preview_brush, &mut verts);
-            self.begin_gpu_stroke(w, h, false, preview_brush.clone(), [0.0, 0.0]);
-            let _ = self.stamp_gpu_ribbon_vertices(&verts, &[], false);
-            if let Some(layer) = doc.layer_mut(&layer_id) {
-                let batch = self.commit_gpu_stroke_to_layer(
-                    &doc_id,
-                    &layer_id,
-                    &layer.grid,
-                    None,
-                    false,
-                    false,
-                )?;
-                let empty_snap = HashMap::new();
-                let _ = layer
-                    .grid
-                    .apply_gpu_committed_tiles(&layer_id, batch.tiles, &empty_snap, 128);
-            }
-            self.clear_live_stroke();
-        } else if preview_brush.is_color_mixing_stamp_brush() {
-            let metrics = self.resolve_brush_tip_metrics(&preview_brush);
-            let mut emitter = StrokeDabEmitter::new(preview_brush.clone(), 0x51A0_9999, metrics.0, metrics.1);
-            let mut sec_emitter = preview_brush.build_secondary_brush_config().map(|sc| {
-                let sm = self.resolve_brush_tip_metrics(&sc);
-                StrokeDabEmitter::new(sc, 0x51A0_AAAA, sm.0, sm.1)
-            });
-            let segs = polyline_to_bezier_segments(&pts, 0.0);
-            let mut dabs = Vec::with_capacity(256);
-            let mut s_dabs = Vec::with_capacity(256);
-            emitter.emit_initial_point(&pts[0], None, 0.0, &mut dabs);
-            if let Some(ref mut se) = sec_emitter {
-                se.emit_initial_point(&pts[0], None, 0.0, &mut s_dabs);
-            }
-            for seg in &segs {
-                emitter.emit_segment(seg, None, 0.0, &mut dabs);
+                let batch = self.commit_natural_paint_to_layer()?;
+                if let Some(layer) = doc.layer_mut(&layer_id) {
+                    let empty_snap = HashMap::new();
+                    let _ = layer
+                        .grid
+                        .apply_gpu_committed_tiles(&layer_id, batch.color_tiles, &empty_snap, 128);
+                }
+            } else {
+                let metrics = self.resolve_brush_tip_metrics(&preview_brush);
+                let mut emitter = StrokeDabEmitter::new(preview_brush.clone(), 0x51A0_7777, metrics.0, metrics.1);
+                let mut sec_emitter = preview_brush.build_secondary_brush_config().map(|sc| {
+                    let sm = self.resolve_brush_tip_metrics(&sc);
+                    StrokeDabEmitter::new(sc, 0x51A0_8888, sm.0, sm.1)
+                });
+                let segs = polyline_to_bezier_segments(&pts, 0.0);
+                let mut p_dabs = Vec::with_capacity(256);
+                let mut s_dabs = Vec::with_capacity(256);
+                emitter.emit_initial_point(&pts[0], None, 0.0, &mut p_dabs);
                 if let Some(ref mut se) = sec_emitter {
-                    se.emit_segment(seg, None, 0.0, &mut s_dabs);
+                    se.emit_initial_point(&pts[0], None, 0.0, &mut s_dabs);
                 }
-            }
-            self.begin_natural_paint_stroke(&doc.id, &layer_id, w, h, preview_brush.clone());
-            self.set_natural_paint_stroke_rand_offset(emitter.stroke_grain_offset);
-            if let Some(layer) = doc.layer(&layer_id).cloned() {
-                let _ = self.dispatch_color_mixing_dabs_with_secondary(
-                    &doc, &layer, &dabs, &s_dabs, None,
-                );
-            }
-            let batch = self.commit_natural_paint_to_layer()?;
-            if let Some(layer) = doc.layer_mut(&layer_id) {
-                let empty_snap = HashMap::new();
-                let _ = layer
-                    .grid
-                    .apply_gpu_committed_tiles(&layer_id, batch.color_tiles, &empty_snap, 128);
-            }
-        } else {
-            let metrics = self.resolve_brush_tip_metrics(&preview_brush);
-            let mut emitter = StrokeDabEmitter::new(preview_brush.clone(), 0x51A0_7777, metrics.0, metrics.1);
-            let mut sec_emitter = preview_brush.build_secondary_brush_config().map(|sc| {
-                let sm = self.resolve_brush_tip_metrics(&sc);
-                StrokeDabEmitter::new(sc, 0x51A0_8888, sm.0, sm.1)
-            });
-            let segs = polyline_to_bezier_segments(&pts, 0.0);
-            let mut p_dabs = Vec::with_capacity(256);
-            let mut s_dabs = Vec::with_capacity(256);
-            emitter.emit_initial_point(&pts[0], None, 0.0, &mut p_dabs);
-            if let Some(ref mut se) = sec_emitter {
-                se.emit_initial_point(&pts[0], None, 0.0, &mut s_dabs);
-            }
-            for seg in &segs {
-                emitter.emit_segment(seg, None, 0.0, &mut p_dabs);
-                if let Some(ref mut se) = sec_emitter {
-                    se.emit_segment(seg, None, 0.0, &mut s_dabs);
+                for seg in &segs {
+                    emitter.emit_segment(seg, None, 0.0, &mut p_dabs);
+                    if let Some(ref mut se) = sec_emitter {
+                        se.emit_segment(seg, None, 0.0, &mut s_dabs);
+                    }
                 }
+                self.begin_gpu_stroke(w, h, false, preview_brush.clone(), emitter.stroke_grain_offset);
+                let _ = self.stamp_gpu_stroke_dabs(&p_dabs, &s_dabs);
+                if let Some(layer) = doc.layer_mut(&layer_id) {
+                    let batch = self.commit_gpu_stroke_to_layer(
+                        &doc_id,
+                        &layer_id,
+                        &layer.grid,
+                        None,
+                        false,
+                        false,
+                    )?;
+                    let empty_snap = HashMap::new();
+                    let _ = layer
+                        .grid
+                        .apply_gpu_committed_tiles(&layer_id, batch.tiles, &empty_snap, 128);
+                }
+                self.clear_live_stroke();
             }
-            self.begin_gpu_stroke(w, h, false, preview_brush.clone(), emitter.stroke_grain_offset);
-            let _ = self.stamp_gpu_stroke_dabs(&p_dabs, &s_dabs);
-            if let Some(layer) = doc.layer_mut(&layer_id) {
-                let batch = self.commit_gpu_stroke_to_layer(
-                    &doc_id,
-                    &layer_id,
-                    &layer.grid,
-                    None,
-                    false,
-                    false,
-                )?;
-                let empty_snap = HashMap::new();
-                let _ = layer
-                    .grid
-                    .apply_gpu_committed_tiles(&layer_id, batch.tiles, &empty_snap, 128);
-            }
-            self.clear_live_stroke();
-        }
 
-        // Flatten preview document on DX12 (including live Impasto 3D relief lighting!)
-        let opts = FlattenOptions {
-            fill_white_background: false,
-            show_checkerboard: false,
-            ..Default::default()
-        };
-        let res = self.render_document_flattened(&doc, None, &opts);
-        self.tile_pool.invalidate_document(&doc.id);
+            // Flatten preview document on DX12 (including live Impasto 3D relief lighting!)
+            let opts = FlattenOptions {
+                fill_white_background: false,
+                show_checkerboard: false,
+                ..Default::default()
+            };
+            self.render_document_flattened(&doc, None, &opts)
+        })();
+
+        self.clear_live_stroke();
+        self.tile_pool.invalidate_document(&doc_id);
         self.clean_dirty_brush(Some("__preview__"));
         res
     }
@@ -1598,277 +2099,285 @@ impl GpuRenderer {
         doc.active_layer_id = Some(layer_id.clone());
 
         let brush_pressure_lut = brush
-            .pressure_curve
-            .as_ref()
-            .filter(|pts| pts.len() >= 2)
-            .map(|pts| crate::stroke::CompiledCurveLut::compile(pts));
+            .effective_pressure_curve()
+            .map(crate::stroke::CompiledCurveLut::compile);
 
         // Reset ephemeral dirty brush state before replaying the scratchpad sequence
         self.clean_dirty_brush(Some("__studio_scratchpad__"));
 
-        for (stroke_idx, stroke_in) in strokes.iter().enumerate() {
-            if stroke_in.points.is_empty() {
-                continue;
-            }
-            let mut preview_brush = brush.clone();
-            preview_brush.size = preview_brush.size.clamp(0.5, 220.0);
-            if preview_brush.is_effective_eraser() {
-                preview_brush.is_eraser = false;
-                preview_brush.is_transparent_ink = false;
-                preview_brush.brush_combine_mode = crate::brush::CspBrushCombineMode::Normal;
-            }
-            preview_brush.fg_color = [
-                stroke_in.color[0].clamp(0.0, 1.0),
-                stroke_in.color[1].clamp(0.0, 1.0),
-                stroke_in.color[2].clamp(0.0, 1.0),
-            ];
-            preview_brush.preset_key = Some("__studio_scratchpad__".to_string());
+        // Guaranteed cleanup scope so any `?` early return always clears live stroke state,
+        // invalidates ephemeral scratchpad GPU tiles, and cleans the scratchpad brush reservoir!
+        let res = (|| -> Result<(u32, u32, Vec<u8>), String> {
+            for (stroke_idx, stroke_in) in strokes.iter().enumerate() {
+                if stroke_in.points.is_empty() {
+                    continue;
+                }
+                let mut preview_brush = brush.clone();
+                preview_brush.size = preview_brush.size.clamp(0.5, 220.0);
+                if preview_brush.is_effective_eraser() {
+                    preview_brush.is_eraser = false;
+                    preview_brush.is_transparent_ink = false;
+                    preview_brush.brush_combine_mode = crate::brush::CspBrushCombineMode::Normal;
+                }
+                preview_brush.fg_color = [
+                    stroke_in.color[0].clamp(0.0, 1.0),
+                    stroke_in.color[1].clamp(0.0, 1.0),
+                    stroke_in.color[2].clamp(0.0, 1.0),
+                ];
+                preview_brush.preset_key = Some("__studio_scratchpad__".to_string());
 
-            let pipe_cfg = crate::stroke::StrokePipelineConfig {
-                base_size: preview_brush.size,
-                min_size_factor: preview_brush.min_size_factor,
-                use_pressure: preview_brush.use_pressure,
-                pressure_curve_gamma: preview_brush.pressure_curve_gamma,
-                brush_pressure_lut: brush_pressure_lut.clone(),
-                global_pressure_curve: global_pressure_curve.clone(),
-                global_pressure_lut: global_pressure_lut.cloned(),
-                stabilization: preview_brush.stabilization,
-                sharp_corners: preview_brush.sharp_corners,
-                post_correction: preview_brush.post_correction,
-                smoothing: preview_brush.smoothing,
-                enable_flick_taper: preview_brush.enable_flick_taper,
-                zoom: 1.0,
-                straight_ruler: None,
-                perspective_ruler: None,
-            };
-
-            let mut pipeline = crate::stroke::NativeStrokePipeline::new();
-            let first = stroke_in.points[0];
-            let first_ts = if first.timestamp_ms.is_finite() && first.timestamp_ms > 0.0 {
-                first.timestamp_ms
-            } else {
-                0.0
-            };
-            let _ = pipeline.begin(
-                first.x as f64,
-                first.y as f64,
-                first.pressure,
-                first.tilt_x,
-                first.tilt_y,
-                first.twist,
-                first_ts,
-                false,
-                None,
-                pipe_cfg,
-            );
-            let mut last_ts = first_ts;
-            for (pt_idx, pt) in stroke_in.points.iter().enumerate().skip(1) {
-                let ts = if pt.timestamp_ms.is_finite() && pt.timestamp_ms > last_ts {
-                    pt.timestamp_ms
-                } else {
-                    last_ts + 4.0 + (pt_idx as f64) * 0.001
+                let pipe_cfg = crate::stroke::StrokePipelineConfig {
+                    base_size: preview_brush.size,
+                    min_size_factor: preview_brush.min_size_factor,
+                    use_pressure: preview_brush.use_pressure,
+                    pressure_curve_gamma: preview_brush.pressure_curve_gamma,
+                    brush_pressure_lut: brush_pressure_lut.clone(),
+                    pressure_smoothing: preview_brush.pressure_smoothing,
+                    pressure_input_min: preview_brush.pressure_input_min,
+                    pressure_input_max: preview_brush.pressure_input_max,
+                    ignore_global_pressure_curve: preview_brush.ignore_global_pressure_curve,
+                    global_pressure_curve: global_pressure_curve.clone(),
+                    global_pressure_lut: global_pressure_lut.cloned(),
+                    stabilization: preview_brush.stabilization,
+                    sharp_corners: preview_brush.sharp_corners,
+                    post_correction: preview_brush.post_correction,
+                    smoothing: preview_brush.smoothing,
+                    enable_flick_taper: preview_brush.enable_flick_taper,
+                    zoom: 1.0,
+                    straight_ruler: None,
+                    perspective_ruler: None,
                 };
-                last_ts = ts;
-                let _ = pipeline.push_move(
-                    pt.x as f64,
-                    pt.y as f64,
-                    pt.pressure,
-                    pt.tilt_x,
-                    pt.tilt_y,
-                    pt.twist,
-                    ts,
+
+                let mut pipeline = crate::stroke::NativeStrokePipeline::new();
+                let first = stroke_in.points[0];
+                let first_ts = if first.timestamp_ms.is_finite() && first.timestamp_ms > 0.0 {
+                    first.timestamp_ms
+                } else {
+                    0.0
+                };
+                let _ = pipeline.begin(
+                    first.x as f64,
+                    first.y as f64,
+                    first.pressure,
+                    first.tilt_x,
+                    first.tilt_y,
+                    first.twist,
+                    first_ts,
                     false,
+                    None,
+                    pipe_cfg,
                 );
-            }
-            let end_step = pipeline.end(last_ts + 4.0);
-            let pts = end_step
-                .finalized_points
-                .unwrap_or_else(|| pipeline.committed_points().to_vec());
-            if pts.is_empty() {
-                continue;
-            }
-
-            let total_len: f64 = pts
-                .windows(2)
-                .map(|win| (win[1].x - win[0].x).hypot(win[1].y - win[0].y))
-                .sum();
-            let exit_vel = pts.last().map(|p| p.velocity).unwrap_or(0.0);
-            let seed = if stroke_in.seed != 0 {
-                stroke_in.seed
-            } else {
-                0x51A0_0001u64.wrapping_add((stroke_idx as u64).wrapping_mul(0x9E37_79B9))
-            };
-
-            if preview_brush.is_natural_paint_brush() {
-                let mut sim = BristleRibbonSimulator::new(&preview_brush, seed as u32);
-                let mut caps = Vec::with_capacity(512);
-                sim.step_points(&pts, &preview_brush, &mut caps);
-                sim.flush_pending_tap(&preview_brush, &mut caps);
-                self.begin_natural_paint_stroke(&doc_id, &layer_id, w, h, preview_brush.clone());
-                if let Some(layer) = doc.layer(&layer_id).cloned() {
-                    let _ = self.dispatch_natural_paint_capsules(&doc, &layer, &caps, None);
-                }
-                let batch = self.commit_natural_paint_to_layer()?;
-                if let Some(layer) = doc.layer_mut(&layer_id) {
-                    let empty_snap = HashMap::new();
-                    let _ = layer.grid.apply_gpu_committed_tiles(
-                        &layer_id,
-                        batch.color_tiles,
-                        &empty_snap,
-                        128,
+                let mut last_ts = first_ts;
+                for (pt_idx, pt) in stroke_in.points.iter().enumerate().skip(1) {
+                    let ts = if pt.timestamp_ms.is_finite() && pt.timestamp_ms > last_ts {
+                        pt.timestamp_ms
+                    } else {
+                        last_ts + 4.0 + (pt_idx as f64) * 0.001
+                    };
+                    last_ts = ts;
+                    let _ = pipeline.push_move(
+                        pt.x as f64,
+                        pt.y as f64,
+                        pt.pressure,
+                        pt.tilt_x,
+                        pt.tilt_y,
+                        pt.twist,
+                        ts,
+                        false,
                     );
-                    if !batch.impasto_tiles.is_empty() {
-                        let _ = layer.grid.apply_gpu_committed_impasto_tiles(
+                }
+                let end_step = pipeline.end(last_ts + 4.0);
+                let pts = end_step
+                    .finalized_points
+                    .unwrap_or_else(|| pipeline.committed_points().to_vec());
+                if pts.is_empty() {
+                    continue;
+                }
+
+                let total_len: f64 = pts
+                    .windows(2)
+                    .map(|win| (win[1].x - win[0].x).hypot(win[1].y - win[0].y))
+                    .sum();
+                let exit_vel = pts.last().map(|p| p.velocity).unwrap_or(0.0);
+                let seed = if stroke_in.seed != 0 {
+                    stroke_in.seed
+                } else {
+                    0x51A0_0001u64.wrapping_add((stroke_idx as u64).wrapping_mul(0x9E37_79B9))
+                };
+
+                if preview_brush.is_natural_paint_brush() {
+                    let mut sim = BristleRibbonSimulator::new(&preview_brush, seed as u32);
+                    let mut caps = Vec::with_capacity(512);
+                    sim.step_points(&pts, &preview_brush, &mut caps);
+                    sim.flush_pending_tap(&preview_brush, &mut caps);
+                    self.begin_natural_paint_stroke(&doc_id, &layer_id, w, h, preview_brush.clone());
+                    if let Some(layer) = doc.layer(&layer_id).cloned() {
+                        let _ = self.dispatch_natural_paint_capsules(&doc, &layer, &caps, None);
+                    }
+                    let batch = self.commit_natural_paint_to_layer()?;
+                    if let Some(layer) = doc.layer_mut(&layer_id) {
+                        let empty_snap = HashMap::new();
+                        let _ = layer.grid.apply_gpu_committed_tiles(
                             &layer_id,
-                            batch.impasto_tiles,
+                            batch.color_tiles,
                             &empty_snap,
+                            128,
                         );
-                        layer.meta.impasto_light = preview_brush.impasto_layer_light();
-                    }
-                }
-            } else if preview_brush.is_ribbon_brush() {
-                let (tw, th, sub_c) = self.resolve_ribbon_tip_dims(&preview_brush);
-                let mut rb = RibbonMeshBuilder::new(tw, th, sub_c, seed);
-                let mut verts = Vec::with_capacity(512);
-                let segs = polyline_to_bezier_segments(&pts, 0.0);
-                let mut sampled = Vec::with_capacity(pts.len() * 2);
-                sampled.push(pts[0]);
-                for seg in &segs {
-                    let chord = (seg.p3.x - seg.p0.x).hypot(seg.p3.y - seg.p0.y);
-                    let steps = ((chord / 3.5).ceil() as usize).clamp(2, 16);
-                    for s in 1..=steps {
-                        sampled.push(seg.sample_point(s as f64 / steps as f64));
-                    }
-                }
-                let _ = rb.push_points(&sampled, &preview_brush, &mut verts);
-                let _ = rb.finish(&preview_brush, &mut verts);
-                let mut sec_verts = Vec::new();
-                if let Some(scfg) = preview_brush.build_secondary_brush_config() {
-                    if scfg.is_ribbon {
-                        let (stw, sth, ssub) = self.resolve_ribbon_tip_dims(&scfg);
-                        let mut srb =
-                            RibbonMeshBuilder::new(stw, sth, ssub, seed ^ 0xA5A5_5A5A_F0F0_0F0F);
-                        let _ = srb.push_points(&sampled, &scfg, &mut sec_verts);
-                        let _ = srb.finish(&scfg, &mut sec_verts);
-                    }
-                }
-                self.begin_gpu_stroke(w, h, false, preview_brush.clone(), [0.0, 0.0]);
-                let is_once =
-                    preview_brush.ribbon_repeat_mode == crate::brush::RibbonRepeatMode::Once;
-                let _ = self.stamp_gpu_ribbon_vertices(&verts, &sec_verts, is_once);
-                if let Some(layer) = doc.layer_mut(&layer_id) {
-                    let batch = self.commit_gpu_stroke_to_layer(
-                        &doc_id,
-                        &layer_id,
-                        &layer.grid,
-                        None,
-                        false,
-                        false,
-                    )?;
-                    let empty_snap = HashMap::new();
-                    let _ = layer
-                        .grid
-                        .apply_gpu_committed_tiles(&layer_id, batch.tiles, &empty_snap, 128);
-                }
-                self.clear_live_stroke();
-            } else if preview_brush.is_color_mixing_stamp_brush() {
-                let metrics = self.resolve_brush_tip_metrics(&preview_brush);
-                let mut emitter =
-                    StrokeDabEmitter::new(preview_brush.clone(), seed, metrics.0, metrics.1);
-                let mut sec_emitter = preview_brush.build_secondary_brush_config().map(|sc| {
-                    let sm = self.resolve_brush_tip_metrics(&sc);
-                    StrokeDabEmitter::new(sc, seed ^ 0xA5A5_5A5A_F0F0_0F0F, sm.0, sm.1)
-                });
-                let mut dabs = Vec::with_capacity(256);
-                let mut s_dabs = Vec::with_capacity(256);
-                if pts.len() < 2 {
-                    emitter.emit_initial_point(&pts[0], Some(total_len), exit_vel, &mut dabs);
-                    if let Some(ref mut se) = sec_emitter {
-                        se.emit_initial_point(&pts[0], Some(total_len), exit_vel, &mut s_dabs);
-                    }
-                } else {
-                    let segs = polyline_to_bezier_segments(&pts, 0.0);
-                    for seg in &segs {
-                        emitter.emit_segment(seg, Some(total_len), exit_vel, &mut dabs);
-                        if let Some(ref mut se) = sec_emitter {
-                            se.emit_segment(seg, Some(total_len), exit_vel, &mut s_dabs);
+                        if !batch.impasto_tiles.is_empty() {
+                            let _ = layer.grid.apply_gpu_committed_impasto_tiles(
+                                &layer_id,
+                                batch.impasto_tiles,
+                                &empty_snap,
+                            );
+                            layer.meta.impasto_light = preview_brush.impasto_layer_light();
                         }
                     }
-                }
-                self.begin_natural_paint_stroke(&doc_id, &layer_id, w, h, preview_brush.clone());
-                self.set_natural_paint_stroke_rand_offset(emitter.stroke_grain_offset);
-                if let Some(layer) = doc.layer(&layer_id).cloned() {
-                    let _ = self.dispatch_color_mixing_dabs_with_secondary(
-                        &doc, &layer, &dabs, &s_dabs, None,
-                    );
-                }
-                let batch = self.commit_natural_paint_to_layer()?;
-                if let Some(layer) = doc.layer_mut(&layer_id) {
-                    let empty_snap = HashMap::new();
-                    let _ = layer.grid.apply_gpu_committed_tiles(
-                        &layer_id,
-                        batch.color_tiles,
-                        &empty_snap,
-                        128,
-                    );
-                }
-            } else {
-                let metrics = self.resolve_brush_tip_metrics(&preview_brush);
-                let mut emitter =
-                    StrokeDabEmitter::new(preview_brush.clone(), seed, metrics.0, metrics.1);
-                let mut sec_emitter = preview_brush.build_secondary_brush_config().map(|sc| {
-                    let sm = self.resolve_brush_tip_metrics(&sc);
-                    StrokeDabEmitter::new(sc, seed ^ 0xA5A5_5A5A_F0F0_0F0F, sm.0, sm.1)
-                });
-                let mut p_dabs = Vec::with_capacity(256);
-                let mut s_dabs = Vec::with_capacity(256);
-                if pts.len() < 2 {
-                    emitter.emit_initial_point(&pts[0], Some(total_len), exit_vel, &mut p_dabs);
-                    if let Some(ref mut se) = sec_emitter {
-                        se.emit_initial_point(&pts[0], Some(total_len), exit_vel, &mut s_dabs);
-                    }
-                } else {
+                } else if preview_brush.is_ribbon_brush() {
+                    let (tw, th, sub_c) = self.resolve_ribbon_tip_dims(&preview_brush);
+                    let mut rb = RibbonMeshBuilder::new(tw, th, sub_c, seed);
+                    let mut verts = Vec::with_capacity(512);
                     let segs = polyline_to_bezier_segments(&pts, 0.0);
+                    let mut sampled = Vec::with_capacity(pts.len() * 2);
+                    sampled.push(pts[0]);
                     for seg in &segs {
-                        emitter.emit_segment(seg, Some(total_len), exit_vel, &mut p_dabs);
-                        if let Some(ref mut se) = sec_emitter {
-                            se.emit_segment(seg, Some(total_len), exit_vel, &mut s_dabs);
+                        let chord = (seg.p3.x - seg.p0.x).hypot(seg.p3.y - seg.p0.y);
+                        let steps = ((chord / 3.5).ceil() as usize).clamp(2, 16);
+                        for s in 1..=steps {
+                            sampled.push(seg.sample_point(s as f64 / steps as f64));
                         }
                     }
-                }
-                self.begin_gpu_stroke(
-                    w,
-                    h,
-                    false,
-                    preview_brush.clone(),
-                    emitter.stroke_grain_offset,
-                );
-                let _ = self.stamp_gpu_stroke_dabs(&p_dabs, &s_dabs);
-                if let Some(layer) = doc.layer_mut(&layer_id) {
-                    let batch = self.commit_gpu_stroke_to_layer(
-                        &doc_id,
-                        &layer_id,
-                        &layer.grid,
-                        None,
+                    let _ = rb.push_points(&sampled, &preview_brush, &mut verts);
+                    let _ = rb.finish(&preview_brush, &mut verts);
+                    let mut sec_verts = Vec::new();
+                    if let Some(scfg) = preview_brush.build_secondary_brush_config() {
+                        if scfg.is_ribbon {
+                            let (stw, sth, ssub) = self.resolve_ribbon_tip_dims(&scfg);
+                            let mut srb =
+                                RibbonMeshBuilder::new(stw, sth, ssub, seed ^ 0xA5A5_5A5A_F0F0_0F0F);
+                            let _ = srb.push_points(&sampled, &scfg, &mut sec_verts);
+                            let _ = srb.finish(&scfg, &mut sec_verts);
+                        }
+                    }
+                    self.begin_gpu_stroke(w, h, false, preview_brush.clone(), [0.0, 0.0]);
+                    let is_once =
+                        preview_brush.ribbon_repeat_mode == crate::brush::RibbonRepeatMode::Once;
+                    let _ = self.stamp_gpu_ribbon_vertices(&verts, &sec_verts, is_once);
+                    if let Some(layer) = doc.layer_mut(&layer_id) {
+                        let batch = self.commit_gpu_stroke_to_layer(
+                            &doc_id,
+                            &layer_id,
+                            &layer.grid,
+                            None,
+                            false,
+                            false,
+                        )?;
+                        let empty_snap = HashMap::new();
+                        let _ = layer
+                            .grid
+                            .apply_gpu_committed_tiles(&layer_id, batch.tiles, &empty_snap, 128);
+                    }
+                    self.clear_live_stroke();
+                } else if preview_brush.is_color_mixing_stamp_brush() {
+                    let metrics = self.resolve_brush_tip_metrics(&preview_brush);
+                    let mut emitter =
+                        StrokeDabEmitter::new(preview_brush.clone(), seed, metrics.0, metrics.1);
+                    let mut sec_emitter = preview_brush.build_secondary_brush_config().map(|sc| {
+                        let sm = self.resolve_brush_tip_metrics(&sc);
+                        StrokeDabEmitter::new(sc, seed ^ 0xA5A5_5A5A_F0F0_0F0F, sm.0, sm.1)
+                    });
+                    let mut dabs = Vec::with_capacity(256);
+                    let mut s_dabs = Vec::with_capacity(256);
+                    if pts.len() < 2 {
+                        emitter.emit_initial_point(&pts[0], Some(total_len), exit_vel, &mut dabs);
+                        if let Some(ref mut se) = sec_emitter {
+                            se.emit_initial_point(&pts[0], Some(total_len), exit_vel, &mut s_dabs);
+                        }
+                    } else {
+                        let segs = polyline_to_bezier_segments(&pts, 0.0);
+                        for seg in &segs {
+                            emitter.emit_segment(seg, Some(total_len), exit_vel, &mut dabs);
+                            if let Some(ref mut se) = sec_emitter {
+                                se.emit_segment(seg, Some(total_len), exit_vel, &mut s_dabs);
+                            }
+                        }
+                    }
+                    self.begin_natural_paint_stroke(&doc_id, &layer_id, w, h, preview_brush.clone());
+                    self.set_natural_paint_stroke_rand_offset(emitter.stroke_grain_offset);
+                    if let Some(layer) = doc.layer(&layer_id).cloned() {
+                        let _ = self.dispatch_color_mixing_dabs_with_secondary(
+                            &doc, &layer, &dabs, &s_dabs, None,
+                        );
+                    }
+                    let batch = self.commit_natural_paint_to_layer()?;
+                    if let Some(layer) = doc.layer_mut(&layer_id) {
+                        let empty_snap = HashMap::new();
+                        let _ = layer.grid.apply_gpu_committed_tiles(
+                            &layer_id,
+                            batch.color_tiles,
+                            &empty_snap,
+                            128,
+                        );
+                    }
+                } else {
+                    let metrics = self.resolve_brush_tip_metrics(&preview_brush);
+                    let mut emitter =
+                        StrokeDabEmitter::new(preview_brush.clone(), seed, metrics.0, metrics.1);
+                    let mut sec_emitter = preview_brush.build_secondary_brush_config().map(|sc| {
+                        let sm = self.resolve_brush_tip_metrics(&sc);
+                        StrokeDabEmitter::new(sc, seed ^ 0xA5A5_5A5A_F0F0_0F0F, sm.0, sm.1)
+                    });
+                    let mut p_dabs = Vec::with_capacity(256);
+                    let mut s_dabs = Vec::with_capacity(256);
+                    if pts.len() < 2 {
+                        emitter.emit_initial_point(&pts[0], Some(total_len), exit_vel, &mut p_dabs);
+                        if let Some(ref mut se) = sec_emitter {
+                            se.emit_initial_point(&pts[0], Some(total_len), exit_vel, &mut s_dabs);
+                        }
+                    } else {
+                        let segs = polyline_to_bezier_segments(&pts, 0.0);
+                        for seg in &segs {
+                            emitter.emit_segment(seg, Some(total_len), exit_vel, &mut p_dabs);
+                            if let Some(ref mut se) = sec_emitter {
+                                se.emit_segment(seg, Some(total_len), exit_vel, &mut s_dabs);
+                            }
+                        }
+                    }
+                    self.begin_gpu_stroke(
+                        w,
+                        h,
                         false,
-                        false,
-                    )?;
-                    let empty_snap = HashMap::new();
-                    let _ = layer
-                        .grid
-                        .apply_gpu_committed_tiles(&layer_id, batch.tiles, &empty_snap, 128);
+                        preview_brush.clone(),
+                        emitter.stroke_grain_offset,
+                    );
+                    let _ = self.stamp_gpu_stroke_dabs(&p_dabs, &s_dabs);
+                    if let Some(layer) = doc.layer_mut(&layer_id) {
+                        let batch = self.commit_gpu_stroke_to_layer(
+                            &doc_id,
+                            &layer_id,
+                            &layer.grid,
+                            None,
+                            false,
+                            false,
+                        )?;
+                        let empty_snap = HashMap::new();
+                        let _ = layer
+                            .grid
+                            .apply_gpu_committed_tiles(&layer_id, batch.tiles, &empty_snap, 128);
+                    }
+                    self.clear_live_stroke();
                 }
-                self.clear_live_stroke();
             }
-        }
 
-        let opts = FlattenOptions {
-            fill_white_background: false,
-            show_checkerboard: false,
-            ..Default::default()
-        };
-        let res = self.render_document_flattened(&doc, None, &opts);
-        self.tile_pool.invalidate_document(&doc.id);
+            let opts = FlattenOptions {
+                fill_white_background: false,
+                show_checkerboard: false,
+                ..Default::default()
+            };
+            self.render_document_flattened(&doc, None, &opts)
+        })();
+
+        self.clear_live_stroke();
+        self.tile_pool.invalidate_document(&doc_id);
         self.clean_dirty_brush(Some("__studio_scratchpad__"));
         res
     }
@@ -2613,10 +3122,13 @@ impl GpuRenderer {
             dpr,
         );
 
-        let sel_vp_view =
+        let sel_vp_view_and_id =
             if self.selection_overlay.is_active() && !self.brush_engine.is_selection_brush_stroke()
             {
-                Some(self.selection_overlay.viewport_mask_view())
+                Some((
+                    self.selection_overlay.viewport_mask_view(),
+                    self.selection_overlay.vp_mask_view_id(),
+                ))
             } else {
                 None
             };
@@ -2627,31 +3139,13 @@ impl GpuRenderer {
                 predicted_dabs,
                 dirty_doc_bounds,
                 live_impasto: None,
-                selection_vp_mask: sel_vp_view,
+                selection_vp_mask: sel_vp_view_and_id.map(|(v, _)| v),
+                selection_vp_mask_id: sel_vp_view_and_id.map(|(_, id)| id).unwrap_or(0),
                 is_mask_stroke,
             })
         } else {
             None
         };
-
-        // Hide layers currently being previewed by GPU Transform or live Filter/Tonal replacement
-        let hidden_transform = self.transform_engine.hidden_layer_ids();
-        let hidden_preview = self.tool_preview.replaced_layer_id.as_deref();
-        let display_owned;
-        let effective_display: &CompositorDisplayConfig =
-            if !hidden_transform.is_empty() || hidden_preview.is_some() {
-                let mut cloned = display.clone();
-                for lid in hidden_transform {
-                    cloned.cel_visibility_overrides.insert(lid, false);
-                }
-                if let Some(lid) = hidden_preview {
-                    cloned.cel_visibility_overrides.insert(lid.to_string(), false);
-                }
-                display_owned = cloned;
-                &display_owned
-            } else {
-                display
-            };
 
         let liq_ref = if self.liquify_engine.is_active() {
             Some(&self.liquify_engine)
@@ -2659,14 +3153,36 @@ impl GpuRenderer {
             None
         };
 
-        self.compositor.encode_viewport_frame_full(
+        // Route active Transform, Tool Preview, and Multiplayer Remote Drafts through
+        // `WgpuCompositor`'s in-stack `Rgba16Float` pass so upper layers, blend modes, clipping
+        // masks, adjustment layers, Value Check, CMYK soft proof, pixel grid, and Bayer dithering
+        // apply accurately!
+        let in_stack_overlays = InStackOverlays {
+            transform_engine: if self.transform_engine.is_active() {
+                Some(&mut self.transform_engine)
+            } else {
+                None
+            },
+            tool_preview: if self.tool_preview.is_active() {
+                Some(&self.tool_preview)
+            } else {
+                None
+            },
+            remote_drafts: if self.remote_drafts.has_active_drafts() {
+                Some(&mut self.remote_drafts)
+            } else {
+                None
+            },
+        };
+
+        self.compositor.encode_viewport_frame_with_overlays(
             &self.device,
             &self.queue,
             &mut encoder,
             &mut self.tile_pool,
             doc,
             scratch,
-            effective_display,
+            display,
             camera,
             vp_w,
             vp_h,
@@ -2676,53 +3192,9 @@ impl GpuRenderer {
             stroke_active,
             gpu_overlay,
             liq_ref,
+            in_stack_overlays,
             target_view,
         );
-
-        // Phase 6: Interactive GPU 5-Mode Transform/Warp live preview (unified into frame encoder!)
-        if self.transform_engine.is_active() {
-            self.transform_engine.encode_preview(
-                &self.device,
-                &self.queue,
-                &mut encoder,
-                camera,
-                vp_w,
-                vp_h,
-                dpr,
-                target_view,
-            );
-        }
-
-        // Phase 6: Live GPU Gradient / Shape / Filter / Tonal preview overlay (unified into frame encoder!)
-        if self.tool_preview.is_active() {
-            self.tool_preview.encode(
-                &self.queue,
-                &mut encoder,
-                self.doc_width,
-                self.doc_height,
-                camera,
-                vp_w,
-                vp_h,
-                dpr,
-                target_view,
-            );
-        }
-
-        // Phase 6: Multiplayer remote collaborator live GPU draft layers (unified into frame encoder!)
-        if self.remote_drafts.has_active_drafts() {
-            self.remote_drafts.encode_drafts(
-                &self.device,
-                &self.queue,
-                &mut encoder,
-                self.doc_width,
-                self.doc_height,
-                camera,
-                vp_w,
-                vp_h,
-                dpr,
-                target_view,
-            );
-        }
 
         // Phase 6: Floating selection pixels + animated display-resolution GPU Marching Ants
         if self.selection_overlay.is_active() {
@@ -2744,32 +3216,14 @@ impl GpuRenderer {
         // Native GPU brush cursor ring overlay (zero React latency, 240 Hz)
         let show_cursor = cursor_cfg.visible && !cursor_suppressed && cursor_local_phys.is_some();
         if show_cursor {
-            let (cx_phys, cy_phys) = cursor_local_phys.unwrap_or((-1000.0, -1000.0));
-            let diam_css = (cursor_cfg.size * camera.zoom.max(0.01)).max(4.0);
-            let thick = cursor_cfg.thickness_ratio.clamp(0.05, 1.0);
-            let (w_css, h_css) = if cursor_cfg.thickness_vertical {
-                (diam_css * thick, diam_css)
-            } else {
-                (diam_css, diam_css * thick)
-            };
-            let flip_sign = if camera.flip_x ^ camera.flip_y { -1.0 } else { 1.0 };
-            let total_angle_rad =
-                (camera.rotation + flip_sign * cursor_cfg.tip_angle_deg).to_radians();
-
-            let cursor_uniforms = CursorUniforms {
-                viewport_size_phys: [vp_w as f32, vp_h as f32],
-                center_phys: [cx_phys, cy_phys],
-                half_extents_phys: [(w_css * 0.5 * dpr).max(2.0), (h_css * 0.5 * dpr).max(2.0)],
-                angle_rad: total_angle_rad,
+            let center = cursor_local_phys.unwrap_or((-1000.0, -1000.0));
+            let cursor_bind_group = self.prepare_cursor_uniforms(
+                cursor_cfg,
+                camera,
+                [vp_w as f32, vp_h as f32],
+                center,
                 dpr,
-                is_square: u32::from(cursor_cfg.is_square),
-                visible: 1,
-                _pad: [0, 0],
-            };
-            self.queue.write_buffer(
-                &self.cursor_uniform_buf,
-                0,
-                bytemuck::bytes_of(&cursor_uniforms),
+                true,
             );
 
             {
@@ -2790,7 +3244,7 @@ impl GpuRenderer {
                     multiview_mask: None,
                 });
                 pass.set_pipeline(&self.cursor_pipeline);
-                pass.set_bind_group(0, &self.cursor_bind_group, &[]);
+                pass.set_bind_group(0, cursor_bind_group, &[]);
                 pass.draw(0..6, 0..1);
             }
         }
@@ -2898,32 +3352,17 @@ impl GpuRenderer {
         // Upload GPU brush cursor ring uniforms
         let dpr = viewport.safe_dpr();
         let show_cursor = cursor_cfg.visible && !cursor_suppressed && cursor_local_phys.is_some();
-        let (cx_phys, cy_phys) = cursor_local_phys.unwrap_or((-1000.0, -1000.0));
-        let diam_css = (cursor_cfg.size * camera.zoom.max(0.01)).max(4.0);
-        let thick = cursor_cfg.thickness_ratio.clamp(0.05, 1.0);
-        let (w_css, h_css) = if cursor_cfg.thickness_vertical {
-            (diam_css * thick, diam_css)
-        } else {
-            (diam_css, diam_css * thick)
-        };
-        let flip_sign = if camera.flip_x ^ camera.flip_y { -1.0 } else { 1.0 };
-        let total_angle_rad = (camera.rotation + flip_sign * cursor_cfg.tip_angle_deg).to_radians();
-
-        let cursor_uniforms = CursorUniforms {
-            viewport_size_phys: [vp_w as f32, vp_h as f32],
-            center_phys: [cx_phys, cy_phys],
-            half_extents_phys: [(w_css * 0.5 * dpr).max(2.0), (h_css * 0.5 * dpr).max(2.0)],
-            angle_rad: total_angle_rad,
-            dpr,
-            is_square: u32::from(cursor_cfg.is_square),
-            visible: u32::from(show_cursor),
-            _pad: [0, 0],
-        };
-        self.queue.write_buffer(
-            &self.cursor_uniform_buf,
-            0,
-            bytemuck::bytes_of(&cursor_uniforms),
-        );
+        let center = cursor_local_phys.unwrap_or((-1000.0, -1000.0));
+        let cursor_bind_group = self
+            .prepare_cursor_uniforms(
+                cursor_cfg,
+                camera,
+                [vp_w as f32, vp_h as f32],
+                center,
+                dpr,
+                show_cursor,
+            )
+            .clone();
 
         // Lazily allocate the Phase 1 PoC fallback doc texture only when this legacy path runs
         self.ensure_legacy_doc();
@@ -3011,7 +3450,7 @@ impl GpuRenderer {
 
             if show_cursor {
                 pass.set_pipeline(&self.cursor_pipeline);
-                pass.set_bind_group(0, &self.cursor_bind_group, &[]);
+                pass.set_bind_group(0, &cursor_bind_group, &[]);
                 pass.draw(0..6, 0..1);
             }
         }

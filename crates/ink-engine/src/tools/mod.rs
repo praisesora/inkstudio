@@ -26,9 +26,9 @@ use std::borrow::Cow;
 
 pub use fill::{
     enclose_and_fill_document, flood_fill_document, lasso_fill_document, paint_unfilled_document,
-    pick_color_document, pick_color_document_for_layer, EncloseFillParams, EncloseTarget,
-    FillOutcome, FillReferMode, FloodFillParams, LassoFillParams, PaintUnfilledParams,
-    PickedColorDto,
+    pick_color_document, pick_color_document_for_layer, pick_color_document_for_layer_with_radius,
+    EncloseFillParams, EncloseTarget, FillOutcome, FillReferMode, FloodFillParams, LassoFillParams,
+    PaintUnfilledParams, PickedColorDto,
 };
 pub use filters::{
     apply_filter_rgba8, apply_image_op_to_document, apply_tonal_rgba8, compute_layer_histogram,
@@ -372,6 +372,8 @@ impl GpuToolPreviewOverlay {
             occlusion_query_set: None,
             multiview_mask: None,
         });
+        pass.set_viewport(0.0, 0.0, vp_w as f32, vp_h as f32, 0.0, 1.0);
+        pass.set_scissor_rect(0, 0, vp_w, vp_h);
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, bg, &[]);
         pass.draw(0..6, 0..1);
@@ -400,3 +402,6 @@ impl GpuToolPreviewOverlay {
         queue.submit(Some(enc.finish()));
     }
 }
+
+#[cfg(test)]
+mod wave2c_tools_tests;

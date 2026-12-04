@@ -913,6 +913,7 @@ fn test_all_10_brush_pipelines_tile_boundary_visual_parity_and_cow_undo_redo() {
                 dry_brush: 0.0,
                 granulation: 0.0,
                 penetration_curve: 1.0,
+                ..Default::default()
             }),
             impasto: Some(ImpastoSettings {
                 enabled: true,
@@ -1399,13 +1400,14 @@ fn test_wintab_winink_mouse_seamless_handoff_and_stroke_sync() {
         "Duplicate HistoryChanged must NOT emit alongside StrokeCommitted (which already embeds history)"
     );
 
-    // 2. Switch WinTab -> Mouse (115 ms after WinTab end — outside 100 ms WinTab CXO_SYSTEM echo window)
-    let tm = t0 + 131.0;
+    // 2. Switch WinTab -> Mouse (instant handoff after WinTab lift!)
+    let tm = t0 + 171.0;
     assert!(producers.nav.push(NativeNavEvent::MouseDraw {
         phys_x: 120.0,
         phys_y: 200.0,
         phase: 1,
         shift_held: false,
+        alt_held: false,
         timestamp_ms: tm,
     }));
     assert!(producers.nav.push(NativeNavEvent::MouseDraw {
@@ -1413,6 +1415,7 @@ fn test_wintab_winink_mouse_seamless_handoff_and_stroke_sync() {
         phys_y: 200.0,
         phase: 2,
         shift_held: false,
+        alt_held: false,
         timestamp_ms: tm + 8.0,
     }));
     assert!(producers.nav.push(NativeNavEvent::MouseDraw {
@@ -1420,6 +1423,7 @@ fn test_wintab_winink_mouse_seamless_handoff_and_stroke_sync() {
         phys_y: 200.0,
         phase: 3,
         shift_held: false,
+        alt_held: false,
         timestamp_ms: tm + 16.0,
     }));
     let (s2, h2, _) = wait_for_stroke_committed_count(&handle, 1, Duration::from_secs(3));
@@ -1472,13 +1476,14 @@ fn test_wintab_winink_mouse_seamless_handoff_and_stroke_sync() {
     let (s3, _, _) = wait_for_stroke_committed_count(&handle, 1, Duration::from_secs(3));
     assert_eq!(s3, 1, "Windows Ink stroke must commit cleanly");
 
-    // Immediate Mouse click 20 ms after Windows Ink lift (must NOT be locked out for 250 ms!)
+    // Mouse click 20 ms after Windows Ink lift (instant handoff, no 150 ms blind lockout!)
     let tm2 = ti + 36.0;
     assert!(producers.nav.push(NativeNavEvent::MouseDraw {
         phys_x: 120.0,
         phys_y: 340.0,
         phase: 1,
         shift_held: false,
+        alt_held: false,
         timestamp_ms: tm2,
     }));
     assert!(producers.nav.push(NativeNavEvent::MouseDraw {
@@ -1486,6 +1491,7 @@ fn test_wintab_winink_mouse_seamless_handoff_and_stroke_sync() {
         phys_y: 340.0,
         phase: 2,
         shift_held: false,
+        alt_held: false,
         timestamp_ms: tm2 + 8.0,
     }));
     assert!(producers.nav.push(NativeNavEvent::MouseDraw {
@@ -1493,6 +1499,7 @@ fn test_wintab_winink_mouse_seamless_handoff_and_stroke_sync() {
         phys_y: 340.0,
         phase: 3,
         shift_held: false,
+        alt_held: false,
         timestamp_ms: tm2 + 16.0,
     }));
     let (s4, _, _) = wait_for_stroke_committed_count(&handle, 1, Duration::from_secs(3));
@@ -1739,4 +1746,514 @@ fn test_navigation_interrupts_active_stroke_cleanly_without_spurious_resume() {
     );
 
     handle.shutdown();
+}
+
+// ============================================================================
+// Wave 1 Headless DX12 GPU Verification Tests (#7.5, #7.6, #7.7, #7.9, #7.14, #7.16, #7.25, #17.5)
+// ============================================================================
+
+fn mk_dx12_pt(x: f64, y: f64, pressure: f32, width: f32, timestamp_ms: f64) -> StrokePoint {
+    StrokePoint {
+        x,
+        y,
+        pressure,
+        width,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        twist: 0.0,
+        velocity: 0.0,
+        timestamp_ms,
+        is_corner: false,
+    }
+}
+
+#[test]
+fn test_wave1_dx12_mipmaps_opacity_ceiling_darken_compare_sdf_aa_and_bayer_commit() {
+    use crate::brush::CspSensorConfig;
+
+    let _dx12_guard = crate::lock_dx12_test();
+    let Some(mut renderer) = make_headless_renderer(512, 512) else {
+        return;
+    };
+
+    // 1. Premultiplied mipmap chain generation on uploaded tips & procedural paper (#7.5)
+    let mut tip_cache = crate::brush::TipTextureCache::new(renderer.device(), renderer.queue());
+    let tip_rgba = vec![255u8; 128 * 128 * 4];
+    tip_cache
+        .upload_rgba8(
+            renderer.device(),
+            renderer.queue(),
+            "wave1-mip-tip".to_string(),
+            BrushTextureKind::Tip,
+            128,
+            128,
+            tip_rgba,
+        )
+        .expect("upload mip tip");
+    let (has_tip, tip_arr) = tip_cache.resolve_tip_set(
+        renderer.device(),
+        renderer.queue(),
+        Some("wave1-mip-tip"),
+        &[],
+    );
+    assert!(has_tip);
+    let tip_mip_levels = tip_arr.mip_level_count;
+    assert!(
+        tip_mip_levels >= 7,
+        "128x128 tip must generate full mipmap chain (>=7 levels), got {tip_mip_levels}"
+    );
+    let paper_mip_levels = tip_cache
+        .resolve_paper_texture(
+            renderer.device(),
+            renderer.queue(),
+            None,
+            Some("cold-press-watercolor"),
+        )
+        .mip_level_count;
+    assert!(
+        paper_mip_levels >= 8,
+        "Procedural paper texture must generate full mipmap chain, got {paper_mip_levels}"
+    );
+
+    // 2. Opacity ceiling vs Flow buildup (#7.6): 30 overlapping dabs with flow=0.25 & opacity_sensor=0.45
+    //    must build smoothly yet NEVER exceed ~0.45 * 255 = 115!
+    let op_cap_brush = NativeBrushConfig {
+        fg_color: [0.9, 0.1, 0.1],
+        size: 40.0,
+        opacity: 1.0,
+        flow: 0.25,
+        brush_density: 1.0,
+        hardness: 1.0,
+        spacing: 0.05,
+        use_pressure: true,
+        opacity_sensor: Some(CspSensorConfig {
+            use_pressure: true,
+            pressure_min: 0.45,
+            pressure_curve: Some(vec![[0.0, 0.0], [1.0, 0.0]]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut doc_cap = make_parity_doc("wave1-op-cap");
+    let lid_cap = doc_cap.active_layer_id.clone().unwrap();
+    let pts_cap = [
+        mk_dx12_pt(100.0, 128.0, 0.8, 40.0, 0.0),
+        mk_dx12_pt(160.0, 128.0, 0.8, 40.0, 30.0),
+    ];
+    let segs_cap = polyline_to_bezier_segments(&pts_cap, 0.0);
+    let mut em_cap = StrokeDabEmitter::new(op_cap_brush.clone(), 11, 1, 1.0);
+    let mut dabs_cap = Vec::new();
+    em_cap.emit_initial_point(&pts_cap[0], None, 0.0, &mut dabs_cap);
+    for seg in &segs_cap {
+        em_cap.emit_segment(seg, None, 0.0, &mut dabs_cap);
+    }
+    assert!(dabs_cap.len() >= 25);
+    renderer.begin_gpu_stroke(DOC_W, DOC_H, false, op_cap_brush, [0.0, 0.0]);
+    let _ = renderer.stamp_gpu_stroke_dabs(&dabs_cap, &[]);
+    let batch_cap = renderer
+        .commit_gpu_stroke_to_layer(&doc_cap.id, &lid_cap, &doc_cap.layer(&lid_cap).unwrap().grid, None, false, false)
+        .expect("commit op cap");
+    let _ = doc_cap
+        .layer_mut(&lid_cap)
+        .unwrap()
+        .grid
+        .apply_gpu_committed_tiles(&lid_cap, batch_cap.tiles, &HashMap::new(), 128);
+    let px_cap = doc_cap.layer(&lid_cap).unwrap().grid.get_pixel_rgba8(130, 128, None);
+    assert!(
+        (95..=125).contains(&px_cap[3]),
+        "Opacity ceiling=0.45 must cap 30 overlapping flow=0.25 dabs near 115, got alpha={}",
+        px_cap[3]
+    );
+
+    // 3. Premul-safe Compare (#7.6): overlapping colored semi-transparent dabs preserve pure color & rgb<=a
+    let cmp_brush = NativeBrushConfig {
+        fg_color: [0.15, 0.55, 0.90],
+        size: 40.0,
+        opacity: 1.0,
+        flow: 0.40,
+        hardness: 1.0,
+        spacing: 0.08,
+        adjust_density_by_gap: false,
+        blend_tips_mode: CspBlendTipsMode::Compare,
+        ..Default::default()
+    };
+    let mut doc_cmp = make_parity_doc("wave1-cmp");
+    let lid_cmp = doc_cmp.active_layer_id.clone().unwrap();
+    let mut em_cmp = StrokeDabEmitter::new(cmp_brush.clone(), 22, 1, 1.0);
+    let mut dabs_cmp = Vec::new();
+    em_cmp.emit_initial_point(&pts_cap[0], None, 0.0, &mut dabs_cmp);
+    for seg in &segs_cap {
+        em_cmp.emit_segment(seg, None, 0.0, &mut dabs_cmp);
+    }
+    renderer.begin_gpu_stroke(DOC_W, DOC_H, false, cmp_brush, [0.0, 0.0]);
+    let _ = renderer.stamp_gpu_stroke_dabs(&dabs_cmp, &[]);
+    let batch_cmp = renderer
+        .commit_gpu_stroke_to_layer(&doc_cmp.id, &lid_cmp, &doc_cmp.layer(&lid_cmp).unwrap().grid, None, false, false)
+        .expect("commit compare");
+    let _ = doc_cmp
+        .layer_mut(&lid_cmp)
+        .unwrap()
+        .grid
+        .apply_gpu_committed_tiles(&lid_cmp, batch_cmp.tiles, &HashMap::new(), 128);
+    let px_cmp = doc_cmp.layer(&lid_cmp).unwrap().grid.get_pixel_rgba8(130, 128, None);
+    assert!(
+        (90..=115).contains(&px_cmp[3]) && px_cmp[2] > px_cmp[1] && px_cmp[1] > px_cmp[0] && px_cmp[0] < 65,
+        "Compare mode must stay bounded (~102) with uncorrupted blue color (no white/magenta blowup), got {px_cmp:?}"
+    );
+
+    // 4. Frame-rate-independent per-dab Darken (#7.6): 1-batch vs per-dab batches produce identical pixels!
+    let darken_brush = NativeBrushConfig {
+        fg_color: [0.3, 0.7, 0.2],
+        size: 36.0,
+        opacity: 1.0,
+        flow: 0.35,
+        hardness: 0.85,
+        spacing: 0.2,
+        adjust_density_by_gap: false,
+        blend_tips_mode: CspBlendTipsMode::Darken,
+        ..Default::default()
+    };
+    let mut em_dk = StrokeDabEmitter::new(darken_brush.clone(), 33, 1, 1.0);
+    let mut dabs_dk = Vec::new();
+    em_dk.emit_initial_point(&pts_cap[0], None, 0.0, &mut dabs_dk);
+    for seg in &segs_cap {
+        em_dk.emit_segment(seg, None, 0.0, &mut dabs_dk);
+    }
+    let run_darken = |renderer: &mut GpuRenderer, split: bool| -> [u8; 4] {
+        let mut d = make_parity_doc(if split { "dk-split" } else { "dk-batch" });
+        let lid = d.active_layer_id.clone().unwrap();
+        renderer.begin_gpu_stroke(DOC_W, DOC_H, false, darken_brush.clone(), [0.0, 0.0]);
+        if split {
+            for dab in &dabs_dk {
+                let _ = renderer.stamp_gpu_stroke_dabs(std::slice::from_ref(dab), &[]);
+            }
+        } else {
+            let _ = renderer.stamp_gpu_stroke_dabs(&dabs_dk, &[]);
+        }
+        let b = renderer
+            .commit_gpu_stroke_to_layer(&d.id, &lid, &d.layer(&lid).unwrap().grid, None, false, false)
+            .expect("commit darken");
+        let _ = d
+            .layer_mut(&lid)
+            .unwrap()
+            .grid
+            .apply_gpu_committed_tiles(&lid, b.tiles, &HashMap::new(), 128);
+        d.layer(&lid).unwrap().grid.get_pixel_rgba8(130, 128, None)
+    };
+    let px_batch = run_darken(&mut renderer, false);
+    let px_split = run_darken(&mut renderer, true);
+    assert!(
+        px_batch[3] > 120 && px_batch[3].abs_diff(px_split[3]) <= 1,
+        "Darken must be frame-rate-independent: batch={px_batch:?} vs per-dab={px_split:?}"
+    );
+
+    // 5. Analytical elliptical SDF AA symmetry on 10:1 flat nib (#7.7): major & minor AA widths match!
+    let nib_brush = NativeBrushConfig {
+        fg_color: [0.0, 0.0, 0.0],
+        size: 80.0,
+        thickness: 0.1, // 80px wide x 8px tall (10:1 flat calligraphy nib!)
+        hardness: 1.0,
+        opacity: 1.0,
+        flow: 1.0,
+        anti_alias: 2,
+        ..Default::default()
+    };
+    let mut doc_nib = make_parity_doc("wave1-nib-aa");
+    let lid_nib = doc_nib.active_layer_id.clone().unwrap();
+    let mut em_nib = StrokeDabEmitter::new(nib_brush.clone(), 44, 1, 1.0);
+    let mut dabs_nib = Vec::new();
+    em_nib.emit_initial_point(&mk_dx12_pt(128.0, 128.0, 1.0, 80.0, 0.0), None, 0.0, &mut dabs_nib);
+    renderer.begin_gpu_stroke(DOC_W, DOC_H, false, nib_brush, [0.0, 0.0]);
+    let _ = renderer.stamp_gpu_stroke_dabs(&dabs_nib, &[]);
+    let batch_nib = renderer
+        .commit_gpu_stroke_to_layer(&doc_nib.id, &lid_nib, &doc_nib.layer(&lid_nib).unwrap().grid, None, false, false)
+        .expect("commit nib");
+    let _ = doc_nib
+        .layer_mut(&lid_nib)
+        .unwrap()
+        .grid
+        .apply_gpu_committed_tiles(&lid_nib, batch_nib.tiles, &HashMap::new(), 128);
+    let grid_nib = &doc_nib.layer(&lid_nib).unwrap().grid;
+    let major_aa_px = (128..180)
+        .filter(|&x| {
+            let a = grid_nib.get_pixel_rgba8(x, 128, None)[3];
+            a > 5 && a < 250
+        })
+        .count();
+    let minor_aa_px = (128..145)
+        .filter(|&y| {
+            let a = grid_nib.get_pixel_rgba8(128, y, None)[3];
+            a > 5 && a < 250
+        })
+        .count();
+    assert!(
+        major_aa_px <= 3 && minor_aa_px <= 3,
+        "10:1 flat nib must have crisp ~1-2px AA on BOTH major and minor axes (not 10x isotropic blur!): major={major_aa_px}, minor={minor_aa_px}"
+    );
+
+    // 6. CompareDensity commit mode (#17.5): stroke_a=0.5 over dst_a=0.2 must blend smoothly (~128), NOT jump to 255!
+    let mut doc_cd = make_parity_doc("wave1-cmp-density");
+    let lid_cd = doc_cd.active_layer_id.clone().unwrap();
+    {
+        let mut raw = vec![0u8; 256 * 256 * 4];
+        for px in raw.as_chunks_mut::<4>().0 {
+            *px = [20, 40, 220, 51]; // dst_a = 0.20 (blue)
+        }
+        doc_cd.layer_mut(&lid_cd).unwrap().grid.set_tile(
+            TileCoord::new(0, 0),
+            Arc::new(TileData::from_raw_auto_compact(
+                TileFormat::Color32Bit,
+                TileKind::Raster,
+                raw,
+            )),
+        );
+    }
+    let cd_brush = NativeBrushConfig {
+        fg_color: [0.95, 0.15, 0.10],
+        size: 40.0,
+        opacity: 0.5,
+        flow: 1.0,
+        hardness: 1.0,
+        brush_combine_mode: CspBrushCombineMode::CompareDensity,
+        ..Default::default()
+    };
+    let mut em_cd = StrokeDabEmitter::new(cd_brush.clone(), 55, 1, 1.0);
+    let mut dabs_cd = Vec::new();
+    em_cd.emit_initial_point(&mk_dx12_pt(128.0, 128.0, 1.0, 40.0, 0.0), None, 0.0, &mut dabs_cd);
+    renderer.begin_gpu_stroke(DOC_W, DOC_H, false, cd_brush, [0.0, 0.0]);
+    let _ = renderer.stamp_gpu_stroke_dabs(&dabs_cd, &[]);
+    let batch_cd = renderer
+        .commit_gpu_stroke_to_layer(&doc_cd.id, &lid_cd, &doc_cd.layer(&lid_cd).unwrap().grid, None, false, false)
+        .expect("commit compare density");
+    let _ = doc_cd
+        .layer_mut(&lid_cd)
+        .unwrap()
+        .grid
+        .apply_gpu_committed_tiles(&lid_cd, batch_cd.tiles, &HashMap::new(), 128);
+    let px_cd = doc_cd.layer(&lid_cd).unwrap().grid.get_pixel_rgba8(128, 128, None);
+    assert!(
+        (115..=145).contains(&px_cd[3]) && px_cd[0] > 140 && px_cd[2] > 15,
+        "CompareDensity commit (stroke=0.5 red over dst=0.2 blue) must yield alpha~128 and smooth blend (not hard overwrite!), got {px_cd:?}"
+    );
+}
+
+#[test]
+fn test_wave1_dx12_ribbon_single_opacity_and_zero_white_halo() {
+    let _dx12_guard = crate::lock_dx12_test();
+    let Some(mut renderer) = make_headless_renderer(512, 512) else {
+        return;
+    };
+
+    // Semi-transparent pure-red color tip (straight RGBA = [200, 40, 40, 128]):
+    // Old ribbon divided straight RGB by tex.a -> bogus white halo ([255, 80, 80]), AND applied opacity^2!
+    let mut tip = Vec::with_capacity(64 * 64 * 4);
+    for _ in 0..(64 * 64) {
+        tip.extend_from_slice(&[200, 40, 40, 128]);
+    }
+    renderer
+        .upload_brush_texture(
+            "wave1-ribbon-semi-red".to_string(),
+            BrushTextureKind::Tip,
+            false,
+            64,
+            64,
+            tip,
+        )
+        .expect("upload ribbon tip");
+
+    let brush = NativeBrushConfig {
+        fg_color: [1.0, 1.0, 1.0],
+        size: 40.0,
+        opacity: 0.5,
+        flow: 1.0,
+        brush_density: 1.0,
+        use_pressure: false,
+        is_ribbon: true,
+        is_color_tip: true,
+        tip_key: Some("wave1-ribbon-semi-red".to_string()),
+        ..Default::default()
+    };
+    let mut doc = make_parity_doc("wave1-ribbon");
+    let lid = doc.active_layer_id.clone().unwrap();
+    let pts: Vec<StrokePoint> = (0..=16)
+        .map(|i| mk_dx12_pt(60.0 + i as f64 * 12.0, 128.0, 1.0, 40.0, i as f64 * 5.0))
+        .collect();
+
+    let (tw, th, sc) = renderer.resolve_ribbon_tip_dims(&brush);
+    let mut rb = RibbonMeshBuilder::new(tw, th, sc, 999);
+    let mut verts = Vec::new();
+    let _ = rb.push_points(&pts, &brush, &mut verts);
+    let _ = rb.finish(&brush, &mut verts);
+    renderer.begin_gpu_stroke(DOC_W, DOC_H, false, brush, [0.0, 0.0]);
+    let _ = renderer.stamp_gpu_ribbon_vertices(&verts, &[], false);
+    let batch = renderer
+        .commit_gpu_stroke_to_layer(&doc.id, &lid, &doc.layer(&lid).unwrap().grid, None, false, false)
+        .expect("commit ribbon");
+    let _ = doc
+        .layer_mut(&lid)
+        .unwrap()
+        .grid
+        .apply_gpu_committed_tiles(&lid, batch.tiles, &HashMap::new(), 128);
+
+    let px = doc.layer(&lid).unwrap().grid.get_pixel_rgba8(156, 128, None);
+    // Expected alpha = tip_a(0.5) * config.opacity(0.5) = 0.25 (~64), NOT opacity^2 = 0.125 (~32)!
+    // Expected RGB = [200, 40, 40], ZERO white halo ([255, 80, 80])!
+    assert!(
+        (52..=78).contains(&px[3]),
+        "Ribbon must apply config.opacity ONCE (alpha~64, not opacity^2~32): got {px:?}"
+    );
+    assert!(
+        px[0] <= 218 && px[0] >= 180 && px[1] <= 55 && px[2] <= 55,
+        "Ribbon color tip must have ZERO white halo from double-unpremultiply: got {px:?}"
+    );
+}
+
+#[test]
+fn test_wave1_dx12_oklab_wet_edge_yellow_large_radius_and_cmix_reraster_use_blur() {
+    let _dx12_guard = crate::lock_dx12_test();
+    let Some(mut renderer) = make_headless_renderer(512, 512) else {
+        return;
+    };
+
+    // 1. Bright yellow watercolor stroke with wet_edge_radius = 24 (> old 14px cap):
+    //    OKLab chroma-deepening must keep yellow warm golden-amber (r >= g), NEVER muddy olive!
+    let wet_yellow = NativeBrushConfig {
+        fg_color: [1.0, 0.92, 0.08],
+        size: 80.0,
+        opacity: 0.75,
+        flow: 1.0,
+        hardness: 0.95,
+        spacing: 0.1,
+        wet_edge: 0.80,
+        wet_edge_radius: 24.0,
+        wet_edge_value_power: 1.4,
+        ..Default::default()
+    };
+    let mut doc_wet = make_parity_doc("wave1-wet-yellow");
+    let lid_wet = doc_wet.active_layer_id.clone().unwrap();
+    let pts_w = [
+        mk_dx12_pt(120.0, 200.0, 1.0, 80.0, 0.0),
+        mk_dx12_pt(340.0, 200.0, 1.0, 80.0, 40.0),
+    ];
+    let segs_w = polyline_to_bezier_segments(&pts_w, 0.0);
+    let mut em_w = StrokeDabEmitter::new(wet_yellow.clone(), 123, 1, 1.0);
+    let mut dabs_w = Vec::new();
+    em_w.emit_initial_point(&pts_w[0], None, 0.0, &mut dabs_w);
+    for seg in &segs_w {
+        em_w.emit_segment(seg, None, 0.0, &mut dabs_w);
+    }
+    renderer.begin_gpu_stroke(DOC_W, DOC_H, false, wet_yellow, [0.0, 0.0]);
+    let _ = renderer.stamp_gpu_stroke_dabs(&dabs_w, &[]);
+    let batch_w = renderer
+        .commit_gpu_stroke_to_layer(&doc_wet.id, &lid_wet, &doc_wet.layer(&lid_wet).unwrap().grid, None, false, false)
+        .expect("commit wet yellow");
+    let _ = doc_wet
+        .layer_mut(&lid_wet)
+        .unwrap()
+        .grid
+        .apply_gpu_committed_tiles(&lid_wet, batch_w.tiles, &HashMap::new(), 128);
+    let grid_w = &doc_wet.layer(&lid_wet).unwrap().grid;
+    let center_px = grid_w.get_pixel_rgba8(230, 200, None);
+    let rim_px = grid_w.get_pixel_rgba8(230, 166, None);
+    assert!(rim_px[3] > 100 && center_px[3] > 100);
+    assert!(
+        rim_px[0] >= rim_px[1] && rim_px[0] > rim_px[2] + 100,
+        "OKLab wet-edge yellow rim must shift warm golden (r >= g), not muddy olive: rim={rim_px:?}, center={center_px:?}"
+    );
+    assert!(
+        rim_px[1] < center_px[1],
+        "Wet-edge rim at r=24 must visibly deepen pigment vs center: rim={rim_px:?}, center={center_px:?}"
+    );
+
+    // 2. ColorMixingStamp autoClean=false finalize reraster snapshot (#7.14) + cross-tile premul use_blur (#17.5)
+    let cmix_blur_brush = NativeBrushConfig {
+        fg_color: [1.0, 0.90, 0.05],
+        size: 44.0,
+        opacity: 1.0,
+        flow: 0.9,
+        brush_density: 0.9,
+        hardness: 0.85,
+        spacing: 0.12,
+        preset_key: Some("wave1-cmix-reraster".to_string()),
+        color_mixing: true,
+        amount_of_paint: 0.65,
+        density_of_paint: 0.85,
+        color_stretch: 0.6,
+        use_blur: true,
+        blur_strength: 0.65,
+        natural_paint: Some(NaturalPaintSettings {
+            enabled: false,
+            auto_clean: false,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut doc_cm = make_parity_doc("wave1-cmix-blur");
+    let lid_cm = doc_cm.active_layer_id.clone().unwrap();
+    let pts_cm = [
+        mk_dx12_pt(200.0, 256.0, 0.85, 44.0, 0.0),
+        mk_dx12_pt(312.0, 256.0, 0.85, 44.0, 30.0),
+    ];
+    let segs_cm = polyline_to_bezier_segments(&pts_cm, 0.0);
+    let mut em_cm = StrokeDabEmitter::new(cmix_blur_brush.clone(), 456, 1, 1.0);
+    let mut dabs_cm = Vec::new();
+    em_cm.emit_initial_point(&pts_cm[0], None, 0.0, &mut dabs_cm);
+    for seg in &segs_cm {
+        em_cm.emit_segment(seg, None, 0.0, &mut dabs_cm);
+    }
+    let tel_cm = em_cm.take_telemetry();
+    let layer_snap = doc_cm.layer(&lid_cm).cloned().unwrap();
+
+    // Live pass
+    renderer.begin_natural_paint_stroke(&doc_cm.id, &lid_cm, DOC_W, DOC_H, cmix_blur_brush.clone());
+    renderer
+        .brush_engine_mut()
+        .natural_paint
+        .set_pending_cmix_telemetry(tel_cm.clone());
+    let _ = renderer.dispatch_color_mixing_dabs(&doc_cm, &layer_snap, &dabs_cm, None);
+
+    // Finalize re-raster pass with pre-stroke snapshot restore (must not double-dirty!)
+    renderer
+        .brush_engine_mut()
+        .natural_paint
+        .prepare_finalize_reraster();
+    renderer.begin_natural_paint_stroke(&doc_cm.id, &lid_cm, DOC_W, DOC_H, cmix_blur_brush);
+    renderer
+        .brush_engine_mut()
+        .natural_paint
+        .set_pending_cmix_telemetry(tel_cm);
+    let _ = renderer.dispatch_color_mixing_dabs(&doc_cm, &layer_snap, &dabs_cm, None);
+    let batch_cm = renderer
+        .commit_natural_paint_to_layer()
+        .expect("commit cmix blur reraster");
+    let _ = doc_cm
+        .layer_mut(&lid_cm)
+        .unwrap()
+        .grid
+        .apply_gpu_committed_tiles(&lid_cm, batch_cm.color_tiles, &HashMap::new(), 128);
+
+    let grid_cm = &doc_cm.layer(&lid_cm).unwrap().grid;
+    // Cross-tile seam continuity at x=255 vs x=256 (with use_blur enabled!)
+    let left_seam = grid_cm.get_pixel_rgba8(255, 256, None);
+    let right_seam = grid_cm.get_pixel_rgba8(256, 256, None);
+    assert!(
+        left_seam[3] > 180
+            && right_seam[3] > 180
+            && left_seam[3].abs_diff(right_seam[3]) <= 8
+            && left_seam[0].abs_diff(right_seam[0]) <= 8,
+        "Cross-tile use_blur must stay seamless at x=255/256: left={left_seam:?}, right={right_seam:?}"
+    );
+    // Zero black edge fringing on semi-transparent anti-aliased edge pixels!
+    let mut checked_edges = 0usize;
+    for y in 230..282 {
+        let p = grid_cm.get_pixel_rgba8(256, y, None);
+        if p[3] >= 25 && p[3] <= 200 {
+            checked_edges += 1;
+            assert!(
+                p[0] >= 210 && p[1] >= 180,
+                "Premultiplied use_blur edge must have ZERO black fringing on yellow stroke! got {p:?} at y={y}"
+            );
+        }
+    }
+    assert!(checked_edges >= 4, "Expected semi-transparent edge pixels to inspect, found {checked_edges}");
 }

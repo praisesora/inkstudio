@@ -20,6 +20,11 @@ import { LightSourceWidget } from '../LightSourceWidget';
 import { PigmentBlendControl } from '../PigmentBlendControl';
 import { PressureCurveEditor } from '../PressureCurveEditor';
 import {
+  buildPenMinSizePatch,
+  buildPenPressureCurvePatch,
+  buildPenPressureTogglePatch,
+} from '../../utils/pressureCurve';
+import {
   StudioSection,
   StudioSegmented,
   StudioSlider,
@@ -441,18 +446,50 @@ export const DynamicsSensorMatrixTab: React.FC<BrushStudioTabProps> = ({ bs, onP
         <div className="pt-2 border-t border-ui-subtle space-y-1.5">
           <StudioToggle
             label={t('Stylus Pressure')}
-            checked={Boolean(sensor.usePressure)}
-            onChange={(v) => patchSensor({ usePressure: v })}
+            checked={
+              selectedTarget === 'sizeSensor'
+                ? bs.usePressure !== false && sensor.usePressure !== false
+                : Boolean(sensor.usePressure)
+            }
+            onChange={(v) => {
+              if (selectedTarget === 'sizeSensor') {
+                onPatch({
+                  ...buildPenPressureTogglePatch(bs, v),
+                  sizeSensor: { ...sensor, usePressure: v },
+                });
+              } else {
+                patchSensor({ usePressure: v });
+              }
+            }}
           />
-          {sensor.usePressure && (
+          {(selectedTarget === 'sizeSensor'
+            ? bs.usePressure !== false && sensor.usePressure !== false
+            : Boolean(sensor.usePressure)) && (
             <StudioSlider
               label={t('Minimum at Zero Pressure')}
-              value={Math.round((sensor.pressureMin ?? 0) * 100)}
+              value={Math.round(
+                (selectedTarget === 'sizeSensor'
+                  ? (sensor.pressureMin ?? bs.minSizeFactor ?? 0)
+                  : (sensor.pressureMin ?? 0)) * 100
+              )}
               min={0}
               max={100}
               defaultValue={0}
-              valueLabel={`${Math.round((sensor.pressureMin ?? 0) * 100)}%`}
-              onChange={(v) => patchSensor({ pressureMin: v / 100 })}
+              valueLabel={`${Math.round(
+                (selectedTarget === 'sizeSensor'
+                  ? (sensor.pressureMin ?? bs.minSizeFactor ?? 0)
+                  : (sensor.pressureMin ?? 0)) * 100
+              )}%`}
+              onChange={(v) => {
+                if (selectedTarget === 'sizeSensor') {
+                  onPatch({
+                    ...buildPenMinSizePatch(bs, v / 100),
+                    sizeSensor: { ...sensor, pressureMin: v / 100 },
+                  });
+                } else {
+                  patchSensor({ pressureMin: v / 100 });
+                }
+              }}
             />
           )}
 
@@ -494,6 +531,12 @@ export const DynamicsSensorMatrixTab: React.FC<BrushStudioTabProps> = ({ bs, onP
         <div className="pt-2 border-t border-ui-subtle">
           <div className="text-[10px] text-ui-muted mb-1.5">{t('Response Curve')}</div>
           <PressureCurveEditor
+            variant="compact"
+            presets="pen"
+            showHeader={false}
+            showEnabledToggle={false}
+            showTestStrip={false}
+            height={144}
             value={{
               enabled: true,
               preset: 'custom',
@@ -503,9 +546,13 @@ export const DynamicsSensorMatrixTab: React.FC<BrushStudioTabProps> = ({ bs, onP
               ],
             }}
             onChange={(next) => {
-              patchSensor({ pressureCurve: next.points });
               if (selectedTarget === 'sizeSensor') {
-                onPatch({ pressureCurve: next.points });
+                onPatch({
+                  ...buildPenPressureCurvePatch(bs, next.points),
+                  sizeSensor: { ...sensor, pressureCurve: next.points },
+                });
+              } else {
+                patchSensor({ pressureCurve: next.points });
               }
             }}
           />
@@ -680,7 +727,6 @@ export const AboutPresetsTab: React.FC<AboutPresetsTabProps> = ({
             <option value="brush">{t('Brush')}</option>
             <option value="blend">{t('Blend')}</option>
             <option value="natural-paint">{t('Natural Paint')}</option>
-            <option value="texture-fx">{t('Texture & FX')}</option>
             <option value="custom">{t('Custom')}</option>
           </select>
         </div>

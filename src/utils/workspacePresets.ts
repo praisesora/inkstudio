@@ -538,9 +538,23 @@ export const LEGACY_DEFAULT_QUICK_BRUSH_IDS: BrushPresetId[] = [
 ];
 
 function isLegacyDefaultQuickBrushIds(brushIds: BrushPresetId[]): boolean {
-  return (
+  const matchesRaw =
     brushIds.length === LEGACY_DEFAULT_QUICK_BRUSH_IDS.length &&
-    brushIds.every((id, idx) => id === LEGACY_DEFAULT_QUICK_BRUSH_IDS[idx])
+    brushIds.every((id, idx) => id === LEGACY_DEFAULT_QUICK_BRUSH_IDS[idx]);
+  if (matchesRaw) return true;
+
+  const migratedLegacy: BrushPresetId[] = [];
+  const seen = new Set<string>();
+  for (const rawId of LEGACY_DEFAULT_QUICK_BRUSH_IDS) {
+    const id = migrateLegacyPresetId(rawId);
+    if (!seen.has(id)) {
+      seen.add(id);
+      migratedLegacy.push(id);
+    }
+  }
+  return (
+    brushIds.length === migratedLegacy.length &&
+    brushIds.every((id, idx) => id === migratedLegacy[idx])
   );
 }
 
@@ -2284,7 +2298,12 @@ function sanitizeQuickAccessItems(raw: unknown): QuickAccessItem[] {
     ) {
       items.push({ id, kind: 'color', label, color: r.color });
     } else if (r.kind === 'brush' && typeof r.brushPresetId === 'string' && r.brushPresetId.trim()) {
-      items.push({ id, kind: 'brush', label, brushPresetId: r.brushPresetId });
+      items.push({
+        id,
+        kind: 'brush',
+        label,
+        brushPresetId: migrateLegacyPresetId(r.brushPresetId.trim()),
+      });
     }
   }
   return items;

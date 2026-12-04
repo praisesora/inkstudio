@@ -538,7 +538,7 @@ describe('Custom SubTool Groups (CSP-style) & Instrument Navigation', () => {
     const painting = subToolGroupStoreActions.createGroup({
       name: 'Painting',
       color: '#34d399',
-      initialBrushIds: ['oil-flat-alla-prima'],
+      initialBrushIds: ['alla-prima-portrait-flat'],
     });
 
     expect(useSubToolGroupStore.getState().groups.map((g) => g.name)).toEqual([
@@ -551,15 +551,15 @@ describe('Custom SubTool Groups (CSP-style) & Instrument Navigation', () => {
     const afterMove = useSubToolGroupStore.getState().groups;
     expect(afterMove.find((g) => g.id === inking.id)?.brushIds).toEqual(['g-pen']);
     expect(afterMove.find((g) => g.id === painting.id)?.brushIds).toEqual([
-      'oil-flat-alla-prima',
+      'alla-prima-portrait-flat',
       'real-g-pen',
     ]);
 
     // Reorder brushes within Painting
-    subToolGroupStoreActions.reorderBrushInGroup(painting.id, 'real-g-pen', 'oil-flat-alla-prima');
+    subToolGroupStoreActions.reorderBrushInGroup(painting.id, 'real-g-pen', 'alla-prima-portrait-flat');
     expect(
       useSubToolGroupStore.getState().groups.find((g) => g.id === painting.id)?.brushIds
-    ).toEqual(['real-g-pen', 'oil-flat-alla-prima']);
+    ).toEqual(['real-g-pen', 'alla-prima-portrait-flat']);
 
     // Rename & reorder groups
     subToolGroupStoreActions.renameGroup(inking.id, 'Manga Inks');
@@ -572,7 +572,7 @@ describe('Custom SubTool Groups (CSP-style) & Instrument Navigation', () => {
     // Persisted reload preserves custom groups, order, and activeTab
     const reloaded = loadSubToolGroupsState();
     expect(reloaded.groups.map((g) => g.name)).toEqual(['Painting', 'Manga Inks']);
-    expect(reloaded.groups[0].brushIds).toEqual(['real-g-pen', 'oil-flat-alla-prima']);
+    expect(reloaded.groups[0].brushIds).toEqual(['real-g-pen', 'alla-prima-portrait-flat']);
 
     // Sanitizer rejects invalid entries and deduplicates claimed brushes across groups
     const sanitized = sanitizeSubToolGroupsState({
@@ -587,6 +587,31 @@ describe('Custom SubTool Groups (CSP-style) & Instrument Navigation', () => {
     expect(sanitized.groups[0].brushIds).toEqual(['g-pen']);
     expect(sanitized.groups[1].brushIds).toEqual(['dot-pen']);
     expect(sanitized.activeTab).toBe('all');
+
+    // Legacy 'texture-fx' tab/overrides and removed built-in IDs normalize safely to 'brush' / surviving presets
+    const sanitizedLegacyFx = sanitizeSubToolGroupsState({
+      groups: [
+        {
+          id: 'g-fx',
+          name: 'Legacy FX',
+          brushIds: ['organic-sponge-stipple', 'linen-dry-scumble'],
+        },
+      ],
+      activeTab: 'texture-fx',
+      brushGroupOverrides: {
+        'inkb-legacy-fx': 'texture-fx',
+      },
+      builtinGroupOrders: {
+        'texture-fx': ['inkb-legacy-fx'],
+      },
+    });
+    expect(sanitizedLegacyFx.activeTab).toBe('brush');
+    expect(sanitizedLegacyFx.brushGroupOverrides).toEqual({ 'inkb-legacy-fx': 'brush' });
+    expect(sanitizedLegacyFx.builtinGroupOrders).toEqual({});
+    expect(sanitizedLegacyFx.groups[0].brushIds).toEqual([
+      'toned-chalk-scumble',
+      'alla-prima-portrait-flat',
+    ]);
 
     // Deleting custom group returns its brushes safely back to default built-in sections
     subToolGroupStoreActions.deleteGroup(painting.id);
@@ -692,8 +717,8 @@ describe('Custom SubTool Groups (CSP-style) & Instrument Navigation', () => {
     expect(stepMainTool(-1, false).tool).toBe('eraser');
     expect(stepMainTool(-1, false).tool).toBe('decoration');
     expect(stepMainTool(-1, false).tool).toBe('brush');
-    // Wrap backward from brush without open doc skips '3d' and lands on 'vector-edit'
-    expect(stepMainTool(-1, false).tool).toBe('vector-edit');
+    // Wrap backward from brush without open doc skips '3d' and lands on 'frame'
+    expect(stepMainTool(-1, false).tool).toBe('frame');
     // With open doc, '3d' is included
     expect(stepMainTool(1, true).tool).toBe('3d');
 

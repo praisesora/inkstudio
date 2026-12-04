@@ -1375,6 +1375,8 @@ fn test_dx12_frame_arenas_mid_frame_flush_preserves_uniform_offsets() {
         _pad: 0.0,
         neighbors_cardinal: [-2; 4],
         neighbors_diag: [-2; 4],
+        mask_neighbors_cardinal: [-1; 4],
+        mask_neighbors_diag: [-1; 4],
     };
 
     // Draw 1: fits cleanly in initial capacity (0 flushes)
@@ -1906,4 +1908,1406 @@ fn test_dx12_zoomed_out_thin_line_across_tile_seam_has_no_cuts() {
             );
         }
     }
+}
+
+// ============================================================================
+// Wave 2A Comprehensive Verification Suite (Compositor, VRAM, Impasto, Cursor)
+// ============================================================================
+
+/// Wave 2A Pure Unit Verification:
+/// - Unclamped `cursor_extent_css` (`thickness_ratio` in `0.05..=20.0`)
+/// - 90° tilt alignment (`compute_cursor_total_angle_rad` matches `dynamics::compute_tilt_azimuth_rad`)
+/// - 18 Hz marching-ants quantization & cadence (`GpuSelectionOverlay::quantized_ants_time`)
+/// - Compiled `LayerTree` / `LayerStackPartition` cache hits & `ScissorRect::shift`
+#[test]
+fn test_wave2a_unit_cursor_tilt_extent_tree_cache_and_ants_throttle() {
+    use crate::brush::dynamics::compute_tilt_azimuth_rad;
+    use crate::compositor::stack_cache::ScissorRect;
+    use crate::gpu::{compute_cursor_total_angle_rad, cursor_extent_css};
+    use crate::selection::GpuSelectionOverlay;
+    use crate::types::CursorRotationSource;
+
+    // 1. Unclamped thickness_ratio up to 20.0 (previously clamped to 1.0!)
+    let wide_cfg = CursorConfig {
+        size: 40.0,
+        thickness_ratio: 4.0,
+        thickness_vertical: false,
+        ..CursorConfig::default()
+    };
+    let (w, h) = cursor_extent_css(&wide_cfg, 40.0);
+    assert!(
+        (h - 40.0).abs() < 1e-3 && (w - 10.0).abs() < 1e-3,
+        "thickness_ratio=4.0 horizontal must produce (10, 40), got ({w}, {h})"
+    );
+    let vert_cfg = CursorConfig {
+        size: 40.0,
+        thickness_ratio: 4.0,
+        thickness_vertical: true,
+        ..CursorConfig::default()
+    };
+    let (vw, vh) = cursor_extent_css(&vert_cfg, 40.0);
+    assert!(
+        (vw - 40.0).abs() < 1e-3 && (vh - 10.0).abs() < 1e-3,
+        "thickness_ratio=4.0 vertical must produce (40, 10), got ({vw}, {vh})"
+    );
+
+    // 2. 90° tilt orientation alignment across normal, rotated, and flipped cameras
+    let tilt_cfg = CursorConfig {
+        rotation_source: CursorRotationSource::Tilt,
+        tip_angle_deg: 15.0,
+        orientation_offset_deg: 0.0,
+        ..CursorConfig::default()
+    };
+    for &(tx, ty) in &[(30.0f32, 0.0f32), (0.0, 30.0), (0.0, -30.0), (20.0, 20.0), (-15.0, 25.0)] {
+        let dab_az_deg = compute_tilt_azimuth_rad(tx, ty).to_degrees();
+        let engine_dyn_deg = tx.atan2(-ty).to_degrees();
+        for &(cam_rot, flip_x, flip_y) in &[
+            (0.0f32, false, false),
+            (37.0, false, false),
+            (-25.0, true, false),
+            (90.0, true, true),
+        ] {
+            let cam = CameraState {
+                rotation: cam_rot,
+                flip_x,
+                flip_y,
+                ..CameraState::default()
+            };
+            let flip_sign = if flip_x ^ flip_y { -1.0 } else { 1.0 };
+            let expected_deg = cam_rot + flip_sign * (15.0 + dab_az_deg);
+            let actual_deg = compute_cursor_total_angle_rad(&tilt_cfg, &cam, engine_dyn_deg).to_degrees();
+            let diff = ((actual_deg - expected_deg + 540.0).rem_euclid(360.0)) - 180.0;
+            assert!(
+                diff.abs() < 1e-3,
+                "Tilt cursor mismatch for ({tx},{ty}) rot={cam_rot} flip=({flip_x},{flip_y}): actual={actual_deg} expected={expected_deg}"
+            );
+        }
+    }
+
+    // 3. Marching ants ~18 Hz quantization
+    assert!((GpuSelectionOverlay::ANTS_IDLE_HZ - 18.0).abs() < 1e-4);
+    let q0 = GpuSelectionOverlay::quantized_ants_time(0.01);
+    let q1 = GpuSelectionOverlay::quantized_ants_time(0.04);
+    let q2 = GpuSelectionOverlay::quantized_ants_time(0.06);
+    assert_eq!(q0, q1, "Sub-step times inside 1/18s window must quantize identically");
+    assert!(q2 > q1, "Crossing 1/18s boundary must advance quantized ants time");
+
+    // 4. Compiled LayerTree / LayerStackPartition caching + ScissorRect::shift
+    let mut doc = make_empty_doc("doc-tree-cache", 256, 256);
+    doc.layers.push(LayerNode {
+        meta: LayerNodeMeta::new_raster("l1", "Layer 1"),
+        grid: SparseLayerGrid::new(TileFormat::Color32Bit),
+    });
+    doc.active_layer_id = Some("l1".to_string());
+    let mut tracker = LayerStackCacheTracker::new();
+    let display = CompositorDisplayConfig::default();
+    let cam = CameraState::default();
+    let _ = tracker.evaluate_cached(&doc, &display, 256, 256, 1.0, &cam);
+    let _ = tracker.evaluate_cached(&doc, &display, 256, 256, 1.0, &cam);
+    let _ = tracker.evaluate_cached(&doc, &display, 256, 256, 1.0, &cam);
+    let (hits, misses) = tracker.tree_cache_stats();
+    assert_eq!(misses, 1, "Unchanged topology must compile tree only once");
+    assert_eq!(hits, 2, "Repeated unchanged frames must hit compiled tree cache");
+
+    let sc = ScissorRect { x: 20, y: 20, width: 30, height: 30 };
+    let shifted = sc.shift(-10, 15, 100, 100);
+    assert_eq!(shifted, ScissorRect { x: 10, y: 35, width: 30, height: 30 });
+}
+
+/// Wave 2A DX12 GPU Test 1:
+/// - Growable Color `GpuTilePool` + In-Flight Slot Protection (zero dropped/overwritten tiles)
+/// - Clipped `Folder` & Clipped `FrameFolder` render visibly & clip strictly to base silhouette
+/// - Impasto lazy atlas ID bump (`impasto_atlas_id() > 0`), zoom-invariant relief at `zoom*dpr = 8.0`,
+///   and accurate `mixGroundColor` honoring blend modes (`Multiply`) + sparse layer masks!
+#[test]
+fn test_wave2a_dx12_growable_color_atlas_clipped_folders_impasto_and_mix_ground() {
+    use crate::document::ImpastoLayerLight;
+    use crate::memory::{GpuTileKey, GpuTilePool};
+    use crate::natural_paint::NaturalPaintTilePools;
+    use crate::tiles::{TileCoord, TileData, TileKind, BYTES_32BIT, BYTES_R16F, TILE_SIZE};
+    use std::sync::Arc;
+
+    let _dx12_guard = crate::lock_dx12_test();
+    let Some(mut renderer) = try_headless_renderer(128, 128) else {
+        return;
+    };
+
+    // --- 1. Growable Color Atlas & In-Flight Slot Protection ---
+    {
+        let mut small_pool = GpuTilePool::new(renderer.device(), 16 * 512 * 1024);
+        assert_eq!(small_pool.capacity(), 16);
+        small_pool.begin_frame();
+        small_pool.begin_frame_in_flight();
+
+        let doc_k = small_pool.intern_doc("grow-doc");
+        let lay_k = small_pool.intern_layer("grow-layer");
+        let mut keys = Vec::new();
+        for i in 0..24i32 {
+            // Non-solid unique tile pattern so each tile consumes its own atlas slot
+            let mut raw = vec![0u8; BYTES_32BIT];
+            raw[0] = (i * 10) as u8;
+            raw[1] = 128;
+            raw[2] = 200;
+            raw[3] = 255;
+            raw[4] = 255;
+            raw[7] = 255;
+            let tile = TileData::from_raw(TileFormat::Color32Bit, TileKind::Raster, raw);
+            let key = GpuTileKey {
+                doc_id: doc_k,
+                layer_id: lay_k,
+                lod: 0,
+                coord: TileCoord::new(i, 0),
+            };
+            let slot = small_pool
+                .ensure_tile_uploaded_growable(renderer.device(), renderer.queue(), key, &tile, None)
+                .expect("growable color upload must succeed");
+            small_pool.pin_slot(slot);
+            assert!(small_pool.is_slot_in_flight(slot));
+            keys.push(key);
+        }
+        assert!(
+            small_pool.color_atlas_grows() > 0,
+            "Color atlas must grow when 24 pinned in-flight tiles exceed initial 16-slot cap"
+        );
+        assert!(small_pool.capacity() >= 24);
+        assert_eq!(
+            small_pool.color_atlas_evictions(),
+            0,
+            "Growing color atlas must avoid evicting pinned/in-flight tiles"
+        );
+        for key in &keys {
+            assert!(
+                small_pool.get_slot(key).is_some(),
+                "Every single in-flight tile {key:?} must remain resident after atlas growth!"
+            );
+        }
+        small_pool.end_frame_in_flight();
+        small_pool.unpin_all_pinned();
+
+        // --- 5a. Impasto lazy atlas creation must bump impasto_atlas_id > 0 ---
+        let id_before = small_pool.impasto_atlas_id();
+        let _ = small_pool.ensure_impasto_atlas_texture(renderer.device());
+        let id_after = small_pool.impasto_atlas_id();
+        assert!(
+            id_after > id_before && id_after > 0,
+            "ensure_impasto_atlas_texture must bump impasto_atlas_id on lazy creation (before={id_before}, after={id_after})"
+        );
+    }
+
+    // --- 2. Clipped Folder & Clipped FrameFolder ---
+    {
+        let mut doc = make_empty_doc("doc-clipped-folder", 128, 128);
+        let mut folder_meta = LayerNodeMeta::new_folder("clip-folder", "Clipped Folder");
+        folder_meta.clipped = Some(true);
+        let mut child_meta = LayerNodeMeta::new_raster("folder-child", "Blue Child");
+        child_meta.parent_id = Some("clip-folder".to_string());
+        let base_meta = LayerNodeMeta::new_raster("base", "Base Square");
+
+        doc.layers.push(LayerNode {
+            meta: folder_meta,
+            grid: SparseLayerGrid::new(TileFormat::Color32Bit),
+        });
+        doc.layers.push(LayerNode {
+            meta: child_meta,
+            grid: SparseLayerGrid::new(TileFormat::Color32Bit),
+        });
+        doc.layers.push(LayerNode {
+            meta: base_meta,
+            grid: SparseLayerGrid::new(TileFormat::Color32Bit),
+        });
+
+        fill_layer_rect(&mut doc, "base", RectI32::new(24, 24, 80, 80), [220, 40, 40, 255]);
+        fill_layer_rect(
+            &mut doc,
+            "folder-child",
+            RectI32::new(0, 0, 128, 128),
+            [0, 120, 255, 255],
+        );
+
+        let _ = renderer.sync_document(&mut doc, None);
+        let (w, _, rgba) = renderer
+            .render_document_flattened(&doc, None, &FlattenOptions::default())
+            .expect("flatten clipped folder");
+        // Inside base silhouette -> clipped folder blue child MUST be visible!
+        let inside = pixel_at(&rgba, w, 64, 64);
+        assert!(
+            inside[0] < 15 && (inside[1] as i32 - 120).abs() <= 4 && inside[2] > 240 && inside[3] == 255,
+            "Clipped folder child must render visibly inside base silhouette, got {inside:?}"
+        );
+        // Outside base silhouette -> strictly clipped to transparent!
+        let outside = pixel_at(&rgba, w, 8, 8);
+        assert_eq!(
+            outside[3], 0,
+            "Clipped folder must be clipped completely outside base silhouette, got {outside:?}"
+        );
+        renderer.tile_pool_mut().invalidate_document(&doc.id);
+    }
+
+    // --- 5b. Accurate `mixGroundColor` (Multiply blend mode + Sparse Layer Mask!) ---
+    {
+        let mut doc = make_empty_doc("doc-mix-ground", 256, 256);
+        let active_meta = LayerNodeMeta::new_raster("active", "Active");
+        let mut mult_meta = LayerNodeMeta::new_raster("mult-yellow", "Multiply Yellow");
+        mult_meta.blend_mode = BlendMode::Multiply;
+        mult_meta.has_mask = true;
+        mult_meta.mask_enabled = Some(true);
+        let base_meta = LayerNodeMeta::new_raster("base-cyan", "Base Cyan");
+
+        doc.layers.push(LayerNode {
+            meta: active_meta,
+            grid: SparseLayerGrid::new(TileFormat::Color32Bit),
+        });
+        doc.layers.push(LayerNode {
+            meta: mult_meta,
+            grid: SparseLayerGrid::new(TileFormat::Color32Bit),
+        });
+        doc.layers.push(LayerNode {
+            meta: base_meta,
+            grid: SparseLayerGrid::new(TileFormat::Color32Bit),
+        });
+        doc.active_layer_id = Some("active".to_string());
+
+        fill_layer_rect(
+            &mut doc,
+            "base-cyan",
+            RectI32::new(0, 0, 256, 256),
+            [0, 255, 255, 255],
+        );
+        fill_layer_rect(
+            &mut doc,
+            "mult-yellow",
+            RectI32::new(0, 0, 256, 256),
+            [255, 255, 0, 255],
+        );
+        // Mask on `mult-yellow`: left half opaque (255), right half masked out (0)
+        if let Some(layer) = doc.layer_mut("mult-yellow") {
+            let mut mask_raw = vec![0u8; TILE_SIZE * TILE_SIZE];
+            for y in 0..TILE_SIZE {
+                for x in 0..128 {
+                    mask_raw[y * TILE_SIZE + x] = 255;
+                }
+            }
+            layer.grid.has_mask = true;
+            layer.grid.mask_default_value = 0;
+            layer.grid.mask_tiles.insert(
+                TileCoord::new(0, 0),
+                Arc::new(TileData::from_raw(
+                    TileFormat::Grayscale8Bit,
+                    TileKind::Mask,
+                    mask_raw,
+                )),
+            );
+        }
+
+        let active_layer = doc.layer("active").unwrap().clone();
+        let mut np_pools = NaturalPaintTilePools::new(renderer.device(), 64);
+        let slot = {
+            let mut temp_pool = GpuTilePool::new(renderer.device(), 32 * 512 * 1024);
+            np_pools.ensure_tile_initialized(
+                renderer.device(),
+                renderer.queue(),
+                &mut temp_pool,
+                &doc,
+                &active_layer,
+                TileCoord::new(0, 0),
+                true,
+                None,
+            )
+        };
+
+        // Readback ground_tex[slot] (256x256 Rgba16Float = 512 KB) to inspect exact GPU pixels!
+        let byte_size = (TILE_SIZE * TILE_SIZE * 8) as u64;
+        let rb = renderer.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test-mix-ground-rb"),
+            size: byte_size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = renderer
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &np_pools.ground_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x: 0, y: 0, z: slot },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &rb,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some((TILE_SIZE * 8) as u32),
+                    rows_per_image: Some(TILE_SIZE as u32),
+                },
+            },
+            wgpu::Extent3d {
+                width: TILE_SIZE as u32,
+                height: TILE_SIZE as u32,
+                depth_or_array_layers: 1,
+            },
+        );
+        renderer.queue().submit(Some(enc.finish()));
+        let slice = rb.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = renderer.device().poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let data = slice.get_mapped_range().unwrap();
+        let read_px = |x: usize, y: usize| -> [f32; 4] {
+            let off = (y * TILE_SIZE + x) * 8;
+            [
+                half::f16::from_le_bytes([data[off], data[off + 1]]).to_f32(),
+                half::f16::from_le_bytes([data[off + 2], data[off + 3]]).to_f32(),
+                half::f16::from_le_bytes([data[off + 4], data[off + 5]]).to_f32(),
+                half::f16::from_le_bytes([data[off + 6], data[off + 7]]).to_f32(),
+            ]
+        };
+        // Unmasked left half (32, 32): Cyan (0,1,1) MULTIPLY Yellow (1,1,0) = Pure Green (0,1,0)!
+        let left_px = read_px(32, 32);
+        assert!(
+            left_px[0] < 0.05 && left_px[1] > 0.95 && left_px[2] < 0.05 && left_px[3] > 0.95,
+            "mixGroundColor must honor Multiply blend mode (Cyan * Yellow = Green), got {left_px:?}"
+        );
+        // Masked right half (192, 32): Yellow masked out -> Pure Cyan (0,1,1)!
+        let right_px = read_px(192, 32);
+        assert!(
+            right_px[0] < 0.05 && right_px[1] > 0.95 && right_px[2] > 0.95 && right_px[3] > 0.95,
+            "mixGroundColor must honor sparse layer masks (masked right half stays Cyan), got {right_px:?}"
+        );
+        drop(data);
+        rb.unmap();
+
+        // Also verify NaturalPaintTilePools::shrink_if_oversized reclaims idle VRAM cleanly
+        np_pools.reset_for_stroke();
+        np_pools.configure_cmix_post_pools(renderer.device(), true, true);
+        let vram_expanded = np_pools.allocated_vram_bytes();
+        assert!(np_pools.shrink_if_oversized(renderer.device(), true));
+        let vram_shrunk = np_pools.allocated_vram_bytes();
+        assert!(
+            vram_shrunk < vram_expanded,
+            "shrink_if_oversized must reclaim idle NaturalPaint pool VRAM: expanded={vram_expanded} shrunk={vram_shrunk}"
+        );
+    }
+
+    // --- 5c. Impasto 3D Relief at zoom*dpr = 8.0 (previously clamped to 4.0!) ---
+    {
+        let mut doc = make_empty_doc("doc-impasto-hidpi", 128, 128);
+        let mut meta = LayerNodeMeta::new_raster("imp", "Impasto");
+        meta.impasto_light = Some(ImpastoLayerLight {
+            enabled: true,
+            depth: 1.4,
+            relief_contrast: 1.0,
+            light_azimuth: 0.0,
+            light_elevation: 35.0,
+            gloss: 0.4,
+        });
+        doc.layers.push(LayerNode {
+            meta,
+            grid: SparseLayerGrid::new(TileFormat::Color32Bit),
+        });
+        fill_layer_rect(&mut doc, "imp", RectI32::new(0, 0, 128, 128), [160, 160, 160, 255]);
+        // Paint a thick impasto step edge right across doc center x = 64 (visible inside [56..72] at zoom=4, dpr=2!)
+        if let Some(layer) = doc.layer_mut("imp") {
+            let mut h_bytes = vec![0u8; BYTES_R16F];
+            let peak = half::f16::from_f32(1.5).to_le_bytes();
+            for y in 48..80usize {
+                for x in 64..80usize {
+                    let off = (y * TILE_SIZE + x) * 2;
+                    h_bytes[off] = peak[0];
+                    h_bytes[off + 1] = peak[1];
+                }
+            }
+            layer.grid.impasto_tiles.insert(
+                TileCoord::new(0, 0),
+                Arc::new(TileData::from_raw(
+                    TileFormat::Height16Float,
+                    TileKind::ImpastoHeight,
+                    h_bytes,
+                )),
+            );
+        }
+        let _ = renderer.sync_document(&mut doc, None);
+        let vp = ViewportRect {
+            x_px: 0,
+            y_px: 0,
+            width_px: 128,
+            height_px: 128,
+            dpr: 2.0,
+        };
+        let cam = CameraState {
+            pan_x: 32.0,
+            pan_y: 32.0,
+            zoom: 4.0, // zoom * dpr = 8.0!
+            ..CameraState::default()
+        };
+        let _ = renderer.render_document_frame(
+            &doc,
+            None,
+            &CompositorDisplayConfig::default(),
+            &vp,
+            &cam,
+            &[],
+            false,
+            false,
+            &CursorConfig::default(),
+            None,
+            true,
+        );
+        let (_, _, rgba) = renderer.readback_headless_rgba8().unwrap();
+        let mut min_v = 255u8;
+        let mut max_v = 0u8;
+        for px in rgba.as_chunks::<4>().0 {
+            min_v = min_v.min(px[0]);
+            max_v = max_v.max(px[0]);
+        }
+        assert!(
+            max_v.saturating_sub(min_v) >= 15,
+            "Impasto relief at zoom*dpr=8.0 must render distinct highlight/shadow contrast (min={min_v}, max={max_v})"
+        );
+        renderer.tile_pool_mut().invalidate_document(&doc.id);
+    }
+
+    assert_eq!(
+        renderer.validation_error_count(),
+        0,
+        "Zero wgpu validation errors allowed during Wave 2A GPU Test 1"
+    );
+}
+
+/// Wave 2A DX12 GPU Test 2:
+/// - Live `fs_main` Bayer dithering on fractional ramps + pure 0/255 endpoint cleanliness
+/// - In-stack `Rgba16Float` tool preview beneath upper `Multiply` layer + Value Check
+/// - `DocMaskCache` cross-document `(doc_id, layer_id)` isolation
+/// - Zero-alloc `live_merge` bind group cache hits with active selection
+/// - Pro GPU brush cursor: hollow 4px small nib at 1x DPR, center dot, direction tick & tether!
+#[test]
+fn test_wave2a_dx12_dither_in_stack_overlays_caches_and_pro_cursor() {
+    use crate::brush::{CspBrushCombineMode, GpuBrushDab, NativeBrushConfig};
+    use crate::compositor::targets::{DocMaskCache, DocMaskSig};
+    use crate::gpu::CursorProOptions;
+    use crate::selection::SparseSelectionMask;
+    use crate::types::CursorRotationSource;
+
+    let _dx12_guard = crate::lock_dx12_test();
+    let Some(mut renderer) = try_headless_renderer(128, 128) else {
+        return;
+    };
+
+    let vp = ViewportRect {
+        x_px: 0,
+        y_px: 0,
+        width_px: 128,
+        height_px: 128,
+        dpr: 1.0,
+    };
+    let cam = CameraState {
+        pan_x: 64.0,
+        pan_y: 64.0,
+        zoom: 1.0,
+        ..CameraState::default()
+    };
+
+    // --- 1. Live `fs_main` Bayer Dithering + Pure 0/255 Endpoint Cleanliness ---
+    {
+        let mut doc = make_empty_doc("doc-live-dither", 128, 128);
+        let mut top = LayerNodeMeta::new_raster("top-half", "Top 50%");
+        top.opacity = 0.5;
+        let base = LayerNodeMeta::new_raster("base", "Base");
+        doc.layers.push(LayerNode {
+            meta: top,
+            grid: SparseLayerGrid::new(TileFormat::Color32Bit),
+        });
+        doc.layers.push(LayerNode {
+            meta: base,
+            grid: SparseLayerGrid::new(TileFormat::Color32Bit),
+        });
+        // Top strip y=0..24: pure black [0,0,0]; Middle y=24..96: 128 + 0.5*129 = 128.5; Bottom y=96..128: pure white
+        fill_layer_rect(&mut doc, "base", RectI32::new(0, 0, 128, 24), [0, 0, 0, 255]);
+        fill_layer_rect(&mut doc, "base", RectI32::new(0, 24, 128, 72), [128, 128, 128, 255]);
+        fill_layer_rect(&mut doc, "top-half", RectI32::new(0, 24, 128, 72), [129, 129, 129, 255]);
+        fill_layer_rect(&mut doc, "base", RectI32::new(0, 96, 128, 32), [255, 255, 255, 255]);
+        let _ = renderer.sync_document(&mut doc, None);
+
+        let _ = renderer.render_document_frame(
+            &doc,
+            None,
+            &CompositorDisplayConfig::default(),
+            &vp,
+            &cam,
+            &[],
+            false,
+            false,
+            &CursorConfig::default(),
+            None,
+            true,
+        );
+        let (_, _, rgba) = renderer.readback_headless_rgba8().unwrap();
+
+        // Pure black strip must have ZERO speckle
+        for y in 4..20 {
+            for x in 16..112 {
+                assert_eq!(
+                    pixel_at(&rgba, 128, x, y),
+                    [0, 0, 0, 255],
+                    "Pure black must stay 100% speckle-free under live Bayer dithering at ({x},{y})"
+                );
+            }
+        }
+        // Pure white strip must have ZERO speckle
+        for y in 100..124 {
+            for x in 16..112 {
+                assert_eq!(
+                    pixel_at(&rgba, 128, x, y),
+                    [255, 255, 255, 255],
+                    "Pure white must stay 100% speckle-free under live Bayer dithering at ({x},{y})"
+                );
+            }
+        }
+        // Fractional 128.5 middle strip must dither cleanly across BOTH 128 and 129!
+        let mut count_128 = 0usize;
+        let mut count_129 = 0usize;
+        for y in 40..56 {
+            for x in 40..56 {
+                match pixel_at(&rgba, 128, x, y)[0] {
+                    128 => count_128 += 1,
+                    129 => count_129 += 1,
+                    other => panic!("Unexpected dithered level {other} for 128.5 at ({x},{y})"),
+                }
+            }
+        }
+        assert!(
+            count_128 > 64 && count_129 > 64,
+            "Live fs_main Bayer dithering on 128.5 ramp must produce balanced 128/129 mix (c128={count_128}, c129={count_129})"
+        );
+        renderer.tile_pool_mut().invalidate_document(&doc.id);
+    }
+
+    // --- 2. In-Stack `Rgba16Float` Tool Preview under Upper Multiply Layer + Value Check ---
+    {
+        let mut doc = make_empty_doc("doc-in-stack-overlay", 128, 128);
+        let mut top_mult = LayerNodeMeta::new_raster("top-mult", "Top Multiply Red");
+        top_mult.blend_mode = BlendMode::Multiply;
+        let bottom = LayerNodeMeta::new_raster("bottom", "Bottom Active");
+        doc.layers.push(LayerNode {
+            meta: top_mult,
+            grid: SparseLayerGrid::new(TileFormat::Color32Bit),
+        });
+        doc.layers.push(LayerNode {
+            meta: bottom,
+            grid: SparseLayerGrid::new(TileFormat::Color32Bit),
+        });
+        doc.active_layer_id = Some("bottom".to_string());
+        fill_layer_rect(&mut doc, "bottom", RectI32::new(0, 0, 128, 128), [255, 255, 255, 255]);
+        fill_layer_rect(&mut doc, "top-mult", RectI32::new(64, 0, 64, 128), [255, 0, 0, 255]);
+        let _ = renderer.sync_document(&mut doc, None);
+
+        // Set additive bright Cyan tool preview across full canvas on `bottom`
+        let mut cyan_rgba = vec![0u8; 128 * 128 * 4];
+        for px in cyan_rgba.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&[0, 255, 255, 255]);
+        }
+        renderer.set_tool_preview_rgba8(RectI32::new(0, 0, 128, 128), &cyan_rgba, 1.0, None);
+
+        let _ = renderer.render_document_frame(
+            &doc,
+            None,
+            &CompositorDisplayConfig::default(),
+            &vp,
+            &cam,
+            &[],
+            false,
+            false,
+            &CursorConfig::default(),
+            None,
+            true,
+        );
+        let (_, _, rgba) = renderer.readback_headless_rgba8().unwrap();
+        let left_px = pixel_at(&rgba, 128, 32, 64);
+        let right_px = pixel_at(&rgba, 128, 96, 64);
+        assert!(
+            left_px[0] < 10 && left_px[1] > 245 && left_px[2] > 245,
+            "Uncovered left half of tool preview must be Cyan, got {left_px:?}"
+        );
+        assert!(
+            right_px[0] < 10 && right_px[1] < 10 && right_px[2] < 10,
+            "Tool preview beneath Multiply Red upper layer MUST multiply to Black (in-stack!), got {right_px:?}"
+        );
+
+        // Value Check enabled -> tool preview must convert to grayscale!
+        let vc_display = CompositorDisplayConfig {
+            value_check_enabled: true,
+            ..CompositorDisplayConfig::default()
+        };
+        let _ = renderer.render_document_frame(
+            &doc,
+            None,
+            &vc_display,
+            &vp,
+            &cam,
+            &[],
+            false,
+            false,
+            &CursorConfig::default(),
+            None,
+            true,
+        );
+        let (_, _, vc_rgba) = renderer.readback_headless_rgba8().unwrap();
+        let vc_left = pixel_at(&vc_rgba, 128, 32, 64);
+        assert!(
+            (vc_left[0] as i32 - vc_left[1] as i32).abs() <= 1
+                && (vc_left[1] as i32 - vc_left[2] as i32).abs() <= 1,
+            "Value Check must apply to in-stack tool preview (R==G==B), got {vc_left:?}"
+        );
+
+        renderer.clear_tool_preview();
+        renderer.tile_pool_mut().invalidate_document(&doc.id);
+    }
+
+    // --- 3. DocMaskCache Cross-Doc Isolation + live_merge BG Cache Hits + VRAM Accounting ---
+    {
+        let mut cache = DocMaskCache::new();
+        let sig_a = DocMaskSig {
+            doc_w: 64,
+            doc_h: 64,
+            vp_w: 64,
+            vp_h: 64,
+            camera_sig: 1,
+            mask_version: 1,
+            mask_default: 255,
+            mask_tile_count: 1,
+            force_nearest: false,
+        };
+        let sig_b = DocMaskSig {
+            mask_version: 2,
+            ..sig_a
+        };
+        let _ = cache.prepare_render_target(renderer.device(), "doc-a", "layer-1", sig_a);
+        let _ = cache.prepare_render_target(renderer.device(), "doc-b", "layer-1", sig_b);
+        assert!(cache.get_cached_view("doc-a", "layer-1").is_some());
+        assert!(cache.get_cached_view("doc-b", "layer-1").is_some());
+        cache.invalidate_document("doc-a");
+        assert!(cache.get_cached_view("doc-a", "layer-1").is_none());
+        assert!(
+            cache.get_cached_view("doc-b", "layer-1").is_some(),
+            "Invalidating doc-a must NOT evict doc-b's identical layer-1 mask!"
+        );
+
+        // Render 2 live stroke frames with an active selection -> live_merge BG must hit cache!
+        let mut sel_doc = make_empty_doc("doc-sel-bg-cache", 128, 128);
+        sel_doc.layers.push(LayerNode {
+            meta: LayerNodeMeta::new_raster("l1", "Layer 1"),
+            grid: SparseLayerGrid::new(TileFormat::Color32Bit),
+        });
+        sel_doc.active_layer_id = Some("l1".to_string());
+        sel_doc.selection = Some(SparseSelectionMask::new_all(128, 128));
+        let _ = renderer.sync_document(&mut sel_doc, None);
+
+        let brush = NativeBrushConfig {
+            size: 12.0,
+            opacity: 1.0,
+            fg_color: [0.1, 0.2, 0.8],
+            brush_combine_mode: CspBrushCombineMode::CompareDensity,
+            ..Default::default()
+        };
+        renderer.begin_gpu_stroke(128, 128, false, brush, [0.0, 0.0]);
+        let dab1 = GpuBrushDab {
+            pos_size: [40.0, 64.0, 6.0, 6.0],
+            rot_tip: [1.0, 0.0, 0.0, 0.9],
+            color_rgba: [0.1, 0.2, 0.8, 1.0],
+            bg_grain: [0.0; 4],
+            extra: [1.0, 1.0, 1.0, 0.0],
+        };
+        let dab2 = GpuBrushDab {
+            pos_size: [56.0, 64.0, 6.0, 6.0],
+            rot_tip: [1.0, 0.0, 0.0, 0.9],
+            color_rgba: [0.1, 0.2, 0.8, 1.0],
+            bg_grain: [0.0; 4],
+            extra: [1.0, 1.0, 1.0, 0.0],
+        };
+        let (hits0, misses0) = renderer.live_merge_bg_cache_stats();
+        let _ = renderer.stamp_gpu_stroke_dabs(&[dab1], &[]);
+        let _ = renderer.render_document_frame_with_brush(
+            &sel_doc,
+            None,
+            &CompositorDisplayConfig::default(),
+            &vp,
+            &cam,
+            &[],
+            false,
+            true,
+            &[],
+            Some(DocBounds { min_x: 30, min_y: 54, max_x: 50, max_y: 74 }),
+            &CursorConfig::default(),
+            None,
+            true,
+        );
+        let _ = renderer.stamp_gpu_stroke_dabs(&[dab2], &[]);
+        let _ = renderer.render_document_frame_with_brush(
+            &sel_doc,
+            None,
+            &CompositorDisplayConfig::default(),
+            &vp,
+            &cam,
+            &[],
+            false,
+            true,
+            &[],
+            Some(DocBounds { min_x: 46, min_y: 54, max_x: 66, max_y: 74 }),
+            &CursorConfig::default(),
+            None,
+            true,
+        );
+        let (hits1, misses1) = renderer.live_merge_bg_cache_stats();
+        assert!(
+            hits1 > hits0 && (misses1 - misses0) == 1,
+            "Active-selection live stroke must reuse cached live_merge BG (hits: {hits0}->{hits1}, misses: {misses0}->{misses1})"
+        );
+        renderer.clear_live_stroke();
+        assert!(
+            renderer.gpu_pool_stats().used_bytes >= renderer.compositor_vram_bytes(),
+            "gpu_pool_stats().used_bytes must include compositor targets VRAM"
+        );
+        renderer.tile_pool_mut().invalidate_document(&sel_doc.id);
+    }
+
+    // --- 4. Pro GPU Brush Cursor: Hollow 4px Nib at 1x DPR + Center Dot + Direction Tick + Tether ---
+    {
+        let mut doc = make_empty_doc("doc-pro-cursor", 128, 128);
+        doc.layers.push(LayerNode {
+            meta: LayerNodeMeta::new_raster("bg", "Gray BG"),
+            grid: SparseLayerGrid::new(TileFormat::Color32Bit),
+        });
+        fill_layer_rect(&mut doc, "bg", RectI32::new(0, 0, 128, 128), [128, 128, 128, 255]);
+        let _ = renderer.sync_document(&mut doc, None);
+
+        // (a) Small 4px brush at 1x DPR -> center (64, 64) MUST stay hollow [128,128,128], ring crisp outside!
+        let small_cursor = CursorConfig {
+            size: 4.0,
+            visible: true,
+            ..CursorConfig::default()
+        };
+        renderer.set_cursor_tether(None);
+        renderer.set_cursor_pro_options(CursorProOptions::default());
+        let _ = renderer.render_document_frame(
+            &doc,
+            None,
+            &CompositorDisplayConfig::default(),
+            &vp,
+            &cam,
+            &[],
+            false,
+            false,
+            &small_cursor,
+            Some((64.0, 64.0)),
+            false,
+        );
+        let (_, _, rgba_small) = renderer.readback_headless_rgba8().unwrap();
+        let center_small = pixel_at(&rgba_small, 128, 64, 64);
+        assert!(
+            (center_small[0] as i32 - 128).abs() <= 2,
+            "4px brush cursor at 1x DPR MUST stay hollow at center (64,64), got {center_small:?}"
+        );
+        let mut ring_min = 255u8;
+        let mut ring_max = 0u8;
+        for dx in 2..=5 {
+            let v = pixel_at(&rgba_small, 128, 64 + dx, 64)[0];
+            ring_min = ring_min.min(v);
+            ring_max = ring_max.max(v);
+        }
+        assert!(
+            ring_min < 80 && ring_max > 175,
+            "4px brush cursor must draw crisp dark core + bright halo outside rim (min={ring_min}, max={ring_max})"
+        );
+
+        // (b) Large 32px rotating circular brush + center dot + direction tick + Pull-String tether!
+        let large_cursor = CursorConfig {
+            size: 32.0,
+            visible: true,
+            rotation_source: CursorRotationSource::Direction,
+            ..CursorConfig::default()
+        };
+        renderer.set_cursor_dynamic_angle(0.0);
+        renderer.set_cursor_pro_options(CursorProOptions {
+            show_center_dot: true,
+            show_crosshair: false,
+            show_direction_tick: Some(true),
+            center_dot_min_radius_css: 8.0,
+        });
+        renderer.set_cursor_tether(Some((20.5, 64.5)));
+        let _ = renderer.render_document_frame(
+            &doc,
+            None,
+            &CompositorDisplayConfig::default(),
+            &vp,
+            &cam,
+            &[],
+            false,
+            false,
+            &large_cursor,
+            Some((64.5, 64.5)),
+            false,
+        );
+        let (_, _, rgba_pro) = renderer.readback_headless_rgba8().unwrap();
+        // Center dot at (64, 64) must darken mid-gray
+        let center_dot = pixel_at(&rgba_pro, 128, 64, 64);
+        assert!(
+            center_dot[0] < 80,
+            "32px cursor with show_center_dot=true must render crisp center dot at (64,64), got {center_dot:?}"
+        );
+        // Direction tick at angle=0° extends right of rim (radius=16 -> x=81..86, y=64)
+        let mut tick_hit = false;
+        for x in 82..=86 {
+            if pixel_at(&rgba_pro, 128, x, 64)[0] < 90 {
+                tick_hit = true;
+            }
+        }
+        assert!(
+            tick_hit,
+            "Rotating cursor must render visible radial direction tick outside right rim"
+        );
+        // Pull-String tether line at (36, 64) (strictly outside 32px cursor ring [48..80]!)
+        let tether_px = pixel_at(&rgba_pro, 128, 36, 64);
+        assert!(
+            (tether_px[0] as i32 - 128).abs() > 30,
+            "Pull-String tether line must render cleanly outside cursor bounds at (36,64), got {tether_px:?}"
+        );
+
+        // (c) Horizontal flip (`flip_x = true`): dragging RIGHT sends canvas angle 180°, so the
+        //     direction tick MUST still render on the RIGHT side (`x = 82..86`), NOT flipped left!
+        renderer.set_cursor_tether(None);
+        renderer.set_cursor_dynamic_angle(180.0);
+        let flipped_cam = CameraState {
+            pan_x: 64.0,
+            pan_y: 64.0,
+            zoom: 1.0,
+            flip_x: true,
+            ..CameraState::default()
+        };
+        let _ = renderer.render_document_frame(
+            &doc,
+            None,
+            &CompositorDisplayConfig::default(),
+            &vp,
+            &flipped_cam,
+            &[],
+            false,
+            false,
+            &large_cursor,
+            Some((64.5, 64.5)),
+            false,
+        );
+        let (_, _, rgba_flipped) = renderer.readback_headless_rgba8().unwrap();
+        let right_tick_hit = (82..=86).any(|x| pixel_at(&rgba_flipped, 128, x, 64)[0] < 90);
+        let left_tick_hit = (42..=46).any(|x| pixel_at(&rgba_flipped, 128, x, 64)[0] < 90);
+        assert!(
+            right_tick_hit && !left_tick_hit,
+            "Under flip_x=true with rightward drag (180° doc angle), direction tick must point RIGHT (right={right_tick_hit}, left={left_tick_hit})"
+        );
+
+        // (d) Fast Path A hover frame must clear tile_pool in-flight generation (no leaked protection!)
+        let _ = renderer.render_document_frame(
+            &doc,
+            None,
+            &CompositorDisplayConfig::default(),
+            &vp,
+            &flipped_cam,
+            &[],
+            false,
+            false,
+            &large_cursor,
+            Some((68.5, 64.5)),
+            false,
+        );
+        let any_in_flight = (0..renderer.tile_pool().capacity())
+            .any(|s| renderer.tile_pool().is_slot_in_flight(s));
+        assert!(
+            !any_in_flight,
+            "Fast Path A hover early return must end_frame_in_flight so no slots leak in-flight status"
+        );
+
+        renderer.tile_pool_mut().invalidate_document(&doc.id);
+    }
+
+    assert_eq!(
+        renderer.validation_error_count(),
+        0,
+        "Zero wgpu validation errors allowed during Wave 2A GPU Test 2"
+    );
+}
+
+#[test]
+fn test_multilayer_lod3_prepare_does_not_lock_temp_tiles_or_evict_layers() {
+    use crate::tiles::BYTES_32BIT;
+    use crate::{GpuTilePool, TileCoord, TileData, TileKind, WgpuCompositor, TILE_SIZE};
+    use std::sync::Arc;
+
+    let _dx12_guard = crate::lock_dx12_test();
+    let Some(renderer) = try_headless_renderer(256, 256) else {
+        return;
+    };
+
+    // 2048x2048 doc (8x8 = 64 LOD-0 tiles per layer, 1 LOD-3 tile per layer) with 6 distinct layers:
+    // 6 * 64 = 384 unique LOD-0 tiles -> exceeds a 64-slot pool if temp LOD 0..2 tiles stay locked!
+    let mut doc = make_empty_doc("doc-lod3-multilayer", 2048, 2048);
+    let colors: [[u8; 4]; 6] = [
+        [220, 40, 40, 255],
+        [40, 200, 40, 255],
+        [40, 80, 230, 255],
+        [220, 180, 30, 255],
+        [180, 40, 200, 255],
+        [30, 200, 200, 255],
+    ];
+    for (li, &col) in colors.iter().enumerate() {
+        let lid = format!("layer-{li}");
+        let mut meta = LayerNodeMeta::new_raster(&lid, format!("Layer {li}"));
+        meta.visible = true;
+        let mut grid = SparseLayerGrid::new(TileFormat::Color32Bit);
+        // Put non-solid tiles in a horizontal band unique to each layer so every layer must render
+        // visibly AND every tile is non-solid (forces real LOD 0 -> 1 -> 2 -> 3 mipmap compute).
+        for ty in 0..8i32 {
+            for tx in 0..8i32 {
+                let mut rgba = vec![0u8; BYTES_32BIT];
+                // Fill the layer's dedicated vertical slice (x in li*300 .. (li+1)*300)
+                // plus a tiny varied pixel so the tile never compacts to SolidColor.
+                let base_x = tx * TILE_SIZE as i32;
+                let band_x0 = (li as i32) * 320;
+                let band_x1 = band_x0 + 280;
+                for y in 0..TILE_SIZE {
+                    for x in 0..TILE_SIZE {
+                        let gx = base_x + x as i32;
+                        let off = (y * TILE_SIZE + x) * 4;
+                        if gx >= band_x0 && gx < band_x1 {
+                            rgba[off] = col[0];
+                            rgba[off + 1] = col[1];
+                            rgba[off + 2] = col[2];
+                            rgba[off + 3] = 255;
+                        } else if x == 0 && y == 0 {
+                            rgba[off] = (tx * 17 + ty * 31) as u8;
+                            rgba[off + 3] = 2;
+                        }
+                    }
+                }
+                grid.set_tile(
+                    TileCoord::new(tx, ty),
+                    Arc::new(TileData::from_raw(
+                        TileFormat::Color32Bit,
+                        TileKind::Raster,
+                        rgba,
+                    )),
+                );
+            }
+        }
+        doc.layers.push(LayerNode { meta, grid });
+    }
+
+    // Tight 64-slot pool: 384 temp LOD-0 tiles >> 64 slots, but only 6 final LOD-3 tiles << 64 slots!
+    let mut small_pool = GpuTilePool::new(renderer.device(), 64 * 512 * 1024);
+    assert_eq!(small_pool.capacity(), 64);
+
+    let cam = CameraState {
+        pan_x: 128.0,
+        pan_y: 128.0,
+        zoom: 0.11, // LOD 3 (matches View Fit 11%!)
+        rotation: 0.0,
+        flip_x: false,
+        flip_y: false,
+    };
+    let out_tex = renderer.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("lod3-test-out"),
+        size: wgpu::Extent3d {
+            width: 256,
+            height: 256,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Bgra8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let out_view = out_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let mut comp = WgpuCompositor::new(
+        renderer.device(),
+        renderer.queue(),
+        wgpu::TextureFormat::Bgra8Unorm,
+        256,
+        256,
+    );
+    let display = CompositorDisplayConfig::default();
+
+    // Frame 1: builds LOD-3 tiles for all 6 layers inside the 64-slot pool
+    {
+        let mut enc = renderer
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        comp.encode_viewport_frame_full(
+            renderer.device(),
+            renderer.queue(),
+            &mut enc,
+            &mut small_pool,
+            &doc,
+            None,
+            &display,
+            &cam,
+            256,
+            256,
+            1.0,
+            &[],
+            false,
+            false,
+            None,
+            None,
+            &out_view,
+        );
+        renderer.queue().submit(Some(enc.finish()));
+    }
+    let _ = renderer.device().poll(wgpu::PollType::wait_indefinitely());
+
+    // All 6 layers' LOD-3 tiles MUST remain resident (NOT evicted by later layers!)
+    for li in 0..6 {
+        let key = small_pool
+            .try_make_key(&doc.id, &format!("layer-{li}"), 3, TileCoord::new(0, 0))
+            .expect("layer key interned");
+        assert!(
+            small_pool.get_slot(&key).is_some(),
+            "Layer {li} LOD-3 tile was evicted during multi-layer prepare!"
+        );
+    }
+    assert_eq!(
+        small_pool.color_atlas_grows(),
+        0,
+        "Throwaway LOD 0..2 mipmap scratch tiles should chunk inside the existing pool without growing VRAM!"
+    );
+
+    // Frame 2 (slightly panned): all 6 LOD-3 tiles are already resident -> ZERO new mipmaps!
+    let mips_before = small_pool.stats().mipmaps_generated;
+    let cam2 = CameraState {
+        pan_x: 130.0,
+        ..cam
+    };
+    {
+        let mut enc = renderer
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        comp.encode_viewport_frame_full(
+            renderer.device(),
+            renderer.queue(),
+            &mut enc,
+            &mut small_pool,
+            &doc,
+            None,
+            &display,
+            &cam2,
+            256,
+            256,
+            1.0,
+            &[],
+            false,
+            false,
+            None,
+            None,
+            &out_view,
+        );
+        renderer.queue().submit(Some(enc.finish()));
+    }
+    let _ = renderer.device().poll(wgpu::PollType::wait_indefinitely());
+
+    assert_eq!(
+        small_pool.stats().mipmaps_generated,
+        mips_before,
+        "Second frame at LOD 3 must reuse resident LOD-3 tiles with zero mipmap thrashing!"
+    );
+}
+
+#[test]
+fn test_gpu_renderer_unlocks_full_texture_array_layers() {
+    let _dx12_guard = crate::lock_dx12_test();
+    let Some(renderer) = try_headless_renderer(64, 64) else {
+        return;
+    };
+    let max_layers = renderer.device().limits().max_texture_array_layers;
+    assert!(
+        max_layers >= 2048,
+        "DX12 device must request adapter max_texture_array_layers (>= 2048), not WebGPU default 256 (got {max_layers})"
+    );
+    let pool = crate::memory::GpuTilePool::new(renderer.device(), 512 * 1024 * 1024);
+    assert!(
+        pool.capacity() >= 1024,
+        "512 MB GpuTilePool should allocate >= 1024 slots on DX12 (got {})",
+        pool.capacity()
+    );
+}
+
+#[test]
+fn test_rotated_obb_tile_culling_rejects_offscreen_corners_and_keeps_visible() {
+    use crate::compositor::stack_cache::tile_intersects_viewport;
+
+    let doc_w = 4096u32;
+    let doc_h = 4096u32;
+    let vp_w = 1200.0f32;
+    let vp_h = 800.0f32;
+    let cam = CameraState {
+        pan_x: vp_w * 0.5,
+        pan_y: vp_h * 0.5,
+        zoom: 1.0,
+        rotation: 45.0,
+        flip_x: false,
+        flip_y: false,
+    };
+
+    let frustum = calculate_visible_doc_bounds(vp_w, vp_h, &cam, doc_w, doc_h);
+    let span = crate::tiles::TILE_SIZE as i32;
+    let min_tx = frustum.min_x.div_euclid(span);
+    let max_tx = (frustum.max_x - 1).div_euclid(span);
+    let min_ty = frustum.min_y.div_euclid(span);
+    let max_ty = (frustum.max_y - 1).div_euclid(span);
+
+    let mut aabb_count = 0usize;
+    let mut obb_count = 0usize;
+    let pad_css = 4.0 + cam.zoom;
+
+    for ty in min_ty..=max_ty {
+        for tx in min_tx..=max_tx {
+            aabb_count += 1;
+            let x0 = (tx * span) as f32;
+            let y0 = (ty * span) as f32;
+            let kept = tile_intersects_viewport(
+                x0,
+                y0,
+                span as f32,
+                doc_w,
+                doc_h,
+                vp_w,
+                vp_h,
+                &cam,
+                pad_css,
+            );
+            if kept {
+                obb_count += 1;
+            } else {
+                // Verify ZERO false negatives: sample a 5x5 grid inside the rejected tile
+                // and assert every sample projects strictly outside [0..vp_w, 0..vp_h].
+                for sy_i in 0..=4 {
+                    for sx_i in 0..=4 {
+                        let dx = x0 + (sx_i as f32 / 4.0) * span as f32;
+                        let dy = y0 + (sy_i as f32 / 4.0) * span as f32;
+                        let (vx, vy) =
+                            crate::camera::doc_to_viewport_css(dx, dy, doc_w as f32, doc_h as f32, &cam);
+                        assert!(
+                            vx < 0.0 || vx > vp_w || vy < 0.0 || vy > vp_h,
+                            "Rejected tile ({tx},{ty}) had visible sample ({dx},{dy}) -> screen ({vx},{vy})!"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    assert!(
+        obb_count * 5 <= aabb_count * 4,
+        "45-deg rotated OBB culling must reject >=20% of offscreen AABB corner tiles (aabb={aabb_count}, obb={obb_count})"
+    );
+}
+
+#[test]
+fn test_rotated_zoomed_in_zero_drop_chunked_tile_fallback() {
+    use crate::compositor::WgpuCompositor;
+    use crate::memory::GpuTilePool;
+    use crate::tiles::{TileCoord, TileData, TileKind, TILE_SIZE};
+    use std::sync::Arc;
+
+    let _dx12_guard = crate::lock_dx12_test();
+    let Some(renderer) = try_headless_renderer(512, 512) else {
+        return;
+    };
+
+    // 1536x1536 = 6x6 = 36 distinct non-solid tiles per layer across 2 layers (72 distinct tiles total).
+    let mut doc = Document::new_blank(
+        "rotated-zero-drop",
+        "rotated-zero-drop",
+        CanvasDimensions {
+            width: 1536,
+            height: 1536,
+            dpi: 300,
+        },
+        CanvasColorMode::Color,
+        "transparent",
+        60.0,
+        50,
+    );
+    doc.layers.clear();
+    // doc.layers is top-to-bottom: layer-0 (top, 50% teal) over layer-1 (bottom, 100% crimson).
+    for li in 0..2u8 {
+        let mut meta = LayerNodeMeta::new_raster(format!("layer-{li}"), format!("Layer {li}"));
+        meta.visible = true;
+        meta.opacity = if li == 0 { 0.5 } else { 1.0 };
+        let mut grid = SparseLayerGrid::new(TileFormat::Color32Bit);
+        for ty in 0..6i32 {
+            for tx in 0..6i32 {
+                let mut raw = vec![0u8; TILE_SIZE * TILE_SIZE * 4];
+                for px in raw.chunks_exact_mut(4) {
+                    if li == 0 {
+                        px.copy_from_slice(&[40, 120, 180, 255]);
+                    } else {
+                        px.copy_from_slice(&[140, 40, 60, 255]);
+                    }
+                }
+                // Vary pixel 0 slightly (+1..+4) so each tile is non-solid and occupies its own unique VRAM slot.
+                raw[0] = raw[0].saturating_add(1 + ((tx + ty * 6 + li as i32) & 3) as u8);
+                grid.tiles.insert(
+                    TileCoord::new(tx, ty),
+                    Arc::new(TileData::from_raw_auto_compact(
+                        TileFormat::Color32Bit,
+                        TileKind::Raster,
+                        raw,
+                    )),
+                );
+            }
+        }
+        doc.layers.push(LayerNode { meta, grid });
+    }
+
+    // Force a tiny 16-slot pool capped at 16 slots so 72 visible tiles MUST trigger chunked fallback!
+    let mut tight_pool = GpuTilePool::new(renderer.device(), 16 * 512 * 1024);
+    tight_pool.set_max_grow_capacity_for_test(16);
+    assert_eq!(tight_pool.capacity(), 16);
+
+    // Zoomed in to LOD 0 (zoom=0.6 > 0.5) and rotated 28 deg while moving (direct single-pass path).
+    // At zoom=0.6, the 512x512 viewport sees ~853x853 rotated doc px centered at (768, 768),
+    // which lies strictly inside the 1536x1536 document (diagonal radius ~603 < 768).
+    let cam = CameraState {
+        pan_x: 256.0,
+        pan_y: 256.0,
+        zoom: 0.6,
+        rotation: 28.0,
+        flip_x: false,
+        flip_y: false,
+    };
+
+    let out_w = 512u32;
+    let out_h = 512u32;
+    let out_tex = renderer.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("rotated-zero-drop-out"),
+        size: wgpu::Extent3d {
+            width: out_w,
+            height: out_h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Bgra8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let out_view = out_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let mut comp = WgpuCompositor::new(
+        renderer.device(),
+        renderer.queue(),
+        wgpu::TextureFormat::Bgra8Unorm,
+        out_w,
+        out_h,
+    );
+    let display = CompositorDisplayConfig {
+        show_checkerboard: false,
+        matte_color: [1.0, 1.0, 1.0, 1.0],
+        ..Default::default()
+    };
+
+    {
+        let mut enc = renderer
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        comp.encode_viewport_frame_full(
+            renderer.device(),
+            renderer.queue(),
+            &mut enc,
+            &mut tight_pool,
+            &doc,
+            None,
+            &display,
+            &cam,
+            out_w,
+            out_h,
+            1.0,
+            &[],
+            true, // is_camera_moving = true (matches live Shift+Space rotation)
+            false,
+            None,
+            None,
+            &out_view,
+        );
+        renderer.queue().submit(Some(enc.finish()));
+    }
+
+    // Read back BGRA8 pixels and assert ZERO white missing-tile holes anywhere in the viewport!
+    let bpr = out_w * 4;
+    let staging = renderer.device().create_buffer(&wgpu::BufferDescriptor {
+        label: Some("rotated-zero-drop-staging"),
+        size: (bpr * out_h) as u64,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    {
+        let mut enc = renderer
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &out_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bpr),
+                    rows_per_image: Some(out_h),
+                },
+            },
+            wgpu::Extent3d {
+                width: out_w,
+                height: out_h,
+                depth_or_array_layers: 1,
+            },
+        );
+        renderer.queue().submit(Some(enc.finish()));
+    }
+    let slice = staging.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |_| {});
+    let _ = renderer.device().poll(wgpu::PollType::wait_indefinitely());
+    let data = slice.get_mapped_range().expect("map range");
+
+    // Expected composited color: layer0=[140,40,60] + 0.5*layer1=[40,120,180] => RGB ~ [90, 80, 120]
+    // Stored as BGRA8: B~120, G~80, R~90. Missing tile would show white matte [255,255,255] or only 1 layer!
+    let mut bad_pixels = 0usize;
+    let mut first_bad = None;
+    for y in 0..out_h as usize {
+        for x in 0..out_w as usize {
+            let o = (y * out_w as usize + x) * 4;
+            let (b, g, r) = (data[o], data[o + 1], data[o + 2]);
+            let ok = (r as i32 - 90).abs() <= 20
+                && (g as i32 - 80).abs() <= 20
+                && (b as i32 - 120).abs() <= 20;
+            if !ok {
+                bad_pixels += 1;
+                if first_bad.is_none() {
+                    first_bad = Some((x, y, [r, g, b]));
+                }
+            }
+        }
+    }
+    drop(data);
+    staging.unmap();
+
+    assert_eq!(
+        bad_pixels, 0,
+        "Chunked fallback must render 100% of visible rotated tiles with ZERO white holes or dropped layers (bad_pixels={bad_pixels}, first_bad={first_bad:?})"
+    );
 }

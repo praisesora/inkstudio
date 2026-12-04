@@ -268,6 +268,7 @@ fn make_oil_impasto_brush(fg: [f32; 3], size: f32) -> NativeBrushConfig {
             dry_brush: 0.08,
             granulation: 0.0,
             penetration_curve: 1.0,
+            ..Default::default()
         }),
         impasto: Some(ImpastoSettings {
             enabled: true,
@@ -326,6 +327,7 @@ fn make_wet_filbert_brush(fg: [f32; 3], size: f32) -> NativeBrushConfig {
             dry_brush: 0.12,
             granulation: 0.15,
             penetration_curve: 1.0,
+            ..Default::default()
         }),
         impasto: None,
         ..NativeBrushConfig::default()

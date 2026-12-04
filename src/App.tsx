@@ -35,7 +35,6 @@ import {
   useRetouchTool,
   useSelectionTools,
   useShapeAndFillTools,
-  useVectorDrawing,
 } from './hooks/drawing';
 import { useCanvasNavigation } from './hooks/useCanvasNavigation';
 import { createLayerTreeSnapshotDelta, useLayerManager } from './hooks/useLayerManager';
@@ -62,6 +61,7 @@ import {
 import { GlobalShortcutListener } from './components/GlobalShortcutListener';
 import { ModalHost } from './components/ModalHost';
 import { AppShell } from './components/AppShell';
+import { notifySplashAppReady, reportSplashProgress } from './utils/splashBridge';
 import { t, tc } from './i18n';
 
 function cloneAnimationTimelineForHistory(
@@ -114,7 +114,6 @@ export function App() {
   const straightRuler = useDocumentStore((s) => s.straightRuler);
   const activeEditTarget = useDocumentStore((s) => s.activeEditTarget);
   const animationTimeline = useDocumentStore((s) => s.animationTimeline);
-  const isWebtoonMode = useUiStore((s) => s.isWebtoonMode);
   const is3DLayerOpen = useUiStore((s) => s.is3DLayerOpen);
   const canUndo3D = use3DStore((s) => s.canUndo3D);
   const canRedo3D = use3DStore((s) => s.canRedo3D);
@@ -123,6 +122,39 @@ export function App() {
   // Delayed silent startup check for desktop Tauri updates (never blocks startup or crash recovery)
   useEffect(() => {
     return updaterService.scheduleStartupUpdateCheck(4500);
+  }, []);
+
+  // Signal native Tauri splash screen handoff once App mounts and completes its first paint
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    void reportSplashProgress(85, 'Restoring workspace...');
+
+    let cancelled = false;
+    let readySent = false;
+    let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const signalReady = () => {
+      if (cancelled || readySent) return;
+      readySent = true;
+      if (fallbackTimer !== null) {
+        clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+      }
+      void notifySplashAppReady();
+    };
+
+    const rafId = window.requestAnimationFrame(signalReady);
+    // Fallback in case WebView2 throttles rAF while the hidden main window is not yet visible
+    fallbackTimer = setTimeout(signalReady, 180);
+
+    return () => {
+      cancelled = true;
+      window.cancelAnimationFrame(rafId);
+      if (fallbackTimer !== null) {
+        clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+      }
+    };
   }, []);
 
   const selectiveUndoRef = useRef<(peerId?: string | number, strokeId?: string) => unknown>(() => {});
@@ -274,7 +306,6 @@ export function App() {
   // Canvas Navigation
   const nav = useCanvasNavigation({
     dimensions,
-    isWebtoonMode,
     activeDocumentId,
   });
 
@@ -658,7 +689,7 @@ export function App() {
     [nav.viewportRef, nav.navigation, dimensions]
   );
 
-  // Modular Shape, Fill, Eyedropper, Text, Balloon, Frame Folder & Liquify Tools
+  // Modular Shape, Fill, Eyedropper, Text, Frame Folder & Liquify Tools
   const shapeFillTools = useShapeAndFillTools({
     dimensions,
     colorMode,
@@ -674,22 +705,9 @@ export function App() {
     getCanvasCoords,
     setActiveLayerId: layerMgr.setActiveLayerId,
     upsertTextLayer: layerMgr.upsertTextLayer,
-    upsertBalloonLayer: layerMgr.upsertBalloonLayer,
     createFrameFolder: layerMgr.createFrameFolder,
     divideFrameFolder: layerMgr.divideFrameFolder,
     deleteLayer: collab.handleDeleteLayer,
-    updateLayerThumbnail: layerMgr.updateLayerThumbnail,
-    pushHistoryStep: drawing.pushHistoryStep,
-    showToast,
-  });
-
-  // Modular Vector Edit Tool
-  const vectorTools = useVectorDrawing({
-    activeLayer: layerMgr.activeLayer,
-    activeLayerId: layerMgr.activeLayerId,
-    dimensions,
-    colorMode,
-    getCanvasCoords,
     updateLayerThumbnail: layerMgr.updateLayerThumbnail,
     pushHistoryStep: drawing.pushHistoryStep,
     showToast,
@@ -1008,7 +1026,7 @@ export function App() {
         autoActionStoreActions.recordStep('rasterize-layer', t('Rasterize Layer'));
         showToast(t('Layer rasterized'));
       } else {
-        showToast(t('Only Text, Speech Balloon, or Vector layers can be rasterized'));
+        showToast(t('Only Text or Vector layers can be rasterized'));
       }
     },
     [layerMgr.rasterizeLayer, showToast]
@@ -1039,14 +1057,16 @@ export function App() {
   );
 
   const handleRecordedSetBlendMode = useCallback(
-    (id: string, blendMode: BlendMode) => {
+    (id: string, blendMode: BlendMode, options?: { preview?: boolean }) => {
       if (!checkCollabLayerEdit(id)) return;
-      layerMgr.setBlendMode(id, blendMode);
-      autoActionStoreActions.recordStep(
-        'set-blend-mode',
-        t('Blend Mode: {mode}', { mode: tc('blendModeId', blendMode) }),
-        { blendMode }
-      );
+      layerMgr.setBlendMode(id, blendMode, options);
+      if (!options?.preview) {
+        autoActionStoreActions.recordStep(
+          'set-blend-mode',
+          t('Blend Mode: {mode}', { mode: tc('blendModeId', blendMode) }),
+          { blendMode }
+        );
+      }
     },
     [checkCollabLayerEdit, layerMgr.setBlendMode]
   );
@@ -1479,7 +1499,7 @@ export function App() {
 
   // Unified Pointer Dispatcher reading tool imperatively from useToolStore.
   // Tracks which tool initiated the current pointer drag so a mid-drag tool switch
-  // never leaves gradient/retouch/pen/vector-edit/selection/shape drag state stuck.
+  // never leaves gradient/retouch/pen/selection/shape drag state stuck.
   const activePointerToolRef = useRef<ReturnType<typeof useToolStore.getState>['tool'] | null>(null);
 
   const handlePointerDown = useCallback(
@@ -1510,7 +1530,7 @@ export function App() {
 
       if (tool === 'brush' || tool === 'decoration' || tool === 'eraser') {
         const curLayer = layerMgr.activeLayer;
-        if (curLayer?.type === 'text' || curLayer?.type === 'balloon') {
+        if (curLayer?.type === 'text') {
           activePointerToolRef.current = null;
           showToast(t('Use Text/Object tool to edit, or Rasterize Layer to paint directly'));
           return;
@@ -1529,11 +1549,6 @@ export function App() {
 
       // Compute canvas coords only for non-brush tools (avoids redundant getBoundingClientRect reflow on every brush touchdown!)
       const pt = getCanvasCoords(e);
-
-      if (tool === 'vector-edit') {
-        vectorTools.handleVectorEditPointerDown(e, pt);
-        return;
-      }
 
       if (tool === 'gradient') {
         gradientTools.handleGradientPointerDown(e, pt);
@@ -1558,7 +1573,6 @@ export function App() {
       getCanvasCoords,
       selectionTools,
       drawing,
-      vectorTools,
       gradientTools,
       retouchTools,
       penTools,
@@ -1588,10 +1602,6 @@ export function App() {
         drawing.handlePointerMove(e, coalescedEvents, predictedEvents);
         return;
       }
-      if (tool === 'vector-edit') {
-        vectorTools.handleVectorEditPointerMove(e);
-        return;
-      }
       if (tool === 'gradient') {
         gradientTools.handleGradientPointerMove(e);
         return;
@@ -1607,7 +1617,7 @@ export function App() {
       if (shapeFillTools.handleShapeFillPointerMove(e)) return;
       selectionTools.handleSelectionPointerMove(getCanvasCoords(e));
     },
-    [drawing, vectorTools, gradientTools, retouchTools, penTools, shapeFillTools, selectionTools, getCanvasCoords]
+    [drawing, gradientTools, retouchTools, penTools, shapeFillTools, selectionTools, getCanvasCoords]
   );
 
   const handlePointerUp = useCallback(
@@ -1623,10 +1633,6 @@ export function App() {
       const tool = startedTool ?? useToolStore.getState().tool;
       if (tool === 'brush' || tool === 'decoration' || tool === 'eraser') {
         drawing.handlePointerUp(e);
-        return;
-      }
-      if (tool === 'vector-edit') {
-        vectorTools.handleVectorEditPointerUp();
         return;
       }
       const pt = getCanvasCoords(e);
@@ -1645,7 +1651,7 @@ export function App() {
       if (selectionTools.handleSelectionPointerUp(pt, e)) return;
       shapeFillTools.handleShapeFillPointerUp(e, pt);
     },
-    [drawing, vectorTools, gradientTools, retouchTools, penTools, getCanvasCoords, selectionTools, shapeFillTools]
+    [drawing, gradientTools, retouchTools, penTools, getCanvasCoords, selectionTools, shapeFillTools]
   );
 
   // Memoized Top Menu Bar Sections (independent of brush size & color)
@@ -1660,7 +1666,6 @@ export function App() {
     canRedo: drawing.canRedo || (is3DLayerOpen && canRedo3D),
     flipX: nav.flipX,
     flipY: nav.flipY,
-    isWebtoonMode,
     perspectiveRuler,
     straightRuler,
     softProofSettings,
@@ -1850,10 +1855,6 @@ export function App() {
       onCancelText: shapeFillTools.handleCancelText,
       onDeleteText: shapeFillTools.handleDeleteText,
       onInsertRasterLayer: tonalActions.handleInsert3DRasterLayer,
-      activeBalloon: shapeFillTools.activeBalloon,
-      setActiveBalloon: shapeFillTools.setActiveBalloon,
-      onConfirmBalloon: shapeFillTools.handleConfirmBalloon,
-      onDeleteBalloon: shapeFillTools.handleDeleteBalloon,
       frameDragPreview: shapeFillTools.frameDragPreview,
       shapeDragPreview: shapeFillTools.shapeDragPreview,
       quickShapePreview: drawing.quickShapePreview,
@@ -1908,10 +1909,6 @@ export function App() {
       shapeFillTools.handleConfirmText,
       shapeFillTools.handleCancelText,
       shapeFillTools.handleDeleteText,
-      shapeFillTools.activeBalloon,
-      shapeFillTools.setActiveBalloon,
-      shapeFillTools.handleConfirmBalloon,
-      shapeFillTools.handleDeleteBalloon,
       shapeFillTools.frameDragPreview,
       shapeFillTools.shapeDragPreview,
       shapeFillTools.lassoFillPreview,
@@ -2147,7 +2144,6 @@ export function App() {
         handleApplyAdjustment={tonalActions.handleApplyAdjustment}
         handleApplyLayerStyles={tonalActions.handleApplyLayerStyles}
         handleConfirmTone={tonalActions.handleConfirmTone}
-        handleApplyMangaEffects={tonalActions.handleApplyMangaEffects}
         isHostModalOpen={collab.isHostModalOpen}
         setIsHostModalOpen={collab.setIsHostModalOpen}
         isCollabHost={collab.isHost}

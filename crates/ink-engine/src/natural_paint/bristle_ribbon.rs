@@ -17,11 +17,11 @@
 //!   tip-modulated stamp capsules for textured bristle / pastel / casein brushes.
 
 use crate::brush::{
-    evaluate_csp_sensor, BristleProfilePreset, BristleSettings, BrushRenderMode,
-    CompiledSensorLuts, NativeBrushConfig,
+    compute_csp_tilt_magnitude, evaluate_csp_sensor_channels, BristleProfilePreset,
+    BristleSettings, BrushRenderMode, CompiledSensorLuts, NativeBrushConfig, Xoshiro256StarStar,
 };
 use crate::natural_paint::pigment::{MAX_BRISTLES, UNDERBED_BANDS, UNDERBED_SLOT_BASE};
-use crate::stroke::StrokePoint;
+use crate::stroke::{evaluate_csp_taper_factors, CompiledCurveLut, CspTaperFactors, StrokePoint};
 use bytemuck::{Pod, Zeroable};
 
 /// Outermost under-bed band center, in brush half-widths.
@@ -81,7 +81,7 @@ impl BristleRand {
         self.state = self.state.wrapping_mul(1664525).wrapping_add(1013904223);
         let mut x = self.state;
         x ^= x >> 16;
-        x = x.wrapping_mul(0x45D9_F3B);
+        x = x.wrapping_mul(0x045D_9F3B);
         x ^= x >> 16;
         (x as f32) / 4_294_967_296.0
     }
@@ -173,9 +173,17 @@ pub struct BristleRibbonSimulator {
     underbed: Vec<UnderbedBand>,
 
     // Pre-compiled sensor LUTs (compiled ONCE on stroke start — zero per-frame rebuild!)
+    brush_pressure_lut: Option<CompiledCurveLut>,
     size_luts: CompiledSensorLuts,
     op_luts: CompiledSensorLuts,
     splay_luts: CompiledSensorLuts,
+    rng: Xoshiro256StarStar,
+    viewport_zoom: f32,
+    taper_total_length: Option<f64>,
+    taper_exit_vel_screen: f64,
+    batch_vel_sum: f32,
+    batch_vel_count: u32,
+    last_taper_factors: CspTaperFactors,
 
     // Parallel-transported stroke frame
     has_frame: bool,
@@ -211,6 +219,7 @@ impl BristleRibbonSimulator {
         let edge_ridge = bs.edge_ridge.clamp(0.0, 1.0);
         let dry_brush = config
             .natural_paint
+            .as_ref()
             .map(|n| n.dry_brush.clamp(0.0, 1.0))
             .unwrap_or(0.0);
 
@@ -388,9 +397,21 @@ impl BristleRibbonSimulator {
                 | crate::brush::CspAngleDynamicsMode::Tilt
         ) || bs.profile != BristleProfilePreset::Round;
 
-        let size_luts = CompiledSensorLuts::from_sensor(config.size_sensor.as_ref());
-        let op_luts = CompiledSensorLuts::from_sensor(config.opacity_sensor.as_ref());
-        let splay_luts = CompiledSensorLuts::from_sensor(config.bristle_splay_sensor.as_ref());
+        let brush_pressure_lut = config
+            .effective_pressure_curve()
+            .map(CompiledCurveLut::compile);
+        let size_luts = CompiledSensorLuts::from_sensor_with_fallback(
+            config.size_sensor.as_ref(),
+            brush_pressure_lut.as_ref(),
+        );
+        let op_luts = CompiledSensorLuts::from_sensor_with_fallback(
+            config.opacity_sensor.as_ref(),
+            brush_pressure_lut.as_ref(),
+        );
+        let splay_luts = CompiledSensorLuts::from_sensor_with_fallback(
+            config.bristle_splay_sensor.as_ref(),
+            brush_pressure_lut.as_ref(),
+        );
 
         Self {
             profile: bs.profile,
@@ -399,9 +420,17 @@ impl BristleRibbonSimulator {
             dry_brush,
             strands,
             underbed,
+            brush_pressure_lut,
             size_luts,
             op_luts,
             splay_luts,
+            rng: Xoshiro256StarStar::seed_from_u64((stroke_seed as u64) ^ 0x9E37_79B9_7F4A_7C15),
+            viewport_zoom: 1.0,
+            taper_total_length: None,
+            taper_exit_vel_screen: 0.0,
+            batch_vel_sum: 0.0,
+            batch_vel_count: 0,
+            last_taper_factors: CspTaperFactors::default(),
             has_frame: false,
             has_direction: false,
             emitted_motion: false,
@@ -432,25 +461,56 @@ impl BristleRibbonSimulator {
     }
 
     #[inline]
-    fn compute_splay(&self, config: &NativeBrushConfig, pressure: f32, tilt_mag: f32, velocity: f32) -> f32 {
+    pub fn set_viewport_zoom(&mut self, zoom: f32) {
+        self.viewport_zoom = zoom.clamp(0.05, 64.0);
+    }
+
+    /// Sets finalize taper context (`total_length`, `exit_vel_doc`) for pen-up re-rasterization.
+    #[inline]
+    pub fn set_finalize_taper(&mut self, total_length: Option<f64>, exit_vel_doc: f64) {
+        self.taper_total_length = total_length;
+        self.taper_exit_vel_screen = exit_vel_doc * (self.viewport_zoom as f64);
+    }
+
+    /// Returns `(avg_screen_velocity, last_taper_factors)` accumulated during the latest batch
+    /// and resets the batch velocity accumulator for `GpuNaturalPaintEngine::set_pending_bristle_context`.
+    #[inline]
+    pub fn take_batch_context(&mut self) -> (f32, CspTaperFactors) {
+        let avg_vel = if self.batch_vel_count > 0 {
+            self.batch_vel_sum / self.batch_vel_count as f32
+        } else {
+            0.0
+        };
+        self.batch_vel_sum = 0.0;
+        self.batch_vel_count = 0;
+        (avg_vel, self.last_taper_factors)
+    }
+
+    #[inline]
+    fn compute_splay(&mut self, config: &NativeBrushConfig, pressure: f32, tilt_mag: f32, velocity: f32) -> f32 {
         let splay_strength = self.settings.splay.clamp(0.0, 1.0);
         let stiffness = self.settings.stiffness.clamp(0.0, 1.0);
         let flex = 1.0 - stiffness * 0.45;
-        let splay_val = config
-            .bristle_splay_sensor
-            .as_ref()
-            .map(|s| {
-                evaluate_csp_sensor(
-                    s,
-                    Some(&self.splay_luts),
-                    pressure,
-                    tilt_mag,
-                    velocity,
-                    self.stroke_distance,
-                    0.5,
-                )
-            })
-            .unwrap_or(pressure);
+        let splay_val = if let Some(ref s) = config.bristle_splay_sensor {
+            let r = self.rng.next_f32();
+            evaluate_csp_sensor_channels(
+                s,
+                Some(&self.splay_luts),
+                pressure,
+                tilt_mag,
+                velocity,
+                self.stroke_distance,
+                r,
+                !config.use_pressure,
+            )
+        } else if config.use_pressure {
+            self.brush_pressure_lut
+                .as_ref()
+                .map(|lut| lut.evaluate(pressure.clamp(0.0, 1.0)))
+                .unwrap_or(pressure)
+        } else {
+            0.5
+        };
         let p_splay = 1.0 + (splay_val - 0.5) * splay_strength * 0.65 * flex;
         let tilt_splay = if config.use_tilt {
             tilt_mag * config.tilt_scale.max(0.1) * (0.45 + splay_strength * 0.80)
@@ -460,31 +520,51 @@ impl BristleRibbonSimulator {
         (p_splay + tilt_splay).clamp(0.45, 2.6)
     }
 
-    /// Evaluates effective brush diameter matching `BristleRibbonEngine.ts`.
+    /// Evaluates effective brush diameter matching `BristleRibbonEngine.ts` (without `0.05` taper floor).
     #[inline]
-    fn eval_width(&self, config: &NativeBrushConfig, pressure: f32, tilt_mag: f32, velocity: f32) -> f32 {
+    fn eval_width(
+        &mut self,
+        config: &NativeBrushConfig,
+        pressure: f32,
+        tilt_mag: f32,
+        velocity: f32,
+        taper_size: f32,
+    ) -> f32 {
         let size_factor = if let Some(ref s) = config.size_sensor {
-            evaluate_csp_sensor(
+            let skip_pressure = !config.use_pressure;
+            let min_bound = if config.use_pressure {
+                config.min_size_factor.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let r = self.rng.next_f32();
+            evaluate_csp_sensor_channels(
                 s,
                 Some(&self.size_luts),
                 pressure,
                 tilt_mag,
                 velocity,
                 self.stroke_distance,
-                0.5,
+                r,
+                skip_pressure,
             )
-            .clamp(config.min_size_factor.max(0.05), 4.0)
+            .clamp(min_bound, 4.0)
         } else if config.use_pressure {
-            let min_f = config.min_size_factor.clamp(0.05, 1.0);
-            min_f + (1.0 - min_f) * pressure
+            let min_f = config.min_size_factor.clamp(0.0, 1.0);
+            let curved = self
+                .brush_pressure_lut
+                .as_ref()
+                .map(|lut| lut.evaluate(pressure.clamp(0.0, 1.0)))
+                .unwrap_or(pressure.clamp(0.0, 1.0));
+            min_f + (1.0 - min_f) * curved
         } else {
             1.0
         };
-        let raw_w = config.size * size_factor;
+        let raw_w = config.size * size_factor * taper_size;
         if raw_w.is_finite() {
-            raw_w.clamp(1.5, 2048.0)
+            raw_w.clamp(0.5, 2048.0)
         } else {
-            config.size.clamp(1.5, 2048.0)
+            config.size.clamp(0.5, 2048.0)
         }
     }
 
@@ -592,48 +672,79 @@ impl BristleRibbonSimulator {
             0.5
         };
         let pressure = if config.use_pressure {
-            raw_pressure.clamp(0.05, 1.0)
+            raw_pressure.clamp(0.002, 1.0)
         } else {
             1.0
         };
-        let tilt_x = if config.use_tilt && pt.tilt_x.is_finite() {
+        let any_tilt = config.use_tilt
+            || config.size_sensor.as_ref().is_some_and(|s| s.use_tilt)
+            || config.opacity_sensor.as_ref().is_some_and(|s| s.use_tilt)
+            || config.bristle_splay_sensor.as_ref().is_some_and(|s| s.use_tilt)
+            || config.amount_of_paint_sensor.as_ref().is_some_and(|s| s.use_tilt)
+            || config.density_of_paint_sensor.as_ref().is_some_and(|s| s.use_tilt)
+            || config.color_stretch_sensor.as_ref().is_some_and(|s| s.use_tilt)
+            || config.paint_load_sensor.as_ref().is_some_and(|s| s.use_tilt)
+            || config.grain_penetration_sensor.as_ref().is_some_and(|s| s.use_tilt);
+        let tilt_x = if any_tilt && pt.tilt_x.is_finite() {
             pt.tilt_x
         } else {
             0.0
         };
-        let tilt_y = if config.use_tilt && pt.tilt_y.is_finite() {
+        let tilt_y = if any_tilt && pt.tilt_y.is_finite() {
             pt.tilt_y
         } else {
             0.0
         };
-        let tilt_deg = (tilt_x * tilt_x + tilt_y * tilt_y).sqrt().min(90.0);
-        let tilt_mag = if tilt_deg > 0.0 {
-            tilt_deg.to_radians().sin()
+        let tilt_mag = if any_tilt {
+            compute_csp_tilt_magnitude(tilt_x, tilt_y)
         } else {
             0.0
         };
         let twist_deg = if pt.twist.is_finite() { pt.twist } else { 0.0 };
         let velocity = if pt.velocity.is_finite() {
-            (pt.velocity as f32).clamp(0.0, 10.0)
+            ((pt.velocity as f32) * self.viewport_zoom).clamp(0.0, 20.0)
         } else {
             0.0
         };
+        self.batch_vel_sum += velocity;
+        self.batch_vel_count = self.batch_vel_count.saturating_add(1);
 
-        let width = self.eval_width(config, pressure, tilt_mag, velocity);
+        let taper_factors = config
+            .taper
+            .as_ref()
+            .map(|t| {
+                evaluate_csp_taper_factors(
+                    t,
+                    self.stroke_distance as f64,
+                    self.taper_total_length,
+                    self.taper_exit_vel_screen,
+                )
+            })
+            .unwrap_or_default();
+        self.last_taper_factors = taper_factors;
+
+        let width = self.eval_width(config, pressure, tilt_mag, velocity, taper_factors.size);
         let op_factor = if let Some(ref s) = config.opacity_sensor {
-            evaluate_csp_sensor(
+            let r = self.rng.next_f32();
+            evaluate_csp_sensor_channels(
                 s,
                 Some(&self.op_luts),
                 pressure,
                 tilt_mag,
                 velocity,
                 self.stroke_distance,
-                0.5,
+                r,
+                !config.use_pressure,
             )
         } else {
             1.0
         };
-        let eff_opacity = (config.opacity * config.flow * op_factor).clamp(0.01, 1.0);
+        let eff_opacity = (config.opacity
+            * config.flow
+            * op_factor
+            * taper_factors.opacity
+            * taper_factors.density)
+            .clamp(0.004, 1.0);
 
         if !self.has_frame {
             self.has_frame = true;
@@ -730,13 +841,12 @@ impl BristleRibbonSimulator {
             let frac = s as f32 / steps as f32;
             let cx = prev_x + dx * frac;
             let cy = prev_y + dy * frac;
-            let sp = (prev_p + (pressure - prev_p) * frac).clamp(0.05, 1.0);
-            let sw = (prev_w + (width - prev_w) * frac).max(1.5);
+            let sp = (prev_p + (pressure - prev_p) * frac).clamp(0.002, 1.0);
+            let sw = (prev_w + (width - prev_w) * frac).max(0.5);
             let stx_tilt = prev_tx_tilt + (tilt_x - prev_tx_tilt) * frac;
             let sty_tilt = prev_ty_tilt + (tilt_y - prev_ty_tilt) * frac;
-            let st_deg = (stx_tilt * stx_tilt + sty_tilt * sty_tilt).sqrt().min(90.0);
-            let st_mag = if st_deg > 0.0 {
-                st_deg.to_radians().sin()
+            let st_mag = if any_tilt {
+                compute_csp_tilt_magnitude(stx_tilt, sty_tilt)
             } else {
                 0.0
             };
@@ -1044,25 +1154,32 @@ impl BristleRibbonSimulator {
             }
 
             // 3. BristleHybrid mode: emit textured stamp-modulated hybrid capsules along spine
+            //    Loop while accumulated distance >= hybrid_spacing (interpolating back along the
+            //    substep chord, capped at 8 stamps/substep with remainder reduced modulo spacing)
+            //    so `hybrid_accum_dist` never winds up unboundedly on fast strokes!
             if self.render_mode == BrushRenderMode::BristleHybrid {
                 self.hybrid_accum_dist += step_len;
                 let hybrid_spacing = (sw * config.spacing.clamp(0.06, 0.5)).max(2.0);
-                if self.hybrid_accum_dist >= hybrid_spacing {
-                    self.hybrid_accum_dist = 0.0;
-                    let mid_idx = (self.strands.len() / 2) as f32;
-                    let ha = eff_opacity * 0.65;
+                let mid_idx = (self.strands.len() / 2) as f32;
+                let ha = eff_opacity * 0.65;
+                let mut emitted = 0u32;
+                while self.hybrid_accum_dist >= hybrid_spacing && emitted < 8 {
+                    self.hybrid_accum_dist -= hybrid_spacing;
+                    emitted += 1;
+                    let back_frac = (self.hybrid_accum_dist / step_len.max(1e-4)).clamp(0.0, 1.0);
+                    let hx = cx - step_dx * back_frac;
+                    let hy = cy - step_dy * back_frac;
+                    let h_arc = (self.stroke_distance - step_len * back_frac).max(slice_prev_arc);
                     out_capsules.push(GpuBristleCapsule {
-                        p0_p1: [cx, cy, cx + self.tangent_x * 0.5, cy + self.tangent_y * 0.5],
+                        p0_p1: [hx, hy, hx + self.tangent_x * 0.5, hy + self.tangent_y * 0.5],
                         geom: [half_w, half_w, sp, ha],
                         strand: [mid_idx, 0.0, 0.85, 2.0], // bit 1: is_hybrid_stamp
-                        motion: [
-                            slice_prev_arc,
-                            self.stroke_distance,
-                            st_mag,
-                            tangent_angle,
-                        ],
+                        motion: [slice_prev_arc, h_arc, st_mag, tangent_angle],
                         phys: [ha, 0.48, 0.48, 1.0],
                     });
+                }
+                if self.hybrid_accum_dist >= hybrid_spacing {
+                    self.hybrid_accum_dist %= hybrid_spacing;
                 }
             }
         }

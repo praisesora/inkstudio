@@ -216,6 +216,7 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
     handleCanvasPointerMove,
     handleCanvasPointerUp,
     handleCanvasPointerCancel,
+    handleCanvasPointerLeave,
     handleContextMenu,
   } = useCanvasPointerHandlers({
     viewportRef,
@@ -337,7 +338,10 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
         onPointerCancel={handleCanvasPointerCancel}
         onLostPointerCapture={handleCanvasPointerCancel}
         onPointerEnter={props.onPointerEnter}
-        onPointerLeave={props.onPointerLeave}
+        onPointerLeave={(e) => {
+          handleCanvasPointerLeave(e);
+          props.onPointerLeave?.();
+        }}
         onContextMenu={handleContextMenu}
         className="absolute inset-0 block touch-none z-15"
         style={{

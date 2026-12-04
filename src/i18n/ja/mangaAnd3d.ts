@@ -83,23 +83,6 @@ export const JA_MANGA_AND_3D: TranslationDictionary = {
   'Sky': 'スカイブルー',
 
   // =========================================================================
-  // Speech Balloon (SpeechBalloonOverlay)
-  // =========================================================================
-  'Speech Balloon': 'フキダシ',
-  'Drag Tail Tip': 'しっぽの先端をドラッグ',
-  'Handle: {id}': 'ハンドル: {id}',
-  'balloon::Shape': '形状',
-  'Shape Preset': 'フキダシ形状',
-  'balloon::Ellipse': '楕円',
-  'balloon::Box': '四角',
-  'balloon::Flash': 'フラッシュ',
-  'balloon::Thought': '心の声',
-  'Border Width': '枠線の幅',
-  'Balloon dialogue text...': 'セリフを入力...',
-  'Delete Balloon': 'フキダシを削除',
-  'Apply Balloon': 'フキダシを確定',
-
-  // =========================================================================
   // Screentone (SimpleToneModal)
   // =========================================================================
   'Simple Tone Settings': '簡易トーン設定',
@@ -109,27 +92,6 @@ export const JA_MANGA_AND_3D: TranslationDictionary = {
   'Line (Hatching)': '線（平行線）',
   'Diamond': 'ひし形',
   'Screen Frequency (LPI)': 'トーン線数 (LPI)',
-
-  // =========================================================================
-  // Manga Effect Lines (MangaEffectsModal)
-  // =========================================================================
-  'Manga Effect Lines': '効果線',
-  'Saturated Lines (Focus / Burst)': '集中線',
-  'Stream Lines (Parallel Speed)': '流線（スピード線）',
-  'Click on preview to move focus center': 'プレビューをクリックして中心位置を変更',
-  'Click preview to reposition focus point': 'プレビューをクリックして集中線の中心を移動',
-  'Center Cutout Radius': '中心の空白半径',
-  'Line Density': '線の密度',
-  '{count} lines': '{count}本',
-  'Stroke Width': '線幅',
-  'Spacing & Depth Jitter': '間隔・長さのばらつき',
-  'Taper Direction': '入り抜き',
-  'Point to Center': '中心に向かって細く',
-  'Uniform': '均一',
-  'Streak Length': '線の長さ',
-  'Thickness & Length Noise': '太さ・長さのばらつき',
-  'Reset Defaults': '初期設定に戻す',
-  'Apply Effect': '効果線を適用',
 
   // =========================================================================
   // LT Extraction (LTExtractionModal & bake3DService)
@@ -171,31 +133,6 @@ export const JA_MANGA_AND_3D: TranslationDictionary = {
   'WebGL initialization failed: {message}': 'WebGLの初期化に失敗しました: {message}',
   'Unable to initialize a valid WebGL context for 3D rendering.': '3Dレンダリング用の有効なWebGLコンテキストを初期化できませんでした。',
   'Unable to create 2D canvas context for 3D rasterization': '3Dラスタライズ用の2Dキャンバスコンテキストを作成できませんでした',
-
-  // =========================================================================
-  // Webtoon Export & Smartphone Simulator
-  // =========================================================================
-  'Webtoon Chapter Slicer': 'Webtoon分割書き出し',
-  'Webtoon Export Failed': 'Webtoon書き出しに失敗',
-  'Failed to export webtoon slices.': 'Webtoonの分割書き出しに失敗しました。',
-  'Failed to create slice blob': '分割画像データの作成に失敗しました',
-  'Webtoon Slices Archive': 'Webtoon分割画像アーカイブ',
-  'Save Webtoon Slices As': 'Webtoon分割画像を別名で保存',
-  'Canvas Dimensions': 'キャンバスサイズ',
-  'Total Slices': '分割枚数',
-  '{count} tiles': '{count}枚',
-  'Tile Dimensions': '分割サイズ',
-  'Slice Tile Height': '分割する高さ',
-  'Output Format': '書き出し形式',
-  'JPEG (Standard)': 'JPEG（標準）',
-  'PNG (Lossless)': 'PNG（可逆圧縮）',
-  'JPEG Quality': 'JPEG品質',
-  'Slicing tile {current} of {total}...': '{total}枚中 {current}枚目を分割中...',
-  'Packaging ZIP...': 'ZIPを作成中...',
-  'Export {count} Tiles (.ZIP)': '{count}枚をZIPで書き出し',
-  'Drag to reposition smartphone preview frame': 'ドラッグしてスマホ表示枠を移動',
-  'Hide Viewport Simulator': '表示枠を非表示',
-  '9:16 Webtoon Simulator': '9:16 Webtoon表示プレビュー',
 
   // =========================================================================
   // Perspective & Straight Rulers (PerspectiveRulerOverlay, StraightRulerOverlay, perspectiveMath)

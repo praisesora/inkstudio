@@ -5,14 +5,15 @@
 //! for `below_active_cache`, `above_active_cache`, and intra-folder sibling caches.
 
 use super::layer_tree::{
-    is_node_visible, layer_has_active_mask, partition_layer_stack, CompositingUnit,
-    LayerStackPartition, LayerTreeNode,
+    build_layer_tree, flatten_layer_tree_to_units, is_node_visible, layer_has_active_mask,
+    partition_layer_stack, CompositingUnit, LayerStackPartition, LayerTreeNode,
 };
-use super::{CompositorDisplayConfig, OnionSkinFrame};
+use super::{parse_layer_styles, CompositorDisplayConfig, OnionSkinFrame};
 use crate::document::{CanvasColorMode, CanvasDimensions, Document, LayerNode, LayerType};
 use crate::types::CameraState;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 /// Document-space axis-aligned bounding box (clamped to `[0..doc_w, 0..doc_h]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +93,26 @@ impl ScissorRect {
         let y0 = self.y.min(viewport_h);
         let x1 = self.x.saturating_add(self.width).min(viewport_w);
         let y1 = self.y.saturating_add(self.height).min(viewport_h);
+        Self {
+            x: x0,
+            y: y0,
+            width: x1.saturating_sub(x0),
+            height: y1.saturating_sub(y0),
+        }
+    }
+
+    /// Shifts this scissor rectangle by signed `(dx, dy)` physical pixels and clamps to viewport.
+    #[inline]
+    pub fn shift(self, dx: i32, dy: i32, viewport_w: u32, viewport_h: u32) -> Self {
+        if self.is_empty() {
+            return self;
+        }
+        let x0 = (self.x as i64 + dx as i64).clamp(0, viewport_w as i64) as u32;
+        let y0 = (self.y as i64 + dy as i64).clamp(0, viewport_h as i64) as u32;
+        let x1 = (self.x as i64 + self.width as i64 + dx as i64).clamp(x0 as i64, viewport_w as i64)
+            as u32;
+        let y1 = (self.y as i64 + self.height as i64 + dy as i64)
+            .clamp(y0 as i64, viewport_h as i64) as u32;
         Self {
             x: x0,
             y: y0,
@@ -210,6 +231,48 @@ pub fn calculate_visible_doc_bounds(
         max_x: (max_x.ceil() as i32).clamp(0, doc_w as i32),
         max_y: (max_y.ceil() as i32).clamp(0, doc_h as i32),
     }
+}
+
+/// Tests whether a document-space tile rectangle `[tile_x0, tile_x0 + tile_span] ×
+/// [tile_y0, tile_y0 + tile_span]` overlaps the viewport `[0..viewport_css_w, 0..viewport_css_h]`
+/// expanded by `pad_css_px` along the viewport's screen-space axes.
+///
+/// Combined with the doc-space `calculate_visible_doc_bounds` AABB test (which tests the
+/// tile's own X/Y axes), this completes the exact 2D Separating Axis Theorem (SAT) test
+/// for two oriented rectangles, rejecting offscreen corner-triangle tiles when rotated
+/// with zero false negatives.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn tile_intersects_viewport(
+    tile_x0: f32,
+    tile_y0: f32,
+    tile_span: f32,
+    doc_w: u32,
+    doc_h: u32,
+    viewport_css_w: f32,
+    viewport_css_h: f32,
+    camera: &CameraState,
+    pad_css_px: f32,
+) -> bool {
+    let dw = doc_w as f32;
+    let dh = doc_h as f32;
+    let x1 = tile_x0 + tile_span;
+    let y1 = tile_y0 + tile_span;
+
+    let (sx0, sy0) = crate::camera::doc_to_viewport_css(tile_x0, tile_y0, dw, dh, camera);
+    let (sx1, sy1) = crate::camera::doc_to_viewport_css(x1, tile_y0, dw, dh, camera);
+    let (sx2, sy2) = crate::camera::doc_to_viewport_css(x1, y1, dw, dh, camera);
+    let (sx3, sy3) = crate::camera::doc_to_viewport_css(tile_x0, y1, dw, dh, camera);
+
+    let min_sx = sx0.min(sx1).min(sx2).min(sx3);
+    let max_sx = sx0.max(sx1).max(sx2).max(sx3);
+    let min_sy = sy0.min(sy1).min(sy2).min(sy3);
+    let max_sy = sy0.max(sy1).max(sy2).max(sy3);
+
+    max_sx >= -pad_css_px
+        && min_sx <= viewport_css_w + pad_css_px
+        && max_sy >= -pad_css_px
+        && min_sy <= viewport_css_h + pad_css_px
 }
 
 /// Projects a document-space AABB into `wgpu` top-left physical-pixel scissor coordinates
@@ -501,10 +564,7 @@ pub(crate) fn hash_compositing_unit(
     unit.group.clipped_nodes.len().hash(h);
     for cn in &unit.group.clipped_nodes {
         if let Some(cl) = layers.get(cn.layer_index) {
-            if is_node_visible(cl, cel_overrides)
-                && cl.meta.opacity > 0.001
-                && !cl.meta.layer_type.is_folder_like()
-            {
+            if is_node_visible(cl, cel_overrides) && cl.meta.opacity > 0.001 {
                 hash_layer_node(h, cn, layers, cel_overrides, unit.inherited_opacity);
             }
         }
@@ -558,7 +618,7 @@ fn hash_onion_skins(
 /// Evaluation output of [`LayerStackCacheTracker::evaluate`].
 #[derive(Debug)]
 pub struct StackCacheEvaluation {
-    pub partition: LayerStackPartition,
+    pub partition: Arc<LayerStackPartition>,
     pub below_signature: u64,
     pub above_signature: u64,
     pub below_dirty: bool,
@@ -576,17 +636,125 @@ pub struct StackCacheStats {
     pub live_stroke_zero_skips: u64,
 }
 
-/// Pure invalidation tracker for the 3-slice GPU cache (`below_active_cache` + `above_active_cache`).
+/// Computes a fast structural topology signature covering every property that affects
+/// `build_layer_tree`, `flatten_layer_tree_to_units`, and `partition_layer_stack`.
+/// Independent of raster `layer_version`, mask tiles, and camera transform so active
+/// strokes and 240 Hz pan/zoom hit the cached tree/partition with zero heap allocations!
+fn compute_layer_topology_sig(
+    doc: &Document,
+    cel_overrides: &HashMap<String, bool>,
+    active_layer_id: Option<&str>,
+) -> u64 {
+    let mut h = Fnv1a64::new();
+    0x7EE0_CACEu32.hash(&mut h);
+    doc.id.hash(&mut h);
+    active_layer_id.hash(&mut h);
+    doc.layers.len().hash(&mut h);
+    for l in &doc.layers {
+        let m = &l.meta;
+        m.id.hash(&mut h);
+        m.parent_id.hash(&mut h);
+        (m.layer_type as u8).hash(&mut h);
+        h.write_bool(is_node_visible(l, cel_overrides));
+        h.write_f32(m.opacity);
+        (m.blend_mode as u8).hash(&mut h);
+        h.write_bool(m.clipped.unwrap_or(false));
+        h.write_bool(layer_has_active_mask(l));
+        h.write_bool(parse_layer_styles(m.styles.as_ref()).has_active());
+    }
+    h.finish()
+}
+
+/// Pure invalidation tracker for the 3-slice GPU cache (`below_active_cache` + `above_active_cache`)
+/// plus compiled `LayerTree` / `CompositingUnit` / `LayerStackPartition` memoization.
 #[derive(Debug, Default)]
 pub struct LayerStackCacheTracker {
     last_below_sig: Option<u64>,
     last_above_sig: Option<u64>,
+    cached_partition_sig: Option<u64>,
+    cached_partition: Option<Arc<LayerStackPartition>>,
+    cached_units_sig: Option<u64>,
+    cached_units: Option<Arc<Vec<CompositingUnit>>>,
+    tree_cache_hits: u64,
+    tree_cache_rebuilds: u64,
     pub stats: StackCacheStats,
 }
 
 impl LayerStackCacheTracker {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn tree_cache_stats(&self) -> (u64, u64) {
+        (self.tree_cache_hits, self.tree_cache_rebuilds)
+    }
+
+    /// Returns cached flattened bottom-to-top [`CompositingUnit`]s for direct/camera-moving renders,
+    /// rebuilding the layer tree only when layer topology/visibility/blend changes.
+    pub fn get_or_build_units(
+        &mut self,
+        doc: &Document,
+        cel_overrides: &HashMap<String, bool>,
+    ) -> Arc<Vec<CompositingUnit>> {
+        let sig = compute_layer_topology_sig(doc, cel_overrides, None);
+        if self.cached_units_sig == Some(sig) {
+            if let Some(ref cached) = self.cached_units {
+                self.tree_cache_hits = self.tree_cache_hits.saturating_add(1);
+                return Arc::clone(cached);
+            }
+        }
+        let tree = build_layer_tree(&doc.layers);
+        let units = Arc::new(flatten_layer_tree_to_units(&tree, &doc.layers, cel_overrides, 1.0));
+        self.cached_units_sig = Some(sig);
+        self.cached_units = Some(Arc::clone(&units));
+        self.tree_cache_rebuilds = self.tree_cache_rebuilds.saturating_add(1);
+        units
+    }
+
+    /// Evaluates the 3-slice cache reusing the compiled [`LayerStackPartition`] whenever
+    /// layer topology is unchanged (zero `build_layer_tree` / `HashMap` / `HashSet` churn during
+    /// active strokes or camera navigation!).
+    pub fn evaluate_cached(
+        &mut self,
+        doc: &Document,
+        display: &CompositorDisplayConfig,
+        viewport_w: u32,
+        viewport_h: u32,
+        dpr: f32,
+        camera: &CameraState,
+    ) -> StackCacheEvaluation {
+        let topo_sig = compute_layer_topology_sig(
+            doc,
+            &display.cel_visibility_overrides,
+            doc.active_layer_id.as_deref(),
+        );
+        let partition = if self.cached_partition_sig == Some(topo_sig) {
+            if let Some(ref cached) = self.cached_partition {
+                self.tree_cache_hits = self.tree_cache_hits.saturating_add(1);
+                Arc::clone(cached)
+            } else {
+                let built = Arc::new(partition_layer_stack(
+                    &doc.layers,
+                    &display.cel_visibility_overrides,
+                    doc.active_layer_id.as_deref(),
+                ));
+                self.cached_partition_sig = Some(topo_sig);
+                self.cached_partition = Some(Arc::clone(&built));
+                self.tree_cache_rebuilds = self.tree_cache_rebuilds.saturating_add(1);
+                built
+            }
+        } else {
+            let built = Arc::new(partition_layer_stack(
+                &doc.layers,
+                &display.cel_visibility_overrides,
+                doc.active_layer_id.as_deref(),
+            ));
+            self.cached_partition_sig = Some(topo_sig);
+            self.cached_partition = Some(Arc::clone(&built));
+            self.tree_cache_rebuilds = self.tree_cache_rebuilds.saturating_add(1);
+            built
+        };
+        self.evaluate_with_partition(partition, doc, display, viewport_w, viewport_h, dpr, camera)
     }
 
     pub fn evaluate(
@@ -598,12 +766,25 @@ impl LayerStackCacheTracker {
         dpr: f32,
         camera: &CameraState,
     ) -> StackCacheEvaluation {
-        let partition = partition_layer_stack(
+        let partition = Arc::new(partition_layer_stack(
             &doc.layers,
             &display.cel_visibility_overrides,
             doc.active_layer_id.as_deref(),
-        );
+        ));
+        self.evaluate_with_partition(partition, doc, display, viewport_w, viewport_h, dpr, camera)
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_with_partition(
+        &self,
+        partition: Arc<LayerStackPartition>,
+        doc: &Document,
+        display: &CompositorDisplayConfig,
+        viewport_w: u32,
+        viewport_h: u32,
+        dpr: f32,
+        camera: &CameraState,
+    ) -> StackCacheEvaluation {
         let mut hb = Fnv1a64::new();
         0xBEEF_0001u32.hash(&mut hb);
         hash_camera_and_viewport(
@@ -667,6 +848,10 @@ impl LayerStackCacheTracker {
     pub fn invalidate_all(&mut self) {
         self.last_below_sig = None;
         self.last_above_sig = None;
+        self.cached_partition_sig = None;
+        self.cached_partition = None;
+        self.cached_units_sig = None;
+        self.cached_units = None;
     }
 
     pub fn invalidate_below(&mut self) {

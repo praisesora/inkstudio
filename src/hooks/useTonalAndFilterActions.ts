@@ -12,7 +12,6 @@ import {
   TileDelta,
 } from '../types/editor';
 import { documentStore } from '../utils/documentStore';
-import { releaseTemporaryCanvas } from '../utils/tauriEnv';
 import {
   FilmGrainParams,
   GaussianBlurParams,
@@ -28,20 +27,12 @@ import {
   toNativeTonalSpec,
 } from '../utils/toolConfigs';
 import {
-  ingestNativeDirtyRect,
   nativeClearToolPreview,
   nativeImageOpApply,
   nativeImageOpPreview,
   nativeLayerHistogram,
 } from '../utils/nativeEngineBridge';
 import { HalftoneDotShape } from '../utils/screentoneEngine';
-import { get2DContext } from '../utils/canvasUtils';
-import {
-  renderSaturatedLines,
-  renderStreamLines,
-  SaturatedLinesOptions,
-  StreamLinesOptions,
-} from '../utils/mangaEffectsEngine';
 import { SimpleToneSettings } from '../components/SimpleToneModal';
 import { useUiStore, uiStoreActions } from '../stores';
 import { t, tc } from '../i18n';
@@ -408,132 +399,6 @@ export function useTonalAndFilterActions({
     showToast,
   ]);
 
-  const handleApplyMangaEffects = useCallback(
-    (type: 'saturated' | 'stream', options: SaturatedLinesOptions | StreamLinesOptions) => {
-      if (!activeLayerId || !activeLayer || dimensions.width <= 0 || dimensions.height <= 0) {
-        return;
-      }
-      if (activeLayer.type !== 'raster' || activeLayer.locked) {
-        showToast(t('Select an unlocked raster layer to apply manga effects.'));
-        return;
-      }
-      const docId = documentStore.getActiveDocumentId();
-      if (!docId) return;
-
-      // Render in bounded 512x512 DOM canvas chunks (never allocates a full-doc DOM canvas).
-      // For documents up to 16 MP (e.g. 4096x4096), assemble into one atomic RGBA buffer so Undo/Redo
-      // covers the entire canvas in a single history step instead of only the first 512x512 chunk.
-      const CHUNK = 512;
-      const totalPixels = dimensions.width * dimensions.height;
-      const useSingleAtomicIngest = totalPixels <= 16_777_216;
-      const fullRgba = useSingleAtomicIngest ? new Uint8Array(totalPixels * 4) : null;
-
-      const chunkCanvas = document.createElement('canvas');
-      chunkCanvas.width = Math.min(CHUNK, dimensions.width);
-      chunkCanvas.height = Math.min(CHUNK, dimensions.height);
-      const cCtx = get2DContext(chunkCanvas);
-      if (!cCtx) {
-        releaseTemporaryCanvas(chunkCanvas);
-        return;
-      }
-
-      const tasks: Array<() => Promise<unknown>> = [];
-      const effectTypeLabel = tc('mangaEffect', type);
-      const targetLayerId = activeLayerId;
-      try {
-        for (let cy = 0; cy < dimensions.height; cy += CHUNK) {
-          const ch = Math.min(CHUNK, dimensions.height - cy);
-          for (let cx = 0; cx < dimensions.width; cx += CHUNK) {
-            const cw = Math.min(CHUNK, dimensions.width - cx);
-            if (chunkCanvas.width !== cw) chunkCanvas.width = cw;
-            if (chunkCanvas.height !== ch) chunkCanvas.height = ch;
-
-            cCtx.setTransform(1, 0, 0, 1, 0, 0);
-            cCtx.clearRect(0, 0, cw, ch);
-            cCtx.save();
-            cCtx.translate(-cx, -cy);
-            if (type === 'saturated') {
-              renderSaturatedLines(
-                cCtx,
-                dimensions.width,
-                dimensions.height,
-                options as SaturatedLinesOptions
-              );
-            } else {
-              renderStreamLines(
-                cCtx,
-                dimensions.width,
-                dimensions.height,
-                options as StreamLinesOptions
-              );
-            }
-            cCtx.restore();
-
-            const img = cCtx.getImageData(0, 0, cw, ch);
-            if (fullRgba) {
-              const rowBytes = cw * 4;
-              for (let row = 0; row < ch; row++) {
-                const srcOff = row * rowBytes;
-                const dstOff = ((cy + row) * dimensions.width + cx) * 4;
-                fullRgba.set(img.data.subarray(srcOff, srcOff + rowBytes), dstOff);
-              }
-            } else {
-              const bytes = new Uint8Array(img.data.buffer.slice(0));
-              const isFirst = tasks.length === 0;
-              tasks.push(() =>
-                ingestNativeDirtyRect({
-                  docId,
-                  layerId: targetLayerId,
-                  x: cx,
-                  y: cy,
-                  width: cw,
-                  height: ch,
-                  bytes,
-                  recordHistory: isFirst,
-                  actionType: 'brush',
-                  label: t('Manga Effect ({type})', { type: effectTypeLabel }),
-                })
-              );
-            }
-          }
-        }
-      } finally {
-        releaseTemporaryCanvas(chunkCanvas);
-      }
-
-      if (fullRgba) {
-        tasks.push(() =>
-          ingestNativeDirtyRect({
-            docId,
-            layerId: targetLayerId,
-            x: 0,
-            y: 0,
-            width: dimensions.width,
-            height: dimensions.height,
-            bytes: fullRgba,
-            recordHistory: true,
-            actionType: 'brush',
-            label: t('Manga Effect ({type})', { type: effectTypeLabel }),
-          })
-        );
-      }
-
-      void (async () => {
-        try {
-          for (const run of tasks) {
-            await run();
-          }
-          updateLayerThumbnail(targetLayerId, true);
-          showToast(t('Applied manga {type} lines', { type: effectTypeLabel }));
-        } catch (err) {
-          console.error('[MangaEffects] Failed to apply manga effects:', err);
-          showToast(t('Failed to apply manga effects.'));
-        }
-      })();
-    },
-    [activeLayerId, activeLayer, dimensions.width, dimensions.height, updateLayerThumbnail, showToast]
-  );
-
   const handleInsert3DRasterLayer = useCallback(
     (layer: LayerItem, canvas: HTMLCanvasElement) => {
       if (layer.type === 'folder') {
@@ -669,7 +534,6 @@ export function useTonalAndFilterActions({
     handleTonalApply,
     handleTonalCancel,
     handleApplyReverseGradient,
-    handleApplyMangaEffects,
     handleInsert3DRasterLayer,
     handleFillScreentone,
     handleConfirmTone,

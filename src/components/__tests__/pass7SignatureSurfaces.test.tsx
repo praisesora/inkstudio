@@ -5,10 +5,16 @@ import { SubToolList } from '../SubToolList';
 import { RightSidebar } from '../RightSidebar';
 import { WelcomeScreen } from '../WelcomeScreen';
 import { BrushStudioModal } from '../BrushStudioModal';
+import { ToolOptionsBar } from '../ToolOptionsBar';
+import { ToolPropertyInspector } from '../ToolPropertyInspector';
 import { uiStoreActions, toolStoreActions } from '../../stores';
 import { DEFAULT_APPEARANCE_CONFIG } from '../../types/appearance';
 import type { LayerItem } from '../../types/editor';
 import type { RecentDocument } from '../../utils/recentDocumentsManager';
+import { clearBrushPreviewCache, renderBrushStrokePreview } from '../../utils/brushPreview';
+import { SURFACE_TEXTURE_CATALOG } from '../../utils/proceduralBrushTips';
+import * as nativeBridge from '../../utils/nativeEngineBridge';
+import * as presetBrushes from '../../utils/presetBrushes';
 
 const mockLoadRecentDocuments = vi.fn<() => Promise<RecentDocument[]>>();
 const mockToggleStarDocument = vi.fn();
@@ -341,6 +347,8 @@ describe('Pass 7 Signature Craft Surfaces', () => {
   const origNode = (globalThis as Record<string, unknown>).Node;
   const origElement = (globalThis as Record<string, unknown>).Element;
   const origAct = (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT;
+  const origRaf = (globalThis as Record<string, unknown>).requestAnimationFrame;
+  const origCancelRaf = (globalThis as Record<string, unknown>).cancelAnimationFrame;
 
   beforeEach(() => {
     doc = new MiniDoc();
@@ -379,6 +387,8 @@ describe('Pass 7 Signature Craft Surfaces', () => {
     g.Node = MiniEl;
     g.Element = MiniEl;
     g.getComputedStyle = mockGetComputedStyle;
+    g.requestAnimationFrame = () => 1;
+    g.cancelAnimationFrame = () => {};
     mockLoadRecentDocuments.mockReset();
     mockLoadRecentDocuments.mockResolvedValue([]);
     mockToggleStarDocument.mockReset();
@@ -404,6 +414,8 @@ describe('Pass 7 Signature Craft Surfaces', () => {
     g.Node = origNode;
     g.Element = origElement;
     g.IS_REACT_ACT_ENVIRONMENT = origAct;
+    g.requestAnimationFrame = origRaf;
+    g.cancelAnimationFrame = origCancelRaf;
   });
 
   it('SubToolList honors appearance.brushListStyle (stroke, compact, grid) and density', () => {
@@ -437,6 +449,304 @@ describe('Pass 7 Signature Craft Surfaces', () => {
     expect(
       walk(container, (el) => el.className.includes('grid-cols-2')).length
     ).toBeGreaterThan(0);
+  });
+
+  it('omits per-brush type/mode badges from SubToolList (all views), ToolOptionsBar brush picker, and BrushStudioModal header', async () => {
+    root = createRoot(container as unknown as HTMLElement);
+    const setCustomBrushes = vi.fn();
+
+    for (const style of ['stroke', 'compact', 'grid'] as const) {
+      act(() => {
+        uiStoreActions.updateAppearance({ brushListStyle: style });
+        root!.render(<SubToolList customBrushes={[]} setCustomBrushes={setCustomBrushes} />);
+      });
+      const badgeNodes = walk(container, (el) =>
+        Boolean(el.getAttribute('data-testid')?.startsWith('subtool-badge-'))
+      );
+      expect(badgeNodes, `style=${style} should render zero subtool badges`).toHaveLength(0);
+      const gPenRow = byTestId(container, 'subtool-row-g-pen');
+      expect(gPenRow).not.toBeNull();
+      expect(gPenRow?.textContent.trim()).toBe('G-Pen');
+    }
+
+    // ToolOptionsBar brush picker dropdown lists clean brush names without category tag spans
+    await act(async () => {
+      root!.render(<ToolOptionsBar forceVisible />);
+      await Promise.resolve();
+    });
+    const pickerTrigger = byTestId(container, 'tool-options-brush-picker');
+    expect(pickerTrigger).not.toBeNull();
+    act(() => {
+      pickerTrigger!.click();
+    });
+    const popover = byTestId(doc.body, 'tool-options-brush-popover');
+    expect(popover).not.toBeNull();
+    const gPenPickerBtn = walk(
+      popover!,
+      (el) => el.tagName === 'BUTTON' && el.textContent.trim().includes('G-Pen')
+    )[0];
+    expect(gPenPickerBtn).toBeDefined();
+    expect(gPenPickerBtn!.textContent.trim()).toBe('G-Pen');
+
+    // BrushStudioModal header omits uppercase render-mode badge pill while Texture tab includes Height blend mode
+    act(() => {
+      toolStoreActions.updateBrushSettings({ renderMode: 'bristle-ribbon' });
+      root!.render(<BrushStudioModal isOpen onClose={vi.fn()} showToast={vi.fn()} />);
+    });
+    const modal = byTestId(container, 'brush-studio-modal');
+    expect(modal).not.toBeNull();
+    expect(modal?.textContent).not.toContain('bristle-ribbon');
+
+    const textureTab = byTestId(container, 'brush-studio-tab-texture');
+    act(() => {
+      textureTab!.click();
+    });
+    expect(modal?.textContent).toContain('Height');
+    expect(modal?.textContent).toContain('1024 × 1024 seamless grain');
+
+    // ToolPropertyInspector exposes Surface Texture selector wired to SURFACE_TEXTURE_CATALOG
+    act(() => {
+      root!.render(
+        <ToolPropertyInspector width={220} customBrushes={[]} setCustomBrushes={vi.fn()} />
+      );
+    });
+    const textureSectionBtn = walk(
+      container,
+      (el) => el.tagName === 'BUTTON' && el.textContent.includes('Texture & Spray')
+    )[0];
+    expect(textureSectionBtn).toBeDefined();
+    act(() => {
+      textureSectionBtn!.click();
+    });
+    const surfaceSelect = byTestId(container, 'inspector-surface-texture-select');
+    expect(surfaceSelect).not.toBeNull();
+    for (const tex of SURFACE_TEXTURE_CATALOG) {
+      expect(surfaceSelect!.textContent).toContain(tex.label);
+    }
+  });
+
+  it('renders crisp Canvas2D fallback previews for pure chalk-grain and soft-blur blenders', () => {
+    clearBrushPreviewCache();
+    const ops: string[] = [];
+    const compositeModes: string[] = [];
+    const makeMockCanvas = () => {
+      let compOp = 'source-over';
+      const ctx = {
+        canvas: null as unknown as HTMLCanvasElement,
+        globalAlpha: 1,
+        fillStyle: '',
+        strokeStyle: '',
+        lineCap: 'round',
+        lineJoin: 'round',
+        lineWidth: 1,
+        get globalCompositeOperation() {
+          return compOp;
+        },
+        set globalCompositeOperation(v: string) {
+          compOp = v;
+          compositeModes.push(v);
+        },
+        save: () => ops.push('save'),
+        restore: () => ops.push('restore'),
+        clearRect: () => ops.push('clearRect'),
+        fillRect: () => ops.push('fillRect'),
+        drawImage: () => ops.push('drawImage'),
+        beginPath: () => ops.push('beginPath'),
+        moveTo: () => ops.push('moveTo'),
+        lineTo: () => ops.push('lineTo'),
+        arc: () => ops.push('arc'),
+        fill: () => ops.push('fill'),
+        stroke: () => ops.push('stroke'),
+      };
+      const el = {
+        width: 120,
+        height: 40,
+        getContext: () => ctx,
+      } as unknown as HTMLCanvasElement;
+      ctx.canvas = el;
+      return el;
+    };
+
+    const origCreateElement = doc.createElement.bind(doc);
+    doc.createElement = ((tag: string) =>
+      tag === 'canvas' ? (makeMockCanvas() as unknown as MiniEl) : origCreateElement(tag)) as typeof doc.createElement;
+
+    try {
+      const target = makeMockCanvas();
+      renderBrushStrokePreview(target, 96, 32, {
+        preset: 'test-chalk-blender',
+        size: 36,
+        opacity: 0.9,
+        colorMixing: true,
+        amountOfPaint: 0.04,
+        colorStretch: 0.72,
+        grain: 0.55,
+        useBlur: false,
+        color: '#e5e5e5',
+      });
+      expect(ops.filter((o) => o === 'stroke').length).toBeGreaterThan(10);
+      expect(compositeModes).toContain('destination-out');
+
+      const strokesBeforeBlur = ops.filter((o) => o === 'stroke').length;
+      renderBrushStrokePreview(target, 96, 32, {
+        preset: 'test-chalk-blender',
+        size: 36,
+        opacity: 0.9,
+        colorMixing: true,
+        amountOfPaint: 0.04,
+        colorStretch: 0.72,
+        grain: 0.05,
+        useBlur: true,
+        color: '#e5e5e5',
+      });
+      expect(ops.filter((o) => o === 'stroke').length).toBeGreaterThan(strokesBeforeBlur);
+    } finally {
+      doc.createElement = origCreateElement;
+      clearBrushPreviewCache();
+    }
+  });
+
+  it('preserves built-in procedural tips, subTips, paperTexture, and v6 grain fields when preview options contain explicit undefined keys', async () => {
+    clearBrushPreviewCache();
+    const drawnImages: unknown[] = [];
+    const makeMockCanvas = () => {
+      const ctx = {
+        canvas: null as unknown as HTMLCanvasElement,
+        globalAlpha: 1,
+        fillStyle: '',
+        strokeStyle: '',
+        lineCap: 'round',
+        lineJoin: 'round',
+        lineWidth: 1,
+        globalCompositeOperation: 'source-over',
+        save: () => {},
+        restore: () => {},
+        translate: () => {},
+        rotate: () => {},
+        clearRect: () => {},
+        fillRect: () => {},
+        drawImage: (img: unknown) => drawnImages.push(img),
+        beginPath: () => {},
+        moveTo: () => {},
+        lineTo: () => {},
+        arc: () => {},
+        fill: () => {},
+        stroke: () => {},
+      };
+      const el = {
+        width: 120,
+        height: 40,
+        getContext: () => ctx,
+      } as unknown as HTMLCanvasElement;
+      ctx.canvas = el;
+      return el;
+    };
+
+    const fakeTipDataUrl = 'data:image/png;base64,CHALKTIP';
+    const fakeSubTips = [
+      { dataUrl: 'data:image/png;base64,CHALKTIP0', width: 256, height: 256 },
+      { dataUrl: 'data:image/png;base64,CHALKTIP1', width: 256, height: 256 },
+      { dataUrl: 'data:image/png;base64,CHALKTIP2', width: 256, height: 256 },
+    ];
+    const fakeTipImg = {
+      complete: false,
+      naturalWidth: 0,
+      width: 0,
+      src: fakeTipDataUrl,
+    } as unknown as HTMLImageElement;
+    const realBuiltinCfg = presetBrushes.getBuiltinBrushConfig('dusty-sidewalk-chalk');
+    expect(realBuiltinCfg).not.toBeNull();
+
+    const cfgSpy = vi.spyOn(presetBrushes, 'getBuiltinBrushConfig').mockReturnValue({
+      ...realBuiltinCfg!,
+      customTipDataUrl: fakeTipDataUrl,
+      customTipImage: fakeTipImg,
+      subTips: fakeSubTips,
+      subTipImages: [fakeTipImg],
+      paperTexture: 'data:image/png;base64,SANDEDPAPER',
+    });
+    const nativeActiveSpy = vi.spyOn(nativeBridge, 'isNativeCanvasActive').mockReturnValue(true);
+    const nativeRenderSpy = vi
+      .spyOn(nativeBridge, 'renderNativeBrushPreview')
+      .mockResolvedValue(null);
+
+    const origCreateElement = doc.createElement.bind(doc);
+    doc.createElement = ((tag: string) =>
+      tag === 'canvas'
+        ? (makeMockCanvas() as unknown as MiniEl)
+        : origCreateElement(tag)) as typeof doc.createElement;
+
+    try {
+      const target = makeMockCanvas();
+      const baseOpts = {
+        preset: 'dusty-sidewalk-chalk' as const,
+        size: 36,
+        opacity: 0.9,
+        grain: 0.65,
+        paperTextureMode: 'height' as const,
+        paperTextureEmphasizeDensity: true,
+        paperTextureApplyEachPlot: true,
+        paperTextureContrast: 0.35,
+        paperTextureBrightness: 0.05,
+        paperTextureInverted: false,
+        paperTextureOffsetX: 4,
+        paperTextureOffsetY: 8,
+        useBlur: false,
+        blurStrength: 0.25,
+        // Exact SubToolList + BrushPreview explicit undefined spread bug reproduction:
+        customTipDataUrl: undefined,
+        customTipImage: undefined,
+        subTips: undefined,
+        subTipImages: undefined,
+        dualTipDataUrl: undefined,
+        paperTexture: undefined,
+        color: '#e5e5e5',
+      };
+
+      // 1) Provisional render while tip image is still decoding: must NOT poison cache
+      renderBrushStrokePreview(target, 96, 32, baseOpts);
+      expect(drawnImages.includes(fakeTipImg)).toBe(false);
+      expect(nativeRenderSpy).toHaveBeenCalledTimes(1);
+      const sentSettings = nativeRenderSpy.mock.calls[0][1];
+      expect(sentSettings.customTipDataUrl).toBe(fakeTipDataUrl);
+      expect(sentSettings.subTips?.length).toBe(fakeSubTips.length);
+      expect(sentSettings.paperTexture).toBe('data:image/png;base64,SANDEDPAPER');
+      expect(sentSettings.paperTextureMode).toBe('height');
+      expect(sentSettings.paperTextureEmphasizeDensity).toBe(true);
+      expect(sentSettings.paperTextureApplyEachPlot).toBe(true);
+      expect(sentSettings.paperTextureContrast).toBe(0.35);
+      expect(sentSettings.paperTextureBrightness).toBe(0.05);
+      expect(sentSettings.paperTextureOffsetX).toBe(4);
+      expect(sentSettings.paperTextureOffsetY).toBe(8);
+      expect(sentSettings.blurStrength).toBe(0.25);
+
+      await Promise.resolve();
+
+      // 2) Once tip PNG finishes decoding, re-render draws the real tip (cache was not poisoned)
+      (fakeTipImg as unknown as { complete: boolean; naturalWidth: number; width: number }).complete = true;
+      (fakeTipImg as unknown as { complete: boolean; naturalWidth: number; width: number }).naturalWidth = 256;
+      (fakeTipImg as unknown as { complete: boolean; naturalWidth: number; width: number }).width = 256;
+      renderBrushStrokePreview(target, 96, 32, baseOpts);
+      expect(drawnImages.includes(fakeTipImg)).toBe(true);
+
+      await Promise.resolve();
+
+      // 3) Changing paperTextureMode invalidates cacheKey and triggers a fresh native render
+      const callsBeforeModeChange = nativeRenderSpy.mock.calls.length;
+      renderBrushStrokePreview(target, 96, 32, {
+        ...baseOpts,
+        paperTextureMode: 'multiply',
+        paperTextureContrast: 0.6,
+      });
+      expect(nativeRenderSpy.mock.calls.length).toBeGreaterThan(callsBeforeModeChange);
+      expect(nativeRenderSpy.mock.calls[nativeRenderSpy.mock.calls.length - 1][1].paperTextureMode).toBe('multiply');
+    } finally {
+      cfgSpy.mockRestore();
+      nativeActiveSpy.mockRestore();
+      nativeRenderSpy.mockRestore();
+      doc.createElement = origCreateElement;
+      clearBrushPreviewCache();
+    }
   });
 
   it('RightSidebar Layers Panel scales thumbnails via appearance.layerThumbSize and renders nested/clipped craft + bottom bar', () => {

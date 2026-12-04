@@ -1,12 +1,11 @@
 import { describe, it, expect } from 'vitest';
 import { LayerItem, TextLayerData } from '../../types/editor';
-import { createDefaultSpeechBalloon } from '../balloonEngine';
 import { createRectFrame } from '../frameEngine';
 import { parseLegacySoraV1Json } from '../legacySoraMigrator';
 import { hitTestEditableVectorLayer } from '../vectorLayerRenderer';
 
-describe('Non-Destructive Text, Speech Balloon & Frame Folder Metadata', () => {
-  it('retains text, speech balloon, and frame-folder metadata in legacy .sora v1 JSON parser', () => {
+describe('Non-Destructive Text & Frame Folder Metadata', () => {
+  it('retains text and frame-folder metadata in legacy .sora v1 JSON parser', () => {
     const textData: TextLayerData = {
       x: 240,
       y: 180,
@@ -23,12 +22,6 @@ describe('Non-Destructive Text, Speech Balloon & Frame Folder Metadata', () => {
       outlineWidth: 4,
       writingMode: 'vertical-rl',
     };
-
-    const balloon = createDefaultSpeechBalloon(420, 260, 240, 160, 'jagged-flash');
-    balloon.text = 'WATCH OUT!';
-    balloon.strokeWidth = 5;
-    balloon.vertical = true;
-    balloon.tail.tip = { x: 390, y: 495, pressure: 1, width: 4 };
 
     const frame = createRectFrame('frame-folder-1', 60, 60, 1200, 1600, {
       dpi: 600,
@@ -48,17 +41,6 @@ describe('Non-Destructive Text, Speech Balloon & Frame Folder Metadata', () => {
         locked: false,
         parentId: null,
         textData,
-      },
-      {
-        id: 'balloon-layer-1',
-        name: 'Balloon: WATCH OUT!',
-        type: 'balloon',
-        visible: true,
-        opacity: 0.95,
-        blendMode: 'normal',
-        locked: false,
-        parentId: 'frame-folder-1',
-        balloonData: balloon,
       },
       {
         id: 'frame-folder-1',
@@ -95,13 +77,12 @@ describe('Non-Destructive Text, Speech Balloon & Frame Folder Metadata', () => {
         masks: {},
       })
     );
-    expect(legacyV1.layers).toHaveLength(4);
+    expect(legacyV1.layers).toHaveLength(3);
     expect(legacyV1.layers.find((l) => l.id === 'text-layer-1')?.textData).toEqual(textData);
-    expect(legacyV1.layers.find((l) => l.id === 'balloon-layer-1')?.balloonData?.text).toBe('WATCH OUT!');
     expect(legacyV1.layers.find((l) => l.id === 'frame-folder-1')?.comicFrames?.[0].polygon).toEqual(frame.polygon);
   });
 
-  it('hit-tests non-destructive text and balloon layers after switching layers so they can be re-edited later', () => {
+  it('hit-tests non-destructive text layers after switching layers so they can be re-edited later', () => {
     const textData: TextLayerData = {
       x: 100,
       y: 120,
@@ -118,9 +99,6 @@ describe('Non-Destructive Text, Speech Balloon & Frame Folder Metadata', () => {
       outlineWidth: 2,
       writingMode: 'horizontal-tb',
     };
-
-    const balloon = createDefaultSpeechBalloon(500, 300, 200, 140, 'ellipse');
-    balloon.text = 'Hey!';
 
     const layers: LayerItem[] = [
       {
@@ -144,17 +122,6 @@ describe('Non-Destructive Text, Speech Balloon & Frame Folder Metadata', () => {
         parentId: null,
         textData,
       },
-      {
-        id: 'balloon-1',
-        name: 'Balloon: Hey!',
-        type: 'balloon',
-        visible: true,
-        opacity: 1,
-        blendMode: 'normal',
-        locked: false,
-        parentId: null,
-        balloonData: balloon,
-      },
     ];
 
     const visible = (l: LayerItem) => l.visible;
@@ -162,14 +129,6 @@ describe('Non-Destructive Text, Speech Balloon & Frame Folder Metadata', () => {
     const hitText = hitTestEditableVectorLayer(layers, { x: 140, y: 135 }, visible);
     expect(hitText?.id).toBe('text-1');
     expect(hitText?.textData?.text).toBe('Hello World');
-
-    const hitTail = hitTestEditableVectorLayer(
-      layers,
-      { x: balloon.tail.tip.x, y: balloon.tail.tip.y },
-      visible
-    );
-    expect(hitTail?.id).toBe('balloon-1');
-    expect(hitTail?.balloonData?.tail.tip).toEqual(balloon.tail.tip);
 
     const lockedLayers = layers.map((l) => (l.id === 'text-1' ? { ...l, locked: true } : l));
     expect(hitTestEditableVectorLayer(lockedLayers, { x: 140, y: 135 }, visible)).toBeNull();

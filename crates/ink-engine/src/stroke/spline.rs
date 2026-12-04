@@ -301,6 +301,19 @@ impl SplineGenerator {
         self.sealed_until
     }
 
+    /// Updates the most recent knot's pressure/width/tilt/twist in place (for stationary
+    /// press-and-swell before movement) without injecting a degenerate zero-length segment.
+    pub fn update_last_knot_pressure(&mut self, pt: StrokePoint) {
+        if let Some(last) = self.knots.last_mut() {
+            last.pressure = pt.pressure;
+            last.width = pt.width;
+            last.tilt_x = pt.tilt_x;
+            last.tilt_y = pt.tilt_y;
+            last.twist = pt.twist;
+            last.timestamp_ms = pt.timestamp_ms;
+        }
+    }
+
     /// Appends a knot and returns any newly sealed `CubicBezierSegment`s.
     ///
     /// Sharp corners immediately seal all pending segments up to the corner so C0
@@ -492,10 +505,17 @@ pub struct ResampledPoint {
     pub step_distance: f64,
 }
 
-/// Stateful exact arc-length resampler carrying fractional remainder distance across segments.
+/// Stateful dimensionless-phase arc-length resampler integrating normalized spacing phase
+/// `du = ds / step(s)` with fractional phase carry-over `remainder_phase in [0, 1)` across segments.
+///
+/// Using dimensionless phase integration (instead of absolute pixel jumps) ensures rapid thick-to-thin
+/// pressure drops and tapers never produce disconnected dotty beads.
 #[derive(Debug, Clone)]
 pub struct ArcLengthResampler {
-    pub remainder_dist: f64,
+    /// Dimensionless phase accumulated since the last emitted dab, strictly in `[0.0, 1.0)`.
+    pub remainder_phase: f64,
+    /// True once at least one dab has been stamped at stroke start (prevents double-stamping `s = 0.0`).
+    pub has_emitted_first: bool,
     pub total_arc_length: f64,
     pub last_angle_rad: f64,
     pub has_last_angle: bool,
@@ -512,7 +532,8 @@ impl Default for ArcLengthResampler {
 impl ArcLengthResampler {
     pub fn new() -> Self {
         Self {
-            remainder_dist: 0.0,
+            remainder_phase: 0.0,
+            has_emitted_first: false,
             total_arc_length: 0.0,
             last_angle_rad: 0.0,
             has_last_angle: false,
@@ -525,11 +546,35 @@ impl ArcLengthResampler {
         *self = Self::new();
     }
 
-    /// Resamples `seg` using caller-provided dynamic step function `step_fn(point, angle_rad)`
-    /// (allowing elliptical step distance & interval sensor modulation per dab!).
+    /// Marks that an initial dab was already stamped at `s = 0.0` (e.g. pointer-down dot) so the
+    /// first segment integrates full phase `0 -> 1` before stamping its next dab instead of
+    /// double-stamping `p0`. Idempotent across stationary press-and-swell updates.
+    #[inline]
+    pub fn mark_initial_dab_stamped(&mut self) {
+        self.has_emitted_first = true;
+        self.remainder_phase = 0.0;
+    }
+
+    /// Resamples `seg` using caller-provided dynamic step function `step_fn(point, angle_rad)`.
     pub fn resample_segment<F>(&mut self, seg: &CubicBezierSegment, mut step_fn: F) -> Vec<ResampledPoint>
     where
         F: FnMut(&StrokePoint, f64) -> f64,
+    {
+        self.resample_segment_with_arc(seg, |pt, angle_rad, _arc_dist| step_fn(pt, angle_rad))
+    }
+
+    /// Resamples `seg` by integrating dimensionless spacing phase `du = ds / step(s)` using
+    /// adaptive Simpson/midpoint quadrature, emitting dabs at exact integer phase crossings.
+    ///
+    /// `step_fn(point, stroke_angle_rad, arc_distance)` receives the true live `arc_distance`
+    /// along the stroke so taper, distance sensors, and elliptical projections stay exact.
+    pub fn resample_segment_with_arc<F>(
+        &mut self,
+        seg: &CubicBezierSegment,
+        mut step_fn: F,
+    ) -> Vec<ResampledPoint>
+    where
+        F: FnMut(&StrokePoint, f64, f64) -> f64,
     {
         let chord = (seg.p3.x - seg.p0.x).hypot(seg.p3.y - seg.p0.y);
         let table_samples = ((chord / 2.0).ceil() as usize).clamp(12, 128);
@@ -538,44 +583,121 @@ impl ArcLengthResampler {
             return Vec::new();
         }
 
-        let mut out = Vec::new();
-        let mut s = self.remainder_dist;
-
-        // Guard loop count on extremely dense tiny spacings
-        let max_iters = 4096usize;
-        let mut iters = 0usize;
-
-        while s <= table.total_length && iters < max_iters {
-            iters += 1;
-            let t = table.t_at_distance(s);
+        let chord_angle = (seg.p3.y - seg.p0.y).atan2(seg.p3.x - seg.p0.x);
+        let eval_sample = |s_local: f64, last_angle: f64, has_last: bool| -> (StrokePoint, f64) {
+            let t = table.t_at_distance(s_local);
             let pt = seg.sample_point(t);
             let (_, _, tx, ty) = seg.eval_pos_tangent(t);
             let angle = if tx.hypot(ty) > 1e-5 {
                 ty.atan2(tx)
-            } else if self.has_last_angle {
-                self.last_angle_rad
+            } else if has_last {
+                last_angle
             } else {
-                (seg.p3.y - seg.p0.y).atan2(seg.p3.x - seg.p0.x)
+                chord_angle
             };
+            (pt, angle)
+        };
 
-            if !self.has_initial_angle {
-                self.initial_angle_rad = angle;
-                self.has_initial_angle = true;
-            }
-            self.last_angle_rad = angle;
-            self.has_last_angle = true;
+        let mut out = Vec::new();
+        let base_arc = self.total_arc_length;
 
-            let step = step_fn(&pt, angle).max(0.25);
+        let (pt0, mut ang0) = eval_sample(0.0, self.last_angle_rad, self.has_last_angle);
+        if !self.has_initial_angle {
+            self.initial_angle_rad = ang0;
+            self.has_initial_angle = true;
+        }
+        self.last_angle_rad = ang0;
+        self.has_last_angle = true;
+
+        let mut step0 = step_fn(&pt0, ang0, base_arc).max(0.25);
+
+        // Emit initial dab at s = 0.0 ONLY when no initial dab has been stamped yet.
+        if !self.has_emitted_first {
             out.push(ResampledPoint {
-                point: pt,
-                angle_rad: angle,
-                arc_distance: self.total_arc_length + s,
-                step_distance: step,
+                point: pt0,
+                angle_rad: ang0,
+                arc_distance: base_arc,
+                step_distance: step0,
             });
-            s += step;
+            self.has_emitted_first = true;
+            self.remainder_phase = 0.0;
         }
 
-        self.remainder_dist = (s - table.total_length).max(0.0);
+        let mut s = 0.0f64;
+        let mut phase = self.remainder_phase.clamp(0.0, 0.999_999);
+        // Scale iteration ceiling with arc length so 4K/8K Shift+Click straight lines with
+        // fine brushes never truncate mid-stroke.
+        let probe_cap = (table.total_length / 16.0).clamp(0.5, 8.0);
+        let max_iters = ((table.total_length / 0.25).ceil() as usize)
+            .saturating_mul(2)
+            .clamp(8192, 131_072);
+        let mut iters = 0usize;
+
+        while s < table.total_length - 1e-6 && iters < max_iters {
+            iters += 1;
+            let need_phase = (1.0 - phase).max(1e-6);
+            let ds = (step0 * need_phase)
+                .min(probe_cap)
+                .min(table.total_length - s);
+            if ds <= 1e-7 {
+                break;
+            }
+
+            let s_mid = s + ds * 0.5;
+            let (pt_mid, ang_mid) = eval_sample(s_mid, ang0, true);
+            let step_mid = step_fn(&pt_mid, ang_mid, base_arc + s_mid).max(0.25);
+
+            let s1 = (s + ds).min(table.total_length);
+            let (pt1, ang1) = eval_sample(s1, ang_mid, true);
+            let step1 = step_fn(&pt1, ang1, base_arc + s1).max(0.25);
+
+            // Simpson's quadrature for normalized phase increment: du = integral_{s}^{s1} ds' / step(s')
+            let inv0 = 1.0 / step0;
+            let inv_mid = 1.0 / step_mid;
+            let inv1 = 1.0 / step1;
+            let du = (ds / 6.0) * (inv0 + 4.0 * inv_mid + inv1);
+
+            if phase + du >= 1.0 - 1e-9 {
+                // Locate exact phase == 1.0 crossing via piecewise trapezoidal inversion on [0, 0.5, 1]
+                let du_first = (ds * 0.25) * (inv0 + inv_mid);
+                let frac = if phase + du_first >= 1.0 - 1e-9 {
+                    let rem = (1.0 - phase).max(0.0);
+                    0.5 * (rem / du_first.max(1e-9)).clamp(0.0, 1.0)
+                } else {
+                    let du_second = (du - du_first).max(1e-9);
+                    let rem = (1.0 - phase - du_first).max(0.0);
+                    0.5 + 0.5 * (rem / du_second).clamp(0.0, 1.0)
+                };
+                let s_hit = (s + ds * frac).min(table.total_length);
+                let (pt_hit, ang_hit) = eval_sample(s_hit, ang0, true);
+                let step_hit = step_fn(&pt_hit, ang_hit, base_arc + s_hit).max(0.25);
+
+                self.last_angle_rad = ang_hit;
+                self.has_last_angle = true;
+
+                out.push(ResampledPoint {
+                    point: pt_hit,
+                    angle_rad: ang_hit,
+                    arc_distance: base_arc + s_hit,
+                    step_distance: step_hit,
+                });
+
+                // Advance state to hit point; prevent zero-progress infinite loops if s_hit == s
+                s = s_hit.max(s + 1e-6);
+                ang0 = ang_hit;
+                step0 = step_hit;
+                phase = 0.0;
+            } else {
+                phase += du;
+                s = s1;
+                ang0 = ang1;
+                step0 = step1;
+                self.last_angle_rad = ang1;
+                self.has_last_angle = true;
+            }
+        }
+
+        self.remainder_phase = phase.clamp(0.0, 0.999_999);
         self.total_arc_length += table.total_length;
         out
     }

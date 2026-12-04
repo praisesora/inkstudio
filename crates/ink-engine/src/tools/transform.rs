@@ -216,12 +216,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (in.uv.x < 0.0 || in.uv.y < 0.0 || in.uv.x > 1.0 || in.uv.y > 1.0) {
         discard;
     }
+    // `src_tex` stores premultiplied RGBA8 so hardware bilinear filtering blends RGB weighted by
+    // alpha with zero dark fringing along transparent edges; scale once by layer opacity.
     let px = textureSampleLevel(src_tex, src_sampler, in.uv, 0.0);
-    let a = clamp(px.a * u.opacity, 0.0, 1.0);
+    let op = clamp(u.opacity, 0.0, 1.0);
+    let a = clamp(px.a * op, 0.0, 1.0);
     if (a <= 0.001) {
         discard;
     }
-    return vec4<f32>(px.rgb * a, a);
+    return vec4<f32>(min(px.rgb * op, vec3<f32>(a)), a);
 }
 "#;
 
@@ -1133,6 +1136,26 @@ impl GpuTransformEngine {
         });
         let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
         if w > 0 && h > 0 && rgba.len() == (w as usize) * (h as usize) * 4 {
+            // Premultiply straight RGBA8 before uploading to the GPU preview texture so hardware
+            // bilinear filtering never bleeds transparent black `(0,0,0,0)` into bright edges,
+            // while keeping `ls.src_rgba` straight for lossless CPU Lanczos-3 commit.
+            let mut premul = vec![0u8; rgba.len()];
+            for (src_px, dst_px) in rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(premul.as_chunks_mut::<4>().0.iter_mut())
+            {
+                let a = src_px[3] as u32;
+                if a == 255 {
+                    dst_px.copy_from_slice(src_px);
+                } else if a > 0 {
+                    dst_px[0] = ((src_px[0] as u32 * a + 127) / 255) as u8;
+                    dst_px[1] = ((src_px[1] as u32 * a + 127) / 255) as u8;
+                    dst_px[2] = ((src_px[2] as u32 * a + 127) / 255) as u8;
+                    dst_px[3] = a as u8;
+                }
+            }
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &tex,
@@ -1140,7 +1163,7 @@ impl GpuTransformEngine {
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
-                rgba,
+                &premul,
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(w * 4),
@@ -1448,6 +1471,7 @@ impl GpuTransformEngine {
             ls.src_rgba = baked;
             ls.gpu_tex = tex;
             ls.gpu_view = view;
+            ls.gpu_bg = None;
         }
 
         self.source_bounds = new_bounds;
@@ -1706,6 +1730,8 @@ impl GpuTransformEngine {
             occlusion_query_set: None,
             multiview_mask: None,
         });
+        pass.set_viewport(0.0, 0.0, vp_w as f32, vp_h as f32, 0.0, 1.0);
+        pass.set_scissor_rect(0, 0, vp_w, vp_h);
         pass.set_pipeline(&self.pipeline);
         pass.set_vertex_buffer(0, self.vert_buf.slice(..));
         for (idx, ls) in self.layers.iter().rev().enumerate() {

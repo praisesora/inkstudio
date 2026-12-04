@@ -1479,6 +1479,8 @@ impl RemotePeerDraftManager {
             occlusion_query_set: None,
             multiview_mask: None,
         });
+        pass.set_viewport(0.0, 0.0, vp_w as f32, vp_h as f32, 0.0, 1.0);
+        pass.set_scissor_rect(0, 0, vp_w, vp_h);
         pass.set_pipeline(&self.proj_pipeline);
         for (idx, &(start, count, _)) in draw_ranges.iter().enumerate() {
             let dyn_off = (idx as u32) * self.uniform_slot_align;

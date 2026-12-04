@@ -20,7 +20,7 @@ use ink_engine::history::{HistoryItemMeta, HistoryStateSnapshot, SelectiveUndoOu
 use ink_engine::io::{
     compositor_cpu, encode_document_checkpoint, encode_rgba8_to_png, parse_ink_document,
     png_bytes_to_data_url, replay_recovery_into_document, serialize_ink_document,
-    SerializedInkResult, WalRawEntry,
+    write_ink_document_to_file, SerializedInkResult, StreamedInkSaveResult, WalRawEntry,
 };
 use ink_engine::memory::{MemoryBudgetConfig, MemoryStats, ScratchBackend, ScratchTileWrite};
 use ink_engine::tiles::{
@@ -50,6 +50,7 @@ impl ScratchBackend for TauriScratchDiskBackend {
                 layer_id: t.layer_key,
                 tile_x: t.tx,
                 tile_y: t.ty,
+                version: t.version,
                 data: t.data,
             })
             .collect();
@@ -64,6 +65,25 @@ impl ScratchBackend for TauriScratchDiskBackend {
         ty: i32,
     ) -> Result<Vec<u8>, String> {
         scratch_disk::read_tile_sync(session_id, layer_key, tx, ty)
+    }
+
+    fn read_tile_versioned(
+        &self,
+        session_id: &str,
+        layer_key: &str,
+        tx: i32,
+        ty: i32,
+        version: u64,
+    ) -> Result<Vec<u8>, String> {
+        scratch_disk::read_tile_versioned_sync(session_id, layer_key, tx, ty, version)
+    }
+
+    fn retain_session_tiles(
+        &self,
+        session_id: &str,
+        live_keys: &HashSet<(String, i32, i32, u64)>,
+    ) -> Result<usize, String> {
+        scratch_disk::retain_session_tiles_sync(session_id, live_keys)
     }
 
     fn clear_session(&self, session_id: &str) -> Result<(), String> {
@@ -235,9 +255,11 @@ pub fn hydrate_assembled_document(
         .map(|al| {
             let is_folder = al.layer_type == "folder";
             let expr = parse_expression_color_str(al.expression_color.as_deref());
-            let tile_fmt = expr
-                .map(|e| e.to_tile_format())
-                .unwrap_or(TileFormat::Color32Bit);
+            // Always store hydrated raster tiles in lossless Color32Bit RGBA8 so Grayscale
+            // black ink (`[0,0,0,a]`), anti-aliased alpha, and Monochrome white ink (`[255,255,255,a]`)
+            // are never dropped by 1-byte/1-bit packing; `WgpuCompositor` evaluates `expression_color`
+            // (`gray` / `monochrome`, black/white toggles, threshold, layer tint) non-destructively on GPU.
+            let tile_fmt = TileFormat::Color32Bit;
 
             let mut meta = if is_folder {
                 LayerNodeMeta::new_folder(al.id.clone(), al.name.clone())
@@ -503,11 +525,13 @@ pub fn open_document_from_bytes(
 /// Serializes an open Rust document directly into `.ink` v2 ZIP bytes (parallelized with Rayon).
 /// Takes a microsecond zero-copy `Arc<TileData>` + metadata snapshot under `docs.read()` and
 /// immediately releases the read guard before running DEFLATE/ZIP/PNG compression!
+#[allow(dead_code)]
 pub fn serialize_document_ink(doc_id: &str) -> Result<SerializedInkResult, String> {
     let docs = documents_handle();
     serialize_document_ink_from_docs(&docs, doc_id)
 }
 
+#[allow(dead_code)]
 pub(crate) fn serialize_document_ink_from_docs(
     docs: &RwLock<DocumentManager>,
     doc_id: &str,
@@ -523,7 +547,29 @@ pub(crate) fn serialize_document_ink_from_docs(
     serialize_ink_document(&snapshot, 1, Some(scratch.as_ref()))
 }
 
+/// Streams an open Rust document directly to `target_path` as a `.ink` v2 ZIP archive
+/// (bounded Rayon chunk compression + atomic sibling rename, zero full-archive Vec allocation).
+/// Flushes any in-flight native stroke first and releases `docs.read()` immediately after
+/// taking a microsecond CoW `Arc<TileData>` snapshot.
+pub fn save_document_ink_streaming(
+    doc_id: &str,
+    target_path: &std::path::Path,
+) -> Result<StreamedInkSaveResult, String> {
+    native_engine::barrier_flush_active_stroke(true);
+    let docs = documents_handle();
+    let (snapshot, scratch) = {
+        let mgr = docs.read();
+        let scratch = Arc::clone(mgr.scratch_backend());
+        let doc = mgr
+            .get_document(doc_id)
+            .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+        (doc.clone_cow_snapshot(), scratch)
+    };
+    write_ink_document_to_file(&snapshot, target_path, 1, Some(scratch.as_ref()))
+}
+
 pub fn switch_document(doc_id: &str) -> Result<DocumentMetaSnapshot, String> {
+    native_engine::barrier_flush_active_stroke(true);
     let docs = documents_handle();
     let snap = {
         let mut mgr = docs.write();
@@ -534,6 +580,7 @@ pub fn switch_document(doc_id: &str) -> Result<DocumentMetaSnapshot, String> {
 }
 
 pub fn close_document(doc_id: &str) -> bool {
+    native_engine::barrier_flush_active_stroke(true);
     let docs = documents_handle();
     let removed = {
         let mut mgr = docs.write();
@@ -577,6 +624,7 @@ pub fn delete_layer(
     layer_id: &str,
     record_history: bool,
 ) -> Result<DocumentMetaSnapshot, String> {
+    native_engine::barrier_flush_active_stroke(true);
     let docs = documents_handle();
     let snap = {
         let mut mgr = docs.write();
@@ -596,6 +644,7 @@ pub fn duplicate_layer(
     new_layer_id: String,
     record_history: bool,
 ) -> Result<DocumentMetaSnapshot, String> {
+    native_engine::barrier_flush_active_stroke(true);
     let docs = documents_handle();
     let snap = {
         let mut mgr = docs.write();
@@ -654,6 +703,7 @@ pub fn sync_layers(
     record_history: bool,
     history_label: Option<String>,
 ) -> Result<DocumentMetaSnapshot, String> {
+    native_engine::barrier_flush_active_stroke(true);
     let docs = documents_handle();
     let snap = {
         let mut mgr = docs.write();
@@ -703,6 +753,7 @@ pub fn sync_layers(
 }
 
 pub fn set_active_layer(doc_id: &str, layer_id: Option<String>) -> Result<(), String> {
+    native_engine::barrier_flush_active_stroke(true);
     let docs = documents_handle();
     let changed = {
         let mut mgr = docs.write();
@@ -759,6 +810,7 @@ pub fn clear_layer(
     layer_id: &str,
     record_history: bool,
 ) -> Result<DocumentMetaSnapshot, String> {
+    native_engine::barrier_flush_active_stroke(true);
     let docs = documents_handle();
     let snap = {
         let mut mgr = docs.write();
@@ -773,6 +825,7 @@ pub fn clear_layer(
 }
 
 pub fn merge_down(doc_id: &str, src_layer_id: &str) -> Result<DocumentMetaSnapshot, String> {
+    native_engine::barrier_flush_active_stroke(true);
     let docs = documents_handle();
     let snap = {
         let mut mgr = docs.write();
@@ -792,6 +845,7 @@ pub fn merge_folder(
     folder_id: &str,
     new_layer_id: String,
 ) -> Result<DocumentMetaSnapshot, String> {
+    native_engine::barrier_flush_active_stroke(true);
     let docs = documents_handle();
     let snap = {
         let mut mgr = docs.write();
@@ -831,6 +885,7 @@ pub fn remove_mask(
     apply_to_raster: bool,
     record_history: bool,
 ) -> Result<DocumentMetaSnapshot, String> {
+    native_engine::barrier_flush_active_stroke(true);
     let docs = documents_handle();
     let snap = {
         let mut mgr = docs.write();
@@ -854,6 +909,7 @@ pub fn resize_canvas(
     bg_hex: &str,
     record_history: bool,
 ) -> Result<DocumentMetaSnapshot, String> {
+    native_engine::barrier_flush_active_stroke(true);
     let docs = documents_handle();
     let snap = {
         let mut mgr = docs.write();
@@ -892,6 +948,7 @@ pub fn ingest_dirty_rect(
     peer_id: Option<String>,
     stroke_id: Option<String>,
 ) -> Result<DocumentMetaSnapshot, String> {
+    native_engine::barrier_flush_active_stroke(true);
     let docs = documents_handle();
     let snap = {
         let mut mgr = docs.write();
@@ -921,6 +978,7 @@ pub fn ingest_dirty_rect(
 }
 
 pub fn undo(doc_id: &str) -> Result<NativeHistoryMutationResult, String> {
+    native_engine::barrier_flush_active_stroke(true);
     let docs = documents_handle();
     let res = {
         let mut mgr = docs.write();
@@ -942,6 +1000,7 @@ pub fn undo(doc_id: &str) -> Result<NativeHistoryMutationResult, String> {
 }
 
 pub fn redo(doc_id: &str) -> Result<NativeHistoryMutationResult, String> {
+    native_engine::barrier_flush_active_stroke(true);
     let docs = documents_handle();
     let res = {
         let mut mgr = docs.write();
@@ -963,6 +1022,7 @@ pub fn redo(doc_id: &str) -> Result<NativeHistoryMutationResult, String> {
 }
 
 pub fn jump_history(doc_id: &str, target_index: usize) -> Result<NativeHistoryMutationResult, String> {
+    native_engine::barrier_flush_active_stroke(true);
     let docs = documents_handle();
     let res = {
         let mut mgr = docs.write();
@@ -988,6 +1048,7 @@ pub fn selective_undo(
     peer_id: Option<&str>,
     stroke_id: Option<&str>,
 ) -> Result<NativeHistoryMutationResult, String> {
+    native_engine::barrier_flush_active_stroke(true);
     let docs = documents_handle();
     let res = {
         let mut mgr = docs.write();
@@ -1013,6 +1074,7 @@ pub fn selective_redo(
     doc_id: &str,
     peer_id: Option<&str>,
 ) -> Result<NativeHistoryMutationResult, String> {
+    native_engine::barrier_flush_active_stroke(true);
     let docs = documents_handle();
     let res = {
         let mut mgr = docs.write();
@@ -1736,6 +1798,7 @@ mod tests {
                     layer_key: "layer-alpha".to_string(),
                     tx: 3,
                     ty: -2,
+                    version: 1,
                     data: tile_payload.clone(),
                 }],
             )
@@ -2078,5 +2141,112 @@ mod tests {
             .expect("serialize_document_ink failed");
         assert!(!saved.bytes.is_empty());
         assert!(saved.tile_count >= 1);
+    }
+
+    #[test]
+    fn test_hydrate_gray_and_monochrome_layers_preserves_black_white_ink_and_alpha() {
+        use crate::doc_wire::{AssembledLayer, ParsedDocumentAssembled, RawTile, BYTES_32BIT};
+
+        let mut gray_rgba = vec![0u8; BYTES_32BIT];
+        // Pixel (0, 0): pure black opaque ink (previously dropped to 0 -> transparent by Grayscale8Bit!)
+        gray_rgba[0..4].copy_from_slice(&[0, 0, 0, 255]);
+        // Pixel (1, 0): anti-aliased black ink with partial alpha
+        gray_rgba[4..8].copy_from_slice(&[0, 0, 0, 128]);
+        // Pixel (2, 0): semi-transparent mid-gray stroke
+        gray_rgba[8..12].copy_from_slice(&[140, 140, 140, 96]);
+
+        let mut mono_rgba = vec![0u8; BYTES_32BIT];
+        // Pixel (0, 0): black ink
+        mono_rgba[0..4].copy_from_slice(&[0, 0, 0, 255]);
+        // Pixel (1, 0): white ink (previously dropped to 0 -> transparent by Monochrome1Bit!)
+        mono_rgba[4..8].copy_from_slice(&[255, 255, 255, 255]);
+
+        let parsed = ParsedDocumentAssembled {
+            width: 256,
+            height: 256,
+            dpi: 300,
+            color_mode: "color".to_string(),
+            preview: None,
+            layers: vec![
+                AssembledLayer {
+                    id: "csp-gray".to_string(),
+                    name: "Sketch".to_string(),
+                    layer_type: "raster".to_string(),
+                    visible: true,
+                    opacity: 1.0,
+                    blend_mode: "normal".to_string(),
+                    locked: false,
+                    alpha_locked: false,
+                    clipped: false,
+                    collapsed: false,
+                    parent_id: None,
+                    solid_fill_hex: None,
+                    expression_color: Some("gray".to_string()),
+                    mono_express_black: None,
+                    mono_express_white: None,
+                    layer_color_enabled: Some(true),
+                    layer_color: Some("#4090ff".to_string()),
+                    layer_sub_color: Some("#ffffff".to_string()),
+                    tiles: vec![RawTile {
+                        tx: 0,
+                        ty: 0,
+                        rgba: gray_rgba,
+                    }],
+                    mask: None,
+                },
+                AssembledLayer {
+                    id: "csp-mono".to_string(),
+                    name: "Inks".to_string(),
+                    layer_type: "raster".to_string(),
+                    visible: true,
+                    opacity: 1.0,
+                    blend_mode: "normal".to_string(),
+                    locked: false,
+                    alpha_locked: false,
+                    clipped: false,
+                    collapsed: false,
+                    parent_id: None,
+                    solid_fill_hex: None,
+                    expression_color: Some("monochrome".to_string()),
+                    mono_express_black: Some(true),
+                    mono_express_white: Some(true),
+                    layer_color_enabled: None,
+                    layer_color: None,
+                    layer_sub_color: None,
+                    tiles: vec![RawTile {
+                        tx: 0,
+                        ty: 0,
+                        rgba: mono_rgba,
+                    }],
+                    mask: None,
+                },
+            ],
+        };
+
+        let (doc, _) = hydrate_assembled_document(parsed, "doc-clip-expr", "test.clip", 50);
+
+        let gray_layer = doc.layer("csp-gray").expect("gray layer");
+        assert_eq!(gray_layer.meta.expression_color, Some(ExpressionColor::Gray));
+        assert_eq!(gray_layer.grid.format, TileFormat::Color32Bit);
+        let px_black = gray_layer
+            .grid
+            .read_rgba8_rect(RectI32::new(0, 0, 3, 1), false, None)
+            .unwrap();
+        assert_eq!(&px_black[0..4], &[0, 0, 0, 255]);
+        assert_eq!(&px_black[4..8], &[0, 0, 0, 128]);
+        assert_eq!(&px_black[8..12], &[140, 140, 140, 96]);
+
+        let mono_layer = doc.layer("csp-mono").expect("mono layer");
+        assert_eq!(
+            mono_layer.meta.expression_color,
+            Some(ExpressionColor::Monochrome)
+        );
+        assert_eq!(mono_layer.grid.format, TileFormat::Color32Bit);
+        let px_mono = mono_layer
+            .grid
+            .read_rgba8_rect(RectI32::new(0, 0, 2, 1), false, None)
+            .unwrap();
+        assert_eq!(&px_mono[0..4], &[0, 0, 0, 255]);
+        assert_eq!(&px_mono[4..8], &[255, 255, 255, 255]);
     }
 }

@@ -177,6 +177,33 @@ pub struct CursorConfig {
     pub is_square: bool,
     /// Whether the native GPU brush cursor ring should be shown when hovering canvas.
     pub visible: bool,
+    /// Draw the uploaded brush-tip silhouette (see [`CursorShape`]) instead of an ellipse.
+    #[serde(default)]
+    pub use_tip_shape: bool,
+    /// Tip image aspect ratio (`height / width`) so the silhouette keeps its proportions.
+    #[serde(default = "default_tip_aspect")]
+    pub tip_aspect: f32,
+    /// Which live input rotates the cursor silhouette (mirrors the stroke's angle dynamics).
+    #[serde(default)]
+    pub rotation_source: CursorRotationSource,
+    /// Static silhouette orientation offset in degrees (e.g. +90° for bristle-ribbon tips).
+    #[serde(default)]
+    pub orientation_offset_deg: f32,
+}
+
+fn default_tip_aspect() -> f32 {
+    1.0
+}
+
+/// Live input that drives dynamic brush cursor rotation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CursorRotationSource {
+    #[default]
+    None,
+    Direction,
+    Tilt,
+    Twist,
 }
 
 impl Default for CursorConfig {
@@ -188,8 +215,26 @@ impl Default for CursorConfig {
             tip_angle_deg: 0.0,
             is_square: false,
             visible: true,
+            use_tip_shape: false,
+            tip_aspect: 1.0,
+            rotation_source: CursorRotationSource::None,
+            orientation_offset_deg: 0.0,
         }
     }
+}
+
+/// Brush-tip silhouette for the native GPU cursor, encoded as a signed distance field.
+///
+/// `sdf` holds `width * height` row-major distances in texels (negative inside the tip),
+/// quantized as `distance * 16`. The tip's own extent covers the centered fraction
+/// `content_scale` of the field; the remainder is outside padding.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CursorShape {
+    pub width: u32,
+    pub height: u32,
+    pub sdf: Vec<i16>,
+    pub content_scale: [f32; 2],
 }
 
 /// Minimal Phase 1 PoC GPU dab brush parameters.
@@ -242,6 +287,159 @@ pub enum WheelNavMode {
     BrushSize,
 }
 
+/// Configurable modifier key / button action matching `ModifierAction` in `src/types/settings.ts`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ModifierAction {
+    #[default]
+    None,
+    Pan,
+    Rotate,
+    ZoomDrag,
+    Eyedropper,
+    BrushSize,
+    StraightLine,
+    TempEraser,
+    Undo,
+    SwapColors,
+    QuickPalette,
+}
+
+impl ModifierAction {
+    #[inline]
+    pub fn to_nav_gesture(self) -> Option<NativeNavGesture> {
+        match self {
+            Self::Pan => Some(NativeNavGesture::Pan),
+            Self::Rotate => Some(NativeNavGesture::Rotate),
+            Self::ZoomDrag => Some(NativeNavGesture::ZoomDrag),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn blocks_native_stroke(self) -> bool {
+        matches!(
+            self,
+            Self::Pan
+                | Self::Rotate
+                | Self::ZoomDrag
+                | Self::Eyedropper
+                | Self::BrushSize
+                | Self::Undo
+                | Self::SwapColors
+                | Self::QuickPalette
+        )
+    }
+}
+
+/// User-remappable modifier key & stylus barrel bindings mirrored from `AppSettings.modifierKeys`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ModifierKeyBindings {
+    pub space: ModifierAction,
+    pub shift: ModifierAction,
+    pub ctrl: ModifierAction,
+    pub alt: ModifierAction,
+    pub ctrl_space: ModifierAction,
+    pub shift_space: ModifierAction,
+    pub ctrl_alt: ModifierAction,
+    pub shift_alt: ModifierAction,
+    pub right_click: ModifierAction,
+    pub middle_click: ModifierAction,
+    pub stylus_button1: ModifierAction,
+    pub stylus_button2: ModifierAction,
+}
+
+impl Default for ModifierKeyBindings {
+    fn default() -> Self {
+        Self {
+            space: ModifierAction::Pan,
+            shift: ModifierAction::StraightLine,
+            ctrl: ModifierAction::None,
+            alt: ModifierAction::Eyedropper,
+            ctrl_space: ModifierAction::ZoomDrag,
+            shift_space: ModifierAction::Rotate,
+            ctrl_alt: ModifierAction::BrushSize,
+            shift_alt: ModifierAction::BrushSize,
+            right_click: ModifierAction::Eyedropper,
+            middle_click: ModifierAction::Pan,
+            stylus_button1: ModifierAction::Eyedropper,
+            stylus_button2: ModifierAction::Pan,
+        }
+    }
+}
+
+impl ModifierKeyBindings {
+    /// Resolves the active modifier action for a keyboard chord `(space, ctrl, shift, alt)`.
+    #[inline]
+    pub fn resolve_keyboard_chord(
+        &self,
+        space: bool,
+        ctrl: bool,
+        shift: bool,
+        alt: bool,
+    ) -> ModifierAction {
+        if space && ctrl && self.ctrl_space != ModifierAction::None {
+            return self.ctrl_space;
+        }
+        if space && shift && self.shift_space != ModifierAction::None {
+            return self.shift_space;
+        }
+        if ctrl && alt && self.ctrl_alt != ModifierAction::None {
+            return self.ctrl_alt;
+        }
+        if shift && alt && self.shift_alt != ModifierAction::None {
+            return self.shift_alt;
+        }
+        if space && self.space != ModifierAction::None {
+            return self.space;
+        }
+        if alt && self.alt != ModifierAction::None {
+            return self.alt;
+        }
+        if ctrl && self.ctrl != ModifierAction::None {
+            return self.ctrl;
+        }
+        if shift && self.shift != ModifierAction::None {
+            return self.shift;
+        }
+        ModifierAction::None
+    }
+}
+
+/// Serializable pro GPU brush-cursor visual options matching `gpu::CursorProOptions`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CursorProConfig {
+    pub show_center_dot: bool,
+    pub show_crosshair: bool,
+    pub show_direction_tick: Option<bool>,
+    pub center_dot_min_radius_css: f32,
+}
+
+impl Default for CursorProConfig {
+    fn default() -> Self {
+        let d = crate::gpu::CursorProOptions::default();
+        Self {
+            show_center_dot: d.show_center_dot,
+            show_crosshair: d.show_crosshair,
+            show_direction_tick: d.show_direction_tick,
+            center_dot_min_radius_css: d.center_dot_min_radius_css,
+        }
+    }
+}
+
+impl From<CursorProConfig> for crate::gpu::CursorProOptions {
+    fn from(c: CursorProConfig) -> Self {
+        Self {
+            show_center_dot: c.show_center_dot,
+            show_crosshair: c.show_crosshair,
+            show_direction_tick: c.show_direction_tick,
+            center_dot_min_radius_css: c.center_dot_min_radius_css,
+        }
+    }
+}
+
 /// Native modifier & tool gating flags mirrored from UI/OS state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -249,10 +447,11 @@ pub struct InteractionPolicy {
     pub active_tool: NativeToolKind,
     pub native_stroke_enabled: bool,
     pub wheel_mode: WheelNavMode,
-    pub is_webtoon_mode: bool,
     pub text_input_focused: bool,
     pub workspace_interacting: bool,
     pub modal_open: bool,
+    #[serde(default)]
+    pub modifier_keys: ModifierKeyBindings,
 }
 
 impl Default for InteractionPolicy {
@@ -261,10 +460,10 @@ impl Default for InteractionPolicy {
             active_tool: NativeToolKind::Brush,
             native_stroke_enabled: true,
             wheel_mode: WheelNavMode::Zoom,
-            is_webtoon_mode: false,
             text_input_focused: false,
             workspace_interacting: false,
             modal_open: false,
+            modifier_keys: ModifierKeyBindings::default(),
         }
     }
 }
@@ -342,6 +541,7 @@ pub enum NativeNavEvent {
         phys_y: f32,
         phase: u8, // 1=down, 2=move, 3=up
         shift_held: bool,
+        alt_held: bool,
         timestamp_ms: f64,
     },
 }
@@ -397,6 +597,8 @@ pub enum EngineCommand {
     SetCamera(CameraState),
     /// Updates the native GPU brush cursor configuration.
     SetCursorConfig(CursorConfig),
+    /// Uploads (or clears with `None`) the brush-tip silhouette drawn by the GPU cursor.
+    SetCursorShape(Option<Box<CursorShape>>),
     /// Updates the Phase 1 PoC GPU dab brush parameters.
     SetBrushParams(BrushParams),
     /// Updates the full Phase 4/5 CSP-compatible native GPU brush configuration (only sent on change).
@@ -426,6 +628,21 @@ pub enum EngineCommand {
     SetRulers {
         straight: Option<crate::stroke::StraightRulerConfig>,
         perspective: Option<crate::stroke::PerspectiveRulerConfig>,
+    },
+    /// Updates active symmetry / mirror / radial / kaleidoscope ruler configuration.
+    SetSymmetryRuler(Option<crate::stroke::SymmetryRulerConfig>),
+    /// Updates stabilizer physics mode (`WeightedEma` vs `PullString` "Lazy Mouse") & radius.
+    SetStabilizerMode {
+        mode: crate::stroke::StabilizerMode,
+        pull_string_radius_px: f32,
+    },
+    /// Updates optional pro GPU brush-cursor visual features (center dot, crosshair, direction tick).
+    SetCursorProOptions(crate::gpu::CursorProOptions),
+    /// Synchronous engine-thread barrier: flushes (or cancels) any active native GPU stroke
+    /// before document/history mutations (`undo`, `redo`, `delete_layer`, `merge_down`, etc.).
+    BarrierFlushOrCancelStroke {
+        commit: bool,
+        reply: crossbeam_channel::Sender<()>,
     },
     /// Content-hashed one-time binary upload for `.sut` / `.inkb` / custom brush tips & paper textures.
     UploadBrushTexture {
@@ -571,6 +788,18 @@ pub struct EngineDiagnostics {
     pub stack_cache_rebuilds: u64,
     #[serde(default)]
     pub is_idle: bool,
+    #[serde(default)]
+    pub color_atlas_grows: u64,
+    #[serde(default)]
+    pub color_atlas_evictions: u64,
+    #[serde(default)]
+    pub validation_error_count: u64,
+    #[serde(default)]
+    pub total_allocated_vram_bytes: u64,
+    #[serde(default)]
+    pub sync_readback_ms: f32,
+    #[serde(default)]
+    pub dropped_events: u64,
 }
 
 impl Default for EngineDiagnostics {
@@ -599,6 +828,12 @@ impl Default for EngineDiagnostics {
             stack_cache_hits: 0,
             stack_cache_rebuilds: 0,
             is_idle: true,
+            color_atlas_grows: 0,
+            color_atlas_evictions: 0,
+            validation_error_count: 0,
+            total_allocated_vram_bytes: 0,
+            sync_readback_ms: 0.0,
+            dropped_events: 0,
         }
     }
 }
@@ -658,6 +893,9 @@ pub enum EngineEvent {
     /// Emitted after OS DPI/display changes or window restore from minimize so the host UI
     /// re-measures physical viewport cutout bounds and occlusion rects even if CSS size is unchanged.
     ViewportInvalidated,
+    /// Emitted immediately after DX12 device-lost recovery finishes recreating the GPU device,
+    /// re-uploading cached custom brush tips & paper textures, and scheduling document sync.
+    DeviceRecovered,
 }
 
 /// Raw GPU surface target accepted by `ink-engine` without depending on Tauri/wry/WinUI.

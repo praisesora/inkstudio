@@ -729,8 +729,6 @@ const TOOL_TYPES_LIST: ToolType[] = [
   'fill',
   'text',
   'frame',
-  'balloon',
-  'vector-edit',
   'liquify',
   'shape',
   'object',

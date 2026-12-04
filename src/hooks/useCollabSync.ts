@@ -109,7 +109,7 @@ export interface UseCollabSyncParams {
   selectiveUndoRef: React.MutableRefObject<
     (peerId?: string | number, strokeId?: string) => unknown
   >;
-  resetZoomAndCenter: (dims?: CanvasDimensions) => void;
+  resetZoomAndCenter: (dims?: CanvasDimensions, options?: { silent?: boolean }) => void;
   navigation?: CanvasNavigationHandle;
   viewportRef?: React.RefObject<HTMLDivElement | null>;
   resetHistory?: (targetDocumentId?: string) => void;
@@ -774,7 +774,7 @@ export function useCollabSync({
 
       if (!isReconnect) {
         requestAnimationFrame(() => {
-          resetZoomAndCenter(syncDims);
+          resetZoomAndCenter(syncDims, { silent: true });
         });
       }
     },
@@ -1293,8 +1293,7 @@ export function useCollabSync({
       if (
         addedLayer &&
         hasTileBackedLayer(addedLayer) &&
-        addedLayer.type !== 'text' &&
-        addedLayer.type !== 'balloon'
+        addedLayer.type !== 'text'
       ) {
         dirtyTileLayerIds.push(addedId);
       }

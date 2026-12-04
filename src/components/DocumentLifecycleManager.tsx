@@ -59,6 +59,7 @@ import {
   requestAppClose,
 } from '../utils/appCloseFlow';
 import { installReloadGuard } from '../utils/reloadGuard';
+import { reportSplashProgress } from '../utils/splashBridge';
 import {
   findOpenDocumentBySourcePath,
   listenForOpenFiles,
@@ -122,7 +123,6 @@ function hasMeaningfulLayerEdit(prev: LayerItem[], next: LayerItem[]): boolean {
       a.styles !== b.styles ||
       a.vectorStrokes !== b.vectorStrokes ||
       a.textData !== b.textData ||
-      a.balloonData !== b.balloonData ||
       a.comicFrames !== b.comicFrames
     ) {
       return true;
@@ -271,7 +271,7 @@ export interface UseDocumentLifecycleParams {
   flushPendingHistoryTasks?: () => void;
   deleteLayer: (id: string) => void;
   pasteLayerFromFile: (file: File) => Promise<string>;
-  resetZoomAndCenter: (dims?: CanvasDimensions) => void;
+  resetZoomAndCenter: (dims?: CanvasDimensions, options?: { silent?: boolean }) => void;
   resetHistory: (targetDocumentId?: string) => void;
   pushHistoryStep: PushHistoryStepFn;
   showToast: (msg: string) => void;
@@ -1855,7 +1855,7 @@ export interface DocumentLifecycleManagerProps {
     defaultFreq: number,
     docId: string
   ) => { layers: LayerItem[]; activeLayerId: string };
-  resetZoomAndCenter: (dims?: CanvasDimensions) => void;
+  resetZoomAndCenter: (dims?: CanvasDimensions, options?: { silent?: boolean }) => void;
   resetHistory: (targetDocumentId?: string) => void;
   onSelectDocument: (id: string) => void;
   onOpenFilePaths?: (paths: readonly string[]) => Promise<void>;
@@ -1892,6 +1892,7 @@ export const DocumentLifecycleManager: React.FC<DocumentLifecycleManagerProps> =
 
     // 1. Scan for unfinalized crashed WAL sessions on launch
     useEffect(() => {
+      void reportSplashProgress(85, 'Restoring workspace...');
       recoveryService
         .checkForCrashedSessions()
         .then((sessions) => {

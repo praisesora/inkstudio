@@ -11,7 +11,11 @@ import type {
   ToolType,
 } from '../types/editor';
 import type { PerspectiveRuler, StraightRuler } from '../types/perspective';
-import type { PressureCurveSettings } from '../types/settings';
+import type {
+  ModifierAction,
+  ModifierKeySettings,
+  PressureCurveSettings,
+} from '../types/settings';
 import { resolveDualBrushConfig } from './dualBrushConfig';
 import { isBuiltinSurfaceTextureUrl } from './proceduralBrushTips';
 
@@ -54,6 +58,22 @@ export interface NativeCursorConfig {
   tipAngleDeg: number;
   isSquare: boolean;
   visible: boolean;
+  /** Draw the uploaded brush-tip silhouette (see `setNativeCursorShape`) instead of an ellipse. */
+  useTipShape?: boolean;
+  /** Tip image aspect ratio (`height / width`). */
+  tipAspect?: number;
+  /** Live input that rotates the cursor, mirroring the brush's angle dynamics. */
+  rotationSource?: 'none' | 'direction' | 'tilt' | 'twist';
+  /** Static silhouette orientation offset in degrees. */
+  orientationOffsetDeg?: number;
+}
+
+export interface NativeCursorShape {
+  width: number;
+  height: number;
+  /** Row-major signed distances in texels (negative inside), quantized `* 16`. */
+  sdf: number[];
+  contentScale: [number, number];
 }
 
 export interface NativeBrushParams {
@@ -79,14 +99,66 @@ export type NativeToolKind =
   | 'other';
 export type NativeWheelNavMode = 'zoom' | 'scroll' | 'brush-size';
 
+export interface NativeModifierKeyBindings {
+  space: ModifierAction;
+  shift: ModifierAction;
+  ctrl: ModifierAction;
+  alt: ModifierAction;
+  ctrlSpace: ModifierAction;
+  shiftSpace: ModifierAction;
+  ctrlAlt: ModifierAction;
+  shiftAlt: ModifierAction;
+  rightClick: ModifierAction;
+  middleClick: ModifierAction;
+  stylusButton1: ModifierAction;
+  stylusButton2: ModifierAction;
+}
+
 export interface NativeInteractionPolicy {
   activeTool: NativeToolKind;
   nativeStrokeEnabled: boolean;
   wheelMode: NativeWheelNavMode;
-  isWebtoonMode: boolean;
   textInputFocused: boolean;
   workspaceInteracting: boolean;
   modalOpen: boolean;
+  /** User-remapped keyboard, mouse, and stylus barrel modifier bindings (`crates/ink-engine::ModifierKeyBindings`). */
+  modifierKeys?: NativeModifierKeyBindings;
+}
+
+export type NativeSymmetryMode =
+  | 'off'
+  | 'vertical'
+  | 'horizontal'
+  | 'quadrant'
+  | 'radial'
+  | 'kaleidoscope';
+
+export interface NativeSymmetryRulerConfig {
+  enabled: boolean;
+  visible: boolean;
+  mode: NativeSymmetryMode;
+  /** Center X (normalized `[0..1]` in `localStorage`/DOM events; document pixels when sent to Rust). */
+  centerX: number;
+  /** Center Y (normalized `[0..1]` in `localStorage`/DOM events; document pixels when sent to Rust). */
+  centerY: number;
+  /** Axis rotation angle in degrees (clockwise in document Y-down coordinates). */
+  angleDeg: number;
+  /** Sector count for `radial` / `kaleidoscope` modes (clamped `2..=16`). */
+  radialCount: number;
+}
+
+export type NativeStabilizerMode = 'weighted-ema' | 'pull-string';
+
+export interface NativeStabilizerModeConfig {
+  mode: NativeStabilizerMode;
+  pullStringRadiusPx: number;
+}
+
+export interface NativeCursorProOptions {
+  showCenterDot: boolean;
+  showCrosshair: boolean;
+  showDirectionTick: boolean | null;
+  centerDotMinRadiusCss: number;
 }
 
 export interface NativeEngineDiagnostics {
@@ -113,6 +185,12 @@ export interface NativeEngineDiagnostics {
   stackCacheHits?: number;
   stackCacheRebuilds?: number;
   isIdle?: boolean;
+  colorAtlasGrows?: number;
+  colorAtlasEvictions?: number;
+  validationErrorCount?: number;
+  totalAllocatedVramBytes?: number;
+  syncReadbackMs?: number;
+  droppedEvents?: number;
 }
 
 export interface NativeSoftProofConfig {
@@ -163,6 +241,22 @@ export interface NativePointerStatEvent {
   pressure: number;
 }
 
+export interface NativeWebviewPenSample {
+  physX: number;
+  physY: number;
+  pressure: number;
+  tiltX: number;
+  tiltY: number;
+  twist: number;
+  timestampMs: number;
+  phase: 0 | 1 | 2 | 3 | 4;
+  isEraser?: boolean;
+  spaceKey?: boolean;
+  ctrlKey?: boolean;
+  shiftKey?: boolean;
+  altKey?: boolean;
+}
+
 // ---------------------------------------------------------------------------
 // Phase 2: Rust Document Store, Layer Tree, CoW History & Tiered Memory Types
 // ---------------------------------------------------------------------------
@@ -205,7 +299,6 @@ export interface NativeLayerNodeMeta {
   styles?: unknown;
   comicFrames?: unknown;
   textData?: unknown;
-  balloonData?: unknown;
   vectorStrokes?: unknown;
 }
 
@@ -241,7 +334,6 @@ export interface NativeLayerPropsPatch {
   styles?: unknown;
   comicFrames?: unknown;
   textData?: unknown;
-  balloonData?: unknown;
   vectorStrokes?: unknown;
   recordHistory?: boolean;
   historyLabel?: string;
@@ -402,6 +494,248 @@ const EVENT_THUMBNAILS = 'native-engine://thumbnails';
 const EVENT_STROKE_COMMITTED = 'native-engine://stroke-committed';
 const EVENT_SELECTION_CHANGED = 'native-engine://selection-changed';
 const EVENT_VIEWPORT_INVALIDATED = 'native-engine://viewport-invalidated';
+const EVENT_DEVICE_RECOVERED = 'native-engine://device-recovered';
+
+// Cross-worker studio DOM event & storage contracts
+export const OCCLUDERS_DIRTY_EVENT = 'ink:occluders-dirty';
+export const EYEDROPPER_LOUPE_EVENT = 'ink:eyedropper-loupe';
+export const ACTION_TOAST_EVENT = 'ink:action-toast';
+export const SYMMETRY_RULER_STORAGE_KEY = 'inkstudio:symmetryRuler';
+export const SYMMETRY_RULER_CHANGE_EVENT = 'ink:symmetry-ruler-change';
+export const STABILIZER_MODE_STORAGE_KEY = 'inkstudio:stabilizerMode';
+export const STABILIZER_MODE_CHANGE_EVENT = 'ink:stabilizer-mode-change';
+export const CURSOR_PRO_OPTIONS_STORAGE_KEY = 'inkstudio:cursorProOptions';
+export const CURSOR_PRO_OPTIONS_CHANGE_EVENT = 'ink:cursor-pro-options-change';
+export const EYEDROPPER_OPTIONS_CHANGE_EVENT = 'ink:eyedropper-options-change';
+
+export const DEFAULT_SYMMETRY_RULER_PREF: NativeSymmetryRulerConfig = {
+  enabled: false,
+  visible: true,
+  mode: 'vertical',
+  centerX: 0.5,
+  centerY: 0.5,
+  angleDeg: 0,
+  radialCount: 6,
+};
+
+export const DEFAULT_STABILIZER_MODE_CONFIG: NativeStabilizerModeConfig = {
+  mode: 'weighted-ema',
+  pullStringRadiusPx: 24,
+};
+
+export const DEFAULT_CURSOR_PRO_OPTIONS: NativeCursorProOptions = {
+  showCenterDot: true,
+  showCrosshair: false,
+  showDirectionTick: null,
+  centerDotMinRadiusCss: 14,
+};
+
+const VALID_SYMMETRY_MODES = new Set<NativeSymmetryMode>([
+  'off',
+  'vertical',
+  'horizontal',
+  'quadrant',
+  'radial',
+  'kaleidoscope',
+]);
+
+const VALID_MODIFIER_ACTIONS = new Set<ModifierAction>([
+  'none',
+  'pan',
+  'rotate',
+  'zoom-drag',
+  'eyedropper',
+  'brush-size',
+  'straight-line',
+  'temp-eraser',
+  'undo',
+  'swap-colors',
+  'quick-palette',
+]);
+
+function sanitizeModifierAction(raw: unknown, fallback: ModifierAction): ModifierAction {
+  return typeof raw === 'string' && VALID_MODIFIER_ACTIONS.has(raw as ModifierAction)
+    ? (raw as ModifierAction)
+    : fallback;
+}
+
+/**
+ * Extracts the exact 12 `ModifierKeyBindings` fields accepted by Rust `InteractionPolicy`
+ * (omitting UI-only `mouseWheel`, which is sent via `wheelMode`).
+ */
+export function extractNativeModifierKeyBindings(
+  settings?: Partial<ModifierKeySettings> | null
+): NativeModifierKeyBindings | undefined {
+  if (!settings || typeof settings !== 'object') return undefined;
+  return {
+    space: sanitizeModifierAction(settings.space, 'pan'),
+    shift: sanitizeModifierAction(settings.shift, 'straight-line'),
+    ctrl: sanitizeModifierAction(settings.ctrl, 'none'),
+    alt: sanitizeModifierAction(settings.alt, 'eyedropper'),
+    ctrlSpace: sanitizeModifierAction(settings.ctrlSpace, 'zoom-drag'),
+    shiftSpace: sanitizeModifierAction(settings.shiftSpace, 'rotate'),
+    ctrlAlt: sanitizeModifierAction(settings.ctrlAlt, 'brush-size'),
+    shiftAlt: sanitizeModifierAction(settings.shiftAlt, 'brush-size'),
+    rightClick: sanitizeModifierAction(settings.rightClick, 'eyedropper'),
+    middleClick: sanitizeModifierAction(settings.middleClick, 'pan'),
+    stylusButton1: sanitizeModifierAction(settings.stylusButton1, 'eyedropper'),
+    stylusButton2: sanitizeModifierAction(settings.stylusButton2, 'pan'),
+  };
+}
+
+export function sanitizeSymmetryRulerPref(raw: unknown): NativeSymmetryRulerConfig {
+  const src = raw && typeof raw === 'object' ? (raw as Partial<NativeSymmetryRulerConfig>) : {};
+  const mode: NativeSymmetryMode =
+    typeof src.mode === 'string' && VALID_SYMMETRY_MODES.has(src.mode as NativeSymmetryMode)
+      ? (src.mode as NativeSymmetryMode)
+      : DEFAULT_SYMMETRY_RULER_PREF.mode;
+  const centerX =
+    typeof src.centerX === 'number' && Number.isFinite(src.centerX)
+      ? Math.max(0, Math.min(1, src.centerX))
+      : DEFAULT_SYMMETRY_RULER_PREF.centerX;
+  const centerY =
+    typeof src.centerY === 'number' && Number.isFinite(src.centerY)
+      ? Math.max(0, Math.min(1, src.centerY))
+      : DEFAULT_SYMMETRY_RULER_PREF.centerY;
+  const angleDeg =
+    typeof src.angleDeg === 'number' && Number.isFinite(src.angleDeg)
+      ? Math.max(-360, Math.min(360, src.angleDeg))
+      : DEFAULT_SYMMETRY_RULER_PREF.angleDeg;
+  const radialCount =
+    typeof src.radialCount === 'number' && Number.isFinite(src.radialCount)
+      ? Math.max(2, Math.min(16, Math.round(src.radialCount)))
+      : DEFAULT_SYMMETRY_RULER_PREF.radialCount;
+  return {
+    enabled: Boolean(src.enabled),
+    visible: src.visible !== false,
+    mode,
+    centerX,
+    centerY,
+    angleDeg,
+    radialCount,
+  };
+}
+
+export function loadSymmetryRulerPref(): NativeSymmetryRulerConfig {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const raw = localStorage.getItem(SYMMETRY_RULER_STORAGE_KEY);
+      if (raw) {
+        return sanitizeSymmetryRulerPref(JSON.parse(raw));
+      }
+    }
+  } catch {
+    // Ignore malformed storage entries
+  }
+  return { ...DEFAULT_SYMMETRY_RULER_PREF };
+}
+
+/**
+ * Converts normalized `[0..1]` symmetry ruler preferences into document-pixel coordinates
+ * expected by Rust's `native_set_symmetry_ruler`.
+ */
+export function toDocSpaceSymmetryRuler(
+  pref: NativeSymmetryRulerConfig,
+  docWidth: number,
+  docHeight: number
+): NativeSymmetryRulerConfig {
+  const safeW = Number.isFinite(docWidth) && docWidth > 0 ? docWidth : 1;
+  const safeH = Number.isFinite(docHeight) && docHeight > 0 ? docHeight : 1;
+  const clean = sanitizeSymmetryRulerPref(pref);
+  return {
+    ...clean,
+    centerX: clean.centerX * safeW,
+    centerY: clean.centerY * safeH,
+  };
+}
+
+export function sanitizeStabilizerModeConfig(raw: unknown): NativeStabilizerModeConfig {
+  const src = raw && typeof raw === 'object' ? (raw as Partial<NativeStabilizerModeConfig>) : {};
+  const mode: NativeStabilizerMode = src.mode === 'pull-string' ? 'pull-string' : 'weighted-ema';
+  const pullStringRadiusPx =
+    typeof src.pullStringRadiusPx === 'number' && Number.isFinite(src.pullStringRadiusPx)
+      ? Math.max(0, Math.min(200, src.pullStringRadiusPx))
+      : DEFAULT_STABILIZER_MODE_CONFIG.pullStringRadiusPx;
+  return { mode, pullStringRadiusPx };
+}
+
+export function loadStabilizerModeConfig(): NativeStabilizerModeConfig {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const raw = localStorage.getItem(STABILIZER_MODE_STORAGE_KEY);
+      if (raw) {
+        return sanitizeStabilizerModeConfig(JSON.parse(raw));
+      }
+    }
+  } catch {
+    // Ignore malformed storage entries
+  }
+  return { ...DEFAULT_STABILIZER_MODE_CONFIG };
+}
+
+export function sanitizeCursorProOptions(raw: unknown): NativeCursorProOptions {
+  const src = raw && typeof raw === 'object' ? (raw as Partial<NativeCursorProOptions>) : {};
+  const showDirectionTick =
+    typeof src.showDirectionTick === 'boolean' ? src.showDirectionTick : null;
+  const centerDotMinRadiusCss =
+    typeof src.centerDotMinRadiusCss === 'number' && Number.isFinite(src.centerDotMinRadiusCss)
+      ? Math.max(0, Math.min(256, src.centerDotMinRadiusCss))
+      : DEFAULT_CURSOR_PRO_OPTIONS.centerDotMinRadiusCss;
+  return {
+    showCenterDot: src.showCenterDot !== false,
+    showCrosshair: Boolean(src.showCrosshair),
+    showDirectionTick,
+    centerDotMinRadiusCss,
+  };
+}
+
+export function loadCursorProOptions(): NativeCursorProOptions {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const raw = localStorage.getItem(CURSOR_PRO_OPTIONS_STORAGE_KEY);
+      if (raw) {
+        return sanitizeCursorProOptions(JSON.parse(raw));
+      }
+    }
+  } catch {
+    // Ignore malformed storage entries
+  }
+  return { ...DEFAULT_CURSOR_PRO_OPTIONS };
+}
+
+export interface EyedropperLoupeEventDetail {
+  active: boolean;
+  x: number;
+  y: number;
+  sampledColor: string;
+  currentColor: string;
+}
+
+export interface ActionToastEventDetail {
+  message: string;
+  kind: 'history' | 'nav' | 'tool';
+}
+
+export function dispatchActionToast(
+  message: string,
+  kind: 'history' | 'nav' | 'tool'
+): void {
+  if (typeof window === 'undefined' || typeof CustomEvent !== 'function') return;
+  window.dispatchEvent(
+    new CustomEvent<ActionToastEventDetail>(ACTION_TOAST_EVENT, {
+      detail: { message, kind },
+    })
+  );
+}
+
+export function dispatchEyedropperLoupe(detail: EyedropperLoupeEventDetail): void {
+  if (typeof window === 'undefined' || typeof CustomEvent !== 'function') return;
+  window.dispatchEvent(
+    new CustomEvent<EyedropperLoupeEventDetail>(EYEDROPPER_LOUPE_EVENT, {
+      detail,
+    })
+  );
+}
 
 type TauriInvokeFn = typeof import('@tauri-apps/api/core').invoke;
 type TauriListenFn = typeof import('@tauri-apps/api/event').listen;
@@ -689,6 +1023,26 @@ export function setNativeViewport(rect: NativeViewportRect): Promise<void> {
   });
 }
 
+/**
+ * Forwards WebView2 DOM pen events (`pointerType === 'pen'`) into the native DX12 engine
+ * strictly as a fallback when neither WinTab nor same-process Win32 `WM_POINTER*` is
+ * delivering packets (e.g. Windows Ink enabled over cross-process WebView2).
+ * Returns `true` if accepted by Rust, or `false` if a hardware tablet pipeline already owns input.
+ */
+export async function pushNativePenSamples(
+  samples: NativeWebviewPenSample[]
+): Promise<boolean> {
+  if (!cachedNativeActive || !isTauriDesktopRuntime() || samples.length === 0) {
+    return false;
+  }
+  try {
+    const accepted = await invokeNative<boolean>('native_engine_push_pen_samples', { samples });
+    return Boolean(accepted);
+  } catch {
+    return false;
+  }
+}
+
 export function setNativeOccludedRects(rects: NativeUiRect[]): Promise<void> {
   return invokeFireAndForget('native_engine_set_occluded_rects', { rects });
 }
@@ -805,6 +1159,11 @@ export function setNativeCursor(config: NativeCursorConfig): Promise<void> {
   return invokeFireAndForget('native_engine_set_cursor', { config });
 }
 
+/** Uploads (or clears with `null`) the brush-tip silhouette the native GPU cursor draws. */
+export function setNativeCursorShape(shape: NativeCursorShape | null): Promise<void> {
+  return invokeFireAndForget('native_engine_set_cursor_shape', { shape });
+}
+
 export function setNativeBrush(params: NativeBrushParams): Promise<void> {
   return invokeFireAndForget('native_engine_set_brush', { params });
 }
@@ -815,7 +1174,19 @@ export function setNativeBrush(params: NativeBrushParams): Promise<void> {
 
 const uploadedBrushTextureHashes = new Set<string>();
 
-function fnv1aHashHex(input: string): string {
+/**
+ * Clears the JS-side uploaded brush/paper texture hash cache (e.g. after a DX12
+ * `DeviceRecovered` event recreates `TipTextureCache` empty on the GPU).
+ */
+export function clearUploadedBrushTextureCache(): void {
+  uploadedBrushTextureHashes.clear();
+}
+
+export function getUploadedBrushTextureCacheSize(): number {
+  return uploadedBrushTextureHashes.size;
+}
+
+export function fnv1aHashHex(input: string): string {
   let h1 = 0x811c9dc5;
   let h2 = 0x01000193;
   for (let i = 0; i < input.length; i++) {
@@ -1071,32 +1442,42 @@ export function setNativeRulers(
   straight: StraightRuler | null | undefined,
   perspective: PerspectiveRuler | null | undefined
 ): Promise<void> {
-  const straightPayload = straight
+  const straightExt = straight as (StraightRuler & { length?: number; visible?: boolean }) | null | undefined;
+  const straightPayload = straightExt
     ? {
-        enabled: Boolean(straight.enabled),
-        visible: Boolean(straight.enabled),
-        snapEnabled: Boolean(straight.snapEnabled),
-        x: straight.x,
-        y: straight.y,
-        angle: straight.angle,
-        length: 600,
-        locked: Boolean(straight.locked),
+        enabled: Boolean(straightExt.enabled),
+        visible: straightExt.visible !== undefined ? Boolean(straightExt.visible) : Boolean(straightExt.enabled),
+        snapEnabled: Boolean(straightExt.snapEnabled),
+        x: straightExt.x,
+        y: straightExt.y,
+        angle: straightExt.angle,
+        length:
+          typeof straightExt.length === 'number' &&
+          Number.isFinite(straightExt.length) &&
+          straightExt.length > 0
+            ? straightExt.length
+            : 600,
+        locked: Boolean(straightExt.locked),
       }
     : null;
 
-  const perspPayload = perspective
+  const perspExt = perspective as (PerspectiveRuler & { visible?: boolean }) | null | undefined;
+  const perspPayload = perspExt
     ? {
-        enabled: Boolean(perspective.enabled),
-        visible: Boolean(perspective.enabled),
-        snapEnabled: Boolean(perspective.snapEnabled),
-        mode: perspective.type,
-        horizonAngle: perspective.horizonAngle ?? 0,
-        vanishingPoints: (perspective.vps || []).map((vp) => ({
-          id: vp.id,
-          x: vp.x,
-          y: vp.y,
-          enabled: true,
-        })),
+        enabled: Boolean(perspExt.enabled),
+        visible: perspExt.visible !== undefined ? Boolean(perspExt.visible) : Boolean(perspExt.enabled),
+        snapEnabled: Boolean(perspExt.snapEnabled),
+        mode: perspExt.type,
+        horizonAngle: perspExt.horizonAngle ?? 0,
+        vanishingPoints: (perspExt.vps || []).map((vp) => {
+          const vpExt = vp as typeof vp & { enabled?: boolean };
+          return {
+            id: vp.id,
+            x: vp.x,
+            y: vp.y,
+            enabled: vpExt.enabled !== undefined ? Boolean(vpExt.enabled) : true,
+          };
+        }),
       }
     : null;
 
@@ -1108,6 +1489,11 @@ export function setNativeRulers(
 
 function mapSensorToNative(sensor: BrushSettings['sizeSensor']): Record<string, unknown> | null {
   if (!sensor || typeof sensor !== 'object') return null;
+  const ext = sensor as typeof sensor & {
+    tiltInvert?: boolean;
+    invertDistance?: boolean;
+    distanceInvert?: boolean;
+  };
   return {
     usePressure: Boolean(sensor.usePressure),
     pressureMin: sensor.pressureMin ?? 0,
@@ -1115,6 +1501,7 @@ function mapSensorToNative(sensor: BrushSettings['sizeSensor']): Record<string, 
     useTilt: Boolean(sensor.useTilt),
     tiltMin: sensor.tiltMin ?? 0,
     tiltMax: sensor.tiltMax ?? 1.0,
+    tiltInvert: Boolean(sensor.invertTilt ?? ext.tiltInvert),
     tiltCurve: sanitizeOptionalCurveForNative(sensor.tiltCurve),
     useVelocity: Boolean(sensor.useVelocity),
     velocityMin: sensor.velocityMin ?? 0,
@@ -1125,8 +1512,55 @@ function mapSensorToNative(sensor: BrushSettings['sizeSensor']): Record<string, 
     useDistance: Boolean(sensor.useDistance),
     distanceMin: sensor.distanceMin ?? 0,
     distanceMaxPx: sensor.distanceMaxPx ?? 300,
-    distanceInvert: false,
+    distanceInvert: Boolean(ext.invertDistance ?? ext.distanceInvert),
   };
+}
+
+/**
+ * Fits a power-law exponent `p` (`y = x^p`) from a `[x, y][]` penetration curve so
+ * Rust's scalar `penetration_curve: f32` accurately reproduces linear (`1.0`), convex (`< 1`),
+ * and concave (`> 1`) curves (avoiding the midpoint-index bug that mapped linear curves to `0.25`).
+ */
+export function fitPenetrationCurveExponent(curve: unknown): number {
+  if (typeof curve === 'number' && Number.isFinite(curve)) {
+    return Math.max(0.25, Math.min(4.0, curve));
+  }
+  const pts = sanitizeOptionalCurveForNative(curve);
+  if (!pts || pts.length === 0) return 1.0;
+
+  const sorted = [...pts].sort((a, b) => a[0] - b[0]);
+  let num = 0;
+  let den = 0;
+  for (const [x, y] of sorted) {
+    if (x > 0.02 && x < 0.98 && y > 0.02 && y < 0.98) {
+      const lx = Math.log(x);
+      const ly = Math.log(y);
+      num += lx * ly;
+      den += lx * lx;
+    }
+  }
+  if (den > 1e-6) {
+    return Math.max(0.25, Math.min(4.0, num / den));
+  }
+
+  // No strictly interior points (e.g. `[[0, 0], [1, 1]]`): sample piecewise-linear at x = 0.5
+  let yAtHalf = 0.5;
+  if (sorted.length >= 2) {
+    for (let i = 0; i < sorted.length - 1; i++) {
+      const [x0, y0] = sorted[i];
+      const [x1, y1] = sorted[i + 1];
+      if (x0 <= 0.5 && x1 >= 0.5) {
+        const span = x1 - x0;
+        const t = span > 1e-6 ? (0.5 - x0) / span : 0;
+        yAtHalf = y0 + (y1 - y0) * t;
+        break;
+      }
+    }
+  } else {
+    yAtHalf = sorted[0][1];
+  }
+  const clampedY = Math.max(0.05, Math.min(0.95, yAtHalf));
+  return Math.max(0.25, Math.min(4.0, Math.log(clampedY) / Math.log(0.5)));
 }
 
 function mapDynamicsToNative(dyn: BrushSettings['dynamics']): Record<string, unknown> {
@@ -1221,6 +1655,48 @@ export async function buildNativeBrushConfigPayload(
         if (k) dualSubTipKeys.push(k);
       }
     }
+    const rawDual = (safeBs.dualBrushConfig ?? {}) as Partial<typeof dualCfg> & {
+      rotationRandomScale?: number;
+      adjustDensityByGap?: boolean;
+      ribbonRepeatMode?: 'repeat' | 'reverse' | 'once';
+      sizeSensor?: BrushSettings['sizeSensor'];
+      densitySensor?: BrushSettings['densitySensor'];
+      thicknessSensor?: BrushSettings['thicknessSensor'];
+      intervalSensor?: BrushSettings['intervalSensor'];
+      dynamics?: BrushSettings['dynamics'];
+    };
+    const dualExt = dualCfg as typeof dualCfg & {
+      rotationRandomScale?: number;
+      adjustDensityByGap?: boolean;
+      ribbonRepeatMode?: 'repeat' | 'reverse' | 'once';
+      sizeSensor?: BrushSettings['sizeSensor'];
+      densitySensor?: BrushSettings['densitySensor'];
+      thicknessSensor?: BrushSettings['thicknessSensor'];
+      intervalSensor?: BrushSettings['intervalSensor'];
+      dynamics?: BrushSettings['dynamics'];
+    };
+    const rawDualDynamics = rawDual.dynamics ?? dualExt.dynamics;
+    const dualDynamicsInput: BrushSettings['dynamics'] | undefined = rawDualDynamics
+      ? {
+          ...rawDualDynamics,
+          scatter:
+            typeof rawDualDynamics.scatter === 'number' && rawDualDynamics.scatter > 0
+              ? rawDualDynamics.scatter
+              : (dualCfg.scatter ?? 0),
+          scatterBothAxes:
+            rawDualDynamics.scatterBothAxes !== undefined
+              ? rawDualDynamics.scatterBothAxes
+              : (dualCfg.scatter ?? 0) > 0.001,
+        }
+      : (dualCfg.scatter ?? 0) > 0.001
+        ? ({ scatter: dualCfg.scatter, scatterBothAxes: true } as BrushSettings['dynamics'])
+        : undefined;
+    const rawDualThickness =
+      typeof dualCfg.thickness === 'number' && Number.isFinite(dualCfg.thickness)
+        ? dualCfg.thickness
+        : 1.0;
+    const rawDualRotRand = rawDual.rotationRandomScale ?? dualExt.rotationRandomScale;
+
     dualPayload = {
       enabled: true,
       combineMode: dualCfg.compositeMode ?? 'multiply',
@@ -1229,27 +1705,29 @@ export async function buildNativeBrushConfigPayload(
       sizeRatio: dualCfg.sizeRatio ?? safeBs.dualScale ?? 1.0,
       spacing: dualCfg.spacing ?? safeBs.spacing ?? 0.15,
       hardness: dualCfg.hardness ?? safeBs.hardness ?? 0.8,
-      thickness: dualCfg.thickness ?? 1.0,
+      thickness: Math.max(0.05, Math.min(20.0, rawDualThickness)),
       thicknessVertical: Boolean(dualCfg.thicknessVertical),
       angle: dualCfg.angle ?? 0,
       angleDynamics: dualCfg.angleDynamics ?? 'none',
-      rotationRandomScale: 0,
+      angleSensor: mapSensorToNative(dualCfg.angleSensor ?? rawDual.angleSensor),
+      rotationRandomScale:
+        typeof rawDualRotRand === 'number' && Number.isFinite(rawDualRotRand)
+          ? rawDualRotRand
+          : 0,
       flipH: dualCfg.flipH ?? 'none',
       flipV: dualCfg.flipV ?? 'none',
       density: dualCfg.density ?? 1.0,
-      adjustDensityByGap: false,
+      adjustDensityByGap: Boolean(rawDual.adjustDensityByGap ?? dualExt.adjustDensityByGap),
       subTipOrder: dualCfg.subTipOrder ?? 'sequential',
       isRibbon: Boolean(dualCfg.isRibbon),
-      ribbonRepeatMode: 'repeat',
+      ribbonRepeatMode: rawDual.ribbonRepeatMode ?? dualExt.ribbonRepeatMode ?? 'repeat',
       tipKey: dualTipKey,
       subTipKeys: dualSubTipKeys,
-      sizeSensor: null,
-      densitySensor: null,
-      thicknessSensor: null,
-      dynamics:
-        (dualCfg.scatter ?? 0) > 0.001
-          ? mapDynamicsToNative({ scatter: dualCfg.scatter, scatterBothAxes: true } as BrushSettings['dynamics'])
-          : null,
+      sizeSensor: mapSensorToNative(rawDual.sizeSensor ?? dualExt.sizeSensor),
+      densitySensor: mapSensorToNative(rawDual.densitySensor ?? dualExt.densitySensor),
+      thicknessSensor: mapSensorToNative(rawDual.thicknessSensor ?? dualExt.thicknessSensor),
+      intervalSensor: mapSensorToNative(rawDual.intervalSensor ?? dualExt.intervalSensor),
+      dynamics: dualDynamicsInput ? mapDynamicsToNative(dualDynamicsInput) : null,
       spray: mapSprayToNative(dualCfg.spray),
     };
   }
@@ -1297,21 +1775,51 @@ export async function buildNativeBrushConfigPayload(
     sharpCorners: Boolean(safeBs.sharpCorners),
     postCorrection: Math.max(0, Math.min(5, Math.round(safeBs.postCorrection ?? 0))),
     smoothing: safeBs.smoothing !== false,
-    usePressure: Boolean(safeBs.sizeSensor?.usePressure ?? safeBs.usePressure ?? true),
+    usePressure:
+      safeBs.usePressure !== undefined
+        ? Boolean(safeBs.usePressure)
+        : Boolean(safeBs.sizeSensor?.usePressure ?? true),
     useTilt: Boolean(safeBs.useTilt),
     tiltScale: safeBs.tiltScale ?? 1.0,
-    pressureCurveGamma: safeBs.pressureCurveGamma ?? 1.0,
+    pressureCurveGamma:
+      typeof safeBs.pressureCurveGamma === 'number' && Number.isFinite(safeBs.pressureCurveGamma)
+        ? Math.max(0.2, Math.min(5.0, safeBs.pressureCurveGamma))
+        : 1.0,
     pressureCurve: sanitizeOptionalCurveForNative(safeBs.pressureCurve),
+    pressureSmoothing:
+      typeof safeBs.pressureSmoothing === 'number' && Number.isFinite(safeBs.pressureSmoothing)
+        ? Math.max(0, Math.min(1, safeBs.pressureSmoothing))
+        : 0.35,
+    pressureInputMin:
+      typeof safeBs.pressureInputMin === 'number' && Number.isFinite(safeBs.pressureInputMin)
+        ? Math.max(0, Math.min(0.95, safeBs.pressureInputMin))
+        : 0.0,
+    pressureInputMax: (() => {
+      const lo =
+        typeof safeBs.pressureInputMin === 'number' && Number.isFinite(safeBs.pressureInputMin)
+          ? Math.max(0, Math.min(0.95, safeBs.pressureInputMin))
+          : 0.0;
+      const hi =
+        typeof safeBs.pressureInputMax === 'number' && Number.isFinite(safeBs.pressureInputMax)
+          ? Math.max(0.05, Math.min(1, safeBs.pressureInputMax))
+          : 1.0;
+      return Math.max(lo + 0.05, Math.min(1, hi));
+    })(),
+    ignoreGlobalPressureCurve: Boolean(safeBs.ignoreGlobalPressureCurve),
     isEraser,
     isTransparentInk: Boolean(safeBs.isTransparentInk),
     isBgEraser: Boolean(isBgEraser),
-    enableFlickTaper: Boolean(safeBs.sharpCorners && (safeBs.taper?.useOut || safeBs.taper?.inOutBySpeed)),
+    // Decoupled from `sharpCorners`: speed-ending flick taper works whenever out-taper or speed taper is active
+    enableFlickTaper: Boolean(safeBs.taper?.useOut || safeBs.taper?.inOutBySpeed),
     tipKey,
     subTipKeys,
     subTipOrder: safeBs.subTipOrder ?? 'sequential',
     isColorTip: Boolean(safeBs.isColorTip),
     isDualToneTip: Boolean(safeBs.isDualToneTip),
-    thickness: Math.max(0.1, Math.min(1.0, safeBs.thickness ?? 1.0)),
+    thickness: Math.max(
+      0.05,
+      Math.min(20.0, typeof safeBs.thickness === 'number' && Number.isFinite(safeBs.thickness) ? safeBs.thickness : 1.0)
+    ),
     thicknessVertical: Boolean(safeBs.thicknessVertical),
     customTipAngle: safeBs.customTipAngle ?? 0,
     customTipAngleDynamics: safeBs.customTipAngleDynamics ?? 'none',
@@ -1397,20 +1905,8 @@ export async function buildNativeBrushConfigPayload(
           chargePerPressure: safeBs.naturalPaint.chargePerPressure ?? 0.5,
           dryBrush: safeBs.naturalPaint.dryBrush ?? 0.0,
           granulation: safeBs.naturalPaint.granulation ?? 0.0,
-          penetrationCurve:
-            typeof safeBs.naturalPaint.penetrationCurve === 'number' &&
-            Number.isFinite(safeBs.naturalPaint.penetrationCurve)
-              ? safeBs.naturalPaint.penetrationCurve
-              : Array.isArray(safeBs.naturalPaint.penetrationCurve) &&
-                  safeBs.naturalPaint.penetrationCurve.length > 0
-                ? (() => {
-                    const pts = safeBs.naturalPaint.penetrationCurve as [number, number][];
-                    const mid = pts[Math.floor(pts.length / 2)];
-                    const my = Array.isArray(mid) && typeof mid[1] === 'number' ? mid[1] : 0.5;
-                    const clampedY = Math.max(0.05, Math.min(0.95, my));
-                    return Math.max(0.25, Math.min(4.0, Math.log(clampedY) / Math.log(0.5)));
-                  })()
-                : 1.0,
+          penetrationCurve: fitPenetrationCurveExponent(safeBs.naturalPaint.penetrationCurve),
+          penetrationCurvePoints: sanitizeOptionalCurveForNative(safeBs.naturalPaint.penetrationCurve),
         }
       : null,
     impasto: safeBs.impasto
@@ -1454,7 +1950,94 @@ export async function syncNativeFullBrushConfig(
 }
 
 export function setNativePolicy(policy: NativeInteractionPolicy): Promise<void> {
-  return invokeFireAndForget('native_engine_set_policy', { policy });
+  const modifierKeys = policy.modifierKeys
+    ? extractNativeModifierKeyBindings(policy.modifierKeys)
+    : undefined;
+  const payload: NativeInteractionPolicy = modifierKeys
+    ? { ...policy, modifierKeys }
+    : { ...policy };
+  return invokeFireAndForget('native_engine_set_policy', { policy: payload });
+}
+
+export async function isNativeStrokeActive(): Promise<boolean> {
+  if (!cachedNativeActive || !isTauriDesktopRuntime()) return false;
+  try {
+    return Boolean(await invokeNative<boolean>('native_engine_is_stroke_active'));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Synchronously flushes (or cancels) any active native DX12 stroke on the engine thread via
+ * Wave 2B's `EngineCommand::BarrierFlushOrCancelStroke` (`native_flush_active_stroke`).
+ */
+export async function flushNativeActiveStroke(commit: boolean = true): Promise<void> {
+  if (!cachedNativeActive || !isTauriDesktopRuntime()) return;
+  try {
+    await invokeNative<void>('native_flush_active_stroke', { commit: Boolean(commit) });
+  } catch {
+    // Ignore transient IPC errors during window teardown
+  }
+}
+
+/**
+ * Sets or clears the document-space native Symmetry Ruler in `ink-engine` (`native_set_symmetry_ruler`).
+ * Expects `centerX` / `centerY` in document pixels (see `toDocSpaceSymmetryRuler`).
+ */
+export function setNativeSymmetryRuler(config: NativeSymmetryRulerConfig | null): Promise<void> {
+  if (!config) {
+    return invokeFireAndForget('native_set_symmetry_ruler', { config: null });
+  }
+  const mode: NativeSymmetryMode = VALID_SYMMETRY_MODES.has(config.mode) ? config.mode : 'off';
+  const payload: NativeSymmetryRulerConfig = {
+    enabled: Boolean(config.enabled),
+    visible: config.visible !== false,
+    mode,
+    centerX: Number.isFinite(config.centerX) ? config.centerX : 0,
+    centerY: Number.isFinite(config.centerY) ? config.centerY : 0,
+    angleDeg: Number.isFinite(config.angleDeg) ? Math.max(-360, Math.min(360, config.angleDeg)) : 0,
+    radialCount: Number.isFinite(config.radialCount)
+      ? Math.max(2, Math.min(16, Math.round(config.radialCount)))
+      : 6,
+  };
+  return invokeFireAndForget('native_set_symmetry_ruler', { config: payload });
+}
+
+/**
+ * Switches `ink-engine`'s stroke stabilizer between classic CSP 3-stage exponential smoothing
+ * (`weighted-ema`) and Pull-String ("Lazy Mouse") fixed-radius deadzone (`pull-string`).
+ */
+export function setNativeStabilizerMode(
+  mode: NativeStabilizerMode,
+  pullStringRadiusPx: number
+): Promise<void> {
+  const safe = sanitizeStabilizerModeConfig({ mode, pullStringRadiusPx });
+  return invokeFireAndForget('native_set_stabilizer_mode', {
+    mode: safe.mode,
+    pullStringRadiusPx: safe.pullStringRadiusPx,
+  });
+}
+
+/**
+ * Configures GPU pro cursor overlays (center dot, precision crosshair, direction tick).
+ */
+export function setNativeCursorProOptions(options: NativeCursorProOptions): Promise<void> {
+  const safe = sanitizeCursorProOptions(options);
+  return invokeFireAndForget('native_set_cursor_pro_options', { options: safe });
+}
+
+/**
+ * Native stroke barrier invoked before history mutations (`undo` / `redo` / `jumpHistory`).
+ * Uses Wave 2B's engine-thread `native_flush_active_stroke` barrier so any active DX12 stroke
+ * commits (or cancels when `commitOrTimeout === false`) cleanly before `documents.write()` runs.
+ */
+export async function ensureNativeStrokeFlushedBeforeHistory(
+  commitOrTimeout: boolean | number = true
+): Promise<void> {
+  if (!cachedNativeActive || !isTauriDesktopRuntime()) return;
+  const commit = typeof commitOrTimeout === 'boolean' ? commitOrTimeout : true;
+  await flushNativeActiveStroke(commit);
 }
 
 export function clearNativeCanvas(): Promise<void> {
@@ -1837,7 +2420,7 @@ export async function resizeNativeCanvas(params: {
 
 /**
  * Raw binary IPC ingestion of a dirty rectangle (RGBA8 or 8-bit mask) into Rust's sparse
- * tile grid — used when UI-edited layers (text, speech balloons, 3D bakes, image paste) commit.
+ * tile grid — used when UI-edited layers (text, 3D bakes, image paste) commit.
  */
 export async function ingestNativeDirtyRect(params: {
   docId: string;
@@ -2116,6 +2699,14 @@ export function subscribeNativeStrokeCommitted(
 
 export function subscribeNativeViewportInvalidated(cb: () => void): () => void {
   return subscribeTauriEvent<unknown>(EVENT_VIEWPORT_INVALIDATED, () => cb());
+}
+
+/**
+ * Fires after DX12 device-lost recovery recreates `GpuRenderer` / `TipTextureCache` empty
+ * so JS clears `uploadedBrushTextureHashes` and re-uploads active brush/paper textures.
+ */
+export function subscribeNativeDeviceRecovered(cb: () => void): () => void {
+  return subscribeTauriEvent<unknown>(EVENT_DEVICE_RECOVERED, () => cb());
 }
 
 // ---------------------------------------------------------------------------
@@ -2595,15 +3186,22 @@ export async function nativePickColor(params: {
   y: number;
   sampleAllLayers?: boolean;
   layerId?: string | null;
+  /** Averaging radius in document pixels: 0 = 1x1 point, 1 = 3x3 average, 2 = 5x5 average, 5 = 11x11 average. */
+  sampleRadius?: number;
   docId?: string | null;
 }): Promise<NativePickedColor | null> {
   if (!isTauriDesktopRuntime()) return null;
+  const radius =
+    typeof params.sampleRadius === 'number' && Number.isFinite(params.sampleRadius)
+      ? Math.max(0, Math.min(16, Math.round(params.sampleRadius)))
+      : 0;
   return invokeNative<NativePickedColor>('native_pick_color', {
     docId: params.docId ?? null,
     x: Math.round(params.x),
     y: Math.round(params.y),
     sampleAllLayers: params.sampleAllLayers ?? true,
     layerId: params.layerId ?? null,
+    sampleRadius: radius,
   });
 }
 

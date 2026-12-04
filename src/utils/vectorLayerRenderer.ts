@@ -1,11 +1,9 @@
 import {
   CanvasDimensions,
   LayerItem,
-  SpeechBalloon,
   TextLayerData,
 } from '../types/editor';
 import { computeMangaTextLayout, renderMangaTextToCanvas } from './mangaTextEngine';
-import { hitTestBalloon, renderSpeechBalloon } from './balloonEngine';
 import { releaseTemporaryCanvas } from './tauriEnv';
 import {
   clearNativeLayer,
@@ -40,16 +38,6 @@ export function renderTextLayerData(
     maxWidth: textData.maxWidth,
     anchorTopLeft: true,
   });
-}
-
-/**
- * Renders non-destructive SpeechBalloon onto a 2D canvas context.
- */
-export function renderBalloonLayerData(
-  ctx: CanvasRenderingContext2D,
-  balloon: SpeechBalloon
-): void {
-  renderSpeechBalloon(ctx, balloon);
 }
 
 /**
@@ -100,13 +88,13 @@ export function hitTestTextLayer(
 }
 
 /**
- * Top-down hit test across all visible non-destructive text & balloon layers.
+ * Top-down hit test across all visible non-destructive text layers.
  */
 export function hitTestEditableVectorLayer(
   layers: LayerItem[],
   pt: { x: number; y: number },
   isLayerVisible: (layer: LayerItem) => boolean,
-  filterType?: 'text' | 'balloon'
+  filterType?: 'text'
 ): LayerItem | null {
   for (const layer of layers) {
     if (!isLayerVisible(layer) || layer.locked) continue;
@@ -114,15 +102,12 @@ export function hitTestEditableVectorLayer(
     if (layer.type === 'text' && layer.textData && hitTestTextLayer(layer.textData, pt)) {
       return layer;
     }
-    if (layer.type === 'balloon' && layer.balloonData && hitTestBalloon(layer.balloonData, pt)) {
-      return layer;
-    }
   }
   return null;
 }
 
 /**
- * Re-renders a non-destructive text or balloon layer from its vector definition into
+ * Re-renders a non-destructive text layer from its vector definition into
  * Rust `ink-engine` tiles via a tight bounding-box scratch canvas (capped to bounded tile chunks;
  * zero full-document backing canvas).
  */
@@ -133,7 +118,7 @@ export function syncVectorObjectLayerToGrid(
   recordHistory: boolean = true
 ): Promise<void> {
   if (typeof document === 'undefined') return Promise.resolve();
-  if (layer.type !== 'text' && layer.type !== 'balloon') return Promise.resolve();
+  if (layer.type !== 'text') return Promise.resolve();
   if (dimensions.width <= 0 || dimensions.height <= 0) return Promise.resolve();
 
   let minX = 0;
@@ -148,31 +133,6 @@ export function syncVectorObjectLayerToGrid(
     minY = Math.max(0, Math.floor(b.y - pad));
     maxX = Math.min(dimensions.width, Math.ceil(b.x + b.width + pad));
     maxY = Math.min(dimensions.height, Math.ceil(b.y + b.height + pad));
-  } else if (layer.type === 'balloon' && layer.balloonData) {
-    const bd = layer.balloonData;
-    const flashExtra =
-      bd.shape === 'jagged-flash' ? Math.max(bd.bounds.width, bd.bounds.height) * 0.25 : 0;
-    const pad = Math.ceil(
-      Math.max(48, (bd.strokeWidth ?? 3) * 4 + (bd.fontSize ?? 24) * 2 + flashExtra)
-    );
-    let bx0 = bd.bounds.x;
-    let by0 = bd.bounds.y;
-    let bx1 = bd.bounds.x + bd.bounds.width;
-    let by1 = bd.bounds.y + bd.bounds.height;
-    if (bd.tail) {
-      const pts = [bd.tail.start, bd.tail.control1, bd.tail.control2, bd.tail.tip];
-      for (const p of pts) {
-        if (!p) continue;
-        bx0 = Math.min(bx0, p.x);
-        by0 = Math.min(by0, p.y);
-        bx1 = Math.max(bx1, p.x);
-        by1 = Math.max(by1, p.y);
-      }
-    }
-    minX = Math.max(0, Math.floor(bx0 - pad));
-    minY = Math.max(0, Math.floor(by0 - pad));
-    maxX = Math.min(dimensions.width, Math.ceil(bx1 + pad));
-    maxY = Math.min(dimensions.height, Math.ceil(by1 + pad));
   }
 
   const rw = maxX - minX;
@@ -207,8 +167,6 @@ export function syncVectorObjectLayerToGrid(
       ctx.translate(-cx, -cy);
       if (layer.type === 'text' && layer.textData) {
         renderTextLayerData(ctx, layer.textData);
-      } else if (layer.type === 'balloon' && layer.balloonData) {
-        renderBalloonLayerData(ctx, layer.balloonData);
       }
       ctx.restore();
       const imgData = ctx.getImageData(0, 0, cw, ch);
@@ -233,7 +191,7 @@ export function syncVectorObjectLayerToGrid(
         bytes: c.bytes,
         recordHistory: recordHistory && i === chunks.length - 1,
         actionType: layer.type,
-        label: layer.type === 'balloon' ? 'Edit Speech Balloon' : 'Edit Text Layer',
+        label: 'Edit Text Layer',
       });
     }
     await requestNativeThumbnails(nativeDocId, [layer.id]);

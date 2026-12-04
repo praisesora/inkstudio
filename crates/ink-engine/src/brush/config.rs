@@ -4,7 +4,7 @@
 //! `CspBrushCombineMode` (all 32), `CspAngleDynamicsMode` (all 7), `CspSubTipOrder` (all 6),
 //! `CspTipFlipMode` (all 3), `DualBrushCompositeMode` (all 12), and `NativeBrushConfig`.
 
-use crate::stroke::CspTaperSettings;
+use crate::stroke::{CspTaperSettings, StabilizerMode};
 use crate::types::BrushParams;
 use serde::{Deserialize, Serialize};
 
@@ -25,6 +25,8 @@ pub struct CspSensorConfig {
     pub tilt_min: f32,
     #[serde(default = "default_tilt_max")]
     pub tilt_max: f32,
+    #[serde(default, alias = "invertTilt")]
+    pub tilt_invert: bool,
     #[serde(default)]
     pub tilt_curve: Option<Vec<[f32; 2]>>,
 
@@ -32,7 +34,7 @@ pub struct CspSensorConfig {
     pub use_velocity: bool,
     #[serde(default)]
     pub velocity_min: f32,
-    #[serde(default)]
+    #[serde(default, alias = "invertVelocity")]
     pub velocity_invert: bool,
     #[serde(default)]
     pub velocity_curve: Option<Vec<[f32; 2]>>,
@@ -48,7 +50,7 @@ pub struct CspSensorConfig {
     pub distance_min: f32,
     #[serde(default = "default_distance_max")]
     pub distance_max_px: f32,
-    #[serde(default)]
+    #[serde(default, alias = "invertDistance")]
     pub distance_invert: bool,
 }
 
@@ -69,6 +71,7 @@ impl Default for CspSensorConfig {
             use_tilt: false,
             tilt_min: 0.0,
             tilt_max: default_tilt_max(),
+            tilt_invert: false,
             tilt_curve: None,
             use_velocity: false,
             velocity_min: 0.0,
@@ -535,7 +538,7 @@ impl NaturalMixingMode {
 }
 
 /// Real-time paint physics, pickup, depletion, dry-brush & granulation (`NaturalPaintSettings`).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NaturalPaintSettings {
     #[serde(default)]
@@ -573,6 +576,9 @@ pub struct NaturalPaintSettings {
     /// Surface heightfield penetration curve exponent (`0.3..=3.0`).
     #[serde(default = "default_one")]
     pub penetration_curve: f32,
+    /// Optional custom surface heightfield penetration spline control points (`[[x, y], ...]`).
+    #[serde(default)]
+    pub penetration_curve_points: Option<Vec<[f32; 2]>>,
 }
 
 fn default_pigment_strength() -> f32 {
@@ -609,6 +615,7 @@ impl Default for NaturalPaintSettings {
             dry_brush: 0.0,
             granulation: 0.0,
             penetration_curve: 1.0,
+            penetration_curve_points: None,
         }
     }
 }
@@ -688,11 +695,11 @@ pub enum RibbonRepeatMode {
 pub struct CspDualBrushConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
-    #[serde(default)]
+    #[serde(default, alias = "compositeMode")]
     pub combine_mode: DualBrushCompositeMode,
     #[serde(default = "default_dual_size")]
     pub size: f32,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", alias = "linkSizeWithMain")]
     pub link_size: bool,
     #[serde(default = "default_one")]
     pub size_ratio: f32,
@@ -719,6 +726,8 @@ pub struct CspDualBrushConfig {
     #[serde(default)]
     pub adjust_density_by_gap: bool,
     #[serde(default)]
+    pub scatter: f32,
+    #[serde(default)]
     pub sub_tip_order: CspSubTipOrder,
     /// Content hash or built-in procedural tip key (`"tip:..."` / `"pro:..."` / sha/fnv hash).
     #[serde(default)]
@@ -731,6 +740,12 @@ pub struct CspDualBrushConfig {
     pub density_sensor: Option<CspSensorConfig>,
     #[serde(default)]
     pub thickness_sensor: Option<CspSensorConfig>,
+    #[serde(default)]
+    pub angle_sensor: Option<CspSensorConfig>,
+    #[serde(default)]
+    pub interval_sensor: Option<CspSensorConfig>,
+    #[serde(default)]
+    pub opacity_sensor: Option<CspSensorConfig>,
     #[serde(default)]
     pub dynamics: Option<BrushDynamics>,
     #[serde(default)]
@@ -773,12 +788,16 @@ impl Default for CspDualBrushConfig {
             flip_v: CspTipFlipMode::None,
             density: 1.0,
             adjust_density_by_gap: false,
+            scatter: 0.0,
             sub_tip_order: CspSubTipOrder::Sequential,
             tip_key: None,
             sub_tip_keys: Vec::new(),
             size_sensor: None,
             density_sensor: None,
             thickness_sensor: None,
+            angle_sensor: None,
+            interval_sensor: None,
+            opacity_sensor: None,
             dynamics: None,
             spray: None,
             is_ribbon: false,
@@ -819,6 +838,12 @@ pub struct NativeBrushConfig {
     pub spacing: f32,
     #[serde(default)]
     pub stabilization: f32,
+    /// Optional stabilizer mode (`weighted-ema` default, or `pull-string` "Lazy Mouse").
+    #[serde(default)]
+    pub stabilizer_mode: StabilizerMode,
+    /// Optional explicit Pull-String ("Lazy Mouse") radius in screen pixels (`0` = derive from `stabilization`).
+    #[serde(default)]
+    pub pull_string_radius: f32,
     #[serde(default)]
     pub sharp_corners: bool,
     #[serde(default)]
@@ -835,6 +860,19 @@ pub struct NativeBrushConfig {
     pub pressure_curve_gamma: f32,
     #[serde(default)]
     pub pressure_curve: Option<Vec<[f32; 2]>>,
+    /// Per-pen 1-Euro pressure jitter smoothing (`0.0..=1.0`, default `0.35`).
+    #[serde(default = "default_pressure_smoothing")]
+    pub pressure_smoothing: f32,
+    /// Per-pen light-pressure activation threshold / deadzone (`0.0..=0.95`, default `0.0`).
+    #[serde(default)]
+    pub pressure_input_min: f32,
+    /// Per-pen full-pressure saturation ceiling (`0.05..=1.0`, default `1.0`).
+    #[serde(default = "default_one")]
+    pub pressure_input_max: f32,
+    /// When `true`, bypass the app-wide Global Pen Pressure Curve and map raw stylus pressure
+    /// directly through this pen's own sensitivity settings.
+    #[serde(default)]
+    pub ignore_global_pressure_curve: bool,
 
     // Eraser & transparent ink
     #[serde(default)]
@@ -905,11 +943,11 @@ pub struct NativeBrushConfig {
     pub paper_texture_brightness: f32,
     #[serde(default)]
     pub paper_texture_contrast: f32,
-    #[serde(default)]
+    #[serde(default, alias = "paperTextureInverted")]
     pub paper_texture_invert: bool,
     #[serde(default = "default_true")]
     pub paper_texture_apply_each_plot: bool,
-    #[serde(default)]
+    #[serde(default, alias = "paperTextureEmphasizeDensity")]
     pub emphasize_density: bool,
 
     // Watercolor Wet Edge
@@ -933,6 +971,8 @@ pub struct NativeBrushConfig {
     pub thickness_sensor: Option<CspSensorConfig>,
     #[serde(default)]
     pub interval_sensor: Option<CspSensorConfig>,
+    #[serde(default)]
+    pub angle_sensor: Option<CspSensorConfig>,
     #[serde(default)]
     pub texture_density_sensor: Option<CspSensorConfig>,
 
@@ -997,6 +1037,10 @@ pub struct NativeBrushConfig {
     pub natural_paint: Option<NaturalPaintSettings>,
     #[serde(default)]
     pub impasto: Option<ImpastoSettings>,
+    /// Internal marker set by `build_secondary_brush_config`:
+    /// `(primary_base_size, dual_link_size, dual_has_own_size_sensor)`.
+    #[serde(skip)]
+    pub(crate) secondary_size_mode: Option<(f32, bool, bool)>,
 }
 
 fn default_paint_amount() -> f32 {
@@ -1024,6 +1068,9 @@ fn default_aa() -> u8 {
 fn default_wet_radius() -> f32 {
     3.0
 }
+fn default_pressure_smoothing() -> f32 {
+    0.35
+}
 
 impl Default for NativeBrushConfig {
     fn default() -> Self {
@@ -1040,6 +1087,8 @@ impl Default for NativeBrushConfig {
             anti_alias: 2,
             spacing: 0.1,
             stabilization: 0.0,
+            stabilizer_mode: StabilizerMode::WeightedEma,
+            pull_string_radius: 0.0,
             sharp_corners: false,
             post_correction: 0,
             smoothing: true,
@@ -1048,6 +1097,10 @@ impl Default for NativeBrushConfig {
             tilt_scale: 1.0,
             pressure_curve_gamma: 1.0,
             pressure_curve: None,
+            pressure_smoothing: default_pressure_smoothing(),
+            pressure_input_min: 0.0,
+            pressure_input_max: 1.0,
+            ignore_global_pressure_curve: false,
             is_eraser: false,
             is_transparent_ink: false,
             is_bg_eraser: false,
@@ -1090,6 +1143,7 @@ impl Default for NativeBrushConfig {
             density_sensor: None,
             thickness_sensor: None,
             interval_sensor: None,
+            angle_sensor: None,
             texture_density_sensor: None,
             dynamics: BrushDynamics::default(),
             spray: None,
@@ -1120,6 +1174,7 @@ impl Default for NativeBrushConfig {
             bristle: None,
             natural_paint: None,
             impasto: None,
+            secondary_size_mode: None,
         }
     }
 }
@@ -1157,6 +1212,21 @@ impl NativeBrushConfig {
         self.texture_density.max(self.grain).clamp(0.0, 1.0)
     }
 
+    /// Resolves this pen's effective pressure curve points (`pressure_curve` preferred, falling
+    /// back to `size_sensor.pressure_curve` when present with >= 2 points).
+    #[inline]
+    pub fn effective_pressure_curve(&self) -> Option<&[[f32; 2]]> {
+        if let Some(ref pts) = self.pressure_curve {
+            if pts.len() >= 2 {
+                return Some(pts.as_slice());
+            }
+        }
+        self.size_sensor
+            .as_ref()
+            .and_then(|s| s.pressure_curve.as_deref())
+            .filter(|pts| pts.len() >= 2)
+    }
+
     /// True if Dual Brush secondary pass is active.
     #[inline]
     pub fn is_dual_brush_active(&self) -> bool {
@@ -1186,7 +1256,7 @@ impl NativeBrushConfig {
         matches!(
             self.render_mode,
             BrushRenderMode::BristleRibbon | BrushRenderMode::BristleHybrid
-        ) || self.natural_paint.is_some_and(|n| n.enabled)
+        ) || self.natural_paint.as_ref().is_some_and(|n| n.enabled)
             || self.impasto.is_some_and(|i| i.enabled)
     }
 
@@ -1255,7 +1325,7 @@ impl NativeBrushConfig {
     /// Effective pigment mixing strength (`0..=1`) honoring both `perceptual_mixing` and `natural_paint.pigment_mixing_strength`.
     #[inline]
     pub fn effective_pigment_strength(&self) -> f32 {
-        if let Some(np) = self.natural_paint {
+        if let Some(ref np) = self.natural_paint {
             if np.enabled {
                 return if self.perceptual_mixing || np.pigment_mixing_strength > 0.0 {
                     np.pigment_mixing_strength.clamp(0.0, 1.0)
@@ -1282,9 +1352,16 @@ impl NativeBrushConfig {
         } else {
             dual.size.clamp(0.5, 2000.0)
         };
+        let mut dyn_cfg = dual.dynamics.clone().unwrap_or_default();
+        if dyn_cfg.scatter <= 0.0001 && dual.scatter > 0.0001 {
+            dyn_cfg.scatter = dual.scatter;
+        }
+        let has_own_size_sensor = dual.size_sensor.is_some();
         Some(NativeBrushConfig {
-            fg_color: [1.0, 1.0, 1.0],
-            bg_color: [0.0, 0.0, 0.0],
+            // Preserve primary foreground/background RGB so Screen/Lighten/Normal additive dual
+            // modes paint with the active brush color instead of a pure-white halo!
+            fg_color: self.fg_color,
+            bg_color: self.bg_color,
             size: sec_size,
             min_size_factor: self.min_size_factor,
             opacity: 1.0,
@@ -1295,6 +1372,8 @@ impl NativeBrushConfig {
             anti_alias: self.anti_alias,
             spacing: dual.spacing.clamp(0.02, 4.0),
             stabilization: self.stabilization,
+            stabilizer_mode: self.stabilizer_mode,
+            pull_string_radius: self.pull_string_radius,
             sharp_corners: self.sharp_corners,
             post_correction: 0,
             smoothing: self.smoothing,
@@ -1303,6 +1382,10 @@ impl NativeBrushConfig {
             tilt_scale: self.tilt_scale,
             pressure_curve_gamma: self.pressure_curve_gamma,
             pressure_curve: self.pressure_curve.clone(),
+            pressure_smoothing: self.pressure_smoothing,
+            pressure_input_min: self.pressure_input_min,
+            pressure_input_max: self.pressure_input_max,
+            ignore_global_pressure_curve: self.ignore_global_pressure_curve,
             is_eraser: false,
             is_transparent_ink: false,
             is_bg_eraser: false,
@@ -1312,7 +1395,7 @@ impl NativeBrushConfig {
             sub_tip_order: dual.sub_tip_order,
             is_color_tip: false,
             is_dual_tone_tip: false,
-            thickness: dual.thickness.clamp(0.1, 1.0),
+            thickness: dual.thickness.clamp(0.05, 20.0),
             thickness_vertical: dual.thickness_vertical,
             custom_tip_angle: dual.angle,
             custom_tip_angle_dynamics: dual.angle_dynamics,
@@ -1327,18 +1410,20 @@ impl NativeBrushConfig {
             texture_density: 0.0,
             wet_edge: 0.0,
             size_sensor: dual.size_sensor.clone().or_else(|| self.size_sensor.clone()),
-            opacity_sensor: None,
+            opacity_sensor: dual.opacity_sensor.clone(),
             density_sensor: dual.density_sensor.clone(),
             thickness_sensor: dual.thickness_sensor.clone(),
-            interval_sensor: None,
+            interval_sensor: dual.interval_sensor.clone(),
+            angle_sensor: dual.angle_sensor.clone(),
             texture_density_sensor: None,
-            dynamics: dual.dynamics.clone().unwrap_or_default(),
+            dynamics: dyn_cfg,
             spray: dual.spray.clone(),
             taper: self.taper.clone(),
             dual_brush: false,
             dual_brush_config: None,
             is_ribbon: dual.is_ribbon,
             ribbon_repeat_mode: dual.ribbon_repeat_mode,
+            secondary_size_mode: Some((self.size.max(0.25), dual.link_size, has_own_size_sensor)),
             ..Default::default()
         })
     }
