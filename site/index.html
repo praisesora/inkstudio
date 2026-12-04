@@ -4,653 +4,402 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://api.github.com; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'">
-  <title>Ink Studio: Free Painting, Comics, and Shared Canvas App</title>
-  <meta name="description" content="A free desktop app for painting, sketching, comics, and drawing with friends. Real paint color mixing, Clip Studio brush import, 3D color sphere, perspective guides, and live shared canvases.">
-  <meta name="theme-color" content="#11100f">
+  <title>Ink Studio: free painting and comics app</title>
+  <meta name="description" content="Ink Studio is a free, open-source painting and comics app. Paint that mixes like real paint, Clip Studio brush import, and a shared canvas for drawing with friends.">
+  <meta name="theme-color" content="#0b0c0a">
 
   <!-- Open Graph / Social Preview -->
   <meta property="og:site_name" content="Ink Studio">
-  <meta property="og:title" content="Ink Studio: Free Painting, Comics, and Shared Canvas App">
-  <meta property="og:description" content="A free, open-source painting and comics app made by an artist. Mix colors like real paint, import Clip Studio brushes, or share a room code to draw together live.">
+  <meta property="og:title" content="Ink Studio: free painting and comics app">
+  <meta property="og:description" content="A free, open-source painting and comics app. Paint that mixes like real paint, Clip Studio brush import, and a shared canvas for drawing with friends.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://praisesora.github.io/inkstudio/">
   <meta property="og:image" content="https://praisesora.github.io/inkstudio/assets/og-preview.jpg">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="Ink Studio desktop painting app showcasing an oil portrait painted on canvas">
+  <meta property="og:image:alt" content="Ink Studio desktop painting app with an oil portrait on the canvas">
 
   <!-- Twitter / X / Bluesky Card -->
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:site" content="@inkstudio_app">
-  <meta name="twitter:title" content="Ink Studio: Free Painting, Comics, and Shared Canvas App">
-  <meta name="twitter:description" content="Free desktop painting, comics, and live shared canvas app. No subscriptions, no login, no generative AI.">
+  <meta name="twitter:title" content="Ink Studio: free painting and comics app">
+  <meta name="twitter:description" content="Free, open-source painting and comics app. No subscription, no account, no AI image generation.">
   <meta name="twitter:image" content="https://praisesora.github.io/inkstudio/assets/og-preview.jpg">
 
   <link rel="icon" href="./assets/favicon.ico" sizes="any">
   <link rel="icon" type="image/png" href="./assets/app-icon.png">
-  <link rel="stylesheet" href="./styles.css">
-  <script src="./app.js" defer></script>
+  <link rel="stylesheet" href="./styles.css?v=2.0.0">
+  <script src="./app.js?v=2.0.0" defer></script>
 </head>
 <body>
-  <header class="site-header" role="banner">
-    <div class="header-inner">
-      <a href="#top" class="brand" aria-label="Ink Studio Home">
-        <img src="./assets/app-icon.png" alt="" width="24" height="24" class="brand-icon">
-        <span class="brand-name">Ink Studio</span>
-      </a>
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a href="#top" class="wordmark" aria-label="Ink Studio home">Ink Studio</a>
 
-      <nav class="nav-links" aria-label="Primary">
-        <a href="#workspaces">Workspaces</a>
-        <a href="#brushes">Brushes</a>
-        <a href="#features">Tools</a>
-        <a href="#formats">Files &amp; Keys</a>
-        <a href="#releases">Updates</a>
+      <nav class="nav" aria-label="Primary">
+        <a href="#app">The app</a>
+        <a href="#new">What's new</a>
+        <a href="#tools">Tools</a>
+        <a href="#download">Download</a>
       </nav>
 
-      <div class="header-actions">
-        <a href="https://discord.gg/37dYhgBePe" target="_blank" rel="noopener noreferrer" class="header-link hide-sm" title="Join Discord community">Discord</a>
-        <a href="https://x.com/inkstudio_app" target="_blank" rel="noopener noreferrer" class="header-link hide-sm" title="Follow @inkstudio_app on X (Twitter)">X</a>
-        <a href="https://github.com/praisesora/inkstudio" target="_blank" rel="noopener noreferrer" class="header-link hide-sm" title="Source code on GitHub">GitHub</a>
-        <a href="#download" id="header-download-btn" class="btn btn-paper btn-sm">Download</a>
+      <div class="header-end">
+        <a href="https://discord.gg/37dYhgBePe" target="_blank" rel="noopener noreferrer" class="hide-sm">Discord</a>
+        <a href="https://github.com/praisesora/inkstudio" target="_blank" rel="noopener noreferrer" class="hide-sm">GitHub</a>
+        <a href="#download" class="btn btn-sm">Download</a>
       </div>
     </div>
   </header>
 
   <main id="top">
-    <!-- Full-Bleed Artwork Hero -->
+    <!-- Hero -->
     <section class="hero" aria-label="Introduction">
-      <div class="hero-backdrop" aria-hidden="true">
-        <img
-          src="./assets/gallery/meri-oil-portrait.webp"
-          alt=""
-          width="1600"
-          height="1178"
-          decoding="async"
-          fetchpriority="high"
-        >
-        <div class="hero-scrim"></div>
-      </div>
+      <img
+        class="hero-art"
+        src="./assets/gallery/meri-oil-portrait.webp"
+        alt=""
+        width="1600"
+        height="1178"
+        decoding="async"
+        fetchpriority="high"
+      >
 
-      <div class="hero-inner">
-        <div class="hero-content">
-          <div class="hero-kicker">
-            <span>Free, open-source painting studio</span>
-            <span id="hero-release-pill" class="hero-version">GPL-3.0</span>
-          </div>
+      <div class="wrap hero-inner">
+        <h1 class="hero-title">Ink Studio <span class="hero-ver">2.0</span></h1>
+        <p class="hero-lead">
+          A free painting and comics app. Paint that mixes like real paint,
+          your Clip Studio brushes, and a shared canvas for drawing with friends.
+        </p>
 
-          <h1>Paint with real <em>pigment</em>, ink comics, and draw together</h1>
-
-          <p class="hero-lead">
-            Mix oil and watercolor on canvas without muddy gray blends, bring over your
-            Clip Studio brushes, or open a shared room so friends can sketch right beside you.
-          </p>
-
-          <p class="hero-sub">
-            Built by an artist to feel responsive and stay out of the way. Free forever under GPL-3.0, with no subscriptions, no account, and no generative AI.
-          </p>
-
-          <div class="hero-cta">
-            <div class="cta-row">
-              <a id="primary-download-btn" href="https://github.com/praisesora/inkstudio/releases/latest" class="btn btn-accent btn-lg">
-                <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-                  <polyline points="7 10 12 15 17 10"/>
-                  <line x1="12" y1="15" x2="12" y2="3"/>
-                </svg>
-                <span id="primary-download-label">Download Latest</span>
-              </a>
-              <a href="#workspaces" class="btn btn-subtle btn-lg">Look inside the app</a>
-            </div>
-            <p id="primary-download-meta" class="cta-meta">Windows installer ready, macOS and Linux build from source, opens .psd, .clip, and .sut</p>
-          </div>
+        <div class="hero-actions">
+          <a id="primary-download-btn" href="https://github.com/praisesora/inkstudio/releases/latest" class="btn btn-lg">
+            <span id="primary-download-label">Download</span>
+          </a>
+          <a href="#new" class="btn btn-lg btn-ghost">What's new in 2.0</a>
         </div>
+        <p id="primary-download-meta" class="hero-meta">Windows installer. macOS and Linux can be built from source.</p>
+
+        <dl class="hero-facts">
+          <div><dt>Latest</dt><dd id="hero-release-pill">GPL-3.0</dd></div>
+          <div><dt>Price</dt><dd>Free, open source</dd></div>
+          <div><dt>Account</dt><dd>Not needed</dd></div>
+          <div><dt>AI generation</dt><dd>None</dd></div>
+        </dl>
       </div>
     </section>
 
-    <!-- Band 1: Full App Workspace Tour -->
-    <section id="workspaces" class="band band-grid">
-      <div class="container">
-        <div class="section-intro-split">
-          <h2>Inside the <em>workspace</em></h2>
+    <!-- The app -->
+    <section id="app" class="section">
+      <div class="wrap">
+        <div class="section-head">
+          <h2>The app</h2>
           <p>
-            Pick a look from dark charcoal and warm sepia to daylight paper, switch between Photoshop,
-            Clip Studio, or distraction-free Focus Mode layouts, and tune surfaces, chrome, and accents live.
-            Click any screenshot to view it full size.
+            Six built-in looks, from dark graphite to daylight paper. Panels can follow a Photoshop
+            or Clip Studio layout, or disappear completely with <kbd>Tab</kbd>.
           </p>
         </div>
 
-        <div class="tour-shell">
-          <div class="tour-tabs" role="tablist" aria-label="Ink Studio workspace and theme screenshots">
-            <button
-              type="button"
-              class="tour-tab active"
-              role="tab"
-              aria-selected="true"
+        <div class="tour">
+          <div class="tour-tabs" role="tablist" aria-label="Workspace screenshots">
+            <button type="button" class="tour-tab active" role="tab" aria-selected="true"
               data-src="./assets/gallery/app-workspace-graphite.webp"
-              data-alt="Ink Studio Graphite Atelier dark workspace with an oil portrait and Loaded Impasto Oil brush selected"
-              data-caption="Graphite Atelier dark studio with Default Illustration panels, brush stroke previews, pigment mixing, and layers."
-            >Graphite Atelier</button>
-            <button
-              type="button"
-              class="tour-tab"
-              role="tab"
-              aria-selected="false"
+              data-alt="Ink Studio Graphite Atelier dark workspace with an oil portrait on the canvas"
+              data-caption="Graphite Atelier. The default dark workspace.">Graphite</button>
+            <button type="button" class="tour-tab" role="tab" aria-selected="false"
               data-src="./assets/gallery/app-workspace-light.webp"
-              data-alt="Ink Studio Warm Paper Light theme with floating Islands chrome, Matcha Celadon accent, and Photoshop Studio layout"
-              data-caption="Warm Paper Light theme with rounded Islands chrome, Matcha accent, top Tool Options Bar, and Photoshop Studio layout."
-            >Warm Paper Light</button>
-            <button
-              type="button"
-              class="tour-tab"
-              role="tab"
-              aria-selected="false"
-              data-src="./assets/gallery/app-appearance-studio.webp"
-              data-alt="Ink Studio live Appearance Studio drawer showing six look presets, OKLCH surface sliders, and pigment accent swatches"
-              data-caption="Live Appearance Studio lets you switch between six calibrated themes and dial brightness, contrast, warmth, and accents in real time."
-            >Appearance Studio</button>
-            <button
-              type="button"
-              class="tour-tab"
-              role="tab"
-              aria-selected="false"
+              data-alt="Ink Studio Warm Paper Light theme with Photoshop-style layout"
+              data-caption="Warm Paper Light with the Photoshop-style layout.">Warm Paper</button>
+            <button type="button" class="tour-tab" role="tab" aria-selected="false"
               data-src="./assets/gallery/app-workspace-sepia.webp"
-              data-alt="Ink Studio Sumi Sepia dark theme with Yellow Ochre accent, Islands chrome, and Clip Studio layout over a chiaroscuro portrait"
-              data-caption="Sumi Sepia warm ink-stone atelier with Yellow Ochre accent, Islands cards, and Clip Studio panel layout."
-            >Sumi Sepia</button>
-            <button
-              type="button"
-              class="tour-tab"
-              role="tab"
-              aria-selected="false"
-              data-src="./assets/gallery/app-focus-mode.webp"
-              data-alt="Ink Studio Focus Mode Atelier HUD on Obsidian OLED with floating Brush Sliders, Color Wheel, and Quick Action Dock over an oil portrait"
-              data-caption="Focus Mode (Tab) on Obsidian OLED clears every docked panel and floats compact Brush Sliders, Color Wheel, and Quick Actions."
-            >Focus Mode</button>
-            <button
-              type="button"
-              class="tour-tab"
-              role="tab"
-              aria-selected="false"
+              data-alt="Ink Studio Sumi Sepia dark theme with Clip Studio-style layout"
+              data-caption="Sumi Sepia with the Clip Studio-style layout.">Sumi Sepia</button>
+            <button type="button" class="tour-tab" role="tab" aria-selected="false"
               data-src="./assets/gallery/app-workspace-neutral18.webp"
-              data-alt="Ink Studio Studio Neutral 18% mid-grey theme with Vermilion Seal accent and Split Color and B/W Navigator over a crimson portrait"
-              data-caption="Studio Neutral 18% mid-grey surround with Vermilion accent and live Split Color / B&amp;W Navigator for unbiased value judgment."
-            >Neutral 18%</button>
+              data-alt="Ink Studio Neutral 18% mid-grey theme with split color and black and white navigator"
+              data-caption="Neutral 18% grey, for judging color without a dark or bright surround.">Neutral 18%</button>
+            <button type="button" class="tour-tab" role="tab" aria-selected="false"
+              data-src="./assets/gallery/app-focus-mode.webp"
+              data-alt="Ink Studio Focus Mode with floating brush sliders and color wheel"
+              data-caption="Focus Mode. Panels hide, a few small controls float over the canvas.">Focus Mode</button>
+            <button type="button" class="tour-tab" role="tab" aria-selected="false"
+              data-src="./assets/gallery/app-appearance-studio.webp"
+              data-alt="Ink Studio Appearance Studio drawer with theme presets and color sliders"
+              data-caption="Appearance Studio. Change brightness, contrast, warmth and accent color live.">Appearance</button>
           </div>
 
           <figure class="tour-frame">
-            <button type="button" class="tour-zoom" id="tour-zoom-btn" aria-label="Inspect screenshot full size">
+            <button type="button" class="tour-zoom" id="tour-zoom-btn" aria-label="Open screenshot full size">
               <img
                 id="tour-img"
                 src="./assets/gallery/app-workspace-graphite.webp"
-                alt="Ink Studio Graphite Atelier dark workspace with an oil portrait and Loaded Impasto Oil brush selected"
+                alt="Ink Studio Graphite Atelier dark workspace with an oil portrait on the canvas"
                 width="1600"
                 height="1000"
                 decoding="async"
               >
             </button>
-            <figcaption class="tour-caption-bar">
-              <span id="tour-caption">Graphite Atelier dark studio with Default Illustration panels, brush stroke previews, pigment mixing, and layers.</span>
-              <span class="tour-hint">Click to zoom</span>
-            </figcaption>
+            <figcaption id="tour-caption" class="caption">Graphite Atelier. The default dark workspace.</figcaption>
           </figure>
         </div>
       </div>
     </section>
 
-    <!-- Band 2: Natural Paint & Brush Studio -->
-    <section id="brushes" class="band">
-      <div class="container">
-        <div class="section-intro-split">
-          <h2>When blue and yellow mix into <em>green</em></h2>
+    <!-- What's new -->
+    <section id="new" class="section section-alt">
+      <div class="wrap split">
+        <div class="split-side">
+          <h2>New in 2.0</h2>
           <p>
-            Standard digital blending averages blue and yellow straight into gray. Ink Studio mixes colors
-            like physical pigment, with bristle drag, canvas tooth, and thick oil ridges that catch directional light.
+            The whole drawing engine was rewritten in Rust and now runs on your graphics card.
+            Same app, same files, a lot faster.
+          </p>
+          <a href="https://github.com/praisesora/inkstudio/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer" class="text-link">Full changelog</a>
+        </div>
+
+        <ul class="news">
+          <li>
+            <h3>Faster everything</h3>
+            <p>The line follows the pen with much less delay. Panning, zooming and rotating stay smooth on 4K and 8K canvases with many layers.</p>
+          </li>
+          <li>
+            <h3>Instant undo</h3>
+            <p>Undo, redo and the eyedropper respond right away, even on big files. Large canvases also use far less memory.</p>
+          </li>
+          <li>
+            <h3>Pressure per brush</h3>
+            <p>A new Pressure tab in Brush Studio. Each brush gets its own curve, start threshold, smoothing, and size, opacity and flow by pressure.</p>
+          </li>
+          <li>
+            <h3>Japanese interface</h3>
+            <p>Menus, panels and dialogs are now available in 日本語. Switch it in Preferences, Appearance.</p>
+          </li>
+          <li>
+            <h3>Four new papers</h3>
+            <p>Sketch Tooth, Sanded Pastel, Portrait Linen and Primed Panel.</p>
+          </li>
+          <li>
+            <h3>A tidier brush set</h3>
+            <p>50 built-in brushes instead of 71. Brushes you already use are switched to the closest new one automatically.</p>
+          </li>
+        </ul>
+      </div>
+    </section>
+
+    <!-- Paint -->
+    <section id="paint" class="section">
+      <div class="wrap">
+        <div class="section-head">
+          <h2>Blue and yellow make green</h2>
+          <p>
+            In most apps, blending blue into yellow gives you grey. Ink Studio mixes color the way
+            pigment does, with bristle marks, paper grain and thick paint that catches the light.
           </p>
         </div>
 
-        <div class="brush-duo">
-          <figure class="shot-card">
-            <button
-              type="button"
-              class="zoom-frame"
+        <div class="pair">
+          <figure class="shot">
+            <button type="button" class="zoom" aria-label="Open Brush Studio screenshot full size"
               data-lightbox-src="./assets/gallery/app-brush-studio.webp"
-              data-lightbox-caption="Brush Studio lets you tweak bristles, grain, wetness, and impasto thickness while testing strokes on a live scratchpad."
-              aria-label="Inspect Brush Studio full size"
-            >
-              <img
-                src="./assets/gallery/app-brush-studio.webp"
-                alt="Ink Studio Brush Studio window showing textured 3D Impasto Bristle Oil strokes mixing blue, yellow into green, and red on a dark scratchpad"
-                width="1261"
-                height="788"
-                loading="lazy"
-                decoding="async"
-              >
+              data-lightbox-caption="Brush Studio with a scratchpad for test strokes.">
+              <img src="./assets/gallery/app-brush-studio.webp"
+                alt="Ink Studio Brush Studio with blue, yellow and red impasto strokes on a dark scratchpad"
+                width="1261" height="788" loading="lazy" decoding="async">
             </button>
-            <figcaption class="shot-caption">
-              <strong>Brush Studio</strong>
-              <span>Adjust bristle shape, canvas grain, wetness, and paint thickness while testing strokes right on the scratchpad.</span>
-            </figcaption>
+            <figcaption class="caption"><strong>Brush Studio.</strong> Change bristles, grain, wetness and paint thickness, and test on a scratchpad.</figcaption>
           </figure>
 
-          <figure class="shot-card">
-            <button
-              type="button"
-              class="zoom-frame pigment-light-mat"
+          <figure class="shot">
+            <button type="button" class="zoom zoom-light" aria-label="Open pigment comparison full size"
               data-lightbox-src="./assets/gallery/pigment-blend.webp"
-              data-lightbox-caption="Side-by-side stroke test inside Ink Studio: standard RGB blending turns gray, while pigment paint mixes blue and yellow into green."
-              aria-label="Inspect pigment comparison full size"
-            >
-              <img
-                src="./assets/gallery/pigment-blend.webp"
-                alt="Comparison of regular blending turning gray versus Ink Studio pigment mixing turning blue and yellow into green"
-                width="1600"
-                height="900"
-                loading="lazy"
-                decoding="async"
-              >
+              data-lightbox-caption="Regular RGB blending on the left, Ink Studio pigment mixing on the right.">
+              <img src="./assets/gallery/pigment-blend.webp"
+                alt="Regular blending turning grey next to Ink Studio pigment mixing turning blue and yellow into green"
+                width="1600" height="900" loading="lazy" decoding="async">
             </button>
-            <figcaption class="shot-caption">
-              <strong>Physical pigment mixing</strong>
-              <span>Regular RGB blending on the left compared with textured impasto and smooth pigment strokes on the right.</span>
-            </figcaption>
+            <figcaption class="caption"><strong>Regular vs. pigment.</strong> Left: normal RGB blending. Right: the same colors in Ink Studio.</figcaption>
           </figure>
         </div>
 
-        <div class="notes-strip">
-          <div class="note-col">
-            <h3>Bring over Clip Studio brushes</h3>
-            <p>
-              Import your existing .sut brushes from Clip Studio Paint, or export custom .inkb brush files
-              to share with friends. Built-in ink pens, graphite pencils, oils, chalks, and blenders come included.
-            </p>
+        <dl class="facts">
+          <div>
+            <dt>Clip Studio brushes</dt>
+            <dd>Import your <code>.sut</code> brushes. Save your own as <code>.inkb</code> and share them.</dd>
           </div>
-          <div class="note-col">
-            <h3>Steady lines on pen tablets</h3>
-            <p>
-              Native Windows stylus support via Wintab and Windows Ink, paired with adjustable stroke
-              stabilization, custom pressure curves, pen tilt, and clean line taper.
-            </p>
+          <div>
+            <dt>Pen tablets</dt>
+            <dd>Wintab and Windows Ink, tilt, stabilization, pressure curves globally and per brush.</dd>
           </div>
-          <div class="note-col">
-            <h3>Dry chalk to heavy impasto</h3>
-            <p>
-              Control how much paint loads onto the bristles, how quickly a stroke runs dry over paper grain,
-              and how strongly light catches the raised edges of oil paint.
-            </p>
+          <div>
+            <dt>Dry to wet</dt>
+            <dd>Set how much paint the brush holds, how fast it runs dry on paper, and how thick it sits.</dd>
           </div>
-        </div>
+        </dl>
       </div>
     </section>
 
-    <!-- Band 3: Features & Real-World Uses -->
-    <section id="features" class="band band-grid">
-      <div class="container">
-        <div class="section-intro-split">
-          <h2>Tools built for <em>finishing</em> a piece</h2>
-          <p>
-            Lighting checks, live shared rooms, comic panels, perspective rulers, and 3D reference sit right
-            beside your canvas when you need them and fold away when you do not.
-          </p>
+    <!-- Tools -->
+    <section id="tools" class="section section-alt">
+      <div class="wrap">
+        <div class="section-head">
+          <h2>Tools</h2>
+          <p>What sits next to the canvas when you need it.</p>
         </div>
 
-        <div class="feature-stories">
-          <!-- Story 1: Color Sphere & Value Check -->
-          <article class="story-row">
-            <div class="story-media">
-              <div class="mini-switcher" data-switcher="color">
-                <figure class="story-figure">
-                  <button
-                    type="button"
-                    class="zoom-frame"
-                    data-switcher-zoom
-                    data-lightbox-src="./assets/gallery/app-color-sphere.webp"
-                    data-lightbox-caption="Float the 3D Color Sphere next to your painting to pick matching shadow, base, highlight, and rim tones."
-                    aria-label="Inspect color tools screenshot full size"
-                  >
-                    <img
-                      data-switcher-img
-                      src="./assets/gallery/app-color-sphere.webp"
-                      alt="Ink Studio 3D Color Sphere floating next to an oil portrait with live B/W split preview"
-                      width="1600"
-                      height="1000"
-                      loading="lazy"
-                      decoding="async"
-                    >
-                  </button>
-                </figure>
-                <div class="mini-pills" role="tablist" aria-label="Color tool views">
-                  <button
-                    type="button"
-                    class="mini-pill active"
-                    role="tab"
-                    aria-selected="true"
-                    data-src="./assets/gallery/app-color-sphere.webp"
-                    data-alt="Ink Studio 3D Color Sphere floating next to an oil portrait"
-                    data-caption="Float the 3D Color Sphere next to your painting to pick matching shadow, base, highlight, and rim tones."
-                  >3D Color Sphere</button>
-                  <button
-                    type="button"
-                    class="mini-pill"
-                    role="tab"
-                    aria-selected="false"
-                    data-src="./assets/gallery/app-workspace-neutral18.webp"
-                    data-alt="Ink Studio Studio Neutral 18% workspace showing crimson portrait with Split Color and Black and White Navigator preview"
-                    data-caption="Check light and dark contrast in real time with Studio Neutral 18% and the Split Color and B/W Navigator."
-                  >Split B/W Value Check</button>
-                </div>
-              </div>
-            </div>
+        <div class="grid">
+          <figure class="shot">
+            <button type="button" class="zoom" aria-label="Open 3D Color Sphere screenshot full size"
+              data-lightbox-src="./assets/gallery/app-color-sphere.webp"
+              data-lightbox-caption="3D Color Sphere next to a portrait.">
+              <img src="./assets/gallery/app-color-sphere.webp" alt="Ink Studio 3D Color Sphere floating next to an oil portrait"
+                width="1600" height="1000" loading="lazy" decoding="async">
+            </button>
+            <figcaption class="caption"><strong>3D Color Sphere.</strong> Move the light, then pick shadow, midtone and highlight colors straight from the lit sphere.</figcaption>
+          </figure>
 
-            <div class="story-copy">
-              <h3>Lighting and value checks right beside the canvas</h3>
-              <p>
-                Rotate the light source on a 3D Color Sphere and sample shadows, midtones, or rim highlights
-                directly from the lit form. Unpin it to float anywhere near the area you are painting.
-              </p>
-              <p>
-                Switch the Navigator to <strong>Split</strong> or <strong>B/W</strong> to watch your light
-                and shadow values update in grayscale while you keep painting in full color.
-              </p>
-            </div>
-          </article>
+          <figure class="shot">
+            <button type="button" class="zoom" aria-label="Open collaboration screenshot full size"
+              data-lightbox-src="./assets/gallery/app-collab.webp"
+              data-lightbox-caption="Hosting a shared canvas with a room code, a browser link, or local Wi-Fi.">
+              <img src="./assets/gallery/app-collab.webp" alt="Ink Studio collaborative drawing window with room code, web link and local network options"
+                width="1200" height="750" loading="lazy" decoding="async">
+            </button>
+            <figcaption class="caption"><strong>Draw together.</strong> Share a room code or a link. Up to 16 people, guests can join from a browser.</figcaption>
+          </figure>
 
-          <!-- Story 2: Live Multiplayer -->
-          <article class="story-row story-row-flip">
-            <div class="story-media">
-              <figure class="story-figure">
-                <button
-                  type="button"
-                  class="zoom-frame"
-                  data-lightbox-src="./assets/gallery/app-collab.webp"
-                  data-lightbox-caption="Host a live canvas session with a short P2P room code, a browser web link, or over local Wi-Fi."
-                  aria-label="Inspect collaborative drawing window full size"
-                >
-                  <img
-                    src="./assets/gallery/app-collab.webp"
-                    alt="Ink Studio Collaborative Drawing window showing Worldwide P2P Room Code, Web Link Tunnel, and Local Network modes"
-                    width="1200"
-                    height="750"
-                    loading="lazy"
-                    decoding="async"
-                  >
-                </button>
-              </figure>
-            </div>
+          <figure class="shot">
+            <button type="button" class="zoom" aria-label="Open manga workspace screenshot full size"
+              data-lightbox-src="./assets/gallery/app-manga-studio.webp"
+              data-lightbox-caption="Manga workspace with G-Pen and a 60 LPI screentone.">
+              <img src="./assets/gallery/app-manga-studio.webp" alt="Ink Studio manga workspace with G-Pen and halftone screentone over a portrait"
+                width="1600" height="1000" loading="lazy" decoding="async">
+            </button>
+            <figcaption class="caption"><strong>Comics.</strong> Panel borders, screentones, vertical and horizontal text on clean ink layers.</figcaption>
+          </figure>
 
-            <div class="story-copy">
-              <h3>Draw on the same canvas with friends</h3>
-              <p>
-                Open a room with a short peer-to-peer room code, over local Wi-Fi, or through a shareable
-                browser link for up to 16 people. Guests can join from Ink Studio or draw right inside their
-                web browser without installing anything.
-              </p>
-              <p>
-                Cursors, layers, and room chat stay synced in real time. Assign Editor or Viewer roles,
-                lock your lineart layer so nobody paints over it, or borrow a friend's brush.
-              </p>
-            </div>
-          </article>
+          <figure class="shot">
+            <button type="button" class="zoom" aria-label="Open perspective screenshot full size"
+              data-lightbox-src="./assets/gallery/app-perspective.webp"
+              data-lightbox-caption="Comic panel with a 2-point perspective ruler.">
+              <img src="./assets/gallery/app-perspective.webp" alt="Ink Studio comic panel with a 2-point perspective ruler grid"
+                width="1600" height="1000" loading="lazy" decoding="async">
+            </button>
+            <figcaption class="caption"><strong>Perspective.</strong> 1, 2 and 3-point rulers. Your pen snaps to the vanishing points.</figcaption>
+          </figure>
 
-          <!-- Story 3: Comics, Manga & Perspective -->
-          <article class="story-row">
-            <div class="story-media">
-              <div class="mini-switcher" data-switcher="comics">
-                <figure class="story-figure">
-                  <button
-                    type="button"
-                    class="zoom-frame"
-                    data-switcher-zoom
-                    data-lightbox-src="./assets/gallery/app-manga-studio.webp"
-                    data-lightbox-caption="Manga Studio workspace in Daylight Crisp light mode with G-Pen, Quick Access strip, and live 60 LPI halftone screentone."
-                    aria-label="Inspect comic and perspective tools full size"
-                  >
-                    <img
-                      data-switcher-img
-                      src="./assets/gallery/app-manga-studio.webp"
-                      alt="Ink Studio Manga Studio workspace in Daylight Crisp theme showing live 60 LPI halftone screentone over a portrait with G-Pen and Quick Access panel"
-                      width="1600"
-                      height="1000"
-                      loading="lazy"
-                      decoding="async"
-                    >
-                  </button>
-                </figure>
-                <div class="mini-pills" role="tablist" aria-label="Comic and perspective views">
-                  <button
-                    type="button"
-                    class="mini-pill active"
-                    role="tab"
-                    aria-selected="true"
-                    data-src="./assets/gallery/app-manga-studio.webp"
-                    data-alt="Ink Studio Manga Studio workspace in Daylight Crisp theme showing live 60 LPI halftone screentone over a portrait with G-Pen and Quick Access panel"
-                    data-caption="Manga Studio workspace in Daylight Crisp light mode with G-Pen, Quick Access strip, and live 60 LPI halftone screentone."
-                  >Manga &amp; Screentones</button>
-                  <button
-                    type="button"
-                    class="mini-pill"
-                    role="tab"
-                    aria-selected="false"
-                    data-src="./assets/gallery/app-perspective.webp"
-                    data-alt="Ink Studio Manga workspace with a comic frame border and 2-point perspective ruler grid"
-                    data-caption="Comic panel border paired with a 2-point perspective ruler and brush snapping turned on."
-                  >Perspective &amp; Panels</button>
-                </div>
-              </div>
-            </div>
-
-            <div class="story-copy">
-              <h3>Comic frames, speech bubbles, and snapped perspective</h3>
-              <p>
-                Slice a page into crisp panel borders, place resizable speech bubbles, lay out horizontal
-                or vertical lettering, and drop screentones or speed lines onto pure monochrome ink layers.
-              </p>
-              <p>
-                For interiors and architecture, set up a 1, 2, or 3 point perspective guide (or a simple
-                straight ruler) and let your pen snap cleanly toward each vanishing point.
-              </p>
-            </div>
-          </article>
-        </div>
-
-        <!-- Two Visual Cards: 3D Reference & Animation -->
-        <div class="feature-pair">
-          <figure class="shot-card">
-            <button
-              type="button"
-              class="zoom-frame"
+          <figure class="shot">
+            <button type="button" class="zoom" aria-label="Open 3D reference screenshot full size"
               data-lightbox-src="./assets/gallery/app-3d-reference.webp"
-              data-lightbox-caption="3D Reference layer inside Ink Studio with adjustable lighting, simple 3D shapes, .glb/.obj model import, and lineart baking."
-              aria-label="Inspect 3D reference viewport full size"
-            >
-              <img
-                src="./assets/gallery/app-3d-reference.webp"
-                alt="Ink Studio 3D Reference layer showing a lit 3D sphere casting a shadow on a floor grid with 3D Studio controls"
-                width="1600"
-                height="1000"
-                loading="lazy"
-                decoding="async"
-              >
+              data-lightbox-caption="3D reference layer with a lit sphere and floor grid.">
+              <img src="./assets/gallery/app-3d-reference.webp" alt="Ink Studio 3D reference layer with a lit sphere casting a shadow on a floor grid"
+                width="1600" height="1000" loading="lazy" decoding="async">
             </button>
-            <figcaption class="shot-caption">
-              <strong>3D reference on the canvas</strong>
-              <span>
-                Drop in basic shapes or load your own .glb and .obj models, move the light to study shadows,
-                sync the camera to perspective guides, or bake clean lineart.
-              </span>
-            </figcaption>
+            <figcaption class="caption"><strong>3D reference.</strong> Basic shapes or your own <code>.glb</code> and <code>.obj</code> models, with a light you can move.</figcaption>
           </figure>
 
-          <figure class="shot-card">
-            <button
-              type="button"
-              class="zoom-frame"
+          <figure class="shot">
+            <button type="button" class="zoom" aria-label="Open animation timeline screenshot full size"
               data-lightbox-src="./assets/gallery/app-animation.webp"
-              data-lightbox-caption="Animation timeline docked at the bottom with onion skinning, frame rate controls, and video/GIF export."
-              aria-label="Inspect animation timeline full size"
-            >
-              <img
-                src="./assets/gallery/app-animation.webp"
-                alt="Ink Studio showing a crimson portrait with the frame-by-frame Animation Timeline docked along the bottom"
-                width="1600"
-                height="1000"
-                loading="lazy"
-                decoding="async"
-              >
+              data-lightbox-caption="Animation timeline with onion skinning.">
+              <img src="./assets/gallery/app-animation.webp" alt="Ink Studio animation timeline docked under a portrait"
+                width="1600" height="1000" loading="lazy" decoding="async">
             </button>
-            <figcaption class="shot-caption">
-              <strong>Frame-by-frame animation &amp; timelapses</strong>
-              <span>
-                Animate with onion skinning along the bottom timeline, or record a painting timelapse in
-                the background and export as MP4, WebM, or GIF.
-              </span>
-            </figcaption>
+            <figcaption class="caption"><strong>Animation and timelapse.</strong> Frame by frame with onion skin. Export to MP4, WebM or GIF.</figcaption>
           </figure>
         </div>
 
-        <!-- Clean 2-Column Editorial Feature Ledger -->
-        <div class="details-ledger">
-          <div class="detail-row">
-            <h3>Open Photoshop and Clip Studio projects</h3>
-            <p>
-              Load .psd, .psb, .clip, and .csp files with layers, folders, and blend modes intact.
-              Drag reference images straight from a folder onto the canvas.
-            </p>
+        <div class="lists">
+          <div>
+            <h3>Files</h3>
+            <ul>
+              <li>Opens Photoshop and Clip Studio files with layers and blend modes</li>
+              <li>Drag images straight onto the canvas</li>
+              <li>Crash recovery if the app or the power goes out</li>
+            </ul>
           </div>
-
-          <div class="detail-row">
-            <h3>Color adjustments, curves, and filters</h3>
-            <p>
-              Tune light and atmosphere with Tone Curves, Levels, Gradient Maps, and Color Balance,
-              plus Gaussian Blur, Motion Blur, sharpen, and subtle film grain.
-            </p>
+          <div>
+            <h3>Editing</h3>
+            <ul>
+              <li>Liquify across several layers</li>
+              <li>Mesh, puppet and cage warp</li>
+              <li>Curves, Levels, Gradient Map, Color Balance</li>
+              <li>Blur, sharpen and film grain</li>
+            </ul>
           </div>
-
-          <div class="detail-row">
-            <h3>Liquify, mesh warp, and vector ink</h3>
-            <p>
-              Nudge proportions across multiple layers at once with Liquify, bend art with Mesh Warp,
-              or ink on vector layers where line thickness can be refined afterward.
-            </p>
-          </div>
-
-          <div class="detail-row">
-            <h3>Built-in References board</h3>
-            <p>
-              Arrange photo references on a PureRef-style board inside the References panel so you can
-              pan, zoom, extract palettes, and eyedrop colors directly while working.
-            </p>
-          </div>
-
-          <div class="detail-row">
-            <h3>Webtoon preview and chapter slicing</h3>
-            <p>
-              Preview how a vertical scroll comic reads on a phone viewport while drawing, then export
-              neatly sliced panels packed into a zip archive.
-            </p>
-          </div>
-
-          <div class="detail-row">
-            <h3>Local files, crash recovery, custom hotkeys</h3>
-            <p>
-              All artwork stays on your own drive with automatic recovery if power cuts out. Every keybind
-              can be remapped in Settings to match your muscle memory.
-            </p>
+          <div>
+            <h3>Workflow</h3>
+            <ul>
+              <li>References board inside the app</li>
+              <li>Vector ink layers</li>
+              <li>Every shortcut can be changed</li>
+              <li>Your files stay on your drive</li>
+            </ul>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- Band 4: Download, Formats & Releases -->
-    <section id="download" class="band">
-      <div class="container container-stacked">
-        <div class="section-block">
-          <div class="section-intro section-intro-row">
-            <div>
-              <h2>Download Ink Studio</h2>
-              <p>Free and open source under GPL-3.0. Windows installs include automatic in-app updates.</p>
-            </div>
-            <div class="section-note" id="sync-status">Checking latest release...</div>
+    <!-- Download -->
+    <section id="download" class="section">
+      <div class="wrap">
+        <div class="section-head section-head-row">
+          <div>
+            <h2>Download</h2>
+            <p>Free under GPL-3.0. The Windows version updates itself.</p>
+          </div>
+          <p class="status" id="sync-status">Checking for the latest release...</p>
+        </div>
+
+        <div class="download">
+          <div class="download-tabs" role="tablist" aria-label="Operating system">
+            <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-os="windows">Windows</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-os="macos">macOS</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-os="linux">Linux</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-os="source">From source</button>
           </div>
 
-          <div class="download-box">
-            <div class="download-tabs" role="tablist" aria-label="Operating system downloads">
-              <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-os="windows">Windows</button>
-              <button type="button" class="tab-btn" role="tab" aria-selected="false" data-os="macos">macOS</button>
-              <button type="button" class="tab-btn" role="tab" aria-selected="false" data-os="linux">Linux</button>
-              <button type="button" class="tab-btn" role="tab" aria-selected="false" data-os="source">Build from source</button>
+          <div id="download-content" class="download-content" aria-live="polite">
+            <div class="download-empty">
+              <p class="muted">Loading release files from GitHub...</p>
             </div>
+          </div>
 
-            <div id="download-content" class="download-content" aria-live="polite">
-              <div class="download-empty">
-                <p class="muted">Loading release files from GitHub...</p>
-              </div>
-            </div>
-
-            <div class="download-footer">
-              <span class="muted">Free under GPL-3.0, no account required, built by Sora</span>
-              <a href="https://github.com/praisesora/inkstudio/releases" target="_blank" rel="noopener noreferrer" class="link-muted">
-                All releases on GitHub &rarr;
-              </a>
-            </div>
+          <div class="download-foot">
+            <span class="muted">No account needed.</span>
+            <a href="https://github.com/praisesora/inkstudio/releases" target="_blank" rel="noopener noreferrer" class="text-link">All releases on GitHub</a>
           </div>
         </div>
 
-        <div id="formats" class="section-block">
-          <div class="section-intro section-intro-row">
-            <div>
-              <h2>Files &amp; shortcuts</h2>
-              <p>Plays cleanly alongside your existing software. Change any shortcut in Settings <span class="nowrap">(<kbd>Ctrl+,</kbd>).</span></p>
-            </div>
+        <div id="formats" class="specs">
+          <div>
+            <h3>File formats</h3>
+            <dl class="table">
+              <div><dt>Open</dt><dd class="mono">.ink .psd .psb .clip .csp .lip .png .jpg .webp .gif .bmp .svg</dd></div>
+              <div><dt>Save</dt><dd class="mono">.ink .psd .psb .png .jpg .webp</dd></div>
+              <div><dt>Brushes</dt><dd class="mono">.inkb, .sut (import)</dd></div>
+              <div><dt>3D</dt><dd class="mono">.glb .gltf .obj</dd></div>
+              <div><dt>Video</dt><dd class="mono">.mp4 .webm .gif .apng</dd></div>
+            </dl>
           </div>
 
-          <div class="specs-grid">
-            <div class="spec-block">
-              <h3 class="spec-heading">Supported file formats</h3>
-              <dl class="format-table">
-                <div class="format-row">
-                  <dt>Open</dt>
-                  <dd class="mono">.ink, .psd, .psb, .clip, .csp, .lip, .png, .jpg, .webp, .gif, .bmp, .svg</dd>
-                </div>
-                <div class="format-row">
-                  <dt>Save</dt>
-                  <dd class="mono">.ink, .psd, .psb, .png, .jpg, .webp</dd>
-                </div>
-                <div class="format-row">
-                  <dt>Brushes</dt>
-                  <dd class="mono">.inkb (save &amp; open), .sut (Clip Studio Paint import)</dd>
-                </div>
-                <div class="format-row">
-                  <dt>3D &amp; Export</dt>
-                  <dd class="mono">.glb, .gltf, .obj, Webtoon .zip, .gif, .apng, .webm, .mp4</dd>
-                </div>
-              </dl>
-            </div>
-
-            <div class="spec-block">
-              <h3 class="spec-heading">Default shortcuts</h3>
-              <div class="shortcut-list">
-                <div class="shortcut-row"><span>Brush</span><kbd>B</kbd></div>
-                <div class="shortcut-row"><span>Eraser</span><kbd>E</kbd></div>
-                <div class="shortcut-row"><span>Resize brush</span><kbd>Ctrl+Alt+Drag</kbd></div>
-                <div class="shortcut-row"><span>Move canvas</span><kbd>Space+Drag</kbd></div>
-                <div class="shortcut-row"><span>Rotate canvas</span><kbd>Shift+Space</kbd></div>
-                <div class="shortcut-row"><span>Liquify</span><kbd>J</kbd></div>
-                <div class="shortcut-row"><span>Perspective guide</span><kbd>Ctrl+Shift+R</kbd></div>
-                <div class="shortcut-row"><span>Hide panels</span><kbd>Tab</kbd></div>
-              </div>
-            </div>
+          <div>
+            <h3>Default shortcuts</h3>
+            <dl class="table">
+              <div><dt>Brush</dt><dd><kbd>B</kbd></dd></div>
+              <div><dt>Eraser</dt><dd><kbd>E</kbd></dd></div>
+              <div><dt>Brush size</dt><dd><kbd>Ctrl</kbd> <kbd>Alt</kbd> + drag</dd></div>
+              <div><dt>Move canvas</dt><dd><kbd>Space</kbd> + drag</dd></div>
+              <div><dt>Rotate canvas</dt><dd><kbd>Shift</kbd> <kbd>Space</kbd></dd></div>
+              <div><dt>Liquify</dt><dd><kbd>J</kbd></dd></div>
+              <div><dt>Perspective ruler</dt><dd><kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>R</kbd></dd></div>
+              <div><dt>Hide panels</dt><dd><kbd>Tab</kbd></dd></div>
+            </dl>
           </div>
         </div>
 
-        <div id="releases" class="section-block">
-          <div class="section-intro section-intro-row">
-            <div>
-              <h2>Recent updates</h2>
-              <p>Latest builds published on GitHub.</p>
-            </div>
-            <a href="https://github.com/praisesora/inkstudio/releases" target="_blank" rel="noopener noreferrer" class="link-muted">
-              Full release history &rarr;
-            </a>
+        <div id="releases" class="releases">
+          <div class="section-head section-head-row">
+            <h2>Updates</h2>
+            <a href="https://github.com/praisesora/inkstudio/releases" target="_blank" rel="noopener noreferrer" class="text-link">Release history</a>
           </div>
           <div id="release-history" class="release-history">
             <div class="release-item">
@@ -663,31 +412,27 @@
   </main>
 
   <footer class="site-footer">
-    <div class="footer-inner">
-      <div class="footer-brand">
-        <img src="./assets/app-icon.png" alt="" width="20" height="20" class="brand-icon">
-        <span class="footer-brand-name">Ink Studio</span>
-        <span class="muted">Made by Sora, free under GPL-3.0, &copy; 2026</span>
+    <div class="wrap footer-inner">
+      <div>
+        <span class="wordmark wordmark-sm">Ink Studio</span>
+        <p class="muted">Made by Sora. Free under GPL-3.0.</p>
       </div>
-      <div class="footer-links">
+      <nav class="footer-links" aria-label="Footer">
         <a href="https://discord.gg/37dYhgBePe" target="_blank" rel="noopener noreferrer">Discord</a>
-        <a href="https://x.com/inkstudio_app" target="_blank" rel="noopener noreferrer">X (Twitter)</a>
+        <a href="https://x.com/inkstudio_app" target="_blank" rel="noopener noreferrer">X</a>
         <a href="https://github.com/praisesora/inkstudio" target="_blank" rel="noopener noreferrer">GitHub</a>
-        <a href="https://github.com/praisesora/inkstudio/releases" target="_blank" rel="noopener noreferrer">Releases</a>
-        <a href="https://github.com/praisesora/inkstudio/issues" target="_blank" rel="noopener noreferrer">Issues</a>
+        <a href="https://github.com/praisesora/inkstudio/issues" target="_blank" rel="noopener noreferrer">Report a bug</a>
         <a href="https://github.com/praisesora/inkstudio/blob/main/PRIVACY.md" target="_blank" rel="noopener noreferrer">Privacy</a>
-      </div>
+      </nav>
     </div>
   </footer>
 
-  <!-- Full-resolution screenshot lightbox -->
+  <!-- Full-size screenshot viewer -->
   <dialog id="art-lightbox" class="lightbox" aria-label="Full size preview">
     <div class="lightbox-shell">
       <div class="lightbox-bar">
         <p id="lightbox-caption" class="lightbox-caption"></p>
-        <button type="button" id="lightbox-close" class="lightbox-close" aria-label="Close preview">
-          Close <kbd>Esc</kbd>
-        </button>
+        <button type="button" id="lightbox-close" class="lightbox-close" aria-label="Close preview">Close <kbd>Esc</kbd></button>
       </div>
       <div class="lightbox-stage">
         <img id="lightbox-img" src="" alt="">
