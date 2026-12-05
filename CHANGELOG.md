@@ -4,6 +4,17 @@
 
 ### New
 - Ink Studio now runs on a brand-new native drawing engine built in Rust. The canvas, brushes, layers, selections, fill, transform, liquify, filters, and collaboration all run directly on your graphics card instead of inside the app window
+- Added a new `3D Studio` panel for lighting and figure study with 4 built-in Asaro reference models (Male and Female heads and full bodies), plus support for uploading your own `.glb`, `.gltf`, and `.obj` models
+- Added multi-light studio setups (up to 8 Directional, Spot, or Point lights with an interactive light sphere and presets), `PBR` / `Ink` / `B&W` shading modes, saved scenes (with JSON import/export), Theater mode, and 1-click export to a new canvas layer, `References`, or PNG in `3D Studio`
+- Added non-destructive `Canvas Texture` overlays (`Edit` -> `Canvas Texture...`, `New Canvas`, Status Bar, and `Info` panel) so you can add a live paper or canvas grain over your whole artwork with adjustable Strength and Scale, saved in `.ink` files and included in exports
+- Added `Search Commands` (`Ctrl+F`, or from the top bar and `Edit` -> `Search Commands...`) to quickly find and run tools, menu commands, brushes, panels, and settings
+- Added an interactive on-canvas Symmetry Ruler overlay (under `Ruler` -> `Symmetry Ruler`) with draggable center and rotate handles, a floating control bar, and Center X/Y and Angle sliders
+- Added the new `Ink Noir` theme and `Jade Mist` accent as the default Ink Studio 2.0 look
+- Added `My Looks` in Appearance Studio so you can save, switch between, and delete your own custom themes
+- Expanded `Individual Colors` in Appearance Studio so you can customize backgrounds, text, icons, borders, accents, and status colors separately
+- Added a compact `Tips` view mode in the Sub Tool list that displays brushes as icon-only tip tiles grouped by category
+- Added the ability to delete built-in brushes from the Sub Tool list and restore deleted default brushes anytime in one click
+- Added a `Canvas is off-screen` recovery bar with a 1-click `Fit to Screen` button if the canvas ever moves out of view
 - Added Japanese language support. Switch between `English`, `日本語`, or `Auto` in `Preferences` -> `Appearance`
 - Added a new `Pressure` tab in Brush Studio so every brush can have its own pressure curve, sensitivity, start threshold, max pressure, and pressure smoothing
 - Added Size, Opacity, and Flow by Pressure controls with their own minimum values for each brush
@@ -16,6 +27,7 @@
 ### Improvements
 - Lines now follow your pen much faster with a lot less delay
 - Panning, zooming, and rotating the canvas is much smoother, even on big canvases with many layers
+- Panning and zooming now keep at least part of the canvas in view so you can no longer accidentally lose your artwork off-screen
 - Large 4K and 8K canvases now use far less memory
 - Undo and Redo are now instant, even on big canvases
 - The Eyedropper now picks colors instantly
@@ -24,8 +36,15 @@
 - Natural Paint and color mixing now run in the new engine
 - Cleaned up the built-in brush set to 50 brushes. Old brushes in your Quick Brush panel and saved settings automatically switch to the closest new brush
 - `Ctrl+Z` / `Ctrl+Y` now also work for selections, Layer Solo, rulers, animation cels, and crop changes in Resize Canvas
+- Improved Animation Onion Skinning: clicking the button now toggles onion skin directly (with a separate arrow for settings), ghosts now show nearby cels across empty frames (when animating on 2s or 3s), hide cleanly during playback, and stay clearly visible over white paper
+- Drawing on an empty animation frame now automatically creates a new cel layer instead of painting on the background
+- Brush Studio's scratchpad now starts blank until you draw and updates your stroke live as you change brush settings, including tilt, twist, tip flip, dual brush tips, and Natural Paint bristle controls
+- Docked and floating multi-tab panel headers now switch inactive tabs to clean icons when space is tight instead of cutting off tab names mid-word
+- Smoother window resizing, tab switching, and waking from minimize with no blank flashes or desktop bleed-through behind the canvas
 
 ### Bug Fixes
+- Fixed the app sometimes opening with a blank or transparent canvas on startup
+- Fixed large canvases sometimes jumping off-screen when opening or resizing the workspace
 - Fixed drawing sometimes getting stuck until you pressed `Ctrl+Z`
 - Fixed pen strokes sometimes not starting after the tablet missed a pen lift
 - Fixed the `Alt` eyedropper sometimes staying on after letting go of `Alt`
@@ -34,8 +53,15 @@
 - Fixed undoing a canvas resize also wiping earlier strokes
 - Fixed dark edges around artwork after scaling the canvas
 - Fixed parts of very large canvases going missing after a resize
+- Fixed cursor coordinates in the Status Bar sometimes showing long decimals instead of clean rounded pixels
+- Fixed unsaved document tabs sometimes showing duplicate `*` markers when renaming a file
+- Fixed the `Background` layer accidentally being linked as Frame 1 when starting an animation
+- Fixed Brush Studio previews not updating right away after custom tips or paper textures finish loading
 
 ### Other
+- Moved Symmetry Ruler controls out of the top header bar into `Ruler` -> `Symmetry Ruler` and the new on-canvas overlay
+- Removed the study filters (grayscale, value steps, squint blur, split B/W, and proportional grids) from the `References` panel
+- Replaced the `Sumi Sepia` preset card in Appearance Studio with `Ink Noir` (saved themes and `.inktheme` files using `Sumi Sepia` still work)
 - Removed the Manga Effect Lines Generator
 - Removed Webtoon chapter slice export (`.zip`). Webtoon canvas presets are still available in New Canvas
 - Removed the Speech Balloon tool and balloon layers
