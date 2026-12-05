@@ -38,6 +38,12 @@ export function resolveStaticBrushAssetUrl(assetPath: string): string {
   return `${cleanBase}${cleanPath}`;
 }
 
+/**
+ * Temporarily hide the Decoration tool entry in the left tool strip while
+ * built-in decoration brushes are empty. Flip back to `true` to restore it.
+ */
+export const SHOW_DECORATION_TOOL = false;
+
 export const DECORATION_BRUSHES: BuiltinBrushDefinition[] = [];
 
 const DECORATION_PRESET_ID_SET = new Set<string>(DECORATION_BRUSHES.map((b) => b.id));

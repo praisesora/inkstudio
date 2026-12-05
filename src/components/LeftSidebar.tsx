@@ -3,6 +3,7 @@ import { Paintbrush, Eraser, ArrowLeftRight, Pipette, Sparkles } from 'lucide-re
 import { ToolType } from '../types/editor';
 import { LiquifyIcon } from './LiquifyIcon';
 import { isImeComposing, useI18n } from '../i18n';
+import { SHOW_DECORATION_TOOL } from '../utils/decorationBrushes';
 
 interface LeftSidebarProps {
   currentTool: ToolType;
@@ -76,22 +77,24 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
           </div>
         </button>
 
-        {/* Decoration Button */}
-        <button
-          type="button"
-          onClick={() => onSelectTool('decoration')}
-          title={t('Decoration Tool')}
-          className={`w-10 h-10 rounded-ui-sm flex items-center justify-center transition-colors relative group cursor-pointer ${
-            currentTool === 'decoration'
-              ? 'bg-ui-control-active border border-ui-default text-ui-accent'
-              : 'text-ui-icon-muted hover:text-ui-primary hover:bg-ui-control-hover border border-transparent'
-          }`}
-        >
-          <Sparkles className="w-5 h-5" />
-          <div className="absolute left-12 bg-ui-elevated text-ui-primary text-xs px-2 py-1 rounded-ui-sm border border-ui-default shadow-ui-floating opacity-0 pointer-events-none group-hover:opacity-100 transition-opacity whitespace-nowrap z-50">
-            {t('Decoration')}
-          </div>
-        </button>
+        {/* Decoration Button (temporarily hidden while decoration presets are empty) */}
+        {SHOW_DECORATION_TOOL && (
+          <button
+            type="button"
+            onClick={() => onSelectTool('decoration')}
+            title={t('Decoration Tool')}
+            className={`w-10 h-10 rounded-ui-sm flex items-center justify-center transition-colors relative group cursor-pointer ${
+              currentTool === 'decoration'
+                ? 'bg-ui-control-active border border-ui-default text-ui-accent'
+                : 'text-ui-icon-muted hover:text-ui-primary hover:bg-ui-control-hover border border-transparent'
+            }`}
+          >
+            <Sparkles className="w-5 h-5" />
+            <div className="absolute left-12 bg-ui-elevated text-ui-primary text-xs px-2 py-1 rounded-ui-sm border border-ui-default shadow-ui-floating opacity-0 pointer-events-none group-hover:opacity-100 transition-opacity whitespace-nowrap z-50">
+              {t('Decoration')}
+            </div>
+          </button>
+        )}
 
         {/* Eraser Button */}
         <button

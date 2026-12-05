@@ -48,10 +48,11 @@ import {
 } from './CommandBar';
 import { LiquifyIcon } from './LiquifyIcon';
 import { useI18n } from '../i18n';
+import { SHOW_DECORATION_TOOL } from '../utils/decorationBrushes';
 
 const QUICK_TOOL_CATALOG: Array<{ id: ToolType; label: string }> = [
   { id: 'brush', label: 'Brush' },
-  { id: 'decoration', label: 'Decoration' },
+  ...(SHOW_DECORATION_TOOL ? [{ id: 'decoration' as ToolType, label: 'Decoration' }] : []),
   { id: 'eraser', label: 'Eraser' },
   { id: 'pipette', label: 'Eyedropper' },
   { id: 'liquify', label: 'Liquify' },

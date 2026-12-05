@@ -31,6 +31,7 @@ import {
   useSubToolGroupStore,
   useToolStore,
 } from '../../stores';
+import { SHOW_DECORATION_TOOL } from '../decorationBrushes';
 import { SubToolList } from '../../components/SubToolList';
 import { ToolStrip } from '../../components/ToolStrip';
 import type { CspBrush, DecorationCategory } from '../../types/editor';
@@ -529,14 +530,22 @@ describe('Decoration tool group (CSP-style)', () => {
     });
 
     const decoBtn = container.querySelector('[data-testid="toolstrip-decoration-btn"]');
-    expect(decoBtn).not.toBeNull();
+    if (SHOW_DECORATION_TOOL) {
+      expect(decoBtn).not.toBeNull();
+    } else {
+      expect(decoBtn).toBeNull();
+    }
     // Initially in Brush mode -> Brush tab bar shown, Decoration tab bar hidden
     expect(container.querySelector('[data-testid="subtool-group-tab-bar"]')).not.toBeNull();
     expect(container.querySelector('[data-testid="subtool-decoration-tab-bar"]')).toBeNull();
 
-    // Click Decoration tool in ToolStrip
+    // Activate Decoration tool (via ToolStrip button when visible, or store action when hidden)
     act(() => {
-      invokeReactClick(decoBtn);
+      if (SHOW_DECORATION_TOOL) {
+        invokeReactClick(decoBtn);
+      } else {
+        toolStoreActions.selectTool('decoration');
+      }
     });
 
     expect(useToolStore.getState().tool).toBe('decoration');

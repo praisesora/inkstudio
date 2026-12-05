@@ -36,6 +36,7 @@ import {
   selectHasOpenDocument,
 } from '../stores';
 import { useI18n } from '../i18n';
+import { SHOW_DECORATION_TOOL } from '../utils/decorationBrushes';
 
 export interface ToolStripProps {
   onTransformSelection?: () => void;
@@ -70,6 +71,7 @@ export const ToolStrip: React.FC<ToolStripProps> = React.memo(
       label: string;
       icon: React.ReactNode;
       dividerAfter?: boolean;
+      hidden?: boolean;
       onClick?: () => void;
     }> = [
       {
@@ -85,6 +87,7 @@ export const ToolStrip: React.FC<ToolStripProps> = React.memo(
         id: 'decoration',
         label: t('Decoration'),
         icon: <Sparkles className="w-3.5 h-3.5" />,
+        hidden: !SHOW_DECORATION_TOOL,
         onClick: () => {
           toolStoreActions.selectTool('decoration');
           if (isHidden) uiStoreActions.toggleLeftPanelHidden();
@@ -154,7 +157,9 @@ export const ToolStrip: React.FC<ToolStripProps> = React.memo(
               : 'flex flex-col items-center gap-0.5 w-full px-1'
           }
         >
-          {toolItems.map((item) => {
+          {toolItems
+            .filter((item) => !item.hidden)
+            .map((item) => {
             const isActive = currentTool === item.id;
             return (
               <React.Fragment key={item.id}>
