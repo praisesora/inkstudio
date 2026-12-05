@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Bookmark,
   Check,
+  ChevronRight,
   ClipboardCheck,
   Copy,
   Download,
@@ -9,6 +11,7 @@ import {
   GripVertical,
   Palette,
   PanelRight,
+  Plus,
   RotateCcw,
   Shuffle,
   SlidersHorizontal,
@@ -23,7 +26,7 @@ import {
   AppearanceTokenOverrides,
   BrushListStyle,
   BUILT_IN_ACCENT_PIGMENT_IDS,
-  BUILT_IN_LOOK_PRESET_IDS,
+  PICKER_LOOK_PRESET_IDS,
   BuiltInLookPresetId,
   CanvasMatteMode,
   ChromeStyle,
@@ -66,6 +69,15 @@ import { selectIsAnyModalOpen, uiStoreActions, useUiStore } from '../stores';
 import { acquireWorkspaceInteractionLock } from '../utils/workspacePointerGuard';
 import { saveFileWithDialog } from '../utils/fileSaveDialog';
 import {
+  MAX_SAVED_LOOK_NAME_LENGTH,
+  SavedLook,
+  loadSavedLooks,
+  normalizeSavedLookName,
+  persistSavedLooks,
+  removeSavedLook,
+  upsertSavedLook,
+} from '../utils/savedLooks';
+import {
   HairlineTabs,
   IconButton,
   ScrubSlider,
@@ -81,6 +93,7 @@ const DRAWER_WIDTH = 336;
 const MAX_UNDO_STEPS = 30;
 
 const LOOK_PRESET_SHORT_LABELS: Record<BuiltInLookPresetId, string> = {
+  'ink-noir': 'Ink Noir',
   'graphite-atelier': 'Graphite Atelier',
   'obsidian-oled': 'Obsidian OLED',
   'studio-neutral-18': 'Studio Neutral 18%',
@@ -89,17 +102,55 @@ const LOOK_PRESET_SHORT_LABELS: Record<BuiltInLookPresetId, string> = {
   'sumi-sepia': 'Sumi Sepia',
 };
 
-const OVERRIDABLE_TOKEN_ROWS: ReadonlyArray<{
-  key: OverridableTokenKey;
+type ColorGroupId = 'surfaces' | 'text' | 'accent' | 'status';
+
+/** Editable colors, grouped the way artists think about the UI (not by token name). */
+const COLOR_TOKEN_GROUPS: ReadonlyArray<{
+  id: ColorGroupId;
   label: string;
+  rows: ReadonlyArray<{ key: OverridableTokenKey; label: string; hint: string }>;
 }> = [
-  { key: '--ui-canvas-matte', label: 'Canvas Matte' },
-  { key: '--ui-bg-panel', label: 'Panel Surface' },
-  { key: '--ui-bg-control', label: 'Control Surface' },
-  { key: '--ui-border-default', label: 'Border' },
-  { key: '--ui-text-primary', label: 'Primary Text' },
-  { key: '--ui-text-muted', label: 'Muted Text' },
-  { key: '--ui-accent', label: 'Accent' },
+  {
+    id: 'surfaces',
+    label: 'Backgrounds',
+    rows: [
+      { key: '--ui-canvas-matte', label: 'Canvas Matte', hint: 'Area around the canvas' },
+      { key: '--ui-bg-void', label: 'App Background', hint: 'Behind docked panels' },
+      { key: '--ui-bg-panel', label: 'Panel Surface', hint: 'Docked panel body' },
+      { key: '--ui-bg-header', label: 'Panel Header', hint: 'Title bars and tab strips' },
+      { key: '--ui-bg-control', label: 'Control Surface', hint: 'Buttons and sliders' },
+      { key: '--ui-bg-input', label: 'Input Field', hint: 'Text and number fields' },
+      { key: '--ui-bg-elevated', label: 'Popover', hint: 'Menus and floating windows' },
+    ],
+  },
+  {
+    id: 'text',
+    label: 'Text & Icons',
+    rows: [
+      { key: '--ui-text-primary', label: 'Primary Text', hint: 'Labels and values' },
+      { key: '--ui-text-secondary', label: 'Secondary Text', hint: 'Section titles' },
+      { key: '--ui-text-muted', label: 'Muted Text', hint: 'Hints and captions' },
+      { key: '--ui-icon-default', label: 'Icons', hint: 'Toolbar and panel icons' },
+    ],
+  },
+  {
+    id: 'accent',
+    label: 'Accent & Borders',
+    rows: [
+      { key: '--ui-accent', label: 'Accent', hint: 'Selection and highlights' },
+      { key: '--ui-border-default', label: 'Border', hint: 'Panel and control outlines' },
+      { key: '--ui-border-focus', label: 'Focus Ring', hint: 'Keyboard focus outline' },
+    ],
+  },
+  {
+    id: 'status',
+    label: 'Status',
+    rows: [
+      { key: '--ui-danger', label: 'Danger', hint: 'Errors and destructive actions' },
+      { key: '--ui-warning', label: 'Warning', hint: 'Cautions' },
+      { key: '--ui-success', label: 'Success', hint: 'Confirmations' },
+    ],
+  },
 ];
 
 const CANVAS_MATTE_OPTIONS: ReadonlyArray<{
@@ -149,10 +200,11 @@ const SLIDER_STYLE_OPTIONS: ReadonlyArray<{ value: SliderStyle; label: string }>
   { value: 'track', label: 'Classic Track' },
 ];
 
-const BRUSH_LIST_OPTIONS: ReadonlyArray<{ value: BrushListStyle; label: string }> = [
-  { value: 'stroke', label: 'Stroke' },
-  { value: 'compact', label: 'Compact' },
-  { value: 'grid', label: 'Grid' },
+const BRUSH_LIST_OPTIONS: ReadonlyArray<{ value: BrushListStyle; label: string; title: string }> = [
+  { value: 'stroke', label: 'Stroke', title: 'Rows with brush tip, name, and live stroke preview' },
+  { value: 'compact', label: 'Compact', title: 'Dense single-line rows with tip icon and name' },
+  { value: 'grid', label: 'Grid', title: 'Two-column cards with stroke preview and name' },
+  { value: 'tips', label: 'Tips', title: 'Icon-only square brush tip tiles grouped by category' },
 ];
 
 const LAYER_THUMB_OPTIONS: ReadonlyArray<{ value: LayerThumbSize; label: string }> = [
@@ -415,7 +467,12 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
   // Axis tabs & Tier 3 disclosure
   const [activeTab, setActiveTab] = useState<StudioAxisTab>('surface');
   const [advancedOpen, setAdvancedOpen] = useState(false);
-  const [tokensExpanded, setTokensExpanded] = useState(true);
+  const [openColorGroups, setOpenColorGroups] = useState<Partial<Record<ColorGroupId, boolean>>>({});
+
+  // "My Looks" — personal saved snapshots
+  const [savedLooks, setSavedLooks] = useState<SavedLook[]>(() => loadSavedLooks());
+  const [saveLookOpen, setSaveLookOpen] = useState(false);
+  const [saveLookName, setSaveLookName] = useState('');
 
   // Compare Original hold state
   const [isComparing, setIsComparing] = useState(false);
@@ -463,6 +520,7 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
     () => Object.keys(appearance.tokenOverrides ?? {}).length,
     [appearance.tokenOverrides]
   );
+  const isCustomized = appearance.lookPreset === 'custom' || activeOverrideCount > 0;
 
   // Clean up timers & ensure current draft tokens are restored on unmount
   useEffect(() => {
@@ -617,8 +675,58 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
   const handleResetDefault = useCallback(() => {
     setTokenDrafts({});
     commitAppearanceReplace({ ...DEFAULT_APPEARANCE_CONFIG });
-    notify(t('Appearance reset to Graphite Atelier'));
-  }, [commitAppearanceReplace, notify, t]);
+    notify(t('Appearance reset to {name}', { name: td('Ink Noir') }));
+  }, [commitAppearanceReplace, notify, t, td]);
+
+  // =========================================================================
+  // My Looks: save / apply / delete personal snapshots
+  // =========================================================================
+
+  const openSaveLook = useCallback(() => {
+    const cur = latestAppearanceRef.current;
+    const base = cur.lookPreset === 'custom' ? (cur.baseLookPreset ?? 'ink-noir') : cur.lookPreset;
+    const suggested = td(LOOK_PRESET_SHORT_LABELS[base] ?? LOOK_PRESETS[base].label);
+    let n = savedLooks.length + 1;
+    let candidate = `${suggested} ${n}`;
+    const taken = new Set(savedLooks.map((l) => l.name.toLowerCase()));
+    while (taken.has(candidate.toLowerCase())) {
+      n += 1;
+      candidate = `${suggested} ${n}`;
+    }
+    setSaveLookName(candidate);
+    setSaveLookOpen(true);
+  }, [savedLooks, td]);
+
+  const handleConfirmSaveLook = useCallback(() => {
+    const name = normalizeSavedLookName(saveLookName);
+    if (!name) return;
+    const overwriting = savedLooks.some((l) => l.name.toLowerCase() === name.toLowerCase());
+    const next = upsertSavedLook(savedLooks, name, latestAppearanceRef.current);
+    setSavedLooks(next);
+    persistSavedLooks(next);
+    setSaveLookOpen(false);
+    setSaveLookName('');
+    notify(overwriting ? t('Updated look "{name}"', { name }) : t('Saved look "{name}"', { name }));
+  }, [notify, saveLookName, savedLooks, t]);
+
+  const handleApplySavedLook = useCallback(
+    (look: SavedLook) => {
+      setTokenDrafts({});
+      commitAppearanceReplace(cloneAppearance(look.appearance));
+      notify(t('Applied look "{name}"', { name: look.name }));
+    },
+    [commitAppearanceReplace, notify, t]
+  );
+
+  const handleDeleteSavedLook = useCallback(
+    (look: SavedLook) => {
+      const next = removeSavedLook(savedLooks, look.id);
+      setSavedLooks(next);
+      persistSavedLooks(next);
+      notify(t('Removed look "{name}"', { name: look.name }));
+    },
+    [notify, savedLooks, t]
+  );
 
   // Compare Original (Hold) — previews session-initial theme (or factory default if unchanged)
   const stopCompareOriginal = useCallback(() => {
@@ -976,6 +1084,7 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
       BRUSH_LIST_OPTIONS.map((opt) => ({
         ...opt,
         label: opt.value === 'stroke' ? tc('brushStudio', opt.label) : t(opt.label),
+        title: t(opt.title),
       })),
     [t, tc]
   );
@@ -1143,7 +1252,7 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
           className="grid grid-cols-3 gap-1.5"
           data-testid="appearance-look-presets-grid"
         >
-          {BUILT_IN_LOOK_PRESET_IDS.map((presetId) => (
+          {PICKER_LOOK_PRESET_IDS.map((presetId) => (
             <LookPresetCard
               key={presetId}
               presetId={presetId}
@@ -1189,10 +1298,167 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
             variant="subtle"
             icon={<RotateCcw className="w-3 h-3" />}
             label={t('Reset')}
-            title={t('Reset appearance to Graphite Atelier defaults')}
+            title={t('Reset appearance to {name} defaults', { name: td('Ink Noir') })}
             onClick={handleResetDefault}
             className="flex-1"
           />
+        </div>
+
+        {/* Current look: what you're on, and a one-click way back to the untouched preset */}
+        <div
+          data-testid="appearance-current-look"
+          className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-ui-sm bg-ui-header border border-ui-subtle"
+        >
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span className="text-[10.5px] font-medium text-ui-primary truncate">
+                {td(LOOK_PRESET_SHORT_LABELS[anchorPresetId] ?? anchorPreset.label)}
+              </span>
+              {isCustomized && (
+                <span className="shrink-0 px-1 rounded-ui-xs bg-ui-accent-subtle text-ui-accent text-[9px] font-medium">
+                  {t('Edited')}
+                </span>
+              )}
+            </div>
+            <p className="text-[9.5px] text-ui-muted leading-snug truncate" title={td(anchorPreset.description)}>
+              {td(anchorPreset.description)}
+            </p>
+          </div>
+          {isCustomized && (
+            <button
+              type="button"
+              data-testid="appearance-revert-look-btn"
+              onClick={() => handleSelectLookPreset(anchorPresetId)}
+              title={t('Discard edits and return to the original {name} look (keeps your accent and layout)', {
+                name: td(LOOK_PRESET_SHORT_LABELS[anchorPresetId] ?? anchorPreset.label),
+              })}
+              className="shrink-0 h-5 px-1.5 rounded-ui-xs border border-ui-subtle bg-ui-control hover:bg-ui-control-hover text-[9.5px] text-ui-secondary hover:text-ui-primary flex items-center gap-1 cursor-pointer"
+            >
+              <RotateCcw className="w-2.5 h-2.5" />
+              {t('Revert')}
+            </button>
+          )}
+        </div>
+
+        {/* My Looks: personal saved snapshots */}
+        <div data-testid="appearance-my-looks" className="space-y-1">
+          <div className="flex items-center justify-between">
+            <span className="flex items-center gap-1 text-[10px] font-medium text-ui-secondary">
+              <Bookmark className="w-3 h-3 text-ui-icon-muted" />
+              {t('My Looks')}
+            </span>
+            {!saveLookOpen && (
+              <button
+                type="button"
+                data-testid="appearance-save-look-btn"
+                onClick={openSaveLook}
+                title={t('Save the current look so you can switch back to it any time')}
+                className="h-5 px-1.5 rounded-ui-xs text-[9.5px] text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover flex items-center gap-1 cursor-pointer"
+              >
+                <Plus className="w-2.5 h-2.5" />
+                {t('Save current')}
+              </button>
+            )}
+          </div>
+
+          {saveLookOpen && (
+            <div className="flex items-center gap-1">
+              <input
+                type="text"
+                autoFocus
+                data-testid="appearance-save-look-input"
+                aria-label={t('Look name')}
+                value={saveLookName}
+                maxLength={MAX_SAVED_LOOK_NAME_LENGTH}
+                onChange={(e) => setSaveLookName(e.target.value)}
+                onFocus={(e) => e.currentTarget.select?.()}
+                onKeyDown={(e) => {
+                  if (isImeComposing(e)) return;
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    handleConfirmSaveLook();
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setSaveLookOpen(false);
+                  }
+                }}
+                placeholder={t('Look name')}
+                className="flex-1 min-w-0 h-6 px-1.5 rounded-ui-xs bg-ui-input border border-ui-default text-[10.5px] text-ui-primary"
+              />
+              <button
+                type="button"
+                data-testid="appearance-save-look-confirm"
+                disabled={!normalizeSavedLookName(saveLookName)}
+                onClick={handleConfirmSaveLook}
+                className="h-6 px-2 rounded-ui-xs bg-ui-control-active hover:bg-ui-control-hover border border-ui-accent-border text-[10px] font-medium text-ui-primary cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed shrink-0"
+              >
+                {t('Save')}
+              </button>
+              <IconButton
+                size="xs"
+                icon={<X className="w-3 h-3" />}
+                title={t('Cancel')}
+                onClick={() => setSaveLookOpen(false)}
+              />
+            </div>
+          )}
+
+          {savedLooks.length === 0 && !saveLookOpen ? (
+            <p className="text-[9.5px] text-ui-muted leading-snug">
+              {t('Tweak anything below, then save it here to keep it.')}
+            </p>
+          ) : (
+            <div className="flex flex-wrap gap-1 max-h-[52px] overflow-y-auto">
+              {savedLooks.map((look) => {
+                const previewTokens = resolveAppearanceTokens(look.appearance).tokens;
+                const isActive = areAppearancesEqual(look.appearance, appearance);
+                return (
+                  <div
+                    key={look.id}
+                    data-testid="appearance-saved-look"
+                    className={`group/look flex items-center h-6 rounded-ui-xs border overflow-hidden max-w-full ${
+                      isActive
+                        ? 'border-ui-accent bg-ui-control-active'
+                        : 'border-ui-subtle bg-ui-input hover:border-ui-default'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      data-testid="appearance-saved-look-apply"
+                      onClick={() => handleApplySavedLook(look)}
+                      title={t('Apply "{name}"', { name: look.name })}
+                      className="flex items-center gap-1 pl-1 pr-1.5 h-full min-w-0 cursor-pointer"
+                    >
+                      <span
+                        className="w-3.5 h-3.5 rounded-full shrink-0 border border-ui-strong/60"
+                        style={{
+                          background: `linear-gradient(135deg, ${previewTokens['--ui-bg-panel']} 50%, ${previewTokens['--ui-accent']} 50%)`,
+                        }}
+                      />
+                      <span
+                        className={`text-[10px] truncate max-w-[110px] ${
+                          isActive ? 'text-ui-primary font-medium' : 'text-ui-secondary'
+                        }`}
+                      >
+                        {look.name}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="appearance-saved-look-delete"
+                      onClick={() => handleDeleteSavedLook(look)}
+                      aria-label={t('Remove "{name}"', { name: look.name })}
+                      title={t('Remove "{name}"', { name: look.name })}
+                      className="h-full px-1 text-ui-muted hover:text-ui-danger opacity-60 group-hover/look:opacity-100 cursor-pointer"
+                    >
+                      <X className="w-2.5 h-2.5" />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       </div>
 
@@ -1504,6 +1770,163 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
                   </div>
                 )}
               </div>
+
+              {/* Individual Colors — every color is editable, grouped by where it appears */}
+              <div className="space-y-1.5" data-testid="appearance-colors-section">
+                <div className="flex items-center justify-between">
+                  <span className="flex items-center gap-1 text-[10.5px] font-medium text-ui-secondary">
+                    <SlidersHorizontal className="w-3 h-3 text-ui-icon-muted" />
+                    {t('Individual Colors')}
+                    {activeOverrideCount > 0 && (
+                      <span className="font-ui-mono text-[9.5px] text-ui-accent">
+                        ({activeOverrideCount})
+                      </span>
+                    )}
+                  </span>
+                  {activeOverrideCount > 0 && (
+                    <button
+                      type="button"
+                      data-testid="appearance-clear-overrides-btn"
+                      onClick={handleClearAllOverrides}
+                      title={t('Return every edited color to its automatic value')}
+                      className="text-[9.5px] text-ui-muted hover:text-ui-primary cursor-pointer"
+                    >
+                      {t('Reset all colors')}
+                    </button>
+                  )}
+                </div>
+                <p className="text-[9.5px] text-ui-muted leading-snug">
+                  {t('Colors follow the look automatically. Pick a swatch to set your own; text stays readable on edited backgrounds.')}
+                </p>
+
+                <div className="rounded-ui-sm border border-ui-subtle bg-ui-header overflow-hidden divide-y divide-ui-subtle">
+                  {COLOR_TOKEN_GROUPS.map((group) => {
+                    const isOpen = Boolean(openColorGroups[group.id]);
+                    const editedInGroup = group.rows.filter(
+                      (row) => appearance.tokenOverrides?.[row.key]
+                    ).length;
+                    return (
+                      <div key={group.id} data-testid={`appearance-color-group-${group.id}`}>
+                        <button
+                          type="button"
+                          data-testid={`appearance-color-group-toggle-${group.id}`}
+                          aria-expanded={isOpen}
+                          onClick={() =>
+                            setOpenColorGroups((prev) => ({ ...prev, [group.id]: !prev[group.id] }))
+                          }
+                          className="w-full flex items-center gap-1.5 px-2 py-1 text-left hover:bg-ui-control-hover cursor-pointer"
+                        >
+                          <ChevronRight
+                            className={`w-3 h-3 text-ui-icon-muted shrink-0 transition-transform ${
+                              isOpen ? 'rotate-90' : ''
+                            }`}
+                          />
+                          <span className="text-[10px] font-medium text-ui-secondary flex-1 min-w-0 truncate">
+                            {t(group.label)}
+                            {editedInGroup > 0 && (
+                              <span className="ml-1 font-ui-mono text-[9px] text-ui-accent">
+                                ({editedInGroup})
+                              </span>
+                            )}
+                          </span>
+                          {/* Swatch strip previews the group's colors while collapsed */}
+                          <span className="flex items-center shrink-0">
+                            {group.rows.map((row) => (
+                              <span
+                                key={row.key}
+                                className="w-2.5 h-2.5 -ml-0.5 first:ml-0 rounded-full border border-ui-strong/60"
+                                style={{
+                                  backgroundColor: colorTokenToHex6(resolvedTheme.tokens[row.key], '#808080'),
+                                }}
+                              />
+                            ))}
+                          </span>
+                        </button>
+
+                        {isOpen && (
+                          <div className="divide-y divide-ui-subtle bg-ui-panel">
+                            {group.rows.map(({ key, label, hint }) => {
+                              const isOverridden = Boolean(appearance.tokenOverrides?.[key]);
+                              const resolvedVal = resolvedTheme.tokens[key];
+                              const displayVal =
+                                tokenDrafts[key] ?? appearance.tokenOverrides?.[key] ?? resolvedVal;
+                              const swatchHex = colorTokenToHex6(resolvedVal, '#808080');
+                              const trLabel = t(label);
+
+                              return (
+                                <div
+                                  key={key}
+                                  data-testid={`token-override-row-${key}`}
+                                  className="flex items-center gap-1.5 pl-6 pr-2 py-1"
+                                >
+                                  <input
+                                    type="color"
+                                    aria-label={t('{label} color picker', { label: trLabel })}
+                                    data-testid={`token-picker-${key}`}
+                                    value={swatchHex}
+                                    onChange={(e) => {
+                                      const hex = e.target.value;
+                                      setTokenDrafts((prev) => ({ ...prev, [key]: hex }));
+                                      handleSetTokenOverride(key, hex);
+                                    }}
+                                    className="w-5 h-5 rounded-ui-xs cursor-pointer bg-transparent border border-ui-default p-0 shrink-0"
+                                  />
+
+                                  <span className="flex-1 min-w-0" title={`${t(hint)} · ${key}`}>
+                                    <span
+                                      className={`block text-[10px] leading-tight truncate ${
+                                        isOverridden ? 'text-ui-primary font-medium' : 'text-ui-secondary'
+                                      }`}
+                                    >
+                                      {trLabel}
+                                      {isOverridden && <span className="text-ui-accent"> •</span>}
+                                    </span>
+                                    <span className="block text-[9px] leading-tight text-ui-muted truncate">
+                                      {t(hint)}
+                                    </span>
+                                  </span>
+
+                                  <input
+                                    type="text"
+                                    aria-label={t('{label} color value', { label: trLabel })}
+                                    data-testid={`token-input-${key}`}
+                                    value={displayVal}
+                                    spellCheck={false}
+                                    onChange={(e) => {
+                                      const val = e.target.value;
+                                      setTokenDrafts((prev) => ({ ...prev, [key]: val }));
+                                      if (isValidOverrideColorValue(val)) {
+                                        handleSetTokenOverride(key, val);
+                                      }
+                                    }}
+                                    onBlur={() => {
+                                      setTokenDrafts((prev) => {
+                                        const copy = { ...prev };
+                                        delete copy[key];
+                                        return copy;
+                                      });
+                                    }}
+                                    className="w-[76px] h-5 px-1.5 rounded-ui-xs bg-ui-input border border-ui-subtle font-ui-mono tabular-nums text-[9.5px] text-ui-primary shrink-0"
+                                  />
+
+                                  <IconButton
+                                    data-testid={`token-reset-${key}`}
+                                    size="xs"
+                                    icon={<RotateCcw className="w-2.5 h-2.5" />}
+                                    title={t('Reset {label}', { label: trLabel })}
+                                    disabled={!isOverridden}
+                                    onClick={() => handleResetSingleToken(key)}
+                                  />
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
             </>
           )}
 
@@ -1814,109 +2237,6 @@ const AppearanceStudioPanel: React.FC<AppearanceStudioDrawerProps> = ({ showToas
                 {t('· Muted {ratio}:1', { ratio: mutedRatio.toFixed(1) })}
               </span>
             </div>
-          </div>
-
-          {/* Custom Token Overrides (Expandable sub-list) */}
-          <div className="rounded-ui-sm border border-ui-subtle bg-ui-header overflow-hidden">
-            <div className="flex items-center justify-between px-2 py-1 border-b border-ui-subtle">
-              <button
-                type="button"
-                data-testid="appearance-token-overrides-toggle"
-                onClick={() => setTokensExpanded((prev) => !prev)}
-                className="flex items-center gap-1 text-[10px] font-medium text-ui-secondary hover:text-ui-primary cursor-pointer"
-              >
-                <SlidersHorizontal className="w-3 h-3 text-ui-icon-muted" />
-                <span>{t('Custom Token Overrides')}</span>
-                {activeOverrideCount > 0 && (
-                  <span className="font-ui-mono text-[9.5px] text-ui-accent">
-                    ({activeOverrideCount})
-                  </span>
-                )}
-              </button>
-              {activeOverrideCount > 0 && (
-                <button
-                  type="button"
-                  data-testid="appearance-clear-overrides-btn"
-                  onClick={handleClearAllOverrides}
-                  className="text-[9.5px] text-ui-muted hover:text-ui-primary cursor-pointer"
-                >
-                  {t('Clear all')}
-                </button>
-              )}
-            </div>
-
-            {tokensExpanded && (
-              <div className="divide-y divide-ui-subtle">
-                {OVERRIDABLE_TOKEN_ROWS.map(({ key, label }) => {
-                  const isOverridden = Boolean(appearance.tokenOverrides?.[key]);
-                  const resolvedVal = resolvedTheme.tokens[key];
-                  const displayVal = tokenDrafts[key] ?? appearance.tokenOverrides?.[key] ?? resolvedVal;
-                  const swatchHex = colorTokenToHex6(resolvedVal, '#808080');
-                  const trLabel = t(label);
-
-                  return (
-                    <div
-                      key={key}
-                      data-testid={`token-override-row-${key}`}
-                      className="flex items-center gap-1.5 px-2 py-1"
-                    >
-                      <span
-                        className={`text-[10px] truncate flex-1 min-w-0 ${
-                          isOverridden ? 'text-ui-primary font-medium' : 'text-ui-secondary'
-                        }`}
-                        title={key}
-                      >
-                        {trLabel}
-                      </span>
-
-                      <input
-                        type="color"
-                        aria-label={t('{label} color picker', { label: trLabel })}
-                        data-testid={`token-picker-${key}`}
-                        value={swatchHex}
-                        onChange={(e) => {
-                          const hex = e.target.value;
-                          setTokenDrafts((prev) => ({ ...prev, [key]: hex }));
-                          handleSetTokenOverride(key, hex);
-                        }}
-                        className="w-5 h-5 rounded-ui-xs cursor-pointer bg-transparent border border-ui-default p-0 shrink-0"
-                      />
-
-                      <input
-                        type="text"
-                        aria-label={t('{label} color value', { label: trLabel })}
-                        data-testid={`token-input-${key}`}
-                        value={displayVal}
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          setTokenDrafts((prev) => ({ ...prev, [key]: val }));
-                          if (isValidOverrideColorValue(val)) {
-                            handleSetTokenOverride(key, val);
-                          }
-                        }}
-                        onBlur={() => {
-                          setTokenDrafts((prev) => {
-                            const copy = { ...prev };
-                            delete copy[key];
-                            return copy;
-                          });
-                        }}
-                        className="w-[84px] h-5 px-1.5 rounded-ui-xs bg-ui-input border border-ui-subtle font-ui-mono tabular-nums text-[9.5px] text-ui-primary shrink-0"
-                      />
-
-                      <IconButton
-                        data-testid={`token-reset-${key}`}
-                        size="xs"
-                        icon={<RotateCcw className="w-2.5 h-2.5" />}
-                        title={t('Reset {label}', { label: trLabel })}
-                        disabled={!isOverridden}
-                        onClick={() => handleResetSingleToken(key)}
-                      />
-                    </div>
-                  );
-                })}
-              </div>
-            )}
           </div>
 
           {/* Theme Sharing (.inktheme Export/Import & Copy/Paste Code) */}

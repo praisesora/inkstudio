@@ -12,6 +12,7 @@ import {
   formatWorkTimeHoursMinutes,
 } from '../utils/artworkTimeTracker';
 import { useI18n } from '../i18n';
+import { getCanvasTextureLabel } from './CanvasTexturePicker';
 
 function rgbToHsv(r: number, g: number, b: number): { h: number; s: number; v: number } {
   const rn = r / 255;
@@ -55,10 +56,11 @@ export interface InfoPanelProps {
 
 export const InfoPanel: React.FC<InfoPanelProps> = React.memo(
   ({ layers = [], colorMode: colorModeProp, themePreset = 'modern', tracker = artworkTimeTracker }) => {
-    const { t } = useI18n();
+    const { t, td } = useI18n();
     const activeDocumentId = useDocumentStore((s) => s.activeDocumentId);
     const dimensions = useDocumentStore((s) => s.dimensions);
     const storeColorMode = useDocumentStore((s) => s.colorMode);
+    const canvasTexture = useDocumentStore((s) => s.canvasTexture);
     const primaryColor = useToolStore((s) => s.primaryColor);
     const colorMode = colorModeProp ?? storeColorMode;
 
@@ -290,6 +292,21 @@ export const InfoPanel: React.FC<InfoPanelProps> = React.memo(
             <span className="font-ui-mono tabular-nums text-ui-primary">
               {visibleLayerCount} / {layers.length}
             </span>
+          </div>
+          <div className="flex items-center justify-between gap-2 text-[10px]">
+            <span className="text-ui-muted shrink-0">{t('Canvas Texture')}</span>
+            <button
+              type="button"
+              data-testid="info-canvas-texture-button"
+              onClick={() => uiStoreActions.setCanvasTextureModalOpen(true)}
+              disabled={!activeDocumentId}
+              className="font-ui-mono truncate text-ui-accent hover:underline disabled:opacity-40 disabled:no-underline cursor-pointer"
+              title={t('Change canvas or paper texture overlay')}
+            >
+              {canvasTexture
+                ? `${td(getCanvasTextureLabel(canvasTexture.textureId))} · ${Math.round(canvasTexture.strength * 100)}%`
+                : t('None')}
+            </button>
           </div>
           <div className="flex items-center justify-between text-[10px]">
             <span className="text-ui-muted flex items-center gap-1">

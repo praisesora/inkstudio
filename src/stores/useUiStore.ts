@@ -34,6 +34,7 @@ import { useUpdaterStore } from './useUpdaterStore';
 
 const PIGMENT_TO_LEGACY_ACCENT: Record<AccentPigmentId, ModernAccentColor> = {
   neutral: 'neutral',
+  jade: 'green',
   vermilion: 'burgundy',
   prussian: 'blue',
   matcha: 'green',
@@ -143,10 +144,14 @@ export interface UiStoreState {
 
   // Modals & Live Drawers
   isNewCanvasModalOpen: boolean;
+  isCanvasTextureModalOpen: boolean;
   isResizeCanvasModalOpen: boolean;
   canvasResizeDraft: CanvasResizeDraft | null;
   isResizeInspectorCollapsed: boolean;
   isSettingsModalOpen: boolean;
+  settingsModalInitialTab: string | null;
+  settingsModalInitialSearch: string | null;
+  isSearchCommandsOpen: boolean;
   isAppearanceStudioOpen: boolean;
   isAboutModalOpen: boolean;
   isToneModalOpen: boolean;
@@ -214,10 +219,14 @@ const createInitialUiState = (): UiStoreState => {
     appSettings: initialSettings,
 
     isNewCanvasModalOpen: false,
+    isCanvasTextureModalOpen: false,
     isResizeCanvasModalOpen: false,
     canvasResizeDraft: null,
     isResizeInspectorCollapsed: false,
     isSettingsModalOpen: false,
+    settingsModalInitialTab: null,
+    settingsModalInitialSearch: null,
+    isSearchCommandsOpen: false,
     isAppearanceStudioOpen: false,
     isAboutModalOpen: false,
     isToneModalOpen: false,
@@ -398,6 +407,10 @@ export const uiStoreActions = {
     useUiStore.setState({ isNewCanvasModalOpen: open });
   },
 
+  setCanvasTextureModalOpen(open: boolean): void {
+    useUiStore.setState({ isCanvasTextureModalOpen: open });
+  },
+
   setResizeCanvasModalOpen(open: boolean, initialDimensions?: CanvasDimensions): void {
     if (open) {
       const dims = initialDimensions ?? useDocumentStore.getState().dimensions;
@@ -431,8 +444,24 @@ export const uiStoreActions = {
     useUiStore.setState({ isResizeInspectorCollapsed: collapsed });
   },
 
-  setSettingsModalOpen(open: boolean): void {
-    useUiStore.setState({ isSettingsModalOpen: open });
+  setSettingsModalOpen(
+    open: boolean,
+    initialTab?: string | null,
+    initialSearch?: string | null
+  ): void {
+    useUiStore.setState({
+      isSettingsModalOpen: open,
+      settingsModalInitialTab: open ? (initialTab ?? null) : null,
+      settingsModalInitialSearch: open ? (initialSearch ?? null) : null,
+    });
+  },
+
+  setSearchCommandsOpen(open: boolean): void {
+    useUiStore.setState({ isSearchCommandsOpen: open });
+  },
+
+  toggleSearchCommands(): void {
+    useUiStore.setState((prev) => ({ isSearchCommandsOpen: !prev.isSearchCommandsOpen }));
   },
 
   setAppearanceStudioOpen(open: boolean): void {
@@ -601,8 +630,10 @@ export function selectIsAnyModalOpen(
 ): boolean {
   return (
     state.isNewCanvasModalOpen ||
+    state.isCanvasTextureModalOpen ||
     state.isResizeCanvasModalOpen ||
     state.isSettingsModalOpen ||
+    state.isSearchCommandsOpen ||
     state.isAboutModalOpen ||
     state.isToneModalOpen ||
     state.isTimelapseExportModalOpen ||

@@ -4,7 +4,7 @@
 //! (zero JS serialization or IPC pixel transfers!).
 
 use crate::document::{
-    CanvasColorMode, CanvasDimensions, Document, LayerNode, LayerNodeMeta,
+    CanvasColorMode, CanvasDimensions, CanvasTextureConfig, Document, LayerNode, LayerNodeMeta,
 };
 use crate::memory::ScratchBackend;
 use crate::tiles::{
@@ -52,6 +52,8 @@ struct RecoveryManifest {
     work_time_ms: u64,
     #[serde(default)]
     timelapse: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    canvas_texture: Option<CanvasTextureConfig>,
 }
 
 fn default_dpi() -> u32 {
@@ -314,6 +316,7 @@ pub fn encode_document_checkpoint(
         timestamp: crate::history::unix_now_ms(),
         work_time_ms: doc.work_time_ms,
         timelapse: doc.timelapse.clone(),
+        canvas_texture: doc.canvas_texture.clone(),
     };
     let manifest_json = serde_json::to_string(&manifest)
         .map_err(|e| format!("Failed to serialize recovery manifest: {e}"))?;
@@ -453,6 +456,7 @@ pub fn replay_recovery_into_document(
     );
     doc.work_time_ms = manifest.work_time_ms;
     doc.timelapse = manifest.timelapse;
+    doc.canvas_texture = manifest.canvas_texture.and_then(|c| c.sanitized());
     Ok((doc, strokes_replayed, mutations_replayed))
 }
 

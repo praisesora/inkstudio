@@ -85,4 +85,81 @@ describe('2D Animation Engine & Cel Timeline', () => {
       'cel-2': false,
     });
   });
+
+  it('never binds the Background layer as Frame 1 cel', () => {
+    const bgLayer: LayerItem = {
+      id: 'layer-bg-doc-1',
+      name: 'Background',
+      type: 'raster',
+      visible: true,
+      opacity: 1,
+      blendMode: 'normal',
+      locked: true,
+      collapsed: false,
+      parentId: null,
+    };
+    const tl = createDefaultAnimationTimeline([bgLayer, dummyLayer]);
+    expect(tl.cels[0]).toBe('layer-1');
+
+    const onlyBgTl = createDefaultAnimationTimeline([bgLayer]);
+    expect(onlyBgTl.cels[0]).toBeUndefined();
+  });
+
+  it('finds prior and upcoming cels across empty frame gaps (animating on 2s/3s) and orders farthest-first', () => {
+    let tl = createDefaultAnimationTimeline();
+    tl = setFrameCel(tl, 0, 'cel-0');
+    tl = setFrameCel(tl, 3, 'cel-3');
+    tl = setFrameCel(tl, 9, 'cel-9');
+    tl.currentFrame = 6;
+    tl.onionSkin.prevFrames = 2;
+    tl.onionSkin.nextFrames = 2;
+    tl.onionSkin.opacity = 0.4;
+
+    const onion = getOnionSkinFrames(tl);
+    expect(onion.map((f) => f.frame)).toEqual([0, 3, 9]);
+    // Farthest prev (frame 0) comes before closest prev (frame 3) with lower opacity
+    expect(onion[0].direction).toBe('prev');
+    expect(onion[1].direction).toBe('prev');
+    expect(onion[1].opacity).toBeGreaterThan(onion[0].opacity);
+    expect(onion[2].direction).toBe('next');
+    expect(onion[2].opacity).toBeCloseTo(0.4);
+  });
+
+  it('hides onion skin while playing, supports 0 prev/next frames, and skips current/deleted layers', () => {
+    let tl = createDefaultAnimationTimeline();
+    tl = setFrameCel(tl, 0, 'cel-0');
+    tl = setFrameCel(tl, 1, 'cel-1');
+    tl = setFrameCel(tl, 2, 'cel-2');
+    tl = setFrameCel(tl, 3, 'cel-deleted');
+    tl.currentFrame = 1;
+
+    // Hidden during playback
+    expect(getOnionSkinFrames({ ...tl, isPlaying: true })).toEqual([]);
+
+    // prevFrames = 0 shows ONLY next frames; deleted layers skipped when validLayerIds provided
+    const valid = new Set(['cel-0', 'cel-1', 'cel-2']);
+    const nextOnly = getOnionSkinFrames(
+      {
+        ...tl,
+        onionSkin: { ...tl.onionSkin, prevFrames: 0, nextFrames: 2 },
+      },
+      valid
+    );
+    expect(nextOnly.map((f) => f.layerId)).toEqual(['cel-2']);
+
+    // nextFrames = 0 shows ONLY prev frames
+    const prevOnly = getOnionSkinFrames(
+      {
+        ...tl,
+        onionSkin: { ...tl.onionSkin, prevFrames: 2, nextFrames: 0 },
+      },
+      valid
+    );
+    expect(prevOnly.map((f) => f.layerId)).toEqual(['cel-0']);
+
+    // Shared cel held across frames never ghosts the current cel itself
+    const heldTl = setFrameCel(setFrameCel(tl, 0, 'cel-1'), 1, 'cel-1');
+    const heldOnion = getOnionSkinFrames(heldTl, valid);
+    expect(heldOnion.some((f) => f.layerId === 'cel-1')).toBe(false);
+  });
 });

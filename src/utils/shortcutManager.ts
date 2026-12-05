@@ -8,6 +8,7 @@ import {
   ShortcutOverrides,
 } from '../types/settings';
 import { ALL_BUILTIN_BRUSHES, ALL_BUILTIN_BRUSH_SECTIONS } from './presetBrushes';
+import { isBuiltinBrushDeleted } from './brushStorage';
 import { CustomSubToolGroup, buildBrushToCustomGroupMap } from './subToolGroups';
 import { t, td } from '../i18n';
 
@@ -369,6 +370,13 @@ export const DEFAULT_COMMANDS: readonly CommandDefinition[] = [
     description: 'Save document to a new file',
     category: 'Menu',
     defaultShortcut: 'Ctrl+Shift+S',
+  },
+  {
+    id: 'app.searchCommands',
+    label: 'Search Commands',
+    description: 'Open Search Commands palette to find and run commands, tools, and panels',
+    category: 'Menu',
+    defaultShortcut: 'Ctrl+F',
   },
   {
     id: 'app.preferences',
@@ -1255,8 +1263,9 @@ export function buildSubToolShortcutCommands(
     });
   }
 
-  // 3. Built-in Sub Tools (Brush + Decoration)
+  // 3. Built-in Sub Tools (Brush + Decoration), excluding user-deleted defaults
   for (const builtin of ALL_BUILTIN_BRUSHES) {
+    if (isBuiltinBrushDeleted(builtin.id)) continue;
     const owner = ownerMap.get(builtin.id);
     const sectionLabel = owner ? owner.name : sectionLabelMap.get(builtin.category) || builtin.badge;
     result.push({

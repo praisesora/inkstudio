@@ -2,8 +2,8 @@
 //! and Copy-on-Write Undo/Redo stack.
 
 use super::types::{
-    BlendMode, CanvasColorMode, CanvasDimensions, DocumentId, DocumentMetaSnapshot,
-    ExpressionColor, LayerId, LayerNodeMeta, LayerPropsPatch, LayerType,
+    BlendMode, CanvasColorMode, CanvasDimensions, CanvasTextureConfig, DocumentId,
+    DocumentMetaSnapshot, ExpressionColor, LayerId, LayerNodeMeta, LayerPropsPatch, LayerType,
 };
 use crate::history::{
     format_time_hms, next_history_id, unix_now_ms, AppliedHistoryChange, CanvasResizeDelta,
@@ -61,6 +61,8 @@ pub struct Document {
     pub straight_ruler: Option<serde_json::Value>,
     pub animation_timeline: Option<serde_json::Value>,
     pub timelapse: Option<serde_json::Value>,
+    /// Non-destructive canvas/paper surface texture overlay rendered above all layers (hidden from Layers).
+    pub canvas_texture: Option<CanvasTextureConfig>,
     pub work_time_ms: u64,
     pub preview_data_url: Option<String>,
     /// Active sparse `R8Unorm` selection mask (and optional floating selection pixels).
@@ -79,6 +81,30 @@ impl Document {
         color_mode: CanvasColorMode,
         background_hex: &str,
         default_tone_frequency: f32,
+        max_history_steps: usize,
+    ) -> Self {
+        Self::new_blank_with_texture(
+            id,
+            name,
+            dimensions,
+            color_mode,
+            background_hex,
+            default_tone_frequency,
+            None,
+            max_history_steps,
+        )
+    }
+
+    /// Creates a brand new blank document with an optional top-level canvas/paper surface texture overlay.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_blank_with_texture(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        dimensions: CanvasDimensions,
+        color_mode: CanvasColorMode,
+        background_hex: &str,
+        default_tone_frequency: f32,
+        canvas_texture: Option<CanvasTextureConfig>,
         max_history_steps: usize,
     ) -> Self {
         let doc_id_str = id.into();
@@ -131,6 +157,7 @@ impl Document {
             straight_ruler: None,
             animation_timeline: None,
             timelapse: None,
+            canvas_texture: canvas_texture.and_then(|c| c.sanitized()),
             work_time_ms: 0,
             preview_data_url: None,
             selection: None,
@@ -183,12 +210,78 @@ impl Document {
             straight_ruler: None,
             animation_timeline: None,
             timelapse: None,
+            canvas_texture: None,
             work_time_ms: 0,
             preview_data_url: None,
             selection: None,
             dirty_for_render: true,
             last_accessed_ms: now,
         }
+    }
+
+    /// Updates the document's non-destructive canvas/paper surface texture overlay.
+    /// Does not modify `self.layers`, so the texture remains invisible in the Layers panel.
+    pub fn set_canvas_texture(
+        &mut self,
+        next: Option<CanvasTextureConfig>,
+        record_history: bool,
+    ) -> bool {
+        self.set_canvas_texture_with_before(None, next, record_history)
+    }
+
+    /// Updates the document's canvas texture overlay, optionally supplying the pre-preview
+    /// `before_override` state when committing a live-preview modal edit without a 1-frame flash.
+    pub fn set_canvas_texture_with_before(
+        &mut self,
+        before_override: Option<Option<CanvasTextureConfig>>,
+        next: Option<CanvasTextureConfig>,
+        record_history: bool,
+    ) -> bool {
+        let sanitized = next.and_then(|c| c.sanitized());
+        let before = match before_override {
+            Some(b) => b.and_then(|c| c.sanitized()),
+            None => self.canvas_texture.clone(),
+        };
+        let state_changed = self.canvas_texture != sanitized;
+        let history_changed = before != sanitized;
+        if !state_changed && !(record_history && history_changed) {
+            return false;
+        }
+        self.canvas_texture = sanitized.clone();
+        self.dirty_for_render = true;
+
+        if record_history && history_changed {
+            let now = unix_now_ms();
+            let label = match sanitized.as_ref() {
+                Some(cfg) => format!("Canvas Texture ({})", cfg.texture_id),
+                None => "Remove Canvas Texture".to_string(),
+            };
+            let delta_val = serde_json::json!({
+                "beforeCanvasTexture": before,
+                "afterCanvasTexture": sanitized,
+            });
+            self.history.push(HistoryEntry {
+                meta: HistoryItemMeta {
+                    id: next_history_id("hist", now),
+                    action_type: "canvas-texture".to_string(),
+                    label,
+                    timestamp: now,
+                    time_formatted: format_time_hms(now),
+                    thumbnail_url: String::new(),
+                    layer_id: self.active_layer_id.clone(),
+                    undone: false,
+                },
+                tile_deltas: Vec::new(),
+                layer_tree_delta: None,
+                canvas_resize_delta: None,
+                document_state_delta: Some(delta_val),
+                peer_id: None,
+                stroke_id: None,
+                is_mask_edit: false,
+            });
+        }
+
+        true
     }
 
     #[inline]
@@ -287,6 +380,7 @@ impl Document {
             straight_ruler: self.straight_ruler.clone(),
             animation_timeline: self.animation_timeline.clone(),
             timelapse: self.timelapse.clone(),
+            canvas_texture: self.canvas_texture.clone(),
             work_time_ms: self.work_time_ms,
         }
     }
@@ -1808,7 +1902,11 @@ impl Document {
             }
         }
 
-        if !changed_layers.is_empty() || dimensions_changed || layers_changed {
+        if !changed_layers.is_empty()
+            || dimensions_changed
+            || layers_changed
+            || last_doc_delta.is_some()
+        {
             self.dirty_for_render = true;
         }
 
@@ -1987,6 +2085,27 @@ impl Document {
             }
         }
 
+        // 4. Document-level canvas texture overlay restoration
+        if let Some(ref doc_delta) = entry.document_state_delta {
+            if let Some(obj) = doc_delta.as_object() {
+                let key = if is_undo {
+                    "beforeCanvasTexture"
+                } else {
+                    "afterCanvasTexture"
+                };
+                if let Some(val) = obj.get(key) {
+                    if val.is_null() {
+                        self.canvas_texture = None;
+                    } else if let Ok(cfg) =
+                        serde_json::from_value::<CanvasTextureConfig>(val.clone())
+                    {
+                        self.canvas_texture = cfg.sanitized();
+                    }
+                    self.dirty_for_render = true;
+                }
+            }
+        }
+
         (
             AppliedHistoryChange {
                 changed_layer_ids,
@@ -2119,6 +2238,7 @@ impl Document {
             straight_ruler: self.straight_ruler.clone(),
             animation_timeline: self.animation_timeline.clone(),
             timelapse: self.timelapse.clone(),
+            canvas_texture: self.canvas_texture.clone(),
             work_time_ms: self.work_time_ms,
             preview_data_url: None,
             selection: None,

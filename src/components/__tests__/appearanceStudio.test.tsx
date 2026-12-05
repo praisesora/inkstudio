@@ -6,7 +6,7 @@ import { SettingsModal } from '../SettingsModal';
 import { Header } from '../Header';
 import { selectIsAnyModalOpen, uiStoreActions, useUiStore } from '../../stores';
 import {
-  BUILT_IN_LOOK_PRESET_IDS,
+  PICKER_LOOK_PRESET_IDS,
   DEFAULT_APPEARANCE_CONFIG,
   INK_THEME_FORMAT_ID,
   INK_THEME_SCHEMA_VERSION,
@@ -494,14 +494,15 @@ describe('Live Appearance Studio Drawer (Pass 4)', () => {
     expect(drawer.getAttribute('aria-modal')).toBeNull();
     expect(selectIsAnyModalOpen(useUiStore.getState())).toBe(false);
 
-    // All 6 curated Look Presets are rendered
-    for (const presetId of BUILT_IN_LOOK_PRESET_IDS) {
+    // All 6 picker Look Presets are rendered (Ink Noir replaces Sumi Sepia's card)
+    for (const presetId of PICKER_LOOK_PRESET_IDS) {
       expect(dom.container.findByAttr('data-testid', `look-preset-${presetId}`)).not.toBeNull();
     }
 
     const docEl = dom.mockDoc.documentElement;
-    expect(docEl.getAttribute('data-look-preset')).toBe('graphite-atelier');
-    expect(docEl.style.getPropertyValue('--ui-bg-panel')).toBe('#202020');
+    expect(docEl.getAttribute('data-look-preset')).toBe('ink-noir');
+    expect(docEl.style.getPropertyValue('--ui-bg-panel')).toBe('#151610');
+    expect(dom.container.findByAttr('data-testid', 'look-preset-sumi-sepia')).toBeNull();
 
     // Click Warm Paper Light -> immediate live mutation on :root
     const warmBtn = dom.container.findByAttr('data-testid', 'look-preset-warm-paper-light')!;
@@ -581,11 +582,11 @@ describe('Live Appearance Studio Drawer (Pass 4)', () => {
     act(() => clickEl(undoBtn()));
     expect(useUiStore.getState().appSettings.appearance).toEqual(afterMix1);
 
-    // Reset restores factory Graphite Atelier defaults and pushes prior state to undo stack
+    // Reset restores factory Ink Noir defaults and pushes prior state to undo stack
     act(() => clickEl(resetBtn()));
     expect(useUiStore.getState().appSettings.appearance).toEqual(DEFAULT_APPEARANCE_CONFIG);
-    expect(dom.mockDoc.documentElement.getAttribute('data-look-preset')).toBe('graphite-atelier');
-    expect(showToast).toHaveBeenCalledWith('Appearance reset to Graphite Atelier');
+    expect(dom.mockDoc.documentElement.getAttribute('data-look-preset')).toBe('ink-noir');
+    expect(showToast).toHaveBeenCalledWith('Appearance reset to Ink Noir');
 
     // Can even undo a Reset!
     act(() => clickEl(undoBtn()));
@@ -601,9 +602,9 @@ describe('Live Appearance Studio Drawer (Pass 4)', () => {
     });
 
     const docEl = dom.mockDoc.documentElement;
-    // Initial theme when opened is Graphite Atelier (dark, #202020)
+    // Initial theme when opened is Ink Noir (dark, #151610)
     expect(docEl.getAttribute('data-color-scheme')).toBe('dark');
-    expect(docEl.style.getPropertyValue('--ui-bg-panel')).toBe('#202020');
+    expect(docEl.style.getPropertyValue('--ui-bg-panel')).toBe('#151610');
 
     // Switch live draft to Daylight Crisp (light)
     const daylightBtn = dom.container.findByAttr('data-testid', 'look-preset-daylight-crisp')!;
@@ -617,10 +618,10 @@ describe('Live Appearance Studio Drawer (Pass 4)', () => {
 
     const compareBtn = dom.container.findByAttr('data-testid', 'appearance-compare-btn')!;
 
-    // Hold pointerdown -> temporarily previews original dark Graphite Atelier on :root
+    // Hold pointerdown -> temporarily previews original dark Ink Noir on :root
     act(() => firePointer(compareBtn, 'pointerdown'));
     expect(docEl.getAttribute('data-color-scheme')).toBe('dark');
-    expect(docEl.style.getPropertyValue('--ui-bg-panel')).toBe('#202020');
+    expect(docEl.style.getPropertyValue('--ui-bg-panel')).toBe('#151610');
     expect(
       dom.container.findByAttr('data-testid', 'appearance-studio-drawer')?.getAttribute('data-comparing')
     ).toBe('true');
@@ -652,7 +653,9 @@ describe('Live Appearance Studio Drawer (Pass 4)', () => {
 
     const warmthSlider = dom.container.findByAttr('data-testid', 'appearance-warmth-slider')!;
     act(() => fireKey(warmthSlider, 'ArrowRight'));
-    expect(useUiStore.getState().appSettings.appearance.surfaceWarmth).toBe(1);
+    expect(useUiStore.getState().appSettings.appearance.surfaceWarmth).toBe(
+      DEFAULT_APPEARANCE_CONFIG.surfaceWarmth + 1
+    );
     act(() => clickEl(dom.container.findByAttr('data-testid', 'appearance-warmth-neutral-btn')!));
     expect(useUiStore.getState().appSettings.appearance.surfaceWarmth).toBe(0);
 
@@ -723,6 +726,10 @@ describe('Live Appearance Studio Drawer (Pass 4)', () => {
     act(() => clickEl(gridBtn));
     expect(useUiStore.getState().appSettings.appearance.brushListStyle).toBe('grid');
 
+    const tipsBtn = brushGroup.findAll((el) => el.tagName === 'BUTTON' && el.textContent === 'Tips')[0]!;
+    act(() => clickEl(tipsBtn));
+    expect(useUiStore.getState().appSettings.appearance.brushListStyle).toBe('tips');
+
     const thumbGroup = dom.container.findByAttr('data-testid', 'appearance-layer-thumb-size')!;
     const largeBtn = thumbGroup.findAll((el) => el.tagName === 'BUTTON' && el.textContent === 'Large')[0]!;
     act(() => clickEl(largeBtn));
@@ -758,6 +765,9 @@ describe('Live Appearance Studio Drawer (Pass 4)', () => {
     // WCAG badge shows healthy AAA contrast by default
     expect(dom.container.findByAttr('data-testid', 'appearance-wcag-badge')?.textContent).toContain('AAA');
 
+    // Colors live in the Surface tab, grouped; open Text & Icons
+    act(() => clickEl(dom.container.findByAttr('data-testid', 'appearance-color-group-toggle-text')!));
+
     // Override Primary Text to low-contrast dark grey -> triggers Low contrast warning
     const primaryTextInput = dom.container.findByAttr('data-testid', 'token-input---ui-text-primary')!;
     act(() => setInputText(primaryTextInput, '#262626'));
@@ -785,7 +795,7 @@ describe('Live Appearance Studio Drawer (Pass 4)', () => {
     act(() => setInputText(pasteInput, 'INKTHEME1:!!!not-base64!!!'));
     act(() => clickEl(applyCodeBtn));
     expect(dom.container.findByAttr('data-testid', 'appearance-paste-code-error')).not.toBeNull();
-    expect(useUiStore.getState().appSettings.appearance.lookPreset).toBe('graphite-atelier');
+    expect(useUiStore.getState().appSettings.appearance.lookPreset).toBe('ink-noir');
 
     // Reject CSS injection JSON pasted directly
     const maliciousJson = JSON.stringify({
@@ -835,6 +845,55 @@ describe('Live Appearance Studio Drawer (Pass 4)', () => {
     });
     expect(useUiStore.getState().appSettings.appearance.lookPreset).toBe('obsidian-oled');
     expect(showToast).toHaveBeenCalledWith(expect.stringContaining('Import failed:'));
+  });
+
+  it('shows the current look, reverts edits in one click, and saves/applies/removes My Looks', () => {
+    const showToast = vi.fn();
+    uiStoreActions.setAppearanceStudioOpen(true);
+
+    act(() => {
+      root = createRoot(dom.container as unknown as Element);
+      root.render(<AppearanceStudioDrawer showToast={showToast} />);
+    });
+
+    const currentLook = () => dom.container.findByAttr('data-testid', 'appearance-current-look')!;
+    const revertBtn = () => dom.container.findByAttr('data-testid', 'appearance-revert-look-btn');
+    expect(currentLook().textContent).toContain('Ink Noir');
+    expect(revertBtn()).toBeNull();
+
+    // Edit a dial -> marked Edited, Revert appears
+    const warmthSlider = dom.container.findByAttr('data-testid', 'appearance-warmth-slider')!;
+    act(() => fireKey(warmthSlider, 'ArrowRight'));
+    expect(useUiStore.getState().appSettings.appearance.lookPreset).toBe('custom');
+    expect(currentLook().textContent).toContain('Edited');
+
+    // Save the edited look under a custom name
+    act(() => clickEl(dom.container.findByAttr('data-testid', 'appearance-save-look-btn')!));
+    const nameInput = dom.container.findByAttr('data-testid', 'appearance-save-look-input')!;
+    act(() => setInputText(nameInput, 'Night Shift'));
+    act(() => clickEl(dom.container.findByAttr('data-testid', 'appearance-save-look-confirm')!));
+    expect(showToast).toHaveBeenCalledWith('Saved look "Night Shift"');
+    const saved = JSON.parse(localStorage.getItem('ink_studio_saved_looks') ?? '[]');
+    expect(saved).toHaveLength(1);
+    expect(saved[0].name).toBe('Night Shift');
+    const editedAppearance = useUiStore.getState().appSettings.appearance;
+
+    // Revert returns to the untouched Ink Noir preset
+    act(() => clickEl(revertBtn()!));
+    expect(useUiStore.getState().appSettings.appearance.lookPreset).toBe('ink-noir');
+    expect(useUiStore.getState().appSettings.appearance.surfaceWarmth).toBe(
+      DEFAULT_APPEARANCE_CONFIG.surfaceWarmth
+    );
+    expect(revertBtn()).toBeNull();
+
+    // One click re-applies the saved look
+    act(() => clickEl(dom.container.findByAttr('data-testid', 'appearance-saved-look-apply')!));
+    expect(useUiStore.getState().appSettings.appearance).toEqual(editedAppearance);
+
+    // Remove it
+    act(() => clickEl(dom.container.findByAttr('data-testid', 'appearance-saved-look-delete')!));
+    expect(dom.container.findByAttr('data-testid', 'appearance-saved-look')).toBeNull();
+    expect(JSON.parse(localStorage.getItem('ink_studio_saved_looks') ?? '[]')).toHaveLength(0);
   });
 
   it('supports dragging the header to float and re-docking back to the right edge', () => {

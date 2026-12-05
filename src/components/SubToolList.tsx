@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   Droplets,
@@ -30,6 +30,7 @@ import {
   Check,
   X,
   Undo2,
+  RotateCcw,
   GripVertical,
 } from 'lucide-react';
 import {
@@ -48,8 +49,12 @@ import {
   isSupportedBrushFileName,
 } from '../utils/inkbBrushFormat';
 import {
+  deleteBuiltinBrush,
   deleteCustomBrush,
+  getDeletedBuiltinBrushIds,
+  restoreAllBuiltinBrushes,
   saveCustomBrush,
+  subscribeDeletedBuiltinBrushesChanged,
 } from '../utils/brushStorage';
 import { acquireWorkspaceInteractionLock } from '../utils/workspacePointerGuard';
 import { notifyOccludersDirty } from './focus/focusHudUtils';
@@ -67,6 +72,8 @@ import {
 } from '../utils/presetBrushes';
 import {
   DEFAULT_BRUSH_PRESET_ID,
+  deleteSavedBrushSettings,
+  getFallbackBrushPresetId,
   migrateLegacyPresetId,
   saveActiveDecorationPresetId,
   saveActivePresetId,
@@ -142,12 +149,15 @@ interface ActiveGroupTabPointerDrag {
   targetGroupId: string | null;
 }
 
-function resolveBuiltinTipThumbnailUrl(builtin: BuiltinBrushDefinition): string | undefined {
+function resolveBuiltinTipThumbnailUrl(
+  builtin: BuiltinBrushDefinition,
+  allowRibbon = false
+): string | undefined {
   const firstStaticTip = Array.isArray(builtin.staticTips) ? builtin.staticTips[0] : undefined;
   if (firstStaticTip?.assetPath) {
     return resolveStaticBrushAssetUrl(firstStaticTip.assetPath);
   }
-  if (builtin.settings.isRibbon) {
+  if (builtin.settings.isRibbon && !allowRibbon) {
     return undefined;
   }
   if (builtin.tipGenerator) {
@@ -168,6 +178,196 @@ function resolveBuiltinTipThumbnailUrl(builtin: BuiltinBrushDefinition): string 
   }
   return undefined;
 }
+
+/**
+ * High-contrast brush tip dab renderer for the icon-only Tips Grid display mode.
+ * Renders real bitmap/procedural tips when present, and crisp analytical SVG dabs
+ * (hard round, soft radial feather, elliptical, or aliased dot) for round/procedural brushes.
+ */
+const SubToolTipDab: React.FC<{
+  builtin?: BuiltinBrushDefinition;
+  custom?: CspBrush;
+  isLightScheme: boolean;
+  sizePx: number;
+}> = React.memo(({ builtin, custom, isLightScheme, sizePx }) => {
+  const gradId = useId();
+
+  if (custom) {
+    const customTipUrl = custom.tipDataUrl || custom.subTips?.[0]?.dataUrl;
+    const thickness = custom.thickness ?? 1;
+    const thicknessVertical = Boolean(custom.thicknessVertical);
+    const angleDynamics = custom.angleDynamics;
+    const staticAngle =
+      !angleDynamics || angleDynamics === 'none' ? (custom.angle ?? 0) : 0;
+
+    if (customTipUrl) {
+      const scaleX = thicknessVertical ? Math.max(0.28, Math.min(1, thickness)) : 1;
+      const scaleY = !thicknessVertical ? Math.max(0.28, Math.min(1, thickness)) : 1;
+      const transformParts: string[] = [];
+      if (staticAngle) transformParts.push(`rotate(${staticAngle}deg)`);
+      if (scaleX !== 1 || scaleY !== 1) transformParts.push(`scale(${scaleX}, ${scaleY})`);
+
+      return (
+        <img
+          data-testid={`subtool-tip-dab-${custom.id}`}
+          src={customTipUrl}
+          alt=""
+          draggable={false}
+          style={{
+            width: sizePx,
+            height: sizePx,
+            transform: transformParts.length > 0 ? transformParts.join(' ') : undefined,
+          }}
+          className={`object-contain shrink-0 pointer-events-none select-none ${
+            custom.isColorTip
+              ? ''
+              : isLightScheme
+                ? 'invert'
+                : 'brightness-125 drop-shadow-[0_1px_2px_rgba(0,0,0,0.5)]'
+          }`}
+        />
+      );
+    }
+
+    const clampedHardness = Math.max(0, Math.min(1, custom.hardness ?? 1));
+    const rx = thicknessVertical ? Math.max(14, Math.round(42 * Math.min(1, thickness))) : 42;
+    const ry = !thicknessVertical ? Math.max(14, Math.round(42 * Math.min(1, thickness))) : 42;
+    const isSoft = clampedHardness < 0.92;
+    const coreStop = Math.round(clampedHardness * 78);
+
+    return (
+      <svg
+        data-testid={`subtool-tip-dab-${custom.id}`}
+        width={sizePx}
+        height={sizePx}
+        viewBox="0 0 100 100"
+        aria-hidden="true"
+        className="pointer-events-none select-none overflow-visible text-ui-primary"
+      >
+        {isSoft && (
+          <defs>
+            <radialGradient id={gradId} cx="50%" cy="50%" r="50%">
+              <stop offset="0%" stopColor="currentColor" stopOpacity="1" />
+              <stop offset={`${coreStop}%`} stopColor="currentColor" stopOpacity="0.92" />
+              <stop
+                offset={`${Math.min(98, coreStop + Math.round((100 - coreStop) * 0.52))}%`}
+                stopColor="currentColor"
+                stopOpacity="0.34"
+              />
+              <stop offset="100%" stopColor="currentColor" stopOpacity="0" />
+            </radialGradient>
+          </defs>
+        )}
+        <g transform={staticAngle ? `rotate(${staticAngle} 50 50)` : undefined}>
+          <ellipse
+            cx="50"
+            cy="50"
+            rx={rx}
+            ry={ry}
+            fill={isSoft ? `url(#${gradId})` : 'currentColor'}
+          />
+        </g>
+      </svg>
+    );
+  }
+
+  if (builtin) {
+    const tipThumbUrl = resolveBuiltinTipThumbnailUrl(builtin, true);
+    const thickness = builtin.settings.thickness ?? 1;
+    const thicknessVertical = Boolean(builtin.settings.thicknessVertical);
+    const angleDynamics = builtin.settings.customTipAngleDynamics;
+    const staticAngle =
+      !angleDynamics || angleDynamics === 'none'
+        ? (builtin.settings.customTipAngle ?? 0)
+        : 0;
+
+    if (tipThumbUrl) {
+      const scaleX = thicknessVertical ? Math.max(0.28, Math.min(1, thickness)) : 1;
+      const scaleY = !thicknessVertical ? Math.max(0.28, Math.min(1, thickness)) : 1;
+      const transformParts: string[] = [];
+      if (staticAngle) transformParts.push(`rotate(${staticAngle}deg)`);
+      if (scaleX !== 1 || scaleY !== 1) transformParts.push(`scale(${scaleX}, ${scaleY})`);
+
+      return (
+        <img
+          data-testid={`subtool-tip-dab-${builtin.id}`}
+          src={tipThumbUrl}
+          alt=""
+          draggable={false}
+          style={{
+            width: sizePx,
+            height: sizePx,
+            transform: transformParts.length > 0 ? transformParts.join(' ') : undefined,
+          }}
+          className={`object-contain shrink-0 pointer-events-none select-none ${
+            builtin.settings.isColorTip
+              ? ''
+              : isLightScheme
+                ? 'invert'
+                : 'brightness-125 drop-shadow-[0_1px_2px_rgba(0,0,0,0.5)]'
+          }`}
+        />
+      );
+    }
+
+    const isPixelDot = builtin.id === 'dot-pen' || builtin.settings.antiAlias === 0;
+    const clampedHardness = Math.max(0, Math.min(1, builtin.settings.hardness ?? 1));
+    const rx = thicknessVertical ? Math.max(14, Math.round(42 * Math.min(1, thickness))) : 42;
+    const ry = !thicknessVertical ? Math.max(14, Math.round(42 * Math.min(1, thickness))) : 42;
+    const isSoft = !isPixelDot && clampedHardness < 0.92;
+    const coreStop = Math.round(clampedHardness * 78);
+
+    return (
+      <svg
+        data-testid={`subtool-tip-dab-${builtin.id}`}
+        width={sizePx}
+        height={sizePx}
+        viewBox="0 0 100 100"
+        aria-hidden="true"
+        className="pointer-events-none select-none overflow-visible text-ui-primary"
+      >
+        {isSoft && (
+          <defs>
+            <radialGradient id={gradId} cx="50%" cy="50%" r="50%">
+              <stop offset="0%" stopColor="currentColor" stopOpacity="1" />
+              <stop offset={`${coreStop}%`} stopColor="currentColor" stopOpacity="0.92" />
+              <stop
+                offset={`${Math.min(98, coreStop + Math.round((100 - coreStop) * 0.52))}%`}
+                stopColor="currentColor"
+                stopOpacity="0.34"
+              />
+              <stop offset="100%" stopColor="currentColor" stopOpacity="0" />
+            </radialGradient>
+          </defs>
+        )}
+        <g transform={staticAngle ? `rotate(${staticAngle} 50 50)` : undefined}>
+          {isPixelDot ? (
+            <rect
+              x="24"
+              y="24"
+              width="52"
+              height="52"
+              rx="10"
+              fill="currentColor"
+              shapeRendering="crispEdges"
+            />
+          ) : (
+            <ellipse
+              cx="50"
+              cy="50"
+              rx={rx}
+              ry={ry}
+              fill={isSoft ? `url(#${gradId})` : 'currentColor'}
+            />
+          )}
+        </g>
+      </svg>
+    );
+  }
+
+  return <Paintbrush className="w-4 h-4 shrink-0 opacity-75" />;
+});
+SubToolTipDab.displayName = 'SubToolTipDab';
 
 function renderBuiltinIcon(icon: BuiltinBrushDefinition['icon']) {
   if (icon === 'pen') return <PenTool className="w-3 h-3 shrink-0 opacity-80" />;
@@ -230,7 +430,15 @@ function buildCustomBrushPreviewSettings(custom: CspBrush): Partial<BrushSetting
 
 const STROKE_PREVIEW_METRICS: Record<
   DensityPreset,
-  { rowClass: string; compactRowClass: string; strokeW: number; strokeH: number; gridPreviewH: number }
+  {
+    rowClass: string;
+    compactRowClass: string;
+    strokeW: number;
+    strokeH: number;
+    gridPreviewH: number;
+    tipTileMinPx: number;
+    tipIconPx: number;
+  }
 > = {
   compact: {
     rowClass: 'min-h-[28px] py-0.5 px-2',
@@ -238,6 +446,8 @@ const STROKE_PREVIEW_METRICS: Record<
     strokeW: 58,
     strokeH: 20,
     gridPreviewH: 26,
+    tipTileMinPx: 32,
+    tipIconPx: 20,
   },
   balanced: {
     rowClass: 'min-h-[34px] py-1 px-2',
@@ -245,6 +455,8 @@ const STROKE_PREVIEW_METRICS: Record<
     strokeW: 66,
     strokeH: 24,
     gridPreviewH: 30,
+    tipTileMinPx: 38,
+    tipIconPx: 26,
   },
   comfortable: {
     rowClass: 'min-h-[40px] py-1.5 px-2.5',
@@ -252,6 +464,8 @@ const STROKE_PREVIEW_METRICS: Record<
     strokeW: 74,
     strokeH: 28,
     gridPreviewH: 36,
+    tipTileMinPx: 46,
+    tipIconPx: 32,
   },
 };
 
@@ -357,12 +571,19 @@ function detectBrushDropTarget(
       if (targetPresetId === draggedPresetId) {
         return { kind: 'group-section', groupId };
       }
-      const midY = rect.top + rect.height / 2;
+      const isHorizontalTile = el.getAttribute('data-brush-view') === 'tips';
+      const position: 'before' | 'after' = isHorizontalTile
+        ? clientX < rect.left + rect.width / 2
+          ? 'before'
+          : 'after'
+        : clientY < rect.top + rect.height / 2
+          ? 'before'
+          : 'after';
       return {
         kind: 'brush-row',
         groupId,
         targetPresetId,
-        position: clientY < midY ? 'before' : 'after',
+        position,
       };
     }
   }
@@ -448,9 +669,22 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
       return map;
     }, [customBrushes]);
 
+    const [deletedBuiltinIds, setDeletedBuiltinIds] = useState<string[]>(() =>
+      getDeletedBuiltinBrushIds()
+    );
+    useEffect(
+      () =>
+        subscribeDeletedBuiltinBrushesChanged(() => {
+          setDeletedBuiltinIds(getDeletedBuiltinBrushIds());
+        }),
+      []
+    );
+    const deletedBuiltinSet = useMemo(() => new Set(deletedBuiltinIds), [deletedBuiltinIds]);
+
     const allShortcutCommands = useMemo(
       () => [...DEFAULT_COMMANDS, ...buildSubToolShortcutCommands(customBrushes, customGroups)],
-      [customBrushes, customGroups]
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+      [customBrushes, customGroups, deletedBuiltinIds]
     );
 
     const [isImportingSut, setIsImportingSut] = useState(false);
@@ -587,7 +821,8 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
         builtinGroupOrders
       );
       return map;
-    }, [customGroups, customBrushes, brushGroupOverrides, builtinGroupOrders]);
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [customGroups, customBrushes, brushGroupOverrides, builtinGroupOrders, deletedBuiltinIds]);
 
     const builtinGroupMemberIdsRef = useRef(builtinGroupMemberIds);
     builtinGroupMemberIdsRef.current = builtinGroupMemberIds;
@@ -737,39 +972,95 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
       }
     };
 
-    const handleDeleteCustomBrush = async (e: React.MouseEvent | undefined, brush: CspBrush) => {
+    const handleDeleteBrush = async (
+      e: React.MouseEvent | undefined,
+      target: {
+        presetId: BrushPresetId;
+        name: string;
+        custom?: CspBrush;
+        builtin?: BuiltinBrushDefinition;
+      }
+    ) => {
       e?.stopPropagation();
-      const subtitle = brush.badge
-        ? t('{badge} brush', { badge: td(brush.badge) })
-        : t('Imported custom brush');
+      const { presetId, name, custom, builtin } = target;
+      const isCustomBrush = Boolean(custom);
+      const displayName = isCustomBrush ? name : td(name, 'brushName');
+      const subtitle = custom
+        ? custom.badge
+          ? t('{badge} brush', { badge: td(custom.badge) })
+          : t('Imported custom brush')
+        : builtin?.badge
+          ? t('{badge} brush', { badge: td(builtin.badge) })
+          : t('Default brush');
+      const previewImageUrl = custom
+        ? custom.tipDataUrl || custom.subTips?.[0]?.dataUrl
+        : builtin
+          ? resolveBuiltinTipThumbnailUrl(builtin)
+          : undefined;
       const confirmed = await uiStoreActions.confirmDialog({
         variant: 'danger',
         title: t('Delete Brush'),
-        message: t('Are you sure you want to delete this brush?'),
-        detail: t('This permanently removes the brush from your library and cannot be undone.'),
+        message: isCustomBrush
+          ? t('Are you sure you want to delete this brush?')
+          : t('Are you sure you want to delete default brush "{name}"?', { name: displayName }),
+        detail: isCustomBrush
+          ? t('This permanently removes the brush from your library and cannot be undone.')
+          : t('You can restore deleted default brushes anytime from the Sub Tool panel.'),
         confirmLabel: t('Delete'),
         cancelLabel: t('Cancel'),
         preview: {
-          imageUrl: brush.tipDataUrl,
-          title: brush.name,
+          imageUrl: previewImageUrl,
+          title: displayName,
           subtitle,
         },
       });
-      if (confirmed) {
-        await deleteCustomBrush(brush.id);
-        workspaceStoreActions.removeQuickBrush(brush.id);
-        subToolGroupStoreActions.removeBrushFromAllGroups(brush.id);
-        removeOrphanShortcut(getSubToolCommandId(brush.id));
-        setCustomBrushes((prev) => prev.filter((b) => b.id !== brush.id));
-        if (activePreset === brush.id) {
-          const fallbackId = isDecorationMode
-            ? DEFAULT_DECORATION_PRESET_ID ||
-              customBrushes.find((b) => b.id !== brush.id && isDecorationCategory(b.category))?.id ||
-              DEFAULT_BRUSH_PRESET_ID
-            : DEFAULT_BRUSH_PRESET_ID;
-          handleSelectBrushPreset(fallbackId);
+      if (!confirmed) return;
+
+      let remainingCustom = customBrushes;
+      if (custom) {
+        await deleteCustomBrush(custom.id);
+        remainingCustom = customBrushes.filter((b) => b.id !== custom.id);
+        setCustomBrushes(remainingCustom);
+      } else {
+        deleteBuiltinBrush(presetId);
+        deleteSavedBrushSettings(presetId);
+      }
+
+      workspaceStoreActions.removeQuickBrush(presetId);
+      subToolGroupStoreActions.removeBrushFromAllGroups(presetId);
+      removeOrphanShortcut(getSubToolCommandId(presetId));
+
+      const normalizedActive = migrateLegacyPresetId(activePreset);
+      const normalizedDeleted = migrateLegacyPresetId(presetId);
+      if (activePreset === presetId || normalizedActive === normalizedDeleted) {
+        const fallbackId = isDecorationMode
+          ? DECORATION_BRUSHES.find(
+              (b) => b.id !== normalizedDeleted && !deletedBuiltinSet.has(b.id)
+            )?.id ||
+            remainingCustom.find((b) => isDecorationCategory(b.category))?.id ||
+            getFallbackBrushPresetId(remainingCustom, normalizedDeleted)
+          : getFallbackBrushPresetId(remainingCustom, normalizedDeleted);
+        if (fallbackId && fallbackId !== normalizedDeleted) {
+          activateSubToolPreset(fallbackId, remainingCustom);
         }
       }
+      uiStoreActions.showToast(t('Deleted brush "{name}"', { name: displayName }));
+    };
+
+    const handleRestoreDefaultBrushes = async () => {
+      if (deletedBuiltinIds.length === 0) return;
+      const confirmed = await uiStoreActions.confirmDialog({
+        title: t('Restore Default Brushes'),
+        message: t('Restore all {count} deleted default brushes?', {
+          count: deletedBuiltinIds.length,
+        }),
+        detail: t('Your custom brushes and groups will not be affected.'),
+        confirmLabel: t('Restore'),
+        cancelLabel: t('Cancel'),
+      });
+      if (!confirmed) return;
+      restoreAllBuiltinBrushes();
+      uiStoreActions.showToast(t('Restored default brushes'));
     };
 
     const handleCreateNewBrush = async () => {
@@ -1236,6 +1527,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
       const custom = customById.get(presetId);
       if (custom) return { id: custom.id, custom };
       const norm = migrateLegacyPresetId(presetId);
+      if (deletedBuiltinSet.has(norm)) return null;
       const builtin = builtinById.get(norm);
       if (builtin) return { id: builtin.id, builtin };
       return null;
@@ -1347,6 +1639,131 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
             name: displayName,
             shortcut: shortcutSuffix,
           });
+
+      // 0. TIPS MODE: Compact icon-only square brush tip tiles grouped by category
+      if (brushListStyle === 'tips') {
+        return (
+          <div
+            key={presetId}
+            data-testid={`subtool-row-${presetId}`}
+            data-brush-view="tips"
+            data-selected={isSelected ? 'true' : 'false'}
+            data-subtool-drop-row={`${ownerGroupId}|${presetId}`}
+            onPointerDown={(e) => startBrushPointerDrag(e, presetId, name, ownerGroupId)}
+            onClick={() => {
+              if (suppressNextClickRef.current) return;
+              handleSelectBrushPreset(presetId);
+            }}
+            onContextMenu={(e) => openBrushMenu(e, presetId, name, custom)}
+            title={rowTitle}
+            aria-label={displayName}
+            className={`relative group aspect-square p-[3px] rounded-ui-xs border flex items-center justify-center transition-colors cursor-pointer select-none ${
+              isBeingDragged
+                ? 'opacity-40 bg-ui-control-hover border-ui-subtle'
+                : isSelected
+                  ? 'bg-ui-control-active/85 border-ui-accent-border shadow-xs'
+                  : 'bg-ui-input/25 border-transparent hover:bg-ui-control-hover/80 hover:border-ui-default'
+            }`}
+          >
+            {/* Full-height vertical left accent bar for active selection */}
+            {isSelected && (
+              <span
+                aria-hidden="true"
+                className="pointer-events-none absolute left-0 top-0 bottom-0 w-[2.5px] rounded-l-ui-xs bg-ui-accent"
+              />
+            )}
+
+            {/* Vertical left/right insertion bar for horizontal tile reordering */}
+            {dropRowMatch === 'before' && (
+              <div
+                data-testid={`subtool-drop-indicator-before-${presetId}`}
+                className="pointer-events-none absolute -left-[3px] top-1 bottom-1 w-[2px] rounded-full bg-ui-accent z-20"
+              />
+            )}
+            {dropRowMatch === 'after' && (
+              <div
+                data-testid={`subtool-drop-indicator-after-${presetId}`}
+                className="pointer-events-none absolute -right-[3px] top-1 bottom-1 w-[2px] rounded-full bg-ui-accent z-20"
+              />
+            )}
+
+            {/* Recessed inner dab stage so soft radial brushes stand out cleanly */}
+            <div
+              className={`w-full h-full rounded-[2px] flex items-center justify-center overflow-hidden transition-colors ${
+                isSelected ? 'bg-ui-input/90' : 'bg-transparent'
+              }`}
+            >
+              <SubToolTipDab
+                builtin={builtin}
+                custom={custom}
+                isLightScheme={isLightScheme}
+                sizePx={listMetrics.tipIconPx}
+              />
+            </div>
+
+            {custom?.importWarnings && custom.importWarnings.length > 0 && (
+              <span
+                title={custom.importWarnings.join('\n')}
+                className="pointer-events-none absolute top-0.5 left-1 text-ui-warning"
+                aria-label={t('Import warning')}
+              >
+                <AlertTriangle className="w-2.5 h-2.5" />
+              </span>
+            )}
+
+            {/* Pin star (visible when pinned or on hover) */}
+            <button
+              type="button"
+              data-testid={`subtool-quick-pin-${presetId}`}
+              onClick={(e) => handleTogglePinToQuickPanel(presetId, name, e)}
+              title={
+                isPinned
+                  ? t('Remove {name} from Quick Brush Panel', { name: displayName })
+                  : t('Add {name} to Quick Brush Panel', { name: displayName })
+              }
+              aria-label={
+                isPinned
+                  ? t('Remove {name} from Quick Brush Panel', { name: displayName })
+                  : t('Add {name} to Quick Brush Panel', { name: displayName })
+              }
+              aria-pressed={isPinned}
+              className={`absolute top-0.5 right-0.5 w-3.5 h-3.5 rounded-ui-xs flex items-center justify-center cursor-pointer transition-opacity ${
+                isPinned
+                  ? 'opacity-95 text-ui-warning bg-ui-panel/80'
+                  : 'opacity-0 group-hover:opacity-100 focus:opacity-100 text-ui-muted hover:text-ui-warning bg-ui-panel/90'
+              }`}
+            >
+              <Star className="w-2 h-2" fill={isPinned ? 'currentColor' : 'none'} />
+            </button>
+
+            {/* Hover-only options trigger for pen/touch accessibility */}
+            <button
+              type="button"
+              data-testid={`subtool-menu-btn-${presetId}`}
+              onClick={(e) => openBrushMenu(e, presetId, name, custom)}
+              title={t('Sub Tool options for {name} (move group, shortcut, export)', {
+                name: displayName,
+              })}
+              aria-label={t('Options for {name}', { name: displayName })}
+              className="opacity-0 group-hover:opacity-100 focus:opacity-100 absolute bottom-0.5 right-0.5 w-3.5 h-3.5 rounded-ui-xs bg-ui-panel/90 text-ui-muted hover:text-ui-primary flex items-center justify-center cursor-pointer transition-opacity"
+            >
+              <MoreHorizontal className="w-2.5 h-2.5" />
+            </button>
+
+            {boundShortcut && (
+              <span
+                data-testid={`subtool-shortcut-badge-${presetId}`}
+                className="pointer-events-none absolute bottom-0.5 left-1 text-[7.5px] leading-none font-ui-mono tabular-nums px-0.5 py-[1px] rounded-[2px] bg-ui-panel/90 text-ui-accent border border-ui-subtle"
+                title={t('Shortcut: {shortcut}', {
+                  shortcut: formatShortcutLabel(boundShortcut),
+                })}
+              >
+                {formatShortcutLabel(boundShortcut)}
+              </span>
+            )}
+          </div>
+        );
+      }
 
       // 1. GRID MODE: Clean 2-column visual brush cards with stroke preview + name below
       if (brushListStyle === 'grid') {
@@ -1599,16 +2016,18 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
               >
                 <Download className="w-2.5 h-2.5" />
               </button>
-              {custom && (
-                <button
-                  type="button"
-                  onClick={(e) => void handleDeleteCustomBrush(e, custom)}
-                  title={t('Delete brush')}
-                  className="opacity-0 group-hover:opacity-100 text-ui-muted hover:text-ui-danger shrink-0 cursor-pointer"
-                >
-                  <Trash2 className="w-2.5 h-2.5" />
-                </button>
-              )}
+              <button
+                type="button"
+                data-testid={`subtool-delete-btn-${presetId}`}
+                onClick={(e) =>
+                  void handleDeleteBrush(e, { presetId, name, custom, builtin })
+                }
+                title={t('Delete brush')}
+                aria-label={t('Delete {name}', { name: displayName })}
+                className="opacity-0 group-hover:opacity-100 focus:opacity-100 text-ui-muted hover:text-ui-danger shrink-0 cursor-pointer"
+              >
+                <Trash2 className="w-2.5 h-2.5" />
+              </button>
             </div>
           </div>
         );
@@ -1760,16 +2179,18 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
               >
                 <Download className="w-2.5 h-2.5" />
               </button>
-              {custom && (
-                <button
-                  type="button"
-                  onClick={(e) => void handleDeleteCustomBrush(e, custom)}
-                  title={t('Delete brush')}
-                  className="p-0.5 rounded-ui-xs text-ui-muted hover:text-ui-danger cursor-pointer"
-                >
-                  <Trash2 className="w-2.5 h-2.5" />
-                </button>
-              )}
+              <button
+                type="button"
+                data-testid={`subtool-delete-btn-${presetId}`}
+                onClick={(e) =>
+                  void handleDeleteBrush(e, { presetId, name, custom, builtin })
+                }
+                title={t('Delete brush')}
+                aria-label={t('Delete {name}', { name: displayName })}
+                className="p-0.5 rounded-ui-xs text-ui-muted hover:text-ui-danger cursor-pointer"
+              >
+                <Trash2 className="w-2.5 h-2.5" />
+              </button>
             </div>
           </div>
         </div>
@@ -1782,9 +2203,18 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
     ) => (
       <div
         className={
-          brushListStyle === 'grid'
-            ? 'grid grid-cols-2 gap-1.5 pt-0.5'
-            : 'space-y-0.5'
+          brushListStyle === 'tips'
+            ? 'grid gap-1.5 px-0.5 py-1'
+            : brushListStyle === 'grid'
+              ? 'grid grid-cols-2 gap-1.5 pt-0.5'
+              : 'space-y-0.5'
+        }
+        style={
+          brushListStyle === 'tips'
+            ? {
+                gridTemplateColumns: `repeat(auto-fill, minmax(${listMetrics.tipTileMinPx}px, 1fr))`,
+              }
+            : undefined
         }
       >
         {items.map((m) =>
@@ -1862,16 +2292,24 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                   setRenameDraft(group.name);
                 }}
                 onContextMenu={(e) => openGroupMenu(e, group, groupIndex)}
-                className="flex items-center gap-1 min-w-0 flex-1 text-left text-[9.5px] uppercase tracking-[0.06em] text-ui-secondary hover:text-ui-primary select-none cursor-pointer"
+                className={`flex items-center gap-1 min-w-0 flex-1 text-left select-none cursor-pointer ${
+                  brushListStyle === 'tips'
+                    ? 'py-0.5 text-[11px] text-ui-secondary hover:text-ui-primary'
+                    : 'text-[9.5px] uppercase tracking-[0.06em] text-ui-secondary hover:text-ui-primary'
+                }`}
                 title={t('{name} (double-click to rename, right-click for options)', {
                   name: group.name,
                 })}
               >
                 {!isFocusedSingleView &&
                   (isCollapsed ? (
-                    <ChevronRight className="w-2.5 h-2.5 shrink-0 text-ui-icon-muted" />
+                    <ChevronRight
+                      className={`${brushListStyle === 'tips' ? 'w-3 h-3' : 'w-2.5 h-2.5'} shrink-0 text-ui-icon-muted`}
+                    />
                   ) : (
-                    <ChevronDown className="w-2.5 h-2.5 shrink-0 text-ui-icon-muted" />
+                    <ChevronDown
+                      className={`${brushListStyle === 'tips' ? 'w-3 h-3' : 'w-2.5 h-2.5'} shrink-0 text-ui-icon-muted`}
+                    />
                   ))}
                 {group.color ? (
                   <span
@@ -1882,7 +2320,11 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                   renderGroupIcon(group.icon, group.color)
                 )}
                 <span className="truncate font-medium">{group.name}</span>
-                <span className="text-[9px] text-ui-muted font-ui-mono tabular-nums shrink-0">
+                <span
+                  className={`${
+                    brushListStyle === 'tips' ? 'text-[10px] ml-auto pr-1' : 'text-[9px]'
+                  } text-ui-muted font-ui-mono tabular-nums shrink-0`}
+                >
                   {resolvedMembers.length}
                 </span>
               </button>
@@ -1974,7 +2416,9 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                     </button>
                   );
                 })}
-                {(isDecorationMode ? DECORATION_BRUSHES : BUILTIN_BRUSHES).map((bb) => {
+                {(isDecorationMode ? DECORATION_BRUSHES : BUILTIN_BRUSHES)
+                  .filter((bb) => !deletedBuiltinSet.has(bb.id))
+                  .map((bb) => {
                   const inThisGroup = group.brushIds.includes(bb.id);
                   return (
                     <button
@@ -2096,6 +2540,17 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
             />
           </div>
           <div className="flex items-center gap-0.5">
+            {deletedBuiltinIds.length > 0 && (
+              <IconButton
+                size="xs"
+                data-testid="subtool-restore-defaults-btn"
+                onClick={() => void handleRestoreDefaultBrushes()}
+                title={t('Restore Default Brushes ({count} deleted)', {
+                  count: deletedBuiltinIds.length,
+                })}
+                icon={<RotateCcw className="w-2.5 h-2.5" />}
+              />
+            )}
             <IconButton
               size="xs"
               variant="warning"
@@ -2627,17 +3082,29 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                     <button
                       type="button"
                       onClick={() => toggleSection(section.id)}
-                      className="w-full flex items-center justify-between gap-1 px-1 py-0.5 text-[9px] uppercase tracking-[0.06em] text-ui-muted hover:text-ui-primary select-none cursor-pointer"
+                      className={`w-full flex items-center justify-between gap-1 px-1 select-none cursor-pointer ${
+                        brushListStyle === 'tips'
+                          ? 'py-1 text-[11px] text-ui-secondary hover:text-ui-primary rounded-ui-xs hover:bg-ui-control-hover/40'
+                          : 'py-0.5 text-[9px] uppercase tracking-[0.06em] text-ui-muted hover:text-ui-primary'
+                      }`}
                     >
-                      <span className="flex items-center gap-1 min-w-0">
+                      <span className="flex items-center gap-1.5 min-w-0">
                         {isCollapsed ? (
-                          <ChevronRight className="w-2.5 h-2.5 shrink-0 text-ui-icon-muted" />
+                          <ChevronRight
+                            className={`${brushListStyle === 'tips' ? 'w-3 h-3' : 'w-2.5 h-2.5'} shrink-0 text-ui-icon-muted`}
+                          />
                         ) : (
-                          <ChevronDown className="w-2.5 h-2.5 shrink-0 text-ui-icon-muted" />
+                          <ChevronDown
+                            className={`${brushListStyle === 'tips' ? 'w-3 h-3' : 'w-2.5 h-2.5'} shrink-0 text-ui-icon-muted`}
+                          />
                         )}
                         <span className="truncate font-medium">{td(section.label)}</span>
                       </span>
-                      <span className="text-[9px] text-ui-muted font-ui-mono tabular-nums shrink-0">
+                      <span
+                        className={`${
+                          brushListStyle === 'tips' ? 'text-[10px]' : 'text-[9px]'
+                        } text-ui-muted font-ui-mono tabular-nums shrink-0`}
+                      >
                         {resolvedItems.length}
                       </span>
                     </button>
@@ -2654,6 +3121,31 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                 </div>
               );
             })}
+
+          {/* Empty state when all brushes in Brush mode have been deleted */}
+          {!isDecorationMode &&
+            effectiveActiveTab === 'all' &&
+            brushCustomGroups.length === 0 &&
+            !activeBrushDrag &&
+            importedMemberIds.length === 0 &&
+            BUILTIN_BRUSH_SECTIONS.every((sec) => builtinGroupMemberIds[sec.id].length === 0) && (
+              <div
+                data-testid="subtool-brush-empty-state"
+                className="px-2 py-4 text-[10px] text-ui-muted text-center border border-dashed border-ui-default rounded-ui-sm space-y-2"
+              >
+                <div>{t('No brushes available. Import (.inkb / .sut), click New, or restore default brushes.')}</div>
+                {deletedBuiltinIds.length > 0 && (
+                  <button
+                    type="button"
+                    data-testid="subtool-empty-restore-defaults-btn"
+                    onClick={() => void handleRestoreDefaultBrushes()}
+                    className="px-2 py-1 rounded-ui-xs bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-[10px] text-ui-primary cursor-pointer"
+                  >
+                    {t('Restore Default Brushes')}
+                  </button>
+                )}
+              </div>
+            )}
 
           {/* Built-in Sections (full drop targets for cross-group drag & reorder!) */}
           {!isDecorationMode &&
@@ -2693,17 +3185,29 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                     <button
                       type="button"
                       onClick={() => toggleSection(section.id)}
-                      className="w-full flex items-center justify-between gap-1 px-1 py-0.5 text-[9px] uppercase tracking-[0.06em] text-ui-muted hover:text-ui-primary select-none cursor-pointer"
+                      className={`w-full flex items-center justify-between gap-1 px-1 select-none cursor-pointer ${
+                        brushListStyle === 'tips'
+                          ? 'py-1 text-[11px] text-ui-secondary hover:text-ui-primary rounded-ui-xs hover:bg-ui-control-hover/40'
+                          : 'py-0.5 text-[9px] uppercase tracking-[0.06em] text-ui-muted hover:text-ui-primary'
+                      }`}
                     >
-                      <span className="flex items-center gap-1 min-w-0">
+                      <span className="flex items-center gap-1.5 min-w-0">
                         {isCollapsed ? (
-                          <ChevronRight className="w-2.5 h-2.5 shrink-0 text-ui-icon-muted" />
+                          <ChevronRight
+                            className={`${brushListStyle === 'tips' ? 'w-3 h-3' : 'w-2.5 h-2.5'} shrink-0 text-ui-icon-muted`}
+                          />
                         ) : (
-                          <ChevronDown className="w-2.5 h-2.5 shrink-0 text-ui-icon-muted" />
+                          <ChevronDown
+                            className={`${brushListStyle === 'tips' ? 'w-3 h-3' : 'w-2.5 h-2.5'} shrink-0 text-ui-icon-muted`}
+                          />
                         )}
                         <span className="truncate font-medium">{td(section.label)}</span>
                       </span>
-                      <span className="text-[9px] text-ui-muted font-ui-mono tabular-nums shrink-0">
+                      <span
+                        className={`${
+                          brushListStyle === 'tips' ? 'text-[10px]' : 'text-[9px]'
+                        } text-ui-muted font-ui-mono tabular-nums shrink-0`}
+                      >
                         {resolvedItems.length}
                       </span>
                     </button>
@@ -2748,17 +3252,29 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                     <button
                       type="button"
                       onClick={() => toggleSection('custom')}
-                      className="w-full flex items-center justify-between gap-1 px-1 py-0.5 text-[9px] uppercase tracking-[0.06em] text-ui-muted hover:text-ui-primary select-none cursor-pointer"
+                      className={`w-full flex items-center justify-between gap-1 px-1 select-none cursor-pointer ${
+                        brushListStyle === 'tips'
+                          ? 'py-1 text-[11px] text-ui-secondary hover:text-ui-primary rounded-ui-xs hover:bg-ui-control-hover/40'
+                          : 'py-0.5 text-[9px] uppercase tracking-[0.06em] text-ui-muted hover:text-ui-primary'
+                      }`}
                     >
-                      <span className="flex items-center gap-1 min-w-0">
+                      <span className="flex items-center gap-1.5 min-w-0">
                         {collapsedSections.custom ? (
-                          <ChevronRight className="w-2.5 h-2.5 shrink-0 text-ui-icon-muted" />
+                          <ChevronRight
+                            className={`${brushListStyle === 'tips' ? 'w-3 h-3' : 'w-2.5 h-2.5'} shrink-0 text-ui-icon-muted`}
+                          />
                         ) : (
-                          <ChevronDown className="w-2.5 h-2.5 shrink-0 text-ui-icon-muted" />
+                          <ChevronDown
+                            className={`${brushListStyle === 'tips' ? 'w-3 h-3' : 'w-2.5 h-2.5'} shrink-0 text-ui-icon-muted`}
+                          />
                         )}
                         <span className="truncate font-medium">{t('Imported')}</span>
                       </span>
-                      <span className="text-[9px] text-ui-muted font-ui-mono tabular-nums shrink-0">
+                      <span
+                        className={`${
+                          brushListStyle === 'tips' ? 'text-[10px]' : 'text-[9px]'
+                        } text-ui-muted font-ui-mono tabular-nums shrink-0`}
+                      >
                         {resolvedImported.length}
                       </span>
                     </button>
@@ -3073,23 +3589,28 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                 <span>{t('Export (.inkb)')}</span>
               </button>
 
-              {brushContextMenu.customBrush && (
-                <>
-                  <div className="my-0.5 border-t border-ui-subtle" />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const cb = brushContextMenu.customBrush!;
-                      setBrushContextMenu(null);
-                      void handleDeleteCustomBrush(undefined, cb);
-                    }}
-                    className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm hover:bg-ui-danger/15 text-ui-danger cursor-pointer text-left"
-                  >
-                    <Trash2 className="w-3 h-3" />
-                    <span>{t('Delete Brush')}</span>
-                  </button>
-                </>
-              )}
+              <div className="my-0.5 border-t border-ui-subtle" />
+              <button
+                type="button"
+                data-testid="subtool-ctx-delete-brush"
+                onClick={() => {
+                  const target = brushContextMenu;
+                  const builtinTarget = !target.customBrush
+                    ? builtinById.get(migrateLegacyPresetId(target.presetId))
+                    : undefined;
+                  setBrushContextMenu(null);
+                  void handleDeleteBrush(undefined, {
+                    presetId: target.presetId,
+                    name: target.name,
+                    custom: target.customBrush,
+                    builtin: builtinTarget,
+                  });
+                }}
+                className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm hover:bg-ui-danger/15 text-ui-danger cursor-pointer text-left"
+              >
+                <Trash2 className="w-3 h-3" />
+                <span>{t('Delete Brush')}</span>
+              </button>
             </div>,
             document.body
           )}

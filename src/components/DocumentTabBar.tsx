@@ -30,12 +30,13 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
   const handleStartRename = (e: React.MouseEvent, doc: DocumentTab) => {
     e.stopPropagation();
     setEditingId(doc.id);
-    setEditingName(doc.name);
+    setEditingName(doc.name.replace(/\*+$/, '').trim() || t('Untitled'));
   };
 
   const handleFinishRename = (id: string) => {
-    if (editingName.trim() && onRenameDocument) {
-      onRenameDocument(id, editingName.trim());
+    const cleaned = editingName.replace(/\*+$/, '').trim();
+    if (cleaned && onRenameDocument) {
+      onRenameDocument(id, cleaned);
     }
     setEditingId(null);
   };
@@ -51,13 +52,14 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
         {documents.map((doc) => {
           const isActive = doc.id === activeDocumentId;
           const isDirty = Boolean(doc.isDirty);
+          const displayName = doc.name.replace(/\*+$/, '').trim() || t('Untitled');
 
           return (
             <div
               key={doc.id}
               onClick={() => onSelectDocument(doc.id)}
               onDoubleClick={(e) => handleStartRename(e, doc)}
-              title={`${doc.name}${isDirty ? ' *' : ''} (${doc.dimensions.width}×${doc.dimensions.height}px)`}
+              title={`${displayName}${isDirty ? ' *' : ''} (${doc.dimensions.width}×${doc.dimensions.height}px)`}
               className={`group relative h-full flex items-center space-x-1.5 px-2.5 rounded-ui-sm text-[11px] cursor-pointer transition-colors ${
                 isActive
                   ? 'bg-ui-control text-ui-primary font-medium border border-ui-default'
@@ -87,7 +89,7 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
                 />
               ) : (
                 <span className="truncate max-w-[160px] tracking-normal">
-                  {doc.name}
+                  {displayName}
                   {isDirty && (
                     <span
                       data-testid={`dirty-indicator-${doc.id}`}
@@ -106,7 +108,7 @@ export const DocumentTabBar: React.FC<DocumentTabBarProps> = React.memo(({
                   e.stopPropagation();
                   onCloseDocument(doc.id);
                 }}
-                aria-label={t('Close {name}', { name: doc.name })}
+                aria-label={t('Close {name}', { name: displayName })}
                 title={t('Close file')}
                 className={`p-0.5 rounded-ui-xs transition-colors cursor-pointer ${
                   isActive

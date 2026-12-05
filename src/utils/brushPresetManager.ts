@@ -22,11 +22,17 @@ import {
   SurfaceTextureId,
 } from '../types/editor';
 import {
+  BUILTIN_BRUSHES,
+  DECORATION_BRUSHES,
   DEFAULT_DECORATION_PRESET_ID,
   getBuiltinBrushConfig,
   isDecorationPresetId,
 } from './presetBrushes';
-import { getPreloadedTipImage, getCachedCustomBrushes } from './brushStorage';
+import {
+  getPreloadedTipImage,
+  getCachedCustomBrushes,
+  isBuiltinBrushDeleted,
+} from './brushStorage';
 import { safeLocalStorageSetItem } from './safeStorage';
 
 export const BRUSH_SIZE_PRESETS: number[] = [
@@ -929,6 +935,16 @@ export function flushPendingBrushSettingsSave(): void {
   }
 }
 
+export function deleteSavedBrushSettings(presetId: string): void {
+  if (!presetId) return;
+  const all = loadAllSavedBrushSettings();
+  if (all[presetId]) {
+    delete all[presetId];
+    _memorySettingsCache = all;
+    flushMemoryCacheToStorage();
+  }
+}
+
 export function resetBrushSettingsToDefault(
   presetId: string,
   customBrushes?: CspBrush[]
@@ -981,20 +997,36 @@ export function getFactoryBrushDefaults(
   return null;
 }
 
+export function getFallbackBrushPresetId(
+  customBrushes?: readonly CspBrush[],
+  excludeId?: string
+): string {
+  const firstBuiltin = BUILTIN_BRUSHES.find(
+    (b) => b.id !== excludeId && !isBuiltinBrushDeleted(b.id)
+  );
+  if (firstBuiltin) return firstBuiltin.id;
+  const customs = customBrushes ?? getCachedCustomBrushes();
+  const firstCustom = customs.find((b) => b.id !== excludeId);
+  if (firstCustom) return firstCustom.id;
+  return DEFAULT_BRUSH_PRESET_ID;
+}
+
 export function getActivePresetId(): string {
+  const fallback = getFallbackBrushPresetId();
   try {
-    if (typeof localStorage === 'undefined') return DEFAULT_BRUSH_PRESET_ID;
+    if (typeof localStorage === 'undefined') return fallback;
     const saved = localStorage.getItem(STORAGE_KEY_ACTIVE_PRESET);
-    if (!saved || isDecorationPresetId(saved)) return DEFAULT_BRUSH_PRESET_ID;
+    if (!saved || isDecorationPresetId(saved)) return fallback;
     const migrated = migrateLegacyPresetId(saved);
-    if (migrated !== saved && getBuiltinBrushConfig(migrated)) {
+    if (migrated !== saved && getBuiltinBrushConfig(migrated) && !isBuiltinBrushDeleted(migrated)) {
       safeLocalStorageSetItem(STORAGE_KEY_ACTIVE_PRESET, migrated, 'active brush preset');
       return migrated;
     }
-    if (saved.startsWith('csp-') || saved.startsWith('inkb-') || getBuiltinBrushConfig(saved)) return saved;
-    return DEFAULT_BRUSH_PRESET_ID;
+    if (saved.startsWith('csp-') || saved.startsWith('inkb-')) return saved;
+    if (getBuiltinBrushConfig(saved) && !isBuiltinBrushDeleted(saved)) return saved;
+    return fallback;
   } catch {
-    return DEFAULT_BRUSH_PRESET_ID;
+    return fallback;
   }
 }
 
@@ -1008,16 +1040,21 @@ export function saveActivePresetId(presetId: string): void {
 }
 
 export function getActiveDecorationPresetId(): string {
+  const firstDecoBuiltin = DECORATION_BRUSHES.find((b) => !isBuiltinBrushDeleted(b.id));
+  const fallback = firstDecoBuiltin?.id ?? DEFAULT_DECORATION_PRESET_ID;
   try {
-    if (typeof localStorage === 'undefined') return DEFAULT_DECORATION_PRESET_ID;
+    if (typeof localStorage === 'undefined') return fallback;
     const saved = localStorage.getItem(STORAGE_KEY_ACTIVE_DECORATION_PRESET);
-    if (!saved) return DEFAULT_DECORATION_PRESET_ID;
-    if (saved.startsWith('csp-') || saved.startsWith('inkb-') || getBuiltinBrushConfig(saved)) {
+    if (!saved) return fallback;
+    if (saved.startsWith('csp-') || saved.startsWith('inkb-')) {
       return saved;
     }
-    return DEFAULT_DECORATION_PRESET_ID;
+    if (getBuiltinBrushConfig(saved) && !isBuiltinBrushDeleted(saved)) {
+      return saved;
+    }
+    return fallback;
   } catch {
-    return DEFAULT_DECORATION_PRESET_ID;
+    return fallback;
   }
 }
 

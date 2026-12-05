@@ -46,6 +46,7 @@ import {
   selectIsAnyModalOpen,
   toolStoreActions,
   uiStoreActions,
+  useStudio3DStore,
   useSubToolGroupStore,
   useToolStore,
   useUiStore,
@@ -126,6 +127,7 @@ const NON_REPEATABLE_COMMANDS = new Set<string>([
   'view.perspectiveSnap',
   'view.zoomActualSize',
   'anim.toggleTimeline',
+  'app.searchCommands',
   'app.preferences',
   'file.new',
   'file.open',
@@ -291,6 +293,7 @@ export const GlobalShortcutListener: React.FC<GlobalShortcutListenerProps> = Rea
         'file.saveAs': () => {
           if (propsRef.current.hasOpenDocument) propsRef.current.handleSaveAs();
         },
+        'app.searchCommands': () => uiStoreActions.toggleSearchCommands(),
         'app.preferences': () => uiStoreActions.setSettingsModalOpen(true),
         'view.togglePalettes': () => {
           if (!propsRef.current.textSession) workspaceStoreActions.togglePalettesHidden();
@@ -696,7 +699,10 @@ export const GlobalShortcutListener: React.FC<GlobalShortcutListenerProps> = Rea
         }
         const p = propsRef.current;
         const uiState = useUiStore.getState();
-        const isModalOpen = selectIsAnyModalOpen(uiState, p.isHostModalOpen) || uiState.isLoadingFile;
+        const isModalOpen =
+          selectIsAnyModalOpen(uiState, p.isHostModalOpen) ||
+          uiState.isLoadingFile ||
+          useStudio3DStore.getState().isTheaterOpen;
         if (isModalOpen || isEditableTarget(e.target, e)) {
           return;
         }
@@ -865,7 +871,9 @@ export const GlobalShortcutListener: React.FC<GlobalShortcutListenerProps> = Rea
         const p = propsRef.current;
         const uiState = useUiStore.getState();
         const isModalOpen =
-          selectIsAnyModalOpen(uiState, p.isHostModalOpen) || uiState.isLoadingFile;
+          selectIsAnyModalOpen(uiState, p.isHostModalOpen) ||
+          uiState.isLoadingFile ||
+          useStudio3DStore.getState().isTheaterOpen;
         if (ev.phase === 'keyup') {
           const curToolState = useToolStore.getState();
           const restored = springControllerRef.current.handleKeyUp(ev.code, curToolState.tool);

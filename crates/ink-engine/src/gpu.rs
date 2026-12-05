@@ -243,6 +243,7 @@ enum OutputTarget {
         config: wgpu::SurfaceConfiguration,
         configured: bool,
         pending_reconfigure: bool,
+        needs_commit_after_present: bool,
         visual_ptr: usize,
         on_configured: Arc<dyn Fn() + Send + Sync>,
     },
@@ -441,6 +442,7 @@ impl GpuRenderer {
                         config,
                         configured: false,
                         pending_reconfigure: false,
+                        needs_commit_after_present: false,
                         visual_ptr: visual_ptr_opt.unwrap_or(0),
                         on_configured: on_configured_opt.unwrap_or_else(|| Arc::new(|| {})),
                     },
@@ -2716,7 +2718,7 @@ impl GpuRenderer {
                 config,
                 configured,
                 pending_reconfigure,
-                on_configured,
+                needs_commit_after_present,
                 ..
             } => {
                 if *configured && !*pending_reconfigure && config.width == w && config.height == h {
@@ -2727,11 +2729,11 @@ impl GpuRenderer {
                 surface.configure(&self.device, config);
                 *configured = true;
                 *pending_reconfigure = false;
-                // Critical for SurfaceTargetUnsafe::CompositionVisual:
-                // wgpu-hal calls visual.SetContent(swapchain) inside configure(),
-                // and the DirectComposition host must call IDCompositionDevice::Commit().
-                // Any staged DComp offset/clip update is also applied atomically here.
-                (on_configured)();
+                // Defer `IDCompositionDevice::Commit()` until strictly AFTER `queue.present()`!
+                // Both `CreateSwapChainForComposition` (`visual.SetContent`) and `ResizeBuffers`
+                // leave backbuffers unpresented; committing DComp ahead of `present()` exposes
+                // a blank/transparent swapchain frame to DWM.
+                *needs_commit_after_present = true;
             }
             OutputTarget::Headless {
                 texture,
@@ -2776,16 +2778,47 @@ impl GpuRenderer {
         }
     }
 
-    /// Commits any staged DirectComposition viewport offset/clip update when swapchain dimensions
-    /// did not change (e.g. dock panel shift or visibility toggle).
-    pub fn commit_surface_viewport(&self) {
+    /// Marks the swapchain as needing an atomic DirectComposition `Commit()` strictly after
+    /// the next `queue.present()` (e.g. when viewport offset/clip changed without resizing).
+    pub fn mark_viewport_commit_pending(&mut self) {
+        if let OutputTarget::Surface {
+            needs_commit_after_present,
+            ..
+        } = &mut self.output
+        {
+            *needs_commit_after_present = true;
+        }
+    }
+
+    /// Commits any pending DirectComposition swapchain binding or staged viewport offset/clip
+    /// strictly AFTER `queue.present()` so DWM never observes an unpresented flip-model buffer.
+    fn commit_after_present_if_needed(&mut self) {
         if let OutputTarget::Surface {
             configured,
+            needs_commit_after_present,
             on_configured,
             ..
-        } = &self.output
+        } = &mut self.output
+        {
+            if *configured && *needs_commit_after_present {
+                *needs_commit_after_present = false;
+                (on_configured)();
+            }
+        }
+    }
+
+    /// Commits any staged DirectComposition viewport offset/clip update immediately when
+    /// swapchain dimensions did not change and a frame has already been presented.
+    pub fn commit_surface_viewport(&mut self) {
+        if let OutputTarget::Surface {
+            configured,
+            needs_commit_after_present,
+            on_configured,
+            ..
+        } = &mut self.output
         {
             if *configured {
+                *needs_commit_after_present = false;
                 (on_configured)();
             }
         }
@@ -2805,7 +2838,7 @@ impl GpuRenderer {
             config,
             configured,
             pending_reconfigure,
-            on_configured,
+            needs_commit_after_present,
             ..
         } = &mut self.output
         {
@@ -2814,7 +2847,8 @@ impl GpuRenderer {
             if *configured && config.width > 0 && config.height > 0 {
                 surface.configure(&self.device, config);
                 *pending_reconfigure = false;
-                (on_configured)();
+                // Defer DComp Commit until strictly after the replacement frame is presented.
+                *needs_commit_after_present = true;
                 return true;
             }
         }
@@ -3254,6 +3288,7 @@ impl GpuRenderer {
 
         if let Some(frame) = acquired_surface_tex {
             self.queue.present(frame);
+            self.commit_after_present_if_needed();
         } else {
             let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
         }
@@ -3459,6 +3494,7 @@ impl GpuRenderer {
 
         if let Some(frame) = acquired_surface_tex {
             self.queue.present(frame);
+            self.commit_after_present_if_needed();
         } else {
             let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
         }

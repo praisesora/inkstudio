@@ -9,6 +9,10 @@ use crate::types::{CameraState, NativeNavGesture};
 pub const MIN_ZOOM: f32 = 0.01;
 pub const MAX_ZOOM: f32 = 32.0;
 pub const ROTATION_CENTER_DAMP_RADIUS: f32 = 64.0;
+/// Minimum visible strip of the artboard (in viewport CSS pixels) kept reachable inside the
+/// viewport so accidental panning, scrolling, or anchor-zooming can never lose the canvas
+/// into infinite matte void.
+pub const MIN_VISIBLE_CANVAS_MARGIN_CSS: f32 = 64.0;
 
 #[inline]
 pub fn clamp_zoom(zoom: f32) -> f32 {
@@ -16,6 +20,105 @@ pub fn clamp_zoom(zoom: f32) -> f32 {
         1.0
     } else {
         zoom.clamp(MIN_ZOOM, MAX_ZOOM)
+    }
+}
+
+/// Clamps `(pan_x, pan_y)` in viewport CSS pixels so that at least a generous visible margin
+/// of the rotated, zoomed artboard stays reachable inside `[0..viewport_css_w, 0..viewport_css_h]`.
+/// Also recovers non-finite (`NaN`/`Inf`) pan values cleanly to the viewport center.
+///
+/// When viewport or document dimensions are zero/invalid (e.g. before initial layout), only
+/// sanitizes non-finite values without constraining coordinates.
+#[inline]
+pub fn clamp_pan_to_viewport(
+    pan_x: f32,
+    pan_y: f32,
+    zoom: f32,
+    rotation_deg: f32,
+    doc_width: f32,
+    doc_height: f32,
+    viewport_css_w: f32,
+    viewport_css_h: f32,
+) -> (f32, f32) {
+    let has_viewport = viewport_css_w.is_finite()
+        && viewport_css_h.is_finite()
+        && viewport_css_w > 0.0
+        && viewport_css_h > 0.0;
+    let fallback_x = if has_viewport { viewport_css_w * 0.5 } else { 0.0 };
+    let fallback_y = if has_viewport { viewport_css_h * 0.5 } else { 0.0 };
+
+    let safe_x = if pan_x.is_finite() { pan_x } else { fallback_x };
+    let safe_y = if pan_y.is_finite() { pan_y } else { fallback_y };
+
+    if !has_viewport
+        || !doc_width.is_finite()
+        || !doc_height.is_finite()
+        || doc_width <= 0.0
+        || doc_height <= 0.0
+    {
+        return (safe_x, safe_y);
+    }
+
+    let safe_zoom = clamp_zoom(zoom);
+    let safe_rot = if rotation_deg.is_finite() { rotation_deg } else { 0.0 };
+    let (sin, cos) = safe_rot.to_radians().sin_cos();
+    let abs_cos = cos.abs();
+    let abs_sin = sin.abs();
+
+    let half_w = (doc_width * abs_cos + doc_height * abs_sin) * 0.5 * safe_zoom;
+    let half_h = (doc_width * abs_sin + doc_height * abs_cos) * 0.5 * safe_zoom;
+
+    let min_vis_x = MIN_VISIBLE_CANVAS_MARGIN_CSS
+        .min(half_w * 2.0)
+        .min(viewport_css_w * 0.5);
+    let min_vis_y = MIN_VISIBLE_CANVAS_MARGIN_CSS
+        .min(half_h * 2.0)
+        .min(viewport_css_h * 0.5);
+
+    let min_pan_x = min_vis_x - half_w;
+    let max_pan_x = viewport_css_w - min_vis_x + half_w;
+    let min_pan_y = min_vis_y - half_h;
+    let max_pan_y = viewport_css_h - min_vis_y + half_h;
+
+    (
+        safe_x.clamp(min_pan_x.min(max_pan_x), max_pan_x.max(min_pan_x)),
+        safe_y.clamp(min_pan_y.min(max_pan_y), max_pan_y.max(min_pan_y)),
+    )
+}
+
+/// Sanitizes non-finite camera fields (`NaN`/`Inf`) and clamps `zoom` and `(pan_x, pan_y)`
+/// against the active viewport and document bounds.
+#[inline]
+pub fn sanitize_camera_state(
+    cam: CameraState,
+    doc_width: f32,
+    doc_height: f32,
+    viewport_css_w: f32,
+    viewport_css_h: f32,
+) -> CameraState {
+    let zoom = clamp_zoom(cam.zoom);
+    let rotation = if cam.rotation.is_finite() {
+        cam.rotation
+    } else {
+        0.0
+    };
+    let (pan_x, pan_y) = clamp_pan_to_viewport(
+        cam.pan_x,
+        cam.pan_y,
+        zoom,
+        rotation,
+        doc_width,
+        doc_height,
+        viewport_css_w,
+        viewport_css_h,
+    );
+    CameraState {
+        pan_x,
+        pan_y,
+        zoom,
+        rotation,
+        flip_x: cam.flip_x,
+        flip_y: cam.flip_y,
     }
 }
 
@@ -161,20 +264,38 @@ impl NativeCameraNavigator {
         viewport_css_h: f32,
         cam: &CameraState,
     ) {
+        if !local_css_x.is_finite() || !local_css_y.is_finite() {
+            return;
+        }
+        let start_pan_x = if cam.pan_x.is_finite() {
+            cam.pan_x
+        } else {
+            viewport_css_w * 0.5
+        };
+        let start_pan_y = if cam.pan_y.is_finite() {
+            cam.pan_y
+        } else {
+            viewport_css_h * 0.5
+        };
+        let start_rotation = if cam.rotation.is_finite() {
+            cam.rotation
+        } else {
+            0.0
+        };
         self.active = Some(match gesture {
             NativeNavGesture::Pan => ActiveGestureState::Pan {
                 start_css_x: local_css_x,
                 start_css_y: local_css_y,
-                start_pan_x: cam.pan_x,
-                start_pan_y: cam.pan_y,
+                start_pan_x,
+                start_pan_y,
             },
             NativeNavGesture::Rotate => ActiveGestureState::Rotate {
                 last_css_x: local_css_x,
                 last_css_y: local_css_y,
-                start_rotation: cam.rotation,
+                start_rotation,
                 total_delta_deg: 0.0,
-                start_pan_x: cam.pan_x,
-                start_pan_y: cam.pan_y,
+                start_pan_x,
+                start_pan_y,
                 center_x: viewport_css_w * 0.5,
                 center_y: viewport_css_h * 0.5,
             },
@@ -183,8 +304,8 @@ impl NativeCameraNavigator {
                 anchor_x: local_css_x,
                 anchor_y: local_css_y,
                 start_zoom: clamp_zoom(cam.zoom),
-                start_pan_x: cam.pan_x,
-                start_pan_y: cam.pan_y,
+                start_pan_x,
+                start_pan_y,
             },
         });
     }
@@ -197,6 +318,9 @@ impl NativeCameraNavigator {
         snap_15_deg: bool,
         cam: &mut CameraState,
     ) -> bool {
+        if !local_css_x.is_finite() || !local_css_y.is_finite() {
+            return false;
+        }
         let Some(state) = self.active.as_mut() else {
             return false;
         };
@@ -293,8 +417,11 @@ impl NativeCameraNavigator {
         delta_y: f32,
         cam: &mut CameraState,
     ) -> bool {
+        if !anchor_css_x.is_finite() || !anchor_css_y.is_finite() || !delta_y.is_finite() {
+            return false;
+        }
         let current_zoom = clamp_zoom(cam.zoom);
-        let factor = (-delta_y * 0.0018).exp();
+        let factor = (-delta_y.clamp(-2000.0, 2000.0) * 0.0018).exp();
         let next_zoom = clamp_zoom(current_zoom * factor);
         if (next_zoom - current_zoom).abs() <= 1e-5 {
             return false;
@@ -313,6 +440,9 @@ impl NativeCameraNavigator {
         shift_held: bool,
         cam: &mut CameraState,
     ) -> bool {
+        if !delta_x.is_finite() || !delta_y.is_finite() {
+            return false;
+        }
         let scroll_x = if shift_held { delta_y } else { delta_x };
         let scroll_y = if shift_held { 0.0 } else { delta_y };
         if scroll_x.abs() < 1e-5 && scroll_y.abs() < 1e-5 {
@@ -451,5 +581,69 @@ mod tests {
         // Repeated stationary packet at new position returns false
         assert!(!nav.update(145.0, 120.0, false, &mut cam));
         assert!(nav.end());
+    }
+
+    #[test]
+    fn test_clamp_pan_to_viewport_prevents_losing_canvas_offscreen() {
+        // 4K canvas (3840x2160) at 31.2% zoom inside a 1000x650 viewport
+        let doc_w = 3840.0;
+        let doc_h = 2160.0;
+        let zoom = 0.312;
+        let vp_w = 1000.0;
+        let vp_h = 650.0;
+
+        // Extreme negative/positive pan attempts are clamped so at least 64px of artboard remains visible
+        let (cx_neg, cy_neg) =
+            clamp_pan_to_viewport(-50_000.0, -50_000.0, zoom, 0.0, doc_w, doc_h, vp_w, vp_h);
+        let half_w = doc_w * 0.5 * zoom;
+        let half_h = doc_h * 0.5 * zoom;
+        assert!(
+            cx_neg + half_w >= MIN_VISIBLE_CANVAS_MARGIN_CSS - 1e-3,
+            "canvas right edge must stay >= 64px inside left viewport edge"
+        );
+        assert!(
+            cy_neg + half_h >= MIN_VISIBLE_CANVAS_MARGIN_CSS - 1e-3,
+            "canvas bottom edge must stay >= 64px inside top viewport edge"
+        );
+
+        let (cx_pos, cy_pos) =
+            clamp_pan_to_viewport(50_000.0, 50_000.0, zoom, 0.0, doc_w, doc_h, vp_w, vp_h);
+        assert!(
+            cx_pos - half_w <= vp_w - MIN_VISIBLE_CANVAS_MARGIN_CSS + 1e-3,
+            "canvas left edge must stay <= vp_w - 64px"
+        );
+        assert!(
+            cy_pos - half_h <= vp_h - MIN_VISIBLE_CANVAS_MARGIN_CSS + 1e-3,
+            "canvas top edge must stay <= vp_h - 64px"
+        );
+
+        // Tiny zoomed-out canvas (1% zoom -> 38.4x21.6px) stays fully inside viewport
+        let (cx_tiny, cy_tiny) =
+            clamp_pan_to_viewport(-10_000.0, 10_000.0, 0.01, 0.0, doc_w, doc_h, vp_w, vp_h);
+        let tiny_hw = doc_w * 0.5 * 0.01;
+        let tiny_hh = doc_h * 0.5 * 0.01;
+        assert!(cx_tiny - tiny_hw >= -1e-3);
+        assert!(cy_tiny + tiny_hh <= vp_h + 1e-3);
+    }
+
+    #[test]
+    fn test_sanitize_camera_state_recovers_nan_and_infinity() {
+        let broken = CameraState {
+            pan_x: f32::NAN,
+            pan_y: f32::INFINITY,
+            zoom: f32::NAN,
+            rotation: f32::NEG_INFINITY,
+            flip_x: true,
+            flip_y: false,
+        };
+        let clean = sanitize_camera_state(broken, 1920.0, 1080.0, 1200.0, 800.0);
+        assert!(clean.pan_x.is_finite());
+        assert!(clean.pan_y.is_finite());
+        assert!((clean.pan_x - 600.0).abs() < 1e-3);
+        assert!((clean.pan_y - 400.0).abs() < 1e-3);
+        assert!((clean.zoom - 1.0).abs() < 1e-4);
+        assert_eq!(clean.rotation, 0.0);
+        assert!(clean.flip_x);
+        assert!(!clean.flip_y);
     }
 }

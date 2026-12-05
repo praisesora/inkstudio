@@ -38,10 +38,13 @@ use super::{
     hex_to_rgb_f32, parse_layer_styles, CompositorDisplayConfig, FlattenOptions, OnionSkinFrame,
     ParsedLayerStyles, SoftProofConfig,
 };
-use crate::brush::{CspBrushCombineMode, GpuBrushDab, GpuBrushEngine};
+use crate::brush::{
+    procedural_tips::generate_builtin_paper_texture, CspBrushCombineMode, GpuBrushDab,
+    GpuBrushEngine,
+};
 use crate::document::{
-    BlendMode, CanvasColorMode, CanvasDimensions, Document, ExpressionColor, ImpastoLayerLight,
-    LayerNode, LayerType, ToneDensityType, ToneDotShape,
+    BlendMode, CanvasColorMode, CanvasDimensions, CanvasTextureConfig, Document, ExpressionColor,
+    ImpastoLayerLight, LayerNode, LayerType, ToneDensityType, ToneDotShape,
 };
 use crate::memory::{
     ensure_grid_lod_tile_recursive, regenerate_grid_lods_batched, GpuTileKey, GpuTilePool,
@@ -201,6 +204,7 @@ struct ViewportPresentUniforms {
     gamut_warning_color: [f32; 4],
     flags0: [u32; 4],
     flags1: [u32; 4],
+    canvas_tex_params: [f32; 4],
 }
 
 #[repr(C)]
@@ -785,6 +789,7 @@ const SOURCE_ATOP_BLEND: wgpu::BlendState = wgpu::BlendState {
 
 struct CompositorPipelines {
     linear_sampler: wgpu::Sampler,
+    repeat_linear_sampler: wgpu::Sampler,
 
     clear_rect: wgpu::RenderPipeline,
     clear_rect_r16f: wgpu::RenderPipeline,
@@ -842,6 +847,15 @@ impl CompositorPipelines {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+        let repeat_linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("ink-comp-repeat-linear-sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
 
@@ -1567,6 +1581,8 @@ impl CompositorPipelines {
                     std::mem::size_of::<ViewportPresentUniforms>(),
                 ),
                 tex_2d_entry(1, false),
+                tex_2d_entry(2, true),
+                sampler_entry(3),
             ],
         });
         let present_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1598,6 +1614,7 @@ impl CompositorPipelines {
 
         Self {
             linear_sampler,
+            repeat_linear_sampler,
             clear_rect,
             clear_rect_r16f,
             layer_tile_bgl,
@@ -1921,11 +1938,187 @@ impl FrameRenderView {
     }
 }
 
+struct GpuCanvasTexture {
+    id: u64,
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    vram_bytes: u64,
+}
+
+/// Lazily-populated GPU cache for seamless mipmapped canvas/paper surface overlay textures.
+struct CanvasTextureGpuCache {
+    fallback: GpuCanvasTexture,
+    entries: HashMap<String, (GpuCanvasTexture, u64)>,
+    next_id: u64,
+    lru_clock: u64,
+}
+
+impl CanvasTextureGpuCache {
+    const MAX_ENTRIES: usize = 6;
+
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        let fallback = Self::upload_mipmapped(device, queue, 0, 1, 1, &[255, 255, 255, 255]);
+        Self {
+            fallback,
+            entries: HashMap::new(),
+            next_id: 1,
+            lru_clock: 1,
+        }
+    }
+
+    fn upload_mipmapped(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        id: u64,
+        width: u32,
+        height: u32,
+        rgba8: &[u8],
+    ) -> GpuCanvasTexture {
+        let mip_count = width.max(height).max(1).ilog2() + 1;
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ink-canvas-surface-tex"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: mip_count,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+
+        let mut cur_w = width;
+        let mut cur_h = height;
+        let mut cur = rgba8.to_vec();
+        let mut total_bytes = 0u64;
+        for mip in 0..mip_count {
+            total_bytes = total_bytes.saturating_add((cur_w as u64) * (cur_h as u64) * 4);
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: mip,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &cur,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(cur_w * 4),
+                    rows_per_image: Some(cur_h),
+                },
+                wgpu::Extent3d {
+                    width: cur_w,
+                    height: cur_h,
+                    depth_or_array_layers: 1,
+                },
+            );
+            if mip + 1 < mip_count {
+                let nw = (cur_w / 2).max(1);
+                let nh = (cur_h / 2).max(1);
+                let mut next = vec![0u8; (nw as usize) * (nh as usize) * 4];
+                for y in 0..nh {
+                    let sy0 = ((y * 2) % cur_h) as usize;
+                    let sy1 = ((y * 2 + 1) % cur_h) as usize;
+                    for x in 0..nw {
+                        let sx0 = ((x * 2) % cur_w) as usize;
+                        let sx1 = ((x * 2 + 1) % cur_w) as usize;
+                        let i00 = (sy0 * cur_w as usize + sx0) * 4;
+                        let i10 = (sy0 * cur_w as usize + sx1) * 4;
+                        let i01 = (sy1 * cur_w as usize + sx0) * 4;
+                        let i11 = (sy1 * cur_w as usize + sx1) * 4;
+                        let dst = (y as usize * nw as usize + x as usize) * 4;
+                        for c in 0..4 {
+                            let sum = u32::from(cur[i00 + c])
+                                + u32::from(cur[i10 + c])
+                                + u32::from(cur[i01 + c])
+                                + u32::from(cur[i11 + c]);
+                            next[dst + c] = ((sum + 2) / 4) as u8;
+                        }
+                    }
+                }
+                cur_w = nw;
+                cur_h = nh;
+                cur = next;
+            }
+        }
+
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        GpuCanvasTexture {
+            id,
+            _texture: texture,
+            view,
+            vram_bytes: total_bytes,
+        }
+    }
+
+    fn resolve(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        cfg: Option<&CanvasTextureConfig>,
+    ) -> (u64, &wgpu::TextureView, [f32; 4]) {
+        let Some(cfg) = cfg else {
+            return (self.fallback.id, &self.fallback.view, [0.0, 1.0, 0.0, 0.0]);
+        };
+        let strength = cfg.strength.clamp(0.0, 1.0);
+        let scale = cfg.scale.clamp(0.25, 4.0);
+        let key = cfg.texture_id.trim();
+        if strength <= 0.0005 || key.is_empty() || key.eq_ignore_ascii_case("none") {
+            return (self.fallback.id, &self.fallback.view, [0.0, 1.0, 0.0, 0.0]);
+        }
+
+        if self.entries.contains_key(key) {
+            self.lru_clock = self.lru_clock.wrapping_add(1);
+            let tick = self.lru_clock;
+            let entry = self.entries.get_mut(key).unwrap();
+            entry.1 = tick;
+            return (entry.0.id, &entry.0.view, [strength, scale, 0.0, 0.0]);
+        }
+
+        let Some((w, h, rgba8)) = generate_builtin_paper_texture(key) else {
+            return (self.fallback.id, &self.fallback.view, [0.0, 1.0, 0.0, 0.0]);
+        };
+
+        while self.entries.len() >= Self::MAX_ENTRIES {
+            if let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, tick))| *tick)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        self.lru_clock = self.lru_clock.wrapping_add(1);
+        let tick = self.lru_clock;
+        let gpu = Self::upload_mipmapped(device, queue, id, w, h, &rgba8);
+        self.entries.insert(key.to_string(), (gpu, tick));
+        let entry = self.entries.get(key).unwrap();
+        (entry.0.id, &entry.0.view, [strength, scale, 0.0, 0.0])
+    }
+
+    fn allocated_vram_bytes(&self) -> u64 {
+        self.entries
+            .values()
+            .fold(self.fallback.vram_bytes, |acc, (g, _)| {
+                acc.saturating_add(g.vram_bytes)
+            })
+    }
+}
+
 /// Per-viewport cached `wgpu::BindGroup`s that depend only on `CompositorTargets` views
 /// and fixed `FrameArenas::uniform_buf`. Invalidated automatically on viewport texture reallocation.
 #[derive(Default)]
 struct ViewportBindGroupCache {
-    present_bg: Option<wgpu::BindGroup>,
+    present_bg: Option<(u64, wgpu::BindGroup)>,
     /// Cached `live_stroke_merge` bind groups keyed by `(mask_view_id, sel_vp_view_id)`.
     live_merge_bgs: HashMap<(u64, u64), wgpu::BindGroup>,
     live_merge_bg_hits: u64,
@@ -1979,6 +2172,7 @@ pub struct WgpuCompositor {
     doc_mask_cache: DocMaskCache,
     export_doc_mask_cache: DocMaskCache,
     styled_cache: StyledLayerCache,
+    canvas_tex_cache: CanvasTextureGpuCache,
     stack_tracker: LayerStackCacheTracker,
 
     live_stroke: LiveStrokeSession,
@@ -2011,6 +2205,7 @@ impl WgpuCompositor {
             doc_mask_cache: DocMaskCache::new(),
             export_doc_mask_cache: DocMaskCache::new(),
             styled_cache: StyledLayerCache::new(8),
+            canvas_tex_cache: CanvasTextureGpuCache::new(device, queue),
             stack_tracker: LayerStackCacheTracker::new(),
             live_stroke: LiveStrokeSession::default(),
             camera_navigating: false,
@@ -2060,6 +2255,7 @@ impl WgpuCompositor {
             .saturating_add(self.styled_cache.allocated_vram_bytes())
             .saturating_add(self.doc_mask_cache.allocated_vram_bytes())
             .saturating_add(self.export_doc_mask_cache.allocated_vram_bytes())
+            .saturating_add(self.canvas_tex_cache.allocated_vram_bytes())
             .saturating_add(
                 self.export_targets
                     .as_ref()
@@ -2396,6 +2592,8 @@ impl WgpuCompositor {
                     self.stack_tracker.stats.cache_hits += 1;
                     self.stack_tracker.stats.final_scene_hits += 1;
                     self.last_composite_scissor = Some(ScissorRect::full(0, 0));
+                    let (ct_id, ct_view, ct_params) =
+                        self.canvas_tex_cache.resolve(device, queue, doc.canvas_texture.as_ref());
                     present_scene_to_view(
                         device,
                         queue,
@@ -2414,6 +2612,9 @@ impl WgpuCompositor {
                         false,
                         false,
                         false,
+                        ct_id,
+                        ct_view,
+                        ct_params,
                     );
                     self.arenas.upload_staging_buffers(queue);
                     tile_pool.end_frame_in_flight();
@@ -2557,6 +2758,8 @@ impl WgpuCompositor {
                 self.stack_tracker.stats.cache_hits += 1;
                 self.stack_tracker.stats.live_stroke_zero_skips += 1;
                 self.last_composite_scissor = Some(ScissorRect::full(0, 0));
+                let (ct_id, ct_view, ct_params) =
+                    self.canvas_tex_cache.resolve(device, queue, doc.canvas_texture.as_ref());
                 present_scene_to_view(
                     device,
                     queue,
@@ -2575,6 +2778,9 @@ impl WgpuCompositor {
                     false,
                     false,
                     false,
+                    ct_id,
+                    ct_view,
+                    ct_params,
                 );
                 self.arenas.upload_staging_buffers(queue);
                 tile_pool.end_frame_in_flight();
@@ -2582,6 +2788,14 @@ impl WgpuCompositor {
             }
 
             // Prepare GPU resources ONLY for layers that will actually be rendered this frame!
+            let active_is_bg = partition
+                .active_unit
+                .as_ref()
+                .is_some_and(|u| unit_is_background_layer(u, doc));
+            let onion_after_active_bg = !display.onion_skin_frames.is_empty() && active_is_bg;
+            let onion_in_below_cache =
+                !display.onion_skin_frames.is_empty() && !onion_after_active_bg;
+
             let mut needed_layers = std::mem::take(&mut self.arenas.scratch_needed_layers);
             needed_layers.clear();
             needed_layers.resize(doc.layers.len(), false);
@@ -2589,16 +2803,17 @@ impl WgpuCompositor {
                 for unit in &partition.below_units {
                     mark_unit_layers(unit, &mut needed_layers);
                 }
-                if !display.onion_skin_frames.is_empty() {
-                    for (idx, layer) in doc.layers.iter().enumerate() {
-                        if layer.meta.visible
-                            && display
-                                .onion_skin_frames
-                                .iter()
-                                .any(|f| f.layer_id == layer.meta.id)
-                        {
-                            needed_layers[idx] = true;
-                        }
+            }
+            if (eval.below_dirty && onion_in_below_cache) || onion_after_active_bg {
+                for (idx, layer) in doc.layers.iter().enumerate() {
+                    if layer.meta.layer_type.has_tiles()
+                        && doc.is_layer_effectively_visible(&layer.meta.id)
+                        && display
+                            .onion_skin_frames
+                            .iter()
+                            .any(|f| f.layer_id == layer.meta.id)
+                    {
+                        needed_layers[idx] = true;
                     }
                 }
             }
@@ -2687,8 +2902,7 @@ impl WgpuCompositor {
             }
 
             // Step 2: Rebuild below_active_cache if dirty (lazily allocated ONLY when below units or onion skins exist!)
-            let has_below_content =
-                !partition.below_units.is_empty() || !display.onion_skin_frames.is_empty();
+            let has_below_content = !partition.below_units.is_empty() || onion_in_below_cache;
             if eval.below_dirty && has_below_content {
                 self.targets.ensure_below_cache(device);
                 clear_surface(
@@ -2719,7 +2933,28 @@ impl WgpuCompositor {
                         liquify_engine: None,
                         in_stack_overlays: None,
                     };
-                    for unit in &partition.below_units {
+                    let onion_split_idx =
+                        if onion_in_below_cache && partition.active_unit.is_none() {
+                            Some(compute_onion_skin_insertion_index(
+                                &partition.below_units,
+                                doc,
+                                &display.onion_skin_frames,
+                            ))
+                        } else {
+                            None
+                        };
+                    let mut onion_drawn = !onion_in_below_cache;
+                    for (i, unit) in partition.below_units.iter().enumerate() {
+                        if !onion_drawn && onion_split_idx == Some(i) {
+                            render_onion_skins(
+                                &mut ctx,
+                                encoder,
+                                &display.onion_skin_frames,
+                                SurfaceId::BelowCache,
+                                full_scissor,
+                            );
+                            onion_drawn = true;
+                        }
                         render_compositing_unit(
                             &mut ctx,
                             encoder,
@@ -2735,13 +2970,15 @@ impl WgpuCompositor {
                         );
                     }
                     // Render onion skin ghosts ON TOP of paper/background layers (underneath active cel)
-                    render_onion_skins(
-                        &mut ctx,
-                        encoder,
-                        &display.onion_skin_frames,
-                        SurfaceId::BelowCache,
-                        full_scissor,
-                    );
+                    if !onion_drawn {
+                        render_onion_skins(
+                            &mut ctx,
+                            encoder,
+                            &display.onion_skin_frames,
+                            SurfaceId::BelowCache,
+                            full_scissor,
+                        );
+                    }
                 }
                 self.stack_tracker.stats.below_rebuilds += 1;
             }
@@ -3153,6 +3390,15 @@ impl WgpuCompositor {
                             false,
                             composite_scissor,
                         );
+                        if onion_after_active_bg {
+                            render_onion_skins(
+                                &mut ctx,
+                                encoder,
+                                &display.onion_skin_frames,
+                                SurfaceId::FinalScene,
+                                composite_scissor,
+                            );
+                        }
                     }
 
                     // Render active multiplayer remote collaborator drafts in-stack (`Rgba16Float`)
@@ -3283,10 +3529,27 @@ impl WgpuCompositor {
                 in_stack_overlays: Some(in_stack_state),
             };
             let active_id_ref = doc.active_layer_id.as_deref();
+            let active_unit_idx = active_id_ref.and_then(|aid| {
+                units
+                    .iter()
+                    .position(|u| u.contained_layer_ids.contains(aid))
+            });
+            let onion_fallback_idx =
+                if !display.onion_skin_frames.is_empty() && active_unit_idx.is_none() {
+                    Some(compute_onion_skin_insertion_index(
+                        &units,
+                        doc,
+                        &display.onion_skin_frames,
+                    ))
+                } else {
+                    None
+                };
             let mut onion_drawn = display.onion_skin_frames.is_empty();
-            for unit in units.iter() {
+            for (i, unit) in units.iter().enumerate() {
+                let is_active_unit = active_unit_idx == Some(i);
+                let is_active_bg = is_active_unit && unit_is_background_layer(unit, doc);
                 if !onion_drawn
-                    && active_id_ref.is_some_and(|aid| unit.contained_layer_ids.contains(aid))
+                    && ((is_active_unit && !is_active_bg) || onion_fallback_idx == Some(i))
                 {
                     render_onion_skins(
                         &mut ctx,
@@ -3310,7 +3573,17 @@ impl WgpuCompositor {
                     false,
                     full_scissor,
                 );
-                if active_id_ref.is_some_and(|aid| unit.contained_layer_ids.contains(aid)) {
+                if !onion_drawn && is_active_bg {
+                    render_onion_skins(
+                        &mut ctx,
+                        encoder,
+                        &display.onion_skin_frames,
+                        SurfaceId::FinalScene,
+                        full_scissor,
+                    );
+                    onion_drawn = true;
+                }
+                if is_active_unit {
                     if let Some(ref mut ov_state) = ctx.in_stack_overlays {
                         if !ov_state.remote_drafts_drawn {
                             if let Some(ref mut rd) = ov_state.overlays.remote_drafts {
@@ -3408,7 +3681,9 @@ impl WgpuCompositor {
         }
 
         // Step 5: Present FinalScene -> swapchain view with matte, artboard chrome,
-        // checkerboard, CMYK soft proof + gamut warning, value check, and pixel grid!
+        // checkerboard, canvas texture overlay, CMYK soft proof + gamut warning, value check, and pixel grid!
+        let (ct_id, ct_view, ct_params) =
+            self.canvas_tex_cache.resolve(device, queue, doc.canvas_texture.as_ref());
         present_scene_to_view(
             device,
             queue,
@@ -3427,6 +3702,9 @@ impl WgpuCompositor {
             false,
             false,
             false,
+            ct_id,
+            ct_view,
+            ct_params,
         );
 
         self.arenas.upload_staging_buffers(queue);
@@ -3632,10 +3910,28 @@ impl WgpuCompositor {
                     };
                     // Render onion skins ABOVE background/paper layers (right before the active cel),
                     // matching the live viewport stacking order identically!
+                    let active_unit_idx = active_id_ref.and_then(|aid| {
+                        units
+                            .iter()
+                            .position(|u| u.contained_layer_ids.contains(aid))
+                    });
+                    let onion_fallback_idx =
+                        if !options.onion_skin_frames.is_empty() && active_unit_idx.is_none() {
+                            Some(compute_onion_skin_insertion_index(
+                                &units,
+                                doc,
+                                &options.onion_skin_frames,
+                            ))
+                        } else {
+                            None
+                        };
                     let mut onion_drawn = options.onion_skin_frames.is_empty();
-                    for unit in &units {
+                    for (i, unit) in units.iter().enumerate() {
+                        let is_active_unit = active_unit_idx == Some(i);
+                        let is_active_bg = is_active_unit && unit_is_background_layer(unit, doc);
                         if !onion_drawn
-                            && active_id_ref.is_some_and(|aid| unit.contained_layer_ids.contains(aid))
+                            && ((is_active_unit && !is_active_bg)
+                                || onion_fallback_idx == Some(i))
                         {
                             render_onion_skins(
                                 &mut ctx,
@@ -3659,6 +3955,16 @@ impl WgpuCompositor {
                             false,
                             full_scissor,
                         );
+                        if !onion_drawn && is_active_bg {
+                            render_onion_skins(
+                                &mut ctx,
+                                &mut encoder,
+                                &options.onion_skin_frames,
+                                SurfaceId::FinalScene,
+                                full_scissor,
+                            );
+                            onion_drawn = true;
+                        }
                     }
                     if !onion_drawn {
                         render_onion_skins(
@@ -3676,6 +3982,8 @@ impl WgpuCompositor {
                 } else {
                     SoftProofConfig::default()
                 };
+                let (ct_id, ct_view, ct_params) =
+                    self.canvas_tex_cache.resolve(device, queue, doc.canvas_texture.as_ref());
                 present_scene_to_view(
                     device,
                     queue,
@@ -3694,6 +4002,9 @@ impl WgpuCompositor {
                     true,
                     transparent_bg,
                     true,
+                    ct_id,
+                    ct_view,
+                    ct_params,
                 );
 
                 // Copy ONLY the core region in the same command encoder (1 submit per chunk, 4 B/px!).
@@ -3873,6 +4184,7 @@ impl WgpuCompositor {
                 full_scissor,
             );
         }
+        let (ct_id, ct_view, ct_params) = self.canvas_tex_cache.resolve(device, queue, None);
         present_scene_to_view(
             device,
             queue,
@@ -3891,6 +4203,9 @@ impl WgpuCompositor {
             true,
             true,
             true,
+            ct_id,
+            ct_view,
+            ct_params,
         );
 
         let raw_bpr = out_w * 4;
@@ -4249,7 +4564,9 @@ fn prepare_document_gpu_resources(
             }
         }
         let visible = is_node_visible(layer, cel_overrides)
-            || (onion_ids.contains(layer.meta.id.as_str()) && layer.meta.visible);
+            || (onion_ids.contains(layer.meta.id.as_str())
+                && layer.meta.layer_type.has_tiles()
+                && doc.is_layer_effectively_visible(&layer.meta.id));
         if !visible {
             continue;
         }
@@ -4628,6 +4945,73 @@ fn clear_surface(
     }
 }
 
+#[inline]
+fn is_background_layer_meta(meta: &crate::document::LayerNodeMeta) -> bool {
+    Document::is_background_layer_id(&meta.id)
+        || meta.id.starts_with("bg-")
+        || meta.name.eq_ignore_ascii_case("background")
+}
+
+#[inline]
+fn unit_is_background_layer(unit: &CompositingUnit, doc: &Document) -> bool {
+    doc.layers
+        .get(unit.group.base_node.layer_index)
+        .is_some_and(|l| is_background_layer_meta(&l.meta))
+}
+
+/// Computes the bottom-to-top insertion index in `units` where onion skin ghosts should draw
+/// when there is no visible non-background active unit (e.g., empty animation frame or hidden cel):
+/// strictly above background/paper layers and below foreground/adjustment overlays above the cels.
+fn compute_onion_skin_insertion_index(
+    units: &[CompositingUnit],
+    doc: &Document,
+    onion_frames: &[OnionSkinFrame],
+) -> usize {
+    if units.is_empty() {
+        return 0;
+    }
+    let mut anchor_doc_idx: Option<usize> = doc
+        .active_layer_id
+        .as_deref()
+        .and_then(|aid| doc.layer_index(aid))
+        .filter(|&idx| {
+            doc.layers
+                .get(idx)
+                .is_some_and(|l| !is_background_layer_meta(&l.meta))
+        });
+
+    for f in onion_frames {
+        if let Some(idx) = doc.layer_index(&f.layer_id) {
+            if doc
+                .layers
+                .get(idx)
+                .is_some_and(|l| !is_background_layer_meta(&l.meta))
+            {
+                anchor_doc_idx = Some(match anchor_doc_idx {
+                    Some(prev) => prev.max(idx),
+                    None => idx,
+                });
+            }
+        }
+    }
+
+    let mut insert_at = 0usize;
+    for (i, unit) in units.iter().enumerate() {
+        if unit_is_background_layer(unit, doc) {
+            insert_at = i + 1;
+            continue;
+        }
+        if let Some(anchor) = anchor_doc_idx {
+            if unit.group.base_node.layer_index > anchor {
+                insert_at = i + 1;
+            }
+        } else {
+            insert_at = i + 1;
+        }
+    }
+    insert_at
+}
+
 fn render_onion_skins(
     ctx: &mut PassCtx<'_>,
     encoder: &mut wgpu::CommandEncoder,
@@ -4642,17 +5026,31 @@ fn render_onion_skins(
         let Some(target_layer) = ctx.doc.layers.iter().find(|l| l.meta.id == onion.layer_id) else {
             continue;
         };
-        if !target_layer.meta.visible || !target_layer.meta.layer_type.has_tiles() {
+        if !target_layer.meta.layer_type.has_tiles()
+            || !ctx.doc.is_layer_effectively_visible(&target_layer.meta.id)
+        {
             continue;
         }
+        let eff_opacity = (onion.opacity * ctx.doc.effective_opacity(&target_layer.meta.id))
+            .clamp(0.0, 1.0);
+        if eff_opacity <= 0.001 {
+            continue;
+        }
+        // Keep dark ink strictly mapped to `onion.tint` while tinting light/colored/white strokes
+        // into a soft pastel tint instead of washing them out to invisible white on white paper.
+        let sub_rgb = [
+            onion.tint[0] * 0.5 + 0.5,
+            onion.tint[1] * 0.5 + 0.5,
+            onion.tint[2] * 0.5 + 0.5,
+        ];
         render_raster_layer_tiles(
             ctx,
             encoder,
             target_layer,
             dst,
             BlendMode::Normal,
-            onion.opacity,
-            Some((onion.tint, [1.0, 1.0, 1.0])),
+            eff_opacity,
+            Some((onion.tint, sub_rgb)),
             None,
             false,
             scissor,
@@ -8939,6 +9337,7 @@ fn run_impasto_lighting_pass(
 // ============================================================================
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn present_scene_to_view(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -8957,6 +9356,9 @@ fn present_scene_to_view(
     hide_artboard_chrome: bool,
     transparent_bg: bool,
     target_is_export_rgba8: bool,
+    canvas_tex_id: u64,
+    canvas_tex_view: &wgpu::TextureView,
+    canvas_tex_params: [f32; 4],
 ) {
     let gw_rgb = hex_to_rgb_f32(&soft_proof.gamut_warning_color, [0.5, 0.5, 0.5]);
     let uniforms = ViewportPresentUniforms {
@@ -8982,6 +9384,7 @@ fn present_scene_to_view(
             u32::from(hide_artboard_chrome),
             u32::from(transparent_bg),
         ],
+        canvas_tex_params,
     };
     let u_off = arenas.push_uniform(device, queue, encoder, &uniforms);
 
@@ -9002,13 +9405,28 @@ fn present_scene_to_view(
                     binding: 1,
                     resource: wgpu::BindingResource::TextureView(&targets.final_scene.view),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(canvas_tex_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&pipelines.repeat_linear_sampler),
+                },
             ],
         })
     };
 
     let owned_bg;
     let bg: &wgpu::BindGroup = if let Some(cache) = bg_cache {
-        cache.present_bg.get_or_insert_with(make_bg)
+        let needs_rebuild = cache
+            .present_bg
+            .as_ref()
+            .is_none_or(|(cached_id, _)| *cached_id != canvas_tex_id);
+        if needs_rebuild {
+            cache.present_bg = Some((canvas_tex_id, make_bg()));
+        }
+        &cache.present_bg.as_ref().unwrap().1
     } else {
         owned_bg = make_bg();
         &owned_bg

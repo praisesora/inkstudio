@@ -266,4 +266,19 @@ export const JA_COMMON: TranslationDictionary = {
   'Folder {n}': 'フォルダー {n}',
   'Untitled {n}': '名称未設定 {n}',
   'Background Layer': '背景レイヤー',
+
+  // Canvas / Paper Texture Overlay
+  'Canvas Texture': 'キャンバステクスチャ',
+  'Smooth digital canvas with no surface texture': '紙質テクスチャなしの滑らかなデジタルキャンバス',
+  'Reset strength and scale to defaults': '強さと拡大率を初期値に戻す',
+  'Applied as a non-destructive top overlay above all layers. Hidden from the Layers panel — change anytime via Edit → Canvas Texture.':
+    'すべてのレイヤーの上に非破壊オーバーレイとして適用されます。レイヤーパネルには表示されず、「編集 → キャンバステクスチャ...」からいつでも変更できます。',
+  'Live preview active — drag header to move': 'ライブプレビュー中 — ヘッダーをドラッグして移動',
+  'Updated canvas texture': 'キャンバステクスチャを変更しました',
+  'Removed canvas texture': 'キャンバステクスチャを解除しました',
+  'Change canvas or paper texture overlay': 'キャンバス・紙質テクスチャを変更',
+  'Canvas Texture: {name} ({strength}%) — Click to change':
+    'キャンバステクスチャ: {name} ({strength}%) — クリックして変更',
+  'Canvas Texture: None — Click to apply a canvas or paper texture':
+    'キャンバステクスチャ: なし — クリックして紙質・キャンバス質感を設定',
 };

@@ -1,4 +1,4 @@
-import { computePerceptualLuminanceByte, clampNavigatorSplitRatio } from './valueCheck';
+import { computePerceptualLuminanceByte } from './valueCheck';
 
 export const SUB_VIEW_MIN_ZOOM = 0.05;
 export const SUB_VIEW_MAX_ZOOM = 16.0;
@@ -8,8 +8,6 @@ export const DEFAULT_BOARD_CARD_TARGET_DIM = 220;
 
 export type SubViewMode = 'board' | 'single';
 export type SubViewBoardTool = 'eyedrop' | 'select' | 'pan';
-export type SubViewValueSteps = 0 | 2 | 3 | 5;
-export type SubViewGridMode = 'none' | 'thirds' | 'grid4' | 'grid8' | 'crosshair' | 'golden';
 export type SubViewBoardLayoutMode = 'grid' | 'row' | 'column';
 
 export interface SubViewTransform {
@@ -19,35 +17,11 @@ export interface SubViewTransform {
   flipX: boolean;
 }
 
-export interface SubViewStudyFilter {
-  grayscale: boolean;
-  valueSteps: SubViewValueSteps;
-  notanThreshold: number; // 0..255
-  squintBlur: boolean;
-  brightness: number; // -100..100
-  contrast: number; // -100..100
-  gridMode: SubViewGridMode;
-  splitBw: boolean;
-  splitRatio: number; // 0.05..0.95
-}
-
 export const DEFAULT_SUB_VIEW_TRANSFORM: SubViewTransform = {
   zoom: 1,
   pan: { x: 0, y: 0 },
   rotation: 0,
   flipX: false,
-};
-
-export const DEFAULT_SUB_VIEW_STUDY_FILTER: SubViewStudyFilter = {
-  grayscale: false,
-  valueSteps: 0,
-  notanThreshold: 128,
-  squintBlur: false,
-  brightness: 0,
-  contrast: 0,
-  gridMode: 'none',
-  splitBw: false,
-  splitRatio: 0.5,
 };
 
 export interface PixelCoord {
@@ -106,47 +80,6 @@ export function clampSubViewZoom(z: number): number {
 export function clampBoardCardScale(scale: number): number {
   if (!Number.isFinite(scale)) return 1;
   return Math.max(BOARD_MIN_CARD_SCALE, Math.min(BOARD_MAX_CARD_SCALE, scale));
-}
-
-export function clampNotanThreshold(val: number): number {
-  if (!Number.isFinite(val)) return 128;
-  return Math.max(10, Math.min(245, Math.round(val)));
-}
-
-export function clampBrightnessContrast(val: number): number {
-  if (!Number.isFinite(val)) return 0;
-  return Math.max(-100, Math.min(100, Math.round(val)));
-}
-
-export function sanitizeStudyFilter(raw?: Partial<SubViewStudyFilter> | null): SubViewStudyFilter {
-  if (!raw || typeof raw !== 'object') {
-    return { ...DEFAULT_SUB_VIEW_STUDY_FILTER };
-  }
-  const valueSteps: SubViewValueSteps =
-    raw.valueSteps === 2 || raw.valueSteps === 3 || raw.valueSteps === 5 ? raw.valueSteps : 0;
-  const gridMode: SubViewGridMode =
-    raw.gridMode === 'thirds' ||
-    raw.gridMode === 'grid4' ||
-    raw.gridMode === 'grid8' ||
-    raw.gridMode === 'crosshair' ||
-    raw.gridMode === 'golden'
-      ? raw.gridMode
-      : 'none';
-  return {
-    grayscale: Boolean(raw.grayscale),
-    valueSteps,
-    notanThreshold: clampNotanThreshold(
-      typeof raw.notanThreshold === 'number' ? raw.notanThreshold : 128
-    ),
-    squintBlur: Boolean(raw.squintBlur),
-    brightness: clampBrightnessContrast(typeof raw.brightness === 'number' ? raw.brightness : 0),
-    contrast: clampBrightnessContrast(typeof raw.contrast === 'number' ? raw.contrast : 0),
-    gridMode,
-    splitBw: Boolean(raw.splitBw),
-    splitRatio: clampNavigatorSplitRatio(
-      typeof raw.splitRatio === 'number' ? raw.splitRatio : 0.5
-    ),
-  };
 }
 
 /**
@@ -618,164 +551,6 @@ export function computePlacementForNewBoardItems(
 }
 
 /**
- * Applies artist light & shape study filters in-place on an ImageData buffer:
- * - Brightness & Contrast adjustment
- * - True linear-light Rec.709 perceptual B/W luminance
- * - Value grouping / Notan posterization (2-value Notan, 3-value, 5-value)
- */
-export function applyStudyFilterToImageData(
-  imageData: Pick<ImageData, 'data' | 'width' | 'height'>,
-  filter: Pick<SubViewStudyFilter, 'grayscale' | 'valueSteps' | 'notanThreshold' | 'brightness' | 'contrast'>,
-  forceGrayscale = false
-): void {
-  const { data } = imageData;
-  const useGray = forceGrayscale || filter.grayscale || filter.valueSteps > 0;
-  const brightness = clampBrightnessContrast(filter.brightness);
-  const contrast = clampBrightnessContrast(filter.contrast);
-  const hasToneAdjust = brightness !== 0 || contrast !== 0;
-
-  if (!useGray && !hasToneAdjust) return;
-
-  // Standard contrast factor mapping [-100..100] -> [0..~4]
-  const cVal = contrast * 2.55;
-  const contrastFactor = contrast === 0 ? 1 : (259 * (cVal + 255)) / (255 * Math.max(1, 259 - cVal));
-  const brightOffset = brightness * 1.28;
-  const threshold = clampNotanThreshold(filter.notanThreshold);
-  const thresholdShift = (threshold - 128) * 0.6;
-  const steps = filter.valueSteps;
-
-  for (let i = 0; i < data.length; i += 4) {
-    if (data[i + 3] === 0) continue;
-
-    let r = data[i];
-    let g = data[i + 1];
-    let b = data[i + 2];
-
-    if (hasToneAdjust) {
-      r = Math.max(0, Math.min(255, Math.round(contrastFactor * (r - 128) + 128 + brightOffset)));
-      g = Math.max(0, Math.min(255, Math.round(contrastFactor * (g - 128) + 128 + brightOffset)));
-      b = Math.max(0, Math.min(255, Math.round(contrastFactor * (b - 128) + 128 + brightOffset)));
-    }
-
-    if (useGray) {
-      let lum = computePerceptualLuminanceByte(r, g, b);
-      if (steps === 2) {
-        // 2-Value Notan (pure shadow / light mass study)
-        lum = lum >= threshold ? 248 : 16;
-      } else if (steps === 3) {
-        // 3-Value study (Shadow / Midtone / Light)
-        const t1 = Math.max(20, Math.min(200, 85 + thresholdShift));
-        const t2 = Math.max(t1 + 20, Math.min(240, 170 + thresholdShift));
-        lum = lum < t1 ? 24 : lum < t2 ? 132 : 242;
-      } else if (steps === 5) {
-        // 5-Value study (0%, 25%, 50%, 75%, 100%)
-        const shifted = Math.max(0, Math.min(255, lum - thresholdShift * 0.5));
-        const bucket = Math.min(4, Math.floor((shifted / 256) * 5));
-        lum = Math.round((bucket / 4) * 236 + 12);
-      }
-      data[i] = lum;
-      data[i + 1] = lum;
-      data[i + 2] = lum;
-    } else {
-      data[i] = r;
-      data[i + 1] = g;
-      data[i + 2] = b;
-    }
-  }
-}
-
-export function getStudyFilterSignature(
-  filter: Pick<SubViewStudyFilter, 'grayscale' | 'valueSteps' | 'notanThreshold' | 'squintBlur' | 'brightness' | 'contrast'>,
-  itemGrayscale = false
-): string {
-  const effGray = filter.grayscale || itemGrayscale;
-  return `${effGray ? 1 : 0}:${filter.valueSteps}:${filter.notanThreshold}:${filter.squintBlur ? 1 : 0}:${filter.brightness}:${filter.contrast}`;
-}
-
-export function isStudyFilterVisualActive(
-  filter: Pick<SubViewStudyFilter, 'grayscale' | 'valueSteps' | 'squintBlur' | 'brightness' | 'contrast'>,
-  itemGrayscale = false
-): boolean {
-  return (
-    filter.grayscale ||
-    itemGrayscale ||
-    filter.valueSteps > 0 ||
-    filter.squintBlur ||
-    filter.brightness !== 0 ||
-    filter.contrast !== 0
-  );
-}
-
-/**
- * Produces a filtered offscreen canvas from a source canvas (used for cached 60fps rendering
- * of perceptual B/W, Notan, value grouping, brightness/contrast, and squint blur).
- */
-export function buildFilteredReferenceCanvas(
-  sourceCanvas: HTMLCanvasElement,
-  filter: Pick<SubViewStudyFilter, 'grayscale' | 'valueSteps' | 'notanThreshold' | 'squintBlur' | 'brightness' | 'contrast'>,
-  itemGrayscale = false
-): HTMLCanvasElement {
-  if (!isStudyFilterVisualActive(filter, itemGrayscale)) {
-    return sourceCanvas;
-  }
-
-  const w = Math.max(1, sourceCanvas.width);
-  const h = Math.max(1, sourceCanvas.height);
-
-  // Cap processing resolution for very large photos while preserving crisp reference detail
-  const maxWorkDim = 1024;
-  const downScale = Math.min(1, maxWorkDim / Math.max(w, h));
-  const workW = Math.max(1, Math.round(w * downScale));
-  const workH = Math.max(1, Math.round(h * downScale));
-
-  const out = document.createElement('canvas');
-  out.width = workW;
-  out.height = workH;
-  const ctx = out.getContext('2d', { willReadFrequently: true });
-  if (!ctx) return sourceCanvas;
-
-  if (filter.squintBlur) {
-    // Fast squint-blur via multi-step downscale/upscale (works consistently across all Canvas2D engines)
-    const blurScale = Math.max(0.06, Math.min(0.18, 42 / Math.max(workW, workH)));
-    const smallW = Math.max(2, Math.round(workW * blurScale));
-    const smallH = Math.max(2, Math.round(workH * blurScale));
-    const tiny = document.createElement('canvas');
-    tiny.width = smallW;
-    tiny.height = smallH;
-    const tCtx = tiny.getContext('2d');
-    if (tCtx) {
-      tCtx.imageSmoothingEnabled = true;
-      tCtx.drawImage(sourceCanvas, 0, 0, smallW, smallH);
-      ctx.imageSmoothingEnabled = true;
-      ctx.drawImage(tiny, 0, 0, workW, workH);
-    } else {
-      ctx.drawImage(sourceCanvas, 0, 0, workW, workH);
-    }
-  } else {
-    ctx.drawImage(sourceCanvas, 0, 0, workW, workH);
-  }
-
-  const needsPixelPass =
-    filter.grayscale ||
-    itemGrayscale ||
-    filter.valueSteps > 0 ||
-    filter.brightness !== 0 ||
-    filter.contrast !== 0;
-
-  if (needsPixelPass && typeof ctx.getImageData === 'function' && typeof ctx.putImageData === 'function') {
-    try {
-      const imgData = ctx.getImageData(0, 0, workW, workH);
-      applyStudyFilterToImageData(imgData, filter, itemGrayscale);
-      ctx.putImageData(imgData, 0, 0);
-    } catch {
-      // Guard against tainted canvas in unusual browser contexts
-    }
-  }
-
-  return out;
-}
-
-/**
  * Extracts a curated dominant color palette (up to `maxColors` distinct colors) from a reference canvas.
  * Useful for instant color-key and light-study swatch extraction.
  */
@@ -867,67 +642,4 @@ export function extractDominantColorsFromCanvas(
   } catch {
     return [];
   }
-}
-
-/**
- * Draws a crisp proportional study grid overlay inside a centered rectangle `[-w/2, -h/2, w, h]`
- * in the current transformed canvas context.
- */
-export function drawProportionalGrid(
-  ctx: CanvasRenderingContext2D,
-  w: number,
-  h: number,
-  gridMode: SubViewGridMode,
-  screenScale: number
-): void {
-  if (gridMode === 'none' || w <= 0 || h <= 0) return;
-
-  const x0 = -w / 2;
-  const y0 = -h / 2;
-  const invScale = 1 / Math.max(0.05, Math.abs(screenScale));
-
-  ctx.save();
-  ctx.beginPath();
-
-  const addLine = (ax: number, ay: number, bx: number, by: number) => {
-    ctx.moveTo(ax, ay);
-    ctx.lineTo(bx, by);
-  };
-
-  if (gridMode === 'thirds') {
-    for (let i = 1; i <= 2; i++) {
-      addLine(x0 + (w * i) / 3, y0, x0 + (w * i) / 3, y0 + h);
-      addLine(x0, y0 + (h * i) / 3, x0 + w, y0 + (h * i) / 3);
-    }
-  } else if (gridMode === 'grid4' || gridMode === 'grid8') {
-    const div = gridMode === 'grid4' ? 4 : 8;
-    for (let i = 1; i < div; i++) {
-      addLine(x0 + (w * i) / div, y0, x0 + (w * i) / div, y0 + h);
-      addLine(x0, y0 + (h * i) / div, x0 + w, y0 + (h * i) / div);
-    }
-  } else if (gridMode === 'crosshair') {
-    addLine(0, y0, 0, y0 + h);
-    addLine(x0, 0, x0 + w, 0);
-    // Subtle diagonals for angle & center checking
-    addLine(x0, y0, x0 + w, y0 + h);
-    addLine(x0 + w, y0, x0, y0 + h);
-  } else if (gridMode === 'golden') {
-    const phiA = 0.381966;
-    const phiB = 1 - phiA;
-    addLine(x0 + w * phiA, y0, x0 + w * phiA, y0 + h);
-    addLine(x0 + w * phiB, y0, x0 + w * phiB, y0 + h);
-    addLine(x0, y0 + h * phiA, x0 + w, y0 + h * phiA);
-    addLine(x0, y0 + h * phiB, x0 + w, y0 + h * phiB);
-  }
-
-  // Dual-contrast hairline (subtle dark shadow + crisp light line) so grid stays readable on both bright & dark refs
-  ctx.strokeStyle = 'rgba(0, 0, 0, 0.45)';
-  ctx.lineWidth = 2 * invScale;
-  ctx.stroke();
-
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.72)';
-  ctx.lineWidth = 1 * invScale;
-  ctx.stroke();
-
-  ctx.restore();
 }

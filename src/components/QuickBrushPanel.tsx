@@ -18,6 +18,7 @@ import {
 import { BrushPresetId, CspBrush, isPaintTool } from '../types/editor';
 import { QuickBrushTileSize } from '../types/workspace';
 import { migrateLegacyPresetId } from '../utils/brushPresetManager';
+import { subscribeDeletedBuiltinBrushesChanged } from '../utils/brushStorage';
 import {
   uiStoreActions,
   useToolStore,
@@ -39,6 +40,7 @@ import { BrushPreview } from './BrushPreview';
 import { QuickBrushPanelSettings } from './QuickBrushPanelSettings';
 import { notifyOccludersDirty } from './focus/focusHudUtils';
 import { acquireWorkspaceInteractionLock } from '../utils/workspacePointerGuard';
+import { isNativeCanvasActive, subscribeNativeCanvasActive } from '../utils/nativeEngineBridge';
 import { isImeComposing, useI18n } from '../i18n';
 
 export interface QuickBrushPanelProps {
@@ -230,6 +232,17 @@ export const QuickBrushPanel: React.FC<QuickBrushPanelProps> = React.memo(({ cus
     y: number;
   } | null>(null);
 
+  const [deletedBuiltinRev, setDeletedBuiltinRev] = useState(0);
+  const [nativeCanvasActive, setNativeCanvasActive] = useState<boolean>(() => isNativeCanvasActive());
+  useEffect(() => subscribeNativeCanvasActive(setNativeCanvasActive), []);
+  useEffect(
+    () =>
+      subscribeDeletedBuiltinBrushesChanged(() => {
+        setDeletedBuiltinRev((v) => v + 1);
+      }),
+    []
+  );
+
   const isShouldRender =
     config.visible && (!palettesHidden || config.keepVisibleWhenPalettesHidden);
 
@@ -238,7 +251,8 @@ export const QuickBrushPanel: React.FC<QuickBrushPanelProps> = React.memo(({ cus
       config.brushIds
         .map((id) => resolveQuickBrush(id, customBrushes))
         .filter((b): b is ResolvedQuickBrush => b !== null),
-    [config.brushIds, customBrushes]
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [config.brushIds, customBrushes, deletedBuiltinRev]
   );
 
   const tileDim = useMemo(
@@ -579,7 +593,11 @@ export const QuickBrushPanel: React.FC<QuickBrushPanelProps> = React.memo(({ cus
   const isAutoFaded = Boolean(
     isDrawingInFocus && !isDraggingPanel && !settingsOpen && !tileContextMenu
   );
-  const useBlur = config.opacity < 0.98 || appearance.floatingOpacity < 0.98;
+  const isNativeCutout =
+    nativeCanvasActive ||
+    (typeof document !== 'undefined' &&
+      document.documentElement?.getAttribute?.('data-native-canvas') === 'true');
+  const useBlur = !isNativeCutout && (config.opacity < 0.98 || appearance.floatingOpacity < 0.98);
 
   const panelElement = (
     <div

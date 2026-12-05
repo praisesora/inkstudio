@@ -13,8 +13,8 @@ use crate::recovery;
 use crate::scratch_disk;
 use crate::timelapse;
 use ink_engine::document::{
-    BlendMode, CanvasColorMode, CanvasDimensions, Document, DocumentManager, DocumentMetaSnapshot,
-    ExpressionColor, LayerNode, LayerNodeMeta, LayerPropsPatch, LayerType,
+    BlendMode, CanvasColorMode, CanvasDimensions, CanvasTextureConfig, Document, DocumentManager,
+    DocumentMetaSnapshot, ExpressionColor, LayerNode, LayerNodeMeta, LayerPropsPatch, LayerType,
 };
 use ink_engine::history::{HistoryItemMeta, HistoryStateSnapshot, SelectiveUndoOutcome};
 use ink_engine::io::{
@@ -396,6 +396,7 @@ pub fn hydrate_assembled_document(
 }
 
 /// Creates a blank multi-layer document directly in Rust and activates it.
+#[allow(clippy::too_many_arguments)]
 pub fn create_document(
     doc_id: String,
     name: String,
@@ -403,23 +404,46 @@ pub fn create_document(
     color_mode: CanvasColorMode,
     background_hex: &str,
     default_tone_frequency: f32,
+    canvas_texture: Option<CanvasTextureConfig>,
 ) -> DocumentMetaSnapshot {
     let docs = documents_handle();
     let snap = {
         let mut mgr = docs.write();
-        let snap = mgr.create_document(
+        let snap = mgr.create_document_with_texture(
             doc_id,
             name,
             dimensions,
             color_mode,
             background_hex,
             default_tone_frequency,
+            canvas_texture,
         );
         let _ = mgr.enforce_memory_budget();
         snap
     };
     native_engine::sync_active_document();
     snap
+}
+
+/// Updates the non-destructive document-level canvas/paper surface texture overlay and
+/// triggers an immediate DX12 viewport redraw.
+pub fn set_canvas_texture(
+    doc_id: &str,
+    canvas_texture: Option<CanvasTextureConfig>,
+    record_history: bool,
+    before_override: Option<Option<CanvasTextureConfig>>,
+) -> Result<DocumentMetaSnapshot, String> {
+    let docs = documents_handle();
+    let snap = {
+        let mut mgr = docs.write();
+        let doc = mgr
+            .get_document_mut(doc_id)
+            .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+        doc.set_canvas_texture_with_before(before_override, canvas_texture, record_history);
+        doc.snapshot_meta()
+    };
+    native_engine::sync_active_document();
+    Ok(snap)
 }
 
 /// Opens a `.ink`, `.clip`/`.csp`/`.lip`, or `.psd`/`.psb` file directly from raw bytes into
@@ -1459,6 +1483,16 @@ pub fn flatten_document_rgba(
                 px[2] = ((px[2] as u32 * a + 255 * inv + 127) / 255) as u8;
                 px[3] = 255;
             }
+        }
+        if snapshot.canvas_texture.is_some() {
+            compositor_cpu::apply_canvas_texture_overlay_rgba8(
+                &mut rgba,
+                snapshot.dimensions.width,
+                snapshot.dimensions.height,
+                snapshot.dimensions.width,
+                snapshot.dimensions.height,
+                snapshot.canvas_texture.as_ref(),
+            );
         }
         Ok((snapshot.dimensions.width, snapshot.dimensions.height, rgba))
     }

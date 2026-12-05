@@ -19,6 +19,7 @@ import {
 } from '../components/Header';
 import { FocusQuickActionDock } from '../components/focus/FocusQuickActionDock';
 import { WorkspaceCommandHandlers } from '../components/CommandBar';
+import { useAppMenuSections, type UseAppMenuSectionsParams } from '../hooks/useAppMenuSections';
 import {
   CanvasViewportHud,
   DEBUG_PERF_HUD_STORAGE_KEY,
@@ -504,7 +505,7 @@ describe('Wave 3 Studio UI Pro Controls', () => {
     dom.cleanup();
   });
 
-  it('Header Symmetry popover and FocusQuickActionDock toggle persist inkstudio:symmetryRuler, dispatch ink:symmetry-ruler-change, and guard occluders', () => {
+  it('Symmetry Ruler lives in the Ruler menu (not Header), syncs with FocusQuickActionDock, and SymmetryRulerOverlay supports moving center by dragging handle and via X/Y sliders', () => {
     const symmetryEvents: unknown[] = [];
     let occludersDirtyCount = 0;
     dom.winTarget.addEventListener(SYMMETRY_RULER_CHANGE_EVENT, (ev) => {
@@ -514,7 +515,7 @@ describe('Wave 3 Studio UI Pro Controls', () => {
       occludersDirtyCount += 1;
     });
 
-    // Seed an off-center position so Recenter can be tested cleanly
+    // Seed an off-center position so Recenter and center adjustments can be tested cleanly
     dom.storage[SYMMETRY_RULER_STORAGE_KEY] = JSON.stringify({
       enabled: false,
       visible: true,
@@ -523,11 +524,100 @@ describe('Wave 3 Studio UI Pro Controls', () => {
       centerY: 0.75,
       angleDeg: 15,
       radialCount: 6,
+      locked: false,
     });
 
-    act(() => {
-      root = createRoot(dom.container as unknown as Element);
-      root.render(
+    const mockViewport = {
+      getBoundingClientRect: () => ({
+        left: 0,
+        top: 0,
+        right: 1000,
+        bottom: 800,
+        width: 1000,
+        height: 800,
+        x: 0,
+        y: 0,
+        toJSON: () => {},
+      }),
+    } as unknown as HTMLDivElement;
+
+    const brushSettings = makeBrushSettings();
+    const TestHarness = () => {
+      const menuSections = useAppMenuSections({
+        hasOpenDocument: true,
+        dimensions: { width: 1000, height: 800, dpi: 300 },
+        layers: SAMPLE_LAYERS,
+        activeLayer: SAMPLE_LAYERS[0],
+        activeLayerId: SAMPLE_LAYERS[0].id,
+        selection: null,
+        canUndo: true,
+        canRedo: false,
+        flipX: false,
+        flipY: false,
+        perspectiveRuler: null,
+        straightRuler: null,
+        softProofSettings: {
+          enabled: false,
+          standard: 'us-web-coated-swop',
+          gamutWarning: false,
+          gamutWarningColor: '#808080',
+        },
+        activeAnimationTimeline: null,
+        clearCanvas: vi.fn(),
+        handleUndo: vi.fn(),
+        redo: vi.fn(),
+        handleTriggerOpenFile: vi.fn(),
+        handleTriggerImport3DFile: vi.fn(),
+        handleSave: vi.fn(),
+        handleSaveAs: vi.fn(),
+        handleExportImage: vi.fn(),
+        handleCutSelection: vi.fn(),
+        handleCopySelection: vi.fn(),
+        handleMoveSelectionToNewLayer: vi.fn(),
+        handleClearSelection: vi.fn(),
+        handleDeleteOutsideSelection: vi.fn(),
+        handleCopySelectedLayer: vi.fn(),
+        handlePasteSelectedLayer: vi.fn(),
+        handleTriggerPasteFromFile: vi.fn(),
+        handleDeleteSelectedLayer: vi.fn(),
+        handleClearActiveLayer: vi.fn(),
+        handleStartTransform: vi.fn(),
+        handleDeselect: vi.fn(),
+        handleFillSelectionColor: vi.fn(),
+        handleOpenTonalModal: vi.fn(),
+        handleApplyReverseGradient: vi.fn(),
+        handleSelectAll: vi.fn(),
+        handleInvertSelection: vi.fn(),
+        handleExpandSelection: vi.fn(),
+        handleContractSelection: vi.fn(),
+        handleFeatherSelection: vi.fn(),
+        handleAddLayer: vi.fn(),
+        handleOpenAdjustmentModal: vi.fn(),
+        addLayerMask: vi.fn(),
+        removeLayerMask: vi.fn(),
+        toggleLayerMask: vi.fn(),
+        toggleMaskLinked: vi.fn(),
+        duplicateLayer: vi.fn(),
+        handleMergeDown: vi.fn(),
+        handleOpenLayerStylesModal: vi.fn(),
+        toggleLayerColor: vi.fn(),
+        handleConvertLayer: vi.fn(),
+        deleteLayer: vi.fn(),
+        handleApplyFilter: vi.fn(),
+        zoomIn: vi.fn(),
+        zoomOut: vi.fn(),
+        resetZoomAndCenter: vi.fn(),
+        resetZoomTo100: vi.fn(),
+        resetRotation: vi.fn(),
+        toggleFlipHorizontal: vi.fn(),
+        toggleFlipVertical: vi.fn(),
+        resetViewFlip: vi.fn(),
+        handleUpdateAnimationTimeline: vi.fn(),
+        handleAddAnimationCel: vi.fn(),
+        showToast: vi.fn(),
+      } as UseAppMenuSectionsParams);
+
+      return (
         <>
           <Header
             canUndo={true}
@@ -541,6 +631,35 @@ describe('Wave 3 Studio UI Pro Controls', () => {
             rotation={0}
             onResetRotation={vi.fn()}
             hasOpenDocument={true}
+            menuSections={menuSections}
+          />
+          <CanvasViewportHud
+            canvasProps={{
+              viewportRef: { current: mockViewport },
+              dimensions: { width: 1000, height: 800, dpi: 300 },
+              brushSettings,
+              onUpdateBrushSettings: vi.fn(),
+              layers: SAMPLE_LAYERS,
+              tool: 'brush',
+            } as never}
+            cursorRingRef={{ current: null }}
+            pointerStatRef={{ current: null }}
+            livePan={{ x: 500, y: 400 }}
+            liveZoom={1}
+            liveRotation={0}
+            liveFlipX={false}
+            liveFlipY={false}
+            cursorWidth={16}
+            cursorHeight={16}
+            totalAngleDeg={0}
+            isCustomTip={false}
+            isSquare={false}
+            tipOutline={null}
+            isResizingBrush={false}
+            resizePreviewX={0}
+            resizePreviewY={0}
+            quickPalettePos={null}
+            setQuickPalettePos={vi.fn()}
           />
           <FocusQuickActionDock
             commandHandlers={makeHandlers()}
@@ -549,31 +668,44 @@ describe('Wave 3 Studio UI Pro Controls', () => {
           />
         </>
       );
-    });
+    };
 
-    const headerSymBtn = dom.container.findByAttr('data-testid', 'header-symmetry-btn')!;
-    expect(headerSymBtn).not.toBeNull();
-    expect(headerSymBtn.getAttribute('aria-pressed')).toBe('false');
-
-    const dirtyBeforeOpen = occludersDirtyCount;
     act(() => {
-      headerSymBtn.dispatchEvent(new Event('click', { bubbles: true }));
+      root = createRoot(dom.container as unknown as Element);
+      root.render(<TestHarness />);
     });
-    expect(occludersDirtyCount).toBeGreaterThan(dirtyBeforeOpen);
 
-    const popover = dom.mockDoc.body.findByAttr('data-testid', 'header-symmetry-popover')!;
-    expect(popover).not.toBeNull();
-    expect(popover.getAttribute('data-native-occluder')).toBe('true');
+    // Header right toolbar must NOT render the old standalone Symmetry button
+    expect(dom.container.findByAttr('data-testid', 'header-symmetry-btn')).toBeNull();
 
-    // Switch to Radial mode -> enables symmetry, exposes radial count slider (2-16)
-    const radialBtn = popover.findByAttr('data-testid', 'symmetry-mode-radial')!;
+    // Open the top-level "Ruler" menu category
+    const rulerMenuBtn = dom.container.findByAttr('data-menu-id', 'ruler')!;
+    expect(rulerMenuBtn).not.toBeNull();
     act(() => {
-      radialBtn.dispatchEvent(new Event('click', { bubbles: true }));
+      rulerMenuBtn.dispatchEvent(new Event('click', { bubbles: true }));
     });
+
+    // Open "Symmetry Ruler" submenu inside the Ruler menu and pick Radial mode
+    const symmetrySubmenuBtn = dom.mockDoc.body.findByAttr('data-menu-item-id', 'ruler-symmetry-submenu')!;
+    expect(symmetrySubmenuBtn).not.toBeNull();
+    act(() => {
+      symmetrySubmenuBtn.dispatchEvent(new Event('click', { bubbles: true }));
+    });
+
+    const dirtyBeforeEnable = occludersDirtyCount;
+    const radialMenuItem = dom.mockDoc.body.findByAttr('data-menu-item-id', 'ruler-symmetry-mode-radial')!;
+    expect(radialMenuItem).not.toBeNull();
+    act(() => {
+      radialMenuItem.dispatchEvent(new Event('click', { bubbles: true }));
+    });
+
+    expect(occludersDirtyCount).toBeGreaterThan(dirtyBeforeEnable);
     expect(JSON.parse(dom.storage[SYMMETRY_RULER_STORAGE_KEY])).toMatchObject({
       enabled: true,
       mode: 'radial',
       radialCount: 6,
+      centerX: 0.25,
+      centerY: 0.75,
     });
     expect(symmetryEvents[symmetryEvents.length - 1]).toMatchObject({
       enabled: true,
@@ -585,7 +717,104 @@ describe('Wave 3 Studio UI Pro Controls', () => {
     const focusSymBtn = dom.container.findByAttr('data-testid', 'focus-quick-action-symmetry')!;
     expect(focusSymBtn.getAttribute('aria-pressed')).toBe('true');
 
-    // Adjust Radial Count & Angle via keyboard on ScrubSliders
+    // Interactive on-canvas Center Move Handle and Floating Control Pill are rendered with native occluders
+    const moveHandle = dom.container.findByAttr('data-testid', 'symmetry-ruler-move-handle')!;
+    expect(moveHandle).not.toBeNull();
+    expect(moveHandle.getAttribute('data-native-occluder')).toBe('true');
+
+    const controlsPill = dom.container.findByAttr('data-testid', 'symmetry-ruler-controls')!;
+    expect(controlsPill).not.toBeNull();
+    expect(controlsPill.getAttribute('data-native-occluder')).toBe('true');
+
+    // Drag the on-canvas Center Move Handle from (250, 600) by (+150, -200) -> (400, 400) = (0.4, 0.5)
+    act(() => {
+      invokeReactProp(moveHandle, 'onPointerDown', {
+        button: 0,
+        pointerId: 1,
+        clientX: 250,
+        clientY: 600,
+        currentTarget: moveHandle,
+        preventDefault: vi.fn(),
+        stopPropagation: vi.fn(),
+      });
+    });
+    act(() => {
+      dom.winTarget.dispatchEvent(
+        Object.assign(new Event('pointermove'), {
+          pointerId: 1,
+          clientX: 400,
+          clientY: 400,
+          shiftKey: false,
+        })
+      );
+    });
+    act(() => {
+      dom.winTarget.dispatchEvent(
+        Object.assign(new Event('pointerup'), {
+          pointerId: 1,
+          clientX: 400,
+          clientY: 400,
+        })
+      );
+    });
+
+    expect(JSON.parse(dom.storage[SYMMETRY_RULER_STORAGE_KEY])).toMatchObject({
+      centerX: 0.4,
+      centerY: 0.5,
+    });
+
+    // Double-clicking the on-canvas Center Move Handle resets center back to (50%, 50%)
+    act(() => {
+      invokeReactProp(moveHandle, 'onDoubleClick', { stopPropagation: vi.fn() });
+    });
+    expect(JSON.parse(dom.storage[SYMMETRY_RULER_STORAGE_KEY])).toMatchObject({
+      centerX: 0.5,
+      centerY: 0.5,
+    });
+
+    // Drag back to (0.4, 0.5) so we can verify X/Y sliders from an off-center value
+    act(() => {
+      invokeReactProp(moveHandle, 'onPointerDown', {
+        button: 0,
+        pointerId: 2,
+        clientX: 500,
+        clientY: 400,
+        currentTarget: moveHandle,
+        preventDefault: vi.fn(),
+        stopPropagation: vi.fn(),
+      });
+    });
+    act(() => {
+      dom.winTarget.dispatchEvent(
+        Object.assign(new Event('pointermove'), {
+          pointerId: 2,
+          clientX: 402,
+          clientY: 403,
+          shiftKey: true, // snaps to nearest 5% -> (0.4, 0.5)
+        })
+      );
+      dom.winTarget.dispatchEvent(
+        Object.assign(new Event('pointerup'), {
+          pointerId: 2,
+          clientX: 402,
+          clientY: 403,
+        })
+      );
+    });
+    expect(JSON.parse(dom.storage[SYMMETRY_RULER_STORAGE_KEY])).toMatchObject({
+      centerX: 0.4,
+      centerY: 0.5,
+    });
+
+    // Open floating Symmetry Options popover and adjust Radial Count, Center X/Y, and Angle sliders
+    const optionsBtn = controlsPill.findByAttr('data-testid', 'symmetry-options-btn')!;
+    act(() => {
+      optionsBtn.dispatchEvent(new Event('click', { bubbles: true }));
+    });
+    const popover = controlsPill.findByAttr('data-testid', 'symmetry-ruler-popover')!;
+    expect(popover).not.toBeNull();
+    expect(popover.getAttribute('data-native-occluder')).toBe('true');
+
     const radialSlider = popover.findByAttr('data-testid', 'symmetry-radial-count-slider')!;
     expect(radialSlider.getAttribute('aria-valuemin')).toBe('2');
     expect(radialSlider.getAttribute('aria-valuemax')).toBe('16');
@@ -593,6 +822,18 @@ describe('Wave 3 Studio UI Pro Controls', () => {
       invokeReactProp(radialSlider, 'onKeyDown', { key: 'ArrowRight' });
     });
     expect(JSON.parse(dom.storage[SYMMETRY_RULER_STORAGE_KEY]).radialCount).toBe(7);
+
+    const centerXSlider = popover.findByAttr('data-testid', 'symmetry-center-x-slider')!;
+    act(() => {
+      invokeReactProp(centerXSlider, 'onKeyDown', { key: 'ArrowRight' });
+    });
+    expect(JSON.parse(dom.storage[SYMMETRY_RULER_STORAGE_KEY]).centerX).toBeCloseTo(0.405, 4);
+
+    const centerYSlider = popover.findByAttr('data-testid', 'symmetry-center-y-slider')!;
+    act(() => {
+      invokeReactProp(centerYSlider, 'onKeyDown', { key: 'ArrowLeft' });
+    });
+    expect(JSON.parse(dom.storage[SYMMETRY_RULER_STORAGE_KEY]).centerY).toBeCloseTo(0.495, 4);
 
     const angleSlider = popover.findByAttr('data-testid', 'symmetry-angle-slider')!;
     expect(angleSlider.getAttribute('aria-valuemin')).toBe('-180');
@@ -613,6 +854,16 @@ describe('Wave 3 Studio UI Pro Controls', () => {
       angleDeg: 16,
     });
 
+    // Lock handles hides interactive move/rotate handles while keeping guides & controls mounted
+    const lockBtn = controlsPill.findByAttr('data-testid', 'symmetry-ruler-lock-btn')!;
+    act(() => {
+      lockBtn.dispatchEvent(new Event('click', { bubbles: true }));
+    });
+    expect(JSON.parse(dom.storage[SYMMETRY_RULER_STORAGE_KEY]).locked).toBe(true);
+    expect(dom.container.findByAttr('data-testid', 'symmetry-ruler-move-handle')).toBeNull();
+    expect(dom.container.findByAttr('data-testid', 'symmetry-ruler-rotate-handle')).toBeNull();
+    expect(dom.container.findByAttr('data-testid', 'symmetry-ruler-guides')).not.toBeNull();
+
     // Toggle guide visibility off
     const visToggle = popover.findByAttr('data-testid', 'symmetry-visible-toggle')!;
     act(() => {
@@ -620,13 +871,13 @@ describe('Wave 3 Studio UI Pro Controls', () => {
     });
     expect(JSON.parse(dom.storage[SYMMETRY_RULER_STORAGE_KEY]).visible).toBe(false);
 
-    // Clicking FocusQuickActionDock symmetry button turns symmetry off and syncs Header button
+    // Clicking FocusQuickActionDock symmetry button turns symmetry off and hides the overlay
     act(() => {
       focusSymBtn.dispatchEvent(new Event('click', { bubbles: true }));
     });
     expect(JSON.parse(dom.storage[SYMMETRY_RULER_STORAGE_KEY]).enabled).toBe(false);
-    expect(headerSymBtn.getAttribute('aria-pressed')).toBe('false');
     expect(focusSymBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(dom.container.findByAttr('data-testid', 'symmetry-ruler-controls')).toBeNull();
   });
 
   it('CanvasViewportHud renders exact pointer-events-none SVG symmetry axis guides and tracks live CAMERA_CHANGE_EVENT with zero React re-renders', () => {

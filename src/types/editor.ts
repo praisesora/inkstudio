@@ -97,6 +97,56 @@ export type SurfaceTextureId =
   | 'portrait-linen'
   | 'primed-panel';
 
+export const DEFAULT_CANVAS_TEXTURE_STRENGTH = 0.45;
+export const DEFAULT_CANVAS_TEXTURE_SCALE = 1.0;
+
+/**
+ * Document-level non-destructive canvas/paper surface texture overlay.
+ * Composited above all user layers and hidden from the Layers panel.
+ */
+export interface CanvasTextureSettings {
+  textureId: SurfaceTextureId;
+  /** Overlay strength in [0.0..1.0] (default 0.45). */
+  strength: number;
+  /** Document-space tile scale multiplier in [0.25..4.0] (default 1.0). */
+  scale: number;
+}
+
+const VALID_CANVAS_TEXTURE_IDS: ReadonlySet<string> = new Set<SurfaceTextureId>([
+  'linen-canvas',
+  'coarse-burlap',
+  'fine-cotton',
+  'cold-press-watercolor',
+  'rough-pastel',
+  'gesso-board',
+  'stipple-grain',
+  'sketch-tooth',
+  'sanded-pastel',
+  'portrait-linen',
+  'primed-panel',
+]);
+
+export function sanitizeCanvasTextureSettings(
+  raw: Partial<CanvasTextureSettings> | null | undefined
+): CanvasTextureSettings | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const id = typeof raw.textureId === 'string' ? raw.textureId.trim() : '';
+  if (!id || id === 'none' || !VALID_CANVAS_TEXTURE_IDS.has(id)) return null;
+  const strength =
+    typeof raw.strength === 'number' && Number.isFinite(raw.strength)
+      ? Math.max(0, Math.min(1, raw.strength))
+      : DEFAULT_CANVAS_TEXTURE_STRENGTH;
+  const scale =
+    typeof raw.scale === 'number' && Number.isFinite(raw.scale)
+      ? Math.max(0.25, Math.min(4, raw.scale))
+      : DEFAULT_CANVAS_TEXTURE_SCALE;
+  return {
+    textureId: id as SurfaceTextureId,
+    strength,
+    scale,
+  };
+}
+
 export type BristleProfilePreset =
   | 'round'
   | 'flat'
@@ -707,6 +757,8 @@ export interface DocumentTab {
   straightRuler?: StraightRuler | null;
   defaultFrequency?: number;
   animation?: AnimationTimeline | null;
+  /** Non-destructive top-level canvas/paper texture overlay (hidden from Layers). */
+  canvasTexture?: CanvasTextureSettings | null;
   /** Total active time spent working on this artwork, in milliseconds. */
   workTimeMs?: number;
 }
@@ -1128,6 +1180,8 @@ export interface DocumentStateDelta {
   afterAnimationTimeline?: AnimationTimeline | null;
   beforeSelection?: CanvasSelection | null;
   afterSelection?: CanvasSelection | null;
+  beforeCanvasTexture?: CanvasTextureSettings | null;
+  afterCanvasTexture?: CanvasTextureSettings | null;
   /** Optional key to coalesce rapid continuous drags (e.g. ruler handle drag, animation slider). */
   coalesceKey?: string;
 }
@@ -1406,6 +1460,7 @@ export interface NewCanvasOptions {
   backgroundColor: string;
   colorMode: CanvasColorMode;
   defaultFrequency?: number;
+  canvasTexture?: CanvasTextureSettings | null;
 }
 
 export type TimelapseCaptureArea = 'artwork' | 'canvas-view' | 'app-window';
@@ -1463,6 +1518,7 @@ export interface LoadedDocument {
   animationTimeline?: AnimationTimeline | null;
   timelapse?: InkTimelapseMetadata | null;
   timelapseFrames?: InkTimelapseFrameData[];
+  canvasTexture?: CanvasTextureSettings | null;
   previewDataUrl?: string;
   /** Persisted active work time in milliseconds (restored from .ink, .sora, .psd/.psb). */
   workTimeMs?: number;

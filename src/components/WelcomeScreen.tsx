@@ -187,7 +187,7 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
       return;
     }
     onCreateQuickCanvas({
-      name: `${td(preset.label)}*`,
+      name: td(preset.label),
       width: preset.width,
       height: preset.height,
       dpi: preset.dpi,

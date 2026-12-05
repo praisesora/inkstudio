@@ -127,6 +127,11 @@ pub struct CompositorDisplayConfig {
     pub onion_skin_frames: Vec<OnionSkinFrame>,
     #[serde(default)]
     pub cel_visibility_overrides: HashMap<String, bool>,
+    /// When set (animation timeline open on an empty frame with no cel assigned),
+    /// starting a native brush stroke automatically creates a new cel layer for this
+    /// 0-based frame index instead of rejecting or painting onto another frame's hidden cel.
+    #[serde(default)]
+    pub auto_create_cel_for_frame: Option<u32>,
     #[serde(default = "default_true")]
     pub layer_stack_caching: bool,
 }
@@ -141,6 +146,7 @@ impl Default for CompositorDisplayConfig {
             show_pixel_grid: true,
             onion_skin_frames: Vec::new(),
             cel_visibility_overrides: HashMap::new(),
+            auto_create_cel_for_frame: None,
             layer_stack_caching: true,
         }
     }

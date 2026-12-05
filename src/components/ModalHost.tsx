@@ -2,6 +2,7 @@ import React from 'react';
 import { CheckCircle2, Loader2 } from 'lucide-react';
 import {
   AdjustmentLayerData,
+  CanvasTextureSettings,
   FilterType,
   LayerItem,
   LayerStyles,
@@ -16,8 +17,9 @@ import { AnyFilterParams, AnyTonalParams } from '../hooks/useTonalAndFilterActio
 import { useDocumentStore, useUiStore, uiStoreActions } from '../stores';
 import { CrashRecoveryModal } from './CrashRecoveryModal';
 import { NewCanvasModal } from './NewCanvasModal';
+import { CanvasTextureModal } from './CanvasTextureModal';
 import { ResizeCanvasModal } from './ResizeCanvasModal';
-import { SettingsModal } from './SettingsModal';
+import { SettingsModal, SettingsTab } from './SettingsModal';
 import { AboutModal } from './AboutModal';
 import { TonalCorrectionModal } from './TonalCorrectionModal';
 import { AdjustmentModal } from './AdjustmentModal';
@@ -44,6 +46,11 @@ export interface ModalHostProps {
   getEffectiveOpacity: (layer: LayerItem) => number;
   isLayerEffectivelyVisible: (layer: LayerItem) => boolean;
   handleCreateNewCanvas: (options: NewCanvasOptions) => void;
+  handlePreviewCanvasTexture?: (next: CanvasTextureSettings | null) => void;
+  handleApplyCanvasTexture?: (
+    next: CanvasTextureSettings | null,
+    initialTexture: CanvasTextureSettings | null
+  ) => void;
   handleResizeCanvas: (options: ResizeCanvasOptions) => void;
   selectionBounds?: { x: number; y: number; width: number; height: number } | null;
   handleUpdateSettings: (newSettings: AppSettings) => void;
@@ -132,6 +139,8 @@ export const ModalHost: React.FC<ModalHostProps> = React.memo(
     getEffectiveOpacity: _getEffectiveOpacity,
     isLayerEffectivelyVisible: _isLayerEffectivelyVisible,
     handleCreateNewCanvas,
+    handlePreviewCanvasTexture,
+    handleApplyCanvasTexture,
     handleResizeCanvas,
     selectionBounds = null,
     handleUpdateSettings,
@@ -188,8 +197,11 @@ export const ModalHost: React.FC<ModalHostProps> = React.memo(
     const isRecoveryModalOpen = useUiStore((s) => s.isRecoveryModalOpen);
     const crashedSessions = useUiStore((s) => s.crashedSessions);
     const isNewCanvasModalOpen = useUiStore((s) => s.isNewCanvasModalOpen);
+    const isCanvasTextureModalOpen = useUiStore((s) => s.isCanvasTextureModalOpen);
     const isResizeCanvasModalOpen = useUiStore((s) => s.isResizeCanvasModalOpen);
     const isSettingsModalOpen = useUiStore((s) => s.isSettingsModalOpen);
+    const settingsModalInitialTab = useUiStore((s) => s.settingsModalInitialTab);
+    const settingsModalInitialSearch = useUiStore((s) => s.settingsModalInitialSearch);
     const isAboutModalOpen = useUiStore((s) => s.isAboutModalOpen);
     const appSettings = useUiStore((s) => s.appSettings);
     const tonalModalState = useUiStore((s) => s.tonalModalState);
@@ -204,6 +216,7 @@ export const ModalHost: React.FC<ModalHostProps> = React.memo(
     const toastMessage = useUiStore((s) => s.toastMessage);
 
     const colorMode = useDocumentStore((s) => s.colorMode);
+    const canvasTexture = useDocumentStore((s) => s.canvasTexture);
 
     const activeDoc = documents.find((d) => d.id === activeDocumentId);
 
@@ -226,7 +239,15 @@ export const ModalHost: React.FC<ModalHostProps> = React.memo(
           initialHeight={activeDoc ? dimensions.height : (appSettings.defaultHeight || 1080)}
           initialDpi={activeDoc ? (dimensions.dpi || 300) : (appSettings.defaultDpi || 300)}
           initialColorMode={activeDoc ? colorMode : (appSettings.defaultColorMode || 'color')}
-          initialName={`${t('Untitled')}*`}
+          initialName={t('Untitled')}
+        />
+
+        <CanvasTextureModal
+          isOpen={isCanvasTextureModalOpen}
+          currentTexture={canvasTexture}
+          onPreview={(next) => handlePreviewCanvasTexture?.(next)}
+          onApply={(next, initial) => handleApplyCanvasTexture?.(next, initial)}
+          onClose={() => uiStoreActions.setCanvasTextureModalOpen(false)}
         />
 
         <ResizeCanvasModal
@@ -241,6 +262,8 @@ export const ModalHost: React.FC<ModalHostProps> = React.memo(
           isOpen={isSettingsModalOpen}
           onClose={() => uiStoreActions.setSettingsModalOpen(false)}
           onOpenAppearanceStudio={() => uiStoreActions.setAppearanceStudioOpen(true)}
+          initialTab={settingsModalInitialTab as SettingsTab | null}
+          initialSearch={settingsModalInitialSearch}
           settings={appSettings}
           onUpdateSettings={handleUpdateSettings}
           onShowToast={showToast}

@@ -1,24 +1,30 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { TipOutline } from '../../utils/brushOutline';
 import { toolStoreActions, useNativeDiagnostics, useToolStore } from '../../stores';
 import { StraightRulerOverlay } from '../StraightRulerOverlay';
 import { PerspectiveRulerOverlay } from '../PerspectiveRulerOverlay';
+import { SymmetryRulerOverlay } from '../SymmetryRulerOverlay';
 import { AnimationTimeline } from '../AnimationTimeline';
 import { notifyOccludersDirty } from '../focus/focusHudUtils';
 import {
   CAMERA_CHANGE_EVENT,
   CameraTransformState,
   CanvasNavigationHandle,
+  isCanvasOffscreen,
 } from '../../hooks/useCanvasNavigation';
-import { getCanvasToViewportMatrix } from '../../utils/canvasUtils';
+import { shortcutManager } from '../../utils/shortcutManager';
 import { CanvasDimensions } from '../../types/editor';
 import { CanvasAreaProps } from './types';
 import { useI18n } from '../../i18n';
 import type { NativeEngineDiagnostics } from '../../utils/nativeEngineBridge';
 
+export {
+  computeSymmetryGuideAxes,
+  type SymmetryGuideConfig,
+  type SymmetryGuideSegment,
+} from '../SymmetryRulerOverlay';
+
 export const DEBUG_PERF_HUD_STORAGE_KEY = 'inkstudio:debugPerfHud';
-const SYMMETRY_RULER_STORAGE_KEY = 'inkstudio:symmetryRuler';
-const SYMMETRY_RULER_CHANGE_EVENT = 'ink:symmetry-ruler-change';
 
 type Wave2BDiagnostics = NativeEngineDiagnostics & {
   colorAtlasGrows?: number;
@@ -28,338 +34,6 @@ type Wave2BDiagnostics = NativeEngineDiagnostics & {
   syncReadbackMs?: number;
   droppedEvents?: number;
 };
-
-export interface SymmetryGuideConfig {
-  enabled: boolean;
-  visible: boolean;
-  mode: 'off' | 'vertical' | 'horizontal' | 'quadrant' | 'radial' | 'kaleidoscope';
-  centerX: number;
-  centerY: number;
-  angleDeg: number;
-  radialCount: number;
-}
-
-export interface SymmetryGuideSegment {
-  x1: number;
-  y1: number;
-  x2: number;
-  y2: number;
-  isRay: boolean;
-}
-
-const DEFAULT_SYMMETRY_GUIDE: SymmetryGuideConfig = {
-  enabled: false,
-  visible: true,
-  mode: 'vertical',
-  centerX: 0.5,
-  centerY: 0.5,
-  angleDeg: 0,
-  radialCount: 6,
-};
-
-function readSymmetryGuideConfig(): SymmetryGuideConfig {
-  try {
-    if (typeof localStorage !== 'undefined') {
-      const raw = localStorage.getItem(SYMMETRY_RULER_STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw) as Partial<SymmetryGuideConfig>;
-        if (parsed && typeof parsed === 'object') {
-          return {
-            enabled: Boolean(parsed.enabled),
-            visible: parsed.visible !== false,
-            mode: parsed.mode || 'vertical',
-            centerX: Number.isFinite(parsed.centerX)
-              ? Math.max(0, Math.min(1, Number(parsed.centerX)))
-              : 0.5,
-            centerY: Number.isFinite(parsed.centerY)
-              ? Math.max(0, Math.min(1, Number(parsed.centerY)))
-              : 0.5,
-            angleDeg: Number.isFinite(parsed.angleDeg) ? Number(parsed.angleDeg) : 0,
-            radialCount: Number.isFinite(parsed.radialCount)
-              ? Math.max(2, Math.min(16, Math.round(Number(parsed.radialCount))))
-              : 6,
-          };
-        }
-      }
-    }
-  } catch {
-    // Ignore storage read errors
-  }
-  return { ...DEFAULT_SYMMETRY_GUIDE };
-}
-
-/**
- * Pure document-space symmetry guide line generator matching `crates/ink-engine/src/stroke/rulers.rs`.
- */
-export function computeSymmetryGuideAxes(
-  config: SymmetryGuideConfig,
-  dimensions: Pick<CanvasDimensions, 'width' | 'height'>
-): { cx: number; cy: number; segments: SymmetryGuideSegment[] } {
-  const cx = config.centerX * dimensions.width;
-  const cy = config.centerY * dimensions.height;
-  if (!config.enabled || !config.visible || config.mode === 'off') {
-    return { cx, cy, segments: [] };
-  }
-  const extent = Math.max(512, Math.hypot(dimensions.width, dimensions.height) * 2.5);
-  const phi = (config.angleDeg * Math.PI) / 180;
-  const vertAxis = phi + Math.PI / 2;
-
-  const fullLine = (angleRad: number): SymmetryGuideSegment => {
-    const dx = Math.cos(angleRad) * extent;
-    const dy = Math.sin(angleRad) * extent;
-    return { x1: cx - dx, y1: cy - dy, x2: cx + dx, y2: cy + dy, isRay: false };
-  };
-
-  const ray = (angleRad: number): SymmetryGuideSegment => {
-    const dx = Math.cos(angleRad) * extent;
-    const dy = Math.sin(angleRad) * extent;
-    return { x1: cx, y1: cy, x2: cx + dx, y2: cy + dy, isRay: true };
-  };
-
-  switch (config.mode) {
-    case 'vertical':
-      return { cx, cy, segments: [fullLine(vertAxis)] };
-    case 'horizontal':
-      return { cx, cy, segments: [fullLine(phi)] };
-    case 'quadrant':
-      return { cx, cy, segments: [fullLine(vertAxis), fullLine(phi)] };
-    case 'radial': {
-      const n = Math.max(2, Math.min(16, Math.round(config.radialCount || 6)));
-      const step = (Math.PI * 2) / n;
-      const segments: SymmetryGuideSegment[] = [];
-      for (let k = 0; k < n; k++) {
-        segments.push(ray(vertAxis + k * step));
-      }
-      return { cx, cy, segments };
-    }
-    case 'kaleidoscope': {
-      const n = Math.max(2, Math.min(16, Math.round(config.radialCount || 6)));
-      const step = Math.PI / n;
-      const segments: SymmetryGuideSegment[] = [];
-      for (let k = 0; k < n; k++) {
-        segments.push(fullLine(vertAxis + k * step));
-      }
-      return { cx, cy, segments };
-    }
-    default:
-      return { cx, cy, segments: [] };
-  }
-}
-
-/**
- * Isolated, zero-rerender Symmetry Axis SVG guide layer.
- * Tracks live `CAMERA_CHANGE_EVENT` (pan/zoom/rotation/flip) directly on DOM SVG transform attributes.
- */
-const SymmetryRulerGuides: React.FC<{
-  dimensions: CanvasDimensions;
-  livePan: { x: number; y: number };
-  liveZoom: number;
-  liveRotation: number;
-  liveFlipX: boolean;
-  liveFlipY: boolean;
-  navigation?: CanvasNavigationHandle;
-}> = React.memo(
-  ({ dimensions, livePan, liveZoom, liveRotation, liveFlipX, liveFlipY, navigation }) => {
-    const [config, setConfig] = useState<SymmetryGuideConfig>(readSymmetryGuideConfig);
-    const matrixGroupRef = useRef<SVGGElement>(null);
-    const centerHubRef = useRef<SVGGElement>(null);
-
-    const cameraRef = useRef<CameraTransformState>(
-      navigation
-        ? navigation.getCameraState()
-        : {
-            pan: livePan,
-            zoom: liveZoom,
-            rotation: liveRotation,
-            flipX: liveFlipX,
-            flipY: liveFlipY,
-          }
-    );
-
-    useEffect(() => {
-      if (typeof window === 'undefined') return;
-      const handleSymChange = (ev: Event) => {
-        const detail = (ev as CustomEvent<SymmetryGuideConfig>).detail;
-        if (detail && typeof detail === 'object') {
-          setConfig({ ...DEFAULT_SYMMETRY_GUIDE, ...detail });
-        }
-      };
-      const handleStorage = () => setConfig(readSymmetryGuideConfig());
-      window.addEventListener(SYMMETRY_RULER_CHANGE_EVENT, handleSymChange);
-      window.addEventListener('storage', handleStorage);
-      return () => {
-        window.removeEventListener(SYMMETRY_RULER_CHANGE_EVENT, handleSymChange);
-        window.removeEventListener('storage', handleStorage);
-      };
-    }, []);
-
-    const isVisible = config.enabled && config.visible && config.mode !== 'off';
-    const { cx, cy, segments } = useMemo(
-      () => computeSymmetryGuideAxes(config, dimensions),
-      [config, dimensions]
-    );
-
-    const dimsRef = useRef(dimensions);
-    dimsRef.current = dimensions;
-    const centerDocRef = useRef({ cx, cy });
-    centerDocRef.current = { cx, cy };
-
-    const applyCameraToDom = (cam: CameraTransformState) => {
-      if (!matrixGroupRef.current && !centerHubRef.current) return;
-      const m = getCanvasToViewportMatrix(
-        cam.pan,
-        cam.zoom,
-        cam.rotation,
-        dimsRef.current,
-        1,
-        1,
-        cam.flipX,
-        cam.flipY
-      );
-      if (matrixGroupRef.current) {
-        matrixGroupRef.current.setAttribute(
-          'transform',
-          `matrix(${m.a} ${m.b} ${m.c} ${m.d} ${m.e} ${m.f})`
-        );
-      }
-      if (centerHubRef.current) {
-        const { cx: docX, cy: docY } = centerDocRef.current;
-        const sx = Math.round((m.a * docX + m.c * docY + m.e) * 100) / 100;
-        const sy = Math.round((m.b * docX + m.d * docY + m.f) * 100) / 100;
-        centerHubRef.current.setAttribute('transform', `translate(${sx} ${sy})`);
-      }
-    };
-
-    // Sync camera props into cameraRef ONLY when camera props or navigation handle actually change
-    // (never on config-only re-renders, so live CAMERA_CHANGE_EVENT state is never clobbered).
-    useEffect(() => {
-      const nextCam = navigation
-        ? navigation.getCameraState()
-        : {
-            pan: livePan,
-            zoom: liveZoom,
-            rotation: liveRotation,
-            flipX: liveFlipX,
-            flipY: liveFlipY,
-          };
-      cameraRef.current = nextCam;
-      applyCameraToDom(nextCam);
-    }, [navigation, livePan.x, livePan.y, liveZoom, liveRotation, liveFlipX, liveFlipY]);
-
-    // Re-apply latest live camera when visibility, center hub coordinates, or document dimensions change.
-    useEffect(() => {
-      if (!isVisible) return;
-      const latestCam = navigation ? navigation.getCameraState() : cameraRef.current;
-      cameraRef.current = latestCam;
-      applyCameraToDom(latestCam);
-    }, [isVisible, cx, cy, dimensions.width, dimensions.height, navigation]);
-
-    // Subscribe to live zero-rerender camera updates even while hidden so toggling Symmetry ON never sees stale cameraRef.
-    useEffect(() => {
-      const cleanups: Array<() => void> = [];
-      if (navigation && typeof navigation.subscribeCamera === 'function') {
-        cleanups.push(
-          navigation.subscribeCamera((cam) => {
-            cameraRef.current = cam;
-            applyCameraToDom(cam);
-          })
-        );
-      }
-      if (typeof window !== 'undefined') {
-        const handleCamera = (ev: Event) => {
-          const detail = (ev as CustomEvent<CameraTransformState>).detail;
-          if (!detail) return;
-          cameraRef.current = detail;
-          applyCameraToDom(detail);
-        };
-        window.addEventListener(CAMERA_CHANGE_EVENT, handleCamera);
-        cleanups.push(() => window.removeEventListener(CAMERA_CHANGE_EVENT, handleCamera));
-      }
-      return () => {
-        for (const fn of cleanups) fn();
-      };
-    }, [navigation]);
-
-    if (!isVisible || segments.length === 0) return null;
-
-    const activeCam = navigation ? navigation.getCameraState() : cameraRef.current;
-    const initialMatrix = getCanvasToViewportMatrix(
-      activeCam.pan,
-      activeCam.zoom,
-      activeCam.rotation,
-      dimensions,
-      1,
-      1,
-      activeCam.flipX,
-      activeCam.flipY
-    );
-    const initSx = Math.round((initialMatrix.a * cx + initialMatrix.c * cy + initialMatrix.e) * 100) / 100;
-    const initSy = Math.round((initialMatrix.b * cx + initialMatrix.d * cy + initialMatrix.f) * 100) / 100;
-
-    return (
-      <svg
-        data-testid="symmetry-ruler-guides"
-        data-symmetry-mode={config.mode}
-        aria-hidden="true"
-        className="pointer-events-none absolute inset-0 z-[25] w-full h-full overflow-hidden select-none"
-      >
-        <g
-          ref={matrixGroupRef}
-          data-testid="symmetry-ruler-matrix-group"
-          transform={`matrix(${initialMatrix.a} ${initialMatrix.b} ${initialMatrix.c} ${initialMatrix.d} ${initialMatrix.e} ${initialMatrix.f})`}
-        >
-          {segments.map((seg, idx) => (
-            <React.Fragment key={idx}>
-              <line
-                x1={seg.x1}
-                y1={seg.y1}
-                x2={seg.x2}
-                y2={seg.y2}
-                stroke="rgba(0, 0, 0, 0.45)"
-                strokeWidth={2.5}
-                strokeDasharray={seg.isRay ? '5 4' : '7 4'}
-                vectorEffect="non-scaling-stroke"
-              />
-              <line
-                data-testid={`symmetry-guide-axis-${idx}`}
-                x1={seg.x1}
-                y1={seg.y1}
-                x2={seg.x2}
-                y2={seg.y2}
-                stroke="rgba(56, 189, 248, 0.88)"
-                strokeWidth={1.25}
-                strokeDasharray={seg.isRay ? '5 4' : '7 4'}
-                vectorEffect="non-scaling-stroke"
-              />
-            </React.Fragment>
-          ))}
-        </g>
-
-        {/* Constant screen-size center hub reticle */}
-        <g
-          ref={centerHubRef}
-          data-testid="symmetry-ruler-center"
-          transform={`translate(${initSx} ${initSy})`}
-        >
-          <polygon
-            points="0,-6 6,0 0,6 -6,0"
-            fill="rgba(56, 189, 248, 0.18)"
-            stroke="rgba(0, 0, 0, 0.72)"
-            strokeWidth={2.2}
-          />
-          <polygon
-            points="0,-6 6,0 0,6 -6,0"
-            fill="none"
-            stroke="rgba(56, 189, 248, 0.95)"
-            strokeWidth={1.2}
-          />
-          <circle cx={0} cy={0} r={1.5} fill="rgba(255, 255, 255, 0.95)" />
-        </g>
-      </svg>
-    );
-  }
-);
-SymmetryRulerGuides.displayName = 'SymmetryRulerGuides';
 
 export interface EyedropperLoupeEventDetail {
   active: boolean;
@@ -695,6 +369,127 @@ const StudioActionToast: React.FC = React.memo(() => {
 });
 StudioActionToast.displayName = 'StudioActionToast';
 
+/**
+ * Isolated zero-rerender recovery HUD pill: only mounts DOM when the artboard is completely
+ * off-screen (or camera transforms are non-finite) so artists can always bring the canvas back
+ * in one click even if the Navigator panel is closed.
+ */
+const CanvasOffscreenRecoveryPill: React.FC<{
+  viewportRef: React.RefObject<HTMLDivElement | null>;
+  dimensions: CanvasDimensions;
+  navigation?: CanvasNavigationHandle;
+  livePan: { x: number; y: number };
+  liveZoom: number;
+  liveRotation: number;
+  onResetZoom?: () => void;
+}> = React.memo(
+  ({ viewportRef, dimensions, navigation, livePan, liveZoom, liveRotation, onResetZoom }) => {
+    const { t } = useI18n();
+    const [offscreen, setOffscreen] = useState<boolean>(false);
+    const dimsRef = useRef(dimensions);
+    dimsRef.current = dimensions;
+
+    useEffect(() => {
+      const checkCamera = (cam: {
+        pan: { x: number; y: number };
+        zoom: number;
+        rotation: number;
+      }) => {
+        const vp = viewportRef.current;
+        const vw = vp?.clientWidth ?? 0;
+        const vh = vp?.clientHeight ?? 0;
+        const next = isCanvasOffscreen(cam.pan, cam.zoom, cam.rotation, dimsRef.current, vw, vh);
+        setOffscreen((prev) => (prev === next ? prev : next));
+      };
+
+      const initialCam = navigation
+        ? navigation.getCameraState()
+        : { pan: livePan, zoom: liveZoom, rotation: liveRotation };
+      checkCamera(initialCam);
+
+      const cleanups: Array<() => void> = [];
+      if (navigation && typeof navigation.subscribeCamera === 'function') {
+        cleanups.push(
+          navigation.subscribeCamera((cam) => {
+            checkCamera(cam);
+          })
+        );
+      }
+      if (typeof window !== 'undefined') {
+        const handleCam = (ev: Event) => {
+          const detail = (ev as CustomEvent<CameraTransformState>).detail;
+          if (detail) checkCamera(detail);
+        };
+        window.addEventListener(CAMERA_CHANGE_EVENT, handleCam);
+        cleanups.push(() => window.removeEventListener(CAMERA_CHANGE_EVENT, handleCam));
+      }
+      const vp = viewportRef.current;
+      if (vp && typeof ResizeObserver !== 'undefined') {
+        const ro = new ResizeObserver(() => {
+          const cur = navigation
+            ? navigation.getCameraState()
+            : { pan: livePan, zoom: liveZoom, rotation: liveRotation };
+          checkCamera(cur);
+        });
+        ro.observe(vp);
+        cleanups.push(() => ro.disconnect());
+      }
+      return () => {
+        for (const fn of cleanups) fn();
+      };
+    }, [
+      viewportRef,
+      navigation,
+      dimensions.width,
+      dimensions.height,
+      livePan.x,
+      livePan.y,
+      liveZoom,
+      liveRotation,
+    ]);
+
+    useEffect(() => {
+      notifyOccludersDirty();
+      return () => notifyOccludersDirty();
+    }, [offscreen]);
+
+    if (!offscreen) return null;
+
+    const handleRecenter = () => {
+      if (onResetZoom) {
+        onResetZoom();
+      } else {
+        shortcutManager.executeCommand('view.resetZoom');
+      }
+    };
+
+    return (
+      <div
+        data-testid="canvas-offscreen-recovery-pill"
+        data-native-occluder="true"
+        role="status"
+        aria-live="polite"
+        onPointerDown={(e) => e.stopPropagation()}
+        onWheel={(e) => e.stopPropagation()}
+        className="absolute top-1/2 left-1/2 z-[62] flex items-center gap-2.5 px-3.5 py-2 rounded-ui-lg bg-ui-floating border border-ui-default shadow-ui-popover text-xs text-ui-primary select-none"
+        style={{ transform: 'translate(-50%, -50%)' }}
+      >
+        <span className="text-ui-secondary">{t('Canvas is off-screen')}</span>
+        <button
+          type="button"
+          data-testid="canvas-offscreen-recenter-btn"
+          onClick={handleRecenter}
+          className="px-2.5 py-1 rounded-ui-sm bg-ui-accent text-ui-accent-contrast font-medium text-[11px] hover:opacity-90 transition-opacity cursor-pointer inline-flex items-center gap-1.5"
+        >
+          <span>{t('Fit to Screen')}</span>
+          <span className="font-ui-mono text-[10px] opacity-80">Ctrl+0</span>
+        </button>
+      </div>
+    );
+  }
+);
+CanvasOffscreenRecoveryPill.displayName = 'CanvasOffscreenRecoveryPill';
+
 export interface CanvasViewportHudProps {
   canvasProps: CanvasAreaProps;
   cursorRingRef: React.RefObject<HTMLDivElement | null>;
@@ -811,8 +606,8 @@ export const CanvasViewportHud: React.FC<CanvasViewportHudProps> = ({
 
   return (
     <>
-      {/* Live Non-Blocking Symmetry Axis SVG Guide Lines (zero React re-renders on camera moves) */}
-      <SymmetryRulerGuides
+      {/* Interactive Symmetry Ruler Overlay (zero React re-renders on camera moves + draggable center/angle handles) */}
+      <SymmetryRulerOverlay
         dimensions={dimensions}
         livePan={livePan}
         liveZoom={liveZoom}
@@ -820,6 +615,8 @@ export const CanvasViewportHud: React.FC<CanvasViewportHudProps> = ({
         liveFlipX={liveFlipX}
         liveFlipY={liveFlipY}
         navigation={navigation}
+        viewportRef={viewportRef}
+        offsetForStraightRuler={Boolean(straightRuler && straightRuler.enabled)}
       />
 
       {/* Interactive Straight Ruler Overlay */}
@@ -1190,6 +987,17 @@ export const CanvasViewportHud: React.FC<CanvasViewportHudProps> = ({
 
       {/* Transient Non-Blocking Studio Feedback Toast (isolated listener for ink:action-toast) */}
       <StudioActionToast />
+
+      {/* Automatic Off-Screen Canvas Recovery Pill (only mounts when canvas leaves viewport) */}
+      <CanvasOffscreenRecoveryPill
+        viewportRef={viewportRef}
+        dimensions={dimensions}
+        navigation={navigation}
+        livePan={livePan}
+        liveZoom={liveZoom}
+        liveRotation={liveRotation}
+        onResetZoom={canvasProps.onResetZoom}
+      />
 
       {/* Native Rust + wgpu (DX12) Debug Perf HUD (opt-in via localStorage inkstudio:debugPerfHud=1) */}
       {nativeCanvasActive && debugPerfHudEnabled && <NativeGpuPerfHud />}

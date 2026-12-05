@@ -1119,6 +1119,7 @@ async fn native_engine_create_document(
     color_mode: Option<ink_engine::CanvasColorMode>,
     background_hex: Option<String>,
     default_tone_frequency: Option<f32>,
+    canvas_texture: Option<ink_engine::CanvasTextureConfig>,
 ) -> Result<ink_engine::DocumentMetaSnapshot, String> {
     native_engine::wait_for_init().await;
     tauri::async_runtime::spawn_blocking(move || {
@@ -1129,10 +1130,38 @@ async fn native_engine_create_document(
             color_mode.unwrap_or(ink_engine::CanvasColorMode::Color),
             background_hex.as_deref().unwrap_or("#ffffff"),
             default_tone_frequency.unwrap_or(60.0),
+            canvas_texture,
         )
     })
     .await
     .map_err(|e| format!("Create document worker failed: {e}"))
+}
+
+#[tauri::command]
+async fn native_engine_set_canvas_texture(
+    app: tauri::AppHandle,
+    doc_id: String,
+    canvas_texture: Option<ink_engine::CanvasTextureConfig>,
+    record_history: Option<bool>,
+    has_before_override: Option<bool>,
+    before_canvas_texture: Option<ink_engine::CanvasTextureConfig>,
+) -> Result<ink_engine::DocumentMetaSnapshot, String> {
+    let rec = record_history.unwrap_or(true);
+    let before_override = if has_before_override.unwrap_or(false) {
+        Some(before_canvas_texture)
+    } else {
+        None
+    };
+    let doc_id_emit = doc_id.clone();
+    let snap = tauri::async_runtime::spawn_blocking(move || {
+        native_docs::set_canvas_texture(&doc_id, canvas_texture, rec, before_override)
+    })
+    .await
+    .map_err(|e| format!("Set canvas texture worker failed: {e}"))??;
+    if rec {
+        emit_doc_history(&app, &doc_id_emit, &snap.history);
+    }
+    Ok(snap)
 }
 
 #[tauri::command]
@@ -2290,6 +2319,7 @@ pub fn run() {
             native_engine_clear_canvas,
             native_engine_get_diagnostics,
             native_engine_create_document,
+            native_engine_set_canvas_texture,
             native_engine_open_file,
             native_engine_open_file_bytes,
             native_engine_save_ink,

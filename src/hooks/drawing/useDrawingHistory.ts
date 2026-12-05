@@ -191,6 +191,14 @@ export function useDrawingHistory({
       if (res.documentStateDelta) {
         onApplyDocumentStateDeltaRef?.current?.(res.documentStateDelta, direction);
       }
+      const docStateDelta = res.documentStateDelta as DocumentStateDelta | undefined;
+      if (
+        'canvasTexture' in res.doc ||
+        docStateDelta?.beforeCanvasTexture !== undefined ||
+        docStateDelta?.afterCanvasTexture !== undefined
+      ) {
+        documentStoreActions.setCanvasTexture(res.doc.canvasTexture ?? null, res.doc.id);
+      }
       if (res.dimensionsChanged) {
         dimensionsRef.current = res.doc.dimensions;
         documentStoreActions.setDimensions(res.doc.dimensions, res.doc.id);

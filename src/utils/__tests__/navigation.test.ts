@@ -1,6 +1,9 @@
 import { describe, it, expect } from 'vitest';
 import {
   calculateAdaptiveZoom,
+  clampPanToViewport,
+  isCanvasOffscreen,
+  MIN_VISIBLE_CANVAS_MARGIN_PX,
   MIN_ZOOM,
   MAX_ZOOM,
   ZOOM_PRESETS,
@@ -89,5 +92,38 @@ describe('Canvas Navigation & Adaptive Zoom Engine', () => {
     const dNearCenter = computeSmoothRotationDelta(cx + 10, cy, cx, cy + 10, cx, cy);
     expect(dNearCenter).toBeGreaterThan(0);
     expect(dNearCenter).toBeLessThan(10);
+  });
+
+  it('clamps extreme pan values so a 4K canvas at 31.2% zoom can never disappear off-screen', () => {
+    const dims = { width: 3840, height: 2160, dpi: 300 };
+    const zoom = 0.312;
+    const vw = 1000;
+    const vh = 650;
+    const halfW = dims.width * 0.5 * zoom;
+    const halfH = dims.height * 0.5 * zoom;
+
+    const neg = clampPanToViewport({ x: -100000, y: -100000 }, zoom, 0, dims, vw, vh);
+    expect(neg.x + halfW).toBeCloseTo(MIN_VISIBLE_CANVAS_MARGIN_PX, 3);
+    expect(neg.y + halfH).toBeCloseTo(MIN_VISIBLE_CANVAS_MARGIN_PX, 3);
+    expect(isCanvasOffscreen(neg, zoom, 0, dims, vw, vh)).toBe(false);
+
+    const pos = clampPanToViewport({ x: 100000, y: 100000 }, zoom, 0, dims, vw, vh);
+    expect(pos.x - halfW).toBeCloseTo(vw - MIN_VISIBLE_CANVAS_MARGIN_PX, 3);
+    expect(pos.y - halfH).toBeCloseTo(vh - MIN_VISIBLE_CANVAS_MARGIN_PX, 3);
+    expect(isCanvasOffscreen(pos, zoom, 0, dims, vw, vh)).toBe(false);
+
+    // Rotated 45° and zoomed out to 1% still stay visible inside viewport
+    const rotated = clampPanToViewport({ x: -50000, y: 50000 }, 0.01, 45, dims, vw, vh);
+    expect(isCanvasOffscreen(rotated, 0.01, 45, dims, vw, vh)).toBe(false);
+  });
+
+  it('recovers NaN and Infinity camera coordinates cleanly to viewport center and flags off-screen cameras', () => {
+    const dims = { width: 1920, height: 1080, dpi: 300 };
+    const recovered = clampPanToViewport({ x: Number.NaN, y: Number.POSITIVE_INFINITY }, 1, 0, dims, 1200, 800);
+    expect(recovered).toEqual({ x: 600, y: 400 });
+
+    expect(isCanvasOffscreen({ x: 600, y: 400 }, 0.5, 0, dims, 1200, 800)).toBe(false);
+    expect(isCanvasOffscreen({ x: -5000, y: 400 }, 0.5, 0, dims, 1200, 800)).toBe(true);
+    expect(isCanvasOffscreen({ x: Number.NaN, y: 400 }, 0.5, 0, dims, 1200, 800)).toBe(true);
   });
 });

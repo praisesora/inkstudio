@@ -798,6 +798,8 @@ describe('Create New Canvas crash & Rules-of-Hooks regressions', () => {
 
     expect(useUiStore.getState().appView).toBe('workspace');
     expect(useDocumentStore.getState().documents).toHaveLength(2);
+    expect(useDocumentStore.getState().documents[0].name).toBe('Corrupt Test');
+    expect(useDocumentStore.getState().documents[1].name).toBe('Untitled');
     expect(useDocumentStore.getState().activeDocumentId).toBe(
       useDocumentStore.getState().documents[1].id
     );

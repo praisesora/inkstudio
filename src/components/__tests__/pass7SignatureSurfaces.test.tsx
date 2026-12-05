@@ -418,7 +418,7 @@ describe('Pass 7 Signature Craft Surfaces', () => {
     g.cancelAnimationFrame = origCancelRaf;
   });
 
-  it('SubToolList honors appearance.brushListStyle (stroke, compact, grid) and density', () => {
+  it('SubToolList honors appearance.brushListStyle (stroke, compact, grid, tips) and density', () => {
     root = createRoot(container as unknown as HTMLElement);
     const setCustomBrushes = vi.fn();
 
@@ -449,13 +449,31 @@ describe('Pass 7 Signature Craft Surfaces', () => {
     expect(
       walk(container, (el) => el.className.includes('grid-cols-2')).length
     ).toBeGreaterThan(0);
+
+    // Switch to tips mode -> icon-only square brush tip tiles with no stroke canvases
+    act(() => {
+      uiStoreActions.updateAppearance({ brushListStyle: 'tips', density: 'balanced' });
+    });
+    expect(listRoot?.getAttribute('data-brush-list-style')).toBe('tips');
+    expect(listRoot?.getAttribute('data-density')).toBe('balanced');
+    expect(walk(container, (el) => el.tagName === 'CANVAS').length).toBe(0);
+    const gPenTile = byTestId(container, 'subtool-row-g-pen');
+    expect(gPenTile).not.toBeNull();
+    expect(gPenTile?.getAttribute('data-brush-view')).toBe('tips');
+    expect(gPenTile?.getAttribute('aria-label')).toBe('G-Pen');
+    expect(gPenTile?.className.includes('aspect-square')).toBe(true);
+    expect(gPenTile?.textContent.trim()).toBe('');
+    expect(byTestId(container, 'subtool-tip-dab-g-pen')).not.toBeNull();
+    const texturedPenDab = byTestId(container, 'subtool-tip-dab-textured-pen');
+    expect(texturedPenDab).not.toBeNull();
+    expect(walk(texturedPenDab!, (el) => el.tagName.toLowerCase() === 'radialgradient').length).toBe(1);
   });
 
   it('omits per-brush type/mode badges from SubToolList (all views), ToolOptionsBar brush picker, and BrushStudioModal header', async () => {
     root = createRoot(container as unknown as HTMLElement);
     const setCustomBrushes = vi.fn();
 
-    for (const style of ['stroke', 'compact', 'grid'] as const) {
+    for (const style of ['stroke', 'compact', 'grid', 'tips'] as const) {
       act(() => {
         uiStoreActions.updateAppearance({ brushListStyle: style });
         root!.render(<SubToolList customBrushes={[]} setCustomBrushes={setCustomBrushes} />);
@@ -466,7 +484,7 @@ describe('Pass 7 Signature Craft Surfaces', () => {
       expect(badgeNodes, `style=${style} should render zero subtool badges`).toHaveLength(0);
       const gPenRow = byTestId(container, 'subtool-row-g-pen');
       expect(gPenRow).not.toBeNull();
-      expect(gPenRow?.textContent.trim()).toBe('G-Pen');
+      expect(gPenRow?.textContent.trim()).toBe(style === 'tips' ? '' : 'G-Pen');
     }
 
     // ToolOptionsBar brush picker dropdown lists clean brush names without category tag spans

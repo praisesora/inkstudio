@@ -3,10 +3,12 @@ import {
   CanvasColorMode,
   CanvasDimensions,
   CanvasSelection,
+  CanvasTextureSettings,
   DocumentTab,
   LayerItem,
   LoadedDocument,
   NewCanvasOptions,
+  sanitizeCanvasTextureSettings,
 } from '../types/editor';
 import { AppSettings, ResizeCanvasOptions } from '../types/settings';
 import { openFile } from '../utils/imageLoader';
@@ -71,6 +73,7 @@ import {
   flushNativeGpuPool,
   fromNativeLayerNodeMeta,
   getNativeMemoryStats,
+  initNativeEngineBridge,
   isNativeCanvasActive,
   NativeMemoryStats,
   nativeRecoveryRestore,
@@ -80,6 +83,7 @@ import {
   resizeNativeCanvas,
   saveNativeInkDocument,
   saveNativeInkDocumentWithDialog,
+  setNativeCanvasTexture,
   setNativeMemoryBudget,
   subscribeNativeCanvasActive,
   subscribeNativeStrokeCommitted,
@@ -238,7 +242,8 @@ export interface UseDocumentLifecycleParams {
     bgColor: string,
     mode: CanvasColorMode,
     defaultFreq: number,
-    docId: string
+    docId: string,
+    canvasTexture?: CanvasTextureSettings | null
   ) => { layers: LayerItem[]; activeLayerId: string };
   setDefaultToneFrequency: (freq: number) => void;
   clearDocument: () => void;
@@ -338,6 +343,9 @@ export function useDocumentLifecycle({
       if (useUiStore.getState().isResizeCanvasModalOpen) {
         uiStoreActions.setResizeCanvasModalOpen(false);
       }
+      if (useUiStore.getState().isCanvasTextureModalOpen) {
+        uiStoreActions.setCanvasTextureModalOpen(false);
+      }
       const safeWidth =
         typeof options?.width === 'number' && Number.isFinite(options.width) && options.width >= 1
           ? Math.round(options.width)
@@ -358,6 +366,7 @@ export function useDocumentLifecycle({
         typeof options?.backgroundColor === 'string' && options.backgroundColor.trim().length > 0
           ? options.backgroundColor
           : '#ffffff';
+      const safeCanvasTexture = sanitizeCanvasTextureSettings(options?.canvasTexture);
       const newDims: CanvasDimensions = {
         width: safeWidth,
         height: safeHeight,
@@ -365,10 +374,9 @@ export function useDocumentLifecycle({
       };
       documentStoreActions.setDimensions(newDims);
       documentStoreActions.setColorMode(safeColorMode);
-      let name = (typeof options?.name === 'string' && options.name.trim() ? options.name : 'Untitled').trim();
-      if (!/\.[a-zA-Z0-9]+$/.test(name) && !name.endsWith('*')) {
-        name = `${name}*`;
-      }
+      documentStoreActions.setCanvasTexture(safeCanvasTexture);
+      const rawName = (typeof options?.name === 'string' && options.name.trim() ? options.name : 'Untitled').trim();
+      const name = rawName.replace(/\*+$/, '').trim() || 'Untitled';
       documentStoreActions.setDocumentName(name);
       documentStoreActions.setSavedFileInfo(null);
 
@@ -397,7 +405,8 @@ export function useDocumentLifecycle({
         safeBackgroundColor,
         safeColorMode,
         defaultFreq,
-        newDocId
+        newDocId,
+        safeCanvasTexture
       );
       needsAdaptiveFitRef.current = true;
       pendingFitDimsRef.current = newDims;
@@ -413,18 +422,64 @@ export function useDocumentLifecycle({
         activeLayerId: topId,
         perspectiveRuler: null,
         defaultFrequency: defaultFreq,
+        canvasTexture: safeCanvasTexture,
         workTimeMs: 0,
       };
 
       artworkTimeTracker.initDocument(newDocId, 0);
       documentStoreActions.setPerspectiveRuler(null, { recordHistory: false });
       documentStoreActions.setStraightRuler(null, { recordHistory: false });
+      documentStoreActions.setAnimationTimeline(null);
       documentStoreActions.setDocuments((prev) => (Array.isArray(prev) ? [...prev, newDoc] : [newDoc]));
       documentStoreActions.setActiveDocumentId(newDocId);
       uiStoreActions.setAppView('workspace');
       showToast(t('Created {name}', { name }));
     },
     [resetHistory, resetToNewCanvas, resetZoomAndCenter, showToast]
+  );
+
+  const handlePreviewCanvasTexture = useCallback((next: CanvasTextureSettings | null) => {
+    const activeId = useDocumentStore.getState().activeDocumentId;
+    if (!activeId) return;
+    const sanitized = sanitizeCanvasTextureSettings(next);
+    documentStoreActions.setCanvasTexture(sanitized, activeId);
+    if (isNativeCanvasActive()) {
+      void setNativeCanvasTexture(activeId, sanitized, false);
+    }
+  }, []);
+
+  const handleApplyCanvasTexture = useCallback(
+    (next: CanvasTextureSettings | null, initialTexture: CanvasTextureSettings | null) => {
+      if (multiplayerService.isConnected() && multiplayerService.getLocalRole() === 'viewer') {
+        showToast(t('Viewers have read-only access'));
+        return;
+      }
+      const activeId = useDocumentStore.getState().activeDocumentId;
+      if (!activeId) return;
+      const sanitizedNext = sanitizeCanvasTextureSettings(next);
+      const sanitizedBefore = sanitizeCanvasTextureSettings(initialTexture);
+      const changed =
+        (sanitizedNext?.textureId ?? null) !== (sanitizedBefore?.textureId ?? null) ||
+        Math.abs((sanitizedNext?.strength ?? 0) - (sanitizedBefore?.strength ?? 0)) > 1e-4 ||
+        Math.abs((sanitizedNext?.scale ?? 1) - (sanitizedBefore?.scale ?? 1)) > 1e-4;
+
+      documentStoreActions.setCanvasTexture(sanitizedNext, activeId);
+      if (isNativeCanvasActive()) {
+        void setNativeCanvasTexture(activeId, sanitizedNext, changed, {
+          hasBeforeOverride: true,
+          beforeCanvasTexture: sanitizedBefore,
+        });
+      }
+      if (changed) {
+        documentStoreActions.markDocumentDirty(activeId, true);
+        showToast(
+          sanitizedNext
+            ? t('Updated canvas texture')
+            : t('Removed canvas texture')
+        );
+      }
+    },
+    [showToast]
   );
 
   const handleCopySelectedLayer = useCallback(() => {
@@ -844,6 +899,7 @@ export function useDocumentLifecycle({
             perspectiveRuler: (nativeRes.doc.perspectiveRuler as any) ?? null,
             animationTimeline: nativeRes.doc.animationTimeline as any,
             timelapse: (nativeRes.doc.timelapse as any) ?? null,
+            canvasTexture: sanitizeCanvasTextureSettings(nativeRes.doc.canvasTexture),
             workTimeMs: nativeRes.doc.workTimeMs,
           };
         } else {
@@ -864,6 +920,7 @@ export function useDocumentLifecycle({
 
         documentStoreActions.setDimensions(doc.dimensions);
         documentStoreActions.setColorMode(doc.colorMode);
+        documentStoreActions.setCanvasTexture(sanitizeCanvasTextureSettings(doc.canvasTexture));
         documentStoreActions.setDocumentName(doc.name);
         documentStoreActions.setSavedFileInfo(initialSavedInfo);
 
@@ -916,6 +973,8 @@ export function useDocumentLifecycle({
           layers: doc.layers,
           activeLayerId: topEditableLayer?.id || doc.layers[0]?.id || 'layer-1',
           perspectiveRuler: doc.perspectiveRuler ?? null,
+          animation: doc.animationTimeline ?? null,
+          canvasTexture: sanitizeCanvasTextureSettings(doc.canvasTexture),
           sourcePath: resolvedSourcePath ?? undefined,
           savedFileInfo: initialSavedInfo ?? undefined,
           workTimeMs: restoredWorkTimeMs,
@@ -925,9 +984,7 @@ export function useDocumentLifecycle({
           recordHistory: false,
         });
         documentStoreActions.setStraightRuler(null, { recordHistory: false });
-        if (doc.animationTimeline !== undefined) {
-          documentStoreActions.setAnimationTimeline(doc.animationTimeline);
-        }
+        documentStoreActions.setAnimationTimeline(doc.animationTimeline ?? null);
         // If the only open tab was the untouched auto-created initial blank canvas, replace it
         // cleanly so opening a `.ink` file doesn't leave an unwanted blank "Untitled*" tab behind.
         let replacedAutoDocId: string | null = null;
@@ -1018,9 +1075,13 @@ export function useDocumentLifecycle({
       if (useUiStore.getState().isResizeCanvasModalOpen) {
         uiStoreActions.setResizeCanvasModalOpen(false);
       }
+      if (useUiStore.getState().isCanvasTextureModalOpen) {
+        uiStoreActions.setCanvasTextureModalOpen(false);
+      }
       uiStoreActions.setAppView('workspace');
       documentStoreActions.setDimensions(doc.dimensions);
       documentStoreActions.setColorMode(doc.colorMode);
+      documentStoreActions.setCanvasTexture(sanitizeCanvasTextureSettings(doc.canvasTexture));
       documentStoreActions.setDocumentName(doc.name);
       if (doc.defaultFrequency) {
         setDefaultToneFrequency(doc.defaultFrequency);
@@ -1041,6 +1102,7 @@ export function useDocumentLifecycle({
         recordHistory: false,
       });
       documentStoreActions.setStraightRuler(doc.straightRuler ?? null, { recordHistory: false });
+      documentStoreActions.setAnimationTimeline(doc.animation ?? null);
       needsAdaptiveFitRef.current = true;
       pendingFitDimsRef.current = doc.dimensions;
       resetZoomAndCenter(doc.dimensions);
@@ -1055,6 +1117,9 @@ export function useDocumentLifecycle({
       if (id === curActiveId && useUiStore.getState().isResizeCanvasModalOpen) {
         uiStoreActions.setResizeCanvasModalOpen(false);
       }
+      if (id === curActiveId && useUiStore.getState().isCanvasTextureModalOpen) {
+        uiStoreActions.setCanvasTextureModalOpen(false);
+      }
       const next = storeState.documents.filter((d) => d.id !== id);
       documentStoreActions.setDocuments(next);
       if (id === curActiveId) {
@@ -1062,6 +1127,9 @@ export function useDocumentLifecycle({
           const nextActive = next[next.length - 1];
           documentStoreActions.setDimensions(nextActive.dimensions);
           documentStoreActions.setColorMode(nextActive.colorMode);
+          documentStoreActions.setCanvasTexture(
+            sanitizeCanvasTextureSettings(nextActive.canvasTexture)
+          );
           documentStoreActions.setDocumentName(nextActive.name);
           documentStoreActions.setPerspectiveRuler(nextActive.perspectiveRuler ?? null, {
             recordHistory: false,
@@ -1069,6 +1137,7 @@ export function useDocumentLifecycle({
           documentStoreActions.setStraightRuler(nextActive.straightRuler ?? null, {
             recordHistory: false,
           });
+          documentStoreActions.setAnimationTimeline(nextActive.animation ?? null);
           if (nextActive.savedFileInfo && nextActive.savedFileInfo.extension) {
             documentStoreActions.setSavedFileInfo({
               name: nextActive.savedFileInfo.name,
@@ -1097,11 +1166,13 @@ export function useDocumentLifecycle({
         } else {
           documentStore.setActiveDocument(null);
           documentStoreActions.setActiveDocumentId(null);
+          documentStoreActions.setCanvasTexture(null);
           documentStoreActions.setDocumentName('');
           documentStoreActions.setSavedFileInfo(null);
           clearDocument();
           documentStoreActions.setPerspectiveRuler(null, { recordHistory: false });
           documentStoreActions.setStraightRuler(null, { recordHistory: false });
+          documentStoreActions.setAnimationTimeline(null);
           uiStoreActions.setAppView('home');
         }
       }
@@ -1131,6 +1202,7 @@ export function useDocumentLifecycle({
         const restoredPersp = (restoredMeta.perspectiveRuler as any) ?? null;
         const restoredStraight = (restoredMeta.straightRuler as any) ?? null;
         const restoredAnim = (restoredMeta.animationTimeline as any) ?? null;
+        const restoredCanvasTexture = sanitizeCanvasTextureSettings(restoredMeta.canvasTexture);
         loadDocument(
           {
             name: restoredMeta.name,
@@ -1144,9 +1216,11 @@ export function useDocumentLifecycle({
         if (restoredMeta.activeLayerId) {
           setActiveLayerId(restoredMeta.activeLayerId);
         }
+        const restoredName = (restoredMeta.name || 'Untitled').replace(/\*+$/, '').trim() || 'Untitled';
         documentStoreActions.setDimensions(restoredDims);
         documentStoreActions.setColorMode(restoredMeta.colorMode);
-        documentStoreActions.setDocumentName(restoredMeta.name);
+        documentStoreActions.setCanvasTexture(restoredCanvasTexture);
+        documentStoreActions.setDocumentName(restoredName);
         documentStoreActions.setSavedFileInfo(null);
         documentStoreActions.setPerspectiveRuler(restoredPersp, { recordHistory: false });
         documentStoreActions.setStraightRuler(restoredStraight, { recordHistory: false });
@@ -1158,7 +1232,7 @@ export function useDocumentLifecycle({
         artworkTimeTracker.initDocument(session.session_id, restoredWorkTimeMs);
         const restoredDoc: DocumentTab = {
           id: session.session_id,
-          name: restoredMeta.name,
+          name: restoredName,
           isDirty: true,
           dimensions: restoredDims,
           colorMode: restoredMeta.colorMode,
@@ -1168,6 +1242,7 @@ export function useDocumentLifecycle({
           perspectiveRuler: restoredPersp,
           straightRuler: restoredStraight,
           animation: restoredAnim ?? undefined,
+          canvasTexture: restoredCanvasTexture,
           workTimeMs: restoredWorkTimeMs,
         };
         documentStoreActions.setDocuments((prev) => {
@@ -1183,7 +1258,7 @@ export function useDocumentLifecycle({
         uiStoreActions.setCrashedSessions((prev) =>
           prev.filter((s) => s.session_id !== session.session_id)
         );
-        showToast(t('Restored "{name}"', { name: restoredMeta.name }));
+        showToast(t('Restored "{name}"', { name: restoredName }));
       } catch (err: unknown) {
         console.error('[Recovery] Restore error:', err);
         const msg = err instanceof Error ? err.message : String(err);
@@ -1269,12 +1344,14 @@ export function useDocumentLifecycle({
 
   const handleRenameDocument = useCallback(
     (id: string, newName: string) => {
+      const cleanName = newName.replace(/\*+$/, '').trim();
+      if (!cleanName) return;
       documentStoreActions.setDocuments((prev) =>
-        prev.map((d) => (d.id === id ? { ...d, name: newName } : d))
+        prev.map((d) => (d.id === id ? { ...d, name: cleanName } : d))
       );
-      globalTimelapseManager.setDocumentName(id, newName);
+      globalTimelapseManager.setDocumentName(id, cleanName);
       if (id === activeDocumentId) {
-        documentStoreActions.setDocumentName(newName);
+        documentStoreActions.setDocumentName(cleanName);
       }
     },
     [activeDocumentId]
@@ -1815,6 +1892,8 @@ export function useDocumentLifecycle({
     autoCreatedInitialDocIdRef,
     handleViewportReady,
     handleCreateNewCanvas,
+    handlePreviewCanvasTexture,
+    handleApplyCanvasTexture,
     handleCopySelectedLayer,
     handlePasteSelectedLayer,
     handleDeleteSelectedLayer,
@@ -1853,7 +1932,8 @@ export interface DocumentLifecycleManagerProps {
     bgColor: string,
     mode: CanvasColorMode,
     defaultFreq: number,
-    docId: string
+    docId: string,
+    canvasTexture?: CanvasTextureSettings | null
   ) => { layers: LayerItem[]; activeLayerId: string };
   resetZoomAndCenter: (dims?: CanvasDimensions, options?: { silent?: boolean }) => void;
   resetHistory: (targetDocumentId?: string) => void;
@@ -2018,7 +2098,7 @@ export const DocumentLifecycleManager: React.FC<DocumentLifecycleManagerProps> =
       };
       const initColorMode = latestSettings.defaultColorMode || 'color';
       const initBg = latestSettings.defaultBgColor || '#ffffff';
-      const initName = 'Untitled*';
+      const initName = 'Untitled';
       const newDocId = `doc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       documentStoreActions.setDimensions(initDims);
       documentStoreActions.setColorMode(initColorMode);
@@ -2038,6 +2118,9 @@ export const DocumentLifecycleManager: React.FC<DocumentLifecycleManagerProps> =
       if (autoCreatedInitialDocIdRef) {
         autoCreatedInitialDocIdRef.current = newDocId;
       }
+      documentStoreActions.setPerspectiveRuler(null, { recordHistory: false });
+      documentStoreActions.setStraightRuler(null, { recordHistory: false });
+      documentStoreActions.setAnimationTimeline(null);
       documentStoreActions.setDocuments([
         {
           id: newDocId,
@@ -2047,6 +2130,7 @@ export const DocumentLifecycleManager: React.FC<DocumentLifecycleManagerProps> =
           layers: initialLayers,
           activeLayerId: topId,
           perspectiveRuler: null,
+          animation: null,
           defaultFrequency: 60,
           workTimeMs: 0,
         },
@@ -2076,11 +2160,16 @@ export const DocumentLifecycleManager: React.FC<DocumentLifecycleManagerProps> =
       let unlisten: (() => void) | undefined;
 
       void (async () => {
-        // 1) Attach single-instance warm open-file listener FIRST so no event is missed
-        const stop = await listenForOpenFiles((paths) => {
-          if (disposed) return;
-          void onOpenFilePathsRef.current?.(paths);
-        });
+        // 1) Attach single-instance warm open-file listener AND await native DX12 engine
+        // readiness FIRST so `isNativeCanvasActive()` is true before creating the initial white
+        // document or opening cold-launch OS files (prevents blank transparent fallback canvas!).
+        const [stop] = await Promise.all([
+          listenForOpenFiles((paths) => {
+            if (disposed) return;
+            void onOpenFilePathsRef.current?.(paths);
+          }),
+          initNativeEngineBridge().catch(() => false),
+        ]);
         if (disposed) {
           stop();
           return;

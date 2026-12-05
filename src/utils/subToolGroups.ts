@@ -7,6 +7,7 @@ import {
   isDecorationCategory,
 } from './presetBrushes';
 import { ERASER_PRESET_ID, migrateLegacyPresetId } from './brushPresetManager';
+import { isBuiltinBrushDeleted } from './brushStorage';
 import { safeLocalStorageGetItem, safeLocalStorageSetItem } from './safeStorage';
 
 export const SUBTOOL_GROUPS_STORAGE_KEY = 'ink_studio_subtool_groups_v1';
@@ -357,7 +358,9 @@ export function getValidBrushIdsInCustomGroup(
   group: CustomSubToolGroup,
   customBrushes: readonly CspBrush[]
 ): BrushPresetId[] {
-  const builtinSet = new Set<string>(ALL_BUILTIN_BRUSHES.map((b) => b.id));
+  const builtinSet = new Set<string>(
+    ALL_BUILTIN_BRUSHES.filter((b) => !isBuiltinBrushDeleted(b.id)).map((b) => b.id)
+  );
   const customSet = new Set<string>(customBrushes.map((b) => b.id));
   return group.brushIds.filter((id) => {
     const norm = migrateLegacyPresetId(id);
@@ -411,8 +414,9 @@ export function getOrderedBrushIdsInBuiltinGroup(
     memberIds.push(id);
   };
 
-  // Built-in presets (Brush + Decoration)
+  // Built-in presets (Brush + Decoration), excluding user-deleted defaults
   for (const b of ALL_BUILTIN_BRUSHES) {
+    if (isBuiltinBrushDeleted(b.id)) continue;
     pushIfMember(b.id, b.category);
   }
   // Custom / imported brushes

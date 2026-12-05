@@ -2,6 +2,7 @@ import { useCallback } from 'react';
 import {
   CanvasColorMode,
   CanvasDimensions,
+  CanvasTextureSettings,
   LayerItem,
   LoadedDocument,
 } from '../../types/editor';
@@ -180,7 +181,8 @@ export function useLayerDocumentOps(
       backgroundColor: string = '#ffffff',
       _mode: CanvasColorMode = 'color',
       defaultToneFrequency: number = 60,
-      targetDocumentId?: string
+      targetDocumentId?: string,
+      canvasTexture?: CanvasTextureSettings | null
     ) => {
       defaultToneFrequencyRef.current = Math.max(
         20,
@@ -202,11 +204,12 @@ export function useLayerDocumentOps(
 
       void createNativeDocument({
         docId,
-        name: 'Untitled*',
+        name: 'Untitled',
         dimensions: _dims,
         colorMode: _mode,
         backgroundHex: typeof backgroundColor === 'string' && backgroundColor ? backgroundColor : '#ffffff',
         defaultToneFrequency: defaultToneFrequencyRef.current,
+        canvasTexture: canvasTexture ?? null,
       })
         .then((snap) => {
           if (!snap || !Array.isArray(snap.layers) || activeSessionIdRef.current !== docId) return;

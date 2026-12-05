@@ -381,6 +381,7 @@ export const JA_COLOR: TranslationDictionary = {
   'Lock Card': 'カードをロック',
   'Focus / Fit Selected Card': '選択中のカードにフォーカス',
   'Drop images, click +, or Ctrl+V': '画像をドロップ、＋をクリック、または Ctrl+V',
+  'PureRef Board · Multi-ref': '資料ボード・複数配置',
   'PureRef Board · Multi-ref · B/W & Notan Study': '資料ボード・複数配置・白黒／ノータン分析',
   '{name} (reload file)': '{name}（ファイルを再読み込み）',
   'Re-open': '開き直す',

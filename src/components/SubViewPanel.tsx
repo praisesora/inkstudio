@@ -18,10 +18,6 @@ import {
   RefreshCw,
   LayoutGrid,
   Square,
-  Contrast,
-  Columns2,
-  Grid3x3,
-  SlidersHorizontal,
   Palette,
   ClipboardPaste,
   MousePointer2,
@@ -34,7 +30,6 @@ import {
   X,
   Rows3,
   Columns3,
-  Sparkles,
 } from 'lucide-react';
 import { CanvasColorMode } from '../types/editor';
 import { ThemePreset } from '../types/settings';
@@ -53,27 +48,20 @@ import {
   CardHandleKind,
   ExtractedSwatch,
   PixelCoord,
-  SubViewGridMode,
-  SubViewStudyFilter,
-  SubViewValueSteps,
   boardPointToStagePoint,
-  buildFilteredReferenceCanvas,
   clampBoardCardScale,
   clampSubViewZoom,
   computeBoardFitTransform,
   computeSubViewFitZoom,
-  drawProportionalGrid,
   extractDominantColorsFromCanvas,
   getCardStageOverlay,
-  getStudyFilterSignature,
   hitTestBoardCards,
   hitTestCardHandle,
-  isStudyFilterVisualActive,
   stageDeltaToBoardDelta,
   stagePointToBoardPoint,
   subViewPointToImagePixel,
 } from '../utils/subViewEngine';
-import { clampNavigatorSplitRatio, computePerceptualLuminanceByte } from '../utils/valueCheck';
+import { computePerceptualLuminanceByte } from '../utils/valueCheck';
 import { isImeComposing, t as translate, tc as translateCtx, useI18n } from '../i18n';
 
 export type { PixelCoord };
@@ -81,22 +69,6 @@ export { subViewPointToImagePixel, computeSubViewFitZoom };
 
 const DND_PANEL_MIME = 'application/x-inkstudio-panel';
 const VALID_IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|avif|ico|svg)$/i;
-
-const GRID_MODE_LABELS: Record<SubViewGridMode, string> = {
-  none: 'Off',
-  thirds: '3×3',
-  grid4: '4×4',
-  grid8: '8×8',
-  golden: 'φ',
-  crosshair: '+',
-};
-
-const VALUE_STEP_LABELS: Record<SubViewValueSteps, string> = {
-  0: 'Val',
-  2: '2V',
-  3: '3V',
-  5: '5V',
-};
 
 /**
  * Safely samples a `#rrggbb` hex color at `(px, py)` from an owned offscreen 2D canvas.
@@ -220,12 +192,6 @@ export interface SubViewPanelProps {
   themePreset?: ThemePreset;
 }
 
-interface FilteredCacheEntry {
-  sig: string;
-  srcCanvas: HTMLCanvasElement;
-  filteredCanvas: HTMLCanvasElement;
-}
-
 type LiveCardPatch = {
   id: string;
   boardX: number;
@@ -236,15 +202,13 @@ type LiveCardPatch = {
 
 export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
   ({ colorMode = 'color', themePreset = 'modern' }) => {
-    const { t, tc } = useI18n();
+    const { t } = useI18n();
     const items = useSubViewStore((s) => s.items);
     const activeId = useSubViewStore((s) => s.activeId);
     const viewMode = useSubViewStore((s) => s.viewMode);
     const boardTool = useSubViewStore((s) => s.boardTool);
     const boardTransform = useSubViewStore((s) => s.boardTransform);
     const boardNeedsInitialFit = useSubViewStore((s) => s.boardNeedsInitialFit);
-    const studyFilter = useSubViewStore((s) => s.studyFilter);
-    const sampleDisplayTone = useSubViewStore((s) => s.sampleDisplayTone);
     const autoEyedropper = useSubViewStore((s) => s.autoEyedropper);
     const manualEyedropper = useSubViewStore((s) => s.manualEyedropper);
     const showList = useSubViewStore((s) => s.showList);
@@ -267,9 +231,6 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
     const sourceCanvasMapRef = useRef<Map<string, { src: string; canvas: HTMLCanvasElement }>>(
       new Map()
     );
-    // Filtered canvas cache keyed by item.id (and separate split-bw B/W cache)
-    const filteredCacheRef = useRef<Map<string, FilteredCacheEntry>>(new Map());
-    const splitBwCacheRef = useRef<Map<string, FilteredCacheEntry>>(new Map());
 
     const [stageSize, setStageSize] = useState<{ width: number; height: number }>({
       width: 200,
@@ -282,9 +243,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
     const [isAltHeld, setIsAltHeld] = useState(false);
     const [sampledHex, setSampledHex] = useState<string | null>(null);
     const [loadError, setLoadError] = useState<string | null>(null);
-    const [showTonePopover, setShowTonePopover] = useState(false);
     const [showArrangeMenu, setShowArrangeMenu] = useState(false);
-    const [isDraggingSplit, setIsDraggingSplit] = useState(false);
     const [extractedSwatches, setExtractedSwatches] = useState<ExtractedSwatch[]>([]);
     const [activeInteractionKind, setActiveInteractionKind] = useState<
       'none' | 'pan' | 'eyedrop' | 'card-move' | 'card-resize' | 'card-rotate'
@@ -337,16 +296,6 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
       handleKind: null,
     });
 
-    const splitDragRef = useRef<{
-      active: boolean;
-      pointerId: number | null;
-      latestRatio: number;
-    }>({
-      active: false,
-      pointerId: null,
-      latestRatio: 0.5,
-    });
-
     const itemsRef = useRef<SubViewImageItem[]>(items);
     itemsRef.current = items;
     const activeItemRef = useRef<SubViewImageItem | null>(activeItem);
@@ -355,10 +304,6 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
     viewModeRef.current = viewMode;
     const boardToolRef = useRef(boardTool);
     boardToolRef.current = boardTool;
-    const studyFilterRef = useRef<SubViewStudyFilter>(studyFilter);
-    studyFilterRef.current = studyFilter;
-    const sampleDisplayToneRef = useRef(sampleDisplayTone);
-    sampleDisplayToneRef.current = sampleDisplayTone;
     const stageSizeRef = useRef(stageSize);
     stageSizeRef.current = stageSize;
     const isHoveringStageRef = useRef(isHoveringStage);
@@ -423,8 +368,6 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
       for (const cachedId of Array.from(sourceCanvasMapRef.current.keys())) {
         if (!currentIds.has(cachedId)) {
           sourceCanvasMapRef.current.delete(cachedId);
-          filteredCacheRef.current.delete(cachedId);
-          splitBwCacheRef.current.delete(cachedId);
         }
       }
 
@@ -478,8 +421,6 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
             ctx.drawImage(img, 0, 0, w, h);
           }
           sourceCanvasMapRef.current.set(itemId, { src: itemSrc, canvas: off });
-          filteredCacheRef.current.delete(itemId);
-          splitBwCacheRef.current.delete(itemId);
           setSourceVersion((v) => v + 1);
 
           if (itemNeedsFit) {
@@ -544,42 +485,6 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
       setExtractedSwatches(extractDominantColorsFromCanvas(entry.canvas, 7));
     }, [showPalette, activeItem?.id, sourceVersion]);
 
-    // Resolve cached filtered canvas for an item
-    const getDrawableCanvasForItem = useCallback(
-      (
-        item: SubViewImageItem,
-        filter: SubViewStudyFilter,
-        forceGrayscaleOverride?: boolean
-      ): HTMLCanvasElement | null => {
-        const srcEntry = sourceCanvasMapRef.current.get(item.id);
-        if (!srcEntry) return null;
-        const srcCanvas = srcEntry.canvas;
-
-        const effectiveFilter =
-          forceGrayscaleOverride === undefined
-            ? filter
-            : { ...filter, grayscale: forceGrayscaleOverride };
-        const itemGray = forceGrayscaleOverride === false ? false : item.grayscale;
-
-        if (!isStudyFilterVisualActive(effectiveFilter, itemGray)) {
-          return srcCanvas;
-        }
-
-        const cacheMap =
-          forceGrayscaleOverride === true ? splitBwCacheRef.current : filteredCacheRef.current;
-        const sig = getStudyFilterSignature(effectiveFilter, itemGray);
-        const cached = cacheMap.get(item.id);
-        if (cached && cached.sig === sig && cached.srcCanvas === srcCanvas) {
-          return cached.filteredCanvas;
-        }
-
-        const filteredCanvas = buildFilteredReferenceCanvas(srcCanvas, effectiveFilter, itemGray);
-        cacheMap.set(item.id, { sig, srcCanvas, filteredCanvas });
-        return filteredCanvas;
-      },
-      []
-    );
-
     const getEffectiveCards = useCallback((): SubViewImageItem[] => {
       const livePatch = liveCardPatchRef.current;
       if (!livePatch) return itemsRef.current;
@@ -596,9 +501,9 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
       );
     }, []);
 
-    // Render Single OR PureRef Board display canvas (including Split Color | B/W and proportional grids)
+    // Render Single OR PureRef Board display canvas
     const renderDisplayCanvas = useCallback(
-      (overrideTransform?: SubViewTransform, overrideSplitRatio?: number) => {
+      (overrideTransform?: SubViewTransform) => {
         const display = displayCanvasRef.current;
         if (!display) return;
         const ctx = display.getContext('2d');
@@ -613,7 +518,6 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
           display.height = targetH;
         }
 
-        const filter = studyFilterRef.current;
         const mode = viewModeRef.current;
 
         ctx.save();
@@ -635,49 +539,13 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
           const imgW = srcEntry.canvas.width;
           const imgH = srcEntry.canvas.height;
 
-          const drawSinglePass = (drawable: HTMLCanvasElement) => {
-            ctx.save();
-            ctx.translate(sw / 2 + t.pan.x, sh / 2 + t.pan.y);
-            ctx.rotate((t.rotation * Math.PI) / 180);
-            ctx.scale(t.flipX ? -t.zoom : t.zoom, t.zoom);
-            ctx.imageSmoothingEnabled = t.zoom < 2;
-            ctx.drawImage(drawable, -imgW / 2, -imgH / 2, imgW, imgH);
-            ctx.restore();
-          };
-
-          if (filter.splitBw) {
-            const splitX = sw * clampNavigatorSplitRatio(overrideSplitRatio ?? filter.splitRatio);
-            const colorCanvas = getDrawableCanvasForItem(active, filter, false);
-            const bwCanvas = getDrawableCanvasForItem(active, filter, true);
-            if (colorCanvas) {
-              ctx.save();
-              ctx.beginPath();
-              ctx.rect(0, 0, splitX, sh);
-              ctx.clip();
-              drawSinglePass(colorCanvas);
-              ctx.restore();
-            }
-            if (bwCanvas) {
-              ctx.save();
-              ctx.beginPath();
-              ctx.rect(splitX, 0, Math.max(0, sw - splitX), sh);
-              ctx.clip();
-              drawSinglePass(bwCanvas);
-              ctx.restore();
-            }
-          } else {
-            const drawable = getDrawableCanvasForItem(active, filter);
-            if (drawable) drawSinglePass(drawable);
-          }
-
-          if (filter.gridMode !== 'none') {
-            ctx.save();
-            ctx.translate(sw / 2 + t.pan.x, sh / 2 + t.pan.y);
-            ctx.rotate((t.rotation * Math.PI) / 180);
-            ctx.scale(t.flipX ? -t.zoom : t.zoom, t.zoom);
-            drawProportionalGrid(ctx, imgW, imgH, filter.gridMode, t.zoom);
-            ctx.restore();
-          }
+          ctx.save();
+          ctx.translate(sw / 2 + t.pan.x, sh / 2 + t.pan.y);
+          ctx.rotate((t.rotation * Math.PI) / 180);
+          ctx.scale(t.flipX ? -t.zoom : t.zoom, t.zoom);
+          ctx.imageSmoothingEnabled = t.zoom < 2;
+          ctx.drawImage(srcEntry.canvas, -imgW / 2, -imgH / 2, imgW, imgH);
+          ctx.restore();
 
           ctx.restore();
           return;
@@ -699,64 +567,38 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
           .sort((a, b) => a.card.zIndex - b.card.zIndex || a.idx - b.idx)
           .map((e) => e.card);
 
-        const drawBoardCardsPass = (forceGrayscaleOverride?: boolean) => {
+        ctx.save();
+        ctx.translate(sw / 2 + t.pan.x, sh / 2 + t.pan.y);
+        ctx.rotate((t.rotation * Math.PI) / 180);
+        ctx.scale(t.flipX ? -t.zoom : t.zoom, t.zoom);
+
+        for (const card of sortedCards) {
+          const drawable = sourceCanvasMapRef.current.get(card.id)?.canvas ?? null;
+          const w = Math.max(1, card.width);
+          const h = Math.max(1, card.height);
           ctx.save();
-          ctx.translate(sw / 2 + t.pan.x, sh / 2 + t.pan.y);
-          ctx.rotate((t.rotation * Math.PI) / 180);
-          ctx.scale(t.flipX ? -t.zoom : t.zoom, t.zoom);
+          ctx.translate(card.boardX, card.boardY);
+          ctx.rotate((card.boardRotation * Math.PI) / 180);
+          ctx.scale(
+            card.boardFlipX ? -card.boardScale : card.boardScale,
+            card.boardFlipY ? -card.boardScale : card.boardScale
+          );
+          ctx.globalAlpha = card.opacity;
+          ctx.imageSmoothingEnabled = t.zoom * card.boardScale < 2;
 
-          for (const card of sortedCards) {
-            const drawable = getDrawableCanvasForItem(card, filter, forceGrayscaleOverride);
-            const w = Math.max(1, card.width);
-            const h = Math.max(1, card.height);
-            ctx.save();
-            ctx.translate(card.boardX, card.boardY);
-            ctx.rotate((card.boardRotation * Math.PI) / 180);
-            ctx.scale(
-              card.boardFlipX ? -card.boardScale : card.boardScale,
-              card.boardFlipY ? -card.boardScale : card.boardScale
-            );
-            ctx.globalAlpha = card.opacity;
-            ctx.imageSmoothingEnabled = t.zoom * card.boardScale < 2;
-
-            if (drawable) {
-              ctx.drawImage(drawable, -w / 2, -h / 2, w, h);
-            } else {
-              // Metadata-only placeholder card
-              ctx.fillStyle = 'rgba(40, 40, 44, 0.9)';
-              ctx.fillRect(-w / 2, -h / 2, w, h);
-              ctx.strokeStyle = 'rgba(255, 255, 255, 0.25)';
-              ctx.lineWidth = 1 / Math.max(0.1, t.zoom * card.boardScale);
-              ctx.strokeRect(-w / 2, -h / 2, w, h);
-            }
-
-            if (filter.gridMode !== 'none' && card.id === activeItemRef.current?.id) {
-              ctx.globalAlpha = 1;
-              drawProportionalGrid(ctx, w, h, filter.gridMode, t.zoom * card.boardScale);
-            }
-            ctx.restore();
+          if (drawable) {
+            ctx.drawImage(drawable, -w / 2, -h / 2, w, h);
+          } else {
+            // Metadata-only placeholder card
+            ctx.fillStyle = 'rgba(40, 40, 44, 0.9)';
+            ctx.fillRect(-w / 2, -h / 2, w, h);
+            ctx.strokeStyle = 'rgba(255, 255, 255, 0.25)';
+            ctx.lineWidth = 1 / Math.max(0.1, t.zoom * card.boardScale);
+            ctx.strokeRect(-w / 2, -h / 2, w, h);
           }
           ctx.restore();
-        };
-
-        if (filter.splitBw) {
-          const splitX = sw * clampNavigatorSplitRatio(overrideSplitRatio ?? filter.splitRatio);
-          ctx.save();
-          ctx.beginPath();
-          ctx.rect(0, 0, splitX, sh);
-          ctx.clip();
-          drawBoardCardsPass(false);
-          ctx.restore();
-
-          ctx.save();
-          ctx.beginPath();
-          ctx.rect(splitX, 0, Math.max(0, sw - splitX), sh);
-          ctx.clip();
-          drawBoardCardsPass(true);
-          ctx.restore();
-        } else {
-          drawBoardCardsPass(undefined);
         }
+        ctx.restore();
 
         // Draw crisp screen-space selection frame & handles for active card in Board mode
         const selectedCard = sortedCards.find((c) => c.id === activeItemRef.current?.id);
@@ -806,7 +648,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
 
         ctx.restore();
       },
-      [getDrawableCanvasForItem, getEffectiveCards]
+      [getEffectiveCards]
     );
 
     useEffect(() => {
@@ -817,7 +659,6 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
       viewMode,
       boardTool,
       boardTransform,
-      studyFilter,
       stageSize,
       sourceVersion,
       renderDisplayCanvas,
@@ -842,8 +683,6 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
         const localY = clientY - rect.top;
         const sw = rect.width || stageSizeRef.current.width;
         const sh = rect.height || stageSizeRef.current.height;
-        const filter = studyFilterRef.current;
-        const useFiltered = sampleDisplayToneRef.current;
 
         if (viewModeRef.current === 'single') {
           const active = activeItemRef.current;
@@ -861,18 +700,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
             liveSingleTransformRef.current
           );
           if (!pxCoord) return null;
-          const sampleCanvas = useFiltered
-            ? getDrawableCanvasForItem(active, filter) ?? src
-            : src;
-          const sx = Math.min(
-            sampleCanvas.width - 1,
-            Math.max(0, Math.floor((pxCoord.x / src.width) * sampleCanvas.width))
-          );
-          const sy = Math.min(
-            sampleCanvas.height - 1,
-            Math.max(0, Math.floor((pxCoord.y / src.height) * sampleCanvas.height))
-          );
-          const hex = samplePixelHexFromCanvas(sampleCanvas, sx, sy);
+          const hex = samplePixelHexFromCanvas(src, pxCoord.x, pxCoord.y);
           if (!hex) return null;
           setSampledHex(hex);
           toolStoreActions.setPrimaryColor(hex, commit, colorMode);
@@ -892,24 +720,21 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
         const srcEntry = sourceCanvasMapRef.current.get(hit.card.id);
         if (!srcEntry) return null;
         const src = srcEntry.canvas;
-        const sampleCanvas = useFiltered
-          ? getDrawableCanvasForItem(hit.card, filter) ?? src
-          : src;
         const sx = Math.min(
-          sampleCanvas.width - 1,
-          Math.max(0, Math.floor((hit.pixel.x / Math.max(1, hit.card.width)) * sampleCanvas.width))
+          src.width - 1,
+          Math.max(0, Math.floor((hit.pixel.x / Math.max(1, hit.card.width)) * src.width))
         );
         const sy = Math.min(
-          sampleCanvas.height - 1,
-          Math.max(0, Math.floor((hit.pixel.y / Math.max(1, hit.card.height)) * sampleCanvas.height))
+          src.height - 1,
+          Math.max(0, Math.floor((hit.pixel.y / Math.max(1, hit.card.height)) * src.height))
         );
-        const hex = samplePixelHexFromCanvas(sampleCanvas, sx, sy);
+        const hex = samplePixelHexFromCanvas(src, sx, sy);
         if (!hex) return null;
         setSampledHex(hex);
         toolStoreActions.setPrimaryColor(hex, commit, colorMode);
         return hex;
       },
-      [colorMode, getDrawableCanvasForItem, getEffectiveCards]
+      [colorMode, getEffectiveCards]
     );
 
     const handleFilesSelected = useCallback(
@@ -1111,7 +936,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
       );
     }, []);
 
-    // Track Space / Alt and quick local study hotkeys (G = B/W, F = Fit, H = Flip H) while hovering stage
+    // Track Space / Alt and quick local view hotkeys (F = Fit, H = Flip H) while hovering stage
     useEffect(() => {
       if (!isHoveringStage) {
         setIsSpaceHeld(false);
@@ -1126,11 +951,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
         if (e.key === 'Alt') setIsAltHeld(true);
         if (!e.ctrlKey && !e.metaKey && !e.altKey) {
           const lower = e.key.toLowerCase();
-          if (lower === 'g') {
-            e.preventDefault();
-            e.stopPropagation();
-            subViewStoreActions.toggleGrayscale();
-          } else if (lower === 'f') {
+          if (lower === 'f') {
             e.preventDefault();
             e.stopPropagation();
             handleSubFit();
@@ -1523,66 +1344,6 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
       [handleFitSelectedCard, handleSubFit]
     );
 
-    // Split Color | B/W Curtain Handle Dragging
-    const handleSplitPointerDown = useCallback(
-      (e: React.PointerEvent<HTMLDivElement>) => {
-        if (e.button !== 0) return;
-        e.stopPropagation();
-        e.preventDefault();
-        const stage = stageRef.current;
-        if (!stage) return;
-        const rect = stage.getBoundingClientRect();
-        const nextRatio = clampNavigatorSplitRatio(
-          (e.clientX - rect.left) / Math.max(1, rect.width || stageSizeRef.current.width)
-        );
-        splitDragRef.current = { active: true, pointerId: e.pointerId, latestRatio: nextRatio };
-        setIsDraggingSplit(true);
-        renderDisplayCanvas(undefined, nextRatio);
-        subViewStoreActions.updateStudyFilter({ splitRatio: nextRatio }, false);
-        try {
-          e.currentTarget.setPointerCapture?.(e.pointerId);
-        } catch {
-          // Ignore in synthetic events
-        }
-      },
-      [renderDisplayCanvas]
-    );
-
-    const handleSplitPointerMove = useCallback(
-      (e: React.PointerEvent<HTMLDivElement>) => {
-        if (!splitDragRef.current.active) return;
-        e.stopPropagation();
-        const stage = stageRef.current;
-        if (!stage) return;
-        const rect = stage.getBoundingClientRect();
-        const nextRatio = clampNavigatorSplitRatio(
-          (e.clientX - rect.left) / Math.max(1, rect.width || stageSizeRef.current.width)
-        );
-        splitDragRef.current.latestRatio = nextRatio;
-        renderDisplayCanvas(undefined, nextRatio);
-        subViewStoreActions.updateStudyFilter({ splitRatio: nextRatio }, false);
-      },
-      [renderDisplayCanvas]
-    );
-
-    const finishSplitDrag = useCallback((e?: React.PointerEvent<HTMLDivElement>) => {
-      if (!splitDragRef.current.active) return;
-      e?.stopPropagation();
-      const pid = splitDragRef.current.pointerId;
-      const finalRatio = splitDragRef.current.latestRatio;
-      splitDragRef.current.active = false;
-      splitDragRef.current.pointerId = null;
-      setIsDraggingSplit(false);
-      if (e && pid !== null) {
-        try {
-          e.currentTarget.releasePointerCapture?.(pid);
-        } catch {
-          // Ignore in synthetic events
-        }
-      }
-      subViewStoreActions.updateStudyFilter({ splitRatio: finalRatio }, true);
-    }, []);
-
     // Independent mouse wheel zoom (and Shift+Wheel smooth rotation!) strictly inside References stage
     useEffect(() => {
       const el = stageRef.current;
@@ -1700,15 +1461,13 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
     const stageCursorClass =
       items.length === 0
         ? 'cursor-default'
-        : isDraggingSplit
-          ? 'cursor-ew-resize'
-          : isEyedropperActive
-            ? 'cursor-crosshair'
-            : activeInteractionKind === 'pan' || activeInteractionKind === 'card-move'
-              ? 'cursor-grabbing'
-              : viewMode === 'board' && boardTool === 'select'
-                ? 'cursor-default'
-                : 'cursor-grab';
+        : isEyedropperActive
+          ? 'cursor-crosshair'
+          : activeInteractionKind === 'pan' || activeInteractionKind === 'card-move'
+            ? 'cursor-grabbing'
+            : viewMode === 'board' && boardTool === 'select'
+              ? 'cursor-default'
+              : 'cursor-grab';
 
     const activeTransform =
       viewMode === 'board'
@@ -1722,15 +1481,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
             }
           : null;
 
-    const hasToneAdjust =
-      studyFilter.brightness !== 0 ||
-      studyFilter.contrast !== 0 ||
-      studyFilter.valueSteps > 0 ||
-      sampleDisplayTone;
-
     const sampledValuePct = sampledHex ? hexToPerceptualValuePercent(sampledHex) : null;
-    const isBwActive = studyFilter.grayscale || studyFilter.valueSteps > 0;
-    const splitLineLeft = stageSize.width * clampNavigatorSplitRatio(studyFilter.splitRatio);
 
     return (
       <div
@@ -1920,7 +1671,6 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
                     <img
                       src={item.src}
                       alt=""
-                      style={{ filter: item.grayscale ? 'grayscale(100%)' : undefined }}
                       className="w-4 h-4 object-cover rounded-ui-xs shrink-0 bg-ui-void"
                     />
                   ) : (
@@ -1931,23 +1681,6 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
                   <span className="truncate flex-1" title={item.name}>
                     {item.name}
                   </span>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      subViewStoreActions.updateCardBoardProps(item.id, {
-                        grayscale: !item.grayscale,
-                      });
-                    }}
-                    title={item.grayscale ? t('Disable Card B/W') : t('Per-Card B/W')}
-                    className={`px-1 h-4 rounded-ui-xs text-[8.5px] font-ui-mono cursor-pointer ${
-                      item.grayscale
-                        ? 'bg-ui-accent-subtle text-ui-accent'
-                        : 'text-ui-muted hover:text-ui-primary'
-                    }`}
-                  >
-                    {t('BW')}
-                  </button>
                   {viewMode === 'board' && (
                     <button
                       type="button"
@@ -2054,291 +1787,8 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
             className="absolute inset-0 w-full h-full pointer-events-none"
           />
 
-          {/* Floating Study Bar RIGHT ON TOP OF THE REFERENCE (B/W, Split B/W, Value Notan, Squint, Grid, Tone) */}
-          {items.length > 0 && (
-            <div
-              data-testid="subview-study-overlay"
-              onPointerDown={(e) => e.stopPropagation()}
-              onClick={(e) => e.stopPropagation()}
-              onDoubleClick={(e) => e.stopPropagation()}
-              className="absolute top-1.5 left-1.5 z-20 flex flex-col items-start gap-1 max-w-[calc(100%-12px)]"
-            >
-              <div className="flex items-center gap-0.5 px-1 py-0.5 rounded-ui-sm bg-ui-floating/95 backdrop-blur-sm border border-ui-default shadow-ui-floating flex-wrap">
-                {/* Primary B/W Perceptual Value Toggle */}
-                <button
-                  type="button"
-                  data-testid="subview-bw-toggle"
-                  aria-pressed={isBwActive}
-                  onClick={() => subViewStoreActions.toggleGrayscale()}
-                  title={t('Toggle Perceptual Black & White Value Study (Shortcut: G)')}
-                  className={`h-4 px-1.5 rounded-ui-xs text-[9.5px] font-medium flex items-center gap-1 transition-colors cursor-pointer ${
-                    isBwActive
-                      ? 'bg-ui-accent text-ui-accent-contrast'
-                      : 'text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover'
-                  }`}
-                >
-                  <Contrast className="w-2.5 h-2.5" />
-                  <span>{t('B/W')}</span>
-                </button>
-
-                {/* Split Color | B/W Curtain Toggle */}
-                <button
-                  type="button"
-                  data-testid="subview-split-bw-toggle"
-                  aria-pressed={studyFilter.splitBw}
-                  onClick={() => subViewStoreActions.toggleSplitBw()}
-                  title={t('Split Compare: Color | Perceptual B/W')}
-                  className={`h-4 px-1 rounded-ui-xs text-[9px] flex items-center justify-center transition-colors cursor-pointer ${
-                    studyFilter.splitBw
-                      ? 'bg-ui-accent-subtle text-ui-accent ring-1 ring-inset ring-ui-accent-border'
-                      : 'text-ui-icon-muted hover:text-ui-primary hover:bg-ui-control-hover'
-                  }`}
-                >
-                  <Columns2 className="w-2.5 h-2.5" />
-                </button>
-
-                {/* Notan / Value Posterize Grouping (Off -> 2V Notan -> 3V -> 5V) */}
-                <button
-                  type="button"
-                  data-testid="subview-value-steps"
-                  aria-pressed={studyFilter.valueSteps > 0}
-                  onClick={() => subViewStoreActions.cycleValueSteps()}
-                  title={t('Light & Shape Study Value Grouping (Off → 2-Value Notan → 3-Value → 5-Value)')}
-                  className={`h-4 px-1 rounded-ui-xs text-[9px] font-ui-mono tabular-nums flex items-center justify-center transition-colors cursor-pointer ${
-                    studyFilter.valueSteps > 0
-                      ? 'bg-ui-accent-subtle text-ui-accent ring-1 ring-inset ring-ui-accent-border'
-                      : 'text-ui-icon-muted hover:text-ui-primary hover:bg-ui-control-hover'
-                  }`}
-                >
-                  {t(VALUE_STEP_LABELS[studyFilter.valueSteps])}
-                </button>
-
-                {/* Squint Blur Toggle */}
-                <button
-                  type="button"
-                  data-testid="subview-squint-toggle"
-                  aria-pressed={studyFilter.squintBlur}
-                  onClick={() => subViewStoreActions.toggleSquintBlur()}
-                  title={t('Squint Blur (Simplify fine details to read big shapes & masses)')}
-                  className={`h-4 px-1 rounded-ui-xs text-[9px] flex items-center justify-center transition-colors cursor-pointer ${
-                    studyFilter.squintBlur
-                      ? 'bg-ui-accent-subtle text-ui-accent ring-1 ring-inset ring-ui-accent-border'
-                      : 'text-ui-icon-muted hover:text-ui-primary hover:bg-ui-control-hover'
-                  }`}
-                >
-                  <Sparkles className="w-2.5 h-2.5" />
-                </button>
-
-                {/* Proportional Measuring Grid Overlay */}
-                <button
-                  type="button"
-                  data-testid="subview-grid-toggle"
-                  aria-pressed={studyFilter.gridMode !== 'none'}
-                  onClick={() => subViewStoreActions.cycleGridMode()}
-                  title={t('Proportional Grid Overlay: {mode} (Click to cycle)', {
-                    mode: t(GRID_MODE_LABELS[studyFilter.gridMode]),
-                  })}
-                  className={`h-4 px-1 rounded-ui-xs text-[9px] font-ui-mono flex items-center gap-0.5 transition-colors cursor-pointer ${
-                    studyFilter.gridMode !== 'none'
-                      ? 'bg-ui-accent-subtle text-ui-accent ring-1 ring-inset ring-ui-accent-border'
-                      : 'text-ui-icon-muted hover:text-ui-primary hover:bg-ui-control-hover'
-                  }`}
-                >
-                  <Grid3x3 className="w-2.5 h-2.5" />
-                  {studyFilter.gridMode !== 'none' && (
-                    <span>{GRID_MODE_LABELS[studyFilter.gridMode]}</span>
-                  )}
-                </button>
-
-                {/* Light / Tone Fine-Tuning Popover Toggle */}
-                <button
-                  type="button"
-                  data-testid="subview-tone-toggle"
-                  aria-pressed={showTonePopover || hasToneAdjust}
-                  onClick={() => setShowTonePopover((p) => !p)}
-                  title={t('Light & Shape Study Settings (Notan Threshold, Brightness, Contrast)')}
-                  className={`h-4 w-4 rounded-ui-xs flex items-center justify-center transition-colors cursor-pointer ${
-                    showTonePopover || hasToneAdjust
-                      ? 'bg-ui-accent-subtle text-ui-accent'
-                      : 'text-ui-icon-muted hover:text-ui-primary hover:bg-ui-control-hover'
-                  }`}
-                >
-                  <SlidersHorizontal className="w-2.5 h-2.5" />
-                </button>
-              </div>
-
-              {/* Light & Shape Study Popover */}
-              {showTonePopover && (
-                <div
-                  data-testid="subview-tone-popover"
-                  className="w-44 p-2 rounded-ui-md bg-ui-elevated/95 backdrop-blur-sm border border-ui-default shadow-ui-popover space-y-1.5 text-[10px]"
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="text-[9.5px] font-medium text-ui-primary">{t('Light & Shape Study')}</span>
-                    <button
-                      type="button"
-                      onClick={() => setShowTonePopover(false)}
-                      className="text-ui-muted hover:text-ui-primary cursor-pointer"
-                    >
-                      <X className="w-3 h-3" />
-                    </button>
-                  </div>
-
-                  {/* Quick Value Step Pills */}
-                  <div className="flex items-center gap-1">
-                    {([0, 2, 3, 5] as const).map((steps) => (
-                      <button
-                        key={steps}
-                        type="button"
-                        onClick={() => subViewStoreActions.setValueSteps(steps)}
-                        className={`flex-1 h-4 rounded-ui-xs text-[9px] font-ui-mono cursor-pointer transition-colors ${
-                          studyFilter.valueSteps === steps
-                            ? 'bg-ui-accent text-ui-accent-contrast font-medium'
-                            : 'bg-ui-input text-ui-secondary hover:text-ui-primary border border-ui-subtle'
-                        }`}
-                      >
-                        {steps === 0 ? tc('subView', 'Full') : t(VALUE_STEP_LABELS[steps])}
-                      </button>
-                    ))}
-                  </div>
-
-                  {studyFilter.valueSteps > 0 && (
-                    <label className="block space-y-0.5">
-                      <div className="flex justify-between text-[9px] text-ui-muted">
-                        <span>{t('Notan Pivot')}</span>
-                        <span className="font-ui-mono tabular-nums">{studyFilter.notanThreshold}</span>
-                      </div>
-                      <input
-                        type="range"
-                        data-testid="subview-notan-slider"
-                        min={16}
-                        max={240}
-                        value={studyFilter.notanThreshold}
-                        onChange={(e) =>
-                          subViewStoreActions.updateStudyFilter({
-                            notanThreshold: Number(e.target.value),
-                          })
-                        }
-                        className="w-full h-1 accent-[var(--ui-accent)] cursor-pointer"
-                      />
-                    </label>
-                  )}
-
-                  <label className="block space-y-0.5">
-                    <div className="flex justify-between text-[9px] text-ui-muted">
-                      <span>{t('Brightness')}</span>
-                      <span className="font-ui-mono tabular-nums">
-                        {studyFilter.brightness > 0
-                          ? `+${studyFilter.brightness}`
-                          : studyFilter.brightness}
-                      </span>
-                    </div>
-                    <input
-                      type="range"
-                      data-testid="subview-brightness-slider"
-                      min={-100}
-                      max={100}
-                      value={studyFilter.brightness}
-                      onChange={(e) =>
-                        subViewStoreActions.updateStudyFilter({
-                          brightness: Number(e.target.value),
-                        })
-                      }
-                      className="w-full h-1 accent-[var(--ui-accent)] cursor-pointer"
-                    />
-                  </label>
-
-                  <label className="block space-y-0.5">
-                    <div className="flex justify-between text-[9px] text-ui-muted">
-                      <span>{t('Contrast')}</span>
-                      <span className="font-ui-mono tabular-nums">
-                        {studyFilter.contrast > 0
-                          ? `+${studyFilter.contrast}`
-                          : studyFilter.contrast}
-                      </span>
-                    </div>
-                    <input
-                      type="range"
-                      data-testid="subview-contrast-slider"
-                      min={-100}
-                      max={100}
-                      value={studyFilter.contrast}
-                      onChange={(e) =>
-                        subViewStoreActions.updateStudyFilter({
-                          contrast: Number(e.target.value),
-                        })
-                      }
-                      className="w-full h-1 accent-[var(--ui-accent)] cursor-pointer"
-                    />
-                  </label>
-
-                  <div className="flex items-center justify-between pt-0.5 border-t border-ui-subtle">
-                    <button
-                      type="button"
-                      data-testid="subview-sample-tone-toggle"
-                      onClick={() => subViewStoreActions.toggleSampleDisplayTone()}
-                      title={t('When enabled, eyedropper picks the filtered B/W or Notan tone instead of the original color')}
-                      className={`text-[9px] px-1.5 py-0.5 rounded-ui-xs cursor-pointer transition-colors ${
-                        sampleDisplayTone
-                          ? 'bg-ui-accent-subtle text-ui-accent'
-                          : 'text-ui-muted hover:text-ui-primary'
-                      }`}
-                    >
-                      {sampleDisplayTone ? t('Pick: Study Tone') : t('Pick: Original')}
-                    </button>
-                    <button
-                      type="button"
-                      data-testid="subview-reset-study-btn"
-                      onClick={() => subViewStoreActions.resetStudyFilter()}
-                      className="text-[9px] text-ui-muted hover:text-ui-primary cursor-pointer"
-                    >
-                      {t('Reset')}
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* Split Color | B/W Draggable Divider Handle */}
-          {items.length > 0 && studyFilter.splitBw && (
-            <>
-              <span className="pointer-events-none absolute bottom-1.5 left-1.5 z-10 px-1 py-[1px] rounded-ui-xs bg-ui-floating border border-ui-default text-[8px] font-ui-mono uppercase text-ui-primary">
-                {t('CLR')}
-              </span>
-              <span className="pointer-events-none absolute bottom-1.5 right-1.5 z-10 px-1 py-[1px] rounded-ui-xs bg-ui-floating border border-ui-default text-[8px] font-ui-mono uppercase text-ui-primary">
-                {t('B/W')}
-              </span>
-              <div
-                role="slider"
-                tabIndex={0}
-                data-testid="subview-split-handle"
-                aria-label={t('Reference Color and B/W Split Position')}
-                aria-valuemin={5}
-                aria-valuemax={95}
-                aria-valuenow={Math.round(studyFilter.splitRatio * 100)}
-                onPointerDown={handleSplitPointerDown}
-                onPointerMove={handleSplitPointerMove}
-                onPointerUp={finishSplitDrag}
-                onPointerCancel={finishSplitDrag}
-                onDoubleClick={(e) => {
-                  e.stopPropagation();
-                  subViewStoreActions.updateStudyFilter({ splitRatio: 0.5 }, true);
-                }}
-                style={{ left: `${splitLineLeft}px` }}
-                title={t('Drag to compare Color | B/W (Double-click to center)')}
-                className="absolute top-0 bottom-0 z-20 w-3 -ml-1.5 flex items-center justify-center cursor-ew-resize group"
-              >
-                <div className="w-[1.5px] h-full bg-white/85 shadow-[0_0_2px_rgba(0,0,0,0.85)] group-hover:bg-ui-accent transition-colors" />
-                <div className="absolute w-3.5 h-3.5 rounded-full bg-ui-floating border border-ui-strong shadow-ui-floating flex items-center justify-center">
-                  <Columns2 className="w-2 h-2 text-ui-primary" />
-                </div>
-              </div>
-            </>
-          )}
-
           {/* PureRef Selected Card Quick Floating Micro-Toolbar */}
-          {viewMode === 'board' && activeItem && !studyFilter.splitBw && (
+          {viewMode === 'board' && activeItem && (
             <div
               data-testid="subview-card-toolbar"
               onPointerDown={(e) => e.stopPropagation()}
@@ -2346,24 +1796,6 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
               onDoubleClick={(e) => e.stopPropagation()}
               className="absolute bottom-1.5 left-1.5 z-20 flex items-center gap-0.5 px-1 py-0.5 rounded-ui-sm bg-ui-floating/90 backdrop-blur-sm border border-ui-default shadow-ui-floating max-w-[calc(100%-12px)]"
             >
-              <button
-                type="button"
-                data-testid="subview-card-bw-toggle"
-                aria-pressed={activeItem.grayscale}
-                onClick={() =>
-                  subViewStoreActions.updateCardBoardProps(activeItem.id, {
-                    grayscale: !activeItem.grayscale,
-                  })
-                }
-                title={t('Toggle Per-Card B/W (independent of other references)')}
-                className={`h-4 px-1 rounded-ui-xs text-[8.5px] font-ui-mono cursor-pointer transition-colors ${
-                  activeItem.grayscale
-                    ? 'bg-ui-accent text-ui-accent-contrast font-medium'
-                    : 'text-ui-icon-muted hover:text-ui-primary hover:bg-ui-control-hover'
-                }`}
-              >
-                {t('BW')}
-              </button>
               <button
                 type="button"
                 data-testid="subview-card-flip-h"
@@ -2489,7 +1921,7 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
                 <span className="text-[10px]">{t('Drop images, click +, or Ctrl+V')}</span>
               </button>
               <span className="text-[9px] text-ui-muted/80">
-                {t('PureRef Board · Multi-ref · B/W & Notan Study')}
+                {t('PureRef Board · Multi-ref')}
               </span>
             </div>
           )}

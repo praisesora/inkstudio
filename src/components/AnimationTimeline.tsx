@@ -6,6 +6,7 @@ import {
   Trash2,
   ChevronLeft,
   ChevronRight,
+  ChevronDown,
   X,
 } from 'lucide-react';
 import { AnimationTimeline as TimelineData, LayerItem, AnimationExportFormat } from '../types/editor';
@@ -50,12 +51,65 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
   const [exportProgress, setExportProgress] = useState<string>('');
 
   const timelineRootRef = useRef<HTMLDivElement | null>(null);
+  const onionSettingsRef = useRef<HTMLDivElement | null>(null);
   const scrubberRef = useRef<HTMLDivElement | null>(null);
   const playTimerRef = useRef<number | null>(null);
   const timelineRef = useRef<TimelineData>(timeline);
   timelineRef.current = timeline;
   const onChangeTimelineRef = useRef(onChangeTimeline);
   onChangeTimelineRef.current = onChangeTimeline;
+
+  // Close onion skin settings popover on outside click or Escape
+  useEffect(() => {
+    if (!showOnionSettings) return;
+    const handleOutside = (e: PointerEvent) => {
+      if (onionSettingsRef.current && !onionSettingsRef.current.contains(e.target as Node)) {
+        setShowOnionSettings(false);
+      }
+    };
+    const handleEsc = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setShowOnionSettings(false);
+      }
+    };
+    window.addEventListener('pointerdown', handleOutside);
+    window.addEventListener('keydown', handleEsc);
+    return () => {
+      window.removeEventListener('pointerdown', handleOutside);
+      window.removeEventListener('keydown', handleEsc);
+    };
+  }, [showOnionSettings]);
+
+  // Keep `timeline.isPlaying` synchronized so onion skin hides cleanly during playback
+  // and resumes immediately on pause, stop, or unmount.
+  useEffect(() => {
+    const curr = timelineRef.current;
+    if (Boolean(curr.isPlaying) !== isPlaying) {
+      onChangeTimelineRef.current({
+        ...curr,
+        isPlaying,
+      });
+    }
+  }, [isPlaying]);
+
+  useEffect(() => {
+    return () => {
+      const curr = timelineRef.current;
+      if (curr.isPlaying) {
+        onChangeTimelineRef.current({
+          ...curr,
+          isPlaying: false,
+        });
+      }
+    };
+  }, []);
+
+  // Pause playback when switching documents
+  useEffect(() => {
+    setIsPlaying(false);
+  }, [activeDocumentId]);
 
   // Playback timer loop
   useEffect(() => {
@@ -70,6 +124,7 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
     const intervalMs = Math.max(10, Math.round(1000 / Math.max(1, timeline.fps)));
     playTimerRef.current = window.setInterval(() => {
       const curr = timelineRef.current;
+      const reachedEnd = !curr.loop && curr.currentFrame + 1 >= curr.totalFrames;
       const nextFrame =
         curr.currentFrame + 1 >= curr.totalFrames
           ? curr.loop
@@ -80,9 +135,10 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
       onChangeTimelineRef.current({
         ...curr,
         currentFrame: nextFrame,
+        isPlaying: !reachedEnd,
       });
 
-      if (!curr.loop && curr.currentFrame + 1 >= curr.totalFrames) {
+      if (reachedEnd) {
         setIsPlaying(false);
       }
     }, intervalMs);
@@ -95,13 +151,13 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
     };
   }, [isPlaying, timeline.fps]);
 
-  // Synchronize active cel layer when frame changes
+  // Synchronize active cel layer when frame changes (only if cel layer still exists)
   useEffect(() => {
     const celId = timeline.cels[timeline.currentFrame];
-    if (celId && onSelectCelLayer) {
+    if (celId && onSelectCelLayer && layers.some((l) => l.id === celId)) {
       onSelectCelLayer(celId);
     }
-  }, [timeline.currentFrame, timeline.cels, onSelectCelLayer]);
+  }, [timeline.currentFrame, timeline.cels, layers, onSelectCelLayer]);
 
   const scrubCleanupRef = useRef<(() => void) | null>(null);
 
@@ -365,23 +421,58 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
             </button>
           )}
 
-          {/* Onion Skin Quick Settings Popover */}
-          <div className="relative">
+          {/* Onion Skin Direct Toggle + Quick Settings Popover */}
+          <div ref={onionSettingsRef} className="relative flex items-center">
             <button
               type="button"
-              onClick={() => setShowOnionSettings(!showOnionSettings)}
-              className={`px-2.5 py-1 rounded-ui-sm text-[11px] transition-colors cursor-pointer ${
+              data-testid="animation-onion-skin-toggle"
+              onClick={() =>
+                onChangeTimeline({
+                  ...timeline,
+                  onionSkin: {
+                    ...timeline.onionSkin,
+                    enabled: !timeline.onionSkin.enabled,
+                  },
+                })
+              }
+              aria-pressed={timeline.onionSkin.enabled}
+              className={`px-2 py-1 rounded-l-ui-sm text-[11px] transition-colors cursor-pointer ${
                 timeline.onionSkin.enabled
                   ? 'bg-ui-accent-subtle text-ui-accent ring-1 ring-ui-accent-border'
                   : 'bg-ui-input border border-ui-subtle text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover'
               }`}
-              title={t('Configure Colored Onion Skinning')}
+              title={
+                timeline.onionSkin.enabled
+                  ? t('Disable Onion Skinning')
+                  : t('Enable Onion Skinning')
+              }
             >
               {t('Onion Skin')}
             </button>
+            <button
+              type="button"
+              data-testid="animation-onion-skin-settings-btn"
+              onClick={() => setShowOnionSettings((v) => !v)}
+              aria-expanded={showOnionSettings}
+              aria-label={t('Configure Colored Onion Skinning')}
+              className={`px-1 py-1 rounded-r-ui-sm border-l-0 text-[11px] transition-colors cursor-pointer flex items-center justify-center ${
+                timeline.onionSkin.enabled
+                  ? 'bg-ui-accent-subtle text-ui-accent ring-1 ring-ui-accent-border hover:bg-ui-accent/20'
+                  : 'bg-ui-input border border-ui-subtle text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover'
+              }`}
+              title={t('Configure Colored Onion Skinning')}
+            >
+              <ChevronDown
+                className={`w-3 h-3 transition-transform ${showOnionSettings ? 'rotate-180' : ''}`}
+              />
+            </button>
 
             {showOnionSettings && (
-              <div className="absolute bottom-full mb-2 right-0 bg-ui-elevated border border-ui-default rounded-ui-md p-3 shadow-ui-popover z-50 flex flex-col space-y-2.5 w-64">
+              <div
+                data-testid="animation-onion-skin-popover"
+                data-native-occluder="true"
+                className="absolute bottom-full mb-2 right-0 bg-ui-elevated border border-ui-default rounded-ui-md p-3 shadow-ui-popover z-50 flex flex-col space-y-2.5 w-64"
+              >
                 <div className="flex items-center justify-between">
                   <span className="font-medium text-ui-primary text-xs">{t('Onion Skin')}</span>
                   <label className="flex items-center space-x-1.5 cursor-pointer">
@@ -424,7 +515,7 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
                     />
                     <input
                       type="range"
-                      min="1"
+                      min="0"
                       max="5"
                       value={timeline.onionSkin.prevFrames}
                       onChange={(e) =>
@@ -463,7 +554,7 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
                     />
                     <input
                       type="range"
-                      min="1"
+                      min="0"
                       max="5"
                       value={timeline.onionSkin.nextFrames}
                       onChange={(e) =>

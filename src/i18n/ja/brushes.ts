@@ -1859,4 +1859,22 @@ export const JA_BRUSHES: TranslationDictionary = {
   'gradientPreset::Sky': '青空',
   'gradientPreset::Sunset': '夕焼け',
   'fillOption::Empty': '塗りなし',
+
+  // Default brush deletion & restoration
+  'Default brush': 'デフォルトブラシ',
+  'Delete {name}': '{name} を削除',
+  'Are you sure you want to delete default brush "{name}"?':
+    'デフォルトブラシ「{name}」を削除してもよろしいですか？',
+  'You can restore deleted default brushes anytime from the Sub Tool panel.':
+    '削除したデフォルトブラシはサブツールパネルからいつでも復元できます。',
+  'Deleted brush "{name}"': 'ブラシ「{name}」を削除しました',
+  'Restore Default Brushes': 'デフォルトブラシを復元',
+  'Restore Default Brushes ({count} deleted)': 'デフォルトブラシを復元（{count}件削除済み）',
+  'Restore all {count} deleted default brushes?':
+    '削除された {count} 個のデフォルトブラシをすべて復元しますか？',
+  'Your custom brushes and groups will not be affected.':
+    'カスタムブラシやグループには影響しません。',
+  'Restored default brushes': 'デフォルトブラシを復元しました',
+  'No brushes available. Import (.inkb / .sut), click New, or restore default brushes.':
+    '利用可能なブラシがありません。インポート（.inkb / .sut）、新規作成、またはデフォルトブラシを復元してください。',
 };

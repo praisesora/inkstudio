@@ -8,6 +8,7 @@ export type DockPanelId =
   | 'brush-size'
   | 'navigator'
   | 'sub-view'
+  | 'studio-3d'
   | 'info'
   | 'color'
   | 'color-sliders'
@@ -332,6 +333,7 @@ export const ALL_DOCK_PANEL_IDS: DockPanelId[] = [
   'brush-size',
   'navigator',
   'sub-view',
+  'studio-3d',
   'info',
   'color',
   'color-sliders',
@@ -415,6 +417,18 @@ export const DOCK_PANEL_META: Record<DockPanelId, DockPanelMeta> = {
     defaultFloatWidth: 360,
     defaultFloatHeight: 380,
     minFloatHeight: 180,
+  },
+  'studio-3d': {
+    id: 'studio-3d',
+    title: '3D Studio',
+    shortTitle: '3D',
+    defaultSide: 'right',
+    defaultWidth: 280,
+    minWidth: 176,
+    maxWidth: 540,
+    defaultFloatWidth: 360,
+    defaultFloatHeight: 620,
+    minFloatHeight: 340,
   },
   info: {
     id: 'info',

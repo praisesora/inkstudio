@@ -415,6 +415,18 @@ function enforceContrastGuardrail(
   }
 
   const fallback = searchTowardPole(fallbackPole);
+  if (fallback.ratio >= targetRatio) {
+    return fallback.hex;
+  }
+
+  // Neither pole clears every surface (e.g. a custom light panel inside a dark theme). Favor the
+  // first surface (the panel, where most text sits) so user-edited colors stay readable there.
+  const primaryBg = backgrounds[0];
+  if (primaryBg) {
+    const preferredOnPrimary = getContrastRatio(preferred.hex, primaryBg);
+    const fallbackOnPrimary = getContrastRatio(fallback.hex, primaryBg);
+    return fallbackOnPrimary > preferredOnPrimary ? fallback.hex : preferred.hex;
+  }
   return fallback.ratio > preferred.ratio ? fallback.hex : preferred.hex;
 }
 
@@ -633,7 +645,10 @@ export function resolveAppearanceTokens(rawConfig: AppearanceConfig): ResolvedAp
 
   // 6. Text & Icon hierarchy with automatic WCAG contrast guardrail
   const textDirection: 'lighter' | 'darker' = colorScheme === 'dark' ? 'lighter' : 'darker';
-  const textChroma = baseChroma * 0.32;
+  // Presets may tint text warm (Ink Noir's cream type); otherwise text echoes the surface tint faintly
+  const textTint = warmth > 0 ? anchor.textTint : undefined;
+  const textChroma = baseChroma * (textTint ? textTint.chromaScale : 0.32);
+  const textHue = textTint ? textTint.h : surfaceHue;
 
   const computeTextAndSemanticTokens = (
     surfPanel: RgbColor,
@@ -653,19 +668,19 @@ export function resolveAppearanceTokens(rawConfig: AppearanceConfig): ResolvedAp
     const iconMutedInitL = colorScheme === 'dark' ? 0.635 : 0.485;
 
     const textPrimary = enforceContrastGuardrail(
-      { l: primaryInitL, c: textChroma, h: surfaceHue },
+      { l: primaryInitL, c: textChroma, h: textHue },
       primarySurfaces,
       textDirection,
       4.5
     );
     const textSecondary = enforceContrastGuardrail(
-      { l: secondaryInitL, c: textChroma, h: surfaceHue },
+      { l: secondaryInitL, c: textChroma, h: textHue },
       uiSurfaces,
       textDirection,
       4.5
     );
     const textMuted = enforceContrastGuardrail(
-      { l: mutedInitL, c: textChroma, h: surfaceHue },
+      { l: mutedInitL, c: textChroma, h: textHue },
       uiSurfaces,
       textDirection,
       3.0
@@ -676,7 +691,7 @@ export function resolveAppearanceTokens(rawConfig: AppearanceConfig): ResolvedAp
       {
         l: disabledInitL,
         c: surfaceChromaForLightness(textChroma, disabledInitL),
-        h: surfaceHue,
+        h: textHue,
       },
       uiSurfaces,
       textDirection,
@@ -704,7 +719,7 @@ export function resolveAppearanceTokens(rawConfig: AppearanceConfig): ResolvedAp
           {
             l: anchorBgL,
             c: surfaceChromaForLightness(textChroma, anchorBgL),
-            h: surfaceHue,
+            h: textHue,
           },
           uiSurfaces,
           effectiveDirection,
@@ -721,13 +736,13 @@ export function resolveAppearanceTokens(rawConfig: AppearanceConfig): ResolvedAp
     }
 
     const iconDefault = enforceContrastGuardrail(
-      { l: iconDefaultInitL, c: textChroma, h: surfaceHue },
+      { l: iconDefaultInitL, c: textChroma, h: textHue },
       uiSurfaces,
       textDirection,
       3.0
     );
     const iconMuted = enforceContrastGuardrail(
-      { l: iconMutedInitL, c: textChroma, h: surfaceHue },
+      { l: iconMutedInitL, c: textChroma, h: textHue },
       uiSurfaces,
       textDirection,
       3.0

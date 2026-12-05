@@ -7,6 +7,7 @@ import {
   DEFAULT_APPEARANCE_CONFIG,
   INK_THEME_FORMAT_ID,
   INK_THEME_SCHEMA_VERSION,
+  PICKER_LOOK_PRESET_IDS,
   createAppearanceFromPreset,
   sanitizeAppearanceConfig,
 } from '../../types/appearance';
@@ -103,8 +104,43 @@ describe('OKLCH color math & WCAG luminance utilities', () => {
 });
 
 describe('Semantic OKLCH theme presets & contrast guardrails', () => {
-  it('preserves backward-compatible charcoal baseline for default graphite-atelier preset', () => {
+  it('defaults to the Ink Noir 2.0 splash look (olive-black, cream text, jade accent)', () => {
+    expect(DEFAULT_APPEARANCE_CONFIG.lookPreset).toBe('ink-noir');
     const resolved = resolveAppearanceTokens(DEFAULT_APPEARANCE_CONFIG);
+    expect(resolved.colorScheme).toBe('dark');
+    // Accent is exactly the splash progress-bar jade
+    expect(resolved.tokens['--ui-accent']).toBe('#8fc2a6');
+    // App background sits within a hair of the splash background (#080902)
+    const voidRgb = parseHexColor(resolved.tokens['--ui-bg-void'])!;
+    expect(getContrastRatio(resolved.tokens['--ui-bg-void'], '#080902')).toBeLessThan(1.1);
+    expect(voidRgb.g).toBeGreaterThanOrEqual(voidRgb.b); // olive, not blue
+    // Cream (warm) primary text, comfortably readable
+    const text = parseHexColor(resolved.tokens['--ui-text-primary'])!;
+    expect(text.r).toBeGreaterThan(text.b);
+    expect(resolved.contrast.primaryOnPanel).toBeGreaterThanOrEqual(7);
+    // The splash look is also the pre-hydration fallback, so the first paint matches the resolved theme
+    expect(resolved.tokens['--ui-bg-panel']).toBe('#151610');
+  });
+
+  it('keeps Sumi Sepia renderable for saved themes while Ink Noir takes its picker slot', () => {
+    expect(PICKER_LOOK_PRESET_IDS).toContain('ink-noir');
+    expect(PICKER_LOOK_PRESET_IDS).not.toContain('sumi-sepia');
+    expect(PICKER_LOOK_PRESET_IDS).toHaveLength(6);
+    const sumi = sanitizeAppearanceConfig({ ...DEFAULT_APPEARANCE_CONFIG, lookPreset: 'sumi-sepia' });
+    expect(sumi.lookPreset).toBe('sumi-sepia');
+  });
+
+  it('gives fresh installs the 2.0 default but keeps v1 users on their charcoal look', () => {
+    expect(sanitizeAppearanceConfig(undefined).lookPreset).toBe('ink-noir');
+    const legacy = sanitizeAppearanceConfig(undefined, { uiTone: 'charcoal', modernAccent: 'neutral' });
+    expect(legacy.lookPreset).toBe('graphite-atelier');
+    expect(legacy.accent).toBe('neutral');
+  });
+
+  it('preserves backward-compatible charcoal baseline for the graphite-atelier preset', () => {
+    const resolved = resolveAppearanceTokens(
+      createAppearanceFromPreset('graphite-atelier', { accent: 'neutral' })
+    );
     expect(resolved.colorScheme).toBe('dark');
     expect(resolved.tokens['--ui-canvas-matte']).toBe('#161616');
     expect(resolved.tokens['--ui-bg-void']).toBe('#161616');
@@ -116,8 +152,9 @@ describe('Semantic OKLCH theme presets & contrast guardrails', () => {
     expect(resolved.tokens['--ui-accent-contrast']).toBe('#161616');
   });
 
-  it('verifies all 6 built-in Look Presets meet WCAG contrast guardrails and material hierarchy', () => {
+  it('verifies all built-in Look Presets meet WCAG contrast guardrails and material hierarchy', () => {
     const expectedSchemes: Record<(typeof BUILT_IN_LOOK_PRESET_IDS)[number], 'dark' | 'light'> = {
+      'ink-noir': 'dark',
       'graphite-atelier': 'dark',
       'obsidian-oled': 'dark',
       'studio-neutral-18': 'dark',
@@ -443,7 +480,10 @@ describe('Semantic OKLCH theme presets & contrast guardrails', () => {
     expect(resolved.tokens['--ui-bg-panel']).toBe('#f0efe9');
     expect(resolved.tokens['--ui-accent']).toBe('#b84a39');
     expect(resolved.tokens['--ui-accent-rgb']).toBe('184, 74, 57');
-    expect(resolved.tokens['--ui-bg-void']).toBe('#161616');
+    // Unsafe override stripped -> computed default void survives
+    expect(resolved.tokens['--ui-bg-void']).toBe(
+      resolveAppearanceTokens(DEFAULT_APPEARANCE_CONFIG).tokens['--ui-bg-void']
+    );
     // Primary text automatically flipped dark to preserve >= 4.5:1 on overridden light panel
     expect(getContrastRatio(resolved.tokens['--ui-text-primary'], '#f0efe9')).toBeGreaterThanOrEqual(
       4.5
@@ -511,7 +551,7 @@ describe('applyAppearanceTokens DOM application & diff cache', () => {
 
   it('handles null/undefined root elements safely without throwing', () => {
     const resolved = applyAppearanceTokens(null, DEFAULT_APPEARANCE_CONFIG);
-    expect(resolved.tokens['--ui-bg-panel']).toBe('#202020');
+    expect(resolved.tokens['--ui-bg-panel']).toBe('#151610');
   });
 });
 
@@ -559,6 +599,15 @@ describe('.inktheme serialization & strict schema validation', () => {
     expect(parsed.preset.author).toBe('Sora');
     expect(parsed.preset.description).toBe('Warm ink-stone night setup');
     expect(parsed.preset.appearance).toEqual(original);
+
+    const tipsJson = serializeThemePreset({ ...original, brushListStyle: 'tips' }, {
+      name: 'Tips Grid Setup',
+    });
+    const parsedTips = parseThemePreset(tipsJson);
+    expect(parsedTips.ok).toBe(true);
+    if (parsedTips.ok) {
+      expect(parsedTips.preset.appearance.brushListStyle).toBe('tips');
+    }
   });
 
   it('clamps out-of-range numeric dials on import with warnings', () => {
@@ -650,7 +699,7 @@ describe('.inktheme serialization & strict schema validation', () => {
       },
     });
 
-    expect(sanitized.lookPreset).toBe('graphite-atelier');
+    expect(sanitized.lookPreset).toBe(DEFAULT_APPEARANCE_CONFIG.lookPreset);
     expect(sanitized.surfaceBrightness).toBe(0);
     expect(sanitized.surfaceContrast).toBe(1.4);
     expect(sanitized.surfaceWarmth).toBe(-100);

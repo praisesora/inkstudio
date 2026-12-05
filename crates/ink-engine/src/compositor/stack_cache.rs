@@ -574,18 +574,22 @@ pub(crate) fn hash_compositing_unit(
 fn hash_onion_skins(
     h: &mut Fnv1a64,
     onion_frames: &[OnionSkinFrame],
-    layers: &[LayerNode],
+    doc: &Document,
 ) {
     onion_frames.len().hash(h);
     for f in onion_frames {
-        if let Some(target) = layers.iter().find(|l| l.meta.id == f.layer_id) {
-            if target.meta.visible {
+        if let Some(target) = doc.layers.iter().find(|l| l.meta.id == f.layer_id) {
+            if target.meta.layer_type.has_tiles()
+                && doc.is_layer_effectively_visible(&target.meta.id)
+            {
                 let m = &target.meta;
+                let eff_layer_opacity = doc.effective_opacity(&target.meta.id);
                 f.layer_id.hash(h);
                 h.write_f32(f.tint[0]);
                 h.write_f32(f.tint[1]);
                 h.write_f32(f.tint[2]);
                 h.write_f32(f.opacity);
+                h.write_f32(eff_layer_opacity);
                 target.grid.layer_version.hash(h);
                 // Mask properties
                 let has_mask = layer_has_active_mask(target);
@@ -797,7 +801,7 @@ impl LayerStackCacheTracker {
             camera,
             doc.color_mode,
         );
-        hash_onion_skins(&mut hb, &display.onion_skin_frames, &doc.layers);
+        hash_onion_skins(&mut hb, &display.onion_skin_frames, doc);
         partition.below_units.len().hash(&mut hb);
         for unit in &partition.below_units {
             hash_compositing_unit(&mut hb, unit, &doc.layers, &display.cel_visibility_overrides);

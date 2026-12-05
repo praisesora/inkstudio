@@ -3,7 +3,7 @@
 
 use super::doc::Document;
 use super::types::{
-    CanvasColorMode, CanvasDimensions, DocumentId, DocumentMetaSnapshot,
+    CanvasColorMode, CanvasDimensions, CanvasTextureConfig, DocumentId, DocumentMetaSnapshot,
 };
 use crate::memory::tiered::{
     BudgetDemotionPlan, ExecutedDemotionBatch, ManagedTileSlot, ReadOnlyTileSlot,
@@ -404,14 +404,38 @@ impl DocumentManager {
         background_hex: &str,
         default_tone_frequency: f32,
     ) -> DocumentMetaSnapshot {
+        self.create_document_with_texture(
+            doc_id,
+            name,
+            dimensions,
+            color_mode,
+            background_hex,
+            default_tone_frequency,
+            None,
+        )
+    }
+
+    /// Creates a new blank document tab with an optional canvas/paper surface texture overlay.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_document_with_texture(
+        &mut self,
+        doc_id: impl Into<String>,
+        name: impl Into<String>,
+        dimensions: CanvasDimensions,
+        color_mode: CanvasColorMode,
+        background_hex: &str,
+        default_tone_frequency: f32,
+        canvas_texture: Option<CanvasTextureConfig>,
+    ) -> DocumentMetaSnapshot {
         let id = doc_id.into();
-        let doc = Document::new_blank(
+        let doc = Document::new_blank_with_texture(
             id.clone(),
             name,
             dimensions,
             color_mode,
             background_hex,
             default_tone_frequency,
+            canvas_texture,
             self.memory.config.max_history_steps,
         );
         let snap = doc.snapshot_meta();

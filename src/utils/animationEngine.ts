@@ -14,15 +14,26 @@ export interface OnionSkinFrameInfo {
   direction: 'prev' | 'next';
 }
 
+function isBackgroundAnimationLayer(layer: LayerItem): boolean {
+  const id = layer.id || '';
+  if (id === 'layer-bg' || id.startsWith('layer-bg-') || id.startsWith('bg-')) {
+    return true;
+  }
+  return layer.name.trim().toLowerCase() === 'background';
+}
+
 /**
  * Creates default animation timeline settings.
+ * Never binds the document's Background paper layer as an animation cel.
  */
 export function createDefaultAnimationTimeline(initialLayers: LayerItem[] = []): AnimationTimeline {
   const cels: Record<number, string> = {};
 
-  const firstRaster = initialLayers.find((l) => l.type === 'raster');
-  if (firstRaster) {
-    cels[0] = firstRaster.id;
+  const firstDrawableRaster = initialLayers.find(
+    (l) => l.type === 'raster' && !isBackgroundAnimationLayer(l)
+  );
+  if (firstDrawableRaster) {
+    cels[0] = firstDrawableRaster.id;
   }
 
   const defaultOnionSkin: OnionSkinSettings = {
@@ -77,59 +88,105 @@ export function removeFrameCel(
 
 /**
  * Calculates prior and upcoming onion skin frames with progressive opacity falloff.
+ *
+ * - Automatically hidden while the timeline is playing (`timeline.isPlaying`).
+ * - Respects `prevFrames = 0` and `nextFrames = 0` accurately.
+ * - Scans across empty frame gaps (e.g. animating on 2s/3s) to locate up to `prevFrames`
+ *   distinct prior cels and `nextFrames` distinct upcoming cels, skipping the current cel
+ *   and any deleted/missing layer IDs.
+ * - Orders ghosts farthest-to-closest per direction so closer frames composite cleanly
+ *   on top of farther, fainter ghosts.
  */
-export function getOnionSkinFrames(timeline: AnimationTimeline): OnionSkinFrameInfo[] {
+export function getOnionSkinFrames(
+  timeline: AnimationTimeline,
+  validLayerIds?: ReadonlySet<string>
+): OnionSkinFrameInfo[] {
   const { onionSkin, currentFrame, cels } = timeline;
-  if (!onionSkin || !onionSkin.enabled) return [];
+  if (!onionSkin || !onionSkin.enabled || timeline.isPlaying) return [];
 
-  const frames: OnionSkinFrameInfo[] = [];
+  const currentCelId = cels[currentFrame] ?? null;
+  const baseOpacity =
+    typeof onionSkin.opacity === 'number' && Number.isFinite(onionSkin.opacity)
+      ? Math.max(0.05, Math.min(1, onionSkin.opacity))
+      : 0.35;
 
-  const prevCount = Math.max(1, onionSkin.prevFrames || 2);
-  for (let step = 1; step <= prevCount; step++) {
-    const f = currentFrame - step;
-    if (f >= 0 && cels[f]) {
+  const isUsableCel = (layerId: string | undefined): layerId is string => {
+    if (!layerId) return false;
+    if (currentCelId && layerId === currentCelId) return false;
+    if (validLayerIds && !validLayerIds.has(layerId)) return false;
+    return true;
+  };
+
+  const prevCount =
+    typeof onionSkin.prevFrames === 'number' && Number.isFinite(onionSkin.prevFrames)
+      ? Math.max(0, Math.min(12, Math.floor(onionSkin.prevFrames)))
+      : 2;
+  const prevFramesFound: OnionSkinFrameInfo[] = [];
+  const seenPrevLayers = new Set<string>();
+  if (prevCount > 0) {
+    let step = 0;
+    for (let f = currentFrame - 1; f >= 0 && step < prevCount; f--) {
+      const layerId = cels[f];
+      if (!isUsableCel(layerId) || seenPrevLayers.has(layerId)) continue;
+      seenPrevLayers.add(layerId);
+      step += 1;
       const falloff = 1 - (step - 1) / prevCount;
-      frames.push({
+      prevFramesFound.push({
         frame: f,
-        layerId: cels[f],
+        layerId,
         tint: onionSkin.prevTint || '#00bcd4',
-        opacity: Math.max(0.05, onionSkin.opacity * falloff),
+        opacity: Math.max(0.05, baseOpacity * falloff),
         direction: 'prev',
       });
     }
   }
 
-  const nextCount = Math.max(1, onionSkin.nextFrames || 2);
-  for (let step = 1; step <= nextCount; step++) {
-    const f = currentFrame + step;
-    if (f < timeline.totalFrames && cels[f]) {
+  const nextCount =
+    typeof onionSkin.nextFrames === 'number' && Number.isFinite(onionSkin.nextFrames)
+      ? Math.max(0, Math.min(12, Math.floor(onionSkin.nextFrames)))
+      : 2;
+  const nextFramesFound: OnionSkinFrameInfo[] = [];
+  const seenNextLayers = new Set<string>();
+  if (nextCount > 0) {
+    let step = 0;
+    for (let f = currentFrame + 1; f < timeline.totalFrames && step < nextCount; f++) {
+      const layerId = cels[f];
+      if (!isUsableCel(layerId) || seenNextLayers.has(layerId) || seenPrevLayers.has(layerId)) {
+        continue;
+      }
+      seenNextLayers.add(layerId);
+      step += 1;
       const falloff = 1 - (step - 1) / nextCount;
-      frames.push({
+      nextFramesFound.push({
         frame: f,
-        layerId: cels[f],
+        layerId,
         tint: onionSkin.nextTint || '#ec4899',
-        opacity: Math.max(0.05, onionSkin.opacity * falloff),
+        opacity: Math.max(0.05, baseOpacity * falloff),
         direction: 'next',
       });
     }
   }
 
-  return frames;
+  // Composite farthest-to-closest so closer ghosts sit cleanly over farther ones.
+  prevFramesFound.reverse();
+  nextFramesFound.reverse();
+  return [...prevFramesFound, ...nextFramesFound];
 }
 
 /**
- * Builds per-layer visibility overrides so only the active frame's cel is visible during export.
+ * Builds per-layer visibility overrides so only the active frame's cel is visible during render/export.
  */
 export function buildCelVisibilityOverrides(
   timeline: AnimationTimeline,
-  frameIndex: number
+  frameIndex: number,
+  validLayerIds?: ReadonlySet<string>
 ): Record<string, boolean> {
   const overrides: Record<string, boolean> = {};
   const activeCelId = timeline.cels[frameIndex];
   for (const celLayerId of Object.values(timeline.cels)) {
-    if (celLayerId) {
-      overrides[celLayerId] = celLayerId === activeCelId;
-    }
+    if (!celLayerId) continue;
+    if (validLayerIds && !validLayerIds.has(celLayerId)) continue;
+    overrides[celLayerId] = celLayerId === activeCelId;
   }
   return overrides;
 }

@@ -1,19 +1,28 @@
 //! Windows DirectComposition visual host for InkStudio's hybrid DX12 + WebView2 layering.
 //!
-//! # Visual Tree Architecture (`wry 0.57.3` / `tauri 2.12.7` on Windows 10/11)
+//! # Visual Tree Architecture (`wry 0.58.x` / `tauri 2.13.x` on Windows 10/11)
 //!
 //! `wry` creates a child container HWND (`WRY_WEBVIEW`) inside the top-level `main_hwnd`
-//! and hosts WebView2 via `ICoreWebView2Controller`. When `"transparent": true` is enabled
-//! on `main`, `tao` activates DWM alpha composition on `main_hwnd` and `wry` sets
-//! `COREWEBVIEW2_COLOR { A: 0, R: 0, G: 0, B: 0 }` on the WebView2 controller.
+//! and hosts WebView2 via `ICoreWebView2Controller`. The top-level `main` window is kept
+//! strictly **opaque** (`"transparent": false, "backgroundColor": "#16161600"`):
+//! - `tao` does **not** activate legacy Vista `DwmEnableBlurBehindWindow`, so desktop
+//!   windows behind Ink Studio can never bleed through `<main>`.
+//! - `tauri-runtime-wry` does **not** allocate a GDI `softbuffer::Surface` or blit
+//!   `0x00000000` onto `main_hwnd` on `WM_PAINT` / `RedrawRequested`.
+//! - `wry` still receives `A = 0` (`#16161600`) for WebView2 (`ICoreWebView2ControllerOptions3`
+//!   before creation + `ICoreWebView2Controller2` after creation), so WebView2's transparent
+//!   `<main>` cutout composites cleanly over `canvas_visual` with zero white flash.
 //!
 //! We bind an `IDCompositionTarget` directly to `main_hwnd` with `topmost = false`:
-//! - **Bottom visual (`canvas_visual`):** Receives `wgpu` DX12 flip-model composition
+//! - **Layer 1 (Opaque Window Backing):** `main_hwnd` filled with `#161616` matte (never
+//!   transparent to underlying desktop applications).
+//! - **Layer 2 (Bottom visual — `canvas_visual`):** Receives `wgpu` DX12 flip-model composition
 //!   swapchain (`CreateSwapChainForComposition`, `DXGI_SWAP_EFFECT_FLIP_DISCARD`,
 //!   `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`, `SetMaximumFrameLatency(1)`),
-//!   offset and clipped in physical client pixels to the transparent `<main>` viewport cutout.
-//! - **Top layer (WebView2 UI):** Because `CreateTargetForHwnd(main_hwnd, false)` places
-//!   our visual tree strictly beneath child HWNDs (`WRY_WEBVIEW`) in DWM, the transparent
+//!   offset and clipped in physical client pixels to the transparent `<main>` viewport cutout,
+//!   and committed atomically strictly **after** `queue.present()`.
+//! - **Layer 3 (Top layer — WebView2 UI):** Because `CreateTargetForHwnd(main_hwnd, false)`
+//!   places our visual tree strictly beneath child HWNDs (`WRY_WEBVIEW`) in DWM, the transparent
 //!   WebView2 UI renders cleanly on top with ZERO opaque canvas child HWND and ZERO clipping
 //!   of dropdowns, tooltips, floating dock panels, modals, or `FloatingBrushPill`.
 //! - If a future `wry` switches to `ICoreWebView2CompositionController`, `configure_webview2_controller`
@@ -48,6 +57,7 @@ mod imp {
         webview_visual: Option<IDCompositionVisual>,
         last_rect: (i32, i32, u32, u32, bool),
         staged_rect: Option<(i32, i32, u32, u32, bool)>,
+        force_reapply: bool,
     }
 
     pub struct DCompHost {
@@ -125,6 +135,7 @@ mod imp {
                         webview_visual: None,
                         last_rect: (0, 0, 0, 0, false),
                         staged_rect: None,
+                        force_reapply: false,
                     }),
                 })
             }
@@ -188,9 +199,12 @@ mod imp {
         }
 
         /// Stages a canvas viewport offset/clip update to be applied and committed atomically
-        /// on the render thread when `commit()` runs after `wgpu::Surface::configure()` / frame
-        /// presentation, so the DirectComposition clip rect never updates ahead of DXGI swapchain
-        /// buffers. Hiding (`visible == false` or empty rect) is committed immediately.
+        /// on the render thread when `commit()` runs strictly **after** `queue.present()`, so the
+        /// DirectComposition clip rect never updates ahead of DXGI swapchain buffers.
+        /// Hiding (`visible == false` or empty rect) is committed immediately.
+        ///
+        /// Returns `Ok(true)` if the visual rect changed or a re-apply/commit is pending,
+        /// or `Ok(false)` if the rect is identical to the already-committed visual state.
         pub fn stage_canvas_viewport(
             &self,
             x_px: i32,
@@ -198,21 +212,30 @@ mod imp {
             width_px: u32,
             height_px: u32,
             visible: bool,
-        ) -> Result<(), String> {
+        ) -> Result<bool, String> {
             if !visible || width_px == 0 || height_px == 0 {
-                return self.set_canvas_viewport(0, 0, 0, 0, false);
+                let changed = self.set_canvas_viewport_inner(0, 0, 0, 0, false)?;
+                return Ok(changed);
             }
             let mut guard = self
                 .inner
                 .lock()
                 .map_err(|_| "DirectComposition host mutex poisoned".to_string())?;
             let next = (x_px, y_px, width_px, height_px, visible);
-            if guard.last_rect == next {
+            if guard.last_rect == next && !guard.force_reapply {
                 guard.staged_rect = None;
-                return Ok(());
+                return Ok(false);
             }
             guard.staged_rect = Some(next);
-            Ok(())
+            Ok(true)
+        }
+
+        /// Marks the visual offset/clip for unconditional re-application on the next atomic
+        /// post-present `commit()` (used on window show, restore, display change, and DWM reset).
+        pub fn reassert_viewport(&self) {
+            if let Ok(mut guard) = self.inner.lock() {
+                guard.force_reapply = true;
+            }
         }
 
         /// Positions and clips `canvas_visual` to the physical client-pixel viewport cutout
@@ -225,6 +248,18 @@ mod imp {
             height_px: u32,
             visible: bool,
         ) -> Result<(), String> {
+            let _ = self.set_canvas_viewport_inner(x_px, y_px, width_px, height_px, visible)?;
+            Ok(())
+        }
+
+        fn set_canvas_viewport_inner(
+            &self,
+            x_px: i32,
+            y_px: i32,
+            width_px: u32,
+            height_px: u32,
+            visible: bool,
+        ) -> Result<bool, String> {
             let mut guard = self
                 .inner
                 .lock()
@@ -232,18 +267,19 @@ mod imp {
             guard.staged_rect = None;
 
             let next = (x_px, y_px, width_px, height_px, visible);
-            if guard.last_rect == next {
-                return Ok(());
+            if guard.last_rect == next && !guard.force_reapply {
+                return Ok(false);
             }
 
             Self::apply_rect_locked(&mut guard, next)?;
+            guard.force_reapply = false;
             unsafe {
                 guard
                     .device
                     .Commit()
                     .map_err(|e| format!("IDCompositionDevice::Commit failed: {e}"))?;
             }
-            Ok(())
+            Ok(true)
         }
 
         fn apply_rect_locked(
@@ -286,14 +322,20 @@ mod imp {
         }
 
         /// Applies any staged viewport offset/clip and commits pending DirectComposition updates
-        /// (REQUIRED immediately after `wgpu::Surface::configure`, because `wgpu-hal` calls
-        /// `IDCompositionVisual::SetContent` without committing the caller's `IDCompositionDevice`).
+        /// strictly **after** `queue.present()` (required after `wgpu::Surface::configure`, because
+        /// `wgpu-hal` calls `IDCompositionVisual::SetContent` without committing the caller's
+        /// `IDCompositionDevice`).
         pub fn commit(&self) {
             if let Ok(mut guard) = self.inner.lock() {
                 if let Some(staged) = guard.staged_rect.take() {
-                    if guard.last_rect != staged {
+                    if guard.last_rect != staged || guard.force_reapply {
                         let _ = Self::apply_rect_locked(&mut guard, staged);
                     }
+                    guard.force_reapply = false;
+                } else if guard.force_reapply {
+                    let current = guard.last_rect;
+                    let _ = Self::apply_rect_locked(&mut guard, current);
+                    guard.force_reapply = false;
                 }
                 unsafe {
                     let _ = guard.device.Commit();
@@ -305,6 +347,8 @@ mod imp {
         /// Call strictly AFTER `EngineHandle::shutdown()` joins the GPU thread.
         pub fn clear_content(&self) {
             if let Ok(mut guard) = self.inner.lock() {
+                guard.staged_rect = None;
+                guard.force_reapply = false;
                 unsafe {
                     let _ = guard.canvas_visual.SetContent(None::<&IUnknown>);
                     let empty_clip = D2D_RECT_F {
@@ -533,6 +577,277 @@ mod imp {
                 drop(dcomp);
                 DestroyWindow(hwnd);
             }
+        }
+
+        #[test]
+        fn test_dcomp_stage_viewport_dedup_and_reassert_viewport() {
+            unsafe {
+                let class_name: Vec<u16> =
+                    "InkStudioDCompDedupTestWindow\0".encode_utf16().collect();
+                let wc = WNDCLASSW {
+                    style: 0,
+                    lpfnWndProc: Some(DefWindowProcW),
+                    cbClsExtra: 0,
+                    cbWndExtra: 0,
+                    hInstance: std::ptr::null_mut(),
+                    hIcon: std::ptr::null_mut(),
+                    hCursor: std::ptr::null_mut(),
+                    hbrBackground: std::ptr::null_mut(),
+                    lpszMenuName: std::ptr::null(),
+                    lpszClassName: class_name.as_ptr(),
+                };
+                RegisterClassW(&wc);
+
+                let hwnd = CreateWindowExW(
+                    0,
+                    class_name.as_ptr(),
+                    class_name.as_ptr(),
+                    WS_POPUP,
+                    0,
+                    0,
+                    320,
+                    240,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                );
+                assert!(!hwnd.is_null(), "CreateWindowExW for dedup test window failed");
+
+                let dcomp =
+                    DCompHost::new(hwnd as isize).expect("DCompHost::new failed on test HWND");
+
+                // Initial stage returns changed=true; once committed, identical rect is a no-op.
+                assert!(
+                    dcomp
+                        .stage_canvas_viewport(16, 16, 288, 208, true)
+                        .expect("initial stage"),
+                    "Initial viewport stage should report changed=true"
+                );
+                dcomp.commit();
+                assert!(
+                    !dcomp
+                        .stage_canvas_viewport(16, 16, 288, 208, true)
+                        .expect("unchanged stage"),
+                    "Unchanged viewport rect should report changed=false"
+                );
+
+                // Moving offset reports changed=true until committed.
+                assert!(
+                    dcomp
+                        .stage_canvas_viewport(24, 16, 288, 208, true)
+                        .expect("moved stage"),
+                    "Moved viewport rect should report changed=true"
+                );
+                dcomp.commit();
+                assert!(
+                    !dcomp
+                        .stage_canvas_viewport(24, 16, 288, 208, true)
+                        .expect("unchanged after move"),
+                    "Identical moved viewport rect should report changed=false"
+                );
+
+                // reassert_viewport() forces the next stage/commit to reapply offset+clip even if
+                // coordinates did not change (used on WM_DWMCOMPOSITIONCHANGED / resume / restore).
+                dcomp.reassert_viewport();
+                assert!(
+                    dcomp
+                        .stage_canvas_viewport(24, 16, 288, 208, true)
+                        .expect("reasserted stage"),
+                    "reassert_viewport() must mark the next viewport stage as changed=true"
+                );
+                dcomp.commit();
+                assert!(
+                    !dcomp
+                        .stage_canvas_viewport(24, 16, 288, 208, true)
+                        .expect("settled after reassert"),
+                    "After commit(), force_reapply must clear so unchanged rects become no-ops again"
+                );
+
+                dcomp.clear_content();
+                drop(dcomp);
+                DestroyWindow(hwnd);
+            }
+        }
+
+        #[test]
+        fn test_dcomp_commit_atomic_after_present_and_request_repaint() {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            unsafe {
+                let class_name: Vec<u16> =
+                    "InkStudioDCompAtomicCommitTestWindow\0".encode_utf16().collect();
+                let wc = WNDCLASSW {
+                    style: 0,
+                    lpfnWndProc: Some(DefWindowProcW),
+                    cbClsExtra: 0,
+                    cbWndExtra: 0,
+                    hInstance: std::ptr::null_mut(),
+                    hIcon: std::ptr::null_mut(),
+                    hCursor: std::ptr::null_mut(),
+                    hbrBackground: std::ptr::null_mut(),
+                    lpszMenuName: std::ptr::null(),
+                    lpszClassName: class_name.as_ptr(),
+                };
+                RegisterClassW(&wc);
+
+                let hwnd = CreateWindowExW(
+                    0,
+                    class_name.as_ptr(),
+                    class_name.as_ptr(),
+                    WS_POPUP,
+                    0,
+                    0,
+                    320,
+                    240,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                );
+                assert!(!hwnd.is_null(), "CreateWindowExW failed");
+
+                let dcomp = Arc::new(
+                    DCompHost::new(hwnd as isize).expect("DCompHost::new failed on test HWND"),
+                );
+                let visual_raw = dcomp.canvas_visual_raw().expect("canvas_visual_raw");
+                let commit_count = Arc::new(AtomicUsize::new(0));
+                let commit_count_cb = Arc::clone(&commit_count);
+                let dcomp_commit = Arc::clone(&dcomp);
+                let target = SurfaceTarget::from_composition_visual(
+                    visual_raw,
+                    Arc::new(move || {
+                        commit_count_cb.fetch_add(1, Ordering::SeqCst);
+                        dcomp_commit.commit();
+                    }),
+                );
+
+                let (handle, _producers) = match EngineHandle::spawn(
+                    target,
+                    EngineConfig {
+                        doc_width: 256,
+                        doc_height: 256,
+                        show_checkerboard: true,
+                        matte_color: [0.086, 0.086, 0.086, 1.0],
+                        ..Default::default()
+                    },
+                ) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        eprintln!("Skipping atomic commit DX12 test (no DX12 adapter): {err}");
+                        dcomp.clear_content();
+                        drop(dcomp);
+                        DestroyWindow(hwnd);
+                        return;
+                    }
+                };
+
+                dcomp
+                    .stage_canvas_viewport(12, 12, 280, 200, true)
+                    .expect("stage initial viewport");
+                handle.send_command(EngineCommand::SetVisible(true));
+                handle.send_command(EngineCommand::SetViewport(ViewportRect {
+                    x_px: 12,
+                    y_px: 12,
+                    width_px: 280,
+                    height_px: 200,
+                    dpr: 1.0,
+                }));
+
+                let deadline = Instant::now() + Duration::from_secs(4);
+                while Instant::now() < deadline {
+                    if handle.diagnostics().total_frames_rendered >= 1 {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+
+                let diag1 = handle.diagnostics();
+                let commits1 = commit_count.load(Ordering::SeqCst);
+                assert!(diag1.total_frames_rendered >= 1, "Initial frame must present");
+                assert!(
+                    commits1 >= 1 && commits1 <= diag1.total_frames_rendered as usize,
+                    "DComp commit ({commits1}) must happen strictly once after present(), never prematurely before present (frames={})",
+                    diag1.total_frames_rendered
+                );
+
+                // RequestRepaint presents a fresh frame without swapchain reconfiguration or extra DComp commits.
+                let frames_before_repaint = diag1.total_frames_rendered;
+                let commits_before_repaint = commit_count.load(Ordering::SeqCst);
+                handle.send_command(EngineCommand::RequestRepaint);
+                let repaint_deadline = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < repaint_deadline {
+                    if handle.diagnostics().total_frames_rendered > frames_before_repaint {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let diag2 = handle.diagnostics();
+                assert!(
+                    diag2.total_frames_rendered > frames_before_repaint,
+                    "EngineCommand::RequestRepaint must present a fresh frame"
+                );
+                assert_eq!(
+                    commit_count.load(Ordering::SeqCst),
+                    commits_before_repaint,
+                    "RequestRepaint should not trigger redundant DComp commits when viewport did not change"
+                );
+                assert_eq!(diag2.device_lost_recoveries, 0);
+
+                // NotifySurfaceInvalidated reconfigures + commits strictly once after present().
+                let frames_before_inv = diag2.total_frames_rendered;
+                let commits_before_inv = commit_count.load(Ordering::SeqCst);
+                dcomp.reassert_viewport();
+                handle.send_command(EngineCommand::NotifySurfaceInvalidated);
+                let inv_deadline = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < inv_deadline {
+                    if handle.diagnostics().total_frames_rendered > frames_before_inv {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let commits_after_inv = commit_count.load(Ordering::SeqCst);
+                assert_eq!(
+                    commits_after_inv,
+                    commits_before_inv + 1,
+                    "NotifySurfaceInvalidated must perform exactly one post-present DComp commit"
+                );
+
+                handle.shutdown();
+                dcomp.clear_content();
+                drop(dcomp);
+                DestroyWindow(hwnd);
+            }
+        }
+
+        #[test]
+        fn test_tauri_conf_opaque_hwnd_with_transparent_webview2_background() {
+            let raw = include_str!("../tauri.conf.json");
+            let conf: serde_json::Value =
+                serde_json::from_str(raw).expect("tauri.conf.json must be valid JSON");
+            let windows = conf["app"]["windows"]
+                .as_array()
+                .expect("app.windows must be an array");
+            let main = windows
+                .iter()
+                .find(|w| w["label"].as_str() == Some("main"))
+                .expect("main window must exist in tauri.conf.json");
+
+            assert_eq!(
+                main["transparent"].as_bool(),
+                Some(false),
+                "main window must keep transparent=false so tao does not call DwmEnableBlurBehindWindow \
+                 and tauri-runtime-wry does not run GDI softbuffer BitBlt(0x00000000) on main_hwnd"
+            );
+
+            let bg = main["backgroundColor"]
+                .as_str()
+                .expect("main window must declare an explicit 8-digit RGBA backgroundColor");
+            assert!(
+                bg.starts_with('#') && bg.len() == 9 && bg.ends_with("00"),
+                "main backgroundColor ({bg}) must have A=00 so WebView2 SetDefaultBackgroundColor stays \
+                 transparent over Layer 2 DirectComposition while Win32 main_hwnd paints opaque RGB"
+            );
         }
     }
 }

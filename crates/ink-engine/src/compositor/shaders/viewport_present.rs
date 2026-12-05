@@ -23,10 +23,14 @@ struct ViewportPresentUniforms {
     flags0: vec4<u32>,
     // flags1 = [value_check, show_pixel_grid, hide_artboard_chrome, transparent_bg]
     flags1: vec4<u32>,
+    // canvas_tex_params = [strength (0..1), scale (0.25..4.0), reserved, reserved]
+    canvas_tex_params: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: ViewportPresentUniforms;
 @group(0) @binding(1) var scene_tex: texture_2d<f32>;
+@group(0) @binding(2) var canvas_tex: texture_2d<f32>;
+@group(0) @binding(3) var canvas_tex_sampler: sampler;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -181,6 +185,48 @@ fn simulate_cmyk(srgb: vec3<f32>, standard: u32) -> vec3<f32> {
     return linear_to_srgb(reflectance);
 }
 
+fn apply_canvas_texture_overlay(rgb: vec3<f32>, doc_coord: vec2<f32>, weight: f32) -> vec3<f32> {
+    let strength = clamp(u.canvas_tex_params.x, 0.0, 1.0) * clamp(weight, 0.0, 1.0);
+    if (strength <= 0.0005) {
+        return rgb;
+    }
+    let scale = max(0.25, u.canvas_tex_params.y);
+    let tile_span = 512.0 * scale;
+    let tex_dims = vec2<f32>(textureDimensions(canvas_tex, 0));
+    let safe_tex_w = max(1.0, tex_dims.x);
+    let safe_scale_px = max(0.01, u.zoom * u.dpr);
+    let texels_per_px = (safe_tex_w / tile_span) / safe_scale_px;
+    let lod = clamp(log2(max(1.0, texels_per_px)), 0.0, 8.0);
+
+    let uv = doc_coord / tile_span;
+    let h = textureSampleLevel(canvas_tex, canvas_tex_sampler, uv, lod).r;
+    let eps = exp2(lod) / safe_tex_w;
+    let h_r = textureSampleLevel(canvas_tex, canvas_tex_sampler, uv + vec2<f32>(eps, 0.0), lod).r;
+    let h_d = textureSampleLevel(canvas_tex, canvas_tex_sampler, uv + vec2<f32>(0.0, eps), lod).r;
+
+    let lod_damp = 1.0 / (1.0 + lod * 0.30);
+    let slope = -((h_r - h) + (h_d - h)) * 0.70710678;
+    let bump = clamp(slope * 2.8 * lod_damp, -1.0, 1.0);
+
+    // 1. Midtone overlay grain contrast
+    let ov_tex = clamp(0.5 + (h - 0.5) * 0.34 + bump * 0.24, 0.0, 1.0);
+    let ov_dark = 2.0 * rgb * ov_tex;
+    let ov_light = vec3<f32>(1.0) - 2.0 * (vec3<f32>(1.0) - rgb) * (1.0 - ov_tex);
+    let ov_rgb = mix(ov_dark, ov_light, step(vec3<f32>(0.5), rgb));
+    var out_rgb = mix(rgb, ov_rgb, strength * 0.55);
+
+    // 2. Physical paper/canvas valley ambient occlusion & leeward micro-shadow (clearly visible on white!)
+    let valley = clamp(1.0 - h, 0.0, 1.0);
+    let ao_shade = 1.0 - strength * (0.20 * valley + 0.14 * max(0.0, -bump));
+    out_rgb = out_rgb * clamp(ao_shade, 0.45, 1.0);
+
+    // 3. Subtle lit-crest sheen (keeps canvas weave tactile over dark paint without washing out blacks)
+    let lit = max(0.0, bump) * (0.35 + 0.65 * h);
+    out_rgb = out_rgb + (vec3<f32>(1.0) - out_rgb) * (strength * 0.08 * lit);
+
+    return clamp(out_rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
 fn apply_display_color_passes(rgb_in: vec3<f32>) -> vec3<f32> {
     var out_rgb = clamp(rgb_in, vec3<f32>(0.0), vec3<f32>(1.0));
     let proof_enabled = u.flags0.y != 0u;
@@ -282,7 +328,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             return vec4<f32>(0.0);
         }
         let rgb = clamp(scene_premul.rgb / scene_premul.a, vec3<f32>(0.0), vec3<f32>(1.0));
-        let out_rgb = apply_bayer_dither_rgb(apply_display_color_passes(rgb), px_coord);
+        let textured_rgb = apply_canvas_texture_overlay(rgb, doc_coord, 1.0);
+        let out_rgb = apply_bayer_dither_rgb(apply_display_color_passes(textured_rgb), px_coord);
         let a = clamp(scene_premul.a, 0.0, 1.0);
         return vec4<f32>(out_rgb * a, a);
     }
@@ -324,8 +371,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let art_a = clamp(scene_premul.a, 0.0, 1.0);
     let art_rgb = clamp(scene_premul.rgb + bg_rgb * (1.0 - art_a), vec3<f32>(0.0), vec3<f32>(1.0));
 
+    // Apply document-level canvas/paper surface texture overlay strictly above all layers
+    let tex_weight = select(1.0, art_a, u.flags0.x != 0u);
+    let textured_rgb = apply_canvas_texture_overlay(art_rgb, doc_coord, tex_weight);
+
     // Apply CMYK Soft Proofing, Gamut Warning, and Live Perceptual Value Check strictly inside artboard
-    var out_rgb = apply_display_color_passes(art_rgb);
+    var out_rgb = apply_display_color_passes(textured_rgb);
 
     // High-Zoom Pixel Grid (>= 800% zoom, crisp 1px adaptive boundaries)
     if (u.flags1.y != 0u && safe_zoom >= 8.0) {
@@ -350,6 +401,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 /// directly on the GPU so readback transfers 4 B/px (`Rgba8Unorm`) instead of 8 B/px!
 @fragment
 fn fs_export_rgba8(in: VsOut) -> @location(0) vec4<f32> {
+    let doc_coord = phys_to_doc(in.pos.xy);
     let px_coord = clamp(
         vec2<i32>(in.pos.xy),
         vec2<i32>(0),
@@ -364,12 +416,12 @@ fn fs_export_rgba8(in: VsOut) -> @location(0) vec4<f32> {
             return vec4<f32>(0.0, 0.0, 0.0, 0.0);
         }
         let rgb = clamp(scene_premul.rgb / a, vec3<f32>(0.0), vec3<f32>(1.0));
-        let out_rgb = apply_bayer_dither_rgb(apply_display_color_passes(rgb), px_coord);
+        let textured_rgb = apply_canvas_texture_overlay(rgb, doc_coord, 1.0);
+        let out_rgb = apply_bayer_dither_rgb(apply_display_color_passes(textured_rgb), px_coord);
         return vec4<f32>(out_rgb, a);
     }
 
     // Opaque artboard background (white paper or 16px checkerboard)
-    let doc_coord = phys_to_doc(in.pos.xy);
     var bg_rgb: vec3<f32>;
     if (u.flags0.x != 0u) {
         let check_coord = floor(doc_coord / 16.0);
@@ -385,7 +437,9 @@ fn fs_export_rgba8(in: VsOut) -> @location(0) vec4<f32> {
 
     let art_a = clamp(scene_premul.a, 0.0, 1.0);
     let art_rgb = clamp(scene_premul.rgb + bg_rgb * (1.0 - art_a), vec3<f32>(0.0), vec3<f32>(1.0));
-    let out_rgb = apply_bayer_dither_rgb(apply_display_color_passes(art_rgb), px_coord);
+    let tex_weight = select(1.0, art_a, u.flags0.x != 0u);
+    let textured_rgb = apply_canvas_texture_overlay(art_rgb, doc_coord, tex_weight);
+    let out_rgb = apply_bayer_dither_rgb(apply_display_color_passes(textured_rgb), px_coord);
     return vec4<f32>(out_rgb, 1.0);
 }
 "#;

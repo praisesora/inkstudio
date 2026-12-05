@@ -45,7 +45,10 @@ export function getFocusHudSurfaceStyle(
   isAutoFaded: boolean,
   extra?: React.CSSProperties
 ): React.CSSProperties {
-  const useBlur = floatingOpacity < 0.98;
+  const isNativeCutout =
+    typeof document !== 'undefined' &&
+    document.documentElement?.getAttribute?.('data-native-canvas') === 'true';
+  const useBlur = !isNativeCutout && floatingOpacity < 0.98;
   return {
     backgroundColor: 'var(--ui-bg-floating)',
     backdropFilter: useBlur ? 'blur(8px)' : 'none',

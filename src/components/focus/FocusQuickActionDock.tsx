@@ -17,6 +17,7 @@ import {
   useFocusHudDrag,
 } from './focusHudUtils';
 import { isImeComposing, useI18n } from '../../i18n';
+import { readSymmetryRulerState, useSymmetryRulerState } from '../../utils/symmetryRuler';
 
 export interface FocusQuickActionDockProps {
   commandHandlers: WorkspaceCommandHandlers;
@@ -27,97 +28,22 @@ export interface FocusQuickActionDockProps {
 
 const POPOVER_WIDTH = 256;
 const POPOVER_EST_HEIGHT = 336;
-const SYMMETRY_RULER_STORAGE_KEY = 'inkstudio:symmetryRuler';
-const SYMMETRY_RULER_CHANGE_EVENT = 'ink:symmetry-ruler-change';
-
-interface FocusSymmetryState {
-  enabled: boolean;
-  visible: boolean;
-  mode: 'off' | 'vertical' | 'horizontal' | 'quadrant' | 'radial' | 'kaleidoscope';
-  centerX: number;
-  centerY: number;
-  angleDeg: number;
-  radialCount: number;
-}
-
-const DEFAULT_FOCUS_SYMMETRY: FocusSymmetryState = {
-  enabled: false,
-  visible: true,
-  mode: 'vertical',
-  centerX: 0.5,
-  centerY: 0.5,
-  angleDeg: 0,
-  radialCount: 6,
-};
-
-function readFocusSymmetryState(): FocusSymmetryState {
-  try {
-    if (typeof localStorage !== 'undefined') {
-      const raw = localStorage.getItem(SYMMETRY_RULER_STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw) as Partial<FocusSymmetryState>;
-        if (parsed && typeof parsed === 'object') {
-          return {
-            enabled: Boolean(parsed.enabled),
-            visible: parsed.visible !== false,
-            mode: parsed.mode || 'vertical',
-            centerX: Number.isFinite(parsed.centerX) ? Number(parsed.centerX) : 0.5,
-            centerY: Number.isFinite(parsed.centerY) ? Number(parsed.centerY) : 0.5,
-            angleDeg: Number.isFinite(parsed.angleDeg) ? Number(parsed.angleDeg) : 0,
-            radialCount: Number.isFinite(parsed.radialCount) ? Number(parsed.radialCount) : 6,
-          };
-        }
-      }
-    }
-  } catch {
-    // Ignore storage read errors
-  }
-  return { ...DEFAULT_FOCUS_SYMMETRY };
-}
 
 const FocusSymmetryQuickToggle: React.FC<{ disabled: boolean }> = React.memo(({ disabled }) => {
   const { t } = useI18n();
-  const [symmetry, setSymmetry] = useState<FocusSymmetryState>(readFocusSymmetryState);
-
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const handleChange = (ev: Event) => {
-      const detail = (ev as CustomEvent<FocusSymmetryState>).detail;
-      if (detail && typeof detail === 'object') {
-        setSymmetry({ ...DEFAULT_FOCUS_SYMMETRY, ...detail });
-      }
-    };
-    const handleStorage = () => setSymmetry(readFocusSymmetryState());
-    window.addEventListener(SYMMETRY_RULER_CHANGE_EVENT, handleChange);
-    window.addEventListener('storage', handleStorage);
-    return () => {
-      window.removeEventListener(SYMMETRY_RULER_CHANGE_EVENT, handleChange);
-      window.removeEventListener('storage', handleStorage);
-    };
-  }, []);
+  const [symmetry, updateSymmetry] = useSymmetryRulerState();
 
   const isActive = symmetry.enabled && symmetry.mode !== 'off';
 
   const handleToggle = () => {
     if (disabled) return;
-    const current = readFocusSymmetryState();
+    const current = readSymmetryRulerState();
     const nextEnabled = !(current.enabled && current.mode !== 'off');
-    const next: FocusSymmetryState = {
+    updateSymmetry({
       ...current,
       enabled: nextEnabled,
       mode: nextEnabled && current.mode === 'off' ? 'vertical' : current.mode,
-    };
-    setSymmetry(next);
-    try {
-      if (typeof localStorage !== 'undefined') {
-        localStorage.setItem(SYMMETRY_RULER_STORAGE_KEY, JSON.stringify(next));
-      }
-    } catch {
-      // Ignore storage write errors
-    }
-    if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
-      window.dispatchEvent(new CustomEvent(SYMMETRY_RULER_CHANGE_EVENT, { detail: { ...next } }));
-    }
+    });
   };
 
   return (

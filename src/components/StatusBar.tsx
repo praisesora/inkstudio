@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Contrast, Crosshair } from 'lucide-react';
+import { Contrast, Crosshair, Grid2x2 } from 'lucide-react';
 import {
   ToolType,
   BrushSettings,
@@ -17,7 +17,8 @@ import {
   formatZoomPercent,
 } from '../hooks/useCanvasNavigation';
 import { formatRotationDegrees } from '../utils/canvasUtils';
-import { toolStoreActions } from '../stores';
+import { toolStoreActions, uiStoreActions, useDocumentStore } from '../stores';
+import { getCanvasTextureLabel } from './CanvasTexturePicker';
 import { notifyOccludersDirty } from './focus/focusHudUtils';
 import { ScrubSlider, ToggleSwitch } from './ui';
 import { isImeComposing, useI18n } from '../i18n';
@@ -186,7 +187,8 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(({
   valueCheckEnabled = false,
   onToggleValueCheck,
 }) => {
-  const { t, tc } = useI18n();
+  const { t, tc, td } = useI18n();
+  const canvasTexture = useDocumentStore((s) => s.canvasTexture);
   const posTextRef = useRef<HTMLSpanElement>(null);
   const pressureBarRef = useRef<HTMLDivElement>(null);
   const pressureTextRef = useRef<HTMLSpanElement>(null);
@@ -362,9 +364,11 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(({
             latestDetail.x !== null &&
             latestDetail.y !== null &&
             latestDetail.x !== undefined &&
-            latestDetail.y !== undefined
+            latestDetail.y !== undefined &&
+            Number.isFinite(latestDetail.x) &&
+            Number.isFinite(latestDetail.y)
           ) {
-            posTextRef.current.textContent = `${latestDetail.x}, ${latestDetail.y}px`;
+            posTextRef.current.textContent = `${Math.round(latestDetail.x)}, ${Math.round(latestDetail.y)}px`;
           } else {
             posTextRef.current.textContent = '— , —';
           }
@@ -733,6 +737,34 @@ export const StatusBar: React.FC<StatusBarProps> = React.memo(({
               <span className="text-ui-disabled italic">{t('No active document')}</span>
             )}
           </div>
+        )}
+
+        {resolvedModules.canvasInfo && hasOpenDocument && (
+          <button
+            type="button"
+            data-testid="status-canvas-texture-button"
+            onClick={() => uiStoreActions.setCanvasTextureModalOpen(true)}
+            className={`px-1.5 py-0.5 rounded-ui-sm border font-ui-mono text-[10px] font-medium flex items-center gap-1 transition-colors cursor-pointer ${
+              canvasTexture
+                ? 'bg-ui-control-active border-ui-accent-border text-ui-accent hover:text-ui-primary'
+                : 'bg-ui-input border-ui-subtle text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover'
+            }`}
+            title={
+              canvasTexture
+                ? t('Canvas Texture: {name} ({strength}%) — Click to change', {
+                    name: td(getCanvasTextureLabel(canvasTexture.textureId)),
+                    strength: Math.round(canvasTexture.strength * 100),
+                  })
+                : t('Canvas Texture: None — Click to apply a canvas or paper texture')
+            }
+          >
+            <Grid2x2 className="w-3 h-3 shrink-0" />
+            <span className="max-w-[110px] truncate">
+              {canvasTexture
+                ? td(getCanvasTextureLabel(canvasTexture.textureId))
+                : t('Texture')}
+            </span>
+          </button>
         )}
 
         {resolvedModules.valueCheck && hasOpenDocument && (valueCheckEnabled || onToggleValueCheck) && (

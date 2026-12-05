@@ -15,6 +15,7 @@ interface MockCanvasDrawLog {
   ellipses: Array<{ rx: number; ry: number }>;
   arcs: Array<{ r: number }>;
   strokes: number;
+  putImageDatas: number;
 }
 
 class MiniText {
@@ -72,7 +73,13 @@ class MiniEl extends EventTarget {
   height = 440;
   attrs = new Map<string, string>();
   private _value = '';
-  mockDrawLog: MockCanvasDrawLog = { clears: 0, ellipses: [], arcs: [], strokes: 0 };
+  mockDrawLog: MockCanvasDrawLog = {
+    clears: 0,
+    ellipses: [],
+    arcs: [],
+    strokes: 0,
+    putImageDatas: 0,
+  };
   private mockCtx: Record<string, unknown> | null = null;
 
   constructor(
@@ -140,7 +147,9 @@ class MiniEl extends EventTarget {
         },
         fillRect: () => {},
         drawImage: () => {},
-        putImageData: () => {},
+        putImageData: () => {
+          log.putImageDatas += 1;
+        },
         ellipse: (_x: number, _y: number, rx: number, ry: number) => {
           log.ellipses.push({ rx, ry });
         },
@@ -389,7 +398,7 @@ describe('Brush Studio Live Preview', () => {
     vi.restoreAllMocks();
   });
 
-  it('re-renders a user-drawn stroke in real time when brush size changes', () => {
+  it('starts blank by default on open, then re-renders a user-drawn stroke in real time when brush settings change', () => {
     root = createRoot(container as unknown as HTMLElement);
     const initialBs = makeTestBrush({ size: 8, spacing: 0.12 });
 
@@ -399,14 +408,17 @@ describe('Brush Studio Live Preview', () => {
 
     const baseCanvas = byTestId(container, 'scratchpad-base-canvas')!;
     const draftCanvas = byTestId(container, 'scratchpad-draft-canvas')!;
+    const sampleBtn = byTestId(container, 'scratchpad-sample-btn');
     expect(baseCanvas).not.toBeNull();
     expect(draftCanvas).not.toBeNull();
+    expect(sampleBtn).not.toBeNull();
 
-    // Starter S-curve sample stroke rendered immediately on mount
-    expect(baseCanvas.mockDrawLog.ellipses.length).toBeGreaterThan(0);
+    // Blank by default when opening Brush Studio — no starter stroke drawn automatically
+    expect(baseCanvas.mockDrawLog.ellipses.length).toBe(0);
+    expect(baseCanvas.mockDrawLog.arcs.length).toBe(0);
+    expect(baseCanvas.mockDrawLog.strokes).toBe(0);
 
-    // Draw a custom stroke on the scratchpad
-    baseCanvas.mockDrawLog.ellipses.length = 0;
+    // Draw a custom stroke on the blank scratchpad
     act(() => {
       draftCanvas.dispatchEvent(
         makePointerEvent('pointerdown', { pointerId: 1, clientX: 80, clientY: 200, pressure: 0.8 })
@@ -509,27 +521,84 @@ describe('Brush Studio Live Preview', () => {
     expect(useToolStore.getState().brushSettings.size).toBe(72);
   });
 
-  it('dispatches recorded strokes to DX12 renderNativeScratchpadPreview when native canvas is active', async () => {
+  it('stays blank on native mount until the user draws, then streams live DX12 updates during continuous slider drags', async () => {
     vi.spyOn(nativeBridge, 'isNativeCanvasActive').mockReturnValue(true);
-    const nativeSpy = vi
-      .spyOn(nativeBridge, 'renderNativeScratchpadPreview')
-      .mockResolvedValue(null);
+    const origImageData = (globalThis as Record<string, unknown>).ImageData;
+    class FakeImageData {
+      constructor(
+        public data: Uint8ClampedArray,
+        public width: number,
+        public height: number
+      ) {}
+    }
+    (globalThis as Record<string, unknown>).ImageData = FakeImageData;
 
-    root = createRoot(container as unknown as HTMLElement);
-    await act(async () => {
-      root!.render(<BrushStudioScratchpad brushSettings={makeTestBrush({ size: 16 })} />);
-    });
-    expect(nativeSpy).toHaveBeenCalledTimes(1);
-    expect(nativeSpy.mock.calls[0][1].size).toBe(16);
-    expect(nativeSpy.mock.calls[0][4].length).toBe(1);
+    try {
+      const pendingResolvers: Array<(val: nativeBridge.NativeFlattenedImage | null) => void> = [];
+      const nativeSpy = vi
+        .spyOn(nativeBridge, 'renderNativeScratchpadPreview')
+        .mockImplementation(
+          () =>
+            new Promise((resolve) => {
+              pendingResolvers.push(resolve);
+            })
+        );
 
-    // Editing brush size immediately triggers a fresh DX12 preview render on the same stroke
-    await act(async () => {
-      root!.render(<BrushStudioScratchpad brushSettings={makeTestBrush({ size: 42 })} />);
-    });
-    expect(nativeSpy.mock.calls.length).toBeGreaterThanOrEqual(2);
-    const lastCall = nativeSpy.mock.calls[nativeSpy.mock.calls.length - 1];
-    expect(lastCall[1].size).toBe(42);
-    expect(lastCall[4].length).toBe(1);
+      root = createRoot(container as unknown as HTMLElement);
+      await act(async () => {
+        root!.render(<BrushStudioScratchpad brushSettings={makeTestBrush({ size: 16 })} />);
+      });
+
+      // Blank by default — must not dispatch any native scratchpad preview until user draws
+      expect(nativeSpy).toHaveBeenCalledTimes(0);
+
+      const baseCanvas = byTestId(container, 'scratchpad-base-canvas')!;
+      const draftCanvas = byTestId(container, 'scratchpad-draft-canvas')!;
+
+      // User draws a stroke on the blank scratchpad
+      await act(async () => {
+        draftCanvas.dispatchEvent(
+          makePointerEvent('pointerdown', { pointerId: 7, clientX: 60, clientY: 180, pressure: 0.8 })
+        );
+        draftCanvas.dispatchEvent(
+          makePointerEvent('pointermove', { pointerId: 7, clientX: 260, clientY: 200, pressure: 0.8 })
+        );
+        draftCanvas.dispatchEvent(
+          makePointerEvent('pointerup', { pointerId: 7, clientX: 260, clientY: 200, pressure: 0.8 })
+        );
+      });
+
+      expect(nativeSpy).toHaveBeenCalledTimes(1);
+      expect(nativeSpy.mock.calls[0][1].size).toBe(16);
+      expect(nativeSpy.mock.calls[0][4].length).toBe(1);
+
+      // Simulate rapid slider drag ticks while the first DX12 render is still in flight
+      await act(async () => {
+        root!.render(<BrushStudioScratchpad brushSettings={makeTestBrush({ size: 24 })} />);
+        root!.render(<BrushStudioScratchpad brushSettings={makeTestBrush({ size: 32 })} />);
+        root!.render(<BrushStudioScratchpad brushSettings={makeTestBrush({ size: 42 })} />);
+      });
+
+      // First render completes while slider already moved ahead — must STILL paint in real time (not drop!)
+      const dummyFrame = (): nativeBridge.NativeFlattenedImage => ({
+        rgba: new Uint8ClampedArray(560 * 440 * 4),
+        width: 560,
+        height: 440,
+      });
+      await act(async () => {
+        pendingResolvers.shift()?.(dummyFrame());
+      });
+      expect(baseCanvas.mockDrawLog.putImageDatas).toBe(1);
+
+      // Coalesced latest slider value (size=42) must immediately dispatch and paint
+      expect(nativeSpy).toHaveBeenCalledTimes(2);
+      expect(nativeSpy.mock.calls[1][1].size).toBe(42);
+      await act(async () => {
+        pendingResolvers.shift()?.(dummyFrame());
+      });
+      expect(baseCanvas.mockDrawLog.putImageDatas).toBe(2);
+    } finally {
+      (globalThis as Record<string, unknown>).ImageData = origImageData;
+    }
   });
 });

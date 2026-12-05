@@ -3,6 +3,7 @@ import type {
   BrushSettings,
   CanvasColorMode,
   CanvasDimensions,
+  CanvasTextureSettings,
   ExpressionColor,
   HistoryItemMeta,
   LayerColorLabel,
@@ -214,6 +215,7 @@ export interface NativeCompositorDisplayConfig {
   showPixelGrid: boolean;
   onionSkinFrames: NativeOnionSkinFrame[];
   celVisibilityOverrides: Record<string, boolean>;
+  autoCreateCelForFrame?: number | null;
   layerStackCaching: boolean;
 }
 
@@ -377,6 +379,7 @@ export interface NativeDocumentMetaSnapshot {
   straightRuler?: unknown;
   animationTimeline?: unknown;
   timelapse?: unknown;
+  canvasTexture?: CanvasTextureSettings | null;
 }
 
 export interface NativeOpenDocumentResult {
@@ -474,6 +477,13 @@ export interface NativeStrokeCommittedEvent {
   points: NativeCommittedStrokePoint[];
 }
 
+export interface NativeAutoCreatedCelEvent {
+  docId: string;
+  frameIndex: number;
+  layer: NativeLayerNodeMeta;
+  insertIndex: number;
+}
+
 export interface NativeTimelapseCaptureResult {
   width: number;
   height: number;
@@ -493,6 +503,7 @@ const EVENT_HISTORY = 'native-engine://history';
 const EVENT_THUMBNAILS = 'native-engine://thumbnails';
 const EVENT_STROKE_COMMITTED = 'native-engine://stroke-committed';
 const EVENT_SELECTION_CHANGED = 'native-engine://selection-changed';
+const EVENT_AUTO_CREATED_CEL = 'native-engine://auto-created-cel';
 const EVENT_VIEWPORT_INVALIDATED = 'native-engine://viewport-invalidated';
 const EVENT_DEVICE_RECOVERED = 'native-engine://device-recovered';
 
@@ -929,12 +940,24 @@ export async function initNativeEngineBridge(): Promise<boolean> {
       setCachedNativeActive(resolved);
       return resolved;
     } catch {
+      initPromise = null;
       setCachedNativeActive(false);
       return false;
     }
   })();
 
   return initPromise;
+}
+
+/**
+ * Ensures the native bridge readiness check has completed on Tauri desktop runtimes before
+ * issuing critical document-lifecycle IPCs (e.g. cold-launch `createNativeDocument`).
+ * Resolves immediately to `false` outside Tauri desktop runtimes (web / Vitest).
+ */
+async function ensureNativeBridgeActive(): Promise<boolean> {
+  if (!isTauriDesktopRuntime()) return false;
+  if (cachedNativeActive) return true;
+  return initNativeEngineBridge();
 }
 
 /**
@@ -2064,8 +2087,13 @@ export async function createNativeDocument(params: {
   colorMode?: CanvasColorMode;
   backgroundHex?: string;
   defaultToneFrequency?: number;
+  canvasTexture?: CanvasTextureSettings | null;
 }): Promise<NativeDocumentMetaSnapshot | null> {
-  if (!cachedNativeActive || !isTauriDesktopRuntime() || !params || typeof params !== 'object') {
+  if (!params || typeof params !== 'object') {
+    return null;
+  }
+  const active = await ensureNativeBridgeActive();
+  if (!active) {
     return null;
   }
   try {
@@ -2093,7 +2121,7 @@ export async function createNativeDocument(params: {
       'native_engine_create_document',
       {
         docId: typeof params.docId === 'string' && params.docId ? params.docId : `doc-${Date.now()}`,
-        name: typeof params.name === 'string' && params.name ? params.name : 'Untitled*',
+        name: typeof params.name === 'string' && params.name ? params.name : 'Untitled',
         dimensions: safeDims,
         colorMode: params.colorMode ?? 'color',
         backgroundHex:
@@ -2105,6 +2133,7 @@ export async function createNativeDocument(params: {
           Number.isFinite(params.defaultToneFrequency)
             ? params.defaultToneFrequency
             : 60,
+        canvasTexture: params.canvasTexture ?? null,
       }
     );
     if (!snap || typeof snap !== 'object') return null;
@@ -2170,7 +2199,7 @@ export async function saveNativeInkDocumentWithDialog(
 export async function switchNativeDocument(
   docId: string
 ): Promise<NativeDocumentMetaSnapshot | null> {
-  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  if (!(await ensureNativeBridgeActive())) return null;
   try {
     return await invokeNative<NativeDocumentMetaSnapshot>('native_engine_switch_document', {
       docId,
@@ -2192,7 +2221,7 @@ export async function closeNativeDocument(docId: string): Promise<boolean> {
 export async function getNativeDocumentState(
   docId?: string
 ): Promise<NativeDocumentMetaSnapshot | null> {
-  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  if (!(await ensureNativeBridgeActive())) return null;
   try {
     return await invokeNative<NativeDocumentMetaSnapshot | null>(
       'native_engine_get_document_state',
@@ -2213,7 +2242,7 @@ export async function addNativeLayer(
   insertIndex?: number,
   recordHistory: boolean = true
 ): Promise<NativeDocumentMetaSnapshot | null> {
-  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  if (!(await ensureNativeBridgeActive())) return null;
   return invokeNative<NativeDocumentMetaSnapshot>('native_engine_add_layer', {
     docId,
     layer: toNativeLayerNodeMeta(layer),
@@ -2227,7 +2256,7 @@ export async function deleteNativeLayer(
   layerId: string,
   recordHistory: boolean = true
 ): Promise<NativeDocumentMetaSnapshot | null> {
-  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  if (!(await ensureNativeBridgeActive())) return null;
   return invokeNative<NativeDocumentMetaSnapshot>('native_engine_delete_layer', {
     docId,
     layerId,
@@ -2241,7 +2270,7 @@ export async function duplicateNativeLayer(
   newLayerId: string,
   recordHistory: boolean = true
 ): Promise<NativeDocumentMetaSnapshot | null> {
-  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  if (!(await ensureNativeBridgeActive())) return null;
   return invokeNative<NativeDocumentMetaSnapshot>('native_engine_duplicate_layer', {
     docId,
     sourceLayerId,
@@ -2256,7 +2285,7 @@ export async function reorderNativeLayers(
   parentOverrides?: Record<string, string | null>,
   recordHistory: boolean = true
 ): Promise<NativeDocumentMetaSnapshot | null> {
-  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  if (!(await ensureNativeBridgeActive())) return null;
   return invokeNative<NativeDocumentMetaSnapshot>('native_engine_reorder_layers', {
     docId,
     orderedIds,
@@ -2270,7 +2299,7 @@ export async function updateNativeLayer(
   layerId: string,
   patch: NativeLayerPropsPatch
 ): Promise<NativeDocumentMetaSnapshot | null> {
-  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  if (!(await ensureNativeBridgeActive())) return null;
   return invokeNative<NativeDocumentMetaSnapshot>('native_engine_update_layer', {
     docId,
     layerId,
@@ -2284,7 +2313,7 @@ export async function syncNativeLayers(
   activeLayerId?: string | null,
   options?: { recordHistory?: boolean; historyLabel?: string }
 ): Promise<NativeDocumentMetaSnapshot | null> {
-  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  if (!(await ensureNativeBridgeActive())) return null;
   return invokeNative<NativeDocumentMetaSnapshot>('native_engine_sync_layers', {
     docId,
     layers: layers.map(toNativeLayerNodeMeta),
@@ -2303,6 +2332,36 @@ export function setNativeActiveLayer(
     docId,
     layerId: layerId ?? null,
   });
+}
+
+export async function setNativeCanvasTexture(
+  docId: string,
+  canvasTexture: CanvasTextureSettings | null,
+  recordHistory: boolean = true,
+  options?: { hasBeforeOverride?: boolean; beforeCanvasTexture?: CanvasTextureSettings | null }
+): Promise<NativeDocumentMetaSnapshot | null> {
+  if (!docId || !isTauriDesktopRuntime()) return null;
+  const active = await ensureNativeBridgeActive();
+  if (!active) return null;
+  try {
+    const snap = await invokeNative<NativeDocumentMetaSnapshot | null | undefined>(
+      'native_engine_set_canvas_texture',
+      {
+        docId,
+        canvasTexture: canvasTexture ?? null,
+        recordHistory,
+        hasBeforeOverride: Boolean(options?.hasBeforeOverride),
+        beforeCanvasTexture: options?.beforeCanvasTexture ?? null,
+      }
+    );
+    if (!snap || typeof snap !== 'object') return null;
+    return {
+      ...snap,
+      layers: Array.isArray(snap.layers) ? snap.layers : [],
+    };
+  } catch {
+    return null;
+  }
 }
 
 export async function syncNativeDocumentMeta(
@@ -2695,6 +2754,12 @@ export function subscribeNativeStrokeCommitted(
   cb: (ev: NativeStrokeCommittedEvent) => void
 ): () => void {
   return subscribeTauriEvent<NativeStrokeCommittedEvent>(EVENT_STROKE_COMMITTED, cb);
+}
+
+export function subscribeNativeAutoCreatedCel(
+  cb: (ev: NativeAutoCreatedCelEvent) => void
+): () => void {
+  return subscribeTauriEvent<NativeAutoCreatedCelEvent>(EVENT_AUTO_CREATED_CEL, cb);
 }
 
 export function subscribeNativeViewportInvalidated(cb: () => void): () => void {

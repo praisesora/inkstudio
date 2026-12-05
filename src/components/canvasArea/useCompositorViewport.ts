@@ -8,7 +8,7 @@ import {
 } from '../../types/editor';
 import { CanvasNavigationHandle } from '../../hooks/useCanvasNavigation';
 import { computeTipStampDimensions } from '../../utils/brushMath';
-import { getOnionSkinFrames } from '../../utils/animationEngine';
+import { buildCelVisibilityOverrides, getOnionSkinFrames } from '../../utils/animationEngine';
 import {
   RuntimePerformanceConfig,
   performanceManager,
@@ -19,9 +19,10 @@ import {
   getNativeDiagnostics,
   parseCssColorToRgba,
   setNativeDisplayConfig,
+  subscribeNativeDeviceRecovered,
   subscribeNativeDiagnostics,
 } from '../../utils/nativeEngineBridge';
-import { useUiStore } from '../../stores';
+import { useDocumentStore, useUiStore } from '../../stores';
 import {
   computeEffectiveCursorAngleDeg,
   CursorConfig,
@@ -92,6 +93,7 @@ export function useCompositorViewport({
   cursorConfigRef,
   lastPointerPosRef,
   navigation,
+  layers,
   animationTimeline,
   livePan,
   liveZoom,
@@ -115,6 +117,7 @@ export function useCompositorViewport({
   }, []);
 
   const appearance = useUiStore((s) => s.appSettings.appearance);
+  const activeDocumentId = useDocumentStore((s) => s.activeDocumentId);
 
   // Track latest native DX12 diagnostics for PerformanceSettingsTab & InfoPanel telemetry
   const latestDiagRef = useRef<NativeEngineDiagnostics | null>(null);
@@ -159,10 +162,14 @@ export function useCompositorViewport({
     };
   }, []);
 
+  const validLayerIds = useMemo(() => new Set(layers.map((l) => l.id)), [layers]);
+
   // Compute native onion skin frames & animation cel visibility overrides
   const nativeOnionSkinFrames = useMemo(() => {
-    if (!animationTimeline || !animationTimeline.onionSkin?.enabled) return [];
-    return getOnionSkinFrames(animationTimeline).map((f) => {
+    if (!animationTimeline || !animationTimeline.onionSkin?.enabled || animationTimeline.isPlaying) {
+      return [];
+    }
+    return getOnionSkinFrames(animationTimeline, validLayerIds).map((f) => {
       const [r, g, b] = parseCssColorToRgba(f.tint, [0.0, 0.74, 0.83, 1.0]);
       return {
         layerId: f.layerId,
@@ -170,20 +177,26 @@ export function useCompositorViewport({
         opacity: f.opacity,
       };
     });
-  }, [animationTimeline]);
+  }, [animationTimeline, validLayerIds]);
 
   const celVisibilityOverrides = useMemo<Record<string, boolean>>(() => {
     if (!animationTimeline) return {};
-    const currentCelId = animationTimeline.cels[animationTimeline.currentFrame];
-    const overrides: Record<string, boolean> = {};
-    for (const celId of Object.values(animationTimeline.cels)) {
-      overrides[celId] = celId === currentCelId;
-    }
-    return overrides;
-  }, [animationTimeline]);
+    return buildCelVisibilityOverrides(
+      animationTimeline,
+      animationTimeline.currentFrame,
+      validLayerIds
+    );
+  }, [animationTimeline, validLayerIds]);
 
-  // Push complete display configuration to Rust DX12 WGSL compositor whenever display state changes
-  useEffect(() => {
+  const autoCreateCelForFrame = useMemo<number | null>(() => {
+    if (!animationTimeline || animationTimeline.isPlaying) return null;
+    const currentCelId = animationTimeline.cels[animationTimeline.currentFrame];
+    if (currentCelId && validLayerIds.has(currentCelId)) return null;
+    return animationTimeline.currentFrame;
+  }, [animationTimeline, validLayerIds]);
+
+  const pushDisplayConfigRef = useRef<() => void>(() => {});
+  pushDisplayConfigRef.current = () => {
     if (!nativeCanvasActive) return;
     const matteColor = readCanvasMatteRgba();
     void setNativeDisplayConfig({
@@ -199,20 +212,36 @@ export function useCompositorViewport({
       showPixelGrid: true,
       onionSkinFrames: nativeOnionSkinFrames,
       celVisibilityOverrides,
+      autoCreateCelForFrame,
       layerStackCaching: perfConfig.layerStackCaching,
     });
+  };
+
+  // Push complete display configuration to Rust DX12 WGSL compositor whenever display state changes
+  useEffect(() => {
+    pushDisplayConfigRef.current();
   }, [
     nativeCanvasActive,
+    activeDocumentId,
     showCheckerboard,
     softProofSettings,
     valueCheckEnabled,
     nativeOnionSkinFrames,
     celVisibilityOverrides,
+    autoCreateCelForFrame,
     perfConfig.layerStackCaching,
     appearance,
     dimensions.width,
     dimensions.height,
   ]);
+
+  // Re-push display configuration after DX12 DeviceRecovered
+  useEffect(() => {
+    if (!nativeCanvasActive) return;
+    return subscribeNativeDeviceRecovered(() => {
+      pushDisplayConfigRef.current();
+    });
+  }, [nativeCanvasActive]);
 
   const renderParamsRef = useRef({
     pan: livePan,

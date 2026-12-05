@@ -11,7 +11,6 @@ import { SubViewPanel } from '../../components/SubViewPanel';
 import {
   BoardCardGeometry,
   SubViewTransform,
-  applyStudyFilterToImageData,
   boardPointToCardLocal,
   boardPointToStagePoint,
   cardLocalToBoardPoint,
@@ -382,7 +381,7 @@ function installMiniDom(sampleColor: [number, number, number, number] = [230, 90
   };
 }
 
-describe('Sub View 2.0 PureRef Board Engine & Study Filters', () => {
+describe('Sub View 2.0 PureRef Board Engine', () => {
   it('round-trips board <-> stage and board <-> card local coordinates under rotation, zoom, pan, and flipX', () => {
     const transforms: SubViewTransform[] = [
       { zoom: 1, pan: { x: 0, y: 0 }, rotation: 0, flipX: false },
@@ -522,41 +521,6 @@ describe('Sub View 2.0 PureRef Board Engine & Study Filters', () => {
     expect(centerInStage.y).toBeCloseTo(100, 2);
   });
 
-  it('applies perceptual B/W grayscale and 2-value Notan / 3-value shape study posterization accurately', () => {
-    // Pixels: dark blue (0,0,120), bright yellow (250,240,20), mid gray (128,128,128)
-    const buf = new Uint8ClampedArray([
-      0, 0, 120, 255,
-      250, 240, 20, 255,
-      128, 128, 128, 255,
-    ]);
-    const grayImg = { data: new Uint8ClampedArray(buf), width: 3, height: 1 };
-    applyStudyFilterToImageData(grayImg, {
-      grayscale: true,
-      valueSteps: 0,
-      notanThreshold: 128,
-      brightness: 0,
-      contrast: 0,
-    });
-    // Each pixel is neutral gray (R===G===B) and bright yellow is much brighter than dark blue
-    expect(grayImg.data[0]).toBe(grayImg.data[1]);
-    expect(grayImg.data[1]).toBe(grayImg.data[2]);
-    expect(grayImg.data[4]).toBe(grayImg.data[5]);
-    expect(grayImg.data[4]).toBeGreaterThan(grayImg.data[0] + 150);
-
-    // 2-Value Notan study splits dark blue to black (16) and bright yellow to white (248)
-    const notanImg = { data: new Uint8ClampedArray(buf), width: 3, height: 1 };
-    applyStudyFilterToImageData(notanImg, {
-      grayscale: true,
-      valueSteps: 2,
-      notanThreshold: 140,
-      brightness: 0,
-      contrast: 0,
-    });
-    expect(notanImg.data[0]).toBe(16);
-    expect(notanImg.data[4]).toBe(248);
-    expect(notanImg.data[8]).toBe(16);
-  });
-
   it('extracts dominant distinct colors sorted by perceptual luminance', () => {
     const dom = installMiniDom([40, 120, 210, 255]);
     try {
@@ -574,7 +538,7 @@ describe('Sub View 2.0 PureRef Board Engine & Study Filters', () => {
   });
 });
 
-describe('SubViewPanel (References 2.0) PureRef UI, B/W Study Overlay & Persistence', () => {
+describe('SubViewPanel (References 2.0) PureRef UI & Persistence', () => {
   const prevStorage = (globalThis as unknown as Record<string, unknown>).localStorage;
 
   beforeEach(() => {
@@ -599,7 +563,7 @@ describe('SubViewPanel (References 2.0) PureRef UI, B/W Study Overlay & Persiste
     }
   });
 
-  it('defaults to PureRef Board mode, rotates & flips the board, and manipulates per-card B/W, flip, lock, duplicate, and arrange', () => {
+  it('defaults to PureRef Board mode, omits removed B/W & study filter UI, rotates & flips the board, and manipulates card flip, lock, duplicate, and arrange', () => {
     const dom = installMiniDom([230, 90, 40, 255]); // #e65a28
     let root: Root | null = null;
 
@@ -629,56 +593,18 @@ describe('SubViewPanel (References 2.0) PureRef UI, B/W Study Overlay & Persiste
       expect(useSubViewStore.getState().boardTransform.rotation).toBe(15);
       expect(useSubViewStore.getState().boardTransform.flipX).toBe(true);
 
-      // Floating B/W study controls right on top of the reference
-      expect(dom.container.findByAttr('data-testid', 'subview-study-overlay')).not.toBeNull();
-      act(() => {
-        dom.container
-          .findByAttr('data-testid', 'subview-bw-toggle')!
-          .dispatchEvent(new Event('click', { bubbles: true }));
-      });
-      expect(useSubViewStore.getState().studyFilter.grayscale).toBe(true);
+      // Verify B/W & study filter overlay controls are completely removed
+      expect(dom.container.findByAttr('data-testid', 'subview-study-overlay')).toBeNull();
+      expect(dom.container.findByAttr('data-testid', 'subview-bw-toggle')).toBeNull();
+      expect(dom.container.findByAttr('data-testid', 'subview-split-bw-toggle')).toBeNull();
+      expect(dom.container.findByAttr('data-testid', 'subview-value-steps')).toBeNull();
+      expect(dom.container.findByAttr('data-testid', 'subview-squint-toggle')).toBeNull();
+      expect(dom.container.findByAttr('data-testid', 'subview-grid-toggle')).toBeNull();
+      expect(dom.container.findByAttr('data-testid', 'subview-tone-toggle')).toBeNull();
+      expect(dom.container.findByAttr('data-testid', 'subview-card-bw-toggle')).toBeNull();
 
-      // Cycle value study steps (2V Notan -> 3V -> 5V)
+      // Per-card Flip H, Lock, and Duplicate
       act(() => {
-        dom.container
-          .findByAttr('data-testid', 'subview-value-steps')!
-          .dispatchEvent(new Event('click', { bubbles: true }));
-      });
-      expect(useSubViewStore.getState().studyFilter.valueSteps).toBe(2);
-
-      // Toggle Squint Blur & Proportional Grid
-      act(() => {
-        dom.container
-          .findByAttr('data-testid', 'subview-squint-toggle')!
-          .dispatchEvent(new Event('click', { bubbles: true }));
-        dom.container
-          .findByAttr('data-testid', 'subview-grid-toggle')!
-          .dispatchEvent(new Event('click', { bubbles: true }));
-      });
-      expect(useSubViewStore.getState().studyFilter.squintBlur).toBe(true);
-      expect(useSubViewStore.getState().studyFilter.gridMode).toBe('thirds');
-
-      // Toggle Split Color | B/W compare curtain
-      act(() => {
-        dom.container
-          .findByAttr('data-testid', 'subview-split-bw-toggle')!
-          .dispatchEvent(new Event('click', { bubbles: true }));
-      });
-      expect(useSubViewStore.getState().studyFilter.splitBw).toBe(true);
-      expect(dom.container.findByAttr('data-testid', 'subview-split-handle')).not.toBeNull();
-
-      // Turn split off to access per-card PureRef toolbar
-      act(() => {
-        dom.container
-          .findByAttr('data-testid', 'subview-split-bw-toggle')!
-          .dispatchEvent(new Event('click', { bubbles: true }));
-      });
-
-      // Per-card B/W, Flip H, Lock, and Duplicate
-      act(() => {
-        dom.container
-          .findByAttr('data-testid', 'subview-card-bw-toggle')!
-          .dispatchEvent(new Event('click', { bubbles: true }));
         dom.container
           .findByAttr('data-testid', 'subview-card-flip-h')!
           .dispatchEvent(new Event('click', { bubbles: true }));
@@ -687,7 +613,6 @@ describe('SubViewPanel (References 2.0) PureRef UI, B/W Study Overlay & Persiste
           .dispatchEvent(new Event('click', { bubbles: true }));
       });
       const cardB = useSubViewStore.getState().items.find((i) => i.id === 'ref-b')!;
-      expect(cardB.grayscale).toBe(true);
       expect(cardB.boardFlipX).toBe(true);
       expect(cardB.locked).toBe(true);
 
@@ -725,16 +650,19 @@ describe('SubViewPanel (References 2.0) PureRef UI, B/W Study Overlay & Persiste
       });
       expect(useToolStore.getState().primaryColor).toBe('#e65a28');
 
-      // Reload persistence of v2 PureRef board state & study filter
+      // Reload persistence of v2 PureRef board state (and legacy filter fields are safely ignored)
       expect(localStorage.getItem(SUB_VIEW_STORAGE_KEY)).toBeTruthy();
+      const rawPersisted = JSON.parse(localStorage.getItem(SUB_VIEW_STORAGE_KEY)!);
+      rawPersisted.studyFilter = { grayscale: true, valueSteps: 2, squintBlur: true };
+      rawPersisted.items[0].grayscale = true;
+      localStorage.setItem(SUB_VIEW_STORAGE_KEY, JSON.stringify(rawPersisted));
+
       act(() => {
         useSubViewStore.reset();
       });
       expect(useSubViewStore.getState().items.length).toBe(3);
       expect(useSubViewStore.getState().viewMode).toBe('board');
-      expect(useSubViewStore.getState().studyFilter.squintBlur).toBe(true);
-      expect(useSubViewStore.getState().studyFilter.gridMode).toBe('thirds');
-      expect(useSubViewStore.getState().items.find((i) => i.id === 'ref-b')?.grayscale).toBe(true);
+      expect('studyFilter' in useSubViewStore.getState()).toBe(false);
     } finally {
       if (root) {
         act(() => {

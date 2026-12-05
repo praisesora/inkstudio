@@ -4,11 +4,14 @@
 //! Operates directly on populated sparse tiles without allocating full-resolution canvases
 //! when rendering downscaled thumbnails or previews.
 
+use crate::brush::procedural_tips::generate_builtin_paper_texture;
 use crate::compositor::lut::{
     build_adjustment_lut_rgba8, evaluate_color_balance_pixel, parse_adjustment_data,
     ParsedAdjustment,
 };
-use crate::document::{BlendMode, Document, LayerNode, LayerNodeMeta, LayerType};
+use crate::document::{
+    BlendMode, CanvasTextureConfig, Document, LayerNode, LayerNodeMeta, LayerType,
+};
 use crate::memory::ScratchBackend;
 use crate::tiles::{
     parse_hex_rgba8, RectI32, TileCoord, TileData, TileFormat, TileStorage, BYTES_32BIT,
@@ -16,7 +19,131 @@ use crate::tiles::{
 };
 use half::f16;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
+
+/// Cached CPU 1-channel heightfields (`[0..255]`) for built-in canvas/paper surface textures.
+static CPU_CANVAS_TEX_CACHE: LazyLock<Mutex<HashMap<String, Arc<(u32, u32, Vec<u8>)>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn get_cpu_canvas_heightfield(texture_id: &str) -> Option<Arc<(u32, u32, Vec<u8>)>> {
+    let key = texture_id.trim();
+    if key.is_empty() || key.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    if let Ok(guard) = CPU_CANVAS_TEX_CACHE.lock() {
+        if let Some(hit) = guard.get(key) {
+            return Some(Arc::clone(hit));
+        }
+    }
+    let (w, h, rgba) = generate_builtin_paper_texture(key)?;
+    let heights: Vec<u8> = rgba.chunks_exact(4).map(|px| px[0]).collect();
+    let arc = Arc::new((w, h, heights));
+    if let Ok(mut guard) = CPU_CANVAS_TEX_CACHE.lock() {
+        guard.insert(key.to_string(), Arc::clone(&arc));
+    }
+    Some(arc)
+}
+
+#[inline]
+fn sample_height_bilinear(w: u32, h: u32, data: &[u8], u: f32, v: f32) -> f32 {
+    let wf = w as f32;
+    let hf = h as f32;
+    let fx = u.rem_euclid(1.0) * wf;
+    let fy = v.rem_euclid(1.0) * hf;
+    let x0 = (fx.floor() as usize) % (w as usize);
+    let y0 = (fy.floor() as usize) % (h as usize);
+    let x1 = (x0 + 1) % (w as usize);
+    let y1 = (y0 + 1) % (h as usize);
+    let tx = fx - fx.floor();
+    let ty = fy - fy.floor();
+    let row0 = y0 * (w as usize);
+    let row1 = y1 * (w as usize);
+    let h00 = data[row0 + x0] as f32 / 255.0;
+    let h10 = data[row0 + x1] as f32 / 255.0;
+    let h01 = data[row1 + x0] as f32 / 255.0;
+    let h11 = data[row1 + x1] as f32 / 255.0;
+    let top = h00 + (h10 - h00) * tx;
+    let bot = h01 + (h11 - h01) * tx;
+    top + (bot - top) * ty
+}
+
+/// Applies the document's non-destructive canvas/paper surface texture overlay in-place over
+/// a straight-alpha RGBA8 buffer, matching `VIEWPORT_PRESENT_WGSL::apply_canvas_texture_overlay`.
+pub fn apply_canvas_texture_overlay_rgba8(
+    rgba: &mut [u8],
+    out_w: u32,
+    out_h: u32,
+    doc_w: u32,
+    doc_h: u32,
+    cfg: Option<&CanvasTextureConfig>,
+) {
+    let Some(cfg) = cfg else {
+        return;
+    };
+    let strength = cfg.strength.clamp(0.0, 1.0);
+    if strength <= 0.0005 || out_w == 0 || out_h == 0 || doc_w == 0 || doc_h == 0 {
+        return;
+    }
+    let Some(field) = get_cpu_canvas_heightfield(&cfg.texture_id) else {
+        return;
+    };
+    let (tw, th, ref heights) = *field;
+    if tw == 0 || th == 0 {
+        return;
+    }
+
+    let scale = cfg.scale.clamp(0.25, 4.0);
+    let tile_span = 512.0 * scale;
+    let step_x = doc_w as f32 / out_w as f32;
+    let step_y = doc_h as f32 / out_h as f32;
+    let scale_px = (out_w as f32 / doc_w as f32)
+        .min(out_h as f32 / doc_h as f32)
+        .max(0.01);
+    let texels_per_px = (tw as f32 / tile_span) / scale_px;
+    let lod = texels_per_px.max(1.0).log2().clamp(0.0, 8.0);
+    let eps = lod.exp2() / (tw as f32);
+    let lod_damp = 1.0 / (1.0 + lod * 0.30);
+
+    for py in 0..out_h {
+        let doc_y = (py as f32 + 0.5) * step_y;
+        let v = doc_y / tile_span;
+        let row_off = (py as usize) * (out_w as usize) * 4;
+        for px in 0..out_w {
+            let off = row_off + (px as usize) * 4;
+            if rgba[off + 3] == 0 {
+                continue;
+            }
+            let doc_x = (px as f32 + 0.5) * step_x;
+            let u = doc_x / tile_span;
+
+            let h_val = sample_height_bilinear(tw, th, heights, u, v);
+            let h_r = sample_height_bilinear(tw, th, heights, u + eps, v);
+            let h_d = sample_height_bilinear(tw, th, heights, u, v + eps);
+            let slope = -((h_r - h_val) + (h_d - h_val)) * 0.70710678;
+            let bump = (slope * 2.8 * lod_damp).clamp(-1.0, 1.0);
+
+            let ov_tex = (0.5 + (h_val - 0.5) * 0.34 + bump * 0.24).clamp(0.0, 1.0);
+            let valley = (1.0 - h_val).clamp(0.0, 1.0);
+            let ao_shade = (1.0 - strength * (0.20 * valley + 0.14 * (-bump).max(0.0))).clamp(0.45, 1.0);
+            let lit = bump.max(0.0) * (0.35 + 0.65 * h_val);
+            let sheen_k = strength * 0.08 * lit;
+            let ov_mix = strength * 0.55;
+
+            for c in 0..3 {
+                let rgb = rgba[off + c] as f32 / 255.0;
+                let ov = if rgb < 0.5 {
+                    2.0 * rgb * ov_tex
+                } else {
+                    1.0 - 2.0 * (1.0 - rgb) * (1.0 - ov_tex)
+                };
+                let mut out_c = rgb + (ov - rgb) * ov_mix;
+                out_c *= ao_shade;
+                out_c += (1.0 - out_c) * sheen_k;
+                rgba[off + c] = (out_c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            }
+        }
+    }
+}
 
 #[inline]
 fn blend_channel(mode: BlendMode, cb: f32, cs: f32) -> f32 {
@@ -534,6 +661,17 @@ pub fn composite_document_downscaled_rgba(
         }
 
         blend_rgba8_over(&mut canvas, &layer_rgba, eff_opacity, layer.meta.blend_mode);
+    }
+
+    if doc.canvas_texture.is_some() {
+        apply_canvas_texture_overlay_rgba8(
+            &mut canvas,
+            out_w,
+            out_h,
+            doc.dimensions.width,
+            doc.dimensions.height,
+            doc.canvas_texture.as_ref(),
+        );
     }
 
     Ok((out_w, out_h, canvas))

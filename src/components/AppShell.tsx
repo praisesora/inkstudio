@@ -60,7 +60,9 @@ import { DockWorkspace } from './DockWorkspace';
 import { WorkspaceCommandHandlers } from './CommandBar';
 import { CollabRoomOverlay, CollabRoomOverlayProps } from './CollabRoomOverlay';
 import { AppearanceStudioDrawer } from './AppearanceStudioDrawer';
+import { SearchCommandsPanel } from './SearchCommandsPanel';
 import { ToolOptionsBar } from './ToolOptionsBar';
+import { resolveCompactCommandShortcut } from '../utils/searchCommands';
 import { useI18n } from '../i18n';
 
 /**
@@ -105,6 +107,7 @@ interface CanvasAreaContainerProps {
   onUndo?: () => void;
   onRedo?: () => void;
   onFlipHorizontal?: () => void;
+  onResetZoom?: () => void;
   isHovering: boolean;
   cursorPos: { x: number; y: number } | null;
   onPointerDown: (e: React.PointerEvent<HTMLElement>, coalescedEvents?: PointerEvent[]) => void;
@@ -284,6 +287,7 @@ const CanvasAreaContainer: React.FC<CanvasAreaContainerProps> = React.memo((prop
       onUndo={props.onUndo}
       onRedo={props.onRedo}
       onFlipHorizontal={props.onFlipHorizontal}
+      onResetZoom={props.onResetZoom}
       isHovering={props.isHovering}
       cursorPos={props.cursorPos}
       onPointerDown={props.onPointerDown}
@@ -659,6 +663,20 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
     const showCheckerboard = useUiStore((s) => s.appSettings.showCheckerboard);
     const userName = useUiStore((s) => s.appSettings.userName);
     const isAppearanceStudioOpen = useUiStore((s) => s.isAppearanceStudioOpen);
+    const isSearchCommandsOpen = useUiStore((s) => s.isSearchCommandsOpen);
+    const searchCommandsShortcutOverride = useUiStore(
+      (s) => s.appSettings.shortcuts['app.searchCommands']
+    );
+    const searchCommandsShortcut = useMemo(
+      () =>
+        resolveCompactCommandShortcut(
+          'app.searchCommands',
+          searchCommandsShortcutOverride !== undefined
+            ? { 'app.searchCommands': searchCommandsShortcutOverride }
+            : undefined
+        ),
+      [searchCommandsShortcutOverride]
+    );
     const showStatusBar = useWorkspaceStore((s) => s.showStatusBar);
     const showDocumentTabs = useWorkspaceStore((s) => s.showDocumentTabs);
     const palettesHidden = useWorkspaceStore((s) => s.palettesHidden);
@@ -708,6 +726,10 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
 
     const handleOpenSettings = useCallback(() => {
       uiStoreActions.setSettingsModalOpen(true);
+    }, []);
+
+    const handleToggleSearchCommands = useCallback(() => {
+      uiStoreActions.toggleSearchCommands();
     }, []);
 
     const handleOpen3DLayer = useCallback(() => {
@@ -817,6 +839,16 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
     const handleRotateRight = useCallback(() => {
       canvasProps.navigation.rotateBy?.(15);
     }, [canvasProps.navigation]);
+
+    const studio3DProps = useMemo(
+      () => ({
+        hasOpenDocument,
+        dimensions,
+        onInsertRasterLayer: canvasProps.onInsertRasterLayer,
+        showToast,
+      }),
+      [canvasProps.onInsertRasterLayer, dimensions, hasOpenDocument, showToast]
+    );
 
     const navigatorProps = useMemo(
       () => ({
@@ -1097,6 +1129,9 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
             isAppearanceStudioOpen={isAppearanceStudioOpen}
             onToggleAppearanceStudio={handleToggleAppearanceStudio}
             onOpenSettings={handleOpenSettings}
+            isSearchCommandsOpen={isSearchCommandsOpen}
+            onToggleSearchCommands={handleToggleSearchCommands}
+            searchCommandsShortcut={searchCommandsShortcut}
             themePreset={themePreset}
             softProofSettings={softProofSettings}
             appView={appView}
@@ -1153,6 +1188,7 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
               onToggleTransparentColor={handleToggleTransparentColor}
               layerSidebarProps={layerSidebarProps}
               navigatorProps={navigatorProps}
+              studio3DProps={studio3DProps}
               autoActionProps={autoActionProps}
               statusBar={
                 showStatusBar && !palettesHidden ? (
@@ -1183,6 +1219,7 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
               >
                 <CanvasAreaContainer
                   {...canvasProps}
+                  onResetZoom={resetZoomAndCenter}
                   isExternalFileDropActive={
                     externalFileDropTarget?.zone === 'canvas' ||
                     externalFileDropTarget?.zone === '3d-stage'
@@ -1201,6 +1238,12 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
         </div>
 
         <AppearanceStudioDrawer showToast={showToast} />
+
+        <SearchCommandsPanel
+          menuSections={menuSections}
+          onOpenCollabModal={onOpenCollabModal}
+          showToast={showToast}
+        />
 
         {children}
       </div>

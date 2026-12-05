@@ -418,7 +418,11 @@ export function useBrushStrokeSession(
       const p = paramsRef.current;
       const s = vectorStateRef.current;
       const pt = getCanvasPoint(e);
-      dispatchPointerStat(pt.x, pt.y, pt.pressure);
+      dispatchPointerStat(
+        Number.isFinite(pt.x) ? Math.round(pt.x) : null,
+        Number.isFinite(pt.y) ? Math.round(pt.y) : null,
+        pt.pressure
+      );
       p.onCollabCursorMoveRef.current?.(pt.x, pt.y, isDrawingRef.current, getTool());
 
       if (!isDrawingRef.current || e.pointerId !== s.activePointerId) return;

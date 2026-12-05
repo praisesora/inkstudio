@@ -28,6 +28,11 @@ import {
   QuickBrushTileSize,
 } from '../types/workspace';
 import { ALL_BUILTIN_BRUSHES, ALL_BUILTIN_BRUSH_SECTIONS } from '../utils/presetBrushes';
+import {
+  getDeletedBuiltinBrushIds,
+  isBuiltinBrushDeleted,
+  subscribeDeletedBuiltinBrushesChanged,
+} from '../utils/brushStorage';
 import { ERASER_PRESET_ID, migrateLegacyPresetId } from '../utils/brushPresetManager';
 import {
   uiStoreActions,
@@ -146,21 +151,33 @@ export const QuickBrushPanelSettings: React.FC<QuickBrushPanelSettingsProps> = R
       activeTool === 'eraser' ? ERASER_PRESET_ID : migrateLegacyPresetId(activePresetId);
     const isCurrentPinned = pinnedSet.has(currentActiveId);
 
+    const [deletedBuiltinRevision, setDeletedBuiltinRevision] = useState(0);
+    useEffect(
+      () =>
+        subscribeDeletedBuiltinBrushesChanged(() => {
+          setDeletedBuiltinRevision((v) => v + 1);
+        }),
+      []
+    );
+
     const pinnedEntries = useMemo(
       () =>
         config.brushIds
           .map((id) => resolveQuickBrush(id, customBrushes))
           .filter((b): b is NonNullable<typeof b> => b !== null),
-      [config.brushIds, customBrushes]
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+      [config.brushIds, customBrushes, deletedBuiltinRevision]
     );
 
     const normalizedQuery = searchQuery.trim().toLowerCase();
 
     const filteredBuiltinSections = useMemo(() => {
+      void getDeletedBuiltinBrushIds();
       return ALL_BUILTIN_BRUSH_SECTIONS.map((sec) => ({
         ...sec,
         brushes: ALL_BUILTIN_BRUSHES.filter(
           (b) =>
+            !isBuiltinBrushDeleted(b.id) &&
             b.category === sec.id &&
             (!normalizedQuery ||
               b.name.toLowerCase().includes(normalizedQuery) ||
@@ -169,7 +186,8 @@ export const QuickBrushPanelSettings: React.FC<QuickBrushPanelSettingsProps> = R
               td(sec.label).toLowerCase().includes(normalizedQuery))
         ),
       })).filter((s) => s.brushes.length > 0);
-    }, [normalizedQuery, td]);
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [normalizedQuery, td, deletedBuiltinRevision]);
 
     const filteredCustomBrushes = useMemo(() => {
       if (!normalizedQuery) return customBrushes;

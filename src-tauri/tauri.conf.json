@@ -37,7 +37,8 @@
         "minHeight": 600,
         "maximized": true,
         "decorations": false,
-        "transparent": true,
+        "transparent": false,
+        "backgroundColor": "#16161600",
         "visible": false,
         "additionalBrowserArgs": "--disable-features=StylusHandwritingWin,StylusHandwriting,msAbydos,msAbydosHandwritingAttr,msAbydosGestureSupport"
       }

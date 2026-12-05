@@ -3311,3 +3311,343 @@ fn test_rotated_zoomed_in_zero_drop_chunked_tile_fallback() {
         "Chunked fallback must render 100% of visible rotated tiles with ZERO white holes or dropped layers (bad_pixels={bad_pixels}, first_bad={first_bad:?})"
     );
 }
+
+#[test]
+fn test_gpu_onion_skin_placement_light_strokes_and_background_active() {
+    let _dx12_guard = crate::lock_dx12_test();
+    let Some(mut renderer) = try_headless_renderer(256, 256) else {
+        return;
+    };
+
+    let mut doc = make_empty_doc("doc-onion-fixes", 256, 256);
+    let mut upper_tint = LayerNodeMeta::new_raster("upper", "Upper Tint");
+    upper_tint.blend_mode = BlendMode::Multiply;
+    let cel_1 = LayerNodeMeta::new_raster("cel-1", "Cel Frame 1");
+    let bg = LayerNodeMeta::new_raster("layer-bg-doc-onion-fixes", "Background");
+
+    for m in [upper_tint, cel_1, bg] {
+        doc.layers.push(LayerNode {
+            meta: m,
+            grid: SparseLayerGrid::new(TileFormat::Color32Bit),
+        });
+    }
+
+    // White opaque Background, dark ink at (20..60), bright white stroke at (80..120),
+    // and subtle upper multiply blue-ish wash covering right half (128..256).
+    fill_layer_rect(&mut doc, "layer-bg-doc-onion-fixes", RectI32::new(0, 0, 256, 256), [255, 255, 255, 255]);
+    fill_layer_rect(&mut doc, "cel-1", RectI32::new(20, 20, 40, 40), [0, 0, 0, 255]);
+    fill_layer_rect(&mut doc, "cel-1", RectI32::new(80, 20, 40, 40), [255, 255, 255, 255]);
+    fill_layer_rect(&mut doc, "cel-1", RectI32::new(150, 20, 40, 40), [0, 0, 0, 255]);
+    fill_layer_rect(&mut doc, "upper", RectI32::new(128, 0, 128, 256), [255, 128, 128, 255]);
+
+    let vp = ViewportRect { x_px: 0, y_px: 0, width_px: 256, height_px: 256, dpr: 1.0 };
+    let cam = CameraState { pan_x: 128.0, pan_y: 128.0, zoom: 1.0, ..Default::default() };
+
+    // Case 1: Active layer is Background (previously onion skins drew BEHIND Background and vanished!)
+    doc.active_layer_id = Some("layer-bg-doc-onion-fixes".into());
+    for caching in [true, false] {
+        let mut display = CompositorDisplayConfig {
+            show_checkerboard: false,
+            layer_stack_caching: caching,
+            ..Default::default()
+        };
+        display.cel_visibility_overrides.insert("cel-1".into(), false);
+        display.onion_skin_frames.push(OnionSkinFrame {
+            layer_id: "cel-1".into(),
+            tint: [0.0, 0.8, 0.9],
+            opacity: 0.6,
+        });
+        renderer.invalidate_compositor_cache();
+        renderer.render_document_frame(&doc, None, &display, &vp, &cam, &[], false, false, &CursorConfig::default(), None, true);
+        let (w, _, rgba) = renderer.readback_headless_rgba8().unwrap();
+
+        let dark_px = pixel_at(&rgba, w, 40, 40);
+        assert!(
+            dark_px[1] > dark_px[0] + 40 && dark_px[2] > dark_px[0] + 40,
+            "caching={caching}: Onion skin over active Background must stay visible in cyan! got {dark_px:?}"
+        );
+        // Bright white stroke on cel-1 must ALSO remain tinted instead of disappearing into white!
+        let light_px = pixel_at(&rgba, w, 100, 40);
+        assert!(
+            light_px[2] > light_px[0] + 15 && light_px[0] < 245,
+            "caching={caching}: Light/white strokes on onion skin must remain visibly tinted! got {light_px:?}"
+        );
+    }
+
+    // Case 2: Empty frame (active layer is hidden cel-1 -> active_unit is None)
+    // Onion skin must still render ABOVE Background AND BELOW `upper` Multiply overlay!
+    doc.active_layer_id = Some("cel-1".into());
+    for caching in [true, false] {
+        let mut display = CompositorDisplayConfig {
+            show_checkerboard: false,
+            layer_stack_caching: caching,
+            ..Default::default()
+        };
+        display.cel_visibility_overrides.insert("cel-1".into(), false);
+        display.onion_skin_frames.push(OnionSkinFrame {
+            layer_id: "cel-1".into(),
+            tint: [0.0, 0.8, 0.9],
+            opacity: 0.6,
+        });
+        renderer.invalidate_compositor_cache();
+        renderer.render_document_frame(&doc, None, &display, &vp, &cam, &[], false, false, &CursorConfig::default(), None, true);
+        let (w, _, rgba) = renderer.readback_headless_rgba8().unwrap();
+
+        let left_px = pixel_at(&rgba, w, 40, 40);
+        let under_upper_px = pixel_at(&rgba, w, 170, 40);
+        assert!(
+            left_px[1] > left_px[0] + 40,
+            "caching={caching}: Empty frame must still render cyan onion skin over Background! got {left_px:?}"
+        );
+        // Under red-ish Multiply (255,128,128), green/blue channels are halved compared to un-multiplied left_px!
+        assert!(
+            under_upper_px[1] + 20 < left_px[1],
+            "caching={caching}: Empty frame onion skin must sit BELOW upper Multiply layer (left={left_px:?}, right={under_upper_px:?})"
+        );
+    }
+}
+
+#[test]
+fn test_canvas_texture_overlay_gpu_and_layer_invisibility() {
+    let _dx12_guard = crate::lock_dx12_test();
+    let Some(mut renderer) = try_headless_renderer(256, 256) else {
+        return;
+    };
+
+    let tex_linen = crate::CanvasTextureConfig {
+        texture_id: "linen-canvas".to_string(),
+        strength: 0.65,
+        scale: 1.0,
+    };
+    let mut doc = Document::new_blank_with_texture(
+        "doc-canvas-tex",
+        "Textured Canvas",
+        CanvasDimensions {
+            width: 256,
+            height: 256,
+            dpi: 300,
+        },
+        CanvasColorMode::Color,
+        "#ffffff",
+        60.0,
+        Some(tex_linen.clone()),
+        20,
+    );
+
+    // 1. Canvas texture must NOT appear as a layer in the layer stack (invisible in Layers panel)
+    assert_eq!(doc.layers.len(), 2, "Only Layer 1 and Background should exist");
+    assert_eq!(doc.layers[0].meta.name, "Layer 1");
+    assert_eq!(doc.layers[1].meta.name, "Background");
+    assert_eq!(doc.canvas_texture, Some(tex_linen));
+
+    // Underlying Background layer itself must remain plain flat white (#ffffff)
+    let bg_raw = doc.layers[1]
+        .grid
+        .read_rgba8_rect(RectI32::new(0, 0, 16, 16), false, None)
+        .unwrap();
+    assert!(
+        bg_raw.chunks_exact(4).all(|px| px == [255, 255, 255, 255]),
+        "Underlying Background layer must stay pure white"
+    );
+
+    // Paint a solid red midtone rectangle on Layer 1
+    let top_id = doc.layers[0].meta.id.clone();
+    fill_layer_rect(&mut doc, &top_id, RectI32::new(64, 64, 128, 128), [180, 90, 60, 255]);
+
+    // 2. Render flattened (PNG straight-alpha mode) & live DX12 viewport
+    let (w, _, flat_linen) = renderer
+        .render_document_flattened(&doc, None, &FlattenOptions::default())
+        .unwrap();
+
+    // Check white background region (outside the red rect) has visible canvas weave variation
+    let mut white_min = 255u8;
+    let mut white_max = 0u8;
+    for y in 4..48u32 {
+        for x in 4..48u32 {
+            let px = pixel_at(&flat_linen, w, x, y);
+            assert_eq!(px[3], 255);
+            white_min = white_min.min(px[0]);
+            white_max = white_max.max(px[0]);
+        }
+    }
+    assert!(
+        white_max >= 245 && white_min <= 232 && (white_max - white_min) >= 12,
+        "White background must visibly show linen canvas texture (min={white_min}, max={white_max})"
+    );
+
+    // Check painted midtone stroke on Layer 1 ALSO receives the texture overlay on top!
+    let mut stroke_min = 255u8;
+    let mut stroke_max = 0u8;
+    for y in 80..124u32 {
+        for x in 80..124u32 {
+            let px = pixel_at(&flat_linen, w, x, y);
+            stroke_min = stroke_min.min(px[0]);
+            stroke_max = stroke_max.max(px[0]);
+        }
+    }
+    assert!(
+        (stroke_max - stroke_min) >= 12,
+        "Painted Layer 1 pixels must receive top canvas texture overlay (min={stroke_min}, max={stroke_max})"
+    );
+
+    // Check live DX12 viewport rendering also renders the texture overlay on Fast Path & full path
+    let vp = ViewportRect {
+        x_px: 0,
+        y_px: 0,
+        width_px: 256,
+        height_px: 256,
+        dpr: 1.0,
+    };
+    let cam = CameraState {
+        pan_x: 128.0,
+        pan_y: 128.0,
+        zoom: 1.0,
+        ..Default::default()
+    };
+    let display = CompositorDisplayConfig {
+        show_checkerboard: false,
+        layer_stack_caching: true,
+        ..Default::default()
+    };
+    renderer.render_document_frame(
+        &doc,
+        None,
+        &display,
+        &vp,
+        &cam,
+        &[],
+        false,
+        false,
+        &CursorConfig::default(),
+        None,
+        true,
+    );
+    let (vw, _, vp_linen) = renderer.readback_headless_rgba8().unwrap();
+    let mut vp_min = 255u8;
+    let mut vp_max = 0u8;
+    for y in 4..48u32 {
+        for x in 4..48u32 {
+            let px = pixel_at(&vp_linen, vw, x, y);
+            vp_min = vp_min.min(px[0]);
+            vp_max = vp_max.max(px[0]);
+        }
+    }
+    assert!(
+        (vp_max - vp_min) >= 12,
+        "Live DX12 viewport must display canvas texture over white background (min={vp_min}, max={vp_max})"
+    );
+
+    // 3. Single-layer GPU thumbnail must NOT bake the document canvas texture overlay
+    let bg_id = doc.layers[1].meta.id.clone();
+    let (_, _, bg_thumb) = renderer
+        .render_layer_thumbnail_gpu(&doc, &bg_id, None, 64)
+        .unwrap();
+    assert!(
+        bg_thumb.chunks_exact(4).all(|px| px == [255, 255, 255, 255]),
+        "Individual layer thumbnail must stay pure white without canvas texture overlay"
+    );
+
+    // 4. Changing texture to cold-press-watercolor must visibly change pixels
+    doc.set_canvas_texture(
+        Some(crate::CanvasTextureConfig {
+            texture_id: "cold-press-watercolor".to_string(),
+            strength: 0.65,
+            scale: 1.0,
+        }),
+        true,
+    );
+    let (_, _, flat_paper) = renderer
+        .render_document_flattened(&doc, None, &FlattenOptions::default())
+        .unwrap();
+    assert_ne!(
+        flat_linen, flat_paper,
+        "Changing canvas texture from linen-canvas to cold-press-watercolor must alter rendered pixels"
+    );
+
+    // 5. Removing canvas texture (None) restores pure flat white background
+    doc.set_canvas_texture(None, true);
+    let (_, _, flat_none) = renderer
+        .render_document_flattened(&doc, None, &FlattenOptions::default())
+        .unwrap();
+    for y in 4..48u32 {
+        for x in 4..48u32 {
+            assert_eq!(
+                pixel_at(&flat_none, w, x, y),
+                [255, 255, 255, 255],
+                "Removing canvas texture must restore pure white background"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_canvas_texture_persistence_recovery_and_undo_redo() {
+    let initial_tex = crate::CanvasTextureConfig {
+        texture_id: "linen-canvas".to_string(),
+        strength: 0.5,
+        scale: 1.25,
+    };
+    let next_tex = crate::CanvasTextureConfig {
+        texture_id: "cold-press-watercolor".to_string(),
+        strength: 0.7,
+        scale: 0.8,
+    };
+
+    let mut doc = Document::new_blank_with_texture(
+        "doc-tex-io",
+        "Paper Test",
+        CanvasDimensions {
+            width: 128,
+            height: 128,
+            dpi: 300,
+        },
+        CanvasColorMode::Color,
+        "#ffffff",
+        60.0,
+        Some(initial_tex.clone()),
+        20,
+    );
+
+    // 1. Live-preview commit via set_canvas_texture_with_before + Undo/Redo
+    doc.set_canvas_texture(Some(next_tex.clone()), false); // preview without history
+    assert_eq!(doc.canvas_texture, Some(next_tex.clone()));
+    let committed = doc.set_canvas_texture_with_before(
+        Some(Some(initial_tex.clone())),
+        Some(next_tex.clone()),
+        true,
+    );
+    assert!(committed);
+    assert_eq!(doc.layers.len(), 2);
+
+    // Undo restores initial_tex
+    let undo_res = doc.undo();
+    assert!(undo_res.document_state_delta.is_some());
+    assert_eq!(doc.canvas_texture, Some(initial_tex.clone()));
+
+    // Redo restores next_tex
+    let redo_res = doc.redo();
+    assert!(redo_res.document_state_delta.is_some());
+    assert_eq!(doc.canvas_texture, Some(next_tex.clone()));
+
+    // 2. `.ink` ZIP round-trip preserves canvas_texture
+    let serialized = crate::io::serialize_ink_document(&doc, 1, None).unwrap();
+    let parsed =
+        crate::io::parse_ink_document(&serialized.bytes, "doc-tex-reopened", "Paper Test.ink", 20)
+            .unwrap();
+    assert_eq!(parsed.canvas_texture, Some(next_tex.clone()));
+    assert_eq!(parsed.layers.len(), 2);
+
+    // 3. Crash recovery checkpoint + replay preserves canvas_texture
+    let (manifest_json, inkg_bytes, _thumb) =
+        crate::io::encode_document_checkpoint(&doc, None).unwrap();
+    let (recovered, _, _) = crate::io::replay_recovery_into_document(
+        "doc-tex-recovered",
+        &manifest_json,
+        Some(&inkg_bytes),
+        &[],
+        20,
+    )
+    .unwrap();
+    assert_eq!(recovered.canvas_texture, Some(next_tex));
+    assert_eq!(recovered.layers.len(), 2);
+}

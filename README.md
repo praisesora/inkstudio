@@ -8,7 +8,7 @@ A free, open source desktop app for digital painting, comics, and drawing togeth
 
 ## Download
 
-Grab the latest Windows 10/11 desktop installer (with built-in automatic updates) from the [website](https://praisesora.github.io/inkstudio/) or [GitHub Releases](https://github.com/praisesora/inkstudio/releases).
+Grab the latest Windows 10/11 desktop installer (with built-in automatic updates) or portable ZIP from the [website](https://praisesora.github.io/inkstudio/) or [GitHub Releases](https://github.com/praisesora/inkstudio/releases).
 
 No subscriptions, no login, and no AI tools. Everything runs offline on your computer.
 

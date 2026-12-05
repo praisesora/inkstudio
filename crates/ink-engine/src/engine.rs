@@ -5,12 +5,14 @@
 use crate::brush::{
     CspAngleDynamicsMode, GpuBrushDab, NativeBrushConfig, RibbonRepeatMode, StrokeDabEmitter,
 };
-use crate::camera::{clamp_zoom, doc_to_viewport_css, viewport_css_to_doc, NativeCameraNavigator};
+use crate::camera::{
+    doc_to_viewport_css, sanitize_camera_state, viewport_css_to_doc, NativeCameraNavigator,
+};
 use crate::clock;
 use crate::compositor::{
     calculate_visible_doc_bounds, CompositorDisplayConfig, DocBounds, FlattenOptions,
 };
-use crate::document::{DocumentManager, ExpressionColor};
+use crate::document::{CanvasColorMode, DocumentManager, ExpressionColor, LayerNodeMeta};
 use crate::gpu::{CursorProOptions, GpuRenderer, RenderOutcome};
 use crate::hit_test::SharedHitTest;
 use crate::memory::{
@@ -1286,6 +1288,17 @@ impl EngineThreadState {
         }));
     }
 
+    fn sanitize_and_clamp_camera(&self, cam: CameraState) -> CameraState {
+        let (doc_w, doc_h) = self.renderer.doc_size();
+        sanitize_camera_state(
+            cam,
+            doc_w as f32,
+            doc_h as f32,
+            self.viewport.css_width(),
+            self.viewport.css_height(),
+        )
+    }
+
     fn sync_viewport_frustum(&self) {
         let mut mgr = self.documents.write();
         self.sync_viewport_frustum_locked(&mut mgr);
@@ -1479,39 +1492,118 @@ impl EngineThreadState {
                 self.dirty = true;
                 return;
             };
-            let Some(layer_id) = doc.active_layer_id.clone() else {
-                return;
-            };
-            let Some(layer) = doc.layer(&layer_id) else {
-                return;
-            };
-            let is_mask_stroke = !is_selection_stroke && self.mask_mode && layer.grid.has_mask;
-            if !is_selection_stroke
-                && ((!is_mask_stroke && !layer.meta.layer_type.has_tiles())
-                    || layer.meta.locked
-                    || !doc.is_layer_effectively_visible(&layer_id))
-            {
-                return;
-            }
-            let is_mono = !is_mask_stroke
-                && !is_selection_stroke
-                && (layer.grid.format == TileFormat::Monochrome1Bit
-                    || matches!(layer.meta.expression_color, Some(ExpressionColor::Monochrome)));
-            // Relief light the layer already carries (only meaningful once it holds impasto paint).
-            let layer_impasto_light = if layer.grid.has_impasto() {
-                layer.meta.impasto_light
+            let active_layer_opt = doc
+                .active_layer_id
+                .as_deref()
+                .and_then(|id| doc.layer(id).map(|l| (id.to_string(), l)));
+            let is_mask_stroke = !is_selection_stroke
+                && self.mask_mode
+                && active_layer_opt
+                    .as_ref()
+                    .is_some_and(|(_, l)| l.grid.has_mask);
+            let hidden_by_cel_override = active_layer_opt.as_ref().is_some_and(|(id, _)| {
+                self.display_config
+                    .cel_visibility_overrides
+                    .get(id)
+                    .copied()
+                    == Some(false)
+            });
+            let should_auto_create_cel = !is_selection_stroke
+                && !is_mask_stroke
+                && self.display_config.auto_create_cel_for_frame.is_some()
+                && match &active_layer_opt {
+                    None => true,
+                    Some((id, layer)) => {
+                        hidden_by_cel_override
+                            || layer.meta.locked
+                            || !layer.meta.layer_type.has_tiles()
+                            || crate::document::Document::is_background_layer_id(id)
+                    }
+                };
+
+            if should_auto_create_cel {
+                let frame_idx = self.display_config.auto_create_cel_for_frame.unwrap();
+                let doc_id_owned = doc.id.clone();
+                let doc_w = doc.dimensions.width.max(1);
+                let doc_h = doc.dimensions.height.max(1);
+                let color_mode = doc.color_mode;
+                let default_tone_freq = doc.default_tone_frequency;
+                drop(mgr);
+
+                let ts_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                let seq = self.stroke_id_counter.wrapping_add(1);
+                let new_layer_id = format!("layer-cel-{}-{ts_ms}-{seq}", frame_idx + 1);
+                let mut new_meta = LayerNodeMeta::new_raster(
+                    new_layer_id.clone(),
+                    format!("Cel Frame {}", frame_idx + 1),
+                );
+                new_meta.tone_frequency = Some(default_tone_freq);
+                new_meta.expression_color = Some(match color_mode {
+                    CanvasColorMode::Monochrome => ExpressionColor::Monochrome,
+                    CanvasColorMode::Grayscale => ExpressionColor::Gray,
+                    CanvasColorMode::Color => ExpressionColor::Color,
+                });
+                new_meta.mono_threshold = Some(128);
+                new_meta.mono_express_black = Some(true);
+                new_meta.mono_express_white = Some(true);
+
+                let added_meta = {
+                    let mut mgr_w = self.documents.write();
+                    let Some(doc_mut) = mgr_w.get_document_mut(&doc_id_owned) else {
+                        return;
+                    };
+                    let meta = doc_mut.add_layer(new_meta, Some(0), true, true);
+                    self.renderer.sync_document_lazy(doc_mut);
+                    meta
+                };
+                self.display_config
+                    .cel_visibility_overrides
+                    .insert(added_meta.id.clone(), true);
+                self.display_config.auto_create_cel_for_frame = None;
+                self.dirty = true;
+                let _ = self.event_tx.send(EngineEvent::AutoCreatedCel {
+                    doc_id: doc_id_owned.clone(),
+                    frame_index: frame_idx,
+                    layer: added_meta.clone(),
+                    insert_index: 0,
+                });
+                let is_mono = color_mode == CanvasColorMode::Monochrome;
+                (doc_id_owned, added_meta.id, doc_w, doc_h, is_mono, false, None)
             } else {
-                None
-            };
-            (
-                doc.id.clone(),
-                layer_id,
-                doc.dimensions.width.max(1),
-                doc.dimensions.height.max(1),
-                is_mono,
-                is_mask_stroke,
-                layer_impasto_light,
-            )
+                let Some((layer_id, layer)) = active_layer_opt else {
+                    return;
+                };
+                if !is_selection_stroke
+                    && ((!is_mask_stroke && !layer.meta.layer_type.has_tiles())
+                        || layer.meta.locked
+                        || hidden_by_cel_override
+                        || !doc.is_layer_effectively_visible(&layer_id))
+                {
+                    return;
+                }
+                let is_mono = !is_mask_stroke
+                    && !is_selection_stroke
+                    && (layer.grid.format == TileFormat::Monochrome1Bit
+                        || matches!(layer.meta.expression_color, Some(ExpressionColor::Monochrome)));
+                // Relief light the layer already carries (only meaningful once it holds impasto paint).
+                let layer_impasto_light = if layer.grid.has_impasto() {
+                    layer.meta.impasto_light
+                } else {
+                    None
+                };
+                (
+                    doc.id.clone(),
+                    layer_id,
+                    doc.dimensions.width.max(1),
+                    doc.dimensions.height.max(1),
+                    is_mono,
+                    is_mask_stroke,
+                    layer_impasto_light,
+                )
+            }
         };
 
         let (doc_id, layer_id, doc_w, doc_h, mono_layer, is_mask_stroke, layer_impasto_light) =
@@ -3248,6 +3340,12 @@ impl EngineThreadState {
                     if self.viewport != vp {
                         self.viewport = vp;
                         self.viewport_commit_pending = true;
+                        let clamped = self.sanitize_and_clamp_camera(self.camera);
+                        if clamped != self.camera {
+                            self.camera = clamped;
+                            self.pending_camera_emit = true;
+                            self.pending_camera_commit = true;
+                        }
                         self.sync_viewport_frustum();
                         self.dirty = true;
                     }
@@ -3321,10 +3419,7 @@ impl EngineThreadState {
                     if self.navigator.is_active() {
                         continue;
                     }
-                    let sanitized = CameraState {
-                        zoom: clamp_zoom(cam.zoom),
-                        ..cam
-                    };
+                    let sanitized = self.sanitize_and_clamp_camera(cam);
                     if self.camera != sanitized {
                         self.camera = sanitized;
                         self.sync_viewport_frustum();
@@ -3477,6 +3572,11 @@ impl EngineThreadState {
                             self.viewport_commit_pending = true;
                             self.dirty = true;
                         }
+                    } else if vis {
+                        // Ensure any newly staged DirectComposition offset/clip rect is committed
+                        // even when `SetVisible(true)` arrives while already visible.
+                        self.viewport_commit_pending = true;
+                        self.dirty = true;
                     }
                 }
                 EngineCommand::ClearCanvas => {
@@ -3526,6 +3626,11 @@ impl EngineThreadState {
                     self.viewport_commit_pending = true;
                     self.dirty = true;
                     self.send_reliable_event(EngineEvent::ViewportInvalidated);
+                }
+                EngineCommand::RequestRepaint => {
+                    if self.visible && self.viewport.width_px > 0 && self.viewport.height_px > 0 {
+                        self.dirty = true;
+                    }
                 }
                 EngineCommand::LiquifyBegin {
                     multi_layer,
@@ -3971,14 +4076,18 @@ impl EngineThreadState {
                 match sample.phase {
                     2 => {
                         let snap_15_deg = (sample.buttons & (0x0200 | 0x0800)) != 0;
+                        let prev_cam = self.camera;
                         if self.navigator.update(
                             local_css_x,
                             local_css_y,
                             snap_15_deg,
                             &mut self.camera,
                         ) {
-                            self.dirty = true;
-                            self.pending_camera_emit = true;
+                            self.camera = self.sanitize_and_clamp_camera(self.camera);
+                            if self.camera != prev_cam {
+                                self.dirty = true;
+                                self.pending_camera_emit = true;
+                            }
                         }
                     }
                     3 | 0 => {
@@ -4269,14 +4378,18 @@ impl EngineThreadState {
                         self.newest_input_timestamp_ms = timestamp_ms;
                     }
                     let (lx, ly) = self.viewport.phys_to_local_css(phys_x, phys_y);
+                    let prev_cam = self.camera;
                     if self.navigator.update(
                         lx,
                         ly,
                         snap_15_deg,
                         &mut self.camera,
                     ) {
-                        self.dirty = true;
-                        self.pending_camera_emit = true;
+                        self.camera = self.sanitize_and_clamp_camera(self.camera);
+                        if self.camera != prev_cam {
+                            self.dirty = true;
+                            self.pending_camera_emit = true;
+                        }
                     }
                 }
                 NativeNavEvent::GestureEnd { timestamp_ms } => {
@@ -4313,6 +4426,7 @@ impl EngineThreadState {
                         }
                     }
                     let (lx, ly) = self.viewport.phys_to_local_css(phys_x, phys_y);
+                    let prev_cam = self.camera;
                     let changed = if self.policy.wheel_mode == WheelNavMode::Scroll && !ctrl_held {
                         NativeCameraNavigator::apply_wheel_scroll(
                             delta_x,
@@ -4324,13 +4438,16 @@ impl EngineThreadState {
                         NativeCameraNavigator::apply_wheel_zoom(lx, ly, delta_y, &mut self.camera)
                     };
                     if changed {
-                        let now_w = clock::now_ms();
-                        self.dirty = true;
-                        self.pending_camera_emit = true;
-                        // Debounce React state commit (~120ms after last wheel tick) & warm stack cache
-                        self.pending_wheel_commit_deadline_ms = Some(now_w + 120.0);
-                        self.camera_settle_warmup_deadline_ms =
-                            Some(now_w + CAMERA_SETTLE_WARMUP_DELAY_MS);
+                        self.camera = self.sanitize_and_clamp_camera(self.camera);
+                        if self.camera != prev_cam {
+                            let now_w = clock::now_ms();
+                            self.dirty = true;
+                            self.pending_camera_emit = true;
+                            // Debounce React state commit (~120ms after last wheel tick) & warm stack cache
+                            self.pending_wheel_commit_deadline_ms = Some(now_w + 120.0);
+                            self.camera_settle_warmup_deadline_ms =
+                                Some(now_w + CAMERA_SETTLE_WARMUP_DELAY_MS);
+                        }
                     }
                 }
                 NativeNavEvent::MouseDraw {
@@ -4476,6 +4593,13 @@ impl EngineThreadState {
             self.renderer.set_cursor_tether(None);
         }
 
+        // Arm atomic post-present DComp commit BEFORE rendering so `queue.present()` and
+        // `IDCompositionDevice::Commit()` execute back-to-back with zero blank frames and zero
+        // duplicate commits.
+        if self.viewport_commit_pending {
+            self.renderer.mark_viewport_commit_pending();
+        }
+
         let outcome = {
             let mgr = self.documents.read();
             let scratch = Arc::clone(mgr.scratch_backend());
@@ -4518,10 +4642,9 @@ impl EngineThreadState {
 
         match outcome {
             RenderOutcome::Presented => {
-                if self.viewport_commit_pending {
-                    self.renderer.commit_surface_viewport();
-                    self.viewport_commit_pending = false;
-                }
+                // `gpu.rs` already flushed any pending DComp commit atomically right after
+                // `self.queue.present(frame)`.
+                self.viewport_commit_pending = false;
                 self.legacy_pending_dabs.clear();
                 self.dirty = false;
                 self.skipped_retry_after_ms = 0.0;

@@ -15,7 +15,7 @@ import {
   saveActiveDecorationPresetId,
   saveActivePresetId,
 } from './brushPresetManager';
-import { prepareBrushSettingsForCsp } from './brushStorage';
+import { isBuiltinBrushDeleted, prepareBrushSettingsForCsp } from './brushStorage';
 import { toolStoreActions } from '../stores';
 
 export const DND_BRUSH_MIME = 'application/x-inkstudio-brush';
@@ -135,6 +135,9 @@ export function resolveQuickBrush(
 
   const builtin = ALL_BUILTIN_BRUSHES.find((b) => b.id === resolvedId);
   if (builtin) {
+    if (isBuiltinBrushDeleted(builtin.id)) {
+      return null;
+    }
     let cfg: Partial<BrushSettings> | null = null;
     try {
       cfg = getBuiltinBrushConfig(builtin.id);

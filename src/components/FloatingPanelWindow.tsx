@@ -16,7 +16,7 @@ import {
   DockPanelId,
   FloatingPanelState,
 } from '../types/workspace';
-import { getFloatingSizeBounds } from '../utils/workspacePresets';
+import { getFloatingSizeBounds, resolveAdaptiveTabDensity } from '../utils/workspacePresets';
 import { acquireWorkspaceInteractionLock } from '../utils/workspacePointerGuard';
 import { useWorkspaceStore, workspaceStoreActions } from '../stores';
 import { isImeComposing, useI18n } from '../i18n';
@@ -309,16 +309,44 @@ export const FloatingPanelWindow: React.FC<FloatingPanelWindowProps> = React.mem
           </div>
 
           {/* Center: Title or Draggable Tab Strip */}
-          {isMultiTab ? (
-            <div className="flex-1 min-w-0 flex items-center gap-0.5 overflow-x-auto no-scrollbar h-full py-0.5">
-              {safePanelIds.map((pid) => {
+          {isMultiTab ? (() => {
+            const floatTabLabels = safePanelIds.map((pid) =>
+              td(DOCK_PANEL_META[pid].shortTitle, 'panelShort')
+            );
+            const activeFloatIdx = Math.max(0, safePanelIds.indexOf(activePanelId));
+            const availFloatTabWidth = Math.max(64, panel.width - (isNarrow ? 84 : 104));
+            const floatTabDensity = resolveAdaptiveTabDensity(
+              safePanelIds.length,
+              floatTabLabels,
+              activeFloatIdx,
+              availFloatTabWidth
+            );
+            return (
+            <div
+              data-tab-density={floatTabDensity}
+              onWheel={(e) => {
+                const el = e.currentTarget;
+                if (el.scrollWidth <= el.clientWidth) return;
+                const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+                if (delta !== 0) {
+                  el.scrollLeft += delta;
+                }
+              }}
+              className="flex-1 min-w-0 flex items-center gap-0.5 overflow-x-auto overflow-y-hidden no-scrollbar h-full py-0.5"
+            >
+              {safePanelIds.map((pid, idx) => {
                 const meta = DOCK_PANEL_META[pid];
                 if (!meta) return null;
                 const isActive = pid === activePanelId;
+                const showLabel =
+                  floatTabDensity === 'full' ||
+                  (floatTabDensity === 'active-label' && isActive);
                 return (
                   <button
                     key={pid}
                     type="button"
+                    aria-selected={isActive}
+                    aria-label={td(meta.title)}
                     data-testid={`floating-tab-${pid}`}
                     onPointerDown={(e) => {
                       e.stopPropagation();
@@ -335,16 +363,27 @@ export const FloatingPanelWindow: React.FC<FloatingPanelWindowProps> = React.mem
                         ? t('{title} (Position locked)', { title: td(meta.title) })
                         : t('{title} — Drag tab to split or dock', { title: td(meta.title) })
                     }
-                    className={`relative h-5 px-1.5 rounded-ui-xs flex items-center gap-1 text-[10px] shrink-0 transition-colors ${
+                    className={`relative h-[22px] ${
+                      showLabel
+                        ? floatTabDensity === 'active-label'
+                          ? 'px-1.5 min-w-0 shrink'
+                          : 'px-1.5 shrink-0'
+                        : 'w-6 px-0 justify-center shrink-0'
+                    } rounded-ui-xs flex items-center gap-1 text-[10.5px] transition-colors ${
                       lockMove ? 'cursor-pointer' : 'cursor-grab active:cursor-grabbing'
                     } ${
                       isActive
-                        ? 'bg-ui-control text-ui-primary font-medium border border-ui-default'
-                        : 'text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover border border-transparent'
+                        ? 'bg-ui-control/90 text-ui-primary font-medium'
+                        : 'text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover/70'
                     }`}
                   >
-                    {renderPanelIcon(pid, 'w-3 h-3 shrink-0')}
-                    <span className="truncate max-w-[72px]">{td(meta.shortTitle, 'panelShort')}</span>
+                    {renderPanelIcon(
+                      pid,
+                      `w-3 h-3 shrink-0 ${isActive ? 'text-ui-accent' : ''}`
+                    )}
+                    {showLabel && (
+                      <span className="truncate max-w-[78px]">{floatTabLabels[idx]}</span>
+                    )}
                     {isActive && (
                       <span className="absolute bottom-0 left-1 right-1 h-[2px] bg-ui-accent rounded-full" />
                     )}
@@ -352,7 +391,8 @@ export const FloatingPanelWindow: React.FC<FloatingPanelWindowProps> = React.mem
                 );
               })}
             </div>
-          ) : (
+            );
+          })() : (
             <div className="flex-1 min-w-0 flex items-center justify-center gap-1.5 px-1 pointer-events-none">
               {!isNarrow && renderPanelIcon(activePanelId, 'w-3 h-3 shrink-0 text-ui-icon-muted')}
               <span className="text-[11px] font-medium text-ui-secondary truncate tracking-wide">

@@ -83,6 +83,7 @@ jobs:
           '
 
       - name: Build and publish Tauri release
+        id: tauri
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -96,3 +97,162 @@ jobs:
           prerelease: false
           includeUpdaterJson: true
           args: --config src-tauri/tauri.release.conf.json ${{ matrix.args }}
+
+      - name: Package Windows portable ZIP
+        id: portable
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          APP_VERSION: ${{ steps.tauri.outputs.appVersion }}
+          MATRIX_ARGS: ${{ matrix.args }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $conf = Get-Content -Raw 'src-tauri/tauri.conf.json' | ConvertFrom-Json
+          $version = if ($env:APP_VERSION) { $env:APP_VERSION.Trim() } else { [string]$conf.version }
+          $version = $version -replace '^v', ''
+          if (-not $version) {
+            throw 'Unable to determine application version for portable archive.'
+          }
+
+          $targetTriple = ''
+          if ($env:MATRIX_ARGS -match '--target(?:=|\s+)([^\s]+)') {
+            $targetTriple = $Matches[1]
+          }
+
+          $arch = if ($targetTriple -match 'aarch64|arm64') {
+            'arm64'
+          } elseif ($targetTriple -match 'i686|i586') {
+            'x86'
+          } else {
+            'x64'
+          }
+
+          $candidates = @()
+          if ($targetTriple) {
+            $candidates += "target\$targetTriple\release\ink-studio.exe"
+            $candidates += "src-tauri\target\$targetTriple\release\ink-studio.exe"
+          }
+          $candidates += 'target\release\ink-studio.exe'
+          $candidates += 'src-tauri\target\release\ink-studio.exe'
+
+          $exePath = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $exePath) {
+            throw "Built executable not found. Checked: $($candidates -join ', ')"
+          }
+
+          $stageDir = Join-Path $env:RUNNER_TEMP 'ink-studio-portable'
+          if (Test-Path $stageDir) {
+            Remove-Item -Recurse -Force $stageDir
+          }
+          New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+
+          $productName = if ($conf.productName) { [string]$conf.productName } else { 'Ink Studio' }
+          Copy-Item -Path $exePath -Destination (Join-Path $stageDir "$productName.exe") -Force
+          if (Test-Path 'LICENSE') {
+            Copy-Item -Path 'LICENSE' -Destination (Join-Path $stageDir 'LICENSE') -Force
+          }
+
+          $assetPrefix = ($productName.Trim() -replace '\s+', '.')
+          $assetName = "${assetPrefix}_${version}_${arch}-portable.zip"
+          $zipPath = Join-Path $env:RUNNER_TEMP $assetName
+          if (Test-Path $zipPath) {
+            Remove-Item -Force $zipPath
+          }
+
+          Compress-Archive -Path (Join-Path $stageDir '*') -DestinationPath $zipPath -CompressionLevel Optimal -Force
+
+          $zipSize = (Get-Item $zipPath).Length
+          Write-Host "Created portable archive: $zipPath ($zipSize bytes)"
+
+          "zip_path=$zipPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "asset_name=$assetName" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Upload Windows portable ZIP to release
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          RELEASE_ID: ${{ steps.tauri.outputs.releaseId }}
+          RELEASE_UPLOAD_URL: ${{ steps.tauri.outputs.releaseUploadUrl }}
+          ZIP_PATH: ${{ steps.portable.outputs.zip_path }}
+          ASSET_NAME: ${{ steps.portable.outputs.asset_name }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const token = process.env.GITHUB_TOKEN;
+            const repo = process.env.GITHUB_REPOSITORY;
+            const releaseId = process.env.RELEASE_ID;
+            const rawUploadUrl = process.env.RELEASE_UPLOAD_URL;
+            const zipPath = process.env.ZIP_PATH;
+            const assetName = process.env.ASSET_NAME;
+
+            if (!token || !repo || !releaseId || !zipPath || !assetName) {
+              console.error("Missing required release upload inputs.", {
+                hasToken: Boolean(token),
+                repo,
+                releaseId,
+                zipPath,
+                assetName,
+              });
+              process.exit(1);
+            }
+
+            const baseHeaders = {
+              Accept: "application/vnd.github+json",
+              Authorization: `Bearer ${token}`,
+              "User-Agent": "inkstudio-release-portable",
+              "X-GitHub-Api-Version": "2022-11-28",
+            };
+
+            (async () => {
+              const assetsRes = await fetch(
+                `https://api.github.com/repos/${repo}/releases/${releaseId}/assets?per_page=100`,
+                { headers: baseHeaders }
+              );
+              if (!assetsRes.ok) {
+                throw new Error(`Failed to list release assets: ${assetsRes.status} ${await assetsRes.text()}`);
+              }
+              const existingAssets = await assetsRes.json();
+              const existing = Array.isArray(existingAssets)
+                ? existingAssets.find((a) => a && a.name === assetName)
+                : null;
+
+              if (existing && existing.id) {
+                console.log(`Replacing existing release asset ${assetName} (id=${existing.id})...`);
+                const delRes = await fetch(
+                  `https://api.github.com/repos/${repo}/releases/assets/${existing.id}`,
+                  { method: "DELETE", headers: baseHeaders }
+                );
+                if (!delRes.ok && delRes.status !== 404) {
+                  throw new Error(`Failed to delete existing asset: ${delRes.status} ${await delRes.text()}`);
+                }
+              }
+
+              const uploadBase = (rawUploadUrl || `https://uploads.github.com/repos/${repo}/releases/${releaseId}/assets`)
+                .replace(/\{[^}]*\}/g, "");
+              const uploadUrl = `${uploadBase}?name=${encodeURIComponent(assetName)}`;
+              const payload = fs.readFileSync(zipPath);
+
+              const uploadRes = await fetch(uploadUrl, {
+                method: "POST",
+                headers: {
+                  ...baseHeaders,
+                  "Content-Type": "application/zip",
+                  "Content-Length": String(payload.length),
+                },
+                body: payload,
+              });
+
+              if (!uploadRes.ok) {
+                throw new Error(`Failed to upload ${assetName}: ${uploadRes.status} ${await uploadRes.text()}`);
+              }
+
+              const uploaded = await uploadRes.json();
+              console.log(`Uploaded ${uploaded.name} (${uploaded.size} bytes): ${uploaded.browser_download_url}`);
+            })().catch((err) => {
+              console.error(err);
+              process.exit(1);
+            });
+          '

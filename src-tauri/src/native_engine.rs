@@ -84,6 +84,15 @@ pub struct NativeSelectionChangedPayload {
     pub selection: SelectionMetaSnapshot,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeAutoCreatedCelPayload {
+    pub doc_id: String,
+    pub frame_index: u32,
+    pub layer: ink_engine::LayerNodeMeta,
+    pub insert_index: usize,
+}
+
 pub const EVENT_CAMERA: &str = "native-engine://camera";
 pub const EVENT_DIAGNOSTICS: &str = "native-engine://diagnostics";
 pub const EVENT_POINTER_STAT: &str = "native-engine://pointer-stat";
@@ -91,6 +100,7 @@ pub const EVENT_HISTORY: &str = "native-engine://history";
 pub const EVENT_THUMBNAILS: &str = "native-engine://thumbnails";
 pub const EVENT_STROKE_COMMITTED: &str = "native-engine://stroke-committed";
 pub const EVENT_SELECTION_CHANGED: &str = "native-engine://selection-changed";
+pub const EVENT_AUTO_CREATED_CEL: &str = "native-engine://auto-created-cel";
 pub const EVENT_VIEWPORT_INVALIDATED: &str = "native-engine://viewport-invalidated";
 pub const EVENT_DEVICE_RECOVERED: &str = "native-engine://device-recovered";
 
@@ -158,6 +168,10 @@ mod win_host {
 
     const LIFECYCLE_SUBCLASS_ID: usize = 0x494E_4B45; // "INKE"
     const WM_APP_RESET_MOUSE_STATE: u32 = WM_APP + 1;
+    const WM_DWMCOMPOSITIONCHANGED_MSG: u32 = 0x031E;
+    const WM_POWERBROADCAST_MSG: u32 = 0x0218;
+    const PBT_APMRESUMESUSPEND_PARAM: usize = 0x0007;
+    const PBT_APMRESUMEAUTOMATIC_PARAM: usize = 0x0012;
     const MI_WP_SIGNATURE: usize = 0xFF51_5700;
     const MI_WP_MASK: usize = 0xFFFF_FF00;
     const MI_WP_TOUCH_BIT: usize = 0x0000_0080;
@@ -173,6 +187,8 @@ mod win_host {
         mouse_hook_thread: Option<JoinHandle<()>>,
         last_viewport: ViewportRect,
         ui_visible: bool,
+        last_effective_viewport: ViewportRect,
+        last_effective_visible: bool,
     }
 
     static RUNTIME: LazyLock<Mutex<Option<NativeEngineRuntime>>> =
@@ -181,6 +197,7 @@ mod win_host {
     static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
     static MAIN_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
     static WINDOW_MINIMIZED: AtomicBool = AtomicBool::new(false);
+    static WINDOW_INACTIVE: AtomicBool = AtomicBool::new(false);
     static MOUSE_HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
     static MOUSE_HOOK_RUNNING: AtomicBool = AtomicBool::new(false);
     static MOUSE_STATE_RESET_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -188,6 +205,7 @@ mod win_host {
     const LIFECYCLE_BIT_MINIMIZED: u32 = 1 << 0;
     const LIFECYCLE_BIT_RESTORED: u32 = 1 << 1;
     const LIFECYCLE_BIT_SURFACE_INVALIDATED: u32 = 1 << 2;
+    const LIFECYCLE_BIT_REPAINT: u32 = 1 << 3;
 
     static LIFECYCLE_PENDING_BITS: AtomicU32 = AtomicU32::new(0);
     static LIFECYCLE_RESTORE_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -241,6 +259,11 @@ mod win_host {
         };
 
         if (bits & LIFECYCLE_BIT_MINIMIZED) != 0 {
+            if let Ok(mut guard) = RUNTIME.lock() {
+                if let Some(rt) = guard.as_mut() {
+                    rt.last_effective_visible = false;
+                }
+            }
             engine.send_command(EngineCommand::SetVisible(false));
             let _ = dcomp.set_canvas_viewport(0, 0, 0, 0, false);
         } else if (bits & LIFECYCLE_BIT_RESTORED) != 0 {
@@ -248,6 +271,13 @@ mod win_host {
             let hwnd = if hwnd_raw != 0 { hwnd_raw } else { main_hwnd } as HWND;
             let (clamped_vp, non_empty) = clamp_viewport_to_client_rect(hwnd, last_viewport);
             let vis = ui_visible && non_empty;
+            if let Ok(mut guard) = RUNTIME.lock() {
+                if let Some(rt) = guard.as_mut() {
+                    rt.last_effective_viewport = clamped_vp;
+                    rt.last_effective_visible = vis;
+                }
+            }
+            dcomp.reassert_viewport();
             let _ = dcomp.stage_canvas_viewport(
                 clamped_vp.x_px,
                 clamped_vp.y_px,
@@ -259,7 +289,10 @@ mod win_host {
             engine.send_command(EngineCommand::SetVisible(vis));
             engine.send_command(EngineCommand::NotifySurfaceInvalidated);
         } else if (bits & LIFECYCLE_BIT_SURFACE_INVALIDATED) != 0 {
+            dcomp.reassert_viewport();
             engine.send_command(EngineCommand::NotifySurfaceInvalidated);
+        } else if (bits & LIFECYCLE_BIT_REPAINT) != 0 {
+            engine.send_command(EngineCommand::RequestRepaint);
         }
     }
 
@@ -1013,17 +1046,34 @@ mod win_host {
             }
             WM_ACTIVATE => {
                 if (wparam & 0xFFFF) == WA_INACTIVE as usize {
+                    WINDOW_INACTIVE.store(true, Ordering::Release);
                     request_mouse_hook_state_reset();
+                } else if WINDOW_INACTIVE.swap(false, Ordering::AcqRel)
+                    && !WINDOW_MINIMIZED.load(Ordering::Acquire)
+                {
+                    // Lightweight repaint on reactivation (no ResizeBuffers) so Windows 11 DWM/MPO
+                    // always resumes with a freshly presented composition frame.
+                    enqueue_lifecycle_signal(LIFECYCLE_BIT_REPAINT, None);
                 }
             }
             WM_ACTIVATEAPP => {
                 if wparam == 0 {
+                    WINDOW_INACTIVE.store(true, Ordering::Release);
                     request_mouse_hook_state_reset();
+                } else if WINDOW_INACTIVE.swap(false, Ordering::AcqRel)
+                    && !WINDOW_MINIMIZED.load(Ordering::Acquire)
+                {
+                    enqueue_lifecycle_signal(LIFECYCLE_BIT_REPAINT, None);
                 }
             }
-            WM_DPICHANGED | WM_DISPLAYCHANGE => {
+            WM_DPICHANGED | WM_DISPLAYCHANGE | WM_DWMCOMPOSITIONCHANGED_MSG => {
                 tablet_input::notify_display_metrics_changed();
                 enqueue_lifecycle_signal(LIFECYCLE_BIT_SURFACE_INVALIDATED, None);
+            }
+            WM_POWERBROADCAST_MSG => {
+                if wparam == PBT_APMRESUMESUSPEND_PARAM || wparam == PBT_APMRESUMEAUTOMATIC_PARAM {
+                    enqueue_lifecycle_signal(LIFECYCLE_BIT_SURFACE_INVALIDATED, None);
+                }
             }
             WM_NCDESTROY => {
                 RemoveWindowSubclass(hwnd, Some(lifecycle_subclass_proc), uid_subclass);
@@ -1295,6 +1345,22 @@ mod win_host {
                                                 NativeSelectionChangedPayload { doc_id, selection },
                                             );
                                         }
+                                        EngineEvent::AutoCreatedCel {
+                                            doc_id,
+                                            frame_index,
+                                            layer,
+                                            insert_index,
+                                        } => {
+                                            let _ = app_handle.emit(
+                                                EVENT_AUTO_CREATED_CEL,
+                                                NativeAutoCreatedCelPayload {
+                                                    doc_id,
+                                                    frame_index,
+                                                    layer,
+                                                    insert_index,
+                                                },
+                                            );
+                                        }
                                         EngineEvent::ViewportInvalidated => {
                                             let _ = app_handle.emit(EVENT_VIEWPORT_INVALIDATED, ());
                                         }
@@ -1318,6 +1384,8 @@ mod win_host {
                         mouse_hook_thread,
                         last_viewport: ViewportRect::default(),
                         ui_visible: false,
+                        last_effective_viewport: ViewportRect::default(),
+                        last_effective_visible: false,
                     });
                 }
                 ENGINE_ACTIVE.store(true, Ordering::SeqCst);
@@ -1402,7 +1470,7 @@ mod win_host {
     }
 
     pub fn set_viewport(viewport: ViewportRect, visible: bool) -> Result<(), String> {
-        let (main_hwnd, dcomp, engine) = {
+        let (main_hwnd, dcomp, engine, prev_effective_vp, prev_effective_visible) = {
             let mut guard = RUNTIME
                 .lock()
                 .map_err(|_| "Native engine runtime lock poisoned".to_string())?;
@@ -1415,6 +1483,8 @@ mod win_host {
                 rt.main_hwnd,
                 Arc::clone(&rt.dcomp),
                 Arc::clone(&rt.engine),
+                rt.last_effective_viewport,
+                rt.last_effective_visible,
             )
         };
 
@@ -1424,18 +1494,36 @@ mod win_host {
             clamp_viewport_to_client_rect(main_hwnd as HWND, viewport);
         let effective_visible =
             visible && !WINDOW_MINIMIZED.load(Ordering::Acquire) && has_client_area;
-        // Stage DComp offset/clip update so it commits atomically on the render thread right
-        // after `surface.configure` / present (hiding commits immediately to avoid stale visual).
-        dcomp.stage_canvas_viewport(
+        // Stage DComp offset/clip update so it commits atomically on the render thread strictly
+        // AFTER `queue.present()` (hiding commits immediately to avoid stale visual).
+        let dcomp_changed = dcomp.stage_canvas_viewport(
             clamped_vp.x_px,
             clamped_vp.y_px,
             clamped_vp.width_px,
             clamped_vp.height_px,
             effective_visible,
         )?;
+        let vp_changed = clamped_vp != prev_effective_vp;
+        let vis_changed = effective_visible != prev_effective_visible;
+
+        if !dcomp_changed && !vp_changed && !vis_changed {
+            return Ok(());
+        }
+
+        if let Ok(mut guard) = RUNTIME.lock() {
+            if let Some(rt) = guard.as_mut() {
+                rt.last_effective_viewport = clamped_vp;
+                rt.last_effective_visible = effective_visible;
+            }
+        }
+
         // `EngineHandle::send_command` updates `SharedHitTest` once synchronously.
-        engine.send_command(EngineCommand::SetViewport(clamped_vp));
-        engine.send_command(EngineCommand::SetVisible(effective_visible));
+        if vp_changed || dcomp_changed {
+            engine.send_command(EngineCommand::SetViewport(clamped_vp));
+        }
+        if vis_changed || dcomp_changed {
+            engine.send_command(EngineCommand::SetVisible(effective_visible));
+        }
         Ok(())
     }
 
@@ -1461,6 +1549,13 @@ mod win_host {
         let (clamped_vp, non_empty) =
             clamp_viewport_to_client_rect(main_hwnd as HWND, last_viewport);
         let vis = ui_visible && !WINDOW_MINIMIZED.load(Ordering::Acquire) && non_empty;
+        if let Ok(mut guard) = RUNTIME.lock() {
+            if let Some(rt) = guard.as_mut() {
+                rt.last_effective_viewport = clamped_vp;
+                rt.last_effective_visible = vis;
+            }
+        }
+        dcomp.reassert_viewport();
         let _ = dcomp.stage_canvas_viewport(
             clamped_vp.x_px,
             clamped_vp.y_px,
@@ -1470,8 +1565,9 @@ mod win_host {
         );
         engine.send_command(EngineCommand::SetViewport(clamped_vp));
         engine.send_command(EngineCommand::SetVisible(vis));
+        // Do NOT call `dcomp.commit()` ahead of `present()`: NotifySurfaceInvalidated triggers
+        // swapchain reconfigure + render + present + atomic post-present DComp commit on the GPU thread.
         engine.send_command(EngineCommand::NotifySurfaceInvalidated);
-        dcomp.commit();
     }
 
     pub fn set_occluded_rects(rects: Vec<UiRect>) {

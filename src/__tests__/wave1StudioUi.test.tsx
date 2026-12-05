@@ -1,4 +1,4 @@
-import { act } from 'react';
+import { act, useState } from 'react';
 import { createRoot, Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BrushSettings, CspBrush, LayerItem } from '../types/editor';
@@ -1058,6 +1058,60 @@ describe('Wave 1 Studio UI, Focus Mode HUD, ColorWheel & Ergonomics', () => {
     act(() => {
       invokeReactProp(rTrack, 'onLostPointerCapture', { pointerId: 3 });
     });
+    expect(isWorkspaceInteractionActive()).toBe(false);
+  });
+
+  it('ColorSlider syncs hex input live to 000000 when dragging HSV V slider to 0 and keeps it synced after pointerup', () => {
+    const onPrimarySpy = vi.fn();
+
+    function ColorSliderHarness() {
+      const [primary, setPrimary] = useState('#ffffff');
+      return (
+        <ColorSlider
+          primaryColor={primary}
+          secondaryColor="#ffffff"
+          onPrimaryColorChange={(hex, commit) => {
+            onPrimarySpy(hex, commit);
+            setPrimary(hex);
+          }}
+          onSecondaryColorChange={vi.fn()}
+          currentTool="brush"
+          onSelectTool={vi.fn()}
+        />
+      );
+    }
+
+    act(() => {
+      root = createRoot(dom.container as unknown as Element);
+      root.render(<ColorSliderHarness />);
+    });
+
+    // Switch ColorSlider to HSV mode
+    const hsvBtn = dom.container.findByAttr('title', 'HSV Color Model');
+    expect(hsvBtn).not.toBeNull();
+    act(() => {
+      hsvBtn!.dispatchEvent(new Event('click', { bubbles: true }));
+    });
+
+    const hexInput = dom.container.findByAttr('data-testid', 'color-slider-hex-input')!;
+    const vTrack = dom.container.findByAttr('data-testid', 'color-slider-track-v')!;
+    expect(hexInput).not.toBeNull();
+    expect(vTrack).not.toBeNull();
+    expect(hexInput.value).toBe('FFFFFF');
+
+    // Drag V track down to 0 (MiniEl getBoundingClientRect().left = 20 -> clientX = 20 is ratio 0 -> V=0 -> #000000)
+    act(() => {
+      invokeReactProp(vTrack, 'onPointerDown', { clientX: 20, clientY: 50, pointerId: 11 });
+    });
+    expect(onPrimarySpy).toHaveBeenLastCalledWith('#000000', false);
+    expect(hexInput.value).toBe('000000');
+
+    // Release pointer: hex input must remain 000000 (not stuck on FFFFFF)
+    act(() => {
+      invokeReactProp(vTrack, 'onPointerUp', { clientX: 20, clientY: 50, pointerId: 11 });
+    });
+    expect(onPrimarySpy).toHaveBeenLastCalledWith('#000000', true);
+    expect(hexInput.value).toBe('000000');
     expect(isWorkspaceInteractionActive()).toBe(false);
   });
 

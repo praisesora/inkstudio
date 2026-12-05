@@ -48,7 +48,7 @@ import {
   ShortcutCategory,
 } from '../types/settings';
 import {
-  BUILT_IN_LOOK_PRESET_IDS,
+  PICKER_LOOK_PRESET_IDS,
   BuiltInLookPresetId,
   DEFAULT_APPEARANCE_CONFIG,
   createAppearanceFromPreset,
@@ -85,12 +85,14 @@ interface SettingsModalProps {
   isOpen: boolean;
   onClose: () => void;
   onOpenAppearanceStudio?: () => void;
+  initialTab?: SettingsTab | null;
+  initialSearch?: string | null;
   settings: AppSettings;
   onUpdateSettings: (newSettings: AppSettings) => void;
   onShowToast: (message: string) => void;
 }
 
-type SettingsTab =
+export type SettingsTab =
   | 'appearance'
   | 'canvas'
   | 'brush'
@@ -159,6 +161,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   isOpen,
   onClose,
   onOpenAppearanceStudio,
+  initialTab = null,
+  initialSearch = null,
   settings,
   onUpdateSettings,
   onShowToast,
@@ -245,8 +249,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setRecordingCommandId(null);
       setRecordWithOsModifier(false);
       setPendingConflict(null);
+      return;
     }
-  }, [isOpen]);
+    if (initialTab) {
+      setActiveTab(initialTab);
+      if (initialTab === 'shortcuts') {
+        setSelectedCategory('All');
+      }
+    }
+    if (initialSearch !== null && initialSearch !== undefined) {
+      setSearchQuery(initialSearch);
+    }
+  }, [isOpen, initialTab, initialSearch]);
 
   // Global capture listener (DOM + native Windows OS-key hook) while recording a shortcut keybinding
   useEffect(() => {
@@ -661,7 +675,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
 
                   <div className="grid grid-cols-3 gap-2">
-                    {BUILT_IN_LOOK_PRESET_IDS.map((presetId) => {
+                    {PICKER_LOOK_PRESET_IDS.map((presetId) => {
                       const activeAppearance = localSettings.appearance ?? DEFAULT_APPEARANCE_CONFIG;
                       const isActive =
                         activeAppearance.lookPreset === presetId &&

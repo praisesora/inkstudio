@@ -15,6 +15,7 @@ import {
 import { PerspectiveRuler, StraightRuler } from '../types/perspective';
 import { createDefaultAnimationTimeline } from '../utils/animationEngine';
 import { createDefaultPerspectiveRuler, applyWormsEyePreset } from '../utils/perspectiveMath';
+import { SYMMETRY_MODE_OPTIONS, useSymmetryRulerState } from '../utils/symmetryRuler';
 import {
   buildExportableBrush,
   exportBrushToInkbFile,
@@ -48,6 +49,13 @@ import { isTauriEnvironment } from './useMultiplayer';
 import { updaterService } from '../services/updaterService';
 import { useUpdaterStore } from '../stores/useUpdaterStore';
 import { useI18n } from '../i18n';
+import {
+  DEFAULT_COMMANDS,
+  detectShortcutPlatform,
+  getOsModifierDisplayName,
+  parseShortcut,
+  resolveCommandShortcut,
+} from '../utils/shortcutManager';
 
 export interface UseAppMenuSectionsParams {
   hasOpenDocument: boolean;
@@ -220,8 +228,27 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
   const showToolOptionsBar = useWorkspaceStore((s) => s.showToolOptionsBar);
   const navigatorPreviewMode = useWorkspaceStore((s) => s.navigatorPreviewMode);
   const isAppearanceStudioOpen = useUiStore((s) => s.isAppearanceStudioOpen);
+  const searchCommandsOverride = useUiStore((s) => s.appSettings.shortcuts['app.searchCommands']);
+  const searchCommandsShortcut = useMemo(() => {
+    const cmd = DEFAULT_COMMANDS.find((c) => c.id === 'app.searchCommands');
+    if (!cmd) return 'Ctrl+F';
+    const overrides =
+      searchCommandsOverride !== undefined ? { 'app.searchCommands': searchCommandsOverride } : undefined;
+    const raw = resolveCommandShortcut(cmd, overrides);
+    const parsed = parseShortcut(raw);
+    if (!parsed) return undefined;
+    const parts: string[] = [];
+    if (parsed.ctrl) parts.push('Ctrl');
+    if (parsed.meta) parts.push(getOsModifierDisplayName(detectShortcutPlatform()));
+    if (parsed.shift) parts.push('Shift');
+    if (parsed.alt) parts.push('Alt');
+    parts.push(parsed.key);
+    return parts.join('+');
+  }, [searchCommandsOverride]);
   const valueCheckEnabled = useDocumentStore((s) => s.valueCheckEnabled);
   const visiblePanels = useMemo(() => listVisiblePanelIds(workspaceLayout), [workspaceLayout]);
+  const [symmetryRuler, updateSymmetryRuler] = useSymmetryRulerState();
+  const isSymmetryActive = symmetryRuler.enabled && symmetryRuler.mode !== 'off';
 
   return useMemo(
     () => [
@@ -528,7 +555,19 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
             disabled: !hasOpenDocument,
             onClick: () => uiStoreActions.setResizeCanvasModalOpen(true),
           },
+          {
+            id: 'edit-canvas-texture',
+            label: t('Canvas Texture...'),
+            disabled: !hasOpenDocument,
+            onClick: () => uiStoreActions.setCanvasTextureModalOpen(true),
+          },
           { id: 'edit-div-3', label: '', divider: true },
+          {
+            id: 'edit-search-commands',
+            label: t('Search Commands...'),
+            shortcut: searchCommandsShortcut,
+            onClick: () => uiStoreActions.setSearchCommandsOpen(true),
+          },
           {
             id: 'edit-settings',
             label: t('Settings...'),
@@ -922,165 +961,233 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
       {
         id: 'ruler',
         label: t('Ruler'),
-        items: !perspectiveRuler
-          ? [
-              {
-                id: 'ruler-add-1p',
-                label: t('Add 1-Point Perspective Ruler'),
-                disabled: !hasOpenDocument,
-                onClick: () => {
-                  documentStoreActions.setPerspectiveRuler(
-                    createDefaultPerspectiveRuler('1-point', dimensions)
-                  );
-                  showToast(t('1-Point Perspective Ruler added to canvas'));
+        items: [
+          ...(!perspectiveRuler
+            ? [
+                {
+                  id: 'ruler-add-1p',
+                  label: t('Add 1-Point Perspective Ruler'),
+                  disabled: !hasOpenDocument,
+                  onClick: () => {
+                    documentStoreActions.setPerspectiveRuler(
+                      createDefaultPerspectiveRuler('1-point', dimensions)
+                    );
+                    showToast(t('1-Point Perspective Ruler added to canvas'));
+                  },
                 },
-              },
-              {
-                id: 'ruler-add-2p',
-                label: t('Add 2-Point Perspective Ruler'),
-                disabled: !hasOpenDocument,
-                onClick: () => {
-                  documentStoreActions.setPerspectiveRuler(
-                    createDefaultPerspectiveRuler('2-point', dimensions)
-                  );
-                  showToast(t('2-Point Perspective Ruler added to canvas'));
+                {
+                  id: 'ruler-add-2p',
+                  label: t('Add 2-Point Perspective Ruler'),
+                  disabled: !hasOpenDocument,
+                  onClick: () => {
+                    documentStoreActions.setPerspectiveRuler(
+                      createDefaultPerspectiveRuler('2-point', dimensions)
+                    );
+                    showToast(t('2-Point Perspective Ruler added to canvas'));
+                  },
                 },
-              },
-              {
-                id: 'ruler-add-3p-birds',
-                label: t("Add 3-Point Perspective Ruler (Bird's-Eye)"),
-                disabled: !hasOpenDocument,
-                onClick: () => {
-                  documentStoreActions.setPerspectiveRuler(
-                    createDefaultPerspectiveRuler('3-point', dimensions)
-                  );
-                  showToast(t("3-Point Perspective Ruler (Bird's-Eye) added to canvas"));
+                {
+                  id: 'ruler-add-3p-birds',
+                  label: t("Add 3-Point Perspective Ruler (Bird's-Eye)"),
+                  disabled: !hasOpenDocument,
+                  onClick: () => {
+                    documentStoreActions.setPerspectiveRuler(
+                      createDefaultPerspectiveRuler('3-point', dimensions)
+                    );
+                    showToast(t("3-Point Perspective Ruler (Bird's-Eye) added to canvas"));
+                  },
                 },
-              },
-              {
-                id: 'ruler-add-3p-worms',
-                label: t("Add 3-Point Perspective Ruler (Worm's-Eye)"),
-                disabled: !hasOpenDocument,
-                onClick: () => {
-                  const base = createDefaultPerspectiveRuler('3-point', dimensions);
-                  documentStoreActions.setPerspectiveRuler(
-                    applyWormsEyePreset(base, dimensions)
-                  );
-                  showToast(t("3-Point Perspective Ruler (Worm's-Eye) added to canvas"));
+                {
+                  id: 'ruler-add-3p-worms',
+                  label: t("Add 3-Point Perspective Ruler (Worm's-Eye)"),
+                  disabled: !hasOpenDocument,
+                  onClick: () => {
+                    const base = createDefaultPerspectiveRuler('3-point', dimensions);
+                    documentStoreActions.setPerspectiveRuler(
+                      applyWormsEyePreset(base, dimensions)
+                    );
+                    showToast(t("3-Point Perspective Ruler (Worm's-Eye) added to canvas"));
+                  },
                 },
-              },
-            ]
-          : [
-              {
-                id: 'ruler-toggle-visibility',
-                label: perspectiveRuler.enabled
-                  ? t('Hide Perspective Ruler')
-                  : t('Show Perspective Ruler'),
-                shortcut: 'Ctrl+Shift+R',
-                disabled: !hasOpenDocument,
-                onClick: () =>
-                  documentStoreActions.setPerspectiveRuler((prev) =>
-                    prev ? { ...prev, enabled: !prev.enabled } : null
-                  ),
-              },
-              {
-                id: 'ruler-toggle-snap',
-                label: perspectiveRuler.snapEnabled ? t('Disable Snapping') : t('Enable Snapping'),
-                shortcut: 'Ctrl+Shift+P',
-                disabled: !hasOpenDocument,
-                onClick: () =>
-                  documentStoreActions.setPerspectiveRuler((prev) =>
-                    prev ? { ...prev, snapEnabled: !prev.snapEnabled } : null
-                  ),
-              },
-              {
-                id: 'ruler-toggle-lock',
-                label: perspectiveRuler.locked
-                  ? t('Unlock Handles (Edit Mode)')
-                  : t('Lock Handles (Freeze for Inking)'),
-                disabled: !hasOpenDocument,
-                onClick: () =>
-                  documentStoreActions.setPerspectiveRuler((prev) =>
-                    prev ? { ...prev, locked: !prev.locked } : null
-                  ),
-              },
-              {
-                id: 'ruler-line-count',
-                label: t('Guide Rays ({count} lines)', { count: perspectiveRuler.guideRayCount || 6 }),
-                disabled: !hasOpenDocument,
-                submenu: [2, 4, 6, 8, 12, 16].map((count) => ({
-                  id: `ruler-rays-${count}`,
-                  label: t('{count} Rays per VP', { count }),
-                  checked: (perspectiveRuler.guideRayCount || 6) === count,
+              ]
+            : [
+                {
+                  id: 'ruler-toggle-visibility',
+                  label: perspectiveRuler.enabled
+                    ? t('Hide Perspective Ruler')
+                    : t('Show Perspective Ruler'),
+                  shortcut: 'Ctrl+Shift+R',
+                  disabled: !hasOpenDocument,
                   onClick: () =>
                     documentStoreActions.setPerspectiveRuler((prev) =>
-                      prev ? { ...prev, guideRayCount: count } : null
+                      prev ? { ...prev, enabled: !prev.enabled } : null
                     ),
-                })),
-              },
+                },
+                {
+                  id: 'ruler-toggle-snap',
+                  label: perspectiveRuler.snapEnabled
+                    ? t('Disable Snapping')
+                    : t('Enable Snapping'),
+                  shortcut: 'Ctrl+Shift+P',
+                  disabled: !hasOpenDocument,
+                  onClick: () =>
+                    documentStoreActions.setPerspectiveRuler((prev) =>
+                      prev ? { ...prev, snapEnabled: !prev.snapEnabled } : null
+                    ),
+                },
+                {
+                  id: 'ruler-toggle-lock',
+                  label: perspectiveRuler.locked
+                    ? t('Unlock Handles (Edit Mode)')
+                    : t('Lock Handles (Freeze for Inking)'),
+                  disabled: !hasOpenDocument,
+                  onClick: () =>
+                    documentStoreActions.setPerspectiveRuler((prev) =>
+                      prev ? { ...prev, locked: !prev.locked } : null
+                    ),
+                },
+                {
+                  id: 'ruler-line-count',
+                  label: t('Guide Rays ({count} lines)', {
+                    count: perspectiveRuler.guideRayCount || 6,
+                  }),
+                  disabled: !hasOpenDocument,
+                  submenu: [2, 4, 6, 8, 12, 16].map((count) => ({
+                    id: `ruler-rays-${count}`,
+                    label: t('{count} Rays per VP', { count }),
+                    checked: (perspectiveRuler.guideRayCount || 6) === count,
+                    onClick: () =>
+                      documentStoreActions.setPerspectiveRuler((prev) =>
+                        prev ? { ...prev, guideRayCount: count } : null
+                      ),
+                  })),
+                },
+                {
+                  id: 'ruler-presets',
+                  label: t('Change Perspective Preset'),
+                  disabled: !hasOpenDocument,
+                  submenu: [
+                    {
+                      id: 'ruler-preset-1p',
+                      label: t('1-Point Perspective (Center)'),
+                      onClick: () => {
+                        const next = createDefaultPerspectiveRuler('1-point', dimensions);
+                        next.snapEnabled = perspectiveRuler.snapEnabled;
+                        next.locked = perspectiveRuler.locked;
+                        next.guideRayCount = perspectiveRuler.guideRayCount;
+                        documentStoreActions.setPerspectiveRuler(next);
+                      },
+                    },
+                    {
+                      id: 'ruler-preset-2p',
+                      label: t('2-Point Perspective (Wide Street)'),
+                      onClick: () => {
+                        const next = createDefaultPerspectiveRuler('2-point', dimensions);
+                        next.snapEnabled = perspectiveRuler.snapEnabled;
+                        next.locked = perspectiveRuler.locked;
+                        next.guideRayCount = perspectiveRuler.guideRayCount;
+                        documentStoreActions.setPerspectiveRuler(next);
+                      },
+                    },
+                    {
+                      id: 'ruler-preset-3p-birds',
+                      label: t("3-Point Perspective (Bird's-Eye)"),
+                      onClick: () => {
+                        const next = createDefaultPerspectiveRuler('3-point', dimensions);
+                        next.snapEnabled = perspectiveRuler.snapEnabled;
+                        next.locked = perspectiveRuler.locked;
+                        next.guideRayCount = perspectiveRuler.guideRayCount;
+                        documentStoreActions.setPerspectiveRuler(next);
+                      },
+                    },
+                    {
+                      id: 'ruler-preset-3p-worms',
+                      label: t("3-Point Perspective (Worm's-Eye)"),
+                      onClick: () => {
+                        const base = createDefaultPerspectiveRuler('3-point', dimensions);
+                        base.guideRayCount = perspectiveRuler.guideRayCount;
+                        documentStoreActions.setPerspectiveRuler(
+                          applyWormsEyePreset(base, dimensions)
+                        );
+                      },
+                    },
+                  ],
+                },
+                { id: 'ruler-div-remove', label: '', divider: true },
+                {
+                  id: 'ruler-remove',
+                  label: t('Remove Perspective Ruler from Canvas'),
+                  danger: true,
+                  disabled: !hasOpenDocument,
+                  onClick: () => {
+                    documentStoreActions.setPerspectiveRuler(null);
+                    showToast(t('Removed perspective ruler from canvas'));
+                  },
+                },
+              ]),
+          { id: 'ruler-div-symmetry', label: '', divider: true },
+          {
+            id: 'ruler-symmetry-submenu',
+            label: t('Symmetry Ruler'),
+            checked: isSymmetryActive,
+            disabled: !hasOpenDocument,
+            submenu: [
               {
-                id: 'ruler-presets',
-                label: t('Change Perspective Preset'),
-                disabled: !hasOpenDocument,
-                submenu: [
-                  {
-                    id: 'ruler-preset-1p',
-                    label: t('1-Point Perspective (Center)'),
-                    onClick: () => {
-                      const next = createDefaultPerspectiveRuler('1-point', dimensions);
-                      next.snapEnabled = perspectiveRuler.snapEnabled;
-                      next.locked = perspectiveRuler.locked;
-                      next.guideRayCount = perspectiveRuler.guideRayCount;
-                      documentStoreActions.setPerspectiveRuler(next);
-                    },
-                  },
-                  {
-                    id: 'ruler-preset-2p',
-                    label: t('2-Point Perspective (Wide Street)'),
-                    onClick: () => {
-                      const next = createDefaultPerspectiveRuler('2-point', dimensions);
-                      next.snapEnabled = perspectiveRuler.snapEnabled;
-                      next.locked = perspectiveRuler.locked;
-                      next.guideRayCount = perspectiveRuler.guideRayCount;
-                      documentStoreActions.setPerspectiveRuler(next);
-                    },
-                  },
-                  {
-                    id: 'ruler-preset-3p-birds',
-                    label: t("3-Point Perspective (Bird's-Eye)"),
-                    onClick: () => {
-                      const next = createDefaultPerspectiveRuler('3-point', dimensions);
-                      next.snapEnabled = perspectiveRuler.snapEnabled;
-                      next.locked = perspectiveRuler.locked;
-                      next.guideRayCount = perspectiveRuler.guideRayCount;
-                      documentStoreActions.setPerspectiveRuler(next);
-                    },
-                  },
-                  {
-                    id: 'ruler-preset-3p-worms',
-                    label: t("3-Point Perspective (Worm's-Eye)"),
-                    onClick: () => {
-                      const base = createDefaultPerspectiveRuler('3-point', dimensions);
-                      base.guideRayCount = perspectiveRuler.guideRayCount;
-                      documentStoreActions.setPerspectiveRuler(
-                        applyWormsEyePreset(base, dimensions)
-                      );
-                    },
-                  },
-                ],
-              },
-              { id: 'ruler-div-remove', label: '', divider: true },
-              {
-                id: 'ruler-remove',
-                label: t('Remove Perspective Ruler from Canvas'),
-                danger: true,
+                id: 'ruler-symmetry-toggle',
+                label: isSymmetryActive
+                  ? t('Disable Symmetry Ruler')
+                  : t('Enable Symmetry Ruler'),
+                checked: isSymmetryActive,
                 disabled: !hasOpenDocument,
                 onClick: () => {
-                  documentStoreActions.setPerspectiveRuler(null);
-                  showToast(t('Removed perspective ruler from canvas'));
+                  const next = updateSymmetryRuler({ enabled: !isSymmetryActive });
+                  showToast(
+                    next.enabled
+                      ? t('Symmetry Ruler: ON ({mode})', { mode: next.mode })
+                      : t('Symmetry Ruler: OFF')
+                  );
+                },
+              },
+              { id: 'ruler-symmetry-div-modes', label: '', divider: true },
+              ...SYMMETRY_MODE_OPTIONS.map((opt) => ({
+                id: `ruler-symmetry-mode-${opt.id}`,
+                label: t(opt.label),
+                checked: isSymmetryActive && symmetryRuler.mode === opt.id,
+                disabled: !hasOpenDocument,
+                onClick: () => {
+                  updateSymmetryRuler({ mode: opt.id, enabled: true });
+                  showToast(t('Symmetry Ruler: {mode}', { mode: t(opt.label) }));
+                },
+              })),
+              { id: 'ruler-symmetry-div-options', label: '', divider: true },
+              {
+                id: 'ruler-symmetry-visible',
+                label: t('Show Guide Lines'),
+                checked: symmetryRuler.visible,
+                disabled: !hasOpenDocument || !isSymmetryActive,
+                onClick: () => updateSymmetryRuler({ visible: !symmetryRuler.visible }),
+              },
+              {
+                id: 'ruler-symmetry-lock',
+                label: symmetryRuler.locked
+                  ? t('Unlock Handles (Move Center & Angle)')
+                  : t('Lock Handles (Freeze Center & Angle)'),
+                checked: Boolean(symmetryRuler.locked),
+                disabled: !hasOpenDocument || !isSymmetryActive,
+                onClick: () => updateSymmetryRuler({ locked: !symmetryRuler.locked }),
+              },
+              {
+                id: 'ruler-symmetry-recenter',
+                label: t('Recenter Axis (50%, 50%)'),
+                disabled: !hasOpenDocument || !isSymmetryActive,
+                onClick: () => {
+                  updateSymmetryRuler({ centerX: 0.5, centerY: 0.5 });
+                  showToast(t('Symmetry center reset to (50%, 50%)'));
                 },
               },
             ],
+          },
+        ],
       },
       {
         id: 'view',
@@ -1594,6 +1701,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
       handleUpdateAnimationTimeline,
       hasOpenDocument,
       isAppearanceStudioOpen,
+      isSymmetryActive,
       isTimelapseRecording,
       layers,
       leftHandedMode,
@@ -1602,7 +1710,10 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
       quickBrushPanelVisible,
       perspectiveRuler,
       savedWorkspaces,
+      searchCommandsShortcut,
       straightRuler,
+      symmetryRuler,
+      updateSymmetryRuler,
       redo,
       removeLayerMask,
       resetRotation,

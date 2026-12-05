@@ -647,6 +647,7 @@ export function useNativeEngineViewport({
   nativeActiveRef.current = nativeActive;
   const applyingNativeCameraRef = useRef(false);
   const scheduleOccluderSyncRef = useRef<(() => void) | null>(null);
+  const forceResyncWithSettleRef = useRef<(() => void) | null>(null);
   const lastViewportSigRef = useRef<string>('');
   const lastOccludedSigRef = useRef<string>('');
   const lastBrushSyncSigRef = useRef<string>('');
@@ -775,7 +776,6 @@ export function useNativeEngineViewport({
     let lastOccluderScanMs = 0;
     let deferredAfterDrawing = false;
     let dprMql: MediaQueryList | null = null;
-    let scaleTimer: ReturnType<typeof setTimeout> | null = null;
     let settleTimer: ReturnType<typeof setTimeout> | null = null;
     const observedOccluderEls = new Set<Element>();
     const observedAttrEls = new Set<Element>();
@@ -978,6 +978,7 @@ export function useNativeEngineViewport({
         scheduleSync();
       }, 60);
     };
+    forceResyncWithSettleRef.current = forceResyncWithSettle;
 
     const handleDprChange = () => {
       forceResyncWithSettle();
@@ -998,8 +999,6 @@ export function useNativeEngineViewport({
 
     pushViewportAndOccluders();
     attachDprListener();
-    // Re-sync after async Tauri setZoom() settles when interfaceScale changes
-    scaleTimer = setTimeout(forceResyncWithSettle, 80);
 
     ro?.observe(viewport);
     if (document.body) {
@@ -1044,9 +1043,9 @@ export function useNativeEngineViewport({
 
     return () => {
       scheduleOccluderSyncRef.current = null;
+      forceResyncWithSettleRef.current = null;
       if (rafId !== null) cancelAnimationFrame(rafId);
       if (throttleTimer !== null) clearTimeout(throttleTimer);
-      if (scaleTimer !== null) clearTimeout(scaleTimer);
       if (settleTimer !== null) clearTimeout(settleTimer);
       dprMql?.removeEventListener?.('change', handleDprChange);
       ro?.disconnect();
@@ -1061,17 +1060,42 @@ export function useNativeEngineViewport({
       window.removeEventListener(OCCLUDERS_DIRTY_EVENT, handleOccludersDirty);
       window.visualViewport?.removeEventListener('resize', scheduleSync);
     };
+  }, [nativeActive, isWorkspaceVisible, viewportRef]);
+
+  // Re-sync viewport & occluders after async Tauri setZoom() settles ONLY when interfaceScale changes
+  const prevInterfaceScaleRef = useRef<number>(interfaceScale);
+  useEffect(() => {
+    if (prevInterfaceScaleRef.current === interfaceScale) return;
+    prevInterfaceScaleRef.current = interfaceScale;
+    if (!nativeActive || !isWorkspaceVisible) return;
+    const scaleTimer = setTimeout(() => {
+      forceResyncWithSettleRef.current?.();
+    }, 80);
+    return () => clearTimeout(scaleTimer);
+  }, [nativeActive, isWorkspaceVisible, interfaceScale]);
+
+  // Re-scan occluder rects (and deduplicated viewport bounds) when dock/popover/modal chrome changes,
+  // without tearing down observers or forcing viewport signature resets.
+  // Intentionally excludes `workspaceInteracting` so slider/color drags never trigger spurious
+  // setNativeViewport IPC storms or DirectComposition commits.
+  const openPopoverSig = openPopover ? `${openPopover.colId}:${openPopover.panelId}` : '';
+  const prevChromeSyncSigRef = useRef<string>(
+    `${palettesHidden ? 1 : 0}|${floatingPanelsCount}|${openPopoverSig}|${isUiModalOpen ? 1 : 0}|${isUpdaterModalOpen ? 1 : 0}`
+  );
+  useEffect(() => {
+    const sig = `${palettesHidden ? 1 : 0}|${floatingPanelsCount}|${openPopoverSig}|${isUiModalOpen ? 1 : 0}|${isUpdaterModalOpen ? 1 : 0}`;
+    if (sig === prevChromeSyncSigRef.current) return;
+    prevChromeSyncSigRef.current = sig;
+    if (!nativeActive || !isWorkspaceVisible) return;
+    scheduleOccluderSyncRef.current?.();
   }, [
     nativeActive,
     isWorkspaceVisible,
-    viewportRef,
-    interfaceScale,
     palettesHidden,
     floatingPanelsCount,
-    openPopover,
+    openPopoverSig,
     isUiModalOpen,
     isUpdaterModalOpen,
-    workspaceInteracting,
   ]);
 
   // Trigger an rAF-coalesced occluder resync whenever QuickBrushPanel or Focus HUD positions change

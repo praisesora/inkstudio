@@ -10,7 +10,7 @@
 //! - `masks/<safeKey>.bin` (`[width:u32 LE][height:u32 LE][alpha8Bytes]`)
 
 use crate::document::{
-    CanvasColorMode, CanvasDimensions, Document, LayerNode, LayerNodeMeta,
+    CanvasColorMode, CanvasDimensions, CanvasTextureConfig, Document, LayerNode, LayerNodeMeta,
 };
 use crate::history::unix_now_ms;
 use crate::io::png_codec;
@@ -90,6 +90,8 @@ struct InkProjectManifest {
     animation_timeline: Option<serde_json::Value>,
     #[serde(default)]
     timelapse: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    canvas_texture: Option<CanvasTextureConfig>,
     #[serde(default)]
     work_time_ms: u64,
     #[serde(default)]
@@ -595,6 +597,7 @@ fn write_ink_to_writer<W: Write>(
         straight_ruler: doc.straight_ruler.clone(),
         animation_timeline: doc.animation_timeline.clone(),
         timelapse: doc.timelapse.clone(),
+        canvas_texture: doc.canvas_texture.clone(),
         work_time_ms: doc.work_time_ms,
         preview: preview_manifest,
         saved_at: unix_now_ms(),
@@ -1036,6 +1039,7 @@ pub fn parse_ink_document(
     doc.straight_ruler = manifest.straight_ruler;
     doc.animation_timeline = manifest.animation_timeline;
     doc.timelapse = manifest.timelapse;
+    doc.canvas_texture = manifest.canvas_texture.and_then(|c| c.sanitized());
     doc.work_time_ms = manifest.work_time_ms;
     doc.preview_data_url = preview_data_url;
 

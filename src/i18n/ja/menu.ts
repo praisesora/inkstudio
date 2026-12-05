@@ -41,6 +41,8 @@ export const JA_MENU: TranslationDictionary = {
   'Level Correction...': 'レベル補正...',
   'Binarization...': '二値化...',
   'Resize Canvas...': 'キャンバスサイズを変更...',
+  'Canvas Texture...': 'キャンバステクスチャ...',
+  'Search Commands...': 'コマンドを検索...',
   'Settings...': '環境設定...',
 
   // Select menu
@@ -119,6 +121,18 @@ export const JA_MENU: TranslationDictionary = {
   '2-Point Perspective (Wide Street)': '2点透視（街並み）',
   "3-Point Perspective (Bird's-Eye)": '3点透視（俯瞰）',
   "3-Point Perspective (Worm's-Eye)": '3点透視（アオリ）',
+  'Symmetry Ruler': '対称定規',
+  'Enable Symmetry Ruler': '対称定規を有効化',
+  'Disable Symmetry Ruler': '対称定規を無効化',
+  'Symmetry Ruler: ON ({mode})': '対称定規: ON ({mode})',
+  'Symmetry Ruler: OFF': '対称定規: OFF',
+  'Symmetry Ruler: {mode}': '対称定規: {mode}',
+  'Show Guide Lines': 'ガイド線を表示',
+  'Hide Guide Lines': 'ガイド線を非表示',
+  'Unlock Handles (Move Center & Angle)': 'ハンドルをロック解除（中心・角度を移動）',
+  'Lock Handles (Freeze Center & Angle)': 'ハンドルをロック（中心・角度を固定）',
+  'Recenter Axis (50%, 50%)': '軸の中心をリセット (50%, 50%)',
+  'Symmetry center reset to (50%, 50%)': '対称軸の中心を (50%, 50%) にリセットしました',
 
   // View menu
   'Zoom In': 'ズームイン',

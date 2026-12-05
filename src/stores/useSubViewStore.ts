@@ -6,23 +6,18 @@ import {
 } from '../utils/safeStorage';
 import {
   BoardPoint,
-  DEFAULT_SUB_VIEW_STUDY_FILTER,
   DEFAULT_SUB_VIEW_TRANSFORM,
   SUB_VIEW_MAX_ZOOM,
   SUB_VIEW_MIN_ZOOM,
   SubViewBoardLayoutMode,
   SubViewBoardTool,
-  SubViewGridMode,
   SubViewMode,
-  SubViewStudyFilter,
   SubViewTransform,
-  SubViewValueSteps,
   clampBoardCardScale,
   clampSubViewZoom,
   computeBoardAutoLayout,
   computeNormalizedBoardScale,
   computePlacementForNewBoardItems,
-  sanitizeStudyFilter,
 } from '../utils/subViewEngine';
 
 export { SUB_VIEW_MIN_ZOOM, SUB_VIEW_MAX_ZOOM };
@@ -30,9 +25,6 @@ export type {
   SubViewTransform,
   SubViewMode,
   SubViewBoardTool,
-  SubViewStudyFilter,
-  SubViewValueSteps,
-  SubViewGridMode,
   SubViewBoardLayoutMode,
 };
 
@@ -64,7 +56,6 @@ export interface SubViewImageItem {
   zIndex: number;
   opacity: number; // 0.1..1.0
   locked: boolean;
-  grayscale: boolean; // Per-card B/W override
 }
 
 export interface SubViewStoreState {
@@ -74,8 +65,6 @@ export interface SubViewStoreState {
   boardTool: SubViewBoardTool;
   boardTransform: SubViewTransform;
   boardNeedsInitialFit: boolean;
-  studyFilter: SubViewStudyFilter;
-  sampleDisplayTone: boolean;
   autoEyedropper: boolean;
   manualEyedropper: boolean;
   showList: boolean;
@@ -101,7 +90,6 @@ interface PersistedSubViewItem {
   zIndex?: number;
   opacity?: number;
   locked?: boolean;
-  grayscale?: boolean;
 }
 
 interface PersistedSubViewPayload {
@@ -111,8 +99,6 @@ interface PersistedSubViewPayload {
   boardTool?: SubViewBoardTool;
   boardTransform?: SubViewTransform;
   boardNeedsInitialFit?: boolean;
-  studyFilter?: Partial<SubViewStudyFilter>;
-  sampleDisplayTone?: boolean;
   autoEyedropper?: boolean;
   showList?: boolean;
   showPalette?: boolean;
@@ -262,8 +248,6 @@ function createFallbackState(): SubViewStoreState {
     boardTool: 'select',
     boardTransform: { ...DEFAULT_SUB_VIEW_TRANSFORM, pan: { x: 0, y: 0 } },
     boardNeedsInitialFit: true,
-    studyFilter: { ...DEFAULT_SUB_VIEW_STUDY_FILTER },
-    sampleDisplayTone: false,
     autoEyedropper: true,
     manualEyedropper: false,
     showList: false,
@@ -367,7 +351,6 @@ export function loadSubViewState(): SubViewStoreState {
           typeof r.zIndex === 'number' && Number.isFinite(r.zIndex) ? Math.round(r.zIndex) : idx + 1,
         opacity: clampOpacity(typeof r.opacity === 'number' ? r.opacity : 1),
         locked: Boolean(r.locked),
-        grayscale: Boolean(r.grayscale),
       });
     }
 
@@ -412,8 +395,6 @@ export function loadSubViewState(): SubViewStoreState {
           : isV2
             ? true
             : !hasAnyBoardCoords,
-      studyFilter: sanitizeStudyFilter(parsed.studyFilter as Partial<SubViewStudyFilter>),
-      sampleDisplayTone: Boolean(parsed.sampleDisplayTone),
       autoEyedropper: typeof parsed.autoEyedropper === 'boolean' ? parsed.autoEyedropper : true,
       manualEyedropper: false,
       showList: typeof parsed.showList === 'boolean' ? parsed.showList : false,
@@ -440,18 +421,6 @@ export function loadSubViewState(): SubViewStoreState {
  * Image data URLs live exclusively in IndexedDB.
  */
 export function saveSubViewState(state: SubViewStoreState): void {
-  const sf = state.studyFilter;
-  const compactFilter: Partial<SubViewStudyFilter> = {};
-  if (sf.grayscale) compactFilter.grayscale = true;
-  if (sf.valueSteps !== 0) compactFilter.valueSteps = sf.valueSteps;
-  if (sf.notanThreshold !== 128) compactFilter.notanThreshold = sf.notanThreshold;
-  if (sf.squintBlur) compactFilter.squintBlur = true;
-  if (sf.brightness !== 0) compactFilter.brightness = sf.brightness;
-  if (sf.contrast !== 0) compactFilter.contrast = sf.contrast;
-  if (sf.gridMode !== 'none') compactFilter.gridMode = sf.gridMode;
-  if (sf.splitBw) compactFilter.splitBw = true;
-  if (sf.splitRatio !== 0.5) compactFilter.splitRatio = sf.splitRatio;
-
   const bt = state.boardTransform;
   const hasCustomBoardTransform =
     bt.zoom !== 1 || bt.pan.x !== 0 || bt.pan.y !== 0 || bt.rotation !== 0 || bt.flipX;
@@ -463,8 +432,6 @@ export function saveSubViewState(state: SubViewStoreState): void {
     ...(state.boardTool !== 'select' ? { boardTool: state.boardTool } : {}),
     ...(hasCustomBoardTransform ? { boardTransform: bt } : {}),
     ...(state.boardNeedsInitialFit === false ? { boardNeedsInitialFit: false } : {}),
-    ...(Object.keys(compactFilter).length > 0 ? { studyFilter: compactFilter } : {}),
-    ...(state.sampleDisplayTone ? { sampleDisplayTone: true } : {}),
     ...(state.autoEyedropper === false ? { autoEyedropper: false } : {}),
     ...(state.showList ? { showList: true } : {}),
     ...(state.showPalette ? { showPalette: true } : {}),
@@ -494,7 +461,6 @@ export function saveSubViewState(state: SubViewStoreState): void {
       if (item.zIndex !== 1) entry.zIndex = item.zIndex;
       if (item.opacity !== 1) entry.opacity = item.opacity;
       if (item.locked) entry.locked = true;
-      if (item.grayscale) entry.grayscale = true;
       return entry;
     }),
   };
@@ -591,7 +557,6 @@ export const subViewStoreActions = {
         zIndex: nextZ++,
         opacity: 1,
         locked: false,
-        grayscale: false,
       };
     });
 
@@ -739,7 +704,6 @@ export const subViewStoreActions = {
         | 'zIndex'
         | 'opacity'
         | 'locked'
-        | 'grayscale'
       >
     >,
     shouldPersist = true
@@ -773,7 +737,6 @@ export const subViewStoreActions = {
               : item.zIndex,
           opacity: patch.opacity !== undefined ? clampOpacity(patch.opacity) : item.opacity,
           locked: patch.locked !== undefined ? patch.locked : item.locked,
-          grayscale: patch.grayscale !== undefined ? patch.grayscale : item.grayscale,
         };
       }),
     }));
@@ -874,99 +837,6 @@ export const subViewStoreActions = {
     }));
     persist();
     void saveSubViewImageToIdb(id, src);
-  },
-
-  updateStudyFilter(patch: Partial<SubViewStudyFilter>, shouldPersist = true): void {
-    useSubViewStore.setState((prev) => ({
-      studyFilter: sanitizeStudyFilter({ ...prev.studyFilter, ...patch }),
-    }));
-    if (shouldPersist) persist();
-  },
-
-  toggleGrayscale(): void {
-    useSubViewStore.setState((prev) => {
-      const nextGray = !prev.studyFilter.grayscale;
-      return {
-        studyFilter: {
-          ...prev.studyFilter,
-          grayscale: nextGray,
-          // Turning off B/W also exits value posterize / split-BW smoothly
-          valueSteps: nextGray ? prev.studyFilter.valueSteps : 0,
-          splitBw: nextGray ? false : prev.studyFilter.splitBw,
-        },
-      };
-    });
-    persist();
-  },
-
-  setValueSteps(steps: SubViewValueSteps): void {
-    useSubViewStore.setState((prev) => ({
-      studyFilter: {
-        ...prev.studyFilter,
-        valueSteps: steps,
-        grayscale: steps > 0 ? true : prev.studyFilter.grayscale,
-        splitBw: steps > 0 ? false : prev.studyFilter.splitBw,
-      },
-    }));
-    persist();
-  },
-
-  cycleValueSteps(): void {
-    const cur = useSubViewStore.getState().studyFilter.valueSteps;
-    const next: SubViewValueSteps = cur === 0 ? 2 : cur === 2 ? 3 : cur === 3 ? 5 : 0;
-    subViewStoreActions.setValueSteps(next);
-  },
-
-  toggleSquintBlur(): void {
-    useSubViewStore.setState((prev) => ({
-      studyFilter: {
-        ...prev.studyFilter,
-        squintBlur: !prev.studyFilter.squintBlur,
-      },
-    }));
-    persist();
-  },
-
-  toggleSplitBw(): void {
-    useSubViewStore.setState((prev) => {
-      const nextSplit = !prev.studyFilter.splitBw;
-      return {
-        studyFilter: {
-          ...prev.studyFilter,
-          splitBw: nextSplit,
-          grayscale: nextSplit ? false : prev.studyFilter.grayscale,
-          valueSteps: nextSplit ? 0 : prev.studyFilter.valueSteps,
-        },
-      };
-    });
-    persist();
-  },
-
-  cycleGridMode(): void {
-    const order: SubViewGridMode[] = ['none', 'thirds', 'grid4', 'grid8', 'golden', 'crosshair'];
-    useSubViewStore.setState((prev) => {
-      const idx = order.indexOf(prev.studyFilter.gridMode);
-      const next = order[(idx + 1) % order.length];
-      return {
-        studyFilter: {
-          ...prev.studyFilter,
-          gridMode: next,
-        },
-      };
-    });
-    persist();
-  },
-
-  resetStudyFilter(): void {
-    useSubViewStore.setState({
-      studyFilter: { ...DEFAULT_SUB_VIEW_STUDY_FILTER },
-    });
-    persist();
-  },
-
-  toggleSampleDisplayTone(): void {
-    useSubViewStore.setState((prev) => ({ sampleDisplayTone: !prev.sampleDisplayTone }));
-    persist();
   },
 
   setAutoEyedropper(enabled: boolean): void {

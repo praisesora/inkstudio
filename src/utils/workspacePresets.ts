@@ -54,6 +54,59 @@ import {
   WorkspacePresetId,
 } from '../types/workspace';
 
+export type AdaptiveTabDensity = 'full' | 'active-label' | 'icons-only';
+
+/**
+ * Estimates the pixel width required for a docked/floating tab showing icon + label.
+ * Accounts for wider CJK glyphs so tabs gracefully switch to compact icons before clipping.
+ */
+export function estimateDockTabLabelWidth(label: string): number {
+  let textW = 0;
+  for (let i = 0; i < label.length; i += 1) {
+    const code = label.charCodeAt(i);
+    textW += code > 0x2e7f ? 11 : 6.4;
+  }
+  // Icon (12px) + gap (4px) + horizontal padding (12px) + small margin
+  return Math.ceil(Math.min(96, textW) + 30);
+}
+
+/**
+ * Picks the cleanest non-overflowing tab presentation for a panel header bar:
+ * - 'full': all tabs display icon + short label when everything fits cleanly
+ * - 'active-label': active tab shows icon + label while inactive tabs collapse to crisp icons
+ * - 'icons-only': ultra-narrow / many-tab strips show compact icons for all tabs
+ */
+export function resolveAdaptiveTabDensity(
+  panelCount: number,
+  labels: readonly string[],
+  activeIndex: number,
+  availableWidth: number
+): AdaptiveTabDensity {
+  if (panelCount <= 1) return 'full';
+  const safeAvail = Math.max(48, availableWidth);
+  const gapPx = 2;
+  const totalGaps = Math.max(0, panelCount - 1) * gapPx;
+
+  let fullWidth = totalGaps;
+  for (let i = 0; i < panelCount; i += 1) {
+    fullWidth += estimateDockTabLabelWidth(labels[i] ?? '');
+  }
+  if (fullWidth <= safeAvail) {
+    return 'full';
+  }
+
+  const iconOnlyWidth = 24;
+  const safeActiveIdx = activeIndex >= 0 && activeIndex < panelCount ? activeIndex : 0;
+  const activeLabelWidth = estimateDockTabLabelWidth(labels[safeActiveIdx] ?? '');
+  const activeExpandedWidth =
+    activeLabelWidth + (panelCount - 1) * iconOnlyWidth + totalGaps;
+  if (activeExpandedWidth <= safeAvail) {
+    return 'active-label';
+  }
+
+  return 'icons-only';
+}
+
 export const WORKSPACE_STORAGE_KEY = 'ink_studio_workspace_v1';
 
 const VALID_PANEL_SET = new Set<string>(ALL_DOCK_PANEL_IDS);
@@ -121,7 +174,7 @@ export const DEFAULT_ILLUSTRATION_LAYOUT: WorkspaceLayout = {
       groups: [
         {
           id: 'grp-navigator-subview',
-          panelIds: ['navigator', 'sub-view', 'info'],
+          panelIds: ['navigator', 'sub-view', 'studio-3d', 'info'],
           activePanelId: 'navigator',
           heightRatio: 0.26,
         },
@@ -217,7 +270,7 @@ export const MANGA_STUDIO_LAYOUT: WorkspaceLayout = {
       groups: [
         {
           id: 'grp-manga-nav-subview',
-          panelIds: ['navigator', 'sub-view', 'info'],
+          panelIds: ['navigator', 'sub-view', 'studio-3d', 'info'],
           activePanelId: 'navigator',
           heightRatio: 0.26,
         },
@@ -275,7 +328,7 @@ export const MINIMALIST_TABLET_LAYOUT: WorkspaceLayout = {
       groups: [
         {
           id: 'grp-tablet-layers',
-          panelIds: ['navigator', 'sub-view', 'info', 'layers', 'history', 'auto-actions', 'quick-access'],
+          panelIds: ['navigator', 'sub-view', 'studio-3d', 'info', 'layers', 'history', 'auto-actions', 'quick-access'],
           activePanelId: 'layers',
           heightRatio: 1,
         },
@@ -313,7 +366,7 @@ export const PHOTOSHOP_STUDIO_LAYOUT: WorkspaceLayout = {
       groups: [
         {
           id: 'grp-ps-util',
-          panelIds: ['navigator', 'sub-view', 'info', 'history', 'quick-access', 'auto-actions'],
+          panelIds: ['navigator', 'sub-view', 'studio-3d', 'info', 'history', 'quick-access', 'auto-actions'],
           activePanelId: 'navigator',
           heightRatio: 1,
         },
@@ -414,7 +467,7 @@ export const CLIP_STUDIO_LAYOUT: WorkspaceLayout = {
       groups: [
         {
           id: 'grp-csp-navigator',
-          panelIds: ['navigator', 'sub-view', 'info'],
+          panelIds: ['navigator', 'sub-view', 'studio-3d', 'info'],
           activePanelId: 'navigator',
           heightRatio: 0.26,
         },
@@ -2325,7 +2378,7 @@ function sanitizeCommandBarIds(raw: unknown): CommandActionId[] {
   return out;
 }
 
-const AUTO_MIGRATED_PANELS: DockPanelId[] = ['info'];
+const AUTO_MIGRATED_PANELS: DockPanelId[] = ['info', 'studio-3d'];
 
 function attachMigratedPanelToLayout(
   layout: WorkspaceLayout,

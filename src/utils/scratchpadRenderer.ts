@@ -232,7 +232,10 @@ function evalTaperFactors(
   const minDens = clamp(taper.minDensityRatio ?? 0, 0, 1);
   return {
     size: taper.affectSize !== false ? minSize + (1 - minSize) * factor : 1,
-    opacity: taper.affectOpacity || mode === 3 ? minDens + (1 - minDens) * factor : 1,
+    opacity:
+      taper.affectOpacity || taper.affectDensity || mode === 3
+        ? minDens + (1 - minDens) * factor
+        : 1,
   };
 }
 
@@ -354,13 +357,21 @@ export function renderSingleScratchpadStroke2D(
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
 
+  const flipHMode = bs.flipH ?? 'none';
+  const flipVMode = bs.flipV ?? 'none';
+  let dabIndex = 0;
+
   const drawDab = (
     x: number,
     y: number,
     diam: number,
     angleRad: number,
-    alpha: number
+    alpha: number,
+    tiltX = 0,
+    tiltY = 0,
+    twist = 0
   ) => {
+    const idx = dabIndex++;
     const jSize = sizeJitter > 0.001 ? 1 - rand() * sizeJitter : 1;
     const d = Math.max(0.8, diam * jSize);
     const jFlow = flowJitter > 0.001 ? 1 - rand() * flowJitter : 1;
@@ -408,6 +419,12 @@ export function renderSingleScratchpadStroke2D(
       case 'initial-direction':
         dynAngle = initialAngle;
         break;
+      case 'tilt':
+        dynAngle = Math.hypot(tiltX, tiltY) > 0.1 ? Math.atan2(tiltY, tiltX) : angleRad;
+        break;
+      case 'twist':
+        dynAngle = (twist * Math.PI) / 180;
+        break;
       case 'random':
         dynAngle = (rand() * 2 - 1) * Math.PI * angleRandScale;
         break;
@@ -418,6 +435,26 @@ export function renderSingleScratchpadStroke2D(
         dynAngle = 0;
     }
     const rot = baseAngleRad + dynAngle + (rand() * 2 - 1) * Math.PI * angleJitter;
+    const flipX =
+      flipHMode === 'alternate'
+        ? idx % 2 === 1
+          ? -1
+          : 1
+        : flipHMode === 'random'
+          ? rand() < 0.5
+            ? -1
+            : 1
+          : 1;
+    const flipY =
+      flipVMode === 'alternate'
+        ? idx % 2 === 1
+          ? -1
+          : 1
+        : flipVMode === 'random'
+          ? rand() < 0.5
+            ? -1
+            : 1
+          : 1;
 
     const rx = Math.max(0.5, (thicknessVertical ? d * thickness : d) * 0.5);
     const ry = Math.max(0.5, (thicknessVertical ? d : d * thickness) * 0.5);
@@ -426,6 +463,7 @@ export function renderSingleScratchpadStroke2D(
       ctx.save();
       ctx.translate(px, py);
       ctx.rotate(rot);
+      if (flipX !== 1 || flipY !== 1) ctx.scale(flipX, flipY);
       ctx.globalAlpha = a;
       ctx.drawImage(tintedTip || tipImg, -rx, -ry, rx * 2, ry * 2);
       ctx.restore();
@@ -471,6 +509,19 @@ export function renderSingleScratchpadStroke2D(
   if (naturalMode) {
     const strands = Math.max(6, Math.min(20, Math.round((bs.bristle?.count ?? 20) * 0.5)));
     const splay = clamp(bs.bristle?.splay ?? 0.35, 0, 1);
+    const clumping = clamp(bs.bristle?.clumping ?? 0.35, 0, 1);
+    const irregularity = clamp(bs.bristle?.irregularity ?? 0.3, 0, 1);
+    const edgeRidge = clamp(bs.bristle?.edgeRidge ?? 0.2, 0, 1);
+    const strandOffsets: number[] = [];
+    const strandWeights: number[] = [];
+    for (let b = 0; b < strands; b++) {
+      const uniform = strands > 1 ? (b / (strands - 1)) * 2 - 1 : 0;
+      const clumpIdx = Math.floor((b / Math.max(1, strands)) * 4);
+      const clumpCenter = ((clumpIdx + 0.5) / 4) * 2 - 1;
+      const jitter = (rand() * 2 - 1) * 0.14 * irregularity;
+      strandOffsets.push(clamp(uniform * (1 - clumping * 0.45) + clumpCenter * (clumping * 0.45) + jitter, -1, 1));
+      strandWeights.push(0.7 + 0.6 * (1 - irregularity * 0.5 + rand() * irregularity));
+    }
     let arcAcc = 0;
     for (let i = 1; i < pts.length; i++) {
       const p0 = pts[i - 1];
@@ -494,14 +545,15 @@ export function renderSingleScratchpadStroke2D(
         globalCurve
       );
       for (let b = 0; b < strands; b++) {
-        const frac = strands > 1 ? (b / (strands - 1)) * 2 - 1 : 0;
+        const frac = strandOffsets[b];
         const off = frac * avgW * 0.45;
+        const edgeBoost = 1 + Math.abs(frac) * edgeRidge * 0.5;
         ctx.globalAlpha = clamp(
-          segAlpha * (0.4 + 0.5 * (1 - Math.abs(frac) * 0.4)),
+          segAlpha * (0.4 + 0.5 * (1 - Math.abs(frac) * 0.4)) * edgeBoost,
           0.02,
           1
         );
-        ctx.lineWidth = Math.max(1.0, (avgW / strands) * 1.4);
+        ctx.lineWidth = Math.max(1.0, (avgW / strands) * 1.4 * strandWeights[b]);
         ctx.beginPath();
         ctx.moveTo(p0.x + nx * off, p0.y + ny * off);
         ctx.lineTo(p1.x + nx * off, p1.y + ny * off);
@@ -516,7 +568,16 @@ export function renderSingleScratchpadStroke2D(
   if (pts.length === 1 || totalLen < 0.25) {
     const p = pts[0];
     const diam = evalBrushWidth(bs, p.pressure, globalCurve);
-    drawDab(p.x, p.y, diam, initialAngle, evalBrushAlpha(bs, flow, p.pressure, 1, globalCurve));
+    drawDab(
+      p.x,
+      p.y,
+      diam,
+      initialAngle,
+      evalBrushAlpha(bs, flow, p.pressure, 1, globalCurve),
+      p.tiltX,
+      p.tiltY,
+      p.twist
+    );
     ctx.restore();
     return;
   }
@@ -530,7 +591,10 @@ export function renderSingleScratchpadStroke2D(
     pts[0].y,
     evalBrushWidth(bs, pts[0].pressure, globalCurve) * firstTaper.size,
     initialAngle,
-    evalBrushAlpha(bs, flow, pts[0].pressure, firstTaper.opacity, globalCurve)
+    evalBrushAlpha(bs, flow, pts[0].pressure, firstTaper.opacity, globalCurve),
+    pts[0].tiltX,
+    pts[0].tiltY,
+    pts[0].twist
   );
 
   for (let i = 1; i < pts.length; i++) {
@@ -550,6 +614,9 @@ export function renderSingleScratchpadStroke2D(
       const x = p0.x + dx * t;
       const y = p0.y + dy * t;
       const pressure = p0.pressure + (p1.pressure - p0.pressure) * t;
+      const tiltX = p0.tiltX + (p1.tiltX - p0.tiltX) * t;
+      const tiltY = p0.tiltY + (p1.tiltY - p0.tiltY) * t;
+      const twist = p0.twist + (p1.twist - p0.twist) * t;
       const taper = evalTaperFactors(bs.taper, arcAcc + s, totalLen);
       const diam = evalBrushWidth(bs, pressure, globalCurve) * taper.size;
       const step = Math.max(1.0, diam * spacingRatio);
@@ -559,7 +626,10 @@ export function renderSingleScratchpadStroke2D(
           y,
           diam,
           segAngle,
-          evalBrushAlpha(bs, flow, pressure, taper.opacity, globalCurve)
+          evalBrushAlpha(bs, flow, pressure, taper.opacity, globalCurve),
+          tiltX,
+          tiltY,
+          twist
         );
       }
       s += step;

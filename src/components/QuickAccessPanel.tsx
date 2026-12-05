@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   LayoutGrid,
   List,
@@ -27,6 +27,10 @@ import { ToolType, isPaintTool } from '../types/editor';
 import { ThemePreset } from '../types/settings';
 import { COMMAND_CATALOG, CommandActionId, QuickAccessItem } from '../types/workspace';
 import { ALL_BUILTIN_BRUSHES } from '../utils/presetBrushes';
+import {
+  isBuiltinBrushDeleted,
+  subscribeDeletedBuiltinBrushesChanged,
+} from '../utils/brushStorage';
 import { migrateLegacyPresetId } from '../utils/brushPresetManager';
 import { activateSubToolPreset } from '../utils/subToolNavigation';
 import {
@@ -121,6 +125,15 @@ export const QuickAccessPanel: React.FC<QuickAccessPanelProps> = React.memo(({
 
   const [isEditing, setIsEditing] = useState(false);
   const [addTab, setAddTab] = useState<'command' | 'tool' | 'brush'>('command');
+  const [, setDeletedBuiltinRev] = useState(0);
+
+  useEffect(
+    () =>
+      subscribeDeletedBuiltinBrushesChanged(() => {
+        setDeletedBuiltinRev((v) => v + 1);
+      }),
+    []
+  );
 
   const handleActivateItem = (item: QuickAccessItem) => {
     if (item.kind === 'command' && item.commandId) {
@@ -468,7 +481,7 @@ export const QuickAccessPanel: React.FC<QuickAccessPanelProps> = React.memo(({
               ))}
 
             {addTab === 'brush' &&
-              ALL_BUILTIN_BRUSHES.map((b) => (
+              ALL_BUILTIN_BRUSHES.filter((b) => !isBuiltinBrushDeleted(b.id)).map((b) => (
                 <button
                   key={b.id}
                   type="button"

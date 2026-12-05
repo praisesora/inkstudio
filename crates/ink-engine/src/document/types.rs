@@ -483,6 +483,51 @@ fn default_doc_tone_frequency() -> f32 {
     60.0
 }
 
+fn default_canvas_texture_strength() -> f32 {
+    0.45
+}
+
+fn default_canvas_texture_scale() -> f32 {
+    1.0
+}
+
+/// Document-level non-destructive canvas/paper surface texture overlay.
+/// Rendered above the entire composited layer stack and intentionally hidden from the Layers panel.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CanvasTextureConfig {
+    /// Built-in surface texture identifier (e.g., `"linen-canvas"`, `"cold-press-watercolor"`).
+    pub texture_id: String,
+    /// Overlay strength in `0.0..=1.0`.
+    #[serde(default = "default_canvas_texture_strength")]
+    pub strength: f32,
+    /// Document-space pattern scale multiplier in `0.25..=4.0`.
+    #[serde(default = "default_canvas_texture_scale")]
+    pub scale: f32,
+}
+
+impl CanvasTextureConfig {
+    /// Normalizes and validates texture configuration; returns `None` if disabled/empty.
+    pub fn sanitized(mut self) -> Option<Self> {
+        let trimmed = self.texture_id.trim().to_string();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+            return None;
+        }
+        self.texture_id = trimmed;
+        self.strength = if self.strength.is_finite() {
+            self.strength.clamp(0.0, 1.0)
+        } else {
+            default_canvas_texture_strength()
+        };
+        self.scale = if self.scale.is_finite() {
+            self.scale.clamp(0.25, 4.0)
+        } else {
+            default_canvas_texture_scale()
+        };
+        Some(self)
+    }
+}
+
 /// Partial property update sent from React layer panel / sliders to Rust.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -552,6 +597,8 @@ pub struct DocumentMetaSnapshot {
     pub animation_timeline: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timelapse: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canvas_texture: Option<CanvasTextureConfig>,
     #[serde(default)]
     pub work_time_ms: u64,
 }

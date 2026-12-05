@@ -221,8 +221,14 @@ export function useCanvasEffects({
         const el = pointerStatRef.current;
         if (!el || !detail) return;
         const parts: string[] = [];
-        if (showCursorCoordinates && detail.x !== null && detail.x !== undefined) {
-          parts.push(`${detail.x}, ${detail.y}`);
+        if (
+          showCursorCoordinates &&
+          detail.x !== null &&
+          detail.x !== undefined &&
+          Number.isFinite(detail.x) &&
+          Number.isFinite(detail.y)
+        ) {
+          parts.push(`${Math.round(detail.x)}, ${Math.round(detail.y)}`);
         }
         if (showPressureInStatusBar && detail.pressure > 0) {
           parts.push(`${Math.round(detail.pressure * 100)}%`);

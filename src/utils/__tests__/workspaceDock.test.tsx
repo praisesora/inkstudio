@@ -7,6 +7,7 @@ import {
   findPanelLocation,
   listVisiblePanelIds,
   loadWorkspaceState,
+  resolveAdaptiveTabDensity,
   sanitizeLayout,
 } from '../workspacePresets';
 import { useWorkspaceStore, workspaceStoreActions } from '../../stores/useWorkspaceStore';
@@ -629,6 +630,53 @@ describe('Activated Components (BrushSizePalette, StatusBar, DocumentTabBar) in 
     }
   });
 
+  it('renders only a single dirty star in DocumentTabBar even if a document name carries legacy trailing asterisks', () => {
+    const docs: DocumentTab[] = [
+      {
+        id: 'doc-dirty-legacy',
+        name: 'Untitled*',
+        isDirty: true,
+        dimensions: { width: 1920, height: 1080, dpi: 300 },
+        colorMode: 'color',
+        layers: [],
+        activeLayerId: 'l1',
+      },
+      {
+        id: 'doc-clean-legacy',
+        name: 'Sketch**',
+        isDirty: false,
+        dimensions: { width: 1920, height: 1080, dpi: 300 },
+        colorMode: 'color',
+        layers: [],
+        activeLayerId: 'l2',
+      },
+    ];
+
+    act(() => {
+      root = createRoot(dom.container as unknown as Element);
+      root.render(
+        <DocumentTabBar
+          documents={docs}
+          activeDocumentId="doc-dirty-legacy"
+          onSelectDocument={() => {}}
+          onCloseDocument={() => {}}
+          onNewDocument={() => {}}
+        />
+      );
+    });
+
+    const tabBar = dom.container.findByAttr('data-testid', 'document-tab-bar');
+    const dirtyStar = dom.container.findByAttr('data-testid', 'dirty-indicator-doc-dirty-legacy');
+    const cleanStar = dom.container.findByAttr('data-testid', 'dirty-indicator-doc-clean-legacy');
+
+    expect(dirtyStar?.textContent).toBe('*');
+    expect(cleanStar).toBeNull();
+    expect(tabBar?.textContent).toContain('Untitled*');
+    expect(tabBar?.textContent).not.toContain('**');
+    expect(tabBar?.textContent).toContain('Sketch');
+    expect(tabBar?.textContent).not.toContain('Sketch*');
+  });
+
   it('portals the Sub Tool three-dot panel menu to document.body with fixed viewport-clamped positioning', () => {
     const group = {
       id: 'grp-subtool',
@@ -778,5 +826,57 @@ describe('Activated Components (BrushSizePalette, StatusBar, DocumentTabBar) in 
         });
       }
     }
+  });
+
+  it('adapts docked multi-tab headers cleanly without squishing or truncating labels mid-word', () => {
+    const colorLabels = ['Color', 'Sliders', 'Sets', 'Recent'];
+    // Wide dock shows full labels for all tabs
+    expect(resolveAdaptiveTabDensity(4, colorLabels, 1, 300)).toBe('full');
+    // Standard 224px right dock (~168px tab strip) shows active tab label + crisp inactive icons
+    expect(resolveAdaptiveTabDensity(4, colorLabels, 1, 168)).toBe('active-label');
+    // Very narrow split cell falls back to compact icon tabs
+    expect(resolveAdaptiveTabDensity(4, colorLabels, 1, 96)).toBe('icons-only');
+
+    // Render a 4-tab color group in a default 224px right dock column
+    const group = {
+      id: 'grp-color',
+      panelIds: ['color' as const, 'color-sliders' as const, 'color-sets' as const, 'color-history' as const],
+      activePanelId: 'color-sliders' as const,
+      heightRatio: 0.3,
+    };
+    const col = { id: 'col-right-main', width: 224, collapsed: false, groups: [group] };
+
+    act(() => {
+      root = createRoot(dom.container as unknown as Element);
+      root.render(
+        <DockGroupView
+          side="right"
+          col={col}
+          group={group}
+          themePreset="modern"
+          draggingPanelId={null}
+          onStartDragPanel={() => {}}
+          onEndDragPanel={() => {}}
+          renderPanelBody={(panelId) => <div data-testid={`panel-body-${panelId}`}>{panelId}</div>}
+        />
+      );
+    });
+
+    const activeTab = dom.container.findByAttr('data-testid', 'dock-tab-color-sliders');
+    const inactiveColorTab = dom.container.findByAttr('data-testid', 'dock-tab-color');
+    const inactiveSetsTab = dom.container.findByAttr('data-testid', 'dock-tab-color-sets');
+    const inactiveHistoryTab = dom.container.findByAttr('data-testid', 'dock-tab-color-history');
+
+    // Active tab shows readable label; inactive tabs collapse cleanly to icons with accessible aria-label
+    expect(activeTab?.textContent).toBe('Sliders');
+    expect(inactiveColorTab?.textContent).toBe('');
+    expect(inactiveColorTab?.getAttribute('aria-label')).toBe('Color Wheel');
+    expect(inactiveSetsTab?.textContent).toBe('');
+    expect(inactiveHistoryTab?.textContent).toBe('');
+
+    // Simplified header keeps Collapse (-) and Options (...) while moving Detach into the menu
+    expect(dom.container.findByAttr('data-testid', 'dock-collapse-group-btn-color-sliders')).not.toBeNull();
+    expect(dom.container.findByAttr('data-testid', 'dock-menu-btn-color-sliders')).not.toBeNull();
+    expect(dom.container.findByAttr('data-testid', 'dock-detach-btn-color-sliders')).toBeNull();
   });
 });

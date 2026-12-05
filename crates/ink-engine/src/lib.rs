@@ -55,9 +55,9 @@ pub use compositor::{
     SoftProofConfig, StackCacheStats, WgpuCompositor,
 };
 pub use document::{
-    BlendMode, CanvasColorMode, CanvasDimensions, ComicFrame, Document, DocumentId,
-    DocumentManager, DocumentMetaSnapshot, ExpressionColor, LayerColorLabel, LayerId, LayerNode,
-    LayerNodeMeta, LayerPropsPatch, LayerType, ToneDensityType, ToneDotShape,
+    BlendMode, CanvasColorMode, CanvasDimensions, CanvasTextureConfig, ComicFrame, Document,
+    DocumentId, DocumentManager, DocumentMetaSnapshot, ExpressionColor, LayerColorLabel, LayerId,
+    LayerNode, LayerNodeMeta, LayerPropsPatch, LayerType, ToneDensityType, ToneDotShape,
 };
 pub use engine::{EngineConfig, EngineHandle, EnginePerfSnapshot};
 pub use history::{

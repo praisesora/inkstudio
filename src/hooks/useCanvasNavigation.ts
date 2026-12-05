@@ -649,6 +649,118 @@ export function formatZoomPercent(zoom: number): string {
 }
 
 export const VIEWPORT_FIT_PADDING = 48;
+/** Minimum visible strip (in viewport CSS pixels) of the artboard kept reachable inside the viewport. */
+export const MIN_VISIBLE_CANVAS_MARGIN_PX = 64;
+
+/**
+ * Clamps `(pan.x, pan.y)` in viewport CSS pixels so at least a generous visible margin
+ * of the rotated, zoomed artboard remains reachable inside `[0..viewportW, 0..viewportH]`,
+ * and recovers non-finite (`NaN`/`Infinity`) pan values cleanly to the viewport center.
+ * Matches `clamp_pan_to_viewport` in `crates/ink-engine/src/camera.rs`.
+ */
+export function clampPanToViewport(
+  pan: { x: number; y: number },
+  zoom: number,
+  rotationDeg: number,
+  dimensions: CanvasDimensions | undefined,
+  viewportW: number,
+  viewportH: number
+): { x: number; y: number } {
+  const hasViewport =
+    Number.isFinite(viewportW) &&
+    Number.isFinite(viewportH) &&
+    viewportW > 0 &&
+    viewportH > 0;
+  const fallbackX = hasViewport ? viewportW * 0.5 : 0;
+  const fallbackY = hasViewport ? viewportH * 0.5 : 0;
+
+  const safeX = Number.isFinite(pan?.x) ? pan.x : fallbackX;
+  const safeY = Number.isFinite(pan?.y) ? pan.y : fallbackY;
+
+  if (
+    !hasViewport ||
+    !dimensions ||
+    !Number.isFinite(dimensions.width) ||
+    !Number.isFinite(dimensions.height) ||
+    dimensions.width <= 0 ||
+    dimensions.height <= 0
+  ) {
+    return { x: safeX, y: safeY };
+  }
+
+  const safeZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Number.isFinite(zoom) ? zoom : 1.0));
+  const safeRot = Number.isFinite(rotationDeg) ? rotationDeg : 0;
+  const rad = (safeRot * Math.PI) / 180;
+  const absCos = Math.abs(Math.cos(rad));
+  const absSin = Math.abs(Math.sin(rad));
+
+  const halfW = (dimensions.width * absCos + dimensions.height * absSin) * 0.5 * safeZoom;
+  const halfH = (dimensions.width * absSin + dimensions.height * absCos) * 0.5 * safeZoom;
+
+  const minVisX = Math.min(MIN_VISIBLE_CANVAS_MARGIN_PX, halfW * 2, viewportW * 0.5);
+  const minVisY = Math.min(MIN_VISIBLE_CANVAS_MARGIN_PX, halfH * 2, viewportH * 0.5);
+
+  const minPanX = minVisX - halfW;
+  const maxPanX = viewportW - minVisX + halfW;
+  const minPanY = minVisY - halfH;
+  const maxPanY = viewportH - minVisY + halfH;
+
+  const loX = Math.min(minPanX, maxPanX);
+  const hiX = Math.max(minPanX, maxPanX);
+  const loY = Math.min(minPanY, maxPanY);
+  const hiY = Math.max(minPanY, maxPanY);
+
+  return {
+    x: Math.min(hiX, Math.max(loX, safeX)),
+    y: Math.min(hiY, Math.max(loY, safeY)),
+  };
+}
+
+/**
+ * Returns `true` when the artboard bounding box is completely outside (or barely grazing < 4px)
+ * the visible viewport `[0..viewportW, 0..viewportH]`, or when camera transforms are non-finite.
+ */
+export function isCanvasOffscreen(
+  pan: { x: number; y: number },
+  zoom: number,
+  rotationDeg: number,
+  dimensions: CanvasDimensions | undefined,
+  viewportW: number,
+  viewportH: number
+): boolean {
+  if (
+    !Number.isFinite(viewportW) ||
+    !Number.isFinite(viewportH) ||
+    viewportW <= 0 ||
+    viewportH <= 0 ||
+    !dimensions ||
+    !Number.isFinite(dimensions.width) ||
+    !Number.isFinite(dimensions.height) ||
+    dimensions.width <= 0 ||
+    dimensions.height <= 0
+  ) {
+    return false;
+  }
+  if (
+    !Number.isFinite(pan?.x) ||
+    !Number.isFinite(pan?.y) ||
+    !Number.isFinite(zoom) ||
+    zoom <= 0 ||
+    !Number.isFinite(rotationDeg)
+  ) {
+    return true;
+  }
+  const rad = (rotationDeg * Math.PI) / 180;
+  const absCos = Math.abs(Math.cos(rad));
+  const absSin = Math.abs(Math.sin(rad));
+  const halfW = (dimensions.width * absCos + dimensions.height * absSin) * 0.5 * zoom;
+  const halfH = (dimensions.width * absSin + dimensions.height * absCos) * 0.5 * zoom;
+
+  const overlapX = Math.min(pan.x + halfW, viewportW) - Math.max(pan.x - halfW, 0);
+  const overlapY = Math.min(pan.y + halfH, viewportH) - Math.max(pan.y - halfH, 0);
+  const minThreshold = Math.min(4, halfW * 2, halfH * 2);
+  return overlapX < minThreshold || overlapY < minThreshold;
+}
 
 /**
  * Calculates adaptive zoom based on layer/canvas dimensions and viewport size.
@@ -695,6 +807,7 @@ export function calculateAdaptiveZoom(
 interface UseCanvasNavigationProps {
   dimensions?: CanvasDimensions;
   activeDocumentId?: string | null;
+  appView?: 'home' | 'workspace';
   onUndo?: () => void;
   onRedo?: () => void;
 }
@@ -702,6 +815,7 @@ interface UseCanvasNavigationProps {
 export function useCanvasNavigation({
   dimensions,
   activeDocumentId = null,
+  appView = 'workspace',
   onUndo,
   onRedo,
 }: UseCanvasNavigationProps = {}) {
@@ -949,6 +1063,27 @@ export function useCanvasNavigation({
 
   const hasInitializedCenterRef = useRef<boolean>(false);
 
+  const clampPan = useCallback(
+    (
+      nextPan: { x: number; y: number },
+      targetZoom: number = zoomRef.current,
+      targetRotation: number = rotationRef.current
+    ): { x: number; y: number } => {
+      const vp = viewportRef.current;
+      const vw = vp?.clientWidth ?? 0;
+      const vh = vp?.clientHeight ?? 0;
+      return clampPanToViewport(
+        nextPan,
+        targetZoom,
+        targetRotation,
+        dimensionsRef.current,
+        vw,
+        vh
+      );
+    },
+    []
+  );
+
   const setZoom = useCallback(
     (newZoomOrFn: number | ((prev: number) => number)) => {
       cancelSmoothWheelZoom();
@@ -966,11 +1101,11 @@ export function useCanvasNavigation({
     (newPanOrFn: { x: number; y: number } | ((prev: { x: number; y: number }) => { x: number; y: number })) => {
       cancelSmoothWheelZoom();
       const next = typeof newPanOrFn === 'function' ? newPanOrFn(panRef.current) : newPanOrFn;
-      panRef.current = { x: next.x, y: next.y };
+      panRef.current = clampPan(next);
       setPanState(panRef.current);
       broadcastCameraImmediate();
     },
-    [broadcastCameraImmediate, cancelSmoothWheelZoom]
+    [broadcastCameraImmediate, cancelSmoothWheelZoom, clampPan]
   );
 
   /** Zero-React-rerender live pan update for smooth 60-240Hz Navigator drag. */
@@ -978,7 +1113,7 @@ export function useCanvasNavigation({
     (nextPan: { x: number; y: number }, commit = false) => {
       cancelSmoothWheelZoom();
       if (!Number.isFinite(nextPan.x) || !Number.isFinite(nextPan.y)) return;
-      panRef.current = { x: nextPan.x, y: nextPan.y };
+      panRef.current = clampPan(nextPan);
       if (commit) {
         broadcastCameraImmediate();
         commitNavStateImmediate();
@@ -986,7 +1121,7 @@ export function useCanvasNavigation({
         scheduleCameraBroadcast();
       }
     },
-    [broadcastCameraImmediate, cancelSmoothWheelZoom, commitNavStateImmediate, scheduleCameraBroadcast]
+    [broadcastCameraImmediate, cancelSmoothWheelZoom, clampPan, commitNavStateImmediate, scheduleCameraBroadcast]
   );
 
   /**
@@ -1000,14 +1135,14 @@ export function useCanvasNavigation({
       source: CameraChangeSource = 'programmatic'
     ) => {
       cancelSmoothWheelZoom();
-      if (next.pan && Number.isFinite(next.pan.x) && Number.isFinite(next.pan.y)) {
-        panRef.current = { x: next.pan.x, y: next.pan.y };
-      }
       if (typeof next.zoom === 'number' && Number.isFinite(next.zoom)) {
         zoomRef.current = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, next.zoom));
       }
       if (typeof next.rotation === 'number' && Number.isFinite(next.rotation)) {
         rotationRef.current = next.rotation;
+      }
+      if (next.pan && Number.isFinite(next.pan.x) && Number.isFinite(next.pan.y)) {
+        panRef.current = clampPan(next.pan, zoomRef.current, rotationRef.current);
       }
       if (typeof next.flipX === 'boolean') {
         flipXRef.current = next.flipX;
@@ -1030,6 +1165,7 @@ export function useCanvasNavigation({
     [
       broadcastCameraImmediate,
       cancelSmoothWheelZoom,
+      clampPan,
       commitNavStateImmediate,
       scheduleCameraBroadcast,
       scheduleNavStateCommit,
@@ -1039,8 +1175,9 @@ export function useCanvasNavigation({
   const setRotation = useCallback(
     (newRotationOrFn: number | ((prev: number) => number)) => {
       const next = typeof newRotationOrFn === 'function' ? newRotationOrFn(rotationRef.current) : newRotationOrFn;
-      rotationRef.current = next;
-      setRotationState(next);
+      const safeRot = Number.isFinite(next) ? next : 0.0;
+      rotationRef.current = safeRot;
+      setRotationState(safeRot);
       broadcastCameraImmediate();
     },
     [broadcastCameraImmediate]
@@ -1065,15 +1202,21 @@ export function useCanvasNavigation({
       const dRad = (deltaDeg * Math.PI) / 180;
       const rx = panRef.current.x - vc.x;
       const ry = panRef.current.y - vc.y;
-      const newPanX = vc.x + rx * Math.cos(dRad) - ry * Math.sin(dRad);
-      const newPanY = vc.y + rx * Math.sin(dRad) + ry * Math.cos(dRad);
+      const clampedPan = clampPan(
+        {
+          x: vc.x + rx * Math.cos(dRad) - ry * Math.sin(dRad),
+          y: vc.y + rx * Math.sin(dRad) + ry * Math.cos(dRad),
+        },
+        zoomRef.current,
+        nextRotation
+      );
       rotationRef.current = nextRotation;
-      panRef.current = { x: newPanX, y: newPanY };
+      panRef.current = clampedPan;
       setRotationState(nextRotation);
-      setPanState({ x: newPanX, y: newPanY });
+      setPanState(clampedPan);
       broadcastCameraImmediate();
     },
-    [broadcastCameraImmediate]
+    [broadcastCameraImmediate, clampPan]
   );
 
   const centerCanvas = useCallback(
@@ -1160,16 +1303,22 @@ export function useCanvasNavigation({
     const dRad = (-currentRotation * Math.PI) / 180;
     const rx = panRef.current.x - vc.x;
     const ry = panRef.current.y - vc.y;
-    const newPanX = vc.x + rx * Math.cos(dRad) - ry * Math.sin(dRad);
-    const newPanY = vc.y + rx * Math.sin(dRad) + ry * Math.cos(dRad);
+    const clampedPan = clampPan(
+      {
+        x: vc.x + rx * Math.cos(dRad) - ry * Math.sin(dRad),
+        y: vc.y + rx * Math.sin(dRad) + ry * Math.cos(dRad),
+      },
+      zoomRef.current,
+      0.0
+    );
 
     rotationRef.current = 0.0;
-    panRef.current = { x: newPanX, y: newPanY };
+    panRef.current = clampedPan;
     setRotationState(0.0);
-    setPanState({ x: newPanX, y: newPanY });
+    setPanState(clampedPan);
     broadcastCameraImmediate();
     dispatchActionToast('Rotation 0°', 'nav');
-  }, [broadcastCameraImmediate, cancelSmoothWheelZoom]);
+  }, [broadcastCameraImmediate, cancelSmoothWheelZoom, clampPan]);
 
   /**
    * Non-destructive horizontal view reflection across the viewport vertical midline (CSP-style).
@@ -1266,17 +1415,23 @@ export function useCanvasNavigation({
       const centerY = vh / 2;
 
       const ratio = clampedZoom / currentZoom;
-      const newPanX = centerX - (centerX - panRef.current.x) * ratio;
-      const newPanY = centerY - (centerY - panRef.current.y) * ratio;
+      const clampedPan = clampPan(
+        {
+          x: centerX - (centerX - panRef.current.x) * ratio,
+          y: centerY - (centerY - panRef.current.y) * ratio,
+        },
+        clampedZoom,
+        rotationRef.current
+      );
 
       zoomRef.current = clampedZoom;
-      panRef.current = { x: newPanX, y: newPanY };
+      panRef.current = clampedPan;
 
       setZoomState(clampedZoom);
-      setPanState({ x: newPanX, y: newPanY });
+      setPanState(clampedPan);
       broadcastCameraImmediate();
     },
-    [broadcastCameraImmediate, cancelSmoothWheelZoom]
+    [broadcastCameraImmediate, cancelSmoothWheelZoom, clampPan]
   );
 
   /** Zero-React-rerender live zoom around viewport center (for Navigator slider scrubbing). */
@@ -1291,10 +1446,14 @@ export function useCanvasNavigation({
         const centerX = viewport.clientWidth / 2;
         const centerY = viewport.clientHeight / 2;
         const ratio = clampedZoom / currentZoom;
-        panRef.current = {
-          x: centerX - (centerX - panRef.current.x) * ratio,
-          y: centerY - (centerY - panRef.current.y) * ratio,
-        };
+        panRef.current = clampPan(
+          {
+            x: centerX - (centerX - panRef.current.x) * ratio,
+            y: centerY - (centerY - panRef.current.y) * ratio,
+          },
+          clampedZoom,
+          rotationRef.current
+        );
       }
       zoomRef.current = clampedZoom;
       if (commit) {
@@ -1304,7 +1463,7 @@ export function useCanvasNavigation({
         scheduleCameraBroadcast();
       }
     },
-    [broadcastCameraImmediate, cancelSmoothWheelZoom, commitNavStateImmediate, scheduleCameraBroadcast]
+    [broadcastCameraImmediate, cancelSmoothWheelZoom, clampPan, commitNavStateImmediate, scheduleCameraBroadcast]
   );
 
   const zoomIn = useCallback(() => {
@@ -1384,10 +1543,10 @@ export function useCanvasNavigation({
         }
         const dx = ev.clientX - panStartRef.current.clientX;
         const dy = ev.clientY - panStartRef.current.clientY;
-        panRef.current = {
+        panRef.current = clampPan({
           x: panStartRef.current.panX + dx,
           y: panStartRef.current.panY + dy,
-        };
+        });
         scheduleCameraBroadcast();
       };
 
@@ -1420,6 +1579,7 @@ export function useCanvasNavigation({
     [
       broadcastCameraImmediate,
       cancelSmoothWheelZoom,
+      clampPan,
       commitNavStateImmediate,
       scheduleCameraBroadcast,
       setNavBodyCursor,
@@ -1471,10 +1631,14 @@ export function useCanvasNavigation({
         const sin = Math.sin(dRad);
         const rx = startPan.x - center.x;
         const ry = startPan.y - center.y;
-        panRef.current = {
-          x: center.x + rx * cos - ry * sin,
-          y: center.y + rx * sin + ry * cos,
-        };
+        panRef.current = clampPan(
+          {
+            x: center.x + rx * cos - ry * sin,
+            y: center.y + rx * sin + ry * cos,
+          },
+          zoomRef.current,
+          angleDeg
+        );
       };
 
       const stepSmoothRotation = (now: number) => {
@@ -1610,6 +1774,7 @@ export function useCanvasNavigation({
     [
       broadcastCameraImmediate,
       cancelSmoothWheelZoom,
+      clampPan,
       commitNavStateImmediate,
       emitCameraToSubscribers,
       setNavBodyCursor,
@@ -1676,10 +1841,14 @@ export function useCanvasNavigation({
         const nextZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, startZoom * Math.exp(dx * 0.007)));
         const ratio = nextZoom / startZoom;
         zoomRef.current = nextZoom;
-        panRef.current = {
-          x: anchorX - (anchorX - startPan.x) * ratio,
-          y: anchorY - (anchorY - startPan.y) * ratio,
-        };
+        panRef.current = clampPan(
+          {
+            x: anchorX - (anchorX - startPan.x) * ratio,
+            y: anchorY - (anchorY - startPan.y) * ratio,
+          },
+          nextZoom,
+          rotationRef.current
+        );
         scheduleCameraBroadcast();
       };
 
@@ -1713,6 +1882,7 @@ export function useCanvasNavigation({
     [
       broadcastCameraImmediate,
       cancelSmoothWheelZoom,
+      clampPan,
       commitNavStateImmediate,
       scheduleCameraBroadcast,
       setNavBodyCursor,
@@ -1741,15 +1911,26 @@ export function useCanvasNavigation({
         const { width, height } = entry.contentRect;
         if (width <= 0 || height <= 0) continue;
 
-        if (!hasInitializedCenterRef.current) {
-          const initialZoom = calculateAdaptiveZoom(dimensionsRef.current, viewport);
+        if (!hasInitializedCenterRef.current || prevWidth <= 0 || prevHeight <= 0) {
+          // Guard against double-shifting pan when initialized while viewport was 0x0 before layout
+          const initialZoom = !hasInitializedCenterRef.current
+            ? calculateAdaptiveZoom(dimensionsRef.current, viewport)
+            : zoomRef.current;
           centerCanvas(initialZoom);
           hasInitializedCenterRef.current = true;
         } else {
           const dx = (width - prevWidth) / 2;
           const dy = (height - prevHeight) / 2;
-          if (dx !== 0 || dy !== 0) {
-            panRef.current = { x: panRef.current.x + dx, y: panRef.current.y + dy };
+          const nextPan = clampPanToViewport(
+            { x: panRef.current.x + dx, y: panRef.current.y + dy },
+            zoomRef.current,
+            rotationRef.current,
+            dimensionsRef.current,
+            width,
+            height
+          );
+          if (nextPan.x !== panRef.current.x || nextPan.y !== panRef.current.y) {
+            panRef.current = nextPan;
             scheduleCameraBroadcast('resize');
             scheduleNavStateCommit();
           }
@@ -1762,7 +1943,7 @@ export function useCanvasNavigation({
 
     ro.observe(viewport);
     return () => ro.disconnect();
-  }, [centerCanvas, scheduleCameraBroadcast, scheduleNavStateCommit, activeDocumentId]);
+  }, [centerCanvas, scheduleCameraBroadcast, scheduleNavStateCommit, activeDocumentId, appView]);
 
   // Mouse wheel smooth exponential zoom + 100% soft detent + trackpad pinch & two-finger pan (#5.7, #5.17)
   useEffect(() => {
@@ -1818,10 +1999,14 @@ export function useCanvasNavigation({
       if (Math.abs(logDiff) < 0.0005) {
         if (Math.abs(target - cur) > 1e-6) {
           const ratio = target / cur;
-          panRef.current = {
-            x: anim.anchorX - (anim.anchorX - panRef.current.x) * ratio,
-            y: anim.anchorY - (anim.anchorY - panRef.current.y) * ratio,
-          };
+          panRef.current = clampPan(
+            {
+              x: anim.anchorX - (anim.anchorX - panRef.current.x) * ratio,
+              y: anim.anchorY - (anim.anchorY - panRef.current.y) * ratio,
+            },
+            target,
+            rotationRef.current
+          );
           zoomRef.current = target;
         }
         anim.active = false;
@@ -1833,10 +2018,14 @@ export function useCanvasNavigation({
       const alpha = 1 - Math.exp(-dt * 24);
       const nextZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Math.exp(Math.log(cur) + logDiff * alpha)));
       const ratio = nextZoom / cur;
-      panRef.current = {
-        x: anim.anchorX - (anim.anchorX - panRef.current.x) * ratio,
-        y: anim.anchorY - (anim.anchorY - panRef.current.y) * ratio,
-      };
+      panRef.current = clampPan(
+        {
+          x: anim.anchorX - (anim.anchorX - panRef.current.x) * ratio,
+          y: anim.anchorY - (anim.anchorY - panRef.current.y) * ratio,
+        },
+        nextZoom,
+        rotationRef.current
+      );
       zoomRef.current = nextZoom;
       emitCameraToSubscribers();
       anim.rafId = requestAnimationFrame(stepSmoothWheelZoom);
@@ -1921,10 +2110,10 @@ export function useCanvasNavigation({
         }
         const scrollX = e.shiftKey && Math.abs(deltaX) < 0.01 ? deltaY : deltaX;
         const scrollY = e.shiftKey && Math.abs(deltaX) < 0.01 ? 0 : deltaY;
-        panRef.current = {
+        panRef.current = clampPan({
           x: panRef.current.x - scrollX,
           y: panRef.current.y - scrollY,
-        };
+        });
         scheduleCameraBroadcast();
         scheduleNavStateCommit();
         return;
@@ -1941,10 +2130,14 @@ export function useCanvasNavigation({
         if (Math.abs(rawNext - currentZoom) > 0.00001) {
           const ratio = rawNext / currentZoom;
           zoomRef.current = rawNext;
-          panRef.current = {
-            x: mouseX - (mouseX - panRef.current.x) * ratio,
-            y: mouseY - (mouseY - panRef.current.y) * ratio,
-          };
+          panRef.current = clampPan(
+            {
+              x: mouseX - (mouseX - panRef.current.x) * ratio,
+              y: mouseY - (mouseY - panRef.current.y) * ratio,
+            },
+            rawNext,
+            rotationRef.current
+          );
           scheduleCameraBroadcast();
           scheduleNavStateCommit();
         }
@@ -1992,8 +2185,10 @@ export function useCanvasNavigation({
     };
   }, [
     activeDocumentId,
+    appView,
     broadcastCameraImmediate,
     cancelSmoothWheelZoom,
+    clampPan,
     commitNavStateImmediate,
     emitCameraToSubscribers,
     scheduleCameraBroadcast,
@@ -2101,7 +2296,7 @@ export function useCanvasNavigation({
         }
       }
 
-      panRef.current = { x: panX, y: panY };
+      panRef.current = clampPan({ x: panX, y: panY }, zoomRef.current, rotationRef.current);
       scheduleCameraBroadcast();
     };
 
@@ -2159,8 +2354,10 @@ export function useCanvasNavigation({
     };
   }, [
     activeDocumentId,
+    appView,
     broadcastCameraImmediate,
     cancelSmoothWheelZoom,
+    clampPan,
     commitNavStateImmediate,
     scheduleCameraBroadcast,
   ]);

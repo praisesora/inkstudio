@@ -84,6 +84,21 @@
     const downloads = Number(asset.download_count || 0);
 
     if (lower.endsWith('.exe')) {
+      if (lower.includes('portable')) {
+        const isArm = lower.includes('arm64') || lower.includes('aarch64');
+        const arch = isArm ? 'ARM64' : 'x64';
+        return {
+          os: 'windows',
+          priority: 3,
+          label: `Windows Portable (${arch})`,
+          badge: 'Portable (.exe)',
+          recommended: false,
+          name,
+          url,
+          size,
+          downloads,
+        };
+      }
       return {
         os: 'windows',
         priority: 1,
@@ -102,6 +117,21 @@
         priority: 2,
         label: 'Windows Installer (MSI)',
         badge: 'MSI (x64)',
+        recommended: false,
+        name,
+        url,
+        size,
+        downloads,
+      };
+    }
+    if (lower.endsWith('.zip') && lower.includes('portable')) {
+      const isArm = lower.includes('arm64') || lower.includes('aarch64');
+      const arch = isArm ? 'ARM64' : 'x64';
+      return {
+        os: 'windows',
+        priority: 3,
+        label: `Windows Portable (${arch})`,
+        badge: 'Portable (.zip)',
         recommended: false,
         name,
         url,

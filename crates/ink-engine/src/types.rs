@@ -687,6 +687,9 @@ pub enum EngineCommand {
     FlushGpuPool,
     /// Notifies the engine that the host window was resized, DPI changed, or restored.
     NotifySurfaceInvalidated,
+    /// Requests a lightweight non-reconfiguring repaint of the current swapchain (e.g. on
+    /// window reactivation) without calling `ResizeBuffers`.
+    RequestRepaint,
     // --- Phase 6: GPU Liquify, 5-Mode Transform/Warp, Live Tool/Filter Previews & Collab Drafts ---
     LiquifyBegin {
         multi_layer: bool,
@@ -889,6 +892,14 @@ pub enum EngineEvent {
     SelectionChanged {
         doc_id: String,
         selection: crate::selection::SelectionMetaSnapshot,
+    },
+    /// Emitted when starting a native stroke on an empty animation frame automatically
+    /// creates a new cel layer so the frontend timeline & layer list stay in sync.
+    AutoCreatedCel {
+        doc_id: String,
+        frame_index: u32,
+        layer: crate::document::LayerNodeMeta,
+        insert_index: usize,
     },
     /// Emitted after OS DPI/display changes or window restore from minimize so the host UI
     /// re-measures physical viewport cutout bounds and occlusion rects even if CSS size is unchanged.

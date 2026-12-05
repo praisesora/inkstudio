@@ -63,19 +63,22 @@ export const BrushStudioScratchpad: React.FC<BrushStudioScratchpadProps> = ({
   const [testColor, setTestColor] = useState<string>(brushSettings.color || '#1d4ed8');
   const [useActiveColor, setUseActiveColor] = useState<boolean>(true);
   const [livePreview, setLivePreview] = useState<boolean>(true);
-  const [showSampleStroke, setShowSampleStroke] = useState<boolean>(true);
+  const [showSampleStroke, setShowSampleStroke] = useState<boolean>(false);
   const [strokeCount, setStrokeCount] = useState<number>(0);
   const [renderRevision, setRenderRevision] = useState<number>(0);
 
   const activeColor = useActiveColor ? brushSettings.color || '#1d4ed8' : testColor;
 
   const strokesRef = useRef<RecordedScratchpadStroke[]>([]);
-  const showSampleStrokeRef = useRef<boolean>(true);
+  const showSampleStrokeRef = useRef<boolean>(false);
   const nextStrokeIdRef = useRef<number>(1);
   const renderTokenRef = useRef<number>(0);
+  const clearGenRef = useRef<number>(0);
+  const lastPaintedTokenRef = useRef<number>(0);
   const gpuInFlightRef = useRef<boolean>(false);
   const gpuPendingRef = useRef<{
     token: number;
+    clearGen: number;
     bs: BrushSettings;
     color: string;
     strokes: RecordedScratchpadStroke[];
@@ -123,12 +126,13 @@ export const BrushStudioScratchpad: React.FC<BrushStudioScratchpadProps> = ({
   const dispatchGpuRender = useCallback(
     (
       token: number,
+      clearGen: number,
       bs: BrushSettings,
       color: string,
       strokes: RecordedScratchpadStroke[]
     ) => {
       if (gpuInFlightRef.current) {
-        gpuPendingRef.current = { token, bs, color, strokes };
+        gpuPendingRef.current = { token, clearGen, bs, color, strokes };
         return;
       }
       gpuInFlightRef.current = true;
@@ -144,13 +148,13 @@ export const BrushStudioScratchpad: React.FC<BrushStudioScratchpadProps> = ({
       )
         .then((img) => {
           const isCleared = strokesRef.current.length === 0 && !showSampleStrokeRef.current;
-          if (isCleared) return;
+          if (isCleared || clearGen !== clearGenRef.current || token <= lastPaintedTokenRef.current) {
+            return;
+          }
+          lastPaintedTokenRef.current = token;
           if (img) {
-            // Paint the latest finished frame if it hasn't been superseded by a newer clear/reset
-            if (token >= renderTokenRef.current - 1) {
-              paintRgbaToBase(img.rgba, img.width, img.height);
-              clearDraftIfIdle();
-            }
+            paintRgbaToBase(img.rgba, img.width, img.height);
+            clearDraftIfIdle();
           } else {
             // Native renderer unavailable — fall back cleanly to 2D canvas replay
             const base = baseCanvasRef.current;
@@ -174,24 +178,46 @@ export const BrushStudioScratchpad: React.FC<BrushStudioScratchpadProps> = ({
           const pending = gpuPendingRef.current;
           if (pending) {
             gpuPendingRef.current = null;
-            dispatchGpuRender(pending.token, pending.bs, pending.color, pending.strokes);
+            if (pending.clearGen === clearGenRef.current) {
+              dispatchGpuRender(
+                pending.token,
+                pending.clearGen,
+                pending.bs,
+                pending.color,
+                pending.strokes
+              );
+            }
           }
         });
     },
     [clearDraftIfIdle, globalPressureCurve, paintRgbaToBase]
   );
 
-  // Re-render once custom tip image finishes async browser decode
+  // Re-render once custom tip / paper texture / dual tip images finish async browser decode
   useEffect(() => {
-    const img = brushSettings.customTipImage;
-    if (!img || (img.complete && (img.naturalWidth || img.width) > 0)) return;
+    const imgs = [
+      brushSettings.customTipImage,
+      brushSettings.paperTextureImage,
+      brushSettings.dualBrushConfig?.tipImage,
+    ];
+    const cleanups: Array<() => void> = [];
     const onLoad = () => setRenderRevision((r) => r + 1);
-    if (typeof img.addEventListener === 'function') {
-      img.addEventListener('load', onLoad, { once: true });
-      return () => img.removeEventListener('load', onLoad);
+    for (const img of imgs) {
+      if (!img || (img.complete && (img.naturalWidth || img.width) > 0)) continue;
+      if (typeof img.addEventListener === 'function') {
+        img.addEventListener('load', onLoad, { once: true });
+        cleanups.push(() => img.removeEventListener('load', onLoad));
+      }
     }
-    return undefined;
-  }, [brushSettings.customTipImage]);
+    if (cleanups.length === 0) return undefined;
+    return () => {
+      for (const fn of cleanups) fn();
+    };
+  }, [
+    brushSettings.customTipImage,
+    brushSettings.paperTextureImage,
+    brushSettings.dualBrushConfig?.tipImage,
+  ]);
 
   // Live re-render whenever brushSettings, activeColor, recorded strokes, or sample state changes
   useEffect(() => {
@@ -209,7 +235,9 @@ export const BrushStudioScratchpad: React.FC<BrushStudioScratchpadProps> = ({
           : [];
 
     if (strokesToRender.length === 0) {
+      clearGenRef.current += 1;
       renderTokenRef.current += 1;
+      lastPaintedTokenRef.current = renderTokenRef.current;
       gpuPendingRef.current = null;
       bCtx.clearRect(0, 0, base.width, base.height);
       return;
@@ -222,9 +250,11 @@ export const BrushStudioScratchpad: React.FC<BrushStudioScratchpadProps> = ({
     }
 
     const token = ++renderTokenRef.current;
+    const clearGen = clearGenRef.current;
     if (isNativeCanvasActive()) {
-      dispatchGpuRender(token, brushSettings, activeColor, strokesToRender);
+      dispatchGpuRender(token, clearGen, brushSettings, activeColor, strokesToRender);
     } else {
+      lastPaintedTokenRef.current = token;
       renderScratchpadStrokes2D(
         bCtx,
         base.width,
@@ -249,7 +279,9 @@ export const BrushStudioScratchpad: React.FC<BrushStudioScratchpadProps> = ({
   ]);
 
   const clearScratchpad = useCallback(() => {
+    clearGenRef.current += 1;
     renderTokenRef.current += 1;
+    lastPaintedTokenRef.current = renderTokenRef.current;
     gpuPendingRef.current = null;
     strokesRef.current = [];
     showSampleStrokeRef.current = false;
@@ -262,7 +294,9 @@ export const BrushStudioScratchpad: React.FC<BrushStudioScratchpadProps> = ({
   }, []);
 
   const restoreSampleStroke = useCallback(() => {
+    clearGenRef.current += 1;
     renderTokenRef.current += 1;
+    lastPaintedTokenRef.current = renderTokenRef.current;
     gpuPendingRef.current = null;
     strokesRef.current = [];
     showSampleStrokeRef.current = true;

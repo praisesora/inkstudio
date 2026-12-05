@@ -954,6 +954,12 @@ describe('Pass 6: Focus Mode & Customizable Floating Micro-HUDs', () => {
     const opaqueStyle = getFocusHudSurfaceStyle(0.99, false);
     expect(opaqueStyle.backdropFilter).toBe('none');
 
+    // When native DX12 DirectComposition cutout is active, backdropFilter is disabled to avoid DComp artifacts
+    dom.mockDoc.documentElement.setAttribute('data-native-canvas', 'true');
+    const nativeCutoutStyle = getFocusHudSurfaceStyle(0.92, false);
+    expect(nativeCutoutStyle.backdropFilter).toBe('none');
+    dom.mockDoc.documentElement.removeAttribute('data-native-canvas');
+
     const fadedStyle = getFocusHudSurfaceStyle(0.92, true);
     expect(fadedStyle.opacity).toBe(0.22);
     expect(fadedStyle.pointerEvents).toBe('none');

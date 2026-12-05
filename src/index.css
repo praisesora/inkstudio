@@ -59,37 +59,37 @@
 :root {
   color-scheme: dark;
 
-  /* Default pre-hydration semantic tokens (Graphite Atelier — achromatic neutral charcoal) */
-  --ui-canvas-matte: #161616;
-  --ui-bg-void: #161616;
-  --ui-bg-panel: #202020;
-  --ui-bg-header: #1b1b1b;
-  --ui-bg-control: #272727;
-  --ui-bg-control-hover: #2c2c2c;
-  --ui-bg-control-active: #313131;
-  --ui-bg-input: #181818;
-  --ui-bg-elevated: #2a2a2a;
-  --ui-bg-floating: rgba(42, 42, 42, 0.96);
+  /* Default pre-hydration semantic tokens (Ink Noir — the 2.0 splash look: olive-black, cream type, jade accent) */
+  --ui-canvas-matte: #090a05;
+  --ui-bg-void: #0b0c06;
+  --ui-bg-panel: #151610;
+  --ui-bg-header: #10110b;
+  --ui-bg-control: #1c1d17;
+  --ui-bg-control-hover: #22231c;
+  --ui-bg-control-active: #272821;
+  --ui-bg-input: #0d0e08;
+  --ui-bg-elevated: #20211a;
+  --ui-bg-floating: rgba(32, 33, 26, 0.96);
   --ui-bg-overlay: rgba(8, 8, 10, 0.72);
 
-  --ui-border-subtle: rgba(255, 255, 255, 0.063);
-  --ui-border-default: rgba(255, 255, 255, 0.111);
-  --ui-border-strong: rgba(255, 255, 255, 0.202);
-  --ui-border-focus: rgba(229, 229, 229, 0.58);
+  --ui-border-subtle: rgba(255, 255, 255, 0.06);
+  --ui-border-default: rgba(255, 255, 255, 0.107);
+  --ui-border-strong: rgba(255, 255, 255, 0.195);
+  --ui-border-focus: rgba(143, 194, 166, 0.58);
 
-  --ui-text-primary: #e5e5e5;
-  --ui-text-secondary: #b9b9b9;
-  --ui-text-muted: #8a8a8a;
-  --ui-text-disabled: #575757;
-  --ui-icon-default: #cacaca;
-  --ui-icon-muted: #8a8a8a;
+  --ui-text-primary: #e8e5dd;
+  --ui-text-secondary: #bbb9b1;
+  --ui-text-muted: #8d8a83;
+  --ui-text-disabled: #595650;
+  --ui-icon-default: #cdcac3;
+  --ui-icon-muted: #8d8a83;
 
-  --ui-accent: #e5e5e5;
-  --ui-accent-rgb: 229, 229, 229;
+  --ui-accent: #8fc2a6;
+  --ui-accent-rgb: 143, 194, 166;
   --ui-accent-contrast: #161616;
-  --ui-accent-subtle: rgba(229, 229, 229, 0.14);
-  --ui-accent-hover: rgba(229, 229, 229, 0.22);
-  --ui-accent-border: rgba(229, 229, 229, 0.34);
+  --ui-accent-subtle: rgba(143, 194, 166, 0.14);
+  --ui-accent-hover: rgba(143, 194, 166, 0.22);
+  --ui-accent-border: rgba(143, 194, 166, 0.34);
   --ui-danger: #e76761;
   --ui-warning: #e1a948;
   --ui-success: #73bb83;
@@ -188,13 +188,17 @@
   }
 }
 
-.no-scrollbar {
-  scrollbar-width: none;
-  -ms-overflow-style: none;
+.no-scrollbar,
+:root .no-scrollbar,
+:root[data-scrollbar-size] .no-scrollbar {
+  scrollbar-width: none !important;
+  -ms-overflow-style: none !important;
 }
 
 .no-scrollbar::-webkit-scrollbar {
-  display: none;
+  display: none !important;
+  width: 0 !important;
+  height: 0 !important;
 }
 
 /* Zero-rerender canvas pointer isolation during workspace drags, resizers, sliders & scrollbars */
@@ -202,15 +206,20 @@
   pointer-events: none !important;
 }
 
-/* Pen-display ergonomic scrollbars driven by --ui-scrollbar-size */
-* {
-  scrollbar-width: thin;
-  scrollbar-color: var(--ui-border-strong) transparent;
-}
+/* Pen-display ergonomic scrollbars driven by --ui-scrollbar-size.
+   Scope standard scrollbar-width/color to engines without ::-webkit-scrollbar
+   (e.g. Firefox) so Chromium/WebView2 uses our custom --ui-scrollbar-size rules
+   and never draws native Win32 arrow scrollbars over compact UI strips. */
+@supports not selector(::-webkit-scrollbar) {
+  *:not(.no-scrollbar) {
+    scrollbar-width: thin;
+    scrollbar-color: var(--ui-border-strong) transparent;
+  }
 
-:root[data-scrollbar-size="tablet"] *,
-:root[data-scrollbar-size="large"] * {
-  scrollbar-width: auto;
+  :root[data-scrollbar-size="tablet"] *:not(.no-scrollbar),
+  :root[data-scrollbar-size="large"] *:not(.no-scrollbar) {
+    scrollbar-width: auto;
+  }
 }
 
 ::-webkit-scrollbar {
@@ -722,4 +731,57 @@ input[type="checkbox"] {
 :root[data-native-canvas="true"][data-chrome-style="islands"] [data-testid="canvas-center-column"],
 :root[data-native-canvas="true"][data-chrome-style="islands"] [data-chrome-canvas-stage="true"] {
   box-shadow: 0 0 0 20px var(--ui-canvas-matte);
+}
+
+/* Disable CSS backdrop-filter on floating overlays over the transparent WebView2
+ * cutout when the native DX12 DirectComposition canvas is active. Chromium cannot
+ * sample the separate DX12 swapchain behind WebView2 (backdrop-filter only blurs
+ * empty RGBA(0,0,0,0) cutout pixels) and DComp backdrop-filter render passes over
+ * transparent surfaces trigger Windows DWM / SkiaOutputDeviceDComp composition bugs. */
+:root[data-native-canvas="true"] [data-native-occluder="true"],
+:root[data-native-canvas="true"] [data-chrome-floating="true"],
+:root[data-native-canvas="true"] [data-testid="quick-brush-panel"],
+:root[data-native-canvas="true"] [data-testid="text-editor-overlay"],
+:root[data-native-canvas="true"] main.canvas-viewport [class*="backdrop-blur"],
+:root[data-native-canvas="true"] [role="dialog"][class*="backdrop-blur"],
+:root[data-native-canvas="true"] [aria-modal="true"] [class*="backdrop-blur"] {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+/* Search Commands palette smooth entrance */
+@keyframes search-commands-backdrop-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes search-commands-panel-in {
+  from {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.search-commands-backdrop-enter {
+  animation: search-commands-backdrop-in 110ms ease-out both;
+}
+
+.search-commands-enter {
+  transform-origin: top center;
+  animation: search-commands-panel-in 135ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .search-commands-backdrop-enter,
+  .search-commands-enter {
+    animation: none !important;
+  }
 }

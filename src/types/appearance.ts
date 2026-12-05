@@ -1,4 +1,5 @@
 export type BuiltInLookPresetId =
+  | 'ink-noir'
   | 'graphite-atelier'
   | 'obsidian-oled'
   | 'studio-neutral-18'
@@ -19,6 +20,7 @@ export type CanvasMatteMode =
 
 export type BuiltInAccentPigmentId =
   | 'neutral'
+  | 'jade'
   | 'vermilion'
   | 'prussian'
   | 'matcha'
@@ -39,7 +41,7 @@ export type IconStrokeWidth = 1.25 | 1.5 | 1.85;
 
 export type SliderStyle = 'scrubber' | 'track';
 
-export type BrushListStyle = 'stroke' | 'compact' | 'grid';
+export type BrushListStyle = 'stroke' | 'compact' | 'grid' | 'tips';
 
 export type LayerThumbSize = 'compact' | 'standard' | 'large';
 
@@ -149,6 +151,11 @@ export interface LookPresetDefinition {
   warmHue: number;
   /** Hue bias when warmth is negative (cool architectural slate). */
   coolHue: number;
+  /**
+   * Optional warm text tint (e.g. cream type on the Ink Noir splash look). Applied only while
+   * warmth is positive; `chromaScale` multiplies the surface chroma for text/icon tones.
+   */
+  textTint?: { h: number; chromaScale: number };
 }
 
 export interface AccentPigmentDefinition {
@@ -159,7 +166,9 @@ export interface AccentPigmentDefinition {
   light: OklchColor;
 }
 
+/** Every look the engine can render (includes retired looks so saved themes keep working). */
 export const BUILT_IN_LOOK_PRESET_IDS: readonly BuiltInLookPresetId[] = [
+  'ink-noir',
   'graphite-atelier',
   'obsidian-oled',
   'studio-neutral-18',
@@ -168,7 +177,36 @@ export const BUILT_IN_LOOK_PRESET_IDS: readonly BuiltInLookPresetId[] = [
   'sumi-sepia',
 ] as const;
 
+/**
+ * Looks offered as one-click cards in Appearance Studio. Ink Noir (2.0) takes Sumi Sepia's slot;
+ * Sumi Sepia stays renderable for existing saved themes, curated mixes and imported .inktheme files.
+ */
+export const PICKER_LOOK_PRESET_IDS: readonly BuiltInLookPresetId[] = [
+  'ink-noir',
+  'graphite-atelier',
+  'obsidian-oled',
+  'studio-neutral-18',
+  'warm-paper-light',
+  'daylight-crisp',
+] as const;
+
 export const LOOK_PRESETS: Record<BuiltInLookPresetId, LookPresetDefinition> = {
+  'ink-noir': {
+    id: 'ink-noir',
+    label: 'Ink Noir',
+    description: 'Ink Studio 2.0 signature look: deep olive-black with warm cream type',
+    colorScheme: 'dark',
+    // Void lands on the splash background (#080902), panels sit one quiet step above it
+    panelL: 0.198,
+    canvasMatteL: 0.14,
+    defaultWarmth: 70,
+    defaultContrast: 1.08,
+    defaultBorderCrispness: 50,
+    warmHue: 114,
+    coolHue: 250,
+    // Cream text like the splash wordmark (#f1eee6)
+    textTint: { h: 90, chromaScale: 0.85 },
+  },
   'graphite-atelier': {
     id: 'graphite-atelier',
     label: 'Graphite Atelier',
@@ -251,6 +289,7 @@ export const LOOK_PRESETS: Record<BuiltInLookPresetId, LookPresetDefinition> = {
 
 export const BUILT_IN_ACCENT_PIGMENT_IDS: readonly BuiltInAccentPigmentId[] = [
   'neutral',
+  'jade',
   'vermilion',
   'prussian',
   'matcha',
@@ -265,6 +304,14 @@ export const ACCENT_PIGMENTS: Record<BuiltInAccentPigmentId, AccentPigmentDefini
     description: 'Strictly achromatic monochrome accent for zero color bias',
     dark: { l: 0.922, c: 0, h: 0 },
     light: { l: 0.245, c: 0, h: 0 },
+  },
+  jade: {
+    id: 'jade',
+    label: 'Jade Mist',
+    description: 'Soft celadon mint from the Ink Studio 2.0 splash',
+    // Matches the splash progress bar (#8fc2a6)
+    dark: { l: 0.77, c: 0.067, h: 160 },
+    light: { l: 0.5, c: 0.085, h: 162 },
   },
   vermilion: {
     id: 'vermilion',
@@ -305,6 +352,7 @@ export const ACCENT_PIGMENTS: Record<BuiltInAccentPigmentId, AccentPigmentDefini
 
 export const LEGACY_ACCENT_MIGRATION_MAP: Record<string, AccentPigmentId> = {
   neutral: 'neutral',
+  jade: 'jade',
   blue: 'prussian',
   green: 'matcha',
   orange: 'ochre',
@@ -329,19 +377,20 @@ export const APPEARANCE_LIMITS = {
 export const DEFAULT_CANVAS_MATTE_HEX = '#161616';
 export const DEFAULT_CUSTOM_ACCENT_HEX = '#e5e5e5';
 
+/** Ink Studio 2.0 default: the splash-screen look (Ink Noir + Jade Mist). */
 export const DEFAULT_APPEARANCE_CONFIG: AppearanceConfig = {
-  lookPreset: 'graphite-atelier',
-  baseLookPreset: 'graphite-atelier',
+  lookPreset: 'ink-noir',
+  baseLookPreset: 'ink-noir',
   surfaceBrightness: 0,
-  surfaceContrast: 1.0,
-  surfaceWarmth: 0,
+  surfaceContrast: 1.08,
+  surfaceWarmth: 70,
   canvasMatteMode: 'linked',
   canvasMatteCustomHex: DEFAULT_CANVAS_MATTE_HEX,
-  accent: 'neutral',
+  accent: 'jade',
   customAccentHex: DEFAULT_CUSTOM_ACCENT_HEX,
   cornerRadius: 'machined',
   chromeStyle: 'hairline',
-  borderCrispness: 55,
+  borderCrispness: 50,
   floatingOpacity: 0.96,
   density: 'balanced',
   fontProfile: 'system',
@@ -396,7 +445,7 @@ export const VALID_DENSITY_PRESETS = new Set<DensityPreset>([
 export const VALID_FONT_PROFILES = new Set<FontProfile>(['system', 'humanist', 'technical']);
 export const VALID_ICON_STROKE_WIDTHS = new Set<IconStrokeWidth>([1.25, 1.5, 1.85]);
 export const VALID_SLIDER_STYLES = new Set<SliderStyle>(['scrubber', 'track']);
-export const VALID_BRUSH_LIST_STYLES = new Set<BrushListStyle>(['stroke', 'compact', 'grid']);
+export const VALID_BRUSH_LIST_STYLES = new Set<BrushListStyle>(['stroke', 'compact', 'grid', 'tips']);
 export const VALID_LAYER_THUMB_SIZES = new Set<LayerThumbSize>(['compact', 'standard', 'large']);
 export const VALID_SCROLLBAR_SIZES = new Set<ScrollbarSize>(['slim', 'standard', 'tablet', 'large']);
 export const VALID_OVERRIDABLE_TOKEN_KEYS = new Set<OverridableTokenKey>(OVERRIDABLE_TOKEN_KEYS);
@@ -497,7 +546,12 @@ export function sanitizeAppearanceConfig(
     ? (raw as Record<string, unknown>)
     : null;
 
-  // Migrate legacy settings if no explicit appearance config was stored
+  // Nothing stored and nothing to migrate: fresh install gets the 2.0 default look
+  if (!obj && !legacyHints) {
+    return { ...DEFAULT_APPEARANCE_CONFIG };
+  }
+
+  // Migrate legacy (pre-appearance) settings: keep the v1 charcoal look those users already know
   if (!obj) {
     let migratedPreset: BuiltInLookPresetId = 'graphite-atelier';
     let migratedWarmth: number | undefined;
@@ -509,7 +563,10 @@ export function sanitizeAppearanceConfig(
     }
 
     const preset = LOOK_PRESETS[migratedPreset];
-    const migratedAccent = migrateLegacyAccentToPigment(legacyHints?.modernAccent);
+    const migratedAccent =
+      legacyHints?.modernAccent === undefined
+        ? 'neutral'
+        : migrateLegacyAccentToPigment(legacyHints.modernAccent);
     const migratedCustomAccent = normalizeHex6(
       legacyHints?.modernCustomColor,
       DEFAULT_CUSTOM_ACCENT_HEX

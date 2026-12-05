@@ -10,7 +10,17 @@ import {
   Check,
   AlertTriangle,
 } from 'lucide-react';
-import { CanvasColorMode, NewCanvasOptions } from '../types/editor';
+import {
+  CanvasColorMode,
+  CanvasTextureSettings,
+  NewCanvasOptions,
+  sanitizeCanvasTextureSettings,
+} from '../types/editor';
+import {
+  CanvasTexturePicker,
+  getCachedCanvasTextureSwatchUrl,
+  getCanvasTextureLabel,
+} from './CanvasTexturePicker';
 import { isImeComposing, useI18n } from '../i18n';
 
 export type ProjectCategory = 'illustration' | 'manga' | 'webtoon' | 'custom';
@@ -362,6 +372,7 @@ interface NewCanvasModalProps {
   initialDpi?: number;
   initialColorMode?: CanvasColorMode;
   initialName?: string;
+  initialCanvasTexture?: CanvasTextureSettings | null;
 }
 
 export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
@@ -372,7 +383,8 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
   initialHeight = 1080,
   initialDpi = 300,
   initialColorMode = 'color',
-  initialName = 'Untitled*',
+  initialName = 'Untitled',
+  initialCanvasTexture = null,
 }) => {
   const { t, tc, td } = useI18n();
   const titleId = useId();
@@ -404,6 +416,9 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
   const [defaultFrequency, setDefaultFrequency] = useState<number>(60);
   const [backgroundColor, setBackgroundColor] = useState<string>('#ffffff');
   const [customHex, setCustomHex] = useState<string>('#ffffff');
+  const [canvasTexture, setCanvasTexture] = useState<CanvasTextureSettings | null>(() =>
+    sanitizeCanvasTextureSettings(initialCanvasTexture)
+  );
 
   const wasOpenRef = useRef(false);
 
@@ -426,13 +441,22 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
       setRatioX(matched ? matched.ratioX : safeW);
       setRatioY(matched ? matched.ratioY : safeH);
       setColorMode(initialColorMode);
+      setCanvasTexture(sanitizeCanvasTextureSettings(initialCanvasTexture));
       setSelectedPresetId(matched ? matched.id : 'custom');
       if (matched && matched.category !== 'custom') {
         setActiveTab(matched.category);
       }
     }
     wasOpenRef.current = isOpen;
-  }, [isOpen, initialWidth, initialHeight, initialDpi, initialColorMode, initialName]);
+  }, [
+    isOpen,
+    initialWidth,
+    initialHeight,
+    initialDpi,
+    initialColorMode,
+    initialName,
+    initialCanvasTexture,
+  ]);
 
   const syncDimensionDrafts = useCallback(
     (nextW: number, nextH: number, nextUnit: DimensionUnit, nextDpi: number) => {
@@ -607,10 +631,7 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
     const safeH = clampPx(height);
     const safeDpi = clampDpi(dpi);
     const safeFreq = clampFrequency(defaultFrequency);
-    let finalName = documentName.trim() || 'Untitled';
-    if (!/\.[a-zA-Z0-9]+$/.test(finalName) && !finalName.endsWith('*')) {
-      finalName = `${finalName}*`;
-    }
+    const finalName = documentName.replace(/\*+$/, '').trim() || 'Untitled';
 
     onCreate({
       name: finalName,
@@ -624,10 +645,12 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
       backgroundColor,
       colorMode,
       defaultFrequency: safeFreq,
+      canvasTexture: sanitizeCanvasTextureSettings(canvasTexture),
     });
     onClose();
   }, [
     backgroundColor,
+    canvasTexture,
     colorMode,
     defaultFrequency,
     documentName,
@@ -674,6 +697,9 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
   const isLargeCanvas = megapixelsNum > LARGE_CANVAS_MP;
   const isLandscape = width > height;
   const isPortrait = height > width;
+  const previewTextureUrl = canvasTexture
+    ? getCachedCanvasTextureSwatchUrl(canvasTexture.textureId)
+    : '';
 
   return (
     <div
@@ -791,6 +817,19 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
                     backgroundSize: '8px 8px',
                   }}
                 >
+                  {canvasTexture && previewTextureUrl && (
+                    <div
+                      data-testid="new-canvas-preview-texture"
+                      className="absolute inset-0 pointer-events-none"
+                      style={{
+                        backgroundImage: `url(${previewTextureUrl})`,
+                        backgroundRepeat: 'repeat',
+                        backgroundSize: `${Math.round(56 * canvasTexture.scale)}px ${Math.round(56 * canvasTexture.scale)}px`,
+                        opacity: Math.max(0.15, Math.min(1, canvasTexture.strength * 1.1)),
+                        mixBlendMode: !isTransparent && isDarkHex(backgroundColor) ? 'overlay' : 'multiply',
+                      }}
+                    />
+                  )}
                   {colorMode === 'monochrome' && (
                     <div className="absolute inset-1.5 border border-dashed border-ui-muted/50 pointer-events-none" />
                   )}
@@ -1197,6 +1236,25 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
                   />
                 </div>
               </div>
+            </section>
+
+            {/* Canvas / Paper Texture Overlay */}
+            <section className="space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-medium text-ui-muted">
+                  {t('Canvas Texture')}
+                </span>
+                <span className="text-[10px] font-ui-mono text-ui-muted">
+                  {canvasTexture
+                    ? `${td(getCanvasTextureLabel(canvasTexture.textureId))} · ${Math.round(canvasTexture.strength * 100)}%`
+                    : t('None')}
+                </span>
+              </div>
+              <CanvasTexturePicker
+                compact
+                value={canvasTexture}
+                onChange={setCanvasTexture}
+              />
             </section>
           </div>
         </div>

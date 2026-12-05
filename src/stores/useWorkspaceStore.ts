@@ -1,6 +1,7 @@
 import { BrushPresetId } from '../types/editor';
 import { AppearanceConfig } from '../types/appearance';
 import {
+  BOTTOM_DOCK_COL_ID,
   BuiltInWorkspacePresetId,
   CommandActionId,
   DEFAULT_STATUS_BAR_MODULES,
@@ -44,6 +45,8 @@ import {
   createFocusHudPresetPatch,
   detachPanelToFloatingInLayout,
   dockFloatingPanelInLayout,
+  findFloatingPanelLocation,
+  findPanelLocation,
   getPresetDefaultToolOptionsBar,
   getPresetLayout,
   loadWorkspaceState,
@@ -784,6 +787,67 @@ export const workspaceStoreActions = {
       };
     });
     persistCurrentWorkspace();
+  },
+
+  /**
+   * Opens a panel if hidden, reveals palettes if Focus Mode is active, uncollapses
+   * its dock/group/floating container if collapsed, activates its tab, and brings
+   * floating windows to the front — matching Photoshop's Search Commands panel navigation.
+   */
+  focusOrOpenPanel(panelId: DockPanelId): void {
+    const state = useWorkspaceStore.getState();
+    if (state.palettesHidden) {
+      workspaceStoreActions.setPalettesHidden(false);
+    }
+
+    const latest = useWorkspaceStore.getState();
+    const floatingLoc = findFloatingPanelLocation(latest.layout, panelId);
+    if (floatingLoc) {
+      const fp = latest.layout.floatingPanels?.find((f) => f.id === floatingLoc.floatingId);
+      if (fp?.collapsed) {
+        workspaceStoreActions.toggleFloatingCollapsed(floatingLoc.floatingId, false);
+      }
+      if (fp?.activePanelId !== panelId) {
+        workspaceStoreActions.setFloatingActivePanel(floatingLoc.floatingId, panelId);
+      }
+      workspaceStoreActions.bringFloatingPanelToFront(floatingLoc.floatingId);
+      return;
+    }
+
+    const dockedLoc = findPanelLocation(latest.layout, panelId);
+    if (dockedLoc) {
+      if (dockedLoc.side === 'bottom') {
+        if (latest.layout.bottomDock?.collapsed) {
+          workspaceStoreActions.toggleBottomDockCollapsed(false);
+        }
+        workspaceStoreActions.setGroupActivePanel(
+          BOTTOM_DOCK_COL_ID,
+          dockedLoc.groupId,
+          panelId,
+          dockedLoc.cellId
+        );
+      } else {
+        const cols = dockedLoc.side === 'left' ? latest.layout.leftDocks : latest.layout.rightDocks;
+        const col = cols.find((c) => c.id === dockedLoc.colId);
+        const grp = col?.groups.find((g) => g.id === dockedLoc.groupId);
+        if (col?.collapsed) {
+          workspaceStoreActions.toggleColumnCollapsed(dockedLoc.colId, false);
+        }
+        if (grp?.collapsed) {
+          workspaceStoreActions.toggleGroupCollapsed(dockedLoc.colId, dockedLoc.groupId, false);
+        }
+        workspaceStoreActions.setGroupActivePanel(
+          dockedLoc.colId,
+          dockedLoc.groupId,
+          panelId,
+          dockedLoc.cellId
+        );
+      }
+      return;
+    }
+
+    // Panel is currently absent from layout -> add/dock it in its default slot
+    workspaceStoreActions.togglePanelVisibility(panelId);
   },
 
   setPalettesHidden(hidden: boolean): void {

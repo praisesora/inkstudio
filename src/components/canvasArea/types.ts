@@ -58,6 +58,7 @@ export interface CanvasAreaProps {
   onUndo?: () => void;
   onRedo?: () => void;
   onFlipHorizontal?: () => void;
+  onResetZoom?: () => void;
   isHovering: boolean;
   cursorPos: { x: number; y: number } | null;
   onPointerDown: (e: React.PointerEvent<HTMLElement>, coalesced?: PointerEvent[]) => void;

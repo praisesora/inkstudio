@@ -340,6 +340,7 @@ export const MenuBar: React.FC<MenuBarProps> = React.memo(({ sections = DEFAULT_
                 }}
                 type="button"
                 role="menuitem"
+                data-menu-id={section.id}
                 aria-haspopup="true"
                 aria-expanded={isOpen}
                 onClick={() => handleHeaderClick(section.id)}
@@ -463,6 +464,7 @@ export const MenuBar: React.FC<MenuBarProps> = React.memo(({ sections = DEFAULT_
                       }}
                       type="button"
                       role="menuitem"
+                      data-menu-item-id={item.id}
                       aria-haspopup={hasSubmenu ? 'true' : undefined}
                       aria-expanded={hasSubmenu ? isSubmenuOpen : undefined}
                       disabled={item.disabled}
@@ -495,6 +497,7 @@ export const MenuBar: React.FC<MenuBarProps> = React.memo(({ sections = DEFAULT_
                       key={subItem.id || `sub-${sIdx}`}
                       type="button"
                       role="menuitem"
+                      data-menu-item-id={subItem.id}
                       disabled={subItem.disabled}
                       onMouseEnter={() => {
                         clearSubmenuTimer();

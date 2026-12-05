@@ -21,7 +21,11 @@ import { globalTimelapseManager, TimelapseLiveCaptureContext } from './utils/tim
 import {
   addNativeLayer,
   clearNativeLayer,
+  deleteNativeLayer,
+  fromNativeLayerNodeMeta,
+  initNativeEngineBridge,
   nativeSelectionFillColor,
+  subscribeNativeAutoCreatedCel,
   updateNativeLayer,
 } from './utils/nativeEngineBridge';
 import { multiplayerService } from './services/multiplayerService';
@@ -37,7 +41,11 @@ import {
   useShapeAndFillTools,
 } from './hooks/drawing';
 import { useCanvasNavigation } from './hooks/useCanvasNavigation';
-import { createLayerTreeSnapshotDelta, useLayerManager } from './hooks/useLayerManager';
+import {
+  createLayerTreeSnapshotDelta,
+  isBackgroundLayerId,
+  useLayerManager,
+} from './hooks/useLayerManager';
 import { useCollabSync } from './hooks/useCollabSync';
 import { useTonalAndFilterActions } from './hooks/useTonalAndFilterActions';
 import { useAppMenuSections } from './hooks/useAppMenuSections';
@@ -118,6 +126,12 @@ export function App() {
   const canUndo3D = use3DStore((s) => s.canUndo3D);
   const canRedo3D = use3DStore((s) => s.canRedo3D);
   const appView = useUiStore((s) => s.appView);
+
+  // Probe native DX12 engine readiness immediately on App mount so startup documents
+  // and cold-launch files never race ahead of `initNativeEngineBridge()`.
+  useEffect(() => {
+    void initNativeEngineBridge();
+  }, []);
 
   // Delayed silent startup check for desktop Tauri updates (never blocks startup or crash recovery)
   useEffect(() => {
@@ -222,14 +236,37 @@ export function App() {
   );
 
   const handleAddAnimationCel = useCallback(
-    (frameIndex: number) => {
-      const beforeLayers = layerMgr.layers;
+    (frameIndex: number, options?: { silent?: boolean }) => {
+      const beforeLayers = layerMgr.layersRef.current;
       const beforeActiveLayerId = layerMgr.activeLayerId;
       const beforeTl = activeAnimationTimeline ?? null;
+      const baseTl = beforeTl || createDefaultAnimationTimeline(beforeLayers);
+
+      // Never overwrite and orphan an existing cel layer on `frameIndex` (which would leave the
+      // old layer permanently visible solid black on every frame). If the requested frame already
+      // owns an existing layer, advance to the next empty frame (expanding totalFrames if needed).
+      let targetFrame = frameIndex;
+      const existingCelId = baseTl.cels[targetFrame];
+      if (existingCelId && beforeLayers.some((l) => l.id === existingCelId)) {
+        let nextEmpty = -1;
+        for (let f = targetFrame + 1; f < baseTl.totalFrames; f++) {
+          const cid = baseTl.cels[f];
+          if (!cid || !beforeLayers.some((l) => l.id === cid)) {
+            nextEmpty = f;
+            break;
+          }
+        }
+        if (nextEmpty >= 0) {
+          targetFrame = nextEmpty;
+        } else {
+          targetFrame = Math.min(239, baseTl.totalFrames);
+        }
+      }
+
       const newLayerId = `layer-cel-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
       const newCelLayer: LayerItem = {
         id: newLayerId,
-        name: t('Cel Frame {n}', { n: frameIndex + 1 }),
+        name: t('Cel Frame {n}', { n: targetFrame + 1 }),
         type: 'raster',
         visible: true,
         opacity: 1,
@@ -237,22 +274,34 @@ export function App() {
         locked: false,
         collapsed: false,
         parentId: null,
+        expressionColor:
+          colorMode === 'monochrome' ? 'monochrome' : colorMode === 'grayscale' ? 'gray' : 'color',
+        monoThreshold: 128,
+        monoExpressBlack: true,
+        monoExpressWhite: true,
       };
       if (activeDocumentId) {
         void addNativeLayer(activeDocumentId, newCelLayer, 0, true);
       }
 
       const nextLayers = [newCelLayer, ...beforeLayers];
+      layerMgr.layersRef.current = nextLayers;
       layerMgr.setLayers(nextLayers);
       layerMgr.setActiveLayerId(newLayerId);
 
-      const currentTl = beforeTl || createDefaultAnimationTimeline(beforeLayers);
-      const nextTl = setFrameCel(currentTl, frameIndex, newLayerId);
+      const expandedTl =
+        targetFrame >= baseTl.totalFrames
+          ? { ...baseTl, totalFrames: Math.min(240, targetFrame + 1) }
+          : baseTl;
+      const nextTl: AnimationTimeline = {
+        ...setFrameCel(expandedTl, targetFrame, newLayerId),
+        currentFrame: targetFrame,
+      };
       applyAnimationTimelineState(nextTl, true);
 
       pushHistoryStepRef.current?.(
         'animation',
-        t('Add Cel Frame {n}', { n: frameIndex + 1 }),
+        t('Add Cel Frame {n}', { n: targetFrame + 1 }),
         null,
         null,
         newLayerId,
@@ -269,30 +318,87 @@ export function App() {
         }
       );
 
-      showToast(t('Cel added for frame {n}', { n: frameIndex + 1 }));
+      if (!options?.silent) {
+        showToast(t('Cel added for frame {n}', { n: targetFrame + 1 }));
+      }
+      return newCelLayer;
     },
-    [activeAnimationTimeline, activeDocumentId, applyAnimationTimelineState, layerMgr, showToast]
+    [
+      activeAnimationTimeline,
+      activeDocumentId,
+      applyAnimationTimelineState,
+      colorMode,
+      layerMgr,
+      showToast,
+    ]
   );
 
   const handleDeleteAnimationCel = useCallback(
     (frameIndex: number) => {
       if (!activeAnimationTimeline) return;
+      const beforeLayers = layerMgr.layersRef.current;
+      const beforeActiveLayerId = layerMgr.activeLayerId;
       const beforeTl = activeAnimationTimeline;
+      const removedCelId = beforeTl.cels[frameIndex];
       const nextTl = removeFrameCel(beforeTl, frameIndex);
+
+      // If the removed cel's layer is no longer referenced by any other frame (and is not
+      // the Background paper layer), delete it from the layer stack so it doesn't stay
+      // orphaned and permanently visible at 100% opacity across all frames.
+      const stillReferencedElsewhere = Boolean(
+        removedCelId && Object.values(nextTl.cels).includes(removedCelId)
+      );
+      const removedLayer = removedCelId
+        ? beforeLayers.find((l) => l.id === removedCelId)
+        : undefined;
+      const shouldRemoveLayer = Boolean(
+        removedLayer &&
+          !stillReferencedElsewhere &&
+          !isBackgroundLayerId(removedLayer.id) &&
+          removedLayer.name.trim().toLowerCase() !== 'background' &&
+          beforeLayers.length > 1
+      );
+
+      let nextLayers = beforeLayers;
+      let nextActiveLayerId = beforeActiveLayerId;
+      let layerTreeDelta: LayerTreeDelta | undefined;
+
+      if (shouldRemoveLayer && removedCelId) {
+        nextLayers = beforeLayers.filter((l) => l.id !== removedCelId);
+        layerMgr.layersRef.current = nextLayers;
+        layerMgr.setLayers(nextLayers);
+        if (beforeActiveLayerId === removedCelId) {
+          const fallbackLayer =
+            nextLayers.find((l) => l.type === 'raster' && !isBackgroundLayerId(l.id)) ||
+            nextLayers[0];
+          nextActiveLayerId = fallbackLayer?.id || '';
+          layerMgr.setActiveLayerId(nextActiveLayerId);
+        }
+        if (activeDocumentId) {
+          void deleteNativeLayer(activeDocumentId, removedCelId, false);
+        }
+        layerTreeDelta = createLayerTreeSnapshotDelta(
+          beforeLayers,
+          nextLayers,
+          beforeActiveLayerId,
+          nextActiveLayerId
+        );
+      }
+
       applyAnimationTimelineState(nextTl, true);
       pushHistoryStepRef.current?.(
         'animation',
         t('Remove Cel Frame {n}', { n: frameIndex + 1 }),
         null,
         null,
-        layerMgr.activeLayerId || '',
+        nextActiveLayerId || '',
         undefined,
         undefined,
         undefined,
         undefined,
         undefined,
         false,
-        undefined,
+        layerTreeDelta,
         {
           beforeAnimationTimeline: cloneAnimationTimelineForHistory(beforeTl),
           afterAnimationTimeline: cloneAnimationTimelineForHistory(nextTl),
@@ -300,13 +406,42 @@ export function App() {
       );
       showToast(t('Cel removed from frame {n}', { n: frameIndex + 1 }));
     },
-    [activeAnimationTimeline, applyAnimationTimelineState, layerMgr.activeLayerId, showToast]
+    [activeAnimationTimeline, activeDocumentId, applyAnimationTimelineState, layerMgr, showToast]
   );
+
+  // Sync cel auto-created natively in Rust when drawing starts on an empty animation frame
+  const activeAnimationTimelineRef = useRef(activeAnimationTimeline);
+  activeAnimationTimelineRef.current = activeAnimationTimeline;
+  useEffect(() => {
+    return subscribeNativeAutoCreatedCel((ev) => {
+      const curDocId = useDocumentStore.getState().activeDocumentId;
+      if (curDocId && ev.docId && ev.docId !== curDocId) return;
+      const hydrated = fromNativeLayerNodeMeta(ev.layer);
+      const prevLayers = layerMgr.layersRef.current;
+      if (!prevLayers.some((l) => l.id === hydrated.id)) {
+        const idx = Math.max(0, Math.min(prevLayers.length, ev.insertIndex ?? 0));
+        const nextLayers = [
+          ...prevLayers.slice(0, idx),
+          hydrated,
+          ...prevLayers.slice(idx),
+        ];
+        layerMgr.layersRef.current = nextLayers;
+        layerMgr.setLayers(nextLayers);
+      }
+      layerMgr.setActiveLayerId(hydrated.id);
+      const curTl = activeAnimationTimelineRef.current;
+      if (curTl) {
+        const nextTl = setFrameCel(curTl, ev.frameIndex, hydrated.id);
+        applyAnimationTimelineState(nextTl, true);
+      }
+    });
+  }, [applyAnimationTimelineState, layerMgr]);
 
   // Canvas Navigation
   const nav = useCanvasNavigation({
     dimensions,
     activeDocumentId,
+    appView,
   });
 
   const stableResetHistory = useCallback((targetDocumentId?: string) => {
@@ -533,6 +668,12 @@ export function App() {
       if (delta.beforeSelection !== undefined || delta.afterSelection !== undefined) {
         const targetSel = direction === 'undo' ? delta.beforeSelection : delta.afterSelection;
         selectionTools.restoreSelectionFromHistory(targetSel ?? null);
+      }
+      if (delta.beforeCanvasTexture !== undefined || delta.afterCanvasTexture !== undefined) {
+        const targetTex =
+          direction === 'undo' ? delta.beforeCanvasTexture : delta.afterCanvasTexture;
+        const docId = useDocumentStore.getState().activeDocumentId;
+        documentStoreActions.setCanvasTexture(targetTex ?? null, docId);
       }
     },
     [applyAnimationTimelineState, nav.resetZoomAndCenter, selectionTools.restoreSelectionFromHistory]
@@ -1528,6 +1669,39 @@ export function App() {
 
       activePointerToolRef.current = tool;
 
+      // Auto-create a new frame cel when starting a drawing mutation on an empty animation frame
+      // (non-native tools & web fallback; native DX12 brush strokes also handle this atomically in Rust).
+      if (
+        activeAnimationTimeline &&
+        !activeAnimationTimeline.isPlaying &&
+        (tool === 'brush' ||
+          tool === 'decoration' ||
+          tool === 'eraser' ||
+          tool === 'fill' ||
+          tool === 'gradient' ||
+          tool === 'shape' ||
+          tool === 'pen' ||
+          tool === 'retouch')
+      ) {
+        const frameCelId = activeAnimationTimeline.cels[activeAnimationTimeline.currentFrame];
+        const frameHasValidCel = Boolean(
+          frameCelId && layerMgr.layersRef.current.some((l) => l.id === frameCelId)
+        );
+        if (!frameHasValidCel) {
+          const activeId = layerMgr.activeLayerId;
+          const activeLayerObj = layerMgr.activeLayer;
+          const isHiddenOtherCel = Object.values(activeAnimationTimeline.cels).includes(activeId);
+          if (
+            !activeLayerObj ||
+            isHiddenOtherCel ||
+            activeLayerObj.locked ||
+            isBackgroundLayerId(activeId)
+          ) {
+            handleAddAnimationCel(activeAnimationTimeline.currentFrame, { silent: true });
+          }
+        }
+      }
+
       if (tool === 'brush' || tool === 'decoration' || tool === 'eraser') {
         const curLayer = layerMgr.activeLayer;
         if (curLayer?.type === 'text') {
@@ -1583,6 +1757,9 @@ export function App() {
       collab.canEditLayerById,
       layerMgr.activeLayer,
       layerMgr.activeLayerId,
+      layerMgr.layersRef,
+      activeAnimationTimeline,
+      handleAddAnimationCel,
       showToast,
     ]
   );
@@ -2131,6 +2308,8 @@ export function App() {
         getEffectiveOpacity={layerMgr.getEffectiveOpacity}
         isLayerEffectivelyVisible={layerMgr.isLayerEffectivelyVisible}
         handleCreateNewCanvas={docLifecycle.handleCreateNewCanvas}
+        handlePreviewCanvasTexture={docLifecycle.handlePreviewCanvasTexture}
+        handleApplyCanvasTexture={docLifecycle.handleApplyCanvasTexture}
         handleResizeCanvas={docLifecycle.handleResizeCanvas}
         selectionBounds={selectionTools.selection?.bounds ?? null}
         handleUpdateSettings={docLifecycle.handleUpdateSettings}

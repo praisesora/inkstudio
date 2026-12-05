@@ -1,12 +1,14 @@
 import {
   CanvasDimensions,
   CanvasColorMode,
+  CanvasTextureSettings,
   DocumentStateDelta,
   DocumentTab,
   SoftProofSettings,
   DEFAULT_SOFT_PROOF_SETTINGS,
   CmykStandard,
   AnimationTimeline,
+  sanitizeCanvasTextureSettings,
 } from '../types/editor';
 import { PerspectiveRuler, StraightRuler, ConstraintAxis } from '../types/perspective';
 import { createDefaultStraightRuler } from '../utils/straightRulerMath';
@@ -24,6 +26,7 @@ export interface DocumentStoreState {
   activeDocumentId: string | null;
   dimensions: CanvasDimensions;
   colorMode: CanvasColorMode;
+  canvasTexture: CanvasTextureSettings | null;
   documentName: string;
   activeLayerId: string;
   activeEditTarget: 'layer' | 'mask';
@@ -41,6 +44,7 @@ const createInitialDocumentState = (): DocumentStoreState => ({
   activeDocumentId: null,
   dimensions: { ...INITIAL_CANVAS_DIMENSIONS },
   colorMode: 'color',
+  canvasTexture: null,
   documentName: '',
   activeLayerId: '',
   activeEditTarget: 'layer',
@@ -143,6 +147,23 @@ export const documentStoreActions = {
       return;
     }
     useDocumentStore.setState({ colorMode });
+  },
+
+  setCanvasTexture(
+    canvasTexture: CanvasTextureSettings | null,
+    syncDocId?: string | null
+  ): void {
+    const normalized = sanitizeCanvasTextureSettings(canvasTexture);
+    if (syncDocId) {
+      useDocumentStore.setState((prev) => ({
+        canvasTexture: normalized,
+        documents: prev.documents.map((d) =>
+          d.id === syncDocId ? { ...d, canvasTexture: normalized } : d
+        ),
+      }));
+      return;
+    }
+    useDocumentStore.setState({ canvasTexture: normalized });
   },
 
   setDocumentName(documentName: string): void {

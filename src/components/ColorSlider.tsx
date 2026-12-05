@@ -144,9 +144,10 @@ export const ColorSlider: React.FC<ColorSliderProps> = ({
   }, [containerWidth, containerHeight]);
 
   const effectiveHeight = containerHeight || measuredSize.height || 0;
+  const isShortDock = !compact && effectiveHeight > 0 && effectiveHeight < 185;
   const trackHeight = compact ? 8 : effectiveHeight > 340 ? 12 : effectiveHeight > 260 ? 10 : 8;
-  const swatchHeight = effectiveHeight > 300 ? 'h-7' : 'h-6';
-  const spacingClass = compact
+  const swatchHeight = effectiveHeight > 300 ? 'h-7' : isShortDock ? 'h-5' : 'h-6';
+  const spacingClass = compact || isShortDock
     ? 'space-y-1'
     : effectiveHeight > 320
       ? 'space-y-3'
@@ -170,9 +171,9 @@ export const ColorSlider: React.FC<ColorSliderProps> = ({
     setHexDraft(cleanHex.replace('#', '').toUpperCase());
   }, [activeColor]);
 
-  // Emit color updates to parent
+  // Emit color updates to parent and return the final color-mode-enforced hex
   const commitHexColor = useCallback(
-    (newHex: string, commitToRecent = false) => {
+    (newHex: string, commitToRecent = false): string => {
       let finalHex = newHex;
       if (colorMode && colorMode !== 'color') {
         finalHex = enforceColorMode(finalHex, colorMode);
@@ -182,6 +183,7 @@ export const ColorSlider: React.FC<ColorSliderProps> = ({
       } else {
         onSecondaryColorChange(finalHex, commitToRecent);
       }
+      return finalHex;
     },
     [activeTarget, colorMode, onPrimaryColorChange, onSecondaryColorChange]
   );
@@ -201,7 +203,8 @@ export const ColorSlider: React.FC<ColorSliderProps> = ({
       setRgbValues(nextRgb);
       setHsvValues(nextHsv);
       setCmykValues(nextCmyk);
-      commitHexColor(nextHex, commit);
+      const emittedHex = commitHexColor(nextHex, commit);
+      setHexDraft(emittedHex.replace('#', '').toUpperCase());
     } else if (mode === 'hsv') {
       const nextHsv = { ...latestHsvRef.current };
       let storedVal = Math.round(newValue);
@@ -225,7 +228,8 @@ export const ColorSlider: React.FC<ColorSliderProps> = ({
       setHsvValues(nextHsv);
       setRgbValues(nextRgb);
       setCmykValues(nextCmyk);
-      commitHexColor(nextHex, commit);
+      const emittedHex = commitHexColor(nextHex, commit);
+      setHexDraft(emittedHex.replace('#', '').toUpperCase());
     } else if (mode === 'cmyk') {
       const clamped = Math.max(0, Math.min(100, Math.round(newValue)));
       const nextCmyk = { ...latestCmykRef.current, [channelId]: clamped };
@@ -239,7 +243,8 @@ export const ColorSlider: React.FC<ColorSliderProps> = ({
       setCmykValues(nextCmyk);
       setRgbValues(nextRgb);
       setHsvValues(nextHsv);
-      commitHexColor(nextHex, commit);
+      const emittedHex = commitHexColor(nextHex, commit);
+      setHexDraft(emittedHex.replace('#', '').toUpperCase());
     }
   };
 
@@ -523,7 +528,9 @@ export const ColorSlider: React.FC<ColorSliderProps> = ({
         className={
           compact
             ? 'p-1.5 flex flex-col'
-            : 'p-2 flex-1 flex flex-col justify-between space-y-2 overflow-y-auto min-h-0'
+            : isShortDock
+              ? 'p-1.5 flex-1 flex flex-col justify-between space-y-1.5 overflow-y-auto min-h-0'
+              : 'p-2 flex-1 flex flex-col justify-between space-y-2 overflow-y-auto min-h-0'
         }
       >
         {/* Sliders Container with Left Vertical Mode Selector Strip */}
@@ -582,7 +589,7 @@ export const ColorSlider: React.FC<ColorSliderProps> = ({
           {/* Main Slider Box */}
           <div
             className={`flex-1 min-w-0 bg-ui-input border border-ui-default rounded-r-ui-sm ${
-              compact ? 'px-2 py-1.5' : 'p-2.5'
+              compact || isShortDock ? 'px-2 py-1.5' : 'p-2.5'
             } ${spacingClass}`}
           >
             {channels.map((channel) => (
@@ -733,6 +740,7 @@ export const ColorSlider: React.FC<ColorSliderProps> = ({
                 <span className="absolute left-2 text-ui-muted font-ui-mono text-[11px]">#</span>
                 <input
                   type="text"
+                  data-testid="color-slider-hex-input"
                   value={hexDraft}
                   onChange={(e) => handleHexInput(e.target.value)}
                   onBlur={handleHexCommit}
@@ -740,7 +748,9 @@ export const ColorSlider: React.FC<ColorSliderProps> = ({
                     if (isImeComposing(e)) return;
                     if (e.key === 'Enter') handleHexCommit();
                   }}
-                  className="w-full bg-ui-input border border-ui-default focus:border-ui-focus rounded-ui-sm pl-5 pr-7 py-1 text-ui-primary font-ui-mono tabular-nums text-xs outline-none"
+                  className={`w-full bg-ui-input border border-ui-default focus:border-ui-focus rounded-ui-sm pl-5 pr-7 ${
+                    isShortDock ? 'py-0.5 text-[11px]' : 'py-1 text-xs'
+                  } text-ui-primary font-ui-mono tabular-nums outline-none`}
                   maxLength={6}
                   placeholder="000000"
                 />

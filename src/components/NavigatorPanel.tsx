@@ -276,6 +276,10 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
     const storePreviewMode = useWorkspaceStore((s) => s.navigatorPreviewMode);
     const storeSplitRatio = useWorkspaceStore((s) => s.navigatorSplitRatio);
     const storeValueCheckEnabled = useDocumentStore((s) => s.valueCheckEnabled);
+    const canvasTexture = useDocumentStore((s) => s.canvasTexture);
+    const canvasTextureSig = canvasTexture
+      ? `${canvasTexture.textureId}:${canvasTexture.strength.toFixed(3)}:${canvasTexture.scale.toFixed(3)}`
+      : '';
 
     const activePreviewMode: NavigatorPreviewMode = previewModeProp ?? storePreviewMode;
     const activeSplitRatio = clampNavigatorSplitRatio(splitRatioProp ?? storeSplitRatio);
@@ -747,7 +751,14 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
       } else {
         scheduleThrottledPreview(true);
       }
-    }, [layersVisualSig, dimensions.width, dimensions.height, showCheckerboard, scheduleThrottledPreview]);
+    }, [
+      layersVisualSig,
+      dimensions.width,
+      dimensions.height,
+      showCheckerboard,
+      canvasTextureSig,
+      scheduleThrottledPreview,
+    ]);
 
     // Flush any skipped preview once palettes are unhidden
     useEffect(() => {

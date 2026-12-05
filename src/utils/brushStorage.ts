@@ -9,8 +9,10 @@ const DB_NAME = 'InkStudioBrushesDB';
 const DB_VERSION = 1;
 const STORE_NAME = 'csp_brushes';
 export const BRUSH_INDEX_LS_KEY = 'ink_studio_custom_brushes';
+export const DELETED_BUILTIN_BRUSHES_LS_KEY = 'ink_studio_deleted_builtin_brushes_v1';
 
 export const CUSTOM_BRUSHES_CHANGED_EVENT = 'ink-custom-brushes-changed';
+export const DELETED_BUILTIN_BRUSHES_CHANGED_EVENT = 'ink-deleted-builtin-brushes-changed';
 
 // In-memory cache of decoded HTMLImageElements for zero-latency painting
 const tipImageCache = new Map<string, HTMLImageElement>();
@@ -20,10 +22,127 @@ let _cachedCustomBrushes: CspBrush[] = [];
 let _hasLoadedCustomBrushes = false;
 const _debouncedBrushSaves = new Map<string, ReturnType<typeof setTimeout>>();
 
+// Cached deleted built-in brush IDs synced against raw localStorage value so test resets
+// (`localStorage.clear()`) are reflected immediately with O(1) steady-state lookup.
+let _deletedBuiltinRaw: string | null | undefined = undefined;
+let _deletedBuiltinList: string[] = [];
+let _deletedBuiltinSet: Set<string> = new Set();
+const _deletedBuiltinListeners = new Set<() => void>();
+
 function emitCustomBrushesChanged(): void {
   if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
     window.dispatchEvent(new CustomEvent(CUSTOM_BRUSHES_CHANGED_EVENT));
   }
+}
+
+function emitDeletedBuiltinBrushesChanged(): void {
+  for (const listener of _deletedBuiltinListeners) {
+    try {
+      listener();
+    } catch {
+      // Ignore subscriber errors
+    }
+  }
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+    window.dispatchEvent(new CustomEvent(DELETED_BUILTIN_BRUSHES_CHANGED_EVENT));
+  }
+}
+
+function syncDeletedBuiltinCache(): void {
+  const raw = safeLocalStorageGetItem(DELETED_BUILTIN_BRUSHES_LS_KEY);
+  if (raw === _deletedBuiltinRaw) return;
+  _deletedBuiltinRaw = raw;
+  if (!raw) {
+    _deletedBuiltinList = [];
+    _deletedBuiltinSet = new Set();
+    return;
+  }
+  try {
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      const cleaned: string[] = [];
+      const seen = new Set<string>();
+      for (const item of parsed) {
+        if (typeof item === 'string') {
+          const trimmed = item.trim();
+          if (trimmed && !seen.has(trimmed)) {
+            seen.add(trimmed);
+            cleaned.push(trimmed);
+          }
+        }
+      }
+      _deletedBuiltinList = cleaned;
+      _deletedBuiltinSet = seen;
+      return;
+    }
+  } catch {
+    // Ignore malformed storage data
+  }
+  _deletedBuiltinList = [];
+  _deletedBuiltinSet = new Set();
+}
+
+function persistDeletedBuiltinIds(nextList: string[]): void {
+  const cleaned: string[] = [];
+  const seen = new Set<string>();
+  for (const id of nextList) {
+    const trimmed = id.trim();
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      cleaned.push(trimmed);
+    }
+  }
+  const serialized = JSON.stringify(cleaned);
+  _deletedBuiltinList = cleaned;
+  _deletedBuiltinSet = seen;
+  _deletedBuiltinRaw = serialized;
+  safeLocalStorageSetItem(DELETED_BUILTIN_BRUSHES_LS_KEY, serialized, 'deleted built-in brushes');
+  emitDeletedBuiltinBrushesChanged();
+}
+
+export function getDeletedBuiltinBrushIds(): string[] {
+  syncDeletedBuiltinCache();
+  return [..._deletedBuiltinList];
+}
+
+export function getDeletedBuiltinBrushIdSet(): ReadonlySet<string> {
+  syncDeletedBuiltinCache();
+  return _deletedBuiltinSet;
+}
+
+export function isBuiltinBrushDeleted(brushId: string | null | undefined): boolean {
+  if (!brushId) return false;
+  syncDeletedBuiltinCache();
+  return _deletedBuiltinSet.has(brushId);
+}
+
+export function deleteBuiltinBrush(brushId: string): void {
+  const trimmed = typeof brushId === 'string' ? brushId.trim() : '';
+  if (!trimmed) return;
+  syncDeletedBuiltinCache();
+  if (_deletedBuiltinSet.has(trimmed)) return;
+  persistDeletedBuiltinIds([..._deletedBuiltinList, trimmed]);
+}
+
+export function restoreBuiltinBrush(brushId: string): void {
+  const trimmed = typeof brushId === 'string' ? brushId.trim() : '';
+  if (!trimmed) return;
+  syncDeletedBuiltinCache();
+  if (!_deletedBuiltinSet.has(trimmed)) return;
+  persistDeletedBuiltinIds(_deletedBuiltinList.filter((id) => id !== trimmed));
+}
+
+export function restoreAllBuiltinBrushes(): void {
+  syncDeletedBuiltinCache();
+  if (_deletedBuiltinList.length === 0) return;
+  persistDeletedBuiltinIds([]);
+}
+
+export function subscribeDeletedBuiltinBrushesChanged(listener: () => void): () => void {
+  _deletedBuiltinListeners.add(listener);
+  return () => {
+    _deletedBuiltinListeners.delete(listener);
+  };
 }
 
 function sanitizeDualBrushConfigForStorage(

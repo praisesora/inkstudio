@@ -10,6 +10,7 @@ import {
   useToolStore,
   useUiStore,
   useUpdaterStore,
+  workspaceStoreActions,
 } from '../stores';
 
 const mockTauri = vi.hoisted(() => ({
@@ -923,5 +924,172 @@ describe('Wave 3: Frontend Bridge, Pro Engine Controls & Eyedropper Sync', () =>
         sampleRadius: 2,
       })
     );
+  });
+
+  it('does not tear down observers or spam setNativeViewport when workspaceInteracting or openPopover toggles, while interfaceScale changes still trigger settle resync', () => {
+    vi.useFakeTimers();
+
+    const g = globalThis as Record<string, unknown>;
+    let roConstructCount = 0;
+    let roDisconnectCount = 0;
+    class TrackingResizeObserver {
+      constructor(_cb: ResizeObserverCallback) {
+        roConstructCount += 1;
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {
+        roDisconnectCount += 1;
+      }
+    }
+
+    const attrCallbacks: Array<() => void> = [];
+    class TrackingMutationObserver {
+      private cb: MutationCallback;
+      constructor(cb: MutationCallback) {
+        this.cb = cb;
+      }
+      observe(target: unknown, opts?: MutationObserverInit) {
+        if (
+          target === miniDoc.documentElement &&
+          opts?.attributeFilter?.includes('data-workspace-interacting')
+        ) {
+          attrCallbacks.push(() => this.cb([], this as unknown as MutationObserver));
+        }
+      }
+      disconnect() {}
+    }
+
+    const origSetAttr = miniDoc.documentElement.setAttribute.bind(miniDoc.documentElement);
+    const origRemoveAttr = miniDoc.documentElement.removeAttribute.bind(miniDoc.documentElement);
+    miniDoc.documentElement.setAttribute = (k: string, v: string) => {
+      origSetAttr(k, v);
+      if (k === 'data-workspace-interacting') {
+        for (const cb of attrCallbacks) cb();
+      }
+    };
+    miniDoc.documentElement.removeAttribute = (k: string) => {
+      origRemoveAttr(k);
+      if (k === 'data-workspace-interacting') {
+        for (const cb of attrCallbacks) cb();
+      }
+    };
+
+    g.ResizeObserver = TrackingResizeObserver;
+    g.MutationObserver = TrackingMutationObserver;
+
+    const initialScale = useUiStore.getState().appSettings.interfaceScale ?? 1;
+    const viewportEl = miniDoc.createElement('div');
+    const layer = useDocumentStore.getState().documents[0].layers[0];
+    const brushSettings = useToolStore.getState().brushSettings;
+
+    function ViewportStabilityHarness() {
+      const vpRef = useRef<HTMLDivElement | null>(viewportEl as any);
+      useNativeEngineViewport({
+        viewportRef: vpRef,
+        dimensions: { width: 2000, height: 1000, dpi: 300 },
+        showCheckerboard: true,
+        hasOpenDocument: true,
+        tool: 'brush',
+        brushSettings,
+        primaryColor: '#ffffff',
+        activeLayer: layer,
+        isMaskMode: false,
+        isSquare: false,
+        thicknessRatio: 1,
+        thicknessVertical: false,
+        tipAngleDeg: 0,
+        isResizingBrush: false,
+        isSpaceDown: false,
+        isPanning: false,
+        isRotating: false,
+        isZoomDragging: false,
+        isRotateModifier: false,
+        pan: { x: 0, y: 0 },
+        zoom: 1,
+        rotation: 0,
+        flipX: false,
+        flipY: false,
+      });
+      return null;
+    }
+
+    try {
+      root = createRoot(hostEl as any);
+      act(() => {
+        root!.render(<ViewportStabilityHarness />);
+      });
+      act(() => {
+        vi.advanceTimersByTime(300);
+      });
+
+      // Exactly one initial viewport push; no spurious 80ms mount storm
+      expect(mockBridge.setNativeViewport).toHaveBeenCalledTimes(1);
+      expect(roConstructCount).toBe(1);
+      expect(roDisconnectCount).toBe(0);
+
+      // Simulate dragging a ColorSlider (sets & clears data-workspace-interacting)
+      act(() => {
+        miniDoc.documentElement.setAttribute('data-workspace-interacting', 'true');
+      });
+      act(() => {
+        vi.advanceTimersByTime(200);
+      });
+      expect(mockBridge.setNativePolicy).toHaveBeenLastCalledWith(
+        expect.objectContaining({ workspaceInteracting: true })
+      );
+
+      act(() => {
+        miniDoc.documentElement.removeAttribute('data-workspace-interacting');
+      });
+      act(() => {
+        vi.advanceTimersByTime(200);
+      });
+      expect(mockBridge.setNativePolicy).toHaveBeenLastCalledWith(
+        expect.objectContaining({ workspaceInteracting: false })
+      );
+
+      // Zero extra setNativeViewport IPC calls and zero observer teardowns during UI drag
+      expect(mockBridge.setNativeViewport).toHaveBeenCalledTimes(1);
+      expect(roConstructCount).toBe(1);
+      expect(roDisconnectCount).toBe(0);
+
+      // Toggling popovers rescans occluders without tearing down observers or spamming viewport IPC
+      act(() => {
+        workspaceStoreActions.togglePopover('right-col', 'color');
+      });
+      act(() => {
+        vi.advanceTimersByTime(200);
+      });
+      act(() => {
+        workspaceStoreActions.closePopover();
+      });
+      act(() => {
+        vi.advanceTimersByTime(200);
+      });
+      expect(mockBridge.setNativeViewport).toHaveBeenCalledTimes(1);
+      expect(roConstructCount).toBe(1);
+      expect(roDisconnectCount).toBe(0);
+
+      // Genuine interfaceScale change STILL triggers the settle resync without rebuilding observers
+      act(() => {
+        uiStoreActions.updateAppSettings({
+          ...useUiStore.getState().appSettings,
+          interfaceScale: initialScale === 1.2 ? 1.0 : 1.2,
+        });
+      });
+      act(() => {
+        vi.advanceTimersByTime(200);
+      });
+      expect(mockBridge.setNativeViewport.mock.calls.length).toBeGreaterThan(1);
+      expect(roConstructCount).toBe(1);
+      expect(roDisconnectCount).toBe(0);
+    } finally {
+      workspaceStoreActions.closePopover();
+      uiStoreActions.updateAppSettings({
+        ...useUiStore.getState().appSettings,
+        interfaceScale: initialScale,
+      });
+    }
   });
 });

@@ -99,3 +99,10 @@ export type {
   Model3DTransformState,
   Scene3DCommandBridge,
 } from './use3DStore';
+
+export {
+  useStudio3DStore,
+  studio3DStoreActions,
+  STUDIO_3D_STORAGE_KEY,
+} from './useStudio3DStore';
+export type { Studio3DStoreState } from './useStudio3DStore';

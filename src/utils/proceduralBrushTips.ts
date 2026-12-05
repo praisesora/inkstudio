@@ -2642,6 +2642,53 @@ export function getSurfaceTextureDataUrl(id: SurfaceTextureId): string {
   return url;
 }
 
+/**
+ * Generates and caches a crisp 96x96 tactile lit-paper swatch preview for Canvas Texture UI cards.
+ * Uses the same valley-AO + studio top-left raking-light relief shading as the DX12 canvas overlay.
+ */
+export function getSurfaceTextureSwatchDataUrl(id: SurfaceTextureId): string {
+  return buildCachedPng(`surface-swatch-96:${id}`, 96, (data, size) => {
+    const field = getSurfaceTextureHeightField(id);
+    const srcSize = SURFACE_TEXTURE_SIZE;
+    const mask = srcSize - 1;
+    // Sample a 288-texel patch (roughly 144 doc px) so threads/paper domes are clearly legible in a small card
+    const patchTexels = 288;
+    const scale = patchTexels / size;
+    const strength = 0.72;
+
+    for (let y = 0; y < size; y++) {
+      const sy = Math.floor(y * scale) & mask;
+      const syD = (sy + 2) & mask;
+      const rowOff = y * size * 4;
+      for (let x = 0; x < size; x++) {
+        const sx = Math.floor(x * scale) & mask;
+        const sxR = (sx + 2) & mask;
+
+        const h = field[sy * srcSize + sx] / 255;
+        const hR = field[sy * srcSize + sxR] / 255;
+        const hD = field[syD * srcSize + sx] / 255;
+        const slope = -((hR - h) + (hD - h)) * 0.70710678;
+        const bump = Math.max(-1, Math.min(1, slope * 3.0));
+
+        const valley = 1 - h;
+        const ao = Math.max(0.55, Math.min(1, 1 - strength * (0.24 * valley + 0.18 * Math.max(0, -bump))));
+        const lit = Math.max(0, bump) * (0.35 + 0.65 * h);
+
+        // Warm gallery-white paper base so texture relief pops clearly in dark & light themes
+        const baseR = 0.965 * ao + (1 - 0.965 * ao) * (strength * 0.1 * lit);
+        const baseG = 0.957 * ao + (1 - 0.957 * ao) * (strength * 0.1 * lit);
+        const baseB = 0.941 * ao + (1 - 0.941 * ao) * (strength * 0.1 * lit);
+
+        const idx = rowOff + x * 4;
+        data[idx] = Math.round(Math.max(0, Math.min(1, baseR)) * 255);
+        data[idx + 1] = Math.round(Math.max(0, Math.min(1, baseG)) * 255);
+        data[idx + 2] = Math.round(Math.max(0, Math.min(1, baseB)) * 255);
+        data[idx + 3] = 255;
+      }
+    }
+  });
+}
+
 // -------------------------------------------------------------
 // NATURAL PAINT PHYSICAL BRUSH TIP GENERATORS (128x128)
 // -------------------------------------------------------------

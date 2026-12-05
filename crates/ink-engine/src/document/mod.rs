@@ -8,7 +8,7 @@ pub mod types;
 pub use doc::{Document, LayerNode};
 pub use manager::{DocumentManager, MemoryPurgeOutcome};
 pub use types::{
-    BlendMode, CanvasColorMode, CanvasDimensions, ComicFrame, DocumentId, DocumentMetaSnapshot,
-    ExpressionColor, ImpastoLayerLight, LayerColorLabel, LayerId, LayerNodeMeta, LayerPropsPatch,
-    LayerType, Point2D, ToneDensityType, ToneDotShape,
+    BlendMode, CanvasColorMode, CanvasDimensions, CanvasTextureConfig, ComicFrame, DocumentId,
+    DocumentMetaSnapshot, ExpressionColor, ImpastoLayerLight, LayerColorLabel, LayerId,
+    LayerNodeMeta, LayerPropsPatch, LayerType, Point2D, ToneDensityType, ToneDotShape,
 };

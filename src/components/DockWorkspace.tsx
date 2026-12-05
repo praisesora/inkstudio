@@ -26,6 +26,7 @@ import {
   PanelRight,
   Compass,
   Images,
+  Box,
   Info,
   Play,
   PinOff,
@@ -44,7 +45,7 @@ import {
   DockSplitCell,
   WorkspaceLayout,
 } from '../types/workspace';
-import { getGroupCells } from '../utils/workspacePresets';
+import { getGroupCells, resolveAdaptiveTabDensity } from '../utils/workspacePresets';
 import {
   acquireWorkspaceInteractionLock,
   ensureGlobalChromeScrollbarGuard,
@@ -79,6 +80,7 @@ import { QuickAccessPanel } from './QuickAccessPanel';
 import { QuickBrushPanel } from './QuickBrushPanel';
 import { NavigatorPanel, NavigatorPanelProps } from './NavigatorPanel';
 import { SubViewPanel } from './SubViewPanel';
+import { Studio3DPanel, Studio3DPanelProps } from './studio3d';
 import { InfoPanel } from './InfoPanel';
 import { AutoActionPanel, AutoActionPanelProps } from './AutoActionPanel';
 import { WorkspaceCommandHandlers } from './CommandBar';
@@ -102,6 +104,8 @@ export function renderPanelIcon(panelId: DockPanelId, className = 'w-3.5 h-3.5')
       return <Compass className={className} />;
     case 'sub-view':
       return <Images className={className} />;
+    case 'studio-3d':
+      return <Box className={className} />;
     case 'info':
       return <Info className={className} />;
     case 'color':
@@ -272,6 +276,8 @@ export interface DockWorkspaceProps {
   layerSidebarProps: Omit<RightSidebarProps, 'width' | 'onWidthChange' | 'hideColorPanel' | 'dockedMode'>;
   // Navigator palette props
   navigatorProps?: Omit<NavigatorPanelProps, 'themePreset'>;
+  // 3D Studio palette props
+  studio3DProps?: Omit<Studio3DPanelProps, 'colorMode'>;
   // Auto Actions palette props
   autoActionProps?: AutoActionPanelProps;
   // Optional StatusBar pinned strictly below the Bottom Dock Zone
@@ -335,10 +341,12 @@ const DockCellPanel: React.FC<DockCellPanelProps> = React.memo(({
   const [menuOpen, setMenuOpen] = useState(false);
   const [menuPos, setMenuPos] = useState<{ top: number; left: number } | null>(null);
   const [isDragOverTab, setIsDragOverTab] = useState(false);
+  const [measuredTabStripWidth, setMeasuredTabStripWidth] = useState<number>(0);
   const menuRef = useRef<HTMLDivElement>(null);
   const triggerBtnRef = useRef<HTMLButtonElement>(null);
   const portalMenuRef = useRef<HTMLDivElement>(null);
   const cellRootRef = useRef<HTMLDivElement>(null);
+  const tabStripRef = useRef<HTMLDivElement>(null);
 
   const clampMenuCoordinates = useCallback(
     (rawLeft: number, rawTop: number, anchorTop?: number) => {
@@ -414,6 +422,55 @@ const DockCellPanel: React.FC<DockCellPanelProps> = React.memo(({
   const activePanelId = safePanelIds.includes(cell.activePanelId)
     ? cell.activePanelId
     : safePanelIds[0];
+  const activePanelIdx = Math.max(0, safePanelIds.indexOf(activePanelId));
+
+  // Measure the real tab strip width so multi-tab headers smoothly collapse inactive labels
+  // to crisp icons instead of squishing or clipping tab names mid-word.
+  useEffect(() => {
+    const el = tabStripRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const syncWidth = (w: number) => {
+      const next = Math.round(w);
+      if (next > 0) {
+        setMeasuredTabStripWidth((prev) => (Math.abs(prev - next) >= 1 ? next : prev));
+      }
+    };
+    syncWidth(el.getBoundingClientRect().width);
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        syncWidth(entry.contentRect.width);
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [safePanelIds.length]);
+
+  const tabLabels = safePanelIds.map((pid) => {
+    const meta = DOCK_PANEL_META[pid];
+    return safePanelIds.length > 1 || isSplitRow
+      ? td(meta.shortTitle, 'panelShort')
+      : td(meta.title);
+  });
+
+  const effectiveTabStripWidth =
+    measuredTabStripWidth > 0 ? measuredTabStripWidth : Math.max(64, estimatedWidth - 56);
+  const tabDensity = isCompactToolOnly
+    ? 'icons-only'
+    : resolveAdaptiveTabDensity(
+        safePanelIds.length,
+        tabLabels,
+        activePanelIdx,
+        effectiveTabStripWidth
+      );
+
+  // If extreme tab counts still overflow even in icon mode, keep the active tab scrolled cleanly into view
+  useEffect(() => {
+    const strip = tabStripRef.current;
+    if (!strip || typeof strip.querySelector !== 'function') return;
+    if ((strip.scrollWidth || 0) <= (strip.clientWidth || 0)) return;
+    const activeBtn = strip.querySelector<HTMLElement>(`[data-testid="dock-tab-${activePanelId}"]`);
+    activeBtn?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+  }, [activePanelId, tabDensity, safePanelIds.length]);
 
   const handleDetachActivePanel = useCallback(() => {
     if (lockMove || !activePanelId) return;
@@ -506,21 +563,42 @@ const DockCellPanel: React.FC<DockCellPanelProps> = React.memo(({
           if ((e.target as HTMLElement)?.closest?.('button')) return;
           onCollapseRowOrDock();
         }}
-        className={`h-6 flex items-center justify-between px-1 shrink-0 select-none relative transition-colors ${
+        className={`h-7 flex items-center justify-between gap-1 px-1.5 shrink-0 select-none relative transition-colors ${
           isDragOverTab
             ? 'bg-ui-accent-subtle ring-1 ring-inset ring-ui-accent'
             : 'bg-ui-header border-b border-ui-subtle'
         }`}
       >
-        <div className="flex items-center gap-0.5 min-w-0 overflow-x-auto no-scrollbar h-full">
-          {safePanelIds.map((pid) => {
+        <div
+          ref={tabStripRef}
+          data-tab-density={tabDensity}
+          onWheel={(e) => {
+            const el = tabStripRef.current;
+            if (!el || el.scrollWidth <= el.clientWidth) return;
+            const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+            if (delta !== 0) {
+              el.scrollLeft += delta;
+            }
+          }}
+          className="flex-1 flex items-center gap-0.5 min-w-0 overflow-x-auto overflow-y-hidden no-scrollbar h-full"
+        >
+          {safePanelIds.map((pid, idx) => {
             const meta = DOCK_PANEL_META[pid];
             if (!meta) return null;
             const isActive = pid === activePanelId;
+            const isSingleTab = safePanelIds.length === 1;
+            const showLabel =
+              !isCompactToolOnly &&
+              (isSingleTab ||
+                tabDensity === 'full' ||
+                (tabDensity === 'active-label' && isActive));
+            const labelText = tabLabels[idx] ?? td(meta.shortTitle, 'panelShort');
             return (
               <button
                 key={pid}
                 type="button"
+                aria-selected={isActive}
+                aria-label={td(meta.title)}
                 draggable={!lockMove && !onStartPointerTabDrag}
                 onPointerDown={(e) => {
                   if (e.button !== 0 || lockMove) return;
@@ -548,23 +626,34 @@ const DockCellPanel: React.FC<DockCellPanelProps> = React.memo(({
                         title: td(meta.title),
                       })
                 }
-                className={`relative h-5 ${isCompactToolOnly ? 'px-1' : 'px-1.5'} rounded-ui-xs flex items-center gap-1 text-[10px] transition-colors shrink-0 ${
+                className={`relative h-[22px] ${
+                  isCompactToolOnly
+                    ? 'px-1 shrink-0'
+                    : isSingleTab
+                      ? 'px-1 min-w-0 max-w-full'
+                      : showLabel
+                        ? tabDensity === 'active-label'
+                          ? 'px-1.5 min-w-0 shrink'
+                          : 'px-1.5 shrink-0'
+                        : 'w-6 px-0 justify-center shrink-0'
+                } rounded-ui-xs flex items-center gap-1 text-[10.5px] transition-colors ${
                   lockMove ? 'cursor-pointer' : 'cursor-grab active:cursor-grabbing'
                 } ${
-                  isActive
-                    ? 'bg-ui-control text-ui-primary font-medium border border-ui-default'
-                    : 'text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover border border-transparent'
+                  isSingleTab
+                    ? 'text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover/70'
+                    : isActive
+                      ? 'bg-ui-control/90 text-ui-primary font-medium'
+                      : 'text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover/70'
                 }`}
               >
-                {renderPanelIcon(pid, 'w-3 h-3 shrink-0')}
-                {!isCompactToolOnly && (
-                  <span className="truncate max-w-[84px]">
-                    {safePanelIds.length > 1 || isSplitRow
-                      ? td(meta.shortTitle, 'panelShort')
-                      : td(meta.title)}
-                  </span>
+                {renderPanelIcon(
+                  pid,
+                  `w-3 h-3 shrink-0 ${isActive && !isSingleTab ? 'text-ui-accent' : ''}`
                 )}
-                {isActive && safePanelIds.length > 1 && (
+                {showLabel && (
+                  <span className="truncate max-w-[96px]">{labelText}</span>
+                )}
+                {isActive && !isSingleTab && (
                   <span className="absolute bottom-0 left-1 right-1 h-[2px] bg-ui-accent rounded-full" />
                 )}
               </button>
@@ -572,7 +661,7 @@ const DockCellPanel: React.FC<DockCellPanelProps> = React.memo(({
           })}
         </div>
 
-        {/* Upper-right Palette Controls: Compact Tool Detach OR Detach + Minimize (-) + Options Menu */}
+        {/* Upper-right Palette Controls: Compact Tool Detach OR simplified Minimize (-) + Options Menu (...) */}
         {isCompactToolOnly ? (
           <button
             type="button"
@@ -589,18 +678,6 @@ const DockCellPanel: React.FC<DockCellPanelProps> = React.memo(({
           <div className="flex items-center gap-0.5 shrink-0" ref={menuRef}>
             <button
               type="button"
-              data-testid={`dock-detach-btn-${activePanelId}`}
-              disabled={lockMove}
-              onClick={handleDetachActivePanel}
-              title={lockMove ? t('Position locked') : t('Detach & Float Palette')}
-              aria-label={t('Detach {title}', { title: td(DOCK_PANEL_META[activePanelId].title) })}
-              className="w-4 h-5 rounded-ui-xs flex items-center justify-center text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
-            >
-              <PinOff className="w-2.5 h-2.5" />
-            </button>
-
-            <button
-              type="button"
               data-testid={`dock-collapse-group-btn-${activePanelId}`}
               onClick={onCollapseRowOrDock}
               title={isRowCollapsed ? t('Expand Panel') : t('Hide / Collapse Panel')}
@@ -610,13 +687,13 @@ const DockCellPanel: React.FC<DockCellPanelProps> = React.memo(({
                   : t('Hide {title}', { title: td(DOCK_PANEL_META[activePanelId].title) })
               }
               aria-expanded={!isRowCollapsed}
-              className={`w-4 h-5 rounded-ui-xs flex items-center justify-center cursor-pointer transition-colors ${
+              className={`w-5 h-5 rounded-ui-xs flex items-center justify-center cursor-pointer transition-colors ${
                 isRowCollapsed
                   ? 'text-ui-accent bg-ui-control-active'
                   : 'text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover'
               }`}
             >
-              <Minus className="w-2.5 h-2.5" />
+              <Minus className="w-3 h-3" />
             </button>
 
             <button
@@ -635,7 +712,7 @@ const DockCellPanel: React.FC<DockCellPanelProps> = React.memo(({
               title={t('Palette Dock Options')}
               className="w-5 h-5 rounded-ui-xs flex items-center justify-center text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover cursor-pointer"
             >
-              <MoreHorizontal className="w-3 h-3" />
+              <MoreHorizontal className="w-3.5 h-3.5" />
             </button>
 
             {menuOpen &&
@@ -1859,7 +1936,7 @@ export const BottomDockView: React.FC<BottomDockViewProps> = React.memo(({
   }
 
   const totalWidthRatio = bottomDock.cells.reduce((acc, c) => acc + c.widthRatio, 0) || 1;
-  const estCellHeight = Math.max(64, bottomDock.height - 24);
+  const estCellHeight = Math.max(64, bottomDock.height - 28);
 
   return (
     <div
@@ -2354,7 +2431,7 @@ export function detectDockDropTarget(
         return { kind: 'self-noop' };
       }
 
-      const isOverHeader = clientY <= rect.top + 26;
+      const isOverHeader = clientY <= rect.top + 28;
       if (isOverHeader) {
         return {
           kind: 'dock-tab',
@@ -2366,7 +2443,7 @@ export function detectDockDropTarget(
             left: rect.left + 1,
             top: rect.top + 1,
             width: Math.max(24, rect.width - 2),
-            height: 24,
+            height: 26,
           },
           label: translate('Add as Tab'),
         };
@@ -2553,6 +2630,7 @@ export const DockWorkspace: React.FC<DockWorkspaceProps> = React.memo(({
   onToggleTransparentColor,
   layerSidebarProps,
   navigatorProps,
+  studio3DProps,
   autoActionProps,
   statusBar,
   children,
@@ -3032,6 +3110,8 @@ export const DockWorkspace: React.FC<DockWorkspaceProps> = React.memo(({
           ) : null;
         case 'sub-view':
           return <SubViewPanel colorMode={colorMode} themePreset={themePreset} />;
+        case 'studio-3d':
+          return <Studio3DPanel colorMode={colorMode} {...studio3DProps} />;
         case 'info':
           return (
             <InfoPanel
@@ -3121,6 +3201,7 @@ export const DockWorkspace: React.FC<DockWorkspaceProps> = React.memo(({
       onToggleTransparentColor,
       onTransformSelection,
       setCustomBrushes,
+      studio3DProps,
       themePreset,
     ]
   );
