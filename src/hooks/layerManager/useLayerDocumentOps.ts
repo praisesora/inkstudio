@@ -201,7 +201,6 @@ export function useLayerDocumentOps(
 
       const bgId = `layer-bg-${docId}`;
       const topId = `layer-1-${docId}`;
-
       void createNativeDocument({
         docId,
         name: 'Untitled',

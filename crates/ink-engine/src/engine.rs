@@ -3408,8 +3408,7 @@ impl EngineThreadState {
                     self.display_config.show_checkerboard = show_checkerboard;
                     self.cancel_active_stroke();
                     self.renderer.invalidate_compositor_cache();
-                    let has_active_doc = self.documents.read().active_document().is_some();
-                    if has_active_doc {
+                    let has_active_doc = self.documents.read().active_document().is_some();                    if has_active_doc {
                         self.pending_doc_sync = true;
                     } else {
                         self.renderer.set_document_size(width, height);

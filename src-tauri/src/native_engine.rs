@@ -220,12 +220,22 @@ pub fn get_status() -> NativeEngineStatusPayload {
 /// (successfully or via fallback) so awaiting startup IPC commands can proceed.
 pub fn mark_init_finished() {
     INIT_COMPLETED_FLAG.store(true, Ordering::Release);
-    let _ = ENGINE_INIT_DONE.send(true);
+    // `send_replace`, NOT `send`: `watch::Sender::send` fails *without storing the value* when no
+    // receiver currently exists (the initial receiver is dropped in `ENGINE_INIT_DONE`'s init).
+    // If no IPC command happened to be awaiting `wait_for_init()` at this exact moment (common
+    // under `tauri dev`, where the Vite-served frontend loads after DX12 init finishes), the flag
+    // would stay `false` forever and every later `wait_for_init()` — `native_engine_is_active`,
+    // `native_engine_create_document`, … — would hang, leaving new canvases with no native
+    // document (transparent checkerboard instead of the white Background layer).
+    ENGINE_INIT_DONE.send_replace(true);
 }
 
 /// Asynchronously waits until `init_for_main_window` finishes background DX12 startup.
 /// Returns immediately once initialization is complete.
 pub async fn wait_for_init() {
+    if INIT_COMPLETED_FLAG.load(Ordering::Acquire) {
+        return;
+    }
     let mut rx = ENGINE_INIT_DONE.subscribe();
     if *rx.borrow() {
         return;
