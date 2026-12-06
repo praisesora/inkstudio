@@ -149,8 +149,31 @@ fn load_mask_texel(
     ).r;
 }
 
+fn sample_mask_bilinear(
+    uv: vec2<f32>,
+    slot_c: i32,
+    mask_default: f32,
+    card: vec4<i32>,
+    diag: vec4<i32>,
+) -> f32 {
+    let p = uv * 256.0 - vec2<f32>(0.5);
+    let p_floor = floor(p);
+    let i0 = vec2<i32>(p_floor);
+    let i1 = i0 + vec2<i32>(1, 1);
+    let f = clamp(p - p_floor, vec2<f32>(0.0), vec2<f32>(1.0));
+    let m00 = load_mask_texel(i0.x, i0.y, slot_c, mask_default, card, diag);
+    let m10 = load_mask_texel(i1.x, i0.y, slot_c, mask_default, card, diag);
+    let m01 = load_mask_texel(i0.x, i1.y, slot_c, mask_default, card, diag);
+    let m11 = load_mask_texel(i1.x, i1.y, slot_c, mask_default, card, diag);
+    return mix(mix(m00, m10, f.x), mix(m01, m11, f.x), f.y);
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    // Compute derivatives in strictly uniform control flow BEFORE any early discard
+    let d_uv_x = dpdx(in.uv);
+    let d_uv_y = dpdy(in.uv);
+
     if (
         in.doc_coord.x < 0.0 ||
         in.doc_coord.y < 0.0 ||
@@ -164,16 +187,35 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let coord = clamp(vec2<i32>(floor(in.uv * 256.0)), vec2<i32>(0), vec2<i32>(255));
         m = textureLoad(mask_atlas, coord, in.slot_i, 0).r;
     } else {
-        let p = in.uv * 256.0 - vec2<f32>(0.5);
-        let p_floor = floor(p);
-        let i0 = vec2<i32>(p_floor);
-        let i1 = i0 + vec2<i32>(1, 1);
-        let f = clamp(p - p_floor, vec2<f32>(0.0), vec2<f32>(1.0));
-        let m00 = load_mask_texel(i0.x, i0.y, in.slot_i, in.mask_default, in.neighbors_cardinal, in.neighbors_diag);
-        let m10 = load_mask_texel(i1.x, i0.y, in.slot_i, in.mask_default, in.neighbors_cardinal, in.neighbors_diag);
-        let m01 = load_mask_texel(i0.x, i1.y, in.slot_i, in.mask_default, in.neighbors_cardinal, in.neighbors_diag);
-        let m11 = load_mask_texel(i1.x, i1.y, in.slot_i, in.mask_default, in.neighbors_cardinal, in.neighbors_diag);
-        m = mix(mix(m00, m10, f.x), mix(m01, m11, f.x), f.y);
+        let texels_per_px = max(length(d_uv_x), length(d_uv_y)) * 256.0;
+        if (texels_per_px > 2.2) {
+            var acc = 0.0;
+            for (var sy: i32 = 0; sy < 4; sy += 1) {
+                let fy = (f32(sy) - 1.5) * 0.25;
+                for (var sx: i32 = 0; sx < 4; sx += 1) {
+                    let fx = (f32(sx) - 1.5) * 0.25;
+                    acc += sample_mask_bilinear(
+                        in.uv + d_uv_x * fx + d_uv_y * fy,
+                        in.slot_i,
+                        in.mask_default,
+                        in.neighbors_cardinal,
+                        in.neighbors_diag,
+                    );
+                }
+            }
+            m = acc * 0.0625;
+        } else if (texels_per_px > 1.05) {
+            let ox = d_uv_x * 0.25;
+            let oy = d_uv_y * 0.25;
+            m = (
+                sample_mask_bilinear(in.uv - ox - oy, in.slot_i, in.mask_default, in.neighbors_cardinal, in.neighbors_diag) +
+                sample_mask_bilinear(in.uv + ox - oy, in.slot_i, in.mask_default, in.neighbors_cardinal, in.neighbors_diag) +
+                sample_mask_bilinear(in.uv - ox + oy, in.slot_i, in.mask_default, in.neighbors_cardinal, in.neighbors_diag) +
+                sample_mask_bilinear(in.uv + ox + oy, in.slot_i, in.mask_default, in.neighbors_cardinal, in.neighbors_diag)
+            ) * 0.25;
+        } else {
+            m = sample_mask_bilinear(in.uv, in.slot_i, in.mask_default, in.neighbors_cardinal, in.neighbors_diag);
+        }
     }
     return vec4<f32>(m, 0.0, 0.0, 1.0);
 }
@@ -372,10 +414,26 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             px = c;
         }
     } else {
-        // 2x2 subpixel supersampling when zoomed out (zoom < 0.5 / texels_per_px > 1.05)
+        // 2x2 / 4x4 subpixel supersampling when zoomed out (stroke_atlas is always LOD 0!)
         // matches committed `layer_tile.rs` LOD filtering so pen-up never pops or shimmers!
         let texels_per_px = max(length(d_uv_x), length(d_uv_y)) * 256.0;
-        if (texels_per_px > 1.05 || u.zoom < 0.5) {
+        if (texels_per_px > 2.2) {
+            var acc = vec4<f32>(0.0);
+            for (var sy: i32 = 0; sy < 4; sy += 1) {
+                let fy = (f32(sy) - 1.5) * 0.25;
+                for (var sx: i32 = 0; sx < 4; sx += 1) {
+                    let fx = (f32(sx) - 1.5) * 0.25;
+                    acc += sample_stroke_bilinear_premul(
+                        in.uv + d_uv_x * fx + d_uv_y * fy,
+                        in.slot_i,
+                        in.neighbors_cardinal,
+                        in.neighbors_diag,
+                        premul_straight,
+                    );
+                }
+            }
+            px = acc * 0.0625;
+        } else if (texels_per_px > 1.05 || u.zoom < 0.5) {
             let ox = d_uv_x * 0.25;
             let oy = d_uv_y * 0.25;
             px = (
@@ -587,6 +645,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
     let alpha_locked = u.flags0.y != 0u;
     let is_bg_eraser = u.tone_flags.w != 0u;
 
+    let expr_mode = u.expr_flags.x;
+    let crisp_mono = (u.zoom >= 0.99) && ((u.zoom * u.dpr) >= 0.99);
+
     if (combine_mode == 33u) {{
         // Live Layer Mask editing mode: keep layer RGB artwork intact and modulate mask alpha below!
         merged_premul = base_premul;
@@ -595,11 +656,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
         // `stroke_tex` already holds Base + Mixed Stroke in premultiplied Rgba16Float!
         merged_premul = stroke_raw;
     }} else if (stroke_a > 0.0005) {{
-        let src_rgb = select(
+        var src_rgb = select(
             vec3<f32>(0.0),
             clamp(stroke_raw.rgb / max(1e-5, stroke_raw.a), vec3<f32>(0.0), vec3<f32>(1.0)),
             stroke_raw.a > 0.0005,
         );
+        if (expr_mode == 2u && !crisp_mono) {{
+            let s_lum = dot(src_rgb, vec3<f32>(0.299, 0.587, 0.114));
+            src_rgb = select(vec3<f32>(1.0), vec3<f32>(0.0), s_lum < u.layer_color_and_mono.w);
+        }}
         let dst_a = clamp(base_premul.a, 0.0, 1.0);
         let dst_rgb = select(
             vec3<f32>(0.0),
@@ -608,7 +673,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
         );
 
         if (is_bg_eraser) {{
-            let bg_rgb = u.brush_params.xyz;
+            var bg_rgb = u.brush_params.xyz;
+            if (expr_mode == 2u && !crisp_mono) {{
+                let bg_lum = dot(bg_rgb, vec3<f32>(0.299, 0.587, 0.114));
+                bg_rgb = select(vec3<f32>(1.0), vec3<f32>(0.0), bg_lum < u.layer_color_and_mono.w);
+            }}
             if (alpha_locked) {{
                 if (dst_a > 0.0005) {{
                     let out_rgb = mix(dst_rgb, bg_rgb, stroke_a);
@@ -676,25 +745,37 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
     );
 
     // Apply expression color (0: color, 1: gray, 2: monochrome)
-    let expr_mode = u.expr_flags.x;
     if (expr_mode == 1u) {{
         let g_lum = dot(final_color.rgb, vec3<f32>(0.299, 0.587, 0.114));
         final_color = vec4<f32>(vec3<f32>(g_lum), final_color.a);
     }} else if (expr_mode == 2u) {{
-        let m_lum = dot(final_color.rgb, vec3<f32>(0.299, 0.587, 0.114));
-        var mono_alpha = final_color.a;
-        if (u.zoom >= 0.99) {{
-            mono_alpha = step(0.5, final_color.a);
-        }}
-        if (m_lum < u.layer_color_and_mono.w) {{
-            if (u.expr_flags.y != 0u) {{
-                final_color = vec4<f32>(0.0, 0.0, 0.0, mono_alpha);
+        let m_lum = clamp(dot(final_color.rgb, vec3<f32>(0.299, 0.587, 0.114)), 0.0, 1.0);
+        let exp_black = u.expr_flags.y != 0u;
+        let exp_white = u.expr_flags.z != 0u;
+        if (crisp_mono) {{
+            let mono_alpha = step(0.5, final_color.a);
+            if (m_lum < u.layer_color_and_mono.w) {{
+                if (exp_black) {{
+                    final_color = vec4<f32>(0.0, 0.0, 0.0, mono_alpha);
+                }} else {{
+                    return vec4<f32>(0.0);
+                }}
             }} else {{
-                return vec4<f32>(0.0);
+                if (exp_white) {{
+                    final_color = vec4<f32>(1.0, 1.0, 1.0, mono_alpha);
+                }} else {{
+                    return vec4<f32>(0.0);
+                }}
             }}
         }} else {{
-            if (u.expr_flags.z != 0u) {{
-                final_color = vec4<f32>(1.0, 1.0, 1.0, mono_alpha);
+            // Zoomed out: match `layer_tile.rs` smooth area-averaged monochrome expression
+            // so pen-down / live drawing / pen-up have zero stair-stepping or visual pop!
+            if (exp_black && exp_white) {{
+                final_color = vec4<f32>(vec3<f32>(m_lum), final_color.a);
+            }} else if (exp_black) {{
+                final_color = vec4<f32>(0.0, 0.0, 0.0, final_color.a * (1.0 - m_lum));
+            }} else if (exp_white) {{
+                final_color = vec4<f32>(1.0, 1.0, 1.0, final_color.a * m_lum);
             }} else {{
                 return vec4<f32>(0.0);
             }}

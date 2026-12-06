@@ -45,7 +45,6 @@ import {
   Studio3DSkyConfig,
   studioLightSphericalToCartesian,
 } from '../utils/studio3DTypes';
-import { deleteCustom3DModelBlob } from '../utils/studio3DModelStorage';
 
 export const STUDIO_3D_STORAGE_KEY = 'ink_studio_3d_studio_v1';
 const MAX_HISTORY_STEPS = 50;
@@ -756,6 +755,7 @@ export const studio3DStoreActions = {
       selectedItemId: nextSelected,
     });
     persistStudio3DState(true);
+    const { deleteCustom3DModelBlob } = await import('../utils/studio3DModelStorage');
     await deleteCustom3DModelBlob(id);
   },
 

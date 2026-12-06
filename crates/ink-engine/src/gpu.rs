@@ -15,7 +15,8 @@ use crate::compositor::{
 };
 use crate::document::{CanvasColorMode, CanvasDimensions, Document, LayerNode};
 use crate::memory::{
-    regenerate_grid_lods_batched, GpuPoolStats, GpuTileKey, GpuTilePool, ScratchBackend,
+    layer_mono_mipmap_threshold, regenerate_grid_lods_batched_with_mono, GpuPoolStats, GpuTileKey,
+    GpuTilePool, ScratchBackend,
 };
 use crate::collab::{RemotePeerDraftManager, RemoteStrokePoint, RemoteStrokeStartParams};
 use crate::natural_paint::{
@@ -30,13 +31,15 @@ use crate::tools::{
     GpuLiquifyEngine, GpuToolPreviewOverlay, GpuTransformEngine, LiquifyStepParams,
     TransformCommitResult, TransformMode, TransformSessionSnapshot, TransformUpdatePayload,
 };
-use crate::types::{CameraState, CursorConfig, SurfaceTarget, ViewportRect};
+use crate::types::{
+    CameraState, CursorConfig, GpuInitPreferences, GpuPowerPreference, SurfaceTarget, ViewportRect,
+};
 use bytemuck::{Pod, Zeroable};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -265,38 +268,61 @@ struct LegacyDocSurface {
     height: u32,
 }
 
-pub struct GpuRenderer {
-    instance: wgpu::Instance,
-    adapter: wgpu::Adapter,
-    device: wgpu::Device,
-    device_error_flag: Arc<AtomicBool>,
-    validation_error_count: Arc<AtomicU64>,
-    queue: wgpu::Queue,
-    output: OutputTarget,
-
-    adapter_name: String,
-    present_mode_label: String,
-    composition_mode_label: String,
-
-    // Document canvas surface (lazily allocated ONLY for Phase 1 PoC fallback when no Document exists)
-    doc_width: u32,
-    doc_height: u32,
-    legacy_doc: Option<LegacyDocSurface>,
-
-    // Viewport compositor pipeline
+/// Lazily-initialized Phase 1 PoC fallback pipelines & buffers (NEVER compiled in production
+/// where a real `Document` is rendered via `WgpuCompositor`!).
+struct LegacyPocState {
+    doc: Option<LegacyDocSurface>,
     viewport_uniform_buf: wgpu::Buffer,
     viewport_bgl: wgpu::BindGroupLayout,
     viewport_pipeline: wgpu::RenderPipeline,
     doc_sampler_linear: wgpu::Sampler,
     doc_sampler_nearest: wgpu::Sampler,
-
-    // GPU PoC dab brush pipelines (paint & erase)
     dab_uniform_buf: wgpu::Buffer,
     dab_bind_group: wgpu::BindGroup,
     dab_paint_pipeline: wgpu::RenderPipeline,
     dab_erase_pipeline: wgpu::RenderPipeline,
     dab_instance_buf: wgpu::Buffer,
     dab_instance_capacity: usize,
+}
+
+#[cfg(test)]
+struct SharedTestDx12Env {
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    adapter_name: String,
+    device_error_flag: Arc<AtomicBool>,
+    validation_error_count: Arc<AtomicU64>,
+    compositor_pipelines: Arc<crate::compositor::renderer::CompositorPipelines>,
+    cursor_bgl: wgpu::BindGroupLayout,
+    cursor_pipeline: wgpu::RenderPipeline,
+    cursor_sampler: wgpu::Sampler,
+    mipmap_bgl: wgpu::BindGroupLayout,
+    mipmap_pipeline: Arc<std::sync::OnceLock<wgpu::ComputePipeline>>,
+    brush_pipelines: crate::brush::sparse_stroke::SharedBrushPipelines,
+}
+
+pub struct GpuRenderer {
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
+    device: wgpu::Device,
+    device_error_flag: Arc<AtomicBool>,
+    validation_error_count: Arc<AtomicU64>,
+    validation_error_baseline: u64,
+    queue: wgpu::Queue,
+    output: OutputTarget,
+    surface_format: wgpu::TextureFormat,
+
+    adapter_name: String,
+    present_mode_label: String,
+    composition_mode_label: String,
+    gpu_preferences: GpuInitPreferences,
+
+    // Document canvas surface & Phase 1 PoC pipelines (lazily allocated ONLY if legacy path runs)
+    doc_width: u32,
+    doc_height: u32,
+    legacy_poc: Option<LegacyPocState>,
 
     // GPU brush cursor ring pipeline
     cursor_uniform_buf: wgpu::Buffer,
@@ -343,8 +369,539 @@ impl GpuRenderer {
         doc_height: u32,
         vram_budget_bytes: u64,
     ) -> Result<Self, String> {
-        let instance = Self::create_dx12_instance();
+        Self::new_with_options(
+            target,
+            doc_width,
+            doc_height,
+            vram_budget_bytes,
+            GpuInitPreferences::default(),
+        )
+    }
 
+    /// Initializes the DX12 GPU renderer with multi-compiler (FXC primary, Auto fallback),
+    /// multi-adapter (Discrete -> Integrated -> WARP, honoring `preferences`), and low-VRAM
+    /// automatic fallback so broken/unsigned `dxcompiler.dll`, sleeping discrete GPUs, or tight
+    /// iGPU VRAM never leave InkStudio with a blank canvas.
+    pub fn new_with_options(
+        target: SurfaceTarget,
+        doc_width: u32,
+        doc_height: u32,
+        vram_budget_bytes: u64,
+        preferences: GpuInitPreferences,
+    ) -> Result<Self, String> {
+        #[cfg(test)]
+        if let SurfaceTarget::Headless { width, height } = target {
+            if preferences == GpuInitPreferences::default() {
+                if let Some(res) = Self::try_build_from_shared_test_env(
+                    width.max(1),
+                    height.max(1),
+                    doc_width,
+                    doc_height,
+                    vram_budget_bytes,
+                ) {
+                    return res;
+                }
+            }
+        }
+        Self::new_with_options_uncached(
+            target,
+            doc_width,
+            doc_height,
+            vram_budget_bytes,
+            preferences,
+        )
+    }
+
+    #[cfg(test)]
+    fn shared_test_env() -> Option<&'static Result<SharedTestDx12Env, String>> {
+        static SHARED_ENV: std::sync::OnceLock<Result<SharedTestDx12Env, String>> =
+            std::sync::OnceLock::new();
+        Some(SHARED_ENV.get_or_init(|| {
+            let seed = Self::new_with_options_uncached(
+                SurfaceTarget::Headless {
+                    width: 16,
+                    height: 16,
+                },
+                256,
+                256,
+                16 * 1024 * 1024,
+                GpuInitPreferences::default(),
+            )?;
+            let (mipmap_bgl, mipmap_pipeline) = seed.tile_pool.mipmap_prewarm_handles();
+            let brush_pipelines = seed.brush_engine.export_shared_pipelines();
+            let compositor_pipelines = seed.compositor.pipelines_arc();
+            Ok(SharedTestDx12Env {
+                instance: seed.instance,
+                adapter: seed.adapter,
+                device: seed.device,
+                queue: seed.queue,
+                adapter_name: seed.adapter_name,
+                device_error_flag: seed.device_error_flag,
+                validation_error_count: seed.validation_error_count,
+                compositor_pipelines,
+                cursor_bgl: seed.cursor_bgl,
+                cursor_pipeline: seed.cursor_pipeline,
+                cursor_sampler: seed.cursor_sampler,
+                mipmap_bgl,
+                mipmap_pipeline,
+                brush_pipelines,
+            })
+        }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shared_test_device_and_queue() -> Option<(wgpu::Device, wgpu::Queue)> {
+        let env = Self::shared_test_env()?.as_ref().ok()?;
+        if env.device_error_flag.load(Ordering::Acquire) {
+            return None;
+        }
+        let _ = env.device.poll(wgpu::PollType::wait_indefinitely());
+        Some((env.device.clone(), env.queue.clone()))
+    }
+
+    #[cfg(test)]
+    fn try_build_from_shared_test_env(
+        width: u32,
+        height: u32,
+        doc_width: u32,
+        doc_height: u32,
+        vram_budget_bytes: u64,
+    ) -> Option<Result<Self, String>> {
+        let env_res = Self::shared_test_env()?;
+        let env = match env_res {
+            Ok(e) => e,
+            Err(err) => return Some(Err(err.clone())),
+        };
+        if env.device_error_flag.load(Ordering::Acquire) {
+            return None;
+        }
+        // Reclaim any GPU textures/buffers dropped by prior tests before allocating new pools.
+        let _ = env.device.poll(wgpu::PollType::wait_indefinitely());
+        let device = env.device.clone();
+        let queue = env.queue.clone();
+        let format = wgpu::TextureFormat::Bgra8Unorm;
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ink-engine-headless-target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let output = OutputTarget::Headless {
+            texture,
+            view,
+            width,
+            height,
+            format,
+        };
+        let max_dim = device.limits().max_texture_dimension_2d.min(16384);
+        let doc_w = doc_width.clamp(1, max_dim);
+        let doc_h = doc_height.clamp(1, max_dim);
+
+        let cursor_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ink-cursor-uniforms"),
+            size: std::mem::size_of::<CursorUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let cursor_placeholder = create_cursor_sdf_texture(&device, &queue, 1, 1, &[64.0]);
+        let cursor_bind_group = create_cursor_bind_group(
+            &device,
+            &env.cursor_bgl,
+            &cursor_uniform_buf,
+            &cursor_placeholder,
+            &env.cursor_sampler,
+        );
+
+        let compositor = WgpuCompositor::new_with_pipelines(
+            &device,
+            &queue,
+            Arc::clone(&env.compositor_pipelines),
+            width,
+            height,
+        );
+        let brush_engine = GpuBrushEngine::new(&device, &queue)
+            .with_shared_pipelines(&device, &env.brush_pipelines);
+
+        let compositor_vram = compositor.total_compositor_vram_bytes();
+        let tile_pool_budget = vram_budget_bytes
+            .saturating_sub(compositor_vram)
+            .max((vram_budget_bytes / 2).max(16 * 512 * 1024));
+        let tile_pool = GpuTilePool::new(&device, tile_pool_budget).with_shared_mipmap(
+            &device,
+            env.mipmap_bgl.clone(),
+            Arc::clone(&env.mipmap_pipeline),
+        );
+
+        let selection_overlay = GpuSelectionOverlay::new(&device, format);
+        let liquify_engine = GpuLiquifyEngine::new(&device);
+        let transform_engine =
+            GpuTransformEngine::new(&device, wgpu::TextureFormat::Rgba16Float);
+        let tool_preview = GpuToolPreviewOverlay::new(&device, wgpu::TextureFormat::Rgba16Float);
+        let remote_drafts =
+            RemotePeerDraftManager::new(&device, wgpu::TextureFormat::Rgba16Float);
+
+        let validation_error_baseline = env.validation_error_count.load(Ordering::Relaxed);
+        Some(Ok(Self {
+            instance: env.instance.clone(),
+            adapter: env.adapter.clone(),
+            device,
+            device_error_flag: Arc::clone(&env.device_error_flag),
+            validation_error_count: Arc::clone(&env.validation_error_count),
+            validation_error_baseline,
+            queue,
+            output,
+            surface_format: format,
+            adapter_name: env.adapter_name.clone(),
+            present_mode_label: "Headless".to_string(),
+            composition_mode_label: "Headless DX12".to_string(),
+            gpu_preferences: GpuInitPreferences::default(),
+            doc_width: doc_w,
+            doc_height: doc_h,
+            legacy_poc: None,
+            cursor_uniform_buf,
+            cursor_bind_group,
+            cursor_pipeline: env.cursor_pipeline.clone(),
+            cursor_bgl: env.cursor_bgl.clone(),
+            cursor_sampler: env.cursor_sampler.clone(),
+            cursor_shape: None,
+            cursor_dynamic_angle_deg: 0.0,
+            cursor_pro_options: CursorProOptions::default(),
+            cursor_tether_anchor_phys: None,
+            tile_pool,
+            vram_budget_bytes,
+            compositor,
+            brush_engine,
+            selection_overlay,
+            ants_start_instant: std::time::Instant::now(),
+            liquify_engine,
+            transform_engine,
+            tool_preview,
+            remote_drafts,
+        }))
+    }
+
+    pub(crate) fn new_with_options_uncached(
+        target: SurfaceTarget,
+        doc_width: u32,
+        doc_height: u32,
+        vram_budget_bytes: u64,
+        preferences: GpuInitPreferences,
+    ) -> Result<Self, String> {
+        if let SurfaceTarget::CompositionVisual { visual_ptr: 0, .. } = &target {
+            return Err("Null DirectComposition visual pointer".to_string());
+        }
+
+        // Prefer FXC (`D3DCompiler_47.dll`, shipped in every Windows 10/11 OS, SM 5.1+ and WARP
+        // compatible, zero `dxil.dll` signing issues) so stale/unsigned `dxcompiler.dll` on PATH
+        // (e.g. Chrome/EdgeWebView/games) can never stall or break DX12 startup. Fall back to
+        // `Dx12Compiler::Auto` only if FXC cannot enumerate any working adapter.
+        let prefer_auto = std::env::var("INK_ENGINE_DX12_COMPILER")
+            .ok()
+            .is_some_and(|v| v.eq_ignore_ascii_case("auto"));
+        let compiler_order: [(&'static str, wgpu::Dx12Compiler); 2] = if prefer_auto {
+            [
+                ("Auto", wgpu::Dx12Compiler::Auto),
+                ("FXC", wgpu::Dx12Compiler::Fxc),
+            ]
+        } else {
+            [
+                ("FXC", wgpu::Dx12Compiler::Fxc),
+                ("Auto", wgpu::Dx12Compiler::Auto),
+            ]
+        };
+
+        let mut attempt_errors: Vec<String> = Vec::new();
+
+        let profile_init = std::env::var_os("INK_ENGINE_PROFILE_INIT").is_some();
+        for (compiler_label, compiler) in compiler_order {
+            let t_inst = std::time::Instant::now();
+            let instance = Self::create_dx12_instance_with_compiler(compiler);
+            if profile_init {
+                eprintln!("[gpu-init] create_instance({compiler_label}): {:.1} ms", t_inst.elapsed().as_secs_f64() * 1000.0);
+            }
+            let probe_surface = match &target {
+                SurfaceTarget::CompositionVisual { visual_ptr, .. } => unsafe {
+                    match instance.create_surface_unsafe(
+                        wgpu::SurfaceTargetUnsafe::CompositionVisual(*visual_ptr as *mut c_void),
+                    ) {
+                        Ok(s) => Some(s),
+                        Err(e) => {
+                            attempt_errors.push(format!(
+                                "{compiler_label}: create_surface_unsafe failed: {e}"
+                            ));
+                            continue;
+                        }
+                    }
+                },
+                SurfaceTarget::Headless { .. } => None,
+            };
+
+            // Fast path: probe the single OS/user-preferred DX12 adapter first via `request_adapter`
+            // (avoids waking sleeping secondary GPUs or probing all DXGI adapters on cold launch).
+            // Fall back to full `enumerate_adapters` multi-adapter iteration only if this fails!
+            let t_enum = std::time::Instant::now();
+            let req_power = match preferences.power_preference {
+                GpuPowerPreference::HighPerformance => wgpu::PowerPreference::HighPerformance,
+                GpuPowerPreference::LowPower => wgpu::PowerPreference::LowPower,
+                GpuPowerPreference::Default => wgpu::PowerPreference::None,
+            };
+            let fast_adapter = pollster::block_on(instance.request_adapter(
+                &wgpu::RequestAdapterOptions {
+                    power_preference: req_power,
+                    force_fallback_adapter: preferences.force_software_adapter,
+                    compatible_surface: probe_surface.as_ref(),
+                    apply_limit_buckets: false,
+                },
+            ))
+            .ok();
+            if profile_init {
+                eprintln!(
+                    "[gpu-init] request_adapter(hit={}): {:.1} ms",
+                    fast_adapter.is_some(),
+                    t_enum.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+            if let Some(adapter) = fast_adapter {
+                drop(probe_surface);
+                let info = adapter.get_info();
+                let is_cpu = info.device_type == wgpu::DeviceType::Cpu;
+                let primary_vram = if is_cpu {
+                    vram_budget_bytes.min(64 * 1024 * 1024)
+                } else {
+                    vram_budget_bytes
+                };
+                match Self::try_build_on_adapter(
+                    instance.clone(),
+                    adapter.clone(),
+                    target.clone(),
+                    doc_width,
+                    doc_height,
+                    primary_vram,
+                    preferences,
+                    false,
+                ) {
+                    Ok(renderer) => return Ok(renderer),
+                    Err(err) => {
+                        eprintln!(
+                            "[ink-engine] DX12 fast-path init failed on '{}' ({:?}, {}): {err}",
+                            info.name, info.device_type, compiler_label
+                        );
+                        attempt_errors.push(format!(
+                            "{compiler_label}/fast/'{}' ({:?}): {err}",
+                            info.name, info.device_type
+                        ));
+                    }
+                }
+                // Re-create probe_surface for multi-adapter fallback enumeration
+                let probe_surface_fb = match &target {
+                    SurfaceTarget::CompositionVisual { visual_ptr, .. } => unsafe {
+                        instance
+                            .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CompositionVisual(
+                                *visual_ptr as *mut c_void,
+                            ))
+                            .ok()
+                    },
+                    SurfaceTarget::Headless { .. } => None,
+                };
+                let mut adapters =
+                    pollster::block_on(instance.enumerate_adapters(wgpu::Backends::DX12));
+                if let Some(ref surface) = probe_surface_fb {
+                    adapters.retain(|a| a.is_surface_supported(surface));
+                }
+                drop(probe_surface_fb);
+                adapters.sort_by_key(|a| {
+                    Self::adapter_priority_rank(a.get_info().device_type, preferences)
+                });
+                for fb_adapter in adapters {
+                    let fb_info = fb_adapter.get_info();
+                    let fb_is_cpu = fb_info.device_type == wgpu::DeviceType::Cpu;
+                    let fb_vram = if fb_is_cpu {
+                        vram_budget_bytes.min(64 * 1024 * 1024)
+                    } else {
+                        vram_budget_bytes
+                    };
+                    if let Ok(renderer) = Self::try_build_on_adapter(
+                        instance.clone(),
+                        fb_adapter.clone(),
+                        target.clone(),
+                        doc_width,
+                        doc_height,
+                        fb_vram,
+                        preferences,
+                        false,
+                    ) {
+                        return Ok(renderer);
+                    }
+                    if let Ok(renderer) = Self::try_build_on_adapter(
+                        instance.clone(),
+                        fb_adapter,
+                        target.clone(),
+                        doc_width,
+                        doc_height,
+                        fb_vram.min(64 * 1024 * 1024),
+                        preferences,
+                        true,
+                    ) {
+                        return Ok(renderer);
+                    }
+                }
+                continue;
+            }
+
+            let mut adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::DX12));
+            if profile_init {
+                eprintln!("[gpu-init] enumerate_adapters({}): {:.1} ms", adapters.len(), t_enum.elapsed().as_secs_f64() * 1000.0);
+            }
+            if let Some(ref surface) = probe_surface {
+                adapters.retain(|a| a.is_surface_supported(surface));
+            }
+            if adapters.is_empty() {
+                // Explicitly probe fallback/WARP adapter in case enumeration filtered it out.
+                if let Ok(fallback) = pollster::block_on(instance.request_adapter(
+                    &wgpu::RequestAdapterOptions {
+                        power_preference: wgpu::PowerPreference::LowPower,
+                        force_fallback_adapter: true,
+                        compatible_surface: probe_surface.as_ref(),
+                        apply_limit_buckets: false,
+                    },
+                )) {
+                    adapters.push(fallback);
+                }
+            }
+            drop(probe_surface);
+
+            if adapters.is_empty() {
+                attempt_errors.push(format!(
+                    "{compiler_label}: no compatible DX12 GPU adapters found"
+                ));
+                continue;
+            }
+
+            adapters.sort_by_key(|a| Self::adapter_priority_rank(a.get_info().device_type, preferences));
+
+            for adapter in adapters {
+                let info = adapter.get_info();
+                let is_cpu = info.device_type == wgpu::DeviceType::Cpu;
+                let primary_vram = if is_cpu {
+                    vram_budget_bytes.min(64 * 1024 * 1024)
+                } else {
+                    vram_budget_bytes
+                };
+                let conservative_vram = primary_vram.min(64 * 1024 * 1024);
+
+                // Attempt 1: Full adapter resolution + array-layer limits with `MemoryUsage` hints.
+                match Self::try_build_on_adapter(
+                    instance.clone(),
+                    adapter.clone(),
+                    target.clone(),
+                    doc_width,
+                    doc_height,
+                    primary_vram,
+                    preferences,
+                    false,
+                ) {
+                    Ok(renderer) => return Ok(renderer),
+                    Err(err) => {
+                        eprintln!(
+                            "[ink-engine] DX12 init failed on '{}' ({:?}, {}): {err}",
+                            info.name, info.device_type, compiler_label
+                        );
+                        attempt_errors.push(format!(
+                            "{compiler_label}/'{}' ({:?}): {err}",
+                            info.name, info.device_type
+                        ));
+                    }
+                }
+
+                // Attempt 2: Conservative `Limits::default()` + 64 MB tile pool on the same adapter
+                // (recovers from low-VRAM / ResourceHeapTier 1 OOM without dropping to software).
+                match Self::try_build_on_adapter(
+                    instance.clone(),
+                    adapter,
+                    target.clone(),
+                    doc_width,
+                    doc_height,
+                    conservative_vram,
+                    preferences,
+                    true,
+                ) {
+                    Ok(renderer) => return Ok(renderer),
+                    Err(err) => {
+                        eprintln!(
+                            "[ink-engine] DX12 conservative retry failed on '{}' ({:?}, {}): {err}",
+                            info.name, info.device_type, compiler_label
+                        );
+                        attempt_errors.push(format!(
+                            "{compiler_label}/'{}' conservative ({:?}): {err}",
+                            info.name, info.device_type
+                        ));
+                    }
+                }
+            }
+        }
+
+        Err(format!(
+            "Failed to initialize DX12 renderer after {} attempt(s): {}",
+            attempt_errors.len(),
+            attempt_errors.join(" | ")
+        ))
+    }
+
+    fn adapter_priority_rank(device_type: wgpu::DeviceType, prefs: GpuInitPreferences) -> u8 {
+        if prefs.force_software_adapter {
+            return match device_type {
+                wgpu::DeviceType::Cpu => 0,
+                wgpu::DeviceType::IntegratedGpu => 1,
+                wgpu::DeviceType::DiscreteGpu => 2,
+                wgpu::DeviceType::Other => 3,
+                wgpu::DeviceType::VirtualGpu => 4,
+            };
+        }
+        match prefs.power_preference {
+            GpuPowerPreference::HighPerformance => match device_type {
+                wgpu::DeviceType::DiscreteGpu => 0,
+                wgpu::DeviceType::IntegratedGpu => 1,
+                wgpu::DeviceType::Other => 2,
+                wgpu::DeviceType::VirtualGpu => 3,
+                wgpu::DeviceType::Cpu => 4,
+            },
+            GpuPowerPreference::LowPower => match device_type {
+                wgpu::DeviceType::IntegratedGpu => 0,
+                wgpu::DeviceType::DiscreteGpu => 1,
+                wgpu::DeviceType::Other => 2,
+                wgpu::DeviceType::VirtualGpu => 3,
+                wgpu::DeviceType::Cpu => 4,
+            },
+            GpuPowerPreference::Default => match device_type {
+                // Preserve Windows DXGI OS-preferred ordering between discrete & integrated GPUs.
+                wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu => 0,
+                wgpu::DeviceType::Other => 1,
+                wgpu::DeviceType::VirtualGpu => 2,
+                wgpu::DeviceType::Cpu => 3,
+            },
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_build_on_adapter(
+        instance: wgpu::Instance,
+        adapter: wgpu::Adapter,
+        target: SurfaceTarget,
+        doc_width: u32,
+        doc_height: u32,
+        vram_budget_bytes: u64,
+        gpu_preferences: GpuInitPreferences,
+        conservative_limits: bool,
+    ) -> Result<Self, String> {
         let (raw_surface, visual_ptr_opt, on_configured_opt, headless_dims) = match target {
             SurfaceTarget::CompositionVisual {
                 visual_ptr,
@@ -361,44 +918,54 @@ impl GpuRenderer {
                 .map_err(|e| format!("Failed to create wgpu DX12 composition surface: {e}"))?;
                 (Some(surface), Some(visual_ptr), Some(on_configured), None)
             }
-            SurfaceTarget::Headless { width, height } => (None, None, None, Some((width.max(1), height.max(1)))),
+            SurfaceTarget::Headless { width, height } => {
+                (None, None, None, Some((width.max(1), height.max(1))))
+            }
         };
 
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            force_fallback_adapter: false,
-            compatible_surface: raw_surface.as_ref(),
-            apply_limit_buckets: false,
-        }))
-        .map_err(|e| format!("Failed to request DX12 GPU adapter: {e}"))?;
-
         let adapter_info = adapter.get_info();
+        let is_software_adapter = adapter_info.device_type == wgpu::DeviceType::Cpu;
         let adapter_name = if adapter_info.name.is_empty() {
             "DX12 GPU".to_string()
         } else {
             adapter_info.name.clone()
         };
 
-        let adapter_limits = adapter.limits();
-        let mut required_limits = wgpu::Limits::default().using_resolution(adapter_limits.clone());
-        // `using_resolution` only copies 1D/2D/3D texture dimensions and leaves
-        // `max_texture_array_layers` at the WebGPU default (256), artificially capping
-        // `GpuTilePool` at 256 slots (128 MB) instead of the adapter's hardware limit (2048 on DX12).
-        required_limits.max_texture_array_layers = adapter_limits.max_texture_array_layers;
+        let required_limits = if conservative_limits {
+            wgpu::Limits::default()
+        } else {
+            let adapter_limits = adapter.limits();
+            let mut limits = wgpu::Limits::default().using_resolution(adapter_limits.clone());
+            // `using_resolution` only copies 1D/2D/3D texture dimensions and leaves
+            // `max_texture_array_layers` at the WebGPU default (256), artificially capping
+            // `GpuTilePool` at 256 slots (128 MB) instead of the adapter's hardware limit (2048 on DX12).
+            limits.max_texture_array_layers = adapter_limits.max_texture_array_layers;
+            limits
+        };
 
+        let profile_init = std::env::var_os("INK_ENGINE_PROFILE_INIT").is_some();
+        let t_dev = std::time::Instant::now();
+        // Use `MemoryHints::MemoryUsage` (8 MB min / 64 MB max device blocks, 4 MB host blocks)
+        // instead of `Performance` (128-256 MB per D3D12 heap category) so low-VRAM iGPUs &
+        // ResourceHeapTier 1 adapters never OOM during cold launch.
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("ink-engine-dx12-device"),
             required_features: wgpu::Features::empty(),
             required_limits,
-            memory_hints: wgpu::MemoryHints::Performance,
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
             ..Default::default()
         }))
         .map_err(|e| format!("Failed to create DX12 wgpu device: {e}"))?;
+        if profile_init {
+            eprintln!("[gpu-init] request_device('{}'): {:.1} ms", adapter_name, t_dev.elapsed().as_secs_f64() * 1000.0);
+        }
 
         let device_error_flag = Arc::new(AtomicBool::new(false));
+        let last_fatal_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let validation_error_count = Arc::new(AtomicU64::new(0));
         {
             let flag = Arc::clone(&device_error_flag);
+            let fatal_msg = Arc::clone(&last_fatal_error);
             let val_count = Arc::clone(&validation_error_count);
             device.on_uncaptured_error(Arc::new(move |err| {
                 // Separate non-fatal Validation errors from fatal DeviceLost / OutOfMemory errors
@@ -410,15 +977,42 @@ impl GpuRenderer {
                         "[ink-engine] Non-fatal wgpu validation error (device retained): {err}"
                     );
                 } else {
-                    eprintln!("[ink-engine] Fatal wgpu device error (triggering recovery): {err}");
+                    let msg = err.to_string();
+                    eprintln!("[ink-engine] Fatal wgpu device error (triggering recovery): {msg}");
+                    if let Ok(mut g) = fatal_msg.lock() {
+                        if g.is_none() {
+                            *g = Some(msg);
+                        }
+                    }
                     flag.store(true, Ordering::Release);
                 }
             }));
+            let lost_flag = Arc::clone(&device_error_flag);
+            let lost_msg = Arc::clone(&last_fatal_error);
+            device.set_device_lost_callback(move |reason, message| {
+                if !matches!(reason, wgpu::DeviceLostReason::Destroyed) {
+                    eprintln!(
+                        "[ink-engine] DX12 device lost ({reason:?}): {message}"
+                    );
+                    if let Ok(mut g) = lost_msg.lock() {
+                        if g.is_none() {
+                            *g = Some(format!("DeviceLost({reason:?}): {message}"));
+                        }
+                    }
+                    lost_flag.store(true, Ordering::Release);
+                }
+            });
         }
 
         let (output, surface_format, present_mode_label, composition_mode_label) =
             if let Some(surface) = raw_surface {
                 let caps = surface.get_capabilities(&adapter);
+                if caps.formats.is_empty() || caps.present_modes.is_empty() {
+                    return Err(format!(
+                        "DX12 surface reported empty capabilities on '{}'",
+                        adapter_name
+                    ));
+                }
                 let format = Self::pick_surface_format(&caps.formats);
                 let present_mode = Self::pick_present_mode(&caps.present_modes);
                 let alpha_mode = Self::pick_alpha_mode(&caps.alpha_modes);
@@ -436,6 +1030,11 @@ impl GpuRenderer {
                 };
 
                 let pm_label = format!("{present_mode:?}");
+                let comp_label = if is_software_adapter {
+                    "DirectComposition (DX12 WARP Software)".to_string()
+                } else {
+                    "DirectComposition (DX12 Flip-Discard)".to_string()
+                };
                 (
                     OutputTarget::Surface {
                         surface,
@@ -448,7 +1047,7 @@ impl GpuRenderer {
                     },
                     format,
                     pm_label,
-                    "DirectComposition (DX12 Flip-Discard)".to_string(),
+                    comp_label,
                 )
             } else {
                 let (w, h) = headless_dims.unwrap_or((64, 64));
@@ -468,6 +1067,11 @@ impl GpuRenderer {
                     view_formats: &[],
                 });
                 let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                let comp_label = if is_software_adapter {
+                    "Headless DX12 (WARP Software)".to_string()
+                } else {
+                    "Headless DX12".to_string()
+                };
                 (
                     OutputTarget::Headless {
                         texture,
@@ -478,7 +1082,7 @@ impl GpuRenderer {
                     },
                     format,
                     "Headless".to_string(),
-                    "Headless DX12".to_string(),
+                    comp_label,
                 )
             };
 
@@ -486,348 +1090,185 @@ impl GpuRenderer {
         let doc_w = doc_width.clamp(1, max_dim);
         let doc_h = doc_height.clamp(1, max_dim);
 
-        let doc_sampler_linear = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("ink-doc-sampler-linear"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
-            ..Default::default()
-        });
-        let doc_sampler_nearest = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("ink-doc-sampler-nearest"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
-            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
-            ..Default::default()
-        });
-
-        // --- Viewport Compositor Pipeline ---
-        let viewport_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ink-viewport-uniforms"),
-            size: std::mem::size_of::<ViewportUniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let viewport_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("ink-viewport-bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
-                    count: None,
-                },
-            ],
-        });
-        let viewport_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("ink-viewport-shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(VIEWPORT_SHADER_WGSL)),
-        });
-        let viewport_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("ink-viewport-pl"),
-            bind_group_layouts: &[Some(&viewport_bgl)],
-            immediate_size: 0,
-        });
-        let viewport_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("ink-viewport-pipeline"),
-            layout: Some(&viewport_pl),
-            vertex: wgpu::VertexState {
-                module: &viewport_shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &viewport_shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: surface_format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-
-        // --- GPU Dab Test Brush Pipelines ---
-        let dab_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ink-dab-uniforms"),
-            size: std::mem::size_of::<DabUniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let dab_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("ink-dab-bgl"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
-        });
-        let dab_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("ink-dab-bg"),
-            layout: &dab_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: dab_uniform_buf.as_entire_binding(),
-            }],
-        });
-        let dab_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("ink-dab-shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(DAB_SHADER_WGSL)),
-        });
-        let dab_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("ink-dab-pl"),
-            bind_group_layouts: &[Some(&dab_bgl)],
-            immediate_size: 0,
-        });
-        let dab_instance_layout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<DabInstance>() as wgpu::BufferAddress,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &[
-                wgpu::VertexAttribute {
-                    offset: 0,
-                    shader_location: 0,
-                    format: wgpu::VertexFormat::Float32x2,
-                },
-                wgpu::VertexAttribute {
-                    offset: 8,
-                    shader_location: 1,
-                    format: wgpu::VertexFormat::Float32,
-                },
-                wgpu::VertexAttribute {
-                    offset: 12,
-                    shader_location: 2,
-                    format: wgpu::VertexFormat::Float32,
-                },
-                wgpu::VertexAttribute {
-                    offset: 16,
-                    shader_location: 3,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-            ],
-        };
-        let dab_paint_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("ink-dab-paint-pipeline"),
-            layout: Some(&dab_pl),
-            vertex: wgpu::VertexState {
-                module: &dab_shader,
-                entry_point: Some("vs_main"),
-                buffers: &[Some(dab_instance_layout.clone())],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &dab_shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let dab_erase_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("ink-dab-erase-pipeline"),
-            layout: Some(&dab_pl),
-            vertex: wgpu::VertexState {
-                module: &dab_shader,
-                entry_point: Some("vs_main"),
-                buffers: &[Some(dab_instance_layout)],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &dab_shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    blend: Some(wgpu::BlendState {
-                        color: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::Zero,
-                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                        alpha: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::Zero,
-                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                    }),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-
-        let dab_instance_capacity = 2048usize;
-        let dab_instance_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ink-dab-instances"),
-            size: (dab_instance_capacity * std::mem::size_of::<DabInstance>()) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        // --- GPU Brush Cursor Pipeline ---
-        let cursor_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ink-cursor-uniforms"),
-            size: std::mem::size_of::<CursorUniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let cursor_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("ink-cursor-bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
-        let cursor_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("ink-cursor-shape-sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
-        // 1x1 "far outside" placeholder so the ellipse/square cursor binds a valid texture.
-        let cursor_placeholder = create_cursor_sdf_texture(&device, &queue, 1, 1, &[64.0]);
-        let cursor_bind_group =
-            create_cursor_bind_group(&device, &cursor_bgl, &cursor_uniform_buf, &cursor_placeholder, &cursor_sampler);
-        let cursor_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("ink-cursor-shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(CURSOR_SHADER_WGSL)),
-        });
-        let cursor_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("ink-cursor-pl"),
-            bind_group_layouts: &[Some(&cursor_bgl)],
-            immediate_size: 0,
-        });
-        let cursor_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("ink-cursor-pipeline"),
-            layout: Some(&cursor_pl),
-            vertex: wgpu::VertexState {
-                module: &cursor_shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &cursor_shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: surface_format,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-
         let (init_w, init_h) = match &output {
             OutputTarget::Headless { width, height, .. } => (*width, *height),
             OutputTarget::Surface { .. } => (1, 1),
         };
-        let compositor = WgpuCompositor::new(&device, &queue, surface_format, init_w, init_h);
+
+        // Compile ONLY the essential first-frame presentation subsystems in parallel via Rayon:
+        // - WgpuCompositor (4 core first-frame shaders; secondary shaders compile lazily/prewarm)
+        // - Cursor overlay pipeline
+        // - Lightweight zero-shader constructors for BrushEngine, Selection, Liquify, Transform,
+        //   ToolPreview, RemoteDrafts (all heavy shaders deferred to first use or background prewarm!)
+        let t_sub = std::time::Instant::now();
+        let (
+            (compositor, brush_engine),
+            (
+                cursor_uniform_buf,
+                cursor_bind_group,
+                cursor_pipeline,
+                cursor_bgl,
+                cursor_sampler,
+            ),
+        ) = rayon::join(
+            || {
+                rayon::join(
+                    || {
+                        let tc = std::time::Instant::now();
+                        let c = WgpuCompositor::new(&device, &queue, surface_format, init_w, init_h);
+                        if profile_init {
+                            eprintln!("[gpu-init] WgpuCompositor::new: {:.1} ms", tc.elapsed().as_secs_f64() * 1000.0);
+                        }
+                        c
+                    },
+                    || {
+                        let tb = std::time::Instant::now();
+                        let b = GpuBrushEngine::new(&device, &queue);
+                        if profile_init {
+                            eprintln!("[gpu-init] GpuBrushEngine::new: {:.1} ms", tb.elapsed().as_secs_f64() * 1000.0);
+                        }
+                        b
+                    },
+                )
+            },
+            || {
+                // --- GPU Brush Cursor Pipeline ---
+                let cursor_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("ink-cursor-uniforms"),
+                    size: std::mem::size_of::<CursorUniforms>() as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let cursor_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("ink-cursor-bgl"),
+                    entries: &[
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Uniform,
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 1,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 2,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                            count: None,
+                        },
+                    ],
+                });
+                let cursor_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+                    label: Some("ink-cursor-shape-sampler"),
+                    address_mode_u: wgpu::AddressMode::ClampToEdge,
+                    address_mode_v: wgpu::AddressMode::ClampToEdge,
+                    mag_filter: wgpu::FilterMode::Linear,
+                    min_filter: wgpu::FilterMode::Linear,
+                    ..Default::default()
+                });
+                // 1x1 "far outside" placeholder so the ellipse/square cursor binds a valid texture.
+                let cursor_placeholder =
+                    create_cursor_sdf_texture(&device, &queue, 1, 1, &[64.0]);
+                let cursor_bind_group = create_cursor_bind_group(
+                    &device,
+                    &cursor_bgl,
+                    &cursor_uniform_buf,
+                    &cursor_placeholder,
+                    &cursor_sampler,
+                );
+                let cursor_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("ink-cursor-shader"),
+                    source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(CURSOR_SHADER_WGSL)),
+                });
+                let cursor_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("ink-cursor-pl"),
+                    bind_group_layouts: &[Some(&cursor_bgl)],
+                    immediate_size: 0,
+                });
+                let cursor_pipeline =
+                    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                        label: Some("ink-cursor-pipeline"),
+                        layout: Some(&cursor_pl),
+                        vertex: wgpu::VertexState {
+                            module: &cursor_shader,
+                            entry_point: Some("vs_main"),
+                            buffers: &[],
+                            compilation_options: Default::default(),
+                        },
+                        fragment: Some(wgpu::FragmentState {
+                            module: &cursor_shader,
+                            entry_point: Some("fs_main"),
+                            targets: &[Some(wgpu::ColorTargetState {
+                                format: surface_format,
+                                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                                write_mask: wgpu::ColorWrites::ALL,
+                            })],
+                            compilation_options: Default::default(),
+                        }),
+                        primitive: wgpu::PrimitiveState::default(),
+                        depth_stencil: None,
+                        multisample: wgpu::MultisampleState::default(),
+                        multiview_mask: None,
+                        cache: None,
+                    });
+                (
+                    cursor_uniform_buf,
+                    cursor_bind_group,
+                    cursor_pipeline,
+                    cursor_bgl,
+                    cursor_sampler,
+                )
+            },
+        );
+
+        let selection_overlay = GpuSelectionOverlay::new(&device, surface_format);
+        let liquify_engine = GpuLiquifyEngine::new(&device);
+        let transform_engine =
+            GpuTransformEngine::new(&device, wgpu::TextureFormat::Rgba16Float);
+        let tool_preview = GpuToolPreviewOverlay::new(&device, wgpu::TextureFormat::Rgba16Float);
+        let remote_drafts =
+            RemotePeerDraftManager::new(&device, wgpu::TextureFormat::Rgba16Float);
+
         // Account for compositor targets/caches inside `vram_budget_bytes` while always preserving
         // a healthy floor (>= 50% of budget and >= 16 tile slots) for the tile atlas!
         let compositor_vram = compositor.total_compositor_vram_bytes();
         let tile_pool_budget = vram_budget_bytes
             .saturating_sub(compositor_vram)
             .max((vram_budget_bytes / 2).max(16 * 512 * 1024));
+        let t_pool = std::time::Instant::now();
         let tile_pool = GpuTilePool::new(&device, tile_pool_budget);
-        let brush_engine = GpuBrushEngine::new(&device, &queue);
-        let selection_overlay = GpuSelectionOverlay::new(&device, surface_format);
+        if profile_init {
+            eprintln!(
+                "[gpu-init] subsystems_total: {:.1} ms, tile_pool: {:.1} ms",
+                t_sub.elapsed().as_secs_f64() * 1000.0,
+                t_pool.elapsed().as_secs_f64() * 1000.0,
+            );
+        }
         let ants_start_instant = std::time::Instant::now();
-        let liquify_engine = GpuLiquifyEngine::new(&device);
-        // Route interactive Transform, Tool Preview, and Multiplayer Remote Drafts through
-        // `WgpuCompositor`'s in-stack `Rgba16Float` compositing pass so upper layers, blend modes,
-        // clipping masks, adjustment layers, Value Check, CMYK Soft Proof, Pixel Grid, and Bayer
-        // dithering apply identically!
-        let transform_engine = GpuTransformEngine::new(&device, wgpu::TextureFormat::Rgba16Float);
-        let tool_preview = GpuToolPreviewOverlay::new(&device, wgpu::TextureFormat::Rgba16Float);
-        let remote_drafts = RemotePeerDraftManager::new(&device, wgpu::TextureFormat::Rgba16Float);
+
+        // Flush any deferred OOM/DeviceLost error reported during resource or pipeline creation so
+        // `new_with_options` can automatically retry conservative VRAM or advance to iGPU/WARP.
+        let _ = device.poll(wgpu::PollType::Poll);
+        if device_error_flag.load(Ordering::Acquire) {
+            let reason = last_fatal_error
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .unwrap_or_else(|| "Fatal DX12 device error during initialization".to_string());
+            return Err(reason);
+        }
 
         let renderer = Self {
             instance,
@@ -835,25 +1276,17 @@ impl GpuRenderer {
             device,
             device_error_flag,
             validation_error_count,
+            validation_error_baseline: 0,
             queue,
             output,
+            surface_format,
             adapter_name,
             present_mode_label,
             composition_mode_label,
+            gpu_preferences,
             doc_width: doc_w,
             doc_height: doc_h,
-            legacy_doc: None,
-            viewport_uniform_buf,
-            viewport_bgl,
-            viewport_pipeline,
-            doc_sampler_linear,
-            doc_sampler_nearest,
-            dab_uniform_buf,
-            dab_bind_group,
-            dab_paint_pipeline,
-            dab_erase_pipeline,
-            dab_instance_buf,
-            dab_instance_capacity,
+            legacy_poc: None,
             cursor_uniform_buf,
             cursor_bind_group,
             cursor_pipeline,
@@ -877,7 +1310,64 @@ impl GpuRenderer {
         Ok(renderer)
     }
 
-    fn create_dx12_instance() -> wgpu::Instance {
+    /// Spawns a single low-priority background prewarm coordinator using a dedicated 2-thread
+    /// isolated Rayon pool so deferred Brush, Compositor, Mipmap, Paper Texture, and Natural Paint
+    /// shader compilation NEVER contends with global Rayon threads used by `.ink`/`.clip`/`.psd`
+    /// file opening or startup document hydration.
+    pub fn spawn_background_prewarm(&self) {
+        let brush_task = self
+            .brush_engine
+            .build_prewarm_task(self.device.clone(), self.queue.clone());
+        let comp_pipes = self.compositor.pipelines_arc();
+        let (mipmap_bgl, mipmap_cell) = self.tile_pool.mipmap_prewarm_handles();
+        let device = self.device.clone();
+        let _ = std::thread::Builder::new()
+            .name("ink-engine-prewarm".to_string())
+            .spawn(move || {
+                #[cfg(target_os = "windows")]
+                let lower_priority = || unsafe {
+                    use windows_sys::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                    };
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                };
+                #[cfg(not(target_os = "windows"))]
+                let lower_priority = || {};
+
+                lower_priority();
+                // Yield briefly so initial document creation and first-frame presentation run uncontended
+                std::thread::sleep(std::time::Duration::from_millis(120));
+
+                let run_all = move || {
+                    rayon::join(
+                        || {
+                            let _ = mipmap_cell.get_or_init(|| {
+                                GpuTilePool::compile_mipmap_pipeline(&device, &mipmap_bgl)
+                            });
+                            comp_pipes.prewarm_interactive_pipelines(&device);
+                        },
+                        brush_task,
+                    );
+                };
+
+                if let Ok(pool) = rayon::ThreadPoolBuilder::new()
+                    .num_threads(2)
+                    .thread_name(|i| format!("ink-prewarm-{i}"))
+                    .start_handler(move |_| lower_priority())
+                    .build()
+                {
+                    pool.install(run_all);
+                } else {
+                    run_all();
+                }
+            });
+    }
+
+    pub fn gpu_preferences(&self) -> GpuInitPreferences {
+        self.gpu_preferences
+    }
+
+    fn create_dx12_instance_with_compiler(shader_compiler: wgpu::Dx12Compiler) -> wgpu::Instance {
         let flags = if std::env::var_os("INK_ENGINE_GPU_VALIDATION").is_some() {
             wgpu::InstanceFlags::VALIDATION
         } else {
@@ -889,7 +1379,7 @@ impl GpuRenderer {
         desc.flags = flags;
         desc.backend_options = wgpu::BackendOptions {
             dx12: wgpu::Dx12BackendOptions {
-                shader_compiler: wgpu::Dx12Compiler::Auto,
+                shader_compiler,
                 presentation_system: wgpu::Dx12SwapchainKind::DxgiFromVisual,
                 latency_waitable_object: wgpu::Dx12UseFrameLatencyWaitableObject::Wait,
                 ..Default::default()
@@ -1083,7 +1573,9 @@ impl GpuRenderer {
     }
 
     pub fn validation_error_count(&self) -> u64 {
-        self.validation_error_count.load(Ordering::Relaxed)
+        self.validation_error_count
+            .load(Ordering::Relaxed)
+            .saturating_sub(self.validation_error_baseline)
     }
 
     pub fn live_merge_bg_cache_stats(&self) -> (u64, u64) {
@@ -2425,6 +2917,30 @@ impl GpuRenderer {
         cleared_coords: &[TileCoord],
         scratch: Option<&dyn ScratchBackend>,
     ) {
+        self.regenerate_layer_mipmaps_from_dirty_with_mono(
+            doc_id,
+            layer_id,
+            grid,
+            dirty_lods,
+            cleared_coords,
+            None,
+            scratch,
+        );
+    }
+
+    /// Monochrome-aware variant of [`Self::regenerate_layer_mipmaps_from_dirty`] that binarizes
+    /// LOD-0 texels at `mono_thresh` before LOD 0 -> LOD 1 compute downsampling.
+    #[allow(clippy::too_many_arguments)]
+    pub fn regenerate_layer_mipmaps_from_dirty_with_mono(
+        &mut self,
+        doc_id: &str,
+        layer_id: &str,
+        grid: &SparseLayerGrid,
+        dirty_lods: &[Vec<TileCoord>; 3],
+        cleared_coords: &[TileCoord],
+        mono_thresh: Option<u8>,
+        scratch: Option<&dyn ScratchBackend>,
+    ) {
         if !cleared_coords.is_empty() {
             let doc_key = self.tile_pool.intern_doc(doc_id);
             let layer_key = self.tile_pool.intern_layer(layer_id);
@@ -2441,7 +2957,7 @@ impl GpuRenderer {
 
         let doc_w = self.doc_width;
         let doc_h = self.doc_height;
-        regenerate_grid_lods_batched(
+        regenerate_grid_lods_batched_with_mono(
             &self.device,
             &self.queue,
             &mut self.tile_pool,
@@ -2452,6 +2968,7 @@ impl GpuRenderer {
             doc_h,
             dirty_lods,
             true,
+            mono_thresh,
             scratch,
         );
     }
@@ -2597,6 +3114,7 @@ impl GpuRenderer {
 
         self.tile_pool.begin_frame();
         let doc_id = doc.id.clone();
+        let doc_color_mode = doc.color_mode;
         let doc_key = self.tile_pool.intern_doc(&doc_id);
 
         // 1. Upload visible layers' tiles into L1 Rgba16Float atlas + generate dirty compute mipmaps
@@ -2663,12 +3181,13 @@ impl GpuRenderer {
             // Regenerate dirty GPU compute mipmap pyramid levels LOD 1 -> 2 -> 3 in ONE batch submit
             let doc_w = self.doc_width;
             let doc_h = self.doc_height;
+            let mono_thresh = layer_mono_mipmap_threshold(layer, doc_color_mode);
             let dirty_lods: [Vec<TileCoord>; 3] = [
                 layer.grid.dirty_lods[0].drain().collect(),
                 layer.grid.dirty_lods[1].drain().collect(),
                 layer.grid.dirty_lods[2].drain().collect(),
             ];
-            regenerate_grid_lods_batched(
+            regenerate_grid_lods_batched_with_mono(
                 &self.device,
                 &self.queue,
                 &mut self.tile_pool,
@@ -2679,6 +3198,7 @@ impl GpuRenderer {
                 doc_h,
                 &dirty_lods,
                 true,
+                mono_thresh,
                 scratch,
             );
         }
@@ -2865,31 +3385,291 @@ impl GpuRenderer {
         self.doc_width = w;
         self.doc_height = h;
         // Drop any lazily-allocated legacy PoC canvas so it reallocates only if actually used.
-        self.legacy_doc = None;
+        if let Some(ref mut poc) = self.legacy_poc {
+            poc.doc = None;
+        }
     }
 
-    fn ensure_legacy_doc(&mut self) -> &LegacyDocSurface {
+    fn init_legacy_poc(device: &wgpu::Device, surface_format: wgpu::TextureFormat) -> LegacyPocState {
+        let doc_sampler_linear = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("ink-doc-sampler-linear"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+        let doc_sampler_nearest = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("ink-doc-sampler-nearest"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+        let viewport_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ink-viewport-uniforms"),
+            size: std::mem::size_of::<ViewportUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let viewport_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ink-viewport-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
+                    count: None,
+                },
+            ],
+        });
+        let viewport_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ink-viewport-shader"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(VIEWPORT_SHADER_WGSL)),
+        });
+        let viewport_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ink-viewport-pl"),
+            bind_group_layouts: &[Some(&viewport_bgl)],
+            immediate_size: 0,
+        });
+        let viewport_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ink-viewport-pipeline"),
+            layout: Some(&viewport_pl),
+            vertex: wgpu::VertexState {
+                module: &viewport_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &viewport_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: surface_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let dab_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ink-dab-uniforms"),
+            size: std::mem::size_of::<DabUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let dab_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ink-dab-bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let dab_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ink-dab-bg"),
+            layout: &dab_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: dab_uniform_buf.as_entire_binding(),
+            }],
+        });
+        let dab_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ink-dab-shader"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(DAB_SHADER_WGSL)),
+        });
+        let dab_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ink-dab-pl"),
+            bind_group_layouts: &[Some(&dab_bgl)],
+            immediate_size: 0,
+        });
+        let dab_instance_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<DabInstance>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &[
+                wgpu::VertexAttribute {
+                    offset: 0,
+                    shader_location: 0,
+                    format: wgpu::VertexFormat::Float32x2,
+                },
+                wgpu::VertexAttribute {
+                    offset: 8,
+                    shader_location: 1,
+                    format: wgpu::VertexFormat::Float32,
+                },
+                wgpu::VertexAttribute {
+                    offset: 12,
+                    shader_location: 2,
+                    format: wgpu::VertexFormat::Float32,
+                },
+                wgpu::VertexAttribute {
+                    offset: 16,
+                    shader_location: 3,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+            ],
+        };
+        let dab_paint_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ink-dab-paint-pipeline"),
+            layout: Some(&dab_pl),
+            vertex: wgpu::VertexState {
+                module: &dab_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Some(dab_instance_layout.clone())],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &dab_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let dab_erase_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ink-dab-erase-pipeline"),
+            layout: Some(&dab_pl),
+            vertex: wgpu::VertexState {
+                module: &dab_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Some(dab_instance_layout)],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &dab_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::Zero,
+                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::Zero,
+                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let dab_instance_capacity = 2048usize;
+        let dab_instance_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ink-dab-instances"),
+            size: (dab_instance_capacity * std::mem::size_of::<DabInstance>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        LegacyPocState {
+            doc: None,
+            viewport_uniform_buf,
+            viewport_bgl,
+            viewport_pipeline,
+            doc_sampler_linear,
+            doc_sampler_nearest,
+            dab_uniform_buf,
+            dab_bind_group,
+            dab_paint_pipeline,
+            dab_erase_pipeline,
+            dab_instance_buf,
+            dab_instance_capacity,
+        }
+    }
+
+    fn ensure_legacy_poc(&mut self) -> &mut LegacyPocState {
+        let device = &self.device;
+        let fmt = self.surface_format;
+        self.legacy_poc
+            .get_or_insert_with(|| Self::init_legacy_poc(device, fmt))
+    }
+
+    fn ensure_legacy_doc(&mut self) {
         let w = self.doc_width.max(1);
         let h = self.doc_height.max(1);
-        let needs_alloc = self
-            .legacy_doc
+        let device = &self.device;
+        let queue = &self.queue;
+        let fmt = self.surface_format;
+        let poc = self
+            .legacy_poc
+            .get_or_insert_with(|| Self::init_legacy_poc(device, fmt));
+        let needs_alloc = poc
+            .doc
             .as_ref()
             .is_none_or(|d| d.width != w || d.height != h);
         if needs_alloc {
-            let (tex, view) = Self::create_doc_texture(&self.device, w, h);
+            let (tex, view) = Self::create_doc_texture(device, w, h);
             let bg = Self::create_viewport_bind_group(
-                &self.device,
-                &self.viewport_bgl,
-                &self.viewport_uniform_buf,
+                device,
+                &poc.viewport_bgl,
+                &poc.viewport_uniform_buf,
                 &view,
-                &self.doc_sampler_linear,
-                &self.doc_sampler_nearest,
+                &poc.doc_sampler_linear,
+                &poc.doc_sampler_nearest,
             );
             let mut encoder =
-                self.device
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("ink-clear-legacy-canvas"),
-                    });
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("ink-clear-legacy-canvas"),
+                });
             {
                 let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("ink-clear-legacy-canvas-pass"),
@@ -2908,8 +3688,8 @@ impl GpuRenderer {
                     multiview_mask: None,
                 });
             }
-            self.queue.submit(Some(encoder.finish()));
-            self.legacy_doc = Some(LegacyDocSurface {
+            queue.submit(Some(encoder.finish()));
+            poc.doc = Some(LegacyDocSurface {
                 _texture: tex,
                 view,
                 viewport_bind_group: bg,
@@ -2917,11 +3697,10 @@ impl GpuRenderer {
                 height: h,
             });
         }
-        self.legacy_doc.as_ref().expect("legacy_doc ensured")
     }
 
     pub fn clear_canvas(&mut self) {
-        let Some(ref legacy) = self.legacy_doc else {
+        let Some(ref legacy) = self.legacy_poc.as_ref().and_then(|p| p.doc.as_ref()) else {
             return;
         };
         let mut encoder = self
@@ -2951,17 +3730,19 @@ impl GpuRenderer {
     }
 
     fn ensure_dab_capacity(&mut self, needed: usize) {
-        if needed <= self.dab_instance_capacity {
+        let device = self.device.clone();
+        let poc = self.ensure_legacy_poc();
+        if needed <= poc.dab_instance_capacity {
             return;
         }
         let next_cap = needed.next_power_of_two().max(2048);
-        self.dab_instance_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+        poc.dab_instance_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ink-dab-instances"),
             size: (next_cap * std::mem::size_of::<DabInstance>()) as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        self.dab_instance_capacity = next_cap;
+        poc.dab_instance_capacity = next_cap;
     }
 
     /// Phase 3 primary viewport render path: composites the full multi-layer Rust `Document`
@@ -3350,17 +4131,21 @@ impl GpuRenderer {
             return RenderOutcome::Skipped;
         }
 
+        // Lazily initialize legacy PoC pipelines & fallback doc texture only when this path runs
+        self.ensure_legacy_doc();
+
         // Upload pending brush dab instances if any
         if !pending_dabs.is_empty() {
             self.ensure_dab_capacity(pending_dabs.len());
+            let poc = self.legacy_poc.as_ref().expect("legacy_poc ensured");
             let dab_uniforms = DabUniforms {
                 doc_size: [self.doc_width as f32, self.doc_height as f32],
                 _pad: [0.0, 0.0],
             };
             self.queue
-                .write_buffer(&self.dab_uniform_buf, 0, bytemuck::bytes_of(&dab_uniforms));
+                .write_buffer(&poc.dab_uniform_buf, 0, bytemuck::bytes_of(&dab_uniforms));
             self.queue
-                .write_buffer(&self.dab_instance_buf, 0, bytemuck::cast_slice(pending_dabs));
+                .write_buffer(&poc.dab_instance_buf, 0, bytemuck::cast_slice(pending_dabs));
         }
 
         // Upload viewport uniforms (exact match to formatArtboardTransform)
@@ -3378,11 +4163,14 @@ impl GpuRenderer {
             show_checkerboard: u32::from(show_checkerboard),
             matte_color,
         };
-        self.queue.write_buffer(
-            &self.viewport_uniform_buf,
-            0,
-            bytemuck::bytes_of(&vp_uniforms),
-        );
+        {
+            let poc = self.legacy_poc.as_ref().expect("legacy_poc ensured");
+            self.queue.write_buffer(
+                &poc.viewport_uniform_buf,
+                0,
+                bytemuck::bytes_of(&vp_uniforms),
+            );
+        }
 
         // Upload GPU brush cursor ring uniforms
         let dpr = viewport.safe_dpr();
@@ -3398,9 +4186,6 @@ impl GpuRenderer {
                 show_cursor,
             )
             .clone();
-
-        // Lazily allocate the Phase 1 PoC fallback doc texture only when this legacy path runs
-        self.ensure_legacy_doc();
 
         let acquired_surface_tex = match acquired {
             AcquiredFrame::Surface(tex) => Some(tex),
@@ -3419,7 +4204,8 @@ impl GpuRenderer {
             _ => return RenderOutcome::Skipped,
         };
 
-        let legacy = self.legacy_doc.as_ref().expect("legacy_doc ensured");
+        let poc = self.legacy_poc.as_ref().expect("legacy_poc ensured");
+        let legacy = poc.doc.as_ref().expect("legacy_doc ensured");
 
         let mut encoder = self
             .device
@@ -3446,12 +4232,12 @@ impl GpuRenderer {
                 multiview_mask: None,
             });
             dab_pass.set_pipeline(if dabs_are_eraser {
-                &self.dab_erase_pipeline
+                &poc.dab_erase_pipeline
             } else {
-                &self.dab_paint_pipeline
+                &poc.dab_paint_pipeline
             });
-            dab_pass.set_bind_group(0, &self.dab_bind_group, &[]);
-            dab_pass.set_vertex_buffer(0, self.dab_instance_buf.slice(..));
+            dab_pass.set_bind_group(0, &poc.dab_bind_group, &[]);
+            dab_pass.set_vertex_buffer(0, poc.dab_instance_buf.slice(..));
             dab_pass.draw(0..6, 0..(pending_dabs.len() as u32));
         }
 
@@ -3479,7 +4265,7 @@ impl GpuRenderer {
                 multiview_mask: None,
             });
 
-            pass.set_pipeline(&self.viewport_pipeline);
+            pass.set_pipeline(&poc.viewport_pipeline);
             pass.set_bind_group(0, &legacy.viewport_bind_group, &[]);
             pass.draw(0..3, 0..1);
 
@@ -3503,5 +4289,273 @@ impl GpuRenderer {
         let _ = (&self.instance, &self.adapter);
 
         RenderOutcome::Presented
+    }
+}
+
+#[cfg(test)]
+mod startup_resilience_tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn test_dx12_cold_startup_is_fast_and_parallel() {
+        let _guard = crate::lock_dx12_test();
+        let t0 = Instant::now();
+        let renderer = GpuRenderer::new_with_options_uncached(
+            SurfaceTarget::Headless {
+                width: 128,
+                height: 128,
+            },
+            1024,
+            1024,
+            128 * 1024 * 1024,
+            GpuInitPreferences::default(),
+        )
+        .expect("DX12 renderer should initialize cleanly");
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "[startup_resilience_tests] Cold DX12 init on '{}' ({}): {:.1} ms",
+            renderer.adapter_name(),
+            renderer.composition_mode_label(),
+            elapsed_ms
+        );
+        assert!(
+            elapsed_ms < 10_000.0,
+            "Cold DX12 init should complete well under 10s (was {elapsed_ms:.1} ms)"
+        );
+    }
+
+    #[test]
+    fn test_dx12_warp_software_fallback_renders_cleanly() {
+        let _guard = crate::lock_dx12_test();
+        let t0 = Instant::now();
+        let mut renderer = GpuRenderer::new_with_options(
+            SurfaceTarget::Headless {
+                width: 128,
+                height: 128,
+            },
+            256,
+            256,
+            64 * 1024 * 1024,
+            GpuInitPreferences {
+                power_preference: GpuPowerPreference::LowPower,
+                force_software_adapter: true,
+            },
+        )
+        .expect("WARP software DX12 adapter should initialize cleanly");
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "[startup_resilience_tests] WARP init on '{}' ({}): {:.1} ms",
+            renderer.adapter_name(),
+            renderer.composition_mode_label(),
+            elapsed_ms
+        );
+        assert!(
+            renderer
+                .adapter_name()
+                .to_ascii_lowercase()
+                .contains("basic render")
+                || renderer.composition_mode_label().contains("WARP"),
+            "Expected Microsoft Basic Render Driver (WARP), got '{}' ({})",
+            renderer.adapter_name(),
+            renderer.composition_mode_label()
+        );
+        let doc = Document::new_blank(
+            "warp-doc",
+            "WARP Test",
+            CanvasDimensions {
+                width: 256,
+                height: 256,
+                dpi: 72,
+            },
+            CanvasColorMode::Color,
+            "#ffffff",
+            60.0,
+            20,
+        );
+        let scratch = crate::memory::InMemoryScratchBackend::new();
+        let cam = CameraState {
+            pan_x: 64.0,
+            pan_y: 64.0,
+            zoom: 0.4,
+            rotation: 0.0,
+            flip_x: false,
+            flip_y: false,
+        };
+        let vp = ViewportRect {
+            x_px: 0,
+            y_px: 0,
+            width_px: 128,
+            height_px: 128,
+            dpr: 1.0,
+        };
+        let outcome = renderer.render_document_frame(
+            &doc,
+            Some(&scratch),
+            &CompositorDisplayConfig::default(),
+            &vp,
+            &cam,
+            &[],
+            false,
+            false,
+            &CursorConfig::default(),
+            None,
+            true,
+        );
+        assert!(matches!(outcome, RenderOutcome::Presented));
+        let (_w, _h, rgba) = renderer
+            .readback_headless_rgba8()
+            .expect("WARP headless readback");
+        let center = (64 * 128 + 64) * 4;
+        assert!(
+            rgba[center] > 240 && rgba[center + 1] > 240 && rgba[center + 2] > 240,
+            "Expected white canvas at center on WARP, got {:?}",
+            &rgba[center..center + 4]
+        );
+    }
+
+    #[test]
+    fn test_adapter_priority_ranking_modes() {
+        let hp = GpuInitPreferences {
+            power_preference: GpuPowerPreference::HighPerformance,
+            force_software_adapter: false,
+        };
+        assert!(
+            GpuRenderer::adapter_priority_rank(wgpu::DeviceType::DiscreteGpu, hp)
+                < GpuRenderer::adapter_priority_rank(wgpu::DeviceType::IntegratedGpu, hp)
+        );
+        assert!(
+            GpuRenderer::adapter_priority_rank(wgpu::DeviceType::IntegratedGpu, hp)
+                < GpuRenderer::adapter_priority_rank(wgpu::DeviceType::Cpu, hp)
+        );
+
+        let lp = GpuInitPreferences {
+            power_preference: GpuPowerPreference::LowPower,
+            force_software_adapter: false,
+        };
+        assert!(
+            GpuRenderer::adapter_priority_rank(wgpu::DeviceType::IntegratedGpu, lp)
+                < GpuRenderer::adapter_priority_rank(wgpu::DeviceType::DiscreteGpu, lp)
+        );
+
+        let sw = GpuInitPreferences {
+            power_preference: GpuPowerPreference::HighPerformance,
+            force_software_adapter: true,
+        };
+        assert_eq!(
+            GpuRenderer::adapter_priority_rank(wgpu::DeviceType::Cpu, sw),
+            0
+        );
+    }
+
+    #[test]
+    fn test_dx12_prewarm_and_vram_resize_renders_white() {
+        let _guard = crate::lock_dx12_test();
+        let mut renderer = GpuRenderer::new_with_options_uncached(
+            SurfaceTarget::Headless {
+                width: 1280,
+                height: 800,
+            },
+            1920,
+            1080,
+            512 * 1024 * 1024,
+            GpuInitPreferences::default(),
+        )
+        .expect("DX12 init");
+        renderer.spawn_background_prewarm();
+
+        let doc = Document::new_blank_with_texture(
+            "repro-doc",
+            "Untitled",
+            CanvasDimensions {
+                width: 1920,
+                height: 1080,
+                dpi: 300,
+            },
+            CanvasColorMode::Color,
+            "#ffffff",
+            60.0,
+            None,
+            50,
+        );
+        let scratch = crate::memory::InMemoryScratchBackend::new();
+        let cam = CameraState {
+            pan_x: 640.0,
+            pan_y: 400.0,
+            zoom: 0.377,
+            rotation: 0.0,
+            flip_x: false,
+            flip_y: false,
+        };
+        let vp = ViewportRect {
+            x_px: 0,
+            y_px: 0,
+            width_px: 1280,
+            height_px: 800,
+            dpr: 1.0,
+        };
+        let out1 = renderer.render_document_frame(
+            &doc,
+            Some(&scratch),
+            &CompositorDisplayConfig::default(),
+            &vp,
+            &cam,
+            &[],
+            false,
+            false,
+            &CursorConfig::default(),
+            None,
+            true,
+        );
+        assert!(matches!(out1, RenderOutcome::Presented));
+        let (_w, _h, rgba1) = renderer.readback_headless_rgba8().expect("readback 1");
+        let c = (400 * 1280 + 640) * 4;
+        eprintln!(
+            "[repro] before resize center={:?}, fatal={}, val_errs={}",
+            &rgba1[c..c + 4],
+            renderer.device_error_flag.load(Ordering::Acquire),
+            renderer.validation_error_count()
+        );
+        assert!(
+            rgba1[c] > 240 && rgba1[c + 1] > 240 && rgba1[c + 2] > 240,
+            "Expected white before resize, got {:?}",
+            &rgba1[c..c + 4]
+        );
+
+        renderer.set_vram_budget(1024 * 1024 * 1024);
+        let out2 = renderer.render_document_frame(
+            &doc,
+            Some(&scratch),
+            &CompositorDisplayConfig::default(),
+            &vp,
+            &cam,
+            &[],
+            false,
+            false,
+            &CursorConfig::default(),
+            None,
+            true,
+        );
+        assert!(matches!(out2, RenderOutcome::Presented));
+        let (_w, _h, rgba2) = renderer.readback_headless_rgba8().expect("readback 2");
+        eprintln!(
+            "[repro] after 1024MB resize center={:?}, fatal={}, val_errs={}",
+            &rgba2[c..c + 4],
+            renderer.device_error_flag.load(Ordering::Acquire),
+            renderer.validation_error_count()
+        );
+        assert!(
+            rgba2[c] > 240 && rgba2[c + 1] > 240 && rgba2[c + 2] > 240,
+            "Expected white after 1024MB resize, got {:?}",
+            &rgba2[c..c + 4]
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2500));
+        eprintln!(
+            "[repro] post-prewarm fatal={}, val_errs={}",
+            renderer.device_error_flag.load(Ordering::Acquire),
+            renderer.validation_error_count()
+        );
+        assert!(!renderer.device_error_flag.load(Ordering::Acquire));
+        assert_eq!(renderer.validation_error_count(), 0);
     }
 }

@@ -20,11 +20,11 @@ use super::layer_tree::{
 use super::lut::{parse_adjustment_data, AdjustmentLutCache, ParsedAdjustment};
 use super::shaders::{
     blend_mode_needs_backdrop, blend_mode_to_code, build_adjustment_shader_wgsl,
-    build_blit_shader_wgsl, build_layer_tile_shader_wgsl, build_live_stroke_merge_wgsl,
-    FRAME_POLY_SHADER_WGSL, IMPASTO_HEIGHT_PROJECT_WGSL, IMPASTO_LIGHTING_WGSL,
-    LAYER_STYLES_COMPOSITE_WGSL, LIVE_DAB_VIEWPORT_WGSL, SEPARABLE_ALPHA_BLUR_WGSL,
-    SPARSE_MASK_PROJECT_WGSL, SPARSE_STROKE_PROJECT_WGSL, STROKE_SDF_HORIZ_WGSL,
-    STROKE_SDF_VERT_WGSL, VIEWPORT_PRESENT_WGSL,
+    build_blit_normal_shader_wgsl, build_blit_shader_wgsl, build_layer_tile_normal_shader_wgsl,
+    build_layer_tile_shader_wgsl, build_live_stroke_merge_wgsl, FRAME_POLY_SHADER_WGSL,
+    IMPASTO_HEIGHT_PROJECT_WGSL, IMPASTO_LIGHTING_WGSL, LAYER_STYLES_COMPOSITE_WGSL,
+    LIVE_DAB_VIEWPORT_WGSL, SEPARABLE_ALPHA_BLUR_WGSL, SPARSE_MASK_PROJECT_WGSL,
+    SPARSE_STROKE_PROJECT_WGSL, STROKE_SDF_HORIZ_WGSL, STROKE_SDF_VERT_WGSL, VIEWPORT_PRESENT_WGSL,
 };
 use super::stack_cache::{
     calculate_visible_doc_bounds, doc_bounds_to_scissor, hash_camera_and_viewport,
@@ -39,7 +39,7 @@ use super::{
     ParsedLayerStyles, SoftProofConfig,
 };
 use crate::brush::{
-    procedural_tips::generate_builtin_paper_texture, CspBrushCombineMode, GpuBrushDab,
+    procedural_tips::cached_builtin_paper_mip_pyramid, CspBrushCombineMode, GpuBrushDab,
     GpuBrushEngine,
 };
 use crate::document::{
@@ -47,8 +47,8 @@ use crate::document::{
     ImpastoLayerLight, LayerNode, LayerType, ToneDensityType, ToneDotShape,
 };
 use crate::memory::{
-    ensure_grid_lod_tile_recursive, regenerate_grid_lods_batched, GpuTileKey, GpuTilePool,
-    ScratchBackend,
+    binarize_solid_rgba16f, ensure_grid_lod_tile_recursive_with_mono, layer_mono_mipmap_threshold,
+    regenerate_grid_lods_batched_with_mono, GpuTileKey, GpuTilePool, ScratchBackend,
 };
 use crate::stroke::DabInstance;
 use crate::tiles::{TileCoord, TILE_SIZE};
@@ -58,6 +58,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroU64;
+use std::sync::{Arc, OnceLock};
 
 const CLEAR_SURFACE_WGSL: &str = r#"
 @vertex
@@ -398,12 +399,14 @@ struct CachedLodLayerSummary {
     layer_version: u64,
     doc_w: u32,
     doc_h: u32,
+    mono_thresh: Option<u8>,
     /// Every populated parent coord -> `Some(rgba16f)` if every in-bounds LOD-0 child shares
-    /// that uniform solid color, or `None` if mixed/non-solid.
+    /// that uniform solid color (binarized when `mono_thresh` is `Some`), or `None` if mixed/non-solid.
     parents: HashMap<TileCoord, Option<[u16; 4]>>,
 }
 
 impl FrameArenas {
+    #[allow(clippy::too_many_arguments)]
     fn get_or_build_lod_summary(
         &mut self,
         doc_key: u32,
@@ -412,13 +415,16 @@ impl FrameArenas {
         lod: u8,
         doc_w: u32,
         doc_h: u32,
+        mono_thresh: Option<u8>,
     ) -> &CachedLodLayerSummary {
         let key = (doc_key, layer_key, lod);
         let ver = layer.grid.layer_version;
-        let hit = self
-            .lod_summary_cache
-            .get(&key)
-            .is_some_and(|e| e.layer_version == ver && e.doc_w == doc_w && e.doc_h == doc_h);
+        let hit = self.lod_summary_cache.get(&key).is_some_and(|e| {
+            e.layer_version == ver
+                && e.doc_w == doc_w
+                && e.doc_h == doc_h
+                && e.mono_thresh == mono_thresh
+        });
         if !hit {
             let scale = 1i32 << lod;
             let doc_tiles_x = doc_w.max(1).div_ceil(TILE_SIZE as u32) as i32;
@@ -436,7 +442,10 @@ impl FrameArenas {
                     accum.entry(pcoord).or_insert((0, None));
                     continue;
                 }
-                let solid = tile.solid_rgba16f();
+                let solid = tile.solid_rgba16f().map(|s| match mono_thresh {
+                    Some(thresh) => binarize_solid_rgba16f(s, thresh),
+                    None => s,
+                });
                 accum
                     .entry(pcoord)
                     .and_modify(|(cnt, state)| {
@@ -475,6 +484,7 @@ impl FrameArenas {
                     layer_version: ver,
                     doc_w,
                     doc_h,
+                    mono_thresh,
                     parents,
                 },
             );
@@ -787,59 +797,61 @@ const SOURCE_ATOP_BLEND: wgpu::BlendState = wgpu::BlendState {
     },
 };
 
-struct CompositorPipelines {
+pub(crate) struct CompositorPipelines {
     linear_sampler: wgpu::Sampler,
     repeat_linear_sampler: wgpu::Sampler,
 
     clear_rect: wgpu::RenderPipeline,
-    clear_rect_r16f: wgpu::RenderPipeline,
+    clear_rect_r16f: OnceLock<wgpu::RenderPipeline>,
 
     layer_tile_bgl: wgpu::BindGroupLayout,
-    layer_tile_blend: wgpu::RenderPipeline,
-    layer_tile_atop: wgpu::RenderPipeline,
+    layer_tile_normal: wgpu::RenderPipeline,
+    layer_tile_blend: OnceLock<wgpu::RenderPipeline>,
+    layer_tile_atop: OnceLock<wgpu::RenderPipeline>,
 
     blit_bgl: wgpu::BindGroupLayout,
-    blit_blend: wgpu::RenderPipeline,
-    blit_atop: wgpu::RenderPipeline,
+    blit_normal: wgpu::RenderPipeline,
+    blit_blend: OnceLock<wgpu::RenderPipeline>,
+    blit_atop: OnceLock<wgpu::RenderPipeline>,
 
     adjustment_bgl: wgpu::BindGroupLayout,
-    adjustment: wgpu::RenderPipeline,
+    adjustment: OnceLock<wgpu::RenderPipeline>,
 
     blur_bgl: wgpu::BindGroupLayout,
-    separable_blur: wgpu::RenderPipeline,
-    stroke_sdf_horiz: wgpu::RenderPipeline,
-    stroke_sdf_vert: wgpu::RenderPipeline,
+    separable_blur: OnceLock<wgpu::RenderPipeline>,
+    stroke_sdf_horiz: OnceLock<wgpu::RenderPipeline>,
+    stroke_sdf_vert: OnceLock<wgpu::RenderPipeline>,
 
     layer_styles_bgl: wgpu::BindGroupLayout,
-    layer_styles: wgpu::RenderPipeline,
+    layer_styles: OnceLock<wgpu::RenderPipeline>,
 
     frame_poly_bgl: wgpu::BindGroupLayout,
-    frame_poly: wgpu::RenderPipeline,
+    frame_poly: OnceLock<wgpu::RenderPipeline>,
 
     live_dab_bgl: wgpu::BindGroupLayout,
-    live_dab_paint: wgpu::RenderPipeline,
+    live_dab_paint: OnceLock<wgpu::RenderPipeline>,
 
     sparse_stroke_bgl: wgpu::BindGroupLayout,
-    sparse_stroke_project: wgpu::RenderPipeline,
+    sparse_stroke_project: OnceLock<wgpu::RenderPipeline>,
 
     sparse_mask_bgl: wgpu::BindGroupLayout,
-    sparse_mask_project: wgpu::RenderPipeline,
+    sparse_mask_project: OnceLock<wgpu::RenderPipeline>,
 
     live_merge_bgl: wgpu::BindGroupLayout,
-    live_stroke_merge: wgpu::RenderPipeline,
+    live_stroke_merge: OnceLock<wgpu::RenderPipeline>,
 
     impasto_proj_bgl: wgpu::BindGroupLayout,
-    impasto_height_project: wgpu::RenderPipeline,
+    impasto_height_project: OnceLock<wgpu::RenderPipeline>,
     impasto_light_bgl: wgpu::BindGroupLayout,
-    impasto_lighting: wgpu::RenderPipeline,
+    impasto_lighting: OnceLock<wgpu::RenderPipeline>,
 
     present_bgl: wgpu::BindGroupLayout,
     present_surface: wgpu::RenderPipeline,
-    present_rgba8: wgpu::RenderPipeline,
+    present_rgba8: OnceLock<wgpu::RenderPipeline>,
 }
 
 impl CompositorPipelines {
-    fn new(device: &wgpu::Device, surface_format: wgpu::TextureFormat) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, surface_format: wgpu::TextureFormat) -> Self {
         let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("ink-comp-linear-sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -859,201 +871,15 @@ impl CompositorPipelines {
             ..Default::default()
         });
 
-        // 1. Clear Rect (scissored transparent clear)
-        let clear_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("ink-comp-clear-shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(CLEAR_SURFACE_WGSL)),
-        });
-        let clear_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("ink-comp-clear-pl"),
-            bind_group_layouts: &[],
-            immediate_size: 0,
-        });
-        let clear_rect = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("ink-comp-clear-pipeline"),
-            layout: Some(&clear_pl),
-            vertex: wgpu::VertexState {
-                module: &clear_shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &clear_shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba16Float,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let clear_rect_r16f = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("ink-comp-clear-r16f-pipeline"),
-            layout: Some(&clear_pl),
-            vertex: wgpu::VertexState {
-                module: &clear_shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &clear_shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::R16Float,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::RED,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-
-        // 2. Instanced Layer Tile Pipeline
-        let layer_tile_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("ink-comp-layer-tile-bgl"),
-            entries: &[
-                dyn_uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT, std::mem::size_of::<LayerTileUniforms>()),
-                tex_array_entry(1, false),
-                tex_array_entry(2, false),
-                tex_2d_entry(3, false),
-                tex_2d_entry(4, false),
-                tex_2d_entry(5, true),
-                sampler_entry(6),
-            ],
-        });
-        let layer_tile_wgsl = build_layer_tile_shader_wgsl();
-        let layer_tile_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("ink-comp-layer-tile-shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Owned(layer_tile_wgsl)),
-        });
-        let layer_tile_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("ink-comp-layer-tile-pl"),
-            bind_group_layouts: &[Some(&layer_tile_bgl)],
-            immediate_size: 0,
-        });
-        let tile_instance_layout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<TileInstanceGpu>() as wgpu::BufferAddress,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &[
-                wgpu::VertexAttribute { offset: 0, shader_location: 0, format: wgpu::VertexFormat::Float32x2 },
-                wgpu::VertexAttribute { offset: 8, shader_location: 1, format: wgpu::VertexFormat::Float32x2 },
-                wgpu::VertexAttribute { offset: 16, shader_location: 2, format: wgpu::VertexFormat::Sint32 },
-                wgpu::VertexAttribute { offset: 20, shader_location: 3, format: wgpu::VertexFormat::Sint32 },
-                wgpu::VertexAttribute { offset: 24, shader_location: 4, format: wgpu::VertexFormat::Float32 },
-                wgpu::VertexAttribute { offset: 28, shader_location: 5, format: wgpu::VertexFormat::Float32 },
-                wgpu::VertexAttribute { offset: 32, shader_location: 6, format: wgpu::VertexFormat::Sint32x4 },
-                wgpu::VertexAttribute { offset: 48, shader_location: 7, format: wgpu::VertexFormat::Sint32x4 },
-                wgpu::VertexAttribute { offset: 64, shader_location: 8, format: wgpu::VertexFormat::Sint32x4 },
-                wgpu::VertexAttribute { offset: 80, shader_location: 9, format: wgpu::VertexFormat::Sint32x4 },
-            ],
-        };
-        let layer_tile_blend = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("ink-comp-layer-tile-pipeline"),
-            layout: Some(&layer_tile_pl),
-            vertex: wgpu::VertexState {
-                module: &layer_tile_shader,
-                entry_point: Some("vs_main"),
-                buffers: &[Some(tile_instance_layout.clone())],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &layer_tile_shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba16Float,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let layer_tile_atop = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("ink-comp-layer-tile-atop-pipeline"),
-            layout: Some(&layer_tile_pl),
-            vertex: wgpu::VertexState {
-                module: &layer_tile_shader,
-                entry_point: Some("vs_main"),
-                buffers: &[Some(tile_instance_layout)],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &layer_tile_shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba16Float,
-                    blend: Some(SOURCE_ATOP_BLEND),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-
-        // 3. Fullscreen Blit / Folder / Cache Composite Pipelines
-        let blit_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("ink-comp-blit-bgl"),
-            entries: &[
-                dyn_uniform_entry(0, wgpu::ShaderStages::FRAGMENT, std::mem::size_of::<BlitUniforms>()),
-                tex_2d_entry(1, false),
-                tex_2d_entry(2, false),
-                tex_2d_entry(3, false),
-                tex_2d_entry(4, true),
-                sampler_entry(5),
-            ],
-        });
-        let blit_wgsl = build_blit_shader_wgsl();
-        let blit_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("ink-comp-blit-shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Owned(blit_wgsl)),
-        });
-        let blit_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("ink-comp-blit-pl"),
-            bind_group_layouts: &[Some(&blit_bgl)],
-            immediate_size: 0,
-        });
-        let blit_blend = make_fullscreen_pipeline(
-            device,
-            "ink-comp-blit-blend",
-            &blit_pl,
-            &blit_shader,
-            wgpu::TextureFormat::Rgba16Float,
-            Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-        );
-        let blit_atop = make_fullscreen_pipeline(
-            device,
-            "ink-comp-blit-atop",
-            &blit_pl,
-            &blit_shader,
-            wgpu::TextureFormat::Rgba16Float,
-            Some(SOURCE_ATOP_BLEND),
-        );
-
-        // 4. Adjustment Layer Pipeline
+        // Create lightweight BindGroupLayouts for deferred pipelines up front (zero shader compile!).
         let adjustment_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ink-comp-adjustment-bgl"),
             entries: &[
-                dyn_uniform_entry(0, wgpu::ShaderStages::FRAGMENT, std::mem::size_of::<AdjustmentUniforms>()),
+                dyn_uniform_entry(
+                    0,
+                    wgpu::ShaderStages::FRAGMENT,
+                    std::mem::size_of::<AdjustmentUniforms>(),
+                ),
                 tex_2d_entry(1, false),
                 tex_2d_entry(2, true),
                 tex_2d_entry(3, true),
@@ -1061,81 +887,26 @@ impl CompositorPipelines {
                 sampler_entry(5),
             ],
         });
-        let adjustment_wgsl = build_adjustment_shader_wgsl();
-        let adjustment_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("ink-comp-adjustment-shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Owned(adjustment_wgsl)),
-        });
-        let adjustment_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("ink-comp-adjustment-pl"),
-            bind_group_layouts: &[Some(&adjustment_bgl)],
-            immediate_size: 0,
-        });
-        let adjustment = make_fullscreen_pipeline(
-            device,
-            "ink-comp-adjustment",
-            &adjustment_pl,
-            &adjustment_shader,
-            wgpu::TextureFormat::Rgba16Float,
-            Some(wgpu::BlendState::REPLACE),
-        );
-
-        // 5. Separable Gaussian Alpha Blur + Separable 2-Pass Exact Euclidean Stroke SDF Pipelines
         let blur_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ink-comp-blur-bgl"),
             entries: &[
-                dyn_uniform_entry(0, wgpu::ShaderStages::FRAGMENT, std::mem::size_of::<BlurUniforms>()),
+                dyn_uniform_entry(
+                    0,
+                    wgpu::ShaderStages::FRAGMENT,
+                    std::mem::size_of::<BlurUniforms>(),
+                ),
                 tex_2d_entry(1, true),
                 sampler_entry(2),
             ],
         });
-        let blur_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("ink-comp-blur-shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(SEPARABLE_ALPHA_BLUR_WGSL)),
-        });
-        let blur_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("ink-comp-blur-pl"),
-            bind_group_layouts: &[Some(&blur_bgl)],
-            immediate_size: 0,
-        });
-        let separable_blur = make_fullscreen_pipeline(
-            device,
-            "ink-comp-separable-blur",
-            &blur_pl,
-            &blur_shader,
-            wgpu::TextureFormat::Rgba16Float,
-            Some(wgpu::BlendState::REPLACE),
-        );
-        let stroke_sdf_h_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("ink-comp-stroke-sdf-h-shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(STROKE_SDF_HORIZ_WGSL)),
-        });
-        let stroke_sdf_horiz = make_fullscreen_pipeline(
-            device,
-            "ink-comp-stroke-sdf-horiz",
-            &blur_pl,
-            &stroke_sdf_h_shader,
-            wgpu::TextureFormat::Rgba16Float,
-            Some(wgpu::BlendState::REPLACE),
-        );
-        let stroke_sdf_v_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("ink-comp-stroke-sdf-v-shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(STROKE_SDF_VERT_WGSL)),
-        });
-        let stroke_sdf_vert = make_fullscreen_pipeline(
-            device,
-            "ink-comp-stroke-sdf-vert",
-            &blur_pl,
-            &stroke_sdf_v_shader,
-            wgpu::TextureFormat::Rgba16Float,
-            Some(wgpu::BlendState::REPLACE),
-        );
-
-        // 6. Layer Styles Composite Pipeline
         let layer_styles_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ink-comp-styles-bgl"),
             entries: &[
-                dyn_uniform_entry(0, wgpu::ShaderStages::FRAGMENT, std::mem::size_of::<LayerStylesUniforms>()),
+                dyn_uniform_entry(
+                    0,
+                    wgpu::ShaderStages::FRAGMENT,
+                    std::mem::size_of::<LayerStylesUniforms>(),
+                ),
                 tex_2d_entry(1, true),
                 tex_2d_entry(2, true),
                 tex_2d_entry(3, true),
@@ -1143,25 +914,6 @@ impl CompositorPipelines {
                 tex_2d_entry(5, false),
             ],
         });
-        let styles_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("ink-comp-styles-shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(LAYER_STYLES_COMPOSITE_WGSL)),
-        });
-        let styles_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("ink-comp-styles-pl"),
-            bind_group_layouts: &[Some(&layer_styles_bgl)],
-            immediate_size: 0,
-        });
-        let layer_styles = make_fullscreen_pipeline(
-            device,
-            "ink-comp-layer-styles",
-            &styles_pl,
-            &styles_shader,
-            wgpu::TextureFormat::Rgba16Float,
-            Some(wgpu::BlendState::REPLACE),
-        );
-
-        // 7. Comic Frame Polygon Pipeline
         let frame_poly_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ink-comp-frame-poly-bgl"),
             entries: &[dyn_uniform_entry(
@@ -1170,51 +922,6 @@ impl CompositorPipelines {
                 std::mem::size_of::<FramePolyUniforms>(),
             )],
         });
-        let frame_poly_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("ink-comp-frame-poly-shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(FRAME_POLY_SHADER_WGSL)),
-        });
-        let frame_poly_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("ink-comp-frame-poly-pl"),
-            bind_group_layouts: &[Some(&frame_poly_bgl)],
-            immediate_size: 0,
-        });
-        let poly_vert_layout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<FramePolyVertex>() as wgpu::BufferAddress,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &[wgpu::VertexAttribute {
-                offset: 0,
-                shader_location: 0,
-                format: wgpu::VertexFormat::Float32x2,
-            }],
-        };
-        let frame_poly = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("ink-comp-frame-poly"),
-            layout: Some(&frame_poly_pl),
-            vertex: wgpu::VertexState {
-                module: &frame_poly_shader,
-                entry_point: Some("vs_main"),
-                buffers: &[Some(poly_vert_layout)],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &frame_poly_shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba16Float,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-
-        // 8. Live Dab Viewport Rasterizer
         let live_dab_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ink-comp-live-dab-bgl"),
             entries: &[dyn_uniform_entry(
@@ -1223,52 +930,6 @@ impl CompositorPipelines {
                 std::mem::size_of::<LiveDabUniforms>(),
             )],
         });
-        let live_dab_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("ink-comp-live-dab-shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(LIVE_DAB_VIEWPORT_WGSL)),
-        });
-        let live_dab_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("ink-comp-live-dab-pl"),
-            bind_group_layouts: &[Some(&live_dab_bgl)],
-            immediate_size: 0,
-        });
-        let dab_inst_layout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<DabInstance>() as wgpu::BufferAddress,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &[
-                wgpu::VertexAttribute { offset: 0, shader_location: 0, format: wgpu::VertexFormat::Float32x2 },
-                wgpu::VertexAttribute { offset: 8, shader_location: 1, format: wgpu::VertexFormat::Float32 },
-                wgpu::VertexAttribute { offset: 12, shader_location: 2, format: wgpu::VertexFormat::Float32 },
-                wgpu::VertexAttribute { offset: 16, shader_location: 3, format: wgpu::VertexFormat::Float32x4 },
-            ],
-        };
-        let live_dab_paint = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("ink-comp-live-dab-paint"),
-            layout: Some(&live_dab_pl),
-            vertex: wgpu::VertexState {
-                module: &live_dab_shader,
-                entry_point: Some("vs_main"),
-                buffers: &[Some(dab_inst_layout)],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &live_dab_shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba16Float,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-
-        // 8b. Phase 4 Sparse GPU Stroke Tile Projector
         let sparse_stroke_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ink-comp-sparse-stroke-bgl"),
             entries: &[
@@ -1281,73 +942,6 @@ impl CompositorPipelines {
                 sampler_entry(2),
             ],
         });
-        let sparse_stroke_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("ink-comp-sparse-stroke-shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(SPARSE_STROKE_PROJECT_WGSL)),
-        });
-        let sparse_stroke_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("ink-comp-sparse-stroke-pl"),
-            bind_group_layouts: &[Some(&sparse_stroke_bgl)],
-            immediate_size: 0,
-        });
-        let sparse_tile_layout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<SparseTileInst>() as wgpu::BufferAddress,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &[
-                wgpu::VertexAttribute {
-                    offset: 0,
-                    shader_location: 0,
-                    format: wgpu::VertexFormat::Float32x2,
-                },
-                wgpu::VertexAttribute {
-                    offset: 8,
-                    shader_location: 1,
-                    format: wgpu::VertexFormat::Float32,
-                },
-                wgpu::VertexAttribute {
-                    offset: 12,
-                    shader_location: 2,
-                    format: wgpu::VertexFormat::Float32,
-                },
-                wgpu::VertexAttribute {
-                    offset: 16,
-                    shader_location: 3,
-                    format: wgpu::VertexFormat::Sint32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 32,
-                    shader_location: 4,
-                    format: wgpu::VertexFormat::Sint32x4,
-                },
-            ],
-        };
-        let sparse_stroke_project = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("ink-comp-sparse-stroke-project"),
-            layout: Some(&sparse_stroke_pl),
-            vertex: wgpu::VertexState {
-                module: &sparse_stroke_shader,
-                entry_point: Some("vs_main"),
-                buffers: &[Some(sparse_tile_layout)],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &sparse_stroke_shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba16Float,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-
-        // 8c. GPU Viewport-Resolution Sparse R8Unorm Layer Mask Projector
         let sparse_mask_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ink-comp-sparse-mask-bgl"),
             entries: &[
@@ -1359,73 +953,6 @@ impl CompositorPipelines {
                 tex_array_entry(1, false),
             ],
         });
-        let sparse_mask_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("ink-comp-sparse-mask-shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(SPARSE_MASK_PROJECT_WGSL)),
-        });
-        let sparse_mask_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("ink-comp-sparse-mask-pl"),
-            bind_group_layouts: &[Some(&sparse_mask_bgl)],
-            immediate_size: 0,
-        });
-        let sparse_mask_tile_layout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<SparseTileInst>() as wgpu::BufferAddress,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &[
-                wgpu::VertexAttribute {
-                    offset: 0,
-                    shader_location: 0,
-                    format: wgpu::VertexFormat::Float32x2,
-                },
-                wgpu::VertexAttribute {
-                    offset: 8,
-                    shader_location: 1,
-                    format: wgpu::VertexFormat::Float32,
-                },
-                wgpu::VertexAttribute {
-                    offset: 12,
-                    shader_location: 2,
-                    format: wgpu::VertexFormat::Float32,
-                },
-                wgpu::VertexAttribute {
-                    offset: 16,
-                    shader_location: 3,
-                    format: wgpu::VertexFormat::Sint32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 32,
-                    shader_location: 4,
-                    format: wgpu::VertexFormat::Sint32x4,
-                },
-            ],
-        };
-        let sparse_mask_project = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("ink-comp-sparse-mask-project"),
-            layout: Some(&sparse_mask_pl),
-            vertex: wgpu::VertexState {
-                module: &sparse_mask_shader,
-                entry_point: Some("vs_main"),
-                buffers: &[Some(sparse_mask_tile_layout)],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &sparse_mask_shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::R8Unorm,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::RED,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-
-        // 9. Live Stroke In-Stack Merge Pipeline
         let live_merge_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ink-comp-live-merge-bgl"),
             entries: &[
@@ -1441,26 +968,6 @@ impl CompositorPipelines {
                 tex_2d_entry(5, false),
             ],
         });
-        let live_merge_wgsl = build_live_stroke_merge_wgsl();
-        let live_merge_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("ink-comp-live-merge-shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Owned(live_merge_wgsl)),
-        });
-        let live_merge_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("ink-comp-live-merge-pl"),
-            bind_group_layouts: &[Some(&live_merge_bgl)],
-            immediate_size: 0,
-        });
-        let live_stroke_merge = make_fullscreen_pipeline(
-            device,
-            "ink-comp-live-stroke-merge",
-            &live_merge_pl,
-            &live_merge_shader,
-            wgpu::TextureFormat::Rgba16Float,
-            Some(wgpu::BlendState::REPLACE),
-        );
-
-        // 9b. Phase 5 Live Impasto Heightfield Projection & Directional Relief Lighting
         let impasto_proj_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ink-comp-impasto-proj-bgl"),
             entries: &[
@@ -1473,47 +980,911 @@ impl CompositorPipelines {
                 tex_array_entry(2, false),
             ],
         });
-        let impasto_proj_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("ink-comp-impasto-proj-pl"),
-            bind_group_layouts: &[Some(&impasto_proj_bgl)],
-            immediate_size: 0,
+        let impasto_light_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ink-comp-impasto-light-bgl"),
+            entries: &[
+                dyn_uniform_entry(
+                    0,
+                    wgpu::ShaderStages::FRAGMENT,
+                    std::mem::size_of::<ImpastoLightUniforms>(),
+                ),
+                tex_2d_entry(1, false),
+                tex_2d_entry(2, true),
+                sampler_entry(3),
+            ],
         });
-        let impasto_proj_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("ink-comp-impasto-proj-shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(IMPASTO_HEIGHT_PROJECT_WGSL)),
-        });
-        let impasto_tile_layout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<ImpastoTileInst>() as wgpu::BufferAddress,
+
+        // Compile ONLY the 4 tiny first-frame presentation shaders in parallel across CPU cores!
+        // (`layer_tile_normal` + `blit_normal` handle Normal-blend layers/blits with zero 28-blend
+        // shader bloat; full 28-blend-mode/screentone/atop and secondary shaders compile lazily on
+        // first use or off-thread during post-startup background prewarm.)
+        let (
+            (clear_rect, (layer_tile_bgl, layer_tile_normal)),
+            ((blit_bgl, blit_normal), (present_bgl, present_surface)),
+        ) = rayon::join(
+            || {
+                rayon::join(
+                    || {
+                        // 1. Clear Rect (scissored transparent clear)
+                        let clear_shader =
+                            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                                label: Some("ink-comp-clear-shader"),
+                                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(CLEAR_SURFACE_WGSL)),
+                            });
+                        let clear_pl =
+                            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                                label: Some("ink-comp-clear-pl"),
+                                bind_group_layouts: &[],
+                                immediate_size: 0,
+                            });
+                        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                            label: Some("ink-comp-clear-pipeline"),
+                            layout: Some(&clear_pl),
+                            vertex: wgpu::VertexState {
+                                module: &clear_shader,
+                                entry_point: Some("vs_main"),
+                                buffers: &[],
+                                compilation_options: Default::default(),
+                            },
+                            fragment: Some(wgpu::FragmentState {
+                                module: &clear_shader,
+                                entry_point: Some("fs_main"),
+                                targets: &[Some(wgpu::ColorTargetState {
+                                    format: wgpu::TextureFormat::Rgba16Float,
+                                    blend: Some(wgpu::BlendState::REPLACE),
+                                    write_mask: wgpu::ColorWrites::ALL,
+                                })],
+                                compilation_options: Default::default(),
+                            }),
+                            primitive: wgpu::PrimitiveState::default(),
+                            depth_stencil: None,
+                            multisample: wgpu::MultisampleState::default(),
+                            multiview_mask: None,
+                            cache: None,
+                        })
+                    },
+                    || {
+                        // 2. Instanced Layer Tile Pipeline
+                        let layer_tile_bgl =
+                            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                                label: Some("ink-comp-layer-tile-bgl"),
+                                entries: &[
+                                    dyn_uniform_entry(
+                                        0,
+                                        wgpu::ShaderStages::VERTEX_FRAGMENT,
+                                        std::mem::size_of::<LayerTileUniforms>(),
+                                    ),
+                                    tex_array_entry(1, false),
+                                    tex_array_entry(2, false),
+                                    tex_2d_entry(3, false),
+                                    tex_2d_entry(4, false),
+                                    tex_2d_entry(5, true),
+                                    sampler_entry(6),
+                                ],
+                            });
+                        let layer_tile_normal_wgsl = build_layer_tile_normal_shader_wgsl();
+                        let layer_tile_normal_shader =
+                            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                                label: Some("ink-comp-layer-tile-normal-shader"),
+                                source: wgpu::ShaderSource::Wgsl(Cow::Owned(layer_tile_normal_wgsl)),
+                            });
+                        let layer_tile_pl =
+                            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                                label: Some("ink-comp-layer-tile-pl"),
+                                bind_group_layouts: &[Some(&layer_tile_bgl)],
+                                immediate_size: 0,
+                            });
+                        let tile_instance_layout = Self::tile_instance_vertex_layout();
+                        let layer_tile_normal =
+                            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                                label: Some("ink-comp-layer-tile-normal-pipeline"),
+                                layout: Some(&layer_tile_pl),
+                                vertex: wgpu::VertexState {
+                                    module: &layer_tile_normal_shader,
+                                    entry_point: Some("vs_main"),
+                                    buffers: &[Some(tile_instance_layout)],
+                                    compilation_options: Default::default(),
+                                },
+                                fragment: Some(wgpu::FragmentState {
+                                    module: &layer_tile_normal_shader,
+                                    entry_point: Some("fs_main"),
+                                    targets: &[Some(wgpu::ColorTargetState {
+                                        format: wgpu::TextureFormat::Rgba16Float,
+                                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                                        write_mask: wgpu::ColorWrites::ALL,
+                                    })],
+                                    compilation_options: Default::default(),
+                                }),
+                                primitive: wgpu::PrimitiveState::default(),
+                                depth_stencil: None,
+                                multisample: wgpu::MultisampleState::default(),
+                                multiview_mask: None,
+                                cache: None,
+                            });
+                        (layer_tile_bgl, layer_tile_normal)
+                    },
+                )
+            },
+            || {
+                rayon::join(
+                    || {
+                        // 3. Fullscreen Blit / Folder / Cache Composite Pipelines
+                        let blit_bgl =
+                            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                                label: Some("ink-comp-blit-bgl"),
+                                entries: &[
+                                    dyn_uniform_entry(
+                                        0,
+                                        wgpu::ShaderStages::FRAGMENT,
+                                        std::mem::size_of::<BlitUniforms>(),
+                                    ),
+                                    tex_2d_entry(1, false),
+                                    tex_2d_entry(2, false),
+                                    tex_2d_entry(3, false),
+                                    tex_2d_entry(4, true),
+                                    sampler_entry(5),
+                                ],
+                            });
+                        let blit_normal_wgsl = build_blit_normal_shader_wgsl();
+                        let blit_normal_shader =
+                            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                                label: Some("ink-comp-blit-normal-shader"),
+                                source: wgpu::ShaderSource::Wgsl(Cow::Owned(blit_normal_wgsl)),
+                            });
+                        let blit_pl =
+                            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                                label: Some("ink-comp-blit-pl"),
+                                bind_group_layouts: &[Some(&blit_bgl)],
+                                immediate_size: 0,
+                            });
+                        let blit_normal = make_fullscreen_pipeline(
+                            device,
+                            "ink-comp-blit-normal",
+                            &blit_pl,
+                            &blit_normal_shader,
+                            wgpu::TextureFormat::Rgba16Float,
+                            Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        );
+                        (blit_bgl, blit_normal)
+                    },
+                    || {
+                        // 10. Viewport Presentation Pipeline (swapchain surface)
+                        let present_bgl =
+                            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                                label: Some("ink-comp-present-bgl"),
+                                entries: &[
+                                    dyn_uniform_entry(
+                                        0,
+                                        wgpu::ShaderStages::FRAGMENT,
+                                        std::mem::size_of::<ViewportPresentUniforms>(),
+                                    ),
+                                    tex_2d_entry(1, false),
+                                    tex_2d_entry(2, true),
+                                    sampler_entry(3),
+                                ],
+                            });
+                        let present_shader =
+                            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                                label: Some("ink-comp-present-shader"),
+                                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(
+                                    VIEWPORT_PRESENT_WGSL,
+                                )),
+                            });
+                        let present_pl =
+                            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                                label: Some("ink-comp-present-pl"),
+                                bind_group_layouts: &[Some(&present_bgl)],
+                                immediate_size: 0,
+                            });
+                        let present_surface = make_fullscreen_pipeline(
+                            device,
+                            "ink-comp-present-surface",
+                            &present_pl,
+                            &present_shader,
+                            surface_format,
+                            None,
+                        );
+                        (present_bgl, present_surface)
+                    },
+                )
+            },
+        );
+
+        Self {
+            linear_sampler,
+            repeat_linear_sampler,
+            clear_rect,
+            clear_rect_r16f: OnceLock::new(),
+            layer_tile_bgl,
+            layer_tile_normal,
+            layer_tile_blend: OnceLock::new(),
+            layer_tile_atop: OnceLock::new(),
+            blit_bgl,
+            blit_normal,
+            blit_blend: OnceLock::new(),
+            blit_atop: OnceLock::new(),
+            adjustment_bgl,
+            adjustment: OnceLock::new(),
+            blur_bgl,
+            separable_blur: OnceLock::new(),
+            stroke_sdf_horiz: OnceLock::new(),
+            stroke_sdf_vert: OnceLock::new(),
+            layer_styles_bgl,
+            layer_styles: OnceLock::new(),
+            frame_poly_bgl,
+            frame_poly: OnceLock::new(),
+            live_dab_bgl,
+            live_dab_paint: OnceLock::new(),
+            sparse_stroke_bgl,
+            sparse_stroke_project: OnceLock::new(),
+            sparse_mask_bgl,
+            sparse_mask_project: OnceLock::new(),
+            live_merge_bgl,
+            live_stroke_merge: OnceLock::new(),
+            impasto_proj_bgl,
+            impasto_height_project: OnceLock::new(),
+            impasto_light_bgl,
+            impasto_lighting: OnceLock::new(),
+            present_bgl,
+            present_surface,
+            present_rgba8: OnceLock::new(),
+        }
+    }
+
+    fn tile_instance_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
+        const ATTRS: &[wgpu::VertexAttribute] = &[
+            wgpu::VertexAttribute {
+                offset: 0,
+                shader_location: 0,
+                format: wgpu::VertexFormat::Float32x2,
+            },
+            wgpu::VertexAttribute {
+                offset: 8,
+                shader_location: 1,
+                format: wgpu::VertexFormat::Float32x2,
+            },
+            wgpu::VertexAttribute {
+                offset: 16,
+                shader_location: 2,
+                format: wgpu::VertexFormat::Sint32,
+            },
+            wgpu::VertexAttribute {
+                offset: 20,
+                shader_location: 3,
+                format: wgpu::VertexFormat::Sint32,
+            },
+            wgpu::VertexAttribute {
+                offset: 24,
+                shader_location: 4,
+                format: wgpu::VertexFormat::Float32,
+            },
+            wgpu::VertexAttribute {
+                offset: 28,
+                shader_location: 5,
+                format: wgpu::VertexFormat::Float32,
+            },
+            wgpu::VertexAttribute {
+                offset: 32,
+                shader_location: 6,
+                format: wgpu::VertexFormat::Sint32x4,
+            },
+            wgpu::VertexAttribute {
+                offset: 48,
+                shader_location: 7,
+                format: wgpu::VertexFormat::Sint32x4,
+            },
+            wgpu::VertexAttribute {
+                offset: 64,
+                shader_location: 8,
+                format: wgpu::VertexFormat::Sint32x4,
+            },
+            wgpu::VertexAttribute {
+                offset: 80,
+                shader_location: 9,
+                format: wgpu::VertexFormat::Sint32x4,
+            },
+        ];
+        wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<TileInstanceGpu>() as wgpu::BufferAddress,
             step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &[
-                wgpu::VertexAttribute {
+            attributes: ATTRS,
+        }
+    }
+
+    fn get_layer_tile_blend(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        self.layer_tile_blend.get_or_init(|| {
+            let layer_tile_wgsl = build_layer_tile_shader_wgsl();
+            let layer_tile_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("ink-comp-layer-tile-shader"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Owned(layer_tile_wgsl)),
+            });
+            let layer_tile_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("ink-comp-layer-tile-pl"),
+                bind_group_layouts: &[Some(&self.layer_tile_bgl)],
+                immediate_size: 0,
+            });
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("ink-comp-layer-tile-pipeline"),
+                layout: Some(&layer_tile_pl),
+                vertex: wgpu::VertexState {
+                    module: &layer_tile_shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[Some(Self::tile_instance_vertex_layout())],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &layer_tile_shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba16Float,
+                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        })
+    }
+
+    fn get_layer_tile_atop(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        self.layer_tile_atop.get_or_init(|| {
+            let layer_tile_wgsl = build_layer_tile_shader_wgsl();
+            let layer_tile_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("ink-comp-layer-tile-shader"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Owned(layer_tile_wgsl)),
+            });
+            let layer_tile_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("ink-comp-layer-tile-pl"),
+                bind_group_layouts: &[Some(&self.layer_tile_bgl)],
+                immediate_size: 0,
+            });
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("ink-comp-layer-tile-atop-pipeline"),
+                layout: Some(&layer_tile_pl),
+                vertex: wgpu::VertexState {
+                    module: &layer_tile_shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[Some(Self::tile_instance_vertex_layout())],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &layer_tile_shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba16Float,
+                        blend: Some(SOURCE_ATOP_BLEND),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        })
+    }
+
+    fn get_blit_blend(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        self.blit_blend.get_or_init(|| {
+            let blit_wgsl = build_blit_shader_wgsl();
+            let blit_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("ink-comp-blit-shader"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Owned(blit_wgsl)),
+            });
+            let blit_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("ink-comp-blit-pl"),
+                bind_group_layouts: &[Some(&self.blit_bgl)],
+                immediate_size: 0,
+            });
+            make_fullscreen_pipeline(
+                device,
+                "ink-comp-blit-blend",
+                &blit_pl,
+                &blit_shader,
+                wgpu::TextureFormat::Rgba16Float,
+                Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            )
+        })
+    }
+
+    fn get_blit_atop(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        self.blit_atop.get_or_init(|| {
+            let blit_wgsl = build_blit_shader_wgsl();
+            let blit_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("ink-comp-blit-shader"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Owned(blit_wgsl)),
+            });
+            let blit_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("ink-comp-blit-pl"),
+                bind_group_layouts: &[Some(&self.blit_bgl)],
+                immediate_size: 0,
+            });
+            make_fullscreen_pipeline(
+                device,
+                "ink-comp-blit-atop",
+                &blit_pl,
+                &blit_shader,
+                wgpu::TextureFormat::Rgba16Float,
+                Some(SOURCE_ATOP_BLEND),
+            )
+        })
+    }
+
+    fn get_clear_rect_r16f(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        self.clear_rect_r16f.get_or_init(|| {
+            let clear_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("ink-comp-clear-shader"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(CLEAR_SURFACE_WGSL)),
+            });
+            let clear_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("ink-comp-clear-pl"),
+                bind_group_layouts: &[],
+                immediate_size: 0,
+            });
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("ink-comp-clear-r16f-pipeline"),
+                layout: Some(&clear_pl),
+                vertex: wgpu::VertexState {
+                    module: &clear_shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &clear_shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::R16Float,
+                        blend: Some(wgpu::BlendState::REPLACE),
+                        write_mask: wgpu::ColorWrites::RED,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        })
+    }
+
+    fn get_adjustment(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        self.adjustment.get_or_init(|| {
+            let adjustment_wgsl = build_adjustment_shader_wgsl();
+            let adjustment_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("ink-comp-adjustment-shader"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Owned(adjustment_wgsl)),
+            });
+            let adjustment_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("ink-comp-adjustment-pl"),
+                bind_group_layouts: &[Some(&self.adjustment_bgl)],
+                immediate_size: 0,
+            });
+            make_fullscreen_pipeline(
+                device,
+                "ink-comp-adjustment",
+                &adjustment_pl,
+                &adjustment_shader,
+                wgpu::TextureFormat::Rgba16Float,
+                Some(wgpu::BlendState::REPLACE),
+            )
+        })
+    }
+
+    fn get_separable_blur(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        self.separable_blur.get_or_init(|| {
+            let blur_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("ink-comp-blur-pl"),
+                bind_group_layouts: &[Some(&self.blur_bgl)],
+                immediate_size: 0,
+            });
+            let blur_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("ink-comp-blur-shader"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(SEPARABLE_ALPHA_BLUR_WGSL)),
+            });
+            make_fullscreen_pipeline(
+                device,
+                "ink-comp-separable-blur",
+                &blur_pl,
+                &blur_shader,
+                wgpu::TextureFormat::Rgba16Float,
+                Some(wgpu::BlendState::REPLACE),
+            )
+        })
+    }
+
+    fn get_stroke_sdf_horiz(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        self.stroke_sdf_horiz.get_or_init(|| {
+            let blur_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("ink-comp-blur-pl"),
+                bind_group_layouts: &[Some(&self.blur_bgl)],
+                immediate_size: 0,
+            });
+            let stroke_sdf_h_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("ink-comp-stroke-sdf-h-shader"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(STROKE_SDF_HORIZ_WGSL)),
+            });
+            make_fullscreen_pipeline(
+                device,
+                "ink-comp-stroke-sdf-horiz",
+                &blur_pl,
+                &stroke_sdf_h_shader,
+                wgpu::TextureFormat::Rgba16Float,
+                Some(wgpu::BlendState::REPLACE),
+            )
+        })
+    }
+
+    fn get_stroke_sdf_vert(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        self.stroke_sdf_vert.get_or_init(|| {
+            let blur_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("ink-comp-blur-pl"),
+                bind_group_layouts: &[Some(&self.blur_bgl)],
+                immediate_size: 0,
+            });
+            let stroke_sdf_v_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("ink-comp-stroke-sdf-v-shader"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(STROKE_SDF_VERT_WGSL)),
+            });
+            make_fullscreen_pipeline(
+                device,
+                "ink-comp-stroke-sdf-vert",
+                &blur_pl,
+                &stroke_sdf_v_shader,
+                wgpu::TextureFormat::Rgba16Float,
+                Some(wgpu::BlendState::REPLACE),
+            )
+        })
+    }
+
+    fn get_layer_styles(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        self.layer_styles.get_or_init(|| {
+            let styles_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("ink-comp-styles-shader"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(LAYER_STYLES_COMPOSITE_WGSL)),
+            });
+            let styles_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("ink-comp-styles-pl"),
+                bind_group_layouts: &[Some(&self.layer_styles_bgl)],
+                immediate_size: 0,
+            });
+            make_fullscreen_pipeline(
+                device,
+                "ink-comp-layer-styles",
+                &styles_pl,
+                &styles_shader,
+                wgpu::TextureFormat::Rgba16Float,
+                Some(wgpu::BlendState::REPLACE),
+            )
+        })
+    }
+
+    fn get_frame_poly(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        self.frame_poly.get_or_init(|| {
+            let frame_poly_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("ink-comp-frame-poly-shader"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(FRAME_POLY_SHADER_WGSL)),
+            });
+            let frame_poly_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("ink-comp-frame-poly-pl"),
+                bind_group_layouts: &[Some(&self.frame_poly_bgl)],
+                immediate_size: 0,
+            });
+            let poly_vert_layout = wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<FramePolyVertex>() as wgpu::BufferAddress,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &[wgpu::VertexAttribute {
                     offset: 0,
                     shader_location: 0,
                     format: wgpu::VertexFormat::Float32x2,
+                }],
+            };
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("ink-comp-frame-poly"),
+                layout: Some(&frame_poly_pl),
+                vertex: wgpu::VertexState {
+                    module: &frame_poly_shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[Some(poly_vert_layout)],
+                    compilation_options: Default::default(),
                 },
-                wgpu::VertexAttribute {
-                    offset: 8,
-                    shader_location: 1,
-                    format: wgpu::VertexFormat::Float32,
+                fragment: Some(wgpu::FragmentState {
+                    module: &frame_poly_shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba16Float,
+                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        })
+    }
+
+    fn get_live_dab_paint(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        self.live_dab_paint.get_or_init(|| {
+            let live_dab_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("ink-comp-live-dab-shader"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(LIVE_DAB_VIEWPORT_WGSL)),
+            });
+            let live_dab_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("ink-comp-live-dab-pl"),
+                bind_group_layouts: &[Some(&self.live_dab_bgl)],
+                immediate_size: 0,
+            });
+            let dab_inst_layout = wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<DabInstance>() as wgpu::BufferAddress,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &[
+                    wgpu::VertexAttribute {
+                        offset: 0,
+                        shader_location: 0,
+                        format: wgpu::VertexFormat::Float32x2,
+                    },
+                    wgpu::VertexAttribute {
+                        offset: 8,
+                        shader_location: 1,
+                        format: wgpu::VertexFormat::Float32,
+                    },
+                    wgpu::VertexAttribute {
+                        offset: 12,
+                        shader_location: 2,
+                        format: wgpu::VertexFormat::Float32,
+                    },
+                    wgpu::VertexAttribute {
+                        offset: 16,
+                        shader_location: 3,
+                        format: wgpu::VertexFormat::Float32x4,
+                    },
+                ],
+            };
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("ink-comp-live-dab-paint"),
+                layout: Some(&live_dab_pl),
+                vertex: wgpu::VertexState {
+                    module: &live_dab_shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[Some(dab_inst_layout)],
+                    compilation_options: Default::default(),
                 },
-                wgpu::VertexAttribute {
-                    offset: 12,
-                    shader_location: 2,
-                    format: wgpu::VertexFormat::Sint32,
+                fragment: Some(wgpu::FragmentState {
+                    module: &live_dab_shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba16Float,
+                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        })
+    }
+
+    fn get_sparse_stroke_project(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        self.sparse_stroke_project.get_or_init(|| {
+            let sparse_stroke_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("ink-comp-sparse-stroke-shader"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(SPARSE_STROKE_PROJECT_WGSL)),
+            });
+            let sparse_stroke_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("ink-comp-sparse-stroke-pl"),
+                bind_group_layouts: &[Some(&self.sparse_stroke_bgl)],
+                immediate_size: 0,
+            });
+            let sparse_tile_layout = wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<SparseTileInst>() as wgpu::BufferAddress,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &[
+                    wgpu::VertexAttribute {
+                        offset: 0,
+                        shader_location: 0,
+                        format: wgpu::VertexFormat::Float32x2,
+                    },
+                    wgpu::VertexAttribute {
+                        offset: 8,
+                        shader_location: 1,
+                        format: wgpu::VertexFormat::Float32,
+                    },
+                    wgpu::VertexAttribute {
+                        offset: 12,
+                        shader_location: 2,
+                        format: wgpu::VertexFormat::Float32,
+                    },
+                    wgpu::VertexAttribute {
+                        offset: 16,
+                        shader_location: 3,
+                        format: wgpu::VertexFormat::Sint32x4,
+                    },
+                    wgpu::VertexAttribute {
+                        offset: 32,
+                        shader_location: 4,
+                        format: wgpu::VertexFormat::Sint32x4,
+                    },
+                ],
+            };
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("ink-comp-sparse-stroke-project"),
+                layout: Some(&sparse_stroke_pl),
+                vertex: wgpu::VertexState {
+                    module: &sparse_stroke_shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[Some(sparse_tile_layout)],
+                    compilation_options: Default::default(),
                 },
-                wgpu::VertexAttribute {
-                    offset: 16,
-                    shader_location: 3,
-                    format: wgpu::VertexFormat::Sint32x4,
+                fragment: Some(wgpu::FragmentState {
+                    module: &sparse_stroke_shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba16Float,
+                        blend: Some(wgpu::BlendState::REPLACE),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        })
+    }
+
+    fn get_sparse_mask_project(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        self.sparse_mask_project.get_or_init(|| {
+            let sparse_mask_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("ink-comp-sparse-mask-shader"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(SPARSE_MASK_PROJECT_WGSL)),
+            });
+            let sparse_mask_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("ink-comp-sparse-mask-pl"),
+                bind_group_layouts: &[Some(&self.sparse_mask_bgl)],
+                immediate_size: 0,
+            });
+            let sparse_mask_tile_layout = wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<SparseTileInst>() as wgpu::BufferAddress,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &[
+                    wgpu::VertexAttribute {
+                        offset: 0,
+                        shader_location: 0,
+                        format: wgpu::VertexFormat::Float32x2,
+                    },
+                    wgpu::VertexAttribute {
+                        offset: 8,
+                        shader_location: 1,
+                        format: wgpu::VertexFormat::Float32,
+                    },
+                    wgpu::VertexAttribute {
+                        offset: 12,
+                        shader_location: 2,
+                        format: wgpu::VertexFormat::Float32,
+                    },
+                    wgpu::VertexAttribute {
+                        offset: 16,
+                        shader_location: 3,
+                        format: wgpu::VertexFormat::Sint32x4,
+                    },
+                    wgpu::VertexAttribute {
+                        offset: 32,
+                        shader_location: 4,
+                        format: wgpu::VertexFormat::Sint32x4,
+                    },
+                ],
+            };
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("ink-comp-sparse-mask-project"),
+                layout: Some(&sparse_mask_pl),
+                vertex: wgpu::VertexState {
+                    module: &sparse_mask_shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[Some(sparse_mask_tile_layout)],
+                    compilation_options: Default::default(),
                 },
-                wgpu::VertexAttribute {
-                    offset: 32,
-                    shader_location: 4,
-                    format: wgpu::VertexFormat::Sint32x4,
-                },
-            ],
-        };
-        let impasto_height_project =
+                fragment: Some(wgpu::FragmentState {
+                    module: &sparse_mask_shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::R8Unorm,
+                        blend: Some(wgpu::BlendState::REPLACE),
+                        write_mask: wgpu::ColorWrites::RED,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        })
+    }
+
+    fn get_live_stroke_merge(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        self.live_stroke_merge.get_or_init(|| {
+            let live_merge_wgsl = build_live_stroke_merge_wgsl();
+            let live_merge_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("ink-comp-live-merge-shader"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Owned(live_merge_wgsl)),
+            });
+            let live_merge_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("ink-comp-live-merge-pl"),
+                bind_group_layouts: &[Some(&self.live_merge_bgl)],
+                immediate_size: 0,
+            });
+            make_fullscreen_pipeline(
+                device,
+                "ink-comp-live-stroke-merge",
+                &live_merge_pl,
+                &live_merge_shader,
+                wgpu::TextureFormat::Rgba16Float,
+                Some(wgpu::BlendState::REPLACE),
+            )
+        })
+    }
+
+    fn get_impasto_height_project(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        self.impasto_height_project.get_or_init(|| {
+            let impasto_proj_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("ink-comp-impasto-proj-pl"),
+                bind_group_layouts: &[Some(&self.impasto_proj_bgl)],
+                immediate_size: 0,
+            });
+            let impasto_proj_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("ink-comp-impasto-proj-shader"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(IMPASTO_HEIGHT_PROJECT_WGSL)),
+            });
+            let impasto_tile_layout = wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<ImpastoTileInst>() as wgpu::BufferAddress,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &[
+                    wgpu::VertexAttribute {
+                        offset: 0,
+                        shader_location: 0,
+                        format: wgpu::VertexFormat::Float32x2,
+                    },
+                    wgpu::VertexAttribute {
+                        offset: 8,
+                        shader_location: 1,
+                        format: wgpu::VertexFormat::Float32,
+                    },
+                    wgpu::VertexAttribute {
+                        offset: 12,
+                        shader_location: 2,
+                        format: wgpu::VertexFormat::Sint32,
+                    },
+                    wgpu::VertexAttribute {
+                        offset: 16,
+                        shader_location: 3,
+                        format: wgpu::VertexFormat::Sint32x4,
+                    },
+                    wgpu::VertexAttribute {
+                        offset: 32,
+                        shader_location: 4,
+                        format: wgpu::VertexFormat::Sint32x4,
+                    },
+                ],
+            };
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("ink-comp-impasto-height-project"),
                 layout: Some(&impasto_proj_pl),
@@ -1538,117 +1909,74 @@ impl CompositorPipelines {
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
                 cache: None,
+            })
+        })
+    }
+
+    fn get_impasto_lighting(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        self.impasto_lighting.get_or_init(|| {
+            let impasto_light_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("ink-comp-impasto-light-shader"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(IMPASTO_LIGHTING_WGSL)),
             });
+            let impasto_light_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("ink-comp-impasto-light-pl"),
+                bind_group_layouts: &[Some(&self.impasto_light_bgl)],
+                immediate_size: 0,
+            });
+            make_fullscreen_pipeline(
+                device,
+                "ink-comp-impasto-lighting",
+                &impasto_light_pl,
+                &impasto_light_shader,
+                wgpu::TextureFormat::Rgba16Float,
+                Some(wgpu::BlendState::REPLACE),
+            )
+        })
+    }
 
-        let impasto_light_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("ink-comp-impasto-light-bgl"),
-            entries: &[
-                dyn_uniform_entry(
-                    0,
-                    wgpu::ShaderStages::FRAGMENT,
-                    std::mem::size_of::<ImpastoLightUniforms>(),
-                ),
-                tex_2d_entry(1, false),
-                tex_2d_entry(2, true),
-                sampler_entry(3),
-            ],
-        });
-        let impasto_light_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("ink-comp-impasto-light-shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(IMPASTO_LIGHTING_WGSL)),
-        });
-        let impasto_light_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("ink-comp-impasto-light-pl"),
-            bind_group_layouts: &[Some(&impasto_light_bgl)],
-            immediate_size: 0,
-        });
-        let impasto_lighting = make_fullscreen_pipeline(
-            device,
-            "ink-comp-impasto-lighting",
-            &impasto_light_pl,
-            &impasto_light_shader,
-            wgpu::TextureFormat::Rgba16Float,
-            Some(wgpu::BlendState::REPLACE),
-        );
+    fn get_present_rgba8(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        self.present_rgba8.get_or_init(|| {
+            let present_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("ink-comp-present-shader"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(VIEWPORT_PRESENT_WGSL)),
+            });
+            let present_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("ink-comp-present-pl"),
+                bind_group_layouts: &[Some(&self.present_bgl)],
+                immediate_size: 0,
+            });
+            make_fullscreen_pipeline_entry(
+                device,
+                "ink-comp-present-rgba8",
+                &present_pl,
+                &present_shader,
+                "fs_export_rgba8",
+                wgpu::TextureFormat::Rgba8Unorm,
+                None,
+            )
+        })
+    }
 
-        // 10. Viewport Presentation Pipelines (swapchain + headless Rgba16Float export)
-        let present_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("ink-comp-present-bgl"),
-            entries: &[
-                dyn_uniform_entry(
-                    0,
-                    wgpu::ShaderStages::FRAGMENT,
-                    std::mem::size_of::<ViewportPresentUniforms>(),
-                ),
-                tex_2d_entry(1, false),
-                tex_2d_entry(2, true),
-                sampler_entry(3),
-            ],
-        });
-        let present_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("ink-comp-present-shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(VIEWPORT_PRESENT_WGSL)),
-        });
-        let present_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("ink-comp-present-pl"),
-            bind_group_layouts: &[Some(&present_bgl)],
-            immediate_size: 0,
-        });
-        let present_surface = make_fullscreen_pipeline(
-            device,
-            "ink-comp-present-surface",
-            &present_pl,
-            &present_shader,
-            surface_format,
-            None,
+    pub(crate) fn prewarm_interactive_pipelines(&self, device: &wgpu::Device) {
+        rayon::join(
+            || {
+                let _ = self.get_sparse_stroke_project(device);
+                let _ = self.get_live_stroke_merge(device);
+                let _ = self.get_sparse_mask_project(device);
+                let _ = self.get_layer_tile_blend(device);
+                let _ = self.get_layer_tile_atop(device);
+                let _ = self.get_present_rgba8(device);
+            },
+            || {
+                let _ = self.get_blit_blend(device);
+                let _ = self.get_blit_atop(device);
+                let _ = self.get_clear_rect_r16f(device);
+                let _ = self.get_impasto_height_project(device);
+                let _ = self.get_impasto_lighting(device);
+                let _ = self.get_adjustment(device);
+            },
         );
-        let present_rgba8 = make_fullscreen_pipeline_entry(
-            device,
-            "ink-comp-present-rgba8",
-            &present_pl,
-            &present_shader,
-            "fs_export_rgba8",
-            wgpu::TextureFormat::Rgba8Unorm,
-            None,
-        );
-
-        Self {
-            linear_sampler,
-            repeat_linear_sampler,
-            clear_rect,
-            clear_rect_r16f,
-            layer_tile_bgl,
-            layer_tile_blend,
-            layer_tile_atop,
-            blit_bgl,
-            blit_blend,
-            blit_atop,
-            adjustment_bgl,
-            adjustment,
-            blur_bgl,
-            separable_blur,
-            stroke_sdf_horiz,
-            stroke_sdf_vert,
-            layer_styles_bgl,
-            layer_styles,
-            frame_poly_bgl,
-            frame_poly,
-            live_dab_bgl,
-            live_dab_paint,
-            sparse_stroke_bgl,
-            sparse_stroke_project,
-            sparse_mask_bgl,
-            sparse_mask_project,
-            live_merge_bgl,
-            live_stroke_merge,
-            impasto_proj_bgl,
-            impasto_height_project,
-            impasto_light_bgl,
-            impasto_lighting,
-            present_bgl,
-            present_surface,
-            present_rgba8,
-        }
     }
 }
 
@@ -2054,6 +2382,60 @@ impl CanvasTextureGpuCache {
         }
     }
 
+    fn upload_mips(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        id: u64,
+        mips: &[(u32, u32, Vec<u8>)],
+    ) -> GpuCanvasTexture {
+        let (width, height, _) = mips[0];
+        let mip_count = mips.len() as u32;
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ink-canvas-surface-tex"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: mip_count,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let mut total_bytes = 0u64;
+        for (mip, (cur_w, cur_h, cur)) in mips.iter().enumerate() {
+            total_bytes = total_bytes.saturating_add((*cur_w as u64) * (*cur_h as u64) * 4);
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: mip as u32,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                cur,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(*cur_w * 4),
+                    rows_per_image: Some(*cur_h),
+                },
+                wgpu::Extent3d {
+                    width: *cur_w,
+                    height: *cur_h,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        GpuCanvasTexture {
+            id,
+            _texture: texture,
+            view,
+            vram_bytes: total_bytes,
+        }
+    }
+
     fn resolve(
         &mut self,
         device: &wgpu::Device,
@@ -2078,7 +2460,7 @@ impl CanvasTextureGpuCache {
             return (entry.0.id, &entry.0.view, [strength, scale, 0.0, 0.0]);
         }
 
-        let Some((w, h, rgba8)) = generate_builtin_paper_texture(key) else {
+        let Some(mips) = cached_builtin_paper_mip_pyramid(key) else {
             return (self.fallback.id, &self.fallback.view, [0.0, 1.0, 0.0, 0.0]);
         };
 
@@ -2099,7 +2481,7 @@ impl CanvasTextureGpuCache {
         self.next_id = self.next_id.wrapping_add(1).max(1);
         self.lru_clock = self.lru_clock.wrapping_add(1);
         let tick = self.lru_clock;
-        let gpu = Self::upload_mipmapped(device, queue, id, w, h, &rgba8);
+        let gpu = Self::upload_mips(device, queue, id, &mips);
         self.entries.insert(key.to_string(), (gpu, tick));
         let entry = self.entries.get(key).unwrap();
         (entry.0.id, &entry.0.view, [strength, scale, 0.0, 0.0])
@@ -2160,7 +2542,7 @@ impl ViewportBindGroupCache {
 
 /// Complete native `wgpu` + WGSL Layer Compositor.
 pub struct WgpuCompositor {
-    pipelines: CompositorPipelines,
+    pipelines: Arc<CompositorPipelines>,
     arenas: FrameArenas,
     targets: CompositorTargets,
     bg_cache: ViewportBindGroupCache,
@@ -2190,7 +2572,17 @@ impl WgpuCompositor {
         width: u32,
         height: u32,
     ) -> Self {
-        let pipelines = CompositorPipelines::new(device, surface_format);
+        let pipelines = Arc::new(CompositorPipelines::new(device, surface_format));
+        Self::new_with_pipelines(device, queue, pipelines, width, height)
+    }
+
+    pub(crate) fn new_with_pipelines(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pipelines: Arc<CompositorPipelines>,
+        width: u32,
+        height: u32,
+    ) -> Self {
         let arenas = FrameArenas::new(device);
         let targets = CompositorTargets::new(device, queue, width.max(1), height.max(1));
         Self {
@@ -2213,6 +2605,10 @@ impl WgpuCompositor {
             last_final_scene_sig: None,
             last_composite_scissor: None,
         }
+    }
+
+    pub(crate) fn pipelines_arc(&self) -> Arc<CompositorPipelines> {
+        Arc::clone(&self.pipelines)
     }
 
     pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
@@ -4531,7 +4927,7 @@ fn ensure_gpu_viewport_mask_projected(
         occlusion_query_set: None,
         multiview_mask: None,
     });
-    pass.set_pipeline(&pipelines.sparse_mask_project);
+    pass.set_pipeline(pipelines.get_sparse_mask_project(device));
     pass.set_bind_group(0, bg, &[u_off]);
     pass.set_vertex_buffer(0, arenas.tile_inst_buf.slice(i_start..i_end));
     pass.draw(0..6, 0..insts.len() as u32);
@@ -4735,6 +5131,7 @@ fn prepare_layer_gpu_resources(
         }
     } else {
         // Reuse cached single-pass O(N_tiles) LOD summary instead of rescanning tiles & probing 64x!
+        let mono_thresh = layer_mono_mipmap_threshold(layer, view.color_mode);
         let summary = arenas.get_or_build_lod_summary(
             doc_key,
             layer_key,
@@ -4742,6 +5139,7 @@ fn prepare_layer_gpu_resources(
             view.lod,
             doc.dimensions.width,
             doc.dimensions.height,
+            mono_thresh,
         );
         let mut visible_non_solid: Vec<TileCoord> = Vec::new();
         let mut visible_solids: Vec<[u16; 4]> = Vec::new();
@@ -4768,7 +5166,7 @@ fn prepare_layer_gpu_resources(
         if (1..=3).contains(&view.lod) && !visible_non_solid.is_empty() {
             let mut batch_lods: [Vec<TileCoord>; 3] = [Vec::new(), Vec::new(), Vec::new()];
             batch_lods[(view.lod - 1) as usize] = visible_non_solid.clone();
-            regenerate_grid_lods_batched(
+            regenerate_grid_lods_batched_with_mono(
                 device,
                 queue,
                 tile_pool,
@@ -4779,6 +5177,7 @@ fn prepare_layer_gpu_resources(
                 doc.dimensions.height,
                 &batch_lods,
                 false,
+                mono_thresh,
                 scratch,
             );
         }
@@ -4800,6 +5199,7 @@ fn prepare_layer_gpu_resources(
                     doc.dimensions.height,
                     view.lod,
                     pcoord,
+                    mono_thresh,
                     scratch,
                 )
             }) {
@@ -4847,9 +5247,10 @@ fn ensure_lod_tile_recursive(
     doc_h: u32,
     lod: u8,
     coord: TileCoord,
+    mono_thresh: Option<u8>,
     scratch: Option<&dyn ScratchBackend>,
 ) -> Option<u32> {
-    ensure_grid_lod_tile_recursive(
+    ensure_grid_lod_tile_recursive_with_mono(
         device,
         queue,
         tile_pool,
@@ -4860,6 +5261,7 @@ fn ensure_lod_tile_recursive(
         doc_h,
         lod,
         coord,
+        mono_thresh,
         scratch,
     )
 }
@@ -5704,7 +6106,7 @@ fn draw_frame_polygons(
     });
     pass.set_viewport(0.0, 0.0, ctx.view.viewport_w as f32, ctx.view.viewport_h as f32, 0.0, 1.0);
     pass.set_scissor_rect(scissor.x, scissor.y, scissor.width, scissor.height);
-    pass.set_pipeline(&ctx.pipelines.frame_poly);
+    pass.set_pipeline(ctx.pipelines.get_frame_poly(ctx.device));
     pass.set_bind_group(0, bg, &[u_off]);
     pass.set_vertex_buffer(0, ctx.arenas.poly_vert_buf.slice(v_start..v_end));
     pass.draw(0..verts.len() as u32, 0..1);
@@ -5863,7 +6265,7 @@ fn render_adjustment_layer(
     });
     pass.set_viewport(0.0, 0.0, ctx.view.viewport_w as f32, ctx.view.viewport_h as f32, 0.0, 1.0);
     pass.set_scissor_rect(scissor.x, scissor.y, scissor.width, scissor.height);
-    pass.set_pipeline(&ctx.pipelines.adjustment);
+    pass.set_pipeline(ctx.pipelines.get_adjustment(ctx.device));
     pass.set_bind_group(0, bg, &[u_off]);
     pass.draw(0..3, 0..1);
 }
@@ -6109,7 +6511,7 @@ fn run_style_prepasses(
                 ctx.device,
                 ctx.queue,
                 ctx.pipelines,
-                &ctx.pipelines.separable_blur,
+                ctx.pipelines.get_separable_blur(ctx.device),
                 ctx.arenas,
                 ctx.targets,
                 ctx.bg_cache.as_deref_mut(),
@@ -6125,7 +6527,7 @@ fn run_style_prepasses(
                 ctx.device,
                 ctx.queue,
                 ctx.pipelines,
-                &ctx.pipelines.separable_blur,
+                ctx.pipelines.get_separable_blur(ctx.device),
                 ctx.arenas,
                 ctx.targets,
                 ctx.bg_cache.as_deref_mut(),
@@ -6149,7 +6551,7 @@ fn run_style_prepasses(
                 ctx.device,
                 ctx.queue,
                 ctx.pipelines,
-                &ctx.pipelines.separable_blur,
+                ctx.pipelines.get_separable_blur(ctx.device),
                 ctx.arenas,
                 ctx.targets,
                 ctx.bg_cache.as_deref_mut(),
@@ -6165,7 +6567,7 @@ fn run_style_prepasses(
                 ctx.device,
                 ctx.queue,
                 ctx.pipelines,
-                &ctx.pipelines.separable_blur,
+                ctx.pipelines.get_separable_blur(ctx.device),
                 ctx.arenas,
                 ctx.targets,
                 ctx.bg_cache.as_deref_mut(),
@@ -6193,7 +6595,7 @@ fn run_style_prepasses(
                 ctx.device,
                 ctx.queue,
                 ctx.pipelines,
-                &ctx.pipelines.stroke_sdf_horiz,
+                ctx.pipelines.get_stroke_sdf_horiz(ctx.device),
                 ctx.arenas,
                 ctx.targets,
                 ctx.bg_cache.as_deref_mut(),
@@ -6209,7 +6611,7 @@ fn run_style_prepasses(
                 ctx.device,
                 ctx.queue,
                 ctx.pipelines,
-                &ctx.pipelines.stroke_sdf_vert,
+                ctx.pipelines.get_stroke_sdf_vert(ctx.device),
                 ctx.arenas,
                 ctx.targets,
                 ctx.bg_cache.as_deref_mut(),
@@ -6509,7 +6911,7 @@ fn run_layer_styles_composite(
         pass.set_pipeline(&pipelines.clear_rect);
         pass.draw(0..3, 0..1);
     }
-    pass.set_pipeline(&pipelines.layer_styles);
+    pass.set_pipeline(pipelines.get_layer_styles(device));
     pass.set_bind_group(0, bg, &[u_off]);
     pass.draw(0..3, 0..1);
 }
@@ -6558,13 +6960,22 @@ fn compute_styled_layer_sig(layer: &LayerNode, view: &FrameRenderView) -> u64 {
 // ============================================================================
 
 /// Unified nearest-neighbor filter criterion shared identically across committed direct tiles,
-/// active-layer raw base tiles, and live sparse stroke projection so strokes NEVER snap from
-/// blurry to crisp on pen-up at >= 400% zoom, Monochrome, or Screentone layers.
+/// active-layer raw base tiles, sparse masks, and live sparse stroke projection so strokes NEVER
+/// snap from blurry to crisp on pen-up.
+///
+/// Below 100% zoom (or when physical scale `zoom * dpr < 1.0`), monochrome and screentone layers
+/// use smooth pre-binarized area-averaged filtering instead of point sampling so thin 1-bit ink
+/// lines and tonal boundaries do not pixelate, break, or shimmer when zoomed out. At >= 100% zoom
+/// (and 1:1 exports via `force_nearest`), monochrome/screentone stay crisp 1-bit nearest-neighbor.
 #[inline]
 fn layer_uses_nearest(layer: &LayerNode, view: &FrameRenderView) -> bool {
     let (expr_mode, _, _, _) = resolve_expression_params(layer, view.color_mode);
     let tone_enabled = layer.meta.tone_enabled.unwrap_or(false);
-    view.force_nearest || view.camera.zoom >= 4.0 || expr_mode == 2 || tone_enabled
+    let crisp_1bit_zoom =
+        view.camera.zoom >= 0.99 && (view.camera.zoom * view.dpr) >= 0.99;
+    view.force_nearest
+        || view.camera.zoom >= 4.0
+        || (crisp_1bit_zoom && (expr_mode == 2 || tone_enabled))
 }
 
 /// Renders a layer's RAW tiles into `ActiveBase` with NO expression/tone/tint/mask/opacity
@@ -6591,7 +7002,14 @@ fn render_layer_raw_tiles(
         return;
     }
 
-    let use_nearest = u32::from(layer_uses_nearest(layer, ctx.view));
+    let (expr_mode, mono_thresh, _, _) = resolve_expression_params(layer, ctx.view.color_mode);
+    let use_nearest_bool = layer_uses_nearest(layer, ctx.view);
+    let use_nearest = u32::from(use_nearest_bool);
+    // When zoomed out on a monochrome layer, pre-binarize source texels into black/white/transparent
+    // BEFORE bilinear/supersampled filtering (keeping both black & white so `LIVE_STROKE_MERGE_WGSL`
+    // can merge live ink smoothly and then apply `mono_express_black` / `mono_express_white`).
+    let raw_expr_mode = if expr_mode == 2 && !use_nearest_bool { 2 } else { 0 };
+    let is_lod0 = if ctx.view.lod == 0 { 1.0 } else { 0.0 };
     let uniforms = LayerTileUniforms {
         viewport_size_phys: [ctx.view.viewport_w as f32, ctx.view.viewport_h as f32],
         doc_size: [ctx.view.dimensions.width as f32, ctx.view.dimensions.height as f32],
@@ -6602,11 +7020,11 @@ fn render_layer_raw_tiles(
         dpr: ctx.view.dpr,
         layer_opacity: 1.0,
         flags0: [0, 0, 0, 0],
-        expr_flags: [0, 1, 1, 0],
+        expr_flags: [raw_expr_mode, 1, 1, 0],
         tone_flags: [0, 0, 1, use_nearest],
         tone_params: [60.0, 0.0, ctx.view.dimensions.dpi.max(72) as f32, 0.4],
-        layer_color_and_mono: [0.0, 0.0, 0.0, 0.5],
-        layer_sub_color: [1.0, 1.0, 1.0, 0.0],
+        layer_color_and_mono: [0.0, 0.0, 0.0, mono_thresh],
+        layer_sub_color: [1.0, 1.0, 1.0, is_lod0],
     };
 
     if !instances.is_empty() {
@@ -7068,12 +7486,8 @@ fn render_raster_layer_tiles_direct(
         ToneDensityType::Specified => 0u32,
         ToneDensityType::Image => 1u32,
     };
-    let use_nearest = u32::from(
-        ctx.view.force_nearest
-            || ctx.view.camera.zoom >= 4.0
-            || expr_mode == 2
-            || tone_enabled,
-    );
+    let use_nearest = u32::from(layer_uses_nearest(layer, ctx.view));
+    let is_lod0 = if ctx.view.lod == 0 { 1.0 } else { 0.0 };
 
     let clip_mode = if source_atop {
         2u32
@@ -7115,7 +7529,7 @@ fn render_raster_layer_tiles_direct(
             (layer.meta.tone_density.unwrap_or(40.0) / 100.0).clamp(0.0, 1.0),
         ],
         layer_color_and_mono: [main_rgb[0], main_rgb[1], main_rgb[2], mono_thresh],
-        layer_sub_color: [sub_rgb[0], sub_rgb[1], sub_rgb[2], 0.0],
+        layer_sub_color: [sub_rgb[0], sub_rgb[1], sub_rgb[2], is_lod0],
     };
 
     let backdrop_view = if needs_backdrop {
@@ -7466,6 +7880,7 @@ fn render_missing_tile_chunks(
                 chunk_entries.push((coord, atlas_slice, mask_slice));
             }
         } else {
+            let mono_thresh = layer_mono_mipmap_threshold(layer, ctx.view.color_mode);
             let chunk_solids: Vec<(TileCoord, Option<[u16; 4]>)> = {
                 let summary = ctx.arenas.get_or_build_lod_summary(
                     doc_key,
@@ -7474,6 +7889,7 @@ fn render_missing_tile_chunks(
                     ctx.view.lod,
                     ctx.doc.dimensions.width,
                     ctx.doc.dimensions.height,
+                    mono_thresh,
                 );
                 chunk
                     .iter()
@@ -7505,6 +7921,7 @@ fn render_missing_tile_chunks(
                             ctx.doc.dimensions.height,
                             ctx.view.lod,
                             pcoord,
+                            mono_thresh,
                             ctx.scratch,
                         )
                     }) else {
@@ -7616,6 +8033,7 @@ fn render_missing_tile_chunks(
                 });
             }
         } else {
+            let mono_thresh = layer_mono_mipmap_threshold(layer, ctx.view.color_mode);
             let summary = ctx.arenas.get_or_build_lod_summary(
                 doc_key,
                 layer_key,
@@ -7623,6 +8041,7 @@ fn render_missing_tile_chunks(
                 ctx.view.lod,
                 ctx.doc.dimensions.width,
                 ctx.doc.dimensions.height,
+                mono_thresh,
             );
             let mut lookup_neighbor = |tx: i32, ty: i32| -> i32 {
                 if tx < 0 || ty < 0 || tx > max_doc_tx || ty > max_doc_ty {
@@ -7875,11 +8294,16 @@ fn draw_layer_tile_instances_with_atlas(
         1.0,
     );
     pass.set_scissor_rect(scissor.x, scissor.y, scissor.width, scissor.height);
-    pass.set_pipeline(if source_atop {
-        &pipelines.layer_tile_atop
+    let needs_full_shader = uniforms.tone_flags[0] != 0
+        || (uniforms.flags0[1] != 0 && uniforms.flags0[0] != 0 && uniforms.flags0[0] != 12);
+    let layer_tile_pipe = if source_atop {
+        pipelines.get_layer_tile_atop(device)
+    } else if needs_full_shader {
+        pipelines.get_layer_tile_blend(device)
     } else {
-        &pipelines.layer_tile_blend
-    });
+        &pipelines.layer_tile_normal
+    };
+    pass.set_pipeline(layer_tile_pipe);
     pass.set_bind_group(0, bg, &[u_off]);
     pass.set_vertex_buffer(0, arenas.tile_inst_buf.slice(i_start..i_end));
     pass.draw(0..6, 0..instances.len() as u32);
@@ -8064,6 +8488,7 @@ fn collect_visible_tile_instances(
         arenas.scratch_visible_entries = visible_entries;
     } else {
         // O(1) lookup via cached LOD parent summary (zero tile scans & zero 64x neighbor probes!)
+        let mono_thresh = layer_mono_mipmap_threshold(layer, view.color_mode);
         let summary = arenas.get_or_build_lod_summary(
             doc_key,
             layer_key,
@@ -8071,6 +8496,7 @@ fn collect_visible_tile_instances(
             view.lod,
             doc.dimensions.width,
             doc.dimensions.height,
+            mono_thresh,
         );
         for (&pcoord, &solid_opt) in &summary.parents {
             if pcoord.tx < min_tx
@@ -8432,11 +8858,16 @@ fn blit_view_onto_inner(
     });
     pass.set_viewport(0.0, 0.0, view.viewport_w as f32, view.viewport_h as f32, 0.0, 1.0);
     pass.set_scissor_rect(scissor.x, scissor.y, scissor.width, scissor.height);
-    pass.set_pipeline(if source_atop {
-        &pipelines.blit_atop
+    let needs_full_blit =
+        uniforms.flags[1] != 0 && uniforms.flags[0] != 0 && uniforms.flags[0] != 12;
+    let blit_pipe = if source_atop {
+        pipelines.get_blit_atop(device)
+    } else if needs_full_blit {
+        pipelines.get_blit_blend(device)
     } else {
-        &pipelines.blit_blend
-    });
+        &pipelines.blit_normal
+    };
+    pass.set_pipeline(blit_pipe);
     pass.set_bind_group(0, bg, &[u_off]);
     pass.draw(0..3, 0..1);
 }
@@ -8684,7 +9115,7 @@ fn project_sparse_stroke_tiles_into_surface(
     });
     pass.set_viewport(0.0, 0.0, view.viewport_w as f32, view.viewport_h as f32, 0.0, 1.0);
     pass.set_scissor_rect(scissor.x, scissor.y, scissor.width, scissor.height);
-    pass.set_pipeline(&pipelines.sparse_stroke_project);
+    pass.set_pipeline(pipelines.get_sparse_stroke_project(device));
     pass.set_bind_group(0, bg, &[u_off]);
     pass.set_vertex_buffer(0, arenas.tile_inst_buf.slice(v_start..v_end));
     pass.draw(0..6, 0..insts.len() as u32);
@@ -8769,7 +9200,7 @@ fn stamp_live_dabs_into_surface(
     });
     pass.set_viewport(0.0, 0.0, view.viewport_w as f32, view.viewport_h as f32, 0.0, 1.0);
     pass.set_scissor_rect(scissor.x, scissor.y, scissor.width, scissor.height);
-    pass.set_pipeline(&pipelines.live_dab_paint);
+    pass.set_pipeline(pipelines.get_live_dab_paint(device));
     pass.set_bind_group(0, bg, &[u_off]);
     pass.set_vertex_buffer(0, arenas.dab_inst_buf.slice(d_start..d_end));
     pass.draw(0..6, 0..dabs.len() as u32);
@@ -8978,7 +9409,7 @@ fn merge_live_stroke_layer(
     });
     pass.set_viewport(0.0, 0.0, view.viewport_w as f32, view.viewport_h as f32, 0.0, 1.0);
     pass.set_scissor_rect(scissor.x, scissor.y, scissor.width, scissor.height);
-    pass.set_pipeline(&pipelines.live_stroke_merge);
+    pass.set_pipeline(pipelines.get_live_stroke_merge(device));
     pass.set_bind_group(0, bg, &[u_off]);
     pass.draw(0..3, 0..1);
 }
@@ -9216,11 +9647,11 @@ fn project_impasto_height_tiles(
         proj_scissor.width,
         proj_scissor.height,
     );
-    pass.set_pipeline(&pipelines.clear_rect_r16f);
+    pass.set_pipeline(pipelines.get_clear_rect_r16f(device));
     pass.draw(0..3, 0..1);
 
     if let (Some((u_off, (start, end))), Some(bg)) = (draw_payload, bg_opt) {
-        pass.set_pipeline(&pipelines.impasto_height_project);
+        pass.set_pipeline(pipelines.get_impasto_height_project(device));
         pass.set_bind_group(0, bg, &[u_off]);
         pass.set_vertex_buffer(0, arenas.tile_inst_buf.slice(start..end));
         pass.draw(0..6, 0..insts.len() as u32);
@@ -9327,7 +9758,7 @@ fn run_impasto_lighting_pass(
     });
     pass.set_viewport(0.0, 0.0, view.viewport_w as f32, view.viewport_h as f32, 0.0, 1.0);
     pass.set_scissor_rect(scissor.x, scissor.y, scissor.width, scissor.height);
-    pass.set_pipeline(&pipelines.impasto_lighting);
+    pass.set_pipeline(pipelines.get_impasto_lighting(device));
     pass.set_bind_group(0, bg, &[u_off]);
     pass.draw(0..3, 0..1);
 }
@@ -9336,7 +9767,6 @@ fn run_impasto_lighting_pass(
 // Viewport Presentation Pass & Headless Rgba16Float -> Dithered RGBA8 Readback
 // ============================================================================
 
-#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 fn present_scene_to_view(
     device: &wgpu::Device,
@@ -9433,7 +9863,7 @@ fn present_scene_to_view(
     };
 
     let pipeline = if target_is_export_rgba8 {
-        &pipelines.present_rgba8
+        pipelines.get_present_rgba8(device)
     } else {
         &pipelines.present_surface
     };

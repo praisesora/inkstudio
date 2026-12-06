@@ -519,7 +519,15 @@ export const PerformanceSettingsTab: React.FC<PerformanceSettingsTabProps> = ({
               <button
                 key={opt.id}
                 type="button"
-                onClick={() => patchManual({ renderBackend: opt.id })}
+                onClick={() => {
+                  if (isDesktopTauri && opt.id === 'canvas2d') {
+                    patchManual({ renderBackend: opt.id, desktopGraphicsApi: 'warp' });
+                  } else if (isDesktopTauri && settings.desktopGraphicsApi === 'warp') {
+                    patchManual({ renderBackend: opt.id, desktopGraphicsApi: 'auto' });
+                  } else {
+                    patchManual({ renderBackend: opt.id });
+                  }
+                }}
                 className={`py-1.5 px-2 rounded-ui-sm text-[11px] transition-colors cursor-pointer border ${
                   selected
                     ? 'bg-ui-control-active text-ui-primary font-medium border-ui-accent-border'

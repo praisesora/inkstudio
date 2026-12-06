@@ -538,6 +538,7 @@ pub fn promote_pressure_ceiling(current_max: u32, raw_pressure: u32) -> u32 {
 
 /// Resolves Windows Ink pressure without injecting a `0.006 -> 0.5` discontinuity when
 /// `PEN_MASK_PRESSURE` is omitted (e.g. non-pressure stylus or mid-stroke masked packet).
+#[cfg(test)]
 #[inline]
 pub fn resolve_ink_pressure(
     has_pressure_mask: bool,

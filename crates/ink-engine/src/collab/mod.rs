@@ -692,8 +692,9 @@ struct PeerStrokeDraft {
     tile_slots: HashMap<TileCoord, u32>,
 }
 
-/// Manages sparse GPU draft tiles for all live remote peers' in-progress strokes on DX12!
-pub struct RemotePeerDraftManager {
+/// Lazily-initialized DX12 GPU atlas & pipelines for live remote peers' draft strokes
+/// (zero 64 MB VRAM allocation & zero shader compilation for offline/solo sessions!).
+struct RemoteDraftGpu {
     atlas_tex: wgpu::Texture,
     atlas_view: wgpu::TextureView,
     slice_views: Vec<wgpu::TextureView>,
@@ -717,12 +718,25 @@ pub struct RemotePeerDraftManager {
     proj_inst_cap: usize,
     uniform_slot_align: u32,
     sampler: wgpu::Sampler,
+}
 
+/// Manages sparse GPU draft tiles for all live remote peers' in-progress strokes on DX12!
+pub struct RemotePeerDraftManager {
+    surface_format: wgpu::TextureFormat,
+    gpu: Option<RemoteDraftGpu>,
     sessions: HashMap<(String, String), PeerStrokeDraft>,
 }
 
 impl RemotePeerDraftManager {
-    pub fn new(device: &wgpu::Device, surface_format: wgpu::TextureFormat) -> Self {
+    pub fn new(_device: &wgpu::Device, surface_format: wgpu::TextureFormat) -> Self {
+        Self {
+            surface_format,
+            gpu: None,
+            sessions: HashMap::new(),
+        }
+    }
+
+    fn init_gpu(device: &wgpu::Device, surface_format: wgpu::TextureFormat) -> RemoteDraftGpu {
         let capacity = 128u32.min(device.limits().max_texture_array_layers.max(16));
         let atlas_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("ink-collab-remote-draft-atlas"),
@@ -995,7 +1009,7 @@ impl RemotePeerDraftManager {
             ],
         });
 
-        Self {
+        RemoteDraftGpu {
             atlas_tex,
             atlas_view,
             slice_views,
@@ -1017,7 +1031,6 @@ impl RemotePeerDraftManager {
             proj_inst_cap,
             uniform_slot_align,
             sampler,
-            sessions: HashMap::new(),
         }
     }
 
@@ -1032,7 +1045,9 @@ impl RemotePeerDraftManager {
     pub fn start_stroke(&mut self, params: RemoteStrokeStartParams) {
         let key = (params.peer_id.clone(), params.stroke_id.clone());
         if let Some(old) = self.sessions.remove(&key) {
-            self.free_slots.extend(old.tile_slots.into_values());
+            if let Some(ref mut gpu) = self.gpu {
+                gpu.free_slots.extend(old.tile_slots.into_values());
+            }
         }
         let rgba = parse_hex_rgba8(&params.color).unwrap_or([0, 0, 0, 255]);
         let color_rgb = if params.is_eraser {
@@ -1077,6 +1092,10 @@ impl RemotePeerDraftManager {
             return;
         }
         let key = (peer_id.to_string(), stroke_id.to_string());
+        let surface_format = self.surface_format;
+        let gpu = self
+            .gpu
+            .get_or_insert_with(|| Self::init_gpu(device, surface_format));
         let Some(sess) = self.sessions.get_mut(&key) else {
             return;
         };
@@ -1170,7 +1189,7 @@ impl RemotePeerDraftManager {
             }
             let (slot, is_new) = if let Some(&s) = sess.tile_slots.get(&coord) {
                 (s, false)
-            } else if let Some(s) = self.free_slots.pop() {
+            } else if let Some(s) = gpu.free_slots.pop() {
                 sess.tile_slots.insert(coord, s);
                 (s, true)
             } else {
@@ -1191,34 +1210,34 @@ impl RemotePeerDraftManager {
             return;
         }
 
-        if packed_insts.len() > self.dab_inst_cap {
-            self.dab_inst_cap = packed_insts.len().next_power_of_two();
-            self.dab_inst_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        if packed_insts.len() > gpu.dab_inst_cap {
+            gpu.dab_inst_cap = packed_insts.len().next_power_of_two();
+            gpu.dab_inst_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("ink-collab-dab-insts"),
-                size: (self.dab_inst_cap * std::mem::size_of::<RemoteDabInst>()) as u64,
+                size: (gpu.dab_inst_cap * std::mem::size_of::<RemoteDabInst>()) as u64,
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
         }
-        queue.write_buffer(&self.dab_inst_buf, 0, bytemuck::cast_slice(&packed_insts));
+        queue.write_buffer(&gpu.dab_inst_buf, 0, bytemuck::cast_slice(&packed_insts));
 
-        let stride = self.uniform_slot_align as usize;
+        let stride = gpu.uniform_slot_align as usize;
         let u_size = std::mem::size_of::<RemoteDabUniforms>();
-        if jobs.len() > self.dab_uniform_cap_slots {
-            self.dab_uniform_cap_slots = jobs.len().next_power_of_two();
-            self.dab_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        if jobs.len() > gpu.dab_uniform_cap_slots {
+            gpu.dab_uniform_cap_slots = jobs.len().next_power_of_two();
+            gpu.dab_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("ink-collab-dab-uniforms"),
-                size: (self.dab_uniform_cap_slots as u64) * (self.uniform_slot_align as u64),
+                size: (gpu.dab_uniform_cap_slots as u64) * (gpu.uniform_slot_align as u64),
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            self.dab_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            gpu.dab_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("ink-collab-dab-bg"),
-                layout: &self.dab_bgl,
+                layout: &gpu.dab_bgl,
                 entries: &[wgpu::BindGroupEntry {
                     binding: 0,
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &self.dab_uniform_buf,
+                        buffer: &gpu.dab_uniform_buf,
                         offset: 0,
                         size: std::num::NonZeroU64::new(u_size as u64),
                     }),
@@ -1237,20 +1256,20 @@ impl RemotePeerDraftManager {
             let dst = idx * stride;
             uniform_staging[dst..dst + u_size].copy_from_slice(bytemuck::bytes_of(&u));
         }
-        queue.write_buffer(&self.dab_uniform_buf, 0, &uniform_staging);
+        queue.write_buffer(&gpu.dab_uniform_buf, 0, &uniform_staging);
 
         let inst_stride = std::mem::size_of::<RemoteDabInst>() as u64;
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("ink-collab-dab-enc"),
         });
         for (idx, job) in jobs.iter().enumerate() {
-            let dyn_off = (idx as u32) * self.uniform_slot_align;
+            let dyn_off = (idx as u32) * gpu.uniform_slot_align;
             let byte_start = (job.inst_start as u64) * inst_stride;
             let byte_end = byte_start + (job.inst_count as u64) * inst_stride;
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("ink-collab-dab-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.slice_views[job.slot as usize],
+                    view: &gpu.slice_views[job.slot as usize],
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -1267,9 +1286,9 @@ impl RemotePeerDraftManager {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.dab_pipeline);
-            pass.set_bind_group(0, &self.dab_bg, &[dyn_off]);
-            pass.set_vertex_buffer(0, self.dab_inst_buf.slice(byte_start..byte_end));
+            pass.set_pipeline(&gpu.dab_pipeline);
+            pass.set_bind_group(0, &gpu.dab_bg, &[dyn_off]);
+            pass.set_vertex_buffer(0, gpu.dab_inst_buf.slice(byte_start..byte_end));
             pass.draw(0..6, 0..job.inst_count);
         }
         queue.submit(Some(enc.finish()));
@@ -1303,7 +1322,9 @@ impl RemotePeerDraftManager {
         }
         for key in to_remove {
             if let Some(old) = self.sessions.remove(&key) {
-                self.free_slots.extend(old.tile_slots.into_values());
+                if let Some(ref mut gpu) = self.gpu {
+                    gpu.free_slots.extend(old.tile_slots.into_values());
+                }
             }
         }
     }
@@ -1313,7 +1334,9 @@ impl RemotePeerDraftManager {
             .sessions
             .remove(&(peer_id.to_string(), stroke_id.to_string()))
         {
-            self.free_slots.extend(old.tile_slots.into_values());
+            if let Some(ref mut gpu) = self.gpu {
+                gpu.free_slots.extend(old.tile_slots.into_values());
+            }
         }
     }
 
@@ -1326,14 +1349,18 @@ impl RemotePeerDraftManager {
             .collect();
         for k in keys {
             if let Some(old) = self.sessions.remove(&k) {
-                self.free_slots.extend(old.tile_slots.into_values());
+                if let Some(ref mut gpu) = self.gpu {
+                    gpu.free_slots.extend(old.tile_slots.into_values());
+                }
             }
         }
     }
 
     pub fn clear_all(&mut self) {
         for (_, old) in self.sessions.drain() {
-            self.free_slots.extend(old.tile_slots.into_values());
+            if let Some(ref mut gpu) = self.gpu {
+                gpu.free_slots.extend(old.tile_slots.into_values());
+            }
         }
     }
 
@@ -1365,15 +1392,20 @@ impl RemotePeerDraftManager {
             .collect();
         for k in expired {
             if let Some(old) = self.sessions.remove(&k) {
-                self.free_slots.extend(old.tile_slots.into_values());
+                if let Some(ref mut gpu) = self.gpu {
+                    gpu.free_slots.extend(old.tile_slots.into_values());
+                }
             }
         }
 
         if self.sessions.is_empty() || vp_w == 0 || vp_h == 0 {
             return;
         }
+        let Some(ref mut gpu) = self.gpu else {
+            return;
+        };
 
-        let _ = (self.capacity, &self.atlas_tex);
+        let _ = (gpu.capacity, &gpu.atlas_tex);
         let mut packed_insts: Vec<RemoteTileInst> = Vec::new();
         let mut draw_ranges: Vec<(usize, u32, f32)> = Vec::new();
         for sess in self.sessions.values() {
@@ -1398,46 +1430,46 @@ impl RemotePeerDraftManager {
             return;
         }
 
-        if packed_insts.len() > self.proj_inst_cap {
-            self.proj_inst_cap = packed_insts.len().next_power_of_two();
-            self.proj_inst_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        if packed_insts.len() > gpu.proj_inst_cap {
+            gpu.proj_inst_cap = packed_insts.len().next_power_of_two();
+            gpu.proj_inst_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("ink-collab-proj-insts"),
-                size: (self.proj_inst_cap * std::mem::size_of::<RemoteTileInst>()) as u64,
+                size: (gpu.proj_inst_cap * std::mem::size_of::<RemoteTileInst>()) as u64,
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
         }
-        queue.write_buffer(&self.proj_inst_buf, 0, bytemuck::cast_slice(&packed_insts));
+        queue.write_buffer(&gpu.proj_inst_buf, 0, bytemuck::cast_slice(&packed_insts));
 
-        let stride = self.uniform_slot_align as usize;
+        let stride = gpu.uniform_slot_align as usize;
         let u_size = std::mem::size_of::<RemoteProjectUniforms>();
-        if draw_ranges.len() > self.proj_uniform_cap_slots {
-            self.proj_uniform_cap_slots = draw_ranges.len().next_power_of_two();
-            self.proj_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        if draw_ranges.len() > gpu.proj_uniform_cap_slots {
+            gpu.proj_uniform_cap_slots = draw_ranges.len().next_power_of_two();
+            gpu.proj_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("ink-collab-proj-uniforms"),
-                size: (self.proj_uniform_cap_slots as u64) * (self.uniform_slot_align as u64),
+                size: (gpu.proj_uniform_cap_slots as u64) * (gpu.uniform_slot_align as u64),
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            self.proj_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            gpu.proj_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("ink-collab-proj-bg"),
-                layout: &self.proj_bgl,
+                layout: &gpu.proj_bgl,
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
                         resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &self.proj_uniform_buf,
+                            buffer: &gpu.proj_uniform_buf,
                             offset: 0,
                             size: std::num::NonZeroU64::new(u_size as u64),
                         }),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&self.atlas_view),
+                        resource: wgpu::BindingResource::TextureView(&gpu.atlas_view),
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                        resource: wgpu::BindingResource::Sampler(&gpu.sampler),
                     },
                 ],
             });
@@ -1460,7 +1492,7 @@ impl RemotePeerDraftManager {
             let dst = idx * stride;
             uniform_staging[dst..dst + u_size].copy_from_slice(bytemuck::bytes_of(&u));
         }
-        queue.write_buffer(&self.proj_uniform_buf, 0, &uniform_staging);
+        queue.write_buffer(&gpu.proj_uniform_buf, 0, &uniform_staging);
 
         let inst_stride = std::mem::size_of::<RemoteTileInst>() as u64;
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1481,13 +1513,13 @@ impl RemotePeerDraftManager {
         });
         pass.set_viewport(0.0, 0.0, vp_w as f32, vp_h as f32, 0.0, 1.0);
         pass.set_scissor_rect(0, 0, vp_w, vp_h);
-        pass.set_pipeline(&self.proj_pipeline);
+        pass.set_pipeline(&gpu.proj_pipeline);
         for (idx, &(start, count, _)) in draw_ranges.iter().enumerate() {
-            let dyn_off = (idx as u32) * self.uniform_slot_align;
+            let dyn_off = (idx as u32) * gpu.uniform_slot_align;
             let byte_start = (start as u64) * inst_stride;
             let byte_end = byte_start + (count as u64) * inst_stride;
-            pass.set_bind_group(0, &self.proj_bg, &[dyn_off]);
-            pass.set_vertex_buffer(0, self.proj_inst_buf.slice(byte_start..byte_end));
+            pass.set_bind_group(0, &gpu.proj_bg, &[dyn_off]);
+            pass.set_vertex_buffer(0, gpu.proj_inst_buf.slice(byte_start..byte_end));
             pass.draw(0..6, 0..count);
         }
     }

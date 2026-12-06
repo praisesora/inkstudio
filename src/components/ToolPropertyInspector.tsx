@@ -89,9 +89,12 @@ import {
   useUiStore,
   uiStoreActions,
 } from '../stores';
-import { Tool3DPropertyInspector } from './Tool3DPropertyInspector';
 import { PigmentBlendControl } from './PigmentBlendControl';
 import { PenPressurePanel } from './PenPressurePanel';
+
+const LazyTool3DPropertyInspector = React.lazy(() =>
+  import('./Tool3DPropertyInspector').then((m) => ({ default: m.Tool3DPropertyInspector }))
+);
 import { resolveBrushCursorRotationSpec } from './canvasArea/types';
 import { resolveAppearanceTokens } from '../utils/themeEngine';
 import {
@@ -565,7 +568,11 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
 
     if (!isBrushOrEraser) {
       if (currentTool === '3d') {
-        return <Tool3DPropertyInspector />;
+        return (
+          <React.Suspense fallback={null}>
+            <LazyTool3DPropertyInspector />
+          </React.Suspense>
+        );
       }
 
       if (currentTool === 'fill') {

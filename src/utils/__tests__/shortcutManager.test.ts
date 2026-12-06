@@ -4,6 +4,7 @@ import {
   SPRING_LOADED_HOLD_MS,
   ShortcutManager,
   SpringLoadedToolController,
+  cloneKeyboardEventLike,
   findShortcutConflicts,
   formatShortcutFromEvent,
   formatShortcutLabel,
@@ -96,6 +97,63 @@ describe('Shortcut Parsing, Normalization & Matching', () => {
       formatShortcutFromEvent({ key: 'q', code: 'KeyQ', ctrlKey: true, shiftKey: true })
     ).toBe('Ctrl+Shift+Q');
     expect(formatShortcutFromEvent({ key: 'e', code: 'KeyE' })).toBe('E');
+
+    // Consistent layout recording: AZERTY 'q' on physical KeyA records 'Q' and matches back;
+    // Cyrillic 'й' on physical KeyQ falls back to 'Q' via physical code.
+    expect(formatShortcutFromEvent({ key: 'q', code: 'KeyA' })).toBe('Q');
+    expect(matchesKeyboardEvent({ key: 'q', code: 'KeyA' }, 'Q')).toBe(true);
+    expect(formatShortcutFromEvent({ key: 'й', code: 'KeyQ' })).toBe('Q');
+    expect(matchesKeyboardEvent({ key: 'й', code: 'KeyQ' }, 'Q')).toBe(true);
+  });
+
+  it('preserves prototype-getter KeyboardEvent fields in cloneKeyboardEventLike and macOS Cmd matching', () => {
+    class NativeLikeKeyboardEvent {
+      private readonly _init: Record<string, unknown>;
+      constructor(init: Record<string, unknown>) {
+        this._init = init;
+      }
+      get key() {
+        return String(this._init.key ?? '');
+      }
+      get code() {
+        return String(this._init.code ?? '');
+      }
+      get ctrlKey() {
+        return Boolean(this._init.ctrlKey);
+      }
+      get metaKey() {
+        return Boolean(this._init.metaKey);
+      }
+      get shiftKey() {
+        return Boolean(this._init.shiftKey);
+      }
+      get altKey() {
+        return Boolean(this._init.altKey);
+      }
+      get repeat() {
+        return Boolean(this._init.repeat);
+      }
+    }
+
+    const nativeQ = new NativeLikeKeyboardEvent({ key: 'q', code: 'KeyQ' });
+    // Sanity check: object spread drops prototype getters (the root cause of the hotkey bug)
+    expect(({ ...nativeQ } as unknown as { key?: string }).key).toBeUndefined();
+
+    const cloned = cloneKeyboardEventLike(nativeQ);
+    expect(cloned).toEqual({
+      key: 'q',
+      code: 'KeyQ',
+      ctrlKey: false,
+      metaKey: false,
+      shiftKey: false,
+      altKey: false,
+      repeat: false,
+    });
+    expect(formatShortcutFromEvent(cloned)).toBe('Q');
+
+    const mgr = new ShortcutManager(DEFAULT_COMMANDS);
+    const nativeCmdZ = new NativeLikeKeyboardEvent({ key: 'z', code: 'KeyZ', metaKey: true });
+    expect(mgr.matchEvent(nativeCmdZ, undefined, 'mac')?.id).toBe('edit.undo');
   });
 });
 

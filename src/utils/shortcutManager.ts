@@ -769,7 +769,16 @@ function resolveEventKeySpec(e: KeyboardEventLike): KeyCodeSpec | null {
     return null;
   }
 
-  // Prefer layout-independent physical e.code first
+  // For single ASCII letters (QWERTY, QWERTZ, AZERTY, Dvorak), respect the layout's
+  // actual letter so recorded bindings match `matchesKeyboardEvent` consistently.
+  // For non-Latin layouts (e.g. Cyrillic 'й' on KeyQ or macOS Alt-composed symbols),
+  // fall through to layout-independent physical `e.code`.
+  if (e.key && /^[a-zA-Z]$/.test(e.key) && /^Key[A-Z]$/.test(code)) {
+    const upper = e.key.toUpperCase();
+    return { key: upper, code: `Key${upper}` };
+  }
+
+  // Prefer layout-independent physical e.code next
   if (/^Key[A-Z]$/.test(code)) {
     const ch = code.slice(3);
     return { key: ch, code };
@@ -923,6 +932,26 @@ export function formatShortcutLabel(
   if (parsed.alt) parts.push('Alt');
   parts.push(parsed.key);
   return parts.join(' + ');
+}
+
+/**
+ * Extracts a plain `KeyboardEventLike` snapshot from a native DOM `KeyboardEvent` or plain object.
+ * Native `KeyboardEvent` properties (`key`, `code`, `ctrlKey`, `metaKey`, `shiftKey`, `altKey`)
+ * live on the prototype as non-enumerable getters, so `{ ...e }` silently drops them.
+ */
+export function cloneKeyboardEventLike(
+  e: KeyboardEventLike,
+  overrides?: Partial<KeyboardEventLike>
+): KeyboardEventLike {
+  return {
+    key: overrides?.key !== undefined ? overrides.key : e.key,
+    code: overrides?.code !== undefined ? overrides.code : e.code,
+    ctrlKey: overrides?.ctrlKey !== undefined ? overrides.ctrlKey : Boolean(e.ctrlKey),
+    metaKey: overrides?.metaKey !== undefined ? overrides.metaKey : Boolean(e.metaKey),
+    shiftKey: overrides?.shiftKey !== undefined ? overrides.shiftKey : Boolean(e.shiftKey),
+    altKey: overrides?.altKey !== undefined ? overrides.altKey : Boolean(e.altKey),
+    repeat: overrides?.repeat !== undefined ? overrides.repeat : Boolean(e.repeat),
+  };
 }
 
 /**
@@ -1395,7 +1424,7 @@ export class ShortcutManager {
 
     // On macOS, allow Cmd (metaKey) to trigger Ctrl-based shortcuts when no explicit OS/Meta shortcut claimed it
     if (platform === 'mac' && e.metaKey && !e.ctrlKey) {
-      return tryMatch({ ...e, ctrlKey: true, metaKey: false });
+      return tryMatch(cloneKeyboardEventLike(e, { ctrlKey: true, metaKey: false }));
     }
 
     return null;

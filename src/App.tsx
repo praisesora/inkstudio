@@ -11,7 +11,7 @@ import {
 } from './types/editor';
 import {
   createDefaultAnimationTimeline,
-  removeFrameCel,
+  removeCelSpanAtFrame,
   setFrameCel,
 } from './utils/animationEngine';
 import { screenToCanvas } from './utils/canvasUtils';
@@ -158,8 +158,8 @@ export function App() {
     };
 
     const rafId = window.requestAnimationFrame(signalReady);
-    // Fallback in case WebView2 throttles rAF while the hidden main window is not yet visible
-    fallbackTimer = setTimeout(signalReady, 180);
+    // Short fallback in case WebView2 throttles rAF while the hidden main window is not yet visible
+    fallbackTimer = setTimeout(signalReady, 32);
 
     return () => {
       cancelled = true;
@@ -340,7 +340,8 @@ export function App() {
       const beforeActiveLayerId = layerMgr.activeLayerId;
       const beforeTl = activeAnimationTimeline;
       const removedCelId = beforeTl.cels[frameIndex];
-      const nextTl = removeFrameCel(beforeTl, frameIndex);
+      const validLayerIds = new Set(beforeLayers.map((l) => l.id));
+      const nextTl = removeCelSpanAtFrame(beforeTl, frameIndex, validLayerIds);
 
       // If the removed cel's layer is no longer referenced by any other frame (and is not
       // the Background paper layer), delete it from the layer stack so it doesn't stay

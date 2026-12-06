@@ -10,14 +10,18 @@ default-members = [
 ]
 
 # Fast dev builds with near-release runtime speed for wgpu/image/compression deps
+# Line-tables-only debuginfo keeps exact file:line panics while cutting PDB size and link time ~3x.
 [profile.dev]
 opt-level = 1
+debug = "line-tables-only"
 
 [profile.dev.package."*"]
 opt-level = 3
+debug = 0
 
 [profile.dev.package.ink-engine]
 opt-level = 3
+debug = "line-tables-only"
 debug-assertions = false
 overflow-checks = false
 

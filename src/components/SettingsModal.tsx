@@ -64,6 +64,7 @@ import {
   DEFAULT_COMMANDS,
   SHORTCUT_CATEGORIES,
   buildSubToolShortcutCommands,
+  cloneKeyboardEventLike,
   findShortcutConflicts,
   formatShortcutFromEvent,
   formatShortcutLabel,
@@ -283,10 +284,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         return;
       }
 
-      const captured = formatShortcutFromEvent({
-        ...ev,
-        metaKey: Boolean(ev.metaKey || recordWithOsModifier),
-      });
+      const captured = formatShortcutFromEvent(
+        cloneKeyboardEventLike(ev, {
+          metaKey: Boolean(ev.metaKey || recordWithOsModifier),
+        })
+      );
       if (!captured) return;
 
       const conflicts = findShortcutConflicts(
@@ -316,11 +318,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setRecordingCommandId(null);
       setRecordWithOsModifier(false);
       setPendingConflict(null);
+      onShowToast(
+        t('Assigned {shortcut}', { shortcut: formatShortcutLabel(captured) })
+      );
     };
 
     const handleRecordKeyDown = (e: KeyboardEvent) => {
       e.preventDefault();
       e.stopPropagation();
+      if (e.repeat) return;
       applyCapturedEvent(e);
     };
 
@@ -335,7 +341,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       unsubNative();
       releaseNativeRecording();
     };
-  }, [isOpen, recordingCommandId, recordWithOsModifier, localSettings, onUpdateSettings, allCommands]);
+  }, [isOpen, recordingCommandId, recordWithOsModifier, localSettings, onUpdateSettings, onShowToast, allCommands, t]);
 
   const filteredCommands = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -1398,7 +1404,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           <button
                             type="button"
                             data-testid={`settings-shortcut-record-${cmd.id}`}
-                            onClick={() => {
+                            onClick={(e) => {
+                              (e.currentTarget as HTMLButtonElement | undefined)?.blur?.();
                               setPendingConflict(null);
                               setRecordWithOsModifier(false);
                               setRecordingCommandId(isRecording ? null : cmd.id);

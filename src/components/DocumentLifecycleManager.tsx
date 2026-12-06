@@ -72,6 +72,7 @@ import {
   closeNativeDocument,
   flushNativeGpuPool,
   fromNativeLayerNodeMeta,
+  getNativeDocumentState,
   getNativeMemoryStats,
   initNativeEngineBridge,
   isNativeCanvasActive,
@@ -86,6 +87,7 @@ import {
   setNativeCanvasTexture,
   setNativeMemoryBudget,
   subscribeNativeCanvasActive,
+  subscribeNativeEngineReady,
   subscribeNativeStrokeCommitted,
   vramBudgetMbFromPreset,
 } from '../utils/nativeEngineBridge';
@@ -882,13 +884,32 @@ export function useDocumentLifecycle({
         if (isNativeCanvasActive() && isNativeZeroCopyFormat) {
           // Phase 6 Zero-Copy Rust Hydration: parses .ink / .clip / .psd / WIC raster images directly into
           // crates/ink-engine SparseLayerGrid and returns ONLY compact metadata + 64x64 thumbnails!
-          const nativeRes = realDiskPath
-            ? await openNativeDocumentFromPath(newDocId, realDiskPath)
-            : await openNativeDocumentBytes(
-                newDocId,
-                file.name,
-                new Uint8Array(await file.arrayBuffer())
-              );
+          let nativeRes: Awaited<ReturnType<typeof openNativeDocumentFromPath>>;
+          if (realDiskPath) {
+            try {
+              nativeRes = await openNativeDocumentFromPath(newDocId, realDiskPath);
+            } catch (pathErr) {
+              if (file.size > 0) {
+                console.warn(
+                  '[NativeEngine] Direct path open failed, falling back to bytes:',
+                  pathErr
+                );
+                nativeRes = await openNativeDocumentBytes(
+                  newDocId,
+                  file.name,
+                  new Uint8Array(await file.arrayBuffer())
+                );
+              } else {
+                throw pathErr;
+              }
+            }
+          } else {
+            nativeRes = await openNativeDocumentBytes(
+              newDocId,
+              file.name,
+              new Uint8Array(await file.arrayBuffer())
+            );
+          }
           openedDirectlyInRust = true;
           doc = {
             name: nativeRes.doc.name || file.name,
@@ -2000,9 +2021,46 @@ export const DocumentLifecycleManager: React.FC<DocumentLifecycleManagerProps> =
         });
       };
       syncNativeBudget();
-      return subscribeNativeCanvasActive((active) => {
+      const unsubActive = subscribeNativeCanvasActive((active) => {
         if (active) syncNativeBudget();
       });
+      const unsubReady = subscribeNativeEngineReady((status) => {
+        if (!status?.active) return;
+        syncNativeBudget();
+        // If a user opened/created a blank document while the splash watchdog revealed `main`
+        // early before DX12 finished initializing, hydrate that document in Rust automatically!
+        const docState = useDocumentStore.getState();
+        const activeId = docState.activeDocumentId;
+        const activeTab = docState.documents.find((d) => d.id === activeId);
+        if (!activeId || !activeTab) return;
+        void (async () => {
+          if (useUiStore.getState().isLoadingFile) return;
+          const existing = await getNativeDocumentState(activeId);
+          if (existing) return;
+          if (useUiStore.getState().isLoadingFile) return;
+          if (useDocumentStore.getState().activeDocumentId !== activeTab.id) return;
+          const latestBg = useUiStore.getState().appSettings.defaultBgColor || '#ffffff';
+          const { layers: nextLayers, activeLayerId: nextActiveLayerId } = resetToNewCanvas(
+            activeTab.dimensions,
+            latestBg,
+            activeTab.colorMode,
+            activeTab.defaultFrequency || 60,
+            activeTab.id,
+            activeTab.canvasTexture ?? null
+          );
+          documentStoreActions.setDocuments((prev) =>
+            prev.map((d) =>
+              d.id === activeTab.id
+                ? { ...d, layers: nextLayers, activeLayerId: nextActiveLayerId }
+                : d
+            )
+          );
+        })();
+      });
+      return () => {
+        unsubActive();
+        unsubReady();
+      };
     }, [
       appSettings.tileMemoryBudgetMb,
       appSettings.gpuTexturePoolPreset,

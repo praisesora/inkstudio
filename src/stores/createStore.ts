@@ -47,8 +47,11 @@ export function createStore<T extends object>(initializer: () => T): UseBoundSto
     if (!patch || Object.is(patch, state)) return;
 
     let changed = false;
-    for (const key of Object.keys(patch) as Array<keyof T>) {
-      if (!Object.is(state[key], patch[key])) {
+    for (const key in patch) {
+      if (
+        Object.prototype.hasOwnProperty.call(patch, key) &&
+        !Object.is(state[key as keyof T], patch[key as keyof T])
+      ) {
         changed = true;
         break;
       }
@@ -83,30 +86,45 @@ export function createStore<T extends object>(initializer: () => T): UseBoundSto
     const equalityRef = useRef(equalityFn);
     equalityRef.current = equalityFn;
 
-    const snapshotRef = useRef<{ hasValue: boolean; value: T | U }>({
+    const snapshotRef = useRef<{
+      hasValue: boolean;
+      lastState: T | undefined;
+      lastSelector: ((state: T) => U) | undefined;
+      value: T | U;
+    }>({
       hasValue: false,
+      lastState: undefined,
+      lastSelector: undefined,
       value: undefined as unknown as T,
     });
 
-    const getSnapshot = (): T | U => {
-      const currentState = getState();
-      const sel = selectorRef.current;
-      const next = sel ? sel(currentState) : currentState;
-      if (snapshotRef.current.hasValue) {
-        const prev = snapshotRef.current.value;
-        if (sel) {
-          if (equalityRef.current(prev as U, next as U)) {
+    const getSnapshotRef = useRef<(() => T | U) | null>(null);
+    if (!getSnapshotRef.current) {
+      getSnapshotRef.current = (): T | U => {
+        const currentState = getState();
+        const sel = selectorRef.current;
+        const snap = snapshotRef.current;
+        if (snap.hasValue && Object.is(currentState, snap.lastState) && Object.is(sel, snap.lastSelector)) {
+          return snap.value;
+        }
+        const next = sel ? sel(currentState) : currentState;
+        if (snap.hasValue) {
+          const prev = snap.value;
+          if (sel ? equalityRef.current(prev as U, next as U) : Object.is(prev, next)) {
+            snap.lastState = currentState;
+            snap.lastSelector = sel;
             return prev;
           }
-        } else if (Object.is(prev, next)) {
-          return prev;
         }
-      }
-      snapshotRef.current = { hasValue: true, value: next };
-      return next;
-    };
+        snap.hasValue = true;
+        snap.lastState = currentState;
+        snap.lastSelector = sel;
+        snap.value = next;
+        return next;
+      };
+    }
 
-    return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+    return useSyncExternalStore(subscribe, getSnapshotRef.current, getSnapshotRef.current);
   }
 
   return Object.assign(useStore, {

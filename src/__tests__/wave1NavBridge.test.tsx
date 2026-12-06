@@ -1439,9 +1439,21 @@ describe('Wave 1: Frontend Navigation, Input Ergonomics & Engine Bridge', () => 
     expect((payload.sizeSensor as any).tiltInvert).toBe(true);
     expect((payload.sizeSensor as any).distanceInvert).toBe(true);
 
-    // #7.12 enableFlickTaper decoupled from sharpCorners
+    // #7.12 enableFlickTaper decoupled from sharpCorners (enabled by inOutBySpeed, NOT mere useOut)
     expect(payload.sharpCorners).toBe(false);
     expect(payload.enableFlickTaper).toBe(true);
+
+    const useOutOnlyPayload = await buildNativeBrushConfigPayload(
+      'brush',
+      {
+        size: 18,
+        taper: { useIn: false, inLength: 0, inRatio: 0, useOut: true, outLength: 20, outRatio: 0, inOutBySpeed: false },
+      },
+      '#000000',
+      '#ffffff',
+      false
+    );
+    expect(useOutOnlyPayload.enableFlickTaper).toBe(false);
 
     // #7.26 thickness > 1.0 preserved
     expect(payload.thickness).toBe(1.5);

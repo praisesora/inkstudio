@@ -3,7 +3,7 @@ import ReactDOM from "react-dom/client";
 import App from "./App";
 import { markIntentionalReload } from "./utils/reloadGuard";
 import { notifySplashAppReady, reportSplashProgress } from "./utils/splashBridge";
-import { t } from "./i18n";
+import { ensureLanguageLoaded, getResolvedLanguage, t } from "./i18n";
 import "./index.css";
 
 interface Props {
@@ -185,11 +185,18 @@ export class ErrorBoundary extends Component<Props, State> {
 const rootElement = typeof document !== "undefined" ? document.getElementById("root") : null;
 if (rootElement) {
   void reportSplashProgress(55, "Loading studio...");
-  ReactDOM.createRoot(rootElement).render(
-    <React.StrictMode>
-      <ErrorBoundary>
-        <App />
-      </ErrorBoundary>
-    </React.StrictMode>,
-  );
+  const mountApp = () => {
+    ReactDOM.createRoot(rootElement).render(
+      <React.StrictMode>
+        <ErrorBoundary>
+          <App />
+        </ErrorBoundary>
+      </React.StrictMode>,
+    );
+  };
+  if (getResolvedLanguage() === "ja") {
+    void ensureLanguageLoaded("ja").finally(mountApp);
+  } else {
+    mountApp();
+  }
 }

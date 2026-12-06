@@ -24,6 +24,7 @@ use crate::tiles::{RectI32, SparseLayerGrid, TileCoord, TILE_SIZE};
 use bytemuck::{Pod, Zeroable};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, OnceLock};
 
 const UNIFORM_STRIDE: u64 = 256;
 
@@ -302,6 +303,37 @@ pub struct CommittedTileBatch {
     pub dirty_rect: RectI32,
 }
 
+struct DabRenderPipelines {
+    tile_normal: wgpu::RenderPipeline,
+    viewport_normal: wgpu::RenderPipeline,
+    viewport_compare: wgpu::RenderPipeline,
+    viewport_dst_over: wgpu::RenderPipeline,
+}
+
+struct WetEdgePipelines {
+    horiz: wgpu::ComputePipeline,
+    vert: wgpu::ComputePipeline,
+}
+
+#[cfg(test)]
+pub(crate) struct SharedBrushPipelines {
+    dab_bgl: wgpu::BindGroupLayout,
+    dab_pipelines: Arc<OnceLock<DabRenderPipelines>>,
+    dab_compute_bgl: wgpu::BindGroupLayout,
+    dab_compute_pipeline: Arc<OnceLock<wgpu::ComputePipeline>>,
+    post_bgl: wgpu::BindGroupLayout,
+    post_pipeline: Arc<OnceLock<wgpu::ComputePipeline>>,
+    wet_bgl: wgpu::BindGroupLayout,
+    wet_pipelines: Arc<OnceLock<WetEdgePipelines>>,
+    commit_bgl: wgpu::BindGroupLayout,
+    commit_pipeline: Arc<OnceLock<wgpu::ComputePipeline>>,
+    ribbon: (
+        wgpu::BindGroupLayout,
+        Arc<OnceLock<crate::natural_paint::ribbon::RibbonCompiledPipelines>>,
+    ),
+    natural_paint: crate::natural_paint::natural_paint::SharedNaturalPaintPipelines,
+}
+
 /// Complete DX12 GPU Instanced Brush Engine managing sparse stroke tiles,
 /// tips & paper texture cache, dual brush, wet edge, prediction, and sub-ms tile commit.
 pub struct GpuBrushEngine {
@@ -309,14 +341,11 @@ pub struct GpuBrushEngine {
     tip_sampler: wgpu::Sampler,
     paper_sampler: wgpu::Sampler,
 
-    // Instanced dab rendering pipelines (tile-space & viewport-prediction-space)
+    // Instanced dab rendering pipelines (tile-space & viewport-prediction-space, lazily compiled)
     dab_bgl: wgpu::BindGroupLayout,
-    dab_tile_normal_pipeline: wgpu::RenderPipeline,
-    dab_viewport_normal_pipeline: wgpu::RenderPipeline,
-    dab_viewport_compare_pipeline: wgpu::RenderPipeline,
-    dab_viewport_dst_over_pipeline: wgpu::RenderPipeline,
+    dab_pipelines: Arc<OnceLock<DabRenderPipelines>>,
     dab_compute_bgl: wgpu::BindGroupLayout,
-    dab_compute_pipeline: wgpu::ComputePipeline,
+    dab_compute_pipeline: Arc<OnceLock<wgpu::ComputePipeline>>,
     dab_compute_uniform_buf: wgpu::Buffer,
     dab_compute_uniform_cap: usize,
     dab_instance_buf: wgpu::Buffer,
@@ -331,26 +360,25 @@ pub struct GpuBrushEngine {
     _wet_dummy_tex: wgpu::Texture,
     wet_dummy_view: wgpu::TextureView,
 
-    // Dual brush combine + per-stroke paper grain compute pipeline
+    // Dual brush combine + per-stroke paper grain compute pipeline (lazily compiled)
     post_bgl: wgpu::BindGroupLayout,
-    post_pipeline: wgpu::ComputePipeline,
+    post_pipeline: Arc<OnceLock<wgpu::ComputePipeline>>,
     post_uniform_buf: wgpu::Buffer,
     post_uniform_cap: usize,
     post_scratch_tex: wgpu::Texture,
     post_scratch_view: wgpu::TextureView,
 
-    // 2-pass seamless watercolor wet-edge compute pipelines
+    // 2-pass seamless watercolor wet-edge compute pipelines (lazily compiled)
     wet_bgl: wgpu::BindGroupLayout,
-    wet_horiz_pipeline: wgpu::ComputePipeline,
-    wet_vert_pipeline: wgpu::ComputePipeline,
+    wet_pipelines: Arc<OnceLock<WetEdgePipelines>>,
     wet_uniform_buf: wgpu::Buffer,
     wet_uniform_cap: usize,
     _wet_padded_tex: wgpu::Texture,
     wet_padded_view: wgpu::TextureView,
 
-    // Sub-millisecond GPU-to-GPU tile commit compute pipeline
+    // Sub-millisecond GPU-to-GPU tile commit compute pipeline (lazily compiled)
     commit_bgl: wgpu::BindGroupLayout,
-    commit_pipeline: wgpu::ComputePipeline,
+    commit_pipeline: Arc<OnceLock<wgpu::ComputePipeline>>,
     commit_uniform_buf: wgpu::Buffer,
     commit_uniform_cap: usize,
     commit_scratch_16f: wgpu::Texture,
@@ -393,7 +421,6 @@ pub struct GpuBrushEngine {
 
 impl GpuBrushEngine {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
-        let tip_cache = TipTextureCache::new(device, queue);
         let tip_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("ink-brush-tip-sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -413,7 +440,9 @@ impl GpuBrushEngine {
             ..Default::default()
         });
 
-        // 1. Instanced Dab Pipelines
+        // Defer all brush shader/pipeline compilations until first stroke or post-startup
+        // background prewarm so cold DX12 window presentation completes in <1s!
+        let tip_cache = TipTextureCache::new(device, queue);
         let dab_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ink-brush-dab-bgl"),
             entries: &[
@@ -461,124 +490,6 @@ impl GpuBrushEngine {
                 },
             ],
         });
-
-        let dab_shader_src = build_brush_dab_wgsl();
-        let dab_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("ink-brush-dab-shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Owned(dab_shader_src)),
-        });
-        let dab_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("ink-brush-dab-pl"),
-            bind_group_layouts: &[Some(&dab_bgl)],
-            immediate_size: 0,
-        });
-
-        let compare_blend = wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Max,
-            },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Max,
-            },
-        };
-
-        let make_dab_pipeline = |label: &str, vs: &str, blend: wgpu::BlendState| {
-            let instance_attrs = [
-                wgpu::VertexAttribute {
-                    offset: 0,
-                    shader_location: 0,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 16,
-                    shader_location: 1,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 32,
-                    shader_location: 2,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 48,
-                    shader_location: 3,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 64,
-                    shader_location: 4,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-            ];
-            let instance_layout = wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<GpuBrushDab>() as u64,
-                step_mode: wgpu::VertexStepMode::Instance,
-                attributes: &instance_attrs,
-            };
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&dab_pl),
-                vertex: wgpu::VertexState {
-                    module: &dab_shader,
-                    entry_point: Some(vs),
-                    buffers: &[Some(instance_layout)],
-                    compilation_options: Default::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &dab_shader,
-                    entry_point: Some("fs_main"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::Rgba16Float,
-                        blend: Some(blend),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: Default::default(),
-                }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-
-        let dab_tile_normal_pipeline = make_dab_pipeline(
-            "ink-brush-dab-tile-normal",
-            "vs_tile",
-            wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
-        );
-        let dab_viewport_normal_pipeline = make_dab_pipeline(
-            "ink-brush-dab-viewport-normal",
-            "vs_viewport",
-            wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
-        );
-        let dst_over_blend = wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::OneMinusDstAlpha,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::OneMinusDstAlpha,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-        };
-        let dab_viewport_compare_pipeline = make_dab_pipeline(
-            "ink-brush-dab-viewport-compare",
-            "vs_viewport",
-            compare_blend,
-        );
-        let dab_viewport_dst_over_pipeline = make_dab_pipeline(
-            "ink-brush-dab-viewport-dst-over",
-            "vs_viewport",
-            dst_over_blend,
-        );
-
         let dab_compute_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ink-brush-dab-compute-bgl"),
             entries: &[
@@ -656,67 +567,6 @@ impl GpuBrushEngine {
                 },
             ],
         });
-        let dab_compute_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("ink-brush-dab-compute-shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Owned(build_stroke_dab_compute_wgsl())),
-        });
-        let dab_compute_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("ink-brush-dab-compute-pl"),
-            bind_group_layouts: &[Some(&dab_compute_bgl)],
-            immediate_size: 0,
-        });
-        let dab_compute_pipeline =
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("ink-brush-dab-compute-pipeline"),
-                layout: Some(&dab_compute_pl),
-                module: &dab_compute_shader,
-                entry_point: Some("cs_stamp"),
-                compilation_options: Default::default(),
-                cache: None,
-            });
-        let dab_compute_uniform_cap = 256usize;
-        let dab_compute_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ink-brush-dab-compute-uniforms"),
-            size: dab_compute_uniform_cap as u64 * UNIFORM_STRIDE,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let dab_instance_cap = 4096usize;
-        let dab_instance_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ink-brush-dab-instances"),
-            size: (dab_instance_cap * std::mem::size_of::<GpuBrushDab>()) as u64,
-            usage: wgpu::BufferUsages::VERTEX
-                | wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let dab_uniform_cap = 256usize;
-        let dab_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ink-brush-dab-uniforms"),
-            size: dab_uniform_cap as u64 * UNIFORM_STRIDE,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        // 2. Dummy 256×256 view bound to `padded_in` during wet-edge Pass 1
-        let wet_dummy_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("ink-brush-wet-dummy-256"),
-            size: wgpu::Extent3d {
-                width: TILE_SIZE as u32,
-                height: TILE_SIZE as u32,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let wet_dummy_view = wet_dummy_tex.create_view(&wgpu::TextureViewDescriptor::default());
-
-        // 3. Dual Brush + Per-Stroke Paper Post-Pass Compute Pipeline
         let post_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ink-brush-post-bgl"),
             entries: &[
@@ -778,48 +628,6 @@ impl GpuBrushEngine {
                 },
             ],
         });
-        let post_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("ink-brush-post-shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Owned(build_stroke_post_tile_wgsl())),
-        });
-        let post_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("ink-brush-post-pl"),
-            bind_group_layouts: &[Some(&post_bgl)],
-            immediate_size: 0,
-        });
-        let post_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("ink-brush-post-pipeline"),
-            layout: Some(&post_pl),
-            module: &post_shader,
-            entry_point: Some("cs_main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        let post_uniform_cap = 256usize;
-        let post_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ink-brush-post-uniforms"),
-            size: post_uniform_cap as u64 * UNIFORM_STRIDE,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let post_scratch_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("ink-brush-post-scratch-256"),
-            size: wgpu::Extent3d {
-                width: TILE_SIZE as u32,
-                height: TILE_SIZE as u32,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let post_scratch_view =
-            post_scratch_tex.create_view(&wgpu::TextureViewDescriptor::default());
-
-        // 4. Seamless 2-Pass Watercolor Wet Edge Compute Pipelines
         let wet_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ink-brush-wet-bgl"),
             entries: &[
@@ -865,55 +673,6 @@ impl GpuBrushEngine {
                 },
             ],
         });
-        let wet_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("ink-brush-wet-shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Owned(build_wet_edge_tile_wgsl())),
-        });
-        let wet_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("ink-brush-wet-pl"),
-            bind_group_layouts: &[Some(&wet_bgl)],
-            immediate_size: 0,
-        });
-        let wet_horiz_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("ink-brush-wet-horiz"),
-            layout: Some(&wet_pl),
-            module: &wet_shader,
-            entry_point: Some("cs_wet_horiz"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        let wet_vert_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("ink-brush-wet-vert"),
-            layout: Some(&wet_pl),
-            module: &wet_shader,
-            entry_point: Some("cs_wet_vert"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        let wet_uniform_cap = 256usize;
-        let wet_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ink-brush-wet-uniforms"),
-            size: wet_uniform_cap as u64 * UNIFORM_STRIDE,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let wet_padded_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("ink-brush-wet-padded-320"),
-            size: wgpu::Extent3d {
-                width: 320,
-                height: 320,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let wet_padded_view = wet_padded_tex.create_view(&wgpu::TextureViewDescriptor::default());
-
-        // 5. Sub-millisecond GPU-to-GPU Tile Commit Compute Pipeline
         let commit_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ink-tile-commit-bgl"),
             entries: &[
@@ -979,23 +738,103 @@ impl GpuBrushEngine {
                 },
             ],
         });
-        let commit_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("ink-tile-commit-shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Owned(build_tile_commit_compute_wgsl())),
+        let ribbon_pipeline = GpuRibbonPipeline::new(device);
+        let natural_paint = GpuNaturalPaintEngine::new(device);
+        let dab_pipelines = Arc::new(OnceLock::new());
+        let dab_compute_pipeline = Arc::new(OnceLock::new());
+        let post_pipeline = Arc::new(OnceLock::new());
+        let wet_pipelines = Arc::new(OnceLock::new());
+        let commit_pipeline = Arc::new(OnceLock::new());
+
+        let dab_compute_uniform_cap = 256usize;
+        let dab_compute_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ink-brush-dab-compute-uniforms"),
+            size: dab_compute_uniform_cap as u64 * UNIFORM_STRIDE,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
-        let commit_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("ink-tile-commit-pl"),
-            bind_group_layouts: &[Some(&commit_bgl)],
-            immediate_size: 0,
+
+        let dab_instance_cap = 4096usize;
+        let dab_instance_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ink-brush-dab-instances"),
+            size: (dab_instance_cap * std::mem::size_of::<GpuBrushDab>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX
+                | wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
-        let commit_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("ink-tile-commit-pipeline"),
-            layout: Some(&commit_pl),
-            module: &commit_shader,
-            entry_point: Some("cs_commit"),
-            compilation_options: Default::default(),
-            cache: None,
+        let dab_uniform_cap = 256usize;
+        let dab_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ink-brush-dab-uniforms"),
+            size: dab_uniform_cap as u64 * UNIFORM_STRIDE,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
+
+        // 2. Dummy 256×256 view bound to `padded_in` during wet-edge Pass 1
+        let wet_dummy_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ink-brush-wet-dummy-256"),
+            size: wgpu::Extent3d {
+                width: TILE_SIZE as u32,
+                height: TILE_SIZE as u32,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let wet_dummy_view = wet_dummy_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let post_uniform_cap = 256usize;
+        let post_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ink-brush-post-uniforms"),
+            size: post_uniform_cap as u64 * UNIFORM_STRIDE,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let post_scratch_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ink-brush-post-scratch-256"),
+            size: wgpu::Extent3d {
+                width: TILE_SIZE as u32,
+                height: TILE_SIZE as u32,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let post_scratch_view =
+            post_scratch_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let wet_uniform_cap = 256usize;
+        let wet_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ink-brush-wet-uniforms"),
+            size: wet_uniform_cap as u64 * UNIFORM_STRIDE,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let wet_padded_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ink-brush-wet-padded-320"),
+            size: wgpu::Extent3d {
+                width: 320,
+                height: 320,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let wet_padded_view = wet_padded_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
         let commit_uniform_cap = 256usize;
         let commit_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ink-tile-commit-uniforms"),
@@ -1060,7 +899,7 @@ impl GpuBrushEngine {
             ..Default::default()
         });
 
-        let commit_buf_tile_cap = 32usize;
+        let commit_buf_tile_cap = 16usize;
         let commit_buf_bytes = (commit_buf_tile_cap * TILE_SIZE * TILE_SIZE * 4) as u64;
         let commit_rgba8_storage_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ink-tile-commit-rgba8-storage"),
@@ -1084,23 +923,17 @@ impl GpuBrushEngine {
         ];
 
         // Lean sparse pools (only allocate tiles touched by active stroke; grow dynamically)
-        let primary_pool = SparseStrokePool::new(device, "ink-stroke-primary-pool", 32);
-        let secondary_pool = SparseStrokePool::new(device, "ink-stroke-secondary-pool", 16);
-        let mid_pool = SparseStrokePool::new(device, "ink-stroke-mid-pool", 16);
-        let resolved_pool = SparseStrokePool::new(device, "ink-stroke-resolved-pool", 16);
-
-        let ribbon_pipeline = GpuRibbonPipeline::new(device);
-        let natural_paint = GpuNaturalPaintEngine::new(device);
+        let primary_pool = SparseStrokePool::new(device, "ink-stroke-primary-pool", 16);
+        let secondary_pool = SparseStrokePool::new(device, "ink-stroke-secondary-pool", 4);
+        let mid_pool = SparseStrokePool::new(device, "ink-stroke-mid-pool", 4);
+        let resolved_pool = SparseStrokePool::new(device, "ink-stroke-resolved-pool", 4);
 
         Self {
             tip_cache,
             tip_sampler,
             paper_sampler,
             dab_bgl,
-            dab_tile_normal_pipeline,
-            dab_viewport_normal_pipeline,
-            dab_viewport_compare_pipeline,
-            dab_viewport_dst_over_pipeline,
+            dab_pipelines,
             dab_compute_bgl,
             dab_compute_pipeline,
             dab_compute_uniform_buf,
@@ -1121,8 +954,7 @@ impl GpuBrushEngine {
             post_scratch_tex,
             post_scratch_view,
             wet_bgl,
-            wet_horiz_pipeline,
-            wet_vert_pipeline,
+            wet_pipelines,
             wet_uniform_buf,
             wet_uniform_cap,
             _wet_padded_tex: wet_padded_tex,
@@ -1161,6 +993,331 @@ impl GpuBrushEngine {
             use_resolved_output: false,
             is_selection_brush_stroke: false,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn export_shared_pipelines(&self) -> SharedBrushPipelines {
+        SharedBrushPipelines {
+            dab_bgl: self.dab_bgl.clone(),
+            dab_pipelines: Arc::clone(&self.dab_pipelines),
+            dab_compute_bgl: self.dab_compute_bgl.clone(),
+            dab_compute_pipeline: Arc::clone(&self.dab_compute_pipeline),
+            post_bgl: self.post_bgl.clone(),
+            post_pipeline: Arc::clone(&self.post_pipeline),
+            wet_bgl: self.wet_bgl.clone(),
+            wet_pipelines: Arc::clone(&self.wet_pipelines),
+            commit_bgl: self.commit_bgl.clone(),
+            commit_pipeline: Arc::clone(&self.commit_pipeline),
+            ribbon: self.ribbon_pipeline.prewarm_handles(),
+            natural_paint: self.natural_paint.export_shared_pipelines(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_shared_pipelines(
+        mut self,
+        device: &wgpu::Device,
+        shared: &SharedBrushPipelines,
+    ) -> Self {
+        self.dab_bgl = shared.dab_bgl.clone();
+        self.dab_pipelines = Arc::clone(&shared.dab_pipelines);
+        self.dab_compute_bgl = shared.dab_compute_bgl.clone();
+        self.dab_compute_pipeline = Arc::clone(&shared.dab_compute_pipeline);
+        self.post_bgl = shared.post_bgl.clone();
+        self.post_pipeline = Arc::clone(&shared.post_pipeline);
+        self.wet_bgl = shared.wet_bgl.clone();
+        self.wet_pipelines = Arc::clone(&shared.wet_pipelines);
+        self.commit_bgl = shared.commit_bgl.clone();
+        self.commit_pipeline = Arc::clone(&shared.commit_pipeline);
+        self.cached_dab_bgs = [None, None];
+        self.ribbon_pipeline = self
+            .ribbon_pipeline
+            .with_shared_pipelines(shared.ribbon.0.clone(), Arc::clone(&shared.ribbon.1));
+        self.natural_paint = self
+            .natural_paint
+            .with_shared_pipelines(device, &shared.natural_paint);
+        self
+    }
+
+    fn compile_dab_pipelines(
+        device: &wgpu::Device,
+        dab_bgl: &wgpu::BindGroupLayout,
+    ) -> DabRenderPipelines {
+        let dab_shader_src = build_brush_dab_wgsl();
+        let dab_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ink-brush-dab-shader"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Owned(dab_shader_src)),
+        });
+        let dab_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ink-brush-dab-pl"),
+            bind_group_layouts: &[Some(dab_bgl)],
+            immediate_size: 0,
+        });
+        let compare_blend = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Max,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Max,
+            },
+        };
+        let dst_over_blend = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::OneMinusDstAlpha,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::OneMinusDstAlpha,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        };
+        let make_dab_pipeline = |label: &str, vs: &str, blend: wgpu::BlendState| {
+            let instance_attrs = [
+                wgpu::VertexAttribute {
+                    offset: 0,
+                    shader_location: 0,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 16,
+                    shader_location: 1,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 32,
+                    shader_location: 2,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 48,
+                    shader_location: 3,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 64,
+                    shader_location: 4,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+            ];
+            let instance_layout = wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<GpuBrushDab>() as u64,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &instance_attrs,
+            };
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&dab_pl),
+                vertex: wgpu::VertexState {
+                    module: &dab_shader,
+                    entry_point: Some(vs),
+                    buffers: &[Some(instance_layout)],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &dab_shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba16Float,
+                        blend: Some(blend),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        DabRenderPipelines {
+            tile_normal: make_dab_pipeline(
+                "ink-brush-dab-tile-normal",
+                "vs_tile",
+                wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+            ),
+            viewport_normal: make_dab_pipeline(
+                "ink-brush-dab-viewport-normal",
+                "vs_viewport",
+                wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+            ),
+            viewport_compare: make_dab_pipeline(
+                "ink-brush-dab-viewport-compare",
+                "vs_viewport",
+                compare_blend,
+            ),
+            viewport_dst_over: make_dab_pipeline(
+                "ink-brush-dab-viewport-dst-over",
+                "vs_viewport",
+                dst_over_blend,
+            ),
+        }
+    }
+
+    fn compile_dab_compute_pipeline(
+        device: &wgpu::Device,
+        dab_compute_bgl: &wgpu::BindGroupLayout,
+    ) -> wgpu::ComputePipeline {
+        let dab_compute_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ink-brush-dab-compute-shader"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Owned(build_stroke_dab_compute_wgsl())),
+        });
+        let dab_compute_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ink-brush-dab-compute-pl"),
+            bind_group_layouts: &[Some(dab_compute_bgl)],
+            immediate_size: 0,
+        });
+        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("ink-brush-dab-compute-pipeline"),
+            layout: Some(&dab_compute_pl),
+            module: &dab_compute_shader,
+            entry_point: Some("cs_stamp"),
+            compilation_options: Default::default(),
+            cache: None,
+        })
+    }
+
+    fn compile_post_pipeline(
+        device: &wgpu::Device,
+        post_bgl: &wgpu::BindGroupLayout,
+    ) -> wgpu::ComputePipeline {
+        let post_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ink-brush-post-shader"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Owned(build_stroke_post_tile_wgsl())),
+        });
+        let post_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ink-brush-post-pl"),
+            bind_group_layouts: &[Some(post_bgl)],
+            immediate_size: 0,
+        });
+        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("ink-brush-post-pipeline"),
+            layout: Some(&post_pl),
+            module: &post_shader,
+            entry_point: Some("cs_main"),
+            compilation_options: Default::default(),
+            cache: None,
+        })
+    }
+
+    fn compile_wet_pipelines(
+        device: &wgpu::Device,
+        wet_bgl: &wgpu::BindGroupLayout,
+    ) -> WetEdgePipelines {
+        let wet_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ink-brush-wet-shader"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Owned(build_wet_edge_tile_wgsl())),
+        });
+        let wet_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ink-brush-wet-pl"),
+            bind_group_layouts: &[Some(wet_bgl)],
+            immediate_size: 0,
+        });
+        let (horiz, vert) = rayon::join(
+            || {
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("ink-brush-wet-horiz"),
+                    layout: Some(&wet_pl),
+                    module: &wet_shader,
+                    entry_point: Some("cs_wet_horiz"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                })
+            },
+            || {
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("ink-brush-wet-vert"),
+                    layout: Some(&wet_pl),
+                    module: &wet_shader,
+                    entry_point: Some("cs_wet_vert"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                })
+            },
+        );
+        WetEdgePipelines { horiz, vert }
+    }
+
+    fn compile_commit_pipeline(
+        device: &wgpu::Device,
+        commit_bgl: &wgpu::BindGroupLayout,
+    ) -> wgpu::ComputePipeline {
+        let commit_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ink-tile-commit-shader"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Owned(build_tile_commit_compute_wgsl())),
+        });
+        let commit_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ink-tile-commit-pl"),
+            bind_group_layouts: &[Some(commit_bgl)],
+            immediate_size: 0,
+        });
+        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("ink-tile-commit-pipeline"),
+            layout: Some(&commit_pl),
+            module: &commit_shader,
+            entry_point: Some("cs_commit"),
+            compilation_options: Default::default(),
+            cache: None,
+        })
+    }
+
+    /// Builds a self-contained prewarm task covering Brush, Ribbon, Paper Texture, and Natural Paint
+    /// pipelines so `GpuRenderer::spawn_background_prewarm` can run it on a dedicated isolated
+    /// low-priority pool without starving global Rayon file I/O threads.
+    pub(crate) fn build_prewarm_task(
+        &self,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+    ) -> Box<dyn FnOnce() + Send + 'static> {
+        let dab_cell = Arc::clone(&self.dab_pipelines);
+        let dab_bgl = self.dab_bgl.clone();
+        let dab_compute_cell = Arc::clone(&self.dab_compute_pipeline);
+        let dab_compute_bgl = self.dab_compute_bgl.clone();
+        let post_cell = Arc::clone(&self.post_pipeline);
+        let post_bgl = self.post_bgl.clone();
+        let wet_cell = Arc::clone(&self.wet_pipelines);
+        let wet_bgl = self.wet_bgl.clone();
+        let commit_cell = Arc::clone(&self.commit_pipeline);
+        let commit_bgl = self.commit_bgl.clone();
+        let (ribbon_bgl, ribbon_cell) = self.ribbon_pipeline.prewarm_handles();
+        let default_paper_cell = self.tip_cache.default_paper_slot();
+        let np_task = self.natural_paint.build_prewarm_task(device.clone());
+
+        Box::new(move || {
+            // Compile interactive brush dab + commit pipelines first so first pen-down is instant
+            rayon::join(
+                || {
+                    let _ = dab_cell.get_or_init(|| Self::compile_dab_pipelines(&device, &dab_bgl));
+                    let _ = commit_cell
+                        .get_or_init(|| Self::compile_commit_pipeline(&device, &commit_bgl));
+                    let _ = post_cell
+                        .get_or_init(|| Self::compile_post_pipeline(&device, &post_bgl));
+                },
+                || {
+                    let _ = TipTextureCache::ensure_default_paper_in_slot(
+                        &default_paper_cell,
+                        &device,
+                        &queue,
+                    );
+                    let _ = dab_compute_cell.get_or_init(|| {
+                        Self::compile_dab_compute_pipeline(&device, &dab_compute_bgl)
+                    });
+                    let _ =
+                        wet_cell.get_or_init(|| Self::compile_wet_pipelines(&device, &wet_bgl));
+                    let _ = ribbon_cell
+                        .get_or_init(|| GpuRibbonPipeline::compile_pipelines(&device, &ribbon_bgl));
+                },
+            );
+            if let Some(np) = np_task {
+                np();
+            }
+        })
     }
 
     #[inline]
@@ -2086,6 +2243,9 @@ impl GpuBrushEngine {
 
         if primary_use_compute {
             if let Some(ref cbg) = prim_compute_bg {
+                let dab_compute_pipe = self
+                    .dab_compute_pipeline
+                    .get_or_init(|| Self::compile_dab_compute_pipeline(device, &self.dab_compute_bgl));
                 for (i, &(_, slot, _, _, _)) in primary_jobs.iter().enumerate() {
                     let dyn_off = (i as u32) * (UNIFORM_STRIDE as u32);
                     {
@@ -2093,7 +2253,7 @@ impl GpuBrushEngine {
                             label: Some("ink-brush-dab-compute-primary"),
                             timestamp_writes: None,
                         });
-                        cp.set_pipeline(&self.dab_compute_pipeline);
+                        cp.set_pipeline(dab_compute_pipe);
                         cp.set_bind_group(0, cbg, &[dyn_off]);
                         cp.dispatch_workgroups(16, 16, 1);
                     }
@@ -2123,6 +2283,9 @@ impl GpuBrushEngine {
                 }
             }
         } else if let Some(p_bg_idx) = prim_bg_slot {
+            let dab_pipes = self
+                .dab_pipelines
+                .get_or_init(|| Self::compile_dab_pipelines(device, &self.dab_bgl));
             let p_bg = &self.cached_dab_bgs[p_bg_idx]
                 .as_ref()
                 .expect("cached primary dab_bg")
@@ -2149,7 +2312,7 @@ impl GpuBrushEngine {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-                rp.set_pipeline(&self.dab_tile_normal_pipeline);
+                rp.set_pipeline(&dab_pipes.tile_normal);
                 rp.set_bind_group(0, p_bg, &[dyn_off]);
                 rp.set_vertex_buffer(0, self.dab_instance_buf.slice(..));
                 rp.draw(0..6, start..(start + count));
@@ -2158,6 +2321,9 @@ impl GpuBrushEngine {
 
         if secondary_use_compute {
             if let Some(ref cbg) = sec_compute_bg {
+                let dab_compute_pipe = self
+                    .dab_compute_pipeline
+                    .get_or_init(|| Self::compile_dab_compute_pipeline(device, &self.dab_compute_bgl));
                 let base_idx = primary_jobs.len();
                 for (j, &(_, slot, _, _, _)) in secondary_jobs.iter().enumerate() {
                     let dyn_off = ((base_idx + j) as u32) * (UNIFORM_STRIDE as u32);
@@ -2166,7 +2332,7 @@ impl GpuBrushEngine {
                             label: Some("ink-brush-dab-compute-secondary"),
                             timestamp_writes: None,
                         });
-                        cp.set_pipeline(&self.dab_compute_pipeline);
+                        cp.set_pipeline(dab_compute_pipe);
                         cp.set_bind_group(0, cbg, &[dyn_off]);
                         cp.dispatch_workgroups(16, 16, 1);
                     }
@@ -2196,6 +2362,9 @@ impl GpuBrushEngine {
                 }
             }
         } else if let Some(s_bg_idx) = sec_bg_slot {
+            let dab_pipes = self
+                .dab_pipelines
+                .get_or_init(|| Self::compile_dab_pipelines(device, &self.dab_bgl));
             let s_bg = &self.cached_dab_bgs[s_bg_idx]
                 .as_ref()
                 .expect("cached secondary dab_bg")
@@ -2223,7 +2392,7 @@ impl GpuBrushEngine {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-                rp.set_pipeline(&self.dab_tile_normal_pipeline);
+                rp.set_pipeline(&dab_pipes.tile_normal);
                 rp.set_bind_group(0, s_bg, &[dyn_off]);
                 rp.set_vertex_buffer(0, self.dab_instance_buf.slice(..));
                 rp.draw(0..6, start..(start + count));
@@ -2710,6 +2879,9 @@ impl GpuBrushEngine {
             } else {
                 &self.secondary_pool.texture
             };
+            let dab_compute_pipe = self
+                .dab_compute_pipeline
+                .get_or_init(|| Self::compile_dab_compute_pipeline(device, &self.dab_compute_bgl));
             for (i, &(_, slot, _, _, _)) in tile_jobs.iter().enumerate() {
                 let dyn_off = (i as u32) * (UNIFORM_STRIDE as u32);
                 {
@@ -2717,7 +2889,7 @@ impl GpuBrushEngine {
                         label: Some("ink-brush-dab-compute-stream"),
                         timestamp_writes: None,
                     });
-                    cp.set_pipeline(&self.dab_compute_pipeline);
+                    cp.set_pipeline(dab_compute_pipe);
                     cp.set_bind_group(0, &cbg, &[dyn_off]);
                     cp.dispatch_workgroups(16, 16, 1);
                 }
@@ -2778,6 +2950,9 @@ impl GpuBrushEngine {
             }
             queue.write_buffer(&self.dab_uniform_buf, 0, &uniform_bytes);
 
+            let dab_pipes = self
+                .dab_pipelines
+                .get_or_init(|| Self::compile_dab_pipelines(device, &self.dab_bgl));
             let dab_bg = &self.cached_dab_bgs[dab_bg_slot]
                 .as_ref()
                 .expect("cached dab_bg")
@@ -2809,7 +2984,7 @@ impl GpuBrushEngine {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-                rp.set_pipeline(&self.dab_tile_normal_pipeline);
+                rp.set_pipeline(&dab_pipes.tile_normal);
                 rp.set_bind_group(0, dab_bg, &[dyn_off]);
                 rp.set_vertex_buffer(0, self.dab_instance_buf.slice(..));
                 rp.draw(0..6, start..(start + count));
@@ -2991,6 +3166,9 @@ impl GpuBrushEngine {
             } else {
                 &self.resolved_pool.texture
             };
+            let post_pipe = self
+                .post_pipeline
+                .get_or_init(|| Self::compile_post_pipeline(device, &self.post_bgl));
             for (i, &(_, _, _, dst_slot)) in post_jobs.iter().enumerate() {
                 let dyn_off = (i as u32) * (UNIFORM_STRIDE as u32);
                 {
@@ -2998,7 +3176,7 @@ impl GpuBrushEngine {
                         label: Some("ink-brush-post-pass"),
                         timestamp_writes: None,
                     });
-                    cp.set_pipeline(&self.post_pipeline);
+                    cp.set_pipeline(post_pipe);
                     cp.set_bind_group(0, &post_bg, &[dyn_off]);
                     cp.dispatch_workgroups(16, 16, 1);
                 }
@@ -3165,6 +3343,9 @@ impl GpuBrushEngine {
                     ],
                 });
 
+                let wet_pipes = self
+                    .wet_pipelines
+                    .get_or_init(|| Self::compile_wet_pipelines(device, &self.wet_bgl));
                 for (i, &(_, dst_slot)) in wet_jobs.iter().enumerate() {
                     let dyn_off = (i as u32) * (UNIFORM_STRIDE as u32);
                     {
@@ -3172,7 +3353,7 @@ impl GpuBrushEngine {
                             label: Some("ink-brush-wet-horiz-pass"),
                             timestamp_writes: None,
                         });
-                        cp.set_pipeline(&self.wet_horiz_pipeline);
+                        cp.set_pipeline(&wet_pipes.horiz);
                         cp.set_bind_group(0, &wet_h_bg, &[dyn_off]);
                         cp.dispatch_workgroups(20, 20, 1);
                     }
@@ -3181,7 +3362,7 @@ impl GpuBrushEngine {
                             label: Some("ink-brush-wet-vert-pass"),
                             timestamp_writes: None,
                         });
-                        cp.set_pipeline(&self.wet_vert_pipeline);
+                        cp.set_pipeline(&wet_pipes.vert);
                         cp.set_bind_group(0, &wet_v_bg, &[dyn_off]);
                         cp.dispatch_workgroups(16, 16, 1);
                     }
@@ -3270,10 +3451,13 @@ impl GpuBrushEngine {
             .expect("cached dab_bg")
             .1;
 
+        let dab_pipes = self
+            .dab_pipelines
+            .get_or_init(|| Self::compile_dab_pipelines(device, &self.dab_bgl));
         let pipeline = if is_direct_replace {
             // Direct-replace LiveStroke already contains ActiveBase + stroke tiles;
             // overlay transient predicted head with Source-Over.
-            &self.dab_viewport_normal_pipeline
+            &dab_pipes.viewport_normal
         } else if brush.is_color_tip
             || brush.is_dual_tone_tip
             || (brush.dynamics.color_jitter_enabled && brush.dynamics.color_jitter_per_dab)
@@ -3281,11 +3465,11 @@ impl GpuBrushEngine {
             // Multi-color / per-dab color-jitter brushes: paint predicted tip strictly behind
             // already-committed stroke pixels (DstOver) so overlapping tip never double-alpha pops
             // or corrupts committed colors via channel-wise Max.
-            &self.dab_viewport_dst_over_pipeline
+            &dab_pipes.viewport_dst_over
         } else {
             // Uniform-color brushes: Max blend prevents double-alpha overlap popping over
             // already-committed semi-transparent stroke tiles at the brush tip!
-            &self.dab_viewport_compare_pipeline
+            &dab_pipes.viewport_compare
         };
 
         let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -3644,6 +3828,9 @@ impl GpuBrushEngine {
                 label: Some("ink-tile-commit-encoder"),
             });
 
+            let commit_pipe = self
+                .commit_pipeline
+                .get_or_init(|| Self::compile_commit_pipeline(device, &self.commit_bgl));
             for (i, &(_, _, _, dst_slot, _)) in resolved_jobs.iter().enumerate() {
                 let dyn_off = (i as u32) * (UNIFORM_STRIDE as u32);
                 {
@@ -3651,7 +3838,7 @@ impl GpuBrushEngine {
                         label: Some("ink-tile-commit-pass"),
                         timestamp_writes: None,
                     });
-                    cp.set_pipeline(&self.commit_pipeline);
+                    cp.set_pipeline(commit_pipe);
                     cp.set_bind_group(0, &commit_bg, &[dyn_off]);
                     cp.dispatch_workgroups(16, 16, 1);
                 }
@@ -3781,24 +3968,26 @@ impl GpuBrushEngine {
             return false;
         }
         let mut shrunk = false;
-        let prim_thresh = if force_baseline { 32 } else { 64 };
-        let aux_thresh = if force_baseline { 16 } else { 32 };
+        let prim_thresh = if force_baseline { 16 } else { 48 };
+        let aux_thresh = if force_baseline { 4 } else { 16 };
+        let prim_target = if force_baseline { 16 } else { 32 };
+        let aux_target = if force_baseline { 4 } else { 8 };
         if self.primary_pool.capacity > prim_thresh {
-            shrunk |= self.primary_pool.shrink_if_oversized(device, 32);
+            shrunk |= self.primary_pool.shrink_if_oversized(device, prim_target);
         }
         if self.secondary_pool.capacity > aux_thresh {
-            shrunk |= self.secondary_pool.shrink_if_oversized(device, 16);
+            shrunk |= self.secondary_pool.shrink_if_oversized(device, aux_target);
         }
         if self.mid_pool.capacity > aux_thresh {
-            shrunk |= self.mid_pool.shrink_if_oversized(device, 16);
+            shrunk |= self.mid_pool.shrink_if_oversized(device, aux_target);
         }
         if self.resolved_pool.capacity > aux_thresh {
-            shrunk |= self.resolved_pool.shrink_if_oversized(device, 16);
+            shrunk |= self.resolved_pool.shrink_if_oversized(device, aux_target);
         }
 
-        let commit_thresh = if force_baseline { 32 } else { 64 };
+        let commit_thresh = if force_baseline { 16 } else { 48 };
         if self.commit_buf_tile_cap > commit_thresh {
-            let base_cap = 32usize;
+            let base_cap = if force_baseline { 16usize } else { 32usize };
             let bytes = (base_cap * TILE_SIZE * TILE_SIZE * 4) as u64;
             self.commit_rgba8_storage_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("ink-tile-commit-rgba8-storage"),

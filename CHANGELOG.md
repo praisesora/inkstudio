@@ -1,5 +1,45 @@
 # Changelog
 
+## v2.0.1
+
+### New
+- Added a helpful on-screen recovery message if the graphics engine ever fails to start, with a 1-click button to switch to Software Compatibility Mode and restart, plus a `Copy Diagnostics` button and an automatic `engine.log` file for easier troubleshooting
+- You can now rearrange drawings on the Animation Timeline by dragging them to another frame or using the new Reorder (`←` / `→`) buttons and `Shift+Left` / `Shift+Right` shortcuts
+- Added frame counts (`1f`, `2f`, `3f`, etc.) right on every drawing/cel in the Animation Timeline
+- You can now change how many frames each drawing stays on screen by dragging its right edge on the timeline or using the `Frames` (`-` / `+` / `number`) control below the track
+
+### Improvements
+- The drawing engine now loads several times faster so slower laptops and PCs no longer time out while opening
+- Lower video memory usage on startup for better stability on laptops and integrated graphics
+- Automatic fallback to integrated graphics or software mode if your main graphics card fails to start, instead of leaving you with an empty screen
+- Graphics card preference in Performance settings (`High-Performance`, `Power-Saving`, `System Default`) now applies directly to the drawing engine
+- Dragging a drawing onto other drawings or extending its length automatically shifts neighboring cels out of the way instead of overwriting them, and expands the timeline if needed
+- Deleting a multi-frame drawing from the timeline now removes its whole held span cleanly instead of leaving a gap in the middle
+- Long timelines now scroll horizontally so every frame and cel stays easy to read and drag
+- Improved how monochrome canvases look when zoomed out: thin lines now stay smooth and clear instead of looking jagged, pixelated, or disappearing (including when black and white ink are on the same layer), while keeping sharp 1-bit pixels at 100% zoom and in exports
+- Rebuilt brush stabilization so strokes feel firm, direct, and predictable instead of floaty or "jelly-like"
+- Lines now turn and reverse right with your hand instead of sliding past corners or drifting after you stop
+- Low stabilization levels now scale smoothly from `0` without a sudden heavy jump at level `1`
+- Slow, careful strokes now stay steady and even without pulsing or jittering, and feel consistent across tablets and mice
+- Background startup work now stays out of the way so opening `.ink`, `.clip`, and `.psd` files stays fast and smooth
+- Smoother and more responsive interface when scrolling the brush list, switching themes, or loading custom brush tips and 3D models
+- Smaller desktop app install size
+
+### Bug Fixes
+- Fixed an issue on Windows 11 where the canvas could appear completely blank or frozen after opening or creating a new document, with empty layer thumbnails and strokes not showing up
+- Fixed the canvas failing to appear on PCs with certain third-party screen overlays or window tools (such as Discord Overlay, RivaTuner, or desktop visual tweaks)
+- Fixed startup failures caused by graphics drivers, low video memory, or conflicting system files on some Windows laptops and PCs
+- Fixed switching to `Canvas 2D (CPU)` / `Compatibility Mode` in Performance settings not actually switching the drawing engine to software mode after a restart
+- Fixed not being able to assign custom keyboard shortcuts in `Preferences` -> `Shortcuts` and in the Sub Tool shortcut popup (for example, assigning `Flip View Horizontally` to `Q`)
+- Fixed brush tips shooting ahead of the cursor while drawing and snapping back when slowing down or stopping
+- Fixed normal-speed strokes sliding past the spot where you lifted the pen on brushes with ending taper
+- Fixed tiny pen jitter at 0 stabilization creating shaky lines, and fixed very slow strokes occasionally dropping points
+- Fixed fast back-and-forth sketching and hatching briefly hitching on direction changes
+- Fixed tight curved lines sometimes snapping into unintended sharp corners or bulging slightly on bends
+- Fixed new canvases sometimes opening blank with `Ctrl+Z` not working if created right as the app finished starting up
+- Fixed reopening recent files sometimes failing instead of loading the file normally
+- Fixed opening one popup or dialog sometimes closing or hiding another open dialog
+
 ## v2.0.0
 
 ### New

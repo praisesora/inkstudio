@@ -64,30 +64,51 @@ export function formatByteSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+let cachedModelsDbFactory: IDBFactory | null = null;
+let cachedModelsDbPromise: Promise<IDBDatabase | null> | null = null;
+
 function openModelsDb(): Promise<IDBDatabase | null> {
-  return new Promise((resolve) => {
+  if (typeof indexedDB === 'undefined') {
+    return Promise.resolve(null);
+  }
+  if (cachedModelsDbPromise && cachedModelsDbFactory === indexedDB) {
+    return cachedModelsDbPromise;
+  }
+  const idb = indexedDB;
+  cachedModelsDbFactory = idb;
+  const promise = new Promise<IDBDatabase | null>((resolve) => {
     try {
-      if (typeof indexedDB === 'undefined') {
-        resolve(null);
-        return;
-      }
-      const req = indexedDB.open(STUDIO_3D_DB_NAME, STUDIO_3D_DB_VERSION);
+      const req = idb.open(STUDIO_3D_DB_NAME, STUDIO_3D_DB_VERSION);
       req.onupgradeneeded = () => {
         const db = req.result;
         if (!db.objectStoreNames.contains(STUDIO_3D_BLOB_STORE)) {
           db.createObjectStore(STUDIO_3D_BLOB_STORE, { keyPath: 'id' });
         }
       };
-      req.onsuccess = () => resolve(req.result);
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onclose = () => {
+          if (cachedModelsDbPromise === promise) cachedModelsDbPromise = null;
+        };
+        db.onversionchange = () => {
+          db.close();
+          if (cachedModelsDbPromise === promise) cachedModelsDbPromise = null;
+        };
+        resolve(db);
+      };
       req.onerror = () => {
+        if (cachedModelsDbPromise === promise) cachedModelsDbPromise = null;
         handleIndexedDbError(req.error);
         resolve(null);
       };
     } catch (err) {
+      if (cachedModelsDbPromise === promise) cachedModelsDbPromise = null;
       handleIndexedDbError(err);
       resolve(null);
     }
   });
+  cachedModelsDbPromise = promise;
+  return promise;
 }
 
 export async function saveCustom3DModelBlob(

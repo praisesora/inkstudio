@@ -90,7 +90,7 @@ fn interpolate_angle_deg(a: f32, b: f32, t: f32) -> f32 {
 
 /// Converts 4 knots `(p0, p1, p2, p3)` into a centripetal Catmull–Rom cubic Bézier segment
 /// spanning `p1 -> p2` with Barry–Goldman parameterization (`alpha = 0.5`), handle clamping
-/// (`0.48 * d12`), and degenerate micro-chord protection (`< 1e-3`).
+/// (`0.38 * d12`), and degenerate micro-chord protection (`< 1e-3`).
 ///
 /// Exact port of `SplineGenerator.centripetalCatmullRomToBezier`.
 pub fn centripetal_catmull_rom_to_bezier(
@@ -137,11 +137,11 @@ pub fn centripetal_catmull_rom_to_bezier(
         (m2x * scale, m2y * scale)
     };
 
-    // Clamp handle lengths to 0.48 * d12 and prevent backward-pointing handles (hairpin
-    // overshoot loops when two knots nearly reverse without an explicit sharp corner).
+    // Clamp handle lengths to 0.38 * d12 to prevent lateral bulge on sharp un-cornered bends
+    // and prevent backward-pointing handles (hairpin overshoot loops).
     let chord_ux = (p2.x - p1.x) / d12;
     let chord_uy = (p2.y - p1.y) / d12;
-    let max_handle = 0.48 * d12;
+    let max_handle = 0.38 * d12;
 
     let mut h1x = t1x / 3.0;
     let mut h1y = t1y / 3.0;
@@ -211,7 +211,7 @@ pub fn generate_provisional_segment(
     let m1x = ((p1.x - prev.x) / dt0 - (p2.x - prev.x) / (dt0 + dt1) + (p2.x - p1.x) / dt1) * dt1;
     let m1y = ((p1.y - prev.y) / dt0 - (p2.y - prev.y) / (dt0 + dt1) + (p2.y - p1.y) / dt1) * dt1;
 
-    let max_handle = 0.48 * d12;
+    let max_handle = 0.38 * d12;
     let chord_ux = chord_x / d12;
     let chord_uy = chord_y / d12;
     let mut h1x = m1x / 3.0;

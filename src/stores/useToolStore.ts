@@ -173,7 +173,7 @@ function createInitialBrushSettings(): { presetId: BrushPresetId; brushSettings:
       grain: effective.grain ?? 0,
       usePressure: effective.usePressure ?? true,
       smoothing: effective.smoothing ?? true,
-      stabilization: effective.stabilization ?? 20,
+      stabilization: effective.stabilization ?? 6,
       hardness: effective.hardness ?? 1.0,
       ...effective,
     } as BrushSettings,

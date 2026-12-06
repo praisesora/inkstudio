@@ -43,9 +43,12 @@ pub fn encode_rgba8_to_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u
     filtered_row[0] = 1; // PNG Sub filter (bpp = 4)
     for y in 0..(height as usize) {
         let row = &rgba[y * row_bytes..(y + 1) * row_bytes];
-        for i in 0..row_bytes {
-            let left = if i >= 4 { row[i - 4] } else { 0 };
-            filtered_row[1 + i] = row[i].wrapping_sub(left);
+        filtered_row[1..5].copy_from_slice(&row[0..4]);
+        for (dst, (&cur, &left)) in filtered_row[5..]
+            .iter_mut()
+            .zip(row[4..].iter().zip(row[..row_bytes - 4].iter()))
+        {
+            *dst = cur.wrapping_sub(left);
         }
         encoder
             .write_all(&filtered_row)
@@ -74,25 +77,36 @@ pub fn encode_rgba8_to_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u
 /// Standard RFC-4648 Base64 encoder for inline `data:image/png;base64,...` thumbnails.
 pub fn to_base64(data: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let b0 = chunk[0];
-        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
-        out.push(TABLE[(b0 >> 2) as usize] as char);
-        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[(((b1 & 0x0F) << 2) | (b2 >> 6)) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(b2 & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
-        }
+    let mut out = Vec::with_capacity(data.len().div_ceil(3) * 4);
+    let mut chunks = data.chunks_exact(3);
+    for c in &mut chunks {
+        let n = ((c[0] as usize) << 16) | ((c[1] as usize) << 8) | (c[2] as usize);
+        out.push(TABLE[(n >> 18) & 0x3F]);
+        out.push(TABLE[(n >> 12) & 0x3F]);
+        out.push(TABLE[(n >> 6) & 0x3F]);
+        out.push(TABLE[n & 0x3F]);
     }
-    out
+    let rem = chunks.remainder();
+    match rem.len() {
+        1 => {
+            let b0 = rem[0] as usize;
+            out.push(TABLE[b0 >> 2]);
+            out.push(TABLE[(b0 & 0x03) << 4]);
+            out.push(b'=');
+            out.push(b'=');
+        }
+        2 => {
+            let b0 = rem[0] as usize;
+            let b1 = rem[1] as usize;
+            out.push(TABLE[b0 >> 2]);
+            out.push(TABLE[((b0 & 0x03) << 4) | (b1 >> 4)]);
+            out.push(TABLE[(b1 & 0x0F) << 2]);
+            out.push(b'=');
+        }
+        _ => {}
+    }
+    // SAFETY: All pushed bytes are pure ASCII from `TABLE` or `b'='`.
+    unsafe { String::from_utf8_unchecked(out) }
 }
 
 pub fn png_bytes_to_data_url(png: &[u8]) -> String {

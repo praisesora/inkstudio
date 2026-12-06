@@ -5,6 +5,27 @@ use serde::{Deserialize, Serialize};
 use std::ffi::c_void;
 use std::sync::Arc;
 
+/// Preferred DX12 GPU adapter class for native engine initialization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GpuPowerPreference {
+    /// Prefer discrete / high-performance GPU, falling back to integrated GPU and WARP.
+    #[default]
+    HighPerformance,
+    /// Prefer integrated / low-power GPU, falling back to discrete GPU and WARP.
+    LowPower,
+    /// Follow OS default DXGI adapter order, falling back through all hardware adapters and WARP.
+    Default,
+}
+
+/// GPU adapter & fallback preferences passed into `GpuRenderer::new_with_options` / `EngineConfig`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GpuInitPreferences {
+    pub power_preference: GpuPowerPreference,
+    /// When true (Safe / Software Compatibility Mode), try Microsoft Basic Render Driver (WARP)
+    /// first, falling back to hardware adapters only if WARP is unavailable.
+    pub force_software_adapter: bool,
+}
+
 /// Physical client-pixel bounds of the canvas viewport cutout inside the host window.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

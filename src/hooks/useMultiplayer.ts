@@ -40,8 +40,7 @@ import {
   parseCollabTarget,
   ParsedCollabTarget,
 } from '../services/multiplayerService';
-import { WebRtcHostHub, WebRtcTurnConfig } from '../services/webrtcHostHub';
-import { WebRtcGuestClient } from '../services/webrtcGuestClient';
+import type { WebRtcTurnConfig } from '../services/webrtcHostHub';
 import {
   computeRoomTopicHash,
   generateP2pRoomCredentials,
@@ -857,6 +856,7 @@ export function useMultiplayer({
                 const { customSignalingUrl, turnConfig } = getWebRtcNetworkConfigFromSettings(
                   targetParams.customSignalingUrl
                 );
+                const { WebRtcGuestClient } = await import('../services/webrtcGuestClient');
                 const guestClient = new WebRtcGuestClient({
                   roomHash: targetParams.roomHash,
                   peerId: String(reconnectPeer.id),
@@ -2225,6 +2225,7 @@ export function useMultiplayer({
           role: 'host',
         };
 
+        const { WebRtcHostHub } = await import('../services/webrtcHostHub');
         const hub = new WebRtcHostHub({
           roomHash: creds.roomHash,
           hostPeerId: String(hostPeer.id),
@@ -2488,6 +2489,7 @@ export function useMultiplayer({
           isHost: false,
         };
 
+        const { WebRtcGuestClient } = await import('../services/webrtcGuestClient');
         const guestClient = new WebRtcGuestClient({
           roomHash,
           peerId: String(guestPeer.id),

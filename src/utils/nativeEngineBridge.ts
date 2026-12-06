@@ -162,6 +162,16 @@ export interface NativeCursorProOptions {
   centerDotMinRadiusCss: number;
 }
 
+export interface NativeEngineStatus {
+  active: boolean;
+  initializing: boolean;
+  initError: string | null;
+  adapterName: string;
+  backend: string;
+  compositionMode: string;
+  logPath: string;
+}
+
 export interface NativeEngineDiagnostics {
   ready: boolean;
   adapterName: string;
@@ -506,6 +516,7 @@ const EVENT_SELECTION_CHANGED = 'native-engine://selection-changed';
 const EVENT_AUTO_CREATED_CEL = 'native-engine://auto-created-cel';
 const EVENT_VIEWPORT_INVALIDATED = 'native-engine://viewport-invalidated';
 const EVENT_DEVICE_RECOVERED = 'native-engine://device-recovered';
+const EVENT_READY = 'native-engine://ready';
 
 // Cross-worker studio DOM event & storage contracts
 export const OCCLUDERS_DIRTY_EVENT = 'ink:occluders-dirty';
@@ -937,6 +948,9 @@ export async function initNativeEngineBridge(): Promise<boolean> {
       const invoke = await getTauriInvoke();
       const active = await invoke<boolean>('native_engine_is_active');
       const resolved = Boolean(active);
+      if (!resolved) {
+        initPromise = null;
+      }
       setCachedNativeActive(resolved);
       return resolved;
     } catch {
@@ -1832,8 +1846,9 @@ export async function buildNativeBrushConfigPayload(
     isEraser,
     isTransparentInk: Boolean(safeBs.isTransparentInk),
     isBgEraser: Boolean(isBgEraser),
-    // Decoupled from `sharpCorners`: speed-ending flick taper works whenever out-taper or speed taper is active
-    enableFlickTaper: Boolean(safeBs.taper?.useOut || safeBs.taper?.inOutBySpeed),
+    // Only enable ballistic post-lift flick extrapolation when speed-driven tapering is explicitly
+    // enabled (`inOutBySpeed`); geometric end tapering (`useOut`) must never slide past pen-up.
+    enableFlickTaper: Boolean(safeBs.taper?.inOutBySpeed),
     tipKey,
     subTipKeys,
     subTipOrder: safeBs.subTipOrder ?? 'sequential',
@@ -2080,6 +2095,9 @@ export async function getNativeDiagnostics(): Promise<NativeEngineDiagnostics | 
 // Phase 2: Document Lifecycle & Zero-Copy File I/O Commands
 // ---------------------------------------------------------------------------
 
+const inFlightCreatePromises = new Map<string, Promise<NativeDocumentMetaSnapshot | null>>();
+const inFlightOpenPromises = new Map<string, Promise<NativeOpenDocumentResult>>();
+
 export async function createNativeDocument(params: {
   docId: string;
   name: string;
@@ -2096,64 +2114,106 @@ export async function createNativeDocument(params: {
   if (!active) {
     return null;
   }
-  try {
-    const safeDims: CanvasDimensions = {
-      width:
-        typeof params.dimensions?.width === 'number' &&
-        Number.isFinite(params.dimensions.width) &&
-        params.dimensions.width >= 1
-          ? Math.round(params.dimensions.width)
-          : 1920,
-      height:
-        typeof params.dimensions?.height === 'number' &&
-        Number.isFinite(params.dimensions.height) &&
-        params.dimensions.height >= 1
-          ? Math.round(params.dimensions.height)
-          : 1080,
-      dpi:
-        typeof params.dimensions?.dpi === 'number' &&
-        Number.isFinite(params.dimensions.dpi) &&
-        params.dimensions.dpi >= 1
-          ? Math.round(params.dimensions.dpi)
-          : 300,
-    };
+
+  const resolvedDocId =
+    typeof params.docId === 'string' && params.docId ? params.docId : `doc-${Date.now()}`;
+  const existingInFlight = inFlightCreatePromises.get(resolvedDocId);
+  if (existingInFlight) {
+    return existingInFlight;
+  }
+
+  const safeDims: CanvasDimensions = {
+    width:
+      typeof params.dimensions?.width === 'number' &&
+      Number.isFinite(params.dimensions.width) &&
+      params.dimensions.width >= 1
+        ? Math.round(params.dimensions.width)
+        : 1920,
+    height:
+      typeof params.dimensions?.height === 'number' &&
+      Number.isFinite(params.dimensions.height) &&
+      params.dimensions.height >= 1
+        ? Math.round(params.dimensions.height)
+        : 1080,
+    dpi:
+      typeof params.dimensions?.dpi === 'number' &&
+      Number.isFinite(params.dimensions.dpi) &&
+      params.dimensions.dpi >= 1
+        ? Math.round(params.dimensions.dpi)
+        : 300,
+  };
+  const payload = {
+    docId: resolvedDocId,
+    name: typeof params.name === 'string' && params.name ? params.name : 'Untitled',
+    dimensions: safeDims,
+    colorMode: params.colorMode ?? 'color',
+    backgroundHex:
+      typeof params.backgroundHex === 'string' && params.backgroundHex.trim().length > 0
+        ? params.backgroundHex
+        : '#ffffff',
+    defaultToneFrequency:
+      typeof params.defaultToneFrequency === 'number' &&
+      Number.isFinite(params.defaultToneFrequency)
+        ? params.defaultToneFrequency
+        : 60,
+    canvasTexture: params.canvasTexture ?? null,
+  };
+
+  const attemptCreate = async (): Promise<NativeDocumentMetaSnapshot | null> => {
     const snap = await invokeNative<NativeDocumentMetaSnapshot | null | undefined>(
       'native_engine_create_document',
-      {
-        docId: typeof params.docId === 'string' && params.docId ? params.docId : `doc-${Date.now()}`,
-        name: typeof params.name === 'string' && params.name ? params.name : 'Untitled',
-        dimensions: safeDims,
-        colorMode: params.colorMode ?? 'color',
-        backgroundHex:
-          typeof params.backgroundHex === 'string' && params.backgroundHex.trim().length > 0
-            ? params.backgroundHex
-            : '#ffffff',
-        defaultToneFrequency:
-          typeof params.defaultToneFrequency === 'number' &&
-          Number.isFinite(params.defaultToneFrequency)
-            ? params.defaultToneFrequency
-            : 60,
-        canvasTexture: params.canvasTexture ?? null,
-      }
+      payload
     );
     if (!snap || typeof snap !== 'object') return null;
     return {
       ...snap,
       layers: Array.isArray(snap.layers) ? snap.layers : [],
     };
-  } catch {
-    return null;
-  }
+  };
+
+  const taskPromise = (async (): Promise<NativeDocumentMetaSnapshot | null> => {
+    try {
+      const snap = await attemptCreate();
+      if (snap) return snap;
+      console.warn('[NativeEngine] createNativeDocument returned empty snapshot, retrying once:', resolvedDocId);
+    } catch (err) {
+      console.warn('[NativeEngine] createNativeDocument failed, retrying once:', resolvedDocId, err);
+    }
+
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    if (!(await ensureNativeBridgeActive())) {
+      return null;
+    }
+    try {
+      return await attemptCreate();
+    } catch (retryErr) {
+      console.warn('[NativeEngine] createNativeDocument retry failed:', resolvedDocId, retryErr);
+      return null;
+    }
+  })().finally(() => {
+    if (inFlightCreatePromises.get(resolvedDocId) === taskPromise) {
+      inFlightCreatePromises.delete(resolvedDocId);
+    }
+  });
+
+  inFlightCreatePromises.set(resolvedDocId, taskPromise);
+  return taskPromise;
 }
 
 export async function openNativeDocumentFromPath(
   docId: string,
   path: string
 ): Promise<NativeOpenDocumentResult> {
-  return invokeNative<NativeOpenDocumentResult>('native_engine_open_file', {
+  const openPromise = invokeNative<NativeOpenDocumentResult>('native_engine_open_file', {
     docId,
     path,
+  }).finally(() => {
+    if (inFlightOpenPromises.get(docId) === openPromise) {
+      inFlightOpenPromises.delete(docId);
+    }
   });
+  inFlightOpenPromises.set(docId, openPromise);
+  return openPromise;
 }
 
 export async function openNativeDocumentBytes(
@@ -2161,17 +2221,25 @@ export async function openNativeDocumentBytes(
   fileName: string,
   bytes: Uint8Array
 ): Promise<NativeOpenDocumentResult> {
-  const invoke = await getTauriInvoke();
-  const payload =
-    bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
-      ? bytes
-      : bytes.slice();
-  return invoke<NativeOpenDocumentResult>('native_engine_open_file_bytes', payload, {
-    headers: {
-      'x-doc-id': encodeURIComponent(docId),
-      'x-file-name': encodeURIComponent(fileName),
-    },
+  const openPromise = (async () => {
+    const invoke = await getTauriInvoke();
+    const payload =
+      bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+        ? bytes
+        : bytes.slice();
+    return invoke<NativeOpenDocumentResult>('native_engine_open_file_bytes', payload, {
+      headers: {
+        'x-doc-id': encodeURIComponent(docId),
+        'x-file-name': encodeURIComponent(fileName),
+      },
+    });
+  })().finally(() => {
+    if (inFlightOpenPromises.get(docId) === openPromise) {
+      inFlightOpenPromises.delete(docId);
+    }
   });
+  inFlightOpenPromises.set(docId, openPromise);
+  return openPromise;
 }
 
 export async function saveNativeInkDocument(
@@ -2222,6 +2290,22 @@ export async function getNativeDocumentState(
   docId?: string
 ): Promise<NativeDocumentMetaSnapshot | null> {
   if (!(await ensureNativeBridgeActive())) return null;
+  if (docId) {
+    const pendingCreate = inFlightCreatePromises.get(docId);
+    if (pendingCreate) {
+      const created = await pendingCreate;
+      if (created) return created;
+    }
+    const pendingOpen = inFlightOpenPromises.get(docId);
+    if (pendingOpen) {
+      try {
+        const opened = await pendingOpen;
+        if (opened?.doc) return opened.doc;
+      } catch {
+        // Fall through to query live state if the open failed
+      }
+    }
+  }
   try {
     return await invokeNative<NativeDocumentMetaSnapshot | null>(
       'native_engine_get_document_state',
@@ -2764,6 +2848,42 @@ export function subscribeNativeAutoCreatedCel(
 
 export function subscribeNativeViewportInvalidated(cb: () => void): () => void {
   return subscribeTauriEvent<unknown>(EVENT_VIEWPORT_INVALIDATED, () => cb());
+}
+
+/**
+ * Non-blocking query returning current DX12 engine startup state, active adapter,
+ * initialization error (if any), and path to `engine.log`. Returns `null` outside Tauri desktop.
+ */
+export async function getNativeEngineStatus(): Promise<NativeEngineStatus | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  try {
+    const invoke = await getTauriInvoke();
+    const status = await invoke<NativeEngineStatus>('native_engine_get_status');
+    if (status?.active) {
+      setCachedNativeActive(true);
+      initPromise = Promise.resolve(true);
+    }
+    return status ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Subscribes to `native-engine://ready`, emitted by Rust when background DX12 initialization
+ * completes (successfully or with an error). Automatically promotes `isNativeCanvasActive()`
+ * to `true` if initialization finishes after the main window was revealed.
+ */
+export function subscribeNativeEngineReady(
+  cb: (status: NativeEngineStatus) => void
+): () => void {
+  return subscribeTauriEvent<NativeEngineStatus>(EVENT_READY, (status) => {
+    if (status?.active) {
+      setCachedNativeActive(true);
+      initPromise = Promise.resolve(true);
+    }
+    cb(status);
+  });
 }
 
 /**

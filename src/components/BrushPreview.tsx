@@ -62,6 +62,71 @@ function resolveCachedSubTips(
   return out.length > 0 ? out : undefined;
 }
 
+// Shared singleton IntersectionObserver & ResizeObserver across all <BrushPreview> rows
+// (collapses 100-200 per-item browser observer instances down to 2).
+let sharedVisibilityObserver: IntersectionObserver | null = null;
+let sharedVisibilityCtor: typeof IntersectionObserver | null = null;
+const visibilityCallbacks = new WeakMap<Element, () => void>();
+
+function observeBrushPreviewVisibility(el: Element, onVisible: () => void): () => void {
+  if (typeof IntersectionObserver === 'undefined') {
+    onVisible();
+    return () => {};
+  }
+  if (!sharedVisibilityObserver || sharedVisibilityCtor !== IntersectionObserver) {
+    sharedVisibilityCtor = IntersectionObserver;
+    sharedVisibilityObserver = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            const cb = visibilityCallbacks.get(entry.target);
+            if (cb) {
+              visibilityCallbacks.delete(entry.target);
+              sharedVisibilityObserver?.unobserve(entry.target);
+              cb();
+            }
+          }
+        }
+      },
+      { rootMargin: '140px 0px' }
+    );
+  }
+  visibilityCallbacks.set(el, onVisible);
+  sharedVisibilityObserver.observe(el);
+  return () => {
+    visibilityCallbacks.delete(el);
+    sharedVisibilityObserver?.unobserve(el);
+  };
+}
+
+let sharedResizeObserver: ResizeObserver | null = null;
+let sharedResizeCtor: typeof ResizeObserver | null = null;
+const resizeCallbacks = new WeakMap<Element, (width: number) => void>();
+
+function observeBrushPreviewWidth(el: Element, onWidth: (width: number) => void): () => void {
+  if (typeof ResizeObserver === 'undefined') {
+    return () => {};
+  }
+  if (!sharedResizeObserver || sharedResizeCtor !== ResizeObserver) {
+    sharedResizeCtor = ResizeObserver;
+    sharedResizeObserver = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const cb = resizeCallbacks.get(entry.target);
+        if (cb) {
+          const w = Math.round(entry.contentRect.width);
+          if (w > 20) cb(w);
+        }
+      }
+    });
+  }
+  resizeCallbacks.set(el, onWidth);
+  sharedResizeObserver.observe(el);
+  return () => {
+    resizeCallbacks.delete(el);
+    sharedResizeObserver?.unobserve(el);
+  };
+}
+
 export const BrushPreview: React.FC<BrushPreviewProps> = React.memo(({
   preset = DEFAULT_BRUSH_PRESET_ID,
   settings,
@@ -260,20 +325,7 @@ export const BrushPreview: React.FC<BrushPreviewProps> = React.memo(({
     const container = containerRef.current;
     if (!container) return;
 
-    const observer = new IntersectionObserver(
-      (entries) => {
-        for (const entry of entries) {
-          if (entry.isIntersecting) {
-            setIsVisible(true);
-            observer.disconnect();
-            break;
-          }
-        }
-      },
-      { rootMargin: '140px 0px' }
-    );
-    observer.observe(container);
-    return () => observer.disconnect();
+    return observeBrushPreviewVisibility(container, () => setIsVisible(true));
   }, [lazy, isVisible]);
 
   // ResizeObserver for auto-responsive width when fixedWidth is not supplied
@@ -286,17 +338,7 @@ export const BrushPreview: React.FC<BrushPreviewProps> = React.memo(({
     const container = containerRef.current;
     if (!container || typeof ResizeObserver === 'undefined') return;
 
-    const observer = new ResizeObserver((entries) => {
-      for (const entry of entries) {
-        const w = Math.round(entry.contentRect.width);
-        if (w > 20) {
-          setMeasuredWidth(w);
-        }
-      }
-    });
-
-    observer.observe(container);
-    return () => observer.disconnect();
+    return observeBrushPreviewWidth(container, (w) => setMeasuredWidth(w));
   }, [fixedWidth]);
 
   // Render stroke preview through the full unified renderCompleteStroke pipeline

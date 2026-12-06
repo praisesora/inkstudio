@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { AlertTriangle, Keyboard, Trash2, X } from 'lucide-react';
 import {
   CommandDefinition,
+  cloneKeyboardEventLike,
   formatShortcutFromEvent,
   formatShortcutLabel,
   getOsModifierDisplayName,
@@ -70,10 +71,11 @@ export const SubToolShortcutModal: React.FC<SubToolShortcutModalProps> = ({
         return;
       }
 
-      const captured = formatShortcutFromEvent({
-        ...ev,
-        metaKey: Boolean(ev.metaKey || osModifierPinned),
-      });
+      const captured = formatShortcutFromEvent(
+        cloneKeyboardEventLike(ev, {
+          metaKey: Boolean(ev.metaKey || osModifierPinned),
+        })
+      );
       if (!captured) return;
 
       const conflicts = findShortcutConflicts(commandId, captured, shortcuts, allCommands);
@@ -90,6 +92,7 @@ export const SubToolShortcutModal: React.FC<SubToolShortcutModalProps> = ({
       if (isImeComposing(e)) return;
       e.preventDefault();
       e.stopPropagation();
+      if (e.repeat) return;
       processCapture(e);
     };
 

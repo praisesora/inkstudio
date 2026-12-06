@@ -30,7 +30,10 @@ import {
   useToolStore,
   useUiStore,
 } from '../../stores';
-import { setLanguagePreference } from '../../i18n';
+import { registerJaDictionary, setLanguagePreference } from '../../i18n';
+import { JA_DICTIONARY } from '../../i18n/ja';
+
+registerJaDictionary(JA_DICTIONARY);
 
 class MiniText {
   nodeType = 3;

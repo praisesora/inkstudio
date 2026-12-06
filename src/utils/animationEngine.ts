@@ -6,12 +6,25 @@ import {
   flattenNativeDocument,
 } from './nativeEngineBridge';
 
+export const MAX_ANIMATION_FRAMES = 240;
+
 export interface OnionSkinFrameInfo {
   frame: number;
   layerId: string;
   tint: string;
   opacity: number;
   direction: 'prev' | 'next';
+}
+
+export interface AnimationCelSpan {
+  /** 0-based first frame of this contiguous cel exposure */
+  startFrame: number;
+  /** Number of consecutive frames this cel is held (frame count, >= 1) */
+  duration: number;
+  /** Layer ID assigned to every frame in [startFrame, startFrame + duration - 1] */
+  layerId: string;
+  /** 1-based ordinal index among all cel spans on the timeline */
+  celIndex: number;
 }
 
 function isBackgroundAnimationLayer(layer: LayerItem): boolean {
@@ -84,6 +97,335 @@ export function removeFrameCel(
     ...timeline,
     cels: newCels,
   };
+}
+
+/**
+ * Decomposes `timeline.cels` into maximal contiguous cel spans (`startFrame`, `duration`, `layerId`).
+ * Adjacent frames referencing the same layer form a single held drawing/cel span.
+ */
+export function getCelSpans(
+  timeline: AnimationTimeline,
+  validLayerIds?: ReadonlySet<string>
+): AnimationCelSpan[] {
+  const spans: AnimationCelSpan[] = [];
+  const total = Math.max(0, Math.floor(timeline.totalFrames));
+
+  let active: AnimationCelSpan | null = null;
+  for (let f = 0; f < total; f++) {
+    const layerId = timeline.cels[f];
+    const valid = Boolean(layerId && (!validLayerIds || validLayerIds.has(layerId)));
+    if (!valid || !layerId) {
+      active = null;
+      continue;
+    }
+
+    if (active && active.layerId === layerId && active.startFrame + active.duration === f) {
+      active.duration += 1;
+    } else {
+      active = {
+        startFrame: f,
+        duration: 1,
+        layerId,
+        celIndex: spans.length + 1,
+      };
+      spans.push(active);
+    }
+  }
+
+  return spans;
+}
+
+/**
+ * Returns the contiguous cel span covering `frame`, or `null` if that frame is empty.
+ */
+export function getCelSpanAtFrame(
+  timeline: AnimationTimeline,
+  frame: number,
+  validLayerIds?: ReadonlySet<string>
+): AnimationCelSpan | null {
+  const spans = getCelSpans(timeline, validLayerIds);
+  for (const span of spans) {
+    if (frame >= span.startFrame && frame < span.startFrame + span.duration) {
+      return span;
+    }
+  }
+  return null;
+}
+
+function buildCelsRecordFromSpans(
+  spans: ReadonlyArray<{ startFrame: number; duration: number; layerId: string }>
+): Record<number, string> {
+  const nextCels: Record<number, string> = {};
+  for (const span of spans) {
+    for (let offset = 0; offset < span.duration; offset++) {
+      nextCels[span.startFrame + offset] = span.layerId;
+    }
+  }
+  return nextCels;
+}
+
+function spansOverlap(aStart: number, aDur: number, bStart: number, bDur: number): boolean {
+  return aStart < bStart + bDur && bStart < aStart + aDur;
+}
+
+/**
+ * Removes the entire contiguous cel span covering `frame` (so deleting a held 3-frame cel
+ * deletes all 3 exposure frames cleanly instead of punching a hole in the middle).
+ */
+export function removeCelSpanAtFrame(
+  timeline: AnimationTimeline,
+  frame: number,
+  validLayerIds?: ReadonlySet<string>
+): AnimationTimeline {
+  const span = getCelSpanAtFrame(timeline, frame, validLayerIds);
+  if (!span) {
+    return removeFrameCel(timeline, frame);
+  }
+  const newCels = { ...timeline.cels };
+  for (let f = span.startFrame; f < span.startFrame + span.duration; f++) {
+    delete newCels[f];
+  }
+  return {
+    ...timeline,
+    cels: newCels,
+  };
+}
+
+/**
+ * Changes the frame count (exposure/hold duration) of the cel span covering `frameInSpan`.
+ * - Shrinking trims trailing frames (minimum 1 frame), leaving empty frames for in-betweens
+ *   without shifting downstream keyframe timing.
+ * - Expanding fills empty frames first and ripple-pushes colliding downstream cels right,
+ *   auto-expanding `totalFrames` up to `MAX_ANIMATION_FRAMES` without ever overwriting cels.
+ */
+export function setCelSpanDuration(
+  timeline: AnimationTimeline,
+  frameInSpan: number,
+  newDuration: number,
+  validLayerIds?: ReadonlySet<string>
+): AnimationTimeline {
+  const spans = getCelSpans(timeline, validLayerIds);
+  const targetIdx = spans.findIndex(
+    (s) => frameInSpan >= s.startFrame && frameInSpan < s.startFrame + s.duration
+  );
+  if (targetIdx < 0) return timeline;
+
+  const target = spans[targetIdx];
+  const clamped = Math.max(
+    1,
+    Math.min(MAX_ANIMATION_FRAMES - target.startFrame, Math.floor(newDuration))
+  );
+  if (!Number.isFinite(clamped) || clamped === target.duration) return timeline;
+
+  const before = spans.slice(0, targetIdx);
+  const after = spans.slice(targetIdx + 1);
+
+  if (clamped < target.duration) {
+    const updatedSpans = [
+      ...before,
+      { startFrame: target.startFrame, duration: clamped, layerId: target.layerId },
+      ...after,
+    ];
+    let nextCurrentFrame = timeline.currentFrame;
+    if (
+      nextCurrentFrame >= target.startFrame + clamped &&
+      nextCurrentFrame < target.startFrame + target.duration
+    ) {
+      nextCurrentFrame = target.startFrame + clamped - 1;
+    }
+    return {
+      ...timeline,
+      cels: buildCelsRecordFromSpans(updatedSpans),
+      currentFrame: nextCurrentFrame,
+    };
+  }
+
+  const placeAfter = (endFrame: number) => {
+    let cursor = endFrame;
+    const placed: Array<{ startFrame: number; duration: number; layerId: string }> = [];
+    for (const s of after) {
+      const start = Math.max(s.startFrame, cursor);
+      placed.push({ startFrame: start, duration: s.duration, layerId: s.layerId });
+      cursor = start + s.duration;
+    }
+    return { placed, maxEnd: cursor };
+  };
+
+  let validDuration = clamped;
+  let result = placeAfter(target.startFrame + validDuration);
+  while (result.maxEnd > MAX_ANIMATION_FRAMES && validDuration > target.duration) {
+    validDuration -= 1;
+    result = placeAfter(target.startFrame + validDuration);
+  }
+  if (validDuration === target.duration || result.maxEnd > MAX_ANIMATION_FRAMES) {
+    return timeline;
+  }
+
+  const updatedSpans = [
+    ...before,
+    { startFrame: target.startFrame, duration: validDuration, layerId: target.layerId },
+    ...result.placed,
+  ];
+  return {
+    ...timeline,
+    totalFrames: Math.max(timeline.totalFrames, result.maxEnd),
+    cels: buildCelsRecordFromSpans(updatedSpans),
+  };
+}
+
+/**
+ * Rearranges a drawing/cel span to a new position on the timeline without ever overwriting
+ * or splitting other drawings:
+ * - Dropping onto empty frames places the cel freely at `targetStartFrame` (pose-to-pose timing).
+ * - Dropping right onto a contiguous packed sequence shifts intervening cels left to close the gap
+ *   and places the moved cel immediately after the target cel.
+ * - Dropping onto an occupied cel (left or across a gap) inserts cleanly without splitting cels
+ *   and ripple-pushes colliding cels right (auto-expanding `totalFrames` up to `MAX_ANIMATION_FRAMES`).
+ */
+export function moveCelSpan(
+  timeline: AnimationTimeline,
+  sourceFrame: number,
+  targetStartFrame: number,
+  validLayerIds?: ReadonlySet<string>
+): AnimationTimeline {
+  const spans = getCelSpans(timeline, validLayerIds);
+  const srcIdx = spans.findIndex(
+    (s) => sourceFrame >= s.startFrame && sourceFrame < s.startFrame + s.duration
+  );
+  if (srcIdx < 0) return timeline;
+
+  const moving = spans[srcIdx];
+  const dur = moving.duration;
+  const dest = Math.max(0, Math.min(MAX_ANIMATION_FRAMES - dur, Math.floor(targetStartFrame)));
+  if (!Number.isFinite(dest) || dest === moving.startFrame) return timeline;
+
+  const others = spans.filter((_, i) => i !== srcIdx);
+  const overlapping = others.filter((s) => spansOverlap(dest, dur, s.startFrame, s.duration));
+
+  // Case 1: Free placement into empty frames
+  if (overlapping.length === 0) {
+    const placed = [...others, { startFrame: dest, duration: dur, layerId: moving.layerId }].sort(
+      (a, b) => a.startFrame - b.startFrame
+    );
+    return {
+      ...timeline,
+      totalFrames: Math.max(timeline.totalFrames, dest + dur),
+      currentFrame: dest,
+      cels: buildCelsRecordFromSpans(placed),
+    };
+  }
+
+  // Case 2: Moving right onto occupied frames
+  if (dest > moving.startFrame) {
+    const rightmostHit = overlapping[overlapping.length - 1];
+    const betweenAndHit = others.filter(
+      (s) => s.startFrame >= moving.startFrame + dur && s.startFrame <= rightmostHit.startFrame
+    );
+    let expectedStart = moving.startFrame + dur;
+    let isContiguousRight = betweenAndHit.length > 0;
+    for (const s of betweenAndHit) {
+      if (s.startFrame !== expectedStart) {
+        isContiguousRight = false;
+        break;
+      }
+      expectedStart = s.startFrame + s.duration;
+    }
+
+    if (isContiguousRight) {
+      const movedSet = new Set(betweenAndHit.map((s) => s.startFrame));
+      const newStart = expectedStart - dur;
+      const placed = [
+        ...others.map((s) =>
+          movedSet.has(s.startFrame)
+            ? { startFrame: s.startFrame - dur, duration: s.duration, layerId: s.layerId }
+            : { startFrame: s.startFrame, duration: s.duration, layerId: s.layerId }
+        ),
+        { startFrame: newStart, duration: dur, layerId: moving.layerId },
+      ].sort((a, b) => a.startFrame - b.startFrame);
+
+      return {
+        ...timeline,
+        currentFrame: newStart,
+        cels: buildCelsRecordFromSpans(placed),
+      };
+    }
+
+    // Sparse move right: never split an existing cel span in half
+    const enclosing = others.find(
+      (s) => dest > s.startFrame && dest < s.startFrame + s.duration
+    );
+    const insertStart = enclosing ? enclosing.startFrame + enclosing.duration : dest;
+
+    const before = others.filter((s) => s.startFrame + s.duration <= insertStart);
+    const after = others.filter((s) => s.startFrame + s.duration > insertStart);
+    let cursor = insertStart + dur;
+    const pushedAfter: Array<{ startFrame: number; duration: number; layerId: string }> = [];
+    for (const s of after) {
+      const nextStart = Math.max(s.startFrame, cursor);
+      pushedAfter.push({ startFrame: nextStart, duration: s.duration, layerId: s.layerId });
+      cursor = nextStart + s.duration;
+    }
+    if (cursor > MAX_ANIMATION_FRAMES) return timeline;
+
+    const placed = [
+      ...before,
+      { startFrame: insertStart, duration: dur, layerId: moving.layerId },
+      ...pushedAfter,
+    ];
+    return {
+      ...timeline,
+      totalFrames: Math.max(timeline.totalFrames, cursor),
+      currentFrame: insertStart,
+      cels: buildCelsRecordFromSpans(placed),
+    };
+  }
+
+  // Case 3: Moving left onto occupied frames
+  const enclosing = others.find(
+    (s) => dest >= s.startFrame && dest < s.startFrame + s.duration
+  );
+  const insertStart = enclosing ? enclosing.startFrame : dest;
+
+  const before = others.filter((s) => s.startFrame + s.duration <= insertStart);
+  const after = others.filter((s) => s.startFrame + s.duration > insertStart);
+  let cursor = insertStart + dur;
+  const pushedAfter: Array<{ startFrame: number; duration: number; layerId: string }> = [];
+  for (const s of after) {
+    const nextStart = Math.max(s.startFrame, cursor);
+    pushedAfter.push({ startFrame: nextStart, duration: s.duration, layerId: s.layerId });
+    cursor = nextStart + s.duration;
+  }
+  if (cursor > MAX_ANIMATION_FRAMES) return timeline;
+
+  const placed = [
+    ...before,
+    { startFrame: insertStart, duration: dur, layerId: moving.layerId },
+    ...pushedAfter,
+  ];
+  return {
+    ...timeline,
+    totalFrames: Math.max(timeline.totalFrames, cursor),
+    currentFrame: insertStart,
+    cels: buildCelsRecordFromSpans(placed),
+  };
+}
+
+/**
+ * Nudges or swaps the cel span covering `sourceFrame` one step earlier (`-1`) or later (`+1`).
+ * Moves 1 frame across empty gaps, or cleanly swaps order past adjacent cels of any duration.
+ */
+export function nudgeCelSpan(
+  timeline: AnimationTimeline,
+  sourceFrame: number,
+  direction: -1 | 1,
+  validLayerIds?: ReadonlySet<string>
+): AnimationTimeline {
+  const span = getCelSpanAtFrame(timeline, sourceFrame, validLayerIds);
+  if (!span) return timeline;
+  const maxStart = Math.max(0, timeline.totalFrames - span.duration);
+  const targetStart = span.startFrame + direction;
+  if (targetStart < 0 || targetStart > maxStart) return timeline;
+  return moveCelSpan(timeline, span.startFrame, targetStart, validLayerIds);
 }
 
 /**

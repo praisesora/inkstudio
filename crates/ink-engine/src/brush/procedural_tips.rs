@@ -4,6 +4,10 @@
 //! cellular dome fields, smoothstep) and built-in brush tips & paper/canvas textures from
 //! `src/utils/proceduralBrushTips.ts` and `src/utils/proProceduralBrushTips.ts`.
 
+use parking_lot::RwLock;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock};
+
 #[inline]
 fn clamp01(v: f32) -> f32 {
     v.clamp(0.0, 1.0)
@@ -144,24 +148,43 @@ fn make_cellular_dome_field(
         fy[i] = 0.15 + rng.next_f32() * 0.70;
     }
 
+    // Pre-pad (cells + 2) x (cells + 2) with wrapped coordinates to remove inner-loop rem_euclid!
+    let pad = cells + 2;
+    let mut pad_x = vec![0.0f32; pad * pad];
+    let mut pad_y = vec![0.0f32; pad * pad];
+    let cells_i = cells as isize;
+    for py in 0..pad {
+        let cy_world = py as isize - 1;
+        let cy_wrap = cy_world.rem_euclid(cells_i) as usize;
+        let row_dst = py * pad;
+        let row_src = cy_wrap * cells;
+        for px in 0..pad {
+            let cx_world = px as isize - 1;
+            let cx_wrap = cx_world.rem_euclid(cells_i) as usize;
+            let src = row_src + cx_wrap;
+            pad_x[row_dst + px] = cx_world as f32 + fx[src];
+            pad_y[row_dst + px] = cy_world as f32 + fy[src];
+        }
+    }
+
     let mut out = vec![0.0f32; out_size * out_size];
     let inv = cells as f32 / out_size as f32;
     for y in 0..out_size {
         let cy_f = y as f32 * inv;
-        let cy_i = cy_f.floor() as isize;
+        let cy_base = (cy_f as usize).min(cells - 1);
+        let r0 = cy_base * pad;
+        let r1 = (cy_base + 1) * pad;
+        let r2 = (cy_base + 2) * pad;
+        let out_row = y * out_size;
         for x in 0..out_size {
             let cx_f = x as f32 * inv;
-            let cx_i = cx_f.floor() as isize;
+            let cx_base = (cx_f as usize).min(cells - 1);
             let mut min_d2 = 10.0f32;
-            for oy in -1..=1 {
-                let ny = (cy_i + oy).rem_euclid(cells as isize) as usize;
-                for ox in -1..=1 {
-                    let nx = (cx_i + ox).rem_euclid(cells as isize) as usize;
-                    let idx = ny * cells + nx;
-                    let px = (cx_i + ox) as f32 + fx[idx];
-                    let py = (cy_i + oy) as f32 + fy[idx];
-                    let dx = px - cx_f;
-                    let dy = py - cy_f;
+            for r in [r0, r1, r2] {
+                for ox in 0..3 {
+                    let idx = r + cx_base + ox;
+                    let dx = pad_x[idx] - cx_f;
+                    let dy = pad_y[idx] - cy_f;
                     let d2 = dx * dx + dy * dy;
                     if d2 < min_d2 {
                         min_d2 = d2;
@@ -170,7 +193,7 @@ fn make_cellular_dome_field(
             }
             let d = min_d2.sqrt();
             let dome = clamp01(1.0 - d * 1.18).powf(dome_power);
-            out[y * out_size + x] = dome;
+            out[out_row + x] = dome;
         }
     }
     out
@@ -191,48 +214,68 @@ fn make_cellular_dome_field_ts(out_size: usize, cells: usize, rng: &mut Sfc32) -
         }
     }
 
+    // Pre-pad (cells + 2) x (cells + 2) with exact wrapped positions to eliminate inner branching.
+    let pad = cells + 2;
+    let mut pad_x = vec![0.0f32; pad * pad];
+    let mut pad_y = vec![0.0f32; pad * pad];
+    let mut pad_h = vec![0.0f32; pad * pad];
+    let cells_i = cells as isize;
+    let cells_f = cells as f32;
+    for py in 0..pad {
+        let mut cy = py as isize - 1;
+        let mut wrap_y = 0.0f32;
+        if cy < 0 {
+            cy += cells_i;
+            wrap_y = -cells_f;
+        } else if cy >= cells_i {
+            cy -= cells_i;
+            wrap_y = cells_f;
+        }
+        let src_row = (cy as usize) * cells;
+        let dst_row = py * pad;
+        for px in 0..pad {
+            let mut cx = px as isize - 1;
+            let mut wrap_x = 0.0f32;
+            if cx < 0 {
+                cx += cells_i;
+                wrap_x = -cells_f;
+            } else if cx >= cells_i {
+                cx -= cells_i;
+                wrap_x = cells_f;
+            }
+            let src_idx = src_row + cx as usize;
+            let dst_idx = dst_row + px;
+            pad_x[dst_idx] = pts_x[src_idx] + wrap_x;
+            pad_y[dst_idx] = pts_y[src_idx] + wrap_y;
+            pad_h[dst_idx] = pts_h[src_idx];
+        }
+    }
+
     let mut out = vec![0.0f32; out_size * out_size];
     let scale = cells as f32 / out_size as f32;
-    let cells_i = cells as isize;
     for y in 0..out_size {
         let gy = y as f32 * scale;
-        let base_cy = gy.floor() as isize;
+        let base_cy = (gy as usize).min(cells - 1);
+        let r0 = base_cy * pad;
+        let r1 = (base_cy + 1) * pad;
+        let r2 = (base_cy + 2) * pad;
         let row = y * out_size;
         for x in 0..out_size {
             let gx = x as f32 * scale;
-            let base_cx = gx.floor() as isize;
+            let base_cx = (gx as usize).min(cells - 1);
             let mut d1 = 99.0f32;
             let mut d2 = 99.0f32;
             let mut best_h = 1.0f32;
-            for oy in -1..=1 {
-                let mut cy = base_cy + oy;
-                let mut wrap_y = 0.0f32;
-                if cy < 0 {
-                    cy += cells_i;
-                    wrap_y = -(cells as f32);
-                } else if cy >= cells_i {
-                    cy -= cells_i;
-                    wrap_y = cells as f32;
-                }
-                let c_row = (cy as usize) * cells;
-                for ox in -1..=1 {
-                    let mut cx = base_cx + ox;
-                    let mut wrap_x = 0.0f32;
-                    if cx < 0 {
-                        cx += cells_i;
-                        wrap_x = -(cells as f32);
-                    } else if cx >= cells_i {
-                        cx -= cells_i;
-                        wrap_x = cells as f32;
-                    }
-                    let c_idx = c_row + (cx as usize);
-                    let dx = gx - (pts_x[c_idx] + wrap_x);
-                    let dy = gy - (pts_y[c_idx] + wrap_y);
+            for r in [r0, r1, r2] {
+                for ox in 0..3 {
+                    let idx = r + base_cx + ox;
+                    let dx = gx - pad_x[idx];
+                    let dy = gy - pad_y[idx];
                     let d = dx * dx + dy * dy;
                     if d < d1 {
                         d2 = d1;
                         d1 = d;
-                        best_h = pts_h[c_idx];
+                        best_h = pad_h[idx];
                     } else if d < d2 {
                         d2 = d;
                     }
@@ -291,10 +334,100 @@ fn write_gray_height_pixel(rgba: &mut [u8], off: usize, height: f32) {
 // 1. SEAMLESS 1024×1024 HIGH-DPI (2×) SURFACE & PAPER HEIGHTFIELDS
 // =============================================================================
 
+/// Canonicalizes paper texture aliases so process-wide caches share one entry per heightfield.
+fn canonical_paper_id(id: &str) -> Option<&'static str> {
+    match id {
+        "default" | "cold-press-default" => Some("default"),
+        "linen-canvas" | "canvas-weave" => Some("linen-canvas"),
+        "coarse-burlap" => Some("coarse-burlap"),
+        "fine-cotton" | "fine-paper" => Some("fine-cotton"),
+        "cold-press-watercolor" | "rough-cold-press" => Some("cold-press-watercolor"),
+        "rough-pastel" | "charcoal-paper" | "painterly-chalk-grain" => Some("rough-pastel"),
+        "gesso-board" | "sketch-paper" => Some("gesso-board"),
+        "stipple-grain" | "noise-grain" => Some("stipple-grain"),
+        "sketch-tooth" => Some("sketch-tooth"),
+        "sanded-pastel" => Some("sanded-pastel"),
+        "portrait-linen" => Some("portrait-linen"),
+        "primed-panel" => Some("primed-panel"),
+        _ => None,
+    }
+}
+
+type PaperMipPyramid = Arc<Vec<(u32, u32, Vec<u8>)>>;
+
+static BUILTIN_PAPER_MIPS_CACHE: LazyLock<RwLock<HashMap<&'static str, PaperMipPyramid>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+type BuiltinTipEntry = Arc<(u32, u32, Vec<u8>)>;
+
+static BUILTIN_TIP_CACHE: LazyLock<RwLock<HashMap<String, BuiltinTipEntry>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+fn build_seamless_mip_pyramid(w: u32, h: u32, base_rgba: Vec<u8>) -> Vec<(u32, u32, Vec<u8>)> {
+    let max_dim = w.max(h).max(1);
+    let levels = (32 - max_dim.leading_zeros()) as usize;
+    let mut mips = Vec::with_capacity(levels);
+    mips.push((w, h, base_rgba));
+    for _ in 1..levels {
+        let (sw, sh, ref src) = *mips.last().unwrap();
+        let dw = (sw / 2).max(1);
+        let dh = (sh / 2).max(1);
+        let mut dst = vec![0u8; (dw as usize) * (dh as usize) * 4];
+        for y in 0..dh {
+            let sy0 = (y * 2).min(sh - 1);
+            let sy1 = (y * 2 + 1) % sh;
+            let r0 = (sy0 * sw) as usize;
+            let r1 = (sy1 * sw) as usize;
+            let dr = (y * dw) as usize;
+            for x in 0..dw {
+                let sx0 = (x * 2).min(sw - 1) as usize;
+                let sx1 = ((x * 2 + 1) % sw) as usize;
+                let i00 = (r0 + sx0) * 4;
+                let i10 = (r0 + sx1) * 4;
+                let i01 = (r1 + sx0) * 4;
+                let i11 = (r1 + sx1) * 4;
+                let di = (dr + x as usize) * 4;
+                for c in 0..4 {
+                    let sum = src[i00 + c] as u32
+                        + src[i10 + c] as u32
+                        + src[i01 + c] as u32
+                        + src[i11 + c] as u32;
+                    dst[di + c] = ((sum + 2) >> 2) as u8;
+                }
+            }
+        }
+        mips.push((dw, dh, dst));
+    }
+    mips
+}
+
+/// Returns a process-wide cached seamless mipmap pyramid for any built-in paper/surface texture
+/// (`mip[0]` is the full `1024×1024` RGBA8 heightfield), eliminating repeated CPU noise generation
+/// and mip downsampling across renderer resets and GPU tests.
+pub fn cached_builtin_paper_mip_pyramid(id: &str) -> Option<PaperMipPyramid> {
+    let canonical = canonical_paper_id(id)?;
+    if let Some(hit) = BUILTIN_PAPER_MIPS_CACHE.read().get(canonical) {
+        return Some(Arc::clone(hit));
+    }
+    let (w, h, rgba) = generate_builtin_paper_texture_uncached(canonical)?;
+    let pyramid = Arc::new(build_seamless_mip_pyramid(w, h, rgba));
+    let mut cache = BUILTIN_PAPER_MIPS_CACHE.write();
+    let entry = cache
+        .entry(canonical)
+        .or_insert_with(|| Arc::clone(&pyramid));
+    Some(Arc::clone(entry))
+}
+
 /// Generates any of InkStudio's 7 built-in seamless `SurfaceTextureId` heightfields
 /// or 6 procedural paper textures natively in Rust as a 1024×1024 high-DPI (2× oversampled)
 /// RGBA8 grayscale tile matching `buildSurfaceHeightField` in `src/utils/proceduralBrushTips.ts`.
 pub fn generate_builtin_paper_texture(id: &str) -> Option<(u32, u32, Vec<u8>)> {
+    let pyramid = cached_builtin_paper_mip_pyramid(id)?;
+    let (w, h, ref rgba) = pyramid[0];
+    Some((w, h, rgba.clone()))
+}
+
+fn generate_builtin_paper_texture_uncached(id: &str) -> Option<(u32, u32, Vec<u8>)> {
     let size = 1024usize;
     let inv_size = 1.0f32 / size as f32;
     let mut rgba = vec![0u8; size * size * 4];
@@ -782,10 +915,27 @@ pub fn generate_builtin_paper_texture(id: &str) -> Option<(u32, u32, Vec<u8>)> {
 // 2. BUILT-IN PROCEDURAL BRUSH TIPS (256×256 RGBA8)
 // =============================================================================
 
+/// Returns a process-wide cached built-in procedural brush tip (`(width, height, rgba8)`).
+pub fn cached_builtin_tip(key: &str) -> Option<Arc<(u32, u32, Vec<u8>)>> {
+    if let Some(hit) = BUILTIN_TIP_CACHE.read().get(key) {
+        return Some(Arc::clone(hit));
+    }
+    let generated = Arc::new(generate_builtin_tip_uncached(key)?);
+    let mut cache = BUILTIN_TIP_CACHE.write();
+    let entry = cache
+        .entry(key.to_string())
+        .or_insert_with(|| Arc::clone(&generated));
+    Some(Arc::clone(entry))
+}
+
 /// Generates a built-in procedural brush tip natively in Rust when referenced by
 /// canonical key (e.g., `"tip:real-g-pen"`, `"tip:pencil-hb-2b"`, `"pro:sumi-fude-brush"`,
 /// `"tip:mineral-grain-dual"`, etc.). Returns `(width, height, rgba8)`.
 pub fn generate_builtin_tip(key: &str) -> Option<(u32, u32, Vec<u8>)> {
+    cached_builtin_tip(key).map(|arc| (*arc).clone())
+}
+
+fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
     let size = 256usize;
     let mut rgba = vec![0u8; size * size * 4];
     let half = size as f32 * 0.5;

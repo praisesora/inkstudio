@@ -13,7 +13,6 @@ import {
   SaveDocumentData,
   SavedFileInfo,
 } from './types';
-import { buildPsdLayerTree } from './psdExport';
 import {
   getRememberedSaveDir,
   rememberSaveDir,
@@ -147,6 +146,7 @@ export async function serializeDocument(
   // 1. PSD/PSB format with full folder hierarchy, blend modes, clipping, alphaLock, and masks (zero-canvas)
   if (ext === '.psd' || ext === '.psb') {
     const tree = buildLayerTree(data.layers);
+    const { buildPsdLayerTree } = await import('./psdExport');
     const children = await buildPsdLayerTree(tree, data.tabId ?? null);
     const dpi = data.dimensions.dpi || 300;
     const workTimeMs = sanitizeWorkTimeMs(data.workTimeMs);

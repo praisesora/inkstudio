@@ -1,17 +1,16 @@
-//! Native Rust port of `src/engine/InputStabilizer.ts` + CSP Post-Correction.
+//! Native Rust stroke input stabilizer & CSP Post-Correction.
 //!
-//! CSP-calibrated input stabilizer:
+//! Zero-inertia, sample-rate-invariant input stabilizer:
 //! - 1-Euro asymmetric attack/decay filter for pen pressure
-//! - CSP stabilization slider (0..50) mapped via `baseLengthPx = 3.5 + 23.5*t + 21.0*t^2`
-//! - Velocity-adaptive tightening so fast gestures never rubber-band
-//! - Strictly isotropic 3-stage exponential smoothing cascade (zero axis/tangent locking
-//!   and zero directional anisotropy on diagonals or curves)
-//! - Targeted 1-sample hardware backtrack & lift-off twitch guards (rejects transient
-//!   digitizer jump-backs and near-zero-pressure nib lift wobbles without fighting real turns)
-//! - Confirmed sharp-corner snapping (`sharpCorners`) with bounded `CornerConvergencePlan`
-//!   sub-steps (requires sustained outgoing travel or decisive excursion, never firing on
-//!   single-packet micro-jitter or stroke-start landing skids)
-//! - Curvature-preserving cubic Bézier pen-up catch-up (`flush_catch_up`)
+//! - Smooth zero-offset CSP stabilization curve (`0..50` -> `0..48 px`, no level-1 cliff)
+//! - Strictly 1st-order direct spatial tracking (`pos += (eff - pos) * k`): always steers
+//!   straight toward the current pen tip with zero directional inertia, zero rubber-band
+//!   velocity stretching, zero `inst_vel` gain pumping, and mathematically zero overshoot
+//! - Dwell-gated crisp stationary settle (only activates after genuine rest >= 12 ms)
+//! - Targeted stylus lift-off coil wobble guard (rejects near-zero-pressure pen-up hooks)
+//! - Confirmed sharp-corner snapping (`sharpCorners`, >= ~80 deg) with bounded
+//!   `CornerConvergencePlan` sub-steps
+//! - Curve-following pen-up catch-up (`flush_catch_up`) blended along recent raw geometry
 //! - CSP Post-Correction (`apply_csp_post_correction`, 0..5 passes preserving sharp corners)
 
 use super::StrokePoint;
@@ -21,7 +20,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum StabilizerMode {
-    /// Classic CSP 0..50 3-stage isotropic velocity-adaptive exponential cascade.
+    /// Crisp 0..50 single-stage isotropic direct spatial smoothing (zero inertial overshoot).
     #[default]
     WeightedEma,
     /// True Pull-String ("Lazy Mouse") fixed-radius deadzone string for ultra-clean comic inking.
@@ -174,19 +173,18 @@ pub struct InputStabilizer {
     pull_string_radius_px: f32,
     pressure_filter: OneEuroAxis,
 
-    // 3-stage isotropic exponential smoothing cascade (in document space)
-    s1_x: f64,
-    s1_y: f64,
-    s2_x: f64,
-    s2_y: f64,
-    s3_x: f64,
-    s3_y: f64,
+    // Single-stage direct stabilized position (in document space) — strictly 1st-order
+    // so the tip always moves directly toward the pen with zero directional inertia.
+    pos_x: f64,
+    pos_y: f64,
 
     // Last emitted point & raw pointer tracking
     last_out_x: f64,
     last_out_y: f64,
     last_raw_x: f64,
     last_raw_y: f64,
+    motion_anchor_x: f64,
+    motion_anchor_y: f64,
     last_timestamp_ms: f64,
     /// Timestamp of the last genuine raw stylus motion (never inflated by stationary rest or catch-up).
     last_motion_ts_ms: f64,
@@ -206,9 +204,8 @@ pub struct InputStabilizer {
     has_tangent: bool,
     total_travel_screen: f64,
 
-    // Backtrack/lift-off spike guard & sharp-corner state
+    // Lift-off wobble guard & sharp-corner / curve-catch-up raw history
     recent_raw: Vec<RawEntry>,
-    backtrack_hold_count: u32,
     liftoff_hold_count: u32,
     initialized: bool,
     sample_count: u64,
@@ -240,16 +237,14 @@ impl InputStabilizer {
             mode: StabilizerMode::WeightedEma,
             pull_string_radius_px: 0.0,
             pressure_filter: OneEuroAxis::new(min_cutoff, beta, 1.5),
-            s1_x: 0.0,
-            s1_y: 0.0,
-            s2_x: 0.0,
-            s2_y: 0.0,
-            s3_x: 0.0,
-            s3_y: 0.0,
+            pos_x: 0.0,
+            pos_y: 0.0,
             last_out_x: 0.0,
             last_out_y: 0.0,
             last_raw_x: 0.0,
             last_raw_y: 0.0,
+            motion_anchor_x: 0.0,
+            motion_anchor_y: 0.0,
             last_timestamp_ms: 0.0,
             last_motion_ts_ms: 0.0,
             last_pressure: 0.5,
@@ -265,8 +260,7 @@ impl InputStabilizer {
             tangent_y: 0.0,
             has_tangent: false,
             total_travel_screen: 0.0,
-            recent_raw: Vec::with_capacity(16),
-            backtrack_hold_count: 0,
+            recent_raw: Vec::with_capacity(32),
             liftoff_hold_count: 0,
             initialized: false,
             sample_count: 0,
@@ -307,7 +301,6 @@ impl InputStabilizer {
         self.last_emitted_pressure = 0.5;
         self.pressure_falling_streak = 0;
         self.recent_raw.clear();
-        self.backtrack_hold_count = 0;
         self.liftoff_hold_count = 0;
         self.sample_count = 0;
         self.last_corner_sample = 0;
@@ -355,11 +348,19 @@ impl InputStabilizer {
         self.config.stabilization
     }
 
-    /// Intermediate 3-stage cascade control points `((s2_x, s2_y), (s1_x, s1_y))` for curved
-    /// ephemeral prediction bridges.
+    /// Interior Bézier control points bridging `pos` smoothly toward `last_raw` when opt-in
+    /// prediction catch-up is explicitly requested.
     #[inline]
     pub fn cascade_control_points(&self) -> ((f64, f64), (f64, f64)) {
-        ((self.s2_x, self.s2_y), (self.s1_x, self.s1_y))
+        let c1 = (
+            self.pos_x + (self.last_raw_x - self.pos_x) * (1.0 / 3.0),
+            self.pos_y + (self.last_raw_y - self.pos_y) * (1.0 / 3.0),
+        );
+        let c2 = (
+            self.pos_x + (self.last_raw_x - self.pos_x) * (2.0 / 3.0),
+            self.pos_y + (self.last_raw_y - self.pos_y) * (2.0 / 3.0),
+        );
+        (c1, c2)
     }
 
     #[inline]
@@ -407,8 +408,9 @@ impl InputStabilizer {
         Some((dist / dt_ms, dx / dist, dy / dist, dwell_ms))
     }
 
-    /// Computes CSP-calibrated rope/cascade length in screen pixels (`level` in `0..=50`).
-    /// Exact formula from `InputStabilizer.ts`: `baseLengthPx = 3.5 + 23.5*t + 21.0*t^2`.
+    /// Computes smooth, zero-offset stabilization length in screen pixels (`level` in `0..=50`).
+    /// Continuous from `0.0 px` at level 0 (`~0.5 px` at level 1, `~5.8 px` at level 10,
+    /// `~11.8 px` at level 18, `48.0 px` at level 50) — no jarring cliff jump at low levels.
     #[inline]
     pub fn csp_base_length_px(stabilization: f32) -> f64 {
         let lvl = (stabilization as f64).clamp(0.0, 50.0);
@@ -416,15 +418,15 @@ impl InputStabilizer {
             return 0.0;
         }
         let t = lvl / 50.0;
-        3.5 + 23.5 * t + 21.0 * t * t
+        24.0 * t + 24.0 * t * t
     }
 
-    /// Per-stage time constant (ms) bounding how long the stabilized tip may trail a pen that
-    /// has slowed down or stopped. Grows with the stabilization level so heavy settings still
-    /// glide, but never drags (level 6 ≈ 13 ms, level 20 ≈ 28 ms, level 50 ≈ 61 ms per stage).
+    /// Stationary settle time constant (ms) used ONLY once the nib has come to genuine rest
+    /// (`dwell >= 12 ms`). Crisp single-stage decay (`~9 ms` at level 6, `~12 ms` at level 15,
+    /// `~17.5 ms` at level 30) so resting tips close promptly onto the cursor without oozing.
     #[inline]
     pub fn settle_tau_ms(stabilization: f32) -> f64 {
-        6.0 + 1.1 * (stabilization as f64).clamp(0.0, 50.0)
+        7.0 + 0.35 * (stabilization as f64).clamp(0.0, 50.0)
     }
 
     /// Processes a single incoming pointer sample in document space.
@@ -448,16 +450,14 @@ impl InputStabilizer {
 
         if !self.initialized {
             self.initialized = true;
-            self.s1_x = raw_x;
-            self.s1_y = raw_y;
-            self.s2_x = raw_x;
-            self.s2_y = raw_y;
-            self.s3_x = raw_x;
-            self.s3_y = raw_y;
+            self.pos_x = raw_x;
+            self.pos_y = raw_y;
             self.last_out_x = raw_x;
             self.last_out_y = raw_y;
             self.last_raw_x = raw_x;
             self.last_raw_y = raw_y;
+            self.motion_anchor_x = raw_x;
+            self.motion_anchor_y = raw_y;
             self.last_timestamp_ms = timestamp_ms;
             self.last_motion_ts_ms = timestamp_ms;
             let p_out = if self.config.pressure_smoothing <= 0.005 {
@@ -475,7 +475,6 @@ impl InputStabilizer {
             self.ema_vel_doc_per_ms = 0.0;
             self.angular_rate_rad_per_ms = 0.0;
             self.total_travel_screen = 0.0;
-            self.backtrack_hold_count = 0;
             self.liftoff_hold_count = 0;
             self.sample_count = 1;
             self.recent_raw.clear();
@@ -518,11 +517,9 @@ impl InputStabilizer {
             self.pressure_falling_streak = 0;
         }
 
-        // 1. Targeted hardware spike & stylus lift-off twitch guards:
-        // (a) Single-packet backward reversal during brisk motion (>= 141 deg): hold for 1 sample
-        //     so isolated digitizer jump-backs never inject a V-glitch hook.
-        // (b) Stylus lift-off wobble: restricted strictly to falling pressure near pen-up so
-        //     continuous light sketching is unaffected while pen-up coil jumps are suppressed.
+        // 1. Targeted stylus lift-off wobble guard:
+        // Restricted strictly to collapsing near-zero pressure on pen-up so pen-up coil jumps
+        // cannot inject a sideways hook, while mid-stroke hatching reversals remain instant.
         let mut eff_x = raw_x;
         let mut eff_y = raw_y;
         let mut held_glitch = false;
@@ -541,26 +538,11 @@ impl InputStabilizer {
                 eff_x = self.last_raw_x;
                 eff_y = self.last_raw_y;
                 held_glitch = true;
-            } else if raw_dist_screen > 2.0
-                && self.ema_vel_doc_per_ms * safe_zoom > 0.35
-                && fwd_dot < -0.78
-                && self.backtrack_hold_count == 0
-            {
-                self.backtrack_hold_count = 1;
-                eff_x = self.last_raw_x;
-                eff_y = self.last_raw_y;
-                held_glitch = true;
-            } else {
-                self.backtrack_hold_count = 0;
-                if !is_liftoff_pressure {
-                    self.liftoff_hold_count = 0;
-                }
-            }
-        } else {
-            self.backtrack_hold_count = 0;
-            if !is_liftoff_pressure {
+            } else if !is_liftoff_pressure {
                 self.liftoff_hold_count = 0;
             }
+        } else if !is_liftoff_pressure {
+            self.liftoff_hold_count = 0;
         }
 
         let step_dx = eff_x - self.last_raw_x;
@@ -568,8 +550,16 @@ impl InputStabilizer {
         let step_dist_doc = step_dx.hypot(step_dy);
         let step_dist_screen = step_dist_doc * safe_zoom;
         self.total_travel_screen += step_dist_screen;
-        if !held_glitch && step_dist_screen >= 0.35 {
-            self.last_motion_ts_ms = timestamp_ms;
+        if !held_glitch {
+            // Rate-invariant motion anchor: detects genuine travel >= 0.6 screen px across any
+            // polling rate (60-1000 Hz) while ignoring sub-pixel resting electromagnetic jitter.
+            let anchor_dist_screen =
+                (eff_x - self.motion_anchor_x).hypot(eff_y - self.motion_anchor_y) * safe_zoom;
+            if anchor_dist_screen >= 0.6 {
+                self.motion_anchor_x = eff_x;
+                self.motion_anchor_y = eff_y;
+                self.last_motion_ts_ms = timestamp_ms;
+            }
         }
 
         // Time-normalized EMAs (rate-invariant across 60 Hz mouse, 240 Hz WinInk, 500+ Hz WinTab)
@@ -605,11 +595,23 @@ impl InputStabilizer {
         let tan_alpha = exp_ema_alpha(dt_ms, 7.0);
         let ang_alpha = exp_ema_alpha(dt_ms, 16.0);
 
-        // Zero stabilization fast-path (WeightedEma mode only): pass raw pointer directly
+        // Zero stabilization fast-path (WeightedEma mode only): direct 1:1 pointer tracking
+        // with a screen-space micro-coil floor measured from `last_out` so sub-pixel digitizer
+        // noise never spawns zig-zag Catmull-Rom micro-knots and ultra-slow high-Hz strokes never drop.
         if self.mode == StabilizerMode::WeightedEma && level <= 0.001 {
-            if step_dist_doc > 1e-4 && self.total_travel_screen >= 2.0 {
-                let nx = step_dx / step_dist_doc;
-                let ny = step_dy / step_dist_doc;
+            let out_dx = eff_x - self.last_out_x;
+            let out_dy = eff_y - self.last_out_y;
+            let out_dist_doc = out_dx.hypot(out_dy);
+            let min_emit_doc = (0.45 / safe_zoom).max(0.05);
+            let moved = !held_glitch && out_dist_doc >= min_emit_doc;
+            let pressure_changed =
+                !held_glitch && (filtered_p - self.last_emitted_pressure).abs() > 0.03;
+            let should_emit = moved || pressure_changed;
+            let is_stationary_pressure_update = !moved && pressure_changed;
+
+            if moved && out_dist_doc > 1e-4 && self.total_travel_screen >= 2.0 {
+                let nx = out_dx / out_dist_doc;
+                let ny = out_dy / out_dist_doc;
                 if self.has_tangent {
                     let dot = (self.tangent_x * nx + self.tangent_y * ny).clamp(-1.0, 1.0);
                     let d_theta = dot.acos();
@@ -630,30 +632,33 @@ impl InputStabilizer {
             } else {
                 self.angular_rate_rad_per_ms *= 1.0 - ang_alpha;
             }
-            self.s1_x = eff_x;
-            self.s1_y = eff_y;
-            self.s2_x = eff_x;
-            self.s2_y = eff_y;
-            self.s3_x = eff_x;
-            self.s3_y = eff_y;
-            self.last_out_x = eff_x;
-            self.last_out_y = eff_y;
+
+            self.pos_x = eff_x;
+            self.pos_y = eff_y;
+            if moved {
+                self.last_out_x = eff_x;
+                self.last_out_y = eff_y;
+            }
+            if should_emit {
+                self.last_emitted_pressure = filtered_p;
+            }
             self.last_raw_x = eff_x;
             self.last_raw_y = eff_y;
             self.last_timestamp_ms = timestamp_ms;
             if !held_glitch {
                 self.push_raw_history(eff_x, eff_y, timestamp_ms);
             }
-            let moved = step_dist_doc > 0.05;
-            let pressure_changed = (filtered_p - self.last_emitted_pressure).abs() > 0.03;
-            let should_emit = !held_glitch && (moved || pressure_changed);
-            let is_stationary_pressure_update = !held_glitch && !moved && pressure_changed;
-            if should_emit {
-                self.last_emitted_pressure = filtered_p;
-            }
             return StabilizedSample {
-                x: eff_x,
-                y: eff_y,
+                x: if is_stationary_pressure_update {
+                    self.last_out_x
+                } else {
+                    eff_x
+                },
+                y: if is_stationary_pressure_update {
+                    self.last_out_y
+                } else {
+                    eff_y
+                },
                 pressure: filtered_p,
                 tilt_x: smooth_tx,
                 tilt_y: smooth_ty,
@@ -676,20 +681,16 @@ impl InputStabilizer {
                 Self::csp_base_length_px(level)
             };
             let radius_doc = (radius_screen / safe_zoom).max(0.0);
-            let dx = eff_x - self.s3_x;
-            let dy = eff_y - self.s3_y;
+            let dx = eff_x - self.pos_x;
+            let dy = eff_y - self.pos_y;
             let dist = dx.hypot(dy);
             if dist > radius_doc && dist > 1e-6 {
                 let pull = (dist - radius_doc) / dist;
-                self.s3_x += dx * pull;
-                self.s3_y += dy * pull;
-                self.s1_x = self.s3_x;
-                self.s1_y = self.s3_y;
-                self.s2_x = self.s3_x;
-                self.s2_y = self.s3_y;
+                self.pos_x += dx * pull;
+                self.pos_y += dy * pull;
             }
-            let out_dx = self.s3_x - self.last_out_x;
-            let out_dy = self.s3_y - self.last_out_y;
+            let out_dx = self.pos_x - self.last_out_x;
+            let out_dy = self.pos_y - self.last_out_y;
             let out_dist_doc = out_dx.hypot(out_dy);
             if out_dist_doc > (0.5 / safe_zoom) {
                 let nx = out_dx / out_dist_doc;
@@ -721,8 +722,8 @@ impl InputStabilizer {
             let should_emit = moved || pressure_changed;
             let is_stationary_pressure_update = !moved && pressure_changed;
             if moved {
-                self.last_out_x = self.s3_x;
-                self.last_out_y = self.s3_y;
+                self.last_out_x = self.pos_x;
+                self.last_out_y = self.pos_y;
             }
             if should_emit {
                 self.last_emitted_pressure = filtered_p;
@@ -737,12 +738,12 @@ impl InputStabilizer {
                 x: if is_stationary_pressure_update {
                     self.last_out_x
                 } else {
-                    self.s3_x
+                    self.pos_x
                 },
                 y: if is_stationary_pressure_update {
                     self.last_out_y
                 } else {
-                    self.s3_y
+                    self.pos_y
                 },
                 pressure: filtered_p,
                 tilt_x: smooth_tx,
@@ -782,14 +783,10 @@ impl InputStabilizer {
                         apex_y,
                     });
                 }
-                // Re-anchor 3-stage cascade at the detected apex so outgoing leg starts crisp
-                self.s1_x = apex_x;
-                self.s1_y = apex_y;
-                self.s2_x = apex_x;
-                self.s2_y = apex_y;
-                self.s3_x = apex_x;
-                self.s3_y = apex_y;
-                // Update tangent to outgoing leg direction & advance cascade onto outgoing leg
+                // Re-anchor tracker at the detected apex so outgoing leg starts crisp
+                self.pos_x = apex_x;
+                self.pos_y = apex_y;
+                // Update tangent to outgoing leg direction & advance onto outgoing leg
                 let out_dx = eff_x - apex_x;
                 let out_dy = eff_y - apex_y;
                 let out_len = out_dx.hypot(out_dy);
@@ -798,25 +795,16 @@ impl InputStabilizer {
                     self.tangent_y = out_dy / out_len;
                     self.has_tangent = true;
                 }
-                let base_len_screen = Self::csp_base_length_px(level);
-                let vel_screen_per_ms = self.ema_vel_doc_per_ms * safe_zoom;
-                let vel_tighten = 1.0 / (1.0 + (vel_screen_per_ms * 0.42).powf(1.3));
-                let eff_len_doc =
-                    (base_len_screen * (0.45 + 0.55 * vel_tighten)).max(0.5) / safe_zoom;
-                let stage_len = (eff_len_doc / 3.0).max(1e-4);
-                let k_out = clamp_f64(out_len / (out_len + stage_len), 0.15, 0.92);
-                self.s1_x += (eff_x - self.s1_x) * k_out;
-                self.s1_y += (eff_y - self.s1_y) * k_out;
-                self.s2_x += (self.s1_x - self.s2_x) * k_out;
-                self.s2_y += (self.s1_y - self.s2_y) * k_out;
-                self.s3_x += (self.s2_x - self.s3_x) * k_out;
-                self.s3_y += (self.s2_y - self.s3_y) * k_out;
+                let eff_len_doc = (Self::csp_base_length_px(level) / safe_zoom).max(1e-4);
+                let k_out = clamp_f64(out_len / (out_len + eff_len_doc), 0.15, 0.92);
+                self.pos_x += (eff_x - self.pos_x) * k_out;
+                self.pos_y += (eff_y - self.pos_y) * k_out;
                 let min_emit_doc = (0.35 / safe_zoom).max(0.05);
-                let post_out_dist = (self.s3_x - apex_x).hypot(self.s3_y - apex_y);
+                let post_out_dist = (self.pos_x - apex_x).hypot(self.pos_y - apex_y);
                 let corner_outgoing = if post_out_dist >= min_emit_doc {
-                    self.last_out_x = self.s3_x;
-                    self.last_out_y = self.s3_y;
-                    Some((self.s3_x, self.s3_y))
+                    self.last_out_x = self.pos_x;
+                    self.last_out_y = self.pos_y;
+                    Some((self.pos_x, self.pos_y))
                 } else {
                     self.last_out_x = apex_x;
                     self.last_out_y = apex_y;
@@ -825,6 +813,8 @@ impl InputStabilizer {
                 self.last_emitted_pressure = filtered_p;
                 self.last_raw_x = eff_x;
                 self.last_raw_y = eff_y;
+                self.motion_anchor_x = eff_x;
+                self.motion_anchor_y = eff_y;
                 self.last_timestamp_ms = timestamp_ms;
                 // Reset raw history to start cleanly from the snapped apex
                 self.recent_raw.clear();
@@ -856,64 +846,53 @@ impl InputStabilizer {
             }
         }
 
-        // 3. Step-length guard (strictly scalar so filtering remains 100% isotropic):
-        // Prevents a sudden isolated perpendicular spike from inflating the scalar gain `k`
-        // across all 3 stages, while applying the EXACT SAME gain to X and Y so the filter
-        // can NEVER lock onto an axis or bend a diagonal line!
-        let mut effective_step_doc = step_dist_doc;
-        if self.has_tangent && step_dist_doc > 1e-4 {
-            let along = step_dx * self.tangent_x + step_dy * self.tangent_y;
-            effective_step_doc = step_dist_doc.min(along.max(0.0).max(0.62 * step_dist_doc));
-        }
-
-        // 4. Velocity-adaptive CSP-calibrated strictly isotropic 3-stage exponential cascade
-        // Matches CSP steady-state lag bounds:
-        // - Level 1: ~3.5px screen lag
-        // - Level 18..20: ~14..16px screen lag (always <= 18px on smooth sine waves)
-        // - Level 50: ~42..48px screen lag (capped smoothly at high gesture velocity)
+        // 3. Single-stage zero-inertia direct spatial tracking:
+        // - Strictly 1st-order convex update: the brush tip ALWAYS moves straight toward the
+        //   current cursor `(eff_x, eff_y)` — zero inertial swing-out on turns/reversals and
+        //   mathematically impossible to overshoot.
+        // - Constant speed-independent spatial lag `L = csp_base_length_px(level)`: zero
+        //   rubber-band rope stretching when decelerating, zero unsmoothed `inst_vel` gain
+        //   pumping, and exact sample-rate invariance across 60 Hz, 240 Hz, and 1000 Hz.
+        // - Isotropic lateral-spike cap measured against the previous tether vector so a sudden
+        //   1-sample sideways digitizer spike cannot inflate scalar gain `k`.
         let base_len_screen = Self::csp_base_length_px(level);
-        let vel_screen_per_ms = self.ema_vel_doc_per_ms * safe_zoom;
-        // Velocity-adaptive tightening: tighten lag gently at high flick speeds so cursor never rubber-bands
-        let vel_tighten = 1.0 / (1.0 + (vel_screen_per_ms * 0.42).powf(1.3));
-        let eff_len_screen = (base_len_screen * (0.45 + 0.55 * vel_tighten)).max(0.5);
-        let eff_len_doc = eff_len_screen / safe_zoom;
+        let eff_len_doc = (base_len_screen / safe_zoom).max(1e-4);
 
-        // Exact sample-rate-invariant steady-state lag for a 3-stage cascade:
-        // Steady-state lag per stage is `ds * (1 - k) / k = stage_len` => `k = ds / (ds + stage_len)`.
-        // Identical feel across 60 Hz mouse, 144 Hz WinInk, and 500 Hz WinTab!
-        let stage_len = (eff_len_doc / 3.0).max(1e-4);
-        let dist_to_target = (eff_x - self.s1_x).hypot(eff_y - self.s1_y);
-        let ds = effective_step_doc.max(dist_to_target * 0.12);
-        // Time-based convergence floor guarantees bounded settle time identical across polling rates.
-        let motion = clamp_f64(inst_vel * safe_zoom / 0.08, 0.0, 1.0);
-        let settle_tau_ms = Self::settle_tau_ms(level) * (1.0 + 1.5 * motion);
-        let k_time = 1.0 - (-dt_ms / settle_tau_ms).exp();
-        let k = clamp_f64((ds / (ds + stage_len)).max(k_time), 0.0, 0.92);
-
-        // Strictly isotropic 3-stage convex cascade: identical scalar gain in every direction
-        // (zero axis bias, zero tangent lock-in, zero elbowing on diagonals or curves).
-        self.s1_x += (eff_x - self.s1_x) * k;
-        self.s1_y += (eff_y - self.s1_y) * k;
-        self.s2_x += (self.s1_x - self.s2_x) * k;
-        self.s2_y += (self.s1_y - self.s2_y) * k;
-        self.s3_x += (self.s2_x - self.s3_x) * k;
-        self.s3_y += (self.s2_y - self.s3_y) * k;
-
-        // Hard lag leash so smooth sine waves at medium stabilization (18..20) never exceed CSP ceiling
-        let max_leash_doc = (base_len_screen * 1.12) / safe_zoom;
-        let lag_dx = eff_x - self.s3_x;
-        let lag_dy = eff_y - self.s3_y;
-        let lag_dist = lag_dx.hypot(lag_dy);
-        if lag_dist > max_leash_doc && lag_dist > 1e-6 {
-            let pull = (lag_dist - max_leash_doc) / lag_dist;
-            self.s3_x += lag_dx * pull;
-            self.s3_y += lag_dy * pull;
-            self.s2_x += lag_dx * pull * 0.65;
-            self.s2_y += lag_dy * pull * 0.65;
+        let mut effective_step_doc = step_dist_doc;
+        let prev_lag_dx = self.last_raw_x - self.pos_x;
+        let prev_lag_dy = self.last_raw_y - self.pos_y;
+        let prev_lag_dist = prev_lag_dx.hypot(prev_lag_dy);
+        if step_dist_doc > 1e-4 && prev_lag_dist > (0.5 / safe_zoom) {
+            let ux = prev_lag_dx / prev_lag_dist;
+            let uy = prev_lag_dy / prev_lag_dist;
+            let along = step_dx * ux + step_dy * uy;
+            effective_step_doc = step_dist_doc.min(along.max(0.0).max(0.55 * step_dist_doc));
         }
 
-        let out_dx = self.s3_x - self.last_out_x;
-        let out_dy = self.s3_y - self.last_out_y;
+        // Exact sample-rate-invariant 1-stage steady-state lag:
+        // `lag = ds * (1 - k) / k = eff_len_doc` => `k_space = ds / (ds + eff_len_doc)`.
+        let k_space = effective_step_doc / (effective_step_doc + eff_len_doc);
+
+        // Dwell-gated stationary settle: strictly `0.0` while moving (zero tremor leakage or
+        // gain pumping on slow strokes), ramping in smoothly only after >= 12 ms of genuine rest.
+        // Midpoint integration (`dwell_ms - 0.5 * dt_ms`) keeps 60/240/1000 Hz settle identical.
+        let dwell_ms = (timestamp_ms - self.last_motion_ts_ms).max(0.0);
+        let mid_dwell_ms = (dwell_ms - 0.5 * dt_ms).max(0.0);
+        let k_time = if mid_dwell_ms > 12.0 {
+            let settle_ramp = clamp_f64((mid_dwell_ms - 12.0) / 12.0, 0.0, 1.0);
+            let settle_tau = Self::settle_tau_ms(level);
+            1.0 - (-dt_ms * settle_ramp / settle_tau).exp()
+        } else {
+            0.0
+        };
+
+        let k = clamp_f64(k_space.max(k_time), 0.0, 0.96);
+
+        self.pos_x += (eff_x - self.pos_x) * k;
+        self.pos_y += (eff_y - self.pos_y) * k;
+
+        let out_dx = self.pos_x - self.last_out_x;
+        let out_dy = self.pos_y - self.last_out_y;
         let out_dist_doc = out_dx.hypot(out_dy);
 
         // Update smooth time-normalized tangent & angular rate ONLY from meaningful stabilized motion
@@ -948,8 +927,8 @@ impl InputStabilizer {
         let should_emit = moved || pressure_changed;
         let is_stationary_pressure_update = !moved && pressure_changed;
         if moved {
-            self.last_out_x = self.s3_x;
-            self.last_out_y = self.s3_y;
+            self.last_out_x = self.pos_x;
+            self.last_out_y = self.pos_y;
         }
         if should_emit {
             self.last_emitted_pressure = filtered_p;
@@ -966,12 +945,12 @@ impl InputStabilizer {
             x: if is_stationary_pressure_update {
                 self.last_out_x
             } else {
-                self.s3_x
+                self.pos_x
             },
             y: if is_stationary_pressure_update {
                 self.last_out_y
             } else {
-                self.s3_y
+                self.pos_y
             },
             pressure: filtered_p,
             tilt_x: smooth_tx,
@@ -1002,11 +981,10 @@ impl InputStabilizer {
         Some((self.last_raw_x, self.last_raw_y, dist))
     }
 
-    /// Generates curvature-preserving cubic Bézier catch-up samples from `last_out` (`s3`)
-    /// through the cascade state `(s2, s1)` to `last_raw` on pen-up.
-    /// Guarantees C1 tangent continuity at `last_out`, zero overshoot (convex hull property),
-    /// smooth pressure tapering toward `last_raw_pressure` (no clubbed stroke ends), and
-    /// honest motion timestamps that never mask a pre-lift dwell pause.
+    /// Generates curvature-preserving pen-up catch-up samples from `last_out` to `last_raw`,
+    /// smoothly blending onto the recent raw stylus path so curved arcs never cut corners.
+    /// Guarantees zero overshoot, smooth pressure tapering toward `last_raw_pressure` (no clubbed
+    /// stroke ends), and honest motion timestamps that never mask a pre-lift dwell pause.
     pub fn flush_catch_up(&mut self, final_timestamp_ms: f64) -> Vec<StabilizedSample> {
         let Some((tx, ty, dist)) = self.get_catch_up_target() else {
             return Vec::new();
@@ -1017,13 +995,9 @@ impl InputStabilizer {
         let mut out = Vec::with_capacity(steps);
         let p0x = self.last_out_x;
         let p0y = self.last_out_y;
-        let p1x = self.s2_x;
-        let p1y = self.s2_y;
-        let p2x = self.s1_x;
-        let p2y = self.s1_y;
         let start_t = self.last_timestamp_ms;
-        // Never advance catch-up timestamps past a genuine dwell pause (> 32 ms since last motion)
-        let end_t = if final_timestamp_ms - self.last_motion_ts_ms > 32.0 {
+        // Never advance catch-up timestamps past a genuine dwell pause (> 24 ms since last motion)
+        let end_t = if final_timestamp_ms - self.last_motion_ts_ms > 24.0 {
             self.last_motion_ts_ms.max(start_t)
         } else {
             final_timestamp_ms.max(start_t)
@@ -1032,15 +1006,61 @@ impl InputStabilizer {
         let p_start = self.last_pressure;
         let p_end = self.last_raw_pressure;
 
+        // Build cumulative arc-length polyline of the recent raw tail closest to `last_out`
+        // (bounded to recent suffix within 1.4*dist so loops never match an earlier crossing).
+        let mut raw_tail_pts: Vec<(f64, f64, f64)> = Vec::new();
+        if self.recent_raw.len() >= 2 {
+            let n = self.recent_raw.len();
+            let mut best_idx = n - 1;
+            let mut best_d2 = (self.recent_raw[n - 1].x - p0x).powi(2)
+                + (self.recent_raw[n - 1].y - p0y).powi(2);
+            let mut back_arc = 0.0;
+            for i in (0..(n - 1)).rev() {
+                back_arc += (self.recent_raw[i + 1].x - self.recent_raw[i].x)
+                    .hypot(self.recent_raw[i + 1].y - self.recent_raw[i].y);
+                let d2 = (self.recent_raw[i].x - p0x).powi(2)
+                    + (self.recent_raw[i].y - p0y).powi(2);
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_idx = i;
+                }
+                if back_arc > dist * 1.4 + (4.0 / safe_zoom) {
+                    break;
+                }
+            }
+            if best_idx < n - 1 {
+                let mut acc = 0.0;
+                raw_tail_pts.push((self.recent_raw[best_idx].x, self.recent_raw[best_idx].y, 0.0));
+                for i in (best_idx + 1)..n {
+                    let prev = self.recent_raw[i - 1];
+                    let cur = self.recent_raw[i];
+                    acc += (cur.x - prev.x).hypot(cur.y - prev.y);
+                    raw_tail_pts.push((cur.x, cur.y, acc));
+                }
+                // Ensure the polyline ends on the exact target `(tx, ty)`
+                if let Some(&(lx, ly, la)) = raw_tail_pts.last() {
+                    let tail_gap = (tx - lx).hypot(ty - ly);
+                    if tail_gap > 1e-4 {
+                        raw_tail_pts.push((tx, ty, la + tail_gap));
+                    }
+                }
+            }
+        }
+        let raw_total_arc = raw_tail_pts.last().map(|p| p.2).unwrap_or(0.0);
+
         for i in 1..=steps {
             let u = i as f64 / steps as f64;
-            let inv = 1.0 - u;
-            let b0 = inv * inv * inv;
-            let b1 = 3.0 * inv * inv * u;
-            let b2 = 3.0 * inv * u * u;
-            let b3 = u * u * u;
-            let x = b0 * p0x + b1 * p1x + b2 * p2x + b3 * tx;
-            let y = b0 * p0y + b1 * p1y + b2 * p2y + b3 * ty;
+            let (x, y) = if raw_total_arc > 1e-4 {
+                let target_s = u * raw_total_arc;
+                let (rx, ry) = sample_polyline_at_arc(&raw_tail_pts, target_s);
+                let (s0x, s0y, _) = raw_tail_pts[0];
+                // Quadratic decay of the initial radial offset smoothly merges onto the exact raw curve
+                let inv = 1.0 - u;
+                let w = inv * inv;
+                (rx + (p0x - s0x) * w, ry + (p0y - s0y) * w)
+            } else {
+                (p0x + (tx - p0x) * u, p0y + (ty - p0y) * u)
+            };
             let p_u = (p_start + (p_end - p_start) * (u as f32)).clamp(0.0, 1.0);
             out.push(StabilizedSample {
                 x,
@@ -1059,12 +1079,8 @@ impl InputStabilizer {
             });
         }
 
-        self.s1_x = tx;
-        self.s1_y = ty;
-        self.s2_x = tx;
-        self.s2_y = ty;
-        self.s3_x = tx;
-        self.s3_y = ty;
+        self.pos_x = tx;
+        self.pos_y = ty;
         self.last_out_x = tx;
         self.last_out_y = ty;
         self.last_pressure = p_end;
@@ -1074,20 +1090,20 @@ impl InputStabilizer {
 
     fn push_raw_history(&mut self, x: f64, y: f64, ts_ms: f64) {
         self.recent_raw.push(RawEntry { x, y, ts_ms });
-        if self.recent_raw.len() > 14 {
+        if self.recent_raw.len() > 32 {
             self.recent_raw.remove(0);
         }
     }
 
-    /// Detects a genuine intentional sharp corner (>= 72 deg directional turn) while strictly
+    /// Detects a genuine intentional sharp corner (>= ~80 deg directional turn) while strictly
     /// rejecting 1-sample digitizer twitches, touchdown wobbles, and smooth curves.
     ///
     /// Two confirmation paths:
     /// - Path A (decisive single excursion): incoming leg >= 10 screen px AND outgoing excursion
-    ///   >= 14 screen px at >= 72 deg (handles 60 Hz mouse / fast flick corners).
+    ///   >= 14 screen px at >= ~80 deg (handles 60 Hz mouse / fast flick corners).
     /// - Path B (multi-sample confirmed corner for 240–500 Hz tablets): candidate apex 1–3 samples
     ///   back with incoming leg >= 10 screen px and >= 2 consecutive coherent outgoing samples
-    ///   spanning >= 8 screen px at >= 72 deg.
+    ///   spanning >= 8 screen px at >= ~80 deg.
     fn detect_sharp_corner(&self, cur_x: f64, cur_y: f64, zoom: f64) -> Option<(f64, f64)> {
         let n = self.recent_raw.len();
         if n < 3 {
@@ -1096,8 +1112,8 @@ impl InputStabilizer {
         let in_min_doc = (10.0 / zoom).max(3.0);
         let single_out_min_doc = (14.0 / zoom).max(5.0);
         let multi_out_min_doc = (8.0 / zoom).max(2.5);
-        // Corner threshold: turning angle >= ~72 degrees (cos < 0.31)
-        const MAX_CORNER_COS: f64 = 0.31;
+        // Corner threshold: turning angle >= ~80 degrees (cos < 0.17) so smooth loops never kink
+        const MAX_CORNER_COS: f64 = 0.17;
 
         let find_incoming_vec = |apex_idx: usize| -> Option<(f64, f64, f64)> {
             let apex = self.recent_raw[apex_idx];
@@ -1168,8 +1184,31 @@ impl InputStabilizer {
             }
         }
 
-        None
+    None
     }
+}
+
+/// Samples a cumulative-arc-length polyline `[(x, y, arc_s)]` at distance `target_s`.
+#[inline]
+fn sample_polyline_at_arc(pts: &[(f64, f64, f64)], target_s: f64) -> (f64, f64) {
+    if pts.is_empty() {
+        return (0.0, 0.0);
+    }
+    if pts.len() == 1 || target_s <= pts[0].2 {
+        return (pts[0].0, pts[0].1);
+    }
+    for w in pts.windows(2) {
+        if target_s <= w[1].2 {
+            let span = (w[1].2 - w[0].2).max(1e-9);
+            let frac = ((target_s - w[0].2) / span).clamp(0.0, 1.0);
+            return (
+                w[0].0 + (w[1].0 - w[0].0) * frac,
+                w[0].1 + (w[1].1 - w[0].1) * frac,
+            );
+        }
+    }
+    let last = pts[pts.len() - 1];
+    (last.0, last.1)
 }
 
 /// CSP Post-Correction (`postCorrection` 0..=5):

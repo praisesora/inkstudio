@@ -283,9 +283,9 @@ pub struct FlickTaperConfig {
 impl Default for FlickTaperConfig {
     fn default() -> Self {
         Self {
-            min_screen_speed_px_per_ms: 0.55,
-            max_dwell_ms: 32.0,
-            max_tail_px: 48.0,
+            min_screen_speed_px_per_ms: 1.5,
+            max_dwell_ms: 24.0,
+            max_tail_px: 24.0,
         }
     }
 }
@@ -412,7 +412,7 @@ impl TaperEngine {
         // and tightly capped so zoomed-out strokes never produce wild runaways and high-zoom
         // strokes (> 400%) never panic on clamp(min > max).
         let excess = (screen_speed - config.min_screen_speed_px_per_ms).min(3.0);
-        let raw_tail_screen = (excess * 18.0).clamp(4.0, config.max_tail_px);
+        let raw_tail_screen = (excess * 10.0).clamp(4.0, config.max_tail_px);
         let max_cap_doc = (config.max_tail_px / safe_zoom.max(0.5)).max(1.0);
         let min_cap_doc = (12.0 / safe_zoom.max(1.0)).min(max_cap_doc);
         let max_tail_doc = (brush_size_doc * 2.5).clamp(min_cap_doc, max_cap_doc);

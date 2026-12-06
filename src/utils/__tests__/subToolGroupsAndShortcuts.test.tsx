@@ -46,6 +46,7 @@ import {
 import { SubToolList } from '../../components/SubToolList';
 import { GlobalShortcutListener } from '../../components/GlobalShortcutListener';
 import { SettingsModal } from '../../components/SettingsModal';
+import { SubToolShortcutModal } from '../../components/SubToolShortcutModal';
 
 // ---------------------------------------------------------------------------
 // Minimal DOM shim (matches quickBrushPanel.test.tsx pattern for React 19)
@@ -1204,5 +1205,234 @@ describe('UI & GlobalShortcutListener Integration for Custom Groups, SubTool Sho
     expect(onUpdateSettings).toHaveBeenCalled();
     const lastSettings = onUpdateSettings.mock.calls[onUpdateSettings.mock.calls.length - 1][0];
     expect(lastSettings.shortcuts[getSubToolCommandId(customBrush.id)]).toBe('OS+Shift+3');
+  });
+
+  it('assigns Flip View Horizontally to Q from a real prototype-getter KeyboardEvent in SettingsModal and triggers it in GlobalShortcutListener', async () => {
+    // Emulate a real browser KeyboardEvent whose key/code/modifier properties are non-enumerable
+    // prototype getters (so `{ ...ev }` silently drops them).
+    class ProtoKeyboardEvent {
+      readonly type = 'keydown';
+      readonly target: unknown;
+      readonly preventDefault = vi.fn();
+      readonly stopPropagation = vi.fn();
+      #init: Partial<KeyboardEvent>;
+
+      constructor(init: Partial<KeyboardEvent>, target: unknown) {
+        this.#init = init;
+        this.target = target;
+      }
+      get key() {
+        return this.#init.key ?? '';
+      }
+      get code() {
+        return this.#init.code ?? '';
+      }
+      get ctrlKey() {
+        return Boolean(this.#init.ctrlKey);
+      }
+      get metaKey() {
+        return Boolean(this.#init.metaKey);
+      }
+      get shiftKey() {
+        return Boolean(this.#init.shiftKey);
+      }
+      get altKey() {
+        return Boolean(this.#init.altKey);
+      }
+      get repeat() {
+        return Boolean(this.#init.repeat);
+      }
+    }
+
+    const onUpdateSettings = vi.fn();
+    const onShowToast = vi.fn();
+
+    await act(async () => {
+      root = createRoot(dom.container as unknown as Element);
+      root.render(
+        <SettingsModal
+          isOpen={true}
+          onClose={() => {}}
+          initialTab="shortcuts"
+          settings={{ ...DEFAULT_APP_SETTINGS, shortcuts: {} }}
+          onUpdateSettings={onUpdateSettings}
+          onShowToast={onShowToast}
+        />
+      );
+      await Promise.resolve();
+    });
+
+    const flipRecordBtn = dom.container.findByAttr(
+      'data-testid',
+      'settings-shortcut-record-view.flipHorizontal'
+    );
+    expect(flipRecordBtn).not.toBeNull();
+
+    // Start recording Flip View Horizontally
+    act(() => {
+      invokeReactProp(flipRecordBtn, 'onClick', { currentTarget: flipRecordBtn });
+    });
+    expect(
+      dom.container.findByAttr('data-testid', 'settings-shortcut-recording-bar')
+    ).not.toBeNull();
+
+    // Dispatch a real prototype-getter KeyboardEvent for Q
+    const protoQ = new ProtoKeyboardEvent({ key: 'q', code: 'KeyQ' }, dom.body);
+    expect(({ ...protoQ } as unknown as { key?: string }).key).toBeUndefined();
+
+    act(() => {
+      dom.window.dispatchEvent(protoQ);
+    });
+
+    expect(onUpdateSettings).toHaveBeenCalledTimes(1);
+    const updatedSettings = onUpdateSettings.mock.calls[0][0];
+    expect(updatedSettings.shortcuts['view.flipHorizontal']).toBe('Q');
+    expect(
+      dom.container.findByAttr('data-testid', 'settings-shortcut-recording-bar')
+    ).toBeNull();
+
+    // Unmount SettingsModal, persist shortcut override into UI store, and verify pressing Q flips view
+    act(() => {
+      root?.unmount();
+      root = null;
+    });
+
+    uiStoreActions.updateAppSettings(updatedSettings);
+    const toggleFlipHorizontal = vi.fn();
+    const isDrawingRef = { current: false };
+    const isSelRef = { current: false };
+    const isPipetteRef = { current: false };
+
+    await act(async () => {
+      root = createRoot(dom.container as unknown as Element);
+      root.render(
+        <GlobalShortcutListener
+          hasOpenDocument={true}
+          dimensions={{ width: 800, height: 600, dpi: 72 }}
+          layers={[]}
+          activeLayer={undefined}
+          activeLayerId=""
+          selection={null}
+          transformSession={null}
+          textSession={null}
+          activeAnimationTimeline={null}
+          isSpaceDown={false}
+          isHostModalOpen={false}
+          isDrawingRef={isDrawingRef}
+          isSelectionPenDrawingRef={isSelRef}
+          isPipetteSamplingRef={isPipetteRef}
+          handleUndo={() => {}}
+          redo={() => {}}
+          handleAddLayer={() => {}}
+          handleTriggerOpenFile={() => {}}
+          handleSave={() => {}}
+          handleSaveAs={() => {}}
+          duplicateLayer={() => {}}
+          handleCutSelection={() => {}}
+          handleCopySelection={() => {}}
+          handleCopySelectedLayer={() => {}}
+          handlePasteSelectedLayer={() => {}}
+          handleMoveSelectionToNewLayer={() => {}}
+          handleCopySelectionToNewLayer={() => {}}
+          handleGroupSelectedLayers={() => {}}
+          handleStartTransform={() => {}}
+          handleSelectAll={() => {}}
+          handleDeselect={() => {}}
+          handleInvertSelection={() => {}}
+          handleApplyReverseGradient={() => {}}
+          handleOpenTonalModal={() => {}}
+          handleUpdateAnimationTimeline={() => {}}
+          handleAddAnimationCel={() => {}}
+          toggleFlipHorizontal={toggleFlipHorizontal}
+          toggleFlipVertical={() => {}}
+          handleClearSelection={() => {}}
+          handleDeleteSelectedLayer={() => {}}
+          handleCancelTransform={() => {}}
+          handleCancelText={() => {}}
+          handleApplyTransform={() => {}}
+          handleProcessFile={() => {}}
+          showToast={() => {}}
+        />
+      );
+      await Promise.resolve();
+    });
+
+    act(() => {
+      dom.window.dispatchEvent(new ProtoKeyboardEvent({ key: 'q', code: 'KeyQ' }, dom.body));
+    });
+    expect(toggleFlipHorizontal).toHaveBeenCalledTimes(1);
+
+    // Default Shift+H no longer fires now that it was reassigned to Q
+    act(() => {
+      dom.window.dispatchEvent(
+        new ProtoKeyboardEvent({ key: 'H', code: 'KeyH', shiftKey: true }, dom.body)
+      );
+    });
+    expect(toggleFlipHorizontal).toHaveBeenCalledTimes(1);
+  });
+
+  it('records shortcuts in SubToolShortcutModal from a real prototype-getter KeyboardEvent', async () => {
+    class ProtoKeyboardEvent {
+      readonly type = 'keydown';
+      readonly target: unknown;
+      readonly preventDefault = vi.fn();
+      readonly stopPropagation = vi.fn();
+      #init: Partial<KeyboardEvent>;
+
+      constructor(init: Partial<KeyboardEvent>, target: unknown) {
+        this.#init = init;
+        this.target = target;
+      }
+      get key() {
+        return this.#init.key ?? '';
+      }
+      get code() {
+        return this.#init.code ?? '';
+      }
+      get ctrlKey() {
+        return Boolean(this.#init.ctrlKey);
+      }
+      get metaKey() {
+        return Boolean(this.#init.metaKey);
+      }
+      get shiftKey() {
+        return Boolean(this.#init.shiftKey);
+      }
+      get altKey() {
+        return Boolean(this.#init.altKey);
+      }
+      get repeat() {
+        return Boolean(this.#init.repeat);
+      }
+    }
+
+    const onAssign = vi.fn();
+    const onClose = vi.fn();
+    const cmdId = getSubToolCommandId(customBrush.id);
+
+    await act(async () => {
+      root = createRoot(dom.container as unknown as Element);
+      root.render(
+        <SubToolShortcutModal
+          commandId={cmdId}
+          targetLabel={customBrush.name}
+          targetKind="subtool"
+          currentShortcut=""
+          shortcuts={{}}
+          allCommands={[]}
+          onAssign={onAssign}
+          onClear={() => {}}
+          onClose={onClose}
+        />
+      );
+      await Promise.resolve();
+    });
+
+    act(() => {
+      dom.window.dispatchEvent(new ProtoKeyboardEvent({ key: 'q', code: 'KeyQ' }, dom.body));
+    });
+
+    expect(onAssign).toHaveBeenCalledWith(cmdId, 'Q');
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 });

@@ -167,59 +167,123 @@ pub fn gaussian_blur_rgba8(src: &[u8], w: usize, h: usize, radius: f32) -> Vec<u
         return src.to_vec();
     }
     let (half, kernel) = build_gaussian_kernel(radius);
-    let mut tmp = vec![0.0f32; w * h * 4];
+    let klen = kernel.len();
+    let row_floats = w * 4;
+    let mut tmp = vec![0.0f32; h * row_floats];
+    const INV_255: f32 = 1.0 / 255.0;
 
-    // Pass 1: horizontal premultiplied blur
-    tmp.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
-        let srow = &src[y * w * 4..(y + 1) * w * 4];
-        for x in 0..w {
-            let mut ar = 0.0f32;
-            let mut ag = 0.0f32;
-            let mut ab = 0.0f32;
-            let mut aa = 0.0f32;
-            for (ki, &kw) in kernel.iter().enumerate() {
-                let sx = (x as i32 + ki as i32 - half as i32).clamp(0, w as i32 - 1) as usize;
-                let o = sx * 4;
-                let a = srow[o + 3] as f32 / 255.0;
-                ar += (srow[o] as f32 / 255.0) * a * kw;
-                ag += (srow[o + 1] as f32 / 255.0) * a * kw;
-                ab += (srow[o + 2] as f32 / 255.0) * a * kw;
-                aa += a * kw;
+    // Pass 1: horizontal premultiplied blur.
+    // Pre-convert each row from RGBA8 -> premultiplied f32 ONCE (w conversions instead of w*klen),
+    // and split the unclamped interior from left/right border clamping for SIMD auto-vectorization.
+    tmp.par_chunks_mut(row_floats).enumerate().for_each_init(
+        || vec![0.0f32; row_floats],
+        |premul_row, (y, dst_row)| {
+            let srow = &src[y * row_floats..(y + 1) * row_floats];
+            for (src_px, dst_px) in srow.chunks_exact(4).zip(premul_row.chunks_exact_mut(4)) {
+                let a = src_px[3] as f32 * INV_255;
+                let ka = a * INV_255;
+                dst_px[0] = src_px[0] as f32 * ka;
+                dst_px[1] = src_px[1] as f32 * ka;
+                dst_px[2] = src_px[2] as f32 * ka;
+                dst_px[3] = a;
             }
-            let o = x * 4;
-            row[o] = ar;
-            row[o + 1] = ag;
-            row[o + 2] = ab;
-            row[o + 3] = aa;
-        }
-    });
+            let max_x = w as i32 - 1;
+            let interior_start = half.min(w);
+            let interior_end = w.saturating_sub(half).max(interior_start);
 
-    // Pass 2: vertical blur + un-premultiply
-    let mut out = vec![0u8; w * h * 4];
-    out.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
-        for x in 0..w {
-            let mut ar = 0.0f32;
-            let mut ag = 0.0f32;
-            let mut ab = 0.0f32;
-            let mut aa = 0.0f32;
+            // Left clamped border
+            for x in 0..interior_start {
+                let mut ar = 0.0f32;
+                let mut ag = 0.0f32;
+                let mut ab = 0.0f32;
+                let mut aa = 0.0f32;
+                let base_x = x as i32 - half as i32;
+                for (ki, &kw) in kernel.iter().enumerate() {
+                    let sx = (base_x + ki as i32).clamp(0, max_x) as usize * 4;
+                    ar += premul_row[sx] * kw;
+                    ag += premul_row[sx + 1] * kw;
+                    ab += premul_row[sx + 2] * kw;
+                    aa += premul_row[sx + 3] * kw;
+                }
+                let o = x * 4;
+                dst_row[o] = ar;
+                dst_row[o + 1] = ag;
+                dst_row[o + 2] = ab;
+                dst_row[o + 3] = aa;
+            }
+
+            // Unclamped interior (zero branch/clamp overhead)
+            for x in interior_start..interior_end {
+                let mut ar = 0.0f32;
+                let mut ag = 0.0f32;
+                let mut ab = 0.0f32;
+                let mut aa = 0.0f32;
+                let slice = &premul_row[(x - half) * 4..(x - half + klen) * 4];
+                for (&kw, px) in kernel.iter().zip(slice.chunks_exact(4)) {
+                    ar += px[0] * kw;
+                    ag += px[1] * kw;
+                    ab += px[2] * kw;
+                    aa += px[3] * kw;
+                }
+                let o = x * 4;
+                dst_row[o] = ar;
+                dst_row[o + 1] = ag;
+                dst_row[o + 2] = ab;
+                dst_row[o + 3] = aa;
+            }
+
+            // Right clamped border
+            for x in interior_end..w {
+                let mut ar = 0.0f32;
+                let mut ag = 0.0f32;
+                let mut ab = 0.0f32;
+                let mut aa = 0.0f32;
+                let base_x = x as i32 - half as i32;
+                for (ki, &kw) in kernel.iter().enumerate() {
+                    let sx = (base_x + ki as i32).clamp(0, max_x) as usize * 4;
+                    ar += premul_row[sx] * kw;
+                    ag += premul_row[sx + 1] * kw;
+                    ab += premul_row[sx + 2] * kw;
+                    aa += premul_row[sx + 3] * kw;
+                }
+                let o = x * 4;
+                dst_row[o] = ar;
+                dst_row[o + 1] = ag;
+                dst_row[o + 2] = ab;
+                dst_row[o + 3] = aa;
+            }
+        },
+    );
+
+    // Pass 2: vertical blur + un-premultiply.
+    // Loop order `ki` outer / `x` inner streams contiguous rows through L1/L2 cache with SIMD FMA
+    // instead of strided column jumps across `tmp`.
+    let mut out = vec![0u8; h * row_floats];
+    let max_y = h as i32 - 1;
+    out.par_chunks_mut(row_floats).enumerate().for_each_init(
+        || vec![0.0f32; row_floats],
+        |acc_row, (y, dst_row)| {
+            acc_row.fill(0.0);
+            let base_y = y as i32 - half as i32;
             for (ki, &kw) in kernel.iter().enumerate() {
-                let sy = (y as i32 + ki as i32 - half as i32).clamp(0, h as i32 - 1) as usize;
-                let o = (sy * w + x) * 4;
-                ar += tmp[o] * kw;
-                ag += tmp[o + 1] * kw;
-                ab += tmp[o + 2] * kw;
-                aa += tmp[o + 3] * kw;
+                let sy = (base_y + ki as i32).clamp(0, max_y) as usize;
+                let src_row = &tmp[sy * row_floats..(sy + 1) * row_floats];
+                for (acc, &v) in acc_row.iter_mut().zip(src_row.iter()) {
+                    *acc += v * kw;
+                }
             }
-            let o = x * 4;
-            if aa > 1e-4 {
-                let inv = 1.0 / aa;
-                row[o] = (ar * inv * 255.0).round().clamp(0.0, 255.0) as u8;
-                row[o + 1] = (ag * inv * 255.0).round().clamp(0.0, 255.0) as u8;
-                row[o + 2] = (ab * inv * 255.0).round().clamp(0.0, 255.0) as u8;
-                row[o + 3] = (aa * 255.0).round().clamp(0.0, 255.0) as u8;
+            for (acc_px, dst_px) in acc_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                let aa = acc_px[3];
+                if aa > 1e-4 {
+                    let scale = 255.0 / aa;
+                    dst_px[0] = (acc_px[0] * scale).round().clamp(0.0, 255.0) as u8;
+                    dst_px[1] = (acc_px[1] * scale).round().clamp(0.0, 255.0) as u8;
+                    dst_px[2] = (acc_px[2] * scale).round().clamp(0.0, 255.0) as u8;
+                    dst_px[3] = (aa * 255.0).round().clamp(0.0, 255.0) as u8;
+                }
             }
-        }
-    });
+        },
+    );
     out
 }
 

@@ -10,12 +10,14 @@ import {
 } from 'lucide-react';
 import { ColorWheel } from './ColorWheel';
 import { ColorSlider } from './ColorSlider';
-import {
-  SphereColorPicker,
-  SphereColorPickerModal,
-  SpherePickerSharedState,
-  createInitialSphereState,
-} from './SphereColorPicker';
+import type { SpherePickerSharedState } from './SphereColorPicker';
+
+const LazySphereColorPicker = React.lazy(() =>
+  import('./SphereColorPicker').then((m) => ({ default: m.SphereColorPicker }))
+);
+const LazySphereColorPickerModal = React.lazy(() =>
+  import('./SphereColorPicker').then((m) => ({ default: m.SphereColorPickerModal }))
+);
 import { ToolType, CanvasColorMode } from '../types/editor';
 import { isValidHex, enforceColorMode } from '../utils/colorUtils';
 import { safeLocalStorageSetItem } from '../utils/safeStorage';
@@ -101,9 +103,7 @@ export const ColorPanel: React.FC<ColorPanelProps> = ({
   const historyPopoverRef = useRef<HTMLDivElement | null>(null);
 
   const [isSphereFloating, setIsSphereFloating] = useState(false);
-  const [sphereState, setSphereState] = useState<SpherePickerSharedState>(() =>
-    createInitialSphereState(primaryColor, isMonoCanvas)
-  );
+  const [sphereState, setSphereState] = useState<SpherePickerSharedState | undefined>(undefined);
 
   const selectTab = useCallback((next: ColorPanelTab) => {
     if (next !== 'sphere') {
@@ -562,17 +562,19 @@ export const ColorPanel: React.FC<ColorPanelProps> = ({
             hideHeader={true}
           />
         ) : (
-          <SphereColorPicker
-            variant="docked"
-            isPinned={true}
-            onTogglePin={handleUnpinSphere}
-            initialColor={activeColor}
-            monochromeDefault={isMonoCanvas}
-            sharedState={sphereState}
-            onSharedStateChange={setSphereState}
-            onColorChange={handleSphereColorChange}
-            onEyedropper={onSelectTool ? () => onSelectTool('pipette') : undefined}
-          />
+          <React.Suspense fallback={null}>
+            <LazySphereColorPicker
+              variant="docked"
+              isPinned={true}
+              onTogglePin={handleUnpinSphere}
+              initialColor={activeColor}
+              monochromeDefault={isMonoCanvas}
+              sharedState={sphereState}
+              onSharedStateChange={setSphereState}
+              onColorChange={handleSphereColorChange}
+              onEyedropper={onSelectTool ? () => onSelectTool('pipette') : undefined}
+            />
+          </React.Suspense>
         )}
       </div>
 
@@ -658,17 +660,21 @@ export const ColorPanel: React.FC<ColorPanelProps> = ({
         )}
 
       {/* Unpinned Non-Blocking Draggable Floating 3D Sphere */}
-      <SphereColorPickerModal
-        isOpen={isSphereFloating}
-        onClose={() => setIsSphereFloating(false)}
-        onTogglePin={handlePinSphere}
-        initialColor={activeColor}
-        monochromeDefault={isMonoCanvas}
-        sharedState={sphereState}
-        onSharedStateChange={setSphereState}
-        onColorChange={handleSphereColorChange}
-        onEyedropper={onSelectTool ? () => onSelectTool('pipette') : undefined}
-      />
+      {isSphereFloating && (
+        <React.Suspense fallback={null}>
+          <LazySphereColorPickerModal
+            isOpen={isSphereFloating}
+            onClose={() => setIsSphereFloating(false)}
+            onTogglePin={handlePinSphere}
+            initialColor={activeColor}
+            monochromeDefault={isMonoCanvas}
+            sharedState={sphereState}
+            onSharedStateChange={setSphereState}
+            onColorChange={handleSphereColorChange}
+            onEyedropper={onSelectTool ? () => onSelectTool('pipette') : undefined}
+          />
+        </React.Suspense>
+      )}
     </div>
   );
 };

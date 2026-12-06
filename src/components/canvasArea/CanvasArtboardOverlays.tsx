@@ -1,15 +1,22 @@
 import React from 'react';
 import { buildShapeSvgPaths, isOpenShape, resolveShapeFillColor } from '../../utils/shapeEngine';
 import { SelectionOverlay } from '../SelectionOverlay';
-import { TransformOverlay } from '../TransformOverlay';
-import { TextEditorOverlay } from '../TextEditorOverlay';
-import { Local3DContainer } from '../Local3DContainer';
 import { GradientOverlay } from '../GradientOverlay';
 import { PenPathOverlay } from '../PenPathOverlay';
 import { QuickShapeOverlay } from '../QuickShapeOverlay';
 import { CanvasResizeOverlay } from '../CanvasResizeOverlay';
 import { RemotePeerCursorsOverlay } from './RemotePeerCursorsOverlay';
 import { CanvasAreaProps, formatArtboardTransform } from './types';
+
+const LazyTransformOverlay = React.lazy(() =>
+  import('../TransformOverlay').then((m) => ({ default: m.TransformOverlay }))
+);
+const LazyTextEditorOverlay = React.lazy(() =>
+  import('../TextEditorOverlay').then((m) => ({ default: m.TextEditorOverlay }))
+);
+const LazyLocal3DContainer = React.lazy(() =>
+  import('../Local3DContainer').then((m) => ({ default: m.Local3DContainer }))
+);
 
 export interface CanvasArtboardOverlaysProps {
   canvasProps: CanvasAreaProps;
@@ -176,47 +183,51 @@ export const CanvasArtboardOverlays: React.FC<CanvasArtboardOverlaysProps> = ({
 
       {/* Free Transform / Perspective / Mesh / Puppet / Cage Overlay */}
       {transformSession?.active && (
-        <TransformOverlay
-          session={transformSession}
-          zoom={liveZoom}
-          rotation={liveRotation}
-          flipX={liveFlipX}
-          flipY={liveFlipY}
-          isSpaceDown={canvasProps.isSpaceDown}
-          isNavigationActive={Boolean(
-            canvasProps.isSpaceDown ||
-              canvasProps.isPanning ||
-              canvasProps.isRotating ||
-              canvasProps.isZoomDragging ||
-              canvasProps.isRotateModifier ||
-              canvasProps.heldModifierAction === 'pan' ||
-              canvasProps.heldModifierAction === 'rotate' ||
-              canvasProps.heldModifierAction === 'zoom-drag'
-          )}
-          onUpdateSession={onUpdateTransformSession || (() => {})}
-          onApply={onApplyTransform || (() => {})}
-          onCancel={onCancelTransform || (() => {})}
-        />
+        <React.Suspense fallback={null}>
+          <LazyTransformOverlay
+            session={transformSession}
+            zoom={liveZoom}
+            rotation={liveRotation}
+            flipX={liveFlipX}
+            flipY={liveFlipY}
+            isSpaceDown={canvasProps.isSpaceDown}
+            isNavigationActive={Boolean(
+              canvasProps.isSpaceDown ||
+                canvasProps.isPanning ||
+                canvasProps.isRotating ||
+                canvasProps.isZoomDragging ||
+                canvasProps.isRotateModifier ||
+                canvasProps.heldModifierAction === 'pan' ||
+                canvasProps.heldModifierAction === 'rotate' ||
+                canvasProps.heldModifierAction === 'zoom-drag'
+            )}
+            onUpdateSession={onUpdateTransformSession || (() => {})}
+            onApply={onApplyTransform || (() => {})}
+            onCancel={onCancelTransform || (() => {})}
+          />
+        </React.Suspense>
       )}
 
       {/* Direct WYSIWYG Text Editor Overlay */}
       {textSession && (
-        <TextEditorOverlay
-          x={textSession.x}
-          y={textSession.y}
-          settings={textSession.settings}
-          editingLayerId={textSession.editingLayerId}
-          primaryColor={canvasProps.primaryColor}
-          zoom={liveZoom}
-          rotation={liveRotation}
-          flipX={liveFlipX}
-          flipY={liveFlipY}
-          onUpdateSettings={onUpdateTextSettings || (() => {})}
-          onMove={onMoveTextSession || (() => {})}
-          onConfirm={onConfirmText || (() => {})}
-          onCancel={onCancelText || (() => {})}
-          onDelete={onDeleteText}
-        />
+        <React.Suspense fallback={null}>
+          <LazyTextEditorOverlay
+            x={textSession.x}
+            y={textSession.y}
+            settings={textSession.settings}
+            editingLayerId={textSession.editingLayerId}
+            primaryColor={canvasProps.primaryColor}
+            zoom={liveZoom}
+            rotation={liveRotation}
+            flipX={liveFlipX}
+            flipY={liveFlipY}
+            onUpdateSettings={onUpdateTextSettings || (() => {})}
+            onMove={onMoveTextSession || (() => {})}
+            onConfirm={onConfirmText || (() => {})}
+            onCancel={onCancelText || (() => {})}
+            onDelete={onDeleteText}
+          />
+        </React.Suspense>
       )}
 
       {/* Click-Drag Wrapped Text Box Preview */}
@@ -636,25 +647,27 @@ export const CanvasArtboardOverlays: React.FC<CanvasArtboardOverlaysProps> = ({
 
       {/* Local-Only 3D Viewport Reference Stage (Interactive with 3D Tool, Pass-Through with 2D Tools) */}
       {is3DLayerOpen && onClose3DLayer && onInsertRasterLayer && (
-        <Local3DContainer
-          dimensions={dimensions}
-          viewportRef={canvasProps.viewportRef}
-          navigation={canvasProps.navigation}
-          zoom={liveZoom}
-          pan={livePan}
-          rotation={liveRotation}
-          flipX={liveFlipX}
-          flipY={liveFlipY}
-          activeTool={tool}
-          isSpaceDown={canvasProps.isSpaceDown}
-          isOpen={is3DLayerOpen}
-          initialFile={initial3DFile}
-          onClose={onClose3DLayer}
-          onInsertRasterLayer={onInsertRasterLayer}
-          onBakeSuccess={onBake3DSuccess}
-          perspectiveRuler={perspectiveRuler}
-          onUpdatePerspectiveRuler={onUpdatePerspectiveRuler}
-        />
+        <React.Suspense fallback={null}>
+          <LazyLocal3DContainer
+            dimensions={dimensions}
+            viewportRef={canvasProps.viewportRef}
+            navigation={canvasProps.navigation}
+            zoom={liveZoom}
+            pan={livePan}
+            rotation={liveRotation}
+            flipX={liveFlipX}
+            flipY={liveFlipY}
+            activeTool={tool}
+            isSpaceDown={canvasProps.isSpaceDown}
+            isOpen={is3DLayerOpen}
+            initialFile={initial3DFile}
+            onClose={onClose3DLayer}
+            onInsertRasterLayer={onInsertRasterLayer}
+            onBakeSuccess={onBake3DSuccess}
+            perspectiveRuler={perspectiveRuler}
+            onUpdatePerspectiveRuler={onUpdatePerspectiveRuler}
+          />
+        </React.Suspense>
       )}
 
       {/* Interactive Resize Canvas / Manual Crop Overlay */}

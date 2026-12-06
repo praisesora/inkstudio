@@ -2653,6 +2653,7 @@ impl TokenBucket {
 
 #[derive(Clone)]
 pub struct AppState {
+    pub app_handle: Option<tauri::AppHandle>,
     pub room_name: String,
     pub room_token: Arc<String>,
     pub local_ip: String,
@@ -2831,36 +2832,74 @@ pub fn get_local_ip() -> String {
     "127.0.0.1".to_string()
 }
 
-use rust_embed::Embed;
+/// Safely resolves a requested static web path against local `../dist` or `dist` directories
+/// (used only during `tauri dev` / unit tests when Tauri's embedded `asset_resolver` isn't serving
+/// compiled bundle assets).
+async fn read_dist_asset_from_disk(rel_path: &str) -> Option<(String, Vec<u8>)> {
+    if rel_path.contains("..") || rel_path.contains('\\') || rel_path.contains('\0') {
+        return None;
+    }
+    let candidates = [PathBuf::from("../dist"), PathBuf::from("dist")];
+    for root in candidates {
+        let Ok(canon_root) = tokio::fs::canonicalize(&root).await else {
+            continue;
+        };
+        let target = canon_root.join(rel_path);
+        let Ok(canon_target) = tokio::fs::canonicalize(&target).await else {
+            continue;
+        };
+        if !canon_target.starts_with(&canon_root) {
+            continue;
+        }
+        if let Ok(bytes) = tokio::fs::read(&canon_target).await {
+            let mime = mime_guess::from_path(rel_path)
+                .first_or_octet_stream()
+                .essence_str()
+                .to_string();
+            return Some((mime, bytes));
+        }
+    }
+    None
+}
 
-#[derive(Embed)]
-#[folder = "../dist/"]
-struct EmbeddedAssets;
-
-async fn static_handler(uri: axum::http::Uri) -> impl IntoResponse {
+async fn static_handler(State(state): State<AppState>, uri: axum::http::Uri) -> impl IntoResponse {
     let mut path = uri.path().trim_start_matches('/').to_string();
     if path.is_empty() {
         path = "index.html".to_string();
     }
 
-    match EmbeddedAssets::get(&path) {
-        Some(content) => {
-            let mime = mime_guess::from_path(&path).first_or_octet_stream();
-            (
-                [(axum::http::header::CONTENT_TYPE, mime.as_ref())],
-                content.data,
+    // 1. Primary path (release builds): serve directly from Tauri's single embedded frontend bundle
+    //    via `AppHandle::asset_resolver()` — zero duplicate ~86 MB `rust-embed` binary bloat!
+    if let Some(ref app) = state.app_handle {
+        let resolver = app.asset_resolver();
+        if let Some(asset) = resolver.get(path.clone()) {
+            return (
+                [(axum::http::header::CONTENT_TYPE, asset.mime_type)],
+                asset.bytes,
             )
-                .into_response()
+                .into_response();
         }
-        None => match EmbeddedAssets::get("index.html") {
-            Some(content) => (
-                [(axum::http::header::CONTENT_TYPE, "text/html")],
-                content.data,
+        if let Some(index) = resolver.get("index.html".to_string()) {
+            return (
+                [(axum::http::header::CONTENT_TYPE, "text/html".to_string())],
+                index.bytes,
             )
-                .into_response(),
-            None => (axum::http::StatusCode::NOT_FOUND, "404 Not Found").into_response(),
-        },
+                .into_response();
+        }
     }
+
+    // 2. Fallback path (dev mode / tests): serve safely from local `../dist` or `dist` on disk.
+    if let Some((mime, bytes)) = read_dist_asset_from_disk(&path).await {
+        return ([(axum::http::header::CONTENT_TYPE, mime)], bytes).into_response();
+    }
+    if let Some((_, bytes)) = read_dist_asset_from_disk("index.html").await {
+        return (
+            [(axum::http::header::CONTENT_TYPE, "text/html".to_string())],
+            bytes,
+        )
+            .into_response();
+    }
+    (axum::http::StatusCode::NOT_FOUND, "404 Not Found").into_response()
 }
 
 fn cloudflared_install_path() -> PathBuf {
@@ -3172,12 +3211,13 @@ fn build_router(state: AppState) -> Router {
 
     Router::new()
         .route("/ws", get(ws_handler))
-        .with_state(state)
         .fallback(static_handler)
+        .with_state(state)
         .layer(cors)
 }
 
 pub async fn start_embedded_server(
+    app_handle: Option<tauri::AppHandle>,
     port: u16,
     room_name: String,
     enable_tunnel: bool,
@@ -3209,6 +3249,7 @@ pub async fn start_embedded_server(
 
     let tunnel_origin = Arc::new(std::sync::RwLock::new(None));
     let app_state = AppState {
+        app_handle,
         room_name: room_name.clone(),
         room_token: Arc::new(room_token.clone()),
         local_ip: local_ip.clone(),
@@ -4730,6 +4771,7 @@ mod tests {
     #[tokio::test]
     async fn test_ws_rejects_missing_or_invalid_token_with_401() {
         let state = AppState {
+            app_handle: None,
             room_name: "Test".to_string(),
             room_token: Arc::new("expected_secret_token".to_string()),
             local_ip: "127.0.0.1".to_string(),
@@ -4950,6 +4992,7 @@ mod tests {
     #[tokio::test]
     async fn test_new_peer_syncs_directly_from_server_without_blocking_host() {
         let state = AppState {
+            app_handle: None,
             room_name: "Studio".to_string(),
             room_token: Arc::new("tok".to_string()),
             local_ip: "127.0.0.1".to_string(),
@@ -5084,6 +5127,7 @@ mod tests {
     #[tokio::test]
     async fn test_incremental_doc_sync_request_and_security_guards() {
         let state = AppState {
+            app_handle: None,
             room_name: "SecRoom".to_string(),
             room_token: Arc::new("tok".to_string()),
             local_ip: "127.0.0.1".to_string(),
@@ -5214,6 +5258,7 @@ mod tests {
 
     fn make_test_app_state() -> AppState {
         AppState {
+            app_handle: None,
             room_name: "TestRoom".to_string(),
             room_token: Arc::new("tok".to_string()),
             local_ip: "127.0.0.1".to_string(),
@@ -6644,6 +6689,7 @@ mod tests {
     #[tokio::test]
     async fn test_tile_codec_solid_validation_and_late_joiner_snapshot() {
         let state = AppState {
+            app_handle: None,
             room_name: "SolidRoom".to_string(),
             room_token: Arc::new("tok".to_string()),
             local_ip: "127.0.0.1".to_string(),
@@ -6753,6 +6799,7 @@ mod tests {
     #[tokio::test]
     async fn test_tile_codec_subrect_composition_and_orphan_rejection() {
         let state = AppState {
+            app_handle: None,
             room_name: "SubRectRoom".to_string(),
             room_token: Arc::new("tok".to_string()),
             local_ip: "127.0.0.1".to_string(),

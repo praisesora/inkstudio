@@ -58,12 +58,52 @@ import { DocumentTabBar } from './DocumentTabBar';
 import { StatusBar } from './StatusBar';
 import { DockWorkspace } from './DockWorkspace';
 import { WorkspaceCommandHandlers } from './CommandBar';
-import { CollabRoomOverlay, CollabRoomOverlayProps } from './CollabRoomOverlay';
-import { AppearanceStudioDrawer } from './AppearanceStudioDrawer';
-import { SearchCommandsPanel } from './SearchCommandsPanel';
+import type { CollabRoomOverlayProps } from './CollabRoomOverlay';
 import { ToolOptionsBar } from './ToolOptionsBar';
 import { resolveCompactCommandShortcut } from '../utils/searchCommands';
 import { useI18n } from '../i18n';
+
+const LazyCollabRoomOverlay = React.lazy(() =>
+  import('./CollabRoomOverlay').then((m) => ({ default: m.CollabRoomOverlay }))
+);
+const LazyAppearanceStudioDrawer = React.lazy(() =>
+  import('./AppearanceStudioDrawer').then((m) => ({ default: m.AppearanceStudioDrawer }))
+);
+const LazySearchCommandsPanel = React.lazy(() =>
+  import('./SearchCommandsPanel').then((m) => ({ default: m.SearchCommandsPanel }))
+);
+
+const AppearanceStudioLazyHost: React.FC<{ showToast: (msg: string) => void }> = React.memo(
+  ({ showToast }) => {
+    const isOpen = useUiStore((s) => s.isAppearanceStudioOpen);
+    if (!isOpen) return null;
+    return (
+      <React.Suspense fallback={null}>
+        <LazyAppearanceStudioDrawer showToast={showToast} />
+      </React.Suspense>
+    );
+  }
+);
+AppearanceStudioLazyHost.displayName = 'AppearanceStudioLazyHost';
+
+const SearchCommandsLazyHost: React.FC<{
+  menuSections: MenuSection[];
+  onOpenCollabModal?: () => void;
+  showToast: (msg: string) => void;
+}> = React.memo(({ menuSections, onOpenCollabModal, showToast }) => {
+  const isOpen = useUiStore((s) => s.isSearchCommandsOpen);
+  if (!isOpen) return null;
+  return (
+    <React.Suspense fallback={null}>
+      <LazySearchCommandsPanel
+        menuSections={menuSections}
+        onOpenCollabModal={onOpenCollabModal}
+        showToast={showToast}
+      />
+    </React.Suspense>
+  );
+});
+SearchCommandsLazyHost.displayName = 'SearchCommandsLazyHost';
 
 /**
  * Isolated root CSS-token synchronizer so 60fps appearance slider scrubbing
@@ -1231,15 +1271,20 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
                       : undefined
                   }
                 />
-                {collabRoomOverlayProps && <CollabRoomOverlay {...collabRoomOverlayProps} />}
+                {collabRoomOverlayProps &&
+                  (collabRoomOverlayProps.isConnected || collabRoomOverlayProps.isReconnecting) && (
+                    <React.Suspense fallback={null}>
+                      <LazyCollabRoomOverlay {...collabRoomOverlayProps} />
+                    </React.Suspense>
+                  )}
               </div>
             </DockWorkspace>
           )}
         </div>
 
-        <AppearanceStudioDrawer showToast={showToast} />
+        <AppearanceStudioLazyHost showToast={showToast} />
 
-        <SearchCommandsPanel
+        <SearchCommandsLazyHost
           menuSections={menuSections}
           onOpenCollabModal={onOpenCollabModal}
           showToast={showToast}

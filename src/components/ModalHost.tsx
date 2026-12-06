@@ -15,28 +15,72 @@ import { CrashedSessionInfo } from '../services/recoveryService';
 import { TonalCorrectionType } from '../utils/toolConfigs';
 import { AnyFilterParams, AnyTonalParams } from '../hooks/useTonalAndFilterActions';
 import { useDocumentStore, useUiStore, uiStoreActions } from '../stores';
-import { CrashRecoveryModal } from './CrashRecoveryModal';
-import { NewCanvasModal } from './NewCanvasModal';
-import { CanvasTextureModal } from './CanvasTextureModal';
-import { ResizeCanvasModal } from './ResizeCanvasModal';
-import { SettingsModal, SettingsTab } from './SettingsModal';
-import { AboutModal } from './AboutModal';
-import { TonalCorrectionModal } from './TonalCorrectionModal';
-import { AdjustmentModal } from './AdjustmentModal';
-import { LayerStylesModal } from './LayerStylesModal';
-import { SimpleToneModal, SimpleToneSettings } from './SimpleToneModal';
-import { HostModal } from './HostModal';
-import { ClipboardInviteToast } from './ClipboardInviteToast';
-import { WebLandingModal } from './WebLandingModal';
-import { TimelapseExportModal } from './TimelapseExportModal';
-import { UpdateModal } from './UpdateModal';
-import { UpdateToast } from './UpdateToast';
-import { BrushStudioModal } from './BrushStudioModal';
-import { CloseConfirmModal } from './CloseConfirmModal';
-import { ConfirmDialogModal } from './ConfirmDialogModal';
-import { FilterModal } from './FilterModal';
+import { useUpdaterStore } from '../stores/useUpdaterStore';
+import type { SettingsTab } from './SettingsModal';
+import type { SimpleToneSettings } from './SimpleToneModal';
 import { SaveDocumentResult } from '../utils/appCloseFlow';
 import { useI18n } from '../i18n';
+
+const CrashRecoveryModal = React.lazy(() =>
+  import('./CrashRecoveryModal').then((m) => ({ default: m.CrashRecoveryModal }))
+);
+const NewCanvasModal = React.lazy(() =>
+  import('./NewCanvasModal').then((m) => ({ default: m.NewCanvasModal }))
+);
+const CanvasTextureModal = React.lazy(() =>
+  import('./CanvasTextureModal').then((m) => ({ default: m.CanvasTextureModal }))
+);
+const ResizeCanvasModal = React.lazy(() =>
+  import('./ResizeCanvasModal').then((m) => ({ default: m.ResizeCanvasModal }))
+);
+const SettingsModal = React.lazy(() =>
+  import('./SettingsModal').then((m) => ({ default: m.SettingsModal }))
+);
+const AboutModal = React.lazy(() =>
+  import('./AboutModal').then((m) => ({ default: m.AboutModal }))
+);
+const TonalCorrectionModal = React.lazy(() =>
+  import('./TonalCorrectionModal').then((m) => ({ default: m.TonalCorrectionModal }))
+);
+const AdjustmentModal = React.lazy(() =>
+  import('./AdjustmentModal').then((m) => ({ default: m.AdjustmentModal }))
+);
+const LayerStylesModal = React.lazy(() =>
+  import('./LayerStylesModal').then((m) => ({ default: m.LayerStylesModal }))
+);
+const SimpleToneModal = React.lazy(() =>
+  import('./SimpleToneModal').then((m) => ({ default: m.SimpleToneModal }))
+);
+const HostModal = React.lazy(() =>
+  import('./HostModal').then((m) => ({ default: m.HostModal }))
+);
+const ClipboardInviteToast = React.lazy(() =>
+  import('./ClipboardInviteToast').then((m) => ({ default: m.ClipboardInviteToast }))
+);
+const WebLandingModal = React.lazy(() =>
+  import('./WebLandingModal').then((m) => ({ default: m.WebLandingModal }))
+);
+const TimelapseExportModal = React.lazy(() =>
+  import('./TimelapseExportModal').then((m) => ({ default: m.TimelapseExportModal }))
+);
+const UpdateModal = React.lazy(() =>
+  import('./UpdateModal').then((m) => ({ default: m.UpdateModal }))
+);
+const UpdateToast = React.lazy(() =>
+  import('./UpdateToast').then((m) => ({ default: m.UpdateToast }))
+);
+const BrushStudioModal = React.lazy(() =>
+  import('./BrushStudioModal').then((m) => ({ default: m.BrushStudioModal }))
+);
+const CloseConfirmModal = React.lazy(() =>
+  import('./CloseConfirmModal').then((m) => ({ default: m.CloseConfirmModal }))
+);
+const ConfirmDialogModal = React.lazy(() =>
+  import('./ConfirmDialogModal').then((m) => ({ default: m.ConfirmDialogModal }))
+);
+const FilterModal = React.lazy(() =>
+  import('./FilterModal').then((m) => ({ default: m.FilterModal }))
+);
 
 export type InviteLinkPayload = ParsedCollabTarget;
 
@@ -214,6 +258,12 @@ export const ModalHost: React.FC<ModalHostProps> = React.memo(
     const isLoadingFile = useUiStore((s) => s.isLoadingFile);
     const loadingStatus = useUiStore((s) => s.loadingStatus);
     const toastMessage = useUiStore((s) => s.toastMessage);
+    const hasAppClosePrompt = useUiStore((s) => Boolean(s.appClosePrompt?.isOpen));
+    const isAppDialogOpen = useUiStore((s) => s.appDialog.isOpen);
+    const isUpdateModalOpen = useUpdaterStore((s) => s.isModalOpen);
+    const showUpdateToast = useUpdaterStore(
+      (s) => s.status === 'available' && Boolean(s.availableVersion) && !s.isBannerDismissed && !s.isModalOpen
+    );
 
     const colorMode = useDocumentStore((s) => s.colorMode);
     const canvasTexture = useDocumentStore((s) => s.canvasTexture);
@@ -222,185 +272,281 @@ export const ModalHost: React.FC<ModalHostProps> = React.memo(
 
     return (
       <>
-        <CrashRecoveryModal
-          isOpen={isRecoveryModalOpen}
-          sessions={crashedSessions}
-          onRestore={handleRestoreCrashedSession}
-          onDiscard={handleDiscardCrashedSession}
-          onDiscardAll={handleDiscardAllCrashedSessions}
-          onClose={() => uiStoreActions.setRecoveryModal(false)}
-        />
+        {isRecoveryModalOpen && (
+          <React.Suspense fallback={null}>
+            <CrashRecoveryModal
+              isOpen={isRecoveryModalOpen}
+              sessions={crashedSessions}
+              onRestore={handleRestoreCrashedSession}
+              onDiscard={handleDiscardCrashedSession}
+              onDiscardAll={handleDiscardAllCrashedSessions}
+              onClose={() => uiStoreActions.setRecoveryModal(false)}
+            />
+          </React.Suspense>
+        )}
 
-        <NewCanvasModal
-          isOpen={isNewCanvasModalOpen}
-          onClose={() => uiStoreActions.setNewCanvasModalOpen(false)}
-          onCreate={handleCreateNewCanvas}
-          initialWidth={activeDoc ? dimensions.width : (appSettings.defaultWidth || 1920)}
-          initialHeight={activeDoc ? dimensions.height : (appSettings.defaultHeight || 1080)}
-          initialDpi={activeDoc ? (dimensions.dpi || 300) : (appSettings.defaultDpi || 300)}
-          initialColorMode={activeDoc ? colorMode : (appSettings.defaultColorMode || 'color')}
-          initialName={t('Untitled')}
-        />
+        {isNewCanvasModalOpen && (
+          <React.Suspense fallback={null}>
+            <NewCanvasModal
+              isOpen={isNewCanvasModalOpen}
+              onClose={() => uiStoreActions.setNewCanvasModalOpen(false)}
+              onCreate={handleCreateNewCanvas}
+              initialWidth={activeDoc ? dimensions.width : (appSettings.defaultWidth || 1920)}
+              initialHeight={activeDoc ? dimensions.height : (appSettings.defaultHeight || 1080)}
+              initialDpi={activeDoc ? (dimensions.dpi || 300) : (appSettings.defaultDpi || 300)}
+              initialColorMode={activeDoc ? colorMode : (appSettings.defaultColorMode || 'color')}
+              initialName={t('Untitled')}
+            />
+          </React.Suspense>
+        )}
 
-        <CanvasTextureModal
-          isOpen={isCanvasTextureModalOpen}
-          currentTexture={canvasTexture}
-          onPreview={(next) => handlePreviewCanvasTexture?.(next)}
-          onApply={(next, initial) => handleApplyCanvasTexture?.(next, initial)}
-          onClose={() => uiStoreActions.setCanvasTextureModalOpen(false)}
-        />
+        {isCanvasTextureModalOpen && (
+          <React.Suspense fallback={null}>
+            <CanvasTextureModal
+              isOpen={isCanvasTextureModalOpen}
+              currentTexture={canvasTexture}
+              onPreview={(next) => handlePreviewCanvasTexture?.(next)}
+              onApply={(next, initial) => handleApplyCanvasTexture?.(next, initial)}
+              onClose={() => uiStoreActions.setCanvasTextureModalOpen(false)}
+            />
+          </React.Suspense>
+        )}
 
-        <ResizeCanvasModal
-          isOpen={isResizeCanvasModalOpen}
-          onClose={() => uiStoreActions.setResizeCanvasModalOpen(false)}
-          currentDimensions={dimensions}
-          onResize={handleResizeCanvas}
-          selectionBounds={selectionBounds}
-        />
+        {isResizeCanvasModalOpen && (
+          <React.Suspense fallback={null}>
+            <ResizeCanvasModal
+              isOpen={isResizeCanvasModalOpen}
+              onClose={() => uiStoreActions.setResizeCanvasModalOpen(false)}
+              currentDimensions={dimensions}
+              onResize={handleResizeCanvas}
+              selectionBounds={selectionBounds}
+            />
+          </React.Suspense>
+        )}
 
-        <SettingsModal
-          isOpen={isSettingsModalOpen}
-          onClose={() => uiStoreActions.setSettingsModalOpen(false)}
-          onOpenAppearanceStudio={() => uiStoreActions.setAppearanceStudioOpen(true)}
-          initialTab={settingsModalInitialTab as SettingsTab | null}
-          initialSearch={settingsModalInitialSearch}
-          settings={appSettings}
-          onUpdateSettings={handleUpdateSettings}
-          onShowToast={showToast}
-        />
+        {isSettingsModalOpen && (
+          <React.Suspense fallback={null}>
+            <SettingsModal
+              isOpen={isSettingsModalOpen}
+              onClose={() => uiStoreActions.setSettingsModalOpen(false)}
+              onOpenAppearanceStudio={() => uiStoreActions.setAppearanceStudioOpen(true)}
+              initialTab={settingsModalInitialTab as SettingsTab | null}
+              initialSearch={settingsModalInitialSearch}
+              settings={appSettings}
+              onUpdateSettings={handleUpdateSettings}
+              onShowToast={showToast}
+            />
+          </React.Suspense>
+        )}
 
-        <AboutModal
-          isOpen={isAboutModalOpen}
-          onClose={() => uiStoreActions.setAboutModalOpen(false)}
-          showToast={showToast}
-        />
+        {isAboutModalOpen && (
+          <React.Suspense fallback={null}>
+            <AboutModal
+              isOpen={isAboutModalOpen}
+              onClose={() => uiStoreActions.setAboutModalOpen(false)}
+              showToast={showToast}
+            />
+          </React.Suspense>
+        )}
 
-        <BrushStudioModal
-          isOpen={isBrushStudioModalOpen}
-          onClose={() => uiStoreActions.setBrushStudioModalOpen(false)}
-          showToast={showToast}
-        />
+        {isBrushStudioModalOpen && (
+          <React.Suspense fallback={null}>
+            <BrushStudioModal
+              isOpen={isBrushStudioModalOpen}
+              onClose={() => uiStoreActions.setBrushStudioModalOpen(false)}
+              showToast={showToast}
+            />
+          </React.Suspense>
+        )}
 
-        <TonalCorrectionModal
-          isOpen={tonalModalState.isOpen}
-          type={tonalModalState.type}
-          histograms={tonalModalState.histograms}
-          selectionMask={tonalModalState.selectionMask}
-          onClose={handleTonalCancel}
-          onApply={handleTonalApply}
-          onPreviewChange={handleTonalPreviewChange}
-        />
+        {tonalModalState.isOpen && (
+          <React.Suspense fallback={null}>
+            <TonalCorrectionModal
+              isOpen={tonalModalState.isOpen}
+              type={tonalModalState.type}
+              histograms={tonalModalState.histograms}
+              selectionMask={tonalModalState.selectionMask}
+              onClose={handleTonalCancel}
+              onApply={handleTonalApply}
+              onPreviewChange={handleTonalPreviewChange}
+            />
+          </React.Suspense>
+        )}
 
-        <FilterModal
-          isOpen={filterModalState.isOpen}
-          type={filterModalState.type}
-          onClose={() => uiStoreActions.closeFilterModal()}
-          onApply={handleApplyFilter}
-        />
+        {filterModalState.isOpen && (
+          <React.Suspense fallback={null}>
+            <FilterModal
+              isOpen={filterModalState.isOpen}
+              type={filterModalState.type}
+              onClose={() => uiStoreActions.closeFilterModal()}
+              onApply={handleApplyFilter}
+            />
+          </React.Suspense>
+        )}
 
         {adjustmentModalState.isOpen && (
-          <AdjustmentModal
-            isOpen={adjustmentModalState.isOpen}
-            initialType={adjustmentModalState.initialType || 'curves'}
-            initialData={
-              adjustmentModalState.layerId
-                ? layers.find((l) => l.id === adjustmentModalState.layerId)?.adjustmentData
-                : undefined
-            }
-            editingLayerId={adjustmentModalState.layerId}
-            onApply={handleApplyAdjustment}
-            onClose={() => uiStoreActions.setAdjustmentModalState({ isOpen: false })}
-          />
+          <React.Suspense fallback={null}>
+            <AdjustmentModal
+              isOpen={adjustmentModalState.isOpen}
+              initialType={adjustmentModalState.initialType || 'curves'}
+              initialData={
+                adjustmentModalState.layerId
+                  ? layers.find((l) => l.id === adjustmentModalState.layerId)?.adjustmentData
+                  : undefined
+              }
+              editingLayerId={adjustmentModalState.layerId}
+              onApply={handleApplyAdjustment}
+              onClose={() => uiStoreActions.setAdjustmentModalState({ isOpen: false })}
+            />
+          </React.Suspense>
         )}
 
         {layerStylesModalState.isOpen && (
-          <LayerStylesModal
-            isOpen={layerStylesModalState.isOpen}
-            layerName={
-              layers.find((l) => l.id === layerStylesModalState.layerId)?.name || t('Layer')
-            }
-            initialStyles={layers.find((l) => l.id === layerStylesModalState.layerId)?.styles}
-            onClose={() => uiStoreActions.setLayerStylesModalState({ isOpen: false })}
-            onApply={handleApplyLayerStyles}
-          />
+          <React.Suspense fallback={null}>
+            <LayerStylesModal
+              isOpen={layerStylesModalState.isOpen}
+              layerName={
+                layers.find((l) => l.id === layerStylesModalState.layerId)?.name || t('Layer')
+              }
+              initialStyles={layers.find((l) => l.id === layerStylesModalState.layerId)?.styles}
+              onClose={() => uiStoreActions.setLayerStylesModalState({ isOpen: false })}
+              onApply={handleApplyLayerStyles}
+            />
+          </React.Suspense>
         )}
 
-        <SimpleToneModal
-          isOpen={isToneModalOpen}
-          onClose={() => uiStoreActions.setToneModalOpen(false)}
-          onConfirm={handleConfirmTone}
-          initialFrequency={activeLayer?.toneFrequency || activeDoc?.defaultFrequency || 60}
-          initialDensity={activeLayer?.toneDensity || 40}
-          dpi={dimensions.dpi ?? 600}
-        />
+        {isToneModalOpen && (
+          <React.Suspense fallback={null}>
+            <SimpleToneModal
+              isOpen={isToneModalOpen}
+              onClose={() => uiStoreActions.setToneModalOpen(false)}
+              onConfirm={handleConfirmTone}
+              initialFrequency={activeLayer?.toneFrequency || activeDoc?.defaultFrequency || 60}
+              initialDensity={activeLayer?.toneDensity || 40}
+              dpi={dimensions.dpi ?? 600}
+            />
+          </React.Suspense>
+        )}
 
-        <HostModal
-          isOpen={isHostModalOpen}
-          onClose={() => setIsHostModalOpen(false)}
-          isHost={isCollabHost}
-          isConnected={isCollabConnected}
-          connectionStatus={collabConnectionStatus}
-          reconnectAttempt={collabReconnectAttempt}
-          myRole={collabMyRole}
-          hostInfo={collabHostInfo}
-          peers={collabPeers}
-          bannedPeerIds={collabBannedPeerIds}
-          myPeer={collabMyPeer}
-          onUpdateMyName={updateMyName}
-          onStartHosting={handleStartHosting}
-          onStartWebRtcHosting={handleStartWebRtcHosting}
-          onStopHosting={stopHosting}
-          onJoinByInviteUrl={joinByInviteUrl}
-          onLeaveRoom={leaveRoom}
-          onSetPeerRole={onSetPeerRole}
-          onKickPeer={onKickPeer}
-          onBanPeer={onBanPeer}
-          onUnbanPeer={onUnbanPeer}
-          followingPeerId={followingPeerId}
-          onToggleFollowPeer={onToggleFollowPeer}
-          grabbingPeerId={grabbingPeerId}
-          onGrabPeerBrush={onGrabPeerBrush}
-          showToast={showToast}
-        />
+        {isHostModalOpen && (
+          <React.Suspense fallback={null}>
+            <HostModal
+              isOpen={isHostModalOpen}
+              onClose={() => setIsHostModalOpen(false)}
+              isHost={isCollabHost}
+              isConnected={isCollabConnected}
+              connectionStatus={collabConnectionStatus}
+              reconnectAttempt={collabReconnectAttempt}
+              myRole={collabMyRole}
+              hostInfo={collabHostInfo}
+              peers={collabPeers}
+              bannedPeerIds={collabBannedPeerIds}
+              myPeer={collabMyPeer}
+              onUpdateMyName={updateMyName}
+              onStartHosting={handleStartHosting}
+              onStartWebRtcHosting={handleStartWebRtcHosting}
+              onStopHosting={stopHosting}
+              onJoinByInviteUrl={joinByInviteUrl}
+              onLeaveRoom={leaveRoom}
+              onSetPeerRole={onSetPeerRole}
+              onKickPeer={onKickPeer}
+              onBanPeer={onBanPeer}
+              onUnbanPeer={onUnbanPeer}
+              followingPeerId={followingPeerId}
+              onToggleFollowPeer={onToggleFollowPeer}
+              grabbingPeerId={grabbingPeerId}
+              onGrabPeerBrush={onGrabPeerBrush}
+              showToast={showToast}
+            />
+          </React.Suspense>
+        )}
 
-        <ClipboardInviteToast
-          invite={clipboardInvite}
-          onJoin={(h, p, r, t, isSecure) =>
-            void joinRoom(
-              h,
-              p,
-              r,
-              collabMyPeer.name,
-              t,
-              isSecure,
-              false,
-              clipboardInvite && (!('kind' in clipboardInvite) || clipboardInvite.kind === 'ws')
-                ? clipboardInvite.wsPath
-                : undefined
-            )
-          }
-          onJoinTarget={(target) => {
-            void joinByInviteUrl(target.url, collabMyPeer.name, false);
-          }}
-          onDismiss={() => setClipboardInvite(null)}
-        />
+        {clipboardInvite && (
+          <React.Suspense fallback={null}>
+            <ClipboardInviteToast
+              invite={clipboardInvite}
+              onJoin={(h, p, r, t, isSecure) =>
+                void joinRoom(
+                  h,
+                  p,
+                  r,
+                  collabMyPeer.name,
+                  t,
+                  isSecure,
+                  false,
+                  clipboardInvite && (!('kind' in clipboardInvite) || clipboardInvite.kind === 'ws')
+                    ? clipboardInvite.wsPath
+                    : undefined
+                )
+              }
+              onJoinTarget={(target) => {
+                void joinByInviteUrl(target.url, collabMyPeer.name, false);
+              }}
+              onDismiss={() => setClipboardInvite(null)}
+            />
+          </React.Suspense>
+        )}
 
-        <WebLandingModal
-          invite={webLandingInvite}
-          onJoinInBrowser={(name, h, p, r, t, isSecure, persistName) => {
-            if (persistName) {
-              updateMyName(name);
-            }
-            void joinRoom(h, p, r, name, t, isSecure, Boolean(persistName));
-          }}
-          onJoinTargetInBrowser={(name, target, persistName) => {
-            if (persistName) {
-              updateMyName(name);
-            }
-            void joinByInviteUrl(target.url, name, Boolean(persistName));
-          }}
-          onDismiss={() => setWebLandingInvite(null)}
-        />
+        {webLandingInvite && (
+          <React.Suspense fallback={null}>
+            <WebLandingModal
+              invite={webLandingInvite}
+              onJoinInBrowser={(name, h, p, r, t, isSecure, persistName) => {
+                if (persistName) {
+                  updateMyName(name);
+                }
+                void joinRoom(h, p, r, name, t, isSecure, Boolean(persistName));
+              }}
+              onJoinTargetInBrowser={(name, target, persistName) => {
+                if (persistName) {
+                  updateMyName(name);
+                }
+                void joinByInviteUrl(target.url, name, Boolean(persistName));
+              }}
+              onDismiss={() => setWebLandingInvite(null)}
+            />
+          </React.Suspense>
+        )}
+
+        {isTimelapseExportModalOpen && (
+          <React.Suspense fallback={null}>
+            <TimelapseExportModal
+              isOpen={isTimelapseExportModalOpen}
+              onClose={() => uiStoreActions.setTimelapseExportModalOpen(false)}
+              documentId={activeDocumentId}
+              documentName={activeDoc?.name || 'artwork'}
+              onCaptureNow={onCaptureTimelapseNow}
+              showToast={showToast}
+            />
+          </React.Suspense>
+        )}
+
+        {isUpdateModalOpen && (
+          <React.Suspense fallback={null}>
+            <UpdateModal
+              hasActiveCollabSession={Boolean(isCollabHost || collabHostInfo)}
+              onSaveFirst={handleSave}
+            />
+          </React.Suspense>
+        )}
+
+        {showUpdateToast && (
+          <React.Suspense fallback={null}>
+            <UpdateToast />
+          </React.Suspense>
+        )}
+
+        {hasAppClosePrompt && (
+          <React.Suspense fallback={null}>
+            <CloseConfirmModal onSaveDocumentById={handleSaveDocumentById} />
+          </React.Suspense>
+        )}
+
+        {isAppDialogOpen && (
+          <React.Suspense fallback={null}>
+            <ConfirmDialogModal />
+          </React.Suspense>
+        )}
 
         {isLoadingFile && (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-ui-overlay select-none">
@@ -426,26 +572,6 @@ export const ModalHost: React.FC<ModalHostProps> = React.memo(
             <span className="font-medium">{toastMessage}</span>
           </div>
         )}
-
-        <TimelapseExportModal
-          isOpen={isTimelapseExportModalOpen}
-          onClose={() => uiStoreActions.setTimelapseExportModalOpen(false)}
-          documentId={activeDocumentId}
-          documentName={activeDoc?.name || 'artwork'}
-          onCaptureNow={onCaptureTimelapseNow}
-          showToast={showToast}
-        />
-
-        <UpdateModal
-          hasActiveCollabSession={Boolean(isCollabHost || collabHostInfo)}
-          onSaveFirst={handleSave}
-        />
-
-        <UpdateToast />
-
-        <CloseConfirmModal onSaveDocumentById={handleSaveDocumentById} />
-
-        <ConfirmDialogModal />
       </>
     );
   }

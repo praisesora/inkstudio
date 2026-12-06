@@ -24,6 +24,7 @@ use bytemuck::{Pod, Zeroable};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::num::NonZeroU64;
+use std::sync::{Arc, OnceLock};
 
 const NP_UNIFORM_STRIDE: u64 = 256;
 
@@ -292,15 +293,17 @@ pub struct NaturalPaintTilePools {
     _dummy_rgba16f_2d_tex: wgpu::Texture,
     dummy_rgba16f_2d_view: wgpu::TextureView,
 
-    /// Hardware `R32Float -> R16Float` blit pipeline + ground layer composite + GPU RGBA8 pack pipeline.
+    /// Hardware `R32Float -> R16Float` blit pipeline + ground layer composite + GPU RGBA8 pack pipeline
+    /// (compiled lazily on first use or post-startup background prewarm — zero cold startup cost!).
+    r32_to_r16_bgl: wgpu::BindGroupLayout,
     r32_to_r16_bg: wgpu::BindGroup,
-    r32_to_r16_pipe: wgpu::RenderPipeline,
+    r32_to_r16_pipe: Arc<OnceLock<wgpu::RenderPipeline>>,
     ground_bgl: wgpu::BindGroupLayout,
-    ground_pipe: wgpu::ComputePipeline,
+    ground_pipe: Arc<OnceLock<wgpu::ComputePipeline>>,
     ground_uniform_buf: wgpu::Buffer,
     ground_uniform_cap: usize,
     pack_bgl: wgpu::BindGroupLayout,
-    pack_pipe: wgpu::ComputePipeline,
+    pack_pipe: Arc<OnceLock<wgpu::ComputePipeline>>,
     pack_uniform_buf: wgpu::Buffer,
     pack_uniform_cap: usize,
     pack_uniform_gen: u64,
@@ -330,7 +333,7 @@ pub struct NaturalPaintTilePools {
 
 impl NaturalPaintTilePools {
     pub fn new(device: &wgpu::Device, initial_capacity: u32) -> Self {
-        let cap = initial_capacity.clamp(32, 256);
+        let cap = initial_capacity.clamp(8, 256);
         let (color_tex, color_array_view, color_slice_views) =
             Self::create_rgba16f_array(device, "ink-np-color-pool", cap);
         let (height_tex, height_array_view, height_slice_views) =
@@ -441,50 +444,6 @@ impl NaturalPaintTilePools {
                 count: None,
             }],
         });
-        let r32_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("ink-np-r32-to-r16-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(R32F_TO_R16F_BLIT_WGSL)),
-        });
-        let r32_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("ink-np-r32-to-r16-pl"),
-            bind_group_layouts: &[Some(&r32_to_r16_bgl)],
-            immediate_size: 0,
-        });
-        let r32_to_r16_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("ink-np-r32-to-r16-pipe"),
-            layout: Some(&r32_pl),
-            vertex: wgpu::VertexState {
-                module: &r32_shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &r32_shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::R16Float,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::RED,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-
-        let r32_to_r16_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("ink-np-r32-to-r16-bg"),
-            layout: &r32_to_r16_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(&height_scratch_r32f_view),
-            }],
-        });
-
         let ground_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ink-np-ground-bgl"),
             entries: &[
@@ -552,32 +511,6 @@ impl NaturalPaintTilePools {
                 },
             ],
         });
-        let ground_wgsl = build_ground_composite_wgsl();
-        let ground_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("ink-np-ground-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Owned(ground_wgsl)),
-        });
-        let ground_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("ink-np-ground-pl"),
-            bind_group_layouts: &[Some(&ground_bgl)],
-            immediate_size: 0,
-        });
-        let ground_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("ink-np-ground-pipe"),
-            layout: Some(&ground_pl),
-            module: &ground_shader,
-            entry_point: Some("cs_composite_ground"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        let ground_uniform_cap = 64usize;
-        let ground_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ink-np-ground-uniforms-dyn"),
-            size: ground_uniform_cap as u64 * NP_UNIFORM_STRIDE,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
         let pack_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ink-np-pack-rgba8-bgl"),
             entries: &[
@@ -615,23 +548,27 @@ impl NaturalPaintTilePools {
                 },
             ],
         });
-        let pack_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("ink-np-pack-rgba8-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(NP_PACK_RGBA8_WGSL)),
+        let r32_to_r16_pipe = Arc::new(OnceLock::new());
+        let ground_pipe = Arc::new(OnceLock::new());
+        let pack_pipe = Arc::new(OnceLock::new());
+
+        let r32_to_r16_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ink-np-r32-to-r16-bg"),
+            layout: &r32_to_r16_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&height_scratch_r32f_view),
+            }],
         });
-        let pack_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("ink-np-pack-rgba8-pl"),
-            bind_group_layouts: &[Some(&pack_bgl)],
-            immediate_size: 0,
+
+        let ground_uniform_cap = 64usize;
+        let ground_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ink-np-ground-uniforms-dyn"),
+            size: ground_uniform_cap as u64 * NP_UNIFORM_STRIDE,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
-        let pack_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("ink-np-pack-rgba8-pipe"),
-            layout: Some(&pack_pl),
-            module: &pack_shader,
-            entry_point: Some("cs_pack_rgba8"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+
         let pack_uniform_cap = 64usize;
         let pack_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ink-np-pack-uniforms-dyn"),
@@ -673,6 +610,7 @@ impl NaturalPaintTilePools {
             ground_scratch_d_view,
             _dummy_rgba16f_2d_tex: dummy_rgba16f_2d_tex,
             dummy_rgba16f_2d_view,
+            r32_to_r16_bgl,
             r32_to_r16_bg,
             r32_to_r16_pipe,
             ground_bgl,
@@ -820,6 +758,135 @@ impl NaturalPaintTilePools {
         bytes
     }
 
+    pub(crate) fn compile_r32_to_r16_pipe(
+        device: &wgpu::Device,
+        r32_to_r16_bgl: &wgpu::BindGroupLayout,
+    ) -> wgpu::RenderPipeline {
+        let r32_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ink-np-r32-to-r16-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(R32F_TO_R16F_BLIT_WGSL)),
+        });
+        let r32_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ink-np-r32-to-r16-pl"),
+            bind_group_layouts: &[Some(r32_to_r16_bgl)],
+            immediate_size: 0,
+        });
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ink-np-r32-to-r16-pipe"),
+            layout: Some(&r32_pl),
+            vertex: wgpu::VertexState {
+                module: &r32_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &r32_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::R16Float,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::RED,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        })
+    }
+
+    pub(crate) fn compile_ground_pipe(
+        device: &wgpu::Device,
+        ground_bgl: &wgpu::BindGroupLayout,
+    ) -> wgpu::ComputePipeline {
+        let ground_wgsl = build_ground_composite_wgsl();
+        let ground_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ink-np-ground-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Owned(ground_wgsl)),
+        });
+        let ground_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ink-np-ground-pl"),
+            bind_group_layouts: &[Some(ground_bgl)],
+            immediate_size: 0,
+        });
+        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("ink-np-ground-pipe"),
+            layout: Some(&ground_pl),
+            module: &ground_shader,
+            entry_point: Some("cs_composite_ground"),
+            compilation_options: Default::default(),
+            cache: None,
+        })
+    }
+
+    pub(crate) fn compile_pack_pipe(
+        device: &wgpu::Device,
+        pack_bgl: &wgpu::BindGroupLayout,
+    ) -> wgpu::ComputePipeline {
+        let pack_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ink-np-pack-rgba8-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(NP_PACK_RGBA8_WGSL)),
+        });
+        let pack_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ink-np-pack-rgba8-pl"),
+            bind_group_layouts: &[Some(pack_bgl)],
+            immediate_size: 0,
+        });
+        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("ink-np-pack-rgba8-pipe"),
+            layout: Some(&pack_pl),
+            module: &pack_shader,
+            entry_point: Some("cs_pack_rgba8"),
+            compilation_options: Default::default(),
+            cache: None,
+        })
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn with_shared_pipelines(
+        mut self,
+        device: &wgpu::Device,
+        r32: (wgpu::BindGroupLayout, Arc<OnceLock<wgpu::RenderPipeline>>),
+        ground: (wgpu::BindGroupLayout, Arc<OnceLock<wgpu::ComputePipeline>>),
+        pack: (wgpu::BindGroupLayout, Arc<OnceLock<wgpu::ComputePipeline>>),
+    ) -> Self {
+        self.r32_to_r16_bgl = r32.0;
+        self.r32_to_r16_pipe = r32.1;
+        self.r32_to_r16_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ink-np-r32-to-r16-bg"),
+            layout: &self.r32_to_r16_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&self.height_scratch_r32f_view),
+            }],
+        });
+        self.ground_bgl = ground.0;
+        self.ground_pipe = ground.1;
+        self.pack_bgl = pack.0;
+        self.pack_pipe = pack.1;
+        self.cached_pack_bg = None;
+        self
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn prewarm_handles(
+        &self,
+    ) -> (
+        (wgpu::BindGroupLayout, Arc<OnceLock<wgpu::RenderPipeline>>),
+        (wgpu::BindGroupLayout, Arc<OnceLock<wgpu::ComputePipeline>>),
+        (wgpu::BindGroupLayout, Arc<OnceLock<wgpu::ComputePipeline>>),
+    ) {
+        (
+            (self.r32_to_r16_bgl.clone(), Arc::clone(&self.r32_to_r16_pipe)),
+            (self.ground_bgl.clone(), Arc::clone(&self.ground_pipe)),
+            (self.pack_bgl.clone(), Arc::clone(&self.pack_pipe)),
+        )
+    }
+
     /// Shrinks oversized idle NaturalPaint working texture pools & commit readback buffers back to
     /// baseline capacity so VRAM is reclaimed after huge strokes or on `flush_gpu_pool()`.
     /// Safe no-op while a stroke is active (`!self.coord_to_slot.is_empty()`).
@@ -827,7 +894,7 @@ impl NaturalPaintTilePools {
         if !self.coord_to_slot.is_empty() {
             return false;
         }
-        const BASELINE_CAP: u32 = 64;
+        const BASELINE_CAP: u32 = 32;
         const IDLE_SHRINK_THRESHOLD: u32 = 128;
         let mut shrunk = false;
 
@@ -1706,11 +1773,14 @@ impl NaturalPaintTilePools {
                     }
                 };
                 let dyn_off = (uniform_idx as u32) * (NP_UNIFORM_STRIDE as u32);
+                let ground_pipe = self
+                    .ground_pipe
+                    .get_or_init(|| Self::compile_ground_pipe(device, &self.ground_bgl));
                 let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("ink-np-ground-comp-pass"),
                     timestamp_writes: None,
                 });
-                cpass.set_pipeline(&self.ground_pipe);
+                cpass.set_pipeline(ground_pipe);
                 cpass.set_bind_group(0, bg, &[dyn_off]);
                 cpass.dispatch_workgroups(16, 16, 1);
             }
@@ -1906,6 +1976,7 @@ impl NaturalPaintTilePools {
     #[allow(clippy::too_many_arguments)]
     pub fn flush_scratch_subrect_to_slot(
         &self,
+        device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         slot: u32,
         x: u32,
@@ -1920,6 +1991,9 @@ impl NaturalPaintTilePools {
         self.flush_color_scratch_subrect_to_slot(encoder, slot, x, y, width, height);
 
         if write_height {
+            let r32_pipe = self
+                .r32_to_r16_pipe
+                .get_or_init(|| Self::compile_r32_to_r16_pipe(device, &self.r32_to_r16_bgl));
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("ink-np-r32-to-r16-subrect-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1937,7 +2011,7 @@ impl NaturalPaintTilePools {
                 multiview_mask: None,
             });
             pass.set_scissor_rect(x, y, width, height);
-            pass.set_pipeline(&self.r32_to_r16_pipe);
+            pass.set_pipeline(r32_pipe);
             pass.set_bind_group(0, &self.r32_to_r16_bg, &[]);
             pass.draw(0..3, 0..1);
         }
@@ -1947,7 +2021,7 @@ impl NaturalPaintTilePools {
     /// -> `height_tex[slot]` (`R16Float`) inside the supplied command encoder!
     pub fn flush_scratch_to_slot(
         &self,
-        _device: &wgpu::Device,
+        device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         slot: u32,
         write_height: bool,
@@ -1977,6 +2051,9 @@ impl NaturalPaintTilePools {
         );
 
         if write_height {
+            let r32_pipe = self
+                .r32_to_r16_pipe
+                .get_or_init(|| Self::compile_r32_to_r16_pipe(device, &self.r32_to_r16_bgl));
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("ink-np-r32-to-r16-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1993,7 +2070,7 @@ impl NaturalPaintTilePools {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.r32_to_r16_pipe);
+            pass.set_pipeline(r32_pipe);
             pass.set_bind_group(0, &self.r32_to_r16_bg, &[]);
             pass.draw(0..3, 0..1);
         }
@@ -2282,11 +2359,14 @@ impl NaturalPaintTilePools {
             // 2. Single batched compute pass for all GPU Bayer-dithered Rgba16Float -> packed RGBA8
             //    dispatches (reads color atlas, writes disjoint slices of rgba8_storage — zero UAV hazard!)
             {
+                let pack_pipe = pools
+                    .pack_pipe
+                    .get_or_init(|| Self::compile_pack_pipe(device, &pools.pack_bgl));
                 let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("ink-np-pack-rgba8-batch-pass"),
                     timestamp_writes: None,
                 });
-                cpass.set_pipeline(&pools.pack_pipe);
+                cpass.set_pipeline(pack_pipe);
                 for i in 0..cn {
                     let dyn_off = (i as u32) * (NP_UNIFORM_STRIDE as u32);
                     cpass.set_bind_group(0, pack_bg, &[dyn_off]);

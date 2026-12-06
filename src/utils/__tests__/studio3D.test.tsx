@@ -48,7 +48,10 @@ import {
 } from '../workspacePresets';
 import * as bake3DService from '../../services/bake3DService';
 import { Studio3DLightSpherePad, Studio3DPanel, Studio3DViewport } from '../../components/studio3d';
-import { setLanguagePreference } from '../../i18n';
+import { registerJaDictionary, setLanguagePreference } from '../../i18n';
+import { JA_DICTIONARY } from '../../i18n/ja';
+
+registerJaDictionary(JA_DICTIONARY);
 
 const REPO_ROOT = path.resolve(
   (globalThis as unknown as { process?: { cwd?: () => string } }).process?.cwd?.() ?? '.'

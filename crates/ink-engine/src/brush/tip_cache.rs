@@ -7,11 +7,12 @@
 //!   entire multi-tip stroke binds ONE `texture_2d_array<f32>` with zero draw-call breaks.
 //! - Manages seamless 512×512 surface heightfields & custom paper grain textures with repeat sampling.
 
-use super::procedural_tips::{generate_builtin_paper_texture, generate_builtin_tip};
+use super::procedural_tips::{cached_builtin_paper_mip_pyramid, cached_builtin_tip};
 use crate::io::png_codec::decode_png_rgba8;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 static NEXT_TIP_CACHE_TEX_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -27,7 +28,7 @@ pub enum BrushTextureKind {
 struct CpuImageAsset {
     width: u32,
     height: u32,
-    rgba8: Vec<u8>,
+    rgba8: Arc<Vec<u8>>,
 }
 
 /// GPU-resident tip set (`texture_2d_array<f32>` of `1..=N` sub-tips, premultiplied RGBA8 with full mipmap chain).
@@ -68,17 +69,18 @@ pub struct TipTextureCache {
     lru_clock: u64,
     /// Always-valid fallback 1×1 white tip `D2Array` (1 layer).
     fallback_tip: GpuTipArray,
-    /// Always-valid default 512×512 cold-press paper texture.
-    default_paper: GpuPaperTexture,
+    /// Tiny 1×1 neutral paper fallback if queried before GPU paper initialization.
+    fallback_paper_1x1: GpuPaperTexture,
+    /// Lazily-uploaded default 1024×1024 cold-press paper texture (shared via `Arc<OnceLock>` so
+    /// background prewarm can populate it off the cold startup path).
+    default_paper: Arc<OnceLock<GpuPaperTexture>>,
 }
 
 impl TipTextureCache {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         let fallback_tip =
             Self::upload_tip_array(device, queue, 1, 1, &[vec![255, 255, 255, 255]]);
-        let (pw, ph, pdata) = generate_builtin_paper_texture("default")
-            .expect("built-in default cold-press paper texture");
-        let default_paper = Self::upload_paper_2d(device, queue, pw, ph, &pdata);
+        let fallback_paper_1x1 = Self::upload_paper_2d(device, queue, 1, 1, &[128, 128, 128, 255]);
 
         Self {
             cpu_tips: HashMap::new(),
@@ -86,8 +88,29 @@ impl TipTextureCache {
             gpu_papers: HashMap::new(),
             lru_clock: 1,
             fallback_tip,
-            default_paper,
+            fallback_paper_1x1,
+            default_paper: Arc::new(OnceLock::new()),
         }
+    }
+
+    pub(crate) fn default_paper_slot(&self) -> Arc<OnceLock<GpuPaperTexture>> {
+        Arc::clone(&self.default_paper)
+    }
+
+    pub(crate) fn ensure_default_paper_in_slot<'a>(
+        slot: &'a OnceLock<GpuPaperTexture>,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> &'a GpuPaperTexture {
+        slot.get_or_init(|| {
+            let mips = cached_builtin_paper_mip_pyramid("default")
+                .expect("built-in default cold-press paper texture");
+            Self::upload_paper_2d_mips(device, queue, &mips)
+        })
+    }
+
+    fn ensure_default_paper(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> &GpuPaperTexture {
+        Self::ensure_default_paper_in_slot(&self.default_paper, device, queue)
     }
 
     #[inline]
@@ -132,7 +155,9 @@ impl TipTextureCache {
     }
 
     pub fn default_paper(&self) -> &GpuPaperTexture {
-        &self.default_paper
+        self.default_paper
+            .get()
+            .unwrap_or(&self.fallback_paper_1x1)
     }
 
     /// True if `hash` is already resident in the requested cache (avoids redundant uploads).
@@ -177,7 +202,7 @@ impl TipTextureCache {
                     CpuImageAsset {
                         width,
                         height,
-                        rgba8,
+                        rgba8: Arc::new(rgba8),
                     },
                 );
             }
@@ -246,11 +271,11 @@ impl TipTextureCache {
         for &k in &keys {
             if let Some(asset) = self.cpu_tips.get(k) {
                 images.push(asset.clone());
-            } else if let Some((w, h, rgba8)) = generate_builtin_tip(k) {
+            } else if let Some(cached) = cached_builtin_tip(k) {
                 let asset = CpuImageAsset {
-                    width: w,
-                    height: h,
-                    rgba8,
+                    width: cached.0,
+                    height: cached.1,
+                    rgba8: Arc::new(cached.2.clone()),
                 };
                 self.cpu_tips.insert(k.to_string(), asset.clone());
                 images.push(asset);
@@ -298,7 +323,7 @@ impl TipTextureCache {
             .or_else(|| surface_id.filter(|s| !s.is_empty()));
 
         let Some(key) = key_opt else {
-            return &self.default_paper;
+            return self.ensure_default_paper(device, queue);
         };
 
         if self.gpu_papers.contains_key(key) {
@@ -308,11 +333,11 @@ impl TipTextureCache {
             return &entry.0;
         }
 
-        // Try built-in procedural surface heightfield / paper texture
-        if let Some((w, h, rgba8)) = generate_builtin_paper_texture(key) {
+        // Try built-in procedural surface heightfield / paper texture (precomputed mip pyramid!)
+        if let Some(mips) = cached_builtin_paper_mip_pyramid(key) {
             self.evict_lru_papers_if_needed();
             let tick = self.next_lru_tick();
-            let gpu = Self::upload_paper_2d(device, queue, w, h, &rgba8);
+            let gpu = Self::upload_paper_2d_mips(device, queue, &mips);
             self.gpu_papers.insert(key.to_string(), (gpu, tick));
             return &self.gpu_papers.get(key).unwrap().0;
         }
@@ -325,16 +350,16 @@ impl TipTextureCache {
                 entry.1 = tick;
                 return &entry.0;
             }
-            if let Some((w, h, rgba8)) = generate_builtin_paper_texture(sid) {
+            if let Some(mips) = cached_builtin_paper_mip_pyramid(sid) {
                 self.evict_lru_papers_if_needed();
                 let tick = self.next_lru_tick();
-                let gpu = Self::upload_paper_2d(device, queue, w, h, &rgba8);
+                let gpu = Self::upload_paper_2d_mips(device, queue, &mips);
                 self.gpu_papers.insert(sid.to_string(), (gpu, tick));
                 return &self.gpu_papers.get(sid).unwrap().0;
             }
         }
 
-        &self.default_paper
+        self.ensure_default_paper(device, queue)
     }
 
     /// Resolves both tip array and paper texture in one call, returning immutable references
@@ -376,6 +401,7 @@ impl TipTextureCache {
             &self.fallback_tip
         };
 
+        let default_paper = self.ensure_default_paper(device, queue);
         let paper_ref = paper_key
             .filter(|s| !s.is_empty())
             .and_then(|k| self.gpu_papers.get(k).map(|(p, _)| p))
@@ -384,7 +410,7 @@ impl TipTextureCache {
                     .filter(|s| !s.is_empty())
                     .and_then(|k| self.gpu_papers.get(k).map(|(p, _)| p))
             })
-            .unwrap_or(&self.default_paper);
+            .unwrap_or(default_paper);
 
         (is_tex, tip_ref, paper_ref)
     }
@@ -430,6 +456,7 @@ impl TipTextureCache {
         } else {
             &self.fallback_tip
         };
+        let default_paper = self.ensure_default_paper(device, queue);
         let paper_ref = paper_key
             .filter(|s| !s.is_empty())
             .and_then(|k| self.gpu_papers.get(k).map(|(p, _)| p))
@@ -438,14 +465,14 @@ impl TipTextureCache {
                     .filter(|s| !s.is_empty())
                     .and_then(|k| self.gpu_papers.get(k).map(|(p, _)| p))
             })
-            .unwrap_or(&self.default_paper);
+            .unwrap_or(default_paper);
 
         (
             is_tex,
             tip_ref,
             paper_ref,
             &self.fallback_tip.view,
-            &self.default_paper.view,
+            &default_paper.view,
         )
     }
 
@@ -499,11 +526,12 @@ impl TipTextureCache {
         } else {
             &self.fallback_tip
         };
+        let default_paper = self.ensure_default_paper(device, queue);
         let paper_ref = paper_key
             .filter(|s| !s.is_empty())
             .and_then(|k| self.gpu_papers.get(k).map(|(p, _)| p))
             .or_else(|| eff_surf.and_then(|k| self.gpu_papers.get(k).map(|(p, _)| p)))
-            .unwrap_or(&self.default_paper);
+            .unwrap_or(default_paper);
         let dual_ref = dual_surface_id
             .filter(|s| !s.is_empty())
             .and_then(|k| self.gpu_papers.get(k).map(|(p, _)| p));
@@ -514,7 +542,7 @@ impl TipTextureCache {
             paper_ref,
             dual_ref,
             &self.fallback_tip.view,
-            &self.default_paper.view,
+            &default_paper.view,
         )
     }
 
@@ -525,7 +553,7 @@ impl TipTextureCache {
 
     #[inline]
     pub fn default_paper_view(&self) -> &wgpu::TextureView {
-        &self.default_paper.view
+        &self.default_paper().view
     }
 
     fn upload_tip_array(
@@ -607,6 +635,61 @@ impl TipTextureCache {
             layer_count,
             mip_level_count,
             aspect_w_over_h: (width as f32 / height.max(1) as f32).clamp(0.05, 20.0),
+        }
+    }
+
+    fn upload_paper_2d_mips(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        mips: &[(u32, u32, Vec<u8>)],
+    ) -> GpuPaperTexture {
+        let (width, height, _) = mips[0];
+        let mip_level_count = mips.len() as u32;
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ink-paper-grain-tex"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+
+        for (mip_idx, (cur_w, cur_h, cur_pixels)) in mips.iter().enumerate() {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: mip_idx as u32,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                cur_pixels,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(*cur_w * 4),
+                    rows_per_image: Some(*cur_h),
+                },
+                wgpu::Extent3d {
+                    width: *cur_w,
+                    height: *cur_h,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        GpuPaperTexture {
+            id: NEXT_TIP_CACHE_TEX_ID.fetch_add(1, Ordering::Relaxed),
+            texture,
+            view,
+            width,
+            height,
+            mip_level_count,
         }
     }
 

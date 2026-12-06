@@ -36,7 +36,7 @@
 #[cfg(target_os = "windows")]
 mod imp {
     use std::ffi::c_void;
-    use std::sync::Mutex;
+    use std::sync::{Mutex, Once};
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         ICoreWebView2CompositionController, ICoreWebView2Controller, ICoreWebView2Controller2,
         COREWEBVIEW2_COLOR,
@@ -48,16 +48,105 @@ mod imp {
         DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, DCOMPOSITION_BORDER_MODE_HARD,
     };
     use windows_core::{IUnknown, Interface};
+    use windows_sys::Win32::Foundation::HWND as SysHwnd;
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowThreadProcessId, IsWindow,
+        RegisterClassW, SetWindowPos, ShowWindowAsync, HWND_BOTTOM, SWP_ASYNCWINDOWPOS,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SW_HIDE, WNDCLASSW, WS_CHILD,
+        WS_CLIPSIBLINGS, WS_DISABLED, WS_EX_NOPARENTNOTIFY, WS_EX_NOREDIRECTIONBITMAP,
+        WS_EX_TRANSPARENT, WS_VISIBLE,
+    };
+
+    struct FallbackChildHwnd(isize);
+
+    impl Drop for FallbackChildHwnd {
+        fn drop(&mut self) {
+            if self.0 == 0 {
+                return;
+            }
+            unsafe {
+                let hwnd = self.0 as SysHwnd;
+                if IsWindow(hwnd) == 0 {
+                    return;
+                }
+                let mut pid = 0u32;
+                let owner_tid = GetWindowThreadProcessId(hwnd, &mut pid);
+                if owner_tid == GetCurrentThreadId() {
+                    let _ = DestroyWindow(hwnd);
+                } else {
+                    // Destroying a window created on another thread is disallowed in Win32;
+                    // hide it asynchronously and let parent window teardown destroy it cleanly.
+                    let _ = ShowWindowAsync(hwnd, SW_HIDE);
+                }
+            }
+        }
+    }
+
+    fn create_fallback_underlay_child_hwnd(parent_raw: isize) -> Result<isize, String> {
+        static REGISTER_CLASS: Once = Once::new();
+        let class_name: Vec<u16> = "InkStudioDCompUnderlayChild\0".encode_utf16().collect();
+        REGISTER_CLASS.call_once(|| unsafe {
+            let wc = WNDCLASSW {
+                style: 0,
+                lpfnWndProc: Some(DefWindowProcW),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: std::ptr::null_mut(),
+                hIcon: std::ptr::null_mut(),
+                hCursor: std::ptr::null_mut(),
+                hbrBackground: std::ptr::null_mut(),
+                lpszMenuName: std::ptr::null(),
+                lpszClassName: class_name.as_ptr(),
+            };
+            let _ = RegisterClassW(&wc);
+        });
+
+        unsafe {
+            let child = CreateWindowExW(
+                WS_EX_NOPARENTNOTIFY | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP,
+                class_name.as_ptr(),
+                std::ptr::null(),
+                WS_CHILD | WS_VISIBLE | WS_DISABLED | WS_CLIPSIBLINGS,
+                0,
+                0,
+                0,
+                0,
+                parent_raw as SysHwnd,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            if child.is_null() {
+                return Err(
+                    "CreateWindowExW failed for DirectComposition fallback child HWND".to_string(),
+                );
+            }
+            // Place strictly at HWND_BOTTOM beneath WRY_WEBVIEW so transparent WebView2 UI stays on top.
+            let _ = SetWindowPos(
+                child,
+                HWND_BOTTOM,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER,
+            );
+            Ok(child as isize)
+        }
+    }
 
     struct DCompInner {
-        device: IDCompositionDevice,
-        _target: IDCompositionTarget,
-        root_visual: IDCompositionVisual,
         canvas_visual: IDCompositionVisual,
+        root_visual: IDCompositionVisual,
         webview_visual: Option<IDCompositionVisual>,
+        _target: IDCompositionTarget,
+        device: IDCompositionDevice,
         last_rect: (i32, i32, u32, u32, bool),
         staged_rect: Option<(i32, i32, u32, u32, bool)>,
         force_reapply: bool,
+        // Declared LAST so COM visuals/target/device drop strictly before destroying the child HWND.
+        fallback_child_hwnd: Option<FallbackChildHwnd>,
     }
 
     pub struct DCompHost {
@@ -87,9 +176,30 @@ mod imp {
                 // `topmost = false` layers the DirectComposition tree strictly BENEATH
                 // child HWNDs (`WRY_WEBVIEW` / WebView2) so transparent UI chrome, modals,
                 // tooltips, and floating panels composite cleanly on top without clipping.
-                let target = device
-                    .CreateTargetForHwnd(hwnd, false)
-                    .map_err(|e| format!("IDCompositionDevice::CreateTargetForHwnd failed: {e}"))?;
+                // If a third-party Windows 11 overlay/mod (e.g. Discord Overlay, RTSS,
+                // MicaForEveryone) already bound a non-topmost DComp target to `main_hwnd`
+                // (`DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED`), fall back seamlessly to a
+                // click-through `WS_CHILD | WS_DISABLED` underlay HWND at `HWND_BOTTOM`!
+                let (target, fallback_child_hwnd) = match device.CreateTargetForHwnd(hwnd, false) {
+                    Ok(t) => (t, None),
+                    Err(primary_err) => {
+                        let child_raw = create_fallback_underlay_child_hwnd(main_hwnd_raw)
+                            .map_err(|child_err| {
+                                format!(
+                                    "IDCompositionDevice::CreateTargetForHwnd failed ({primary_err}); child fallback also failed: {child_err}"
+                                )
+                            })?;
+                        let child_guard = FallbackChildHwnd(child_raw);
+                        let child_target = device
+                            .CreateTargetForHwnd(HWND(child_raw as *mut c_void), false)
+                            .map_err(|child_err| {
+                                format!(
+                                    "IDCompositionDevice::CreateTargetForHwnd failed on main HWND ({primary_err}) and fallback child HWND ({child_err})"
+                                )
+                            })?;
+                        (child_target, Some(child_guard))
+                    }
+                };
 
                 let root_visual = device
                     .CreateVisual()
@@ -128,17 +238,27 @@ mod imp {
 
                 Ok(Self {
                     inner: Mutex::new(DCompInner {
-                        device,
-                        _target: target,
-                        root_visual,
                         canvas_visual,
+                        root_visual,
                         webview_visual: None,
+                        _target: target,
+                        device,
                         last_rect: (0, 0, 0, 0, false),
                         staged_rect: None,
                         force_reapply: false,
+                        fallback_child_hwnd,
                     }),
                 })
             }
+        }
+
+        /// Returns true if DirectComposition fell back to a dedicated click-through underlay child HWND
+        /// because another process/overlay already bound a DirectComposition target to `main_hwnd`.
+        pub fn using_child_hwnd_fallback(&self) -> bool {
+            self.inner
+                .lock()
+                .map(|g| g.fallback_child_hwnd.is_some())
+                .unwrap_or(false)
         }
 
         /// Enforces transparent WebView2 default background (`ARGB = 0,0,0,0`) and, if the
@@ -182,7 +302,11 @@ mod imp {
                 }
             }
 
-            "DirectComposition (Underlay)".to_string()
+            if self.using_child_hwnd_fallback() {
+                "DirectComposition (Child HWND Underlay)".to_string()
+            } else {
+                "DirectComposition (Underlay)".to_string()
+            }
         }
 
         /// Returns the raw `IDCompositionVisual` COM pointer for `wgpu`'s
@@ -304,18 +428,48 @@ mod imp {
             };
 
             unsafe {
-                guard
-                    .canvas_visual
-                    .SetOffsetX2(x_px as f32)
-                    .map_err(|e| format!("SetOffsetX2 failed: {e}"))?;
-                guard
-                    .canvas_visual
-                    .SetOffsetY2(y_px as f32)
-                    .map_err(|e| format!("SetOffsetY2 failed: {e}"))?;
-                guard
-                    .canvas_visual
-                    .SetClip2(&clip)
-                    .map_err(|e| format!("SetClip2 failed: {e}"))?;
+                if let Some(ref child) = guard.fallback_child_hwnd {
+                    let child_hwnd = child.0 as SysHwnd;
+                    let (cx, cy, cw, ch) = if visible && width_px > 0 && height_px > 0 {
+                        (x_px, y_px, width_px as i32, height_px as i32)
+                    } else {
+                        (0, 0, 0, 0)
+                    };
+                    let _ = SetWindowPos(
+                        child_hwnd,
+                        HWND_BOTTOM,
+                        cx,
+                        cy,
+                        cw,
+                        ch,
+                        SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS,
+                    );
+                    guard
+                        .canvas_visual
+                        .SetOffsetX2(0.0)
+                        .map_err(|e| format!("SetOffsetX2 failed: {e}"))?;
+                    guard
+                        .canvas_visual
+                        .SetOffsetY2(0.0)
+                        .map_err(|e| format!("SetOffsetY2 failed: {e}"))?;
+                    guard
+                        .canvas_visual
+                        .SetClip2(&clip)
+                        .map_err(|e| format!("SetClip2 failed: {e}"))?;
+                } else {
+                    guard
+                        .canvas_visual
+                        .SetOffsetX2(x_px as f32)
+                        .map_err(|e| format!("SetOffsetX2 failed: {e}"))?;
+                    guard
+                        .canvas_visual
+                        .SetOffsetY2(y_px as f32)
+                        .map_err(|e| format!("SetOffsetY2 failed: {e}"))?;
+                    guard
+                        .canvas_visual
+                        .SetClip2(&clip)
+                        .map_err(|e| format!("SetClip2 failed: {e}"))?;
+                }
             }
             guard.last_rect = next;
             Ok(())
@@ -848,6 +1002,67 @@ mod imp {
                 "main backgroundColor ({bg}) must have A=00 so WebView2 SetDefaultBackgroundColor stays \
                  transparent over Layer 2 DirectComposition while Win32 main_hwnd paints opaque RGB"
             );
+        }
+
+        #[test]
+        fn test_direct_composition_child_hwnd_fallback_when_hwnd_already_composed() {
+            unsafe {
+                let class_name: Vec<u16> =
+                    "InkStudioDCompFallbackTestWindow\0".encode_utf16().collect();
+                let wc = WNDCLASSW {
+                    style: 0,
+                    lpfnWndProc: Some(DefWindowProcW),
+                    cbClsExtra: 0,
+                    cbWndExtra: 0,
+                    hInstance: std::ptr::null_mut(),
+                    hIcon: std::ptr::null_mut(),
+                    hCursor: std::ptr::null_mut(),
+                    hbrBackground: std::ptr::null_mut(),
+                    lpszMenuName: std::ptr::null(),
+                    lpszClassName: class_name.as_ptr(),
+                };
+                RegisterClassW(&wc);
+
+                let hwnd = CreateWindowExW(
+                    0,
+                    class_name.as_ptr(),
+                    class_name.as_ptr(),
+                    WS_POPUP,
+                    0,
+                    0,
+                    320,
+                    240,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                );
+                assert!(!hwnd.is_null(), "CreateWindowExW for test window failed");
+
+                // Bind a first DComp target directly to `hwnd` (simulating a third-party overlay
+                // such as Discord Overlay / RTSS / MicaForEveryone holding the non-topmost target).
+                let primary = DCompHost::new(hwnd as isize)
+                    .expect("Primary DCompHost::new failed on clean test HWND");
+                assert!(!primary.using_child_hwnd_fallback());
+
+                // Second DCompHost on the SAME HWND must automatically recover via the click-through
+                // child-HWND underlay instead of returning DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED!
+                let fallback = DCompHost::new(hwnd as isize)
+                    .expect("Fallback DCompHost::new should succeed via child HWND when already composed");
+                assert!(
+                    fallback.using_child_hwnd_fallback(),
+                    "Expected child-HWND fallback mode when main HWND already has a DComp target"
+                );
+                fallback
+                    .set_canvas_viewport(12, 16, 200, 150, true)
+                    .expect("set_canvas_viewport on fallback child HWND should succeed");
+                fallback.clear_content();
+
+                drop(fallback);
+                primary.clear_content();
+                drop(primary);
+                DestroyWindow(hwnd);
+            }
         }
     }
 }

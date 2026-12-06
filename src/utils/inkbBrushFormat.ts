@@ -34,7 +34,6 @@ import {
   saveCustomBrush,
 } from './brushStorage';
 import { saveFileWithDialog } from './fileSaveDialog';
-import { parseSutFile } from './sutParser';
 import { normalizeDualBrushCompositeMode } from './dualBrushConfig';
 import { toolStoreActions } from '../stores';
 import { t } from '../i18n';
@@ -984,7 +983,7 @@ export async function importBrushFile(file: File): Promise<CspBrush> {
   const buffer = await file.arrayBuffer();
   const parsedBrush = lower.endsWith(INKB_EXTENSION)
     ? parseInkbFile(buffer, file.name)
-    : await parseSutFile(buffer, file.name);
+    : await (await import('./sutParser')).parseSutFile(buffer, file.name);
 
   const existing = (await loadCustomBrushes()).filter(
     (b) => b.name.toLowerCase() === parsedBrush.name.toLowerCase() || b.id === parsedBrush.id

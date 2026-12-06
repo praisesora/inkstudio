@@ -4,8 +4,11 @@ import { toolStoreActions, useNativeDiagnostics, useToolStore } from '../../stor
 import { StraightRulerOverlay } from '../StraightRulerOverlay';
 import { PerspectiveRulerOverlay } from '../PerspectiveRulerOverlay';
 import { SymmetryRulerOverlay } from '../SymmetryRulerOverlay';
-import { AnimationTimeline } from '../AnimationTimeline';
 import { notifyOccludersDirty } from '../focus/focusHudUtils';
+
+const LazyAnimationTimeline = React.lazy(() =>
+  import('../AnimationTimeline').then((m) => ({ default: m.AnimationTimeline }))
+);
 import {
   CAMERA_CHANGE_EVENT,
   CameraTransformState,
@@ -1004,15 +1007,17 @@ export const CanvasViewportHud: React.FC<CanvasViewportHudProps> = ({
 
       {/* 2D Frame-by-Frame Animation Timeline Scrubber Dock */}
       {animationTimeline && onUpdateAnimationTimeline && (
-        <AnimationTimeline
-          timeline={animationTimeline}
-          onChangeTimeline={onUpdateAnimationTimeline}
-          layers={layers}
-          dimensions={dimensions}
-          onAddCel={onAddAnimationCel || (() => {})}
-          onDeleteCel={onDeleteAnimationCel || (() => {})}
-          onSelectCelLayer={onSelectCelLayer}
-        />
+        <React.Suspense fallback={null}>
+          <LazyAnimationTimeline
+            timeline={animationTimeline}
+            onChangeTimeline={onUpdateAnimationTimeline}
+            layers={layers}
+            dimensions={dimensions}
+            onAddCel={onAddAnimationCel || (() => {})}
+            onDeleteCel={onDeleteAnimationCel || (() => {})}
+            onSelectCelLayer={onSelectCelLayer}
+          />
+        </React.Suspense>
       )}
 
       {isExternalFileDropActive && (

@@ -509,8 +509,37 @@ function resolvePanelGap(chromeStyle: ChromeStyle, density: DensityPreset): stri
  * Deterministically computes the complete semantic OKLCH token map, color scheme, and WCAG
  * contrast report from an `AppearanceConfig`.
  */
+const resolvedThemeRefCache = new WeakMap<AppearanceConfig, ResolvedAppearanceTheme>();
+const resolvedThemeKeyCache = new Map<string, ResolvedAppearanceTheme>();
+const MAX_THEME_KEY_CACHE = 48;
+
 export function resolveAppearanceTokens(rawConfig: AppearanceConfig): ResolvedAppearanceTheme {
+  if (rawConfig && typeof rawConfig === 'object') {
+    const refHit = resolvedThemeRefCache.get(rawConfig);
+    if (refHit) return refHit;
+  }
   const config = sanitizeAppearanceConfig(rawConfig);
+  const cacheKey = JSON.stringify(config);
+  const keyHit = resolvedThemeKeyCache.get(cacheKey);
+  if (keyHit) {
+    if (rawConfig && typeof rawConfig === 'object') {
+      resolvedThemeRefCache.set(rawConfig, keyHit);
+    }
+    return keyHit;
+  }
+  const result = computeResolvedAppearanceTokens(config);
+  if (resolvedThemeKeyCache.size >= MAX_THEME_KEY_CACHE) {
+    const firstKey = resolvedThemeKeyCache.keys().next().value;
+    if (firstKey !== undefined) resolvedThemeKeyCache.delete(firstKey);
+  }
+  resolvedThemeKeyCache.set(cacheKey, result);
+  if (rawConfig && typeof rawConfig === 'object') {
+    resolvedThemeRefCache.set(rawConfig, result);
+  }
+  return result;
+}
+
+function computeResolvedAppearanceTokens(config: AppearanceConfig): ResolvedAppearanceTheme {
   const anchorId: BuiltInLookPresetId =
     config.lookPreset === 'custom'
       ? (config.baseLookPreset ?? 'graphite-atelier')

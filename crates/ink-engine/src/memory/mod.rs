@@ -6,9 +6,12 @@ pub mod scratch;
 pub mod tiered;
 
 pub use gpu_pool::{
-    compute_lod_tile_version, ensure_grid_lod_tile_recursive, regenerate_grid_lods_batched,
-    uniform_solid_color_for_lod_tile, GpuPoolStats, GpuTileKey, GpuTilePool, MipmapBatchJob,
-    MIPMAP_COMPUTE_WGSL,
+    binarize_solid_rgba16f, compute_lod_tile_version, compute_lod_tile_version_with_mono,
+    ensure_grid_lod_tile_recursive, ensure_grid_lod_tile_recursive_with_mono,
+    layer_mono_mipmap_threshold, regenerate_grid_lods_batched,
+    regenerate_grid_lods_batched_with_mono, uniform_solid_color_for_lod_tile,
+    uniform_solid_color_for_lod_tile_with_mono, GpuPoolStats, GpuTileKey, GpuTilePool,
+    MipmapBatchJob, MIPMAP_COMPUTE_WGSL,
 };
 pub use scratch::{FileScratchBackend, InMemoryScratchBackend, ScratchBackend, ScratchTileWrite};
 pub use tiered::{

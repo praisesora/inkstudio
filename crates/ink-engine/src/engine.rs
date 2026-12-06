@@ -32,8 +32,8 @@ use crate::stroke::{
 use crate::tiles::{RectI32, SparseLayerGrid, TileCoord, TileData, TileFormat, TileKind, TILE_SIZE};
 use crate::types::{
     BrushParams, CameraState, CursorConfig, CursorRotationSource, CursorShape, EngineCommand,
-    EngineDiagnostics, EngineEvent, InteractionPolicy, ModifierAction, NativeInputSample,
-    NativeNavEvent, SurfaceTarget, ThumbnailUpdate, ViewportRect, WheelNavMode,
+    EngineDiagnostics, EngineEvent, GpuInitPreferences, InteractionPolicy, ModifierAction,
+    NativeInputSample, NativeNavEvent, SurfaceTarget, ThumbnailUpdate, ViewportRect, WheelNavMode,
 };
 use crossbeam_channel::{Receiver, Sender};
 use parking_lot::RwLock;
@@ -51,6 +51,7 @@ pub struct EngineConfig {
     pub matte_color: [f32; 4],
     pub memory_budget: MemoryBudgetConfig,
     pub scratch_backend: Option<Arc<dyn ScratchBackend>>,
+    pub gpu_preferences: GpuInitPreferences,
 }
 
 impl Default for EngineConfig {
@@ -62,6 +63,7 @@ impl Default for EngineConfig {
             matte_color: [0.086, 0.086, 0.086, 1.0], // #161616 default Graphite Atelier matte
             memory_budget: MemoryBudgetConfig::default(),
             scratch_backend: None,
+            gpu_preferences: GpuInitPreferences::default(),
         }
     }
 }
@@ -168,16 +170,36 @@ impl EngineHandle {
             .spawn(move || {
                 elevate_render_thread_priority();
 
-                let renderer = match GpuRenderer::new_with_vram(
-                    target,
-                    config.doc_width,
-                    config.doc_height,
-                    vram_budget,
-                ) {
-                    Ok(r) => r,
-                    Err(err) => {
+                let is_visual_target = matches!(target, SurfaceTarget::CompositionVisual { .. });
+                let gpu_prefs = config.gpu_preferences;
+                let init_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    GpuRenderer::new_with_options(
+                        target,
+                        config.doc_width,
+                        config.doc_height,
+                        vram_budget,
+                        gpu_prefs,
+                    )
+                }));
+                let renderer = match init_result {
+                    Ok(Ok(r)) => r,
+                    Ok(Err(err)) => {
                         running_thread.store(false, Ordering::SeqCst);
                         let _ = init_tx.send(Err(err));
+                        return;
+                    }
+                    Err(panic_payload) => {
+                        let panic_msg = if let Some(s) = panic_payload.downcast_ref::<&str>() {
+                            (*s).to_string()
+                        } else if let Some(s) = panic_payload.downcast_ref::<String>() {
+                            s.clone()
+                        } else {
+                            "unknown panic".to_string()
+                        };
+                        running_thread.store(false, Ordering::SeqCst);
+                        let _ = init_tx.send(Err(format!(
+                            "DX12 GPU initialization panicked: {panic_msg}"
+                        )));
                         return;
                     }
                 };
@@ -210,6 +232,12 @@ impl EngineHandle {
                 let _ = event_tx.send(EngineEvent::Diagnostics(initial_diag.clone()));
                 let _ = init_tx.send(Ok(initial_diag));
 
+                // Pre-compile deferred Natural Paint compute shaders on a low-priority background
+                // thread for interactive desktop sessions once the canvas is already live!
+                if is_visual_target {
+                    renderer.spawn_background_prewarm();
+                }
+
                 let mut state = EngineThreadState::new(
                     renderer,
                     config,
@@ -233,7 +261,7 @@ impl EngineHandle {
             })
             .map_err(|e| format!("Failed to spawn ink-engine thread: {e}"))?;
 
-        match init_rx.recv_timeout(Duration::from_secs(30)) {
+        match init_rx.recv_timeout(Duration::from_secs(120)) {
             Ok(Ok(_diag)) => Ok((
                 Self {
                     cmd_tx,
@@ -259,10 +287,15 @@ impl EngineHandle {
                 let _ = handle.join();
                 Err(e)
             }
-            Err(_) => {
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
                 running.store(false, Ordering::SeqCst);
                 let _ = handle.join();
-                Err("Timed out initializing wgpu DX12 engine thread".to_string())
+                Err("Timed out after 120s initializing wgpu DX12 engine thread".to_string())
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                running.store(false, Ordering::SeqCst);
+                let _ = handle.join();
+                Err("DX12 engine thread exited unexpectedly during initialization".to_string())
             }
         }
     }
@@ -853,6 +886,7 @@ impl std::ops::DerefMut for RendererSlot {
 
 struct EngineThreadState {
     renderer: RendererSlot,
+    gpu_preferences: GpuInitPreferences,
     pending_recovery: Option<(u32, u32, u64, SurfaceTarget)>,
     viewport_commit_pending: bool,
     consumers: InputConsumers,
@@ -1009,6 +1043,7 @@ impl EngineThreadState {
             spawn_memory_pager_worker(Arc::clone(&documents), Arc::clone(&stroke_active));
         Self {
             renderer: RendererSlot(Some(renderer)),
+            gpu_preferences: config.gpu_preferences,
             pending_recovery: None,
             viewport_commit_pending: false,
             consumers,
@@ -3023,12 +3058,15 @@ impl EngineThreadState {
                 let mgr = self.documents.read();
                 if let Some(doc) = mgr.get_document(&work.doc_id) {
                     if let Some(layer) = doc.layer(&work.layer_id) {
-                        self.renderer.regenerate_layer_mipmaps_from_dirty(
+                        let mono_thresh =
+                            crate::memory::layer_mono_mipmap_threshold(layer, doc.color_mode);
+                        self.renderer.regenerate_layer_mipmaps_from_dirty_with_mono(
                             &work.doc_id,
                             &work.layer_id,
                             &layer.grid,
                             &work.dirty_lods,
                             &work.cleared_coords,
+                            mono_thresh,
                             Some(work.scratch.as_ref()),
                         );
                     }
@@ -3107,11 +3145,11 @@ impl EngineThreadState {
             return Vec::new();
         }
         let mut temp_emitter = active.primary_emitter.clone_for_prediction();
-        let mut out = Vec::with_capacity(32);
+        let mut out = Vec::with_capacity(64);
         for seg in &pred_segs {
             temp_emitter.emit_segment(seg, None, 0.0, &mut out);
-            if out.len() >= 48 {
-                out.truncate(48);
+            if out.len() >= 256 {
+                out.truncate(256);
                 break;
             }
         }
@@ -4797,7 +4835,13 @@ impl EngineThreadState {
         };
 
         let target_retry = target.clone();
-        match GpuRenderer::new_with_vram(target, doc_w, doc_h, vram_budget) {
+        match GpuRenderer::new_with_options(
+            target,
+            doc_w,
+            doc_h,
+            vram_budget,
+            self.gpu_preferences,
+        ) {
             Ok(mut fresh) => {
                 if self.viewport.width_px > 0 && self.viewport.height_px > 0 {
                     fresh.resize_surface(self.viewport.width_px, self.viewport.height_px);

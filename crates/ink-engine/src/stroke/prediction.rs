@@ -1,35 +1,38 @@
-//! Native Speculative Stroke Head Prediction (`prediction.rs`).
+//! Native Stroke Head Rendering (`prediction.rs`).
 //!
-//! Strictly ephemeral: builds transient predicted cubic Bézier segments from:
-//! 1. The unsealed trailing spline bridge (`provisional_tail`),
-//! 2. Smooth stabilizer catch-up toward the latest raw stylus coordinate, and
-//! 3. Bounded velocity lookahead (`~10–14 ms`) along the instantaneous stroke tangent.
+//! Strictly ephemeral: renders the unsealed trailing spline segment (`provisional_tail`)
+//! directly inside the `wgpu` compositor frame without mutating committed knots, stabilizer
+//! history, or document dirty bounds.
 //!
-//! Never mutates committed knots, stabilizer history, or document dirty bounds.
-//! Rendered natively inside the `wgpu` compositor frame so `#ink-predicted-canvas`
-//! can be completely deleted from the DOM!
+//! By default (`PredictionConfig::default()`), speculative velocity lookahead and raw-cursor
+//! catch-up bridging are disabled (`0.0`) so the visible stroke NEVER overshoots past the
+//! cursor, never wiggles with unstabilized raw digitizer noise, and never retracts like jelly
+//! on turns or stops. Callers that explicitly opt in via non-zero `PredictionConfig` retain
+//! dwell-decayed catch-up and curvature-damped lookahead.
 
 use super::spline::{generate_provisional_segment, CubicBezierSegment, SplineGenerator};
 use super::stabilizer::{InputStabilizer, StabilizerMode};
 use super::StrokePoint;
 
-/// Configuration for speculative stroke head prediction.
+/// Configuration for ephemeral stroke head prediction.
 #[derive(Debug, Clone, Copy)]
 pub struct PredictionConfig {
-    /// Lookahead horizon in milliseconds (default `12.0` ms, ~1 frame at 80–120 Hz).
+    /// Speculative velocity lookahead horizon in milliseconds (default `0.0` = disabled so the
+    /// brush never slides past the cursor).
     pub lookahead_ms: f64,
-    /// Maximum velocity lookahead extension in screen pixels (prevents overshoot on turns).
+    /// Maximum velocity lookahead extension in screen pixels (default `0.0` = disabled).
     pub max_lookahead_screen_px: f64,
-    /// Maximum catch-up bridge length in screen pixels.
+    /// Maximum raw-cursor catch-up bridge length in screen pixels (default `0.0` = disabled so
+    /// unstabilized raw jitter never flashes ahead of the stabilized tip).
     pub max_catchup_screen_px: f64,
 }
 
 impl Default for PredictionConfig {
     fn default() -> Self {
         Self {
-            lookahead_ms: 12.0,
-            max_lookahead_screen_px: 28.0,
-            max_catchup_screen_px: 64.0,
+            lookahead_ms: 0.0,
+            max_lookahead_screen_px: 0.0,
+            max_catchup_screen_px: 0.0,
         }
     }
 }
@@ -86,8 +89,11 @@ pub fn build_predicted_segments_at(
     let mut head_prev = prev_knot;
     let min_bridge_doc = (0.6 / safe_zoom).max(0.2);
 
-    // 1. Curved stabilizer catch-up segment toward raw stylus tip (WeightedEma mode only)
-    if stabilizer.mode() != StabilizerMode::PullString && dwell_decay > 0.08 {
+    // 1. Optional curved stabilizer catch-up segment toward raw stylus tip (opt-in only)
+    if config.max_catchup_screen_px > 0.0
+        && stabilizer.mode() != StabilizerMode::PullString
+        && dwell_decay > 0.08
+    {
         let (raw_x, raw_y) = stabilizer.last_raw();
         let dx_raw = raw_x - last_knot.x;
         let dy_raw = raw_y - last_knot.y;
@@ -142,11 +148,16 @@ pub fn build_predicted_segments_at(
         }
     }
 
-    // 2. Bounded velocity lookahead (~12ms), attenuated by dwell, curvature, and stabilization level
+    // 2. Optional bounded velocity lookahead (opt-in only), attenuated by dwell, curvature, and stabilization level
     let vel = stabilizer.velocity_doc_per_ms();
     let (tx, ty, has_tangent) = stabilizer.tangent();
     let screen_vel = vel * safe_zoom;
-    if has_tangent && screen_vel > 0.25 && config.lookahead_ms > 0.0 && dwell_decay > 0.08 {
+    if has_tangent
+        && screen_vel > 0.25
+        && config.lookahead_ms > 0.0
+        && config.max_lookahead_screen_px > 0.0
+        && dwell_decay > 0.08
+    {
         let ang_rate = stabilizer.angular_rate_rad_per_ms();
         let turn_term = ang_rate * config.lookahead_ms * 3.5;
         let curvature_damp = 1.0 / (1.0 + turn_term * turn_term);

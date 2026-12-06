@@ -22,6 +22,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::f32::consts::PI;
 use std::num::NonZeroU64;
+use std::sync::{Arc, OnceLock};
 
 const RIBBON_UNIFORM_STRIDE: u64 = 256;
 
@@ -1070,13 +1071,17 @@ pub fn collect_ribbon_touched_tiles(verts: &[RibbonVertex]) -> HashSet<TileCoord
     touched
 }
 
+pub(crate) struct RibbonCompiledPipelines {
+    pipeline_alpha_over: wgpu::RenderPipeline,
+    pipeline_max: wgpu::RenderPipeline,
+}
+
 /// Compiled `wgpu` render pipeline rendering [`RibbonVertex`] meshes directly into sparse
 /// `256×256` `Rgba16Float` stroke tiles (supporting both primary ribbons and Dual Brush ribbons!)
 /// with per-tile triangle index binning and cached `BindGroup`s.
 pub struct GpuRibbonPipeline {
     bgl: wgpu::BindGroupLayout,
-    pipeline_alpha_over: wgpu::RenderPipeline,
-    pipeline_max: wgpu::RenderPipeline,
+    pipelines: Arc<OnceLock<RibbonCompiledPipelines>>,
     linear_sampler: wgpu::Sampler,
     repeat_sampler: wgpu::Sampler,
     uniform_buf: wgpu::Buffer,
@@ -1146,13 +1151,99 @@ impl GpuRibbonPipeline {
             ],
         });
 
+        let pipelines = Arc::new(OnceLock::new());
+
+        let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("ink-ribbon-linear-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+        let repeat_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("ink-ribbon-repeat-sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+
+        let uniform_cap = 64usize;
+        let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ink-ribbon-uniforms-dyn"),
+            size: uniform_cap as u64 * RIBBON_UNIFORM_STRIDE,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let vert_capacity = 4096usize;
+        let vert_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ink-ribbon-verts"),
+            size: (vert_capacity * std::mem::size_of::<RibbonVertex>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let index_capacity = 8192usize;
+        let index_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ink-ribbon-binned-indices"),
+            size: (index_capacity * std::mem::size_of::<u32>()) as u64,
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        Self {
+            bgl,
+            pipelines,
+            linear_sampler,
+            repeat_sampler,
+            uniform_buf,
+            uniform_cap,
+            uniform_buf_gen: 1,
+            vert_buf,
+            vert_capacity,
+            index_buf,
+            index_capacity,
+            uniform_staging: Vec::with_capacity(64 * RIBBON_UNIFORM_STRIDE as usize),
+            index_staging: Vec::with_capacity(4096),
+            cached_bg: None,
+            last_batch_binned_indices: 0,
+            last_batch_unbinned_indices: 0,
+            bind_group_rebuilds: 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_shared_pipelines(
+        mut self,
+        bgl: wgpu::BindGroupLayout,
+        pipelines: Arc<OnceLock<RibbonCompiledPipelines>>,
+    ) -> Self {
+        self.bgl = bgl;
+        self.pipelines = pipelines;
+        self.cached_bg = None;
+        self
+    }
+
+    pub(crate) fn prewarm_handles(
+        &self,
+    ) -> (wgpu::BindGroupLayout, Arc<OnceLock<RibbonCompiledPipelines>>) {
+        (self.bgl.clone(), Arc::clone(&self.pipelines))
+    }
+
+    pub(crate) fn compile_pipelines(
+        device: &wgpu::Device,
+        bgl: &wgpu::BindGroupLayout,
+    ) -> RibbonCompiledPipelines {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ink-ribbon-mesh-wgsl"),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(RIBBON_MESH_WGSL)),
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("ink-ribbon-pl"),
-            bind_group_layouts: &[Some(&bgl)],
+            bind_group_layouts: &[Some(bgl)],
             immediate_size: 0,
         });
 
@@ -1230,67 +1321,9 @@ impl GpuRibbonPipeline {
                 },
             },
         );
-
-        let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("ink-ribbon-linear-sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            ..Default::default()
-        });
-        let repeat_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("ink-ribbon-repeat-sampler"),
-            address_mode_u: wgpu::AddressMode::Repeat,
-            address_mode_v: wgpu::AddressMode::Repeat,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            ..Default::default()
-        });
-
-        let uniform_cap = 64usize;
-        let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ink-ribbon-uniforms-dyn"),
-            size: uniform_cap as u64 * RIBBON_UNIFORM_STRIDE,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let vert_capacity = 4096usize;
-        let vert_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ink-ribbon-verts"),
-            size: (vert_capacity * std::mem::size_of::<RibbonVertex>()) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let index_capacity = 8192usize;
-        let index_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ink-ribbon-binned-indices"),
-            size: (index_capacity * std::mem::size_of::<u32>()) as u64,
-            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        Self {
-            bgl,
+        RibbonCompiledPipelines {
             pipeline_alpha_over,
             pipeline_max,
-            linear_sampler,
-            repeat_sampler,
-            uniform_buf,
-            uniform_cap,
-            uniform_buf_gen: 1,
-            vert_buf,
-            vert_capacity,
-            index_buf,
-            index_capacity,
-            uniform_staging: Vec::with_capacity(64 * RIBBON_UNIFORM_STRIDE as usize),
-            index_staging: Vec::with_capacity(4096),
-            cached_bg: None,
-            last_batch_binned_indices: 0,
-            last_batch_unbinned_indices: 0,
-            bind_group_rebuilds: 0,
         }
     }
 
@@ -1489,10 +1522,13 @@ impl GpuRibbonPipeline {
         }
         let bg = &self.cached_bg.as_ref().expect("ribbon bg cached").1;
 
+        let compiled = self
+            .pipelines
+            .get_or_init(|| Self::compile_pipelines(device, &self.bgl));
         let pipeline = if use_max_blend {
-            &self.pipeline_max
+            &compiled.pipeline_max
         } else {
-            &self.pipeline_alpha_over
+            &compiled.pipeline_alpha_over
         };
         let vert_bytes = std::mem::size_of_val(verts) as u64;
         let idx_bytes = (self.index_staging.len() * std::mem::size_of::<u32>()) as u64;

@@ -21,57 +21,44 @@ static WAL_IO_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
 
 static WAL_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-// IEEE 802.3 standard CRC-32 table
-const CRC32_TABLE: [u32; 256] = {
-    let mut table = [0u32; 256];
-    let mut i = 0;
-    while i < 256 {
-        let mut c = i as u32;
-        let mut k = 0;
-        while k < 8 {
-            if c & 1 != 0 {
-                c = 0xEDB88320 ^ (c >> 1);
-            } else {
-                c >>= 1;
-            }
-            k += 1;
-        }
-        table[i] = c;
-        i += 1;
-    }
-    table
-};
-
+/// Hardware-accelerated (PCLMULQDQ / SIMD) IEEE 802.3 CRC-32 via `crc32fast`.
+#[inline]
 pub fn compute_crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFFFFFFu32;
-    for &byte in data {
-        let index = ((crc ^ (byte as u32)) & 0xFF) as usize;
-        crc = CRC32_TABLE[index] ^ (crc >> 8);
-    }
-    crc ^ 0xFFFFFFFFu32
+    crc32fast::hash(data)
 }
 
 pub fn to_base64(data: &[u8]) -> String {
-    const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut result = String::with_capacity((data.len() + 2) / 3 * 4);
-    for chunk in data.chunks(3) {
-        let b0 = chunk[0];
-        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
-        result.push(CHARS[(b0 >> 2) as usize] as char);
-        result.push(CHARS[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
-        if chunk.len() > 1 {
-            result.push(CHARS[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
-        } else {
-            result.push('=');
-        }
-        if chunk.len() > 2 {
-            result.push(CHARS[(b2 & 0x3f) as usize] as char);
-        } else {
-            result.push('=');
-        }
+    const CHARS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = Vec::with_capacity(data.len().div_ceil(3) * 4);
+    let mut chunks = data.chunks_exact(3);
+    for c in &mut chunks {
+        let n = ((c[0] as usize) << 16) | ((c[1] as usize) << 8) | (c[2] as usize);
+        out.push(CHARS[(n >> 18) & 0x3F]);
+        out.push(CHARS[(n >> 12) & 0x3F]);
+        out.push(CHARS[(n >> 6) & 0x3F]);
+        out.push(CHARS[n & 0x3F]);
     }
-    result
+    let rem = chunks.remainder();
+    match rem.len() {
+        1 => {
+            let b0 = rem[0] as usize;
+            out.push(CHARS[b0 >> 2]);
+            out.push(CHARS[(b0 & 0x03) << 4]);
+            out.push(b'=');
+            out.push(b'=');
+        }
+        2 => {
+            let b0 = rem[0] as usize;
+            let b1 = rem[1] as usize;
+            out.push(CHARS[b0 >> 2]);
+            out.push(CHARS[((b0 & 0x03) << 4) | (b1 >> 4)]);
+            out.push(CHARS[(b1 & 0x0F) << 2]);
+            out.push(b'=');
+        }
+        _ => {}
+    }
+    // SAFETY: All pushed bytes are pure ASCII from `CHARS` or `b'='`.
+    unsafe { String::from_utf8_unchecked(out) }
 }
 
 #[cfg(target_os = "windows")]

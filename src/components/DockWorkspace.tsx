@@ -79,14 +79,20 @@ import { ColorHistoryPanel } from './ColorHistoryPanel';
 import { QuickAccessPanel } from './QuickAccessPanel';
 import { QuickBrushPanel } from './QuickBrushPanel';
 import { NavigatorPanel, NavigatorPanelProps } from './NavigatorPanel';
-import { SubViewPanel } from './SubViewPanel';
-import { Studio3DPanel, Studio3DPanelProps } from './studio3d';
+import type { Studio3DPanelProps } from './studio3d';
 import { InfoPanel } from './InfoPanel';
 import { AutoActionPanel, AutoActionPanelProps } from './AutoActionPanel';
 import { WorkspaceCommandHandlers } from './CommandBar';
 import { FloatingPanelWindow, FLOATING_HEADER_HEIGHT } from './FloatingPanelWindow';
 import { FocusModeOverlay } from './focus';
 import { isImeComposing, t as translate, td as translateData, useI18n } from '../i18n';
+
+const LazyStudio3DPanel = React.lazy(() =>
+  import('./studio3d').then((m) => ({ default: m.Studio3DPanel }))
+);
+const LazySubViewPanel = React.lazy(() =>
+  import('./SubViewPanel').then((m) => ({ default: m.SubViewPanel }))
+);
 
 const DND_PANEL_MIME = 'application/x-inkstudio-panel';
 
@@ -3109,9 +3115,17 @@ export const DockWorkspace: React.FC<DockWorkspaceProps> = React.memo(({
             <NavigatorPanel {...navigatorProps} themePreset={themePreset} />
           ) : null;
         case 'sub-view':
-          return <SubViewPanel colorMode={colorMode} themePreset={themePreset} />;
+          return (
+            <React.Suspense fallback={null}>
+              <LazySubViewPanel colorMode={colorMode} themePreset={themePreset} />
+            </React.Suspense>
+          );
         case 'studio-3d':
-          return <Studio3DPanel colorMode={colorMode} {...studio3DProps} />;
+          return (
+            <React.Suspense fallback={null}>
+              <LazyStudio3DPanel colorMode={colorMode} {...studio3DProps} />
+            </React.Suspense>
+          );
         case 'info':
           return (
             <InfoPanel

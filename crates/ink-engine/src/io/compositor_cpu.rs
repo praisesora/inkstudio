@@ -4,7 +4,7 @@
 //! Operates directly on populated sparse tiles without allocating full-resolution canvases
 //! when rendering downscaled thumbnails or previews.
 
-use crate::brush::procedural_tips::generate_builtin_paper_texture;
+use crate::brush::procedural_tips::cached_builtin_paper_mip_pyramid;
 use crate::compositor::lut::{
     build_adjustment_lut_rgba8, evaluate_color_balance_pixel, parse_adjustment_data,
     ParsedAdjustment,
@@ -35,7 +35,8 @@ fn get_cpu_canvas_heightfield(texture_id: &str) -> Option<Arc<(u32, u32, Vec<u8>
             return Some(Arc::clone(hit));
         }
     }
-    let (w, h, rgba) = generate_builtin_paper_texture(key)?;
+    let mips = cached_builtin_paper_mip_pyramid(key)?;
+    let (w, h, ref rgba) = mips[0];
     let heights: Vec<u8> = rgba.chunks_exact(4).map(|px| px[0]).collect();
     let arc = Arc::new((w, h, heights));
     if let Ok(mut guard) = CPU_CANVAS_TEX_CACHE.lock() {
@@ -104,13 +105,12 @@ pub fn apply_canvas_texture_overlay_rgba8(
     let eps = lod.exp2() / (tw as f32);
     let lod_damp = 1.0 / (1.0 + lod * 0.30);
 
-    for py in 0..out_h {
+    let row_bytes = (out_w as usize) * 4;
+    let process_row = |(py, row): (usize, &mut [u8])| {
         let doc_y = (py as f32 + 0.5) * step_y;
         let v = doc_y / tile_span;
-        let row_off = (py as usize) * (out_w as usize) * 4;
-        for px in 0..out_w {
-            let off = row_off + (px as usize) * 4;
-            if rgba[off + 3] == 0 {
+        for (px, pixel) in row.chunks_exact_mut(4).enumerate() {
+            if pixel[3] == 0 {
                 continue;
             }
             let doc_x = (px as f32 + 0.5) * step_x;
@@ -119,18 +119,19 @@ pub fn apply_canvas_texture_overlay_rgba8(
             let h_val = sample_height_bilinear(tw, th, heights, u, v);
             let h_r = sample_height_bilinear(tw, th, heights, u + eps, v);
             let h_d = sample_height_bilinear(tw, th, heights, u, v + eps);
-            let slope = -((h_r - h_val) + (h_d - h_val)) * 0.70710678;
+            let slope = -((h_r - h_val) + (h_d - h_val)) * std::f32::consts::FRAC_1_SQRT_2;
             let bump = (slope * 2.8 * lod_damp).clamp(-1.0, 1.0);
 
             let ov_tex = (0.5 + (h_val - 0.5) * 0.34 + bump * 0.24).clamp(0.0, 1.0);
             let valley = (1.0 - h_val).clamp(0.0, 1.0);
-            let ao_shade = (1.0 - strength * (0.20 * valley + 0.14 * (-bump).max(0.0))).clamp(0.45, 1.0);
+            let ao_shade =
+                (1.0 - strength * (0.20 * valley + 0.14 * (-bump).max(0.0))).clamp(0.45, 1.0);
             let lit = bump.max(0.0) * (0.35 + 0.65 * h_val);
             let sheen_k = strength * 0.08 * lit;
             let ov_mix = strength * 0.55;
 
             for c in 0..3 {
-                let rgb = rgba[off + c] as f32 / 255.0;
+                let rgb = pixel[c] as f32 / 255.0;
                 let ov = if rgb < 0.5 {
                     2.0 * rgb * ov_tex
                 } else {
@@ -139,9 +140,17 @@ pub fn apply_canvas_texture_overlay_rgba8(
                 let mut out_c = rgb + (ov - rgb) * ov_mix;
                 out_c *= ao_shade;
                 out_c += (1.0 - out_c) * sheen_k;
-                rgba[off + c] = (out_c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                pixel[c] = (out_c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
             }
         }
+    };
+    if (out_w as usize).saturating_mul(out_h as usize) >= 65_536 {
+        use rayon::prelude::*;
+        rgba.par_chunks_mut(row_bytes)
+            .enumerate()
+            .for_each(process_row);
+    } else {
+        rgba.chunks_mut(row_bytes).enumerate().for_each(process_row);
     }
 }
 

@@ -109,24 +109,10 @@ fn make_headless_renderer(w: u32, h: u32, doc_w: u32, doc_h: u32) -> Option<GpuR
 }
 
 fn make_headless_wgpu_device() -> Option<(wgpu::Device, wgpu::Queue)> {
-    let instance = wgpu::Instance::default();
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-        ..Default::default()
-    }))
-    .ok()?;
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("wave2c-liquify-test-device"),
-        required_features: wgpu::Features::empty(),
-        required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
-        memory_hints: wgpu::MemoryHints::Performance,
-        experimental_features: Default::default(),
-        trace: Default::default(),
-    }))
-    .ok()?;
-    Some((device, queue))
+    // Reuse the process-wide DX12 test device so creating a second `wgpu::Instance::default()`
+    // never calls `ID3D12Debug::EnableDebugLayer()` mid-process (which triggers DXGI_ERROR_DEVICE_REMOVED
+    // on all pre-existing ID3D12Device instances in the process!).
+    GpuRenderer::shared_test_device_and_queue()
 }
 
 // ============================================================================

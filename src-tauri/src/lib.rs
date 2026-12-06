@@ -38,6 +38,7 @@ static AUTHORIZED_WRITE_PATHS: LazyLock<RwLock<HashSet<PathBuf>>> =
 
 #[tauri::command]
 async fn start_collab_server(
+    app: tauri::AppHandle,
     port: Option<u16>,
     room_name: Option<String>,
     enable_tunnel: Option<bool>,
@@ -45,7 +46,7 @@ async fn start_collab_server(
     let p = port.unwrap_or(30303);
     let name = room_name.unwrap_or_else(|| "Ink Studio Session".to_string());
     let tunnel = enable_tunnel.unwrap_or(true);
-    start_embedded_server(p, name, tunnel).await
+    start_embedded_server(Some(app), p, name, tunnel).await
 }
 
 #[tauri::command]
@@ -825,6 +826,11 @@ fn native_engine_push_pen_samples(samples: Vec<tablet_input::WebviewPenSample>) 
 async fn native_engine_is_active() -> bool {
     native_engine::wait_for_init().await;
     native_engine::is_active()
+}
+
+#[tauri::command]
+fn native_engine_get_status() -> native_engine::NativeEngineStatusPayload {
+    native_engine::get_status()
 }
 
 #[tauri::command]
@@ -1918,8 +1924,8 @@ async fn purge_unused_scratch_files(active_session_ids: Vec<String>) -> Result<u
 const SPLASH_WINDOW_LABEL: &str = "splash";
 const MAIN_WINDOW_LABEL: &str = "main";
 const SPLASH_PROGRESS_EVENT: &str = "splash-progress";
-const SPLASH_FADE_OUT_MS: u64 = 140;
-const SPLASH_WATCHDOG_SECS: u64 = 12;
+const SPLASH_FADE_OUT_MS: u64 = 90;
+const SPLASH_WATCHDOG_SECS: u64 = 25;
 
 static SPLASH_PROGRESS_PCT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static SPLASH_HANDOFF_STARTED: std::sync::atomic::AtomicBool =
@@ -2002,6 +2008,17 @@ async fn finish_splash_handoff(app: tauri::AppHandle, with_fade: bool) {
         return;
     }
     if with_fade && app.get_webview_window(SPLASH_WINDOW_LABEL).is_some() {
+        // Show & maximize the main window underneath the `alwaysOnTop` splash first so
+        // WebView2 unthrottles and DX12 presents its first maximized frame during the fade!
+        if let Some(main_window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+            let _ = main_window.unminimize();
+            let _ = main_window.show();
+            if !main_window.is_maximized().unwrap_or(false) {
+                let _ = main_window.maximize();
+            }
+            let _ = main_window.inner_size();
+            native_engine::notify_window_shown();
+        }
         emit_splash_progress(&app, 100, None, true);
         tokio::time::sleep(std::time::Duration::from_millis(SPLASH_FADE_OUT_MS)).await;
     }
@@ -2098,6 +2115,8 @@ pub fn run() {
         std::env::set_var("WEBVIEW2_DEFAULT_BACKGROUND_COLOR", "0");
     }
 
+    let startup_gpu_prefs = native_engine::gpu_prefs_from_startup_config(&startup_perf);
+
     let builder = tauri::Builder::default();
 
     // Register single-instance FIRST so any second launch (e.g. double-clicking a `.ink` file
@@ -2122,7 +2141,7 @@ pub fn run() {
     let app = builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_process::init())
-        .setup(|app| {
+        .setup(move |app| {
             // Register and queue any files passed via OS file association / CLI args on cold launch.
             let launch_args: Vec<String> = std::env::args_os()
                 .skip(1)
@@ -2168,6 +2187,7 @@ pub fn run() {
                         if let Err(err) = native_engine::init_for_main_window(
                             app.handle().clone(),
                             &main_window,
+                            startup_gpu_prefs,
                             move |engine_ok| {
                                 emit_splash_progress(
                                     &on_engine_done_app,
@@ -2288,6 +2308,7 @@ pub fn run() {
             tablet_get_status,
             native_engine_push_pen_samples,
             native_engine_is_active,
+            native_engine_get_status,
             native_engine_is_stroke_active,
             native_engine_set_viewport,
             native_engine_set_occluded_rects,

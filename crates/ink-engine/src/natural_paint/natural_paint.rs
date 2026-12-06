@@ -36,6 +36,7 @@ use bytemuck::{Pod, Zeroable};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU64;
+use std::sync::{Arc, OnceLock};
 
 const NP_UNIFORM_STRIDE: u64 = 256;
 
@@ -2047,6 +2048,184 @@ fn cs_cmix_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {{
     )
 }
 
+struct BristlePipelines {
+    pickup_pipe: wgpu::ComputePipeline,
+    raster_pipe: wgpu::ComputePipeline,
+}
+
+struct CmixPipelines {
+    cmix_pickup_pipe: wgpu::ComputePipeline,
+    cmix_stamp_pipe: wgpu::ComputePipeline,
+}
+
+struct CmixResolvePipelines {
+    cmix_wet_horiz_pipe: wgpu::ComputePipeline,
+    cmix_resolve_pipe: wgpu::ComputePipeline,
+}
+
+fn compile_bristle_pipelines(
+    device: &wgpu::Device,
+    pickup_bgl: &wgpu::BindGroupLayout,
+    raster_bgl: &wgpu::BindGroupLayout,
+) -> BristlePipelines {
+    let (pickup_pipe, raster_pipe) = rayon::join(
+        || {
+            let pickup_src = build_bristle_pickup_wgsl();
+            let pickup_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("ink-np-pickup-wgsl"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Owned(pickup_src)),
+            });
+            let pickup_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("ink-np-pickup-pl"),
+                bind_group_layouts: &[Some(pickup_bgl)],
+                immediate_size: 0,
+            });
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("ink-np-pickup-pipe"),
+                layout: Some(&pickup_pl),
+                module: &pickup_shader,
+                entry_point: Some("cs_update_bristle_load"),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        },
+        || {
+            let raster_src = build_natural_paint_raster_wgsl();
+            let raster_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("ink-np-raster-wgsl"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Owned(raster_src)),
+            });
+            let raster_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("ink-np-raster-pl"),
+                bind_group_layouts: &[Some(raster_bgl)],
+                immediate_size: 0,
+            });
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("ink-np-raster-pipe"),
+                layout: Some(&raster_pl),
+                module: &raster_shader,
+                entry_point: Some("cs_raster_natural_paint"),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        },
+    );
+    BristlePipelines {
+        pickup_pipe,
+        raster_pipe,
+    }
+}
+
+fn compile_cmix_pipelines(
+    device: &wgpu::Device,
+    cmix_pickup_bgl: &wgpu::BindGroupLayout,
+    cmix_stamp_bgl: &wgpu::BindGroupLayout,
+) -> CmixPipelines {
+    let (cmix_pickup_pipe, cmix_stamp_pipe) = rayon::join(
+        || {
+            let cmix_pickup_src = build_color_mix_pickup_wgsl();
+            let cmix_pickup_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("ink-np-cmix-pickup-wgsl"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Owned(cmix_pickup_src)),
+            });
+            let cmix_pickup_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("ink-np-cmix-pickup-pl"),
+                bind_group_layouts: &[Some(cmix_pickup_bgl)],
+                immediate_size: 0,
+            });
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("ink-np-cmix-pickup-pipe"),
+                layout: Some(&cmix_pickup_pl),
+                module: &cmix_pickup_shader,
+                entry_point: Some("cs_color_mix_pickup"),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        },
+        || {
+            let cmix_stamp_src = build_color_mix_stamp_wgsl();
+            let cmix_stamp_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("ink-np-cmix-stamp-wgsl"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Owned(cmix_stamp_src)),
+            });
+            let cmix_stamp_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("ink-np-cmix-stamp-pl"),
+                bind_group_layouts: &[Some(cmix_stamp_bgl)],
+                immediate_size: 0,
+            });
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("ink-np-cmix-stamp-pipe"),
+                layout: Some(&cmix_stamp_pl),
+                module: &cmix_stamp_shader,
+                entry_point: Some("cs_color_mix_stamp"),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        },
+    );
+    CmixPipelines {
+        cmix_pickup_pipe,
+        cmix_stamp_pipe,
+    }
+}
+
+fn compile_cmix_resolve_pipelines(
+    device: &wgpu::Device,
+    cmix_resolve_bgl: &wgpu::BindGroupLayout,
+) -> CmixResolvePipelines {
+    let cmix_resolve_src = build_cmix_resolve_wgsl();
+    let cmix_resolve_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("ink-np-cmix-resolve-wgsl"),
+        source: wgpu::ShaderSource::Wgsl(Cow::Owned(cmix_resolve_src)),
+    });
+    let cmix_resolve_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("ink-np-cmix-resolve-pl"),
+        bind_group_layouts: &[Some(cmix_resolve_bgl)],
+        immediate_size: 0,
+    });
+    let (cmix_wet_horiz_pipe, cmix_resolve_pipe) = rayon::join(
+        || {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("ink-np-cmix-wet-horiz-pipe"),
+                layout: Some(&cmix_resolve_pl),
+                module: &cmix_resolve_shader,
+                entry_point: Some("cs_cmix_wet_horiz"),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        },
+        || {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("ink-np-cmix-resolve-pipe"),
+                layout: Some(&cmix_resolve_pl),
+                module: &cmix_resolve_shader,
+                entry_point: Some("cs_cmix_resolve"),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        },
+    );
+    CmixResolvePipelines {
+        cmix_wet_horiz_pipe,
+        cmix_resolve_pipe,
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct SharedNaturalPaintPipelines {
+    pickup_bgl: wgpu::BindGroupLayout,
+    raster_bgl: wgpu::BindGroupLayout,
+    bristle_pipelines: Arc<OnceLock<BristlePipelines>>,
+    cmix_pickup_bgl: wgpu::BindGroupLayout,
+    cmix_stamp_bgl: wgpu::BindGroupLayout,
+    cmix_pipelines: Arc<OnceLock<CmixPipelines>>,
+    cmix_resolve_bgl: wgpu::BindGroupLayout,
+    cmix_resolve_pipelines: Arc<OnceLock<CmixResolvePipelines>>,
+    pool_r32: (wgpu::BindGroupLayout, Arc<OnceLock<wgpu::RenderPipeline>>),
+    pool_ground: (wgpu::BindGroupLayout, Arc<OnceLock<wgpu::ComputePipeline>>),
+    pool_pack: (wgpu::BindGroupLayout, Arc<OnceLock<wgpu::ComputePipeline>>),
+}
+
 /// Complete GPU Compute Natural Paint & Color Mixing Engine (`GpuNaturalPaintEngine`).
 pub struct GpuNaturalPaintEngine {
     pub pools: NaturalPaintTilePools,
@@ -2054,7 +2233,7 @@ pub struct GpuNaturalPaintEngine {
 
     // Pass 1: Bristle GPU pickup & load update (O(1) dense tile grid + 69 reservoir slots)
     pickup_bgl: wgpu::BindGroupLayout,
-    pickup_pipe: wgpu::ComputePipeline,
+    bristle_pipelines: Arc<OnceLock<BristlePipelines>>,
     pickup_uniform_buf: wgpu::Buffer,
     np_tile_grid_buf: wgpu::Buffer,
     np_tile_grid_cap: usize,
@@ -2068,7 +2247,6 @@ pub struct GpuNaturalPaintEngine {
 
     // Pass 2: Natural paint multi-bristle per-tile binned capsule + impasto compute rasterizer
     raster_bgl: wgpu::BindGroupLayout,
-    raster_pipe: wgpu::ComputePipeline,
     raster_uniform_buf: wgpu::Buffer,
     raster_uniform_cap: usize,
     raster_uniform_gen: u64,
@@ -2083,18 +2261,16 @@ pub struct GpuNaturalPaintEngine {
     cmix_tile_grid_cap: usize,
     cmix_tile_grid_gen: u64,
     cmix_pickup_bgl: wgpu::BindGroupLayout,
-    cmix_pickup_pipe: wgpu::ComputePipeline,
+    cmix_pipelines: Arc<OnceLock<CmixPipelines>>,
     cmix_pickup_uniform_buf: wgpu::Buffer,
     cmix_pickup_uniform_cap: usize,
     cmix_pickup_uniform_gen: u64,
     cmix_stamp_bgl: wgpu::BindGroupLayout,
-    cmix_stamp_pipe: wgpu::ComputePipeline,
     cmix_stamp_uniform_buf: wgpu::Buffer,
     cmix_stamp_uniform_cap: usize,
     cmix_stamp_uniform_gen: u64,
     cmix_resolve_bgl: wgpu::BindGroupLayout,
-    cmix_wet_horiz_pipe: wgpu::ComputePipeline,
-    cmix_resolve_pipe: wgpu::ComputePipeline,
+    cmix_resolve_pipelines: Arc<OnceLock<CmixResolvePipelines>>,
     cmix_resolve_uniform_buf: wgpu::Buffer,
     cmix_resolve_uniform_cap: usize,
     cmix_resolve_uniform_gen: u64,
@@ -2154,10 +2330,13 @@ pub struct GpuNaturalPaintEngine {
 
 impl GpuNaturalPaintEngine {
     pub fn new(device: &wgpu::Device) -> Self {
-        let pools = NaturalPaintTilePools::new(device, 64);
+        // Start lean at 8 tile slices (auto-grows on demand) and defer heavy Kubelka-Munk
+        // compute pipeline compilation until first use or post-startup background prewarm so
+        // cold DX12 startup completes in <1s instead of blocking on FXC!
+        let pools = NaturalPaintTilePools::new(device, 8);
         let dirty_bank = DirtyBrushGpuBank::new();
 
-        // 1. Bristle pickup compute pipeline
+        // 1. Bristle pickup bind group layout & buffers
         let pickup_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ink-np-pickup-bgl"),
             entries: &[
@@ -2169,24 +2348,6 @@ impl GpuNaturalPaintEngine {
                 storage_compute_entry(5, false),
                 storage_compute_entry(6, false),
             ],
-        });
-        let pickup_src = build_bristle_pickup_wgsl();
-        let pickup_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("ink-np-pickup-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Owned(pickup_src)),
-        });
-        let pickup_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("ink-np-pickup-pl"),
-            bind_group_layouts: &[Some(&pickup_bgl)],
-            immediate_size: 0,
-        });
-        let pickup_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("ink-np-pickup-pipe"),
-            layout: Some(&pickup_pl),
-            module: &pickup_shader,
-            entry_point: Some("cs_update_bristle_load"),
-            compilation_options: Default::default(),
-            cache: None,
         });
 
         let pickup_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -2218,7 +2379,7 @@ impl GpuNaturalPaintEngine {
             mapped_at_creation: false,
         });
 
-        // 2. Natural paint per-tile binned capsule + impasto + wet-edge compute rasterizer
+        // 2. Natural paint per-tile binned capsule + impasto + wet-edge bind group layout & buffers
         let raster_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ink-np-raster-bgl"),
             entries: &[
@@ -2238,24 +2399,6 @@ impl GpuNaturalPaintEngine {
                 sampler_compute_entry(13),
             ],
         });
-        let raster_src = build_natural_paint_raster_wgsl();
-        let raster_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("ink-np-raster-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Owned(raster_src)),
-        });
-        let raster_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("ink-np-raster-pl"),
-            bind_group_layouts: &[Some(&raster_bgl)],
-            immediate_size: 0,
-        });
-        let raster_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("ink-np-raster-pipe"),
-            layout: Some(&raster_pl),
-            module: &raster_shader,
-            entry_point: Some("cs_raster_natural_paint"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
         let raster_uniform_cap = 64usize;
         let raster_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ink-np-raster-uniforms-dyn"),
@@ -2271,7 +2414,7 @@ impl GpuNaturalPaintEngine {
             mapped_at_creation: false,
         });
 
-        // 3. Standard CSP Color-Mixing 16×16 SpatialTipMixer + sub-rect stamp + post-resolve pipelines
+        // 3. Standard CSP Color-Mixing 16×16 SpatialTipMixer + sub-rect stamp + post-resolve layouts
         let cmix_tip_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("ink-np-cmix-tip-sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -2310,24 +2453,6 @@ impl GpuNaturalPaintEngine {
                 sampler_compute_entry(6),
             ],
         });
-        let cmix_pickup_src = build_color_mix_pickup_wgsl();
-        let cmix_pickup_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("ink-np-cmix-pickup-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Owned(cmix_pickup_src)),
-        });
-        let cmix_pickup_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("ink-np-cmix-pickup-pl"),
-            bind_group_layouts: &[Some(&cmix_pickup_bgl)],
-            immediate_size: 0,
-        });
-        let cmix_pickup_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("ink-np-cmix-pickup-pipe"),
-            layout: Some(&cmix_pickup_pl),
-            module: &cmix_pickup_shader,
-            entry_point: Some("cs_color_mix_pickup"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
         let cmix_pickup_uniform_cap = 64usize;
         let cmix_pickup_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ink-np-cmix-pickup-uniforms-dyn"),
@@ -2353,24 +2478,6 @@ impl GpuNaturalPaintEngine {
                 storage_tex_compute_entry(11, wgpu::TextureFormat::Rgba16Float),
             ],
         });
-        let cmix_stamp_src = build_color_mix_stamp_wgsl();
-        let cmix_stamp_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("ink-np-cmix-stamp-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Owned(cmix_stamp_src)),
-        });
-        let cmix_stamp_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("ink-np-cmix-stamp-pl"),
-            bind_group_layouts: &[Some(&cmix_stamp_bgl)],
-            immediate_size: 0,
-        });
-        let cmix_stamp_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("ink-np-cmix-stamp-pipe"),
-            layout: Some(&cmix_stamp_pl),
-            module: &cmix_stamp_shader,
-            entry_point: Some("cs_color_mix_stamp"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
         let cmix_stamp_uniform_cap = 128usize;
         let cmix_stamp_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ink-np-cmix-stamp-uniforms-dyn"),
@@ -2389,32 +2496,6 @@ impl GpuNaturalPaintEngine {
                 tex_2d_compute_entry(4),
                 storage_tex_compute_entry(5, wgpu::TextureFormat::Rgba16Float),
             ],
-        });
-        let cmix_resolve_src = build_cmix_resolve_wgsl();
-        let cmix_resolve_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("ink-np-cmix-resolve-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Owned(cmix_resolve_src)),
-        });
-        let cmix_resolve_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("ink-np-cmix-resolve-pl"),
-            bind_group_layouts: &[Some(&cmix_resolve_bgl)],
-            immediate_size: 0,
-        });
-        let cmix_wet_horiz_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("ink-np-cmix-wet-horiz-pipe"),
-            layout: Some(&cmix_resolve_pl),
-            module: &cmix_resolve_shader,
-            entry_point: Some("cs_cmix_wet_horiz"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        let cmix_resolve_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("ink-np-cmix-resolve-pipe"),
-            layout: Some(&cmix_resolve_pl),
-            module: &cmix_resolve_shader,
-            entry_point: Some("cs_cmix_resolve"),
-            compilation_options: Default::default(),
-            cache: None,
         });
         let cmix_resolve_uniform_cap = 64usize;
         let cmix_resolve_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -2480,7 +2561,7 @@ impl GpuNaturalPaintEngine {
             pools,
             dirty_bank,
             pickup_bgl,
-            pickup_pipe,
+            bristle_pipelines: Arc::new(OnceLock::new()),
             pickup_uniform_buf,
             np_tile_grid_buf,
             np_tile_grid_cap,
@@ -2492,7 +2573,6 @@ impl GpuNaturalPaintEngine {
             caps_out_cap: init_caps,
             caps_out_gen: 1,
             raster_bgl,
-            raster_pipe,
             raster_uniform_buf,
             raster_uniform_cap,
             raster_uniform_gen: 1,
@@ -2505,18 +2585,16 @@ impl GpuNaturalPaintEngine {
             cmix_tile_grid_cap,
             cmix_tile_grid_gen: 1,
             cmix_pickup_bgl,
-            cmix_pickup_pipe,
+            cmix_pipelines: Arc::new(OnceLock::new()),
             cmix_pickup_uniform_buf,
             cmix_pickup_uniform_cap,
             cmix_pickup_uniform_gen: 1,
             cmix_stamp_bgl,
-            cmix_stamp_pipe,
             cmix_stamp_uniform_buf,
             cmix_stamp_uniform_cap,
             cmix_stamp_uniform_gen: 1,
             cmix_resolve_bgl,
-            cmix_wet_horiz_pipe,
-            cmix_resolve_pipe,
+            cmix_resolve_pipelines: Arc::new(OnceLock::new()),
             cmix_resolve_uniform_buf,
             cmix_resolve_uniform_cap,
             cmix_resolve_uniform_gen: 1,
@@ -2567,6 +2645,138 @@ impl GpuNaturalPaintEngine {
             cmix_last_batch_dispatched_dabs: 0,
             cmix_bind_group_rebuilds: 0,
         }
+    }
+
+    #[inline]
+    fn ensure_bristle_pipelines(&self, device: &wgpu::Device) -> Arc<OnceLock<BristlePipelines>> {
+        let _ = self
+            .bristle_pipelines
+            .get_or_init(|| compile_bristle_pipelines(device, &self.pickup_bgl, &self.raster_bgl));
+        Arc::clone(&self.bristle_pipelines)
+    }
+
+    #[inline]
+    fn ensure_cmix_pipelines(&self, device: &wgpu::Device) -> Arc<OnceLock<CmixPipelines>> {
+        let _ = self.cmix_pipelines.get_or_init(|| {
+            compile_cmix_pipelines(device, &self.cmix_pickup_bgl, &self.cmix_stamp_bgl)
+        });
+        Arc::clone(&self.cmix_pipelines)
+    }
+
+    #[inline]
+    fn ensure_cmix_resolve_pipelines(
+        &self,
+        device: &wgpu::Device,
+    ) -> Arc<OnceLock<CmixResolvePipelines>> {
+        let _ = self
+            .cmix_resolve_pipelines
+            .get_or_init(|| compile_cmix_resolve_pipelines(device, &self.cmix_resolve_bgl));
+        Arc::clone(&self.cmix_resolve_pipelines)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn export_shared_pipelines(&self) -> SharedNaturalPaintPipelines {
+        let (r32, ground, pack) = self.pools.prewarm_handles();
+        SharedNaturalPaintPipelines {
+            pickup_bgl: self.pickup_bgl.clone(),
+            raster_bgl: self.raster_bgl.clone(),
+            bristle_pipelines: Arc::clone(&self.bristle_pipelines),
+            cmix_pickup_bgl: self.cmix_pickup_bgl.clone(),
+            cmix_stamp_bgl: self.cmix_stamp_bgl.clone(),
+            cmix_pipelines: Arc::clone(&self.cmix_pipelines),
+            cmix_resolve_bgl: self.cmix_resolve_bgl.clone(),
+            cmix_resolve_pipelines: Arc::clone(&self.cmix_resolve_pipelines),
+            pool_r32: r32,
+            pool_ground: ground,
+            pool_pack: pack,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_shared_pipelines(
+        mut self,
+        device: &wgpu::Device,
+        shared: &SharedNaturalPaintPipelines,
+    ) -> Self {
+        self.pickup_bgl = shared.pickup_bgl.clone();
+        self.raster_bgl = shared.raster_bgl.clone();
+        self.bristle_pipelines = Arc::clone(&shared.bristle_pipelines);
+        self.cmix_pickup_bgl = shared.cmix_pickup_bgl.clone();
+        self.cmix_stamp_bgl = shared.cmix_stamp_bgl.clone();
+        self.cmix_pipelines = Arc::clone(&shared.cmix_pipelines);
+        self.cmix_resolve_bgl = shared.cmix_resolve_bgl.clone();
+        self.cmix_resolve_pipelines = Arc::clone(&shared.cmix_resolve_pipelines);
+        self.pools = self.pools.with_shared_pipelines(
+            device,
+            (shared.pool_r32.0.clone(), Arc::clone(&shared.pool_r32.1)),
+            (
+                shared.pool_ground.0.clone(),
+                Arc::clone(&shared.pool_ground.1),
+            ),
+            (shared.pool_pack.0.clone(), Arc::clone(&shared.pool_pack.1)),
+        );
+        self.cached_np_pickup_bg = None;
+        self.cached_np_raster_bg = None;
+        self.cached_cmix_pick_bg = None;
+        self.cached_cmix_stamp_bg = None;
+        self.cached_cmix_wet_h_bg = None;
+        self.cached_cmix_resolve_bg = None;
+        self
+    }
+
+    /// Builds a self-contained prewarm task that compiles all deferred Natural Paint & Color-Mixing
+    /// compute pipelines on whatever Rayon pool invokes it (keeps background prewarm off the global
+    /// Rayon pool used by file I/O).
+    pub(crate) fn build_prewarm_task(
+        &self,
+        device: wgpu::Device,
+    ) -> Option<Box<dyn FnOnce() + Send + 'static>> {
+        let ((r32_bgl, r32_cell), (ground_bgl, ground_cell), (pack_bgl, pack_cell)) =
+            self.pools.prewarm_handles();
+        if self.bristle_pipelines.get().is_some()
+            && self.cmix_pipelines.get().is_some()
+            && self.cmix_resolve_pipelines.get().is_some()
+            && r32_cell.get().is_some()
+            && ground_cell.get().is_some()
+            && pack_cell.get().is_some()
+        {
+            return None;
+        }
+        let bristle_cell = Arc::clone(&self.bristle_pipelines);
+        let cmix_cell = Arc::clone(&self.cmix_pipelines);
+        let resolve_cell = Arc::clone(&self.cmix_resolve_pipelines);
+        let pickup_bgl = self.pickup_bgl.clone();
+        let raster_bgl = self.raster_bgl.clone();
+        let cmix_pickup_bgl = self.cmix_pickup_bgl.clone();
+        let cmix_stamp_bgl = self.cmix_stamp_bgl.clone();
+        let cmix_resolve_bgl = self.cmix_resolve_bgl.clone();
+
+        Some(Box::new(move || {
+            rayon::join(
+                || {
+                    let _ = bristle_cell.get_or_init(|| {
+                        compile_bristle_pipelines(&device, &pickup_bgl, &raster_bgl)
+                    });
+                    let _ = r32_cell.get_or_init(|| {
+                        NaturalPaintTilePools::compile_r32_to_r16_pipe(&device, &r32_bgl)
+                    });
+                    let _ = pack_cell.get_or_init(|| {
+                        NaturalPaintTilePools::compile_pack_pipe(&device, &pack_bgl)
+                    });
+                    let _ = ground_cell.get_or_init(|| {
+                        NaturalPaintTilePools::compile_ground_pipe(&device, &ground_bgl)
+                    });
+                },
+                || {
+                    let _ = cmix_cell.get_or_init(|| {
+                        compile_cmix_pipelines(&device, &cmix_pickup_bgl, &cmix_stamp_bgl)
+                    });
+                    let _ = resolve_cell.get_or_init(|| {
+                        compile_cmix_resolve_pipelines(&device, &cmix_resolve_bgl)
+                    });
+                },
+            );
+        }))
     }
 
     #[inline]
@@ -3591,6 +3801,8 @@ impl GpuNaturalPaintEngine {
         self.pools
             .encode_init_tiles_plan(device, tile_pool, &mut encoder, &init_plan);
 
+        let bristle_pipes_cell = self.ensure_bristle_pipelines(device);
+        let bristle_pipes = bristle_pipes_cell.get().expect("bristle pipelines initialized");
         let pickup_bg = &self
             .cached_np_pickup_bg
             .as_ref()
@@ -3601,7 +3813,7 @@ impl GpuNaturalPaintEngine {
                 label: Some("ink-np-pickup-pass"),
                 timestamp_writes: None,
             });
-            cpass.set_pipeline(&self.pickup_pipe);
+            cpass.set_pipeline(&bristle_pipes.pickup_pipe);
             cpass.set_bind_group(0, pickup_bg, &[]);
             cpass.dispatch_workgroups(1, 1, 1); // 128 threads = all 64 bristles + 5 underbed slots in parallel!
         }
@@ -3620,11 +3832,12 @@ impl GpuNaturalPaintEngine {
                             label: Some("ink-np-tile-raster-subrect-pass"),
                             timestamp_writes: None,
                         });
-                        cpass.set_pipeline(&self.raster_pipe);
+                        cpass.set_pipeline(&bristle_pipes.raster_pipe);
                         cpass.set_bind_group(0, rbg, &[dyn_off]);
                         cpass.dispatch_workgroups(wg_x, wg_y, 1);
                     }
                     self.pools.flush_scratch_subrect_to_slot(
+                        device,
                         &mut encoder,
                         slot,
                         rect[0],
@@ -3649,6 +3862,8 @@ impl GpuNaturalPaintEngine {
         }
 
         if need_wet_resolve && !resolve_slots.is_empty() {
+            let resolve_pipes_cell = self.ensure_cmix_resolve_pipelines(device);
+            let resolve_pipes = resolve_pipes_cell.get().expect("cmix resolve pipelines initialized");
             if let (Some((_, ref wh_bg)), Some((_, ref res_bg))) =
                 (self.cached_cmix_wet_h_bg.as_ref(), self.cached_cmix_resolve_bg.as_ref())
             {
@@ -3659,7 +3874,7 @@ impl GpuNaturalPaintEngine {
                             label: Some("ink-np-wet-horiz"),
                             timestamp_writes: None,
                         });
-                        cpass.set_pipeline(&self.cmix_wet_horiz_pipe);
+                        cpass.set_pipeline(&resolve_pipes.cmix_wet_horiz_pipe);
                         cpass.set_bind_group(0, wh_bg, &[dyn_off]);
                         cpass.dispatch_workgroups(20, 20, 1);
                     }
@@ -3668,7 +3883,7 @@ impl GpuNaturalPaintEngine {
                             label: Some("ink-np-wet-resolve"),
                             timestamp_writes: None,
                         });
-                        cpass.set_pipeline(&self.cmix_resolve_pipe);
+                        cpass.set_pipeline(&resolve_pipes.cmix_resolve_pipe);
                         cpass.set_bind_group(0, res_bg, &[dyn_off]);
                         cpass.dispatch_workgroups(16, 16, 1);
                     }
@@ -4586,6 +4801,8 @@ impl GpuNaturalPaintEngine {
         self.pools
             .encode_init_tiles_plan(device, tile_pool, &mut encoder, &init_plan);
 
+        let cmix_pipes_cell = self.ensure_cmix_pipelines(device);
+        let cmix_pipes = cmix_pipes_cell.get().expect("cmix pipelines initialized");
         let pick_bg = &self.cached_cmix_pick_bg.as_ref().expect("pick_bg cached").1;
         let stamp_bg = &self
             .cached_cmix_stamp_bg
@@ -4600,7 +4817,7 @@ impl GpuNaturalPaintEngine {
                     label: Some("ink-np-cmix-pickup-pass"),
                     timestamp_writes: None,
                 });
-                cpass.set_pipeline(&self.cmix_pickup_pipe);
+                cpass.set_pipeline(&cmix_pipes.cmix_pickup_pipe);
                 cpass.set_bind_group(0, pick_bg, &[pick_off]);
                 cpass.dispatch_workgroups(1, 1, 1); // 16×16 spatial tip cells!
             }
@@ -4618,7 +4835,7 @@ impl GpuNaturalPaintEngine {
                         label: Some("ink-np-cmix-stamp-subrect-pass"),
                         timestamp_writes: None,
                     });
-                    cpass.set_pipeline(&self.cmix_stamp_pipe);
+                    cpass.set_pipeline(&cmix_pipes.cmix_stamp_pipe);
                     cpass.set_bind_group(0, stamp_bg, &[st_off]);
                     cpass.dispatch_workgroups(wg_x, wg_y, 1);
                 }
@@ -4646,6 +4863,8 @@ impl GpuNaturalPaintEngine {
 
         // Optional once-per-frame opacity-cap / watercolor wet-edge post-resolve into cmix_display
         if need_post && !resolve_slots.is_empty() {
+            let resolve_pipes_cell = self.ensure_cmix_resolve_pipelines(device);
+            let resolve_pipes = resolve_pipes_cell.get().expect("cmix resolve pipelines initialized");
             if let Some((_, ref res_bg)) = self.cached_cmix_resolve_bg {
                 for (i, &slot) in resolve_slots.iter().enumerate() {
                     let dyn_off = (i as u32) * (NP_UNIFORM_STRIDE as u32);
@@ -4656,7 +4875,7 @@ impl GpuNaturalPaintEngine {
                                     label: Some("ink-np-cmix-wet-horiz"),
                                     timestamp_writes: None,
                                 });
-                            cpass.set_pipeline(&self.cmix_wet_horiz_pipe);
+                            cpass.set_pipeline(&resolve_pipes.cmix_wet_horiz_pipe);
                             cpass.set_bind_group(0, wh_bg, &[dyn_off]);
                             cpass.dispatch_workgroups(20, 20, 1);
                         }
@@ -4666,7 +4885,7 @@ impl GpuNaturalPaintEngine {
                             label: Some("ink-np-cmix-resolve"),
                             timestamp_writes: None,
                         });
-                        cpass.set_pipeline(&self.cmix_resolve_pipe);
+                        cpass.set_pipeline(&resolve_pipes.cmix_resolve_pipe);
                         cpass.set_bind_group(0, res_bg, &[dyn_off]);
                         cpass.dispatch_workgroups(16, 16, 1);
                     }

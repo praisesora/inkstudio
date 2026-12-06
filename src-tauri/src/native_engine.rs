@@ -24,12 +24,15 @@ use ink_engine::tools::{
 use ink_engine::{
     BrushParams, BrushTextureKind, CameraState, CommittedStrokePoint, CompositorDisplayConfig,
     CursorConfig, CursorProConfig, EngineCommand, EngineDiagnostics, FlattenOptions,
-    GlobalPressureCurve, GpuPoolStats, HistoryStateSnapshot, InteractionPolicy, ModifierAction,
-    NativeBrushConfig, PerspectiveRulerConfig, RectI32, ScratchpadStrokeInput,
-    SelectionMetaSnapshot, StabilizerMode, StraightRulerConfig, SymmetryRulerConfig,
-    ThumbnailUpdate, UiRect, ViewportRect,
+    GlobalPressureCurve, GpuInitPreferences, GpuPoolStats, GpuPowerPreference,
+    HistoryStateSnapshot, InteractionPolicy, ModifierAction, NativeBrushConfig,
+    PerspectiveRulerConfig, RectI32, ScratchpadStrokeInput, SelectionMetaSnapshot, StabilizerMode,
+    StraightRulerConfig, SymmetryRulerConfig, ThumbnailUpdate, UiRect, ViewportRect,
 };
 use serde::Serialize;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 #[derive(Debug, Clone, Serialize)]
@@ -103,16 +106,120 @@ pub const EVENT_SELECTION_CHANGED: &str = "native-engine://selection-changed";
 pub const EVENT_AUTO_CREATED_CEL: &str = "native-engine://auto-created-cel";
 pub const EVENT_VIEWPORT_INVALIDATED: &str = "native-engine://viewport-invalidated";
 pub const EVENT_DEVICE_RECOVERED: &str = "native-engine://device-recovered";
+pub const EVENT_READY: &str = "native-engine://ready";
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeEngineStatusPayload {
+    pub active: bool,
+    pub initializing: bool,
+    pub init_error: Option<String>,
+    pub adapter_name: String,
+    pub backend: String,
+    pub composition_mode: String,
+    pub log_path: String,
+}
 
 static FALLBACK_RETOUCH_SESSION: LazyLock<Arc<Mutex<RetouchSession>>> =
     LazyLock::new(|| Arc::new(Mutex::new(RetouchSession::default())));
 
 static ENGINE_INIT_DONE: LazyLock<tokio::sync::watch::Sender<bool>> =
     LazyLock::new(|| tokio::sync::watch::channel(false).0);
+static INIT_COMPLETED_FLAG: AtomicBool = AtomicBool::new(false);
+static LAST_INIT_ERROR: LazyLock<parking_lot::RwLock<Option<String>>> =
+    LazyLock::new(|| parking_lot::RwLock::new(None));
+static ENGINE_LOG_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+pub fn engine_log_path() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            return PathBuf::from(local_app_data)
+                .join("com.inkstudio.app")
+                .join("engine.log");
+        }
+    }
+    std::env::temp_dir()
+        .join("inkstudio_config")
+        .join("engine.log")
+}
+
+pub fn reset_engine_log(header: &str) {
+    let path = engine_log_path();
+    let _guard = ENGINE_LOG_LOCK.lock();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = std::fs::File::create(&path) {
+        let _ = writeln!(f, "{header}");
+    }
+}
+
+pub fn log_engine_line(message: &str) {
+    eprintln!("[native_engine] {message}");
+    let path = engine_log_path();
+    let _guard = ENGINE_LOG_LOCK.lock();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = writeln!(f, "{message}");
+    }
+}
+
+pub fn record_init_error(err: &str) {
+    *LAST_INIT_ERROR.write() = Some(err.to_string());
+    log_engine_line(&format!("INIT ERROR: {err}"));
+}
+
+pub fn clear_init_error() {
+    *LAST_INIT_ERROR.write() = None;
+}
+
+/// Maps `StartupPerformanceConfig` into native `ink-engine` DX12 adapter preferences.
+pub fn gpu_prefs_from_startup_config(
+    cfg: &crate::system_perf::StartupPerformanceConfig,
+) -> GpuInitPreferences {
+    let power_preference = match cfg.gpu_power_preference.as_str() {
+        "low-power" => GpuPowerPreference::LowPower,
+        "default" => GpuPowerPreference::Default,
+        _ => GpuPowerPreference::HighPerformance,
+    };
+    let force_software_adapter = cfg.desktop_graphics_api == "warp";
+    GpuInitPreferences {
+        power_preference,
+        force_software_adapter,
+    }
+}
+
+/// Returns a non-blocking snapshot of native DX12 engine initialization & adapter status.
+pub fn get_status() -> NativeEngineStatusPayload {
+    let active = is_active();
+    let init_done = INIT_COMPLETED_FLAG.load(Ordering::Acquire);
+    let diag = if active { Some(get_diagnostics()) } else { None };
+    let init_error = LAST_INIT_ERROR.read().clone();
+    NativeEngineStatusPayload {
+        active,
+        initializing: !init_done,
+        init_error,
+        adapter_name: diag.as_ref().map(|d| d.adapter_name.clone()).unwrap_or_default(),
+        backend: diag.as_ref().map(|d| d.backend.clone()).unwrap_or_default(),
+        composition_mode: diag
+            .as_ref()
+            .map(|d| d.composition_mode.clone())
+            .unwrap_or_default(),
+        log_path: engine_log_path().to_string_lossy().into_owned(),
+    }
+}
 
 /// Signals that background DX12 / DirectComposition initialization has completed
 /// (successfully or via fallback) so awaiting startup IPC commands can proceed.
 pub fn mark_init_finished() {
+    INIT_COMPLETED_FLAG.store(true, Ordering::Release);
     let _ = ENGINE_INIT_DONE.send(true);
 }
 
@@ -1093,32 +1200,62 @@ mod win_host {
     pub fn init_for_main_window<F>(
         app_handle: tauri::AppHandle,
         main_window: &tauri::WebviewWindow,
+        gpu_preferences: GpuInitPreferences,
         on_complete: F,
     ) -> Result<(), String>
     where
         F: FnOnce(bool) + Send + 'static,
     {
         SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+        clear_init_error();
+        let init_started = std::time::Instant::now();
+        reset_engine_log(&format!(
+            "=== InkStudio v{} Native DX12 Engine Log ===",
+            env!("CARGO_PKG_VERSION")
+        ));
+        log_engine_line(&format!(
+            "Starting native DX12 initialization (power_preference={:?}, force_software_adapter={})",
+            gpu_preferences.power_preference, gpu_preferences.force_software_adapter
+        ));
 
         let hwnd = match main_window.hwnd() {
             Ok(h) => h,
             Err(e) => {
+                let err = format!("Failed to acquire main window HWND: {e}");
+                record_init_error(&err);
                 mark_init_finished();
-                return Err(format!("Failed to acquire main window HWND: {e}"));
+                let _ = app_handle.emit(EVENT_READY, get_status());
+                return Err(err);
             }
         };
         let main_hwnd_raw = hwnd.0 as isize;
         MAIN_HWND_RAW.store(main_hwnd_raw, Ordering::SeqCst);
 
         let dcomp = match DCompHost::new(main_hwnd_raw) {
-            Ok(d) => Arc::new(d),
+            Ok(d) => {
+                if d.using_child_hwnd_fallback() {
+                    log_engine_line(
+                        "DirectComposition bound via click-through child-HWND underlay fallback (main HWND already composed by another overlay/process)",
+                    );
+                } else {
+                    log_engine_line("DirectComposition bound directly to main HWND (underlay)");
+                }
+                Arc::new(d)
+            }
             Err(e) => {
+                record_init_error(&e);
                 mark_init_finished();
+                let _ = app_handle.emit(EVENT_READY, get_status());
                 return Err(e);
             }
         };
         let dcomp_for_webview = Arc::clone(&dcomp);
-        let composition_mode_cell = Arc::new(Mutex::new("DirectComposition (Underlay)".to_string()));
+        let initial_comp_label = if dcomp.using_child_hwnd_fallback() {
+            "DirectComposition (Child HWND Underlay)"
+        } else {
+            "DirectComposition (Underlay)"
+        };
+        let composition_mode_cell = Arc::new(Mutex::new(initial_comp_label.to_string()));
         let mode_clone = Arc::clone(&composition_mode_cell);
 
         // Fast main-thread WebView2 transparent background + accelerator key setup
@@ -1150,21 +1287,26 @@ mod win_host {
                 }
             }
         }) {
+            let err = format!("with_webview setup failed: {e}");
             dcomp.clear_content();
+            record_init_error(&err);
             mark_init_finished();
-            return Err(format!("with_webview setup failed: {e}"));
+            let _ = app_handle.emit(EVENT_READY, get_status());
+            return Err(err);
         }
 
         let composition_mode = composition_mode_cell
             .lock()
             .map(|g| g.clone())
-            .unwrap_or_else(|_| "DirectComposition (Underlay)".to_string());
+            .unwrap_or_else(|_| initial_comp_label.to_string());
 
         let visual_raw = match dcomp.canvas_visual_raw() {
             Ok(ptr) => ptr as usize,
             Err(e) => {
                 dcomp.clear_content();
+                record_init_error(&e);
                 mark_init_finished();
+                let _ = app_handle.emit(EVENT_READY, get_status());
                 return Err(e);
             }
         };
@@ -1186,6 +1328,7 @@ mod win_host {
         });
 
         let main_window_bg = main_window.clone();
+        let app_handle_for_ready = app_handle.clone();
         // Run heavy DX12 device / WGSL pipeline compilation off the UI thread so the splash
         // screen paints and stays responsive while graphics & WebView2 initialize in parallel.
         let spawn_res = std::thread::Builder::new()
@@ -1203,14 +1346,16 @@ mod win_host {
 
                 let engine_cfg = EngineConfig {
                     scratch_backend: Some(Arc::new(crate::native_docs::TauriScratchDiskBackend)),
+                    gpu_preferences,
                     ..EngineConfig::default()
                 };
                 let (engine, producers) = match EngineHandle::spawn(target, engine_cfg) {
                     Ok(pair) => pair,
                     Err(err) => {
-                        eprintln!("[native_engine] initialization failed (falling back): {err}");
+                        record_init_error(&err);
                         dcomp.clear_content();
                         mark_init_finished();
+                        let _ = app_handle_for_ready.emit(EVENT_READY, get_status());
                         on_complete(false);
                         return;
                     }
@@ -1223,6 +1368,17 @@ mod win_host {
                     on_complete(false);
                     return;
                 }
+
+                let init_diag = engine.diagnostics();
+                let elapsed_ms = init_started.elapsed().as_secs_f64() * 1000.0;
+                log_engine_line(&format!(
+                    "DX12 engine ready in {:.1} ms (adapter='{}', present_mode='{}', composition='{}', vram_budget={} MB)",
+                    elapsed_ms,
+                    init_diag.adapter_name,
+                    init_diag.present_mode,
+                    composition_mode,
+                    init_diag.gpu_vram_budget_bytes / (1024 * 1024),
+                ));
 
                 *STROKE_ACTIVE_FLAG.write() = Some(engine.stroke_active_flag());
                 crate::native_docs::attach_engine_documents(engine.documents());
@@ -1390,12 +1546,15 @@ mod win_host {
                 }
                 ENGINE_ACTIVE.store(true, Ordering::SeqCst);
                 mark_init_finished();
+                let _ = app_handle_for_ready.emit(EVENT_READY, get_status());
                 on_complete(true);
             });
 
         if let Err(e) = spawn_res {
+            let err = format!("Failed to spawn native engine init thread: {e}");
+            record_init_error(&err);
             mark_init_finished();
-            return Err(format!("Failed to spawn native engine init thread: {e}"));
+            return Err(err);
         }
         Ok(())
     }
@@ -2194,6 +2353,7 @@ mod win_host {
     pub fn init_for_main_window<F>(
         _app_handle: tauri::AppHandle,
         _main_window: &tauri::WebviewWindow,
+        _gpu_preferences: GpuInitPreferences,
         on_complete: F,
     ) -> Result<(), String>
     where

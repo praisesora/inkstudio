@@ -299,27 +299,17 @@ fn hash_sel_camera(camera: &CameraState, dpr: f32) -> u64 {
     h
 }
 
-/// Manages sparse `R8Unorm` GPU selection tiles, viewport selection mask projection,
-/// floating selection RGBA preview, and animated GPU marching ants rendering.
-pub struct GpuSelectionOverlay {
+/// Lazily-initialized DX12 GPU resources for selection mask projection, floating selection,
+/// and animated marching ants (zero VRAM & zero shader compilation until a selection is created!).
+struct SelectionOverlayGpu {
     atlas_tex: wgpu::Texture,
     atlas_view: wgpu::TextureView,
     atlas_capacity: u32,
-    atlas_gen: u64,
-    coord_to_slot: HashMap<TileCoord, u32>,
-    synced_version: u64,
-    active: bool,
-    default_value: u8,
-    doc_width: u32,
-    doc_height: u32,
 
     vp_tex: wgpu::Texture,
     vp_view: wgpu::TextureView,
-    vp_mask_view_id: u64,
     vp_width: u32,
     vp_height: u32,
-    vp_mask_cache_key: Option<VpMaskCacheKey>,
-    vp_mask_rebuilds: u64,
 
     project_bgl: wgpu::BindGroupLayout,
     project_pipeline: wgpu::RenderPipeline,
@@ -332,8 +322,6 @@ pub struct GpuSelectionOverlay {
     ants_pipeline: wgpu::RenderPipeline,
     ants_uniform_buf: wgpu::Buffer,
     ants_bg: Option<wgpu::BindGroup>,
-    last_ants_render_ms: f64,
-    last_ants_uniform_key: Option<(u32, u32, u32, u64)>,
 
     // Floating selection GPU texture (allocated strictly while floating move is active)
     floating_tex: Option<(wgpu::Texture, wgpu::TextureView, u32, u32, u64)>,
@@ -344,8 +332,48 @@ pub struct GpuSelectionOverlay {
     linear_sampler: wgpu::Sampler,
 }
 
+/// Manages sparse `R8Unorm` GPU selection tiles, viewport selection mask projection,
+/// floating selection RGBA preview, and animated GPU marching ants rendering.
+pub struct GpuSelectionOverlay {
+    surface_format: wgpu::TextureFormat,
+    gpu: Option<SelectionOverlayGpu>,
+    atlas_gen: u64,
+    coord_to_slot: HashMap<TileCoord, u32>,
+    synced_version: u64,
+    active: bool,
+    default_value: u8,
+    doc_width: u32,
+    doc_height: u32,
+
+    vp_mask_view_id: u64,
+    vp_mask_cache_key: Option<VpMaskCacheKey>,
+    vp_mask_rebuilds: u64,
+
+    last_ants_render_ms: f64,
+    last_ants_uniform_key: Option<(u32, u32, u32, u64)>,
+}
+
 impl GpuSelectionOverlay {
-    pub fn new(device: &wgpu::Device, surface_format: wgpu::TextureFormat) -> Self {
+    pub fn new(_device: &wgpu::Device, surface_format: wgpu::TextureFormat) -> Self {
+        Self {
+            surface_format,
+            gpu: None,
+            atlas_gen: 1,
+            coord_to_slot: HashMap::new(),
+            synced_version: 0,
+            active: false,
+            default_value: 0,
+            doc_width: 1,
+            doc_height: 1,
+            vp_mask_view_id: 1,
+            vp_mask_cache_key: None,
+            vp_mask_rebuilds: 0,
+            last_ants_render_ms: -1e9,
+            last_ants_uniform_key: None,
+        }
+    }
+
+    fn init_gpu(device: &wgpu::Device, surface_format: wgpu::TextureFormat) -> SelectionOverlayGpu {
         let atlas_capacity = 32u32;
         let (atlas_tex, atlas_view) = Self::alloc_atlas(device, atlas_capacity);
         let (vp_tex, vp_view) = Self::alloc_vp_mask(device, 1, 1);
@@ -589,24 +617,14 @@ impl GpuSelectionOverlay {
             ..Default::default()
         });
 
-        Self {
+        SelectionOverlayGpu {
             atlas_tex,
             atlas_view,
             atlas_capacity,
-            atlas_gen: 1,
-            coord_to_slot: HashMap::new(),
-            synced_version: 0,
-            active: false,
-            default_value: 0,
-            doc_width: 1,
-            doc_height: 1,
             vp_tex,
             vp_view,
-            vp_mask_view_id: 1,
             vp_width: 1,
             vp_height: 1,
-            vp_mask_cache_key: None,
-            vp_mask_rebuilds: 0,
             project_bgl,
             project_pipeline,
             project_uniform_buf,
@@ -617,8 +635,6 @@ impl GpuSelectionOverlay {
             ants_pipeline,
             ants_uniform_buf,
             ants_bg: None,
-            last_ants_render_ms: -1e9,
-            last_ants_uniform_key: None,
             floating_tex: None,
             floating_bg: None,
             floating_bgl,
@@ -680,7 +696,11 @@ impl GpuSelectionOverlay {
 
     #[inline]
     pub fn atlas_view(&self) -> &wgpu::TextureView {
-        &self.atlas_view
+        &self
+            .gpu
+            .as_ref()
+            .expect("selection overlay GPU initialized when active")
+            .atlas_view
     }
 
     #[inline]
@@ -706,7 +726,11 @@ impl GpuSelectionOverlay {
 
     #[inline]
     pub fn viewport_mask_view(&self) -> &wgpu::TextureView {
-        &self.vp_view
+        &self
+            .gpu
+            .as_ref()
+            .expect("selection overlay GPU initialized when active")
+            .vp_view
     }
 
     /// Monotonic identifier bumped whenever the viewport selection mask `TextureView` is reallocated.
@@ -756,10 +780,17 @@ impl GpuSelectionOverlay {
             self.coord_to_slot.clear();
             self.synced_version = 0;
             self.vp_mask_cache_key = None;
-            self.floating_tex = None;
-            self.floating_bg = None;
+            if let Some(ref mut gpu) = self.gpu {
+                gpu.floating_tex = None;
+                gpu.floating_bg = None;
+            }
             return;
         };
+
+        let surface_format = self.surface_format;
+        let gpu = self
+            .gpu
+            .get_or_insert_with(|| Self::init_gpu(device, surface_format));
 
         self.active = true;
         self.doc_width = mask.doc_width;
@@ -768,7 +799,7 @@ impl GpuSelectionOverlay {
 
         // Sync floating pixels texture if floating selection is active
         if let Some(ref fl) = mask.floating {
-            let needs_upload = self
+            let needs_upload = gpu
                 .floating_tex
                 .as_ref()
                 .map(|(_, _, w, h, v)| *w != fl.width || *h != fl.height || *v != fl.version)
@@ -808,12 +839,12 @@ impl GpuSelectionOverlay {
                         depth_or_array_layers: 1,
                     },
                 );
-                self.floating_tex = Some((tex, view, fl.width, fl.height, fl.version));
-                self.floating_bg = None;
+                gpu.floating_tex = Some((tex, view, fl.width, fl.height, fl.version));
+                gpu.floating_bg = None;
             }
         } else {
-            self.floating_tex = None;
-            self.floating_bg = None;
+            gpu.floating_tex = None;
+            gpu.floating_bg = None;
         }
 
         if self.synced_version == mask.version {
@@ -821,25 +852,25 @@ impl GpuSelectionOverlay {
         }
 
         let needed = (mask.tiles.len() as u32).max(1);
-        if needed > self.atlas_capacity {
+        if needed > gpu.atlas_capacity {
             let new_cap = needed.next_power_of_two().min(device.limits().max_texture_array_layers);
             let (tex, view) = Self::alloc_atlas(device, new_cap);
-            self.atlas_tex = tex;
-            self.atlas_view = view;
-            self.atlas_capacity = new_cap;
+            gpu.atlas_tex = tex;
+            gpu.atlas_view = view;
+            gpu.atlas_capacity = new_cap;
             self.atlas_gen = self.atlas_gen.saturating_add(1);
-            self.project_bg = None;
+            gpu.project_bg = None;
         }
 
         self.coord_to_slot.clear();
         for (slot_idx, &coord) in mask.tiles.keys().enumerate() {
-            if (slot_idx as u32) >= self.atlas_capacity {
+            if (slot_idx as u32) >= gpu.atlas_capacity {
                 break;
             }
             let raw = mask.materialize_tile(coord);
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
-                    texture: &self.atlas_tex,
+                    texture: &gpu.atlas_tex,
                     mip_level: 0,
                     origin: wgpu::Origin3d {
                         x: 0,
@@ -911,21 +942,25 @@ impl GpuSelectionOverlay {
             shift_y_bits: if shift_y == 0.0 { 0 } else { shift_y.to_bits() },
         };
 
-        if self.vp_width == vp_w
-            && self.vp_height == vp_h
+        let Some(ref mut gpu) = self.gpu else {
+            return;
+        };
+
+        if gpu.vp_width == vp_w
+            && gpu.vp_height == vp_h
             && self.vp_mask_cache_key == Some(cache_key)
         {
             return;
         }
 
-        if self.vp_width != vp_w || self.vp_height != vp_h {
+        if gpu.vp_width != vp_w || gpu.vp_height != vp_h {
             let (t, v) = Self::alloc_vp_mask(device, vp_w, vp_h);
-            self.vp_tex = t;
-            self.vp_view = v;
+            gpu.vp_tex = t;
+            gpu.vp_view = v;
             self.vp_mask_view_id = self.vp_mask_view_id.saturating_add(1);
-            self.vp_width = vp_w;
-            self.vp_height = vp_h;
-            self.ants_bg = None;
+            gpu.vp_width = vp_w;
+            gpu.vp_height = vp_h;
+            gpu.ants_bg = None;
             self.last_ants_uniform_key = None;
         }
 
@@ -995,17 +1030,17 @@ impl GpuSelectionOverlay {
             }
         }
 
-        if insts.len() > self.inst_cap {
-            self.inst_cap = insts.len().next_power_of_two();
-            self.inst_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        if insts.len() > gpu.inst_cap {
+            gpu.inst_cap = insts.len().next_power_of_two();
+            gpu.inst_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("ink-sel-tile-insts"),
-                size: (self.inst_cap * std::mem::size_of::<SelTileInst>()) as u64,
+                size: (gpu.inst_cap * std::mem::size_of::<SelTileInst>()) as u64,
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
         }
         if !insts.is_empty() {
-            queue.write_buffer(&self.inst_buf, 0, bytemuck::cast_slice(&insts));
+            queue.write_buffer(&gpu.inst_buf, 0, bytemuck::cast_slice(&insts));
         }
 
         let proj_u = SelProjectUniforms {
@@ -1021,12 +1056,12 @@ impl GpuSelectionOverlay {
             dpr: safe_dpr,
             default_val: self.default_value as f32 / 255.0,
         };
-        queue.write_buffer(&self.project_uniform_buf, 0, bytemuck::bytes_of(&proj_u));
+        queue.write_buffer(&gpu.project_uniform_buf, 0, bytemuck::bytes_of(&proj_u));
 
-        let proj_bgl = &self.project_bgl;
-        let project_uniform_buf = &self.project_uniform_buf;
-        let atlas_view = &self.atlas_view;
-        let proj_bg = self.project_bg.get_or_insert_with(|| {
+        let proj_bgl = &gpu.project_bgl;
+        let project_uniform_buf = &gpu.project_uniform_buf;
+        let atlas_view = &gpu.atlas_view;
+        let proj_bg = gpu.project_bg.get_or_insert_with(|| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("ink-sel-project-bg"),
                 layout: proj_bgl,
@@ -1047,7 +1082,7 @@ impl GpuSelectionOverlay {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("ink-sel-project-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.vp_view,
+                    view: &gpu.vp_view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -1061,9 +1096,9 @@ impl GpuSelectionOverlay {
                 multiview_mask: None,
             });
             if !insts.is_empty() {
-                pass.set_pipeline(&self.project_pipeline);
+                pass.set_pipeline(&gpu.project_pipeline);
                 pass.set_bind_group(0, &*proj_bg, &[]);
-                pass.set_vertex_buffer(0, self.inst_buf.slice(..));
+                pass.set_vertex_buffer(0, gpu.inst_buf.slice(..));
                 pass.draw(0..6, 0..insts.len() as u32);
             }
         }
@@ -1117,6 +1152,9 @@ impl GpuSelectionOverlay {
         let Some(mask) = mask_opt else {
             return;
         };
+        let Some(ref mut gpu) = self.gpu else {
+            return;
+        };
 
         let q_time = Self::quantized_ants_time(time_sec);
         let ants_step = (q_time * Self::ANTS_IDLE_HZ).round() as u64;
@@ -1132,14 +1170,14 @@ impl GpuSelectionOverlay {
                 _pad1: 0,
                 _pad2: 0,
             };
-            queue.write_buffer(&self.ants_uniform_buf, 0, bytemuck::bytes_of(&ants_u));
+            queue.write_buffer(&gpu.ants_uniform_buf, 0, bytemuck::bytes_of(&ants_u));
             self.last_ants_uniform_key = Some(u_key);
         }
 
-        let ants_bgl = &self.ants_bgl;
-        let ants_uniform_buf = &self.ants_uniform_buf;
-        let vp_view = &self.vp_view;
-        let ants_bg = self.ants_bg.get_or_insert_with(|| {
+        let ants_bgl = &gpu.ants_bgl;
+        let ants_uniform_buf = &gpu.ants_uniform_buf;
+        let vp_view = &gpu.vp_view;
+        let ants_bg = gpu.ants_bg.get_or_insert_with(|| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("ink-marching-ants-bg"),
                 layout: ants_bgl,
@@ -1157,7 +1195,7 @@ impl GpuSelectionOverlay {
         });
 
         // Pass 1: Draw optional floating selection pixels directly onto swapchain target
-        if let (Some(ref fl), Some((_, ref fl_view, _, _, _))) = (&mask.floating, &self.floating_tex)
+        if let (Some(ref fl), Some((_, ref fl_view, _, _, _))) = (&mask.floating, &gpu.floating_tex)
         {
             let fl_u = FloatingQuadUniforms {
                 viewport_size_phys: [vp_w as f32, vp_h as f32],
@@ -1173,11 +1211,11 @@ impl GpuSelectionOverlay {
                 opacity: 1.0,
                 rect_doc: [fl.x as f32, fl.y as f32, fl.width as f32, fl.height as f32],
             };
-            queue.write_buffer(&self.floating_uniform_buf, 0, bytemuck::bytes_of(&fl_u));
-            let floating_bgl = &self.floating_bgl;
-            let floating_uniform_buf = &self.floating_uniform_buf;
-            let linear_sampler = &self.linear_sampler;
-            let fl_bg = self.floating_bg.get_or_insert_with(|| {
+            queue.write_buffer(&gpu.floating_uniform_buf, 0, bytemuck::bytes_of(&fl_u));
+            let floating_bgl = &gpu.floating_bgl;
+            let floating_uniform_buf = &gpu.floating_uniform_buf;
+            let linear_sampler = &gpu.linear_sampler;
+            let fl_bg = gpu.floating_bg.get_or_insert_with(|| {
                 device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("ink-sel-floating-bg"),
                     layout: floating_bgl,
@@ -1213,7 +1251,7 @@ impl GpuSelectionOverlay {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.floating_pipeline);
+            pass.set_pipeline(&gpu.floating_pipeline);
             pass.set_bind_group(0, &*fl_bg, &[]);
             pass.draw(0..6, 0..1);
         }
@@ -1236,7 +1274,7 @@ impl GpuSelectionOverlay {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.ants_pipeline);
+            pass.set_pipeline(&gpu.ants_pipeline);
             pass.set_bind_group(0, &*ants_bg, &[]);
             pass.draw(0..3, 0..1);
         }

@@ -8,8 +8,8 @@ import {
   Shading3DMode,
   Tool3DMode,
 } from '../utils/tool3DRules';
-import { PosePresetName } from '../utils/mannequin3D';
-import { Primitive3DType } from '../utils/primitives3D';
+import type { PosePresetName } from '../utils/mannequin3D';
+import type { Primitive3DType } from '../utils/primitives3D';
 import { LTConversionSettings } from '../types/editor';
 
 export interface Model3DTransformState {

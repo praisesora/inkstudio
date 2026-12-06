@@ -9,6 +9,7 @@ import {
   getLanguagePreference,
   getResolvedLanguage,
   isImeComposing,
+  registerJaDictionary,
   resolveLanguage,
   sanitizeAppLanguage,
   setLanguagePreference,
@@ -17,6 +18,8 @@ import {
   td,
 } from '../index';
 import { JA_DICTIONARY, JA_DICTIONARY_DOMAINS } from '../ja';
+
+registerJaDictionary(JA_DICTIONARY);
 import { DEFAULT_APP_SETTINGS, loadAppSettings, saveAppSettings } from '../../types/settings';
 import { DEFAULT_APPEARANCE_CONFIG } from '../../types/appearance';
 import { resolveAppearanceTokens } from '../../utils/themeEngine';

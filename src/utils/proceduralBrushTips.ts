@@ -75,15 +75,39 @@ function samplePeriodic2D(grid: Float32Array, w: number, h: number, nx: number, 
  * Models physical 3D cotton paper fiber bumps: rounded peaks with sharp recessed crevices between domes.
  */
 export function makeCellularDomeField(size: number, cells: number, rand: () => number): Float32Array {
-  const ptsX = new Float32Array(cells * cells);
-  const ptsY = new Float32Array(cells * cells);
-  const ptsH = new Float32Array(cells * cells);
+  // Pre-pad a (cells + 2) x (cells + 2) wrapped lattice so the inner pixel loop evaluates the
+  // 3x3 cell neighborhood with zero modulo/branching per pixel.
+  const stride = cells + 2;
+  const padX = new Float32Array(stride * stride);
+  const padY = new Float32Array(stride * stride);
+  const padH = new Float32Array(stride * stride);
   for (let cy = 0; cy < cells; cy++) {
+    const rowOff = (cy + 1) * stride + 1;
     for (let cx = 0; cx < cells; cx++) {
-      const idx = cy * cells + cx;
-      ptsX[idx] = cx + 0.12 + rand() * 0.76;
-      ptsY[idx] = cy + 0.12 + rand() * 0.76;
-      ptsH[idx] = 0.76 + rand() * 0.24;
+      const idx = rowOff + cx;
+      padX[idx] = cx + 0.12 + rand() * 0.76;
+      padY[idx] = cy + 0.12 + rand() * 0.76;
+      padH[idx] = 0.76 + rand() * 0.24;
+    }
+  }
+  for (let py = 0; py < stride; py++) {
+    let sy = py - 1;
+    let wrapY = 0;
+    if (sy < 0) { sy += cells; wrapY = -cells; }
+    else if (sy >= cells) { sy -= cells; wrapY = cells; }
+    const srcRow = (sy + 1) * stride + 1;
+    const dstRow = py * stride;
+    for (let px = 0; px < stride; px++) {
+      if (py >= 1 && py <= cells && px >= 1 && px <= cells) continue;
+      let sx = px - 1;
+      let wrapX = 0;
+      if (sx < 0) { sx += cells; wrapX = -cells; }
+      else if (sx >= cells) { sx -= cells; wrapX = cells; }
+      const srcIdx = srcRow + sx;
+      const dstIdx = dstRow + px;
+      padX[dstIdx] = padX[srcIdx] + wrapX;
+      padY[dstIdx] = padY[srcIdx] + wrapY;
+      padH[dstIdx] = padH[srcIdx];
     }
   }
 
@@ -93,6 +117,9 @@ export function makeCellularDomeField(size: number, cells: number, rand: () => n
     const gy = y * scale;
     const baseCy = Math.floor(gy);
     const row = y * size;
+    const r0 = baseCy * stride;
+    const r1 = r0 + stride;
+    const r2 = r1 + stride;
     for (let x = 0; x < size; x++) {
       const gx = x * scale;
       const baseCx = Math.floor(gx);
@@ -100,26 +127,17 @@ export function makeCellularDomeField(size: number, cells: number, rand: () => n
       let d2 = 99;
       let bestH = 1.0;
 
-      for (let oy = -1; oy <= 1; oy++) {
-        let cy = baseCy + oy;
-        let wrapY = 0;
-        if (cy < 0) { cy += cells; wrapY = -cells; }
-        else if (cy >= cells) { cy -= cells; wrapY = cells; }
-        const cRow = cy * cells;
-
-        for (let ox = -1; ox <= 1; ox++) {
-          let cx = baseCx + ox;
-          let wrapX = 0;
-          if (cx < 0) { cx += cells; wrapX = -cells; }
-          else if (cx >= cells) { cx -= cells; wrapX = cells; }
-          const cIdx = cRow + cx;
-          const dx = gx - (ptsX[cIdx] + wrapX);
-          const dy = gy - (ptsY[cIdx] + wrapY);
+      for (let rr = 0; rr < 3; rr++) {
+        const cRow = rr === 0 ? r0 : rr === 1 ? r1 : r2;
+        for (let ox = 0; ox < 3; ox++) {
+          const cIdx = cRow + baseCx + ox;
+          const dx = gx - padX[cIdx];
+          const dy = gy - padY[cIdx];
           const d = dx * dx + dy * dy;
           if (d < d1) {
             d2 = d1;
             d1 = d;
-            bestH = ptsH[cIdx];
+            bestH = padH[cIdx];
           } else if (d < d2) {
             d2 = d;
           }
@@ -167,8 +185,11 @@ export function smoothstep(edge0: number, edge1: number, x: number): number {
   return t * t * (3 - 2 * t);
 }
 
+let sharedProceduralCanvas: HTMLCanvasElement | null = null;
+let sharedProceduralCtx: CanvasRenderingContext2D | null = null;
+
 /**
- * Helper: allocates an offscreen rectangular canvas, fills RGBA via callback, and returns a cached PNG data URL.
+ * Helper: reuses a single offscreen rectangular canvas, fills RGBA via callback, and returns a cached PNG data URL.
  */
 export function buildCachedRectPng(
   key: string,
@@ -180,12 +201,22 @@ export function buildCachedRectPng(
   if (hit !== undefined) return hit;
 
   if (typeof document === 'undefined') return '';
-  const canvas = document.createElement('canvas');
-  if (typeof canvas.getContext !== 'function') return '';
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext('2d');
+  if (!sharedProceduralCanvas || sharedProceduralCanvas.ownerDocument !== document) {
+    sharedProceduralCanvas = document.createElement('canvas');
+    sharedProceduralCtx =
+      typeof sharedProceduralCanvas.getContext === 'function'
+        ? sharedProceduralCanvas.getContext('2d')
+        : null;
+  }
+  const canvas = sharedProceduralCanvas;
+  const ctx = sharedProceduralCtx;
   if (!ctx || typeof ctx.createImageData !== 'function') return '';
+  if (canvas.width !== width || canvas.height !== height) {
+    canvas.width = width;
+    canvas.height = height;
+  } else {
+    ctx.clearRect(0, 0, width, height);
+  }
 
   const imgData = ctx.createImageData(width, height);
   fill(imgData.data, width, height);
@@ -258,11 +289,12 @@ export function generateRealGPenTip(): string {
     const ry = size * 0.455;
 
     // 4 internal organic white paper micro-pinholes matching Real G-Pen.sut's decoded nib bitmap
+    // Precompute trig coefficients once outside the 256x256 pixel loop.
     const pinholes = [
-      { cx: -0.055, cy: -0.34, rx: 0.085, ry: 0.125, rot: -0.36 }, // elongated upper-center pore
-      { cx: -0.145, cy: -0.085, rx: 0.095, ry: 0.085, rot: 0.25 }, // mid-left rounded pore
-      { cx: 0.215, cy: -0.015, rx: 0.105, ry: 0.068, rot: -0.18 }, // mid-right horizontal oval pore
-      { cx: 0.045, cy: 0.195, rx: 0.092, ry: 0.098, rot: 0.48 },   // lower-center jagged pore
+      { cx: -0.055, cy: -0.34, invRx: 1 / 0.085, invRy: 1 / 0.125, c: Math.cos(-0.36), s: Math.sin(-0.36) },
+      { cx: -0.145, cy: -0.085, invRx: 1 / 0.095, invRy: 1 / 0.085, c: Math.cos(0.25), s: Math.sin(0.25) },
+      { cx: 0.215, cy: -0.015, invRx: 1 / 0.105, invRy: 1 / 0.068, c: Math.cos(-0.18), s: Math.sin(-0.18) },
+      { cx: 0.045, cy: 0.195, invRx: 1 / 0.092, invRy: 1 / 0.098, c: Math.cos(0.48), s: Math.sin(0.48) },
     ];
 
     for (let y = 0; y < size; y++) {
@@ -272,7 +304,7 @@ export function generateRealGPenTip(): string {
       for (let x = 0; x < size; x++) {
         const dx = x - half + 0.5;
         const nx = dx / rx;
-        const dist = Math.hypot(nx, ny);
+        const dist = Math.sqrt(nx * nx + ny * ny);
         const angle = Math.atan2(ny, nx);
 
         // Bold asymmetric jagged lobes + ink-bleed notches along silhouette (like real dip-pen nib on rough paper)
@@ -284,10 +316,13 @@ export function generateRealGPenTip(): string {
           Math.sin(angle * 21 - 1.5) * 0.028;
 
         // Characteristic lower-left and upper-left ink-bite indentations seen in CSP Real G-Pen
+        const b1 = (angle - 2.38) * 3.8;
+        const b2 = (angle + 1.85) * 4.5;
+        const b3 = (angle - 0.72) * 4.2;
         const biteLowerLeft =
-          Math.exp(-Math.pow((angle - 2.38) * 3.8, 2)) * 0.24 +
-          Math.exp(-Math.pow((angle + 1.85) * 4.5, 2)) * 0.14 +
-          Math.exp(-Math.pow((angle - 0.72) * 4.2, 2)) * 0.12;
+          Math.exp(-b1 * b1) * 0.24 +
+          Math.exp(-b2 * b2) * 0.14 +
+          Math.exp(-b3 * b3) * 0.12;
 
         const edgeWarp =
           (samplePeriodic(nCoarse, 16, x * 0.075, y * 0.075) - 0.5) * 0.26 +
@@ -305,14 +340,12 @@ export function generateRealGPenTip(): string {
           const ph = pinholes[p];
           const pdx = nx - ph.cx;
           const pdy = ny - ph.cy;
-          const c = Math.cos(ph.rot);
-          const s = Math.sin(ph.rot);
-          const lx = (pdx * c + pdy * s) / ph.rx;
-          const ly = (-pdx * s + pdy * c) / ph.ry;
+          const lx = (pdx * ph.c + pdy * ph.s) * ph.invRx;
+          const ly = (-pdx * ph.s + pdy * ph.c) * ph.invRy;
           const pWarp =
             (samplePeriodic(nMed, 32, x * 0.24 + p * 7.1, y * 0.24 + p * 3.7) - 0.5) * 0.34 +
             (samplePeriodic(nFine, 64, x * 0.55 + p * 5.3, y * 0.55) - 0.5) * 0.14;
-          const pDist = Math.hypot(lx, ly) / Math.max(0.35, 1.0 + pWarp);
+          const pDist = Math.sqrt(lx * lx + ly * ly) / Math.max(0.35, 1.0 + pWarp);
           if (pDist < 1.04) {
             alpha *= smoothstep(0.84, 1.02, pDist);
           }

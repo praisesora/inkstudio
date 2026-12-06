@@ -607,6 +607,20 @@ export interface RegisteredMemoryHooks {
 
 type PerfListener = (config: RuntimePerformanceConfig) => void;
 
+/**
+ * Resolves the effective desktop graphics API flag persisted to Rust `performance.json`.
+ * Choosing `Canvas 2D (CPU)` / Compatibility Mode on Windows desktop maps `auto` to `warp`
+ * so the native DX12 `ink-engine` restarts cleanly on Microsoft Basic Render Driver (WARP).
+ */
+export function resolveEffectiveDesktopGraphicsApi(
+  settings: Pick<AppSettings, 'renderBackend' | 'desktopGraphicsApi'>
+): DesktopGraphicsApi {
+  if (settings.renderBackend === 'canvas2d' && settings.desktopGraphicsApi === 'auto') {
+    return 'warp';
+  }
+  return settings.desktopGraphicsApi;
+}
+
 class PerformanceManager {
   private config: RuntimePerformanceConfig = extractPerformanceConfig(DEFAULT_APP_SETTINGS);
   private listeners: Set<PerfListener> = new Set();
@@ -657,9 +671,10 @@ class PerformanceManager {
 
   public needsRestartForDesktopGpuFlags(settings: AppSettings): boolean {
     if (!isTauriEnvironment() || !this.lastAppliedStartupConfig) return false;
+    const effectiveApi = resolveEffectiveDesktopGraphicsApi(settings);
     return (
       this.lastAppliedStartupConfig.gpuPowerPreference !== settings.gpuPowerPreference ||
-      this.lastAppliedStartupConfig.desktopGraphicsApi !== settings.desktopGraphicsApi
+      this.lastAppliedStartupConfig.desktopGraphicsApi !== effectiveApi
     );
   }
 
@@ -792,7 +807,7 @@ class PerformanceManager {
       const invoke = await this.getInvoke();
       const payload: StartupPerformanceConfig = {
         gpuPowerPreference: settings.gpuPowerPreference,
-        desktopGraphicsApi: settings.desktopGraphicsApi,
+        desktopGraphicsApi: resolveEffectiveDesktopGraphicsApi(settings),
         scratchDiskPath: settings.scratchDiskPath || '',
         scratchDiskCompression: settings.scratchDiskCompression,
         cpuWorkerThreads: settings.cpuWorkerThreads,

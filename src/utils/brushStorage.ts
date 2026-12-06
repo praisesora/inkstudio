@@ -16,6 +16,11 @@ export const DELETED_BUILTIN_BRUSHES_CHANGED_EVENT = 'ink-deleted-builtin-brushe
 
 // In-memory cache of decoded HTMLImageElements for zero-latency painting
 const tipImageCache = new Map<string, HTMLImageElement>();
+const inFlightTipLoads = new Map<string, Promise<HTMLImageElement>>();
+
+// Cached IndexedDB connection keyed by factory instance (auto-invalidated on close or test mock swaps)
+let _cachedDbFactory: IDBFactory | null = null;
+let _cachedDbPromise: Promise<IDBDatabase> | null = null;
 
 // In-memory registry of loaded custom brushes so tool switches (E -> B) never lose .sut presets
 let _cachedCustomBrushes: CspBrush[] = [];
@@ -260,30 +265,42 @@ export function resetBrushStorageCache(): void {
   _debouncedBrushSaves.clear();
   _cachedCustomBrushes = [];
   _hasLoadedCustomBrushes = false;
+  _cachedDbFactory = null;
+  _cachedDbPromise = null;
 }
 
 /**
- * Preloads an image element from a data URL and caches it.
+ * Preloads an image element from a data URL and caches it (deduplicates concurrent loads).
  */
 export function preloadTipImage(dataUrl: string): Promise<HTMLImageElement> {
   const cached = tipImageCache.get(dataUrl);
   if (cached && cached.complete) {
     return Promise.resolve(cached);
   }
+  const existing = inFlightTipLoads.get(dataUrl);
+  if (existing) {
+    return existing;
+  }
   if (typeof Image === 'undefined') {
     return Promise.reject(new Error('Image constructor unavailable'));
   }
 
-  return new Promise((resolve, reject) => {
+  const promise = new Promise<HTMLImageElement>((resolve, reject) => {
     const img = new Image();
     img.crossOrigin = 'anonymous';
     img.onload = () => {
+      inFlightTipLoads.delete(dataUrl);
       tipImageCache.set(dataUrl, img);
       resolve(img);
     };
-    img.onerror = reject;
+    img.onerror = (err) => {
+      inFlightTipLoads.delete(dataUrl);
+      reject(err);
+    };
     img.src = dataUrl;
   });
+  inFlightTipLoads.set(dataUrl, promise);
+  return promise;
 }
 
 /**
@@ -295,21 +312,24 @@ export function getPreloadedTipImage(dataUrl?: string): HTMLImageElement | null 
 }
 
 /**
- * Opens or initializes the IndexedDB database.
+ * Opens or reuses the cached IndexedDB database connection.
  */
 function openDB(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    const idb =
-      typeof indexedDB !== 'undefined'
-        ? indexedDB
-        : typeof window !== 'undefined'
-          ? window.indexedDB
-          : undefined;
-    if (!idb) {
-      reject(new Error('IndexedDB is not supported in this environment.'));
-      return;
-    }
+  const idb =
+    typeof indexedDB !== 'undefined'
+      ? indexedDB
+      : typeof window !== 'undefined'
+        ? window.indexedDB
+        : undefined;
+  if (!idb) {
+    return Promise.reject(new Error('IndexedDB is not supported in this environment.'));
+  }
+  if (_cachedDbPromise && _cachedDbFactory === idb) {
+    return _cachedDbPromise;
+  }
 
+  _cachedDbFactory = idb;
+  const promise = new Promise<IDBDatabase>((resolve, reject) => {
     const request = idb.open(DB_NAME, DB_VERSION);
 
     request.onupgradeneeded = (e: IDBVersionChangeEvent) => {
@@ -319,9 +339,24 @@ function openDB(): Promise<IDBDatabase> {
       }
     };
 
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      const db = request.result;
+      db.onclose = () => {
+        if (_cachedDbPromise === promise) _cachedDbPromise = null;
+      };
+      db.onversionchange = () => {
+        db.close();
+        if (_cachedDbPromise === promise) _cachedDbPromise = null;
+      };
+      resolve(db);
+    };
+    request.onerror = () => {
+      if (_cachedDbPromise === promise) _cachedDbPromise = null;
+      reject(request.error);
+    };
   });
+  _cachedDbPromise = promise;
+  return promise;
 }
 
 /**

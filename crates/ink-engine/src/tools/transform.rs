@@ -916,7 +916,7 @@ struct TransformLayerSource {
     gpu_bg: Option<wgpu::BindGroup>,
 }
 
-pub struct GpuTransformEngine {
+struct TransformGpu {
     bgl: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
     uniform_buf: wgpu::Buffer,
@@ -925,6 +925,11 @@ pub struct GpuTransformEngine {
     vert_buf: wgpu::Buffer,
     vert_cap: usize,
     sampler: wgpu::Sampler,
+}
+
+pub struct GpuTransformEngine {
+    surface_format: wgpu::TextureFormat,
+    gpu: Option<TransformGpu>,
 
     active: bool,
     doc_id: String,
@@ -946,7 +951,49 @@ pub struct GpuTransformEngine {
 }
 
 impl GpuTransformEngine {
-    pub fn new(device: &wgpu::Device, surface_format: wgpu::TextureFormat) -> Self {
+    pub fn new(_device: &wgpu::Device, surface_format: wgpu::TextureFormat) -> Self {
+        Self {
+            surface_format,
+            gpu: None,
+            active: false,
+            doc_id: String::new(),
+            doc_width: 1,
+            doc_height: 1,
+            mode: TransformMode::Affine,
+            source_bounds: RectI32::empty(),
+            from_selection: false,
+            affine: AffineState {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+                rotation: 0.0,
+                skew_x: 0.0,
+                skew_y: 0.0,
+                flip_x: false,
+                flip_y: false,
+            },
+            corners: [Point2D::default(); 4],
+            mesh: MeshState {
+                cols: 3,
+                rows: 3,
+                points: Vec::new(),
+            },
+            puppet_rest_verts: Vec::new(),
+            puppet_rest_uvs: Vec::new(),
+            puppet_tris: Vec::new(),
+            puppet_pins: Vec::new(),
+            cage: CageState {
+                rest_points: Vec::new(),
+                points: Vec::new(),
+                closed: false,
+            },
+            layers: Vec::new(),
+            cached_gpu_verts: Vec::new(),
+        }
+    }
+
+    fn init_gpu(device: &wgpu::Device, surface_format: wgpu::TextureFormat) -> TransformGpu {
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ink-transform-mesh-bgl"),
             entries: &[
@@ -1052,7 +1099,7 @@ impl GpuTransformEngine {
             ..Default::default()
         });
 
-        Self {
+        TransformGpu {
             bgl,
             pipeline,
             uniform_buf,
@@ -1061,41 +1108,6 @@ impl GpuTransformEngine {
             vert_buf,
             vert_cap,
             sampler,
-            active: false,
-            doc_id: String::new(),
-            doc_width: 1,
-            doc_height: 1,
-            mode: TransformMode::Affine,
-            source_bounds: RectI32::empty(),
-            from_selection: false,
-            affine: AffineState {
-                x: 0.0,
-                y: 0.0,
-                width: 1.0,
-                height: 1.0,
-                rotation: 0.0,
-                skew_x: 0.0,
-                skew_y: 0.0,
-                flip_x: false,
-                flip_y: false,
-            },
-            corners: [Point2D::default(); 4],
-            mesh: MeshState {
-                cols: 3,
-                rows: 3,
-                points: Vec::new(),
-            },
-            puppet_rest_verts: Vec::new(),
-            puppet_rest_uvs: Vec::new(),
-            puppet_tris: Vec::new(),
-            puppet_pins: Vec::new(),
-            cage: CageState {
-                rest_points: Vec::new(),
-                points: Vec::new(),
-                closed: false,
-            },
-            layers: Vec::new(),
-            cached_gpu_verts: Vec::new(),
         }
     }
 
@@ -1642,24 +1654,28 @@ impl GpuTransformEngine {
         if !self.active || self.cached_gpu_verts.is_empty() || self.layers.is_empty() || vp_w == 0 || vp_h == 0 {
             return;
         }
-        if self.cached_gpu_verts.len() > self.vert_cap {
-            self.vert_cap = self.cached_gpu_verts.len().next_power_of_two();
-            self.vert_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        let surface_format = self.surface_format;
+        let gpu = self
+            .gpu
+            .get_or_insert_with(|| Self::init_gpu(device, surface_format));
+        if self.cached_gpu_verts.len() > gpu.vert_cap {
+            gpu.vert_cap = self.cached_gpu_verts.len().next_power_of_two();
+            gpu.vert_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("ink-transform-verts"),
-                size: (self.vert_cap * std::mem::size_of::<TransformVertex>()) as u64,
+                size: (gpu.vert_cap * std::mem::size_of::<TransformVertex>()) as u64,
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
         }
-        queue.write_buffer(&self.vert_buf, 0, bytemuck::cast_slice(&self.cached_gpu_verts));
+        queue.write_buffer(&gpu.vert_buf, 0, bytemuck::cast_slice(&self.cached_gpu_verts));
 
         let layer_count = self.layers.len();
-        let stride = self.uniform_slot_align as usize;
-        if layer_count > self.uniform_cap_slots {
-            self.uniform_cap_slots = layer_count.next_power_of_two();
-            self.uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        let stride = gpu.uniform_slot_align as usize;
+        if layer_count > gpu.uniform_cap_slots {
+            gpu.uniform_cap_slots = layer_count.next_power_of_two();
+            gpu.uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("ink-transform-uniforms"),
-                size: (self.uniform_cap_slots as u64) * (self.uniform_slot_align as u64),
+                size: (gpu.uniform_cap_slots as u64) * (gpu.uniform_slot_align as u64),
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
@@ -1690,12 +1706,12 @@ impl GpuTransformEngine {
             if ls.gpu_bg.is_none() {
                 ls.gpu_bg = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("ink-transform-mesh-bg"),
-                    layout: &self.bgl,
+                    layout: &gpu.bgl,
                     entries: &[
                         wgpu::BindGroupEntry {
                             binding: 0,
                             resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer: &self.uniform_buf,
+                                buffer: &gpu.uniform_buf,
                                 offset: 0,
                                 size: std::num::NonZeroU64::new(u_size as u64),
                             }),
@@ -1706,13 +1722,13 @@ impl GpuTransformEngine {
                         },
                         wgpu::BindGroupEntry {
                             binding: 2,
-                            resource: wgpu::BindingResource::Sampler(&self.sampler),
+                            resource: wgpu::BindingResource::Sampler(&gpu.sampler),
                         },
                     ],
                 }));
             }
         }
-        queue.write_buffer(&self.uniform_buf, 0, &uniform_staging);
+        queue.write_buffer(&gpu.uniform_buf, 0, &uniform_staging);
 
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("ink-transform-preview-pass"),
@@ -1732,10 +1748,10 @@ impl GpuTransformEngine {
         });
         pass.set_viewport(0.0, 0.0, vp_w as f32, vp_h as f32, 0.0, 1.0);
         pass.set_scissor_rect(0, 0, vp_w, vp_h);
-        pass.set_pipeline(&self.pipeline);
-        pass.set_vertex_buffer(0, self.vert_buf.slice(..));
+        pass.set_pipeline(&gpu.pipeline);
+        pass.set_vertex_buffer(0, gpu.vert_buf.slice(..));
         for (idx, ls) in self.layers.iter().rev().enumerate() {
-            let dyn_off = (idx as u32) * self.uniform_slot_align;
+            let dyn_off = (idx as u32) * gpu.uniform_slot_align;
             if let Some(ref bg) = ls.gpu_bg {
                 pass.set_bind_group(0, bg, &[dyn_off]);
                 pass.draw(0..self.cached_gpu_verts.len() as u32, 0..1);

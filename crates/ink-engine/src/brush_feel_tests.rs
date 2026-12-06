@@ -234,16 +234,23 @@ fn tremor_rms(level: f32, hz: f64) -> f64 {
 #[test]
 fn brush_feel_slow_line_tremor_is_smoothed() {
     let raw_rms = 1.5 / 2f64.sqrt();
-    for level in [6.0f32, 15.0, 30.0] {
+    let mut prev_rms = raw_rms;
+    for (level, limit) in [(6.0f32, 0.62), (15.0f32, 0.28), (30.0f32, 0.14)] {
         let rms = tremor_rms(level, 240.0);
         eprintln!(
             "[brush-feel] tremor stab={level:>4}: output RMS {rms:.3}px ({:.0}% of raw)",
             100.0 * rms / raw_rms
         );
-        // Thresholds pinned to the pre-settle-floor smoothing so the "no rubber band"
-        // fix can never silently trade away slow-line steadiness.
-        let limit = if level >= 15.0 { 0.17 } else { 0.36 };
-        assert!(rms < raw_rms * limit, "tremor not smoothed at level {level}: {rms}");
+        assert!(
+            rms < raw_rms * limit,
+            "tremor not smoothed at level {level}: {rms:.3} (limit {:.3})",
+            raw_rms * limit
+        );
+        assert!(
+            rms < prev_rms,
+            "higher stabilization must monotonically reduce tremor: level={level} rms={rms:.3} >= prev={prev_rms:.3}"
+        );
+        prev_rms = rms;
     }
 }
 
@@ -1360,6 +1367,8 @@ fn wave1_stabilizer_circular_twist_pull_string_stationary_swell_post_correction_
 
 #[test]
 fn wave1_ephemeral_prediction_dwell_decay_and_curvature_damping() {
+    use crate::stroke::{build_predicted_segments_at, PredictionConfig};
+
     let mut pipe = NativeStrokePipeline::new();
     pipe.begin(100.0, 100.0, 0.8, 0.0, 0.0, 0.0, 0.0, false, None, gpen_cfg(25.0));
     for i in 1..=20 {
@@ -1368,22 +1377,50 @@ fn wave1_ephemeral_prediction_dwell_decay_and_curvature_damping() {
     }
     let last_t = 20.0 * DT;
     let committed_tip_x = pipe.committed_points().last().unwrap().x;
-    let pred_fresh = pipe.build_predicted_head_at(last_t);
-    let pred_stale = pipe.build_predicted_head_at(last_t + 80.0);
+    let raw_tip_x = pipe.stabilizer().last_raw().0;
+
     let lead_past_tip = |segs: &[crate::stroke::CubicBezierSegment]| -> f64 {
         segs.last()
             .map(|s| (s.p3.x - committed_tip_x).max(0.0))
             .unwrap_or(0.0)
     };
+
+    // 1. Default live head renders strictly the unsealed provisional spline tail:
+    //    NEVER overshoots past committed tip or raw cursor (eliminates jelly spear & raw-bridge jitter!).
+    let default_head = pipe.build_predicted_head_at(last_t);
+    assert!(
+        !default_head.is_empty(),
+        "Active stroke should still expose its unsealed provisional tail segment"
+    );
+    assert!(
+        lead_past_tip(&default_head) <= 1e-6,
+        "Default live head must NEVER shoot past committed tip, got {:.2}px",
+        lead_past_tip(&default_head)
+    );
+    assert!(
+        default_head.last().unwrap().p3.x <= raw_tip_x + 1e-6,
+        "Default live head must NEVER overshoot raw cursor"
+    );
+
+    // 2. Explicit opt-in speculative config still honors dwell decay cleanly
+    let opt_in = PredictionConfig {
+        lookahead_ms: 12.0,
+        max_lookahead_screen_px: 28.0,
+        max_catchup_screen_px: 64.0,
+    };
+    let pred_fresh =
+        build_predicted_segments_at(pipe.spline(), pipe.stabilizer(), 1.0, last_t, opt_in);
+    let pred_stale =
+        build_predicted_segments_at(pipe.spline(), pipe.stabilizer(), 1.0, last_t + 80.0, opt_in);
     let fresh_lead = lead_past_tip(&pred_fresh);
     let stale_lead = lead_past_tip(&pred_stale);
     assert!(
         fresh_lead > 10.0,
-        "Fresh prediction should lead beyond committed tip, got {fresh_lead:.2}"
+        "Opt-in speculative prediction should lead beyond committed tip, got {fresh_lead:.2}"
     );
     assert!(
         stale_lead < 1.0,
-        "Stationary dwell (80ms) must decay speculative prediction lead to ~0: fresh={fresh_lead:.2}, stale={stale_lead:.2}"
+        "Stationary dwell (80ms) must decay opt-in prediction lead to ~0: fresh={fresh_lead:.2}, stale={stale_lead:.2}"
     );
 }
 
@@ -1570,5 +1607,239 @@ fn wave1_telemetry_no_leak_and_hybrid_accum_no_windup() {
     assert!(
         slow_hybrid <= 1,
         "Slow 3px step after fast BristleHybrid stroke must NOT dump backlog stamps! got {slow_hybrid}"
+    );
+}
+
+#[test]
+fn brush_feel_no_overshoot_or_jelly_head_during_live_stroke() {
+    // At stab=0, stab=10 (G-Pen default), and stab=25, live head geometry must NEVER extend past
+    // either the committed stabilized tip or the raw cursor position.
+    for stab in [0.0f32, 10.0, 25.0] {
+        let mut pipe = NativeStrokePipeline::new();
+        pipe.begin(50.0, 100.0, 0.8, 0.0, 0.0, 0.0, 0.0, false, None, gpen_cfg(stab));
+        for i in 1..=25 {
+            let t = i as f64 * DT;
+            let raw_x = 50.0 + i as f64 * 10.0;
+            let raw_y = 100.0 + (i as f64 * 0.25).sin() * 20.0;
+            pipe.push_move(raw_x, raw_y, 0.8, 0.0, 0.0, 0.0, t, false);
+            let head = pipe.build_predicted_head_at(t);
+            let committed_last = pipe.committed_points().last().unwrap();
+            if let Some(last_seg) = head.last() {
+                assert!(
+                    (last_seg.p3.x - committed_last.x).hypot(last_seg.p3.y - committed_last.y) < 1e-6,
+                    "Live head must end strictly on committed tip (stab={stab}): head=({:.2},{:.2}) vs tip=({:.2},{:.2})",
+                    last_seg.p3.x,
+                    last_seg.p3.y,
+                    committed_last.x,
+                    committed_last.y
+                );
+                assert!(
+                    last_seg.p3.x <= raw_x + 1e-6,
+                    "Live head must never shoot past raw cursor X (stab={stab}): {:.2} > {:.2}",
+                    last_seg.p3.x,
+                    raw_x
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn brush_feel_zero_inertial_slip_on_sharp_turn_and_reversal() {
+    // 1. 90-degree turn with sharp_corners=false: single-stage tracker must IMMEDIATELY steer
+    //    into +Y on the very first downward step (zero 3-stage horizontal slide-out!).
+    let mut stab = InputStabilizer::new(StabilizerConfig {
+        stabilization: 15.0,
+        sharp_corners: false,
+        zoom: 1.0,
+        pressure_smoothing: 0.35,
+    });
+    let mut t = 0.0;
+    for i in 0..30 {
+        stab.process(100.0 + i as f64 * 4.0, 100.0, 0.7, 0.0, 0.0, 0.0, t);
+        t += DT;
+    }
+    let corner_x = 100.0 + 29.0 * 4.0;
+    let before = stab.last_output();
+    let s_turn = stab.process(corner_x, 104.0, 0.7, 0.0, 0.0, 0.0, t);
+    let dx = s_turn.x - before.0;
+    let dy = s_turn.y - before.1;
+    let lag_x = corner_x - before.0;
+    // Direction vector (dx, dy) must point directly toward (corner_x, 104.0) from `before`
+    let expected_slope = 4.0 / lag_x.max(1e-6);
+    let actual_slope = dy / dx.max(1e-6);
+    assert!(
+        dy > 0.3 && (actual_slope - expected_slope).abs() < 0.05,
+        "Turn step must steer straight toward pen (zero inertia): dy={dy:.3}, actual_slope={actual_slope:.3} vs expected={expected_slope:.3}"
+    );
+
+    // 2. 180-degree reversal: once cursor moves left of the stabilized tip, the tip must NEVER
+    //    keep sliding right away from the cursor (the classic 3-stage cascade jelly bug!).
+    let mut rev = InputStabilizer::new(StabilizerConfig {
+        stabilization: 20.0,
+        sharp_corners: false,
+        zoom: 1.0,
+        pressure_smoothing: 0.35,
+    });
+    let mut tr = 0.0;
+    for i in 0..30 {
+        rev.process(100.0 + i as f64 * 5.0, 100.0, 0.7, 0.0, 0.0, 0.0, tr);
+        tr += DT;
+    }
+    let peak_x = 100.0 + 29.0 * 5.0;
+    let mut prev_x = rev.last_output().0;
+    for k in 1..=20 {
+        let cur_raw_x = peak_x - k as f64 * 5.0;
+        let s = rev.process(cur_raw_x, 100.0, 0.7, 0.0, 0.0, 0.0, tr);
+        if cur_raw_x < prev_x {
+            assert!(
+                s.x <= prev_x + 1e-9,
+                "Stabilizer slid RIGHT (+X) away from reversing cursor at step {k}: prev={prev_x:.2} -> now={:.2} while cursor={cur_raw_x:.2}",
+                s.x
+            );
+        }
+        prev_x = s.x;
+        tr += DT;
+    }
+}
+
+#[test]
+fn brush_feel_no_gain_pumping_on_quantized_slow_stroke() {
+    // 1. Alternating quantized 0px / 1px steps (typical slow integer mouse/tablet packets at 240Hz):
+    //    must hold rock-steady spatial lag with ZERO `k_time` pumping on 0px packets and ZERO overshoot.
+    let mut stab = InputStabilizer::new(StabilizerConfig {
+        stabilization: 10.0,
+        sharp_corners: false,
+        zoom: 1.0,
+        pressure_smoothing: 0.35,
+    });
+    let mut raw_x = 100.0;
+    let mut prev_out_x = 100.0;
+    let mut min_lag = f64::INFINITY;
+    let mut max_lag = 0.0f64;
+    let mut max_zero_pkt_drift = 0.0f64;
+    let mut t = 0.0;
+    stab.process(raw_x, 100.0, 0.7, 0.0, 0.0, 0.0, t);
+    for i in 1..=160 {
+        t += DT;
+        let moved_raw = i % 2 == 1;
+        if moved_raw {
+            raw_x += 1.0;
+        }
+        let s = stab.process(raw_x, 100.0, 0.7, 0.0, 0.0, 0.0, t);
+        let dx = s.x - prev_out_x;
+        assert!(dx >= -1e-9, "Slow stroke moved backward: dx={dx}");
+        assert!(s.x <= raw_x + 1e-9, "Slow stroke overshot raw cursor");
+        if i > 60 {
+            let lag = raw_x - s.x;
+            min_lag = min_lag.min(lag);
+            max_lag = max_lag.max(lag);
+            if !moved_raw {
+                max_zero_pkt_drift = max_zero_pkt_drift.max(dx.abs());
+            }
+        }
+        prev_out_x = s.x;
+    }
+    assert!(
+        max_zero_pkt_drift < 1e-6,
+        "0px packets during slow stroke must not trigger k_time pumping drift, got {max_zero_pkt_drift:.4}px"
+    );
+    assert!(
+        max_lag - min_lag < 0.05,
+        "Quantized slow stroke lag must stay steady without pumping: min={min_lag:.3}, max={max_lag:.3}"
+    );
+
+    // 2. Integer 45-degree mouse staircase (+1 X on odd, +1 Y on even) glides smoothly along y == x
+    let mut stair = InputStabilizer::new(StabilizerConfig {
+        stabilization: 10.0,
+        sharp_corners: false,
+        zoom: 1.0,
+        pressure_smoothing: 0.35,
+    });
+    let mut sx = 100.0;
+    let mut sy = 100.0;
+    let mut max_perp = 0.0f64;
+    let mut ts = 0.0;
+    stair.process(sx, sy, 0.7, 0.0, 0.0, 0.0, ts);
+    for i in 1..=120 {
+        ts += DT;
+        if i % 2 == 1 {
+            sx += 1.0;
+        } else {
+            sy += 1.0;
+        }
+        let s = stair.process(sx, sy, 0.7, 0.0, 0.0, 0.0, ts);
+        if i > 20 {
+            // Alternating (+1 X, +1 Y) staircase has mean centerline y = x - 0.5
+            let perp = ((s.x - s.y) - 0.5).abs() / std::f64::consts::SQRT_2;
+            max_perp = max_perp.max(perp);
+        }
+    }
+    assert!(
+        max_perp < 0.10,
+        "45-degree quantized staircase should smooth cleanly around centerline, got max_perp={max_perp:.3}px"
+    );
+}
+
+#[test]
+fn brush_feel_zero_stab_filters_coil_noise_without_dropping_slow_500hz_strokes() {
+    // 1. Sub-pixel electromagnetic coil noise (±0.15 px) at stab=0, zoom=1.0 must NOT emit
+    //    zig-zag micro-knots into the spline.
+    let mut noise_pipe = NativeStrokePipeline::new();
+    noise_pipe.begin(200.0, 200.0, 0.6, 0.0, 0.0, 0.0, 0.0, false, None, gpen_cfg(0.0));
+    for i in 1..=40 {
+        let jitter = if i % 2 == 0 { 0.15 } else { -0.15 };
+        noise_pipe.push_move(200.0 + jitter, 200.0 - jitter, 0.6, 0.0, 0.0, 0.0, i as f64 * 2.0, false);
+    }
+    assert_eq!(
+        noise_pipe.committed_points().len(),
+        1,
+        "Sub-pixel ±0.15px coil noise at stab=0 must not spawn micro-knots"
+    );
+
+    // 2. Very slow 500 Hz stroke (0.04 px/packet for 200 packets = 8.0 px total) at stab=0
+    //    must accumulate cleanly from `last_out` and emit continuous knots (never drop!).
+    let mut slow_pipe = NativeStrokePipeline::new();
+    slow_pipe.begin(100.0, 100.0, 0.6, 0.0, 0.0, 0.0, 0.0, false, None, gpen_cfg(0.0));
+    for i in 1..=200 {
+        slow_pipe.push_move(100.0 + i as f64 * 0.04, 100.0, 0.6, 0.0, 0.0, 0.0, i as f64 * 2.0, false);
+    }
+    assert!(
+        slow_pipe.committed_points().len() >= 15,
+        "Ultra-slow 500Hz stroke at stab=0 must not drop samples, got {} knots",
+        slow_pipe.committed_points().len()
+    );
+    let last_x = slow_pipe.committed_points().last().unwrap().x;
+    assert!(
+        last_x >= 107.5,
+        "Ultra-slow 500Hz stroke must track smoothly to x>=107.5, got {last_x:.2}"
+    );
+}
+
+#[test]
+fn brush_feel_normal_speed_lift_never_slides_past_pen_up() {
+    // Ordinary drawing speed (0.8 px/ms, previously above the old 0.55 px/ms flick threshold)
+    // must stop cleanly at the exact pen-up coordinate without sliding further than intended.
+    let mut trace = Vec::new();
+    for i in 0..=40 {
+        let t = i as f64 * DT;
+        trace.push((100.0 + 0.8 * t, 200.0, 0.65f32, t));
+    }
+    let lift_x = trace.last().unwrap().0;
+    let pts = run_trace(&trace, gpen_cfg(10.0));
+    let end_x = pts.last().unwrap().x;
+    assert!(
+        (end_x - lift_x).abs() < 0.1,
+        "Normal 0.8px/ms stroke slid past pen-up! end_x={end_x:.2} vs lift_x={lift_x:.2}"
+    );
+
+    // Genuine brisk flick (3.0 px/ms) with enable_flick_taper still tapers cleanly, capped <= 24.5px.
+    let flick_trace = fast_flick_trace();
+    let flick_lift_x = flick_trace.last().unwrap().0;
+    let flick_pts = run_trace(&flick_trace, gpen_cfg(10.0));
+    let flick_ext = flick_pts.last().unwrap().x - flick_lift_x;
+    assert!(
+        flick_ext > 2.0 && flick_ext <= 24.5,
+        "Fast 3.0px/ms flick tail should stay crisp and tightly capped (<=24.5px), got {flick_ext:.2}px"
     );
 }

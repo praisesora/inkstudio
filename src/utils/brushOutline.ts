@@ -90,6 +90,9 @@ interface TipMask {
   gridH: number;
 }
 
+let sharedOutlineCanvas: HTMLCanvasElement | null = null;
+let sharedOutlineCtx: CanvasRenderingContext2D | null = null;
+
 /**
  * Rasterizes a brush tip onto a small grid and thresholds it exactly like the on-canvas outline,
  * so the DOM outline and the native GPU cursor silhouette always agree.
@@ -106,11 +109,22 @@ function rasterizeTipMask(image: HTMLImageElement, maxGrid: number): TipMask | n
   const gridH = Math.max(8, Math.round(h * scale));
 
   if (typeof document === 'undefined') return null;
-  const canvas = document.createElement('canvas');
-  canvas.width = gridW;
-  canvas.height = gridH;
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!sharedOutlineCanvas || sharedOutlineCanvas.ownerDocument !== document) {
+    sharedOutlineCanvas = document.createElement('canvas');
+    sharedOutlineCtx =
+      typeof sharedOutlineCanvas.getContext === 'function'
+        ? sharedOutlineCanvas.getContext('2d', { willReadFrequently: true })
+        : null;
+  }
+  const canvas = sharedOutlineCanvas;
+  const ctx = sharedOutlineCtx;
   if (!ctx) return null;
+  if (canvas.width !== gridW || canvas.height !== gridH) {
+    canvas.width = gridW;
+    canvas.height = gridH;
+  } else {
+    ctx.clearRect(0, 0, gridW, gridH);
+  }
 
   ctx.drawImage(image, 0, 0, gridW, gridH);
   const data = ctx.getImageData(0, 0, gridW, gridH).data;
@@ -191,10 +205,10 @@ function hashString(input: string): string {
   return `${h.toString(16)}_${input.length}`;
 }
 
-const EDT_INF = 1e20;
+const EDT_INF = 1e12;
 
-/** Felzenszwalb–Huttenlocher 1D squared distance transform (in place via scratch buffers). */
-function edt1d(f: Float64Array, n: number, d: Float64Array, v: Int32Array, z: Float64Array): void {
+/** Felzenszwalb–Huttenlocher 1D squared distance transform (in place via Float32 scratch buffers). */
+function edt1d(f: Float32Array, n: number, d: Float32Array, v: Int32Array, z: Float32Array): void {
   let k = 0;
   v[0] = 0;
   z[0] = -EDT_INF;
@@ -219,14 +233,14 @@ function edt1d(f: Float64Array, n: number, d: Float64Array, v: Int32Array, z: Fl
 }
 
 /** Euclidean distance (in texels) from every cell to the nearest cell where `feature` is 1. */
-function distanceToFeature(feature: Uint8Array, w: number, h: number): Float64Array {
-  const grid = new Float64Array(w * h);
+function distanceToFeature(feature: Uint8Array, w: number, h: number): Float32Array {
+  const grid = new Float32Array(w * h);
   for (let i = 0; i < grid.length; i++) grid[i] = feature[i] ? 0 : EDT_INF;
   const n = Math.max(w, h);
-  const f = new Float64Array(n);
-  const d = new Float64Array(n);
+  const f = new Float32Array(n);
+  const d = new Float32Array(n);
   const v = new Int32Array(n);
-  const z = new Float64Array(n + 1);
+  const z = new Float32Array(n + 1);
   for (let x = 0; x < w; x++) {
     for (let y = 0; y < h; y++) f[y] = grid[y * w + x];
     edt1d(f, h, d, v, z);
@@ -337,69 +351,24 @@ export function getBrushTipOutline(image: HTMLImageElement): TipOutline | null {
     return outlineCache.get(cacheKey)!;
   }
 
-  // Downsample to max 160px grid to guarantee sub-millisecond execution while preserving fine bristle details
-  const maxDim = Math.max(w, h);
-  const scale = maxDim > 160 ? 160 / maxDim : 1;
-  const gridW = Math.max(8, Math.round(w * scale));
-  const gridH = Math.max(8, Math.round(h * scale));
-
-  const canvas = document.createElement('canvas');
-  canvas.width = gridW;
-  canvas.height = gridH;
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  if (!ctx) return null;
-
-  ctx.drawImage(image, 0, 0, gridW, gridH);
-  const imgData = ctx.getImageData(0, 0, gridW, gridH);
-  const data = imgData.data;
-
-  // Check transparency vs opaque black-on-white
-  let hasAlpha = false;
-  let maxAlpha = 0;
-  for (let i = 0; i < data.length; i += 4) {
-    const a = data[i + 3];
-    if (a < 240) hasAlpha = true;
-    if (a > maxAlpha) maxAlpha = a;
-  }
-
-  const alphaGrid = new Uint8Array(gridW * gridH);
-  if (!hasAlpha) {
-    let maxLumAlpha = 0;
-    for (let i = 0, p = 0; i < data.length; i += 4, p++) {
-      const lum = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
-      const a = Math.max(0, Math.min(255, Math.round(255 - lum)));
-      alphaGrid[p] = a;
-      if (a > maxLumAlpha) maxLumAlpha = a;
-    }
-    maxAlpha = maxLumAlpha;
-  } else {
-    for (let i = 3, p = 0; i < data.length; i += 4, p++) {
-      alphaGrid[p] = data[i];
-    }
-  }
-
-  if (maxAlpha < 10) return null;
-
-  // Adaptive thresholding: captures faint bristle marks while ignoring low noise
-  const threshold = Math.min(maxAlpha, Math.max(16, Math.round(maxAlpha * 0.15)));
+  // Downsample to max 160px grid via shared rasterizeTipMask helper
+  const tip = rasterizeTipMask(image, 160);
+  if (!tip) return null;
+  const { mask: tipMask, gridW, gridH } = tip;
 
   const padW = gridW + 2;
   const padH = gridH + 2;
   const grid = new Uint8Array(padW * padH);
 
-  let opaqueCount = 0;
   for (let y = 0; y < gridH; y++) {
     const rowOffset = (y + 1) * padW + 1;
     const imgOffset = y * gridW;
     for (let x = 0; x < gridW; x++) {
-      if (alphaGrid[imgOffset + x] >= threshold) {
+      if (tipMask[imgOffset + x]) {
         grid[rowOffset + x] = 1;
-        opaqueCount++;
       }
     }
   }
-
-  if (opaqueCount === 0) return null;
 
   // Marching Squares contour segment generation
   const segments: [[number, number], [number, number]][] = [];

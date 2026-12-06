@@ -8,12 +8,28 @@ import {
 } from '../changelog';
 
 describe('changelog parser', () => {
-  it('parses bundled CHANGELOG.md including v2.0.0, v1.2.2, v1.2.1, v1.2.0, v1.1.0, v1.0.4, v1.0.3, v1.0.2, and v1.0.1 sections', () => {
+  it('parses bundled CHANGELOG.md including v2.0.1, v2.0.0, v1.2.2, v1.2.1, v1.2.0, v1.1.0, v1.0.4, v1.0.3, v1.0.2, and v1.0.1 sections', () => {
     const entries = getChangelogEntries();
-    expect(entries.length).toBeGreaterThanOrEqual(9);
+    expect(entries.length).toBeGreaterThanOrEqual(10);
 
     const latest = getChangelogForVersion();
-    expect(latest?.version).toBe('2.0.0');
+    expect(latest?.version).toBe('2.0.1');
+
+    const v201 = getChangelogForVersion('2.0.1');
+    expect(v201).toBeDefined();
+    expect(v201?.version).toBe('2.0.1');
+    expect(v201?.sections.map((s) => s.title)).toEqual([
+      'New',
+      'Improvements',
+      'Bug Fixes',
+    ]);
+    expect(v201?.sections[0].items).toContain(
+      'Added frame counts (`1f`, `2f`, `3f`, etc.) right on every drawing/cel in the Animation Timeline'
+    );
+    expect(v201?.sections[1].items).toContain('Smaller desktop app install size');
+    expect(v201?.sections[2].items).toContain(
+      'Fixed opening one popup or dialog sometimes closing or hiding another open dialog'
+    );
 
     const v200 = getChangelogForVersion('2.0.0');
     expect(v200).toBeDefined();

@@ -62,23 +62,36 @@ fn encode_jpeg_rgba8(width: u32, height: u32, rgba: &[u8], quality: f32) -> Resu
     }
 
     // Flatten alpha onto white and pack into 24-bit BGR with 4-byte aligned stride
-    let stride = ((width as usize) * 3 + 3) & !3;
-    let mut bgr = vec![0u8; stride * (height as usize)];
-    for y in 0..(height as usize) {
-        let src_row = &rgba[y * (width as usize) * 4..(y + 1) * (width as usize) * 4];
-        let dst_row = &mut bgr[y * stride..y * stride + (width as usize) * 3];
-        for x in 0..(width as usize) {
-            let si = x * 4;
-            let di = x * 3;
-            let a = src_row[si + 3] as u32;
-            let inv_a = 255 - a;
-            let r = ((src_row[si] as u32 * a + 255 * inv_a + 127) / 255) as u8;
-            let g = ((src_row[si + 1] as u32 * a + 255 * inv_a + 127) / 255) as u8;
-            let b = ((src_row[si + 2] as u32 * a + 255 * inv_a + 127) / 255) as u8;
-            dst_row[di] = b;
-            dst_row[di + 1] = g;
-            dst_row[di + 2] = r;
+    let w_usize = width as usize;
+    let h_usize = height as usize;
+    let stride = (w_usize * 3 + 3) & !3;
+    let mut bgr = vec![0u8; stride * h_usize];
+    let convert_row = |(y, dst_full_row): (usize, &mut [u8])| {
+        let src_row = &rgba[y * w_usize * 4..(y + 1) * w_usize * 4];
+        let dst_row = &mut dst_full_row[..w_usize * 3];
+        for (src_px, dst_px) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(3)) {
+            let a = src_px[3] as u32;
+            if a == 255 {
+                dst_px[0] = src_px[2];
+                dst_px[1] = src_px[1];
+                dst_px[2] = src_px[0];
+            } else if a == 0 {
+                dst_px[0] = 255;
+                dst_px[1] = 255;
+                dst_px[2] = 255;
+            } else {
+                let inv_a = 255 - a;
+                dst_px[0] = ((src_px[2] as u32 * a + 255 * inv_a + 127) / 255) as u8;
+                dst_px[1] = ((src_px[1] as u32 * a + 255 * inv_a + 127) / 255) as u8;
+                dst_px[2] = ((src_px[0] as u32 * a + 255 * inv_a + 127) / 255) as u8;
+            }
         }
+    };
+    if w_usize * h_usize >= 65_536 {
+        use rayon::prelude::*;
+        bgr.par_chunks_mut(stride).enumerate().for_each(convert_row);
+    } else {
+        bgr.chunks_mut(stride).enumerate().for_each(convert_row);
     }
 
     unsafe {

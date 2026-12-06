@@ -1,16 +1,48 @@
-import { defineConfig } from "vite";
+import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
-// @ts-expect-error type error without @types/node package
 import process from "node:process";
 // @ts-expect-error type error without @types/node package
 import { fileURLToPath } from "node:url";
 
 const host = process.env.TAURI_DEV_HOST;
 
+// Prevent WebView2's disk cache from serving stale/corrupted 304 Not Modified entries
+// for dev HTML or source modules (e.g. after a hard process kill during `tauri dev`).
+function noCacheDevAssets(): Plugin {
+  return {
+    name: "ink-studio-no-cache-dev-assets",
+    configureServer(server) {
+      server.middlewares.use((req, res, next) => {
+        const urlPath = (req.url ?? "").split("?")[0];
+        if (
+          urlPath === "/" ||
+          urlPath.endsWith(".html") ||
+          urlPath.startsWith("/src/") ||
+          urlPath.startsWith("/@")
+        ) {
+          delete req.headers["if-none-match"];
+          delete req.headers["if-modified-since"];
+          const origSetHeader = res.setHeader.bind(res);
+          res.setHeader = ((name: string, value: number | string | readonly string[]) => {
+            const lower = name.toLowerCase();
+            if (lower === "etag") return res;
+            if (lower === "cache-control") {
+              return origSetHeader(name, "no-store");
+            }
+            return origSetHeader(name, value);
+          }) as typeof res.setHeader;
+          origSetHeader("Cache-Control", "no-store");
+        }
+        next();
+      });
+    },
+  };
+}
+
 // https://vite.dev/config/
 export default defineConfig(() => ({
-  plugins: [react(), tailwindcss()],
+  plugins: [noCacheDevAssets(), react(), tailwindcss()],
 
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //

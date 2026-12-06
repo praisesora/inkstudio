@@ -11,8 +11,80 @@ use crate::tiles::{
 use bytemuck::{Pod, Zeroable};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::num::NonZeroU64;
+
+/// Fast non-cryptographic multiply-rotate hasher for internal integer-keyed tile/slot lookup maps
+/// on 120–240 Hz compositing hot paths (replaces SipHash-1-3 with ~4x faster hash lookups).
+#[derive(Default)]
+pub(crate) struct FxHasher {
+    hash: u64,
+}
+
+impl FxHasher {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+
+    #[inline]
+    fn add_word(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(Self::K);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            self.add_word(u64::from_ne_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]));
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            self.add_word(u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64);
+            bytes = &bytes[4..];
+        }
+        if bytes.len() >= 2 {
+            self.add_word(u16::from_ne_bytes([bytes[0], bytes[1]]) as u64);
+            bytes = &bytes[2..];
+        }
+        if let Some(&b) = bytes.first() {
+            self.add_word(b as u64);
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.add_word(i as u64);
+    }
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.add_word(i as u64);
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add_word(i as u64);
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add_word(i);
+    }
+    #[inline]
+    fn write_i32(&mut self, i: i32) {
+        self.add_word(i as u32 as u64);
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add_word(i as u64);
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+}
+
+pub(crate) type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 const MIPMAP_UNIFORM_STRIDE: u64 = 256;
 static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(1);
@@ -28,12 +100,29 @@ struct MipmapParams {
     // Atlas slice indices for the 4 child quadrants (TL, TR, BL, BR).
     // Negative value (< 0) indicates an unallocated/transparent quadrant.
     child_slots: vec4<i32>,
-    _pad: vec4<u32>,
+    // Optional pre-downsample monochrome binarization for LOD 0 -> LOD 1:
+    //   [mono_enabled (0/1), threshold_u8 (0..255), 0, 0]
+    mono_flags: vec4<u32>,
 };
 
 @group(0) @binding(0) var<uniform> params: MipmapParams;
 @group(0) @binding(1) var atlas_src: texture_2d_array<f32>;
 @group(0) @binding(2) var dst_tile: texture_storage_2d<rgba16float, write>;
+
+fn maybe_binarize_mono(c: vec4<f32>) -> vec4<f32> {
+    if (params.mono_flags.x == 0u) {
+        return c;
+    }
+    if (c.a < 0.5) {
+        return vec4<f32>(0.0);
+    }
+    let lum = dot(c.rgb, vec3<f32>(0.299, 0.587, 0.114));
+    let thresh = f32(params.mono_flags.y) / 255.0;
+    if (lum < thresh) {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+    return vec4<f32>(1.0, 1.0, 1.0, 1.0);
+}
 
 @compute @workgroup_size(16, 16, 1)
 fn cs_downsample(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -61,10 +150,10 @@ fn cs_downsample(@builtin(global_invocation_id) gid: vec3<u32>) {
     let local_x = i32((gid.x & 127u) << 1u);
     let local_y = i32((gid.y & 127u) << 1u);
 
-    let p00 = textureLoad(atlas_src, vec2<i32>(local_x,     local_y),     child_slot, 0);
-    let p10 = textureLoad(atlas_src, vec2<i32>(local_x + 1, local_y),     child_slot, 0);
-    let p01 = textureLoad(atlas_src, vec2<i32>(local_x,     local_y + 1), child_slot, 0);
-    let p11 = textureLoad(atlas_src, vec2<i32>(local_x + 1, local_y + 1), child_slot, 0);
+    let p00 = maybe_binarize_mono(textureLoad(atlas_src, vec2<i32>(local_x,     local_y),     child_slot, 0));
+    let p10 = maybe_binarize_mono(textureLoad(atlas_src, vec2<i32>(local_x + 1, local_y),     child_slot, 0));
+    let p01 = maybe_binarize_mono(textureLoad(atlas_src, vec2<i32>(local_x,     local_y + 1), child_slot, 0));
+    let p11 = maybe_binarize_mono(textureLoad(atlas_src, vec2<i32>(local_x + 1, local_y + 1), child_slot, 0));
 
     // Alpha-weighted (premultiplied) box filter prevents dark halos around anti-aliased ink
     let a0 = p00.a;
@@ -89,7 +178,7 @@ fn cs_downsample(@builtin(global_invocation_id) gid: vec3<u32>) {
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct MipmapUniforms {
     child_slots: [i32; 4],
-    _pad: [u32; 4],
+    mono_flags: [u32; 4],
 }
 
 /// Compact `Copy` key identifying a single GPU-resident tile slice inside the L1 VRAM atlas.
@@ -239,7 +328,7 @@ struct ImpastoGpuAtlas {
     slots: Vec<SlotRecord>,
     free_slots: Vec<u32>,
     clock_hand: usize,
-    key_to_slot: HashMap<GpuTileKey, u32>,
+    key_to_slot: FxHashMap<GpuTileKey, u32>,
 }
 
 /// Job descriptor for batched GPU compute mipmap generation (`generate_mipmap_batch`).
@@ -266,7 +355,7 @@ pub struct GpuTilePool {
     mipmap_uniform_cap: usize,
     mipmap_uniform_staging: Vec<u8>,
     mipmap_bind_group: wgpu::BindGroup,
-    mipmap_pipeline: wgpu::ComputePipeline,
+    mipmap_pipeline: Arc<OnceLock<wgpu::ComputePipeline>>,
 
     // Compact R8Unorm 2D array pool for non-destructive 8-bit layer mask tiles (64 KB/slot)
     mask_atlas_texture: wgpu::Texture,
@@ -275,7 +364,7 @@ pub struct GpuTilePool {
     mask_slots: Vec<SlotRecord>,
     mask_free_slots: Vec<u32>,
     mask_clock_hand: usize,
-    mask_key_to_slot: HashMap<GpuTileKey, u32>,
+    mask_key_to_slot: FxHashMap<GpuTileKey, u32>,
 
     // Lazily-allocated R16Float 2D array pool for persistent 3D impasto heightfield tiles (128 KB/slot)
     impasto_atlas: Option<ImpastoGpuAtlas>,
@@ -299,8 +388,8 @@ pub struct GpuTilePool {
     slots: Vec<SlotRecord>,
     free_slots: Vec<u32>,
     clock_hand: usize,
-    key_to_slot: HashMap<GpuTileKey, u32>,
-    solid_color_to_slot: HashMap<[u16; 4], u32>,
+    key_to_slot: FxHashMap<GpuTileKey, u32>,
+    solid_color_to_slot: FxHashMap<[u16; 4], u32>,
     pinned_slots_count: u32,
     in_flight_gen: u64,
     next_in_flight_gen: u64,
@@ -403,23 +492,7 @@ impl GpuTilePool {
             &mipmap_scratch_view,
         );
 
-        let mipmap_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("ink-mipmap-compute-shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(MIPMAP_COMPUTE_WGSL)),
-        });
-        let mipmap_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("ink-mipmap-pl"),
-            bind_group_layouts: &[Some(&mipmap_bgl)],
-            immediate_size: 0,
-        });
-        let mipmap_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("ink-mipmap-compute-pipeline"),
-            layout: Some(&mipmap_pl),
-            module: &mipmap_shader,
-            entry_point: Some("cs_downsample"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        let mipmap_pipeline = Arc::new(OnceLock::new());
 
         let slots = (0..capacity).map(|_| SlotRecord::empty()).collect();
         let free_slots: Vec<u32> = (0..capacity).rev().collect();
@@ -449,7 +522,10 @@ impl GpuTilePool {
             mask_slots,
             mask_free_slots,
             mask_clock_hand: 0,
-            mask_key_to_slot: HashMap::with_capacity(mask_capacity as usize),
+            mask_key_to_slot: FxHashMap::with_capacity_and_hasher(
+                mask_capacity as usize,
+                Default::default(),
+            ),
             impasto_atlas: None,
             impasto_atlas_id: 0,
             impasto_desired_capacity,
@@ -466,8 +542,11 @@ impl GpuTilePool {
             slots,
             free_slots,
             clock_hand: 0,
-            key_to_slot: HashMap::with_capacity(capacity as usize),
-            solid_color_to_slot: HashMap::with_capacity(8),
+            key_to_slot: FxHashMap::with_capacity_and_hasher(
+                capacity as usize,
+                Default::default(),
+            ),
+            solid_color_to_slot: FxHashMap::with_capacity_and_hasher(8, Default::default()),
             pinned_slots_count: 0,
             in_flight_gen: 0,
             next_in_flight_gen: 1,
@@ -479,6 +558,54 @@ impl GpuTilePool {
             mipmaps_generated: 0,
             mipmap_submits: 0,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_shared_mipmap(
+        mut self,
+        device: &wgpu::Device,
+        bgl: wgpu::BindGroupLayout,
+        pipeline: Arc<OnceLock<wgpu::ComputePipeline>>,
+    ) -> Self {
+        self.mipmap_bgl = bgl;
+        self.mipmap_bind_group = Self::create_mipmap_bind_group(
+            device,
+            &self.mipmap_bgl,
+            &self.mipmap_uniform_buf,
+            &self.atlas_array_view,
+            &self.mipmap_scratch_view,
+        );
+        self.mipmap_pipeline = pipeline;
+        self
+    }
+
+    pub(crate) fn mipmap_prewarm_handles(
+        &self,
+    ) -> (wgpu::BindGroupLayout, Arc<OnceLock<wgpu::ComputePipeline>>) {
+        (self.mipmap_bgl.clone(), Arc::clone(&self.mipmap_pipeline))
+    }
+
+    pub(crate) fn compile_mipmap_pipeline(
+        device: &wgpu::Device,
+        mipmap_bgl: &wgpu::BindGroupLayout,
+    ) -> wgpu::ComputePipeline {
+        let mipmap_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ink-mipmap-compute-shader"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(MIPMAP_COMPUTE_WGSL)),
+        });
+        let mipmap_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ink-mipmap-pl"),
+            bind_group_layouts: &[Some(mipmap_bgl)],
+            immediate_size: 0,
+        });
+        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("ink-mipmap-compute-pipeline"),
+            layout: Some(&mipmap_pl),
+            module: &mipmap_shader,
+            entry_point: Some("cs_downsample"),
+            compilation_options: Default::default(),
+            cache: None,
+        })
     }
 
     fn create_mipmap_bind_group(
@@ -670,7 +797,10 @@ impl GpuTilePool {
             slots,
             free_slots,
             clock_hand: 0,
-            key_to_slot: HashMap::with_capacity(capacity as usize),
+            key_to_slot: FxHashMap::with_capacity_and_hasher(
+                capacity as usize,
+                Default::default(),
+            ),
         }
     }
 
@@ -1830,6 +1960,10 @@ impl GpuTilePool {
             label: Some("ink-mipmap-batch-compute-encoder"),
         });
 
+        let mipmap_pipeline = self
+            .mipmap_pipeline
+            .get_or_init(|| Self::compile_mipmap_pipeline(device, &self.mipmap_bgl));
+
         for (i, &(_, dst_slot)) in dispatches.iter().enumerate() {
             let dyn_off = (i as u32) * (MIPMAP_UNIFORM_STRIDE as u32);
             {
@@ -1837,7 +1971,7 @@ impl GpuTilePool {
                     label: Some("ink-mipmap-compute-pass"),
                     timestamp_writes: None,
                 });
-                pass.set_pipeline(&self.mipmap_pipeline);
+                pass.set_pipeline(mipmap_pipeline);
                 pass.set_bind_group(0, &self.mipmap_bind_group, &[dyn_off]);
                 // 256 / 16 = 16 workgroups along X and Y
                 pass.dispatch_workgroups(16, 16, 1);
@@ -1920,7 +2054,7 @@ impl GpuTilePool {
                     job.child_slots[2].map(|s| s as i32).unwrap_or(-1),
                     job.child_slots[3].map(|s| s as i32).unwrap_or(-1),
                 ],
-                _pad: [0; 4],
+                mono_flags: [0; 4],
             };
             dispatches.push((uniforms, dst_slot));
         }
@@ -1946,16 +2080,46 @@ impl GpuTilePool {
         child_slots: [Option<u32>; 4],
         version: u64,
     ) -> u32 {
-        let slots = self.generate_mipmap_batch(
-            device,
-            queue,
-            &[MipmapBatchJob {
-                parent_key,
-                child_slots,
-                version,
-            }],
-        );
-        slots[0]
+        self.generate_mipmap_tile_with_mono(device, queue, parent_key, child_slots, version, None)
+    }
+
+    /// Monochrome-aware variant of [`Self::generate_mipmap_tile`] that binarizes LOD-0 child
+    /// texels at `threshold_u8` BEFORE 2×2 box downsampling when `parent_key.lod == 1`.
+    pub fn generate_mipmap_tile_with_mono(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        parent_key: GpuTileKey,
+        child_slots: [Option<u32>; 4],
+        version: u64,
+        mono_thresh: Option<u8>,
+    ) -> u32 {
+        let mut pins: Vec<u32> = Vec::with_capacity(5);
+        for s in child_slots.into_iter().flatten() {
+            self.pin_slot(s);
+            pins.push(s);
+        }
+        let dst_slot = self.acquire_slot_growable(device, queue, parent_key, version);
+        self.pin_slot(dst_slot);
+        pins.push(dst_slot);
+        let mono_flags = match (parent_key.lod, mono_thresh) {
+            (1, Some(t)) => [1, u32::from(t), 0, 0],
+            _ => [0; 4],
+        };
+        let uniforms = MipmapUniforms {
+            child_slots: [
+                child_slots[0].map(|s| s as i32).unwrap_or(-1),
+                child_slots[1].map(|s| s as i32).unwrap_or(-1),
+                child_slots[2].map(|s| s as i32).unwrap_or(-1),
+                child_slots[3].map(|s| s as i32).unwrap_or(-1),
+            ],
+            mono_flags,
+        };
+        self.submit_mipmap_jobs(device, queue, &[(uniforms, dst_slot)]);
+        for s in pins {
+            self.unpin_slot(s);
+        }
+        dst_slot
     }
 
     /// Reads back a `256×256` `Rgba16Float` atlas slice (524,288 bytes) from GPU VRAM into CPU memory.
@@ -2177,7 +2341,13 @@ impl GpuTilePool {
                         .get(&k.coord)
                         .is_some_and(|t| slots[slot as usize].version == t.version)
                 } else {
-                    let expected = compute_lod_tile_version(&layer.grid, k.lod, k.coord);
+                    let mono_thresh = layer_mono_mipmap_threshold(layer, doc.color_mode);
+                    let expected = compute_lod_tile_version_with_mono(
+                        &layer.grid,
+                        k.lod,
+                        k.coord,
+                        mono_thresh,
+                    );
                     expected != 0 && slots[slot as usize].version == expected
                 }
             } else {
@@ -2278,6 +2448,48 @@ impl GpuTilePool {
     }
 }
 
+/// Returns `Some(threshold_u8)` when `layer` evaluates in `ExpressionColor::Monochrome`
+/// (either explicitly on the layer or inherited from `doc_color_mode == CanvasColorMode::Monochrome`),
+/// so LOD 0 -> LOD 1 mipmap compute binarizes source pixels BEFORE area averaging.
+#[inline]
+pub fn layer_mono_mipmap_threshold(
+    layer: &crate::document::LayerNode,
+    doc_color_mode: crate::document::CanvasColorMode,
+) -> Option<u8> {
+    use crate::document::{CanvasColorMode, ExpressionColor};
+    let expr = layer.meta.expression_color.unwrap_or(match doc_color_mode {
+        CanvasColorMode::Monochrome => ExpressionColor::Monochrome,
+        CanvasColorMode::Grayscale => ExpressionColor::Gray,
+        CanvasColorMode::Color => ExpressionColor::Color,
+    });
+    if expr == ExpressionColor::Monochrome {
+        Some(layer.meta.mono_threshold.unwrap_or(128))
+    } else {
+        None
+    }
+}
+
+/// Binarizes a uniform `Rgba16Float` solid color into transparent `[0,0,0,0]`, solid black
+/// `[0,0,0,1]`, or solid white `[1,1,1,1]` matching `MIPMAP_COMPUTE_WGSL::maybe_binarize_mono`.
+#[inline]
+pub fn binarize_solid_rgba16f(rgba16f: [u16; 4], threshold_u8: u8) -> [u16; 4] {
+    let a = half::f16::from_bits(rgba16f[3]).to_f32();
+    if a < 0.5 {
+        return [0, 0, 0, 0];
+    }
+    let r = half::f16::from_bits(rgba16f[0]).to_f32();
+    let g = half::f16::from_bits(rgba16f[1]).to_f32();
+    let b = half::f16::from_bits(rgba16f[2]).to_f32();
+    let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+    let thresh = threshold_u8 as f32 / 255.0;
+    let one = half::f16::from_f32(1.0).to_bits();
+    if lum < thresh {
+        [0, 0, 0, one]
+    } else {
+        [one, one, one, one]
+    }
+}
+
 /// Returns `Some(rgba16f)` if every in-bounds LOD-0 tile covered by `(lod, coord)` within
 /// `[0..doc_w, 0..doc_h]` exists in `grid` and shares the exact same uniform `SolidColor`.
 ///
@@ -2289,6 +2501,19 @@ pub fn uniform_solid_color_for_lod_tile(
     coord: TileCoord,
     doc_w: u32,
     doc_h: u32,
+) -> Option<[u16; 4]> {
+    uniform_solid_color_for_lod_tile_with_mono(grid, lod, coord, doc_w, doc_h, None)
+}
+
+/// Monochrome-aware variant of [`uniform_solid_color_for_lod_tile`] that binarizes uniform
+/// solid tiles at `lod > 0` when `mono_thresh` is `Some(threshold_u8)`.
+pub fn uniform_solid_color_for_lod_tile_with_mono(
+    grid: &SparseLayerGrid,
+    lod: u8,
+    coord: TileCoord,
+    doc_w: u32,
+    doc_h: u32,
+    mono_thresh: Option<u8>,
 ) -> Option<[u16; 4]> {
     if lod == 0 {
         return grid.tiles.get(&coord).and_then(|t| t.solid_rgba16f());
@@ -2309,7 +2534,11 @@ pub fn uniform_solid_color_for_lod_tile(
     for ty in start_ty..end_ty {
         for tx in start_tx..end_tx {
             let tile = grid.tiles.get(&TileCoord::new(tx, ty))?;
-            let solid = tile.solid_rgba16f()?;
+            let raw_solid = tile.solid_rgba16f()?;
+            let solid = match mono_thresh {
+                Some(thresh) => binarize_solid_rgba16f(raw_solid, thresh),
+                None => raw_solid,
+            };
             match expected {
                 None => expected = Some(solid),
                 Some(prev) if prev == solid => {}
@@ -2327,19 +2556,56 @@ pub fn uniform_solid_color_for_lod_tile(
 /// Unmodified sibling subtrees retain the exact same version across localized strokes, so
 /// untouched LOD 1..3 tiles stay resident in VRAM with zero invalidation or recompute!
 pub fn compute_lod_tile_version(grid: &SparseLayerGrid, lod: u8, coord: TileCoord) -> u64 {
+    compute_lod_tile_version_with_mono(grid, lod, coord, None)
+}
+
+/// Monochrome-aware variant of [`compute_lod_tile_version`] that mixes `mono_thresh` into
+/// LOD `1..=3` versions so changing expression color or monochrome threshold automatically
+/// invalidates stale mipmap tiles without changing non-monochrome (`None`) version hashes.
+pub fn compute_lod_tile_version_with_mono(
+    grid: &SparseLayerGrid,
+    lod: u8,
+    coord: TileCoord,
+    mono_thresh: Option<u8>,
+) -> u64 {
     if lod == 0 {
         return grid.tiles.get(&coord).map(|t| t.version).unwrap_or(0);
     }
-    let c0 = compute_lod_tile_version(grid, lod - 1, TileCoord::new(coord.tx * 2, coord.ty * 2));
-    let c1 = compute_lod_tile_version(grid, lod - 1, TileCoord::new(coord.tx * 2 + 1, coord.ty * 2));
-    let c2 = compute_lod_tile_version(grid, lod - 1, TileCoord::new(coord.tx * 2, coord.ty * 2 + 1));
-    let c3 = compute_lod_tile_version(grid, lod - 1, TileCoord::new(coord.tx * 2 + 1, coord.ty * 2 + 1));
+    let c0 = compute_lod_tile_version_with_mono(
+        grid,
+        lod - 1,
+        TileCoord::new(coord.tx * 2, coord.ty * 2),
+        mono_thresh,
+    );
+    let c1 = compute_lod_tile_version_with_mono(
+        grid,
+        lod - 1,
+        TileCoord::new(coord.tx * 2 + 1, coord.ty * 2),
+        mono_thresh,
+    );
+    let c2 = compute_lod_tile_version_with_mono(
+        grid,
+        lod - 1,
+        TileCoord::new(coord.tx * 2, coord.ty * 2 + 1),
+        mono_thresh,
+    );
+    let c3 = compute_lod_tile_version_with_mono(
+        grid,
+        lod - 1,
+        TileCoord::new(coord.tx * 2 + 1, coord.ty * 2 + 1),
+        mono_thresh,
+    );
     if (c0 | c1 | c2 | c3) == 0 {
         return 0;
     }
     let mut h: u64 = 0xcbf29ce484222325 ^ (lod as u64);
     for v in [c0, c1, c2, c3] {
         h ^= v.wrapping_add(0x9e3779b97f4a7c15);
+        h = h.wrapping_mul(0x100000001b3);
+        h ^= h >> 31;
+    }
+    if let Some(thresh) = mono_thresh {
+        h ^= 0x4d4f_4e4f_0000_0100u64 | u64::from(thresh);
         h = h.wrapping_mul(0x100000001b3);
         h ^= h >> 31;
     }
@@ -2366,6 +2632,38 @@ pub fn ensure_grid_lod_tile_recursive(
     coord: TileCoord,
     scratch: Option<&dyn ScratchBackend>,
 ) -> Option<u32> {
+    ensure_grid_lod_tile_recursive_with_mono(
+        device,
+        queue,
+        tile_pool,
+        doc_id,
+        layer_id,
+        grid,
+        doc_w,
+        doc_h,
+        lod,
+        coord,
+        None,
+        scratch,
+    )
+}
+
+/// Monochrome-aware variant of [`ensure_grid_lod_tile_recursive`].
+#[allow(clippy::too_many_arguments)]
+pub fn ensure_grid_lod_tile_recursive_with_mono(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    tile_pool: &mut GpuTilePool,
+    doc_id: &str,
+    layer_id: &str,
+    grid: &SparseLayerGrid,
+    doc_w: u32,
+    doc_h: u32,
+    lod: u8,
+    coord: TileCoord,
+    mono_thresh: Option<u8>,
+    scratch: Option<&dyn ScratchBackend>,
+) -> Option<u32> {
     let doc_key = tile_pool.intern_doc(doc_id);
     let layer_key = tile_pool.intern_layer(layer_id);
     ensure_grid_lod_tile_recursive_interned(
@@ -2379,6 +2677,7 @@ pub fn ensure_grid_lod_tile_recursive(
         doc_h,
         lod,
         coord,
+        mono_thresh,
         scratch,
     )
 }
@@ -2395,6 +2694,7 @@ fn ensure_grid_lod_tile_recursive_interned(
     doc_h: u32,
     lod: u8,
     coord: TileCoord,
+    mono_thresh: Option<u8>,
     scratch: Option<&dyn ScratchBackend>,
 ) -> Option<u32> {
     if lod == 0 {
@@ -2417,12 +2717,14 @@ fn ensure_grid_lod_tile_recursive_interned(
         coord,
     };
 
-    if let Some(solid_16f) = uniform_solid_color_for_lod_tile(grid, lod, coord, doc_w, doc_h) {
+    if let Some(solid_16f) =
+        uniform_solid_color_for_lod_tile_with_mono(grid, lod, coord, doc_w, doc_h, mono_thresh)
+    {
         tile_pool.evict_key(&key);
         return Some(tile_pool.ensure_solid_color_slot_growable(device, queue, solid_16f));
     }
 
-    let expected_ver = compute_lod_tile_version(grid, lod, coord);
+    let expected_ver = compute_lod_tile_version_with_mono(grid, lod, coord, mono_thresh);
     if expected_ver == 0 {
         tile_pool.evict_key(&key);
         return None;
@@ -2451,6 +2753,7 @@ fn ensure_grid_lod_tile_recursive_interned(
             doc_h,
             lod - 1,
             *cc,
+            mono_thresh,
             scratch,
         ) {
             tile_pool.pin_slot(slot);
@@ -2459,12 +2762,13 @@ fn ensure_grid_lod_tile_recursive_interned(
     }
 
     let res = if child_slots.iter().any(|s| s.is_some()) {
-        Some(tile_pool.generate_mipmap_tile(
+        Some(tile_pool.generate_mipmap_tile_with_mono(
             device,
             queue,
             key,
             child_slots,
             expected_ver,
+            mono_thresh,
         ))
     } else {
         tile_pool.evict_key(&key);
@@ -2514,6 +2818,41 @@ pub fn regenerate_grid_lods_batched(
     evict_dirty_first: bool,
     scratch: Option<&dyn ScratchBackend>,
 ) {
+    regenerate_grid_lods_batched_with_mono(
+        device,
+        queue,
+        tile_pool,
+        doc_id,
+        layer_id,
+        grid,
+        doc_w,
+        doc_h,
+        dirty_lods,
+        evict_dirty_first,
+        None,
+        scratch,
+    );
+}
+
+/// Monochrome-aware variant of [`regenerate_grid_lods_batched`] that binarizes LOD-0 texels
+/// at `mono_thresh` BEFORE 2×2 box downsampling into LOD 1 so zoomed-out monochrome layers
+/// (including black+white ink and non-destructive Color/Gray layers in Monochrome expression)
+/// display smoothly area-averaged edges with zero post-filter thresholding pixelation.
+#[allow(clippy::too_many_arguments)]
+pub fn regenerate_grid_lods_batched_with_mono(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    tile_pool: &mut GpuTilePool,
+    doc_id: &str,
+    layer_id: &str,
+    grid: &SparseLayerGrid,
+    doc_w: u32,
+    doc_h: u32,
+    dirty_lods: &[Vec<TileCoord>; 3],
+    evict_dirty_first: bool,
+    mono_thresh: Option<u8>,
+    scratch: Option<&dyn ScratchBackend>,
+) {
     if dirty_lods[0].is_empty() && dirty_lods[1].is_empty() && dirty_lods[2].is_empty() {
         return;
     }
@@ -2558,14 +2897,20 @@ pub fn regenerate_grid_lods_batched(
                 lod,
                 coord,
             };
-            if let Some(solid_16f) = uniform_solid_color_for_lod_tile(grid, lod, coord, doc_w, doc_h)
-            {
+            if let Some(solid_16f) = uniform_solid_color_for_lod_tile_with_mono(
+                grid,
+                lod,
+                coord,
+                doc_w,
+                doc_h,
+                mono_thresh,
+            ) {
                 tile_pool.evict_key(&key);
                 let _ = tile_pool.ensure_solid_color_slot_growable(device, queue, solid_16f);
                 levels[lod_idx].remove(&coord);
                 continue;
             }
-            let expected_ver = compute_lod_tile_version(grid, lod, coord);
+            let expected_ver = compute_lod_tile_version_with_mono(grid, lod, coord, mono_thresh);
             if expected_ver == 0 {
                 tile_pool.evict_key(&key);
                 levels[lod_idx].remove(&coord);
@@ -2620,7 +2965,9 @@ pub fn regenerate_grid_lods_batched(
             let parent_ver = expected_versions[lod_idx]
                 .get(&coord)
                 .copied()
-                .unwrap_or_else(|| compute_lod_tile_version(grid, lod, coord));
+                .unwrap_or_else(|| {
+                    compute_lod_tile_version_with_mono(grid, lod, coord, mono_thresh)
+                });
 
             // Flush accumulated dispatches and release consumed child pins BEFORE growing the atlas
             // so transient LOD 0..2 scratch tiles stay bounded inside the existing VRAM budget.
@@ -2666,9 +3013,14 @@ pub fn regenerate_grid_lods_batched(
                             child_slots[qi] = Some(slot);
                         }
                     }
-                } else if let Some(solid_16f) =
-                    uniform_solid_color_for_lod_tile(grid, lod - 1, *cc, doc_w, doc_h)
-                {
+                } else if let Some(solid_16f) = uniform_solid_color_for_lod_tile_with_mono(
+                    grid,
+                    lod - 1,
+                    *cc,
+                    doc_w,
+                    doc_h,
+                    mono_thresh,
+                ) {
                     let slot = tile_pool.ensure_solid_color_slot_growable(device, queue, solid_16f);
                     tile_pool.pin_slot(slot);
                     pending_submit_pins.push(slot);
@@ -2683,7 +3035,9 @@ pub fn regenerate_grid_lods_batched(
                     let child_ver = expected_versions[lod_idx - 1]
                         .get(cc)
                         .copied()
-                        .unwrap_or_else(|| compute_lod_tile_version(grid, lod - 1, *cc));
+                        .unwrap_or_else(|| {
+                            compute_lod_tile_version_with_mono(grid, lod - 1, *cc, mono_thresh)
+                        });
                     if child_ver != 0 {
                         if let Some(slot) = tile_pool.get_slot_if_version(&ckey, child_ver) {
                             tile_pool.pin_slot(slot);
@@ -2715,6 +3069,7 @@ pub fn regenerate_grid_lods_batched(
                                 doc_h,
                                 lod - 1,
                                 *cc,
+                                mono_thresh,
                                 scratch,
                             ) {
                                 tile_pool.pin_slot(slot);
@@ -2731,6 +3086,10 @@ pub fn regenerate_grid_lods_batched(
                     tile_pool.acquire_slot_growable(device, queue, parent_key, parent_ver);
                 tile_pool.pin_slot(dst_slot);
                 cur_level_pins.push(dst_slot);
+                let mono_flags = match (lod, mono_thresh) {
+                    (1, Some(t)) => [1, u32::from(t), 0, 0],
+                    _ => [0; 4],
+                };
                 dispatches.push((
                     MipmapUniforms {
                         child_slots: [
@@ -2739,7 +3098,7 @@ pub fn regenerate_grid_lods_batched(
                             child_slots[2].map(|s| s as i32).unwrap_or(-1),
                             child_slots[3].map(|s| s as i32).unwrap_or(-1),
                         ],
-                        _pad: [0; 4],
+                        mono_flags,
                     },
                     dst_slot,
                 ));

@@ -95,10 +95,10 @@ pub use tiles::{
 };
 pub use types::{
     BrushParams, CameraState, CursorConfig, CursorProConfig, CursorRotationSource, CursorShape,
-    EngineCommand, EngineDiagnostics, EngineEvent, InteractionPolicy, ModifierAction,
-    ModifierKeyBindings, NativeInputSample, NativeNavEvent, NativeNavGesture, NativeToolKind,
-    ScratchpadStrokeInput, ScratchpadStrokePoint, SurfaceTarget, ThumbnailUpdate, UiRect,
-    ViewportRect, WheelNavMode,
+    EngineCommand, EngineDiagnostics, EngineEvent, GpuInitPreferences, GpuPowerPreference,
+    InteractionPolicy, ModifierAction, ModifierKeyBindings, NativeInputSample, NativeNavEvent,
+    NativeNavGesture, NativeToolKind, ScratchpadStrokeInput, ScratchpadStrokePoint, SurfaceTarget,
+    ThumbnailUpdate, UiRect, ViewportRect, WheelNavMode,
 };
 
 /// Serializes DX12 GPU test device allocations across all test modules so default parallel

@@ -1,13 +1,43 @@
-import { useCallback, useSyncExternalStore } from 'react';
+import { useSyncExternalStore } from 'react';
 import {
   AppLanguage,
   ImeKeyboardEventLike,
   ResolvedLanguage,
+  TranslationDictionary,
   TranslationParams,
 } from './types';
-import { JA_DICTIONARY } from './ja';
 
 export type { AppLanguage, ImeKeyboardEventLike, ResolvedLanguage, TranslationParams };
+
+let loadedJaDictionary: TranslationDictionary | null = null;
+let jaLoadPromise: Promise<TranslationDictionary> | null = null;
+let dictVersion = 0;
+
+export function registerJaDictionary(dict: TranslationDictionary): void {
+  if (loadedJaDictionary === dict) return;
+  loadedJaDictionary = dict;
+  dictVersion++;
+  if (currentState.resolved === 'ja') {
+    notifyListeners();
+  }
+}
+
+export async function ensureLanguageLoaded(
+  lang: ResolvedLanguage = currentState.resolved
+): Promise<void> {
+  if (lang !== 'ja' || loadedJaDictionary) return;
+  if (!jaLoadPromise) {
+    jaLoadPromise = import('./ja').then((mod) => {
+      loadedJaDictionary = mod.JA_DICTIONARY;
+      dictVersion++;
+      if (currentState.resolved === 'ja') {
+        notifyListeners();
+      }
+      return mod.JA_DICTIONARY;
+    });
+  }
+  await jaLoadPromise;
+}
 
 export const VALID_APP_LANGUAGES: ReadonlySet<AppLanguage> = new Set<AppLanguage>([
   'auto',
@@ -170,6 +200,9 @@ export function setLanguagePreference(preference: AppLanguage): ResolvedLanguage
     currentState.preference !== sanitized || currentState.resolved !== resolved;
   currentState = { preference: sanitized, resolved };
   applyLanguageToDocument(resolved);
+  if (resolved === 'ja' && !loadedJaDictionary) {
+    void ensureLanguageLoaded('ja');
+  }
   if (changed) {
     notifyListeners();
   }
@@ -186,12 +219,14 @@ export function interpolate(template: string, params?: TranslationParams): strin
 }
 
 function lookupJa(key: string, context?: string): string {
+  const dict = loadedJaDictionary;
+  if (!dict) return key;
   if (context) {
     const ctxKey = `${context}::${key}`;
-    const ctxHit = JA_DICTIONARY[ctxKey];
+    const ctxHit = dict[ctxKey];
     if (ctxHit !== undefined) return ctxHit;
   }
-  const hit = JA_DICTIONARY[key];
+  const hit = dict[key];
   if (hit !== undefined) return hit;
   return key;
 }
@@ -346,63 +381,60 @@ export function useLanguagePreference(): AppLanguage {
   );
 }
 
-/**
- * Main reactive React hook for components. Subscribes to language changes so
- * switching between English and Japanese updates the entire UI immediately.
- */
-export function useI18n() {
-  const lang = useLanguage();
-  const languagePreference = useLanguagePreference();
+export interface I18nHookValue {
+  readonly lang: ResolvedLanguage;
+  readonly languagePreference: AppLanguage;
+  readonly isJapanese: boolean;
+  readonly t: (key: string, params?: TranslationParams) => string;
+  readonly tc: (context: string, key: string, params?: TranslationParams) => string;
+  readonly td: (value: string, context?: string) => string;
+  readonly formatDate: (date: Date | number | string, options?: Intl.DateTimeFormatOptions) => string;
+  readonly formatDateTime: (
+    date: Date | number | string,
+    options?: Intl.DateTimeFormatOptions
+  ) => string;
+  readonly formatNumber: (value: number, options?: Intl.NumberFormatOptions) => string;
+  readonly formatRelativeTime: (timestamp?: number) => string;
+}
 
-  const boundT = useCallback(
-    (key: string, params?: TranslationParams) => t(key, params, lang),
-    [lang]
-  );
+const i18nBundleCache = new Map<string, I18nHookValue>();
 
-  const boundTc = useCallback(
-    (context: string, key: string, params?: TranslationParams) =>
-      tc(context, key, params, lang),
-    [lang]
-  );
+function getI18nBundleSnapshot(): I18nHookValue {
+  const pref = currentState.preference;
+  const lang = currentState.resolved;
+  const cacheKey = `${pref}:${lang}:${lang === 'ja' ? dictVersion : 0}`;
+  const cached = i18nBundleCache.get(cacheKey);
+  if (cached) return cached;
 
-  const boundTd = useCallback(
-    (value: string, context?: string) => td(value, context, lang),
-    [lang]
-  );
-
-  const boundFormatDate = useCallback(
-    (date: Date | number | string, options?: Intl.DateTimeFormatOptions) =>
-      formatLocaleDate(date, options, lang),
-    [lang]
-  );
-
-  const boundFormatDateTime = useCallback(
-    (date: Date | number | string, options?: Intl.DateTimeFormatOptions) =>
-      formatLocaleDateTime(date, options, lang),
-    [lang]
-  );
-
-  const boundFormatNumber = useCallback(
-    (value: number, options?: Intl.NumberFormatOptions) =>
-      formatLocaleNumber(value, options, lang),
-    [lang]
-  );
-
-  const boundFormatRelativeTime = useCallback(
-    (timestamp?: number) => formatRelativeTime(timestamp, lang),
-    [lang]
-  );
-
-  return {
+  const bundle: I18nHookValue = Object.freeze({
     lang,
-    languagePreference,
+    languagePreference: pref,
     isJapanese: lang === 'ja',
-    t: boundT,
-    tc: boundTc,
-    td: boundTd,
-    formatDate: boundFormatDate,
-    formatDateTime: boundFormatDateTime,
-    formatNumber: boundFormatNumber,
-    formatRelativeTime: boundFormatRelativeTime,
-  };
+    t: (key: string, params?: TranslationParams) => t(key, params, lang),
+    tc: (context: string, key: string, params?: TranslationParams) =>
+      tc(context, key, params, lang),
+    td: (value: string, context?: string) => td(value, context, lang),
+    formatDate: (date: Date | number | string, options?: Intl.DateTimeFormatOptions) =>
+      formatLocaleDate(date, options, lang),
+    formatDateTime: (date: Date | number | string, options?: Intl.DateTimeFormatOptions) =>
+      formatLocaleDateTime(date, options, lang),
+    formatNumber: (value: number, options?: Intl.NumberFormatOptions) =>
+      formatLocaleNumber(value, options, lang),
+    formatRelativeTime: (timestamp?: number) => formatRelativeTime(timestamp, lang),
+  });
+  i18nBundleCache.set(cacheKey, bundle);
+  return bundle;
+}
+
+/**
+ * Main reactive React hook for components. Subscribes to language changes via a single
+ * `useSyncExternalStore` returning a referentially stable cached bundle (zero per-render
+ * `useCallback` or object allocations).
+ */
+export function useI18n(): I18nHookValue {
+  return useSyncExternalStore(
+    subscribeLanguage,
+    getI18nBundleSnapshot,
+    getI18nBundleSnapshot
+  );
 }

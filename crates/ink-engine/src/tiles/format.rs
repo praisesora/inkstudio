@@ -27,6 +27,23 @@ const BAYER_4X4: [[f32; 4]; 4] = [
     [0.46875, -0.03125, 0.34375, -0.15625],
 ];
 
+/// Precomputed 64 KB LUT mapping every IEEE-754 `f16` bit pattern (`0..=65535`) directly to its
+/// clamped, rounded `u8` channel value (`(clamp(f16, 0, 1) * 255 + 0.5) as u8`).
+static F16_BITS_TO_U8: LazyLock<Box<[u8; 65536]>> = LazyLock::new(|| {
+    let mut lut = vec![0u8; 65536].into_boxed_slice();
+    for (bits, slot) in lut.iter_mut().enumerate() {
+        let f = f16::from_bits(bits as u16).to_f32();
+        *slot = if f.is_nan() || f <= 0.0 {
+            0
+        } else if f >= 1.0 {
+            255
+        } else {
+            (f * 255.0 + 0.5) as u8
+        };
+    }
+    lut.try_into().expect("65536-byte f16->u8 LUT")
+});
+
 /// Converts a single RGBA8 pixel `[r, g, b, a]` to 4× IEEE-754 `f16` bits.
 #[inline]
 pub fn rgba8_pixel_to_f16(rgba8: [u8; 4]) -> [u16; 4] {
@@ -42,11 +59,12 @@ pub fn rgba8_pixel_to_f16(rgba8: [u8; 4]) -> [u16; 4] {
 /// Converts a single 4× `f16` pixel back to RGBA8 with lossless rounding for 8-bit-origin values.
 #[inline]
 pub fn f16_pixel_to_rgba8(px: [u16; 4]) -> [u8; 4] {
+    let lut = &**F16_BITS_TO_U8;
     [
-        (f16::from_bits(px[0]).to_f32().clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-        (f16::from_bits(px[1]).to_f32().clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-        (f16::from_bits(px[2]).to_f32().clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-        (f16::from_bits(px[3]).to_f32().clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+        lut[px[0] as usize],
+        lut[px[1] as usize],
+        lut[px[2] as usize],
+        lut[px[3] as usize],
     ]
 }
 
@@ -256,11 +274,11 @@ pub fn rgba8_to_rgba16f(src_rgba8: &[u8], dst_16f: &mut [u8]) {
 pub fn rgba16f_to_rgba8_lossless(src_16f: &[u8], dst_rgba8: &mut [u8]) {
     assert_eq!(src_16f.len(), BYTES_16F);
     assert_eq!(dst_rgba8.len(), BYTES_32BIT);
+    let lut = &**F16_BITS_TO_U8;
 
     for (dst, chunk) in dst_rgba8.iter_mut().zip(src_16f.chunks_exact(2)) {
         let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
-        let v = f16::from_bits(bits).to_f32().clamp(0.0, 1.0);
-        *dst = (v * 255.0 + 0.5) as u8;
+        *dst = lut[bits as usize];
     }
 }
 
@@ -399,17 +417,57 @@ pub fn convert_tile_bytes(
 /// Checks if a raw tile buffer is completely empty (all transparent / zero ink / zero height).
 pub fn is_raw_empty(format: TileFormat, raw: &[u8]) -> bool {
     match format {
-        TileFormat::Monochrome1Bit | TileFormat::Grayscale8Bit => raw.iter().all(|&b| b == 0),
-        TileFormat::Color32Bit => raw.chunks_exact(4).all(|px| px[3] == 0),
+        TileFormat::Monochrome1Bit | TileFormat::Grayscale8Bit => {
+            let mut chunks = raw.chunks_exact(8);
+            for w in &mut chunks {
+                if u64::from_ne_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]) != 0 {
+                    return false;
+                }
+            }
+            chunks.remainder().iter().all(|&b| b == 0)
+        }
+        TileFormat::Color32Bit => {
+            let mut chunks = raw.chunks_exact(16);
+            for w in &mut chunks {
+                if (w[3] | w[7] | w[11] | w[15]) != 0 {
+                    return false;
+                }
+            }
+            chunks.remainder().chunks_exact(4).all(|px| px[3] == 0)
+        }
         TileFormat::Rgba16Float => raw.chunks_exact(8).all(|px| {
             let a_bits = u16::from_le_bytes([px[6], px[7]]);
             // IEEE-754 +0.0 is 0x0000, -0.0 is 0x8000
             (a_bits & 0x7FFF) == 0
         }),
-        TileFormat::Height16Float => raw.chunks_exact(2).all(|px| {
-            let h_bits = u16::from_le_bytes([px[0], px[1]]);
-            (h_bits & 0x7FFF) == 0
-        }),
+        TileFormat::Height16Float => {
+            let mut chunks = raw.chunks_exact(8);
+            for w in &mut chunks {
+                let word = u64::from_le_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]);
+                if (word & 0x7FFF_7FFF_7FFF_7FFF) != 0 {
+                    return false;
+                }
+            }
+            chunks.remainder().chunks_exact(2).all(|px| {
+                let h_bits = u16::from_le_bytes([px[0], px[1]]);
+                (h_bits & 0x7FFF) == 0
+            })
+        }
+    }
+}
+
+#[inline]
+fn fill_repeated_pattern(dst: &mut [u8], pattern: &[u8]) {
+    let plen = pattern.len();
+    if dst.len() < plen || plen == 0 {
+        return;
+    }
+    dst[..plen].copy_from_slice(pattern);
+    let mut filled = plen;
+    while filled < dst.len() {
+        let copy_len = filled.min(dst.len() - filled);
+        dst.copy_within(0..copy_len, filled);
+        filled += copy_len;
     }
 }
 
@@ -425,7 +483,11 @@ pub fn detect_solid_color(format: TileFormat, raw: &[u8]) -> Option<([u8; 4], [u
             if first != 0x00 && first != 0xFF {
                 return None;
             }
-            if raw.iter().any(|&b| b != first) {
+            let pat = u64::from_ne_bytes([first; 8]);
+            if raw
+                .chunks_exact(8)
+                .any(|w| u64::from_ne_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]) != pat)
+            {
                 return None;
             }
             let rgba8 = if first == 0xFF {
@@ -437,7 +499,11 @@ pub fn detect_solid_color(format: TileFormat, raw: &[u8]) -> Option<([u8; 4], [u
         }
         TileFormat::Grayscale8Bit => {
             let first = raw[0];
-            if raw.iter().any(|&b| b != first) {
+            let pat = u64::from_ne_bytes([first; 8]);
+            if raw
+                .chunks_exact(8)
+                .any(|w| u64::from_ne_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]) != pat)
+            {
                 return None;
             }
             let rgba8 = if first == 0 {
@@ -449,32 +515,47 @@ pub fn detect_solid_color(format: TileFormat, raw: &[u8]) -> Option<([u8; 4], [u
         }
         TileFormat::Color32Bit => {
             let first = [raw[0], raw[1], raw[2], raw[3]];
-            if raw.chunks_exact(4).any(|px| px != first) {
+            let pat8 = u64::from_ne_bytes([
+                first[0], first[1], first[2], first[3], first[0], first[1], first[2], first[3],
+            ]);
+            if raw
+                .chunks_exact(8)
+                .any(|w| u64::from_ne_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]) != pat8)
+            {
                 return None;
             }
             Some((first, rgba8_pixel_to_f16(first)))
         }
         TileFormat::Rgba16Float => {
-            let first_bytes = &raw[0..8];
-            if raw.chunks_exact(8).any(|px| px != first_bytes) {
+            let pat = u64::from_ne_bytes([
+                raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+            ]);
+            if raw
+                .chunks_exact(8)
+                .any(|w| u64::from_ne_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]) != pat)
+            {
                 return None;
             }
             let f16_px = [
-                u16::from_le_bytes([first_bytes[0], first_bytes[1]]),
-                u16::from_le_bytes([first_bytes[2], first_bytes[3]]),
-                u16::from_le_bytes([first_bytes[4], first_bytes[5]]),
-                u16::from_le_bytes([first_bytes[6], first_bytes[7]]),
+                u16::from_le_bytes([raw[0], raw[1]]),
+                u16::from_le_bytes([raw[2], raw[3]]),
+                u16::from_le_bytes([raw[4], raw[5]]),
+                u16::from_le_bytes([raw[6], raw[7]]),
             ];
             Some((f16_pixel_to_rgba8(f16_px), f16_px))
         }
         TileFormat::Height16Float => {
-            let first_bytes = &raw[0..2];
-            if raw.chunks_exact(2).any(|px| px != first_bytes) {
+            let pat = u64::from_ne_bytes([
+                raw[0], raw[1], raw[0], raw[1], raw[0], raw[1], raw[0], raw[1],
+            ]);
+            if raw
+                .chunks_exact(8)
+                .any(|w| u64::from_ne_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]) != pat)
+            {
                 return None;
             }
-            let h_bits = u16::from_le_bytes([first_bytes[0], first_bytes[1]]);
-            let h = f16::from_bits(h_bits).to_f32();
-            let g = (h.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            let h_bits = u16::from_le_bytes([raw[0], raw[1]]);
+            let g = (**F16_BITS_TO_U8)[h_bits as usize];
             let a = if (h_bits & 0x7FFF) == 0 { 0 } else { 255 };
             Some(([g, g, g, a], [h_bits, 0, 0, 0]))
         }
@@ -495,9 +576,7 @@ pub fn expand_solid_to_raw(format: TileFormat, rgba8: [u8; 4], rgba16f: [u16; 4]
         TileFormat::Color32Bit => {
             let mut out = vec![0u8; BYTES_32BIT];
             if rgba8 != [0, 0, 0, 0] {
-                for px in out.chunks_exact_mut(4) {
-                    px.copy_from_slice(&rgba8);
-                }
+                fill_repeated_pattern(&mut out, &rgba8);
             }
             out
         }
@@ -509,9 +588,7 @@ pub fn expand_solid_to_raw(format: TileFormat, rgba8: [u8; 4], rgba16f: [u16; 4]
                 pattern[2..4].copy_from_slice(&rgba16f[1].to_le_bytes());
                 pattern[4..6].copy_from_slice(&rgba16f[2].to_le_bytes());
                 pattern[6..8].copy_from_slice(&rgba16f[3].to_le_bytes());
-                for px in out.chunks_exact_mut(8) {
-                    px.copy_from_slice(&pattern);
-                }
+                fill_repeated_pattern(&mut out, &pattern);
             }
             out
         }
@@ -519,9 +596,7 @@ pub fn expand_solid_to_raw(format: TileFormat, rgba8: [u8; 4], rgba16f: [u16; 4]
             let mut out = vec![0u8; BYTES_R16F];
             if (rgba16f[0] & 0x7FFF) != 0 {
                 let pattern = rgba16f[0].to_le_bytes();
-                for px in out.chunks_exact_mut(2) {
-                    px.copy_from_slice(&pattern);
-                }
+                fill_repeated_pattern(&mut out, &pattern);
             }
             out
         }

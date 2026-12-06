@@ -12,6 +12,7 @@ import { useCompositorViewport } from './canvasArea/useCompositorViewport';
 import { useCanvasPointerHandlers } from './canvasArea/useCanvasPointerHandlers';
 import { CanvasArtboardOverlays } from './canvasArea/CanvasArtboardOverlays';
 import { CanvasViewportHud } from './canvasArea/CanvasViewportHud';
+import { NativeEngineRecoveryBanner } from './canvasArea/NativeEngineRecoveryBanner';
 import { useNativeEngineViewport } from '../hooks/useNativeEngineViewport';
 
 export { extractCoalescedEvents };
@@ -393,6 +394,12 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
           </filter>
         </defs>
       </svg>
+
+      {/* Native DX12 initialization / failure recovery banner (Tauri desktop only, zero <canvas>) */}
+      <NativeEngineRecoveryBanner
+        nativeActive={nativeActive}
+        hasOpenDocument={hasOpenDocument}
+      />
 
       {/* Viewport-Space Overlays & HUD */}
       <CanvasViewportHud

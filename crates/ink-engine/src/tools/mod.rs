@@ -137,20 +137,34 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-/// Lightweight DX12 GPU quad overlay used for live interactive previews of Gradients,
-/// Shapes, and live Filter/Tonal previews (zero WebView2 `<canvas>`!).
-pub struct GpuToolPreviewOverlay {
+struct ToolPreviewGpu {
     bgl: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
     uniform_buf: wgpu::Buffer,
     sampler: wgpu::Sampler,
+}
+
+/// Lightweight DX12 GPU quad overlay used for live interactive previews of Gradients,
+/// Shapes, and live Filter/Tonal previews (zero WebView2 `<canvas>`!).
+pub struct GpuToolPreviewOverlay {
+    surface_format: wgpu::TextureFormat,
+    gpu: Option<ToolPreviewGpu>,
     active_tex: Option<(wgpu::Texture, wgpu::TextureView, wgpu::BindGroup, RectI32, f32)>,
     /// When set, hides this layer in the base compositor while a live Filter/Tonal replacement preview is shown.
     pub replaced_layer_id: Option<String>,
 }
 
 impl GpuToolPreviewOverlay {
-    pub fn new(device: &wgpu::Device, surface_format: wgpu::TextureFormat) -> Self {
+    pub fn new(_device: &wgpu::Device, surface_format: wgpu::TextureFormat) -> Self {
+        Self {
+            surface_format,
+            gpu: None,
+            active_tex: None,
+            replaced_layer_id: None,
+        }
+    }
+
+    fn init_gpu(device: &wgpu::Device, surface_format: wgpu::TextureFormat) -> ToolPreviewGpu {
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ink-tool-overlay-bgl"),
             entries: &[
@@ -229,13 +243,11 @@ impl GpuToolPreviewOverlay {
             ..Default::default()
         });
 
-        Self {
+        ToolPreviewGpu {
             bgl,
             pipeline,
             uniform_buf,
             sampler,
-            active_tex: None,
-            replaced_layer_id: None,
         }
     }
 
@@ -256,6 +268,10 @@ impl GpuToolPreviewOverlay {
             self.clear();
             return;
         }
+        let surface_format = self.surface_format;
+        let gpu = self
+            .gpu
+            .get_or_insert_with(|| Self::init_gpu(device, surface_format));
         let tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("ink-tool-preview-rgba8"),
             size: wgpu::Extent3d {
@@ -292,11 +308,11 @@ impl GpuToolPreviewOverlay {
         );
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ink-tool-overlay-bg"),
-            layout: &self.bgl,
+            layout: &gpu.bgl,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: self.uniform_buf.as_entire_binding(),
+                    resource: gpu.uniform_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -304,7 +320,7 @@ impl GpuToolPreviewOverlay {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    resource: wgpu::BindingResource::Sampler(&gpu.sampler),
                 },
             ],
         });
@@ -330,6 +346,9 @@ impl GpuToolPreviewOverlay {
         dpr: f32,
         target_view: &wgpu::TextureView,
     ) {
+        let Some(ref gpu) = self.gpu else {
+            return;
+        };
         let Some((_, _, ref bg, rect, opacity)) = self.active_tex else {
             return;
         };
@@ -355,7 +374,7 @@ impl GpuToolPreviewOverlay {
                 rect.height as f32,
             ],
         };
-        queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&u));
+        queue.write_buffer(&gpu.uniform_buf, 0, bytemuck::bytes_of(&u));
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("ink-tool-overlay-pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -374,7 +393,7 @@ impl GpuToolPreviewOverlay {
         });
         pass.set_viewport(0.0, 0.0, vp_w as f32, vp_h as f32, 0.0, 1.0);
         pass.set_scissor_rect(0, 0, vp_w, vp_h);
-        pass.set_pipeline(&self.pipeline);
+        pass.set_pipeline(&gpu.pipeline);
         pass.set_bind_group(0, bg, &[]);
         pass.draw(0..6, 0..1);
     }

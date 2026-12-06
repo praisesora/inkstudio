@@ -3651,3 +3651,512 @@ fn test_canvas_texture_persistence_recovery_and_undo_redo() {
     assert_eq!(recovered.canvas_texture, Some(next_tex));
     assert_eq!(recovered.layers.len(), 2);
 }
+
+/// Regression Test: Zoomed-out Monochrome mode rendering across LOD 0..3.
+///
+/// Verifies that:
+/// 1. Thin black ink lines on transparent monochrome layers render smoothly with anti-aliased
+///    gray tones and zero broken/pixelated dropouts at zoomed-out scales (0.66, 0.50, 0.42, 0.25,
+///    0.125, 0.06) including across tile seams.
+/// 2. Coexisting black & white ink on the SAME monochrome layer (e.g., thin 1px black line on a
+///    white-filled layer and 1px white highlight inside solid black) renders smoothly without
+///    vanishing or snapping back to 1-bit pixelation, and `mono_express_white = false` cleanly
+///    masks white while preserving smooth black ink alpha.
+/// 3. Non-destructive Color layers in `ExpressionColor::Monochrome` preserve exact solid black/white
+///    thresholding at zoomed-out LODs (0 and 2) AND invalidate LOD mipmaps when `mono_threshold`
+///    changes.
+/// 4. Live GPU strokes drawn on a zoomed-out monochrome layer render smoothly (no invisible lines
+///    over white ink and no pen-down/pen-up snap).
+/// 5. 100% zoom (`zoom = 1.0`, `dpr = 1.0`) and 1:1 `render_document_flattened` export remain
+///    strictly crisp 1-bit binary monochrome.
+#[test]
+fn test_dx12_zoomed_out_monochrome_smooth_rendering_and_1bit_invariance() {
+    use crate::brush::{CspBrushCombineMode, GpuBrushDab, NativeBrushConfig};
+
+    let _dx12_guard = crate::lock_dx12_test();
+    let Some(mut renderer) = try_headless_renderer(512, 512) else {
+        return;
+    };
+
+    let vp = ViewportRect {
+        x_px: 0,
+        y_px: 0,
+        width_px: 512,
+        height_px: 512,
+        dpr: 1.0,
+    };
+    let display = CompositorDisplayConfig {
+        show_checkerboard: false,
+        ..CompositorDisplayConfig::default()
+    };
+
+    // ------------------------------------------------------------------------
+    // Part A: Transparent monochrome ink layer (2px horizontal + 2px diagonal)
+    // ------------------------------------------------------------------------
+    {
+        let mut doc = Document::new_blank(
+            "doc-mono-zoom-out-lines",
+            "Mono Lines",
+            CanvasDimensions {
+                width: 1024,
+                height: 1024,
+                dpi: 600,
+            },
+            CanvasColorMode::Monochrome,
+            "#ffffff",
+            60.0,
+            20,
+        );
+        let ink_id = doc.layers[0].meta.id.clone();
+
+        // 2px crisp horizontal black line crossing tile seams x=256 and x=512
+        fill_layer_rect(&mut doc, &ink_id, RectI32::new(120, 511, 780, 2), [0, 0, 0, 255]);
+        // 2px crisp diagonal black line (most sensitive to nearest-neighbor pixelation!)
+        for step in 0..320 {
+            let x = 200 + step;
+            let y = 120 + step;
+            fill_layer_rect(&mut doc, &ink_id, RectI32::new(x, y, 2, 2), [0, 0, 0, 255]);
+        }
+
+        let _ = renderer.sync_document(&mut doc, None);
+
+        for &(zoom, pan_x, pan_y) in &[
+            (0.66f32, 256.3f32, 256.2f32),  // LOD 0 + 2x2 SSAA
+            (0.50f32, 256.25f32, 256.25f32), // LOD 1
+            (0.42f32, 256.35f32, 256.15f32), // LOD 1 + 2x2 SSAA
+            (0.25f32, 256.3f32, 256.2f32),  // LOD 2
+            (0.125f32, 256.2f32, 256.3f32), // LOD 3
+            (0.06f32, 256.2f32, 256.3f32),  // LOD 3 + 4x4 SSAA
+        ] {
+            let cam = CameraState {
+                pan_x,
+                pan_y,
+                zoom,
+                ..CameraState::default()
+            };
+            let _ = renderer.render_document_frame(
+                &doc,
+                None,
+                &display,
+                &vp,
+                &cam,
+                &[],
+                false,
+                false,
+                &CursorConfig::default(),
+                None,
+                true,
+            );
+            let (_, _, rgba) = renderer.readback_headless_rgba8().unwrap();
+
+            // 1. Horizontal line continuity (zero dropouts along the visible interior span)
+            let sy_h = (pan_y + (512.0 - 512.0) * zoom).round() as i32;
+            let sx_start = (pan_x + (160.0 - 512.0) * zoom).ceil() as i32;
+            let sx_end = (pan_x + (860.0 - 512.0) * zoom).floor() as i32;
+            for sx in sx_start.max(4)..=sx_end.min(507) {
+                let mut col_min = 255u8;
+                for dy in -2..=2 {
+                    let py = (sy_h + dy).clamp(0, 511) as u32;
+                    col_min = col_min.min(pixel_at(&rgba, 512, sx as u32, py)[0]);
+                }
+                assert!(
+                    col_min < 245,
+                    "Monochrome horizontal line dropped out at zoom={zoom}, sx={sx}: col_min={col_min}"
+                );
+            }
+
+            // 2. Diagonal line must exhibit smooth anti-aliased intermediate gray shades (not 1-bit 0/255!)
+            let mut aa_gray_count = 0usize;
+            let mut diag_samples = 0usize;
+            let d_x0 = (pan_x + (210.0 - 512.0) * zoom).floor().max(2.0) as u32;
+            let d_x1 = (pan_x + (510.0 - 512.0) * zoom).ceil().min(509.0) as u32;
+            let d_y0 = (pan_y + (130.0 - 512.0) * zoom).floor().max(2.0) as u32;
+            let d_y1 = (pan_y + (430.0 - 512.0) * zoom).ceil().min(509.0) as u32;
+            for py in d_y0..=d_y1 {
+                for px in d_x0..=d_x1 {
+                    let v = pixel_at(&rgba, 512, px, py)[0];
+                    if v < 252 {
+                        diag_samples += 1;
+                    }
+                    if (8..=247).contains(&v) {
+                        aa_gray_count += 1;
+                    }
+                }
+            }
+            assert!(
+                diag_samples > 0 && aa_gray_count > 0,
+                "Zoomed-out monochrome diagonal at zoom={zoom} must be smoothly anti-aliased (got diag_samples={diag_samples}, aa_gray_count={aa_gray_count})"
+            );
+        }
+
+        // Part E (check 1): 100% zoom (dpr=1.0) and 1:1 flattened export stay strictly crisp 1-bit!
+        let cam_100 = CameraState {
+            pan_x: 256.0,
+            pan_y: 256.0,
+            zoom: 1.0,
+            ..CameraState::default()
+        };
+        let _ = renderer.render_document_frame(
+            &doc,
+            None,
+            &display,
+            &vp,
+            &cam_100,
+            &[],
+            false,
+            false,
+            &CursorConfig::default(),
+            None,
+            true,
+        );
+        let (_, _, rgba_100) = renderer.readback_headless_rgba8().unwrap();
+        for py in 10..500u32 {
+            for px in 10..500u32 {
+                let p = pixel_at(&rgba_100, 512, px, py);
+                assert!(
+                    (p[0] == 0 && p[1] == 0 && p[2] == 0)
+                        || (p[0] == 255 && p[1] == 255 && p[2] == 255),
+                    "100% monochrome viewport must stay strictly 1-bit binary, got {p:?} at ({px},{py})"
+                );
+            }
+        }
+        let (fw, fh, flat_1to1) = renderer
+            .render_document_flattened(&doc, None, &FlattenOptions::default())
+            .unwrap();
+        assert_eq!((fw, fh), (1024, 1024));
+        for y in (120..520u32).step_by(3) {
+            for x in (120..900u32).step_by(3) {
+                let p = pixel_at(&flat_1to1, fw, x, y);
+                assert!(
+                    (p[0] == 0 && p[1] == 0 && p[2] == 0)
+                        || (p[0] == 255 && p[1] == 255 && p[2] == 255),
+                    "1:1 monochrome flatten export must stay strictly 1-bit binary, got {p:?} at ({x},{y})"
+                );
+            }
+        }
+
+        renderer.tile_pool_mut().invalidate_document(&doc.id);
+    }
+
+    // ------------------------------------------------------------------------
+    // Part B: Black + White ink coexisting on the SAME monochrome layer
+    // ------------------------------------------------------------------------
+    {
+        let mut doc = Document::new_blank(
+            "doc-mono-bw-same-layer",
+            "Mono B+W",
+            CanvasDimensions {
+                width: 512,
+                height: 512,
+                dpi: 600,
+            },
+            CanvasColorMode::Monochrome,
+            "#ffffff",
+            60.0,
+            20,
+        );
+        let ink_id = doc.layers[0].meta.id.clone();
+
+        // Fill the entire ink layer with opaque white, then draw:
+        // - 1px horizontal black line at y=128 (previously vanished completely at LOD 1/2!)
+        // - solid black block at y=300..420 with a 1px white highlight line at y=360!
+        fill_layer_rect(&mut doc, &ink_id, RectI32::new(0, 0, 512, 512), [255, 255, 255, 255]);
+        fill_layer_rect(&mut doc, &ink_id, RectI32::new(32, 128, 448, 1), [0, 0, 0, 255]);
+        fill_layer_rect(&mut doc, &ink_id, RectI32::new(32, 300, 448, 120), [0, 0, 0, 255]);
+        fill_layer_rect(&mut doc, &ink_id, RectI32::new(48, 360, 416, 1), [255, 255, 255, 255]);
+
+        let _ = renderer.sync_document(&mut doc, None);
+
+        for &zoom in &[0.66f32, 0.50f32, 0.25f32] {
+            let cam = CameraState {
+                pan_x: 256.25,
+                pan_y: 256.25,
+                zoom,
+                ..CameraState::default()
+            };
+            let _ = renderer.render_document_frame(
+                &doc,
+                None,
+                &display,
+                &vp,
+                &cam,
+                &[],
+                false,
+                false,
+                &CursorConfig::default(),
+                None,
+                true,
+            );
+            let (_, _, rgba) = renderer.readback_headless_rgba8().unwrap();
+
+            // 1px black line on white must survive as smooth anti-aliased gray (never pure white 255!)
+            let sy_black = (cam.pan_y + (128.5 - 256.0) * zoom).round() as i32;
+            let sx_l = (cam.pan_x + (64.0 - 256.0) * zoom).ceil() as i32;
+            let sx_r = (cam.pan_x + (448.0 - 256.0) * zoom).floor() as i32;
+            for sx in sx_l..=sx_r {
+                let mut col_min = 255u8;
+                for dy in -2..=2 {
+                    col_min = col_min.min(pixel_at(&rgba, 512, sx as u32, (sy_black + dy) as u32)[0]);
+                }
+                assert!(
+                    col_min < 235 && col_min > 5,
+                    "1px black line on white-filled mono layer must render as smooth gray at zoom={zoom}, sx={sx}: got {col_min}"
+                );
+            }
+
+            // 1px white highlight line inside solid black must survive as smooth gray (never pure black 0!)
+            let sy_white = (cam.pan_y + (360.5 - 256.0) * zoom).round() as i32;
+            for sx in sx_l..=sx_r {
+                let mut col_max = 0u8;
+                for dy in -2..=2 {
+                    col_max = col_max.max(pixel_at(&rgba, 512, sx as u32, (sy_white + dy) as u32)[0]);
+                }
+                assert!(
+                    col_max > 20 && col_max < 250,
+                    "1px white highlight inside black mono ink must render as smooth gray at zoom={zoom}, sx={sx}: got {col_max}"
+                );
+            }
+        }
+
+        // Toggle `mono_express_white = false` over a colored background layer (explicit Color bg)
+        doc.layers[1].meta.expression_color = Some(ExpressionColor::Color);
+        doc.layers[1]
+            .grid
+            .fill_solid_layer(512, 512, [200, 220, 255, 255]);
+        doc.layers[0].meta.mono_express_white = Some(false);
+        let _ = renderer.sync_document(&mut doc, None);
+        let cam_25 = CameraState {
+            pan_x: 256.0,
+            pan_y: 256.0,
+            zoom: 0.25,
+            ..CameraState::default()
+        };
+        let _ = renderer.render_document_frame(
+            &doc,
+            None,
+            &display,
+            &vp,
+            &cam_25,
+            &[],
+            false,
+            false,
+            &CursorConfig::default(),
+            None,
+            true,
+        );
+        let (_, _, rgba_no_white) = renderer.readback_headless_rgba8().unwrap();
+        // Pure-white region (y=64) must become transparent -> blue bg shows through!
+        let bg_sample = pixel_at(
+            &rgba_no_white,
+            512,
+            256,
+            (cam_25.pan_y + (64.0 - 256.0) * 0.25).round() as u32,
+        );
+        assert!(
+            bg_sample[2] > bg_sample[0] + 30,
+            "mono_express_white=false must reveal underlying colored layer at zoom=0.25, got {bg_sample:?}"
+        );
+        // 1px black line (y=128) must STILL darken the blue bg smoothly (not discarded!)
+        let sy_line = (cam_25.pan_y + (128.5 - 256.0) * 0.25).round() as i32;
+        let mut line_min_b = 255u8;
+        for dy in -1..=1 {
+            line_min_b = line_min_b.min(pixel_at(&rgba_no_white, 512, 256, (sy_line + dy) as u32)[2]);
+        }
+        assert!(
+            line_min_b < bg_sample[2].saturating_sub(20),
+            "1px black line with mono_express_white=false must remain visible at zoom=0.25 (line_b={line_min_b}, bg_b={})",
+            bg_sample[2]
+        );
+
+        renderer.tile_pool_mut().invalidate_document(&doc.id);
+    }
+
+    // ------------------------------------------------------------------------
+    // Part C: Non-destructive Color layer with ExpressionColor::Monochrome & threshold
+    // ------------------------------------------------------------------------
+    {
+        let mut doc = make_empty_doc("doc-mono-nondestructive-lod", 512, 512);
+        let mut meta = LayerNodeMeta::new_raster("l1", "ColorAsMono");
+        meta.expression_color = Some(ExpressionColor::Monochrome);
+        meta.mono_threshold = Some(128);
+        meta.mono_express_black = Some(true);
+        meta.mono_express_white = Some(true);
+        doc.layers.push(LayerNode {
+            meta,
+            grid: SparseLayerGrid::new(TileFormat::Color32Bit),
+        });
+        // Left half: red (lum ~ 0.299 < 0.5 -> black); right half: light gray (lum ~ 0.863 >= 0.5 -> white)
+        fill_layer_rect(&mut doc, "l1", RectI32::new(0, 0, 256, 512), [255, 0, 0, 255]);
+        fill_layer_rect(&mut doc, "l1", RectI32::new(256, 0, 256, 512), [220, 220, 220, 255]);
+        let _ = renderer.sync_document(&mut doc, None);
+
+        for &zoom in &[0.66f32, 0.25f32] {
+            let cam = CameraState {
+                pan_x: 256.3,
+                pan_y: 256.0,
+                zoom,
+                ..CameraState::default()
+            };
+            let _ = renderer.render_document_frame(
+                &doc,
+                None,
+                &display,
+                &vp,
+                &cam,
+                &[],
+                false,
+                false,
+                &CursorConfig::default(),
+                None,
+                true,
+            );
+            let (_, _, rgba) = renderer.readback_headless_rgba8().unwrap();
+            let left_px = pixel_at(
+                &rgba,
+                512,
+                (cam.pan_x - 100.0 * zoom).round() as u32,
+                256,
+            );
+            let right_px = pixel_at(
+                &rgba,
+                512,
+                (cam.pan_x + 100.0 * zoom).round() as u32,
+                256,
+            );
+            assert_eq!(
+                [left_px[0], left_px[1], left_px[2]],
+                [0, 0, 0],
+                "Non-destructive red (<128) must remain solid black at zoom={zoom}, got {left_px:?}"
+            );
+            assert_eq!(
+                [right_px[0], right_px[1], right_px[2]],
+                [255, 255, 255],
+                "Non-destructive light gray (>=128) must remain solid white at zoom={zoom}, got {right_px:?}"
+            );
+        }
+
+        // Lower mono_threshold to 64 (0.251 < 0.299) -> left red half must flip to white even at LOD 2!
+        doc.layer_mut("l1").unwrap().meta.mono_threshold = Some(64);
+        let cam_25 = CameraState {
+            pan_x: 256.0,
+            pan_y: 256.0,
+            zoom: 0.25,
+            ..CameraState::default()
+        };
+        let _ = renderer.render_document_frame(
+            &doc,
+            None,
+            &display,
+            &vp,
+            &cam_25,
+            &[],
+            false,
+            false,
+            &CursorConfig::default(),
+            None,
+            true,
+        );
+        let (_, _, rgba_t64) = renderer.readback_headless_rgba8().unwrap();
+        let left_after = pixel_at(&rgba_t64, 512, 230, 256);
+        assert_eq!(
+            [left_after[0], left_after[1], left_after[2]],
+            [255, 255, 255],
+            "Lowering mono_threshold below red's luma must invalidate LOD mipmap and render white at zoom=0.25, got {left_after:?}"
+        );
+
+        renderer.tile_pool_mut().invalidate_document(&doc.id);
+    }
+
+    // ------------------------------------------------------------------------
+    // Part D: Live GPU stroke smoothness over white-filled monochrome layer at zoom=0.5
+    // ------------------------------------------------------------------------
+    {
+        let mut doc = Document::new_blank(
+            "doc-mono-live-stroke-zoom-out",
+            "Mono Live",
+            CanvasDimensions {
+                width: 512,
+                height: 512,
+                dpi: 600,
+            },
+            CanvasColorMode::Monochrome,
+            "#ffffff",
+            60.0,
+            20,
+        );
+        let ink_id = doc.layers[0].meta.id.clone();
+        fill_layer_rect(&mut doc, &ink_id, RectI32::new(0, 0, 512, 512), [255, 255, 255, 255]);
+        let _ = renderer.sync_document(&mut doc, None);
+
+        let brush = NativeBrushConfig {
+            size: 3.0,
+            opacity: 1.0,
+            anti_alias: 0,
+            fg_color: [0.0, 0.0, 0.0],
+            brush_combine_mode: CspBrushCombineMode::Normal,
+            ..Default::default()
+        };
+        renderer.begin_gpu_stroke(512, 512, true, brush, [0.0, 0.0]);
+        let dabs: Vec<GpuBrushDab> = (0..80)
+            .map(|i| {
+                let p = 180.0 + i as f32 * 1.5;
+                GpuBrushDab {
+                    pos_size: [p, p, 1.5, 1.5],
+                    rot_tip: [1.0, 0.0, 0.0, 1.0],
+                    color_rgba: [0.0, 0.0, 0.0, 1.0],
+                    bg_grain: [0.0; 4],
+                    extra: [1.0, 1.0, 1.0, 0.0],
+                }
+            })
+            .collect();
+        let _ = renderer.stamp_gpu_stroke_dabs(&dabs, &[]);
+
+        let cam_50 = CameraState {
+            pan_x: 256.25,
+            pan_y: 256.25,
+            zoom: 0.5,
+            ..CameraState::default()
+        };
+        let _ = renderer.render_document_frame_with_brush(
+            &doc,
+            None,
+            &display,
+            &vp,
+            &cam_50,
+            &[],
+            false,
+            true,
+            &[],
+            Some(DocBounds {
+                min_x: 160,
+                min_y: 160,
+                max_x: 320,
+                max_y: 320,
+            }),
+            &CursorConfig::default(),
+            None,
+            true,
+        );
+        let (_, _, live_rgba) = renderer.readback_headless_rgba8().unwrap();
+        let mut dark_px = 0usize;
+        let mut smooth_gray_px = 0usize;
+        for py in 210..295u32 {
+            for px in 210..295u32 {
+                let v = pixel_at(&live_rgba, 512, px, py)[0];
+                if v < 245 {
+                    dark_px += 1;
+                }
+                if (10..=245).contains(&v) {
+                    smooth_gray_px += 1;
+                }
+            }
+        }
+        assert!(
+            dark_px > 20 && smooth_gray_px > 10,
+            "Live monochrome black stroke over white at zoom=0.5 must be visible and smoothly anti-aliased (dark_px={dark_px}, smooth_gray_px={smooth_gray_px})"
+        );
+
+        renderer.clear_live_stroke();
+        renderer.tile_pool_mut().invalidate_document(&doc.id);
+    }
+}

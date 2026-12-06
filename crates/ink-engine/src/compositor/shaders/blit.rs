@@ -10,6 +10,41 @@
 use super::blend_modes::BLEND_MODES_WGSL;
 
 pub fn build_blit_shader_wgsl() -> String {
+    build_blit_shader_wgsl_impl(true)
+}
+
+/// Fast-path fullscreen blit shader for `BlendMode::Normal` (used for stack caches & normal folders).
+pub fn build_blit_normal_shader_wgsl() -> String {
+    build_blit_shader_wgsl_impl(false)
+}
+
+fn build_blit_shader_wgsl_impl(include_blend_modes: bool) -> String {
+    let blend_defs = if include_blend_modes {
+        BLEND_MODES_WGSL
+    } else {
+        ""
+    };
+    let blend_eval_block = if include_blend_modes {
+        r#"    let blend_mode = u.flags.x;
+    let has_backdrop = u.flags.y;
+    if (has_backdrop != 0u && blend_mode != 0u && blend_mode != 12u) {
+        let dst_premul = textureLoad(backdrop_tex, px_coord, 0);
+        var cb = vec3<f32>(1.0);
+        if (dst_premul.a > 0.0005) {
+            cb = clamp(dst_premul.rgb / dst_premul.a, vec3<f32>(0.0), vec3<f32>(1.0));
+        }
+        let blended = evaluate_blend_mode(cb, cs, blend_mode);
+        if (clip_mode == 2u) {
+            // Hardware source-atop multiplies output RGB by dst_a, so no src-outside-dst mix!
+            cs = blended;
+        } else {
+            let dst_a = clamp(dst_premul.a, 0.0, 1.0);
+            cs = mix(cs, blended, dst_a);
+        }
+    }"#
+    } else {
+        ""
+    };
     format!(
         r#"
 struct BlitUniforms {{
@@ -47,7 +82,7 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {{
     return out;
 }}
 
-{BLEND_MODES_WGSL}
+{blend_defs}
 
 fn phys_to_doc(phys: vec2<f32>) -> vec2<f32> {{
     let safe_dpr = max(0.05, u.dpr);
@@ -110,23 +145,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
         cs = clamp(src_premul.rgb / src_premul.a, vec3<f32>(0.0), vec3<f32>(1.0));
     }}
 
-    let blend_mode = u.flags.x;
-    let has_backdrop = u.flags.y;
-    if (has_backdrop != 0u && blend_mode != 0u && blend_mode != 12u) {{
-        let dst_premul = textureLoad(backdrop_tex, px_coord, 0);
-        var cb = vec3<f32>(1.0);
-        if (dst_premul.a > 0.0005) {{
-            cb = clamp(dst_premul.rgb / dst_premul.a, vec3<f32>(0.0), vec3<f32>(1.0));
-        }}
-        let blended = evaluate_blend_mode(cb, cs, blend_mode);
-        if (clip_mode == 2u) {{
-            // Hardware source-atop multiplies output RGB by dst_a, so no src-outside-dst mix!
-            cs = blended;
-        }} else {{
-            let dst_a = clamp(dst_premul.a, 0.0, 1.0);
-            cs = mix(cs, blended, dst_a);
-        }}
-    }}
+{blend_eval_block}
 
     return vec4<f32>(cs * src_a, src_a);
 }}
