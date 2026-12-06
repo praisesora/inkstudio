@@ -9,40 +9,69 @@ import {
 
 export type { AppLanguage, ImeKeyboardEventLike, ResolvedLanguage, TranslationParams };
 
-let loadedJaDictionary: TranslationDictionary | null = null;
-let jaLoadPromise: Promise<TranslationDictionary> | null = null;
+/**
+ * Languages whose dictionaries are layered on top of the English source keys.
+ * English needs no dictionary: the keys themselves are the English copy.
+ */
+type TranslatedLanguage = Exclude<ResolvedLanguage, 'en'>;
+
+const DICTIONARY_IMPORTERS: Record<TranslatedLanguage, () => Promise<TranslationDictionary>> = {
+  ja: () => import('./ja').then((mod) => mod.JA_DICTIONARY),
+  es: () => import('./es').then((mod) => mod.ES_DICTIONARY),
+};
+
+const loadedDictionaries = new Map<TranslatedLanguage, TranslationDictionary>();
+const loadPromises = new Map<TranslatedLanguage, Promise<TranslationDictionary>>();
 let dictVersion = 0;
 
-export function registerJaDictionary(dict: TranslationDictionary): void {
-  if (loadedJaDictionary === dict) return;
-  loadedJaDictionary = dict;
+function publishDictionary(lang: TranslatedLanguage, dict: TranslationDictionary): void {
+  loadedDictionaries.set(lang, dict);
   dictVersion++;
-  if (currentState.resolved === 'ja') {
+  if (currentState.resolved === lang) {
     notifyListeners();
   }
+}
+
+/**
+ * Registers an already-loaded dictionary (used by tests and by callers that
+ * bundle a dictionary eagerly instead of relying on the lazy import).
+ */
+export function registerDictionary(
+  lang: TranslatedLanguage,
+  dict: TranslationDictionary
+): void {
+  if (loadedDictionaries.get(lang) === dict) return;
+  publishDictionary(lang, dict);
+}
+
+export function registerJaDictionary(dict: TranslationDictionary): void {
+  registerDictionary('ja', dict);
+}
+
+export function registerEsDictionary(dict: TranslationDictionary): void {
+  registerDictionary('es', dict);
 }
 
 export async function ensureLanguageLoaded(
   lang: ResolvedLanguage = currentState.resolved
 ): Promise<void> {
-  if (lang !== 'ja' || loadedJaDictionary) return;
-  if (!jaLoadPromise) {
-    jaLoadPromise = import('./ja').then((mod) => {
-      loadedJaDictionary = mod.JA_DICTIONARY;
-      dictVersion++;
-      if (currentState.resolved === 'ja') {
-        notifyListeners();
-      }
-      return mod.JA_DICTIONARY;
+  if (lang === 'en' || loadedDictionaries.has(lang)) return;
+  let promise = loadPromises.get(lang);
+  if (!promise) {
+    promise = DICTIONARY_IMPORTERS[lang]().then((dict) => {
+      publishDictionary(lang, dict);
+      return dict;
     });
+    loadPromises.set(lang, promise);
   }
-  await jaLoadPromise;
+  await promise;
 }
 
 export const VALID_APP_LANGUAGES: ReadonlySet<AppLanguage> = new Set<AppLanguage>([
   'auto',
   'en',
   'ja',
+  'es',
 ]);
 
 export const DEFAULT_APP_LANGUAGE: AppLanguage = 'auto';
@@ -73,13 +102,25 @@ function isTestRuntime(): boolean {
 }
 
 export function sanitizeAppLanguage(raw: unknown): AppLanguage {
-  if (raw === 'auto' || raw === 'en' || raw === 'ja') {
+  if (raw === 'auto' || raw === 'en' || raw === 'ja' || raw === 'es') {
     return raw;
   }
   if (typeof raw === 'string') {
     const lower = raw.trim().toLowerCase();
     if (lower === 'ja' || lower.startsWith('ja-') || lower === 'jp' || lower === 'japanese') {
       return 'ja';
+    }
+    if (
+      lower === 'es' ||
+      lower.startsWith('es-') ||
+      lower.startsWith('es_') ||
+      lower === 'spa' ||
+      lower === 'spanish' ||
+      lower === 'espanol' ||
+      lower === 'español' ||
+      lower === 'castellano'
+    ) {
+      return 'es';
     }
     if (lower === 'en' || lower.startsWith('en-') || lower === 'english') {
       return 'en';
@@ -119,6 +160,9 @@ export function detectSystemLanguage(
     if (normalized === 'ja' || normalized.startsWith('ja-') || normalized.startsWith('ja_')) {
       return 'ja';
     }
+    if (normalized === 'es' || normalized.startsWith('es-') || normalized.startsWith('es_')) {
+      return 'es';
+    }
     if (normalized === 'en' || normalized.startsWith('en-') || normalized.startsWith('en_')) {
       return 'en';
     }
@@ -131,6 +175,7 @@ export function resolveLanguage(
   overrideNavigatorLanguages?: readonly string[]
 ): ResolvedLanguage {
   if (preference === 'ja') return 'ja';
+  if (preference === 'es') return 'es';
   if (preference === 'en') return 'en';
   return detectSystemLanguage(overrideNavigatorLanguages);
 }
@@ -200,8 +245,8 @@ export function setLanguagePreference(preference: AppLanguage): ResolvedLanguage
     currentState.preference !== sanitized || currentState.resolved !== resolved;
   currentState = { preference: sanitized, resolved };
   applyLanguageToDocument(resolved);
-  if (resolved === 'ja' && !loadedJaDictionary) {
-    void ensureLanguageLoaded('ja');
+  if (resolved !== 'en' && !loadedDictionaries.has(resolved)) {
+    void ensureLanguageLoaded(resolved);
   }
   if (changed) {
     notifyListeners();
@@ -218,8 +263,9 @@ export function interpolate(template: string, params?: TranslationParams): strin
   });
 }
 
-function lookupJa(key: string, context?: string): string {
-  const dict = loadedJaDictionary;
+function lookup(lang: ResolvedLanguage, key: string, context?: string): string {
+  if (lang === 'en') return key;
+  const dict = loadedDictionaries.get(lang);
   if (!dict) return key;
   if (context) {
     const ctxKey = `${context}::${key}`;
@@ -234,7 +280,7 @@ function lookupJa(key: string, context?: string): string {
 /**
  * Translate a UI string into the active language.
  * In English mode, returns the source key with `{var}` interpolation applied.
- * In Japanese mode, looks up the native Japanese translation in `JA_DICTIONARY`.
+ * Otherwise, looks up the native translation in the matching dictionary.
  */
 export function t(
   key: string,
@@ -245,12 +291,12 @@ export function t(
   if (lang === 'en') {
     return interpolate(key, params);
   }
-  return interpolate(lookupJa(key), params);
+  return interpolate(lookup(lang, key), params);
 }
 
 /**
  * Context-disambiguated translation for graphics/UI homonyms (e.g.
- * `tc('blendMode', 'Normal')` -> `'通常'`, `tc('layerStyle', 'Stroke')` -> `'境界線'`).
+ * `tc('blendMode', 'Normal')` -> `'通常'` / `'Normal'`).
  */
 export function tc(
   context: string,
@@ -262,7 +308,7 @@ export function tc(
   if (lang === 'en') {
     return interpolate(key, params);
   }
-  return interpolate(lookupJa(key, context), params);
+  return interpolate(lookup(lang, key, context), params);
 }
 
 /**
@@ -273,11 +319,13 @@ export function td(value: string, context?: string, langOverride?: ResolvedLangu
   if (!value) return value;
   const lang = langOverride ?? currentState.resolved;
   if (lang === 'en') return value;
-  return lookupJa(value, context);
+  return lookup(lang, value, context);
 }
 
 export function getLocaleTag(lang: ResolvedLanguage = currentState.resolved): string {
-  return lang === 'ja' ? 'ja-JP' : 'en-US';
+  if (lang === 'ja') return 'ja-JP';
+  if (lang === 'es') return 'es-ES';
+  return 'en-US';
 }
 
 export function formatLocaleDate(
@@ -360,7 +408,7 @@ export function isImeComposing(e: ImeKeyboardEventLike | null | undefined): bool
 }
 
 /**
- * Reactive React hook returning the active resolved language (`'en' | 'ja'`).
+ * Reactive React hook returning the active resolved language (`'en' | 'ja' | 'es'`).
  */
 export function useLanguage(): ResolvedLanguage {
   return useSyncExternalStore(
@@ -371,7 +419,7 @@ export function useLanguage(): ResolvedLanguage {
 }
 
 /**
- * Reactive React hook returning the user's language setting (`'auto' | 'en' | 'ja'`).
+ * Reactive React hook returning the user's language setting (`'auto' | 'en' | 'ja' | 'es'`).
  */
 export function useLanguagePreference(): AppLanguage {
   return useSyncExternalStore(
@@ -385,9 +433,15 @@ export interface I18nHookValue {
   readonly lang: ResolvedLanguage;
   readonly languagePreference: AppLanguage;
   readonly isJapanese: boolean;
-  readonly t: (key: string, params?: TranslationParams) => string;
-  readonly tc: (context: string, key: string, params?: TranslationParams) => string;
-  readonly td: (value: string, context?: string) => string;
+  readonly isSpanish: boolean;
+  readonly t: (key: string, params?: TranslationParams, langOverride?: ResolvedLanguage) => string;
+  readonly tc: (
+    context: string,
+    key: string,
+    params?: TranslationParams,
+    langOverride?: ResolvedLanguage
+  ) => string;
+  readonly td: (value: string, context?: string, langOverride?: ResolvedLanguage) => string;
   readonly formatDate: (date: Date | number | string, options?: Intl.DateTimeFormatOptions) => string;
   readonly formatDateTime: (
     date: Date | number | string,
@@ -402,7 +456,7 @@ const i18nBundleCache = new Map<string, I18nHookValue>();
 function getI18nBundleSnapshot(): I18nHookValue {
   const pref = currentState.preference;
   const lang = currentState.resolved;
-  const cacheKey = `${pref}:${lang}:${lang === 'ja' ? dictVersion : 0}`;
+  const cacheKey = `${pref}:${lang}:${lang === 'en' ? 0 : dictVersion}`;
   const cached = i18nBundleCache.get(cacheKey);
   if (cached) return cached;
 
@@ -410,10 +464,13 @@ function getI18nBundleSnapshot(): I18nHookValue {
     lang,
     languagePreference: pref,
     isJapanese: lang === 'ja',
-    t: (key: string, params?: TranslationParams) => t(key, params, lang),
-    tc: (context: string, key: string, params?: TranslationParams) =>
-      tc(context, key, params, lang),
-    td: (value: string, context?: string) => td(value, context, lang),
+    isSpanish: lang === 'es',
+    t: (key: string, params?: TranslationParams, langOverride?: ResolvedLanguage) =>
+      t(key, params, langOverride ?? lang),
+    tc: (context: string, key: string, params?: TranslationParams, langOverride?: ResolvedLanguage) =>
+      tc(context, key, params, langOverride ?? lang),
+    td: (value: string, context?: string, langOverride?: ResolvedLanguage) =>
+      td(value, context, langOverride ?? lang),
     formatDate: (date: Date | number | string, options?: Intl.DateTimeFormatOptions) =>
       formatLocaleDate(date, options, lang),
     formatDateTime: (date: Date | number | string, options?: Intl.DateTimeFormatOptions) =>

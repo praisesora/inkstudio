@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { uiStoreActions, useUiStore } from '../stores';
 import { isImeComposing, useI18n } from '../i18n';
+import type { ResolvedLanguage } from '../i18n';
 import type { CanvasColorMode, NewCanvasOptions } from '../types/editor';
 import type { ChromeStyle, DensityPreset } from '../types/appearance';
 import { ThemePreset } from '../types/settings';
@@ -81,6 +82,23 @@ export const WELCOME_QUICK_PRESETS: readonly WelcomeQuickPreset[] = [
     tag: '1:1',
   },
 ] as const;
+
+/** Order the language toggle cycles through (English → Spanish → Japanese → …). */
+const LANGUAGE_CYCLE: readonly ResolvedLanguage[] = ['en', 'es', 'ja'];
+
+/** Short badge shown on the toggle for each UI language. */
+const LANGUAGE_SHORT_LABELS: Record<ResolvedLanguage, string> = {
+  en: 'EN',
+  es: 'ES',
+  ja: '日本語',
+};
+
+/** Native name of each UI language. */
+const LANGUAGE_NATIVE_LABELS: Record<ResolvedLanguage, string> = {
+  en: 'English',
+  es: 'Español',
+  ja: '日本語',
+};
 
 interface WelcomeScreenProps {
   userName: string;
@@ -387,18 +405,29 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
               type="button"
               data-testid="welcome-language-toggle"
               onClick={() => {
-                const next = lang === 'ja' ? 'en' : 'ja';
+                const next =
+                  LANGUAGE_CYCLE[(LANGUAGE_CYCLE.indexOf(lang) + 1) % LANGUAGE_CYCLE.length];
                 uiStoreActions.setLanguage(next);
                 showToast(
-                  next === 'ja' ? '表示言語を日本語に変更しました' : 'Language changed to English'
+                  t('Language changed to {lang}', { lang: LANGUAGE_NATIVE_LABELS[next] }, next)
                 );
               }}
-              title={lang === 'ja' ? 'Switch to English' : '日本語に切り替え'}
-              aria-label={lang === 'ja' ? 'Switch language to English' : '表示言語を日本語に切り替え'}
+              title={`${LANGUAGE_NATIVE_LABELS[lang]} → ${LANGUAGE_NATIVE_LABELS[
+                LANGUAGE_CYCLE[(LANGUAGE_CYCLE.indexOf(lang) + 1) % LANGUAGE_CYCLE.length]
+              ]}`}
+              aria-label={`${LANGUAGE_NATIVE_LABELS[lang]} → ${LANGUAGE_NATIVE_LABELS[
+                LANGUAGE_CYCLE[(LANGUAGE_CYCLE.indexOf(lang) + 1) % LANGUAGE_CYCLE.length]
+              ]}`}
               className={`ui-icon-stroke h-[var(--ui-control-height)] flex items-center gap-1 px-2 text-[11px] font-medium text-ui-secondary hover:text-ui-primary transition-colors cursor-pointer shrink-0 ${secondaryBtnChrome}`}
             >
               <Globe className="w-3.5 h-3.5 text-ui-icon-muted" />
-              <span>{lang === 'ja' ? 'EN' : '日本語'}</span>
+              <span>
+                {
+                  LANGUAGE_SHORT_LABELS[
+                    LANGUAGE_CYCLE[(LANGUAGE_CYCLE.indexOf(lang) + 1) % LANGUAGE_CYCLE.length]
+                  ]
+                }
+              </span>
             </button>
 
             <nav

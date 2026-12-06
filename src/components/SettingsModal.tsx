@@ -30,7 +30,13 @@ import {
   Plus,
   Globe,
 } from 'lucide-react';
-import { AppLanguage, detectSystemLanguage, isImeComposing, useI18n } from '../i18n';
+import {
+  AppLanguage,
+  ResolvedLanguage,
+  detectSystemLanguage,
+  isImeComposing,
+  useI18n,
+} from '../i18n';
 import { isTauriEnvironment } from '../hooks/useMultiplayer';
 import { updaterService } from '../services/updaterService';
 import { useUpdaterStore } from '../stores/useUpdaterStore';
@@ -81,6 +87,13 @@ import {
   acquireNativeOsHotkeyRecording,
   subscribeNativeOsHotkeys,
 } from '../utils/nativeOsHotkeys';
+
+/** Native name of every UI language, shown as-is in the language picker. */
+const LANGUAGE_NATIVE_LABELS: Record<ResolvedLanguage, string> = {
+  en: 'English',
+  ja: '日本語',
+  es: 'Español',
+};
 
 interface SettingsModalProps {
   isOpen: boolean;
@@ -600,7 +613,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <div className="flex items-center gap-1.5">
                       <Globe className="w-3.5 h-3.5 text-ui-accent shrink-0" />
                       <h3 className="text-xs font-medium text-ui-primary">
-                        {lang === 'ja' ? '言語 (Language)' : 'Language / 言語'}
+                        {lang === 'ja'
+                          ? '言語 (Language / Idioma)'
+                          : lang === 'es'
+                            ? 'Idioma (Language)'
+                            : 'Language / 言語 / Idioma'}
                       </h3>
                     </div>
                     <p className="text-[11px] text-ui-muted mt-0.5">
@@ -613,11 +630,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         {
                           value: 'auto' as AppLanguage,
                           label: t('System Default ({lang})', {
-                            lang: detectSystemLanguage() === 'ja' ? '日本語' : 'English',
+                            lang: LANGUAGE_NATIVE_LABELS[detectSystemLanguage()],
                           }),
                         },
-                        { value: 'en' as AppLanguage, label: 'English' },
-                        { value: 'ja' as AppLanguage, label: '日本語' },
+                        { value: 'en' as AppLanguage, label: LANGUAGE_NATIVE_LABELS.en },
+                        { value: 'ja' as AppLanguage, label: LANGUAGE_NATIVE_LABELS.ja },
+                        { value: 'es' as AppLanguage, label: LANGUAGE_NATIVE_LABELS.es },
                       ] as const
                     ).map((opt) => {
                       const active = (localSettings.language ?? 'auto') === opt.value;
@@ -628,13 +646,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           data-testid={`settings-lang-${opt.value}`}
                           onClick={() => {
                             handleChange('language', opt.value);
-                            const nextResolved =
+                            const nextResolved: ResolvedLanguage =
                               opt.value === 'auto' ? detectSystemLanguage() : opt.value;
-                            const langLabel = nextResolved === 'ja' ? '日本語' : 'English';
                             onShowToast(
-                              nextResolved === 'ja'
-                                ? `表示言語を${langLabel}に変更しました`
-                                : `Language changed to ${langLabel}`
+                              t(
+                                'Language changed to {lang}',
+                                { lang: LANGUAGE_NATIVE_LABELS[nextResolved] },
+                                nextResolved
+                              )
                             );
                           }}
                           className={`h-6 px-2.5 rounded-ui-xs text-[11px] transition-colors cursor-pointer ${

@@ -7,8 +7,10 @@ import {
   formatLocaleDate,
   formatRelativeTime,
   getLanguagePreference,
+  getLocaleTag,
   getResolvedLanguage,
   isImeComposing,
+  registerEsDictionary,
   registerJaDictionary,
   resolveLanguage,
   sanitizeAppLanguage,
@@ -18,8 +20,10 @@ import {
   td,
 } from '../index';
 import { JA_DICTIONARY, JA_DICTIONARY_DOMAINS } from '../ja';
+import { ES_DICTIONARY, ES_DICTIONARY_DOMAINS } from '../es';
 
 registerJaDictionary(JA_DICTIONARY);
+registerEsDictionary(ES_DICTIONARY);
 import { DEFAULT_APP_SETTINGS, loadAppSettings, saveAppSettings } from '../../types/settings';
 import { DEFAULT_APPEARANCE_CONFIG } from '../../types/appearance';
 import { resolveAppearanceTokens } from '../../utils/themeEngine';
@@ -233,6 +237,11 @@ describe('Native Japanese Language Support (i18n)', () => {
       expect(sanitizeAppLanguage('ja-JP')).toBe('ja');
       expect(sanitizeAppLanguage('Japanese')).toBe('ja');
       expect(sanitizeAppLanguage('en-US')).toBe('en');
+      expect(sanitizeAppLanguage('es')).toBe('es');
+      expect(sanitizeAppLanguage('es-MX')).toBe('es');
+      expect(sanitizeAppLanguage('Español')).toBe('es');
+      expect(sanitizeAppLanguage('spanish')).toBe('es');
+      expect(sanitizeAppLanguage('castellano')).toBe('es');
       expect(sanitizeAppLanguage('invalid')).toBe(DEFAULT_APP_LANGUAGE);
       expect(sanitizeAppLanguage(null)).toBe(DEFAULT_APP_LANGUAGE);
     });
@@ -246,6 +255,15 @@ describe('Native Japanese Language Support (i18n)', () => {
       expect(resolveLanguage('ja', ['en-US'])).toBe('ja');
       expect(resolveLanguage('en', ['ja-JP'])).toBe('en');
       expect(resolveLanguage('auto', ['ja-JP'])).toBe('ja');
+    });
+
+    it('detects Spanish system locales when navigator languages start with es', () => {
+      expect(detectSystemLanguage(['es-MX', 'en-US'])).toBe('es');
+      expect(detectSystemLanguage(['es'])).toBe('es');
+      expect(detectSystemLanguage(['fr-FR', 'es-ES'])).toBe('es');
+      expect(detectSystemLanguage(['en-US', 'es-ES'])).toBe('en');
+      expect(resolveLanguage('es', ['en-US'])).toBe('es');
+      expect(resolveLanguage('auto', ['es-MX'])).toBe('es');
     });
 
     it('persists language preference cleanly in AppSettings', () => {
@@ -362,6 +380,61 @@ describe('Native Japanese Language Support (i18n)', () => {
       expect(t('Imported brush "{name}"', { name: 'Real G-Pen' })).toBe(
         'Imported brush "Real G-Pen"'
       );
+    });
+  });
+
+  describe('Spanish (es) dictionary integrity', () => {
+    it('keeps the exact same keys and placeholders as the Japanese baseline', () => {
+      const re = /\{([a-zA-Z0-9_]+)\}/g;
+      const getVars = (s: string) =>
+        Array.from(new Set(Array.from(String(s).matchAll(re), (m) => m[1]))).sort();
+
+      const mismatches: string[] = [];
+      for (const [key, jaValue] of Object.entries(JA_DICTIONARY)) {
+        const esValue = ES_DICTIONARY[key];
+        expect(esValue, `Missing ES translation for "${key}"`).toBeDefined();
+        expect(esValue.trim().length, `Empty ES value for "${key}"`).toBeGreaterThan(0);
+        const cleanKey = key.includes('::') ? key.split('::').slice(1).join('::') : key;
+        if (getVars(cleanKey).join(',') !== getVars(esValue).join(',')) {
+          mismatches.push(`"${key}" => "${esValue}" (${getVars(jaValue).join(',')})`);
+        }
+      }
+      expect(mismatches).toEqual([]);
+      expect(Object.keys(ES_DICTIONARY).length).toBe(Object.keys(JA_DICTIONARY).length);
+    });
+
+    it('has zero cross-domain conflicting Spanish values', () => {
+      const seen = new Map<string, { domain: string; value: string }>();
+      const conflicts: string[] = [];
+      for (const [domain, dict] of Object.entries(ES_DICTIONARY_DOMAINS)) {
+        for (const [key, value] of Object.entries(dict)) {
+          expect(value.trim().length, `Empty ES value in ${domain} for "${key}"`).toBeGreaterThan(0);
+          const prev = seen.get(key);
+          if (prev && prev.value !== value) {
+            conflicts.push(
+              `"${key}": [${prev.domain}]="${prev.value}" vs [${domain}]="${value}"`
+            );
+          } else {
+            seen.set(key, { domain, value });
+          }
+        }
+      }
+      expect(conflicts).toEqual([]);
+    });
+
+    it('translates core drawing terminology into Spanish', () => {
+      setLanguagePreference('es');
+      expect(getResolvedLanguage()).toBe('es');
+      expect(getLocaleTag()).toBe('es-ES');
+
+      expect(t('Cancel')).toBe('Cancelar');
+      expect(t('Save')).toBe('Guardar');
+      expect(tc('blendMode', 'Multiply')).toBe('Multiplicar');
+      expect(tc('blendMode', 'Normal')).toBe('Normal');
+
+      setLanguagePreference('en');
+      expect(t('Cancel', undefined, 'en')).toBe('Cancel');
+      expect(tc('blendMode', 'Multiply', undefined, 'en')).toBe('Multiply');
     });
   });
 
@@ -517,7 +590,7 @@ describe('Native Japanese Language Support (i18n)', () => {
       expect(getResolvedLanguage()).toBe('ja');
       expect(miniDoc.documentElement.lang).toBe('ja');
       expect(host.textContent).toContain('環境設定');
-      expect(host.textContent).toContain('言語 (Language)');
+      expect(host.textContent).toContain('言語 (Language');
       expect(host.textContent).toContain('ブラシ・筆圧');
       expect(host.textContent).toContain('ショートカット');
       expect(host.textContent).toContain('修飾キー');
@@ -552,6 +625,18 @@ describe('Native Japanese Language Support (i18n)', () => {
       expect(miniDoc.documentElement.lang).toBe('en');
       expect(host.textContent).toContain('New Canvas');
       expect(host.textContent).toContain('Open File');
+
+      // Spanish: cycle the welcome toggle once more (English -> Spanish)
+      await act(async () => {
+        host.getByTestId('welcome-language-toggle')!.click();
+        await Promise.resolve();
+      });
+
+      expect(getResolvedLanguage()).toBe('es');
+      expect(miniDoc.documentElement.lang).toBe('es');
+      expect(host.textContent).toContain('Nuevo lienzo');
+      expect(host.textContent).toContain('Abrir archivo');
+      expect(onShowToast).toHaveBeenCalledWith('Idioma cambiado a Español');
     });
   });
 });
