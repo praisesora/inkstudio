@@ -752,7 +752,9 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
   }, []);
 
   const handleLayerPointerDown = (e: React.PointerEvent<HTMLDivElement>, layerId: string) => {
-    if (e.button !== 0 || editingLayerId !== null || filterResult.isActive) return;
+    if (e.button !== 0 || e.isPrimary === false || editingLayerId !== null || filterResult.isActive) {
+      return;
+    }
     const target = e.target as HTMLElement | null;
     if (target?.closest('button, input, select, textarea, [data-no-drag]')) return;
 
@@ -761,16 +763,61 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
 
     const rowEl = e.currentTarget;
     const pointerId = e.pointerId;
+    const sawPrimaryButtonDown = typeof e.buttons === 'number' && (e.buttons & 1) !== 0;
     const releaseLock = acquireWorkspaceInteractionLock('layer-reorder-drag');
-    try {
-      rowEl.setPointerCapture?.(pointerId);
-    } catch {
-      // Ignore synthetic pointer events
-    }
 
     dragRef.current = { active: false, layerId, startX: e.clientX, startY: e.clientY };
     dropIndicatorRef.current = null;
     let cleanedUp = false;
+
+    const matchesPointer = (evt: Event): boolean => {
+      const evId = (evt as PointerEvent).pointerId;
+      if (typeof evId !== 'number' || typeof pointerId !== 'number') return true;
+      return evId === pointerId;
+    };
+
+    const findTargetLayerRow = (clientX: number, clientY: number): HTMLElement | null => {
+      if (typeof document !== 'undefined' && typeof document.elementFromPoint === 'function') {
+        const hovered = document.elementFromPoint(clientX, clientY) as HTMLElement | null;
+        const directRow = hovered?.closest?.('[data-layer-id]') as HTMLElement | null;
+        if (directRow) return directRow;
+      }
+
+      const container = layerListContainerRef.current;
+      if (!container || typeof container.getBoundingClientRect !== 'function') return null;
+      const cRect = container.getBoundingClientRect();
+      if (
+        cRect.width <= 0 ||
+        cRect.height <= 0 ||
+        clientX < cRect.left - 32 ||
+        clientX > cRect.right + 32 ||
+        clientY < cRect.top - 16 ||
+        clientY > cRect.bottom + 16
+      ) {
+        return null;
+      }
+
+      const rowNodes = container.querySelectorAll?.('[data-layer-id]');
+      if (!rowNodes || rowNodes.length === 0) return null;
+
+      let bestRow: HTMLElement | null = null;
+      let bestDist = Infinity;
+      for (let i = 0; i < rowNodes.length; i++) {
+        const candidate = rowNodes[i] as HTMLElement;
+        if (typeof candidate.getBoundingClientRect !== 'function') continue;
+        const rect = candidate.getBoundingClientRect();
+        if (rect.height <= 0) continue;
+        if (clientY >= rect.top && clientY <= rect.bottom) {
+          return candidate;
+        }
+        const dist = clientY < rect.top ? rect.top - clientY : clientY - rect.bottom;
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestRow = candidate;
+        }
+      }
+      return bestRow;
+    };
 
     let autoScrollTimer: number | null = null;
     const stopAutoScroll = () => {
@@ -780,106 +827,16 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
       }
     };
 
-    const handlePointerMove = (moveEvt: PointerEvent) => {
-      const dx = moveEvt.clientX - dragRef.current.startX;
-      const dy = moveEvt.clientY - dragRef.current.startY;
-
-      if (!dragRef.current.active) {
-        if (dx * dx + dy * dy >= 16) {
-          dragRef.current.active = true;
-          setDraggedLayerId(layerId);
-          document.body.style.userSelect = 'none';
-          document.body.style.cursor = 'grabbing';
-        } else {
-          return;
-        }
-      }
-
-      const container = layerListContainerRef.current;
-      if (container) {
-        const cRect = container.getBoundingClientRect();
-        const topDist = moveEvt.clientY - cRect.top;
-        const bottomDist = cRect.bottom - moveEvt.clientY;
-        stopAutoScroll();
-        if (topDist < 32 && topDist > -30 && container.scrollTop > 0) {
-          autoScrollTimer = window.setInterval(() => {
-            container.scrollTop -= 7;
-          }, 16);
-        } else if (
-          bottomDist < 32 &&
-          bottomDist > -30 &&
-          container.scrollTop + container.clientHeight < container.scrollHeight
-        ) {
-          autoScrollTimer = window.setInterval(() => {
-            container.scrollTop += 7;
-          }, 16);
-        }
-      }
-
-      const hovered = document.elementFromPoint(moveEvt.clientX, moveEvt.clientY) as HTMLElement | null;
-      const row = hovered?.closest('[data-layer-id]') as HTMLElement | null;
-      if (!row) {
-        if (dropIndicatorRef.current) {
-          dropIndicatorRef.current = null;
-          setDropIndicator(null);
-        }
-        return;
-      }
-
-      const draggedIds =
-        selectedLayerIds && selectedLayerIds.includes(layerId) ? selectedLayerIds : [layerId];
-      const targetId = row.dataset.layerId;
-      if (!targetId || draggedIds.includes(targetId)) {
-        if (dropIndicatorRef.current) {
-          dropIndicatorRef.current = null;
-          setDropIndicator(null);
-        }
-        return;
-      }
-
-      const targetLayer = layers.find((l) => l.id === targetId);
-      if (!targetLayer) return;
-
-      let isDescendant = false;
-      for (const dId of draggedIds) {
-        const draggedItem = layers.find((l) => l.id === dId);
-        if (isFolderLikeLayer(draggedItem)) {
-          let curr: LayerItem | undefined = targetLayer;
-          while (curr) {
-            if (curr.id === dId) {
-              isDescendant = true;
-              break;
-            }
-            curr = layers.find((l) => l.id === curr?.parentId);
-          }
-        }
-        if (isDescendant) break;
-      }
-      if (isDescendant) return;
-
-      const rect = row.getBoundingClientRect();
-      const yRatio = (moveEvt.clientY - rect.top) / rect.height;
-      let position: 'above' | 'below' | 'inside';
-      if (isFolderLikeLayer(targetLayer)) {
-        position = yRatio > 0.25 && yRatio < 0.75 ? 'inside' : yRatio <= 0.25 ? 'above' : 'below';
-      } else {
-        position = yRatio <= 0.5 ? 'above' : 'below';
-      }
-
-      const nextIndicator = { id: targetId, position };
-      dropIndicatorRef.current = nextIndicator;
-      setDropIndicator(nextIndicator);
-    };
-
     const cleanupListeners = () => {
       if (cleanedUp) return;
       cleanedUp = true;
       window.removeEventListener('pointermove', handlePointerMove);
       window.removeEventListener('pointerup', handlePointerUp);
       window.removeEventListener('pointercancel', handlePointerCancel);
-      rowEl.removeEventListener?.('lostpointercapture', handlePointerCancel);
+      window.removeEventListener('blur', handleWindowAbort);
+      window.removeEventListener('keydown', handleKeyDown);
       try {
-        if (rowEl.hasPointerCapture?.(pointerId)) {
+        if (typeof pointerId === 'number' && rowEl.hasPointerCapture?.(pointerId)) {
           rowEl.releasePointerCapture?.(pointerId);
         }
       } catch {
@@ -894,24 +851,24 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
       releaseLock();
     };
 
-    const handlePointerCancel = () => {
-      cleanupListeners();
+    const resetDragState = () => {
       dragRef.current = { active: false, layerId: null, startX: 0, startY: 0 };
       dropIndicatorRef.current = null;
       setDraggedLayerId(null);
       setDropIndicator(null);
     };
 
-    const handlePointerUp = () => {
+    const finishDrag = () => {
+      const wasActive = dragRef.current.active;
+      const currentIndicator = dropIndicatorRef.current;
       cleanupListeners();
 
-      if (dragRef.current.active) {
+      if (wasActive) {
         justDraggedRef.current = true;
         setTimeout(() => {
           justDraggedRef.current = false;
         }, 100);
 
-        const currentIndicator = dropIndicatorRef.current;
         const draggedIds =
           selectedLayerIds && selectedLayerIds.includes(layerId) ? selectedLayerIds : [layerId];
         if (currentIndicator && !draggedIds.includes(currentIndicator.id) && onReorderLayers) {
@@ -919,17 +876,153 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
         }
       }
 
-      dragRef.current = { active: false, layerId: null, startX: 0, startY: 0 };
-      dropIndicatorRef.current = null;
-      setDraggedLayerId(null);
-      setDropIndicator(null);
+      resetDragState();
+    };
+
+    const cancelDrag = () => {
+      cleanupListeners();
+      resetDragState();
+    };
+
+    const handlePointerMove = (moveEvt: PointerEvent) => {
+      if (!matchesPointer(moveEvt)) return;
+
+      // If contact ended and pen/mouse is now hovering (e.g. missed pointerup on stylus lift), finish cleanly.
+      if (sawPrimaryButtonDown && typeof moveEvt.buttons === 'number' && (moveEvt.buttons & 1) === 0) {
+        finishDrag();
+        return;
+      }
+
+      const dx = moveEvt.clientX - dragRef.current.startX;
+      const dy = moveEvt.clientY - dragRef.current.startY;
+
+      if (!dragRef.current.active) {
+        if (dx * dx + dy * dy >= 16) {
+          dragRef.current.active = true;
+          try {
+            if (typeof pointerId === 'number') {
+              rowEl.setPointerCapture?.(pointerId);
+            }
+          } catch {
+            // Ignore synthetic or unavailable pointer capture
+          }
+          setDraggedLayerId(layerId);
+          document.body.style.userSelect = 'none';
+          document.body.style.cursor = 'grabbing';
+        } else {
+          return;
+        }
+      }
+
+      moveEvt.preventDefault?.();
+
+      const container = layerListContainerRef.current;
+      if (container) {
+        const cRect = container.getBoundingClientRect();
+        const topDist = moveEvt.clientY - cRect.top;
+        const bottomDist = cRect.bottom - moveEvt.clientY;
+        const inHorizontalBand =
+          moveEvt.clientX >= cRect.left - 32 && moveEvt.clientX <= cRect.right + 32;
+        stopAutoScroll();
+        if (inHorizontalBand && topDist < 32 && topDist > -30 && container.scrollTop > 0) {
+          autoScrollTimer = window.setInterval(() => {
+            container.scrollTop -= 7;
+          }, 16);
+        } else if (
+          inHorizontalBand &&
+          bottomDist < 32 &&
+          bottomDist > -30 &&
+          container.scrollTop + container.clientHeight < container.scrollHeight
+        ) {
+          autoScrollTimer = window.setInterval(() => {
+            container.scrollTop += 7;
+          }, 16);
+        }
+      }
+
+      const row = findTargetLayerRow(moveEvt.clientX, moveEvt.clientY);
+      if (!row) {
+        if (dropIndicatorRef.current) {
+          dropIndicatorRef.current = null;
+          setDropIndicator(null);
+        }
+        return;
+      }
+
+      const draggedIds =
+        selectedLayerIds && selectedLayerIds.includes(layerId) ? selectedLayerIds : [layerId];
+      const targetId = row.dataset?.layerId ?? row.getAttribute?.('data-layer-id') ?? undefined;
+      if (!targetId || draggedIds.includes(targetId)) {
+        if (dropIndicatorRef.current) {
+          dropIndicatorRef.current = null;
+          setDropIndicator(null);
+        }
+        return;
+      }
+
+      const currentLayers = layersRef.current;
+      const targetLayer = currentLayers.find((l) => l.id === targetId);
+      if (!targetLayer) return;
+
+      let isDescendant = false;
+      for (const dId of draggedIds) {
+        const draggedItem = currentLayers.find((l) => l.id === dId);
+        if (isFolderLikeLayer(draggedItem)) {
+          let curr: LayerItem | undefined = targetLayer;
+          while (curr) {
+            if (curr.id === dId) {
+              isDescendant = true;
+              break;
+            }
+            curr = currentLayers.find((l) => l.id === curr?.parentId);
+          }
+        }
+        if (isDescendant) break;
+      }
+      if (isDescendant) return;
+
+      const rect = row.getBoundingClientRect();
+      const yRatio = Math.max(0, Math.min(1, (moveEvt.clientY - rect.top) / Math.max(1, rect.height)));
+      let position: 'above' | 'below' | 'inside';
+      if (isFolderLikeLayer(targetLayer)) {
+        position = yRatio > 0.25 && yRatio < 0.75 ? 'inside' : yRatio <= 0.25 ? 'above' : 'below';
+      } else {
+        position = yRatio <= 0.5 ? 'above' : 'below';
+      }
+
+      const nextIndicator = { id: targetId, position };
+      dropIndicatorRef.current = nextIndicator;
+      setDropIndicator(nextIndicator);
+    };
+
+    const handlePointerCancel = (cancelEvt: PointerEvent) => {
+      if (!matchesPointer(cancelEvt)) return;
+      cancelDrag();
+    };
+
+    const handlePointerUp = (upEvt: PointerEvent) => {
+      if (!matchesPointer(upEvt)) return;
+      finishDrag();
+    };
+
+    const handleWindowAbort = () => {
+      cancelDrag();
+    };
+
+    const handleKeyDown = (keyEvt: KeyboardEvent) => {
+      if (keyEvt.key === 'Escape' && dragRef.current.active) {
+        keyEvt.preventDefault();
+        keyEvt.stopPropagation();
+        cancelDrag();
+      }
     };
 
     activeDragCleanupRef.current = cleanupListeners;
-    window.addEventListener('pointermove', handlePointerMove);
+    window.addEventListener('pointermove', handlePointerMove, { passive: false });
     window.addEventListener('pointerup', handlePointerUp);
     window.addEventListener('pointercancel', handlePointerCancel);
-    rowEl.addEventListener?.('lostpointercapture', handlePointerCancel);
+    window.addEventListener('blur', handleWindowAbort);
+    window.addEventListener('keydown', handleKeyDown);
   };
 
   return (
@@ -1767,11 +1860,13 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                         data-layer-active={isActive ? 'true' : 'false'}
                         data-layer-color-label={layer.colorLabel || 'none'}
                         data-layer-solo={isSoloed ? 'true' : undefined}
+                        draggable={false}
                         style={
                           colorLabelPreset && !isSelected && !isDropInside
                             ? { backgroundColor: colorLabelPreset.rowTint }
                             : undefined
                         }
+                        onDragStart={(e) => e.preventDefault()}
                         onPointerDown={(e) => handleLayerPointerDown(e, layer.id)}
                         onClick={(e) => {
                           if (justDraggedRef.current) return;
@@ -1802,6 +1897,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                         onContextMenu={(e) => {
                           e.preventDefault();
                           e.stopPropagation();
+                          if (dragRef.current.active || justDraggedRef.current) return;
                           if (selectedLayerIds && !selectedLayerIds.includes(layer.id)) {
                             onToggleLayerSelection
                               ? onToggleLayerSelection(layer.id, false, false)
@@ -1809,7 +1905,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                           }
                           setContextMenu({ layerId: layer.id, x: e.clientX, y: e.clientY });
                         }}
-                        className={`group relative flex items-center rounded-ui-xs border transition-colors select-none ${
+                        className={`group relative flex items-center rounded-ui-xs border transition-colors select-none touch-none ${
                           isFolder ? thumbMetrics.folderRowPadClass : thumbMetrics.rowPadClass
                         } ${
                           isDropInside
@@ -1964,6 +2060,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                                 data-testid={`layer-thumb-${layer.id}`}
                                 onClick={(e) => {
                                   e.stopPropagation();
+                                  if (justDraggedRef.current) return;
                                   onSelectLayer(layer.id);
                                   onSelectEditTarget?.('layer');
                                 }}
@@ -1981,6 +2078,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                                 data-testid={`layer-thumb-${layer.id}`}
                                 onClick={(e) => {
                                   e.stopPropagation();
+                                  if (justDraggedRef.current) return;
                                   onSelectLayer(layer.id);
                                   onSelectEditTarget?.('layer');
                                 }}
@@ -2003,6 +2101,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                                 data-testid={`layer-thumb-${layer.id}`}
                                 onClick={(e) => {
                                   e.stopPropagation();
+                                  if (justDraggedRef.current) return;
                                   onSelectLayer(layer.id);
                                   onSelectEditTarget?.('layer');
                                 }}
@@ -2018,7 +2117,8 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                                   <img
                                     src={layer.thumbnailUrl}
                                     alt=""
-                                    className="w-full h-full object-cover"
+                                    draggable={false}
+                                    className="w-full h-full object-cover pointer-events-none select-none"
                                   />
                                 ) : (
                                   <div
@@ -2039,6 +2139,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                                 style={maskBoxStyle}
                                 onClick={(e) => {
                                   e.stopPropagation();
+                                  if (justDraggedRef.current) return;
                                   onSelectLayer(layer.id);
                                   onSelectEditTarget?.('mask');
                                 }}
@@ -2053,7 +2154,8 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                                   <img
                                     src={layer.maskThumbnailUrl}
                                     alt=""
-                                    className="w-full h-full object-cover"
+                                    draggable={false}
+                                    className="w-full h-full object-cover pointer-events-none select-none"
                                   />
                                 ) : (
                                   <div className="w-full h-full bg-white" />

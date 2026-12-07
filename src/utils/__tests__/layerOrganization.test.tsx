@@ -14,6 +14,10 @@ import {
 } from '../layerOrganization';
 import { sanitizeJsonLayer } from '../saveManager/types';
 import { sanitizeWireLayerPatch } from '../collabSyncUtils';
+import {
+  isWorkspaceInteractionActive,
+  releaseAllWorkspaceInteractionLocks,
+} from '../workspacePointerGuard';
 
 class MiniText {
   nodeType = 3;
@@ -39,13 +43,79 @@ class MiniEl extends EventTarget {
   style: Record<string, string> = {};
   className = '';
   disabled = false;
+  draggable = true;
   value = '';
   attrs = new Map<string, string>();
+  capturedPointers = new Set<number>();
+  rect = { left: 0, top: 0, width: 200, height: 28, right: 200, bottom: 28 };
+  scrollTop = 0;
+  scrollHeight = 200;
+  clientHeight = 200;
 
   constructor(tag: string, public ownerDocument: MiniDoc) {
     super();
     this.nodeName = tag.toUpperCase();
     this.tagName = tag.toUpperCase();
+  }
+
+  get dataset(): Record<string, string | undefined> {
+    const out: Record<string, string | undefined> = {};
+    for (const [k, v] of this.attrs.entries()) {
+      if (k.startsWith('data-')) {
+        const camel = k
+          .slice(5)
+          .replace(/-([a-z])/g, (_, ch: string) => ch.toUpperCase());
+        out[camel] = v;
+      }
+    }
+    return out;
+  }
+
+  setPointerCapture(pointerId: number) {
+    this.capturedPointers.add(pointerId);
+  }
+
+  hasPointerCapture(pointerId: number) {
+    return this.capturedPointers.has(pointerId);
+  }
+
+  releasePointerCapture(pointerId: number) {
+    this.capturedPointers.delete(pointerId);
+  }
+
+  closest(selector: string): MiniEl | null {
+    const parts = selector.split(',').map((s) => s.trim());
+    let cur: MiniEl | null = this;
+    while (cur) {
+      for (const part of parts) {
+        if (part.startsWith('[') && part.endsWith(']')) {
+          const attr = part.slice(1, -1);
+          if (cur.attrs.has(attr)) return cur;
+        } else if (cur.tagName.toLowerCase() === part.toLowerCase()) {
+          return cur;
+        }
+      }
+      cur = cur.parentNode;
+    }
+    return null;
+  }
+
+  querySelectorAll(selector: string): MiniEl[] {
+    if (selector.startsWith('[') && selector.endsWith(']')) {
+      return this.findAllByAttr(selector.slice(1, -1));
+    }
+    const tag = selector.toUpperCase();
+    const out: MiniEl[] = [];
+    const walk = (el: MiniEl) => {
+      for (const c of el.childNodes) {
+        if (c instanceof MiniEl) {
+          if (c.tagName === tag) out.push(c);
+          walk(c);
+        }
+      }
+    };
+    walk(this);
+    return out;
   }
 
   get firstChild() {
@@ -73,14 +143,9 @@ class MiniEl extends EventTarget {
 
   getBoundingClientRect() {
     return {
-      left: 0,
-      top: 0,
-      width: 200,
-      height: 28,
-      right: 200,
-      bottom: 28,
-      x: 0,
-      y: 0,
+      ...this.rect,
+      x: this.rect.left,
+      y: this.rect.top,
       toJSON: () => ({}),
     };
   }
@@ -132,6 +197,8 @@ class MiniEl extends EventTarget {
 
   setAttribute(k: string, v: string) {
     this.attrs.set(k, String(v));
+    if (k === 'class') this.className = String(v);
+    if (k === 'draggable') this.draggable = String(v) !== 'false';
   }
 
   getAttribute(k: string): string | null {
@@ -186,6 +253,7 @@ interface MiniDoc {
   addEventListener: EventTarget['addEventListener'];
   removeEventListener: EventTarget['removeEventListener'];
   dispatchEvent: EventTarget['dispatchEvent'];
+  elementFromPoint?: (x: number, y: number) => MiniEl | null;
 }
 
 function installMiniDom() {
@@ -253,7 +321,11 @@ function installMiniDom() {
 
   return {
     container,
+    mockDoc,
+    mockWin,
+    winTarget,
     cleanup: () => {
+      releaseAllWorkspaceInteractionLocks();
       for (const [k, v] of Object.entries(saved)) {
         if (v === undefined) delete g[k];
         else g[k] = v;
@@ -605,5 +677,257 @@ describe('RightSidebar Layer Organization UI (Search/Filter, Color Labels, Alt+C
         .dispatchEvent(new Event('click', { bubbles: true }));
     });
     expect(onSetLayerColorLabel).toHaveBeenCalledWith('layer-bg', 'cyan' satisfies LayerColorLabel);
+  });
+
+  it('reorders layers reliably with stylus pen input (touch-none, palm-cancel isolation, gap hit-test, lostpointercapture resilience, and hover lift fallback)', () => {
+    const layers: LayerItem[] = [
+      {
+        id: 'layer-top',
+        name: 'Top Ink',
+        type: 'raster',
+        parentId: null,
+        visible: true,
+        opacity: 1,
+        blendMode: 'normal',
+        locked: false,
+        thumbnailUrl: 'data:image/png;base64,AA==',
+        maskThumbnailUrl: 'data:image/png;base64,BB==',
+        hasMask: true,
+      },
+      {
+        id: 'layer-mid',
+        name: 'Mid Color',
+        type: 'raster',
+        parentId: null,
+        visible: true,
+        opacity: 1,
+        blendMode: 'normal',
+        locked: false,
+      },
+      {
+        id: 'layer-bot',
+        name: 'Background',
+        type: 'raster',
+        parentId: null,
+        visible: true,
+        opacity: 1,
+        blendMode: 'normal',
+        locked: false,
+      },
+    ];
+    const onReorderLayers = vi.fn();
+
+    act(() => {
+      root = createRoot(dom.container as unknown as Element);
+      root.render(
+        <RightSidebar
+          dockedMode="layers"
+          hideColorPanel
+          hasOpenDocument
+          layers={layers}
+          activeLayerId="layer-top"
+          historyList={[]}
+          historyIndex={-1}
+          onJumpToHistory={vi.fn()}
+          canUndo={false}
+          canRedo={false}
+          onUndo={vi.fn()}
+          onRedo={vi.fn()}
+          onSelectLayer={vi.fn()}
+          onAddLayer={vi.fn()}
+          onDuplicateLayer={vi.fn()}
+          onDeleteLayer={vi.fn()}
+          onToggleVisibility={vi.fn()}
+          onSetOpacity={vi.fn()}
+          onSetBlendMode={vi.fn()}
+          onToggleLock={vi.fn()}
+          onToggleCollapse={vi.fn()}
+          onRenameLayer={vi.fn()}
+          onMoveLayerToFolder={vi.fn()}
+          onReorderLayers={onReorderLayers}
+        />
+      );
+    });
+
+    const getReactProps = (el: MiniEl): Record<string, any> => {
+      const key = Object.keys(el).find((k) => k.startsWith('__reactProps$'));
+      return key ? ((el as unknown as Record<string, any>)[key] ?? {}) : {};
+    };
+
+    const stack = dom.container.findByAttr('data-testid', 'layers-scroll-stack')!;
+    const topRow = dom.container.findByAttr('data-layer-id', 'layer-top')!;
+    const midRow = dom.container.findByAttr('data-layer-id', 'layer-mid')!;
+    const botRow = dom.container.findByAttr('data-layer-id', 'layer-bot')!;
+
+    // 1. Layer rows MUST set touch-none + draggable=false and thumbnails MUST disable native HTML5 drag
+    expect(topRow.className).toContain('touch-none');
+    expect(topRow.draggable).toBe(false);
+    const thumbImgs = topRow.querySelectorAll('img');
+    expect(thumbImgs.length).toBe(2);
+    for (const img of thumbImgs) {
+      expect(img.draggable).toBe(false);
+      expect(img.className).toContain('pointer-events-none');
+    }
+
+    // Layout geometry with 2px gaps between rows inside layers-scroll-stack
+    stack.rect = { left: 1000, top: 100, right: 1240, bottom: 300, width: 240, height: 200 };
+    topRow.rect = { left: 1006, top: 104, right: 1234, bottom: 136, width: 228, height: 32 };
+    midRow.rect = { left: 1006, top: 138, right: 1234, bottom: 170, width: 228, height: 32 };
+    botRow.rect = { left: 1006, top: 172, right: 1234, bottom: 204, width: 228, height: 32 };
+
+    // Simulate elementFromPoint missing rows (e.g., landing in 2px gap or container padding)
+    dom.mockDoc.elementFromPoint = (_x, _y) => stack;
+
+    const dispatchWinPointer = (type: string, init: Record<string, unknown>) => {
+      const ev = Object.assign(new Event(type, { bubbles: true, cancelable: true }), init);
+      dom.winTarget.dispatchEvent(ev);
+    };
+
+    // 2. Pen drag from layer-top over gap/midRow -> bottom half of layer-bot
+    act(() => {
+      getReactProps(topRow).onPointerDown({
+        button: 0,
+        buttons: 1,
+        isPrimary: true,
+        pointerId: 42,
+        pointerType: 'pen',
+        clientX: 1100,
+        clientY: 120,
+        target: topRow,
+        currentTarget: topRow,
+      });
+    });
+    expect(isWorkspaceInteractionActive()).toBe(true);
+    // Capture is deferred until drag threshold is crossed so taps/double-taps stay intact
+    expect(topRow.hasPointerCapture(42)).toBe(false);
+
+    // Move pen past drag threshold into the 2px gap between midRow (bottom 170) and botRow (top 172)
+    act(() => {
+      dispatchWinPointer('pointermove', {
+        pointerId: 42,
+        pointerType: 'pen',
+        buttons: 1,
+        clientX: 1100,
+        clientY: 171,
+      });
+    });
+    expect(topRow.hasPointerCapture(42)).toBe(true);
+
+    // Unrelated palm touch pointercancel & stray mouse hover must NOT abort or hijack the pen drag
+    act(() => {
+      dispatchWinPointer('pointercancel', {
+        pointerId: 99,
+        pointerType: 'touch',
+      });
+      dispatchWinPointer('pointermove', {
+        pointerId: 1,
+        pointerType: 'mouse',
+        buttons: 0,
+        clientX: 50,
+        clientY: 50,
+      });
+      // Spurious lostpointercapture on rowEl must NOT cancel active window-tracked drag
+      topRow.dispatchEvent(new Event('lostpointercapture'));
+    });
+    expect(isWorkspaceInteractionActive()).toBe(true);
+
+    // Move pen to bottom half of botRow (y = 196) even slightly outside row left padding (x = 1002)
+    act(() => {
+      dispatchWinPointer('pointermove', {
+        pointerId: 42,
+        pointerType: 'pen',
+        buttons: 1,
+        clientX: 1002,
+        clientY: 196,
+      });
+    });
+
+    // Windows Ink press-and-hold contextmenu during active drag must be suppressed
+    act(() => {
+      topRow.dispatchEvent(
+        Object.assign(new Event('contextmenu', { bubbles: true, cancelable: true }), {
+          clientX: 1002,
+          clientY: 196,
+        })
+      );
+    });
+    expect(dom.container.findByAttr('data-testid', 'context-menu-color-labels')).toBeNull();
+
+    // Release pen -> commits reorder!
+    act(() => {
+      dispatchWinPointer('pointerup', {
+        pointerId: 42,
+        pointerType: 'pen',
+        buttons: 0,
+        clientX: 1002,
+        clientY: 196,
+      });
+    });
+    expect(onReorderLayers).toHaveBeenCalledTimes(1);
+    expect(onReorderLayers).toHaveBeenCalledWith('layer-top', 'layer-bot', 'below');
+    expect(isWorkspaceInteractionActive()).toBe(false);
+
+    // 3. Missed pointerup on pen lift (hover pointermove with buttons === 0) still commits cleanly
+    onReorderLayers.mockClear();
+    act(() => {
+      getReactProps(botRow).onPointerDown({
+        button: 0,
+        buttons: 1,
+        isPrimary: true,
+        pointerId: 43,
+        pointerType: 'pen',
+        clientX: 1100,
+        clientY: 188,
+        target: botRow,
+        currentTarget: botRow,
+      });
+    });
+    act(() => {
+      dispatchWinPointer('pointermove', {
+        pointerId: 43,
+        pointerType: 'pen',
+        buttons: 1,
+        clientX: 1100,
+        clientY: 110,
+      });
+      dispatchWinPointer('pointermove', {
+        pointerId: 43,
+        pointerType: 'pen',
+        buttons: 0,
+        clientX: 1100,
+        clientY: 110,
+      });
+    });
+    expect(onReorderLayers).toHaveBeenCalledTimes(1);
+    expect(onReorderLayers).toHaveBeenCalledWith('layer-bot', 'layer-top', 'above');
+    expect(isWorkspaceInteractionActive()).toBe(false);
+
+    // 4. Escape key aborts active drag without reordering
+    onReorderLayers.mockClear();
+    act(() => {
+      getReactProps(topRow).onPointerDown({
+        button: 0,
+        buttons: 1,
+        isPrimary: true,
+        pointerId: 44,
+        pointerType: 'pen',
+        clientX: 1100,
+        clientY: 120,
+        target: topRow,
+        currentTarget: topRow,
+      });
+      dispatchWinPointer('pointermove', {
+        pointerId: 44,
+        pointerType: 'pen',
+        buttons: 1,
+        clientX: 1100,
+        clientY: 196,
+      });
+      dom.winTarget.dispatchEvent(
+        Object.assign(new Event('keydown', { bubbles: true, cancelable: true }), { key: 'Escape' })
+      );
+    });
+    expect(onReorderLayers).not.toHaveBeenCalled();
+    expect(isWorkspaceInteractionActive()).toBe(false);
   });
 });
