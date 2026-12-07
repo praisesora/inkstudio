@@ -1108,14 +1108,14 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
         <input
           ref={fileInputRef}
           type="file"
-          accept=".ink,.psd,.psb,.clip,.csp,.lip,.png,.jpg,.jpeg,.webp,.bmp,.gif,.svg,.inkb,.sut,.sora"
+          accept=".ink,.psd,.psb,.clip,.csp,.lip,.png,.jpg,.jpeg,.webp,.bmp,.gif,.svg,.ico,.tif,.tiff,.heic,.heif,.avif,.tga,.inkb,.sut,.sora"
           onChange={handleFileInputChange}
           className="hidden"
         />
         <input
           ref={pasteFileInputRef}
           type="file"
-          accept=".png,.jpg,.jpeg,.webp,.bmp,.gif,.svg,.ico,image/*"
+          accept=".png,.jpg,.jpeg,.webp,.bmp,.gif,.svg,.ico,.tif,.tiff,.heic,.heif,.avif,.tga,image/*"
           onChange={handlePasteFileInputChange}
           className="hidden"
         />

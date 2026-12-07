@@ -476,6 +476,10 @@ pub fn open_document_from_bytes(
         || lower.ends_with(".ico")
         || lower.ends_with(".tif")
         || lower.ends_with(".tiff")
+        || lower.ends_with(".heic")
+        || lower.ends_with(".heif")
+        || lower.ends_with(".avif")
+        || lower.ends_with(".tga")
     {
         let (w, h, rgba) = crate::wic_codec::decode_image_rgba8(bytes)?;
         let stem = std::path::Path::new(&file_name)

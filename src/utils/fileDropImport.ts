@@ -26,6 +26,11 @@ const EXTENSION_TO_MIME: Record<string, string> = {
   '.svg': 'image/svg+xml',
   '.avif': 'image/avif',
   '.ico': 'image/x-icon',
+  '.tif': 'image/tiff',
+  '.tiff': 'image/tiff',
+  '.heic': 'image/heic',
+  '.heif': 'image/heif',
+  '.tga': 'image/x-tga',
 };
 
 const MODEL_3D_EXTENSION_TO_MIME: Record<string, string> = {

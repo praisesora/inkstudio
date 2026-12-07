@@ -557,6 +557,114 @@ mod win_save_dialog {
     }
 }
 
+/// macOS Save dialog (`NSSavePanel`), run modally on the main thread.
+#[cfg(target_os = "macos")]
+mod mac_save_dialog {
+    use super::*;
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSModalResponseOK, NSSavePanel};
+    use objc2_foundation::{NSArray, NSString, NSURL};
+
+    fn run_panel(
+        suggested_name: &str,
+        filters: &[SaveFilterSpec],
+        default_filter_index: usize,
+        title: Option<&str>,
+        initial_dir: Option<&Path>,
+    ) -> Result<NativePickSavePathResult, String> {
+        let mtm = MainThreadMarker::new().ok_or("Save dialog must run on the main thread")?;
+        let idx = default_filter_index.min(filters.len().saturating_sub(1));
+        let exts: Vec<String> = filters
+            .get(idx)
+            .map(|f| {
+                f.extensions
+                    .iter()
+                    .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
+                    .filter(|e| !e.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let safe_initial = sanitize_suggested_filename(suggested_name);
+        let name = match exts.first() {
+            Some(ext) if Path::new(&safe_initial).extension().is_none() => format!("{safe_initial}.{ext}"),
+            _ => safe_initial.clone(),
+        };
+
+        let panel = NSSavePanel::savePanel(mtm);
+        panel.setNameFieldStringValue(&NSString::from_str(&name));
+        panel.setCanCreateDirectories(true);
+        if !exts.is_empty() {
+            let types: Vec<_> = exts.iter().map(|e| NSString::from_str(e)).collect();
+            // shortcut: filename-extension filter (deprecated API, still supported); only the
+            // default filter is offered, switch to UTType + an accessory popup for multi-filter choice.
+            #[allow(deprecated)]
+            panel.setAllowedFileTypes(Some(&NSArray::from_retained_slice(&types)));
+        }
+        if let Some(t) = title.map(str::trim).filter(|t| !t.is_empty()) {
+            panel.setMessage(Some(&NSString::from_str(t)));
+        }
+        if let Some(dir) = initial_dir {
+            let url = NSURL::fileURLWithPath(&NSString::from_str(&dir.to_string_lossy()));
+            panel.setDirectoryURL(Some(&url));
+        }
+
+        let canceled = || NativePickSavePathResult {
+            canceled: true,
+            file_name: None,
+            path: None,
+            directory: None,
+            extension: None,
+            filter_index: idx,
+        };
+        if panel.runModal() != NSModalResponseOK {
+            return Ok(canceled());
+        }
+        let Some(raw) = panel.URL().and_then(|u| u.path()).map(|p| p.to_string()) else {
+            return Ok(canceled());
+        };
+        let normalized = normalize_chosen_save_path(Path::new(&raw), &exts);
+        Ok(NativePickSavePathResult {
+            canceled: false,
+            file_name: Some(
+                normalized
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&safe_initial)
+                    .to_string(),
+            ),
+            path: Some(normalized.to_string_lossy().to_string()),
+            directory: normalized.parent().map(|p| p.to_string_lossy().to_string()),
+            extension: normalized
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| format!(".{}", e.to_ascii_lowercase())),
+            filter_index: idx,
+        })
+    }
+
+    pub async fn prompt_pick_path(
+        app: &tauri::AppHandle,
+        suggested_name: String,
+        filters: Vec<SaveFilterSpec>,
+        default_filter_index: usize,
+        title: Option<String>,
+        initial_dir: Option<PathBuf>,
+    ) -> Result<NativePickSavePathResult, String> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.run_on_main_thread(move || {
+            let _ = tx.send(run_panel(
+                &suggested_name,
+                &filters,
+                default_filter_index,
+                title.as_deref(),
+                initial_dir.as_deref(),
+            ));
+        })
+        .map_err(|e| format!("Save dialog dispatch failed: {e}"))?;
+        rx.await.map_err(|_| "Save dialog was dropped".to_string())?
+    }
+}
+
 pub async fn pick_save_path_with_dialog(
     app: &tauri::AppHandle,
     suggested_name: String,
@@ -588,7 +696,21 @@ pub async fn pick_save_path_with_dialog(
         .map_err(|e| format!("Save dialog worker failed: {}", e))?
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        let initial_dir = validate_existing_dir(initial_dir_raw.as_deref());
+        mac_save_dialog::prompt_pick_path(
+            app,
+            suggested_name,
+            filters,
+            default_filter_index,
+            title,
+            initial_dir,
+        )
+        .await
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         let _ = (
             app,
@@ -640,7 +762,52 @@ pub async fn save_file_with_dialog(
         .map_err(|e| format!("Save dialog worker failed: {}", e))?
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        let extensions = parse_filter_extensions(&extensions_raw);
+        let filters = if extensions.is_empty() {
+            Vec::new()
+        } else {
+            vec![SaveFilterSpec {
+                name: filter_name,
+                extensions,
+            }]
+        };
+        let initial_dir = validate_existing_dir(initial_dir_raw.as_deref());
+        let picked = mac_save_dialog::prompt_pick_path(
+            app,
+            suggested_name.clone(),
+            filters,
+            0,
+            title,
+            initial_dir,
+        )
+        .await?;
+        let Some(chosen_str) = picked.path.filter(|_| !picked.canceled) else {
+            return Ok(NativeSaveDialogResult {
+                saved: false,
+                canceled: true,
+                file_name: sanitize_suggested_filename(&suggested_name),
+                path: None,
+                directory: None,
+            });
+        };
+        let target = PathBuf::from(&chosen_str);
+        tokio::task::spawn_blocking(move || write_file_atomic(&target, &data))
+            .await
+            .map_err(|e| format!("Save worker failed: {e}"))??;
+        Ok(NativeSaveDialogResult {
+            saved: true,
+            canceled: false,
+            file_name: picked
+                .file_name
+                .unwrap_or_else(|| sanitize_suggested_filename(&suggested_name)),
+            path: Some(chosen_str),
+            directory: picked.directory,
+        })
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         let _ = (
             app,

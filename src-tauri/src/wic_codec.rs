@@ -177,14 +177,224 @@ fn encode_jpeg_rgba8(width: u32, height: u32, rgba: &[u8], quality: f32) -> Resu
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn encode_jpeg_rgba8(
     _width: u32,
     _height: u32,
     _rgba: &[u8],
     _quality: f32,
 ) -> Result<Vec<u8>, String> {
-    Err("JPEG encoding requires Windows WIC".to_string())
+    Err("JPEG encoding requires Windows WIC or macOS ImageIO".to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn encode_jpeg_rgba8(width: u32, height: u32, rgba: &[u8], quality: f32) -> Result<Vec<u8>, String> {
+    image_io::encode_jpeg(width, height, rgba, quality)
+}
+
+#[cfg(target_os = "macos")]
+fn decode_image_wic(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    image_io::decode(bytes)
+}
+
+/// macOS ImageIO (the platform's WIC equivalent): decodes every format the OS can read
+/// (JPEG, HEIC/HEIF, AVIF, WebP, TIFF, BMP, GIF, ICO, TGA, JPEG 2000, ...) and encodes JPEG.
+#[cfg(target_os = "macos")]
+mod image_io {
+    use std::ffi::c_void;
+    use std::ptr::null;
+
+    type Ref = *const c_void;
+
+    #[repr(C)]
+    struct CGRect {
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+    }
+
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const K_CF_NUMBER_FLOAT64: isize = 6;
+    const K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST: u32 = 1;
+    const K_CG_IMAGE_ALPHA_NONE_SKIP_LAST: u32 = 5;
+    const MAX_DIM: usize = 16384;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        static kCFTypeDictionaryKeyCallBacks: c_void;
+        static kCFTypeDictionaryValueCallBacks: c_void;
+        fn CFRelease(cf: Ref);
+        fn CFDataCreate(alloc: Ref, bytes: *const u8, len: isize) -> Ref;
+        fn CFDataCreateMutable(alloc: Ref, capacity: isize) -> Ref;
+        fn CFDataGetLength(data: Ref) -> isize;
+        fn CFDataGetBytePtr(data: Ref) -> *const u8;
+        fn CFStringCreateWithCString(alloc: Ref, s: *const u8, encoding: u32) -> Ref;
+        fn CFNumberCreate(alloc: Ref, kind: isize, value: *const c_void) -> Ref;
+        fn CFDictionaryCreate(
+            alloc: Ref,
+            keys: *const Ref,
+            values: *const Ref,
+            count: isize,
+            key_cb: *const c_void,
+            value_cb: *const c_void,
+        ) -> Ref;
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGColorSpaceCreateDeviceRGB() -> Ref;
+        fn CGBitmapContextCreate(
+            data: *mut c_void,
+            width: usize,
+            height: usize,
+            bits_per_component: usize,
+            bytes_per_row: usize,
+            space: Ref,
+            bitmap_info: u32,
+        ) -> Ref;
+        fn CGBitmapContextCreateImage(ctx: Ref) -> Ref;
+        fn CGContextDrawImage(ctx: Ref, rect: CGRect, image: Ref);
+        fn CGImageGetWidth(image: Ref) -> usize;
+        fn CGImageGetHeight(image: Ref) -> usize;
+    }
+
+    #[link(name = "ImageIO", kind = "framework")]
+    extern "C" {
+        static kCGImageDestinationLossyCompressionQuality: Ref;
+        fn CGImageSourceCreateWithData(data: Ref, options: Ref) -> Ref;
+        fn CGImageSourceCreateImageAtIndex(source: Ref, index: usize, options: Ref) -> Ref;
+        fn CGImageDestinationCreateWithData(data: Ref, uti: Ref, count: usize, options: Ref) -> Ref;
+        fn CGImageDestinationAddImage(dest: Ref, image: Ref, properties: Ref);
+        fn CGImageDestinationFinalize(dest: Ref) -> bool;
+    }
+
+    /// Owns one Core Foundation reference and releases it on drop.
+    struct Cf(Ref);
+    impl Cf {
+        fn new(r: Ref, what: &str) -> Result<Self, String> {
+            if r.is_null() {
+                Err(format!("ImageIO: {what} failed"))
+            } else {
+                Ok(Self(r))
+            }
+        }
+    }
+    impl Drop for Cf {
+        fn drop(&mut self) {
+            unsafe { CFRelease(self.0) };
+        }
+    }
+
+    /// Draws `image` into a new RGBA8 bitmap context backed by `buf`.
+    unsafe fn bitmap_context(buf: &mut [u8], w: usize, h: usize, info: u32) -> Result<Cf, String> {
+        let cs = Cf::new(CGColorSpaceCreateDeviceRGB(), "color space")?;
+        Cf::new(
+            CGBitmapContextCreate(buf.as_mut_ptr().cast(), w, h, 8, w * 4, cs.0, info),
+            "bitmap context",
+        )
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+        if bytes.is_empty() {
+            return Err("Empty image payload".to_string());
+        }
+        unsafe {
+            let data = Cf::new(CFDataCreate(null(), bytes.as_ptr(), bytes.len() as isize), "CFData")?;
+            let source = Cf::new(CGImageSourceCreateWithData(data.0, null()), "unrecognized image format")?;
+            let image = Cf::new(CGImageSourceCreateImageAtIndex(source.0, 0, null()), "decode")?;
+            let (w, h) = (CGImageGetWidth(image.0), CGImageGetHeight(image.0));
+            if w == 0 || h == 0 || w > MAX_DIM || h > MAX_DIM {
+                return Err(format!("Unsupported image dimensions: {w}x{h}"));
+            }
+            let mut rgba = vec![0u8; w * h * 4];
+            let ctx = bitmap_context(&mut rgba, w, h, K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST)?;
+            CGContextDrawImage(ctx.0, CGRect { x: 0.0, y: 0.0, w: w as f64, h: h as f64 }, image.0);
+            drop(ctx);
+            // CoreGraphics only draws premultiplied alpha; callers expect straight RGBA.
+            for px in rgba.chunks_exact_mut(4) {
+                let a = px[3] as u32;
+                if a != 0 && a != 255 {
+                    for c in &mut px[..3] {
+                        *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
+                    }
+                }
+            }
+            Ok((w as u32, h as u32, rgba))
+        }
+    }
+
+    pub fn encode_jpeg(width: u32, height: u32, rgba: &[u8], quality: f32) -> Result<Vec<u8>, String> {
+        let (w, h) = (width as usize, height as usize);
+        if w == 0 || h == 0 || w > MAX_DIM || h > MAX_DIM {
+            return Err(format!("Invalid JPEG dimensions: {width}x{height}"));
+        }
+        if rgba.len() != w * h * 4 {
+            return Err(format!("JPEG RGBA buffer mismatch: expected {}, got {}", w * h * 4, rgba.len()));
+        }
+        // Flatten alpha onto white, matching the Windows WIC encoder.
+        let mut rgbx = rgba.to_vec();
+        for px in rgbx.chunks_exact_mut(4) {
+            let a = px[3] as u32;
+            if a != 255 {
+                for c in &mut px[..3] {
+                    *c = ((*c as u32 * a + 255 * (255 - a) + 127) / 255) as u8;
+                }
+                px[3] = 255;
+            }
+        }
+        unsafe {
+            let ctx = bitmap_context(&mut rgbx, w, h, K_CG_IMAGE_ALPHA_NONE_SKIP_LAST)?;
+            let image = Cf::new(CGBitmapContextCreateImage(ctx.0), "image")?;
+            let out = Cf::new(CFDataCreateMutable(null(), 0), "CFMutableData")?;
+            let uti = Cf::new(
+                CFStringCreateWithCString(null(), b"public.jpeg\0".as_ptr(), K_CF_STRING_ENCODING_UTF8),
+                "CFString",
+            )?;
+            let dest = Cf::new(CGImageDestinationCreateWithData(out.0, uti.0, 1, null()), "JPEG encoder")?;
+            let q = quality.clamp(0.1, 1.0) as f64;
+            let q_num = Cf::new(CFNumberCreate(null(), K_CF_NUMBER_FLOAT64, (&q as *const f64).cast()), "CFNumber")?;
+            let keys = [kCGImageDestinationLossyCompressionQuality];
+            let values = [q_num.0];
+            let props = Cf::new(
+                CFDictionaryCreate(
+                    null(),
+                    keys.as_ptr(),
+                    values.as_ptr(),
+                    1,
+                    &kCFTypeDictionaryKeyCallBacks,
+                    &kCFTypeDictionaryValueCallBacks,
+                ),
+                "CFDictionary",
+            )?;
+            CGImageDestinationAddImage(dest.0, image.0, props.0);
+            if !CGImageDestinationFinalize(dest.0) {
+                return Err("ImageIO: JPEG encode failed".to_string());
+            }
+            let len = CFDataGetLength(out.0) as usize;
+            Ok(std::slice::from_raw_parts(CFDataGetBytePtr(out.0), len).to_vec())
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn jpeg_round_trip_keeps_size_and_flattens_alpha() {
+            let (w, h) = (8u32, 4u32);
+            let mut rgba = vec![0u8; (w * h * 4) as usize];
+            for px in rgba.chunks_exact_mut(4) {
+                px.copy_from_slice(&[200, 30, 30, 255]);
+            }
+            rgba[3] = 0; // one transparent pixel -> white
+            let jpg = super::encode_jpeg(w, h, &rgba, 0.95).unwrap();
+            assert_eq!(&jpg[..2], &[0xFF, 0xD8]);
+            let (dw, dh, out) = super::decode(&jpg).unwrap();
+            assert_eq!((dw, dh), (w, h));
+            assert!(out[4] > 150 && out[5] < 90, "red pixel survives: {:?}", &out[4..8]);
+            assert!(out[0] > 200 && out[1] > 200, "transparent pixel flattened to white");
+            assert!(super::decode(b"not an image").is_err());
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -259,7 +469,7 @@ fn decode_image_wic(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn decode_image_wic(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     ink_engine::io::decode_png_rgba8(bytes)
 }
