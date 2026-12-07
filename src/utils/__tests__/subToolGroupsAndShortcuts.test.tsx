@@ -35,6 +35,7 @@ import {
   extractNativeOsHotkeyBindings,
 } from '../nativeOsHotkeys';
 import { resetBrushStorageCache, saveCustomBrush } from '../brushStorage';
+import * as inkbBrushFormat from '../inkbBrushFormat';
 import {
   subToolGroupStoreActions,
   toolStoreActions,
@@ -987,6 +988,117 @@ describe('UI & GlobalShortcutListener Integration for Custom Groups, SubTool Sho
     expect(createdGroups).toHaveLength(1);
     expect(createdGroups[0].brushIds).toEqual(['real-g-pen']);
     expect(useSubToolGroupStore.getState().activeTab).toBe(createdGroups[0].id);
+  });
+
+  it('exposes Import Brush and Export Brush actions in the custom group submenu and imports directly into that group', async () => {
+    const importedBrush: CspBrush = {
+      id: 'inkb-imported-sub-1',
+      name: 'Imported Spray',
+      size: 18,
+      minSizeFactor: 0.1,
+      opacity: 1,
+      flow: 1,
+      spacing: 0.08,
+      hardness: 0.7,
+      thickness: 1,
+      angle: 0,
+      usePressure: true,
+      smoothing: true,
+      stabilization: 4,
+      importedAt: 2000,
+    };
+
+    const importSpy = vi
+      .spyOn(inkbBrushFormat, 'importBrushFile')
+      .mockResolvedValue(importedBrush);
+    const exportSpy = vi
+      .spyOn(inkbBrushFormat, 'exportBrushToInkbFile')
+      .mockResolvedValue({ exported: true, fileName: 'Ink Nib.inkb' });
+
+    const cspGroup = subToolGroupStoreActions.createGroup({
+      name: 'CSP',
+      initialBrushIds: [customBrush.id],
+      selectTab: false,
+    });
+    // Stay on 'all' tab to verify group-menu import still targets the CSP group explicitly
+    subToolGroupStoreActions.setActiveTab('all');
+    activateSubToolPreset(customBrush.id, [customBrush]);
+
+    const setCustomBrushes = vi.fn();
+    try {
+      act(() => {
+        root = createRoot(dom.container as unknown as Element);
+        root.render(
+          <SubToolList customBrushes={[customBrush]} setCustomBrushes={setCustomBrushes} />
+        );
+      });
+
+      const groupMenuBtn = dom.container.findByAttr(
+        'data-testid',
+        `subtool-group-menu-btn-${cspGroup.id}`
+      );
+      expect(groupMenuBtn).not.toBeNull();
+
+      act(() => {
+        invokeReactProp(groupMenuBtn, 'onClick', { clientX: 120, clientY: 160 });
+      });
+
+      const importBtn = dom.body.findByAttr('data-testid', 'subtool-grp-ctx-import-brush');
+      const exportBtn = dom.body.findByAttr('data-testid', 'subtool-grp-ctx-export-brush');
+      expect(importBtn).not.toBeNull();
+      expect(exportBtn).not.toBeNull();
+      expect(importBtn!.textContent).toContain('Import Brush...');
+      expect(exportBtn!.textContent).toContain('Export Brush (.inkb)');
+
+      // Trigger Import Brush from CSP group menu
+      const fileInput = dom.container.findByAttr('data-testid', 'subtool-import-file-input')!;
+      const clickSpy = vi.fn();
+      (fileInput as unknown as { click: () => void }).click = clickSpy;
+
+      act(() => {
+        invokeReactProp(importBtn, 'onClick');
+      });
+      expect(clickSpy).toHaveBeenCalledTimes(1);
+      // Group menu closes on action click
+      expect(dom.body.findByAttr('data-testid', 'subtool-group-context-menu')).toBeNull();
+
+      const fakeFile = new File(['{}'], 'Imported Spray.inkb', {
+        type: 'application/octet-stream',
+      });
+      await act(async () => {
+        invokeReactProp(fileInput, 'onChange', {
+          target: { files: [fakeFile], value: 'Imported Spray.inkb' },
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(importSpy).toHaveBeenCalledWith(fakeFile);
+      expect(setCustomBrushes).toHaveBeenCalled();
+      const updatedCsp = useSubToolGroupStore
+        .getState()
+        .groups.find((g) => g.id === cspGroup.id);
+      expect(updatedCsp?.brushIds).toContain(importedBrush.id);
+
+      // Re-open group menu and trigger Export Brush (.inkb)
+      act(() => {
+        invokeReactProp(groupMenuBtn, 'onClick', { clientX: 120, clientY: 160 });
+      });
+      const exportBtn2 = dom.body.findByAttr('data-testid', 'subtool-grp-ctx-export-brush');
+      expect(exportBtn2).not.toBeNull();
+
+      await act(async () => {
+        invokeReactProp(exportBtn2, 'onClick');
+        await Promise.resolve();
+      });
+
+      expect(exportSpy).toHaveBeenCalledTimes(1);
+      expect(exportSpy.mock.calls[0][0].name).toBe(customBrush.name);
+      expect(dom.body.findByAttr('data-testid', 'subtool-group-context-menu')).toBeNull();
+    } finally {
+      importSpy.mockRestore();
+      exportSpy.mockRestore();
+    }
   });
 
   it('dispatches prev/next instrument, direct custom subtool, group, and native OS-key hotkeys in GlobalShortcutListener', () => {

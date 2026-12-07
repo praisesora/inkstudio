@@ -995,6 +995,7 @@ export const ES_BRUSHES: TranslationDictionary = {
   'This permanently removes the brush from your library and cannot be undone.':
     'El pincel se quitará de forma permanente de la biblioteca y no se podrá deshacer.',
   'Import Brush': 'Importar pincel',
+  'Import Brush...': 'Importar pincel...',
   'Import Brush (.inkb, .sut)': 'Importar pincel (.inkb, .sut)',
   'Drop .inkb / .sut': 'Suelta un .inkb / .sut',
   'Importing...': 'Importando...',
@@ -1016,6 +1017,7 @@ export const ES_BRUSHES: TranslationDictionary = {
   'CSP Import Notices ({count})': 'Avisos de importación de CSP ({count})',
   'Export (.inkb)': 'Exportar (.inkb)',
   'Export .inkb': 'Exportar .inkb',
+  'Export Brush (.inkb)': 'Exportar pincel (.inkb)',
   'Export Active Brush (.inkb)': 'Exportar el pincel activo (.inkb)',
   'Export {name} (.inkb)': 'Exportar {name} (.inkb)',
   'Exported {fileName}': 'Se exportó {fileName}',

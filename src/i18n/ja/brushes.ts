@@ -995,6 +995,7 @@ export const JA_BRUSHES: TranslationDictionary = {
   'This permanently removes the brush from your library and cannot be undone.':
     'ライブラリから完全に削除されます。この操作は元に戻せません。',
   'Import Brush': 'ブラシを読み込み',
+  'Import Brush...': 'ブラシを読み込み...',
   'Import Brush (.inkb, .sut)': 'ブラシを読み込み (.inkb, .sut)',
   'Drop .inkb / .sut': '.inkb / .sut をドロップ',
   'Importing...': '読み込み中...',
@@ -1016,6 +1017,7 @@ export const JA_BRUSHES: TranslationDictionary = {
   'CSP Import Notices ({count})': 'CSP読み込み注意（{count}件）',
   'Export (.inkb)': '書き出し (.inkb)',
   'Export .inkb': '.inkb 書き出し',
+  'Export Brush (.inkb)': 'ブラシを書き出し (.inkb)',
   'Export Active Brush (.inkb)': '選択中のブラシを書き出し (.inkb)',
   'Export {name} (.inkb)': '「{name}」を書き出し (.inkb)',
   'Exported {fileName}': '{fileName} を書き出しました',

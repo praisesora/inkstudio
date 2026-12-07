@@ -729,6 +729,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
     const rootRef = useRef<HTMLDivElement>(null);
     const scrollListRef = useRef<HTMLDivElement>(null);
     const sutInputRef = useRef<HTMLInputElement>(null);
+    const pendingImportTargetGroupRef = useRef<CustomSubToolGroup | null>(null);
     const contextMenuRef = useRef<HTMLDivElement>(null);
 
     // Keep latest data accessible inside window pointer drag listeners
@@ -888,7 +889,10 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
       }
     };
 
-    const handleImportBrush = async (file: File) => {
+    const handleImportBrush = async (
+      file: File,
+      explicitTargetGroup?: CustomSubToolGroup | null
+    ) => {
       setIsImportingSut(true);
       try {
         const parsedBrush = await importBrushFile(file);
@@ -899,19 +903,28 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
               b.name.toLowerCase() !== parsedBrush.name.toLowerCase() && b.id !== parsedBrush.id
           ),
         ]);
-        if (isDecorationMode) {
-          if (activeCustomGroup) {
-            subToolGroupStoreActions.moveBrushToGroup(parsedBrush.id, activeCustomGroup.id);
+        const targetGroup = explicitTargetGroup
+          ? (useSubToolGroupStore
+              .getState()
+              .groups.find((g) => g.id === explicitTargetGroup.id) ?? null)
+          : activeCustomGroup;
+        if (targetGroup) {
+          subToolGroupStoreActions.moveBrushToGroup(parsedBrush.id, targetGroup.id);
+          setCollapsedSections((prev) => {
+            const key = `custom-group:${targetGroup.id}`;
+            return prev[key] ? { ...prev, [key]: false } : prev;
+          });
+          if (isDecorationCustomGroup(targetGroup)) {
+            saveActiveDecorationPresetId(parsedBrush.id);
           } else {
-            const targetDecoGroup = isDecorationCategory(effectiveActiveDecorationTab)
-              ? effectiveActiveDecorationTab
-              : 'deco-effect';
-            subToolGroupStoreActions.moveBrushToGroup(parsedBrush.id, targetDecoGroup);
+            saveActivePresetId(parsedBrush.id);
           }
+        } else if (isDecorationMode) {
+          const targetDecoGroup = isDecorationCategory(effectiveActiveDecorationTab)
+            ? effectiveActiveDecorationTab
+            : 'deco-effect';
+          subToolGroupStoreActions.moveBrushToGroup(parsedBrush.id, targetDecoGroup);
           saveActiveDecorationPresetId(parsedBrush.id);
-        } else if (activeCustomGroup) {
-          subToolGroupStoreActions.moveBrushToGroup(parsedBrush.id, activeCustomGroup.id);
-          saveActivePresetId(parsedBrush.id);
         } else if (isBuiltinGroupTab(effectiveActiveTab)) {
           subToolGroupStoreActions.moveBrushToGroup(parsedBrush.id, effectiveActiveTab);
           saveActivePresetId(parsedBrush.id);
@@ -934,10 +947,10 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
           );
         } else {
           uiStoreActions.showToast(
-            activeCustomGroup
+            targetGroup
               ? t('Imported "{name}" into "{group}"', {
                   name: parsedBrush.name,
-                  group: activeCustomGroup.name,
+                  group: targetGroup.name,
                 })
               : t('Imported brush "{name}"', { name: parsedBrush.name })
           );
@@ -1220,8 +1233,8 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
       setGroupContextMenu({
         group,
         index,
-        x: Math.max(8, Math.min(vw - 196, e.clientX)),
-        y: Math.max(40, Math.min(vh - 240, e.clientY)),
+        x: Math.max(8, Math.min(vw - 216, e.clientX)),
+        y: Math.max(40, Math.min(vh - 310, e.clientY)),
       });
     };
 
@@ -2567,7 +2580,10 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
             />
             <IconButton
               size="xs"
-              onClick={() => sutInputRef.current?.click()}
+              onClick={() => {
+                pendingImportTargetGroupRef.current = null;
+                sutInputRef.current?.click();
+              }}
               title={t('Import Brush (.inkb, .sut)')}
               icon={<FolderDown className="w-2.5 h-2.5" />}
             />
@@ -2965,11 +2981,21 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
         <input
           type="file"
           ref={sutInputRef}
+          data-testid="subtool-import-file-input"
           accept=".inkb,.sut"
+          multiple
           className="hidden"
           onChange={(e) => {
-            const file = e.target.files?.[0];
-            if (file) handleImportBrush(file);
+            const targetGroup = pendingImportTargetGroupRef.current;
+            pendingImportTargetGroupRef.current = null;
+            const files = Array.from(e.target.files ?? []);
+            if (files.length > 0) {
+              void (async () => {
+                for (const file of files) {
+                  await handleImportBrush(file, targetGroup);
+                }
+              })();
+            }
             e.target.value = '';
           }}
         />
@@ -3630,7 +3656,7 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                 zIndex: 1000,
               }}
               onPointerDown={(e) => e.stopPropagation()}
-              className="w-48 rounded-ui-md bg-ui-elevated border border-ui-default shadow-ui-popover p-1 text-[11px] text-ui-primary select-none"
+              className="w-52 max-h-[80vh] overflow-y-auto rounded-ui-md bg-ui-elevated border border-ui-default shadow-ui-popover p-1 text-[11px] text-ui-primary select-none"
             >
               <div className="px-2 py-0.5 text-[10px] text-ui-muted truncate font-medium">
                 {t('Group: {name}', { name: groupContextMenu.group.name })}
@@ -3723,6 +3749,45 @@ export const SubToolList: React.FC<SubToolListProps> = React.memo(
                   ))}
                 </div>
               </div>
+
+              <div className="my-0.5 border-t border-ui-subtle" />
+
+              <button
+                type="button"
+                data-testid="subtool-grp-ctx-import-brush"
+                onClick={() => {
+                  const grp = groupContextMenu.group;
+                  setGroupContextMenu(null);
+                  pendingImportTargetGroupRef.current = grp;
+                  sutInputRef.current?.click();
+                }}
+                title={t('Import Brush (.inkb, .sut)')}
+                className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm hover:bg-ui-control-hover cursor-pointer text-left"
+              >
+                <FolderDown className="w-3 h-3 text-ui-accent shrink-0" />
+                <span>{t('Import Brush...')}</span>
+              </button>
+
+              <button
+                type="button"
+                data-testid="subtool-grp-ctx-export-brush"
+                onClick={() => {
+                  const grp = groupContextMenu.group;
+                  setGroupContextMenu(null);
+                  void handleExportBrush(
+                    activePreset ||
+                      grp.brushIds[0] ||
+                      (isDecorationMode
+                        ? DEFAULT_DECORATION_PRESET_ID || DEFAULT_BRUSH_PRESET_ID
+                        : DEFAULT_BRUSH_PRESET_ID)
+                  );
+                }}
+                title={t('Export Active Brush (.inkb)')}
+                className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm hover:bg-ui-control-hover cursor-pointer text-left"
+              >
+                <Download className="w-3 h-3 text-ui-muted shrink-0" />
+                <span>{t('Export Brush (.inkb)')}</span>
+              </button>
 
               <div className="my-0.5 border-t border-ui-subtle" />
 
