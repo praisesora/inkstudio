@@ -2068,48 +2068,44 @@ fn compile_bristle_pipelines(
     pickup_bgl: &wgpu::BindGroupLayout,
     raster_bgl: &wgpu::BindGroupLayout,
 ) -> BristlePipelines {
-    let (pickup_pipe, raster_pipe) = rayon::join(
-        || {
-            let pickup_src = build_bristle_pickup_wgsl();
-            let pickup_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("ink-np-pickup-wgsl"),
-                source: wgpu::ShaderSource::Wgsl(Cow::Owned(pickup_src)),
-            });
-            let pickup_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("ink-np-pickup-pl"),
-                bind_group_layouts: &[Some(pickup_bgl)],
-                immediate_size: 0,
-            });
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("ink-np-pickup-pipe"),
-                layout: Some(&pickup_pl),
-                module: &pickup_shader,
-                entry_point: Some("cs_update_bristle_load"),
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        },
-        || {
-            let raster_src = build_natural_paint_raster_wgsl();
-            let raster_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("ink-np-raster-wgsl"),
-                source: wgpu::ShaderSource::Wgsl(Cow::Owned(raster_src)),
-            });
-            let raster_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("ink-np-raster-pl"),
-                bind_group_layouts: &[Some(raster_bgl)],
-                immediate_size: 0,
-            });
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("ink-np-raster-pipe"),
-                layout: Some(&raster_pl),
-                module: &raster_shader,
-                entry_point: Some("cs_raster_natural_paint"),
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        },
-    );
+    let pickup_src = build_bristle_pickup_wgsl();
+    let pickup_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("ink-np-pickup-wgsl"),
+        source: wgpu::ShaderSource::Wgsl(Cow::Owned(pickup_src)),
+    });
+    let pickup_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("ink-np-pickup-pl"),
+        bind_group_layouts: &[Some(pickup_bgl)],
+        immediate_size: 0,
+    });
+    let pickup_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("ink-np-pickup-pipe"),
+        layout: Some(&pickup_pl),
+        module: &pickup_shader,
+        entry_point: Some("cs_update_bristle_load"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+
+    let raster_src = build_natural_paint_raster_wgsl();
+    let raster_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("ink-np-raster-wgsl"),
+        source: wgpu::ShaderSource::Wgsl(Cow::Owned(raster_src)),
+    });
+    let raster_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("ink-np-raster-pl"),
+        bind_group_layouts: &[Some(raster_bgl)],
+        immediate_size: 0,
+    });
+    let raster_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("ink-np-raster-pipe"),
+        layout: Some(&raster_pl),
+        module: &raster_shader,
+        entry_point: Some("cs_raster_natural_paint"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+
     BristlePipelines {
         pickup_pipe,
         raster_pipe,
@@ -2121,48 +2117,44 @@ fn compile_cmix_pipelines(
     cmix_pickup_bgl: &wgpu::BindGroupLayout,
     cmix_stamp_bgl: &wgpu::BindGroupLayout,
 ) -> CmixPipelines {
-    let (cmix_pickup_pipe, cmix_stamp_pipe) = rayon::join(
-        || {
-            let cmix_pickup_src = build_color_mix_pickup_wgsl();
-            let cmix_pickup_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("ink-np-cmix-pickup-wgsl"),
-                source: wgpu::ShaderSource::Wgsl(Cow::Owned(cmix_pickup_src)),
-            });
-            let cmix_pickup_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("ink-np-cmix-pickup-pl"),
-                bind_group_layouts: &[Some(cmix_pickup_bgl)],
-                immediate_size: 0,
-            });
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("ink-np-cmix-pickup-pipe"),
-                layout: Some(&cmix_pickup_pl),
-                module: &cmix_pickup_shader,
-                entry_point: Some("cs_color_mix_pickup"),
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        },
-        || {
-            let cmix_stamp_src = build_color_mix_stamp_wgsl();
-            let cmix_stamp_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("ink-np-cmix-stamp-wgsl"),
-                source: wgpu::ShaderSource::Wgsl(Cow::Owned(cmix_stamp_src)),
-            });
-            let cmix_stamp_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("ink-np-cmix-stamp-pl"),
-                bind_group_layouts: &[Some(cmix_stamp_bgl)],
-                immediate_size: 0,
-            });
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("ink-np-cmix-stamp-pipe"),
-                layout: Some(&cmix_stamp_pl),
-                module: &cmix_stamp_shader,
-                entry_point: Some("cs_color_mix_stamp"),
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        },
-    );
+    let cmix_pickup_src = build_color_mix_pickup_wgsl();
+    let cmix_pickup_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("ink-np-cmix-pickup-wgsl"),
+        source: wgpu::ShaderSource::Wgsl(Cow::Owned(cmix_pickup_src)),
+    });
+    let cmix_pickup_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("ink-np-cmix-pickup-pl"),
+        bind_group_layouts: &[Some(cmix_pickup_bgl)],
+        immediate_size: 0,
+    });
+    let cmix_pickup_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("ink-np-cmix-pickup-pipe"),
+        layout: Some(&cmix_pickup_pl),
+        module: &cmix_pickup_shader,
+        entry_point: Some("cs_color_mix_pickup"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+
+    let cmix_stamp_src = build_color_mix_stamp_wgsl();
+    let cmix_stamp_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("ink-np-cmix-stamp-wgsl"),
+        source: wgpu::ShaderSource::Wgsl(Cow::Owned(cmix_stamp_src)),
+    });
+    let cmix_stamp_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("ink-np-cmix-stamp-pl"),
+        bind_group_layouts: &[Some(cmix_stamp_bgl)],
+        immediate_size: 0,
+    });
+    let cmix_stamp_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("ink-np-cmix-stamp-pipe"),
+        layout: Some(&cmix_stamp_pl),
+        module: &cmix_stamp_shader,
+        entry_point: Some("cs_color_mix_stamp"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+
     CmixPipelines {
         cmix_pickup_pipe,
         cmix_stamp_pipe,
@@ -2183,28 +2175,22 @@ fn compile_cmix_resolve_pipelines(
         bind_group_layouts: &[Some(cmix_resolve_bgl)],
         immediate_size: 0,
     });
-    let (cmix_wet_horiz_pipe, cmix_resolve_pipe) = rayon::join(
-        || {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("ink-np-cmix-wet-horiz-pipe"),
-                layout: Some(&cmix_resolve_pl),
-                module: &cmix_resolve_shader,
-                entry_point: Some("cs_cmix_wet_horiz"),
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        },
-        || {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("ink-np-cmix-resolve-pipe"),
-                layout: Some(&cmix_resolve_pl),
-                module: &cmix_resolve_shader,
-                entry_point: Some("cs_cmix_resolve"),
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        },
-    );
+    let cmix_wet_horiz_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("ink-np-cmix-wet-horiz-pipe"),
+        layout: Some(&cmix_resolve_pl),
+        module: &cmix_resolve_shader,
+        entry_point: Some("cs_cmix_wet_horiz"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let cmix_resolve_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("ink-np-cmix-resolve-pipe"),
+        layout: Some(&cmix_resolve_pl),
+        module: &cmix_resolve_shader,
+        entry_point: Some("cs_cmix_resolve"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
     CmixResolvePipelines {
         cmix_wet_horiz_pipe,
         cmix_resolve_pipe,
@@ -2730,6 +2716,7 @@ impl GpuNaturalPaintEngine {
     pub(crate) fn build_prewarm_task(
         &self,
         device: wgpu::Device,
+        should_continue: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Option<Box<dyn FnOnce() + Send + 'static>> {
         let ((r32_bgl, r32_cell), (ground_bgl, ground_cell), (pack_bgl, pack_cell)) =
             self.pools.prewarm_handles();
@@ -2752,30 +2739,82 @@ impl GpuNaturalPaintEngine {
         let cmix_resolve_bgl = self.cmix_resolve_bgl.clone();
 
         Some(Box::new(move || {
-            rayon::join(
-                || {
-                    let _ = bristle_cell.get_or_init(|| {
-                        compile_bristle_pipelines(&device, &pickup_bgl, &raster_bgl)
-                    });
-                    let _ = r32_cell.get_or_init(|| {
-                        NaturalPaintTilePools::compile_r32_to_r16_pipe(&device, &r32_bgl)
-                    });
-                    let _ = pack_cell.get_or_init(|| {
-                        NaturalPaintTilePools::compile_pack_pipe(&device, &pack_bgl)
-                    });
-                    let _ = ground_cell.get_or_init(|| {
-                        NaturalPaintTilePools::compile_ground_pipe(&device, &ground_bgl)
-                    });
-                },
-                || {
-                    let _ = cmix_cell.get_or_init(|| {
-                        compile_cmix_pipelines(&device, &cmix_pickup_bgl, &cmix_stamp_bgl)
-                    });
-                    let _ = resolve_cell.get_or_init(|| {
-                        compile_cmix_resolve_pipelines(&device, &cmix_resolve_bgl)
-                    });
-                },
-            );
+            // Compile sequentially on the 8 MB low-priority prewarm thread (never fanning out
+            // onto 2 MB global Rayon threads) with per-step panic isolation.
+            let steps: [(&'static str, Box<dyn FnOnce()>); 6] = [
+                (
+                    "bristle_pipelines",
+                    Box::new({
+                        let device = device.clone();
+                        move || {
+                            let _ = bristle_cell.get_or_init(|| {
+                                compile_bristle_pipelines(&device, &pickup_bgl, &raster_bgl)
+                            });
+                        }
+                    }),
+                ),
+                (
+                    "r32_to_r16",
+                    Box::new({
+                        let device = device.clone();
+                        move || {
+                            let _ = r32_cell.get_or_init(|| {
+                                NaturalPaintTilePools::compile_r32_to_r16_pipe(&device, &r32_bgl)
+                            });
+                        }
+                    }),
+                ),
+                (
+                    "pack_pipe",
+                    Box::new({
+                        let device = device.clone();
+                        move || {
+                            let _ = pack_cell.get_or_init(|| {
+                                NaturalPaintTilePools::compile_pack_pipe(&device, &pack_bgl)
+                            });
+                        }
+                    }),
+                ),
+                (
+                    "ground_pipe",
+                    Box::new({
+                        let device = device.clone();
+                        move || {
+                            let _ = ground_cell.get_or_init(|| {
+                                NaturalPaintTilePools::compile_ground_pipe(&device, &ground_bgl)
+                            });
+                        }
+                    }),
+                ),
+                (
+                    "cmix_pipelines",
+                    Box::new({
+                        let device = device.clone();
+                        move || {
+                            let _ = cmix_cell.get_or_init(|| {
+                                compile_cmix_pipelines(&device, &cmix_pickup_bgl, &cmix_stamp_bgl)
+                            });
+                        }
+                    }),
+                ),
+                (
+                    "cmix_resolve",
+                    Box::new(move || {
+                        let _ = resolve_cell.get_or_init(|| {
+                            compile_cmix_resolve_pipelines(&device, &cmix_resolve_bgl)
+                        });
+                    }),
+                ),
+            ];
+            for (label, step) in steps {
+                if !should_continue() {
+                    return;
+                }
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(step)).is_err() {
+                    eprintln!("[ink-engine] NaturalPaint prewarm '{label}' panicked (skipping)");
+                    return;
+                }
+            }
         }))
     }
 

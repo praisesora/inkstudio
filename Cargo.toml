@@ -30,5 +30,7 @@ overflow-checks = false
 codegen-units = 1
 lto = true
 opt-level = 3
-panic = "abort"
+# Keep unwind enabled in release so `std::panic::catch_unwind` boundaries in `ink-engine`,
+# `native_engine`, `tablet_input`, and `os_hotkeys` actually catch panics instead of hard-aborting.
+panic = "unwind"
 strip = true

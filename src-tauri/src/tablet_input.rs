@@ -1554,9 +1554,9 @@ mod win_impl {
     use super::*;
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
-    use std::sync::{LazyLock, Mutex};
+    use std::sync::{LazyLock, Mutex, OnceLock};
     use std::thread::JoinHandle;
-    use windows_sys::Win32::Foundation::{FreeLibrary, BOOL, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows_sys::Win32::Foundation::{BOOL, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
     use windows_sys::Win32::System::Performance::{
@@ -1704,8 +1704,9 @@ mod win_impl {
     type FnWTEnable = unsafe extern "system" fn(HCTX, BOOL) -> BOOL;
     type FnWTQueueSizeSet = unsafe extern "system" fn(HCTX, i32) -> BOOL;
 
+    #[derive(Clone, Copy)]
     struct WintabLib {
-        module: *mut c_void,
+        _module: *mut c_void,
         wt_info: FnWTInfoW,
         wt_open: FnWTOpenW,
         wt_get: Option<FnWTGetW>,
@@ -1720,8 +1721,19 @@ mod win_impl {
     unsafe impl Send for WintabLib {}
     unsafe impl Sync for WintabLib {}
 
+    /// Process-lifetime pinned `wintab32.dll` handle.
+    /// OEM WinTab drivers (Huion, XP-Pen, Gaomon, older Wacom) frequently crash with an
+    /// access violation inside `DllMain(DLL_PROCESS_DETACH)` or on immediate reload if
+    /// `FreeLibrary` is called between `probe_wintab()` and `start_wintab_thread()`.
+    /// Pinning the module once per process eliminates unload/reload crashes completely.
+    static WINTAB_LIB_CACHE: OnceLock<Option<WintabLib>> = OnceLock::new();
+
     impl WintabLib {
         unsafe fn load() -> Option<Self> {
+            *WINTAB_LIB_CACHE.get_or_init(|| Self::load_uncached())
+        }
+
+        unsafe fn load_uncached() -> Option<Self> {
             let wide: Vec<u16> = "wintab32.dll\0".encode_utf16().collect();
             let module = LoadLibraryW(wide.as_ptr());
             if module.is_null() {
@@ -1738,7 +1750,7 @@ mod win_impl {
             let wt_queue_size_set = GetProcAddress(module, b"WTQueueSizeSet\0".as_ptr());
 
             Some(Self {
-                module,
+                _module: module,
                 wt_info: std::mem::transmute(wt_info),
                 wt_open: std::mem::transmute(wt_open),
                 wt_get: wt_get.map(|f| std::mem::transmute(f)),
@@ -1749,16 +1761,6 @@ mod win_impl {
                 wt_enable: wt_enable.map(|f| std::mem::transmute(f)),
                 wt_queue_size_set: wt_queue_size_set.map(|f| std::mem::transmute(f)),
             })
-        }
-    }
-
-    impl Drop for WintabLib {
-        fn drop(&mut self) {
-            if !self.module.is_null() {
-                unsafe {
-                    FreeLibrary(self.module);
-                }
-            }
         }
     }
 
@@ -2955,7 +2957,10 @@ mod win_impl {
         for raw in hwnds {
             unsafe {
                 let hwnd = raw as HWND;
-                if !hwnd.is_null() && IsWindow(hwnd) != 0 {
+                if !hwnd.is_null()
+                    && IsWindow(hwnd) != 0
+                    && GetWindowThreadProcessId(hwnd, std::ptr::null_mut()) == GetCurrentThreadId()
+                {
                     RemoveWindowSubclass(hwnd, Some(ink_subclass_proc), SUBCLASS_ID);
                 }
             }
@@ -3079,6 +3084,12 @@ mod win_impl {
     fn install_wintab_focus_hook(main_hwnd: HWND) {
         uninstall_wintab_focus_hook();
         unsafe {
+            if main_hwnd.is_null()
+                || IsWindow(main_hwnd) == 0
+                || GetWindowThreadProcessId(main_hwnd, std::ptr::null_mut()) != GetCurrentThreadId()
+            {
+                return;
+            }
             if SetWindowSubclass(
                 main_hwnd,
                 Some(wintab_focus_subclass_proc),
@@ -3096,7 +3107,10 @@ mod win_impl {
         if prev != 0 {
             unsafe {
                 let hwnd = prev as HWND;
-                if !hwnd.is_null() && IsWindow(hwnd) != 0 {
+                if !hwnd.is_null()
+                    && IsWindow(hwnd) != 0
+                    && GetWindowThreadProcessId(hwnd, std::ptr::null_mut()) == GetCurrentThreadId()
+                {
                     RemoveWindowSubclass(
                         hwnd,
                         Some(wintab_focus_subclass_proc),
@@ -3852,7 +3866,10 @@ mod win_impl {
         }
     }
 
-    fn start_wintab_thread(main_hwnd: isize) -> Result<(Option<String>, u32), String> {
+    fn start_wintab_thread(
+        main_hwnd: isize,
+        install_focus_hook_now: bool,
+    ) -> Result<(Option<String>, u32), String> {
         stop_wintab_thread();
         let (tx, rx) = std::sync::mpsc::channel::<Result<(Option<String>, u32), String>>();
         WINTAB_RUNNING.store(true, Ordering::SeqCst);
@@ -4127,7 +4144,9 @@ mod win_impl {
                 if let Ok(mut guard) = WINTAB_THREAD.lock() {
                     *guard = Some(handle);
                 }
-                install_wintab_focus_hook(main_hwnd as HWND);
+                if install_focus_hook_now {
+                    install_wintab_focus_hook(main_hwnd as HWND);
+                }
                 Ok(info)
             }
             Err(e) => {
@@ -4179,7 +4198,7 @@ mod win_impl {
 
         let (chosen_backend, device_name, max_pressure) = match mode {
             "wintab" => {
-                let (dev, mp) = start_wintab_thread(main_hwnd_raw)?;
+                let (dev, mp) = start_wintab_thread(main_hwnd_raw, true)?;
                 ("wintab".to_string(), dev, mp)
             }
             "windows-ink" => {
@@ -4199,7 +4218,7 @@ mod win_impl {
                 // WM_POINTER hooks as a live fallback (arbitrated by LAST_WINTAB_PACKET_MS_BITS) so
                 // toggling "Windows Ink" ON/OFF in Wacom/XP-Pen/Huion drivers always delivers full pressure.
                 if wt_avail {
-                    match start_wintab_thread(main_hwnd_raw) {
+                    match start_wintab_thread(main_hwnd_raw, true) {
                         Ok((dev, mp)) => {
                             let _ = install_windows_ink_hooks(hwnd.0 as HWND);
                             ("wintab".to_string(), dev, mp)
@@ -4253,6 +4272,98 @@ mod win_impl {
         }
     }
 
+    /// Runs WinTab driver probing & context opening OFF the main UI thread (so buggy/slow
+    /// OEM `wintab32.dll` drivers never freeze splash handoff or `ShowWindow`), then dispatches
+    /// only the lightweight Win32 `SetWindowSubclass` hooks onto the main UI thread.
+    pub fn start_native_only_if_idle_async(
+        main_window: tauri::WebviewWindow,
+        main_hwnd_raw: isize,
+    ) {
+        if main_hwnd_raw == 0 {
+            return;
+        }
+        let already_active = CURRENT_STATUS
+            .lock()
+            .map(|st| st.active)
+            .unwrap_or(false);
+        if already_active {
+            return;
+        }
+        let _ = std::thread::Builder::new()
+            .name("inkstudio-tablet-init".to_string())
+            .spawn(move || {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    crate::native_engine::log_engine_line(
+                        "Starting background tablet input initialization (WinTab / Windows Ink)",
+                    );
+                    let already_active_now = CURRENT_STATUS
+                        .lock()
+                        .map(|st| st.active)
+                        .unwrap_or(false);
+                    if already_active_now {
+                        return;
+                    }
+                    let (wt_avail, _, _) = probe_wintab();
+                    let (chosen_backend, device_name, max_pressure, wintab_started) = if wt_avail {
+                        match start_wintab_thread(main_hwnd_raw, false) {
+                            Ok((dev, mp)) => ("wintab".to_string(), dev, mp, true),
+                            Err(err) => {
+                                crate::native_engine::log_engine_line(&format!(
+                                    "WinTab open failed ({err}); falling back to Windows Ink"
+                                ));
+                                (
+                                    "windows-ink".to_string(),
+                                    Some("Windows Ink Digitizer".to_string()),
+                                    1024,
+                                    false,
+                                )
+                            }
+                        }
+                    } else {
+                        (
+                            "windows-ink".to_string(),
+                            Some("Windows Ink Digitizer".to_string()),
+                            1024,
+                            false,
+                        )
+                    };
+
+                    if let Ok(mut st) = CURRENT_STATUS.lock() {
+                        if !st.active {
+                            *st = TabletStatus {
+                                active: true,
+                                backend: chosen_backend.clone(),
+                                wintab_available: wt_avail,
+                                windows_ink_available: true,
+                                device_name: device_name.clone(),
+                                max_pressure,
+                            };
+                        }
+                    }
+
+                    crate::native_engine::log_engine_line(&format!(
+                        "Tablet input ready (backend='{}', wintab_available={}, device={:?})",
+                        chosen_backend, wt_avail, device_name
+                    ));
+
+                    // Install Win32 subclasses strictly on the UI thread owning `main_hwnd`
+                    let _ = main_window.run_on_main_thread(move || {
+                        let hwnd = main_hwnd_raw as HWND;
+                        if wintab_started {
+                            install_wintab_focus_hook(hwnd);
+                        }
+                        let _ = install_windows_ink_hooks(hwnd);
+                    });
+                }));
+                if res.is_err() {
+                    crate::native_engine::log_engine_line(
+                        "Tablet input initialization panicked (continuing with DOM PointerEvents fallback)",
+                    );
+                }
+            });
+    }
+
+    #[allow(dead_code)]
     pub fn start_native_only_if_idle(main_hwnd_raw: isize) {
         if main_hwnd_raw == 0 {
             return;
@@ -4266,7 +4377,7 @@ mod win_impl {
         }
         let (wt_avail, _, _) = probe_wintab();
         let (chosen_backend, device_name, max_pressure) = if wt_avail {
-            match start_wintab_thread(main_hwnd_raw) {
+            match start_wintab_thread(main_hwnd_raw, true) {
                 Ok((dev, mp)) => {
                     let _ = install_windows_ink_hooks(main_hwnd_raw as HWND);
                     ("wintab".to_string(), dev, mp)
@@ -4407,6 +4518,15 @@ pub fn detach_engine_rings() {
 }
 
 #[cfg(target_os = "windows")]
+pub fn start_native_only_if_idle_async(
+    main_window: tauri::WebviewWindow,
+    main_hwnd_raw: isize,
+) {
+    win_impl::start_native_only_if_idle_async(main_window, main_hwnd_raw);
+}
+
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
 pub fn start_native_only_if_idle(main_hwnd_raw: isize) {
     win_impl::start_native_only_if_idle(main_hwnd_raw);
 }

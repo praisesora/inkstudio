@@ -762,8 +762,11 @@ mod win_host {
                             return false;
                         }
                         // Foreground already verified above when !has_active_capture.
-                        let over_unoccluded = is_point_over_main_window(main_hwnd, ms.pt)
-                            && hit_test.try_is_unoccluded_canvas_point(px, py);
+                        // Check lock-free `hit_test` BEFORE `WindowFromPoint` so startup/splash,
+                        // Home view, modals, and off-canvas hover NEVER invoke `WindowFromPoint`
+                        // inside `WH_MOUSE_LL` (avoids cross-thread stalls while UI thread is busy).
+                        let over_unoccluded = hit_test.try_is_unoccluded_canvas_point(px, py)
+                            && is_point_over_main_window(main_hwnd, ms.pt);
                         if over_unoccluded {
                             *was_hovering_canvas = true;
                             nav_tx.push(NativeNavEvent::Hover {
@@ -778,9 +781,7 @@ mod win_host {
                         false
                     }
                     WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
-                        if (has_active_capture && !is_main_window_foreground(main_hwnd))
-                            || !is_point_over_main_window(main_hwnd, ms.pt)
-                        {
+                        if has_active_capture && !is_main_window_foreground(main_hwnd) {
                             return false;
                         }
                         // Ignore OS-synthesized Windows Ink Pen Panning / DirectManipulation
@@ -793,6 +794,9 @@ mod win_host {
                             return false;
                         }
                         if !hit_test.try_should_capture_native_nav(px, py) {
+                            return false;
+                        }
+                        if !is_point_over_main_window(main_hwnd, ms.pt) {
                             return false;
                         }
                         let raw_delta = ((ms.mouseData >> 16) as u16) as i16 as f32;
@@ -829,9 +833,15 @@ mod win_host {
                         true
                     }
                     WM_MBUTTONDOWN => {
-                        if (has_active_capture && !is_main_window_foreground(main_hwnd))
-                            || !is_point_over_main_window(main_hwnd, ms.pt)
+                        if has_active_capture && !is_main_window_foreground(main_hwnd) {
+                            return false;
+                        }
+                        if *nav_button == ActiveNavButton::None
+                            && !hit_test.try_should_capture_native_nav(px, py)
                         {
+                            return false;
+                        }
+                        if !is_point_over_main_window(main_hwnd, ms.pt) {
                             return false;
                         }
                         if *nav_button != ActiveNavButton::None {
@@ -851,15 +861,15 @@ mod win_host {
                             nav_tx.push(NativeNavEvent::GestureEnd {
                                 timestamp_ms: now_ms,
                             });
+                            if !hit_test.try_should_capture_native_nav(px, py) {
+                                return false;
+                            }
                         }
                         let mk = hit_test.try_modifier_keys();
                         let Some(base_gesture) = mk.middle_click.to_nav_gesture() else {
                             // User remapped middle-click away from navigation: let React handle it
                             return false;
                         };
-                        if !hit_test.try_should_capture_native_nav(px, py) {
-                            return false;
-                        }
                         if *mouse_drawing {
                             *mouse_drawing = false;
                             nav_tx.push(NativeNavEvent::MouseDraw {
@@ -901,9 +911,15 @@ mod win_host {
                         false
                     }
                     WM_LBUTTONDOWN => {
-                        if (has_active_capture && !is_main_window_foreground(main_hwnd))
-                            || !is_point_over_main_window(main_hwnd, ms.pt)
+                        if has_active_capture && !is_main_window_foreground(main_hwnd) {
+                            return false;
+                        }
+                        if *nav_button == ActiveNavButton::None
+                            && !hit_test.try_is_unoccluded_canvas_point(px, py)
                         {
+                            return false;
+                        }
+                        if !is_point_over_main_window(main_hwnd, ms.pt) {
                             return false;
                         }
                         if *nav_button != ActiveNavButton::None {
@@ -1343,6 +1359,7 @@ mod win_host {
         // screen paints and stays responsive while graphics & WebView2 initialize in parallel.
         let spawn_res = std::thread::Builder::new()
             .name("inkstudio-engine-init".to_string())
+            .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 let dcomp_commit = Arc::clone(&dcomp);
                 let target = unsafe {
@@ -1394,22 +1411,23 @@ mod win_host {
                 crate::native_docs::attach_engine_documents(engine.documents());
                 let hit_test = engine.hit_test();
 
-                // Wire lock-free SPSC WinTab & Windows Ink rings; subclass Win32 hooks on UI thread
+                // Wire lock-free SPSC WinTab & Windows Ink rings (driver probing & WTOpenW are
+                // launched asynchronously AFTER `mark_init_finished()` so slow/buggy OEM tablet
+                // drivers never stall splash handoff or `ShowWindow` on the main UI thread).
                 tablet_input::attach_engine_rings(
                     producers.wintab,
                     producers.winink,
                     hit_test.clone(),
                 );
-                let tablet_hwnd = main_hwnd_raw;
-                let _ = main_window_bg.run_on_main_thread(move || {
-                    tablet_input::start_native_only_if_idle(tablet_hwnd);
-                });
 
                 // Spawn dedicated high-priority WH_MOUSE_LL zero-IPC nav & hover hook thread
                 let mouse_hook_thread = match spawn_mouse_hook_thread(producers.nav, hit_test) {
-                    Ok(h) => Some(h),
+                    Ok(h) => {
+                        log_engine_line("WH_MOUSE_LL native mouse hook thread started");
+                        Some(h)
+                    }
                     Err(err) => {
-                        eprintln!("[native_engine] WH_MOUSE_LL hook unavailable: {err}");
+                        log_engine_line(&format!("WH_MOUSE_LL hook unavailable: {err}"));
                         None
                     }
                 };
@@ -1420,6 +1438,7 @@ mod win_host {
                 let event_thread = std::thread::Builder::new()
                     .name("inkstudio-engine-events".to_string())
                     .spawn(move || {
+                        let mut logged_first_present = false;
                         loop {
                             // Always drain any pending lock-free lifecycle bits promptly
                             if LIFECYCLE_PENDING_BITS.load(Ordering::Acquire) != 0 {
@@ -1455,6 +1474,15 @@ mod win_host {
                                         }
                                         EngineEvent::Diagnostics(mut diag) => {
                                             diag.composition_mode = mode_for_events.clone();
+                                            if !logged_first_present && diag.total_frames_rendered > 0 {
+                                                logged_first_present = true;
+                                                log_engine_line(&format!(
+                                                    "First DX12 frame presented (swapchain={}x{}, adapter='{}')",
+                                                    diag.swapchain_width,
+                                                    diag.swapchain_height,
+                                                    diag.adapter_name
+                                                ));
+                                            }
                                             let _ = app_handle.emit(EVENT_DIAGNOSTICS, diag);
                                         }
                                         EngineEvent::PointerStat {
@@ -1531,6 +1559,7 @@ mod win_host {
                                             let _ = app_handle.emit(EVENT_VIEWPORT_INVALIDATED, ());
                                         }
                                         EngineEvent::DeviceRecovered => {
+                                            log_engine_line("DX12 device recovered after swapchain/device reset");
                                             let _ = app_handle.emit(EVENT_DEVICE_RECOVERED, ());
                                         }
                                     }
@@ -1555,9 +1584,14 @@ mod win_host {
                     });
                 }
                 ENGINE_ACTIVE.store(true, Ordering::SeqCst);
+                log_engine_line("Native engine active — signaling splash ready");
                 mark_init_finished();
                 let _ = app_handle_for_ready.emit(EVENT_READY, get_status());
                 on_complete(true);
+
+                // Probe WinTab / install Windows Ink hooks off the main UI thread AFTER splash
+                // handoff is already unblocked!
+                tablet_input::start_native_only_if_idle_async(main_window_bg, main_hwnd_raw);
             });
 
         if let Err(e) = spawn_res {

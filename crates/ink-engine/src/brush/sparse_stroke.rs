@@ -1219,28 +1219,22 @@ impl GpuBrushEngine {
             bind_group_layouts: &[Some(wet_bgl)],
             immediate_size: 0,
         });
-        let (horiz, vert) = rayon::join(
-            || {
-                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some("ink-brush-wet-horiz"),
-                    layout: Some(&wet_pl),
-                    module: &wet_shader,
-                    entry_point: Some("cs_wet_horiz"),
-                    compilation_options: Default::default(),
-                    cache: None,
-                })
-            },
-            || {
-                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some("ink-brush-wet-vert"),
-                    layout: Some(&wet_pl),
-                    module: &wet_shader,
-                    entry_point: Some("cs_wet_vert"),
-                    compilation_options: Default::default(),
-                    cache: None,
-                })
-            },
-        );
+        let horiz = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("ink-brush-wet-horiz"),
+            layout: Some(&wet_pl),
+            module: &wet_shader,
+            entry_point: Some("cs_wet_horiz"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let vert = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("ink-brush-wet-vert"),
+            layout: Some(&wet_pl),
+            module: &wet_shader,
+            entry_point: Some("cs_wet_vert"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
         WetEdgePipelines { horiz, vert }
     }
 
@@ -1268,12 +1262,14 @@ impl GpuBrushEngine {
     }
 
     /// Builds a self-contained prewarm task covering Brush, Ribbon, Paper Texture, and Natural Paint
-    /// pipelines so `GpuRenderer::spawn_background_prewarm` can run it on a dedicated isolated
-    /// low-priority pool without starving global Rayon file I/O threads.
+    /// pipelines so `GpuRenderer::spawn_background_prewarm` can run it sequentially on a dedicated
+    /// low-priority 8 MB-stack thread without starving global Rayon file I/O threads or risking
+    /// 2 MB-stack overflows / concurrent FXC+AMD driver PSO compilation crashes.
     pub(crate) fn build_prewarm_task(
         &self,
         device: wgpu::Device,
         queue: wgpu::Queue,
+        should_continue: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Box<dyn FnOnce() + Send + 'static> {
         let dab_cell = Arc::clone(&self.dab_pipelines);
         let dab_bgl = self.dab_bgl.clone();
@@ -1287,35 +1283,101 @@ impl GpuBrushEngine {
         let commit_bgl = self.commit_bgl.clone();
         let (ribbon_bgl, ribbon_cell) = self.ribbon_pipeline.prewarm_handles();
         let default_paper_cell = self.tip_cache.default_paper_slot();
-        let np_task = self.natural_paint.build_prewarm_task(device.clone());
+        let np_task = self
+            .natural_paint
+            .build_prewarm_task(device.clone(), Arc::clone(&should_continue));
 
         Box::new(move || {
-            // Compile interactive brush dab + commit pipelines first so first pen-down is instant
-            rayon::join(
-                || {
-                    let _ = dab_cell.get_or_init(|| Self::compile_dab_pipelines(&device, &dab_bgl));
-                    let _ = commit_cell
-                        .get_or_init(|| Self::compile_commit_pipeline(&device, &commit_bgl));
-                    let _ = post_cell
-                        .get_or_init(|| Self::compile_post_pipeline(&device, &post_bgl));
-                },
-                || {
-                    let _ = TipTextureCache::ensure_default_paper_in_slot(
-                        &default_paper_cell,
-                        &device,
-                        &queue,
-                    );
-                    let _ = dab_compute_cell.get_or_init(|| {
-                        Self::compile_dab_compute_pipeline(&device, &dab_compute_bgl)
-                    });
-                    let _ =
-                        wet_cell.get_or_init(|| Self::compile_wet_pipelines(&device, &wet_bgl));
-                    let _ = ribbon_cell
-                        .get_or_init(|| GpuRibbonPipeline::compile_pipelines(&device, &ribbon_bgl));
-                },
-            );
-            if let Some(np) = np_task {
-                np();
+            // Compile interactive brush dab + commit pipelines sequentially on the 8 MB prewarm thread
+            let steps: [(&'static str, Box<dyn FnOnce()>); 7] = [
+                (
+                    "dab_pipelines",
+                    Box::new({
+                        let device = device.clone();
+                        move || {
+                            let _ = dab_cell.get_or_init(|| Self::compile_dab_pipelines(&device, &dab_bgl));
+                        }
+                    }),
+                ),
+                (
+                    "commit_pipeline",
+                    Box::new({
+                        let device = device.clone();
+                        move || {
+                            let _ = commit_cell
+                                .get_or_init(|| Self::compile_commit_pipeline(&device, &commit_bgl));
+                        }
+                    }),
+                ),
+                (
+                    "post_pipeline",
+                    Box::new({
+                        let device = device.clone();
+                        move || {
+                            let _ = post_cell
+                                .get_or_init(|| Self::compile_post_pipeline(&device, &post_bgl));
+                        }
+                    }),
+                ),
+                (
+                    "default_paper",
+                    Box::new({
+                        let device = device.clone();
+                        move || {
+                            let _ = TipTextureCache::ensure_default_paper_in_slot(
+                                &default_paper_cell,
+                                &device,
+                                &queue,
+                            );
+                        }
+                    }),
+                ),
+                (
+                    "dab_compute",
+                    Box::new({
+                        let device = device.clone();
+                        move || {
+                            let _ = dab_compute_cell.get_or_init(|| {
+                                Self::compile_dab_compute_pipeline(&device, &dab_compute_bgl)
+                            });
+                        }
+                    }),
+                ),
+                (
+                    "wet_pipelines",
+                    Box::new({
+                        let device = device.clone();
+                        move || {
+                            let _ = wet_cell
+                                .get_or_init(|| Self::compile_wet_pipelines(&device, &wet_bgl));
+                        }
+                    }),
+                ),
+                (
+                    "ribbon_pipelines",
+                    Box::new({
+                        let device = device.clone();
+                        move || {
+                            let _ = ribbon_cell.get_or_init(|| {
+                                GpuRibbonPipeline::compile_pipelines(&device, &ribbon_bgl)
+                            });
+                        }
+                    }),
+                ),
+            ];
+            for (label, step) in steps {
+                if !should_continue() {
+                    return;
+                }
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(step)).is_err() {
+                    eprintln!("[ink-engine] Brush shader prewarm '{label}' panicked (skipping)");
+                    return;
+                }
+            }
+            if should_continue() {
+                if let Some(np) = np_task {
+                    np();
+                }
             }
         })
     }

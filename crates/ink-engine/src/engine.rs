@@ -167,6 +167,7 @@ impl EngineHandle {
 
         let handle = std::thread::Builder::new()
             .name("inkstudio-gpu-engine".to_string())
+            .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 elevate_render_thread_priority();
 
@@ -232,12 +233,14 @@ impl EngineHandle {
                 let _ = event_tx.send(EngineEvent::Diagnostics(initial_diag.clone()));
                 let _ = init_tx.send(Ok(initial_diag));
 
-                // Pre-compile deferred Natural Paint compute shaders on a low-priority background
-                // thread for interactive desktop sessions once the canvas is already live!
+                // Pre-compile deferred shaders sequentially on a low-priority 8 MB-stack thread
+                // AFTER splash handoff & initial frame presentation have settled!
                 if is_visual_target {
-                    renderer.spawn_background_prewarm();
+                    renderer.spawn_background_prewarm(Arc::clone(&running_thread));
                 }
 
+                let stroke_active_panic_guard = Arc::clone(&stroke_active_thread);
+                let running_panic_guard = Arc::clone(&running_thread);
                 let mut state = EngineThreadState::new(
                     renderer,
                     config,
@@ -257,7 +260,22 @@ impl EngineHandle {
                     force_device_lost_thread,
                     running_thread,
                 );
-                state.run_loop();
+                if let Err(panic_payload) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        state.run_loop();
+                    }))
+                {
+                    let panic_msg = if let Some(s) = panic_payload.downcast_ref::<&str>() {
+                        (*s).to_string()
+                    } else if let Some(s) = panic_payload.downcast_ref::<String>() {
+                        s.clone()
+                    } else {
+                        "unknown panic".to_string()
+                    };
+                    eprintln!("[ink-engine] Render loop panicked (stopping cleanly): {panic_msg}");
+                    stroke_active_panic_guard.store(false, Ordering::SeqCst);
+                    running_panic_guard.store(false, Ordering::SeqCst);
+                }
             })
             .map_err(|e| format!("Failed to spawn ink-engine thread: {e}"))?;
 
@@ -1009,6 +1027,7 @@ struct EngineThreadState {
     total_frames: u64,
     active_stroke_dabs: u64,
     device_lost_recoveries: u32,
+    consecutive_zero_frame_recoveries: u32,
 }
 
 impl EngineThreadState {
@@ -1146,6 +1165,7 @@ impl EngineThreadState {
             total_frames: 0,
             active_stroke_dabs: 0,
             device_lost_recoveries: 0,
+            consecutive_zero_frame_recoveries: 0,
         }
     }
 
@@ -4754,6 +4774,7 @@ impl EngineThreadState {
                     self.measured_fps = throughput_fps;
                 }
                 self.last_present_ms = after_ms;
+                self.consecutive_zero_frame_recoveries = 0;
 
                 // Keep shared_diag numeric counters fresh in-place (zero allocation, ~15ns)
                 // so handle.diagnostics() reflects rendered frames immediately without IPC spam.
@@ -4833,15 +4854,30 @@ impl EngineThreadState {
             return;
         };
 
+        // If hardware DX12 swapchain creation / presentation fails repeatedly before presenting
+        // even a single frame (e.g. broken driver / AMD Adrenalin overlay / MPO composition clash),
+        // automatically fall back to WARP software rendering so the user never hits an infinite loop!
+        if self.total_frames == 0 {
+            self.consecutive_zero_frame_recoveries =
+                self.consecutive_zero_frame_recoveries.saturating_add(1);
+            if self.consecutive_zero_frame_recoveries >= 2
+                && !self.gpu_preferences.force_software_adapter
+            {
+                eprintln!(
+                    "[ink-engine] Hardware DX12 swapchain failed {} times before first frame — switching automatically to WARP software adapter",
+                    self.consecutive_zero_frame_recoveries
+                );
+                self.gpu_preferences.force_software_adapter = true;
+            }
+        }
+
         let target_retry = target.clone();
-        match GpuRenderer::new_with_options(
-            target,
-            doc_w,
-            doc_h,
-            vram_budget,
-            self.gpu_preferences,
-        ) {
-            Ok(mut fresh) => {
+        let rebuild_prefs = self.gpu_preferences;
+        let rebuild_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            GpuRenderer::new_with_options(target, doc_w, doc_h, vram_budget, rebuild_prefs)
+        }));
+        match rebuild_res {
+            Ok(Ok(mut fresh)) => {
                 if self.viewport.width_px > 0 && self.viewport.height_px > 0 {
                     fresh.resize_surface(self.viewport.width_px, self.viewport.height_px);
                 }
@@ -4871,6 +4907,8 @@ impl EngineThreadState {
                 self.device_lost_recoveries = self.device_lost_recoveries.saturating_add(1);
                 if let Ok(mut g) = self.shared_diag.lock() {
                     g.device_lost_recoveries = self.device_lost_recoveries;
+                    g.adapter_name = self.renderer.adapter_name().to_string();
+                    g.composition_mode = self.renderer.composition_mode_label().to_string();
                 }
                 self.cancel_active_stroke();
                 self.pending_doc_sync = true;
@@ -4880,7 +4918,13 @@ impl EngineThreadState {
                 // and refreshes any GPU-backed UI previews cleanly.
                 self.send_reliable_event(EngineEvent::DeviceRecovered);
             }
+            Ok(Err(err)) => {
+                eprintln!("[ink-engine] device-lost rebuild failed: {err}");
+                self.pending_recovery = Some((doc_w, doc_h, vram_budget, target_retry));
+                std::thread::sleep(Duration::from_millis(100));
+            }
             Err(_) => {
+                eprintln!("[ink-engine] device-lost rebuild panicked");
                 self.pending_recovery = Some((doc_w, doc_h, vram_budget, target_retry));
                 std::thread::sleep(Duration::from_millis(100));
             }

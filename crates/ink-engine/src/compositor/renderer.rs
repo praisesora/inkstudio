@@ -1958,25 +1958,37 @@ impl CompositorPipelines {
         })
     }
 
-    pub(crate) fn prewarm_interactive_pipelines(&self, device: &wgpu::Device) {
-        rayon::join(
-            || {
-                let _ = self.get_sparse_stroke_project(device);
-                let _ = self.get_live_stroke_merge(device);
-                let _ = self.get_sparse_mask_project(device);
-                let _ = self.get_layer_tile_blend(device);
-                let _ = self.get_layer_tile_atop(device);
-                let _ = self.get_present_rgba8(device);
-            },
-            || {
-                let _ = self.get_blit_blend(device);
-                let _ = self.get_blit_atop(device);
-                let _ = self.get_clear_rect_r16f(device);
-                let _ = self.get_impasto_height_project(device);
-                let _ = self.get_impasto_lighting(device);
-                let _ = self.get_adjustment(device);
-            },
-        );
+    pub(crate) fn prewarm_interactive_pipelines(
+        &self,
+        device: &wgpu::Device,
+        should_continue: &(dyn Fn() -> bool + Sync),
+    ) {
+        // Compile sequentially on the caller's 8 MB low-priority prewarm thread instead of fanning
+        // out across global 2 MB Rayon threads (prevents AMD `amdxc64.dll` / FXC stack overflows
+        // and concurrent driver PSO compilation crashes during cold launch).
+        let steps: [&dyn Fn(); 12] = [
+            &|| { let _ = self.get_sparse_stroke_project(device); },
+            &|| { let _ = self.get_live_stroke_merge(device); },
+            &|| { let _ = self.get_sparse_mask_project(device); },
+            &|| { let _ = self.get_layer_tile_blend(device); },
+            &|| { let _ = self.get_layer_tile_atop(device); },
+            &|| { let _ = self.get_present_rgba8(device); },
+            &|| { let _ = self.get_blit_blend(device); },
+            &|| { let _ = self.get_blit_atop(device); },
+            &|| { let _ = self.get_clear_rect_r16f(device); },
+            &|| { let _ = self.get_impasto_height_project(device); },
+            &|| { let _ = self.get_impasto_lighting(device); },
+            &|| { let _ = self.get_adjustment(device); },
+        ];
+        for step in steps {
+            if !should_continue() {
+                break;
+            }
+            if let Err(_) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(step)) {
+                eprintln!("[ink-engine] Compositor shader prewarm step panicked (continuing)");
+                break;
+            }
+        }
     }
 }
 

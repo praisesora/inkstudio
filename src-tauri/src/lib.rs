@@ -2164,6 +2164,10 @@ fn reveal_main_and_close_splash(app: &tauri::AppHandle) {
     let already_revealed = MAIN_WINDOW_REVEALED.swap(true, Ordering::AcqRel);
     SPLASH_HANDOFF_STARTED.store(true, Ordering::Release);
 
+    if !already_revealed {
+        native_engine::log_engine_line("Splash handoff: revealing main window and closing splash");
+    }
+
     if let Some(main_window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
         let _ = main_window.unminimize();
         let _ = main_window.show();
@@ -2171,6 +2175,7 @@ fn reveal_main_and_close_splash(app: &tauri::AppHandle) {
             let _ = main_window.maximize();
         }
         if let Some(splash_window) = app.get_webview_window(SPLASH_WINDOW_LABEL) {
+            let _ = splash_window.hide();
             let _ = splash_window.destroy();
         }
         let _ = main_window.set_focus();
@@ -2184,8 +2189,10 @@ fn reveal_main_and_close_splash(app: &tauri::AppHandle) {
                 native_engine::EVENT_VIEWPORT_INVALIDATED,
                 (),
             );
+            native_engine::log_engine_line("Splash handoff complete: main window active");
         }
     } else if let Some(splash_window) = app.get_webview_window(SPLASH_WINDOW_LABEL) {
+        let _ = splash_window.hide();
         let _ = splash_window.destroy();
     }
 }
@@ -2196,6 +2203,7 @@ async fn finish_splash_handoff(app: tauri::AppHandle, with_fade: bool) {
         return;
     }
     if with_fade && app.get_webview_window(SPLASH_WINDOW_LABEL).is_some() {
+        native_engine::log_engine_line("Splash handoff: showing main window behind splash fade");
         // Show & maximize the main window underneath the `alwaysOnTop` splash first so
         // WebView2 unthrottles and DX12 presents its first maximized frame during the fade!
         if let Some(main_window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
@@ -2213,6 +2221,7 @@ async fn finish_splash_handoff(app: tauri::AppHandle, with_fade: bool) {
     if !MAIN_WINDOW_REVEALED.load(Ordering::Acquire) {
         reveal_main_and_close_splash(&app);
     } else if let Some(splash_window) = app.get_webview_window(SPLASH_WINDOW_LABEL) {
+        let _ = splash_window.hide();
         let _ = splash_window.destroy();
     }
 }
@@ -2258,8 +2267,38 @@ fn deliver_open_files(app: &tauri::AppHandle, paths: Vec<String>) {
     }
 }
 
+fn install_crash_panic_hook() {
+    static HOOK_INSTALLED: std::sync::Once = std::sync::Once::new();
+    HOOK_INSTALLED.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let thread_name = std::thread::current()
+                .name()
+                .unwrap_or("unnamed")
+                .to_string();
+            let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = info.payload().downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "non-string panic payload".to_string()
+            };
+            let location = info
+                .location()
+                .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()))
+                .unwrap_or_else(|| "unknown location".to_string());
+            native_engine::log_engine_line(&format!(
+                "PANIC on thread '{thread_name}' at {location}: {payload}"
+            ));
+            prev(info);
+        }));
+    });
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    install_crash_panic_hook();
+
     // Load persisted desktop performance settings BEFORE WebView2 initializes
     let startup_perf = system_perf::load_startup_config();
     if !startup_perf.scratch_disk_path.is_empty() {
