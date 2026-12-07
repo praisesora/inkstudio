@@ -29,6 +29,7 @@ import {
 import { formatRotationDegrees } from '../utils/canvasUtils';
 import { MenuBar } from './MenuBar';
 import { WindowControls } from './WindowControls';
+import { IS_MAC_DESKTOP, useMacNativeMenu } from '../hooks/useMacNativeMenu';
 import { CommandBar, WorkspaceCommandHandlers } from './CommandBar';
 import { useI18n } from '../i18n';
 
@@ -196,12 +197,14 @@ export const Header: React.FC<HeaderProps> = React.memo(({
     ]
   );
 
+  useMacNativeMenu(menuSections);
+
   return (
     <header
       data-tauri-drag-region
       data-chrome-bar="header"
       data-theme-preset={themePreset}
-      className="h-[36px] px-2 flex items-center justify-between gap-2 select-none z-40 shrink-0 bg-ui-header text-ui-primary border-b border-ui-subtle"
+      className={`h-[36px] ${IS_MAC_DESKTOP ? 'pl-[78px] pr-2' : 'px-2'} flex items-center justify-between gap-2 select-none z-40 shrink-0 bg-ui-header text-ui-primary border-b border-ui-subtle`}
     >
       {/* Left: Brand Mark + Compact Home | Workspace Switcher + Menu Bar */}
       <div
@@ -254,7 +257,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({
           </button>
         </div>
 
-        <MenuBar sections={menuSections} />
+        {!IS_MAC_DESKTOP && <MenuBar sections={menuSections} />}
       </div>
 
       {/* Center: Customizable CSP Command Bar + Workspace Preset Selector */}
@@ -524,7 +527,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({
           </button>
         )}
 
-        <WindowControls themePreset={themePreset} />
+        {!IS_MAC_DESKTOP && <WindowControls themePreset={themePreset} />}
       </div>
     </header>
   );

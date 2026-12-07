@@ -1,0 +1,41 @@
+{
+  "app": {
+    "windows": [
+      {
+        "label": "splash",
+        "title": "Ink Studio",
+        "url": "splash.html",
+        "width": 720,
+        "height": 430,
+        "center": true,
+        "decorations": false,
+        "resizable": false,
+        "transparent": false,
+        "shadow": true,
+        "alwaysOnTop": true,
+        "visible": true,
+        "skipTaskbar": true,
+        "backgroundColor": "#080902"
+      },
+      {
+        "label": "main",
+        "title": "Ink Studio",
+        "width": 1280,
+        "height": 840,
+        "minWidth": 900,
+        "minHeight": 600,
+        "maximized": true,
+        "decorations": true,
+        "transparent": false,
+        "backgroundColor": "#16161600",
+        "visible": false,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
+        "trafficLightPosition": {
+          "x": 14,
+          "y": 18
+        }
+      }
+    ]
+  }
+}
