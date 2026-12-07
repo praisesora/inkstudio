@@ -27,6 +27,36 @@ export interface AnimationCelSpan {
   celIndex: number;
 }
 
+export type AnimationCelInsertMode =
+  | 'add-after'
+  | 'add-split-halfway'
+  | 'add-split-current'
+  | 'duplicate-after'
+  | 'duplicate-split-halfway'
+  | 'duplicate-split-current';
+
+export interface CelInsertAvailability {
+  hasTargetSpan: boolean;
+  canAddAfter: boolean;
+  canSplitHalfway: boolean;
+  canSplitAtCurrentFrame: boolean;
+  canDuplicateAfter: boolean;
+  canDuplicateSplitHalfway: boolean;
+  canDuplicateSplitAtCurrentFrame: boolean;
+}
+
+export interface CelInsertResult {
+  timeline: AnimationTimeline;
+  insertedStartFrame: number;
+  insertedDuration: number;
+  wasSplit: boolean;
+}
+
+export interface BatchCelDurationResult {
+  timeline: AnimationTimeline;
+  selectedStartFrames: number[];
+}
+
 function isBackgroundAnimationLayer(layer: LayerItem): boolean {
   const id = layer.id || '';
   if (id === 'layer-bg' || id.startsWith('layer-bg-') || id.startsWith('bg-')) {
@@ -426,6 +456,461 @@ export function nudgeCelSpan(
   const targetStart = span.startFrame + direction;
   if (targetStart < 0 || targetStart > maxStart) return timeline;
   return moveCelSpan(timeline, span.startFrame, targetStart, validLayerIds);
+}
+
+function rippleInsertSpanAt(
+  spans: ReadonlyArray<AnimationCelSpan>,
+  insertStart: number,
+  duration: number,
+  newLayerId: string
+): { spans: Array<{ startFrame: number; duration: number; layerId: string }>; maxEnd: number } | null {
+  if (insertStart < 0 || duration < 1 || insertStart + duration > MAX_ANIMATION_FRAMES) {
+    return null;
+  }
+
+  const before = spans
+    .filter((s) => s.startFrame + s.duration <= insertStart)
+    .map((s) => ({ startFrame: s.startFrame, duration: s.duration, layerId: s.layerId }));
+  const after = spans.filter((s) => s.startFrame >= insertStart);
+
+  let cursor = insertStart + duration;
+  const pushedAfter: Array<{ startFrame: number; duration: number; layerId: string }> = [];
+  for (const s of after) {
+    const nextStart = Math.max(s.startFrame, cursor);
+    pushedAfter.push({ startFrame: nextStart, duration: s.duration, layerId: s.layerId });
+    cursor = nextStart + s.duration;
+  }
+  if (cursor > MAX_ANIMATION_FRAMES) {
+    return null;
+  }
+
+  return {
+    spans: [
+      ...before,
+      { startFrame: insertStart, duration, layerId: newLayerId },
+      ...pushedAfter,
+    ],
+    maxEnd: cursor,
+  };
+}
+
+/**
+ * Inserts a new cel directly at the playhead (`frameIndex`) so animators never have to drag
+ * newly created cels back from the end of the timeline:
+ * - On an empty frame: places a 1-frame cel right at `frameIndex`.
+ * - Strictly inside a multi-frame cel: splits that cel at `frameIndex` so the new cel takes
+ *   the trailing frames without shifting downstream timing.
+ * - At the start of an existing cel: inserts a 1-frame cel at `frameIndex` and ripple-pushes
+ *   colliding downstream cels right (absorbing gaps, capped at `MAX_ANIMATION_FRAMES`).
+ */
+export function insertCelAtPlayhead(
+  timeline: AnimationTimeline,
+  frameIndex: number,
+  newLayerId: string,
+  validLayerIds?: ReadonlySet<string>
+): CelInsertResult | null {
+  const targetFrame = Math.max(0, Math.min(MAX_ANIMATION_FRAMES - 1, Math.floor(frameIndex)));
+  const spans = getCelSpans(timeline, validLayerIds);
+  const enclosingIdx = spans.findIndex(
+    (s) => targetFrame >= s.startFrame && targetFrame < s.startFrame + s.duration
+  );
+
+  // Playhead strictly inside a multi-frame cel -> split in-place at playhead
+  if (enclosingIdx >= 0 && targetFrame > spans[enclosingIdx].startFrame) {
+    const target = spans[enclosingIdx];
+    const leftDuration = targetFrame - target.startFrame;
+    const rightDuration = target.startFrame + target.duration - targetFrame;
+    const updatedSpans = [
+      ...spans.slice(0, enclosingIdx).map((s) => ({
+        startFrame: s.startFrame,
+        duration: s.duration,
+        layerId: s.layerId,
+      })),
+      { startFrame: target.startFrame, duration: leftDuration, layerId: target.layerId },
+      { startFrame: targetFrame, duration: rightDuration, layerId: newLayerId },
+      ...spans.slice(enclosingIdx + 1).map((s) => ({
+        startFrame: s.startFrame,
+        duration: s.duration,
+        layerId: s.layerId,
+      })),
+    ];
+    return {
+      timeline: {
+        ...timeline,
+        currentFrame: targetFrame,
+        cels: buildCelsRecordFromSpans(updatedSpans),
+      },
+      insertedStartFrame: targetFrame,
+      insertedDuration: rightDuration,
+      wasSplit: true,
+    };
+  }
+
+  // Empty frame or start of an existing cel -> insert 1f cel right at playhead
+  const inserted = rippleInsertSpanAt(spans, targetFrame, 1, newLayerId);
+  if (!inserted) return null;
+
+  return {
+    timeline: {
+      ...timeline,
+      totalFrames: Math.max(timeline.totalFrames, inserted.maxEnd),
+      currentFrame: targetFrame,
+      cels: buildCelsRecordFromSpans(inserted.spans),
+    },
+    insertedStartFrame: targetFrame,
+    insertedDuration: 1,
+    wasSplit: false,
+  };
+}
+
+/**
+ * Computes which Add / Split / Duplicate cel menu actions are currently valid for `targetFrame`.
+ */
+export function getCelInsertAvailability(
+  timeline: AnimationTimeline,
+  targetFrame: number,
+  validLayerIds?: ReadonlySet<string>
+): CelInsertAvailability {
+  const spans = getCelSpans(timeline, validLayerIds);
+  const targetIdx = spans.findIndex(
+    (s) => targetFrame >= s.startFrame && targetFrame < s.startFrame + s.duration
+  );
+  if (targetIdx < 0) {
+    return {
+      hasTargetSpan: false,
+      canAddAfter: false,
+      canSplitHalfway: false,
+      canSplitAtCurrentFrame: false,
+      canDuplicateAfter: false,
+      canDuplicateSplitHalfway: false,
+      canDuplicateSplitAtCurrentFrame: false,
+    };
+  }
+
+  const span = spans[targetIdx];
+  const insertAfterStart = span.startFrame + span.duration;
+  const canAfter = rippleInsertSpanAt(spans, insertAfterStart, 1, '__probe__') !== null;
+  const canSplitHalfway = span.duration >= 2;
+  const canSplitAtCurrentFrame =
+    span.duration >= 2 &&
+    timeline.currentFrame > span.startFrame &&
+    timeline.currentFrame < span.startFrame + span.duration;
+
+  return {
+    hasTargetSpan: true,
+    canAddAfter: canAfter,
+    canSplitHalfway,
+    canSplitAtCurrentFrame,
+    canDuplicateAfter: canAfter,
+    canDuplicateSplitHalfway: canSplitHalfway,
+    canDuplicateSplitAtCurrentFrame: canSplitAtCurrentFrame,
+  };
+}
+
+/**
+ * Applies one of the six Add / Split / Duplicate cel operations relative to the cel span at `targetFrame`.
+ * The caller supplies `newLayerId` (either a fresh blank layer for `add-*` or a duplicated copy of
+ * the target cel's layer for `duplicate-*`).
+ */
+export function applyCelInsertAction(
+  timeline: AnimationTimeline,
+  targetFrame: number,
+  mode: AnimationCelInsertMode,
+  newLayerId: string,
+  validLayerIds?: ReadonlySet<string>
+): CelInsertResult | null {
+  const spans = getCelSpans(timeline, validLayerIds);
+  const targetIdx = spans.findIndex(
+    (s) => targetFrame >= s.startFrame && targetFrame < s.startFrame + s.duration
+  );
+  if (targetIdx < 0) return null;
+
+  const span = spans[targetIdx];
+
+  if (mode === 'add-after' || mode === 'duplicate-after') {
+    const insertStart = span.startFrame + span.duration;
+    const inserted = rippleInsertSpanAt(spans, insertStart, 1, newLayerId);
+    if (!inserted) return null;
+    return {
+      timeline: {
+        ...timeline,
+        totalFrames: Math.max(timeline.totalFrames, inserted.maxEnd),
+        currentFrame: insertStart,
+        cels: buildCelsRecordFromSpans(inserted.spans),
+      },
+      insertedStartFrame: insertStart,
+      insertedDuration: 1,
+      wasSplit: false,
+    };
+  }
+
+  if (mode === 'add-split-halfway' || mode === 'duplicate-split-halfway') {
+    if (span.duration < 2) return null;
+    const leftDuration = Math.floor(span.duration / 2);
+    const rightDuration = span.duration - leftDuration;
+    const insertedStart = span.startFrame + leftDuration;
+    const updatedSpans = [
+      ...spans.slice(0, targetIdx).map((s) => ({
+        startFrame: s.startFrame,
+        duration: s.duration,
+        layerId: s.layerId,
+      })),
+      { startFrame: span.startFrame, duration: leftDuration, layerId: span.layerId },
+      { startFrame: insertedStart, duration: rightDuration, layerId: newLayerId },
+      ...spans.slice(targetIdx + 1).map((s) => ({
+        startFrame: s.startFrame,
+        duration: s.duration,
+        layerId: s.layerId,
+      })),
+    ];
+    return {
+      timeline: {
+        ...timeline,
+        currentFrame: insertedStart,
+        cels: buildCelsRecordFromSpans(updatedSpans),
+      },
+      insertedStartFrame: insertedStart,
+      insertedDuration: rightDuration,
+      wasSplit: true,
+    };
+  }
+
+  // 'add-split-current' | 'duplicate-split-current'
+  const splitFrame = timeline.currentFrame;
+  if (
+    span.duration < 2 ||
+    splitFrame <= span.startFrame ||
+    splitFrame >= span.startFrame + span.duration
+  ) {
+    return null;
+  }
+  const leftDuration = splitFrame - span.startFrame;
+  const rightDuration = span.startFrame + span.duration - splitFrame;
+  const updatedSpans = [
+    ...spans.slice(0, targetIdx).map((s) => ({
+      startFrame: s.startFrame,
+      duration: s.duration,
+      layerId: s.layerId,
+    })),
+    { startFrame: span.startFrame, duration: leftDuration, layerId: span.layerId },
+    { startFrame: splitFrame, duration: rightDuration, layerId: newLayerId },
+    ...spans.slice(targetIdx + 1).map((s) => ({
+      startFrame: s.startFrame,
+      duration: s.duration,
+      layerId: s.layerId,
+    })),
+  ];
+  return {
+    timeline: {
+      ...timeline,
+      currentFrame: splitFrame,
+      cels: buildCelsRecordFromSpans(updatedSpans),
+    },
+    insertedStartFrame: splitFrame,
+    insertedDuration: rightDuration,
+    wasSplit: true,
+  };
+}
+
+/**
+ * Returns every cel span intersecting the inclusive frame range `[min(frameA, frameB), max(frameA, frameB)]`.
+ */
+export function getCelSpansInFrameRange(
+  timeline: AnimationTimeline,
+  frameA: number,
+  frameB: number,
+  validLayerIds?: ReadonlySet<string>
+): AnimationCelSpan[] {
+  const lo = Math.min(Math.floor(frameA), Math.floor(frameB));
+  const hi = Math.max(Math.floor(frameA), Math.floor(frameB));
+  return getCelSpans(timeline, validLayerIds).filter(
+    (s) => s.startFrame <= hi && s.startFrame + s.duration - 1 >= lo
+  );
+}
+
+function layoutBatchSpans(
+  spans: ReadonlyArray<AnimationCelSpan>,
+  durations: ReadonlyArray<number>
+): { placed: Array<{ startFrame: number; duration: number; layerId: string }>; maxEnd: number } {
+  const placed: Array<{ startFrame: number; duration: number; layerId: string }> = [];
+  let cursor = 0;
+
+  for (let i = 0; i < spans.length; i++) {
+    const s = spans[i];
+    const dur = durations[i];
+    let nextStart: number;
+    if (i === 0) {
+      nextStart = s.startFrame;
+    } else {
+      const prevOrigEnd = spans[i - 1].startFrame + spans[i - 1].duration;
+      const origGap = s.startFrame - prevOrigEnd;
+      const prevShiftedLeft = cursor < prevOrigEnd;
+      if (origGap === 0 && prevShiftedLeft) {
+        // Keep contiguous spans tightly packed when shrinking multiple cels
+        nextStart = cursor;
+      } else {
+        nextStart = Math.max(s.startFrame, cursor);
+      }
+    }
+    placed.push({ startFrame: nextStart, duration: dur, layerId: s.layerId });
+    cursor = nextStart + dur;
+  }
+
+  return { placed, maxEnd: cursor };
+}
+
+function finalizeBatchDurationResult(
+  timeline: AnimationTimeline,
+  spans: ReadonlyArray<AnimationCelSpan>,
+  selectedIndices: ReadonlyArray<number>,
+  placed: ReadonlyArray<{ startFrame: number; duration: number; layerId: string }>,
+  maxEnd: number
+): BatchCelDurationResult {
+  const nextTotalFrames = Math.max(timeline.totalFrames, maxEnd);
+  const activeSpanIdx = spans.findIndex(
+    (s) => timeline.currentFrame >= s.startFrame && timeline.currentFrame < s.startFrame + s.duration
+  );
+  let nextCurrentFrame = timeline.currentFrame;
+  if (activeSpanIdx >= 0) {
+    const orig = spans[activeSpanIdx];
+    const moved = placed[activeSpanIdx];
+    const relOffset = timeline.currentFrame - orig.startFrame;
+    nextCurrentFrame = moved.startFrame + Math.min(relOffset, moved.duration - 1);
+  }
+  nextCurrentFrame = Math.max(0, Math.min(nextTotalFrames - 1, nextCurrentFrame));
+
+  return {
+    timeline: {
+      ...timeline,
+      totalFrames: nextTotalFrames,
+      currentFrame: nextCurrentFrame,
+      cels: buildCelsRecordFromSpans(placed),
+    },
+    selectedStartFrames: selectedIndices.map((idx) => placed[idx].startFrame),
+  };
+}
+
+/**
+ * Simultaneously adds or removes `delta` frames on all selected cel spans (`selectedStartFrames`).
+ * Returns the updated timeline plus the remapped `selectedStartFrames` so repeated batch edits
+ * stay locked onto the same cels as their timeline positions shift.
+ */
+export function adjustCelSpansDuration(
+  timeline: AnimationTimeline,
+  selectedStartFrames: ReadonlyArray<number>,
+  delta: number,
+  validLayerIds?: ReadonlySet<string>
+): BatchCelDurationResult {
+  const spans = getCelSpans(timeline, validLayerIds);
+  const selectedSet = new Set(selectedStartFrames);
+  const selectedIndices = spans
+    .map((s, idx) => (selectedSet.has(s.startFrame) ? idx : -1))
+    .filter((idx) => idx >= 0);
+
+  const normalizedSelection = selectedIndices.map((idx) => spans[idx].startFrame);
+  const step = Math.trunc(delta);
+  if (selectedIndices.length === 0 || !Number.isFinite(step) || step === 0) {
+    return { timeline, selectedStartFrames: normalizedSelection };
+  }
+
+  // Single selected cel matches exact single-cel duration semantics
+  if (selectedIndices.length === 1) {
+    const target = spans[selectedIndices[0]];
+    const nextTl = setCelSpanDuration(
+      timeline,
+      target.startFrame,
+      target.duration + step,
+      validLayerIds
+    );
+    return { timeline: nextTl, selectedStartFrames: [target.startFrame] };
+  }
+
+  const selectedIndexSet = new Set(selectedIndices);
+
+  if (step > 0) {
+    // Try full positive delta first, clamping down if hitting MAX_ANIMATION_FRAMES
+    for (let d = step; d >= 1; d--) {
+      const durations = spans.map((s, idx) =>
+        selectedIndexSet.has(idx) ? s.duration + d : s.duration
+      );
+      const { placed, maxEnd } = layoutBatchSpans(spans, durations);
+      if (maxEnd <= MAX_ANIMATION_FRAMES) {
+        return finalizeBatchDurationResult(timeline, spans, selectedIndices, placed, maxEnd);
+      }
+    }
+    return { timeline, selectedStartFrames: normalizedSelection };
+  }
+
+  // Negative delta (shrink selected cels down to min 1 frame each)
+  const durations = spans.map((s, idx) =>
+    selectedIndexSet.has(idx) ? Math.max(1, s.duration + step) : s.duration
+  );
+  const anyChanged = durations.some((d, idx) => d !== spans[idx].duration);
+  if (!anyChanged) {
+    return { timeline, selectedStartFrames: normalizedSelection };
+  }
+  const { placed, maxEnd } = layoutBatchSpans(spans, durations);
+  return finalizeBatchDurationResult(timeline, spans, selectedIndices, placed, maxEnd);
+}
+
+/**
+ * Simultaneously sets every selected cel span (`selectedStartFrames`) to an explicit frame count (`newDuration >= 1`).
+ */
+export function setCelSpansDuration(
+  timeline: AnimationTimeline,
+  selectedStartFrames: ReadonlyArray<number>,
+  newDuration: number,
+  validLayerIds?: ReadonlySet<string>
+): BatchCelDurationResult {
+  const spans = getCelSpans(timeline, validLayerIds);
+  const selectedSet = new Set(selectedStartFrames);
+  const selectedIndices = spans
+    .map((s, idx) => (selectedSet.has(s.startFrame) ? idx : -1))
+    .filter((idx) => idx >= 0);
+
+  const normalizedSelection = selectedIndices.map((idx) => spans[idx].startFrame);
+  const target = Math.floor(newDuration);
+  if (selectedIndices.length === 0 || !Number.isFinite(target) || target < 1) {
+    return { timeline, selectedStartFrames: normalizedSelection };
+  }
+
+  if (selectedIndices.length === 1) {
+    const span = spans[selectedIndices[0]];
+    const nextTl = setCelSpanDuration(timeline, span.startFrame, target, validLayerIds);
+    return { timeline: nextTl, selectedStartFrames: [span.startFrame] };
+  }
+
+  const selectedIndexSet = new Set(selectedIndices);
+  const clampedTarget = Math.min(MAX_ANIMATION_FRAMES, target);
+  const exactDurations = spans.map((s, idx) => (selectedIndexSet.has(idx) ? clampedTarget : s.duration));
+  if (!exactDurations.some((d, idx) => d !== spans[idx].duration)) {
+    return { timeline, selectedStartFrames: normalizedSelection };
+  }
+  const exactLayout = layoutBatchSpans(spans, exactDurations);
+  if (exactLayout.maxEnd <= MAX_ANIMATION_FRAMES) {
+    return finalizeBatchDurationResult(
+      timeline,
+      spans,
+      selectedIndices,
+      exactLayout.placed,
+      exactLayout.maxEnd
+    );
+  }
+
+  // Exact target overflowed MAX_ANIMATION_FRAMES: clamp down without shrinking any selected cel
+  const minSafeCandidate = Math.max(...selectedIndices.map((idx) => spans[idx].duration));
+  for (let candidate = clampedTarget - 1; candidate >= minSafeCandidate; candidate--) {
+    const durations = spans.map((s, idx) => (selectedIndexSet.has(idx) ? candidate : s.duration));
+    if (!durations.some((d, idx) => d !== spans[idx].duration)) {
+      return { timeline, selectedStartFrames: normalizedSelection };
+    }
+    const { placed, maxEnd } = layoutBatchSpans(spans, durations);
+    if (maxEnd <= MAX_ANIMATION_FRAMES) {
+      return finalizeBatchDurationResult(timeline, spans, selectedIndices, placed, maxEnd);
+    }
+  }
+
+  return { timeline, selectedStartFrames: normalizedSelection };
 }
 
 /**

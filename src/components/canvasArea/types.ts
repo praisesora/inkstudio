@@ -29,6 +29,7 @@ import { ROTATE_CURSOR_CSS, CanvasNavigationHandle } from '../../hooks/useCanvas
 import { PerspectiveRuler, StraightRuler, ConstraintAxis } from '../../types/perspective';
 import { ModifierAction, ResizeCanvasOptions } from '../../types/settings';
 import { ExternalFileDropPayloadKind } from '../../utils/fileDropImport';
+import type { AnimationCelInsertMode } from '../../utils/animationEngine';
 import { isNaturalPaintBrush } from '../../utils/brushMath';
 
 export const PIPETTE_CURSOR_CSS = `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'%3E%3Cg stroke='%23000000' stroke-width='3.5' stroke-linecap='round' stroke-linejoin='round' fill='none'%3E%3Cpath d='m14 7 3 3'/%3E%3Cpath d='M16.6 5.6a2.12 2.12 0 0 1 3 3L7 20.6 2 22l1.4-5L16.6 5.6z'/%3E%3C/g%3E%3Cg stroke='%23ffffff' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round' fill='none'%3E%3Cpath d='m14 7 3 3'/%3E%3Cpath d='M16.6 5.6a2.12 2.12 0 0 1 3 3L7 20.6 2 22l1.4-5L16.6 5.6z'/%3E%3C/g%3E%3C/svg%3E") 2 22, crosshair`;
@@ -151,6 +152,7 @@ export interface CanvasAreaProps {
   animationTimeline?: AnimationTimelineType | null;
   onUpdateAnimationTimeline?: (timeline: AnimationTimelineType) => void;
   onAddAnimationCel?: (frameIndex: number) => void;
+  onAnimationCelAction?: (mode: AnimationCelInsertMode, targetFrame: number) => void;
   onDeleteAnimationCel?: (frameIndex: number) => void;
   onSelectCelLayer?: (layerId: string) => void;
   softProofSettings?: SoftProofSettings;

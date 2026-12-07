@@ -13,7 +13,11 @@ import {
   isFolderLikeLayer,
 } from '../types/editor';
 import { PerspectiveRuler, StraightRuler } from '../types/perspective';
-import { createDefaultAnimationTimeline } from '../utils/animationEngine';
+import {
+  AnimationCelInsertMode,
+  createDefaultAnimationTimeline,
+  getCelInsertAvailability,
+} from '../utils/animationEngine';
 import { createDefaultPerspectiveRuler, applyWormsEyePreset } from '../utils/perspectiveMath';
 import { SYMMETRY_MODE_OPTIONS, useSymmetryRulerState } from '../utils/symmetryRuler';
 import {
@@ -129,6 +133,7 @@ export interface UseAppMenuSectionsParams {
   resetViewFlip: () => void;
   handleUpdateAnimationTimeline: (timeline: AnimationTimeline | null) => void;
   handleAddAnimationCel: (frameIndex: number) => void;
+  handleAnimationCelAction?: (mode: AnimationCelInsertMode, targetFrame: number) => void;
   handleAddDefaultFrameFolder?: () => void;
   handleRasterizeLayer?: (layerId: string) => void;
   isTimelapseRecording?: boolean;
@@ -206,6 +211,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
     resetViewFlip,
     handleUpdateAnimationTimeline,
     handleAddAnimationCel,
+    handleAnimationCelAction,
     handleAddDefaultFrameFolder,
     handleRasterizeLayer,
     isTimelapseRecording = false,
@@ -249,6 +255,18 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
   const visiblePanels = useMemo(() => listVisiblePanelIds(workspaceLayout), [workspaceLayout]);
   const [symmetryRuler, updateSymmetryRuler] = useSymmetryRulerState();
   const isSymmetryActive = symmetryRuler.enabled && symmetryRuler.mode !== 'off';
+  const validLayerIds = useMemo(() => new Set(layers.map((l) => l.id)), [layers]);
+  const celInsertAvail = useMemo(
+    () =>
+      activeAnimationTimeline
+        ? getCelInsertAvailability(
+            activeAnimationTimeline,
+            activeAnimationTimeline.currentFrame,
+            validLayerIds
+          )
+        : null,
+    [activeAnimationTimeline, validLayerIds]
+  );
 
   return useMemo(
     () => [
@@ -1413,7 +1431,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           },
           {
             id: 'anim-new-cel',
-            label: t('Add Cel to Current Frame'),
+            label: t('Add Cel at Playhead'),
             shortcut: 'Alt+C',
             disabled: !hasOpenDocument || !activeAnimationTimeline,
             onClick: () => {
@@ -1421,6 +1439,89 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
                 handleAddAnimationCel(activeAnimationTimeline.currentFrame);
               }
             },
+          },
+          {
+            id: 'anim-split-duplicate-submenu',
+            label: t('Split / Duplicate Cel'),
+            disabled: !hasOpenDocument || !activeAnimationTimeline || !celInsertAvail?.hasTargetSpan,
+            submenu: [
+              {
+                id: 'anim-add-after',
+                label: t('Add after'),
+                disabled: !celInsertAvail?.canAddAfter,
+                onClick: () => {
+                  if (activeAnimationTimeline) {
+                    handleAnimationCelAction?.('add-after', activeAnimationTimeline.currentFrame);
+                  }
+                },
+              },
+              {
+                id: 'anim-add-split-halfway',
+                label: t('Add split halfway'),
+                disabled: !celInsertAvail?.canSplitHalfway,
+                onClick: () => {
+                  if (activeAnimationTimeline) {
+                    handleAnimationCelAction?.(
+                      'add-split-halfway',
+                      activeAnimationTimeline.currentFrame
+                    );
+                  }
+                },
+              },
+              {
+                id: 'anim-add-split-current',
+                label: t('Add split at current frame'),
+                disabled: !celInsertAvail?.canSplitAtCurrentFrame,
+                onClick: () => {
+                  if (activeAnimationTimeline) {
+                    handleAnimationCelAction?.(
+                      'add-split-current',
+                      activeAnimationTimeline.currentFrame
+                    );
+                  }
+                },
+              },
+              { id: 'anim-split-div', label: '', divider: true },
+              {
+                id: 'anim-duplicate-after',
+                label: t('Duplicate after'),
+                disabled: !celInsertAvail?.canDuplicateAfter,
+                onClick: () => {
+                  if (activeAnimationTimeline) {
+                    handleAnimationCelAction?.(
+                      'duplicate-after',
+                      activeAnimationTimeline.currentFrame
+                    );
+                  }
+                },
+              },
+              {
+                id: 'anim-duplicate-split-halfway',
+                label: t('Duplicate split halfway'),
+                disabled: !celInsertAvail?.canDuplicateSplitHalfway,
+                onClick: () => {
+                  if (activeAnimationTimeline) {
+                    handleAnimationCelAction?.(
+                      'duplicate-split-halfway',
+                      activeAnimationTimeline.currentFrame
+                    );
+                  }
+                },
+              },
+              {
+                id: 'anim-duplicate-split-current',
+                label: t('Duplicate split at current frame'),
+                disabled: !celInsertAvail?.canDuplicateSplitAtCurrentFrame,
+                onClick: () => {
+                  if (activeAnimationTimeline) {
+                    handleAnimationCelAction?.(
+                      'duplicate-split-current',
+                      activeAnimationTimeline.currentFrame
+                    );
+                  }
+                },
+              },
+            ],
           },
           {
             id: 'anim-toggle-onion',
@@ -1648,6 +1749,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
     ],
     [
       activeAnimationTimeline,
+      celInsertAvail,
       activeLayer,
       activeLayerId,
       activePreset,
@@ -1662,6 +1764,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
       flipX,
       flipY,
       handleAddAnimationCel,
+      handleAnimationCelAction,
       handleAddDefaultFrameFolder,
       handleAddLayer,
       handleApplyReverseGradient,

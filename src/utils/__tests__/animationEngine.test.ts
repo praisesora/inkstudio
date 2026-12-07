@@ -6,9 +6,15 @@ import {
   removeCelSpanAtFrame,
   getCelSpans,
   getCelSpanAtFrame,
+  getCelSpansInFrameRange,
   setCelSpanDuration,
   moveCelSpan,
   nudgeCelSpan,
+  insertCelAtPlayhead,
+  getCelInsertAvailability,
+  applyCelInsertAction,
+  adjustCelSpansDuration,
+  setCelSpansDuration,
   getOnionSkinFrames,
   buildCelVisibilityOverrides,
   MAX_ANIMATION_FRAMES,
@@ -309,5 +315,221 @@ describe('2D Animation Engine & Cel Timeline', () => {
       { startFrame: 2, duration: 3, layerId: 'B', celIndex: 2 },
       { startFrame: 5, duration: 1, layerId: 'C', celIndex: 3 },
     ]);
+  });
+
+  it('inserts new cels directly at the playhead (empty frame, split inside held cel, or ripple at cel start)', () => {
+    // 1. Empty frame at playhead -> places directly at playhead with zero ripple
+    let tl = createDefaultAnimationTimeline();
+    tl = setCelSpanDuration(setFrameCel(tl, 0, 'A'), 0, 2); // F1-F2
+    tl = setFrameCel(tl, 6, 'B'); // F7
+
+    const atEmpty = insertCelAtPlayhead(tl, 4, 'new-empty');
+    expect(atEmpty).not.toBeNull();
+    expect(atEmpty!.wasSplit).toBe(false);
+    expect(atEmpty!.insertedStartFrame).toBe(4);
+    expect(atEmpty!.timeline.currentFrame).toBe(4);
+    expect(getCelSpans(atEmpty!.timeline)).toEqual([
+      { startFrame: 0, duration: 2, layerId: 'A', celIndex: 1 },
+      { startFrame: 4, duration: 1, layerId: 'new-empty', celIndex: 2 },
+      { startFrame: 6, duration: 1, layerId: 'B', celIndex: 3 },
+    ]);
+
+    // 2. Playhead strictly inside multi-frame cel -> splits in-place at playhead without shifting downstream cels
+    let held = createDefaultAnimationTimeline();
+    held = setCelSpanDuration(setFrameCel(held, 0, 'pose-1'), 0, 6); // F1-F6
+    held = setCelSpanDuration(setFrameCel(held, 6, 'pose-2'), 6, 4); // F7-F10
+    const splitAtPlayhead = insertCelAtPlayhead(held, 3, 'inbetween');
+    expect(splitAtPlayhead).not.toBeNull();
+    expect(splitAtPlayhead!.wasSplit).toBe(true);
+    expect(splitAtPlayhead!.insertedStartFrame).toBe(3);
+    expect(splitAtPlayhead!.insertedDuration).toBe(3);
+    expect(splitAtPlayhead!.timeline.currentFrame).toBe(3);
+    expect(getCelSpans(splitAtPlayhead!.timeline)).toEqual([
+      { startFrame: 0, duration: 3, layerId: 'pose-1', celIndex: 1 },
+      { startFrame: 3, duration: 3, layerId: 'inbetween', celIndex: 2 },
+      { startFrame: 6, duration: 4, layerId: 'pose-2', celIndex: 3 },
+    ]);
+
+    // 3. Playhead at the start of an existing cel -> inserts right at playhead and ripples colliding cels (absorbing gaps)
+    let packed = createDefaultAnimationTimeline();
+    packed = setFrameCel(packed, 0, 'A');
+    packed = setFrameCel(packed, 1, 'B');
+    packed = setFrameCel(packed, 2, 'C');
+    packed = setFrameCel(packed, 6, 'D'); // separated by gap
+    const atStart = insertCelAtPlayhead(packed, 1, 'inserted');
+    expect(atStart).not.toBeNull();
+    expect(atStart!.wasSplit).toBe(false);
+    expect(atStart!.timeline.currentFrame).toBe(1);
+    expect(getCelSpans(atStart!.timeline)).toEqual([
+      { startFrame: 0, duration: 1, layerId: 'A', celIndex: 1 },
+      { startFrame: 1, duration: 1, layerId: 'inserted', celIndex: 2 },
+      { startFrame: 2, duration: 1, layerId: 'B', celIndex: 3 },
+      { startFrame: 3, duration: 1, layerId: 'C', celIndex: 4 },
+      { startFrame: 6, duration: 1, layerId: 'D', celIndex: 5 },
+    ]);
+
+    // 4. Respects MAX_ANIMATION_FRAMES cap cleanly without dropping cels
+    let full = { ...createDefaultAnimationTimeline(), totalFrames: MAX_ANIMATION_FRAMES };
+    full = setCelSpanDuration(setFrameCel(full, 0, 'all'), 0, MAX_ANIMATION_FRAMES);
+    expect(insertCelAtPlayhead(full, 0, 'overflow')).toBeNull();
+  });
+
+  it('computes split/duplicate availability accurately and performs all 6 Add/Duplicate Split/After actions', () => {
+    let tl = createDefaultAnimationTimeline();
+    tl = setCelSpanDuration(setFrameCel(tl, 0, 'pose-1'), 0, 4); // F1-F4
+    tl = setFrameCel(tl, 4, 'pose-2'); // F5 (1f)
+
+    // Playhead at startFrame of multi-frame cel (matches Photo 1: split-at-current disabled, halfway & after enabled)
+    const availAtStart = getCelInsertAvailability({ ...tl, currentFrame: 0 }, 0);
+    expect(availAtStart).toEqual({
+      hasTargetSpan: true,
+      canAddAfter: true,
+      canSplitHalfway: true,
+      canSplitAtCurrentFrame: false,
+      canDuplicateAfter: true,
+      canDuplicateSplitHalfway: true,
+      canDuplicateSplitAtCurrentFrame: false,
+    });
+
+    // Playhead strictly inside multi-frame cel -> all 6 enabled
+    const availInside = getCelInsertAvailability({ ...tl, currentFrame: 2 }, 0);
+    expect(availInside.canSplitAtCurrentFrame).toBe(true);
+    expect(availInside.canDuplicateSplitAtCurrentFrame).toBe(true);
+
+    // 1-frame cel -> only Add after & Duplicate after enabled
+    const availSingle = getCelInsertAvailability({ ...tl, currentFrame: 4 }, 4);
+    expect(availSingle).toEqual({
+      hasTargetSpan: true,
+      canAddAfter: true,
+      canSplitHalfway: false,
+      canSplitAtCurrentFrame: false,
+      canDuplicateAfter: true,
+      canDuplicateSplitHalfway: false,
+      canDuplicateSplitAtCurrentFrame: false,
+    });
+
+    // Add after ripples pose-2 right by 1f and focuses new cel at frame 4
+    const addedAfter = applyCelInsertAction(tl, 0, 'add-after', 'new-after');
+    expect(addedAfter).not.toBeNull();
+    expect(addedAfter!.timeline.currentFrame).toBe(4);
+    expect(getCelSpans(addedAfter!.timeline)).toEqual([
+      { startFrame: 0, duration: 4, layerId: 'pose-1', celIndex: 1 },
+      { startFrame: 4, duration: 1, layerId: 'new-after', celIndex: 2 },
+      { startFrame: 5, duration: 1, layerId: 'pose-2', celIndex: 3 },
+    ]);
+
+    // Duplicate split halfway on 4f cel -> 2f + 2f without moving pose-2
+    const dupHalf = applyCelInsertAction(tl, 0, 'duplicate-split-halfway', 'pose-1-copy');
+    expect(dupHalf).not.toBeNull();
+    expect(dupHalf!.insertedStartFrame).toBe(2);
+    expect(dupHalf!.insertedDuration).toBe(2);
+    expect(dupHalf!.timeline.currentFrame).toBe(2);
+    expect(getCelSpans(dupHalf!.timeline)).toEqual([
+      { startFrame: 0, duration: 2, layerId: 'pose-1', celIndex: 1 },
+      { startFrame: 2, duration: 2, layerId: 'pose-1-copy', celIndex: 2 },
+      { startFrame: 4, duration: 1, layerId: 'pose-2', celIndex: 3 },
+    ]);
+
+    // Repeated halfway split on odd 3f cel: 3f -> 1f + 2f -> 1f + 1f + 1f
+    let odd = createDefaultAnimationTimeline();
+    odd = setCelSpanDuration(setFrameCel(odd, 0, 'odd-1'), 0, 3);
+    const split1 = applyCelInsertAction(odd, 0, 'add-split-halfway', 'odd-2')!;
+    expect(getCelSpans(split1.timeline)).toEqual([
+      { startFrame: 0, duration: 1, layerId: 'odd-1', celIndex: 1 },
+      { startFrame: 1, duration: 2, layerId: 'odd-2', celIndex: 2 },
+    ]);
+    const split2 = applyCelInsertAction(
+      split1.timeline,
+      split1.timeline.currentFrame,
+      'add-split-halfway',
+      'odd-3'
+    )!;
+    expect(getCelSpans(split2.timeline)).toEqual([
+      { startFrame: 0, duration: 1, layerId: 'odd-1', celIndex: 1 },
+      { startFrame: 1, duration: 1, layerId: 'odd-2', celIndex: 2 },
+      { startFrame: 2, duration: 1, layerId: 'odd-3', celIndex: 3 },
+    ]);
+
+    // Duplicate split at current frame (frame 1 inside F1-F4 -> 1f + 3f)
+    const dupAtCur = applyCelInsertAction(
+      { ...tl, currentFrame: 1 },
+      0,
+      'duplicate-split-current',
+      'pose-1-dup-cur'
+    )!;
+    expect(dupAtCur.timeline.currentFrame).toBe(1);
+    expect(getCelSpans(dupAtCur.timeline)).toEqual([
+      { startFrame: 0, duration: 1, layerId: 'pose-1', celIndex: 1 },
+      { startFrame: 1, duration: 3, layerId: 'pose-1-dup-cur', celIndex: 2 },
+      { startFrame: 4, duration: 1, layerId: 'pose-2', celIndex: 3 },
+    ]);
+  });
+
+  it('supports drag-selecting cel ranges and simultaneously adding, removing, or setting frames across selected cels', () => {
+    let tl = createDefaultAnimationTimeline();
+    tl = setFrameCel(tl, 0, 'A');
+    tl = setFrameCel(tl, 1, 'B');
+    tl = setFrameCel(tl, 2, 'C');
+    tl = setFrameCel(tl, 3, 'D');
+    tl = setFrameCel(tl, 10, 'E'); // separated by gap
+
+    // Range selection across frames 1..3 picks B, C, D
+    const inRange = getCelSpansInFrameRange(tl, 3, 1);
+    expect(inRange.map((s) => s.layerId)).toEqual(['B', 'C', 'D']);
+
+    // Add +1f simultaneously to B, C, D -> 1s to 2s, remapping selectedStartFrames cleanly
+    const plusOne = adjustCelSpansDuration(tl, [1, 2, 3], 1);
+    expect(plusOne.selectedStartFrames).toEqual([1, 3, 5]);
+    expect(getCelSpans(plusOne.timeline)).toEqual([
+      { startFrame: 0, duration: 1, layerId: 'A', celIndex: 1 },
+      { startFrame: 1, duration: 2, layerId: 'B', celIndex: 2 },
+      { startFrame: 3, duration: 2, layerId: 'C', celIndex: 3 },
+      { startFrame: 5, duration: 2, layerId: 'D', celIndex: 4 },
+      { startFrame: 10, duration: 1, layerId: 'E', celIndex: 5 },
+    ]);
+
+    // Repeat +1f using remapped selection -> 2s to 3s (E stays untouched at 10 because gap absorbs ripple)
+    const plusTwo = adjustCelSpansDuration(plusOne.timeline, plusOne.selectedStartFrames, 1);
+    expect(plusTwo.selectedStartFrames).toEqual([1, 4, 7]);
+    expect(getCelSpans(plusTwo.timeline)).toEqual([
+      { startFrame: 0, duration: 1, layerId: 'A', celIndex: 1 },
+      { startFrame: 1, duration: 3, layerId: 'B', celIndex: 2 },
+      { startFrame: 4, duration: 3, layerId: 'C', celIndex: 3 },
+      { startFrame: 7, duration: 3, layerId: 'D', celIndex: 4 },
+      { startFrame: 10, duration: 1, layerId: 'E', celIndex: 5 },
+    ]);
+
+    // Reverse with -1f: contiguous cels pull tightly left with zero flickering gaps (and E stays at 10 -> wait: E touched D at 10, now pulls to 7? Let's verify gap preservation!)
+    const minusOne = adjustCelSpansDuration(plusOne.timeline, plusOne.selectedStartFrames, -1);
+    expect(minusOne.selectedStartFrames).toEqual([1, 2, 3]);
+    expect(getCelSpans(minusOne.timeline)).toEqual([
+      { startFrame: 0, duration: 1, layerId: 'A', celIndex: 1 },
+      { startFrame: 1, duration: 1, layerId: 'B', celIndex: 2 },
+      { startFrame: 2, duration: 1, layerId: 'C', celIndex: 3 },
+      { startFrame: 3, duration: 1, layerId: 'D', celIndex: 4 },
+      { startFrame: 10, duration: 1, layerId: 'E', celIndex: 5 }, // E kept its pose-to-pose beat at F11!
+    ]);
+
+    // Explicit uniform duration across mixed cels
+    const uniform = setCelSpansDuration(plusOne.timeline, [0, 1, 3], 3);
+    expect(uniform.selectedStartFrames).toEqual([0, 3, 6]);
+    expect(getCelSpans(uniform.timeline)).toEqual([
+      { startFrame: 0, duration: 3, layerId: 'A', celIndex: 1 },
+      { startFrame: 3, duration: 3, layerId: 'B', celIndex: 2 },
+      { startFrame: 6, duration: 3, layerId: 'C', celIndex: 3 },
+      { startFrame: 9, duration: 2, layerId: 'D', celIndex: 4 },
+      { startFrame: 11, duration: 1, layerId: 'E', celIndex: 5 },
+    ]);
+
+    // Overflow guard in setCelSpansDuration never shrinks a selected cel below its current duration
+    let nearMax = { ...createDefaultAnimationTimeline(), totalFrames: MAX_ANIMATION_FRAMES };
+    nearMax = setFrameCel(nearMax, MAX_ANIMATION_FRAMES - 3, 'x1');
+    nearMax = setCelSpanDuration(setFrameCel(nearMax, MAX_ANIMATION_FRAMES - 2, 'x2'), MAX_ANIMATION_FRAMES - 2, 2);
+    const overflowAttempt = setCelSpansDuration(
+      nearMax,
+      [MAX_ANIMATION_FRAMES - 3, MAX_ANIMATION_FRAMES - 2],
+      5
+    );
+    expect(overflowAttempt.timeline).toBe(nearMax);
   });
 });

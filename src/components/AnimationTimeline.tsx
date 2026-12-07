@@ -12,31 +12,47 @@ import {
   Minus,
   Plus,
   GripVertical,
+  BoxSelect,
   X,
 } from 'lucide-react';
 import { AnimationTimeline as TimelineData, LayerItem, AnimationExportFormat } from '../types/editor';
 import { useDocumentStore } from '../stores';
 import {
+  AnimationCelInsertMode,
   AnimationCelSpan,
+  BatchCelDurationResult,
   MAX_ANIMATION_FRAMES,
+  adjustCelSpansDuration,
+  getCelInsertAvailability,
   getCelSpans,
   getCelSpanAtFrame,
+  getCelSpansInFrameRange,
   moveCelSpan,
   nudgeCelSpan,
   setCelSpanDuration,
+  setCelSpansDuration,
   exportAnimationToGif,
   exportAnimationToApng,
   exportAnimationToVideo,
   exportAnimationToPngZip,
   saveAnimationBlob,
 } from '../utils/animationEngine';
+import { notifyOccludersDirty } from './focus/focusHudUtils';
 import { isImeComposing, useI18n } from '../i18n';
 
 interface TimelineDragPreview {
-  mode: 'move' | 'resize';
+  mode: 'move' | 'resize' | 'batch-resize';
   layerId: string;
   activeStartFrame: number;
   previewTimeline: TimelineData;
+  previewSelectedStarts?: number[];
+  batchDelta?: number;
+}
+
+interface CelActionsMenuState {
+  targetFrame: number;
+  anchor: 'header' | 'context';
+  left?: number;
 }
 
 export interface AnimationTimelineProps {
@@ -45,6 +61,7 @@ export interface AnimationTimelineProps {
   layers: LayerItem[];
   dimensions: { width: number; height: number };
   onAddCel: (frameIndex: number) => void;
+  onCelAction?: (mode: AnimationCelInsertMode, targetFrame: number) => void;
   onDeleteCel: (frameIndex: number) => void;
   onSelectCelLayer?: (layerId: string) => void;
   onClose?: () => void;
@@ -56,6 +73,7 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
   layers,
   dimensions,
   onAddCel,
+  onCelAction,
   onDeleteCel,
   onSelectCelLayer,
   onClose,
@@ -64,21 +82,34 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
   const activeDocumentId = useDocumentStore((s) => s.activeDocumentId);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [showOnionSettings, setShowOnionSettings] = useState<boolean>(false);
+  const [celActionsMenu, setCelActionsMenu] = useState<CelActionsMenuState | null>(null);
   const [showExportModal, setShowExportModal] = useState<boolean>(false);
   const [exportFormat, setExportFormat] = useState<AnimationExportFormat>('gif');
   const [isExporting, setIsExporting] = useState<boolean>(false);
   const [exportProgress, setExportProgress] = useState<string>('');
   const [dragPreview, setDragPreview] = useState<TimelineDragPreview | null>(null);
   const [durationDraft, setDurationDraft] = useState<string>('');
+  const [selectedCelStarts, setSelectedCelStarts] = useState<number[]>([]);
+  const [isDragSelectMode, setIsDragSelectMode] = useState<boolean>(false);
+  const [selectionMarquee, setSelectionMarquee] = useState<{
+    startFrame: number;
+    endFrame: number;
+  } | null>(null);
+  const [batchDurationDraft, setBatchDurationDraft] = useState<string>('');
 
   const timelineRootRef = useRef<HTMLDivElement | null>(null);
   const onionSettingsRef = useRef<HTMLDivElement | null>(null);
+  const celActionsWrapRef = useRef<HTMLDivElement | null>(null);
+  const celContextMenuRef = useRef<HTMLDivElement | null>(null);
   const scrubberRef = useRef<HTMLDivElement | null>(null);
   const playTimerRef = useRef<number | null>(null);
+  const selectionAnchorStartRef = useRef<number | null>(null);
   const timelineRef = useRef<TimelineData>(timeline);
   timelineRef.current = timeline;
   const onChangeTimelineRef = useRef(onChangeTimeline);
   onChangeTimelineRef.current = onChangeTimeline;
+  const selectedCelStartsRef = useRef<number[]>(selectedCelStarts);
+  selectedCelStartsRef.current = selectedCelStarts;
 
   const validLayerIds = useMemo(() => new Set(layers.map((l) => l.id)), [layers]);
   const validLayerIdsRef = useRef<ReadonlySet<string>>(validLayerIds);
@@ -95,9 +126,84 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
     [displayTimeline, validLayerIds]
   );
 
+  const effectiveSelectedStarts = useMemo(() => {
+    if (dragPreview?.previewSelectedStarts) {
+      return dragPreview.previewSelectedStarts;
+    }
+    if (selectionMarquee) {
+      return getCelSpansInFrameRange(
+        displayTimeline,
+        selectionMarquee.startFrame,
+        selectionMarquee.endFrame,
+        validLayerIds
+      ).map((s) => s.startFrame);
+    }
+    const validStarts = new Set(celSpans.map((s) => s.startFrame));
+    return selectedCelStarts.filter((start) => validStarts.has(start));
+  }, [dragPreview?.previewSelectedStarts, selectionMarquee, displayTimeline, validLayerIds, celSpans, selectedCelStarts]);
+
+  const selectedStartSet = useMemo(() => new Set(effectiveSelectedStarts), [effectiveSelectedStarts]);
+  const selectedSpans = useMemo(
+    () => celSpans.filter((s) => selectedStartSet.has(s.startFrame)),
+    [celSpans, selectedStartSet]
+  );
+  const isMultiSelected = selectedSpans.length > 1;
+
+  const menuAvailability = useMemo(
+    () =>
+      celActionsMenu
+        ? getCelInsertAvailability(timeline, celActionsMenu.targetFrame, validLayerIds)
+        : null,
+    [celActionsMenu, timeline, validLayerIds]
+  );
+
   useEffect(() => {
     setDurationDraft(activeSpan ? String(activeSpan.duration) : '');
   }, [activeSpan?.startFrame, activeSpan?.duration, activeSpan?.layerId]);
+
+  useEffect(() => {
+    if (selectedSpans.length > 1) {
+      const firstDur = selectedSpans[0].duration;
+      const allSame = selectedSpans.every((s) => s.duration === firstDur);
+      setBatchDurationDraft(allSame ? String(firstDur) : '');
+    } else {
+      setBatchDurationDraft('');
+    }
+  }, [selectedSpans]);
+
+  useEffect(() => {
+    notifyOccludersDirty();
+  }, [showOnionSettings, Boolean(celActionsMenu), celActionsMenu?.anchor, celActionsMenu?.left]);
+
+  // Close cel actions popover/context menu on outside click or Escape
+  useEffect(() => {
+    if (!celActionsMenu) return;
+    const handleOutside = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      const inHeaderWrap = Boolean(
+        celActionsWrapRef.current && target && celActionsWrapRef.current.contains(target)
+      );
+      const inContextMenu = Boolean(
+        celContextMenuRef.current && target && celContextMenuRef.current.contains(target)
+      );
+      if (!inHeaderWrap && !inContextMenu) {
+        setCelActionsMenu(null);
+      }
+    };
+    const handleEsc = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setCelActionsMenu(null);
+      }
+    };
+    window.addEventListener('pointerdown', handleOutside);
+    window.addEventListener('keydown', handleEsc);
+    return () => {
+      window.removeEventListener('pointerdown', handleOutside);
+      window.removeEventListener('keydown', handleEsc);
+    };
+  }, [celActionsMenu]);
 
   // Close onion skin settings popover on outside click or Escape
   useEffect(() => {
@@ -146,9 +252,11 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
     };
   }, []);
 
-  // Pause playback when switching documents
+  // Pause playback and clear transient selection/menus when switching documents
   useEffect(() => {
     setIsPlaying(false);
+    setSelectedCelStarts([]);
+    setCelActionsMenu(null);
   }, [activeDocumentId]);
 
   // Playback timer loop
@@ -238,9 +346,11 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
     [clientXToFrame]
   );
 
-  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+  const handleRulerPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
     e.preventDefault();
+    e.stopPropagation();
+    setCelActionsMenu(null);
     scrubCleanupRef.current?.();
     handleScrub(e.clientX);
 
@@ -260,7 +370,113 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
     window.addEventListener('pointercancel', cleanup);
   };
 
-  // Drag a cel block body horizontally to rearrange drawings on the timeline
+  // Drag-select marquee across the cel track (works from empty track slots, Shift+Drag, or Select mode)
+  const startMarqueeSelection = useCallback(
+    (
+      startClientX: number,
+      anchorFrame: number,
+      options: {
+        onSimpleClick: () => void;
+        additive?: boolean;
+      }
+    ) => {
+      scrubCleanupRef.current?.();
+      dragCleanupRef.current?.();
+
+      const startX = startClientX;
+      const baseSelection = options.additive ? [...selectedCelStartsRef.current] : [];
+      let hasDragged = false;
+      let cancelled = false;
+      let latestEndFrame = anchorFrame;
+
+      const cleanup = () => {
+        window.removeEventListener('pointermove', onPointerMove);
+        window.removeEventListener('pointerup', onPointerUp);
+        window.removeEventListener('pointercancel', onCancel);
+        window.removeEventListener('keydown', onKeyDown, true);
+        if (dragCleanupRef.current === cleanup) {
+          dragCleanupRef.current = null;
+        }
+      };
+
+      const onPointerMove = (ev: PointerEvent) => {
+        if (!hasDragged) {
+          if (Math.abs(ev.clientX - startX) < 4) return;
+          hasDragged = true;
+          setIsPlaying(false);
+        }
+        const currFrame = clientXToFrame(ev.clientX, timelineRef.current.totalFrames);
+        latestEndFrame = currFrame;
+        setSelectionMarquee({ startFrame: anchorFrame, endFrame: currFrame });
+      };
+
+      const onCancel = () => {
+        cancelled = true;
+        cleanup();
+        setSelectionMarquee(null);
+      };
+
+      const onKeyDown = (ev: KeyboardEvent) => {
+        if (ev.key === 'Escape') {
+          ev.preventDefault();
+          ev.stopPropagation();
+          onCancel();
+        }
+      };
+
+      const onPointerUp = () => {
+        cleanup();
+        setSelectionMarquee(null);
+        if (cancelled) return;
+        if (!hasDragged) {
+          options.onSimpleClick();
+          return;
+        }
+        const hitSpans = getCelSpansInFrameRange(
+          timelineRef.current,
+          anchorFrame,
+          latestEndFrame,
+          validLayerIdsRef.current
+        );
+        const merged = Array.from(
+          new Set([...baseSelection, ...hitSpans.map((s) => s.startFrame)])
+        ).sort((a, b) => a - b);
+        setSelectedCelStarts(merged);
+        if (merged.length > 0) {
+          selectionAnchorStartRef.current = merged[0];
+        }
+      };
+
+      dragCleanupRef.current = cleanup;
+      window.addEventListener('pointermove', onPointerMove);
+      window.addEventListener('pointerup', onPointerUp);
+      window.addEventListener('pointercancel', onCancel);
+      window.addEventListener('keydown', onKeyDown, true);
+    },
+    [clientXToFrame]
+  );
+
+  // Clicking empty track space scrubs playhead; dragging across empty space marquee-selects cels
+  const handleTrackPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    setCelActionsMenu(null);
+
+    const downFrame = clientXToFrame(e.clientX, timelineRef.current.totalFrames);
+    startMarqueeSelection(e.clientX, downFrame, {
+      additive: e.ctrlKey || e.metaKey,
+      onSimpleClick: () => {
+        setSelectedCelStarts([]);
+        onChangeTimelineRef.current({
+          ...timelineRef.current,
+          currentFrame: downFrame,
+        });
+      },
+    });
+  };
+
+  // Drag a cel block body horizontally to rearrange drawings, or Shift/Select-mode drag to marquee-select
   const handleCelBodyPointerDown = (
     e: React.PointerEvent<HTMLDivElement>,
     span: AnimationCelSpan
@@ -268,13 +484,72 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
     if (e.button !== 0) return;
     e.preventDefault();
     e.stopPropagation();
+    setCelActionsMenu(null);
+
+    const startTl = timelineRef.current;
+    const downFrame = clientXToFrame(e.clientX, startTl.totalFrames);
+
+    // Ctrl/Cmd + Click: toggle this cel in multi-cel selection
+    if (e.ctrlKey || e.metaKey) {
+      const currentSpans = getCelSpans(startTl, validLayerIdsRef.current);
+      const validSet = new Set(currentSpans.map((s) => s.startFrame));
+      const existing = selectedCelStartsRef.current.filter((st) => validSet.has(st));
+      const curActiveSpan = getCelSpanAtFrame(startTl, startTl.currentFrame, validLayerIdsRef.current);
+      const seed =
+        existing.length > 0
+          ? existing
+          : curActiveSpan && curActiveSpan.startFrame !== span.startFrame
+            ? [curActiveSpan.startFrame]
+            : [];
+      const nextSet = new Set(seed);
+      if (nextSet.has(span.startFrame)) {
+        nextSet.delete(span.startFrame);
+      } else {
+        nextSet.add(span.startFrame);
+      }
+      const sorted = Array.from(nextSet).sort((a, b) => a - b);
+      setSelectedCelStarts(sorted);
+      selectionAnchorStartRef.current = span.startFrame;
+      return;
+    }
+
+    // Shift + Drag/Click OR Drag-Select Mode: marquee drag-select across cels (or range select on click)
+    if (e.shiftKey || isDragSelectMode) {
+      const isShift = Boolean(e.shiftKey);
+      startMarqueeSelection(e.clientX, downFrame, {
+        onSimpleClick: () => {
+          if (isShift) {
+            const curSpans = getCelSpans(timelineRef.current, validLayerIdsRef.current);
+            const curActive = getCelSpanAtFrame(
+              timelineRef.current,
+              timelineRef.current.currentFrame,
+              validLayerIdsRef.current
+            );
+            const anchorStart =
+              selectionAnchorStartRef.current ?? curActive?.startFrame ?? span.startFrame;
+            const lo = Math.min(anchorStart, span.startFrame);
+            const hi = Math.max(anchorStart, span.startFrame);
+            const rangeStarts = curSpans
+              .filter((s) => s.startFrame >= lo && s.startFrame <= hi)
+              .map((s) => s.startFrame);
+            setSelectedCelStarts(rangeStarts);
+          } else {
+            setSelectedCelStarts([span.startFrame]);
+            selectionAnchorStartRef.current = span.startFrame;
+            onChangeTimelineRef.current({
+              ...timelineRef.current,
+              currentFrame: downFrame,
+            });
+          }
+        },
+      });
+      return;
+    }
 
     scrubCleanupRef.current?.();
     dragCleanupRef.current?.();
 
-    const startTl = timelineRef.current;
     const startX = e.clientX;
-    const downFrame = clientXToFrame(e.clientX, startTl.totalFrames);
     const grabOffset = Math.max(0, Math.min(span.duration - 1, downFrame - span.startFrame));
 
     let hasDragged = false;
@@ -296,6 +571,7 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
         if (Math.abs(ev.clientX - startX) < 4) return;
         hasDragged = true;
         setIsPlaying(false);
+        setSelectedCelStarts([]);
       }
       if (!scrubberRef.current) return;
       const rect = scrubberRef.current.getBoundingClientRect();
@@ -340,6 +616,8 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
       setDragPreview(null);
       if (cancelled) return;
       if (!hasDragged) {
+        setSelectedCelStarts([]);
+        selectionAnchorStartRef.current = span.startFrame;
         onChangeTimelineRef.current({
           ...timelineRef.current,
           currentFrame: downFrame,
@@ -358,7 +636,7 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
     window.addEventListener('keydown', onKeyDown, true);
   };
 
-  // Drag the right edge of a cel block to adjust its frame count (exposure/duration)
+  // Drag the right edge of a cel block to adjust its frame count (or all selected cels together!)
   const handleCelResizePointerDown = (
     e: React.PointerEvent<HTMLDivElement>,
     span: AnimationCelSpan
@@ -366,14 +644,23 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
     if (e.button !== 0) return;
     e.preventDefault();
     e.stopPropagation();
+    setCelActionsMenu(null);
 
     scrubCleanupRef.current?.();
     dragCleanupRef.current?.();
     setIsPlaying(false);
 
     const startTl = timelineRef.current;
+    const validStarts = new Set(
+      getCelSpans(startTl, validLayerIdsRef.current).map((s) => s.startFrame)
+    );
+    const activeBatchStarts = selectedCelStartsRef.current.filter((st) => validStarts.has(st));
+    const isBatchResize =
+      activeBatchStarts.length > 1 && activeBatchStarts.includes(span.startFrame);
+
     let cancelled = false;
     let latestPreview: TimelineData | null = null;
+    let latestBatchResult: BatchCelDurationResult | null = null;
 
     const cleanup = () => {
       window.removeEventListener('pointermove', onPointerMove);
@@ -394,6 +681,27 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
       const rawEndFrame = Math.round(((ev.clientX - rect.left) / rect.width) * activeTotal);
       const clampedEnd = Math.max(span.startFrame + 1, Math.min(MAX_ANIMATION_FRAMES, rawEndFrame));
       const desiredDuration = Math.max(1, clampedEnd - span.startFrame);
+
+      if (isBatchResize) {
+        const delta = desiredDuration - span.duration;
+        const batchRes = adjustCelSpansDuration(
+          startTl,
+          activeBatchStarts,
+          delta,
+          validLayerIdsRef.current
+        );
+        latestBatchResult = batchRes;
+        latestPreview = batchRes.timeline;
+        setDragPreview({
+          mode: 'batch-resize',
+          layerId: span.layerId,
+          activeStartFrame: span.startFrame,
+          previewTimeline: batchRes.timeline,
+          previewSelectedStarts: batchRes.selectedStartFrames,
+          batchDelta: delta,
+        });
+        return;
+      }
 
       const nextPreview = setCelSpanDuration(
         startTl,
@@ -428,6 +736,11 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
       cleanup();
       setDragPreview(null);
       if (cancelled) return;
+      if (isBatchResize && latestBatchResult && latestBatchResult.timeline !== startTl) {
+        setSelectedCelStarts(latestBatchResult.selectedStartFrames);
+        onChangeTimelineRef.current(latestBatchResult.timeline);
+        return;
+      }
       if (latestPreview && latestPreview !== startTl) {
         onChangeTimelineRef.current(latestPreview);
       }
@@ -439,6 +752,63 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
     window.addEventListener('pointercancel', onCancel);
     window.addEventListener('keydown', onKeyDown, true);
   };
+
+  const handleCelContextMenu = (
+    e: React.MouseEvent<HTMLDivElement>,
+    span: AnimationCelSpan
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setShowOnionSettings(false);
+    const rootRect = timelineRootRef.current?.getBoundingClientRect();
+    const menuWidth = 224;
+    let left = 12;
+    if (rootRect) {
+      const relX = e.clientX - rootRect.left;
+      left = Math.max(8, Math.min(Math.max(8, rootRect.width - menuWidth - 8), Math.round(relX)));
+    }
+    setCelActionsMenu({
+      targetFrame: span.startFrame,
+      anchor: 'context',
+      left,
+    });
+  };
+
+  const handleTriggerCelAction = useCallback(
+    (mode: AnimationCelInsertMode) => {
+      if (!celActionsMenu) return;
+      const targetFrame = celActionsMenu.targetFrame;
+      setIsPlaying(false);
+      setSelectedCelStarts([]);
+      setCelActionsMenu(null);
+      onCelAction?.(mode, targetFrame);
+    },
+    [celActionsMenu, onCelAction]
+  );
+
+  const handleAdjustSelectedCelsDuration = useCallback((delta: number) => {
+    const curr = timelineRef.current;
+    const starts = selectedCelStartsRef.current;
+    if (starts.length === 0) return;
+    setIsPlaying(false);
+    const res = adjustCelSpansDuration(curr, starts, delta, validLayerIdsRef.current);
+    setSelectedCelStarts(res.selectedStartFrames);
+    if (res.timeline !== curr) {
+      onChangeTimelineRef.current(res.timeline);
+    }
+  }, []);
+
+  const handleSetSelectedCelsDuration = useCallback((targetDuration: number) => {
+    const curr = timelineRef.current;
+    const starts = selectedCelStartsRef.current;
+    if (starts.length === 0) return;
+    setIsPlaying(false);
+    const res = setCelSpansDuration(curr, starts, targetDuration, validLayerIdsRef.current);
+    setSelectedCelStarts(res.selectedStartFrames);
+    if (res.timeline !== curr) {
+      onChangeTimelineRef.current(res.timeline);
+    }
+  }, []);
 
   const handleChangeActiveCelDuration = useCallback(
     (nextDuration: number) => {
@@ -504,6 +874,12 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
         return;
       }
 
+      if (e.key === 'Escape' && selectedCelStartsRef.current.length > 0 && !celActionsMenu) {
+        e.preventDefault();
+        setSelectedCelStarts([]);
+        return;
+      }
+
       if (e.code === 'Home') {
         e.preventDefault();
         onChangeTimeline({
@@ -527,7 +903,7 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [timeline, onChangeTimeline, handleNudgeActiveCel]);
+  }, [timeline, onChangeTimeline, handleNudgeActiveCel, celActionsMenu]);
 
   // Export Action
   const handleExport = async () => {
@@ -577,6 +953,73 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
           s.layerId === dragPreview.layerId && s.startFrame === dragPreview.activeStartFrame
       ) ?? null
     : null;
+
+  const canDecreaseSelectedCels = selectedSpans.some((s) => s.duration > 1);
+
+  const renderCelActionsMenuItems = () => {
+    if (!menuAvailability) return null;
+    const menuRowCls =
+      'w-full px-3 py-1.5 text-left text-[11px] font-medium transition-colors text-ui-primary hover:bg-ui-control-hover disabled:text-ui-muted disabled:opacity-40 disabled:hover:bg-transparent disabled:cursor-not-allowed cursor-pointer';
+    return (
+      <>
+        <button
+          type="button"
+          data-testid="animation-cel-action-add-after"
+          disabled={!menuAvailability.canAddAfter}
+          onClick={() => handleTriggerCelAction('add-after')}
+          className={menuRowCls}
+        >
+          {t('Add after')}
+        </button>
+        <button
+          type="button"
+          data-testid="animation-cel-action-add-split-halfway"
+          disabled={!menuAvailability.canSplitHalfway}
+          onClick={() => handleTriggerCelAction('add-split-halfway')}
+          className={menuRowCls}
+        >
+          {t('Add split halfway')}
+        </button>
+        <button
+          type="button"
+          data-testid="animation-cel-action-add-split-current"
+          disabled={!menuAvailability.canSplitAtCurrentFrame}
+          onClick={() => handleTriggerCelAction('add-split-current')}
+          className={menuRowCls}
+        >
+          {t('Add split at current frame')}
+        </button>
+        <div className="my-0.5 border-t border-ui-subtle" />
+        <button
+          type="button"
+          data-testid="animation-cel-action-duplicate-after"
+          disabled={!menuAvailability.canDuplicateAfter}
+          onClick={() => handleTriggerCelAction('duplicate-after')}
+          className={menuRowCls}
+        >
+          {t('Duplicate after')}
+        </button>
+        <button
+          type="button"
+          data-testid="animation-cel-action-duplicate-split-halfway"
+          disabled={!menuAvailability.canDuplicateSplitHalfway}
+          onClick={() => handleTriggerCelAction('duplicate-split-halfway')}
+          className={menuRowCls}
+        >
+          {t('Duplicate split halfway')}
+        </button>
+        <button
+          type="button"
+          data-testid="animation-cel-action-duplicate-split-current"
+          disabled={!menuAvailability.canDuplicateSplitAtCurrentFrame}
+          onClick={() => handleTriggerCelAction('duplicate-split-current')}
+          className={menuRowCls}
+        >
+          {t('Duplicate split at current frame')}
+        </button>
+      </>
+    );
+  };
 
   return (
     <div
@@ -680,14 +1123,75 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
 
         {/* Cel & Onion Skin Tools */}
         <div className="flex items-center space-x-1.5">
-          {/* Add Cel Button */}
+          {/* Add Cel at Playhead + Split/Duplicate Cel Actions Split Button */}
+          <div ref={celActionsWrapRef} className="relative flex items-center">
+            <button
+              type="button"
+              data-testid="animation-add-cel-btn"
+              onClick={() => {
+                setCelActionsMenu(null);
+                setSelectedCelStarts([]);
+                onAddCel(timeline.currentFrame);
+              }}
+              className="px-2.5 py-1 bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-ui-primary rounded-l-ui-sm text-[11px] font-medium transition-colors cursor-pointer"
+              title={t('Add Cel at Playhead (Alt+C)')}
+            >
+              {t('+ Add Cel')}
+            </button>
+            <button
+              type="button"
+              data-testid="animation-cel-actions-btn"
+              onClick={() => {
+                setShowOnionSettings(false);
+                setCelActionsMenu((prev) =>
+                  prev?.anchor === 'header'
+                    ? null
+                    : { targetFrame: timeline.currentFrame, anchor: 'header' }
+                );
+              }}
+              aria-expanded={celActionsMenu?.anchor === 'header'}
+              aria-label={t('Split / Duplicate Cel')}
+              className={`px-1 py-1 rounded-r-ui-sm border border-l-0 border-ui-subtle text-[11px] transition-colors cursor-pointer flex items-center justify-center ${
+                celActionsMenu?.anchor === 'header'
+                  ? 'bg-ui-accent-subtle text-ui-accent border-ui-accent-border'
+                  : 'bg-ui-control text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover'
+              }`}
+              title={t('Split / Duplicate Cel')}
+            >
+              <ChevronDown
+                className={`w-3 h-3 transition-transform ${
+                  celActionsMenu?.anchor === 'header' ? 'rotate-180' : ''
+                }`}
+              />
+            </button>
+
+            {celActionsMenu?.anchor === 'header' && (
+              <div
+                data-testid="animation-cel-actions-menu"
+                data-native-occluder="true"
+                role="menu"
+                className="absolute bottom-full mb-2 right-0 w-56 bg-ui-elevated border border-ui-default rounded-ui-md py-1 shadow-ui-popover z-50 flex flex-col"
+              >
+                {renderCelActionsMenuItems()}
+              </div>
+            )}
+          </div>
+
+          {/* Drag-Select Cels Mode Toggle */}
           <button
             type="button"
-            onClick={() => onAddCel(timeline.currentFrame)}
-            className="px-2.5 py-1 bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-ui-primary rounded-ui-sm text-[11px] font-medium transition-colors cursor-pointer"
-            title={t('Add Cel for Current Frame')}
+            data-testid="animation-drag-select-toggle"
+            aria-pressed={isDragSelectMode}
+            onClick={() => setIsDragSelectMode((v) => !v)}
+            className={`px-2 py-1 rounded-ui-sm text-[11px] flex items-center gap-1 transition-colors cursor-pointer ${
+              isDragSelectMode
+                ? 'bg-ui-accent-subtle text-ui-accent ring-1 ring-ui-accent-border'
+                : 'bg-ui-input border border-ui-subtle text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover'
+            }`}
+            title={t('Drag-Select Cels (or Shift+Drag across cels to batch-adjust frames)')}
           >
-            {t('+ Add Cel')}
+            <BoxSelect className="w-3 h-3" />
+            <span>{t('Select')}</span>
           </button>
 
           {/* Delete Cel Button */}
@@ -938,15 +1442,18 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
         <div className="overflow-x-auto rounded-ui-sm border border-ui-default bg-ui-input">
           <div
             ref={scrubberRef}
-            onPointerDown={handlePointerDown}
             style={{
               minWidth: `${displayTimeline.totalFrames * 30}px`,
               width: '100%',
             }}
-            className="relative h-[62px] cursor-pointer overflow-hidden flex flex-col justify-between"
+            className="relative h-[62px] overflow-hidden flex flex-col justify-between"
           >
             {/* Top Frame Tick Ruler (always scrubs playhead) */}
-            <div className="relative h-5 border-b border-ui-subtle bg-ui-header flex items-center shrink-0">
+            <div
+              data-testid="animation-frame-ruler"
+              onPointerDown={handleRulerPointerDown}
+              className="relative h-5 border-b border-ui-subtle bg-ui-header flex items-center shrink-0 cursor-pointer"
+            >
               {Array.from({ length: displayTimeline.totalFrames }).map((_, f) => (
                 <div
                   key={f}
@@ -965,7 +1472,13 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
             </div>
 
             {/* Cel Slots Background Grid + Contiguous Rearrangeable Cel Spans */}
-            <div className="relative h-[42px] flex items-center shrink-0">
+            <div
+              data-testid="animation-cel-track"
+              onPointerDown={handleTrackPointerDown}
+              className={`relative h-[42px] flex items-center shrink-0 ${
+                isDragSelectMode ? 'cursor-crosshair' : 'cursor-pointer'
+              }`}
+            >
               {/* Empty Frame Grid Slots */}
               {Array.from({ length: displayTimeline.totalFrames }).map((_, f) => {
                 const isCurrent = displayTimeline.currentFrame === f;
@@ -984,15 +1497,17 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
                 );
               })}
 
-              {/* Contiguous Cel Span Blocks (draggable to rearrange, right-edge resizable for frame count) */}
+              {/* Contiguous Cel Span Blocks (draggable to rearrange, right-edge resizable, Shift/Select-mode drag-selectable, right-click to split/duplicate) */}
               {celSpans.map((span) => {
                 const isCurrentSpan =
                   displayTimeline.currentFrame >= span.startFrame &&
                   displayTimeline.currentFrame < span.startFrame + span.duration;
+                const isSelectedSpan = selectedStartSet.has(span.startFrame);
                 const isBeingDragged =
                   dragPreview !== null &&
-                  dragPreview.layerId === span.layerId &&
-                  span.startFrame === dragPreview.activeStartFrame;
+                  ((dragPreview.mode === 'batch-resize' && isSelectedSpan) ||
+                    (dragPreview.layerId === span.layerId &&
+                      span.startFrame === dragPreview.activeStartFrame));
                 const layerName =
                   layerNameById.get(span.layerId) ||
                   t('Cel {index}', { index: span.celIndex });
@@ -1019,21 +1534,33 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
                     data-cel-layer-id={span.layerId}
                     data-cel-start-frame={span.startFrame}
                     data-cel-duration={span.duration}
+                    data-cel-selected={isSelectedSpan ? 'true' : 'false'}
                     style={{
                       left: `${(span.startFrame / displayTimeline.totalFrames) * 100}%`,
                       width: `${(span.duration / displayTimeline.totalFrames) * 100}%`,
                     }}
                     onPointerDown={(e) => handleCelBodyPointerDown(e, span)}
+                    onContextMenu={(e) => handleCelContextMenu(e, span)}
                     title={tooltip}
                     className={`group absolute top-1 bottom-1 px-0.5 z-10 select-none ${
-                      isBeingDragged ? 'z-20 cursor-grabbing' : 'cursor-grab'
+                      isDragSelectMode
+                        ? 'cursor-crosshair'
+                        : isBeingDragged
+                          ? 'z-20 cursor-grabbing'
+                          : 'cursor-grab'
                     }`}
                   >
                     <div
                       className={`relative w-full h-full rounded-ui-xs flex items-center justify-between overflow-hidden px-1 pr-2 transition-colors border ${
                         isCurrentSpan
                           ? 'bg-ui-accent text-ui-accent-contrast border-transparent font-semibold shadow-sm'
-                          : 'bg-ui-control text-ui-primary hover:bg-ui-control-hover border-ui-default'
+                          : isSelectedSpan
+                            ? 'bg-ui-accent-subtle text-ui-accent border-ui-accent font-medium shadow-sm'
+                            : 'bg-ui-control text-ui-primary hover:bg-ui-control-hover border-ui-default'
+                      } ${
+                        isSelectedSpan
+                          ? 'ring-2 ring-ui-accent ring-offset-1 ring-offset-ui-input'
+                          : ''
                       } ${isBeingDragged ? 'ring-2 ring-ui-accent-border brightness-110' : ''}`}
                     >
                       {/* Subtle internal frame-boundary ticks for multi-frame held cels */}
@@ -1077,11 +1604,17 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
                         </span>
                       )}
 
-                      {/* Right-edge Resize Handle for adjusting this cel's frame count */}
+                      {/* Right-edge Resize Handle for adjusting this cel's frame count (or all selected cels together) */}
                       <div
                         data-testid={`animation-cel-resize-handle-${span.startFrame}`}
                         onPointerDown={(e) => handleCelResizePointerDown(e, span)}
-                        title={t('Drag edge to adjust frame count')}
+                        title={
+                          isMultiSelected && isSelectedSpan
+                            ? t('Drag edge to adjust frame count of all {count} selected cels', {
+                                count: selectedSpans.length,
+                              })
+                            : t('Drag edge to adjust frame count')
+                        }
                         className={`absolute top-0 bottom-0 right-0 w-2 z-[2] cursor-ew-resize flex items-center justify-center ${
                           isCurrentSpan
                             ? 'hover:bg-black/20'
@@ -1100,6 +1633,22 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
                   </div>
                 );
               })}
+
+              {/* Live Marquee Drag-Selection Band */}
+              {selectionMarquee && (() => {
+                const lo = Math.min(selectionMarquee.startFrame, selectionMarquee.endFrame);
+                const hi = Math.max(selectionMarquee.startFrame, selectionMarquee.endFrame);
+                return (
+                  <div
+                    data-testid="animation-cel-marquee"
+                    className="absolute top-0.5 bottom-0.5 z-20 pointer-events-none rounded-ui-xs border border-ui-accent bg-ui-accent/20"
+                    style={{
+                      left: `${(lo / displayTimeline.totalFrames) * 100}%`,
+                      width: `${((hi - lo + 1) / displayTimeline.totalFrames) * 100}%`,
+                    }}
+                  />
+                );
+              })()}
             </div>
 
             {/* Scrub Playhead Line */}
@@ -1116,78 +1665,77 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
           </div>
         </div>
 
-        {/* Cel Info, Frame Count & Rearrangement Bar */}
+        {/* Right-click Cel Context Menu (Split / Duplicate) */}
+        {celActionsMenu?.anchor === 'context' && (
+          <div
+            ref={celContextMenuRef}
+            data-testid="animation-cel-actions-menu"
+            data-native-occluder="true"
+            role="menu"
+            style={{ left: `${celActionsMenu.left ?? 12}px` }}
+            className="absolute bottom-[78px] w-56 bg-ui-elevated border border-ui-default rounded-ui-md py-1 shadow-ui-popover z-50 flex flex-col"
+          >
+            {renderCelActionsMenuItems()}
+          </div>
+        )}
+
+        {/* Cel Info, Frame Count & Rearrangement Bar (switches to Batch Frame Control when multiple cels are selected) */}
         <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-ui-muted px-1">
           <div className="flex items-center flex-wrap gap-2">
-            <span>
-              {t('Active Cel:')}{' '}
-              {currentCelLayer ? (
-                <span className="text-ui-accent font-medium font-ui-mono">
-                  {currentCelLayer.name}
-                </span>
-              ) : (
-                <span className="text-ui-muted italic">
-                  {t('None (Drawing creates new frame cel)')}
-                </span>
-              )}
-            </span>
-
-            {activeSpan && (
+            {isMultiSelected ? (
               <>
-                <span className="text-[10px] font-ui-mono tabular-nums text-ui-secondary">
-                  {activeSpan.duration > 1
-                    ? `F${activeSpan.startFrame + 1}–F${activeSpan.startFrame + activeSpan.duration}`
-                    : `F${activeSpan.startFrame + 1}`}
+                <span
+                  data-testid="animation-multi-cel-badge"
+                  className="px-1.5 py-0.5 rounded-ui-xs bg-ui-accent-subtle text-ui-accent border border-ui-accent-border font-medium font-ui-mono tabular-nums"
+                >
+                  {t('{count} cels selected', { count: selectedSpans.length })}
                 </span>
 
-                {/* Per-Cel Frame Count Control */}
+                {/* Batch Simultaneous Frame Count Control */}
                 <div
-                  data-testid="animation-cel-duration-control"
-                  className="flex items-center gap-0.5 bg-ui-input border border-ui-subtle rounded-ui-sm px-1 py-0.5"
+                  data-testid="animation-batch-duration-control"
+                  className="flex items-center gap-0.5 bg-ui-input border border-ui-accent-border rounded-ui-sm px-1 py-0.5"
                 >
                   <span className="text-[10px] text-ui-muted px-1">{t('Frames')}</span>
                   <button
                     type="button"
-                    data-testid="animation-cel-duration-dec"
-                    disabled={activeSpan.duration <= 1}
-                    onClick={() => handleChangeActiveCelDuration(activeSpan.duration - 1)}
+                    data-testid="animation-batch-duration-dec"
+                    disabled={!canDecreaseSelectedCels}
+                    onClick={() => handleAdjustSelectedCelsDuration(-1)}
                     className="w-4 h-4 rounded-ui-xs flex items-center justify-center text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer transition-colors"
-                    title={t('Decrease cel frame count (-1 frame)')}
+                    title={t('Remove 1 frame from all selected cels')}
                   >
                     <Minus className="w-2.5 h-2.5" />
                   </button>
                   <input
                     type="number"
-                    data-testid="animation-cel-duration-input"
-                    aria-label={t('Cel Frame Count')}
+                    data-testid="animation-batch-duration-input"
+                    aria-label={t('Selected Cels Frame Count')}
+                    placeholder="—"
                     min={1}
                     max={MAX_ANIMATION_FRAMES}
-                    value={durationDraft}
+                    value={batchDurationDraft}
                     onChange={(e) => {
                       const raw = e.target.value;
-                      setDurationDraft(raw);
+                      setBatchDurationDraft(raw);
                       const parsed = parseInt(raw, 10);
                       if (Number.isFinite(parsed) && parsed >= 1) {
-                        handleChangeActiveCelDuration(parsed);
+                        handleSetSelectedCelsDuration(parsed);
                       }
                     }}
                     onBlur={() => {
-                      const parsed = parseInt(durationDraft, 10);
+                      const parsed = parseInt(batchDurationDraft, 10);
                       if (Number.isFinite(parsed) && parsed >= 1) {
-                        handleChangeActiveCelDuration(parsed);
-                      } else {
-                        setDurationDraft(String(activeSpan.duration));
+                        handleSetSelectedCelsDuration(parsed);
                       }
                     }}
                     onKeyDown={(e) => {
                       e.stopPropagation();
                       if (isImeComposing(e)) return;
                       if (e.key === 'Enter') {
-                        const parsed = parseInt(durationDraft, 10);
+                        const parsed = parseInt(batchDurationDraft, 10);
                         if (Number.isFinite(parsed) && parsed >= 1) {
-                          handleChangeActiveCelDuration(parsed);
-                        } else {
-                          setDurationDraft(String(activeSpan.duration));
+                          handleSetSelectedCelsDuration(parsed);
                         }
                         (e.currentTarget as HTMLInputElement).blur();
                       }
@@ -1197,51 +1745,162 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
                   <span className="text-[9px] font-ui-mono text-ui-muted pr-0.5">f</span>
                   <button
                     type="button"
-                    data-testid="animation-cel-duration-inc"
-                    disabled={activeSpan.startFrame + activeSpan.duration >= MAX_ANIMATION_FRAMES}
-                    onClick={() => handleChangeActiveCelDuration(activeSpan.duration + 1)}
+                    data-testid="animation-batch-duration-inc"
+                    onClick={() => handleAdjustSelectedCelsDuration(1)}
                     className="w-4 h-4 rounded-ui-xs flex items-center justify-center text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer transition-colors"
-                    title={t('Increase cel frame count (+1 frame)')}
+                    title={t('Add 1 frame to all selected cels')}
                   >
                     <Plus className="w-2.5 h-2.5" />
                   </button>
                 </div>
 
-                {/* Rearrange Cel Earlier / Later Controls */}
-                <div
-                  data-testid="animation-cel-move-control"
-                  className="flex items-center gap-0.5 bg-ui-input border border-ui-subtle rounded-ui-sm px-1 py-0.5"
+                <button
+                  type="button"
+                  data-testid="animation-clear-selection-btn"
+                  onClick={() => setSelectedCelStarts([])}
+                  className="px-1.5 py-0.5 rounded-ui-xs bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-ui-secondary hover:text-ui-primary transition-colors cursor-pointer"
+                  title={t('Clear Cel Selection (Esc)')}
                 >
-                  <span className="text-[10px] text-ui-muted px-1">{t('Reorder')}</span>
-                  <button
-                    type="button"
-                    data-testid="animation-cel-move-left"
-                    disabled={activeSpan.startFrame <= 0}
-                    onClick={() => handleNudgeActiveCel(-1)}
-                    className="w-4 h-4 rounded-ui-xs flex items-center justify-center text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer transition-colors"
-                    title={t('Move Drawing Earlier (Shift+←)')}
-                  >
-                    <ArrowLeft className="w-2.5 h-2.5" />
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="animation-cel-move-right"
-                    disabled={
-                      activeSpan.startFrame + activeSpan.duration >= displayTimeline.totalFrames
-                    }
-                    onClick={() => handleNudgeActiveCel(1)}
-                    className="w-4 h-4 rounded-ui-xs flex items-center justify-center text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer transition-colors"
-                    title={t('Move Drawing Later (Shift+→)')}
-                  >
-                    <ArrowRight className="w-2.5 h-2.5" />
-                  </button>
-                </div>
+                  {t('Clear')}
+                </button>
+              </>
+            ) : (
+              <>
+                <span>
+                  {t('Active Cel:')}{' '}
+                  {currentCelLayer ? (
+                    <span className="text-ui-accent font-medium font-ui-mono">
+                      {currentCelLayer.name}
+                    </span>
+                  ) : (
+                    <span className="text-ui-muted italic">
+                      {t('None (Drawing creates new frame cel)')}
+                    </span>
+                  )}
+                </span>
+
+                {activeSpan && (
+                  <>
+                    <span className="text-[10px] font-ui-mono tabular-nums text-ui-secondary">
+                      {activeSpan.duration > 1
+                        ? `F${activeSpan.startFrame + 1}–F${activeSpan.startFrame + activeSpan.duration}`
+                        : `F${activeSpan.startFrame + 1}`}
+                    </span>
+
+                    {/* Per-Cel Frame Count Control */}
+                    <div
+                      data-testid="animation-cel-duration-control"
+                      className="flex items-center gap-0.5 bg-ui-input border border-ui-subtle rounded-ui-sm px-1 py-0.5"
+                    >
+                      <span className="text-[10px] text-ui-muted px-1">{t('Frames')}</span>
+                      <button
+                        type="button"
+                        data-testid="animation-cel-duration-dec"
+                        disabled={activeSpan.duration <= 1}
+                        onClick={() => handleChangeActiveCelDuration(activeSpan.duration - 1)}
+                        className="w-4 h-4 rounded-ui-xs flex items-center justify-center text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer transition-colors"
+                        title={t('Decrease cel frame count (-1 frame)')}
+                      >
+                        <Minus className="w-2.5 h-2.5" />
+                      </button>
+                      <input
+                        type="number"
+                        data-testid="animation-cel-duration-input"
+                        aria-label={t('Cel Frame Count')}
+                        min={1}
+                        max={MAX_ANIMATION_FRAMES}
+                        value={durationDraft}
+                        onChange={(e) => {
+                          const raw = e.target.value;
+                          setDurationDraft(raw);
+                          const parsed = parseInt(raw, 10);
+                          if (Number.isFinite(parsed) && parsed >= 1) {
+                            handleChangeActiveCelDuration(parsed);
+                          }
+                        }}
+                        onBlur={() => {
+                          const parsed = parseInt(durationDraft, 10);
+                          if (Number.isFinite(parsed) && parsed >= 1) {
+                            handleChangeActiveCelDuration(parsed);
+                          } else {
+                            setDurationDraft(String(activeSpan.duration));
+                          }
+                        }}
+                        onKeyDown={(e) => {
+                          e.stopPropagation();
+                          if (isImeComposing(e)) return;
+                          if (e.key === 'Enter') {
+                            const parsed = parseInt(durationDraft, 10);
+                            if (Number.isFinite(parsed) && parsed >= 1) {
+                              handleChangeActiveCelDuration(parsed);
+                            } else {
+                              setDurationDraft(String(activeSpan.duration));
+                            }
+                            (e.currentTarget as HTMLInputElement).blur();
+                          }
+                        }}
+                        className="w-8 bg-transparent font-ui-mono tabular-nums text-[10px] text-ui-primary text-center outline-none"
+                      />
+                      <span className="text-[9px] font-ui-mono text-ui-muted pr-0.5">f</span>
+                      <button
+                        type="button"
+                        data-testid="animation-cel-duration-inc"
+                        disabled={activeSpan.startFrame + activeSpan.duration >= MAX_ANIMATION_FRAMES}
+                        onClick={() => handleChangeActiveCelDuration(activeSpan.duration + 1)}
+                        className="w-4 h-4 rounded-ui-xs flex items-center justify-center text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer transition-colors"
+                        title={t('Increase cel frame count (+1 frame)')}
+                      >
+                        <Plus className="w-2.5 h-2.5" />
+                      </button>
+                    </div>
+
+                    {/* Rearrange Cel Earlier / Later Controls */}
+                    <div
+                      data-testid="animation-cel-move-control"
+                      className="flex items-center gap-0.5 bg-ui-input border border-ui-subtle rounded-ui-sm px-1 py-0.5"
+                    >
+                      <span className="text-[10px] text-ui-muted px-1">{t('Reorder')}</span>
+                      <button
+                        type="button"
+                        data-testid="animation-cel-move-left"
+                        disabled={activeSpan.startFrame <= 0}
+                        onClick={() => handleNudgeActiveCel(-1)}
+                        className="w-4 h-4 rounded-ui-xs flex items-center justify-center text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer transition-colors"
+                        title={t('Move Drawing Earlier (Shift+←)')}
+                      >
+                        <ArrowLeft className="w-2.5 h-2.5" />
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="animation-cel-move-right"
+                        disabled={
+                          activeSpan.startFrame + activeSpan.duration >= displayTimeline.totalFrames
+                        }
+                        onClick={() => handleNudgeActiveCel(1)}
+                        className="w-4 h-4 rounded-ui-xs flex items-center justify-center text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer transition-colors"
+                        title={t('Move Drawing Later (Shift+→)')}
+                      >
+                        <ArrowRight className="w-2.5 h-2.5" />
+                      </button>
+                    </div>
+                  </>
+                )}
               </>
             )}
           </div>
 
           <div className="flex items-center space-x-2 text-ui-muted">
-            {dragPreview && draggedSpan ? (
+            {dragPreview?.mode === 'batch-resize' ? (
+              <span className="text-ui-accent font-ui-mono tabular-nums font-medium">
+                {t('Adjusting {count} cels ({delta}f) · Esc to cancel', {
+                  count: effectiveSelectedStarts.length,
+                  delta:
+                    (dragPreview.batchDelta ?? 0) >= 0
+                      ? `+${dragPreview.batchDelta ?? 0}`
+                      : String(dragPreview.batchDelta ?? 0),
+                })}
+              </span>
+            ) : dragPreview && draggedSpan ? (
               <span className="text-ui-accent font-ui-mono tabular-nums font-medium">
                 {dragPreview.mode === 'move'
                   ? t('Moving to {range} ({count}f) · Esc to cancel', {
@@ -1253,13 +1912,17 @@ export const AnimationTimeline: React.FC<AnimationTimelineProps> = ({
                     })
                   : t('Duration: {count}f · Esc to cancel', { count: draggedSpan.duration })}
               </span>
+            ) : isMultiSelected ? (
+              <span>
+                {t('Click +/- or drag any selected edge to adjust frames together · Esc to clear')}
+              </span>
             ) : (
               <>
                 <span className="font-ui-mono tabular-nums text-ui-secondary">
                   {t('{count} cels', { count: celSpans.length })}
                 </span>
                 <span>·</span>
-                <span>{t('Drag cels to reorder · Drag edge for frame count')}</span>
+                <span>{t('Shift+Drag to multi-select · Right-click cel to split/duplicate')}</span>
                 <span>·</span>
                 <span>{t('Alt+Space: Play/Pause')}</span>
               </>

@@ -4,6 +4,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { AnimationTimeline } from '../AnimationTimeline';
 import { AnimationTimeline as TimelineData, LayerItem } from '../../types/editor';
 import {
+  AnimationCelInsertMode,
   createDefaultAnimationTimeline,
   getCelSpans,
   setCelSpanDuration,
@@ -373,7 +374,14 @@ describe('AnimationTimeline UI — Cel Rearrangement & Individual Frame Counts',
     makeLayer('pose-3', 'Pose 3'),
   ];
 
-  function createHarness(initial: TimelineData, onCommit?: (tl: TimelineData) => void) {
+  function createHarness(
+    initial: TimelineData,
+    onCommit?: (tl: TimelineData) => void,
+    handlers?: {
+      onAddCel?: (frameIndex: number) => void;
+      onCelAction?: (mode: AnimationCelInsertMode, targetFrame: number) => void;
+    }
+  ) {
     let latest = initial;
     const Harness: React.FC = () => {
       const [tl, setTl] = useState<TimelineData>(initial);
@@ -388,7 +396,8 @@ describe('AnimationTimeline UI — Cel Rearrangement & Individual Frame Counts',
           }}
           layers={layers}
           dimensions={{ width: 800, height: 600 }}
-          onAddCel={() => {}}
+          onAddCel={handlers?.onAddCel ?? (() => {})}
+          onCelAction={handlers?.onCelAction}
           onDeleteCel={() => {}}
         />
       );
@@ -582,6 +591,233 @@ describe('AnimationTimeline UI — Cel Rearrangement & Individual Frame Counts',
       { startFrame: 0, duration: 4, layerId: 'pose-3', celIndex: 1 },
       { startFrame: 4, duration: 2, layerId: 'pose-1', celIndex: 2 },
       { startFrame: 6, duration: 2, layerId: 'pose-2', celIndex: 3 },
+    ]);
+  });
+
+  it('triggers Add Cel at playhead and exposes the 6 Split / Duplicate cel actions with accurate disabled states via header menu and right-click', async () => {
+    let initial = createDefaultAnimationTimeline();
+    initial = { ...initial, totalFrames: 24, currentFrame: 0 };
+    initial = setCelSpanDuration(setFrameCel(initial, 0, 'pose-1'), 0, 4); // F1-F4 (4f)
+    initial = setFrameCel(initial, 4, 'pose-2'); // F5 (1f)
+
+    const onAddCel = vi.fn();
+    const onCelAction = vi.fn();
+    const { Harness } = createHarness(initial, undefined, { onAddCel, onCelAction });
+
+    await act(async () => {
+      root = createRoot(dom.container as unknown as Element);
+      root.render(<Harness />);
+      await Promise.resolve();
+    });
+
+    // 1. Clicking + Add Cel calls onAddCel with current playhead frame
+    const addCelBtn = dom.container.findByTestId('animation-add-cel-btn');
+    expect(addCelBtn).not.toBeNull();
+    act(() => {
+      invokeReactProp(addCelBtn, 'onClick');
+    });
+    expect(onAddCel).toHaveBeenCalledWith(0);
+
+    // 2. Open header Split/Duplicate menu while playhead is at startFrame (0) of 4f cel (Photo 1 state)
+    const actionsBtn = dom.container.findByTestId('animation-cel-actions-btn');
+    act(() => {
+      invokeReactProp(actionsBtn, 'onClick');
+    });
+    expect(dom.container.findByTestId('animation-cel-actions-menu')).not.toBeNull();
+    expect(dom.container.findByTestId('animation-cel-action-add-after')?.disabled).toBe(false);
+    expect(dom.container.findByTestId('animation-cel-action-add-split-halfway')?.disabled).toBe(false);
+    expect(dom.container.findByTestId('animation-cel-action-add-split-current')?.disabled).toBe(true);
+    expect(dom.container.findByTestId('animation-cel-action-duplicate-after')?.disabled).toBe(false);
+    expect(dom.container.findByTestId('animation-cel-action-duplicate-split-halfway')?.disabled).toBe(false);
+    expect(dom.container.findByTestId('animation-cel-action-duplicate-split-current')?.disabled).toBe(true);
+
+    // Trigger Duplicate split halfway
+    act(() => {
+      invokeReactProp(dom.container.findByTestId('animation-cel-action-duplicate-split-halfway'), 'onClick');
+    });
+    expect(onCelAction).toHaveBeenCalledWith('duplicate-split-halfway', 0);
+    expect(dom.container.findByTestId('animation-cel-actions-menu')).toBeNull();
+
+    // 3. Move playhead strictly inside Pose 1 (frame 2) and reopen menu -> all 6 options enabled!
+    const ruler = dom.container.findByTestId('animation-frame-ruler');
+    act(() => {
+      invokeReactProp(ruler, 'onPointerDown', {
+        button: 0,
+        clientX: 100, // 960 / 24 = 40px per frame -> frame 2
+        preventDefault: vi.fn(),
+        stopPropagation: vi.fn(),
+      });
+      dom.window.dispatchEvent({ type: 'pointerup', clientX: 100 });
+    });
+    act(() => {
+      invokeReactProp(actionsBtn, 'onClick');
+    });
+    expect(dom.container.findByTestId('animation-cel-action-add-split-current')?.disabled).toBe(false);
+    expect(dom.container.findByTestId('animation-cel-action-duplicate-split-current')?.disabled).toBe(false);
+    act(() => {
+      invokeReactProp(dom.container.findByTestId('animation-cel-action-add-split-current'), 'onClick');
+    });
+    expect(onCelAction).toHaveBeenCalledWith('add-split-current', 2);
+
+    // 4. Right-click 1-frame Pose 2 -> split actions disabled, add/duplicate after enabled
+    const pose2Span = dom.container.findByTestId('animation-cel-span-4');
+    act(() => {
+      invokeReactProp(pose2Span, 'onContextMenu', {
+        clientX: 180,
+        preventDefault: vi.fn(),
+        stopPropagation: vi.fn(),
+      });
+    });
+    expect(dom.container.findByTestId('animation-cel-action-add-after')?.disabled).toBe(false);
+    expect(dom.container.findByTestId('animation-cel-action-add-split-halfway')?.disabled).toBe(true);
+    expect(dom.container.findByTestId('animation-cel-action-duplicate-after')?.disabled).toBe(false);
+    expect(dom.container.findByTestId('animation-cel-action-duplicate-split-halfway')?.disabled).toBe(true);
+    act(() => {
+      invokeReactProp(dom.container.findByTestId('animation-cel-action-duplicate-after'), 'onClick');
+    });
+    expect(onCelAction).toHaveBeenCalledWith('duplicate-after', 4);
+  });
+
+  it('drag-selects multiple cels via marquee (Shift+Drag or Select mode) and simultaneously adds, removes, sets, or edge-drags frames', async () => {
+    let initial = createDefaultAnimationTimeline();
+    initial = { ...initial, totalFrames: 24, currentFrame: 0 };
+    initial = setFrameCel(initial, 0, 'pose-1'); // F1 (1f)
+    initial = setFrameCel(initial, 1, 'pose-2'); // F2 (1f)
+    initial = setFrameCel(initial, 2, 'pose-3'); // F3 (1f)
+
+    const onCommit = vi.fn();
+    const { Harness, getLatest } = createHarness(initial, onCommit);
+
+    await act(async () => {
+      root = createRoot(dom.container as unknown as Element);
+      root.render(<Harness />);
+      await Promise.resolve();
+    });
+
+    // 1. Shift+Drag marquee from frame 0 (x=20) to frame 2 (x=100) selects all 3 cels
+    const pose1Span = dom.container.findByTestId('animation-cel-span-0');
+    act(() => {
+      invokeReactProp(pose1Span, 'onPointerDown', {
+        button: 0,
+        shiftKey: true,
+        clientX: 20,
+        preventDefault: vi.fn(),
+        stopPropagation: vi.fn(),
+      });
+    });
+    act(() => {
+      dom.window.dispatchEvent({ type: 'pointermove', clientX: 100 });
+    });
+    expect(dom.container.findByTestId('animation-cel-marquee')).not.toBeNull();
+    act(() => {
+      dom.window.dispatchEvent({ type: 'pointerup', clientX: 100 });
+    });
+
+    expect(dom.container.findByTestId('animation-cel-marquee')).toBeNull();
+    expect(dom.container.findByTestId('animation-multi-cel-badge')?.textContent).toBe('3 cels selected');
+    expect(dom.container.findByTestId('animation-cel-span-0')?.getAttribute('data-cel-selected')).toBe('true');
+    expect(dom.container.findByTestId('animation-cel-span-1')?.getAttribute('data-cel-selected')).toBe('true');
+    expect(dom.container.findByTestId('animation-cel-span-2')?.getAttribute('data-cel-selected')).toBe('true');
+
+    // 2. Click batch '+' twice -> 1s -> 2s -> 3s simultaneously while keeping all 3 cels selected!
+    act(() => {
+      invokeReactProp(dom.container.findByTestId('animation-batch-duration-inc'), 'onClick');
+    });
+    expect(getCelSpans(getLatest())).toEqual([
+      { startFrame: 0, duration: 2, layerId: 'pose-1', celIndex: 1 },
+      { startFrame: 2, duration: 2, layerId: 'pose-2', celIndex: 2 },
+      { startFrame: 4, duration: 2, layerId: 'pose-3', celIndex: 3 },
+    ]);
+    expect(dom.container.findByTestId('animation-multi-cel-badge')?.textContent).toBe('3 cels selected');
+
+    act(() => {
+      invokeReactProp(dom.container.findByTestId('animation-batch-duration-inc'), 'onClick');
+    });
+    expect(getCelSpans(getLatest())).toEqual([
+      { startFrame: 0, duration: 3, layerId: 'pose-1', celIndex: 1 },
+      { startFrame: 3, duration: 3, layerId: 'pose-2', celIndex: 2 },
+      { startFrame: 6, duration: 3, layerId: 'pose-3', celIndex: 3 },
+    ]);
+
+    // 3. Click batch '-' -> 3s -> 2s tightly with no blank gaps
+    act(() => {
+      invokeReactProp(dom.container.findByTestId('animation-batch-duration-dec'), 'onClick');
+    });
+    expect(getCelSpans(getLatest())).toEqual([
+      { startFrame: 0, duration: 2, layerId: 'pose-1', celIndex: 1 },
+      { startFrame: 2, duration: 2, layerId: 'pose-2', celIndex: 2 },
+      { startFrame: 4, duration: 2, layerId: 'pose-3', celIndex: 3 },
+    ]);
+
+    // 4. Drag right edge of ANY selected cel (pose-1, frames 0..1 -> drag to x=160 = 4f, delta +2f) adjusts ALL 3 selected cels simultaneously!
+    onCommit.mockClear();
+    const batchResizeHandle = dom.container.findByTestId('animation-cel-resize-handle-0');
+    act(() => {
+      invokeReactProp(batchResizeHandle, 'onPointerDown', {
+        button: 0,
+        clientX: 80,
+        preventDefault: vi.fn(),
+        stopPropagation: vi.fn(),
+      });
+    });
+    act(() => {
+      dom.window.dispatchEvent({ type: 'pointermove', clientX: 160 });
+    });
+    expect(onCommit).not.toHaveBeenCalled();
+    expect(dom.container.findByTestId('animation-cel-frame-count-0')?.textContent).toBe('4f');
+    expect(dom.container.findByTestId('animation-cel-frame-count-4')?.textContent).toBe('4f');
+    expect(dom.container.findByTestId('animation-cel-frame-count-8')?.textContent).toBe('4f');
+    act(() => {
+      dom.window.dispatchEvent({ type: 'pointerup', clientX: 160 });
+    });
+    expect(onCommit).toHaveBeenCalledTimes(1);
+    expect(getCelSpans(getLatest())).toEqual([
+      { startFrame: 0, duration: 4, layerId: 'pose-1', celIndex: 1 },
+      { startFrame: 4, duration: 4, layerId: 'pose-2', celIndex: 2 },
+      { startFrame: 8, duration: 4, layerId: 'pose-3', celIndex: 3 },
+    ]);
+
+    // 5. Clear selection button returns to normal single-cel bar
+    act(() => {
+      invokeReactProp(dom.container.findByTestId('animation-clear-selection-btn'), 'onClick');
+    });
+    expect(dom.container.findByTestId('animation-multi-cel-badge')).toBeNull();
+    expect(dom.container.findByTestId('animation-cel-duration-control')).not.toBeNull();
+
+    // 6. Drag-Select Mode toggle lets pen/mouse users marquee-select directly across cels without holding Shift
+    const selectToggle = dom.container.findByTestId('animation-drag-select-toggle');
+    act(() => {
+      invokeReactProp(selectToggle, 'onClick');
+    });
+    expect(selectToggle?.getAttribute('aria-pressed')).toBe('true');
+
+    const pose1After = dom.container.findByTestId('animation-cel-span-0');
+    act(() => {
+      invokeReactProp(pose1After, 'onPointerDown', {
+        button: 0,
+        clientX: 20,
+        preventDefault: vi.fn(),
+        stopPropagation: vi.fn(),
+      });
+    });
+    act(() => {
+      dom.window.dispatchEvent({ type: 'pointermove', clientX: 220 }); // spans frame 0..5 -> Pose 1 & Pose 2
+    });
+    act(() => {
+      dom.window.dispatchEvent({ type: 'pointerup', clientX: 220 });
+    });
+    expect(dom.container.findByTestId('animation-multi-cel-badge')?.textContent).toBe('2 cels selected');
+
+    // Type '1' in batch numeric input -> sets both Pose 1 & Pose 2 to 1f simultaneously
+    act(() => {
+      invokeReactProp(dom.container.findByTestId('animation-batch-duration-input'), 'onChange', {
+        target: { value: '1' },
+      });
+    });
+    expect(getCelSpans(getLatest())).toEqual([
+      { startFrame: 0, duration: 1, layerId: 'pose-1', celIndex: 1 },
+      { startFrame: 1, duration: 1, layerId: 'pose-2', celIndex: 2 },
+      { startFrame: 2, duration: 4, layerId: 'pose-3', celIndex: 3 },
     ]);
   });
 });
