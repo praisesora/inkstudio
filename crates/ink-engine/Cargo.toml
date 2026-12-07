@@ -25,3 +25,6 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Performance",
     "Win32_System_Threading",
 ] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["metal"] }

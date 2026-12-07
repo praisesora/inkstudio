@@ -285,6 +285,33 @@ struct LegacyPocState {
     dab_instance_capacity: usize,
 }
 
+#[cfg(not(target_os = "macos"))]
+const NATIVE_BACKEND: wgpu::Backends = wgpu::Backends::DX12;
+#[cfg(target_os = "macos")]
+const NATIVE_BACKEND: wgpu::Backends = wgpu::Backends::METAL;
+
+/// DirectComposition surfaces only exist on Windows.
+unsafe fn composition_surface(
+    instance: &wgpu::Instance,
+    visual_ptr: usize,
+) -> Result<wgpu::Surface<'static>, String> {
+    #[cfg(target_os = "windows")]
+    return instance
+        .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CompositionVisual(visual_ptr as *mut c_void))
+        .map_err(|e| e.to_string());
+    // On macOS the host passes a CAMetalLayer pointer it created on the main thread
+    // (wgpu's NSView path must run on the main thread; the engine creates surfaces off it).
+    #[cfg(target_os = "macos")]
+    return instance
+        .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(visual_ptr as *mut c_void))
+        .map_err(|e| e.to_string());
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = (instance, visual_ptr as *mut c_void);
+        Err("Native surfaces are only implemented on Windows and macOS".to_string())
+    }
+}
+
 #[cfg(test)]
 struct SharedTestDx12Env {
     instance: wgpu::Instance,
@@ -630,9 +657,7 @@ impl GpuRenderer {
             }
             let probe_surface = match &target {
                 SurfaceTarget::CompositionVisual { visual_ptr, .. } => unsafe {
-                    match instance.create_surface_unsafe(
-                        wgpu::SurfaceTargetUnsafe::CompositionVisual(*visual_ptr as *mut c_void),
-                    ) {
+                    match composition_surface(&instance, *visual_ptr) {
                         Ok(s) => Some(s),
                         Err(e) => {
                             attempt_errors.push(format!(
@@ -704,16 +729,13 @@ impl GpuRenderer {
                 // Re-create probe_surface for multi-adapter fallback enumeration
                 let probe_surface_fb = match &target {
                     SurfaceTarget::CompositionVisual { visual_ptr, .. } => unsafe {
-                        instance
-                            .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CompositionVisual(
-                                *visual_ptr as *mut c_void,
-                            ))
+                        composition_surface(&instance, *visual_ptr)
                             .ok()
                     },
                     SurfaceTarget::Headless { .. } => None,
                 };
                 let mut adapters =
-                    pollster::block_on(instance.enumerate_adapters(wgpu::Backends::DX12));
+                    pollster::block_on(instance.enumerate_adapters(NATIVE_BACKEND));
                 if let Some(ref surface) = probe_surface_fb {
                     adapters.retain(|a| a.is_surface_supported(surface));
                 }
@@ -757,7 +779,7 @@ impl GpuRenderer {
                 continue;
             }
 
-            let mut adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::DX12));
+            let mut adapters = pollster::block_on(instance.enumerate_adapters(NATIVE_BACKEND));
             if profile_init {
                 eprintln!("[gpu-init] enumerate_adapters({}): {:.1} ms", adapters.len(), t_enum.elapsed().as_secs_f64() * 1000.0);
             }
@@ -911,9 +933,7 @@ impl GpuRenderer {
                     return Err("Null DirectComposition visual pointer".to_string());
                 }
                 let surface = unsafe {
-                    instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CompositionVisual(
-                        visual_ptr as *mut c_void,
-                    ))
+                    composition_surface(&instance, visual_ptr)
                 }
                 .map_err(|e| format!("Failed to create wgpu DX12 composition surface: {e}"))?;
                 (Some(surface), Some(visual_ptr), Some(on_configured), None)
@@ -1375,7 +1395,7 @@ impl GpuRenderer {
         };
 
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        desc.backends = wgpu::Backends::DX12;
+        desc.backends = NATIVE_BACKEND;
         desc.flags = flags;
         desc.backend_options = wgpu::BackendOptions {
             dx12: wgpu::Dx12BackendOptions {

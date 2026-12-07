@@ -2242,7 +2242,32 @@ pub fn run() {
                             });
                         }
                     }
-                    #[cfg(not(target_os = "windows"))]
+                    #[cfg(target_os = "macos")]
+                    {
+                        let on_engine_done_app = app.handle().clone();
+                        if let Err(err) = native_engine::init_for_main_window(
+                            app.handle().clone(),
+                            &main_window,
+                            startup_gpu_prefs,
+                            move |engine_ok| {
+                                emit_splash_progress(&on_engine_done_app, 55, Some("Loading studio..."), false);
+                                if engine_ok
+                                    && MAIN_WINDOW_REVEALED.load(std::sync::atomic::Ordering::Acquire)
+                                {
+                                    native_engine::notify_window_shown();
+                                    let _ = on_engine_done_app.emit_to(
+                                        MAIN_WINDOW_LABEL,
+                                        native_engine::EVENT_VIEWPORT_INVALIDATED,
+                                        (),
+                                    );
+                                }
+                            },
+                        ) {
+                            eprintln!("[native_engine] initialization failed (falling back): {err}");
+                            emit_splash_progress(app.handle(), 55, Some("Loading studio..."), false);
+                        }
+                    }
+                    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
                     {
                         native_engine::mark_init_finished();
                         emit_splash_progress(app.handle(), 55, Some("Loading studio..."), false);
