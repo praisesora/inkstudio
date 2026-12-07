@@ -970,4 +970,305 @@ describe('Stylus drawing vs accidental Hand/Pan regressions', () => {
       expect.objectContaining({ phase: 2, pressure: 0.52 }),
     ]);
   });
+
+  it('probes mid-stroke within 180ms to rescue stalled hardware strokes and always flushes phase 3 for accepted strokes', async () => {
+    const viewportEl = dom.miniDoc.createElement('div');
+    const surfaceEl = dom.miniDoc.createElement('div');
+    viewportEl.appendChild(surfaceEl);
+
+    let fakeNow = 5000;
+    const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => fakeNow);
+
+    // 1. Hardware WinTab initially owns phase=1 (returns false), then stalls mid-stroke so the
+    //    probe at +200ms is accepted (returns true) along with subsequent drag & phase=3 lift.
+    mockBridge.pushNativePenSamples
+      .mockResolvedValueOnce(false) // initial phase=1 while WinTab owned start
+      .mockResolvedValueOnce(true) // rescue probe at +200ms
+      .mockResolvedValueOnce(true) // follow-up move
+      .mockResolvedValueOnce(true); // pen-up phase=3
+
+    let handlers: ReturnType<typeof useCanvasPointerHandlers> | null = null;
+    function RescueHarness() {
+      const vpRef = useRef<HTMLDivElement | null>(viewportEl as any);
+      const resizeOriginRef = useRef({ clientX: 0, clientY: 0 });
+      const resizeStartRef = useRef({ size: 20, hardness: 1 });
+      handlers = useCanvasPointerHandlers({
+        viewportRef: vpRef,
+        dimensions: { width: 1024, height: 1024, dpi: 300 },
+        brushSettings: useToolStore.getState().brushSettings,
+        tool: 'brush',
+        pan: { x: 500, y: 400 },
+        zoom: 1,
+        rotation: 0,
+        flipX: false,
+        flipY: false,
+        isSpaceDown: false,
+        quickPalettePos: null,
+        setQuickPalettePos: () => {},
+        setIsResizingBrush: () => {},
+        resizeOriginRef,
+        resizeStartSettingsRef: resizeStartRef,
+        onStartPan: () => {},
+        onStartRotate: () => {},
+        onPointerDown: () => {},
+        onPointerMove: () => {},
+        onPointerUp: () => {},
+        nativeCanvasActive: true,
+        nativeStrokeOwned: true,
+      });
+      return null;
+    }
+
+    try {
+      root = createRoot(hostEl as any);
+      act(() => {
+        root!.render(<RescueHarness />);
+      });
+
+      // Pen down -> initially rejected by hardware tablet (180ms active-stroke backoff)
+      await act(async () => {
+        handlers!.handleCanvasPointerDown({
+          pointerType: 'pen',
+          pointerId: 88,
+          button: 0,
+          buttons: 1,
+          clientX: 100,
+          clientY: 100,
+          pressure: 0.4,
+          timeStamp: fakeNow,
+          ctrlKey: false,
+          metaKey: false,
+          shiftKey: false,
+          altKey: false,
+          currentTarget: surfaceEl,
+          preventDefault: () => {},
+          stopPropagation: () => {},
+        } as any);
+        await Promise.resolve();
+      });
+      expect(mockBridge.pushNativePenSamples).toHaveBeenCalledTimes(1);
+
+      // At +50ms (within 180ms backoff), drag move is suppressed to avoid IPC spam while WinTab runs
+      fakeNow += 50;
+      await act(async () => {
+        handlers!.handleCanvasPointerMove({
+          pointerType: 'pen',
+          pointerId: 88,
+          button: -1,
+          buttons: 1,
+          clientX: 120,
+          clientY: 110,
+          pressure: 0.5,
+          timeStamp: fakeNow,
+          ctrlKey: false,
+          shiftKey: false,
+          altKey: false,
+          currentTarget: surfaceEl,
+          preventDefault: () => {},
+          stopPropagation: () => {},
+        } as any);
+        await Promise.resolve();
+      });
+      expect(mockBridge.pushNativePenSamples).toHaveBeenCalledTimes(1);
+
+      // At +200ms (> 180ms backoff, far less than old 1500ms freeze!), rescue probe fires & succeeds!
+      fakeNow += 150;
+      await act(async () => {
+        handlers!.handleCanvasPointerMove({
+          pointerType: 'pen',
+          pointerId: 88,
+          button: -1,
+          buttons: 1,
+          clientX: 180,
+          clientY: 140,
+          pressure: 0.65,
+          timeStamp: fakeNow,
+          ctrlKey: false,
+          shiftKey: false,
+          altKey: false,
+          currentTarget: surfaceEl,
+          preventDefault: () => {},
+          stopPropagation: () => {},
+        } as any);
+        await Promise.resolve();
+      });
+      expect(mockBridge.pushNativePenSamples).toHaveBeenCalledTimes(2);
+      expect(mockBridge.pushNativePenSamples.mock.calls[1][0]).toEqual([
+        expect.objectContaining({ phase: 2, pressure: 0.65 }),
+      ]);
+
+      // Transient buttons: 0 with live pressure > 0.01 must NOT prematurely abort the rescued stroke
+      fakeNow += 8;
+      await act(async () => {
+        handlers!.handleCanvasPointerMove({
+          pointerType: 'pen',
+          pointerId: 88,
+          button: -1,
+          buttons: 0,
+          clientX: 200,
+          clientY: 150,
+          pressure: 0.42,
+          timeStamp: fakeNow,
+          ctrlKey: false,
+          shiftKey: false,
+          altKey: false,
+          currentTarget: surfaceEl,
+          preventDefault: () => {},
+          stopPropagation: () => {},
+        } as any);
+        await Promise.resolve();
+      });
+      expect(mockBridge.pushNativePenSamples).toHaveBeenCalledTimes(3);
+      expect(mockBridge.pushNativePenSamples.mock.calls[2][0]).toEqual([
+        expect.objectContaining({ phase: 2, pressure: 0.42 }),
+      ]);
+
+      // Lift delivers phase=3 cleanly
+      fakeNow += 8;
+      await act(async () => {
+        handlers!.handleCanvasPointerUp({
+          pointerType: 'pen',
+          pointerId: 88,
+          button: 0,
+          buttons: 0,
+          clientX: 200,
+          clientY: 150,
+          pressure: 0,
+          timeStamp: fakeNow,
+          currentTarget: surfaceEl,
+          preventDefault: () => {},
+          stopPropagation: () => {},
+        } as any);
+        await Promise.resolve();
+      });
+      expect(mockBridge.pushNativePenSamples).toHaveBeenCalledTimes(4);
+      expect(mockBridge.pushNativePenSamples.mock.calls[3][0]).toEqual([
+        expect.objectContaining({ phase: 3 }),
+      ]);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('never drops a queued next-stroke phase=1 behind a rejected prior phase=3 batch', async () => {
+    const viewportEl = dom.miniDoc.createElement('div');
+    const surfaceEl = dom.miniDoc.createElement('div');
+    viewportEl.appendChild(surfaceEl);
+
+    const pendingResolvers: Array<(accepted: boolean) => void> = [];
+    mockBridge.pushNativePenSamples.mockImplementation(
+      () =>
+        new Promise<boolean>((resolve) => {
+          pendingResolvers.push(resolve);
+        })
+    );
+
+    let handlers: ReturnType<typeof useCanvasPointerHandlers> | null = null;
+    function RapidStrokeHarness() {
+      const vpRef = useRef<HTMLDivElement | null>(viewportEl as any);
+      const resizeOriginRef = useRef({ clientX: 0, clientY: 0 });
+      const resizeStartRef = useRef({ size: 20, hardness: 1 });
+      handlers = useCanvasPointerHandlers({
+        viewportRef: vpRef,
+        dimensions: { width: 1024, height: 1024, dpi: 300 },
+        brushSettings: useToolStore.getState().brushSettings,
+        tool: 'brush',
+        pan: { x: 500, y: 400 },
+        zoom: 1,
+        rotation: 0,
+        flipX: false,
+        flipY: false,
+        isSpaceDown: false,
+        quickPalettePos: null,
+        setQuickPalettePos: () => {},
+        setIsResizingBrush: () => {},
+        resizeOriginRef,
+        resizeStartSettingsRef: resizeStartRef,
+        onStartPan: () => {},
+        onStartRotate: () => {},
+        onPointerDown: () => {},
+        onPointerMove: () => {},
+        onPointerUp: () => {},
+        nativeCanvasActive: true,
+        nativeStrokeOwned: true,
+      });
+      return null;
+    }
+
+    root = createRoot(hostEl as any);
+    act(() => {
+      root!.render(<RapidStrokeHarness />);
+    });
+
+    // Stroke 1 starts and gets accepted
+    act(() => {
+      handlers!.handleCanvasPointerDown({
+        pointerType: 'pen',
+        pointerId: 91,
+        button: 0,
+        buttons: 1,
+        clientX: 50,
+        clientY: 50,
+        pressure: 0.4,
+        timeStamp: 6000,
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: false,
+        altKey: false,
+        currentTarget: surfaceEl,
+        preventDefault: () => {},
+        stopPropagation: () => {},
+      } as any);
+    });
+    await act(async () => {
+      pendingResolvers.shift()!(true);
+      await Promise.resolve();
+    });
+
+    // Stroke 1 lifts (phase=3 in flight), and Stroke 2 starts immediately before phase=3 settles
+    act(() => {
+      handlers!.handleCanvasPointerUp({
+        pointerType: 'pen',
+        pointerId: 91,
+        button: 0,
+        buttons: 0,
+        clientX: 60,
+        clientY: 60,
+        pressure: 0,
+        timeStamp: 6010,
+        currentTarget: surfaceEl,
+        preventDefault: () => {},
+        stopPropagation: () => {},
+      } as any);
+      handlers!.handleCanvasPointerDown({
+        pointerType: 'pen',
+        pointerId: 92,
+        button: 0,
+        buttons: 1,
+        clientX: 120,
+        clientY: 130,
+        pressure: 0.7,
+        timeStamp: 6014,
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: false,
+        altKey: false,
+        currentTarget: surfaceEl,
+        preventDefault: () => {},
+        stopPropagation: () => {},
+      } as any);
+    });
+    expect(mockBridge.pushNativePenSamples).toHaveBeenCalledTimes(2); // phase=1 then phase=3 in flight
+
+    // Even if Stroke 1's phase=3 rejects (false), Stroke 2's queued phase=1 MUST still dispatch!
+    await act(async () => {
+      pendingResolvers.shift()!(false);
+      await Promise.resolve();
+    });
+
+    expect(mockBridge.pushNativePenSamples).toHaveBeenCalledTimes(3);
+    expect(mockBridge.pushNativePenSamples.mock.calls[2][0]).toEqual([
+      expect.objectContaining({ phase: 1, pressure: 0.7 }),
+    ]);
+  });
 });

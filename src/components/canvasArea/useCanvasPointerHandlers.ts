@@ -37,6 +37,8 @@ export const PEN_PROXIMITY_PALM_GUARD_MS = 2500;
 export const PALM_CONTACT_THRESHOLD_PX = 42;
 export const TOUCH_LONG_PRESS_EYEDROPPER_MS = 450;
 export const TOUCH_LONG_PRESS_MAX_MOVE_PX = 10;
+export const ACTIVE_STROKE_HW_PROBE_BACKOFF_MS = 180;
+export const IDLE_HOVER_HW_PROBE_BACKOFF_MS = 1000;
 
 const PALM_REJECTION_STORAGE_KEY = 'ink_studio_palm_rejection_mode_v1';
 let cachedPalmRejectionMode: PalmRejectionMode | null = null;
@@ -181,6 +183,7 @@ export function useCanvasPointerHandlers({
   const activeNativePenPointerIdRef = useRef<number | null>(null);
   const activeNativePenTargetRef = useRef<HTMLElement | null>(null);
   const activeNativePenIsNavRef = useRef<boolean>(false);
+  const activeNativePenAcceptedRef = useRef<boolean>(false);
   const nativeHwTabletUntilMsRef = useRef<number>(0);
   const penBridgeInFlightRef = useRef<boolean>(false);
   const penBridgeQueueRef = useRef<NativeWebviewPenSample[]>([]);
@@ -252,13 +255,18 @@ export function useCanvasPointerHandlers({
 
   const dispatchPenBridgeBatch = (batch: NativeWebviewPenSample[]) => {
     if (batch.length === 0) return;
-    const isHoverOnlyBatch = batch.every((s) => s.phase === 0 || s.phase === 4);
     penBridgeInFlightRef.current = true;
     void pushNativePenSamples(batch)
       .then((accepted) => {
         penBridgeInFlightRef.current = false;
         const ts = nowPerfMs();
         if (accepted) {
+          const lastPhase = batch[batch.length - 1]?.phase;
+          if (batch.some((s) => s.phase === 1 || s.phase === 2)) {
+            activeNativePenAcceptedRef.current = lastPhase !== 3 && lastPhase !== 4;
+          } else if (lastPhase === 3 || lastPhase === 4) {
+            activeNativePenAcceptedRef.current = false;
+          }
           nativeHwTabletUntilMsRef.current = 0;
           if (!penBridgeDisposedRef.current && penBridgeQueueRef.current.length > 0) {
             const nextBatch = penBridgeQueueRef.current;
@@ -266,9 +274,9 @@ export function useCanvasPointerHandlers({
             dispatchPenBridgeBatch(nextBatch);
           }
         } else {
-          // If a stale hover batch was rejected while a real stroke probe (phase 1) queued behind
-          // it, still probe the stroke rather than discarding the pen-down and its initial moves.
-          if (isHoverOnlyBatch && !penBridgeDisposedRef.current) {
+          if (!penBridgeDisposedRef.current) {
+            // Never discard a queued new stroke probe (phase 1) behind a rejected prior
+            // hover, lift (phase 3), or previous-stroke batch.
             const downIdx = penBridgeQueueRef.current.findIndex((s) => s.phase === 1);
             if (downIdx >= 0) {
               const strokeBatch = penBridgeQueueRef.current.slice(downIdx);
@@ -276,8 +284,26 @@ export function useCanvasPointerHandlers({
               dispatchPenBridgeBatch(strokeBatch);
               return;
             }
+            // If Rust already accepted an earlier batch for this active stroke and pen-up
+            // (phase 3) is queued, still deliver phase 3 so Rust never stays wedged in contact.
+            if (activeNativePenAcceptedRef.current) {
+              const upIdx = penBridgeQueueRef.current.findIndex((s) => s.phase === 3);
+              if (upIdx >= 0) {
+                const upSample = penBridgeQueueRef.current[upIdx];
+                penBridgeQueueRef.current = [];
+                activeNativePenAcceptedRef.current = false;
+                dispatchPenBridgeBatch([upSample]);
+                return;
+              }
+            }
           }
-          nativeHwTabletUntilMsRef.current = ts + 1500;
+          // During an active pen drag, probe again in 180 ms (instead of 1500 ms) so if
+          // hardware WinTab / Win32 Ink stalls mid-stroke, WebView2 rescues immediately.
+          const backoffMs =
+            activeNativePenPointerIdRef.current !== null
+              ? ACTIVE_STROKE_HW_PROBE_BACKOFF_MS
+              : IDLE_HOVER_HW_PROBE_BACKOFF_MS;
+          nativeHwTabletUntilMsRef.current = ts + backoffMs;
           penBridgeQueueRef.current = [];
         }
       })
@@ -332,10 +358,22 @@ export function useCanvasPointerHandlers({
     if (penBridgeQueueRef.current.length > 0) {
       penBridgeQueueRef.current = penBridgeQueueRef.current.filter((s) => s.phase !== 0);
     }
+    const prevPenId = activeNativePenPointerIdRef.current;
+    const prevPenTarget = activeNativePenTargetRef.current;
+    if (prevPenId !== null && prevPenId !== e.pointerId) {
+      try {
+        if (prevPenTarget?.hasPointerCapture?.(prevPenId)) {
+          prevPenTarget.releasePointerCapture(prevPenId);
+        }
+      } catch {
+        // Ignore synthetic capture release errors
+      }
+    }
     const target = (e.currentTarget as HTMLElement | null) ?? viewportRef.current;
     activeNativePenPointerIdRef.current = e.pointerId;
     activeNativePenTargetRef.current = target;
     activeNativePenIsNavRef.current = isNavGesture;
+    activeNativePenAcceptedRef.current = false;
     try {
       target?.setPointerCapture?.(e.pointerId);
     } catch {
@@ -363,6 +401,8 @@ export function useCanvasPointerHandlers({
     if (pointerId === null || pointerId !== e.pointerId) return false;
     activeNativePenPointerIdRef.current = null;
     activeNativePenIsNavRef.current = false;
+    const wasAccepted = activeNativePenAcceptedRef.current;
+    activeNativePenAcceptedRef.current = false;
     const target = (e.currentTarget as HTMLElement | null) ?? activeNativePenTargetRef.current;
     activeNativePenTargetRef.current = null;
     try {
@@ -372,7 +412,7 @@ export function useCanvasPointerHandlers({
     } catch {
       // Ignore synthetic capture release errors
     }
-    forwardNativeWebviewPenSamples([buildNativeWebviewPenSample(e, 3)], false);
+    forwardNativeWebviewPenSamples([buildNativeWebviewPenSample(e, 3)], wasAccepted);
     return true;
   };
 
@@ -420,6 +460,8 @@ export function useCanvasPointerHandlers({
     const resetOnBlur = () => {
       cancelPendingNativePenHover();
       penBridgeQueueRef.current = [];
+      nativeHwTabletUntilMsRef.current = 0;
+      activeNativePenAcceptedRef.current = false;
       activeTouchIdsRef.current.clear();
       touchLongPressCleanupRef.current?.();
       touchLongPressCleanupRef.current = null;
@@ -1105,7 +1147,9 @@ export function useCanvasPointerHandlers({
   const handleCanvasPointerMove = (e: React.PointerEvent<HTMLElement>) => {
     if (activeNativePenPointerIdRef.current === e.pointerId && e.pointerType === 'pen') {
       e.preventDefault();
-      if (typeof e.buttons === 'number' && e.buttons === 0) {
+      const hasLivePressure =
+        typeof e.pressure === 'number' && Number.isFinite(e.pressure) && e.pressure > 0.01;
+      if (typeof e.buttons === 'number' && e.buttons === 0 && !hasLivePressure) {
         endNativeWebviewPenBridge(e);
         recoveryService.notifyNativeStrokeEnd();
         if (useUiStore.getState().isDrawing) {

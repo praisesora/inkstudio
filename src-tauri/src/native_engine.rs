@@ -681,6 +681,7 @@ mod win_host {
                 }
 
                 let now_ms = ink_engine::clock::now_ms();
+                let prev_mouse_phys = *last_mouse_phys;
                 let (px, py) = screen_to_client_phys(main_hwnd, ms.pt);
                 *last_mouse_phys = (px, py);
 
@@ -754,6 +755,15 @@ mod win_host {
                         let is_synth = (ms.dwExtraInfo & MI_WP_MASK) == MI_WP_SIGNATURE;
                         let is_touch_synth = is_synth && (ms.dwExtraInfo & MI_WP_TOUCH_BIT) != 0;
                         let is_pen_synth = is_synth && (ms.dwExtraInfo & MI_WP_TOUCH_BIT) == 0;
+                        if !is_touch_synth
+                            && tablet_input::is_stylus_in_contact()
+                            && (px, py) != prev_mouse_phys
+                            && !is_primary_mouse_button_down()
+                        {
+                            // Cursor is actively moving with no button down while no stylus
+                            // packet arrived for >= 500 ms: release any orphaned contact lock.
+                            let _ = tablet_input::try_release_stale_stylus_contact_nonblocking();
+                        }
                         if is_touch_synth
                             || tablet_input::is_stylus_in_contact()
                             || tablet_input::is_wintab_feeding_hover_recently()
@@ -786,6 +796,12 @@ mod win_host {
                         }
                         // Ignore OS-synthesized Windows Ink Pen Panning / DirectManipulation
                         // wheel events while stylus is in contact so they never zoom/scroll mid-pan.
+                        if (ms.dwExtraInfo & MI_WP_MASK) != MI_WP_SIGNATURE
+                            && (ms.flags & LLMHF_INJECTED) == 0
+                            && tablet_input::is_stylus_in_contact()
+                        {
+                            let _ = tablet_input::try_release_stale_stylus_contact_nonblocking();
+                        }
                         if is_pen_or_touch_synthesized(ms.dwExtraInfo, ms.flags) {
                             return false;
                         }
@@ -939,6 +955,12 @@ mod win_host {
                             nav_tx.push(NativeNavEvent::GestureEnd {
                                 timestamp_ms: now_ms,
                             });
+                        }
+                        if (ms.dwExtraInfo & MI_WP_MASK) != MI_WP_SIGNATURE
+                            && (ms.flags & LLMHF_INJECTED) == 0
+                            && tablet_input::is_stylus_in_contact()
+                        {
+                            let _ = tablet_input::try_release_stale_stylus_contact_nonblocking();
                         }
                         if is_pen_or_touch_synthesized(ms.dwExtraInfo, ms.flags) {
                             return false;

@@ -1529,6 +1529,214 @@ pub fn route_and_filter_native_sample(
     }
 }
 
+/// Liveness & cross-backend arbitration windows (milliseconds) between WinTab, same-process
+/// Win32 `WM_POINTER*`, and WebView2 DOM `PointerEvent` pen fallback.
+///
+/// Crucially, arbitration is driven strictly by **live packet delivery** rather than sticky
+/// boolean flags (`WINTAB_IN_PROXIMITY`, `win32_stroke_active`, `webview_stroke_active`) so:
+/// - A bare `WT_PROXIMITY` or hover-only `WT_PACKET` stream never locks out Windows Ink / WebView2
+///   contact strokes (common on Huion / XP-Pen / Wacom drivers with Windows Ink enabled).
+/// - A mid-stroke WinTab stall or cross-process `WM_POINTERDOWN` -> `Chrome_RenderWidgetHostHWND`
+///   capture split is detected and rescued within ~200–220 ms instead of freezing the brush until Alt-Tab.
+pub const WINTAB_HOVER_LIVENESS_MS: f64 = 200.0;
+pub const WINTAB_ACTIVE_CONTACT_LIVENESS_MS: f64 = 220.0;
+pub const WINTAB_RECENT_CONTACT_GRACE_MS: f64 = 1500.0;
+pub const WIN32_INK_ACTIVE_CONTACT_LIVENESS_MS: f64 = 200.0;
+pub const WIN32_INK_POST_LIFT_GRACE_MS: f64 = 150.0;
+pub const WEBVIEW_STROKE_LIVENESS_MS: f64 = 350.0;
+pub const STALE_STYLUS_CONTACT_RELEASE_MS: f64 = 500.0;
+
+/// Returns `true` ONLY when WinTab is running and delivered an actual foreground `WT_PACKET`
+/// recently. Never trusts a bare `WINTAB_IN_PROXIMITY` flag without recent packet delivery.
+#[inline]
+pub fn wintab_owns_hover(wintab_running: bool, last_wt_pkt_ms: f64, now_ms: f64) -> bool {
+    wintab_running
+        && last_wt_pkt_ms > 0.0
+        && last_wt_pkt_ms.is_finite()
+        && (now_ms - last_wt_pkt_ms) < WINTAB_HOVER_LIVENESS_MS
+}
+
+/// Returns `true` ONLY when WinTab has proven live in-contact packet delivery:
+/// 1. WinTab currently owns an active contact stroke AND delivered an in-contact packet
+///    within `WINTAB_ACTIVE_CONTACT_LIVENESS_MS` (220 ms), OR
+/// 2. WinTab recently delivered genuine in-contact pressure packets (`< 1500 ms` ago) AND is
+///    actively streaming foreground `WT_PACKET`s right now (`< 200 ms` ago) so back-to-back
+///    strokes never race with async WebView2 IPC or Win32 `WM_POINTER*`.
+#[inline]
+pub fn wintab_owns_contact(
+    wintab_running: bool,
+    wt_stroke_active: bool,
+    last_wt_contact_ms: f64,
+    last_wt_pkt_ms: f64,
+    now_ms: f64,
+) -> bool {
+    if !wintab_running || last_wt_contact_ms <= 0.0 || !last_wt_contact_ms.is_finite() {
+        return false;
+    }
+    let contact_age = now_ms - last_wt_contact_ms;
+    if wt_stroke_active && contact_age < WINTAB_ACTIVE_CONTACT_LIVENESS_MS {
+        return true;
+    }
+    if contact_age < WINTAB_RECENT_CONTACT_GRACE_MS
+        && wintab_owns_hover(wintab_running, last_wt_pkt_ms, now_ms)
+    {
+        return true;
+    }
+    false
+}
+
+/// Returns `true` ONLY when same-process Win32 `WM_POINTER*` is actively streaming in-contact
+/// packets (`< 200 ms` ago while active) or just finished a stroke (`< 150 ms` ago, preventing
+/// delayed async WebView2 IPC replays). If `win32_stroke_active` went silent for `>= 200 ms`
+/// (e.g. `WM_POINTERDOWN` hit `main_hwnd` while `Chrome_RenderWidgetHostHWND` captured drag/up),
+/// returns `false` so WebView2 immediately rescues the stroke.
+#[inline]
+pub fn win32_ink_owns_contact(
+    win32_stroke_active: bool,
+    last_win32_contact_ms: f64,
+    now_ms: f64,
+) -> bool {
+    if last_win32_contact_ms <= 0.0 || !last_win32_contact_ms.is_finite() {
+        return false;
+    }
+    let age = now_ms - last_win32_contact_ms;
+    if win32_stroke_active {
+        age < WIN32_INK_ACTIVE_CONTACT_LIVENESS_MS
+    } else {
+        age < WIN32_INK_POST_LIFT_GRACE_MS
+    }
+}
+
+/// Returns `true` when the WebView2 DOM pen bridge currently owns a live in-contact stroke
+/// that received contact samples within `WEBVIEW_STROKE_LIVENESS_MS` (350 ms).
+#[inline]
+pub fn webview_owns_active_stroke(
+    webview_stroke_active: bool,
+    last_webview_contact_ms: f64,
+    now_ms: f64,
+) -> bool {
+    webview_stroke_active
+        && last_webview_contact_ms > 0.0
+        && last_webview_contact_ms.is_finite()
+        && (now_ms - last_webview_contact_ms) < WEBVIEW_STROKE_LIVENESS_MS
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebviewArbitrationDecision {
+    /// Reject batch because a live hardware tablet pipeline owns this input.
+    Reject,
+    /// Yield an orphaned/stale WebView2 stroke cleanly (push `phase = 3`) and reject so live
+    /// WinTab owns the new `phase = 1` stroke.
+    YieldOrphanedAndReject,
+    /// Accept and process the WebView2 batch, optionally cleaning up stale hardware state.
+    Accept {
+        release_stalled_wintab: bool,
+        clear_stale_win32: bool,
+        promote_first_move_to_down: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct WebviewArbitrationInput {
+    pub now_ms: f64,
+    pub has_down: bool,
+    pub has_move: bool,
+    pub has_up: bool,
+    pub is_hover_or_leave_only: bool,
+    pub wt_running: bool,
+    pub wt_stroke_active: bool,
+    pub last_wt_pkt_ms: f64,
+    pub last_wt_contact_ms: f64,
+    pub win32_stroke_active: bool,
+    pub win32_contact_ref_ms: f64,
+    pub webview_stroke_active: bool,
+    pub webview_stroke_last_ms: f64,
+    pub native_stroke_owned: bool,
+}
+
+/// Pure arbitration state machine governing `push_webview_pen_samples`.
+pub fn evaluate_webview_pen_arbitration(
+    input: WebviewArbitrationInput,
+) -> WebviewArbitrationDecision {
+    let has_contact = input.has_down || input.has_move;
+
+    if input.webview_stroke_active {
+        if input.has_down
+            && !webview_owns_active_stroke(true, input.webview_stroke_last_ms, input.now_ms)
+            && wintab_owns_contact(
+                input.wt_running,
+                input.wt_stroke_active,
+                input.last_wt_contact_ms,
+                input.last_wt_pkt_ms,
+                input.now_ms,
+            )
+        {
+            return WebviewArbitrationDecision::YieldOrphanedAndReject;
+        }
+        return WebviewArbitrationDecision::Accept {
+            release_stalled_wintab: false,
+            clear_stale_win32: false,
+            promote_first_move_to_down: false,
+        };
+    }
+
+    if input.is_hover_or_leave_only {
+        if wintab_owns_hover(input.wt_running, input.last_wt_pkt_ms, input.now_ms) {
+            return WebviewArbitrationDecision::Reject;
+        }
+        if win32_ink_owns_contact(
+            input.win32_stroke_active,
+            input.win32_contact_ref_ms,
+            input.now_ms,
+        ) {
+            return WebviewArbitrationDecision::Reject;
+        }
+        return WebviewArbitrationDecision::Accept {
+            release_stalled_wintab: false,
+            clear_stale_win32: input.win32_stroke_active,
+            promote_first_move_to_down: false,
+        };
+    }
+
+    if !has_contact && input.has_up {
+        if input.win32_stroke_active
+            && !win32_ink_owns_contact(true, input.win32_contact_ref_ms, input.now_ms)
+        {
+            return WebviewArbitrationDecision::Accept {
+                release_stalled_wintab: false,
+                clear_stale_win32: true,
+                promote_first_move_to_down: false,
+            };
+        }
+        return WebviewArbitrationDecision::Reject;
+    }
+
+    // Contact batch (`phase == 1` or mid-stroke rescue `phase == 2`) while WebView2 does
+    // not yet own the stroke: defer ONLY to a hardware backend with live contact delivery.
+    if wintab_owns_contact(
+        input.wt_running,
+        input.wt_stroke_active,
+        input.last_wt_contact_ms,
+        input.last_wt_pkt_ms,
+        input.now_ms,
+    ) {
+        return WebviewArbitrationDecision::Reject;
+    }
+    if win32_ink_owns_contact(
+        input.win32_stroke_active,
+        input.win32_contact_ref_ms,
+        input.now_ms,
+    ) {
+        return WebviewArbitrationDecision::Reject;
+    }
+
+    WebviewArbitrationDecision::Accept {
+        release_stalled_wintab: input.wt_stroke_active,
+        clear_stale_win32: input.win32_stroke_active,
+        promote_first_move_to_down: input.has_move && !input.has_down && !input.native_stroke_owned,
+    }
+}
+
 /// Packs a slice of TabletSamples into a raw little-endian binary frame:
 /// `[count: u32 LE][sample_0: 36 bytes]...[sample_N-1: 36 bytes]`
 pub fn pack_tablet_samples(samples: &[TabletSample]) -> Vec<u8> {
@@ -1598,6 +1806,7 @@ mod win_impl {
     const WM_APP_WINTAB_FOCUS: u32 = WM_APP + 1;
     const WM_APP_WINTAB_BLUR: u32 = WM_APP + 2;
     const WM_APP_WINTAB_DISPLAY_CHANGE: u32 = WM_APP + 3;
+    const WM_APP_WINTAB_RELEASE_STALE: u32 = WM_APP + 4;
     const WINTAB_LIFT_TIMER_ID: usize = 1;
     const WINTAB_FOCUS_SUBCLASS_ID: usize = 0x494E_4B57; // "INKW"
 
@@ -2042,10 +2251,15 @@ mod win_impl {
     static WINTAB_MSG_HWND: AtomicIsize = AtomicIsize::new(0);
     static WINTAB_FOCUS_SUBCLASS_HWND: AtomicIsize = AtomicIsize::new(0);
     static LAST_WINTAB_PACKET_MS_BITS: AtomicU64 = AtomicU64::new(0);
+    static LAST_WINTAB_CONTACT_MS_BITS: AtomicU64 = AtomicU64::new(0);
     static LAST_WIN32_INK_PACKET_MS_BITS: AtomicU64 = AtomicU64::new(0);
     static LAST_STYLUS_ACTIVITY_MS_BITS: AtomicU64 = AtomicU64::new(0);
     static STYLUS_IN_CONTACT: AtomicBool = AtomicBool::new(false);
     static WINTAB_IN_PROXIMITY: AtomicBool = AtomicBool::new(false);
+    static WINTAB_STROKE_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static WINTAB_FORCE_RELEASE_REQUESTED: AtomicBool = AtomicBool::new(false);
+    static WEBVIEW_STROKE_ACTIVE_ATOMIC: AtomicBool = AtomicBool::new(false);
+    static LAST_WEBVIEW_CONTACT_MS_BITS: AtomicU64 = AtomicU64::new(0);
     static DISPLAY_METRICS_GEN: AtomicU64 = AtomicU64::new(0);
     static WINTAB_THREAD: LazyLock<Mutex<Option<JoinHandle<()>>>> =
         LazyLock::new(|| Mutex::new(None));
@@ -2065,12 +2279,14 @@ mod win_impl {
         hit_test: Option<ink_engine::SharedHitTest>,
         native_stroke_owned: bool,
         win32_stroke_active: bool,
+        win32_stroke_last_ms: f64,
         was_hovering_canvas: bool,
         webview_cadence: PacketCadenceEstimator,
         webview_last_ts_ms: f64,
         webview_last_dom_ts_ms: f64,
         webview_last_contact_phys: Option<(f32, f32)>,
         webview_stroke_active: bool,
+        webview_stroke_last_ms: f64,
     }
 
     static WININK_ENGINE_SHARED: LazyLock<parking_lot::Mutex<WinInkEngineShared>> =
@@ -2080,14 +2296,35 @@ mod win_impl {
                 hit_test: None,
                 native_stroke_owned: false,
                 win32_stroke_active: false,
+                win32_stroke_last_ms: 0.0,
                 was_hovering_canvas: false,
                 webview_cadence: PacketCadenceEstimator::default(),
                 webview_last_ts_ms: 0.0,
                 webview_last_dom_ts_ms: 0.0,
                 webview_last_contact_phys: None,
                 webview_stroke_active: false,
+                webview_stroke_last_ms: 0.0,
             })
         });
+
+    #[inline]
+    fn load_ts_ms(atom: &AtomicU64) -> f64 {
+        let bits = atom.load(Ordering::Relaxed);
+        if bits == 0 {
+            0.0
+        } else {
+            f64::from_bits(bits)
+        }
+    }
+
+    #[inline]
+    fn sync_stylus_contact_locked(eng: &WinInkEngineShared) {
+        WEBVIEW_STROKE_ACTIVE_ATOMIC.store(eng.webview_stroke_active, Ordering::Release);
+        let in_contact = eng.win32_stroke_active
+            || eng.webview_stroke_active
+            || WINTAB_STROKE_ACTIVE.load(Ordering::Acquire);
+        STYLUS_IN_CONTACT.store(in_contact, Ordering::Release);
+    }
 
     pub fn attach_engine_rings(
         wintab_tx: ink_engine::TabletRingProducer,
@@ -2106,12 +2343,16 @@ mod win_impl {
             ink_eng.hit_test = Some(hit_test);
             ink_eng.native_stroke_owned = false;
             ink_eng.win32_stroke_active = false;
+            ink_eng.win32_stroke_last_ms = 0.0;
             ink_eng.was_hovering_canvas = false;
             ink_eng.webview_cadence.reset();
             ink_eng.webview_last_ts_ms = 0.0;
             ink_eng.webview_last_dom_ts_ms = 0.0;
             ink_eng.webview_last_contact_phys = None;
             ink_eng.webview_stroke_active = false;
+            ink_eng.webview_stroke_last_ms = 0.0;
+            LAST_WEBVIEW_CONTACT_MS_BITS.store(0, Ordering::Relaxed);
+            sync_stylus_contact_locked(&ink_eng);
         }
         WINTAB_RING_PENDING.store(true, Ordering::Release);
         ENGINE_ATTACHED.store(true, Ordering::Release);
@@ -2132,50 +2373,130 @@ mod win_impl {
             ink_eng.hit_test = None;
             ink_eng.native_stroke_owned = false;
             ink_eng.win32_stroke_active = false;
+            ink_eng.win32_stroke_last_ms = 0.0;
             ink_eng.was_hovering_canvas = false;
             ink_eng.webview_cadence.reset();
             ink_eng.webview_last_ts_ms = 0.0;
             ink_eng.webview_last_dom_ts_ms = 0.0;
             ink_eng.webview_last_contact_phys = None;
             ink_eng.webview_stroke_active = false;
+            ink_eng.webview_stroke_last_ms = 0.0;
+            LAST_WEBVIEW_CONTACT_MS_BITS.store(0, Ordering::Relaxed);
+            sync_stylus_contact_locked(&ink_eng);
         }
     }
 
     /// Accepts WebView2 DOM `PointerEvent` pen samples as a live fallback into the DX12
-    /// `ink-engine` SPSC ring ONLY when neither WinTab nor same-process Win32 `WM_POINTER*`
-    /// is actively delivering on-canvas pen packets. Returns `true` if accepted, `false` if a
-    /// native hardware tablet pipeline already owns stylus delivery.
+    /// `ink-engine` SPSC ring whenever neither WinTab nor same-process Win32 `WM_POINTER*`
+    /// is actively delivering live packets. Also seamlessly rescues strokes when WinTab stalls
+    /// mid-stroke or cross-process `Chrome_RenderWidgetHostHWND` captures `WM_POINTERUPDATE`
+    /// after `main_hwnd` saw `WM_POINTERDOWN`.
     pub fn push_webview_pen_samples(samples: &[WebviewPenSample]) -> bool {
         if !ENGINE_ATTACHED.load(Ordering::Acquire) {
-            return false;
-        }
-        let now_ms = qpc_now_ms();
-        if WINTAB_RUNNING.load(Ordering::Relaxed) {
-            let wt_prox = WINTAB_IN_PROXIMITY.load(Ordering::Acquire);
-            let last_wt_bits = LAST_WINTAB_PACKET_MS_BITS.load(Ordering::Relaxed);
-            let wt_recent =
-                last_wt_bits != 0 && (now_ms - f64::from_bits(last_wt_bits)) < 2500.0;
-            if wt_prox || wt_recent {
-                return false;
-            }
-        }
-        let last_win32_ink_bits = LAST_WIN32_INK_PACKET_MS_BITS.load(Ordering::Relaxed);
-        if last_win32_ink_bits != 0 && (now_ms - f64::from_bits(last_win32_ink_bits)) < 1000.0 {
             return false;
         }
         if samples.is_empty() {
             return true;
         }
 
+        let now_ms = qpc_now_ms();
+        let has_down = samples.iter().any(|s| s.phase == 1);
+        let has_move = samples.iter().any(|s| s.phase == 2);
+        let has_contact = has_down || has_move;
+        let has_up = samples.iter().any(|s| s.phase == 3);
+        let is_hover_or_leave_only =
+            !has_contact && !has_up && samples.iter().all(|s| s.phase == 0 || s.phase == 4);
+
+        let wt_running = WINTAB_RUNNING.load(Ordering::Relaxed);
+        let wt_stroke_active = WINTAB_STROKE_ACTIVE.load(Ordering::Acquire);
+        let last_wt_pkt_ms = load_ts_ms(&LAST_WINTAB_PACKET_MS_BITS);
+        let last_wt_contact_ms = load_ts_ms(&LAST_WINTAB_CONTACT_MS_BITS);
+        let last_win32_contact_ms = load_ts_ms(&LAST_WIN32_INK_PACKET_MS_BITS);
+
         let mod_bits = unsafe { query_modifier_bits() };
-        let dom_ts: Vec<f64> = samples.iter().map(|s| s.timestamp_ms).collect();
 
         let mut eng_guard = WININK_ENGINE_SHARED.lock();
         let eng = &mut *eng_guard;
-        if eng.tx.is_none() || eng.win32_stroke_active {
+        if eng.tx.is_none() {
             return false;
         }
 
+        let win32_ref_ms = if eng.win32_stroke_last_ms > 0.0 {
+            eng.win32_stroke_last_ms.max(last_win32_contact_ms)
+        } else {
+            last_win32_contact_ms
+        };
+
+        let decision = evaluate_webview_pen_arbitration(WebviewArbitrationInput {
+            now_ms,
+            has_down,
+            has_move,
+            has_up,
+            is_hover_or_leave_only,
+            wt_running,
+            wt_stroke_active,
+            last_wt_pkt_ms,
+            last_wt_contact_ms,
+            win32_stroke_active: eng.win32_stroke_active,
+            win32_contact_ref_ms: win32_ref_ms,
+            webview_stroke_active: eng.webview_stroke_active,
+            webview_stroke_last_ms: eng.webview_stroke_last_ms,
+            native_stroke_owned: eng.native_stroke_owned,
+        });
+
+        let mut promote_first_move_to_down = match decision {
+            WebviewArbitrationDecision::Reject => return false,
+            WebviewArbitrationDecision::YieldOrphanedAndReject => {
+                let anchor = eng.webview_last_contact_phys.take().unwrap_or((0.0, 0.0));
+                if let Some(tx) = eng.tx.as_mut() {
+                    tx.push(ink_engine::NativeInputSample {
+                        phys_x: anchor.0,
+                        phys_y: anchor.1,
+                        pressure: 0.0,
+                        tilt_x: 0.0,
+                        tilt_y: 0.0,
+                        twist: 0.0,
+                        timestamp_ms: now_ms,
+                        buttons: 0,
+                        phase: 3,
+                        backend: 2,
+                    });
+                }
+                eng.webview_stroke_active = false;
+                eng.webview_stroke_last_ms = 0.0;
+                eng.native_stroke_owned = false;
+                LAST_WEBVIEW_CONTACT_MS_BITS.store(0, Ordering::Relaxed);
+                sync_stylus_contact_locked(eng);
+                return false;
+            }
+            WebviewArbitrationDecision::Accept {
+                release_stalled_wintab,
+                clear_stale_win32,
+                promote_first_move_to_down,
+            } => {
+                if release_stalled_wintab {
+                    WINTAB_STROKE_ACTIVE.store(false, Ordering::Release);
+                    WINTAB_IN_PROXIMITY.store(false, Ordering::Release);
+                    LAST_WINTAB_CONTACT_MS_BITS.store(0, Ordering::Relaxed);
+                    WINTAB_FORCE_RELEASE_REQUESTED.store(true, Ordering::Release);
+                }
+                if clear_stale_win32 {
+                    eng.win32_stroke_active = false;
+                    eng.win32_stroke_last_ms = 0.0;
+                    if is_hover_or_leave_only {
+                        eng.native_stroke_owned = false;
+                    }
+                    LAST_WIN32_INK_PACKET_MS_BITS.store(0, Ordering::Relaxed);
+                    if let Ok(mut dedup) = INK_DEDUP.try_lock() {
+                        let _ = dedup.force_end_all_active();
+                    }
+                    sync_stylus_contact_locked(eng);
+                }
+                promote_first_move_to_down
+            }
+        };
+
+        let dom_ts: Vec<f64> = samples.iter().map(|s| s.timestamp_ms).collect();
         let last_qpc = eng.webview_last_ts_ms;
         let last_dom = eng.webview_last_dom_ts_ms;
         let timestamps = assign_webview_burst_timestamps(
@@ -2199,7 +2520,11 @@ mod win_impl {
             if !s.phys_x.is_finite() || !s.phys_y.is_finite() {
                 continue;
             }
-            let phase = s.phase.min(4);
+            let mut phase = s.phase.min(4);
+            if phase == 2 && promote_first_move_to_down {
+                phase = 1;
+                promote_first_move_to_down = false;
+            }
             let (emit_x, emit_y) = if phase == 1 || phase == 2 {
                 (s.phys_x, s.phys_y)
             } else if phase == 3 {
@@ -2262,10 +2587,14 @@ mod win_impl {
             if owned && (phase == 1 || phase == 2) {
                 eng.webview_last_contact_phys = Some((emit_x, emit_y));
                 eng.webview_stroke_active = true;
+                eng.webview_stroke_last_ms = now_ms;
+                LAST_WEBVIEW_CONTACT_MS_BITS.store(now_ms.to_bits(), Ordering::Relaxed);
             } else if !eng.native_stroke_owned || phase == 3 || phase == 4 {
                 eng.webview_stroke_active = false;
                 if phase == 3 || phase == 4 {
+                    eng.webview_stroke_last_ms = 0.0;
                     eng.webview_last_contact_phys = None;
+                    LAST_WEBVIEW_CONTACT_MS_BITS.store(0, Ordering::Relaxed);
                 }
             }
             if let Some(filtered) = ring_opt {
@@ -2280,7 +2609,7 @@ mod win_impl {
             } else {
                 LAST_STYLUS_ACTIVITY_MS_BITS.store(now_ms.to_bits(), Ordering::Relaxed);
             }
-            STYLUS_IN_CONTACT.store(eng.webview_stroke_active, Ordering::Release);
+            sync_stylus_contact_locked(eng);
         }
 
         if !batch.is_empty() {
@@ -2366,6 +2695,67 @@ mod win_impl {
     pub fn is_native_win32_ink_active_recently() -> bool {
         let bits = LAST_WIN32_INK_PACKET_MS_BITS.load(Ordering::Relaxed);
         bits != 0 && (qpc_now_ms() - f64::from_bits(bits)) < 100.0
+    }
+
+    /// Lock-free / non-blocking stale-contact recovery invoked from `WH_MOUSE_LL` ONLY when the
+    /// cursor is actively moving with NO primary button pressed (`!is_primary_mouse_button_down()`)
+    /// and NO stylus backend has delivered a packet for `>= STALE_STYLUS_CONTACT_RELEASE_MS`
+    /// (500 ms). Releases any orphaned `STYLUS_IN_CONTACT` / active stroke left by a missed pen-up
+    /// or stalled tablet driver so cursor hover & mouse drawing never wedge permanently.
+    pub fn try_release_stale_stylus_contact_nonblocking() -> bool {
+        if !STYLUS_IN_CONTACT.load(Ordering::Acquire) {
+            return false;
+        }
+        let now_ms = qpc_now_ms();
+        let last_act = last_stylus_activity_ms();
+        if last_act > 0.0 && (now_ms - last_act) < STALE_STYLUS_CONTACT_RELEASE_MS {
+            return false;
+        }
+
+        if WINTAB_STROKE_ACTIVE.swap(false, Ordering::AcqRel) {
+            WINTAB_IN_PROXIMITY.store(false, Ordering::Release);
+            WINTAB_FORCE_RELEASE_REQUESTED.store(true, Ordering::Release);
+            let wt_hwnd = WINTAB_MSG_HWND.load(Ordering::Acquire);
+            if wt_hwnd != 0 {
+                unsafe {
+                    PostMessageW(wt_hwnd as HWND, WM_APP_WINTAB_RELEASE_STALE, 0, 0);
+                }
+            }
+        }
+
+        if let Some(mut eng_guard) = WININK_ENGINE_SHARED.try_lock() {
+            let eng = &mut *eng_guard;
+            if eng.win32_stroke_active || eng.webview_stroke_active || eng.native_stroke_owned {
+                let anchor = eng.webview_last_contact_phys.take().unwrap_or((0.0, 0.0));
+                if let Some(tx) = eng.tx.as_mut() {
+                    tx.push(ink_engine::NativeInputSample {
+                        phys_x: anchor.0,
+                        phys_y: anchor.1,
+                        pressure: 0.0,
+                        tilt_x: 0.0,
+                        tilt_y: 0.0,
+                        twist: 0.0,
+                        timestamp_ms: now_ms,
+                        buttons: 0,
+                        phase: 3,
+                        backend: 2,
+                    });
+                }
+                eng.native_stroke_owned = false;
+                eng.win32_stroke_active = false;
+                eng.win32_stroke_last_ms = 0.0;
+                eng.webview_stroke_active = false;
+                eng.webview_stroke_last_ms = 0.0;
+                LAST_WIN32_INK_PACKET_MS_BITS.store(0, Ordering::Relaxed);
+                LAST_WEBVIEW_CONTACT_MS_BITS.store(0, Ordering::Relaxed);
+                WEBVIEW_STROKE_ACTIVE_ATOMIC.store(false, Ordering::Release);
+            }
+        }
+        if let Ok(mut dedup) = INK_DEDUP.try_lock() {
+            let _ = dedup.force_end_all_active();
+        }
+        STYLUS_IN_CONTACT.store(false, Ordering::Release);
+        true
     }
 
     /// Notifies both Windows Ink (`GetPointerDeviceRects` cache) and WinTab (virtual screen
@@ -2499,9 +2889,14 @@ mod win_impl {
                     let owned = eng.native_stroke_owned || eng.webview_stroke_active;
                     eng.native_stroke_owned = false;
                     eng.win32_stroke_active = false;
+                    eng.win32_stroke_last_ms = 0.0;
                     eng.was_hovering_canvas = false;
                     eng.webview_stroke_active = false;
+                    eng.webview_stroke_last_ms = 0.0;
                     eng.webview_last_contact_phys = None;
+                    LAST_WIN32_INK_PACKET_MS_BITS.store(0, Ordering::Relaxed);
+                    LAST_WEBVIEW_CONTACT_MS_BITS.store(0, Ordering::Relaxed);
+                    WEBVIEW_STROKE_ACTIVE_ATOMIC.store(false, Ordering::Release);
                     (owned, anchor)
                 };
                 if forced_end.is_some() && !was_native {
@@ -2532,16 +2927,54 @@ mod win_impl {
             };
 
             if let Some(raw_phase_code) = phase {
-                // In "auto" dual-hook mode, defer to WinTab whenever WinTab is actively delivering packets
-                // or the stylus is in WinTab proximity (3s window avoids stroke-start collisions on brief pauses).
+                // In "auto" dual-hook mode, defer to WinTab ONLY when WinTab has proven live
+                // packet delivery (never solely on a bare/stuck `WINTAB_IN_PROXIMITY` flag, and
+                // never letting hover-only WinTab packets lock out Windows Ink contact strokes!).
                 if WINTAB_RUNNING.load(Ordering::Relaxed) {
-                    let wt_prox = WINTAB_IN_PROXIMITY.load(Ordering::Acquire);
-                    let last_wt_bits = LAST_WINTAB_PACKET_MS_BITS.load(Ordering::Relaxed);
-                    let wt_recent = last_wt_bits != 0
-                        && (qpc_now_ms() - f64::from_bits(last_wt_bits)) < 3000.0;
-                    if wt_prox || wt_recent {
-                        if let Ok(mut dedup) = INK_DEDUP.try_lock() {
-                            let _ = dedup.force_end_all_active();
+                    let now_check = qpc_now_ms();
+                    let last_wt_pkt_ms = load_ts_ms(&LAST_WINTAB_PACKET_MS_BITS);
+                    let wt_owns = if raw_phase_code == 0 || raw_phase_code == 4 {
+                        wintab_owns_hover(true, last_wt_pkt_ms, now_check)
+                    } else {
+                        let wt_stroke_active = WINTAB_STROKE_ACTIVE.load(Ordering::Acquire);
+                        let last_wt_contact_ms = load_ts_ms(&LAST_WINTAB_CONTACT_MS_BITS);
+                        wintab_owns_contact(
+                            true,
+                            wt_stroke_active,
+                            last_wt_contact_ms,
+                            last_wt_pkt_ms,
+                            now_check,
+                        )
+                    };
+                    if wt_owns {
+                        let forced_end = INK_DEDUP
+                            .try_lock()
+                            .ok()
+                            .and_then(|mut dedup| dedup.force_end_all_active_with_anchor());
+                        if let Some(mut eng_guard) = WININK_ENGINE_SHARED.try_lock() {
+                            let eng = &mut *eng_guard;
+                            if eng.win32_stroke_active {
+                                let anchor = forced_end.flatten().unwrap_or((0.0, 0.0));
+                                if let Some(tx) = eng.tx.as_mut() {
+                                    tx.push(ink_engine::NativeInputSample {
+                                        phys_x: anchor.0,
+                                        phys_y: anchor.1,
+                                        pressure: 0.0,
+                                        tilt_x: 0.0,
+                                        tilt_y: 0.0,
+                                        twist: 0.0,
+                                        timestamp_ms: now_check,
+                                        buttons: 0,
+                                        phase: 3,
+                                        backend: 2,
+                                    });
+                                }
+                                eng.win32_stroke_active = false;
+                                eng.win32_stroke_last_ms = 0.0;
+                                eng.native_stroke_owned = false;
+                                LAST_WIN32_INK_PACKET_MS_BITS.store(0, Ordering::Relaxed);
+                                sync_stylus_contact_locked(eng);
+                            }
                         }
                         return;
                     }
@@ -2596,10 +3029,6 @@ mod win_impl {
 
                                 LAST_STYLUS_ACTIVITY_MS_BITS
                                     .store(ts_now.to_bits(), Ordering::Relaxed);
-                                STYLUS_IN_CONTACT.store(
-                                    phase_code == 1 || phase_code == 2,
-                                    Ordering::Release,
-                                );
 
                                 // Fallback span when hardware PerformanceCount is unavailable
                                 let cadence_step = dedup
@@ -2819,11 +3248,27 @@ mod win_impl {
                                 {
                                     let mut eng_guard = WININK_ENGINE_SHARED.lock();
                                     let eng = &mut *eng_guard;
-                                    if eng.webview_stroke_active {
-                                        // Never inject Win32 WM_POINTER samples into an active
-                                        // WebView2 pen-bridge stroke sharing the backend=2 ring.
+                                    // Never inject Win32 WM_POINTER samples into a live WebView2
+                                    // pen-bridge stroke sharing the backend=2 ring. Only supersede
+                                    // if the prior WebView2 stroke went stale (>= 350 ms) and Win32
+                                    // received a fresh pen-down (`phase_code == 1`).
+                                    let webview_live = eng.webview_stroke_active
+                                        && (webview_owns_active_stroke(
+                                            true,
+                                            eng.webview_stroke_last_ms,
+                                            ts_now,
+                                        ) || phase_code != 1);
+                                    if webview_live {
                                         scratch.ring_samples.clear();
                                     } else {
+                                        if eng.webview_stroke_active {
+                                            eng.webview_stroke_active = false;
+                                            eng.webview_stroke_last_ms = 0.0;
+                                            eng.webview_last_contact_phys = None;
+                                            LAST_WEBVIEW_CONTACT_MS_BITS.store(0, Ordering::Relaxed);
+                                            WEBVIEW_STROKE_ACTIVE_ATOMIC
+                                                .store(false, Ordering::Release);
+                                        }
                                         let has_engine = eng.tx.is_some();
                                         let mut write_idx = 0usize;
                                         for i in 0..scratch.ring_samples.len() {
@@ -2848,6 +3293,7 @@ mod win_impl {
                                                 if owned_by_engine
                                                     && (filtered.phase == 1 || filtered.phase == 2)
                                                 {
+                                                    eng.win32_stroke_last_ms = ts_now;
                                                     LAST_WIN32_INK_PACKET_MS_BITS
                                                         .store(ts_now.to_bits(), Ordering::Relaxed);
                                                 }
@@ -2873,6 +3319,10 @@ mod win_impl {
                                                 });
                                             }
                                         }
+                                        if !eng.win32_stroke_active {
+                                            eng.win32_stroke_last_ms = 0.0;
+                                        }
+                                        sync_stylus_contact_locked(eng);
                                         scratch.ring_samples.truncate(write_idx);
                                         if !scratch.ring_samples.is_empty() {
                                             if let Some(tx) = eng.tx.as_mut() {
@@ -2972,13 +3422,17 @@ mod win_impl {
             dedup.reset();
         }
         LAST_WIN32_INK_PACKET_MS_BITS.store(0, Ordering::Relaxed);
+        LAST_WEBVIEW_CONTACT_MS_BITS.store(0, Ordering::Relaxed);
         {
             let mut ink_eng = WININK_ENGINE_SHARED.lock();
             ink_eng.native_stroke_owned = false;
             ink_eng.win32_stroke_active = false;
+            ink_eng.win32_stroke_last_ms = 0.0;
             ink_eng.was_hovering_canvas = false;
             ink_eng.webview_stroke_active = false;
+            ink_eng.webview_stroke_last_ms = 0.0;
             ink_eng.webview_last_contact_phys = None;
+            sync_stylus_contact_locked(&ink_eng);
         }
     }
 
@@ -3138,7 +3592,79 @@ mod win_impl {
                     if let Some(overlap) = rt.lib.wt_overlap {
                         overlap(rt.hctx, 1);
                     }
+                    // Drain any stale packets that accumulated in the driver queue while
+                    // unfocused (full 128-packet queues stall WT_PACKET delivery on many OEM
+                    // drivers after Alt-Tab back into Ink Studio).
+                    const DRAIN_BATCH: usize = 64;
+                    let stride = rt.pkt_layout.stride;
+                    let needed_words = (stride * DRAIN_BATCH).div_ceil(std::mem::size_of::<u64>());
+                    if rt.scratch_raw_words.len() < needed_words {
+                        rt.scratch_raw_words.resize(needed_words, 0);
+                    }
+                    for _ in 0..4 {
+                        let n = (rt.lib.wt_packets_get)(
+                            rt.hctx,
+                            DRAIN_BATCH as i32,
+                            rt.scratch_raw_words.as_mut_ptr() as *mut c_void,
+                        );
+                        if n < DRAIN_BATCH as i32 {
+                            break;
+                        }
+                    }
+                    if rt.lift_timer_armed {
+                        KillTimer(hwnd, WINTAB_LIFT_TIMER_ID);
+                        rt.lift_timer_armed = false;
+                    }
+                    rt.contact.reset();
+                    rt.native_stroke_owned = false;
+                    rt.has_contact_pos = false;
+                    WINTAB_STROKE_ACTIVE.store(false, Ordering::Release);
+                    WINTAB_IN_PROXIMITY.store(false, Ordering::Release);
                     rt.was_foreground = true;
+                });
+            } else if msg == WM_APP_WINTAB_RELEASE_STALE {
+                WT_RT.with(|cell| {
+                    let mut borrow = cell.borrow_mut();
+                    let Some(rt) = borrow.as_mut() else { return };
+                    let now_ms = qpc_now_ms();
+                    let last_wt_contact = load_ts_ms(&LAST_WINTAB_CONTACT_MS_BITS);
+                    if rt.contact.was_down
+                        && (last_wt_contact == 0.0
+                            || (now_ms - last_wt_contact) >= STALE_STYLUS_CONTACT_RELEASE_MS)
+                    {
+                        if rt.lift_timer_armed {
+                            KillTimer(hwnd, WINTAB_LIFT_TIMER_ID);
+                            rt.lift_timer_armed = false;
+                        }
+                        rt.contact.reset();
+                        WINTAB_STROKE_ACTIVE.store(false, Ordering::Release);
+                        WINTAB_IN_PROXIMITY.store(false, Ordering::Release);
+                        let (ax, ay) = if rt.has_contact_pos {
+                            rt.has_contact_pos = false;
+                            rt.last_contact_phys
+                        } else {
+                            (0.0, 0.0)
+                        };
+                        let was_native = rt.native_stroke_owned;
+                        rt.native_stroke_owned = false;
+                        rt.was_hovering_canvas = false;
+                        if was_native {
+                            if let Some(tx) = rt.engine_tx.as_mut() {
+                                tx.push(ink_engine::NativeInputSample {
+                                    phys_x: ax,
+                                    phys_y: ay,
+                                    pressure: 0.0,
+                                    tilt_x: 0.0,
+                                    tilt_y: 0.0,
+                                    twist: 0.0,
+                                    timestamp_ms: now_ms,
+                                    buttons: 0,
+                                    phase: 3,
+                                    backend: 1,
+                                });
+                            }
+                        }
+                    }
                 });
             } else if msg == WM_APP_WINTAB_DISPLAY_CHANGE {
                 WT_RT.with(|cell| {
@@ -3193,7 +3719,11 @@ mod win_impl {
                             KillTimer(hwnd, WINTAB_LIFT_TIMER_ID);
                             rt.lift_timer_armed = false;
                         }
-                        STYLUS_IN_CONTACT.store(eff_tip_down, Ordering::Release);
+                        WINTAB_STROKE_ACTIVE.store(eff_tip_down, Ordering::Release);
+                        STYLUS_IN_CONTACT.store(
+                            eff_tip_down || WEBVIEW_STROKE_ACTIVE_ATOMIC.load(Ordering::Acquire),
+                            Ordering::Release,
+                        );
                         let (ax, ay) = if rt.has_contact_pos {
                             rt.has_contact_pos = false;
                             rt.last_contact_phys
@@ -3255,6 +3785,7 @@ mod win_impl {
                     }
                 });
             } else if msg == WM_APP_WINTAB_BLUR {
+                WINTAB_STROKE_ACTIVE.store(false, Ordering::Release);
                 STYLUS_IN_CONTACT.store(false, Ordering::Release);
                 WINTAB_IN_PROXIMITY.store(false, Ordering::Release);
                 WT_RT.with(|cell| {
@@ -3400,6 +3931,7 @@ mod win_impl {
                     // Drain driver queue above so it never stalls, but NEVER paint onto InkStudio
                     // when another application window has focus.
                     if !is_fg {
+                        WINTAB_STROKE_ACTIVE.store(false, Ordering::Release);
                         STYLUS_IN_CONTACT.store(false, Ordering::Release);
                         WINTAB_IN_PROXIMITY.store(false, Ordering::Release);
                         if rt.lift_timer_armed {
@@ -3454,6 +3986,52 @@ mod win_impl {
                     }
 
                     let ts_now = qpc_now_ms();
+                    if WINTAB_FORCE_RELEASE_REQUESTED.swap(false, Ordering::AcqRel) {
+                        if rt.lift_timer_armed {
+                            KillTimer(hwnd, WINTAB_LIFT_TIMER_ID);
+                            rt.lift_timer_armed = false;
+                        }
+                        rt.contact.reset();
+                        rt.native_stroke_owned = false;
+                        rt.has_contact_pos = false;
+                        WINTAB_STROKE_ACTIVE.store(false, Ordering::Release);
+                    }
+
+                    // If the WebView2 pen bridge already owns a live in-contact stroke (e.g.
+                    // rescued from a mid-stroke WinTab stall or cold-start race), keep draining
+                    // the WinTab queue above and record contact capability for the *next* stroke
+                    // WITHOUT injecting competing backend=1 packets or clobbering STYLUS_IN_CONTACT.
+                    if webview_owns_active_stroke(
+                        WEBVIEW_STROKE_ACTIVE_ATOMIC.load(Ordering::Acquire),
+                        load_ts_ms(&LAST_WEBVIEW_CONTACT_MS_BITS),
+                        ts_now,
+                    ) {
+                        LAST_WINTAB_PACKET_MS_BITS.store(ts_now.to_bits(), Ordering::Relaxed);
+                        let saw_contact = rt.scratch_pkts.iter().any(|pkt| {
+                            let oop = (pkt.pk_status & TPS_PROXIMITY) != 0;
+                            if oop {
+                                return false;
+                            }
+                            let tip_btn = rt.pkt_layout.off_buttons.is_some()
+                                && (rt.pkt_mode & PK_BUTTONS) == 0
+                                && (pkt.pk_buttons & 1) != 0;
+                            let has_p = rt.pkt_layout.off_normal_pressure.is_some()
+                                && pkt.pk_normal_pressure > rt.min_pressure;
+                            has_p || tip_btn
+                        });
+                        if saw_contact {
+                            LAST_WINTAB_CONTACT_MS_BITS.store(ts_now.to_bits(), Ordering::Relaxed);
+                        }
+                        if rt.lift_timer_armed {
+                            KillTimer(hwnd, WINTAB_LIFT_TIMER_ID);
+                            rt.lift_timer_armed = false;
+                        }
+                        rt.contact.reset();
+                        rt.native_stroke_owned = false;
+                        WINTAB_STROKE_ACTIVE.store(false, Ordering::Release);
+                        return;
+                    }
+
                     LAST_WINTAB_PACKET_MS_BITS.store(ts_now.to_bits(), Ordering::Relaxed);
                     LAST_STYLUS_ACTIVITY_MS_BITS.store(ts_now.to_bits(), Ordering::Relaxed);
 
@@ -3629,11 +4207,23 @@ mod win_impl {
                             // Single-packet zero-pressure debounce hold: keep stroke alive without
                             // feeding post-lift hover coordinates into the stroke.
                             WINTAB_IN_PROXIMITY.store(!out_of_proximity, Ordering::Release);
+                            WINTAB_STROKE_ACTIVE.store(true, Ordering::Release);
+                            LAST_WINTAB_CONTACT_MS_BITS.store(ts_now.to_bits(), Ordering::Relaxed);
                             STYLUS_IN_CONTACT.store(true, Ordering::Release);
                             continue;
                         };
                         WINTAB_IN_PROXIMITY.store(!out_of_proximity, Ordering::Release);
-                        STYLUS_IN_CONTACT.store(eff_tip_down, Ordering::Release);
+                        if phase == 1 || phase == 2 {
+                            LAST_WINTAB_CONTACT_MS_BITS.store(ts_now.to_bits(), Ordering::Relaxed);
+                            WINTAB_STROKE_ACTIVE.store(true, Ordering::Release);
+                            STYLUS_IN_CONTACT.store(true, Ordering::Release);
+                        } else {
+                            WINTAB_STROKE_ACTIVE.store(eff_tip_down, Ordering::Release);
+                            STYLUS_IN_CONTACT.store(
+                                eff_tip_down || WEBVIEW_STROKE_ACTIVE_ATOMIC.load(Ordering::Acquire),
+                                Ordering::Release,
+                            );
+                        }
 
                         // Record exact last in-contact coordinates and anchor pen-up (phase 3)
                         // there so post-lift hover recoil never injects a hook at stroke end.
@@ -3749,9 +4339,25 @@ mod win_impl {
                 });
             } else if msg == WT_PROXIMITY {
                 let entering = (lparam & 0xFFFF) != 0;
-                WINTAB_IN_PROXIMITY.store(entering, Ordering::Release);
-                if !entering {
-                    STYLUS_IN_CONTACT.store(false, Ordering::Release);
+                if entering {
+                    // Never mark WinTab in proximity while another app (e.g. Paint) is foreground.
+                    let is_fg = WT_RT.with(|cell| {
+                        cell.borrow().as_ref().is_some_and(|rt| {
+                            let fg = GetForegroundWindow();
+                            fg == rt.main_hwnd
+                                || (!fg.is_null() && GetAncestor(fg, GA_ROOT) == rt.main_hwnd)
+                        })
+                    });
+                    if is_fg {
+                        WINTAB_IN_PROXIMITY.store(true, Ordering::Release);
+                    }
+                } else {
+                    WINTAB_IN_PROXIMITY.store(false, Ordering::Release);
+                    WINTAB_STROKE_ACTIVE.store(false, Ordering::Release);
+                    STYLUS_IN_CONTACT.store(
+                        WEBVIEW_STROKE_ACTIVE_ATOMIC.load(Ordering::Acquire),
+                        Ordering::Release,
+                    );
                     let ts = qpc_now_ms();
                     let (was_native, was_down, anchor_css) = WT_RT.with(|cell| {
                         if let Some(rt) = cell.borrow_mut().as_mut() {
@@ -4160,7 +4766,11 @@ mod win_impl {
         uninstall_wintab_focus_hook();
         WINTAB_RUNNING.store(false, Ordering::SeqCst);
         WINTAB_MSG_HWND.store(0, Ordering::SeqCst);
+        WINTAB_STROKE_ACTIVE.store(false, Ordering::SeqCst);
+        WINTAB_IN_PROXIMITY.store(false, Ordering::SeqCst);
+        WINTAB_FORCE_RELEASE_REQUESTED.store(false, Ordering::SeqCst);
         LAST_WINTAB_PACKET_MS_BITS.store(0, Ordering::Relaxed);
+        LAST_WINTAB_CONTACT_MS_BITS.store(0, Ordering::Relaxed);
         let tid = WINTAB_THREAD_ID.load(Ordering::SeqCst);
         if tid != 0 {
             unsafe {
@@ -4262,6 +4872,9 @@ mod win_impl {
         uninstall_windows_ink_hooks();
         STYLUS_IN_CONTACT.store(false, Ordering::SeqCst);
         WINTAB_IN_PROXIMITY.store(false, Ordering::SeqCst);
+        WINTAB_STROKE_ACTIVE.store(false, Ordering::SeqCst);
+        WEBVIEW_STROKE_ACTIVE_ATOMIC.store(false, Ordering::SeqCst);
+        LAST_WEBVIEW_CONTACT_MS_BITS.store(0, Ordering::Relaxed);
         HAS_JS_SINK.store(false, Ordering::SeqCst);
         if let Ok(mut sink) = ACTIVE_SINK.lock() {
             *sink = None;
@@ -4572,6 +5185,11 @@ pub fn is_stylus_recently_active(window_ms: f64) -> bool {
 #[cfg(target_os = "windows")]
 pub fn is_native_win32_ink_active_recently() -> bool {
     win_impl::is_native_win32_ink_active_recently()
+}
+
+#[cfg(target_os = "windows")]
+pub fn try_release_stale_stylus_contact_nonblocking() -> bool {
+    win_impl::try_release_stale_stylus_contact_nonblocking()
 }
 
 #[cfg(target_os = "windows")]
@@ -5645,5 +6263,191 @@ mod tests {
         assert!(sm.process_message(hwnd, hwnd, 20, 2, 301, true).is_none());
         let d6 = sm.process_message(hwnd, hwnd, 30, 3, 302, false).unwrap();
         assert_eq!(d6.emit_phase, 3);
+    }
+
+    #[test]
+    fn test_wintab_and_win32_liveness_arbitration_never_freezes_pen_on_proximity_or_stall() {
+        let now = 10_000.0;
+
+        // 1. Bare WinTab running with ZERO packets (e.g. stuck WT_PROXIMITY in Windows Ink mode):
+        //    must NEVER lock out hover or contact strokes.
+        assert!(!wintab_owns_hover(true, 0.0, now));
+        assert!(!wintab_owns_contact(true, false, 0.0, 0.0, now));
+        assert!(!wintab_owns_contact(true, true, 0.0, 0.0, now));
+
+        // 2. Hover-only WinTab stream (driver routes contact via Windows Ink, never reports pressure
+        //    over WinTab): owns hover, but MUST NOT block Windows Ink / WebView2 contact strokes!
+        assert!(wintab_owns_hover(true, now - 8.0, now));
+        assert!(!wintab_owns_contact(true, false, 0.0, now - 8.0, now));
+
+        // 3. Healthy live WinTab contact stroke owns contact (prevents duplicate strokes).
+        assert!(wintab_owns_contact(true, true, now - 12.0, now - 12.0, now));
+
+        // 4. Back-to-back healthy WinTab stroke right after a recent WinTab contact while hover
+        //    packets are actively streaming (< 200ms) still defers cleanly to WinTab.
+        assert!(wintab_owns_contact(
+            true,
+            false,
+            now - 400.0,
+            now - 10.0,
+            now
+        ));
+
+        // 5. Mid-stroke WinTab stall (active stroke went silent >= 220ms): MUST release ownership
+        //    immediately so WebView2 / Windows Ink rescues the brush instead of freezing!
+        assert!(!wintab_owns_contact(
+            true,
+            true,
+            now - (WINTAB_ACTIVE_CONTACT_LIVENESS_MS + 10.0),
+            now - (WINTAB_ACTIVE_CONTACT_LIVENESS_MS + 10.0),
+            now
+        ));
+
+        // 6. Cross-process Win32 capture split (`WM_POINTERDOWN` hit main_hwnd, then WebView2
+        //    captured drag/up): active Win32 owns for < 200ms, then releases so WebView2 rescues!
+        assert!(win32_ink_owns_contact(true, now - 16.0, now));
+        assert!(!win32_ink_owns_contact(
+            true,
+            now - (WIN32_INK_ACTIVE_CONTACT_LIVENESS_MS + 10.0),
+            now
+        ));
+        // Post-lift grace prevents delayed async IPC replays (< 150ms) without blocking next stroke.
+        assert!(win32_ink_owns_contact(false, now - 50.0, now));
+        assert!(!win32_ink_owns_contact(
+            false,
+            now - (WIN32_INK_POST_LIFT_GRACE_MS + 10.0),
+            now
+        ));
+
+        // 7. Live WebView2 stroke ownership tracks freshness without falsely expiring immediately.
+        assert!(webview_owns_active_stroke(true, now - 100.0, now));
+        assert!(!webview_owns_active_stroke(
+            true,
+            now - (WEBVIEW_STROKE_LIVENESS_MS + 10.0),
+            now
+        ));
+    }
+
+    #[test]
+    fn test_webview_pen_arbitration_rescues_stalled_backends_and_never_wedges_mid_stroke() {
+        let now = 20_000.0;
+        let base = WebviewArbitrationInput {
+            now_ms: now,
+            has_down: false,
+            has_move: false,
+            has_up: false,
+            is_hover_or_leave_only: false,
+            wt_running: true,
+            wt_stroke_active: false,
+            last_wt_pkt_ms: 0.0,
+            last_wt_contact_ms: 0.0,
+            win32_stroke_active: false,
+            win32_contact_ref_ms: 0.0,
+            webview_stroke_active: false,
+            webview_stroke_last_ms: 0.0,
+            native_stroke_owned: false,
+        };
+
+        // 1. Active WebView2 stroke MUST NEVER be rejected mid-stroke even if WinTab suddenly
+        //    reports contact or hover packets (prevents wedging webview_stroke_active & STYLUS_IN_CONTACT).
+        assert_eq!(
+            evaluate_webview_pen_arbitration(WebviewArbitrationInput {
+                has_move: true,
+                wt_stroke_active: true,
+                last_wt_pkt_ms: now - 4.0,
+                last_wt_contact_ms: now - 4.0,
+                webview_stroke_active: true,
+                webview_stroke_last_ms: now - 8.0,
+                native_stroke_owned: true,
+                ..base
+            }),
+            WebviewArbitrationDecision::Accept {
+                release_stalled_wintab: false,
+                clear_stale_win32: false,
+                promote_first_move_to_down: false,
+            }
+        );
+
+        // 2. Pen-up (phase 3) for an active WebView2 stroke ALWAYS commits cleanly.
+        assert_eq!(
+            evaluate_webview_pen_arbitration(WebviewArbitrationInput {
+                has_up: true,
+                wt_stroke_active: true,
+                last_wt_pkt_ms: now - 4.0,
+                last_wt_contact_ms: now - 4.0,
+                webview_stroke_active: true,
+                webview_stroke_last_ms: now - 8.0,
+                native_stroke_owned: true,
+                ..base
+            }),
+            WebviewArbitrationDecision::Accept {
+                release_stalled_wintab: false,
+                clear_stale_win32: false,
+                promote_first_move_to_down: false,
+            }
+        );
+
+        // 3. Stalled WinTab mid-stroke (`wt_stroke_active = true`, silent 300ms): WebView2 phase=2
+        //    probe rescues it, clears stalled WinTab, and promotes first move to phase=1!
+        assert_eq!(
+            evaluate_webview_pen_arbitration(WebviewArbitrationInput {
+                has_move: true,
+                wt_stroke_active: true,
+                last_wt_pkt_ms: now - 300.0,
+                last_wt_contact_ms: now - 300.0,
+                native_stroke_owned: false,
+                ..base
+            }),
+            WebviewArbitrationDecision::Accept {
+                release_stalled_wintab: true,
+                clear_stale_win32: false,
+                promote_first_move_to_down: true,
+            }
+        );
+
+        // 4. Cross-process Win32 capture split (`win32_stroke_active = true`, `native_stroke_owned = true`,
+        //    silent 250ms): WebView2 phase=2 rescues seamlessly on the same backend=2 ring without
+        //    re-promoting to phase=1 (zero stroke split!).
+        assert_eq!(
+            evaluate_webview_pen_arbitration(WebviewArbitrationInput {
+                has_move: true,
+                win32_stroke_active: true,
+                win32_contact_ref_ms: now - 250.0,
+                native_stroke_owned: true,
+                ..base
+            }),
+            WebviewArbitrationDecision::Accept {
+                release_stalled_wintab: false,
+                clear_stale_win32: true,
+                promote_first_move_to_down: false,
+            }
+        );
+
+        // 5. Healthy live WinTab stroke rejects competing WebView2 phase=1 / phase=2 (no double stroke).
+        assert_eq!(
+            evaluate_webview_pen_arbitration(WebviewArbitrationInput {
+                has_down: true,
+                wt_stroke_active: true,
+                last_wt_pkt_ms: now - 4.0,
+                last_wt_contact_ms: now - 4.0,
+                ..base
+            }),
+            WebviewArbitrationDecision::Reject
+        );
+
+        // 6. Orphaned stale WebView2 stroke + brand-new phase=1 while WinTab is live yields cleanly.
+        assert_eq!(
+            evaluate_webview_pen_arbitration(WebviewArbitrationInput {
+                has_down: true,
+                wt_stroke_active: true,
+                last_wt_pkt_ms: now - 4.0,
+                last_wt_contact_ms: now - 4.0,
+                webview_stroke_active: true,
+                webview_stroke_last_ms: now - 500.0,
+                native_stroke_owned: true,
+                ..base
+            }),
+            WebviewArbitrationDecision::YieldOrphanedAndReject
+        );
     }
 }
