@@ -38,6 +38,16 @@ pub struct NativePickSavePathResult {
     pub filter_index: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NativePickOpenPathResult {
+    pub canceled: bool,
+    pub file_name: Option<String>,
+    pub path: Option<String>,
+    pub directory: Option<String>,
+    pub extension: Option<String>,
+}
+
 /// Sanitizes a suggested filename (strips directory separators and filesystem-illegal chars,
 /// while preserving Unicode characters, spaces, dots in version numbers, etc.).
 pub fn sanitize_suggested_filename(raw: &str) -> String {
@@ -339,7 +349,8 @@ fn validate_existing_dir(raw: Option<&str>) -> Option<PathBuf> {
     if candidate.is_empty() || candidate.contains('\0') {
         return None;
     }
-    let p = PathBuf::from(candidate);
+    let normalized = crate::file_open::normalize_display_path(Path::new(candidate));
+    let p = PathBuf::from(&normalized);
     if p.is_dir() {
         Some(p)
     } else {
@@ -353,8 +364,10 @@ mod win_save_dialog {
     use std::ffi::c_void;
 
     const OFN_OVERWRITEPROMPT: u32 = 0x0000_0002;
+    const OFN_HIDEREADONLY: u32 = 0x0000_0004;
     const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
     const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+    const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
     const OFN_EXPLORER: u32 = 0x0008_0000;
 
     #[repr(C)]
@@ -386,8 +399,111 @@ mod win_save_dialog {
 
     #[link(name = "comdlg32")]
     extern "system" {
+        fn GetOpenFileNameW(lpofn: *mut OpenFileNameW) -> i32;
         fn GetSaveFileNameW(lpofn: *mut OpenFileNameW) -> i32;
         fn CommDlgExtendedError() -> u32;
+    }
+
+    pub fn prompt_pick_open_path(
+        hwnd_raw: isize,
+        filters: &[SaveFilterSpec],
+        default_filter_index: usize,
+        title: Option<&str>,
+        initial_dir: Option<&Path>,
+    ) -> Result<NativePickOpenPathResult, String> {
+        let filter_wide = build_win32_multi_filter_utf16(filters);
+        let title_wide = title
+            .map(|t| t.trim())
+            .filter(|t| !t.is_empty())
+            .map(to_utf16_null);
+        let initial_dir_wide = initial_dir.map(|d| to_utf16_null(&d.to_string_lossy()));
+
+        let clamped_idx = if filters.is_empty() {
+            0
+        } else {
+            default_filter_index.min(filters.len() - 1)
+        };
+
+        let mut file_buf: Vec<u16> = vec![0u16; 4096];
+
+        let mut ofn = OpenFileNameW {
+            l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+            hwnd_owner: hwnd_raw as *mut c_void,
+            h_instance: std::ptr::null_mut(),
+            lpstr_filter: filter_wide.as_ptr(),
+            lpstr_custom_filter: std::ptr::null_mut(),
+            n_max_cust_filter: 0,
+            n_filter_index: (clamped_idx as u32) + 1,
+            lpstr_file: file_buf.as_mut_ptr(),
+            n_max_file: file_buf.len() as u32,
+            lpstr_file_title: std::ptr::null_mut(),
+            n_max_file_title: 0,
+            lpstr_initial_dir: initial_dir_wide
+                .as_ref()
+                .map(|v| v.as_ptr())
+                .unwrap_or(std::ptr::null()),
+            lpstr_title: title_wide
+                .as_ref()
+                .map(|v| v.as_ptr())
+                .unwrap_or(std::ptr::null()),
+            flags: OFN_FILEMUSTEXIST
+                | OFN_PATHMUSTEXIST
+                | OFN_NOCHANGEDIR
+                | OFN_EXPLORER
+                | OFN_HIDEREADONLY,
+            n_file_offset: 0,
+            n_file_extension: 0,
+            lpstr_def_ext: std::ptr::null(),
+            l_cust_data: 0,
+            lpfn_hook: std::ptr::null(),
+            lp_template_name: std::ptr::null(),
+            pv_reserved: std::ptr::null_mut(),
+            dw_reserved: 0,
+            flags_ex: 0,
+        };
+
+        let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+        if ok == 0 {
+            let err_code = unsafe { CommDlgExtendedError() };
+            if err_code == 0 {
+                return Ok(NativePickOpenPathResult {
+                    canceled: true,
+                    file_name: None,
+                    path: None,
+                    directory: None,
+                    extension: None,
+                });
+            }
+            return Err(format!("Native Open dialog failed (code 0x{:X})", err_code));
+        }
+
+        let nul_pos = file_buf
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(file_buf.len());
+        let raw_chosen_str = String::from_utf16_lossy(&file_buf[..nul_pos]);
+        let chosen_path = PathBuf::from(&raw_chosen_str);
+        let chosen_str = crate::file_open::normalize_display_path(&chosen_path);
+        let display_path = Path::new(&chosen_str);
+        let file_name = display_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_string());
+        let directory = display_path
+            .parent()
+            .map(|p| p.to_string_lossy().to_string());
+        let extension = display_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| format!(".{}", e.to_ascii_lowercase()));
+
+        Ok(NativePickOpenPathResult {
+            canceled: false,
+            file_name,
+            path: Some(chosen_str),
+            directory,
+            extension,
+        })
     }
 
     pub fn prompt_pick_path(
@@ -554,6 +670,42 @@ mod win_save_dialog {
             path: Some(chosen_str),
             directory: picked.directory,
         })
+    }
+}
+
+pub async fn pick_open_path_with_dialog(
+    app: &tauri::AppHandle,
+    filters: Vec<SaveFilterSpec>,
+    default_filter_index: usize,
+    title: Option<String>,
+    initial_dir_raw: Option<String>,
+) -> Result<NativePickOpenPathResult, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let hwnd_raw = app
+            .get_webview_window("main")
+            .and_then(|w| w.hwnd().ok())
+            .map(|h| h.0 as isize)
+            .unwrap_or(0);
+        let initial_dir = validate_existing_dir(initial_dir_raw.as_deref());
+
+        tokio::task::spawn_blocking(move || {
+            win_save_dialog::prompt_pick_open_path(
+                hwnd_raw,
+                &filters,
+                default_filter_index,
+                title.as_deref(),
+                initial_dir.as_deref(),
+            )
+        })
+        .await
+        .map_err(|e| format!("Open dialog worker failed: {}", e))?
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app, filters, default_filter_index, title, initial_dir_raw);
+        Err("Native Open dialog is not supported on this platform".to_string())
     }
 }
 
@@ -775,5 +927,23 @@ mod tests {
         assert!(decoded.contains("Ink Studio Project (*.ink)"));
         assert!(decoded.contains("PNG Image (*.png)"));
         assert!(decoded.contains("All Files (*.*)"));
+    }
+
+    #[test]
+    fn test_validate_existing_dir_strips_verbatim_prefix() {
+        let dir = std::env::temp_dir().join(format!(
+            "inkstudio_valid_dir_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let canonical = std::fs::canonicalize(&dir).unwrap();
+        let validated = validate_existing_dir(canonical.to_str()).unwrap();
+        assert!(validated.is_dir());
+        #[cfg(target_os = "windows")]
+        assert!(!validated.to_string_lossy().starts_with(r"\\?\"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

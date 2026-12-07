@@ -64,10 +64,13 @@ import { installReloadGuard } from '../utils/reloadGuard';
 import { reportSplashProgress } from '../utils/splashBridge';
 import {
   findOpenDocumentBySourcePath,
+  isTauriDesktop,
   listenForOpenFiles,
+  normalizePathForComparison,
   readTauriPathAsFile,
   takePendingOpenFiles,
 } from '../utils/osFileOpen';
+import { getRememberedSaveDir, rememberSaveDir } from '../utils/fileSaveDialog';
 import {
   closeNativeDocument,
   flushNativeGpuPool,
@@ -169,10 +172,6 @@ interface FileWithOptionalPath extends File {
   path?: string;
 }
 
-interface TauriWindow extends Window {
-  __TAURI_INTERNALS__?: unknown;
-}
-
 interface PickerWindow extends Window {
   showOpenFilePicker?: (options?: {
     types?: Array<{ description?: string; accept: Record<string, string[]> }>;
@@ -185,6 +184,75 @@ interface ProcessFileOptions {
   sourcePath?: string;
   docId?: string;
   isStarred?: boolean;
+}
+
+interface NativePickOpenPathResponse {
+  canceled: boolean;
+  fileName?: string | null;
+  path?: string | null;
+  directory?: string | null;
+  extension?: string | null;
+}
+
+interface OpenFileDialogOptions {
+  initialDir?: string;
+  recentFallback?: {
+    id: string;
+    title: string;
+    path?: string;
+    isStarred?: boolean;
+  };
+}
+
+const OPEN_FILE_DIALOG_FILTERS = [
+  {
+    name: 'Ink Studio & Image Files',
+    extensions: [
+      'ink',
+      'psd',
+      'psb',
+      'clip',
+      'csp',
+      'lip',
+      'png',
+      'jpg',
+      'jpeg',
+      'webp',
+      'bmp',
+      'gif',
+      'svg',
+      'inkb',
+      'sut',
+      'cls',
+      'sora',
+    ],
+  },
+  { name: 'Ink Studio Project', extensions: ['ink'] },
+  { name: 'Photoshop Document', extensions: ['psd', 'psb'] },
+  { name: 'Clip Studio Paint', extensions: ['clip', 'csp', 'lip'] },
+  { name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif', 'svg'] },
+  { name: 'Brushes & Color Sets', extensions: ['inkb', 'sut', 'cls'] },
+];
+
+function resolveRecentFallbackMatch(
+  recentFallback: OpenFileDialogOptions['recentFallback'],
+  pickedFileName: string,
+  pickedPath?: string
+): { docId?: string; isStarred?: boolean } {
+  if (!recentFallback) return {};
+  if (pickedPath && recentFallback.path) {
+    const pickedNorm = normalizePathForComparison(pickedPath);
+    const recentNorm = normalizePathForComparison(recentFallback.path);
+    if (pickedNorm && recentNorm && pickedNorm === recentNorm) {
+      return { docId: recentFallback.id, isStarred: recentFallback.isStarred };
+    }
+  }
+  const pickedBase = pickedFileName.trim().toLowerCase();
+  const recentBase = recentFallback.title.trim().toLowerCase();
+  if (pickedBase && recentBase && pickedBase === recentBase) {
+    return { docId: recentFallback.id, isStarred: recentFallback.isStarred };
+  }
+  return {};
 }
 
 const DIRECT_SAVE_EXTENSIONS = new Set([
@@ -1378,33 +1446,93 @@ export function useDocumentLifecycle({
     [activeDocumentId]
   );
 
-  const handleTriggerOpenFile = useCallback(() => {
-    const pickerWindow = typeof window !== 'undefined' ? (window as PickerWindow) : undefined;
-    if (pickerWindow && typeof pickerWindow.showOpenFilePicker === 'function') {
-      void pickerWindow
-        .showOpenFilePicker({
-          types: OPEN_FILE_PICKER_TYPES.map((item) => ({
-            ...item,
-            description: t(item.description),
-          })),
-          multiple: false,
-        })
-        .then(async ([handle]) => {
+  const promptOpenFile = useCallback(
+    async (options?: OpenFileDialogOptions) => {
+      if (isTauriDesktop()) {
+        try {
+          const { invoke } = await import('@tauri-apps/api/core');
+          const initialDir = options?.initialDir || getRememberedSaveDir('project') || undefined;
+          const picked = await invoke<NativePickOpenPathResponse>('native_pick_open_path', {
+            filters: OPEN_FILE_DIALOG_FILTERS.map((f) => ({ ...f, name: t(f.name) })),
+            defaultFilterIndex: 0,
+            title: t('Open File'),
+            initialDir: initialDir ?? null,
+          });
+          if (picked?.canceled) {
+            return;
+          }
+          if (picked?.path) {
+            const chosenPath = picked.path;
+            const dir = picked.directory || getParentDirectory(chosenPath);
+            if (dir) {
+              rememberSaveDir('project', dir);
+            }
+            const existing = findOpenDocumentBySourcePath(
+              useDocumentStore.getState().documents,
+              chosenPath
+            );
+            if (existing) {
+              handleSelectDocument(existing.id);
+              showToast(t('Switched to {name}', { name: existing.name }));
+              return;
+            }
+            try {
+              const file = await readTauriPathAsFile(chosenPath);
+              const fallbackMeta = resolveRecentFallbackMatch(
+                options?.recentFallback,
+                picked.fileName || file.name,
+                chosenPath
+              );
+              await handleProcessFile(file, {
+                sourcePath: chosenPath,
+                ...fallbackMeta,
+              });
+            } catch (readErr: unknown) {
+              console.error('Failed to open selected file:', chosenPath, readErr);
+              const errMsg = readErr instanceof Error ? readErr.message : String(readErr);
+              void uiStoreActions.alertDialog({
+                title: t('Could Not Open File'),
+                message: t('Could not open "{name}".', { name: picked.fileName || chosenPath }),
+                detail: errMsg || t('File could not be read.'),
+              });
+            }
+            return;
+          }
+        } catch (err: unknown) {
+          console.warn('native_pick_open_path failed, falling back to browser file picker:', err);
+        }
+      }
+
+      const pickerWindow = typeof window !== 'undefined' ? (window as PickerWindow) : undefined;
+      if (pickerWindow && typeof pickerWindow.showOpenFilePicker === 'function') {
+        try {
+          const [handle] = await pickerWindow.showOpenFilePicker({
+            types: OPEN_FILE_PICKER_TYPES.map((item) => ({
+              ...item,
+              description: t(item.description),
+            })),
+            multiple: false,
+          });
           if (!handle) return;
           const file = await handle.getFile();
-          await handleProcessFile(file, { handle });
-        })
-        .catch((err: unknown) => {
+          const fallbackMeta = resolveRecentFallbackMatch(options?.recentFallback, file.name);
+          await handleProcessFile(file, { handle, ...fallbackMeta });
+          return;
+        } catch (err: unknown) {
           if (err && typeof err === 'object' && 'name' in err && err.name === 'AbortError') {
             return;
           }
           console.warn('showOpenFilePicker failed, falling back to file input:', err);
-          fileInputRef.current?.click();
-        });
-      return;
-    }
-    fileInputRef.current?.click();
-  }, [handleProcessFile]);
+        }
+      }
+      fileInputRef.current?.click();
+    },
+    [handleProcessFile, handleSelectDocument, showToast]
+  );
+
+  const handleTriggerOpenFile = useCallback(() => {
+    void promptOpenFile();
+  }, [promptOpenFile]);
 
   const handleFileInputChange = useCallback(
     (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1798,33 +1926,9 @@ export function useDocumentLifecycle({
         return;
       }
 
-      if (doc.handle && typeof doc.handle.getFile === 'function') {
-        try {
-          let permission: 'granted' | 'denied' | 'prompt' = 'granted';
-          if (typeof doc.handle.queryPermission === 'function') {
-            permission = await doc.handle.queryPermission({ mode: 'read' });
-            if (permission !== 'granted' && typeof doc.handle.requestPermission === 'function') {
-              permission = await doc.handle.requestPermission({ mode: 'read' });
-            }
-          }
-          if (permission === 'granted') {
-            const file = await doc.handle.getFile();
-            await handleProcessFile(file, {
-              handle: doc.handle,
-              sourcePath: doc.path,
-              docId: doc.id,
-              isStarred: doc.isStarred,
-            });
-            return;
-          }
-          showToast(t('Permission denied to open "{title}"', { title: doc.title }));
-          return;
-        } catch (err) {
-          console.warn('Direct FileSystemFileHandle read failed:', err);
-        }
-      }
+      const hasRealDiskPath = isRealNativeDiskPath(doc.path);
 
-      if (typeof window !== 'undefined' && (window as TauriWindow).__TAURI_INTERNALS__ && doc.path) {
+      if (isTauriDesktop() && hasRealDiskPath) {
         try {
           const { invoke } = await import('@tauri-apps/api/core');
           let bytes: Uint8Array;
@@ -1856,10 +1960,44 @@ export function useDocumentLifecycle({
         }
       }
 
+      if (doc.handle && typeof doc.handle.getFile === 'function') {
+        try {
+          let permission: 'granted' | 'denied' | 'prompt' = 'granted';
+          if (typeof doc.handle.queryPermission === 'function') {
+            permission = await doc.handle.queryPermission({ mode: 'read' });
+            if (permission !== 'granted' && typeof doc.handle.requestPermission === 'function') {
+              permission = await doc.handle.requestPermission({ mode: 'read' });
+            }
+          }
+          if (permission === 'granted') {
+            const file = await doc.handle.getFile();
+            await handleProcessFile(file, {
+              handle: doc.handle,
+              sourcePath: doc.path,
+              docId: doc.id,
+              isStarred: doc.isStarred,
+            });
+            return;
+          }
+          showToast(t('Permission denied to open "{title}"', { title: doc.title }));
+          return;
+        } catch (err) {
+          console.warn('Direct FileSystemFileHandle read failed:', err);
+        }
+      }
+
       showToast(t('Cannot reopen "{title}" directly — select the file to open', { title: doc.title }));
-      handleTriggerOpenFile();
+      void promptOpenFile({
+        initialDir: hasRealDiskPath ? getParentDirectory(doc.path) : undefined,
+        recentFallback: {
+          id: doc.id,
+          title: doc.title,
+          path: doc.path,
+          isStarred: doc.isStarred,
+        },
+      });
     },
-    [handleProcessFile, handleSelectDocument, handleTriggerOpenFile, showToast]
+    [handleProcessFile, handleSelectDocument, promptOpenFile, showToast]
   );
 
   const handleOpenFilePaths = useCallback(

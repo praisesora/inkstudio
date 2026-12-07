@@ -152,8 +152,13 @@ export function normalizeSavedFileName(
  */
 export function getParentDirectory(filePath: string | null | undefined): string | undefined {
   if (!filePath || typeof filePath !== 'string') return undefined;
-  const trimmed = filePath.trim();
+  let trimmed = filePath.trim();
   if (!trimmed) return undefined;
+  if (trimmed.startsWith('\\\\?\\UNC\\') || trimmed.startsWith('//?/UNC/')) {
+    trimmed = '\\\\' + trimmed.slice(8);
+  } else if (trimmed.startsWith('\\\\?\\') || trimmed.startsWith('//?/')) {
+    trimmed = trimmed.slice(4);
+  }
   const lastBack = trimmed.lastIndexOf('\\');
   const lastFwd = trimmed.lastIndexOf('/');
   const idx = Math.max(lastBack, lastFwd);

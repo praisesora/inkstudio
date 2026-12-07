@@ -28,8 +28,58 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, RwLock};
 use tauri::{Emitter, Manager};
 
-static ALLOWED_PATHS: LazyLock<RwLock<HashSet<PathBuf>>> =
-    LazyLock::new(|| RwLock::new(HashSet::new()));
+const MAX_PERSISTED_ALLOWED_PATHS: usize = 512;
+
+#[derive(Default)]
+struct AllowedPathsState {
+    set: HashSet<PathBuf>,
+    order: Vec<PathBuf>,
+}
+
+impl AllowedPathsState {
+    fn contains(&self, path: &Path) -> bool {
+        self.set.contains(path)
+    }
+
+    fn insert(&mut self, canonical: PathBuf) -> bool {
+        if self.set.contains(&canonical) {
+            if self.order.last().map(|p| p == &canonical).unwrap_or(false) {
+                return false;
+            }
+            self.order.retain(|p| p != &canonical);
+            self.order.push(canonical);
+            return true;
+        }
+        self.set.insert(canonical.clone());
+        self.order.push(canonical);
+        while self.order.len() > MAX_PERSISTED_ALLOWED_PATHS {
+            let evicted = self.order.remove(0);
+            self.set.remove(&evicted);
+        }
+        true
+    }
+
+    fn remove(&mut self, canonical: &Path) -> bool {
+        if self.set.remove(canonical) {
+            self.order.retain(|p| p != canonical);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn snapshot_paths(&self) -> Vec<PathBuf> {
+        self.order.clone()
+    }
+}
+
+static ALLOWED_PATHS: LazyLock<RwLock<AllowedPathsState>> =
+    LazyLock::new(|| RwLock::new(AllowedPathsState::default()));
+
+/// Optional on-disk backing file (`<app_local_data_dir>/authorized_paths.json`) so files
+/// explicitly saved or opened by the user remain reopenable from Recent Projects across restarts.
+static AUTHORIZED_PATHS_STORE: LazyLock<RwLock<Option<PathBuf>>> =
+    LazyLock::new(|| RwLock::new(None));
 
 /// Paths explicitly selected by the user in a native OS Save dialog (may not exist on disk yet).
 /// Stored as `canonical_parent.join(file_name)` so path traversal is impossible.
@@ -113,7 +163,7 @@ fn sanitize_id(raw: &str) -> String {
 
 const ALLOWED_DOCUMENT_EXTS: &[&str] = &[
     "ink", "inkb", "psd", "psb", "clip", "csp", "lip", "sut", "png", "jpg", "jpeg", "webp", "bmp",
-    "gif", "svg", "avif", "ico", "glb", "gltf", "obj", "cls", "json", "sora", // .sora: read-only legacy migrator
+    "gif", "svg", "avif", "ico", "tif", "tiff", "glb", "gltf", "obj", "cls", "json", "sora", // .sora: read-only legacy migrator
 ];
 
 const DIRECT_SAVE_ALLOWED_EXTS: &[&str] = &["ink", "psd", "psb", "png", "jpg", "jpeg", "webp"];
@@ -209,35 +259,149 @@ fn has_allowed_extension(p: &Path, allowed: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
-/// Register a trusted OS-provided file path (e.g. from native drag-drop or CLI launch)
-/// into the thread-safe in-memory allowlist after symlink and extension checks.
-fn register_allowed_path(path: &Path) {
+fn validate_canonical_allowed_file(path: &Path) -> Option<PathBuf> {
     if !has_allowed_extension(path, ALLOWED_DOCUMENT_EXTS) {
-        return;
+        return None;
     }
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return;
-    };
+    let meta = std::fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink() || !meta.is_file() {
-        return;
+        return None;
     }
-    let Ok(canonical) = std::fs::canonicalize(path) else {
+    let canonical = std::fs::canonicalize(path).ok()?;
+    if !has_allowed_extension(&canonical, ALLOWED_DOCUMENT_EXTS) {
+        return None;
+    }
+    Some(canonical)
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PersistedAllowedPathsFile {
+    version: u32,
+    paths: Vec<String>,
+}
+
+fn save_persisted_allowed_paths_to(store_path: &Path, paths: &[PathBuf]) -> Result<(), String> {
+    if let Some(parent) = store_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create authorized paths dir: {}", e))?;
+        }
+    }
+    let payload = PersistedAllowedPathsFile {
+        version: 1,
+        paths: paths
+            .iter()
+            .map(|p| file_open::normalize_display_path(p))
+            .collect(),
+    };
+    let json = serde_json::to_vec(&payload)
+        .map_err(|e| format!("Failed to serialize authorized paths: {}", e))?;
+    save_dialog::write_file_atomic(store_path, &json)
+}
+
+fn load_persisted_allowed_paths_from(store_path: &Path) -> Vec<PathBuf> {
+    let Ok(raw) = std::fs::read(store_path) else {
+        return Vec::new();
+    };
+    let parsed_strings: Vec<String> =
+        if let Ok(file) = serde_json::from_slice::<PersistedAllowedPathsFile>(&raw) {
+            file.paths
+        } else if let Ok(list) = serde_json::from_slice::<Vec<String>>(&raw) {
+            list
+        } else {
+            return Vec::new();
+        };
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for raw_path in parsed_strings {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            continue;
+        }
+        if let Some(canonical) = validate_canonical_allowed_file(Path::new(trimmed)) {
+            if seen.insert(canonical.clone()) {
+                out.push(canonical);
+            }
+        }
+    }
+    if out.len() > MAX_PERSISTED_ALLOWED_PATHS {
+        let excess = out.len() - MAX_PERSISTED_ALLOWED_PATHS;
+        out.drain(0..excess);
+    }
+    out
+}
+
+fn persist_allowed_paths_snapshot(snapshot: &[PathBuf]) {
+    let store_path = AUTHORIZED_PATHS_STORE
+        .read()
+        .ok()
+        .and_then(|g| g.clone());
+    if let Some(path) = store_path {
+        if let Err(err) = save_persisted_allowed_paths_to(&path, snapshot) {
+            eprintln!("[security] Failed to persist authorized paths: {}", err);
+        }
+    }
+}
+
+fn init_persisted_allowed_paths(app: &tauri::AppHandle) {
+    let Some(base_dir) = app
+        .path()
+        .app_local_data_dir()
+        .ok()
+        .or_else(|| app.path().app_data_dir().ok())
+    else {
         return;
     };
-    if !has_allowed_extension(&canonical, ALLOWED_DOCUMENT_EXTS) {
-        return;
+    let store_path = base_dir.join("authorized_paths.json");
+    if let Ok(mut guard) = AUTHORIZED_PATHS_STORE.write() {
+        *guard = Some(store_path.clone());
     }
-    if let Ok(mut guard) = ALLOWED_PATHS.write() {
-        guard.insert(canonical);
+    let loaded = load_persisted_allowed_paths_from(&store_path);
+    if !loaded.is_empty() {
+        if let Ok(mut guard) = ALLOWED_PATHS.write() {
+            for canonical in loaded {
+                guard.insert(canonical);
+            }
+        }
+    }
+}
+
+/// Register a trusted OS-provided file path (e.g. from native open/save dialog, drag-drop, or CLI launch)
+/// into the thread-safe allowlist (and persist it across restarts) after symlink and extension checks.
+fn register_allowed_path(path: &Path) {
+    let Some(canonical) = validate_canonical_allowed_file(path) else {
+        return;
+    };
+    let snapshot = if let Ok(mut guard) = ALLOWED_PATHS.write() {
+        if guard.insert(canonical) {
+            Some(guard.snapshot_paths())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(paths) = snapshot {
+        persist_allowed_paths_snapshot(&paths);
     }
 }
 
 fn unregister_allowed_path(canonical: &Path) {
-    if let Ok(mut guard) = ALLOWED_PATHS.write() {
-        guard.remove(canonical);
-    }
+    let snapshot = if let Ok(mut guard) = ALLOWED_PATHS.write() {
+        if guard.remove(canonical) {
+            Some(guard.snapshot_paths())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     if let Ok(mut guard) = AUTHORIZED_WRITE_PATHS.write() {
         guard.remove(canonical);
+    }
+    if let Some(paths) = snapshot {
+        persist_allowed_paths_snapshot(&paths);
     }
 }
 
@@ -698,6 +862,30 @@ async fn timelapse_capture_app_window(
 ) -> Result<tauri::ipc::Response, String> {
     let bytes = timelapse::capture_app_window(&app, max_dim).await?;
     Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
+async fn native_pick_open_path(
+    app: tauri::AppHandle,
+    filters: Vec<save_dialog::SaveFilterSpec>,
+    default_filter_index: Option<usize>,
+    title: Option<String>,
+    initial_dir: Option<String>,
+) -> Result<save_dialog::NativePickOpenPathResult, String> {
+    let res = save_dialog::pick_open_path_with_dialog(
+        &app,
+        filters,
+        default_filter_index.unwrap_or(0),
+        title,
+        initial_dir,
+    )
+    .await?;
+    if !res.canceled {
+        if let Some(ref chosen_path) = res.path {
+            register_allowed_path(Path::new(chosen_path));
+        }
+    }
+    Ok(res)
 }
 
 #[tauri::command]
@@ -1230,7 +1418,7 @@ async fn native_engine_save_ink(
 
     register_allowed_path(&target);
     Ok(native_docs::SaveNativeInkResult {
-        path: Some(target.to_string_lossy().into_owned()),
+        path: Some(file_open::normalize_display_path(&target)),
         bytes_written: streamed.bytes_written,
         preview_data_url: streamed.preview_data_url,
         tile_count: streamed.tile_count,
@@ -2142,6 +2330,10 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_process::init())
         .setup(move |app| {
+            // Hydrate persisted authorized file paths from previous sessions so Recent Projects
+            // saved outside Documents/InkStudio can be reopened directly after app restarts.
+            init_persisted_allowed_paths(app.handle());
+
             // Register and queue any files passed via OS file association / CLI args on cold launch.
             let launch_args: Vec<String> = std::env::args_os()
                 .skip(1)
@@ -2298,6 +2490,7 @@ pub fn run() {
             timelapse_check_ffmpeg,
             timelapse_export_ffmpeg,
             timelapse_capture_app_window,
+            native_pick_open_path,
             native_pick_save_path,
             native_save_file_with_dialog,
             parse_sut_sqlite,
@@ -2584,6 +2777,81 @@ mod tests {
             unregister_allowed_path(&resolved);
         }
         assert!(validate_write_path(new_ink.to_str().unwrap(), &allowed_dirs)
+            .await
+            .is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn test_persisted_allowed_paths_roundtrip_and_restart_recovery() {
+        let base = std::env::temp_dir().join(format!(
+            "inkstudio_persisted_auth_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let art_dir = base.join("UserArt");
+        let store_dir = base.join("AppData");
+        std::fs::create_dir_all(&art_dir).unwrap();
+        std::fs::create_dir_all(&store_dir).unwrap();
+
+        let ink_file = art_dir.join("Illustration 4K.ink");
+        let psd_file = art_dir.join("Cover.psd");
+        let evil_file = art_dir.join("payload.exe");
+        let missing_file = art_dir.join("Deleted.ink");
+        std::fs::write(&ink_file, b"INK2").unwrap();
+        std::fs::write(&psd_file, b"8BPS").unwrap();
+        std::fs::write(&evil_file, b"MZ").unwrap();
+
+        let store_path = store_dir.join("authorized_paths.json");
+
+        // Save mixed paths (including disallowed ext and missing file) to persisted store
+        save_persisted_allowed_paths_to(
+            &store_path,
+            &[
+                ink_file.clone(),
+                evil_file.clone(),
+                missing_file.clone(),
+                psd_file.clone(),
+            ],
+        )
+        .unwrap();
+
+        // Reloading filters out disallowed extensions and missing files, keeping canonical valid paths
+        let loaded = load_persisted_allowed_paths_from(&store_path);
+        let canon_ink = std::fs::canonicalize(&ink_file).unwrap();
+        let canon_psd = std::fs::canonicalize(&psd_file).unwrap();
+        assert_eq!(loaded, vec![canon_ink.clone(), canon_psd.clone()]);
+
+        // Simulate restart hydration into ALLOWED_PATHS: both read and direct overwrite succeed
+        let allowed_dirs: Vec<PathBuf> = Vec::new();
+        assert!(validate_read_path(ink_file.to_str().unwrap(), &allowed_dirs)
+            .await
+            .is_err());
+
+        {
+            let mut guard = ALLOWED_PATHS.write().unwrap();
+            for p in &loaded {
+                guard.insert(p.clone());
+            }
+        }
+
+        assert!(validate_read_path(ink_file.to_str().unwrap(), &allowed_dirs)
+            .await
+            .is_ok());
+        assert!(validate_write_path(ink_file.to_str().unwrap(), &allowed_dirs)
+            .await
+            .is_ok());
+        assert!(validate_read_path(psd_file.to_str().unwrap(), &allowed_dirs)
+            .await
+            .is_ok());
+
+        // Cleanup global state
+        unregister_allowed_path(&canon_ink);
+        unregister_allowed_path(&canon_psd);
+        assert!(validate_read_path(ink_file.to_str().unwrap(), &allowed_dirs)
             .await
             .is_err());
 
