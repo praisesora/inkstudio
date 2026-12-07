@@ -941,6 +941,7 @@ export function App() {
   // Document Lifecycle Operations
   const docLifecycle = useDocumentLifecycle({
     layers: layerMgr.layers,
+    layersSessionId: layerMgr.layersSessionId,
     activeLayer: layerMgr.activeLayer,
     activeLayerId: layerMgr.activeLayerId,
     getEffectiveOpacity: layerMgr.getEffectiveOpacity,
@@ -2238,6 +2239,7 @@ export function App() {
     >
       <DocumentLifecycleManager
         layers={layerMgr.layers}
+        layersSessionId={layerMgr.layersSessionId}
         activeLayerId={layerMgr.activeLayerId}
         needsAdaptiveFitRef={docLifecycle.needsAdaptiveFitRef}
         pendingFitDimsRef={docLifecycle.pendingFitDimsRef}

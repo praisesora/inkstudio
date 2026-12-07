@@ -92,6 +92,7 @@ import {
   subscribeNativeCanvasActive,
   subscribeNativeEngineReady,
   subscribeNativeStrokeCommitted,
+  switchNativeDocument,
   vramBudgetMbFromPreset,
 } from '../utils/nativeEngineBridge';
 import { t } from '../i18n';
@@ -302,6 +303,7 @@ const OPEN_FILE_PICKER_TYPES = [
 
 export interface UseDocumentLifecycleParams {
   layers: LayerItem[];
+  layersSessionId?: string | null;
   activeLayer: LayerItem | undefined;
   activeLayerId: string;
   getEffectiveOpacity: (layer: LayerItem) => number;
@@ -354,6 +356,7 @@ export interface UseDocumentLifecycleParams {
 
 export function useDocumentLifecycle({
   layers,
+  layersSessionId,
   activeLayer,
   activeLayerId,
   getEffectiveOpacity: _getEffectiveOpacity,
@@ -392,6 +395,10 @@ export function useDocumentLifecycle({
   const savingDocIdsRef = useRef<Set<string>>(new Set());
   const layersRef = useRef<LayerItem[]>(layers);
   layersRef.current = layers;
+  const activeLayerIdRef = useRef<string>(activeLayerId);
+  activeLayerIdRef.current = activeLayerId;
+  const layersSessionIdRef = useRef<string | null | undefined>(layersSessionId);
+  layersSessionIdRef.current = layersSessionId;
 
   const handleViewportReady = useCallback(
     (viewport: HTMLDivElement) => {
@@ -442,13 +449,8 @@ export function useDocumentLifecycle({
         height: safeHeight,
         dpi: safeDpi,
       };
-      documentStoreActions.setDimensions(newDims);
-      documentStoreActions.setColorMode(safeColorMode);
-      documentStoreActions.setCanvasTexture(safeCanvasTexture);
       const rawName = (typeof options?.name === 'string' && options.name.trim() ? options.name : 'Untitled').trim();
       const name = rawName.replace(/\*+$/, '').trim() || 'Untitled';
-      documentStoreActions.setDocumentName(name);
-      documentStoreActions.setSavedFileInfo(null);
 
       const rawPrimaryColor = useToolStore.getState().primaryColor;
       const primaryColor =
@@ -469,6 +471,14 @@ export function useDocumentLifecycle({
         typeof options?.defaultFrequency === 'number' && Number.isFinite(options.defaultFrequency)
           ? options.defaultFrequency
           : 60;
+      const prevActiveId = useDocumentStore.getState().activeDocumentId;
+      const canSnapshotPrev =
+        Boolean(prevActiveId) &&
+        layersSessionIdRef.current === prevActiveId &&
+        layersRef.current.length > 0;
+      const prevSnapshotLayers = canSnapshotPrev ? layersRef.current : null;
+      const prevSnapshotActiveLayerId = canSnapshotPrev ? activeLayerIdRef.current : '';
+
       const newDocId = `doc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       const { layers: initialLayers, activeLayerId: topId } = resetToNewCanvas(
         newDims,
@@ -478,10 +488,6 @@ export function useDocumentLifecycle({
         newDocId,
         safeCanvasTexture
       );
-      needsAdaptiveFitRef.current = true;
-      pendingFitDimsRef.current = newDims;
-      resetZoomAndCenter(newDims);
-      resetHistory(newDocId);
 
       const newDoc: DocumentTab = {
         id: newDocId,
@@ -491,18 +497,47 @@ export function useDocumentLifecycle({
         layers: Array.isArray(initialLayers) ? initialLayers : [],
         activeLayerId: topId,
         perspectiveRuler: null,
+        straightRuler: null,
+        animation: null,
         defaultFrequency: defaultFreq,
         canvasTexture: safeCanvasTexture,
         workTimeMs: 0,
       };
 
       artworkTimeTracker.initDocument(newDocId, 0);
-      documentStoreActions.setPerspectiveRuler(null, { recordHistory: false });
-      documentStoreActions.setStraightRuler(null, { recordHistory: false });
-      documentStoreActions.setAnimationTimeline(null);
-      documentStoreActions.setDocuments((prev) => (Array.isArray(prev) ? [...prev, newDoc] : [newDoc]));
-      documentStoreActions.setActiveDocumentId(newDocId);
+      documentStoreActions.commitDocumentState({
+        documents: (prev) => {
+          const base = Array.isArray(prev) ? prev : [];
+          const syncedPrev =
+            prevSnapshotLayers && prevActiveId
+              ? base.map((d) =>
+                  d.id === prevActiveId
+                    ? {
+                        ...d,
+                        layers: prevSnapshotLayers,
+                        activeLayerId: prevSnapshotActiveLayerId || d.activeLayerId,
+                      }
+                    : d
+                )
+              : base;
+          return [...syncedPrev, newDoc];
+        },
+        activeDocumentId: newDocId,
+        dimensions: newDims,
+        colorMode: safeColorMode,
+        canvasTexture: safeCanvasTexture,
+        documentName: name,
+        activeLayerId: topId,
+        savedFileInfo: null,
+        perspectiveRuler: null,
+        straightRuler: null,
+        animationTimeline: null,
+      });
       uiStoreActions.setAppView('workspace');
+      needsAdaptiveFitRef.current = true;
+      pendingFitDimsRef.current = newDims;
+      resetZoomAndCenter(newDims);
+      resetHistory(newDocId);
       showToast(t('Created {name}', { name }));
     },
     [resetHistory, resetToNewCanvas, resetZoomAndCenter, showToast]
@@ -909,6 +944,9 @@ export function useDocumentLifecycle({
         return;
       }
 
+      let nativeOpenedDocId: string | null = null;
+      let committedNewDoc = false;
+
       try {
         uiStoreActions.setLoading(true, t('Loading {name}...', { name: file.name }));
 
@@ -979,6 +1017,7 @@ export function useDocumentLifecycle({
             );
           }
           openedDirectlyInRust = true;
+          nativeOpenedDocId = newDocId;
           doc = {
             name: nativeRes.doc.name || file.name,
             dimensions: nativeRes.doc.dimensions,
@@ -994,6 +1033,9 @@ export function useDocumentLifecycle({
         } else {
           doc = await openFile(file, newDocId);
           openedDirectlyInRust = isNativeCanvasActive();
+          if (openedDirectlyInRust) {
+            nativeOpenedDocId = newDocId;
+          }
         }
 
         const initialSavedInfo =
@@ -1006,25 +1048,14 @@ export function useDocumentLifecycle({
               }
             : null;
         const resolvedSourcePath = realDiskPath;
-
-        documentStoreActions.setDimensions(doc.dimensions);
-        documentStoreActions.setColorMode(doc.colorMode);
-        documentStoreActions.setCanvasTexture(sanitizeCanvasTextureSettings(doc.canvasTexture));
-        documentStoreActions.setDocumentName(doc.name);
-        documentStoreActions.setSavedFileInfo(initialSavedInfo);
-
-        loadDocument(doc, newDocId, openedDirectlyInRust);
-        needsAdaptiveFitRef.current = true;
-        pendingFitDimsRef.current = doc.dimensions;
-        resetZoomAndCenter(doc.dimensions);
-        resetHistory(newDocId);
-
+        const safeCanvasTexture = sanitizeCanvasTextureSettings(doc.canvasTexture);
         const topEditableLayer = doc.layers.find((l) => l.type === 'raster');
+        const resolvedActiveLayerId = topEditableLayer?.id || doc.layers[0]?.id || '';
         const restoredWorkTimeMs = sanitizeWorkTimeMs(doc.workTimeMs);
-        artworkTimeTracker.initDocument(newDocId, restoredWorkTimeMs);
 
         // Reconnect external persistent time-lapse recording (or migrate legacy embedded `.ink` frames)
-        // before activating the tab so recording seamlessly resumes after restarts.
+        // BEFORE mutating React layers or document store state so no render/effect ever runs with
+        // the new file's layers attached to the previously active tab!
         let restoredTimelapse = { enabled: false, frameCount: 0 };
         const frameTotal = doc.timelapseFrames?.length ?? 0;
         if (frameTotal > 0) {
@@ -1054,45 +1085,85 @@ export function useDocumentLifecycle({
           },
         });
 
+        // Capture any unsynced layer state belonging to the currently active tab before switching.
+        const prevActiveId = useDocumentStore.getState().activeDocumentId;
+        const canSnapshotPrev =
+          Boolean(prevActiveId) &&
+          layersSessionIdRef.current === prevActiveId &&
+          layersRef.current.length > 0;
+        const prevSnapshotLayers = canSnapshotPrev ? layersRef.current : null;
+        const prevSnapshotActiveLayerId = canSnapshotPrev ? activeLayerIdRef.current : '';
+
         const newDoc: DocumentTab = {
           id: newDocId,
           name: doc.name,
           dimensions: doc.dimensions,
           colorMode: doc.colorMode,
           layers: doc.layers,
-          activeLayerId: topEditableLayer?.id || doc.layers[0]?.id || 'layer-1',
+          activeLayerId: resolvedActiveLayerId || 'layer-1',
           perspectiveRuler: doc.perspectiveRuler ?? null,
+          straightRuler: null,
           animation: doc.animationTimeline ?? null,
-          canvasTexture: sanitizeCanvasTextureSettings(doc.canvasTexture),
+          canvasTexture: safeCanvasTexture,
           sourcePath: resolvedSourcePath ?? undefined,
           savedFileInfo: initialSavedInfo ?? undefined,
           workTimeMs: restoredWorkTimeMs,
         };
 
-        documentStoreActions.setPerspectiveRuler(doc.perspectiveRuler ?? null, {
-          recordHistory: false,
-        });
-        documentStoreActions.setStraightRuler(null, { recordHistory: false });
-        documentStoreActions.setAnimationTimeline(doc.animationTimeline ?? null);
+        artworkTimeTracker.initDocument(newDocId, restoredWorkTimeMs);
+        loadDocument(doc, newDocId, openedDirectlyInRust);
+
         // If the only open tab was the untouched auto-created initial blank canvas, replace it
-        // cleanly so opening a `.ink` file doesn't leave an unwanted blank "Untitled*" tab behind.
+        // cleanly so opening a file doesn't leave an unwanted blank "Untitled" tab behind.
         let replacedAutoDocId: string | null = null;
-        documentStoreActions.setDocuments((prev) => {
-          const autoId = autoCreatedInitialDocIdRef.current;
-          if (
-            autoId &&
-            prev.length === 1 &&
-            prev[0]?.id === autoId &&
-            !prev[0]?.isDirty &&
-            !prev[0]?.savedFileInfo &&
-            !prev[0]?.sourcePath
-          ) {
-            replacedAutoDocId = autoId;
-            autoCreatedInitialDocIdRef.current = null;
-            return [newDoc];
-          }
-          return [...prev, newDoc];
+        documentStoreActions.commitDocumentState({
+          documents: (prev) => {
+            const autoId = autoCreatedInitialDocIdRef.current;
+            if (
+              autoId &&
+              prev.length === 1 &&
+              prev[0]?.id === autoId &&
+              !prev[0]?.isDirty &&
+              !prev[0]?.savedFileInfo &&
+              !prev[0]?.sourcePath
+            ) {
+              replacedAutoDocId = autoId;
+              autoCreatedInitialDocIdRef.current = null;
+              return [newDoc];
+            }
+            const syncedPrev =
+              prevSnapshotLayers && prevActiveId
+                ? prev.map((d) =>
+                    d.id === prevActiveId
+                      ? {
+                          ...d,
+                          layers: prevSnapshotLayers,
+                          activeLayerId: prevSnapshotActiveLayerId || d.activeLayerId,
+                        }
+                      : d
+                  )
+                : prev;
+            return [...syncedPrev, newDoc];
+          },
+          activeDocumentId: newDocId,
+          dimensions: doc.dimensions,
+          colorMode: doc.colorMode,
+          canvasTexture: safeCanvasTexture,
+          documentName: doc.name,
+          activeLayerId: resolvedActiveLayerId,
+          savedFileInfo: initialSavedInfo,
+          perspectiveRuler: doc.perspectiveRuler ?? null,
+          straightRuler: null,
+          animationTimeline: doc.animationTimeline ?? null,
         });
+        committedNewDoc = true;
+        uiStoreActions.setAppView('workspace');
+
+        needsAdaptiveFitRef.current = true;
+        pendingFitDimsRef.current = doc.dimensions;
+        resetZoomAndCenter(doc.dimensions);
+        resetHistory(newDocId);
+
         if (replacedAutoDocId) {
           artworkTimeTracker.removeDocument(replacedAutoDocId);
           globalTimelapseManager.detachSession(replacedAutoDocId).catch(console.warn);
@@ -1102,8 +1173,6 @@ export function useDocumentLifecycle({
             void closeNativeDocument(replacedAutoDocId);
           }
         }
-        documentStoreActions.setActiveDocumentId(newDocId);
-        uiStoreActions.setAppView('workspace');
 
         saveRecentDocument({
           id: newDocId,
@@ -1135,6 +1204,13 @@ export function useDocumentLifecycle({
               : t('Opened {name}', { name: file.name })
         );
       } catch (err: unknown) {
+        if (nativeOpenedDocId && !committedNewDoc && isNativeCanvasActive()) {
+          const fallbackActiveId = useDocumentStore.getState().activeDocumentId;
+          if (fallbackActiveId && fallbackActiveId !== nativeOpenedDocId) {
+            void switchNativeDocument(fallbackActiveId);
+          }
+          void closeNativeDocument(nativeOpenedDocId);
+        }
         console.error('Failed to open file:', err);
         const errMsg = err instanceof Error ? err.message : String(err);
         void uiStoreActions.alertDialog({
@@ -1167,31 +1243,61 @@ export function useDocumentLifecycle({
       if (useUiStore.getState().isCanvasTextureModalOpen) {
         uiStoreActions.setCanvasTextureModalOpen(false);
       }
-      uiStoreActions.setAppView('workspace');
-      documentStoreActions.setDimensions(doc.dimensions);
-      documentStoreActions.setColorMode(doc.colorMode);
-      documentStoreActions.setCanvasTexture(sanitizeCanvasTextureSettings(doc.canvasTexture));
-      documentStoreActions.setDocumentName(doc.name);
       if (doc.defaultFrequency) {
         setDefaultToneFrequency(doc.defaultFrequency);
       }
-      if (doc.savedFileInfo && doc.savedFileInfo.extension) {
-        documentStoreActions.setSavedFileInfo({
-          name: doc.savedFileInfo.name,
-          handle: doc.savedFileInfo.handle,
-          ...(doc.savedFileInfo.path ? { path: doc.savedFileInfo.path } : {}),
-          extension: doc.savedFileInfo.extension,
-        });
-      } else {
-        documentStoreActions.setSavedFileInfo(null);
-      }
-      switchDocumentSession(id, doc.layers || [], doc.activeLayerId || '', doc.dimensions);
-      documentStoreActions.setActiveDocumentId(id);
-      documentStoreActions.setPerspectiveRuler(doc.perspectiveRuler ?? null, {
-        recordHistory: false,
+      const prevActiveId = storeState.activeDocumentId;
+      const canSnapshotPrev =
+        Boolean(prevActiveId) &&
+        prevActiveId !== id &&
+        layersSessionIdRef.current === prevActiveId &&
+        layersRef.current.length > 0;
+      const prevSnapshotLayers = canSnapshotPrev ? layersRef.current : null;
+      const prevSnapshotActiveLayerId = canSnapshotPrev ? activeLayerIdRef.current : '';
+
+      const nextLayers = doc.layers || [];
+      const resolvedNextActiveLayerId =
+        doc.activeLayerId && nextLayers.some((l) => l.id === doc.activeLayerId)
+          ? doc.activeLayerId
+          : nextLayers.find((l) => l.type === 'raster')?.id || nextLayers[0]?.id || '';
+      const nextSavedFileInfo =
+        doc.savedFileInfo && doc.savedFileInfo.extension
+          ? {
+              name: doc.savedFileInfo.name,
+              handle: doc.savedFileInfo.handle,
+              ...(doc.savedFileInfo.path ? { path: doc.savedFileInfo.path } : {}),
+              extension: doc.savedFileInfo.extension,
+            }
+          : null;
+
+      switchDocumentSession(id, nextLayers, resolvedNextActiveLayerId, doc.dimensions);
+      documentStoreActions.commitDocumentState({
+        ...(prevSnapshotLayers && prevActiveId
+          ? {
+              documents: (prev) =>
+                prev.map((d) =>
+                  d.id === prevActiveId
+                    ? {
+                        ...d,
+                        layers: prevSnapshotLayers,
+                        activeLayerId: prevSnapshotActiveLayerId || d.activeLayerId,
+                      }
+                    : d
+                ),
+            }
+          : {}),
+        activeDocumentId: id,
+        dimensions: doc.dimensions,
+        colorMode: doc.colorMode,
+        canvasTexture: sanitizeCanvasTextureSettings(doc.canvasTexture),
+        documentName: doc.name,
+        activeLayerId: resolvedNextActiveLayerId,
+        savedFileInfo: nextSavedFileInfo,
+        perspectiveRuler: doc.perspectiveRuler ?? null,
+        straightRuler: doc.straightRuler ?? null,
+        animationTimeline: doc.animation ?? null,
       });
-      documentStoreActions.setStraightRuler(doc.straightRuler ?? null, { recordHistory: false });
-      documentStoreActions.setAnimationTimeline(doc.animation ?? null);
+      uiStoreActions.setAppView('workspace');
       needsAdaptiveFitRef.current = true;
       pendingFitDimsRef.current = doc.dimensions;
       resetZoomAndCenter(doc.dimensions);
@@ -1203,6 +1309,9 @@ export function useDocumentLifecycle({
     (id: string) => {
       const storeState = useDocumentStore.getState();
       const curActiveId = storeState.activeDocumentId;
+      if (autoCreatedInitialDocIdRef.current === id) {
+        autoCreatedInitialDocIdRef.current = null;
+      }
       if (id === curActiveId && useUiStore.getState().isResizeCanvasModalOpen) {
         uiStoreActions.setResizeCanvasModalOpen(false);
       }
@@ -1210,60 +1319,64 @@ export function useDocumentLifecycle({
         uiStoreActions.setCanvasTextureModalOpen(false);
       }
       const next = storeState.documents.filter((d) => d.id !== id);
-      documentStoreActions.setDocuments(next);
-      if (id === curActiveId) {
-        if (next.length > 0) {
-          const nextActive = next[next.length - 1];
-          documentStoreActions.setDimensions(nextActive.dimensions);
-          documentStoreActions.setColorMode(nextActive.colorMode);
-          documentStoreActions.setCanvasTexture(
-            sanitizeCanvasTextureSettings(nextActive.canvasTexture)
-          );
-          documentStoreActions.setDocumentName(nextActive.name);
-          documentStoreActions.setPerspectiveRuler(nextActive.perspectiveRuler ?? null, {
-            recordHistory: false,
-          });
-          documentStoreActions.setStraightRuler(nextActive.straightRuler ?? null, {
-            recordHistory: false,
-          });
-          documentStoreActions.setAnimationTimeline(nextActive.animation ?? null);
-          if (nextActive.savedFileInfo && nextActive.savedFileInfo.extension) {
-            documentStoreActions.setSavedFileInfo({
-              name: nextActive.savedFileInfo.name,
-              handle: nextActive.savedFileInfo.handle,
-              ...(nextActive.savedFileInfo.path ? { path: nextActive.savedFileInfo.path } : {}),
-              extension: nextActive.savedFileInfo.extension,
-            });
-          } else {
-            documentStoreActions.setSavedFileInfo(null);
-          }
-          if (nextActive.layers && nextActive.layers.length > 0) {
-            switchDocumentSession(
-              nextActive.id,
-              nextActive.layers,
-              nextActive.activeLayerId || '',
-              nextActive.dimensions
-            );
-            documentStoreActions.setActiveDocumentId(nextActive.id);
-            needsAdaptiveFitRef.current = true;
-            pendingFitDimsRef.current = nextActive.dimensions;
-            resetZoomAndCenter(nextActive.dimensions);
-          } else {
-            documentStoreActions.setActiveDocumentId(nextActive.id);
-            clearDocument();
-          }
-        } else {
-          documentStore.setActiveDocument(null);
-          documentStoreActions.setActiveDocumentId(null);
-          documentStoreActions.setCanvasTexture(null);
-          documentStoreActions.setDocumentName('');
-          documentStoreActions.setSavedFileInfo(null);
-          clearDocument();
-          documentStoreActions.setPerspectiveRuler(null, { recordHistory: false });
-          documentStoreActions.setStraightRuler(null, { recordHistory: false });
-          documentStoreActions.setAnimationTimeline(null);
-          uiStoreActions.setAppView('home');
+      if (id !== curActiveId) {
+        documentStoreActions.setDocuments(next);
+      } else if (next.length > 0) {
+        const nextActive = next[next.length - 1];
+        if (nextActive.defaultFrequency) {
+          setDefaultToneFrequency(nextActive.defaultFrequency);
         }
+        const nextLayers = nextActive.layers || [];
+        const resolvedNextActiveLayerId =
+          nextActive.activeLayerId && nextLayers.some((l) => l.id === nextActive.activeLayerId)
+            ? nextActive.activeLayerId
+            : nextLayers.find((l) => l.type === 'raster')?.id || nextLayers[0]?.id || '';
+        const nextSavedFileInfo =
+          nextActive.savedFileInfo && nextActive.savedFileInfo.extension
+            ? {
+                name: nextActive.savedFileInfo.name,
+                handle: nextActive.savedFileInfo.handle,
+                ...(nextActive.savedFileInfo.path ? { path: nextActive.savedFileInfo.path } : {}),
+                extension: nextActive.savedFileInfo.extension,
+              }
+            : null;
+        switchDocumentSession(
+          nextActive.id,
+          nextLayers,
+          resolvedNextActiveLayerId,
+          nextActive.dimensions
+        );
+        documentStoreActions.commitDocumentState({
+          documents: next,
+          activeDocumentId: nextActive.id,
+          dimensions: nextActive.dimensions,
+          colorMode: nextActive.colorMode,
+          canvasTexture: sanitizeCanvasTextureSettings(nextActive.canvasTexture),
+          documentName: nextActive.name,
+          activeLayerId: resolvedNextActiveLayerId,
+          savedFileInfo: nextSavedFileInfo,
+          perspectiveRuler: nextActive.perspectiveRuler ?? null,
+          straightRuler: nextActive.straightRuler ?? null,
+          animationTimeline: nextActive.animation ?? null,
+        });
+        needsAdaptiveFitRef.current = true;
+        pendingFitDimsRef.current = nextActive.dimensions;
+        resetZoomAndCenter(nextActive.dimensions);
+      } else {
+        documentStore.setActiveDocument(null);
+        clearDocument();
+        documentStoreActions.commitDocumentState({
+          documents: [],
+          activeDocumentId: null,
+          canvasTexture: null,
+          documentName: '',
+          activeLayerId: '',
+          savedFileInfo: null,
+          perspectiveRuler: null,
+          straightRuler: null,
+          animationTimeline: null,
+        });
+        uiStoreActions.setAppView('home');
       }
       if (id) {
         artworkTimeTracker.removeDocument(id);
@@ -1275,7 +1388,7 @@ export function useDocumentLifecycle({
         }
       }
     },
-    [clearDocument, resetZoomAndCenter, switchDocumentSession]
+    [clearDocument, resetZoomAndCenter, setDefaultToneFrequency, switchDocumentSession]
   );
 
   const handleRestoreCrashedSession = useCallback(
@@ -1292,6 +1405,22 @@ export function useDocumentLifecycle({
         const restoredStraight = (restoredMeta.straightRuler as any) ?? null;
         const restoredAnim = (restoredMeta.animationTimeline as any) ?? null;
         const restoredCanvasTexture = sanitizeCanvasTextureSettings(restoredMeta.canvasTexture);
+        const restoredName = (restoredMeta.name || 'Untitled').replace(/\*+$/, '').trim() || 'Untitled';
+        const resolvedRestoredActiveLayerId =
+          restoredMeta.activeLayerId ||
+          restoredLayers.find((l) => l.type === 'raster')?.id ||
+          restoredLayers[0]?.id ||
+          '';
+
+        const prevActiveId = useDocumentStore.getState().activeDocumentId;
+        const canSnapshotPrev =
+          Boolean(prevActiveId) &&
+          prevActiveId !== session.session_id &&
+          layersSessionIdRef.current === prevActiveId &&
+          layersRef.current.length > 0;
+        const prevSnapshotLayers = canSnapshotPrev ? layersRef.current : null;
+        const prevSnapshotActiveLayerId = canSnapshotPrev ? activeLayerIdRef.current : '';
+
         loadDocument(
           {
             name: restoredMeta.name,
@@ -1305,15 +1434,6 @@ export function useDocumentLifecycle({
         if (restoredMeta.activeLayerId) {
           setActiveLayerId(restoredMeta.activeLayerId);
         }
-        const restoredName = (restoredMeta.name || 'Untitled').replace(/\*+$/, '').trim() || 'Untitled';
-        documentStoreActions.setDimensions(restoredDims);
-        documentStoreActions.setColorMode(restoredMeta.colorMode);
-        documentStoreActions.setCanvasTexture(restoredCanvasTexture);
-        documentStoreActions.setDocumentName(restoredName);
-        documentStoreActions.setSavedFileInfo(null);
-        documentStoreActions.setPerspectiveRuler(restoredPersp, { recordHistory: false });
-        documentStoreActions.setStraightRuler(restoredStraight, { recordHistory: false });
-        documentStoreActions.setAnimationTimeline(restoredAnim);
         if (typeof restoredMeta.defaultToneFrequency === 'number' && restoredMeta.defaultToneFrequency > 0) {
           setDefaultToneFrequency(restoredMeta.defaultToneFrequency);
         }
@@ -1327,18 +1447,41 @@ export function useDocumentLifecycle({
           colorMode: restoredMeta.colorMode,
           defaultFrequency: restoredMeta.defaultToneFrequency || undefined,
           layers: restoredLayers,
-          activeLayerId: restoredMeta.activeLayerId || restoredLayers[0]?.id || '',
+          activeLayerId: resolvedRestoredActiveLayerId,
           perspectiveRuler: restoredPersp,
           straightRuler: restoredStraight,
           animation: restoredAnim ?? undefined,
           canvasTexture: restoredCanvasTexture,
           workTimeMs: restoredWorkTimeMs,
         };
-        documentStoreActions.setDocuments((prev) => {
-          const filtered = prev.filter((d) => d.id !== session.session_id);
-          return [restoredDoc, ...filtered];
+        documentStoreActions.commitDocumentState({
+          documents: (prev) => {
+            const syncedPrev =
+              prevSnapshotLayers && prevActiveId
+                ? prev.map((d) =>
+                    d.id === prevActiveId
+                      ? {
+                          ...d,
+                          layers: prevSnapshotLayers,
+                          activeLayerId: prevSnapshotActiveLayerId || d.activeLayerId,
+                        }
+                      : d
+                  )
+                : prev;
+            const filtered = syncedPrev.filter((d) => d.id !== session.session_id);
+            return [restoredDoc, ...filtered];
+          },
+          activeDocumentId: session.session_id,
+          dimensions: restoredDims,
+          colorMode: restoredMeta.colorMode,
+          canvasTexture: restoredCanvasTexture,
+          documentName: restoredName,
+          activeLayerId: resolvedRestoredActiveLayerId,
+          savedFileInfo: null,
+          perspectiveRuler: restoredPersp,
+          straightRuler: restoredStraight,
+          animationTimeline: restoredAnim,
         });
-        documentStoreActions.setActiveDocumentId(session.session_id);
         uiStoreActions.setAppView('workspace');
         needsAdaptiveFitRef.current = true;
         pendingFitDimsRef.current = restoredDims;
@@ -2082,6 +2225,7 @@ export function useDocumentLifecycle({
 
 export interface DocumentLifecycleManagerProps {
   layers: LayerItem[];
+  layersSessionId?: string | null;
   activeLayerId: string;
   needsAdaptiveFitRef: React.MutableRefObject<boolean>;
   pendingFitDimsRef: React.MutableRefObject<CanvasDimensions | null>;
@@ -2109,6 +2253,7 @@ export interface DocumentLifecycleManagerProps {
 export const DocumentLifecycleManager: React.FC<DocumentLifecycleManagerProps> = React.memo(
   ({
     layers,
+    layersSessionId,
     activeLayerId,
     needsAdaptiveFitRef,
     pendingFitDimsRef,
@@ -2296,9 +2441,6 @@ export const DocumentLifecycleManager: React.FC<DocumentLifecycleManagerProps> =
       const initBg = latestSettings.defaultBgColor || '#ffffff';
       const initName = 'Untitled';
       const newDocId = `doc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      documentStoreActions.setDimensions(initDims);
-      documentStoreActions.setColorMode(initColorMode);
-      documentStoreActions.setDocumentName(initName);
       const { layers: initialLayers, activeLayerId: topId } = resetToNewCanvas(
         initDims,
         initBg,
@@ -2306,33 +2448,43 @@ export const DocumentLifecycleManager: React.FC<DocumentLifecycleManagerProps> =
         60,
         newDocId
       );
-      needsAdaptiveFitRef.current = true;
-      pendingFitDimsRef.current = initDims;
-      resetZoomAndCenter(initDims);
-      resetHistory(newDocId);
       artworkTimeTracker.initDocument(newDocId, 0);
       if (autoCreatedInitialDocIdRef) {
         autoCreatedInitialDocIdRef.current = newDocId;
       }
-      documentStoreActions.setPerspectiveRuler(null, { recordHistory: false });
-      documentStoreActions.setStraightRuler(null, { recordHistory: false });
-      documentStoreActions.setAnimationTimeline(null);
-      documentStoreActions.setDocuments([
-        {
-          id: newDocId,
-          name: initName,
-          dimensions: initDims,
-          colorMode: initColorMode,
-          layers: initialLayers,
-          activeLayerId: topId,
-          perspectiveRuler: null,
-          animation: null,
-          defaultFrequency: 60,
-          workTimeMs: 0,
-        },
-      ]);
-      documentStoreActions.setActiveDocumentId(newDocId);
+      documentStoreActions.commitDocumentState({
+        documents: [
+          {
+            id: newDocId,
+            name: initName,
+            dimensions: initDims,
+            colorMode: initColorMode,
+            layers: initialLayers,
+            activeLayerId: topId,
+            perspectiveRuler: null,
+            straightRuler: null,
+            animation: null,
+            canvasTexture: null,
+            defaultFrequency: 60,
+            workTimeMs: 0,
+          },
+        ],
+        activeDocumentId: newDocId,
+        dimensions: initDims,
+        colorMode: initColorMode,
+        canvasTexture: null,
+        documentName: initName,
+        activeLayerId: topId,
+        savedFileInfo: null,
+        perspectiveRuler: null,
+        straightRuler: null,
+        animationTimeline: null,
+      });
       uiStoreActions.setAppView('workspace');
+      needsAdaptiveFitRef.current = true;
+      pendingFitDimsRef.current = initDims;
+      resetZoomAndCenter(initDims);
+      resetHistory(newDocId);
     }, [
       autoCreatedInitialDocIdRef,
       needsAdaptiveFitRef,
@@ -2446,6 +2598,9 @@ export const DocumentLifecycleManager: React.FC<DocumentLifecycleManagerProps> =
     // 5. Keep active document tab's metadata (layers, activeLayerId, dimensions, colorMode) in sync
     useEffect(() => {
       if (!activeDocumentId) return;
+      // Isolation guard: never write layers belonging to a different/transitioning document
+      // into the currently active document tab's metadata.
+      if (layersSessionId !== undefined && layersSessionId !== activeDocumentId) return;
       documentStoreActions.setActiveLayerId(activeLayerId);
       documentStoreActions.setDocuments((prev) => {
         const curr = prev.find((d) => d.id === activeDocumentId);
@@ -2474,7 +2629,7 @@ export const DocumentLifecycleManager: React.FC<DocumentLifecycleManagerProps> =
             : d
         );
       });
-    }, [layers, activeLayerId, activeDocumentId, dimensions, colorMode]);
+    }, [layers, layersSessionId, activeLayerId, activeDocumentId, dimensions, colorMode]);
 
     // 6. Intercept OS/window close requests (Alt+F4, taskbar close, WM close) and protect
     //    against accidental page reloads (Ctrl+R, Cmd+R, F5, context-menu Reload, browser back/forward)

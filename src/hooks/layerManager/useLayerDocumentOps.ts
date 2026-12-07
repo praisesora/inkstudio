@@ -26,6 +26,8 @@ export function useLayerDocumentOps(
   const {
     dimensionsRef,
     activeSessionIdRef,
+    layersSessionIdRef,
+    setLayersSessionId,
     defaultToneFrequencyRef,
     thumbDebounceTimersRef,
     setLayers,
@@ -159,6 +161,7 @@ export function useLayerDocumentOps(
 
       documentStore.setActiveDocument(documentId) ?? documentStore.getOrCreateSession(documentId);
       activeSessionIdRef.current = documentId;
+      setLayersSessionId?.(documentId);
       if (nextDims) {
         dimensionsRef.current = nextDims;
       }
@@ -169,10 +172,18 @@ export function useLayerDocumentOps(
         nextActiveLayerId && nextLayers.some((l) => l.id === nextActiveLayerId)
           ? nextActiveLayerId
           : nextLayers.find((l) => l.type === 'raster')?.id || nextLayers[0]?.id || '';
-      setActiveLayerId(resolvedActiveId);
       void switchNativeDocument(documentId);
+      setActiveLayerId(resolvedActiveId);
     },
-    [activeSessionIdRef, dimensionsRef, layersRef, setActiveLayerId, setLayers, thumbDebounceTimersRef]
+    [
+      activeSessionIdRef,
+      dimensionsRef,
+      layersRef,
+      setActiveLayerId,
+      setLayers,
+      setLayersSessionId,
+      thumbDebounceTimersRef,
+    ]
   );
 
   const resetToNewCanvas = useCallback(
@@ -198,6 +209,7 @@ export function useLayerDocumentOps(
       const docId = targetDocumentId ?? activeSessionIdRef.current ?? `doc-${Date.now()}`;
       documentStore.setActiveDocument(docId) ?? documentStore.getOrCreateSession(docId);
       activeSessionIdRef.current = docId;
+      setLayersSessionId?.(docId);
 
       const bgId = `layer-bg-${docId}`;
       const topId = `layer-1-${docId}`;
@@ -211,7 +223,14 @@ export function useLayerDocumentOps(
         canvasTexture: canvasTexture ?? null,
       })
         .then((snap) => {
-          if (!snap || !Array.isArray(snap.layers) || activeSessionIdRef.current !== docId) return;
+          if (
+            !snap ||
+            !Array.isArray(snap.layers) ||
+            activeSessionIdRef.current !== docId ||
+            (layersSessionIdRef && layersSessionIdRef.current !== docId)
+          ) {
+            return;
+          }
           const bgMeta = snap.layers.find((l) => l && l.id === bgId);
           if (bgMeta?.thumbnailUrl) {
             setLayers((prev) =>
@@ -264,8 +283,10 @@ export function useLayerDocumentOps(
       defaultToneFrequencyRef,
       dimensionsRef,
       layersRef,
+      layersSessionIdRef,
       setActiveLayerId,
       setLayers,
+      setLayersSessionId,
       thumbDebounceTimersRef,
     ]
   );
@@ -275,10 +296,19 @@ export function useLayerDocumentOps(
       clearTimeout(timer);
     }
     thumbDebounceTimersRef.current.clear();
+    activeSessionIdRef.current = null;
+    setLayersSessionId?.(null);
     setLayers([]);
     layersRef.current = [];
     setActiveLayerId('');
-  }, [layersRef, setActiveLayerId, setLayers, thumbDebounceTimersRef]);
+  }, [
+    activeSessionIdRef,
+    layersRef,
+    setActiveLayerId,
+    setLayers,
+    setLayersSessionId,
+    thumbDebounceTimersRef,
+  ]);
 
   const loadDocument = useCallback(
     (doc: LoadedDocument, targetDocumentId?: string, skipIngest: boolean = false) => {
@@ -292,6 +322,9 @@ export function useLayerDocumentOps(
       if (docId) {
         documentStore.setActiveDocument(docId) ?? documentStore.getOrCreateSession(docId);
         activeSessionIdRef.current = docId;
+        setLayersSessionId?.(docId);
+      } else {
+        setLayersSessionId?.(null);
       }
 
       const topRaster = doc.layers.find((l) => l.type === 'raster');
@@ -304,7 +337,15 @@ export function useLayerDocumentOps(
       layersRef.current = doc.layers;
       setActiveLayerId(initialActiveId);
     },
-    [activeSessionIdRef, dimensionsRef, layersRef, setActiveLayerId, setLayers, thumbDebounceTimersRef]
+    [
+      activeSessionIdRef,
+      dimensionsRef,
+      layersRef,
+      setActiveLayerId,
+      setLayers,
+      setLayersSessionId,
+      thumbDebounceTimersRef,
+    ]
   );
 
   return {

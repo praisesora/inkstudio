@@ -98,6 +98,69 @@ export const documentStoreActions = {
     }));
   },
 
+  /**
+   * Atomically commits a document tab transition (create, open, select, close, restore)
+   * in a single store update so subscribers and React effects never observe torn state where
+   * active metadata (dimensions, colorMode, rulers) belongs to one document while
+   * `activeDocumentId` still points to another.
+   */
+  commitDocumentState(patch: {
+    documents?: DocumentTab[] | ((prev: DocumentTab[]) => DocumentTab[]);
+    activeDocumentId?: string | null;
+    dimensions?: CanvasDimensions;
+    colorMode?: CanvasColorMode;
+    canvasTexture?: CanvasTextureSettings | null;
+    documentName?: string;
+    activeLayerId?: string;
+    savedFileInfo?: SavedFileInfo | null;
+    perspectiveRuler?: PerspectiveRuler | null;
+    straightRuler?: StraightRuler | null;
+    animationTimeline?: AnimationTimeline | null;
+  }): void {
+    useDocumentStore.setState((prev) => {
+      const next: Partial<DocumentStoreState> = {};
+      if (patch.documents !== undefined) {
+        next.documents =
+          typeof patch.documents === 'function' ? patch.documents(prev.documents) : patch.documents;
+      }
+      if (patch.activeDocumentId !== undefined) {
+        next.activeDocumentId = patch.activeDocumentId;
+      }
+      if (patch.dimensions !== undefined) {
+        next.dimensions = {
+          width: patch.dimensions.width,
+          height: patch.dimensions.height,
+          ...(patch.dimensions.dpi !== undefined ? { dpi: patch.dimensions.dpi } : {}),
+        };
+      }
+      if (patch.colorMode !== undefined) {
+        next.colorMode = patch.colorMode;
+      }
+      if (patch.canvasTexture !== undefined) {
+        next.canvasTexture = sanitizeCanvasTextureSettings(patch.canvasTexture);
+      }
+      if (patch.documentName !== undefined) {
+        next.documentName = patch.documentName;
+      }
+      if (patch.activeLayerId !== undefined) {
+        next.activeLayerId = patch.activeLayerId;
+      }
+      if (patch.savedFileInfo !== undefined) {
+        next.savedFileInfo = patch.savedFileInfo;
+      }
+      if (patch.perspectiveRuler !== undefined) {
+        next.perspectiveRuler = patch.perspectiveRuler;
+      }
+      if (patch.straightRuler !== undefined) {
+        next.straightRuler = patch.straightRuler;
+      }
+      if (patch.animationTimeline !== undefined) {
+        next.animationTimeline = patch.animationTimeline;
+      }
+      return next;
+    });
+  },
+
   setActiveDocumentId(id: string | null): void {
     useDocumentStore.setState({ activeDocumentId: id });
   },

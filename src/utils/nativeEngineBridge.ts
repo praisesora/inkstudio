@@ -2267,7 +2267,8 @@ export async function saveNativeInkDocumentWithDialog(
 export async function switchNativeDocument(
   docId: string
 ): Promise<NativeDocumentMetaSnapshot | null> {
-  if (!(await ensureNativeBridgeActive())) return null;
+  if (!cachedNativeActive && !(await ensureNativeBridgeActive())) return null;
+  if (!isTauriDesktopRuntime()) return null;
   try {
     return await invokeNative<NativeDocumentMetaSnapshot>('native_engine_switch_document', {
       docId,

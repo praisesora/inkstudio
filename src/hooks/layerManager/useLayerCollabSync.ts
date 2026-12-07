@@ -35,6 +35,7 @@ export function useLayerCollabSync(
   const {
     dimensionsRef,
     activeSessionIdRef,
+    setLayersSessionId,
     thumbDebounceTimersRef,
     setLayers,
     layersRef,
@@ -348,6 +349,7 @@ export function useLayerCollabSync(
       const docId = targetDocumentId ?? activeSessionIdRef.current ?? `doc-collab-${Date.now()}`;
       documentStore.setActiveDocument(docId) ?? documentStore.getOrCreateSession(docId);
       activeSessionIdRef.current = docId;
+      setLayersSessionId?.(docId);
 
       if (syncDims) {
         dimensionsRef.current = syncDims;
@@ -401,6 +403,7 @@ export function useLayerCollabSync(
       layersRef,
       setActiveLayerId,
       setLayers,
+      setLayersSessionId,
       thumbDebounceTimersRef,
     ]
   );

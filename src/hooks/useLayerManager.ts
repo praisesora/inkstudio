@@ -62,6 +62,14 @@ export function useLayerManager({
   const thumbDebounceTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
 
   const [layers, setLayers] = useState<LayerItem[]>([]);
+  const [layersSessionId, setLayersSessionIdState] = useState<string | null>(
+    activeSessionId ?? null
+  );
+  const layersSessionIdRef = useRef<string | null>(layersSessionId);
+  const setLayersSessionId = useCallback((docId: string | null) => {
+    layersSessionIdRef.current = docId;
+    setLayersSessionIdState(docId);
+  }, []);
   const [activeLayerId, setActiveLayerIdState] = useState<string>('');
   const [selectedLayerIds, setSelectedLayerIdsState] = useState<string[]>([]);
   const [soloLayerId, setSoloLayerId] = useState<string | null>(null);
@@ -77,7 +85,13 @@ export function useLayerManager({
   // Subscribe to async 64x64 layer & mask PNG thumbnails rendered on Rust Rayon workers
   useEffect(() => {
     return subscribeNativeThumbnails((ev) => {
-      if (activeSessionIdRef.current && ev.docId !== activeSessionIdRef.current) return;
+      if (
+        !activeSessionIdRef.current ||
+        ev.docId !== activeSessionIdRef.current ||
+        (layersSessionIdRef.current !== null && ev.docId !== layersSessionIdRef.current)
+      ) {
+        return;
+      }
       if (!ev.updates || ev.updates.length === 0) return;
       const updateMap = new Map(ev.updates.map((u) => [u.layerId, u]));
       setLayers((prev) => {
@@ -117,6 +131,15 @@ export function useLayerManager({
       isInitialLayerMount.current = false;
       return;
     }
+    if (!activeSessionId) {
+      lastDirtyStructRef.current = { sessionId: null, sig: '' };
+      return;
+    }
+    // Isolation guard: never mark `activeSessionId` dirty or log recovery mutations if
+    // the current `layers` array still belongs to a different/transitioning document.
+    if (layersSessionId !== activeSessionId) {
+      return;
+    }
     const sId = activeSessionId || recoveryService.getCurrentSessionId();
     if (sId && layers.length > 0) {
       const structSig = layers
@@ -126,26 +149,22 @@ export function useLayerManager({
         )
         .join(';');
 
-      if (activeSessionId) {
-        if (lastDirtyStructRef.current.sessionId !== activeSessionId) {
-          lastDirtyStructRef.current = { sessionId: activeSessionId, sig: structSig };
-        } else if (
-          lastDirtyStructRef.current.sig &&
-          lastDirtyStructRef.current.sig !== structSig
-        ) {
-          lastDirtyStructRef.current = { sessionId: activeSessionId, sig: structSig };
-          documentStoreActions.markDocumentDirty(activeSessionId, true);
-        }
+      if (lastDirtyStructRef.current.sessionId !== activeSessionId) {
+        lastDirtyStructRef.current = { sessionId: activeSessionId, sig: structSig };
+      } else if (
+        lastDirtyStructRef.current.sig &&
+        lastDirtyStructRef.current.sig !== structSig
+      ) {
+        lastDirtyStructRef.current = { sessionId: activeSessionId, sig: structSig };
+        documentStoreActions.markDocumentDirty(activeSessionId, true);
       }
 
       const sig = `${activeLayerId}|${structSig}`;
       if (sig === lastLoggedLayersSigRef.current) return;
       lastLoggedLayersSigRef.current = sig;
       recoveryService.logLayerMutation(sId, 'update', layers, activeLayerId);
-    } else if (!activeSessionId) {
-      lastDirtyStructRef.current = { sessionId: null, sig: '' };
     }
-  }, [layers, activeSessionId, activeLayerId]);
+  }, [layers, layersSessionId, activeSessionId, activeLayerId]);
 
   const setSelectedLayerIds = useCallback((ids: string[] | ((prev: string[]) => string[])) => {
     setSelectedLayerIdsState((prev) => {
@@ -241,6 +260,8 @@ export function useLayerManager({
     dimensions: _dimensions,
     dimensionsRef,
     activeSessionIdRef,
+    layersSessionIdRef,
+    setLayersSessionId,
     defaultToneFrequencyRef,
     thumbDebounceTimersRef,
     layers,
@@ -346,6 +367,7 @@ export function useLayerManager({
   return {
     layers,
     layersRef,
+    layersSessionId,
     setLayers,
     activeLayerId,
     setActiveLayerId,

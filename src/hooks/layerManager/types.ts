@@ -18,6 +18,8 @@ export interface LayerManagerContext {
   dimensions: CanvasDimensions;
   dimensionsRef: MutableRefObject<CanvasDimensions>;
   activeSessionIdRef: MutableRefObject<string | null>;
+  layersSessionIdRef?: MutableRefObject<string | null>;
+  setLayersSessionId?: (docId: string | null) => void;
   defaultToneFrequencyRef: MutableRefObject<number>;
   thumbDebounceTimersRef: MutableRefObject<Map<string, ReturnType<typeof setTimeout>>>;
   layers: LayerItem[];
