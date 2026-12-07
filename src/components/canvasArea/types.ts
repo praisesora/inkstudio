@@ -373,7 +373,56 @@ export function extractCoalescedEvents(e: React.PointerEvent<HTMLElement>): Poin
           Number.isFinite(last.clientY) &&
           Math.hypot(last.clientX - native.clientX, last.clientY - native.clientY) <= 1.5
         ) {
-          return coalesced as unknown as PointerEvent[];
+          const nativePid = typeof native.pointerId === 'number' ? native.pointerId : null;
+          const nativeFarFromOrigin = Math.hypot(native.clientX, native.clientY) > 50;
+          let allValid = true;
+          for (let i = 0; i < coalesced.length; i++) {
+            const ev = coalesced[i];
+            if (!ev || !Number.isFinite(ev.clientX) || !Number.isFinite(ev.clientY)) {
+              allValid = false;
+              break;
+            }
+            if (
+              nativePid !== null &&
+              typeof ev.pointerId === 'number' &&
+              ev.pointerId !== nativePid
+            ) {
+              allValid = false;
+              break;
+            }
+            // Reject uninitialized (0, 0) intermediate Chromium/WebView2 coalesced packets
+            // when the dispatching event and adjacent packet are far away from the origin.
+            if (
+              nativeFarFromOrigin &&
+              i + 1 < coalesced.length &&
+              ev.clientX === 0 &&
+              ev.clientY === 0
+            ) {
+              const next = coalesced[i + 1];
+              if (next && Math.hypot(next.clientX, next.clientY) > 50) {
+                allValid = false;
+                break;
+              }
+            }
+            // Reject an isolated single-packet interior teleport that shoots >250px away
+            // and immediately returns to its neighbors within the same coalesced batch.
+            if (i > 0 && i + 1 < coalesced.length) {
+              const prev = coalesced[i - 1];
+              const next = coalesced[i + 1];
+              if (prev && next) {
+                const dPrev = Math.hypot(ev.clientX - prev.clientX, ev.clientY - prev.clientY);
+                const dNext = Math.hypot(next.clientX - ev.clientX, next.clientY - ev.clientY);
+                const dSpan = Math.hypot(next.clientX - prev.clientX, next.clientY - prev.clientY);
+                if (dPrev > 250 && dNext > 250 && dSpan < Math.min(dPrev, dNext) * 0.2) {
+                  allValid = false;
+                  break;
+                }
+              }
+            }
+          }
+          if (allValid) {
+            return coalesced as unknown as PointerEvent[];
+          }
         }
       }
     } catch {}
