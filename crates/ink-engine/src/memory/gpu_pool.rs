@@ -2181,10 +2181,7 @@ impl GpuTilePool {
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
         });
-        let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        rx.recv()
-            .map_err(|_| "GPU readback channel closed".to_string())?
-            .map_err(|e| format!("GPU readback map_async failed: {e}"))?;
+        crate::gpu_sync::wait_for_buffer_map(device, &staging, None, &rx, "GPU tile readback")?;
 
         let data = slice
             .get_mapped_range()

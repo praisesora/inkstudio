@@ -965,8 +965,7 @@ impl DirtyBrushGpuBank {
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
         });
-        let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        rx.recv().ok()?.ok()?;
+        crate::gpu_sync::wait_for_buffer_map(device, &staging, None, &rx, "Bristle readback").ok()?;
         let mapped = slice.get_mapped_range().ok()?;
         let slots: Vec<GpuBristleSlot> = bytemuck::cast_slice(&mapped).to_vec();
         drop(mapped);

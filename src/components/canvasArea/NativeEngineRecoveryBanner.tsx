@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { AlertTriangle, Copy, Check, Loader2, RotateCw } from 'lucide-react';
 import {
+  getNativeEngineCrashMessage,
   getNativeEngineStatus,
   isTauriDesktopRuntime,
   NativeEngineStatus,
@@ -28,9 +29,19 @@ export const NativeEngineRecoveryBanner: React.FC<NativeEngineRecoveryBannerProp
   const [isRestarting, setIsRestarting] = useState(false);
   const [restartError, setRestartError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [crashMessage, setCrashMessage] = useState<string | null>(() =>
+    getNativeEngineCrashMessage()
+  );
 
   const isDesktop = isTauriDesktopRuntime();
   const shouldProbe = isDesktop && hasOpenDocument && !nativeActive;
+
+  useEffect(() => {
+    if (!isDesktop || typeof window === 'undefined') return;
+    const onCrash = () => setCrashMessage(getNativeEngineCrashMessage());
+    window.addEventListener('ink:native-engine-crashed', onCrash);
+    return () => window.removeEventListener('ink:native-engine-crashed', onCrash);
+  }, [isDesktop]);
 
   useEffect(() => {
     if (!shouldProbe) {
@@ -63,7 +74,9 @@ export const NativeEngineRecoveryBanner: React.FC<NativeEngineRecoveryBannerProp
     return null;
   }
 
-  if (status.initializing) {
+  const isCrash = crashMessage !== null;
+
+  if (status.initializing && !isCrash) {
     return (
       <div
         data-testid="native-engine-initializing-banner"
@@ -106,14 +119,32 @@ export const NativeEngineRecoveryBanner: React.FC<NativeEngineRecoveryBannerProp
     }
   };
 
+  const handleRestart = async () => {
+    setIsRestarting(true);
+    setRestartError(null);
+    try {
+      const { relaunch } = await import('@tauri-apps/plugin-process');
+      await relaunch();
+    } catch (err) {
+      setIsRestarting(false);
+      setRestartError(
+        err instanceof Error ? err.message : t('Please restart Ink Studio manually.')
+      );
+    }
+  };
+
   const handleCopyDiagnostics = async () => {
     const diagText = [
-      'InkStudio Native DX12 Startup Diagnostics',
+      isCrash
+        ? 'InkStudio Native DX12 Render Thread Crash'
+        : 'InkStudio Native DX12 Startup Diagnostics',
       `Active: ${status.active}`,
       `Adapter: ${status.adapterName || 'none'}`,
       `Backend: ${status.backend || 'DX12'}`,
       `Composition: ${status.compositionMode || 'unknown'}`,
-      `Error: ${status.initError || 'Unknown initialization failure'}`,
+      isCrash
+        ? `Crash: ${crashMessage}`
+        : `Error: ${status.initError || 'Unknown initialization failure'}`,
       `Log File: ${status.logPath || 'unavailable'}`,
     ].join('\n');
     try {
@@ -138,19 +169,27 @@ export const NativeEngineRecoveryBanner: React.FC<NativeEngineRecoveryBannerProp
           </div>
           <div className="min-w-0 space-y-1">
             <h2 className="text-sm font-semibold text-ui-primary">
-              {t('Graphics Engine Failed to Initialize')}
+              {isCrash
+                ? t('Graphics Engine Stopped')
+                : t('Graphics Engine Failed to Initialize')}
             </h2>
             <p className="text-xs text-ui-secondary leading-relaxed">
-              {t(
-                'Ink Studio could not start its DirectX 12 canvas renderer on your graphics driver. Switching to Software Compatibility Mode (WARP) usually resolves GPU driver or overlay conflicts.'
-              )}
+              {isCrash
+                ? t(
+                    'The DirectX 12 canvas renderer stopped unexpectedly, so the canvas can no longer be drawn on. Save your work if you can, then restart Ink Studio. If it keeps happening, Software Compatibility Mode (WARP) avoids GPU driver problems.'
+                  )
+                : t(
+                    'Ink Studio could not start its DirectX 12 canvas renderer on your graphics driver. Switching to Software Compatibility Mode (WARP) usually resolves GPU driver or overlay conflicts.'
+                  )}
             </p>
           </div>
         </div>
 
         <div className="rounded-ui-sm bg-ui-header border border-ui-subtle p-3 space-y-1.5 text-[11px] font-ui-mono">
           <div className="text-ui-warning break-words">
-            {status.initError || t('DirectX 12 renderer did not become active.')}
+            {isCrash
+              ? crashMessage
+              : status.initError || t('DirectX 12 renderer did not become active.')}
           </div>
           {status.logPath && (
             <div className="text-ui-muted break-all">
@@ -174,11 +213,26 @@ export const NativeEngineRecoveryBanner: React.FC<NativeEngineRecoveryBannerProp
             {copied ? <Check className="w-3.5 h-3.5 text-ui-success" /> : <Copy className="w-3.5 h-3.5" />}
             <span>{copied ? t('Copied') : t('Copy Diagnostics')}</span>
           </button>
+          {isCrash && (
+            <button
+              type="button"
+              disabled={isRestarting}
+              onClick={() => void handleRestart()}
+              className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-ui-sm bg-ui-accent text-ui-accent-contrast text-xs font-medium cursor-pointer hover:opacity-90 disabled:opacity-50 transition-opacity"
+            >
+              <RotateCw className={`w-3.5 h-3.5 ${isRestarting ? 'animate-spin' : ''}`} />
+              <span>{isRestarting ? t('Restarting...') : t('Restart Ink Studio')}</span>
+            </button>
+          )}
           <button
             type="button"
             disabled={isRestarting}
             onClick={() => void handleSwitchToWarpAndRestart()}
-            className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-ui-sm bg-ui-accent text-ui-accent-contrast text-xs font-medium cursor-pointer hover:opacity-90 disabled:opacity-50 transition-opacity"
+            className={
+              isCrash
+                ? 'flex items-center gap-1.5 px-3 py-1.5 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-default text-xs text-ui-primary cursor-pointer disabled:opacity-50 transition-colors'
+                : 'flex items-center gap-1.5 px-3.5 py-1.5 rounded-ui-sm bg-ui-accent text-ui-accent-contrast text-xs font-medium cursor-pointer hover:opacity-90 disabled:opacity-50 transition-opacity'
+            }
           >
             <RotateCw className={`w-3.5 h-3.5 ${isRestarting ? 'animate-spin' : ''}`} />
             <span>

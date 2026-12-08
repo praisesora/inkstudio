@@ -938,6 +938,9 @@ pub enum EngineEvent {
     /// Emitted immediately after DX12 device-lost recovery finishes recreating the GPU device,
     /// re-uploading cached custom brush tips & paper textures, and scheduling document sync.
     DeviceRecovered,
+    /// Emitted once when the render thread panicked and stopped. The engine accepts no more
+    /// commands after this; the host must stop routing input to it.
+    EngineCrashed { message: String },
 }
 
 /// Raw GPU surface target accepted by `ink-engine` without depending on Tauri/wry/WinUI.

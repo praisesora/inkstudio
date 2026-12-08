@@ -982,6 +982,8 @@ export async function initNativeEngineBridge(): Promise<boolean> {
       const resolved = Boolean(active);
       if (!resolved) {
         initPromise = null;
+      } else {
+        installEngineCrashWatcher();
       }
       setCachedNativeActive(resolved);
       return resolved;
@@ -3041,6 +3043,35 @@ export function subscribeNativeEngineReady(
  */
 export function subscribeNativeDeviceRecovered(cb: () => void): () => void {
   return subscribeTauriEvent<unknown>(EVENT_DEVICE_RECOVERED, () => cb());
+}
+
+const EVENT_ENGINE_CRASHED = 'native-engine://engine-crashed';
+let engineCrashWatcherInstalled = false;
+let nativeEngineCrashMessage: string | null = null;
+
+/** Message of the native render-thread crash this session, or `null` if it never crashed. */
+export function getNativeEngineCrashMessage(): string | null {
+  return nativeEngineCrashMessage;
+}
+
+/**
+ * The native render thread died. The host already cleared `ENGINE_ACTIVE`; mirror that here so
+ * pointer handlers stop routing strokes into a dead engine, and broadcast
+ * `ink:native-engine-crashed` (detail: message) for UI that wants to tell the user.
+ */
+function installEngineCrashWatcher(): void {
+  if (engineCrashWatcherInstalled || !isTauriDesktopRuntime()) return;
+  engineCrashWatcherInstalled = true;
+  subscribeTauriEvent<string>(EVENT_ENGINE_CRASHED, (message) => {
+    console.error('[native-engine] render thread stopped:', message);
+    nativeEngineCrashMessage = typeof message === 'string' && message ? message : 'unknown error';
+    // Drop the cached "active" answer so later readiness checks re-ask the host.
+    initPromise = null;
+    setCachedNativeActive(false);
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('ink:native-engine-crashed', { detail: message }));
+    }
+  });
 }
 
 // ---------------------------------------------------------------------------

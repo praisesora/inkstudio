@@ -298,6 +298,7 @@ impl EngineHandle {
 
                 let stroke_active_panic_guard = Arc::clone(&stroke_active_thread);
                 let running_panic_guard = Arc::clone(&running_thread);
+                let crash_event_tx = event_tx.clone();
                 let mut state = EngineThreadState::new(
                     renderer,
                     config,
@@ -326,6 +327,7 @@ impl EngineHandle {
                     eprintln!("[ink-engine] Render loop panicked (stopping cleanly): {panic_msg}");
                     stroke_active_panic_guard.store(false, Ordering::SeqCst);
                     running_panic_guard.store(false, Ordering::SeqCst);
+                    let _ = crash_event_tx.send(EngineEvent::EngineCrashed { message: panic_msg });
                 }
             })
             .map_err(|e| format!("Failed to spawn ink-engine thread: {e}"))?;
@@ -4980,7 +4982,7 @@ impl EngineThreadState {
         if self.perf_counters.gpu_sync_profiling.load(Ordering::Relaxed) {
             if let Some(renderer) = self.renderer.0.as_ref() {
                 let t_gpu = std::time::Instant::now();
-                let _ = renderer.device().poll(wgpu::PollType::wait_indefinitely());
+                let _ = crate::gpu_sync::wait_idle(renderer.device());
                 add_elapsed_ns(&self.perf_counters.ns_gpu_wait, t_gpu);
             }
         }

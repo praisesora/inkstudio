@@ -479,7 +479,7 @@ impl GpuRenderer {
         if env.device_error_flag.load(Ordering::Acquire) {
             return None;
         }
-        let _ = env.device.poll(wgpu::PollType::wait_indefinitely());
+        let _ = crate::gpu_sync::wait_idle(&env.device);
         Some((env.device.clone(), env.queue.clone()))
     }
 
@@ -500,7 +500,7 @@ impl GpuRenderer {
             return None;
         }
         // Reclaim any GPU textures/buffers dropped by prior tests before allocating new pools.
-        let _ = env.device.poll(wgpu::PollType::wait_indefinitely());
+        let _ = crate::gpu_sync::wait_idle(&env.device);
         let device = env.device.clone();
         let queue = env.queue.clone();
         let format = wgpu::TextureFormat::Bgra8Unorm;
@@ -3162,10 +3162,7 @@ impl GpuRenderer {
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
         });
-        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
-        rx.recv()
-            .map_err(|_| "Headless readback channel closed".to_string())?
-            .map_err(|e| format!("Headless readback map_async failed: {e}"))?;
+        crate::gpu_sync::wait_for_buffer_map(&self.device, &staging, None, &rx, "Headless readback")?;
 
         let mapped = slice
             .get_mapped_range()
@@ -4224,7 +4221,7 @@ impl GpuRenderer {
             self.queue.present(frame);
             self.commit_after_present_if_needed();
         } else {
-            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+            let _ = crate::gpu_sync::wait_idle(&self.device);
         }
 
         let _ = (&self.instance, &self.adapter);
@@ -4435,7 +4432,7 @@ impl GpuRenderer {
             self.queue.present(frame);
             self.commit_after_present_if_needed();
         } else {
-            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+            let _ = crate::gpu_sync::wait_idle(&self.device);
         }
 
         // Keep references alive through instance/adapter fields

@@ -2161,19 +2161,15 @@ impl NaturalPaintTilePools {
         let n = coords_slots.len();
         let commit_impasto = self.impasto_dirty;
 
-        let max_color_chunk = (tile_pool.capacity() as usize / 2).max(1);
-        let max_single_chunk = if commit_impasto {
-            max_color_chunk.min((tile_pool.impasto_capacity() as usize / 2).max(1))
+        let pool_capacity = if commit_impasto {
+            (tile_pool.capacity() as usize).min(tile_pool.impasto_capacity() as usize)
         } else {
-            max_color_chunk
+            tile_pool.capacity() as usize
         };
-        // When spanning multiple chunks, halve chunk size so 2 double-buffered chunks can be
-        // pinned & in-flight simultaneously without colliding on GpuTilePool atlas slots!
-        let chunk_size = if n > max_single_chunk {
-            (max_single_chunk / 2).max(1)
-        } else {
-            max_single_chunk
-        };
+        // Pool-pinning rule + hard cap so `commit_rgba8_storage` (bound whole) stays within
+        // `max_storage_buffer_binding_size` and the MAP_READ staging stays small.
+        let chunk_size =
+            crate::gpu_sync::commit_chunk_tiles(device, pool_capacity, n, BYTES_32BIT);
 
         let max_req = n.min(chunk_size);
         self.ensure_commit_staging_buffers(device, max_req, commit_impasto);
@@ -2494,20 +2490,22 @@ impl NaturalPaintTilePools {
                 }
             };
 
-            let _ = device.poll(wgpu::PollType::Wait {
-                submission_index: Some(fl.sub_idx),
-                timeout: None,
-            });
-
             let color_staging = pools.commit_color_staging[fl.rb_idx]
                 .as_ref()
                 .expect("commit_color_staging allocated");
-            let c_recv = fl
-                .rx_c
-                .recv()
-                .map_err(|_| "NaturalPaint color commit channel closed".to_string())
-                .and_then(|r| r.map_err(|e| format!("NaturalPaint color commit map failed: {e}")));
+            let c_recv = crate::gpu_sync::wait_for_buffer_map(
+                device,
+                color_staging,
+                Some(fl.sub_idx.clone()),
+                &fl.rx_c,
+                "NaturalPaint color commit",
+            );
             if let Err(err) = c_recv {
+                if let Some(hs) = pools.commit_height_staging[fl.rb_idx].as_ref() {
+                    if fl.rx_h.is_some() {
+                        hs.unmap();
+                    }
+                }
                 unpin_chunk(tile_pool);
                 return Err(err);
             }
@@ -2533,12 +2531,13 @@ impl NaturalPaintTilePools {
                 let hs = pools.commit_height_staging[fl.rb_idx]
                     .as_ref()
                     .expect("commit_height_staging allocated");
-                let h_recv = rx_h
-                    .recv()
-                    .map_err(|_| "NaturalPaint impasto commit channel closed".to_string())
-                    .and_then(|r| {
-                        r.map_err(|e| format!("NaturalPaint impasto commit map failed: {e}"))
-                    });
+                let h_recv = crate::gpu_sync::wait_for_buffer_map(
+                    device,
+                    hs,
+                    Some(fl.sub_idx),
+                    &rx_h,
+                    "NaturalPaint impasto commit",
+                );
                 if let Err(err) = h_recv {
                     unpin_chunk(tile_pool);
                     return Err(err);

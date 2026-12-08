@@ -107,6 +107,7 @@ pub const EVENT_AUTO_CREATED_CEL: &str = "native-engine://auto-created-cel";
 pub const EVENT_VIEWPORT_INVALIDATED: &str = "native-engine://viewport-invalidated";
 pub const EVENT_DEVICE_RECOVERED: &str = "native-engine://device-recovered";
 pub const EVENT_READY: &str = "native-engine://ready";
+pub const EVENT_ENGINE_CRASHED: &str = "native-engine://engine-crashed";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1575,6 +1576,10 @@ mod win_host {
                                                 diag.last_device_lost_reason
                                             ));
                                         }
+                                        mark_engine_crashed(
+                                            &app_handle,
+                                            "engine event channel closed",
+                                        );
                                         break;
                                     };
                                     match evt {
@@ -1686,6 +1691,9 @@ mod win_host {
                                             ));
                                             let _ = app_handle.emit(EVENT_DEVICE_RECOVERED, ());
                                         }
+                                        EngineEvent::EngineCrashed { message } => {
+                                            mark_engine_crashed(&app_handle, &message);
+                                        }
                                     }
                                 }
                             }
@@ -1776,6 +1784,28 @@ mod win_host {
 
     pub fn is_active() -> bool {
         ENGINE_ACTIVE.load(Ordering::Acquire)
+    }
+
+    /// The render thread died (panic, or its event channel closed outside shutdown). Stop
+    /// treating the engine as live so the mouse hook, Navigator and document IPCs fall back
+    /// instead of waiting on a dead thread, log the cause, and tell the UI once.
+    fn mark_engine_crashed(app_handle: &tauri::AppHandle, message: &str) {
+        if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+            return;
+        }
+        if !ENGINE_ACTIVE.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        *STROKE_ACTIVE_FLAG.write() = None;
+        log_engine_line(&format!("FATAL: native render thread stopped: {message}"));
+        // Nothing presents into the swapchain any more: detach it so DirectComposition stops
+        // showing the last frozen frame (canvas + cursor) over the web UI.
+        if let Ok(guard) = RUNTIME.lock() {
+            if let Some(rt) = guard.as_ref() {
+                rt.dcomp.clear_content();
+            }
+        }
+        let _ = app_handle.emit(EVENT_ENGINE_CRASHED, message.to_string());
     }
 
     pub fn is_stroke_active() -> bool {

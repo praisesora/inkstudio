@@ -2143,6 +2143,110 @@ impl GpuBrushEngine {
             self.last_stroke_angle_rad = last.extra[3];
         }
 
+        // A huge brush (e.g. 2000 px ≈ 81 tiles per dab) dragged fast can produce thousands of
+        // (tile, dab) pairs in one frame. One submit of all of them risks the Windows 2 s GPU
+        // watchdog (TDR) and an instance buffer above `max_storage_buffer_binding_size`. Split
+        // into consecutive batches in dab order: later batches `Load` the tiles earlier ones
+        // wrote, so the result is the same as one big batch.
+        let budget = self.stamp_pair_budget(device);
+        let primary_ranges = self.split_dabs_by_pair_budget(primary_dabs, budget);
+        if primary_ranges.len() <= 1
+            && self.dab_tile_pairs_total(primary_dabs) + self.dab_tile_pairs_total(secondary_dabs)
+                <= budget
+        {
+            return self.stamp_dabs_batch(device, queue, primary_dabs, secondary_dabs);
+        }
+        let p_len = primary_dabs.len();
+        let s_len = secondary_dabs.len();
+        let mut touched = Vec::new();
+        let primary_ranges = if p_len == 0 { vec![0..0] } else { primary_ranges };
+        for r in primary_ranges {
+            // Secondary (dual brush) dabs follow the primary stroke: split them proportionally,
+            // then by budget in case the secondary tip is the large one.
+            let (s0, s1) = if p_len == 0 {
+                (0, s_len)
+            } else {
+                (s_len * r.start / p_len, s_len * r.end / p_len)
+            };
+            let sec = &secondary_dabs[s0..s1];
+            let mut sec_ranges = self.split_dabs_by_pair_budget(sec, budget).into_iter();
+            let first_sec = sec_ranges.next().unwrap_or(0..0);
+            touched.extend(self.stamp_dabs_batch(
+                device,
+                queue,
+                &primary_dabs[r],
+                &sec[first_sec],
+            ));
+            for sr in sec_ranges {
+                touched.extend(self.stamp_dabs_batch(device, queue, &[], &sec[sr]));
+            }
+        }
+        touched
+    }
+
+    /// Max (tile, dab) pairs per stamp submit: a GPU-time budget (well under the 2 s TDR even
+    /// for 256×256 full-tile dabs on an iGPU) that also keeps the instance buffer within the
+    /// device's storage-binding and buffer-size limits.
+    fn stamp_pair_budget(&self, device: &wgpu::Device) -> usize {
+        const MAX_STAMP_PAIRS_PER_SUBMIT: usize = 8192;
+        let limits = device.limits();
+        let max_bytes = (limits.max_storage_buffer_binding_size as u64).min(limits.max_buffer_size);
+        let by_limits = (max_bytes / std::mem::size_of::<GpuBrushDab>() as u64) as usize;
+        MAX_STAMP_PAIRS_PER_SUBMIT.min(by_limits).max(1)
+    }
+
+    /// Number of document tiles `dab` overlaps, counted exactly as `bin_and_alloc_stream` bins it.
+    fn dab_tile_pairs(&self, dab: &GpuBrushDab) -> usize {
+        let max_tx = (self.doc_width.saturating_sub(1) / TILE_SIZE as u32) as i32;
+        let max_ty = (self.doc_height.saturating_sub(1) / TILE_SIZE as u32) as i32;
+        let (min_x, min_y, max_x, max_y) = dab.doc_bounds();
+        let tx0 = (min_x.floor() as i32).div_euclid(TILE_SIZE as i32).max(0);
+        let ty0 = (min_y.floor() as i32).div_euclid(TILE_SIZE as i32).max(0);
+        let tx1 = (max_x.ceil() as i32).div_euclid(TILE_SIZE as i32).min(max_tx);
+        let ty1 = (max_y.ceil() as i32).div_euclid(TILE_SIZE as i32).min(max_ty);
+        if tx0 > tx1 || ty0 > ty1 {
+            return 0;
+        }
+        ((tx1 - tx0 + 1) as usize) * ((ty1 - ty0 + 1) as usize)
+    }
+
+    fn dab_tile_pairs_total(&self, dabs: &[GpuBrushDab]) -> usize {
+        dabs.iter().map(|d| self.dab_tile_pairs(d)).sum()
+    }
+
+    /// Splits `dabs` into consecutive ranges of at most `budget` (tile, dab) pairs each
+    /// (a single dab larger than the budget gets a range of its own).
+    fn split_dabs_by_pair_budget(
+        &self,
+        dabs: &[GpuBrushDab],
+        budget: usize,
+    ) -> Vec<std::ops::Range<usize>> {
+        let mut ranges = Vec::new();
+        let mut start = 0usize;
+        let mut acc = 0usize;
+        for (i, d) in dabs.iter().enumerate() {
+            let c = self.dab_tile_pairs(d);
+            if i > start && acc + c > budget {
+                ranges.push(start..i);
+                start = i;
+                acc = 0;
+            }
+            acc += c;
+        }
+        if start < dabs.len() {
+            ranges.push(start..dabs.len());
+        }
+        ranges
+    }
+
+    /// One stamp submit for a batch already within [`Self::stamp_pair_budget`].
+    fn stamp_dabs_batch(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        primary_dabs: &[GpuBrushDab],
+        secondary_dabs: &[GpuBrushDab],
+    ) -> Vec<TileCoord> {
         let primary_brush = self.active_brush.clone();
         let secondary_brush = if !secondary_dabs.is_empty() {
             self.active_brush.build_secondary_brush_config()
@@ -2929,6 +3033,22 @@ impl GpuBrushEngine {
         dabs: &[GpuBrushDab],
         allow_per_dab_paper: bool,
     ) -> Vec<TileCoord> {
+        let budget = self.stamp_pair_budget(device);
+        let ranges = self.split_dabs_by_pair_budget(dabs, budget);
+        if ranges.len() > 1 {
+            let mut touched = Vec::new();
+            for r in ranges {
+                touched.extend(self.stamp_stream_into_pool(
+                    device,
+                    queue,
+                    is_primary,
+                    brush,
+                    &dabs[r],
+                    allow_per_dab_paper,
+                ));
+            }
+            return touched;
+        }
         // 1-2. Bin dabs into overlapping 256×256 tiles, allocate slots, flatten instances
         let mut flat_instances: Vec<GpuBrushDab> = Vec::with_capacity(dabs.len() * 2);
         let (tile_jobs, newly_touched) =
@@ -3629,12 +3749,12 @@ impl GpuBrushEngine {
         // Chunk commits cleanly and pin every `base_slot` + `dst_slot` in the active chunk so no
         // two tiles in flight can EVER collide on a VRAM atlas slot. When spanning multiple chunks,
         // halve chunk size so 2 double-buffered staging buffers overlap GPU execution with CPU readback!
-        let max_single_chunk = ((gpu_pool.capacity() as usize) / 2).max(1);
-        let max_chunk_tiles = if jobs.len() > max_single_chunk {
-            (max_single_chunk / 2).max(1)
-        } else {
-            max_single_chunk
-        };
+        let max_chunk_tiles = crate::gpu_sync::commit_chunk_tiles(
+            device,
+            gpu_pool.capacity() as usize,
+            jobs.len(),
+            TILE_SIZE * TILE_SIZE * 4,
+        );
         let buf_tile_req = jobs.len().min(max_chunk_tiles);
         Self::ensure_uniform_buf(
             device,
@@ -3712,15 +3832,13 @@ impl GpuBrushEngine {
                                fl: InFlightStampCommit,
                                tiles: &mut Vec<(TileCoord, Vec<u8>, u64)>|
          -> Result<(), String> {
-            let _ = device.poll(wgpu::PollType::Wait {
-                submission_index: Some(fl.sub_idx),
-                timeout: None,
-            });
-            let map_res = fl
-                .rx
-                .recv()
-                .map_err(|_| "GPU tile commit readback channel closed".to_string())
-                .and_then(|r| r.map_err(|e| format!("GPU tile commit readback failed: {e:?}")));
+            let map_res = crate::gpu_sync::wait_for_buffer_map(
+                device,
+                &readback_bufs[fl.rb_idx],
+                Some(fl.sub_idx),
+                &fl.rx,
+                "GPU tile commit readback",
+            );
             if let Err(err) = map_res {
                 for s in fl.chunk_pins {
                     gpu_pool.unpin_slot(s);

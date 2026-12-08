@@ -1878,10 +1878,13 @@ impl GpuLiquifyEngine {
             slice.map_async(wgpu::MapMode::Read, move |res| {
                 let _ = tx.send(res);
             });
-            let _ = device.poll(wgpu::PollType::wait_indefinitely());
-            rx.recv()
-                .map_err(|_| "Liquify readback channel closed".to_string())?
-                .map_err(|e| format!("Liquify readback failed: {e:?}"))?;
+            crate::gpu_sync::wait_for_buffer_map(
+                device,
+                &gpu.readback_map_buf,
+                None,
+                &rx,
+                "Liquify readback",
+            )?;
 
             let mapped = slice
                 .get_mapped_range()
