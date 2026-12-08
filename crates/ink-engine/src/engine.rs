@@ -52,6 +52,9 @@ pub struct EngineConfig {
     pub memory_budget: MemoryBudgetConfig,
     pub scratch_backend: Option<Arc<dyn ScratchBackend>>,
     pub gpu_preferences: GpuInitPreferences,
+    /// Also run the background shader prewarm for headless targets (always on for the
+    /// visual target). Lets profilers measure the first stroke as a user would get it.
+    pub prewarm_headless: bool,
 }
 
 impl Default for EngineConfig {
@@ -64,6 +67,7 @@ impl Default for EngineConfig {
             memory_budget: MemoryBudgetConfig::default(),
             scratch_backend: None,
             gpu_preferences: GpuInitPreferences::default(),
+            prewarm_headless: false,
         }
     }
 }
@@ -229,6 +233,7 @@ impl EngineHandle {
                 elevate_render_thread_priority();
 
                 let is_visual_target = matches!(target, SurfaceTarget::CompositionVisual { .. });
+                let spawn_prewarm = is_visual_target || config.prewarm_headless;
                 let gpu_prefs = config.gpu_preferences;
                 let init_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     GpuRenderer::new_with_options(
@@ -239,7 +244,7 @@ impl EngineHandle {
                         gpu_prefs,
                     )
                 }));
-                let renderer = match init_result {
+                let mut renderer = match init_result {
                     Ok(Ok(r)) => r,
                     Ok(Err(err)) => {
                         running_thread.store(false, Ordering::SeqCst);
@@ -292,7 +297,7 @@ impl EngineHandle {
 
                 // Pre-compile deferred shaders sequentially on a low-priority 8 MB-stack thread
                 // AFTER splash handoff & initial frame presentation have settled!
-                if is_visual_target {
+                if spawn_prewarm {
                     renderer.spawn_background_prewarm(Arc::clone(&running_thread));
                 }
 
@@ -301,6 +306,7 @@ impl EngineHandle {
                 let crash_event_tx = event_tx.clone();
                 let mut state = EngineThreadState::new(
                     renderer,
+                    is_visual_target,
                     config,
                     consumers,
                     cmd_rx,
@@ -910,10 +916,63 @@ fn spawn_memory_pager_worker(
     let worker = std::thread::Builder::new()
         .name("inkstudio-memory-pager".to_string())
         .spawn(move || {
-            while rx.recv().is_ok() {
-                // Drain coalesced wakeups and skip if a live stroke is actively painting.
-                while rx.try_recv().is_ok() {}
+            const IDLE_LZ4_INTERVAL: Duration = Duration::from_secs(4);
+            const IDLE_LZ4_BATCH_TILES: usize = 64;
+            const IDLE_LZ4_MAX_BATCHES_PER_WAKE: usize = 4;
+
+            loop {
+                let is_idle_tick = match rx.recv_timeout(IDLE_LZ4_INTERVAL) {
+                    Ok(()) => {
+                        while rx.try_recv().is_ok() {}
+                        false
+                    }
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => true,
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                };
+
                 if stroke_active.load(Ordering::Acquire) {
+                    continue;
+                }
+
+                if is_idle_tick {
+                    // Proactive idle L2 LZ4 compression of cold unshared history / hidden /
+                    // inactive-tab raw tiles in bounded off-lock batches (reclaims 8x-12x RAM
+                    // even when well below 80% of a 16-32 GB budget, yielding instantly on stroke).
+                    for _ in 0..IDLE_LZ4_MAX_BATCHES_PER_WAKE {
+                        if stroke_active.load(Ordering::Acquire) || !rx.is_empty() {
+                            break;
+                        }
+                        let idle_plan = {
+                            let mgr = documents.read();
+                            mgr.plan_idle_lz4_demotions(IDLE_LZ4_BATCH_TILES)
+                        };
+                        let Some(plan) = idle_plan else {
+                            break;
+                        };
+                        match TieredMemoryManager::execute_demotion_plan(plan) {
+                            Ok(batch) => {
+                                let newly_incompressible =
+                                    documents.read().finalize_executed_demotions(&batch);
+                                if batch.replacements.is_empty() {
+                                    // Nothing shrank: skip the write lock entirely. Stop this
+                                    // wake unless new incompressible tiles were just recorded
+                                    // (then the next plan picks different candidates).
+                                    if newly_incompressible == 0 {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                if !stroke_active.load(Ordering::Acquire) {
+                                    let mut mgr = documents.write();
+                                    let _ = mgr.apply_executed_demotions(batch);
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!("[ink-engine] idle LZ4 compression failed: {err}");
+                                break;
+                            }
+                        }
+                    }
                     continue;
                 }
 
@@ -927,8 +986,9 @@ fn spawn_memory_pager_worker(
                 if let Some(plan) = plan {
                     match TieredMemoryManager::execute_demotion_plan(plan) {
                         Ok(batch) => {
+                            documents.read().finalize_executed_demotions(&batch);
                             // Phase 3: Microsecond write lock to swap ONLY unmodified Arcs
-                            if !stroke_active.load(Ordering::Acquire) {
+                            if !batch.replacements.is_empty() && !stroke_active.load(Ordering::Acquire) {
                                 let mut mgr = documents.write();
                                 let _ = mgr.apply_executed_demotions(batch);
                             }
@@ -954,15 +1014,6 @@ fn spawn_memory_pager_worker(
         Some(handle) => (Some(tx), Some(handle)),
         None => (None, None),
     }
-}
-
-/// Retained raw CPU texture payload for automatic re-upload across DX12 device-lost recovery.
-struct CachedBrushTexture {
-    kind: crate::brush::BrushTextureKind,
-    is_png: bool,
-    width: u32,
-    height: u32,
-    data: Vec<u8>,
 }
 
 /// Maximum gap between two consecutive rendered frames to count as an active continuous
@@ -1014,8 +1065,10 @@ impl std::ops::DerefMut for RendererSlot {
 
 struct EngineThreadState {
     renderer: RendererSlot,
+    is_visual_target: bool,
     gpu_preferences: GpuInitPreferences,
     pending_recovery: Option<(u32, u32, u64, SurfaceTarget)>,
+    pending_vram_budget: Option<u64>,
     viewport_commit_pending: bool,
     consumers: InputConsumers,
     cmd_rx: Receiver<EngineCommand>,
@@ -1038,9 +1091,10 @@ struct EngineThreadState {
     memory_pager_worker: Option<JoinHandle<()>>,
     collab_points_enabled: bool,
     deferred_readback_cmds: VecDeque<EngineCommand>,
-    /// Retained CPU bytes for custom brush tips & paper textures, re-uploaded automatically on
-    /// DX12 device-lost recovery.
-    uploaded_brush_textures: HashMap<String, CachedBrushTexture>,
+    /// Ephemeral brush tip/paper CPU cache snapshot extracted from `TipTextureCache` ONLY while
+    /// a lost DX12 device is being dropped and rebuilt (`None` during normal operation — zero
+    /// duplicate RAM vs `TipTextureCache`'s single bounded LRU CPU store!).
+    pending_recovery_brush_cache: Option<crate::brush::TipCpuCacheSnapshot>,
 
     viewport: ViewportRect,
     visible: bool,
@@ -1143,6 +1197,8 @@ struct EngineThreadState {
     pending_loss_panic: Option<String>,
     /// Timestamps (ms) of recent render-loop panics, for the panic-storm circuit breaker.
     recent_loop_panics_ms: VecDeque<f64>,
+    /// Timestamps (ms) of recent DX12 device-lost recoveries (session-wide WARP fallback guard).
+    recent_device_lost_ms: VecDeque<f64>,
 }
 
 fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
@@ -1159,6 +1215,7 @@ impl EngineThreadState {
     #[allow(clippy::too_many_arguments)]
     fn new(
         renderer: GpuRenderer,
+        is_visual_target: bool,
         config: EngineConfig,
         consumers: InputConsumers,
         cmd_rx: Receiver<EngineCommand>,
@@ -1187,8 +1244,10 @@ impl EngineThreadState {
             spawn_memory_pager_worker(Arc::clone(&documents), Arc::clone(&stroke_active));
         Self {
             renderer: RendererSlot(Some(renderer)),
+            is_visual_target,
             gpu_preferences: config.gpu_preferences,
             pending_recovery: None,
+            pending_vram_budget: None,
             viewport_commit_pending: false,
             consumers,
             cmd_rx,
@@ -1211,7 +1270,7 @@ impl EngineThreadState {
             memory_pager_worker,
             collab_points_enabled: false,
             deferred_readback_cmds: VecDeque::new(),
-            uploaded_brush_textures: HashMap::new(),
+            pending_recovery_brush_cache: None,
             viewport: ViewportRect::default(),
             visible: false,
             show_checkerboard: config.show_checkerboard,
@@ -1294,6 +1353,7 @@ impl EngineThreadState {
             last_device_lost_reason: String::new(),
             pending_loss_panic: None,
             recent_loop_panics_ms: VecDeque::new(),
+            recent_device_lost_ms: VecDeque::new(),
         }
     }
 
@@ -1350,7 +1410,112 @@ impl EngineThreadState {
             r.set_cursor_tether(None);
         }
         self.stroke_active.store(false, Ordering::Release);
+        self.apply_pending_vram_budget_if_idle();
         self.dirty = true;
+    }
+
+    fn apply_pending_vram_budget_if_idle(&mut self) {
+        if self.is_any_stroke_active() || !self.renderer.is_present() {
+            return;
+        }
+        if let Some(budget_bytes) = self.pending_vram_budget.take() {
+            self.renderer.set_vram_budget(budget_bytes);
+            *self.shared_pool_stats.write() = self.renderer.gpu_pool_stats();
+            self.pending_doc_sync = true;
+            self.dirty = true;
+        }
+    }
+
+    /// Drains any already-queued continuation/lift samples (`phase != 1`) belonging to the
+    /// currently active stroke from the SPSC input rings and pending buffers before a synchronous
+    /// commit barrier finalizes the stroke, stopping strictly before any new stroke (`phase == 1`).
+    fn drain_active_stroke_tail_samples(&mut self) {
+        if !self.is_any_stroke_active() {
+            return;
+        }
+        let owner_backend = self.active_stroke_backend;
+        if owner_backend == 3 {
+            // Active mouse stroke: drain queued MouseDraw continuation/lift packets from nav ring.
+            while let Ok(e) = self.consumers.nav.pop() {
+                self.stashed_nav_events.push_back(e);
+            }
+            while self.is_any_stroke_active() {
+                let is_cont = matches!(
+                    self.stashed_nav_events.front(),
+                    Some(NativeNavEvent::MouseDraw { phase, .. }) if *phase != 1
+                );
+                if !is_cont {
+                    break;
+                }
+                if let Some(NativeNavEvent::MouseDraw {
+                    phys_x,
+                    phys_y,
+                    phase,
+                    shift_held,
+                    alt_held,
+                    timestamp_ms,
+                }) = self.stashed_nav_events.pop_front()
+                {
+                    let mut buttons: u16 = if phase == 3 { 0 } else { 1 };
+                    if shift_held {
+                        buttons |= 0x0100;
+                    }
+                    if alt_held {
+                        buttons |= 0x0200;
+                    }
+                    let _ = self.process_tablet_sample(NativeInputSample {
+                        phys_x,
+                        phys_y,
+                        pressure: if phase == 3 { 0.0 } else { 1.0 },
+                        tilt_x: 0.0,
+                        tilt_y: 0.0,
+                        twist: 0.0,
+                        timestamp_ms,
+                        buttons,
+                        phase,
+                        backend: 3,
+                    });
+                }
+            }
+        } else {
+            while let Ok(s) = self.consumers.wintab.pop() {
+                self.merged_samples.push(s);
+            }
+            while let Ok(s) = self.consumers.winink.pop() {
+                self.merged_samples.push(s);
+            }
+            if self.merged_samples.len() > 1 {
+                self.merged_samples.sort_by(|a, b| {
+                    a.timestamp_ms
+                        .partial_cmp(&b.timestamp_ms)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+            }
+            let mut samples = std::mem::take(&mut self.merged_samples);
+            let mut consumed = 0usize;
+            for sample in &samples {
+                if !self.is_any_stroke_active() || sample.phase == 1 {
+                    break;
+                }
+                if owner_backend != 0 && sample.backend != owner_backend {
+                    consumed += 1;
+                    continue;
+                }
+                let deferred = self.process_tablet_sample(*sample);
+                if deferred {
+                    break;
+                }
+                consumed += 1;
+            }
+            if consumed < samples.len() {
+                self.merged_samples.extend_from_slice(&samples[consumed..]);
+            }
+            samples.clear();
+            if self.merged_samples.is_empty() {
+                self.merged_samples = samples;
+            }
+        }
+        self.flush_pending_stroke_batch();
     }
 
     /// Sends lossless critical state-sync events (`StrokeCommitted`, `HistoryChanged`,
@@ -1504,6 +1669,13 @@ impl EngineThreadState {
             self.dirty = true;
         } else {
             self.has_selection_cache.store(false, Ordering::Release);
+            drop(mgr);
+            self.renderer.trim_when_no_active_document();
+            let evicted = self.renderer.drain_evicted_brush_texture_hashes();
+            if !evicted.is_empty() {
+                self.send_reliable_event(EngineEvent::BrushTexturesEvicted(evicted));
+            }
+            *self.shared_pool_stats.write() = self.renderer.gpu_pool_stats();
         }
     }
 
@@ -2460,6 +2632,7 @@ impl EngineThreadState {
         let t0 = std::time::Instant::now();
         self.finish_and_commit_gpu_stroke_inner(lift_timestamp_ms);
         self.sync_stroke_active_flag();
+        self.apply_pending_vram_budget_if_idle();
         add_elapsed_ns(&self.perf_counters.ns_commit, t0);
         self.perf_counters
             .profiled_commits
@@ -3389,7 +3562,11 @@ impl EngineThreadState {
         {
             self.recent_loop_panics_ms.pop_front();
         }
+        self.inside_acquired_frame = false;
         self.stroke_active.store(false, Ordering::SeqCst);
+        if let Some(renderer) = self.renderer.0.as_ref() {
+            renderer.mark_device_error(&panic_msg);
+        }
         if self.recent_loop_panics_ms.len() > MAX_PANICS_PER_WINDOW {
             eprintln!(
                 "[ink-engine] Render loop panicked {} times within 60 s — stopping: {panic_msg}",
@@ -3419,6 +3596,21 @@ impl EngineThreadState {
             if !self.renderer.is_present() {
                 self.recover_from_device_lost();
                 return true;
+            }
+            // A device error flagged OUTSIDE frame acquisition (e.g. the host reporting its
+            // DirectComposition device lost from an idle viewport commit) must not wait for the
+            // next dirty frame: recover right away.
+            if !self.inside_acquired_frame
+                && self.pending_post_present_commit_ms.is_none()
+                && self.renderer.has_device_error()
+            {
+                self.recover_from_device_lost();
+                return true;
+            }
+            // The host asked for its last composition commit to be retried (transient failure
+            // or a throttled loss report): retry without waiting for the next presented frame.
+            if !self.inside_acquired_frame && self.pending_post_present_commit_ms.is_none() {
+                self.renderer.retry_pending_composition_commit();
             }
             if !self.drain_commands() {
                 return false;
@@ -3671,6 +3863,15 @@ impl EngineThreadState {
                     self.renderer.invalidate_compositor_cache();
                     self.dirty = true;
                 }
+                EngineCommand::InvalidateDocument(doc_id) => {
+                    let no_active_docs = self.documents.read().active_document().is_none();
+                    self.renderer.invalidate_document(&doc_id, no_active_docs);
+                    *self.shared_pool_stats.write() = self.renderer.gpu_pool_stats();
+                    if no_active_docs {
+                        self.has_selection_cache.store(false, Ordering::Release);
+                    }
+                    self.dirty = true;
+                }
                 cmd @ EngineCommand::RenderDocumentFlattened { .. }
                 | cmd @ EngineCommand::RenderLayerThumbnail { .. } => {
                     if self.is_any_stroke_active() {
@@ -3769,6 +3970,7 @@ impl EngineThreadState {
                 }
                 EngineCommand::BarrierFlushOrCancelStroke { commit, reply } => {
                     if commit {
+                        self.drain_active_stroke_tail_samples();
                         if let Some(ts) = self.pending_post_present_commit_ms.take() {
                             self.finish_and_commit_gpu_stroke(ts);
                         } else if self.is_any_stroke_active() {
@@ -3790,23 +3992,16 @@ impl EngineThreadState {
                     height,
                     data,
                 } => {
-                    // Retain raw CPU bytes so DX12 device-lost recovery re-uploads custom tips
-                    // and paper textures automatically without requiring a frontend restart.
-                    self.uploaded_brush_textures.insert(
-                        hash.clone(),
-                        CachedBrushTexture {
-                            kind,
-                            is_png,
-                            width,
-                            height,
-                            data: data.clone(),
-                        },
-                    );
                     if let Err(err) = self
                         .renderer
                         .upload_brush_texture(hash, kind, is_png, width, height, data)
                     {
                         eprintln!("[ink-engine] upload_brush_texture failed: {err}");
+                    } else {
+                        let evicted = self.renderer.drain_evicted_brush_texture_hashes();
+                        if !evicted.is_empty() {
+                            self.send_reliable_event(EngineEvent::BrushTexturesEvicted(evicted));
+                        }
                     }
                 }
                 EngineCommand::SetInteractionPolicy(policy) => {
@@ -3834,6 +4029,18 @@ impl EngineThreadState {
                             self.stylus_nav_backend = 0;
                             self.cursor_local_phys = None;
                             self.newest_input_timestamp_ms = 0.0;
+                            // Commit any staged 0×0 hidden DirectComposition rect on the render
+                            // thread (serializing all DComp commits on one thread) and release
+                            // transient VRAM immediately while hidden/minimized.
+                            self.renderer.commit_surface_viewport_unconditional();
+                            self.viewport_commit_pending = false;
+                            self.renderer.trim_compositor_on_idle();
+                            let evicted = self.renderer.drain_evicted_brush_texture_hashes();
+                            if !evicted.is_empty() {
+                                self.send_reliable_event(EngineEvent::BrushTexturesEvicted(evicted));
+                            }
+                            self.compositor_trimmed_since_last_present = true;
+                            *self.shared_pool_stats.write() = self.renderer.gpu_pool_stats();
                         } else {
                             self.viewport_commit_pending = true;
                             self.dirty = true;
@@ -3843,6 +4050,10 @@ impl EngineThreadState {
                         // even when `SetVisible(true)` arrives while already visible.
                         self.viewport_commit_pending = true;
                         self.dirty = true;
+                    } else {
+                        // Even when already hidden, flush any newly staged hidden DComp rect.
+                        self.renderer.commit_surface_viewport_unconditional();
+                        self.viewport_commit_pending = false;
                     }
                 }
                 EngineCommand::ClearCanvas => {
@@ -3877,9 +4088,15 @@ impl EngineThreadState {
                     self.dirty = true;
                 }
                 EngineCommand::SetVramBudget(budget_bytes) => {
-                    self.renderer.set_vram_budget(budget_bytes);
-                    *self.shared_pool_stats.write() = self.renderer.gpu_pool_stats();
-                    self.pending_doc_sync = true;
+                    if self.is_any_stroke_active() {
+                        self.pending_vram_budget = Some(budget_bytes);
+                    } else {
+                        self.pending_vram_budget = None;
+                        self.renderer.set_vram_budget(budget_bytes);
+                        *self.shared_pool_stats.write() = self.renderer.gpu_pool_stats();
+                        self.pending_doc_sync = true;
+                        self.dirty = true;
+                    }
                 }
                 EngineCommand::FlushGpuPool => {
                     self.renderer.flush_gpu_pool();
@@ -4850,7 +5067,12 @@ impl EngineThreadState {
                     }
                     RenderOutcome::NeedsReconfigure => {
                         if !self.renderer.force_reconfigure() {
-                            self.dirty = false;
+                            if self.renderer.has_device_error() {
+                                self.pending_post_present_commit_ms = None;
+                                self.recover_from_device_lost();
+                            } else {
+                                self.dirty = false;
+                            }
                         }
                     }
                     RenderOutcome::DeviceLost => {
@@ -5126,6 +5348,11 @@ impl EngineThreadState {
             }
             RenderOutcome::NeedsReconfigure => {
                 if !self.renderer.force_reconfigure() {
+                    if self.renderer.has_device_error() {
+                        self.pending_post_present_commit_ms = None;
+                        self.recover_from_device_lost();
+                        return;
+                    }
                     // Surface is not configured yet (e.g. awaiting initial physical viewport);
                     // clear dirty so the render loop doesn't busy-spin until SetViewport arrives.
                     self.dirty = false;
@@ -5145,13 +5372,18 @@ impl EngineThreadState {
     }
 
     fn recover_from_device_lost(&mut self) {
-        // Extract recovery parameters and DROP the old GpuRenderer FIRST so DX12 frees
-        // the old device, swapchain, tile pool, and compositor targets BEFORE constructing
-        // the replacement (eliminating 2× peak VRAM spikes during recovery!).
-        let (doc_w, doc_h, vram_budget, target) = if let Some(old) = self.renderer.0.take() {
+        // Extract recovery parameters and DROP the old GpuRenderer FIRST so DX12 joins its
+        // prewarm thread and frees the old device, swapchain, tile pool, and compositor targets
+        // BEFORE validating DirectComposition and constructing the replacement (eliminating 2×
+        // peak VRAM spikes during recovery!).
+        let (doc_w, doc_h, mut vram_budget, mut target) = if let Some(mut old) = self.renderer.0.take() {
             let (dw, dh) = old.doc_size();
             let vb = old.vram_budget_bytes();
             let tgt = old.surface_target_for_recovery();
+            let brush_snap = old.take_brush_texture_cpu_cache();
+            if !brush_snap.is_empty() {
+                self.pending_recovery_brush_cache = Some(brush_snap);
+            }
             // Ask the dying device why it stopped; prefix a caught render-loop panic if any.
             let device_reason = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 old.device_lost_diagnosis()
@@ -5178,10 +5410,49 @@ impl EngineThreadState {
             return;
         };
 
-        // If hardware DX12 swapchain creation / presentation fails repeatedly before presenting
-        // even a single frame (e.g. broken driver / AMD Adrenalin overlay / MPO composition clash),
-        // automatically fall back to WARP software rendering so the user never hits an infinite loop!
-        if self.total_frames == 0 {
+        // Validate / recreate the DirectComposition visual AFTER the old wgpu::Surface & DXGI
+        // swapchain have been dropped, so DWM resets / TDRs never bind to a dead visual!
+        target.recover_visual();
+
+        let now = clock::now_ms();
+        // A DWM / DirectComposition reset is not a GPU fault: never let it push the session
+        // towards a halved VRAM budget or the WARP software fallback.
+        let composition_only_loss = self
+            .last_device_lost_reason
+            .contains("DirectComposition device lost");
+        if !composition_only_loss {
+            self.recent_device_lost_ms.push_back(now);
+        }
+        while self
+            .recent_device_lost_ms
+            .front()
+            .is_some_and(|&t| now - t > 60_000.0)
+        {
+            self.recent_device_lost_ms.pop_front();
+        }
+
+        // Halve VRAM budget on OOM or repeated device loss within 60s so memory-starved GPUs
+        // stabilize instead of OOM-looping at the same budget.
+        let reason_lower = self.last_device_lost_reason.to_ascii_lowercase();
+        let is_oom_loss = reason_lower.contains("outofmemory")
+            || reason_lower.contains("out of memory")
+            || reason_lower.contains("8007000e");
+        if (is_oom_loss || self.recent_device_lost_ms.len() >= 2)
+            && vram_budget > 64 * 1024 * 1024
+        {
+            vram_budget = (vram_budget / 2).max(64 * 1024 * 1024);
+            eprintln!(
+                "[ink-engine] Reducing VRAM budget to {} MiB for device-lost recovery",
+                vram_budget / (1024 * 1024)
+            );
+        }
+
+        // If hardware DX12 fails repeatedly before presenting even a single frame, OR loses the
+        // device >= 3 times within 60s mid-session, fall back automatically to WARP software
+        // rendering so the user never gets stuck in an infinite recovery storm!
+        if composition_only_loss {
+            // DWM / DirectComposition resets say nothing about the DX12 adapter's health.
+        } else if self.total_frames == 0 {
             self.consecutive_zero_frame_recoveries =
                 self.consecutive_zero_frame_recoveries.saturating_add(1);
             if self.consecutive_zero_frame_recoveries >= 2
@@ -5193,6 +5464,14 @@ impl EngineThreadState {
                 );
                 self.gpu_preferences.force_software_adapter = true;
             }
+        } else if self.recent_device_lost_ms.len() >= 3
+            && !self.gpu_preferences.force_software_adapter
+        {
+            eprintln!(
+                "[ink-engine] Hardware DX12 device lost {} times within 60 s — switching automatically to WARP software adapter",
+                self.recent_device_lost_ms.len()
+            );
+            self.gpu_preferences.force_software_adapter = true;
         }
 
         let target_retry = target.clone();
@@ -5205,6 +5484,9 @@ impl EngineThreadState {
                 if self.viewport.width_px > 0 && self.viewport.height_px > 0 {
                     fresh.resize_surface(self.viewport.width_px, self.viewport.height_px);
                 }
+                if self.is_visual_target {
+                    fresh.spawn_background_prewarm(Arc::clone(&self.running));
+                }
                 self.renderer.0 = Some(fresh);
                 if let Some(shape) = self.cursor_shape.as_deref() {
                     self.renderer.set_cursor_shape(Some(shape));
@@ -5212,19 +5494,10 @@ impl EngineThreadState {
                 self.renderer.set_cursor_dynamic_angle(self.cursor_dyn_angle_deg);
                 self.renderer.set_cursor_pro_options(self.cursor_pro_options);
 
-                // Re-upload all retained custom brush tips & paper textures automatically!
-                let cached_textures: Vec<(String, crate::brush::BrushTextureKind, bool, u32, u32, Vec<u8>)> = self
-                    .uploaded_brush_textures
-                    .iter()
-                    .map(|(h, t)| (h.clone(), t.kind, t.is_png, t.width, t.height, t.data.clone()))
-                    .collect();
-                for (hash, kind, is_png, width, height, data) in cached_textures {
-                    if let Err(err) = self
-                        .renderer
-                        .upload_brush_texture(hash, kind, is_png, width, height, data)
-                    {
-                        eprintln!("[ink-engine] device recovery texture re-upload failed: {err}");
-                    }
+                // Restore custom brush tips & paper textures moved out of the old TipTextureCache
+                // (zero duplicate RAM during normal operation!).
+                if let Some(brush_snap) = self.pending_recovery_brush_cache.take() {
+                    self.renderer.restore_brush_texture_cpu_cache(brush_snap);
                 }
 
                 *self.shared_pool_stats.write() = self.renderer.gpu_pool_stats();
@@ -5322,6 +5595,11 @@ impl EngineThreadState {
                     >= pool_stats.capacity_bytes.saturating_mul(9);
             if idle_elapsed_ms >= IDLE_VRAM_TRIM_HYSTERESIS_MS || (is_idle && vram_high) {
                 self.renderer.trim_compositor_on_idle();
+                let evicted = self.renderer.drain_evicted_brush_texture_hashes();
+                if !evicted.is_empty() {
+                    self.send_reliable_event(EngineEvent::BrushTexturesEvicted(evicted));
+                }
+                *self.shared_pool_stats.write() = self.renderer.gpu_pool_stats();
                 self.compositor_trimmed_since_last_present = true;
             }
         }

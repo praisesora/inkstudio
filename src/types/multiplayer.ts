@@ -153,7 +153,8 @@ export type MultiplayerMessageType =
   | 'BINARY_TILE'
   | 'SELECTIVE_UNDO'
   | 'STATE_CHECKSUM_AUDIT'
-  | 'TILE_RESYNC_REQUEST';
+  | 'TILE_RESYNC_REQUEST'
+  | 'MASK_COMPACT_REQUEST';
 
 /**
  * JSON-safe wire representation of a LayerItem.
@@ -577,6 +578,16 @@ export interface TileResyncRequestMessage extends BaseMultiplayerMessage {
   layerIds?: string[];
 }
 
+/**
+ * Sent directly by the relay server to the peer whose mask delta overflowed the server's
+ * per-layer mask history. The peer answers with one full-replace mask packet, which resets the
+ * stored history so late joiners replay a complete mask again.
+ */
+export interface MaskCompactRequestMessage extends BaseMultiplayerMessage {
+  type: 'MASK_COMPACT_REQUEST';
+  layerId: string;
+}
+
 export type MultiplayerMessage =
   | RoomInfoMessage
   | JoinRequestMessage
@@ -616,7 +627,8 @@ export type MultiplayerMessage =
   | TileStreamMessage
   | SelectiveUndoMessage
   | StateChecksumAuditMessage
-  | TileResyncRequestMessage;
+  | TileResyncRequestMessage
+  | MaskCompactRequestMessage;
 
 
 export interface SessionHostInfo {

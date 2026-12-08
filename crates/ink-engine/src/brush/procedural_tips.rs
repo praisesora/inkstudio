@@ -4,7 +4,7 @@
 //! cellular dome fields, smoothstep) and built-in brush tips & paper/canvas textures from
 //! `src/utils/proceduralBrushTips.ts` and `src/utils/proProceduralBrushTips.ts`.
 
-use parking_lot::RwLock;
+use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
@@ -313,29 +313,40 @@ fn sample_field_bilinear(field: &[f32], f_size: usize, u: f32, v: f32) -> f32 {
 }
 
 #[inline]
-fn write_alpha_pixel(rgba: &mut [u8], off: usize, alpha: f32) {
-    let a = (clamp01(alpha) * 255.0 + 0.5) as u8;
-    rgba[off] = 255;
-    rgba[off + 1] = 255;
-    rgba[off + 2] = 255;
-    rgba[off + 3] = a;
+fn write_r8_pixel(buf: &mut [u8], off: usize, v: f32) {
+    buf[off] = (clamp01(v) * 255.0 + 0.5) as u8;
 }
 
-#[inline]
-fn write_gray_height_pixel(rgba: &mut [u8], off: usize, height: f32) {
-    let g = (clamp01(height) * 255.0 + 0.5) as u8;
-    rgba[off] = g;
-    rgba[off + 1] = g;
-    rgba[off + 2] = g;
-    rgba[off + 3] = 255;
+fn expand_gray_r8_to_rgba8(r8: &[u8]) -> Vec<u8> {
+    let mut rgba = vec![0u8; r8.len() * 4];
+    for (dst, &g) in rgba.chunks_exact_mut(4).zip(r8.iter()) {
+        dst[0] = g;
+        dst[1] = g;
+        dst[2] = g;
+        dst[3] = 255;
+    }
+    rgba
+}
+
+fn expand_alpha_r8_to_rgba8(r8: &[u8]) -> Vec<u8> {
+    let mut rgba = vec![0u8; r8.len() * 4];
+    for (dst, &a) in rgba.chunks_exact_mut(4).zip(r8.iter()) {
+        if a > 0 {
+            dst[0] = 255;
+            dst[1] = 255;
+            dst[2] = 255;
+            dst[3] = a;
+        }
+    }
+    rgba
 }
 
 // =============================================================================
-// 1. SEAMLESS 1024×1024 HIGH-DPI (2×) SURFACE & PAPER HEIGHTFIELDS
+// 1. SEAMLESS 1024×1024 HIGH-DPI (2×) SURFACE & PAPER HEIGHTFIELDS (R8)
 // =============================================================================
 
-/// Canonicalizes paper texture aliases so process-wide caches share one entry per heightfield.
-fn canonical_paper_id(id: &str) -> Option<&'static str> {
+/// Canonicalizes paper texture aliases so process-wide and GPU caches share one entry per heightfield.
+pub fn canonical_paper_id(id: &str) -> Option<&'static str> {
     match id {
         "default" | "cold-press-default" => Some("default"),
         "linen-canvas" | "canvas-weave" => Some("linen-canvas"),
@@ -355,24 +366,92 @@ fn canonical_paper_id(id: &str) -> Option<&'static str> {
 
 type PaperMipPyramid = Arc<Vec<(u32, u32, Vec<u8>)>>;
 
-static BUILTIN_PAPER_MIPS_CACHE: LazyLock<RwLock<HashMap<&'static str, PaperMipPyramid>>> =
-    LazyLock::new(|| RwLock::new(HashMap::new()));
+struct BoundedLruCache<K, V> {
+    entries: HashMap<K, (V, u64)>,
+    clock: u64,
+    max_entries: usize,
+}
+
+impl<K: Eq + std::hash::Hash + Clone, V: Clone> BoundedLruCache<K, V> {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            clock: 1,
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        let t = self.clock;
+        self.clock = self.clock.wrapping_add(1);
+        t
+    }
+
+    fn get<Q: ?Sized + Eq + std::hash::Hash>(&mut self, key: &Q) -> Option<V>
+    where
+        K: std::borrow::Borrow<Q>,
+    {
+        if self.entries.contains_key(key) {
+            let tick = self.next_tick();
+            if let Some((val, entry_tick)) = self.entries.get_mut(key) {
+                *entry_tick = tick;
+                return Some(val.clone());
+            }
+        }
+        None
+    }
+
+    fn insert(&mut self, key: K, val: V, protect: Option<&K>) -> V {
+        if !self.entries.contains_key(&key) {
+            while self.entries.len() >= self.max_entries {
+                let oldest = self
+                    .entries
+                    .iter()
+                    .filter(|(k, _)| protect.map(|p| *k != p).unwrap_or(true))
+                    .min_by_key(|(_, (_, tick))| *tick)
+                    .map(|(k, _)| k.clone())
+                    .or_else(|| {
+                        self.entries
+                            .iter()
+                            .min_by_key(|(_, (_, tick))| *tick)
+                            .map(|(k, _)| k.clone())
+                    });
+                if let Some(old_k) = oldest {
+                    self.entries.remove(&old_k);
+                } else {
+                    break;
+                }
+            }
+        }
+        let tick = self.next_tick();
+        let entry = self.entries.entry(key).or_insert((val, tick));
+        entry.1 = tick;
+        entry.0.clone()
+    }
+}
+
+/// Bounded lazy on-demand R8 paper mipmap cache (~1.33 MiB per 1024×1024 paper instead of 5.33 MiB RGBA8).
+const MAX_CACHED_BUILTIN_PAPERS: usize = 8;
+static BUILTIN_PAPER_MIPS_CACHE: LazyLock<Mutex<BoundedLruCache<&'static str, PaperMipPyramid>>> =
+    LazyLock::new(|| Mutex::new(BoundedLruCache::new(MAX_CACHED_BUILTIN_PAPERS)));
 
 type BuiltinTipEntry = Arc<(u32, u32, Vec<u8>)>;
 
-static BUILTIN_TIP_CACHE: LazyLock<RwLock<HashMap<String, BuiltinTipEntry>>> =
-    LazyLock::new(|| RwLock::new(HashMap::new()));
+/// Bounded lazy on-demand R8 alpha-mask built-in tip cache (64 KB per 256×256 tip instead of 256 KB RGBA8).
+const MAX_CACHED_BUILTIN_TIPS: usize = 32;
+static BUILTIN_TIP_CACHE: LazyLock<Mutex<BoundedLruCache<String, BuiltinTipEntry>>> =
+    LazyLock::new(|| Mutex::new(BoundedLruCache::new(MAX_CACHED_BUILTIN_TIPS)));
 
-fn build_seamless_mip_pyramid(w: u32, h: u32, base_rgba: Vec<u8>) -> Vec<(u32, u32, Vec<u8>)> {
+fn build_seamless_mip_pyramid_r8(w: u32, h: u32, base_r8: Vec<u8>) -> Vec<(u32, u32, Vec<u8>)> {
     let max_dim = w.max(h).max(1);
     let levels = (32 - max_dim.leading_zeros()) as usize;
     let mut mips = Vec::with_capacity(levels);
-    mips.push((w, h, base_rgba));
+    mips.push((w, h, base_r8));
     for _ in 1..levels {
         let (sw, sh, ref src) = *mips.last().unwrap();
         let dw = (sw / 2).max(1);
         let dh = (sh / 2).max(1);
-        let mut dst = vec![0u8; (dw as usize) * (dh as usize) * 4];
+        let mut dst = vec![0u8; (dw as usize) * (dh as usize)];
         for y in 0..dh {
             let sy0 = (y * 2).min(sh - 1);
             let sy1 = (y * 2 + 1) % sh;
@@ -382,18 +461,11 @@ fn build_seamless_mip_pyramid(w: u32, h: u32, base_rgba: Vec<u8>) -> Vec<(u32, u
             for x in 0..dw {
                 let sx0 = (x * 2).min(sw - 1) as usize;
                 let sx1 = ((x * 2 + 1) % sw) as usize;
-                let i00 = (r0 + sx0) * 4;
-                let i10 = (r0 + sx1) * 4;
-                let i01 = (r1 + sx0) * 4;
-                let i11 = (r1 + sx1) * 4;
-                let di = (dr + x as usize) * 4;
-                for c in 0..4 {
-                    let sum = src[i00 + c] as u32
-                        + src[i10 + c] as u32
-                        + src[i01 + c] as u32
-                        + src[i11 + c] as u32;
-                    dst[di + c] = ((sum + 2) >> 2) as u8;
-                }
+                let sum = src[r0 + sx0] as u32
+                    + src[r0 + sx1] as u32
+                    + src[r1 + sx0] as u32
+                    + src[r1 + sx1] as u32;
+                dst[dr + x as usize] = ((sum + 2) >> 2) as u8;
             }
         }
         mips.push((dw, dh, dst));
@@ -401,36 +473,47 @@ fn build_seamless_mip_pyramid(w: u32, h: u32, base_rgba: Vec<u8>) -> Vec<(u32, u
     mips
 }
 
-/// Returns a process-wide cached seamless mipmap pyramid for any built-in paper/surface texture
-/// (`mip[0]` is the full `1024×1024` RGBA8 heightfield), eliminating repeated CPU noise generation
-/// and mip downsampling across renderer resets and GPU tests.
-pub fn cached_builtin_paper_mip_pyramid(id: &str) -> Option<PaperMipPyramid> {
+/// Returns a process-wide lazily-generated, bounded-LRU cached seamless `R8` (1 byte/texel) mipmap
+/// pyramid for any built-in paper/surface texture (`mip[0]` is `1024×1024` R8 heightfield).
+pub fn cached_builtin_paper_mip_pyramid_r8(id: &str) -> Option<PaperMipPyramid> {
     let canonical = canonical_paper_id(id)?;
-    if let Some(hit) = BUILTIN_PAPER_MIPS_CACHE.read().get(canonical) {
-        return Some(Arc::clone(hit));
+    if let Some(hit) = BUILTIN_PAPER_MIPS_CACHE.lock().get(canonical) {
+        return Some(hit);
     }
-    let (w, h, rgba) = generate_builtin_paper_texture_uncached(canonical)?;
-    let pyramid = Arc::new(build_seamless_mip_pyramid(w, h, rgba));
-    let mut cache = BUILTIN_PAPER_MIPS_CACHE.write();
-    let entry = cache
-        .entry(canonical)
-        .or_insert_with(|| Arc::clone(&pyramid));
-    Some(Arc::clone(entry))
+    let (w, h, r8) = generate_builtin_paper_texture_r8_uncached(canonical)?;
+    let pyramid = Arc::new(build_seamless_mip_pyramid_r8(w, h, r8));
+    let default_key: &'static str = "default";
+    Some(
+        BUILTIN_PAPER_MIPS_CACHE
+            .lock()
+            .insert(canonical, pyramid, Some(&default_key)),
+    )
+}
+
+/// Legacy RGBA8 mipmap adapter backed by [`cached_builtin_paper_mip_pyramid_r8`] (expands R8 -> RGBA8
+/// on-the-fly without retaining RGBA8 in `BUILTIN_PAPER_MIPS_CACHE`). Prefer `_r8` for new GPU uploads.
+pub fn cached_builtin_paper_mip_pyramid(id: &str) -> Option<PaperMipPyramid> {
+    let r8_mips = cached_builtin_paper_mip_pyramid_r8(id)?;
+    let rgba_mips: Vec<(u32, u32, Vec<u8>)> = r8_mips
+        .iter()
+        .map(|(w, h, r8)| (*w, *h, expand_gray_r8_to_rgba8(r8)))
+        .collect();
+    Some(Arc::new(rgba_mips))
 }
 
 /// Generates any of InkStudio's 7 built-in seamless `SurfaceTextureId` heightfields
 /// or 6 procedural paper textures natively in Rust as a 1024×1024 high-DPI (2× oversampled)
 /// RGBA8 grayscale tile matching `buildSurfaceHeightField` in `src/utils/proceduralBrushTips.ts`.
 pub fn generate_builtin_paper_texture(id: &str) -> Option<(u32, u32, Vec<u8>)> {
-    let pyramid = cached_builtin_paper_mip_pyramid(id)?;
-    let (w, h, ref rgba) = pyramid[0];
-    Some((w, h, rgba.clone()))
+    let pyramid = cached_builtin_paper_mip_pyramid_r8(id)?;
+    let (w, h, ref r8) = pyramid[0];
+    Some((w, h, expand_gray_r8_to_rgba8(r8)))
 }
 
-fn generate_builtin_paper_texture_uncached(id: &str) -> Option<(u32, u32, Vec<u8>)> {
+fn generate_builtin_paper_texture_r8_uncached(id: &str) -> Option<(u32, u32, Vec<u8>)> {
     let size = 1024usize;
     let inv_size = 1.0f32 / size as f32;
-    let mut rgba = vec![0u8; size * size * 4];
+    let mut r8 = vec![0u8; size * size];
     match id {
         "default" | "cold-press-default" => {
             let mut rng = Sfc32::new(0xC01D_94E5);
@@ -439,17 +522,17 @@ fn generate_builtin_paper_texture_uncached(id: &str) -> Option<(u32, u32, Vec<u8
             let n_fine = make_periodic_grid(128, &mut rng);
             for y in 0..size {
                 let ny = y as f32 * inv_size;
-                let row = y * size * 4;
+                let row = y * size;
                 for x in 0..size {
                     let nx = x as f32 * inv_size;
                     let c = sample_periodic(&n_coarse, 16, nx * 16.0, ny * 16.0);
                     let m = sample_periodic(&n_med, 48, nx * 48.0, ny * 48.0);
                     let f = sample_periodic(&n_fine, 128, nx * 128.0, ny * 128.0);
                     let h = clamp01(c * 0.45 + m * 0.35 + f * 0.20);
-                    write_gray_height_pixel(&mut rgba, row + x * 4, h);
+                    write_r8_pixel(&mut r8, row + x, h);
                 }
             }
-            Some((size as u32, size as u32, rgba))
+            Some((size as u32, size as u32, r8))
         }
         "linen-canvas" | "canvas-weave" => {
             // 80 Belgian linen threads across 1024 high-DPI texels (12.8 texels/thread -> ~5.5px at scale=0.85)
@@ -479,7 +562,7 @@ fn generate_builtin_paper_texture_uncached(id: &str) -> Option<(u32, u32, Vec<u8
 
             for y in 0..size {
                 let ny = y as f32 * inv_size;
-                let row = y * size * 4;
+                let row = y * size;
                 for x in 0..size {
                     let nx = x as f32 * inv_size;
                     let drift_x = (sample_periodic(&g_drift, 16, nx * 16.0, ny * 16.0) - 0.5) * 0.24;
@@ -528,10 +611,10 @@ fn generate_builtin_paper_texture_uncached(id: &str) -> Option<(u32, u32, Vec<u8
                     let fiber = sample_periodic(&g_fiber, 128, nx * 128.0, ny * 128.0);
                     let undul = sample_periodic(&g_undul, 32, nx * 32.0, ny * 32.0);
                     let h = clamp01(base_weave * 0.82 + fiber * 0.11 + undul * 0.07).powf(0.95);
-                    write_gray_height_pixel(&mut rgba, row + x * 4, h);
+                    write_r8_pixel(&mut r8, row + x, h);
                 }
             }
-            Some((size as u32, size as u32, rgba))
+            Some((size as u32, size as u32, r8))
         }
         "coarse-burlap" => {
             // 64 heavy twisted jute/burlap threads across 1024 high-DPI texels (16 texels/thread!)
@@ -551,7 +634,7 @@ fn generate_builtin_paper_texture_uncached(id: &str) -> Option<(u32, u32, Vec<u8
 
             for y in 0..size {
                 let ny = y as f32 * inv_size;
-                let row = y * size * 4;
+                let row = y * size;
                 for x in 0..size {
                     let nx = x as f32 * inv_size;
                     let drift_x = (sample_periodic(&g_drift, 32, nx * 32.0, ny * 32.0) - 0.5) * 0.25;
@@ -580,10 +663,10 @@ fn generate_builtin_paper_texture_uncached(id: &str) -> Option<(u32, u32, Vec<u8
                     };
                     let rough = sample_periodic(&g_rough, 256, nx * 256.0, ny * 256.0);
                     let h = clamp01(weave * 0.82 + rough * 0.18 - 0.04).powf(1.04);
-                    write_gray_height_pixel(&mut rgba, row + x * 4, h);
+                    write_r8_pixel(&mut r8, row + x, h);
                 }
             }
-            Some((size as u32, size as u32, rgba))
+            Some((size as u32, size as u32, r8))
         }
         "fine-cotton" | "fine-paper" => {
             // Smooth hot-press 100% cotton rag paper — organic crossed cotton felt + micro-tooth
@@ -597,7 +680,7 @@ fn generate_builtin_paper_texture_uncached(id: &str) -> Option<(u32, u32, Vec<u8
             let g_tooth = make_periodic_grid(512, &mut rng);
             for y in 0..size {
                 let ny = y as f32 * inv_size;
-                let row = y * size * 4;
+                let row = y * size;
                 for x in 0..size {
                     let nx = x as f32 * inv_size;
                     let macro_v = sample_periodic(&g_macro, 32, nx * 32.0, ny * 32.0);
@@ -613,10 +696,10 @@ fn generate_builtin_paper_texture_uncached(id: &str) -> Option<(u32, u32, Vec<u8
                         + micro * 0.16
                         + tooth * 0.10;
                     let h = clamp01((raw - 0.18) / 0.64);
-                    write_gray_height_pixel(&mut rgba, row + x * 4, h);
+                    write_r8_pixel(&mut r8, row + x, h);
                 }
             }
-            Some((size as u32, size as u32, rgba))
+            Some((size as u32, size as u32, r8))
         }
         "cold-press-watercolor" | "rough-cold-press" => {
             let mut rng = Sfc32::new(0x07A4_4D04);
@@ -630,7 +713,7 @@ fn generate_builtin_paper_texture_uncached(id: &str) -> Option<(u32, u32, Vec<u8
                 let y0 = (sy.floor() as usize) & 255;
                 let y1 = (y0 + 1) & 255;
                 let ty = sy - sy.floor();
-                let row = y * size * 4;
+                let row = y * size;
                 for x in 0..size {
                     let nx = x as f32 * inv_size;
                     let sx = nx * 256.0;
@@ -651,10 +734,10 @@ fn generate_builtin_paper_texture_uncached(id: &str) -> Option<(u32, u32, Vec<u8
                     let undul = sample_periodic(&g_undul, 64, nx * 64.0, ny * 64.0);
                     let raw = d1 * 0.48 + d2 * 0.26 + fiber * 0.14 + undul * 0.08 + rng.next_f32() * 0.04;
                     let h = clamp01((raw - 0.12) / 0.74).powf(1.06);
-                    write_gray_height_pixel(&mut rgba, row + x * 4, h);
+                    write_r8_pixel(&mut r8, row + x, h);
                 }
             }
-            Some((size as u32, size as u32, rgba))
+            Some((size as u32, size as u32, r8))
         }
         "rough-pastel" | "charcoal-paper" | "painterly-chalk-grain" => {
             // Organic laid Ingres / Mi-Teintes pastel paper: dual-scale cellular rag tooth +
@@ -669,7 +752,7 @@ fn generate_builtin_paper_texture_uncached(id: &str) -> Option<(u32, u32, Vec<u8
             let g_micro = make_periodic_grid(512, &mut rng);
             for y in 0..size {
                 let ny = y as f32 * inv_size;
-                let row = y * size * 4;
+                let row = y * size;
                 for x in 0..size {
                     let nx = x as f32 * inv_size;
                     let drift = (sample_periodic(&g_drift, 16, nx * 16.0, ny * 16.0) - 0.5) * 0.012;
@@ -684,10 +767,10 @@ fn generate_builtin_paper_texture_uncached(id: &str) -> Option<(u32, u32, Vec<u8
                         + micro * 0.10
                         + laid * 0.08;
                     let h = clamp01((raw - 0.15) / 0.68).powf(1.08);
-                    write_gray_height_pixel(&mut rgba, row + x * 4, h);
+                    write_r8_pixel(&mut r8, row + x, h);
                 }
             }
-            Some((size as u32, size as u32, rgba))
+            Some((size as u32, size as u32, r8))
         }
         "gesso-board" | "sketch-paper" => {
             let mut rng = Sfc32::new(0x07A6_6F06);
@@ -696,7 +779,7 @@ fn generate_builtin_paper_texture_uncached(id: &str) -> Option<(u32, u32, Vec<u8
             let g_micro = make_periodic_grid(256, &mut rng);
             for y in 0..size {
                 let ny = y as f32 * inv_size;
-                let row = y * size * 4;
+                let row = y * size;
                 for x in 0..size {
                     let nx = x as f32 * inv_size;
                     let h_streak = sample_periodic(&g_brush_h, 128, nx * 28.0, ny * 220.0);
@@ -704,10 +787,10 @@ fn generate_builtin_paper_texture_uncached(id: &str) -> Option<(u32, u32, Vec<u8
                     let micro = sample_periodic(&g_micro, 256, nx * 256.0, ny * 256.0);
                     let raw = h_streak * 0.38 + v_streak * 0.30 + micro * 0.24 + rng.next_f32() * 0.08;
                     let h = clamp01((raw - 0.12) / 0.76);
-                    write_gray_height_pixel(&mut rgba, row + x * 4, h);
+                    write_r8_pixel(&mut r8, row + x, h);
                 }
             }
-            Some((size as u32, size as u32, rgba))
+            Some((size as u32, size as u32, r8))
         }
         "stipple-grain" | "noise-grain" => {
             // Band-limited organic mineral stipple / sponge tooth (zero raw white-noise static).
@@ -719,7 +802,7 @@ fn generate_builtin_paper_texture_uncached(id: &str) -> Option<(u32, u32, Vec<u8
             let g_micro = make_periodic_grid(512, &mut rng);
             for y in 0..size {
                 let ny = y as f32 * inv_size;
-                let row = y * size * 4;
+                let row = y * size;
                 for x in 0..size {
                     let nx = x as f32 * inv_size;
                     let pa = sample_field_bilinear(&pores_a, 256, nx, ny);
@@ -729,10 +812,10 @@ fn generate_builtin_paper_texture_uncached(id: &str) -> Option<(u32, u32, Vec<u8
                     let u = sample_periodic(&g_micro, 512, nx * 512.0, ny * 512.0);
                     let raw = pa * 0.34 + pb * 0.28 + m * 0.14 + f * 0.14 + u * 0.10;
                     let h = clamp01((raw - 0.16) / 0.68).powf(1.04);
-                    write_gray_height_pixel(&mut rgba, row + x * 4, h);
+                    write_r8_pixel(&mut r8, row + x, h);
                 }
             }
-            Some((size as u32, size as u32, rgba))
+            Some((size as u32, size as u32, r8))
         }
         "sketch-tooth" => {
             // Dual-scale natural cold-press graphite sketching paper (Strathmore 400 / Fabriano feel)
@@ -745,7 +828,7 @@ fn generate_builtin_paper_texture_uncached(id: &str) -> Option<(u32, u32, Vec<u8
             let g_tooth = make_periodic_grid(512, &mut rng);
             for y in 0..size {
                 let ny = y as f32 * inv_size;
-                let row = y * size * 4;
+                let row = y * size;
                 for x in 0..size {
                     let nx = x as f32 * inv_size;
                     let d_med = sample_field_bilinear(&domes_med, 256, nx, ny);
@@ -761,10 +844,10 @@ fn generate_builtin_paper_texture_uncached(id: &str) -> Option<(u32, u32, Vec<u8
                         + tooth * 0.07
                         + sheet * 0.05;
                     let h = clamp01((raw - 0.14) / 0.70).powf(1.02);
-                    write_gray_height_pixel(&mut rgba, row + x * 4, h);
+                    write_r8_pixel(&mut r8, row + x, h);
                 }
             }
-            Some((size as u32, size as u32, rgba))
+            Some((size as u32, size as u32, r8))
         }
         "sanded-pastel" => {
             // Fine mineral abrasive grit sanded pastel & chalk paper (UArt 400 / Pastelmat feel)
@@ -776,7 +859,7 @@ fn generate_builtin_paper_texture_uncached(id: &str) -> Option<(u32, u32, Vec<u8
             let g_base = make_periodic_grid(64, &mut rng);
             for y in 0..size {
                 let ny = y as f32 * inv_size;
-                let row = y * size * 4;
+                let row = y * size;
                 for x in 0..size {
                     let nx = x as f32 * inv_size;
                     let sa = sample_field_bilinear(&sand_a, 256, nx, ny);
@@ -788,10 +871,10 @@ fn generate_builtin_paper_texture_uncached(id: &str) -> Option<(u32, u32, Vec<u8
                     let base = sample_periodic(&g_base, 64, nx * 64.0, ny * 64.0);
                     let raw = sa * 0.34 + sb * 0.30 + f1 * 0.16 + f2 * 0.14 + base * 0.06;
                     let h = clamp01((raw - 0.16) / 0.68).powf(1.06);
-                    write_gray_height_pixel(&mut rgba, row + x * 4, h);
+                    write_r8_pixel(&mut r8, row + x, h);
                 }
             }
-            Some((size as u32, size as u32, rgba))
+            Some((size as u32, size as u32, r8))
         }
         "portrait-linen" => {
             // Tight woven oil-primed Belgian portrait linen (116 threads / 1024 high-DPI texels)
@@ -821,7 +904,7 @@ fn generate_builtin_paper_texture_uncached(id: &str) -> Option<(u32, u32, Vec<u8
 
             for y in 0..size {
                 let ny = y as f32 * inv_size;
-                let row = y * size * 4;
+                let row = y * size;
                 for x in 0..size {
                     let nx = x as f32 * inv_size;
                     let drift_x =
@@ -870,10 +953,10 @@ fn generate_builtin_paper_texture_uncached(id: &str) -> Option<(u32, u32, Vec<u8
                     let priming = sample_periodic(&g_priming, 128, nx * 128.0, ny * 128.0);
                     let undul = sample_periodic(&g_undul, 32, nx * 32.0, ny * 32.0);
                     let h = clamp01(primed_weave * 0.78 + priming * 0.14 + undul * 0.08).powf(0.96);
-                    write_gray_height_pixel(&mut rgba, row + x * 4, h);
+                    write_r8_pixel(&mut r8, row + x, h);
                 }
             }
-            Some((size as u32, size as u32, rgba))
+            Some((size as u32, size as u32, r8))
         }
         "primed-panel" => {
             // Subtle vertical gessoed wood panel / cradled birch ground (zero seam, smooth sanding tooth)
@@ -886,7 +969,7 @@ fn generate_builtin_paper_texture_uncached(id: &str) -> Option<(u32, u32, Vec<u8
             let g_micro = make_periodic_grid(512, &mut rng);
             for y in 0..size {
                 let ny = y as f32 * inv_size;
-                let row = y * size * 4;
+                let row = y * size;
                 for x in 0..size {
                     let nx = x as f32 * inv_size;
                     let drift = (sample_periodic(&g_drift, 16, nx * 16.0, ny * 16.0) - 0.5) * 0.015;
@@ -902,42 +985,50 @@ fn generate_builtin_paper_texture_uncached(id: &str) -> Option<(u32, u32, Vec<u8
                         + chalk * 0.22
                         + micro * 0.12;
                     let h = clamp01((raw - 0.18) / 0.64);
-                    write_gray_height_pixel(&mut rgba, row + x * 4, h);
+                    write_r8_pixel(&mut r8, row + x, h);
                 }
             }
-            Some((size as u32, size as u32, rgba))
+            Some((size as u32, size as u32, r8))
         }
         _ => None,
     }
 }
 
 // =============================================================================
-// 2. BUILT-IN PROCEDURAL BRUSH TIPS (256×256 RGBA8)
+// 2. BUILT-IN PROCEDURAL BRUSH TIPS (256×256 R8 ALPHA MASK)
 // =============================================================================
 
-/// Returns a process-wide cached built-in procedural brush tip (`(width, height, rgba8)`).
-pub fn cached_builtin_tip(key: &str) -> Option<Arc<(u32, u32, Vec<u8>)>> {
-    if let Some(hit) = BUILTIN_TIP_CACHE.read().get(key) {
-        return Some(Arc::clone(hit));
+/// Returns a process-wide lazily-generated, bounded-LRU cached built-in procedural brush tip as a
+/// single-channel `R8` alpha mask (`(width, height, alpha_r8)` — 4× smaller than RGBA8!).
+pub fn cached_builtin_tip_r8(key: &str) -> Option<Arc<(u32, u32, Vec<u8>)>> {
+    if let Some(hit) = BUILTIN_TIP_CACHE.lock().get(key) {
+        return Some(hit);
     }
-    let generated = Arc::new(generate_builtin_tip_uncached(key)?);
-    let mut cache = BUILTIN_TIP_CACHE.write();
-    let entry = cache
-        .entry(key.to_string())
-        .or_insert_with(|| Arc::clone(&generated));
-    Some(Arc::clone(entry))
+    let generated = Arc::new(generate_builtin_tip_r8_uncached(key)?);
+    Some(
+        BUILTIN_TIP_CACHE
+            .lock()
+            .insert(key.to_string(), generated, None),
+    )
+}
+
+/// Legacy RGBA8 adapter backed by [`cached_builtin_tip_r8`] (expands R8 -> pure-white RGBA8 on demand).
+pub fn cached_builtin_tip(key: &str) -> Option<Arc<(u32, u32, Vec<u8>)>> {
+    let r8 = cached_builtin_tip_r8(key)?;
+    Some(Arc::new((r8.0, r8.1, expand_alpha_r8_to_rgba8(&r8.2))))
 }
 
 /// Generates a built-in procedural brush tip natively in Rust when referenced by
 /// canonical key (e.g., `"tip:real-g-pen"`, `"tip:pencil-hb-2b"`, `"pro:sumi-fude-brush"`,
 /// `"tip:mineral-grain-dual"`, etc.). Returns `(width, height, rgba8)`.
 pub fn generate_builtin_tip(key: &str) -> Option<(u32, u32, Vec<u8>)> {
-    cached_builtin_tip(key).map(|arc| (*arc).clone())
+    let r8 = cached_builtin_tip_r8(key)?;
+    Some((r8.0, r8.1, expand_alpha_r8_to_rgba8(&r8.2)))
 }
 
-fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
+fn generate_builtin_tip_r8_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
     let size = 256usize;
-    let mut rgba = vec![0u8; size * size * 4];
+    let mut r8 = vec![0u8; size * size];
     let half = size as f32 * 0.5;
 
     match key {
@@ -948,7 +1039,7 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
             let r_base = size as f32 * 0.44;
             for y in 0..size {
                 let dy = y as f32 - half + 0.5;
-                let row = y * size * 4;
+                let row = y * size;
                 for x in 0..size {
                     let dx = x as f32 - half + 0.5;
                     let r = dx.hypot(dy) / r_base;
@@ -959,28 +1050,28 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
                         + (sample_periodic(&n_fine, 64, x as f32 * 0.38, y as f32 * 0.38) - 0.5) * 0.05;
                     let a = 1.0 - smoothstep(0.84 + wob, 1.0 + wob, r);
                     if a > 0.004 {
-                        write_alpha_pixel(&mut rgba, row + x * 4, a);
+                        write_r8_pixel(&mut r8, row + x, a);
                     }
                 }
             }
-            Some((size as u32, size as u32, rgba))
+            Some((size as u32, size as u32, r8))
         }
         "tip:calligraphy" => {
             let rx = size as f32 * 0.46;
             let ry = size as f32 * 0.13;
             for y in 0..size {
                 let dy = (y as f32 - half + 0.5) / ry;
-                let row = y * size * 4;
+                let row = y * size;
                 for x in 0..size {
                     let dx = (x as f32 - half + 0.5) / rx;
                     let d = (dx.abs().powf(3.0) + dy.abs().powf(3.0)).powf(1.0 / 3.0);
                     if d < 1.02 {
                         let a = 1.0 - smoothstep(0.88, 1.0, d);
-                        write_alpha_pixel(&mut rgba, row + x * 4, a);
+                        write_r8_pixel(&mut r8, row + x, a);
                     }
                 }
             }
-            Some((size as u32, size as u32, rgba))
+            Some((size as u32, size as u32, r8))
         }
         "tip:mechanical-pencil" | "tip:pencil-hb-2b" | "tip:pencil-6b-8b" => {
             let seed = match key {
@@ -996,7 +1087,7 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
             let ry = size as f32 * if key == "tip:pencil-6b-8b" { 0.34 } else { 0.42 };
             for y in 0..size {
                 let dy = (y as f32 - half + 0.5) / ry;
-                let row = y * size * 4;
+                let row = y * size;
                 for x in 0..size {
                     let dx = (x as f32 - half + 0.5) / rx;
                     let r = dx.hypot(dy);
@@ -1008,11 +1099,11 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
                         + sample_periodic(&n_fine, 64, x as f32 * 0.4, y as f32 * 0.4) * 0.35;
                     let a = clamp01(env * (0.42 + 0.78 * grain));
                     if a > 0.004 {
-                        write_alpha_pixel(&mut rgba, row + x * 4, a);
+                        write_r8_pixel(&mut r8, row + x, a);
                     }
                 }
             }
-            Some((size as u32, size as u32, rgba))
+            Some((size as u32, size as u32, r8))
         }
         "tip:charcoal-pencil" | "tip:standard-chalk" | "pro:vine-charcoal-256" => {
             let mut rng = Sfc32::new(0xC4A0_C0A1);
@@ -1023,7 +1114,7 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
             let ry = size as f32 * 0.38;
             for y in 0..size {
                 let dy = (y as f32 - half + 0.5) / ry;
-                let row = y * size * 4;
+                let row = y * size;
                 for x in 0..size {
                     let dx = (x as f32 - half + 0.5) / rx;
                     let r = dx.hypot(dy);
@@ -1036,11 +1127,11 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
                         + sample_periodic(&n_fine, 64, x as f32 * 0.32, y as f32 * 0.32) * 0.32;
                     let a = clamp01(env * smoothstep(0.16, 0.72, tooth + (1.0 - r) * 0.32));
                     if a > 0.004 {
-                        write_alpha_pixel(&mut rgba, row + x * 4, a);
+                        write_r8_pixel(&mut r8, row + x, a);
                     }
                 }
             }
-            Some((size as u32, size as u32, rgba))
+            Some((size as u32, size as u32, r8))
         }
         "tip:mineral-grain-dual" | "tip:mineral-grain-dual-256" | "pro:smoke-dual-mask-256" => {
             let mut rng = Sfc32::new(0xD0A1_64A1);
@@ -1049,7 +1140,7 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
             let r_max = size as f32 * 0.48;
             for y in 0..size {
                 let dy = (y as f32 - half + 0.5) / r_max;
-                let row = y * size * 4;
+                let row = y * size;
                 for x in 0..size {
                     let dx = (x as f32 - half + 0.5) / r_max;
                     let r = dx.hypot(dy);
@@ -1061,11 +1152,11 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
                     let f = sample_periodic(&n_fine, 64, x as f32 * 0.25, y as f32 * 0.25);
                     let a = clamp01(env * (0.28 + 0.72 * (d * 0.65 + f * 0.35)));
                     if a > 0.004 {
-                        write_alpha_pixel(&mut rgba, row + x * 4, a);
+                        write_r8_pixel(&mut r8, row + x, a);
                     }
                 }
             }
-            Some((size as u32, size as u32, rgba))
+            Some((size as u32, size as u32, r8))
         }
         "pro:sumi-fude-brush" | "pro:sumi-fude-brush-256" => {
             let mut rng = Sfc32::new(0x0002_1B02);
@@ -1085,7 +1176,7 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
             }
             for y in 0..size {
                 let ny_base = (y as f32 - half + 0.5) / ry;
-                let row = y * size * 4;
+                let row = y * size;
                 for x in 0..size {
                     let nx = (x as f32 - half + 0.5) / rx;
                     if !(-1.04..=1.02).contains(&nx) {
@@ -1126,11 +1217,11 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
                         alpha = env * (1.0 - heel * 0.85 + heel * 0.85 * split * heel_cut);
                     }
                     if alpha > 0.004 {
-                        write_alpha_pixel(&mut rgba, row + x * 4, alpha);
+                        write_r8_pixel(&mut r8, row + x, alpha);
                     }
                 }
             }
-            Some((size as u32, size as u32, rgba))
+            Some((size as u32, size as u32, r8))
         }
         "pro:soft-tapered-liner" | "pro:soft-tapered-liner-256" => {
             let mut rng = Sfc32::new(0x0002_1A01);
@@ -1139,7 +1230,7 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
             let ry = size as f32 * 0.42;
             for y in 0..size {
                 let dy = y as f32 - half + 0.5;
-                let row = y * size * 4;
+                let row = y * size;
                 for x in 0..size {
                     let dx = x as f32 - half + 0.5;
                     let nx = dx / rx;
@@ -1156,11 +1247,11 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
                         a *= 1.0 - rim * 0.14 * (1.0 - tooth);
                     }
                     if a > 0.004 {
-                        write_alpha_pixel(&mut rgba, row + x * 4, a);
+                        write_r8_pixel(&mut r8, row + x, a);
                     }
                 }
             }
-            Some((size as u32, size as u32, rgba))
+            Some((size as u32, size as u32, r8))
         }
         "pro:watercolor-wash" | "pro:watercolor-wash-256" | "tip:atmospheric-grain-256" => {
             let mut rng = Sfc32::new(0x7A7E_2C01);
@@ -1169,7 +1260,7 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
             let r_max = size as f32 * 0.46;
             for y in 0..size {
                 let dy = (y as f32 - half + 0.5) / r_max;
-                let row = y * size * 4;
+                let row = y * size;
                 for x in 0..size {
                     let dx = (x as f32 - half + 0.5) / r_max;
                     let r = dx.hypot(dy);
@@ -1181,17 +1272,17 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
                     let warp = (cloud - 0.5) * 0.26;
                     let a = (1.0 - smoothstep(0.25 + warp, 0.98 + warp, r)) * (0.62 + 0.38 * fine);
                     if a > 0.004 {
-                        write_alpha_pixel(&mut rgba, row + x * 4, a);
+                        write_r8_pixel(&mut r8, row + x, a);
                     }
                 }
             }
-            Some((size as u32, size as u32, rgba))
+            Some((size as u32, size as u32, r8))
         }
         "pro:luminous-bloom" | "pro:luminous-bloom-256" => {
             let r_max = size as f32 * 0.48;
             for y in 0..size {
                 let dy = (y as f32 - half + 0.5) / r_max;
-                let row = y * size * 4;
+                let row = y * size;
                 for x in 0..size {
                     let dx = (x as f32 - half + 0.5) / r_max;
                     let r = dx.hypot(dy);
@@ -1200,11 +1291,11 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
                     }
                     let a = (1.0 - r).powf(2.4);
                     if a > 0.004 {
-                        write_alpha_pixel(&mut rgba, row + x * 4, a);
+                        write_r8_pixel(&mut r8, row + x, a);
                     }
                 }
             }
-            Some((size as u32, size as u32, rgba))
+            Some((size as u32, size as u32, r8))
         }
         // =====================================================================
         // PRO & BLENDER COLLECTION TIPS (256×256) — 1:1 mirrors of
@@ -1219,7 +1310,7 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
             let tan_bevel = (22.0f32 * std::f32::consts::PI / 180.0).tan();
             for y in 0..size {
                 let dy = y as f32 - half + 0.5;
-                let row = y * size * 4;
+                let row = y * size;
                 for x in 0..size {
                     let dx = x as f32 - half + 0.5;
                     let sx = dx - dy * tan_bevel;
@@ -1237,11 +1328,11 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
                         0.91 + 0.09 * sample_periodic(&n_fine, 64, x as f32 * 0.45, y as f32 * 0.35);
                     let alpha = env * felt_micro;
                     if alpha > 0.004 {
-                        write_alpha_pixel(&mut rgba, row + x * 4, alpha);
+                        write_r8_pixel(&mut r8, row + x, alpha);
                     }
                 }
             }
-            Some((size as u32, size as u32, rgba))
+            Some((size as u32, size as u32, r8))
         }
         "tip:ink-rough-nib-256" => {
             let mut rng = Sfc32::new_ts(0x0002_1B3E);
@@ -1263,7 +1354,7 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
             for y in 0..size {
                 let dy = y as f32 - half + 0.5;
                 let ny = dy / ry;
-                let row = y * size * 4;
+                let row = y * size;
                 for x in 0..size {
                     let dx = x as f32 - half + 0.5;
                     let taper = 1.0 - 0.12 * clamp01(dx / rx);
@@ -1278,13 +1369,12 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
                         + (angle * 7.0 - 1.2).cos() * 0.035;
                     let mut notch_delta = 0.0f32;
                     for &(n_ang, n_width, n_depth) in &notches {
-                        let mut da = angle - n_ang;
-                        while da > pi {
-                            da -= tau;
-                        }
-                        while da < -pi {
-                            da += tau;
-                        }
+                        let raw_da = angle - n_ang;
+                        let da = if raw_da.is_finite() {
+                            (raw_da + pi).rem_euclid(tau) - pi
+                        } else {
+                            0.0
+                        };
                         let g = (-(da * da) / (2.0 * n_width * n_width)).exp();
                         notch_delta -= g * n_depth;
                     }
@@ -1300,10 +1390,10 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
                     }
                     let paper_pore =
                         0.86 + 0.14 * sample_periodic(&n_fine, 64, x as f32 * 0.34, y as f32 * 0.34);
-                    write_alpha_pixel(&mut rgba, row + x * 4, env * paper_pore);
+                    write_r8_pixel(&mut r8, row + x, env * paper_pore);
                 }
             }
-            Some((size as u32, size as u32, rgba))
+            Some((size as u32, size as u32, r8))
         }
         "tip:clean-liner-drop-256" => {
             let scale_x = size as f32 * 0.45;
@@ -1311,7 +1401,7 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
             for y in 0..size {
                 let dy = y as f32 - half + 0.5;
                 let uy = dy.abs() / scale_y;
-                let row = y * size * 4;
+                let row = y * size;
                 for x in 0..size {
                     let dx = x as f32 - half + 0.5;
                     let ux = (dx + size as f32 * 0.04) / scale_x;
@@ -1344,11 +1434,11 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
                     };
                     let alpha = edge_y * tip_cap * heel_edge;
                     if alpha > 0.004 {
-                        write_alpha_pixel(&mut rgba, row + x * 4, alpha);
+                        write_r8_pixel(&mut r8, row + x, alpha);
                     }
                 }
             }
-            Some((size as u32, size as u32, rgba))
+            Some((size as u32, size as u32, r8))
         }
         "tip:academic-charcoal-stick-256" => {
             let mut rng = Sfc32::new_ts(0x0002_2C49);
@@ -1368,7 +1458,7 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
             let inv_size = 1.0 / size as f32;
             for y in 0..size {
                 let dy = y as f32 - half + 0.5;
-                let row = y * size * 4;
+                let row = y * size;
                 for x in 0..size {
                     let dx = x as f32 - half + 0.5;
                     let xf = x as f32;
@@ -1423,11 +1513,11 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
                     }
 
                     if alpha > 0.004 {
-                        write_alpha_pixel(&mut rgba, row + x * 4, alpha);
+                        write_r8_pixel(&mut r8, row + x, alpha);
                     }
                 }
             }
-            Some((size as u32, size as u32, rgba))
+            Some((size as u32, size as u32, r8))
         }
         "tip:dry-chalk-wedge-256" => {
             let mut rng = Sfc32::new_ts(0x0002_3D5A);
@@ -1441,7 +1531,7 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
             let inv_size = 1.0 / size as f32;
             for y in 0..size {
                 let dy = y as f32 - half + 0.5;
-                let row = y * size * 4;
+                let row = y * size;
                 for x in 0..size {
                     let dx = x as f32 - half + 0.5;
                     let xf = x as f32;
@@ -1468,11 +1558,11 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
                     let core = (1.0 - smoothstep(0.68, 0.95, d)) * 0.86;
                     let alpha = env * core.max(chalk_mask * (0.85 + 0.15 * dome));
                     if alpha > 0.004 {
-                        write_alpha_pixel(&mut rgba, row + x * 4, alpha);
+                        write_r8_pixel(&mut r8, row + x, alpha);
                     }
                 }
             }
-            Some((size as u32, size as u32, rgba))
+            Some((size as u32, size as u32, r8))
         }
         "tip:silky-graphite-tip-256" => {
             let mut rng = Sfc32::new_ts(0x0002_4E6B);
@@ -1483,7 +1573,7 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
             let ry = size as f32 * 0.30;
             for y in 0..size {
                 let dy = y as f32 - half + 0.5;
-                let row = y * size * 4;
+                let row = y * size;
                 for x in 0..size {
                     let dx = x as f32 - half + 0.5;
                     let xf = x as f32;
@@ -1534,11 +1624,11 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
                     let rim_break = 1.0 - smoothstep(0.65, 1.0, d) * (0.28 * (1.0 - micro));
                     let alpha = env * tooth_mix * rim_break;
                     if alpha > 0.004 {
-                        write_alpha_pixel(&mut rgba, row + x * 4, alpha);
+                        write_r8_pixel(&mut r8, row + x, alpha);
                     }
                 }
             }
-            Some((size as u32, size as u32, rgba))
+            Some((size as u32, size as u32, r8))
         }
         "tip:clay-strip-planar-256" => {
             let mut rng = Sfc32::new_ts(0x0002_5F7C);
@@ -1549,7 +1639,7 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
             let pi = std::f32::consts::PI;
             for y in 0..size {
                 let dy = y as f32 - half + 0.5;
-                let row = y * size * 4;
+                let row = y * size;
                 for x in 0..size {
                     let dx = x as f32 - half + 0.5;
                     let xf = x as f32;
@@ -1570,11 +1660,11 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
                     let surface = 0.84 + 0.10 * rib_wave + 0.06 * clay_tooth;
                     let alpha = env * surface;
                     if alpha > 0.004 {
-                        write_alpha_pixel(&mut rgba, row + x * 4, alpha);
+                        write_r8_pixel(&mut r8, row + x, alpha);
                     }
                 }
             }
-            Some((size as u32, size as u32, rgba))
+            Some((size as u32, size as u32, r8))
         }
         "tip:half-hard-wedge-256" => {
             let mut rng = Sfc32::new_ts(0x0002_608D);
@@ -1585,7 +1675,7 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
             let pi = std::f32::consts::PI;
             for y in 0..size {
                 let dy = y as f32 - half + 0.5;
-                let row = y * size * 4;
+                let row = y * size;
                 for x in 0..size {
                     let dx = x as f32 - half + 0.5;
                     let ux = dx / rx;
@@ -1615,11 +1705,11 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
                     let alpha =
                         hard_top * x_cap * soft_ramp * bot_feather * bristle_streak * soft_grain;
                     if alpha > 0.004 {
-                        write_alpha_pixel(&mut rgba, row + x * 4, alpha);
+                        write_r8_pixel(&mut r8, row + x, alpha);
                     }
                 }
             }
-            Some((size as u32, size as u32, rgba))
+            Some((size as u32, size as u32, r8))
         }
         "tip:craggy-rock-256-v0" | "tip:craggy-rock-256-v1" | "tip:craggy-rock-256-v2" => {
             let v: usize = match key {
@@ -1702,7 +1792,7 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
             };
             for y in 0..size {
                 let dy = (y as f32 - half + 0.5) / aspect_y;
-                let row = y * size * 4;
+                let row = y * size;
                 for x in 0..size {
                     let dx = x as f32 - half + 0.5;
                     let dist = dx.hypot(dy) / max_r;
@@ -1732,11 +1822,11 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
                         smoothstep(0.12, 0.28, voronoi + (1.0 - dist / limit.max(0.1)) * 0.45);
                     let alpha = env * rock_body * (0.55 + 0.45 * crack);
                     if alpha > 0.004 {
-                        write_alpha_pixel(&mut rgba, row + x * 4, alpha);
+                        write_r8_pixel(&mut r8, row + x, alpha);
                     }
                 }
             }
-            Some((size as u32, size as u32, rgba))
+            Some((size as u32, size as u32, r8))
         }
         "tip:solar-mist-cloud-256-v0"
         | "tip:solar-mist-cloud-256-v1"
@@ -1779,7 +1869,7 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
             let rad_scale = size as f32 * 0.46;
             for y in 0..size {
                 let ny = (y as f32 - half + 0.5) / rad_scale;
-                let row = y * size * 4;
+                let row = y * size;
                 for x in 0..size {
                     let nx = (x as f32 - half + 0.5) / rad_scale;
                     let xf = x as f32;
@@ -1811,11 +1901,11 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
                     let wisp_noise = 0.84 + 0.16 * (0.65 * (w1 + 0.5) + 0.35 * (w2 + 0.5));
                     let alpha = clamp01(peak_val * wisp_noise);
                     if alpha > 0.004 {
-                        write_alpha_pixel(&mut rgba, row + x * 4, alpha);
+                        write_r8_pixel(&mut r8, row + x, alpha);
                     }
                 }
             }
-            Some((size as u32, size as u32, rgba))
+            Some((size as u32, size as u32, r8))
         }
         "tip:ember-spatter-256-v0"
         | "tip:ember-spatter-256-v1"
@@ -1890,7 +1980,7 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
             }
             for y in 0..size {
                 let yf = y as f32;
-                let row = y * size * 4;
+                let row = y * size;
                 for x in 0..size {
                     let xf = x as f32;
                     let mut accum = 0.0f32;
@@ -1916,11 +2006,11 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
                         }
                     }
                     if accum > 0.004 {
-                        write_alpha_pixel(&mut rgba, row + x * 4, accum);
+                        write_r8_pixel(&mut r8, row + x, accum);
                     }
                 }
             }
-            Some((size as u32, size as u32, rgba))
+            Some((size as u32, size as u32, r8))
         }
         "tip:velvet-airbrush-256" => {
             let mut rng = Sfc32::new_ts(0x0002_A4C1);
@@ -1929,7 +2019,7 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
             let base_r = size as f32 * 0.45;
             for y in 0..size {
                 let dy = y as f32 - half + 0.5;
-                let row = y * size * 4;
+                let row = y * size;
                 for x in 0..size {
                     let dx = x as f32 - half + 0.5;
                     let dist = dx.hypot(dy) / base_r;
@@ -1956,11 +2046,11 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
                         0.94 + 0.06 * sample_periodic(&n_fine, 64, xf * 0.35, yf * 0.35);
                     let alpha = clamp01((core + velvet_skirt) * micro_grain);
                     if alpha > 0.004 {
-                        write_alpha_pixel(&mut rgba, row + x * 4, alpha);
+                        write_r8_pixel(&mut r8, row + x, alpha);
                     }
                 }
             }
-            Some((size as u32, size as u32, rgba))
+            Some((size as u32, size as u32, r8))
         }
         "tip:feathered-wing-mop-256" => {
             let mut rng = Sfc32::new_ts(0x0002_B5D2);
@@ -1980,7 +2070,7 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
             ];
             for y in 0..size {
                 let dy = y as f32 - pivot_y + 0.5;
-                let row = y * size * 4;
+                let row = y * size;
                 for x in 0..size {
                     let dx = x as f32 - pivot_x + 0.5;
                     let nr = dx.hypot(dy) / max_len;
@@ -2015,11 +2105,11 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
                         let silky = 0.88
                             + 0.12
                                 * sample_periodic(&n_fine, 64, x as f32 * 0.24, y as f32 * 0.45);
-                        write_alpha_pixel(&mut rgba, row + x * 4, clamp01(accum * silky));
+                        write_r8_pixel(&mut r8, row + x, clamp01(accum * silky));
                     }
                 }
             }
-            Some((size as u32, size as u32, rgba))
+            Some((size as u32, size as u32, r8))
         }
         "tip:gilded-trowel-knife-256" => {
             let mut rng = Sfc32::new_ts(0x0002_C6E3);
@@ -2030,7 +2120,7 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
             for y in 0..size {
                 let dy = y as f32 - half + 0.5;
                 let uy = dy.abs() / scale_y;
-                let row = y * size * 4;
+                let row = y * size;
                 for x in 0..size {
                     let dx = x as f32 - half + 0.5;
                     let ux = dx / scale_x;
@@ -2066,11 +2156,11 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
                         + 0.06 * sample_periodic(&n_fine, 64, x as f32 * 0.18, y as f32 * 0.55);
                     let alpha = y_env * back_cap * front_cap * edge_ridge * micro_steel;
                     if alpha > 0.004 {
-                        write_alpha_pixel(&mut rgba, row + x * 4, alpha);
+                        write_r8_pixel(&mut r8, row + x, alpha);
                     }
                 }
             }
-            Some((size as u32, size as u32, rgba))
+            Some((size as u32, size as u32, r8))
         }
         "tip:tortillon-stump-256" => {
             let mut rng = Sfc32::new_ts(0x0002_D7F4);
@@ -2082,7 +2172,7 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
             let pi = std::f32::consts::PI;
             for y in 0..size {
                 let dy = y as f32 - half + 0.5;
-                let row = y * size * 4;
+                let row = y * size;
                 for x in 0..size {
                     let dx = x as f32 - half + 0.5;
                     let lx = (dx * cs + dy * sn) / len_scale;
@@ -2120,10 +2210,10 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
                     let spiral = 0.5 + 0.5 * ((lx * 9.5 + ly * 2.2) * pi).sin();
                     let fiber = sample_periodic(&n_fine, 64, xf * 0.34, yf * 0.34);
                     let body = 0.78 + 0.09 * spiral + 0.13 * fiber;
-                    write_alpha_pixel(&mut rgba, row + x * 4, env * body);
+                    write_r8_pixel(&mut r8, row + x, env * body);
                 }
             }
-            Some((size as u32, size as u32, rgba))
+            Some((size as u32, size as u32, r8))
         }
         // =====================================================================
         // SECTION 2B PARITY MIRRORS (7 existing TS tip families -> 10 keys)
@@ -2152,7 +2242,7 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
                 let dy = y as f32 - half + 0.5;
                 let y_signed = dy / ry;
                 let trail = clamp01((y_signed + 0.05) / 1.05);
-                let row = y * size * 4;
+                let row = y * size;
                 for x in 0..size {
                     let dx = x as f32 - half + 0.5;
                     let xf = x as f32;
@@ -2200,11 +2290,11 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
                             * core_bridge.max(fiber_mask * tail_cut * (0.78 + 0.22 * fine_streak))
                     };
                     if alpha > 0.004 {
-                        write_alpha_pixel(&mut rgba, row + x * 4, clamp01(alpha * 1.06));
+                        write_r8_pixel(&mut r8, row + x, clamp01(alpha * 1.06));
                     }
                 }
             }
-            Some((size as u32, size as u32, rgba))
+            Some((size as u32, size as u32, r8))
         }
         "tip:thick-oil-impasto-256" => {
             let mut rng = Sfc32::new_ts(0x0009_093C);
@@ -2244,7 +2334,7 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
             for y in 0..size {
                 let dy = y as f32 - half + 0.5;
                 let yf = y as f32;
-                let row = y * size * 4;
+                let row = y * size;
                 for x in 0..size {
                     let dx = x as f32 - half + 0.5;
                     let nx = dx.abs() / rx;
@@ -2273,11 +2363,11 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
                     let body = 0.38 + 0.62 * (ridge_val * 0.82 + fine_grain * 0.18);
                     let alpha = clamp01(body * edge_mask * 1.16);
                     if alpha > 0.004 {
-                        write_alpha_pixel(&mut rgba, row + x * 4, alpha);
+                        write_r8_pixel(&mut r8, row + x, alpha);
                     }
                 }
             }
-            Some((size as u32, size as u32, rgba))
+            Some((size as u32, size as u32, r8))
         }
         "tip:dry-bristle-rake-paint-256" => {
             let mut rng = Sfc32::new_ts(0x0009_A4E7);
@@ -2320,7 +2410,7 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
             }
             for y in 0..size {
                 let yf = y as f32;
-                let row = y * size * 4;
+                let row = y * size;
                 for x in 0..size {
                     let xf = x as f32;
                     let mut accum = 0.0f32;
@@ -2346,11 +2436,11 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
                     if accum > 0.01 {
                         let dry_tooth =
                             0.78 + 0.22 * sample_periodic(&n_fine, 64, xf * 0.22, yf * 0.65);
-                        write_alpha_pixel(&mut rgba, row + x * 4, clamp01(accum * dry_tooth));
+                        write_r8_pixel(&mut r8, row + x, clamp01(accum * dry_tooth));
                     }
                 }
             }
-            Some((size as u32, size as u32, rgba))
+            Some((size as u32, size as u32, r8))
         }
         "tip:concept-matte-chalk-256" => {
             let mut rng = Sfc32::new_ts(0x000A_4C89);
@@ -2373,7 +2463,7 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
                 let dy = y as f32 - half + 0.5;
                 let y_signed = dy / ry;
                 let trail_factor = clamp01((y_signed + 0.15) * 0.8);
-                let row = y * size * 4;
+                let row = y * size;
                 for x in 0..size {
                     let dx = x as f32 - half + 0.5;
                     let xf = x as f32;
@@ -2423,11 +2513,11 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
                         }
                     }
                     if alpha > 0.004 {
-                        write_alpha_pixel(&mut rgba, row + x * 4, alpha);
+                        write_r8_pixel(&mut r8, row + x, alpha);
                     }
                 }
             }
-            Some((size as u32, size as u32, rgba))
+            Some((size as u32, size as u32, r8))
         }
         "tip:canvas-scumble-256-v0"
         | "tip:canvas-scumble-256-v1"
@@ -2465,7 +2555,7 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
             }
             for y in 0..size {
                 let yf = y as f32;
-                let row = y * size * 4;
+                let row = y * size;
                 for x in 0..size {
                     let xf = x as f32;
                     let mut shape = 0.0f32;
@@ -2495,11 +2585,11 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
                     let paint_island = smoothstep(cut_low, cut_low + 0.26, scumble_field);
                     let alpha = shape * paint_island;
                     if alpha > 0.005 {
-                        write_alpha_pixel(&mut rgba, row + x * 4, alpha);
+                        write_r8_pixel(&mut r8, row + x, alpha);
                     }
                 }
             }
-            Some((size as u32, size as u32, rgba))
+            Some((size as u32, size as u32, r8))
         }
         "tip:blend-oil-bristle-256" => {
             let mut rng = Sfc32::new_ts(0x000D_10B3);
@@ -2523,7 +2613,7 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
             for y in 0..size {
                 let dy = y as f32 - half + 0.5;
                 let yf = y as f32;
-                let row = y * size * 4;
+                let row = y * size;
                 for x in 0..size {
                     let dx = x as f32 - half + 0.5;
                     let nx = dx.abs() / rx;
@@ -2550,11 +2640,11 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
                         0.80 + 0.20 * sample_periodic(&n_fine, 64, x as f32 * 0.14, yf * 0.52);
                     let alpha = env_x * env_y * (0.28 + 0.72 * bristle) * streak;
                     if alpha > 0.004 {
-                        write_alpha_pixel(&mut rgba, row + x * 4, alpha);
+                        write_r8_pixel(&mut r8, row + x, alpha);
                     }
                 }
             }
-            Some((size as u32, size as u32, rgba))
+            Some((size as u32, size as u32, r8))
         }
         "tip:blend-rake-hair-256" => {
             let mut rng = Sfc32::new_ts(0x000E_37C4);
@@ -2584,7 +2674,7 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
             }
             for y in 0..size {
                 let yf = y as f32;
-                let row = y * size * 4;
+                let row = y * size;
                 for x in 0..size {
                     let xf = x as f32;
                     let mut accum = 0.0f32;
@@ -2607,11 +2697,11 @@ fn generate_builtin_tip_uncached(key: &str) -> Option<(u32, u32, Vec<u8>)> {
                         }
                     }
                     if accum > 0.006 {
-                        write_alpha_pixel(&mut rgba, row + x * 4, accum);
+                        write_r8_pixel(&mut r8, row + x, accum);
                     }
                 }
             }
-            Some((size as u32, size as u32, rgba))
+            Some((size as u32, size as u32, r8))
         }
         _ => None,
     }

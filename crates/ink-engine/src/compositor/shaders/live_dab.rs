@@ -640,7 +640,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
     let stroke_raw = textureLoad(stroke_tex, px_coord, 0);
     var sel_a = 1.0;
     if (u.layer_sub_color.w > 0.5) {{
-        sel_a = textureLoad(sel_vp_mask_tex, px_coord, 0).r;
+        let sel_dims = vec2<i32>(textureDimensions(sel_vp_mask_tex, 0));
+        let sel_px = clamp(
+            vec2<i32>(in.pos.xy * u.layer_sub_color.w),
+            vec2<i32>(0),
+            max(vec2<i32>(0), sel_dims - vec2<i32>(1)),
+        );
+        sel_a = textureLoad(sel_vp_mask_tex, sel_px, 0).r;
     }}
     let brush_opacity = clamp(u.brush_params.w, 0.0, 1.0);
     let stroke_a = clamp(stroke_raw.a * brush_opacity * sel_a, 0.0, 1.0);

@@ -22,6 +22,8 @@ pub struct StartupPerformanceConfig {
     pub scratch_disk_path: String,
     pub scratch_disk_compression: String, // "lz4" | "none"
     pub cpu_worker_threads: usize,        // 0 = auto
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_budget_mb: Option<u64>,
 }
 
 impl Default for StartupPerformanceConfig {
@@ -32,6 +34,7 @@ impl Default for StartupPerformanceConfig {
             scratch_disk_path: String::new(),
             scratch_disk_compression: "lz4".to_string(),
             cpu_worker_threads: 0,
+            vram_budget_mb: None,
         }
     }
 }
@@ -76,6 +79,11 @@ static WORKER_POOL: LazyLock<RwLock<WorkerPoolState>> = LazyLock::new(|| {
     })
 });
 
+static STARTUP_CONFIG_IO_LOCK: LazyLock<std::sync::Mutex<()>> =
+    LazyLock::new(|| std::sync::Mutex::new(()));
+static STARTUP_CONFIG_TMP_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
 pub fn get_cpu_logical_cores() -> usize {
     std::thread::available_parallelism()
         .map(|n| n.get())
@@ -95,7 +103,7 @@ pub fn set_cpu_worker_threads(max_threads: usize) -> Result<usize, String> {
     let clamped = if max_threads == 0 {
         0
     } else {
-        max_threads.clamp(1, cores.max(64))
+        max_threads.clamp(1, cores.min(64))
     };
 
     let new_pool = if clamped > 0 {
@@ -118,7 +126,6 @@ pub fn set_cpu_worker_threads(max_threads: usize) -> Result<usize, String> {
 }
 
 /// Runs a parallel Rayon closure on the user-configured worker pool (or global pool when Auto / 0).
-#[allow(dead_code)]
 pub fn run_on_worker_pool<OP, R>(op: OP) -> R
 where
     OP: FnOnce() -> R + Send,
@@ -197,10 +204,34 @@ fn sanitize_startup_config(mut cfg: StartupPerformanceConfig) -> StartupPerforma
         cfg.scratch_disk_path = cfg.scratch_disk_path.trim().to_string();
     }
     cfg.cpu_worker_threads = cfg.cpu_worker_threads.min(64);
+    cfg.vram_budget_mb = cfg.vram_budget_mb.map(|mb| mb.clamp(64, 8192));
     cfg
 }
 
-pub fn load_startup_config() -> StartupPerformanceConfig {
+/// Resolves the initial L1 DX12 VRAM tile budget (in bytes) from persisted `performance.json`,
+/// defaulting to 512 MiB to match the frontend's default `'high'` GPU texture pool preset.
+pub fn resolve_initial_vram_budget_bytes(cfg: &StartupPerformanceConfig) -> u64 {
+    let mb = cfg.vram_budget_mb.unwrap_or(512).clamp(64, 8192);
+    mb * 1024 * 1024
+}
+
+/// Persists `vram_budget_mb` into `performance.json` (when changed) atomically under
+/// `STARTUP_CONFIG_IO_LOCK` so subsequent launches initialize with the user's VRAM budget and
+/// concurrent config updates never clobber each other.
+pub fn persist_vram_budget_mb(vram_mb: u64) {
+    let clamped = vram_mb.clamp(64, 8192);
+    let _guard = STARTUP_CONFIG_IO_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut cfg = load_startup_config_unlocked();
+    if cfg.vram_budget_mb == Some(clamped) {
+        return;
+    }
+    cfg.vram_budget_mb = Some(clamped);
+    let _ = save_startup_config_unlocked(cfg);
+}
+
+fn load_startup_config_unlocked() -> StartupPerformanceConfig {
     let path = get_startup_config_path();
     let Ok(raw) = std::fs::read_to_string(&path) else {
         return StartupPerformanceConfig::default();
@@ -209,7 +240,9 @@ pub fn load_startup_config() -> StartupPerformanceConfig {
     sanitize_startup_config(parsed)
 }
 
-pub fn save_startup_config(cfg: StartupPerformanceConfig) -> Result<StartupPerformanceConfig, String> {
+fn save_startup_config_unlocked(
+    cfg: StartupPerformanceConfig,
+) -> Result<StartupPerformanceConfig, String> {
     let clean = sanitize_startup_config(cfg);
     let path = get_startup_config_path();
     if let Some(parent) = path.parent() {
@@ -218,18 +251,51 @@ pub fn save_startup_config(cfg: StartupPerformanceConfig) -> Result<StartupPerfo
     }
     let json = serde_json::to_string_pretty(&clean)
         .map_err(|e| format!("Failed to serialize performance config: {}", e))?;
-    std::fs::write(&path, json)
-        .map_err(|e| format!("Failed to save performance config: {}", e))?;
+    let seq = STARTUP_CONFIG_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
+    std::fs::write(&tmp_path, json.as_bytes())
+        .map_err(|e| format!("Failed to write temp performance config: {}", e))?;
+    if let Err(rename_err) = std::fs::rename(&tmp_path, &path) {
+        // On Windows, `rename` can fail if target is transiently held; retry briefly before fallback.
+        let mut ok = false;
+        for attempt in 0..4 {
+            std::thread::sleep(std::time::Duration::from_millis(10 * (attempt + 1)));
+            if std::fs::rename(&tmp_path, &path).is_ok() {
+                ok = true;
+                break;
+            }
+        }
+        if !ok {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("Failed to atomically save performance config: {}", rename_err));
+        }
+    }
     Ok(clean)
 }
 
+pub fn load_startup_config() -> StartupPerformanceConfig {
+    let _guard = STARTUP_CONFIG_IO_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    load_startup_config_unlocked()
+}
+
+pub fn save_startup_config(cfg: StartupPerformanceConfig) -> Result<StartupPerformanceConfig, String> {
+    let _guard = STARTUP_CONFIG_IO_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    save_startup_config_unlocked(cfg)
+}
+
 /// Builds Chromium/WebView2 browser arguments from startup performance preferences.
+///
+/// Intentionally omits `--force_high_performance_gpu` so the HTML/CSS UI shell stays on the
+/// OS-default / integrated GPU rather than competing with native DX12 `ink-engine` for discrete
+/// GPU VRAM.
 pub fn build_webview_perf_args(cfg: &StartupPerformanceConfig) -> Vec<String> {
     let mut args = Vec::new();
-    match cfg.gpu_power_preference.as_str() {
-        "high-performance" => args.push("--force_high_performance_gpu".to_string()),
-        "low-power" => args.push("--force_low_power_gpu".to_string()),
-        _ => {}
+    if cfg.gpu_power_preference == "low-power" {
+        args.push("--force_low_power_gpu".to_string());
     }
     match cfg.desktop_graphics_api.as_str() {
         "d3d11" => args.push("--use-angle=d3d11".to_string()),
@@ -633,22 +699,48 @@ pub fn query_disk_space_mb(_path: &Path) -> (u64, u64) {
     (0, 0)
 }
 
+fn is_reparse_point_or_symlink(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn compute_dir_bytes(path: &Path) -> u64 {
-    if !path.exists() {
+    const MAX_DEPTH: usize = 32;
+    let Ok(root_meta) = std::fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if is_reparse_point_or_symlink(&root_meta) || !root_meta.is_dir() {
         return 0;
     }
     let mut total: u64 = 0;
-    let mut stack = vec![path.to_path_buf()];
-    while let Some(dir) = stack.pop() {
+    let mut stack = vec![(path.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
         for entry in entries.flatten() {
-            let Ok(meta) = entry.metadata() else {
+            let entry_path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&entry_path) else {
                 continue;
             };
+            // Never traverse NTFS junctions / directory symlinks (prevents infinite cycle hangs).
+            if is_reparse_point_or_symlink(&meta) {
+                continue;
+            }
             if meta.is_dir() {
-                stack.push(entry.path());
+                if depth < MAX_DEPTH {
+                    stack.push((entry_path, depth + 1));
+                }
             } else if meta.is_file() {
                 total = total.saturating_add(meta.len());
             }
@@ -762,7 +854,10 @@ mod tests {
         cfg.gpu_power_preference = "high-performance".to_string();
         cfg.desktop_graphics_api = "vulkan".to_string();
         let args = build_webview_perf_args(&cfg);
-        assert!(args.contains(&"--force_high_performance_gpu".to_string()));
+        assert!(
+            !args.contains(&"--force_high_performance_gpu".to_string()),
+            "WebView2 must not be forced onto discrete GPU"
+        );
         assert!(args.contains(&"--use-angle=vulkan".to_string()));
 
         cfg.gpu_power_preference = "low-power".to_string();

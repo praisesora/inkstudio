@@ -21,7 +21,7 @@
 //! the mix back to a uniform distribution with the exact CDF of a sum of two uniforms
 //! ([`sum_uniform_cdf`]), so roughening never changes the tone's density.
 
-use crate::brush::procedural_tips::cached_builtin_paper_mip_pyramid;
+use crate::brush::procedural_tips::{cached_builtin_paper_mip_pyramid_r8, canonical_paper_id};
 use crate::document::{LayerNodeMeta, ToneDotShape};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -37,9 +37,13 @@ pub const NOISE_MAP_SIZE: usize = 512;
 /// Largest side kept for user-imported textures.
 pub const MAX_USER_TEXTURE_DIM: u32 = 2048;
 /// Upper bound on user textures kept registered in one process.
-const MAX_USER_TEXTURES: usize = 256;
+const MAX_USER_TEXTURES: usize = 64;
+/// Total raw byte budget across all registered user tone textures (64 MiB).
+const MAX_USER_TEXTURES_BYTES: usize = 64 * 1024 * 1024;
 /// Upper bound on cached generated maps.
-const MAX_CACHED_MAPS: usize = 96;
+const MAX_CACHED_MAPS: usize = 48;
+/// Total byte budget across all cached generated threshold maps (32 MiB).
+const MAX_CACHED_MAP_BYTES: usize = 32 * 1024 * 1024;
 
 /// Shader map mode (`tone_flags2.x`).
 pub const TONE_MODE_ANALYTIC: u32 = 0;
@@ -599,9 +603,9 @@ fn generate_builtin_tone_texture(id: &str) -> Option<ToneMap> {
 }
 
 fn generate_paper_tone_map(paper_id: &str) -> Option<ToneMap> {
-    let mips = cached_builtin_paper_mip_pyramid(paper_id)?;
-    let (w, h, ref rgba) = mips[0];
-    let raw: Vec<f32> = rgba.chunks_exact(4).map(|px| px[0] as f32).collect();
+    let mips = cached_builtin_paper_mip_pyramid_r8(paper_id)?;
+    let (w, h, ref r8) = mips[0];
+    let raw: Vec<f32> = r8.iter().map(|&v| v as f32).collect();
     // Paper height fields carry broad unevenness that would threshold into blotches; keep the tooth.
     let flat = flatten_texture(&raw, w, h, PAPER_FLATTEN_RADIUS);
     Some(ToneMap {
@@ -679,12 +683,70 @@ pub struct ToneTextureSource {
     pub gray: Vec<u8>,
 }
 
-static USER_TEXTURES: LazyLock<RwLock<HashMap<String, Arc<ToneTextureSource>>>> =
+static USER_TEXTURES: LazyLock<RwLock<HashMap<String, (Arc<ToneTextureSource>, AtomicU64)>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
-static MAP_CACHE: LazyLock<RwLock<HashMap<String, (Arc<ToneMap>, u64)>>> =
+static USER_TEX_CLOCK: AtomicU64 = AtomicU64::new(1);
+static MAP_CACHE: LazyLock<RwLock<HashMap<String, (Arc<ToneMap>, AtomicU64)>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 static MAP_CLOCK: AtomicU64 = AtomicU64::new(1);
 static REGISTRY_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn evict_user_textures_lru(
+    reg: &mut HashMap<String, (Arc<ToneTextureSource>, AtomicU64)>,
+    incoming_bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+) -> Vec<String> {
+    let mut evicted = Vec::new();
+    let mut total_bytes: usize = reg.values().map(|(s, _)| s.gray.len()).sum();
+    while !reg.is_empty()
+        && (reg.len() >= max_entries || total_bytes.saturating_add(incoming_bytes) > max_bytes)
+    {
+        let Some(oldest) = reg
+            .iter()
+            .min_by_key(|(_, (_, ts))| ts.load(Ordering::Relaxed))
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        if let Some((removed, _)) = reg.remove(&oldest) {
+            total_bytes = total_bytes.saturating_sub(removed.gray.len());
+            evicted.push(oldest);
+        }
+    }
+    evicted
+}
+
+fn evict_map_cache_lru(
+    cache: &mut HashMap<String, (Arc<ToneMap>, AtomicU64)>,
+    incoming_bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+) {
+    let mut total_bytes: usize = cache.values().map(|(m, _)| m.data.len()).sum();
+    while !cache.is_empty()
+        && (cache.len() >= max_entries || total_bytes.saturating_add(incoming_bytes) > max_bytes)
+    {
+        // Prefer evicting non-`cell:` maps first (dot cell maps are small 64 KiB and costly to
+        // raymarch); fall back to the oldest entry overall so the budget is always enforced.
+        let oldest = cache
+            .iter()
+            .filter(|(k, _)| !k.starts_with("cell:"))
+            .min_by_key(|(_, (_, ts))| ts.load(Ordering::Relaxed))
+            .or_else(|| {
+                cache
+                    .iter()
+                    .min_by_key(|(_, (_, ts))| ts.load(Ordering::Relaxed))
+            })
+            .map(|(k, _)| k.clone());
+        let Some(oldest) = oldest else {
+            break;
+        };
+        if let Some((removed, _)) = cache.remove(&oldest) {
+            total_bytes = total_bytes.saturating_sub(removed.data.len());
+        }
+    }
+}
 
 /// Bumped whenever a user texture is registered, so composite caches re-render layers that
 /// were drawn with a fallback before their texture arrived.
@@ -783,7 +845,7 @@ pub fn register_user_tone_texture(
     if flatten && w >= 16 && h >= 16 {
         data = flatten_gray_u8(&data, w, h);
     }
-    insert_user_tone_texture(
+    let _ = insert_user_tone_texture_tracked(
         id,
         ToneTextureSource {
             name: name.chars().take(120).collect(),
@@ -795,30 +857,103 @@ pub fn register_user_tone_texture(
     Ok(())
 }
 
+/// Same as [`register_user_tone_texture`], returning any LRU-evicted `user:*` texture IDs so
+/// cross-boundary JS caches (`registeredToneTextureIds`) can stay in sync and re-upload on demand.
+pub fn register_user_tone_texture_tracked(
+    id: &str,
+    name: &str,
+    width: u32,
+    height: u32,
+    gray: Vec<u8>,
+    seamless: bool,
+    flatten: bool,
+) -> Result<Vec<String>, String> {
+    if !id.starts_with("user:") || id.len() > 96 {
+        return Err("User tone texture id must start with 'user:'".to_string());
+    }
+    if width == 0 || height == 0 {
+        return Err("Tone texture must have non-zero dimensions".to_string());
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| "Tone texture dimensions overflow".to_string())?;
+    if gray.len() != expected {
+        return Err(format!(
+            "Tone texture byte count {} does not match {}x{}",
+            gray.len(),
+            width,
+            height
+        ));
+    }
+    let mut w = width;
+    let mut h = height;
+    let mut data = gray;
+    let max_dim = w.max(h);
+    if max_dim > MAX_USER_TEXTURE_DIM {
+        let k = MAX_USER_TEXTURE_DIM as f32 / max_dim as f32;
+        let nw = ((w as f32 * k).round() as u32).max(1);
+        let nh = ((h as f32 * k).round() as u32).max(1);
+        data = resize_gray(&data, w, h, nw, nh);
+        w = nw;
+        h = nh;
+    }
+    if seamless && w >= 8 && h >= 8 {
+        data = make_seamless(&data, w, h);
+    }
+    if flatten && w >= 16 && h >= 16 {
+        data = flatten_gray_u8(&data, w, h);
+    }
+    Ok(insert_user_tone_texture_tracked(
+        id,
+        ToneTextureSource {
+            name: name.chars().take(120).collect(),
+            width: w,
+            height: h,
+            gray: data,
+        },
+    ))
+}
+
 /// Inserts an already-processed source (e.g. restored from a `.ink` file) without reprocessing.
 pub fn insert_user_tone_texture(id: &str, src: ToneTextureSource) {
+    let _ = insert_user_tone_texture_tracked(id, src);
+}
+
+fn insert_user_tone_texture_tracked(id: &str, src: ToneTextureSource) -> Vec<String> {
     if src.width == 0 || src.height == 0 || src.gray.len() != (src.width * src.height) as usize {
-        return;
+        return Vec::new();
     }
-    {
+    let tick = USER_TEX_CLOCK.fetch_add(1, Ordering::Relaxed);
+    let evicted_keys = {
         let mut reg = USER_TEXTURES.write();
-        if let Some(existing) = reg.get(id) {
+        if let Some((existing, ts)) = reg.get(id) {
             if existing.width == src.width
                 && existing.height == src.height
                 && existing.gray == src.gray
             {
-                return;
+                ts.store(tick, Ordering::Relaxed);
+                return Vec::new();
             }
         }
-        if reg.len() >= MAX_USER_TEXTURES && !reg.contains_key(id) {
-            if let Some(k) = reg.keys().next().cloned() {
-                reg.remove(&k);
-            }
+        reg.remove(id);
+        let evicted = evict_user_textures_lru(
+            &mut reg,
+            src.gray.len(),
+            MAX_USER_TEXTURES,
+            MAX_USER_TEXTURES_BYTES,
+        );
+        reg.insert(id.to_string(), (Arc::new(src), AtomicU64::new(tick)));
+        evicted
+    };
+    {
+        let mut cache = MAP_CACHE.write();
+        cache.remove(id);
+        for evicted_id in &evicted_keys {
+            cache.remove(evicted_id);
         }
-        reg.insert(id.to_string(), Arc::new(src));
     }
-    MAP_CACHE.write().remove(id);
     REGISTRY_GENERATION.fetch_add(1, Ordering::Relaxed);
+    evicted_keys
 }
 
 #[cfg(test)]
@@ -827,19 +962,32 @@ pub(crate) fn remove_user_tone_texture_for_test(id: &str) {
     MAP_CACHE.write().remove(id);
 }
 
-/// Returns the registered source of a user texture (for `.ink` embedding).
+/// Returns the registered source of a user texture (for `.ink` embedding) and refreshes its LRU recency.
 pub fn user_tone_texture(id: &str) -> Option<Arc<ToneTextureSource>> {
-    USER_TEXTURES.read().get(id).cloned()
+    let reg = USER_TEXTURES.read();
+    let (src, ts) = reg.get(id)?;
+    ts.store(
+        USER_TEX_CLOCK.fetch_add(1, Ordering::Relaxed),
+        Ordering::Relaxed,
+    );
+    Some(Arc::clone(src))
 }
 
 /// Whether a texture key can currently be resolved to a map.
 pub fn texture_key_available(key: &str) -> bool {
-    if let Some(rest) = key.strip_prefix("user:") {
-        let _ = rest;
-        return USER_TEXTURES.read().contains_key(key);
+    if key.starts_with("user:") {
+        let reg = USER_TEXTURES.read();
+        if let Some((_, ts)) = reg.get(key) {
+            ts.store(
+                USER_TEX_CLOCK.fetch_add(1, Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
+            return true;
+        }
+        return false;
     }
     if let Some(p) = key.strip_prefix("paper:") {
-        return cached_builtin_paper_mip_pyramid(p).is_some();
+        return canonical_paper_id(p).is_some();
     }
     if let Some(t) = key.strip_prefix("tone:") {
         return matches!(t, "pebble" | "coarse-pebble" | "grain" | "rough" | "cloud");
@@ -915,26 +1063,28 @@ fn generate_map_for_key(key: &str) -> Option<ToneMap> {
 /// Process-wide cached threshold map for a key (`cell:*`, `noise:*`, `paper:*`, `tone:*`, `user:*`).
 pub fn tone_map(key: &str) -> Option<Arc<ToneMap>> {
     let tick = MAP_CLOCK.fetch_add(1, Ordering::Relaxed);
-    if let Some(hit) = MAP_CACHE.write().get_mut(key) {
-        hit.1 = tick;
-        return Some(Arc::clone(&hit.0));
+    {
+        let cache = MAP_CACHE.read();
+        if let Some((hit, ts)) = cache.get(key) {
+            ts.store(tick, Ordering::Relaxed);
+            return Some(Arc::clone(hit));
+        }
     }
     let map = Arc::new(generate_map_for_key(key)?);
     let mut cache = MAP_CACHE.write();
-    while cache.len() >= MAX_CACHED_MAPS {
-        let Some(oldest) = cache
-            .iter()
-            .filter(|(k, _)| !k.starts_with("cell:"))
-            .min_by_key(|(_, (_, t))| *t)
-            .map(|(k, _)| k.clone())
-        else {
-            break;
-        };
-        cache.remove(&oldest);
+    if let Some((hit, ts)) = cache.get(key) {
+        ts.store(tick, Ordering::Relaxed);
+        return Some(Arc::clone(hit));
     }
+    evict_map_cache_lru(
+        &mut cache,
+        map.data.len(),
+        MAX_CACHED_MAPS,
+        MAX_CACHED_MAP_BYTES,
+    );
     let entry = cache
         .entry(key.to_string())
-        .or_insert_with(|| (Arc::clone(&map), tick));
+        .or_insert_with(|| (Arc::clone(&map), AtomicU64::new(tick)));
     Some(Arc::clone(&entry.0))
 }
 
@@ -1249,15 +1399,20 @@ fn analytic_ink(code: u32, u: f32, v: f32, density: f32) -> bool {
             } else {
                 2.0 * (1.0 - density)
             };
-            let off = 0.785_398_16 * eu - 0.285_398_16 * eu * eu;
+            let off = std::f32::consts::FRAC_PI_4 * eu
+                - (std::f32::consts::FRAC_PI_4 - 0.5) * eu * eu;
             let t = if density <= 0.5 { 1.0 - off } else { off };
             spot >= t
         }
         _ => {
-            let r = if density <= 0.785_398_16 {
-                (density * 0.318_309_89).sqrt()
+            let r = if density <= std::f32::consts::FRAC_PI_4 {
+                (density * std::f32::consts::FRAC_1_PI).sqrt()
             } else {
-                0.707_106_78 - 0.207_106_78 * ((1.0 - density) / 0.214_601_84).max(0.0).powf(0.43)
+                std::f32::consts::FRAC_1_SQRT_2
+                    - (std::f32::consts::FRAC_1_SQRT_2 - 0.5)
+                        * ((1.0 - density) / (1.0 - std::f32::consts::FRAC_PI_4))
+                            .max(0.0)
+                            .powf(0.43)
             };
             u * u + v * v <= r * r + 1e-6
         }
@@ -1563,5 +1718,57 @@ mod tests {
         let layer = reopened.layers.iter().find(|l| l.meta.id == "tone").unwrap();
         assert_eq!(layer.meta.tone_texture_id.as_deref(), Some(id));
         assert_eq!(layer.meta.tone_dot_shape, Some(ToneDotShape::Texture));
+    }
+
+    #[test]
+    fn user_textures_and_map_cache_enforce_lru_count_and_byte_bounds() {
+        let mut reg: HashMap<String, (Arc<ToneTextureSource>, AtomicU64)> = HashMap::new();
+        let make_src = |n: usize| {
+            Arc::new(ToneTextureSource {
+                name: format!("t{n}"),
+                width: 4,
+                height: 4,
+                gray: vec![n as u8; 16],
+            })
+        };
+        reg.insert("user:a".into(), (make_src(1), AtomicU64::new(10)));
+        reg.insert("user:b".into(), (make_src(2), AtomicU64::new(20)));
+        reg.insert("user:c".into(), (make_src(3), AtomicU64::new(30)));
+        // Touch `user:a` so `user:b` becomes the LRU entry.
+        reg["user:a"].1.store(40, Ordering::Relaxed);
+
+        let evicted = evict_user_textures_lru(&mut reg, 16, 3, 64);
+        assert_eq!(evicted, vec!["user:b".to_string()]);
+        assert!(reg.contains_key("user:a"));
+        assert!(reg.contains_key("user:c"));
+
+        // Byte cap forces eviction of oldest remaining entry (`user:c` at tick 30).
+        let evicted2 = evict_user_textures_lru(&mut reg, 32, 8, 48);
+        assert_eq!(evicted2, vec!["user:c".to_string()]);
+        assert!(reg.contains_key("user:a"));
+
+        // Map cache prefers evicting non-`cell:` entries first, then falls back to `cell:`.
+        let mut maps: HashMap<String, (Arc<ToneMap>, AtomicU64)> = HashMap::new();
+        let make_map = |bytes: usize| {
+            Arc::new(ToneMap {
+                width: bytes as u32,
+                height: 1,
+                data: vec![0u8; bytes],
+            })
+        };
+        maps.insert("cell:heart".into(), (make_map(16), AtomicU64::new(1)));
+        maps.insert("noise:30".into(), (make_map(32), AtomicU64::new(5)));
+        maps.insert("tone:pebble".into(), (make_map(32), AtomicU64::new(10)));
+
+        evict_map_cache_lru(&mut maps, 32, 3, 96);
+        assert!(maps.contains_key("cell:heart"), "cell map preserved over older noise map");
+        assert!(!maps.contains_key("noise:30"));
+
+        // When only `cell:` entries remain, byte cap still evicts oldest `cell:` entry strictly.
+        maps.remove("tone:pebble");
+        maps.insert("cell:star".into(), (make_map(16), AtomicU64::new(2)));
+        evict_map_cache_lru(&mut maps, 24, 4, 40);
+        assert!(!maps.contains_key("cell:heart"));
+        assert!(maps.contains_key("cell:star"));
     }
 }

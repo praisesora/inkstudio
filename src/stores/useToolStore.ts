@@ -44,10 +44,8 @@ import {
   ERASER_PRESET_ID,
   DEFAULT_BRUSH_PRESET_ID,
 } from '../utils/brushPresetManager';
-import {
-  DEFAULT_DECORATION_PRESET_ID,
-  prewarmDecorationBrushAssets,
-} from '../utils/presetBrushes';
+import { DEFAULT_DECORATION_PRESET_ID } from '../utils/presetBrushes';
+import { preloadTipImage } from '../utils/brushStorage';
 import { enforceColorMode, isValidHex } from '../utils/colorUtils';
 import { safeLocalStorageGetItem, safeLocalStorageSetItem } from '../utils/safeStorage';
 import { createStore } from './createStore';
@@ -451,6 +449,100 @@ function buildRestoredBrushSettings(
   };
 }
 
+/**
+ * Lazily hydrates any missing `HTMLImageElement` fields on a synchronously restored brush
+ * (e.g. after switching tools or resetting a custom brush whose tip image was evicted from
+ * the bounded 64-entry tip LRU) and patches `useToolStore` only if that preset is still active.
+ */
+export function hydrateMissingBrushImages(settings: BrushSettings): void {
+  const presetId = settings.preset;
+  if (!presetId) return;
+
+  const missingTipUrl = !settings.customTipImage && settings.customTipDataUrl ? settings.customTipDataUrl : undefined;
+  const dualTipUrl = settings.dualTipDataUrl || settings.dualBrushConfig?.tipDataUrl;
+  const missingDualTipUrl =
+    !settings.dualTipImage && !settings.dualBrushConfig?.tipImage && dualTipUrl
+      ? dualTipUrl
+      : undefined;
+  const missingPaperUrl =
+    !settings.paperTextureImage && settings.paperTexture && settings.paperTexture.startsWith('data:')
+      ? settings.paperTexture
+      : undefined;
+  const needSubTips =
+    Array.isArray(settings.subTips) &&
+    settings.subTips.length > 0 &&
+    (!settings.subTipImages || settings.subTipImages.length < settings.subTips.length);
+  const dualSubTips = settings.dualBrushConfig?.subTips;
+  const needDualSubTips =
+    Array.isArray(dualSubTips) &&
+    dualSubTips.length > 0 &&
+    (!settings.dualBrushConfig?.subTipImages ||
+      settings.dualBrushConfig.subTipImages.length < dualSubTips.length);
+
+  if (!missingTipUrl && !missingDualTipUrl && !missingPaperUrl && !needSubTips && !needDualSubTips) {
+    return;
+  }
+
+  void (async () => {
+    const patch: Partial<BrushSettings> = {};
+    const dualPatch: Partial<NonNullable<BrushSettings['dualBrushConfig']>> = {};
+
+    if (missingTipUrl) {
+      try {
+        patch.customTipImage = await preloadTipImage(missingTipUrl);
+      } catch {
+        // ignore decode failures
+      }
+    }
+    if (missingDualTipUrl) {
+      try {
+        const img = await preloadTipImage(missingDualTipUrl);
+        patch.dualTipImage = img;
+        if (settings.dualBrushConfig) dualPatch.tipImage = img;
+      } catch {
+        // ignore decode failures
+      }
+    }
+    if (missingPaperUrl) {
+      try {
+        patch.paperTextureImage = await preloadTipImage(missingPaperUrl);
+      } catch {
+        // ignore decode failures
+      }
+    }
+    if (needSubTips && settings.subTips) {
+      const loaded = await Promise.all(
+        settings.subTips.map((st) =>
+          st.dataUrl ? preloadTipImage(st.dataUrl).catch(() => null) : Promise.resolve(null)
+        )
+      );
+      const imgs = loaded.filter((im): im is HTMLImageElement => im !== null);
+      if (imgs.length > 0) patch.subTipImages = imgs;
+    }
+    if (needDualSubTips && dualSubTips) {
+      const loaded = await Promise.all(
+        dualSubTips.map((st) =>
+          st.dataUrl ? preloadTipImage(st.dataUrl).catch(() => null) : Promise.resolve(null)
+        )
+      );
+      const imgs = loaded.filter((im): im is HTMLImageElement => im !== null);
+      if (imgs.length > 0 && settings.dualBrushConfig) dualPatch.subTipImages = imgs;
+    }
+
+    if (Object.keys(patch).length === 0 && Object.keys(dualPatch).length === 0) return;
+    const cur = useToolStore.getState();
+    if (cur.brushSettings.preset !== presetId) return;
+    const mergedDual =
+      Object.keys(dualPatch).length > 0 && cur.brushSettings.dualBrushConfig
+        ? { ...cur.brushSettings.dualBrushConfig, ...dualPatch }
+        : cur.brushSettings.dualBrushConfig;
+    toolStoreActions.updateBrushSettings({
+      ...patch,
+      ...(mergedDual ? { dualBrushConfig: mergedDual } : {}),
+    });
+  })();
+}
+
 export const toolStoreActions = {
   selectTool(newTool: ToolType): void {
     const state = useToolStore.getState();
@@ -503,7 +595,6 @@ export const toolStoreActions = {
     }
 
     if (newTool === 'decoration') {
-      prewarmDecorationBrushAssets();
       const decoPreset = resolveDecorationPresetId(state);
       const restoredDeco = buildRestoredBrushSettings(state, decoPreset, savedDecoSettings);
       const resolvedDecoId = (restoredDeco.preset || decoPreset) as BrushPresetId;
@@ -516,6 +607,7 @@ export const toolStoreActions = {
         lastBrushSettings: savedBrushSettings,
         lastDecorationSettings: restoredDeco,
       });
+      hydrateMissingBrushImages(restoredDeco);
       return;
     }
 
@@ -532,6 +624,7 @@ export const toolStoreActions = {
         lastBrushSettings: restoredBrush,
         lastDecorationSettings: savedDecoSettings,
       });
+      hydrateMissingBrushImages(restoredBrush);
       return;
     }
 

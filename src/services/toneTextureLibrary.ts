@@ -237,19 +237,24 @@ export async function decodeImageToGray(
     const canvas = document.createElement('canvas');
     canvas.width = width;
     canvas.height = height;
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
-    if (!ctx) throw new Error('Canvas 2D is unavailable.');
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, width, height);
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(decoded.source, 0, 0, width, height);
-    const rgba = ctx.getImageData(0, 0, width, height).data;
-    const gray = new Uint8Array(width * height);
-    for (let i = 0, p = 0; i < gray.length; i++, p += 4) {
-      gray[i] = (rgba[p] * 299 + rgba[p + 1] * 587 + rgba[p + 2] * 114 + 500) / 1000;
+    try {
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      if (!ctx) throw new Error('Canvas 2D is unavailable.');
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, width, height);
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(decoded.source, 0, 0, width, height);
+      const rgba = ctx.getImageData(0, 0, width, height).data;
+      const gray = new Uint8Array(width * height);
+      for (let i = 0, p = 0; i < gray.length; i++, p += 4) {
+        gray[i] = (rgba[p] * 299 + rgba[p + 1] * 587 + rgba[p + 2] * 114 + 500) / 1000;
+      }
+      return { width, height, gray };
+    } finally {
+      canvas.width = 0;
+      canvas.height = 0;
     }
-    return { width, height, gray };
   } finally {
     decoded.close();
   }
@@ -260,30 +265,35 @@ function makeThumbnail(gray: Uint8Array, width: number, height: number): string 
   const canvas = document.createElement('canvas');
   canvas.width = THUMB_SIZE;
   canvas.height = THUMB_SIZE;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return '';
-  // Center-crop a square and sample at 1 texel per thumb pixel where possible (keeps grain visible).
-  const side = Math.min(width, height, THUMB_SIZE * 3);
-  const x0 = Math.floor((width - side) / 2);
-  const y0 = Math.floor((height - side) / 2);
-  const img = ctx.createImageData(THUMB_SIZE, THUMB_SIZE);
-  for (let y = 0; y < THUMB_SIZE; y++) {
-    const sy = y0 + Math.floor(((y + 0.5) * side) / THUMB_SIZE);
-    for (let x = 0; x < THUMB_SIZE; x++) {
-      const sx = x0 + Math.floor(((x + 0.5) * side) / THUMB_SIZE);
-      const v = gray[sy * width + sx];
-      const o = (y * THUMB_SIZE + x) * 4;
-      img.data[o] = v;
-      img.data[o + 1] = v;
-      img.data[o + 2] = v;
-      img.data[o + 3] = 255;
-    }
-  }
-  ctx.putImageData(img, 0, 0);
   try {
-    return canvas.toDataURL('image/webp', 0.85);
-  } catch {
-    return canvas.toDataURL();
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return '';
+    // Center-crop a square and sample at 1 texel per thumb pixel where possible (keeps grain visible).
+    const side = Math.min(width, height, THUMB_SIZE * 3);
+    const x0 = Math.floor((width - side) / 2);
+    const y0 = Math.floor((height - side) / 2);
+    const img = ctx.createImageData(THUMB_SIZE, THUMB_SIZE);
+    for (let y = 0; y < THUMB_SIZE; y++) {
+      const sy = y0 + Math.floor(((y + 0.5) * side) / THUMB_SIZE);
+      for (let x = 0; x < THUMB_SIZE; x++) {
+        const sx = x0 + Math.floor(((x + 0.5) * side) / THUMB_SIZE);
+        const v = gray[sy * width + sx];
+        const o = (y * THUMB_SIZE + x) * 4;
+        img.data[o] = v;
+        img.data[o + 1] = v;
+        img.data[o + 2] = v;
+        img.data[o + 3] = 255;
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+    try {
+      return canvas.toDataURL('image/webp', 0.85);
+    } catch {
+      return canvas.toDataURL();
+    }
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
   }
 }
 

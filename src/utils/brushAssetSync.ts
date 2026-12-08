@@ -9,6 +9,7 @@ import type { BrushAssetRefs, SubTipAssetRef } from '../types/multiplayer';
 
 export const MAX_BRUSH_ASSET_BYTES = 2 * 1024 * 1024; // 2 MB per asset ceiling
 export const MAX_CACHED_BRUSH_ASSETS = 128;
+export const MAX_HASH_BY_DATA_URL_ENTRIES = 64;
 export const MAX_SUB_TIPS_PER_BRUSH = 16;
 
 const ALLOWED_MIMES = new Set(['image/png', 'image/webp', 'image/jpeg']);
@@ -28,6 +29,35 @@ const assetByHash = new Map<string, BrushAssetRecord>();
 const hashByDataUrl = new Map<string, string>();
 const readyListeners = new Map<string, Set<(img: HTMLImageElement) => void>>();
 const registeredListeners = new Map<string, Set<(rec: BrushAssetRecord) => void>>();
+
+function getCachedHashByDataUrl(dataUrl: string): string | undefined {
+  const hit = hashByDataUrl.get(dataUrl);
+  if (hit === undefined) return undefined;
+  hashByDataUrl.delete(dataUrl);
+  hashByDataUrl.set(dataUrl, hit);
+  return hit;
+}
+
+function setCachedHashByDataUrl(dataUrl: string, hash: string): void {
+  if (hashByDataUrl.has(dataUrl)) {
+    hashByDataUrl.delete(dataUrl);
+  } else {
+    while (hashByDataUrl.size >= MAX_HASH_BY_DATA_URL_ENTRIES) {
+      const oldestKey = hashByDataUrl.keys().next().value;
+      if (oldestKey === undefined) break;
+      hashByDataUrl.delete(oldestKey);
+    }
+  }
+  hashByDataUrl.set(dataUrl, hash);
+}
+
+function getCachedAssetByHash(hash: string): BrushAssetRecord | undefined {
+  const hit = assetByHash.get(hash);
+  if (!hit) return undefined;
+  assetByHash.delete(hash);
+  assetByHash.set(hash, hit);
+  return hit;
+}
 
 /**
  * Deterministic, synchronous 128-bit content hash (4 independent mixed FNV-1a/avalanche lanes)
@@ -115,7 +145,7 @@ export function encodeBytesToDataUrl(mime: string, bytes: Uint8Array): string | 
 
 export function getBrushAssetDataUrl(hash?: string): string | undefined {
   if (!hash || !isValidBrushAssetHash(hash)) return undefined;
-  const rec = assetByHash.get(hash);
+  const rec = getCachedAssetByHash(hash);
   if (!rec) return undefined;
   if (!rec.dataUrl) {
     rec.dataUrl = encodeBytesToDataUrl(rec.mime, rec.bytes);
@@ -147,6 +177,14 @@ function evictIfNeeded(): void {
     if (!oldestKey) break;
     const evicted = assetByHash.get(oldestKey);
     assetByHash.delete(oldestKey);
+    // Drop any dataUrl -> hash mapping pointing at the evicted hash so large base64 keys are freed immediately
+    for (const [urlKey, mappedHash] of hashByDataUrl.entries()) {
+      if (mappedHash === oldestKey) {
+        hashByDataUrl.delete(urlKey);
+      }
+    }
+    readyListeners.delete(oldestKey);
+    registeredListeners.delete(oldestKey);
     if (evicted?.objectUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
       try {
         URL.revokeObjectURL(evicted.objectUrl);
@@ -195,13 +233,31 @@ function decodeAssetImage(record: BrushAssetRecord, existingImage?: HTMLImageEle
   const img = new Image();
   img.crossOrigin = 'anonymous';
   const markReady = () => {
+    img.onload = null;
+    img.onerror = null;
     if ((img.naturalWidth || img.width) > 0) {
       record.image = img;
       record.ready = true;
       notifyAssetReady(record.hash, img);
     }
   };
+  const markFailed = () => {
+    img.onload = null;
+    img.onerror = null;
+    if (record.image === img) {
+      record.image = null;
+    }
+    if (record.objectUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+      try {
+        URL.revokeObjectURL(record.objectUrl);
+      } catch {
+        // ignore revoke errors
+      }
+      record.objectUrl = null;
+    }
+  };
   img.onload = markReady;
+  img.onerror = markFailed;
 
   if (
     typeof Blob !== 'undefined' &&
@@ -220,7 +276,7 @@ function decodeAssetImage(record: BrushAssetRecord, existingImage?: HTMLImageEle
 
   record.image = img;
   if (typeof img.decode === 'function') {
-    img.decode().then(markReady).catch(() => {});
+    img.decode().then(markReady).catch(markFailed);
   }
 }
 
@@ -229,9 +285,9 @@ function registerLocalDataUrl(
   existingImage?: HTMLImageElement
 ): BrushAssetRecord | null {
   if (!dataUrl) return null;
-  const cachedHash = hashByDataUrl.get(dataUrl);
+  const cachedHash = getCachedHashByDataUrl(dataUrl);
   if (cachedHash) {
-    const existing = assetByHash.get(cachedHash);
+    const existing = getCachedAssetByHash(cachedHash);
     if (existing) {
       if (!existing.ready && existingImage?.complete && (existingImage.naturalWidth || existingImage.width) > 0) {
         existing.image = existingImage;
@@ -245,9 +301,9 @@ function registerLocalDataUrl(
   if (!parsed) return null;
 
   const hash = computeBrushAssetHash(parsed.bytes);
-  hashByDataUrl.set(dataUrl, hash);
+  setCachedHashByDataUrl(dataUrl, hash);
 
-  const existing = assetByHash.get(hash);
+  const existing = getCachedAssetByHash(hash);
   if (existing) return existing;
 
   evictIfNeeded();
@@ -403,7 +459,7 @@ export function registerRemoteBrushAsset(
     return false;
   }
 
-  const existing = assetByHash.get(hash);
+  const existing = getCachedAssetByHash(hash);
   if (existing) {
     if (!existing.ready && !existing.image) {
       decodeAssetImage(existing);
@@ -455,12 +511,12 @@ export function onBrushAssetRegistered(
 
 export function getBrushAssetRecord(hash: string): BrushAssetRecord | null {
   if (!isValidBrushAssetHash(hash)) return null;
-  return assetByHash.get(hash) ?? null;
+  return getCachedAssetByHash(hash) ?? null;
 }
 
 export function getReadyBrushAssetImage(hash?: string): HTMLImageElement | null {
   if (!hash || !isValidBrushAssetHash(hash)) return null;
-  const rec = assetByHash.get(hash);
+  const rec = getCachedAssetByHash(hash);
   if (!rec || !rec.ready || !rec.image) return null;
   return rec.image;
 }
@@ -511,7 +567,7 @@ export function hydrateBrushSettingsFromHashes(
 
   const resolveHash = (hash?: string): HTMLImageElement | undefined => {
     if (!hash || !isValidBrushAssetHash(hash)) return undefined;
-    const rec = assetByHash.get(hash);
+    const rec = getCachedAssetByHash(hash);
     if (!rec) {
       missingSet.add(hash);
       return undefined;

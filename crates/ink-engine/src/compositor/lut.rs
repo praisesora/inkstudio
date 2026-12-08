@@ -551,8 +551,23 @@ impl AdjustmentLutCache {
         self.entries.get(layer_id).map(|e| (&e.view, e.view_id))
     }
 
+    pub fn retain_layers_tracked(
+        &mut self,
+        valid_ids: &std::collections::HashSet<&str>,
+    ) -> Vec<u64> {
+        let mut evicted = Vec::new();
+        self.entries.retain(|k, entry| {
+            let keep = valid_ids.contains(k.as_str());
+            if !keep {
+                evicted.push(entry.view_id);
+            }
+            keep
+        });
+        evicted
+    }
+
     pub fn retain_layers(&mut self, valid_ids: &std::collections::HashSet<&str>) {
-        self.entries.retain(|k, _| valid_ids.contains(k.as_str()));
+        let _ = self.retain_layers_tracked(valid_ids);
     }
 
     pub fn clear(&mut self) {

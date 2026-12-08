@@ -187,19 +187,44 @@ function ensureDrawingIdleResumeListener(): void {
   });
 }
 
+function releaseCanvasBackingStore(
+  canvas: HTMLCanvasElement | OffscreenCanvas | null | undefined
+): void {
+  if (!canvas) return;
+  canvas.width = 0;
+  canvas.height = 0;
+}
+
+function getCachedPreview(cacheKey: string): HTMLCanvasElement | undefined {
+  const cached = previewCache.get(cacheKey);
+  if (!cached) return undefined;
+  previewCache.delete(cacheKey);
+  previewCache.set(cacheKey, cached);
+  return cached;
+}
+
 function setCachedPreview(cacheKey: string, canvas: HTMLCanvasElement, isGpuUpgraded: boolean): void {
-  if (previewCache.has(cacheKey)) {
+  const existing = previewCache.get(cacheKey);
+  if (existing) {
     previewCache.delete(cacheKey);
-  } else if (previewCache.size >= MAX_CACHE_ENTRIES) {
-    const firstKey = previewCache.keys().next().value;
-    if (firstKey) {
+    if (existing !== canvas) {
+      releaseCanvasBackingStore(existing);
+    }
+  } else {
+    while (previewCache.size >= MAX_CACHE_ENTRIES) {
+      const firstKey = previewCache.keys().next().value;
+      if (!firstKey) break;
+      const evicted = previewCache.get(firstKey);
       previewCache.delete(firstKey);
       gpuUpgradedCacheKeys.delete(firstKey);
+      releaseCanvasBackingStore(evicted);
     }
   }
   previewCache.set(cacheKey, canvas);
   if (isGpuUpgraded) {
     gpuUpgradedCacheKeys.add(cacheKey);
+  } else {
+    gpuUpgradedCacheKeys.delete(cacheKey);
   }
 }
 
@@ -262,7 +287,7 @@ function drainNativePreviewQueue(): void {
 
     // If an identical config was already GPU-rendered while this task waited, paint from cache
     if (gpuUpgradedCacheKeys.has(task.cacheKey)) {
-      const cached = previewCache.get(task.cacheKey);
+      const cached = getCachedPreview(task.cacheKey);
       if (cached) {
         paintCanvasIfCurrent(task.canvas, task.token, cached, task.targetWidth, task.targetHeight);
       }
@@ -285,37 +310,52 @@ function drainNativePreviewQueue(): void {
         const gpuCanvas = document.createElement('canvas');
         gpuCanvas.width = img.width;
         gpuCanvas.height = img.height;
-        const gCtx = gpuCanvas.getContext('2d');
-        if (!gCtx) return;
-        if (task.bgColor && task.bgColor !== 'transparent') {
-          gCtx.fillStyle = task.bgColor;
-          gCtx.fillRect(0, 0, gpuCanvas.width, gpuCanvas.height);
-          const tmp = document.createElement('canvas');
-          tmp.width = img.width;
-          tmp.height = img.height;
-          const tCtx = tmp.getContext('2d');
-          tCtx?.putImageData(new ImageData(img.rgba, img.width, img.height), 0, 0);
-          gCtx.drawImage(tmp, 0, 0);
-        } else {
-          gCtx.putImageData(new ImageData(img.rgba, img.width, img.height), 0, 0);
-        }
-        setCachedPreview(task.cacheKey, gpuCanvas, true);
-        paintCanvasIfCurrent(task.canvas, task.token, gpuCanvas, task.targetWidth, task.targetHeight);
+        let cached = false;
+        try {
+          const gCtx = gpuCanvas.getContext('2d');
+          if (!gCtx) return;
+          if (task.bgColor && task.bgColor !== 'transparent') {
+            gCtx.fillStyle = task.bgColor;
+            gCtx.fillRect(0, 0, gpuCanvas.width, gpuCanvas.height);
+            const tmp = document.createElement('canvas');
+            tmp.width = img.width;
+            tmp.height = img.height;
+            try {
+              const tCtx = tmp.getContext('2d');
+              tCtx?.putImageData(new ImageData(img.rgba, img.width, img.height), 0, 0);
+              gCtx.drawImage(tmp, 0, 0);
+            } finally {
+              releaseCanvasBackingStore(tmp);
+            }
+          } else {
+            gCtx.putImageData(new ImageData(img.rgba, img.width, img.height), 0, 0);
+          }
+          setCachedPreview(task.cacheKey, gpuCanvas, true);
+          cached = true;
+          paintCanvasIfCurrent(task.canvas, task.token, gpuCanvas, task.targetWidth, task.targetHeight);
 
-        // Paint any other queued canvases waiting on the exact same config hash
-        for (let i = nativePreviewQueue.length - 1; i >= 0; i--) {
-          const waiter = nativePreviewQueue[i];
-          if (waiter.cacheKey === task.cacheKey) {
-            nativePreviewQueue.splice(i, 1);
-            paintCanvasIfCurrent(
-              waiter.canvas,
-              waiter.token,
-              gpuCanvas,
-              waiter.targetWidth,
-              waiter.targetHeight
-            );
+          // Paint any other queued canvases waiting on the exact same config hash
+          for (let i = nativePreviewQueue.length - 1; i >= 0; i--) {
+            const waiter = nativePreviewQueue[i];
+            if (waiter.cacheKey === task.cacheKey) {
+              nativePreviewQueue.splice(i, 1);
+              paintCanvasIfCurrent(
+                waiter.canvas,
+                waiter.token,
+                gpuCanvas,
+                waiter.targetWidth,
+                waiter.targetHeight
+              );
+            }
+          }
+        } finally {
+          if (!cached) {
+            releaseCanvasBackingStore(gpuCanvas);
           }
         }
+      })
+      .catch((err) => {
+        console.warn('[BrushPreview] Native preview render failed:', err);
       })
       .finally(() => {
         inFlightNativeCount = Math.max(0, inFlightNativeCount - 1);
@@ -353,21 +393,26 @@ function enqueueNativePreviewTask(task: NativePreviewTask, debounceMs: number): 
 }
 
 const assetFingerprintCache = new Map<string, string>();
-const MAX_ASSET_FINGERPRINT_ENTRIES = 256;
+const MAX_ASSET_FINGERPRINT_ENTRIES = 64;
 
 function fingerprintDataUrl(value?: string): string {
   if (!value) return '';
   const cached = assetFingerprintCache.get(value);
-  if (cached !== undefined) return cached;
+  if (cached !== undefined) {
+    assetFingerprintCache.delete(value);
+    assetFingerprintCache.set(value, cached);
+    return cached;
+  }
   let h = 0x811c9dc5;
   for (let i = 0; i < value.length; i++) {
     h ^= value.charCodeAt(i);
     h = Math.imul(h, 0x01000193) >>> 0;
   }
   const fp = `${h.toString(16)}_${value.length}`;
-  if (assetFingerprintCache.size >= MAX_ASSET_FINGERPRINT_ENTRIES) {
+  while (assetFingerprintCache.size >= MAX_ASSET_FINGERPRINT_ENTRIES) {
     const firstKey = assetFingerprintCache.keys().next().value;
-    if (firstKey !== undefined) assetFingerprintCache.delete(firstKey);
+    if (firstKey === undefined) break;
+    assetFingerprintCache.delete(firstKey);
   }
   assetFingerprintCache.set(value, fp);
   return fp;
@@ -851,7 +896,7 @@ export function renderBrushPreview(
   const bgColor = merged.backgroundColor ?? 'transparent';
 
   const cacheKey = buildCacheKey(merged, targetWidth, targetHeight, strokeColor, bgColor);
-  const cached = previewCache.get(cacheKey);
+  const cached = getCachedPreview(cacheKey);
   if (cached) {
     ctx.clearRect(0, 0, targetWidth, targetHeight);
     ctx.drawImage(cached, 0, 0);
@@ -879,20 +924,27 @@ export function renderBrushPreview(
     offscreen.width = targetWidth;
     offscreen.height = targetHeight;
     const offCtx = offscreen.getContext('2d');
-    if (!offCtx) return;
+    if (!offCtx) {
+      releaseCanvasBackingStore(offscreen);
+      return;
+    }
 
     if (bgColor && bgColor !== 'transparent') {
       const strokeLayer = document.createElement('canvas');
       strokeLayer.width = targetWidth;
       strokeLayer.height = targetHeight;
-      const strokeCtx = strokeLayer.getContext('2d');
-      offCtx.fillStyle = bgColor;
-      offCtx.fillRect(0, 0, targetWidth, targetHeight);
-      if (strokeCtx) {
-        renderLightweightScurvePreview(strokeCtx, pts, strokeColor, merged, displayWidth);
-        offCtx.drawImage(strokeLayer, 0, 0);
-      } else {
-        renderLightweightScurvePreview(offCtx, pts, strokeColor, merged, displayWidth);
+      try {
+        const strokeCtx = strokeLayer.getContext('2d');
+        offCtx.fillStyle = bgColor;
+        offCtx.fillRect(0, 0, targetWidth, targetHeight);
+        if (strokeCtx) {
+          renderLightweightScurvePreview(strokeCtx, pts, strokeColor, merged, displayWidth);
+          offCtx.drawImage(strokeLayer, 0, 0);
+        } else {
+          renderLightweightScurvePreview(offCtx, pts, strokeColor, merged, displayWidth);
+        }
+      } finally {
+        releaseCanvasBackingStore(strokeLayer);
       }
     } else {
       renderLightweightScurvePreview(offCtx, pts, strokeColor, merged, displayWidth);
@@ -931,6 +983,8 @@ export function renderBrushPreview(
 
     if (!isProvisionalCanvas2d) {
       setCachedPreview(cacheKey, offscreen, false);
+    } else {
+      releaseCanvasBackingStore(offscreen);
     }
   }
 
@@ -1046,8 +1100,12 @@ export function renderBrushPreview(
 }
 
 export function clearBrushPreviewCache() {
+  for (const canvas of previewCache.values()) {
+    releaseCanvasBackingStore(canvas);
+  }
   previewCache.clear();
   gpuUpgradedCacheKeys.clear();
+  assetFingerprintCache.clear();
   inFlightNativeKeys.clear();
   nativePreviewQueue.length = 0;
   inFlightNativeCount = 0;

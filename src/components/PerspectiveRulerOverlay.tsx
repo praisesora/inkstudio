@@ -1,4 +1,4 @@
-import React, { useRef, useEffect, useState, useCallback } from 'react';
+import React, { useRef, useEffect, useLayoutEffect, useState, useCallback } from 'react';
 import {
   PerspectiveRuler,
   PerspectiveType,
@@ -15,6 +15,8 @@ import {
 import { canvasToScreen, screenToCanvas } from '../utils/canvasUtils';
 import { CanvasDimensions } from '../types/editor';
 import { CanvasNavigationHandle } from '../hooks/useCanvasNavigation';
+import { performanceManager, resolveEffectiveDpr } from '../utils/performanceManager';
+import { INTERFACE_SCALE_APPLIED_EVENT } from '../utils/interfaceScale';
 import {
   Eye,
   EyeOff,
@@ -121,31 +123,16 @@ export const PerspectiveRulerOverlay: React.FC<PerspectiveRulerOverlayProps> = (
     activeLockedAxis,
   };
 
+  const cachedViewportSizeRef = useRef<{ width: number; height: number }>({ width: 0, height: 0 });
+
   /**
-   * 60 FPS Vector Overlay Renderer:
+   * On-Demand Vector Overlay Renderer (0 rAF ticks when idle):
    * Clean, minimal, Clip Studio Paint style perspective framing (5-7 lines max).
    */
-  const render = useCallback(() => {
+  const render = useCallback((measureLayout = false) => {
     const canvas = canvasRef.current;
     const viewport = viewportRef.current;
     if (!canvas || !viewport) return;
-
-    const vRect = viewport.getBoundingClientRect();
-    const dpr = window.devicePixelRatio || 1;
-    const targetW = Math.max(1, Math.round(vRect.width * dpr));
-    const targetH = Math.max(1, Math.round(vRect.height * dpr));
-
-    if (canvas.width !== targetW || canvas.height !== targetH) {
-      canvas.width = targetW;
-      canvas.height = targetH;
-    }
-
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    ctx.save();
-    ctx.scale(dpr, dpr);
-    ctx.clearRect(0, 0, vRect.width, vRect.height);
 
     const {
       ruler: curRuler,
@@ -159,6 +146,42 @@ export const PerspectiveRulerOverlay: React.FC<PerspectiveRulerOverlayProps> = (
       activeLockedAxis: curAxis,
     } = propsRef.current;
 
+    if (!curRuler.enabled) {
+      if (canvas.width !== 0 || canvas.height !== 0) {
+        canvas.width = 0;
+        canvas.height = 0;
+      }
+      return;
+    }
+
+    let vpWidth = cachedViewportSizeRef.current.width;
+    let vpHeight = cachedViewportSizeRef.current.height;
+    if (measureLayout || vpWidth <= 0 || vpHeight <= 0) {
+      const vRect = viewport.getBoundingClientRect();
+      vpWidth = vRect.width;
+      vpHeight = vRect.height;
+      cachedViewportSizeRef.current = { width: vpWidth, height: vpHeight };
+    }
+    if (vpWidth <= 0 || vpHeight <= 0) return;
+
+    const rawDpr = window.devicePixelRatio || 1;
+    const dpr = resolveEffectiveDpr(rawDpr, performanceManager.getConfig().viewportResolutionScale);
+    const targetW = Math.max(1, Math.round(vpWidth * dpr));
+    const targetH = Math.max(1, Math.round(vpHeight * dpr));
+
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, targetW, targetH);
+    ctx.setTransform(targetW / vpWidth, 0, 0, targetH / vpHeight, 0, 0);
+
     const liveCam = curNav
       ? curNav.getCameraState()
       : { pan: propPan, zoom: propZoom, rotation: propRot, flipX: propFlipX, flipY: propFlipY };
@@ -168,12 +191,7 @@ export const PerspectiveRulerOverlay: React.FC<PerspectiveRulerOverlayProps> = (
     const curFlipX = liveCam.flipX;
     const curFlipY = liveCam.flipY;
 
-    if (!curRuler.enabled) {
-      ctx.restore();
-      return;
-    }
-
-    const screenRect = { x: 0, y: 0, width: vRect.width, height: vRect.height };
+    const screenRect = { x: 0, y: 0, width: vpWidth, height: vpHeight };
 
     // Canvas Corners in Screen Space
     const c0 = canvasToScreen(0, 0, curPan, curZoom, curRot, dims, curFlipX, curFlipY);
@@ -214,15 +232,92 @@ export const PerspectiveRulerOverlay: React.FC<PerspectiveRulerOverlayProps> = (
     ctx.restore();
   }, [viewportRef]);
 
+  // On-demand render whenever ruler state, camera props, dimensions, active axis, or drag target changes
+  useLayoutEffect(() => {
+    render(true);
+  }, [render, ruler, dimensions, pan, zoom, rotation, flipX, flipY, activeLockedAxis, activeDragTarget]);
+
+  // Synchronous camera tracking during 60-240Hz pan/zoom/rotate gestures (0 idle ticks, uses cached viewport size)
   useEffect(() => {
-    let animId: number;
-    const loop = () => {
-      render();
-      animId = requestAnimationFrame(loop);
+    if (!navigation) return;
+    return navigation.subscribeCamera(() => {
+      render(false);
+    });
+  }, [navigation, render]);
+
+  // Re-render on viewport resize, DPR / interfaceScale changes, visibility restore, or HiDPI setting changes
+  useEffect(() => {
+    const vp = viewportRef.current;
+    let dprMql: MediaQueryList | null = null;
+    const handleResize = () => render(true);
+    const handleVisibilityChange = () => {
+      if (typeof document !== 'undefined' && !document.hidden) {
+        render(true);
+      }
     };
-    animId = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(animId);
-  }, [render]);
+    const handleDprChange = () => {
+      render(true);
+      attachDprListener();
+    };
+    const attachDprListener = () => {
+      if (dprMql) {
+        dprMql.removeEventListener?.('change', handleDprChange);
+        dprMql = null;
+      }
+      if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+        const cur = window.devicePixelRatio || 1;
+        dprMql = window.matchMedia(`(resolution: ${cur}dppx)`);
+        dprMql.addEventListener?.('change', handleDprChange);
+      }
+    };
+
+    attachDprListener();
+    window.addEventListener('resize', handleResize);
+    window.addEventListener(INTERFACE_SCALE_APPLIED_EVENT, handleResize);
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
+    const ro =
+      vp && typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver((entries) => {
+            const entry = entries[entries.length - 1];
+            if (entry?.contentRect && entry.contentRect.width > 0 && entry.contentRect.height > 0) {
+              cachedViewportSizeRef.current = {
+                width: entry.contentRect.width,
+                height: entry.contentRect.height,
+              };
+              render(false);
+            } else {
+              render(true);
+            }
+          })
+        : null;
+    if (vp) ro?.observe(vp);
+    const unsubPerf = performanceManager.subscribe(() => {
+      render(true);
+    });
+    return () => {
+      dprMql?.removeEventListener?.('change', handleDprChange);
+      window.removeEventListener('resize', handleResize);
+      window.removeEventListener(INTERFACE_SCALE_APPLIED_EVENT, handleResize);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
+      ro?.disconnect();
+      unsubPerf();
+    };
+  }, [render, viewportRef]);
+
+  // Release detached Skia canvas backing store on unmount (capture ref at setup time for React 19)
+  useEffect(() => {
+    const c = canvasRef.current;
+    return () => {
+      if (c) {
+        c.width = 0;
+        c.height = 0;
+      }
+    };
+  }, []);
 
   /**
    * Interactive Drag Handlers (Eye Level & VPs)

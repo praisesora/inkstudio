@@ -18,6 +18,7 @@ import {
   isNativeCanvasActive,
   renderNativeNavigatorPreview,
   subscribeNativeCanvasActive,
+  subscribeNativeDocPixelsChanged,
   subscribeNativeHistory,
   subscribeNativeStrokeCommitted,
 } from '../utils/nativeEngineBridge';
@@ -43,6 +44,26 @@ import {
 } from '../hooks/useCanvasNavigation';
 import { IconButton, ScrubSlider, SegmentedControl, type ScrubSliderHandle } from './ui';
 import { useI18n } from '../i18n';
+
+// Stable per-object ids for the Navigator's layer signature: layer sub-objects (styles,
+// adjustment data, text, vector strokes, …) are replaced immutably on change, so their identity
+// is a cheap change marker without serializing potentially large payloads on every render.
+const navigatorObjectIds = new WeakMap<object, number>();
+let nextNavigatorObjectId = 1;
+function navigatorObjectSig(value: unknown): string {
+  if (value === null || value === undefined) return '';
+  if (typeof value !== 'object') return String(value);
+  let id = navigatorObjectIds.get(value);
+  if (id === undefined) {
+    id = nextNavigatorObjectId++;
+    navigatorObjectIds.set(value, id);
+  }
+  return `#${id}`;
+}
+
+/** Retries for a Navigator preview render that failed or came back empty. */
+const NAVIGATOR_PREVIEW_MAX_RETRIES = 3;
+const NAVIGATOR_PREVIEW_RETRY_BASE_MS = 600;
 
 export const NAVIGATOR_PREVIEW_THROTTLE_MS = 200;
 const PREVIEW_PADDING = 8;
@@ -277,6 +298,7 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
     const storeSplitRatio = useWorkspaceStore((s) => s.navigatorSplitRatio);
     const storeValueCheckEnabled = useDocumentStore((s) => s.valueCheckEnabled);
     const canvasTexture = useDocumentStore((s) => s.canvasTexture);
+    const activeDocumentId = useDocumentStore((s) => s.activeDocumentId);
     const canvasTextureSig = canvasTexture
       ? `${canvasTexture.textureId}:${canvasTexture.strength.toFixed(3)}:${canvasTexture.scale.toFixed(3)}`
       : '';
@@ -550,6 +572,12 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
 
         if (mode === 'color') {
           displayCtx.drawImage(colorCanvas, 0, 0);
+          if (bwBufferCanvasRef.current) {
+            bwBufferCanvasRef.current.width = 0;
+            bwBufferCanvasRef.current.height = 0;
+            bwBufferCanvasRef.current = null;
+            bwGenRef.current = -1;
+          }
         } else {
           const bwCanvas = ensureBwBufferSynced(colorCanvas, w, h);
           if (mode === 'bw') {
@@ -582,6 +610,9 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
     );
 
     const nativePreviewReqRef = useRef<number>(0);
+    const previewRetryCountRef = useRef<number>(0);
+    // Set once `scheduleThrottledPreview` exists (it is declared after `renderPreviewNow`).
+    const schedulePreviewRetryRef = useRef<((delayMs: number) => void) | null>(null);
 
     const renderPreviewNow = useCallback(() => {
       const displayCanvas = previewCanvasRef.current;
@@ -605,6 +636,16 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
 
       lastPreviewTsRef.current = Date.now();
 
+      const retryPreviewSoon = () => {
+        const attempt = previewRetryCountRef.current;
+        if (attempt >= NAVIGATOR_PREVIEW_MAX_RETRIES) {
+          previewRetryCountRef.current = 0;
+          return;
+        }
+        previewRetryCountRef.current = attempt + 1;
+        schedulePreviewRetryRef.current?.(NAVIGATOR_PREVIEW_RETRY_BASE_MS * (attempt + 1));
+      };
+
       if (isNativeCanvasActive()) {
         const reqId = ++nativePreviewReqRef.current;
         const activeDocId = useDocumentStore.getState().activeDocumentId;
@@ -612,24 +653,38 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
           docId: activeDocId,
           maxDim: MAX_PREVIEW_LONG_EDGE,
           showCheckerboard: curCheck,
-        }).then((img) => {
-          if (reqId !== nativePreviewReqRef.current || !img) return;
-          const buf = colorBufferCanvasRef.current;
-          if (!buf) return;
-          if (buf.width !== img.width) buf.width = img.width;
-          if (buf.height !== img.height) buf.height = img.height;
-          const bCtx = buf.getContext('2d');
-          if (!bCtx) return;
-          if (typeof ImageData !== 'undefined') {
-            bCtx.putImageData(new ImageData(img.rgba, img.width, img.height), 0, 0);
-          } else if (typeof bCtx.createImageData === 'function') {
-            const imgData = bCtx.createImageData(img.width, img.height);
-            imgData.data.set(img.rgba);
-            bCtx.putImageData(imgData, 0, 0);
-          }
-          colorGenRef.current += 1;
-          presentPreviewToDisplay();
-        });
+        })
+          .then((img) => {
+            if (reqId !== nativePreviewReqRef.current) return;
+            if (!img) {
+              // The engine could not render (busy past its timeout, recovering, …): keep the
+              // last image but try again instead of silently staying out of sync.
+              retryPreviewSoon();
+              return;
+            }
+            previewRetryCountRef.current = 0;
+            const buf = colorBufferCanvasRef.current;
+            if (!buf) return;
+            if (buf.width !== img.width) buf.width = img.width;
+            if (buf.height !== img.height) buf.height = img.height;
+            const bCtx = buf.getContext('2d');
+            if (!bCtx) return;
+            if (typeof ImageData !== 'undefined') {
+              bCtx.putImageData(new ImageData(img.rgba, img.width, img.height), 0, 0);
+            } else if (typeof bCtx.createImageData === 'function') {
+              const imgData = bCtx.createImageData(img.width, img.height);
+              imgData.data.set(img.rgba);
+              bCtx.putImageData(imgData, 0, 0);
+            }
+            colorGenRef.current += 1;
+            presentPreviewToDisplay();
+          })
+          .catch((err) => {
+            console.warn('[NavigatorPanel] renderNativeNavigatorPreview failed:', err);
+            if (reqId === nativePreviewReqRef.current) {
+              retryPreviewSoon();
+            }
+          });
         return;
       }
 
@@ -656,11 +711,7 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
     const isNavigatorHidden = useCallback((): boolean => {
       if (palettesHiddenRef.current) return true;
       if (typeof document !== 'undefined' && document.hidden) return true;
-      const stage = stageRef.current;
-      if (stage && typeof stage.getBoundingClientRect === 'function') {
-        const rect = stage.getBoundingClientRect();
-        if (rect.width <= 0 || rect.height <= 0) return true;
-      }
+      if (wasStageZeroRef.current) return true;
       return false;
     }, []);
 
@@ -670,7 +721,20 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
       ? layers
           .map(
             (l) =>
-              `${l.id}:${l.visible ? 1 : 0}:${l.opacity}:${l.blendMode}:${l.clipped ? 1 : 0}:${l.maskEnabled ? 1 : 0}:${l.maskLinked ? 1 : 0}:${l.parentId ?? ''}:${l.type}`
+              `${l.id}:${l.visible ? 1 : 0}:${l.opacity}:${l.blendMode}:${l.clipped ? 1 : 0}:${l.maskEnabled ? 1 : 0}:${l.maskLinked ? 1 : 0}:${l.parentId ?? ''}:${l.type}` +
+              // Everything else that changes how the layer composites on the main canvas.
+              `:${l.hasMask ? 1 : 0}:${l.maskVersion ?? ''}` +
+              `:${l.toneEnabled ? 1 : 0}:${l.isToneLayer ? 1 : 0}:${l.toneFrequency ?? ''}:${l.toneAngle ?? ''}` +
+              `:${l.toneDotShape ?? ''}:${l.toneDensity ?? ''}:${l.toneDensityType ?? ''}` +
+              `:${l.toneNoiseSize ?? ''}:${l.toneNoiseFactor ?? ''}:${l.toneOffsetX ?? ''}:${l.toneOffsetY ?? ''}` +
+              `:${l.toneTextureId ?? ''}:${l.toneTextureScale ?? ''}:${l.toneTextureMix ?? ''}` +
+              `:${l.toneTextureInvert ? 1 : 0}:${l.toneReflectOpacity === false ? 0 : 1}` +
+              `:${l.layerColorEnabled ? 1 : 0}:${l.layerColor ?? ''}:${l.layerSubColor ?? ''}` +
+              `:${l.expressionColor ?? ''}:${l.monoThreshold ?? ''}` +
+              `:${l.monoExpressBlack === false ? 0 : 1}:${l.monoExpressWhite === false ? 0 : 1}` +
+              `:${navigatorObjectSig(l.adjustmentData)}:${navigatorObjectSig(l.styles)}` +
+              `:${navigatorObjectSig(l.textData)}:${navigatorObjectSig(l.vectorStrokes)}` +
+              `:${navigatorObjectSig(l.comicFrames)}`
           )
           .join('|')
       : '';
@@ -679,9 +743,9 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
       (deferSync: boolean = true, effectiveThrottleOverride?: number) => {
         const waitMs = effectiveThrottleOverride ?? throttleMs;
 
-        // Skip GPU readbacks while actively drawing or while the Navigator panel is collapsed/hidden;
+        // Skip GPU readbacks while a stroke is in progress or while the Navigator panel is collapsed/hidden;
         // remember that a refresh is needed so it flushes once drawing stops or panel becomes visible.
-        if (recoveryService.getIsDrawingActive() || isNavigatorHidden()) {
+        if (recoveryService.isStrokeInProgress() || isNavigatorHidden()) {
           pendingRefreshRef.current = true;
           if (previewTimerRef.current !== null) {
             clearTimeout(previewTimerRef.current);
@@ -708,7 +772,7 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
         }
         previewTimerRef.current = setTimeout(() => {
           previewTimerRef.current = null;
-          if (recoveryService.getIsDrawingActive() || isNavigatorHidden()) {
+          if (recoveryService.isStrokeInProgress() || isNavigatorHidden()) {
             pendingRefreshRef.current = true;
             return;
           }
@@ -719,6 +783,7 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
       },
       [isNavigatorHidden, renderPreviewNow, throttleMs]
     );
+    schedulePreviewRetryRef.current = (delayMs: number) => scheduleThrottledPreview(true, delayMs);
 
     // Track Navigator preview stage size via ResizeObserver
     useEffect(() => {
@@ -760,6 +825,7 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
       dimensions.height,
       showCheckerboard,
       canvasTextureSig,
+      activeDocumentId,
       scheduleThrottledPreview,
     ]);
 
@@ -783,8 +849,16 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
       };
       const unsubStroke = subscribeNativeStrokeCommitted(triggerRefresh);
       const unsubHistory = subscribeNativeHistory(triggerRefresh);
-      const unsubDrawing = recoveryService.subscribeDrawingActive((active) => {
-        if (!active && pendingRefreshRef.current) {
+      // Collaborators' tile / mask deltas change pixels without a local stroke or history entry.
+      const unsubPixels = subscribeNativeDocPixelsChanged((ev) => {
+        const activeId = useDocumentStore.getState().activeDocumentId;
+        if (!ev?.docId || !activeId || ev.docId === activeId) {
+          triggerRefresh();
+        }
+      });
+      // Flush right at pen-up, not after the recovery service's ~1.5 s post-stroke grace window.
+      const unsubDrawing = recoveryService.subscribeStrokeInProgress((inProgress) => {
+        if (!inProgress && pendingRefreshRef.current) {
           scheduleThrottledPreview(true);
         }
       });
@@ -793,11 +867,23 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
           scheduleThrottledPreview(false, 0);
         }
       });
+      const handleVisibilityChange = () => {
+        if (typeof document !== 'undefined' && !document.hidden && pendingRefreshRef.current) {
+          scheduleThrottledPreview(true);
+        }
+      };
+      if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', handleVisibilityChange);
+      }
       return () => {
         unsubStroke();
         unsubHistory();
+        unsubPixels();
         unsubDrawing();
         unsubNativeActive();
+        if (typeof document !== 'undefined') {
+          document.removeEventListener('visibilitychange', handleVisibilityChange);
+        }
         if (previewTimerRef.current !== null) {
           clearTimeout(previewTimerRef.current);
           previewTimerRef.current = null;
@@ -805,13 +891,43 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
       };
     }, [scheduleThrottledPreview]);
 
+    // Release all Navigator offscreen & DOM canvas backing stores and cancel stale async preview writes on unmount
+    useEffect(() => {
+      const previewEl = previewCanvasRef.current;
+      const overlayEl = overlayCanvasRef.current;
+      return () => {
+        nativePreviewReqRef.current += 1;
+        if (colorBufferCanvasRef.current) {
+          colorBufferCanvasRef.current.width = 0;
+          colorBufferCanvasRef.current.height = 0;
+          colorBufferCanvasRef.current = null;
+        }
+        if (bwBufferCanvasRef.current) {
+          bwBufferCanvasRef.current.width = 0;
+          bwBufferCanvasRef.current.height = 0;
+          bwBufferCanvasRef.current = null;
+        }
+        if (previewEl) {
+          previewEl.width = 0;
+          previewEl.height = 0;
+        }
+        if (overlayEl) {
+          overlayEl.width = 0;
+          overlayEl.height = 0;
+        }
+      };
+    }, []);
+
     // Direct rAF camera subscription for zero-rerender red viewport frame updates
     useEffect(() => {
-      drawViewportOverlay(navigation.getCameraState());
       const unsub = navigation.subscribeCamera((cam) => {
         drawViewportOverlay(cam);
       });
       return unsub;
+    }, [navigation, drawViewportOverlay]);
+
+    useEffect(() => {
+      drawViewportOverlay(navigation.getCameraState());
     }, [navigation, drawViewportOverlay, stageSize, dimensions]);
 
     // Re-sync overlay when main canvas viewport resizes

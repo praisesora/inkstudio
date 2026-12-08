@@ -164,7 +164,8 @@ pub fn next_access_seq() -> u64 {
 }
 
 pub use format::{
-    convert_tile_bytes, detect_solid_color, expand_solid_to_raw, get_pixel_1bit, is_raw_empty,
+    committed_solid_rgba8, convert_tile_bytes, detect_solid_color, expand_committed_rgba8,
+    uniform_rgba8_pixel, COMMITTED_SOLID_RGBA8_LEN, expand_solid_to_raw, get_pixel_1bit, is_raw_empty,
     pack_rgba8_to_1bit, pack_rgba8_to_8bit, pack_rgba8_to_mask8, parse_hex_rgba8,
     rgba16f_to_rgba8_dithered, rgba16f_to_rgba8_lossless, rgba8_pixel_to_f16, rgba8_to_rgba16f,
     set_pixel_1bit, unpack_1bit_to_rgba8, unpack_8bit_to_rgba8, unpack_mask8_to_rgba8,

@@ -14,9 +14,51 @@ export const DELETED_BUILTIN_BRUSHES_LS_KEY = 'ink_studio_deleted_builtin_brushe
 export const CUSTOM_BRUSHES_CHANGED_EVENT = 'ink-custom-brushes-changed';
 export const DELETED_BUILTIN_BRUSHES_CHANGED_EVENT = 'ink-deleted-builtin-brushes-changed';
 
-// In-memory cache of decoded HTMLImageElements for zero-latency painting
+// Bounded LRU cache of lazily decoded HTMLImageElements for active/recent custom brushes
+export const MAX_TIP_IMAGE_CACHE_ENTRIES = 64;
 const tipImageCache = new Map<string, HTMLImageElement>();
 const inFlightTipLoads = new Map<string, Promise<HTMLImageElement>>();
+
+function getCachedTipImage(dataUrl: string): HTMLImageElement | null {
+  const cached = tipImageCache.get(dataUrl);
+  if (!cached) return null;
+  tipImageCache.delete(dataUrl);
+  tipImageCache.set(dataUrl, cached);
+  return cached;
+}
+
+function setCachedTipImage(dataUrl: string, img: HTMLImageElement): void {
+  if (tipImageCache.has(dataUrl)) {
+    tipImageCache.delete(dataUrl);
+  } else {
+    while (tipImageCache.size >= MAX_TIP_IMAGE_CACHE_ENTRIES) {
+      const oldestKey = tipImageCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      tipImageCache.delete(oldestKey);
+    }
+  }
+  tipImageCache.set(dataUrl, img);
+}
+
+function collectBrushAssetDataUrls(brush: CspBrush): string[] {
+  const urls: string[] = [];
+  if (brush.tipDataUrl) urls.push(brush.tipDataUrl);
+  const dualTipUrl = brush.secondaryTipDataUrl || brush.dualBrushConfig?.tipDataUrl;
+  if (dualTipUrl) urls.push(dualTipUrl);
+  if (brush.subTips) {
+    for (const st of brush.subTips) {
+      if (st.dataUrl) urls.push(st.dataUrl);
+    }
+  }
+  const dualSubTipList = brush.dualSubTips || brush.dualBrushConfig?.subTips;
+  if (dualSubTipList) {
+    for (const dst of dualSubTipList) {
+      if (dst.dataUrl) urls.push(dst.dataUrl);
+    }
+  }
+  if (brush.paperTexture) urls.push(brush.paperTexture);
+  return urls;
+}
 
 // Cached IndexedDB connection keyed by factory instance (auto-invalidated on close or test mock swaps)
 let _cachedDbFactory: IDBFactory | null = null;
@@ -217,30 +259,6 @@ function stripHeavyBrushAssets(brush: CspBrush): CspBrush {
   return lightDual ? { ...lightweight, dualBrushConfig: lightDual } : lightweight;
 }
 
-function preloadAllBrushAssets(brush: CspBrush): void {
-  if (brush.tipDataUrl) {
-    preloadTipImage(brush.tipDataUrl).catch(() => {});
-  }
-  const dualTipUrl = brush.secondaryTipDataUrl || brush.dualBrushConfig?.tipDataUrl;
-  if (dualTipUrl) {
-    preloadTipImage(dualTipUrl).catch(() => {});
-  }
-  if (brush.subTips) {
-    for (const st of brush.subTips) {
-      if (st.dataUrl) preloadTipImage(st.dataUrl).catch(() => {});
-    }
-  }
-  const dualSubTipList = brush.dualSubTips || brush.dualBrushConfig?.subTips;
-  if (dualSubTipList) {
-    for (const dst of dualSubTipList) {
-      if (dst.dataUrl) preloadTipImage(dst.dataUrl).catch(() => {});
-    }
-  }
-  if (brush.paperTexture) {
-    preloadTipImage(brush.paperTexture).catch(() => {});
-  }
-}
-
 /**
  * Synchronous accessor for cached custom brushes.
  */
@@ -263,6 +281,8 @@ export function resetBrushStorageCache(): void {
     clearTimeout(timer);
   }
   _debouncedBrushSaves.clear();
+  tipImageCache.clear();
+  inFlightTipLoads.clear();
   _cachedCustomBrushes = [];
   _hasLoadedCustomBrushes = false;
   _cachedDbFactory = null;
@@ -270,10 +290,11 @@ export function resetBrushStorageCache(): void {
 }
 
 /**
- * Preloads an image element from a data URL and caches it (deduplicates concurrent loads).
+ * Lazily loads and decodes an image element from a data URL into a bounded LRU cache
+ * (deduplicates concurrent loads).
  */
 export function preloadTipImage(dataUrl: string): Promise<HTMLImageElement> {
-  const cached = tipImageCache.get(dataUrl);
+  const cached = getCachedTipImage(dataUrl);
   if (cached && cached.complete) {
     return Promise.resolve(cached);
   }
@@ -289,11 +310,15 @@ export function preloadTipImage(dataUrl: string): Promise<HTMLImageElement> {
     const img = new Image();
     img.crossOrigin = 'anonymous';
     img.onload = () => {
+      img.onload = null;
+      img.onerror = null;
       inFlightTipLoads.delete(dataUrl);
-      tipImageCache.set(dataUrl, img);
+      setCachedTipImage(dataUrl, img);
       resolve(img);
     };
     img.onerror = (err) => {
+      img.onload = null;
+      img.onerror = null;
       inFlightTipLoads.delete(dataUrl);
       reject(err);
     };
@@ -304,11 +329,11 @@ export function preloadTipImage(dataUrl: string): Promise<HTMLImageElement> {
 }
 
 /**
- * Synchronous getter for already preloaded tip image.
+ * Synchronous getter for an already decoded tip image (refreshes LRU recency).
  */
 export function getPreloadedTipImage(dataUrl?: string): HTMLImageElement | null {
   if (!dataUrl) return null;
-  return tipImageCache.get(dataUrl) || null;
+  return getCachedTipImage(dataUrl);
 }
 
 /**
@@ -416,9 +441,6 @@ export async function loadCustomBrushes(): Promise<CspBrush[]> {
 
     _cachedCustomBrushes = brushes;
     _hasLoadedCustomBrushes = true;
-    for (const b of brushes) {
-      preloadAllBrushAssets(b);
-    }
     return brushes;
   } catch {
     // Strip heavy data URLs from localStorage even if IDB is unavailable
@@ -442,7 +464,6 @@ export async function loadCustomBrushes(): Promise<CspBrush[]> {
  */
 export async function saveCustomBrush(brush: CspBrush): Promise<void> {
   const cleanBrush = sanitizeBrushForIndexedDb(brush);
-  preloadAllBrushAssets(cleanBrush);
   const existingIdx = _cachedCustomBrushes.findIndex((b) => b.id === cleanBrush.id);
   if (existingIdx >= 0) {
     _cachedCustomBrushes = [
@@ -504,7 +525,25 @@ export async function deleteCustomBrush(brushId: string): Promise<void> {
     clearTimeout(pending);
     _debouncedBrushSaves.delete(brushId);
   }
+  const deletedBrush = _cachedCustomBrushes.find((b) => b.id === brushId);
   _cachedCustomBrushes = _cachedCustomBrushes.filter((b) => b.id !== brushId);
+
+  if (deletedBrush && tipImageCache.size > 0) {
+    const removedUrls = collectBrushAssetDataUrls(deletedBrush);
+    if (removedUrls.length > 0) {
+      const stillReferenced = new Set<string>();
+      for (const b of _cachedCustomBrushes) {
+        for (const u of collectBrushAssetDataUrls(b)) {
+          stillReferenced.add(u);
+        }
+      }
+      for (const u of removedUrls) {
+        if (!stillReferenced.has(u)) {
+          tipImageCache.delete(u);
+        }
+      }
+    }
+  }
 
   try {
     const db = await openDB();

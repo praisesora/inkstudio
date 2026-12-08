@@ -4,7 +4,7 @@
 //! Operates directly on populated sparse tiles without allocating full-resolution canvases
 //! when rendering downscaled thumbnails or previews.
 
-use crate::brush::procedural_tips::cached_builtin_paper_mip_pyramid;
+use crate::brush::procedural_tips::{cached_builtin_paper_mip_pyramid_r8, canonical_paper_id};
 use crate::compositor::lut::{
     build_adjustment_lut_rgba8, evaluate_color_balance_pixel, parse_adjustment_data,
     ParsedAdjustment,
@@ -21,26 +21,45 @@ use half::f16;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 
-/// Cached CPU 1-channel heightfields (`[0..255]`) for built-in canvas/paper surface textures.
-static CPU_CANVAS_TEX_CACHE: LazyLock<Mutex<HashMap<String, Arc<(u32, u32, Vec<u8>)>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+const MAX_CPU_CANVAS_TEX_CACHE: usize = 8;
+
+/// Bounded LRU cache of CPU 1-channel heightfields (`[0..255]`) for built-in canvas/paper textures.
+static CPU_CANVAS_TEX_CACHE: LazyLock<
+    Mutex<(u64, HashMap<String, (Arc<(u32, u32, Vec<u8>)>, u64)>)>,
+> = LazyLock::new(|| Mutex::new((1, HashMap::new())));
 
 fn get_cpu_canvas_heightfield(texture_id: &str) -> Option<Arc<(u32, u32, Vec<u8>)>> {
-    let key = texture_id.trim();
-    if key.is_empty() || key.eq_ignore_ascii_case("none") {
+    let raw = texture_id.trim();
+    if raw.is_empty() || raw.eq_ignore_ascii_case("none") {
         return None;
     }
-    if let Ok(guard) = CPU_CANVAS_TEX_CACHE.lock() {
-        if let Some(hit) = guard.get(key) {
+    let key = canonical_paper_id(raw)?;
+    if let Ok(mut guard) = CPU_CANVAS_TEX_CACHE.lock() {
+        let (clock, map) = &mut *guard;
+        if let Some((hit, tick)) = map.get_mut(key) {
+            *clock = clock.wrapping_add(1);
+            *tick = *clock;
             return Some(Arc::clone(hit));
         }
     }
-    let mips = cached_builtin_paper_mip_pyramid(key)?;
-    let (w, h, ref rgba) = mips[0];
-    let heights: Vec<u8> = rgba.chunks_exact(4).map(|px| px[0]).collect();
-    let arc = Arc::new((w, h, heights));
+    let mips = cached_builtin_paper_mip_pyramid_r8(key)?;
+    let (w, h, ref r8) = mips[0];
+    let arc = Arc::new((w, h, r8.clone()));
     if let Ok(mut guard) = CPU_CANVAS_TEX_CACHE.lock() {
-        guard.insert(key.to_string(), Arc::clone(&arc));
+        let (clock, map) = &mut *guard;
+        while map.len() >= MAX_CPU_CANVAS_TEX_CACHE {
+            let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, (_, t))| *t)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            map.remove(&oldest);
+        }
+        *clock = clock.wrapping_add(1);
+        let tick = *clock;
+        map.insert(key.to_string(), (Arc::clone(&arc), tick));
     }
     Some(arc)
 }

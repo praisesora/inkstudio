@@ -145,7 +145,9 @@ fn get_local_lan_ip() -> String {
     get_local_ip()
 }
 
-fn sanitize_id(raw: &str) -> String {
+/// Pre-FNV legacy directory name (kept only so purging never deletes a directory an older
+/// build created for a still-active session).
+fn legacy_sanitize_id(raw: &str) -> String {
     let s: String = raw
         .chars()
         .map(|c| {
@@ -340,6 +342,15 @@ fn load_persisted_allowed_paths_from(store_path: &Path) -> Vec<PathBuf> {
     out
 }
 
+static PERSIST_AUTH_PATHS_PENDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static PERSIST_AUTH_PATHS_RUNNING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static DROPPED_PATHS_IN_FLIGHT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static DROPPED_PATHS_NOTIFY: LazyLock<tokio::sync::Notify> =
+    LazyLock::new(tokio::sync::Notify::new);
+
 fn persist_allowed_paths_latest() {
     let Ok(_persist_guard) = AUTHORIZED_PATHS_PERSIST_LOCK.lock() else {
         return;
@@ -356,6 +367,51 @@ fn persist_allowed_paths_latest() {
     }
 }
 
+/// Coalesces and persists the allowlist asynchronously off the UI thread so slow/offline
+/// drives or disk I/O never stall Win32 events (such as `WindowEvent::DragDrop`).
+fn persist_allowed_paths_async() {
+    PERSIST_AUTH_PATHS_PENDING.store(true, std::sync::atomic::Ordering::Release);
+    if PERSIST_AUTH_PATHS_RUNNING
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("inkstudio-auth-persist".to_string())
+        .spawn(|| {
+            loop {
+                PERSIST_AUTH_PATHS_PENDING.store(false, std::sync::atomic::Ordering::Release);
+                persist_allowed_paths_latest();
+                if !PERSIST_AUTH_PATHS_PENDING.load(std::sync::atomic::Ordering::Acquire) {
+                    PERSIST_AUTH_PATHS_RUNNING.store(false, std::sync::atomic::Ordering::Release);
+                    // Re-check after clearing RUNNING to close the lost-wakeup race.
+                    if !PERSIST_AUTH_PATHS_PENDING.load(std::sync::atomic::Ordering::Acquire)
+                        || PERSIST_AUTH_PATHS_RUNNING
+                            .compare_exchange(
+                                false,
+                                true,
+                                std::sync::atomic::Ordering::AcqRel,
+                                std::sync::atomic::Ordering::Acquire,
+                            )
+                            .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        });
+    if spawned.is_err() {
+        PERSIST_AUTH_PATHS_RUNNING.store(false, std::sync::atomic::Ordering::Release);
+        persist_allowed_paths_latest();
+    }
+}
+
 fn init_persisted_allowed_paths(app: &tauri::AppHandle) {
     let Some(base_dir) = app
         .path()
@@ -369,12 +425,12 @@ fn init_persisted_allowed_paths(app: &tauri::AppHandle) {
     if let Ok(mut guard) = AUTHORIZED_PATHS_STORE.write() {
         *guard = Some(store_path.clone());
     }
-    // Hydrate off the main UI thread (holding the persist lock) so offline network shares /
-    // disconnected mapped drives can never stall app startup.
+    // Hydrate off the main UI thread WITHOUT holding `AUTHORIZED_PATHS_PERSIST_LOCK` across
+    // `std::fs::canonicalize` so offline UNC shares / disconnected mapped drives NEVER block
+    // subsequent allowlist persistence or UI drag-drop events!
     let _ = std::thread::Builder::new()
         .name("inkstudio-auth-paths".to_string())
         .spawn(move || {
-            let _persist_guard = AUTHORIZED_PATHS_PERSIST_LOCK.lock();
             let loaded = load_persisted_allowed_paths_from(&store_path);
             if !loaded.is_empty() {
                 if let Ok(mut guard) = ALLOWED_PATHS.write() {
@@ -392,7 +448,7 @@ fn init_persisted_allowed_paths(app: &tauri::AppHandle) {
 }
 
 /// Register a trusted OS-provided file path (e.g. from native open/save dialog, drag-drop, or CLI launch)
-/// into the thread-safe allowlist (and persist it across restarts) after symlink and extension checks.
+/// into the thread-safe allowlist (and persist it asynchronously) after symlink and extension checks.
 fn register_allowed_path(path: &Path) {
     let Some(canonical) = validate_canonical_allowed_file(path) else {
         return;
@@ -403,7 +459,7 @@ fn register_allowed_path(path: &Path) {
         false
     };
     if changed {
-        persist_allowed_paths_latest();
+        persist_allowed_paths_async();
     }
 }
 
@@ -417,7 +473,7 @@ fn unregister_allowed_path(canonical: &Path) {
         guard.remove(canonical);
     }
     if changed {
-        persist_allowed_paths_latest();
+        persist_allowed_paths_async();
     }
 }
 
@@ -543,7 +599,31 @@ async fn validate_read_path(
         return Err("Refusing to read file with unsupported extension".to_string());
     }
     if !is_path_authorized(&canonical, allowed_dirs) {
-        return Err("Access denied: file is outside allowed InkStudio paths".to_string());
+        // If an async `WindowEvent::DragDrop` path-registration worker is in flight, wait briefly
+        // for it to finish (up to 5 s) before rejecting, so UI drag-drop never blocks the Win32
+        // thread while still preventing a race with immediate `native_engine_open_file`.
+        if DROPPED_PATHS_IN_FLIGHT.load(std::sync::atomic::Ordering::Acquire) > 0 {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                // Register as a waiter BEFORE re-checking state: `notify_waiters()` only wakes
+                // futures that are already enabled, so checking first would lose a wakeup that
+                // lands between the check and the first poll (-> a spurious 5 s stall).
+                let notified = DROPPED_PATHS_NOTIFY.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if is_path_authorized(&canonical, allowed_dirs)
+                    || DROPPED_PATHS_IN_FLIGHT.load(std::sync::atomic::Ordering::Acquire) == 0
+                {
+                    break;
+                }
+                if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                    break;
+                }
+            }
+        }
+        if !is_path_authorized(&canonical, allowed_dirs) {
+            return Err("Access denied: file is outside allowed InkStudio paths".to_string());
+        }
     }
     if meta.len() > MAX_READ_FILE_BYTES {
         return Err("File exceeds 512 MB safety limit".to_string());
@@ -597,7 +677,31 @@ async fn validate_delete_path(
         return Err("Refusing to delete file with unsupported extension".to_string());
     }
     if !is_path_authorized(&canonical, allowed_dirs) {
-        return Err("Access denied: file is outside allowed InkStudio paths".to_string());
+        // If an async `WindowEvent::DragDrop` path-registration worker is in flight, wait briefly
+        // for it to finish (up to 5 s) before rejecting, so UI drag-drop never blocks the Win32
+        // thread while still preventing a race with immediate `native_engine_open_file`.
+        if DROPPED_PATHS_IN_FLIGHT.load(std::sync::atomic::Ordering::Acquire) > 0 {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                // Register as a waiter BEFORE re-checking state: `notify_waiters()` only wakes
+                // futures that are already enabled, so checking first would lose a wakeup that
+                // lands between the check and the first poll (-> a spurious 5 s stall).
+                let notified = DROPPED_PATHS_NOTIFY.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if is_path_authorized(&canonical, allowed_dirs)
+                    || DROPPED_PATHS_IN_FLIGHT.load(std::sync::atomic::Ordering::Acquire) == 0
+                {
+                    break;
+                }
+                if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                    break;
+                }
+            }
+        }
+        if !is_path_authorized(&canonical, allowed_dirs) {
+            return Err("Access denied: file is outside allowed InkStudio paths".to_string());
+        }
     }
     Ok(Some(canonical))
 }
@@ -876,6 +980,117 @@ async fn timelapse_export_ffmpeg(
     Ok(tauri::ipc::Response::new(bytes))
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TimelapseExportDialogResult {
+    saved: bool,
+    canceled: bool,
+    path: Option<String>,
+    bytes_written: u64,
+}
+
+#[tauri::command]
+async fn timelapse_export_ffmpeg_with_dialog(
+    app: tauri::AppHandle,
+    request: tauri::ipc::Request<'_>,
+) -> Result<TimelapseExportDialogResult, String> {
+    let session_id = header_str(&request, "x-session-id")?;
+    let ext = header_str(&request, "x-ext")?;
+    let fps: u32 = header_parse(&request, "x-fps")?;
+    let width: u32 = header_parse(&request, "x-width")?;
+    let height: u32 = header_parse(&request, "x-height")?;
+    let bg_color = header_opt_str(&request, "x-bg-color").unwrap_or_else(|| "#ffffff".to_string());
+    let bg_blur = header_opt_str(&request, "x-bg-blur")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let quality = header_opt_str(&request, "x-quality").unwrap_or_else(|| "high".to_string());
+    let wm_len: usize = header_opt_parse(&request, "x-watermark-bytes").unwrap_or(0);
+    let wm_x: i32 = header_opt_parse(&request, "x-watermark-x").unwrap_or(0);
+    let wm_y: i32 = header_opt_parse(&request, "x-watermark-y").unwrap_or(0);
+    let suggested_name =
+        header_opt_str(&request, "x-suggested-name").unwrap_or_else(|| "timelapse.mp4".to_string());
+    let title = header_opt_str(&request, "x-dialog-title");
+    let initial_dir = header_opt_str(&request, "x-initial-dir");
+
+    let body = raw_body(&request)?;
+    if wm_len > body.len() {
+        return Err("Invalid watermark byte length header".to_string());
+    }
+    let indices_len = body.len() - wm_len;
+    let frame_indices = timelapse::unpack_frame_indices(&body[..indices_len])?;
+    let watermark_png = if wm_len > 0 {
+        Some(body[indices_len..].to_vec())
+    } else {
+        None
+    };
+
+    // Prompt for destination BEFORE invoking FFmpeg so canceling costs 0 CPU/RAM.
+    let pick = save_dialog::pick_save_path_with_dialog(
+        &app,
+        suggested_name,
+        vec![save_dialog::SaveFilterSpec {
+            name: "MP4 Video".to_string(),
+            extensions: vec!["mp4".to_string()],
+        }],
+        0,
+        title,
+        initial_dir,
+    )
+    .await?;
+    if pick.canceled {
+        return Ok(TimelapseExportDialogResult {
+            saved: false,
+            canceled: true,
+            path: None,
+            bytes_written: 0,
+        });
+    }
+    let Some(chosen) = pick.path else {
+        return Ok(TimelapseExportDialogResult {
+            saved: false,
+            canceled: true,
+            path: None,
+            bytes_written: 0,
+        });
+    };
+    let dest_path = PathBuf::from(&chosen);
+    if !has_allowed_extension(&dest_path, &["mp4"]) {
+        return Err("Refusing to write time-lapse with non-MP4 extension".to_string());
+    }
+    if let Ok(meta) = tokio::fs::symlink_metadata(&dest_path).await {
+        if meta.file_type().is_symlink() {
+            return Err("Refusing to overwrite symbolic link".to_string());
+        }
+    }
+
+    let bytes_written = timelapse::export_ffmpeg_to_path(
+        &app,
+        timelapse::FfmpegExportParams {
+            session_id: &session_id,
+            frame_indices,
+            ext: &ext,
+            fps,
+            width,
+            height,
+            bg_color: &bg_color,
+            bg_blur,
+            quality: &quality,
+            watermark_png: watermark_png.as_deref(),
+            watermark_x: wm_x,
+            watermark_y: wm_y,
+        },
+        &dest_path,
+    )
+    .await?;
+
+    Ok(TimelapseExportDialogResult {
+        saved: true,
+        canceled: false,
+        path: Some(file_open::normalize_display_path(&dest_path)),
+        bytes_written,
+    })
+}
+
 #[tauri::command]
 async fn timelapse_capture_app_window(
     app: tauri::AppHandle,
@@ -1008,22 +1223,30 @@ async fn native_flate_decompress(
 }
 
 #[tauri::command]
-fn tablet_start_input(
+async fn tablet_start_input(
     window: tauri::WebviewWindow,
     mode: Option<String>,
     on_samples: tauri::ipc::Channel<tauri::ipc::InvokeResponseBody>,
 ) -> Result<tablet_input::TabletStatus, String> {
-    tablet_input::start_tablet_input(&window, mode.as_deref().unwrap_or("auto"), on_samples)
+    tokio::task::spawn_blocking(move || {
+        tablet_input::start_tablet_input(&window, mode.as_deref().unwrap_or("auto"), on_samples)
+    })
+    .await
+    .map_err(|e| format!("Tablet start worker failed: {e}"))?
 }
 
 #[tauri::command]
-fn tablet_stop_input() {
-    tablet_input::stop_tablet_input();
+async fn tablet_stop_input() -> Result<(), String> {
+    tokio::task::spawn_blocking(tablet_input::stop_tablet_input)
+        .await
+        .map_err(|e| format!("Tablet stop worker failed: {e}"))
 }
 
 #[tauri::command]
-fn tablet_get_status() -> tablet_input::TabletStatus {
-    tablet_input::get_tablet_status()
+async fn tablet_get_status() -> Result<tablet_input::TabletStatus, String> {
+    tokio::task::spawn_blocking(tablet_input::get_tablet_status)
+        .await
+        .map_err(|e| format!("Tablet status worker failed: {e}"))
 }
 
 #[tauri::command]
@@ -1310,7 +1533,9 @@ async fn native_engine_upload_brush_texture(req: tauri::ipc::Request<'_>) -> Res
 /// Registers a user screentone texture (`user:<hash>`). Body: raw 8-bit gray pixels
 /// (`x-width` × `x-height`) or an encoded PNG (`x-format: png`, converted to luminance).
 #[tauri::command]
-async fn native_engine_register_tone_texture(req: tauri::ipc::Request<'_>) -> Result<(), String> {
+async fn native_engine_register_tone_texture(
+    req: tauri::ipc::Request<'_>,
+) -> Result<Vec<String>, String> {
     let headers = req.headers();
     let header = |name: &str| -> Option<String> {
         headers
@@ -1333,9 +1558,9 @@ async fn native_engine_register_tone_texture(req: tauri::ipc::Request<'_>) -> Re
         tauri::ipc::InvokeBody::Raw(bytes) => bytes.clone(),
         _ => return Err("Expected raw binary body for tone texture".to_string()),
     };
-    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<Vec<String>, String> {
         use ink_engine::compositor::tone_maps;
-        if tone_maps::user_tone_texture(&id).is_none() {
+        let evicted = if tone_maps::user_tone_texture(&id).is_none() {
             let (w, h, gray) = if is_png {
                 let (w, h, rgba) = ink_engine::io::decode_png_rgba8(&data)?;
                 let gray = rgba
@@ -1351,12 +1576,16 @@ async fn native_engine_register_tone_texture(req: tauri::ipc::Request<'_>) -> Re
             } else {
                 (width, height, data)
             };
-            tone_maps::register_user_tone_texture(&id, &name, w, h, gray, seamless, flatten)?;
-        }
+            tone_maps::register_user_tone_texture_tracked(
+                &id, &name, w, h, gray, seamless, flatten,
+            )?
+        } else {
+            Vec::new()
+        };
         // Pre-build the equalized threshold map off the render thread.
         let _ = tone_maps::tone_map(&id);
         native_engine::sync_active_document();
-        Ok(())
+        Ok(evicted)
     })
     .await
     .map_err(|e| format!("Tone texture worker failed: {e}"))?
@@ -1849,6 +2078,25 @@ async fn native_engine_merge_folder(
 }
 
 #[tauri::command]
+async fn native_engine_merge_visible_to_new_layer(
+    app: tauri::AppHandle,
+    doc_id: String,
+    new_layer_id: String,
+    name: String,
+) -> Result<Option<ink_engine::DocumentMetaSnapshot>, String> {
+    let doc_id_emit = doc_id.clone();
+    let snap = tauri::async_runtime::spawn_blocking(move || {
+        native_docs::merge_visible_to_new_layer(&doc_id, new_layer_id, name)
+    })
+    .await
+    .map_err(|e| format!("Merge visible worker failed: {e}"))??;
+    if let Some(ref meta) = snap {
+        emit_doc_history(&app, &doc_id_emit, &meta.history);
+    }
+    Ok(snap)
+}
+
+#[tauri::command]
 async fn native_engine_add_mask(
     app: tauri::AppHandle,
     doc_id: String,
@@ -2081,6 +2329,9 @@ async fn native_engine_get_memory_stats() -> Result<ink_engine::MemoryStats, Str
 async fn native_engine_set_memory_budget(
     input: native_docs::NativeMemoryBudgetInput,
 ) -> Result<ink_engine::MemoryStats, String> {
+    // Wait for background DX12 init to finish so the configured budget is applied directly to
+    // the live engine instead of racing against startup initialization.
+    native_engine::wait_for_init().await;
     tauri::async_runtime::spawn_blocking(move || native_docs::set_memory_budget(input))
         .await
         .map_err(|e| format!("Set memory budget worker failed: {e}"))?
@@ -2181,11 +2432,15 @@ async fn apply_performance_config(
 ) -> Result<system_perf::SystemHardwareInfo, String> {
     tokio::task::spawn_blocking(move || -> Result<system_perf::SystemHardwareInfo, String> {
         let validated_dir = system_perf::validate_custom_scratch_dir(&config.scratch_disk_path)?;
+        let vram_budget_mb = config
+            .vram_budget_mb
+            .or_else(|| system_perf::load_startup_config().vram_budget_mb);
         let saved = system_perf::save_startup_config(system_perf::StartupPerformanceConfig {
             scratch_disk_path: validated_dir
                 .as_ref()
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_default(),
+            vram_budget_mb,
             ..config
         })?;
 
@@ -2201,10 +2456,17 @@ async fn apply_performance_config(
 #[tauri::command]
 async fn purge_unused_scratch_files(active_session_ids: Vec<String>) -> Result<u64, String> {
     tokio::task::spawn_blocking(move || -> Result<u64, String> {
-        let active_sanitized: HashSet<String> = active_session_ids
-            .iter()
-            .map(|id| sanitize_id(id))
-            .collect();
+        // Must match `scratch_disk::get_scratch_root` naming (sanitize + FNV-1a suffix), otherwise
+        // a session id with special characters maps to a different name and its LIVE directory
+        // gets deleted. Legacy names are kept as well, and every directory a cached arena is
+        // currently open in is protected regardless of naming.
+        let mut active_sanitized: HashSet<String> = HashSet::new();
+        for id in &active_session_ids {
+            active_sanitized.insert(scratch_disk::scratch_session_dir_name(id));
+            active_sanitized.insert(legacy_sanitize_id(id));
+        }
+        let live_dirs: HashSet<std::path::PathBuf> =
+            scratch_disk::live_scratch_session_dirs().into_iter().collect();
         let mut freed: u64 = 0;
 
         for base in [
@@ -2223,7 +2485,7 @@ async fn purge_unused_scratch_files(active_session_ids: Vec<String>) -> Result<u
                     continue;
                 }
                 let name = entry.file_name().to_string_lossy().to_string();
-                if active_sanitized.contains(&name) {
+                if active_sanitized.contains(&name) || live_dirs.contains(&path) {
                     continue;
                 }
                 let bytes = system_perf::compute_dir_bytes(&path);
@@ -2483,6 +2745,7 @@ pub fn run() {
     }
 
     let startup_gpu_prefs = native_engine::gpu_prefs_from_startup_config(&startup_perf);
+    let startup_vram_budget_bytes = system_perf::resolve_initial_vram_budget_bytes(&startup_perf);
 
     let builder = tauri::Builder::default();
 
@@ -2572,6 +2835,7 @@ pub fn run() {
                             app.handle().clone(),
                             &main_window,
                             startup_gpu_prefs,
+                            startup_vram_budget_bytes,
                             move |engine_ok| {
                                 emit_splash_progress(
                                     &on_engine_done_app,
@@ -2639,8 +2903,19 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
-                for p in paths {
-                    register_allowed_path(p);
+                if !paths.is_empty() {
+                    let dropped = paths.clone();
+                    DROPPED_PATHS_IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    tauri::async_runtime::spawn_blocking(move || {
+                        for p in dropped {
+                            register_allowed_path(&p);
+                        }
+                        DROPPED_PATHS_IN_FLIGHT
+                            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                        // Wake every waiter after EACH batch: a waiter whose path this batch just
+                        // authorized must not wait for unrelated in-flight drops to finish.
+                        DROPPED_PATHS_NOTIFY.notify_waiters();
+                    });
                 }
             } else if let tauri::WindowEvent::Destroyed = event {
                 if window.label() == MAIN_WINDOW_LABEL {
@@ -2682,6 +2957,7 @@ pub fn run() {
             timelapse_clear,
             timelapse_check_ffmpeg,
             timelapse_export_ffmpeg,
+            timelapse_export_ffmpeg_with_dialog,
             timelapse_capture_app_window,
             native_pick_open_path,
             native_pick_save_path,
@@ -2749,6 +3025,7 @@ pub fn run() {
             native_engine_clear_layer,
             native_engine_merge_down,
             native_engine_merge_folder,
+            native_engine_merge_visible_to_new_layer,
             native_engine_add_mask,
             native_engine_remove_mask,
             native_engine_resize_canvas,

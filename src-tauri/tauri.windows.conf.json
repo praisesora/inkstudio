@@ -1,0 +1,8 @@
+{
+  "bundle": {
+    "resources": {
+      "dxc/dxcompiler.dll": "dxcompiler.dll",
+      "dxc/dxil.dll": "dxil.dll"
+    }
+  }
+}

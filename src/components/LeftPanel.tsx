@@ -3,7 +3,6 @@ import { CspBrush, isBrushLikeTool } from '../types/editor';
 import {
   loadCustomBrushes,
   getCachedCustomBrushes,
-  preloadTipImage,
   CUSTOM_BRUSHES_CHANGED_EVENT,
 } from '../utils/brushStorage';
 import { useToolStore, useUiStore, uiStoreActions } from '../stores';
@@ -59,16 +58,6 @@ export const LeftPanel: React.FC<LeftPanelProps> = React.memo(
     const syncCustomBrushes = useCallback(() => {
       loadCustomBrushes().then((brushes) => {
         setCustomBrushes(brushes);
-        for (const b of brushes) {
-          if (b.tipDataUrl) preloadTipImage(b.tipDataUrl).catch(() => {});
-          if (b.secondaryTipDataUrl) preloadTipImage(b.secondaryTipDataUrl).catch(() => {});
-          if (b.subTips) {
-            for (const st of b.subTips) {
-              if (st.dataUrl) preloadTipImage(st.dataUrl).catch(() => {});
-            }
-          }
-          if (b.paperTexture) preloadTipImage(b.paperTexture).catch(() => {});
-        }
       });
     }, []);
 

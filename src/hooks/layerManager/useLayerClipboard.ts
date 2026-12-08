@@ -31,10 +31,8 @@ export function useLayerClipboard(ctx: LayerManagerContext) {
   const {
     activeSessionIdRef,
     defaultToneFrequencyRef,
-    layers,
     setLayers,
     layersRef,
-    activeLayerId,
     setActiveLayerId,
     activeLayerIdRef,
   } = ctx;
@@ -167,22 +165,33 @@ export function useLayerClipboard(ctx: LayerManagerContext) {
       const ctx2d = sourceCanvas.getContext('2d', { willReadFrequently: true });
       if (docId && ctx2d && sourceCanvas.width > 0 && sourceCanvas.height > 0) {
         const imgData = ctx2d.getImageData(0, 0, sourceCanvas.width, sourceCanvas.height);
-        const bytes = new Uint8Array(imgData.data.byteLength);
-        bytes.set(imgData.data);
-        void addNativeLayer(docId, newLayer, insertIdx, true).then(() =>
-          ingestNativeDirtyRect({
-            docId,
-            layerId: newId,
-            x: 0,
-            y: 0,
-            width: sourceCanvas.width,
-            height: sourceCanvas.height,
-            bytes,
-            recordHistory: false,
-            actionType: 'layer',
-            label: layerName,
-          }).then(() => requestNativeThumbnails(docId, [newId]))
+        const bytes = new Uint8Array(
+          imgData.data.buffer,
+          imgData.data.byteOffset,
+          imgData.data.byteLength
         );
+        // Strip large base64 thumbnails from the JSON IPC payload; Rust generates a compact 64px thumbnail after ingest.
+        const ipcLayer: LayerItem = newLayer.thumbnailUrl
+          ? { ...newLayer, thumbnailUrl: '' }
+          : newLayer;
+        void addNativeLayer(docId, ipcLayer, insertIdx, true)
+          .then(() =>
+            ingestNativeDirtyRect({
+              docId,
+              layerId: newId,
+              x: 0,
+              y: 0,
+              width: sourceCanvas.width,
+              height: sourceCanvas.height,
+              bytes,
+              recordHistory: false,
+              actionType: 'layer',
+              label: layerName,
+            }).then(() => requestNativeThumbnails(docId, [newId]))
+          )
+          .catch((err) => {
+            console.warn('[LayerClipboard] pasteLayerFromCanvas native ingest failed:', err);
+          });
       }
       return newId;
     },
@@ -254,7 +263,10 @@ export function useLayerClipboard(ctx: LayerManagerContext) {
         void ensureToneTextureRegistered(newLayer.toneTextureId)
           .then(() => addNativeLayer(docId, newLayer, insertIdx, true))
           .then(() => nativeSelectionFillColor({ color: hex, layerId: newId, docId }))
-          .then(() => requestNativeThumbnails(docId, [newId]));
+          .then(() => requestNativeThumbnails(docId, [newId]))
+          .catch((err) => {
+            console.warn('[LayerClipboard] fillScreentoneSelection native sync failed:', err);
+          });
       }
 
       const layerTreeDelta = createLayerTreeSnapshotDelta(
@@ -281,8 +293,8 @@ export function useLayerClipboard(ctx: LayerManagerContext) {
       _selection: CanvasSelection,
       targetId?: string
     ): { copied: boolean; empty?: boolean; layerName?: string } => {
-      const id = targetId || activeLayerId;
-      const targetLayer = layers.find((l) => l.id === id);
+      const id = targetId || activeLayerIdRef.current;
+      const targetLayer = layersRef.current.find((l) => l.id === id);
       if (!targetLayer || targetLayer.type !== 'raster') {
         return { copied: false };
       }
@@ -299,14 +311,14 @@ export function useLayerClipboard(ctx: LayerManagerContext) {
       void nativeSelectionCopy(id, activeSessionIdRef.current);
       return { copied: true, layerName: targetLayer.name };
     },
-    [activeLayerId, activeSessionIdRef, layers]
+    [activeLayerIdRef, activeSessionIdRef, layersRef]
   );
 
   // Copy full layer metadata + Rust clipboard buffer (zero JS pixel buffers)
   const copyLayer = useCallback(
     (targetId?: string): LayerItem | null => {
-      const id = targetId || activeLayerId;
-      const targetLayer = layers.find((l) => l.id === id);
+      const id = targetId || activeLayerIdRef.current;
+      const targetLayer = layersRef.current.find((l) => l.id === id);
       if (!targetLayer) return null;
 
       layerClipboardRef.current = {
@@ -321,7 +333,7 @@ export function useLayerClipboard(ctx: LayerManagerContext) {
       void nativeSelectionCopy(id, activeSessionIdRef.current);
       return targetLayer;
     },
-    [activeLayerId, activeSessionIdRef, layers]
+    [activeLayerIdRef, activeSessionIdRef, layersRef]
   );
 
   // Import image bytes directly via Windows WIC -> Rust tiles (ZERO HTMLCanvasElement, ZERO Image())
@@ -419,7 +431,7 @@ export function useLayerClipboard(ctx: LayerManagerContext) {
     }
 
     return { success: false };
-  }, [activeSessionIdRef, importImageBytesAsLayer, insertNewLayerItem, setActiveLayerId]);
+  }, [activeSessionIdRef, importImageBytesAsLayer, insertNewLayerItem, layersRef, setActiveLayerId, setLayers]);
 
   const importImageFileAsLayer = useCallback(
     async (file: File, insertTarget?: LayerInsertTarget): Promise<{ id: string; name: string }> => {

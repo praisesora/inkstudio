@@ -685,6 +685,9 @@ pub enum EngineCommand {
     SetDisplayConfig(crate::compositor::CompositorDisplayConfig),
     /// Explicitly invalidates the 3-slice baked layer stack cache & styled-layer cache.
     InvalidateCompositorCache,
+    /// Evicts all GPU tile pool, compositor, and selection resources owned by a closed document
+    /// and shrinks idle/empty GPU atlases back to their compact initial footprint.
+    InvalidateDocument(String),
     /// Executes a headless GPU document flatten (`render_document_flattened`) on the DX12
     /// render thread using the already-warm `GpuTilePool`, returning `(w, h, rgba8)` via `reply`.
     RenderDocumentFlattened {
@@ -938,9 +941,25 @@ pub enum EngineEvent {
     /// Emitted immediately after DX12 device-lost recovery finishes recreating the GPU device,
     /// re-uploading cached custom brush tips & paper textures, and scheduling document sync.
     DeviceRecovered,
+    /// Emitted when bounded LRU eviction drops custom uploaded brush tip / paper texture hashes
+    /// from Rust caches so the JS bridge removes them from `uploadedBrushTextureHashes` and
+    /// transparently re-uploads them if selected again later.
+    BrushTexturesEvicted(Vec<String>),
     /// Emitted once when the render thread panicked and stopped. The engine accepts no more
     /// commands after this; the host must stop routing input to it.
     EngineCrashed { message: String },
+}
+
+/// Outcome of the host's composition commit callback (`on_configured`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompositionCommitStatus {
+    /// The commit reached a live composition tree.
+    Committed,
+    /// The commit did not take effect (transient failure, or a loss report that is still
+    /// throttled); the engine must commit again soon even if no new frame is presented.
+    Retry,
+    /// The host's composition device is lost: run device-lost recovery.
+    Lost,
 }
 
 /// Raw GPU surface target accepted by `ink-engine` without depending on Tauri/wry/WinUI.
@@ -953,9 +972,17 @@ pub enum SurfaceTarget {
     ///   that outlives the engine thread (i.e. remains valid until `EngineHandle::shutdown()` joins).
     /// - `on_configured` is invoked immediately after `surface.configure(...)` so the host
     ///   commits `IDCompositionDevice::Commit()` after `wgpu-hal` calls `visual.SetContent(swapchain)`.
+    ///   It returns `Lost` when the host's composition device is lost (e.g. DWM reset); the
+    ///   engine then runs its device-lost recovery, which calls `on_recover_visual`. `Retry`
+    ///   makes the engine re-commit on its next loop iteration.
+    /// - Optional `on_recover_visual` is invoked during DX12 device-lost recovery AFTER the old
+    ///   `wgpu::Surface` & swapchain have been dropped, allowing the host to check
+    ///   `IDCompositionDevice::CheckDeviceState()`, recreate the DirectComposition tree if DWM
+    ///   was reset, and return the fresh `IDCompositionVisual` pointer.
     CompositionVisual {
         visual_ptr: usize,
-        on_configured: Arc<dyn Fn() + Send + Sync>,
+        on_configured: Arc<dyn Fn() -> CompositionCommitStatus + Send + Sync>,
+        on_recover_visual: Option<Arc<dyn Fn() -> Option<usize> + Send + Sync>>,
     },
     /// Headless offscreen target for automated GPU/unit tests without a window.
     Headless { width: u32, height: u32 },
@@ -969,12 +996,49 @@ impl SurfaceTarget {
     /// that outlives the engine handle.
     pub unsafe fn from_composition_visual(
         visual: *mut c_void,
-        on_configured: Arc<dyn Fn() + Send + Sync>,
+        on_configured: Arc<dyn Fn() -> CompositionCommitStatus + Send + Sync>,
     ) -> Self {
         debug_assert!(!visual.is_null(), "IDCompositionVisual pointer cannot be null");
         Self::CompositionVisual {
             visual_ptr: visual as usize,
             on_configured,
+            on_recover_visual: None,
+        }
+    }
+
+    /// Helper to construct a `CompositionVisual` target with a DirectComposition recovery callback
+    /// invoked after DX12 device loss (strictly after the previous swapchain/surface is dropped).
+    ///
+    /// # Safety
+    /// Caller must ensure `visual` and any pointer returned by `on_recover_visual` are valid
+    /// non-null `IDCompositionVisual` COM pointers that outlive the engine handle.
+    pub unsafe fn from_composition_visual_with_recovery(
+        visual: *mut c_void,
+        on_configured: Arc<dyn Fn() -> CompositionCommitStatus + Send + Sync>,
+        on_recover_visual: Arc<dyn Fn() -> Option<usize> + Send + Sync>,
+    ) -> Self {
+        debug_assert!(!visual.is_null(), "IDCompositionVisual pointer cannot be null");
+        Self::CompositionVisual {
+            visual_ptr: visual as usize,
+            on_configured,
+            on_recover_visual: Some(on_recover_visual),
+        }
+    }
+
+    /// Invokes `on_recover_visual` (if configured) to validate/recreate the DirectComposition
+    /// visual after device loss and updates `visual_ptr` in place when a fresh pointer is returned.
+    pub fn recover_visual(&mut self) {
+        if let Self::CompositionVisual {
+            visual_ptr,
+            on_recover_visual: Some(ref cb),
+            ..
+        } = self
+        {
+            if let Some(fresh_ptr) = cb() {
+                if fresh_ptr != 0 {
+                    *visual_ptr = fresh_ptr;
+                }
+            }
         }
     }
 }

@@ -229,6 +229,7 @@ export interface NativeCompositorDisplayConfig {
   celVisibilityOverrides: Record<string, boolean>;
   autoCreateCelForFrame?: number | null;
   layerStackCaching: boolean;
+  renderScale?: number;
 }
 
 export interface NativeFlattenOptions {
@@ -428,6 +429,7 @@ export interface NativeOpenDocumentResult {
   doc: NativeDocumentMetaSnapshot;
   previewDataUrl: string | null;
   sourceFormat: string;
+  fileSizeBytes?: number;
 }
 
 export interface NativeSaveInkResult {
@@ -544,6 +546,7 @@ const EVENT_POINTER_STAT = 'native-engine://pointer-stat';
 const EVENT_HISTORY = 'native-engine://history';
 const EVENT_THUMBNAILS = 'native-engine://thumbnails';
 const EVENT_STROKE_COMMITTED = 'native-engine://stroke-committed';
+const EVENT_DOC_PIXELS_CHANGED = 'native-engine://doc-pixels-changed';
 const EVENT_SELECTION_CHANGED = 'native-engine://selection-changed';
 const EVENT_AUTO_CREATED_CEL = 'native-engine://auto-created-cel';
 const EVENT_VIEWPORT_INVALIDATED = 'native-engine://viewport-invalidated';
@@ -1409,7 +1412,7 @@ export async function registerNativeToneTexture(
   if (!(await ensureNativeBridgeActive())) return false;
   try {
     const invoke = await getTauriInvoke();
-    await invoke('native_engine_register_tone_texture', gray, {
+    const evicted = await invoke<string[] | null>('native_engine_register_tone_texture', gray, {
       headers: {
         'x-id': id,
         'x-name': encodeURIComponent(name.slice(0, 120)),
@@ -1420,6 +1423,13 @@ export async function registerNativeToneTexture(
         'x-format': 'gray8',
       },
     });
+    if (Array.isArray(evicted)) {
+      for (const evictedId of evicted) {
+        if (typeof evictedId === 'string') {
+          registeredToneTextureIds.delete(evictedId);
+        }
+      }
+    }
     registeredToneTextureIds.add(id);
     return true;
   } catch (err) {
@@ -2661,6 +2671,22 @@ export async function mergeNativeFolder(
   });
 }
 
+export async function mergeNativeVisibleToNewLayer(
+  docId: string,
+  newLayerId: string,
+  name: string
+): Promise<NativeDocumentMetaSnapshot | null> {
+  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  return invokeNative<NativeDocumentMetaSnapshot | null>(
+    'native_engine_merge_visible_to_new_layer',
+    {
+      docId,
+      newLayerId,
+      name,
+    }
+  );
+}
+
 export async function addNativeLayerMask(
   docId: string,
   layerId: string,
@@ -2991,6 +3017,18 @@ export function subscribeNativeStrokeCommitted(
   return subscribeTauriEvent<NativeStrokeCommittedEvent>(EVENT_STROKE_COMMITTED, cb);
 }
 
+/** Document pixels changed without a local stroke / history entry (e.g. collaborators' tiles). */
+export interface NativeDocPixelsChangedEvent {
+  docId: string;
+  layerIds: string[];
+}
+
+export function subscribeNativeDocPixelsChanged(
+  cb: (ev: NativeDocPixelsChangedEvent) => void
+): () => void {
+  return subscribeTauriEvent<NativeDocPixelsChangedEvent>(EVENT_DOC_PIXELS_CHANGED, cb);
+}
+
 export function subscribeNativeAutoCreatedCel(
   cb: (ev: NativeAutoCreatedCelEvent) => void
 ): () => void {
@@ -3046,6 +3084,7 @@ export function subscribeNativeDeviceRecovered(cb: () => void): () => void {
 }
 
 const EVENT_ENGINE_CRASHED = 'native-engine://engine-crashed';
+const EVENT_BRUSH_TEXTURES_EVICTED = 'native-engine://brush-textures-evicted';
 let engineCrashWatcherInstalled = false;
 let nativeEngineCrashMessage: string | null = null;
 
@@ -3062,6 +3101,15 @@ export function getNativeEngineCrashMessage(): string | null {
 function installEngineCrashWatcher(): void {
   if (engineCrashWatcherInstalled || !isTauriDesktopRuntime()) return;
   engineCrashWatcherInstalled = true;
+  subscribeTauriEvent<string[]>(EVENT_BRUSH_TEXTURES_EVICTED, (evictedHashes) => {
+    if (Array.isArray(evictedHashes)) {
+      for (const hash of evictedHashes) {
+        if (typeof hash === 'string') {
+          uploadedBrushTextureHashes.delete(hash);
+        }
+      }
+    }
+  });
   subscribeTauriEvent<string>(EVENT_ENGINE_CRASHED, (message) => {
     console.error('[native-engine] render thread stopped:', message);
     nativeEngineCrashMessage = typeof message === 'string' && message ? message : 'unknown error';

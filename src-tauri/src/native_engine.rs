@@ -108,6 +108,17 @@ pub const EVENT_VIEWPORT_INVALIDATED: &str = "native-engine://viewport-invalidat
 pub const EVENT_DEVICE_RECOVERED: &str = "native-engine://device-recovered";
 pub const EVENT_READY: &str = "native-engine://ready";
 pub const EVENT_ENGINE_CRASHED: &str = "native-engine://engine-crashed";
+pub const EVENT_BRUSH_TEXTURES_EVICTED: &str = "native-engine://brush-textures-evicted";
+/// Document pixels changed outside local strokes / history (e.g. collaborators' tile deltas),
+/// so previews such as the Navigator must refresh. Payload: [`DocPixelsChangedPayload`].
+pub const EVENT_DOC_PIXELS_CHANGED: &str = "native-engine://doc-pixels-changed";
+
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocPixelsChangedPayload {
+    pub doc_id: String,
+    pub layer_ids: Vec<String>,
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -258,12 +269,12 @@ mod win_host {
         SharedHitTest, SurfaceTarget, WheelNavMode,
     };
     use std::cell::RefCell;
-    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, Ordering};
     use std::sync::{mpsc, Arc, LazyLock, Mutex};
     use std::thread::JoinHandle;
     use tauri::Emitter;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
     use windows_sys::Win32::System::Threading::{
         GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
     };
@@ -276,12 +287,14 @@ mod win_host {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, GetAncestor, GetClientRect, GetForegroundWindow,
-        GetMessageW, GetSystemMetrics, IsIconic, IsWindow, PostThreadMessageW, SetWindowsHookExW,
-        TranslateMessage, UnhookWindowsHookEx, WindowFromPoint, GA_ROOT, HHOOK, MSG,
+        GetMessageW, GetSystemMetrics, GetWindow, GetWindowLongW, GetWindowRect, IsIconic,
+        IsWindow, IsWindowVisible, PostThreadMessageW, SetWindowsHookExW, TranslateMessage,
+        UnhookWindowsHookEx, GA_ROOT, GA_ROOTOWNER, GWL_EXSTYLE, GW_HWNDPREV, HHOOK, MSG,
         MSLLHOOKSTRUCT, SIZE_MINIMIZED, SM_SWAPBUTTON, WA_INACTIVE, WH_MOUSE_LL, WM_ACTIVATE,
         WM_ACTIVATEAPP, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_DISPLAYCHANGE,
         WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-        WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_QUIT, WM_SIZE,
+        WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCDESTROY, WM_QUIT, WM_SIZE,
+        WM_WINDOWPOSCHANGED, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
     };
 
     const LIFECYCLE_SUBCLASS_ID: usize = 0x494E_4B45; // "INKE"
@@ -310,16 +323,62 @@ mod win_host {
         last_effective_visible: bool,
     }
 
+    #[derive(Default)]
+    struct PendingStartupCommands {
+        viewport: Option<(ViewportRect, bool)>,
+        occluded_rects: Option<Vec<UiRect>>,
+        document: Option<(u32, u32, bool)>,
+        appearance: Option<([f32; 4], bool)>,
+        display_config: Option<CompositorDisplayConfig>,
+        camera: Option<CameraState>,
+        cursor_config: Option<CursorConfig>,
+        cursor_shape: Option<Option<ink_engine::CursorShape>>,
+        brush_params: Option<BrushParams>,
+        full_brush: Option<NativeBrushConfig>,
+        mask_mode: Option<bool>,
+        pressure_curve: Option<GlobalPressureCurve>,
+        rulers: Option<(Option<StraightRulerConfig>, Option<PerspectiveRulerConfig>)>,
+        symmetry_ruler: Option<Option<SymmetryRulerConfig>>,
+        stabilizer_mode: Option<(StabilizerMode, f32)>,
+        cursor_pro_options: Option<CursorProConfig>,
+        policy: Option<InteractionPolicy>,
+        collab_points_enabled: Option<bool>,
+        brush_textures: Vec<(String, BrushTextureKind, bool, u32, u32, Vec<u8>)>,
+    }
+
     static RUNTIME: LazyLock<Mutex<Option<NativeEngineRuntime>>> =
         LazyLock::new(|| Mutex::new(None));
+    static PENDING_STARTUP: LazyLock<Mutex<PendingStartupCommands>> =
+        LazyLock::new(|| Mutex::new(PendingStartupCommands::default()));
+    /// Serializes every viewport application (IPC + startup replay) and counts IPC-driven ones,
+    /// so the replay of a viewport queued before init never overwrites a fresher IPC viewport.
+    static VIEWPORT_APPLY_LOCK: parking_lot::Mutex<()> = parking_lot::const_mutex(());
+    static VIEWPORT_APPLY_SEQ: AtomicU64 = AtomicU64::new(0);
     static ENGINE_ACTIVE: AtomicBool = AtomicBool::new(false);
     static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+    static PENDING_VRAM_BUDGET_BYTES: AtomicU64 = AtomicU64::new(0);
     static MAIN_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
     static WINDOW_MINIMIZED: AtomicBool = AtomicBool::new(false);
     static WINDOW_INACTIVE: AtomicBool = AtomicBool::new(false);
     static MOUSE_HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
     static MOUSE_HOOK_RUNNING: AtomicBool = AtomicBool::new(false);
     static MOUSE_STATE_RESET_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+    // Lock-free cached client area in physical screen coordinates + foreign always-on-top occluders
+    // refreshed off the WH_MOUSE_LL thread so `ll_mouse_proc` NEVER invokes synchronous
+    // cross-process `WindowFromPoint` (`WM_NCHITTEST`) on 1000–8000 Hz gaming mice.
+    static CLIENT_RECT_LEFT: AtomicI32 = AtomicI32::new(0);
+    static CLIENT_RECT_TOP: AtomicI32 = AtomicI32::new(0);
+    static CLIENT_RECT_RIGHT: AtomicI32 = AtomicI32::new(0);
+    static CLIENT_RECT_BOTTOM: AtomicI32 = AtomicI32::new(0);
+    static CLIENT_RECT_VALID: AtomicBool = AtomicBool::new(false);
+    /// Seqlock over the 4 `CLIENT_RECT_*` coordinates + `CLIENT_RECT_VALID` (odd = write in
+    /// progress) so the mouse hook never observes a torn rect mixing two window positions.
+    static CLIENT_RECT_SEQ: AtomicU32 = AtomicU32::new(0);
+    /// Serializes the (rare, off-hook) seqlock writers.
+    static CLIENT_RECT_WRITE_LOCK: parking_lot::Mutex<()> = parking_lot::const_mutex(());
+    static FOREIGN_OCCLUDERS: LazyLock<parking_lot::RwLock<Vec<(i32, i32, i32, i32)>>> =
+        LazyLock::new(|| parking_lot::RwLock::new(Vec::new()));
 
     const LIFECYCLE_BIT_MINIMIZED: u32 = 1 << 0;
     const LIFECYCLE_BIT_RESTORED: u32 = 1 << 1;
@@ -430,9 +489,9 @@ mod win_host {
                     rt.last_effective_visible = false;
                 }
             }
+            let _ = dcomp.stage_canvas_viewport(0, 0, 0, 0, false);
             engine.send_command(EngineCommand::ResetActiveInteractions);
             engine.send_command(EngineCommand::SetVisible(false));
-            let _ = dcomp.set_canvas_viewport(0, 0, 0, 0, false);
             tablet_input::notify_window_deactivated();
         } else if (bits & LIFECYCLE_BIT_RESTORED) != 0 {
             let hwnd_raw = LIFECYCLE_RESTORE_HWND.load(Ordering::Acquire);
@@ -456,12 +515,14 @@ mod win_host {
             engine.send_command(EngineCommand::SetViewport(clamped_vp));
             engine.send_command(EngineCommand::SetVisible(vis));
             engine.send_command(EngineCommand::NotifySurfaceInvalidated);
+            refresh_foreign_occluders(main_hwnd as HWND);
             tablet_input::notify_window_activated();
             focus_webview2_if_foreground(&main_window, main_hwnd);
             did_activate = true;
             did_surface_refresh = true;
         } else if (bits & LIFECYCLE_BIT_SURFACE_INVALIDATED) != 0 {
             dcomp.reassert_viewport();
+            refresh_foreign_occluders(main_hwnd as HWND);
             engine.send_command(EngineCommand::NotifySurfaceInvalidated);
             did_surface_refresh = true;
         }
@@ -471,6 +532,7 @@ mod win_host {
                 engine.send_command(EngineCommand::ResetActiveInteractions);
                 tablet_input::notify_window_deactivated();
             } else if (bits & LIFECYCLE_BIT_ACTIVATED) != 0 && !did_activate {
+                refresh_foreign_occluders(main_hwnd as HWND);
                 tablet_input::notify_window_activated();
                 focus_webview2_if_foreground(&main_window, main_hwnd);
             }
@@ -610,15 +672,182 @@ mod win_host {
         }
     }
 
+    /// Refreshes the cached physical screen-space client rect of `main_hwnd` using fast
+    /// non-messaging `GetClientRect` + `ClientToScreen`. Called on window move/size/DPI/viewport
+    /// updates — never inside `WH_MOUSE_LL`.
+    fn invalidate_cached_client_rect() {
+        let _w = CLIENT_RECT_WRITE_LOCK.lock();
+        CLIENT_RECT_SEQ.fetch_add(1, Ordering::AcqRel);
+        CLIENT_RECT_VALID.store(false, Ordering::Relaxed);
+        CLIENT_RECT_SEQ.fetch_add(1, Ordering::Release);
+    }
+
+    fn store_cached_client_rect(l: i32, t: i32, r: i32, b: i32) {
+        let _w = CLIENT_RECT_WRITE_LOCK.lock();
+        CLIENT_RECT_SEQ.fetch_add(1, Ordering::AcqRel);
+        CLIENT_RECT_LEFT.store(l, Ordering::Relaxed);
+        CLIENT_RECT_TOP.store(t, Ordering::Relaxed);
+        CLIENT_RECT_RIGHT.store(r, Ordering::Relaxed);
+        CLIENT_RECT_BOTTOM.store(b, Ordering::Relaxed);
+        CLIENT_RECT_VALID.store(r > l && b > t, Ordering::Relaxed);
+        CLIENT_RECT_SEQ.fetch_add(1, Ordering::Release);
+    }
+
+    /// Consistent snapshot of the cached client rect: `Some(Some(rect))` when valid,
+    /// `Some(None)` when known invalid, `None` when a writer kept it busy (caller fails closed).
     #[inline]
-    fn is_point_over_main_window(main_hwnd: HWND, screen_pt: POINT) -> bool {
+    fn load_cached_client_rect() -> Option<Option<(i32, i32, i32, i32)>> {
+        for _ in 0..8 {
+            let s1 = CLIENT_RECT_SEQ.load(Ordering::Acquire);
+            if s1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let valid = CLIENT_RECT_VALID.load(Ordering::Relaxed);
+            let rect = (
+                CLIENT_RECT_LEFT.load(Ordering::Relaxed),
+                CLIENT_RECT_TOP.load(Ordering::Relaxed),
+                CLIENT_RECT_RIGHT.load(Ordering::Relaxed),
+                CLIENT_RECT_BOTTOM.load(Ordering::Relaxed),
+            );
+            std::sync::atomic::fence(Ordering::Acquire);
+            if CLIENT_RECT_SEQ.load(Ordering::Relaxed) == s1 {
+                return Some(valid.then_some(rect));
+            }
+        }
+        None
+    }
+
+    fn refresh_cached_client_screen_rect(main_hwnd: HWND) {
+        if main_hwnd.is_null() {
+            invalidate_cached_client_rect();
+            return;
+        }
         unsafe {
-            let w = WindowFromPoint(screen_pt);
-            if w.is_null() {
+            if IsWindow(main_hwnd) == 0 || IsIconic(main_hwnd) != 0 {
+                invalidate_cached_client_rect();
+                return;
+            }
+            let mut rc: RECT = std::mem::zeroed();
+            if GetClientRect(main_hwnd, &mut rc) == 0 {
+                return;
+            }
+            let mut tl = POINT {
+                x: rc.left,
+                y: rc.top,
+            };
+            let mut br = POINT {
+                x: rc.right,
+                y: rc.bottom,
+            };
+            if ClientToScreen(main_hwnd, &mut tl) == 0 || ClientToScreen(main_hwnd, &mut br) == 0 {
+                return;
+            }
+            store_cached_client_rect(tl.x, tl.y, br.x, br.y);
+        }
+    }
+
+    /// True for windows DWM keeps "cloaked" (UWP apps on other virtual desktops, suspended
+    /// Store apps, shell placeholders): visible to `IsWindowVisible` yet never on screen.
+    fn is_window_cloaked(hwnd: HWND) -> bool {
+        use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+        let mut cloaked: u32 = 0;
+        let hr = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED as u32,
+                (&mut cloaked as *mut u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        };
+        hr >= 0 && cloaked != 0
+    }
+
+    /// Scans visible foreign `WS_EX_TOPMOST` windows strictly above `main_hwnd` in Z-order
+    /// off the mouse-hook thread (`event_thread` on activation/restore and periodic low-rate tick).
+    /// Uses pure kernel USER queries (`GetWindow` / `GetWindowRect` / `GetWindowLongW`) with
+    /// ZERO `WM_NCHITTEST` message sends.
+    fn refresh_foreign_occluders(main_hwnd: HWND) {
+        if main_hwnd.is_null() {
+            return;
+        }
+        refresh_cached_client_screen_rect(main_hwnd);
+        let Some(Some((cl, ct, cr, cb))) = load_cached_client_rect() else {
+            FOREIGN_OCCLUDERS.write().clear();
+            return;
+        };
+
+        // Win11 keeps hundreds of hidden / cloaked UWP & shell windows in the Z-order above an
+        // app, so a small step cap never reached the real topmost occluders (PiP, Task Manager).
+        // Invisible windows cost only a couple of message-free USER calls, so walk far enough to
+        // cover any realistic desktop; the expensive checks run only for visible topmost ones.
+        const MAX_ZORDER_STEPS: usize = 8192;
+        let mut next: Vec<(i32, i32, i32, i32)> = Vec::new();
+        unsafe {
+            let mut cur = GetWindow(main_hwnd, GW_HWNDPREV);
+            let mut steps = 0usize;
+            while !cur.is_null() && steps < MAX_ZORDER_STEPS {
+                steps += 1;
+                if cur != main_hwnd && IsWindowVisible(cur) != 0 && IsIconic(cur) == 0 {
+                    let ex = GetWindowLongW(cur, GWL_EXSTYLE) as u32;
+                    let is_topmost = (ex & WS_EX_TOPMOST) != 0;
+                    let is_clickthrough = (ex & WS_EX_TRANSPARENT) != 0;
+                    let is_shell_helper =
+                        (ex & WS_EX_LAYERED) != 0 && (ex & WS_EX_NOACTIVATE) != 0;
+                    if is_topmost
+                        && !is_clickthrough
+                        && !is_shell_helper
+                        && GetAncestor(cur, GA_ROOT) != main_hwnd
+                        && GetAncestor(cur, GA_ROOTOWNER) != main_hwnd
+                        && !is_window_cloaked(cur)
+                    {
+                        let mut wr: RECT = std::mem::zeroed();
+                        if GetWindowRect(cur, &mut wr) != 0
+                            && wr.right > wr.left
+                            && wr.bottom > wr.top
+                            && wr.right > cl
+                            && wr.left < cr
+                            && wr.bottom > ct
+                            && wr.top < cb
+                        {
+                            next.push((wr.left, wr.top, wr.right, wr.bottom));
+                            if next.len() >= 16 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                cur = GetWindow(cur, GW_HWNDPREV);
+            }
+        }
+        // Only take the write lock on an actual change: the mouse hook `try_read`s this list and
+        // fails closed while a writer holds it.
+        if *FOREIGN_OCCLUDERS.read() != next {
+            *FOREIGN_OCCLUDERS.write() = next;
+        }
+    }
+
+    /// Lock-free, zero-`WM_NCHITTEST` hit-check for `WH_MOUSE_LL`: verifies `screen_pt` lies
+    /// inside our cached screen client rect and outside any cached foreign topmost occluders.
+    #[inline]
+    fn is_point_over_main_window(_main_hwnd: HWND, screen_pt: POINT) -> bool {
+        // Fail CLOSED: an unknown / invalid client rect or a busy occluder list means we cannot
+        // prove the click is ours, so leave it to the OS (the WebView2 DOM path still sees it).
+        let Some(Some((l, t, r, b))) = load_cached_client_rect() else {
+            return false;
+        };
+        if screen_pt.x < l || screen_pt.x >= r || screen_pt.y < t || screen_pt.y >= b {
+            return false;
+        }
+        let Some(occluders) = FOREIGN_OCCLUDERS.try_read() else {
+            return false;
+        };
+        for &(ol, ot, or, ob) in occluders.iter() {
+            if screen_pt.x >= ol && screen_pt.x < or && screen_pt.y >= ot && screen_pt.y < ob {
                 return false;
             }
-            w == main_hwnd || GetAncestor(w, GA_ROOT) == main_hwnd
         }
+        true
     }
 
     #[inline]
@@ -664,6 +893,7 @@ mod win_host {
         if !ok {
             return (vp, vp.width_px > 0 && vp.height_px > 0);
         }
+        refresh_cached_client_screen_rect(main_hwnd);
         let client_w = (rc.right - rc.left).max(0);
         let client_h = (rc.bottom - rc.top).max(0);
         if client_w == 0 || client_h == 0 || vp.width_px == 0 || vp.height_px == 0 {
@@ -839,9 +1069,8 @@ mod win_host {
                             return false;
                         }
                         // Foreground already verified above when !has_active_capture.
-                        // Check lock-free `hit_test` BEFORE `WindowFromPoint` so startup/splash,
-                        // Home view, modals, and off-canvas hover NEVER invoke `WindowFromPoint`
-                        // inside `WH_MOUSE_LL` (avoids cross-thread stalls while UI thread is busy).
+                        // Check lock-free `hit_test` + cached screen rect & topmost occluders
+                        // (zero synchronous `WindowFromPoint` / `WM_NCHITTEST` inside WH_MOUSE_LL).
                         let over_unoccluded = hit_test.try_is_unoccluded_canvas_point(px, py)
                             && is_point_over_main_window(main_hwnd, ms.pt);
                         if over_unoccluded {
@@ -1246,7 +1475,11 @@ mod win_host {
         _dw_ref_data: usize,
     ) -> LRESULT {
         let _ = std::panic::catch_unwind(|| match msg {
+            WM_MOVE | WM_WINDOWPOSCHANGED => {
+                refresh_cached_client_screen_rect(hwnd);
+            }
             WM_SIZE => {
+                refresh_cached_client_screen_rect(hwnd);
                 let client_w = (lparam & 0xFFFF) as u32;
                 let client_h = ((lparam >> 16) & 0xFFFF) as u32;
                 let minimized =
@@ -1312,6 +1545,7 @@ mod win_host {
                 }
             }
             WM_DPICHANGED | WM_DISPLAYCHANGE | WM_DWMCOMPOSITIONCHANGED_MSG => {
+                refresh_cached_client_screen_rect(hwnd);
                 tablet_input::notify_display_metrics_changed();
                 enqueue_lifecycle_signal(LIFECYCLE_BIT_SURFACE_INVALIDATED, None);
             }
@@ -1321,6 +1555,7 @@ mod win_host {
                 }
             }
             WM_NCDESTROY => {
+                invalidate_cached_client_rect();
                 RemoveWindowSubclass(hwnd, Some(lifecycle_subclass_proc), uid_subclass);
                 let _ = MAIN_HWND_RAW.compare_exchange(
                     hwnd as isize,
@@ -1339,6 +1574,7 @@ mod win_host {
         app_handle: tauri::AppHandle,
         main_window: &tauri::WebviewWindow,
         gpu_preferences: GpuInitPreferences,
+        initial_vram_budget_bytes: u64,
         on_complete: F,
     ) -> Result<(), String>
     where
@@ -1368,6 +1604,7 @@ mod win_host {
         };
         let main_hwnd_raw = hwnd.0 as isize;
         MAIN_HWND_RAW.store(main_hwnd_raw, Ordering::SeqCst);
+        refresh_cached_client_screen_rect(main_hwnd_raw as HWND);
 
         let dcomp = match DCompHost::new(main_hwnd_raw) {
             Ok(d) => {
@@ -1455,6 +1692,14 @@ mod win_host {
         LIFECYCLE_RESTORE_HWND.store(0, Ordering::SeqCst);
         *LIFECYCLE_NOTIFY_TX.write() = Some(lifecycle_tx);
 
+        // DirectComposition recovery must create / move its fallback child HWND on the UI thread.
+        {
+            let ui_window = main_window.clone();
+            crate::dcomp_host::set_ui_thread_dispatcher(Box::new(move |job| {
+                ui_window.run_on_main_thread(job).is_ok()
+            }));
+        }
+
         let subclass_hwnd = main_hwnd_raw;
         let _ = main_window.run_on_main_thread(move || unsafe {
             let _ = SetWindowSubclass(
@@ -1474,16 +1719,34 @@ mod win_host {
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 let dcomp_commit = Arc::clone(&dcomp);
+                let dcomp_recover = Arc::clone(&dcomp);
                 let target = unsafe {
-                    SurfaceTarget::from_composition_visual(
+                    SurfaceTarget::from_composition_visual_with_recovery(
                         visual_raw as *mut std::ffi::c_void,
-                        Arc::new(move || {
-                            dcomp_commit.commit();
+                        Arc::new(move || dcomp_commit.commit()),
+                        Arc::new(move || match dcomp_recover.recreate_if_device_lost() {
+                            Ok(ptr) => Some(ptr as usize),
+                            Err(err) => {
+                                log_engine_line(&format!(
+                                    "DirectComposition recovery failed: {err}"
+                                ));
+                                None
+                            }
                         }),
                     )
                 };
 
+                let pending_vram = PENDING_VRAM_BUDGET_BYTES.load(Ordering::Acquire);
+                let effective_vram = if pending_vram != 0 {
+                    pending_vram
+                } else {
+                    initial_vram_budget_bytes
+                }
+                .clamp(64 * 1024 * 1024, 8192 * 1024 * 1024);
+                let mut memory_budget = ink_engine::memory::MemoryBudgetConfig::default();
+                memory_budget.vram_budget_bytes = effective_vram;
                 let engine_cfg = EngineConfig {
+                    memory_budget,
                     scratch_backend: Some(Arc::new(crate::native_docs::TauriScratchDiskBackend)),
                     gpu_preferences,
                     ..EngineConfig::default()
@@ -1547,16 +1810,27 @@ mod win_host {
                 // Bridge throttled & lossless EngineEvents back to React AND drain lifecycle signals
                 let event_rx = engine.events().clone();
                 let mode_for_events = composition_mode.clone();
+                let main_hwnd_for_events = main_hwnd_raw;
                 let event_thread = std::thread::Builder::new()
                     .name("inkstudio-engine-events".to_string())
                     .spawn(move || {
                         let mut logged_first_present = false;
+                        let occluder_tick =
+                            crossbeam_channel::tick(std::time::Duration::from_millis(200));
                         loop {
                             // Always drain any pending lock-free lifecycle bits promptly
                             if LIFECYCLE_PENDING_BITS.load(Ordering::Acquire) != 0 {
                                 drain_pending_lifecycle_signals();
                             }
                             crossbeam_channel::select! {
+                                recv(occluder_tick) -> _ => {
+                                    if ENGINE_ACTIVE.load(Ordering::Relaxed)
+                                        && !WINDOW_MINIMIZED.load(Ordering::Relaxed)
+                                        && !WINDOW_INACTIVE.load(Ordering::Relaxed)
+                                    {
+                                        refresh_foreign_occluders(main_hwnd_for_events as HWND);
+                                    }
+                                }
                                 recv(lifecycle_rx) -> msg => {
                                     if msg.is_ok() {
                                         while lifecycle_rx.try_recv().is_ok() {}
@@ -1691,6 +1965,14 @@ mod win_host {
                                             ));
                                             let _ = app_handle.emit(EVENT_DEVICE_RECOVERED, ());
                                         }
+                                        EngineEvent::BrushTexturesEvicted(hashes) => {
+                                            if !hashes.is_empty() {
+                                                let _ = app_handle.emit(
+                                                    EVENT_BRUSH_TEXTURES_EVICTED,
+                                                    hashes,
+                                                );
+                                            }
+                                        }
                                         EngineEvent::EngineCrashed { message } => {
                                             mark_engine_crashed(&app_handle, &message);
                                         }
@@ -1701,10 +1983,11 @@ mod win_host {
                     })
                     .ok();
 
-                if let Ok(mut guard) = RUNTIME.lock() {
+                let engine_arc = Arc::new(engine);
+                let pending_startup = if let Ok(mut guard) = RUNTIME.lock() {
                     *guard = Some(NativeEngineRuntime {
                         dcomp,
-                        engine: Arc::new(engine),
+                        engine: Arc::clone(&engine_arc),
                         main_window: main_window_bg.clone(),
                         main_hwnd: main_hwnd_raw,
                         composition_mode,
@@ -1715,7 +1998,108 @@ mod win_host {
                         last_effective_viewport: ViewportRect::default(),
                         last_effective_visible: false,
                     });
+                    // Apply any `set_vram_budget` call that raced while DX12 initialization was
+                    // in flight so startup memory budget updates are never silently dropped.
+                    let latest_pending_vram = PENDING_VRAM_BUDGET_BYTES.load(Ordering::Acquire);
+                    if latest_pending_vram != 0 && latest_pending_vram != effective_vram {
+                        engine_arc.send_command(EngineCommand::SetVramBudget(latest_pending_vram));
+                    }
+                    // Drain all commands queued while RUNTIME was None and send them WHILE STILL
+                    // HOLDING `RUNTIME` (strict lock order: RUNTIME -> PENDING_STARTUP). IPC calls
+                    // that arrive after the install block on RUNTIME until this replay is queued, so
+                    // a stale startup value can never overwrite a fresher one. The command channel
+                    // is unbounded, so nothing here can block.
+                    let pending = PENDING_STARTUP.lock().ok().map(|mut p| std::mem::take(&mut *p));
+                    let pending_viewport = pending.as_ref().and_then(|p| p.viewport);
+                    if let Some(pending) = pending {
+                        if let Some((w, h, cb)) = pending.document {
+                            engine_arc.send_command(EngineCommand::SetDocumentSize {
+                                width: w,
+                                height: h,
+                                show_checkerboard: cb,
+                            });
+                        }
+                        if let Some((matte, cb)) = pending.appearance {
+                            engine_arc.send_command(EngineCommand::SetMatteColor(matte));
+                            engine_arc.send_command(EngineCommand::SetShowCheckerboard(cb));
+                        }
+                        if let Some(cfg) = pending.display_config {
+                            engine_arc.send_command(EngineCommand::SetDisplayConfig(cfg));
+                        }
+                        if let Some(cam) = pending.camera {
+                            engine_arc.send_command(EngineCommand::SetCamera(cam));
+                        }
+                        if let Some(rects) = pending.occluded_rects {
+                            engine_arc.send_command(EngineCommand::SetOccludedRects(rects));
+                        }
+                        if let Some(cursor) = pending.cursor_config {
+                            engine_arc.send_command(EngineCommand::SetCursorConfig(cursor));
+                        }
+                        if let Some(shape) = pending.cursor_shape {
+                            engine_arc
+                                .send_command(EngineCommand::SetCursorShape(shape.map(Box::new)));
+                        }
+                        if let Some(params) = pending.brush_params {
+                            engine_arc.send_command(EngineCommand::SetBrushParams(params));
+                        }
+                        if let Some(full) = pending.full_brush {
+                            engine_arc
+                                .send_command(EngineCommand::SetFullBrushConfig(Box::new(full)));
+                        }
+                        if let Some(mask_mode) = pending.mask_mode {
+                            engine_arc.send_command(EngineCommand::SetMaskMode(mask_mode));
+                        }
+                        if let Some(curve) = pending.pressure_curve {
+                            engine_arc.send_command(EngineCommand::SetGlobalPressureCurve(curve));
+                        }
+                        if let Some((straight, perspective)) = pending.rulers {
+                            engine_arc.send_command(EngineCommand::SetRulers {
+                                straight,
+                                perspective,
+                            });
+                        }
+                        if let Some(sym) = pending.symmetry_ruler {
+                            engine_arc.send_command(EngineCommand::SetSymmetryRuler(sym));
+                        }
+                        if let Some((mode, radius)) = pending.stabilizer_mode {
+                            engine_arc.send_command(EngineCommand::SetStabilizerMode {
+                                mode,
+                                pull_string_radius_px: radius,
+                            });
+                        }
+                        if let Some(opts) = pending.cursor_pro_options {
+                            engine_arc.send_command(EngineCommand::SetCursorProOptions(opts.into()));
+                        }
+                        if let Some(policy) = pending.policy {
+                            engine_arc.send_command(EngineCommand::SetInteractionPolicy(policy));
+                        }
+                        if let Some(enabled) = pending.collab_points_enabled {
+                            engine_arc.send_command(EngineCommand::SetCollabPointsEnabled(enabled));
+                        }
+                        for (hash, kind, is_png, width, height, data) in pending.brush_textures {
+                            engine_arc.send_command(EngineCommand::UploadBrushTexture {
+                                hash,
+                                kind,
+                                is_png,
+                                width,
+                                height,
+                                data,
+                            });
+                        }
+                    }
+                    pending_viewport.map(|vp| (vp, VIEWPORT_APPLY_SEQ.load(Ordering::Acquire)))
+                } else {
+                    None
+                };
+                if let Some(((vp, vis), seq_at_install)) = pending_startup {
+                    // The viewport replay needs RUNTIME itself: apply it only if no fresh
+                    // `set_viewport` ran since the install (checked under VIEWPORT_APPLY_LOCK).
+                    let _apply = VIEWPORT_APPLY_LOCK.lock();
+                    if VIEWPORT_APPLY_SEQ.load(Ordering::Acquire) == seq_at_install {
+                        let _ = set_viewport_serialized(vp, vis);
+                    }
                 }
+                refresh_foreign_occluders(main_hwnd_raw as HWND);
                 ENGINE_ACTIVE.store(true, Ordering::SeqCst);
                 log_engine_line("Native engine active — signaling splash ready");
                 mark_init_finished();
@@ -1739,6 +2123,12 @@ mod win_host {
     pub fn shutdown() {
         SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
         ENGINE_ACTIVE.store(false, Ordering::SeqCst);
+        PENDING_VRAM_BUDGET_BYTES.store(0, Ordering::Release);
+        invalidate_cached_client_rect();
+        FOREIGN_OCCLUDERS.write().clear();
+        if let Ok(mut pending) = PENDING_STARTUP.lock() {
+            *pending = PendingStartupCommands::default();
+        }
         mark_init_finished();
         *STROKE_ACTIVE_FLAG.write() = None;
         crate::native_docs::detach_engine_documents();
@@ -1828,15 +2218,27 @@ mod win_host {
     }
 
     pub fn set_viewport(viewport: ViewportRect, visible: bool) -> Result<(), String> {
+        let _apply = VIEWPORT_APPLY_LOCK.lock();
+        set_viewport_serialized(viewport, visible)
+    }
+
+    /// `set_viewport` body; callers must hold `VIEWPORT_APPLY_LOCK`.
+    fn set_viewport_serialized(viewport: ViewportRect, visible: bool) -> Result<(), String> {
         let (main_hwnd, dcomp, engine, prev_effective_vp, prev_effective_visible) = {
             let mut guard = RUNTIME
                 .lock()
                 .map_err(|_| "Native engine runtime lock poisoned".to_string())?;
             let Some(rt) = guard.as_mut() else {
+                if let Ok(mut pending) = PENDING_STARTUP.lock() {
+                    pending.viewport = Some((viewport, visible));
+                }
                 return Ok(());
             };
             rt.last_viewport = viewport;
             rt.ui_visible = visible;
+            // Bumped under RUNTIME, i.e. strictly ordered against the install's snapshot of
+            // `PENDING_STARTUP`: a startup replay sampled before this point is now stale.
+            VIEWPORT_APPLY_SEQ.fetch_add(1, Ordering::AcqRel);
             (
                 rt.main_hwnd,
                 Arc::clone(&rt.dcomp),
@@ -1962,6 +2364,8 @@ mod win_host {
                 // `EngineHandle::send_command` updates `SharedHitTest` once with zero Vec clone.
                 rt.engine
                     .send_command(EngineCommand::SetOccludedRects(rects));
+            } else if let Ok(mut pending) = PENDING_STARTUP.lock() {
+                pending.occluded_rects = Some(rects);
             }
         }
     }
@@ -1974,6 +2378,8 @@ mod win_host {
                     height,
                     show_checkerboard,
                 });
+            } else if let Ok(mut pending) = PENDING_STARTUP.lock() {
+                pending.document = Some((width, height, show_checkerboard));
             }
         }
     }
@@ -1985,6 +2391,8 @@ mod win_host {
                     .send_command(EngineCommand::SetMatteColor(matte_rgba));
                 rt.engine
                     .send_command(EngineCommand::SetShowCheckerboard(show_checkerboard));
+            } else if let Ok(mut pending) = PENDING_STARTUP.lock() {
+                pending.appearance = Some((matte_rgba, show_checkerboard));
             }
         }
     }
@@ -1994,6 +2402,8 @@ mod win_host {
             if let Some(rt) = guard.as_ref() {
                 rt.engine
                     .send_command(EngineCommand::SetDisplayConfig(config));
+            } else if let Ok(mut pending) = PENDING_STARTUP.lock() {
+                pending.display_config = Some(config);
             }
         }
     }
@@ -2003,6 +2413,15 @@ mod win_host {
             if let Some(rt) = guard.as_ref() {
                 rt.engine
                     .send_command(EngineCommand::InvalidateCompositorCache);
+            }
+        }
+    }
+
+    pub fn invalidate_document(doc_id: String) {
+        if let Ok(guard) = RUNTIME.lock() {
+            if let Some(rt) = guard.as_ref() {
+                rt.engine
+                    .send_command(EngineCommand::InvalidateDocument(doc_id));
             }
         }
     }
@@ -2062,6 +2481,8 @@ mod win_host {
         if let Ok(guard) = RUNTIME.lock() {
             if let Some(rt) = guard.as_ref() {
                 rt.engine.send_command(EngineCommand::SetCamera(camera));
+            } else if let Ok(mut pending) = PENDING_STARTUP.lock() {
+                pending.camera = Some(camera);
             }
         }
     }
@@ -2071,6 +2492,8 @@ mod win_host {
             if let Some(rt) = guard.as_ref() {
                 rt.engine
                     .send_command(EngineCommand::SetCursorConfig(config));
+            } else if let Ok(mut pending) = PENDING_STARTUP.lock() {
+                pending.cursor_config = Some(config);
             }
         }
     }
@@ -2080,6 +2503,8 @@ mod win_host {
             if let Some(rt) = guard.as_ref() {
                 rt.engine
                     .send_command(EngineCommand::SetCursorShape(shape.map(Box::new)));
+            } else if let Ok(mut pending) = PENDING_STARTUP.lock() {
+                pending.cursor_shape = Some(shape);
             }
         }
     }
@@ -2089,6 +2514,8 @@ mod win_host {
             if let Some(rt) = guard.as_ref() {
                 rt.engine
                     .send_command(EngineCommand::SetBrushParams(params));
+            } else if let Ok(mut pending) = PENDING_STARTUP.lock() {
+                pending.brush_params = Some(params);
             }
         }
     }
@@ -2098,6 +2525,8 @@ mod win_host {
             if let Some(rt) = guard.as_ref() {
                 rt.engine
                     .send_command(EngineCommand::SetFullBrushConfig(Box::new(config)));
+            } else if let Ok(mut pending) = PENDING_STARTUP.lock() {
+                pending.full_brush = Some(config);
             }
         }
     }
@@ -2115,6 +2544,8 @@ mod win_host {
         if let Ok(guard) = RUNTIME.lock() {
             if let Some(rt) = guard.as_ref() {
                 rt.engine.send_command(EngineCommand::SetMaskMode(enabled));
+            } else if let Ok(mut pending) = PENDING_STARTUP.lock() {
+                pending.mask_mode = Some(enabled);
             }
         }
     }
@@ -2176,6 +2607,8 @@ mod win_host {
             if let Some(rt) = guard.as_ref() {
                 rt.engine
                     .send_command(EngineCommand::SetGlobalPressureCurve(curve));
+            } else if let Ok(mut pending) = PENDING_STARTUP.lock() {
+                pending.pressure_curve = Some(curve);
             }
         }
     }
@@ -2190,6 +2623,8 @@ mod win_host {
                     straight,
                     perspective,
                 });
+            } else if let Ok(mut pending) = PENDING_STARTUP.lock() {
+                pending.rulers = Some((straight, perspective));
             }
         }
     }
@@ -2199,6 +2634,8 @@ mod win_host {
             if let Some(rt) = guard.as_ref() {
                 rt.engine
                     .send_command(EngineCommand::SetSymmetryRuler(config));
+            } else if let Ok(mut pending) = PENDING_STARTUP.lock() {
+                pending.symmetry_ruler = Some(config);
             }
         }
     }
@@ -2210,6 +2647,8 @@ mod win_host {
                     mode,
                     pull_string_radius_px,
                 });
+            } else if let Ok(mut pending) = PENDING_STARTUP.lock() {
+                pending.stabilizer_mode = Some((mode, pull_string_radius_px));
             }
         }
     }
@@ -2219,6 +2658,8 @@ mod win_host {
             if let Some(rt) = guard.as_ref() {
                 rt.engine
                     .send_command(EngineCommand::SetCursorProOptions(options.into()));
+            } else if let Ok(mut pending) = PENDING_STARTUP.lock() {
+                pending.cursor_pro_options = Some(options);
             }
         }
     }
@@ -2241,6 +2682,12 @@ mod win_host {
                     height,
                     data,
                 });
+            } else if let Ok(mut pending) = PENDING_STARTUP.lock() {
+                if pending.brush_textures.len() < 64 {
+                    pending
+                        .brush_textures
+                        .push((hash, kind, is_png, width, height, data));
+                }
             }
         }
     }
@@ -2251,6 +2698,8 @@ mod win_host {
                 // `EngineHandle::send_command` updates `SharedHitTest` once synchronously.
                 rt.engine
                     .send_command(EngineCommand::SetInteractionPolicy(policy));
+            } else if let Ok(mut pending) = PENDING_STARTUP.lock() {
+                pending.policy = Some(policy);
             }
         }
     }
@@ -2260,6 +2709,8 @@ mod win_host {
             if let Some(rt) = guard.as_ref() {
                 rt.engine
                     .send_command(EngineCommand::SetCollabPointsEnabled(enabled));
+            } else if let Ok(mut pending) = PENDING_STARTUP.lock() {
+                pending.collab_points_enabled = Some(enabled);
             }
         }
     }
@@ -2283,6 +2734,7 @@ mod win_host {
     }
 
     pub fn set_vram_budget(budget_bytes: u64) {
+        PENDING_VRAM_BUDGET_BYTES.store(budget_bytes, Ordering::Release);
         if let Ok(guard) = RUNTIME.lock() {
             if let Some(rt) = guard.as_ref() {
                 rt.engine
@@ -2581,6 +3033,7 @@ mod win_host {
         _app_handle: tauri::AppHandle,
         _main_window: &tauri::WebviewWindow,
         _gpu_preferences: GpuInitPreferences,
+        _initial_vram_budget_bytes: u64,
         on_complete: F,
     ) -> Result<(), String>
     where
@@ -2608,6 +3061,7 @@ mod win_host {
     pub fn set_appearance(_matte_rgba: [f32; 4], _show_checkerboard: bool) {}
     pub fn set_display_config(_config: CompositorDisplayConfig) {}
     pub fn invalidate_compositor_cache() {}
+    pub fn invalidate_document(_doc_id: String) {}
     pub fn render_document_flattened(
         _doc_id: Option<String>,
         _options: FlattenOptions,
@@ -2736,7 +3190,7 @@ mod win_host {
 pub use win_host::{
     barrier_flush_active_stroke, clean_dirty_brush, clear_canvas, clear_tool_preview,
     flush_gpu_pool, get_diagnostics, gpu_pool_stats, init_for_main_window,
-    invalidate_compositor_cache, is_active, is_stroke_active, liquify_begin, liquify_cancel,
+    invalidate_compositor_cache, invalidate_document, is_active, is_stroke_active, liquify_begin, liquify_cancel,
     liquify_commit, liquify_step, notify_window_activated, notify_window_shown,
     remote_notify_tile_delta,
     remote_peer_dispose,

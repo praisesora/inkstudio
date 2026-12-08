@@ -30,6 +30,7 @@ import {
   PeerRoleUpdateMessage,
   PeerUnbanMessage,
   TileResyncRequestMessage,
+  MaskCompactRequestMessage,
   TileStreamMessage,
   SelectiveUndoMessage,
   WireLayerItem,
@@ -2004,6 +2005,21 @@ export function useMultiplayer({
               });
             }
           }
+          break;
+        }
+
+        case 'MASK_COMPACT_REQUEST': {
+          // The relay's per-layer mask history overflowed on our delta: resend the whole mask
+          // as one full-replace packet so the server store (and late joiners) converge again.
+          const compactMsg = msg as MaskCompactRequestMessage;
+          if (compactMsg.senderId !== undefined || compactMsg.seq !== undefined) break;
+          // `sendNativeLayerMask` itself refuses when this peer may not mutate (viewer).
+          if (!compactMsg.layerId) break;
+          // Only answer for a layer that really has a mask: for a mask-less layer the native
+          // encoder would produce a full-canvas opaque mask and peers would create a fake one.
+          const compactLayer = layersRef.current.find((l) => l.id === compactMsg.layerId);
+          if (!compactLayer || !(compactLayer.hasMask || compactLayer.maskCanvas)) break;
+          multiplayerService.sendNativeLayerMask(compactMsg.layerId);
           break;
         }
 

@@ -1116,6 +1116,36 @@ impl GpuTransformEngine {
         self.active
     }
 
+    #[inline]
+    pub fn doc_id(&self) -> &str {
+        &self.doc_id
+    }
+
+    /// Releases lazily-compiled Transform GPU buffers & pipeline when no session is active.
+    pub fn release_gpu_if_idle(&mut self) {
+        if !self.active && self.layers.is_empty() {
+            self.gpu = None;
+            self.cached_gpu_verts.clear();
+            self.cached_gpu_verts.shrink_to_fit();
+        }
+    }
+
+    /// Estimated VRAM bytes currently occupied by active transform layer textures and buffers.
+    pub fn allocated_vram_bytes(&self) -> u64 {
+        let mut bytes = 0u64;
+        if let Some(ref gpu) = self.gpu {
+            bytes = bytes
+                .saturating_add((gpu.uniform_cap_slots as u64) * (gpu.uniform_slot_align as u64))
+                .saturating_add((gpu.vert_cap * std::mem::size_of::<TransformVertex>()) as u64);
+        }
+        let tex_w = self.source_bounds.width.max(1) as u64;
+        let tex_h = self.source_bounds.height.max(1) as u64;
+        for _ in &self.layers {
+            bytes = bytes.saturating_add(tex_w.saturating_mul(tex_h).saturating_mul(4));
+        }
+        bytes
+    }
+
     /// Set of layer IDs currently hidden from the base compositor because their transformed
     /// pixels are rendered live by `GpuTransformEngine`!
     pub fn hidden_layer_ids(&self) -> HashSet<String> {
@@ -2046,8 +2076,10 @@ impl GpuTransformEngine {
             }
         }
         self.active = false;
+        self.doc_id.clear();
         self.layers.clear();
         self.cached_gpu_verts.clear();
+        self.gpu = None;
     }
 
     pub fn snapshot(&self) -> TransformSessionSnapshot {

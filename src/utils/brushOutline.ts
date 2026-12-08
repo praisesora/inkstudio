@@ -119,15 +119,16 @@ function rasterizeTipMask(image: HTMLImageElement, maxGrid: number): TipMask | n
   const canvas = sharedOutlineCanvas;
   const ctx = sharedOutlineCtx;
   if (!ctx) return null;
-  if (canvas.width !== gridW || canvas.height !== gridH) {
+  let data: Uint8ClampedArray;
+  try {
     canvas.width = gridW;
     canvas.height = gridH;
-  } else {
-    ctx.clearRect(0, 0, gridW, gridH);
+    ctx.drawImage(image, 0, 0, gridW, gridH);
+    data = ctx.getImageData(0, 0, gridW, gridH).data;
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
   }
-
-  ctx.drawImage(image, 0, 0, gridW, gridH);
-  const data = ctx.getImageData(0, 0, gridW, gridH).data;
 
   let hasAlpha = false;
   let maxAlpha = 0;
@@ -274,13 +275,25 @@ const cursorShapeCache = new Map<string, TipCursorShape | null>();
 const CURSOR_SHAPE_GRID = 128;
 const CURSOR_SHAPE_PAD = 6;
 
+function buildCompactImageCacheKey(image: HTMLImageElement, w: number, h: number): string {
+  const src = image.src;
+  if (!src) return `${w}x${h}`;
+  // Avoid retaining 100 KB–2 MB raw base64 data URLs as Map keys across 120 cache slots.
+  return `${hashString(src)}:${src.length}:${w}x${h}`;
+}
+
 export function getBrushTipCursorShape(image: HTMLImageElement): TipCursorShape | null {
   if (!image || !image.complete) return null;
   const w = image.naturalWidth || image.width;
   const h = image.naturalHeight || image.height;
   if (w <= 0 || h <= 0) return null;
-  const cacheKey = image.src || `${w}x${h}`;
-  if (cursorShapeCache.has(cacheKey)) return cursorShapeCache.get(cacheKey)!;
+  const cacheKey = buildCompactImageCacheKey(image, w, h);
+  if (cursorShapeCache.has(cacheKey)) {
+    const hit = cursorShapeCache.get(cacheKey)!;
+    cursorShapeCache.delete(cacheKey);
+    cursorShapeCache.set(cacheKey, hit);
+    return hit;
+  }
 
   const tip = rasterizeTipMask(image, CURSOR_SHAPE_GRID);
   let shape: TipCursorShape | null = null;
@@ -346,9 +359,12 @@ export function getBrushTipOutline(image: HTMLImageElement): TipOutline | null {
   const h = image.naturalHeight || image.height;
   if (w <= 0 || h <= 0) return null;
 
-  const cacheKey = image.src || `${w}x${h}`;
+  const cacheKey = buildCompactImageCacheKey(image, w, h);
   if (outlineCache.has(cacheKey)) {
-    return outlineCache.get(cacheKey)!;
+    const hit = outlineCache.get(cacheKey)!;
+    outlineCache.delete(cacheKey);
+    outlineCache.set(cacheKey, hit);
+    return hit;
   }
 
   // Downsample to max 160px grid via shared rasterizeTipMask helper

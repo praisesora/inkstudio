@@ -1088,7 +1088,7 @@ export async function exportAnimationToPngZip(
     files[`frame_${pad}.png`] = pngBytes;
   }
 
-  const zipped = zipSync(files, { level: 6 });
+  const zipped = zipSync(files, { level: 0 });
   return new Blob([zipped as BlobPart], { type: 'application/zip' });
 }
 
@@ -1115,6 +1115,8 @@ export async function exportAnimationToVideo(
   canvas.height = targetH;
   const ctx = canvas.getContext('2d');
   if (!ctx) {
+    canvas.width = 0;
+    canvas.height = 0;
     throw new Error('Failed to create 2D context for animation video export.');
   }
   const stream = canvas.captureStream(safeFps);
@@ -1141,7 +1143,12 @@ export async function exportAnimationToVideo(
 
   return new Promise<Blob>((resolve, reject) => {
     let settled = false;
+    let frameTimer: ReturnType<typeof setTimeout> | null = null;
     const cleanupResources = () => {
+      if (frameTimer !== null) {
+        clearTimeout(frameTimer);
+        frameTimer = null;
+      }
       stream.getTracks().forEach((t) => {
         try {
           t.stop();
@@ -1172,6 +1179,8 @@ export async function exportAnimationToVideo(
 
     let frame = 0;
     const renderNext = async () => {
+      frameTimer = null;
+      if (settled) return;
       try {
         if (frame >= safeTotalFrames) {
           if (recorder.state !== 'inactive') {
@@ -1185,6 +1194,7 @@ export async function exportAnimationToVideo(
           maxDim,
           celVisibilityOverrides: buildCelVisibilityOverrides(timeline, frame),
         });
+        if (settled) return;
         ctx.clearRect(0, 0, canvas.width, canvas.height);
         if (flat) {
           if (canvas.width !== flat.width) canvas.width = flat.width;
@@ -1193,7 +1203,9 @@ export async function exportAnimationToVideo(
         }
 
         frame++;
-        setTimeout(() => void renderNext(), delayMs);
+        if (!settled) {
+          frameTimer = setTimeout(() => void renderNext(), delayMs);
+        }
       } catch (err) {
         try {
           if (recorder.state !== 'inactive') {
@@ -1215,7 +1227,9 @@ export async function exportAnimationToVideo(
 }
 
 /**
- * Zero-canvas Animated GIF89a Encoder consuming downscaled RGBA8 frames straight from Rust DX12.
+ * Streaming zero-canvas Animated GIF89a Encoder consuming one downscaled RGBA8 frame at a time
+ * from Rust DX12 and emitting compact `Uint8Array` chunks directly (eliminating multi-GB V8 OOM
+ * from buffering all RGBA frames + boxed `number[]` output).
  */
 export async function exportAnimationToGif(
   timeline: AnimationTimeline,
@@ -1225,12 +1239,48 @@ export async function exportAnimationToGif(
   docId?: string | null
 ): Promise<Blob> {
   const { fps, totalFrames } = timeline;
-  const maxDim = Math.min(1280, Math.max(dimensions.width, dimensions.height));
-  const delayCentisecs = Math.max(2, Math.round(100 / fps));
+  const safeFps = Math.max(1, Number.isFinite(fps) ? fps : 12);
+  const safeTotalFrames = Math.max(0, Number.isFinite(totalFrames) ? Math.floor(totalFrames) : 0);
+  const maxDim = Math.min(1280, Math.max(1, dimensions.width, dimensions.height));
+  const delayCentisecs = Math.max(2, Math.round(100 / safeFps));
 
-  const renderedFrames: Array<{ width: number; height: number; rgba: Uint8ClampedArray }> = [];
-  for (let f = 0; f < totalFrames; f++) {
-    onProgress?.(f + 1, totalFrames);
+  const gifChunks: Uint8Array[] = [];
+  let headerWritten = false;
+  let canvasWidth = Math.min(1280, Math.max(1, dimensions.width));
+  let canvasHeight = Math.max(
+    1,
+    Math.round((canvasWidth / Math.max(1, dimensions.width)) * dimensions.height)
+  );
+
+  const writeHeader = (w: number, h: number) => {
+    const hdr = new Uint8Array(13 + 19);
+    // GIF89a + Logical Screen Descriptor
+    hdr[0] = 0x47; hdr[1] = 0x49; hdr[2] = 0x46; hdr[3] = 0x38; hdr[4] = 0x39; hdr[5] = 0x61;
+    hdr[6] = w & 0xff; hdr[7] = (w >> 8) & 0xff;
+    hdr[8] = h & 0xff; hdr[9] = (h >> 8) & 0xff;
+    hdr[10] = 0x70; hdr[11] = 0x00; hdr[12] = 0x00;
+    // NETSCAPE2.0 loop extension
+    hdr[13] = 0x21; hdr[14] = 0xff; hdr[15] = 0x0b;
+    hdr[16] = 0x4e; hdr[17] = 0x45; hdr[18] = 0x54; hdr[19] = 0x53; hdr[20] = 0x43;
+    hdr[21] = 0x41; hdr[22] = 0x50; hdr[23] = 0x45; hdr[24] = 0x32; hdr[25] = 0x2e; hdr[26] = 0x30;
+    hdr[27] = 0x03; hdr[28] = 0x01;
+    const loopCount = timeline.loop === false ? 1 : 0;
+    hdr[29] = loopCount & 0xff; hdr[30] = (loopCount >> 8) & 0xff;
+    hdr[31] = 0x00;
+    gifChunks.push(hdr);
+    headerWritten = true;
+  };
+
+  // Reusable per-frame scratch buffers to minimize GC churn across 240+ frames
+  let indexedPixels = new Uint8Array(0);
+  const paletteRgb = new Uint8Array(127 * 3);
+  const colorMap = new Map<number, number>();
+  const minCodeSize = 7;
+  const clearCode = 1 << minCodeSize;
+  const eoiCode = clearCode + 1;
+
+  for (let f = 0; f < safeTotalFrames; f++) {
+    onProgress?.(f + 1, safeTotalFrames);
     const flat = await flattenNativeDocument(docId ?? null, {
       maxDim,
       celVisibilityOverrides: buildCelVisibilityOverrides(timeline, f),
@@ -1238,45 +1288,44 @@ export async function exportAnimationToGif(
     if (!flat) {
       throw new Error('Native GIF export requires the Windows desktop Rust engine.');
     }
-    renderedFrames.push(flat);
-  }
 
-  const width = renderedFrames[0]?.width ?? Math.min(1280, dimensions.width);
-  const height = renderedFrames[0]?.height ?? Math.round((width / Math.max(1, dimensions.width)) * dimensions.height);
-  const buffer: number[] = [];
+    if (!headerWritten) {
+      canvasWidth = Math.max(1, flat.width);
+      canvasHeight = Math.max(1, flat.height);
+      writeHeader(canvasWidth, canvasHeight);
+    }
 
-  for (const c of 'GIF89a') buffer.push(c.charCodeAt(0));
-  buffer.push(width & 0xff, (width >> 8) & 0xff);
-  buffer.push(height & 0xff, (height >> 8) & 0xff);
-  buffer.push(0x70, 0x00, 0x00);
+    const fw = Math.max(1, flat.width);
+    const fh = Math.max(1, flat.height);
+    const pixelCount = fw * fh;
+    if (indexedPixels.length !== pixelCount) {
+      indexedPixels = new Uint8Array(pixelCount);
+    }
+    paletteRgb.fill(0);
+    colorMap.clear();
+    let paletteLen = 0;
 
-  buffer.push(0x21, 0xff, 0x0b);
-  for (const c of 'NETSCAPE2.0') buffer.push(c.charCodeAt(0));
-  buffer.push(0x03, 0x01, 0x00, 0x00, 0x00);
-
-  for (const frame of renderedFrames) {
-    const pixels = frame.rgba;
-    const palette: number[][] = [];
-    const colorMap = new Map<number, number>();
-    const indexedPixels = new Uint8Array(width * height);
-
-    for (let i = 0; i < width * height; i++) {
-      const r = pixels[i * 4] & 0xe0;
-      const g = pixels[i * 4 + 1] & 0xe0;
-      const b = pixels[i * 4 + 2] & 0xc0;
-      const a = pixels[i * 4 + 3];
-
+    const pixels = flat.rgba;
+    for (let i = 0; i < pixelCount; i++) {
+      const p4 = i << 2;
+      const a = pixels[p4 + 3];
       if (a < 128) {
         indexedPixels[i] = 0;
         continue;
       }
-
+      const r = pixels[p4] & 0xe0;
+      const g = pixels[p4 + 1] & 0xe0;
+      const b = pixels[p4 + 2] & 0xc0;
       const key = (r << 16) | (g << 8) | b;
       let colorIdx = colorMap.get(key);
       if (colorIdx === undefined) {
-        if (palette.length < 127) {
-          colorIdx = palette.length + 1;
-          palette.push([r, g, b]);
+        if (paletteLen < 127) {
+          const p3 = paletteLen * 3;
+          paletteRgb[p3] = r;
+          paletteRgb[p3 + 1] = g;
+          paletteRgb[p3 + 2] = b;
+          paletteLen += 1;
+          colorIdx = paletteLen;
           colorMap.set(key, colorIdx);
         } else {
           colorIdx = 1;
@@ -1285,47 +1334,55 @@ export async function exportAnimationToGif(
       indexedPixels[i] = colorIdx;
     }
 
-    buffer.push(0x21, 0xf9, 0x04, 0x09);
-    buffer.push(delayCentisecs & 0xff, (delayCentisecs >> 8) & 0xff);
-    buffer.push(0x00, 0x00);
+    // Exact frame byte size: GCE(8) + Desc(10) + LCT(384) + MinCode(1) + SubBlocks + EOI(3)
+    const numBlocks = Math.ceil(pixelCount / 125);
+    const frameBytes = new Uint8Array(8 + 10 + 384 + 1 + numBlocks * 2 + pixelCount + 3);
+    let p = 0;
 
-    buffer.push(0x2c, 0x00, 0x00, 0x00, 0x00);
-    buffer.push(width & 0xff, (width >> 8) & 0xff);
-    buffer.push(height & 0xff, (height >> 8) & 0xff);
-    buffer.push(0x86);
+    // Graphic Control Extension
+    frameBytes[p++] = 0x21; frameBytes[p++] = 0xf9; frameBytes[p++] = 0x04; frameBytes[p++] = 0x09;
+    frameBytes[p++] = delayCentisecs & 0xff; frameBytes[p++] = (delayCentisecs >> 8) & 0xff;
+    frameBytes[p++] = 0x00; frameBytes[p++] = 0x00;
 
-    buffer.push(0, 0, 0);
-    for (let i = 0; i < 127; i++) {
-      if (i < palette.length) {
-        buffer.push(palette[i][0], palette[i][1], palette[i][2]);
-      } else {
-        buffer.push(0, 0, 0);
-      }
-    }
+    // Image Descriptor
+    frameBytes[p++] = 0x2c; frameBytes[p++] = 0x00; frameBytes[p++] = 0x00; frameBytes[p++] = 0x00; frameBytes[p++] = 0x00;
+    frameBytes[p++] = fw & 0xff; frameBytes[p++] = (fw >> 8) & 0xff;
+    frameBytes[p++] = fh & 0xff; frameBytes[p++] = (fh >> 8) & 0xff;
+    frameBytes[p++] = 0x86; // Local color table flag, 128 entries
 
-    const minCodeSize = 7;
-    buffer.push(minCodeSize);
+    // Local Color Table: index 0 transparent (0,0,0), indices 1..127 from paletteRgb
+    frameBytes[p++] = 0; frameBytes[p++] = 0; frameBytes[p++] = 0;
+    frameBytes.set(paletteRgb, p);
+    p += 127 * 3;
 
+    // Uncompressed LZW stream (clear code every <=125 symbols)
+    frameBytes[p++] = minCodeSize;
     let offset = 0;
-    while (offset < indexedPixels.length) {
-      const blockSize = Math.min(125, indexedPixels.length - offset);
-      buffer.push(blockSize + 1);
-      buffer.push(1 << minCodeSize);
-      for (let j = 0; j < blockSize; j++) {
-        buffer.push(indexedPixels[offset + j]);
-      }
+    while (offset < pixelCount) {
+      const blockSize = Math.min(125, pixelCount - offset);
+      frameBytes[p++] = blockSize + 1;
+      frameBytes[p++] = clearCode;
+      frameBytes.set(indexedPixels.subarray(offset, offset + blockSize), p);
+      p += blockSize;
       offset += blockSize;
     }
-    buffer.push(0x01, (1 << minCodeSize) + 1);
-    buffer.push(0x00);
+    frameBytes[p++] = 0x01;
+    frameBytes[p++] = eoiCode;
+    frameBytes[p++] = 0x00;
+
+    gifChunks.push(frameBytes);
   }
 
-  buffer.push(0x3b);
-  return new Blob([new Uint8Array(buffer)], { type: 'image/gif' });
+  if (!headerWritten) {
+    writeHeader(canvasWidth, canvasHeight);
+  }
+  gifChunks.push(new Uint8Array([0x3b]));
+  return new Blob(gifChunks as BlobPart[], { type: 'image/gif' });
 }
 
 /**
- * Zero-canvas Animated PNG (APNG) exporter consuming PNG frames straight from Rust DX12.
+ * Streaming zero-canvas Animated PNG (APNG) exporter consuming one PNG frame at a time
+ * directly from Rust DX12 without retaining all raw PNG buffers or copying final output twice.
  */
 export async function exportAnimationToApng(
   timeline: AnimationTimeline,
@@ -1339,22 +1396,6 @@ export async function exportAnimationToApng(
   const numFrames = Math.max(0, Number.isFinite(totalFrames) ? Math.floor(totalFrames) : 0);
   if (numFrames === 0) {
     throw new Error('Cannot export an APNG with 0 frames.');
-  }
-
-  const framePngBuffers: Uint8Array[] = [];
-  for (let f = 0; f < numFrames; f++) {
-    onProgress?.(f + 1, numFrames);
-    const pngBytes = await exportNativeDocumentImage({
-      docId: docId ?? null,
-      format: 'png',
-      options: {
-        celVisibilityOverrides: buildCelVisibilityOverrides(timeline, f),
-      },
-    });
-    if (!pngBytes) {
-      throw new Error('Native APNG export requires the Windows desktop Rust engine.');
-    }
-    framePngBuffers.push(pngBytes);
   }
 
   const crcTable = new Uint32Array(256);
@@ -1380,95 +1421,102 @@ export async function exportAnimationToApng(
     return chunk;
   };
 
-  const f0 = framePngBuffers[0];
-  let offset = 8;
-  let ihdrChunk: Uint8Array | null = null;
-  const idatChunks: Uint8Array[] = [];
-
-  while (offset < f0.length) {
-    const len = new DataView(f0.buffer, f0.byteOffset + offset, 4).getUint32(0);
-    const type = String.fromCharCode(...f0.slice(offset + 4, offset + 8));
-    const fullLen = 8 + len + 4;
-    const chunkData = f0.slice(offset, offset + fullLen);
-
-    if (type === 'IHDR') ihdrChunk = chunkData;
-    else if (type === 'IDAT') idatChunks.push(f0.slice(offset + 8, offset + 8 + len));
-    offset += fullLen;
-  }
+  const createFctlChunk = (seqNum: number, w: number, h: number): Uint8Array => {
+    const fctl = new Uint8Array(26);
+    const dv = new DataView(fctl.buffer);
+    dv.setUint32(0, seqNum);
+    dv.setUint32(4, w);
+    dv.setUint32(8, h);
+    dv.setUint32(12, 0);
+    dv.setUint32(16, 0);
+    dv.setUint16(20, 1);
+    dv.setUint16(22, safeFps);
+    dv.setUint8(24, 0);
+    dv.setUint8(25, 0);
+    return createChunk('fcTL', fctl);
+  };
 
   const outChunks: Uint8Array[] = [];
   outChunks.push(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
-  if (ihdrChunk) outChunks.push(ihdrChunk);
-
-  const actlData = new Uint8Array(8);
-  const actlDv = new DataView(actlData.buffer);
-  actlDv.setUint32(0, numFrames);
-  actlDv.setUint32(4, timeline.loop === false ? 1 : 0);
-  outChunks.push(createChunk('acTL', actlData));
 
   let seq = 0;
+  let frameWidth = dimensions.width;
+  let frameHeight = dimensions.height;
 
-  const fctl0 = new Uint8Array(26);
-  const fctl0Dv = new DataView(fctl0.buffer);
-  fctl0Dv.setUint32(0, seq++);
-  fctl0Dv.setUint32(4, dimensions.width);
-  fctl0Dv.setUint32(8, dimensions.height);
-  fctl0Dv.setUint32(12, 0);
-  fctl0Dv.setUint32(16, 0);
-  fctl0Dv.setUint16(20, 1);
-  fctl0Dv.setUint16(22, safeFps);
-  fctl0Dv.setUint8(24, 0);
-  fctl0Dv.setUint8(25, 0);
-  outChunks.push(createChunk('fcTL', fctl0));
-
-  for (const idat of idatChunks) {
-    outChunks.push(createChunk('IDAT', idat));
-  }
-
-  for (let f = 1; f < numFrames; f++) {
-    const fnBytes = framePngBuffers[f];
-    let fOffset = 8;
-    const fnIdats: Uint8Array[] = [];
-
-    while (fOffset < fnBytes.length) {
-      const len = new DataView(fnBytes.buffer, fnBytes.byteOffset + fOffset, 4).getUint32(0);
-      const type = String.fromCharCode(...fnBytes.slice(fOffset + 4, fOffset + 8));
-      if (type === 'IDAT') {
-        fnIdats.push(fnBytes.slice(fOffset + 8, fOffset + 8 + len));
-      }
-      fOffset += 8 + len + 4;
+  for (let f = 0; f < numFrames; f++) {
+    onProgress?.(f + 1, numFrames);
+    const pngBytes = await exportNativeDocumentImage({
+      docId: docId ?? null,
+      format: 'png',
+      options: {
+        celVisibilityOverrides: buildCelVisibilityOverrides(timeline, f),
+      },
+    });
+    if (!pngBytes) {
+      throw new Error('Native APNG export requires the Windows desktop Rust engine.');
     }
 
-    const fctl = new Uint8Array(26);
-    const fctlDv = new DataView(fctl.buffer);
-    fctlDv.setUint32(0, seq++);
-    fctlDv.setUint32(4, dimensions.width);
-    fctlDv.setUint32(8, dimensions.height);
-    fctlDv.setUint32(12, 0);
-    fctlDv.setUint32(16, 0);
-    fctlDv.setUint16(20, 1);
-    fctlDv.setUint16(22, safeFps);
-    fctlDv.setUint8(24, 0);
-    fctlDv.setUint8(25, 0);
-    outChunks.push(createChunk('fcTL', fctl));
+    let offset = 8;
+    if (f === 0) {
+      let ihdrChunk: Uint8Array | null = null;
+      const frame0IdatChunks: Uint8Array[] = [];
+      while (offset + 12 <= pngBytes.length) {
+        const len = new DataView(pngBytes.buffer, pngBytes.byteOffset + offset, 4).getUint32(0);
+        const fullLen = 8 + len + 4;
+        if (offset + fullLen > pngBytes.length) break;
+        const type = String.fromCharCode(
+          pngBytes[offset + 4],
+          pngBytes[offset + 5],
+          pngBytes[offset + 6],
+          pngBytes[offset + 7]
+        );
+        if (type === 'IHDR') {
+          ihdrChunk = pngBytes.subarray(offset, offset + fullLen);
+          if (len >= 8) {
+            const ihdrDv = new DataView(pngBytes.buffer, pngBytes.byteOffset + offset + 8, 8);
+            frameWidth = ihdrDv.getUint32(0);
+            frameHeight = ihdrDv.getUint32(4);
+          }
+        } else if (type === 'IDAT') {
+          frame0IdatChunks.push(pngBytes.subarray(offset, offset + fullLen));
+        }
+        offset += fullLen;
+      }
 
-    for (const idat of fnIdats) {
-      const fdat = new Uint8Array(4 + idat.length);
-      new DataView(fdat.buffer).setUint32(0, seq++);
-      fdat.set(idat, 4);
-      outChunks.push(createChunk('fdAT', fdat));
+      if (ihdrChunk) outChunks.push(ihdrChunk);
+      const actlData = new Uint8Array(8);
+      const actlDv = new DataView(actlData.buffer);
+      actlDv.setUint32(0, numFrames);
+      actlDv.setUint32(4, timeline.loop === false ? 1 : 0);
+      outChunks.push(createChunk('acTL', actlData));
+      outChunks.push(createFctlChunk(seq++, frameWidth, frameHeight));
+      for (const idatChunk of frame0IdatChunks) {
+        outChunks.push(idatChunk);
+      }
+    } else {
+      outChunks.push(createFctlChunk(seq++, frameWidth, frameHeight));
+      while (offset + 12 <= pngBytes.length) {
+        const len = new DataView(pngBytes.buffer, pngBytes.byteOffset + offset, 4).getUint32(0);
+        const fullLen = 8 + len + 4;
+        if (offset + fullLen > pngBytes.length) break;
+        const type = String.fromCharCode(
+          pngBytes[offset + 4],
+          pngBytes[offset + 5],
+          pngBytes[offset + 6],
+          pngBytes[offset + 7]
+        );
+        if (type === 'IDAT') {
+          const idatPayload = pngBytes.subarray(offset + 8, offset + 8 + len);
+          const fdat = new Uint8Array(4 + len);
+          new DataView(fdat.buffer).setUint32(0, seq++);
+          fdat.set(idatPayload, 4);
+          outChunks.push(createChunk('fdAT', fdat));
+        }
+        offset += fullLen;
+      }
     }
   }
 
   outChunks.push(createChunk('IEND', new Uint8Array(0)));
-
-  const totalLen = outChunks.reduce((acc, c) => acc + c.length, 0);
-  const apngBytes = new Uint8Array(totalLen);
-  let p = 0;
-  for (const c of outChunks) {
-    apngBytes.set(c, p);
-    p += c.length;
-  }
-
-  return new Blob([apngBytes], { type: 'image/png' });
+  return new Blob(outChunks as BlobPart[], { type: 'image/png' });
 }

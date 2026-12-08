@@ -377,8 +377,9 @@ export function useShapeAndFillTools({
     [activeLayerId]
   );
 
+  const isShapeDragging = Boolean(shapeDragPreview);
   useEffect(() => {
-    if (!shapeDragPreview) return;
+    if (!isShapeDragging) return;
     const handleKeyDown = (ev: KeyboardEvent) => {
       if (!shapeDragRef.current) return;
       if (ev.key === 'Escape') {
@@ -430,7 +431,7 @@ export function useShapeAndFillTools({
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('keyup', handleKeyUp);
     };
-  }, [shapeDragPreview, pushLiveShapePreview]);
+  }, [isShapeDragging, pushLiveShapePreview]);
 
   useEffect(() => {
     const cancelLassoFill = () => {
@@ -542,6 +543,9 @@ export function useShapeAndFillTools({
           currentColor: eyedropperInitialColorRef.current,
         });
       }
+      if (prevTool === 'liquify' && curTool !== 'liquify') {
+        liquifyPendingStepRef.current = null;
+      }
       if (prevTool === 'liquify' && curTool !== 'liquify' && isLiquifyingRef.current) {
         isLiquifyingRef.current = false;
         if (liquifyRafIdRef.current) {
@@ -606,6 +610,7 @@ export function useShapeAndFillTools({
         cancelAnimationFrame(liquifyRafIdRef.current);
         liquifyRafIdRef.current = null;
       }
+      liquifyPendingStepRef.current = null;
       if (isLiquifyingRef.current) {
         isLiquifyingRef.current = false;
         liquifyChainRef.current = liquifyChainRef.current
@@ -744,30 +749,117 @@ export function useShapeAndFillTools({
     setTextSession(null);
   }, [deleteLayer]);
 
-  const queueLiquifyStep = useCallback(
-    (from: { x: number; y: number }, to: { x: number; y: number }, pressure: number) => {
+  const liquifyInFlightRef = useRef(false);
+  const liquifyPendingStepRef = useRef<{
+    from: { x: number; y: number };
+    to: { x: number; y: number };
+    pressure: number;
+  } | null>(null);
+  const dragPreviewRafRef = useRef<number | null>(null);
+  const pendingDragPreviewFlushRef = useRef<(() => void) | null>(null);
+
+  const scheduleDragPreviewFlush = useCallback((fn: () => void) => {
+    if (typeof requestAnimationFrame === 'undefined') {
+      pendingDragPreviewFlushRef.current = null;
+      fn();
+      return;
+    }
+    // Leading-edge + trailing rAF coalescing: zero 1-frame latency on first move,
+    // at most 1 React update per display frame during 120-240Hz pointer bursts.
+    if (dragPreviewRafRef.current === null) {
+      pendingDragPreviewFlushRef.current = null;
+      fn();
+      dragPreviewRafRef.current = requestAnimationFrame(() => {
+        dragPreviewRafRef.current = null;
+        const trailing = pendingDragPreviewFlushRef.current;
+        pendingDragPreviewFlushRef.current = null;
+        trailing?.();
+      });
+    } else {
+      pendingDragPreviewFlushRef.current = fn;
+    }
+  }, []);
+
+  const cancelScheduledDragPreview = useCallback(() => {
+    if (dragPreviewRafRef.current !== null && typeof cancelAnimationFrame !== 'undefined') {
+      cancelAnimationFrame(dragPreviewRafRef.current);
+      dragPreviewRafRef.current = null;
+    }
+    pendingDragPreviewFlushRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      cancelScheduledDragPreview();
+    };
+  }, [cancelScheduledDragPreview]);
+
+  /** Appends one liquify step to the serialized IPC chain (runs strictly before any later
+   * commit/cancel that is chained after it). */
+  const chainLiquifyStep = useCallback(
+    (step: { from: { x: number; y: number }; to: { x: number; y: number }; pressure: number }) => {
       const ls = useToolStore.getState().liquifySettings;
-      liquifyChainRef.current = liquifyChainRef.current
-        .then(() =>
-          nativeLiquifyStepGpu({
-            fromX: from.x,
-            fromY: from.y,
-            toX: to.x,
-            toY: to.y,
-            pressure: Math.max(0.05, Math.min(1, pressure || 1.0)),
-            settings: {
-              mode: ls.mode,
-              size: ls.size,
-              strength: Math.max(0.01, Math.min(1, ls.strength / 100)),
-              hardness: Math.max(0, Math.min(1, ls.hardness / 100)),
-              usePressure: Boolean(ls.usePressure),
-              multiLayer: resolveLiquifyTarget(ls) !== 'current',
-            },
-          })
-        )
-        .catch((err) => console.warn('[Liquify] nativeLiquifyStepGpu failed:', err));
+      return (liquifyChainRef.current = liquifyChainRef.current.then(() =>
+        nativeLiquifyStepGpu({
+          fromX: step.from.x,
+          fromY: step.from.y,
+          toX: step.to.x,
+          toY: step.to.y,
+          pressure: Math.max(0.05, Math.min(1, step.pressure || 1.0)),
+          settings: {
+            mode: ls.mode,
+            size: ls.size,
+            strength: Math.max(0.01, Math.min(1, ls.strength / 100)),
+            hardness: Math.max(0, Math.min(1, ls.hardness / 100)),
+            usePressure: Boolean(ls.usePressure),
+            multiLayer: resolveLiquifyTarget(ls) !== 'current',
+          },
+        })
+      ).catch((err) => console.warn('[Liquify] nativeLiquifyStepGpu failed:', err)));
     },
     []
+  );
+
+  const pumpLiquifyQueue = useCallback(() => {
+    if (liquifyInFlightRef.current) return;
+    const step = liquifyPendingStepRef.current;
+    if (!step) return;
+    liquifyPendingStepRef.current = null;
+    liquifyInFlightRef.current = true;
+    void chainLiquifyStep(step).finally(() => {
+      liquifyInFlightRef.current = false;
+      if (isLiquifyingRef.current && liquifyPendingStepRef.current) {
+        pumpLiquifyQueue();
+      }
+    });
+  }, [chainLiquifyStep]);
+
+  /** Pointer-up / tool-switch: hand any coalesced pending step straight to the chain (even while
+   * a step is in flight, which `pumpLiquifyQueue` would skip) and clear the queue so the next
+   * Liquify stroke never starts with a stale segment from the end of this one. */
+  const drainLiquifyQueue = useCallback(
+    (apply: boolean) => {
+      const step = liquifyPendingStepRef.current;
+      liquifyPendingStepRef.current = null;
+      if (apply && step) {
+        void chainLiquifyStep(step);
+      }
+    },
+    [chainLiquifyStep]
+  );
+
+  const queueLiquifyStep = useCallback(
+    (from: { x: number; y: number }, to: { x: number; y: number }, pressure: number) => {
+      const existing = liquifyPendingStepRef.current;
+      if (existing) {
+        existing.to = to;
+        existing.pressure = pressure;
+      } else {
+        liquifyPendingStepRef.current = { from, to, pressure };
+      }
+      pumpLiquifyQueue();
+    },
+    [pumpLiquifyQueue]
   );
 
   const startLiquifyLoop = useCallback(() => {
@@ -777,8 +869,11 @@ export function useShapeAndFillTools({
         liquifyRafIdRef.current = null;
         return;
       }
-      const { pt, pressure } = liquifyLastPointerPosRef.current;
-      queueLiquifyStep(pt, pt, pressure);
+      // Never stack unbounded rAF steps behind slow GPU IPC: only enqueue when idle
+      if (!liquifyInFlightRef.current && !liquifyPendingStepRef.current) {
+        const { pt, pressure } = liquifyLastPointerPosRef.current;
+        queueLiquifyStep(pt, pt, pressure);
+      }
       liquifyRafIdRef.current = requestAnimationFrame(tick);
     };
     liquifyRafIdRef.current = requestAnimationFrame(tick);
@@ -888,6 +983,7 @@ export function useShapeAndFillTools({
         const isMulti = resolved.multiLayer;
         const targetIds = resolved.layerIds;
 
+        liquifyPendingStepRef.current = null;
         isLiquifyingRef.current = true;
         prevLiquifyPointRef.current = pt;
         liquifyLastPointerPosRef.current = { pt, pressure: e.pressure || 1.0 };
@@ -1084,7 +1180,7 @@ export function useShapeAndFillTools({
 
   const handleShapeFillPointerMove = useCallback(
     (e: React.PointerEvent<HTMLElement>): boolean => {
-      const { tool, fillSettings, shapeSettings } = useToolStore.getState();
+      const { tool, fillSettings } = useToolStore.getState();
 
       if (tool === 'pipette') {
         if (
@@ -1123,15 +1219,18 @@ export function useShapeAndFillTools({
         shapeDragRef.current.end = pt;
         shapeDragRef.current.shiftKey = e.shiftKey;
         shapeDragRef.current.altKey = e.altKey;
-        const preview: ShapeDragPreview = {
-          start: { ...shapeDragRef.current.start },
-          end: { ...pt },
-          shiftKey: e.shiftKey,
-          altKey: e.altKey,
-          settings: shapeSettings,
-        };
-        setShapeDragPreview(preview);
-        pushLiveShapePreview(preview);
+        scheduleDragPreviewFlush(() => {
+          if (!shapeDragRef.current) return;
+          const preview: ShapeDragPreview = {
+            start: { ...shapeDragRef.current.start },
+            end: { ...shapeDragRef.current.end },
+            shiftKey: shapeDragRef.current.shiftKey,
+            altKey: shapeDragRef.current.altKey,
+            settings: useToolStore.getState().shapeSettings,
+          };
+          setShapeDragPreview(preview);
+          pushLiveShapePreview(preview);
+        });
         return true;
       }
 
@@ -1148,7 +1247,11 @@ export function useShapeAndFillTools({
 
       if (tool === 'frame' && frameStartRef.current) {
         const mode = useToolStore.getState().frameSettings.mode ?? 'create';
-        setFrameDragPreview({ mode, start: frameStartRef.current, end: getCanvasCoords(e) });
+        const endPt = getCanvasCoords(e);
+        scheduleDragPreviewFlush(() => {
+          if (!frameStartRef.current) return;
+          setFrameDragPreview({ mode, start: frameStartRef.current, end: endPt });
+        });
         return true;
       }
 
@@ -1160,7 +1263,13 @@ export function useShapeAndFillTools({
           pt.y - textDragRef.current.start.y
         );
         if (dist >= 12) {
-          setTextDragPreview({ start: { ...textDragRef.current.start }, end: { ...pt } });
+          scheduleDragPreviewFlush(() => {
+            if (!textDragRef.current) return;
+            setTextDragPreview({
+              start: { ...textDragRef.current.start },
+              end: { ...textDragRef.current.end },
+            });
+          });
         }
         return true;
       }
@@ -1178,17 +1287,22 @@ export function useShapeAndFillTools({
         const minSpacing = fillSettings.method === 'paint-unfilled' ? 1.0 : 1.5;
         if (!last || Math.hypot(pt.x - last.x, pt.y - last.y) >= minSpacing) {
           pts.push(pt);
-          const ts = useToolStore.getState();
-          setLassoFillPreview({
-            points: [...pts],
-            color: ts.primaryColor,
-            opacity: Math.max(0, Math.min(1, ts.fillSettings.opacity ?? 1)),
-            isTransparentInk: ts.isTransparentColor,
-            mode: fillSettings.method,
-            brushSize:
-              fillSettings.method === 'paint-unfilled'
-                ? Math.max(2, Math.min(300, ts.fillSettings.brushSize ?? 24))
-                : undefined,
+          const method = fillSettings.method;
+          scheduleDragPreviewFlush(() => {
+            const curPts = lassoFillPointsRef.current;
+            if (curPts.length === 0) return;
+            const ts = useToolStore.getState();
+            setLassoFillPreview({
+              points: [...curPts],
+              color: ts.primaryColor,
+              opacity: Math.max(0, Math.min(1, ts.fillSettings.opacity ?? 1)),
+              isTransparentInk: ts.isTransparentColor,
+              mode: method,
+              brushSize:
+                method === 'paint-unfilled'
+                  ? Math.max(2, Math.min(300, ts.fillSettings.brushSize ?? 24))
+                  : undefined,
+            });
           });
         }
         return true;
@@ -1196,7 +1310,7 @@ export function useShapeAndFillTools({
 
       return false;
     },
-    [getCanvasCoords, handleSampleColor, pushLiveShapePreview, queueLiquifyStep]
+    [getCanvasCoords, handleSampleColor, pushLiveShapePreview, queueLiquifyStep, scheduleDragPreviewFlush]
   );
 
   const handleShapeFillPointerUp = useCallback(
@@ -1314,6 +1428,7 @@ export function useShapeAndFillTools({
           liquifyRafIdRef.current = null;
         }
         if (isLiquifyingRef.current) {
+          drainLiquifyQueue(!isCancel);
           isLiquifyingRef.current = false;
           prevLiquifyPointRef.current = null;
           liquifyLastPointerPosRef.current = null;
@@ -1600,6 +1715,7 @@ export function useShapeAndFillTools({
       createFrameFolder,
       divideFrameFolder,
       showToast,
+      drainLiquifyQueue,
     ]
   );
 

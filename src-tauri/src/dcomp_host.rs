@@ -35,6 +35,7 @@
 
 #[cfg(target_os = "windows")]
 mod imp {
+    use ink_engine::CompositionCommitStatus;
     use std::ffi::c_void;
     use std::sync::{Mutex, Once};
     use webview2_com::Microsoft::Web::WebView2::Win32::{
@@ -58,6 +59,84 @@ mod imp {
         WS_EX_TRANSPARENT, WS_VISIBLE,
     };
 
+    /// Posts a job to the main window's UI thread (the thread owning `main_hwnd` and its message
+    /// pump). Returns `false` if the job could not be queued.
+    pub type UiThreadDispatcher = Box<dyn Fn(Box<dyn FnOnce() + Send>) -> bool + Send + Sync>;
+
+    static UI_THREAD_DISPATCHER: std::sync::OnceLock<UiThreadDispatcher> =
+        std::sync::OnceLock::new();
+
+    /// Registers the UI-thread dispatcher used to create / move the fallback underlay child HWND.
+    /// Win32 windows must be created and positioned on the thread that pumps their messages: doing
+    /// it from the DX12 render thread (no message pump) risks `WM_SIZE` / `WM_DESTROY` deadlocks.
+    pub fn set_ui_thread_dispatcher(dispatcher: UiThreadDispatcher) {
+        let _ = UI_THREAD_DISPATCHER.set(dispatcher);
+    }
+
+    fn hwnd_owned_by_current_thread(hwnd_raw: isize) -> bool {
+        unsafe {
+            let mut pid = 0u32;
+            let owner_tid = GetWindowThreadProcessId(hwnd_raw as SysHwnd, &mut pid);
+            owner_tid != 0 && owner_tid == GetCurrentThreadId()
+        }
+    }
+
+    /// Creates the fallback child HWND on the parent's UI thread (synchronously, bounded wait).
+    /// MUST be called without holding `DCompHost::inner`: the UI thread may need that mutex.
+    fn create_fallback_underlay_child_hwnd_on_ui_thread(parent_raw: isize) -> Result<isize, String> {
+        if hwnd_owned_by_current_thread(parent_raw) {
+            return create_fallback_underlay_child_hwnd(parent_raw);
+        }
+        let Some(dispatch) = UI_THREAD_DISPATCHER.get() else {
+            return Err(
+                "no UI-thread dispatcher registered; refusing to create a child HWND off the UI thread"
+                    .to_string(),
+            );
+        };
+        let (tx, rx) = std::sync::mpsc::channel::<Result<isize, String>>();
+        let queued = dispatch(Box::new(move || {
+            let _ = tx.send(create_fallback_underlay_child_hwnd(parent_raw));
+        }));
+        if !queued {
+            return Err("failed to post child HWND creation to the UI thread".to_string());
+        }
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .map_err(|_| "UI thread did not create the fallback child HWND within 2 s".to_string())?
+    }
+
+    /// Moves/resizes the fallback child HWND on its owning UI thread (fire-and-forget). Falls back
+    /// to `SWP_ASYNCWINDOWPOS` (which only posts a request) when no dispatcher is registered.
+    fn position_child_hwnd(child_raw: isize, x: i32, y: i32, w: i32, h: i32) {
+        let flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+        if hwnd_owned_by_current_thread(child_raw) {
+            unsafe {
+                let _ = SetWindowPos(child_raw as SysHwnd, HWND_BOTTOM, x, y, w, h, flags);
+            }
+            return;
+        }
+        if let Some(dispatch) = UI_THREAD_DISPATCHER.get() {
+            let queued = dispatch(Box::new(move || unsafe {
+                if IsWindow(child_raw as SysHwnd) != 0 {
+                    let _ = SetWindowPos(child_raw as SysHwnd, HWND_BOTTOM, x, y, w, h, flags);
+                }
+            }));
+            if queued {
+                return;
+            }
+        }
+        unsafe {
+            let _ = SetWindowPos(
+                child_raw as SysHwnd,
+                HWND_BOTTOM,
+                x,
+                y,
+                w,
+                h,
+                flags | SWP_ASYNCWINDOWPOS,
+            );
+        }
+    }
+
     struct FallbackChildHwnd(isize);
 
     impl Drop for FallbackChildHwnd {
@@ -75,9 +154,18 @@ mod imp {
                 if owner_tid == GetCurrentThreadId() {
                     let _ = DestroyWindow(hwnd);
                 } else {
-                    // Destroying a window created on another thread is disallowed in Win32;
-                    // hide it asynchronously and let parent window teardown destroy it cleanly.
+                    // Destroying a window created on another thread is disallowed in Win32:
+                    // hide it right away, then destroy it on its owner (the UI) thread. If no
+                    // dispatcher is available, parent window teardown destroys it later.
                     let _ = ShowWindowAsync(hwnd, SW_HIDE);
+                    let raw = self.0;
+                    if let Some(dispatch) = UI_THREAD_DISPATCHER.get() {
+                        let _ = dispatch(Box::new(move || {
+                            if hwnd_owned_by_current_thread(raw) {
+                                let _ = DestroyWindow(raw as SysHwnd);
+                            }
+                        }));
+                    }
                 }
             }
         }
@@ -137,14 +225,20 @@ mod imp {
     }
 
     struct DCompInner {
+        main_hwnd_raw: isize,
         canvas_visual: IDCompositionVisual,
         root_visual: IDCompositionVisual,
         webview_visual: Option<IDCompositionVisual>,
-        _target: IDCompositionTarget,
+        target: Option<IDCompositionTarget>,
         device: IDCompositionDevice,
         last_rect: (i32, i32, u32, u32, bool),
+        last_child_rect: Option<(i32, i32, i32, i32)>,
         staged_rect: Option<(i32, i32, u32, u32, bool)>,
         force_reapply: bool,
+        needs_device_check: bool,
+        /// When `commit()` last reported the composition device lost (throttles re-reports so an
+        /// unrecoverable DWM state cannot trigger a back-to-back DX12 rebuild storm).
+        last_lost_report: Option<std::time::Instant>,
         // Declared LAST so COM visuals/target/device drop strictly before destroying the child HWND.
         fallback_child_hwnd: Option<FallbackChildHwnd>,
     }
@@ -238,14 +332,18 @@ mod imp {
 
                 Ok(Self {
                     inner: Mutex::new(DCompInner {
+                        main_hwnd_raw,
                         canvas_visual,
                         root_visual,
                         webview_visual: None,
-                        _target: target,
+                        target: Some(target),
                         device,
                         last_rect: (0, 0, 0, 0, false),
+                        last_child_rect: None,
                         staged_rect: None,
                         force_reapply: false,
+                        needs_device_check: false,
+                        last_lost_report: None,
                         fallback_child_hwnd,
                     }),
                 })
@@ -322,10 +420,9 @@ mod imp {
             Ok(guard.canvas_visual.as_raw())
         }
 
-        /// Stages a canvas viewport offset/clip update to be applied and committed atomically
-        /// on the render thread when `commit()` runs strictly **after** `queue.present()`, so the
-        /// DirectComposition clip rect never updates ahead of DXGI swapchain buffers.
-        /// Hiding (`visible == false` or empty rect) is committed immediately.
+        /// Stages a canvas viewport offset/clip update (including hiding to 0×0) to be applied
+        /// and committed strictly on the render thread when `commit()` runs, so DirectComposition
+        /// `IDCompositionDevice::Commit()` is serialized on one thread and never races DXGI present.
         ///
         /// Returns `Ok(true)` if the visual rect changed or a re-apply/commit is pending,
         /// or `Ok(false)` if the rect is identical to the already-committed visual state.
@@ -337,15 +434,15 @@ mod imp {
             height_px: u32,
             visible: bool,
         ) -> Result<bool, String> {
-            if !visible || width_px == 0 || height_px == 0 {
-                let changed = self.set_canvas_viewport_inner(0, 0, 0, 0, false)?;
-                return Ok(changed);
-            }
+            let next = if !visible || width_px == 0 || height_px == 0 {
+                (0, 0, 0, 0, false)
+            } else {
+                (x_px, y_px, width_px, height_px, true)
+            };
             let mut guard = self
                 .inner
                 .lock()
                 .map_err(|_| "DirectComposition host mutex poisoned".to_string())?;
-            let next = (x_px, y_px, width_px, height_px, visible);
             if guard.last_rect == next && !guard.force_reapply {
                 guard.staged_rect = None;
                 return Ok(false);
@@ -364,6 +461,7 @@ mod imp {
 
         /// Positions and clips `canvas_visual` to the physical client-pixel viewport cutout
         /// and commits the DirectComposition batch immediately.
+        #[cfg(test)]
         pub fn set_canvas_viewport(
             &self,
             x_px: i32,
@@ -376,6 +474,7 @@ mod imp {
             Ok(())
         }
 
+        #[cfg(test)]
         fn set_canvas_viewport_inner(
             &self,
             x_px: i32,
@@ -435,15 +534,13 @@ mod imp {
                     } else {
                         (0, 0, 0, 0)
                     };
-                    let _ = SetWindowPos(
-                        child_hwnd,
-                        HWND_BOTTOM,
-                        cx,
-                        cy,
-                        cw,
-                        ch,
-                        SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS,
-                    );
+                    let desired_child = (cx, cy, cw, ch);
+                    if IsWindow(child_hwnd) != 0
+                        && (guard.last_child_rect != Some(desired_child) || guard.force_reapply)
+                    {
+                        position_child_hwnd(child.0, cx, cy, cw, ch);
+                        guard.last_child_rect = Some(desired_child);
+                    }
                     guard
                         .canvas_visual
                         .SetOffsetX2(0.0)
@@ -479,22 +576,249 @@ mod imp {
         /// strictly **after** `queue.present()` (required after `wgpu::Surface::configure`, because
         /// `wgpu-hal` calls `IDCompositionVisual::SetContent` without committing the caller's
         /// `IDCompositionDevice`).
-        pub fn commit(&self) {
-            if let Ok(mut guard) = self.inner.lock() {
+        ///
+        /// Returns `Lost` when the DirectComposition device itself is lost (commit failed and
+        /// `CheckDeviceState()` reports invalid, or no target is bound after a failed rebuild),
+        /// so the engine runs its device-lost recovery and rebinds the swapchain to the visual
+        /// rebuilt by `recreate_if_device_lost`. Returns `Retry` when nothing reached the screen
+        /// yet (transient failure, or a loss report that is still throttled), so the engine
+        /// commits again instead of assuming the frame is visible.
+        pub fn commit(&self) -> CompositionCommitStatus {
+            let Ok(mut guard) = self.inner.lock() else {
+                return CompositionCommitStatus::Retry;
+            };
+            let mut apply_failed = false;
+            {
                 if let Some(staged) = guard.staged_rect.take() {
                     if guard.last_rect != staged || guard.force_reapply {
-                        let _ = Self::apply_rect_locked(&mut guard, staged);
+                        if let Err(err) = Self::apply_rect_locked(&mut guard, staged) {
+                            eprintln!("[dcomp-host] apply_rect_locked failed: {err}");
+                            guard.needs_device_check = true;
+                            guard.staged_rect = Some(staged);
+                            apply_failed = true;
+                        } else {
+                            guard.force_reapply = false;
+                        }
+                    } else {
+                        guard.force_reapply = false;
                     }
-                    guard.force_reapply = false;
                 } else if guard.force_reapply {
                     let current = guard.last_rect;
-                    let _ = Self::apply_rect_locked(&mut guard, current);
-                    guard.force_reapply = false;
-                }
-                unsafe {
-                    let _ = guard.device.Commit();
+                    if let Err(err) = Self::apply_rect_locked(&mut guard, current) {
+                        eprintln!("[dcomp-host] apply_rect_locked(reapply) failed: {err}");
+                        guard.needs_device_check = true;
+                    } else {
+                        guard.force_reapply = false;
+                    }
                 }
             }
+            if guard.force_reapply {
+                apply_failed = true;
+            }
+            let commit_ok = unsafe {
+                match guard.device.Commit() {
+                    Ok(()) => true,
+                    Err(err) => {
+                        eprintln!("[dcomp-host] IDCompositionDevice::Commit failed: {err}");
+                        guard.needs_device_check = true;
+                        guard.force_reapply = true;
+                        false
+                    }
+                }
+            };
+            if guard.target.is_none() {
+                // A previous recovery failed half-way (no target bound): even a "successful"
+                // commit displays nothing, so the tree must be rebuilt.
+                return Self::report_lost_throttled(&mut guard);
+            }
+            if commit_ok {
+                return if apply_failed {
+                    CompositionCommitStatus::Retry
+                } else {
+                    CompositionCommitStatus::Committed
+                };
+            }
+            let device_valid = unsafe {
+                guard
+                    .device
+                    .CheckDeviceState()
+                    .map(|v| v.as_bool())
+                    .unwrap_or(false)
+            };
+            if device_valid {
+                // Transient failure (e.g. occlusion / mode change): retry on the next commit.
+                return CompositionCommitStatus::Retry;
+            }
+            Self::report_lost_throttled(&mut guard)
+        }
+
+        fn report_lost_throttled(guard: &mut DCompInner) -> CompositionCommitStatus {
+            const MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+            let now = std::time::Instant::now();
+            if guard
+                .last_lost_report
+                .is_some_and(|t| now.duration_since(t) < MIN_INTERVAL)
+            {
+                // Still broken, but a recovery was requested moments ago: keep retrying.
+                return CompositionCommitStatus::Retry;
+            }
+            guard.last_lost_report = Some(now);
+            eprintln!("[dcomp-host] DirectComposition device lost — requesting engine recovery");
+            CompositionCommitStatus::Lost
+        }
+
+        /// Queries `IDCompositionDevice::CheckDeviceState()` and returns `true` when the
+        /// DirectComposition device is still valid.
+        #[allow(dead_code)]
+        pub fn check_device_state(&self) -> bool {
+            let Ok(guard) = self.inner.lock() else {
+                return false;
+            };
+            unsafe {
+                guard
+                    .device
+                    .CheckDeviceState()
+                    .map(|valid| valid.as_bool())
+                    .unwrap_or(false)
+            }
+        }
+
+        /// Validates `IDCompositionDevice::CheckDeviceState()` during DX12 device-lost recovery
+        /// (strictly AFTER the old `wgpu::Surface` / DXGI swapchain has been dropped). If DWM
+        /// invalidated the DirectComposition device, rebuilds the device, target, and visual tree
+        /// in-place and returns the current live `IDCompositionVisual` pointer.
+        pub fn recreate_if_device_lost(&self) -> Result<*mut c_void, String> {
+            // Phase 1 (locked): validate, then detach the dead tree so the HWND can be re-targeted.
+            let (main_hwnd_raw, preserve_rect, existing_child) = {
+                let mut guard = self
+                    .inner
+                    .lock()
+                    .map_err(|_| "DirectComposition host mutex poisoned".to_string())?;
+                let valid = unsafe {
+                    guard
+                        .device
+                        .CheckDeviceState()
+                        .map(|v| v.as_bool())
+                        .unwrap_or(false)
+                };
+                if valid && !guard.needs_device_check && guard.target.is_some() {
+                    guard.force_reapply = true;
+                    return Ok(guard.canvas_visual.as_raw());
+                }
+
+                eprintln!("[dcomp-host] IDCompositionDevice lost (CheckDeviceState=false) — recreating DirectComposition visual tree");
+                let main_hwnd_raw = guard.main_hwnd_raw;
+                if main_hwnd_raw == 0 || unsafe { IsWindow(main_hwnd_raw as SysHwnd) } == 0 {
+                    return Err(
+                        "Cannot recreate DirectComposition: host HWND is no longer valid".to_string(),
+                    );
+                }
+                // Release old target & content first so `CreateTargetForHwnd` can rebind cleanly.
+                // Until phase 3 succeeds `target == None` + `needs_device_check` makes every
+                // `commit()` / later recovery attempt retry the rebuild instead of giving up.
+                unsafe {
+                    let _ = guard.canvas_visual.SetContent(None::<&IUnknown>);
+                }
+                guard.webview_visual = None;
+                guard.target = None;
+                guard.needs_device_check = true;
+                let existing_child = guard
+                    .fallback_child_hwnd
+                    .as_ref()
+                    .map(|c| c.0)
+                    .filter(|&raw| raw != 0 && unsafe { IsWindow(raw as SysHwnd) } != 0);
+                (
+                    main_hwnd_raw,
+                    guard.staged_rect.unwrap_or(guard.last_rect),
+                    existing_child,
+                )
+            };
+
+            // Phase 2 (UNLOCKED): build the new device/target/visuals locally. A missing fallback
+            // child HWND is created on the UI thread, which may itself need `self.inner`.
+            let (new_device, new_target, new_root, new_canvas, child) = unsafe {
+                let new_device: IDCompositionDevice =
+                    DCompositionCreateDevice2(None::<&IUnknown>)
+                        .map_err(|e| format!("DCompositionCreateDevice2 (recovery) failed: {e}"))?;
+
+                let main_hwnd = HWND(main_hwnd_raw as *mut c_void);
+                let (new_target, child) = match new_device.CreateTargetForHwnd(main_hwnd, false) {
+                    Ok(t) => (t, None),
+                    Err(primary_err) => {
+                        let (child_raw, created) = match existing_child {
+                            Some(raw) => (raw, false),
+                            None => (
+                                create_fallback_underlay_child_hwnd_on_ui_thread(main_hwnd_raw)
+                                    .map_err(|child_err| {
+                                        format!(
+                                            "CreateTargetForHwnd recovery failed ({primary_err}); child fallback failed: {child_err}"
+                                        )
+                                    })?,
+                                true,
+                            ),
+                        };
+                        // Owns a freshly created child until it is installed below, so an error
+                        // in the remaining steps never leaks the window.
+                        let created_guard = created.then(|| FallbackChildHwnd(child_raw));
+                        let t = new_device
+                            .CreateTargetForHwnd(HWND(child_raw as *mut c_void), false)
+                            .map_err(|child_err| {
+                                format!(
+                                    "CreateTargetForHwnd recovery failed on main ({primary_err}) and child ({child_err})"
+                                )
+                            })?;
+                        (t, Some((child_raw, created_guard)))
+                    }
+                };
+
+                let new_root = new_device
+                    .CreateVisual()
+                    .map_err(|e| format!("CreateVisual(root, recovery) failed: {e}"))?;
+                let new_canvas = new_device
+                    .CreateVisual()
+                    .map_err(|e| format!("CreateVisual(canvas, recovery) failed: {e}"))?;
+                new_target
+                    .SetRoot(&new_root)
+                    .map_err(|e| format!("IDCompositionTarget::SetRoot (recovery) failed: {e}"))?;
+                new_root
+                    .AddVisual(&new_canvas, false, None)
+                    .map_err(|e| format!("AddVisual(canvas, recovery) failed: {e}"))?;
+                let _ = new_canvas.SetBorderMode(DCOMPOSITION_BORDER_MODE_HARD);
+                let _ = new_canvas.SetBitmapInterpolationMode(
+                    DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                );
+                (new_device, new_target, new_root, new_canvas, child)
+            };
+
+            // Phase 3 (locked): install the complete new tree atomically.
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| "DirectComposition host mutex poisoned".to_string())?;
+            match child {
+                None => {
+                    // Main HWND accepted a target again: retire any fallback child.
+                    guard.fallback_child_hwnd = None;
+                }
+                Some((_, Some(created_guard))) => {
+                    guard.fallback_child_hwnd = Some(created_guard);
+                }
+                Some((_, None)) => {}
+            }
+            guard.last_child_rect = None;
+            guard.device = new_device;
+            guard.target = Some(new_target);
+            guard.root_visual = new_root;
+            guard.canvas_visual = new_canvas;
+            guard.needs_device_check = false;
+            guard.last_lost_report = None;
+            guard.force_reapply = true;
+            let rect = guard.staged_rect.take().unwrap_or(preserve_rect);
+            let _ = Self::apply_rect_locked(&mut guard, rect);
+            unsafe {
+                let _ = guard.device.Commit();
+            }
+            Ok(guard.canvas_visual.as_raw())
         }
 
         /// Detaches swapchain content from `canvas_visual` and commits.
@@ -577,7 +901,7 @@ mod imp {
                 let target = SurfaceTarget::from_composition_visual(
                     visual_raw,
                     Arc::new(move || {
-                        dcomp_commit.commit();
+                        dcomp_commit.commit()
                     }),
                 );
 
@@ -872,7 +1196,7 @@ mod imp {
                     visual_raw,
                     Arc::new(move || {
                         commit_count_cb.fetch_add(1, Ordering::SeqCst);
-                        dcomp_commit.commit();
+                        dcomp_commit.commit()
                     }),
                 );
 
@@ -1044,6 +1368,10 @@ mod imp {
                 let primary = DCompHost::new(hwnd as isize)
                     .expect("Primary DCompHost::new failed on clean test HWND");
                 assert!(!primary.using_child_hwnd_fallback());
+                assert!(
+                    primary.check_device_state(),
+                    "Fresh DCompHost device should report valid CheckDeviceState"
+                );
 
                 // Second DCompHost on the SAME HWND must automatically recover via the click-through
                 // child-HWND underlay instead of returning DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED!
@@ -1068,4 +1396,4 @@ mod imp {
 }
 
 #[cfg(target_os = "windows")]
-pub use imp::DCompHost;
+pub use imp::{set_ui_thread_dispatcher, DCompHost};

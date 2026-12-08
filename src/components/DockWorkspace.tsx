@@ -59,7 +59,6 @@ import {
   CUSTOM_BRUSHES_CHANGED_EVENT,
   getCachedCustomBrushes,
   loadCustomBrushes,
-  preloadTipImage,
 } from '../utils/brushStorage';
 import {
   DEFAULT_BRUSH_PRESET_ID,
@@ -68,6 +67,7 @@ import {
   resetBrushSettingsToDefault,
 } from '../utils/brushPresetManager';
 import {
+  hydrateMissingBrushImages,
   toolStoreActions,
   useToolStore,
   useWorkspaceStore,
@@ -151,16 +151,6 @@ function useSharedCustomBrushes(): [CspBrush[], React.Dispatch<React.SetStateAct
     loadCustomBrushes().then((brushes) => {
       if (!active) return;
       setCustomBrushes(brushes);
-      for (const b of brushes) {
-        if (b.tipDataUrl) preloadTipImage(b.tipDataUrl).catch(() => {});
-        if (b.secondaryTipDataUrl) preloadTipImage(b.secondaryTipDataUrl).catch(() => {});
-        if (b.subTips) {
-          for (const st of b.subTips) {
-            if (st.dataUrl) preloadTipImage(st.dataUrl).catch(() => {});
-          }
-        }
-        if (b.paperTexture) preloadTipImage(b.paperTexture).catch(() => {});
-      }
     });
     const handleChanged = () => setCustomBrushes([...getCachedCustomBrushes()]);
     window.addEventListener(CUSTOM_BRUSHES_CHANGED_EVENT, handleChanged);
@@ -199,6 +189,7 @@ const BrushSizeDockedContent: React.FC<{ themePreset: ThemePreset }> = React.mem
     const handleResetAll = useCallback(() => {
       const restored = resetBrushSettingsToDefault(activePresetId, getCachedCustomBrushes());
       toolStoreActions.updateBrushSettings(restored);
+      hydrateMissingBrushImages(useToolStore.getState().brushSettings);
     }, [activePresetId]);
 
     return (

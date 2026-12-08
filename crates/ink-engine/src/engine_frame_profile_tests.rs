@@ -4,6 +4,10 @@
 //! Spawns the real engine thread on a headless surface, loads a multi-layer 4K document,
 //! feeds real-time 240 Hz pen input for a 2 s stroke per brush, and reports where each frame's
 //! time goes (input processing, stamping, swapchain acquire, compositing+present, GPU, commit).
+//!
+//! Like the app, it runs the background shader prewarm and gives it `INK_PROF_PRE_SLEEP_MS`
+//! (default 3000) before the first stroke; the warm-up stroke of each brush is reported too, so
+//! shader-compile stalls on pen-down show up. `INK_PROF_NO_PREWARM=1` measures fully cold strokes.
 
 use crate::brush::{CspSensorConfig, NativeBrushConfig};
 use crate::clock;
@@ -108,6 +112,7 @@ fn spawn_engine() -> Option<(EngineHandle, InputProducers)> {
                 force_software_adapter: std::env::var("INK_PROF_WARP").is_ok(),
                 ..Default::default()
             },
+            prewarm_headless: std::env::var_os("INK_PROF_NO_PREWARM").is_none(),
             ..Default::default()
         },
     )
@@ -134,7 +139,7 @@ fn spawn_engine() -> Option<(EngineHandle, InputProducers)> {
         flip_y: false,
     }));
     handle.send_command(EngineCommand::SyncActiveDocument);
-    std::thread::sleep(Duration::from_millis(400));
+    std::thread::sleep(Duration::from_millis(u64::from(env_u32("INK_PROF_PRE_SLEEP_MS", 3000))));
     for _ in handle.events().try_iter() {}
     Some((handle, producers))
 }
@@ -306,10 +311,14 @@ fn engine_frame_profile_live_strokes() {
             handle.reset_perf_stages();
             let warm_ok = play_stroke(&handle, &mut producers);
             std::thread::sleep(Duration::from_millis(50));
+            let label = format!(
+                "{name} (warm-up{}{})",
+                if gpu_sync { ", gpu-sync" } else { "" },
+                if warm_ok { "" } else { ", no commit" }
+            );
+            let d = handle.diagnostics();
+            report(&label, &handle.perf_stages(), d.input_to_present_ms);
             if std::env::var("INK_PROF_SHOW_WARMUP").is_ok() {
-                let label = format!("{name} (warm-up{})", if warm_ok { "" } else { ", no commit" });
-                let d = handle.diagnostics();
-                report(&label, &handle.perf_stages(), d.input_to_present_ms);
                 println!(
                     "[frame-profile]   tiles resident={}/{} vram={:.0}/{:.0} MB cache hits={} rebuilds={} pool={:?}",
                     d.gpu_tiles_resident,

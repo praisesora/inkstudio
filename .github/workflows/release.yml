@@ -149,6 +149,14 @@ jobs:
 
           $productName = if ($conf.productName) { [string]$conf.productName } else { 'Ink Studio' }
           Copy-Item -Path $exePath -Destination (Join-Path $stageDir "$productName.exe") -Force
+          # DXC shader compiler (staged by src-tauri/build.rs); the engine loads it from next to the exe.
+          foreach ($dll in @('dxcompiler.dll', 'dxil.dll')) {
+            $dllPath = Join-Path 'src-tauri\dxc' $dll
+            if (-not (Test-Path $dllPath)) {
+              throw "Missing $dllPath (staged by src-tauri/build.rs)."
+            }
+            Copy-Item -Path $dllPath -Destination (Join-Path $stageDir $dll) -Force
+          }
           if (Test-Path 'LICENSE') {
             Copy-Item -Path 'LICENSE' -Destination (Join-Path $stageDir 'LICENSE') -Force
           }

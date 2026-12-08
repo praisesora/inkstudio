@@ -25,12 +25,15 @@ struct ViewportPresentUniforms {
     flags1: vec4<u32>,
     // canvas_tex_params = [strength (0..1), scale (0.25..4.0), reserved, reserved]
     canvas_tex_params: vec4<f32>,
+    // scene_info = [scene_w, scene_h, scene_scale (comp_dpr / output_dpr), 0.0]
+    scene_info: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: ViewportPresentUniforms;
 @group(0) @binding(1) var scene_tex: texture_2d<f32>;
 @group(0) @binding(2) var canvas_tex: texture_2d<f32>;
 @group(0) @binding(3) var canvas_tex_sampler: sampler;
+@group(0) @binding(4) var scene_sampler: sampler;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -309,6 +312,22 @@ fn apply_bayer_dither_rgb(rgb: vec3<f32>, px: vec2<i32>) -> vec3<f32> {
     );
 }
 
+fn sample_scene(frag_pos: vec2<f32>, px_coord: vec2<i32>) -> vec4<f32> {
+    let scene_scale = u.scene_info.z;
+    if (abs(scene_scale - 1.0) < 0.0005) {
+        let scene_max = max(vec2<i32>(0), vec2<i32>(u.scene_info.xy) - vec2<i32>(1));
+        return textureLoad(scene_tex, clamp(px_coord, vec2<i32>(0), scene_max), 0);
+    }
+    let scene_size = max(vec2<f32>(1.0), u.scene_info.xy);
+    let tex_dims = max(vec2<f32>(1.0), vec2<f32>(textureDimensions(scene_tex, 0)));
+    let scene_pos = clamp(
+        frag_pos * scene_scale,
+        vec2<f32>(0.5),
+        max(vec2<f32>(0.5), scene_size - vec2<f32>(0.5)),
+    );
+    return textureSampleLevel(scene_tex, scene_sampler, scene_pos / tex_dims, 0.0);
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let doc_coord = phys_to_doc(in.pos.xy);
@@ -320,7 +339,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         vec2<i32>(0),
         max(vec2<i32>(0), vec2<i32>(u.viewport_size_phys) - vec2<i32>(1)),
     );
-    let scene_premul = textureLoad(scene_tex, px_coord, 0);
+    let scene_premul = sample_scene(in.pos.xy, px_coord);
 
     // Headless transparent export mode (no pasteboard matte or artboard chrome)
     if (u.flags1.w != 0u) {
@@ -407,7 +426,7 @@ fn fs_export_rgba8(in: VsOut) -> @location(0) vec4<f32> {
         vec2<i32>(0),
         max(vec2<i32>(0), vec2<i32>(u.viewport_size_phys) - vec2<i32>(1)),
     );
-    let scene_premul = textureLoad(scene_tex, px_coord, 0);
+    let scene_premul = sample_scene(in.pos.xy, px_coord);
 
     // Transparent straight-alpha export (PNG with transparency, brush previews, layer thumbnails)
     if (u.flags1.w != 0u) {

@@ -379,9 +379,19 @@ export async function readTauriDroppedImageFile(path: string): Promise<File> {
 
   const filename = extractFilenameFromPath(path);
   const mime = getMimeTypeForFilename(filename);
-  const copy = new Uint8Array(bytes.byteLength);
-  copy.set(bytes);
-  return new File([copy.buffer], filename, { type: mime });
+  let buf: ArrayBuffer;
+  if (
+    bytes.buffer instanceof ArrayBuffer &&
+    bytes.byteOffset === 0 &&
+    bytes.byteLength === bytes.buffer.byteLength
+  ) {
+    buf = bytes.buffer;
+  } else {
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    buf = copy.buffer;
+  }
+  return new File([buf], filename, { type: mime });
 }
 
 export async function readTauriDropped3DModelFile(path: string): Promise<File> {
@@ -399,7 +409,17 @@ export async function readTauriDropped3DModelFile(path: string): Promise<File> {
 
   const filename = extractFilenameFromPath(path);
   const mime = get3DModelMimeTypeForFilename(filename);
-  const copy = new Uint8Array(bytes.byteLength);
-  copy.set(bytes);
-  return new File([copy.buffer], filename, { type: mime });
+  let buf: ArrayBuffer;
+  if (
+    bytes.buffer instanceof ArrayBuffer &&
+    bytes.byteOffset === 0 &&
+    bytes.byteLength === bytes.buffer.byteLength
+  ) {
+    buf = bytes.buffer;
+  } else {
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    buf = copy.buffer;
+  }
+  return new File([buf], filename, { type: mime });
 }

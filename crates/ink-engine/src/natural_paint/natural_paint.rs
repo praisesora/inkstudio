@@ -983,7 +983,8 @@ fn cs_raster_natural_paint(@builtin(global_invocation_id) gid: vec3<u32>) {{
                     let half_px = vec2<f32>(0.5) / tdims;
                     let tip_uv_c = clamp(tip_uv, half_px, vec2<f32>(1.0) - half_px);
                     let tip_lod = max(0.0, log2(max(tdims.x, tdims.y) / max(rad * 2.0, 1.0)));
-                    let tip_a = textureSampleLevel(tip_array, surface_sampler, tip_uv_c, 0, tip_lod).a;
+                    let tip_tex = textureSampleLevel(tip_array, surface_sampler, tip_uv_c, 0, tip_lod);
+                    let tip_a = select(tip_tex.a, tip_tex.r, u.flags1.z == 2u);
                     base_alpha = base_alpha * tip_a;
                 }} else {{
                     base_alpha = base_alpha * (1.0 - smoothstep(0.35, 1.0, norm_d));
@@ -1711,12 +1712,17 @@ fn cs_color_mix_stamp(@builtin(global_invocation_id) gid: vec3<u32>) {{
                 let dab_diam = max(safe_half * 2.0, vec2<f32>(1.0));
                 let tip_lod = max(0.0, log2(max(tdims.x / dab_diam.x, tdims.y / dab_diam.y)));
                 let tex = textureSampleLevel(tip_array, tip_sampler, tip_uv, layer_i, tip_lod);
-                mask_a = tex.a;
-                // Tips are stored premultiplied for bleed-free mipmapping -> unpremultiply for color tips
+                let is_r8_tip = (u.flags0.x == 2u);
+                mask_a = select(tex.a, tex.r, is_r8_tip);
+                // Tips are stored premultiplied for bleed-free mipmapping (or R8 alpha mask with white RGB)
                 tip_tex_rgb = select(
-                    vec3<f32>(0.0),
-                    clamp(tex.rgb / max(tex.a, 1e-5), vec3<f32>(0.0), vec3<f32>(1.0)),
-                    tex.a > 1e-5,
+                    select(
+                        vec3<f32>(0.0),
+                        clamp(tex.rgb / max(tex.a, 1e-5), vec3<f32>(0.0), vec3<f32>(1.0)),
+                        tex.a > 1e-5,
+                    ),
+                    vec3<f32>(1.0),
+                    is_r8_tip,
                 );
                 if (aa_level == 0u) {{
                     mask_a = step(0.5, mask_a);
@@ -3052,17 +3058,24 @@ impl GpuNaturalPaintEngine {
         let mut max_x = f32::NEG_INFINITY;
         let mut max_y = f32::NEG_INFINITY;
 
+        let max_tx = (doc.dimensions.width.max(1).saturating_sub(1) / TILE_SIZE as u32) as i32;
+        let max_ty = (doc.dimensions.height.max(1).saturating_sub(1) / TILE_SIZE as u32) as i32;
         for (cap_idx, cap) in capsules.iter().enumerate() {
             let (x0, y0, x1, y1) = cap.doc_bounds();
+            if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
+                continue;
+            }
+            let tx0 = (x0.floor() as i32).div_euclid(TILE_SIZE as i32).max(0);
+            let ty0 = (y0.floor() as i32).div_euclid(TILE_SIZE as i32).max(0);
+            let tx1 = (x1.ceil() as i32).div_euclid(TILE_SIZE as i32).min(max_tx);
+            let ty1 = (y1.ceil() as i32).div_euclid(TILE_SIZE as i32).min(max_ty);
+            if tx0 > tx1 || ty0 > ty1 {
+                continue;
+            }
             min_x = min_x.min(x0);
             min_y = min_y.min(y0);
             max_x = max_x.max(x1);
             max_y = max_y.max(y1);
-
-            let tx0 = (x0.floor() as i32).div_euclid(TILE_SIZE as i32);
-            let ty0 = (y0.floor() as i32).div_euclid(TILE_SIZE as i32);
-            let tx1 = (x1.ceil() as i32).div_euclid(TILE_SIZE as i32);
-            let ty1 = (y1.ceil() as i32).div_euclid(TILE_SIZE as i32);
             for ty in ty0..=ty1 {
                 for tx in tx0..=tx1 {
                     let tile_ox = tx * TILE_SIZE as i32;
@@ -3348,7 +3361,7 @@ impl GpuNaturalPaintEngine {
             _ => (dummy_paper_view, 0u64, 0u32),
         };
         let (tip_view, tip_id, has_tip) = match tip_arr {
-            Some(t) => (&t.view, t.id, 1u32),
+            Some(t) => (&t.view, t.id, if t.is_r8_alpha { 2u32 } else { 1u32 }),
             None => (dummy_tip_view, 0u64, 0u32),
         };
         let grain_mode_u = config.grain_mapping_mode.as_u32();
@@ -4052,17 +4065,26 @@ impl GpuNaturalPaintEngine {
         let mut all_touched: HashSet<TileCoord> = HashSet::new();
         let mut dab_tile_rects: Vec<Vec<(TileCoord, [u32; 4])>> =
             Vec::with_capacity(active_dabs.len());
+        let max_tx = (doc.dimensions.width.max(1).saturating_sub(1) / TILE_SIZE as u32) as i32;
+        let max_ty = (doc.dimensions.height.max(1).saturating_sub(1) / TILE_SIZE as u32) as i32;
         for &(dab, _, _) in &active_dabs {
             let (dx0, dy0, dx1, dy1) = dab.doc_bounds();
+            if !dx0.is_finite() || !dy0.is_finite() || !dx1.is_finite() || !dy1.is_finite() {
+                dab_tile_rects.push(Vec::new());
+                continue;
+            }
+            let tx0 = (dx0.floor() as i32).div_euclid(TILE_SIZE as i32).max(0);
+            let ty0 = (dy0.floor() as i32).div_euclid(TILE_SIZE as i32).max(0);
+            let tx1 = (dx1.ceil() as i32).div_euclid(TILE_SIZE as i32).min(max_tx);
+            let ty1 = (dy1.ceil() as i32).div_euclid(TILE_SIZE as i32).min(max_ty);
+            if tx0 > tx1 || ty0 > ty1 {
+                dab_tile_rects.push(Vec::new());
+                continue;
+            }
             min_x = min_x.min(dx0);
             min_y = min_y.min(dy0);
             max_x = max_x.max(dx1);
             max_y = max_y.max(dy1);
-
-            let tx0 = (dx0.floor() as i32).div_euclid(TILE_SIZE as i32);
-            let ty0 = (dy0.floor() as i32).div_euclid(TILE_SIZE as i32);
-            let tx1 = (dx1.ceil() as i32).div_euclid(TILE_SIZE as i32);
-            let ty1 = (dy1.ceil() as i32).div_euclid(TILE_SIZE as i32);
             let mut rects = Vec::with_capacity(((tx1 - tx0 + 1) * (ty1 - ty0 + 1)).max(1) as usize);
             for ty in ty0..=ty1 {
                 for tx in tx0..=tx1 {
@@ -4145,7 +4167,12 @@ impl GpuNaturalPaintEngine {
         let grid_info = [grid_min_tx, grid_min_ty, grid_w, grid_h];
 
         let (tip_view, tip_id, has_tip, tip_layers) = match tip_arr {
-            Some(t) => (&t.view, t.id, 1u32, t.layer_count.max(1)),
+            Some(t) => (
+                &t.view,
+                t.id,
+                if t.is_r8_alpha { 2u32 } else { 1u32 },
+                t.layer_count.max(1),
+            ),
             None => (dummy_tip_view, 0u64, 0u32, 1u32),
         };
         let (paper_view, paper_id, paper_size, has_paper) = match paper_tex {
@@ -4994,6 +5021,17 @@ impl GpuNaturalPaintEngine {
     #[inline]
     pub fn active_impasto_atlas(&self) -> (&wgpu::TextureView, &HashMap<TileCoord, u32>) {
         (&self.pools.height_array_view, &self.pools.coord_to_slot)
+    }
+
+    /// Drops all cached NaturalPaint & ColorMixing BindGroups so shrunken/released pool textures
+    /// are freed by DX12 immediately instead of being retained until the next stroke.
+    pub fn clear_cached_bind_groups(&mut self) {
+        self.cached_np_pickup_bg = None;
+        self.cached_np_raster_bg = None;
+        self.cached_cmix_pick_bg = None;
+        self.cached_cmix_stamp_bg = None;
+        self.cached_cmix_wet_h_bg = None;
+        self.cached_cmix_resolve_bg = None;
     }
 
     /// Explicitly cleans one preset's or all presets' persistent dirty GPU brush reservoirs.

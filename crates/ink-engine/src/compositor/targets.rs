@@ -268,6 +268,10 @@ impl DocMaskSig {
 
 static NEXT_VIEW_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+const MAX_DOC_MASK_ENTRIES: usize = 32;
+const MAX_DOC_MASK_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_STYLED_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+
 struct CachedDocMask {
     _texture: wgpu::Texture,
     view: wgpu::TextureView,
@@ -275,6 +279,7 @@ struct CachedDocMask {
     width: u32,
     height: u32,
     sig: DocMaskSig,
+    last_used_tick: u64,
 }
 
 #[derive(Default)]
@@ -283,12 +288,24 @@ pub struct DocMaskCache {
     /// when different tabs share identical layer IDs (e.g. imported PSD/CLIP docs) while keeping
     /// per-frame lookups completely allocation-free.
     entries: HashMap<String, HashMap<String, CachedDocMask>>,
+    lru_clock: u64,
     pub rebuilds: u64,
 }
 
 impl DocMaskCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[inline]
+    fn total_entries(&self) -> usize {
+        self.entries.values().map(|m| m.len()).sum()
+    }
+
+    #[inline]
+    fn next_tick(&mut self) -> u64 {
+        self.lru_clock = self.lru_clock.wrapping_add(1);
+        self.lru_clock
     }
 
     #[inline]
@@ -301,28 +318,77 @@ impl DocMaskCache {
     }
 
     /// Allocates or resizes the viewport-resolution `R8Unorm` render target for `(doc_id, layer_id)`,
-    /// records `sig`, increments `self.rebuilds`, and returns its `TextureView` ready for
-    /// GPU sparse-tile projection.
-    pub fn prepare_render_target(
+    /// enforces bounded LRU count & VRAM caps, records `sig`, increments `self.rebuilds`, and returns
+    /// `(&view, evicted_view_ids)`.
+    pub fn prepare_render_target_tracked(
         &mut self,
         device: &wgpu::Device,
         doc_id: &str,
         layer_id: &str,
         sig: DocMaskSig,
-    ) -> &wgpu::TextureView {
+    ) -> (&wgpu::TextureView, Vec<u64>) {
         let tex_w = sig.vp_w.max(1);
         let tex_h = sig.vp_h.max(1);
-        let doc_map = if self.entries.contains_key(doc_id) {
-            self.entries.get_mut(doc_id).expect("doc_id present")
-        } else {
-            self.entries.entry(doc_id.to_string()).or_default()
-        };
-        let recreate = doc_map
-            .get(layer_id)
+        let incoming_bytes = (tex_w as u64).saturating_mul(tex_h as u64);
+        let tick = self.next_tick();
+
+        let exists = self
+            .entries
+            .get(doc_id)
+            .is_some_and(|m| m.contains_key(layer_id));
+        let recreate = self
+            .entries
+            .get(doc_id)
+            .and_then(|m| m.get(layer_id))
             .map(|e| e.width != tex_w || e.height != tex_h)
             .unwrap_or(true);
 
+        let mut evicted_view_ids = Vec::new();
         if recreate {
+            // Evict least-recently-used viewport masks from other layers/docs if over count or
+            // byte budget (always keeping at least the incoming slot).
+            let existing_bytes = self
+                .entries
+                .get(doc_id)
+                .and_then(|m| m.get(layer_id))
+                .map(|e| (e.width as u64).saturating_mul(e.height as u64))
+                .unwrap_or(0);
+            while (!exists && self.total_entries() >= MAX_DOC_MASK_ENTRIES)
+                || (self.total_entries() > usize::from(exists)
+                    && self
+                        .allocated_vram_bytes()
+                        .saturating_sub(existing_bytes)
+                        .saturating_add(incoming_bytes)
+                        > MAX_DOC_MASK_BYTES)
+            {
+                let Some((lru_doc, lru_layer)) = self
+                    .entries
+                    .iter()
+                    .flat_map(|(d, m)| {
+                        m.iter()
+                            .filter(move |(l, _)| !(d == doc_id && l.as_str() == layer_id))
+                            .map(move |(l, e)| (d, l, e.last_used_tick))
+                    })
+                    .min_by_key(|(_, _, t)| *t)
+                    .map(|(d, l, _)| (d.clone(), l.clone()))
+                else {
+                    break;
+                };
+                if let Some(m) = self.entries.get_mut(&lru_doc) {
+                    if let Some(removed) = m.remove(&lru_layer) {
+                        evicted_view_ids.push(removed.view_id);
+                    }
+                    if m.is_empty() {
+                        self.entries.remove(&lru_doc);
+                    }
+                }
+            }
+
+            let doc_map = if self.entries.contains_key(doc_id) {
+                self.entries.get_mut(doc_id).expect("doc_id present")
+            } else {
+                self.entries.entry(doc_id.to_string()).or_default()
+            };
             let texture = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("ink-vp-doc-mask-r8"),
                 size: wgpu::Extent3d {
@@ -339,7 +405,7 @@ impl DocMaskCache {
                 view_formats: &[],
             });
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            doc_map.insert(
+            if let Some(old) = doc_map.insert(
                 layer_id.to_string(),
                 CachedDocMask {
                     _texture: texture,
@@ -348,13 +414,43 @@ impl DocMaskCache {
                     width: tex_w,
                     height: tex_h,
                     sig,
+                    last_used_tick: tick,
                 },
-            );
-        } else if let Some(entry) = doc_map.get_mut(layer_id) {
+            ) {
+                evicted_view_ids.push(old.view_id);
+            }
+        } else if let Some(entry) = self
+            .entries
+            .get_mut(doc_id)
+            .and_then(|m| m.get_mut(layer_id))
+        {
             entry.sig = sig;
+            entry.last_used_tick = tick;
         }
         self.rebuilds = self.rebuilds.saturating_add(1);
-        &doc_map.get(layer_id).expect("mask target prepared").view
+        (
+            &self
+                .entries
+                .get(doc_id)
+                .and_then(|m| m.get(layer_id))
+                .expect("mask target prepared")
+                .view,
+            evicted_view_ids,
+        )
+    }
+
+    /// Allocates or resizes the viewport-resolution `R8Unorm` render target for `(doc_id, layer_id)`,
+    /// records `sig`, increments `self.rebuilds`, and returns its `TextureView` ready for
+    /// GPU sparse-tile projection.
+    pub fn prepare_render_target(
+        &mut self,
+        device: &wgpu::Device,
+        doc_id: &str,
+        layer_id: &str,
+        sig: DocMaskSig,
+    ) -> &wgpu::TextureView {
+        self.prepare_render_target_tracked(device, doc_id, layer_id, sig)
+            .0
     }
 
     pub fn get_cached_view(&self, doc_id: &str, layer_id: &str) -> Option<&wgpu::TextureView> {
@@ -375,17 +471,49 @@ impl DocMaskCache {
             .map(|e| (&e.view, e.view_id))
     }
 
-    pub fn retain_layers(&mut self, doc_id: &str, valid_ids: &HashSet<&str>) {
+    /// Retains only layers present in `valid_ids` for `doc_id` and returns any evicted `view_id`s
+    /// so callers can remove stale bind groups immediately.
+    pub fn retain_layers_tracked(&mut self, doc_id: &str, valid_ids: &HashSet<&str>) -> Vec<u64> {
+        let mut evicted = Vec::new();
         if let Some(doc_map) = self.entries.get_mut(doc_id) {
-            doc_map.retain(|k, _| valid_ids.contains(k.as_str()));
+            doc_map.retain(|k, entry| {
+                let keep = valid_ids.contains(k.as_str());
+                if !keep {
+                    evicted.push(entry.view_id);
+                }
+                keep
+            });
             if doc_map.is_empty() {
                 self.entries.remove(doc_id);
             }
         }
+        evicted
+    }
+
+    pub fn retain_layers(&mut self, doc_id: &str, valid_ids: &HashSet<&str>) {
+        let _ = self.retain_layers_tracked(doc_id, valid_ids);
+    }
+
+    /// Removes all cached masks for `doc_id` and returns their evicted `view_id`s.
+    pub fn invalidate_document_tracked(&mut self, doc_id: &str) -> Vec<u64> {
+        self.entries
+            .remove(doc_id)
+            .map(|doc_map| doc_map.into_values().map(|e| e.view_id).collect())
+            .unwrap_or_default()
     }
 
     pub fn invalidate_document(&mut self, doc_id: &str) {
-        self.entries.remove(doc_id);
+        let _ = self.invalidate_document_tracked(doc_id);
+    }
+
+    /// Clears all cached masks across all documents and returns their evicted `view_id`s.
+    pub fn clear_tracked(&mut self) -> Vec<u64> {
+        let evicted: Vec<u64> = self
+            .entries
+            .drain()
+            .flat_map(|(_, doc_map)| doc_map.into_values().map(|e| e.view_id))
+            .collect();
+        evicted
     }
 
     pub fn clear(&mut self) {
@@ -413,7 +541,10 @@ pub struct StyledLayerEntry {
 }
 
 pub struct StyledLayerCache {
-    entries: HashMap<String, StyledLayerEntry>,
+    /// Two-level `(doc_id -> layer_id -> StyledLayerEntry)` map prevents cross-document layer ID
+    /// collisions, enables targeted `invalidate_document(doc_id)` eviction, and keeps per-frame
+    /// lookups allocation-free.
+    entries: HashMap<String, HashMap<String, StyledLayerEntry>>,
     max_entries: usize,
     frame: u64,
     pub hits: u64,
@@ -441,15 +572,24 @@ impl StyledLayerCache {
         self.frame = self.frame.saturating_add(1);
     }
 
+    pub fn len(&self) -> usize {
+        self.entries.values().map(|m| m.len()).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.values().all(|m| m.is_empty())
+    }
+
     /// Checks whether a cached styled texture exists with exact matching signature and dimensions.
     pub fn get_hit(
         &mut self,
+        doc_id: &str,
         layer_id: &str,
         sig: u64,
         w: u32,
         h: u32,
     ) -> Option<(&SurfaceRgba16F, u64)> {
-        let entry = self.entries.get_mut(layer_id)?;
+        let entry = self.entries.get_mut(doc_id)?.get_mut(layer_id)?;
         if entry.sig == sig && entry.surface.width == w && entry.surface.height == h {
             entry.last_used_frame = self.frame;
             self.hits = self.hits.saturating_add(1);
@@ -459,30 +599,73 @@ impl StyledLayerCache {
         }
     }
 
-    /// Allocates or resizes a cache slot for `layer_id`, evicting the LRU entry if over budget.
-    pub fn allocate_slot(
+    /// Allocates or resizes a cache slot for `(doc_id, layer_id)`, evicting global LRU entries
+    /// when over entry count OR VRAM byte budget (`MAX_STYLED_CACHE_BYTES`, keeping at least 2 slots
+    /// on 4K viewports so two styled layers don't thrash). Returns `(&surface, view_id, evicted_view_ids)`.
+    pub fn allocate_slot_tracked(
         &mut self,
         device: &wgpu::Device,
+        doc_id: &str,
         layer_id: &str,
         sig: u64,
         w: u32,
         h: u32,
-    ) -> (&SurfaceRgba16F, u64) {
-        if !self.entries.contains_key(layer_id) && self.entries.len() >= self.max_entries {
-            if let Some(lru_key) = self
+    ) -> (&SurfaceRgba16F, u64, Vec<u64>) {
+        let mut evicted_view_ids = Vec::new();
+        let exists = self
+            .entries
+            .get(doc_id)
+            .is_some_and(|doc_map| doc_map.contains_key(layer_id));
+        let incoming_bytes = (w.max(1) as u64).saturating_mul(h.max(1) as u64).saturating_mul(8);
+        let existing_bytes = self
+            .entries
+            .get(doc_id)
+            .and_then(|m| m.get(layer_id))
+            .map(|e| (e.surface.width as u64) * (e.surface.height as u64) * 8)
+            .unwrap_or(0);
+        // Allow at least 2 styled layers even on 4K/5K viewports, while capping runaway VRAM.
+        let effective_byte_cap = MAX_STYLED_CACHE_BYTES.max(incoming_bytes.saturating_mul(2));
+
+        while (!exists && self.len() >= self.max_entries)
+            || (self.len() > usize::from(exists).max(1)
+                && self
+                    .allocated_vram_bytes()
+                    .saturating_sub(existing_bytes)
+                    .saturating_add(incoming_bytes)
+                    > effective_byte_cap)
+        {
+            let Some((lru_doc, lru_layer)) = self
                 .entries
                 .iter()
-                .min_by_key(|(_, e)| e.last_used_frame)
-                .map(|(k, _)| k.clone())
-            {
-                self.entries.remove(&lru_key);
+                .flat_map(|(d, doc_map)| {
+                    doc_map
+                        .iter()
+                        .filter(move |(l, _)| !(d == doc_id && l.as_str() == layer_id))
+                        .map(move |(l, e)| (d, l, e.last_used_frame))
+                })
+                .min_by_key(|(_, _, last_used)| *last_used)
+                .map(|(d, l, _)| (d.clone(), l.clone()))
+            else {
+                break;
+            };
+            if let Some(doc_map) = self.entries.get_mut(&lru_doc) {
+                if let Some(removed) = doc_map.remove(&lru_layer) {
+                    evicted_view_ids.push(removed.view_id);
+                }
+                if doc_map.is_empty() {
+                    self.entries.remove(&lru_doc);
+                }
             }
         }
 
         let frame = self.frame;
         self.rebuilds = self.rebuilds.saturating_add(1);
-        let entry = self
-            .entries
+        let doc_map = if self.entries.contains_key(doc_id) {
+            self.entries.get_mut(doc_id).expect("doc_id present")
+        } else {
+            self.entries.entry(doc_id.to_string()).or_default()
+        };
+        let entry = doc_map
             .entry(layer_id.to_string())
             .or_insert_with(|| StyledLayerEntry {
                 surface: SurfaceRgba16F::new(device, "ink-styled-layer-cache", w, h),
@@ -494,26 +677,81 @@ impl StyledLayerCache {
             .surface
             .ensure_size(device, "ink-styled-layer-cache", w, h)
         {
+            evicted_view_ids.push(entry.view_id);
             entry.view_id = NEXT_VIEW_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         entry.sig = sig;
         entry.last_used_frame = frame;
-        (&entry.surface, entry.view_id)
+        (&entry.surface, entry.view_id, evicted_view_ids)
+    }
+
+    /// Allocates or resizes a cache slot for `(doc_id, layer_id)`, evicting the LRU entry if over budget.
+    pub fn allocate_slot(
+        &mut self,
+        device: &wgpu::Device,
+        doc_id: &str,
+        layer_id: &str,
+        sig: u64,
+        w: u32,
+        h: u32,
+    ) -> (&SurfaceRgba16F, u64) {
+        let (surf, vid, _) = self.allocate_slot_tracked(device, doc_id, layer_id, sig, w, h);
+        (surf, vid)
+    }
+
+    /// Clears all cached styled layers across all documents and returns their evicted `view_id`s.
+    pub fn clear_tracked(&mut self) -> Vec<u64> {
+        self.entries
+            .drain()
+            .flat_map(|(_, doc_map)| doc_map.into_values().map(|e| e.view_id))
+            .collect()
     }
 
     pub fn clear(&mut self) {
         self.entries.clear();
     }
 
-    pub fn retain_layers(&mut self, valid_ids: &HashSet<&str>) {
-        self.entries.retain(|k, _| valid_ids.contains(k.as_str()));
+    /// Removes all cached styled layers belonging to `doc_id` and returns their evicted `view_id`s.
+    pub fn invalidate_document_tracked(&mut self, doc_id: &str) -> Vec<u64> {
+        self.entries
+            .remove(doc_id)
+            .map(|doc_map| doc_map.into_values().map(|e| e.view_id).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn invalidate_document(&mut self, doc_id: &str) {
+        let _ = self.invalidate_document_tracked(doc_id);
+    }
+
+    /// Retains only layers present in `valid_ids` for `doc_id` and returns any evicted `view_id`s.
+    pub fn retain_layers_tracked(&mut self, doc_id: &str, valid_ids: &HashSet<&str>) -> Vec<u64> {
+        let mut evicted = Vec::new();
+        if let Some(doc_map) = self.entries.get_mut(doc_id) {
+            doc_map.retain(|k, entry| {
+                let keep = valid_ids.contains(k.as_str());
+                if !keep {
+                    evicted.push(entry.view_id);
+                }
+                keep
+            });
+            if doc_map.is_empty() {
+                self.entries.remove(doc_id);
+            }
+        }
+        evicted
+    }
+
+    pub fn retain_layers(&mut self, doc_id: &str, valid_ids: &HashSet<&str>) {
+        let _ = self.retain_layers_tracked(doc_id, valid_ids);
     }
 
     /// Estimated VRAM bytes currently occupied by all cached `Rgba16Float` styled layer targets.
     pub fn allocated_vram_bytes(&self) -> u64 {
         let mut total = 0u64;
-        for e in self.entries.values() {
-            total = total.saturating_add((e.surface.width as u64) * (e.surface.height as u64) * 8);
+        for doc_map in self.entries.values() {
+            for e in doc_map.values() {
+                total = total.saturating_add((e.surface.width as u64) * (e.surface.height as u64) * 8);
+            }
         }
         total
     }
@@ -708,14 +946,24 @@ impl CompositorTargets {
     /// Shrinks oversized slack-allocated textures down to `round_up_slack(width, height)` after idle.
     /// Returns `true` if backing textures were reallocated.
     pub fn trim_to_logical_size(&mut self, device: &wgpu::Device) -> bool {
+        self.trim_to_logical_size_with_margin(device, RESIZE_SLACK_STEP)
+    }
+
+    /// Shrinks slack-allocated textures whenever `alloc` exceeds `round_up_slack(width, height) + margin`.
+    /// Passing `margin = 0` immediately reclaims VRAM on explicit `render_scale` reductions.
+    pub fn trim_to_logical_size_with_margin(
+        &mut self,
+        device: &wgpu::Device,
+        margin: u32,
+    ) -> bool {
         if !self.use_slack {
             return false;
         }
         let max_dim = device.limits().max_texture_dimension_2d.min(16384).max(1);
         let target_w = round_up_slack(self.width, max_dim);
         let target_h = round_up_slack(self.height, max_dim);
-        if self.alloc_width > target_w + RESIZE_SLACK_STEP
-            || self.alloc_height > target_h + RESIZE_SLACK_STEP
+        if self.alloc_width > target_w.saturating_add(margin)
+            || self.alloc_height > target_h.saturating_add(margin)
         {
             self.reallocate_all(device, target_w, target_h);
             return true;
@@ -977,6 +1225,23 @@ impl CompositorTargets {
             if self.impasto_lit_scratch.take().is_some() {
                 dropped = true;
             }
+        }
+        dropped
+    }
+
+    /// Releases every lazily-allocated surface (3-slice caches, backdrop scratch, nested stacks,
+    /// live-stroke, layer styles, impasto), leaving only `final_scene` and the 1×1 dummies.
+    /// Caller MUST invalidate `stack_tracker`, `live_stroke`, `last_final_scene_sig`, and `bg_cache`.
+    pub fn release_all_optional_surfaces(&mut self) -> bool {
+        let mut dropped = self.trim_unused_stacks(0, 0, 0, true, true, true);
+        if self.backdrop_scratch.take().is_some() {
+            dropped = true;
+        }
+        if self.below_active_cache.take().is_some() {
+            dropped = true;
+        }
+        if self.above_active_cache.take().is_some() {
+            dropped = true;
         }
         dropped
     }

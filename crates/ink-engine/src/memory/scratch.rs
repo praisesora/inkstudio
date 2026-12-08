@@ -323,6 +323,15 @@ impl FileScratchBackend {
         }
     }
 
+    fn fnv1a64(bytes: &[u8]) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h
+    }
+
     fn sanitize(raw: &str) -> String {
         let s: String = raw
             .chars()
@@ -335,9 +344,11 @@ impl FileScratchBackend {
             })
             .collect();
         if s.is_empty() {
-            "default".to_string()
-        } else {
+            format!("default_{:08x}", Self::fnv1a64(raw.as_bytes()) as u32)
+        } else if s == raw {
             s
+        } else {
+            format!("{}_{:016x}", s, Self::fnv1a64(raw.as_bytes()))
         }
     }
 
@@ -390,22 +401,21 @@ impl ScratchBackend for FileScratchBackend {
 
         for (key, payload, compressed) in prepared {
             let need = payload.len() as u64;
-            let (offset, capacity) = if let Some(prev) = arena.entries.remove(&key) {
-                if need <= prev.capacity {
-                    (prev.offset, prev.capacity)
-                } else {
-                    arena.release_block(prev.offset, prev.capacity);
-                    arena.alloc_block(need)
-                }
-            } else {
-                arena.alloc_block(need)
-            };
-            let f = arena.ensure_file()?;
-            f.seek(SeekFrom::Start(offset))
-                .map_err(|e| format!("Failed to seek scratch arena: {e}"))?;
-            f.write_all(&payload)
-                .map_err(|e| format!("Failed to write scratch arena: {e}"))?;
-            arena.entries.insert(
+            // Allocate fresh block first & keep previous entry intact until write succeeds (ENOSPC safe).
+            let (offset, capacity) = arena.alloc_block(need);
+            let write_res = (|| -> Result<(), String> {
+                let f = arena.ensure_file()?;
+                f.seek(SeekFrom::Start(offset))
+                    .map_err(|e| format!("Failed to seek scratch arena: {e}"))?;
+                f.write_all(&payload)
+                    .map_err(|e| format!("Failed to write scratch arena: {e}"))?;
+                Ok(())
+            })();
+            if let Err(err) = write_res {
+                arena.release_block(offset, capacity);
+                return Err(err);
+            }
+            if let Some(prev) = arena.entries.insert(
                 key,
                 ArenaBlock {
                     offset,
@@ -413,7 +423,9 @@ impl ScratchBackend for FileScratchBackend {
                     payload_len: payload.len() as u32,
                     compressed,
                 },
-            );
+            ) {
+                arena.release_block(prev.offset, prev.capacity);
+            }
         }
         if let Some(ref mut f) = arena.file {
             f.flush()

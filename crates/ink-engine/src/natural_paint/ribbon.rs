@@ -181,25 +181,31 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let rho = max(length(duv_dx * tdims), length(duv_dy * tdims));
         let tip_lod = max(0.0, log2(max(rho, 1e-4)));
         let tex = textureSampleLevel(tip_array, lin_sampler, uv, slice, tip_lod);
-        // Tip textures are uploaded premultiplied (with premultiplied mipmaps), so unpremultiplying
-        // recovers exact straight RGB with ZERO white or dark edge halos!
+        // flags.z == 2u indicates a 1-channel R8Unorm alpha-mask tip (alpha in .r, white RGB);
+        // flags.z == 1u indicates a premultiplied Rgba8Unorm tip (unpremultiplied for color/dual-tone).
+        let is_r8_tip = (u.flags.z == 2u);
+        let tip_alpha = select(tex.a, tex.r, is_r8_tip);
         let straight = select(
-            vec3<f32>(0.0),
-            clamp(tex.rgb / max(tex.a, 1e-5), vec3<f32>(0.0), vec3<f32>(1.0)),
-            tex.a > 1e-5,
+            select(
+                vec3<f32>(0.0),
+                clamp(tex.rgb / max(tex.a, 1e-5), vec3<f32>(0.0), vec3<f32>(1.0)),
+                tex.a > 1e-5,
+            ),
+            vec3<f32>(1.0),
+            is_r8_tip,
         );
         if (u.flags.x != 0u) {
             // Full-color tip image (`isColorTip`)
             out_rgb = straight;
-            mask_a = tex.a;
+            mask_a = tip_alpha;
         } else if (u.flags.y != 0u) {
             // Dual-tone tip (`isDualToneTip`: dark luminance -> fg, bright luminance -> bg)
             let lum = dot(straight, vec3<f32>(0.299, 0.587, 0.114));
             out_rgb = mix(in.fg_alpha.rgb, in.sub_bg.yzw, lum);
-            mask_a = tex.a;
+            mask_a = tip_alpha;
         } else {
             // Alpha mask tip
-            mask_a = tex.a;
+            mask_a = tip_alpha;
         }
     } else {
         // Analytical soft-edge ribbon strip when no custom tip texture is bound
@@ -424,9 +430,36 @@ impl RibbonMeshBuilder {
 
         let exit_vel_screen = exit_vel_doc * (self.viewport_zoom as f64);
 
-        for &pt in points {
+        for &raw_pt in points {
+            // A single NaN / ±Inf input point would poison the spine (arc length, bounds and
+            // every later vertex): drop it, and neutralize non-finite sensor channels.
+            if !(raw_pt.x.is_finite() && raw_pt.y.is_finite()) {
+                continue;
+            }
+            let mut pt = raw_pt;
+            if !pt.pressure.is_finite() {
+                pt.pressure = 1.0;
+            }
+            if !pt.velocity.is_finite() {
+                pt.velocity = 0.0;
+            }
+            if !pt.tilt_x.is_finite() {
+                pt.tilt_x = 0.0;
+            }
+            if !pt.tilt_y.is_finite() {
+                pt.tilt_y = 0.0;
+            }
+            if !pt.twist.is_finite() {
+                pt.twist = 0.0;
+            }
+            if !pt.width.is_finite() {
+                pt.width = 0.0;
+            }
             let px = pt.x as f32;
             let py = pt.y as f32;
+            if !(px.is_finite() && py.is_finite()) {
+                continue;
+            }
             let pressure = if config.use_pressure {
                 pt.pressure.clamp(0.0, 1.0)
             } else {
@@ -724,6 +757,10 @@ impl RibbonMeshBuilder {
         stroke_angle_rad: f64,
         config: &NativeBrushConfig,
     ) -> (usize, bool, bool) {
+        // Bound the per-repeat cache: an absurd `tile_idx` (e.g. from a saturated float cast) would
+        // otherwise grow this Vec until OOM. Real strokes stay far below this many tip repeats.
+        const MAX_RIBBON_TILE_META: usize = 1 << 20;
+        let tile_idx = tile_idx.min(MAX_RIBBON_TILE_META);
         while self.tile_meta_cache.len() <= tile_idx {
             let idx = self.tile_meta_cache.len();
             let sub = select_sub_tip_index(
@@ -841,12 +878,18 @@ impl RibbonMeshBuilder {
 
             // Split cleanly across integer tile-U boundaries so multi-subTip & flip transitions
             // happen at exact UV 0/1 seams with zero stretching!
+            if !u0_raw.is_finite() || !u1_raw.is_finite() {
+                // Degenerate arc length (zero-length stroke / NaN pressure): no valid UVs.
+                continue;
+            }
             let u_span = (u1_raw - u0_raw).max(1e-6);
             let mut split_ts: Vec<f32> = Vec::with_capacity(4);
             split_ts.push(0.0);
             if config.ribbon_repeat_mode != RibbonRepeatMode::Once {
-                let first_int = u0_raw.floor() as i32 + 1;
-                let last_int = u1_raw.floor() as i32;
+                let first_int = (u0_raw.floor() as i32).saturating_add(1);
+                // A single segment never legitimately spans thousands of tip repeats; bound the
+                // loop so a pathological span cannot hang the render thread.
+                let last_int = (u1_raw.floor() as i32).min(first_int.saturating_add(4096));
                 for k in first_int..=last_int {
                     let t = ((k as f32 - u0_raw) / u_span).clamp(0.0, 1.0);
                     if t > 1e-4 && t < 1.0 - 1e-4 {
@@ -938,13 +981,12 @@ impl RibbonMeshBuilder {
                     let outer_sign = if cross > 0.0 { 1.0 } else { -1.0 };
                     let a0 = (n0.1 * outer_sign).atan2(n0.0 * outer_sign);
                     let a1 = (n1.1 * outer_sign).atan2(n1.0 * outer_sign);
-                    let mut delta = a1 - a0;
-                    while delta > PI {
-                        delta -= 2.0 * PI;
-                    }
-                    while delta < -PI {
-                        delta += 2.0 * PI;
-                    }
+                    let raw_delta = a1 - a0;
+                    let delta = if raw_delta.is_finite() {
+                        (raw_delta + PI).rem_euclid(2.0 * PI) - PI
+                    } else {
+                        0.0
+                    };
                     let steps = ((delta.abs() / BEVEL_ANGLE_THRESHOLD_RAD).ceil() as usize).clamp(1, 8);
                     let tile_idx = (u1_raw + 1e-5).floor().max(0.0) as usize;
                     let bevel_angle_rad = (d0.1 as f64).atan2(d0.0 as f64);
@@ -1051,17 +1093,36 @@ fn compute_verts_bounds(verts: &[RibbonVertex]) -> Option<(f32, f32, f32, f32)> 
 }
 
 /// Computes the set of `256×256` [`TileCoord`]s overlapped by `verts` triangles.
-pub fn collect_ribbon_touched_tiles(verts: &[RibbonVertex]) -> HashSet<TileCoord> {
+/// Tiles covered by the ribbon triangles, clamped to the `doc_width × doc_height` canvas.
+/// Triangles with non-finite vertices (NaN / ±Inf from degenerate input) are skipped: their
+/// bounding box would otherwise saturate to `i32::MIN..=i32::MAX` and allocate billions of tiles.
+pub fn collect_ribbon_touched_tiles(
+    verts: &[RibbonVertex],
+    doc_width: u32,
+    doc_height: u32,
+) -> HashSet<TileCoord> {
     let mut touched = HashSet::new();
+    let ts = TILE_SIZE as i32;
+    let max_tx = (doc_width.max(1).saturating_sub(1) / TILE_SIZE as u32) as i32;
+    let max_ty = (doc_height.max(1).saturating_sub(1) / TILE_SIZE as u32) as i32;
     for tri in verts.as_chunks::<3>().0 {
+        if tri
+            .iter()
+            .any(|v| !v.doc_pos[0].is_finite() || !v.doc_pos[1].is_finite())
+        {
+            continue;
+        }
         let min_x = tri[0].doc_pos[0].min(tri[1].doc_pos[0]).min(tri[2].doc_pos[0]) - 1.0;
         let min_y = tri[0].doc_pos[1].min(tri[1].doc_pos[1]).min(tri[2].doc_pos[1]) - 1.0;
         let max_x = tri[0].doc_pos[0].max(tri[1].doc_pos[0]).max(tri[2].doc_pos[0]) + 1.0;
         let max_y = tri[0].doc_pos[1].max(tri[1].doc_pos[1]).max(tri[2].doc_pos[1]) + 1.0;
-        let tx0 = (min_x.floor() as i32).div_euclid(TILE_SIZE as i32);
-        let ty0 = (min_y.floor() as i32).div_euclid(TILE_SIZE as i32);
-        let tx1 = (max_x.ceil() as i32).div_euclid(TILE_SIZE as i32);
-        let ty1 = (max_y.ceil() as i32).div_euclid(TILE_SIZE as i32);
+        let tx0 = (min_x.floor() as i32).div_euclid(ts).max(0);
+        let ty0 = (min_y.floor() as i32).div_euclid(ts).max(0);
+        let tx1 = (max_x.ceil() as i32).div_euclid(ts).min(max_tx);
+        let ty1 = (max_y.ceil() as i32).div_euclid(ts).min(max_ty);
+        if tx0 > tx1 || ty0 > ty1 {
+            continue;
+        }
         for ty in ty0..=ty1 {
             for tx in tx0..=tx1 {
                 touched.insert(TileCoord::new(tx, ty));
@@ -1363,16 +1424,35 @@ impl GpuRibbonPipeline {
         for (i, &(coord, _, _)) in targets.iter().enumerate() {
             target_map.insert(coord, i);
         }
+        // Bounds of the target tiles: a triangle's tile range is clamped to them, so one huge
+        // (or ±Inf / NaN) triangle can never turn the binning loop into billions of iterations.
+        let (mut bx0, mut by0, mut bx1, mut by1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+        for &(coord, _, _) in targets {
+            bx0 = bx0.min(coord.tx);
+            by0 = by0.min(coord.ty);
+            bx1 = bx1.max(coord.tx);
+            by1 = by1.max(coord.ty);
+        }
         let mut tile_bins: Vec<Vec<u32>> = vec![Vec::new(); targets.len()];
         for (tri_idx, tri) in verts.as_chunks::<3>().0.iter().enumerate() {
+            if !tri
+                .iter()
+                .all(|v| v.doc_pos[0].is_finite() && v.doc_pos[1].is_finite())
+            {
+                continue;
+            }
             let min_x = tri[0].doc_pos[0].min(tri[1].doc_pos[0]).min(tri[2].doc_pos[0]) - 1.0;
             let min_y = tri[0].doc_pos[1].min(tri[1].doc_pos[1]).min(tri[2].doc_pos[1]) - 1.0;
             let max_x = tri[0].doc_pos[0].max(tri[1].doc_pos[0]).max(tri[2].doc_pos[0]) + 1.0;
             let max_y = tri[0].doc_pos[1].max(tri[1].doc_pos[1]).max(tri[2].doc_pos[1]) + 1.0;
-            let tx0 = (min_x.floor() as i32).div_euclid(TILE_SIZE as i32);
-            let ty0 = (min_y.floor() as i32).div_euclid(TILE_SIZE as i32);
-            let tx1 = (max_x.ceil() as i32).div_euclid(TILE_SIZE as i32);
-            let ty1 = (max_y.ceil() as i32).div_euclid(TILE_SIZE as i32);
+            // `as i32` saturates for huge finite values, then the range is clamped to targets.
+            let tx0 = (min_x.floor() as i32).div_euclid(TILE_SIZE as i32).max(bx0);
+            let ty0 = (min_y.floor() as i32).div_euclid(TILE_SIZE as i32).max(by0);
+            let tx1 = (max_x.ceil() as i32).div_euclid(TILE_SIZE as i32).min(bx1);
+            let ty1 = (max_y.ceil() as i32).div_euclid(TILE_SIZE as i32).min(by1);
+            if tx0 > tx1 || ty0 > ty1 {
+                continue;
+            }
             let base = (tri_idx * 3) as u32;
             for ty in ty0..=ty1 {
                 for tx in tx0..=tx1 {
@@ -1430,7 +1510,13 @@ impl GpuRibbonPipeline {
             CspPaperTextureMode::ColorBurn => 8.0,
         };
         let (tip_view, tip_id, has_tip, tip_w, tip_h) = match tip_arr {
-            Some(t) => (&t.view, t.id, 1u32, t.width as f32, t.height as f32),
+            Some(t) => (
+                &t.view,
+                t.id,
+                if t.is_r8_alpha { 2u32 } else { 1u32 },
+                t.width as f32,
+                t.height as f32,
+            ),
             None => (dummy_tip_view, 0u64, 0u32, 64.0, 64.0),
         };
         let (paper_view, paper_id, has_paper) = match paper_tex {

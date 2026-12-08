@@ -92,8 +92,8 @@ fn sample_paper_grain_height(
         rot_uv + vec2<f32>(0.32, -0.24) * inv_dims,
         paper_lod,
     );
-    let sample_rgba = (sample_a + sample_b) * 0.5;
-    var h = dot(sample_rgba.rgb, vec3<f32>(0.299, 0.587, 0.114));
+    // Paper textures are stored as 1-channel R8Unorm luminance heightfields (r = Rec.601 luma).
+    var h = (sample_a.r + sample_b.r) * 0.5;
 
     // Apply brightness (-100..100 normalized to -1..1) and contrast (-100..100)
     let b_norm = clamp(brightness * 0.01, -1.0, 1.0);
@@ -503,11 +503,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
         let dab_diam = max(vec2<f32>(0.5), in.half_size * 2.0);
         let tip_lod = max(0.0, log2(max(tip_dims.x / dab_diam.x, tip_dims.y / dab_diam.y)));
         let tex = textureSampleLevel(tip_tex_array, tip_sampler, uv, layer_i, tip_lod);
-        shape_a = tex.a;
+        // flags0.x == 2u indicates a 1-channel R8Unorm alpha-mask tip (alpha in .r, white RGB);
+        // flags0.x == 1u indicates a premultiplied Rgba8Unorm tip (color/dual-tone/non-white).
+        let is_r8_tip = (u.flags0.x == 2u);
+        shape_a = select(tex.a, tex.r, is_r8_tip);
         let straight_rgb = select(
-            vec3<f32>(0.0),
-            clamp(tex.rgb / max(tex.a, 1e-5), vec3<f32>(0.0), vec3<f32>(1.0)),
-            tex.a > 1e-5,
+            select(
+                vec3<f32>(0.0),
+                clamp(tex.rgb / max(tex.a, 1e-5), vec3<f32>(0.0), vec3<f32>(1.0)),
+                tex.a > 1e-5,
+            ),
+            vec3<f32>(1.0),
+            is_r8_tip,
         );
         if (u.flags0.y != 0u) {{
             // Color tip preserves unpremultiplied embedded RGB with zero edge fringe
@@ -707,11 +714,18 @@ fn composite_dab(
         let dab_diam = max(vec2<f32>(0.5), vec2<f32>(hw, hh) * 2.0);
         let tip_lod = max(0.0, log2(max(tip_dims.x / dab_diam.x, tip_dims.y / dab_diam.y)));
         let tex = textureSampleLevel(tip_tex_array, tip_sampler, uv, layer_i, tip_lod);
-        shape_a = tex.a;
+        // flags0.x == 2u indicates a 1-channel R8Unorm alpha-mask tip (alpha in .r, white RGB);
+        // flags0.x == 1u indicates a premultiplied Rgba8Unorm tip (color/dual-tone/non-white).
+        let is_r8_tip = (u.flags0.x == 2u);
+        shape_a = select(tex.a, tex.r, is_r8_tip);
         let straight_rgb = select(
-            vec3<f32>(0.0),
-            clamp(tex.rgb / max(tex.a, 1e-5), vec3<f32>(0.0), vec3<f32>(1.0)),
-            tex.a > 1e-5,
+            select(
+                vec3<f32>(0.0),
+                clamp(tex.rgb / max(tex.a, 1e-5), vec3<f32>(0.0), vec3<f32>(1.0)),
+                tex.a > 1e-5,
+            ),
+            vec3<f32>(1.0),
+            is_r8_tip,
         );
         if (u.flags0.y != 0u) {{
             rgb = straight_rgb;

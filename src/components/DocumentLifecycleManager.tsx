@@ -63,13 +63,16 @@ import {
 import { installReloadGuard } from '../utils/reloadGuard';
 import { reportSplashProgress } from '../utils/splashBridge';
 import {
+  createZeroCopyPathDescriptorFile,
   findOpenDocumentBySourcePath,
+  isNativeZeroCopyOpenFormat,
   isTauriDesktop,
   listenForOpenFiles,
   normalizePathForComparison,
   readTauriPathAsFile,
   takePendingOpenFiles,
 } from '../utils/osFileOpen';
+import { extractFilenameFromPath, getExtensionLower } from '../utils/fileDropImport';
 import { getRememberedSaveDir, rememberSaveDir } from '../utils/fileSaveDialog';
 import {
   closeNativeDocument,
@@ -194,6 +197,10 @@ interface ProcessFileOptions {
   sourcePath?: string;
   docId?: string;
   isStarred?: boolean;
+  /** Optional file size hint (e.g. from RecentDocument) when opening zero-copy directly from disk. */
+  fileSizeHint?: number;
+  /** When true, rethrows errors to the caller instead of showing an alertDialog (used by Recent fallback). */
+  rethrowOnError?: boolean;
 }
 
 interface NativePickOpenPathResponse {
@@ -971,35 +978,22 @@ export function useDocumentLifecycle({
           options?.docId && !alreadyOpenId
             ? options.docId
             : `doc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-        const openedExt = file.name.includes('.')
-          ? file.name.slice(file.name.lastIndexOf('.')).toLowerCase()
-          : '';
         const fileHandle = options?.handle ?? undefined;
         const fileWithPath = file as FileWithOptionalPath;
         const candidateSourcePath = options?.sourcePath || fileWithPath.path || null;
         const realDiskPath = isRealNativeDiskPath(candidateSourcePath)
           ? candidateSourcePath
           : null;
+        const openedExt =
+          (realDiskPath ? getExtensionLower(realDiskPath) : '') || getExtensionLower(file.name);
 
         const isNativeZeroCopyFormat =
-          openedExt === '.ink' ||
-          openedExt === '.clip' ||
-          openedExt === '.csp' ||
-          openedExt === '.lip' ||
-          openedExt === '.psd' ||
-          openedExt === '.psb' ||
-          openedExt === '.png' ||
-          openedExt === '.jpg' ||
-          openedExt === '.jpeg' ||
-          openedExt === '.webp' ||
-          openedExt === '.bmp' ||
-          openedExt === '.gif' ||
-          openedExt === '.ico' ||
-          openedExt === '.tif' ||
-          openedExt === '.tiff';
+          isNativeZeroCopyOpenFormat(file.name) ||
+          (realDiskPath !== null && isNativeZeroCopyOpenFormat(realDiskPath));
 
         let doc: LoadedDocument;
         let openedDirectlyInRust = false;
+        let nativeFileSizeBytes: number | undefined;
 
         if (isNativeCanvasActive() && isNativeZeroCopyFormat) {
           // Phase 6 Zero-Copy Rust Hydration: parses .ink / .clip / .psd / WIC raster images directly into
@@ -1032,6 +1026,7 @@ export function useDocumentLifecycle({
           }
           openedDirectlyInRust = true;
           nativeOpenedDocId = newDocId;
+          nativeFileSizeBytes = nativeRes.fileSizeBytes;
           doc = {
             name: nativeRes.doc.name || file.name,
             dimensions: nativeRes.doc.dimensions,
@@ -1168,7 +1163,7 @@ export function useDocumentLifecycle({
           path:
             resolvedSourcePath ||
             `C:\\Users\\Artist\\Documents\\InkStudio\\${file.name}`,
-          size: file.size || 1048576,
+          size: file.size || nativeFileSizeBytes || options?.fileSizeHint || 1048576,
           coverUrl: doc.previewDataUrl || doc.layers[0]?.thumbnailUrl,
           isStarred: options?.isStarred ?? false,
           fileType: openedExt || undefined,
@@ -1198,6 +1193,9 @@ export function useDocumentLifecycle({
             void switchNativeDocument(fallbackActiveId);
           }
           void closeNativeDocument(nativeOpenedDocId);
+        }
+        if (options?.rethrowOnError) {
+          throw err;
         }
         console.error('Failed to open file:', err);
         const errMsg = err instanceof Error ? err.message : String(err);
@@ -1604,25 +1602,39 @@ export function useDocumentLifecycle({
               showToast(t('Switched to {name}', { name: existing.name }));
               return;
             }
-            try {
-              const file = await readTauriPathAsFile(chosenPath);
-              const fallbackMeta = resolveRecentFallbackMatch(
-                options?.recentFallback,
-                picked.fileName || file.name,
-                chosenPath
-              );
-              await handleProcessFile(file, {
+            const chosenFileName = picked.fileName || extractFilenameFromPath(chosenPath);
+            const fallbackMeta = resolveRecentFallbackMatch(
+              options?.recentFallback,
+              chosenFileName,
+              chosenPath
+            );
+            if (
+              isNativeCanvasActive() &&
+              isRealNativeDiskPath(chosenPath) &&
+              isNativeZeroCopyOpenFormat(chosenPath)
+            ) {
+              // Zero-copy native disk open: skip `read_file_binary` + JS `File` buffer copy
+              const descriptorFile = createZeroCopyPathDescriptorFile(chosenPath, chosenFileName);
+              await handleProcessFile(descriptorFile, {
                 sourcePath: chosenPath,
                 ...fallbackMeta,
               });
-            } catch (readErr: unknown) {
-              console.error('Failed to open selected file:', chosenPath, readErr);
-              const errMsg = readErr instanceof Error ? readErr.message : String(readErr);
-              void uiStoreActions.alertDialog({
-                title: t('Could Not Open File'),
-                message: t('Could not open "{name}".', { name: picked.fileName || chosenPath }),
-                detail: errMsg || t('File could not be read.'),
-              });
+            } else {
+              try {
+                const file = await readTauriPathAsFile(chosenPath);
+                await handleProcessFile(file, {
+                  sourcePath: chosenPath,
+                  ...fallbackMeta,
+                });
+              } catch (readErr: unknown) {
+                console.error('Failed to open selected file:', chosenPath, readErr);
+                const errMsg = readErr instanceof Error ? readErr.message : String(readErr);
+                void uiStoreActions.alertDialog({
+                  title: t('Could Not Open File'),
+                  message: t('Could not open "{name}".', { name: chosenFileName || chosenPath }),
+                  detail: errMsg || t('File could not be read.'),
+                });
+              }
             }
             return;
           }
@@ -2057,34 +2069,52 @@ export function useDocumentLifecycle({
       const hasRealDiskPath = isRealNativeDiskPath(doc.path);
 
       if (isTauriDesktop() && hasRealDiskPath) {
-        try {
-          const { invoke } = await import('@tauri-apps/api/core');
-          let bytes: Uint8Array;
+        if (isNativeCanvasActive() && isNativeZeroCopyOpenFormat(doc.path)) {
+          // Zero-copy native disk open: let Rust read & parse directly from `doc.path`
           try {
-            const buf = await invoke<ArrayBuffer>('read_file_binary', { path: doc.path });
-            bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
-          } catch (binErr) {
-            const msg = binErr instanceof Error ? binErr.message : String(binErr);
-            if (msg.toLowerCase().includes('not found') || msg.toLowerCase().includes('unknown')) {
-              const arr = await invoke<number[]>('read_file_from_disk', { path: doc.path });
-              bytes = new Uint8Array(arr);
-            } else {
-              throw binErr;
+            const descriptorFile = createZeroCopyPathDescriptorFile(doc.path, doc.title);
+            await handleProcessFile(descriptorFile, {
+              sourcePath: doc.path,
+              docId: doc.id,
+              isStarred: doc.isStarred,
+              fileSizeHint: doc.size,
+              rethrowOnError: true,
+            });
+            return;
+          } catch (err) {
+            console.warn('Direct zero-copy disk open via native engine failed:', err);
+            const errMsg = err instanceof Error ? err.message : String(err);
+            const isDiskAccessError =
+              /not found|no such file|cannot find|os error 2|os error 3|os error 5|permission denied|not authorized|access is denied|access denied|does not exist|inaccessible|failed to resolve canonical|outside allowed|failed to read|could not read|failed to open/i.test(
+                errMsg
+              );
+            if (!isDiskAccessError) {
+              void uiStoreActions.alertDialog({
+                title: t('Could Not Open File'),
+                message: t('Could not open "{name}".', { name: doc.title || doc.path }),
+                detail: errMsg || t('Unsupported or corrupted file.'),
+              });
+              return;
             }
           }
-          if (bytes.byteLength > 0) {
-            const copy = new Uint8Array(bytes.byteLength);
-            copy.set(bytes);
-            const file = new File([copy.buffer], doc.title, { type: 'application/octet-stream' });
-            await handleProcessFile(file, {
+        } else {
+          try {
+            const file = await readTauriPathAsFile(doc.path);
+            const pathExt = getExtensionLower(doc.path);
+            const titleExt = doc.title ? getExtensionLower(doc.title) : '';
+            const namedFile =
+              doc.title && doc.title !== file.name && (!pathExt || titleExt === pathExt)
+                ? new File([file], doc.title, { type: file.type })
+                : file;
+            await handleProcessFile(namedFile, {
               sourcePath: doc.path,
               docId: doc.id,
               isStarred: doc.isStarred,
             });
             return;
+          } catch (err) {
+            console.warn('Direct disk read via Tauri failed:', err);
           }
-        } catch (err) {
-          console.warn('Direct disk read via Tauri failed:', err);
         }
       }
 
@@ -2148,17 +2178,27 @@ export function useDocumentLifecycle({
             continue;
           }
 
-          try {
-            const file = await readTauriPathAsFile(filePath);
-            await handleProcessFile(file, { sourcePath: filePath });
-          } catch (err: unknown) {
-            console.error('Failed to open file from OS path:', filePath, err);
-            const errMsg = err instanceof Error ? err.message : String(err);
-            void uiStoreActions.alertDialog({
-              title: t('Could Not Open File'),
-              message: t('Could not open "{name}".', { name: filePath }),
-              detail: errMsg || t('File could not be read.'),
-            });
+          if (
+            isNativeCanvasActive() &&
+            isRealNativeDiskPath(filePath) &&
+            isNativeZeroCopyOpenFormat(filePath)
+          ) {
+            // Zero-copy native disk open: skip `read_file_binary` + JS `File` buffer copy
+            const descriptorFile = createZeroCopyPathDescriptorFile(filePath);
+            await handleProcessFile(descriptorFile, { sourcePath: filePath });
+          } else {
+            try {
+              const file = await readTauriPathAsFile(filePath);
+              await handleProcessFile(file, { sourcePath: filePath });
+            } catch (err: unknown) {
+              console.error('Failed to open file from OS path:', filePath, err);
+              const errMsg = err instanceof Error ? err.message : String(err);
+              void uiStoreActions.alertDialog({
+                title: t('Could Not Open File'),
+                message: t('Could not open "{name}".', { name: filePath }),
+                detail: errMsg || t('File could not be read.'),
+              });
+            }
           }
         }
       };

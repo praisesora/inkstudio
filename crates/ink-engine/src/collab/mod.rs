@@ -1354,13 +1354,27 @@ impl RemotePeerDraftManager {
                 }
             }
         }
+        if self.sessions.is_empty() {
+            self.gpu = None;
+        }
     }
 
     pub fn clear_all(&mut self) {
-        for (_, old) in self.sessions.drain() {
-            if let Some(ref mut gpu) = self.gpu {
-                gpu.free_slots.extend(old.tile_slots.into_values());
-            }
+        self.sessions.clear();
+        self.gpu = None;
+    }
+
+    /// Drops the 64 MiB remote-peer draft atlas when no active peer strokes exist (idle / tab close).
+    pub fn release_gpu_if_empty(&mut self) {
+        if self.sessions.is_empty() {
+            self.gpu = None;
+        }
+    }
+
+    pub fn allocated_vram_bytes(&self) -> u64 {
+        match self.gpu {
+            Some(ref g) => g.capacity as u64 * (TILE_SIZE * TILE_SIZE * 8) as u64,
+            None => 0,
         }
     }
 

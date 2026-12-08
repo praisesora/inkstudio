@@ -94,6 +94,9 @@ impl ScratchBackend for TauriScratchDiskBackend {
 static ATTACHED_DOCS: LazyLock<Mutex<Option<Arc<RwLock<DocumentManager>>>>> =
     LazyLock::new(|| Mutex::new(None));
 
+static PENDING_MEMORY_BUDGET: LazyLock<Mutex<Option<MemoryBudgetConfig>>> =
+    LazyLock::new(|| Mutex::new(None));
+
 static FALLBACK_DOCS: LazyLock<Arc<RwLock<DocumentManager>>> = LazyLock::new(|| {
     Arc::new(RwLock::new(DocumentManager::new(
         MemoryBudgetConfig::default(),
@@ -104,8 +107,15 @@ static FALLBACK_DOCS: LazyLock<Arc<RwLock<DocumentManager>>> = LazyLock::new(|| 
 /// Attaches the active `EngineHandle`'s shared `DocumentManager` so all Tauri commands operate
 /// on the exact same in-memory document store that the DX12 render thread reads.
 pub fn attach_engine_documents(docs: Arc<RwLock<DocumentManager>>) {
-    if let Ok(mut guard) = ATTACHED_DOCS.lock() {
-        *guard = Some(docs);
+    let pending_cfg = if let Ok(mut guard) = ATTACHED_DOCS.lock() {
+        *guard = Some(Arc::clone(&docs));
+        PENDING_MEMORY_BUDGET.lock().ok().and_then(|mut p| p.take())
+    } else {
+        None
+    };
+    if let Some(cfg) = pending_cfg {
+        let mut mgr = docs.write();
+        let _ = mgr.set_memory_budget(cfg);
     }
 }
 
@@ -133,6 +143,7 @@ pub struct OpenNativeDocumentResult {
     pub doc: DocumentMetaSnapshot,
     pub preview_data_url: Option<String>,
     pub source_format: String,
+    pub file_size_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -249,10 +260,12 @@ pub fn hydrate_assembled_document(
         .map(|(bytes, mime)| format!("data:{};base64,{}", mime, ink_engine::io::to_base64(bytes)));
 
     // Parallel hydrate each layer's sparse tiles, masks, and 64x64 thumbnails
-    let mut layer_nodes: Vec<LayerNode> = parsed
-        .layers
-        .into_par_iter()
-        .map(|al| {
+    // using the user-configured CPU worker thread pool (`system_perf::run_on_worker_pool`).
+    let mut layer_nodes: Vec<LayerNode> = crate::system_perf::run_on_worker_pool(|| {
+        parsed
+            .layers
+            .into_par_iter()
+            .map(|al| {
             let is_folder = al.layer_type == "folder";
             let expr = parse_expression_color_str(al.expression_color.as_deref());
             // Always store hydrated raster tiles in lossless Color32Bit RGBA8 so Grayscale
@@ -364,7 +377,8 @@ pub fn hydrate_assembled_document(
             }
             node
         })
-        .collect();
+            .collect()
+    });
 
     if layer_nodes.is_empty() {
         let mut bg = LayerNode {
@@ -456,79 +470,82 @@ pub fn open_document_from_bytes(
     let lower = file_name.to_ascii_lowercase();
     let max_history = documents_handle().read().budget_config().max_history_steps;
 
-    let (doc, preview_data_url, source_format) = if lower.ends_with(".clip")
-        || lower.ends_with(".csp")
-        || lower.ends_with(".lip")
-    {
-        let assembled = clip_parser::parse_clip_assembled(bytes)?;
-        let (doc, preview) = hydrate_assembled_document(assembled, doc_id, file_name, max_history);
-        (doc, preview, "clip".to_string())
-    } else if lower.ends_with(".psd") || lower.ends_with(".psb") {
-        let assembled = psd_parser::parse_psd_assembled(bytes)?;
-        let (doc, preview) = hydrate_assembled_document(assembled, doc_id, file_name, max_history);
-        (doc, preview, "psd".to_string())
-    } else if lower.ends_with(".png")
-        || lower.ends_with(".jpg")
-        || lower.ends_with(".jpeg")
-        || lower.ends_with(".webp")
-        || lower.ends_with(".bmp")
-        || lower.ends_with(".gif")
-        || lower.ends_with(".ico")
-        || lower.ends_with(".tif")
-        || lower.ends_with(".tiff")
-    {
-        let (w, h, rgba) = crate::wic_codec::decode_image_rgba8(bytes)?;
-        let stem = std::path::Path::new(&file_name)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("Untitled")
-            .to_string();
-        let dims = CanvasDimensions {
-            width: w.max(1),
-            height: h.max(1),
-            dpi: 300,
-        };
-        let mut img_grid = SparseLayerGrid::new(TileFormat::Color32Bit);
-        img_grid.write_rgba8_rect(&rgba, RectI32::new(0, 0, w, h), 128, None)?;
-        let mut img_node = LayerNode {
-            meta: LayerNodeMeta::new_raster(format!("layer-img-{}", doc_id), stem.clone()),
-            grid: img_grid,
-        };
-        img_node.meta.thumbnail_url = render_layer_thumb_url(&img_node, dims.width, dims.height, None);
+    let file_size_bytes = bytes.len() as u64;
+    let (doc, preview_data_url, source_format) = crate::system_perf::run_on_worker_pool(|| -> Result<_, String> {
+        if lower.ends_with(".clip")
+            || lower.ends_with(".csp")
+            || lower.ends_with(".lip")
+        {
+            let assembled = clip_parser::parse_clip_assembled(bytes)?;
+            let (doc, preview) = hydrate_assembled_document(assembled, doc_id, file_name, max_history);
+            Ok((doc, preview, "clip".to_string()))
+        } else if lower.ends_with(".psd") || lower.ends_with(".psb") {
+            let assembled = psd_parser::parse_psd_assembled(bytes)?;
+            let (doc, preview) = hydrate_assembled_document(assembled, doc_id, file_name, max_history);
+            Ok((doc, preview, "psd".to_string()))
+        } else if lower.ends_with(".png")
+            || lower.ends_with(".jpg")
+            || lower.ends_with(".jpeg")
+            || lower.ends_with(".webp")
+            || lower.ends_with(".bmp")
+            || lower.ends_with(".gif")
+            || lower.ends_with(".ico")
+            || lower.ends_with(".tif")
+            || lower.ends_with(".tiff")
+        {
+            let (w, h, rgba) = crate::wic_codec::decode_image_rgba8(bytes)?;
+            let stem = std::path::Path::new(&file_name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("Untitled")
+                .to_string();
+            let dims = CanvasDimensions {
+                width: w.max(1),
+                height: h.max(1),
+                dpi: 300,
+            };
+            let mut img_grid = SparseLayerGrid::new(TileFormat::Color32Bit);
+            img_grid.write_rgba8_rect(&rgba, RectI32::new(0, 0, w, h), 128, None)?;
+            let mut img_node = LayerNode {
+                meta: LayerNodeMeta::new_raster(format!("layer-img-{}", doc_id), stem.clone()),
+                grid: img_grid,
+            };
+            img_node.meta.thumbnail_url = render_layer_thumb_url(&img_node, dims.width, dims.height, None);
 
-        let mut bg_grid = SparseLayerGrid::new(TileFormat::Color32Bit);
-        bg_grid.fill_solid_layer(dims.width, dims.height, [255, 255, 255, 255]);
-        let mut bg_meta = LayerNodeMeta::new_raster(format!("layer-bg-{}", doc_id), "Background");
-        bg_meta.locked = true;
-        let mut bg_node = LayerNode {
-            meta: bg_meta,
-            grid: bg_grid,
-        };
-        bg_node.meta.thumbnail_url = render_layer_thumb_url(&bg_node, dims.width, dims.height, None);
+            let mut bg_grid = SparseLayerGrid::new(TileFormat::Color32Bit);
+            bg_grid.fill_solid_layer(dims.width, dims.height, [255, 255, 255, 255]);
+            let mut bg_meta = LayerNodeMeta::new_raster(format!("layer-bg-{}", doc_id), "Background");
+            bg_meta.locked = true;
+            let mut bg_node = LayerNode {
+                meta: bg_meta,
+                grid: bg_grid,
+            };
+            bg_node.meta.thumbnail_url = render_layer_thumb_url(&bg_node, dims.width, dims.height, None);
 
-        let active_id = Some(img_node.meta.id.clone());
-        let mut doc = Document::from_layers(
-            doc_id,
-            stem,
-            dims,
-            CanvasColorMode::Color,
-            vec![img_node, bg_node],
-            active_id,
-            max_history,
-        );
-        let preview = compositor_cpu::composite_document_downscaled_rgba(&doc, 320, true, None)
-            .ok()
-            .and_then(|(pw, ph, prgba)| encode_rgba8_to_png(pw, ph, &prgba).ok())
-            .map(|p| png_bytes_to_data_url(&p));
-        doc.preview_data_url = preview.clone();
-        (doc, preview, "image".to_string())
-    } else {
-        // Default: InkStudio `.ink` v2 ZIP archive (parallel decode directly into SparseLayerGrid)
-        let doc = parse_ink_document(bytes, doc_id, &file_name, max_history)?;
-        let preview = doc.preview_data_url.clone();
-        (doc, preview, "ink".to_string())
-    };
+            let active_id = Some(img_node.meta.id.clone());
+            let mut doc = Document::from_layers(
+                doc_id,
+                stem,
+                dims,
+                CanvasColorMode::Color,
+                vec![img_node, bg_node],
+                active_id,
+                max_history,
+            );
+            let preview = compositor_cpu::composite_document_downscaled_rgba(&doc, 320, true, None)
+                .ok()
+                .and_then(|(pw, ph, prgba)| encode_rgba8_to_png(pw, ph, &prgba).ok())
+                .map(|p| png_bytes_to_data_url(&p));
+            doc.preview_data_url = preview.clone();
+            Ok((doc, preview, "image".to_string()))
+        } else {
+            // Default: InkStudio `.ink` v2 ZIP archive (parallel decode directly into SparseLayerGrid)
+            let doc = parse_ink_document(bytes, doc_id, &file_name, max_history)?;
+            let preview = doc.preview_data_url.clone();
+            Ok((doc, preview, "ink".to_string()))
+        }
+    })?;
 
     let docs = documents_handle();
     let meta = {
@@ -543,6 +560,7 @@ pub fn open_document_from_bytes(
         doc: meta,
         preview_data_url,
         source_format,
+        file_size_bytes,
     })
 }
 
@@ -589,7 +607,9 @@ pub fn save_document_ink_streaming(
             .ok_or_else(|| format!("Document not found: {doc_id}"))?;
         (doc.clone_cow_snapshot(), scratch)
     };
-    write_ink_document_to_file(&snapshot, target_path, 1, Some(scratch.as_ref()))
+    crate::system_perf::run_on_worker_pool(|| {
+        write_ink_document_to_file(&snapshot, target_path, 1, Some(scratch.as_ref()))
+    })
 }
 
 pub fn switch_document(doc_id: &str) -> Result<DocumentMetaSnapshot, String> {
@@ -610,6 +630,7 @@ pub fn close_document(doc_id: &str) -> bool {
         let mut mgr = docs.write();
         mgr.close_document(doc_id)
     };
+    native_engine::invalidate_document(doc_id.to_string());
     native_engine::sync_active_document();
     removed
 }
@@ -884,12 +905,81 @@ pub fn merge_folder(
     Ok(snap)
 }
 
+/// Flattens all visible layers purely inside Rust (GPU when active, CPU fallback otherwise)
+/// and inserts the result as a new top raster layer with full CoW undo — zero JS/WebView2
+/// `OffscreenCanvas` allocation and zero PNG round-trip!
+///
+/// Returns `Ok(None)` when the flattened image has zero visible non-transparent pixels.
+pub fn merge_visible_to_new_layer(
+    doc_id: &str,
+    new_layer_id: String,
+    name: String,
+) -> Result<Option<DocumentMetaSnapshot>, String> {
+    native_engine::barrier_flush_active_stroke(true);
+    let (w, h, rgba) = flatten_document_rgba(
+        Some(doc_id.to_string()),
+        FlattenOptions {
+            fill_white_background: false,
+            ..Default::default()
+        },
+    )?;
+    if w == 0 || h == 0 || !rgba.chunks_exact(4).any(|px| px[3] > 0) {
+        return Ok(None);
+    }
+
+    // Build sparse tile grid and 64x64 thumbnail off-lock so the render thread is never stalled.
+    let mut grid = SparseLayerGrid::new(TileFormat::Color32Bit);
+    grid.write_rgba8_rect(&rgba, RectI32::new(0, 0, w, h), 128, None)?;
+    let mut meta = LayerNodeMeta::new_raster(new_layer_id.clone(), name.clone());
+    let temp_node = LayerNode {
+        meta: meta.clone(),
+        grid,
+    };
+    meta.thumbnail_url = render_layer_thumb_url(&temp_node, w, h, None);
+    let ready_grid = temp_node.grid;
+
+    let docs = documents_handle();
+    let snap = {
+        let mut mgr = docs.write();
+        let doc = mgr
+            .get_document_mut(doc_id)
+            .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+        let before_layers: Vec<LayerNodeMeta> =
+            doc.layers.iter().map(|l| l.meta.clone()).collect();
+        let before_active = doc.active_layer_id.clone();
+        doc.add_layer(meta, Some(0), true, false);
+        let mut after_grids = Vec::new();
+        if let Some(node) = doc.layer_mut(&new_layer_id) {
+            node.grid = ready_grid;
+            after_grids.push((new_layer_id.clone(), node.grid.clone_cow()));
+        }
+        doc.record_tree_history(
+            "layer",
+            "Merge Visible".to_string(),
+            Some(new_layer_id),
+            before_layers,
+            before_active,
+            Vec::new(),
+            after_grids,
+            Vec::new(),
+            None,
+        );
+        let _ = mgr.enforce_memory_budget();
+        mgr.get_document(doc_id)
+            .ok_or_else(|| format!("Document not found: {doc_id}"))?
+            .snapshot_meta()
+    };
+    native_engine::sync_active_document();
+    Ok(Some(snap))
+}
+
 pub fn add_mask(
     doc_id: &str,
     layer_id: &str,
     default_value: u8,
     record_history: bool,
 ) -> Result<DocumentMetaSnapshot, String> {
+    native_engine::barrier_flush_active_stroke(true);
     let docs = documents_handle();
     let snap = {
         let mut mgr = docs.write();
@@ -1202,16 +1292,19 @@ pub fn get_memory_stats() -> MemoryStats {
 pub fn set_memory_budget(input: NativeMemoryBudgetInput) -> Result<MemoryStats, String> {
     let docs = documents_handle();
     let mut vram_to_apply: Option<u64> = None;
-    let stats = {
+    let mut vram_mb_to_persist: Option<u64> = None;
+    let (stats, applied_cfg) = {
         let mut mgr = docs.write();
         let mut cfg = mgr.budget_config();
         if let Some(ram_mb) = input.ram_budget_mb {
             cfg.ram_budget_bytes = ram_mb.clamp(64, 32768) * 1024 * 1024;
         }
         if let Some(vram_mb) = input.vram_budget_mb {
-            let vbytes = vram_mb.clamp(64, 8192) * 1024 * 1024;
+            let clamped_mb = vram_mb.clamp(64, 8192);
+            let vbytes = clamped_mb * 1024 * 1024;
             cfg.vram_budget_bytes = vbytes;
             vram_to_apply = Some(vbytes);
+            vram_mb_to_persist = Some(clamped_mb);
         }
         if let Some(steps) = input.max_history_steps {
             cfg.max_history_steps = steps.clamp(10, 1000);
@@ -1219,8 +1312,25 @@ pub fn set_memory_budget(input: NativeMemoryBudgetInput) -> Result<MemoryStats, 
         if let Some(offload) = input.offload_inactive_tabs {
             cfg.offload_inactive_tabs = offload;
         }
-        mgr.set_memory_budget(cfg)?
+        let s = mgr.set_memory_budget(cfg)?;
+        (s, cfg)
     };
+    // If engine documents aren't attached yet, remember the budget under ATTACHED_DOCS lock so
+    // `attach_engine_documents` atomically replays it upon attachment without any race window.
+    // If engine documents attached concurrently between `documents_handle()` and locking
+    // `ATTACHED_DOCS`, apply `applied_cfg` directly to the newly attached manager too!
+    if let Ok(guard) = ATTACHED_DOCS.lock() {
+        if let Some(ref attached) = *guard {
+            if !Arc::ptr_eq(&docs, attached) {
+                let _ = attached.write().set_memory_budget(applied_cfg);
+            }
+        } else if let Ok(mut pending) = PENDING_MEMORY_BUDGET.lock() {
+            *pending = Some(applied_cfg);
+        }
+    }
+    if let Some(clamped_mb) = vram_mb_to_persist {
+        crate::system_perf::persist_vram_budget_mb(clamped_mb);
+    }
     if let Some(vbytes) = vram_to_apply {
         native_engine::set_vram_budget(vbytes);
     }
@@ -1522,6 +1632,7 @@ pub fn import_image_as_layer(
     offset_y: Option<i32>,
     record_history: bool,
 ) -> Result<DocumentMetaSnapshot, String> {
+    native_engine::barrier_flush_active_stroke(true);
     let (img_w, img_h, rgba) = crate::wic_codec::decode_image_rgba8(bytes)?;
     let docs = documents_handle();
     let snap = {

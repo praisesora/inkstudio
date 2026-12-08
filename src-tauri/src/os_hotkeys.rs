@@ -224,6 +224,7 @@ mod win_impl {
         alt: bool,
     }
 
+    static LIFECYCLE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
     static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
     static RECORDING_MODE: AtomicBool = AtomicBool::new(false);
     static HOOK_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -533,12 +534,12 @@ mod win_impl {
             }
             Ok(Err(err)) => {
                 let _ = hook_handle.join();
-                stop();
+                stop_locked();
                 Err(err)
             }
             Err(_) => {
                 let _ = hook_handle.join();
-                stop();
+                stop_locked();
                 Err("OS hotkey hook thread exited unexpectedly".to_string())
             }
         }
@@ -550,6 +551,9 @@ mod win_impl {
         recording: bool,
         channel: Channel<NativeOsHotkeyEvent>,
     ) -> Result<OsHotkeyStatus, String> {
+        let _lifecycle_guard = LIFECYCLE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let hwnd = window
             .hwnd()
             .map_err(|e| format!("Failed to acquire main HWND: {}", e))?;
@@ -621,7 +625,7 @@ mod win_impl {
         HOOK_RUNNING.store(false, Ordering::SeqCst);
     }
 
-    pub fn stop() {
+    fn stop_locked() {
         stop_hook_only();
         if let Ok(mut guard) = BINDINGS.write() {
             guard.clear();
@@ -630,6 +634,13 @@ mod win_impl {
             *sink = None;
         }
         MAIN_HWND.store(0, Ordering::SeqCst);
+    }
+
+    pub fn stop() {
+        let _lifecycle_guard = LIFECYCLE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        stop_locked();
     }
 }
 

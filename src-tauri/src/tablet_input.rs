@@ -1845,7 +1845,7 @@ mod win_impl {
     use super::*;
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
-    use std::sync::{LazyLock, Mutex, OnceLock};
+    use std::sync::{Arc, LazyLock, Mutex, OnceLock};
     use std::thread::JoinHandle;
     use windows_sys::Win32::Foundation::{BOOL, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
@@ -2330,7 +2330,61 @@ mod win_impl {
 
     static ACTIVE_SINK: LazyLock<Mutex<Option<ActiveSink>>> = LazyLock::new(|| Mutex::new(None));
     static HAS_JS_SINK: AtomicBool = AtomicBool::new(false);
+    const WM_NULL_MSG: u32 = 0x0000;
+    struct WintabThreadHandle {
+        join: JoinHandle<()>,
+        done: Arc<(Mutex<bool>, std::sync::Condvar)>,
+        /// `WT_LIFE_*` handoff between the WinTab thread and whoever gives up waiting on it.
+        lifecycle: Arc<std::sync::atomic::AtomicU8>,
+    }
+
+    /// WinTab helper-thread lifecycle. Exactly one side wins the CAS out of `WT_LIFE_LIVE`:
+    /// - the thread itself (`-> EXITED`) when it finishes normally, or
+    /// - the waiter that timed out (`-> ABANDONED`), which has ALREADY incremented
+    ///   `WINTAB_ABANDONED_THREADS`; the thread then undoes that increment (after a grace period)
+    ///   when the hung driver call finally returns.
+    /// A waiter that loses the CAS knows the thread already exited and undoes its own increment,
+    /// so the counter and `wintab_guard.txt` can no longer get stuck by a check-then-act race.
+    const WT_LIFE_LIVE: u8 = 0;
+    const WT_LIFE_EXITED: u8 = 1;
+    const WT_LIFE_ABANDONED: u8 = 2;
+
+    /// Waiter side: try to abandon a live helper thread. Returns `true` if abandoned (the counter
+    /// stays incremented until the thread exits), `false` if the thread had already exited.
+    fn wintab_try_abandon(lifecycle: &std::sync::atomic::AtomicU8) -> bool {
+        WINTAB_ABANDONED_THREADS.fetch_add(1, Ordering::SeqCst);
+        if lifecycle
+            .compare_exchange(WT_LIFE_LIVE, WT_LIFE_ABANDONED, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            true
+        } else {
+            WINTAB_ABANDONED_THREADS.fetch_sub(1, Ordering::SeqCst);
+            false
+        }
+    }
+
+    /// Thread side: mark exit; if a waiter abandoned us, keep the guard armed for a grace period
+    /// (a delayed driver fault still blocks WinTab next launch), then release the counter.
+    fn wintab_thread_exited(lifecycle: &std::sync::atomic::AtomicU8, what: &str) {
+        if lifecycle
+            .compare_exchange(WT_LIFE_LIVE, WT_LIFE_EXITED, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return;
+        }
+        std::thread::sleep(WINTAB_ABANDONED_GRACE);
+        wintab_guard_disarm();
+        crate::native_engine::log_engine_line(&format!(
+            "Abandoned WinTab {what} returned; WinTab will be retried on next start"
+        ));
+        WINTAB_ABANDONED_THREADS.fetch_sub(1, Ordering::SeqCst);
+    }
+
     static SUBCLASSED_HWNDS: LazyLock<Mutex<Vec<isize>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+    static WININK_UNINSTALL_PENDING: AtomicBool = AtomicBool::new(false);
+    static WINTAB_FOCUS_UNINSTALL_PENDING: AtomicBool = AtomicBool::new(false);
+    static SUBCLASS_HOOK_GEN: AtomicU64 = AtomicU64::new(0);
     static WINTAB_RUNNING: AtomicBool = AtomicBool::new(false);
     static WINTAB_THREAD_ID: AtomicIsize = AtomicIsize::new(0);
     /// Bumped on every WinTab start attempt and on every init timeout. A WinTab thread whose
@@ -2354,7 +2408,7 @@ mod win_impl {
     static WEBVIEW_STROKE_ACTIVE_ATOMIC: AtomicBool = AtomicBool::new(false);
     static LAST_WEBVIEW_CONTACT_MS_BITS: AtomicU64 = AtomicU64::new(0);
     static DISPLAY_METRICS_GEN: AtomicU64 = AtomicU64::new(0);
-    static WINTAB_THREAD: LazyLock<Mutex<Option<JoinHandle<()>>>> =
+    static WINTAB_THREAD: LazyLock<Mutex<Option<WintabThreadHandle>>> =
         LazyLock::new(|| Mutex::new(None));
     static TABLET_LIFECYCLE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
@@ -3113,11 +3167,29 @@ mod win_impl {
                 }
                 return;
             }
+            if WININK_UNINSTALL_PENDING.load(Ordering::Acquire) {
+                RemoveWindowSubclass(hwnd, Some(ink_subclass_proc), uid_subclass);
+                let raw = hwnd as isize;
+                if let Ok(mut list) = SUBCLASSED_HWNDS.lock() {
+                    list.retain(|&h| h != raw);
+                    if list.is_empty() {
+                        WININK_UNINSTALL_PENDING.store(false, Ordering::Release);
+                    }
+                }
+                let _ = WININK_SCRATCH.with(|cell| {
+                    if let Ok(mut s) = cell.try_borrow_mut() {
+                        s.device_rects_cache.clear();
+                    }
+                });
+                return;
+            }
             let main_hwnd = dw_ref_data as HWND;
             if msg == WM_DISPLAYCHANGE || msg == WM_DPICHANGED {
                 notify_display_metrics_changed();
                 WININK_SCRATCH.with(|cell| {
-                    cell.borrow_mut().device_rects_cache.clear();
+                    if let Ok(mut s) = cell.try_borrow_mut() {
+                        s.device_rects_cache.clear();
+                    }
                 });
                 return;
             }
@@ -3288,15 +3360,17 @@ mod win_impl {
                         let mod_bits = query_modifier_bits();
                         let has_js_sink = HAS_JS_SINK.load(Ordering::Relaxed);
 
-                        WININK_SCRATCH.with(|scratch_cell| {
-                            let mut scratch = scratch_cell.borrow_mut();
+                        let js_to_send = WININK_SCRATCH.with(|scratch_cell| -> Option<Vec<TabletSample>> {
+                            let Ok(mut scratch) = scratch_cell.try_borrow_mut() else {
+                                return None;
+                            };
                             scratch.ring_samples.clear();
                             scratch.forward_js.clear();
 
                             // Lock INK_DEDUP ONCE per WM_POINTER* message (process + record_emitted).
                             let (phase_code, emitted_any) = {
                                 let Ok(mut dedup) = INK_DEDUP.lock() else {
-                                    return;
+                                    return None;
                                 };
                                 let Some(decision) = dedup.process_message(
                                     hwnd as isize,
@@ -3306,7 +3380,7 @@ mod win_impl {
                                     newest_frame_id,
                                     newest_in_contact,
                                 ) else {
-                                    return;
+                                    return None;
                                 };
                                 let phase_code = decision.emit_phase;
                                 let prev_perf_cutoff = decision.prev_perf_cutoff;
@@ -3622,10 +3696,16 @@ mod win_impl {
                                 }
 
                                 if has_js_sink && !scratch.forward_js.is_empty() {
-                                    send_samples(&scratch.forward_js);
+                                    return Some(std::mem::take(&mut scratch.forward_js));
                                 }
                             }
+                            None
                         });
+                        // Dispatch Tauri IPC strictly OUTSIDE `WININK_SCRATCH` borrow so
+                        // WebView2 COM message pumping cannot trigger a RefCell re-entrancy panic.
+                        if let Some(samples) = js_to_send {
+                            send_samples(&samples);
+                        }
                     }
                 }
             }
@@ -3673,11 +3753,14 @@ mod win_impl {
 
     fn install_windows_ink_hooks(main_hwnd: HWND) -> Result<(), String> {
         uninstall_windows_ink_hooks();
+        WININK_UNINSTALL_PENDING.store(false, Ordering::Release);
         unsafe {
             let main_ref = main_hwnd as usize;
             if SetWindowSubclass(main_hwnd, Some(ink_subclass_proc), SUBCLASS_ID, main_ref) != 0 {
                 if let Ok(mut list) = SUBCLASSED_HWNDS.lock() {
-                    list.push(main_hwnd as isize);
+                    if !list.contains(&(main_hwnd as isize)) {
+                        list.push(main_hwnd as isize);
+                    }
                 }
             }
             // Also hook WebView2 child HWNDs (Chrome_WidgetWin_1 / Chrome_RenderWidgetHostHWND)
@@ -3687,25 +3770,50 @@ mod win_impl {
     }
 
     fn uninstall_windows_ink_hooks() {
+        let mut deferred_hwnds = Vec::new();
         let hwnds = {
             let Ok(mut list) = SUBCLASSED_HWNDS.lock() else {
                 return;
             };
             std::mem::take(&mut *list)
         };
+        let cur_tid = unsafe { GetCurrentThreadId() };
         for raw in hwnds {
             unsafe {
                 let hwnd = raw as HWND;
-                if !hwnd.is_null()
-                    && IsWindow(hwnd) != 0
-                    && GetWindowThreadProcessId(hwnd, std::ptr::null_mut()) == GetCurrentThreadId()
-                {
+                if hwnd.is_null() || IsWindow(hwnd) == 0 {
+                    continue;
+                }
+                if GetWindowThreadProcessId(hwnd, std::ptr::null_mut()) == cur_tid {
                     RemoveWindowSubclass(hwnd, Some(ink_subclass_proc), SUBCLASS_ID);
+                } else {
+                    deferred_hwnds.push(raw);
                 }
             }
         }
+        if !deferred_hwnds.is_empty() {
+            // Do NOT drop HWNDs owned by another thread (that leaks comctl32 subclasses forever).
+            // Signal `ink_subclass_proc` to self-remove cleanly on its owning UI thread.
+            if let Ok(mut list) = SUBCLASSED_HWNDS.lock() {
+                for raw in &deferred_hwnds {
+                    if !list.contains(raw) {
+                        list.push(*raw);
+                    }
+                }
+            }
+            WININK_UNINSTALL_PENDING.store(true, Ordering::Release);
+            for raw in deferred_hwnds {
+                unsafe {
+                    let _ = PostMessageW(raw as HWND, WM_NULL_MSG, 0, 0);
+                }
+            }
+        } else {
+            WININK_UNINSTALL_PENDING.store(false, Ordering::Release);
+        }
         WININK_SCRATCH.with(|cell| {
-            cell.borrow_mut().device_rects_cache.clear();
+            if let Ok(mut s) = cell.try_borrow_mut() {
+                s.device_rects_cache.clear();
+            }
         });
         if let Ok(mut dedup) = INK_DEDUP.lock() {
             dedup.reset();
@@ -3786,7 +3894,7 @@ mod win_impl {
         _dw_ref_data: usize,
     ) -> LRESULT {
         let _ = std::panic::catch_unwind(|| {
-            if msg == WM_NCDESTROY {
+            if msg == WM_NCDESTROY || WINTAB_FOCUS_UNINSTALL_PENDING.swap(false, Ordering::AcqRel) {
                 RemoveWindowSubclass(hwnd, Some(wintab_focus_subclass_proc), uid_subclass);
                 let _ = WINTAB_FOCUS_SUBCLASS_HWND.compare_exchange(
                     hwnd as isize,
@@ -3837,6 +3945,7 @@ mod win_impl {
 
     fn install_wintab_focus_hook(main_hwnd: HWND) {
         uninstall_wintab_focus_hook();
+        WINTAB_FOCUS_UNINSTALL_PENDING.store(false, Ordering::Release);
         unsafe {
             if main_hwnd.is_null()
                 || IsWindow(main_hwnd) == 0
@@ -3857,20 +3966,40 @@ mod win_impl {
     }
 
     fn uninstall_wintab_focus_hook() {
-        let prev = WINTAB_FOCUS_SUBCLASS_HWND.swap(0, Ordering::SeqCst);
-        if prev != 0 {
-            unsafe {
-                let hwnd = prev as HWND;
-                if !hwnd.is_null()
-                    && IsWindow(hwnd) != 0
-                    && GetWindowThreadProcessId(hwnd, std::ptr::null_mut()) == GetCurrentThreadId()
-                {
-                    RemoveWindowSubclass(
-                        hwnd,
-                        Some(wintab_focus_subclass_proc),
-                        WINTAB_FOCUS_SUBCLASS_ID,
-                    );
-                }
+        let prev = WINTAB_FOCUS_SUBCLASS_HWND.load(Ordering::Acquire);
+        if prev == 0 {
+            return;
+        }
+        unsafe {
+            let hwnd = prev as HWND;
+            if hwnd.is_null() || IsWindow(hwnd) == 0 {
+                let _ = WINTAB_FOCUS_SUBCLASS_HWND.compare_exchange(
+                    prev,
+                    0,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
+                WINTAB_FOCUS_UNINSTALL_PENDING.store(false, Ordering::Release);
+                return;
+            }
+            if GetWindowThreadProcessId(hwnd, std::ptr::null_mut()) == GetCurrentThreadId() {
+                WINTAB_FOCUS_UNINSTALL_PENDING.store(false, Ordering::Release);
+                RemoveWindowSubclass(
+                    hwnd,
+                    Some(wintab_focus_subclass_proc),
+                    WINTAB_FOCUS_SUBCLASS_ID,
+                );
+                let _ = WINTAB_FOCUS_SUBCLASS_HWND.compare_exchange(
+                    prev,
+                    0,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
+            } else {
+                // Never zero `WINTAB_FOCUS_SUBCLASS_HWND` from a worker thread! Signal the
+                // subclass to cleanly self-remove on its owning UI thread.
+                WINTAB_FOCUS_UNINSTALL_PENDING.store(true, Ordering::Release);
+                let _ = PostMessageW(hwnd, WM_NULL_MSG, 0, 0);
             }
         }
     }
@@ -3903,7 +4032,13 @@ mod win_impl {
         }
     }
 
-    unsafe fn finish_wintab_active_stroke_or_hover(rt: &mut WintabRuntime, ts: f64) {
+    /// Resets active WinTab stroke/hover state, emits any required native-ring end event, and
+    /// returns an optional JS-sink pen-up sample to be dispatched strictly OUTSIDE `WT_RT` borrow.
+    #[must_use]
+    unsafe fn finish_wintab_active_stroke_or_hover(
+        rt: &mut WintabRuntime,
+        ts: f64,
+    ) -> Option<TabletSample> {
         let was_down = rt.contact.was_down;
         let was_native = rt.native_stroke_owned;
         let was_hovering = rt.was_hovering_canvas;
@@ -3934,8 +4069,8 @@ mod win_impl {
                         backend: 1,
                     });
                 }
-            } else if was_down {
-                send_samples(&[TabletSample {
+            } else if was_down && HAS_JS_SINK.load(Ordering::Relaxed) {
+                return Some(TabletSample {
                     client_x: cx,
                     client_y: cy,
                     pressure: 0.0,
@@ -3946,7 +4081,7 @@ mod win_impl {
                     buttons: 0,
                     phase: 3,
                     backend: 1,
-                }]);
+                });
             }
         } else if was_hovering {
             if let Some(tx) = rt.engine_tx.as_mut() {
@@ -3964,13 +4099,16 @@ mod win_impl {
                 });
             }
         }
+        None
     }
 
     unsafe fn reacquire_wintab_context_foreground(hwnd: HWND) {
-        let driver_call = WT_RT.with(|cell| {
-            let mut borrow = cell.borrow_mut();
+        let (driver_call, js_end) = WT_RT.with(|cell| {
+            let Ok(mut borrow) = cell.try_borrow_mut() else {
+                return (None, None);
+            };
             let Some(rt) = borrow.as_mut() else {
-                return None;
+                return (None, None);
             };
             if !ENGINE_ATTACHED.load(Ordering::Acquire) {
                 rt.engine_tx = None;
@@ -3988,9 +4126,12 @@ mod win_impl {
                 rt.lift_timer_armed = false;
             }
             let ts = qpc_now_ms();
-            finish_wintab_active_stroke_or_hover(rt, ts);
-            Some((rt.hctx, rt.lib.wt_enable, rt.lib.wt_overlap))
+            let js_end = finish_wintab_active_stroke_or_hover(rt, ts);
+            (Some((rt.hctx, rt.lib.wt_enable, rt.lib.wt_overlap)), js_end)
         });
+        if let Some(sample) = js_end {
+            send_samples(&[sample]);
+        }
 
         // Release WT_RT borrow before calling into wintab32.dll so synchronous WT_PROXIMITY
         // callbacks from Wacom/Huion/XP-Pen drivers never trigger a RefCell re-entrancy panic.
@@ -4005,7 +4146,9 @@ mod win_impl {
         }
 
         WT_RT.with(|cell| {
-            let mut borrow = cell.borrow_mut();
+            let Ok(mut borrow) = cell.try_borrow_mut() else {
+                return;
+            };
             let Some(rt) = borrow.as_mut() else { return };
             // Drain any stale packets that accumulated in the driver queue while
             // unfocused (full 128-packet queues stall WT_PACKET delivery on many OEM
@@ -4043,7 +4186,9 @@ mod win_impl {
         let _ = std::panic::catch_unwind(|| {
             if msg == WM_APP_WINTAB_FOCUS {
                 let need_reacquire = WT_RT.with(|cell| {
-                    let mut borrow = cell.borrow_mut();
+                    let Ok(mut borrow) = cell.try_borrow_mut() else {
+                        return false;
+                    };
                     let Some(rt) = borrow.as_mut() else {
                         return false;
                     };
@@ -4080,7 +4225,9 @@ mod win_impl {
                     AssertOverlap(HCTX, Option<FnWTEnable>, Option<FnWTOverlap>),
                 }
                 let action = WT_RT.with(|cell| {
-                    let mut borrow = cell.borrow_mut();
+                    let Ok(mut borrow) = cell.try_borrow_mut() else {
+                        return SettleAction::None;
+                    };
                     let Some(rt) = borrow.as_mut() else {
                         return SettleAction::None;
                     };
@@ -4127,9 +4274,13 @@ mod win_impl {
                     }
                 }
             } else if msg == WM_APP_WINTAB_RELEASE_STALE {
-                WT_RT.with(|cell| {
-                    let mut borrow = cell.borrow_mut();
-                    let Some(rt) = borrow.as_mut() else { return };
+                let js_end = WT_RT.with(|cell| {
+                    let Ok(mut borrow) = cell.try_borrow_mut() else {
+                        return None;
+                    };
+                    let Some(rt) = borrow.as_mut() else {
+                        return None;
+                    };
                     let now_ms = qpc_now_ms();
                     let last_wt_contact = load_ts_ms(&LAST_WINTAB_CONTACT_MS_BITS);
                     if (rt.contact.was_down || rt.native_stroke_owned)
@@ -4142,56 +4293,87 @@ mod win_impl {
                         }
                         WINTAB_STROKE_ACTIVE.store(false, Ordering::Release);
                         WINTAB_IN_PROXIMITY.store(false, Ordering::Release);
-                        finish_wintab_active_stroke_or_hover(rt, now_ms);
+                        finish_wintab_active_stroke_or_hover(rt, now_ms)
+                    } else {
+                        None
                     }
                 });
+                if let Some(sample) = js_end {
+                    send_samples(&[sample]);
+                }
             } else if msg == WM_APP_WINTAB_DISPLAY_CHANGE {
-                WT_RT.with(|cell| {
-                    let mut borrow = cell.borrow_mut();
-                    let Some(rt) = borrow.as_mut() else { return };
-                    let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-                    let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-                    let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
-                    let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+                let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+                let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+                let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+                let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+                // Extract OEM driver pointers BEFORE dropping `WT_RT` borrow so synchronous
+                // WT_CTXUPDATE/WT_PROXIMITY inside `WTSetW` never causes a RefCell panic!
+                let driver_fns = WT_RT.with(|cell| {
+                    let Ok(mut borrow) = cell.try_borrow_mut() else {
+                        return None;
+                    };
+                    let Some(rt) = borrow.as_mut() else {
+                        return None;
+                    };
                     rt.sys_org_x = vx;
                     rt.sys_org_y = vy;
                     rt.sys_ext_x = vw;
                     rt.sys_ext_y = vh;
-                    if let (Some(wt_get), Some(wt_set)) = (rt.lib.wt_get, rt.lib.wt_set) {
-                        let mut lc: LogContextW = std::mem::zeroed();
-                        if wt_get(rt.hctx, &mut lc) != 0 {
-                            lc.lc_out_org_x = 0;
-                            lc.lc_out_org_y = 0;
-                            lc.lc_out_ext_x = vw.saturating_mul(WINTAB_SUBPIXEL_SCALE);
-                            lc.lc_out_ext_y = (-vh).saturating_mul(WINTAB_SUBPIXEL_SCALE);
-                            lc.lc_sys_org_x = vx;
-                            lc.lc_sys_org_y = vy;
-                            lc.lc_sys_ext_x = vw;
-                            lc.lc_sys_ext_y = vh;
-                            let _ = wt_set(rt.hctx, &mut lc);
-                            let mut active_lc: LogContextW = std::mem::zeroed();
-                            if wt_get(rt.hctx, &mut active_lc) != 0 {
-                                if active_lc.lc_out_ext_x != 0 && active_lc.lc_out_ext_y != 0 {
-                                    rt.out_org_x = active_lc.lc_out_org_x;
-                                    rt.out_org_y = active_lc.lc_out_org_y;
-                                    rt.out_ext_x = active_lc.lc_out_ext_x;
-                                    rt.out_ext_y = active_lc.lc_out_ext_y;
-                                }
-                                if active_lc.lc_sys_ext_x != 0 && active_lc.lc_sys_ext_y != 0 {
-                                    rt.sys_org_x = active_lc.lc_sys_org_x;
-                                    rt.sys_org_y = active_lc.lc_sys_org_y;
-                                    rt.sys_ext_x = active_lc.lc_sys_ext_x;
-                                    rt.sys_ext_y = active_lc.lc_sys_ext_y;
-                                }
-                            }
+                    Some((rt.hctx, rt.lib.wt_get, rt.lib.wt_set))
+                });
+                let updated_lc = if let Some((hctx, Some(wt_get), Some(wt_set))) = driver_fns {
+                    let mut lc: LogContextW = std::mem::zeroed();
+                    if wt_get(hctx, &mut lc) != 0 {
+                        lc.lc_out_org_x = 0;
+                        lc.lc_out_org_y = 0;
+                        lc.lc_out_ext_x = vw.saturating_mul(WINTAB_SUBPIXEL_SCALE);
+                        lc.lc_out_ext_y = (-vh).saturating_mul(WINTAB_SUBPIXEL_SCALE);
+                        lc.lc_sys_org_x = vx;
+                        lc.lc_sys_org_y = vy;
+                        lc.lc_sys_ext_x = vw;
+                        lc.lc_sys_ext_y = vh;
+                        let _ = wt_set(hctx, &mut lc);
+                        let mut active_lc: LogContextW = std::mem::zeroed();
+                        if wt_get(hctx, &mut active_lc) != 0 {
+                            Some(active_lc)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                WT_RT.with(|cell| {
+                    let Ok(mut borrow) = cell.try_borrow_mut() else {
+                        return;
+                    };
+                    let Some(rt) = borrow.as_mut() else { return };
+                    if let Some(active_lc) = updated_lc {
+                        if active_lc.lc_out_ext_x != 0 && active_lc.lc_out_ext_y != 0 {
+                            rt.out_org_x = active_lc.lc_out_org_x;
+                            rt.out_org_y = active_lc.lc_out_org_y;
+                            rt.out_ext_x = active_lc.lc_out_ext_x;
+                            rt.out_ext_y = active_lc.lc_out_ext_y;
+                        }
+                        if active_lc.lc_sys_ext_x != 0 && active_lc.lc_sys_ext_y != 0 {
+                            rt.sys_org_x = active_lc.lc_sys_org_x;
+                            rt.sys_org_y = active_lc.lc_sys_org_y;
+                            rt.sys_ext_x = active_lc.lc_sys_ext_x;
+                            rt.sys_ext_y = active_lc.lc_sys_ext_y;
                         }
                     }
                     rt.coord_mapper.reset();
                 });
             } else if msg == WM_TIMER && wparam == WINTAB_LIFT_TIMER_ID {
-                WT_RT.with(|cell| {
-                    let mut borrow = cell.borrow_mut();
-                    let Some(rt) = borrow.as_mut() else { return };
+                let js_sample = WT_RT.with(|cell| -> Option<TabletSample> {
+                    let Ok(mut borrow) = cell.try_borrow_mut() else {
+                        return None;
+                    };
+                    let Some(rt) = borrow.as_mut() else {
+                        return None;
+                    };
                     let now_ms = qpc_now_ms();
                     if let Some((phase, pressure, eff_tip_down)) = rt.contact.poll_timeout(now_ms) {
                         if rt.lift_timer_armed {
@@ -4245,7 +4427,7 @@ mod win_impl {
                             }
                         }
                         if HAS_JS_SINK.load(Ordering::Relaxed) && !owned_by_engine {
-                            send_samples(&[TabletSample {
+                            return Some(TabletSample {
                                 client_x: cx,
                                 client_y: cy,
                                 pressure,
@@ -4256,24 +4438,30 @@ mod win_impl {
                                 buttons: 0,
                                 phase,
                                 backend: 1,
-                            }]);
+                            });
                         }
                     } else if !rt.contact.is_debouncing_lift() && rt.lift_timer_armed {
                         KillTimer(hwnd, WINTAB_LIFT_TIMER_ID);
                         rt.lift_timer_armed = false;
                     }
+                    None
                 });
+                if let Some(sample) = js_sample {
+                    send_samples(&[sample]);
+                }
             } else if msg == WM_APP_WINTAB_BLUR {
-                let blur_driver_call = WT_RT.with(|cell| {
-                    let mut borrow = cell.borrow_mut();
+                let (blur_driver_call, js_end) = WT_RT.with(|cell| {
+                    let Ok(mut borrow) = cell.try_borrow_mut() else {
+                        return (None, None);
+                    };
                     let Some(rt) = borrow.as_mut() else {
-                        return None;
+                        return (None, None);
                     };
                     let (is_fg, is_iconic) = is_wintab_main_window_foreground(rt.main_hwnd);
                     if is_fg && !is_iconic {
                         // Transient child/focus bounce while our window is still active foreground:
                         // do NOT disable WinTab or abort an active stroke.
-                        return None;
+                        return (None, None);
                     }
                     WINTAB_STROKE_ACTIVE.store(false, Ordering::Release);
                     WINTAB_IN_PROXIMITY.store(false, Ordering::Release);
@@ -4293,11 +4481,14 @@ mod win_impl {
                         rt.focus_settle_retries = 0;
                     }
                     let ts = qpc_now_ms();
-                    finish_wintab_active_stroke_or_hover(rt, ts);
+                    let js_end = finish_wintab_active_stroke_or_hover(rt, ts);
                     rt.coord_mapper.clear_transient_cursor_state();
                     rt.context_enabled = false;
-                    Some((rt.hctx, rt.lib.wt_overlap, rt.lib.wt_enable))
+                    (Some((rt.hctx, rt.lib.wt_overlap, rt.lib.wt_enable)), js_end)
                 });
+                if let Some(sample) = js_end {
+                    send_samples(&[sample]);
+                }
                 // Yield WinTab context outside WT_RT borrow so synchronous WT_PROXIMITY never panics.
                 if let Some((hctx, overlap_fn, enable_fn)) = blur_driver_call {
                     if let Some(overlap) = overlap_fn {
@@ -4310,7 +4501,9 @@ mod win_impl {
             } else if msg == WT_PACKET {
                 // If foreground transitioned to our window, call WTEnable/WTOverlap outside WT_RT borrow.
                 let packet_reactivate = WT_RT.with(|cell| {
-                    let mut borrow = cell.borrow_mut();
+                    let Ok(mut borrow) = cell.try_borrow_mut() else {
+                        return None;
+                    };
                     let Some(rt) = borrow.as_mut() else {
                         return None;
                     };
@@ -4330,9 +4523,13 @@ mod win_impl {
                         overlap(hctx, 1);
                     }
                 }
-                WT_RT.with(|cell| {
-                    let mut borrow = cell.borrow_mut();
-                    let Some(rt) = borrow.as_mut() else { return };
+                let js_batch = WT_RT.with(|cell| -> Option<Vec<TabletSample>> {
+                    let Ok(mut borrow) = cell.try_borrow_mut() else {
+                        return None;
+                    };
+                    let Some(rt) = borrow.as_mut() else {
+                        return None;
+                    };
 
                     // Lazily claim/drop engine SPSC ring producer if engine attached/detached
                     if !ENGINE_ATTACHED.load(Ordering::Acquire) {
@@ -4395,7 +4592,7 @@ mod win_impl {
                     }
                     let count = rt.scratch_pkts.len();
                     if count == 0 {
-                        return;
+                        return None;
                     }
 
                     // Drain driver queue above so it never stalls, but NEVER paint onto InkStudio
@@ -4452,16 +4649,17 @@ mod win_impl {
                                 });
                             }
                         }
-                        return;
+                        return None;
                     }
 
                     let ts_now = qpc_now_ms();
+                    let mut forced_js_end: Option<TabletSample> = None;
                     if WINTAB_FORCE_RELEASE_REQUESTED.swap(false, Ordering::AcqRel) {
                         if rt.lift_timer_armed {
                             KillTimer(hwnd, WINTAB_LIFT_TIMER_ID);
                             rt.lift_timer_armed = false;
                         }
-                        finish_wintab_active_stroke_or_hover(rt, ts_now);
+                        forced_js_end = finish_wintab_active_stroke_or_hover(rt, ts_now);
                         WINTAB_STROKE_ACTIVE.store(false, Ordering::Release);
                     }
 
@@ -4497,7 +4695,7 @@ mod win_impl {
                         rt.contact.reset();
                         rt.native_stroke_owned = false;
                         WINTAB_STROKE_ACTIVE.store(false, Ordering::Release);
-                        return;
+                        return forced_js_end.map(|s| vec![s]);
                     }
 
                     LAST_WINTAB_PACKET_MS_BITS.store(ts_now.to_bits(), Ordering::Relaxed);
@@ -4510,6 +4708,9 @@ mod win_impl {
 
                     rt.scratch_ring_samples.clear();
                     rt.scratch_forward_js.clear();
+                    if let Some(sample) = forced_js_end {
+                        rt.scratch_forward_js.push(sample);
+                    }
 
                     let mut cur_pt = POINT { x: 0, y: 0 };
                     let cursor_pos = if GetCursorPos(&mut cur_pt) != 0 {
@@ -4802,9 +5003,16 @@ mod win_impl {
                         }
                     }
                     if has_js_sink && !rt.scratch_forward_js.is_empty() {
-                        send_samples(&rt.scratch_forward_js);
+                        Some(std::mem::take(&mut rt.scratch_forward_js))
+                    } else {
+                        None
                     }
                 });
+                // Dispatch JS IPC strictly OUTSIDE `WT_RT` borrow so COM message pumping cannot
+                // re-enter `wintab_wnd_proc` and trigger a RefCell panic.
+                if let Some(samples) = js_batch {
+                    send_samples(&samples);
+                }
             } else if msg == WT_PROXIMITY {
                 let entering = (lparam & 0xFFFF) != 0;
                 if entering {
@@ -4994,52 +5202,68 @@ mod win_impl {
         WINTAB_GENERATION.load(Ordering::SeqCst) != generation
     }
 
-    /// Runs on the WinTab thread after its body returns.
-    fn finish_wintab_thread(generation: u64) {
-        if !wintab_attempt_abandoned(generation) {
-            return;
-        }
-        // The hung driver call eventually returned. Keep the guard armed for a grace period so a
-        // delayed driver fault still blocks WinTab next launch; then trust the driver again.
-        std::thread::sleep(WINTAB_ABANDONED_GRACE);
-        wintab_guard_disarm();
-        crate::native_engine::log_engine_line(
-            "Abandoned WinTab driver call returned; WinTab will be retried on next launch",
-        );
-        WINTAB_ABANDONED_THREADS.fetch_sub(1, Ordering::SeqCst);
-    }
-
     pub fn probe_wintab() -> (bool, Option<String>, u32) {
         if WINTAB_ABANDONED_THREADS.load(Ordering::SeqCst) > 0 || wintab_blocked_reason().is_some()
         {
             return (false, None, 1024);
         }
-        // LoadLibrary (DllMain) and WTInfo already run driver code: guard them too.
+        // Run `LoadLibraryW("wintab32.dll")` + `WTInfoW` on a dedicated helper thread with a hard
+        // 2 s timeout so a hung OEM tablet driver NEVER blocks startup, settings, or tablet status.
         wintab_guard_arm();
-        let result = unsafe {
-            (|| {
-                let Some(lib) = WintabLib::load() else {
-                    return (false, None, 1024);
-                };
-                let id_len = (lib.wt_info)(WTI_INTERFACE, IFC_WINTABID, std::ptr::null_mut());
-                if id_len == 0 {
-                    return (false, None, 1024);
-                }
-                let device_name = query_wintab_device_name(&lib);
+        let (tx, rx) = std::sync::mpsc::channel::<(bool, Option<String>, u32)>();
+        let lifecycle = Arc::new(std::sync::atomic::AtomicU8::new(WT_LIFE_LIVE));
+        let lifecycle_bg = Arc::clone(&lifecycle);
+        let spawned = std::thread::Builder::new()
+            .name("inkstudio-wintab-probe".to_string())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(|| unsafe {
+                    let Some(lib) = WintabLib::load() else {
+                        return (false, None, 1024);
+                    };
+                    let id_len = (lib.wt_info)(WTI_INTERFACE, IFC_WINTABID, std::ptr::null_mut());
+                    if id_len == 0 {
+                        return (false, None, 1024);
+                    }
+                    let device_name = query_wintab_device_name(&lib);
 
-                let mut p_axis: Axis = std::mem::zeroed();
-                let max_p = if query_wintab_struct(&lib, WTI_DEVICES, DVC_NPRESSURE, &mut p_axis)
-                    && p_axis.ax_max > 0
-                {
-                    p_axis.ax_max as u32
+                    let mut p_axis: Axis = std::mem::zeroed();
+                    let max_p = if query_wintab_struct(&lib, WTI_DEVICES, DVC_NPRESSURE, &mut p_axis)
+                        && p_axis.ax_max > 0
+                    {
+                        p_axis.ax_max as u32
+                    } else {
+                        1024
+                    };
+                    (true, device_name, max_p)
+                })
+                .unwrap_or((false, None, 1024));
+                // Send BEFORE marking exit so a waiter that loses the abandon CAS can still
+                // collect the result.
+                let _ = tx.send(result);
+                wintab_thread_exited(&lifecycle_bg, "probe");
+            });
+        if spawned.is_err() {
+            wintab_guard_disarm();
+            return (false, None, 1024);
+        }
+        match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+            Ok(result) => {
+                wintab_guard_disarm();
+                result
+            }
+            Err(_) => {
+                if wintab_try_abandon(&lifecycle) {
+                    crate::native_engine::log_engine_line(
+                        "WinTab probe_wintab() timed out after 2 s; abandoning WinTab for this session",
+                    );
+                    (false, None, 1024)
                 } else {
-                    1024
-                };
-                (true, device_name, max_p)
-            })()
-        };
-        wintab_guard_disarm();
-        result
+                    // The probe finished right at the deadline: its result is already queued.
+                    wintab_guard_disarm();
+                    rx.try_recv().unwrap_or((false, None, 1024))
+                }
+            }
+        }
     }
 
     fn start_wintab_thread(
@@ -5056,12 +5280,33 @@ mod win_impl {
         }
         let (tx, rx) = std::sync::mpsc::channel::<Result<(Option<String>, u32), String>>();
         let generation = WINTAB_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+        let done_signal = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let done_signal_bg = Arc::clone(&done_signal);
+        let lifecycle = Arc::new(std::sync::atomic::AtomicU8::new(WT_LIFE_LIVE));
+        let lifecycle_bg = Arc::clone(&lifecycle);
         WINTAB_RUNNING.store(true, Ordering::SeqCst);
         wintab_guard_arm();
 
         let handle = std::thread::Builder::new()
             .name("inkstudio-wintab".to_string())
             .spawn(move || {
+              struct WintabExitGuard {
+                  done: Arc<(Mutex<bool>, std::sync::Condvar)>,
+                  lifecycle: Arc<std::sync::atomic::AtomicU8>,
+              }
+              impl Drop for WintabExitGuard {
+                  fn drop(&mut self) {
+                      if let Ok(mut finished) = self.done.0.lock() {
+                          *finished = true;
+                          self.done.1.notify_all();
+                      }
+                      wintab_thread_exited(&self.lifecycle, "driver call");
+                  }
+              }
+              let _exit_guard = WintabExitGuard {
+                  done: done_signal_bg,
+                  lifecycle: lifecycle_bg,
+              };
               (move || unsafe {
                 SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
                 let tid = GetCurrentThreadId();
@@ -5340,7 +5585,6 @@ mod win_impl {
                 WINTAB_THREAD_ID.store(0, Ordering::SeqCst);
                 WINTAB_RUNNING.store(false, Ordering::SeqCst);
               })();
-              finish_wintab_thread(generation);
             })
             .map_err(|e| {
                 wintab_guard_disarm();
@@ -5358,7 +5602,17 @@ mod win_impl {
                 // soon as the call returns) and leave the guard file armed so that, if the driver
                 // brings the process down, the next launch skips WinTab entirely.
                 WINTAB_GENERATION.fetch_add(1, Ordering::SeqCst);
-                WINTAB_ABANDONED_THREADS.fetch_add(1, Ordering::SeqCst);
+                if !wintab_try_abandon(&lifecycle) {
+                    // The thread exited right at the deadline (clean init failure): nothing hung.
+                    wintab_guard_disarm();
+                    let _ = handle.join();
+                    WINTAB_RUNNING.store(false, Ordering::SeqCst);
+                    return Err(rx
+                        .try_recv()
+                        .ok()
+                        .and_then(|r| r.err())
+                        .unwrap_or_else(|| "WinTab initialization failed".to_string()));
+                }
                 crate::native_engine::log_engine_line(
                     "WinTab driver did not answer within 2 s; abandoning WinTab for this session",
                 );
@@ -5376,7 +5630,11 @@ mod win_impl {
         match init_res {
             Ok(info) => {
                 if let Ok(mut guard) = WINTAB_THREAD.lock() {
-                    *guard = Some(handle);
+                    *guard = Some(WintabThreadHandle {
+                        join: handle,
+                        done: done_signal,
+                        lifecycle,
+                    });
                 }
                 if install_focus_hook_now {
                     install_wintab_focus_hook(main_hwnd as HWND);
@@ -5406,9 +5664,24 @@ mod win_impl {
                 PostThreadMessageW(tid as u32, WM_QUIT, 0, 0);
             }
         }
-        if let Ok(mut guard) = WINTAB_THREAD.lock() {
-            if let Some(handle) = guard.take() {
-                let _ = handle.join();
+        let thread_handle = WINTAB_THREAD.lock().ok().and_then(|mut g| g.take());
+        if let Some(wt) = thread_handle {
+            let finished = if let Ok(guard) = wt.done.0.lock() {
+                wt.done
+                    .1
+                    .wait_timeout_while(guard, std::time::Duration::from_secs(2), |done| !*done)
+                    .map(|(g, _)| *g)
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            if finished || !wintab_try_abandon(&wt.lifecycle) {
+                let _ = wt.join.join();
+            } else {
+                // OEM `WTClose` hung on teardown: detach instead of deadlocking shutdown/mode-switch.
+                crate::native_engine::log_engine_line(
+                    "WinTab WTClose did not finish within 2 s; detaching WinTab thread",
+                );
             }
         }
     }
@@ -5435,14 +5708,17 @@ mod win_impl {
         }
 
         let (wt_avail, _, _) = probe_wintab();
+        let mut need_focus_hook = false;
+        let mut need_ink_hooks = false;
 
         let (chosen_backend, device_name, max_pressure) = match mode {
             "wintab" => {
-                let (dev, mp) = start_wintab_thread(main_hwnd_raw, true)?;
+                let (dev, mp) = start_wintab_thread(main_hwnd_raw, false)?;
+                need_focus_hook = true;
                 ("wintab".to_string(), dev, mp)
             }
             "windows-ink" => {
-                install_windows_ink_hooks(hwnd.0 as HWND)?;
+                need_ink_hooks = true;
                 (
                     "windows-ink".to_string(),
                     Some("Windows Ink Digitizer".to_string()),
@@ -5451,20 +5727,21 @@ mod win_impl {
             }
             "off" | "pointer-events" => {
                 stop_locked();
-                return Ok(get_status());
+                return Ok(get_status_locked());
             }
             _ => {
                 // "auto": prefer WinTab if driver + tablet context opens, and ALSO install Windows Ink
                 // WM_POINTER hooks as a live fallback (arbitrated by LAST_WINTAB_PACKET_MS_BITS) so
                 // toggling "Windows Ink" ON/OFF in Wacom/XP-Pen/Huion drivers always delivers full pressure.
                 if wt_avail {
-                    match start_wintab_thread(main_hwnd_raw, true) {
+                    match start_wintab_thread(main_hwnd_raw, false) {
                         Ok((dev, mp)) => {
-                            let _ = install_windows_ink_hooks(hwnd.0 as HWND);
+                            need_focus_hook = true;
+                            need_ink_hooks = true;
                             ("wintab".to_string(), dev, mp)
                         }
                         Err(_) => {
-                            install_windows_ink_hooks(hwnd.0 as HWND)?;
+                            need_ink_hooks = true;
                             (
                                 "windows-ink".to_string(),
                                 Some("Windows Ink Digitizer".to_string()),
@@ -5473,7 +5750,7 @@ mod win_impl {
                         }
                     }
                 } else {
-                    install_windows_ink_hooks(hwnd.0 as HWND)?;
+                    need_ink_hooks = true;
                     (
                         "windows-ink".to_string(),
                         Some("Windows Ink Digitizer".to_string()),
@@ -5494,10 +5771,28 @@ mod win_impl {
         if let Ok(mut st) = CURRENT_STATUS.lock() {
             *st = status.clone();
         }
+
+        // Always install comctl32 Win32 subclasses strictly on the UI thread owning `main_hwnd`
+        // (even when `start()` runs off-UI on a blocking worker thread).
+        let hook_gen = SUBCLASS_HOOK_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = window.run_on_main_thread(move || {
+            if SUBCLASS_HOOK_GEN.load(Ordering::Acquire) != hook_gen {
+                return;
+            }
+            let main_hwnd = main_hwnd_raw as HWND;
+            if need_focus_hook {
+                install_wintab_focus_hook(main_hwnd);
+            }
+            if need_ink_hooks {
+                let _ = install_windows_ink_hooks(main_hwnd);
+            }
+        });
+
         Ok(status)
     }
 
     fn stop_locked() {
+        SUBCLASS_HOOK_GEN.fetch_add(1, Ordering::SeqCst);
         stop_wintab_thread();
         uninstall_windows_ink_hooks();
         STYLUS_IN_CONTACT.store(false, Ordering::SeqCst);
@@ -5601,7 +5896,11 @@ mod win_impl {
                     ));
 
                     // Install Win32 subclasses strictly on the UI thread owning `main_hwnd`
+                    let hook_gen = SUBCLASS_HOOK_GEN.fetch_add(1, Ordering::SeqCst) + 1;
                     let _ = main_window.run_on_main_thread(move || {
+                        if SUBCLASS_HOOK_GEN.load(Ordering::Acquire) != hook_gen {
+                            return;
+                        }
                         let still_active = CURRENT_STATUS
                             .lock()
                             .map(|st| st.active)
@@ -5640,6 +5939,7 @@ mod win_impl {
         if main_hwnd_raw == 0 {
             return;
         }
+        let _lifecycle_guard = TABLET_LIFECYCLE_LOCK.lock();
         let already_active = CURRENT_STATUS
             .lock()
             .map(|st| st.active)
@@ -5684,6 +5984,19 @@ mod win_impl {
     }
 
     pub fn get_status() -> TabletStatus {
+        if let Ok(st) = CURRENT_STATUS.lock() {
+            if st.active {
+                return st.clone();
+            }
+        }
+        // `probe_wintab()` arms/disarms `wintab_guard.txt` and loads the driver: serialize it with
+        // `start()`/`stop()` so a status poll can never race their guard-file handling.
+        let _lifecycle_guard = TABLET_LIFECYCLE_LOCK.lock();
+        get_status_locked()
+    }
+
+    /// `get_status` body for callers that already hold `TABLET_LIFECYCLE_LOCK`.
+    fn get_status_locked() -> TabletStatus {
         if let Ok(st) = CURRENT_STATUS.lock() {
             if st.active {
                 return st.clone();

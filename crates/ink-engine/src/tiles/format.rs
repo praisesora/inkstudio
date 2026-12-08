@@ -612,3 +612,33 @@ pub fn expand_solid_to_rgba16f(rgba16f: [u16; 4]) -> Vec<u8> {
 pub fn expand_solid_mask8(val: u8) -> Vec<u8> {
     vec![val; TILE_PIXELS]
 }
+
+/// Length of a GPU-committed RGBA8 tile that was compacted on readback because every pixel
+/// holds the same value: the buffer is just that one RGBA8 pixel. Large commits use this so
+/// a fill of hundreds of tiles never holds hundreds of 256 KiB buffers at once.
+pub const COMMITTED_SOLID_RGBA8_LEN: usize = 4;
+
+/// Returns the single RGBA8 value of a compacted committed tile (see
+/// [`COMMITTED_SOLID_RGBA8_LEN`]), or `None` for a full-size tile buffer.
+#[inline]
+pub fn committed_solid_rgba8(bytes: &[u8]) -> Option<[u8; 4]> {
+    (bytes.len() == COMMITTED_SOLID_RGBA8_LEN).then(|| [bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+
+/// Full-size RGBA8 view of a committed tile buffer, expanding a compacted solid tile.
+pub fn expand_committed_rgba8(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    match committed_solid_rgba8(bytes) {
+        Some(px) => std::borrow::Cow::Owned(px.repeat(super::TILE_SIZE * super::TILE_SIZE)),
+        None => std::borrow::Cow::Borrowed(bytes),
+    }
+}
+
+/// Returns `Some(px)` when every RGBA8 pixel of `rgba8` equals `px`.
+pub fn uniform_rgba8_pixel(rgba8: &[u8]) -> Option<[u8; 4]> {
+    let first: [u8; 4] = rgba8.get(0..4)?.try_into().ok()?;
+    let first_u32 = u32::from_ne_bytes(first);
+    rgba8
+        .chunks_exact(4)
+        .all(|p| u32::from_ne_bytes([p[0], p[1], p[2], p[3]]) == first_u32)
+        .then_some(first)
+}

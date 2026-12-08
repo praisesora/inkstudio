@@ -111,6 +111,10 @@ export function createSafeWebGLRenderer(
       targetCanvas.getContext('webgl2', ctxAttrs) || targetCanvas.getContext('webgl', ctxAttrs);
 
     if (!isWebGLContextLike(rawCtx)) {
+      if (!options.canvas) {
+        targetCanvas.width = 0;
+        targetCanvas.height = 0;
+      }
       if (options.canvas) break;
       continue;
     }
@@ -121,6 +125,13 @@ export function createSafeWebGLRenderer(
         // Passed canvas already holds a lost/broken context; cannot switch context attributes on it
         break;
       }
+      try {
+        rawCtx.getExtension?.('WEBGL_lose_context')?.loseContext();
+      } catch {
+        // Ignore loseContext failures on broken contexts
+      }
+      targetCanvas.width = 0;
+      targetCanvas.height = 0;
       continue;
     }
 
@@ -135,6 +146,15 @@ export function createSafeWebGLRenderer(
       });
     } catch (err) {
       lastError = err;
+      if (!options.canvas) {
+        try {
+          rawCtx.getExtension?.('WEBGL_lose_context')?.loseContext();
+        } catch {
+          // Ignore loseContext failures
+        }
+        targetCanvas.width = 0;
+        targetCanvas.height = 0;
+      }
       if (options.canvas) break;
     }
   }
@@ -216,10 +236,50 @@ export function disposeThreeResources(
       }
     } catch {}
     renderer.dispose();
+    if (renderer.domElement) {
+      renderer.domElement.width = 0;
+      renderer.domElement.height = 0;
+    }
   }
 
-  if (typeof THREE.Cache !== 'undefined') {
+  if (scene && typeof THREE.Cache !== 'undefined') {
     THREE.Cache.clear();
+  }
+}
+
+/**
+ * Generates a compact bounded (<=64px) PNG data URL for `LayerItem.thumbnailUrl`, preventing
+ * multi-megabyte full-resolution (e.g. 4961x7016 B4 600 DPI) base64 strings from being retained
+ * in React state or serialized across Tauri JSON IPC.
+ */
+function renderCanvasThumbnailDataUrl(source: HTMLCanvasElement, maxDim = 64): string {
+  const sw = source.width || 0;
+  const sh = source.height || 0;
+  if (sw <= 0 || sh <= 0) return '';
+  if (sw <= maxDim && sh <= maxDim) {
+    try {
+      return source.toDataURL('image/png');
+    } catch {
+      return '';
+    }
+  }
+  const scale = Math.min(1, maxDim / Math.max(sw, sh));
+  const tw = Math.max(1, Math.round(sw * scale));
+  const th = Math.max(1, Math.round(sh * scale));
+  const thumb = document.createElement('canvas');
+  thumb.width = tw;
+  thumb.height = th;
+  try {
+    const ctx = thumb.getContext('2d');
+    if (!ctx) return '';
+    ctx.clearRect(0, 0, tw, th);
+    ctx.drawImage(source, 0, 0, tw, th);
+    return thumb.toDataURL('image/png');
+  } catch {
+    return '';
+  } finally {
+    thumb.width = 0;
+    thumb.height = 0;
   }
 }
 
@@ -424,7 +484,7 @@ export async function bake3DToRasterLayer(options: Bake3DOptions): Promise<Bake3
     }
 
     ctx.drawImage(offscreenRenderer.domElement, 0, 0, targetWidth, targetHeight);
-    dataUrl = rasterCanvas.toDataURL('image/png');
+    dataUrl = renderCanvasThumbnailDataUrl(rasterCanvas, 64);
   } finally {
     // 3. Memory Cleanup: Free offscreen WebGL context; preserve live scene if disposeOnComplete=false
     if (disposeOnComplete) {
@@ -442,7 +502,7 @@ export async function bake3DToRasterLayer(options: Bake3DOptions): Promise<Bake3
     }
   }
 
-  // 4. Construct standard document raster layer
+  // 4. Construct standard document raster layer (bounded 64px thumbnail — never full-res base64!)
   const layerId = `raster-3d-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
   const layer: LayerItem = {
     id: layerId,
@@ -464,7 +524,8 @@ export async function bake3DToRasterLayer(options: Bake3DOptions): Promise<Bake3
 
   // 5. Multiplayer Broadcast: Send layer metadata + LZ4 BINARY_TILE raster pixels (no base64 data URLs)
   if (onBroadcastLayer) {
-    onBroadcastLayer(layer, dataUrl);
+    const broadcastDataUrl = rasterCanvas.toDataURL('image/png');
+    onBroadcastLayer(layer, broadcastDataUrl);
   } else if (multiplayerService.isConnected()) {
     multiplayerService.sendLayerAdd(layer);
     void multiplayerService.streamNativeLayerTiles(layer.id);
@@ -877,14 +938,19 @@ export async function bake3DToLineAndTone(options: Bake3DLTOptions): Promise<Bak
     const diffuseCanvas = document.createElement('canvas');
     diffuseCanvas.width = renderWidth;
     diffuseCanvas.height = renderHeight;
-    const diffCtx = diffuseCanvas.getContext('2d', { willReadFrequently: true });
-    if (!diffCtx) {
-      throw new Error(t('Unable to create 2D canvas context for 3D rasterization'));
+    try {
+      const diffCtx = diffuseCanvas.getContext('2d', { willReadFrequently: true });
+      if (!diffCtx) {
+        throw new Error(t('Unable to create 2D canvas context for 3D rasterization'));
+      }
+      diffCtx.imageSmoothingEnabled = false;
+      diffCtx.drawImage(offscreenRenderer.domElement, 0, 0, renderWidth, renderHeight);
+      const diffImageData = diffCtx.getImageData(0, 0, renderWidth, renderHeight);
+      diffData = diffImageData.data;
+    } finally {
+      diffuseCanvas.width = 0;
+      diffuseCanvas.height = 0;
     }
-    diffCtx.imageSmoothingEnabled = false;
-    diffCtx.drawImage(offscreenRenderer.domElement, 0, 0, renderWidth, renderHeight);
-    const diffImageData = diffCtx.getImageData(0, 0, renderWidth, renderHeight);
-    diffData = diffImageData.data;
   } finally {
     // Immediate Cleanup of Offscreen WebGL Resources even if rendering/readback throws
     normalMat.dispose();
@@ -911,12 +977,7 @@ export async function bake3DToLineAndTone(options: Bake3DLTOptions): Promise<Bak
         offscreenRenderer.setSize(savedActiveSize.x, savedActiveSize.y, false);
       }
     } else {
-      try {
-        if (typeof offscreenRenderer.forceContextLoss === 'function') {
-          offscreenRenderer.forceContextLoss();
-        }
-      } catch {}
-      offscreenRenderer.dispose();
+      disposeThreeResources(null, offscreenRenderer);
     }
   }
 
@@ -1040,64 +1101,74 @@ export async function bake3DToLineAndTone(options: Bake3DLTOptions): Promise<Bak
 
   for (let t = 0; t < tierConfigs.length; t++) {
     const tier = tierConfigs[t];
-    const maskCanvas = document.createElement('canvas');
-    maskCanvas.width = renderWidth;
-    maskCanvas.height = renderHeight;
-    const maskCtx = maskCanvas.getContext('2d', { willReadFrequently: true })!;
-    const maskImageData = maskCtx.createImageData(renderWidth, renderHeight);
-    const maskData32 = new Uint32Array(maskImageData.data.buffer);
-
-    for (let i = 0; i < renderWidth * renderHeight; i++) {
-      const pIdx = i * 4;
-      const alpha = diffData[pIdx + 3];
-      // Threshold alpha cleanly at 128 to prevent darkened transparent silhouette fringes.
-      // Do NOT cut out outline pixels: "3D Outline" sits above tone layers, so keeping solid
-      // tone masks underneath prevents white/gray halos around lines.
-      if (alpha < 128) continue;
-
-      const r = diffData[pIdx];
-      const g = diffData[pIdx + 1];
-      const b = diffData[pIdx + 2];
-      const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
-
-      if (lum >= tier.minLum && lum < tier.maxLum) {
-        maskData32[i] = SOLID_BLACK_U32;
-      }
-    }
-
-    maskCtx.putImageData(maskImageData, 0, 0);
-
     const finalToneCanvas = document.createElement('canvas');
     finalToneCanvas.width = targetWidth;
     finalToneCanvas.height = targetHeight;
     const finalToneCtx = finalToneCanvas.getContext('2d')!;
     finalToneCtx.imageSmoothingEnabled = false;
 
-    if (previewOnly) {
-      // Live 2D modal preview composites toneCanvases directly without the WebGL compositor,
-      // so render crisp 1-bit binary screentone dots at preview resolution.
-      const toneRenderCanvas = document.createElement('canvas');
-      toneRenderCanvas.width = renderWidth;
-      toneRenderCanvas.height = renderHeight;
-      applyScreentoneCPU(maskCanvas, toneRenderCanvas, {
-        frequency: tier.frequency,
-        angle: tier.angle,
-        dotShape: 'circle',
-        specifiedDensity: tier.density,
-        densityType: 'specified',
-        dpi: resolvedDpi,
-        antiAliasing: false,
-      });
-      finalToneCtx.drawImage(toneRenderCanvas, 0, 0, targetWidth, targetHeight);
-    } else {
-      // Extracted tone layers are non-destructive Clip Studio Paint tone layers (toneEnabled: true):
-      // store the crisp solid-black shadow mask so the compositor renders the 1-bit halftone dots
-      // ONCE at exact document DPI (eliminating double-screentoning blur & moiré artifacts).
-      finalToneCtx.drawImage(maskCanvas, 0, 0, targetWidth, targetHeight);
+    const maskCanvas = document.createElement('canvas');
+    maskCanvas.width = renderWidth;
+    maskCanvas.height = renderHeight;
+    try {
+      const maskCtx = maskCanvas.getContext('2d', { willReadFrequently: true })!;
+      const maskImageData = maskCtx.createImageData(renderWidth, renderHeight);
+      const maskData32 = new Uint32Array(maskImageData.data.buffer);
+
+      for (let i = 0; i < renderWidth * renderHeight; i++) {
+        const pIdx = i * 4;
+        const alpha = diffData[pIdx + 3];
+        // Threshold alpha cleanly at 128 to prevent darkened transparent silhouette fringes.
+        // Do NOT cut out outline pixels: "3D Outline" sits above tone layers, so keeping solid
+        // tone masks underneath prevents white/gray halos around lines.
+        if (alpha < 128) continue;
+
+        const r = diffData[pIdx];
+        const g = diffData[pIdx + 1];
+        const b = diffData[pIdx + 2];
+        const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
+
+        if (lum >= tier.minLum && lum < tier.maxLum) {
+          maskData32[i] = SOLID_BLACK_U32;
+        }
+      }
+
+      maskCtx.putImageData(maskImageData, 0, 0);
+
+      if (previewOnly) {
+        // Live 2D modal preview composites toneCanvases directly without the WebGL compositor,
+        // so render crisp 1-bit binary screentone dots at preview resolution.
+        const toneRenderCanvas = document.createElement('canvas');
+        toneRenderCanvas.width = renderWidth;
+        toneRenderCanvas.height = renderHeight;
+        try {
+          applyScreentoneCPU(maskCanvas, toneRenderCanvas, {
+            frequency: tier.frequency,
+            angle: tier.angle,
+            dotShape: 'circle',
+            specifiedDensity: tier.density,
+            densityType: 'specified',
+            dpi: resolvedDpi,
+            antiAliasing: false,
+          });
+          finalToneCtx.drawImage(toneRenderCanvas, 0, 0, targetWidth, targetHeight);
+        } finally {
+          toneRenderCanvas.width = 0;
+          toneRenderCanvas.height = 0;
+        }
+      } else {
+        // Extracted tone layers are non-destructive Clip Studio Paint tone layers (toneEnabled: true):
+        // store the crisp solid-black shadow mask so the compositor renders the 1-bit halftone dots
+        // ONCE at exact document DPI (eliminating double-screentoning blur & moiré artifacts).
+        finalToneCtx.drawImage(maskCanvas, 0, 0, targetWidth, targetHeight);
+      }
+    } finally {
+      maskCanvas.width = 0;
+      maskCanvas.height = 0;
     }
     toneCanvases.push(finalToneCanvas);
 
-    const toneDataUrl = previewOnly ? '' : finalToneCanvas.toDataURL('image/png');
+    const toneThumbUrl = previewOnly ? '' : renderCanvasThumbnailDataUrl(finalToneCanvas, 64);
     const toneLayer: LayerItem = {
       id: `raster-lt-tone-${t + 1}-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
       name: tier.name,
@@ -1108,7 +1179,7 @@ export async function bake3DToLineAndTone(options: Bake3DLTOptions): Promise<Bak
       locked: false,
       collapsed: false,
       parentId: folderId,
-      thumbnailUrl: toneDataUrl,
+      thumbnailUrl: toneThumbUrl,
       isToneLayer: true,
       toneEnabled: true,
       toneFrequency: tier.frequency,
@@ -1120,8 +1191,8 @@ export async function bake3DToLineAndTone(options: Bake3DLTOptions): Promise<Bak
     toneLayers.push(toneLayer);
   }
 
-  // 6. Outline Layer ("3D Outline")
-  const lineDataUrl = previewOnly ? '' : lineCanvas.toDataURL('image/png');
+  // 6. Outline Layer ("3D Outline") — compact 64px thumbnail only (never full-res B4 base64 PNG!)
+  const lineThumbUrl = previewOnly ? '' : renderCanvasThumbnailDataUrl(lineCanvas, 64);
   const lineLayer: LayerItem = {
     id: `raster-lt-line-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
     name: t('3D Outline'),
@@ -1132,7 +1203,7 @@ export async function bake3DToLineAndTone(options: Bake3DLTOptions): Promise<Bak
     locked: false,
     collapsed: false,
     parentId: folderId,
-    thumbnailUrl: lineDataUrl,
+    thumbnailUrl: lineThumbUrl,
     expressionColor: antiAliasing ? 'gray' : 'monochrome',
   };
 
@@ -1170,7 +1241,7 @@ export async function bake3DToLineAndTone(options: Bake3DLTOptions): Promise<Bak
   if (!previewOnly) {
     if (onBroadcastLayer) {
       onBroadcastLayer(folderLayer, '');
-      onBroadcastLayer(lineLayer, lineDataUrl);
+      onBroadcastLayer(lineLayer, lineCanvas.toDataURL('image/png'));
       toneLayersStackOrder.forEach((l, i) => onBroadcastLayer(l, toneCanvasesStackOrder[i].toDataURL('image/png')));
     } else if (multiplayerService.isConnected()) {
       multiplayerService.sendLayerAdd(folderLayer);

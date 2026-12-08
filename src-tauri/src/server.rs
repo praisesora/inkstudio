@@ -87,6 +87,8 @@ const MAX_TILE_STORE_BYTES: usize = 256 * 1024 * 1024; // 256 MB
 const MAX_TILE_TOMBSTONES: usize = 4096;
 const MAX_MASK_PACKETS_PER_LAYER: usize = 128;
 const MAX_MASK_STORE_BYTES: usize = 32 * 1024 * 1024; // 32 MB
+/// Minimum spacing between `MASK_COMPACT_REQUEST`s for the same layer.
+const MASK_COMPACT_REQUEST_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 const MAX_BRUSH_ASSET_BYTES: usize = 2 * 1024 * 1024; // 2 MB per brush asset
 const MAX_BRUSH_ASSET_CACHE_ENTRIES: usize = 256;
 const MAX_BRUSH_ASSET_CACHE_BYTES: usize = 64 * 1024 * 1024; // 64 MB
@@ -402,6 +404,10 @@ struct RoomState {
     tile_tombstones: HashMap<TileKey, (u64, Arc<Vec<u8>>)>,
     masks: HashMap<String, Vec<StoredMaskPacket>>,
     mask_store_bytes: usize,
+    /// Layers whose stored mask history is no longer a complete replay (a packet was refused
+    /// by the store limits). Further deltas are not stored until a full replace arrives, so the
+    /// stored history never has gaps; the value is when we last asked the sender to compact.
+    masks_incomplete: HashMap<String, Option<std::time::Instant>>,
     /// Dedicated bounded LRU cache for content-addressed `CODE_BRUSH_ASSET_DATA` packets (kept out of `op_log`).
     brush_assets: BrushAssetCache,
     /// Dedicated bounded LRU cache for content-addressed `CODE_BRUSH_PROFILE_DATA` packets (kept out of `op_log`).
@@ -432,6 +438,7 @@ impl RoomState {
             tile_tombstones: HashMap::new(),
             masks: HashMap::new(),
             mask_store_bytes: 0,
+            masks_incomplete: HashMap::new(),
             brush_assets: BrushAssetCache::new(
                 MAX_BRUSH_ASSET_CACHE_ENTRIES,
                 MAX_BRUSH_ASSET_CACHE_BYTES,
@@ -857,6 +864,35 @@ impl RoomState {
             }
         });
         self.mask_store_bytes = self.mask_store_bytes.saturating_sub(freed_masks);
+        self.masks_incomplete
+            .retain(|lid, _| live_ids.contains(lid.as_str()) && masked_ids.contains(lid.as_str()));
+    }
+
+    /// Marks a layer's stored mask history as incomplete and, at most once per
+    /// `MASK_COMPACT_REQUEST_INTERVAL`, asks `client_id` (who owns the latest mask state) to
+    /// send a full-replace mask so the server store and late joiners converge again.
+    fn mark_mask_incomplete_and_request_compaction(&mut self, client_id: Option<usize>, layer_id: &str) {
+        let now = std::time::Instant::now();
+        let last = self
+            .masks_incomplete
+            .entry(layer_id.to_string())
+            .or_insert(None);
+        let should_request = match *last {
+            Some(t) => now.duration_since(t) >= MASK_COMPACT_REQUEST_INTERVAL,
+            None => true,
+        };
+        let Some(cid) = client_id else {
+            return;
+        };
+        if !should_request {
+            return;
+        }
+        *last = Some(now);
+        let payload = serde_json::json!({
+            "type": "MASK_COMPACT_REQUEST",
+            "layerId": layer_id,
+        });
+        self.send_direct(cid, OutboundFrame::Text(Arc::new(payload.to_string())));
     }
 
     fn apply_doc_sync_response(&mut self, obj: &serde_json::Map<String, serde_json::Value>) -> bool {
@@ -1333,6 +1369,7 @@ impl RoomState {
         for del_id in &deleted {
             self.prune_layer_tiles(del_id);
             self.prune_layer_masks(del_id);
+            self.masks_incomplete.remove(del_id.as_str());
         }
     }
 
@@ -1396,6 +1433,7 @@ impl RoomState {
         }
         if mask_removed {
             self.prune_layer_masks(layer_id);
+            self.masks_incomplete.remove(layer_id);
         }
     }
 
@@ -2204,6 +2242,13 @@ impl RoomState {
                 HandleTextOutcome::None
             }
 
+            "MASK_COMPACT_REQUEST" => {
+                // Server-originated control frame (see `mark_mask_incomplete_and_request_compaction`).
+                // A client sending it would otherwise be relayed to every peer, each of which
+                // would answer with a full-canvas mask packet.
+                HandleTextOutcome::None
+            }
+
             "TILE_RESYNC_REQUEST" => {
                 if !self.peers.contains_key(&client_id) {
                     return HandleTextOutcome::None;
@@ -2309,7 +2354,17 @@ impl RoomState {
         }
     }
 
+    #[cfg(test)]
     fn apply_binary_frame(&mut self, client_id: usize, frame: ValidatedBinaryFrame) {
+        self.apply_binary_frame_with_precomposed(client_id, frame, None);
+    }
+
+    fn apply_binary_frame_with_precomposed(
+        &mut self,
+        client_id: usize,
+        frame: ValidatedBinaryFrame,
+        precomposed_subrect: Option<(Arc<Vec<u8>>, Vec<u8>)>,
+    ) {
         // Permission checks, ping echo, & unicast cache hits BEFORE allocating seq or mutating state
         match &frame.kind {
             ParsedBinaryKind::Ping { payload } => {
@@ -2389,19 +2444,44 @@ impl RoomState {
 
         // For TILE_CODEC_SUBRECT_LZ4, require an existing full base tile in self.tiles and compose
         // a self-contained full tile BEFORE allocating seq so late joiners and op_log catch-ups
-        // NEVER receive an orphaned sub-rect patch without its base tile.
+        // NEVER receive an orphaned sub-rect patch without its base tile. Reuse the off-lock
+        // precomposed result whenever the base tile did not change concurrently.
         let composed_subrect_full: Option<Vec<u8>> = match &frame.kind {
             ParsedBinaryKind::Tile { key, codec } if *codec == TILE_CODEC_SUBRECT_LZ4 => {
                 let Some(base_pkt) = self.tiles.get(key) else {
                     return;
                 };
-                let Some(full_bin) = compose_subrect_into_base_tile(base_pkt, &frame.bin) else {
-                    return;
-                };
-                Some(full_bin)
+                if let Some((pre_base, pre_full)) = precomposed_subrect {
+                    if Arc::ptr_eq(base_pkt, &pre_base) {
+                        Some(pre_full)
+                    } else {
+                        let Some(full_bin) = compose_subrect_into_base_tile(base_pkt, &frame.bin) else {
+                            return;
+                        };
+                        Some(full_bin)
+                    }
+                } else {
+                    let Some(full_bin) = compose_subrect_into_base_tile(base_pkt, &frame.bin) else {
+                        return;
+                    };
+                    Some(full_bin)
+                }
             }
             _ => None,
         };
+
+        // Guard against an impossibly oversized single tile packet BEFORE allocating seq/broadcasting
+        // so `self.tiles`, `op_log`, and live peers never diverge.
+        if let ParsedBinaryKind::Tile { codec, .. } = &frame.kind {
+            if *codec != TILE_CODEC_EMPTY {
+                let incoming_len = composed_subrect_full
+                    .as_ref()
+                    .map_or(frame.bin.len(), |v| v.len());
+                if incoming_len > MAX_TILE_STORE_BYTES {
+                    return;
+                }
+            }
+        }
 
         // Stamp authoritative server monotonic seq into bytes [3..7]
         let mut bin = frame.bin;
@@ -2449,16 +2529,42 @@ impl RoomState {
                     self.tile_tombstones.remove(&key);
                     let pkt_len = stored_pkt.len();
                     let old_len = self.tiles.get(&key).map_or(0, |t| t.len());
+                    // Evict oldest stored tiles (other than `key`) if count or byte cap is
+                    // exceeded so `self.tiles` NEVER retains a stale version of `key` while
+                    // `op_log` and live peers advance to the new tile!
+                    while (!self.tiles.contains_key(&key) && self.tiles.len() >= MAX_STORED_TILES)
+                        || self
+                            .tile_store_bytes
+                            .saturating_sub(old_len)
+                            .saturating_add(pkt_len)
+                            > MAX_TILE_STORE_BYTES
+                    {
+                        let Some(evict_key) = self
+                            .tiles
+                            .iter()
+                            .filter(|(k, _)| *k != &key)
+                            .min_by_key(|(_, v)| {
+                                if v.len() >= 7 {
+                                    u32::from_le_bytes([v[3], v[4], v[5], v[6]])
+                                } else {
+                                    0
+                                }
+                            })
+                            .map(|(k, _)| k.clone())
+                        else {
+                            break;
+                        };
+                        if let Some(evicted) = self.tiles.remove(&evict_key) {
+                            self.tile_store_bytes =
+                                self.tile_store_bytes.saturating_sub(evicted.len());
+                        }
+                    }
                     let next_bytes = self
                         .tile_store_bytes
                         .saturating_sub(old_len)
                         .saturating_add(pkt_len);
-                    let within_count =
-                        self.tiles.contains_key(&key) || self.tiles.len() < MAX_STORED_TILES;
-                    if within_count && next_bytes <= MAX_TILE_STORE_BYTES {
-                        self.tile_store_bytes = next_bytes;
-                        self.tiles.insert(key.clone(), Arc::clone(&stored_pkt));
-                    }
+                    self.tile_store_bytes = next_bytes;
+                    self.tiles.insert(key.clone(), Arc::clone(&stored_pkt));
                     self.push_op_log(
                         seq,
                         Some(client_id),
@@ -2478,6 +2584,7 @@ impl RoomState {
                     self.prune_layer_masks(&layer_id);
                     if self.mask_store_bytes.saturating_add(pkt_len) <= MAX_MASK_STORE_BYTES {
                         self.mask_store_bytes = self.mask_store_bytes.saturating_add(pkt_len);
+                        self.masks_incomplete.remove(&layer_id);
                         self.masks.insert(
                             layer_id,
                             vec![StoredMaskPacket {
@@ -2485,17 +2592,27 @@ impl RoomState {
                                 packet: Arc::clone(&pkt),
                             }],
                         );
+                    } else {
+                        // Even the full mask does not fit: keep the layer flagged so later deltas
+                        // are not stored on top of a missing base. No compaction request: a
+                        // full replace is exactly what just failed.
+                        self.masks_incomplete.entry(layer_id).or_insert(None);
                     }
+                } else if self.masks_incomplete.contains_key(&layer_id) {
+                    // History already has a gap: storing this delta would replay it on a wrong base.
+                    self.mark_mask_incomplete_and_request_compaction(Some(client_id), &layer_id);
                 } else {
-                    let entry = self.masks.entry(layer_id).or_default();
-                    if entry.len() < MAX_MASK_PACKETS_PER_LAYER
-                        && self.mask_store_bytes.saturating_add(pkt_len) <= MAX_MASK_STORE_BYTES
-                    {
+                    let fits = self.masks.get(&layer_id).map_or(0, |e| e.len())
+                        < MAX_MASK_PACKETS_PER_LAYER
+                        && self.mask_store_bytes.saturating_add(pkt_len) <= MAX_MASK_STORE_BYTES;
+                    if fits {
                         self.mask_store_bytes = self.mask_store_bytes.saturating_add(pkt_len);
-                        entry.push(StoredMaskPacket {
+                        self.masks.entry(layer_id).or_default().push(StoredMaskPacket {
                             seq,
                             packet: Arc::clone(&pkt),
                         });
+                    } else {
+                        self.mark_mask_incomplete_and_request_compaction(Some(client_id), &layer_id);
                     }
                 }
                 self.push_op_log(seq, Some(client_id), None, OpPayload::Binary(Arc::clone(&pkt)));
@@ -5532,8 +5649,43 @@ async fn handle_socket(socket: WebSocket, state: AppState, _permit: OwnedSemapho
                         let Some(parsed) = parse_incoming_binary_frame(bin) else {
                             continue;
                         };
+                        // Perform CPU-heavy LZ4 decompression + sub-rect blending + recompression
+                        // off the RoomState mutex AND off Tokio async worker threads!
+                        let (parsed, precomposed) = match &parsed.kind {
+                            ParsedBinaryKind::Tile { key, codec }
+                                if *codec == TILE_CODEC_SUBRECT_LZ4 =>
+                            {
+                                let base_opt = {
+                                    let room =
+                                        state.room.lock().unwrap_or_else(|e| e.into_inner());
+                                    if room.can_modify_layer(client_id, &key.layer_id).is_ok() {
+                                        room.tiles.get(key).cloned()
+                                    } else {
+                                        None
+                                    }
+                                };
+                                if let Some(base_pkt) = base_opt {
+                                    let composed = tokio::task::spawn_blocking(move || {
+                                        let full =
+                                            compose_subrect_into_base_tile(&base_pkt, &parsed.bin);
+                                        (parsed, base_pkt, full)
+                                    })
+                                    .await;
+                                    match composed {
+                                        Ok((p, base_pkt, Some(full_bin))) => {
+                                            (p, Some((base_pkt, full_bin)))
+                                        }
+                                        _ => continue,
+                                    }
+                                } else {
+                                    // Let `apply_binary_frame_with_precomposed` handle denial/missing base.
+                                    (parsed, None)
+                                }
+                            }
+                            _ => (parsed, None),
+                        };
                         let mut room = state.room.lock().unwrap_or_else(|e| e.into_inner());
-                        room.apply_binary_frame(client_id, parsed);
+                        room.apply_binary_frame_with_precomposed(client_id, parsed, precomposed);
                     }
                     Message::Ping(payload) => {
                         let _ = tx.try_send(OutboundFrame::Pong(payload));

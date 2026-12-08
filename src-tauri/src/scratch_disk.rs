@@ -183,9 +183,28 @@ const RAW_TILE_FLAG: u32 = 0x8000_0000;
 const RAW_TILE_LEN_MASK: u32 = 0x7fff_ffff;
 
 pub fn set_custom_scratch_dir(dir: Option<PathBuf>) {
+    let prev_base = get_scratch_base_dir();
     if let Ok(mut guard) = CUSTOM_SCRATCH_BASE.write() {
         *guard = dir;
     }
+    let next_base = get_scratch_base_dir();
+    if prev_base == next_base {
+        return;
+    }
+    // Evict empty/unused cached sessions so subsequent writes open inside the new scratch root
+    // and unlink their empty `arena.bin` files from the old directory.
+    let mut sessions = SCRATCH_SESSIONS.write();
+    sessions.retain(|_, arena_arc| {
+        let mut arena = arena_arc.lock();
+        if arena.entries.is_empty() {
+            arena.file.take();
+            let _ = std::fs::remove_file(&arena.arena_path);
+            let _ = std::fs::remove_dir(&arena.session_dir);
+            false
+        } else {
+            true
+        }
+    });
 }
 
 pub fn set_scratch_compression_enabled(enabled: bool) {
@@ -331,16 +350,25 @@ pub fn unpack_tile_batch(bytes: &[u8]) -> Result<Vec<TileWritePayload>, String> 
     Ok(tiles)
 }
 
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
 pub fn get_scratch_root(session_id: &str) -> PathBuf {
-    let safe_session = sanitize_layer_id(session_id);
+    let safe_session = sanitize_session_dir_name(session_id);
     get_scratch_base_dir().join(safe_session)
 }
 
-fn sanitize_layer_id(layer_id: &str) -> String {
-    let s: String = layer_id
+fn sanitize_session_dir_name(session_id: &str) -> String {
+    let s: String = session_id
         .chars()
         .map(|c| {
-            if c.is_alphanumeric() || c == '-' || c == '_' {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
                 c
             } else {
                 '_'
@@ -348,9 +376,12 @@ fn sanitize_layer_id(layer_id: &str) -> String {
         })
         .collect();
     if s.is_empty() {
-        "default_layer".to_string()
-    } else {
+        format!("default_{:08x}", fnv1a64(session_id.as_bytes()) as u32)
+    } else if s == session_id {
         s
+    } else {
+        // Disambiguate colliding sanitized names (e.g. `doc:1` vs `doc_1`).
+        format!("{}_{:016x}", s, fnv1a64(session_id.as_bytes()))
     }
 }
 
@@ -420,24 +451,24 @@ pub fn write_tiles_sync(
     for item in prepared {
         let compressed_len = item.payload.len() as u32;
         let need = compressed_len as u64;
-        let (write_offset, capacity) = if let Some(prev) = arena.entries.remove(&item.key) {
-            if need <= prev.capacity {
-                (prev.offset, prev.capacity)
-            } else {
-                arena.release_block(prev.offset, prev.capacity);
-                arena.alloc_block(need)
-            }
-        } else {
-            arena.alloc_block(need)
-        };
+        // Allocate a fresh block FIRST and keep any existing entry intact until seek+write succeed
+        // so ENOSPC / disk errors never corrupt the index or drop the previous version!
+        let (write_offset, capacity) = arena.alloc_block(need);
 
-        let f = arena.ensure_open()?;
-        f.seek(SeekFrom::Start(write_offset))
-            .map_err(|e| format!("Failed to seek scratch arena: {}", e))?;
-        f.write_all(&item.payload)
-            .map_err(|e| format!("Failed to write scratch arena: {}", e))?;
+        let write_res = (|| -> Result<(), String> {
+            let f = arena.ensure_open()?;
+            f.seek(SeekFrom::Start(write_offset))
+                .map_err(|e| format!("Failed to seek scratch arena: {}", e))?;
+            f.write_all(&item.payload)
+                .map_err(|e| format!("Failed to write scratch arena: {}", e))?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            arena.release_block(write_offset, capacity);
+            return Err(err);
+        }
 
-        arena.entries.insert(
+        if let Some(prev) = arena.entries.insert(
             item.key,
             ArenaBlockEntry {
                 offset: write_offset,
@@ -445,7 +476,9 @@ pub fn write_tiles_sync(
                 compressed_len,
                 uncompressed_len: item.uncompressed_len,
             },
-        );
+        ) {
+            arena.release_block(prev.offset, prev.capacity);
+        }
     }
 
     if let Some(ref mut f) = arena.file {
@@ -614,22 +647,52 @@ pub async fn read_tile(
 
 /// Synchronous in-process scratch disk cleanup used directly by `ink-engine`.
 pub fn clear_scratch_disk_sync(session_id: &str) -> Result<(), String> {
+    // The arena remembers the directory it was actually opened in. After
+    // `set_custom_scratch_dir` moved the scratch root, `get_scratch_root(session_id)` points at
+    // the NEW base while the live `arena.bin` still sits under the OLD one: remove both.
+    let mut dirs: Vec<PathBuf> = Vec::with_capacity(2);
     if let Some(arena_arc) = SCRATCH_SESSIONS.write().remove(session_id) {
         let mut arena = arena_arc.lock();
         // Close cached File handle BEFORE removing directory on Windows (prevents sharing violation!)
         arena.file.take();
         arena.entries.clear();
         arena.free_list.clear();
+        dirs.push(arena.session_dir.clone());
+    }
+    let current = get_scratch_root(session_id);
+    if !dirs.contains(&current) {
+        dirs.push(current);
     }
 
-    let dir = get_scratch_root(session_id);
-    if dir.exists() {
-        std::fs::remove_dir_all(&dir).map_err(|e| {
-            format!("Failed to remove scratch directory {}: {}", dir.display(), e)
-        })?;
+    let mut first_err: Option<String> = None;
+    for dir in dirs {
+        if dir.exists() {
+            if let Err(e) = std::fs::remove_dir_all(&dir) {
+                first_err.get_or_insert_with(|| {
+                    format!("Failed to remove scratch directory {}: {}", dir.display(), e)
+                });
+            }
+        }
     }
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
 
-    Ok(())
+/// Directory name a session's scratch arena lives in under the scratch base
+/// (same sanitization + FNV-1a disambiguation as `get_scratch_root`).
+pub fn scratch_session_dir_name(session_id: &str) -> String {
+    sanitize_session_dir_name(session_id)
+}
+
+/// Directories of every live (cached) scratch session, wherever their arena was opened.
+pub fn live_scratch_session_dirs() -> Vec<PathBuf> {
+    SCRATCH_SESSIONS
+        .read()
+        .values()
+        .map(|a| a.lock().session_dir.clone())
+        .collect()
 }
 
 #[cfg(test)]

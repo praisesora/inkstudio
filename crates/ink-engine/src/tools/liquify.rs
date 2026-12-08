@@ -550,12 +550,21 @@ impl LayerWarpState {
         (tex, view)
     }
 
-    fn get_or_alloc(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, coord: TileCoord) -> u32 {
+    /// Returns `None` once the warped atlas is at the device's array-layer limit (the tile is
+    /// then left un-warped instead of aliasing — and corrupting — another tile's slot).
+    fn get_or_alloc(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        coord: TileCoord,
+    ) -> Option<u32> {
         if let Some(&slot) = self.coord_to_slot.get(&coord) {
-            return slot;
+            return Some(slot);
         }
         if self.next_slot >= self.warped_cap {
-            let new_cap = (self.warped_cap * 2)
+            let new_cap = self
+                .warped_cap
+                .saturating_mul(2)
                 .min(device.limits().max_texture_array_layers.max(self.warped_cap));
             if new_cap > self.warped_cap {
                 let (new_tex, new_view) = Self::alloc_rgba16f_array(device, new_cap);
@@ -589,12 +598,13 @@ impl LayerWarpState {
                 self.warped_cap = new_cap;
             }
         }
-        let slot = self.next_slot.min(self.warped_cap.saturating_sub(1));
-        if self.next_slot < self.warped_cap {
-            self.next_slot += 1;
+        if self.next_slot >= self.warped_cap {
+            return None;
         }
+        let slot = self.next_slot;
+        self.next_slot += 1;
         self.coord_to_slot.insert(coord, slot);
-        slot
+        Some(slot)
     }
 }
 
@@ -986,10 +996,13 @@ impl GpuLiquifyEngine {
         if needed_u32 <= gpu.disp_scratch_cap {
             return;
         }
-        let new_cap = needed_u32
-            .next_power_of_two()
-            .max(16)
-            .min(device.limits().max_texture_array_layers.max(needed_u32));
+        // Never exceed the device's array-layer limit (creating such a texture is a validation
+        // error / device loss); callers clamp their job count to `disp_scratch_cap` instead.
+        let max_layers = device.limits().max_texture_array_layers.max(1);
+        let new_cap = needed_u32.next_power_of_two().max(16).min(max_layers);
+        if new_cap <= gpu.disp_scratch_cap {
+            return;
+        }
         let (tex, views) = Self::alloc_disp_scratch_array(device, new_cap);
         gpu.disp_scratch_tex = tex;
         gpu.disp_scratch_slice_views = views;
@@ -1082,12 +1095,14 @@ impl GpuLiquifyEngine {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         coord: TileCoord,
-    ) -> u32 {
+    ) -> Option<u32> {
         if let Some(&slot) = disp_coord_to_slot.get(&coord) {
-            return slot;
+            return Some(slot);
         }
         if *disp_next_slot >= gpu.disp_atlas_cap {
-            let new_cap = (gpu.disp_atlas_cap * 2)
+            let new_cap = gpu
+                .disp_atlas_cap
+                .saturating_mul(2)
                 .min(device.limits().max_texture_array_layers.max(gpu.disp_atlas_cap));
             if new_cap > gpu.disp_atlas_cap {
                 let (new_tex, new_view) = Self::alloc_disp_atlas(device, new_cap);
@@ -1121,10 +1136,14 @@ impl GpuLiquifyEngine {
                 gpu.disp_atlas_cap = new_cap;
             }
         }
-        let slot = (*disp_next_slot).min(gpu.disp_atlas_cap.saturating_sub(1));
-        if *disp_next_slot < gpu.disp_atlas_cap {
-            *disp_next_slot += 1;
+        if *disp_next_slot >= gpu.disp_atlas_cap {
+            // Atlas is at the device's array-layer limit. Aliasing the last slot would make
+            // several tiles share (and corrupt) one displacement field: leave this tile out of
+            // the warp instead.
+            return None;
         }
+        let slot = *disp_next_slot;
+        *disp_next_slot += 1;
         // Zero-initialize displacement tile `(0.0, 0.0)`
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
@@ -1146,7 +1165,7 @@ impl GpuLiquifyEngine {
             },
         );
         disp_coord_to_slot.insert(coord, slot);
-        slot
+        Some(slot)
     }
 
     /// Starts a new GPU Liquify session targeting either the active raster layer or all
@@ -1320,17 +1339,24 @@ impl GpuLiquifyEngine {
         let gpu = self.gpu.get_or_insert_with(|| Self::init_gpu(device));
         let mut disp_jobs: Vec<(TileCoord, u32)> = Vec::with_capacity(touched_coords.len());
         for &coord in &touched_coords {
-            let slot = Self::get_or_alloc_disp_slot(
+            if let Some(slot) = Self::get_or_alloc_disp_slot(
                 gpu,
                 &mut self.disp_coord_to_slot,
                 &mut self.disp_next_slot,
                 device,
                 queue,
                 coord,
-            );
-            disp_jobs.push((coord, slot));
+            ) {
+                disp_jobs.push((coord, slot));
+            }
         }
         Self::ensure_disp_scratch_cap(gpu, device, disp_jobs.len());
+        // One scratch array layer per job: a brush footprint larger than the device's
+        // array-layer limit would index past `disp_scratch_slice_views`.
+        disp_jobs.truncate(gpu.disp_scratch_cap as usize);
+        if disp_jobs.is_empty() {
+            return Ok(RectI32::empty());
+        }
 
         let disp_entries: Vec<(TileCoord, i32)> = self
             .disp_coord_to_slot
@@ -1523,6 +1549,13 @@ impl GpuLiquifyEngine {
             let mut pinned_base_slots: Vec<u32> = Vec::with_capacity(layer_node.grid.tiles.len());
             let doc_key = tile_pool.intern_doc(&doc_id);
             let layer_key = tile_pool.intern_layer(&ls.layer_id);
+            // Pre-size tile_pool in one step and use growable upload so >64-tile layers never
+            // evict/overwrite their own pinned base tiles while starting from the 64-slot pool!
+            tile_pool.reserve_color_capacity(
+                device,
+                queue,
+                layer_node.grid.tiles.len() as u32,
+            );
             for (&c, tile_arc) in &layer_node.grid.tiles {
                 let key = GpuTileKey {
                     doc_id: doc_key,
@@ -1530,7 +1563,8 @@ impl GpuLiquifyEngine {
                     lod: 0,
                     coord: c,
                 };
-                if let Ok(base_slot) = tile_pool.ensure_tile_uploaded(queue, key, tile_arc, scratch)
+                if let Ok(base_slot) =
+                    tile_pool.ensure_tile_uploaded_growable(device, queue, key, tile_arc, scratch)
                 {
                     tile_pool.pin_slot(base_slot);
                     pinned_base_slots.push(base_slot);
@@ -1554,11 +1588,15 @@ impl GpuLiquifyEngine {
 
             let mut warp_dst_slots: Vec<u32> = Vec::with_capacity(touched_coords.len());
             let mut warp_bytes = vec![0u8; touched_coords.len() * stride];
-            for (i, &coord) in touched_coords.iter().enumerate() {
+            for &coord in touched_coords.iter() {
+                let Some(dst_slot) = ls.get_or_alloc(device, queue, coord) else {
+                    continue;
+                };
                 ls.before_tiles
                     .entry(coord)
                     .or_insert_with(|| layer_node.grid.tiles.get(&coord).cloned());
-                let dst_slot = ls.get_or_alloc(device, queue, coord);
+                // Uniform index follows the compacted job list (skipped tiles leave no gap).
+                let i = warp_dst_slots.len();
                 warp_dst_slots.push(dst_slot);
                 let disp_slot = self
                     .disp_coord_to_slot
@@ -1742,6 +1780,11 @@ impl GpuLiquifyEngine {
             let mut pinned_base_slots: Vec<u32> = Vec::with_capacity(layer_node.grid.tiles.len());
             let doc_key = tile_pool.intern_doc(&doc.id);
             let layer_key = tile_pool.intern_layer(&ls.layer_id);
+            tile_pool.reserve_color_capacity(
+                device,
+                queue,
+                layer_node.grid.tiles.len() as u32,
+            );
             for (&c, tile_arc) in &layer_node.grid.tiles {
                 let key = GpuTileKey {
                     doc_id: doc_key,
@@ -1749,7 +1792,8 @@ impl GpuLiquifyEngine {
                     lod: 0,
                     coord: c,
                 };
-                if let Ok(base_slot) = tile_pool.ensure_tile_uploaded(queue, key, tile_arc, scratch)
+                if let Ok(base_slot) =
+                    tile_pool.ensure_tile_uploaded_growable(device, queue, key, tile_arc, scratch)
                 {
                     tile_pool.pin_slot(base_slot);
                     pinned_base_slots.push(base_slot);
@@ -1878,17 +1922,25 @@ impl GpuLiquifyEngine {
             slice.map_async(wgpu::MapMode::Read, move |res| {
                 let _ = tx.send(res);
             });
-            crate::gpu_sync::wait_for_buffer_map(
+            if let Err(e) = crate::gpu_sync::wait_for_buffer_map(
                 device,
                 &gpu.readback_map_buf,
                 None,
                 &rx,
                 "Liquify readback",
-            )?;
+            ) {
+                // Cancel/undo any pending or completed map so the next commit can reuse it.
+                gpu.readback_map_buf.unmap();
+                return Err(e);
+            }
 
-            let mapped = slice
-                .get_mapped_range()
-                .map_err(|e| format!("Liquify get_mapped_range failed: {e}"))?;
+            let mapped = match slice.get_mapped_range() {
+                Ok(m) => m,
+                Err(e) => {
+                    gpu.readback_map_buf.unmap();
+                    return Err(format!("Liquify get_mapped_range failed: {e}"));
+                }
+            };
             let tile_bytes = TILE_SIZE * TILE_SIZE * 4;
             for (i, &coord) in coords.iter().enumerate() {
                 let bytes = mapped[i * tile_bytes..(i + 1) * tile_bytes].to_vec();
@@ -1954,6 +2006,36 @@ impl GpuLiquifyEngine {
         self.disp_coord_to_slot.clear();
         self.disp_next_slot = 0;
         self.last_step_instant = None;
+        self.gpu = None;
+    }
+
+    /// Releases lazily-allocated Liquify GPU atlases & readback buffers when no session is active.
+    pub fn release_gpu_if_idle(&mut self) {
+        if !self.active {
+            self.gpu = None;
+        }
+    }
+
+    pub fn doc_id(&self) -> &str {
+        &self.doc_id
+    }
+
+    pub fn allocated_vram_bytes(&self) -> u64 {
+        let mut total = 0u64;
+        if let Some(ref gpu) = self.gpu {
+            let disp_tile_bytes = (TILE_SIZE * TILE_SIZE * 4) as u64; // RG16Float
+            total = total
+                .saturating_add(gpu.disp_atlas_cap as u64 * disp_tile_bytes)
+                .saturating_add(gpu.disp_scratch_cap as u64 * disp_tile_bytes)
+                .saturating_add((TILE_SIZE * TILE_SIZE * 8) as u64) // warp_scratch Rgba16Float
+                .saturating_add(
+                    gpu.readback_tile_cap as u64 * (TILE_SIZE * TILE_SIZE * 4) as u64 * 2,
+                );
+        }
+        for ls in &self.layers {
+            total = total.saturating_add(ls.warped_cap as u64 * (TILE_SIZE * TILE_SIZE * 8) as u64);
+        }
+        total
     }
 
     /// Utility to inspect touched displacement tile count (for diagnostics & tests).

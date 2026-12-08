@@ -260,13 +260,15 @@ pub struct NaturalPaintTilePools {
     pub height_array_view: wgpu::TextureView,
     pub height_slice_views: Vec<wgpu::TextureView>,
 
-    /// Lazy 1:1 document-space ground below active layer (`Rgba16Float`, populated only when `mixGroundColor` is true).
+    /// Lazy 1:1 document-space ground below active layer (`Rgba16Float`, allocated on-demand ONLY
+    /// when `mixGroundColor` is true; holds a 1×1×1 dummy texture when inactive).
     pub ground_tex: wgpu::Texture,
     pub ground_array_view: wgpu::TextureView,
     ground_slice_views: Vec<wgpu::TextureView>,
+    ground_allocated: bool,
 
     /// Lazy ColorMixing pre-stroke base snapshot & resolved opacity/wet-edge display pools
-    /// (allocated on-demand ONLY when a ColorMixing stroke uses `opacity < 1.0` or `wet_edge > 0.01`).
+    /// (allocated on-demand ONLY when needed and freed on pen-up / idle).
     pub cmix_base: Option<LazyRgba16fArray>,
     pub cmix_display: Option<LazyRgba16fArray>,
     pub cmix_cov: Option<LazyRgba16fArray>,
@@ -274,22 +276,18 @@ pub struct NaturalPaintTilePools {
     pub use_cmix_cov: bool,
 
     /// Reusable `256×256` compute storage scratch textures (avoiding read/write aliasing hazards).
+    /// `cmix_cov_scratch_tex` and `ground_scratch_*` are strictly lazy (1×1 dummy / `None` until needed).
     pub color_scratch_tex: wgpu::Texture,
     pub color_scratch_view: wgpu::TextureView,
     pub cmix_cov_scratch_tex: wgpu::Texture,
     pub cmix_cov_scratch_view: wgpu::TextureView,
+    cmix_cov_scratch_allocated: bool,
     _dummy_rgba16f_array_tex: wgpu::Texture,
     pub dummy_rgba16f_array_view: wgpu::TextureView,
     pub height_scratch_r32f_tex: wgpu::Texture,
     pub height_scratch_r32f_view: wgpu::TextureView,
-    pub ground_scratch_a_tex: wgpu::Texture,
-    pub ground_scratch_a_view: wgpu::TextureView,
-    pub ground_scratch_b_tex: wgpu::Texture,
-    pub ground_scratch_b_view: wgpu::TextureView,
-    pub ground_scratch_c_tex: wgpu::Texture,
-    pub ground_scratch_c_view: wgpu::TextureView,
-    pub ground_scratch_d_tex: wgpu::Texture,
-    pub ground_scratch_d_view: wgpu::TextureView,
+    ground_scratch_main: Option<((wgpu::Texture, wgpu::TextureView), (wgpu::Texture, wgpu::TextureView))>,
+    ground_scratch_group: Option<((wgpu::Texture, wgpu::TextureView), (wgpu::Texture, wgpu::TextureView))>,
     _dummy_rgba16f_2d_tex: wgpu::Texture,
     dummy_rgba16f_2d_view: wgpu::TextureView,
 
@@ -338,63 +336,18 @@ impl NaturalPaintTilePools {
             Self::create_rgba16f_array(device, "ink-np-color-pool", cap);
         let (height_tex, height_array_view, height_slice_views) =
             Self::create_r16f_array(device, "ink-np-height-pool", cap);
-        let (ground_tex, ground_array_view, ground_slice_views) =
-            Self::create_rgba16f_array(device, "ink-np-ground-pool", cap);
+        // Strictly lazy ground pool: 1×1×1 placeholder until a stroke enables `mixGroundColor`.
+        let (ground_tex, ground_array_view) =
+            Self::create_dummy_rgba16f_array(device, "ink-np-ground-dummy");
+        let ground_slice_views = Vec::new();
 
-        let mk_rgba16f_scratch = |label: &str| {
-            let t = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d {
-                    width: TILE_SIZE as u32,
-                    height: TILE_SIZE as u32,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba16Float,
-                usage: wgpu::TextureUsages::STORAGE_BINDING
-                    | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_SRC
-                    | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            });
-            let v = t.create_view(&wgpu::TextureViewDescriptor::default());
-            (t, v)
-        };
-
-        let (color_scratch_tex, color_scratch_view) = mk_rgba16f_scratch("ink-np-color-scratch");
+        let (color_scratch_tex, color_scratch_view) =
+            Self::create_rgba16f_scratch_sized(device, "ink-np-color-scratch", TILE_SIZE as u32);
+        // Strictly lazy coverage scratch: 1×1 placeholder until `configure_cmix_post_pools(..., true)`.
         let (cmix_cov_scratch_tex, cmix_cov_scratch_view) =
-            mk_rgba16f_scratch("ink-np-cmix-cov-scratch");
-        let dummy_rgba16f_array_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("ink-np-dummy-rgba16f-array"),
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        let dummy_rgba16f_array_view =
-            dummy_rgba16f_array_tex.create_view(&wgpu::TextureViewDescriptor {
-                dimension: Some(wgpu::TextureViewDimension::D2Array),
-                base_array_layer: 0,
-                array_layer_count: Some(1),
-                ..Default::default()
-            });
-        let (ground_scratch_a_tex, ground_scratch_a_view) =
-            mk_rgba16f_scratch("ink-np-ground-scratch-a");
-        let (ground_scratch_b_tex, ground_scratch_b_view) =
-            mk_rgba16f_scratch("ink-np-ground-scratch-b");
-        let (ground_scratch_c_tex, ground_scratch_c_view) =
-            mk_rgba16f_scratch("ink-np-ground-scratch-c");
-        let (ground_scratch_d_tex, ground_scratch_d_view) =
-            mk_rgba16f_scratch("ink-np-ground-scratch-d");
+            Self::create_rgba16f_scratch_sized(device, "ink-np-cmix-cov-scratch-dummy", 1);
+        let (dummy_rgba16f_array_tex, dummy_rgba16f_array_view) =
+            Self::create_dummy_rgba16f_array(device, "ink-np-dummy-rgba16f-array");
         let dummy_rgba16f_2d_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("ink-np-dummy-rgba16f-2d"),
             size: wgpu::Extent3d {
@@ -587,6 +540,7 @@ impl NaturalPaintTilePools {
             ground_tex,
             ground_array_view,
             ground_slice_views,
+            ground_allocated: false,
             cmix_base: None,
             cmix_display: None,
             cmix_cov: None,
@@ -596,18 +550,13 @@ impl NaturalPaintTilePools {
             color_scratch_view,
             cmix_cov_scratch_tex,
             cmix_cov_scratch_view,
+            cmix_cov_scratch_allocated: false,
             _dummy_rgba16f_array_tex: dummy_rgba16f_array_tex,
             dummy_rgba16f_array_view,
             height_scratch_r32f_tex,
             height_scratch_r32f_view,
-            ground_scratch_a_tex,
-            ground_scratch_a_view,
-            ground_scratch_b_tex,
-            ground_scratch_b_view,
-            ground_scratch_c_tex,
-            ground_scratch_c_view,
-            ground_scratch_d_tex,
-            ground_scratch_d_view,
+            ground_scratch_main: None,
+            ground_scratch_group: None,
             _dummy_rgba16f_2d_tex: dummy_rgba16f_2d_tex,
             dummy_rgba16f_2d_view,
             r32_to_r16_bgl,
@@ -638,6 +587,157 @@ impl NaturalPaintTilePools {
             impasto_dirty: false,
             gpu_pickup_tile_inits: 0,
         }
+    }
+
+    fn create_rgba16f_scratch_sized(
+        device: &wgpu::Device,
+        label: &str,
+        dim: u32,
+    ) -> (wgpu::Texture, wgpu::TextureView) {
+        let t = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: dim,
+                height: dim,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let v = t.create_view(&wgpu::TextureViewDescriptor::default());
+        (t, v)
+    }
+
+    fn create_dummy_rgba16f_array(
+        device: &wgpu::Device,
+        label: &str,
+    ) -> (wgpu::Texture, wgpu::TextureView) {
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            base_array_layer: 0,
+            array_layer_count: Some(1),
+            ..Default::default()
+        });
+        (tex, view)
+    }
+
+    fn ensure_ground_pool(&mut self, device: &wgpu::Device) {
+        if !self.ground_allocated {
+            let (gt, gv, gs) =
+                Self::create_rgba16f_array(device, "ink-np-ground-pool", self.capacity);
+            self.ground_tex = gt;
+            self.ground_array_view = gv;
+            self.ground_slice_views = gs;
+            self.ground_allocated = true;
+            self.atlas_gen = self.atlas_gen.saturating_add(1);
+        }
+    }
+
+    fn ensure_ground_scratch_main(&mut self, device: &wgpu::Device) {
+        if self.ground_scratch_main.is_none() {
+            let a = Self::create_rgba16f_scratch_sized(
+                device,
+                "ink-np-ground-scratch-a",
+                TILE_SIZE as u32,
+            );
+            let b = Self::create_rgba16f_scratch_sized(
+                device,
+                "ink-np-ground-scratch-b",
+                TILE_SIZE as u32,
+            );
+            self.ground_scratch_main = Some((a, b));
+        }
+    }
+
+    fn ensure_ground_scratch_group(&mut self, device: &wgpu::Device) {
+        if self.ground_scratch_group.is_none() {
+            let c = Self::create_rgba16f_scratch_sized(
+                device,
+                "ink-np-ground-scratch-c",
+                TILE_SIZE as u32,
+            );
+            let d = Self::create_rgba16f_scratch_sized(
+                device,
+                "ink-np-ground-scratch-d",
+                TILE_SIZE as u32,
+            );
+            self.ground_scratch_group = Some((c, d));
+        }
+    }
+
+    fn release_ground_resources(&mut self, device: &wgpu::Device) -> bool {
+        let mut released = false;
+        if self.ground_allocated {
+            let (dt, dv) = Self::create_dummy_rgba16f_array(device, "ink-np-ground-dummy");
+            self.ground_tex = dt;
+            self.ground_array_view = dv;
+            self.ground_slice_views = Vec::new();
+            self.ground_allocated = false;
+            released = true;
+        }
+        if self.ground_scratch_main.take().is_some() {
+            released = true;
+        }
+        if self.ground_scratch_group.take().is_some() {
+            released = true;
+        }
+        released
+    }
+
+    fn ensure_cmix_cov_scratch(&mut self, device: &wgpu::Device) -> bool {
+        if !self.cmix_cov_scratch_allocated {
+            let (t, v) = Self::create_rgba16f_scratch_sized(
+                device,
+                "ink-np-cmix-cov-scratch",
+                TILE_SIZE as u32,
+            );
+            self.cmix_cov_scratch_tex = t;
+            self.cmix_cov_scratch_view = v;
+            self.cmix_cov_scratch_allocated = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn release_cmix_cov_scratch(&mut self, device: &wgpu::Device) -> bool {
+        if self.cmix_cov_scratch_allocated {
+            let (t, v) =
+                Self::create_rgba16f_scratch_sized(device, "ink-np-cmix-cov-scratch-dummy", 1);
+            self.cmix_cov_scratch_tex = t;
+            self.cmix_cov_scratch_view = v;
+            self.cmix_cov_scratch_allocated = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Whether the lazy `ground_tex` pool is currently allocated at full tile resolution.
+    #[inline]
+    pub fn is_ground_allocated(&self) -> bool {
+        self.ground_allocated
     }
 
     fn create_rgba16f_array(
@@ -725,14 +825,17 @@ impl NaturalPaintTilePools {
     }
 
     /// Total GPU VRAM bytes currently allocated by this `NaturalPaintTilePools` instance
-    /// (working texture arrays, lazy ColorMixing arrays, scratch textures, and commit staging buffers).
+    /// (working texture arrays, lazy ground/ColorMixing arrays, scratch textures, and commit staging buffers).
     pub fn allocated_vram_bytes(&self) -> u64 {
         let tile_rgba16f = (TILE_SIZE * TILE_SIZE * 8) as u64; // 512 KB
         let tile_r16f = (TILE_SIZE * TILE_SIZE * 2) as u64; // 128 KB
         let tile_r32f = (TILE_SIZE * TILE_SIZE * 4) as u64; // 256 KB
         let cap = self.capacity as u64;
-        // Core pools: color + ground (Rgba16Float) + height (R16Float)
-        let mut bytes = cap * (tile_rgba16f * 2 + tile_r16f);
+        // Core pools: color (Rgba16Float) + height (R16Float)
+        let mut bytes = cap * (tile_rgba16f + tile_r16f);
+        if self.ground_allocated {
+            bytes += cap * tile_rgba16f;
+        }
         if self.cmix_base.is_some() {
             bytes += cap * tile_rgba16f;
         }
@@ -742,8 +845,17 @@ impl NaturalPaintTilePools {
         if self.cmix_cov.is_some() {
             bytes += cap * tile_rgba16f;
         }
-        // 6 Rgba16Float 256×256 scratch textures + 1 R32Float scratch texture
-        bytes += 6 * tile_rgba16f + tile_r32f;
+        // Core scratch textures (color_scratch + height_scratch) + lazily-allocated scratches
+        bytes += tile_rgba16f + tile_r32f;
+        if self.cmix_cov_scratch_allocated {
+            bytes += tile_rgba16f;
+        }
+        if self.ground_scratch_main.is_some() {
+            bytes += 2 * tile_rgba16f;
+        }
+        if self.ground_scratch_group.is_some() {
+            bytes += 2 * tile_rgba16f;
+        }
         // Commit storage & double-buffered readback staging buffers
         if let Some(ref b) = self.commit_rgba8_storage {
             bytes += b.size();
@@ -888,49 +1000,58 @@ impl NaturalPaintTilePools {
     }
 
     /// Shrinks oversized idle NaturalPaint working texture pools & commit readback buffers back to
-    /// baseline capacity so VRAM is reclaimed after huge strokes or on `flush_gpu_pool()`.
+    /// baseline capacity and frees lazy `ground` / `cmix_base` / `cmix_display` / `cmix_cov` pools
+    /// so VRAM is reclaimed immediately on pen-up and on idle trims (`force_baseline = true`).
     /// Safe no-op while a stroke is active (`!self.coord_to_slot.is_empty()`).
     pub fn shrink_if_oversized(&mut self, device: &wgpu::Device, force_baseline: bool) -> bool {
         if !self.coord_to_slot.is_empty() {
             return false;
         }
-        const BASELINE_CAP: u32 = 32;
-        const IDLE_SHRINK_THRESHOLD: u32 = 128;
+        const FORCE_BASELINE_CAP: u32 = 8;
+        const PEN_UP_BASELINE_CAP: u32 = 16;
+        const IDLE_SHRINK_THRESHOLD: u32 = 16;
         let mut shrunk = false;
 
-        let should_shrink_arrays =
-            (force_baseline && self.capacity > BASELINE_CAP) || self.capacity > IDLE_SHRINK_THRESHOLD;
+        let target_cap = if force_baseline {
+            FORCE_BASELINE_CAP
+        } else {
+            PEN_UP_BASELINE_CAP
+        };
+        let should_shrink_arrays = (force_baseline && self.capacity > FORCE_BASELINE_CAP)
+            || self.capacity > IDLE_SHRINK_THRESHOLD;
         if should_shrink_arrays {
             let (new_color, new_color_v, new_color_slices) =
-                Self::create_rgba16f_array(device, "ink-np-color-pool", BASELINE_CAP);
+                Self::create_rgba16f_array(device, "ink-np-color-pool", target_cap);
             let (new_height, new_height_v, new_height_slices) =
-                Self::create_r16f_array(device, "ink-np-height-pool", BASELINE_CAP);
-            let (new_ground, new_ground_v, new_ground_slices) =
-                Self::create_rgba16f_array(device, "ink-np-ground-pool", BASELINE_CAP);
+                Self::create_r16f_array(device, "ink-np-height-pool", target_cap);
             self.color_tex = new_color;
             self.color_array_view = new_color_v;
             self.color_slice_views = new_color_slices;
             self.height_tex = new_height;
             self.height_array_view = new_height_v;
             self.height_slice_views = new_height_slices;
-            self.ground_tex = new_ground;
-            self.ground_array_view = new_ground_v;
-            self.ground_slice_views = new_ground_slices;
-            self.capacity = BASELINE_CAP;
+            self.capacity = target_cap;
             shrunk = true;
         }
 
-        // Release lazy ColorMixing auxiliary pools when forced or when array capacity shrank
-        if (force_baseline || should_shrink_arrays)
-            && (self.cmix_base.is_some()
-                || self.cmix_display.is_some()
-                || self.cmix_cov.is_some())
+        // Always release lazy ground pool & ground scratch textures on pen-up / idle
+        if self.release_ground_resources(device) {
+            shrunk = true;
+        }
+
+        // Always release lazy ColorMixing auxiliary pools (`cmix_base`, `cmix_display`, `cmix_cov`)
+        // and `cmix_cov_scratch` on pen-up / idle (lazily recreated with fresh bind groups on next stroke)
+        if self.cmix_base.is_some()
+            || self.cmix_display.is_some()
+            || self.cmix_cov.is_some()
+            || self.cmix_cov_scratch_allocated
         {
             self.cmix_base = None;
             self.cmix_display = None;
             self.cmix_cov = None;
             self.use_cmix_display = false;
             self.use_cmix_cov = false;
+            self.release_cmix_cov_scratch(device);
             shrunk = true;
         }
 
@@ -1020,15 +1141,20 @@ impl NaturalPaintTilePools {
             });
             bumped = true;
         }
-        if need_cov && self.cmix_cov.is_none() {
-            let (ct, cv, cs) =
-                Self::create_rgba16f_array(device, "ink-np-cmix-cov-pool", self.capacity);
-            self.cmix_cov = Some(LazyRgba16fArray {
-                tex: ct,
-                array_view: cv,
-                slice_views: cs,
-            });
-            bumped = true;
+        if need_cov {
+            if self.cmix_cov.is_none() {
+                let (ct, cv, cs) =
+                    Self::create_rgba16f_array(device, "ink-np-cmix-cov-pool", self.capacity);
+                self.cmix_cov = Some(LazyRgba16fArray {
+                    tex: ct,
+                    array_view: cv,
+                    slice_views: cs,
+                });
+                bumped = true;
+            }
+            if self.ensure_cmix_cov_scratch(device) {
+                bumped = true;
+            }
         }
         if self.use_cmix_display != need_display || self.use_cmix_cov != need_cov {
             self.use_cmix_display = need_display;
@@ -1083,8 +1209,15 @@ impl NaturalPaintTilePools {
             Self::create_rgba16f_array(device, "ink-np-color-pool", new_cap);
         let (new_height, new_height_v, new_height_slices) =
             Self::create_r16f_array(device, "ink-np-height-pool", new_cap);
-        let (new_ground, new_ground_v, new_ground_slices) =
-            Self::create_rgba16f_array(device, "ink-np-ground-pool", new_cap);
+        let new_ground = if self.ground_allocated {
+            Some(Self::create_rgba16f_array(
+                device,
+                "ink-np-ground-pool",
+                new_cap,
+            ))
+        } else {
+            None
+        };
         let new_cmix_base = if self.cmix_base.is_some() {
             let (t, v, s) = Self::create_rgba16f_array(device, "ink-np-cmix-base-pool", new_cap);
             Some(LazyRgba16fArray {
@@ -1156,21 +1289,23 @@ impl NaturalPaintTilePools {
                 },
                 ext,
             );
-            encoder.copy_texture_to_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &self.ground_tex,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::TexelCopyTextureInfo {
-                    texture: &new_ground,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                ext,
-            );
+            if let Some((ref new_g_tex, _, _)) = new_ground {
+                encoder.copy_texture_to_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &self.ground_tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyTextureInfo {
+                        texture: new_g_tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    ext,
+                );
+            }
             if let (Some(old_b), Some(new_b)) = (self.cmix_base.as_ref(), new_cmix_base.as_ref()) {
                 encoder.copy_texture_to_texture(
                     wgpu::TexelCopyTextureInfo {
@@ -1233,9 +1368,11 @@ impl NaturalPaintTilePools {
         self.height_tex = new_height;
         self.height_array_view = new_height_v;
         self.height_slice_views = new_height_slices;
-        self.ground_tex = new_ground;
-        self.ground_array_view = new_ground_v;
-        self.ground_slice_views = new_ground_slices;
+        if let Some((gt, gv, gs)) = new_ground {
+            self.ground_tex = gt;
+            self.ground_array_view = gv;
+            self.ground_slice_views = gs;
+        }
         self.cmix_base = new_cmix_base;
         self.cmix_display = new_cmix_display;
         self.cmix_cov = new_cmix_cov;
@@ -1284,6 +1421,10 @@ impl NaturalPaintTilePools {
             self.grow_if_needed(device, queue, needed);
         }
 
+        if mix_ground_color {
+            self.ensure_ground_pool(device);
+        }
+
         let tree = if mix_ground_color {
             Some(build_layer_tree(&doc.layers))
         } else {
@@ -1298,14 +1439,25 @@ impl NaturalPaintTilePools {
         let mut pinned_impasto_slots = Vec::new();
         let mut has_any_impasto_copy = false;
 
+        let mut warned_capacity = false;
         for &coord in coords {
             let (slot, newly_alloc) = if let Some(&existing) = self.coord_to_slot.get(&coord) {
                 (existing, false)
             } else {
-                let s = (self.coord_to_slot.len() as u32).min(self.capacity - 1);
-                self.coord_to_slot.insert(coord, s);
+                let next_idx = self.coord_to_slot.len() as u32;
+                if next_idx >= self.capacity {
+                    if !warned_capacity {
+                        eprintln!(
+                            "[ink-engine] NaturalPaintTilePools reached max_texture_array_layers ({}); skipping overflow tiles to prevent slot aliasing",
+                            self.capacity
+                        );
+                        warned_capacity = true;
+                    }
+                    continue;
+                }
+                self.coord_to_slot.insert(coord, next_idx);
                 self.gpu_pickup_tile_inits += 1;
-                (s, true)
+                (next_idx, true)
             };
 
             if newly_alloc {
@@ -1386,6 +1538,20 @@ impl NaturalPaintTilePools {
 
         if has_any_impasto_copy {
             let _ = tile_pool.ensure_impasto_atlas_texture(device);
+        }
+
+        if ground_inits.iter().any(|g| !g.steps.is_empty()) {
+            self.ensure_ground_scratch_main(device);
+            if ground_inits.iter().any(|g| {
+                g.steps.iter().any(|s| {
+                    matches!(
+                        s,
+                        GroundStepOp::LayerToGroup { .. } | GroundStepOp::FlushGroupToMain { .. }
+                    )
+                })
+            }) {
+                self.ensure_ground_scratch_group(device);
+            }
         }
 
         if !ground_uniforms.is_empty() {
@@ -1651,17 +1817,13 @@ impl NaturalPaintTilePools {
         };
 
         let (bg_main_b_to_a, bg_main_a_to_b) = if needs_compute {
+            let ((_, ref a_view), (_, ref b_view)) = self
+                .ground_scratch_main
+                .as_ref()
+                .expect("ground_scratch_main allocated in prepare_init_tiles_batch");
             (
-                Some(mk_bg(
-                    &self.dummy_rgba16f_2d_view,
-                    &self.ground_scratch_b_view,
-                    &self.ground_scratch_a_view,
-                )),
-                Some(mk_bg(
-                    &self.dummy_rgba16f_2d_view,
-                    &self.ground_scratch_a_view,
-                    &self.ground_scratch_b_view,
-                )),
+                Some(mk_bg(&self.dummy_rgba16f_2d_view, b_view, a_view)),
+                Some(mk_bg(&self.dummy_rgba16f_2d_view, a_view, b_view)),
             )
         } else {
             (None, None)
@@ -1674,37 +1836,21 @@ impl NaturalPaintTilePools {
             bg_flush_d_b_to_a,
             bg_flush_d_a_to_b,
         ) = if needs_group {
+            let ((_, ref a_view), (_, ref b_view)) = self
+                .ground_scratch_main
+                .as_ref()
+                .expect("ground_scratch_main allocated in prepare_init_tiles_batch");
+            let ((_, ref c_view), (_, ref d_view)) = self
+                .ground_scratch_group
+                .as_ref()
+                .expect("ground_scratch_group allocated in prepare_init_tiles_batch");
             (
-                Some(mk_bg(
-                    &self.dummy_rgba16f_2d_view,
-                    &self.ground_scratch_d_view,
-                    &self.ground_scratch_c_view,
-                )),
-                Some(mk_bg(
-                    &self.dummy_rgba16f_2d_view,
-                    &self.ground_scratch_c_view,
-                    &self.ground_scratch_d_view,
-                )),
-                Some(mk_bg(
-                    &self.ground_scratch_c_view,
-                    &self.ground_scratch_b_view,
-                    &self.ground_scratch_a_view,
-                )),
-                Some(mk_bg(
-                    &self.ground_scratch_c_view,
-                    &self.ground_scratch_a_view,
-                    &self.ground_scratch_b_view,
-                )),
-                Some(mk_bg(
-                    &self.ground_scratch_d_view,
-                    &self.ground_scratch_b_view,
-                    &self.ground_scratch_a_view,
-                )),
-                Some(mk_bg(
-                    &self.ground_scratch_d_view,
-                    &self.ground_scratch_a_view,
-                    &self.ground_scratch_b_view,
-                )),
+                Some(mk_bg(&self.dummy_rgba16f_2d_view, d_view, c_view)),
+                Some(mk_bg(&self.dummy_rgba16f_2d_view, c_view, d_view)),
+                Some(mk_bg(c_view, b_view, a_view)),
+                Some(mk_bg(c_view, a_view, b_view)),
+                Some(mk_bg(d_view, b_view, a_view)),
+                Some(mk_bg(d_view, a_view, b_view)),
             )
         } else {
             (None, None, None, None, None, None)
@@ -1785,11 +1931,11 @@ impl NaturalPaintTilePools {
                 cpass.dispatch_workgroups(16, 16, 1);
             }
 
-            let final_tex = if main_ping {
-                &self.ground_scratch_a_tex
-            } else {
-                &self.ground_scratch_b_tex
-            };
+            let ((ref a_tex, _), (ref b_tex, _)) = self
+                .ground_scratch_main
+                .as_ref()
+                .expect("ground_scratch_main allocated in prepare_init_tiles_batch");
+            let final_tex = if main_ping { a_tex } else { b_tex };
             encoder.copy_texture_to_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: final_tex,
@@ -1843,7 +1989,7 @@ impl NaturalPaintTilePools {
         coord: TileCoord,
         mix_ground_color: bool,
         scratch: Option<&dyn ScratchBackend>,
-    ) -> u32 {
+    ) -> Option<u32> {
         let plan = self.prepare_init_tiles_batch(
             device,
             queue,
@@ -1862,7 +2008,7 @@ impl NaturalPaintTilePools {
             queue.submit(Some(encoder.finish()));
         }
         self.unpin_init_plan(tile_pool, plan);
-        *self.coord_to_slot.get(&coord).expect("slot initialized")
+        self.coord_to_slot.get(&coord).copied()
     }
 
     /// Copies ONLY the tight dab sub-rectangle `(x, y, width, height)` from `color_scratch_tex`
@@ -1911,7 +2057,7 @@ impl NaturalPaintTilePools {
         width: u32,
         height: u32,
     ) {
-        if width == 0 || height == 0 {
+        if width == 0 || height == 0 || !self.cmix_cov_scratch_allocated {
             return;
         }
         if let Some(ref cov) = self.cmix_cov {
@@ -2490,6 +2636,14 @@ impl NaturalPaintTilePools {
                 }
             };
 
+            let unmap_height_if_pending = || {
+                if fl.rx_h.is_some() {
+                    if let Some(hs) = pools.commit_height_staging[fl.rb_idx].as_ref() {
+                        hs.unmap();
+                    }
+                }
+            };
+
             let color_staging = pools.commit_color_staging[fl.rb_idx]
                 .as_ref()
                 .expect("commit_color_staging allocated");
@@ -2501,11 +2655,7 @@ impl NaturalPaintTilePools {
                 "NaturalPaint color commit",
             );
             if let Err(err) = c_recv {
-                if let Some(hs) = pools.commit_height_staging[fl.rb_idx].as_ref() {
-                    if fl.rx_h.is_some() {
-                        hs.unmap();
-                    }
-                }
+                unmap_height_if_pending();
                 unpin_chunk(tile_pool);
                 return Err(err);
             }
@@ -2515,6 +2665,7 @@ impl NaturalPaintTilePools {
                 Ok(m) => m,
                 Err(e) => {
                     color_staging.unmap();
+                    unmap_height_if_pending();
                     unpin_chunk(tile_pool);
                     return Err(format!("NaturalPaint color get_mapped_range failed: {e}"));
                 }
@@ -2570,13 +2721,23 @@ impl NaturalPaintTilePools {
                     drain_chunk(self, tile_pool, prev, &mut color_tiles, &mut impasto_tiles)
                 {
                     let _ = drain_chunk(self, tile_pool, cur, &mut color_tiles, &mut impasto_tiles);
+                    // Earlier chunks already wrote uncommitted tiles into `tile_pool`; invalidate
+                    // this layer so VRAM re-uploads cleanly from CPU and never desyncs!
+                    tile_pool.invalidate_layer(doc_id, layer_id);
+                    self.reset_for_stroke();
                     return Err(err);
                 }
             }
             prev_in_flight = Some(cur);
         }
         if let Some(last) = prev_in_flight {
-            drain_chunk(self, tile_pool, last, &mut color_tiles, &mut impasto_tiles)?;
+            if let Err(err) =
+                drain_chunk(self, tile_pool, last, &mut color_tiles, &mut impasto_tiles)
+            {
+                tile_pool.invalidate_layer(doc_id, layer_id);
+                self.reset_for_stroke();
+                return Err(err);
+            }
         }
 
         self.reset_for_stroke();
@@ -2932,5 +3093,80 @@ impl<'a> GroundCollectCtx<'a> {
             }
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headless_device_queue() -> Option<(wgpu::Device, wgpu::Queue)> {
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            force_fallback_adapter: false,
+            compatible_surface: None,
+            ..Default::default()
+        }))
+        .ok()?;
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
+    }
+
+    #[test]
+    fn test_phase1_impasto_lazy_ground_cmix_and_pen_up_shrink() {
+        let _guard = crate::lock_dx12_test();
+        let Some((device, _queue)) = headless_device_queue() else {
+            return;
+        };
+
+        let mut pools = NaturalPaintTilePools::new(&device, 8);
+        assert_eq!(pools.capacity(), 8);
+        assert!(!pools.is_ground_allocated());
+        assert!(pools.cmix_base.is_none());
+        assert!(pools.cmix_display.is_none());
+        assert!(pools.cmix_cov.is_none());
+        let base_vram = pools.allocated_vram_bytes();
+
+        // Configure cmix_base + cmix_display + cmix_cov (active stroke)
+        let gen0 = pools.atlas_gen;
+        pools.configure_cmix_post_pools(&device, true, true);
+        assert!(pools.cmix_base.is_some());
+        assert!(pools.cmix_display.is_some());
+        assert!(pools.cmix_cov.is_some());
+        assert!(pools.atlas_gen > gen0);
+        assert!(pools.allocated_vram_bytes() > base_vram);
+
+        // Pen-up (force_baseline = false) MUST ALWAYS free cmix_base, cmix_display, cmix_cov even at cap <= 16!
+        let gen1 = pools.atlas_gen;
+        assert!(pools.shrink_if_oversized(&device, false));
+        assert!(pools.cmix_base.is_none());
+        assert!(pools.cmix_display.is_none());
+        assert!(pools.cmix_cov.is_none());
+        assert!(!pools.use_cmix_display);
+        assert!(!pools.use_cmix_cov);
+        assert!(pools.atlas_gen > gen1);
+        assert_eq!(pools.allocated_vram_bytes(), base_vram);
+
+        // Repeated pen-up shrink at baseline must be a no-op (zero thrashing).
+        assert!(!pools.shrink_if_oversized(&device, false));
+
+        // Next stroke cleanly reallocates cmix pools with bumped atlas_gen.
+        let gen2 = pools.atlas_gen;
+        pools.configure_cmix_post_pools(&device, true, true);
+        assert!(pools.cmix_base.is_some());
+        assert!(pools.cmix_display.is_some());
+        assert!(pools.cmix_cov.is_some());
+        assert!(pools.atlas_gen > gen2);
+
+        // Oversized pool (> IDLE_SHRINK_THRESHOLD = 16) shrinks to 16 on pen-up and 8 on idle trim.
+        let mut big = NaturalPaintTilePools::new(&device, 64);
+        assert_eq!(big.capacity(), 64);
+        assert!(!big.is_ground_allocated());
+        assert!(big.shrink_if_oversized(&device, false));
+        assert_eq!(big.capacity(), 16);
+        assert!(!big.shrink_if_oversized(&device, false));
+        assert!(big.shrink_if_oversized(&device, true));
+        assert_eq!(big.capacity(), 8);
+        assert!(!big.shrink_if_oversized(&device, true));
     }
 }

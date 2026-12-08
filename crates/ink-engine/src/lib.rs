@@ -99,7 +99,7 @@ pub use tiles::{
     TileStorage, TILE_PIXELS, TILE_SIZE,
 };
 pub use types::{
-    BrushParams, CameraState, CursorConfig, CursorProConfig, CursorRotationSource, CursorShape,
+    BrushParams, CameraState, CompositionCommitStatus, CursorConfig, CursorProConfig, CursorRotationSource, CursorShape,
     EngineCommand, EngineDiagnostics, EngineEvent, GpuInitPreferences, GpuPowerPreference,
     InteractionPolicy, ModifierAction, ModifierKeyBindings, NativeInputSample, NativeNavEvent,
     NativeNavGesture, NativeToolKind, ScratchpadStrokeInput, ScratchpadStrokePoint, SurfaceTarget,

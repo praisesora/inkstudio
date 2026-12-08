@@ -12,6 +12,7 @@ import { buildCelVisibilityOverrides, getOnionSkinFrames } from '../../utils/ani
 import {
   RuntimePerformanceConfig,
   performanceManager,
+  resolveEffectiveDpr,
 } from '../../utils/performanceManager';
 import {
   NativeEngineDiagnostics,
@@ -195,10 +196,33 @@ export function useCompositorViewport({
     return animationTimeline.currentFrame;
   }, [animationTimeline, validLayerIds]);
 
+  const [rawDpr, setRawDpr] = useState<number>(() =>
+    typeof window !== 'undefined' && Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0
+      ? window.devicePixelRatio
+      : 1
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const syncDpr = () => {
+      const next =
+        Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0
+          ? window.devicePixelRatio
+          : 1;
+      setRawDpr((prev) => (Math.abs(prev - next) > 0.001 ? next : prev));
+    };
+    window.addEventListener('resize', syncDpr);
+    return () => {
+      window.removeEventListener('resize', syncDpr);
+    };
+  }, []);
+
   const pushDisplayConfigRef = useRef<() => void>(() => {});
   pushDisplayConfigRef.current = () => {
     if (!nativeCanvasActive) return;
     const matteColor = readCanvasMatteRgba();
+    const effDpr = resolveEffectiveDpr(rawDpr, perfConfig.viewportResolutionScale);
+    const renderScale = Math.max(0.5, Math.min(1, effDpr / Math.max(0.05, rawDpr)));
     void setNativeDisplayConfig({
       showCheckerboard,
       matteColor,
@@ -214,6 +238,7 @@ export function useCompositorViewport({
       celVisibilityOverrides,
       autoCreateCelForFrame,
       layerStackCaching: perfConfig.layerStackCaching,
+      renderScale,
     });
   };
 
@@ -230,6 +255,8 @@ export function useCompositorViewport({
     celVisibilityOverrides,
     autoCreateCelForFrame,
     perfConfig.layerStackCaching,
+    perfConfig.viewportResolutionScale,
+    rawDpr,
     appearance,
     dimensions.width,
     dimensions.height,

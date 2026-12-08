@@ -346,16 +346,50 @@ impl SparseLayerGrid {
                 .get(&coord)
                 .cloned()
                 .unwrap_or_else(|| self.tiles.get(&coord).cloned());
-            let raw = if self.format == TileFormat::Color32Bit {
-                rgba8
-            } else {
-                convert_tile_bytes(
+            let solid = super::format::committed_solid_rgba8(&rgba8);
+            let raw = match solid {
+                // Compacted solid tile on a full-color layer: store it without a 256 KiB buffer.
+                Some(px) if self.format == TileFormat::Color32Bit => {
+                    self.mark_lod_ancestors_dirty(coord);
+                    let after = if px[3] == 0 {
+                        self.tiles.remove(&coord);
+                        cleared_coords.push(coord);
+                        None
+                    } else {
+                        let mut td = TileData::new_solid(self.format, TileKind::Raster, px);
+                        td.version = gpu_ver;
+                        let arc = Arc::new(td);
+                        self.tiles.insert(coord, Arc::clone(&arc));
+                        Some(arc)
+                    };
+                    let remote_epoch = self.remote_epochs.get(&coord).copied().unwrap_or(0);
+                    if before.is_some() || after.is_some() {
+                        deltas.push(CowTileDelta {
+                            layer_id: layer_id.to_string(),
+                            kind: TileKind::Raster,
+                            coord,
+                            before,
+                            after,
+                            remote_epoch,
+                        });
+                    }
+                    continue;
+                }
+                Some(_) => convert_tile_bytes(
+                    &super::format::expand_committed_rgba8(&rgba8),
+                    TileFormat::Color32Bit,
+                    self.format,
+                    mono_threshold,
+                    false,
+                ),
+                None if self.format == TileFormat::Color32Bit => rgba8,
+                None => convert_tile_bytes(
                     &rgba8,
                     TileFormat::Color32Bit,
                     self.format,
                     mono_threshold,
                     false,
-                )
+                ),
             };
 
             let after = if is_raw_empty(self.format, &raw) {
@@ -503,7 +537,10 @@ impl SparseLayerGrid {
                 .unwrap_or_else(|| self.mask_tiles.get(&coord).cloned());
             let mut mask8 = vec![0u8; BYTES_8BIT];
             // Mask tiles carry luminance in R/G/B and alpha in A (`lum * alpha / 255` or R channel).
-            super::format::pack_rgba8_to_mask8(&rgba8, &mut mask8);
+            super::format::pack_rgba8_to_mask8(
+                &super::format::expand_committed_rgba8(&rgba8),
+                &mut mask8,
+            );
 
             let is_default = mask8.iter().all(|&b| b == self.mask_default_value);
             let after = if is_default {
@@ -1056,6 +1093,159 @@ impl SparseLayerGrid {
         Ok(out)
     }
 
+    /// Reads an `f32` heightfield rectangle (`rect.width * rect.height` elements) from sparse
+    /// `R16Float` impasto tiles (`0.0` outside populated tiles).
+    pub fn read_impasto_f32_rect(
+        &self,
+        rect: RectI32,
+        scratch: Option<&dyn ScratchBackend>,
+    ) -> Result<Vec<f32>, String> {
+        if rect.is_empty() {
+            return Ok(Vec::new());
+        }
+        let dst_w = rect.width as usize;
+        let dst_h = rect.height as usize;
+        let mut out = vec![0.0f32; dst_w * dst_h];
+        if self.impasto_tiles.is_empty() {
+            return Ok(out);
+        }
+
+        let x0 = rect.x;
+        let y0 = rect.y;
+        let x1 = rect.right();
+        let y1 = rect.bottom();
+        let min_tx = pixel_to_tile_coord(x0, 0);
+        let min_ty = pixel_to_tile_coord(y0, 0);
+        let max_tx = pixel_to_tile_coord(x1 - 1, 0);
+        let max_ty = pixel_to_tile_coord(y1 - 1, 0);
+
+        for ty in min_ty..=max_ty {
+            for tx in min_tx..=max_tx {
+                let coord = TileCoord::new(tx, ty);
+                let Some(tile) = self.impasto_tiles.get(&coord) else {
+                    continue;
+                };
+                let tile_ox = tx * TILE_SIZE as i32;
+                let tile_oy = ty * TILE_SIZE as i32;
+                let ix0 = x0.max(tile_ox);
+                let iy0 = y0.max(tile_oy);
+                let ix1 = x1.min(tile_ox + TILE_SIZE as i32);
+                let iy1 = y1.min(tile_oy + TILE_SIZE as i32);
+                if ix0 >= ix1 || iy0 >= iy1 {
+                    continue;
+                }
+                let copy_w = (ix1 - ix0) as usize;
+                let raw = tile.to_r16f(scratch)?;
+                for y in iy0..iy1 {
+                    let sy = (y - tile_oy) as usize;
+                    let sx = (ix0 - tile_ox) as usize;
+                    let dy = (y - y0) as usize;
+                    let dx = (ix0 - x0) as usize;
+                    let dst_row = &mut out[dy * dst_w + dx..dy * dst_w + dx + copy_w];
+                    let src_base = (sy * TILE_SIZE + sx) * 2;
+                    for i in 0..copy_w {
+                        let bits = u16::from_le_bytes([
+                            raw[src_base + i * 2],
+                            raw[src_base + i * 2 + 1],
+                        ]);
+                        dst_row[i] = half::f16::from_bits(bits).to_f32();
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Writes an `f32` heightfield rectangle into sparse `R16Float` impasto tiles, removing any
+    /// all-zero tiles automatically.
+    pub fn write_impasto_f32_rect(
+        &mut self,
+        heights: &[f32],
+        rect: RectI32,
+        scratch: Option<&dyn ScratchBackend>,
+    ) -> Result<(), String> {
+        if rect.is_empty() {
+            return Ok(());
+        }
+        let src_w = rect.width as usize;
+        let src_h = rect.height as usize;
+        if heights.len() < src_w * src_h {
+            return Err(format!(
+                "write_impasto_f32_rect: buffer too small ({} < {})",
+                heights.len(),
+                src_w * src_h
+            ));
+        }
+
+        let x0 = rect.x;
+        let y0 = rect.y;
+        let x1 = rect.right();
+        let y1 = rect.bottom();
+        let min_tx = pixel_to_tile_coord(x0, 0);
+        let min_ty = pixel_to_tile_coord(y0, 0);
+        let max_tx = pixel_to_tile_coord(x1 - 1, 0);
+        let max_ty = pixel_to_tile_coord(y1 - 1, 0);
+
+        for ty in min_ty..=max_ty {
+            for tx in min_tx..=max_tx {
+                let coord = TileCoord::new(tx, ty);
+                let tile_ox = tx * TILE_SIZE as i32;
+                let tile_oy = ty * TILE_SIZE as i32;
+                let ix0 = x0.max(tile_ox);
+                let iy0 = y0.max(tile_oy);
+                let ix1 = x1.min(tile_ox + TILE_SIZE as i32);
+                let iy1 = y1.min(tile_oy + TILE_SIZE as i32);
+                if ix0 >= ix1 || iy0 >= iy1 {
+                    continue;
+                }
+                let copy_w = (ix1 - ix0) as usize;
+                let covers_full =
+                    copy_w == TILE_SIZE && (iy1 - iy0) as usize == TILE_SIZE;
+                let mut raw = if !covers_full {
+                    if let Some(existing) = self.impasto_tiles.get(&coord) {
+                        existing.to_r16f(scratch)?
+                    } else {
+                        vec![0u8; TILE_SIZE * TILE_SIZE * 2]
+                    }
+                } else {
+                    vec![0u8; TILE_SIZE * TILE_SIZE * 2]
+                };
+
+                for y in iy0..iy1 {
+                    let sy = (y - y0) as usize;
+                    let sx = (ix0 - x0) as usize;
+                    let dy = (y - tile_oy) as usize;
+                    let dx = (ix0 - tile_ox) as usize;
+                    let src_row = &heights[sy * src_w + sx..sy * src_w + sx + copy_w];
+                    let dst_base = (dy * TILE_SIZE + dx) * 2;
+                    for i in 0..copy_w {
+                        let h = if src_row[i].is_finite() {
+                            src_row[i].max(0.0)
+                        } else {
+                            0.0
+                        };
+                        let b = half::f16::from_f32(h).to_bits().to_le_bytes();
+                        raw[dst_base + i * 2] = b[0];
+                        raw[dst_base + i * 2 + 1] = b[1];
+                    }
+                }
+
+                if is_raw_empty(TileFormat::Height16Float, &raw) {
+                    self.impasto_tiles.remove(&coord);
+                } else {
+                    let td = TileData::from_raw_auto_compact(
+                        TileFormat::Height16Float,
+                        TileKind::ImpastoHeight,
+                        raw,
+                    );
+                    self.impasto_tiles.insert(coord, Arc::new(td));
+                }
+            }
+        }
+        self.bump_version();
+        Ok(())
+    }
+
     /// Captures an O(1) Copy-on-Write snapshot of all tiles in `kind` (just clones `Arc` pointers).
     pub fn snapshot_all_cow(&self, kind: TileKind) -> HashMap<TileCoord, Arc<TileData>> {
         self.tile_map(kind).clone()
@@ -1204,6 +1394,11 @@ impl SparseLayerGrid {
         scratch: Option<&dyn ScratchBackend>,
     ) -> Result<(), String> {
         let old_raster = self.read_rgba8_rect(RectI32::new(0, 0, old_w, old_h), false, scratch)?;
+        let old_impasto = if !self.impasto_tiles.is_empty() {
+            Some(self.read_impasto_f32_rect(RectI32::new(0, 0, old_w, old_h), scratch)?)
+        } else {
+            None
+        };
         let old_mask = if self.has_mask {
             Some(self.read_mask8_rect(RectI32::new(0, 0, old_w, old_h), scratch)?)
         } else {
@@ -1224,6 +1419,15 @@ impl SparseLayerGrid {
                 shift_and_crop_rgba8(&old_raster, old_w, old_h, new_w, new_h, offset_x, offset_y, bg_fill)
             };
             self.write_rgba8_rect(&new_rgba, RectI32::new(0, 0, new_w, new_h), 128, scratch)?;
+
+            if let Some(imp_f32) = old_impasto {
+                let new_imp = if scale_content {
+                    bilinear_scale_f32(&imp_f32, old_w, old_h, new_w, new_h)
+                } else {
+                    shift_and_crop_f32(&imp_f32, old_w, old_h, new_w, new_h, offset_x, offset_y)
+                };
+                self.write_impasto_f32_rect(&new_imp, RectI32::new(0, 0, new_w, new_h), scratch)?;
+            }
 
             if let Some(mask_bytes) = old_mask {
                 self.mask_tiles.clear();
@@ -1586,9 +1790,117 @@ fn bilinear_scale_u8(src: &[u8], old_w: u32, old_h: u32, new_w: u32, new_h: u32)
     dst
 }
 
+fn shift_and_crop_f32(
+    src: &[f32],
+    old_w: u32,
+    old_h: u32,
+    new_w: u32,
+    new_h: u32,
+    offset_x: i32,
+    offset_y: i32,
+) -> Vec<f32> {
+    let mut dst = vec![0.0f32; (new_w as usize) * (new_h as usize)];
+    let sx0 = (-offset_x).max(0) as usize;
+    let sy0 = (-offset_y).max(0) as usize;
+    let sx1 = (new_w as i32 - offset_x).min(old_w as i32).max(0) as usize;
+    let sy1 = (new_h as i32 - offset_y).min(old_h as i32).max(0) as usize;
+    if sx0 >= sx1 || sy0 >= sy1 {
+        return dst;
+    }
+    let copy_w = sx1 - sx0;
+    for sy in sy0..sy1 {
+        let dy = (sy as i32 + offset_y) as usize;
+        let dx = (sx0 as i32 + offset_x) as usize;
+        let src_off = sy * old_w as usize + sx0;
+        let dst_off = dy * new_w as usize + dx;
+        dst[dst_off..dst_off + copy_w].copy_from_slice(&src[src_off..src_off + copy_w]);
+    }
+    dst
+}
+
+fn bilinear_scale_f32(src: &[f32], old_w: u32, old_h: u32, new_w: u32, new_h: u32) -> Vec<f32> {
+    let mut dst = vec![0.0f32; (new_w as usize) * (new_h as usize)];
+    let ow = old_w as f32;
+    let oh = old_h as f32;
+    let nw = new_w as f32;
+    let nh = new_h as f32;
+    let max_x = (old_w - 1) as usize;
+    let max_y = (old_h - 1) as usize;
+
+    for dy in 0..new_h as usize {
+        let sy = ((dy as f32 + 0.5) * (oh / nh) - 0.5).clamp(0.0, max_y as f32);
+        let y0 = sy.floor() as usize;
+        let y1 = (y0 + 1).min(max_y);
+        let fy = sy - y0 as f32;
+        for dx in 0..new_w as usize {
+            let sx = ((dx as f32 + 0.5) * (ow / nw) - 0.5).clamp(0.0, max_x as f32);
+            let x0 = sx.floor() as usize;
+            let x1 = (x0 + 1).min(max_x);
+            let fx = sx - x0 as f32;
+
+            let v00 = src[y0 * old_w as usize + x0];
+            let v10 = src[y0 * old_w as usize + x1];
+            let v01 = src[y1 * old_w as usize + x0];
+            let v11 = src[y1 * old_w as usize + x1];
+
+            let v = (v00 * (1.0 - fx) + v10 * fx) * (1.0 - fy)
+                + (v01 * (1.0 - fx) + v11 * fx) * fy;
+            dst[dy * new_w as usize + dx] = if v.is_finite() { v.max(0.0) } else { 0.0 };
+        }
+    }
+    dst
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resize_and_crop_preserves_impasto_heightfield() {
+        // 1. Shift & crop
+        let mut grid = SparseLayerGrid::new(TileFormat::Color32Bit);
+        let mut imp = vec![0.0f32; 64 * 64];
+        for y in 16..32 {
+            for x in 16..32 {
+                imp[y * 64 + x] = 0.75;
+            }
+        }
+        grid.write_impasto_f32_rect(&imp, RectI32::new(0, 0, 64, 64), None)
+            .unwrap();
+        assert!(!grid.impasto_tiles.is_empty());
+
+        grid.resize_and_crop(64, 64, 48, 48, -8, -8, false, None, None)
+            .unwrap();
+        assert!(
+            !grid.impasto_tiles.is_empty(),
+            "Impasto heightfield must survive canvas crop"
+        );
+        let cropped = grid
+            .read_impasto_f32_rect(RectI32::new(0, 0, 48, 48), None)
+            .unwrap();
+        assert!(
+            (cropped[12 * 48 + 12] - 0.75).abs() < 0.01,
+            "Cropped impasto height at (12,12) should be ~0.75, got {}",
+            cropped[12 * 48 + 12]
+        );
+        assert!(cropped[0].abs() < 0.001);
+
+        // 2. Bilinear resize
+        grid.resize_and_crop(48, 48, 96, 96, 0, 0, true, None, None)
+            .unwrap();
+        assert!(
+            !grid.impasto_tiles.is_empty(),
+            "Impasto heightfield must survive canvas resize"
+        );
+        let scaled = grid
+            .read_impasto_f32_rect(RectI32::new(0, 0, 96, 96), None)
+            .unwrap();
+        assert!(
+            (scaled[24 * 96 + 24] - 0.75).abs() < 0.02,
+            "Scaled impasto height at (24,24) should be ~0.75, got {}",
+            scaled[24 * 96 + 24]
+        );
+    }
 
     #[test]
     fn rect_i32_right_and_bottom_saturate_without_overflow() {
@@ -1613,5 +1925,33 @@ mod tests {
         assert_eq!(u.y, 20);
         assert_eq!(u.right(), i32::MAX);
         assert_eq!(u.bottom(), i32::MAX);
+    }
+    #[test]
+    fn compacted_solid_commit_tiles_store_as_solid_and_match_full_buffers() {
+        use crate::tiles::{uniform_rgba8_pixel, BYTES_32BIT};
+        let px = [10u8, 20, 30, 255];
+        let full = px.repeat(BYTES_32BIT / 4);
+        assert_eq!(uniform_rgba8_pixel(&full), Some(px));
+
+        let mut compact = SparseLayerGrid::new(TileFormat::Color32Bit);
+        let mut reference = SparseLayerGrid::new(TileFormat::Color32Bit);
+        let c = TileCoord::new(1, 2);
+        let empty = HashMap::new();
+        let (d1, _) = compact.apply_gpu_committed_tiles("l", vec![(c, px.to_vec(), 7)], &empty, 128);
+        let (d2, _) = reference.apply_gpu_committed_tiles("l", vec![(c, full, 7)], &empty, 128);
+        assert_eq!(d1.len(), 1);
+        assert_eq!(d2.len(), 1);
+        let a = compact.tiles.get(&c).unwrap();
+        let b = reference.tiles.get(&c).unwrap();
+        assert!(a.is_solid());
+        assert_eq!(a.version, 7);
+        assert_eq!(a.to_rgba8(None, false).unwrap(), b.to_rgba8(None, false).unwrap());
+
+        // A compacted fully transparent tile clears the coord like an all-zero buffer does.
+        let (d3, cleared) =
+            compact.apply_gpu_committed_tiles("l", vec![(c, vec![0, 0, 0, 0], 8)], &empty, 128);
+        assert_eq!(d3.len(), 1);
+        assert_eq!(cleared, vec![c]);
+        assert!(compact.tiles.get(&c).is_none());
     }
 }

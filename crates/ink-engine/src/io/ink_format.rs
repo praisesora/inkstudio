@@ -92,7 +92,7 @@ struct InkProjectManifest {
     timelapse: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     canvas_texture: Option<CanvasTextureConfig>,
-    /// User-imported screentone textures referenced by layers (	one_textures/<key>.bin,
+    /// User-imported screentone textures referenced by layers (`tone_textures/<key>.bin`,
     /// raw 8-bit gray), so documents render identically on other machines.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tone_textures: Vec<ToneTextureManifestEntry>,
@@ -208,17 +208,19 @@ fn prepare_zip_entry(name: String, raw: &[u8], deflate_level: Option<u32>) -> Re
 }
 
 struct CentralDirRecord {
-    local_offset: u32,
+    local_offset: u64,
     name: String,
     compression_method: u16,
     crc32: u32,
-    compressed_len: u32,
-    uncompressed_len: u32,
+    compressed_len: u64,
+    uncompressed_len: u64,
 }
 
-/// Streaming standards-compliant ZIP writer: emits local file headers + compressed payloads
+/// Streaming standards-compliant ZIP / ZIP64 writer: emits local file headers + compressed payloads
 /// directly into any `Write` sink and immediately drops entry buffers, retaining only compact
-/// Central Directory metadata (~64 bytes/entry) until `finish()`.
+/// Central Directory metadata (~72 bytes/entry) until `finish()`. Automatically upgrades to
+/// PKWARE ZIP64 when entry count >= 65,535 or offsets/sizes exceed 4 GiB, while keeping smaller
+/// archives 100% standard ZIP 2.0 byte-compatible.
 struct StreamingZipWriter<W: Write> {
     writer: W,
     bytes_written: u64,
@@ -246,26 +248,47 @@ impl<W: Write> StreamingZipWriter<W> {
     }
 
     fn write_entry(&mut self, entry: PreparedZipEntry) -> Result<(), String> {
-        let local_offset = u32::try_from(self.bytes_written)
-            .map_err(|_| "ZIP archive exceeds 4 GB standard offset limit".to_string())?;
+        let local_offset = self.bytes_written;
         let name_bytes = entry.name.as_bytes();
         let name_len = u16::try_from(name_bytes.len())
             .map_err(|_| "ZIP entry filename too long".to_string())?;
-        let comp_len = u32::try_from(entry.compressed_data.len())
-            .map_err(|_| "ZIP compressed entry exceeds 4 GB".to_string())?;
+        let comp_len_u64 = entry.compressed_data.len() as u64;
+        let uncomp_len_u64 = entry.uncompressed_len as u64;
+        let need_local_z64 = comp_len_u64 >= 0xFFFF_FFFF || uncomp_len_u64 >= 0xFFFF_FFFF;
+        let version_needed: u16 = if need_local_z64 { 45 } else { 20 };
+        let hdr_comp = if need_local_z64 {
+            0xFFFF_FFFFu32
+        } else {
+            comp_len_u64 as u32
+        };
+        let hdr_uncomp = if need_local_z64 {
+            0xFFFF_FFFFu32
+        } else {
+            uncomp_len_u64 as u32
+        };
+        let extra_len: u16 = if need_local_z64 { 20 } else { 0 };
 
         let mut hdr = [0u8; 30];
         hdr[0..4].copy_from_slice(&0x0403_4B50u32.to_le_bytes()); // PK\x03\x04
-        hdr[4..6].copy_from_slice(&20u16.to_le_bytes()); // version needed 2.0
+        hdr[4..6].copy_from_slice(&version_needed.to_le_bytes());
         hdr[6..8].copy_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 filename flag
         hdr[8..10].copy_from_slice(&entry.compression_method.to_le_bytes());
         hdr[14..18].copy_from_slice(&entry.crc32.to_le_bytes());
-        hdr[18..22].copy_from_slice(&comp_len.to_le_bytes());
-        hdr[22..26].copy_from_slice(&entry.uncompressed_len.to_le_bytes());
+        hdr[18..22].copy_from_slice(&hdr_comp.to_le_bytes());
+        hdr[22..26].copy_from_slice(&hdr_uncomp.to_le_bytes());
         hdr[26..28].copy_from_slice(&name_len.to_le_bytes());
+        hdr[28..30].copy_from_slice(&extra_len.to_le_bytes());
 
         self.write_all(&hdr)?;
         self.write_all(name_bytes)?;
+        if need_local_z64 {
+            let mut z64 = [0u8; 20];
+            z64[0..2].copy_from_slice(&0x0001u16.to_le_bytes());
+            z64[2..4].copy_from_slice(&16u16.to_le_bytes());
+            z64[4..12].copy_from_slice(&uncomp_len_u64.to_le_bytes());
+            z64[12..20].copy_from_slice(&comp_len_u64.to_le_bytes());
+            self.write_all(&z64)?;
+        }
         self.write_all(&entry.compressed_data)?;
 
         self.cd_records.push(CentralDirRecord {
@@ -273,47 +296,119 @@ impl<W: Write> StreamingZipWriter<W> {
             name: entry.name,
             compression_method: entry.compression_method,
             crc32: entry.crc32,
-            compressed_len: comp_len,
-            uncompressed_len: entry.uncompressed_len,
+            compressed_len: comp_len_u64,
+            uncompressed_len: uncomp_len_u64,
         });
         Ok(())
     }
 
     fn finish(mut self) -> Result<(W, u64), String> {
-        let cd_offset = u32::try_from(self.bytes_written)
-            .map_err(|_| "ZIP central directory exceeds 4 GB offset limit".to_string())?;
-        let entry_count = u16::try_from(self.cd_records.len())
-            .map_err(|_| "ZIP entry count exceeds 65535 limit".to_string())?;
+        let cd_offset = self.bytes_written;
+        let entry_count = self.cd_records.len() as u64;
 
         let records = std::mem::take(&mut self.cd_records);
+        let mut any_entry_z64 = false;
         for rec in &records {
             let name_bytes = rec.name.as_bytes();
             let name_len = name_bytes.len() as u16;
+            let uncomp_ov = rec.uncompressed_len >= 0xFFFF_FFFF;
+            let comp_ov = rec.compressed_len >= 0xFFFF_FFFF;
+            let off_ov = rec.local_offset >= 0xFFFF_FFFF;
+
+            let mut z64_extra: Vec<u8> = Vec::new();
+            if uncomp_ov || comp_ov || off_ov {
+                any_entry_z64 = true;
+                let data_size = (usize::from(uncomp_ov)
+                    + usize::from(comp_ov)
+                    + usize::from(off_ov))
+                    * 8;
+                z64_extra.reserve(4 + data_size);
+                z64_extra.extend_from_slice(&0x0001u16.to_le_bytes());
+                z64_extra.extend_from_slice(&(data_size as u16).to_le_bytes());
+                if uncomp_ov {
+                    z64_extra.extend_from_slice(&rec.uncompressed_len.to_le_bytes());
+                }
+                if comp_ov {
+                    z64_extra.extend_from_slice(&rec.compressed_len.to_le_bytes());
+                }
+                if off_ov {
+                    z64_extra.extend_from_slice(&rec.local_offset.to_le_bytes());
+                }
+            }
+
+            let ver: u16 = if z64_extra.is_empty() { 20 } else { 45 };
+            let cd_comp = if comp_ov {
+                0xFFFF_FFFFu32
+            } else {
+                rec.compressed_len as u32
+            };
+            let cd_uncomp = if uncomp_ov {
+                0xFFFF_FFFFu32
+            } else {
+                rec.uncompressed_len as u32
+            };
+            let cd_off = if off_ov {
+                0xFFFF_FFFFu32
+            } else {
+                rec.local_offset as u32
+            };
 
             let mut cd = [0u8; 46];
             cd[0..4].copy_from_slice(&0x0201_4B50u32.to_le_bytes()); // PK\x01\x02
-            cd[4..6].copy_from_slice(&20u16.to_le_bytes()); // version made by
-            cd[6..8].copy_from_slice(&20u16.to_le_bytes()); // version needed
+            cd[4..6].copy_from_slice(&ver.to_le_bytes()); // version made by
+            cd[6..8].copy_from_slice(&ver.to_le_bytes()); // version needed
             cd[8..10].copy_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 flag
             cd[10..12].copy_from_slice(&rec.compression_method.to_le_bytes());
             cd[16..20].copy_from_slice(&rec.crc32.to_le_bytes());
-            cd[20..24].copy_from_slice(&rec.compressed_len.to_le_bytes());
-            cd[24..28].copy_from_slice(&rec.uncompressed_len.to_le_bytes());
+            cd[20..24].copy_from_slice(&cd_comp.to_le_bytes());
+            cd[24..28].copy_from_slice(&cd_uncomp.to_le_bytes());
             cd[28..30].copy_from_slice(&name_len.to_le_bytes());
-            cd[42..46].copy_from_slice(&rec.local_offset.to_le_bytes());
+            cd[30..32].copy_from_slice(&(z64_extra.len() as u16).to_le_bytes());
+            cd[42..46].copy_from_slice(&cd_off.to_le_bytes());
 
             self.write_all(&cd)?;
             self.write_all(name_bytes)?;
+            if !z64_extra.is_empty() {
+                self.write_all(&z64_extra)?;
+            }
         }
 
-        let cd_size = (self.bytes_written as u32).saturating_sub(cd_offset);
+        let cd_size = self.bytes_written.saturating_sub(cd_offset);
+        let need_zip64 = any_entry_z64
+            || entry_count >= 0xFFFF
+            || cd_size >= 0xFFFF_FFFF
+            || cd_offset >= 0xFFFF_FFFF;
+
+        if need_zip64 {
+            let z64_eocd_offset = self.bytes_written;
+            let mut z64_eocd = [0u8; 56];
+            z64_eocd[0..4].copy_from_slice(&0x0606_4B50u32.to_le_bytes()); // PK\x06\x06
+            z64_eocd[4..12].copy_from_slice(&44u64.to_le_bytes());
+            z64_eocd[12..14].copy_from_slice(&45u16.to_le_bytes());
+            z64_eocd[14..16].copy_from_slice(&45u16.to_le_bytes());
+            z64_eocd[24..32].copy_from_slice(&entry_count.to_le_bytes());
+            z64_eocd[32..40].copy_from_slice(&entry_count.to_le_bytes());
+            z64_eocd[40..48].copy_from_slice(&cd_size.to_le_bytes());
+            z64_eocd[48..56].copy_from_slice(&cd_offset.to_le_bytes());
+            self.write_all(&z64_eocd)?;
+
+            let mut z64_loc = [0u8; 20];
+            z64_loc[0..4].copy_from_slice(&0x0706_4B50u32.to_le_bytes()); // PK\x06\x07
+            z64_loc[8..16].copy_from_slice(&z64_eocd_offset.to_le_bytes());
+            z64_loc[16..20].copy_from_slice(&1u32.to_le_bytes());
+            self.write_all(&z64_loc)?;
+        }
+
+        let eocd_entries = entry_count.min(0xFFFF) as u16;
+        let eocd_cd_size = cd_size.min(0xFFFF_FFFF) as u32;
+        let eocd_cd_offset = cd_offset.min(0xFFFF_FFFF) as u32;
 
         let mut eocd = [0u8; 22];
         eocd[0..4].copy_from_slice(&0x0605_4B50u32.to_le_bytes()); // PK\x05\x06
-        eocd[8..10].copy_from_slice(&entry_count.to_le_bytes());
-        eocd[10..12].copy_from_slice(&entry_count.to_le_bytes());
-        eocd[12..16].copy_from_slice(&cd_size.to_le_bytes());
-        eocd[16..20].copy_from_slice(&cd_offset.to_le_bytes());
+        eocd[8..10].copy_from_slice(&eocd_entries.to_le_bytes());
+        eocd[10..12].copy_from_slice(&eocd_entries.to_le_bytes());
+        eocd[12..16].copy_from_slice(&eocd_cd_size.to_le_bytes());
+        eocd[16..20].copy_from_slice(&eocd_cd_offset.to_le_bytes());
         self.write_all(&eocd)?;
 
         self.writer
@@ -349,15 +444,39 @@ fn parse_zip_directory(bytes: &[u8]) -> Result<Vec<ParsedZipEntryRef<'_>>, Strin
         }
     }
     let eocd = eocd_pos.ok_or_else(|| "Invalid .ink ZIP archive: missing EOCD".to_string())?;
-    let total_entries = u16::from_le_bytes([bytes[eocd + 10], bytes[eocd + 11]]) as usize;
-    let cd_size = u32::from_le_bytes(bytes[eocd + 12..eocd + 16].try_into().unwrap()) as usize;
-    let cd_offset = u32::from_le_bytes(bytes[eocd + 16..eocd + 20].try_into().unwrap()) as usize;
+    let mut total_entries = u16::from_le_bytes([bytes[eocd + 10], bytes[eocd + 11]]) as usize;
+    let mut cd_size = u32::from_le_bytes(bytes[eocd + 12..eocd + 16].try_into().unwrap()) as usize;
+    let mut cd_offset = u32::from_le_bytes(bytes[eocd + 16..eocd + 20].try_into().unwrap()) as usize;
+    let mut cd_upper_bound = eocd;
 
-    if cd_offset.checked_add(cd_size).is_none_or(|end| end > eocd) {
+    // Support PKWARE ZIP64 EOCD Locator (`PK\x06\x07`) + ZIP64 EOCD (`PK\x06\x06`) for >65,535 entries or >4 GiB archives
+    if eocd >= 20 && &bytes[eocd - 20..eocd - 16] == b"PK\x06\x07" {
+        let z64_off_u64 = u64::from_le_bytes(bytes[eocd - 12..eocd - 4].try_into().unwrap());
+        let z64_off = usize::try_from(z64_off_u64)
+            .map_err(|_| "Invalid .ink ZIP64 EOCD offset".to_string())?;
+        if z64_off.checked_add(56).is_none_or(|end| end > eocd - 20)
+            || &bytes[z64_off..z64_off + 4] != b"PK\x06\x06"
+        {
+            return Err("Invalid .ink ZIP64 EOCD record".to_string());
+        }
+        let z64_entries = u64::from_le_bytes(bytes[z64_off + 32..z64_off + 40].try_into().unwrap());
+        let z64_cd_size = u64::from_le_bytes(bytes[z64_off + 40..z64_off + 48].try_into().unwrap());
+        let z64_cd_offset =
+            u64::from_le_bytes(bytes[z64_off + 48..z64_off + 56].try_into().unwrap());
+        total_entries = usize::try_from(z64_entries)
+            .map_err(|_| "ZIP64 entry count overflow".to_string())?;
+        cd_size =
+            usize::try_from(z64_cd_size).map_err(|_| "ZIP64 central directory size overflow".to_string())?;
+        cd_offset = usize::try_from(z64_cd_offset)
+            .map_err(|_| "ZIP64 central directory offset overflow".to_string())?;
+        cd_upper_bound = z64_off;
+    }
+
+    if cd_offset.checked_add(cd_size).is_none_or(|end| end > cd_upper_bound) {
         return Err("Invalid .ink ZIP archive: corrupt central directory bounds".to_string());
     }
 
-    let mut entries = Vec::with_capacity(total_entries);
+    let mut entries = Vec::with_capacity(total_entries.min(MAX_TILE_ENTRIES + 4096));
     let mut pos = cd_offset;
     let cd_end = cd_offset + cd_size;
 
@@ -367,14 +486,12 @@ fn parse_zip_directory(bytes: &[u8]) -> Result<Vec<ParsedZipEntryRef<'_>>, Strin
         }
         let method = u16::from_le_bytes([bytes[pos + 10], bytes[pos + 11]]);
         let crc32 = u32::from_le_bytes(bytes[pos + 16..pos + 20].try_into().unwrap());
-        let comp_len = u32::from_le_bytes(bytes[pos + 20..pos + 24].try_into().unwrap()) as usize;
-        let uncomp_len =
-            u32::from_le_bytes(bytes[pos + 24..pos + 28].try_into().unwrap()) as usize;
+        let comp_len32 = u32::from_le_bytes(bytes[pos + 20..pos + 24].try_into().unwrap());
+        let uncomp_len32 = u32::from_le_bytes(bytes[pos + 24..pos + 28].try_into().unwrap());
         let name_len = u16::from_le_bytes([bytes[pos + 28], bytes[pos + 29]]) as usize;
         let extra_len = u16::from_le_bytes([bytes[pos + 30], bytes[pos + 31]]) as usize;
         let comment_len = u16::from_le_bytes([bytes[pos + 32], bytes[pos + 33]]) as usize;
-        let local_off =
-            u32::from_le_bytes(bytes[pos + 42..pos + 46].try_into().unwrap()) as usize;
+        let local_off32 = u32::from_le_bytes(bytes[pos + 42..pos + 46].try_into().unwrap());
 
         let name_start = pos + 46;
         let name_end = name_start + name_len;
@@ -388,15 +505,64 @@ fn parse_zip_directory(bytes: &[u8]) -> Result<Vec<ParsedZipEntryRef<'_>>, Strin
             return Err(format!("Unsafe archive path in .ink file: \"{name}\""));
         }
 
+        let mut comp_len = comp_len32 as usize;
+        let mut uncomp_len = uncomp_len32 as usize;
+        let mut local_off = local_off32 as usize;
+        if comp_len32 == 0xFFFF_FFFF || uncomp_len32 == 0xFFFF_FFFF || local_off32 == 0xFFFF_FFFF {
+            let extra = &bytes[name_end..name_end + extra_len];
+            let mut ep = 0usize;
+            while ep + 4 <= extra.len() {
+                let id = u16::from_le_bytes([extra[ep], extra[ep + 1]]);
+                let sz = u16::from_le_bytes([extra[ep + 2], extra[ep + 3]]) as usize;
+                ep += 4;
+                if ep + sz > extra.len() {
+                    break;
+                }
+                if id == 0x0001 {
+                    let mut z = ep;
+                    let z_end = ep + sz;
+                    if uncomp_len32 == 0xFFFF_FFFF && z + 8 <= z_end {
+                        let v = u64::from_le_bytes(extra[z..z + 8].try_into().unwrap());
+                        uncomp_len = usize::try_from(v)
+                            .map_err(|_| "ZIP64 uncompressed size overflow".to_string())?;
+                        z += 8;
+                    }
+                    if comp_len32 == 0xFFFF_FFFF && z + 8 <= z_end {
+                        let v = u64::from_le_bytes(extra[z..z + 8].try_into().unwrap());
+                        comp_len = usize::try_from(v)
+                            .map_err(|_| "ZIP64 compressed size overflow".to_string())?;
+                        z += 8;
+                    }
+                    if local_off32 == 0xFFFF_FFFF && z + 8 <= z_end {
+                        let v = u64::from_le_bytes(extra[z..z + 8].try_into().unwrap());
+                        local_off = usize::try_from(v)
+                            .map_err(|_| "ZIP64 local header offset overflow".to_string())?;
+                    }
+                    break;
+                }
+                ep += sz;
+            }
+        }
+
         // Read local file header to compute exact compressed payload slice
-        if local_off + 30 > bytes.len() || &bytes[local_off..local_off + 4] != b"PK\x03\x04" {
-            return Err(format!("Corrupt local file header for entry \"{name}\""));
+        // `local_off` may come from a corrupt ZIP64 extra field: every offset computation is
+        // checked so a huge value cannot overflow and wrap back into range.
+        let corrupt_header = || format!("Corrupt local file header for entry \"{name}\"");
+        let header_end = local_off
+            .checked_add(30)
+            .filter(|&end| end <= bytes.len())
+            .ok_or_else(corrupt_header)?;
+        if &bytes[local_off..local_off + 4] != b"PK\x03\x04" {
+            return Err(corrupt_header());
         }
         let lh_name_len =
             u16::from_le_bytes([bytes[local_off + 26], bytes[local_off + 27]]) as usize;
         let lh_extra_len =
             u16::from_le_bytes([bytes[local_off + 28], bytes[local_off + 29]]) as usize;
-        let data_start = local_off + 30 + lh_name_len + lh_extra_len;
+        let data_start = header_end
+            .checked_add(lh_name_len)
+            .and_then(|v| v.checked_add(lh_extra_len))
+            .ok_or_else(corrupt_header)?;
         let data_end = data_start
             .checked_add(comp_len)
             .filter(|&end| end <= bytes.len())
@@ -1010,61 +1176,78 @@ pub fn parse_ink_document(
         masks_by_layer.insert(lid, (mw, mh, data));
     }
 
-    // Assemble LayerNodes and generate 64×64 thumbnails in parallel
-    let nodes: Vec<LayerNode> = manifest
+    // Move per-layer decoded tiles out of maps BEFORE parallel assembly so every `TileData`
+    // moves zero-copy into `Arc::new(td)` (eliminating 100% of tile `.clone()` RAM spikes!).
+    let layer_inputs: Vec<_> = manifest
         .layers
-        .into_par_iter()
-        .map(|mut meta| {
+        .into_iter()
+        .map(|meta| {
             let fmt = manifest
                 .layer_formats
                 .get(&meta.id)
                 .copied()
                 .unwrap_or(TileFormat::Color32Bit);
-            let mut grid = SparseLayerGrid::new(fmt);
-            if let Some(layer_tiles) = tiles_by_layer.get(&meta.id) {
-                if let Some((_, first)) = layer_tiles.first() {
-                    grid.format = first.format;
-                }
-                for (coord, td) in layer_tiles {
-                    grid.set_tile(*coord, Arc::new(td.clone()));
-                }
-            }
-            if let Some(imp_tiles) = impasto_by_layer.get(&meta.id) {
-                for (coord, td) in imp_tiles {
-                    grid.set_impasto_tile(*coord, Arc::new(td.clone()));
-                }
-            }
-            let sparse_meta = manifest.masks_meta.get(&meta.id).filter(|m| m.sparse);
-            let sparse_tiles = mask_tiles_by_layer.get(&meta.id);
-            if sparse_meta.is_some() || sparse_tiles.is_some() {
-                let default_val = sparse_meta.map(|m| m.default_value).unwrap_or(255);
-                grid.init_mask(default_val);
-                if let Some(mtiles) = sparse_tiles {
-                    for (coord, td) in mtiles {
-                        grid.set_mask_tile(*coord, Arc::new(td.clone()));
+            let sparse_meta = manifest
+                .masks_meta
+                .get(&meta.id)
+                .filter(|m| m.sparse)
+                .cloned();
+            let layer_tiles = tiles_by_layer.remove(&meta.id);
+            let imp_tiles = impasto_by_layer.remove(&meta.id);
+            let sparse_tiles = mask_tiles_by_layer.remove(&meta.id);
+            let legacy_mask = masks_by_layer.remove(&meta.id);
+            (meta, fmt, sparse_meta, layer_tiles, imp_tiles, sparse_tiles, legacy_mask)
+        })
+        .collect();
+
+    // Assemble LayerNodes and generate 64×64 thumbnails in parallel
+    let nodes: Vec<LayerNode> = layer_inputs
+        .into_par_iter()
+        .map(
+            |(mut meta, fmt, sparse_meta, layer_tiles, imp_tiles, sparse_tiles, legacy_mask)| {
+                let mut grid = SparseLayerGrid::new(fmt);
+                if let Some(layer_tiles) = layer_tiles {
+                    if let Some((_, first)) = layer_tiles.first() {
+                        grid.format = first.format;
+                    }
+                    for (coord, td) in layer_tiles {
+                        grid.set_tile(coord, Arc::new(td));
                     }
                 }
-                meta.has_mask = true;
-                if meta.mask_enabled.is_none() {
-                    meta.mask_enabled = Some(true);
+                if let Some(imp_tiles) = imp_tiles {
+                    for (coord, td) in imp_tiles {
+                        grid.set_impasto_tile(coord, Arc::new(td));
+                    }
                 }
-                if meta.mask_linked.is_none() {
-                    meta.mask_linked = Some(true);
+                if sparse_meta.is_some() || sparse_tiles.is_some() {
+                    let default_val = sparse_meta.map(|m| m.default_value).unwrap_or(255);
+                    grid.init_mask(default_val);
+                    if let Some(mtiles) = sparse_tiles {
+                        for (coord, td) in mtiles {
+                            grid.set_mask_tile(coord, Arc::new(td));
+                        }
+                    }
+                    meta.has_mask = true;
+                    if meta.mask_enabled.is_none() {
+                        meta.mask_enabled = Some(true);
+                    }
+                    if meta.mask_linked.is_none() {
+                        meta.mask_linked = Some(true);
+                    }
+                    meta.mask_version = Some(grid.mask_version);
+                } else if let Some((mw, mh, mask_bytes)) = legacy_mask {
+                    // Legacy dense `masks/{safeKey}.bin` archive fallback
+                    grid.init_mask(255);
+                    let _ = grid.write_mask8_rect(&mask_bytes, RectI32::new(0, 0, mw, mh), None);
+                    meta.has_mask = true;
+                    if meta.mask_enabled.is_none() {
+                        meta.mask_enabled = Some(true);
+                    }
+                    if meta.mask_linked.is_none() {
+                        meta.mask_linked = Some(true);
+                    }
+                    meta.mask_version = Some(grid.mask_version);
                 }
-                meta.mask_version = Some(grid.mask_version);
-            } else if let Some((mw, mh, mask_bytes)) = masks_by_layer.get(&meta.id) {
-                // Legacy dense `masks/{safeKey}.bin` archive fallback
-                grid.init_mask(255);
-                let _ = grid.write_mask8_rect(mask_bytes, RectI32::new(0, 0, *mw, *mh), None);
-                meta.has_mask = true;
-                if meta.mask_enabled.is_none() {
-                    meta.mask_enabled = Some(true);
-                }
-                if meta.mask_linked.is_none() {
-                    meta.mask_linked = Some(true);
-                }
-                meta.mask_version = Some(grid.mask_version);
-            }
 
             let mut node = LayerNode { meta, grid };
             if node.meta.layer_type.has_tiles() {
@@ -1119,4 +1302,29 @@ pub fn parse_ink_document(
     doc.preview_data_url = preview_data_url;
 
     Ok(doc)
+}
+
+#[cfg(test)]
+mod zip64_tests {
+    use super::*;
+
+    #[test]
+    fn streaming_zip64_roundtrip_over_65535_entries() {
+        let count = 66_000usize;
+        let mut writer = StreamingZipWriter::new(Vec::<u8>::with_capacity(count * 96));
+        for i in 0..count {
+            let payload = (i as u32).to_le_bytes();
+            let entry = prepare_zip_entry(format!("t/{i}.bin"), &payload, None).unwrap();
+            writer.write_entry(entry).unwrap();
+        }
+        let (archive, written) = writer.finish().unwrap();
+        assert_eq!(archive.len() as u64, written);
+
+        let parsed = parse_zip_directory(&archive).unwrap();
+        assert_eq!(parsed.len(), count);
+        assert_eq!(parsed[0].name, "t/0.bin");
+        assert_eq!(parsed[65_999].name, "t/65999.bin");
+        let last_bytes = inflate_zip_entry(&parsed[65_999], 64).unwrap();
+        assert_eq!(last_bytes, (65_999u32).to_le_bytes());
+    }
 }

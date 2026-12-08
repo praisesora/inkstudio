@@ -112,6 +112,13 @@ export interface TimelapseExportOptions {
   backgroundColor?: string;
   watermark?: TimelapseWatermarkConfig | null;
   preferFfmpeg?: boolean;
+  /** When set on desktop Tauri with FFmpeg, streams MP4 directly to the chosen path on disk (0 MB IPC/RAM peak). */
+  saveDialog?: {
+    suggestedName: string;
+    title?: string;
+    /** Folder the native dialog opens in (e.g. the remembered timelapse export dir). */
+    initialDir?: string | null;
+  };
 }
 
 export interface TimelapseExportResult {
@@ -120,6 +127,9 @@ export interface TimelapseExportResult {
   extension: string;
   frameCount: number;
   durationSec: number;
+  savedDirectly?: boolean;
+  canceled?: boolean;
+  savedPath?: string;
 }
 
 export interface AttachOrRestoreOptions {
@@ -1638,6 +1648,36 @@ export class TimelapseRecorderManager {
         }
 
         onProgress?.(0.3);
+        if (options.saveDialog) {
+          const dialogHeaders: Record<string, string> = {
+            ...headers,
+            'x-suggested-name': encodeURIComponent(options.saveDialog.suggestedName),
+          };
+          if (options.saveDialog.title) {
+            dialogHeaders['x-dialog-title'] = encodeURIComponent(options.saveDialog.title);
+          }
+          if (options.saveDialog.initialDir) {
+            dialogHeaders['x-initial-dir'] = encodeURIComponent(options.saveDialog.initialDir);
+          }
+          const dialogRes = await invokeTauriRaw<{
+            saved: boolean;
+            canceled: boolean;
+            path?: string | null;
+            bytesWritten: number;
+          }>('timelapse_export_ffmpeg_with_dialog', body, dialogHeaders);
+          onProgress?.(1);
+          return {
+            blob: new Blob([], { type: 'video/mp4' }),
+            mimeType: 'video/mp4',
+            extension: '.mp4',
+            frameCount: sampledIndices.length,
+            durationSec: sampledIndices.length / fps,
+            savedDirectly: true,
+            canceled: Boolean(dialogRes?.canceled),
+            savedPath: dialogRes?.path ?? undefined,
+          };
+        }
+
         const mp4Raw = await invokeTauriRaw<ArrayBuffer | Uint8Array | number[]>(
           'timelapse_export_ffmpeg',
           body,
@@ -1801,6 +1841,12 @@ export class TimelapseRecorderManager {
           // Ignore track stop errors
         }
       });
+      recorder.ondataavailable = null;
+      recorder.onstop = null;
+      recorder.onerror = null;
+      // Release the export-sized backing store right away instead of waiting for GC.
+      canvas.width = 0;
+      canvas.height = 0;
     }
 
     return {

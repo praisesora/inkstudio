@@ -1,11 +1,64 @@
 import { DocumentTab } from '../types/editor';
 import {
   extractFilenameFromPath,
+  getExtensionLower,
   getMimeTypeForFilename,
   readTauriFileBytes,
 } from './fileDropImport';
 
 export const OPEN_FILES_EVENT = 'inkstudio://open-files';
+
+/**
+ * Document & raster formats handled natively in Rust via `openNativeDocumentFromPath`
+ * (`.ink`, `.clip`/`.csp`/`.lip`, `.psd`/`.psb`, and Windows WIC/pure-Rust raster codecs)
+ * so opening from a real disk path requires zero JS byte reads or IPC payload copies.
+ */
+export const NATIVE_ZERO_COPY_OPEN_EXTENSIONS = new Set<string>([
+  '.ink',
+  '.clip',
+  '.csp',
+  '.lip',
+  '.psd',
+  '.psb',
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.webp',
+  '.bmp',
+  '.gif',
+  '.ico',
+  '.tif',
+  '.tiff',
+]);
+
+export function isNativeZeroCopyOpenFormat(filenameOrPath: string | null | undefined): boolean {
+  if (!filenameOrPath || typeof filenameOrPath !== 'string') return false;
+  const ext = getExtensionLower(filenameOrPath);
+  return ext !== '' && NATIVE_ZERO_COPY_OPEN_EXTENSIONS.has(ext);
+}
+
+/**
+ * Creates a zero-byte descriptor `File` carrying only the filename & MIME type so the
+ * native Rust engine can read and hydrate the document directly from its disk path via
+ * `openNativeDocumentFromPath` with zero JS heap allocation or `read_file_binary` IPC.
+ */
+export function createZeroCopyPathDescriptorFile(
+  filePath: string,
+  displayName?: string
+): File {
+  const pathFilename = extractFilenameFromPath(filePath);
+  const pathExt = getExtensionLower(pathFilename);
+  const trimmedDisplay = displayName?.trim();
+  const displayExt = trimmedDisplay ? getExtensionLower(trimmedDisplay) : '';
+  const filename =
+    trimmedDisplay &&
+    ((pathExt !== '' && displayExt === pathExt) ||
+      (pathExt === '' && isNativeZeroCopyOpenFormat(trimmedDisplay)))
+      ? trimmedDisplay
+      : pathFilename || trimmedDisplay || 'Untitled.ink';
+  const mime = getMimeTypeForFilename(filename);
+  return new File([], filename, { type: mime });
+}
 
 interface TauriWindow extends Window {
   __TAURI_INTERNALS__?: unknown;
@@ -52,7 +105,8 @@ export function findOpenDocumentBySourcePath(
 }
 
 /**
- * Reads an OS-authorized local file from Tauri's backend and wraps it as a standard Web `File`.
+ * Reads an OS-authorized local file from Tauri's backend and wraps it as a standard Web `File`
+ * without making an extra `Uint8Array` copy when the IPC buffer is already an exact-fit `ArrayBuffer`.
  */
 export async function readTauriPathAsFile(filePath: string): Promise<File> {
   const bytes = await readTauriFileBytes(filePath);
@@ -61,9 +115,13 @@ export async function readTauriPathAsFile(filePath: string): Promise<File> {
   }
   const filename = extractFilenameFromPath(filePath);
   const mime = getMimeTypeForFilename(filename);
-  const copy = new Uint8Array(bytes.byteLength);
-  copy.set(bytes);
-  return new File([copy.buffer], filename, { type: mime });
+  const buffer: ArrayBuffer =
+    bytes.buffer instanceof ArrayBuffer &&
+    bytes.byteOffset === 0 &&
+    bytes.byteLength === bytes.buffer.byteLength
+      ? bytes.buffer
+      : bytes.slice().buffer;
+  return new File([buffer], filename, { type: mime });
 }
 
 /**

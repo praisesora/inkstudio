@@ -33,6 +33,32 @@ pub fn decode_image_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
 }
 
 #[cfg(target_os = "windows")]
+struct ComGuard(bool);
+
+#[cfg(target_os = "windows")]
+impl ComGuard {
+    fn enter_mta() -> Self {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+        // Both S_OK and S_FALSE (`is_ok()`) increment the per-thread COM init count and require
+        // a paired `CoUninitialize()`. `RPC_E_CHANGED_MODE` (`is_err()`) means the thread is
+        // already initialized in STA — do NOT call `CoUninitialize()` in that case.
+        let initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+        Self(initialized)
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn encode_jpeg_rgba8(width: u32, height: u32, rgba: &[u8], quality: f32) -> Result<Vec<u8>, String> {
     use windows::Win32::Foundation::HGLOBAL;
     use windows::Win32::Graphics::Imaging::{
@@ -41,8 +67,7 @@ fn encode_jpeg_rgba8(width: u32, height: u32, rgba: &[u8], quality: f32) -> Resu
     };
     use windows::Win32::System::Com::StructuredStorage::{CreateStreamOnHGlobal, PROPBAG2};
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
-        STREAM_SEEK_END, STREAM_SEEK_SET,
+        CoCreateInstance, CLSCTX_INPROC_SERVER, STREAM_SEEK_END, STREAM_SEEK_SET,
     };
     use windows::Win32::System::Variant::VARIANT;
     use windows_core::PWSTR;
@@ -89,13 +114,15 @@ fn encode_jpeg_rgba8(width: u32, height: u32, rgba: &[u8], quality: f32) -> Resu
     };
     if w_usize * h_usize >= 65_536 {
         use rayon::prelude::*;
-        bgr.par_chunks_mut(stride).enumerate().for_each(convert_row);
+        crate::system_perf::run_on_worker_pool(|| {
+            bgr.par_chunks_mut(stride).enumerate().for_each(convert_row);
+        });
     } else {
         bgr.chunks_mut(stride).enumerate().for_each(convert_row);
     }
 
+    let _com_guard = ComGuard::enter_mta();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let factory: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
                 .map_err(|e| format!("WIC factory init failed: {e}"))?;
@@ -193,16 +220,14 @@ fn decode_image_wic(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
         CLSID_WICImagingFactory, GUID_WICPixelFormat32bppRGBA, IWICImagingFactory,
         WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
     };
-    use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
-    };
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 
     if bytes.is_empty() {
         return Err("Empty image payload".to_string());
     }
 
+    let _com_guard = ComGuard::enter_mta();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let factory: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
                 .map_err(|e| format!("WIC factory init failed: {e}"))?;

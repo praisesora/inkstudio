@@ -95,16 +95,13 @@ fn smoothstep01(x: f32) -> f32 {
 }
 
 #[inline]
-fn wrap_pi(mut a: f32) -> f32 {
+fn wrap_pi(a: f32) -> f32 {
+    if !a.is_finite() {
+        return 0.0;
+    }
     let tau = std::f32::consts::TAU;
     let pi = std::f32::consts::PI;
-    while a > pi {
-        a -= tau;
-    }
-    while a < -pi {
-        a += tau;
-    }
-    a
+    (a + pi).rem_euclid(tau) - pi
 }
 
 #[derive(Debug, Clone)]

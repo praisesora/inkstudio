@@ -17,6 +17,7 @@ import { useToolStore } from '../../stores/useToolStore';
 const mockNativePreview = vi.hoisted(() => ({
   renderNativeNavigatorPreview: vi.fn(),
   strokeListeners: new Set<() => void>(),
+  pixelsListeners: new Set<(ev: { docId: string; layerIds: string[] }) => void>(),
 }));
 
 vi.mock('../nativeEngineBridge', async (importOriginal) => {
@@ -34,6 +35,12 @@ vi.mock('../nativeEngineBridge', async (importOriginal) => {
     },
     subscribeNativeHistory: () => () => {},
     subscribeNativeThumbnails: () => () => {},
+    subscribeNativeDocPixelsChanged: (cb: (ev: { docId: string; layerIds: string[] }) => void) => {
+      mockNativePreview.pixelsListeners.add(cb);
+      return () => {
+        mockNativePreview.pixelsListeners.delete(cb);
+      };
+    },
   };
 });
 
@@ -671,6 +678,90 @@ describe('NavigatorPanel Geometry, Throttled Preview & Smooth Pan', () => {
       expect(onZoom100).toHaveBeenCalledTimes(1);
       expect(onFlipH).toHaveBeenCalledTimes(1);
       expect(onFlipV).toHaveBeenCalledTimes(1);
+    } finally {
+      if (root) {
+        act(() => {
+          root?.unmount();
+        });
+      }
+      dom.cleanup();
+      vi.useRealTimers();
+    }
+  });
+
+  it('re-syncs with the main canvas on collaborator pixel deltas and layer style edits', () => {
+    vi.useFakeTimers();
+    const dom = installMiniDom();
+    let root: Root | null = null;
+    mockNativePreview.pixelsListeners.clear();
+    mockNativePreview.renderNativeNavigatorPreview.mockReset();
+    mockNativePreview.renderNativeNavigatorPreview.mockResolvedValue({
+      width: 64,
+      height: 51,
+      rgba: new Uint8ClampedArray(64 * 51 * 4),
+    });
+
+    const nav = createMockNavigation({ pan: { x: 400, y: 300 }, zoom: 2, rotation: 0 });
+    const viewportRef = { current: { clientWidth: 800, clientHeight: 600 } as HTMLDivElement };
+    const baseLayer: LayerItem = {
+      id: 'layer-1',
+      name: 'Ink',
+      type: 'raster',
+      visible: true,
+      opacity: 1,
+      blendMode: 'normal',
+      locked: false,
+      parentId: null,
+    };
+    const renderPanel = (layers: LayerItem[]) => (
+      <NavigatorPanel
+        viewportRef={viewportRef}
+        navigation={nav.handle}
+        dimensions={dims}
+        layers={layers}
+        showCheckerboard={false}
+        zoom={2}
+        rotation={0}
+        flipX={false}
+        flipY={false}
+        onZoomIn={vi.fn()}
+        onZoomOut={vi.fn()}
+        onFitToScreen={vi.fn()}
+        onZoomActualSize={vi.fn()}
+        onRotateLeft={vi.fn()}
+        onRotateRight={vi.fn()}
+        onResetRotation={vi.fn()}
+        onToggleFlipHorizontal={vi.fn()}
+        onToggleFlipVertical={vi.fn()}
+        throttleMs={200}
+      />
+    );
+
+    try {
+      act(() => {
+        root = createRoot(dom.container as unknown as Element);
+        root.render(renderPanel([baseLayer]));
+      });
+      const calls = () => mockNativePreview.renderNativeNavigatorPreview.mock.calls.length;
+      expect(calls()).toBe(1);
+
+      // A collaborator's tile delta (no local stroke / history event) refreshes the preview.
+      act(() => {
+        mockNativePreview.pixelsListeners.forEach((fn) => fn({ docId: '', layerIds: ['layer-1'] }));
+        vi.advanceTimersByTime(220);
+      });
+      expect(calls()).toBe(2);
+
+      // Editing a layer style (new immutable object) also changes what the canvas shows.
+      act(() => {
+        root!.render(
+          renderPanel([{ ...baseLayer, styles: { stroke: { enabled: true } } as unknown as LayerItem['styles'] }])
+        );
+      });
+      act(() => {
+        vi.advanceTimersByTime(220);
+      });
+      expect(calls()).toBe(3);
     } finally {
       if (root) {
         act(() => {

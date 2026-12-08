@@ -591,19 +591,24 @@ pub struct GpuSpatialTipCell {
     pub state: [f32; 4],
 }
 
+const MAX_DIRTY_BRUSH_PRESETS: usize = 16;
+
 /// Persistent GPU VRAM bank storing per-preset `BrushLoadBuffer`s so `autoClean: false`
 /// preserves dirty multi-bristle pigment across strokes with ZERO CPU `readPixels`!
+/// Bounded by LRU eviction (`MAX_DIRTY_BRUSH_PRESETS`) so switching across hundreds of
+/// presets never leaks GPU storage buffers indefinitely.
 pub struct DirtyBrushGpuBank {
-    /// Per-preset GPU bristle + dedicated underbed buffers (`TOTAL_BRISTLE_SLOTS * 64` bytes), with unique IDs.
-    bristle_buffers: HashMap<String, (u64, wgpu::Buffer)>,
-    /// Per-preset GPU spatial tip mixer buffers (`256 * 32` bytes = 8,192 bytes each), with unique IDs.
-    tip_mixer_buffers: HashMap<String, (u64, wgpu::Buffer)>,
+    /// Per-preset GPU bristle + dedicated underbed buffers (`TOTAL_BRISTLE_SLOTS * 64` bytes), with unique IDs + LRU tick.
+    bristle_buffers: HashMap<String, (u64, wgpu::Buffer, u64)>,
+    /// Per-preset GPU spatial tip mixer buffers (`256 * 32` bytes = 8,192 bytes each), with unique IDs + LRU tick.
+    tip_mixer_buffers: HashMap<String, (u64, wgpu::Buffer, u64)>,
     /// Pre-stroke GPU snapshot of a dirty bristle reservoir (`None` inner buffer = didn't exist before stroke).
     bristle_reraster_snapshot: Option<(String, Option<wgpu::Buffer>)>,
     /// Pre-stroke GPU snapshot of a dirty 16×16 spatial tip mixer (`None` inner buffer = didn't exist before stroke).
     tip_mixer_reraster_snapshot: Option<(String, Option<wgpu::Buffer>)>,
     next_bristle_buf_id: u64,
     next_tip_buf_id: u64,
+    lru_clock: u64,
 }
 
 impl Default for DirtyBrushGpuBank {
@@ -621,7 +626,14 @@ impl DirtyBrushGpuBank {
             tip_mixer_reraster_snapshot: None,
             next_bristle_buf_id: 1,
             next_tip_buf_id: 1,
+            lru_clock: 1,
         }
+    }
+
+    #[inline]
+    fn next_tick(&mut self) -> u64 {
+        self.lru_clock = self.lru_clock.wrapping_add(1);
+        self.lru_clock
     }
 
     /// Snapshots a preset's pre-stroke GPU bristle reservoir (GPU-to-GPU copy, zero CPU readback)
@@ -633,7 +645,7 @@ impl DirtyBrushGpuBank {
         queue: &wgpu::Queue,
         preset_key: &str,
     ) {
-        let snap = if let Some((_, src_buf)) = self.bristle_buffers.get(preset_key) {
+        let snap = if let Some((_, src_buf, _)) = self.bristle_buffers.get(preset_key) {
             let size = (TOTAL_BRISTLE_SLOTS * std::mem::size_of::<GpuBristleSlot>()) as u64;
             let dst = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("ink-np-bristle-reraster-snap"),
@@ -671,7 +683,7 @@ impl DirtyBrushGpuBank {
             return false;
         }
         if let Some(src_snap) = snap_buf {
-            if let Some((_, dst_buf)) = self.bristle_buffers.get(preset_key) {
+            if let Some((_, dst_buf, _)) = self.bristle_buffers.get(preset_key) {
                 let size = (TOTAL_BRISTLE_SLOTS * std::mem::size_of::<GpuBristleSlot>()) as u64;
                 let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("ink-np-bristle-restore-enc"),
@@ -703,7 +715,7 @@ impl DirtyBrushGpuBank {
         queue: &wgpu::Queue,
         preset_key: &str,
     ) {
-        let snap = if let Some((_, src_buf)) = self.tip_mixer_buffers.get(preset_key) {
+        let snap = if let Some((_, src_buf, _)) = self.tip_mixer_buffers.get(preset_key) {
             let size = (SPATIAL_TIP_CELLS * std::mem::size_of::<GpuSpatialTipCell>()) as u64;
             let dst = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("ink-np-tip-reraster-snap"),
@@ -741,7 +753,7 @@ impl DirtyBrushGpuBank {
             return false;
         }
         if let Some(src_snap) = snap_buf {
-            if let Some((_, dst_buf)) = self.tip_mixer_buffers.get(preset_key) {
+            if let Some((_, dst_buf, _)) = self.tip_mixer_buffers.get(preset_key) {
                 let size = (SPATIAL_TIP_CELLS * std::mem::size_of::<GpuSpatialTipCell>()) as u64;
                 let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("ink-np-tip-restore-enc"),
@@ -785,8 +797,27 @@ impl DirtyBrushGpuBank {
         auto_clean: bool,
     ) -> (&wgpu::Buffer, u64, bool) {
         let existed = self.bristle_buffers.contains_key(preset_key);
+        if !existed {
+            let protected = self
+                .bristle_reraster_snapshot
+                .as_ref()
+                .map(|(k, _)| k.as_str());
+            while self.bristle_buffers.len() >= MAX_DIRTY_BRUSH_PRESETS {
+                let Some(oldest) = self
+                    .bristle_buffers
+                    .iter()
+                    .filter(|(k, _)| Some(k.as_str()) != protected)
+                    .min_by_key(|(_, (_, _, tick))| *tick)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                self.bristle_buffers.remove(&oldest);
+            }
+        }
+        let tick = self.next_tick();
         let next_id = &mut self.next_bristle_buf_id;
-        let (id, buf) = self
+        let (id, buf, last_tick) = self
             .bristle_buffers
             .entry(preset_key.to_string())
             .or_insert_with(|| {
@@ -800,8 +831,9 @@ impl DirtyBrushGpuBank {
                         | wgpu::BufferUsages::COPY_SRC,
                     mapped_at_creation: false,
                 });
-                (id, b)
+                (id, b, tick)
             });
+        *last_tick = tick;
 
         let needs_reset = auto_clean || !existed;
         if needs_reset {
@@ -862,8 +894,27 @@ impl DirtyBrushGpuBank {
         auto_clean: bool,
     ) -> (&wgpu::Buffer, u64, bool) {
         let existed = self.tip_mixer_buffers.contains_key(preset_key);
+        if !existed {
+            let protected = self
+                .tip_mixer_reraster_snapshot
+                .as_ref()
+                .map(|(k, _)| k.as_str());
+            while self.tip_mixer_buffers.len() >= MAX_DIRTY_BRUSH_PRESETS {
+                let Some(oldest) = self
+                    .tip_mixer_buffers
+                    .iter()
+                    .filter(|(k, _)| Some(k.as_str()) != protected)
+                    .min_by_key(|(_, (_, _, tick))| *tick)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                self.tip_mixer_buffers.remove(&oldest);
+            }
+        }
+        let tick = self.next_tick();
         let next_id = &mut self.next_tip_buf_id;
-        let (id, buf) = self
+        let (id, buf, last_tick) = self
             .tip_mixer_buffers
             .entry(preset_key.to_string())
             .or_insert_with(|| {
@@ -877,8 +928,9 @@ impl DirtyBrushGpuBank {
                         | wgpu::BufferUsages::COPY_SRC,
                     mapped_at_creation: false,
                 });
-                (id, b)
+                (id, b, tick)
             });
+        *last_tick = tick;
 
         let needs_reset = auto_clean || !existed;
         if needs_reset {
@@ -946,7 +998,7 @@ impl DirtyBrushGpuBank {
         queue: &wgpu::Queue,
         preset_key: &str,
     ) -> Option<Vec<GpuBristleSlot>> {
-        let (_, buf) = self.bristle_buffers.get(preset_key)?;
+        let (_, buf, _) = self.bristle_buffers.get(preset_key)?;
         let size = (TOTAL_BRISTLE_SLOTS * std::mem::size_of::<GpuBristleSlot>()) as u64;
         let staging = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ink-np-bristle-readback"),

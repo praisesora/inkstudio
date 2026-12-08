@@ -373,6 +373,8 @@ class RecoveryService {
   private nativeDrawingGraceTimer: ReturnType<typeof setTimeout> | null = null;
   private nativeStrokeSafetyTimer: ReturnType<typeof setTimeout> | null = null;
   private drawingActiveListeners: Set<(active: boolean) => void> = new Set();
+  private strokeInProgressListeners: Set<(inProgress: boolean) => void> = new Set();
+  private lastStrokeInProgress = false;
   private checkpointGeneration: number = 0;
   private idleCheckpointTimer: ReturnType<typeof setTimeout> | null = null;
   private layerMutationDebounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -408,6 +410,38 @@ class RecoveryService {
    */
   public getIsDrawingActive(): boolean {
     return this.isDrawingActive;
+  }
+
+  /**
+   * True only while a stroke is physically in progress (pen / button down), i.e. WITHOUT the
+   * post-stroke idle grace window that `getIsDrawingActive()` includes. Live previews (Navigator)
+   * use this so they update right after pen-up instead of ~1.5 s later.
+   */
+  public isStrokeInProgress(): boolean {
+    if (this.nativeStrokeInProgress) return true;
+    // Inside the native post-stroke grace window drawing is "active" but no stroke is running.
+    return this.isDrawingActive && this.nativeDrawingGraceTimer === null;
+  }
+
+  /** Subscribes to `isStrokeInProgress()` transitions. */
+  public subscribeStrokeInProgress(listener: (inProgress: boolean) => void): () => void {
+    this.strokeInProgressListeners.add(listener);
+    return () => {
+      this.strokeInProgressListeners.delete(listener);
+    };
+  }
+
+  private emitStrokeInProgressIfChanged(): void {
+    const next = this.isStrokeInProgress();
+    if (next === this.lastStrokeInProgress) return;
+    this.lastStrokeInProgress = next;
+    for (const listener of Array.from(this.strokeInProgressListeners)) {
+      try {
+        listener(next);
+      } catch {
+        // Ignore subscriber errors
+      }
+    }
   }
 
   /**
@@ -467,6 +501,7 @@ class RecoveryService {
         this.resetIdleCheckpointTimer(this.currentSessionId);
       }
     }
+    this.emitStrokeInProgressIfChanged();
   }
 
   /**
@@ -493,6 +528,7 @@ class RecoveryService {
     if (!this.isDrawingActive) {
       this.setDrawingActive(true);
     }
+    this.emitStrokeInProgressIfChanged();
   }
 
   /**
@@ -517,7 +553,9 @@ class RecoveryService {
       if (!this.nativeStrokeInProgress) {
         this.setDrawingActive(false);
       }
+      this.emitStrokeInProgressIfChanged();
     }, Math.max(0, graceMs));
+    this.emitStrokeInProgressIfChanged();
   }
 
   /**

@@ -2283,6 +2283,20 @@ impl Document {
         }
     }
 
+    /// Creates a CoW snapshot suitable for running heavy read-only or single-layer tool
+    /// computations (magic wand, flood fill, filters, histograms) completely off `docs.write()`,
+    /// preserving the active `selection`, `remote_epochs`, and `dirty_lods` with a fresh
+    /// history buffer that captures only the tool's resulting entry.
+    pub fn clone_cow_snapshot_for_tool(&self) -> Self {
+        let mut snap = self.clone_cow_snapshot();
+        for (dst, src) in snap.layers.iter_mut().zip(self.layers.iter()) {
+            dst.grid.dirty_lods = src.grid.dirty_lods.clone();
+            dst.grid.remote_epochs = src.grid.remote_epochs.clone();
+        }
+        snap.selection = self.selection.clone();
+        snap
+    }
+
     /// Collects all `Arc<TileData>` references in this document (layers + history).
     pub fn collect_all_tile_refs<'a>(&'a self, out: &mut Vec<&'a Arc<TileData>>) {
         for l in &self.layers {

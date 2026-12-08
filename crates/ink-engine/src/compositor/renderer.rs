@@ -39,8 +39,8 @@ use super::{
     ParsedLayerStyles, SoftProofConfig,
 };
 use crate::brush::{
-    procedural_tips::cached_builtin_paper_mip_pyramid, CspBrushCombineMode, GpuBrushDab,
-    GpuBrushEngine,
+    procedural_tips::{cached_builtin_paper_mip_pyramid_r8, canonical_paper_id},
+    CspBrushCombineMode, GpuBrushDab, GpuBrushEngine,
 };
 use crate::document::{
     BlendMode, CanvasColorMode, CanvasDimensions, CanvasTextureConfig, Document, ExpressionColor,
@@ -210,6 +210,7 @@ struct ViewportPresentUniforms {
     flags0: [u32; 4],
     flags1: [u32; 4],
     canvas_tex_params: [f32; 4],
+    scene_info: [f32; 4],
 }
 
 #[repr(C)]
@@ -567,6 +568,80 @@ impl FrameArenas {
             scratch_visible_slots: HashMap::with_capacity(128),
             lod_summary_cache: HashMap::with_capacity(64),
         }
+    }
+
+    #[inline]
+    fn allocated_vram_bytes(&self) -> u64 {
+        (self.uniform_capacity as u64)
+            .saturating_add(self.tile_inst_capacity as u64)
+            .saturating_add(self.poly_vert_capacity as u64)
+            .saturating_add(self.dab_inst_capacity as u64)
+    }
+
+    /// Shrinks staging arenas back to baseline sizes on idle if an unusually dense frame grew
+    /// them past baseline, also trimming oversized CPU staging Vec capacities.
+    /// Returns `true` if `uniform_buf` was replaced (requiring `bg_cache.clear()`).
+    fn shrink_to_baseline_if_oversized(&mut self, device: &wgpu::Device) -> bool {
+        const BASE_UNIFORM: usize = 4 * 1024 * 1024;
+        const BASE_TILE_INST: usize = 4 * 1024 * 1024;
+        const BASE_POLY_VERT: usize = 1024 * 1024;
+        const BASE_DAB_INST: usize = 1024 * 1024;
+
+        let mut replaced_uniform = false;
+        if self.uniform_capacity > BASE_UNIFORM {
+            self.uniform_capacity = BASE_UNIFORM;
+            self.uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ink-comp-uniform-arena"),
+                size: self.uniform_capacity as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            replaced_uniform = true;
+        }
+        if self.tile_inst_capacity > BASE_TILE_INST {
+            self.tile_inst_capacity = BASE_TILE_INST;
+            self.tile_inst_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ink-comp-tile-inst-arena"),
+                size: self.tile_inst_capacity as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+        if self.poly_vert_capacity > BASE_POLY_VERT {
+            self.poly_vert_capacity = BASE_POLY_VERT;
+            self.poly_vert_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ink-comp-poly-vert-arena"),
+                size: self.poly_vert_capacity as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+        if self.dab_inst_capacity > BASE_DAB_INST {
+            self.dab_inst_capacity = BASE_DAB_INST;
+            self.dab_inst_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ink-comp-dab-inst-arena"),
+                size: self.dab_inst_capacity as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+        self.uniform_staging.clear();
+        if self.uniform_staging.capacity() > 256 * 1024 {
+            self.uniform_staging.shrink_to(64 * 1024);
+        }
+        self.tile_inst_staging.clear();
+        if self.tile_inst_staging.capacity() > 256 * 1024 {
+            self.tile_inst_staging.shrink_to(64 * 1024);
+        }
+        self.poly_vert_staging.clear();
+        if self.poly_vert_staging.capacity() > 128 * 1024 {
+            self.poly_vert_staging.shrink_to(16 * 1024);
+        }
+        self.dab_inst_staging.clear();
+        if self.dab_inst_staging.capacity() > 128 * 1024 {
+            self.dab_inst_staging.shrink_to(16 * 1024);
+        }
+        replaced_uniform
     }
 
     #[inline]
@@ -1002,202 +1077,173 @@ impl CompositorPipelines {
             ],
         });
 
-        // Compile ONLY the 4 tiny first-frame presentation shaders in parallel across CPU cores!
+        // Compile ONLY the 4 tiny first-frame presentation shaders strictly sequentially on a
+        // single thread so `ID3D12Device::Create*PipelineState` is never called concurrently
+        // across threads (avoiding AMD `amdxc64.dll` / NVIDIA `nvwgf2umx.dll` + overlay crashes).
         // (`layer_tile_normal` + `blit_normal` handle Normal-blend layers/blits with zero 28-blend
         // shader bloat; full 28-blend-mode/screentone/atop and secondary shaders compile lazily on
         // first use or off-thread during post-startup background prewarm.)
-        let (
-            (clear_rect, (layer_tile_bgl, layer_tile_normal)),
-            ((blit_bgl, blit_normal), (present_bgl, present_surface)),
-        ) = rayon::join(
-            || {
-                rayon::join(
-                    || {
-                        // 1. Clear Rect (scissored transparent clear)
-                        let clear_shader =
-                            device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                                label: Some("ink-comp-clear-shader"),
-                                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(CLEAR_SURFACE_WGSL)),
-                            });
-                        let clear_pl =
-                            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                                label: Some("ink-comp-clear-pl"),
-                                bind_group_layouts: &[],
-                                immediate_size: 0,
-                            });
-                        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                            label: Some("ink-comp-clear-pipeline"),
-                            layout: Some(&clear_pl),
-                            vertex: wgpu::VertexState {
-                                module: &clear_shader,
-                                entry_point: Some("vs_main"),
-                                buffers: &[],
-                                compilation_options: Default::default(),
-                            },
-                            fragment: Some(wgpu::FragmentState {
-                                module: &clear_shader,
-                                entry_point: Some("fs_main"),
-                                targets: &[Some(wgpu::ColorTargetState {
-                                    format: wgpu::TextureFormat::Rgba16Float,
-                                    blend: Some(wgpu::BlendState::REPLACE),
-                                    write_mask: wgpu::ColorWrites::ALL,
-                                })],
-                                compilation_options: Default::default(),
-                            }),
-                            primitive: wgpu::PrimitiveState::default(),
-                            depth_stencil: None,
-                            multisample: wgpu::MultisampleState::default(),
-                            multiview_mask: None,
-                            cache: None,
-                        })
-                    },
-                    || {
-                        // 2. Instanced Layer Tile Pipeline
-                        let layer_tile_bgl =
-                            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                                label: Some("ink-comp-layer-tile-bgl"),
-                                entries: &[
-                                    dyn_uniform_entry(
-                                        0,
-                                        wgpu::ShaderStages::VERTEX_FRAGMENT,
-                                        std::mem::size_of::<LayerTileUniforms>(),
-                                    ),
-                                    tex_array_entry(1, false),
-                                    tex_array_entry(2, false),
-                                    tex_2d_entry(3, false),
-                                    tex_2d_entry(4, false),
-                                    tex_2d_entry(5, true),
-                                    sampler_entry(6),
-                                    tex_2d_entry(7, false),
-                                    tex_2d_entry(8, false),
-                                ],
-                            });
-                        let layer_tile_normal_wgsl = build_layer_tile_normal_shader_wgsl();
-                        let layer_tile_normal_shader =
-                            device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                                label: Some("ink-comp-layer-tile-normal-shader"),
-                                source: wgpu::ShaderSource::Wgsl(Cow::Owned(layer_tile_normal_wgsl)),
-                            });
-                        let layer_tile_pl =
-                            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                                label: Some("ink-comp-layer-tile-pl"),
-                                bind_group_layouts: &[Some(&layer_tile_bgl)],
-                                immediate_size: 0,
-                            });
-                        let tile_instance_layout = Self::tile_instance_vertex_layout();
-                        let layer_tile_normal =
-                            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                                label: Some("ink-comp-layer-tile-normal-pipeline"),
-                                layout: Some(&layer_tile_pl),
-                                vertex: wgpu::VertexState {
-                                    module: &layer_tile_normal_shader,
-                                    entry_point: Some("vs_main"),
-                                    buffers: &[Some(tile_instance_layout)],
-                                    compilation_options: Default::default(),
-                                },
-                                fragment: Some(wgpu::FragmentState {
-                                    module: &layer_tile_normal_shader,
-                                    entry_point: Some("fs_main"),
-                                    targets: &[Some(wgpu::ColorTargetState {
-                                        format: wgpu::TextureFormat::Rgba16Float,
-                                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                                        write_mask: wgpu::ColorWrites::ALL,
-                                    })],
-                                    compilation_options: Default::default(),
-                                }),
-                                primitive: wgpu::PrimitiveState::default(),
-                                depth_stencil: None,
-                                multisample: wgpu::MultisampleState::default(),
-                                multiview_mask: None,
-                                cache: None,
-                            });
-                        (layer_tile_bgl, layer_tile_normal)
-                    },
-                )
+
+        // 1. Clear Rect (scissored transparent clear)
+        let clear_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ink-comp-clear-shader"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(CLEAR_SURFACE_WGSL)),
+        });
+        let clear_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ink-comp-clear-pl"),
+            bind_group_layouts: &[],
+            immediate_size: 0,
+        });
+        let clear_rect = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ink-comp-clear-pipeline"),
+            layout: Some(&clear_pl),
+            vertex: wgpu::VertexState {
+                module: &clear_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
             },
-            || {
-                rayon::join(
-                    || {
-                        // 3. Fullscreen Blit / Folder / Cache Composite Pipelines
-                        let blit_bgl =
-                            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                                label: Some("ink-comp-blit-bgl"),
-                                entries: &[
-                                    dyn_uniform_entry(
-                                        0,
-                                        wgpu::ShaderStages::FRAGMENT,
-                                        std::mem::size_of::<BlitUniforms>(),
-                                    ),
-                                    tex_2d_entry(1, false),
-                                    tex_2d_entry(2, false),
-                                    tex_2d_entry(3, false),
-                                    tex_2d_entry(4, true),
-                                    sampler_entry(5),
-                                ],
-                            });
-                        let blit_normal_wgsl = build_blit_normal_shader_wgsl();
-                        let blit_normal_shader =
-                            device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                                label: Some("ink-comp-blit-normal-shader"),
-                                source: wgpu::ShaderSource::Wgsl(Cow::Owned(blit_normal_wgsl)),
-                            });
-                        let blit_pl =
-                            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                                label: Some("ink-comp-blit-pl"),
-                                bind_group_layouts: &[Some(&blit_bgl)],
-                                immediate_size: 0,
-                            });
-                        let blit_normal = make_fullscreen_pipeline(
-                            device,
-                            "ink-comp-blit-normal",
-                            &blit_pl,
-                            &blit_normal_shader,
-                            wgpu::TextureFormat::Rgba16Float,
-                            Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                        );
-                        (blit_bgl, blit_normal)
-                    },
-                    || {
-                        // 10. Viewport Presentation Pipeline (swapchain surface)
-                        let present_bgl =
-                            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                                label: Some("ink-comp-present-bgl"),
-                                entries: &[
-                                    dyn_uniform_entry(
-                                        0,
-                                        wgpu::ShaderStages::FRAGMENT,
-                                        std::mem::size_of::<ViewportPresentUniforms>(),
-                                    ),
-                                    tex_2d_entry(1, false),
-                                    tex_2d_entry(2, true),
-                                    sampler_entry(3),
-                                ],
-                            });
-                        let present_shader =
-                            device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                                label: Some("ink-comp-present-shader"),
-                                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(
-                                    VIEWPORT_PRESENT_WGSL,
-                                )),
-                            });
-                        let present_pl =
-                            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                                label: Some("ink-comp-present-pl"),
-                                bind_group_layouts: &[Some(&present_bgl)],
-                                immediate_size: 0,
-                            });
-                        let present_surface = make_fullscreen_pipeline(
-                            device,
-                            "ink-comp-present-surface",
-                            &present_pl,
-                            &present_shader,
-                            surface_format,
-                            None,
-                        );
-                        (present_bgl, present_surface)
-                    },
-                )
-            },
+            fragment: Some(wgpu::FragmentState {
+                module: &clear_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        // 2. Instanced Layer Tile Pipeline
+        let layer_tile_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ink-comp-layer-tile-bgl"),
+            entries: &[
+                dyn_uniform_entry(
+                    0,
+                    wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    std::mem::size_of::<LayerTileUniforms>(),
+                ),
+                tex_array_entry(1, false),
+                tex_array_entry(2, false),
+                tex_2d_entry(3, false),
+                tex_2d_entry(4, false),
+                tex_2d_entry(5, true),
+                sampler_entry(6),
+                tex_2d_entry(7, false),
+                tex_2d_entry(8, false),
+            ],
+        });
+        let layer_tile_normal_wgsl = build_layer_tile_normal_shader_wgsl();
+        let layer_tile_normal_shader =
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("ink-comp-layer-tile-normal-shader"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Owned(layer_tile_normal_wgsl)),
+            });
+        let layer_tile_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ink-comp-layer-tile-pl"),
+            bind_group_layouts: &[Some(&layer_tile_bgl)],
+            immediate_size: 0,
+        });
+        let tile_instance_layout = Self::tile_instance_vertex_layout();
+        let layer_tile_normal =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("ink-comp-layer-tile-normal-pipeline"),
+                layout: Some(&layer_tile_pl),
+                vertex: wgpu::VertexState {
+                    module: &layer_tile_normal_shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[Some(tile_instance_layout)],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &layer_tile_normal_shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba16Float,
+                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+
+        // 3. Fullscreen Blit / Folder / Cache Composite Pipelines
+        let blit_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ink-comp-blit-bgl"),
+            entries: &[
+                dyn_uniform_entry(
+                    0,
+                    wgpu::ShaderStages::FRAGMENT,
+                    std::mem::size_of::<BlitUniforms>(),
+                ),
+                tex_2d_entry(1, false),
+                tex_2d_entry(2, false),
+                tex_2d_entry(3, false),
+                tex_2d_entry(4, true),
+                sampler_entry(5),
+            ],
+        });
+        let blit_normal_wgsl = build_blit_normal_shader_wgsl();
+        let blit_normal_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ink-comp-blit-normal-shader"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Owned(blit_normal_wgsl)),
+        });
+        let blit_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ink-comp-blit-pl"),
+            bind_group_layouts: &[Some(&blit_bgl)],
+            immediate_size: 0,
+        });
+        let blit_normal = make_fullscreen_pipeline(
+            device,
+            "ink-comp-blit-normal",
+            &blit_pl,
+            &blit_normal_shader,
+            wgpu::TextureFormat::Rgba16Float,
+            Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+        );
+
+        // 10. Viewport Presentation Pipeline (swapchain surface)
+        let present_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ink-comp-present-bgl"),
+            entries: &[
+                dyn_uniform_entry(
+                    0,
+                    wgpu::ShaderStages::FRAGMENT,
+                    std::mem::size_of::<ViewportPresentUniforms>(),
+                ),
+                tex_2d_entry(1, true),
+                tex_2d_entry(2, true),
+                sampler_entry(3),
+                sampler_entry(4),
+            ],
+        });
+        let present_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ink-comp-present-shader"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(VIEWPORT_PRESENT_WGSL)),
+        });
+        let present_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ink-comp-present-pl"),
+            bind_group_layouts: &[Some(&present_bgl)],
+            immediate_size: 0,
+        });
+        let present_surface = make_fullscreen_pipeline(
+            device,
+            "ink-comp-present-surface",
+            &present_pl,
+            &present_shader,
+            surface_format,
+            None,
         );
 
         Self {
@@ -2214,11 +2260,45 @@ struct LiveStrokeSession {
     last_predicted_scissor: Option<ScissorRect>,
 }
 
+/// Computes the internal offscreen compositor resolution `(comp_w, comp_h, comp_dpr)` for a
+/// physical swapchain `(out_w, out_h, out_dpr)` and `render_scale` in `[0.5..=1.0]`.
+#[inline]
+fn effective_compositor_dims(
+    out_w: u32,
+    out_h: u32,
+    out_dpr: f32,
+    render_scale: f32,
+) -> (u32, u32, f32, f32) {
+    let out_w = out_w.max(1);
+    let out_h = out_h.max(1);
+    let safe_dpr = if out_dpr.is_finite() && out_dpr > 0.05 {
+        out_dpr
+    } else {
+        1.0
+    };
+    let scale = if render_scale.is_finite() {
+        render_scale.clamp(0.5, 1.0)
+    } else {
+        1.0
+    };
+    if (scale - 1.0).abs() < 0.001 {
+        return (out_w, out_h, safe_dpr, 1.0);
+    }
+    let comp_w = ((out_w as f32 * scale).round() as u32).clamp(1, out_w);
+    let actual_scale = comp_w as f32 / out_w as f32;
+    let comp_h = (((out_h as f32 * actual_scale) - 1e-4).round() as u32).clamp(1, out_h);
+    let comp_dpr = (safe_dpr * actual_scale).max(0.05);
+    (comp_w, comp_h, comp_dpr, scale)
+}
+
 #[derive(Clone, Copy)]
 struct FrameRenderView {
     viewport_w: u32,
     viewport_h: u32,
     dpr: f32,
+    output_w: u32,
+    output_h: u32,
+    output_dpr: f32,
     dimensions: CanvasDimensions,
     color_mode: CanvasColorMode,
     camera: CameraState,
@@ -2240,7 +2320,35 @@ impl FrameRenderView {
         force_lod_zero: bool,
         force_nearest: bool,
     ) -> Self {
+        Self::new_scaled(
+            doc,
+            camera,
+            viewport_w,
+            viewport_h,
+            dpr,
+            viewport_w,
+            viewport_h,
+            dpr,
+            force_lod_zero,
+            force_nearest,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_scaled(
+        doc: &Document,
+        camera: CameraState,
+        viewport_w: u32,
+        viewport_h: u32,
+        dpr: f32,
+        output_w: u32,
+        output_h: u32,
+        output_dpr: f32,
+        force_lod_zero: bool,
+        force_nearest: bool,
+    ) -> Self {
         let safe_dpr = dpr.max(0.05);
+        let safe_out_dpr = output_dpr.max(0.05);
         let frustum = calculate_visible_doc_bounds(
             viewport_w as f32 / safe_dpr,
             viewport_h as f32 / safe_dpr,
@@ -2268,6 +2376,9 @@ impl FrameRenderView {
             viewport_w,
             viewport_h,
             dpr: safe_dpr,
+            output_w: output_w.max(1),
+            output_h: output_h.max(1),
+            output_dpr: safe_out_dpr,
             dimensions: doc.dimensions,
             color_mode: doc.color_mode,
             camera,
@@ -2331,7 +2442,7 @@ impl CanvasTextureGpuCache {
     const MAX_ENTRIES: usize = 6;
 
     fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
-        let fallback = Self::upload_mipmapped(device, queue, 0, 1, 1, &[255, 255, 255, 255]);
+        let fallback = Self::upload_mips_r8(device, queue, 0, &[(1, 1, vec![255u8])]);
         Self {
             fallback,
             entries: HashMap::new(),
@@ -2340,95 +2451,7 @@ impl CanvasTextureGpuCache {
         }
     }
 
-    fn upload_mipmapped(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        id: u64,
-        width: u32,
-        height: u32,
-        rgba8: &[u8],
-    ) -> GpuCanvasTexture {
-        let mip_count = width.max(height).max(1).ilog2() + 1;
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("ink-canvas-surface-tex"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: mip_count,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-
-        let mut cur_w = width;
-        let mut cur_h = height;
-        let mut cur = rgba8.to_vec();
-        let mut total_bytes = 0u64;
-        for mip in 0..mip_count {
-            total_bytes = total_bytes.saturating_add((cur_w as u64) * (cur_h as u64) * 4);
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &texture,
-                    mip_level: mip,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &cur,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(cur_w * 4),
-                    rows_per_image: Some(cur_h),
-                },
-                wgpu::Extent3d {
-                    width: cur_w,
-                    height: cur_h,
-                    depth_or_array_layers: 1,
-                },
-            );
-            if mip + 1 < mip_count {
-                let nw = (cur_w / 2).max(1);
-                let nh = (cur_h / 2).max(1);
-                let mut next = vec![0u8; (nw as usize) * (nh as usize) * 4];
-                for y in 0..nh {
-                    let sy0 = ((y * 2) % cur_h) as usize;
-                    let sy1 = ((y * 2 + 1) % cur_h) as usize;
-                    for x in 0..nw {
-                        let sx0 = ((x * 2) % cur_w) as usize;
-                        let sx1 = ((x * 2 + 1) % cur_w) as usize;
-                        let i00 = (sy0 * cur_w as usize + sx0) * 4;
-                        let i10 = (sy0 * cur_w as usize + sx1) * 4;
-                        let i01 = (sy1 * cur_w as usize + sx0) * 4;
-                        let i11 = (sy1 * cur_w as usize + sx1) * 4;
-                        let dst = (y as usize * nw as usize + x as usize) * 4;
-                        for c in 0..4 {
-                            let sum = u32::from(cur[i00 + c])
-                                + u32::from(cur[i10 + c])
-                                + u32::from(cur[i01 + c])
-                                + u32::from(cur[i11 + c]);
-                            next[dst + c] = ((sum + 2) / 4) as u8;
-                        }
-                    }
-                }
-                cur_w = nw;
-                cur_h = nh;
-                cur = next;
-            }
-        }
-
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        GpuCanvasTexture {
-            id,
-            _texture: texture,
-            view,
-            vram_bytes: total_bytes,
-        }
-    }
-
-    fn upload_mips(
+    fn upload_mips_r8(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         id: u64,
@@ -2437,7 +2460,7 @@ impl CanvasTextureGpuCache {
         let (width, height, _) = mips[0];
         let mip_count = mips.len() as u32;
         let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("ink-canvas-surface-tex"),
+            label: Some("ink-canvas-surface-tex-r8"),
             size: wgpu::Extent3d {
                 width,
                 height,
@@ -2446,13 +2469,13 @@ impl CanvasTextureGpuCache {
             mip_level_count: mip_count,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
+            format: wgpu::TextureFormat::R8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
         let mut total_bytes = 0u64;
         for (mip, (cur_w, cur_h, cur)) in mips.iter().enumerate() {
-            total_bytes = total_bytes.saturating_add((*cur_w as u64) * (*cur_h as u64) * 4);
+            total_bytes = total_bytes.saturating_add((*cur_w as u64) * (*cur_h as u64));
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &texture,
@@ -2463,7 +2486,7 @@ impl CanvasTextureGpuCache {
                 cur,
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(*cur_w * 4),
+                    bytes_per_row: Some(*cur_w),
                     rows_per_image: Some(*cur_h),
                 },
                 wgpu::Extent3d {
@@ -2493,10 +2516,13 @@ impl CanvasTextureGpuCache {
         };
         let strength = cfg.strength.clamp(0.0, 1.0);
         let scale = cfg.scale.clamp(0.25, 4.0);
-        let key = cfg.texture_id.trim();
-        if strength <= 0.0005 || key.is_empty() || key.eq_ignore_ascii_case("none") {
+        let raw_key = cfg.texture_id.trim();
+        if strength <= 0.0005 || raw_key.is_empty() || raw_key.eq_ignore_ascii_case("none") {
             return (self.fallback.id, &self.fallback.view, [0.0, 1.0, 0.0, 0.0]);
         }
+        let Some(key) = canonical_paper_id(raw_key) else {
+            return (self.fallback.id, &self.fallback.view, [0.0, 1.0, 0.0, 0.0]);
+        };
 
         if self.entries.contains_key(key) {
             self.lru_clock = self.lru_clock.wrapping_add(1);
@@ -2506,7 +2532,7 @@ impl CanvasTextureGpuCache {
             return (entry.0.id, &entry.0.view, [strength, scale, 0.0, 0.0]);
         }
 
-        let Some(mips) = cached_builtin_paper_mip_pyramid(key) else {
+        let Some(mips) = cached_builtin_paper_mip_pyramid_r8(key) else {
             return (self.fallback.id, &self.fallback.view, [0.0, 1.0, 0.0, 0.0]);
         };
 
@@ -2527,10 +2553,16 @@ impl CanvasTextureGpuCache {
         self.next_id = self.next_id.wrapping_add(1).max(1);
         self.lru_clock = self.lru_clock.wrapping_add(1);
         let tick = self.lru_clock;
-        let gpu = Self::upload_mips(device, queue, id, &mips);
+        let gpu = Self::upload_mips_r8(device, queue, id, &mips);
         self.entries.insert(key.to_string(), (gpu, tick));
         let entry = self.entries.get(key).unwrap();
         (entry.0.id, &entry.0.view, [strength, scale, 0.0, 0.0])
+    }
+
+    fn clear(&mut self) -> bool {
+        let had = !self.entries.is_empty();
+        self.entries.clear();
+        had
     }
 
     fn allocated_vram_bytes(&self) -> u64 {
@@ -2547,6 +2579,7 @@ impl CanvasTextureGpuCache {
 pub(crate) struct ToneMapGpuCache {
     fallback: (u64, wgpu::TextureView),
     entries: HashMap<String, (u64, wgpu::Texture, wgpu::TextureView, u64)>,
+    evicted_ids: Vec<u64>,
     next_id: u64,
     lru_clock: u64,
 }
@@ -2559,9 +2592,29 @@ impl ToneMapGpuCache {
         Self {
             fallback: (1, view),
             entries: HashMap::new(),
+            evicted_ids: Vec::new(),
             next_id: 2,
             lru_clock: 1,
         }
+    }
+
+    #[inline]
+    fn fallback_id(&self) -> u64 {
+        self.fallback.0
+    }
+
+    /// Drops all cached GPU screentone threshold textures (keeping the 1×1 fallback and
+    /// monotonic `next_id` intact so re-uploads never collide with stale bind groups).
+    /// Returns `true` if at least one cached texture was released.
+    fn clear(&mut self) -> bool {
+        let had_entries = !self.entries.is_empty();
+        self.entries.clear();
+        self.evicted_ids.clear();
+        had_entries
+    }
+
+    fn drain_evicted_ids(&mut self) -> std::vec::Drain<'_, u64> {
+        self.evicted_ids.drain(..)
     }
 
     fn upload(
@@ -2636,7 +2689,9 @@ impl ToneMapGpuCache {
             else {
                 break;
             };
-            self.entries.remove(&oldest);
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.evicted_ids.push(removed.0);
+            }
         }
         let (tex, view) = Self::upload(device, queue, map.width, map.height, &map.data);
         let id = self.next_id;
@@ -2700,34 +2755,128 @@ fn resolve_layer_tone_gpu(
     }
 }
 
+/// Small bounded LRU map for cached `wgpu::BindGroup`s. Keeps hot per-frame entries resident
+/// without thrashing while strictly capping how many `TextureView` `Arc`s can ever be retained.
+struct BoundedLruMap<K, V> {
+    entries: HashMap<K, (V, u64)>,
+    clock: u64,
+    max_entries: usize,
+}
+
+impl<K: Copy + Eq + Hash, V> BoundedLruMap<K, V> {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            clock: 0,
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    fn get_or_insert_with(&mut self, key: K, make: impl FnOnce() -> V) -> &V {
+        self.get_or_insert_with_hit(key, make).0
+    }
+
+    fn get_or_insert_with_hit(&mut self, key: K, make: impl FnOnce() -> V) -> (&V, bool) {
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+        if self.entries.contains_key(&key) {
+            let entry = self.entries.get_mut(&key).expect("key present");
+            entry.1 = tick;
+            return (&entry.0, true);
+        }
+        while self.entries.len() >= self.max_entries {
+            if let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, t))| *t)
+                .map(|(k, _)| *k)
+            {
+                self.entries.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+        self.entries.insert(key, (make(), tick));
+        (&self.entries.get(&key).expect("entry inserted").0, false)
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&K) -> bool) {
+        self.entries.retain(|k, _| keep(k));
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.clock = 0;
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 /// Per-viewport cached `wgpu::BindGroup`s that depend only on `CompositorTargets` views
-/// and fixed `FrameArenas::uniform_buf`. Invalidated automatically on viewport texture reallocation.
-#[derive(Default)]
+/// and fixed `FrameArenas::uniform_buf`. Invalidated automatically on viewport resize/reallocation
+/// and whenever referenced cached textures (`StyledLayerCache`, `DocMaskCache`, `ToneMapGpuCache`)
+/// are evicted or cleared.
 struct ViewportBindGroupCache {
     present_bg: Option<(u64, wgpu::BindGroup)>,
-    /// Cached `live_stroke_merge` bind groups keyed by `(mask_view_id, sel_vp_view_id)`.
-    live_merge_bgs: HashMap<(u64, u64, u64, u64), wgpu::BindGroup>,
+    /// Cached `live_stroke_merge` bind groups keyed by `(mask_view_id, sel_vp_view_id, tone_cell_id, tone_tex_id)`.
+    live_merge_bgs: BoundedLruMap<(u64, u64, u64, u64), wgpu::BindGroup>,
+    last_sel_vp_view_id: u64,
     live_merge_bg_hits: u64,
     live_merge_bg_misses: u64,
     live_dab_bg: Option<wgpu::BindGroup>,
     frame_poly_bg: Option<wgpu::BindGroup>,
-    blit_bgs: HashMap<(SurfaceId, bool, Option<SurfaceId>, u64), wgpu::BindGroup>,
-    blit_view_bgs: HashMap<(u64, bool, Option<SurfaceId>, u64), wgpu::BindGroup>,
-    adjustment_bgs: HashMap<(u64, u64, Option<SurfaceId>), wgpu::BindGroup>,
+    blit_bgs: BoundedLruMap<(SurfaceId, bool, Option<SurfaceId>, u64), wgpu::BindGroup>,
+    blit_view_bgs: BoundedLruMap<(u64, bool, Option<SurfaceId>, u64), wgpu::BindGroup>,
+    adjustment_bgs: BoundedLruMap<(u64, u64, Option<SurfaceId>), wgpu::BindGroup>,
     layer_styles_bgs: HashMap<(SurfaceId, bool, bool, bool), wgpu::BindGroup>,
     sparse_stroke_bg: Option<((u8, u64), wgpu::BindGroup)>,
     sparse_mask_bg: Option<(u64, wgpu::BindGroup)>,
     impasto_proj_bg: Option<((u64, u64), wgpu::BindGroup)>,
     layer_tile_atlas_id: u64,
-    layer_tile_bgs: HashMap<(bool, Option<SurfaceId>, u64, u64, u64), wgpu::BindGroup>,
+    layer_tile_bgs: BoundedLruMap<(bool, Option<SurfaceId>, u64, u64, u64), wgpu::BindGroup>,
     blur_bgs: HashMap<SurfaceId, wgpu::BindGroup>,
     impasto_light_bgs: HashMap<SurfaceId, wgpu::BindGroup>,
 }
 
+impl Default for ViewportBindGroupCache {
+    fn default() -> Self {
+        Self {
+            present_bg: None,
+            live_merge_bgs: BoundedLruMap::new(Self::MAX_LIVE_MERGE_BGS),
+            last_sel_vp_view_id: 0,
+            live_merge_bg_hits: 0,
+            live_merge_bg_misses: 0,
+            live_dab_bg: None,
+            frame_poly_bg: None,
+            blit_bgs: BoundedLruMap::new(Self::MAX_BLIT_BGS),
+            blit_view_bgs: BoundedLruMap::new(Self::MAX_BLIT_VIEW_BGS),
+            adjustment_bgs: BoundedLruMap::new(Self::MAX_ADJUSTMENT_BGS),
+            layer_styles_bgs: HashMap::new(),
+            sparse_stroke_bg: None,
+            sparse_mask_bg: None,
+            impasto_proj_bg: None,
+            layer_tile_atlas_id: 0,
+            layer_tile_bgs: BoundedLruMap::new(Self::MAX_LAYER_TILE_BGS),
+            blur_bgs: HashMap::new(),
+            impasto_light_bgs: HashMap::new(),
+        }
+    }
+}
+
 impl ViewportBindGroupCache {
+    const MAX_LIVE_MERGE_BGS: usize = 16;
+    const MAX_BLIT_BGS: usize = 64;
+    const MAX_BLIT_VIEW_BGS: usize = 64;
+    const MAX_ADJUSTMENT_BGS: usize = 64;
+    const MAX_LAYER_TILE_BGS: usize = 128;
+
     fn clear(&mut self) {
         self.present_bg = None;
         self.live_merge_bgs.clear();
+        self.last_sel_vp_view_id = 0;
         self.live_dab_bg = None;
         self.frame_poly_bg = None;
         self.blit_bgs.clear();
@@ -2742,6 +2891,58 @@ impl ViewportBindGroupCache {
         self.blur_bgs.clear();
         self.impasto_light_bgs.clear();
     }
+
+    fn invalidate_styled_view_id(&mut self, view_id: u64) {
+        if view_id == 0 {
+            return;
+        }
+        self.blit_view_bgs.retain(|k| k.0 != view_id);
+    }
+
+    fn invalidate_lut_view_id(&mut self, lut_view_id: u64) {
+        if lut_view_id == 0 {
+            return;
+        }
+        self.adjustment_bgs.retain(|k| k.0 != lut_view_id);
+    }
+
+    fn invalidate_doc_mask_view_id(&mut self, view_id: u64) {
+        if view_id == 0 {
+            return;
+        }
+        self.blit_bgs.retain(|k| k.3 != view_id);
+        self.blit_view_bgs.retain(|k| k.3 != view_id);
+        self.adjustment_bgs.retain(|k| k.1 != view_id);
+        self.layer_tile_bgs.retain(|k| k.2 != view_id);
+        self.live_merge_bgs.retain(|k| k.0 != view_id);
+    }
+
+    fn invalidate_tone_map_id(&mut self, tone_id: u64) {
+        if tone_id == 0 {
+            return;
+        }
+        self.layer_tile_bgs
+            .retain(|k| k.3 != tone_id && k.4 != tone_id);
+        self.live_merge_bgs
+            .retain(|k| k.2 != tone_id && k.3 != tone_id);
+    }
+
+    fn invalidate_non_fallback_tone_maps(&mut self, fallback_id: u64) {
+        self.layer_tile_bgs
+            .retain(|k| k.3 == fallback_id && k.4 == fallback_id);
+        self.live_merge_bgs
+            .retain(|k| k.2 == fallback_id && k.3 == fallback_id);
+    }
+
+    fn sync_selection_vp_view_id(&mut self, current_sel_view_id: u64) {
+        if self.last_sel_vp_view_id != current_sel_view_id {
+            let prev = self.last_sel_vp_view_id;
+            if prev != 0 {
+                self.live_merge_bgs.retain(|k| k.1 != prev);
+            }
+            self.last_sel_vp_view_id = current_sel_view_id;
+        }
+    }
 }
 
 /// Complete native `wgpu` + WGSL Layer Compositor.
@@ -2750,9 +2951,6 @@ pub struct WgpuCompositor {
     arenas: FrameArenas,
     targets: CompositorTargets,
     bg_cache: ViewportBindGroupCache,
-    export_targets: Option<CompositorTargets>,
-    export_readback_rgba8: Option<SurfaceRgba8>,
-    export_readback_staging: Option<(wgpu::Buffer, u64)>,
 
     lut_cache: AdjustmentLutCache,
     doc_mask_cache: DocMaskCache,
@@ -2763,6 +2961,8 @@ pub struct WgpuCompositor {
     stack_tracker: LayerStackCacheTracker,
 
     live_stroke: LiveStrokeSession,
+    last_rendered_doc_id: Option<String>,
+    last_render_scale: f32,
     camera_navigating: bool,
     last_camera_sig: Option<u64>,
     last_final_scene_sig: Option<u64>,
@@ -2795,9 +2995,6 @@ impl WgpuCompositor {
             arenas,
             targets,
             bg_cache: ViewportBindGroupCache::default(),
-            export_targets: None,
-            export_readback_rgba8: None,
-            export_readback_staging: None,
             lut_cache: AdjustmentLutCache::new(),
             doc_mask_cache: DocMaskCache::new(),
             export_doc_mask_cache: DocMaskCache::new(),
@@ -2806,6 +3003,8 @@ impl WgpuCompositor {
             tone_map_cache: ToneMapGpuCache::new(device, queue),
             stack_tracker: LayerStackCacheTracker::new(),
             live_stroke: LiveStrokeSession::default(),
+            last_rendered_doc_id: None,
+            last_render_scale: 1.0,
             camera_navigating: false,
             last_camera_sig: None,
             last_final_scene_sig: None,
@@ -2819,29 +3018,125 @@ impl WgpuCompositor {
 
     pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
         let (logical_changed, reallocated) = self.targets.ensure_size_detailed(device, width, height);
-        if reallocated {
-            self.bg_cache.clear();
-        }
         if logical_changed || reallocated {
+            // Clear bind groups and viewport-sized caches on ANY logical resize (even within slack)
+            // because `styled_cache` & `doc_mask_cache` depend on exact viewport dimensions; stale
+            // BindGroups would otherwise retain dropped ID3D12Resources!
+            self.bg_cache.clear();
             self.stack_tracker.invalidate_all();
             self.styled_cache.clear();
+            self.doc_mask_cache.clear();
             self.live_stroke.active_key = None;
+            self.live_stroke.has_live_dabs = false;
+            self.live_stroke.last_predicted_scissor = None;
             self.last_final_scene_sig = None;
         }
     }
 
-    /// Shrinks oversized slack-allocated viewport targets and trims unused nested stacks when idle.
+    /// Shrinks oversized slack-allocated viewport targets & staging arenas, trims unused
+    /// nested/transient stacks (live-stroke, layer-styles, impasto), and clears idle GPU caches
+    /// (`styled_cache`, `doc_mask_cache`, `canvas_tex_cache`, `tone_map_cache`, and matching `bg_cache`).
     pub fn trim_on_idle(&mut self, device: &wgpu::Device) {
         let trimmed_size = self.targets.trim_to_logical_size(device);
-        let trimmed_stacks = self.targets.trim_unused_stacks(0, 0, 0, false, false, false);
-        if trimmed_size || trimmed_stacks {
+        let trimmed_stacks = self.targets.trim_unused_stacks(0, 0, 0, true, true, true);
+        let shrank_uniform_arena = self.arenas.shrink_to_baseline_if_oversized(device);
+        let evicted_styled = self.styled_cache.clear_tracked();
+        let evicted_masks = self.doc_mask_cache.clear_tracked();
+        let cleared_canvas_tex = self.canvas_tex_cache.clear();
+        let cleared_tone_maps = self.tone_map_cache.clear();
+
+        if trimmed_size || trimmed_stacks || shrank_uniform_arena {
             self.bg_cache.clear();
+            self.live_stroke.active_key = None;
+            self.live_stroke.has_live_dabs = false;
+            self.live_stroke.last_predicted_scissor = None;
             if trimmed_size {
                 self.stack_tracker.invalidate_all();
-                self.styled_cache.clear();
-                self.live_stroke.active_key = None;
                 self.last_final_scene_sig = None;
             }
+        } else {
+            for view_id in evicted_styled {
+                self.bg_cache.invalidate_styled_view_id(view_id);
+            }
+            for view_id in evicted_masks {
+                self.bg_cache.invalidate_doc_mask_view_id(view_id);
+            }
+            if cleared_canvas_tex {
+                self.bg_cache.present_bg = None;
+            }
+            if cleared_tone_maps {
+                self.bg_cache
+                    .invalidate_non_fallback_tone_maps(self.tone_map_cache.fallback_id());
+            }
+        }
+    }
+
+    /// Drops cached live-stroke & impasto projection `BindGroup`s so freed stroke/impasto pool
+    /// textures are not retained in VRAM via `TextureView` `Arc`s after pen-up / pool shrink.
+    pub fn invalidate_live_stroke_bind_groups(&mut self) {
+        self.bg_cache.sparse_stroke_bg = None;
+        self.bg_cache.sparse_mask_bg = None;
+        self.bg_cache.impasto_proj_bg = None;
+    }
+
+    /// Drops cached live-merge `BindGroup`s referencing viewport selection mask views so freed
+    /// `GpuSelectionOverlay` textures release VRAM immediately when selection is cleared.
+    pub fn invalidate_selection_bind_groups(&mut self) {
+        self.bg_cache.live_merge_bgs.clear();
+        self.bg_cache.last_sel_vp_view_id = 0;
+    }
+
+    /// Releases every optional compositor target/cache when no document is open (e.g. Home screen).
+    pub fn release_all_optional_surfaces(&mut self) {
+        self.targets.release_all_optional_surfaces();
+        self.styled_cache.clear();
+        self.doc_mask_cache.clear();
+        self.export_doc_mask_cache.clear();
+        self.canvas_tex_cache.clear();
+        self.tone_map_cache.clear();
+        self.lut_cache.clear();
+        self.arenas.lod_summary_cache.clear();
+        self.bg_cache.clear();
+        self.stack_tracker.invalidate_all();
+        self.live_stroke.active_key = None;
+        self.live_stroke.has_live_dabs = false;
+        self.live_stroke.last_predicted_scissor = None;
+        self.last_final_scene_sig = None;
+        self.last_rendered_doc_id = None;
+    }
+
+    /// Frees all compositor GPU caches owned by `doc_id` (viewport layer masks, styled-layer
+    /// surfaces, and bind groups referencing them). If `doc_id` was the last rendered viewport
+    /// document, also releases all optional compositor targets/stacks so closing a tab returns
+    /// its VRAM immediately.
+    pub fn invalidate_document(&mut self, doc_id: &str) {
+        let evicted_masks = self.doc_mask_cache.invalidate_document_tracked(doc_id);
+        self.export_doc_mask_cache.invalidate_document(doc_id);
+        let evicted_styled = self.styled_cache.invalidate_document_tracked(doc_id);
+        for view_id in evicted_masks {
+            self.bg_cache.invalidate_doc_mask_view_id(view_id);
+        }
+        for view_id in evicted_styled {
+            self.bg_cache.invalidate_styled_view_id(view_id);
+        }
+        if self
+            .live_stroke
+            .active_key
+            .as_ref()
+            .is_some_and(|(d, ..)| d == doc_id)
+        {
+            self.clear_live_stroke();
+        }
+        if self.last_rendered_doc_id.as_deref() == Some(doc_id) {
+            self.last_rendered_doc_id = None;
+            self.stack_tracker.invalidate_all();
+            self.last_final_scene_sig = None;
+            self.clear_live_stroke();
+            self.lut_cache.clear();
+            self.arenas.lod_summary_cache.clear();
+            self.targets.release_all_optional_surfaces();
+            self.tone_map_cache.clear();
+            self.bg_cache.clear();
         }
     }
 
@@ -2854,17 +3149,12 @@ impl WgpuCompositor {
     pub fn total_compositor_vram_bytes(&self) -> u64 {
         self.targets
             .allocated_vram_bytes()
+            .saturating_add(self.arenas.allocated_vram_bytes())
             .saturating_add(self.styled_cache.allocated_vram_bytes())
             .saturating_add(self.doc_mask_cache.allocated_vram_bytes())
             .saturating_add(self.export_doc_mask_cache.allocated_vram_bytes())
             .saturating_add(self.canvas_tex_cache.allocated_vram_bytes())
             .saturating_add(self.tone_map_cache.allocated_vram_bytes())
-            .saturating_add(
-                self.export_targets
-                    .as_ref()
-                    .map(|t| t.allocated_vram_bytes())
-                    .unwrap_or(0),
-            )
     }
 
     pub fn live_merge_bg_cache_stats(&self) -> (u64, u64) {
@@ -2879,10 +3169,11 @@ impl WgpuCompositor {
         self.targets.allocated_surface_count()
     }
 
+    /// Export/flatten render targets are allocated per call (`local_export_targets` /
+    /// `CompositorTargets::new_exact`) and dropped before returning, so the compositor never
+    /// retains export VRAM between calls; only the export mask cache can outlive a call.
     pub fn has_export_targets(&self) -> bool {
-        self.export_targets.is_some()
-            || self.export_readback_rgba8.is_some()
-            || self.export_readback_staging.is_some()
+        self.export_doc_mask_cache.allocated_vram_bytes() > 0
     }
 
     pub fn invalidate_all_caches(&mut self) {
@@ -2892,8 +3183,11 @@ impl WgpuCompositor {
         self.styled_cache.clear();
         self.doc_mask_cache.clear();
         self.export_doc_mask_cache.clear();
+        self.canvas_tex_cache.clear();
         self.lut_cache.clear();
         self.live_stroke.active_key = None;
+        self.live_stroke.has_live_dabs = false;
+        self.live_stroke.last_predicted_scissor = None;
         self.last_final_scene_sig = None;
     }
 
@@ -3125,9 +3419,23 @@ impl WgpuCompositor {
         in_stack_overlays: InStackOverlays<'_>,
         output_view: &wgpu::TextureView,
     ) {
-        let vp_w = viewport_w.max(1);
-        let vp_h = viewport_h.max(1);
+        let out_w = viewport_w.max(1);
+        let out_h = viewport_h.max(1);
+        let out_dpr = if dpr.is_finite() && dpr > 0.05 { dpr } else { 1.0 };
+        let (vp_w, vp_h, comp_dpr, clamped_scale) =
+            effective_compositor_dims(out_w, out_h, out_dpr, display.render_scale);
+        let scale_reduced = clamped_scale + 0.001 < self.last_render_scale;
+        self.last_render_scale = clamped_scale;
         self.resize(device, vp_w, vp_h);
+        if scale_reduced && self.targets.trim_to_logical_size_with_margin(device, 0) {
+            self.bg_cache.clear();
+            self.stack_tracker.invalidate_all();
+            self.last_final_scene_sig = None;
+            self.clear_live_stroke();
+        }
+        if self.last_rendered_doc_id.as_deref() != Some(doc.id.as_str()) {
+            self.last_rendered_doc_id = Some(doc.id.clone());
+        }
         tile_pool.begin_frame();
         tile_pool.unpin_all_pinned();
         self.styled_cache.begin_frame();
@@ -3143,7 +3451,18 @@ impl WgpuCompositor {
             .as_ref()
             .is_some_and(|r| r.has_active_drafts());
         let mut in_stack_state = InStackOverlayState::new(in_stack_overlays);
-        let view = FrameRenderView::new(doc, *camera, vp_w, vp_h, dpr, liquify_active, false);
+        let view = FrameRenderView::new_scaled(
+            doc,
+            *camera,
+            vp_w,
+            vp_h,
+            comp_dpr,
+            out_w,
+            out_h,
+            out_dpr,
+            liquify_active,
+            false,
+        );
         let full_scissor = ScissorRect::full(vp_w, vp_h);
 
         let gpu_overlay_active = gpu_stroke_overlay
@@ -4322,9 +4641,15 @@ impl WgpuCompositor {
 
         // Prune deleted layer caches cleanly (fast-path returns early above!)
         let valid_ids: HashSet<&str> = doc.layers.iter().map(|l| l.meta.id.as_str()).collect();
-        self.lut_cache.retain_layers(&valid_ids);
-        self.doc_mask_cache.retain_layers(&doc.id, &valid_ids);
-        self.styled_cache.retain_layers(&valid_ids);
+        for evicted_lut_id in self.lut_cache.retain_layers_tracked(&valid_ids) {
+            self.bg_cache.invalidate_lut_view_id(evicted_lut_id);
+        }
+        for evicted_id in self.doc_mask_cache.retain_layers_tracked(&doc.id, &valid_ids) {
+            self.bg_cache.invalidate_doc_mask_view_id(evicted_id);
+        }
+        for evicted_id in self.styled_cache.retain_layers_tracked(&doc.id, &valid_ids) {
+            self.bg_cache.invalidate_styled_view_id(evicted_id);
+        }
     }
 
     // ========================================================================
@@ -4675,10 +5000,10 @@ impl WgpuCompositor {
         }
 
         // Release any temporary export caches immediately so export VRAM never leaks
-        self.export_targets = None;
-        self.export_readback_rgba8 = None;
-        self.export_readback_staging = None;
         self.export_doc_mask_cache.clear();
+        for evicted_id in self.tone_map_cache.drain_evicted_ids() {
+            self.bg_cache.invalidate_tone_map_id(evicted_id);
+        }
         drop(local_export_targets);
         drop(local_readback_surf);
         drop(local_readback_staging);
@@ -4867,6 +5192,9 @@ impl WgpuCompositor {
             0,
         )?;
         self.export_doc_mask_cache.clear();
+        for evicted_id in self.tone_map_cache.drain_evicted_ids() {
+            self.bg_cache.invalidate_tone_map_id(evicted_id);
+        }
         Ok((out_w, out_h, out_rgba))
     }
 }
@@ -5032,7 +5360,13 @@ fn ensure_gpu_viewport_mask_projected(
         }
     }
 
-    let target_view = doc_mask_cache.prepare_render_target(device, &doc.id, &layer.meta.id, sig);
+    let (target_view, evicted_mask_view_ids) =
+        doc_mask_cache.prepare_render_target_tracked(device, &doc.id, &layer.meta.id, sig);
+    if let Some(cache) = bg_cache.as_deref_mut() {
+        for evicted_id in evicted_mask_view_ids {
+            cache.invalidate_doc_mask_view_id(evicted_id);
+        }
+    }
     let clear_val = layer.grid.mask_default_value as f64 / 255.0;
 
     if insts.is_empty() {
@@ -5300,6 +5634,24 @@ fn prepare_layer_gpu_resources(
     let max_ty = (view.frustum.max_y - 1).div_euclid(span);
 
     if view.lod == 0 {
+        let mut visible_count = 0u32;
+        for (&coord, _) in &layer.grid.tiles {
+            if coord.tx >= min_tx
+                && coord.tx <= max_tx
+                && coord.ty >= min_ty
+                && coord.ty <= max_ty
+                && view.is_tile_visible(coord.tx, coord.ty, span, 0)
+            {
+                visible_count = visible_count.saturating_add(1);
+            }
+        }
+        if visible_count > 0 {
+            let needed = tile_pool
+                .stats()
+                .slots_used
+                .saturating_add(visible_count);
+            tile_pool.reserve_color_capacity(device, queue, needed);
+        }
         for (&coord, tile) in &layer.grid.tiles {
             if coord.tx < min_tx
                 || coord.tx > max_tx
@@ -6456,8 +6808,7 @@ fn render_adjustment_layer(
     let bg: &wgpu::BindGroup = if let Some(cache) = ctx.bg_cache.as_deref_mut() {
         cache
             .adjustment_bgs
-            .entry((lut_view_id, mask_view_id, outer_clip))
-            .or_insert_with(make_bg)
+            .get_or_insert_with((lut_view_id, mask_view_id, outer_clip), make_bg)
     } else {
         owned_bg = make_bg();
         &owned_bg
@@ -6514,6 +6865,7 @@ fn render_styled_layer(
     if ctx.allow_style_cache && !is_live && is_full {
         let style_sig = compute_styled_layer_sig(layer, ctx.view);
         if let Some((cached, cached_view_id)) = ctx.styled_cache.get_hit(
+            &ctx.doc.id,
             &layer.meta.id,
             style_sig,
             ctx.view.viewport_w,
@@ -6561,13 +6913,19 @@ fn render_styled_layer(
         );
         run_style_prepasses(ctx, encoder, SurfaceId::StyleSrc, styles, scissor);
 
-        let (slot_surf, slot_view_id) = ctx.styled_cache.allocate_slot(
+        let (slot_surf, slot_view_id, evicted_view_ids) = ctx.styled_cache.allocate_slot_tracked(
             ctx.device,
+            &ctx.doc.id,
             &layer.meta.id,
             style_sig,
             ctx.view.viewport_w,
             ctx.view.viewport_h,
         );
+        if let Some(cache) = ctx.bg_cache.as_deref_mut() {
+            for evicted_id in evicted_view_ids {
+                cache.invalidate_styled_view_id(evicted_id);
+            }
+        }
         run_layer_styles_composite(
             ctx.device,
             ctx.queue,
@@ -7705,6 +8063,11 @@ fn render_raster_layer_tiles_direct(
 
     let tone_enabled = layer.meta.tone_enabled.unwrap_or(false);
     let tone_gpu = resolve_layer_tone_gpu(ctx.tone_maps, ctx.device, ctx.queue, &layer.meta);
+    if let Some(cache) = ctx.bg_cache.as_deref_mut() {
+        for evicted_id in ctx.tone_maps.drain_evicted_ids() {
+            cache.invalidate_tone_map_id(evicted_id);
+        }
+    }
     let tone_shape = tone_gpu.analytic_code;
     let tone_density_type = match layer.meta.tone_density_type.unwrap_or(ToneDensityType::Image) {
         ToneDensityType::Specified => 0u32,
@@ -8508,13 +8871,9 @@ fn draw_layer_tile_instances_with_atlas(
                 cache.layer_tile_bgs.clear();
                 cache.layer_tile_atlas_id = atlas_id;
             }
-            if cache.layer_tile_bgs.len() > 256 {
-                cache.layer_tile_bgs.clear();
-            }
             cache
                 .layer_tile_bgs
-                .entry((nb, oc, mid, tone_views.ids.0, tone_views.ids.1))
-                .or_insert_with(make_bg)
+                .get_or_insert_with((nb, oc, mid, tone_views.ids.0, tone_views.ids.1), make_bg)
         } else {
             owned_bg = make_bg();
             &owned_bg
@@ -9075,13 +9434,11 @@ fn blit_view_onto_inner(
         if let Some(src_id) = src_surface_id {
             cache
                 .blit_bgs
-                .entry((src_id, needs_backdrop, outer_clip, mask_view_id))
-                .or_insert_with(make_bg)
+                .get_or_insert_with((src_id, needs_backdrop, outer_clip, mask_view_id), make_bg)
         } else if let Some(vid) = src_view_id {
             cache
                 .blit_view_bgs
-                .entry((vid, needs_backdrop, outer_clip, mask_view_id))
-                .or_insert_with(make_bg)
+                .get_or_insert_with((vid, needs_backdrop, outer_clip, mask_view_id), make_bg)
         } else {
             owned_bg = make_bg();
             &owned_bg
@@ -9557,7 +9914,11 @@ fn merge_live_stroke_layer(
             sub_rgb[0],
             sub_rgb[1],
             sub_rgb[2],
-            if selection_vp_mask.is_some() { 1.0 } else { 0.0 },
+            if selection_vp_mask.is_some() {
+                (view.output_dpr / view.dpr).max(1.0)
+            } else {
+                0.0
+            },
         ],
         brush_params: [
             merge.bg_color[0],
@@ -9625,21 +9986,19 @@ fn merge_live_stroke_layer(
 
     let owned_bg;
     let bg: &wgpu::BindGroup = if let Some(cache) = bg_cache {
+        for evicted_id in tone_maps.drain_evicted_ids() {
+            cache.invalidate_tone_map_id(evicted_id);
+        }
+        cache.sync_selection_vp_view_id(sel_cache_id);
         if can_cache {
             let cache_key = (mask_view_id, sel_cache_id, tone_gpu.cell.0, tone_gpu.tex.0);
-            if cache.live_merge_bgs.contains_key(&cache_key) {
+            let (bg, was_hit) = cache.live_merge_bgs.get_or_insert_with_hit(cache_key, make_bg);
+            if was_hit {
                 cache.live_merge_bg_hits = cache.live_merge_bg_hits.saturating_add(1);
             } else {
                 cache.live_merge_bg_misses = cache.live_merge_bg_misses.saturating_add(1);
-                if cache.live_merge_bgs.len() >= 16 {
-                    cache.live_merge_bgs.clear();
-                }
-                cache.live_merge_bgs.insert(cache_key, make_bg());
             }
-            cache
-                .live_merge_bgs
-                .get(&cache_key)
-                .expect("live_merge_bg cached")
+            bg
         } else {
             cache.live_merge_bg_misses = cache.live_merge_bg_misses.saturating_add(1);
             owned_bg = make_bg();
@@ -10050,14 +10409,15 @@ fn present_scene_to_view(
     canvas_tex_params: [f32; 4],
 ) {
     let gw_rgb = hex_to_rgb_f32(&soft_proof.gamut_warning_color, [0.5, 0.5, 0.5]);
+    let scene_scale = (view.dpr / view.output_dpr).clamp(0.25, 1.0);
     let uniforms = ViewportPresentUniforms {
-        viewport_size_phys: [view.viewport_w as f32, view.viewport_h as f32],
+        viewport_size_phys: [view.output_w as f32, view.output_h as f32],
         doc_size: [view.dimensions.width as f32, view.dimensions.height as f32],
         pan_css: [view.camera.pan_x, view.camera.pan_y],
         zoom: view.camera.zoom,
         rotation_rad: view.rot_rad,
         flip: view.flip,
-        dpr: view.dpr,
+        dpr: view.output_dpr,
         _pad0: 0.0,
         matte_color,
         gamut_warning_color: [gw_rgb[0], gw_rgb[1], gw_rgb[2], 1.0],
@@ -10074,6 +10434,12 @@ fn present_scene_to_view(
             u32::from(transparent_bg),
         ],
         canvas_tex_params,
+        scene_info: [
+            targets.width as f32,
+            targets.height as f32,
+            scene_scale,
+            0.0,
+        ],
     };
     let u_off = arenas.push_uniform(device, queue, encoder, &uniforms);
 
@@ -10101,6 +10467,10 @@ fn present_scene_to_view(
                 wgpu::BindGroupEntry {
                     binding: 3,
                     resource: wgpu::BindingResource::Sampler(&pipelines.repeat_linear_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(&pipelines.linear_sampler),
                 },
             ],
         })
@@ -10214,4 +10584,229 @@ fn map_and_copy_rgba8_rows(
     drop(mapped);
     staging.unmap();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::document::{CanvasColorMode, CanvasDimensions, Document, LayerNodeMeta, ToneDotShape};
+    use crate::gpu::GpuRenderer;
+    use crate::tiles::RectI32;
+    use crate::types::{CameraState, CursorConfig, SurfaceTarget, ViewportRect};
+
+    #[test]
+    fn bounded_lru_map_evicts_oldest_and_supports_retain() {
+        let mut map: BoundedLruMap<u64, &'static str> = BoundedLruMap::new(3);
+        let (v1, hit1) = map.get_or_insert_with_hit(1, || "one");
+        assert_eq!((*v1, hit1), ("one", false));
+        let (_, hit2) = map.get_or_insert_with_hit(2, || "two");
+        assert!(!hit2);
+        let (_, hit3) = map.get_or_insert_with_hit(3, || "three");
+        assert!(!hit3);
+        assert_eq!(map.len(), 3);
+
+        // Promote key 1 so key 2 becomes LRU.
+        let (v1_again, hit1_again) = map.get_or_insert_with_hit(1, || "unused");
+        assert_eq!((*v1_again, hit1_again), ("one", true));
+
+        // Insert key 4 -> evicts key 2, keeping keys 1, 3, 4.
+        let (_, hit4) = map.get_or_insert_with_hit(4, || "four");
+        assert!(!hit4);
+        assert_eq!(map.len(), 3);
+        assert!(!map.entries.contains_key(&2));
+        assert!(map.entries.contains_key(&1));
+        assert!(map.entries.contains_key(&3));
+        assert!(map.entries.contains_key(&4));
+
+        map.retain(|k| *k != 3);
+        assert_eq!(map.len(), 2);
+        assert!(!map.entries.contains_key(&3));
+
+        map.clear();
+        assert_eq!(map.len(), 0);
+    }
+
+    #[test]
+    fn phase1_resize_idle_trim_and_invalidate_document_reallocate_safely() {
+        let _dx12_guard = crate::lock_dx12_test();
+        let Ok(mut renderer) = GpuRenderer::new_with_vram(
+            SurfaceTarget::Headless {
+                width: 320,
+                height: 320,
+            },
+            320,
+            320,
+            64 * 1024 * 1024,
+        ) else {
+            return;
+        };
+
+        let make_rich_doc = |id: &str| {
+            let mut doc = Document::new_blank(
+                id,
+                id,
+                CanvasDimensions {
+                    width: 256,
+                    height: 256,
+                    dpi: 300,
+                },
+                CanvasColorMode::Color,
+                "#ffffff",
+                60.0,
+                8,
+            );
+            // Styled + masked + screentone layer to populate styled_cache, doc_mask_cache,
+            // tone_map_cache, style_* surfaces, and bg_cache entries.
+            let mut meta = LayerNodeMeta::new_raster("styled-layer", "Styled");
+            meta.styles = Some(serde_json::json!({
+                "stroke": { "enabled": true, "size": 4, "position": "outside", "color": "#ff0000", "opacity": 1.0 },
+                "dropShadow": { "enabled": true, "blur": 6, "offsetX": 3, "offsetY": 3, "color": "#000000", "opacity": 0.5 }
+            }));
+            meta.has_mask = true;
+            meta.mask_enabled = Some(true);
+            meta.tone_enabled = Some(true);
+            meta.tone_dot_shape = Some(ToneDotShape::Heart);
+            doc.add_layer(meta, Some(0), true, false);
+            if let Some(layer) = doc.layers.iter_mut().find(|l| l.meta.id == "styled-layer") {
+                let mut rgba = vec![0u8; 64 * 64 * 4];
+                for px in rgba.chunks_exact_mut(4) {
+                    px.copy_from_slice(&[200, 100, 60, 255]);
+                }
+                let _ = layer
+                    .grid
+                    .write_rgba8_rect(&rgba, RectI32::new(64, 64, 64, 64), 128, None);
+                layer.grid.mask_default_value = 255;
+                let mask_bytes = vec![180u8; 32 * 32];
+                let _ = layer
+                    .grid
+                    .write_mask8_rect(&mask_bytes, RectI32::new(64, 64, 32, 32), None);
+            }
+            doc
+        };
+
+        let doc_a = make_rich_doc("doc-phase1-a");
+        let doc_b = make_rich_doc("doc-phase1-b");
+        let display = CompositorDisplayConfig::default();
+        let cam = CameraState {
+            pan_x: 160.0,
+            pan_y: 160.0,
+            zoom: 0.4, // LOD > 0 ensures doc_mask_cache projection runs
+            ..CameraState::default()
+        };
+        let vp = ViewportRect {
+            x_px: 0,
+            y_px: 0,
+            width_px: 320,
+            height_px: 320,
+            dpr: 1.0,
+        };
+        let dab = DabInstance {
+            center_doc: [128.0, 128.0],
+            radius_doc: 12.0,
+            hardness: 0.8,
+            color_rgba: [0.1, 0.2, 0.9, 1.0],
+        };
+        let cursor = CursorConfig::default();
+
+        // 1. Render doc_a (normal + live stroke) to populate styled/mask/tone/live/style targets.
+        let _ = renderer.render_document_frame(
+            &doc_a, None, &display, &vp, &cam, &[], false, false, &cursor, None, false,
+        );
+        let _ = renderer.render_document_frame(
+            &doc_a, None, &display, &vp, &cam, &[dab], false, true, &cursor, None, true,
+        );
+        assert!(renderer.compositor().styled_cache.allocated_vram_bytes() > 0);
+        assert!(renderer.compositor().tone_map_cache.allocated_vram_bytes() > 0);
+        assert!(renderer.compositor().doc_mask_cache.allocated_vram_bytes() > 0);
+        assert!(renderer.compositor().bg_cache.blit_view_bgs.len() > 0);
+
+        // 2. Logical resize within 128px slack (320 -> 300): reallocated == false, YET bg_cache
+        //    and styled_cache MUST be cleared so evicted styled/mask textures are never retained!
+        let dev = renderer.device().clone();
+        renderer.compositor_mut().resize(&dev, 300, 300);
+        assert_eq!(renderer.compositor().styled_cache.allocated_vram_bytes(), 0);
+        assert_eq!(renderer.compositor().bg_cache.blit_view_bgs.len(), 0);
+        assert_eq!(renderer.compositor().bg_cache.blit_bgs.len(), 0);
+        assert_eq!(renderer.compositor().bg_cache.layer_tile_bgs.len(), 0);
+
+        // 3. Re-render doc_a at 320x320, then invoke `trim_on_idle`: must release live-stroke,
+        //    layer-style, impasto, nested stacks, styled_cache, and tone_map_cache!
+        let _ = renderer.render_document_frame(
+            &doc_a, None, &display, &vp, &cam, &[], false, false, &cursor, None, false,
+        );
+        let _ = renderer.render_document_frame(
+            &doc_a, None, &display, &vp, &cam, &[dab], false, true, &cursor, None, true,
+        );
+        renderer.compositor_mut().trim_on_idle(&dev);
+        assert_eq!(renderer.compositor().styled_cache.allocated_vram_bytes(), 0);
+        assert_eq!(renderer.compositor().tone_map_cache.allocated_vram_bytes(), 0);
+        assert!(renderer.compositor().targets.live_stroke_surface.is_none());
+        assert!(renderer.compositor().targets.active_layer_base_surface.is_none());
+        assert!(renderer.compositor().targets.active_unit_surface.is_none());
+        assert!(renderer.compositor().targets.style_src.is_none());
+        assert!(renderer.compositor().targets.style_composite_out.is_none());
+        assert!(renderer.compositor().targets.impasto_height.is_none());
+
+        // Subsequent normal + live-stroke render after idle trim MUST lazily reallocate cleanly!
+        let _ = renderer.render_document_frame(
+            &doc_a, None, &display, &vp, &cam, &[], false, false, &cursor, None, false,
+        );
+        let _ = renderer.render_document_frame(
+            &doc_a, None, &display, &vp, &cam, &[dab], false, true, &cursor, None, true,
+        );
+
+        // 4. Render doc_b, then invalidate background doc_a (doc_b stays cached), then invalidate
+        //    active doc_b (frees all optional targets & caches -> back to 1 surface!).
+        let _ = renderer.render_document_frame(
+            &doc_b, None, &display, &vp, &cam, &[], false, false, &cursor, None, false,
+        );
+        renderer.compositor_mut().invalidate_document(&doc_a.id);
+        assert!(renderer
+            .compositor()
+            .doc_mask_cache
+            .get_cached_view(&doc_a.id, "styled-layer")
+            .is_none());
+        assert!(renderer
+            .compositor()
+            .doc_mask_cache
+            .get_cached_view(&doc_b.id, "styled-layer")
+            .is_some());
+
+        renderer.compositor_mut().invalidate_document(&doc_b.id);
+        assert_eq!(renderer.compositor().doc_mask_cache.allocated_vram_bytes(), 0);
+        assert_eq!(renderer.compositor().styled_cache.allocated_vram_bytes(), 0);
+        assert_eq!(renderer.compositor().tone_map_cache.allocated_vram_bytes(), 0);
+        assert_eq!(renderer.compositor().targets_allocated_surface_count(), 1);
+
+        // Re-render doc_a cleanly after full active-document invalidation.
+        let _ = renderer.render_document_frame(
+            &doc_a, None, &display, &vp, &cam, &[], false, false, &cursor, None, false,
+        );
+        assert!(renderer.compositor().styled_cache.allocated_vram_bytes() > 0);
+
+        // 5. Lowering render_scale from 1.0 -> 0.5 shrinks compositor targets immediately while
+        //    presenting cleanly to the full physical swapchain without validation errors.
+        let vram_full = renderer.compositor().targets_allocated_vram_bytes();
+        let mut scaled_display = display.clone();
+        scaled_display.render_scale = 0.5;
+        let _ = renderer.render_document_frame(
+            &doc_a,
+            None,
+            &scaled_display,
+            &vp,
+            &cam,
+            &[],
+            false,
+            false,
+            &cursor,
+            None,
+            false,
+        );
+        assert_eq!(renderer.compositor().targets.width, 160);
+        assert_eq!(renderer.compositor().targets.height, 160);
+        assert!(
+            renderer.compositor().targets_allocated_vram_bytes() < vram_full,
+            "expected render_scale=0.5 to reduce target VRAM below {vram_full}"
+        );
+    }
 }

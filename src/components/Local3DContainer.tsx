@@ -178,6 +178,8 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
   const transformControlsRef = useRef<TransformControls | null>(null);
   const transformHelperRef = useRef<THREE.Object3D | null>(null);
   const animFrameRef = useRef<number | null>(null);
+  const renderDirtyRef = useRef<boolean>(false);
+  const contextLostRef = useRef<boolean>(false);
   const modelRootRef = useRef<THREE.Group | null>(null);
   const keyLightRef = useRef<THREE.DirectionalLight | null>(null);
   const rimLightRef = useRef<THREE.DirectionalLight | null>(null);
@@ -300,6 +302,34 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
         perspectiveRulerRef.current
       );
       onUpdatePerspectiveRulerRef.current(ruler);
+    });
+  }, []);
+
+  // Coalesced on-demand WebGL render scheduler: 0 rAF ticks when idle, max 1 render per VSync when dirty.
+  const requestRender = useCallback(() => {
+    if (contextLostRef.current) return;
+    renderDirtyRef.current = true;
+    if (animFrameRef.current !== null) return;
+    animFrameRef.current = requestAnimationFrame(() => {
+      animFrameRef.current = null;
+      if (!renderDirtyRef.current || contextLostRef.current) return;
+      const renderer = rendererRef.current;
+      const scene = sceneRef.current;
+      const camera = cameraRef.current;
+      if (!renderer || !scene || !camera) return;
+      // Keep renderDirtyRef = true while hidden so visibility/reference restore repaints immediately
+      if (
+        (typeof document !== 'undefined' && document.hidden) ||
+        !use3DStore.getState().isReferenceVisible
+      ) {
+        return;
+      }
+      renderDirtyRef.current = false;
+      try {
+        renderer.render(scene, camera);
+      } catch (err) {
+        console.warn('[3D Render Loop Error]:', err);
+      }
     });
   }, []);
 
@@ -458,8 +488,9 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
         });
       }
       syncHistoryFlagsToStore();
+      requestRender();
     },
-    [schedulePerspectiveRulerSync, syncHistoryFlagsToStore]
+    [requestRender, schedulePerspectiveRulerSync, syncHistoryFlagsToStore]
   );
 
   const handleUndo3D = useCallback((): boolean => {
@@ -715,8 +746,9 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
           mesh.add(outlineMesh);
         }
       }
+      requestRender();
     },
-    []
+    [requestRender]
   );
 
   // Sync gizmo attachment to model root (unless an IK handle is currently selected)
@@ -734,6 +766,7 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
       tc.attach(ikHandlesRef.current[state.activeIKHandle]);
       helper.visible = canShow;
       tc.enabled = canShow;
+      requestRender();
       return;
     }
 
@@ -748,7 +781,8 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
       helper.visible = canShow;
       tc.enabled = canShow;
     }
-  }, []);
+    requestRender();
+  }, [requestRender]);
 
   // Initialize Three.js scene strictly locally on a fresh canvas per lifecycle
   useEffect(() => {
@@ -892,10 +926,13 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
     transformHelper.visible = false;
     scene.add(transformHelper);
 
+    transformControls.addEventListener('change', requestRender);
+
     transformControls.addEventListener('dragging-changed', (event: any) => {
       if (!event.value) {
         commitHistoryNow();
       }
+      requestRender();
     });
 
     transformControls.addEventListener('objectChange', () => {
@@ -964,32 +1001,40 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
         syncIKHandlesToBones(mannequinBonesRef.current, ikHandlesRef.current);
         scheduleTransformSyncToStore();
       }
+      requestRender();
     });
 
     transformControlsRef.current = transformControls;
     transformHelperRef.current = transformHelper;
 
-    // 8. Render Loop (skips GPU work when hidden or reference toggled off)
-    let running = true;
-    const animate = () => {
-      if (!running) return;
-      if ((typeof document === 'undefined' || !document.hidden) && use3DStore.getState().isReferenceVisible) {
-        try {
-          renderer.render(scene, camera);
-        } catch (err) {
-          console.warn('[3D Render Loop Error]:', err);
-        }
-      }
-      animFrameRef.current = requestAnimationFrame(animate);
-    };
-    animate();
+    // 8. On-Demand WebGL Rendering (0 idle rAF ticks; repaints immediately on any dirty state)
+    contextLostRef.current = false;
+    renderDirtyRef.current = false;
+    requestRender();
 
     const handleContextLost = (e: Event) => {
       e.preventDefault();
       console.warn('[3D] WebGL context lost.');
-      running = false;
+      contextLostRef.current = true;
+      if (animFrameRef.current !== null) {
+        cancelAnimationFrame(animFrameRef.current);
+        animFrameRef.current = null;
+      }
+    };
+    const handleContextRestored = () => {
+      contextLostRef.current = false;
+      requestRender();
+    };
+    const handleVisibilityChange = () => {
+      if (typeof document !== 'undefined' && !document.hidden) {
+        requestRender();
+      }
     };
     canvas.addEventListener('webglcontextlost', handleContextLost, false);
+    canvas.addEventListener('webglcontextrestored', handleContextRestored, false);
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
     const initSnap = captureSceneSnapshot();
     if (initSnap) {
       historyStackRef.current.reset(initSnap);
@@ -998,22 +1043,28 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
     setSceneReadyVersion((v) => v + 1);
 
     return () => {
-      running = false;
+      renderDirtyRef.current = false;
+      contextLostRef.current = false;
+      transformControls.removeEventListener('change', requestRender);
       canvas.removeEventListener('webglcontextlost', handleContextLost);
+      canvas.removeEventListener('webglcontextrestored', handleContextRestored);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
       if (historyDebounceTimerRef.current) {
         clearTimeout(historyDebounceTimerRef.current);
         historyDebounceTimerRef.current = null;
       }
       historyStackRef.current.clear();
-      if (animFrameRef.current) {
+      if (animFrameRef.current !== null) {
         cancelAnimationFrame(animFrameRef.current);
         animFrameRef.current = null;
       }
-      if (transformSyncRafRef.current) {
+      if (transformSyncRafRef.current !== null) {
         cancelAnimationFrame(transformSyncRafRef.current);
         transformSyncRafRef.current = null;
       }
-      if (perspectiveSyncRafRef.current) {
+      if (perspectiveSyncRafRef.current !== null) {
         cancelAnimationFrame(perspectiveSyncRafRef.current);
         perspectiveSyncRafRef.current = null;
       }
@@ -1026,6 +1077,8 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
       }
       transformControls.dispose();
       disposeThreeResources(scene, renderer);
+      canvas.width = 0;
+      canvas.height = 0;
       canvas.remove();
       canvasRef.current = null;
       sceneRef.current = null;
@@ -1045,6 +1098,7 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
     dimensions.height,
     clientToNDC,
     disposeMeshUserData,
+    requestRender,
     scheduleTransformSyncToStore,
     commitHistoryNow,
     captureSceneSnapshot,
@@ -1072,7 +1126,8 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
     if (ikHandlesContainerRef.current) {
       ikHandlesContainerRef.current.visible = showIKHandles && is3DToolActive;
     }
-  }, [showGrid, showIKHandles, is3DToolActive, sceneReadyVersion]);
+    requestRender();
+  }, [showGrid, showIKHandles, is3DToolActive, sceneReadyVersion, requestRender]);
 
   // Sync Dual Lighting & Ground Shadow
   useEffect(() => {
@@ -1112,7 +1167,8 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
       const mat = shadowPlaneRef.current.material as THREE.ShadowMaterial;
       mat.opacity = lighting.shadowOpacity;
     }
-  }, [lighting, sceneReadyVersion]);
+    requestRender();
+  }, [lighting, sceneReadyVersion, requestRender]);
 
   // Sync Shading Mode, Roughness & Toon Outline
   useEffect(() => {
@@ -1302,8 +1358,9 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
           break;
         }
       }
+      requestRender();
     },
-    [navigation, schedulePerspectiveRulerSync, scheduleTransformSyncToStore]
+    [navigation, requestRender, schedulePerspectiveRulerSync, scheduleTransformSyncToStore]
   );
 
   // Apply numeric transform directly from Tool Property Inspector
@@ -1327,9 +1384,10 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
       );
       model.updateMatrixWorld(true);
       syncIKHandlesToBones(mannequinBonesRef.current, ikHandlesRef.current);
+      requestRender();
       scheduleDebouncedHistoryCommit();
     },
-    [scheduleDebouncedHistoryCommit]
+    [requestRender, scheduleDebouncedHistoryCommit]
   );
 
   // Magnet Action: Drop model flush to floor plane Y = 0
@@ -1342,10 +1400,11 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
       model.position.y -= box.min.y;
       model.updateMatrixWorld(true);
       syncIKHandlesToBones(mannequinBonesRef.current, ikHandlesRef.current);
+      requestRender();
       scheduleTransformSyncToStore();
       commitHistoryNow();
     }
-  }, [commitHistoryNow, scheduleTransformSyncToStore]);
+  }, [commitHistoryNow, requestRender, scheduleTransformSyncToStore]);
 
   // Reset Model Transform (preserves normalized inner scale!)
   const handleResetModelTransform = useCallback(() => {
@@ -1361,8 +1420,9 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
       rotation: [0, 0, 0],
       scale: [1, 1, 1],
     });
+    requestRender();
     commitHistoryNow();
-  }, [commitHistoryNow]);
+  }, [commitHistoryNow, requestRender]);
 
   // Quick Model Yaw Rotations
   const rotateModelYaw = useCallback(
@@ -1376,10 +1436,11 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
       model.quaternion.premultiply(q).normalize();
       model.updateMatrixWorld(true);
       syncIKHandlesToBones(mannequinBonesRef.current, ikHandlesRef.current);
+      requestRender();
       scheduleTransformSyncToStore();
       commitHistoryNow();
     },
-    [commitHistoryNow, scheduleTransformSyncToStore]
+    [commitHistoryNow, requestRender, scheduleTransformSyncToStore]
   );
 
   // Perspective (Dolly Zoom) Adjustment
@@ -1406,10 +1467,11 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
       camera.updateProjectionMatrix();
       camera.lookAt(target);
       store3DActions.setPerspective(clampedFactor, Math.round(newFovDeg));
+      requestRender();
       schedulePerspectiveRulerSync();
       scheduleDebouncedHistoryCommit();
     },
-    [scheduleDebouncedHistoryCommit, schedulePerspectiveRulerSync]
+    [requestRender, scheduleDebouncedHistoryCommit, schedulePerspectiveRulerSync]
   );
 
   const handleResetCamera = useCallback(() => {
@@ -1422,9 +1484,10 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
     camera.updateProjectionMatrix();
     camera.lookAt(cameraTargetRef.current);
     store3DActions.setPerspective(1.0, 45);
+    requestRender();
     schedulePerspectiveRulerSync();
     commitHistoryNow();
-  }, [commitHistoryNow, schedulePerspectiveRulerSync]);
+  }, [commitHistoryNow, requestRender, schedulePerspectiveRulerSync]);
 
   const setCameraPreset = useCallback(
     (presetName: Camera3DPreset) => {
@@ -1454,10 +1517,11 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
           break;
       }
       camera.lookAt(target);
+      requestRender();
       schedulePerspectiveRulerSync();
       commitHistoryNow();
     },
-    [commitHistoryNow, schedulePerspectiveRulerSync]
+    [commitHistoryNow, requestRender, schedulePerspectiveRulerSync]
   );
 
   // Clean helper to clear previous model & IK handles before attaching a new object
@@ -1480,7 +1544,8 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
       ikHandlesRef.current = null;
     }
     mannequinBonesRef.current = null;
-  }, [disposeMeshUserData]);
+    requestRender();
+  }, [disposeMeshUserData, requestRender]);
 
   // Attach any normalized model into a clean user-transform root group (scale 1 = 100%)
   const attachNormalizedObject = useCallback(
@@ -1549,8 +1614,9 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
         historyStackRef.current.reset(baseSnap);
         syncHistoryFlagsToStore();
       }
+      requestRender();
     },
-    [applyShadingAndStyle, captureSceneSnapshot, syncGizmoAttachment, syncHistoryFlagsToStore]
+    [applyShadingAndStyle, captureSceneSnapshot, requestRender, syncGizmoAttachment, syncHistoryFlagsToStore]
   );
 
   // Create a built-in 3D primitive (cube, sphere, capsule, cylinder, pyramid)
@@ -1694,9 +1760,10 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
       if (!mannequinBonesRef.current) return;
       applyPosePreset(mannequinBonesRef.current, preset);
       syncIKHandlesToBones(mannequinBonesRef.current, ikHandlesRef.current);
+      requestRender();
       commitHistoryNow();
     },
-    [commitHistoryNow]
+    [commitHistoryNow, requestRender]
   );
 
   // Load initialFile if supplied when opening 3D stage
@@ -1735,7 +1802,10 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
     if (ikHandlesContainerRef.current) {
       ikHandlesContainerRef.current.visible = visible && s.showIKHandles && activeToolRef.current === '3d';
     }
-  }, []);
+    if (visible) {
+      requestRender();
+    }
+  }, [requestRender]);
 
   // Live preview render for the standalone LT Extraction Modal (fast capped resolution, non-destructive)
   const handleRenderLTPreview = useCallback(
@@ -1789,9 +1859,11 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
         if (shadowPlaneRef.current) {
           shadowPlaneRef.current.visible = prevShadowVis;
         }
+        // `bake3DToLineAndTone` temporarily resizes the shared activeRenderer; repaint live preview
+        requestRender();
       }
     },
-    [dimensions.height, dimensions.width, setHelpersVisible]
+    [dimensions.height, dimensions.width, requestRender, setHelpersVisible]
   );
 
   // 3D LT Lineart & Screentone Extraction
@@ -1815,7 +1887,7 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
           settings?.folderName?.trim() ||
           t('3D Extraction [{name}]', { name: td(modelDisplayName) });
 
-        await bake3DToLineAndTone({
+        const extracted = await bake3DToLineAndTone({
           scene: sceneRef.current,
           camera: cameraRef.current,
           dimensions,
@@ -1835,6 +1907,10 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
             }
           },
         });
+        for (const c of extracted.allCanvases) {
+          c.width = 0;
+          c.height = 0;
+        }
 
         store3DActions.setIsBaking(false);
         setIsLTModalOpen(false);
@@ -1848,9 +1924,10 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
             use3DStore.getState().lighting.castGroundShadow &&
             use3DStore.getState().lighting.keyLight.enabled;
         }
+        requestRender();
       }
     },
-    [dimensions, onClose, onInsertRasterLayer, setHelpersVisible, t, td]
+    [dimensions, onClose, onInsertRasterLayer, requestRender, setHelpersVisible, t, td]
   );
 
   // Bake 3D view into a standard 2D Raster Layer
@@ -1877,6 +1954,8 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
             onInsertRasterLayer(layer, rasterCanvas);
           },
         });
+        result.canvas.width = 0;
+        result.canvas.height = 0;
 
         onBakeSuccess?.(result.layer);
         store3DActions.setIsBaking(false);
@@ -2037,6 +2116,7 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
         }
         model.updateMatrixWorld(true);
         syncIKHandlesToBones(mannequinBonesRef.current, ikHandlesRef.current);
+        requestRender();
         scheduleTransformSyncToStore();
         scheduleDebouncedHistoryCommit();
       }
@@ -2044,7 +2124,7 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, selectIKTarget, scheduleTransformSyncToStore, scheduleDebouncedHistoryCommit]);
+  }, [isOpen, requestRender, selectIKTarget, scheduleTransformSyncToStore, scheduleDebouncedHistoryCommit]);
 
   // Capture-phase guard: Alt+Left, Middle-click, or Right-click ALWAYS suppress TransformControls so camera control never gets blocked by gizmo rings
   const handleHostPointerDownCapture = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -2216,6 +2296,7 @@ export const Local3DContainer: React.FC<Local3DContainerProps> = ({
       }
       model.updateMatrixWorld(true);
       syncIKHandlesToBones(mannequinBonesRef.current, ikHandlesRef.current);
+      requestRender();
       scheduleTransformSyncToStore();
       return;
     }

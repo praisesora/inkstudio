@@ -356,8 +356,9 @@ export function computeRecommendedSettings(
   } else if (totalRamMb >= 24576 && (hasDiscreteGpu || (hw.activeWebGl?.maxArrayLayers ?? 0) >= 1024)) {
     percent = 65;
     undoRamSteps = 25;
-    gpuTexturePoolPreset =
-      hasDiscreteGpu && (maxDiscreteVramMb === 0 || maxDiscreteVramMb >= 4096) ? 'ultra' : 'high';
+    // Unknown VRAM (0) must not be treated as "plenty": only a confirmed >= 4 GB dGPU gets
+    // the 1 GiB 'ultra' pool; everything else stays on 'high'.
+    gpuTexturePoolPreset = hasDiscreteGpu && maxDiscreteVramMb >= 4096 ? 'ultra' : 'high';
     viewportResolutionScale = 'capped-2x';
     preview3DMaxResolution = 2560;
     preview3DAntialias = true;
@@ -507,6 +508,91 @@ export function buildPerformancePreset(
       };
     }
   }
+}
+
+function isWindowsPlatform(osPlatform?: string): boolean {
+  if (osPlatform && osPlatform.trim().length > 0) {
+    return osPlatform.trim().toLowerCase() === 'windows';
+  }
+  if (typeof navigator !== 'undefined') {
+    const ua = navigator.userAgent || '';
+    const platform = navigator.platform || '';
+    return /windows|win32|win64/i.test(ua) || /win/i.test(platform);
+  }
+  return false;
+}
+
+/**
+ * Derives `ActiveWebGlInfo` from native Rust/DXGI GPU enumeration and DX12 compositor
+ * telemetry on desktop without spinning up an eager WebGL2/ANGLE context in WebView2
+ * (which otherwise commits +80–200 MiB of Chromium GPU-process memory on startup before
+ * any 3D viewport is ever opened).
+ */
+function deriveDesktopGpuInfo(
+  gpus: GpuAdapterInfo[],
+  compositorRendererName?: string,
+  osPlatform?: string
+): ActiveWebGlInfo {
+  const isWin = isWindowsPlatform(osPlatform);
+  const nativeApiLabel = isWin ? 'DirectX 12 (Native)' : 'Native GPU';
+  const safeGpus = Array.isArray(gpus) ? gpus : [];
+  const preferredHwGpu =
+    safeGpus.find((g) => g.kind === 'discrete' && g.isPrimary) ??
+    safeGpus.find((g) => g.kind === 'discrete') ??
+    safeGpus.find((g) => g.kind === 'integrated' && g.isPrimary) ??
+    safeGpus.find((g) => g.kind === 'integrated') ??
+    safeGpus.find((g) => g.kind === 'unknown' && !isSoftwareRendererString(g.name));
+
+  if (preferredHwGpu) {
+    // `maxArrayLayers` here is a synthetic capability tier feeding the auto profile (no WebGL
+    // context is probed on desktop): only a discrete GPU may unlock the 'high'/'Workstation'
+    // tiers; integrated / unknown adapters share system RAM and stay on 'balanced'.
+    const isDiscrete = preferredHwGpu.kind === 'discrete';
+    return {
+      available: true,
+      renderer: preferredHwGpu.name || compositorRendererName || (isWin ? 'DirectX 12 Hardware GPU' : 'Native Hardware GPU'),
+      vendor: preferredHwGpu.vendor || 'Hardware GPU',
+      glVersion: nativeApiLabel,
+      maxTextureSize: 16384,
+      maxArrayLayers: isDiscrete ? 2048 : 256,
+    };
+  }
+
+  // All enumerated OS adapters are software-only (e.g. Microsoft Basic Render Driver / WARP)
+  if (safeGpus.length > 0) {
+    const softwareGpu = safeGpus[0];
+    return {
+      available: false,
+      renderer: softwareGpu.name || 'Software Renderer',
+      vendor: softwareGpu.vendor || 'Microsoft',
+      glVersion: 'None',
+      maxTextureSize: 0,
+      maxArrayLayers: 0,
+    };
+  }
+
+  const telemetryName = (compositorRendererName || '').trim();
+  if (telemetryName) {
+    const isSoftware = isSoftwareRendererString(telemetryName);
+    return {
+      available: !isSoftware,
+      renderer: telemetryName,
+      vendor: isSoftware ? 'Microsoft' : 'Hardware GPU',
+      glVersion: isSoftware ? 'None' : nativeApiLabel,
+      maxTextureSize: isSoftware ? 0 : 16384,
+      // Adapter kind unknown from a bare renderer name: stay conservative.
+      maxArrayLayers: isSoftware ? 0 : 256,
+    };
+  }
+
+  return {
+    available: true,
+    renderer: nativeApiLabel,
+    vendor: 'System GPU',
+    glVersion: nativeApiLabel,
+    maxTextureSize: 8192,
+    maxArrayLayers: 256,
+  };
 }
 
 export function probeWebGlRenderer(
@@ -683,7 +769,7 @@ class PerformanceManager {
       return this.cachedHardwareInfo;
     }
 
-    const activeWebGl = probeWebGlRenderer(this.config.gpuPowerPreference);
+    const compositorRendererName = this.compositorHooks?.getTelemetry()?.rendererName;
 
     if (isTauriEnvironment()) {
       try {
@@ -707,21 +793,29 @@ class PerformanceManager {
           this.lastAppliedStartupConfig = { ...native.startupConfig };
         }
 
-        const gpus: GpuAdapterInfo[] =
-          native.gpus && native.gpus.length > 0
-            ? native.gpus
-            : activeWebGl.available
-              ? [
-                  {
-                    id: 'webgl-active',
-                    name: activeWebGl.renderer,
-                    vendor: activeWebGl.vendor,
-                    vramMb: 0,
-                    kind: 'unknown',
-                    isPrimary: true,
-                  },
-                ]
-              : [];
+        // On Windows desktop (native DX12 engine) or whenever Rust reports OS GPU adapters,
+        // avoid spinning up a WebGL2/ANGLE context in WebView2 on startup (+80-200 MiB GPU process RAM).
+        const hasNativeGpus = Array.isArray(native.gpus) && native.gpus.length > 0;
+        const isWin = isWindowsPlatform(native.osPlatform);
+        const skipWebGlProbe = isWin || hasNativeGpus;
+        const activeWebGl = skipWebGlProbe
+          ? deriveDesktopGpuInfo(native.gpus, compositorRendererName, native.osPlatform)
+          : probeWebGlRenderer(this.config.gpuPowerPreference);
+
+        const gpus: GpuAdapterInfo[] = hasNativeGpus
+          ? native.gpus
+          : activeWebGl.available
+            ? [
+                {
+                  id: skipWebGlProbe ? (isWin ? 'dx12-active' : 'native-gpu-active') : 'webgl-active',
+                  name: activeWebGl.renderer,
+                  vendor: activeWebGl.vendor,
+                  vramMb: 0,
+                  kind: 'unknown',
+                  isPrimary: true,
+                },
+              ]
+            : [];
 
         const info: SystemHardwareInfo = {
           totalRamMb: native.totalRamMb || 8192,
@@ -752,7 +846,11 @@ class PerformanceManager {
       }
     }
 
-    // Web / Browser fallback telemetry
+    // Web / Browser fallback telemetry (avoid eager WebGL2 probe if running inside Windows Tauri)
+    const activeWebGl =
+      isTauriEnvironment() && isWindowsPlatform()
+        ? deriveDesktopGpuInfo([], compositorRendererName)
+        : probeWebGlRenderer(this.config.gpuPowerPreference);
     const nav = typeof navigator !== 'undefined' ? (navigator as Navigator & { deviceMemory?: number }) : null;
     const deviceMemGb = typeof nav?.deviceMemory === 'number' && nav.deviceMemory > 0 ? nav.deviceMemory : 8;
     const totalRamMb = Math.round(deviceMemGb * 1024);
@@ -827,7 +925,15 @@ class PerformanceManager {
         startupConfig: StartupPerformanceConfig;
       }>('apply_performance_config', { config: payload });
 
-      const activeWebGl = this.cachedHardwareInfo?.activeWebGl ?? probeWebGlRenderer(settings.gpuPowerPreference);
+      const hasNativeGpus = Array.isArray(native.gpus) && native.gpus.length > 0;
+      const skipWebGlProbe = isWindowsPlatform(native.osPlatform) || hasNativeGpus;
+      const activeWebGl = skipWebGlProbe
+        ? deriveDesktopGpuInfo(
+            native.gpus,
+            this.compositorHooks?.getTelemetry()?.rendererName,
+            native.osPlatform
+          )
+        : (this.cachedHardwareInfo?.activeWebGl ?? probeWebGlRenderer(settings.gpuPowerPreference));
       const info: SystemHardwareInfo = {
         ...native,
         isDesktop: true,

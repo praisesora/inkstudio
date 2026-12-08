@@ -4,6 +4,7 @@ export type { StoreApi, UseBoundStore, StoreListener, StateUpdater, EqualityFn }
 export {
   useToolStore,
   toolStoreActions,
+  hydrateMissingBrushImages,
   interactiveToolBridge,
   COLOR_HISTORY_STORAGE_KEY,
   MAX_COLOR_HISTORY,

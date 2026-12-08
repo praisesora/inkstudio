@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { BrushSettings, CanvasDimensions, LayerItem, ToolType } from '../types/editor';
 import { isBackgroundLayerId } from './drawing/types';
 import { CanvasNavigationHandle } from './useCanvasNavigation';
@@ -387,10 +387,32 @@ export function isEditableElement(el: Element | null): boolean {
   return false;
 }
 
+const MAX_DATA_URL_HASH_CACHE = 128;
+const dataUrlHashCache = new Map<string, string>();
+
+function cachedFnv1aHashHex(dataUrl: string | undefined): string {
+  if (!dataUrl) return '';
+  const hit = dataUrlHashCache.get(dataUrl);
+  if (hit !== undefined) {
+    dataUrlHashCache.delete(dataUrl);
+    dataUrlHashCache.set(dataUrl, hit);
+    return hit;
+  }
+  const h = fnv1aHashHex(dataUrl);
+  while (dataUrlHashCache.size >= MAX_DATA_URL_HASH_CACHE) {
+    const oldest = dataUrlHashCache.keys().next().value;
+    if (oldest === undefined) break;
+    dataUrlHashCache.delete(oldest);
+  }
+  dataUrlHashCache.set(dataUrl, h);
+  return h;
+}
+
 /**
  * Computes a collision-free content-hashed sync signature for the active native brush config.
- * Uses full `fnv1aHashHex` for custom tips/sub-tips/paper textures (never `.slice(0, 64)` which
- * collides on identical PNG headers) and includes every `dualBrushConfig` sensor & dynamics key.
+ * Uses full `fnv1aHashHex` (LRU-cached by string value) for custom tips/sub-tips/paper textures
+ * (never `.slice(0, 64)` which collides on identical PNG headers) and includes every
+ * `dualBrushConfig` sensor & dynamics key.
  */
 export function computeNativeBrushSyncSignature(
   tool: ToolType,
@@ -448,9 +470,9 @@ export function computeNativeBrushSyncSignature(
       brushSettings.ignoreGlobalPressureCurve,
       brushSettings.isTransparentInk,
       isBgLayer,
-      brushSettings.customTipDataUrl ? fnv1aHashHex(brushSettings.customTipDataUrl) : '',
+      cachedFnv1aHashHex(brushSettings.customTipDataUrl),
       brushSettings.subTips?.map(
-        (t) => `${t.width}x${t.height}:${t.dataUrl ? fnv1aHashHex(t.dataUrl) : ''}`
+        (t) => `${t.width}x${t.height}:${cachedFnv1aHashHex(t.dataUrl)}`
       ),
       brushSettings.subTipOrder,
       brushSettings.isColorTip,
@@ -464,7 +486,7 @@ export function computeNativeBrushSyncSignature(
       brushSettings.flipV,
       brushSettings.blendTipsMode,
       brushSettings.brushCombineMode,
-      brushSettings.paperTexture ? fnv1aHashHex(brushSettings.paperTexture) : '',
+      cachedFnv1aHashHex(brushSettings.paperTexture),
       brushSettings.surfaceTextureId,
       brushSettings.grain,
       brushSettings.textureDensity,
@@ -511,9 +533,9 @@ export function computeNativeBrushSyncSignature(
       dualCfg?.hardness,
       dualCfg?.density,
       dualCfg?.adjustDensityByGap,
-      dualCfg?.tipDataUrl ? fnv1aHashHex(dualCfg.tipDataUrl) : '',
+      cachedFnv1aHashHex(dualCfg?.tipDataUrl),
       dualCfg?.subTips?.map(
-        (t) => `${t.width}x${t.height}:${t.dataUrl ? fnv1aHashHex(t.dataUrl) : ''}`
+        (t) => `${t.width}x${t.height}:${cachedFnv1aHashHex(t.dataUrl)}`
       ),
       dualCfg?.subTipOrder,
       dualCfg?.spray,
@@ -525,7 +547,7 @@ export function computeNativeBrushSyncSignature(
       dualCfg?.isRibbon,
       dualCfg?.ribbonRepeatMode,
       brushSettings.dualScale,
-      brushSettings.dualTipDataUrl ? fnv1aHashHex(brushSettings.dualTipDataUrl) : '',
+      cachedFnv1aHashHex(brushSettings.dualTipDataUrl),
       bsExt.dualFlipH,
       bsExt.dualFlipV,
       bsExt.dualThicknessVertical,
@@ -1296,8 +1318,26 @@ export function useNativeEngineViewport({
   // so custom-tip brushes show their real shape instead of a plain ellipse.
   const isTipCursorTool = tool === 'brush' || tool === 'decoration' || tool === 'eraser';
   const tipCursorEligible = isTipCursorTool && !brushSettings.isRibbon && !isSquare;
-  const cursorTipImage = tipCursorEligible ? resolveBrushTipImage(brushSettings) : undefined;
-  const cursorTipDataUrl = tipCursorEligible ? resolveBrushTipDataUrl(brushSettings) : undefined;
+  const cursorTipImage = useMemo(
+    () => (tipCursorEligible ? resolveBrushTipImage(brushSettings) : undefined),
+    [
+      tipCursorEligible,
+      brushSettings.preset,
+      brushSettings.customTipImage,
+      brushSettings.customTipDataUrl,
+      brushSettings.subTipImages,
+      brushSettings.subTips,
+    ]
+  );
+  const cursorTipDataUrl = useMemo(
+    () => (tipCursorEligible ? resolveBrushTipDataUrl(brushSettings) : undefined),
+    [
+      tipCursorEligible,
+      brushSettings.preset,
+      brushSettings.customTipDataUrl,
+      brushSettings.subTips,
+    ]
+  );
   const [cursorTipShape, setCursorTipShape] = useState<TipCursorShape | null>(null);
   useEffect(() => {
     let cancelled = false;

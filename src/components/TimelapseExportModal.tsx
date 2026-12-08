@@ -41,7 +41,7 @@ import {
   loadSavedWatermarkConfig,
   saveWatermarkConfig,
 } from '../utils/timelapseWatermark';
-import { saveFileWithDialog } from '../utils/fileSaveDialog';
+import { getRememberedSaveDir, rememberSaveDir, saveFileWithDialog } from '../utils/fileSaveDialog';
 import { sanitizeDocumentStem } from '../utils/saveManager/fileNameUtils';
 import { documentStoreActions, useUiStore } from '../stores';
 import { ToggleSwitch } from './ui';
@@ -403,6 +403,9 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
     setErrorMsg(null);
     player.setIsPlaying(false);
     try {
+      const safeName = sanitizeDocumentStem(cleanDocName, 'timelapse');
+      const durTag = duration === 'custom' ? `${Math.round(customDurationSec)}s` : duration;
+      const suggestedMp4Name = `${safeName}_timelapse_${durTag}_${fps}fps.mp4`;
       const result = await globalTimelapseManager.exportVideo(
         documentId,
         {
@@ -416,23 +419,38 @@ export const TimelapseExportModal: React.FC<TimelapseExportModalProps> = ({
           backgroundColor: effectiveBgColor,
           watermark,
           preferFfmpeg,
+          saveDialog: {
+            suggestedName: suggestedMp4Name,
+            title: t('Save Time-lapse Video As'),
+            initialDir: getRememberedSaveDir('timelapse'),
+          },
         },
         (p) => setExportProgress(p)
       );
-      const safeName = sanitizeDocumentStem(cleanDocName, 'timelapse');
-      const durTag = duration === 'custom' ? `${Math.round(customDurationSec)}s` : duration;
-      const suggestedName = `${safeName}_timelapse_${durTag}_${fps}fps${result.extension}`;
-      const saveRes = await saveFileWithDialog({
-        data: result.blob,
-        suggestedName,
-        mimeType: result.mimeType,
-        description: result.extension === '.mp4' ? t('MP4 Video') : t('WebM Video'),
-        extensions: [result.extension],
-        category: 'timelapse',
-        title: t('Save Time-lapse Video As'),
-      });
-      if (saveRes.canceled) {
-        return;
+      if (result.savedDirectly) {
+        if (result.canceled) {
+          return;
+        }
+        if (result.savedPath) {
+          const sep = Math.max(result.savedPath.lastIndexOf('\\'), result.savedPath.lastIndexOf('/'));
+          if (sep > 0) {
+            rememberSaveDir('timelapse', result.savedPath.slice(0, sep));
+          }
+        }
+      } else {
+        const suggestedName = `${safeName}_timelapse_${durTag}_${fps}fps${result.extension}`;
+        const saveRes = await saveFileWithDialog({
+          data: result.blob,
+          suggestedName,
+          mimeType: result.mimeType,
+          description: result.extension === '.mp4' ? t('MP4 Video') : t('WebM Video'),
+          extensions: [result.extension],
+          category: 'timelapse',
+          title: t('Save Time-lapse Video As'),
+        });
+        if (saveRes.canceled) {
+          return;
+        }
       }
       showToast?.(
         t('Exported {duration}s time-lapse ({fps} FPS, {ext})', {

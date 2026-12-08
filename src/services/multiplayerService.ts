@@ -38,6 +38,7 @@ import {
   StrokeFinishMessage,
   StrokeStartMessage,
   TileResyncRequestMessage,
+  MaskCompactRequestMessage,
   TileStreamMessage,
   WireLayerItem,
 } from '../types/multiplayer';
@@ -1602,6 +1603,22 @@ function sanitizeIncomingJsonBody(
         ...(tileKeys && tileKeys.length > 0 ? { tileKeys } : {}),
         ...(layerIds && layerIds.length > 0 ? { layerIds } : {}),
       } as TileResyncRequestMessage;
+    }
+
+    case 'MASK_COMPACT_REQUEST': {
+      // Only the relay server emits this, as a direct frame without senderId or seq. Anything
+      // carrying either was relayed from a peer (servers / host hubs stamp both) and is forged.
+      if (senderId !== undefined || msg.seq !== undefined) {
+        return null;
+      }
+      if (typeof msg.layerId !== 'string' || msg.layerId.length === 0 || msg.layerId.length > 256) {
+        return null;
+      }
+      return {
+        type: 'MASK_COMPACT_REQUEST',
+        senderId,
+        layerId: msg.layerId,
+      } as MaskCompactRequestMessage;
     }
 
     default:

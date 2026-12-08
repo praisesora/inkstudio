@@ -258,41 +258,50 @@ export const Studio3DPanel: React.FC<Studio3DPanelProps> = ({
       const layerCanvas = document.createElement('canvas');
       layerCanvas.width = Math.max(1, dimensions.width);
       layerCanvas.height = Math.max(1, dimensions.height);
-      const ctx = layerCanvas.getContext('2d');
-      if (!ctx) return;
-
-      const scale = Math.min(
-        layerCanvas.width / Math.max(1, snap.width),
-        layerCanvas.height / Math.max(1, snap.height)
-      );
-      const drawW = Math.round(snap.width * scale);
-      const drawH = Math.round(snap.height * scale);
-      const dx = Math.round((layerCanvas.width - drawW) * 0.5);
-      const dy = Math.round((layerCanvas.height - drawH) * 0.5);
-      ctx.drawImage(snap, dx, dy, drawW, drawH);
-
-      // Compact thumbnail
       const thumb = document.createElement('canvas');
       thumb.width = 64;
       thumb.height = 64;
-      const tctx = thumb.getContext('2d');
-      tctx?.drawImage(snap, 0, 0, 64, 64);
+      try {
+        const ctx = layerCanvas.getContext('2d');
+        if (!ctx) return;
 
-      const layer: LayerItem = {
-        id: `layer-3dstudio-${Date.now().toString(36)}`,
-        name: `3D: ${selectedItem?.name ?? 'Studio Render'}`,
-        type: 'raster',
-        visible: true,
-        opacity: 1,
-        blendMode: 'normal',
-        locked: false,
-        collapsed: false,
-        parentId: null,
-        thumbnailUrl: thumb.toDataURL('image/png'),
-      };
+        const scale = Math.min(
+          layerCanvas.width / Math.max(1, snap.width),
+          layerCanvas.height / Math.max(1, snap.height)
+        );
+        const drawW = Math.round(snap.width * scale);
+        const drawH = Math.round(snap.height * scale);
+        const dx = Math.round((layerCanvas.width - drawW) * 0.5);
+        const dy = Math.round((layerCanvas.height - drawH) * 0.5);
+        ctx.drawImage(snap, dx, dy, drawW, drawH);
 
-      onInsertRasterLayer(layer, layerCanvas);
-      notify(t('Inserted 3D Studio render onto new canvas layer'));
+        // Compact thumbnail
+        const tctx = thumb.getContext('2d');
+        tctx?.drawImage(snap, 0, 0, 64, 64);
+
+        const layer: LayerItem = {
+          id: `layer-3dstudio-${Date.now().toString(36)}`,
+          name: `3D: ${selectedItem?.name ?? 'Studio Render'}`,
+          type: 'raster',
+          visible: true,
+          opacity: 1,
+          blendMode: 'normal',
+          locked: false,
+          collapsed: false,
+          parentId: null,
+          thumbnailUrl: thumb.toDataURL('image/png'),
+        };
+
+        onInsertRasterLayer(layer, layerCanvas);
+        notify(t('Inserted 3D Studio render onto new canvas layer'));
+      } finally {
+        snap.width = 0;
+        snap.height = 0;
+        layerCanvas.width = 0;
+        layerCanvas.height = 0;
+        thumb.width = 0;
+        thumb.height = 0;
+      }
     },
     [dimensions, hasOpenDocument, notify, onInsertRasterLayer, selectedItem?.name, t]
   );
@@ -308,16 +317,21 @@ export const Studio3DPanel: React.FC<Studio3DPanelProps> = ({
       notify(t('Could not capture 3D reference snapshot.'));
       return;
     }
-    const dataUrl = snap.toDataURL('image/png');
-    subViewStoreActions.addImages([
-      {
-        name: `3D ${selectedItem?.name ?? 'Study'}`,
-        src: dataUrl,
-        width: snap.width,
-        height: snap.height,
-      },
-    ]);
-    notify(t('Sent 3D lighting study to References panel'));
+    try {
+      const dataUrl = snap.toDataURL('image/png');
+      subViewStoreActions.addImages([
+        {
+          name: `3D ${selectedItem?.name ?? 'Study'}`,
+          src: dataUrl,
+          width: snap.width,
+          height: snap.height,
+        },
+      ]);
+      notify(t('Sent 3D lighting study to References panel'));
+    } finally {
+      snap.width = 0;
+      snap.height = 0;
+    }
   }, [notify, selectedItem?.name, t]);
 
   const handleDownloadPng = useCallback(
@@ -332,7 +346,13 @@ export const Studio3DPanel: React.FC<Studio3DPanelProps> = ({
         notify(t('Could not render PNG snapshot.'));
         return;
       }
-      const dataUrl = snap.toDataURL('image/png');
+      let dataUrl = '';
+      try {
+        dataUrl = snap.toDataURL('image/png');
+      } finally {
+        snap.width = 0;
+        snap.height = 0;
+      }
       const a = document.createElement('a');
       a.href = dataUrl;
       a.download = `3d-studio-${(selectedItem?.name ?? 'render').toLowerCase().replace(/[^a-z0-9]+/g, '-')}.png`;

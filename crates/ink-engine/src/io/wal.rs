@@ -24,6 +24,9 @@ pub const WAL_ENTRY_VECTOR_STROKE: u8 = 2;
 pub const WAL_ENTRY_LAYER_MUTATION: u8 = 3;
 
 const MAX_DECOMPRESSED_BYTES: usize = 512 * 1024 * 1024;
+/// Upper bound on tile entries inside a single streamed INKG v1 checkpoint (prevents OOM on corrupt headers).
+const MAX_CHECKPOINT_TILES: usize = 500_000;
+const CHECKPOINT_STREAM_CHUNK_TILES: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct WalRawEntry {
@@ -175,9 +178,12 @@ pub fn encode_document_checkpoint(
     doc: &Document,
     scratch: Option<&dyn ScratchBackend>,
 ) -> Result<(String, Vec<u8>, Vec<u8>), String> {
-    let mut inkg = Vec::with_capacity(16 * 1024);
-    inkg.extend_from_slice(b"INKG");
-    inkg.push(1u8); // version 1
+    // Stream INKG v1 directly into DeflateEncoder in bounded chunks so huge multi-hundred-MB
+    // documents never allocate a single contiguous uncompressed `inkg: Vec<u8>` in RAM!
+    let mut encoder = DeflateEncoder::new(Vec::with_capacity(64 * 1024), Compression::fast());
+    let write_err = |e: std::io::Error| format!("WAL checkpoint deflate write error: {e}");
+    encoder.write_all(b"INKG").map_err(write_err)?;
+    encoder.write_all(&[1u8]).map_err(write_err)?; // version 1
 
     // Layer formats section
     let format_entries: Vec<(&str, TileFormat)> = doc
@@ -186,15 +192,19 @@ pub fn encode_document_checkpoint(
         .filter(|l| l.meta.layer_type.has_tiles())
         .map(|l| (l.meta.id.as_str(), l.grid.format.io_storage_format()))
         .collect();
-    inkg.extend_from_slice(&(format_entries.len() as u32).to_le_bytes());
+    encoder
+        .write_all(&(format_entries.len() as u32).to_le_bytes())
+        .map_err(write_err)?;
     for (lid, fmt) in &format_entries {
         let kb = lid.as_bytes();
-        inkg.extend_from_slice(&(kb.len() as u16).to_le_bytes());
-        inkg.extend_from_slice(kb);
-        inkg.push(fmt.to_ink_byte());
+        encoder
+            .write_all(&(kb.len() as u16).to_le_bytes())
+            .map_err(write_err)?;
+        encoder.write_all(kb).map_err(write_err)?;
+        encoder.write_all(&[fmt.to_ink_byte()]).map_err(write_err)?;
     }
 
-    // Tiles section (raster tiles + mask tiles encoded under `<layerId>__mask`)
+    // Tiles section (raster tiles + mask tiles under `<layerId>__mask` + impasto under `<layerId>__impasto`)
     enum WalTileKind {
         Raster { io_fmt: TileFormat, thresh: u8 },
         Mask,
@@ -243,7 +253,12 @@ pub fn encode_document_checkpoint(
         }
     }
 
-    let materialize = |task: WalTileTask| -> Result<(String, TileCoord, u8, u32, Vec<u8>), String> {
+    let tile_count = tasks.len() as u32;
+    encoder
+        .write_all(&tile_count.to_le_bytes())
+        .map_err(write_err)?;
+
+    let materialize = |task: &WalTileTask| -> Result<(u8, u32, Vec<u8>), String> {
         let (fmt_byte, raw) = match task.kind {
             WalTileKind::Raster { io_fmt, thresh } => (
                 io_fmt.to_ink_byte(),
@@ -258,42 +273,48 @@ pub fn encode_document_checkpoint(
                 task.tile.to_r16f(scratch)?,
             ),
         };
-        Ok((
-            task.key,
-            task.coord,
-            fmt_byte,
-            task.tile.version as u32,
-            raw,
-        ))
+        Ok((fmt_byte, task.tile.version as u32, raw))
     };
 
-    let encoded_tiles: Vec<(String, TileCoord, u8, u32, Vec<u8>)> = if tasks.len() >= 8 {
-        tasks
-            .into_par_iter()
-            .map(materialize)
-            .collect::<Result<Vec<_>, String>>()?
-    } else {
-        tasks
-            .into_iter()
-            .map(materialize)
-            .collect::<Result<Vec<_>, String>>()?
-    };
+    for chunk in tasks.chunks(CHECKPOINT_STREAM_CHUNK_TILES) {
+        let materialized: Vec<(u8, u32, Vec<u8>)> = if chunk.len() >= 8 {
+            chunk
+                .par_iter()
+                .map(materialize)
+                .collect::<Result<Vec<_>, String>>()?
+        } else {
+            chunk
+                .iter()
+                .map(materialize)
+                .collect::<Result<Vec<_>, String>>()?
+        };
 
-    let tile_count = encoded_tiles.len() as u32;
-    inkg.extend_from_slice(&tile_count.to_le_bytes());
-    for (key, coord, fmt_byte, version, raw) in &encoded_tiles {
-        let kb = key.as_bytes();
-        inkg.extend_from_slice(&(kb.len() as u16).to_le_bytes());
-        inkg.extend_from_slice(kb);
-        inkg.extend_from_slice(&coord.tx.to_le_bytes());
-        inkg.extend_from_slice(&coord.ty.to_le_bytes());
-        inkg.push(*fmt_byte);
-        inkg.extend_from_slice(&version.to_le_bytes());
-        inkg.extend_from_slice(&(raw.len() as u32).to_le_bytes());
-        inkg.extend_from_slice(raw);
+        for (task, (fmt_byte, version, raw)) in chunk.iter().zip(materialized.into_iter()) {
+            let kb = task.key.as_bytes();
+            encoder
+                .write_all(&(kb.len() as u16).to_le_bytes())
+                .map_err(write_err)?;
+            encoder.write_all(kb).map_err(write_err)?;
+            encoder
+                .write_all(&task.coord.tx.to_le_bytes())
+                .map_err(write_err)?;
+            encoder
+                .write_all(&task.coord.ty.to_le_bytes())
+                .map_err(write_err)?;
+            encoder.write_all(&[fmt_byte]).map_err(write_err)?;
+            encoder
+                .write_all(&version.to_le_bytes())
+                .map_err(write_err)?;
+            encoder
+                .write_all(&(raw.len() as u32).to_le_bytes())
+                .map_err(write_err)?;
+            encoder.write_all(&raw).map_err(write_err)?;
+        }
     }
 
-    let compressed_snapshot = deflate_fast(&inkg)?;
+    let compressed_snapshot = encoder
+        .finish()
+        .map_err(|e| format!("WAL checkpoint deflate finish error: {e}"))?;
 
     let manifest = RecoveryManifest {
         session_id: doc.id.clone(),
@@ -356,11 +377,16 @@ pub fn replay_recovery_into_document(
         grids_by_layer.insert(l.id.clone(), g);
     }
 
-    // 1. Hydrate optional INKG v1 base snapshot
+    // 1. Hydrate optional INKG v1 base snapshot via streaming decode (no 512 MiB contiguous RAM ceiling!)
     if let Some(snap_bytes) = base_snapshot {
         if !snap_bytes.is_empty() {
-            let inkg = inflate_or_raw(snap_bytes, b"INKG")?;
-            apply_inkg_snapshot(&inkg, &mut grids_by_layer)?;
+            if snap_bytes.starts_with(b"INKG") {
+                let mut cursor = std::io::Cursor::new(snap_bytes);
+                apply_inkg_snapshot_reader(&mut cursor, &mut grids_by_layer)?;
+            } else {
+                let mut dec = std::io::BufReader::new(DeflateDecoder::new(snap_bytes));
+                apply_inkg_snapshot_reader(&mut dec, &mut grids_by_layer)?;
+            }
         }
     }
 
@@ -460,66 +486,76 @@ pub fn replay_recovery_into_document(
     Ok((doc, strokes_replayed, mutations_replayed))
 }
 
-fn apply_inkg_snapshot(
-    buf: &[u8],
+fn read_exact_err<R: Read>(reader: &mut R, dst: &mut [u8], what: &str) -> Result<(), String> {
+    reader
+        .read_exact(dst)
+        .map_err(|e| format!("Truncated INKG {what}: {e}"))
+}
+
+fn apply_inkg_snapshot_reader<R: Read>(
+    reader: &mut R,
     grids: &mut HashMap<String, SparseLayerGrid>,
 ) -> Result<(), String> {
-    if buf.len() < 9 || &buf[0..4] != b"INKG" || buf[4] != 1 {
+    let mut header = [0u8; 9];
+    read_exact_err(reader, &mut header, "header")?;
+    if &header[0..4] != b"INKG" || header[4] != 1 {
         return Err("Invalid INKG v1 snapshot header".to_string());
     }
-    let mut off = 5usize;
-    let fmt_count = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
-    off += 4;
+    let fmt_count = u32::from_le_bytes(header[5..9].try_into().unwrap()) as usize;
+    if fmt_count > 65_536 {
+        return Err("Invalid INKG format table count".to_string());
+    }
+    let mut key_buf = Vec::with_capacity(64);
     for _ in 0..fmt_count {
-        if off + 2 > buf.len() {
-            return Err("Truncated INKG format table".to_string());
-        }
-        let klen = u16::from_le_bytes(buf[off..off + 2].try_into().unwrap()) as usize;
-        off += 2;
-        if off + klen + 1 > buf.len() {
-            return Err("Truncated INKG format entry".to_string());
-        }
-        let lid = std::str::from_utf8(&buf[off..off + klen])
+        let mut len_b = [0u8; 2];
+        read_exact_err(reader, &mut len_b, "format key length")?;
+        let klen = u16::from_le_bytes(len_b) as usize;
+        key_buf.resize(klen, 0);
+        read_exact_err(reader, &mut key_buf, "format key")?;
+        let lid = std::str::from_utf8(&key_buf)
             .map_err(|_| "Invalid UTF-8 layer ID in INKG".to_string())?
             .to_string();
-        off += klen;
-        let fmt = TileFormat::from_ink_byte(buf[off]).unwrap_or(TileFormat::Color32Bit);
-        off += 1;
+        let mut fmt_b = [0u8; 1];
+        read_exact_err(reader, &mut fmt_b, "format byte")?;
+        let fmt = TileFormat::from_ink_byte(fmt_b[0]).unwrap_or(TileFormat::Color32Bit);
         grids
             .entry(lid)
             .or_insert_with(|| SparseLayerGrid::new(fmt))
             .format = fmt;
     }
 
-    if off + 4 > buf.len() {
-        return Err("Truncated INKG tile count".to_string());
+    let mut tc_b = [0u8; 4];
+    read_exact_err(reader, &mut tc_b, "tile count")?;
+    let tile_count = u32::from_le_bytes(tc_b) as usize;
+    if tile_count > MAX_CHECKPOINT_TILES {
+        return Err(format!(
+            "INKG checkpoint tile count ({tile_count}) exceeded safety ceiling ({MAX_CHECKPOINT_TILES})"
+        ));
     }
-    let tile_count = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
-    off += 4;
 
+    let mut meta_b = [0u8; 17];
     for _ in 0..tile_count {
-        if off + 2 > buf.len() {
-            return Err("Truncated INKG tile key length".to_string());
+        let mut len_b = [0u8; 2];
+        read_exact_err(reader, &mut len_b, "tile key length")?;
+        let klen = u16::from_le_bytes(len_b) as usize;
+        key_buf.resize(klen, 0);
+        read_exact_err(reader, &mut key_buf, "tile key")?;
+        let raw_lid = std::str::from_utf8(&key_buf)
+            .map_err(|_| "Invalid UTF-8 layer ID in INKG tile".to_string())?
+            .to_string();
+
+        read_exact_err(reader, &mut meta_b, "tile metadata")?;
+        let tx = i32::from_le_bytes(meta_b[0..4].try_into().unwrap());
+        let ty = i32::from_le_bytes(meta_b[4..8].try_into().unwrap());
+        let fmt = TileFormat::from_ink_byte(meta_b[8]).unwrap_or(TileFormat::Color32Bit);
+        let version = u32::from_le_bytes(meta_b[9..13].try_into().unwrap()) as u64;
+        let dlen = u32::from_le_bytes(meta_b[13..17].try_into().unwrap()) as usize;
+
+        if dlen > crate::tiles::BYTES_16F * 2 {
+            return Err(format!("Corrupt INKG tile length ({dlen} bytes)"));
         }
-        let klen = u16::from_le_bytes(buf[off..off + 2].try_into().unwrap()) as usize;
-        off += 2;
-        if off + klen + 17 > buf.len() {
-            return Err("Truncated INKG tile metadata".to_string());
-        }
-        let raw_lid = std::str::from_utf8(&buf[off..off + klen])
-            .map_err(|_| "Invalid UTF-8 layer ID in INKG tile".to_string())?;
-        off += klen;
-        let tx = i32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
-        let ty = i32::from_le_bytes(buf[off + 4..off + 8].try_into().unwrap());
-        let fmt = TileFormat::from_ink_byte(buf[off + 8]).unwrap_or(TileFormat::Color32Bit);
-        let version = u32::from_le_bytes(buf[off + 9..off + 13].try_into().unwrap()) as u64;
-        let dlen = u32::from_le_bytes(buf[off + 13..off + 17].try_into().unwrap()) as usize;
-        off += 17;
-        if off + dlen > buf.len() {
-            return Err("Truncated INKG tile data".to_string());
-        }
-        let data = buf[off..off + dlen].to_vec();
-        off += dlen;
+        let mut data = vec![0u8; dlen];
+        read_exact_err(reader, &mut data, "tile data")?;
 
         if dlen != fmt.byte_size() {
             continue;
@@ -529,7 +565,8 @@ fn apply_inkg_snapshot(
             let g = grids
                 .entry(real_lid.to_string())
                 .or_insert_with(|| SparseLayerGrid::new(TileFormat::Color32Bit));
-            let mut td = TileData::from_raw_auto_compact(TileFormat::Grayscale8Bit, TileKind::Mask, data);
+            let mut td =
+                TileData::from_raw_auto_compact(TileFormat::Grayscale8Bit, TileKind::Mask, data);
             if version > 0 {
                 td.version = version;
                 reserve_tile_version(version);
@@ -551,7 +588,7 @@ fn apply_inkg_snapshot(
             g.set_impasto_tile(coord, Arc::new(td));
         } else {
             let g = grids
-                .entry(raw_lid.to_string())
+                .entry(raw_lid)
                 .or_insert_with(|| SparseLayerGrid::new(fmt));
             let mut td = TileData::from_raw_auto_compact(fmt, TileKind::Raster, data);
             if version > 0 {

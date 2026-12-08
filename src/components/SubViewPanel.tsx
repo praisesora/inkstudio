@@ -187,6 +187,23 @@ function drawBoardBackgroundDots(
   ctx.restore();
 }
 
+const MAX_SUBVIEW_SINGLE_DIM = 2048;
+const MAX_SUBVIEW_BOARD_DIM = 1536;
+const MAX_SINGLE_MODE_CACHED_CANVASES = 3;
+
+function releaseSubViewCanvas(canvas: HTMLCanvasElement | null | undefined): void {
+  if (!canvas) return;
+  if (canvas.width !== 0) canvas.width = 0;
+  if (canvas.height !== 0) canvas.height = 0;
+}
+
+function fingerprintSubViewSrc(src: string | undefined): string {
+  if (!src) return '0';
+  const len = src.length;
+  if (len <= 48) return `${len}:${src}`;
+  return `${len}:${src.slice(0, 24)}:${src.slice(-24)}`;
+}
+
 export interface SubViewPanelProps {
   colorMode?: CanvasColorMode;
   themePreset?: ThemePreset;
@@ -354,10 +371,15 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
       return () => ro?.disconnect();
     }, []);
 
-    // Decode all reference images into owned offscreen 2D canvases for CORS-safe sampling & fast board rendering
+    // Decode reference images into bounded offscreen 2D canvases (lazy in Single mode, capped in Board mode)
+    const activeItemId = activeItem?.id ?? null;
     const itemsSrcKey = useMemo(
-      () => items.map((i) => `${i.id}:${i.src ? i.src.length : 0}:${i.width}x${i.height}`).join('|'),
-      [items]
+      () =>
+        `${viewMode}|${activeItemId ?? ''}|` +
+        items
+          .map((i) => `${i.id}:${fingerprintSubViewSrc(i.src)}:${i.width}x${i.height}`)
+          .join('|'),
+      [items, viewMode, activeItemId]
     );
 
     useEffect(() => {
@@ -365,21 +387,58 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
       setLoadError(null);
 
       const currentIds = new Set(items.map((i) => i.id));
-      for (const cachedId of Array.from(sourceCanvasMapRef.current.keys())) {
+      for (const [cachedId, entry] of Array.from(sourceCanvasMapRef.current.entries())) {
         if (!currentIds.has(cachedId)) {
+          releaseSubViewCanvas(entry.canvas);
           sourceCanvasMapRef.current.delete(cachedId);
         }
       }
 
+      // In Single mode, only decode the active image and bound the decoded canvas LRU
+      // instead of eagerly decoding all 10+ 4K reference photos simultaneously.
+      const itemsToDecode =
+        viewMode === 'single'
+          ? items.filter((i) => i.id === activeItemId)
+          : items;
+
+      if (viewMode === 'single') {
+        // Reserve a slot for the active image when it still has to be decoded, so the
+        // cache never exceeds MAX_SINGLE_MODE_CACHED_CANVASES once its decode lands.
+        const activeCached = activeItemId != null && sourceCanvasMapRef.current.has(activeItemId);
+        const cacheLimit = activeCached
+          ? MAX_SINGLE_MODE_CACHED_CANVASES
+          : MAX_SINGLE_MODE_CACHED_CANVASES - 1;
+        while (sourceCanvasMapRef.current.size > cacheLimit) {
+          let evictedKey: string | null = null;
+          for (const key of sourceCanvasMapRef.current.keys()) {
+            if (key !== activeItemId) {
+              evictedKey = key;
+              break;
+            }
+          }
+          if (!evictedKey) break;
+          const evicted = sourceCanvasMapRef.current.get(evictedKey);
+          releaseSubViewCanvas(evicted?.canvas);
+          sourceCanvasMapRef.current.delete(evictedKey);
+        }
+      }
+
+      const maxDim = viewMode === 'board' ? MAX_SUBVIEW_BOARD_DIM : MAX_SUBVIEW_SINGLE_DIM;
+      const pendingImages: HTMLImageElement[] = [];
       let pendingDecodeCount = 0;
 
-      for (const item of items) {
+      for (const item of itemsToDecode) {
         if (!item.src) {
+          const prev = sourceCanvasMapRef.current.get(item.id);
+          releaseSubViewCanvas(prev?.canvas);
           sourceCanvasMapRef.current.delete(item.id);
           continue;
         }
         const existing = sourceCanvasMapRef.current.get(item.id);
         if (existing && existing.src === item.src) {
+          // Promote in LRU insertion order
+          sourceCanvasMapRef.current.delete(item.id);
+          sourceCanvasMapRef.current.set(item.id, existing);
           // Already decoded; ensure initial fit in Single mode if needed
           if (item.id === activeItemRef.current?.id && item.needsInitialFit) {
             const { width: sw, height: sh } = stageSizeRef.current;
@@ -408,10 +467,17 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
 
         const img = new Image();
         img.crossOrigin = 'anonymous';
+        pendingImages.push(img);
         img.onload = () => {
+          img.onload = null;
+          img.onerror = null;
           if (cancelled) return;
-          const w = Math.max(1, img.naturalWidth || img.width || itemW || 1);
-          const h = Math.max(1, img.naturalHeight || img.height || itemH || 1);
+          const rawW = Math.max(1, img.naturalWidth || img.width || itemW || 1);
+          const rawH = Math.max(1, img.naturalHeight || img.height || itemH || 1);
+          const longest = Math.max(rawW, rawH);
+          const scale = longest > maxDim ? maxDim / longest : 1;
+          const w = Math.max(1, Math.round(rawW * scale));
+          const h = Math.max(1, Math.round(rawH * scale));
           const off = document.createElement('canvas');
           off.width = w;
           off.height = h;
@@ -420,6 +486,11 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
             ctx.clearRect(0, 0, w, h);
             ctx.drawImage(img, 0, 0, w, h);
           }
+          const prev = sourceCanvasMapRef.current.get(itemId);
+          if (prev && prev.canvas !== off) {
+            releaseSubViewCanvas(prev.canvas);
+          }
+          sourceCanvasMapRef.current.delete(itemId);
           sourceCanvasMapRef.current.set(itemId, { src: itemSrc, canvas: off });
           setSourceVersion((v) => v + 1);
 
@@ -442,7 +513,11 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
           }
         };
         img.onerror = () => {
+          img.onload = null;
+          img.onerror = null;
           if (cancelled) return;
+          const prev = sourceCanvasMapRef.current.get(itemId);
+          releaseSubViewCanvas(prev?.canvas);
           sourceCanvasMapRef.current.delete(itemId);
           if (activeItemRef.current?.id === itemId) {
             setLoadError(translate('Failed to decode image'));
@@ -458,8 +533,30 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
 
       return () => {
         cancelled = true;
+        for (const img of pendingImages) {
+          img.onload = null;
+          img.onerror = null;
+          try {
+            img.src = '';
+          } catch {
+            // ignore
+          }
+        }
       };
     }, [itemsSrcKey]);
+
+    // Release all decoded reference canvas backing stores and display canvas on unmount
+    useEffect(() => {
+      const displayCanvas = displayCanvasRef.current;
+      const mapRef = sourceCanvasMapRef;
+      return () => {
+        for (const entry of mapRef.current.values()) {
+          releaseSubViewCanvas(entry.canvas);
+        }
+        mapRef.current.clear();
+        releaseSubViewCanvas(displayCanvas);
+      };
+    }, []);
 
     // Auto-fit PureRef board when first populated or after Auto-Arrange
     useEffect(() => {
@@ -573,6 +670,13 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
         ctx.scale(t.flipX ? -t.zoom : t.zoom, t.zoom);
 
         for (const card of sortedCards) {
+          // Viewport culling: skip cards whose stage-space bounds miss the visible stage.
+          const ov = getCardStageOverlay(card, sw, sh, t);
+          const minX = Math.min(ov.tl.x, ov.tr.x, ov.br.x, ov.bl.x);
+          const maxX = Math.max(ov.tl.x, ov.tr.x, ov.br.x, ov.bl.x);
+          const minY = Math.min(ov.tl.y, ov.tr.y, ov.br.y, ov.bl.y);
+          const maxY = Math.max(ov.tl.y, ov.tr.y, ov.br.y, ov.bl.y);
+          if (maxX < 0 || maxY < 0 || minX > sw || minY > sh) continue;
           const drawable = sourceCanvasMapRef.current.get(card.id)?.canvas ?? null;
           const w = Math.max(1, card.width);
           const h = Math.max(1, card.height);
@@ -1348,6 +1452,14 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
     useEffect(() => {
       const el = stageRef.current;
       if (!el) return;
+      let persistTimer: ReturnType<typeof setTimeout> | null = null;
+      const schedulePersist = (fn: () => void) => {
+        if (persistTimer !== null) clearTimeout(persistTimer);
+        persistTimer = setTimeout(() => {
+          persistTimer = null;
+          fn();
+        }, 250);
+      };
       const handleWheel = (e: WheelEvent) => {
         if (itemsRef.current.length === 0) return;
         if (viewModeRef.current === 'single' && !activeItemRef.current?.src) return;
@@ -1364,18 +1476,19 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
             };
             liveBoardTransformRef.current = next;
             renderDisplayCanvas(next);
-            subViewStoreActions.updateBoardTransform({ rotation: next.rotation }, true);
+            schedulePersist(() =>
+              subViewStoreActions.updateBoardTransform({ rotation: next.rotation }, true)
+            );
           } else if (activeItemRef.current) {
+            const targetId = activeItemRef.current.id;
             const next: SubViewTransform = {
               ...liveSingleTransformRef.current,
               rotation: liveSingleTransformRef.current.rotation + deltaDeg,
             };
             liveSingleTransformRef.current = next;
             renderDisplayCanvas(next);
-            subViewStoreActions.updateImageTransform(
-              activeItemRef.current.id,
-              { rotation: next.rotation },
-              true
+            schedulePersist(() =>
+              subViewStoreActions.updateImageTransform(targetId, { rotation: next.rotation }, true)
             );
           }
           return;
@@ -1407,22 +1520,33 @@ export const SubViewPanel: React.FC<SubViewPanelProps> = React.memo(
         if (viewModeRef.current === 'board') {
           liveBoardTransformRef.current = next;
           renderDisplayCanvas(next);
-          subViewStoreActions.updateBoardTransform(
-            { zoom: nextZoom, pan: next.pan, needsInitialFit: false },
-            true
+          schedulePersist(() =>
+            subViewStoreActions.updateBoardTransform(
+              { zoom: nextZoom, pan: next.pan, needsInitialFit: false },
+              true
+            )
           );
         } else if (activeItemRef.current) {
+          const targetId = activeItemRef.current.id;
           liveSingleTransformRef.current = next;
           renderDisplayCanvas(next);
-          subViewStoreActions.updateImageTransform(
-            activeItemRef.current.id,
-            { zoom: nextZoom, pan: next.pan, needsInitialFit: false },
-            true
+          schedulePersist(() =>
+            subViewStoreActions.updateImageTransform(
+              targetId,
+              { zoom: nextZoom, pan: next.pan, needsInitialFit: false },
+              true
+            )
           );
         }
       };
       el.addEventListener('wheel', handleWheel, { passive: false });
-      return () => el.removeEventListener('wheel', handleWheel);
+      return () => {
+        el.removeEventListener('wheel', handleWheel);
+        if (persistTimer !== null) {
+          clearTimeout(persistTimer);
+          persistTimer = null;
+        }
+      };
     }, [renderDisplayCanvas]);
 
     const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {

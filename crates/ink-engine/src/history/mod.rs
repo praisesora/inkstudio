@@ -264,6 +264,26 @@ impl HistoryStack {
         }
 
         if is_remote {
+            // If the local user had linearly undone steps (`index < len - 1`), convert that
+            // undone suffix into selective-undo tombstones BEFORE appending the remote step so
+            // advancing `self.index` never silently re-marks already-undone steps as active!
+            let tail_start = (self.index + 1).max(0) as usize;
+            if tail_start < self.entries.len() {
+                for i in (tail_start..self.entries.len()).rev() {
+                    let e = &mut self.entries[i];
+                    if !e.meta.undone {
+                        e.meta.undone = true;
+                        let is_local = e
+                            .peer_id
+                            .as_deref()
+                            .map(|p| p.is_empty() || p == "local")
+                            .unwrap_or(true);
+                        if is_local && !self.local_redo_stack.contains(&e.meta.id) {
+                            self.local_redo_stack.push(e.meta.id.clone());
+                        }
+                    }
+                }
+            }
             // Remote steps append without discarding local user's collaborative redo stack
             self.entries.push(entry);
             self.index = self.entries.len() as isize - 1;
@@ -290,8 +310,10 @@ impl HistoryStack {
     }
 
     fn enforce_max_steps(&mut self) {
+        let mut evicted = false;
         while self.entries.len() > self.max_steps {
             let removed = self.entries.remove(0);
+            evicted = true;
             if !self.local_redo_stack.is_empty() {
                 self.local_redo_stack.retain(|id| id != &removed.meta.id);
             }
@@ -299,8 +321,25 @@ impl HistoryStack {
         }
         if self.entries.is_empty() {
             self.index = -1;
-        } else if self.index >= self.entries.len() as isize {
-            self.index = self.entries.len() as isize - 1;
+        } else {
+            if self.index >= self.entries.len() as isize {
+                self.index = self.entries.len() as isize - 1;
+            }
+            // `entries[0]` is the unreachable baseline (`undo()` stops at index 0 and never
+            // restores `entries[0].before`). Release any dead `before` tiles/grids retained on
+            // `entries[0]` after eviction so old pixel snapshots don't leak in RAM.
+            if evicted {
+                let base = &mut self.entries[0];
+                for d in &mut base.tile_deltas {
+                    d.before = None;
+                }
+                if let Some(ref mut lt) = base.layer_tree_delta {
+                    lt.before_grids.clear();
+                }
+                if let Some(ref mut cr) = base.canvas_resize_delta {
+                    cr.before_grids.clear();
+                }
+            }
         }
     }
 
@@ -519,5 +558,96 @@ impl HistoryStack {
     /// Utility: returns whether a tile delta touches raster vs mask plane.
     pub fn delta_touches_mask(delta: &CowTileDelta) -> bool {
         delta.kind == TileKind::Mask
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tiles::{TileCoord, TileData, TileFormat};
+    use std::sync::Arc;
+
+    fn make_entry(id: &str, peer: Option<&str>) -> HistoryEntry {
+        HistoryEntry {
+            meta: HistoryItemMeta {
+                id: id.to_string(),
+                action_type: "brush".to_string(),
+                label: id.to_string(),
+                timestamp: 1,
+                time_formatted: "00:00:00".to_string(),
+                thumbnail_url: String::new(),
+                layer_id: Some("l1".to_string()),
+                undone: false,
+            },
+            tile_deltas: vec![CowTileDelta {
+                layer_id: "l1".to_string(),
+                coord: TileCoord::new(0, 0),
+                kind: TileKind::Raster,
+                before: Some(Arc::new(TileData::new_solid(
+                    TileFormat::Color32Bit,
+                    TileKind::Raster,
+                    [10, 20, 30, 255],
+                ))),
+                after: Some(Arc::new(TileData::new_solid(
+                    TileFormat::Color32Bit,
+                    TileKind::Raster,
+                    [40, 50, 60, 255],
+                ))),
+                remote_epoch: 0,
+            }],
+            layer_tree_delta: None,
+            canvas_resize_delta: None,
+            document_state_delta: None,
+            peer_id: peer.map(ToString::to_string),
+            stroke_id: Some(id.to_string()),
+            is_mask_edit: false,
+        }
+    }
+
+    #[test]
+    fn remote_push_during_linear_undo_preserves_undone_state_and_redo_order() {
+        let mut h = HistoryStack::new(20);
+        h.reset_with_initial("Init", None, String::new());
+        h.push(make_entry("local-1", Some("local")));
+        h.push(make_entry("local-2", Some("local")));
+        assert_eq!(h.index(), 2);
+
+        // Linear undo twice -> index == 0 (both local-1 and local-2 are undone)
+        let _ = h.plan_jump(0);
+        assert_eq!(h.index(), 0);
+
+        // Remote peer pushes a stroke while local user is at index 0
+        h.push(make_entry("remote-1", Some("peer-B")));
+        assert_eq!(h.index(), 3);
+
+        // local-1 and local-2 MUST be marked undone tombstones, NOT silently re-activated!
+        assert!(h.entries()[1].meta.undone);
+        assert!(h.entries()[2].meta.undone);
+        assert!(!h.entries()[3].meta.undone);
+
+        // Local undo must find nothing local to undo; local redo must redo local-1 THEN local-2
+        assert!(h.find_and_mark_selective_undo(Some("local"), None).is_none());
+        let first_redo = h.find_and_unmark_selective_redo(Some("local"));
+        assert_eq!(first_redo, Some(1));
+        let second_redo = h.find_and_unmark_selective_redo(Some("local"));
+        assert_eq!(second_redo, Some(2));
+    }
+
+    #[test]
+    fn max_steps_eviction_clears_unreachable_baseline_before_tiles() {
+        let mut h = HistoryStack::new(10);
+        h.reset_with_initial("Init", None, String::new());
+        for i in 1..=10 {
+            h.push(make_entry(&format!("s{i}"), Some("local")));
+        }
+        assert_eq!(h.len(), 10);
+        assert!(
+            h.entries()[0].tile_deltas.iter().all(|d| d.before.is_none()),
+            "Baseline entries[0] must release unreachable `before` tile Arcs"
+        );
+        assert!(
+            h.entries()[1].tile_deltas.iter().all(|d| d.before.is_some()),
+            "Reachable entries[1] must retain its `before` tile Arcs"
+        );
     }
 }

@@ -32,7 +32,10 @@ import {
   flattenNativeDocument,
   fromNativeLayerNodeMeta,
   initNativeEngineBridge,
+  isNativeCanvasActive,
+  mergeNativeVisibleToNewLayer,
   nativeSelectionFillColor,
+  requestNativeThumbnails,
   subscribeNativeAutoCreatedCel,
   updateNativeLayer,
 } from './utils/nativeEngineBridge';
@@ -1253,7 +1256,7 @@ export function App() {
   );
 
   const handleMergeFolder = useCallback(
-    (folderId?: string) => {
+    async (folderId?: string) => {
       const targetId = folderId || layerMgr.activeLayerId;
       if (collab.isConnected || collab.isReconnecting) {
         if (collab.myRole === 'viewer') {
@@ -1269,10 +1272,10 @@ export function App() {
         }
       }
       if (selectionTools.selection?.floating) {
-        selectionTools.handleCommitFloatingSelection();
+        await selectionTools.handleCommitFloatingSelection();
       }
       if (selectionTools.transformSession?.active) {
-        selectionTools.handleApplyTransform();
+        await selectionTools.handleApplyTransform();
       }
       const res = layerMgr.mergeFolder(folderId);
       if (res) {
@@ -1506,6 +1509,24 @@ export function App() {
     }
     drawing.flushPendingHistoryTasks();
     try {
+      if (isNativeCanvasActive()) {
+        const newLayerId = `raster-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
+        const snap = await mergeNativeVisibleToNewLayer(docId, newLayerId, t('Merged Visible'));
+        if (!snap) {
+          showToast(t('Nothing visible to merge'));
+          return;
+        }
+        const hydrated = snap.layers.map(fromNativeLayerNodeMeta);
+        layerMgr.layersRef.current = hydrated;
+        layerMgr.setLayers(hydrated);
+        const mergedId = snap.activeLayerId || newLayerId;
+        layerMgr.setActiveLayerId(mergedId);
+        void requestNativeThumbnails(docId, [mergedId]);
+        documentStoreActions.markDocumentDirty(docId, true);
+        showToast(t('Merged visible layers into a new layer'));
+        return;
+      }
+
       const flat = await flattenNativeDocument(docId, { fillWhiteBackground: false });
       if (!flat || flat.width <= 0 || flat.height <= 0) {
         showToast(t('Nothing visible to merge'));
@@ -1542,6 +1563,9 @@ export function App() {
     activeDocumentId,
     selectionTools,
     drawing.flushPendingHistoryTasks,
+    layerMgr.layersRef,
+    layerMgr.setLayers,
+    layerMgr.setActiveLayerId,
     layerMgr.importImageFileAsLayer,
     showToast,
   ]);

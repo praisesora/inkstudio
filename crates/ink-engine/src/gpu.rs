@@ -247,8 +247,11 @@ enum OutputTarget {
         configured: bool,
         pending_reconfigure: bool,
         needs_commit_after_present: bool,
+        /// The last composition commit asked to be retried (see `CompositionCommitStatus::Retry`).
+        commit_retry_pending: bool,
         visual_ptr: usize,
-        on_configured: Arc<dyn Fn() + Send + Sync>,
+        on_configured: Arc<dyn Fn() -> crate::types::CompositionCommitStatus + Send + Sync>,
+        on_recover_visual: Option<Arc<dyn Fn() -> Option<usize> + Send + Sync>>,
     },
     Headless {
         texture: wgpu::Texture,
@@ -303,6 +306,30 @@ struct SharedTestDx12Env {
     brush_pipelines: crate::brush::sparse_stroke::SharedBrushPipelines,
 }
 
+/// Owns the live `GpuTilePool` while allowing VRAM budget shrink to strictly drop the old D3D12
+/// textures BEFORE allocating the smaller replacement (preventing 2× VRAM double-peaks).
+struct TilePoolSlot(Option<GpuTilePool>);
+
+impl std::ops::Deref for TilePoolSlot {
+    type Target = GpuTilePool;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.0
+            .as_ref()
+            .expect("GpuTilePool must be present during active renderer lifecycle")
+    }
+}
+
+impl std::ops::DerefMut for TilePoolSlot {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0
+            .as_mut()
+            .expect("GpuTilePool must be present during active renderer lifecycle")
+    }
+}
+
 pub struct GpuRenderer {
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
@@ -343,7 +370,7 @@ pub struct GpuRenderer {
     cursor_tether_anchor_phys: Option<(f32, f32)>,
 
     // Phase 2: L1 GPU VRAM Rgba16Float tile atlas pool + compute mipmap pyramid
-    tile_pool: GpuTilePool,
+    tile_pool: TilePoolSlot,
     vram_budget_bytes: u64,
 
     // Phase 3: Feature-complete native WGSL Rgba16Float Layer Compositor
@@ -360,6 +387,19 @@ pub struct GpuRenderer {
     transform_engine: GpuTransformEngine,
     tool_preview: GpuToolPreviewOverlay,
     remote_drafts: RemotePeerDraftManager,
+
+    // Background shader prewarm lifecycle (joined strictly BEFORE device/queue drop)
+    prewarm_stop: Arc<AtomicBool>,
+    prewarm_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for GpuRenderer {
+    fn drop(&mut self) {
+        self.prewarm_stop.store(true, Ordering::Release);
+        if let Some(handle) = self.prewarm_thread.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 fn record_fatal_error_once(slot: &Mutex<Option<String>>, msg: &str) {
@@ -455,17 +495,17 @@ impl GpuRenderer {
             let brush_pipelines = seed.brush_engine.export_shared_pipelines();
             let compositor_pipelines = seed.compositor.pipelines_arc();
             Ok(SharedTestDx12Env {
-                instance: seed.instance,
-                adapter: seed.adapter,
-                device: seed.device,
-                queue: seed.queue,
-                adapter_name: seed.adapter_name,
-                device_error_flag: seed.device_error_flag,
-                validation_error_count: seed.validation_error_count,
+                instance: seed.instance.clone(),
+                adapter: seed.adapter.clone(),
+                device: seed.device.clone(),
+                queue: seed.queue.clone(),
+                adapter_name: seed.adapter_name.clone(),
+                device_error_flag: Arc::clone(&seed.device_error_flag),
+                validation_error_count: Arc::clone(&seed.validation_error_count),
                 compositor_pipelines,
-                cursor_bgl: seed.cursor_bgl,
-                cursor_pipeline: seed.cursor_pipeline,
-                cursor_sampler: seed.cursor_sampler,
+                cursor_bgl: seed.cursor_bgl.clone(),
+                cursor_pipeline: seed.cursor_pipeline.clone(),
+                cursor_sampler: seed.cursor_sampler.clone(),
                 mipmap_bgl,
                 mipmap_pipeline,
                 brush_pipelines,
@@ -602,7 +642,7 @@ impl GpuRenderer {
             cursor_dynamic_angle_deg: 0.0,
             cursor_pro_options: CursorProOptions::default(),
             cursor_tether_anchor_phys: None,
-            tile_pool,
+            tile_pool: TilePoolSlot(Some(tile_pool)),
             vram_budget_bytes,
             compositor,
             brush_engine,
@@ -612,6 +652,8 @@ impl GpuRenderer {
             transform_engine,
             tool_preview,
             remote_drafts,
+            prewarm_stop: Arc::new(AtomicBool::new(false)),
+            prewarm_thread: None,
         }))
     }
 
@@ -626,24 +668,35 @@ impl GpuRenderer {
             return Err("Null DirectComposition visual pointer".to_string());
         }
 
-        // Prefer FXC (`D3DCompiler_47.dll`, shipped in every Windows 10/11 OS, SM 5.1+ and WARP
-        // compatible, zero `dxil.dll` signing issues) so stale/unsigned `dxcompiler.dll` on PATH
-        // (e.g. Chrome/EdgeWebView/games) can never stall or break DX12 startup. Fall back to
-        // `Dx12Compiler::Auto` only if FXC cannot enumerate any working adapter.
-        let prefer_auto = std::env::var("INK_ENGINE_DX12_COMPILER")
+        // Prefer the DXC build shipped next to the executable (loaded by absolute path, never from
+        // PATH, so a stale/unsigned `dxcompiler.dll` from Chrome/EdgeWebView/games can't be picked
+        // up). DXC compiles our shaders 3-7x faster than FXC (e.g. Natural Paint 10.7 s -> 1.6 s on
+        // Iris Xe), which removes multi-second first-stroke and document-open stalls. wgpu only
+        // exposes Shader Model 6 adapters under DXC, so older GPUs find no adapter here and fall
+        // through to FXC (`D3DCompiler_47.dll`, in every Windows 10/11 install, SM 5.1 + WARP).
+        // `Auto` stays as the last resort. `INK_ENGINE_DX12_COMPILER=fxc|auto` overrides the order.
+        let compiler_override = std::env::var("INK_ENGINE_DX12_COMPILER")
             .ok()
-            .is_some_and(|v| v.eq_ignore_ascii_case("auto"));
-        let compiler_order: [(&'static str, wgpu::Dx12Compiler); 2] = if prefer_auto {
-            [
-                ("Auto", wgpu::Dx12Compiler::Auto),
-                ("FXC", wgpu::Dx12Compiler::Fxc),
-            ]
-        } else {
-            [
-                ("FXC", wgpu::Dx12Compiler::Fxc),
-                ("Auto", wgpu::Dx12Compiler::Auto),
-            ]
-        };
+            .map(|v| v.trim().to_ascii_lowercase());
+        let bundled_dxc = Self::bundled_dxc_path();
+        let mut compiler_order: Vec<(&'static str, wgpu::Dx12Compiler)> = Vec::with_capacity(3);
+        match compiler_override.as_deref() {
+            Some("auto") => {
+                compiler_order.push(("Auto", wgpu::Dx12Compiler::Auto));
+                compiler_order.push(("FXC", wgpu::Dx12Compiler::Fxc));
+            }
+            Some("fxc") => {
+                compiler_order.push(("FXC", wgpu::Dx12Compiler::Fxc));
+                compiler_order.push(("Auto", wgpu::Dx12Compiler::Auto));
+            }
+            _ => {
+                if let Some(dxc_path) = bundled_dxc {
+                    compiler_order.push(("DXC", wgpu::Dx12Compiler::DynamicDxc { dxc_path }));
+                }
+                compiler_order.push(("FXC", wgpu::Dx12Compiler::Fxc));
+                compiler_order.push(("Auto", wgpu::Dx12Compiler::Auto));
+            }
+        }
 
         let mut attempt_errors: Vec<String> = Vec::new();
 
@@ -715,7 +768,10 @@ impl GpuRenderer {
                     preferences,
                     false,
                 ) {
-                    Ok(renderer) => return Ok(renderer),
+                    Ok(renderer) => {
+                        eprintln!("[ink-engine] DX12 shader compiler: {compiler_label}");
+                        return Ok(renderer);
+                    }
                     Err(err) => {
                         eprintln!(
                             "[ink-engine] DX12 fast-path init failed on '{}' ({:?}, {}): {err}",
@@ -835,7 +891,10 @@ impl GpuRenderer {
                     preferences,
                     false,
                 ) {
-                    Ok(renderer) => return Ok(renderer),
+                    Ok(renderer) => {
+                        eprintln!("[ink-engine] DX12 shader compiler: {compiler_label}");
+                        return Ok(renderer);
+                    }
                     Err(err) => {
                         eprintln!(
                             "[ink-engine] DX12 init failed on '{}' ({:?}, {}): {err}",
@@ -860,7 +919,10 @@ impl GpuRenderer {
                     preferences,
                     true,
                 ) {
-                    Ok(renderer) => return Ok(renderer),
+                    Ok(renderer) => {
+                        eprintln!("[ink-engine] DX12 shader compiler: {compiler_label}");
+                        return Ok(renderer);
+                    }
                     Err(err) => {
                         eprintln!(
                             "[ink-engine] DX12 conservative retry failed on '{}' ({:?}, {}): {err}",
@@ -928,26 +990,34 @@ impl GpuRenderer {
         gpu_preferences: GpuInitPreferences,
         conservative_limits: bool,
     ) -> Result<Self, String> {
-        let (raw_surface, visual_ptr_opt, on_configured_opt, headless_dims) = match target {
-            SurfaceTarget::CompositionVisual {
-                visual_ptr,
-                on_configured,
-            } => {
-                if visual_ptr == 0 {
-                    return Err("Null DirectComposition visual pointer".to_string());
+        let (raw_surface, visual_ptr_opt, on_configured_opt, on_recover_opt, headless_dims) =
+            match target {
+                SurfaceTarget::CompositionVisual {
+                    visual_ptr,
+                    on_configured,
+                    on_recover_visual,
+                } => {
+                    if visual_ptr == 0 {
+                        return Err("Null DirectComposition visual pointer".to_string());
+                    }
+                    let surface = unsafe {
+                        instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CompositionVisual(
+                            visual_ptr as *mut c_void,
+                        ))
+                    }
+                    .map_err(|e| format!("Failed to create wgpu DX12 composition surface: {e}"))?;
+                    (
+                        Some(surface),
+                        Some(visual_ptr),
+                        Some(on_configured),
+                        on_recover_visual,
+                        None,
+                    )
                 }
-                let surface = unsafe {
-                    instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CompositionVisual(
-                        visual_ptr as *mut c_void,
-                    ))
+                SurfaceTarget::Headless { width, height } => {
+                    (None, None, None, None, Some((width.max(1), height.max(1))))
                 }
-                .map_err(|e| format!("Failed to create wgpu DX12 composition surface: {e}"))?;
-                (Some(surface), Some(visual_ptr), Some(on_configured), None)
-            }
-            SurfaceTarget::Headless { width, height } => {
-                (None, None, None, Some((width.max(1), height.max(1))))
-            }
-        };
+            };
 
         let adapter_info = adapter.get_info();
         let is_software_adapter = adapter_info.device_type == wgpu::DeviceType::Cpu;
@@ -1068,8 +1138,12 @@ impl GpuRenderer {
                         configured: false,
                         pending_reconfigure: false,
                         needs_commit_after_present: false,
+                        commit_retry_pending: false,
                         visual_ptr: visual_ptr_opt.unwrap_or(0),
-                        on_configured: on_configured_opt.unwrap_or_else(|| Arc::new(|| {})),
+                        on_configured: on_configured_opt.unwrap_or_else(|| {
+                            Arc::new(|| crate::types::CompositionCommitStatus::Committed)
+                        }),
+                        on_recover_visual: on_recover_opt,
                     },
                     format,
                     pm_label,
@@ -1121,155 +1195,156 @@ impl GpuRenderer {
             OutputTarget::Surface { .. } => (1, 1),
         };
 
-        // Compile ONLY the essential first-frame presentation subsystems in a dedicated 8 MB-stack
-        // pool (never the 2 MB-stack global Rayon pool, so `naga` + FXC + AMD `amdxc64.dll` PSO
-        // compilation can never overflow a worker stack):
+        // Compile ONLY the essential first-frame presentation subsystems strictly sequentially
+        // on a single 8 MB-stack thread (never nested `rayon::join` across multiple threads, which
+        // hits concurrent DX12 PSO / `wgpu::Queue::PendingWrites` contention on AMD/Intel drivers,
+        // and never the default 2 MB stack which `naga` + FXC + `amdxc64.dll` can overflow):
         // - WgpuCompositor (4 core first-frame shaders; secondary shaders compile lazily/prewarm)
         // - Cursor overlay pipeline
         // - Lightweight zero-shader constructors for BrushEngine, Selection, Liquify, Transform,
         //   ToolPreview, RemoteDrafts (all heavy shaders deferred to first use or background prewarm!)
         let t_sub = std::time::Instant::now();
-        let build_startup_subsystems = || {
-            rayon::join(
-                || {
-                    rayon::join(
-                        || {
-                            let tc = std::time::Instant::now();
-                            let c = WgpuCompositor::new(&device, &queue, surface_format, init_w, init_h);
-                            if profile_init {
-                                eprintln!("[gpu-init] WgpuCompositor::new: {:.1} ms", tc.elapsed().as_secs_f64() * 1000.0);
-                            }
-                            c
+        let build_startup_subsystems = move |device: wgpu::Device, queue: wgpu::Queue| {
+            let tc = std::time::Instant::now();
+            let compositor = WgpuCompositor::new(&device, &queue, surface_format, init_w, init_h);
+            if profile_init {
+                eprintln!(
+                    "[gpu-init] WgpuCompositor::new: {:.1} ms",
+                    tc.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+
+            let tb = std::time::Instant::now();
+            let brush_engine = GpuBrushEngine::new(&device, &queue);
+            if profile_init {
+                eprintln!(
+                    "[gpu-init] GpuBrushEngine::new: {:.1} ms",
+                    tb.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+
+            // --- GPU Brush Cursor Pipeline ---
+            let cursor_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ink-cursor-uniforms"),
+                size: std::mem::size_of::<CursorUniforms>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let cursor_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("ink-cursor-bgl"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
                         },
-                        || {
-                            let tb = std::time::Instant::now();
-                            let b = GpuBrushEngine::new(&device, &queue);
-                            if profile_init {
-                                eprintln!("[gpu-init] GpuBrushEngine::new: {:.1} ms", tb.elapsed().as_secs_f64() * 1000.0);
-                            }
-                            b
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
                         },
-                    )
-                },
-                || {
-                    // --- GPU Brush Cursor Pipeline ---
-                    let cursor_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("ink-cursor-uniforms"),
-                        size: std::mem::size_of::<CursorUniforms>() as u64,
-                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                        mapped_at_creation: false,
-                    });
-                    let cursor_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                        label: Some("ink-cursor-bgl"),
-                        entries: &[
-                            wgpu::BindGroupLayoutEntry {
-                                binding: 0,
-                                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                                ty: wgpu::BindingType::Buffer {
-                                    ty: wgpu::BufferBindingType::Uniform,
-                                    has_dynamic_offset: false,
-                                    min_binding_size: None,
-                                },
-                                count: None,
-                            },
-                            wgpu::BindGroupLayoutEntry {
-                                binding: 1,
-                                visibility: wgpu::ShaderStages::FRAGMENT,
-                                ty: wgpu::BindingType::Texture {
-                                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                                    view_dimension: wgpu::TextureViewDimension::D2,
-                                    multisampled: false,
-                                },
-                                count: None,
-                            },
-                            wgpu::BindGroupLayoutEntry {
-                                binding: 2,
-                                visibility: wgpu::ShaderStages::FRAGMENT,
-                                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                                count: None,
-                            },
-                        ],
-                    });
-                    let cursor_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-                        label: Some("ink-cursor-shape-sampler"),
-                        address_mode_u: wgpu::AddressMode::ClampToEdge,
-                        address_mode_v: wgpu::AddressMode::ClampToEdge,
-                        mag_filter: wgpu::FilterMode::Linear,
-                        min_filter: wgpu::FilterMode::Linear,
-                        ..Default::default()
-                    });
-                    // 1x1 "far outside" placeholder so the ellipse/square cursor binds a valid texture.
-                    let cursor_placeholder =
-                        create_cursor_sdf_texture(&device, &queue, 1, 1, &[64.0]);
-                    let cursor_bind_group = create_cursor_bind_group(
-                        &device,
-                        &cursor_bgl,
-                        &cursor_uniform_buf,
-                        &cursor_placeholder,
-                        &cursor_sampler,
-                    );
-                    let cursor_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                        label: Some("ink-cursor-shader"),
-                        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(CURSOR_SHADER_WGSL)),
-                    });
-                    let cursor_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                        label: Some("ink-cursor-pl"),
-                        bind_group_layouts: &[Some(&cursor_bgl)],
-                        immediate_size: 0,
-                    });
-                    let cursor_pipeline =
-                        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                            label: Some("ink-cursor-pipeline"),
-                            layout: Some(&cursor_pl),
-                            vertex: wgpu::VertexState {
-                                module: &cursor_shader,
-                                entry_point: Some("vs_main"),
-                                buffers: &[],
-                                compilation_options: Default::default(),
-                            },
-                            fragment: Some(wgpu::FragmentState {
-                                module: &cursor_shader,
-                                entry_point: Some("fs_main"),
-                                targets: &[Some(wgpu::ColorTargetState {
-                                    format: surface_format,
-                                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                                    write_mask: wgpu::ColorWrites::ALL,
-                                })],
-                                compilation_options: Default::default(),
-                            }),
-                            primitive: wgpu::PrimitiveState::default(),
-                            depth_stencil: None,
-                            multisample: wgpu::MultisampleState::default(),
-                            multiview_mask: None,
-                            cache: None,
-                        });
-                    (
-                        cursor_uniform_buf,
-                        cursor_bind_group,
-                        cursor_pipeline,
-                        cursor_bgl,
-                        cursor_sampler,
-                    )
-                },
-            )
-        };
-        let (
-            (compositor, brush_engine),
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+            let cursor_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("ink-cursor-shape-sampler"),
+                address_mode_u: wgpu::AddressMode::ClampToEdge,
+                address_mode_v: wgpu::AddressMode::ClampToEdge,
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                ..Default::default()
+            });
+            // 1x1 "far outside" placeholder so the ellipse/square cursor binds a valid texture.
+            let cursor_placeholder =
+                create_cursor_sdf_texture(&device, &queue, 1, 1, &[64.0]);
+            let cursor_bind_group = create_cursor_bind_group(
+                &device,
+                &cursor_bgl,
+                &cursor_uniform_buf,
+                &cursor_placeholder,
+                &cursor_sampler,
+            );
+            let cursor_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("ink-cursor-shader"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(CURSOR_SHADER_WGSL)),
+            });
+            let cursor_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("ink-cursor-pl"),
+                bind_group_layouts: &[Some(&cursor_bgl)],
+                immediate_size: 0,
+            });
+            let cursor_pipeline =
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("ink-cursor-pipeline"),
+                    layout: Some(&cursor_pl),
+                    vertex: wgpu::VertexState {
+                        module: &cursor_shader,
+                        entry_point: Some("vs_main"),
+                        buffers: &[],
+                        compilation_options: Default::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &cursor_shader,
+                        entry_point: Some("fs_main"),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: surface_format,
+                            blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: Default::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                });
             (
+                compositor,
+                brush_engine,
                 cursor_uniform_buf,
                 cursor_bind_group,
                 cursor_pipeline,
                 cursor_bgl,
                 cursor_sampler,
-            ),
-        ) = match rayon::ThreadPoolBuilder::new()
-            .num_threads(2)
-            .stack_size(8 * 1024 * 1024)
-            .thread_name(|i| format!("ink-dx12-init-{i}"))
-            .build()
-        {
-            Ok(pool) => pool.install(build_startup_subsystems),
-            Err(_) => build_startup_subsystems(),
+            )
+        };
+        let (
+            compositor,
+            brush_engine,
+            cursor_uniform_buf,
+            cursor_bind_group,
+            cursor_pipeline,
+            cursor_bgl,
+            cursor_sampler,
+        ) = {
+            let dev_clone = device.clone();
+            let q_clone = queue.clone();
+            match std::thread::Builder::new()
+                .name("ink-dx12-init".to_string())
+                .stack_size(8 * 1024 * 1024)
+                .spawn(move || build_startup_subsystems(dev_clone, q_clone))
+            {
+                Ok(handle) => handle
+                    .join()
+                    .map_err(|_| "DX12 startup subsystem initialization thread panicked".to_string())?,
+                Err(_) => build_startup_subsystems(device.clone(), queue.clone()),
+            }
         };
 
         let selection_overlay = GpuSelectionOverlay::new(&device, surface_format);
@@ -1337,7 +1412,7 @@ impl GpuRenderer {
             cursor_dynamic_angle_deg: 0.0,
             cursor_pro_options: CursorProOptions::default(),
             cursor_tether_anchor_phys: None,
-            tile_pool,
+            tile_pool: TilePoolSlot(Some(tile_pool)),
             vram_budget_bytes,
             compositor,
             brush_engine,
@@ -1347,31 +1422,40 @@ impl GpuRenderer {
             transform_engine,
             tool_preview,
             remote_drafts,
+            prewarm_stop: Arc::new(AtomicBool::new(false)),
+            prewarm_thread: None,
         };
         Ok(renderer)
     }
 
     /// Spawns a single low-priority 8 MB-stack sequential background prewarm thread so deferred
-    /// Brush, Compositor, Mipmap, Paper Texture, and Natural Paint shader compilation:
+    /// Brush, Compositor, Mipmap, and Natural Paint shader compilation:
     /// - waits until after splash handoff & first-frame DX12 presentation settle (~750 ms),
     /// - never competes with global Rayon file I/O or multi-threaded CPU spikes during cold launch,
     /// - never overflows Windows' default 2 MB thread stack inside `naga` / FXC / AMD `amdxc64.dll`,
-    /// - never hits concurrent DX12 PSO compilation quirks across multiple threads, and
-    /// - isolates any shader compilation panic and exits early on shutdown or device loss.
-    pub fn spawn_background_prewarm(&self, running: Arc<AtomicBool>) {
+    /// - never hits concurrent DX12 PSO compilation or `wgpu::Queue::PendingWrites` contention, and
+    /// - isolates any shader compilation panic and is joined cleanly in `Drop` BEFORE device teardown.
+    pub fn spawn_background_prewarm(&mut self, running: Arc<AtomicBool>) {
+        if let Some(prev) = self.prewarm_thread.take() {
+            self.prewarm_stop.store(true, Ordering::Release);
+            let _ = prev.join();
+        }
+        self.prewarm_stop.store(false, Ordering::Release);
+        let prewarm_stop = Arc::clone(&self.prewarm_stop);
         let device_error_flag = Arc::clone(&self.device_error_flag);
         let should_continue: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
-            running.load(Ordering::Acquire) && !device_error_flag.load(Ordering::Acquire)
+            running.load(Ordering::Acquire)
+                && !prewarm_stop.load(Ordering::Acquire)
+                && !device_error_flag.load(Ordering::Acquire)
         });
         let (brush_first_stroke_task, brush_rest_task) = self.brush_engine.build_prewarm_task(
             self.device.clone(),
-            self.queue.clone(),
             Arc::clone(&should_continue),
         );
         let comp_pipes = self.compositor.pipelines_arc();
         let (mipmap_bgl, mipmap_cell) = self.tile_pool.mipmap_prewarm_handles();
         let device = self.device.clone();
-        let _ = std::thread::Builder::new()
+        self.prewarm_thread = std::thread::Builder::new()
             .name("ink-engine-prewarm".to_string())
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
@@ -1402,9 +1486,9 @@ impl GpuRenderer {
                 }));
 
                 // First-stroke set first: the live-stroke compositor passes plus brush dab
-                // stamping / commit / default paper, which EVERY plain stroke needs. Anything not
-                // compiled yet when the pen touches down is compiled on the render thread, which
-                // freezes the stroke (~2 s here on a GTX 1650, 15+ s on WARP software rendering).
+                // stamping / commit, which EVERY plain stroke needs. Anything not compiled yet
+                // when the pen touches down is compiled on the render thread, which freezes the
+                // stroke (~2 s here on a GTX 1650, 15+ s on WARP software rendering).
                 if !should_continue() {
                     return;
                 }
@@ -1428,7 +1512,19 @@ impl GpuRenderer {
                     return;
                 }
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(brush_rest_task));
-            });
+            })
+            .ok();
+    }
+
+    pub fn mark_device_error(&self, reason: &str) {
+        record_fatal_error_once(&self.last_fatal_error, reason);
+        self.device_error_flag.store(true, Ordering::Release);
+        self.prewarm_stop.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn has_device_error(&self) -> bool {
+        self.device_error_flag.load(Ordering::Acquire)
     }
 
     pub fn gpu_preferences(&self) -> GpuInitPreferences {
@@ -1463,6 +1559,22 @@ impl GpuRenderer {
         match unsafe { hal_device.raw_device().GetDeviceRemovedReason() } {
             Ok(()) => None,
             Err(e) => Some(e.code().0),
+        }
+    }
+
+    /// Absolute path of the `dxcompiler.dll` bundled with the app, if both it and its `dxil.dll`
+    /// validator sit next to the running executable. `INK_ENGINE_DXC_PATH` (path to a
+    /// `dxcompiler.dll`) overrides the location, e.g. for tests and profiling.
+    fn bundled_dxc_path() -> Option<String> {
+        let dxc = match std::env::var_os("INK_ENGINE_DXC_PATH") {
+            Some(p) => std::path::PathBuf::from(p),
+            None => std::env::current_exe().ok()?.parent()?.join("dxcompiler.dll"),
+        };
+        let dxil = dxc.with_file_name("dxil.dll");
+        if dxc.is_file() && dxil.is_file() {
+            Some(dxc.to_string_lossy().into_owned())
+        } else {
+            None
         }
     }
 
@@ -1643,20 +1755,45 @@ impl GpuRenderer {
         let mut stats = self.tile_pool.stats();
         let comp_bytes = self.compositor.total_compositor_vram_bytes();
         let stroke_bytes = self.brush_engine.stroke_pools_vram_bytes();
+        let tip_bytes = self.brush_engine.tip_cache.allocated_vram_bytes();
+        let sel_bytes = self.selection_overlay.allocated_vram_bytes();
+        let tool_bytes = self
+            .liquify_engine
+            .allocated_vram_bytes()
+            .saturating_add(self.transform_engine.allocated_vram_bytes())
+            .saturating_add(self.tool_preview.allocated_vram_bytes())
+            .saturating_add(self.remote_drafts.allocated_vram_bytes());
         stats.used_bytes = stats
             .used_bytes
             .saturating_add(comp_bytes)
-            .saturating_add(stroke_bytes);
+            .saturating_add(stroke_bytes)
+            .saturating_add(tip_bytes)
+            .saturating_add(sel_bytes)
+            .saturating_add(tool_bytes);
         stats.capacity_bytes = self
             .vram_budget_bytes
             .max(stats.capacity_bytes.saturating_add(comp_bytes));
         stats
     }
 
-    /// Total estimated VRAM bytes currently allocated across tile pool, compositor targets/caches,
-    /// and brush / natural-paint working pools.
+    /// Total estimated VRAM bytes currently allocated: the tile atlases' full array capacity
+    /// (what D3D12 committed, not just occupied slots) plus compositor targets/caches, brush and
+    /// natural-paint working pools, tip cache, selection overlay and tool scratch. Unlike
+    /// `gpu_pool_stats().capacity_bytes` this is never padded up to the VRAM budget.
     pub fn total_allocated_vram_bytes(&self) -> u64 {
-        self.gpu_pool_stats().used_bytes
+        let atlas_bytes = self.tile_pool.stats().capacity_bytes;
+        let tool_bytes = self
+            .liquify_engine
+            .allocated_vram_bytes()
+            .saturating_add(self.transform_engine.allocated_vram_bytes())
+            .saturating_add(self.tool_preview.allocated_vram_bytes())
+            .saturating_add(self.remote_drafts.allocated_vram_bytes());
+        atlas_bytes
+            .saturating_add(self.compositor.total_compositor_vram_bytes())
+            .saturating_add(self.brush_engine.stroke_pools_vram_bytes())
+            .saturating_add(self.brush_engine.tip_cache.allocated_vram_bytes())
+            .saturating_add(self.selection_overlay.allocated_vram_bytes())
+            .saturating_add(tool_bytes)
     }
 
     pub fn compositor_vram_bytes(&self) -> u64 {
@@ -1712,21 +1849,53 @@ impl GpuRenderer {
 
     pub fn set_vram_budget(&mut self, budget_bytes: u64) {
         let clamped = budget_bytes.max(16 * 512 * 1024);
-        if clamped != self.vram_budget_bytes {
-            self.vram_budget_bytes = clamped;
-            let comp_vram = self.compositor.total_compositor_vram_bytes();
-            let pool_budget = clamped
-                .saturating_sub(comp_vram)
-                .max((clamped / 2).max(16 * 512 * 1024));
-            self.tile_pool = GpuTilePool::new(&self.device, pool_budget);
-            self.compositor.invalidate_all_caches();
+        if clamped == self.vram_budget_bytes {
+            return;
         }
+        self.vram_budget_bytes = clamped;
+        let comp_vram = self.compositor.total_compositor_vram_bytes();
+        let pool_budget = clamped
+            .saturating_sub(comp_vram)
+            .max((clamped / 2).max(16 * 512 * 1024));
+        // Zero-reallocation fast path: if currently allocated atlases already fit within the new
+        // budget (e.g. small-start 64-slot pool or budget increase), update `max_grow_capacity`
+        // in-place without dropping textures, flushing tiles, or invalidating compositor caches.
+        if self
+            .tile_pool
+            .try_update_budget_in_place(&self.device, pool_budget)
+        {
+            return;
+        }
+        // Shrinking below current allocated capacity: preserve the compiled mipmap compute
+        // pipeline, release compositor BindGroup refs to the old atlas, wait for GPU idle, and
+        // DROP the old `GpuTilePool` strictly BEFORE allocating the smaller replacement!
+        let (mipmap_bgl, mipmap_pipeline) = self.tile_pool.mipmap_prewarm_handles();
+        self.compositor.invalidate_all_caches();
+        let _ = crate::gpu_sync::wait_idle(&self.device);
+        self.tile_pool.0 = None;
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        let replacement = GpuTilePool::new(&self.device, pool_budget).with_shared_mipmap(
+            &self.device,
+            mipmap_bgl,
+            mipmap_pipeline,
+        );
+        self.tile_pool.0 = Some(replacement);
     }
 
     pub fn flush_gpu_pool(&mut self) {
         self.tile_pool.flush_all();
+        self.tool_preview.clear();
+        self.tool_preview.release_gpu_if_idle();
+        self.liquify_engine.release_gpu_if_idle();
+        self.transform_engine.release_gpu_if_idle();
+        self.remote_drafts.release_gpu_if_empty();
+        self.brush_engine
+            .shrink_pools_if_oversized(&self.device, true);
+        self.selection_overlay.release_gpu_if_inactive();
+        // Clear compositor caches AFTER shrinking brush/selection pools so cached BindGroups
+        // never retain Arcs to superseded textures!
         self.compositor.invalidate_all_caches();
-        self.brush_engine.shrink_pools_if_oversized(&self.device, true);
+        self.tile_pool.shrink_if_idle(&self.device, 0);
     }
 
     /// Uploads (or clears) the brush-tip silhouette SDF the GPU cursor draws when
@@ -1884,8 +2053,12 @@ impl GpuRenderer {
         self.compositor.clear_live_stroke();
         self.brush_engine.set_selection_brush_stroke(false);
         self.brush_engine.clear_stroke();
-        self.brush_engine
-            .shrink_pools_if_oversized(&self.device, false);
+        if self
+            .brush_engine
+            .shrink_pools_if_oversized(&self.device, false)
+        {
+            self.compositor.invalidate_live_stroke_bind_groups();
+        }
     }
 
     pub fn brush_engine(&self) -> &GpuBrushEngine {
@@ -1932,6 +2105,19 @@ impl GpuRenderer {
                 data,
             )
         }
+    }
+
+    pub fn take_brush_texture_cpu_cache(&mut self) -> crate::brush::TipCpuCacheSnapshot {
+        self.brush_engine.tip_cache.take_cpu_cache()
+    }
+
+    pub fn restore_brush_texture_cpu_cache(
+        &mut self,
+        snapshot: crate::brush::TipCpuCacheSnapshot,
+    ) {
+        self.brush_engine
+            .tip_cache
+            .restore_cpu_cache(&self.device, &self.queue, snapshot);
     }
 
     pub fn begin_gpu_stroke(
@@ -1988,8 +2174,18 @@ impl GpuRenderer {
             alpha_locked,
             mono_layer,
         );
-        self.brush_engine
-            .shrink_pools_if_oversized(&self.device, false);
+        self.escalate_gpu_wait_failure(res)
+    }
+
+    /// A commit readback that timed out or lost its GPU wait means the device is hung (e.g. a
+    /// TDR): flag it so the engine loop runs device-lost recovery instead of carrying on with a
+    /// device that will fail every later submission too.
+    fn escalate_gpu_wait_failure<T>(&self, res: Result<T, String>) -> Result<T, String> {
+        if let Err(err) = &res {
+            if crate::gpu_sync::is_gpu_wait_failure(err) {
+                self.mark_device_error(&format!("GPU stroke commit stalled: {err}"));
+            }
+        }
         res
     }
 
@@ -2019,9 +2215,7 @@ impl GpuRenderer {
             mono_layer,
             Some(&self.selection_overlay),
         );
-        self.brush_engine
-            .shrink_pools_if_oversized(&self.device, false);
-        res
+        self.escalate_gpu_wait_failure(res)
     }
 
     pub fn readback_stroke_alpha_tiles(&mut self) -> Result<Vec<(TileCoord, Vec<u8>)>, String> {
@@ -2318,8 +2512,12 @@ impl GpuRenderer {
         self.tile_pool.begin_frame();
         let res = self.brush_engine
             .commit_natural_paint_to_layer(&self.device, &self.queue, &mut self.tile_pool);
-        self.brush_engine
-            .shrink_pools_if_oversized(&self.device, false);
+        if self
+            .brush_engine
+            .shrink_pools_if_oversized(&self.device, false)
+        {
+            self.compositor.invalidate_live_stroke_bind_groups();
+        }
         res
     }
 
@@ -2637,6 +2835,7 @@ impl GpuRenderer {
 
         self.clear_live_stroke();
         self.tile_pool.invalidate_document(&doc_id);
+        self.compositor.invalidate_document(&doc_id);
         self.clean_dirty_brush(Some("__preview__"));
         res
     }
@@ -2971,6 +3170,7 @@ impl GpuRenderer {
 
         self.clear_live_stroke();
         self.tile_pool.invalidate_document(&doc_id);
+        self.compositor.invalidate_document(&doc_id);
         self.clean_dirty_brush(Some("__studio_scratchpad__"));
         res
     }
@@ -3191,6 +3391,13 @@ impl GpuRenderer {
         self.doc_width = doc.dimensions.width.max(1);
         self.doc_height = doc.dimensions.height.max(1);
         self.tile_pool.prune_stale_document_keys(doc);
+        if doc.selection.as_ref().is_none_or(|s| s.is_empty()) && self.selection_overlay.is_active()
+        {
+            self.selection_overlay
+                .sync_from_mask(&self.device, &self.queue, None);
+            self.compositor.invalidate_selection_bind_groups();
+            self.brush_engine.natural_paint.clear_cached_bind_groups();
+        }
         self.compositor.invalidate_final_scene_cache();
     }
 
@@ -3235,9 +3442,13 @@ impl GpuRenderer {
                     lod: 0,
                     coord,
                 };
-                let _ = self
-                    .tile_pool
-                    .ensure_tile_uploaded(&self.queue, key, tile_arc, scratch);
+                let _ = self.tile_pool.ensure_tile_uploaded_growable(
+                    &self.device,
+                    &self.queue,
+                    key,
+                    tile_arc,
+                    scratch,
+                );
             }
 
             // Upload 8-bit mask tiles into compact R8Unorm mask array
@@ -3308,10 +3519,12 @@ impl GpuRenderer {
             OutputTarget::Surface {
                 visual_ptr,
                 on_configured,
+                on_recover_visual,
                 ..
             } => SurfaceTarget::CompositionVisual {
                 visual_ptr: *visual_ptr,
                 on_configured: Arc::clone(on_configured),
+                on_recover_visual: on_recover_visual.as_ref().map(Arc::clone),
             },
             OutputTarget::Headless { width, height, .. } => SurfaceTarget::Headless {
                 width: *width,
@@ -3438,34 +3651,84 @@ impl GpuRenderer {
     /// Commits any pending DirectComposition swapchain binding or staged viewport offset/clip
     /// strictly AFTER `queue.present()` so DWM never observes an unpresented flip-model buffer.
     fn commit_after_present_if_needed(&mut self) {
+        let pending = matches!(
+            &self.output,
+            OutputTarget::Surface {
+                configured: true,
+                needs_commit_after_present: true,
+                ..
+            }
+        );
+        if pending {
+            self.run_composition_commit();
+        }
+    }
+
+    /// Invokes the host commit callback and acts on its status: `Retry` keeps a commit pending
+    /// (both after the next present and from the idle loop), `Lost` starts device-lost recovery.
+    fn run_composition_commit(&mut self) {
+        use crate::types::CompositionCommitStatus;
+        let mut lost = false;
         if let OutputTarget::Surface {
-            configured,
             needs_commit_after_present,
+            commit_retry_pending,
             on_configured,
             ..
         } = &mut self.output
         {
-            if *configured && *needs_commit_after_present {
-                *needs_commit_after_present = false;
-                (on_configured)();
+            *needs_commit_after_present = false;
+            *commit_retry_pending = false;
+            match (on_configured)() {
+                CompositionCommitStatus::Committed => {}
+                CompositionCommitStatus::Retry => {
+                    *needs_commit_after_present = true;
+                    *commit_retry_pending = true;
+                }
+                CompositionCommitStatus::Lost => lost = true,
             }
         }
+        if lost {
+            self.mark_composition_lost();
+        }
+    }
+
+    /// Re-runs a composition commit that the host asked to retry. Called from the engine loop
+    /// outside frame acquisition, so a retry happens even when no new frame is presented.
+    pub fn retry_pending_composition_commit(&mut self) {
+        let pending = matches!(
+            &self.output,
+            OutputTarget::Surface {
+                configured: true,
+                commit_retry_pending: true,
+                ..
+            }
+        );
+        if pending {
+            self.run_composition_commit();
+        }
+    }
+
+    /// The host reported its composition device lost: route it through the regular device-lost
+    /// recovery (which rebuilds the surface on the fresh visual from `on_recover_visual`).
+    fn mark_composition_lost(&self) {
+        self.mark_device_error(
+            "DirectComposition device lost (commit failed, CheckDeviceState=false)",
+        );
     }
 
     /// Commits any staged DirectComposition viewport offset/clip update immediately when
     /// swapchain dimensions did not change and a frame has already been presented.
     pub fn commit_surface_viewport(&mut self) {
-        if let OutputTarget::Surface {
-            configured,
-            needs_commit_after_present,
-            on_configured,
-            ..
-        } = &mut self.output
-        {
-            if *configured {
-                *needs_commit_after_present = false;
-                (on_configured)();
-            }
+        if matches!(&self.output, OutputTarget::Surface { configured: true, .. }) {
+            self.run_composition_commit();
+        }
+    }
+
+    /// Unconditionally commits staged DirectComposition viewport state (e.g. hiding to 0×0 clip
+    /// when `SetVisible(false)` runs on the render thread, even before the first frame presents).
+    pub fn commit_surface_viewport_unconditional(&mut self) {
+        if matches!(&self.output, OutputTarget::Surface { .. }) {
+            self.run_composition_commit();
         }
     }
 
@@ -3473,8 +3736,93 @@ impl GpuRenderer {
         self.tile_pool.invalidate_layer(doc_id, layer_id);
     }
 
-    pub fn trim_compositor_on_idle(&mut self) {
+    /// Evicts all GPU tile pool, compositor, and (when no documents remain) selection/brush/tool
+    /// resources owned by a closed document, shrinking oversized or empty atlases back down.
+    pub fn invalidate_document(&mut self, doc_id: &str, no_active_documents: bool) {
+        self.tile_pool.invalidate_document(doc_id);
+        if self.liquify_engine.doc_id() == doc_id || no_active_documents {
+            self.liquify_engine.cancel_session();
+        }
+        if self.transform_engine.doc_id() == doc_id || no_active_documents {
+            self.transform_engine.cancel_session(None);
+        }
+        if no_active_documents {
+            self.tool_preview.clear();
+            self.tool_preview.release_gpu_if_idle();
+            self.remote_drafts.clear_all();
+            self.selection_overlay.release_gpu_resources();
+            self.brush_engine
+                .shrink_pools_if_oversized(&self.device, true);
+            self.brush_engine.natural_paint.clear_cached_bind_groups();
+            self.compositor.invalidate_selection_bind_groups();
+            self.compositor.invalidate_live_stroke_bind_groups();
+            self.compositor.release_all_optional_surfaces();
+        } else {
+            self.remote_drafts.release_gpu_if_empty();
+        }
+        self.compositor.invalidate_document(doc_id);
+        // When no documents remain (or only a tiny residue <= 16 tiles remains while the pool is
+        // oversized), drop cached compositor bind groups first so old atlas Arcs release cleanly,
+        // then shrink the tile pool back to its compact initial footprint.
+        let shrink_threshold = if no_active_documents { 0 } else { 16 };
+        if self.tile_pool.needs_idle_shrink(shrink_threshold) {
+            self.compositor.invalidate_all_caches();
+            self.tile_pool
+                .shrink_if_idle(&self.device, shrink_threshold);
+        }
+    }
+
+    /// Drains any custom brush tip / paper texture hashes evicted by bounded LRU so the engine
+    /// can notify the JS bridge to clear them from `uploadedBrushTextureHashes`.
+    pub fn drain_evicted_brush_texture_hashes(&mut self) -> Vec<String> {
+        self.brush_engine.tip_cache.drain_evicted_hashes()
+    }
+
+    /// Releases GPU resources that are unused while the engine has no active open document
+    /// (e.g. Welcome / Home screen after closing the last tab).
+    pub fn trim_when_no_active_document(&mut self) {
+        self.liquify_engine.cancel_session();
+        self.transform_engine.cancel_session(None);
+        self.tool_preview.clear();
+        self.tool_preview.release_gpu_if_idle();
+        self.remote_drafts.clear_all();
+        self.selection_overlay.release_gpu_resources();
+        self.brush_engine.tip_cache.trim_gpu_on_idle();
+        self.brush_engine
+            .shrink_pools_if_oversized(&self.device, true);
+        self.brush_engine.natural_paint.clear_cached_bind_groups();
+        self.compositor.release_all_optional_surfaces();
         self.compositor.trim_on_idle(&self.device);
+        if self.tile_pool.needs_idle_shrink(0) {
+            self.compositor.invalidate_all_caches();
+            self.tile_pool.shrink_if_idle(&self.device, 0);
+        }
+    }
+
+    pub fn trim_compositor_on_idle(&mut self) {
+        // Shrink brush/selection/tool pools BEFORE clearing compositor `bg_cache` so dropped
+        // textures are never kept alive by cached BindGroups until the next frame!
+        let shrunk_brush = self
+            .brush_engine
+            .shrink_pools_if_oversized(&self.device, true);
+        self.selection_overlay.release_gpu_if_inactive();
+        self.liquify_engine.release_gpu_if_idle();
+        self.transform_engine.release_gpu_if_idle();
+        self.tool_preview.release_gpu_if_idle();
+        self.remote_drafts.release_gpu_if_empty();
+        self.brush_engine.tip_cache.trim_gpu_on_idle();
+        if shrunk_brush {
+            self.compositor.invalidate_live_stroke_bind_groups();
+        }
+        if !self.selection_overlay.is_active() {
+            self.compositor.invalidate_selection_bind_groups();
+            self.brush_engine.natural_paint.clear_cached_bind_groups();
+        }
+        self.compositor.trim_on_idle(&self.device);
+        if self.tile_pool.needs_idle_shrink(0) {
+            self.compositor.invalidate_all_caches();
+            self.tile_pool.shrink_if_idle(&self.device, 0);
+        }
     }
 
     pub fn force_reconfigure(&mut self) -> bool {
@@ -3956,17 +4304,11 @@ impl GpuRenderer {
                     | wgpu::CurrentSurfaceTexture::Occluded => Err(RenderOutcome::Skipped),
                     wgpu::CurrentSurfaceTexture::Outdated => Err(RenderOutcome::NeedsReconfigure),
                     wgpu::CurrentSurfaceTexture::Lost => {
-                        record_fatal_error_once(
-                            &self.last_fatal_error,
-                            "Swapchain get_current_texture returned Lost",
-                        );
+                        self.mark_device_error("Swapchain get_current_texture returned Lost");
                         Err(RenderOutcome::DeviceLost)
                     }
                     wgpu::CurrentSurfaceTexture::Validation => {
-                        record_fatal_error_once(
-                            &self.last_fatal_error,
-                            "Swapchain get_current_texture returned Validation",
-                        );
+                        self.mark_device_error("Swapchain get_current_texture returned Validation");
                         Err(RenderOutcome::DeviceLost)
                     }
                 }

@@ -1892,6 +1892,11 @@ export class WebRtcHostHub implements ICollabTransport {
       return;
     }
 
+    if (type === 'MASK_COMPACT_REQUEST') {
+      // Server-originated control frame only: a guest must never fan it out to the room.
+      return;
+    }
+
     if (guest.role === 'viewer' && !VIEWER_ALLOWED_JSON_TYPES.has(type)) {
       this.sendAccessDeniedToGuest(guest, 'VIEWER_READONLY', 'Viewers have read-only access');
       return;

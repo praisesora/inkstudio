@@ -496,16 +496,57 @@ impl DocumentManager {
         removed
     }
 
-    /// Computes deduplicated live tiered memory statistics across all open documents.
+    /// Computes deduplicated live tiered memory statistics across all open documents, including
+    /// active selection masks, lifted floating selection buffers, and the shared selection clipboard.
     pub fn memory_stats(&self) -> MemoryStats {
         let mut refs = Vec::new();
         let mut history_count = 0u64;
+        let mut extra_raw_bytes = 0u64;
         for doc in self.documents.values() {
             doc.collect_all_tile_refs(&mut refs);
             history_count += doc.history.len() as u64;
+            if let Some(ref sel) = doc.selection {
+                refs.extend(sel.tiles.values());
+                if let Some(ref fl) = sel.floating {
+                    extra_raw_bytes = extra_raw_bytes.saturating_add(fl.rgba.len() as u64);
+                    for tile in fl.before_tiles.values().flatten() {
+                        refs.push(tile);
+                    }
+                }
+            }
         }
-        self.memory
-            .compute_stats(refs, history_count, self.documents.len() as u32)
+        if let Some(ref clip) = self.clipboard {
+            extra_raw_bytes = extra_raw_bytes.saturating_add(clip.rgba.len() as u64);
+        }
+        let mut stats = self
+            .memory
+            .compute_stats(refs, history_count, self.documents.len() as u32);
+        stats.ram_raw_bytes = stats.ram_raw_bytes.saturating_add(extra_raw_bytes);
+        stats.ram_total_bytes = stats.ram_raw_bytes.saturating_add(stats.ram_lz4_bytes);
+        stats
+    }
+
+    /// RAM held by selection masks, lifted floating selections and the shared clipboard: counted
+    /// against the RAM budget (see `memory_stats`) but never demotable by the tiered pager.
+    fn non_demotable_ram_bytes(&self) -> u64 {
+        let mut seen: HashSet<*const crate::tiles::TileData> = HashSet::new();
+        let mut bytes = 0u64;
+        for doc in self.documents.values() {
+            if let Some(ref sel) = doc.selection {
+                for tile in sel.tiles.values() {
+                    if seen.insert(std::sync::Arc::as_ptr(tile)) {
+                        bytes = bytes.saturating_add(tile.ram_bytes() as u64);
+                    }
+                }
+                if let Some(ref fl) = sel.floating {
+                    bytes = bytes.saturating_add(fl.rgba.len() as u64);
+                }
+            }
+        }
+        if let Some(ref clip) = self.clipboard {
+            bytes = bytes.saturating_add(clip.rgba.len() as u64);
+        }
+        bytes
     }
 
     fn build_eviction_context(&self) -> EvictionContext {
@@ -562,12 +603,40 @@ impl DocumentManager {
     /// Phase 1 (read-only lock): builds an off-lock memory budget demotion plan without mutating
     /// any document state or holding locks during LZ4 compression / scratch disk I/O.
     pub fn plan_memory_budget_demotions(&self) -> Option<BudgetDemotionPlan> {
+        self.memory
+            .set_pinned_overhead_bytes(self.non_demotable_ram_bytes());
         let ctx = self.build_eviction_context();
         let mut slots = Vec::new();
         for (doc_id, doc) in &self.documents {
             collect_doc_readonly_slots(doc_id.as_str(), doc, &mut slots);
         }
         self.memory.plan_budget_demotions(slots, &ctx)
+    }
+
+    /// Proactive idle L2 LZ4 scan (read-only lock): selects up to `max_batch` unshared raw tiles
+    /// belonging solely to history, hidden layers, or inactive tabs for off-lock LZ4 compression.
+    pub fn plan_idle_lz4_demotions(&self, max_batch: usize) -> Option<BudgetDemotionPlan> {
+        let ctx = self.build_eviction_context();
+        let mut slots = Vec::new();
+        for (doc_id, doc) in &self.documents {
+            collect_doc_readonly_slots(doc_id.as_str(), doc, &mut slots);
+        }
+        self.memory.plan_idle_lz4_demotions(slots, &ctx, max_batch)
+    }
+
+    /// Read-lock bookkeeping for an executed off-lock batch (call BEFORE deciding whether to
+    /// take the write lock): records LZ4-incompressible tile versions so idle passes stop
+    /// re-selecting them, and removes scratch arenas of documents closed while the batch was
+    /// writing to disk (`init_session` would otherwise have re-created an orphaned `arena.bin`).
+    /// Returns the number of newly recorded incompressible versions.
+    pub fn finalize_executed_demotions(&self, batch: &ExecutedDemotionBatch) -> usize {
+        let newly = self.memory.note_incompressible(&batch.incompressible_versions);
+        for session_id in &batch.disk_sessions {
+            if !self.documents.contains_key(session_id.as_str()) {
+                let _ = self.memory.scratch_ref().clear_session(session_id);
+            }
+        }
+        newly
     }
 
     /// Phase 3 (microsecond write lock): swaps off-lock demoted `Arc<TileData>`s wherever the
@@ -586,6 +655,8 @@ impl DocumentManager {
     /// Enforces the shared CPU RAM budget across all open documents (live layers + undo history)
     /// and reclaims any orphaned L3 scratch arena blocks.
     pub fn enforce_memory_budget(&mut self) -> Result<(usize, usize, u64), String> {
+        self.memory
+            .set_pinned_overhead_bytes(self.non_demotable_ram_bytes());
         let ctx = self.build_eviction_context();
         let mut slots = Vec::new();
         for (doc_id, doc) in &mut self.documents {

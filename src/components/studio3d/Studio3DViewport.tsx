@@ -37,6 +37,7 @@ import {
   importCustom3DModelFile,
   instantiateStudio3DModel,
   loadStudio3DTemplate,
+  releaseStudio3DModelInstance,
 } from '../../utils/studio3DModelStorage';
 import {
   Studio3DLight,
@@ -299,7 +300,29 @@ export const Studio3DViewport = forwardRef<Studio3DViewportHandle, Studio3DViewp
         };
       });
 
-      setProjectedHandles(handles);
+      setProjectedHandles((prev) => {
+        if (
+          prev.length === handles.length &&
+          prev.every((p, idx) => {
+            const h = handles[idx];
+            return (
+              p.id === h.id &&
+              p.name === h.name &&
+              p.color === h.color &&
+              p.enabled === h.enabled &&
+              p.selected === h.selected &&
+              p.isBehind === h.isBehind &&
+              Math.abs(p.x - h.x) < 0.25 &&
+              Math.abs(p.y - h.y) < 0.25 &&
+              Math.abs(p.originX - h.originX) < 0.25 &&
+              Math.abs(p.originY - h.originY) < 0.25
+            );
+          })
+        ) {
+          return prev;
+        }
+        return handles;
+      });
     }, [getActiveCamera]);
 
     const renderFrameNow = useCallback(
@@ -363,8 +386,22 @@ export const Studio3DViewport = forwardRef<Studio3DViewportHandle, Studio3DViewp
         renderer.clear(true, true, true);
         renderer.render(scene, cam);
 
-        // PASS 2: Normal + Linear Depth (ONLY when GPU Ink Outline is active)
-        if (state.material.outlineEnabled && normalDepthRT && normalDepthMat) {
+        // PASS 2: Normal + Linear Depth (strictly lazy — allocate ONLY while GPU Ink Outline is active)
+        if (state.material.outlineEnabled && normalDepthMat) {
+          let ndRT = normalDepthRT;
+          if (!ndRT || ndRT.width !== colorRT.width || ndRT.height !== colorRT.height) {
+            if (ndRT) {
+              ndRT.setSize(colorRT.width, colorRT.height);
+            } else {
+              ndRT = new THREE.WebGLRenderTarget(colorRT.width, colorRT.height, {
+                minFilter: THREE.NearestFilter,
+                magFilter: THREE.NearestFilter,
+                format: THREE.RGBAFormat,
+                type: THREE.UnsignedByteType,
+              });
+              normalDepthRTRef.current = ndRT;
+            }
+          }
           const grid = gridHelperRef.current;
           const shadowPlane = shadowPlaneRef.current;
           const savedGrid = grid?.visible ?? false;
@@ -381,7 +418,7 @@ export const Studio3DViewport = forwardRef<Studio3DViewportHandle, Studio3DViewp
 
           const prevOverride = scene.overrideMaterial;
           scene.overrideMaterial = normalDepthMat;
-          renderer.setRenderTarget(normalDepthRT);
+          renderer.setRenderTarget(ndRT);
           renderer.setClearColor(0x000000, 0);
           renderer.clear(true, true, true);
           renderer.render(scene, cam);
@@ -389,7 +426,11 @@ export const Studio3DViewport = forwardRef<Studio3DViewportHandle, Studio3DViewp
 
           if (grid) grid.visible = savedGrid;
           if (shadowPlane) shadowPlane.visible = savedShadow;
-          postUniforms.tNormalDepth.value = normalDepthRT.texture;
+          postUniforms.tNormalDepth.value = ndRT.texture;
+        } else if (normalDepthRT) {
+          postUniforms.tNormalDepth.value = colorRT.texture;
+          normalDepthRT.dispose();
+          normalDepthRTRef.current = null;
         }
 
         if (options?.hideGrid && gridHelperRef.current) {
@@ -464,19 +505,28 @@ export const Studio3DViewport = forwardRef<Studio3DViewportHandle, Studio3DViewp
           });
         }
 
-        if (normalDepthRTRef.current) {
-          normalDepthRTRef.current.setSize(rtW, rtH);
+        const outlineActive = useStudio3DStore.getState().material.outlineEnabled;
+        if (outlineActive) {
+          if (normalDepthRTRef.current) {
+            normalDepthRTRef.current.setSize(rtW, rtH);
+          } else {
+            normalDepthRTRef.current = new THREE.WebGLRenderTarget(rtW, rtH, {
+              minFilter: THREE.NearestFilter,
+              magFilter: THREE.NearestFilter,
+              format: THREE.RGBAFormat,
+              type: THREE.UnsignedByteType,
+            });
+          }
+          postUniforms.tNormalDepth.value = normalDepthRTRef.current.texture;
         } else {
-          normalDepthRTRef.current = new THREE.WebGLRenderTarget(rtW, rtH, {
-            minFilter: THREE.NearestFilter,
-            magFilter: THREE.NearestFilter,
-            format: THREE.RGBAFormat,
-            type: THREE.UnsignedByteType,
-          });
+          if (normalDepthRTRef.current) {
+            normalDepthRTRef.current.dispose();
+            normalDepthRTRef.current = null;
+          }
+          postUniforms.tNormalDepth.value = colorRTRef.current.texture;
         }
 
         postUniforms.tDiffuse.value = colorRTRef.current.texture;
-        postUniforms.tNormalDepth.value = normalDepthRTRef.current.texture;
         postUniforms.uResolution.value.set(rtW, rtH);
         persp.aspect = safeW / safeH;
         persp.updateProjectionMatrix();
@@ -803,8 +853,28 @@ export const Studio3DViewport = forwardRef<Studio3DViewportHandle, Studio3DViewp
 
       const mountedModels = mountedModelsRef.current;
       const mountedLights = mountedLightsRef.current;
+      const onContextLost = (e: Event) => {
+        e.preventDefault();
+        setWebglError(t('WebGL context lost — waiting for GPU recovery.'));
+      };
+      const onContextRestored = () => {
+        setWebglError(null);
+        requestRender();
+      };
+      canvas.addEventListener('webglcontextlost', onContextLost, false);
+      canvas.addEventListener('webglcontextrestored', onContextRestored, false);
+      isUnmountedRef.current = false;
 
       return () => {
+        isUnmountedRef.current = true;
+        suppressedGizmoCleanupRef.current?.();
+        suppressedGizmoCleanupRef.current = null;
+        if (eyedropperRafRef.current !== null) {
+          cancelAnimationFrame(eyedropperRafRef.current);
+          eyedropperRafRef.current = null;
+        }
+        canvas.removeEventListener('webglcontextlost', onContextLost, false);
+        canvas.removeEventListener('webglcontextrestored', onContextRestored, false);
         if (lightHandleDragRef.current?.hasDragged || isGizmoDraggingRef.current) {
           lightHandleDragRef.current = null;
           isGizmoDraggingRef.current = false;
@@ -826,6 +896,7 @@ export const Studio3DViewport = forwardRef<Studio3DViewportHandle, Studio3DViewp
         // Dispose only per-mount materials (never shared template BufferGeometries)
         for (const [, entry] of mountedModels) {
           entry.material.dispose();
+          releaseStudio3DModelInstance(entry.group);
         }
         mountedModels.clear();
         for (const [, entry] of mountedLights) {
@@ -846,7 +917,16 @@ export const Studio3DViewport = forwardRef<Studio3DViewportHandle, Studio3DViewp
         colorRTRef.current?.dispose();
         normalDepthRTRef.current?.dispose();
         envMapRTRef.current?.dispose();
+        try {
+          if (typeof renderer.forceContextLoss === 'function') {
+            renderer.forceContextLoss();
+          }
+        } catch {
+          // Ignore forceContextLoss errors on already-lost contexts
+        }
         renderer.dispose();
+        canvas.width = 0;
+        canvas.height = 0;
 
         colorRTRef.current = null;
         normalDepthRTRef.current = null;
@@ -1172,6 +1252,7 @@ export const Studio3DViewport = forwardRef<Studio3DViewportHandle, Studio3DViewp
           }
           modelsRoot.remove(entry.group);
           entry.material.dispose();
+          releaseStudio3DModelInstance(entry.group);
           mounted.delete(id);
         }
       }
@@ -1195,6 +1276,7 @@ export const Studio3DViewport = forwardRef<Studio3DViewportHandle, Studio3DViewp
             }
             modelsRoot.remove(existing.group);
             existing.material.dispose();
+            releaseStudio3DModelInstance(existing.group);
             mounted.delete(item.id);
           }
           toLoad.push(item);
@@ -1298,22 +1380,68 @@ export const Studio3DViewport = forwardRef<Studio3DViewportHandle, Studio3DViewp
     // =========================================================================
     // 6. Viewport Pointer Controls (Orbit, Pan, Zoom, Click-Select, Eyedropper)
     // =========================================================================
+    const suppressedGizmoCleanupRef = useRef<(() => void) | null>(null);
+    const eyedropperRafRef = useRef<number | null>(null);
+    const pendingEyedropperPosRef = useRef<{ x: number; y: number; commitColor: boolean } | null>(null);
+    const isUnmountedRef = useRef(false);
+
+    const scheduleEyedropperSample = (clientX: number, clientY: number, commitColor: boolean) => {
+      const runSample = (x: number, y: number, commit: boolean) => {
+        if (isUnmountedRef.current) return;
+        const hit = samplePixelAtClient(x, y);
+        if (hit) {
+          setEyedropperPreview(hit);
+          if (commit) {
+            toolStoreActions.setPrimaryColor(hit.hex, false, colorModeRef.current);
+          }
+        }
+      };
+      if (typeof requestAnimationFrame === 'undefined') {
+        runSample(clientX, clientY, commitColor);
+        return;
+      }
+      // Leading-edge + trailing rAF throttle: immediate response on first hover/drag,
+      // coalesced to max 1 GPU readPixels per frame during high-Hz mouse bursts.
+      if (eyedropperRafRef.current === null) {
+        pendingEyedropperPosRef.current = null;
+        runSample(clientX, clientY, commitColor);
+        eyedropperRafRef.current = requestAnimationFrame(() => {
+          eyedropperRafRef.current = null;
+          const pending = pendingEyedropperPosRef.current;
+          pendingEyedropperPosRef.current = null;
+          if (pending) {
+            runSample(pending.x, pending.y, pending.commitColor);
+          }
+        });
+      } else {
+        pendingEyedropperPosRef.current = { x: clientX, y: clientY, commitColor };
+      }
+    };
+
+    const restoreSuppressedGizmo = () => {
+      suppressedGizmoCleanupRef.current?.();
+      suppressedGizmoCleanupRef.current = null;
+      if (gizmoSuppressedRef.current) {
+        gizmoSuppressedRef.current = false;
+        syncGizmoAttachment();
+      }
+    };
+
     const handleViewportPointerDownCapture = (e: React.PointerEvent<HTMLDivElement>) => {
       const tc = transformControlsRef.current;
       if (tc && tc.enabled && (eyedropperActive || e.button !== 0 || e.altKey || e.shiftKey)) {
         tc.enabled = false;
         gizmoSuppressedRef.current = true;
+        suppressedGizmoCleanupRef.current?.();
         if (typeof window !== 'undefined') {
-          window.addEventListener('pointerup', restoreSuppressedGizmo, { once: true });
-          window.addEventListener('pointercancel', restoreSuppressedGizmo, { once: true });
+          const onEnd = () => restoreSuppressedGizmo();
+          window.addEventListener('pointerup', onEnd);
+          window.addEventListener('pointercancel', onEnd);
+          suppressedGizmoCleanupRef.current = () => {
+            window.removeEventListener('pointerup', onEnd);
+            window.removeEventListener('pointercancel', onEnd);
+          };
         }
-      }
-    };
-
-    const restoreSuppressedGizmo = () => {
-      if (gizmoSuppressedRef.current) {
-        gizmoSuppressedRef.current = false;
-        syncGizmoAttachment();
       }
     };
 
@@ -1374,8 +1502,7 @@ export const Studio3DViewport = forwardRef<Studio3DViewportHandle, Studio3DViewp
       const act = pointerActionRef.current;
       if (!act) {
         if (eyedropperActive) {
-          const hit = samplePixelAtClient(e.clientX, e.clientY);
-          if (hit) setEyedropperPreview(hit);
+          scheduleEyedropperSample(e.clientX, e.clientY, false);
         }
         return;
       }
@@ -1390,11 +1517,7 @@ export const Studio3DViewport = forwardRef<Studio3DViewportHandle, Studio3DViewp
       }
 
       if (act.mode === 'eyedropper') {
-        const hit = samplePixelAtClient(e.clientX, e.clientY);
-        if (hit) {
-          setEyedropperPreview(hit);
-          toolStoreActions.setPrimaryColor(hit.hex, false, colorModeRef.current);
-        }
+        scheduleEyedropperSample(e.clientX, e.clientY, true);
         return;
       }
 
@@ -1677,6 +1800,7 @@ export const Studio3DViewport = forwardRef<Studio3DViewportHandle, Studio3DViewp
       const errors: string[] = [];
       try {
         for (let i = 0; i < modelFiles.length; i++) {
+          if (isUnmountedRef.current) break;
           const modelFile = modelFiles[i];
           setLoadingProgress({
             label: modelFile.name,
@@ -1684,6 +1808,7 @@ export const Studio3DViewport = forwardRef<Studio3DViewportHandle, Studio3DViewp
           });
           try {
             const meta = await importCustom3DModelFile(modelFile);
+            if (isUnmountedRef.current) break;
             studio3DStoreActions.registerCustomModel(meta, true);
             importedNames.push(meta.name);
           } catch (err) {
@@ -1691,6 +1816,7 @@ export const Studio3DViewport = forwardRef<Studio3DViewportHandle, Studio3DViewp
             errors.push(modelFiles.length > 1 ? `${modelFile.name}: ${msg}` : msg);
           }
         }
+        if (isUnmountedRef.current) return;
         if (importedNames.length > 0) {
           const successMsg =
             importedNames.length === 1
@@ -1705,7 +1831,9 @@ export const Studio3DViewport = forwardRef<Studio3DViewportHandle, Studio3DViewp
           }
         }
       } finally {
-        setLoadingProgress(null);
+        if (!isUnmountedRef.current) {
+          setLoadingProgress(null);
+        }
       }
     };
 

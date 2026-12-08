@@ -29,4 +29,6 @@ pub use dynamics::{
 pub use prng::{dab_hash_float, Xoshiro256StarStar};
 pub use procedural_tips::{generate_builtin_paper_texture, generate_builtin_tip};
 pub use sparse_stroke::{CommittedTileBatch, GpuBrushEngine};
-pub use tip_cache::{BrushTextureKind, GpuPaperTexture, GpuTipArray, TipTextureCache};
+pub use tip_cache::{
+    BrushTextureKind, GpuPaperTexture, GpuTipArray, TipCpuCacheSnapshot, TipTextureCache,
+};

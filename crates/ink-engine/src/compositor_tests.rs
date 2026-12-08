@@ -2136,6 +2136,10 @@ fn test_wave2a_dx12_growable_color_atlas_clipped_folders_impasto_and_mix_ground(
     {
         let mut small_pool = GpuTilePool::new(renderer.device(), 16 * 512 * 1024);
         assert_eq!(small_pool.capacity(), 16);
+        assert_eq!(small_pool.max_grow_capacity(), 16);
+        assert!(!small_pool.has_mask_atlas(), "mask atlas must be lazy (0 bytes until used)");
+        // Allow growth up to 64 slots so this subtest verifies growable in-flight slot protection.
+        small_pool.set_max_grow_capacity_for_test(64);
         small_pool.begin_frame();
         small_pool.begin_frame_in_flight();
 
@@ -2303,16 +2307,18 @@ fn test_wave2a_dx12_growable_color_atlas_clipped_folders_impasto_and_mix_ground(
         let mut np_pools = NaturalPaintTilePools::new(renderer.device(), 64);
         let slot = {
             let mut temp_pool = GpuTilePool::new(renderer.device(), 32 * 512 * 1024);
-            np_pools.ensure_tile_initialized(
-                renderer.device(),
-                renderer.queue(),
-                &mut temp_pool,
-                &doc,
-                &active_layer,
-                TileCoord::new(0, 0),
-                true,
-                None,
-            )
+            np_pools
+                .ensure_tile_initialized(
+                    renderer.device(),
+                    renderer.queue(),
+                    &mut temp_pool,
+                    &doc,
+                    &active_layer,
+                    TileCoord::new(0, 0),
+                    true,
+                    None,
+                )
+                .expect("tile initialized")
         };
 
         // Readback ground_tex[slot] (256x256 Rgba16Float = 512 KB) to inspect exact GPU pixels!
@@ -3135,11 +3141,161 @@ fn test_gpu_renderer_unlocks_full_texture_array_layers() {
         "DX12 device must request adapter max_texture_array_layers (>= 2048), not WebGPU default 256 (got {max_layers})"
     );
     let pool = crate::memory::GpuTilePool::new(renderer.device(), 512 * 1024 * 1024);
+    assert_eq!(
+        pool.capacity(),
+        64,
+        "512 MB GpuTilePool should start small (64 slots = 32 MiB) instead of committing 512 MiB upfront"
+    );
     assert!(
-        pool.capacity() >= 1024,
-        "512 MB GpuTilePool should allocate >= 1024 slots on DX12 (got {})",
+        pool.max_grow_capacity() >= 1024,
+        "512 MB GpuTilePool should allow growing up to >= 1024 slots on DX12 (got {})",
+        pool.max_grow_capacity()
+    );
+    assert!(
+        !pool.has_mask_atlas() && !pool.has_impasto_atlas(),
+        "Mask and impasto atlases must be lazy (0 bytes until first use)"
+    );
+}
+
+#[test]
+fn test_phase1_vram_pool_bounded_growth_lazy_mask_shrink_and_in_place_budget() {
+    use crate::memory::{GpuTileKey, GpuTilePool};
+    use crate::tiles::{TileCoord, TileData, TileKind, BYTES_32BIT, TILE_SIZE};
+
+    let _dx12_guard = crate::lock_dx12_test();
+    let Some(mut renderer) = try_headless_renderer(128, 128) else {
+        return;
+    };
+
+    // 1. Strict budget cap (no 1024 MiB floor!) + smooth fixed-step growth (+64)
+    let mut pool = GpuTilePool::new(renderer.device(), 128 * 1024 * 1024); // 256 slots
+    assert_eq!(pool.capacity(), 64);
+    assert_eq!(pool.max_grow_capacity(), 256);
+    assert!(!pool.has_mask_atlas());
+    assert_eq!(pool.stats().capacity_bytes, 64 * 512 * 1024);
+
+    let doc_k = pool.intern_doc("p1-doc");
+    let lay_k = pool.intern_layer("p1-layer");
+    for i in 0..80i32 {
+        let mut raw = vec![0u8; BYTES_32BIT];
+        raw[0] = (i & 255) as u8;
+        raw[1] = 200;
+        raw[3] = 255;
+        raw[4] = 255;
+        raw[7] = 255;
+        let tile = TileData::from_raw(TileFormat::Color32Bit, TileKind::Raster, raw);
+        let key = GpuTileKey {
+            doc_id: doc_k,
+            layer_id: lay_k,
+            lod: 0,
+            coord: TileCoord::new(i, 0),
+        };
+        let _ = pool
+            .ensure_tile_uploaded_growable(renderer.device(), renderer.queue(), key, &tile, None)
+            .expect("upload color tile");
+    }
+    assert_eq!(
+        pool.capacity(),
+        128,
+        "Pool should grow in fixed +64 step from 64 -> 128 (got {})",
         pool.capacity()
     );
+    assert!(pool.capacity() <= pool.max_grow_capacity());
+
+    // 2. Lazy mask atlas allocation bumps atlas_id and works cleanly
+    let id_before_mask = pool.atlas_id();
+    let mask_tile = TileData::from_raw(
+        TileFormat::Grayscale8Bit,
+        TileKind::Mask,
+        vec![128u8; TILE_SIZE * TILE_SIZE],
+    );
+    let mkey = GpuTileKey {
+        doc_id: doc_k,
+        layer_id: lay_k,
+        lod: 0,
+        coord: TileCoord::new(0, 0),
+    };
+    let _ = pool
+        .ensure_mask_uploaded(renderer.device(), renderer.queue(), mkey, &mask_tile, None)
+        .expect("lazy mask upload");
+    assert!(pool.has_mask_atlas());
+    assert!(
+        pool.atlas_id() > id_before_mask,
+        "Lazy mask atlas creation must bump atlas_id so compositor rebinds away from 1x1 dummy"
+    );
+
+    // 3. Invalidate document + shrink back to initial 64 slots and drop empty lazy mask atlas
+    pool.invalidate_document("p1-doc");
+    assert!(pool.needs_idle_shrink(0));
+    assert!(pool.shrink_if_idle(renderer.device(), 0));
+    assert_eq!(pool.capacity(), 64);
+    assert!(!pool.has_mask_atlas());
+
+    // 4. GpuRenderer::set_vram_budget updates in-place when fitting (zero reallocation / same atlas_id)
+    let id_before_budget = renderer.tile_pool().atlas_id();
+    renderer.set_vram_budget(1024 * 1024 * 1024);
+    assert_eq!(
+        renderer.tile_pool().atlas_id(),
+        id_before_budget,
+        "Budget increase on small-start pool must update max_grow_capacity in-place without reallocation"
+    );
+    assert!(renderer.tile_pool().max_grow_capacity() >= 1024);
+
+    // 5. GpuRenderer::set_vram_budget shrinks cleanly below allocated capacity AND preserves mipmap_pipeline
+    {
+        let (bgl, cell) = renderer.tile_pool().mipmap_prewarm_handles();
+        let _ = cell.get_or_init(|| GpuTilePool::compile_mipmap_pipeline(renderer.device(), &bgl));
+    }
+    let dev = renderer.device().clone();
+    let q = renderer.queue().clone();
+    {
+        let rpool = renderer.tile_pool_mut();
+        let d = rpool.intern_doc("shrink-budget-doc");
+        let l = rpool.intern_layer("shrink-budget-layer");
+        for i in 0..80i32 {
+            let mut raw = vec![0u8; BYTES_32BIT];
+            raw[0] = (i & 255) as u8;
+            raw[1] = 150;
+            raw[3] = 255;
+            raw[4] = 255;
+            raw[7] = 255;
+            let tile = TileData::from_raw(TileFormat::Color32Bit, TileKind::Raster, raw);
+            let _ = rpool
+                .ensure_tile_uploaded_growable(
+                    &dev,
+                    &q,
+                    GpuTileKey {
+                        doc_id: d,
+                        layer_id: l,
+                        lod: 0,
+                        coord: TileCoord::new(i, 0),
+                    },
+                    &tile,
+                    None,
+                )
+                .expect("grow renderer tile pool");
+        }
+        assert!(rpool.capacity() >= 128);
+    }
+    let id_before_shrink = renderer.tile_pool().atlas_id();
+    renderer.set_vram_budget(32 * 1024 * 1024); // 64 slots < 128 allocated -> forces drop-before-alloc shrink
+    assert!(
+        renderer.tile_pool().capacity() <= 64,
+        "Shrinking VRAM budget below allocated capacity must reduce pool capacity (got {})",
+        renderer.tile_pool().capacity()
+    );
+    assert!(
+        renderer.tile_pool().atlas_id() > id_before_shrink,
+        "Shrinking pool must allocate fresh atlas_id"
+    );
+    assert!(
+        renderer.tile_pool().mipmap_prewarm_handles().1.get().is_some(),
+        "set_vram_budget shrink must preserve the already-compiled mipmap compute pipeline"
+    );
+
+    // 6. GpuRenderer::invalidate_document cleans up tiles + compositor cleanly
+    renderer.invalidate_document("p1-doc", true);
+    assert_eq!(renderer.validation_error_count(), 0);
 }
 
 #[test]

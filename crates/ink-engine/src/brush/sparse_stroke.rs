@@ -284,6 +284,14 @@ impl SparseStrokePool {
         self.coord_to_slot.get(coord).copied()
     }
 
+    /// Grows the pool once for `new_coords` more tiles, instead of letting per-tile
+    /// `get_or_alloc` double it step by step (16→32→…→1024), each step a VRAM copy + submit.
+    fn reserve_new_tiles(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, new_coords: u32) {
+        if new_coords > 0 {
+            self.grow_if_needed(device, queue, self.next_slot.saturating_add(new_coords));
+        }
+    }
+
     /// Shrinks an idle oversized sparse stroke pool back to `target_capacity` so large strokes
     /// never permanently leak multi-hundred-MB VRAM arrays.
     fn shrink_if_oversized(&mut self, device: &wgpu::Device, target_capacity: u32) -> bool {
@@ -1306,7 +1314,6 @@ impl GpuBrushEngine {
     pub(crate) fn build_prewarm_task(
         &self,
         device: wgpu::Device,
-        queue: wgpu::Queue,
         should_continue: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> (
         Box<dyn FnOnce() + Send + 'static>,
@@ -1323,7 +1330,6 @@ impl GpuBrushEngine {
         let commit_cell = Arc::clone(&self.commit_pipeline);
         let commit_bgl = self.commit_bgl.clone();
         let (ribbon_bgl, ribbon_cell) = self.ribbon_pipeline.prewarm_handles();
-        let default_paper_cell = self.tip_cache.default_paper_slot();
         let np_task = self
             .natural_paint
             .build_prewarm_task(device.clone(), Arc::clone(&should_continue));
@@ -1352,7 +1358,9 @@ impl GpuBrushEngine {
             let should_continue = Arc::clone(&should_continue);
             let first_stroke_ok = Arc::clone(&first_stroke_ok);
             move || {
-                // Interactive dab stamping + pen-up commit + default paper: needed by every stroke.
+                // Interactive dab stamping + pen-up commit: needed by every stroke.
+                // (No `queue.write_texture` here so background prewarm never contends on
+                // `wgpu-core::PendingWrites` with the render thread!)
                 let steps: Vec<(&'static str, Box<dyn FnOnce()>)> = vec![
                     (
                         "dab_pipelines",
@@ -1372,19 +1380,6 @@ impl GpuBrushEngine {
                                 let _ = commit_cell.get_or_init(|| {
                                     Self::compile_commit_pipeline(&device, &commit_bgl)
                                 });
-                            }
-                        }),
-                    ),
-                    (
-                        "default_paper",
-                        Box::new({
-                            let device = device.clone();
-                            move || {
-                                let _ = TipTextureCache::ensure_default_paper_in_slot(
-                                    &default_paper_cell,
-                                    &device,
-                                    &queue,
-                                );
                             }
                         }),
                     ),
@@ -1607,6 +1602,35 @@ impl GpuBrushEngine {
         }
     }
 
+    fn pin_active_brush_tips(&mut self, brush: &NativeBrushConfig) {
+        let mut keys: Vec<String> = Vec::new();
+        if let Some(ref k) = brush.tip_key {
+            if !k.is_empty() {
+                keys.push(k.clone());
+            }
+        }
+        for k in &brush.sub_tip_keys {
+            if !k.is_empty() {
+                keys.push(k.clone());
+            }
+        }
+        if brush.is_dual_brush_active() {
+            if let Some(ref dual) = brush.dual_brush_config {
+                if let Some(ref k) = dual.tip_key {
+                    if !k.is_empty() {
+                        keys.push(k.clone());
+                    }
+                }
+                for k in &dual.sub_tip_keys {
+                    if !k.is_empty() {
+                        keys.push(k.clone());
+                    }
+                }
+            }
+        }
+        self.tip_cache.set_active_stroke_tips(keys);
+    }
+
     /// Begins a Phase 5 GPU Natural Paint / Multi-Bristle / Color-Mixing stroke session.
     #[allow(clippy::too_many_arguments)]
     pub fn begin_natural_paint_stroke(
@@ -1622,6 +1646,7 @@ impl GpuBrushEngine {
         self.clear_stroke();
         self.doc_width = doc_width.max(1);
         self.doc_height = doc_height.max(1);
+        self.pin_active_brush_tips(&brush);
         self.active_brush = brush.clone();
         self.active = true;
         self.natural_paint
@@ -1908,11 +1933,12 @@ impl GpuBrushEngine {
         queue: &wgpu::Queue,
         tile_pool: &mut GpuTilePool,
     ) -> Result<CommittedNaturalPaintBatch, String> {
-        let batch = self
+        let res = self
             .natural_paint
-            .commit_stroke(device, queue, tile_pool)?;
+            .commit_stroke(device, queue, tile_pool);
         self.active = false;
-        Ok(batch)
+        self.tip_cache.clear_active_stroke_tips();
+        res
     }
 
     /// Cleans one preset's or all presets' persistent dirty GPU brush reservoirs (`autoClean: false`).
@@ -1949,7 +1975,8 @@ impl GpuBrushEngine {
                 self.has_frozen_stroke_origin = true;
             }
             let brush = self.active_brush.clone();
-            let touched = collect_ribbon_touched_tiles(primary_verts);
+            let touched =
+                collect_ribbon_touched_tiles(primary_verts, self.doc_width, self.doc_height);
             let (is_tex, tip_arr, paper_tex, fallback_tip, default_paper) =
                 self.tip_cache.resolve_tip_and_paper_with_fallbacks(
                     device,
@@ -2004,7 +2031,11 @@ impl GpuBrushEngine {
 
         if !secondary_verts.is_empty() {
             if let Some(sec_brush) = self.active_brush.build_secondary_brush_config() {
-                let touched = collect_ribbon_touched_tiles(secondary_verts);
+                let touched = collect_ribbon_touched_tiles(
+                    secondary_verts,
+                    self.doc_width,
+                    self.doc_height,
+                );
                 let (is_tex, tip_arr, _, fallback_tip, default_paper) =
                     self.tip_cache.resolve_tip_and_paper_with_fallbacks(
                         device,
@@ -2076,6 +2107,7 @@ impl GpuBrushEngine {
         self.doc_width = doc_width.max(1);
         self.doc_height = doc_height.max(1);
         self.mono_1bit = mono_1bit || brush.anti_alias == 0;
+        self.pin_active_brush_tips(&brush);
         self.active_brush = brush;
         self.stroke_rand_offset = stroke_rand_offset;
         self.frozen_stroke_origin_doc = [0.0, 0.0];
@@ -2096,6 +2128,7 @@ impl GpuBrushEngine {
         self.resolved_pool.reset();
         self.dirty_post_tiles.clear();
         self.natural_paint.cancel_stroke();
+        self.tip_cache.clear_active_stroke_tips();
         self.has_frozen_stroke_origin = false;
         self.has_frozen_stroke_angle = false;
         self.active = false;
@@ -2162,21 +2195,34 @@ impl GpuBrushEngine {
         let primary_ranges = if p_len == 0 { vec![0..0] } else { primary_ranges };
         for r in primary_ranges {
             // Secondary (dual brush) dabs follow the primary stroke: split them proportionally,
-            // then by budget in case the secondary tip is the large one.
+            // then by budget in case the secondary tip is the large one. Never combine primary +
+            // secondary into one batch if their sum exceeds `budget` (prevents 2x storage overflow).
             let (s0, s1) = if p_len == 0 {
                 (0, s_len)
             } else {
                 (s_len * r.start / p_len, s_len * r.end / p_len)
             };
+            let p_slice = &primary_dabs[r];
             let sec = &secondary_dabs[s0..s1];
-            let mut sec_ranges = self.split_dabs_by_pair_budget(sec, budget).into_iter();
-            let first_sec = sec_ranges.next().unwrap_or(0..0);
-            touched.extend(self.stamp_dabs_batch(
-                device,
-                queue,
-                &primary_dabs[r],
-                &sec[first_sec],
-            ));
+            let p_pairs = self.dab_tile_pairs_total(p_slice);
+            let mut sec_ranges = self
+                .split_dabs_by_pair_budget(sec, budget)
+                .into_iter()
+                .peekable();
+            let first_sec = if let Some(first_r) = sec_ranges.peek() {
+                if p_pairs.saturating_add(self.dab_tile_pairs_total(&sec[first_r.clone()]))
+                    <= budget
+                {
+                    sec_ranges.next().unwrap_or(0..0)
+                } else {
+                    0..0
+                }
+            } else {
+                0..0
+            };
+            if !p_slice.is_empty() || !first_sec.is_empty() {
+                touched.extend(self.stamp_dabs_batch(device, queue, p_slice, &sec[first_sec]));
+            }
             for sr in sec_ranges {
                 touched.extend(self.stamp_dabs_batch(device, queue, &[], &sec[sr]));
             }
@@ -2345,7 +2391,7 @@ impl GpuBrushEngine {
                 }
                 let mut uniform_bytes = vec![0u8; total_tile_jobs * UNIFORM_STRIDE as usize];
                 if !primary_jobs.is_empty() && !primary_use_compute {
-                    let (slot, is_textured, tip_layers, paper_size) =
+                    let (slot, tip_mode, tip_layers, paper_size) =
                         self.resolve_and_cache_dab_bg_protected(device, queue, &primary_brush, None);
                     prim_bg_slot = Some(slot);
                     for (i, (coord, _, _, _, _)) in primary_jobs.iter().enumerate() {
@@ -2355,7 +2401,7 @@ impl GpuBrushEngine {
                                 (coord.tx * TILE_SIZE as i32) as f32,
                                 (coord.ty * TILE_SIZE as i32) as f32,
                             ],
-                            is_textured,
+                            tip_mode,
                             tip_layers,
                             paper_size,
                             true,
@@ -2367,7 +2413,7 @@ impl GpuBrushEngine {
                 }
                 if !secondary_jobs.is_empty() && !secondary_use_compute {
                     if let Some(ref sec_brush) = secondary_brush {
-                        let (slot, is_textured, tip_layers, paper_size) = self
+                        let (slot, tip_mode, tip_layers, paper_size) = self
                             .resolve_and_cache_dab_bg_protected(
                                 device,
                                 queue,
@@ -2383,7 +2429,7 @@ impl GpuBrushEngine {
                                     (coord.tx * TILE_SIZE as i32) as f32,
                                     (coord.ty * TILE_SIZE as i32) as f32,
                                 ],
-                                is_textured,
+                                tip_mode,
                                 tip_layers,
                                 paper_size,
                                 false,
@@ -2564,6 +2610,32 @@ impl GpuBrushEngine {
         pairs.sort_unstable();
         flat_instances.reserve(pairs.len());
 
+        {
+            let pool = if is_primary {
+                &self.primary_pool
+            } else {
+                &self.secondary_pool
+            };
+            let mut new_coords = 0u32;
+            let mut prev_key = None;
+            for &(key, _) in pairs.iter() {
+                if prev_key == Some(key) {
+                    continue;
+                }
+                prev_key = Some(key);
+                let coord =
+                    TileCoord::new((key & 0xFFFF_FFFF) as u32 as i32, (key >> 32) as u32 as i32);
+                if pool.get_slot(&coord).is_none() {
+                    new_coords += 1;
+                }
+            }
+            if is_primary {
+                self.primary_pool.reserve_new_tiles(device, queue, new_coords);
+            } else {
+                self.secondary_pool.reserve_new_tiles(device, queue, new_coords);
+            }
+        }
+
         let mut tile_jobs: Vec<TileJob> = Vec::new();
         let mut newly_touched = Vec::new();
         let mut run_start = 0usize;
@@ -2619,7 +2691,7 @@ impl GpuBrushEngine {
         queue: &wgpu::Queue,
         is_primary: bool,
         brush: &NativeBrushConfig,
-    ) -> (bool, u32, [f32; 2]) {
+    ) -> (u32, u32, [f32; 2]) {
         let (is_tex, tip_arr, paper) = self.tip_cache.resolve_tip_and_paper(
             device,
             queue,
@@ -2628,6 +2700,13 @@ impl GpuBrushEngine {
             brush.paper_texture_key.as_deref(),
             brush.surface_texture_id.as_deref(),
         );
+        let tip_mode = if !is_tex {
+            0u32
+        } else if tip_arr.is_r8_alpha {
+            2u32
+        } else {
+            1u32
+        };
         let tip_layers = tip_arr.layer_count;
         let paper_size = [paper.width as f32, paper.height as f32];
         let pool_gen = if is_primary {
@@ -2638,7 +2717,7 @@ impl GpuBrushEngine {
         let key = (self.dab_compute_res_gen, pool_gen, tip_arr.id, paper.id);
         let idx = usize::from(!is_primary);
         if matches!(&self.cached_dab_compute_bgs[idx], Some((k, _)) if *k == key) {
-            return (is_tex, tip_layers, paper_size);
+            return (tip_mode, tip_layers, paper_size);
         }
         let acc_view = if is_primary {
             &self.primary_pool.array_view
@@ -2690,7 +2769,7 @@ impl GpuBrushEngine {
             ],
         });
         self.cached_dab_compute_bgs[idx] = Some((key, bg));
-        (is_tex, tip_layers, paper_size)
+        (tip_mode, tip_layers, paper_size)
     }
 
     /// Encodes the programmable compute rasterizer for 1..=2 dab streams into `encoder`.
@@ -2720,7 +2799,7 @@ impl GpuBrushEngine {
         ) {
             self.dab_compute_res_gen = self.dab_compute_res_gen.wrapping_add(1);
         }
-        let mut stream_info = [(false, 1u32, [1.0f32, 1.0f32]); 2];
+        let mut stream_info = [(0u32, 1u32, [1.0f32, 1.0f32]); 2];
         for (si, st) in streams.iter().enumerate().take(2) {
             stream_info[si] = self.ensure_dab_compute_bg(device, queue, st.is_primary, st.brush);
         }
@@ -2730,7 +2809,7 @@ impl GpuBrushEngine {
         ubytes.resize(total_jobs * UNIFORM_STRIDE as usize, 0);
         let mut u_idx = 0usize;
         for (si, st) in streams.iter().enumerate() {
-            let (is_tex, tip_layers, paper_size) = stream_info[si];
+            let (tip_mode, tip_layers, paper_size) = stream_info[si];
             for &(coord, slot, is_new, start, count) in st.jobs {
                 let u = self.build_dab_compute_uniforms(
                     st.brush,
@@ -2738,7 +2817,7 @@ impl GpuBrushEngine {
                         (coord.tx * TILE_SIZE as i32) as f32,
                         (coord.ty * TILE_SIZE as i32) as f32,
                     ],
-                    is_tex,
+                    tip_mode,
                     tip_layers,
                     paper_size,
                     st.allow_per_dab_paper,
@@ -2814,7 +2893,7 @@ impl GpuBrushEngine {
         &self,
         brush: &NativeBrushConfig,
         tile_origin_doc: [f32; 2],
-        is_textured: bool,
+        tip_mode: u32,
         tip_layers: u32,
         paper_size: [f32; 2],
         allow_per_dab_paper: bool,
@@ -2842,7 +2921,7 @@ impl GpuBrushEngine {
             _pad0: 0.0,
             _pad1: 0.0,
             flags0: [
-                u32::from(is_textured),
+                tip_mode,
                 u32::from(brush.is_color_tip),
                 u32::from(brush.is_dual_tone_tip),
                 brush.anti_alias.min(3) as u32,
@@ -2894,7 +2973,7 @@ impl GpuBrushEngine {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         brush: &NativeBrushConfig,
-    ) -> (usize, bool, u32, [f32; 2]) {
+    ) -> (usize, u32, u32, [f32; 2]) {
         self.resolve_and_cache_dab_bg_protected(device, queue, brush, None)
     }
 
@@ -2904,7 +2983,7 @@ impl GpuBrushEngine {
         queue: &wgpu::Queue,
         brush: &NativeBrushConfig,
         protect_slot: Option<usize>,
-    ) -> (usize, bool, u32, [f32; 2]) {
+    ) -> (usize, u32, u32, [f32; 2]) {
         let (is_tex, tip_arr, paper) = self.tip_cache.resolve_tip_and_paper(
             device,
             queue,
@@ -2913,6 +2992,13 @@ impl GpuBrushEngine {
             brush.paper_texture_key.as_deref(),
             brush.surface_texture_id.as_deref(),
         );
+        let tip_mode = if !is_tex {
+            0u32
+        } else if tip_arr.is_r8_alpha {
+            2u32
+        } else {
+            1u32
+        };
         let key = (self.dab_uniform_buf_gen, tip_arr.id, paper.id);
         let tip_layers = tip_arr.layer_count;
         let paper_size = [paper.width as f32, paper.height as f32];
@@ -2920,7 +3006,7 @@ impl GpuBrushEngine {
         for (idx, slot) in self.cached_dab_bgs.iter().enumerate() {
             if let Some((k, _)) = slot {
                 if *k == key {
-                    return (idx, is_tex, tip_layers, paper_size);
+                    return (idx, tip_mode, tip_layers, paper_size);
                 }
             }
         }
@@ -2968,14 +3054,14 @@ impl GpuBrushEngine {
             i
         };
         self.cached_dab_bgs[dst_idx] = Some((key, bg));
-        (dst_idx, is_tex, tip_layers, paper_size)
+        (dst_idx, tip_mode, tip_layers, paper_size)
     }
 
     fn build_dab_uniforms(
         &self,
         brush: &NativeBrushConfig,
         tile_origin_doc: [f32; 2],
-        is_textured: bool,
+        tip_mode: u32,
         tip_layers: u32,
         paper_size: [f32; 2],
         allow_per_dab_paper: bool,
@@ -3004,7 +3090,7 @@ impl GpuBrushEngine {
             ],
             stroke_rand_offset: self.stroke_rand_offset,
             flags0: [
-                u32::from(is_textured),
+                tip_mode,
                 u32::from(brush.is_color_tip),
                 u32::from(brush.is_dual_tone_tip),
                 brush.anti_alias.min(3) as u32,
@@ -3098,7 +3184,7 @@ impl GpuBrushEngine {
                 self.dab_uniform_buf_gen = self.dab_uniform_buf_gen.saturating_add(1);
                 self.cached_dab_bgs = [None, None];
             }
-            let (dab_bg_slot, is_textured, tip_layers, paper_size) =
+            let (dab_bg_slot, tip_mode, tip_layers, paper_size) =
                 self.resolve_and_cache_dab_bg(device, queue, brush);
 
             let mut uniform_bytes = vec![0u8; tile_jobs.len() * UNIFORM_STRIDE as usize];
@@ -3109,7 +3195,7 @@ impl GpuBrushEngine {
                         (coord.tx * TILE_SIZE as i32) as f32,
                         (coord.ty * TILE_SIZE as i32) as f32,
                     ],
-                    is_textured,
+                    tip_mode,
                     tip_layers,
                     paper_size,
                     allow_per_dab_paper,
@@ -3592,18 +3678,22 @@ impl GpuBrushEngine {
 
         let brush = self.active_brush.clone();
         let is_direct_replace = self.is_direct_replace_mode();
-        let (dab_bg_slot, raw_is_textured, tip_layers, paper_size) =
+        let (dab_bg_slot, raw_tip_mode, tip_layers, paper_size) =
             self.resolve_and_cache_dab_bg(device, queue, &brush);
         // NaturalPaint uses bristle capsules rather than stamp tips (unless BristleHybrid),
         // so analytical SDF preview dabs cleanly match the brush radius & softness.
-        let is_textured = raw_is_textured
-            && (!brush.is_natural_paint_brush()
-                || brush.render_mode == crate::brush::BrushRenderMode::BristleHybrid);
+        let tip_mode = if !brush.is_natural_paint_brush()
+            || brush.render_mode == crate::brush::BrushRenderMode::BristleHybrid
+        {
+            raw_tip_mode
+        } else {
+            0u32
+        };
 
         let mut u = self.build_dab_uniforms(
             &brush,
             [0.0, 0.0],
-            is_textured,
+            tip_mode,
             tip_layers,
             paper_size,
             !is_direct_replace,
@@ -3816,6 +3906,9 @@ impl GpuBrushEngine {
 
         let tile_bytes = TILE_SIZE * TILE_SIZE * 4;
         let mut tiles = Vec::with_capacity(jobs.len());
+        // Large commits (e.g. filling a whole manga page) compact uniform tiles to their single
+        // RGBA8 pixel while reading back, so the batch never holds hundreds of 256 KiB buffers.
+        let compact_solid_tiles = jobs.len() > 2 * crate::gpu_sync::MAX_COMMIT_CHUNK_TILES;
         let mut dirty_rect = RectI32::empty();
 
         struct InFlightStampCommit {
@@ -3859,7 +3952,14 @@ impl GpuBrushEngine {
             };
             for (i, &(coord, _, _, _, new_ver)) in fl.resolved_jobs.iter().enumerate() {
                 let start = i * tile_bytes;
-                let bytes = mapped[start..start + tile_bytes].to_vec();
+                let src = &mapped[start..start + tile_bytes];
+                let bytes = match compact_solid_tiles
+                    .then(|| crate::tiles::uniform_rgba8_pixel(src))
+                    .flatten()
+                {
+                    Some(px) => px.to_vec(),
+                    None => src.to_vec(),
+                };
                 tiles.push((coord, bytes, new_ver));
             }
             drop(mapped);
@@ -4073,6 +4173,8 @@ impl GpuBrushEngine {
                         cur,
                         &mut tiles,
                     );
+                    // Evict any earlier chunk tiles written to VRAM so CPU & VRAM stay in sync.
+                    gpu_pool.invalidate_layer(doc_id, layer_id);
                     return Err(err);
                 }
             }
@@ -4080,7 +4182,12 @@ impl GpuBrushEngine {
         }
 
         if let Some(last) = prev_in_flight {
-            drain_in_flight(&self.commit_rgba8_readback_bufs, gpu_pool, last, &mut tiles)?;
+            if let Err(err) =
+                drain_in_flight(&self.commit_rgba8_readback_bufs, gpu_pool, last, &mut tiles)
+            {
+                gpu_pool.invalidate_layer(doc_id, layer_id);
+                return Err(err);
+            }
         }
 
         // Clamp dirty rect to document bounds
@@ -4117,6 +4224,7 @@ impl GpuBrushEngine {
         gpu_pool.invalidate_document("__selection_stroke__");
         let mut out = Vec::with_capacity(batch.tiles.len());
         for (coord, rgba, _) in batch.tiles {
+            let rgba = crate::tiles::expand_committed_rgba8(&rgba);
             let mut alpha = vec![0u8; TILE_SIZE * TILE_SIZE];
             for (dst, px) in alpha.iter_mut().zip(rgba.chunks_exact(4)) {
                 *dst = px[3];
@@ -4139,11 +4247,16 @@ impl GpuBrushEngine {
         let aux_thresh = if force_baseline { 4 } else { 16 };
         let prim_target = if force_baseline { 16 } else { 32 };
         let aux_target = if force_baseline { 4 } else { 8 };
+        let mut shrunk_sparse = false;
         if self.primary_pool.capacity > prim_thresh {
-            shrunk |= self.primary_pool.shrink_if_oversized(device, prim_target);
+            shrunk_sparse |= self.primary_pool.shrink_if_oversized(device, prim_target);
         }
         if self.secondary_pool.capacity > aux_thresh {
-            shrunk |= self.secondary_pool.shrink_if_oversized(device, aux_target);
+            shrunk_sparse |= self.secondary_pool.shrink_if_oversized(device, aux_target);
+        }
+        if shrunk_sparse {
+            self.cached_dab_compute_bgs = [None, None];
+            shrunk = true;
         }
         if self.mid_pool.capacity > aux_thresh {
             shrunk |= self.mid_pool.shrink_if_oversized(device, aux_target);
@@ -4179,7 +4292,37 @@ impl GpuBrushEngine {
             self.commit_buf_tile_cap = base_cap;
             shrunk = true;
         }
-        shrunk |= self.natural_paint.pools.shrink_if_oversized(device, force_baseline);
+        // Dab instances (80 B each) and CPU binning scratch grow with the largest stroke ever
+        // drawn (a 2000 px brush can reach hundreds of MiB): return them to baseline when idle.
+        let dab_baseline = 4096usize;
+        let dab_thresh = if force_baseline { dab_baseline } else { 64 * 1024 };
+        if self.dab_instance_cap > dab_thresh {
+            self.dab_instance_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ink-brush-dab-instances"),
+                size: (dab_baseline * std::mem::size_of::<GpuBrushDab>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX
+                    | wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.dab_instance_cap = dab_baseline;
+            self.dab_compute_res_gen = self.dab_compute_res_gen.wrapping_add(1);
+            shrunk = true;
+        }
+        const SCRATCH_KEEP: usize = 16 * 1024;
+        if self.bin_pairs_scratch.capacity() > SCRATCH_KEEP * 4 {
+            self.bin_pairs_scratch = Vec::with_capacity(SCRATCH_KEEP);
+        }
+        if self.uniform_bytes_scratch.capacity() > SCRATCH_KEEP * 16 {
+            self.uniform_bytes_scratch = Vec::with_capacity(SCRATCH_KEEP);
+        }
+        if self.natural_paint.pools.shrink_if_oversized(device, force_baseline) {
+            // Drop cached NaturalPaint/ColorMix BindGroups immediately so freed DX12 textures
+            // (cmix_base, cmix_display, cmix_cov, ground_tex, resized color/height pools) are
+            // not retained via BindGroup Arcs until the next NaturalPaint stroke!
+            self.natural_paint.clear_cached_bind_groups();
+            shrunk = true;
+        }
         shrunk
     }
 

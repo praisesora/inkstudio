@@ -13,10 +13,32 @@ const TIP_SIZE = 128;
 export const HI_TIP_SIZE = 256;
 const PAPER_SIZE = 256;
 export const SURFACE_TEXTURE_SIZE = 1024;
-/** High-DPI texel density multiplier: 2x oversampled texels per document pixel at scale=1.0 */
-export const SURFACE_TEXELS_PER_PX = 2.0;
+
+const MAX_GENERATED_PNG_CACHE = 64;
+const MAX_SURFACE_HEIGHT_CACHE = 3;
 
 const generatedCache = new Map<string, string>();
+
+function getLruEntry<K, V>(cache: Map<K, V>, key: K): V | undefined {
+  const hit = cache.get(key);
+  if (hit === undefined) return undefined;
+  cache.delete(key);
+  cache.set(key, hit);
+  return hit;
+}
+
+function setLruEntry<K, V>(cache: Map<K, V>, key: K, value: V, maxEntries: number): void {
+  if (cache.has(key)) {
+    cache.delete(key);
+  } else {
+    while (cache.size >= maxEntries) {
+      const oldestKey = cache.keys().next().value;
+      if (oldestKey === undefined) break;
+      cache.delete(oldestKey);
+    }
+  }
+  cache.set(key, value);
+}
 
 export function createPrng(seed: number): () => number {
   let a = (seed ^ 0x9e3779b9) | 0;
@@ -197,7 +219,7 @@ export function buildCachedRectPng(
   height: number,
   fill: (data: Uint8ClampedArray, width: number, height: number) => void
 ): string {
-  const hit = generatedCache.get(key);
+  const hit = getLruEntry(generatedCache, key);
   if (hit !== undefined) return hit;
 
   if (typeof document === 'undefined') return '';
@@ -214,17 +236,24 @@ export function buildCachedRectPng(
   if (canvas.width !== width || canvas.height !== height) {
     canvas.width = width;
     canvas.height = height;
-  } else {
+  } else if (typeof ctx.clearRect === 'function') {
     ctx.clearRect(0, 0, width, height);
   }
 
-  const imgData = ctx.createImageData(width, height);
-  fill(imgData.data, width, height);
-  ctx.putImageData(imgData, 0, 0);
+  let url = '';
+  try {
+    const imgData = ctx.createImageData(width, height);
+    fill(imgData.data, width, height);
+    ctx.putImageData(imgData, 0, 0);
+    url = typeof canvas.toDataURL === 'function' ? canvas.toDataURL('image/png') : '';
+  } finally {
+    // Release the shared canvas Skia backing store immediately between on-demand generations
+    canvas.width = 0;
+    canvas.height = 0;
+  }
 
-  const url = typeof canvas.toDataURL === 'function' ? canvas.toDataURL('image/png') : '';
   if (url) {
-    generatedCache.set(key, url);
+    setLruEntry(generatedCache, key, url, MAX_GENERATED_PNG_CACHE);
   }
   return url;
 }
@@ -2480,162 +2509,38 @@ function buildSurfaceHeightField(id: SurfaceTextureId): Uint8Array {
 }
 
 /**
- * Returns the cached 1024x1024 seamless high-DPI surface elevation table [0..255] for a built-in texture ID.
+ * Returns the lazily-generated 1024x1024 seamless high-DPI surface elevation table [0..255]
+ * for a built-in texture ID, backed by a small bounded LRU cache.
  */
 export function getSurfaceTextureHeightField(id: SurfaceTextureId): Uint8Array {
-  const hit = surfaceHeightCache.get(id);
+  const hit = getLruEntry(surfaceHeightCache, id);
   if (hit) return hit;
   const field = buildSurfaceHeightField(id);
-  surfaceHeightCache.set(id, field);
+  setLruEntry(surfaceHeightCache, id, field, MAX_SURFACE_HEIGHT_CACHE);
   return field;
 }
 
-/**
- * Fast bilinear periodic lookup of the high-DPI 1024x1024 surface heightmap in [0..1]
- * using 2x oversampled texel coordinates for razor-sharp grain at 100%-400% zoom.
- */
-export function sampleSurfaceTextureHeight(
-  id: SurfaceTextureId,
-  x: number,
-  y: number,
-  scale: number = 1.0,
-  rotateRad: number = 0
-): number {
-  const table = getSurfaceTextureHeightField(id);
-  const size = SURFACE_TEXTURE_SIZE;
-  const mask = size - 1;
-  const invScale = SURFACE_TEXELS_PER_PX / Math.max(0.05, scale);
-  let px = x * invScale;
-  let py = y * invScale;
-  if (Math.abs(rotateRad) > 1e-4) {
-    const c = Math.cos(rotateRad);
-    const s = Math.sin(rotateRad);
-    const rx = px * c - py * s;
-    const ry = px * s + py * c;
-    px = rx;
-    py = ry;
+// Store compact 64-bit hash + length fingerprints instead of full base64 PNG strings
+// so built-in surface recognition stays intact even after LRU eviction of generatedCache.
+const builtinSurfaceUrlFingerprints = new Set<string>();
+
+function fingerprintSurfaceUrl(url: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < url.length; i++) {
+    const ch = url.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ ((ch + i) & 0xffff), 0x85ebca6b) >>> 0;
   }
-  const fx = Math.floor(px);
-  const fy = Math.floor(py);
-  const tx = px - fx;
-  const ty = py - fy;
-  const x0 = fx & mask;
-  const y0 = fy & mask;
-  const x1 = (fx + 1) & mask;
-  const y1 = (fy + 1) & mask;
-  const v00 = table[y0 * size + x0];
-  const v10 = table[y0 * size + x1];
-  const v01 = table[y1 * size + x0];
-  const v11 = table[y1 * size + x1];
-  const top = v00 + (v10 - v00) * tx;
-  const bot = v01 + (v11 - v01) * tx;
-  return (top + (bot - top) * ty) / 255.0;
+  return `${h1.toString(16)}_${h2.toString(16)}_${url.length}`;
 }
-
-export interface SurfaceGradientField {
-  gx: Int8Array;
-  gy: Int8Array;
-  scaleToUnit: number;
-}
-
-const surfaceGradCache = new Map<SurfaceTextureId, SurfaceGradientField>();
-const builtinSurfaceUrlSet = new Set<string>();
 
 /**
  * Returns true if `url` is one of the procedural PNG data URLs generated by
  * `getSurfaceTextureDataUrl()` for a built-in `SurfaceTextureId`.
  */
 export function isBuiltinSurfaceTextureUrl(url?: string | null): boolean {
-  return Boolean(url && builtinSurfaceUrlSet.has(url));
-}
-
-/**
- * Lazily builds and caches compact 2x-DPI (1024x1024) central-difference gradient fields
- * (gx, gy in Int8 scaled by 1/255) for fast analytical micro-normal shading with zero GC.
- */
-export function getSurfaceTextureGradField(id: SurfaceTextureId): SurfaceGradientField {
-  const hit = surfaceGradCache.get(id);
-  if (hit) return hit;
-
-  const field = getSurfaceTextureHeightField(id);
-  const size = SURFACE_TEXTURE_SIZE;
-  const mask = size - 1;
-  const total = size * size;
-  const gx = new Int8Array(total);
-  const gy = new Int8Array(total);
-
-  for (let y = 0; y < size; y++) {
-    const row = y * size;
-    const rowU = ((y - 1) & mask) * size;
-    const rowD = ((y + 1) & mask) * size;
-    for (let x = 0; x < size; x++) {
-      const dx = (field[row + ((x + 1) & mask)] - field[row + ((x - 1) & mask)]) * 0.5;
-      const dy = (field[rowD + x] - field[rowU + x]) * 0.5;
-      const idx = row + x;
-      gx[idx] = dx > 127 ? 127 : dx < -127 ? -127 : dx >= 0 ? (dx + 0.5) | 0 : (dx - 0.5) | 0;
-      gy[idx] = dy > 127 ? 127 : dy < -127 ? -127 : dy >= 0 ? (dy + 0.5) | 0 : (dy - 0.5) | 0;
-    }
-  }
-
-  const entry: SurfaceGradientField = { gx, gy, scaleToUnit: 1.0 / 255.0 };
-  surfaceGradCache.set(id, entry);
-  return entry;
-}
-
-/**
- * Samples true 2x-DPI analytical surface gradients (dh/dx, dh/dy) directly from the 1024x1024
- * precomputed central-difference gradient field — zero closures, zero stair-step aliasing!
- */
-export function sampleSurfaceTextureGrad(
-  id: SurfaceTextureId,
-  x: number,
-  y: number,
-  scale: number,
-  rotateRad: number,
-  out: { gx: number; gy: number }
-): void {
-  const { gx: gxTable, gy: gyTable, scaleToUnit } = getSurfaceTextureGradField(id);
-  const size = SURFACE_TEXTURE_SIZE;
-  const mask = size - 1;
-  const invScale = SURFACE_TEXELS_PER_PX / Math.max(0.05, scale);
-  let px = x * invScale;
-  let py = y * invScale;
-  let cosR = 1;
-  let sinR = 0;
-  if (Math.abs(rotateRad) > 1e-4) {
-    cosR = Math.cos(rotateRad);
-    sinR = Math.sin(rotateRad);
-    const rx = px * cosR - py * sinR;
-    const ry = px * sinR + py * cosR;
-    px = rx;
-    py = ry;
-  }
-
-  const fx = Math.floor(px);
-  const fy = Math.floor(py);
-  const tx = px - fx;
-  const ty = py - fy;
-  const x0 = fx & mask;
-  const y0 = fy & mask;
-  const x1 = (fx + 1) & mask;
-  const y1 = (fy + 1) & mask;
-  const r0 = y0 * size;
-  const r1 = y1 * size;
-  const i00 = r0 + x0;
-  const i10 = r0 + x1;
-  const i01 = r1 + x0;
-  const i11 = r1 + x1;
-
-  const gxTop = gxTable[i00] + (gxTable[i10] - gxTable[i00]) * tx;
-  const gxBot = gxTable[i01] + (gxTable[i11] - gxTable[i01]) * tx;
-  const dU = (gxTop + (gxBot - gxTop) * ty) * scaleToUnit;
-
-  const gyTop = gyTable[i00] + (gyTable[i10] - gyTable[i00]) * tx;
-  const gyBot = gyTable[i01] + (gyTable[i11] - gyTable[i01]) * tx;
-  const dV = (gyTop + (gyBot - gyTop) * ty) * scaleToUnit;
-
-  out.gx = dU * cosR + dV * sinR;
-  out.gy = -dU * sinR + dV * cosR;
+  return Boolean(url && builtinSurfaceUrlFingerprints.has(fingerprintSurfaceUrl(url)));
 }
 
 /**
@@ -2671,7 +2576,7 @@ export function getSurfaceTextureDataUrl(id: SurfaceTextureId): string {
       }
     }
   });
-  if (url) builtinSurfaceUrlSet.add(url);
+  if (url) builtinSurfaceUrlFingerprints.add(fingerprintSurfaceUrl(url));
   return url;
 }
 

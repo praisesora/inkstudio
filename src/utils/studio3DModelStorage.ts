@@ -25,12 +25,118 @@ interface StoredCustomModelRecord {
   data: ArrayBuffer;
 }
 
-// In-memory fallbacks & parsed template caches
+// Bounded LRU in-memory caches (preventing unbounded 120 MB ArrayBuffer & THREE.Group retention)
+const MAX_MEMORY_BLOB_ENTRIES = 4;
+const MAX_MEMORY_BLOB_BYTES = 64 * 1024 * 1024;
+const MAX_TEMPLATE_CACHE_ENTRIES = 8;
+
 const memoryBlobStore = new Map<string, StoredCustomModelRecord>();
+let memoryBlobStoreBytes = 0;
+// Records saved while IndexedDB is unavailable: RAM holds the ONLY copy, so they are kept out
+// of the bounded LRU above (never evicted, never counted against its byte budget).
+const unpersistedBlobStore = new Map<string, StoredCustomModelRecord>();
 const templateCache = new Map<string, THREE.Group>();
 const inFlightLoads = new Map<string, Promise<THREE.Group>>();
 const inFlightProgressListeners = new Map<string, Set<(ratio: number) => void>>();
 const inFlightLastProgress = new Map<string, number>();
+
+function setMemoryBlobEntry(id: string, record: StoredCustomModelRecord): void {
+  const existing = memoryBlobStore.get(id);
+  if (existing) {
+    memoryBlobStoreBytes = Math.max(0, memoryBlobStoreBytes - existing.data.byteLength);
+    memoryBlobStore.delete(id);
+  }
+  const recBytes = record.data.byteLength;
+  // Do not retain oversized blobs in RAM when IndexedDB persists them (except when IDB unavailable)
+  if (recBytes > MAX_MEMORY_BLOB_BYTES) {
+    return;
+  }
+  while (
+    memoryBlobStore.size >= MAX_MEMORY_BLOB_ENTRIES ||
+    (memoryBlobStore.size > 0 && memoryBlobStoreBytes + recBytes > MAX_MEMORY_BLOB_BYTES)
+  ) {
+    const oldestKey = memoryBlobStore.keys().next().value;
+    if (!oldestKey) break;
+    const evicted = memoryBlobStore.get(oldestKey);
+    memoryBlobStore.delete(oldestKey);
+    if (evicted) {
+      memoryBlobStoreBytes = Math.max(0, memoryBlobStoreBytes - evicted.data.byteLength);
+    }
+  }
+  memoryBlobStore.set(id, record);
+  memoryBlobStoreBytes += recBytes;
+}
+
+function getMemoryBlobEntry(id: string): StoredCustomModelRecord | undefined {
+  const unpersisted = unpersistedBlobStore.get(id);
+  if (unpersisted) return unpersisted;
+  const existing = memoryBlobStore.get(id);
+  if (!existing) return undefined;
+  memoryBlobStore.delete(id);
+  memoryBlobStore.set(id, existing);
+  return existing;
+}
+
+function deleteMemoryBlobEntry(id: string): void {
+  unpersistedBlobStore.delete(id);
+  const existing = memoryBlobStore.get(id);
+  if (existing) {
+    memoryBlobStoreBytes = Math.max(0, memoryBlobStoreBytes - existing.data.byteLength);
+    memoryBlobStore.delete(id);
+  }
+}
+
+// Live `instantiateStudio3DModel` clones share the template's BufferGeometry / Texture GPU
+// resources. A template dropped from the cache is therefore only disposed once its last live
+// instance is released; until then it is parked in `pendingDisposeTemplates`.
+const templateLiveInstances = new Map<THREE.Group, number>();
+const instanceTemplates = new WeakMap<THREE.Object3D, THREE.Group>();
+const pendingDisposeTemplates = new Set<THREE.Group>();
+
+function isTemplateCached(group: THREE.Group): boolean {
+  for (const g of templateCache.values()) {
+    if (g === group) return true;
+  }
+  return false;
+}
+
+/** Disposes `group` now if nothing references it any more, else defers to the last release. */
+function retireTemplateGroup(group: THREE.Group): void {
+  if (isTemplateCached(group)) return;
+  if ((templateLiveInstances.get(group) ?? 0) > 0) {
+    pendingDisposeTemplates.add(group);
+    return;
+  }
+  pendingDisposeTemplates.delete(group);
+  disposeTemplateGroup(group);
+}
+
+function setTemplateCacheEntry(cacheKey: string, group: THREE.Group): void {
+  const existing = templateCache.get(cacheKey);
+  templateCache.delete(cacheKey);
+  if (existing && existing !== group) {
+    retireTemplateGroup(existing);
+  }
+  while (templateCache.size >= MAX_TEMPLATE_CACHE_ENTRIES) {
+    const oldestKey = templateCache.keys().next().value;
+    if (!oldestKey) break;
+    const oldestGroup = templateCache.get(oldestKey);
+    templateCache.delete(oldestKey);
+    if (oldestGroup) {
+      retireTemplateGroup(oldestGroup);
+    }
+  }
+  templateCache.set(cacheKey, group);
+  pendingDisposeTemplates.delete(group);
+}
+
+function getTemplateCacheEntry(cacheKey: string): THREE.Group | undefined {
+  const existing = templateCache.get(cacheKey);
+  if (!existing) return undefined;
+  templateCache.delete(cacheKey);
+  templateCache.set(cacheKey, existing);
+  return existing;
+}
 
 let sharedGltfLoader: GLTFLoader | null = null;
 let sharedObjLoader: OBJLoader | null = null;
@@ -117,12 +223,19 @@ export async function saveCustom3DModelBlob(
 ): Promise<void> {
   const record: StoredCustomModelRecord = {
     ...meta,
-    data: data.slice(0),
+    data,
   };
-  memoryBlobStore.set(meta.id, record);
 
   const db = await openModelsDb();
-  if (!db) return;
+  if (!db) {
+    // Fallback when IndexedDB is unavailable: RAM is the only copy, keep it un-evictable.
+    deleteMemoryBlobEntry(meta.id);
+    unpersistedBlobStore.set(meta.id, record);
+    return;
+  }
+
+  unpersistedBlobStore.delete(meta.id);
+  setMemoryBlobEntry(meta.id, record);
 
   await new Promise<void>((resolve) => {
     try {
@@ -141,7 +254,7 @@ export async function saveCustom3DModelBlob(
 }
 
 export async function loadCustom3DModelBlob(id: string): Promise<StoredCustomModelRecord | null> {
-  const mem = memoryBlobStore.get(id);
+  const mem = getMemoryBlobEntry(id);
   if (mem) return mem;
 
   const db = await openModelsDb();
@@ -154,7 +267,7 @@ export async function loadCustom3DModelBlob(id: string): Promise<StoredCustomMod
       req.onsuccess = () => {
         const rec = req.result as StoredCustomModelRecord | undefined;
         if (rec && rec.data instanceof ArrayBuffer) {
-          memoryBlobStore.set(id, rec);
+          setMemoryBlobEntry(id, rec);
           resolve(rec);
         } else {
           resolve(null);
@@ -168,7 +281,7 @@ export async function loadCustom3DModelBlob(id: string): Promise<StoredCustomMod
 }
 
 export async function deleteCustom3DModelBlob(id: string): Promise<void> {
-  memoryBlobStore.delete(id);
+  deleteMemoryBlobEntry(id);
   evictTemplateFromCache(`custom:${id}`);
 
   const db = await openModelsDb();
@@ -189,23 +302,34 @@ export async function deleteCustom3DModelBlob(id: string): Promise<void> {
 function disposeTemplateGroup(group: THREE.Group): void {
   const geometries = new Set<THREE.BufferGeometry>();
   const materials = new Set<THREE.Material>();
+  const textures = new Set<THREE.Texture>();
+  const collectMaterial = (m: THREE.Material | null | undefined) => {
+    if (!m) return;
+    materials.add(m);
+    for (const val of Object.values(m as unknown as Record<string, unknown>)) {
+      if (val && typeof val === 'object' && (val as THREE.Texture).isTexture) {
+        textures.add(val as THREE.Texture);
+      }
+    }
+  };
   group.traverse((obj) => {
     if ((obj as THREE.Mesh).isMesh) {
       const mesh = obj as THREE.Mesh;
       if (mesh.geometry) geometries.add(mesh.geometry);
       const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
       for (const m of mats) {
-        if (m) materials.add(m);
+        collectMaterial(m);
       }
       const orig = mesh.userData?.originalMaterial as THREE.Material | THREE.Material[] | undefined;
       if (orig) {
         const origList = Array.isArray(orig) ? orig : [orig];
         for (const m of origList) {
-          if (m) materials.add(m);
+          collectMaterial(m);
         }
       }
     }
   });
+  for (const t of textures) t.dispose();
   for (const g of geometries) g.dispose();
   for (const m of materials) m.dispose();
 }
@@ -213,16 +337,17 @@ function disposeTemplateGroup(group: THREE.Group): void {
 export function evictTemplateFromCache(cacheKey: string): void {
   const existing = templateCache.get(cacheKey);
   if (existing) {
-    disposeTemplateGroup(existing);
     templateCache.delete(cacheKey);
+    retireTemplateGroup(existing);
   }
 }
 
 export function clearAllTemplateCache(): void {
-  for (const [, group] of templateCache) {
-    disposeTemplateGroup(group);
-  }
+  const groups = Array.from(templateCache.values());
   templateCache.clear();
+  for (const group of groups) {
+    retireTemplateGroup(group);
+  }
   inFlightLoads.clear();
   inFlightProgressListeners.clear();
   inFlightLastProgress.clear();
@@ -354,7 +479,7 @@ export async function importCustom3DModelFile(file: File): Promise<Studio3DCusto
 
   const buffer = await file.arrayBuffer();
   // Validate by parsing immediately so broken files are rejected before saving
-  const template = await parse3DArrayBuffer(buffer.slice(0), format);
+  const template = await parse3DArrayBuffer(buffer, format);
 
   const id = `custom-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
   const meta: Studio3DCustomModelMeta = {
@@ -365,7 +490,7 @@ export async function importCustom3DModelFile(file: File): Promise<Studio3DCusto
     addedAt: new Date().toISOString(),
   };
 
-  templateCache.set(`custom:${id}`, template);
+  setTemplateCacheEntry(`custom:${id}`, template);
   await saveCustom3DModelBlob(meta, buffer);
   return meta;
 }
@@ -392,22 +517,39 @@ async function fetchArrayBufferWithProgress(
   const chunks: Uint8Array[] = [];
   let loaded = 0;
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (value) {
-      chunks.push(value);
-      loaded += value.byteLength;
-      onProgress(Math.min(0.95, loaded / totalBytes));
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        chunks.push(value);
+        loaded += value.byteLength;
+        onProgress(Math.min(0.95, loaded / totalBytes));
+      }
+    }
+  } catch (err) {
+    try {
+      await reader.cancel();
+    } catch {
+      // ignore cancel errors
+    }
+    throw err;
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore releaseLock errors
     }
   }
 
   const merged = new Uint8Array(loaded);
   let offset = 0;
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.byteLength;
+  for (let i = 0; i < chunks.length; i++) {
+    merged.set(chunks[i], offset);
+    offset += chunks[i].byteLength;
+    chunks[i] = new Uint8Array(0);
   }
+  chunks.length = 0;
   onProgress(1);
   return merged.buffer;
 }
@@ -449,7 +591,7 @@ export async function loadStudio3DTemplate(
   }
 
   const cacheKey = `${sourceType}:${sourceId}`;
-  const cached = templateCache.get(cacheKey);
+  const cached = getTemplateCacheEntry(cacheKey);
   if (cached) {
     options?.onProgress?.(1);
     return cached;
@@ -489,10 +631,10 @@ export async function loadStudio3DTemplate(
             throw new Error('Uploaded 3D model data could not be found in local storage.');
           }
           emitSharedProgress(cacheKey, 0.5);
-          template = await parse3DArrayBuffer(record.data.slice(0), record.format);
+          template = await parse3DArrayBuffer(record.data, record.format);
           emitSharedProgress(cacheKey, 1);
         }
-        templateCache.set(cacheKey, template);
+        setTemplateCacheEntry(cacheKey, template);
         return template;
       } finally {
         inFlightLoads.delete(cacheKey);
@@ -559,6 +701,8 @@ export async function loadStudio3DTemplate(
  */
 export function instantiateStudio3DModel(template: THREE.Group, itemId: string): THREE.Group {
   const clone = template.clone(true);
+  instanceTemplates.set(clone, template);
+  templateLiveInstances.set(template, (templateLiveInstances.get(template) ?? 0) + 1);
   clone.userData.studioItemId = itemId;
   clone.userData.normalizedMinY = template.userData.normalizedMinY ?? -0.95;
   clone.userData.hasEmbeddedTextures = Boolean(template.userData.hasEmbeddedTextures);
@@ -573,4 +717,25 @@ export function instantiateStudio3DModel(template: THREE.Group, itemId: string):
     }
   });
   return clone;
+}
+
+/**
+ * Releases an instance created by `instantiateStudio3DModel` (call when it leaves the scene).
+ * Disposes the shared template GPU resources only if the template was already evicted from the
+ * cache and this was its last live instance. Safe to call more than once.
+ */
+export function releaseStudio3DModelInstance(instance: THREE.Object3D): void {
+  const template = instanceTemplates.get(instance);
+  if (!template) return;
+  instanceTemplates.delete(instance);
+  const next = (templateLiveInstances.get(template) ?? 1) - 1;
+  if (next > 0) {
+    templateLiveInstances.set(template, next);
+    return;
+  }
+  templateLiveInstances.delete(template);
+  if (pendingDisposeTemplates.has(template) && !isTemplateCached(template)) {
+    pendingDisposeTemplates.delete(template);
+    disposeTemplateGroup(template);
+  }
 }

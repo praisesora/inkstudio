@@ -818,10 +818,10 @@ pub async fn check_ffmpeg() -> bool {
         .unwrap_or(false)
 }
 
-pub async fn export_ffmpeg(
+async fn export_ffmpeg_to_temp_file(
     app: &tauri::AppHandle,
     params: FfmpegExportParams<'_>,
-) -> Result<Vec<u8>, String> {
+) -> Result<PathBuf, String> {
     if params.frame_indices.is_empty() {
         return Err("No frames to export".to_string());
     }
@@ -934,11 +934,48 @@ pub async fn export_ffmpeg(
         return Err(format!("FFmpeg failed: {}", stderr));
     }
 
+    Ok(out_path)
+}
+
+pub async fn export_ffmpeg(
+    app: &tauri::AppHandle,
+    params: FfmpegExportParams<'_>,
+) -> Result<Vec<u8>, String> {
+    let out_path = export_ffmpeg_to_temp_file(app, params).await?;
     let bytes = tokio::fs::read(&out_path)
         .await
         .map_err(|e| e.to_string())?;
     let _ = tokio::fs::remove_file(&out_path).await;
     Ok(bytes)
+}
+
+/// Encodes a time-lapse with FFmpeg and moves/copies the resulting `.mp4` directly to `dest_path`
+/// on disk without ever reading the full video into RAM or transferring it through WebView2 IPC.
+pub async fn export_ffmpeg_to_path(
+    app: &tauri::AppHandle,
+    params: FfmpegExportParams<'_>,
+    dest_path: &Path,
+) -> Result<u64, String> {
+    let out_path = export_ffmpeg_to_temp_file(app, params).await?;
+    // Prefer O(1) same-volume rename; fall back to streaming file copy across volumes/drives.
+    let moved = match tokio::fs::rename(&out_path, dest_path).await {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            if let Err(copy_err) = tokio::fs::copy(&out_path, dest_path).await {
+                let _ = tokio::fs::remove_file(&out_path).await;
+                Err(format!("Failed to write exported MP4 to {}: {copy_err}", dest_path.display()))
+            } else {
+                let _ = tokio::fs::remove_file(&out_path).await;
+                Ok(())
+            }
+        }
+    };
+    moved?;
+    let len = tokio::fs::metadata(dest_path)
+        .await
+        .map(|m| m.len())
+        .unwrap_or(0);
+    Ok(len)
 }
 
 /// Converts and downscales a top-down 32-bit BGRA buffer to an even-dimension RGBA buffer

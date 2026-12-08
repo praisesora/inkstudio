@@ -200,13 +200,20 @@ fn build_wal_frame(entry_type: u8, payload: &[u8]) -> Vec<u8> {
 /// first damaged frame, so a torn frame left in the middle would silently hide every frame
 /// appended after it.
 fn append_frame_durable(wal_path: &std::path::Path, frame: &[u8]) -> Result<(), String> {
-    use std::io::Write;
+    use std::io::{Seek, SeekFrom, Write};
+    // Opened with plain `write` + explicit seek-to-end instead of `.append(true)`: on Windows an
+    // append-only handle lacks `FILE_WRITE_DATA`, so the `set_len` rollback of a torn frame below
+    // would always fail with ERROR_ACCESS_DENIED and leave garbage in the WAL. Appends are
+    // serialized by `WAL_IO_LOCK`, so no other writer races the seek.
     let mut file = std::fs::OpenOptions::new()
         .create(true)
-        .append(true)
+        .truncate(false)
+        .write(true)
         .open(wal_path)
         .map_err(|e| format!("Failed to open journal.wal for appending: {}", e))?;
-    let prev_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let prev_len = file
+        .seek(SeekFrom::End(0))
+        .map_err(|e| format!("Failed to seek journal.wal: {}", e))?;
     let res = file
         .write_all(frame)
         .and_then(|_| file.sync_data())
@@ -300,6 +307,7 @@ pub fn parse_wal_frames(wal_bytes: &[u8]) -> Vec<WalEntryData> {
 }
 
 /// Synchronous WAL append for non-async worker threads (must NOT be called on a Tokio worker).
+#[allow(dead_code)]
 pub fn append_wal_entry_blocking(
     session_dir: &std::path::Path,
     entry_type: u8,
@@ -315,6 +323,70 @@ pub fn append_wal_entry_blocking(
         return Ok(());
     }
     append_frame_durable(&session_dir.join("journal.wal"), &frame)
+}
+
+/// Batched synchronous WAL append: frames all payloads into one contiguous write and calls
+/// `sync_data()` ONCE for the entire batch (preventing NTFS fsync storms when hundreds of tiles
+/// change in one scan while preserving atomic torn-write rollback).
+pub fn append_wal_entries_batch_blocking(
+    session_dir: &std::path::Path,
+    entry_type: u8,
+    payloads: &[Vec<u8>],
+) -> Result<(), String> {
+    if payloads.is_empty() {
+        return Ok(());
+    }
+    let mut total_len = 0usize;
+    for p in payloads {
+        if p.len() > MAX_WAL_FRAME_PAYLOAD_BYTES {
+            return Err("WAL payload exceeds 64 MB safety ceiling".to_string());
+        }
+        total_len = total_len.saturating_add(13 + p.len());
+    }
+    let mut combined = Vec::with_capacity(total_len);
+    for p in payloads {
+        combined.extend_from_slice(&build_wal_frame(entry_type, p));
+    }
+    let _wal_guard = WAL_IO_LOCK.blocking_lock();
+    if !session_dir.join("manifest.json").is_file() {
+        return Ok(());
+    }
+    append_frame_durable(&session_dir.join("journal.wal"), &combined)
+}
+
+/// Synchronous checkpoint writer for non-async worker threads (e.g. `raster_journal` when an edit
+/// touches > `MAX_TILES_PER_SCAN` tiles so large edits are never silently dropped before crash).
+pub fn write_checkpoint_blocking(
+    session_dir: &std::path::Path,
+    base_snapshot: &[u8],
+    manifest_json: &str,
+    thumbnail_png: &[u8],
+    wal_watermark: Option<u64>,
+) -> Result<(), String> {
+    let _wal_guard = WAL_IO_LOCK.blocking_lock();
+    if !session_dir.join("manifest.json").is_file() {
+        return Ok(());
+    }
+    write_atomic_blocking(session_dir, "base_snapshot.bin", base_snapshot)?;
+    write_atomic_blocking(session_dir, "manifest.json", manifest_json.as_bytes())?;
+    let wal_path = session_dir.join("journal.wal");
+    let tail = match wal_watermark {
+        Some(mark) => compact_wal(std::fs::read(&wal_path).unwrap_or_default(), mark),
+        None => Vec::new(),
+    };
+    write_atomic_blocking(session_dir, "journal.wal", &tail)?;
+    if !thumbnail_png.is_empty() {
+        let _ = write_atomic_blocking(session_dir, "thumbnail.png", thumbnail_png);
+    }
+    Ok(())
+}
+
+/// Returns current byte length of `session_dir/journal.wal` synchronously (under `WAL_IO_LOCK`).
+pub fn wal_watermark_blocking(session_dir: &std::path::Path) -> u64 {
+    let _wal_guard = WAL_IO_LOCK.blocking_lock();
+    std::fs::metadata(session_dir.join("journal.wal"))
+        .map(|m| m.len())
+        .unwrap_or(0)
 }
 
 /// Current byte length of a session's WAL. Taken *before* a checkpoint snapshot is captured:

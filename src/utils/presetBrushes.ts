@@ -39,7 +39,6 @@ import {
   generateFeatheredHairWispTip,
   generateGouacheBrightChiselTip,
   getSurfaceTextureDataUrl,
-  getSurfaceTextureGradField,
 } from './proceduralBrushTips';
 
 import {
@@ -105,16 +104,26 @@ export const ALL_BUILTIN_BRUSH_SECTIONS: BuiltinBrushSection[] = [
   ...DECORATION_BRUSH_SECTIONS,
 ];
 
+const MAX_PRELOADED_BUILTIN_TIP_IMAGES = 48;
 const preloadedTipImages = new Map<string, HTMLImageElement>();
 export function getPreloadedBuiltinTipImage(dataUrl: string): HTMLImageElement | undefined {
   if (!dataUrl || typeof Image === 'undefined') return undefined;
   const cached = preloadedTipImages.get(dataUrl);
-  if (cached) return cached;
+  if (cached) {
+    preloadedTipImages.delete(dataUrl);
+    preloadedTipImages.set(dataUrl, cached);
+    return cached;
+  }
   const img = new Image();
   img.crossOrigin = 'anonymous';
   img.src = dataUrl;
   if (typeof img.decode === 'function') {
     img.decode().catch(() => {});
+  }
+  while (preloadedTipImages.size >= MAX_PRELOADED_BUILTIN_TIP_IMAGES) {
+    const oldestKey = preloadedTipImages.keys().next().value;
+    if (oldestKey === undefined) break;
+    preloadedTipImages.delete(oldestKey);
   }
   preloadedTipImages.set(dataUrl, img);
   return img;
@@ -3188,110 +3197,7 @@ export function findBuiltinBrush(presetId: BrushPresetId): BuiltinBrushDefinitio
   return ALL_BUILTIN_BRUSH_MAP.get(presetId);
 }
 
-let _assetsPrewarmed = false;
-let _decorationAssetsPrewarmed = false;
-
-function prewarmSingleBuiltinBrush(def: BuiltinBrushDefinition): void {
-  if (def.tipGenerator) {
-    const url = def.tipGenerator();
-    if (url) getPreloadedBuiltinTipImage(url);
-  }
-  if (def.subTipGenerators && def.subTipGenerators.length > 0) {
-    for (let j = 0; j < def.subTipGenerators.length; j++) {
-      const url = def.subTipGenerators[j]();
-      if (url) getPreloadedBuiltinTipImage(url);
-    }
-  }
-  if (def.dualTipGenerator) {
-    const url = def.dualTipGenerator();
-    if (url) getPreloadedBuiltinTipImage(url);
-  }
-  if (def.paperTextureGenerator) {
-    const url = def.paperTextureGenerator();
-    if (url) getPreloadedBuiltinTipImage(url);
-  }
-  if (def.settings.surfaceTextureId) {
-    getSurfaceTextureGradField(def.settings.surfaceTextureId);
-  }
-}
-
-/**
- * Decodes all procedural builtin tip and paper PNG images into browser memory once
- * so the very first stroke on any preset hits already-decoded textures with zero latency.
- */
-export function prewarmBuiltinBrushAssets(): void {
-  if (_assetsPrewarmed || typeof document === 'undefined' || typeof Image === 'undefined') return;
-  _assetsPrewarmed = true;
-  for (let i = 0; i < BUILTIN_BRUSHES.length; i++) {
-    prewarmSingleBuiltinBrush(BUILTIN_BRUSHES[i]);
-  }
-}
-
-/**
- * Lazily prewarms static PNG tip assets for the Decoration tool group on first use.
- */
-export function prewarmDecorationBrushAssets(): void {
-  if (_decorationAssetsPrewarmed || typeof Image === 'undefined') return;
-  _decorationAssetsPrewarmed = true;
-  for (let i = 0; i < DECORATION_BRUSHES.length; i++) {
-    const tips = DECORATION_BRUSHES[i].staticTips;
-    if (!tips) continue;
-    for (let j = 0; j < tips.length; j++) {
-      const url = resolveStaticBrushAssetUrl(tips[j].assetPath);
-      if (url) getPreloadedBuiltinTipImage(url);
-    }
-  }
-}
-
-function isPresetTestRuntime(): boolean {
-  try {
-    const env = (import.meta as unknown as { env?: { MODE?: string; VITEST?: boolean } })?.env;
-    if (env?.MODE === 'test' || env?.VITEST) return true;
-  } catch {
-    // ignore
-  }
-  try {
-    const g = globalThis as unknown as { process?: { env?: Record<string, string | undefined> } };
-    if (g.process?.env?.VITEST || g.process?.env?.NODE_ENV === 'test') return true;
-  } catch {
-    // ignore
-  }
-  return false;
-}
-
-// Schedule non-blocking chunked prewarm in browser environments AFTER initial canvas paint
-// (skipped in Vitest so unit tests never pay background procedural tip rasterization).
-if (typeof window !== 'undefined' && typeof document !== 'undefined' && !isPresetTestRuntime()) {
-  type IdleDeadlineLike = { timeRemaining: () => number };
-  type RicFn = (cb: (deadline?: IdleDeadlineLike) => void, opts?: { timeout?: number }) => number;
-  const ric = (window as unknown as { requestIdleCallback?: RicFn }).requestIdleCallback;
-  const scheduleWarm =
-    typeof ric === 'function'
-      ? (cb: (deadline?: IdleDeadlineLike) => void) => ric(cb, { timeout: 2000 })
-      : (cb: (deadline?: IdleDeadlineLike) => void) => window.setTimeout(() => cb(), 48);
-
-  let nextWarmIndex = 0;
-  const runWarmChunk = (deadline?: IdleDeadlineLike) => {
-    if (_assetsPrewarmed) return;
-    const maxPerChunk = deadline ? 4 : 2;
-    let processed = 0;
-    while (nextWarmIndex < BUILTIN_BRUSHES.length && processed < maxPerChunk) {
-      if (processed > 0 && deadline && deadline.timeRemaining() < 5) break;
-      prewarmSingleBuiltinBrush(BUILTIN_BRUSHES[nextWarmIndex]);
-      nextWarmIndex++;
-      processed++;
-    }
-    if (nextWarmIndex < BUILTIN_BRUSHES.length) {
-      scheduleWarm(runWarmChunk);
-    } else {
-      _assetsPrewarmed = true;
-      prewarmDecorationBrushAssets();
-    }
-  };
-  // Defer start until after splash handoff and initial canvas frame settle
-  window.setTimeout(() => scheduleWarm(runWarmChunk), 800);
-}
-
+const MAX_RESOLVED_BUILTIN_CONFIGS = 24;
 const resolvedBuiltinConfigCache = new Map<BrushPresetId, Partial<BrushSettings>>();
 
 /**
@@ -3300,6 +3206,8 @@ const resolvedBuiltinConfigCache = new Map<BrushPresetId, Partial<BrushSettings>
 export function getBuiltinBrushConfig(presetId: BrushPresetId): Partial<BrushSettings> | null {
   const cached = resolvedBuiltinConfigCache.get(presetId);
   if (cached) {
+    resolvedBuiltinConfigCache.delete(presetId);
+    resolvedBuiltinConfigCache.set(presetId, cached);
     return cached.dualBrushConfig
       ? { ...cached, dualBrushConfig: { ...cached.dualBrushConfig } }
       : { ...cached };
@@ -3418,6 +3326,11 @@ export function getBuiltinBrushConfig(presetId: BrushPresetId): Partial<BrushSet
     Boolean(def.dualTipGenerator && !dualTipDataUrl) ||
     Boolean(def.paperTextureGenerator && !paperTexture);
   if (!expectedGenerated) {
+    while (resolvedBuiltinConfigCache.size >= MAX_RESOLVED_BUILTIN_CONFIGS) {
+      const oldestKey = resolvedBuiltinConfigCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      resolvedBuiltinConfigCache.delete(oldestKey);
+    }
     resolvedBuiltinConfigCache.set(presetId, built);
   }
 

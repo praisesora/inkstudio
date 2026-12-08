@@ -333,6 +333,26 @@ impl GpuToolPreviewOverlay {
         self.replaced_layer_id = None;
     }
 
+    /// Releases the lazily-allocated preview GPU pipeline & uniform buffer when no overlay is active.
+    pub fn release_gpu_if_idle(&mut self) {
+        if self.active_tex.is_none() {
+            self.gpu = None;
+        }
+    }
+
+    /// Estimated VRAM bytes currently occupied by the active tool preview texture.
+    pub fn allocated_vram_bytes(&self) -> u64 {
+        let mut bytes = if self.gpu.is_some() {
+            std::mem::size_of::<ToolOverlayUniforms>() as u64
+        } else {
+            0
+        };
+        if let Some((_, _, _, rect, _)) = &self.active_tex {
+            bytes = bytes.saturating_add((rect.width as u64) * (rect.height as u64) * 4);
+        }
+        bytes
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn encode(
         &self,

@@ -72,6 +72,15 @@ pub fn wait_for_buffer_map(
     res
 }
 
+/// True when `err` (from [`wait_for_buffer_map`]) means the GPU itself stopped answering
+/// (poll failure, timeout, or a dropped map callback) rather than a local mapping problem.
+/// Callers escalate these to device-lost recovery instead of just dropping the operation.
+pub fn is_gpu_wait_failure(err: &str) -> bool {
+    err.contains("GPU wait failed")
+        || err.contains("buffer map timed out")
+        || err.contains("map callback dropped")
+}
+
 /// Waits (bounded by [`GPU_MAP_TIMEOUT`]) for all submitted GPU work. Use instead of
 /// `poll(PollType::wait_indefinitely())`, which has no upper bound on a wedged device.
 pub fn wait_idle(device: &wgpu::Device) -> Result<(), String> {

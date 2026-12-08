@@ -87,6 +87,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 const MIPMAP_UNIFORM_STRIDE: u64 = 256;
+const MIN_POOL_CAPACITY: u32 = 16;
+const INITIAL_POOL_CAPACITY: u32 = 64;
+const COLOR_GROW_STEP_SMALL: u32 = 64;
+const COLOR_GROW_STEP_LARGE: u32 = 128;
+const INITIAL_MASK_CAPACITY: u32 = 32;
+const MASK_GROW_STEP: u32 = 64;
+const INITIAL_IMPASTO_CAPACITY: u32 = 32;
+const IMPASTO_GROW_STEP: u32 = 64;
 static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(1);
 
 /// WGSL Compute Shader for 2×2 premultiplied-alpha box-filtered mipmap downsampling
@@ -319,6 +327,25 @@ pub struct GpuPoolStats {
     pub mipmaps_generated: u64,
 }
 
+/// Color `Rgba16Float` `Texture2DArray` backing store held behind an `Option` so shrinking can
+/// strictly drop the old D3D12 resource BEFORE allocating the smaller replacement (zero 2× peak).
+struct ColorGpuAtlas {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+}
+
+/// Lazily-allocated `R8Unorm` `Texture2DArray` storing sparse `256×256` 8-bit layer mask tiles
+/// (64 KB/slot). Allocated only when a document actually renders or uploads layer mask tiles.
+struct MaskGpuAtlas {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    capacity: u32,
+    slots: Vec<SlotRecord>,
+    free_slots: Vec<u32>,
+    clock_hand: usize,
+    key_to_slot: FxHashMap<GpuTileKey, u32>,
+}
+
 /// Lazily-allocated `R16Float` `Texture2DArray` storing sparse `256×256` impasto heightfield tiles
 /// (128 KB/slot). Allocated only when a document actually paints or loads impasto height tiles.
 struct ImpastoGpuAtlas {
@@ -342,8 +369,7 @@ pub struct MipmapBatchJob {
 /// L1 GPU VRAM tiled atlas (`256×256×N` `Rgba16Float`) + LRU allocator + compute mipmap generator.
 pub struct GpuTilePool {
     atlas_id: u64,
-    atlas_texture: wgpu::Texture,
-    atlas_array_view: wgpu::TextureView,
+    color_atlas: Option<ColorGpuAtlas>,
     capacity: u32,
     max_grow_capacity: u32,
 
@@ -354,22 +380,21 @@ pub struct GpuTilePool {
     mipmap_uniform_buf: wgpu::Buffer,
     mipmap_uniform_cap: usize,
     mipmap_uniform_staging: Vec<u8>,
-    mipmap_bind_group: wgpu::BindGroup,
+    mipmap_bind_group: Option<wgpu::BindGroup>,
     mipmap_pipeline: Arc<OnceLock<wgpu::ComputePipeline>>,
 
-    // Compact R8Unorm 2D array pool for non-destructive 8-bit layer mask tiles (64 KB/slot)
-    mask_atlas_texture: wgpu::Texture,
-    mask_atlas_view: wgpu::TextureView,
-    mask_capacity: u32,
-    mask_slots: Vec<SlotRecord>,
-    mask_free_slots: Vec<u32>,
-    mask_clock_hand: usize,
-    mask_key_to_slot: FxHashMap<GpuTileKey, u32>,
+    // Lazily-allocated R8Unorm 2D array pool for non-destructive 8-bit layer mask tiles (64 KB/slot)
+    mask_atlas: Option<MaskGpuAtlas>,
+    mask_desired_capacity: u32,
+    mask_max_capacity: u32,
+    _dummy_mask_tex: wgpu::Texture,
+    dummy_mask_view: wgpu::TextureView,
 
     // Lazily-allocated R16Float 2D array pool for persistent 3D impasto heightfield tiles (128 KB/slot)
     impasto_atlas: Option<ImpastoGpuAtlas>,
     impasto_atlas_id: u64,
     impasto_desired_capacity: u32,
+    impasto_max_capacity: u32,
     _dummy_impasto_tex: wgpu::Texture,
     dummy_impasto_view: wgpu::TextureView,
 
@@ -403,21 +428,28 @@ pub struct GpuTilePool {
 }
 
 impl GpuTilePool {
-    /// Creates a new L1 GPU VRAM tile atlas sized for `vram_budget_bytes` (clamped safely to
-    /// hardware `max_texture_array_layers`, minimum 16 slots so small test pools always work).
+    /// Creates a new L1 GPU VRAM tile atlas capped strictly at `vram_budget_bytes` (clamped safely
+    /// to hardware `max_texture_array_layers`, minimum 16 slots so small test pools always work).
+    ///
+    /// Starts with a compact initial allocation (`<= 64` color slots = 32 MiB) and grows on demand
+    /// in fixed steps strictly capped at `vram_budget_bytes`. Both mask and impasto atlases are
+    /// allocated lazily on first use (0 bytes until a layer actually has mask or impasto tiles).
     pub fn new(device: &wgpu::Device, vram_budget_bytes: u64) -> Self {
-        let max_layers = device.limits().max_texture_array_layers.max(16);
-        let desired_slots = (vram_budget_bytes / BYTES_16F as u64).clamp(16, max_layers as u64) as u32;
-        let capacity = desired_slots.min(max_layers);
-        let max_grow_capacity = (vram_budget_bytes
-            .saturating_mul(4)
-            .max(1024 * 1024 * 1024)
-            / BYTES_16F as u64)
-            .clamp(capacity as u64, max_layers as u64) as u32;
-        let mask_capacity = (capacity / 4).clamp(16, max_layers);
+        let max_layers = device
+            .limits()
+            .max_texture_array_layers
+            .max(MIN_POOL_CAPACITY);
+        let budget_slots = (vram_budget_bytes / BYTES_16F as u64)
+            .clamp(MIN_POOL_CAPACITY as u64, max_layers as u64) as u32;
+        let max_grow_capacity = budget_slots;
+        let capacity = budget_slots.min(INITIAL_POOL_CAPACITY);
+        let mask_max_capacity = (max_grow_capacity / 4).clamp(MIN_POOL_CAPACITY, max_layers);
+        let mask_desired_capacity = mask_max_capacity.min(INITIAL_MASK_CAPACITY);
+        let impasto_max_capacity = (max_grow_capacity / 2).clamp(MIN_POOL_CAPACITY, max_layers);
+        let impasto_desired_capacity = impasto_max_capacity.min(INITIAL_IMPASTO_CAPACITY);
 
         let (atlas_texture, atlas_array_view) = Self::create_atlas_texture(device, capacity);
-        let (mask_atlas_texture, mask_atlas_view) = Self::create_mask_atlas(device, mask_capacity);
+        let (_dummy_mask_tex, dummy_mask_view) = Self::create_dummy_mask_atlas(device);
 
         let (mipmap_scratch_tex, mipmap_scratch_view) = Self::create_mipmap_scratch(device, 1);
 
@@ -479,16 +511,15 @@ impl GpuTilePool {
 
         let slots = (0..capacity).map(|_| SlotRecord::empty()).collect();
         let free_slots: Vec<u32> = (0..capacity).rev().collect();
-        let mask_slots = (0..mask_capacity).map(|_| SlotRecord::empty()).collect();
-        let mask_free_slots: Vec<u32> = (0..mask_capacity).rev().collect();
 
         let (_dummy_impasto_tex, dummy_impasto_view) = Self::create_dummy_impasto_atlas(device);
-        let impasto_desired_capacity = (capacity / 2).clamp(32, max_layers);
 
         Self {
             atlas_id: NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed),
-            atlas_texture,
-            atlas_array_view,
+            color_atlas: Some(ColorGpuAtlas {
+                texture: atlas_texture,
+                view: atlas_array_view,
+            }),
             capacity,
             max_grow_capacity,
             mipmap_scratch_tex,
@@ -497,21 +528,17 @@ impl GpuTilePool {
             mipmap_uniform_buf,
             mipmap_uniform_cap,
             mipmap_uniform_staging: Vec::with_capacity(64 * MIPMAP_UNIFORM_STRIDE as usize),
-            mipmap_bind_group,
+            mipmap_bind_group: Some(mipmap_bind_group),
             mipmap_pipeline,
-            mask_atlas_texture,
-            mask_atlas_view,
-            mask_capacity,
-            mask_slots,
-            mask_free_slots,
-            mask_clock_hand: 0,
-            mask_key_to_slot: FxHashMap::with_capacity_and_hasher(
-                mask_capacity as usize,
-                Default::default(),
-            ),
+            mask_atlas: None,
+            mask_desired_capacity,
+            mask_max_capacity,
+            _dummy_mask_tex,
+            dummy_mask_view,
             impasto_atlas: None,
             impasto_atlas_id: 0,
             impasto_desired_capacity,
+            impasto_max_capacity,
             _dummy_impasto_tex,
             dummy_impasto_view,
             upload_rgba16f_scratch: Vec::new(),
@@ -543,7 +570,6 @@ impl GpuTilePool {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn with_shared_mipmap(
         mut self,
         device: &wgpu::Device,
@@ -551,15 +577,30 @@ impl GpuTilePool {
         pipeline: Arc<OnceLock<wgpu::ComputePipeline>>,
     ) -> Self {
         self.mipmap_bgl = bgl;
-        self.mipmap_bind_group = Self::create_mipmap_bind_group(
+        let atlas_view = &self.color_atlas().view;
+        self.mipmap_bind_group = Some(Self::create_mipmap_bind_group(
             device,
             &self.mipmap_bgl,
             &self.mipmap_uniform_buf,
-            &self.atlas_array_view,
+            atlas_view,
             &self.mipmap_scratch_view,
-        );
+        ));
         self.mipmap_pipeline = pipeline;
         self
+    }
+
+    #[inline]
+    fn color_atlas(&self) -> &ColorGpuAtlas {
+        self.color_atlas
+            .as_ref()
+            .expect("GpuTilePool color atlas must be present")
+    }
+
+    #[inline]
+    fn initial_capacity(&self) -> u32 {
+        self.max_grow_capacity
+            .min(INITIAL_POOL_CAPACITY)
+            .max(MIN_POOL_CAPACITY.min(self.max_grow_capacity))
     }
 
     pub(crate) fn mipmap_prewarm_handles(
@@ -664,13 +705,14 @@ impl GpuTilePool {
             mapped_at_creation: false,
         });
         self.mipmap_uniform_cap = new_cap;
-        self.mipmap_bind_group = Self::create_mipmap_bind_group(
+        let atlas_view = &self.color_atlas().view;
+        self.mipmap_bind_group = Some(Self::create_mipmap_bind_group(
             device,
             &self.mipmap_bgl,
             &self.mipmap_uniform_buf,
-            &self.atlas_array_view,
+            atlas_view,
             &self.mipmap_scratch_view,
-        );
+        ));
     }
 
     /// Unique monotonic ID for this pool's color+mask atlas texture views (for compositor BG caching).
@@ -846,6 +888,47 @@ impl GpuTilePool {
         (texture, view)
     }
 
+    fn create_dummy_mask_atlas(device: &wgpu::Device) -> (wgpu::Texture, wgpu::TextureView) {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ink-dummy-mask-r8"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("ink-dummy-mask-r8-view"),
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        (texture, view)
+    }
+
+    fn create_mask_atlas_struct(device: &wgpu::Device, capacity: u32) -> MaskGpuAtlas {
+        let (texture, view) = Self::create_mask_atlas(device, capacity);
+        let slots = (0..capacity).map(|_| SlotRecord::empty()).collect();
+        let free_slots: Vec<u32> = (0..capacity).rev().collect();
+        MaskGpuAtlas {
+            texture,
+            view,
+            capacity,
+            slots,
+            free_slots,
+            clock_hand: 0,
+            key_to_slot: FxHashMap::with_capacity_and_hasher(
+                capacity as usize,
+                Default::default(),
+            ),
+        }
+    }
+
     fn create_mask_atlas(
         device: &wgpu::Device,
         capacity: u32,
@@ -981,16 +1064,20 @@ impl GpuTilePool {
     /// Pins a mask atlas slot so LRU eviction will not evict it until unpinned.
     #[inline]
     pub fn pin_mask_slot(&mut self, slot: u32) {
-        if let Some(rec) = self.mask_slots.get_mut(slot as usize) {
-            rec.pin_count = rec.pin_count.saturating_add(1);
+        if let Some(atlas) = self.mask_atlas.as_mut() {
+            if let Some(rec) = atlas.slots.get_mut(slot as usize) {
+                rec.pin_count = rec.pin_count.saturating_add(1);
+            }
         }
     }
 
     /// Unpins a mask atlas slot.
     #[inline]
     pub fn unpin_mask_slot(&mut self, slot: u32) {
-        if let Some(rec) = self.mask_slots.get_mut(slot as usize) {
-            rec.pin_count = rec.pin_count.saturating_sub(1);
+        if let Some(atlas) = self.mask_atlas.as_mut() {
+            if let Some(rec) = atlas.slots.get_mut(slot as usize) {
+                rec.pin_count = rec.pin_count.saturating_sub(1);
+            }
         }
     }
 
@@ -1022,8 +1109,10 @@ impl GpuTilePool {
         }
         self.pinned_slots_count = 0;
         self.in_flight_gen = 0;
-        for rec in &mut self.mask_slots {
-            rec.pin_count = 0;
+        if let Some(atlas) = self.mask_atlas.as_mut() {
+            for rec in &mut atlas.slots {
+                rec.pin_count = 0;
+            }
         }
         if let Some(atlas) = self.impasto_atlas.as_mut() {
             for rec in &mut atlas.slots {
@@ -1042,22 +1131,35 @@ impl GpuTilePool {
 
     #[inline]
     pub fn atlas_texture(&self) -> &wgpu::Texture {
-        &self.atlas_texture
+        &self.color_atlas().texture
     }
 
     #[inline]
     pub fn atlas_view(&self) -> &wgpu::TextureView {
-        &self.atlas_array_view
+        &self.color_atlas().view
     }
 
+    /// Returns the lazily-allocated `R8Unorm` mask `Texture2DArray` view
+    /// (or a 1×1×1 dummy view when no mask tiles have been uploaded yet).
     #[inline]
     pub fn mask_atlas_view(&self) -> &wgpu::TextureView {
-        &self.mask_atlas_view
+        self.mask_atlas
+            .as_ref()
+            .map(|a| &a.view)
+            .unwrap_or(&self.dummy_mask_view)
     }
 
     #[inline]
     pub fn mask_atlas_texture(&self) -> &wgpu::Texture {
-        &self.mask_atlas_texture
+        self.mask_atlas
+            .as_ref()
+            .map(|a| &a.texture)
+            .unwrap_or(&self._dummy_mask_tex)
+    }
+
+    #[inline]
+    pub fn has_mask_atlas(&self) -> bool {
+        self.mask_atlas.is_some()
     }
 
     /// Returns the lazily-allocated `R16Float` impasto heightfield `Texture2DArray` view
@@ -1094,11 +1196,165 @@ impl GpuTilePool {
 
     #[inline]
     pub fn mask_capacity(&self) -> u32 {
-        self.mask_capacity
+        self.mask_atlas
+            .as_ref()
+            .map(|a| a.capacity)
+            .unwrap_or(self.mask_desired_capacity)
+    }
+
+    /// Updates the VRAM budget ceiling in-place if the currently allocated color, mask, and impasto
+    /// atlases already fit within `vram_budget_bytes` (ZERO reallocation, ZERO flush, ZERO pipeline
+    /// loss). Returns `false` when the pool must shrink below its current allocated capacity.
+    pub fn try_update_budget_in_place(
+        &mut self,
+        device: &wgpu::Device,
+        vram_budget_bytes: u64,
+    ) -> bool {
+        let max_layers = device
+            .limits()
+            .max_texture_array_layers
+            .max(MIN_POOL_CAPACITY);
+        let new_budget_slots = (vram_budget_bytes / BYTES_16F as u64)
+            .clamp(MIN_POOL_CAPACITY as u64, max_layers as u64) as u32;
+        let new_mask_max = (new_budget_slots / 4).clamp(MIN_POOL_CAPACITY, max_layers);
+        let new_impasto_max = (new_budget_slots / 2).clamp(MIN_POOL_CAPACITY, max_layers);
+        let mask_exceeds = self
+            .mask_atlas
+            .as_ref()
+            .is_some_and(|a| a.capacity > new_mask_max);
+        let impasto_exceeds = self
+            .impasto_atlas
+            .as_ref()
+            .is_some_and(|a| a.capacity > new_impasto_max);
+        if self.capacity > new_budget_slots || mask_exceeds || impasto_exceeds {
+            return false;
+        }
+        self.max_grow_capacity = new_budget_slots;
+        self.mask_max_capacity = new_mask_max;
+        self.mask_desired_capacity = new_mask_max.min(INITIAL_MASK_CAPACITY);
+        self.impasto_max_capacity = new_impasto_max;
+        self.impasto_desired_capacity = new_impasto_max.min(INITIAL_IMPASTO_CAPACITY);
+        true
+    }
+
+    /// Returns `true` if `shrink_if_idle(device, max_resident_to_shrink)` would reclaim GPU VRAM
+    /// (so callers can clear cached compositor `BindGroup`s ONLY when an atlas is actually about
+    /// to be dropped or shrunk).
+    pub fn needs_idle_shrink(&self, max_resident_to_shrink: usize) -> bool {
+        if self.pinned_slots_count > 0 || self.in_flight_gen != 0 {
+            return false;
+        }
+        let target_cap = self.initial_capacity();
+        let can_shrink_color =
+            self.capacity > target_cap && self.key_to_slot.len() <= max_resident_to_shrink;
+        let can_drop_mask = self
+            .mask_atlas
+            .as_ref()
+            .is_some_and(|a| a.key_to_slot.is_empty() && a.slots.iter().all(|s| s.pin_count == 0));
+        let can_drop_impasto = self
+            .impasto_atlas
+            .as_ref()
+            .is_some_and(|a| a.key_to_slot.is_empty() && a.slots.iter().all(|s| s.pin_count == 0));
+        can_shrink_color || can_drop_mask || can_drop_impasto
+    }
+
+    /// Shrinks the color atlas back to its small initial slot count when idle/empty (or holding
+    /// at most `max_resident_to_shrink` document tiles) and drops empty lazy mask/impasto atlases.
+    ///
+    /// Strictly waits for GPU idle and drops the old D3D12 texture BEFORE creating the smaller
+    /// replacement so peak VRAM never doubles. Callers must clear cached compositor bind groups
+    /// first so no stale `BindGroup` keeps old textures alive.
+    pub fn shrink_if_idle(
+        &mut self,
+        device: &wgpu::Device,
+        max_resident_to_shrink: usize,
+    ) -> bool {
+        if self.pinned_slots_count > 0 || self.in_flight_gen != 0 {
+            return false;
+        }
+        let target_cap = self.initial_capacity();
+        let can_shrink_color =
+            self.capacity > target_cap && self.key_to_slot.len() <= max_resident_to_shrink;
+        let can_drop_mask = self
+            .mask_atlas
+            .as_ref()
+            .is_some_and(|a| a.key_to_slot.is_empty() && a.slots.iter().all(|s| s.pin_count == 0));
+        let can_drop_impasto = self
+            .impasto_atlas
+            .as_ref()
+            .is_some_and(|a| a.key_to_slot.is_empty() && a.slots.iter().all(|s| s.pin_count == 0));
+
+        if !can_shrink_color && !can_drop_mask && !can_drop_impasto {
+            return false;
+        }
+
+        let _ = crate::gpu_sync::wait_idle(device);
+
+        if can_drop_mask {
+            self.mask_atlas = None;
+            self.atlas_id = NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed);
+        }
+        if can_drop_impasto {
+            self.impasto_atlas = None;
+            self.impasto_atlas_id = 0;
+        }
+        if can_shrink_color {
+            self.key_to_slot.clear();
+            self.solid_color_to_slot.clear();
+            self.mipmap_bind_group = None;
+            self.color_atlas = None;
+            // Flush wgpu-core deferred resource destruction so D3D12 frees the oversized texture
+            // BEFORE allocating the compact initial replacement.
+            let _ = device.poll(wgpu::PollType::Poll);
+
+            let (texture, view) = Self::create_atlas_texture(device, target_cap);
+            self.mipmap_bind_group = Some(Self::create_mipmap_bind_group(
+                device,
+                &self.mipmap_bgl,
+                &self.mipmap_uniform_buf,
+                &view,
+                &self.mipmap_scratch_view,
+            ));
+            self.color_atlas = Some(ColorGpuAtlas { texture, view });
+            self.capacity = target_cap;
+            self.slots = (0..target_cap).map(|_| SlotRecord::empty()).collect();
+            self.free_slots = (0..target_cap).rev().collect();
+            self.clock_hand = 0;
+            self.atlas_id = NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed);
+        } else {
+            let _ = device.poll(wgpu::PollType::Poll);
+        }
+        self.prune_unreferenced_layer_interns();
+
+        true
+    }
+
+    /// Drops interned layer ids that no resident key (color, mask or impasto) references any
+    /// more. Ids come from a monotonic counter, so a re-interned layer never aliases a stale key.
+    fn prune_unreferenced_layer_interns(&mut self) {
+        let mut live: HashSet<u32> = HashSet::with_capacity(self.layer_intern.len());
+        live.extend(self.key_to_slot.keys().map(|k| k.layer_id));
+        if let Some(atlas) = self.mask_atlas.as_ref() {
+            live.extend(atlas.key_to_slot.keys().map(|k| k.layer_id));
+        }
+        if let Some(atlas) = self.impasto_atlas.as_ref() {
+            live.extend(atlas.key_to_slot.keys().map(|k| k.layer_id));
+        }
+        self.layer_intern.retain(|_, id| live.contains(id));
     }
 
     pub fn stats(&self) -> GpuPoolStats {
         let used = (self.key_to_slot.len() + self.solid_color_to_slot.len()) as u32;
+        let (mask_used_bytes, mask_cap_bytes) = self
+            .mask_atlas
+            .as_ref()
+            .map(|a| {
+                (
+                    a.key_to_slot.len() as u64 * (TILE_SIZE * TILE_SIZE) as u64,
+                    a.capacity as u64 * (TILE_SIZE * TILE_SIZE) as u64,
+                )
+            })
+            .unwrap_or((0, 0));
         let (imp_used_bytes, imp_cap_bytes) = self
             .impasto_atlas
             .as_ref()
@@ -1112,11 +1368,9 @@ impl GpuTilePool {
         GpuPoolStats {
             slots_used: used,
             slots_capacity: self.capacity,
-            used_bytes: used as u64 * BYTES_16F as u64
-                + self.mask_key_to_slot.len() as u64 * (TILE_SIZE * TILE_SIZE) as u64
-                + imp_used_bytes,
+            used_bytes: used as u64 * BYTES_16F as u64 + mask_used_bytes + imp_used_bytes,
             capacity_bytes: self.capacity as u64 * BYTES_16F as u64
-                + self.mask_capacity as u64 * (TILE_SIZE * TILE_SIZE) as u64
+                + mask_cap_bytes
                 + imp_cap_bytes,
             evictions: self.evictions,
             mipmaps_generated: self.mipmaps_generated,
@@ -1188,7 +1442,12 @@ impl GpuTilePool {
         for chunk in self.upload_rgba16f_scratch.chunks_exact_mut(8) {
             chunk.copy_from_slice(&px);
         }
-        Self::write_rgba16f_slice(&self.atlas_texture, queue, slot, &self.upload_rgba16f_scratch);
+        Self::write_rgba16f_slice(
+            &self.color_atlas().texture,
+            queue,
+            slot,
+            &self.upload_rgba16f_scratch,
+        );
         slot
     }
 
@@ -1211,9 +1470,10 @@ impl GpuTilePool {
 
     /// Looks up a resident GPU mask tile slot and touches its monotonic LRU sequence.
     pub fn get_mask_slot(&mut self, key: &GpuTileKey) -> Option<u32> {
-        let &slot = self.mask_key_to_slot.get(key)?;
         let seq = self.next_access_seq();
-        let rec = &mut self.mask_slots[slot as usize];
+        let atlas = self.mask_atlas.as_mut()?;
+        let &slot = atlas.key_to_slot.get(key)?;
+        let rec = &mut atlas.slots[slot as usize];
         rec.last_access_seq = seq;
         rec.ref_bit = true;
         Some(slot)
@@ -1230,17 +1490,22 @@ impl GpuTilePool {
         Some(slot)
     }
 
-    /// Grows the `R16Float` impasto atlas texture array if all slots are pinned and capacity < max_layers.
+    /// Grows the `R16Float` impasto atlas texture array in bounded fixed steps (`+64` slots),
+    /// strictly capped at `impasto_max_capacity`.
     fn try_grow_impasto_atlas(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
-        let max_layers = device.limits().max_texture_array_layers.max(16);
         let Some(atlas) = self.impasto_atlas.as_mut() else {
             return false;
         };
+        let max_layers = device
+            .limits()
+            .max_texture_array_layers
+            .max(MIN_POOL_CAPACITY)
+            .min(self.impasto_max_capacity.max(atlas.capacity));
         if atlas.capacity >= max_layers {
             return false;
         }
         let old_cap = atlas.capacity;
-        let new_cap = (old_cap.saturating_mul(2)).min(max_layers);
+        let new_cap = old_cap.saturating_add(IMPASTO_GROW_STEP).min(max_layers);
         if new_cap <= old_cap {
             return false;
         }
@@ -1300,14 +1565,22 @@ impl GpuTilePool {
         true
     }
 
-    /// Grows the `R8Unorm` mask atlas texture array if all slots are pinned and capacity < max_layers.
+    /// Grows the lazily-allocated `R8Unorm` mask atlas texture array in bounded fixed steps (`+64`
+    /// slots), strictly capped at `mask_max_capacity`.
     fn try_grow_mask_atlas(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
-        let max_layers = device.limits().max_texture_array_layers.max(16);
-        if self.mask_capacity >= max_layers {
+        let Some(atlas) = self.mask_atlas.as_mut() else {
+            return false;
+        };
+        let max_layers = device
+            .limits()
+            .max_texture_array_layers
+            .max(MIN_POOL_CAPACITY)
+            .min(self.mask_max_capacity.max(atlas.capacity));
+        if atlas.capacity >= max_layers {
             return false;
         }
-        let old_cap = self.mask_capacity;
-        let new_cap = (old_cap.saturating_mul(2)).min(max_layers);
+        let old_cap = atlas.capacity;
+        let new_cap = old_cap.saturating_add(MASK_GROW_STEP).min(max_layers);
         if new_cap <= old_cap {
             return false;
         }
@@ -1317,7 +1590,7 @@ impl GpuTilePool {
         });
         encoder.copy_texture_to_texture(
             wgpu::TexelCopyTextureInfo {
-                texture: &self.mask_atlas_texture,
+                texture: &atlas.texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
@@ -1336,31 +1609,74 @@ impl GpuTilePool {
         );
         queue.submit(Some(encoder.finish()));
 
-        self.mask_atlas_texture = new_tex;
-        self.mask_atlas_view = new_view;
-        self.mask_capacity = new_cap;
-        self.mask_slots
-            .resize_with(new_cap as usize, SlotRecord::empty);
+        atlas.texture = new_tex;
+        atlas.view = new_view;
+        atlas.capacity = new_cap;
+        atlas.slots.resize_with(new_cap as usize, SlotRecord::empty);
         for s in (old_cap..new_cap).rev() {
-            self.mask_free_slots.push(s);
+            atlas.free_slots.push(s);
         }
         self.atlas_id = NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed);
         true
     }
 
-    /// Grows the `Rgba16Float` color atlas texture array when all slots are pinned or in-flight,
-    /// preserving all resident slices via GPU copy and rebuilding the compute mipmap bind group.
+    /// Pre-sizes the `Rgba16Float` color atlas in a single GPU copy up to `min_capacity`
+    /// (clamped strictly to `max_grow_capacity`), avoiding cascading `+64/+128` multi-grow
+    /// transient VRAM spikes when opening large 4K documents from the compact 64-slot startup pool.
+    pub fn reserve_color_capacity(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        min_capacity: u32,
+    ) -> bool {
+        let max_layers = device
+            .limits()
+            .max_texture_array_layers
+            .max(MIN_POOL_CAPACITY)
+            .min(self.max_grow_capacity.max(self.capacity));
+        if min_capacity <= self.capacity || self.capacity >= max_layers {
+            return false;
+        }
+        // Round up to clean step boundaries (64 below 256, 128 at/above 256) strictly capped at max_layers.
+        let step = if min_capacity < 256 {
+            COLOR_GROW_STEP_SMALL
+        } else {
+            COLOR_GROW_STEP_LARGE
+        };
+        let rounded = min_capacity.div_ceil(step).saturating_mul(step);
+        let target_cap = rounded.max(min_capacity).min(max_layers);
+        self.grow_color_atlas_to(device, queue, target_cap)
+    }
+
+    /// Grows the `Rgba16Float` color atlas texture array in bounded fixed steps (`+64` up to 256
+    /// slots, `+128` thereafter) strictly capped at `max_grow_capacity`, preserving all resident
+    /// slices via GPU copy and rebuilding the compute mipmap bind group.
     pub fn try_grow_color_atlas(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
         let max_layers = device
             .limits()
             .max_texture_array_layers
-            .max(16)
+            .max(MIN_POOL_CAPACITY)
             .min(self.max_grow_capacity.max(self.capacity));
         if self.capacity >= max_layers {
             return false;
         }
         let old_cap = self.capacity;
-        let new_cap = (old_cap.saturating_mul(2)).min(max_layers);
+        let step = if old_cap < 256 {
+            COLOR_GROW_STEP_SMALL
+        } else {
+            COLOR_GROW_STEP_LARGE
+        };
+        let new_cap = old_cap.saturating_add(step).min(max_layers);
+        self.grow_color_atlas_to(device, queue, new_cap)
+    }
+
+    fn grow_color_atlas_to(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        new_cap: u32,
+    ) -> bool {
+        let old_cap = self.capacity;
         if new_cap <= old_cap {
             return false;
         }
@@ -1370,7 +1686,7 @@ impl GpuTilePool {
         });
         encoder.copy_texture_to_texture(
             wgpu::TexelCopyTextureInfo {
-                texture: &self.atlas_texture,
+                texture: &self.color_atlas().texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
@@ -1387,23 +1703,31 @@ impl GpuTilePool {
                 depth_or_array_layers: old_cap,
             },
         );
-        queue.submit(Some(encoder.finish()));
+        let submission_idx = queue.submit(Some(encoder.finish()));
 
-        self.atlas_texture = new_tex;
-        self.atlas_array_view = new_view;
+        self.mipmap_bind_group = Some(Self::create_mipmap_bind_group(
+            device,
+            &self.mipmap_bgl,
+            &self.mipmap_uniform_buf,
+            &new_view,
+            &self.mipmap_scratch_view,
+        ));
+        self.color_atlas = Some(ColorGpuAtlas {
+            texture: new_tex,
+            view: new_view,
+        });
+        // Retire the copy submission promptly so the dropped old D3D12 atlas resource frees VRAM
+        // instead of stacking multiple intermediate atlases in flight!
+        let _ = device.poll(wgpu::PollType::Wait {
+            submission_index: Some(submission_idx),
+            timeout: Some(std::time::Duration::from_millis(500)),
+        });
         self.capacity = new_cap;
         self.slots
             .resize_with(new_cap as usize, SlotRecord::empty);
         for s in (old_cap..new_cap).rev() {
             self.free_slots.push(s);
         }
-        self.mipmap_bind_group = Self::create_mipmap_bind_group(
-            device,
-            &self.mipmap_bgl,
-            &self.mipmap_uniform_buf,
-            &self.atlas_array_view,
-            &self.mipmap_scratch_view,
-        );
         self.atlas_id = NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed);
         self.color_atlas_grows = self.color_atlas_grows.saturating_add(1);
         true
@@ -1463,29 +1787,30 @@ impl GpuTilePool {
             return free_idx as u32;
         }
 
+        // Grow smoothly on demand up to `impasto_max_capacity` before evicting warm tiles
+        if atlas.capacity < self.impasto_max_capacity {
+            if let Some(q) = queue {
+                if self.try_grow_impasto_atlas(device, q) {
+                    let atlas = self.impasto_atlas.as_mut().expect("impasto atlas grown");
+                    if let Some(free_idx) = pop_free_slot(&atlas.slots, &mut atlas.free_slots) {
+                        let rec = &mut atlas.slots[free_idx];
+                        rec.key = Some(key);
+                        rec.solid_color = None;
+                        rec.version = version;
+                        rec.last_access_seq = seq;
+                        rec.ref_bit = true;
+                        atlas.key_to_slot.insert(key, free_idx as u32);
+                        return free_idx as u32;
+                    }
+                }
+            }
+        }
+
+        let atlas = self.impasto_atlas.as_mut().expect("impasto atlas exists");
         let victim_opt = select_clock_victim(&mut atlas.slots, &mut atlas.clock_hand, 0);
         let victim = match victim_opt {
             Some(v) => v,
-            None => {
-                // Every impasto slot is currently pinned: grow cleanly if queue is available!
-                if let Some(q) = queue {
-                    if self.try_grow_impasto_atlas(device, q) {
-                        let atlas = self.impasto_atlas.as_mut().expect("impasto atlas grown");
-                        if let Some(free_idx) = pop_free_slot(&atlas.slots, &mut atlas.free_slots) {
-                            let rec = &mut atlas.slots[free_idx];
-                            rec.key = Some(key);
-                            rec.solid_color = None;
-                            rec.version = version;
-                            rec.last_access_seq = seq;
-                            rec.ref_bit = true;
-                            atlas.key_to_slot.insert(key, free_idx as u32);
-                            return free_idx as u32;
-                        }
-                    }
-                }
-                let atlas = self.impasto_atlas.as_mut().expect("impasto atlas exists");
-                select_oldest_pinned_fallback(&atlas.slots, 0)
-            }
+            None => select_oldest_pinned_fallback(&atlas.slots, 0),
         };
 
         let atlas = self.impasto_atlas.as_mut().expect("impasto atlas exists");
@@ -1584,13 +1909,15 @@ impl GpuTilePool {
 
     /// Evicts a single cached mask tile key if resident.
     pub fn evict_mask_key(&mut self, key: &GpuTileKey) {
-        if let Some(slot) = self.mask_key_to_slot.remove(key) {
-            let rec = &mut self.mask_slots[slot as usize];
-            rec.key = None;
-            rec.version = 0;
-            rec.pin_count = 0;
-            rec.ref_bit = false;
-            self.mask_free_slots.push(slot);
+        if let Some(atlas) = self.mask_atlas.as_mut() {
+            if let Some(slot) = atlas.key_to_slot.remove(key) {
+                let rec = &mut atlas.slots[slot as usize];
+                rec.key = None;
+                rec.version = 0;
+                rec.pin_count = 0;
+                rec.ref_bit = false;
+                atlas.free_slots.push(slot);
+            }
         }
     }
 
@@ -1601,24 +1928,27 @@ impl GpuTilePool {
         if let Some(free_idx) = pop_free_slot(&self.slots, &mut self.free_slots) {
             return free_idx;
         }
+        // Smooth on-demand growth up to `max_grow_capacity` before evicting warm tiles so the
+        // compact 64-slot startup atlas expands cleanly for active working sets while staying
+        // strictly <= vram_budget_bytes.
+        if self.capacity < self.max_grow_capacity {
+            if let Some((device, queue)) = grow {
+                if self.try_grow_color_atlas(device, queue) {
+                    if let Some(free_idx) = pop_free_slot(&self.slots, &mut self.free_slots) {
+                        return free_idx;
+                    }
+                }
+            }
+        }
         let active_gen = self.in_flight_gen;
         let victim_idx = match select_clock_victim(&mut self.slots, &mut self.clock_hand, active_gen)
         {
             Some(idx) => idx,
             None => {
-                // Every color slot is currently pinned or in-flight in the active encoder:
-                // grow the color atlas cleanly when device+queue are provided so zero visible
-                // tiles are dropped and zero in-flight draw calls are overwritten!
-                if let Some((device, queue)) = grow {
-                    if self.try_grow_color_atlas(device, queue) {
-                        if let Some(free_idx) = pop_free_slot(&self.slots, &mut self.free_slots) {
-                            return free_idx;
-                        }
-                    }
-                }
-                // Extreme fallback: hardware max_texture_array_layers reached and all slots pinned.
-                // NEVER reset `pin_count` or decrement `pinned_slots_count` here so active
-                // pin-scope holders' subsequent `unpin_slot()` calls remain balanced!
+                // Extreme fallback: budget / hardware max_texture_array_layers reached and all
+                // slots are pinned or in-flight. NEVER reset `pin_count` or decrement
+                // `pinned_slots_count` here so active pin-scope holders' subsequent
+                // `unpin_slot()` calls remain balanced!
                 select_oldest_pinned_fallback(&self.slots, active_gen)
             }
         };
@@ -1775,7 +2105,7 @@ impl GpuTilePool {
         if tile.format == TileFormat::Rgba16Float {
             if let crate::tiles::TileStorage::Raw(ref raw_16f) = tile.storage {
                 let slot = self.acquire_slot_inner(grow, key, tile.version);
-                Self::write_rgba16f_slice(&self.atlas_texture, queue, slot, raw_16f);
+                Self::write_rgba16f_slice(&self.color_atlas().texture, queue, slot, raw_16f);
                 return Ok(slot);
             }
         }
@@ -1786,7 +2116,12 @@ impl GpuTilePool {
             &mut self.upload_rgba8_scratch,
         )?;
         let slot = self.acquire_slot_inner(grow, key, tile.version);
-        Self::write_rgba16f_slice(&self.atlas_texture, queue, slot, &self.upload_rgba16f_scratch);
+        Self::write_rgba16f_slice(
+            &self.color_atlas().texture,
+            queue,
+            slot,
+            &self.upload_rgba16f_scratch,
+        );
         Ok(slot)
     }
 
@@ -1824,11 +2159,11 @@ impl GpuTilePool {
 
     /// Directly writes 524,288 bytes of `Rgba16Float` pixel data into `slot`.
     pub fn upload_rgba16f_slot(&self, queue: &wgpu::Queue, slot: u32, rgba16f: &[u8]) {
-        Self::write_rgba16f_slice(&self.atlas_texture, queue, slot, rgba16f);
+        Self::write_rgba16f_slice(&self.color_atlas().texture, queue, slot, rgba16f);
     }
 
-    /// Uploads an 8-bit mask tile (`65,536` bytes) into the compact `R8Unorm` mask atlas,
-    /// protecting pinned mask slots and cleanly growing capacity if all slots are pinned.
+    /// Uploads an 8-bit mask tile (`65,536` bytes) into the lazily-allocated `R8Unorm` mask atlas,
+    /// protecting pinned mask slots and cleanly growing capacity up to `mask_max_capacity`.
     pub fn ensure_mask_uploaded(
         &mut self,
         device: &wgpu::Device,
@@ -1837,27 +2172,29 @@ impl GpuTilePool {
         tile: &TileData,
         scratch: Option<&dyn ScratchBackend>,
     ) -> Result<u32, String> {
-        if let Some(&slot) = self.mask_key_to_slot.get(&key) {
-            let seq = self.next_access_seq();
-            let rec = &mut self.mask_slots[slot as usize];
-            rec.last_access_seq = seq;
-            rec.ref_bit = true;
-            if rec.version == tile.version {
-                return Ok(slot);
+        let seq = self.next_access_seq();
+        if let Some(atlas) = self.mask_atlas.as_mut() {
+            if let Some(&slot) = atlas.key_to_slot.get(&key) {
+                let rec = &mut atlas.slots[slot as usize];
+                rec.last_access_seq = seq;
+                rec.ref_bit = true;
+                if rec.version == tile.version {
+                    return Ok(slot);
+                }
             }
         }
-        let slot = self.acquire_mask_slot(device, queue, key, tile.version);
         if let crate::tiles::TileStorage::Raw(ref raw_mask) = tile.storage {
-            Self::write_mask8_slice(&self.mask_atlas_texture, queue, slot, raw_mask);
+            let slot = self.acquire_mask_slot(device, queue, key, tile.version);
+            if let Some(atlas) = self.mask_atlas.as_ref() {
+                Self::write_mask8_slice(&atlas.texture, queue, slot, raw_mask);
+            }
             return Ok(slot);
         }
         tile.write_mask8_into(scratch, &mut self.upload_mask8_scratch)?;
-        Self::write_mask8_slice(
-            &self.mask_atlas_texture,
-            queue,
-            slot,
-            &self.upload_mask8_scratch,
-        );
+        let slot = self.acquire_mask_slot(device, queue, key, tile.version);
+        if let Some(atlas) = self.mask_atlas.as_ref() {
+            Self::write_mask8_slice(&atlas.texture, queue, slot, &self.upload_mask8_scratch);
+        }
         Ok(slot)
     }
 
@@ -1895,53 +2232,59 @@ impl GpuTilePool {
         version: u64,
     ) -> u32 {
         let seq = self.next_access_seq();
-        if let Some(&existing) = self.mask_key_to_slot.get(&key) {
-            let rec = &mut self.mask_slots[existing as usize];
+        let cap = self.mask_desired_capacity;
+        let atlas_id = &mut self.atlas_id;
+        let atlas = self.mask_atlas.get_or_insert_with(|| {
+            // Bump `atlas_id` so cached compositor bind groups rebind away from the 1×1 dummy!
+            *atlas_id = NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed);
+            Self::create_mask_atlas_struct(device, cap)
+        });
+        if let Some(&existing) = atlas.key_to_slot.get(&key) {
+            let rec = &mut atlas.slots[existing as usize];
             rec.version = version;
             rec.last_access_seq = seq;
             rec.ref_bit = true;
             return existing;
         }
-        if let Some(free_idx) = pop_free_slot(&self.mask_slots, &mut self.mask_free_slots) {
-            let rec = &mut self.mask_slots[free_idx];
+        if let Some(free_idx) = pop_free_slot(&atlas.slots, &mut atlas.free_slots) {
+            let rec = &mut atlas.slots[free_idx];
             rec.key = Some(key);
             rec.solid_color = None;
             rec.version = version;
             rec.last_access_seq = seq;
             rec.ref_bit = true;
-            self.mask_key_to_slot.insert(key, free_idx as u32);
+            atlas.key_to_slot.insert(key, free_idx as u32);
             return free_idx as u32;
         }
-        let victim = match select_clock_victim(&mut self.mask_slots, &mut self.mask_clock_hand, 0) {
-            Some(v) => v,
-            None => {
-                if self.try_grow_mask_atlas(device, queue) {
-                    if let Some(free_idx) =
-                        pop_free_slot(&self.mask_slots, &mut self.mask_free_slots)
-                    {
-                        let rec = &mut self.mask_slots[free_idx];
-                        rec.key = Some(key);
-                        rec.solid_color = None;
-                        rec.version = version;
-                        rec.last_access_seq = seq;
-                        rec.ref_bit = true;
-                        self.mask_key_to_slot.insert(key, free_idx as u32);
-                        return free_idx as u32;
-                    }
-                }
-                select_oldest_pinned_fallback(&self.mask_slots, 0)
+        // Grow smoothly on demand up to `mask_max_capacity` before evicting warm mask tiles
+        if atlas.capacity < self.mask_max_capacity && self.try_grow_mask_atlas(device, queue) {
+            let atlas = self.mask_atlas.as_mut().expect("mask atlas grown");
+            if let Some(free_idx) = pop_free_slot(&atlas.slots, &mut atlas.free_slots) {
+                let rec = &mut atlas.slots[free_idx];
+                rec.key = Some(key);
+                rec.solid_color = None;
+                rec.version = version;
+                rec.last_access_seq = seq;
+                rec.ref_bit = true;
+                atlas.key_to_slot.insert(key, free_idx as u32);
+                return free_idx as u32;
             }
-        };
-        if let Some(old) = self.mask_slots[victim].key.take() {
-            self.mask_key_to_slot.remove(&old);
         }
-        let rec = &mut self.mask_slots[victim];
+        let atlas = self.mask_atlas.as_mut().expect("mask atlas exists");
+        let victim = match select_clock_victim(&mut atlas.slots, &mut atlas.clock_hand, 0) {
+            Some(v) => v,
+            None => select_oldest_pinned_fallback(&atlas.slots, 0),
+        };
+        if let Some(old) = atlas.slots[victim].key.take() {
+            atlas.key_to_slot.remove(&old);
+        }
+        let rec = &mut atlas.slots[victim];
         rec.key = Some(key);
         rec.solid_color = None;
         rec.version = version;
         rec.last_access_seq = seq;
         rec.ref_bit = true;
-        self.mask_key_to_slot.insert(key, victim as u32);
+        atlas.key_to_slot.insert(key, victim as u32);
         victim as u32
     }
 
@@ -1977,6 +2320,12 @@ impl GpuTilePool {
             .mipmap_pipeline
             .get_or_init(|| Self::compile_mipmap_pipeline(device, &self.mipmap_bgl));
 
+        let mipmap_bg = self
+            .mipmap_bind_group
+            .as_ref()
+            .expect("mipmap bind group must be present");
+        let atlas_tex = &self.color_atlas().texture;
+
         for (i, &(_, dst_slot)) in dispatches.iter().enumerate() {
             let dyn_off = (i as u32) * (MIPMAP_UNIFORM_STRIDE as u32);
             {
@@ -1985,7 +2334,7 @@ impl GpuTilePool {
                     timestamp_writes: None,
                 });
                 pass.set_pipeline(mipmap_pipeline);
-                pass.set_bind_group(0, &self.mipmap_bind_group, &[dyn_off]);
+                pass.set_bind_group(0, mipmap_bg, &[dyn_off]);
                 pass.dispatch_workgroups(16, 16, 1);
             }
             encoder.copy_texture_to_texture(
@@ -1996,7 +2345,7 @@ impl GpuTilePool {
                     aspect: wgpu::TextureAspect::All,
                 },
                 wgpu::TexelCopyTextureInfo {
-                    texture: &self.atlas_texture,
+                    texture: atlas_tex,
                     mip_level: 0,
                     origin: wgpu::Origin3d {
                         x: 0,
@@ -2151,7 +2500,7 @@ impl GpuTilePool {
         });
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
-                texture: &self.atlas_texture,
+                texture: &self.color_atlas().texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d {
                     x: 0,
@@ -2209,12 +2558,14 @@ impl GpuTilePool {
 
     /// Invalidates all cached VRAM slices belonging to a document.
     pub fn invalidate_document(&mut self, doc_id: &str) {
-        let Some(doc_key) = self.lookup_doc_id(doc_id) else {
+        let Some(doc_key) = self.doc_intern.remove(doc_id) else {
             return;
         };
+        let mut closed_layer_keys: HashSet<u32> = HashSet::new();
         let free_slots = &mut self.free_slots;
         self.key_to_slot.retain(|k, &mut slot| {
             if k.doc_id == doc_key {
+                closed_layer_keys.insert(k.layer_id);
                 let rec = &mut self.slots[slot as usize];
                 rec.key = None;
                 rec.version = 0;
@@ -2230,24 +2581,28 @@ impl GpuTilePool {
                 true
             }
         });
-        let mask_free = &mut self.mask_free_slots;
-        self.mask_key_to_slot.retain(|k, &mut slot| {
-            if k.doc_id == doc_key {
-                let rec = &mut self.mask_slots[slot as usize];
-                rec.key = None;
-                rec.version = 0;
-                rec.pin_count = 0;
-                rec.ref_bit = false;
-                mask_free.push(slot);
-                false
-            } else {
-                true
-            }
-        });
+        if let Some(atlas) = self.mask_atlas.as_mut() {
+            let mask_free = &mut atlas.free_slots;
+            atlas.key_to_slot.retain(|k, &mut slot| {
+                if k.doc_id == doc_key {
+                    closed_layer_keys.insert(k.layer_id);
+                    let rec = &mut atlas.slots[slot as usize];
+                    rec.key = None;
+                    rec.version = 0;
+                    rec.pin_count = 0;
+                    rec.ref_bit = false;
+                    mask_free.push(slot);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
         if let Some(atlas) = self.impasto_atlas.as_mut() {
             let imp_free = &mut atlas.free_slots;
             atlas.key_to_slot.retain(|k, &mut slot| {
                 if k.doc_id == doc_key {
+                    closed_layer_keys.insert(k.layer_id);
                     let rec = &mut atlas.slots[slot as usize];
                     rec.key = None;
                     rec.version = 0;
@@ -2259,6 +2614,26 @@ impl GpuTilePool {
                     true
                 }
             });
+        }
+        // Drop interned layer ids of the closed document (layer ids are unique per document),
+        // unless some surviving key still references one, so `layer_intern` no longer grows
+        // forever across open/close cycles.
+        if !closed_layer_keys.is_empty() {
+            for k in self.key_to_slot.keys() {
+                closed_layer_keys.remove(&k.layer_id);
+            }
+            if let Some(atlas) = self.mask_atlas.as_ref() {
+                for k in atlas.key_to_slot.keys() {
+                    closed_layer_keys.remove(&k.layer_id);
+                }
+            }
+            if let Some(atlas) = self.impasto_atlas.as_ref() {
+                for k in atlas.key_to_slot.keys() {
+                    closed_layer_keys.remove(&k.layer_id);
+                }
+            }
+            self.layer_intern
+                .retain(|_, id| !closed_layer_keys.contains(id));
         }
     }
 
@@ -2287,20 +2662,22 @@ impl GpuTilePool {
                 true
             }
         });
-        let mask_free = &mut self.mask_free_slots;
-        self.mask_key_to_slot.retain(|k, &mut slot| {
-            if k.doc_id == doc_key && k.layer_id == layer_key {
-                let rec = &mut self.mask_slots[slot as usize];
-                rec.key = None;
-                rec.version = 0;
-                rec.pin_count = 0;
-                rec.ref_bit = false;
-                mask_free.push(slot);
-                false
-            } else {
-                true
-            }
-        });
+        if let Some(atlas) = self.mask_atlas.as_mut() {
+            let mask_free = &mut atlas.free_slots;
+            atlas.key_to_slot.retain(|k, &mut slot| {
+                if k.doc_id == doc_key && k.layer_id == layer_key {
+                    let rec = &mut atlas.slots[slot as usize];
+                    rec.key = None;
+                    rec.version = 0;
+                    rec.pin_count = 0;
+                    rec.ref_bit = false;
+                    mask_free.push(slot);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
         if let Some(atlas) = self.impasto_atlas.as_mut() {
             let imp_free = &mut atlas.free_slots;
             atlas.key_to_slot.retain(|k, &mut slot| {
@@ -2375,30 +2752,32 @@ impl GpuTilePool {
             valid
         });
 
-        let mask_slots = &mut self.mask_slots;
-        let mask_free = &mut self.mask_free_slots;
-        self.mask_key_to_slot.retain(|k, &mut slot| {
-            if k.doc_id != doc_key {
-                return true;
-            }
-            let valid = layer_map.get(&k.layer_id).is_some_and(|layer| {
-                layer.grid.has_mask
-                    && layer
-                        .grid
-                        .mask_tiles
-                        .get(&k.coord)
-                        .is_some_and(|t| mask_slots[slot as usize].version == t.version)
+        if let Some(atlas) = self.mask_atlas.as_mut() {
+            let mask_slots = &mut atlas.slots;
+            let mask_free = &mut atlas.free_slots;
+            atlas.key_to_slot.retain(|k, &mut slot| {
+                if k.doc_id != doc_key {
+                    return true;
+                }
+                let valid = layer_map.get(&k.layer_id).is_some_and(|layer| {
+                    layer.grid.has_mask
+                        && layer
+                            .grid
+                            .mask_tiles
+                            .get(&k.coord)
+                            .is_some_and(|t| mask_slots[slot as usize].version == t.version)
+                });
+                if !valid {
+                    let rec = &mut mask_slots[slot as usize];
+                    rec.key = None;
+                    rec.version = 0;
+                    rec.pin_count = 0;
+                    rec.ref_bit = false;
+                    mask_free.push(slot);
+                }
+                valid
             });
-            if !valid {
-                let rec = &mut mask_slots[slot as usize];
-                rec.key = None;
-                rec.version = 0;
-                rec.pin_count = 0;
-                rec.ref_bit = false;
-                mask_free.push(slot);
-            }
-            valid
-        });
+        }
 
         if let Some(atlas) = self.impasto_atlas.as_mut() {
             let imp_slots = &mut atlas.slots;
@@ -2438,12 +2817,14 @@ impl GpuTilePool {
         }
         self.free_slots = (0..self.capacity).rev().collect();
         self.clock_hand = 0;
-        self.mask_key_to_slot.clear();
-        for rec in &mut self.mask_slots {
-            *rec = SlotRecord::empty();
+        if let Some(atlas) = self.mask_atlas.as_mut() {
+            atlas.key_to_slot.clear();
+            for rec in &mut atlas.slots {
+                *rec = SlotRecord::empty();
+            }
+            atlas.free_slots = (0..atlas.capacity).rev().collect();
+            atlas.clock_hand = 0;
         }
-        self.mask_free_slots = (0..self.mask_capacity).rev().collect();
-        self.mask_clock_hand = 0;
         if let Some(atlas) = self.impasto_atlas.as_mut() {
             atlas.key_to_slot.clear();
             for rec in &mut atlas.slots {
@@ -2452,6 +2833,9 @@ impl GpuTilePool {
             atlas.free_slots = (0..atlas.capacity).rev().collect();
             atlas.clock_hand = 0;
         }
+        // Release accumulated document/layer string interning tables once all atlases are empty.
+        self.doc_intern.clear();
+        self.layer_intern.clear();
     }
 }
 

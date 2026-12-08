@@ -110,6 +110,10 @@ fn default_matte_color() -> [f32; 4] {
     [0.086, 0.086, 0.086, 1.0]
 }
 
+fn default_render_scale() -> f32 {
+    1.0
+}
+
 /// Complete viewport display configuration pushed from the frontend UI to `ink-engine`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -135,6 +139,12 @@ pub struct CompositorDisplayConfig {
     pub auto_create_cel_for_frame: Option<u32>,
     #[serde(default = "default_true")]
     pub layer_stack_caching: bool,
+    /// Internal offscreen compositor resolution scale relative to the physical swapchain
+    /// (`0.5..=1.0`, default `1.0`). Lowering this on HiDPI/4K displays shrinks the `Rgba16Float`
+    /// compositor target pool up to 4× while keeping the swapchain, artboard chrome, pixel grid,
+    /// marching ants, brush cursor, and pointer hit-testing at crisp 1:1 physical pixels.
+    #[serde(default = "default_render_scale")]
+    pub render_scale: f32,
 }
 
 impl Default for CompositorDisplayConfig {
@@ -149,6 +159,7 @@ impl Default for CompositorDisplayConfig {
             cel_visibility_overrides: HashMap::new(),
             auto_create_cel_for_frame: None,
             layer_stack_caching: true,
+            render_scale: default_render_scale(),
         }
     }
 }

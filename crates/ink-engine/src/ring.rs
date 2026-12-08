@@ -14,7 +14,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 pub const TABLET_RING_CAPACITY: usize = 4096;
-pub const NAV_RING_CAPACITY: usize = 1024;
+pub const NAV_RING_CAPACITY: usize = 4096;
 
 /// Low-latency wake-on-input signal for the dedicated render thread.
 /// Avoids locking the mutex on the producer hot path if a wakeup is already latched.

@@ -163,7 +163,10 @@ impl JournalWorker {
     }
 
     fn scan_in(&mut self, docs: &RwLock<DocumentManager>) {
-        let mut batches: Vec<(std::path::PathBuf, Vec<CowTileDelta>)> = Vec::new();
+        // (doc_id, cursor to adopt once the batch is durably on disk, session_dir, deltas)
+        let mut batches: Vec<(String, AppliedMap, std::path::PathBuf, Vec<CowTileDelta>)> =
+            Vec::new();
+        let mut overflow_checkpoints = Vec::new();
         let scratch;
         {
             let mgr = docs.read();
@@ -219,16 +222,27 @@ impl JournalWorker {
                         }
                     }
                 }
-                self.docs.insert(doc_id.clone(), current);
-
                 if keys.is_empty() {
+                    self.docs.insert(doc_id.clone(), current);
                     continue;
                 }
                 if keys.len() > MAX_TILES_PER_SCAN {
-                    eprintln!(
-                        "[raster-journal] {} tiles changed at once in {doc_id}; deferring to next checkpoint",
-                        keys.len()
-                    );
+                    // Instead of silently dropping >32,768 changed tiles until a future checkpoint,
+                    // capture a CoW document snapshot right now and flush a crash-safe checkpoint
+                    // off-lock (only advancing `self.docs` once the checkpoint succeeds!).
+                    // Watermark BEFORE the snapshot (both under this read lock): WAL frames
+                    // appended after it stay in the kept tail, so a concurrent append can never be
+                    // compacted away without being part of the snapshot. (Frames between the
+                    // watermark and the snapshot are replayed on top of it idempotently.)
+                    let watermark = recovery::wal_watermark_blocking(&session_dir);
+                    let doc_snap = doc.clone_cow_snapshot();
+                    overflow_checkpoints.push((
+                        doc_id.clone(),
+                        current,
+                        session_dir,
+                        doc_snap,
+                        watermark,
+                    ));
                     continue;
                 }
 
@@ -254,39 +268,85 @@ impl JournalWorker {
                         remote_epoch: 0,
                     });
                 }
-                if !deltas.is_empty() {
-                    batches.push((session_dir, deltas));
+                if deltas.is_empty() {
+                    self.docs.insert(doc_id.clone(), current);
+                } else {
+                    batches.push((doc_id.clone(), current, session_dir, deltas));
                 }
             }
         }
 
-        self.write_batches(batches, scratch);
+        for (doc_id, next_cursor) in self.write_batches(batches, scratch.clone()) {
+            // Advance the cursor only after the WAL append succeeded: a failed write is retried
+            // on the next scan instead of being silently skipped.
+            self.docs.insert(doc_id, next_cursor);
+        }
+        for (doc_id, next_cursor, session_dir, doc_snap, watermark) in overflow_checkpoints {
+            match ink_engine::io::encode_document_checkpoint(&doc_snap, Some(scratch.as_ref())) {
+                Ok((manifest_json, snapshot, thumb)) => {
+                    match recovery::write_checkpoint_blocking(
+                        &session_dir,
+                        &snapshot,
+                        &manifest_json,
+                        &thumb,
+                        Some(watermark),
+                    ) {
+                        Ok(()) => {
+                            self.docs.insert(doc_id, next_cursor);
+                        }
+                        Err(e) => {
+                            eprintln!("[raster-journal] overflow checkpoint write failed for {doc_id}: {e}");
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[raster-journal] overflow checkpoint encode failed for {doc_id}: {e}");
+                }
+            }
+        }
     }
 
+    /// Encodes and appends each session's batch; returns the `(doc_id, cursor)` pairs whose
+    /// batches were durably written (and may therefore advance the journal cursor).
     fn write_batches(
         &self,
-        batches: Vec<(std::path::PathBuf, Vec<CowTileDelta>)>,
+        batches: Vec<(String, AppliedMap, std::path::PathBuf, Vec<CowTileDelta>)>,
         scratch: std::sync::Arc<dyn ink_engine::memory::ScratchBackend>,
-    ) {
-        // Encode + append with no document lock held.
-        for (session_dir, deltas) in batches {
+    ) -> Vec<(String, AppliedMap)> {
+        let mut written = Vec::with_capacity(batches.len());
+        // Encode all chunks off-lock and append each session's batch with ONE `sync_data()`!
+        for (doc_id, cursor, session_dir, deltas) in batches {
+            let mut encoded_payloads: Vec<Vec<u8>> =
+                Vec::with_capacity(deltas.len().div_ceil(TILES_PER_FRAME));
+            let mut encode_failed = false;
             for chunk in deltas.chunks(TILES_PER_FRAME) {
-                let payload = match encode_cow_deltas_to_wal_payload(chunk, Some(scratch.as_ref())) {
-                    Ok(p) => p,
+                match encode_cow_deltas_to_wal_payload(chunk, Some(scratch.as_ref())) {
+                    Ok(p) => encoded_payloads.push(p),
                     Err(e) => {
+                        encode_failed = true;
                         eprintln!("[raster-journal] encode failed: {e}");
-                        continue;
                     }
-                };
-                if let Err(e) = recovery::append_wal_entry_blocking(
-                    &session_dir,
-                    WAL_ENTRY_STROKE_TILE_DELTA,
-                    &payload,
-                ) {
-                    eprintln!("[raster-journal] append failed: {e}");
+                }
+            }
+            if encoded_payloads.is_empty() {
+                if !encode_failed {
+                    written.push((doc_id, cursor));
+                }
+                continue;
+            }
+            match recovery::append_wal_entries_batch_blocking(
+                &session_dir,
+                WAL_ENTRY_STROKE_TILE_DELTA,
+                &encoded_payloads,
+            ) {
+                Ok(_) if !encode_failed => written.push((doc_id, cursor)),
+                Ok(_) => {}
+                Err(e) => {
+                    eprintln!("[raster-journal] batch append failed: {e}");
                 }
             }
         }
+        written
     }
 }
 
