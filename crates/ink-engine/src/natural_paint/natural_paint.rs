@@ -416,8 +416,8 @@ fn cs_update_bristle_load(@builtin(global_invocation_id) gid: vec3<u32>) {{
             && (abs(cap.motion.y - prev_step_dist) <= 0.01)
             && (length(cap.p0_p1.zw - prev_step_pos) <= max(u.extra.y * 1.6, 12.0));
 
-        let start_rgb = prev_out_rgb;
-        let start_load = prev_out_load;
+        var start_rgb = prev_out_rgb;
+        var start_load = prev_out_load;
 
         if (!same_nonspatial_substep) {{
             prev_step_dist = cap.motion.y;
@@ -458,6 +458,12 @@ fn cs_update_bristle_load(@builtin(global_invocation_id) gid: vec3<u32>) {{
                         cur_rgb = canvas.rgb;
                         carry_a = canvas.a;
                         has_canvas = 1.0;
+                        // First touch of wet paint: the segment must start from the paint just
+                        // picked up, not from the clean reservoir (which is the foreground color
+                        // and used to smear a foreground-colored / muddy streak at every
+                        // blender touchdown).
+                        start_rgb = cur_rgb;
+                        start_load = carry_a;
                     }} else {{
                         let smudge_dist = (7.0 + stretch * 46.0) * (0.70 + viscosity * 0.55);
                         let pickup = select(
@@ -750,8 +756,15 @@ fn np_relief_keep(a: f32) -> f32 {{
     return max(1.0 - 0.7176 * clamp(a, 0.0, 1.0), 0.05);
 }}
 
+// Integer (PCG) hash of an integer-valued lattice coordinate. The previous `fract(sin(x) * 43758)`
+// hash relied on `sin` of arguments in the 1e4..1e5 range, where DX12/Vulkan drivers only
+// guarantee accuracy within [-pi, pi]: along long strokes the clumping noise degenerated into
+// repeating/blocky patterns that differed per GPU vendor.
 fn np_hash11(p: f32) -> f32 {{
-    return fract(sin(p * 127.1 + 311.7) * 43758.5453);
+    var h = bitcast<u32>(i32(floor(p))) * 747796405u + 2891336453u;
+    h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
+    h = (h >> 22u) ^ h;
+    return f32(h) * (1.0 / 4294967296.0);
 }}
 
 // Smooth 1D value noise (C1) used for along-stroke paint clumping on every bristle track
@@ -1142,9 +1155,11 @@ fn cs_raster_natural_paint(@builtin(global_invocation_id) gid: vec3<u32>) {{
             }}
             if (!is_same_bristle && !is_underbed && last_bristle != -2) {{
                 // Interleave neighboring bristles' individually picked-up colors (multi-color streaks)
+                // (same pigment model as every other deposit: a plain sRGB lerp here used to
+                // paint gray/muddy seams between neighboring bristles of complementary colors)
                 let w = clamp(src_a * crest * 0.85, 0.0, 0.85);
                 if (w > 0.002) {{
-                    cur_col = vec4<f32>(mix(cur_col.rgb, sr_rgb, w), cur_col.a);
+                    cur_col = vec4<f32>(mix_pigments_srgb(cur_col.rgb, sr_rgb, w, pigment_str), cur_col.a);
                 }}
             }}
             if (impasto_enabled && mode == 2u) {{

@@ -40,6 +40,10 @@ mod regression_dx12_tests;
 #[cfg(test)]
 mod brush_parity_dx12_tests;
 #[cfg(test)]
+mod brush_quality_perf_tests;
+#[cfg(test)]
+mod engine_frame_profile_tests;
+#[cfg(test)]
 mod audit_regression_tests;
 #[cfg(test)]
 mod brush_feel_tests;
@@ -59,7 +63,7 @@ pub use document::{
     DocumentId, DocumentManager, DocumentMetaSnapshot, ExpressionColor, LayerColorLabel, LayerId,
     LayerNode, LayerNodeMeta, LayerPropsPatch, LayerType, ToneDensityType, ToneDotShape,
 };
-pub use engine::{EngineConfig, EngineHandle, EnginePerfSnapshot};
+pub use engine::{EngineConfig, EngineHandle, EnginePerfSnapshot, EnginePerfStages};
 pub use history::{
     AppliedHistoryChange, CanvasResizeDelta, HistoryEntry, HistoryItemMeta, HistoryStack,
     HistoryStateSnapshot, LayerTreeMutation, SelectiveUndoOutcome,

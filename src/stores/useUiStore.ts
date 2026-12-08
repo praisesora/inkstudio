@@ -2,8 +2,10 @@ import {
   AppLanguage,
   AppSettings,
   ModernAccentColor,
+  TouchGestureSettings,
   loadAppSettings,
   reconcileAppearanceSettings,
+  sanitizeTouchGestureSettings,
   saveAppSettings,
 } from '../types/settings';
 import {
@@ -51,6 +53,15 @@ export interface AppDialogPreview {
   subtitle?: string;
 }
 
+export interface AppDialogNumberInput {
+  label: string;
+  value: number;
+  min: number;
+  max: number;
+  step?: number;
+  unit?: string;
+}
+
 export interface AppDialogOptions {
   variant?: AppDialogVariant;
   title: string;
@@ -59,6 +70,8 @@ export interface AppDialogOptions {
   confirmLabel?: string;
   cancelLabel?: string;
   preview?: AppDialogPreview | null;
+  /** Optional numeric field shown under the message (see `promptNumber`). */
+  numberInput?: AppDialogNumberInput | null;
 }
 
 export interface AppDialogState {
@@ -70,6 +83,7 @@ export interface AppDialogState {
   confirmLabel: string;
   cancelLabel: string;
   preview?: AppDialogPreview | null;
+  numberInput?: AppDialogNumberInput | null;
 }
 
 export const INITIAL_APP_DIALOG_STATE: AppDialogState = {
@@ -81,6 +95,7 @@ export const INITIAL_APP_DIALOG_STATE: AppDialogState = {
   confirmLabel: 'OK',
   cancelLabel: 'Cancel',
   preview: null,
+  numberInput: null,
 };
 
 export interface FilterModalState {
@@ -209,7 +224,7 @@ const createInitialUiState = (): UiStoreState => {
     legacyAccent: initialSettings.modernAccent,
   });
   return {
-    appView: 'workspace',
+    appView: 'home',
     leftPanelWidth: readStoredNumber('ink_left_panel_width_v3', 118),
     isLeftPanelHidden: false,
     rightSidebarWidth: readStoredNumber('ink_right_sidebar_width_v3', 162),
@@ -252,6 +267,7 @@ const createInitialUiState = (): UiStoreState => {
 export const useUiStore = createStore<UiStoreState>(createInitialUiState);
 
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
+let lastResolvedDialogNumber: number | null = null;
 let pendingDialogResolve: ((confirmed: boolean) => void) | null = null;
 
 export const uiStoreActions = {
@@ -308,7 +324,12 @@ export const uiStoreActions = {
     const prevSettings = useUiStore.getState().appSettings;
     const reconciled = reconcileAppearanceSettings(prevSettings, newSettings);
     const validLanguage = sanitizeAppLanguage(reconciled.language);
-    const nextSettings: AppSettings = { ...reconciled, language: validLanguage };
+    const validTouch = sanitizeTouchGestureSettings(reconciled.touchGestures);
+    const nextSettings: AppSettings = {
+      ...reconciled,
+      language: validLanguage,
+      touchGestures: validTouch,
+    };
     setLanguagePreference(validLanguage);
     performanceManager.applySettings(nextSettings);
     void applyInterfaceScale(nextSettings.interfaceScale);
@@ -318,6 +339,45 @@ export const uiStoreActions = {
     });
     useUiStore.setState({ appSettings: nextSettings });
     saveAppSettings(nextSettings);
+  },
+
+  updateTouchGestures(
+    patch: Partial<TouchGestureSettings>,
+    options: { persist?: boolean } = {}
+  ): TouchGestureSettings {
+    const prevSettings = useUiStore.getState().appSettings;
+    const mergedRaw = {
+      ...prevSettings.touchGestures,
+      ...patch,
+    };
+    // If disabling `disablePaletteOperationWithFingerOrMouse` explicitly without setting finger-only,
+    // allow clearing it cleanly; if explicitly setting `disablePaletteOperationWithFinger: false`,
+    // also clear `disablePaletteOperationWithFingerOrMouse` so the parent toggle isn't silently kept on.
+    if (
+      patch.disablePaletteOperationWithFinger === false &&
+      patch.disablePaletteOperationWithFingerOrMouse === undefined
+    ) {
+      mergedRaw.disablePaletteOperationWithFingerOrMouse = false;
+    }
+    const nextTouch = sanitizeTouchGestureSettings(mergedRaw);
+    const nextSettings: AppSettings = {
+      ...prevSettings,
+      touchGestures: nextTouch,
+    };
+    useUiStore.setState({ appSettings: nextSettings });
+    if (options.persist !== false) {
+      saveAppSettings(nextSettings);
+    }
+    return nextTouch;
+  },
+
+  toggleUseToolsWithFinger(options: { persist?: boolean } = {}): boolean {
+    const cur = useUiStore.getState().appSettings.touchGestures;
+    const next = uiStoreActions.updateTouchGestures(
+      { useToolsWithFinger: !cur.useToolsWithFinger },
+      options
+    );
+    return next.useToolsWithFinger;
   },
 
   setLanguage(language: AppLanguage, options: { persist?: boolean } = {}): void {
@@ -572,9 +632,39 @@ export const uiStoreActions = {
           confirmLabel: options.confirmLabel ?? (variant === 'danger' ? t('Delete') : t('OK')),
           cancelLabel: options.cancelLabel ?? t('Cancel'),
           preview: options.preview ?? null,
+          numberInput: options.numberInput ?? null,
         },
       });
     });
+  },
+
+  /**
+   * Opens the shared app dialog with a numeric field and resolves with the entered value
+   * (clamped to `min..max`), or `null` when the user cancels.
+   */
+  promptNumber(
+    options: Omit<AppDialogOptions, 'variant' | 'numberInput'> & {
+      numberInput: AppDialogNumberInput;
+    }
+  ): Promise<number | null> {
+    const input = options.numberInput;
+    return uiStoreActions
+      .confirmDialog({ ...options, variant: 'confirm', numberInput: input })
+      .then((confirmed) => {
+        const entered = lastResolvedDialogNumber;
+        lastResolvedDialogNumber = null;
+        if (!confirmed) return null;
+        const raw = typeof entered === 'number' && Number.isFinite(entered) ? entered : input.value;
+        return Math.min(input.max, Math.max(input.min, raw));
+      });
+  },
+
+  setAppDialogNumberValue(value: number): void {
+    useUiStore.setState((prev) =>
+      prev.appDialog.numberInput
+        ? { appDialog: { ...prev.appDialog, numberInput: { ...prev.appDialog.numberInput, value } } }
+        : prev
+    );
   },
 
   alertDialog(options: Omit<AppDialogOptions, 'variant' | 'cancelLabel'>): Promise<void> {
@@ -590,6 +680,7 @@ export const uiStoreActions = {
   resolveAppDialog(confirmed: boolean): void {
     const resolver = pendingDialogResolve;
     pendingDialogResolve = null;
+    lastResolvedDialogNumber = useUiStore.getState().appDialog.numberInput?.value ?? null;
     useUiStore.setState({ appDialog: { ...INITIAL_APP_DIALOG_STATE } });
     resolver?.(confirmed);
   },

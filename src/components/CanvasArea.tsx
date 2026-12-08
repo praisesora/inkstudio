@@ -217,6 +217,7 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
     handleCanvasPointerMove,
     handleCanvasPointerUp,
     handleCanvasPointerCancel,
+    handleCanvasLostPointerCapture,
     handleCanvasPointerLeave,
     handleContextMenu,
   } = useCanvasPointerHandlers({
@@ -250,6 +251,8 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
     onPointerUp,
     nativeCanvasActive: nativeActive,
     nativeStrokeOwned,
+    activeLayer,
+    isMaskMode,
   });
 
   const cursorStyleBase = {
@@ -337,7 +340,7 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
         onPointerMove={handleCanvasPointerMove}
         onPointerUp={handleCanvasPointerUp}
         onPointerCancel={handleCanvasPointerCancel}
-        onLostPointerCapture={handleCanvasPointerCancel}
+        onLostPointerCapture={handleCanvasLostPointerCapture}
         onPointerEnter={props.onPointerEnter}
         onPointerLeave={(e) => {
           handleCanvasPointerLeave(e);

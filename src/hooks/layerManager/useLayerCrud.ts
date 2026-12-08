@@ -12,6 +12,7 @@ import {
   computeBatchDeleteLayers,
   computeBatchReorderLayers,
   computeGroupLayers,
+  computeMoveLayerStep,
   createLayerTreeSnapshotDelta,
 } from './layerTreeOps';
 import { LayerManagerContext } from './types';
@@ -380,15 +381,9 @@ export function useLayerCrud(ctx: LayerManagerContext) {
   const moveLayer = useCallback(
     (id: string, direction: 'up' | 'down') => {
       const prev = layersRef.current;
-      const idx = prev.findIndex((l) => l.id === id);
-      if (idx < 0) return;
-
-      const targetIdx = direction === 'up' ? idx - 1 : idx + 1;
-      if (targetIdx < 0 || targetIdx >= prev.length) return;
-
-      const next = [...prev];
-      const [item] = next.splice(idx, 1);
-      next.splice(targetIdx, 0, item);
+      // Sibling-aware step: stays inside its folder and moves folders together with their contents
+      const next = computeMoveLayerStep(prev, id, direction);
+      if (!next) return;
       layersRef.current = next;
       setLayers(next);
       const docId = activeSessionIdRef.current;

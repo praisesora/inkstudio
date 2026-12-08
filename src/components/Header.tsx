@@ -259,7 +259,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({
 
       {/* Center: Customizable CSP Command Bar + Workspace Preset Selector */}
       <div className="flex-1 min-w-0 flex items-center justify-center px-1">
-        {appView === 'workspace' && (
+        {appView === 'workspace' && hasOpenDocument && (
           <CommandBar handlers={resolvedHandlers} themePreset={themePreset} />
         )}
       </div>

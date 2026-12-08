@@ -5,11 +5,16 @@ import { stepBrushSizePreset } from '../utils/brushPresetManager';
 import {
   detectShortcutPlatform,
   resolveHeldKeyModifierAction,
-  shortcutManager,
 } from '../utils/shortcutManager';
 import { dispatchActionToast } from '../utils/nativeEngineBridge';
+import { t } from '../i18n';
 import { isWorkspaceInteractionActive } from '../utils/workspacePointerGuard';
 import { recoveryService } from '../services/recoveryService';
+import {
+  applyTouchBrushSizeScrub,
+  executeTouchGestureAction,
+  getActiveTouchScrubBaseSize,
+} from '../utils/touchGestureActions';
 
 export const MIN_ZOOM = 0.01; // 1%
 export const MAX_ZOOM = 32.0; // 3200%
@@ -53,6 +58,7 @@ export interface CanvasNavigationHandle {
   ) => void;
   rotateBy?: (deltaDeg: number) => void;
   commitCameraState?: () => void;
+  cancelActiveNavDrag?: () => void;
 }
 
 export const ZOOM_PRESETS = [
@@ -100,6 +106,9 @@ export const TOUCH_TRANSFORM_MIN_PAN_PX = 8;
 export const TOUCH_TRANSFORM_MIN_SCALE_DELTA = 0.05;
 export const TOUCH_ROTATION_ENGAGE_DEG = 8;
 export const TOUCH_PALM_MAX_CONTACT_PX = 56;
+export const TOUCH_THREE_FINGER_SWIPE_ENGAGE_PX = 24;
+export const TOUCH_QUICK_PINCH_MAX_DURATION_MS = 260;
+export const TOUCH_QUICK_PINCH_FIT_RATIO = 0.65;
 
 const NON_TEXT_INPUT_TYPES = new Set([
   'range',
@@ -303,6 +312,16 @@ interface TrackedTouchContact {
   downMs: number;
 }
 
+export interface MultiTouchRecognizerOptions {
+  enablePan?: boolean;
+  enablePinch?: boolean;
+  enableRotate?: boolean;
+  rotationEngageDeg?: number;
+  enableThreeFingerSwipe?: boolean;
+  quickPinchFit?: boolean;
+  palmRejectEnabled?: boolean;
+}
+
 export interface MultiTouchMoveOutput {
   transformActive: boolean;
   deltaPanX: number;
@@ -311,12 +330,23 @@ export interface MultiTouchMoveOutput {
   deltaAngleDeg: number;
   midX: number;
   midY: number;
+  threeFingerSwipeActive?: boolean;
+  threeFingerDeltaX?: number;
+  threeFingerDeltaY?: number;
+  threeFingerTotalDx?: number;
+  threeFingerTotalDy?: number;
+  quickPinchFitTriggered?: boolean;
 }
 
 export interface MultiTouchEndOutput {
   tapAction: 'undo' | 'redo' | null;
+  tapFingerCount?: 0 | 2 | 3 | 4;
   endedTransform: boolean;
+  endedThreeFingerSwipe?: boolean;
+  threeFingerSwipeDirection?: 'left' | 'right' | 'up' | 'down' | null;
   gestureActive: boolean;
+  tapMidX?: number;
+  tapMidY?: number;
 }
 
 function normalizeSignedAngleDelta(deg: number): number {
@@ -328,8 +358,10 @@ function normalizeSignedAngleDelta(deg: number): number {
 
 /**
  * Pure state machine for pro studio multi-touch canvas gestures:
- * - 2-finger pinch-zoom + pan + rotation around midpoint (with twist engagement threshold)
- * - 2-finger quick tap Undo & 3-finger quick tap Redo with strict movement, time & palm guards
+ * - Configurable 2-finger pinch-zoom + pan + rotation around midpoint (with configurable twist threshold)
+ * - Optional quick pinch-in to fit canvas
+ * - Optional 3-finger swipe (e.g. horizontal brush size scrub, focus mode toggle, clear layer)
+ * - 2-finger, 3-finger, and 4-finger quick taps with strict movement, duration & palm guards
  */
 export class MultiTouchGestureRecognizer {
   private contacts = new Map<number, TrackedTouchContact>();
@@ -344,10 +376,54 @@ export class MultiTouchGestureRecognizer {
   private pairStartMidX = 0;
   private pairStartMidY = 0;
   private pairStartDist = 0;
+  private pairStartMs = 0;
   private prevMidX = 0;
   private prevMidY = 0;
   private prevDist = 0;
   private prevAngleDeg = 0;
+  private quickPinchFired = false;
+
+  // 3-finger swipe tracking
+  private threeStartMidX = 0;
+  private threeStartMidY = 0;
+  private threePrevMidX = 0;
+  private threePrevMidY = 0;
+  private threeTotalDx = 0;
+  private threeTotalDy = 0;
+  private threeSwipeActive = false;
+  private lastTapCentroidX = 0;
+  private lastTapCentroidY = 0;
+
+  private options: Required<MultiTouchRecognizerOptions> = {
+    enablePan: true,
+    enablePinch: true,
+    enableRotate: true,
+    rotationEngageDeg: TOUCH_ROTATION_ENGAGE_DEG,
+    enableThreeFingerSwipe: false,
+    quickPinchFit: false,
+    palmRejectEnabled: true,
+  };
+
+  constructor(options?: MultiTouchRecognizerOptions) {
+    if (options) {
+      this.setOptions(options);
+    }
+  }
+
+  public setOptions(options: MultiTouchRecognizerOptions): void {
+    this.options = {
+      enablePan: options.enablePan ?? this.options.enablePan,
+      enablePinch: options.enablePinch ?? this.options.enablePinch,
+      enableRotate: options.enableRotate ?? this.options.enableRotate,
+      rotationEngageDeg:
+        typeof options.rotationEngageDeg === 'number' && Number.isFinite(options.rotationEngageDeg)
+          ? Math.max(0, Math.min(30, options.rotationEngageDeg))
+          : this.options.rotationEngageDeg,
+      enableThreeFingerSwipe: options.enableThreeFingerSwipe ?? this.options.enableThreeFingerSwipe,
+      quickPinchFit: options.quickPinchFit ?? this.options.quickPinchFit,
+      palmRejectEnabled: options.palmRejectEnabled ?? this.options.palmRejectEnabled,
+    };
+  }
 
   public reset(): void {
     this.contacts.clear();
@@ -359,6 +435,11 @@ export class MultiTouchGestureRecognizer {
     this.rotationUnlocked = false;
     this.cumulativeTwistDeg = 0;
     this.pairIds = null;
+    this.pairStartMs = 0;
+    this.quickPinchFired = false;
+    this.threeSwipeActive = false;
+    this.threeTotalDx = 0;
+    this.threeTotalDy = 0;
   }
 
   public getActiveTouchCount(): number {
@@ -366,10 +447,10 @@ export class MultiTouchGestureRecognizer {
   }
 
   public isGestureActive(): boolean {
-    return this.transformActive || this.contacts.size >= 2;
+    return this.transformActive || this.threeSwipeActive || this.contacts.size >= 2;
   }
 
-  private initPairState(): void {
+  private initPairState(timestampMs: number): void {
     if (this.contacts.size !== 2) {
       this.pairIds = null;
       return;
@@ -385,12 +466,45 @@ export class MultiTouchGestureRecognizer {
     this.pairStartMidX = midX;
     this.pairStartMidY = midY;
     this.pairStartDist = dist;
+    this.pairStartMs = timestampMs;
     this.prevMidX = midX;
     this.prevMidY = midY;
     this.prevDist = dist;
     this.prevAngleDeg = angleDeg;
-    this.rotationUnlocked = false;
+    this.rotationUnlocked = this.options.rotationEngageDeg <= 0;
     this.cumulativeTwistDeg = 0;
+    this.quickPinchFired = false;
+  }
+
+  private initThreeFingerState(): void {
+    if (this.contacts.size !== 3) return;
+    let sx = 0;
+    let sy = 0;
+    for (const c of this.contacts.values()) {
+      sx += c.x;
+      sy += c.y;
+    }
+    const cx = sx / 3;
+    const cy = sy / 3;
+    this.threeStartMidX = cx;
+    this.threeStartMidY = cy;
+    this.threePrevMidX = cx;
+    this.threePrevMidY = cy;
+    this.threeTotalDx = 0;
+    this.threeTotalDy = 0;
+    this.threeSwipeActive = false;
+  }
+
+  private updateTapCentroid(): void {
+    if (this.contacts.size === 0) return;
+    let sx = 0;
+    let sy = 0;
+    for (const c of this.contacts.values()) {
+      sx += c.x;
+      sy += c.y;
+    }
+    this.lastTapCentroidX = sx / this.contacts.size;
+    this.lastTapCentroidY = sy / this.contacts.size;
   }
 
   public onPointerDown(sample: TouchContactSample): { gestureActive: boolean } {
@@ -400,10 +514,13 @@ export class MultiTouchGestureRecognizer {
       this.maxFingerMovePx = 0;
       this.palmRejected = false;
       this.transformActive = false;
+      this.threeSwipeActive = false;
+      this.quickPinchFired = false;
     }
     if (
-      (typeof sample.width === 'number' && sample.width > TOUCH_PALM_MAX_CONTACT_PX) ||
-      (typeof sample.height === 'number' && sample.height > TOUCH_PALM_MAX_CONTACT_PX)
+      this.options.palmRejectEnabled &&
+      ((typeof sample.width === 'number' && sample.width > TOUCH_PALM_MAX_CONTACT_PX) ||
+        (typeof sample.height === 'number' && sample.height > TOUCH_PALM_MAX_CONTACT_PX))
     ) {
       this.palmRejected = true;
     }
@@ -419,10 +536,14 @@ export class MultiTouchGestureRecognizer {
     if (this.contacts.size > this.peakFingerCount) {
       this.peakFingerCount = this.contacts.size;
     }
+    this.updateTapCentroid();
     if (this.contacts.size === 2) {
-      this.initPairState();
+      this.initPairState(sample.timestampMs);
     } else {
       this.pairIds = null;
+      if (this.contacts.size === 3) {
+        this.initThreeFingerState();
+      }
     }
     return { gestureActive: this.isGestureActive() };
   }
@@ -441,8 +562,9 @@ export class MultiTouchGestureRecognizer {
       };
     }
     if (
-      (typeof sample.width === 'number' && sample.width > TOUCH_PALM_MAX_CONTACT_PX) ||
-      (typeof sample.height === 'number' && sample.height > TOUCH_PALM_MAX_CONTACT_PX)
+      this.options.palmRejectEnabled &&
+      ((typeof sample.width === 'number' && sample.width > TOUCH_PALM_MAX_CONTACT_PX) ||
+        (typeof sample.height === 'number' && sample.height > TOUCH_PALM_MAX_CONTACT_PX))
     ) {
       this.palmRejected = true;
     }
@@ -451,6 +573,49 @@ export class MultiTouchGestureRecognizer {
     const travel = Math.hypot(contact.x - contact.startX, contact.y - contact.startY);
     if (travel > contact.maxMovePx) contact.maxMovePx = travel;
     if (travel > this.maxFingerMovePx) this.maxFingerMovePx = travel;
+
+    // 3-finger swipe tracking when enabled
+    if (this.contacts.size === 3 && this.options.enableThreeFingerSwipe && !this.transformActive) {
+      let sx = 0;
+      let sy = 0;
+      for (const c of this.contacts.values()) {
+        sx += c.x;
+        sy += c.y;
+      }
+      const midX = sx / 3;
+      const midY = sy / 3;
+      const totalDx = midX - this.threeStartMidX;
+      const totalDy = midY - this.threeStartMidY;
+      const stepDx = midX - this.threePrevMidX;
+      const stepDy = midY - this.threePrevMidY;
+      this.threePrevMidX = midX;
+      this.threePrevMidY = midY;
+      this.threeTotalDx = totalDx;
+      this.threeTotalDy = totalDy;
+
+      if (
+        !this.threeSwipeActive &&
+        Math.hypot(totalDx, totalDy) >= TOUCH_THREE_FINGER_SWIPE_ENGAGE_PX
+      ) {
+        this.threeSwipeActive = true;
+      }
+      if (this.threeSwipeActive) {
+        return {
+          transformActive: false,
+          deltaPanX: 0,
+          deltaPanY: 0,
+          scaleFactor: 1,
+          deltaAngleDeg: 0,
+          midX,
+          midY,
+          threeFingerSwipeActive: true,
+          threeFingerDeltaX: stepDx,
+          threeFingerDeltaY: stepDy,
+          threeFingerTotalDx: totalDx,
+          threeFingerTotalDy: totalDy,
+        };
+      }
+    }
 
     if (this.contacts.size !== 2 || !this.pairIds) {
       return {
@@ -463,6 +628,21 @@ export class MultiTouchGestureRecognizer {
         midY: 0,
       };
     }
+
+    const anyTwoFingerEnabled =
+      this.options.enablePan || this.options.enablePinch || this.options.enableRotate;
+    if (!anyTwoFingerEnabled) {
+      return {
+        transformActive: false,
+        deltaPanX: 0,
+        deltaPanY: 0,
+        scaleFactor: 1,
+        deltaAngleDeg: 0,
+        midX: 0,
+        midY: 0,
+      };
+    }
+
     const a = this.contacts.get(this.pairIds[0]);
     const b = this.contacts.get(this.pairIds[1]);
     if (!a || !b) {
@@ -482,18 +662,22 @@ export class MultiTouchGestureRecognizer {
     const dist = Math.max(1, Math.hypot(b.x - a.x, b.y - a.y));
     const angleDeg = (Math.atan2(b.y - a.y, b.x - a.x) * 180) / Math.PI;
     const stepAngleDeg = normalizeSignedAngleDelta(angleDeg - this.prevAngleDeg);
+    const rotThreshold = this.options.rotationEngageDeg;
 
+    let justActivated = false;
     if (!this.transformActive) {
       const panFromStart = Math.hypot(midX - this.pairStartMidX, midY - this.pairStartMidY);
       const scaleChange = Math.abs(dist / Math.max(1, this.pairStartDist) - 1);
       this.cumulativeTwistDeg += stepAngleDeg;
-      if (
-        panFromStart >= TOUCH_TRANSFORM_MIN_PAN_PX ||
-        scaleChange >= TOUCH_TRANSFORM_MIN_SCALE_DELTA ||
-        Math.abs(this.cumulativeTwistDeg) >= TOUCH_ROTATION_ENGAGE_DEG
-      ) {
+      const panEngaged = this.options.enablePan && panFromStart >= TOUCH_TRANSFORM_MIN_PAN_PX;
+      const pinchEngaged = this.options.enablePinch && scaleChange >= TOUCH_TRANSFORM_MIN_SCALE_DELTA;
+      const rotateEngaged =
+        this.options.enableRotate &&
+        Math.abs(this.cumulativeTwistDeg) >= Math.max(rotThreshold, 2);
+      if (panEngaged || pinchEngaged || rotateEngaged) {
         this.transformActive = true;
-        if (Math.abs(this.cumulativeTwistDeg) >= TOUCH_ROTATION_ENGAGE_DEG) {
+        justActivated = true;
+        if (this.options.enableRotate && Math.abs(this.cumulativeTwistDeg) >= rotThreshold) {
           this.rotationUnlocked = true;
         }
       } else {
@@ -513,18 +697,53 @@ export class MultiTouchGestureRecognizer {
       }
     }
 
-    const deltaPanX = midX - this.prevMidX;
-    const deltaPanY = midY - this.prevMidY;
-    const scaleFactor = dist / Math.max(1, this.prevDist);
+    // Once quick pinch-in to Fit-to-Screen has fired during this gesture, hold the fitted camera
+    // steady until the user lifts their fingers so deceleration frames do not immediately undo it.
+    if (this.quickPinchFired) {
+      this.prevMidX = midX;
+      this.prevMidY = midY;
+      this.prevDist = dist;
+      this.prevAngleDeg = angleDeg;
+      return {
+        transformActive: true,
+        deltaPanX: 0,
+        deltaPanY: 0,
+        scaleFactor: 1,
+        deltaAngleDeg: 0,
+        midX,
+        midY,
+        quickPinchFitTriggered: false,
+      };
+    }
+
+    // Optional quick pinch-in snap to Fit-to-Screen
+    let quickPinchFitTriggered = false;
+    if (
+      this.options.quickPinchFit &&
+      this.options.enablePinch &&
+      !this.quickPinchFired &&
+      this.pairStartDist >= 60 &&
+      sample.timestampMs - this.pairStartMs <= TOUCH_QUICK_PINCH_MAX_DURATION_MS &&
+      dist / this.pairStartDist <= TOUCH_QUICK_PINCH_FIT_RATIO
+    ) {
+      this.quickPinchFired = true;
+      quickPinchFitTriggered = true;
+    }
+
+    const deltaPanX = this.options.enablePan ? midX - this.prevMidX : 0;
+    const deltaPanY = this.options.enablePan ? midY - this.prevMidY : 0;
+    const scaleFactor = this.options.enablePinch ? dist / Math.max(1, this.prevDist) : 1;
 
     let emitAngleDeg = 0;
-    if (this.rotationUnlocked) {
-      emitAngleDeg = stepAngleDeg;
-    } else {
-      this.cumulativeTwistDeg += stepAngleDeg;
-      if (Math.abs(this.cumulativeTwistDeg) >= TOUCH_ROTATION_ENGAGE_DEG) {
-        this.rotationUnlocked = true;
+    if (this.options.enableRotate) {
+      if (this.rotationUnlocked) {
         emitAngleDeg = stepAngleDeg;
+      } else if (!justActivated) {
+        this.cumulativeTwistDeg += stepAngleDeg;
+        if (Math.abs(this.cumulativeTwistDeg) >= rotThreshold) {
+          this.rotationUnlocked = true;
+          emitAngleDeg = stepAngleDeg;
+        }
       }
     }
 
@@ -541,50 +760,121 @@ export class MultiTouchGestureRecognizer {
       deltaAngleDeg: emitAngleDeg,
       midX,
       midY,
+      quickPinchFitTriggered,
     };
   }
 
   public onPointerUp(pointerId: number, timestampMs: number): MultiTouchEndOutput {
     const existed = this.contacts.delete(pointerId);
     if (!existed) {
-      return { tapAction: null, endedTransform: false, gestureActive: this.isGestureActive() };
+      return {
+        tapAction: null,
+        tapFingerCount: 0,
+        endedTransform: false,
+        endedThreeFingerSwipe: false,
+        threeFingerSwipeDirection: null,
+        gestureActive: this.isGestureActive(),
+      };
     }
     const wasTransforming = this.transformActive;
-    if (this.contacts.size === 2) {
-      this.initPairState();
-      return { tapAction: null, endedTransform: false, gestureActive: true };
+    const wasThreeSwiping = this.threeSwipeActive;
+    const threeDx = this.threeTotalDx;
+    const threeDy = this.threeTotalDy;
+    const tapX = this.lastTapCentroidX;
+    const tapY = this.lastTapCentroidY;
+
+    if (this.contacts.size === 2 && !wasThreeSwiping) {
+      this.initPairState(timestampMs);
+      return {
+        tapAction: null,
+        tapFingerCount: 0,
+        endedTransform: false,
+        endedThreeFingerSwipe: false,
+        threeFingerSwipeDirection: null,
+        gestureActive: true,
+      };
     }
     this.pairIds = null;
 
     if (this.contacts.size === 0) {
       const durationMs = Math.max(0, timestampMs - this.clusterStartMs);
       let tapAction: 'undo' | 'redo' | null = null;
+      let tapFingerCount: 0 | 2 | 3 | 4 = 0;
       if (
         !wasTransforming &&
+        !wasThreeSwiping &&
         !this.palmRejected &&
         durationMs <= TOUCH_TAP_MAX_DURATION_MS &&
         this.maxFingerMovePx <= TOUCH_TAP_MAX_MOVE_PX
       ) {
-        if (this.peakFingerCount === 2) tapAction = 'undo';
-        else if (this.peakFingerCount === 3) tapAction = 'redo';
+        if (this.peakFingerCount === 2) {
+          tapAction = 'undo';
+          tapFingerCount = 2;
+        } else if (this.peakFingerCount === 3) {
+          tapAction = 'redo';
+          tapFingerCount = 3;
+        } else if (this.peakFingerCount === 4) {
+          tapFingerCount = 4;
+        }
       }
+
+      let threeDir: 'left' | 'right' | 'up' | 'down' | null = null;
+      if (wasThreeSwiping) {
+        if (Math.abs(threeDx) >= Math.abs(threeDy)) {
+          threeDir = threeDx >= 0 ? 'right' : 'left';
+        } else {
+          threeDir = threeDy >= 0 ? 'down' : 'up';
+        }
+      }
+
       this.reset();
-      return { tapAction, endedTransform: wasTransforming, gestureActive: false };
+      return {
+        tapAction,
+        tapFingerCount,
+        endedTransform: wasTransforming,
+        endedThreeFingerSwipe: wasThreeSwiping,
+        threeFingerSwipeDirection: threeDir,
+        gestureActive: false,
+        tapMidX: tapX,
+        tapMidY: tapY,
+      };
     }
 
-    return { tapAction: null, endedTransform: false, gestureActive: this.isGestureActive() };
+    return {
+      tapAction: null,
+      tapFingerCount: 0,
+      endedTransform: false,
+      endedThreeFingerSwipe: false,
+      threeFingerSwipeDirection: null,
+      gestureActive: this.isGestureActive(),
+    };
   }
 
   public onPointerCancel(pointerId: number): MultiTouchEndOutput {
     this.contacts.delete(pointerId);
     const wasTransforming = this.transformActive;
+    const wasThreeSwiping = this.threeSwipeActive;
     this.palmRejected = true;
     if (this.contacts.size === 0) {
       this.reset();
-      return { tapAction: null, endedTransform: wasTransforming, gestureActive: false };
+      return {
+        tapAction: null,
+        tapFingerCount: 0,
+        endedTransform: wasTransforming,
+        endedThreeFingerSwipe: wasThreeSwiping,
+        threeFingerSwipeDirection: null,
+        gestureActive: false,
+      };
     }
     this.pairIds = null;
-    return { tapAction: null, endedTransform: false, gestureActive: this.isGestureActive() };
+    return {
+      tapAction: null,
+      tapFingerCount: 0,
+      endedTransform: false,
+      endedThreeFingerSwipe: false,
+      threeFingerSwipeDirection: null,
+      gestureActive: this.isGestureActive(),
+    };
   }
 }
 
@@ -1499,6 +1789,7 @@ export function useCanvasNavigation({
       activeDragCleanupRef.current = null;
 
       const activePointerId = typeof e.pointerId === 'number' ? e.pointerId : null;
+      const isTouchDrag = e.pointerType === 'touch';
       isPanningRef.current = true;
       panStartRef.current = {
         clientX: e.clientX,
@@ -1536,8 +1827,9 @@ export function useCanvasNavigation({
         ) {
           return;
         }
-        // Recover immediately if pen/button lifted without delivering pointerup (XP-Pen / WinTab proximity drop)
-        if (typeof ev.buttons === 'number' && ev.buttons === 0) {
+        // Recover immediately if pen/mouse button lifted without delivering pointerup (XP-Pen / WinTab proximity drop).
+        // Skip for touch: touch drivers occasionally report buttons=0 mid-drag and rely on pointerup/pointercancel.
+        if (!isTouchDrag && ev.pointerType !== 'touch' && typeof ev.buttons === 'number' && ev.buttons === 0) {
           finishPan();
           return;
         }
@@ -1555,7 +1847,7 @@ export function useCanvasNavigation({
           activePointerId !== null &&
           typeof ev.pointerId === 'number' &&
           ev.pointerId !== activePointerId &&
-          (typeof ev.buttons !== 'number' || ev.buttons !== 0)
+          (isTouchDrag || typeof ev.buttons !== 'number' || ev.buttons !== 0)
         ) {
           return;
         }
@@ -1563,6 +1855,7 @@ export function useCanvasNavigation({
       };
 
       const handleWindowMouseUp = (ev: MouseEvent) => {
+        if (isTouchDrag) return;
         if (typeof ev.buttons !== 'number' || ev.buttons === 0) {
           finishPan();
         }
@@ -1616,6 +1909,7 @@ export function useCanvasNavigation({
       };
 
       const activePointerId = typeof e.pointerId === 'number' ? e.pointerId : null;
+      const isTouchDrag = e.pointerType === 'touch';
       let smoothRafId: number | null = null;
       let lastFrameTs = performance.now();
       let snappedCardinal: number | null =
@@ -1707,7 +2001,7 @@ export function useCanvasNavigation({
         ) {
           return;
         }
-        if (typeof ev.buttons === 'number' && ev.buttons === 0) {
+        if (!isTouchDrag && ev.pointerType !== 'touch' && typeof ev.buttons === 'number' && ev.buttons === 0) {
           finishRotate();
           return;
         }
@@ -1749,7 +2043,7 @@ export function useCanvasNavigation({
           activePointerId !== null &&
           typeof ev.pointerId === 'number' &&
           ev.pointerId !== activePointerId &&
-          (typeof ev.buttons !== 'number' || ev.buttons !== 0)
+          (isTouchDrag || typeof ev.buttons !== 'number' || ev.buttons !== 0)
         ) {
           return;
         }
@@ -1757,6 +2051,7 @@ export function useCanvasNavigation({
       };
 
       const handleWindowMouseUp = (ev: MouseEvent) => {
+        if (isTouchDrag) return;
         if (typeof ev.buttons !== 'number' || ev.buttons === 0) {
           finishRotate();
         }
@@ -1802,6 +2097,7 @@ export function useCanvasNavigation({
       };
 
       const activePointerId = typeof e.pointerId === 'number' ? e.pointerId : null;
+      const isTouchDrag = e.pointerType === 'touch';
 
       const teardown = () => {
         window.removeEventListener('pointermove', handleWindowPointerMove);
@@ -1832,7 +2128,7 @@ export function useCanvasNavigation({
         ) {
           return;
         }
-        if (typeof ev.buttons === 'number' && ev.buttons === 0) {
+        if (!isTouchDrag && ev.pointerType !== 'touch' && typeof ev.buttons === 'number' && ev.buttons === 0) {
           finishZoomDrag();
           return;
         }
@@ -1857,7 +2153,7 @@ export function useCanvasNavigation({
           activePointerId !== null &&
           typeof ev.pointerId === 'number' &&
           ev.pointerId !== activePointerId &&
-          (typeof ev.buttons !== 'number' || ev.buttons !== 0)
+          (isTouchDrag || typeof ev.buttons !== 'number' || ev.buttons !== 0)
         ) {
           return;
         }
@@ -1865,6 +2161,7 @@ export function useCanvasNavigation({
       };
 
       const handleWindowMouseUp = (ev: MouseEvent) => {
+        if (isTouchDrag) return;
         if (typeof ev.buttons !== 'number' || ev.buttons === 0) {
           finishZoomDrag();
         }
@@ -2195,7 +2492,31 @@ export function useCanvasNavigation({
     scheduleNavStateCommit,
   ]);
 
-  // Multi-touch studio gestures: 2-finger pinch/pan/rotate around midpoint + 2-finger tap Undo & 3-finger tap Redo (#5.7)
+  const cancelActiveNavDrag = useCallback(() => {
+    const wasInteracting =
+      isPanningRef.current || isRotatingRef.current || isZoomDraggingRef.current;
+    activeDragCleanupRef.current?.();
+    activeDragCleanupRef.current = null;
+    if (isPanningRef.current) {
+      isPanningRef.current = false;
+      setIsPanning(false);
+    }
+    if (isRotatingRef.current) {
+      isRotatingRef.current = false;
+      setIsRotating(false);
+    }
+    if (isZoomDraggingRef.current) {
+      isZoomDraggingRef.current = false;
+      setIsZoomDragging(false);
+    }
+    if (wasInteracting) {
+      broadcastCameraImmediate();
+      commitNavStateImmediate();
+    }
+  }, [broadcastCameraImmediate, commitNavStateImmediate]);
+
+  // Multi-touch studio gestures: configurable 2-finger pinch/pan/rotate, 2/3/4-finger tap,
+  // 3-finger swipe, and optional quick pinch-in to fit canvas (#5.7)
   useEffect(() => {
     const viewport = viewportRef.current;
     if (!viewport) return;
@@ -2204,9 +2525,24 @@ export function useCanvasNavigation({
     let cachedRect: DOMRect | null = null;
     let touchSnappedCardinal: number | null = null;
     let touchRawRotation = 0;
+    let threeFingerScrubBaseSize: number | null = null;
 
     const syncGlobalTouchCount = () => {
       activeCanvasMultiTouchCount = recognizer.getActiveTouchCount();
+    };
+
+    const syncRecognizerOptions = () => {
+      const tg = useUiStore.getState().appSettings.touchGestures;
+      recognizer.setOptions({
+        enablePan: tg.twoFingerSwipe !== 'disable',
+        enablePinch: tg.twoFingerPinch !== 'disable',
+        enableRotate: tg.twoFingerRotation !== 'disable',
+        rotationEngageDeg: tg.rotationEngageThresholdDeg,
+        enableThreeFingerSwipe: tg.threeFingerSwipe !== 'disable',
+        quickPinchFit: tg.quickPinchFit,
+        palmRejectEnabled: tg.palmRejection !== 'off',
+      });
+      return tg;
     };
 
     const handleTouchDown = (e: PointerEvent) => {
@@ -2216,6 +2552,11 @@ export function useCanvasNavigation({
         document.querySelector('[role="dialog"]:not([data-allow-canvas-nav="true"])') ||
         useUiStore.getState().isSettingsModalOpen
       ) {
+        return;
+      }
+
+      const tg = syncRecognizerOptions();
+      if (!tg.enableTouchGestures) {
         return;
       }
 
@@ -2231,6 +2572,8 @@ export function useCanvasNavigation({
 
       if (res.gestureActive) {
         e.preventDefault();
+        // Smooth handoff from single-finger pan/rotate/zoom into multi-touch transform
+        cancelActiveNavDrag();
         cancelSmoothWheelZoom();
         cachedRect = viewport.getBoundingClientRect();
         touchRawRotation = rotationRef.current;
@@ -2238,12 +2581,22 @@ export function useCanvasNavigation({
           Math.abs(touchRawRotation - Math.round(touchRawRotation / 90) * 90) < 0.05
             ? Math.round(touchRawRotation / 90) * 90
             : null;
+        if (recognizer.getActiveTouchCount() === 3 && tg.threeFingerSwipe === 'brush-size') {
+          threeFingerScrubBaseSize = getActiveTouchScrubBaseSize();
+        }
       }
     };
 
     const handleTouchMove = (e: PointerEvent) => {
       if (e.pointerType !== 'touch') return;
       if (recognizer.getActiveTouchCount() === 0) return;
+
+      const tg = syncRecognizerOptions();
+      if (!tg.enableTouchGestures) {
+        recognizer.reset();
+        syncGlobalTouchCount();
+        return;
+      }
 
       const out = recognizer.onPointerMove({
         pointerId: e.pointerId,
@@ -2253,10 +2606,34 @@ export function useCanvasNavigation({
         width: e.width,
         height: e.height,
       });
+
+      if (out.threeFingerSwipeActive) {
+        e.preventDefault();
+        if (tg.threeFingerSwipe === 'brush-size') {
+          if (threeFingerScrubBaseSize === null) {
+            threeFingerScrubBaseSize = getActiveTouchScrubBaseSize();
+          }
+          const nextSize = applyTouchBrushSizeScrub(
+            threeFingerScrubBaseSize,
+            out.threeFingerTotalDx ?? 0
+          );
+          if (tg.showGestureToasts) {
+            dispatchActionToast(`${Math.round(nextSize)} px`, 'tool');
+          }
+        }
+        return;
+      }
+
       if (!out.transformActive) return;
 
       e.preventDefault();
       cancelSmoothWheelZoom();
+
+      if (out.quickPinchFitTriggered) {
+        resetZoomAndCenter();
+        return;
+      }
+
       const rect = cachedRect || viewport.getBoundingClientRect();
       const anchorX = out.midX - rect.left;
       const anchorY = out.midY - rect.top;
@@ -2275,15 +2652,25 @@ export function useCanvasNavigation({
         zoomRef.current = nextZoom;
       }
 
-      // 3. Rotation around two-finger midpoint (with magnetic 0/90/180/270 cardinal detent)
+      // 3. Rotation around two-finger midpoint (cardinal detent / 15° steps / free)
       if (Math.abs(out.deltaAngleDeg) > 0.0001) {
         touchRawRotation += out.deltaAngleDeg;
-        const detent = applyRotationDetent(touchRawRotation, touchSnappedCardinal, false);
-        touchSnappedCardinal = detent.snappedCardinal;
-        if (detent.newlySnapped && detent.displayCardinalDeg !== null) {
-          dispatchActionToast(`Rotation ${detent.displayCardinalDeg}°`, 'nav');
+        const effectiveSnapMode =
+          tg.twoFingerRotation === 'rotate-canvas-snap' ? 'step-15' : tg.rotationSnapMode;
+        let targetAngle = touchRawRotation;
+        if (effectiveSnapMode === 'step-15') {
+          const detent = applyRotationDetent(touchRawRotation, touchSnappedCardinal, true);
+          touchSnappedCardinal = detent.snappedCardinal;
+          targetAngle = detent.angleDeg;
+        } else if (effectiveSnapMode === 'cardinal') {
+          const detent = applyRotationDetent(touchRawRotation, touchSnappedCardinal, false);
+          touchSnappedCardinal = detent.snappedCardinal;
+          if (detent.newlySnapped && detent.displayCardinalDeg !== null && tg.showGestureToasts) {
+            dispatchActionToast(t('Rotation {deg}°', { deg: detent.displayCardinalDeg }), 'nav');
+          }
+          targetAngle = detent.angleDeg;
         }
-        const appliedDelta = detent.angleDeg - rotationRef.current;
+        const appliedDelta = targetAngle - rotationRef.current;
         if (Math.abs(appliedDelta) > 0.0001) {
           const dRad = (appliedDelta * Math.PI) / 180;
           const cos = Math.cos(dRad);
@@ -2292,7 +2679,7 @@ export function useCanvasNavigation({
           const ry = panY - anchorY;
           panX = anchorX + rx * cos - ry * sin;
           panY = anchorY + rx * sin + ry * cos;
-          rotationRef.current = detent.angleDeg;
+          rotationRef.current = targetAngle;
         }
       }
 
@@ -2312,12 +2699,39 @@ export function useCanvasNavigation({
         broadcastCameraImmediate();
         commitNavStateImmediate();
       }
-      if (out.tapAction === 'undo') {
-        if (onUndoRef.current) onUndoRef.current();
-        else shortcutManager.executeCommand('edit.undo');
-      } else if (out.tapAction === 'redo') {
-        if (onRedoRef.current) onRedoRef.current();
-        else shortcutManager.executeCommand('edit.redo');
+      if (out.endedThreeFingerSwipe) {
+        threeFingerScrubBaseSize = null;
+        const tg = useUiStore.getState().appSettings.touchGestures;
+        if (tg.threeFingerSwipe === 'toggle-palettes' && (out.threeFingerSwipeDirection === 'down' || out.threeFingerSwipeDirection === 'up')) {
+          executeTouchGestureAction('toggle-palettes', { showToasts: tg.showGestureToasts });
+        } else if (tg.threeFingerSwipe === 'clear-layer' && (out.threeFingerSwipeDirection === 'left' || out.threeFingerSwipeDirection === 'right')) {
+          executeTouchGestureAction('clear-layer', { showToasts: tg.showGestureToasts });
+        }
+      }
+
+      const fingerCount = out.tapFingerCount ?? (out.tapAction === 'undo' ? 2 : out.tapAction === 'redo' ? 3 : 0);
+      if (fingerCount >= 2) {
+        const tg = useUiStore.getState().appSettings.touchGestures;
+        if (!tg.enableTouchGestures) return;
+        const configuredAction =
+          fingerCount === 2
+            ? tg.twoFingerTap
+            : fingerCount === 3
+              ? tg.threeFingerTap
+              : tg.fourFingerTap;
+        executeTouchGestureAction(configuredAction, {
+          onUndo: onUndoRef.current,
+          onRedo: onRedoRef.current,
+          onResetZoom: resetZoomAndCenter,
+          onZoomActualSize: resetZoomTo100,
+          onResetRotation: resetRotation,
+          onResetViewFlip: resetViewFlip,
+          onFlipHorizontal: toggleFlipHorizontal,
+          onFlipVertical: toggleFlipVertical,
+          clientX: out.tapMidX,
+          clientY: out.tapMidY,
+          showToasts: tg.showGestureToasts,
+        });
       }
     };
 
@@ -2330,11 +2744,15 @@ export function useCanvasNavigation({
         broadcastCameraImmediate();
         commitNavStateImmediate();
       }
+      if (out.endedThreeFingerSwipe) {
+        threeFingerScrubBaseSize = null;
+      }
     };
 
     const handleResetTouch = () => {
       recognizer.reset();
       cachedRect = null;
+      threeFingerScrubBaseSize = null;
       syncGlobalTouchCount();
     };
 
@@ -2356,10 +2774,17 @@ export function useCanvasNavigation({
     activeDocumentId,
     appView,
     broadcastCameraImmediate,
+    cancelActiveNavDrag,
     cancelSmoothWheelZoom,
     clampPan,
     commitNavStateImmediate,
+    resetRotation,
+    resetViewFlip,
+    resetZoomAndCenter,
+    resetZoomTo100,
     scheduleCameraBroadcast,
+    toggleFlipHorizontal,
+    toggleFlipVertical,
   ]);
 
   // Modifier state tracking (Space, Shift, Ctrl, Alt) for navigation & modifier-key drag modes
@@ -2511,6 +2936,7 @@ export function useCanvasNavigation({
       setCameraLive,
       rotateBy,
       commitCameraState: commitNavStateImmediate,
+      cancelActiveNavDrag,
     }),
     [
       getCameraState,
@@ -2520,6 +2946,7 @@ export function useCanvasNavigation({
       setCameraLive,
       rotateBy,
       commitNavStateImmediate,
+      cancelActiveNavDrag,
     ]
   );
 

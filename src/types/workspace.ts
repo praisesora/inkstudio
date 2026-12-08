@@ -177,6 +177,8 @@ export interface FloatingPanelState {
   collapsed: boolean;
   zIndex: number;
   lastDock?: FloatingPanelLastDock;
+  /** When true, this floating window stays visible while Focus Mode hides the other palettes */
+  showInFocusMode?: boolean;
 }
 
 export interface WorkspaceLayout {
@@ -206,6 +208,7 @@ export type CommandActionId =
   | 'deselect'
   | 'toggle-palettes'
   | 'toggle-quick-brushes'
+  | 'toggle-finger-tools'
   | 'swap-colors'
   | 'transparent-ink'
   | 'eyedropper'
@@ -571,6 +574,7 @@ export const COMMAND_CATALOG: CommandCatalogEntry[] = [
   { id: 'fullscreen', label: 'Toggle Fullscreen', shortLabel: 'Full', shortcut: 'F11' },
   { id: 'toggle-palettes', label: 'Focus Mode (Hide Palettes)', shortLabel: 'Focus', shortcut: 'Tab' },
   { id: 'toggle-quick-brushes', label: 'Quick Brush Panel', shortLabel: 'Brushes', shortcut: 'Shift+B' },
+  { id: 'toggle-finger-tools', label: 'Use Tools with Finger', shortLabel: 'Finger' },
 ];
 
 export const WORKSPACE_PRESET_LABELS: Record<WorkspacePresetId, string> = {

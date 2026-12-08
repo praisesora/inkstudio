@@ -11,6 +11,7 @@ import { ALL_BUILTIN_BRUSHES, ALL_BUILTIN_BRUSH_SECTIONS } from './presetBrushes
 import { isBuiltinBrushDeleted } from './brushStorage';
 import { CustomSubToolGroup, buildBrushToCustomGroupMap } from './subToolGroups';
 import { t, td } from '../i18n';
+import { ALL_DOCK_PANEL_IDS, DOCK_PANEL_META, DockPanelId } from '../types/workspace';
 
 export const SPRING_LOADED_HOLD_MS = 250;
 
@@ -98,7 +99,32 @@ export const SHORTCUT_CATEGORIES: readonly ShortcutCategory[] = [
   'Canvas View',
   'Layer',
   'Edit',
+  'Panels',
 ];
+
+/** Command id prefix for the per-dock-panel show/hide shortcuts (no default keys). */
+export const DOCK_PANEL_COMMAND_PREFIX = 'panel.toggle.';
+
+export function getDockPanelCommandId(panelId: DockPanelId): string {
+  return `${DOCK_PANEL_COMMAND_PREFIX}${panelId}`;
+}
+
+export function parseDockPanelCommandId(commandId: string): DockPanelId | null {
+  if (!commandId.startsWith(DOCK_PANEL_COMMAND_PREFIX)) return null;
+  const pid = commandId.slice(DOCK_PANEL_COMMAND_PREFIX.length) as DockPanelId;
+  return ALL_DOCK_PANEL_IDS.includes(pid) ? pid : null;
+}
+
+/** "Show/Hide <Panel> Panel" commands — users assign keys from Settings or a panel's options menu. */
+export const DOCK_PANEL_SHORTCUT_COMMANDS: readonly CommandDefinition[] = ALL_DOCK_PANEL_IDS.map(
+  (pid) => ({
+    id: getDockPanelCommandId(pid),
+    label: `Show/Hide ${DOCK_PANEL_META[pid].title} Panel`,
+    description: 'Hide the panel, or bring it back where it was',
+    category: 'Panels' as ShortcutCategory,
+    defaultShortcut: '',
+  })
+);
 
 export const DEFAULT_COMMANDS: readonly CommandDefinition[] = [
   // --- Tools (spring-loaded where toolId is set) ---
@@ -386,6 +412,20 @@ export const DEFAULT_COMMANDS: readonly CommandDefinition[] = [
     defaultShortcut: 'Ctrl+,',
   },
   {
+    id: 'app.touchSettings',
+    label: 'Touch Gesture Settings',
+    description: 'Open Touch Gestures preferences',
+    category: 'Menu',
+    defaultShortcut: '',
+  },
+  {
+    id: 'touch.toggleFingerTools',
+    label: 'Toggle Use Tools with Finger',
+    description: 'Enable or disable drawing with finger on canvas',
+    category: 'Tools',
+    defaultShortcut: '',
+  },
+  {
     id: 'view.togglePalettes',
     label: 'Toggle Palettes',
     description: 'Show or hide docked UI palettes',
@@ -520,6 +560,27 @@ export const DEFAULT_COMMANDS: readonly CommandDefinition[] = [
     category: 'Canvas View',
     defaultShortcut: 'Ctrl+Shift+P',
   },
+  {
+    id: 'view.grid',
+    label: 'Show Grid',
+    description: 'Toggle the non-destructive canvas grid guide',
+    category: 'Canvas View',
+    defaultShortcut: "Ctrl+'",
+  },
+  {
+    id: 'view.rotateLeft',
+    label: 'Rotate View Left',
+    description: 'Rotate the canvas view 15° counter-clockwise',
+    category: 'Canvas View',
+    defaultShortcut: '-',
+  },
+  {
+    id: 'view.rotateRight',
+    label: 'Rotate View Right',
+    description: 'Rotate the canvas view 15° clockwise',
+    category: 'Canvas View',
+    defaultShortcut: '=',
+  },
 
   // --- Layer ---
   {
@@ -542,6 +603,83 @@ export const DEFAULT_COMMANDS: readonly CommandDefinition[] = [
     description: 'Place selected layers in a folder',
     category: 'Layer',
     defaultShortcut: 'Ctrl+G',
+  },
+  {
+    id: 'layer.mergeDown',
+    label: 'Merge with Layer Below',
+    description: 'Merge the active layer into the raster layer below it',
+    category: 'Layer',
+    defaultShortcut: 'Ctrl+E',
+  },
+  {
+    id: 'layer.mergeVisibleToNew',
+    label: 'Merge Visible to New Layer',
+    description: 'Copy everything currently visible into one new layer (originals stay untouched)',
+    category: 'Layer',
+    defaultShortcut: 'Ctrl+Shift+Alt+E',
+  },
+  {
+    id: 'layer.selectAbove',
+    label: 'Select Upper Layer',
+    description: 'Make the layer above the active layer active',
+    category: 'Layer',
+    defaultShortcut: 'Alt+]',
+  },
+  {
+    id: 'layer.selectBelow',
+    label: 'Select Lower Layer',
+    description: 'Make the layer below the active layer active',
+    category: 'Layer',
+    defaultShortcut: 'Alt+[',
+  },
+  {
+    id: 'layer.moveUp',
+    label: 'Move Layer Up',
+    description: 'Move the active layer one step up in the layer stack',
+    category: 'Layer',
+    defaultShortcut: 'Ctrl+]',
+  },
+  {
+    id: 'layer.moveDown',
+    label: 'Move Layer Down',
+    description: 'Move the active layer one step down in the layer stack',
+    category: 'Layer',
+    defaultShortcut: 'Ctrl+[',
+  },
+  {
+    id: 'layer.toggleClipping',
+    label: 'Clip to Layer Below',
+    description: 'Toggle clipping of the active layer to the layer below',
+    category: 'Layer',
+    defaultShortcut: 'Ctrl+Alt+G',
+  },
+  {
+    id: 'layer.toggleAlphaLock',
+    label: 'Lock Transparent Pixels',
+    description: 'Toggle transparency lock on the active layer',
+    category: 'Layer',
+    defaultShortcut: '/',
+  },
+  {
+    id: 'layer.toggleLock',
+    label: 'Lock Layer',
+    description: 'Toggle full lock on the active layer',
+    category: 'Layer',
+    defaultShortcut: 'Ctrl+/',
+  },
+  {
+    id: 'layer.toggleVisibility',
+    label: 'Show / Hide Layer',
+    description: 'Toggle visibility of the active layer',
+    category: 'Layer',
+    defaultShortcut: '',
+  },
+  {
+    id: 'layer.selectPixels',
+    label: 'Select Layer Pixels',
+    description: 'Create a selection from the opaque pixels of the active layer',
+    category: 'Layer',
+    defaultShortcut: '',
   },
 
   // --- Edit ---
@@ -618,6 +756,48 @@ export const DEFAULT_COMMANDS: readonly CommandDefinition[] = [
     defaultShortcut: '',
   },
   {
+    id: 'edit.flipLayerHorizontal',
+    label: 'Flip Layer Horizontally',
+    description: 'Mirror the active layer (or selection) left-to-right',
+    category: 'Edit',
+    defaultShortcut: '',
+  },
+  {
+    id: 'edit.flipLayerVertical',
+    label: 'Flip Layer Vertically',
+    description: 'Mirror the active layer (or selection) top-to-bottom',
+    category: 'Edit',
+    defaultShortcut: '',
+  },
+  {
+    id: 'edit.rotateLayerCw',
+    label: 'Rotate Layer 90° Clockwise',
+    description: 'Rotate the active layer (or selection) 90° clockwise',
+    category: 'Edit',
+    defaultShortcut: '',
+  },
+  {
+    id: 'edit.rotateLayerCcw',
+    label: 'Rotate Layer 90° Counter-Clockwise',
+    description: 'Rotate the active layer (or selection) 90° counter-clockwise',
+    category: 'Edit',
+    defaultShortcut: '',
+  },
+  {
+    id: 'edit.fill',
+    label: 'Fill with Main Color',
+    description: 'Fill the selection (or the whole layer) with the main color',
+    category: 'Edit',
+    defaultShortcut: 'Alt+Backspace',
+  },
+  {
+    id: 'edit.cropToSelection',
+    label: 'Crop Canvas to Selection',
+    description: 'Crop the canvas to the bounds of the current selection',
+    category: 'Edit',
+    defaultShortcut: '',
+  },
+  {
     id: 'edit.selectAll',
     label: 'Select All',
     description: 'Select entire canvas',
@@ -652,6 +832,7 @@ export const DEFAULT_COMMANDS: readonly CommandDefinition[] = [
     category: 'Edit',
     defaultShortcut: 'Ctrl+U',
   },
+  ...DOCK_PANEL_SHORTCUT_COMMANDS,
 ];
 
 // Bidirectional lookup tables for non-alphanumeric keys & layout-independent codes

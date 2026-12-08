@@ -25,6 +25,7 @@ import {
   nativeDeselect,
   nativeSelectAll,
   nativeSelectLasso,
+  nativeSelectLayerAlpha,
   nativeSelectMagicWand,
   nativeSelectRect,
   nativeSelectionClearOutside,
@@ -44,12 +45,14 @@ import {
   nativeTransformBegin,
   nativeTransformCancel,
   nativeTransformCommit,
+  nativeTransformUpdate,
   subscribeNativeSelectionChanged,
   type NativeSelectionCombineMode,
   type NativeTransformSessionSnapshot,
   type NativeWandReferMode,
 } from '../../utils/nativeEngineBridge';
-import { useDocumentStore, useToolStore } from '../../stores';
+import { documentStoreActions, useDocumentStore, useToolStore } from '../../stores';
+import { multiplayerService } from '../../services/multiplayerService';
 import { t } from '../../i18n';
 import { PushHistoryStepFn } from './types';
 
@@ -171,6 +174,32 @@ export function nativeTransformSnapshotToSession(
   };
 }
 
+/** One-shot layer flips / right-angle rotations (CSP `Edit > Rotate/Flip`). */
+export type QuickLayerTransform = 'flip-h' | 'flip-v' | 'rotate-cw' | 'rotate-ccw' | 'rotate-180';
+
+/**
+ * Applies a quick flip / right-angle rotation to a native affine transform state. Rotations
+ * pivot around the box center; when width/height parity differs the box is nudged by half a
+ * pixel so rotated pixels stay on the integer grid instead of being resampled half a pixel off.
+ */
+export function applyQuickLayerTransform<
+  T extends { x: number; y: number; width: number; height: number; rotation: number; flipX: boolean; flipY: boolean },
+>(aff: T, op: QuickLayerTransform): T {
+  if (op === 'flip-h') return { ...aff, flipX: !aff.flipX };
+  if (op === 'flip-v') return { ...aff, flipY: !aff.flipY };
+  const delta = op === 'rotate-cw' ? Math.PI / 2 : op === 'rotate-ccw' ? -Math.PI / 2 : Math.PI;
+  const next = { ...aff, rotation: aff.rotation + delta };
+  if (op !== 'rotate-180') {
+    const parityDiffers =
+      (Math.round(aff.width) - Math.round(aff.height)) % 2 !== 0;
+    if (parityDiffers) {
+      next.x = aff.x + 0.5;
+      next.y = aff.y + 0.5;
+    }
+  }
+  return next;
+}
+
 export interface UseSelectionToolsParams {
   dimensions: CanvasDimensions;
   colorMode: CanvasColorMode;
@@ -220,6 +249,8 @@ export interface UseSelectionToolsResult {
   handleFeatherSelection: (radius?: number) => void;
   handleInvertSelection: () => void;
   handleSelectAll: () => void;
+  handleSelectLayerPixels: (layerId?: string, mode?: NativeSelectionCombineMode) => void;
+  handleQuickTransformLayer: (op: QuickLayerTransform) => void;
   handleStartTransform: (initialMode?: TransformMode) => void;
   handleApplyTransform: () => void;
   handleCancelTransform: () => void;
@@ -322,16 +353,17 @@ export function useSelectionTools({
     setSelection(sel);
   }, []);
 
-  const handleCommitFloatingSelection = useCallback(() => {
+  const handleCommitFloatingSelection = useCallback(async (): Promise<void> => {
     if (!selection?.floating) return;
     const docId = documentStore.getActiveDocumentId();
     const lid = selection.floating.layerId || activeLayerId;
-    void nativeSelectionCommitFloating(docId)
-      .then((meta) => {
-        setSelection(selectionMetaToCanvasSelection(meta));
-        if (lid) updateLayerThumbnail(lid, true);
-      })
-      .catch(() => {});
+    try {
+      const meta = await nativeSelectionCommitFloating(docId);
+      setSelection(selectionMetaToCanvasSelection(meta));
+      if (lid) updateLayerThumbnail(lid, true);
+    } catch {
+      // Ignore commit failure
+    }
   }, [selection, activeLayerId, updateLayerThumbnail]);
 
   const handleDeselect = useCallback((_recordHistory?: boolean | unknown) => {
@@ -473,6 +505,10 @@ export function useSelectionTools({
   ]);
 
   const handleFillSelectionColor = useCallback(() => {
+    if (multiplayerService.isConnected() && multiplayerService.getLocalRole() === 'viewer') {
+      showToast(t('Viewers have read-only access'));
+      return;
+    }
     if (!activeLayer || activeLayer.type !== 'raster' || activeLayer.locked) {
       showToast(t('Select an unlocked raster layer'));
       return;
@@ -488,7 +524,10 @@ export function useSelectionTools({
       docId,
     })
       .then((res) => {
-        if (res?.modified) updateLayerThumbnail(lid, true);
+        if (res?.modified) {
+          updateLayerThumbnail(lid, true);
+          if (docId) documentStoreActions.markDocumentDirty(docId, true);
+        }
       })
       .catch(() => {});
   }, [activeLayer, activeLayerId, flushPendingHistoryTasks, updateLayerThumbnail, showToast]);
@@ -522,6 +561,29 @@ export function useSelectionTools({
       .then((meta) => setSelection(selectionMetaToCanvasSelection(meta)))
       .catch(() => {});
   }, []);
+
+  const handleSelectLayerPixels = useCallback(
+    (layerId?: string, mode: NativeSelectionCombineMode = 'replace') => {
+      const targetId = layerId || activeLayerId;
+      const target = layers.find((l) => l.id === targetId);
+      if (!target || target.type === 'folder' || target.type === 'adjustment') {
+        showToast(t('Select a layer with pixels'));
+        return;
+      }
+      void nativeSelectLayerAlpha({
+        docId: documentStore.getActiveDocumentId(),
+        layerId: targetId,
+        mode,
+      })
+        .then((meta) => {
+          const next = selectionMetaToCanvasSelection(meta);
+          setSelection(next);
+          if (!next && mode === 'replace') showToast(t('Layer is empty'));
+        })
+        .catch(() => {});
+    },
+    [activeLayerId, layers, showToast]
+  );
 
   // --- Interactive 5-Mode DX12 GPU Transform & Warp ---
 
@@ -561,22 +623,102 @@ export function useSelectionTools({
     [activeLayer, activeLayerId, selectedLayerIds, selection, flushPendingHistoryTasks, showToast]
   );
 
-  const handleApplyTransform = useCallback(() => {
+  const quickTransformInFlightRef = useRef(false);
+
+  const handleQuickTransformLayer = useCallback(
+    (op: QuickLayerTransform) => {
+      if (multiplayerService.isConnected() && multiplayerService.getLocalRole() === 'viewer') {
+        showToast(t('Viewers have read-only access'));
+        return;
+      }
+      if (transformSession?.active) {
+        showToast(t('Finish or cancel the current transform first'));
+        return;
+      }
+      if (quickTransformInFlightRef.current) return;
+      if (!activeLayer) {
+        showToast(t('Select a layer to transform'));
+        return;
+      }
+      if (activeLayer.locked) {
+        showToast(t('Layer is locked'));
+        return;
+      }
+      flushPendingHistoryTasks?.();
+      const targets =
+        selectedLayerIds.length > 1
+          ? selectedLayerIds
+          : activeLayer.type === 'folder'
+            ? [activeLayer.id]
+            : [activeLayerId];
+      const docId = documentStore.getActiveDocumentId();
+      quickTransformInFlightRef.current = true;
+      let began = false;
+      void (async () => {
+        if (selection?.floating) {
+          await handleCommitFloatingSelection();
+        }
+        const snap = await nativeTransformBegin('affine', targets);
+        if (!snap || !snap.active) {
+          showToast(t('Nothing to transform on selected layer'));
+          return;
+        }
+        began = true;
+        const src = snap.sourceBounds ?? { x: 0, y: 0, width: 1, height: 1 };
+        const aff = snap.affine ?? {
+          x: src.x,
+          y: src.y,
+          width: Math.max(1, src.width),
+          height: Math.max(1, src.height),
+          rotation: 0,
+          skewX: 0,
+          skewY: 0,
+          flipX: false,
+          flipY: false,
+        };
+        await nativeTransformUpdate({ mode: 'affine', affine: applyQuickLayerTransform(aff, op) });
+        const res = await nativeTransformCommit(docId);
+        began = false;
+        const dirtyIds = res?.layerIds?.length ? res.layerIds : targets;
+        for (const lid of dirtyIds) updateLayerThumbnail(lid, true);
+        if (docId) documentStoreActions.markDocumentDirty(docId, true);
+      })()
+        .catch((err) => {
+          console.warn('[QuickTransform] failed:', err);
+          if (began) void nativeTransformCancel();
+        })
+        .finally(() => {
+          quickTransformInFlightRef.current = false;
+        });
+    },
+    [
+      transformSession,
+      selection,
+      handleCommitFloatingSelection,
+      activeLayer,
+      activeLayerId,
+      selectedLayerIds,
+      flushPendingHistoryTasks,
+      updateLayerThumbnail,
+      showToast,
+    ]
+  );
+
+  const handleApplyTransform = useCallback(async (): Promise<void> => {
     if (!transformSession) return;
     const docId = documentStore.getActiveDocumentId();
     const fallbackIds = transformSession.layerIds ?? [transformSession.layerId];
     setTransformSession(null);
 
-    void nativeTransformCommit(docId)
-      .then((res) => {
-        const dirtyIds = res?.layerIds?.length ? res.layerIds : fallbackIds;
-        for (const lid of dirtyIds) {
-          updateLayerThumbnail(lid, true);
-        }
-      })
-      .catch((err) => {
-        console.warn('[NativeTransform] commit failed:', err);
-      });
+    try {
+      const res = await nativeTransformCommit(docId);
+      const dirtyIds = res?.layerIds?.length ? res.layerIds : fallbackIds;
+      for (const lid of dirtyIds) {
+        updateLayerThumbnail(lid, true);
+      }
+    } catch (err) {
+      console.warn('[NativeTransform] commit failed:', err);
+    }
   }, [transformSession, updateLayerThumbnail]);
 
   const handleCancelTransform = useCallback(() => {
@@ -909,6 +1051,8 @@ export function useSelectionTools({
     handleFeatherSelection,
     handleInvertSelection,
     handleSelectAll,
+    handleSelectLayerPixels,
+    handleQuickTransformLayer,
     handleStartTransform,
     handleApplyTransform,
     handleCancelTransform,

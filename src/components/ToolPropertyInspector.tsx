@@ -31,6 +31,8 @@ import {
   DEFAULT_BRUSH_DYNAMICS,
   DEFAULT_NATURAL_PAINT_SETTINGS,
   LiquifyMode,
+  LIQUIFY_TARGET_OPTIONS,
+  resolveLiquifyTarget,
   CspAngleDynamicsMode,
   CspBlendTipsMode,
   CspPaperTextureMode,
@@ -1905,15 +1907,31 @@ export const ToolPropertyInspector: React.FC<ToolPropertyInspectorProps> = React
                 toolStoreActions.updateLiquifySettings({ usePressure: checked })
               }
             />
-            <ToggleSwitch
-              size="xs"
-              label={t('Multi-layer')}
-              title={t('Apply Liquify simultaneously to all visible unlocked layers (or multi-selected layers / active folder)')}
-              checked={liquifySettings.multiLayer ?? false}
-              onChange={(checked) =>
-                toolStoreActions.updateLiquifySettings({ multiLayer: checked })
-              }
-            />
+            <div className="space-y-1" role="radiogroup" aria-label={t('Liquify Target Layers')}>
+              <div className="px-0.5 text-[10px] text-ui-muted">{t('Target Layers')}</div>
+              <div className="grid grid-cols-3 gap-0.5 p-0.5 rounded-ui-sm bg-ui-input border border-ui-subtle">
+                {LIQUIFY_TARGET_OPTIONS.map((opt) => {
+                  const selected = resolveLiquifyTarget(liquifySettings) === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      data-testid={`liquify-target-${opt.value}`}
+                      onClick={() => toolStoreActions.updateLiquifySettings({ target: opt.value })}
+                      className={`px-1 py-1 rounded-ui-xs text-[10px] leading-tight text-center transition-colors cursor-pointer ${
+                        selected
+                          ? 'bg-ui-control-active text-ui-primary font-medium'
+                          : 'text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover'
+                      }`}
+                    >
+                      {t(opt.label)}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
           </div>
         );
       }

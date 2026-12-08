@@ -29,6 +29,11 @@ import {
   Minus,
   Plus,
   Globe,
+  List,
+  FolderOpen,
+  Upload,
+  Undo2,
+  Hand,
 } from 'lucide-react';
 import {
   AppLanguage,
@@ -46,12 +51,14 @@ import {
   AppSettings,
   DEFAULT_APP_SETTINGS,
   DEFAULT_MODIFIER_KEY_SETTINGS,
+  DEFAULT_TOUCH_GESTURE_SETTINGS,
   ModifierAction,
   ModifierKeySlot,
   MouseWheelAction,
   NICKNAME_CUSTOMIZED_STORAGE_KEY,
   NICKNAME_STORAGE_KEY,
   ShortcutCategory,
+  ShortcutOverrides,
 } from '../types/settings';
 import {
   PICKER_LOOK_PRESET_IDS,
@@ -65,6 +72,13 @@ import { CanvasColorMode, CspBrush } from '../types/editor';
 import { DPI_PRESETS } from './NewCanvasModal';
 import { PressureCurveEditor } from './PressureCurveEditor';
 import { PerformanceSettingsTab } from './PerformanceSettingsTab';
+import { TouchSettingsTab } from './TouchSettingsTab';
+import { ShortcutKeyboardView } from './ShortcutKeyboardView';
+import {
+  parseShortcutsImportJson,
+  serializeShortcutsExportJson,
+} from '../utils/keyboardLayoutData';
+import { saveFileWithDialog } from '../utils/fileSaveDialog';
 import {
   CommandDefinition,
   DEFAULT_COMMANDS,
@@ -110,6 +124,7 @@ export type SettingsTab =
   | 'appearance'
   | 'canvas'
   | 'brush'
+  | 'touch'
   | 'performance'
   | 'collaboration'
   | 'shortcuts'
@@ -198,6 +213,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   draftInterfaceScaleRef.current = draftInterfaceScale;
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [selectedCategory, setSelectedCategory] = useState<'All' | ShortcutCategory>('All');
+  const [shortcutsViewMode, setShortcutsViewMode] = useState<'list' | 'keyboard'>('list');
+  const [shortcutHistory, setShortcutHistory] = useState<ShortcutOverrides[]>([]);
+  const importShortcutsInputRef = useRef<HTMLInputElement>(null);
   const [recordingCommandId, setRecordingCommandId] = useState<string | null>(null);
   const [recordWithOsModifier, setRecordWithOsModifier] = useState<boolean>(false);
   const [customBrushes, setCustomBrushes] = useState<CspBrush[]>(() => getCachedCustomBrushes());
@@ -263,6 +281,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setRecordingCommandId(null);
       setRecordWithOsModifier(false);
       setPendingConflict(null);
+      setShortcutHistory([]);
       return;
     }
     if (initialTab) {
@@ -325,6 +344,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         ...localSettings.shortcuts,
         [recordingCommandId]: captured,
       };
+      setShortcutHistory((prev) => [...prev.slice(-29), { ...localSettings.shortcuts }]);
       const updated: AppSettings = { ...localSettings, shortcuts: nextShortcuts };
       setLocalSettings(updated);
       onUpdateSettings(updated);
@@ -404,6 +424,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       appearance: { ...DEFAULT_APPEARANCE_CONFIG },
       shortcuts: {},
       modifierKeys: { ...DEFAULT_MODIFIER_KEY_SETTINGS },
+      touchGestures: { ...DEFAULT_TOUCH_GESTURE_SETTINGS },
       pressureCurve: {
         ...DEFAULT_APP_SETTINGS.pressureCurve,
         points: DEFAULT_APP_SETTINGS.pressureCurve.points.map(([x, y]) => [x, y]),
@@ -414,6 +435,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setInterfaceScaleInput(String(DEFAULT_INTERFACE_SCALE));
     onUpdateSettings(fresh);
     onShowToast(t('Preferences reset to defaults'));
+  };
+
+  const commitShortcutsWithHistory = (nextShortcuts: ShortcutOverrides) => {
+    setShortcutHistory((prev) => [...prev.slice(-29), { ...localSettings.shortcuts }]);
+    handleChange('shortcuts', nextShortcuts);
   };
 
   const handleConfirmConflictReplace = () => {
@@ -427,6 +453,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       }
     }
     nextShortcuts[pendingConflict.commandId] = pendingConflict.shortcut;
+    setShortcutHistory((prev) => [...prev.slice(-29), { ...localSettings.shortcuts }]);
     const updated: AppSettings = { ...localSettings, shortcuts: nextShortcuts };
     setLocalSettings(updated);
     onUpdateSettings(updated);
@@ -436,10 +463,79 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     );
   };
 
+  const handleAssignShortcutDirect = (commandId: string, shortcut: string) => {
+    const conflicts = findShortcutConflicts(
+      commandId,
+      shortcut,
+      localSettings.shortcuts,
+      allCommands
+    );
+    if (conflicts.length > 0) {
+      setPendingConflict({ commandId, shortcut, conflicts });
+      setRecordingCommandId(null);
+      setRecordWithOsModifier(false);
+      return;
+    }
+    const nextShortcuts = {
+      ...localSettings.shortcuts,
+      [commandId]: shortcut,
+    };
+    commitShortcutsWithHistory(nextShortcuts);
+    setPendingConflict(null);
+    onShowToast(t('Assigned {shortcut}', { shortcut: formatShortcutLabel(shortcut) }));
+  };
+
+  const handleUndoShortcutChange = () => {
+    if (shortcutHistory.length === 0) return;
+    const previous = shortcutHistory[shortcutHistory.length - 1];
+    setShortcutHistory((prev) => prev.slice(0, -1));
+    setRecordingCommandId(null);
+    setPendingConflict(null);
+    handleChange('shortcuts', previous);
+    onShowToast(t('Restored previous shortcuts'));
+  };
+
+  const handleExportShortcuts = async () => {
+    try {
+      const json = serializeShortcutsExportJson(localSettings.shortcuts);
+      const res = await saveFileWithDialog({
+        data: json,
+        suggestedName: 'ink-studio-shortcuts.json',
+        mimeType: 'application/json',
+        description: t('Ink Studio Shortcuts (JSON)'),
+        extensions: ['json'],
+        category: 'other',
+        title: t('Export Keyboard Shortcuts'),
+      });
+      if (res.saved) {
+        onShowToast(t('Exported keyboard shortcuts'));
+      }
+    } catch {
+      onShowToast(t('Failed to export keyboard shortcuts'));
+    }
+  };
+
+  const handleImportShortcutsFile = async (file: File) => {
+    try {
+      const text = await file.text();
+      const parsed = parseShortcutsImportJson(text);
+      if (!parsed) {
+        onShowToast(t('Invalid shortcuts file'));
+        return;
+      }
+      commitShortcutsWithHistory(parsed);
+      setRecordingCommandId(null);
+      setPendingConflict(null);
+      onShowToast(t('Imported keyboard shortcuts'));
+    } catch {
+      onShowToast(t('Failed to import keyboard shortcuts'));
+    }
+  };
+
   const handleResetSingleShortcut = (commandId: string) => {
     const nextShortcuts = { ...localSettings.shortcuts };
     delete nextShortcuts[commandId];
-    handleChange('shortcuts', nextShortcuts);
+    commitShortcutsWithHistory(nextShortcuts);
   };
 
   const handleClearSingleShortcut = (commandId: string) => {
@@ -450,13 +546,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     } else {
       nextShortcuts[commandId] = '';
     }
-    handleChange('shortcuts', nextShortcuts);
+    commitShortcutsWithHistory(nextShortcuts);
   };
 
   const handleResetAllShortcuts = () => {
     setRecordingCommandId(null);
     setPendingConflict(null);
-    handleChange('shortcuts', {});
+    commitShortcutsWithHistory({});
     onShowToast(t('Shortcuts reset to defaults'));
   };
 
@@ -523,6 +619,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     { id: 'appearance', label: t('Appearance'), icon: <Palette className="w-3.5 h-3.5" /> },
     { id: 'canvas', label: t('Canvas'), icon: <Layers className="w-3.5 h-3.5" /> },
     { id: 'brush', label: t('Brush & Stylus'), icon: <Paintbrush className="w-3.5 h-3.5" /> },
+    { id: 'touch', label: t('Touch Gestures'), icon: <Hand className="w-3.5 h-3.5" /> },
     { id: 'performance', label: t('Performance'), icon: <Gauge className="w-3.5 h-3.5" /> },
     { id: 'collaboration', label: t('Collaboration'), icon: <Users className="w-3.5 h-3.5" /> },
     { id: 'shortcuts', label: t('Shortcuts'), icon: <Keyboard className="w-3.5 h-3.5" /> },
@@ -547,7 +644,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="bg-ui-panel border border-ui-default rounded-ui-lg shadow-ui-popover w-full max-w-3xl flex flex-col overflow-hidden text-xs text-ui-primary h-[600px] max-h-full"
+        data-testid="settings-modal-dialog"
+        data-shortcuts-view={activeTab === 'shortcuts' ? shortcutsViewMode : undefined}
+        className={`bg-ui-panel border border-ui-default rounded-ui-lg shadow-ui-popover w-full flex flex-col overflow-hidden text-xs text-ui-primary max-h-full transition-[max-width,height] duration-150 ${
+          activeTab === 'shortcuts' && shortcutsViewMode === 'keyboard'
+            ? 'max-w-[1160px] h-[min(700px,calc(100vh-32px))]'
+            : 'max-w-3xl h-[600px]'
+        }`}
       >
         {/* Header */}
         <div className="h-10 px-4 flex items-center justify-between bg-ui-header border-b border-ui-subtle shrink-0">
@@ -573,6 +676,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <button
                     key={tab.id}
                     type="button"
+                    data-testid={`settings-tab-${tab.id}`}
                     onClick={() => {
                       setActiveTab(tab.id);
                       setRecordingCommandId(null);
@@ -1020,6 +1124,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </>
             )}
 
+            {activeTab === 'touch' && (
+              <TouchSettingsTab
+                value={localSettings.touchGestures ?? DEFAULT_TOUCH_GESTURE_SETTINGS}
+                onChange={(nextTouch) => handleChange('touchGestures', nextTouch)}
+                onOpenModifierKeys={() => setActiveTab('modifiers')}
+                onShowToast={onShowToast}
+              />
+            )}
+
             {activeTab === 'performance' && (
               <PerformanceSettingsTab
                 settings={localSettings}
@@ -1265,55 +1378,138 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
             {activeTab === 'shortcuts' && (
               <div className="space-y-3">
-                <div className="flex items-center gap-2">
-                  <div className="relative flex-1">
-                    <Search className="w-3.5 h-3.5 text-ui-icon-muted absolute left-2.5 top-1/2 -translate-y-1/2" />
-                    <input
-                      type="text"
-                      placeholder={t('Search commands or keys...')}
-                      value={searchQuery}
-                      onChange={(e) => setSearchQuery(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (isImeComposing(e)) e.stopPropagation();
-                      }}
-                      className="w-full bg-ui-input border border-ui-default rounded-ui-sm pl-8 pr-3 py-1.5 text-xs text-ui-primary placeholder:text-ui-muted"
-                    />
-                  </div>
-                  <button
-                    type="button"
-                    onClick={handleResetAllShortcuts}
-                    className="flex items-center gap-1 px-2.5 py-1.5 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-[11px] text-ui-secondary hover:text-ui-primary cursor-pointer shrink-0 transition-colors"
-                    title={t('Reset all keybindings to defaults')}
-                  >
-                    <RotateCcw className="w-3 h-3" />
-                    <span>{t('Reset')}</span>
-                  </button>
-                </div>
-
-                {/* Category Filter Pills */}
-                <div className="flex flex-wrap gap-1">
-                  {(['All', ...SHORTCUT_CATEGORIES] as const).map((cat) => {
-                    const active = selectedCategory === cat;
-                    return (
+                {/* Top Header Row: List / Keyboard view toggle + Import / Export / Undo / Reset */}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <div
+                      className="flex items-center gap-0.5 bg-ui-input p-0.5 rounded-ui-sm border border-ui-subtle"
+                      role="tablist"
+                      aria-label={t('Shortcuts view mode')}
+                    >
                       <button
-                        key={cat}
                         type="button"
-                        data-testid={`settings-shortcut-cat-${cat}`}
-                        onClick={() => setSelectedCategory(cat)}
-                        className={`px-2.5 py-1 rounded-ui-sm text-[11px] transition-colors cursor-pointer border ${
-                          active
+                        role="tab"
+                        aria-selected={shortcutsViewMode === 'list'}
+                        data-testid="settings-shortcuts-view-list"
+                        onClick={() => setShortcutsViewMode('list')}
+                        className={`flex items-center gap-1.5 h-6 px-2.5 rounded-ui-xs text-[11px] transition-colors cursor-pointer border ${
+                          shortcutsViewMode === 'list'
                             ? 'bg-ui-control-active text-ui-primary font-medium border-ui-accent-border'
-                            : 'bg-ui-header text-ui-secondary border-ui-subtle hover:text-ui-primary hover:bg-ui-control-hover'
+                            : 'text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover border-transparent'
                         }`}
                       >
-                        {cat === 'All' ? t('All') : td(cat)}
+                        <List className="w-3 h-3" />
+                        <span>{t('List')}</span>
                       </button>
-                    );
-                  })}
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={shortcutsViewMode === 'keyboard'}
+                        data-testid="settings-shortcuts-view-keyboard"
+                        onClick={() => setShortcutsViewMode('keyboard')}
+                        className={`flex items-center gap-1.5 h-6 px-2.5 rounded-ui-xs text-[11px] transition-colors cursor-pointer border ${
+                          shortcutsViewMode === 'keyboard'
+                            ? 'bg-ui-control-active text-ui-primary font-medium border-ui-accent-border'
+                            : 'text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover border-transparent'
+                        }`}
+                      >
+                        <Keyboard className="w-3 h-3" />
+                        <span>{t('Keyboard')}</span>
+                      </button>
+                    </div>
+
+                    <div className="flex items-center gap-1">
+                      <input
+                        ref={importShortcutsInputRef}
+                        type="file"
+                        accept=".json,application/json"
+                        data-testid="settings-shortcuts-import-input"
+                        className="hidden"
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          e.target.value = '';
+                          if (file) {
+                            void handleImportShortcutsFile(file);
+                          }
+                        }}
+                      />
+                      <button
+                        type="button"
+                        data-testid="settings-shortcuts-import-btn"
+                        onClick={() => importShortcutsInputRef.current?.click()}
+                        title={t('Import shortcuts (.json)')}
+                        aria-label={t('Import shortcuts (.json)')}
+                        className="w-7 h-7 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-ui-secondary hover:text-ui-primary flex items-center justify-center cursor-pointer transition-colors"
+                      >
+                        <FolderOpen className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="settings-shortcuts-export-btn"
+                        onClick={() => void handleExportShortcuts()}
+                        title={t('Export shortcuts (.json)')}
+                        aria-label={t('Export shortcuts (.json)')}
+                        className="w-7 h-7 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-ui-secondary hover:text-ui-primary flex items-center justify-center cursor-pointer transition-colors"
+                      >
+                        <Upload className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      data-testid="settings-shortcuts-undo-btn"
+                      disabled={shortcutHistory.length === 0}
+                      onClick={handleUndoShortcutChange}
+                      title={t('Undo last shortcut change')}
+                      className="flex items-center gap-1 px-2.5 py-1 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-[11px] text-ui-secondary hover:text-ui-primary cursor-pointer shrink-0 transition-colors disabled:opacity-35 disabled:cursor-not-allowed"
+                    >
+                      <Undo2 className="w-3 h-3" />
+                      <span>{t('Undo')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="settings-shortcuts-reset-btn"
+                      onClick={handleResetAllShortcuts}
+                      className="flex items-center gap-1 px-2.5 py-1 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-[11px] text-ui-secondary hover:text-ui-primary cursor-pointer shrink-0 transition-colors"
+                      title={t('Reset all keybindings to defaults')}
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      <span>{t('Reset')}</span>
+                    </button>
+                  </div>
                 </div>
 
-                {/* OS/Win Key Support & Active Recording Helper Bar */}
-                {recordingCommandId ? (
+                {/* Shared Search Bar (filters List view & highlights keys on Keyboard view) */}
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-ui-icon-muted absolute left-2.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    data-testid="settings-shortcuts-search-input"
+                    placeholder={t('Search commands or keys...')}
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (isImeComposing(e)) e.stopPropagation();
+                    }}
+                    className="w-full bg-ui-input border border-ui-default rounded-ui-sm pl-8 pr-7 py-1.5 text-xs text-ui-primary placeholder:text-ui-muted"
+                  />
+                  {searchQuery && (
+                    <button
+                      type="button"
+                      data-testid="settings-shortcuts-search-clear"
+                      onClick={() => setSearchQuery('')}
+                      aria-label={t('Clear search')}
+                      className="w-5 h-5 rounded-ui-xs flex items-center justify-center text-ui-muted hover:text-ui-primary absolute right-1.5 top-1/2 -translate-y-1/2 cursor-pointer"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  )}
+                </div>
+
+                {/* Active Recording Helper Bar (shared across List & Keyboard views) */}
+                {recordingCommandId && (
                   <div
                     data-testid="settings-shortcut-recording-bar"
                     className="px-2.5 py-2 rounded-ui-sm bg-ui-accent-subtle border border-ui-accent-border flex items-center justify-between gap-2 text-[11px]"
@@ -1341,18 +1537,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       + {osKeyLabel} {recordWithOsModifier ? 'ON' : ''}
                     </button>
                   </div>
-                ) : (
-                  <div className="text-[10px] text-ui-muted px-0.5">
-                    {t(
-                      'Click any key badge to rebind. Supports Ctrl, {osKey} (OS), Shift, and Alt — including direct shortcuts for custom sub tools & groups.',
-                      { osKey: osKeyLabel }
-                    )}
-                  </div>
                 )}
 
-                {/* Conflict Resolution Banner */}
+                {/* Conflict Resolution Banner (shared across List & Keyboard views) */}
                 {pendingConflict && (
-                  <div className="p-2.5 rounded-ui-sm bg-ui-warning/15 border border-ui-warning/40 flex items-center justify-between gap-2 text-[11px]">
+                  <div
+                    data-testid="settings-shortcut-conflict-banner"
+                    className="p-2.5 rounded-ui-sm bg-ui-warning/15 border border-ui-warning/40 flex items-center justify-between gap-2 text-[11px]"
+                  >
                     <div className="flex items-center gap-2 text-ui-warning">
                       <AlertTriangle className="w-4 h-4 shrink-0 text-ui-warning" />
                       <span>
@@ -1365,6 +1557,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <div className="flex items-center gap-1.5 shrink-0">
                       <button
                         type="button"
+                        data-testid="settings-shortcut-conflict-replace"
                         onClick={handleConfirmConflictReplace}
                         className="px-2 py-1 rounded-ui-xs bg-ui-accent text-ui-accent-contrast hover:opacity-90 font-medium cursor-pointer"
                       >
@@ -1372,6 +1565,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       </button>
                       <button
                         type="button"
+                        data-testid="settings-shortcut-conflict-cancel"
                         onClick={() => setPendingConflict(null)}
                         className="px-2 py-1 rounded-ui-xs bg-ui-control text-ui-primary hover:bg-ui-control-hover border border-ui-default cursor-pointer"
                       >
@@ -1381,92 +1575,148 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 )}
 
-                <div className="space-y-0.5">
-                  {filteredCommands.map((cmd) => {
-                    const activeKey = resolveCommandShortcut(cmd, localSettings.shortcuts);
-                    const isRecording = recordingCommandId === cmd.id;
-                    const isOverridden = Object.prototype.hasOwnProperty.call(
-                      localSettings.shortcuts,
-                      cmd.id
-                    );
-                    return (
-                      <div
-                        key={cmd.id}
-                        className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-ui-sm hover:bg-ui-control-hover/60"
-                      >
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1.5">
-                            <span className="text-xs text-ui-primary truncate">{td(cmd.label)}</span>
-                            <span className="text-[9px] px-1.5 py-0.5 rounded-ui-xs bg-ui-header border border-ui-subtle text-ui-muted">
-                              {td(cmd.category)}
-                            </span>
-                            {cmd.groupBadge && (
-                              <span className="text-[9px] px-1.5 py-0.5 rounded-ui-xs bg-ui-control text-ui-secondary shrink-0">
-                                {td(cmd.groupBadge)}
-                              </span>
-                            )}
-                            {cmd.springLoaded && (
-                              <span
-                                className="text-[9px] px-1.5 py-0.5 rounded-ui-xs bg-ui-accent-subtle text-ui-accent"
-                                title={t('Hold key > 250ms to temporarily activate and revert on release')}
-                              >
-                                {t('Hold')}
-                              </span>
-                            )}
-                          </div>
-                          <div className="text-[10px] text-ui-muted truncate">
-                            {td(cmd.description)}
-                          </div>
-                        </div>
-
-                        <div className="flex items-center gap-1 shrink-0">
+                {shortcutsViewMode === 'keyboard' ? (
+                  <ShortcutKeyboardView
+                    commands={allCommands}
+                    shortcuts={localSettings.shortcuts}
+                    modifierKeys={localSettings.modifierKeys}
+                    searchQuery={searchQuery}
+                    recordingCommandId={recordingCommandId}
+                    onStartRecording={(cmdId) => {
+                      setPendingConflict(null);
+                      setRecordWithOsModifier(false);
+                      setRecordingCommandId((cur) => (cur === cmdId ? null : cmdId));
+                    }}
+                    onAssignDirect={handleAssignShortcutDirect}
+                    onClearShortcut={handleClearSingleShortcut}
+                    onResetShortcut={handleResetSingleShortcut}
+                    onOpenModifierKeysTab={() => {
+                      setRecordingCommandId(null);
+                      setPendingConflict(null);
+                      setActiveTab('modifiers');
+                    }}
+                  />
+                ) : (
+                  <>
+                    {/* Category Filter Pills */}
+                    <div className="flex flex-wrap gap-1">
+                      {(['All', ...SHORTCUT_CATEGORIES] as const).map((cat) => {
+                        const active = selectedCategory === cat;
+                        return (
                           <button
+                            key={cat}
                             type="button"
-                            data-testid={`settings-shortcut-record-${cmd.id}`}
-                            onClick={(e) => {
-                              (e.currentTarget as HTMLButtonElement | undefined)?.blur?.();
-                              setPendingConflict(null);
-                              setRecordWithOsModifier(false);
-                              setRecordingCommandId(isRecording ? null : cmd.id);
-                            }}
-                            className={`px-2 py-1 rounded-ui-xs font-ui-mono text-[10px] min-w-[84px] text-center transition-colors cursor-pointer border ${
-                              isRecording
-                                ? 'bg-ui-accent text-ui-accent-contrast border-transparent font-semibold'
-                                : activeKey
-                                ? 'bg-ui-input text-ui-primary border-ui-default hover:bg-ui-control-hover'
-                                : 'bg-ui-input text-ui-muted border-ui-subtle italic hover:bg-ui-control-hover'
+                            data-testid={`settings-shortcut-cat-${cat}`}
+                            onClick={() => setSelectedCategory(cat)}
+                            className={`px-2.5 py-1 rounded-ui-sm text-[11px] transition-colors cursor-pointer border ${
+                              active
+                                ? 'bg-ui-control-active text-ui-primary font-medium border-ui-accent-border'
+                                : 'bg-ui-header text-ui-secondary border-ui-subtle hover:text-ui-primary hover:bg-ui-control-hover'
                             }`}
-                            title={t('Click and press a key combination to rebind')}
                           >
-                            {isRecording ? t('Press keys...') : formatShortcutLabel(activeKey)}
+                            {cat === 'All' ? t('All') : td(cat)}
                           </button>
-                          {activeKey && (
-                            <button
-                              type="button"
-                              onClick={() => handleClearSingleShortcut(cmd.id)}
-                              className="w-6 h-6 rounded-ui-xs flex items-center justify-center text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover cursor-pointer"
-                              title={t('Unbind shortcut')}
-                            >
-                              <X className="w-3 h-3" />
-                            </button>
-                          )}
-                          {isOverridden && (
-                            <button
-                              type="button"
-                              onClick={() => handleResetSingleShortcut(cmd.id)}
-                              className="w-6 h-6 rounded-ui-xs flex items-center justify-center text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover cursor-pointer"
-                              title={t('Reset to default ({shortcut})', {
-                                shortcut: formatShortcutLabel(cmd.defaultShortcut),
-                              })}
-                            >
-                              <RotateCcw className="w-3 h-3" />
-                            </button>
-                          )}
-                        </div>
+                        );
+                      })}
+                    </div>
+
+                    {!recordingCommandId && (
+                      <div className="text-[10px] text-ui-muted px-0.5">
+                        {t(
+                          'Click any key badge to rebind. Supports Ctrl, {osKey} (OS), Shift, and Alt — including direct shortcuts for custom sub tools & groups.',
+                          { osKey: osKeyLabel }
+                        )}
                       </div>
-                    );
-                  })}
-                </div>
+                    )}
+
+                    <div className="space-y-0.5">
+                      {filteredCommands.map((cmd) => {
+                        const activeKey = resolveCommandShortcut(cmd, localSettings.shortcuts);
+                        const isRecording = recordingCommandId === cmd.id;
+                        const isOverridden = Object.prototype.hasOwnProperty.call(
+                          localSettings.shortcuts,
+                          cmd.id
+                        );
+                        return (
+                          <div
+                            key={cmd.id}
+                            className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-ui-sm hover:bg-ui-control-hover/60"
+                          >
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5">
+                                <span className="text-xs text-ui-primary truncate">{td(cmd.label)}</span>
+                                <span className="text-[9px] px-1.5 py-0.5 rounded-ui-xs bg-ui-header border border-ui-subtle text-ui-muted">
+                                  {td(cmd.category)}
+                                </span>
+                                {cmd.groupBadge && (
+                                  <span className="text-[9px] px-1.5 py-0.5 rounded-ui-xs bg-ui-control text-ui-secondary shrink-0">
+                                    {td(cmd.groupBadge)}
+                                  </span>
+                                )}
+                                {cmd.springLoaded && (
+                                  <span
+                                    className="text-[9px] px-1.5 py-0.5 rounded-ui-xs bg-ui-accent-subtle text-ui-accent"
+                                    title={t('Hold key > 250ms to temporarily activate and revert on release')}
+                                  >
+                                    {t('Hold')}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-[10px] text-ui-muted truncate">
+                                {td(cmd.description)}
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                data-testid={`settings-shortcut-record-${cmd.id}`}
+                                onClick={(e) => {
+                                  (e.currentTarget as HTMLButtonElement | undefined)?.blur?.();
+                                  setPendingConflict(null);
+                                  setRecordWithOsModifier(false);
+                                  setRecordingCommandId(isRecording ? null : cmd.id);
+                                }}
+                                className={`px-2 py-1 rounded-ui-xs font-ui-mono text-[10px] min-w-[84px] text-center transition-colors cursor-pointer border ${
+                                  isRecording
+                                    ? 'bg-ui-accent text-ui-accent-contrast border-transparent font-semibold'
+                                    : activeKey
+                                    ? 'bg-ui-input text-ui-primary border-ui-default hover:bg-ui-control-hover'
+                                    : 'bg-ui-input text-ui-muted border-ui-subtle italic hover:bg-ui-control-hover'
+                                }`}
+                                title={t('Click and press a key combination to rebind')}
+                              >
+                                {isRecording ? t('Press keys...') : formatShortcutLabel(activeKey)}
+                              </button>
+                              {activeKey && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleClearSingleShortcut(cmd.id)}
+                                  className="w-6 h-6 rounded-ui-xs flex items-center justify-center text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover cursor-pointer"
+                                  title={t('Unbind shortcut')}
+                                >
+                                  <X className="w-3 h-3" />
+                                </button>
+                              )}
+                              {isOverridden && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleResetSingleShortcut(cmd.id)}
+                                  className="w-6 h-6 rounded-ui-xs flex items-center justify-center text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover cursor-pointer"
+                                  title={t('Reset to default ({shortcut})', {
+                                    shortcut: formatShortcutLabel(cmd.defaultShortcut),
+                                  })}
+                                >
+                                  <RotateCcw className="w-3 h-3" />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </>
+                )}
               </div>
             )}
 
@@ -1536,6 +1786,26 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       </select>
                     </div>
                   ))}
+                </div>
+
+                <div className="rounded-ui-md bg-ui-header border border-ui-subtle px-3 py-2.5 flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="text-xs text-ui-primary font-medium">
+                      {t('Touch Gestures')}
+                    </div>
+                    <div className="text-[10px] text-ui-muted">
+                      {t('Configure finger drawing, multi-touch canvas gestures, palette taps, and palm rejection')}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="modifiers-open-touch-btn"
+                    onClick={() => setActiveTab('touch')}
+                    className="flex items-center gap-1.5 px-2.5 py-1 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-default text-[11px] text-ui-primary shrink-0 cursor-pointer transition-colors"
+                  >
+                    <Hand className="w-3 h-3" />
+                    <span>{t('Touch Gestures')}</span>
+                  </button>
                 </div>
               </div>
             )}

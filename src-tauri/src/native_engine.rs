@@ -275,7 +275,7 @@ mod win_host {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, GetAncestor, GetClientRect, GetForegroundWindow,
-        GetMessageW, GetSystemMetrics, IsWindow, PostThreadMessageW, SetWindowsHookExW,
+        GetMessageW, GetSystemMetrics, IsIconic, IsWindow, PostThreadMessageW, SetWindowsHookExW,
         TranslateMessage, UnhookWindowsHookEx, WindowFromPoint, GA_ROOT, HHOOK, MSG,
         MSLLHOOKSTRUCT, SIZE_MINIMIZED, SM_SWAPBUTTON, WA_INACTIVE, WH_MOUSE_LL, WM_ACTIVATE,
         WM_ACTIVATEAPP, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_DISPLAYCHANGE,
@@ -298,6 +298,7 @@ mod win_host {
     struct NativeEngineRuntime {
         dcomp: Arc<DCompHost>,
         engine: Arc<EngineHandle>,
+        main_window: tauri::WebviewWindow,
         main_hwnd: isize,
         composition_mode: String,
         event_thread: Option<JoinHandle<()>>,
@@ -323,6 +324,8 @@ mod win_host {
     const LIFECYCLE_BIT_RESTORED: u32 = 1 << 1;
     const LIFECYCLE_BIT_SURFACE_INVALIDATED: u32 = 1 << 2;
     const LIFECYCLE_BIT_REPAINT: u32 = 1 << 3;
+    const LIFECYCLE_BIT_DEACTIVATED: u32 = 1 << 4;
+    const LIFECYCLE_BIT_ACTIVATED: u32 = 1 << 5;
 
     static LIFECYCLE_PENDING_BITS: AtomicU32 = AtomicU32::new(0);
     static LIFECYCLE_RESTORE_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -336,16 +339,55 @@ mod win_host {
     static STROKE_ACTIVE_FLAG: LazyLock<parking_lot::RwLock<Option<Arc<AtomicBool>>>> =
         LazyLock::new(|| parking_lot::RwLock::new(None));
 
+    /// Restores WebView2 keyboard/pointer focus (`MoveFocus(PROGRAMMATIC)`) on the UI thread
+    /// whenever the main window returns to the foreground (taskbar restore, Alt+Tab, app switch,
+    /// splash reveal, or single-instance reopen). Without this, `wry`'s `WM_SETFOCUS` handler can
+    /// miss taskbar/restore transitions and leave cross-process `Chrome_RenderWidgetHostHWND`
+    /// unfocused until the user clicks the canvas with a mouse.
+    fn focus_webview2_if_foreground(main_window: &tauri::WebviewWindow, main_hwnd: isize) {
+        if main_hwnd == 0 {
+            return;
+        }
+        let win = main_window.clone();
+        let _ = main_window.run_on_main_thread(move || {
+            let hwnd = main_hwnd as HWND;
+            let should_focus = unsafe {
+                IsWindow(hwnd) != 0 && IsIconic(hwnd) == 0 && is_main_window_foreground(hwnd)
+            };
+            if !should_focus {
+                return;
+            }
+            let _ = win.with_webview(|webview| {
+                use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC;
+                unsafe {
+                    let _ = webview
+                        .controller()
+                        .MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+                }
+            });
+        });
+    }
+
     #[inline]
     fn enqueue_lifecycle_signal(bit: u32, restore_hwnd: Option<isize>) {
         if let Some(h) = restore_hwnd {
             LIFECYCLE_RESTORE_HWND.store(h, Ordering::Release);
         }
-        // Clear mutually-exclusive minimize/restore bit so rapid toggle keeps latest state
-        if bit == LIFECYCLE_BIT_MINIMIZED {
-            LIFECYCLE_PENDING_BITS.fetch_and(!LIFECYCLE_BIT_RESTORED, Ordering::AcqRel);
-        } else if bit == LIFECYCLE_BIT_RESTORED {
-            LIFECYCLE_PENDING_BITS.fetch_and(!LIFECYCLE_BIT_MINIMIZED, Ordering::AcqRel);
+        // Clear mutually-exclusive minimize/restore and deactivate/activate bits so rapid
+        // transitions always retain the latest state.
+        let mut clear_mask = 0u32;
+        if (bit & LIFECYCLE_BIT_MINIMIZED) != 0 {
+            clear_mask |= LIFECYCLE_BIT_RESTORED | LIFECYCLE_BIT_ACTIVATED;
+        } else if (bit & LIFECYCLE_BIT_RESTORED) != 0 {
+            clear_mask |= LIFECYCLE_BIT_MINIMIZED | LIFECYCLE_BIT_DEACTIVATED;
+        }
+        if (bit & LIFECYCLE_BIT_DEACTIVATED) != 0 {
+            clear_mask |= LIFECYCLE_BIT_ACTIVATED;
+        } else if (bit & LIFECYCLE_BIT_ACTIVATED) != 0 {
+            clear_mask |= LIFECYCLE_BIT_DEACTIVATED;
+        }
+        if clear_mask != 0 {
+            LIFECYCLE_PENDING_BITS.fetch_and(!clear_mask, Ordering::AcqRel);
         }
         LIFECYCLE_PENDING_BITS.fetch_or(bit, Ordering::Release);
         if let Some(guard) = LIFECYCLE_NOTIFY_TX.try_read() {
@@ -365,15 +407,21 @@ mod win_host {
                 (
                     Arc::clone(&rt.dcomp),
                     Arc::clone(&rt.engine),
+                    rt.main_window.clone(),
                     rt.last_viewport,
                     rt.ui_visible,
                     rt.main_hwnd,
                 )
             })
         });
-        let Some((dcomp, engine, last_viewport, ui_visible, main_hwnd)) = runtime_snapshot else {
+        let Some((dcomp, engine, main_window, last_viewport, ui_visible, main_hwnd)) =
+            runtime_snapshot
+        else {
             return;
         };
+
+        let mut did_activate = false;
+        let mut did_surface_refresh = false;
 
         if (bits & LIFECYCLE_BIT_MINIMIZED) != 0 {
             if let Ok(mut guard) = RUNTIME.lock() {
@@ -381,8 +429,10 @@ mod win_host {
                     rt.last_effective_visible = false;
                 }
             }
+            engine.send_command(EngineCommand::ResetActiveInteractions);
             engine.send_command(EngineCommand::SetVisible(false));
             let _ = dcomp.set_canvas_viewport(0, 0, 0, 0, false);
+            tablet_input::notify_window_deactivated();
         } else if (bits & LIFECYCLE_BIT_RESTORED) != 0 {
             let hwnd_raw = LIFECYCLE_RESTORE_HWND.load(Ordering::Acquire);
             let hwnd = if hwnd_raw != 0 { hwnd_raw } else { main_hwnd } as HWND;
@@ -405,11 +455,27 @@ mod win_host {
             engine.send_command(EngineCommand::SetViewport(clamped_vp));
             engine.send_command(EngineCommand::SetVisible(vis));
             engine.send_command(EngineCommand::NotifySurfaceInvalidated);
+            tablet_input::notify_window_activated();
+            focus_webview2_if_foreground(&main_window, main_hwnd);
+            did_activate = true;
+            did_surface_refresh = true;
         } else if (bits & LIFECYCLE_BIT_SURFACE_INVALIDATED) != 0 {
             dcomp.reassert_viewport();
             engine.send_command(EngineCommand::NotifySurfaceInvalidated);
-        } else if (bits & LIFECYCLE_BIT_REPAINT) != 0 {
-            engine.send_command(EngineCommand::RequestRepaint);
+            did_surface_refresh = true;
+        }
+
+        if (bits & LIFECYCLE_BIT_MINIMIZED) == 0 {
+            if (bits & LIFECYCLE_BIT_DEACTIVATED) != 0 && !did_activate {
+                engine.send_command(EngineCommand::ResetActiveInteractions);
+                tablet_input::notify_window_deactivated();
+            } else if (bits & LIFECYCLE_BIT_ACTIVATED) != 0 && !did_activate {
+                tablet_input::notify_window_activated();
+                focus_webview2_if_foreground(&main_window, main_hwnd);
+            }
+            if (bits & LIFECYCLE_BIT_REPAINT) != 0 && !did_surface_refresh {
+                engine.send_command(EngineCommand::RequestRepaint);
+            }
         }
     }
 
@@ -1186,10 +1252,15 @@ mod win_host {
                     wparam == SIZE_MINIMIZED as usize || client_w == 0 || client_h == 0;
                 let prev = WINDOW_MINIMIZED.swap(minimized, Ordering::SeqCst);
                 if minimized && !prev {
+                    WINDOW_INACTIVE.store(true, Ordering::Release);
                     request_mouse_hook_state_reset();
+                    tablet_input::notify_window_deactivated();
                     // Lock-free atomic lifecycle queue: NEVER `RUNTIME.try_lock()` and drop!
                     enqueue_lifecycle_signal(LIFECYCLE_BIT_MINIMIZED, None);
                 } else if !minimized && prev {
+                    if is_main_window_foreground(hwnd) {
+                        WINDOW_INACTIVE.store(false, Ordering::Release);
+                    }
                     enqueue_lifecycle_signal(LIFECYCLE_BIT_RESTORED, Some(hwnd as isize));
                 }
                 // Note: during normal non-minimized drag resizes, do NOT force-reconfigure
@@ -1200,25 +1271,43 @@ mod win_host {
                 request_mouse_hook_state_reset();
             }
             WM_ACTIVATE => {
-                if (wparam & 0xFFFF) == WA_INACTIVE as usize {
-                    WINDOW_INACTIVE.store(true, Ordering::Release);
-                    request_mouse_hook_state_reset();
-                } else if WINDOW_INACTIVE.swap(false, Ordering::AcqRel)
+                let active_state = (wparam & 0xFFFF) as u32;
+                let minimized_flag = ((wparam >> 16) & 0xFFFF) != 0;
+                if active_state == WA_INACTIVE {
+                    let other_hwnd = lparam as HWND;
+                    let same_window = !other_hwnd.is_null()
+                        && (other_hwnd == hwnd || GetAncestor(other_hwnd, GA_ROOT) == hwnd);
+                    if !same_window {
+                        WINDOW_INACTIVE.store(true, Ordering::Release);
+                        request_mouse_hook_state_reset();
+                        tablet_input::notify_window_deactivated();
+                        enqueue_lifecycle_signal(LIFECYCLE_BIT_DEACTIVATED, None);
+                    }
+                } else if !minimized_flag
                     && !WINDOW_MINIMIZED.load(Ordering::Acquire)
+                    && WINDOW_INACTIVE.swap(false, Ordering::AcqRel)
                 {
-                    // Lightweight repaint on reactivation (no ResizeBuffers) so Windows 11 DWM/MPO
-                    // always resumes with a freshly presented composition frame.
-                    enqueue_lifecycle_signal(LIFECYCLE_BIT_REPAINT, None);
+                    // Lightweight repaint + WebView2/tablet reactivation on foreground return so
+                    // Windows 11 DWM/MPO resumes cleanly and pen input works before any mouse click.
+                    enqueue_lifecycle_signal(
+                        LIFECYCLE_BIT_ACTIVATED | LIFECYCLE_BIT_REPAINT,
+                        None,
+                    );
                 }
             }
             WM_ACTIVATEAPP => {
                 if wparam == 0 {
                     WINDOW_INACTIVE.store(true, Ordering::Release);
                     request_mouse_hook_state_reset();
-                } else if WINDOW_INACTIVE.swap(false, Ordering::AcqRel)
-                    && !WINDOW_MINIMIZED.load(Ordering::Acquire)
+                    tablet_input::notify_window_deactivated();
+                    enqueue_lifecycle_signal(LIFECYCLE_BIT_DEACTIVATED, None);
+                } else if !WINDOW_MINIMIZED.load(Ordering::Acquire)
+                    && WINDOW_INACTIVE.swap(false, Ordering::AcqRel)
                 {
-                    enqueue_lifecycle_signal(LIFECYCLE_BIT_REPAINT, None);
+                    enqueue_lifecycle_signal(
+                        LIFECYCLE_BIT_ACTIVATED | LIFECYCLE_BIT_REPAINT,
+                        None,
+                    );
                 }
             }
             WM_DPICHANGED | WM_DISPLAYCHANGE | WM_DWMCOMPOSITIONCHANGED_MSG => {
@@ -1595,6 +1684,7 @@ mod win_host {
                     *guard = Some(NativeEngineRuntime {
                         dcomp,
                         engine: Arc::new(engine),
+                        main_window: main_window_bg.clone(),
                         main_hwnd: main_hwnd_raw,
                         composition_mode,
                         event_thread,
@@ -1761,13 +1851,16 @@ mod win_host {
                 (
                     Arc::clone(&rt.dcomp),
                     Arc::clone(&rt.engine),
+                    rt.main_window.clone(),
                     rt.last_viewport,
                     rt.ui_visible,
                     rt.main_hwnd,
                 )
             })
         });
-        let Some((dcomp, engine, last_viewport, ui_visible, main_hwnd)) = snapshot else {
+        let Some((dcomp, engine, main_window, last_viewport, ui_visible, main_hwnd)) = snapshot
+        else {
+            tablet_input::notify_window_activated();
             return;
         };
 
@@ -1793,6 +1886,31 @@ mod win_host {
         // Do NOT call `dcomp.commit()` ahead of `present()`: NotifySurfaceInvalidated triggers
         // swapchain reconfigure + render + present + atomic post-present DComp commit on the GPU thread.
         engine.send_command(EngineCommand::NotifySurfaceInvalidated);
+        if !WINDOW_MINIMIZED.load(Ordering::Acquire) {
+            tablet_input::notify_window_activated();
+            focus_webview2_if_foreground(&main_window, main_hwnd);
+        }
+    }
+
+    /// Re-asserts WinTab foreground overlap, WebView2 focus, and a lightweight repaint when an
+    /// already-revealed main window is refocused programmatically (e.g. single-instance reopen).
+    pub fn notify_window_activated() {
+        let snapshot = RUNTIME.lock().ok().and_then(|guard| {
+            guard.as_ref().map(|rt| {
+                (
+                    Arc::clone(&rt.engine),
+                    rt.main_window.clone(),
+                    rt.main_hwnd,
+                )
+            })
+        });
+        tablet_input::notify_window_activated();
+        if let Some((engine, main_window, main_hwnd)) = snapshot {
+            if !WINDOW_MINIMIZED.load(Ordering::Acquire) {
+                focus_webview2_if_foreground(&main_window, main_hwnd);
+                engine.send_command(EngineCommand::RequestRepaint);
+            }
+        }
     }
 
     pub fn set_occluded_rects(rects: Vec<UiRect>) {
@@ -2441,6 +2559,7 @@ mod win_host {
         Ok(())
     }
     pub fn notify_window_shown() {}
+    pub fn notify_window_activated() {}
     pub fn set_occluded_rects(_rects: Vec<UiRect>) {}
     pub fn set_document(_width: u32, _height: u32, _show_checkerboard: bool) {}
     pub fn set_appearance(_matte_rgba: [f32; 4], _show_checkerboard: bool) {}
@@ -2575,7 +2694,8 @@ pub use win_host::{
     barrier_flush_active_stroke, clean_dirty_brush, clear_canvas, clear_tool_preview,
     flush_gpu_pool, get_diagnostics, gpu_pool_stats, init_for_main_window,
     invalidate_compositor_cache, is_active, is_stroke_active, liquify_begin, liquify_cancel,
-    liquify_commit, liquify_step, notify_window_shown, remote_notify_tile_delta,
+    liquify_commit, liquify_step, notify_window_activated, notify_window_shown,
+    remote_notify_tile_delta,
     remote_peer_dispose,
     remote_stroke_chunk, remote_stroke_dispose, remote_stroke_finish, remote_stroke_start,
     render_brush_preview, render_document_flattened, render_layer_thumbnail_gpu,

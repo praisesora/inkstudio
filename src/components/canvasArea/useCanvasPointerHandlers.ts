@@ -3,11 +3,15 @@ import {
   BrushSettings,
   CanvasDimensions,
   FillSettings,
+  LayerItem,
   LiquifySettings,
   RetouchSettings,
   ToolType,
 } from '../../types/editor';
-import { ModifierAction } from '../../types/settings';
+import {
+  ModifierAction,
+  resolveEffectiveSingleSwipeAction,
+} from '../../types/settings';
 import { CanvasNavigationHandle, isCanvasMultiTouchActive } from '../../hooks/useCanvasNavigation';
 import {
   EYEDROPPER_OPTIONS_STORAGE_KEY,
@@ -21,10 +25,19 @@ import { resolvePointerModifierAction } from '../../utils/shortcutManager';
 import {
   EYEDROPPER_OPTIONS_CHANGE_EVENT,
   NativeWebviewPenSample,
+  NativeWebviewTouchSample,
+  canNativeEngineHandleBrush,
+  classifyNativeTool,
   dispatchEyedropperLoupe,
+  flushNativeActiveStroke,
   isNativeStrokeTool,
   pushNativePenSamples,
+  pushNativeTouchSamples,
+  setNativePolicy,
+  syncNativeFullBrushConfig,
 } from '../../utils/nativeEngineBridge';
+import { isBackgroundLayerId } from '../../hooks/drawing/types';
+import { multiplayerService } from '../../services/multiplayerService';
 import { isWorkspaceInteractionActive } from '../../utils/workspacePointerGuard';
 import { artworkTimeTracker } from '../../utils/artworkTimeTracker';
 import { recoveryService } from '../../services/recoveryService';
@@ -37,6 +50,8 @@ export const PEN_PROXIMITY_PALM_GUARD_MS = 2500;
 export const PALM_CONTACT_THRESHOLD_PX = 42;
 export const TOUCH_LONG_PRESS_EYEDROPPER_MS = 450;
 export const TOUCH_LONG_PRESS_MAX_MOVE_PX = 10;
+export const TOUCH_MULTITOUCH_DISAMBIG_MS = 40;
+export const TOUCH_MULTITOUCH_DISAMBIG_MOVE_PX = 6;
 export const ACTIVE_STROKE_HW_PROBE_BACKOFF_MS = 180;
 export const IDLE_HOVER_HW_PROBE_BACKOFF_MS = 1000;
 
@@ -44,6 +59,11 @@ const PALM_REJECTION_STORAGE_KEY = 'ink_studio_palm_rejection_mode_v1';
 let cachedPalmRejectionMode: PalmRejectionMode | null = null;
 
 export function getPalmRejectionMode(): PalmRejectionMode {
+  const fromStore = useUiStore.getState().appSettings?.touchGestures?.palmRejection;
+  if (fromStore === 'smart' || fromStore === 'pen-only' || fromStore === 'off') {
+    cachedPalmRejectionMode = fromStore;
+    return fromStore;
+  }
   if (cachedPalmRejectionMode) return cachedPalmRejectionMode;
   try {
     if (typeof localStorage !== 'undefined') {
@@ -63,6 +83,11 @@ export function getPalmRejectionMode(): PalmRejectionMode {
 export function setPalmRejectionMode(mode: PalmRejectionMode): void {
   cachedPalmRejectionMode = mode;
   try {
+    uiStoreActions.updateTouchGestures({ palmRejection: mode });
+  } catch {
+    // Ignore store sync errors in isolated unit tests
+  }
+  try {
     if (typeof localStorage !== 'undefined') {
       localStorage.setItem(PALM_REJECTION_STORAGE_KEY, mode);
     }
@@ -73,12 +98,13 @@ export function setPalmRejectionMode(mode: PalmRejectionMode): void {
 
 /**
  * Determines whether a `pointerType === 'touch'` pointerdown should be rejected to prevent
- * accidental palm strokes on non-native tools (Liquify, Retouch, Lasso, Fill, Shape, etc.).
+ * accidental palm strokes on both native and non-native tools.
  */
 export function shouldRejectTouchDrawingStroke(params: {
   pointerType: string;
   tool: ToolType;
   mode?: PalmRejectionMode;
+  penProximityGuardMs?: number;
   nowMs: number;
   lastPenActivityMs: number;
   contactWidth?: number;
@@ -90,13 +116,17 @@ export function shouldRejectTouchDrawingStroke(params: {
   const mode = params.mode ?? getPalmRejectionMode();
   if (mode === 'off') return false;
   if (mode === 'pen-only') return true;
+  const guardMs =
+    typeof params.penProximityGuardMs === 'number' && Number.isFinite(params.penProximityGuardMs)
+      ? Math.max(0, params.penProximityGuardMs)
+      : PEN_PROXIMITY_PALM_GUARD_MS;
   // Smart palm rejection: reject touch strokes when pen was recently active in proximity
   // OR when touch contact geometry indicates a palm/heel of hand rather than a fingertip.
   if (
     Number.isFinite(params.lastPenActivityMs) &&
     params.lastPenActivityMs >= 0 &&
     params.nowMs >= params.lastPenActivityMs &&
-    params.nowMs - params.lastPenActivityMs <= PEN_PROXIMITY_PALM_GUARD_MS
+    params.nowMs - params.lastPenActivityMs <= guardMs
   ) {
     return true;
   }
@@ -144,6 +174,8 @@ export interface UseCanvasPointerHandlersParams {
   onPointerUp: (e: React.PointerEvent<HTMLElement>) => void;
   nativeCanvasActive?: boolean;
   nativeStrokeOwned?: boolean;
+  activeLayer?: LayerItem;
+  isMaskMode?: boolean;
 }
 
 export function useCanvasPointerHandlers({
@@ -177,13 +209,28 @@ export function useCanvasPointerHandlers({
   onPointerUp,
   nativeCanvasActive = false,
   nativeStrokeOwned,
+  activeLayer,
+  isMaskMode = false,
 }: UseCanvasPointerHandlersParams) {
   const tempEraserPrevToolRef = useRef<ToolType | null>(null);
+  const touchSwappedPrevToolRef = useRef<ToolType | null>(null);
+  const deferredRestoreTouchToolRef = useRef<boolean>(false);
   const activeDomPointerIdRef = useRef<number | null>(null);
   const activeNativePenPointerIdRef = useRef<number | null>(null);
   const activeNativePenTargetRef = useRef<HTMLElement | null>(null);
   const activeNativePenIsNavRef = useRef<boolean>(false);
   const activeNativePenAcceptedRef = useRef<boolean>(false);
+  const nativePenFallbackEndCleanupRef = useRef<(() => void) | null>(null);
+  const activeNativeTouchPointerIdRef = useRef<number | null>(null);
+  const activeNativeTouchTargetRef = useRef<HTMLElement | null>(null);
+  const activeNativeTouchStartRef = useRef<{ clientX: number; clientY: number } | null>(null);
+  const activeNativeTouchSentToRustRef = useRef<boolean>(false);
+  const activeNativeTouchDisambigTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const activeNativeTouchPendingSamplesRef = useRef<NativeWebviewTouchSample[]>([]);
+  const touchBridgeInFlightRef = useRef<boolean>(false);
+  const touchBridgeQueueRef = useRef<NativeWebviewTouchSample[]>([]);
+  const nativeTouchFallbackEndCleanupRef = useRef<(() => void) | null>(null);
+  const ignoredPenPointerIdsRef = useRef<Set<number>>(new Set());
   const nativeHwTabletUntilMsRef = useRef<number>(0);
   const penBridgeInFlightRef = useRef<boolean>(false);
   const penBridgeQueueRef = useRef<NativeWebviewPenSample[]>([]);
@@ -206,6 +253,319 @@ export function useCanvasPointerHandlers({
   };
 
   const nowPerfMs = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
+
+  const isPenEventInContact = (ev: { buttons?: number; pressure?: number }) => {
+    const buttons = typeof ev.buttons === 'number' ? ev.buttons : 0;
+    const hasLivePressure =
+      typeof ev.pressure === 'number' && Number.isFinite(ev.pressure) && ev.pressure > 0.01;
+    return (buttons & 1) !== 0 || (buttons & 32) !== 0 || hasLivePressure;
+  };
+
+  const clearNativePenFallbackEndListener = () => {
+    nativePenFallbackEndCleanupRef.current?.();
+    nativePenFallbackEndCleanupRef.current = null;
+  };
+
+  const clearNativeTouchFallbackEndListener = () => {
+    nativeTouchFallbackEndCleanupRef.current?.();
+    nativeTouchFallbackEndCleanupRef.current = null;
+  };
+
+  const restoreTouchSwappedTool = (forceImmediate: boolean = false) => {
+    if (touchSwappedPrevToolRef.current === null) {
+      deferredRestoreTouchToolRef.current = false;
+      return;
+    }
+    if (
+      !forceImmediate &&
+      (touchBridgeInFlightRef.current || touchBridgeQueueRef.current.length > 0)
+    ) {
+      deferredRestoreTouchToolRef.current = true;
+      return;
+    }
+    deferredRestoreTouchToolRef.current = false;
+    const prev = touchSwappedPrevToolRef.current;
+    touchSwappedPrevToolRef.current = null;
+    toolStoreActions.selectTool(prev);
+  };
+
+  const buildNativeWebviewTouchSample = (
+    ev: {
+      clientX: number;
+      clientY: number;
+      pressure?: number;
+      timeStamp?: number;
+      ctrlKey?: boolean;
+      shiftKey?: boolean;
+      altKey?: boolean;
+    },
+    phase: 1 | 2 | 3 | 4,
+    isEraser: boolean = false
+  ): NativeWebviewTouchSample => {
+    const dpr = typeof window !== 'undefined' && window.devicePixelRatio > 0 ? window.devicePixelRatio : 1;
+    const sample: NativeWebviewTouchSample = {
+      physX: ev.clientX * dpr,
+      physY: ev.clientY * dpr,
+      pressure: typeof ev.pressure === 'number' && Number.isFinite(ev.pressure) ? ev.pressure : 1.0,
+      timestampMs:
+        typeof ev.timeStamp === 'number' && Number.isFinite(ev.timeStamp) && ev.timeStamp > 0
+          ? ev.timeStamp
+          : nowPerfMs(),
+      phase,
+      isEraser,
+    };
+    if (ev.ctrlKey) sample.ctrlKey = true;
+    if (ev.shiftKey) sample.shiftKey = true;
+    if (ev.altKey) sample.altKey = true;
+    return sample;
+  };
+
+  const dispatchTouchBridgeBatch = (batch: NativeWebviewTouchSample[]) => {
+    if (batch.length === 0) return;
+    touchBridgeInFlightRef.current = true;
+    activeNativeTouchSentToRustRef.current = true;
+    void pushNativeTouchSamples(batch)
+      .then(() => {
+        touchBridgeInFlightRef.current = false;
+        if (!penBridgeDisposedRef.current && touchBridgeQueueRef.current.length > 0) {
+          const next = touchBridgeQueueRef.current;
+          touchBridgeQueueRef.current = [];
+          dispatchTouchBridgeBatch(next);
+          return;
+        }
+        if (deferredRestoreTouchToolRef.current) {
+          restoreTouchSwappedTool(true);
+        }
+      })
+      .catch(() => {
+        touchBridgeInFlightRef.current = false;
+        touchBridgeQueueRef.current = [];
+        if (deferredRestoreTouchToolRef.current) {
+          restoreTouchSwappedTool(true);
+        }
+      });
+  };
+
+  const forwardNativeWebviewTouchSamples = (samples: NativeWebviewTouchSample[]) => {
+    if (samples.length === 0) return;
+    // Mark stroke as submitted/queued immediately so a quick pointerup arriving while an initial
+    // tool-swap IPC or prior batch is in flight still queues `phase 3` instead of stranding Rust.
+    activeNativeTouchSentToRustRef.current = true;
+    if (touchBridgeInFlightRef.current) {
+      for (let i = 0; i < samples.length; i++) {
+        touchBridgeQueueRef.current.push(samples[i]);
+      }
+      return;
+    }
+    dispatchTouchBridgeBatch(samples);
+  };
+
+  const flushBufferedNativeTouchSamples = () => {
+    if (activeNativeTouchDisambigTimerRef.current !== null) {
+      clearTimeout(activeNativeTouchDisambigTimerRef.current);
+      activeNativeTouchDisambigTimerRef.current = null;
+    }
+    if (activeNativeTouchPendingSamplesRef.current.length === 0) return;
+    if (activeTouchIdsRef.current.size >= 2 || isCanvasMultiTouchActive()) {
+      activeNativeTouchPendingSamplesRef.current = [];
+      return;
+    }
+    const batch = activeNativeTouchPendingSamplesRef.current;
+    activeNativeTouchPendingSamplesRef.current = [];
+    forwardNativeWebviewTouchSamples(batch);
+  };
+
+  const cancelActiveNativeTouchStroke = (e?: { currentTarget?: EventTarget | null }) => {
+    if (activeNativeTouchDisambigTimerRef.current !== null) {
+      clearTimeout(activeNativeTouchDisambigTimerRef.current);
+      activeNativeTouchDisambigTimerRef.current = null;
+    }
+    clearNativeTouchFallbackEndListener();
+    const pointerId = activeNativeTouchPointerIdRef.current;
+    const target = (e?.currentTarget as HTMLElement | null) ?? activeNativeTouchTargetRef.current;
+    const hadSentToRust = activeNativeTouchSentToRustRef.current;
+    activeNativeTouchPointerIdRef.current = null;
+    activeNativeTouchTargetRef.current = null;
+    activeNativeTouchStartRef.current = null;
+    activeNativeTouchPendingSamplesRef.current = [];
+    touchBridgeQueueRef.current = [];
+    activeNativeTouchSentToRustRef.current = false;
+    if (pointerId !== null) {
+      try {
+        if (target?.hasPointerCapture?.(pointerId)) {
+          target.releasePointerCapture(pointerId);
+        }
+      } catch {
+        // Ignore synthetic capture release errors
+      }
+      if (hadSentToRust) {
+        void flushNativeActiveStroke(false);
+      }
+      recoveryService.notifyNativeStrokeEnd();
+      if (useUiStore.getState().isDrawing) {
+        uiStoreActions.setIsDrawing(false);
+      }
+      restoreTouchSwappedTool(true);
+    }
+  };
+
+  const armNativeTouchFallbackEndListener = (pointerId: number) => {
+    if (typeof window === 'undefined') return;
+    clearNativeTouchFallbackEndListener();
+    const finishFromWindow = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      clearNativeTouchFallbackEndListener();
+      if (activeNativeTouchPointerIdRef.current !== pointerId) return;
+      if (ev.type === 'pointercancel') {
+        cancelActiveNativeTouchStroke();
+        return;
+      }
+      flushBufferedNativeTouchSamples();
+      activeNativeTouchPointerIdRef.current = null;
+      activeNativeTouchTargetRef.current = null;
+      activeNativeTouchStartRef.current = null;
+      const wasSent = activeNativeTouchSentToRustRef.current;
+      activeNativeTouchSentToRustRef.current = false;
+      if (wasSent) {
+        forwardNativeWebviewTouchSamples([buildNativeWebviewTouchSample(ev, 3)]);
+      }
+      recoveryService.notifyNativeStrokeEnd();
+      if (useUiStore.getState().isDrawing) {
+        uiStoreActions.setIsDrawing(false);
+      }
+      restoreTouchSwappedTool();
+    };
+    window.addEventListener('pointerup', finishFromWindow, true);
+    window.addEventListener('pointercancel', finishFromWindow, true);
+    nativeTouchFallbackEndCleanupRef.current = () => {
+      window.removeEventListener('pointerup', finishFromWindow, true);
+      window.removeEventListener('pointercancel', finishFromWindow, true);
+    };
+  };
+
+  const beginNativeWebviewTouchBridge = (
+    e: React.PointerEvent<HTMLElement>,
+    liveTool: ToolType,
+    toolSwapped: boolean,
+    useDisambigBuffer: boolean
+  ) => {
+    clearNativeTouchFallbackEndListener();
+    if (activeNativeTouchDisambigTimerRef.current !== null) {
+      clearTimeout(activeNativeTouchDisambigTimerRef.current);
+      activeNativeTouchDisambigTimerRef.current = null;
+    }
+    const target = (e.currentTarget as HTMLElement | null) ?? viewportRef.current;
+    activeNativeTouchPointerIdRef.current = e.pointerId;
+    activeNativeTouchTargetRef.current = target;
+    activeNativeTouchStartRef.current = { clientX: e.clientX, clientY: e.clientY };
+    activeNativeTouchSentToRustRef.current = false;
+    activeNativeTouchPendingSamplesRef.current = [];
+
+    let captured = false;
+    try {
+      if (target?.setPointerCapture) {
+        target.setPointerCapture(e.pointerId);
+        captured = true;
+      }
+    } catch {
+      // Ignore synthetic pointer capture errors
+    }
+    if (!captured) {
+      armNativeTouchFallbackEndListener(e.pointerId);
+    }
+
+    // If dual pen/finger tools switched the active tool right on touch-down, push updated
+    // native policy + brush config first so dab #1 renders with the finger tool immediately.
+    if (toolSwapped) {
+      const liveToolState = useToolStore.getState();
+      const uiState = useUiStore.getState();
+      const isBgLayer = isBackgroundLayerId(activeLayer?.id ?? '');
+      const isBgEraser =
+        (liveTool === 'eraser' || Boolean(liveToolState.brushSettings.isTransparentInk)) &&
+        isBgLayer;
+      touchBridgeInFlightRef.current = true;
+      void Promise.all([
+        setNativePolicy({
+          activeTool: classifyNativeTool(liveTool),
+          nativeStrokeEnabled: true,
+          wheelMode: uiState.appSettings.modifierKeys?.mouseWheel ?? 'zoom',
+          modalOpen: false,
+          textInputFocused: false,
+          workspaceInteracting: false,
+          modifierKeys: uiState.appSettings.modifierKeys,
+        }),
+        syncNativeFullBrushConfig(
+          liveTool,
+          liveToolState.brushSettings,
+          liveToolState.primaryColor,
+          liveToolState.secondaryColor,
+          isBgEraser
+        ),
+      ])
+        .catch(() => {})
+        .finally(() => {
+          touchBridgeInFlightRef.current = false;
+          if (!penBridgeDisposedRef.current && touchBridgeQueueRef.current.length > 0) {
+            const next = touchBridgeQueueRef.current;
+            touchBridgeQueueRef.current = [];
+            dispatchTouchBridgeBatch(next);
+            return;
+          }
+          if (deferredRestoreTouchToolRef.current) {
+            restoreTouchSwappedTool(true);
+          }
+        });
+    }
+
+    const coalesced = extractCoalescedEvents(e);
+    const isEraser = liveTool === 'eraser';
+    const samples: NativeWebviewTouchSample[] =
+      coalesced.length > 0
+        ? coalesced.map((ev, idx) => buildNativeWebviewTouchSample(ev, idx === 0 ? 1 : 2, isEraser))
+        : [buildNativeWebviewTouchSample(e, 1, isEraser)];
+
+    if (useDisambigBuffer) {
+      activeNativeTouchPendingSamplesRef.current.push(...samples);
+      activeNativeTouchDisambigTimerRef.current = setTimeout(() => {
+        activeNativeTouchDisambigTimerRef.current = null;
+        if (activeNativeTouchPointerIdRef.current !== e.pointerId) return;
+        flushBufferedNativeTouchSamples();
+      }, TOUCH_MULTITOUCH_DISAMBIG_MS);
+    } else {
+      forwardNativeWebviewTouchSamples(samples);
+    }
+  };
+
+  const endNativeWebviewTouchBridge = (
+    e: React.PointerEvent<HTMLElement>,
+    cancelled: boolean = false
+  ): boolean => {
+    const pointerId = activeNativeTouchPointerIdRef.current;
+    if (pointerId === null || pointerId !== e.pointerId) return false;
+    if (cancelled) {
+      cancelActiveNativeTouchStroke(e);
+      return true;
+    }
+    flushBufferedNativeTouchSamples();
+    clearNativeTouchFallbackEndListener();
+    activeNativeTouchPointerIdRef.current = null;
+    const target = (e.currentTarget as HTMLElement | null) ?? activeNativeTouchTargetRef.current;
+    activeNativeTouchTargetRef.current = null;
+    activeNativeTouchStartRef.current = null;
+    const wasSent = activeNativeTouchSentToRustRef.current;
+    activeNativeTouchSentToRustRef.current = false;
+    try {
+      if (target?.hasPointerCapture?.(e.pointerId)) {
+        target.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // Ignore synthetic capture release errors
+    }
+    if (wasSent) {
+      forwardNativeWebviewTouchSamples([buildNativeWebviewTouchSample(e, 3)]);
+    }
+    return true;
+  };
 
   const buildNativeWebviewPenSample = (
     ev: {
@@ -346,11 +706,43 @@ export function useCanvasPointerHandlers({
     dispatchPenBridgeBatch(samples);
   };
 
+  const armNativePenFallbackEndListener = (pointerId: number) => {
+    if (typeof window === 'undefined') return;
+    clearNativePenFallbackEndListener();
+    const finishFromWindow = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      clearNativePenFallbackEndListener();
+      if (activeNativePenPointerIdRef.current !== pointerId) return;
+      activeNativePenPointerIdRef.current = null;
+      activeNativePenIsNavRef.current = false;
+      const wasAccepted = activeNativePenAcceptedRef.current;
+      activeNativePenAcceptedRef.current = false;
+      activeNativePenTargetRef.current = null;
+      forwardNativeWebviewPenSamples([buildNativeWebviewPenSample(ev, 3)], wasAccepted);
+      recoveryService.notifyNativeStrokeEnd();
+      if (useUiStore.getState().isDrawing) {
+        uiStoreActions.setIsDrawing(false);
+      }
+      if (tempEraserPrevToolRef.current !== null) {
+        const prev = tempEraserPrevToolRef.current;
+        tempEraserPrevToolRef.current = null;
+        toolStoreActions.selectTool(prev);
+      }
+    };
+    window.addEventListener('pointerup', finishFromWindow, true);
+    window.addEventListener('pointercancel', finishFromWindow, true);
+    nativePenFallbackEndCleanupRef.current = () => {
+      window.removeEventListener('pointerup', finishFromWindow, true);
+      window.removeEventListener('pointercancel', finishFromWindow, true);
+    };
+  };
+
   const beginNativeWebviewPenBridge = (
     e: React.PointerEvent<HTMLElement>,
     isNavGesture: boolean = false
   ) => {
     cancelPendingNativePenHover();
+    clearNativePenFallbackEndListener();
     // Clear any prior hover backoff immediately so incoming pointermove (phase 2) events queue
     // cleanly behind the phase 1 probe while its IPC is in flight; if hardware WinTab/Win32 Ink
     // genuinely owns the stroke, the phase 1 reply (accepted=false) will re-arm backoff & clear.
@@ -374,10 +766,17 @@ export function useCanvasPointerHandlers({
     activeNativePenTargetRef.current = target;
     activeNativePenIsNavRef.current = isNavGesture;
     activeNativePenAcceptedRef.current = false;
+    let captured = false;
     try {
-      target?.setPointerCapture?.(e.pointerId);
+      if (target?.setPointerCapture) {
+        target.setPointerCapture(e.pointerId);
+        captured = true;
+      }
     } catch {
-      // Ignore synthetic pointer capture errors
+      // Ignore synthetic pointer capture errors (e.g. during window reactivation or adopted move)
+    }
+    if (!captured) {
+      armNativePenFallbackEndListener(e.pointerId);
     }
     const mods = {
       spaceKey: isSpaceDown,
@@ -399,6 +798,7 @@ export function useCanvasPointerHandlers({
   const endNativeWebviewPenBridge = (e: React.PointerEvent<HTMLElement>) => {
     const pointerId = activeNativePenPointerIdRef.current;
     if (pointerId === null || pointerId !== e.pointerId) return false;
+    clearNativePenFallbackEndListener();
     activeNativePenPointerIdRef.current = null;
     activeNativePenIsNavRef.current = false;
     const wasAccepted = activeNativePenAcceptedRef.current;
@@ -451,20 +851,40 @@ export function useCanvasPointerHandlers({
           typeof performance !== 'undefined' ? performance.now() : Date.now();
       }
     };
-    const trackTouchUp = (ev: PointerEvent) => {
+    const trackNonCanvasPenDown = (ev: PointerEvent) => {
+      if (ev.pointerType !== 'pen') return;
+      const targetEl = ev.target instanceof Element ? ev.target : null;
+      if (!targetEl?.closest?.('[data-testid="canvas-interaction-surface"]')) {
+        ignoredPenPointerIdsRef.current.add(ev.pointerId);
+      }
+    };
+    const trackPointerEnd = (ev: PointerEvent) => {
       if (ev.pointerType === 'touch') {
         activeTouchIdsRef.current.delete(ev.pointerId);
+      } else if (ev.pointerType === 'pen') {
+        ignoredPenPointerIdsRef.current.delete(ev.pointerId);
       }
     };
     penBridgeDisposedRef.current = false;
+    const resetProbeBackoffOnReturn = () => {
+      nativeHwTabletUntilMsRef.current = 0;
+    };
+    const handleVisibilityChange = () => {
+      if (typeof document !== 'undefined' && !document.hidden) {
+        nativeHwTabletUntilMsRef.current = 0;
+      }
+    };
     const resetOnBlur = () => {
       cancelPendingNativePenHover();
+      clearNativePenFallbackEndListener();
       penBridgeQueueRef.current = [];
       nativeHwTabletUntilMsRef.current = 0;
       activeNativePenAcceptedRef.current = false;
+      ignoredPenPointerIdsRef.current.clear();
       activeTouchIdsRef.current.clear();
       touchLongPressCleanupRef.current?.();
       touchLongPressCleanupRef.current = null;
+      cancelActiveNativeTouchStroke();
       const penId = activeNativePenPointerIdRef.current;
       const penTarget = activeNativePenTargetRef.current;
       activeNativePenPointerIdRef.current = null;
@@ -478,6 +898,15 @@ export function useCanvasPointerHandlers({
         } catch {
           // Ignore synthetic capture release errors
         }
+        recoveryService.notifyNativeStrokeEnd();
+        if (useUiStore.getState().isDrawing) {
+          uiStoreActions.setIsDrawing(false);
+        }
+      }
+      if (tempEraserPrevToolRef.current !== null) {
+        const prev = tempEraserPrevToolRef.current;
+        tempEraserPrevToolRef.current = null;
+        toolStoreActions.selectTool(prev);
       }
     };
     const preventPenPanScroll = (ev: PointerEvent) => {
@@ -492,21 +921,39 @@ export function useCanvasPointerHandlers({
     vp?.addEventListener('pointermove', preventPenPanScroll, { passive: false });
     window.addEventListener('pointermove', recordPen, { passive: true });
     window.addEventListener('pointerdown', recordPen, { passive: true, capture: true });
+    window.addEventListener('pointerdown', trackNonCanvasPenDown, true);
     window.addEventListener('pointerup', recordPen, { passive: true, capture: true });
-    window.addEventListener('pointerup', trackTouchUp, true);
-    window.addEventListener('pointercancel', trackTouchUp, true);
+    window.addEventListener('pointerup', trackPointerEnd, true);
+    window.addEventListener('pointercancel', trackPointerEnd, true);
     window.addEventListener('blur', resetOnBlur);
+    window.addEventListener('focus', resetProbeBackoffOnReturn);
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
     return () => {
       penBridgeDisposedRef.current = true;
       penBridgeQueueRef.current = [];
+      touchBridgeQueueRef.current = [];
       cancelPendingNativePenHover();
+      clearNativePenFallbackEndListener();
+      clearNativeTouchFallbackEndListener();
+      if (activeNativeTouchDisambigTimerRef.current !== null) {
+        clearTimeout(activeNativeTouchDisambigTimerRef.current);
+        activeNativeTouchDisambigTimerRef.current = null;
+      }
+      ignoredPenPointerIdsRef.current.clear();
       vp?.removeEventListener('pointermove', preventPenPanScroll);
       window.removeEventListener('pointermove', recordPen);
       window.removeEventListener('pointerdown', recordPen, true);
+      window.removeEventListener('pointerdown', trackNonCanvasPenDown, true);
       window.removeEventListener('pointerup', recordPen, true);
-      window.removeEventListener('pointerup', trackTouchUp, true);
-      window.removeEventListener('pointercancel', trackTouchUp, true);
+      window.removeEventListener('pointerup', trackPointerEnd, true);
+      window.removeEventListener('pointercancel', trackPointerEnd, true);
       window.removeEventListener('blur', resetOnBlur);
+      window.removeEventListener('focus', resetProbeBackoffOnReturn);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
     };
   }, [viewportRef]);
 
@@ -615,13 +1062,33 @@ export function useCanvasPointerHandlers({
   };
 
   useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleTouchOpenQuickPalette = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ clientX?: number; clientY?: number }>).detail;
+      const vp = viewportRef.current;
+      if (!vp) return;
+      const rect = vp.getBoundingClientRect();
+      const rawX =
+        typeof detail?.clientX === 'number' && Number.isFinite(detail.clientX)
+          ? detail.clientX - rect.left
+          : rect.width * 0.5 - 95;
+      const rawY =
+        typeof detail?.clientY === 'number' && Number.isFinite(detail.clientY)
+          ? detail.clientY - rect.top
+          : rect.height * 0.5 - 65;
+      const x = Math.max(12, Math.min(Math.max(12, rect.width - 210), rawX));
+      const y = Math.max(12, Math.min(Math.max(12, rect.height - 150), rawY));
+      setQuickPalettePos({ x, y });
+    };
+    window.addEventListener('ink:touch-open-quick-palette', handleTouchOpenQuickPalette);
     return () => {
+      window.removeEventListener('ink:touch-open-quick-palette', handleTouchOpenQuickPalette);
       touchLongPressCleanupRef.current?.();
       touchLongPressCleanupRef.current = null;
       modifierEyedropperCleanupRef.current?.();
       modifierEyedropperCleanupRef.current = null;
     };
-  }, []);
+  }, [setQuickPalettePos, viewportRef]);
 
   // Start continuous eyedropper sampling for modifier buttons (Right Click / Alt / Barrel / Touch Long-Press)
   const startEyedropperSession = (
@@ -774,13 +1241,24 @@ export function useCanvasPointerHandlers({
     startEyedropperSession(e.pointerId, e.clientX, e.clientY);
   };
 
-  // Touch long-press eyedropper (450ms stationary single finger when not panning/zooming) (#5.8)
-  const armTouchLongPressEyedropper = (e: React.PointerEvent<HTMLElement>) => {
-    if (!onSampleColor || !viewportRef.current || tool === 'pipette') return;
+  // Configurable touch long-press (Eyedropper or Quick Palette, stationary single finger) (#5.8)
+  const armTouchLongPress = (e: React.PointerEvent<HTMLElement>) => {
+    const tg = useUiStore.getState().appSettings.touchGestures;
+    const action = tg.longPressAction;
+    if (action === 'disable') return;
+    if (action === 'eyedropper' && (!onSampleColor || !viewportRef.current || tool === 'pipette')) {
+      return;
+    }
+    if (!viewportRef.current) return;
+
     touchLongPressCleanupRef.current?.();
     const pointerId = e.pointerId;
     const startX = e.clientX;
     const startY = e.clientY;
+    const delayMs =
+      typeof tg.longPressDelayMs === 'number' && Number.isFinite(tg.longPressDelayMs)
+        ? Math.max(250, Math.min(1000, tg.longPressDelayMs))
+        : TOUCH_LONG_PRESS_EYEDROPPER_MS;
     let timerId: ReturnType<typeof setTimeout> | null = null;
 
     const disarm = () => {
@@ -827,6 +1305,10 @@ export function useCanvasPointerHandlers({
       ) {
         return;
       }
+      navigation?.cancelActiveNavDrag?.();
+      if (activeNativeTouchPointerIdRef.current === pointerId) {
+        cancelActiveNativeTouchStroke();
+      }
       if (activeDomPointerIdRef.current === pointerId) {
         cancelActiveDomStroke({
           clientX: startX,
@@ -835,8 +1317,19 @@ export function useCanvasPointerHandlers({
           target: viewportRef.current,
         });
       }
-      startEyedropperSession(pointerId, startX, startY);
-    }, TOUCH_LONG_PRESS_EYEDROPPER_MS);
+      restoreTouchSwappedTool();
+      if (action === 'quick-palette') {
+        const vp = viewportRef.current;
+        if (vp) {
+          const rect = vp.getBoundingClientRect();
+          const x = Math.max(12, Math.min(Math.max(12, rect.width - 210), startX - rect.left));
+          const y = Math.max(12, Math.min(Math.max(12, rect.height - 150), startY - rect.top));
+          setQuickPalettePos({ x, y });
+        }
+      } else {
+        startEyedropperSession(pointerId, startX, startY);
+      }
+    }, delayMs);
 
     touchLongPressCleanupRef.current = disarm;
     window.addEventListener('pointermove', onMove, { passive: true });
@@ -1030,9 +1523,11 @@ export function useCanvasPointerHandlers({
           resolved.action === 'zoom-drag'
         ) {
           if (dispatchModifierAction(resolved.action, e, false)) {
+            if (e.pointerType === 'pen') ignoredPenPointerIdsRef.current.add(e.pointerId);
             return;
           }
         }
+        if (e.pointerType === 'pen') ignoredPenPointerIdsRef.current.add(e.pointerId);
         return;
       }
       if (isNativeOwnedSpaceNav(resolved, e)) {
@@ -1044,23 +1539,29 @@ export function useCanvasPointerHandlers({
         return;
       }
       if (dispatchModifierAction(resolved.action, e, true)) {
+        if (e.pointerType === 'pen') ignoredPenPointerIdsRef.current.add(e.pointerId);
         return;
       }
     }
 
     if (useUiStore.getState().isResizeCanvasModalOpen) {
+      if (e.pointerType === 'pen') ignoredPenPointerIdsRef.current.add(e.pointerId);
       return;
     }
 
     if (e.pointerType === 'pen') {
       lastPenActivityMsRef.current =
         typeof performance !== 'undefined' ? performance.now() : Date.now();
+      restoreTouchSwappedTool();
     } else if (e.pointerType === 'touch') {
       activeTouchIdsRef.current.add(e.pointerId);
       if (activeTouchIdsRef.current.size >= 2 || isCanvasMultiTouchActive()) {
         touchLongPressCleanupRef.current?.();
         touchLongPressCleanupRef.current = null;
+        navigation?.cancelActiveNavDrag?.();
+        cancelActiveNativeTouchStroke(e);
         cancelActiveDomStroke(e);
+        restoreTouchSwappedTool();
         e.preventDefault();
         e.stopPropagation();
         return;
@@ -1073,39 +1574,127 @@ export function useCanvasPointerHandlers({
       e.preventDefault();
       e.stopPropagation();
     } else {
+      if (e.pointerType === 'pen') ignoredPenPointerIdsRef.current.add(e.pointerId);
       return;
     }
 
-    // Reject accidental palm/touch strokes on non-native tools (Liquify, Retouch, Lasso, Fill, Shape, etc.)
-    // when stylus is in proximity, contact area is palm-sized, pen-only mode is on, or 2+ fingers are active (#7.20).
-    const isNativeOwned = nativeStrokeOwned ?? (nativeCanvasActive && isNativeStrokeTool(tool));
-    if (
-      e.pointerType === 'touch' &&
-      !isNativeOwned &&
-      shouldRejectTouchDrawingStroke({
-        pointerType: e.pointerType,
-        tool,
-        nowMs: typeof performance !== 'undefined' ? performance.now() : Date.now(),
-        lastPenActivityMs: lastPenActivityMsRef.current,
-        contactWidth: e.width,
-        contactHeight: e.height,
-        isMultiTouchActive: activeTouchIdsRef.current.size >= 2 || isCanvasMultiTouchActive(),
-      })
-    ) {
-      // Do not keep a rejected palm touch in `activeTouchIdsRef` (tablets frequently omit pointerup for rejected palms)
-      activeTouchIdsRef.current.delete(e.pointerId);
-      return;
+    // Single-finger touch gesture & dual pen/finger tool dispatch
+    let effectiveTool: ToolType = tool;
+    let touchToolSwapped = false;
+    const touchGestures = useUiStore.getState().appSettings.touchGestures;
+
+    if (e.pointerType === 'touch') {
+      const singleAction = resolveEffectiveSingleSwipeAction(touchGestures);
+      const touchNowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const multiTouchActive = activeTouchIdsRef.current.size >= 2 || isCanvasMultiTouchActive();
+
+      // Physical palm / stylus-proximity rejection applies uniformly BEFORE 1-finger navigation,
+      // eyedropper, disable, or long-press so resting a palm while drawing with a pen never pans
+      // the canvas or fires a long-press Eyedropper / Quick Palette.
+      if (
+        touchGestures.palmRejection !== 'off' &&
+        shouldRejectTouchDrawingStroke({
+          pointerType: e.pointerType,
+          tool: effectiveTool,
+          mode: 'smart',
+          penProximityGuardMs: touchGestures.penProximityGuardMs,
+          nowMs: touchNowMs,
+          lastPenActivityMs: lastPenActivityMsRef.current,
+          contactWidth: e.width,
+          contactHeight: e.height,
+          isMultiTouchActive: multiTouchActive,
+        })
+      ) {
+        activeTouchIdsRef.current.delete(e.pointerId);
+        return;
+      }
+
+      if (singleAction === 'disable') {
+        armTouchLongPress(e);
+        return;
+      }
+      if (singleAction === 'move-canvas') {
+        armTouchLongPress(e);
+        onStartPan(e);
+        return;
+      }
+      if (singleAction === 'rotate-canvas') {
+        armTouchLongPress(e);
+        onStartRotate(e);
+        return;
+      }
+      if (singleAction === 'zoom-canvas') {
+        armTouchLongPress(e);
+        if (onStartZoomDrag) {
+          onStartZoomDrag(e);
+        }
+        return;
+      }
+      if (singleAction === 'eyedropper') {
+        startEyedropperSession(e.pointerId, e.clientX, e.clientY);
+        return;
+      }
+
+      // Tool drawing mode ('same-tool' or 'different-tool'): also enforce 'pen-only' palm rejection
+      // uniformly across BOTH native DX12 brushes and DOM tools (#7.20).
+      if (
+        shouldRejectTouchDrawingStroke({
+          pointerType: e.pointerType,
+          tool: effectiveTool,
+          mode: touchGestures.palmRejection,
+          penProximityGuardMs: touchGestures.penProximityGuardMs,
+          nowMs: touchNowMs,
+          lastPenActivityMs: lastPenActivityMsRef.current,
+          contactWidth: e.width,
+          contactHeight: e.height,
+          isMultiTouchActive: multiTouchActive,
+        })
+      ) {
+        // Do not keep a rejected palm touch in `activeTouchIdsRef` (tablets frequently omit pointerup for rejected palms)
+        activeTouchIdsRef.current.delete(e.pointerId);
+        return;
+      }
+
+      if (singleAction === 'different-tool' && effectiveTool !== 'transform') {
+        const desiredFingerTool = touchGestures.fingerTool;
+        const currentLiveTool = useToolStore.getState().tool;
+        if (desiredFingerTool && desiredFingerTool !== currentLiveTool) {
+          touchSwappedPrevToolRef.current = currentLiveTool;
+          toolStoreActions.selectTool(desiredFingerTool);
+          effectiveTool = desiredFingerTool;
+          touchToolSwapped = true;
+        }
+      }
+
+      if (activeTouchIdsRef.current.size === 1) {
+        armTouchLongPress(e);
+      }
     }
 
-    if (e.pointerType === 'touch' && activeTouchIdsRef.current.size === 1) {
-      armTouchLongPressEyedropper(e);
-    }
+    const isSelectionNativeTool =
+      effectiveTool === 'select-pen' || effectiveTool === 'select-eraser';
+    const isTouchSwapBlockedByCollabOrLock =
+      touchToolSwapped &&
+      !isSelectionNativeTool &&
+      (Boolean(activeLayer?.locked) ||
+        (multiplayerService.isConnected() && multiplayerService.getLocalRole() === 'viewer'));
+
+    const isNativeOwned = touchToolSwapped
+      ? nativeCanvasActive &&
+        !isTouchSwapBlockedByCollabOrLock &&
+        (activeLayer !== undefined
+          ? canNativeEngineHandleBrush(
+              effectiveTool,
+              useToolStore.getState().brushSettings,
+              activeLayer,
+              isMaskMode
+            )
+          : isNativeStrokeTool(effectiveTool))
+      : (nativeStrokeOwned ?? (nativeCanvasActive && isNativeStrokeTool(effectiveTool)));
 
     // When native DX12 `ink-engine` owns Brush/Decoration/Eraser strokes directly via lock-free SPSC
-    // rings (WinTab/Windows Ink/native mouse), notify BOTH recoveryService and uiStoreActions.setIsDrawing
-    // so checkpoints pause AND Focus Mode `autoFadeWhileDrawing` fades immediately with 0ms latency (#5.9).
-    // For stylus events, also capture the pointer and bridge into Rust as a fallback whenever
-    // WinTab/same-process Win32 Ink isn't receiving cross-process WebView2 pen packets.
+    // rings (WinTab/Windows Ink/native mouse/native touch), notify BOTH recoveryService and
+    // uiStoreActions.setIsDrawing so checkpoints pause AND Focus Mode fades immediately (#5.9).
     if (isNativeOwned) {
       recoveryService.notifyNativeStrokeStart();
       if (!useUiStore.getState().isDrawing) {
@@ -1113,6 +1702,14 @@ export function useCanvasPointerHandlers({
       }
       if (e.pointerType === 'pen') {
         beginNativeWebviewPenBridge(e);
+      } else if (e.pointerType === 'touch') {
+        artworkTimeTracker.recordArtworkAction();
+        beginNativeWebviewTouchBridge(
+          e,
+          effectiveTool,
+          touchToolSwapped,
+          touchGestures.enableTouchGestures
+        );
       }
       return;
     }
@@ -1155,6 +1752,11 @@ export function useCanvasPointerHandlers({
         if (useUiStore.getState().isDrawing) {
           uiStoreActions.setIsDrawing(false);
         }
+        if (tempEraserPrevToolRef.current !== null) {
+          const prev = tempEraserPrevToolRef.current;
+          tempEraserPrevToolRef.current = null;
+          toolStoreActions.selectTool(prev);
+        }
         return;
       }
       const mods = {
@@ -1174,6 +1776,35 @@ export function useCanvasPointerHandlers({
       forwardNativeWebviewPenSamples(samples, false);
       return;
     }
+    if (activeNativeTouchPointerIdRef.current === e.pointerId && e.pointerType === 'touch') {
+      if (isCanvasMultiTouchActive() || activeTouchIdsRef.current.size >= 2) {
+        cancelActiveNativeTouchStroke(e);
+        return;
+      }
+      e.preventDefault();
+      const liveTool = useToolStore.getState().tool;
+      const isEraser = liveTool === 'eraser';
+      const coalesced = extractCoalescedEvents(e);
+      const samples: NativeWebviewTouchSample[] =
+        coalesced.length > 0
+          ? coalesced.map((ev) => buildNativeWebviewTouchSample(ev, 2, isEraser))
+          : [buildNativeWebviewTouchSample(e, 2, isEraser)];
+
+      if (activeNativeTouchDisambigTimerRef.current !== null) {
+        activeNativeTouchPendingSamplesRef.current.push(...samples);
+        const start = activeNativeTouchStartRef.current;
+        if (
+          start &&
+          Math.hypot(e.clientX - start.clientX, e.clientY - start.clientY) >=
+            TOUCH_MULTITOUCH_DISAMBIG_MOVE_PX
+        ) {
+          flushBufferedNativeTouchSamples();
+        }
+      } else {
+        forwardNativeWebviewTouchSamples(samples);
+      }
+      return;
+    }
     if (isWorkspaceInteractionActive() || useUiStore.getState().isResizeCanvasModalOpen) return;
     if (modifierEyedropperCleanupRef.current !== null) return;
     if (isCanvasMultiTouchActive() || activeTouchIdsRef.current.size >= 2) return;
@@ -1186,10 +1817,56 @@ export function useCanvasPointerHandlers({
     }
     const isNativeOwned = nativeStrokeOwned ?? (nativeCanvasActive && isNativeStrokeTool(tool));
     if (isNativeOwned && activeDomPointerIdRef.current !== e.pointerId) {
-      // Forward rAF-coalesced stylus hover into DX12 when Windows Ink over WebView2 is active
-      // so the GPU brush tip follows the hovering stylus with live tilt/twist rotation.
-      if (e.pointerType === 'pen' && e.buttons === 0) {
-        scheduleNativeWebviewPenHover(e);
+      if (e.pointerType === 'pen') {
+        if (!isPenEventInContact(e)) {
+          // Forward rAF-coalesced stylus hover into DX12 when Windows Ink over WebView2 is active
+          // so the GPU brush tip follows the hovering stylus with live tilt/twist rotation.
+          if (e.buttons === 0) {
+            scheduleNativeWebviewPenHover(e);
+          }
+        } else if (
+          activeNativePenPointerIdRef.current === null &&
+          !ignoredPenPointerIdsRef.current.has(e.pointerId)
+        ) {
+          // If WebView2 swallowed `pointerdown` during window activation / focus handoff,
+          // seamlessly adopt the first in-contact `pointermove` as a fresh native pen stroke
+          // instead of silently dropping the stroke until a mouse click occurs.
+          const modSettings = useUiStore.getState().appSettings.modifierKeys;
+          const syntheticButton = (e.buttons & 32) !== 0 ? 5 : 0;
+          const resolved = resolvePointerModifierAction(
+            {
+              button: syntheticButton,
+              pointerType: e.pointerType,
+              ctrlKey: e.ctrlKey,
+              metaKey: e.metaKey,
+              shiftKey: e.shiftKey,
+              altKey: e.altKey,
+              isSpaceDown,
+            },
+            modSettings
+          );
+          const isSpaceNav = resolved ? isNativeOwnedSpaceNav(resolved, e) : false;
+          const isBlockingModifier =
+            resolved !== null &&
+            !isSpaceNav &&
+            resolved.action !== 'none' &&
+            resolved.action !== 'straight-line' &&
+            resolved.action !== 'temp-eraser';
+          if (!isBlockingModifier) {
+            e.preventDefault();
+            releaseExternalFocus();
+            lastPenActivityMsRef.current = nowPerfMs();
+            if (isSpaceNav) {
+              beginNativeWebviewPenBridge(e, true);
+            } else {
+              recoveryService.notifyNativeStrokeStart();
+              if (!useUiStore.getState().isDrawing) {
+                uiStoreActions.setIsDrawing(true);
+              }
+              beginNativeWebviewPenBridge(e, false);
+            }
+          }
+        }
       }
       return;
     }
@@ -1209,11 +1886,17 @@ export function useCanvasPointerHandlers({
       activeTouchIdsRef.current.delete(e.pointerId);
     }
     const endedNativePen = endNativeWebviewPenBridge(e);
+    const endedNativeTouch = endNativeWebviewTouchBridge(e, false);
     const isTrackedDomStroke = activeDomPointerIdRef.current === e.pointerId;
     if (isTrackedDomStroke) {
       activeDomPointerIdRef.current = null;
     }
-    if ((endedNativePen || (nativeCanvasActive && isNativeStrokeTool(tool))) && !isTrackedDomStroke) {
+    if (
+      (endedNativePen ||
+        endedNativeTouch ||
+        (nativeCanvasActive && isNativeStrokeTool(tool))) &&
+      !isTrackedDomStroke
+    ) {
       recoveryService.notifyNativeStrokeEnd();
       if (useUiStore.getState().isDrawing) {
         uiStoreActions.setIsDrawing(false);
@@ -1223,9 +1906,11 @@ export function useCanvasPointerHandlers({
         tempEraserPrevToolRef.current = null;
         toolStoreActions.selectTool(prev);
       }
+      restoreTouchSwappedTool();
       return;
     }
     if (!isTrackedDomStroke) {
+      restoreTouchSwappedTool();
       return;
     }
     onPointerUp(e);
@@ -1243,10 +1928,31 @@ export function useCanvasPointerHandlers({
       tempEraserPrevToolRef.current = null;
       toolStoreActions.selectTool(prev);
     }
+    restoreTouchSwappedTool();
   };
 
   const handleCanvasPointerCancel = (e: React.PointerEvent<HTMLElement>) => {
+    if (e.pointerType === 'touch' && activeNativeTouchPointerIdRef.current === e.pointerId) {
+      activeTouchIdsRef.current.delete(e.pointerId);
+      endNativeWebviewTouchBridge(e, true);
+      return;
+    }
     handleCanvasPointerUp(e);
+  };
+
+  const handleCanvasLostPointerCapture = (e: React.PointerEvent<HTMLElement>) => {
+    if (
+      e.pointerType === 'pen' &&
+      activeNativePenPointerIdRef.current === e.pointerId &&
+      isPenEventInContact(e)
+    ) {
+      // WebView2 can emit a premature `lostpointercapture` during window activation / focus
+      // handoff while the stylus tip is still pressed. Keep the active pen bridge stroke alive
+      // and catch pen-up anywhere via a capture-phase window fallback listener.
+      armNativePenFallbackEndListener(e.pointerId);
+      return;
+    }
+    handleCanvasPointerCancel(e);
   };
 
   const handleCanvasPointerLeave = (e: React.PointerEvent<HTMLElement>) => {
@@ -1278,6 +1984,7 @@ export function useCanvasPointerHandlers({
     handleCanvasPointerMove,
     handleCanvasPointerUp,
     handleCanvasPointerCancel,
+    handleCanvasLostPointerCapture,
     handleCanvasPointerLeave,
     handleContextMenu,
   };

@@ -231,12 +231,7 @@ describe('Document tab layer isolation across CLIP/PSD open, switch, and close',
         layers: layerMgr.layers,
         layersSessionId: layerMgr.layersSessionId,
         activeLayerId: layerMgr.activeLayerId,
-        needsAdaptiveFitRef: docLifecycle.needsAdaptiveFitRef,
-        pendingFitDimsRef: docLifecycle.pendingFitDimsRef,
-        autoCreatedInitialDocIdRef: docLifecycle.autoCreatedInitialDocIdRef,
         resetToNewCanvas: layerMgr.resetToNewCanvas,
-        resetZoomAndCenter,
-        resetHistory,
         onSelectDocument: docLifecycle.handleSelectDocument,
         onOpenFilePaths: docLifecycle.handleOpenFilePaths,
       });
@@ -244,6 +239,24 @@ describe('Document tab layer isolation across CLIP/PSD open, switch, and close',
 
     act(() => {
       root!.render(React.createElement(Harness));
+    });
+  }
+
+  /** Startup no longer auto-creates a canvas: create the default 1920×1080 "Untitled" doc explicitly. */
+  function createDefaultCanvas() {
+    act(() => {
+      lifecycleApi!.handleCreateNewCanvas({
+        name: 'Untitled',
+        width: 1920,
+        height: 1080,
+        dpi: 300,
+        aspectRatioPreset: 'custom',
+        aspectRatioX: 16,
+        aspectRatioY: 9,
+        lockAspectRatio: false,
+        colorMode: 'color',
+        backgroundColor: '#ffffff',
+      });
     });
   }
 
@@ -294,7 +307,7 @@ describe('Document tab layer isolation across CLIP/PSD open, switch, and close',
     (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = prevAct;
   });
 
-  it('replaces untouched startup Untitled cleanly when opening a PSD and clears layers completely on close', async () => {
+  it('starts on Home with no documents, opens a PSD as the only tab and clears layers completely on close', async () => {
     // Simulate realistic async delay in attachOrRestoreSession (triggers React flush mid-open)
     vi.spyOn(globalTimelapseManager, 'attachOrRestoreSession').mockImplementation(async () => {
       await new Promise((r) => setTimeout(r, 15));
@@ -303,12 +316,8 @@ describe('Document tab layer isolation across CLIP/PSD open, switch, and close',
 
     mountAppHarness();
 
-    // Startup auto-created the default Untitled document cleanly
-    const initialDocs = useDocumentStore.getState().documents;
-    expect(initialDocs).toHaveLength(1);
-    expect(initialDocs[0].name).toBe('Untitled');
-    expect(Boolean(initialDocs[0].isDirty)).toBe(false);
-    expect(layerMgrApi!.layers.map((l) => l.name)).toEqual(['Layer 1', 'Background']);
+    // Startup does NOT auto-create an Untitled document
+    expect(useDocumentStore.getState().documents).toHaveLength(0);
 
     // Open a PSD file
     mockOpenFile.mockResolvedValueOnce(makePsdDocument('Cube_textures_2K.psd'));
@@ -318,7 +327,7 @@ describe('Document tab layer isolation across CLIP/PSD open, switch, and close',
       await lifecycleApi!.handleProcessFile(psdFile);
     });
 
-    // Untouched auto-created Untitled must be cleanly replaced, NOT corrupted into a dirty tab
+    // The PSD opens as the only tab and is NOT marked dirty
     const afterOpenDocs = useDocumentStore.getState().documents;
     expect(afterOpenDocs).toHaveLength(1);
     expect(afterOpenDocs[0].name).toBe('Cube_textures_2K.psd');
@@ -345,6 +354,7 @@ describe('Document tab layer isolation across CLIP/PSD open, switch, and close',
     });
 
     mountAppHarness();
+    createDefaultCanvas();
 
     const defaultDocId = useDocumentStore.getState().activeDocumentId!;
     // Simulate user editing the default file so it stays open as a tab alongside opened files
@@ -423,11 +433,7 @@ describe('Document tab layer isolation across CLIP/PSD open, switch, and close',
 
     mountAppHarness();
 
-    // Close the auto-created doc and manually create a fresh canvas with a straight ruler
-    const autoDocId = useDocumentStore.getState().activeDocumentId!;
-    act(() => {
-      lifecycleApi!.handleCloseDocument(autoDocId);
-    });
+    // Manually create a fresh canvas with a straight ruler
     act(() => {
       lifecycleApi!.handleCreateNewCanvas({
         name: 'ManualCanvas',
@@ -504,6 +510,7 @@ describe('Document tab layer isolation across CLIP/PSD open, switch, and close',
     );
 
     mountAppHarness();
+    createDefaultCanvas();
     const initialDocId = useDocumentStore.getState().activeDocumentId!;
     const initialLayerNames = layerMgrApi!.layers.map((l) => l.name);
 
@@ -570,6 +577,7 @@ describe('Document tab layer isolation across CLIP/PSD open, switch, and close',
     });
 
     mountAppHarness();
+    createDefaultCanvas();
     const defaultDocId = useDocumentStore.getState().activeDocumentId!;
     // Edit default doc so both tabs remain open
     act(() => {

@@ -25,6 +25,10 @@ use crate::stroke::{
 };
 use bytemuck::{Pod, Zeroable};
 
+/// Minimum rasterized dab half-extent in document px (mirrors `MIN_DAB_HALF_PX` in
+/// `SUBPIXEL_FOOTPRINT_WGSL`). Thinner dabs keep their exact coverage via an alpha gain.
+pub const MIN_DAB_HALF_PX: f32 = 0.7;
+
 /// Packed GPU instanced brush dab (`80 bytes`, five `vec4<f32>` attributes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -65,8 +69,9 @@ impl GpuBrushDab {
     pub fn doc_bounds(&self) -> (f32, f32, f32, f32) {
         let cx = self.pos_size[0];
         let cy = self.pos_size[1];
-        let hw = self.pos_size[2].abs();
-        let hh = self.pos_size[3].abs();
+        // Sub-pixel dabs are rasterized at the shaders' area-preserving minimum footprint.
+        let hw = self.pos_size[2].abs().max(MIN_DAB_HALF_PX);
+        let hh = self.pos_size[3].abs().max(MIN_DAB_HALF_PX);
         let c = self.rot_tip[0].abs();
         let s = self.rot_tip[1].abs();
         let ex = hw * c + hh * s + 3.0;

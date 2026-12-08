@@ -386,8 +386,13 @@ fn dynamic_quad_pad() -> f32 {{
 fn vs_tile(@builtin(vertex_index) vid: u32, inst: DabInstance) -> VsOut {{
     let corner = quad_corner(vid);
     let pad = dynamic_quad_pad();
-    let hw = max(0.125, inst.pos_size.z);
-    let hh = max(0.125, inst.pos_size.w);
+    // Area-preserving sub-pixel footprint (alpha gain forwarded in `tip_params.z`)
+    let fp = subpixel_footprint(
+        inst.pos_size.zw,
+        u.flags0.w != 0u && u.flags2.z == 0u,
+    );
+    let hw = fp.x;
+    let hh = fp.y;
     let local_px = vec2<f32>(corner.x * (hw + pad), corner.y * (hh + pad));
     let c = inst.rot_tip.x;
     let s = inst.rot_tip.y;
@@ -409,7 +414,7 @@ fn vs_tile(@builtin(vertex_index) vid: u32, inst: DabInstance) -> VsOut {{
     out.half_size = vec2<f32>(hw, hh);
     out.color_rgba = inst.color_rgba;
     out.bg_grain = inst.bg_grain;
-    out.tip_params = vec4<f32>(inst.rot_tip.z, inst.rot_tip.w, 0.0, 0.0);
+    out.tip_params = vec4<f32>(inst.rot_tip.z, inst.rot_tip.w, fp.z, 0.0);
     out.extra = inst.extra;
     return out;
 }}
@@ -419,8 +424,13 @@ fn vs_viewport(@builtin(vertex_index) vid: u32, inst: DabInstance) -> VsOut {{
     let corner = quad_corner(vid);
     let base_pad = dynamic_quad_pad();
     let pad = max(base_pad, base_pad / max(0.05, u.zoom));
-    let hw = max(0.125, inst.pos_size.z);
-    let hh = max(0.125, inst.pos_size.w);
+    // Area-preserving sub-pixel footprint (alpha gain forwarded in `tip_params.z`)
+    let fp = subpixel_footprint(
+        inst.pos_size.zw,
+        u.flags0.w != 0u && u.flags2.z == 0u,
+    );
+    let hw = fp.x;
+    let hh = fp.y;
     let local_px = vec2<f32>(corner.x * (hw + pad), corner.y * (hh + pad));
     let c = inst.rot_tip.x;
     let s = inst.rot_tip.y;
@@ -450,7 +460,7 @@ fn vs_viewport(@builtin(vertex_index) vid: u32, inst: DabInstance) -> VsOut {{
     out.half_size = vec2<f32>(hw, hh);
     out.color_rgba = inst.color_rgba;
     out.bg_grain = inst.bg_grain;
-    out.tip_params = vec4<f32>(inst.rot_tip.z, inst.rot_tip.w, 0.0, 0.0);
+    out.tip_params = vec4<f32>(inst.rot_tip.z, inst.rot_tip.w, fp.z, 0.0);
     out.extra = inst.extra;
     return out;
 }}
@@ -458,6 +468,8 @@ fn vs_viewport(@builtin(vertex_index) vid: u32, inst: DabInstance) -> VsOut {{
 {PAPER_GRAIN_WGSL}
 
 {ANALYTICAL_ELLIPSE_SDF_WGSL}
+
+{SUBPIXEL_FOOTPRINT_WGSL}
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
@@ -525,7 +537,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
         }}
     }}
 
-    var alpha = clamp(shape_a * in.color_rgba.a, 0.0, 1.0);
+    var alpha = clamp(shape_a * in.color_rgba.a * in.tip_params.z, 0.0, 1.0);
 
     // Per-dab paper grain modulation (`paperTextureApplyEachPlot == true`)
     if (u.flags1.x != 0u && in.bg_grain.w > 0.001 && alpha > 0.001) {{
@@ -567,7 +579,32 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
     )
 }
 
+/// Shared WGSL helper: area-preserving minimum dab footprint.
+///
+/// Dabs thinner than `MIN_DAB_HALF_PX` on either axis are rasterized at that minimum half-extent
+/// with alpha scaled by the true/rendered area ratio. Total ink coverage is conserved, so hairlines,
+/// tapered tails and low-pressure pencil strokes stay continuous and smooth instead of breaking
+/// into sub-pixel "beads" whose darkness depends on where each dab lands on the pixel grid.
+pub const SUBPIXEL_FOOTPRINT_WGSL: &str = r#"
+const MIN_DAB_HALF_PX: f32 = 0.7;
+
+// Returns `(eff_half_w, eff_half_h, alpha_gain)`.
+fn subpixel_footprint(half_size: vec2<f32>, enabled: bool) -> vec3<f32> {
+    let h = max(half_size, vec2<f32>(0.125));
+    if (!enabled) {
+        return vec3<f32>(h, 1.0);
+    }
+    let eff = max(h, vec2<f32>(MIN_DAB_HALF_PX));
+    return vec3<f32>(eff, (h.x * h.y) / (eff.x * eff.y));
+}
+"#;
+
 /// Programmable per-dab compute rasterizer into `256×256` `Rgba16Float` sparse stroke tiles.
+///
+/// Uses flat dynamic-offset `DabComputeUniforms` (`dispatch_workgroups(16, 16, 1)`, no `wid.z`
+/// job indexing so Intel Iris Xe cold DX12 shader caches compile reliably) paired with cooperative
+/// 16×16 per-workgroup 256-bit dab culling so every pixel only evaluates dabs that reach it.
+///
 /// Supports:
 /// - Mode 0 (`Normal` with per-dab Opacity Ceiling): builds up via Flow without exceeding `op_cap`,
 /// - Mode 1 (`Darken`): frame-rate-independent per-dab Darken (identical on `is_new` & finalize),
@@ -593,7 +630,7 @@ struct DabComputeUniforms {{
     flags1: vec4<u32>,
     // flags2 = [emphasize_density, tip_layer_count, mono_1bit, blend_mode (0=NormalCap, 1=Darken, 2=Compare)]
     flags2: vec4<u32>,
-    // range = [dst_slot (-1 if is_new), dab_start, dab_count, _pad]
+    // range = [dst_slot (-1 if newly allocated), dab_start, dab_count, _pad]
     range: vec4<i32>,
 }};
 
@@ -618,176 +655,147 @@ struct GpuBrushDab {{
 
 {ANALYTICAL_ELLIPSE_SDF_WGSL}
 
-@compute @workgroup_size(16, 16, 1)
-fn cs_stamp(@builtin(global_invocation_id) gid: vec3<u32>) {{
-    if (gid.x >= 256u || gid.y >= 256u) {{
-        return;
-    }}
-    let xy = vec2<i32>(i32(gid.x), i32(gid.y));
-    let doc_coord = u.tile_origin_doc + vec2<f32>(f32(gid.x) + 0.5, f32(gid.y) + 0.5);
-    var acc = select(vec4<f32>(0.0), textureLoad(acc_pool, xy, u.range.x, 0), u.range.x >= 0);
+{SUBPIXEL_FOOTPRINT_WGSL}
 
-    if (
-        doc_coord.x < 0.0 ||
-        doc_coord.y < 0.0 ||
-        doc_coord.x >= u.doc_size.x ||
-        doc_coord.y >= u.doc_size.y
-    ) {{
-        textureStore(out_tile, xy, acc);
-        return;
-    }}
+// 256-bit visibility mask of the current 256-dab chunk for this 16×16 workgroup.
+var<workgroup> wg_mask: array<atomic<u32>, 8>;
+var<workgroup> wg_dab_count: u32;
 
+fn composite_dab(
+    acc_in: vec4<f32>,
+    dab: GpuBrushDab,
+    doc_coord: vec2<f32>,
+    pad: f32,
+    tip_dims: vec2<f32>,
+    max_layer: u32,
+    footprint_on: bool,
+) -> vec4<f32> {{
+    var acc = acc_in;
     let aa_level = u.flags0.w;
     let mono_1bit = u.flags2.z != 0u;
     let blend_mode = u.flags2.w;
-    let pad = select(
-        select(select(1.5, 2.0, aa_level == 2u), 2.75, aa_level >= 3u),
-        1.0,
-        aa_level == 0u || mono_1bit,
+
+    let fp = subpixel_footprint(dab.pos_size.zw, footprint_on);
+    let hw = fp.x;
+    let hh = fp.y;
+    let c = dab.rot_tip.x;
+    let s = dab.rot_tip.y;
+    let dx = doc_coord.x - dab.pos_size.x;
+    let dy = doc_coord.y - dab.pos_size.y;
+    let ex = hw * abs(c) + hh * abs(s) + pad;
+    let ey = hw * abs(s) + hh * abs(c) + pad;
+    if (abs(dx) > ex || abs(dy) > ey) {{
+        return acc;
+    }}
+
+    let lx = dx * c + dy * s;
+    let ly = -dx * s + dy * c;
+    let local_unit = vec2<f32>(lx / hw, ly / hh);
+    let flip_x = select(-1.0, 1.0, dab.extra.x >= 0.0);
+    let uv = vec2<f32>(
+        local_unit.x * flip_x * 0.5 + 0.5,
+        local_unit.y * dab.extra.y * 0.5 + 0.5,
     );
-    let dab_start = u32(max(0, u.range.y));
-    let dab_count = u32(max(0, u.range.z));
-    let tip_dims = vec2<f32>(textureDimensions(tip_tex_array, 0));
-    let max_layer = max(1u, u.flags2.y) - 1u;
 
-    for (var i = 0u; i < dab_count; i += 1u) {{
-        let dab = dabs[dab_start + i];
-        let hw = max(0.125, dab.pos_size.z);
-        let hh = max(0.125, dab.pos_size.w);
-        let c = dab.rot_tip.x;
-        let s = dab.rot_tip.y;
-        let dx = doc_coord.x - dab.pos_size.x;
-        let dy = doc_coord.y - dab.pos_size.y;
-        let ex = hw * abs(c) + hh * abs(s) + pad;
-        let ey = hw * abs(s) + hh * abs(c) + pad;
-        if (abs(dx) > ex || abs(dy) > ey) {{
-            continue;
+    var rgb = dab.color_rgba.rgb;
+    var shape_a = 0.0;
+    if (u.flags0.x != 0u) {{
+        if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {{
+            return acc;
         }}
-
-        let lx = dx * c + dy * s;
-        let ly = -dx * s + dy * c;
-        let local_unit = vec2<f32>(lx / hw, ly / hh);
-        let flip_x = select(-1.0, 1.0, dab.extra.x >= 0.0);
-        let uv = vec2<f32>(
-            local_unit.x * flip_x * 0.5 + 0.5,
-            local_unit.y * dab.extra.y * 0.5 + 0.5,
+        let layer_i = i32(clamp(u32(round(dab.rot_tip.z)), 0u, max_layer));
+        let dab_diam = max(vec2<f32>(0.5), vec2<f32>(hw, hh) * 2.0);
+        let tip_lod = max(0.0, log2(max(tip_dims.x / dab_diam.x, tip_dims.y / dab_diam.y)));
+        let tex = textureSampleLevel(tip_tex_array, tip_sampler, uv, layer_i, tip_lod);
+        shape_a = tex.a;
+        let straight_rgb = select(
+            vec3<f32>(0.0),
+            clamp(tex.rgb / max(tex.a, 1e-5), vec3<f32>(0.0), vec3<f32>(1.0)),
+            tex.a > 1e-5,
         );
-
-        var rgb = dab.color_rgba.rgb;
-        var shape_a = 0.0;
-        if (u.flags0.x != 0u) {{
-            if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {{
-                continue;
-            }}
-            let layer_i = i32(clamp(u32(round(dab.rot_tip.z)), 0u, max_layer));
-            let dab_diam = max(vec2<f32>(0.5), vec2<f32>(hw, hh) * 2.0);
-            let tip_lod = max(0.0, log2(max(tip_dims.x / dab_diam.x, tip_dims.y / dab_diam.y)));
-            let tex = textureSampleLevel(tip_tex_array, tip_sampler, uv, layer_i, tip_lod);
-            shape_a = tex.a;
-            let straight_rgb = select(
-                vec3<f32>(0.0),
-                clamp(tex.rgb / max(tex.a, 1e-5), vec3<f32>(0.0), vec3<f32>(1.0)),
-                tex.a > 1e-5,
-            );
-            if (u.flags0.y != 0u) {{
-                rgb = straight_rgb;
-            }} else if (u.flags0.z != 0u) {{
-                let lum = dot(straight_rgb, vec3<f32>(0.299, 0.587, 0.114));
-                rgb = mix(dab.color_rgba.rgb, dab.bg_grain.rgb, lum);
-            }}
-            if (aa_level == 0u || mono_1bit) {{
-                shape_a = step(0.5, shape_a);
-            }} else if (aa_level == 1u) {{
-                shape_a = smoothstep(0.28, 0.72, shape_a);
-            }}
-        }} else {{
-            shape_a = eval_analytical_ellipse_shape(
-                local_unit,
-                vec2<f32>(hw, hh),
-                dab.rot_tip.w,
-                aa_level,
-                mono_1bit,
-            );
+        if (u.flags0.y != 0u) {{
+            rgb = straight_rgb;
+        }} else if (u.flags0.z != 0u) {{
+            let lum = dot(straight_rgb, vec3<f32>(0.299, 0.587, 0.114));
+            rgb = mix(dab.color_rgba.rgb, dab.bg_grain.rgb, lum);
         }}
-
-        if (shape_a <= 0.0005) {{
-            continue;
-        }}
-
-        var alpha = clamp(shape_a * dab.color_rgba.a, 0.0, 1.0);
-        if (u.flags1.x != 0u && dab.bg_grain.w > 0.001 && alpha > 0.001) {{
-            let grain_h = sample_paper_grain_height(
-                paper_tex,
-                paper_sampler,
-                doc_coord,
-                uv,
-                dab.extra.w,
-                u.paper_size,
-                u.flags1.z,
-                u.paper_scale,
-                u.paper_rot_rad,
-                u.paper_offset_norm,
-                u.stroke_rand_offset,
-                u.paper_brightness,
-                u.paper_contrast,
-                u.flags1.w,
-            );
-            alpha = apply_csp_paper_texture_mode(
-                alpha,
-                grain_h,
-                dab.bg_grain.w,
-                u.flags1.y,
-                u.flags2.x,
-                dab.extra.z,
-            );
-        }}
-
         if (aa_level == 0u || mono_1bit) {{
-            alpha = step(0.5, alpha);
+            shape_a = step(0.5, shape_a);
+        }} else if (aa_level == 1u) {{
+            shape_a = smoothstep(0.28, 0.72, shape_a);
         }}
-        if (alpha <= 0.0005) {{
-            continue;
-        }}
+    }} else {{
+        shape_a = eval_analytical_ellipse_shape(
+            local_unit,
+            vec2<f32>(hw, hh),
+            dab.rot_tip.w,
+            aa_level,
+            mono_1bit,
+        );
+    }}
 
-        let op_cap = clamp(abs(dab.extra.x), 0.004, 1.0);
-        if (blend_mode == 2u) {{
-            // Premul-safe Compare Density: alpha takes max without compounding, RGB blends
-            // convexly so premultiplied invariant `rgb <= a` is NEVER violated!
-            let target_a = max(acc.a, alpha);
-            if (acc.a <= 0.0005) {{
-                acc = vec4<f32>(rgb * target_a, target_a);
-            }} else {{
-                let d_rgb = clamp(acc.rgb / acc.a, vec3<f32>(0.0), vec3<f32>(1.0));
-                let delta_a = max(0.0, alpha - acc.a);
-                let mix_t = clamp((delta_a + alpha * 0.25) / max(1e-5, target_a + alpha * 0.25), 0.0, 1.0);
-                let out_rgb = mix(d_rgb, rgb, mix_t);
-                acc = vec4<f32>(out_rgb * target_a, target_a);
-            }}
-        }} else if (blend_mode == 1u) {{
-            // Frame-rate-independent per-dab Darken + Opacity Ceiling
-            if (acc.a <= 0.0005) {{
-                let out_a = min(alpha, op_cap);
-                acc = vec4<f32>(rgb * out_a, out_a);
-            }} else {{
-                let d_rgb = clamp(acc.rgb / acc.a, vec3<f32>(0.0), vec3<f32>(1.0));
-                let dark_rgb = min(d_rgb, rgb);
-                let raw_over_a = clamp(alpha + acc.a * (1.0 - alpha), 0.0, 1.0);
-                let cap_a = max(acc.a, op_cap);
-                let out_a = min(raw_over_a, cap_a);
-                let eff_a = select(
-                    alpha,
-                    clamp((out_a - acc.a) / max(1e-5, 1.0 - acc.a), 0.0, alpha),
-                    raw_over_a > cap_a + 1e-6,
-                );
-                let out_rgb =
-                    dark_rgb * (eff_a * acc.a)
-                    + rgb * (eff_a * (1.0 - acc.a))
-                    + d_rgb * (acc.a * (1.0 - eff_a));
-                acc = vec4<f32>(min(out_rgb, vec3<f32>(out_a)), out_a);
-            }}
+    if (shape_a <= 0.0005) {{
+        return acc;
+    }}
+
+    var alpha = clamp(shape_a * dab.color_rgba.a * fp.z, 0.0, 1.0);
+    if (u.flags1.x != 0u && dab.bg_grain.w > 0.001 && alpha > 0.001) {{
+        let grain_h = sample_paper_grain_height(
+            paper_tex,
+            paper_sampler,
+            doc_coord,
+            uv,
+            dab.extra.w,
+            u.paper_size,
+            u.flags1.z,
+            u.paper_scale,
+            u.paper_rot_rad,
+            u.paper_offset_norm,
+            u.stroke_rand_offset,
+            u.paper_brightness,
+            u.paper_contrast,
+            u.flags1.w,
+        );
+        alpha = apply_csp_paper_texture_mode(
+            alpha,
+            grain_h,
+            dab.bg_grain.w,
+            u.flags1.y,
+            u.flags2.x,
+            dab.extra.z,
+        );
+    }}
+
+    if (aa_level == 0u || mono_1bit) {{
+        alpha = step(0.5, alpha);
+    }}
+    if (alpha <= 0.0005) {{
+        return acc;
+    }}
+
+    let op_cap = clamp(abs(dab.extra.x), 0.004, 1.0);
+    if (blend_mode == 2u) {{
+        // Premul-safe Compare Density: alpha takes max without compounding, RGB blends
+        // convexly so premultiplied invariant `rgb <= a` is NEVER violated!
+        let target_a = max(acc.a, alpha);
+        if (acc.a <= 0.0005) {{
+            acc = vec4<f32>(rgb * target_a, target_a);
         }} else {{
-            // Normal accumulation with per-dab Opacity Ceiling (Flow builds up, Opacity caps!)
-            let raw_over_a = clamp(acc.a + alpha * (1.0 - acc.a), 0.0, 1.0);
+            let d_rgb = clamp(acc.rgb / acc.a, vec3<f32>(0.0), vec3<f32>(1.0));
+            let delta_a = max(0.0, alpha - acc.a);
+            let mix_t = clamp((delta_a + alpha * 0.25) / max(1e-5, target_a + alpha * 0.25), 0.0, 1.0);
+            let out_rgb = mix(d_rgb, rgb, mix_t);
+            acc = vec4<f32>(out_rgb * target_a, target_a);
+        }}
+    }} else if (blend_mode == 1u) {{
+        // Frame-rate-independent per-dab Darken + Opacity Ceiling
+        if (acc.a <= 0.0005) {{
+            let out_a = min(alpha, op_cap);
+            acc = vec4<f32>(rgb * out_a, out_a);
+        }} else {{
+            let d_rgb = clamp(acc.rgb / acc.a, vec3<f32>(0.0), vec3<f32>(1.0));
+            let dark_rgb = min(d_rgb, rgb);
+            let raw_over_a = clamp(alpha + acc.a * (1.0 - alpha), 0.0, 1.0);
             let cap_a = max(acc.a, op_cap);
             let out_a = min(raw_over_a, cap_a);
             let eff_a = select(
@@ -795,9 +803,114 @@ fn cs_stamp(@builtin(global_invocation_id) gid: vec3<u32>) {{
                 clamp((out_a - acc.a) / max(1e-5, 1.0 - acc.a), 0.0, alpha),
                 raw_over_a > cap_a + 1e-6,
             );
-            let out_rgb = rgb * eff_a + acc.rgb * (1.0 - eff_a);
+            let out_rgb =
+                dark_rgb * (eff_a * acc.a)
+                + rgb * (eff_a * (1.0 - acc.a))
+                + d_rgb * (acc.a * (1.0 - eff_a));
             acc = vec4<f32>(min(out_rgb, vec3<f32>(out_a)), out_a);
         }}
+    }} else {{
+        // Normal accumulation with per-dab Opacity Ceiling (Flow builds up, Opacity caps!)
+        let raw_over_a = clamp(acc.a + alpha * (1.0 - acc.a), 0.0, 1.0);
+        let cap_a = max(acc.a, op_cap);
+        let out_a = min(raw_over_a, cap_a);
+        let eff_a = select(
+            alpha,
+            clamp((out_a - acc.a) / max(1e-5, 1.0 - acc.a), 0.0, alpha),
+            raw_over_a > cap_a + 1e-6,
+        );
+        let out_rgb = rgb * eff_a + acc.rgb * (1.0 - eff_a);
+        acc = vec4<f32>(min(out_rgb, vec3<f32>(out_a)), out_a);
+    }}
+    return acc;
+}}
+
+@compute @workgroup_size(16, 16, 1)
+fn cs_stamp(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(local_invocation_index) lidx: u32,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {{
+    let px = wid.xy * 16u + lid.xy;
+    let xy = vec2<i32>(px);
+    let tile_origin = u.tile_origin_doc;
+    let doc_coord = tile_origin + vec2<f32>(px) + vec2<f32>(0.5);
+
+    var acc = vec4<f32>(0.0);
+    if (u.range.x >= 0) {{
+        acc = textureLoad(acc_pool, xy, u.range.x, 0);
+    }}
+    let in_doc = doc_coord.x >= 0.0
+        && doc_coord.y >= 0.0
+        && doc_coord.x < u.doc_size.x
+        && doc_coord.y < u.doc_size.y;
+
+    let aa_level = u.flags0.w;
+    let mono_1bit = u.flags2.z != 0u;
+    let footprint_on = aa_level != 0u && !mono_1bit;
+    let pad = select(
+        select(select(1.5, 2.0, aa_level == 2u), 2.75, aa_level >= 3u),
+        1.0,
+        aa_level == 0u || mono_1bit,
+    );
+    let tip_dims = vec2<f32>(textureDimensions(tip_tex_array, 0));
+    let max_layer = max(1u, u.flags2.y) - 1u;
+    let wg_min = tile_origin + vec2<f32>(wid.xy * 16u);
+    let wg_max = wg_min + vec2<f32>(16.0);
+    let dab_start = u32(max(0, u.range.y));
+    let dab_count_u = u32(max(0, u.range.z));
+
+    if (lidx == 0u) {{
+        wg_dab_count = dab_count_u;
+    }}
+    let dab_count = workgroupUniformLoad(&wg_dab_count);
+
+    for (var base = 0u; base < dab_count; base += 256u) {{
+        if (lidx < 8u) {{
+            atomicStore(&wg_mask[lidx], 0u);
+        }}
+        workgroupBarrier();
+
+        // Cooperative cull: thread `lidx` tests dab `base + lidx` against this workgroup's rect.
+        let local_i = base + lidx;
+        if (local_i < dab_count) {{
+            let dab = dabs[dab_start + local_i];
+            let fp = subpixel_footprint(dab.pos_size.zw, footprint_on);
+            let ac = abs(dab.rot_tip.x);
+            let asn = abs(dab.rot_tip.y);
+            let ex = fp.x * ac + fp.y * asn + pad;
+            let ey = fp.x * asn + fp.y * ac + pad;
+            let ctr = dab.pos_size.xy;
+            if (ctr.x + ex >= wg_min.x && ctr.x - ex <= wg_max.x
+                && ctr.y + ey >= wg_min.y && ctr.y - ey <= wg_max.y) {{
+                atomicOr(&wg_mask[lidx >> 5u], 1u << (lidx & 31u));
+            }}
+        }}
+        workgroupBarrier();
+
+        // Composite only the surviving dabs, in submission order.
+        if (in_doc) {{
+            for (var w = 0u; w < 8u; w += 1u) {{
+                var bits = atomicLoad(&wg_mask[w]);
+                loop {{
+                    if (bits == 0u) {{
+                        break;
+                    }}
+                    let b = firstTrailingBit(bits);
+                    bits = bits & (bits - 1u);
+                    acc = composite_dab(
+                        acc,
+                        dabs[dab_start + base + w * 32u + b],
+                        doc_coord,
+                        pad,
+                        tip_dims,
+                        max_layer,
+                        footprint_on,
+                    );
+                }}
+            }}
+        }}
+        workgroupBarrier();
     }}
 
     textureStore(out_tile, xy, acc);
@@ -1209,6 +1322,8 @@ struct TileCommitUniforms {{
     params: vec4<f32>,
 }};
 
+// Flat dynamic-offset uniform (no `gid.z` array indexing, avoiding an Intel Iris Xe cold DX12
+// shader-cache driver bug where `SV_DispatchThreadID.z` array loads read zeros).
 @group(0) @binding(0) var<uniform> u: TileCommitUniforms;
 @group(0) @binding(1) var base_atlas: texture_2d_array<f32>;
 @group(0) @binding(2) var stroke_atlas: texture_2d_array<f32>;
@@ -1226,8 +1341,9 @@ fn bayer_4x4(xy: vec2<u32>) -> f32 {{
          3.0, 11.0,  1.0,  9.0,
         15.0,  7.0, 13.0,  5.0,
     );
-    // Zero-mean ordered dither in [-0.46875, +0.46875] LSB
-    return (m[idx] + 0.5) / 16.0 - 0.5;
+    // Zero-mean ordered dither scaled to [-0.410, +0.410] LSB (< 0.5 - 0.0625 f16 rounding bound)
+    // so untouched RGBA8 pixels round-tripped through Rgba16Float stay bit-exact across evictions.
+    return ((m[idx] + 0.5) / 16.0 - 0.5) * 0.875;
 }}
 
 fn dither_channel_u8(val: f32, d: f32) -> u32 {{
@@ -1251,8 +1367,14 @@ fn cs_commit(@builtin(global_invocation_id) gid: vec3<u32>) {{
         return;
     }}
     let xy = vec2<i32>(i32(gid.x), i32(gid.y));
-    let dst = select(vec4<f32>(0.0), textureLoad(base_atlas, xy, u.slots.x, 0), u.slots.x >= 0);
-    let s_premul = select(vec4<f32>(0.0), textureLoad(stroke_atlas, xy, u.slots.y, 0), u.slots.y >= 0);
+    var dst = vec4<f32>(0.0);
+    if (u.slots.x >= 0) {{
+        dst = textureLoad(base_atlas, xy, u.slots.x, 0);
+    }}
+    var s_premul = vec4<f32>(0.0);
+    if (u.slots.y >= 0) {{
+        s_premul = textureLoad(stroke_atlas, xy, u.slots.y, 0);
+    }}
 
     var sel_a = 1.0;
     if (u.slots.z >= 0) {{

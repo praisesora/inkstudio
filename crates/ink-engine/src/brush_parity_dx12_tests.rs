@@ -1309,11 +1309,22 @@ fn spawn_handoff_engine() -> Option<(EngineHandle, crate::ring::InputProducers, 
         },
     )));
     handle.send_command(EngineCommand::SyncActiveDocument);
-    std::thread::sleep(Duration::from_millis(60));
+    handle.barrier_flush_active_stroke(false);
     // Drain initial startup events
     for _ in handle.events().try_iter() {}
 
     Some((handle, producers, doc_id, layer_id))
+}
+
+fn wait_for_stroke_active(handle: &EngineHandle, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if handle.is_stroke_active() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    handle.is_stroke_active()
 }
 
 fn wait_for_stroke_committed_count(
@@ -1573,7 +1584,10 @@ fn test_navigation_interrupts_active_stroke_cleanly_without_spurious_resume() {
             ]),
             2
         );
-        std::thread::sleep(Duration::from_millis(35));
+        assert!(
+            wait_for_stroke_active(&handle, Duration::from_secs(2)),
+            "Stylus stroke must become active before {gesture:?} navigation interrupts it"
+        );
 
         // Interrupt active stroke with navigation gesture
         assert!(producers.nav.push(NativeNavEvent::GestureStart {
@@ -1671,7 +1685,10 @@ fn test_navigation_interrupts_active_stroke_cleanly_without_spurious_resume() {
         ]),
         2
     );
-    std::thread::sleep(Duration::from_millis(35));
+    assert!(
+        wait_for_stroke_active(&handle, Duration::from_secs(2)),
+        "Stylus stroke must become active before Mouse Wheel zoom interrupts it"
+    );
 
     assert!(producers.nav.push(NativeNavEvent::Wheel {
         phys_x: 240.0,

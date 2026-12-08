@@ -4,6 +4,8 @@ import { toolStoreActions, useNativeDiagnostics, useToolStore } from '../../stor
 import { StraightRulerOverlay } from '../StraightRulerOverlay';
 import { PerspectiveRulerOverlay } from '../PerspectiveRulerOverlay';
 import { SymmetryRulerOverlay } from '../SymmetryRulerOverlay';
+import { CanvasGridOverlay } from '../CanvasGridOverlay';
+import { CanvasTipCaptureOverlay } from '../CanvasTipCaptureOverlay';
 import { notifyOccludersDirty } from '../focus/focusHudUtils';
 
 const LazyAnimationTimeline = React.lazy(() =>
@@ -610,6 +612,28 @@ export const CanvasViewportHud: React.FC<CanvasViewportHudProps> = ({
 
   return (
     <>
+      {/* Non-destructive canvas grid guide (View > Grid) */}
+      <CanvasGridOverlay
+        dimensions={dimensions}
+        livePan={livePan}
+        liveZoom={liveZoom}
+        liveRotation={liveRotation}
+        liveFlipX={liveFlipX}
+        liveFlipY={liveFlipY}
+        navigation={navigation}
+      />
+
+      {/* Brush Studio "Capture from Canvas" box picker (only while a capture is running) */}
+      <CanvasTipCaptureOverlay
+        dimensions={dimensions}
+        livePan={livePan}
+        liveZoom={liveZoom}
+        liveRotation={liveRotation}
+        liveFlipX={liveFlipX}
+        liveFlipY={liveFlipY}
+        navigation={navigation}
+      />
+
       {/* Interactive Symmetry Ruler Overlay (zero React re-renders on camera moves + draggable center/angle handles) */}
       <SymmetryRulerOverlay
         dimensions={dimensions}

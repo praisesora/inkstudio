@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   AnimationTimeline,
   CanvasDimensions,
@@ -20,6 +20,13 @@ import {
 } from '../utils/animationEngine';
 import { createDefaultPerspectiveRuler, applyWormsEyePreset } from '../utils/perspectiveMath';
 import { SYMMETRY_MODE_OPTIONS, useSymmetryRulerState } from '../utils/symmetryRuler';
+import {
+  CANVAS_GRID_SIZE_PRESETS,
+  CANVAS_GRID_SUBDIVISION_PRESETS,
+  readCanvasGrid,
+  subscribeCanvasGrid,
+  updateCanvasGrid,
+} from '../utils/canvasGrid';
 import {
   buildExportableBrush,
   exportBrushToInkbFile,
@@ -59,6 +66,7 @@ import {
   getOsModifierDisplayName,
   parseShortcut,
   resolveCommandShortcut,
+  getDockPanelCommandId,
 } from '../utils/shortcutManager';
 
 export interface UseAppMenuSectionsParams {
@@ -104,6 +112,18 @@ export interface UseAppMenuSectionsParams {
   handleExpandSelection: (pixels?: number) => void;
   handleContractSelection: (pixels?: number) => void;
   handleFeatherSelection: (radius?: number) => void;
+  /** Opens the amount dialog for Expand / Contract / Feather. Falls back to 5px when absent. */
+  handlePromptSelectionAmount?: (kind: 'expand' | 'contract' | 'feather') => void;
+  handleSelectLayerPixels?: () => void;
+  handleCropToSelection?: () => void;
+  handleQuickTransformLayer?: (
+    op: 'flip-h' | 'flip-v' | 'rotate-cw' | 'rotate-ccw' | 'rotate-180'
+  ) => void;
+  handleMergeVisibleToNewLayer?: () => void;
+  handleSelectAdjacentLayer?: (direction: 'up' | 'down') => void;
+  handleMoveActiveLayer?: (direction: 'up' | 'down') => void;
+  handleToggleActiveLayerProperty?: (prop: 'clipping' | 'alphaLock' | 'lock' | 'visibility') => void;
+  rotateViewBy?: (deltaDeg: number) => void;
   handleAddLayer: (type?: 'raster' | 'folder') => void;
   handleFillScreentone?: () => void;
   toggleTone?: (layerId: string) => void;
@@ -185,6 +205,15 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
     handleExpandSelection,
     handleContractSelection,
     handleFeatherSelection,
+    handlePromptSelectionAmount,
+    handleSelectLayerPixels,
+    handleCropToSelection,
+    handleQuickTransformLayer,
+    handleMergeVisibleToNewLayer,
+    handleSelectAdjacentLayer,
+    handleMoveActiveLayer,
+    handleToggleActiveLayerProperty,
+    rotateViewBy,
     handleAddLayer,
     handleFillScreentone,
     toggleTone,
@@ -234,24 +263,35 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
   const showToolOptionsBar = useWorkspaceStore((s) => s.showToolOptionsBar);
   const navigatorPreviewMode = useWorkspaceStore((s) => s.navigatorPreviewMode);
   const isAppearanceStudioOpen = useUiStore((s) => s.isAppearanceStudioOpen);
-  const searchCommandsOverride = useUiStore((s) => s.appSettings.shortcuts['app.searchCommands']);
-  const searchCommandsShortcut = useMemo(() => {
-    const cmd = DEFAULT_COMMANDS.find((c) => c.id === 'app.searchCommands');
-    if (!cmd) return 'Ctrl+F';
-    const overrides =
-      searchCommandsOverride !== undefined ? { 'app.searchCommands': searchCommandsOverride } : undefined;
-    const raw = resolveCommandShortcut(cmd, overrides);
-    const parsed = parseShortcut(raw);
-    if (!parsed) return undefined;
-    const parts: string[] = [];
-    if (parsed.ctrl) parts.push('Ctrl');
-    if (parsed.meta) parts.push(getOsModifierDisplayName(detectShortcutPlatform()));
-    if (parsed.shift) parts.push('Shift');
-    if (parsed.alt) parts.push('Alt');
-    parts.push(parsed.key);
-    return parts.join('+');
-  }, [searchCommandsOverride]);
+  const shortcutOverrides = useUiStore((s) => s.appSettings.shortcuts);
+  // Menu hints follow the user's custom shortcut bindings instead of hard-coded defaults.
+  const sc = useMemo(() => {
+    const platform = detectShortcutPlatform();
+    const cache = new Map<string, string | undefined>();
+    return (commandId: string): string | undefined => {
+      if (cache.has(commandId)) return cache.get(commandId);
+      const cmd = DEFAULT_COMMANDS.find((c) => c.id === commandId);
+      let label: string | undefined;
+      if (cmd) {
+        const parsed = parseShortcut(resolveCommandShortcut(cmd, shortcutOverrides));
+        if (parsed) {
+          const parts: string[] = [];
+          if (parsed.ctrl) parts.push('Ctrl');
+          if (parsed.meta) parts.push(getOsModifierDisplayName(platform));
+          if (parsed.shift) parts.push('Shift');
+          if (parsed.alt) parts.push('Alt');
+          parts.push(parsed.ctrl && parsed.key === '=' ? '+' : parsed.key);
+          label = parts.join('+');
+        }
+      }
+      cache.set(commandId, label);
+      return label;
+    };
+  }, [shortcutOverrides]);
+  const searchCommandsShortcut = sc('app.searchCommands');
   const valueCheckEnabled = useDocumentStore((s) => s.valueCheckEnabled);
+  const [canvasGrid, setCanvasGrid] = useState(readCanvasGrid);
+  useEffect(() => subscribeCanvasGrid(setCanvasGrid), []);
   const visiblePanels = useMemo(() => listVisiblePanelIds(workspaceLayout), [workspaceLayout]);
   const [symmetryRuler, updateSymmetryRuler] = useSymmetryRulerState();
   const isSymmetryActive = symmetryRuler.enabled && symmetryRuler.mode !== 'off';
@@ -277,13 +317,13 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           {
             id: 'file-new',
             label: t('New...'),
-            shortcut: 'Ctrl+N',
+            shortcut: sc('file.new'),
             onClick: () => uiStoreActions.setNewCanvasModalOpen(true),
           },
           {
             id: 'file-open',
             label: t('Open...'),
-            shortcut: 'Ctrl+O',
+            shortcut: sc('file.open'),
             onClick: handleTriggerOpenFile,
           },
           {
@@ -345,14 +385,14 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           {
             id: 'file-save',
             label: t('Save'),
-            shortcut: 'Ctrl+S',
+            shortcut: sc('file.save'),
             disabled: !hasOpenDocument,
             onClick: handleSave,
           },
           {
             id: 'file-save-as',
             label: t('Save As...'),
-            shortcut: 'Ctrl+Shift+S',
+            shortcut: sc('file.saveAs'),
             disabled: !hasOpenDocument,
             onClick: handleSaveAs,
           },
@@ -397,14 +437,14 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           {
             id: 'edit-undo',
             label: t('Undo'),
-            shortcut: 'Ctrl+Z',
+            shortcut: sc('edit.undo'),
             disabled: !hasOpenDocument || !canUndo,
             onClick: handleUndo,
           },
           {
             id: 'edit-redo',
             label: t('Redo'),
-            shortcut: 'Ctrl+Y',
+            shortcut: sc('edit.redo'),
             disabled: !hasOpenDocument || !canRedo,
             onClick: redo,
           },
@@ -412,28 +452,28 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           {
             id: 'edit-cut',
             label: t('Cut'),
-            shortcut: 'Ctrl+X',
+            shortcut: sc('edit.cut'),
             disabled: !hasOpenDocument || !activeLayer || !selection,
             onClick: handleCutSelection,
           },
           {
             id: 'edit-copy',
             label: t('Copy'),
-            shortcut: 'Ctrl+C',
+            shortcut: sc('edit.copy'),
             disabled: !hasOpenDocument || !activeLayer,
             onClick: selection ? handleCopySelection : handleCopySelectedLayer,
           },
           {
             id: 'edit-paste',
             label: t('Paste'),
-            shortcut: 'Ctrl+V',
+            shortcut: sc('edit.paste'),
             disabled: !hasOpenDocument,
             onClick: handlePasteSelectedLayer,
           },
           {
             id: 'edit-move-selection-layer',
             label: t('Move Selection to New Layer'),
-            shortcut: 'Ctrl+Shift+J',
+            shortcut: sc('edit.moveSelectionToNewLayer'),
             disabled: !hasOpenDocument || !activeLayer || !selection,
             onClick: handleMoveSelectionToNewLayer,
           },
@@ -451,11 +491,14 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           },
           {
             id: 'edit-delete',
-            label: t('Delete'),
-            shortcut: 'Del',
+            // Mirrors the Del key: clears selected pixels when there is a selection, otherwise deletes the layer
+            label: selection ? t('Delete Selected Pixels') : t('Delete Layer'),
+            shortcut: sc('edit.delete'),
             danger: true,
-            disabled: !hasOpenDocument || layers.filter((l) => l.type === 'raster').length <= 1,
-            onClick: handleDeleteSelectedLayer,
+            disabled: selection
+              ? !hasOpenDocument
+              : !hasOpenDocument || layers.length <= 1,
+            onClick: selection ? handleClearSelection : handleDeleteSelectedLayer,
           },
           {
             id: 'edit-clear-layer',
@@ -466,14 +509,14 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           {
             id: 'edit-transform',
             label: t('Free Transform'),
-            shortcut: 'Ctrl+T',
+            shortcut: sc('edit.transform'),
             disabled: !hasOpenDocument,
             onClick: () => handleStartTransform('affine'),
           },
           {
             id: 'edit-puppet-warp',
             label: t('Puppet Warp'),
-            shortcut: 'Ctrl+Shift+T',
+            shortcut: sc('edit.puppetWarp'),
             disabled: !hasOpenDocument,
             onClick: () => handleStartTransform('puppet'),
           },
@@ -484,16 +527,56 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
             onClick: () => handleStartTransform('cage'),
           },
           {
+            id: 'edit-rotate-flip-submenu',
+            label: t('Rotate / Flip Layer'),
+            disabled:
+              !hasOpenDocument || !handleQuickTransformLayer || !activeLayer || Boolean(activeLayer.locked),
+            submenu: [
+              {
+                id: 'edit-flip-layer-h',
+                label: t('Flip Horizontal'),
+                shortcut: sc('edit.flipLayerHorizontal'),
+                onClick: () => handleQuickTransformLayer?.('flip-h'),
+              },
+              {
+                id: 'edit-flip-layer-v',
+                label: t('Flip Vertical'),
+                shortcut: sc('edit.flipLayerVertical'),
+                onClick: () => handleQuickTransformLayer?.('flip-v'),
+              },
+              { id: 'edit-rotate-flip-div', label: '', divider: true },
+              {
+                id: 'edit-rotate-layer-cw',
+                label: t('Rotate 90° Clockwise'),
+                shortcut: sc('edit.rotateLayerCw'),
+                onClick: () => handleQuickTransformLayer?.('rotate-cw'),
+              },
+              {
+                id: 'edit-rotate-layer-ccw',
+                label: t('Rotate 90° Counter-Clockwise'),
+                shortcut: sc('edit.rotateLayerCcw'),
+                onClick: () => handleQuickTransformLayer?.('rotate-ccw'),
+              },
+              {
+                id: 'edit-rotate-layer-180',
+                label: t('Rotate 180°'),
+                onClick: () => handleQuickTransformLayer?.('rotate-180'),
+              },
+            ],
+          },
+          {
             id: 'edit-deselect',
             label: t('Deselect'),
-            shortcut: 'Ctrl+D',
+            shortcut: sc('edit.deselect'),
             disabled: !hasOpenDocument || !selection,
             onClick: handleDeselect,
           },
           {
             id: 'edit-fill-sel',
-            label: t('Fill Selection'),
-            disabled: !hasOpenDocument || !selection,
+            label: selection ? t('Fill Selection') : t('Fill Layer'),
+            shortcut: sc('edit.fill'),
+            disabled:
+              !hasOpenDocument || !activeLayer || activeLayer.type !== 'raster' || Boolean(activeLayer.locked),
             onClick: handleFillSelectionColor,
           },
           {
@@ -515,7 +598,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
               {
                 id: 'edit-tonal-hue-saturation',
                 label: t('Hue/Saturation/Luminosity...'),
-                shortcut: 'Ctrl+U',
+                shortcut: sc('edit.hueSaturation'),
                 disabled:
                   !hasOpenDocument ||
                   !activeLayer ||
@@ -536,7 +619,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
               {
                 id: 'edit-tonal-reverse-gradient',
                 label: t('Reverse Gradient'),
-                shortcut: 'Ctrl+I',
+                shortcut: sc('edit.invertColors'),
                 disabled:
                   !hasOpenDocument ||
                   !activeLayer ||
@@ -574,6 +657,13 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
             onClick: () => uiStoreActions.setResizeCanvasModalOpen(true),
           },
           {
+            id: 'edit-crop-to-selection',
+            label: t('Crop Canvas to Selection'),
+            shortcut: sc('edit.cropToSelection'),
+            disabled: !hasOpenDocument || !selection || !handleCropToSelection,
+            onClick: () => handleCropToSelection?.(),
+          },
+          {
             id: 'edit-canvas-texture',
             label: t('Canvas Texture...'),
             disabled: !hasOpenDocument,
@@ -589,8 +679,14 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           {
             id: 'edit-settings',
             label: t('Settings...'),
-            shortcut: 'Ctrl+,',
+            shortcut: sc('app.preferences'),
             onClick: () => uiStoreActions.setSettingsModalOpen(true),
+          },
+          {
+            id: 'edit-touch-settings',
+            label: t('Touch Gesture Settings...'),
+            shortcut: sc('app.touchSettings'),
+            onClick: () => uiStoreActions.setSettingsModalOpen(true, 'touch'),
           },
         ],
       },
@@ -601,62 +697,80 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           {
             id: 'select-all',
             label: t('Select All'),
-            shortcut: 'Ctrl+A',
+            shortcut: sc('edit.selectAll'),
             disabled: !hasOpenDocument,
             onClick: handleSelectAll,
           },
           {
             id: 'select-deselect',
             label: t('Deselect'),
-            shortcut: 'Ctrl+D',
+            shortcut: sc('edit.deselect'),
             disabled: !hasOpenDocument || !selection,
             onClick: handleDeselect,
           },
           {
             id: 'select-invert',
             label: t('Invert Selection'),
-            shortcut: 'Ctrl+Shift+I',
+            shortcut: sc('edit.invertSelection'),
             disabled: !hasOpenDocument,
             onClick: handleInvertSelection,
           },
           { id: 'select-div-1', label: '', divider: true },
           {
+            id: 'select-layer-pixels',
+            label: t('Select Layer Pixels'),
+            shortcut: sc('layer.selectPixels'),
+            disabled:
+              !hasOpenDocument ||
+              !handleSelectLayerPixels ||
+              !activeLayer ||
+              isFolderLikeLayer(activeLayer) ||
+              activeLayer.type === 'adjustment',
+            onClick: () => handleSelectLayerPixels?.(),
+          },
+          { id: 'select-div-layer', label: '', divider: true },
+          {
             id: 'select-expand',
-            label: t('Expand (+5px)...'),
+            label: t('Expand Selection...'),
             disabled: !hasOpenDocument || !selection,
-            onClick: () => handleExpandSelection(5),
+            onClick: () =>
+              handlePromptSelectionAmount ? handlePromptSelectionAmount('expand') : handleExpandSelection(5),
           },
           {
             id: 'select-contract',
-            label: t('Contract (-5px)...'),
+            label: t('Contract Selection...'),
             disabled: !hasOpenDocument || !selection,
-            onClick: () => handleContractSelection(5),
+            onClick: () =>
+              handlePromptSelectionAmount
+                ? handlePromptSelectionAmount('contract')
+                : handleContractSelection(5),
           },
           {
             id: 'select-feather',
-            label: t('Feather (5px)...'),
+            label: t('Feather Selection...'),
             disabled: !hasOpenDocument || !selection,
-            onClick: () => handleFeatherSelection(5),
+            onClick: () =>
+              handlePromptSelectionAmount ? handlePromptSelectionAmount('feather') : handleFeatherSelection(5),
           },
           { id: 'select-div-2', label: '', divider: true },
           {
             id: 'select-cut',
             label: t('Cut Selection'),
-            shortcut: 'Ctrl+X',
+            shortcut: sc('edit.cut'),
             disabled: !hasOpenDocument || !selection,
             onClick: handleCutSelection,
           },
           {
             id: 'select-copy',
             label: t('Copy Selection'),
-            shortcut: 'Ctrl+C',
+            shortcut: sc('edit.copy'),
             disabled: !hasOpenDocument || !selection,
             onClick: handleCopySelection,
           },
           {
             id: 'select-move-to-layer',
             label: t('Move Selection to New Layer'),
-            shortcut: 'Ctrl+Shift+J',
+            shortcut: sc('edit.moveSelectionToNewLayer'),
             disabled: !hasOpenDocument || !selection,
             onClick: handleMoveSelectionToNewLayer,
           },
@@ -664,7 +778,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           {
             id: 'select-delete',
             label: t('Delete Selection'),
-            shortcut: 'Del',
+            shortcut: sc('edit.delete'),
             danger: true,
             disabled: !hasOpenDocument || !selection,
             onClick: handleClearSelection,
@@ -680,9 +794,16 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           {
             id: 'select-transform',
             label: t('Transform Selection'),
-            shortcut: 'Ctrl+T',
+            shortcut: sc('edit.transform'),
             disabled: !hasOpenDocument || !selection,
             onClick: handleStartTransform,
+          },
+          {
+            id: 'select-crop',
+            label: t('Crop Canvas to Selection'),
+            shortcut: sc('edit.cropToSelection'),
+            disabled: !hasOpenDocument || !selection || !handleCropToSelection,
+            onClick: () => handleCropToSelection?.(),
           },
         ],
       },
@@ -693,7 +814,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           {
             id: 'layer-new-raster',
             label: t('New Raster Layer'),
-            shortcut: 'Ctrl+Shift+N',
+            shortcut: sc('layer.newRaster'),
             disabled: !hasOpenDocument,
             onClick: () => handleAddLayer('raster'),
           },
@@ -801,15 +922,23 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           {
             id: 'layer-duplicate',
             label: t('Duplicate Layer'),
-            shortcut: 'Ctrl+J',
+            shortcut: sc('layer.duplicate'),
             disabled: !hasOpenDocument || !activeLayer,
             onClick: () => duplicateLayer(activeLayerId),
           },
           {
             id: 'layer-merge-down',
             label: t('Merge with Layer Below'),
+            shortcut: sc('layer.mergeDown'),
             disabled: !hasOpenDocument || !activeLayer || activeLayer.type !== 'raster' || layers.length <= 1,
             onClick: handleMergeDown,
+          },
+          {
+            id: 'layer-merge-visible-new',
+            label: t('Merge Visible to New Layer'),
+            shortcut: sc('layer.mergeVisibleToNew'),
+            disabled: !hasOpenDocument || !handleMergeVisibleToNewLayer,
+            onClick: () => handleMergeVisibleToNewLayer?.(),
           },
           {
             id: 'layer-merge-folder',
@@ -932,6 +1061,77 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
                   },
                 ],
           },
+          { id: 'layer-div-arrange', label: '', divider: true },
+          {
+            id: 'layer-arrange-submenu',
+            label: t('Arrange & Select Layers'),
+            disabled: !hasOpenDocument || !activeLayer,
+            submenu: [
+              {
+                id: 'layer-select-above',
+                label: t('Select Upper Layer'),
+                shortcut: sc('layer.selectAbove'),
+                disabled: !handleSelectAdjacentLayer,
+                onClick: () => handleSelectAdjacentLayer?.('up'),
+              },
+              {
+                id: 'layer-select-below',
+                label: t('Select Lower Layer'),
+                shortcut: sc('layer.selectBelow'),
+                disabled: !handleSelectAdjacentLayer,
+                onClick: () => handleSelectAdjacentLayer?.('down'),
+              },
+              { id: 'layer-arrange-div', label: '', divider: true },
+              {
+                id: 'layer-move-up',
+                label: t('Move Layer Up'),
+                shortcut: sc('layer.moveUp'),
+                disabled: !handleMoveActiveLayer,
+                onClick: () => handleMoveActiveLayer?.('up'),
+              },
+              {
+                id: 'layer-move-down',
+                label: t('Move Layer Down'),
+                shortcut: sc('layer.moveDown'),
+                disabled: !handleMoveActiveLayer,
+                onClick: () => handleMoveActiveLayer?.('down'),
+              },
+            ],
+          },
+          {
+            id: 'layer-clipping',
+            label: activeLayer?.clipped ? t('Release Clipping') : t('Clip to Layer Below'),
+            shortcut: sc('layer.toggleClipping'),
+            disabled: !hasOpenDocument || !activeLayer || !handleToggleActiveLayerProperty,
+            onClick: () => handleToggleActiveLayerProperty?.('clipping'),
+          },
+          {
+            id: 'layer-alpha-lock',
+            label: activeLayer?.alphaLocked
+              ? t('Unlock Transparent Pixels')
+              : t('Lock Transparent Pixels'),
+            shortcut: sc('layer.toggleAlphaLock'),
+            disabled:
+              !hasOpenDocument ||
+              !activeLayer ||
+              isFolderLikeLayer(activeLayer) ||
+              !handleToggleActiveLayerProperty,
+            onClick: () => handleToggleActiveLayerProperty?.('alphaLock'),
+          },
+          {
+            id: 'layer-lock',
+            label: activeLayer?.locked ? t('Unlock Layer') : t('Lock Layer'),
+            shortcut: sc('layer.toggleLock'),
+            disabled: !hasOpenDocument || !activeLayer || !handleToggleActiveLayerProperty,
+            onClick: () => handleToggleActiveLayerProperty?.('lock'),
+          },
+          {
+            id: 'layer-visibility',
+            label: activeLayer && !activeLayer.visible ? t('Show Layer') : t('Hide Layer'),
+            shortcut: sc('layer.toggleVisibility'),
+            disabled: !hasOpenDocument || !activeLayer || !handleToggleActiveLayerProperty,
+            onClick: () => handleToggleActiveLayerProperty?.('visibility'),
+          },
           { id: 'layer-div-delete', label: '', divider: true },
           {
             id: 'layer-delete',
@@ -1034,7 +1234,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
                   label: perspectiveRuler.enabled
                     ? t('Hide Perspective Ruler')
                     : t('Show Perspective Ruler'),
-                  shortcut: 'Ctrl+Shift+R',
+                  shortcut: sc('view.perspectiveRuler'),
                   disabled: !hasOpenDocument,
                   onClick: () =>
                     documentStoreActions.setPerspectiveRuler((prev) =>
@@ -1046,7 +1246,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
                   label: perspectiveRuler.snapEnabled
                     ? t('Disable Snapping')
                     : t('Enable Snapping'),
-                  shortcut: 'Ctrl+Shift+P',
+                  shortcut: sc('view.perspectiveSnap'),
                   disabled: !hasOpenDocument,
                   onClick: () =>
                     documentStoreActions.setPerspectiveRuler((prev) =>
@@ -1214,35 +1414,49 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           {
             id: 'view-zoom-in',
             label: t('Zoom In'),
-            shortcut: 'Ctrl++',
+            shortcut: sc('view.zoomIn'),
             disabled: !hasOpenDocument,
             onClick: zoomIn,
           },
           {
             id: 'view-zoom-out',
             label: t('Zoom Out'),
-            shortcut: 'Ctrl+-',
+            shortcut: sc('view.zoomOut'),
             disabled: !hasOpenDocument,
             onClick: zoomOut,
           },
           {
             id: 'view-reset-zoom',
             label: t('Reset Zoom & Center'),
-            shortcut: 'Ctrl+0',
+            shortcut: sc('view.resetZoom'),
             disabled: !hasOpenDocument,
             onClick: resetZoomAndCenter,
           },
           {
             id: 'view-zoom-100',
             label: t('Reset Zoom to 100%'),
-            shortcut: 'Ctrl+1',
+            shortcut: sc('view.zoomActualSize'),
             disabled: !hasOpenDocument,
             onClick: resetZoomTo100,
           },
           {
+            id: 'view-rotate-left',
+            label: t('Rotate View Left (15°)'),
+            shortcut: sc('view.rotateLeft'),
+            disabled: !hasOpenDocument || !rotateViewBy,
+            onClick: () => rotateViewBy?.(-15),
+          },
+          {
+            id: 'view-rotate-right',
+            label: t('Rotate View Right (15°)'),
+            shortcut: sc('view.rotateRight'),
+            disabled: !hasOpenDocument || !rotateViewBy,
+            onClick: () => rotateViewBy?.(15),
+          },
+          {
             id: 'view-reset-rotation',
             label: t('Reset Rotation'),
-            shortcut: 'Ctrl+Alt+0',
+            shortcut: sc('view.resetRotation'),
             disabled: !hasOpenDocument,
             onClick: resetRotation,
           },
@@ -1250,7 +1464,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           {
             id: 'view-flip-horizontal',
             label: t('Flip View Horizontal'),
-            shortcut: 'Shift+H',
+            shortcut: sc('view.flipHorizontal'),
             checked: flipX,
             disabled: !hasOpenDocument,
             onClick: toggleFlipHorizontal,
@@ -1258,7 +1472,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           {
             id: 'view-flip-vertical',
             label: t('Flip View Vertical'),
-            shortcut: 'Shift+V',
+            shortcut: sc('view.flipVertical'),
             checked: flipY,
             disabled: !hasOpenDocument,
             onClick: toggleFlipVertical,
@@ -1273,7 +1487,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           {
             id: 'view-value-check',
             label: t('Value Check (Live B/W)'),
-            shortcut: 'Shift+Y',
+            shortcut: sc('view.valueCheck'),
             checked: valueCheckEnabled,
             disabled: !hasOpenDocument,
             onClick: () => {
@@ -1307,7 +1521,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
               {
                 id: 'view-nav-mode-split',
                 label: t('Split View (Color | B/W)'),
-                shortcut: 'Alt+Shift+Y',
+                shortcut: sc('view.navigatorValueMode'),
                 checked: navigatorPreviewMode === 'split',
                 onClick: () => {
                   workspaceStoreActions.setNavigatorPreviewMode('split');
@@ -1316,11 +1530,44 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
               },
             ],
           },
+          { id: 'view-div-grid', label: '', divider: true },
+          {
+            id: 'view-grid-submenu',
+            label: t('Grid'),
+            checked: canvasGrid.enabled,
+            disabled: !hasOpenDocument,
+            submenu: [
+              {
+                id: 'view-grid-toggle',
+                label: t('Show Grid'),
+                shortcut: sc('view.grid'),
+                checked: canvasGrid.enabled,
+                onClick: () => updateCanvasGrid({ enabled: !canvasGrid.enabled }),
+              },
+              { id: 'view-grid-div-size', label: '', divider: true },
+              ...CANVAS_GRID_SIZE_PRESETS.map((size) => ({
+                id: `view-grid-size-${size}`,
+                label: t('Grid Size: {size} px', { size }),
+                checked: canvasGrid.size === size,
+                onClick: () => updateCanvasGrid({ size, enabled: true }),
+              })),
+              { id: 'view-grid-div-subs', label: '', divider: true },
+              ...CANVAS_GRID_SUBDIVISION_PRESETS.map((subdivisions) => ({
+                id: `view-grid-subs-${subdivisions}`,
+                label:
+                  subdivisions === 1
+                    ? t('No Subdivisions')
+                    : t('Subdivisions: {count}', { count: subdivisions }),
+                checked: canvasGrid.subdivisions === subdivisions,
+                onClick: () => updateCanvasGrid({ subdivisions, enabled: true }),
+              })),
+            ],
+          },
           { id: 'view-div-ruler', label: '', divider: true },
           {
             id: 'view-straight-ruler',
             label: straightRuler?.enabled ? t('Hide Straight Ruler') : t('Straight Ruler'),
-            shortcut: 'R',
+            shortcut: sc('view.straightRuler'),
             checked: Boolean(straightRuler?.enabled),
             disabled: !hasOpenDocument,
             onClick: () => {
@@ -1343,7 +1590,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
             label: perspectiveRuler?.enabled
               ? t('Hide Perspective Ruler')
               : t('Show Perspective Ruler'),
-            shortcut: 'Ctrl+Shift+R',
+            shortcut: sc('view.perspectiveRuler'),
             disabled: !hasOpenDocument || !perspectiveRuler,
             onClick: () =>
               documentStoreActions.setPerspectiveRuler((prev) =>
@@ -1355,7 +1602,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
             label: perspectiveRuler?.snapEnabled
               ? t('Disable Perspective Snapping')
               : t('Enable Perspective Snapping'),
-            shortcut: 'Ctrl+Shift+P',
+            shortcut: sc('view.perspectiveSnap'),
             disabled: !hasOpenDocument || !perspectiveRuler,
             onClick: () =>
               documentStoreActions.setPerspectiveRuler((prev) =>
@@ -1395,7 +1642,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           {
             id: 'view-proof-colors',
             label: t('Proof Colors'),
-            shortcut: 'Ctrl+Alt+Y',
+            shortcut: sc('view.softProof'),
             checked: softProofSettings.enabled,
             disabled: !hasOpenDocument,
             onClick: () => documentStoreActions.toggleSoftProof(),
@@ -1403,7 +1650,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           {
             id: 'view-gamut-warning',
             label: t('Gamut Warning'),
-            shortcut: 'Ctrl+Shift+Y',
+            shortcut: sc('view.gamutWarning'),
             checked: softProofSettings.gamutWarning,
             disabled: !hasOpenDocument,
             onClick: () => documentStoreActions.toggleGamutWarning(),
@@ -1419,7 +1666,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
             label: activeAnimationTimeline
               ? t('Hide Animation Timeline')
               : t('Show Animation Timeline'),
-            shortcut: 'Ctrl+Alt+A',
+            shortcut: sc('anim.toggleTimeline'),
             disabled: !hasOpenDocument,
             onClick: () => {
               if (activeAnimationTimeline) {
@@ -1432,7 +1679,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           {
             id: 'anim-new-cel',
             label: t('Add Cel at Playhead'),
-            shortcut: 'Alt+C',
+            shortcut: sc('anim.addCel'),
             disabled: !hasOpenDocument || !activeAnimationTimeline,
             onClick: () => {
               if (activeAnimationTimeline) {
@@ -1642,14 +1889,14 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           {
             id: 'window-toggle-palettes',
             label: palettesHidden ? t('Show Palettes') : t('Hide Palettes'),
-            shortcut: 'Tab',
+            shortcut: sc('view.togglePalettes'),
             checked: !palettesHidden,
             onClick: () => workspaceStoreActions.togglePalettesHidden(),
           },
           {
             id: 'window-toggle-quick-brushes',
             label: t('Quick-Access Brush Panel'),
-            shortcut: 'Shift+B',
+            shortcut: sc('view.toggleQuickBrushPanel'),
             checked: quickBrushPanelVisible,
             onClick: () => workspaceStoreActions.toggleQuickBrushPanelVisible(),
           },
@@ -1657,6 +1904,7 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
           ...ALL_DOCK_PANEL_IDS.map((pid) => ({
             id: `window-panel-${pid}`,
             label: td(DOCK_PANEL_META[pid].title),
+            shortcut: sc(getDockPanelCommandId(pid)),
             checked: visiblePanels.has(pid),
             onClick: () => workspaceStoreActions.togglePanelVisibility(pid),
           })),
@@ -1755,6 +2003,17 @@ export function useAppMenuSections(params: UseAppMenuSectionsParams): MenuSectio
       activePreset,
       activeSavedWorkspaceId,
       addLayerMask,
+      canvasGrid,
+      sc,
+      handlePromptSelectionAmount,
+      handleSelectLayerPixels,
+      handleCropToSelection,
+      handleQuickTransformLayer,
+      handleMergeVisibleToNewLayer,
+      handleSelectAdjacentLayer,
+      handleMoveActiveLayer,
+      handleToggleActiveLayerProperty,
+      rotateViewBy,
       canRedo,
       canUndo,
       clearCanvas,

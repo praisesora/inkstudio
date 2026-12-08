@@ -1,4 +1,10 @@
-import { ComicFrame, LayerItem, LayerTreeDelta, isFolderLikeLayer } from '../../types/editor';
+import {
+  ComicFrame,
+  LayerItem,
+  LayerTreeDelta,
+  LiquifyTarget,
+  isFolderLikeLayer,
+} from '../../types/editor';
 
 export function isBackgroundLayerId(id: string): boolean {
   return id === 'layer-bg' || id.startsWith('layer-bg');
@@ -172,6 +178,126 @@ export function getFolderDescendantIds(layers: LayerItem[], folderId: string): s
   };
   collect(folderId);
   return descendants;
+}
+
+export type LiquifyLayerResolution =
+  | { ok: true; multiLayer: boolean; layerIds: string[] | null }
+  | { ok: false; reason: 'no-active-layer' | 'no-selected-layers' };
+
+/**
+ * Resolves which layers a Liquify stroke should warp for the chosen target.
+ * - `current`: the active raster layer (must be unlocked and visible).
+ * - `selected`: every multi-selected raster layer; selected folders contribute their raster
+ *   descendants. Locked or hidden layers are skipped.
+ * - `visible`: delegated to the engine (`multiLayer = true`, no explicit ids), which warps every
+ *   visible, unlocked raster layer except the paper background.
+ */
+export function resolveLiquifyTargetLayers(
+  target: LiquifyTarget,
+  layers: LayerItem[],
+  activeLayerId: string | null | undefined,
+  selectedLayerIds: readonly string[],
+  isLayerEffectivelyVisible: (layer: LayerItem) => boolean
+): LiquifyLayerResolution {
+  const isEditableRaster = (l: LayerItem | undefined): l is LayerItem =>
+    Boolean(l && l.type === 'raster' && !l.locked && isLayerEffectivelyVisible(l));
+
+  if (target === 'visible') {
+    return { ok: true, multiLayer: true, layerIds: null };
+  }
+
+  if (target === 'selected') {
+    const byId = new Map(layers.map((l) => [l.id, l] as const));
+    const picked: string[] = [];
+    const seen = new Set<string>();
+    const push = (id: string) => {
+      if (seen.has(id)) return;
+      seen.add(id);
+      if (isEditableRaster(byId.get(id))) picked.push(id);
+    };
+    const source =
+      selectedLayerIds.length > 0 ? selectedLayerIds : activeLayerId ? [activeLayerId] : [];
+    for (const id of source) {
+      const layer = byId.get(id);
+      if (!layer) continue;
+      if (isFolderLikeLayer(layer)) {
+        for (const childId of getFolderDescendantIds(layers, id)) push(childId);
+      } else {
+        push(id);
+      }
+    }
+    return picked.length > 0
+      ? { ok: true, multiLayer: picked.length > 1, layerIds: picked }
+      : { ok: false, reason: 'no-selected-layers' };
+  }
+
+  const active = activeLayerId ? layers.find((l) => l.id === activeLayerId) : undefined;
+  return isEditableRaster(active)
+    ? { ok: true, multiLayer: false, layerIds: [active.id] }
+    : { ok: false, reason: 'no-active-layer' };
+}
+
+/**
+ * Moves a layer one step up/down among its siblings (same parent folder), carrying a folder's
+ * whole subtree with it and stepping over a neighbouring folder as a single block. Returns
+ * `null` when the layer is already at the edge of its folder.
+ */
+export function computeMoveLayerStep(
+  layers: LayerItem[],
+  id: string,
+  direction: 'up' | 'down'
+): LayerItem[] | null {
+  const item = layers.find((l) => l.id === id);
+  if (!item) return null;
+  const ids = new Set(layers.map((l) => l.id));
+  const parentOf = (l: LayerItem) => (l.parentId && ids.has(l.parentId) ? l.parentId : null);
+  const parent = parentOf(item);
+  const siblings = layers.filter((l) => parentOf(l) === parent);
+  const sIdx = siblings.findIndex((l) => l.id === id);
+  const neighbor = siblings[direction === 'up' ? sIdx - 1 : sIdx + 1];
+  if (!neighbor) return null;
+
+  const blockOf = (l: LayerItem) =>
+    new Set([l.id, ...(isFolderLikeLayer(l) ? getFolderDescendantIds(layers, l.id) : [])]);
+  const moving = blockOf(item);
+  const movingItems = layers.filter((l) => moving.has(l.id));
+  const rest = layers.filter((l) => !moving.has(l.id));
+  const neighborBlock = blockOf(neighbor);
+  const neighborIdx = rest.reduce<number[]>((acc, l, i) => {
+    if (neighborBlock.has(l.id)) acc.push(i);
+    return acc;
+  }, []);
+  if (neighborIdx.length === 0) return null;
+  const insertAt =
+    direction === 'up' ? Math.min(...neighborIdx) : Math.max(...neighborIdx) + 1;
+  return [...rest.slice(0, insertAt), ...movingItems, ...rest.slice(insertAt)];
+}
+
+/**
+ * Next / previous layer row as shown in the Layers panel (top-to-bottom, skipping rows hidden
+ * inside collapsed folders). Used by "Select Upper/Lower Layer".
+ */
+export function getAdjacentVisibleLayerId(
+  layers: LayerItem[],
+  activeId: string,
+  direction: 'up' | 'down'
+): string | null {
+  const ids = new Set(layers.map((l) => l.id));
+  const byId = new Map(layers.map((l) => [l.id, l]));
+  const rows: string[] = [];
+  const visit = (parentId: string | null) => {
+    for (const l of layers) {
+      const p = l.parentId && ids.has(l.parentId) ? l.parentId : null;
+      if (p !== parentId) continue;
+      rows.push(l.id);
+      if (isFolderLikeLayer(l) && !byId.get(l.id)?.collapsed) visit(l.id);
+    }
+  };
+  visit(null);
+  const idx = rows.indexOf(activeId);
+  if (idx < 0) return rows[0] ?? null;
+  const next = rows[direction === 'up' ? idx - 1 : idx + 1];
+  return next ?? null;
 }
 
 export interface ComputeMergeFolderResult {

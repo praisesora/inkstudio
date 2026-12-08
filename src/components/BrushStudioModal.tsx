@@ -11,6 +11,7 @@ import {
   Sliders,
   Info,
   RotateCcw,
+  Stamp,
 } from 'lucide-react';
 import type { BrushCategory, BrushSettings, CspBrush } from '../types/editor';
 import { useToolStore, toolStoreActions, useUiStore } from '../stores';
@@ -49,9 +50,16 @@ import {
   ImpastoWetEdgeTab,
   NaturalPaintMixingTab,
 } from './brushStudio/BrushStudioTabsSecondary';
+import { BrushStudioTipTab } from './brushStudio/BrushStudioTipTab';
+import {
+  finishCanvasTipCapture,
+  isCanvasTipCaptureActive,
+  useCanvasTipCaptureActive,
+} from '../utils/canvasTipCapture';
 import { isImeComposing, useI18n } from '../i18n';
 
 type StudioTabId =
+  | 'tip'
   | 'shape'
   | 'stroke'
   | 'pressure'
@@ -63,6 +71,7 @@ type StudioTabId =
   | 'about';
 
 const STUDIO_TABS: Array<{ id: StudioTabId; label: string; icon: React.ReactNode }> = [
+  { id: 'tip', label: 'Tip', icon: <Stamp className="w-3.5 h-3.5" /> },
   { id: 'shape', label: 'Shape & Bristles', icon: <Paintbrush className="w-3.5 h-3.5" /> },
   { id: 'stroke', label: 'Stroke & Taper', icon: <Spline className="w-3.5 h-3.5" /> },
   { id: 'pressure', label: 'Pressure', icon: <Gauge className="w-3.5 h-3.5" /> },
@@ -91,6 +100,7 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
   const brushSettings = useToolStore((s) => s.brushSettings);
   const activePreset = useToolStore((s) => s.activePresetId) || DEFAULT_BRUSH_PRESET_ID;
   const initialStudioTab = useUiStore((s) => s.brushStudioInitialTab);
+  const tipCaptureActive = useCanvasTipCaptureActive();
 
   const [activeTab, setActiveTab] = useState<StudioTabId>('shape');
   const [liveScratchpadPressure, setLiveScratchpadPressure] = useState<number | null>(null);
@@ -123,6 +133,8 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
     const onKeyDown = (e: KeyboardEvent) => {
       if (isImeComposing(e)) return;
       if (e.key === 'Escape') {
+        // Esc during "Capture from Canvas" only cancels the capture (handled by the overlay).
+        if (isCanvasTipCaptureActive()) return;
         e.stopPropagation();
         onClose();
       }
@@ -237,6 +249,21 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
     [activePreset, brushSettings]
   );
 
+  useEffect(() => {
+    if (!isOpen && isCanvasTipCaptureActive()) {
+      finishCanvasTipCapture(null);
+    }
+  }, [isOpen]);
+
+  useEffect(
+    () => () => {
+      if (isCanvasTipCaptureActive()) {
+        finishCanvasTipCapture(null);
+      }
+    },
+    []
+  );
+
   if (!isOpen) return null;
 
   const displayBrushName = td(brushName, 'brushName');
@@ -244,6 +271,8 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
     switch (tabId) {
       case 'pressure':
         return hasCustomizedPressure;
+      case 'tip':
+        return Boolean(brushSettings.customTipDataUrl);
       case 'texture':
         return (brushSettings.grain ?? brushSettings.textureDensity ?? 0) > 0.01;
       case 'dual':
@@ -263,6 +292,8 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
       aria-modal="true"
       aria-label={t('Brush Studio — {name}', { name: displayBrushName })}
       data-testid="brush-studio-modal"
+      // Hidden (not closed) while the artist picks a tip region on the canvas.
+      style={tipCaptureActive ? { display: 'none' } : undefined}
       className="fixed inset-0 z-50 bg-ui-overlay flex items-center justify-center p-4 select-none"
       onPointerDown={(e) => {
         if (e.target === e.currentTarget) onClose();
@@ -368,6 +399,9 @@ export const BrushStudioModal: React.FC<BrushStudioModalProps> = ({
 
           {/* Right Parameter Inspector (Hairline SectionDisclosure stack) */}
           <div className="w-[376px] bg-ui-panel border-l border-ui-subtle overflow-y-auto overflow-x-hidden shrink-0">
+            {activeTab === 'tip' && (
+              <BrushStudioTipTab bs={brushSettings} onPatch={handlePatchSettings} />
+            )}
             {activeTab === 'shape' && (
               <ShapeBristlesTab bs={brushSettings} onPatch={handlePatchSettings} />
             )}

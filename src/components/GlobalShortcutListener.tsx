@@ -17,14 +17,19 @@ import {
 } from '../utils/brushPresetManager';
 import { importBrushFile, isSupportedBrushFileName } from '../utils/inkbBrushFormat';
 import { TonalCorrectionType } from '../utils/toolConfigs';
+import { toggleCanvasGrid } from '../utils/canvasGrid';
 import {
   SPRING_LOADED_HOLD_MS,
   SpringLoadedSubToolController,
   SpringLoadedToolController,
   KeyboardEventLike,
+  DOCK_PANEL_COMMAND_PREFIX,
+  DOCK_PANEL_SHORTCUT_COMMANDS,
   buildSubToolShortcutCommands,
+  parseDockPanelCommandId,
   shortcutManager,
 } from '../utils/shortcutManager';
+import { DOCK_PANEL_META } from '../types/workspace';
 import {
   CUSTOM_BRUSHES_CHANGED_EVENT,
   getCachedCustomBrushes,
@@ -107,6 +112,18 @@ export interface GlobalShortcutListenerProps {
   handleApplyTransform: () => void;
   handleProcessFile: (file: File) => void;
   showToast: (msg: string) => void;
+  handleMergeDown?: () => void;
+  handleMergeVisibleToNewLayer?: () => void | Promise<void>;
+  handleSelectAdjacentLayer?: (direction: 'up' | 'down') => void;
+  handleMoveActiveLayer?: (direction: 'up' | 'down') => void;
+  handleToggleActiveLayerProperty?: (prop: 'clipping' | 'alphaLock' | 'lock' | 'visibility') => void;
+  handleSelectLayerPixels?: (layerId?: string) => void;
+  handleQuickTransformLayer?: (
+    op: 'flip-h' | 'flip-v' | 'rotate-cw' | 'rotate-ccw' | 'rotate-180'
+  ) => void;
+  handleFillSelectionColor?: () => void;
+  handleCropToSelection?: () => void;
+  rotateViewBy?: (deltaDeg: number) => void;
 }
 
 const NON_REPEATABLE_COMMANDS = new Set<string>([
@@ -126,6 +143,20 @@ const NON_REPEATABLE_COMMANDS = new Set<string>([
   'view.perspectiveRuler',
   'view.perspectiveSnap',
   'view.zoomActualSize',
+  'view.grid',
+  'layer.toggleClipping',
+  'layer.toggleAlphaLock',
+  'layer.toggleLock',
+  'layer.toggleVisibility',
+  'layer.selectPixels',
+  'layer.mergeDown',
+  'layer.mergeVisibleToNew',
+  'edit.flipLayerHorizontal',
+  'edit.flipLayerVertical',
+  'edit.rotateLayerCw',
+  'edit.rotateLayerCcw',
+  'edit.fill',
+  'edit.cropToSelection',
   'anim.toggleTimeline',
   'app.searchCommands',
   'app.preferences',
@@ -295,6 +326,13 @@ export const GlobalShortcutListener: React.FC<GlobalShortcutListenerProps> = Rea
         },
         'app.searchCommands': () => uiStoreActions.toggleSearchCommands(),
         'app.preferences': () => uiStoreActions.setSettingsModalOpen(true),
+        'app.touchSettings': () => uiStoreActions.setSettingsModalOpen(true, 'touch'),
+        'touch.toggleFingerTools': () => {
+          const enabled = uiStoreActions.toggleUseToolsWithFinger();
+          propsRef.current.showToast(
+            enabled ? t('Use tools with finger: ON') : t('Use tools with finger: OFF')
+          );
+        },
         'view.togglePalettes': () => {
           if (!propsRef.current.textSession) workspaceStoreActions.togglePalettesHidden();
         },
@@ -460,6 +498,65 @@ export const GlobalShortcutListener: React.FC<GlobalShortcutListenerProps> = Rea
         'layer.group': () => {
           if (propsRef.current.hasOpenDocument) propsRef.current.handleGroupSelectedLayers();
         },
+        'layer.mergeDown': () => {
+          const p = propsRef.current;
+          if (p.hasOpenDocument && !p.transformSession?.active) p.handleMergeDown?.();
+        },
+        'layer.mergeVisibleToNew': () => {
+          const p = propsRef.current;
+          if (p.hasOpenDocument && !p.transformSession?.active) void p.handleMergeVisibleToNewLayer?.();
+        },
+        'layer.selectAbove': () => {
+          const p = propsRef.current;
+          if (p.hasOpenDocument && !p.transformSession?.active) p.handleSelectAdjacentLayer?.('up');
+        },
+        'layer.selectBelow': () => {
+          const p = propsRef.current;
+          if (p.hasOpenDocument && !p.transformSession?.active) p.handleSelectAdjacentLayer?.('down');
+        },
+        'layer.moveUp': () => {
+          const p = propsRef.current;
+          if (p.hasOpenDocument && !p.transformSession?.active) p.handleMoveActiveLayer?.('up');
+        },
+        'layer.moveDown': () => {
+          const p = propsRef.current;
+          if (p.hasOpenDocument && !p.transformSession?.active) p.handleMoveActiveLayer?.('down');
+        },
+        'layer.toggleClipping': () => {
+          if (propsRef.current.hasOpenDocument) propsRef.current.handleToggleActiveLayerProperty?.('clipping');
+        },
+        'layer.toggleAlphaLock': () => {
+          if (propsRef.current.hasOpenDocument) propsRef.current.handleToggleActiveLayerProperty?.('alphaLock');
+        },
+        'layer.toggleLock': () => {
+          if (propsRef.current.hasOpenDocument) propsRef.current.handleToggleActiveLayerProperty?.('lock');
+        },
+        'layer.toggleVisibility': () => {
+          if (propsRef.current.hasOpenDocument) propsRef.current.handleToggleActiveLayerProperty?.('visibility');
+        },
+        'layer.selectPixels': () => {
+          if (propsRef.current.hasOpenDocument) propsRef.current.handleSelectLayerPixels?.();
+        },
+        'edit.flipLayerHorizontal': () => {
+          if (propsRef.current.hasOpenDocument) propsRef.current.handleQuickTransformLayer?.('flip-h');
+        },
+        'edit.flipLayerVertical': () => {
+          if (propsRef.current.hasOpenDocument) propsRef.current.handleQuickTransformLayer?.('flip-v');
+        },
+        'edit.rotateLayerCw': () => {
+          if (propsRef.current.hasOpenDocument) propsRef.current.handleQuickTransformLayer?.('rotate-cw');
+        },
+        'edit.rotateLayerCcw': () => {
+          if (propsRef.current.hasOpenDocument) propsRef.current.handleQuickTransformLayer?.('rotate-ccw');
+        },
+        'edit.fill': () => {
+          const p = propsRef.current;
+          if (p.hasOpenDocument && !p.transformSession?.active) p.handleFillSelectionColor?.();
+        },
+        'edit.cropToSelection': () => {
+          const p = propsRef.current;
+          if (p.hasOpenDocument && !p.transformSession?.active) p.handleCropToSelection?.();
+        },
 
         // Canvas View
         'view.zoomIn': () => propsRef.current.zoomIn?.(),
@@ -469,6 +566,36 @@ export const GlobalShortcutListener: React.FC<GlobalShortcutListenerProps> = Rea
           if (propsRef.current.hasOpenDocument) propsRef.current.resetZoomTo100?.();
         },
         'view.resetRotation': () => propsRef.current.resetRotation?.(),
+        'view.rotateLeft': () => {
+          const p = propsRef.current;
+          if (p.hasOpenDocument && !p.isSpaceDown) p.rotateViewBy?.(-15);
+        },
+        'view.rotateRight': () => {
+          const p = propsRef.current;
+          if (p.hasOpenDocument && !p.isSpaceDown) p.rotateViewBy?.(15);
+        },
+        ...Object.fromEntries(
+          DOCK_PANEL_SHORTCUT_COMMANDS.map((cmd) => [
+            cmd.id,
+            () => {
+              const panelId = parseDockPanelCommandId(cmd.id);
+              if (!panelId) return;
+              const outcome = workspaceStoreActions.toggleDockPanelFromShortcut(panelId);
+              const title = td(DOCK_PANEL_META[panelId].title);
+              propsRef.current.showToast(
+                outcome === 'hidden'
+                  ? t('{panel} panel hidden', { panel: title })
+                  : t('{panel} panel shown', { panel: title })
+              );
+            },
+          ])
+        ),
+        'view.grid': () => {
+          const p = propsRef.current;
+          if (!p.hasOpenDocument) return;
+          const next = toggleCanvasGrid();
+          p.showToast(next.enabled ? t('Grid: ON') : t('Grid: OFF'));
+        },
         'view.flipHorizontal': () => {
           const p = propsRef.current;
           if (p.hasOpenDocument && !p.isSpaceDown) p.toggleFlipHorizontal();
@@ -683,7 +810,11 @@ export const GlobalShortcutListener: React.FC<GlobalShortcutListenerProps> = Rea
           return true;
         }
 
-        if (e.repeat && NON_REPEATABLE_COMMANDS.has(matched.id)) {
+        if (
+          e.repeat &&
+          (NON_REPEATABLE_COMMANDS.has(matched.id) ||
+            matched.id.startsWith(DOCK_PANEL_COMMAND_PREFIX))
+        ) {
           return true;
         }
 

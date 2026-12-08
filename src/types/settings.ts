@@ -17,8 +17,15 @@ import {
   DEFAULT_APP_LANGUAGE,
   sanitizeAppLanguage,
 } from '../i18n';
+import {
+  DEFAULT_TOUCH_GESTURE_SETTINGS,
+  TouchGestureSettings,
+  TouchPalmRejectionMode,
+  sanitizeTouchGestureSettings,
+} from './touch';
 
 export type { AppLanguage };
+export * from './touch';
 
 export type { AppearanceConfig };
 export { DEFAULT_APPEARANCE_CONFIG };
@@ -100,7 +107,14 @@ export function getAccentContrastColor(hex: string): string {
   return luminance > 0.55 ? '#161616' : '#e5e5e5';
 }
 
-export type ShortcutCategory = 'Tools' | 'Sub Tools' | 'Menu' | 'Canvas View' | 'Layer' | 'Edit';
+export type ShortcutCategory =
+  | 'Tools'
+  | 'Sub Tools'
+  | 'Menu'
+  | 'Canvas View'
+  | 'Layer'
+  | 'Edit'
+  | 'Panels';
 
 export type ShortcutOverrides = Record<string, string>;
 
@@ -249,9 +263,10 @@ export interface AppSettings {
   quickShapeEnabled: boolean;
   maxHistorySteps: number;
 
-  // Shortcuts, Modifier Keys & Pen Pressure Calibration
+  // Shortcuts, Modifier Keys, Touch Gestures & Pen Pressure Calibration
   shortcuts: ShortcutOverrides;
   modifierKeys: ModifierKeySettings;
+  touchGestures: TouchGestureSettings;
   pressureCurve: PressureCurveSettings;
 
   // Performance, GPU, Memory & Scratch Disk
@@ -316,6 +331,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
 
   shortcuts: {},
   modifierKeys: { ...DEFAULT_MODIFIER_KEY_SETTINGS },
+  touchGestures: { ...DEFAULT_TOUCH_GESTURE_SETTINGS },
   pressureCurve: {
     ...DEFAULT_PRESSURE_CURVE_SETTINGS,
     points: DEFAULT_PRESSURE_CURVE_SETTINGS.points.map(([x, y]) => [x, y] as PressureCurvePoint),
@@ -458,10 +474,26 @@ function sanitizePressureCurve(raw: unknown): PressureCurveSettings {
 }
 
 const SETTINGS_KEY = 'ink_studio_app_settings';
+export const LEGACY_PALM_REJECTION_STORAGE_KEY = 'ink_studio_palm_rejection_mode_v1';
 export const NICKNAME_STORAGE_KEY = 'ink_studio_nickname';
 export const NICKNAME_CUSTOMIZED_STORAGE_KEY = 'ink_nickname_customized';
 
+function readLegacyPalmRejectionMode(): TouchPalmRejectionMode | null {
+  try {
+    if (typeof localStorage !== 'undefined' && typeof localStorage.getItem === 'function') {
+      const raw = localStorage.getItem(LEGACY_PALM_REJECTION_STORAGE_KEY);
+      if (raw === 'smart' || raw === 'pen-only' || raw === 'off') {
+        return raw;
+      }
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return null;
+}
+
 export function loadAppSettings(): AppSettings {
+  const legacyPalm = readLegacyPalmRejectionMode();
   try {
     if (typeof localStorage === 'undefined' || typeof localStorage.getItem !== 'function') {
       return {
@@ -469,6 +501,7 @@ export function loadAppSettings(): AppSettings {
         appearance: { ...DEFAULT_APPEARANCE_CONFIG },
         shortcuts: {},
         modifierKeys: { ...DEFAULT_MODIFIER_KEY_SETTINGS },
+        touchGestures: sanitizeTouchGestureSettings(undefined, legacyPalm),
         pressureCurve: {
           ...DEFAULT_PRESSURE_CURVE_SETTINGS,
           points: DEFAULT_PRESSURE_CURVE_SETTINGS.points.map(([x, y]) => [x, y] as PressureCurvePoint),
@@ -709,6 +742,7 @@ export function loadAppSettings(): AppSettings {
         skippedUpdateVersion: validSkippedUpdateVersion,
         shortcuts: sanitizeShortcuts(parsed.shortcuts),
         modifierKeys: sanitizeModifierKeys(parsed.modifierKeys),
+        touchGestures: sanitizeTouchGestureSettings(parsed.touchGestures, legacyPalm),
         pressureCurve: sanitizePressureCurve(parsed.pressureCurve),
       };
       }
@@ -720,6 +754,7 @@ export function loadAppSettings(): AppSettings {
         hasPromptedName: true,
         shortcuts: {},
         modifierKeys: { ...DEFAULT_MODIFIER_KEY_SETTINGS },
+        touchGestures: sanitizeTouchGestureSettings(undefined, legacyPalm),
         pressureCurve: {
           ...DEFAULT_PRESSURE_CURVE_SETTINGS,
           points: DEFAULT_PRESSURE_CURVE_SETTINGS.points.map(([x, y]) => [x, y] as PressureCurvePoint),
@@ -734,6 +769,7 @@ export function loadAppSettings(): AppSettings {
     appearance: { ...DEFAULT_APPEARANCE_CONFIG },
     shortcuts: {},
     modifierKeys: { ...DEFAULT_MODIFIER_KEY_SETTINGS },
+    touchGestures: sanitizeTouchGestureSettings(undefined, legacyPalm),
     pressureCurve: {
       ...DEFAULT_PRESSURE_CURVE_SETTINGS,
       points: DEFAULT_PRESSURE_CURVE_SETTINGS.points.map(([x, y]) => [x, y] as PressureCurvePoint),
@@ -820,5 +856,15 @@ export function reconcileAppearanceSettings(
 }
 
 export function saveAppSettings(settings: AppSettings): void {
-  safeLocalStorageSetItem(SETTINGS_KEY, JSON.stringify(settings), 'app settings');
+  const sanitizedTouch = sanitizeTouchGestureSettings(settings.touchGestures);
+  safeLocalStorageSetItem(
+    SETTINGS_KEY,
+    JSON.stringify({ ...settings, touchGestures: sanitizedTouch }),
+    'app settings'
+  );
+  safeLocalStorageSetItem(
+    LEGACY_PALM_REJECTION_STORAGE_KEY,
+    sanitizedTouch.palmRejection,
+    'palm rejection mode'
+  );
 }

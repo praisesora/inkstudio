@@ -1989,6 +1989,40 @@ export function toggleFloatingCollapsedInLayout(
   );
 }
 
+/** Toggles (or forces) whether a floating window stays visible in Focus Mode. */
+export function setFloatingShowInFocusModeInLayout(
+  layout: WorkspaceLayout,
+  floatingId: string,
+  forceValue?: boolean
+): WorkspaceLayout {
+  const existing = layout.floatingPanels ?? [];
+  const target = existing.find((f) => f.id === floatingId);
+  if (!target) return layout;
+  const nextValue = forceValue !== undefined ? forceValue : !target.showInFocusMode;
+  if (Boolean(target.showInFocusMode) === nextValue) return layout;
+  return withOptionalBottomDock(
+    {
+      leftDocks: layout.leftDocks,
+      rightDocks: layout.rightDocks,
+      floatingPanels: existing.map((f) => {
+        if (f.id !== floatingId) return f;
+        if (nextValue) return { ...f, showInFocusMode: true };
+        const { showInFocusMode: _omit, ...rest } = f;
+        return rest;
+      }),
+    },
+    layout.bottomDock
+  );
+}
+
+/** Whether a floating window is rendered right now, given the Focus Mode (palettes hidden) state. */
+export function isFloatingPanelShown(
+  panel: Pick<FloatingPanelState, 'showInFocusMode'>,
+  palettesHidden: boolean
+): boolean {
+  return !palettesHidden || Boolean(panel.showInFocusMode);
+}
+
 export function setFloatingActivePanelInLayout(
   layout: WorkspaceLayout,
   floatingId: string,
@@ -2308,6 +2342,7 @@ function sanitizeFloatingPanels(raw: unknown, seenPanels: Set<DockPanelId>): Flo
       collapsed: Boolean(rec.collapsed),
       zIndex,
       lastDock,
+      ...(rec.showInFocusMode === true ? { showInFocusMode: true } : {}),
     });
   }
   return normalizeFloatingZIndices(result);

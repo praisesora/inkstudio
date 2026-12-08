@@ -670,6 +670,134 @@ fn test_np_visual_preset_scenes() {
             save(&mut renderer, &doc, "D_all_presets.png");
         }
     }
+
+    // E. Pigment-blending stress scene: repeated self-overlap of a dark color (drift), white paint
+    //    dragged across a black | cream boundary (gray continuity), and a pure bristle blender
+    //    starting on a red | blue boundary (first-contact streak).
+    if want("E_") {
+        if let Some(mut renderer) = make_headless_renderer(800, 600, 800, 600) {
+            let mut doc = make_doc("np-vis-e", 800, 600);
+            let lid = doc.layers[0].meta.id.clone();
+            seed_pigment_stress_bands(&mut doc, &lid);
+            for (k, brush) in pigment_stress_brushes().iter().enumerate() {
+                for (pts, seed) in pigment_stress_strokes(k) {
+                    if brush.render_mode != crate::brush::BrushRenderMode::Stamp {
+                        paint_stroke(&mut renderer, &mut doc, &lid, brush, &pts, seed as u32);
+                    } else {
+                        paint_cmix_stroke(&mut renderer, &mut doc, &lid, brush, &pts, seed);
+                    }
+                }
+            }
+            save(&mut renderer, &doc, "E_pigment_stress.png");
+        }
+    }
+}
+
+/// Repainting a color over itself with a pigment-mixing brush must not shift it (the old fast
+/// 4-band mixer drifted every overlapping dab: navy scrubbed over navy went near-black).
+#[test]
+fn test_pigment_scrub_over_same_color_is_stable_dx12() {
+    let _dx12_guard = crate::lock_dx12_test();
+    let Some(mut renderer) = make_headless_renderer(800, 600, 800, 600) else {
+        return;
+    };
+    let mut doc = make_doc("pigment-scrub-stability", 800, 600);
+    let lid = doc.layers[0].meta.id.clone();
+    seed_pigment_stress_bands(&mut doc, &lid);
+    let brushes = pigment_stress_brushes();
+    for (pts, seed) in pigment_stress_strokes(0) {
+        paint_cmix_stroke(&mut renderer, &mut doc, &lid, &brushes[0], &pts, seed);
+    }
+    let (rgb, cov, _) = mean_region(&doc, &lid, 160, 100, 640, 122);
+    let navy = [13.0 / 255.0, 28.0 / 255.0, 69.0 / 255.0];
+    assert!(cov > 0.98, "scrubbed band must stay opaque (cov {cov:.3})");
+    for ch in 0..3 {
+        assert!(
+            (rgb[ch] - navy[ch]).abs() < 0.02,
+            "navy scrubbed over navy must stay navy: got {rgb:?}, expected {navy:?}"
+        );
+    }
+}
+
+/// Seeds the opaque bands used by the pigment-blending stress scene / regression test.
+fn seed_pigment_stress_bands(doc: &mut Document, layer_id: &str) {
+    let (w, h) = (800usize, 600usize);
+    let mut base = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let px: [u8; 4] = if (40..180).contains(&y) && (40..760).contains(&x) {
+                [13, 28, 69, 255] // dark navy
+            } else if (220..360).contains(&y) && (40..760).contains(&x) {
+                if x < 400 { [0, 0, 0, 255] } else { [250, 242, 226, 255] } // black | cream
+            } else if (400..560).contains(&y) && (40..760).contains(&x) {
+                if x < 400 { [214, 32, 28, 255] } else { [24, 64, 196, 255] } // red | blue
+            } else {
+                [0, 0, 0, 0]
+            };
+            base[(y * w + x) * 4..(y * w + x) * 4 + 4].copy_from_slice(&px);
+        }
+    }
+    doc.layer_mut(layer_id)
+        .unwrap()
+        .grid
+        .write_rgba8_rect(&base, crate::tiles::RectI32::new(0, 0, w as u32, h as u32), 128, None)
+        .expect("seed pigment stress bands");
+}
+
+/// `[navy wet scrubber (color-mix stamp), white wet brush (color-mix stamp), oil bristle blender]`
+fn pigment_stress_brushes() -> [NativeBrushConfig; 3] {
+    let cmix = |fg: [f32; 3], amount: f32, key: &str| -> NativeBrushConfig {
+        serde_json::from_value(json!({
+            "size": 60.0,
+            "minSizeFactor": 0.5,
+            "flow": 0.9,
+            "opacity": 1.0,
+            "hardness": 0.5,
+            "spacing": 0.06,
+            "usePressure": true,
+            "colorMixing": true,
+            "perceptualMixing": true,
+            "mixingMode": "blend",
+            "amountOfPaint": amount,
+            "densityOfPaint": 0.9,
+            "colorStretch": 0.6,
+            "presetKey": key,
+            "fgColor": fg,
+        }))
+        .expect("deserialize color-mix stress brush")
+    };
+    [
+        cmix([13.0 / 255.0, 28.0 / 255.0, 69.0 / 255.0], 0.7, "stress-navy-scrub"),
+        cmix([1.0, 1.0, 1.0], 0.55, "stress-white-wet"),
+        natural_preset("oil-bristle-blender", [1.0, 1.0, 1.0]),
+    ]
+}
+
+/// Strokes for brush `k` of [`pigment_stress_brushes`].
+fn pigment_stress_strokes(k: usize) -> Vec<(Vec<StrokePoint>, u64)> {
+    match k {
+        // 10 back-and-forth scrubs of navy over the navy band
+        0 => (0..10)
+            .map(|i| {
+                let fwd = i % 2 == 0;
+                let pts = tablet_stroke(
+                    move |t| {
+                        let t = if fwd { t } else { 1.0 - t };
+                        (100.0 + t * 600.0, 110.0 + ((i as f64) - 4.5) * 3.0)
+                    },
+                    3.0,
+                    0.9,
+                    0.9,
+                    60.0,
+                );
+                (pts, 600 + i as u64)
+            })
+            .collect(),
+        // White wet paint dragged across the black | cream seam
+        1 => vec![(tablet_stroke(|t| (80.0 + t * 640.0, 290.0), 3.0, 0.9, 0.9, 60.0), 700)],
+        // Pure blender starting right on the red | blue seam
+        _ => vec![(tablet_stroke(|t| (390.0 + t * 300.0, 480.0), 3.0, 0.9, 0.85, 52.0), 800)],
+    }
 }
 
 #[test]

@@ -14,6 +14,7 @@ import {
   RetouchSettings,
   PenToolSettings,
   Point2D,
+  resolveLiquifyTarget,
 } from '../types/editor';
 import { DEFAULT_SHAPE_SETTINGS } from '../utils/shapeEngine';
 import {
@@ -188,6 +189,7 @@ function loadInitialLiquifySettings(): LiquifySettings {
     hardness: 50,
     usePressure: true,
     multiLayer: false,
+    target: 'current',
   };
   try {
     if (typeof localStorage !== 'undefined') {
@@ -195,7 +197,10 @@ function loadInitialLiquifySettings(): LiquifySettings {
       if (saved) {
         const parsed = JSON.parse(saved);
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          return { ...defaults, ...(parsed as Partial<LiquifySettings>) };
+          const merged = { ...defaults, ...(parsed as Partial<LiquifySettings>) };
+          // Migrate the legacy Multi-layer checkbox into the explicit target selector.
+          const target = resolveLiquifyTarget(parsed as Partial<LiquifySettings>);
+          return { ...merged, target, multiLayer: target === 'visible' };
         }
       }
     }
@@ -920,6 +925,11 @@ export const toolStoreActions = {
   updateLiquifySettings(patch: Partial<LiquifySettings>): void {
     useToolStore.setState((prev) => {
       const next = { ...prev.liquifySettings, ...patch };
+      if (patch.target !== undefined) {
+        next.multiLayer = patch.target === 'visible';
+      } else if (patch.multiLayer !== undefined) {
+        next.target = patch.multiLayer ? 'visible' : 'current';
+      }
       safeLocalStorageSetItem('ink_studio_liquify_settings', JSON.stringify(next), 'liquify settings');
       return { liquifySettings: next };
     });

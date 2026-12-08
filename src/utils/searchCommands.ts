@@ -178,6 +178,7 @@ const MENU_ITEM_TO_SHORTCUT_ID: Record<string, string> = {
   'anim-new-cel': 'anim.addCel',
   'window-toggle-palettes': 'view.togglePalettes',
   'window-toggle-quick-brushes': 'view.toggleQuickBrushPanel',
+  'edit-touch-settings': 'app.touchSettings',
 };
 
 // Menu item IDs skipped when flattening menuSections to prevent duplicates

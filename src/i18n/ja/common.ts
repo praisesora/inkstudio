@@ -281,4 +281,40 @@ export const JA_COMMON: TranslationDictionary = {
     'キャンバステクスチャ: {name} ({strength}%) — クリックして変更',
   'Canvas Texture: None — Click to apply a canvas or paper texture':
     'キャンバステクスチャ: なし — クリックして紙質・キャンバス質感を設定',
+
+  // Selection / clipboard toasts
+  'Select a raster layer to copy': 'コピーするラスターレイヤーを選択してください',
+  'Selection is empty': '選択範囲が空です',
+  'Copied selection to clipboard': '選択範囲をクリップボードにコピーしました',
+  'Cut selection to clipboard': '選択範囲をクリップボードに切り取りました',
+  'Moved selection to new layer': '選択範囲を新規レイヤーに移動しました',
+  'Copied selection to new layer': '選択範囲を新規レイヤーにコピーしました',
+  'Select a layer to transform': '変形するレイヤーを選択してください',
+  'Nothing to transform on selected layer': '選択中のレイヤーに変形できる内容がありません',
+
+  // Layers
+  'Delete Layers': 'レイヤーを削除',
+  'Cannot merge a protected folder': '保護されたフォルダーは結合できません',
+  'Blend Mode (Click for live preview · Scroll wheel to cycle)':
+    '合成モード（クリックでライブプレビュー · ホイールで切り替え）',
+  'Hide Layer (Drag across rail to batch toggle · Alt+Click to Solo)':
+    'レイヤーを非表示（列をドラッグで一括切り替え · Alt+クリックで単独表示）',
+  'Show Layer (Drag across rail to batch toggle · Alt+Click to Solo)':
+    'レイヤーを表示（列をドラッグで一括切り替え · Alt+クリックで単独表示）',
+
+  // Eyedropper tool options
+  'Source': '参照先',
+  'All Layers': 'すべてのレイヤー',
+  'Area': '範囲',
+  'Point 1×1': '1点 1×1',
+  'Hold Alt with any brush for quick eyedropper':
+    'ブラシ使用中にAltを押すと一時的にスポイトになります',
+
+  // Canvas viewport HUD
+  'Canvas is off-screen': 'キャンバスが画面外にあります',
+  'Fit to Screen': '画面に合わせる',
+
+  // Documents / recovery
+  'Restored "{name}"': '「{name}」を復元しました',
+  'Saving .ink project...': '.ink プロジェクトを保存中...',
 };

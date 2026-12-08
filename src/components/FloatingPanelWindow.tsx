@@ -10,7 +10,13 @@ import {
   ArrowDownToLine,
   ChevronDown,
   ChevronUp,
+  Check,
+  Keyboard,
 } from 'lucide-react';
+import {
+  openDockPanelShortcutRecorder,
+  useDockPanelShortcutLabel,
+} from './DockPanelShortcutRecorder';
 import {
   DOCK_PANEL_META,
   DockPanelId,
@@ -72,13 +78,14 @@ export const FloatingPanelWindow: React.FC<FloatingPanelWindowProps> = React.mem
     const activeMeta = activePanelId ? DOCK_PANEL_META[activePanelId] : undefined;
     const isMultiTab = safePanelIds.length > 1;
     const isNarrow = panel.width < 150;
+    const panelShortcutLabel = useDockPanelShortcutLabel(activePanelId);
 
     const computeMenuPosition = useCallback(() => {
       const btn = menuBtnRef.current;
       if (!btn || typeof window === 'undefined') return null;
       const rect = btn.getBoundingClientRect();
       const menuWidth = 184;
-      const estMenuHeight = 164;
+      const estMenuHeight = 230;
       const pad = 8;
 
       let left = rect.left;
@@ -624,6 +631,52 @@ export const FloatingPanelWindow: React.FC<FloatingPanelWindowProps> = React.mem
                 )}
                 <span>{panel.collapsed ? t('Expand Panel') : t('Collapse Panel')}</span>
               </button>
+
+              <div className="my-0.5 border-t border-ui-subtle" />
+
+              <button
+                type="button"
+                role="menuitemcheckbox"
+                aria-checked={Boolean(panel.showInFocusMode)}
+                data-testid={`floating-show-in-focus-${activePanelId}`}
+                title={t('Keep this window on screen while Focus Mode hides the other palettes')}
+                onClick={() => {
+                  workspaceStoreActions.setFloatingShowInFocusMode(panel.id);
+                  setMenuOpen(false);
+                }}
+                className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm hover:bg-ui-control-hover cursor-pointer text-left"
+              >
+                <span
+                  className={`w-3 h-3 rounded-[3px] border flex items-center justify-center shrink-0 ${
+                    panel.showInFocusMode
+                      ? 'bg-ui-accent border-ui-accent text-ui-accent-contrast'
+                      : 'border-ui-default'
+                  }`}
+                >
+                  {panel.showInFocusMode && <Check className="w-2.5 h-2.5" strokeWidth={3} />}
+                </span>
+                <span>{t('Show in Focus Mode')}</span>
+              </button>
+
+              {activePanelId && (
+                <button
+                  type="button"
+                  data-testid={`floating-assign-shortcut-${activePanelId}`}
+                  onClick={() => {
+                    setMenuOpen(false);
+                    openDockPanelShortcutRecorder(activePanelId);
+                  }}
+                  className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm hover:bg-ui-control-hover cursor-pointer text-left"
+                >
+                  <Keyboard className="w-3 h-3 text-ui-muted" />
+                  <span className="flex-1 truncate">{t('Assign Shortcut...')}</span>
+                  {panelShortcutLabel && (
+                    <span className="text-[9.5px] font-ui-mono text-ui-muted shrink-0">
+                      {panelShortcutLabel}
+                    </span>
+                  )}
+                </button>
+              )}
 
               <div className="my-0.5 border-t border-ui-subtle" />
 

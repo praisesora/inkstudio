@@ -509,6 +509,113 @@ pub fn select_magic_wand(
     Ok(sel.snapshot_meta())
 }
 
+/// "Select Layer Pixels" (Clip Studio Paint `Selection from layer` / Ctrl+Click thumbnail):
+/// builds a selection whose per-pixel strength equals the layer's alpha (including its
+/// enabled layer mask), combined with the existing selection using `mode`.
+pub fn select_layer_alpha(
+    doc: &mut Document,
+    layer_id: &str,
+    mode: SelectionCombineMode,
+    scratch: Option<&dyn ScratchBackend>,
+) -> Result<SelectionMetaSnapshot, String> {
+    let w = doc.dimensions.width as usize;
+    let h = doc.dimensions.height as usize;
+    let keep_current = |doc: &Document| {
+        doc.selection
+            .as_ref()
+            .map(|s| s.snapshot_meta())
+            .unwrap_or_else(SelectionMetaSnapshot::empty)
+    };
+    if w == 0 || h == 0 {
+        return Ok(keep_current(doc));
+    }
+    let layer_has_tiles = {
+        let layer = doc
+            .layer(layer_id)
+            .ok_or_else(|| format!("Layer not found: {layer_id}"))?;
+        if !layer.meta.layer_type.has_tiles() {
+            return Ok(keep_current(doc));
+        }
+        !layer.grid.tiles.is_empty()
+    };
+
+    // Commit any active floating selection first so lifted pixels are never silently dropped
+    // or left orphaned on top of the updated selection mask.
+    if doc
+        .selection
+        .as_ref()
+        .is_some_and(|s| s.floating.is_some())
+    {
+        let _ = commit_floating_selection(doc, scratch)?;
+    }
+
+    let layer = doc
+        .layer(layer_id)
+        .ok_or_else(|| format!("Layer not found: {layer_id}"))?;
+    if !layer_has_tiles && layer.grid.tiles.is_empty() {
+        if mode == SelectionCombineMode::Replace || mode == SelectionCombineMode::Intersect {
+            doc.selection = None;
+            return Ok(SelectionMetaSnapshot::empty());
+        }
+        return Ok(keep_current(doc));
+    }
+
+    let full = RectI32::new(0, 0, w as u32, h as u32);
+    let rgba = layer.grid.read_rgba8_rect(full, false, scratch)?;
+    let mut mask: Vec<u8> = rgba.as_chunks::<4>().0.iter().map(|px| px[3]).collect();
+    if layer.grid.has_mask && layer.meta.mask_enabled.unwrap_or(true) {
+        let layer_mask = layer.grid.read_mask8_rect(full, scratch)?;
+        for (a, &m) in mask.iter_mut().zip(layer_mask.iter()) {
+            *a = ((u32::from(*a) * u32::from(m) + 127) / 255) as u8;
+        }
+    }
+
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+    let mut any = false;
+    for y in 0..h {
+        let row = &mask[y * w..(y + 1) * w];
+        if let Some(first) = row.iter().position(|&a| a > 0) {
+            let last = row.iter().rposition(|&a| a > 0).unwrap_or(first);
+            any = true;
+            min_x = min_x.min(first);
+            max_x = max_x.max(last);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+        }
+    }
+
+    if !any {
+        if mode == SelectionCombineMode::Replace || mode == SelectionCombineMode::Intersect {
+            doc.selection = None;
+            return Ok(SelectionMetaSnapshot::empty());
+        }
+        return Ok(keep_current(doc));
+    }
+
+    let sub_w = max_x - min_x + 1;
+    let sub_h = max_y - min_y + 1;
+    let mut tight = vec![0u8; sub_w * sub_h];
+    for ry in 0..sub_h {
+        let src_off = (min_y + ry) * w + min_x;
+        tight[ry * sub_w..(ry + 1) * sub_w].copy_from_slice(&mask[src_off..src_off + sub_w]);
+    }
+    let rect = RectI32::new(min_x as i32, min_y as i32, sub_w as u32, sub_h as u32);
+    let sel = doc
+        .selection
+        .get_or_insert_with(|| SparseSelectionMask::new_empty(w as u32, h as u32));
+    sel.doc_width = w as u32;
+    sel.doc_height = h as u32;
+    sel.combine_rect(rect, &tight, mode);
+    if sel.is_empty() {
+        doc.selection = None;
+        return Ok(SelectionMetaSnapshot::empty());
+    }
+    Ok(sel.snapshot_meta())
+}
+
 /// Clears pixels inside the active selection on `layer_id` with CoW Undo.
 pub fn clear_selection_pixels(
     doc: &mut Document,

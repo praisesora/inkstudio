@@ -511,7 +511,7 @@ pub struct NativeInputSample {
     pub buttons: u16,
     /// Phase: 0=hover, 1=down, 2=move/drag, 3=up, 4=leave.
     pub phase: u8,
-    /// Backend: 1=wintab, 2=windows-ink, 3=mouse.
+    /// Backend: 1=wintab, 2=windows-ink, 3=mouse, 4=touch.
     pub backend: u8,
 }
 
@@ -711,6 +711,10 @@ pub enum EngineCommand {
     /// Requests a lightweight non-reconfiguring repaint of the current swapchain (e.g. on
     /// window reactivation) without calling `ResizeBuffers`.
     RequestRepaint,
+    /// Commits any active native stroke, ends any active camera navigation gesture, clears
+    /// stale stashed input events, and hides the live brush cursor (e.g. on host window
+    /// deactivation / focus loss so returning to the app never resumes a wedged pen/nav state).
+    ResetActiveInteractions,
     // --- Phase 6: GPU Liquify, 5-Mode Transform/Warp, Live Tool/Filter Previews & Collab Drafts ---
     LiquifyBegin {
         multi_layer: bool,

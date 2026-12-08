@@ -308,6 +308,8 @@ pub struct GpuRenderer {
     adapter: wgpu::Adapter,
     device: wgpu::Device,
     device_error_flag: Arc<AtomicBool>,
+    /// Profiling: CPU nanoseconds spent encoding the last document frame's compositor passes.
+    pub last_composite_encode_ns: u64,
     validation_error_count: Arc<AtomicU64>,
     validation_error_baseline: u64,
     queue: wgpu::Queue,
@@ -555,6 +557,7 @@ impl GpuRenderer {
             adapter: env.adapter.clone(),
             device,
             device_error_flag: Arc::clone(&env.device_error_flag),
+            last_composite_encode_ns: 0,
             validation_error_count: Arc::clone(&env.validation_error_count),
             validation_error_baseline,
             queue,
@@ -1288,6 +1291,7 @@ impl GpuRenderer {
             adapter,
             device,
             device_error_flag,
+            last_composite_encode_ns: 0,
             validation_error_count,
             validation_error_baseline: 0,
             queue,
@@ -4052,6 +4056,7 @@ impl GpuRenderer {
             },
         };
 
+        let t_encode = std::time::Instant::now();
         self.compositor.encode_viewport_frame_with_overlays(
             &self.device,
             &self.queue,
@@ -4072,6 +4077,7 @@ impl GpuRenderer {
             in_stack_overlays,
             target_view,
         );
+        self.last_composite_encode_ns = t_encode.elapsed().as_nanos().min(u64::MAX as u128) as u64;
 
         // Phase 6: Floating selection pixels + animated display-resolution GPU Marching Ants
         if self.selection_overlay.is_active() {

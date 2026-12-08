@@ -33,6 +33,13 @@ pub const REFL_SPAN: f32 = 0.999 - REFL_FLOOR;
 pub const INV_REFL_SPAN: f32 = 1.0 / REFL_SPAN;
 pub const MIN_BAND_REFLECTANCE: f32 = REFL_FLOOR;
 pub const MAX_BAND_REFLECTANCE: f32 = 0.9995;
+/// Bulk-scattering floor of the two-constant KM model. `0.04` made near-black pigments almost
+/// inert (Black + White at 50% read as a light 78% gray, Black + Yellow stayed yellow), which is
+/// why neutral pairs used to be routed through a separate sRGB lerp — and that hand-off made
+/// mixing jump discontinuously between "gray" and "barely tinted" colors. `0.12` gives black a
+/// realistic tinting strength (Black + White ~ mid gray, Black + Yellow -> olive) so one
+/// continuous model covers every pair. Must match `SCATTER_BASE` in `src/utils/pigmentMath.ts`.
+pub const SCATTER_FLOOR: f32 = 0.12;
 
 /// Non-negative 8-band visible spectrum sensor weights (410..680 nm, each channel sums to 1.0).
 pub const W_R: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.34, 0.48, 0.18];
@@ -135,7 +142,7 @@ fn estimate_pigment_scattering(lr: f32, lg: f32, lb: f32) -> f32 {
     let max_c = lr.max(lg).max(lb).clamp(0.0, 1.0);
     // Two-constant Kubelka-Munk bulk scattering: carbon black has very low scattering,
     // chromatic pigments scatter proportionally to peak reflectance & luminance, and TiO2 white reaches 1.0.
-    0.04 + 0.12 * lum.sqrt() + 0.66 * max_c.cbrt() + 0.18 * min_c.sqrt()
+    SCATTER_FLOOR + 0.12 * lum.sqrt() + 0.66 * max_c.cbrt() + 0.18 * min_c.sqrt()
 }
 
 #[inline]
@@ -154,6 +161,17 @@ fn internal_to_measured(ri: f32) -> f32 {
     let r = ((ri - REFL_FLOOR) * INV_REFL_SPAN).clamp(0.0, 1.0);
     let x = (SAUNDERSON_ONE_MINUS_K2 * r) / (1.0 - SAUNDERSON_K2 * r).max(1e-5);
     SAUNDERSON_K1 + (1.0 - SAUNDERSON_K1) * x
+}
+
+/// Inverse Kubelka-Munk: reflectance of an opaque layer with absorption/scattering ratio `ks`.
+///
+/// `R = 1 + K/S - sqrt((K/S)^2 + 2 K/S)` loses almost every significant digit to cancellation
+/// for dark pigments in `f32` (K/S ~ 1000 for black -> ~25% error, visible as banding/speckle in
+/// deep shadows). The algebraically identical `1 / (1 + K/S + sqrt(...))` is exact.
+#[inline]
+pub fn km_reflectance(ks: f32) -> f32 {
+    let k = ks.max(0.0);
+    1.0 / (1.0 + k + (k * k + 2.0 * k).sqrt())
 }
 
 /// Encodes an sRGB `[0..=1]` color into the 12-float spectral two-constant Kubelka-Munk state:
@@ -220,7 +238,7 @@ pub fn spectral_state_to_srgb(state: &[f32; SPECTRAL_STATE_SIZE]) -> [f32; 3] {
     for i in 0..SPECTRAL_BANDS {
         let u = (state[i] * inv_s).max(0.0);
         let ks = u * u * u;
-        let rm = internal_to_measured(1.0 + ks - (ks * ks + 2.0 * ks).sqrt());
+        let rm = internal_to_measured(km_reflectance(ks));
         mr += rm * W_R[i];
         mg += rm * W_G[i];
         mb += rm * W_B[i];
@@ -253,10 +271,9 @@ pub fn mix_pigments_srgb(c1: [f32; 3], c2: [f32; 3], t: f32, strength: f32) -> [
         return lin;
     }
 
-    let ch1 = c1[0].max(c1[1]).max(c1[2]) - c1[0].min(c1[1]).min(c1[2]);
-    let ch2 = c2[0].max(c2[1]).max(c2[2]) - c2[0].min(c2[1]).min(c2[2]);
-    let max_ch = ch1.max(ch2);
-    if max_ch <= 0.004 {
+    // Identical colors: skip the spectral round trip (exact self-mix invariance)
+    let d = [c2[0] - c1[0], c2[1] - c1[1], c2[2] - c1[2]];
+    if d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < 1e-7 {
         return lin;
     }
 
@@ -269,18 +286,14 @@ pub fn mix_pigments_srgb(c1: [f32; 3], c2: [f32; 3], t: f32, strength: f32) -> [
     }
     let km_srgb = spectral_state_to_srgb(&mixed);
 
-    let mut eff_s = s;
-    if max_ch < 0.032 {
-        let r = ((max_ch - 0.004) / 0.028).clamp(0.0, 1.0);
-        eff_s *= r * r * (3.0 - 2.0 * r);
-    }
-    if eff_s >= 0.995 {
+    // One continuous model for every pair (no separate gray/sRGB path, see `SCATTER_FLOOR`)
+    if s >= 0.995 {
         return km_srgb;
     }
     [
-        (lin[0] + (km_srgb[0] - lin[0]) * eff_s).clamp(0.0, 1.0),
-        (lin[1] + (km_srgb[1] - lin[1]) * eff_s).clamp(0.0, 1.0),
-        (lin[2] + (km_srgb[2] - lin[2]) * eff_s).clamp(0.0, 1.0),
+        (lin[0] + (km_srgb[0] - lin[0]) * s).clamp(0.0, 1.0),
+        (lin[1] + (km_srgb[1] - lin[1]) * s).clamp(0.0, 1.0),
+        (lin[2] + (km_srgb[2] - lin[2]) * s).clamp(0.0, 1.0),
     ]
 }
 
@@ -431,6 +444,13 @@ fn km_band_refl(ir: vec3<f32>, i: u32) -> f32 {
     }
 }
 
+// Inverse KM in cancellation-free form (`1 + k - sqrt(k^2 + 2k)` loses ~25% precision for
+// near-black pigments in f32, which showed up as banding & speckle in dark mixes).
+fn km_reflectance(ks: f32) -> f32 {
+    let k = max(ks, 0.0);
+    return 1.0 / (1.0 + k + sqrt(k * k + 2.0 * k));
+}
+
 fn km_mix_band_val(r1: f32, r2: f32, w1: f32, w2: f32) -> f32 {
     let c1 = clamp(r1, 0.0004, 0.9995);
     let c2 = clamp(r2, 0.0004, 0.9995);
@@ -442,7 +462,7 @@ fn km_mix_band_val(r1: f32, r2: f32, w1: f32, w2: f32) -> f32 {
     let u2 = cbrt_pos(ks2);
     let um = max(0.0, u1 * w1 + u2 * w2);
     let ks = um * um * um;
-    return km_internal_to_measured(1.0 + ks - sqrt(ks * ks + 2.0 * ks));
+    return km_internal_to_measured(km_reflectance(ks));
 }
 
 fn mix_pigments_srgb(c1: vec3<f32>, c2: vec3<f32>, t: f32, strength: f32) -> vec3<f32> {
@@ -452,10 +472,9 @@ fn mix_pigments_srgb(c1: vec3<f32>, c2: vec3<f32>, t: f32, strength: f32) -> vec
     if (s <= 0.005 || ct <= 0.0001 || ct >= 0.9999) {
         return lin;
     }
-    let ch1 = max(max(c1.r, c1.g), c1.b) - min(min(c1.r, c1.g), c1.b);
-    let ch2 = max(max(c2.r, c2.g), c2.b) - min(min(c2.r, c2.g), c2.b);
-    let max_ch = max(ch1, ch2);
-    if (max_ch <= 0.004) {
+    // Identical colors (constant while a brush repaints its own wet paint): exact identity
+    let dc = c2 - c1;
+    if (dot(dc, dc) < 1e-7) {
         return lin;
     }
 
@@ -470,8 +489,8 @@ fn mix_pigments_srgb(c1: vec3<f32>, c2: vec3<f32>, t: f32, strength: f32) -> vec
     let min2 = min(min(l2.r, l2.g), l2.b);
     let max1 = clamp(max(max(l1.r, l1.g), l1.b), 0.0, 1.0);
     let max2 = clamp(max(max(l2.r, l2.g), l2.b), 0.0, 1.0);
-    let sc1 = 0.04 + 0.12 * sqrt(clamp(lum1, 0.0, 1.0)) + 0.66 * cbrt_pos(max1) + 0.18 * sqrt(clamp(min1, 0.0, 1.0));
-    let sc2 = 0.04 + 0.12 * sqrt(clamp(lum2, 0.0, 1.0)) + 0.66 * cbrt_pos(max2) + 0.18 * sqrt(clamp(min2, 0.0, 1.0));
+    let sc1 = 0.12 + 0.12 * sqrt(clamp(lum1, 0.0, 1.0)) + 0.66 * cbrt_pos(max1) + 0.18 * sqrt(clamp(min1, 0.0, 1.0));
+    let sc2 = 0.12 + 0.12 * sqrt(clamp(lum2, 0.0, 1.0)) + 0.66 * cbrt_pos(max2) + 0.18 * sqrt(clamp(min2, 0.0, 1.0));
     let inv_t = 1.0 - ct;
     let w1 = (inv_t * sc1) / max(0.000001, inv_t * sc1 + ct * sc2);
     let w2 = 1.0 - w1;
@@ -494,8 +513,7 @@ fn mix_pigments_srgb(c1: vec3<f32>, c2: vec3<f32>, t: f32, strength: f32) -> vec
     let res1 = l1 - b1;
     let res2 = l2 - b2;
     let pig = lin_to_srgb(clamp(m_base + res1 * inv_t + res2 * ct, vec3<f32>(0.0), vec3<f32>(1.0)));
-    let eff_s = s * smoothstep(0.004, 0.032, max_ch);
-    return mix(lin, pig, eff_s);
+    return mix(lin, pig, s);
 }
 
 fn composite_pigment_over(dst_rgba: vec4<f32>, src_rgba: vec4<f32>, strength: f32) -> vec4<f32> {
@@ -510,80 +528,15 @@ fn composite_pigment_over(dst_rgba: vec4<f32>, src_rgba: vec4<f32>, strength: f3
     return vec4<f32>(mixed, out_a);
 }
 
-/// Fast vectorized 4-band Kubelka-Munk subtractive pigment blend (ZERO `pow()` calls per pixel!).
-/// Uses hardware `sqrt`/`inverseSqrt` with a 4th blue-green spectral overlap band + exact residual
-/// cancellation, preserving vivid Blue+Yellow -> Green, luminous Dark Blue+White -> Cerulean,
-/// self-mix invariance, and strict Black+White achromatic neutrality at ~10x the throughput of
-/// full 8-band `mix_pigments_srgb` in per-pixel stamp deposition loops.
-fn srgb_to_lin_fast(c: vec3<f32>) -> vec3<f32> {
-    let v = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
-    return v * (v * (v * 0.305306011 + 0.682171111) + 0.012522878);
-}
-
-fn lin_to_srgb_fast(x: vec3<f32>) -> vec3<f32> {
-    let c = clamp(x, vec3<f32>(0.0), vec3<f32>(1.0));
-    let s1 = sqrt(c);
-    let s2 = sqrt(s1);
-    let s3 = sqrt(s2);
-    return clamp(0.585122381 * s1 + 0.783140355 * s2 - 0.368262736 * s3, vec3<f32>(0.0), vec3<f32>(1.0));
-}
-
+/// Per-dab pigment blend used by the color-mixing stamp engine.
+///
+/// This used to be a separate 4-band approximation with polynomial sRGB transfer curves that did
+/// not invert each other: every dab that re-covered its own wet paint shifted the color (channels
+/// below ~0.25 collapsed to black after a few dozen overlapping dabs, highlights sank), and it
+/// mixed differently from the bristle engine & the UI preview. It now runs the exact 8-band model,
+/// whose self-mix is an identity, so scrubbing over the same color is perfectly stable.
 fn mix_pigments_fast_srgb(c1: vec3<f32>, c2: vec3<f32>, t: f32, strength: f32) -> vec3<f32> {
-    let ct = clamp(t, 0.0, 1.0);
-    let lin = mix(c1, c2, ct);
-    let s = clamp(strength, 0.0, 1.0);
-    if (s <= 0.005 || ct <= 0.0001 || ct >= 0.9999) {
-        return lin;
-    }
-    let ch1 = max(max(c1.r, c1.g), c1.b) - min(min(c1.r, c1.g), c1.b);
-    let ch2 = max(max(c2.r, c2.g), c2.b) - min(min(c2.r, c2.g), c2.b);
-    let max_ch = max(ch1, ch2);
-    if (max_ch <= 0.004) {
-        return lin;
-    }
-
-    let l1 = srgb_to_lin_fast(c1);
-    let l2 = srgb_to_lin_fast(c2);
-    let r1 = clamp(l1, vec3<f32>(0.003), vec3<f32>(0.999));
-    let r2 = clamp(l2, vec3<f32>(0.003), vec3<f32>(0.999));
-
-    // 4th spectral band models blue-green reflectance overlap (matching 8-band KM's B_B[3]/B_Y[3])
-    let bg1 = clamp(r1.g * 0.62 + r1.b * 0.38, 0.003, 0.999);
-    let bg2 = clamp(r2.g * 0.62 + r2.b * 0.38, 0.003, 0.999);
-    let v1 = vec4<f32>(r1, bg1);
-    let v2 = vec4<f32>(r2, bg2);
-
-    // Two-constant bulk scattering estimate (sqrt only, zero cbrt/pow)
-    let lum1 = dot(l1, vec3<f32>(0.2126, 0.7152, 0.0722));
-    let lum2 = dot(l2, vec3<f32>(0.2126, 0.7152, 0.0722));
-    let min1 = min(min(l1.r, l1.g), l1.b);
-    let min2 = min(min(l2.r, l2.g), l2.b);
-    let max1 = max(max(l1.r, l1.g), l1.b);
-    let max2 = max(max(l2.r, l2.g), l2.b);
-    let sc1 = 0.04 + 0.14 * sqrt(max(lum1, 0.0)) + 0.64 * sqrt(max(max1, 0.0)) + 0.18 * sqrt(max(min1, 0.0));
-    let sc2 = 0.04 + 0.14 * sqrt(max(lum2, 0.0)) + 0.64 * sqrt(max(max2, 0.0)) + 0.18 * sqrt(max(min2, 0.0));
-    let inv_t = 1.0 - ct;
-    let w1 = (inv_t * sc1) / max(1e-6, inv_t * sc1 + ct * sc2);
-    let w2 = 1.0 - w1;
-
-    // Vectorized 4-band Kubelka-Munk via sqrt(K/S) = (1 - R) / sqrt(2R)
-    let u1 = (vec4<f32>(1.0) - v1) * inverseSqrt(2.0 * v1);
-    let u2 = (vec4<f32>(1.0) - v2) * inverseSqrt(2.0 * v2);
-    let um = max(vec4<f32>(0.0), u1 * w1 + u2 * w2);
-    let ks = um * um;
-    let vm = vec4<f32>(1.0) + ks - sqrt(ks * ks + 2.0 * ks);
-
-    // Exact residual reconstruction on green so self-mix is identity and neutral grays stay neutral
-    let res_g1 = r1.g - (r1.g * 0.72 + bg1 * 0.28);
-    let res_g2 = r2.g - (r2.g * 0.72 + bg2 * 0.28);
-    let out_lin = vec3<f32>(
-        vm.x + (l1.r - r1.r) * inv_t + (l2.r - r2.r) * ct,
-        vm.y * 0.72 + vm.w * 0.28 + res_g1 * inv_t + res_g2 * ct + (l1.g - r1.g) * inv_t + (l2.g - r2.g) * ct,
-        vm.z + (l1.b - r1.b) * inv_t + (l2.b - r2.b) * ct,
-    );
-    let pig = lin_to_srgb_fast(out_lin);
-    let eff_s = s * smoothstep(0.004, 0.032, max_ch);
-    return mix(lin, pig, eff_s);
+    return mix_pigments_srgb(c1, c2, t, strength);
 }
 
 fn composite_pigment_over_fast(dst_rgba: vec4<f32>, src_rgba: vec4<f32>, strength: f32) -> vec4<f32> {

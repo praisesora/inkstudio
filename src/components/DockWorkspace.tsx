@@ -31,6 +31,7 @@ import {
   Play,
   PinOff,
   Minus,
+  Keyboard,
 } from 'lucide-react';
 import { CanvasColorMode, CspBrush } from '../types/editor';
 import { ThemePreset } from '../types/settings';
@@ -45,7 +46,11 @@ import {
   DockSplitCell,
   WorkspaceLayout,
 } from '../types/workspace';
-import { getGroupCells, resolveAdaptiveTabDensity } from '../utils/workspacePresets';
+import {
+  getGroupCells,
+  isFloatingPanelShown,
+  resolveAdaptiveTabDensity,
+} from '../utils/workspacePresets';
 import {
   acquireWorkspaceInteractionLock,
   ensureGlobalChromeScrollbarGuard,
@@ -85,6 +90,11 @@ import { AutoActionPanel, AutoActionPanelProps } from './AutoActionPanel';
 import { WorkspaceCommandHandlers } from './CommandBar';
 import { FloatingPanelWindow, FLOATING_HEADER_HEIGHT } from './FloatingPanelWindow';
 import { FocusModeOverlay } from './focus';
+import {
+  DockPanelShortcutRecorderHost,
+  openDockPanelShortcutRecorder,
+  useDockPanelShortcutLabel,
+} from './DockPanelShortcutRecorder';
 import { isImeComposing, t as translate, td as translateData, useI18n } from '../i18n';
 
 const LazyStudio3DPanel = React.lazy(() =>
@@ -358,7 +368,7 @@ const DockCellPanel: React.FC<DockCellPanelProps> = React.memo(({
     (rawLeft: number, rawTop: number, anchorTop?: number) => {
       if (typeof window === 'undefined') return { top: rawTop, left: rawLeft };
       const menuWidth = 196;
-      const estMenuHeight = 250;
+      const estMenuHeight = 276;
       const pad = 8;
 
       let left = rawLeft;
@@ -429,6 +439,7 @@ const DockCellPanel: React.FC<DockCellPanelProps> = React.memo(({
     ? cell.activePanelId
     : safePanelIds[0];
   const activePanelIdx = Math.max(0, safePanelIds.indexOf(activePanelId));
+  const panelShortcutLabel = useDockPanelShortcutLabel(activePanelId);
 
   // Measure the real tab strip width so multi-tab headers smoothly collapse inactive labels
   // to crisp icons instead of squishing or clipping tab names mid-word.
@@ -908,6 +919,24 @@ const DockCellPanel: React.FC<DockCellPanelProps> = React.memo(({
                   )}
 
                   <div className="my-0.5 border-t border-ui-subtle" />
+
+                  <button
+                    type="button"
+                    data-testid={`dock-assign-shortcut-${activePanelId}`}
+                    onClick={() => {
+                      setMenuOpen(false);
+                      openDockPanelShortcutRecorder(activePanelId);
+                    }}
+                    className="w-full flex items-center gap-1.5 px-2 py-1 rounded-ui-sm hover:bg-ui-control-hover cursor-pointer text-left"
+                  >
+                    <Keyboard className="w-3 h-3 text-ui-muted" />
+                    <span className="flex-1 truncate">{t('Assign Shortcut...')}</span>
+                    {panelShortcutLabel && (
+                      <span className="text-[9.5px] font-ui-mono text-ui-muted shrink-0">
+                        {panelShortcutLabel}
+                      </span>
+                    )}
+                  </button>
 
                   <button
                     type="button"
@@ -3383,9 +3412,12 @@ export const DockWorkspace: React.FC<DockWorkspaceProps> = React.memo(({
         </div>
       )}
 
+      <DockPanelShortcutRecorderHost />
+
       {/* Freely Floating Detached Panels (Portaled to document.body, non-blocking) */}
-      {!palettesHidden &&
-        floatingPanels.map((fp) => (
+      {floatingPanels
+        .filter((fp) => isFloatingPanelShown(fp, palettesHidden))
+        .map((fp) => (
           <FloatingPanelWindow
             key={fp.id}
             panel={fp}

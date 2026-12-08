@@ -69,10 +69,17 @@ import {
   toggleBottomDockCollapsedInLayout,
   toggleColumnCollapsedInLayout,
   toggleFloatingCollapsedInLayout,
+  setFloatingShowInFocusModeInLayout,
   toggleGroupCollapsedInLayout,
   togglePanelInLayout,
 } from '../utils/workspacePresets';
 import { migrateLegacyPresetId } from '../utils/brushPresetManager';
+import {
+  DockPanelSlot,
+  captureDockPanelSlot,
+  isDockPanelOnScreen,
+  resolveDockedRestoreTarget,
+} from '../utils/dockPanelToggle';
 import { createStore } from './createStore';
 import { uiStoreActions, useUiStore } from './useUiStore';
 
@@ -167,6 +174,9 @@ function makeSavedWorkspaceId(): string {
   savedWorkspaceSeq += 1;
   return `ws-${Date.now().toString(36)}-${savedWorkspaceSeq}`;
 }
+
+/** In-memory spots of panels hidden via their Show/Hide shortcut (restored on the next press). */
+const hiddenDockPanelSlots = new Map<DockPanelId, DockPanelSlot>();
 
 export const workspaceStoreActions = {
   applyPreset(preset: WorkspacePresetId): void {
@@ -595,6 +605,20 @@ export const workspaceStoreActions = {
     persistCurrentWorkspace();
   },
 
+  /** Keeps a floating window visible (or not) while Focus Mode hides the palettes. */
+  setFloatingShowInFocusMode(floatingId: string, forceValue?: boolean): void {
+    useWorkspaceStore.setState((prev) => {
+      const nextLayout = setFloatingShowInFocusModeInLayout(prev.layout, floatingId, forceValue);
+      if (nextLayout === prev.layout) return prev;
+      return {
+        layout: nextLayout,
+        savedCustomLayout:
+          prev.activePreset === 'custom' ? cloneLayout(nextLayout) : prev.savedCustomLayout,
+      };
+    });
+    persistCurrentWorkspace();
+  },
+
   setFloatingActivePanel(floatingId: string, panelId: DockPanelId): void {
     useWorkspaceStore.setState((prev) => {
       const nextLayout = setFloatingActivePanelInLayout(prev.layout, floatingId, panelId);
@@ -848,6 +872,83 @@ export const workspaceStoreActions = {
 
     // Panel is currently absent from layout -> add/dock it in its default slot
     workspaceStoreActions.togglePanelVisibility(panelId);
+  },
+
+  /**
+   * Show/Hide shortcut for one dock panel. Hides the panel when it is on screen (remembering
+   * where it was); otherwise brings it back to that same spot (floating window, dock group or
+   * default slot) and makes it the active, expanded tab.
+   */
+  toggleDockPanelFromShortcut(panelId: DockPanelId): 'hidden' | 'shown' {
+    const state = useWorkspaceStore.getState();
+    if (isDockPanelOnScreen(state.layout, panelId, state.palettesHidden)) {
+      const slot = captureDockPanelSlot(state.layout, panelId);
+      if (slot) hiddenDockPanelSlots.set(panelId, slot);
+      workspaceStoreActions.togglePanelVisibility(panelId);
+      return 'hidden';
+    }
+
+    const floatingLoc = findFloatingPanelLocation(state.layout, panelId);
+    if (floatingLoc) {
+      const fp = state.layout.floatingPanels?.find((f) => f.id === floatingLoc.floatingId);
+      // Preserve Focus Mode when revealing a collapsed or inactive tab inside a Focus-Mode floating window
+      if (state.palettesHidden && fp?.showInFocusMode) {
+        if (fp.collapsed) {
+          workspaceStoreActions.toggleFloatingCollapsed(floatingLoc.floatingId, false);
+        }
+        if (fp.activePanelId !== panelId) {
+          workspaceStoreActions.setFloatingActivePanel(floatingLoc.floatingId, panelId);
+        }
+        workspaceStoreActions.bringFloatingPanelToFront(floatingLoc.floatingId);
+        return 'shown';
+      }
+      workspaceStoreActions.focusOrOpenPanel(panelId);
+      return 'shown';
+    }
+
+    const dockedLoc = findPanelLocation(state.layout, panelId);
+    if (dockedLoc) {
+      workspaceStoreActions.focusOrOpenPanel(panelId);
+      return 'shown';
+    }
+
+    const slot = hiddenDockPanelSlots.get(panelId);
+    hiddenDockPanelSlots.delete(panelId);
+    if (slot?.kind === 'floating') {
+      const floatingStillThere = (state.layout.floatingPanels ?? []).some(
+        (fp) => fp.id === slot.floatingId
+      );
+      if (floatingStillThere) {
+        workspaceStoreActions.mergePanelIntoFloating(panelId, slot.floatingId);
+      } else {
+        workspaceStoreActions.detachPanel(panelId, {
+          x: slot.x,
+          y: slot.y,
+          width: slot.width,
+          height: slot.height,
+        });
+        const loc = findFloatingPanelLocation(useWorkspaceStore.getState().layout, panelId);
+        if (loc && slot.showInFocusMode) {
+          workspaceStoreActions.setFloatingShowInFocusMode(loc.floatingId, true);
+        }
+      }
+      const latest = useWorkspaceStore.getState();
+      const loc = findFloatingPanelLocation(latest.layout, panelId);
+      const fp = loc ? latest.layout.floatingPanels?.find((f) => f.id === loc.floatingId) : null;
+      if (latest.palettesHidden && fp && !fp.showInFocusMode) {
+        workspaceStoreActions.setPalettesHidden(false);
+      }
+      if (loc) workspaceStoreActions.bringFloatingPanelToFront(loc.floatingId);
+      return 'shown';
+    }
+
+    const target = slot?.kind === 'docked' ? resolveDockedRestoreTarget(state.layout, slot) : null;
+    if (target) {
+      workspaceStoreActions.movePanel(panelId, target);
+    }
+    // Reveals palettes, expands containers and activates the tab (or adds it to its default slot).
+    workspaceStoreActions.focusOrOpenPanel(panelId);
+    return 'shown';
   },
 
   setPalettesHidden(hidden: boolean): void {

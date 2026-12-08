@@ -110,28 +110,19 @@ interface WelcomeScreenProps {
   themePreset?: ThemePreset;
 }
 
-const InkStudioMark: React.FC<{ className?: string }> = ({ className = 'w-5 h-5' }) => (
-  <svg viewBox="0 0 24 24" fill="none" className={className} aria-hidden="true">
-    <rect
-      x="2.25"
-      y="2.25"
-      width="19.5"
-      height="19.5"
-      rx="3"
-      stroke="currentColor"
-      strokeWidth="1.4"
-      opacity="0.45"
-    />
-    <path
-      d="M12 5.25L16.5 13.1L12 18.75L7.5 13.1L12 5.25Z"
-      stroke="currentColor"
-      strokeWidth="1.5"
-      strokeLinejoin="round"
-    />
-    <path d="M12 5.25V12.2" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" />
-    <circle cx="12" cy="13.2" r="1.25" fill="currentColor" />
-  </svg>
-);
+/**
+ * Home greeting variants. One is picked at random each time the Home screen mounts.
+ * `named` is used when the user has set a display name, `plain` otherwise.
+ * Every key here must exist in the es/ja workspace dictionaries.
+ */
+const GREETING_VARIANTS: readonly { named: string; plain: string }[] = [
+  { named: 'Welcome back, {name}', plain: 'Welcome back' },
+  { named: 'Good to see you, {name}', plain: 'Good to see you' },
+  { named: 'Hello again, {name}', plain: 'Hello again' },
+  { named: 'Ready to draw, {name}?', plain: 'Ready to draw?' },
+  { named: "Let's make something, {name}", plain: "Let's make something" },
+  { named: 'The canvas missed you, {name}', plain: 'The canvas missed you' },
+];
 
 function formatExtensionTag(doc: RecentDocument): string {
   const raw =
@@ -188,6 +179,9 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [deleteTargetDoc, setDeleteTargetDoc] = useState<RecentDocument | null>(null);
   const [isDeleteModalOpen, setIsDeleteModalOpen] = useState<boolean>(false);
+  const [greetingIndex] = useState<number>(() =>
+    Math.floor(Math.random() * GREETING_VARIANTS.length)
+  );
 
   useEffect(() => {
     let isMounted = true;
@@ -334,22 +328,15 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
       {/* Crisp Atelier Top Bar */}
       <header className={`sticky top-0 z-20 bg-ui-header/95 ${headerBorderChrome} backdrop-blur-[4px]`}>
         <div className="max-w-5xl w-full mx-auto px-6 py-3 flex flex-wrap items-center justify-between gap-3">
-          {/* Typographic Mark & Greeting */}
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-8 h-8 rounded-ui-sm bg-ui-panel border border-ui-default flex items-center justify-center text-ui-accent shrink-0">
-              <InkStudioMark className="w-5 h-5" />
-            </div>
-            <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <span className="text-[10px] font-ui-mono uppercase tracking-[0.14em] text-ui-muted leading-none">
-                  Ink Studio
-                </span>
-              </div>
-              <h1 className="text-[14px] font-medium tracking-[-0.01em] text-ui-primary truncate mt-0.5 leading-tight">
-                {trimmedName ? t('Welcome back, {name}', { name: trimmedName }) : t('Studio Workspace')}
-              </h1>
-            </div>
-          </div>
+          {/* Greeting */}
+          <h1
+            data-testid="welcome-greeting"
+            className="min-w-0 text-[20px] font-semibold tracking-[-0.015em] text-ui-primary truncate leading-tight"
+          >
+            {trimmedName
+              ? t(GREETING_VARIANTS[greetingIndex].named, { name: trimmedName })
+              : t(GREETING_VARIANTS[greetingIndex].plain)}
+          </h1>
 
           {/* Integrated Search + Primary Actions + Community Links */}
           <div className="flex flex-wrap items-center gap-2 flex-1 sm:flex-initial justify-end min-w-[240px]">

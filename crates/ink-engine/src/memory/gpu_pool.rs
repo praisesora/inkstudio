@@ -107,17 +107,17 @@ struct MipmapParams {
 
 @group(0) @binding(0) var<uniform> params: MipmapParams;
 @group(0) @binding(1) var atlas_src: texture_2d_array<f32>;
-@group(0) @binding(2) var dst_tile: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(2) var dst_tiles: texture_storage_2d<rgba16float, write>;
 
-fn maybe_binarize_mono(c: vec4<f32>) -> vec4<f32> {
-    if (params.mono_flags.x == 0u) {
+fn maybe_binarize_mono(c: vec4<f32>, mono_flags: vec4<u32>) -> vec4<f32> {
+    if (mono_flags.x == 0u) {
         return c;
     }
     if (c.a < 0.5) {
         return vec4<f32>(0.0);
     }
     let lum = dot(c.rgb, vec3<f32>(0.299, 0.587, 0.114));
-    let thresh = f32(params.mono_flags.y) / 255.0;
+    let thresh = f32(mono_flags.y) / 255.0;
     if (lum < thresh) {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
@@ -143,17 +143,17 @@ fn cs_downsample(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     if (child_slot < 0) {
-        textureStore(dst_tile, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(0.0));
+        textureStore(dst_tiles, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(0.0));
         return;
     }
 
     let local_x = i32((gid.x & 127u) << 1u);
     let local_y = i32((gid.y & 127u) << 1u);
 
-    let p00 = maybe_binarize_mono(textureLoad(atlas_src, vec2<i32>(local_x,     local_y),     child_slot, 0));
-    let p10 = maybe_binarize_mono(textureLoad(atlas_src, vec2<i32>(local_x + 1, local_y),     child_slot, 0));
-    let p01 = maybe_binarize_mono(textureLoad(atlas_src, vec2<i32>(local_x,     local_y + 1), child_slot, 0));
-    let p11 = maybe_binarize_mono(textureLoad(atlas_src, vec2<i32>(local_x + 1, local_y + 1), child_slot, 0));
+    let p00 = maybe_binarize_mono(textureLoad(atlas_src, vec2<i32>(local_x,     local_y),     child_slot, 0), params.mono_flags);
+    let p10 = maybe_binarize_mono(textureLoad(atlas_src, vec2<i32>(local_x + 1, local_y),     child_slot, 0), params.mono_flags);
+    let p01 = maybe_binarize_mono(textureLoad(atlas_src, vec2<i32>(local_x,     local_y + 1), child_slot, 0), params.mono_flags);
+    let p11 = maybe_binarize_mono(textureLoad(atlas_src, vec2<i32>(local_x + 1, local_y + 1), child_slot, 0), params.mono_flags);
 
     // Alpha-weighted (premultiplied) box filter prevents dark halos around anti-aliased ink
     let a0 = p00.a;
@@ -170,7 +170,7 @@ fn cs_downsample(@builtin(global_invocation_id) gid: vec3<u32>) {
         out_px = vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(sum_a * 0.25, 0.0, 1.0));
     }
 
-    textureStore(dst_tile, vec2<i32>(i32(gid.x), i32(gid.y)), out_px);
+    textureStore(dst_tiles, vec2<i32>(i32(gid.x), i32(gid.y)), out_px);
 }
 "#;
 
@@ -347,7 +347,7 @@ pub struct GpuTilePool {
     capacity: u32,
     max_grow_capacity: u32,
 
-    // Dedicated 256×256 Rgba16Float storage target for compute mipmap output (512 KB)
+    // Dedicated 256×256 Rgba16Float storage texture for compute mipmap output
     mipmap_scratch_tex: wgpu::Texture,
     mipmap_scratch_view: wgpu::TextureView,
     mipmap_bgl: wgpu::BindGroupLayout,
@@ -419,24 +419,7 @@ impl GpuTilePool {
         let (atlas_texture, atlas_array_view) = Self::create_atlas_texture(device, capacity);
         let (mask_atlas_texture, mask_atlas_view) = Self::create_mask_atlas(device, mask_capacity);
 
-        let mipmap_scratch_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("ink-mipmap-scratch-rgba16f"),
-            size: wgpu::Extent3d {
-                width: TILE_SIZE as u32,
-                height: TILE_SIZE as u32,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::STORAGE_BINDING
-                | wgpu::TextureUsages::COPY_SRC
-                | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let mipmap_scratch_view =
-            mipmap_scratch_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let (mipmap_scratch_tex, mipmap_scratch_view) = Self::create_mipmap_scratch(device, 1);
 
         let mipmap_uniform_cap = 64usize;
         let mipmap_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -637,6 +620,36 @@ impl GpuTilePool {
                 },
             ],
         })
+    }
+
+    /// Allocates a horizontal 2D tile strip (`(256 * layers) × 256`, `D2`, 1 layer) instead of a
+    /// `D2Array` storage texture (`RWTexture2DArray` UAV), avoiding an Intel Iris Xe DX12
+    /// cold-shader-cache driver bug where compute dispatches binding `RWTexture2DArray` drop output.
+    fn create_mipmap_scratch(
+        device: &wgpu::Device,
+        layers: u32,
+    ) -> (wgpu::Texture, wgpu::TextureView) {
+        let layers = layers.max(1);
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ink-mipmap-scratch-rgba16f"),
+            size: wgpu::Extent3d {
+                width: TILE_SIZE as u32 * layers,
+                height: TILE_SIZE as u32,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("ink-mipmap-scratch-strip"),
+            dimension: Some(wgpu::TextureViewDimension::D2),
+            ..Default::default()
+        });
+        (tex, view)
     }
 
     fn ensure_mipmap_uniform_capacity(&mut self, device: &wgpu::Device, needed: usize) {
@@ -1973,11 +1986,8 @@ impl GpuTilePool {
                 });
                 pass.set_pipeline(mipmap_pipeline);
                 pass.set_bind_group(0, &self.mipmap_bind_group, &[dyn_off]);
-                // 256 / 16 = 16 workgroups along X and Y
                 pass.dispatch_workgroups(16, 16, 1);
             }
-
-            // Copy compute output from scratch 2D texture into destination atlas slice
             encoder.copy_texture_to_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &self.mipmap_scratch_tex,

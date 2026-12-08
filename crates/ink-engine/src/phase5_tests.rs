@@ -418,6 +418,68 @@ fn test_p5_kubelka_munk_and_oklab_pigment_mixing() {
     }
 }
 
+#[test]
+fn test_p5_pigment_mixing_is_continuous_stable_and_black_tints_realistically() {
+    use crate::natural_paint::pigment::{km_reflectance, srgb_to_linear};
+    let white = [1.0f32, 1.0, 1.0];
+
+    // 1. Continuity through neutrals: a dark gray picking up a hint of blue must mix with white
+    //    smoothly (no hand-off between a separate "gray" path and the pigment path).
+    let mut prev = mix_pigments_srgb([0.1, 0.1, 0.1], white, 0.5, 1.0);
+    for k in 1..=40 {
+        let tint = k as f32 * 0.0025;
+        let cur = mix_pigments_srgb([0.1, 0.1, 0.1 + tint], white, 0.5, 1.0);
+        for ch in 0..3 {
+            assert!(
+                (cur[ch] - prev[ch]).abs() < 0.012,
+                "pigment mix must vary smoothly with tint (tint={tint:.4}): {prev:?} -> {cur:?}"
+            );
+        }
+        prev = cur;
+    }
+
+    // 2. Black keeps a realistic tinting strength: Black + White ~ mid gray, Black + Yellow -> olive
+    let gray = mix_pigments_srgb([0.0, 0.0, 0.0], white, 0.5, 1.0);
+    assert!(gray[0] > 0.33 && gray[0] < 0.6, "Black + White should be a mid gray: {gray:?}");
+    let olive = mix_pigments_srgb([0.0, 0.0, 0.0], [1.0, 0.87, 0.0], 0.5, 1.0);
+    assert!(
+        olive[0] < 0.55 && olive[1] < 0.55 && olive[1] > olive[2] + 0.15,
+        "Black + Yellow should read as a dark olive, not yellow: {olive:?}"
+    );
+    // Monotone value ramp from black to white
+    let mut last = -1.0f32;
+    for k in 0..=20 {
+        let v = mix_pigments_srgb([0.0, 0.0, 0.0], white, k as f32 / 20.0, 1.0)[0];
+        assert!(v >= last - 1e-4, "black->white ramp must be monotone ({last} -> {v})");
+        last = v;
+    }
+
+    // 3. Repeated self-mixing never drifts (stable under thousands of overlapping dabs)
+    for c in [[0.05f32, 0.11, 0.27], [0.02, 0.02, 0.03], [0.9, 0.85, 0.1], [0.5, 0.2, 0.6]] {
+        let mut v = c;
+        for _ in 0..500 {
+            v = mix_pigments_srgb(v, c, 0.35, 1.0);
+        }
+        for ch in 0..3 {
+            assert!((v[ch] - c[ch]).abs() < 2e-3, "self-mix drifted: {c:?} -> {v:?}");
+        }
+    }
+
+    // 4. Inverse KM is precise even for near-black reflectance
+    for r in [0.0004f32, 0.001, 0.01, 0.2, 0.9] {
+        let ks = (1.0 - r) * (1.0 - r) / (2.0 * r);
+        let back = km_reflectance(ks);
+        assert!((back - r).abs() / r < 1e-3, "km_reflectance({ks}) = {back}, expected {r}");
+    }
+    // Deep shadows keep distinct values (no crushing to a single black level)
+    let d1 = mix_pigments_srgb([0.02, 0.03, 0.06], [0.0, 0.0, 0.0], 0.5, 1.0);
+    let d2 = mix_pigments_srgb([0.04, 0.05, 0.09], [0.0, 0.0, 0.0], 0.5, 1.0);
+    assert!(
+        srgb_to_linear(d2[2]) > srgb_to_linear(d1[2]),
+        "dark mixes must keep their value ordering: {d1:?} vs {d2:?}"
+    );
+}
+
 // ============================================================================
 // 2. Zero-Readback GPU Pickup, mixGroundColor, All 4 NaturalMixingModes & CSP ColorMixing
 // ============================================================================

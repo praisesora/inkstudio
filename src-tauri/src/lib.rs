@@ -25,7 +25,7 @@ use server::{
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, RwLock};
+use std::sync::{LazyLock, Mutex, RwLock};
 use tauri::{Emitter, Manager};
 
 const MAX_PERSISTED_ALLOWED_PATHS: usize = 512;
@@ -80,6 +80,7 @@ static ALLOWED_PATHS: LazyLock<RwLock<AllowedPathsState>> =
 /// explicitly saved or opened by the user remain reopenable from Recent Projects across restarts.
 static AUTHORIZED_PATHS_STORE: LazyLock<RwLock<Option<PathBuf>>> =
     LazyLock::new(|| RwLock::new(None));
+static AUTHORIZED_PATHS_PERSIST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 /// Paths explicitly selected by the user in a native OS Save dialog (may not exist on disk yet).
 /// Stored as `canonical_parent.join(file_name)` so path traversal is impossible.
@@ -312,9 +313,15 @@ fn load_persisted_allowed_paths_from(store_path: &Path) -> Vec<PathBuf> {
             return Vec::new();
         };
 
+    // Process local drive paths first and UNC (`\\server\...`) paths last so an offline network
+    // share cannot delay authorization of local projects.
+    let (unc_paths, local_paths): (Vec<String>, Vec<String>) = parsed_strings
+        .into_iter()
+        .partition(|s| s.trim().starts_with("\\\\"));
+
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    for raw_path in parsed_strings {
+    for raw_path in local_paths.into_iter().chain(unc_paths.into_iter()) {
         let trimmed = raw_path.trim();
         if trimmed.is_empty() || trimmed.contains('\0') {
             continue;
@@ -332,13 +339,17 @@ fn load_persisted_allowed_paths_from(store_path: &Path) -> Vec<PathBuf> {
     out
 }
 
-fn persist_allowed_paths_snapshot(snapshot: &[PathBuf]) {
+fn persist_allowed_paths_latest() {
+    let Ok(_persist_guard) = AUTHORIZED_PATHS_PERSIST_LOCK.lock() else {
+        return;
+    };
     let store_path = AUTHORIZED_PATHS_STORE
         .read()
         .ok()
         .and_then(|g| g.clone());
-    if let Some(path) = store_path {
-        if let Err(err) = save_persisted_allowed_paths_to(&path, snapshot) {
+    let snapshot = ALLOWED_PATHS.read().ok().map(|g| g.snapshot_paths());
+    if let (Some(path), Some(paths)) = (store_path, snapshot) {
+        if let Err(err) = save_persisted_allowed_paths_to(&path, &paths) {
             eprintln!("[security] Failed to persist authorized paths: {}", err);
         }
     }
@@ -357,14 +368,26 @@ fn init_persisted_allowed_paths(app: &tauri::AppHandle) {
     if let Ok(mut guard) = AUTHORIZED_PATHS_STORE.write() {
         *guard = Some(store_path.clone());
     }
-    let loaded = load_persisted_allowed_paths_from(&store_path);
-    if !loaded.is_empty() {
-        if let Ok(mut guard) = ALLOWED_PATHS.write() {
-            for canonical in loaded {
-                guard.insert(canonical);
+    // Hydrate off the main UI thread (holding the persist lock) so offline network shares /
+    // disconnected mapped drives can never stall app startup.
+    let _ = std::thread::Builder::new()
+        .name("inkstudio-auth-paths".to_string())
+        .spawn(move || {
+            let _persist_guard = AUTHORIZED_PATHS_PERSIST_LOCK.lock();
+            let loaded = load_persisted_allowed_paths_from(&store_path);
+            if !loaded.is_empty() {
+                if let Ok(mut guard) = ALLOWED_PATHS.write() {
+                    // Insert persisted entries while keeping any freshly registered paths at the tail.
+                    let existing = guard.snapshot_paths();
+                    for canonical in loaded {
+                        guard.insert(canonical);
+                    }
+                    for recent in existing {
+                        guard.insert(recent);
+                    }
+                }
             }
-        }
-    }
+        });
 }
 
 /// Register a trusted OS-provided file path (e.g. from native open/save dialog, drag-drop, or CLI launch)
@@ -373,35 +396,27 @@ fn register_allowed_path(path: &Path) {
     let Some(canonical) = validate_canonical_allowed_file(path) else {
         return;
     };
-    let snapshot = if let Ok(mut guard) = ALLOWED_PATHS.write() {
-        if guard.insert(canonical) {
-            Some(guard.snapshot_paths())
-        } else {
-            None
-        }
+    let changed = if let Ok(mut guard) = ALLOWED_PATHS.write() {
+        guard.insert(canonical)
     } else {
-        None
+        false
     };
-    if let Some(paths) = snapshot {
-        persist_allowed_paths_snapshot(&paths);
+    if changed {
+        persist_allowed_paths_latest();
     }
 }
 
 fn unregister_allowed_path(canonical: &Path) {
-    let snapshot = if let Ok(mut guard) = ALLOWED_PATHS.write() {
-        if guard.remove(canonical) {
-            Some(guard.snapshot_paths())
-        } else {
-            None
-        }
+    let changed = if let Ok(mut guard) = ALLOWED_PATHS.write() {
+        guard.remove(canonical)
     } else {
-        None
+        false
     };
     if let Ok(mut guard) = AUTHORIZED_WRITE_PATHS.write() {
         guard.remove(canonical);
     }
-    if let Some(paths) = snapshot {
-        persist_allowed_paths_snapshot(&paths);
+    if changed {
+        persist_allowed_paths_latest();
     }
 }
 
@@ -1008,6 +1023,11 @@ fn tablet_get_status() -> tablet_input::TabletStatus {
 #[tauri::command]
 fn native_engine_push_pen_samples(samples: Vec<tablet_input::WebviewPenSample>) -> bool {
     tablet_input::push_webview_pen_samples(&samples)
+}
+
+#[tauri::command]
+fn native_engine_push_touch_samples(samples: Vec<tablet_input::WebviewTouchSample>) -> bool {
+    tablet_input::push_webview_touch_samples(&samples)
 }
 
 #[tauri::command]
@@ -2190,6 +2210,11 @@ fn reveal_main_and_close_splash(app: &tauri::AppHandle) {
                 (),
             );
             native_engine::log_engine_line("Splash handoff complete: main window active");
+        } else {
+            // Single-instance reopen / programmatic focus: synchronize the event loop and
+            // re-assert WebView2 focus + WinTab context even when `main` was already revealed.
+            let _ = main_window.inner_size();
+            native_engine::notify_window_activated();
         }
     } else if let Some(splash_window) = app.get_webview_window(SPLASH_WINDOW_LABEL) {
         let _ = splash_window.hide();
@@ -2539,6 +2564,7 @@ pub fn run() {
             tablet_stop_input,
             tablet_get_status,
             native_engine_push_pen_samples,
+            native_engine_push_touch_samples,
             native_engine_is_active,
             native_engine_get_status,
             native_engine_is_stroke_active,
@@ -2613,6 +2639,7 @@ pub fn run() {
             native_tools::native_select_rect,
             native_tools::native_select_lasso,
             native_tools::native_select_magic_wand,
+            native_tools::native_select_layer_alpha,
             native_tools::native_select_all,
             native_tools::native_deselect,
             native_tools::native_selection_invert,

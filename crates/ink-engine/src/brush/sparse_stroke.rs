@@ -72,6 +72,23 @@ struct DabComputeUniforms {
     range: [i32; 4],
 }
 
+/// `(tile, pool_slot, is_new, dab_start, dab_count)` produced by tile binning.
+type TileJob = (TileCoord, u32, bool, u32, u32);
+
+/// One stream (primary or Dual Brush secondary) routed through the compute rasterizer.
+struct ComputeStreamReq<'a> {
+    is_primary: bool,
+    brush: &'a NativeBrushConfig,
+    jobs: &'a [TileJob],
+    blend_code: u32,
+    allow_per_dab_paper: bool,
+}
+
+#[inline]
+fn tile_sort_key(tx: i32, ty: i32) -> u64 {
+    ((ty as u32 as u64) << 32) | (tx as u32 as u64)
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct StrokePostUniforms {
@@ -355,6 +372,15 @@ pub struct GpuBrushEngine {
     dab_uniform_buf_gen: u64,
     cached_dab_bgs: [Option<((u64, u64, u64), wgpu::BindGroup)>; 2],
     dab_bg_next_evict: usize,
+
+    /// Bumped whenever a buffer/texture bound by the compute rasterizer is reallocated.
+    dab_compute_res_gen: u64,
+    /// Cached compute bind groups `[primary, secondary]` keyed by
+    /// `(res_gen, pool_gen, tip_id, paper_id)`.
+    cached_dab_compute_bgs: [Option<((u64, u64, u64, u64), wgpu::BindGroup)>; 2],
+    // Reusable CPU scratch (zero per-frame heap churn on the hot path)
+    bin_pairs_scratch: Vec<(u64, u32)>,
+    uniform_bytes_scratch: Vec<u8>,
 
     // Dummy 256×256 input view bound during Pass 1 of wet-edge blur
     _wet_dummy_tex: wgpu::Texture,
@@ -682,7 +708,9 @@ impl GpuBrushEngine {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: true,
-                        min_binding_size: None,
+                        min_binding_size: std::num::NonZeroU64::new(
+                            std::mem::size_of::<TileCommitUniforms>() as u64,
+                        ),
                     },
                     count: None,
                 },
@@ -858,7 +886,6 @@ impl GpuBrushEngine {
         });
         let commit_scratch_16f_view =
             commit_scratch_16f.create_view(&wgpu::TextureViewDescriptor::default());
-
         let commit_dummy_sel_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("ink-tile-commit-dummy-sel"),
             size: wgpu::Extent3d {
@@ -945,6 +972,10 @@ impl GpuBrushEngine {
             dab_uniform_buf_gen: 1,
             cached_dab_bgs: [None, None],
             dab_bg_next_evict: 0,
+            dab_compute_res_gen: 1,
+            cached_dab_compute_bgs: [None, None],
+            bin_pairs_scratch: Vec::new(),
+            uniform_bytes_scratch: Vec::new(),
             _wet_dummy_tex: wet_dummy_tex,
             wet_dummy_view,
             post_bgl,
@@ -1030,6 +1061,7 @@ impl GpuBrushEngine {
         self.commit_bgl = shared.commit_bgl.clone();
         self.commit_pipeline = Arc::clone(&shared.commit_pipeline);
         self.cached_dab_bgs = [None, None];
+        self.cached_dab_compute_bgs = [None, None];
         self.ribbon_pipeline = self
             .ribbon_pipeline
             .with_shared_pipelines(shared.ribbon.0.clone(), Arc::clone(&shared.ribbon.1));
@@ -2142,8 +2174,6 @@ impl GpuBrushEngine {
 
         let mut prim_bg_slot: Option<usize> = None;
         let mut sec_bg_slot: Option<usize> = None;
-        let mut prim_compute_bg: Option<wgpu::BindGroup> = None;
-        let mut sec_compute_bg: Option<wgpu::BindGroup> = None;
 
         if total_tile_jobs > 0 {
             self.ensure_instance_buf(device, flat_instances.len());
@@ -2155,8 +2185,6 @@ impl GpuBrushEngine {
 
             let hw_job_count = (if primary_use_compute { 0 } else { primary_jobs.len() })
                 + (if secondary_use_compute { 0 } else { secondary_jobs.len() });
-            let compute_job_count = (if primary_use_compute { primary_jobs.len() } else { 0 })
-                + (if secondary_use_compute { secondary_jobs.len() } else { 0 });
 
             if hw_job_count > 0 {
                 if Self::ensure_uniform_buf(
@@ -2222,79 +2250,6 @@ impl GpuBrushEngine {
                 }
                 queue.write_buffer(&self.dab_uniform_buf, 0, &uniform_bytes);
             }
-
-            if compute_job_count > 0 {
-                Self::ensure_uniform_buf(
-                    device,
-                    &mut self.dab_compute_uniform_buf,
-                    &mut self.dab_compute_uniform_cap,
-                    total_tile_jobs,
-                    "ink-brush-dab-compute-uniforms",
-                );
-                let mut compute_ubytes = vec![0u8; total_tile_jobs * UNIFORM_STRIDE as usize];
-                if primary_use_compute {
-                    let (bg, is_textured, tip_layers, paper_size) =
-                        self.build_dab_compute_bg(device, queue, true, &primary_brush);
-                    prim_compute_bg = Some(bg);
-                    let blend_code = match primary_brush.blend_tips_mode {
-                        CspBlendTipsMode::Normal => 0u32,
-                        CspBlendTipsMode::Darken => 1u32,
-                        CspBlendTipsMode::Compare => 2u32,
-                    };
-                    for (i, &(coord, slot, is_new, start, count)) in primary_jobs.iter().enumerate()
-                    {
-                        let u = self.build_dab_compute_uniforms(
-                            &primary_brush,
-                            [
-                                (coord.tx * TILE_SIZE as i32) as f32,
-                                (coord.ty * TILE_SIZE as i32) as f32,
-                            ],
-                            is_textured,
-                            tip_layers,
-                            paper_size,
-                            true,
-                            blend_code,
-                            if is_new { -1 } else { slot as i32 },
-                            start,
-                            count,
-                        );
-                        let off = i * UNIFORM_STRIDE as usize;
-                        let src = bytemuck::bytes_of(&u);
-                        compute_ubytes[off..off + src.len()].copy_from_slice(src);
-                    }
-                }
-                if secondary_use_compute {
-                    if let Some(ref sec_brush) = secondary_brush {
-                        let (bg, is_textured, tip_layers, paper_size) =
-                            self.build_dab_compute_bg(device, queue, false, sec_brush);
-                        sec_compute_bg = Some(bg);
-                        let base_idx = primary_jobs.len();
-                        for (j, &(coord, slot, is_new, start, count)) in
-                            secondary_jobs.iter().enumerate()
-                        {
-                            let u = self.build_dab_compute_uniforms(
-                                sec_brush,
-                                [
-                                    (coord.tx * TILE_SIZE as i32) as f32,
-                                    (coord.ty * TILE_SIZE as i32) as f32,
-                                ],
-                                is_textured,
-                                tip_layers,
-                                paper_size,
-                                false,
-                                0u32,
-                                if is_new { -1 } else { slot as i32 },
-                                start,
-                                count,
-                            );
-                            let off = (base_idx + j) * UNIFORM_STRIDE as usize;
-                            let src = bytemuck::bytes_of(&u);
-                            compute_ubytes[off..off + src.len()].copy_from_slice(src);
-                        }
-                    }
-                }
-                queue.write_buffer(&self.dab_compute_uniform_buf, 0, &compute_ubytes);
-            }
         }
 
         // 3. Encode Primary + Secondary + Dual Combine + Per-Stroke Paper + 2-Pass Wet Edge
@@ -2303,48 +2258,41 @@ impl GpuBrushEngine {
             label: Some("ink-brush-unified-stamp-and-post-encoder"),
         });
 
-        if primary_use_compute {
-            if let Some(ref cbg) = prim_compute_bg {
-                let dab_compute_pipe = self
-                    .dab_compute_pipeline
-                    .get_or_init(|| Self::compile_dab_compute_pipeline(device, &self.dab_compute_bgl));
-                for (i, &(_, slot, _, _, _)) in primary_jobs.iter().enumerate() {
-                    let dyn_off = (i as u32) * (UNIFORM_STRIDE as u32);
-                    {
-                        let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                            label: Some("ink-brush-dab-compute-primary"),
-                            timestamp_writes: None,
-                        });
-                        cp.set_pipeline(dab_compute_pipe);
-                        cp.set_bind_group(0, cbg, &[dyn_off]);
-                        cp.dispatch_workgroups(16, 16, 1);
-                    }
-                    encoder.copy_texture_to_texture(
-                        wgpu::TexelCopyTextureInfo {
-                            texture: &self.post_scratch_tex,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d::ZERO,
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        wgpu::TexelCopyTextureInfo {
-                            texture: &self.primary_pool.texture,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d {
-                                x: 0,
-                                y: 0,
-                                z: slot,
-                            },
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        wgpu::Extent3d {
-                            width: TILE_SIZE as u32,
-                            height: TILE_SIZE as u32,
-                            depth_or_array_layers: 1,
-                        },
-                    );
+        // Programmable compute rasterizer streams (Opacity ceiling / Darken / Compare):
+        // ONE dispatch per stream covering every dirty tile, with per-workgroup dab culling.
+        {
+            let primary_blend_code = match primary_brush.blend_tips_mode {
+                CspBlendTipsMode::Normal => 0u32,
+                CspBlendTipsMode::Darken => 1u32,
+                CspBlendTipsMode::Compare => 2u32,
+            };
+            let mut streams: Vec<ComputeStreamReq<'_>> = Vec::with_capacity(2);
+            if primary_use_compute {
+                streams.push(ComputeStreamReq {
+                    is_primary: true,
+                    brush: &primary_brush,
+                    jobs: &primary_jobs,
+                    blend_code: primary_blend_code,
+                    allow_per_dab_paper: true,
+                });
+            }
+            if secondary_use_compute {
+                if let Some(ref sec_brush) = secondary_brush {
+                    streams.push(ComputeStreamReq {
+                        is_primary: false,
+                        brush: sec_brush,
+                        jobs: &secondary_jobs,
+                        blend_code: 0,
+                        allow_per_dab_paper: false,
+                    });
                 }
             }
-        } else if let Some(p_bg_idx) = prim_bg_slot {
+            if !streams.is_empty() {
+                self.encode_compute_streams(device, queue, &mut encoder, &streams);
+            }
+        }
+
+        if let Some(p_bg_idx) = prim_bg_slot {
             let dab_pipes = self
                 .dab_pipelines
                 .get_or_init(|| Self::compile_dab_pipelines(device, &self.dab_bgl));
@@ -2381,49 +2329,7 @@ impl GpuBrushEngine {
             }
         }
 
-        if secondary_use_compute {
-            if let Some(ref cbg) = sec_compute_bg {
-                let dab_compute_pipe = self
-                    .dab_compute_pipeline
-                    .get_or_init(|| Self::compile_dab_compute_pipeline(device, &self.dab_compute_bgl));
-                let base_idx = primary_jobs.len();
-                for (j, &(_, slot, _, _, _)) in secondary_jobs.iter().enumerate() {
-                    let dyn_off = ((base_idx + j) as u32) * (UNIFORM_STRIDE as u32);
-                    {
-                        let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                            label: Some("ink-brush-dab-compute-secondary"),
-                            timestamp_writes: None,
-                        });
-                        cp.set_pipeline(dab_compute_pipe);
-                        cp.set_bind_group(0, cbg, &[dyn_off]);
-                        cp.dispatch_workgroups(16, 16, 1);
-                    }
-                    encoder.copy_texture_to_texture(
-                        wgpu::TexelCopyTextureInfo {
-                            texture: &self.post_scratch_tex,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d::ZERO,
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        wgpu::TexelCopyTextureInfo {
-                            texture: &self.secondary_pool.texture,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d {
-                                x: 0,
-                                y: 0,
-                                z: slot,
-                            },
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        wgpu::Extent3d {
-                            width: TILE_SIZE as u32,
-                            height: TILE_SIZE as u32,
-                            depth_or_array_layers: 1,
-                        },
-                    );
-                }
-            }
-        } else if let Some(s_bg_idx) = sec_bg_slot {
+        if let Some(s_bg_idx) = sec_bg_slot {
             let dab_pipes = self
                 .dab_pipelines
                 .get_or_init(|| Self::compile_dab_pipelines(device, &self.dab_bgl));
@@ -2470,6 +2376,13 @@ impl GpuBrushEngine {
         newly_touched
     }
 
+    /// Bins `dabs` into the 256×256 tiles they overlap, allocates pool slots, and appends each
+    /// tile's dabs (in submission order) to `flat_instances`.
+    ///
+    /// Allocation-free on the hot path: `(tile_key, dab_index)` pairs live in a reusable buffer
+    /// and are sorted, which groups tiles deterministically while keeping per-tile dab order
+    /// exact, replacing the previous `HashMap<TileCoord, Vec<GpuBrushDab>>` (one heap `Vec`
+    /// per tile per frame, random tile order).
     fn bin_and_alloc_stream(
         &mut self,
         device: &wgpu::Device,
@@ -2477,12 +2390,13 @@ impl GpuBrushEngine {
         is_primary: bool,
         dabs: &[GpuBrushDab],
         flat_instances: &mut Vec<GpuBrushDab>,
-    ) -> (Vec<(TileCoord, u32, bool, u32, u32)>, Vec<TileCoord>) {
+    ) -> (Vec<TileJob>, Vec<TileCoord>) {
         let max_tx = (self.doc_width.saturating_sub(1) / TILE_SIZE as u32) as i32;
         let max_ty = (self.doc_height.saturating_sub(1) / TILE_SIZE as u32) as i32;
 
-        let mut bins: HashMap<TileCoord, Vec<GpuBrushDab>> = HashMap::new();
-        for &dab in dabs {
+        let mut pairs = std::mem::take(&mut self.bin_pairs_scratch);
+        pairs.clear();
+        for (i, dab) in dabs.iter().enumerate() {
             let (min_x, min_y, max_x, max_y) = dab.doc_bounds();
             let tx0 = (min_x.floor() as i32).div_euclid(TILE_SIZE as i32).max(0);
             let ty0 = (min_y.floor() as i32).div_euclid(TILE_SIZE as i32).max(0);
@@ -2493,34 +2407,44 @@ impl GpuBrushEngine {
             }
             for ty in ty0..=ty1 {
                 for tx in tx0..=tx1 {
-                    bins.entry(TileCoord::new(tx, ty)).or_default().push(dab);
+                    pairs.push((tile_sort_key(tx, ty), i as u32));
                 }
             }
         }
-        if bins.is_empty() {
+        if pairs.is_empty() {
+            self.bin_pairs_scratch = pairs;
             return (Vec::new(), Vec::new());
         }
+        pairs.sort_unstable();
+        flat_instances.reserve(pairs.len());
 
-        let mut tile_jobs: Vec<(TileCoord, u32, bool, u32, u32)> = Vec::with_capacity(bins.len());
+        let mut tile_jobs: Vec<TileJob> = Vec::new();
         let mut newly_touched = Vec::new();
-        for (coord, list) in bins {
+        let mut run_start = 0usize;
+        while run_start < pairs.len() {
+            let key = pairs[run_start].0;
+            let mut run_end = run_start + 1;
+            while run_end < pairs.len() && pairs[run_end].0 == key {
+                run_end += 1;
+            }
+            let coord = TileCoord::new((key & 0xFFFF_FFFF) as u32 as i32, (key >> 32) as u32 as i32);
             let alloc = if is_primary {
                 self.primary_pool.get_or_alloc(device, queue, coord)
             } else {
                 self.secondary_pool.get_or_alloc(device, queue, coord)
             };
-            let Some((slot, is_new)) = alloc else {
-                continue;
-            };
-            if is_new {
-                newly_touched.push(coord);
+            if let Some((slot, is_new)) = alloc {
+                if is_new {
+                    newly_touched.push(coord);
+                }
+                self.dirty_post_tiles.insert(coord);
+                let start = flat_instances.len() as u32;
+                flat_instances.extend(pairs[run_start..run_end].iter().map(|&(_, di)| dabs[di as usize]));
+                tile_jobs.push((coord, slot, is_new, start, (run_end - run_start) as u32));
             }
-            self.dirty_post_tiles.insert(coord);
-            let start = flat_instances.len() as u32;
-            let count = list.len() as u32;
-            flat_instances.extend_from_slice(&list);
-            tile_jobs.push((coord, slot, is_new, start, count));
+            run_start = run_end;
         }
+        self.bin_pairs_scratch = pairs;
         (tile_jobs, newly_touched)
     }
 
@@ -2538,15 +2462,18 @@ impl GpuBrushEngine {
             mapped_at_creation: false,
         });
         self.dab_instance_cap = new_cap;
+        self.dab_compute_res_gen = self.dab_compute_res_gen.wrapping_add(1);
     }
 
-    fn build_dab_compute_bg(
+    /// Resolves tip + paper textures and returns the cached compute bind group slot for one
+    /// stream, rebuilding it only when a bound resource was reallocated or the tip/paper changed.
+    fn ensure_dab_compute_bg(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         is_primary: bool,
         brush: &NativeBrushConfig,
-    ) -> (wgpu::BindGroup, bool, u32, [f32; 2]) {
+    ) -> (bool, u32, [f32; 2]) {
         let (is_tex, tip_arr, paper) = self.tip_cache.resolve_tip_and_paper(
             device,
             queue,
@@ -2557,6 +2484,16 @@ impl GpuBrushEngine {
         );
         let tip_layers = tip_arr.layer_count;
         let paper_size = [paper.width as f32, paper.height as f32];
+        let pool_gen = if is_primary {
+            self.primary_pool.gen
+        } else {
+            self.secondary_pool.gen
+        };
+        let key = (self.dab_compute_res_gen, pool_gen, tip_arr.id, paper.id);
+        let idx = usize::from(!is_primary);
+        if matches!(&self.cached_dab_compute_bgs[idx], Some((k, _)) if *k == key) {
+            return (is_tex, tip_layers, paper_size);
+        }
         let acc_view = if is_primary {
             &self.primary_pool.array_view
         } else {
@@ -2606,7 +2543,124 @@ impl GpuBrushEngine {
                 },
             ],
         });
-        (bg, is_tex, tip_layers, paper_size)
+        self.cached_dab_compute_bgs[idx] = Some((key, bg));
+        (is_tex, tip_layers, paper_size)
+    }
+
+    /// Encodes the programmable compute rasterizer for 1..=2 dab streams into `encoder`.
+    ///
+    /// Uses flat per-tile dynamic uniforms (`dispatch_workgroups(16, 16, 1)`) paired with the
+    /// shader's cooperative 16×16 256-bit dab culling so every pixel only evaluates dabs that
+    /// reach it, while avoiding Intel Iris Xe cold DX12 shader-cache `wid.z` miscompiles.
+    /// Instance data must already be in `dab_instance_buf`.
+    fn encode_compute_streams(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        streams: &[ComputeStreamReq<'_>],
+    ) {
+        let total_jobs: usize = streams.iter().map(|s| s.jobs.len()).sum();
+        if total_jobs == 0 {
+            return;
+        }
+
+        if Self::ensure_uniform_buf(
+            device,
+            &mut self.dab_compute_uniform_buf,
+            &mut self.dab_compute_uniform_cap,
+            total_jobs,
+            "ink-brush-dab-compute-uniforms",
+        ) {
+            self.dab_compute_res_gen = self.dab_compute_res_gen.wrapping_add(1);
+        }
+        let mut stream_info = [(false, 1u32, [1.0f32, 1.0f32]); 2];
+        for (si, st) in streams.iter().enumerate().take(2) {
+            stream_info[si] = self.ensure_dab_compute_bg(device, queue, st.is_primary, st.brush);
+        }
+
+        let mut ubytes = std::mem::take(&mut self.uniform_bytes_scratch);
+        ubytes.clear();
+        ubytes.resize(total_jobs * UNIFORM_STRIDE as usize, 0);
+        let mut u_idx = 0usize;
+        for (si, st) in streams.iter().enumerate() {
+            let (is_tex, tip_layers, paper_size) = stream_info[si];
+            for &(coord, slot, is_new, start, count) in st.jobs {
+                let u = self.build_dab_compute_uniforms(
+                    st.brush,
+                    [
+                        (coord.tx * TILE_SIZE as i32) as f32,
+                        (coord.ty * TILE_SIZE as i32) as f32,
+                    ],
+                    is_tex,
+                    tip_layers,
+                    paper_size,
+                    st.allow_per_dab_paper,
+                    st.blend_code,
+                    if is_new { -1 } else { slot as i32 },
+                    start,
+                    count,
+                );
+                let off = u_idx * UNIFORM_STRIDE as usize;
+                let src = bytemuck::bytes_of(&u);
+                ubytes[off..off + src.len()].copy_from_slice(src);
+                u_idx += 1;
+            }
+        }
+        queue.write_buffer(&self.dab_compute_uniform_buf, 0, &ubytes);
+        self.uniform_bytes_scratch = ubytes;
+
+        let pipe = self
+            .dab_compute_pipeline
+            .get_or_init(|| Self::compile_dab_compute_pipeline(device, &self.dab_compute_bgl));
+        let mut u_idx = 0usize;
+        for st in streams {
+            let bg = &self.cached_dab_compute_bgs[usize::from(!st.is_primary)]
+                .as_ref()
+                .expect("cached dab compute bind group")
+                .1;
+            let dst_tex = if st.is_primary {
+                &self.primary_pool.texture
+            } else {
+                &self.secondary_pool.texture
+            };
+            for &(_, slot, _, _, _) in st.jobs {
+                let dyn_off = (u_idx as u32) * (UNIFORM_STRIDE as u32);
+                {
+                    let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("ink-brush-dab-compute"),
+                        timestamp_writes: None,
+                    });
+                    cp.set_pipeline(pipe);
+                    cp.set_bind_group(0, bg, &[dyn_off]);
+                    cp.dispatch_workgroups(
+                        (TILE_SIZE / 16) as u32,
+                        (TILE_SIZE / 16) as u32,
+                        1,
+                    );
+                }
+                encoder.copy_texture_to_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &self.post_scratch_tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyTextureInfo {
+                        texture: dst_tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d { x: 0, y: 0, z: slot },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::Extent3d {
+                        width: TILE_SIZE as u32,
+                        height: TILE_SIZE as u32,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                u_idx += 1;
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2677,7 +2731,9 @@ impl GpuBrushEngine {
         *buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label),
             size: new_cap as u64 * UNIFORM_STRIDE,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::UNIFORM
+                | wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         *cap = new_cap;
@@ -2831,54 +2887,10 @@ impl GpuBrushEngine {
         dabs: &[GpuBrushDab],
         allow_per_dab_paper: bool,
     ) -> Vec<TileCoord> {
-        let max_tx = (self.doc_width.saturating_sub(1) / TILE_SIZE as u32) as i32;
-        let max_ty = (self.doc_height.saturating_sub(1) / TILE_SIZE as u32) as i32;
-
-        // 1. Bin dabs strictly into overlapping 256×256 tiles
-        let mut bins: HashMap<TileCoord, Vec<GpuBrushDab>> = HashMap::new();
-        for &dab in dabs {
-            let (min_x, min_y, max_x, max_y) = dab.doc_bounds();
-            let tx0 = (min_x.floor() as i32).div_euclid(TILE_SIZE as i32).max(0);
-            let ty0 = (min_y.floor() as i32).div_euclid(TILE_SIZE as i32).max(0);
-            let tx1 = (max_x.ceil() as i32).div_euclid(TILE_SIZE as i32).min(max_tx);
-            let ty1 = (max_y.ceil() as i32).div_euclid(TILE_SIZE as i32).min(max_ty);
-            if tx0 > tx1 || ty0 > ty1 {
-                continue;
-            }
-            for ty in ty0..=ty1 {
-                for tx in tx0..=tx1 {
-                    bins.entry(TileCoord::new(tx, ty)).or_default().push(dab);
-                }
-            }
-        }
-        if bins.is_empty() {
-            return Vec::new();
-        }
-
-        // 2. Flatten binned instances & allocate sparse tile slots
+        // 1-2. Bin dabs into overlapping 256×256 tiles, allocate slots, flatten instances
         let mut flat_instances: Vec<GpuBrushDab> = Vec::with_capacity(dabs.len() * 2);
-        let mut tile_jobs: Vec<(TileCoord, u32, bool, u32, u32)> = Vec::with_capacity(bins.len());
-        let mut newly_touched = Vec::new();
-
-        for (coord, list) in bins {
-            let alloc = if is_primary {
-                self.primary_pool.get_or_alloc(device, queue, coord)
-            } else {
-                self.secondary_pool.get_or_alloc(device, queue, coord)
-            };
-            let Some((slot, is_new)) = alloc else {
-                continue;
-            };
-            if is_new {
-                newly_touched.push(coord);
-            }
-            self.dirty_post_tiles.insert(coord);
-            let start = flat_instances.len() as u32;
-            let count = list.len() as u32;
-            flat_instances.extend_from_slice(&list);
-            tile_jobs.push((coord, slot, is_new, start, count));
-        }
-
+        let (tile_jobs, newly_touched) =
+            self.bin_and_alloc_stream(device, queue, is_primary, dabs, &mut flat_instances);
         if tile_jobs.is_empty() {
             return newly_touched;
         }
@@ -2896,15 +2908,6 @@ impl GpuBrushEngine {
         });
 
         if use_compute {
-            Self::ensure_uniform_buf(
-                device,
-                &mut self.dab_compute_uniform_buf,
-                &mut self.dab_compute_uniform_cap,
-                tile_jobs.len(),
-                "ink-brush-dab-compute-uniforms",
-            );
-            let (cbg, is_textured, tip_layers, paper_size) =
-                self.build_dab_compute_bg(device, queue, is_primary, brush);
             let blend_code = if is_primary {
                 match brush.blend_tips_mode {
                     CspBlendTipsMode::Normal => 0u32,
@@ -2914,71 +2917,14 @@ impl GpuBrushEngine {
             } else {
                 0u32
             };
-            let mut ubytes = vec![0u8; tile_jobs.len() * UNIFORM_STRIDE as usize];
-            for (i, &(coord, slot, is_new, start, count)) in tile_jobs.iter().enumerate() {
-                let u = self.build_dab_compute_uniforms(
-                    brush,
-                    [
-                        (coord.tx * TILE_SIZE as i32) as f32,
-                        (coord.ty * TILE_SIZE as i32) as f32,
-                    ],
-                    is_textured,
-                    tip_layers,
-                    paper_size,
-                    allow_per_dab_paper,
-                    blend_code,
-                    if is_new { -1 } else { slot as i32 },
-                    start,
-                    count,
-                );
-                let off = i * UNIFORM_STRIDE as usize;
-                let src = bytemuck::bytes_of(&u);
-                ubytes[off..off + src.len()].copy_from_slice(src);
-            }
-            queue.write_buffer(&self.dab_compute_uniform_buf, 0, &ubytes);
-            let dst_tex = if is_primary {
-                &self.primary_pool.texture
-            } else {
-                &self.secondary_pool.texture
-            };
-            let dab_compute_pipe = self
-                .dab_compute_pipeline
-                .get_or_init(|| Self::compile_dab_compute_pipeline(device, &self.dab_compute_bgl));
-            for (i, &(_, slot, _, _, _)) in tile_jobs.iter().enumerate() {
-                let dyn_off = (i as u32) * (UNIFORM_STRIDE as u32);
-                {
-                    let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("ink-brush-dab-compute-stream"),
-                        timestamp_writes: None,
-                    });
-                    cp.set_pipeline(dab_compute_pipe);
-                    cp.set_bind_group(0, &cbg, &[dyn_off]);
-                    cp.dispatch_workgroups(16, 16, 1);
-                }
-                encoder.copy_texture_to_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &self.post_scratch_tex,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::TexelCopyTextureInfo {
-                        texture: dst_tex,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d {
-                            x: 0,
-                            y: 0,
-                            z: slot,
-                        },
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::Extent3d {
-                        width: TILE_SIZE as u32,
-                        height: TILE_SIZE as u32,
-                        depth_or_array_layers: 1,
-                    },
-                );
-            }
+            let streams = [ComputeStreamReq {
+                is_primary,
+                brush,
+                jobs: &tile_jobs,
+                blend_code,
+                allow_per_dab_paper,
+            }];
+            self.encode_compute_streams(device, queue, &mut encoder, &streams);
         } else {
             if Self::ensure_uniform_buf(
                 device,
@@ -3648,7 +3594,6 @@ impl GpuBrushEngine {
             max_single_chunk
         };
         let buf_tile_req = jobs.len().min(max_chunk_tiles);
-
         Self::ensure_uniform_buf(
             device,
             &mut self.commit_uniform_buf,

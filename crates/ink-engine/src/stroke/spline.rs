@@ -14,9 +14,31 @@ pub struct CubicBezierSegment {
     pub cp2x: f64,
     pub cp2y: f64,
     pub p3: StrokePoint,
+    /// Cubic Hermite end slopes `[at p0, at p3]` of pressure, per unit Bézier parameter.
+    /// Equal to `p3 - p0` at both ends for plain linear interpolation.
+    pub pressure_tan: [f32; 2],
+    /// Cubic Hermite end slopes `[at p0, at p3]` of base width, per unit Bézier parameter.
+    pub width_tan: [f32; 2],
 }
 
 impl CubicBezierSegment {
+    /// Builds a segment whose pressure/width interpolate linearly between the endpoints.
+    #[inline]
+    pub fn new(p0: StrokePoint, cp1x: f64, cp1y: f64, cp2x: f64, cp2y: f64, p3: StrokePoint) -> Self {
+        let dp = p3.pressure - p0.pressure;
+        let dw = p3.width - p0.width;
+        Self {
+            p0,
+            cp1x,
+            cp1y,
+            cp2x,
+            cp2y,
+            p3,
+            pressure_tan: [dp, dp],
+            width_tan: [dw, dw],
+        }
+    }
+
     /// Evaluates position `(x, y)` and unnormalized tangent `(tx, ty)` at parameter `t` in `[0, 1]`.
     #[inline]
     pub fn eval_pos_tangent(&self, t: f64) -> (f64, f64, f64, f64) {
@@ -41,18 +63,33 @@ impl CubicBezierSegment {
         (x, y, tx, ty)
     }
 
-    /// Linearly interpolates stylus metadata (pressure, width, tilt, twist, velocity, timestamp)
-    /// along the segment at parameter `t`.
+    /// Interpolates stylus metadata along the segment at parameter `t`: pressure and width with
+    /// a monotone cubic Hermite (C1 across knots, no overshoot, see [`Self::pressure_tan`]),
+    /// tilt/twist/velocity/timestamp linearly.
     #[inline]
     pub fn sample_point(&self, t: f64) -> StrokePoint {
         let tc = t.clamp(0.0, 1.0);
         let tf = tc as f32;
         let (x, y, _, _) = self.eval_pos_tangent(tc);
+        let t2 = tf * tf;
+        let t3 = t2 * tf;
+        let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+        let h10 = t3 - 2.0 * t2 + tf;
+        let h01 = -2.0 * t3 + 3.0 * t2;
+        let h11 = t3 - t2;
+        let pressure = h00 * self.p0.pressure
+            + h10 * self.pressure_tan[0]
+            + h01 * self.p3.pressure
+            + h11 * self.pressure_tan[1];
+        let width = h00 * self.p0.width
+            + h10 * self.width_tan[0]
+            + h01 * self.p3.width
+            + h11 * self.width_tan[1];
         StrokePoint {
             x,
             y,
-            pressure: self.p0.pressure + (self.p3.pressure - self.p0.pressure) * tf,
-            width: self.p0.width + (self.p3.width - self.p0.width) * tf,
+            pressure: pressure.clamp(0.0, 1.0),
+            width: width.max(0.0),
             tilt_x: self.p0.tilt_x + (self.p3.tilt_x - self.p0.tilt_x) * tf,
             tilt_y: self.p0.tilt_y + (self.p3.tilt_y - self.p0.tilt_y) * tf,
             twist: interpolate_angle_deg(self.p0.twist, self.p3.twist, tf),
@@ -66,15 +103,65 @@ impl CubicBezierSegment {
     /// Builds a linear (straight-line) cubic Bézier segment between two points.
     #[inline]
     pub fn linear(p0: StrokePoint, p3: StrokePoint) -> Self {
-        Self {
-            cp1x: p0.x + (p3.x - p0.x) / 3.0,
-            cp1y: p0.y + (p3.y - p0.y) / 3.0,
-            cp2x: p0.x + (p3.x - p0.x) * (2.0 / 3.0),
-            cp2y: p0.y + (p3.y - p0.y) * (2.0 / 3.0),
+        Self::new(
             p0,
+            p0.x + (p3.x - p0.x) / 3.0,
+            p0.y + (p3.y - p0.y) / 3.0,
+            p0.x + (p3.x - p0.x) * (2.0 / 3.0),
+            p0.y + (p3.y - p0.y) * (2.0 / 3.0),
             p3,
-        }
+        )
     }
+}
+
+/// Monotone (Fritsch–Butland) slope of a scalar stylus channel at a knot, per unit Bézier
+/// parameter of a segment whose positional speed at that knot is `speed` (`|dPos/dt|`).
+///
+/// Both segments sharing a knot derive the same per-arc-length slope from the same
+/// `(prev, knot, next)` triple, so pressure/width are C1 along the stroke. Local extrema get a
+/// flat slope, so the curve never overshoots its samples (no width bulges, no pressure > 1).
+/// Returns `None` when a neighbouring chord is degenerate (caller keeps the linear slope).
+#[inline]
+fn monotone_knot_slope(
+    v_prev: f32,
+    v: f32,
+    v_next: f32,
+    d_prev: f64,
+    d_next: f64,
+    speed: f64,
+) -> Option<f32> {
+    if d_prev < 1e-3 || d_next < 1e-3 {
+        return None;
+    }
+    let s0 = (v - v_prev) as f64 / d_prev;
+    let s1 = (v_next - v) as f64 / d_next;
+    if s0 * s1 <= 0.0 {
+        return Some(0.0);
+    }
+    let m = 2.0 * s0 * s1 / (s0 + s1);
+    Some((m * speed) as f32)
+}
+
+/// Hermite end slopes for one channel of segment `p1 -> p2`, clamped to the monotone bound
+/// `|m| <= 3 * |delta|`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn monotone_segment_tangents(
+    v0: f32,
+    v1: f32,
+    v2: f32,
+    v3: f32,
+    d01: f64,
+    d12: f64,
+    d23: f64,
+    speed1: f64,
+    speed2: f64,
+) -> [f32; 2] {
+    let delta = v2 - v1;
+    let bound = 3.0 * delta.abs();
+    let m1 = monotone_knot_slope(v0, v1, v2, d01, d12, speed1).unwrap_or(delta);
+    let m2 = monotone_knot_slope(v1, v2, v3, d12, d23, speed2).unwrap_or(delta);
+    [m1.clamp(-bound, bound), m2.clamp(-bound, bound)]
 }
 
 #[inline]
@@ -172,14 +259,33 @@ pub fn centripetal_catmull_rom_to_bezier(
         h2y *= f;
     }
 
-    CubicBezierSegment {
-        p0: p1,
-        cp1x: p1.x + h1x,
-        cp1y: p1.y + h1y,
-        cp2x: p2.x - h2x,
-        cp2y: p2.y - h2y,
-        p3: p2,
-    }
+    // C1 monotone pressure/width along the spline (removes width "kinks" at every input
+    // sample when the pen moves fast or pressure changes quickly).
+    let speed1 = 3.0 * h1x.hypot(h1y);
+    let speed2 = 3.0 * h2x.hypot(h2y);
+    let mut seg = CubicBezierSegment::new(
+        p1,
+        p1.x + h1x,
+        p1.y + h1y,
+        p2.x - h2x,
+        p2.y - h2y,
+        p2,
+    );
+    seg.pressure_tan = monotone_segment_tangents(
+        p0.pressure,
+        p1.pressure,
+        p2.pressure,
+        p3.pressure,
+        d01,
+        d12,
+        d23,
+        speed1,
+        speed2,
+    );
+    seg.width_tan = monotone_segment_tangents(
+        p0.width, p1.width, p2.width, p3.width, d01, d12, d23, speed1, speed2,
+    );
+    seg
 }
 
 /// Generates a provisional Hermite segment spanning `p1 -> p2` before `p3` arrives,
@@ -232,14 +338,26 @@ pub fn generate_provisional_segment(
     let cp2x = p2.x - chord_x * 0.33;
     let cp2y = p2.y - chord_y * 0.33;
 
-    CubicBezierSegment {
-        p0: p1,
-        cp1x: p1.x + h1x,
-        cp1y: p1.y + h1y,
-        cp2x,
-        cp2y,
-        p3: p2,
-    }
+    // Incoming pressure/width slope continues the previous sealed segment's C1 profile;
+    // the unknown far end stays linear until the next knot arrives.
+    let speed1 = 3.0 * h1x.hypot(h1y);
+    let speed2 = 3.0 * (chord_x * 0.33).hypot(chord_y * 0.33);
+    let mut seg = CubicBezierSegment::new(p1, p1.x + h1x, p1.y + h1y, cp2x, cp2y, p2);
+    seg.pressure_tan = monotone_segment_tangents(
+        prev.pressure,
+        p1.pressure,
+        p2.pressure,
+        p2.pressure,
+        d01,
+        d12,
+        0.0,
+        speed1,
+        speed2,
+    );
+    seg.width_tan = monotone_segment_tangents(
+        prev.width, p1.width, p2.width, p2.width, d01, d12, 0.0, speed1, speed2,
+    );
+    seg
 }
 
 /// Converts a complete list of `StrokePoint`s into centripetal Catmull–Rom Bézier segments
@@ -700,5 +818,73 @@ impl ArcLengthResampler {
         self.remainder_phase = phase.clamp(0.0, 0.999_999);
         self.total_arc_length += table.total_length;
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pt(x: f64, pressure: f32) -> StrokePoint {
+        StrokePoint {
+            x,
+            y: 0.0,
+            pressure,
+            width: 20.0 * pressure,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            twist: 0.0,
+            velocity: 1.0,
+            timestamp_ms: x,
+            is_corner: false,
+        }
+    }
+
+    #[test]
+    fn linear_segment_pressure_stays_exactly_linear() {
+        let seg = CubicBezierSegment::linear(pt(0.0, 0.2), pt(10.0, 0.8));
+        for i in 0..=10 {
+            let t = i as f64 / 10.0;
+            let p = seg.sample_point(t).pressure;
+            assert!((p - (0.2 + 0.6 * t as f32)).abs() < 1e-5, "t={t} p={p}");
+        }
+    }
+
+    #[test]
+    fn spline_pressure_is_c1_across_knots_and_never_overshoots() {
+        // Rising then falling pressure sampled 12 px apart (fast stroke).
+        let pressures = [0.10f32, 0.30, 0.65, 0.90, 0.95, 0.70, 0.40, 0.20];
+        let pts: Vec<StrokePoint> = pressures
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| pt(i as f64 * 12.0, p))
+            .collect();
+        let segs = polyline_to_bezier_segments(&pts, 0.0);
+        for (i, seg) in segs.iter().enumerate() {
+            let (lo, hi) = (
+                pts[i].pressure.min(pts[i + 1].pressure),
+                pts[i].pressure.max(pts[i + 1].pressure),
+            );
+            for k in 0..=32 {
+                let p = seg.sample_point(k as f64 / 32.0).pressure;
+                assert!(p >= lo - 1e-5 && p <= hi + 1e-5, "seg {i} overshoot p={p} [{lo},{hi}]");
+            }
+        }
+        // Slope (per unit arc length) must match on both sides of each interior knot.
+        let h = 1e-4;
+        for i in 0..segs.len() - 1 {
+            let (a, b) = (&segs[i], &segs[i + 1]);
+            let len_a = (a.p3.x - a.p0.x).abs();
+            let len_b = (b.p3.x - b.p0.x).abs();
+            let left = (a.sample_point(1.0).pressure - a.sample_point(1.0 - h).pressure) as f64
+                / (h * len_a);
+            let right = (b.sample_point(h).pressure - b.sample_point(0.0).pressure) as f64
+                / (h * len_b);
+            assert!(
+                (left - right).abs() < 2e-3,
+                "pressure slope discontinuity at knot {}: {left} vs {right}",
+                i + 1
+            );
+        }
     }
 }

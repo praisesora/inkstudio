@@ -19,7 +19,7 @@ import { isImeComposing, useI18n } from '../i18n';
 export interface SubToolShortcutModalProps {
   commandId: string;
   targetLabel: string;
-  targetKind: 'subtool' | 'group';
+  targetKind: 'subtool' | 'group' | 'panel';
   currentShortcut: string;
   shortcuts: ShortcutOverrides;
   allCommands: readonly CommandDefinition[];
@@ -127,7 +127,11 @@ export const SubToolShortcutModal: React.FC<SubToolShortcutModalProps> = ({
           <div className="flex items-center gap-1.5 min-w-0">
             <Keyboard className="w-3.5 h-3.5 text-ui-accent shrink-0" />
             <span className="font-medium text-ui-primary truncate">
-              {targetKind === 'group' ? t('Group Shortcut') : t('Sub Tool Shortcut')}
+              {targetKind === 'group'
+                ? t('Group Shortcut')
+                : targetKind === 'panel'
+                  ? t('Panel Shortcut')
+                  : t('Sub Tool Shortcut')}
             </span>
           </div>
           <button
@@ -143,7 +147,11 @@ export const SubToolShortcutModal: React.FC<SubToolShortcutModalProps> = ({
         <div className="p-4 space-y-3">
           <div className="space-y-0.5">
             <div className="text-[11px] text-ui-muted">
-              {targetKind === 'group' ? t('Sub Tool Group') : t('Sub Tool')}
+              {targetKind === 'group'
+                ? t('Sub Tool Group')
+                : targetKind === 'panel'
+                  ? t('Show/Hide Panel')
+                  : t('Sub Tool')}
             </div>
             <div className="text-xs font-medium text-ui-primary truncate">{displayTargetLabel}</div>
           </div>

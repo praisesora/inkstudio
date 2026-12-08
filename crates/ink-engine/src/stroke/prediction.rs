@@ -131,14 +131,14 @@ pub fn build_predicted_segments_at(
                 let cascade_span = (c1x - last_knot.x).hypot(c1y - last_knot.y)
                     + (c2x - c1x).hypot(c2y - c1y);
                 if cascade_span > min_bridge_doc * 0.5 && cascade_span < clamped_dist * 1.6 {
-                    out.push(CubicBezierSegment {
-                        p0: head_anchor,
-                        cp1x: c1x,
-                        cp1y: c1y,
-                        cp2x: c2x,
-                        cp2y: c2y,
-                        p3: catchup_pt,
-                    });
+                    out.push(CubicBezierSegment::new(
+                        head_anchor,
+                        c1x,
+                        c1y,
+                        c2x,
+                        c2y,
+                        catchup_pt,
+                    ));
                 } else {
                     out.push(generate_provisional_segment(head_prev, head_anchor, catchup_pt));
                 }

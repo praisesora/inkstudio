@@ -1271,4 +1271,399 @@ describe('Stylus drawing vs accidental Hand/Pan regressions', () => {
       expect.objectContaining({ phase: 1, pressure: 0.7 }),
     ]);
   });
+
+  it('resets hardware tablet probe backoff immediately on window focus return', async () => {
+    const viewportEl = dom.miniDoc.createElement('div');
+    const surfaceEl = dom.miniDoc.createElement('div');
+    viewportEl.appendChild(surfaceEl);
+
+    mockBridge.pushNativePenSamples.mockResolvedValueOnce(false).mockResolvedValue(true);
+
+    let handlers: ReturnType<typeof useCanvasPointerHandlers> | null = null;
+    function FocusRecoveryHarness() {
+      const vpRef = useRef<HTMLDivElement | null>(viewportEl as any);
+      const resizeOriginRef = useRef({ clientX: 0, clientY: 0 });
+      const resizeStartRef = useRef({ size: 20, hardness: 1 });
+      handlers = useCanvasPointerHandlers({
+        viewportRef: vpRef,
+        dimensions: { width: 1024, height: 1024, dpi: 300 },
+        brushSettings: useToolStore.getState().brushSettings,
+        tool: 'brush',
+        pan: { x: 500, y: 400 },
+        zoom: 1,
+        rotation: 0,
+        flipX: false,
+        flipY: false,
+        isSpaceDown: false,
+        quickPalettePos: null,
+        setQuickPalettePos: () => {},
+        setIsResizingBrush: () => {},
+        resizeOriginRef,
+        resizeStartSettingsRef: resizeStartRef,
+        onStartPan: () => {},
+        onStartRotate: () => {},
+        onPointerDown: () => {},
+        onPointerMove: () => {},
+        onPointerUp: () => {},
+        nativeCanvasActive: true,
+        nativeStrokeOwned: true,
+      });
+      return null;
+    }
+
+    root = createRoot(hostEl as any);
+    act(() => {
+      root!.render(<FocusRecoveryHarness />);
+    });
+
+    // 1. Initial hover gets rejected (hardware tablet claimed active -> arms 1500ms hover backoff)
+    await act(async () => {
+      handlers!.handleCanvasPointerMove({
+        pointerType: 'pen',
+        pointerId: 101,
+        button: -1,
+        buttons: 0,
+        clientX: 120,
+        clientY: 140,
+        pressure: 0,
+        timeStamp: 7000,
+        currentTarget: surfaceEl,
+        preventDefault: () => {},
+        stopPropagation: () => {},
+      } as any);
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    expect(mockBridge.pushNativePenSamples).toHaveBeenCalledTimes(1);
+
+    // 2. While backoff is active, a hover without focus transition is suppressed
+    await act(async () => {
+      handlers!.handleCanvasPointerMove({
+        pointerType: 'pen',
+        pointerId: 101,
+        button: -1,
+        buttons: 0,
+        clientX: 140,
+        clientY: 160,
+        pressure: 0,
+        timeStamp: 7020,
+        currentTarget: surfaceEl,
+        preventDefault: () => {},
+        stopPropagation: () => {},
+      } as any);
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    expect(mockBridge.pushNativePenSamples).toHaveBeenCalledTimes(1);
+
+    // 3. Window focus returns (app switch / taskbar restore): backoff resets immediately so the
+    //    very next pen hover probes Rust without waiting 1500ms or clicking the mouse!
+    await act(async () => {
+      dom.miniWin.dispatchEvent(new Event('focus'));
+      handlers!.handleCanvasPointerMove({
+        pointerType: 'pen',
+        pointerId: 101,
+        button: -1,
+        buttons: 0,
+        clientX: 200,
+        clientY: 220,
+        pressure: 0,
+        timeStamp: 7040,
+        currentTarget: surfaceEl,
+        preventDefault: () => {},
+        stopPropagation: () => {},
+      } as any);
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    expect(mockBridge.pushNativePenSamples).toHaveBeenCalledTimes(2);
+    expect(mockBridge.pushNativePenSamples.mock.calls[1][0][0]).toMatchObject({
+      phase: 0,
+      physX: 300,
+      physY: 330,
+    });
+  });
+
+  it('keeps active native pen stroke alive across premature lostpointercapture while pen stays in contact and ends cleanly on window pointerup', async () => {
+    const viewportEl = dom.miniDoc.createElement('div');
+    const surfaceEl = dom.miniDoc.createElement('div') as any;
+    surfaceEl.setPointerCapture = vi.fn();
+    surfaceEl.hasPointerCapture = vi.fn(() => false);
+    surfaceEl.releasePointerCapture = vi.fn();
+    viewportEl.appendChild(surfaceEl);
+
+    mockBridge.pushNativePenSamples.mockResolvedValue(true);
+
+    let handlers: ReturnType<typeof useCanvasPointerHandlers> | null = null;
+    function CaptureLossHarness() {
+      const vpRef = useRef<HTMLDivElement | null>(viewportEl as any);
+      const resizeOriginRef = useRef({ clientX: 0, clientY: 0 });
+      const resizeStartRef = useRef({ size: 20, hardness: 1 });
+      handlers = useCanvasPointerHandlers({
+        viewportRef: vpRef,
+        dimensions: { width: 1024, height: 1024, dpi: 300 },
+        brushSettings: useToolStore.getState().brushSettings,
+        tool: 'brush',
+        pan: { x: 500, y: 400 },
+        zoom: 1,
+        rotation: 0,
+        flipX: false,
+        flipY: false,
+        isSpaceDown: false,
+        quickPalettePos: null,
+        setQuickPalettePos: () => {},
+        setIsResizingBrush: () => {},
+        resizeOriginRef,
+        resizeStartSettingsRef: resizeStartRef,
+        onStartPan: () => {},
+        onStartRotate: () => {},
+        onPointerDown: () => {},
+        onPointerMove: () => {},
+        onPointerUp: () => {},
+        nativeCanvasActive: true,
+        nativeStrokeOwned: true,
+      });
+      return null;
+    }
+
+    root = createRoot(hostEl as any);
+    act(() => {
+      root!.render(<CaptureLossHarness />);
+    });
+
+    // 1. Start native pen stroke
+    await act(async () => {
+      handlers!.handleCanvasPointerDown({
+        pointerType: 'pen',
+        pointerId: 205,
+        button: 0,
+        buttons: 1,
+        clientX: 100,
+        clientY: 120,
+        pressure: 0.55,
+        timeStamp: 8000,
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: false,
+        altKey: false,
+        currentTarget: surfaceEl,
+        preventDefault: () => {},
+        stopPropagation: () => {},
+      } as any);
+      await Promise.resolve();
+    });
+    expect(mockBridge.pushNativePenSamples).toHaveBeenCalledTimes(1);
+    expect(mockBridge.pushNativePenSamples.mock.calls[0][0][0]).toMatchObject({ phase: 1 });
+
+    // 2. Premature lostpointercapture during window focus settle while pen tip is STILL pressed
+    await act(async () => {
+      handlers!.handleCanvasLostPointerCapture({
+        pointerType: 'pen',
+        pointerId: 205,
+        button: -1,
+        buttons: 1,
+        clientX: 100,
+        clientY: 120,
+        pressure: 0.55,
+        timeStamp: 8005,
+        currentTarget: surfaceEl,
+        preventDefault: () => {},
+        stopPropagation: () => {},
+      } as any);
+      await Promise.resolve();
+    });
+    // Must NOT have terminated the stroke with phase=3!
+    expect(mockBridge.pushNativePenSamples).toHaveBeenCalledTimes(1);
+
+    // 3. Subsequent pen moves continue streaming phase=2 normally
+    await act(async () => {
+      handlers!.handleCanvasPointerMove({
+        pointerType: 'pen',
+        pointerId: 205,
+        button: -1,
+        buttons: 1,
+        clientX: 180,
+        clientY: 200,
+        pressure: 0.7,
+        timeStamp: 8012,
+        ctrlKey: false,
+        shiftKey: false,
+        altKey: false,
+        currentTarget: surfaceEl,
+        preventDefault: () => {},
+        stopPropagation: () => {},
+      } as any);
+      await Promise.resolve();
+    });
+    expect(mockBridge.pushNativePenSamples).toHaveBeenCalledTimes(2);
+    expect(mockBridge.pushNativePenSamples.mock.calls[1][0][0]).toMatchObject({
+      phase: 2,
+      physX: 270,
+      physY: 300,
+      pressure: 0.7,
+    });
+
+    // 4. Pen lifts outside the canvas surface -> capture-phase window fallback listener sends phase=3!
+    const winUp = new Event('pointerup') as any;
+    winUp.pointerType = 'pen';
+    winUp.pointerId = 205;
+    winUp.button = 0;
+    winUp.buttons = 0;
+    winUp.clientX = 200;
+    winUp.clientY = 210;
+    winUp.pressure = 0;
+    await act(async () => {
+      dom.miniWin.dispatchEvent(winUp);
+      await Promise.resolve();
+    });
+    expect(mockBridge.pushNativePenSamples).toHaveBeenCalledTimes(3);
+    expect(mockBridge.pushNativePenSamples.mock.calls[2][0][0]).toMatchObject({
+      phase: 3,
+      physX: 300,
+      physY: 315,
+    });
+  });
+
+  it('adopts in-contact pen pointermove when WebView2 swallows pointerdown on activation without hijacking off-canvas UI drags', async () => {
+    const viewportEl = dom.miniDoc.createElement('div');
+    const surfaceEl = dom.miniDoc.createElement('div');
+    viewportEl.appendChild(surfaceEl);
+
+    mockBridge.pushNativePenSamples.mockResolvedValue(true);
+
+    let handlers: ReturnType<typeof useCanvasPointerHandlers> | null = null;
+    function AdoptionHarness() {
+      const vpRef = useRef<HTMLDivElement | null>(viewportEl as any);
+      const resizeOriginRef = useRef({ clientX: 0, clientY: 0 });
+      const resizeStartRef = useRef({ size: 20, hardness: 1 });
+      handlers = useCanvasPointerHandlers({
+        viewportRef: vpRef,
+        dimensions: { width: 1024, height: 1024, dpi: 300 },
+        brushSettings: useToolStore.getState().brushSettings,
+        tool: 'brush',
+        pan: { x: 500, y: 400 },
+        zoom: 1,
+        rotation: 0,
+        flipX: false,
+        flipY: false,
+        isSpaceDown: false,
+        quickPalettePos: null,
+        setQuickPalettePos: () => {},
+        setIsResizingBrush: () => {},
+        resizeOriginRef,
+        resizeStartSettingsRef: resizeStartRef,
+        onStartPan: () => {},
+        onStartRotate: () => {},
+        onPointerDown: () => {},
+        onPointerMove: () => {},
+        onPointerUp: () => {},
+        nativeCanvasActive: true,
+        nativeStrokeOwned: true,
+      });
+      return null;
+    }
+
+    root = createRoot(hostEl as any);
+    act(() => {
+      root!.render(<AdoptionHarness />);
+    });
+
+    // 1. Swallowed pointerdown on window activation: first event on canvas is in-contact pointermove
+    await act(async () => {
+      handlers!.handleCanvasPointerMove({
+        pointerType: 'pen',
+        pointerId: 301,
+        button: -1,
+        buttons: 1,
+        clientX: 160,
+        clientY: 180,
+        pressure: 0.65,
+        timeStamp: 9000,
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: false,
+        altKey: false,
+        currentTarget: surfaceEl,
+        preventDefault: () => {},
+        stopPropagation: () => {},
+      } as any);
+      await Promise.resolve();
+    });
+    expect(mockBridge.pushNativePenSamples).toHaveBeenCalledTimes(1);
+    expect(mockBridge.pushNativePenSamples.mock.calls[0][0][0]).toMatchObject({
+      phase: 1,
+      physX: 240,
+      physY: 270,
+      pressure: 0.65,
+    });
+
+    // Subsequent move continues as phase=2 and pointerup ends with phase=3
+    await act(async () => {
+      handlers!.handleCanvasPointerMove({
+        pointerType: 'pen',
+        pointerId: 301,
+        button: -1,
+        buttons: 1,
+        clientX: 220,
+        clientY: 240,
+        pressure: 0.75,
+        timeStamp: 9008,
+        ctrlKey: false,
+        shiftKey: false,
+        altKey: false,
+        currentTarget: surfaceEl,
+        preventDefault: () => {},
+        stopPropagation: () => {},
+      } as any);
+      await Promise.resolve();
+    });
+    expect(mockBridge.pushNativePenSamples).toHaveBeenCalledTimes(2);
+    expect(mockBridge.pushNativePenSamples.mock.calls[1][0][0]).toMatchObject({ phase: 2 });
+
+    await act(async () => {
+      handlers!.handleCanvasPointerUp({
+        pointerType: 'pen',
+        pointerId: 301,
+        button: 0,
+        buttons: 0,
+        clientX: 220,
+        clientY: 240,
+        pressure: 0,
+        timeStamp: 9016,
+        currentTarget: surfaceEl,
+        preventDefault: () => {},
+        stopPropagation: () => {},
+      } as any);
+      await Promise.resolve();
+    });
+    expect(mockBridge.pushNativePenSamples).toHaveBeenCalledTimes(3);
+    expect(mockBridge.pushNativePenSamples.mock.calls[2][0][0]).toMatchObject({ phase: 3 });
+
+    // 2. Off-canvas UI drag (pointerdown started on a sidebar slider outside the canvas surface):
+    //    crossing onto the canvas MUST NOT hijack the UI drag as a canvas stroke!
+    const sidebarSlider = dom.miniDoc.createElement('div');
+    const sidebarDown = new Event('pointerdown') as any;
+    sidebarDown.pointerType = 'pen';
+    sidebarDown.pointerId = 302;
+    Object.defineProperty(sidebarDown, 'target', { value: sidebarSlider });
+    await act(async () => {
+      dom.miniWin.dispatchEvent(sidebarDown);
+      handlers!.handleCanvasPointerMove({
+        pointerType: 'pen',
+        pointerId: 302,
+        button: -1,
+        buttons: 1,
+        clientX: 300,
+        clientY: 300,
+        pressure: 0.8,
+        timeStamp: 9050,
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: false,
+        altKey: false,
+        currentTarget: surfaceEl,
+        preventDefault: () => {},
+        stopPropagation: () => {},
+      } as any);
+      await Promise.resolve();
+    });
+    expect(mockBridge.pushNativePenSamples).toHaveBeenCalledTimes(3);
+  });
 });

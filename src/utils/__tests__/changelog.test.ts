@@ -8,12 +8,30 @@ import {
 } from '../changelog';
 
 describe('changelog parser', () => {
-  it('parses bundled CHANGELOG.md including v2.0.1, v2.0.0, v1.2.2, v1.2.1, v1.2.0, v1.1.0, v1.0.4, v1.0.3, v1.0.2, and v1.0.1 sections', () => {
+  it('parses bundled CHANGELOG.md including v2.0.2, v2.0.1, v2.0.0, v1.2.2, v1.2.1, v1.2.0, v1.1.0, v1.0.4, v1.0.3, v1.0.2, and v1.0.1 sections', () => {
     const entries = getChangelogEntries();
-    expect(entries.length).toBeGreaterThanOrEqual(10);
+    expect(entries.length).toBeGreaterThanOrEqual(11);
 
     const latest = getChangelogForVersion();
-    expect(latest?.version).toBe('2.0.1');
+    expect(latest?.version).toBe('2.0.2');
+
+    const v202 = getChangelogForVersion('2.0.2');
+    expect(v202).toBeDefined();
+    expect(v202?.version).toBe('2.0.2');
+    expect(v202?.sections.map((s) => s.title)).toEqual([
+      'New',
+      'Improvements',
+      'Bug Fixes',
+    ]);
+    expect(v202?.sections[0].items).toContain(
+      "Added a canvas `Grid` (`View` -> `Grid`, `Ctrl+'`) with adjustable size and subdivisions. It's only a guide and never shows up in your artwork or exports"
+    );
+    expect(v202?.sections[1].items).toContain(
+      'Panel shortcuts now show next to each panel in the `Window` menu'
+    );
+    expect(v202?.sections[2].items).toContain(
+      'Fixed the brush cursor circle staying stuck on screen after lifting your finger off the touchscreen'
+    );
 
     const v201 = getChangelogForVersion('2.0.1');
     expect(v201).toBeDefined();

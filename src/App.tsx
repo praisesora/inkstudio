@@ -8,6 +8,7 @@ import {
   LayerColorLabel,
   LayerItem,
   LayerTreeDelta,
+  isFolderLikeLayer,
 } from './types/editor';
 import {
   AnimationCelInsertMode,
@@ -28,6 +29,7 @@ import {
   clearNativeLayer,
   deleteNativeLayer,
   duplicateNativeLayer,
+  flattenNativeDocument,
   fromNativeLayerNodeMeta,
   initNativeEngineBridge,
   nativeSelectionFillColor,
@@ -52,6 +54,10 @@ import {
   isBackgroundLayerId,
   useLayerManager,
 } from './hooks/useLayerManager';
+import {
+  computeMoveLayerStep,
+  getAdjacentVisibleLayerId,
+} from './hooks/layerManager/layerTreeOps';
 import { useCollabSync } from './hooks/useCollabSync';
 import { useTonalAndFilterActions } from './hooks/useTonalAndFilterActions';
 import { useAppMenuSections } from './hooks/useAppMenuSections';
@@ -1179,50 +1185,70 @@ export function App() {
     [collab.isConnected, collab.isReconnecting, collab.myRole, collab.canEditLayerById, showToast]
   );
 
-  const handleMergeDown = useCallback(() => {
-    if (collab.isConnected || collab.isReconnecting) {
-      if (collab.myRole === 'viewer') {
-        showToast(t('Viewers have read-only access'));
-        return;
-      }
-      const delPerm = collab.canDeleteLayerById(layerMgr.activeLayerId);
-      if (!delPerm.allowed) {
-        showToast(delPerm.reason || t('Cannot merge a protected layer'));
-        return;
-      }
-      const activeIdx = layerMgr.layers.findIndex((l) => l.id === layerMgr.activeLayerId);
-      const belowLayer =
-        activeIdx >= 0
-          ? layerMgr.layers.slice(activeIdx + 1).find((l) => l.type === 'raster')
-          : undefined;
-      if (belowLayer) {
-        const belowPerm = collab.canEditLayerById(belowLayer.id);
-        if (!belowPerm.allowed) {
-          showToast(belowPerm.reason || t('Target layer below is locked by its owner'));
+  const handleMergeDown = useCallback(
+    (targetLayerId?: string) => {
+      const srcId = targetLayerId || layerMgr.activeLayerId;
+      if (collab.isConnected || collab.isReconnecting) {
+        if (collab.myRole === 'viewer') {
+          showToast(t('Viewers have read-only access'));
           return;
         }
+        const delPerm = collab.canDeleteLayerById(srcId);
+        if (!delPerm.allowed) {
+          showToast(delPerm.reason || t('Cannot merge a protected layer'));
+          return;
+        }
+        const activeIdx = layerMgr.layers.findIndex((l) => l.id === srcId);
+        const belowLayer =
+          activeIdx >= 0
+            ? layerMgr.layers.slice(activeIdx + 1).find((l) => l.type === 'raster')
+            : undefined;
+        if (belowLayer) {
+          const belowPerm = collab.canEditLayerById(belowLayer.id);
+          if (!belowPerm.allowed) {
+            showToast(belowPerm.reason || t('Target layer below is locked by its owner'));
+            return;
+          }
+        }
       }
-    }
-    const res = layerMgr.mergeDown();
-    if (res) {
-      documentStoreActions.markDocumentDirty(activeDocumentId, true);
-      autoActionStoreActions.recordStep('merge-down', t('Merge Down'));
-      showToast(t('Merged layer down'));
-    } else {
-      showToast(t('Cannot merge down: need an unlocked raster layer below'));
-    }
-  }, [
-    collab.isConnected,
-    collab.isReconnecting,
-    collab.myRole,
-    collab.canDeleteLayerById,
-    collab.canEditLayerById,
-    layerMgr.activeLayerId,
-    layerMgr.layers,
-    layerMgr.mergeDown,
-    activeDocumentId,
-    showToast,
-  ]);
+      const runMerge = () => {
+        const res = layerMgr.mergeDown(srcId);
+        if (res) {
+          documentStoreActions.markDocumentDirty(activeDocumentId, true);
+          autoActionStoreActions.recordStep('merge-down', t('Merge Down'));
+          showToast(t('Merged layer down'));
+        } else {
+          showToast(t('Cannot merge down: need an unlocked raster layer below'));
+        }
+      };
+      if (selectionTools.selection?.floating || selectionTools.transformSession?.active) {
+        void (async () => {
+          if (selectionTools.selection?.floating) {
+            await selectionTools.handleCommitFloatingSelection();
+          }
+          if (selectionTools.transformSession?.active) {
+            await selectionTools.handleApplyTransform();
+          }
+          runMerge();
+        })();
+        return;
+      }
+      runMerge();
+    },
+    [
+      collab.isConnected,
+      collab.isReconnecting,
+      collab.myRole,
+      collab.canDeleteLayerById,
+      collab.canEditLayerById,
+      layerMgr.activeLayerId,
+      layerMgr.layers,
+      layerMgr.mergeDown,
+      activeDocumentId,
+      selectionTools,
+      showToast,
+    ]
+  );
 
   const handleMergeFolder = useCallback(
     (folderId?: string) => {
@@ -1397,6 +1423,218 @@ export function App() {
     },
     [checkCollabLayerEdit, layerMgr.reorderLayers]
   );
+
+  // --- Layer stack navigation & quick toggles (CSP / Photoshop parity) ---
+  const handleSelectAdjacentLayer = useCallback(
+    (direction: 'up' | 'down') => {
+      const nextId = getAdjacentVisibleLayerId(layerMgr.layers, layerMgr.activeLayerId, direction);
+      if (!nextId || nextId === layerMgr.activeLayerId) return;
+      layerMgr.setActiveLayerId(nextId);
+      const name = layerMgr.layers.find((l) => l.id === nextId)?.name;
+      if (name) showToast(t('Layer: {name}', { name }));
+    },
+    [layerMgr.layers, layerMgr.activeLayerId, layerMgr.setActiveLayerId, showToast]
+  );
+
+  const handleMoveActiveLayer = useCallback(
+    (direction: 'up' | 'down') => {
+      const id = layerMgr.activeLayerId;
+      if (!id) return;
+      if (!computeMoveLayerStep(layerMgr.layers, id, direction)) {
+        showToast(
+          direction === 'up' ? t('Layer is already at the top') : t('Layer is already at the bottom')
+        );
+        return;
+      }
+      handleGuardedMoveLayer(id, direction);
+    },
+    [layerMgr.activeLayerId, layerMgr.layers, handleGuardedMoveLayer, showToast]
+  );
+
+  const handleToggleActiveLayerProperty = useCallback(
+    (prop: 'clipping' | 'alphaLock' | 'lock' | 'visibility') => {
+      const layer = layerMgr.activeLayer;
+      if (!layer) return;
+      const id = layer.id;
+      if (prop === 'clipping') {
+        if (!checkCollabLayerEdit(id)) return;
+        layerMgr.toggleClipping(id);
+        autoActionStoreActions.recordStep('toggle-clipping', t('Toggle Clipping Mask'));
+        showToast(layer.clipped ? t('Clipping: OFF') : t('Clipping: ON'));
+      } else if (prop === 'alphaLock') {
+        if (isFolderLikeLayer(layer)) return;
+        if (!checkCollabLayerEdit(id)) return;
+        layerMgr.toggleAlphaLock(id);
+        showToast(
+          layer.alphaLocked ? t('Lock Transparent Pixels: OFF') : t('Lock Transparent Pixels: ON')
+        );
+      } else if (prop === 'lock') {
+        if ((collab.isConnected || collab.isReconnecting) && !checkCollabLayerEdit(id)) return;
+        collab.handleToggleLock(id);
+        showToast(layer.locked ? t('Layer unlocked') : t('Layer locked'));
+      } else {
+        collab.handleToggleVisibility(id);
+      }
+    },
+    [
+      layerMgr.activeLayer,
+      layerMgr.toggleClipping,
+      layerMgr.toggleAlphaLock,
+      checkCollabLayerEdit,
+      collab.isConnected,
+      collab.isReconnecting,
+      collab.handleToggleLock,
+      collab.handleToggleVisibility,
+      showToast,
+    ]
+  );
+
+  const handleMergeVisibleToNewLayer = useCallback(async () => {
+    if ((collab.isConnected || collab.isReconnecting) && collab.myRole === 'viewer') {
+      showToast(t('Viewers have read-only access'));
+      return;
+    }
+    const docId = activeDocumentId;
+    if (!docId) return;
+    if (selectionTools.selection?.floating) {
+      await selectionTools.handleCommitFloatingSelection();
+    }
+    if (selectionTools.transformSession?.active) {
+      await selectionTools.handleApplyTransform();
+    }
+    drawing.flushPendingHistoryTasks();
+    try {
+      const flat = await flattenNativeDocument(docId, { fillWhiteBackground: false });
+      if (!flat || flat.width <= 0 || flat.height <= 0) {
+        showToast(t('Nothing visible to merge'));
+        return;
+      }
+      let hasVisiblePixels = false;
+      for (let i = 3; i < flat.rgba.length; i += 4) {
+        if (flat.rgba[i] > 0) {
+          hasVisiblePixels = true;
+          break;
+        }
+      }
+      if (!hasVisiblePixels) {
+        showToast(t('Nothing visible to merge'));
+        return;
+      }
+      const canvas = new OffscreenCanvas(flat.width, flat.height);
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      ctx.putImageData(new ImageData(flat.rgba, flat.width, flat.height), 0, 0);
+      const blob = await canvas.convertToBlob({ type: 'image/png' });
+      const file = new File([blob], `${t('Merged Visible')}.png`, { type: 'image/png' });
+      await layerMgr.importImageFileAsLayer(file);
+      documentStoreActions.markDocumentDirty(docId, true);
+      showToast(t('Merged visible layers into a new layer'));
+    } catch (err) {
+      console.warn('[MergeVisible] failed:', err);
+      showToast(t('Could not merge visible layers'));
+    }
+  }, [
+    collab.isConnected,
+    collab.isReconnecting,
+    collab.myRole,
+    activeDocumentId,
+    selectionTools,
+    drawing.flushPendingHistoryTasks,
+    layerMgr.importImageFileAsLayer,
+    showToast,
+  ]);
+
+  // --- Selection helpers with amount dialogs (menu items used to apply a fixed 5px) ---
+  const selectionAmountMemoryRef = useRef({ expand: 5, contract: 5, feather: 5 });
+  const handlePromptSelectionAmount = useCallback(
+    async (kind: 'expand' | 'contract' | 'feather') => {
+      const titles = {
+        expand: t('Expand Selection'),
+        contract: t('Contract Selection'),
+        feather: t('Feather Selection'),
+      } as const;
+      const value = await uiStoreActions.promptNumber({
+        title: titles[kind],
+        message:
+          kind === 'feather'
+            ? t('Soften the selection edge by this radius.')
+            : kind === 'expand'
+              ? t('Grow the selection outward by this amount.')
+              : t('Shrink the selection inward by this amount.'),
+        confirmLabel: t('Apply'),
+        numberInput: {
+          label: kind === 'feather' ? t('Radius') : t('Amount'),
+          value: selectionAmountMemoryRef.current[kind],
+          min: 1,
+          max: 500,
+          unit: t('px'),
+        },
+      });
+      if (value === null) return;
+      const amount = Math.round(value);
+      selectionAmountMemoryRef.current[kind] = amount;
+      if (kind === 'expand') selectionTools.handleExpandSelection(amount);
+      else if (kind === 'contract') selectionTools.handleContractSelection(amount);
+      else selectionTools.handleFeatherSelection(amount);
+    },
+    [selectionTools]
+  );
+
+  const handleCropToSelection = useCallback(() => {
+    if ((collab.isConnected || collab.isReconnecting) && collab.myRole === 'viewer') {
+      showToast(t('Viewers have read-only access'));
+      return;
+    }
+    const b = selectionTools.selection?.bounds;
+    if (!b || b.width < 1 || b.height < 1) {
+      showToast(t('Make a selection first'));
+      return;
+    }
+    const x0 = Math.max(0, Math.floor(b.x));
+    const y0 = Math.max(0, Math.floor(b.y));
+    const x1 = Math.min(dimensions.width, Math.ceil(b.x + b.width));
+    const y1 = Math.min(dimensions.height, Math.ceil(b.y + b.height));
+    if (x1 - x0 < 1 || y1 - y0 < 1) {
+      showToast(t('Selection is outside the canvas'));
+      return;
+    }
+    if (x0 === 0 && y0 === 0 && x1 === dimensions.width && y1 === dimensions.height) {
+      showToast(t('Selection already covers the whole canvas'));
+      return;
+    }
+    const runCrop = () => {
+      docLifecycle.handleResizeCanvas({
+        width: x1 - x0,
+        height: y1 - y0,
+        dpi: dimensions.dpi,
+        scaleContent: false,
+        offsetX: -x0,
+        offsetY: -y0,
+      });
+      showToast(t('Cropped canvas to selection'));
+    };
+    if (selectionTools.selection?.floating || selectionTools.transformSession?.active) {
+      void (async () => {
+        if (selectionTools.selection?.floating) {
+          await selectionTools.handleCommitFloatingSelection();
+        }
+        if (selectionTools.transformSession?.active) {
+          await selectionTools.handleApplyTransform();
+        }
+        runCrop();
+      })();
+      return;
+    }
+    runCrop();
+  }, [
+    collab.isConnected,
+    collab.isReconnecting,
+    collab.myRole,
+    selectionTools,
+    dimensions,
+    docLifecycle.handleResizeCanvas,
+    showToast,
+  ]);
 
   const handleGuardedToggleLayerColor = useCallback(
     (id: string) => {
@@ -2006,6 +2244,15 @@ export function App() {
     handleExpandSelection: selectionTools.handleExpandSelection,
     handleContractSelection: selectionTools.handleContractSelection,
     handleFeatherSelection: selectionTools.handleFeatherSelection,
+    handlePromptSelectionAmount,
+    handleSelectLayerPixels: () => selectionTools.handleSelectLayerPixels(),
+    handleCropToSelection,
+    handleQuickTransformLayer: selectionTools.handleQuickTransformLayer,
+    handleMergeVisibleToNewLayer: () => void handleMergeVisibleToNewLayer(),
+    handleSelectAdjacentLayer,
+    handleMoveActiveLayer,
+    handleToggleActiveLayerProperty,
+    rotateViewBy: nav.rotateBy,
     handleAddLayer: handleRecordedAddLayer,
     handleFillScreentone: tonalActions.handleFillScreentone,
     toggleTone: handleToggleTone,
@@ -2366,6 +2613,7 @@ export function App() {
       onEditVectorLayer={shapeFillTools.openLayerForEditing}
       onRasterizeLayer={handleRasterizeLayer}
       onMergeFolder={handleMergeFolder}
+      onSelectLayerPixels={selectionTools.handleSelectLayerPixels}
       onPlayAutoAction={handlePlayAutoAction}
       externalFileDropTarget={externalFileDrop.activeDropTarget}
     >
@@ -2373,12 +2621,7 @@ export function App() {
         layers={layerMgr.layers}
         layersSessionId={layerMgr.layersSessionId}
         activeLayerId={layerMgr.activeLayerId}
-        needsAdaptiveFitRef={docLifecycle.needsAdaptiveFitRef}
-        pendingFitDimsRef={docLifecycle.pendingFitDimsRef}
-        autoCreatedInitialDocIdRef={docLifecycle.autoCreatedInitialDocIdRef}
         resetToNewCanvas={layerMgr.resetToNewCanvas}
-        resetZoomAndCenter={nav.resetZoomAndCenter}
-        resetHistory={drawing.resetHistory}
         onSelectDocument={docLifecycle.handleSelectDocument}
         onOpenFilePaths={docLifecycle.handleOpenFilePaths}
       />
@@ -2400,11 +2643,21 @@ export function App() {
         isPipetteSamplingRef={shapeFillTools.isPipetteSamplingRef}
         handleUndo={handleUndo}
         redo={handleRedo}
-        handleAddLayer={collab.handleAddLayer}
+        handleAddLayer={handleRecordedAddLayer}
         handleTriggerOpenFile={docLifecycle.handleTriggerOpenFile}
         handleSave={docLifecycle.handleSave}
         handleSaveAs={docLifecycle.handleSaveAs}
-        duplicateLayer={layerMgr.duplicateLayer}
+        duplicateLayer={handleRecordedDuplicateLayer}
+        handleMergeDown={handleMergeDown}
+        handleMergeVisibleToNewLayer={handleMergeVisibleToNewLayer}
+        handleSelectAdjacentLayer={handleSelectAdjacentLayer}
+        handleMoveActiveLayer={handleMoveActiveLayer}
+        handleToggleActiveLayerProperty={handleToggleActiveLayerProperty}
+        handleSelectLayerPixels={selectionTools.handleSelectLayerPixels}
+        handleQuickTransformLayer={selectionTools.handleQuickTransformLayer}
+        handleFillSelectionColor={selectionTools.handleFillSelectionColor}
+        handleCropToSelection={handleCropToSelection}
+        rotateViewBy={nav.rotateBy}
         handleCutSelection={selectionTools.handleCutSelection}
         handleCopySelection={selectionTools.handleCopySelection}
         handleCopySelectedLayer={docLifecycle.handleCopySelectedLayer}

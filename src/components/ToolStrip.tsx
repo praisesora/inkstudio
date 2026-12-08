@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useRef } from 'react';
 import {
   Paintbrush,
   Eraser,
@@ -24,6 +24,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { ToolType } from '../types/editor';
+import { FINGER_ASSIGNABLE_TOOLS } from '../types/touch';
 import { LiquifyIcon } from './LiquifyIcon';
 import {
   useToolStore,
@@ -52,8 +53,12 @@ export const ToolStrip: React.FC<ToolStripProps> = React.memo(
     const secondaryColor = useToolStore((s) => s.secondaryColor);
     const isTransparentColor = useToolStore((s) => s.isTransparentColor);
     const isHidden = useUiStore((s) => s.isLeftPanelHidden);
+    const touchGestures = useUiStore((s) => s.appSettings.touchGestures);
     const hasOpenDocument = useDocumentStore(selectHasOpenDocument);
     const straightRulerEnabled = useDocumentStore((s) => Boolean(s.straightRuler?.enabled));
+    const lastPointerTypeRef = useRef<string>('mouse');
+    const isDualFingerToolMode =
+      touchGestures.useToolsWithFinger && touchGestures.singleSwipe === 'different-tool';
 
     const handleToggleTransparent = () => {
       if (onToggleTransparentColor) {
@@ -161,15 +166,39 @@ export const ToolStrip: React.FC<ToolStripProps> = React.memo(
             .filter((item) => !item.hidden)
             .map((item) => {
             const isActive = currentTool === item.id;
+            const isFingerAssigned =
+              isDualFingerToolMode && touchGestures.fingerTool === item.id;
             return (
               <React.Fragment key={item.id}>
                 <button
                   type="button"
                   data-testid={`toolstrip-${item.id}-btn`}
-                  onClick={() =>
-                    item.onClick ? item.onClick() : toolStoreActions.selectTool(item.id)
+                  data-finger-tool={isFingerAssigned ? 'true' : undefined}
+                  onPointerDown={(e) => {
+                    lastPointerTypeRef.current = e.pointerType || 'mouse';
+                  }}
+                  onClick={() => {
+                    const ptrType = lastPointerTypeRef.current;
+                    lastPointerTypeRef.current = 'mouse';
+                    if (
+                      isDualFingerToolMode &&
+                      ptrType === 'touch' &&
+                      FINGER_ASSIGNABLE_TOOLS.includes(item.id)
+                    ) {
+                      uiStoreActions.updateTouchGestures({ fingerTool: item.id });
+                      uiStoreActions.showToast(
+                        t('Finger tool: {tool}', { tool: item.label.replace(/\s*\([^)]*\)$/, '') })
+                      );
+                      return;
+                    }
+                    if (item.onClick) item.onClick();
+                    else toolStoreActions.selectTool(item.id);
+                  }}
+                  title={
+                    isFingerAssigned
+                      ? `${item.label} — ${t('Finger tool')}`
+                      : item.label
                   }
-                  title={item.label}
                   className={`relative w-8 h-7 rounded-ui-sm flex items-center justify-center transition-colors cursor-pointer ${
                     isActive
                       ? 'bg-ui-control-active text-ui-accent'
@@ -180,6 +209,12 @@ export const ToolStrip: React.FC<ToolStripProps> = React.memo(
                     <span className="absolute left-0 top-1.5 bottom-1.5 w-[2px] rounded-full bg-ui-accent" />
                   )}
                   {item.icon}
+                  {isFingerAssigned && (
+                    <span
+                      data-testid={`toolstrip-finger-badge-${item.id}`}
+                      className="absolute right-0.5 bottom-0.5 w-1.5 h-1.5 rounded-full bg-ui-accent ring-1 ring-ui-panel"
+                    />
+                  )}
                 </button>
                 {item.dividerAfter && <div className="w-4 border-t border-ui-subtle my-1" />}
               </React.Fragment>

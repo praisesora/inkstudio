@@ -40,6 +40,9 @@ import {
   GradientRepeatMode,
   GradientType,
   LiquifyMode,
+  LiquifyTarget,
+  LIQUIFY_TARGET_OPTIONS,
+  resolveLiquifyTarget,
   PenToolMode,
   RetouchMode,
   ShapeDrawMode,
@@ -1714,11 +1717,23 @@ const LiquifyOptionsSegment: React.FC = React.memo(() => {
           onChange={(v) => toolStoreActions.updateLiquifySettings({ hardness: v })}
         />
       </div>
-      <ToggleChip
-        active={Boolean(ls.multiLayer)}
-        label={t('Multi-Layer')}
-        onClick={() => toolStoreActions.updateLiquifySettings({ multiLayer: !ls.multiLayer })}
-      />
+      <BarDivider />
+      <select
+        aria-label={t('Liquify Target Layers')}
+        data-testid="liquify-target-select"
+        title={t('Which layers Liquify warps')}
+        value={resolveLiquifyTarget(ls)}
+        onChange={(e) =>
+          toolStoreActions.updateLiquifySettings({ target: e.target.value as LiquifyTarget })
+        }
+        className={compactSelectClass}
+      >
+        {LIQUIFY_TARGET_OPTIONS.map((opt) => (
+          <option key={opt.value} value={opt.value}>
+            {t(opt.label)}
+          </option>
+        ))}
+      </select>
     </>
   );
 });

@@ -2525,3 +2525,195 @@ fn test_gpu_cursor_draws_pro_procedural_tip_silhouettes() {
         }
     }
 }
+
+#[test]
+fn test_dx12_reset_active_interactions_unblocks_next_pen_stroke_after_deactivation() {
+    use std::sync::atomic::Ordering;
+
+    let _guard = lock_dx12();
+    let (handle, mut producers) = match EngineHandle::spawn(
+        SurfaceTarget::Headless {
+            width: 1024,
+            height: 768,
+        },
+        EngineConfig {
+            doc_width: 1024,
+            doc_height: 768,
+            show_checkerboard: true,
+            matte_color: [0.086, 0.086, 0.086, 1.0],
+            memory_budget: MemoryBudgetConfig {
+                vram_budget_bytes: 64 * 1024 * 1024,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    ) {
+        Ok(pair) => pair,
+        Err(err) => {
+            eprintln!("Skipping DX12 reset_active_interactions test (no adapter available): {err}");
+            return;
+        }
+    };
+
+    {
+        let docs = handle.documents();
+        let mut mgr = docs.write();
+        mgr.create_document(
+            "focus-reset-doc",
+            "Focus Reset Doc",
+            CanvasDimensions {
+                width: 1024,
+                height: 768,
+                dpi: 300,
+            },
+            CanvasColorMode::Color,
+            "#ffffff",
+            60.0,
+        );
+    }
+    handle.send_command(EngineCommand::SyncActiveDocument);
+    handle.send_command(EngineCommand::SetVisible(true));
+    handle.send_command(EngineCommand::SetViewport(ViewportRect {
+        x_px: 0,
+        y_px: 0,
+        width_px: 1024,
+        height_px: 768,
+        dpr: 1.0,
+    }));
+    handle.send_command(EngineCommand::SetCamera(CameraState {
+        pan_x: 512.0,
+        pan_y: 384.0,
+        zoom: 1.0,
+        rotation: 0.0,
+        flip_x: false,
+        flip_y: false,
+    }));
+    handle.send_command(EngineCommand::SetCollabPointsEnabled(true));
+    handle.send_command(EngineCommand::SetFullBrushConfig(Box::new(
+        NativeBrushConfig {
+            fg_color: [0.9, 0.1, 0.1],
+            size: 16.0,
+            hardness: 0.95,
+            spacing: 0.15,
+            stabilization: 0.0,
+            smoothing: false,
+            post_correction: 0,
+            ..Default::default()
+        },
+    )));
+    std::thread::sleep(Duration::from_millis(60));
+
+    // 1. Start an unfinished WinTab (backend 1) pen stroke — simulating window deactivation
+    //    before pen-up (phase 3) ever reached the engine.
+    let base_ts = clock::now_ms();
+    assert!(producers.wintab.push(NativeInputSample {
+        phys_x: 200.0,
+        phys_y: 200.0,
+        pressure: 0.75,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        twist: 0.0,
+        timestamp_ms: base_ts,
+        phase: 1,
+        buttons: 1,
+        backend: 1,
+    }));
+    assert!(producers.wintab.push(NativeInputSample {
+        phys_x: 260.0,
+        phys_y: 230.0,
+        pressure: 0.8,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        twist: 0.0,
+        timestamp_ms: base_ts + 8.0,
+        phase: 2,
+        buttons: 1,
+        backend: 1,
+    }));
+
+    let stroke_flag = handle.stroke_active_flag();
+    let active_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < active_deadline && !stroke_flag.load(Ordering::Acquire) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        stroke_flag.load(Ordering::Acquire),
+        "WinTab stroke must become active before deactivation reset"
+    );
+
+    // 2. Send ResetActiveInteractions (fired on blur/minimize) — must cleanly commit & clear
+    //    active_stroke_backend so the next stylus stroke works immediately with zero mouse click!
+    handle.send_command(EngineCommand::ResetActiveInteractions);
+
+    let mut first_commit = false;
+    let reset_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < reset_deadline
+        && (!first_commit || stroke_flag.load(Ordering::Acquire))
+    {
+        for ev in handle.events().try_iter() {
+            if matches!(ev, EngineEvent::StrokeCommitted { .. }) {
+                first_commit = true;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        first_commit,
+        "ResetActiveInteractions must commit any interrupted in-progress stroke"
+    );
+    assert!(
+        !stroke_flag.load(Ordering::Acquire),
+        "ResetActiveInteractions must clear stroke_active_flag"
+    );
+
+    // 3. Immediately start a brand-new pen stroke on backend 2 (Windows Ink / WebView2 bridge)
+    //    WITHOUT any intervening mouse click or hover event.
+    let ts2 = clock::now_ms();
+    for i in 0..12usize {
+        let phase = if i == 0 {
+            1
+        } else if i == 11 {
+            3
+        } else {
+            2
+        };
+        assert!(producers.winink.push(NativeInputSample {
+            phys_x: 350.0 + i as f32 * 18.0,
+            phys_y: 420.0 + i as f32 * 10.0,
+            pressure: if phase == 3 { 0.0 } else { 0.7 },
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            twist: 0.0,
+            timestamp_ms: ts2 + i as f64 * 8.0,
+            phase,
+            buttons: if phase == 3 { 0 } else { 1 },
+            backend: 2,
+        }));
+    }
+
+    let mut second_points = None;
+    let commit2_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < commit2_deadline && second_points.is_none() {
+        for ev in handle.events().try_iter() {
+            if let EngineEvent::StrokeCommitted {
+                dirty_rect, points, ..
+            } = ev
+            {
+                assert!(!dirty_rect.is_empty());
+                second_points = Some(points);
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let pts2 = second_points
+        .expect("Post-reactivation pen stroke must commit cleanly without needing a mouse click");
+    assert!(
+        pts2.len() >= 10,
+        "Expected full post-reactivation stroke points, got {}",
+        pts2.len()
+    );
+
+    handle.shutdown();
+}

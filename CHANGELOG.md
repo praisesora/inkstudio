@@ -1,5 +1,74 @@
 # Changelog
 
+## v2.0.2
+
+### New
+- Added `Import Brush…` and `Export Brush (.inkb)` to the Sub Tool group menu (... or right-click on a group), with support for importing one or more `.inkb` / `.sut` brushes straight into that group
+- `+ Add Cel` (`Alt+C`) now adds new drawings right at the playhead instead of placing them at the end of the timeline, if the playhead is inside a multi-frame drawing, it splits it in place; if it is at the start of a drawing, it inserts right there and shifts later drawings over automatically
+- Added a Split & Duplicate menu on the Animation Timeline (from the arrow next to `+ Add Cel`, by right-clicking any cel on the track, or under `Animation` -> `Split / Duplicate Cel`) with 6 quick options: `Add after`, `Add split halfway`, `Add split at current frame`, `Duplicate after`, `Duplicate split halfway`, and `Duplicate split at current frame`
+- You can now select multiple cels at once on the Animation Timeline by dragging across the track (using empty space, `Shift+Drag`, or the new `Select` button for pen/tablet use), as well as `Shift+Click` and `Ctrl+Click`
+- With multiple cels selected, you can add or remove frames for all of them at the same time using the batch `Frames` (`-` / `+` / `number`) control or by dragging the right edge of any selected cel
+- Added a canvas `Grid` (`View` -> `Grid`, `Ctrl+'`) with adjustable size and subdivisions. It's only a guide and never shows up in your artwork or exports
+- You can now Ctrl+Click a layer thumbnail to select its pixels (add `Shift` to add to the selection, `Alt` to subtract). Also available as `Select` -> `Select Layer Pixels` and in the layer right-click menu
+- Added `Edit` -> `Rotate / Flip Layer`: flip horizontally or vertically and rotate 90°, 90° counter-clockwise, or 180° in one click. Works on the selection if you have one
+- Added `Layer` -> `Merge Visible to New Layer` (`Ctrl+Shift+Alt+E`) to combine everything you see into one new layer without touching the originals
+- Added `Crop Canvas to Selection` (in `Edit` and `Select`)
+- Added layer shortcuts: `Ctrl+E` Merge with Layer Below, `Alt+]` / `Alt+[` Select Upper/Lower Layer, `Ctrl+]` / `Ctrl+[` Move Layer Up/Down, `Ctrl+Alt+G` Clip to Layer Below, `/` Lock Transparent Pixels, `Ctrl+/` Lock Layer
+- Added `Rotate View Left / Right` by 15° (`-` / `=`)
+- Added `Alt+Backspace` to fill with the main color
+- New `Layer` menu items: `Arrange & Select Layers`, `Clip to Layer Below`, `Lock Transparent Pixels`, `Lock Layer`, and `Show / Hide Layer`
+- The layer right-click menu now has `Select Layer Pixels`, `Clip to Layer Below`, `Lock Transparent Pixels`, and `Merge with Layer Below`
+- Added a new `Tip` tab in Brush Studio with a gallery of ready-made brush tips: `Round`, `Chalk`, `Splatter`, `Bristle`, `Grain`, and `Dots`. Click a tile to use it right away
+- You can now import your own picture as a brush tip with the folder button in the `Tip` tab. Dark ink becomes the tip and white paper becomes empty, and PNGs with transparency use their transparency. The tip is automatically cropped and centered
+- Your imported and captured tips are saved in the `Tip` gallery (up to 32), so you can reuse them on any brush. Hover a tip to delete it
+- Added `Capture from Canvas` in the `Tip` tab: drag a box over your artwork and that area becomes a brush tip. Press `Esc` to cancel
+- Added an `Invert` button in the `Tip` tab that swaps the ink and empty parts of the current tip
+- Added a `Show in Focus Mode` toggle to the ☰ menu of floating panels, so a panel can stay on screen while Focus Mode (`Tab`) hides the other palettes
+- You can now assign a keyboard shortcut to show or hide any panel (for example, hide and show `Layer` with one key). Use `Assign Shortcut...` in the panel's menu, or `Preferences` -> `Shortcuts` -> `Panels`
+- Pressing a panel's shortcut again brings it back to the same spot it was in, including its floating window position
+- Added a visual `Keyboard` view in `Preferences` -> `Shortcuts` alongside the usual `List` view so you can see all of your hotkeys laid out directly on a keyboard
+- Searching in `Shortcuts` now highlights matching keys right on the visual keyboard, and you can now `Undo` your last shortcut change or import and export your shortcuts as a `.json` file
+- Added full touchscreen support and a new `Touch Gestures` tab in `Preferences` (also available in `Edit` -> `Touch Gesture Settings...`)
+
+### Improvements
+- `File` -> `Open` on Windows now uses the native system file dialog, so opened files remember their folder, can be saved directly with `Ctrl+S` without asking where to save again, and reopen directly from `Recent Projects`
+- If an older or moved file from `Recent Projects` still needs to be selected once, the file picker now opens right in its last known folder and remembers it for next time (keeping its pinned status)
+- Smoother startup on Windows: background brush setup now waits until the main window has opened so your PC stays responsive while launching
+- Expanded the automatic `engine.log` file with clearer startup steps and crash details to make troubleshooting much easier if anything goes wrong
+- `Expand`, `Contract`, and `Feather` selection now ask how many pixels to use (and remember your last value) instead of always using 5px
+- Menus now show your own custom shortcuts instead of the default ones
+- `Edit` -> `Fill` now also works without a selection and fills the whole layer
+- `Edit` -> `Delete` now does the same thing as the `Delete` key: it erases the selected pixels if you have a selection, and deletes the layer if you don't
+- Moving layers up or down now steps over whole folders and keeps folder contents together
+- `Merge with Layer Below` now finishes any pending transform or floating selection first, the same way `Merge Folder` does
+- Spanish and Japanese translations for all new commands
+- Liquify now has a `Current Layer` / `Selected Layers` / `All Visible Layers` choice instead of the `Multi-layer` checkbox, in both the tool options bar and `Tool Property`
+- `Selected Layers` in Liquify also includes layers inside selected folders and skips locked or hidden layers
+- If you had `Multi-layer` turned on before, Liquify switches to `All Visible Layers` automatically
+- The visibility eye in the `Layer` panel is now bigger and fills the full height of the row, so it is much easier to click. Dragging across eyes and `Alt+Click` to solo still work
+- Panel shortcuts now show next to each panel in the `Window` menu
+
+### Bug Fixes
+- Fixed fast pen strokes sometimes redirecting in straight lines back to a fixed point on the canvas or spiking unexpectedly during rapid drawing
+- Fixed projects saved outside the default `Documents\InkStudio` folder failing to reopen from Recent Projects after restarting the app (with the `"Cannot reopen ... directly — select the file to open"` message)
+- Fixed file save and open dialogs sometimes not starting in the right folder on Windows
+- Fixed opening a `.clip`, `.psd`, or other file sometimes overwriting the layer list of the default tab (or another open tab) and leaving those layers stuck in the Layers panel after switching tabs or closing the file
+- Fixed the blank default `Untitled` tab being mistakenly marked as unsaved (`*`) and left open instead of cleanly closing when you open a file right after launch
+- Fixed creating a new canvas or opening a file occasionally clearing Perspective and Straight Rulers on your other open tabs
+- Fixed a crash where Ink Studio could close on the loading screen (`Restoring workspace…`) right after installation or on launch
+- Fixed a brief PC or mouse cursor freeze during startup on some Windows systems
+- Fixed startup crashes and freezes caused by certain drawing tablet drivers
+- Fixed graphics driver crashes right after the app opens on some Windows PCs (including certain AMD setups), and added automatic fallback to Software Compatibility Mode if the canvas fails to appear
+- Fixed an issue on Windows where drawing tablets could freeze mid-stroke or stop moving the brush until switching away from the app and back
+- Fixed not being able to drag and reorder layers with a drawing pen/stylus (dragging layers now works smoothly with both pen and mouse)
+- Fixed an issue where the drawing pen could get stuck or draw stray lines after reopening or switching back to Ink Studio until you clicked the canvas with a mouse
+- Fixed `Resize Canvas` ignoring the crop frame position and the `Fit to Selection` button, which always cropped from the center instead
+- Fixed `Ctrl+J` and `Ctrl+Shift+N` working for viewers in a collab session and not being recorded in Auto Actions
+- Fixed the Background layer thumbnail sometimes showing a checkerboard instead of white
+- Fixed touchscreens only being able to move the canvas with two fingers instead of drawing or using single-finger tools and gestures
+- Fixed stray brush dots appearing right as a two-finger pinch or pan starts while `Use tools with finger` is enabled
+- Fixed the brush cursor circle staying stuck on screen after lifting your finger off the touchscreen
+
 ## v2.0.1
 
 ### New

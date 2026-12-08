@@ -11,7 +11,12 @@ import {
   TextLayerData,
   TextSettings,
   TileDelta,
+  resolveLiquifyTarget,
 } from '../../types/editor';
+import {
+  isBackgroundLayerId,
+  resolveLiquifyTargetLayers,
+} from '../layerManager/layerTreeOps';
 import { documentStore } from '../../utils/documentStore';
 import { computeShapeGeometry, resolveShapeFillColor } from '../../utils/shapeEngine';
 import {
@@ -756,7 +761,7 @@ export function useShapeAndFillTools({
               strength: Math.max(0.01, Math.min(1, ls.strength / 100)),
               hardness: Math.max(0, Math.min(1, ls.hardness / 100)),
               usePressure: Boolean(ls.usePressure),
-              multiLayer: Boolean(ls.multiLayer),
+              multiLayer: resolveLiquifyTarget(ls) !== 'current',
             },
           })
         )
@@ -850,25 +855,38 @@ export function useShapeAndFillTools({
 
       if (tool === 'liquify') {
         e.preventDefault();
-        const isMulti = Boolean(liquifySettings.multiLayer);
-        if (
-          !isMulti &&
-          (!activeLayer ||
-            activeLayer.type !== 'raster' ||
-            activeLayer.locked ||
-            !isLayerEffectivelyVisible(activeLayer))
-        ) {
-          showToast?.(t('Select an unlocked, visible raster layer to use Liquify'));
+        const liquifyTarget = resolveLiquifyTarget(liquifySettings);
+        const resolved = resolveLiquifyTargetLayers(
+          liquifyTarget,
+          layers,
+          activeLayerId,
+          selectedLayerIds,
+          isLayerEffectivelyVisible
+        );
+        if (!resolved.ok) {
+          showToast?.(
+            resolved.reason === 'no-selected-layers'
+              ? t('Select one or more unlocked, visible raster layers to use Liquify')
+              : t('Select an unlocked, visible raster layer to use Liquify')
+          );
           return true;
         }
+        if (liquifyTarget === 'visible') {
+          const hasAnyEditableVisible = layers.some(
+            (l) =>
+              l.type === 'raster' &&
+              !l.locked &&
+              !isBackgroundLayerId(l.id) &&
+              isLayerEffectivelyVisible(l)
+          );
+          if (!hasAnyEditableVisible) {
+            showToast?.(t('Select one or more unlocked, visible raster layers to use Liquify'));
+            return true;
+          }
+        }
         flushPendingHistoryTasks?.();
-        const targetIds = isMulti
-          ? selectedLayerIds.length > 1
-            ? selectedLayerIds
-            : null
-          : activeLayerId
-            ? [activeLayerId]
-            : null;
+        const isMulti = resolved.multiLayer;
+        const targetIds = resolved.layerIds;
 
         isLiquifyingRef.current = true;
         prevLiquifyPointRef.current = pt;

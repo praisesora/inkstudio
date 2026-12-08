@@ -77,6 +77,63 @@ pub struct EnginePerfCounters {
     pub sync_render_thread_thumbnails: AtomicU64,
     /// Number of asynchronous thumbnails finished by the background thumbnail worker thread.
     pub async_thumbnails_completed: AtomicU64,
+
+    // ---- Per-stage frame profiling (cumulative nanoseconds; see `EngineHandle::perf_stages`) ----
+    /// Draining tablet rings: stabilizer, spline building and dab emission (excludes pen-up commit).
+    pub ns_input: AtomicU64,
+    /// Flushing batched dabs: tile binning, GPU stamp encoding and submission.
+    pub ns_stroke_flush: AtomicU64,
+    /// Waiting to acquire the swapchain backbuffer (VSync / frame-latency wait).
+    pub ns_acquire: AtomicU64,
+    /// Compositing the document frame and presenting it (CPU encode + submit + present).
+    pub ns_render: AtomicU64,
+    /// GPU completion wait after present (measured only while `gpu_sync_profiling` is on).
+    pub ns_gpu_wait: AtomicU64,
+    /// CPU part of `ns_render`: encoding the compositor passes.
+    pub ns_composite_encode: AtomicU64,
+    /// Pen-up stroke commit into the layer (tile commit, readback, undo snapshot).
+    pub ns_commit: AtomicU64,
+    /// Commit sub-phase: GPU tile commit + synchronous staging readback.
+    pub ns_commit_readback: AtomicU64,
+    /// Commit sub-phase: applying committed tiles to the CPU grid + CoW history (doc write lock).
+    pub ns_commit_apply: AtomicU64,
+    /// Slowest single frame (acquire → present [→ GPU idle]).
+    pub ns_frame_max: AtomicU64,
+    pub profiled_frames: AtomicU64,
+    pub profiled_commits: AtomicU64,
+    /// Frames slower than one 60 Hz refresh (16.7 ms).
+    pub frames_over_16ms: AtomicU64,
+    /// Index (within the profiled window) of the slowest frame.
+    pub max_frame_index: AtomicU64,
+    /// When true, the render thread waits for the GPU after every present so `ns_gpu_wait`
+    /// captures true GPU frame cost. Profiling only: it removes CPU/GPU overlap.
+    pub gpu_sync_profiling: AtomicBool,
+}
+
+/// Snapshot of the per-stage frame profiling counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EnginePerfStages {
+    pub frames: u64,
+    pub commits: u64,
+    pub frames_over_16ms: u64,
+    pub max_frame_index: u64,
+    pub ns_input: u64,
+    pub ns_stroke_flush: u64,
+    pub ns_acquire: u64,
+    pub ns_render: u64,
+    pub ns_gpu_wait: u64,
+    pub ns_composite_encode: u64,
+    pub ns_commit: u64,
+    pub ns_commit_readback: u64,
+    pub ns_commit_apply: u64,
+    pub ns_frame_max: u64,
+}
+
+#[inline]
+fn add_elapsed_ns(counter: &AtomicU64, since: std::time::Instant) -> u64 {
+    let ns = since.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+    counter.fetch_add(ns, Ordering::Relaxed);
+    ns
 }
 
 /// Snapshot of [`EnginePerfCounters`] for diagnostics and headless regression benchmarks.
@@ -509,6 +566,56 @@ impl EngineHandle {
                 .async_thumbnails_completed
                 .load(Ordering::Relaxed),
         }
+    }
+
+    /// Returns cumulative per-stage frame timings since the last [`Self::reset_perf_stages`].
+    pub fn perf_stages(&self) -> EnginePerfStages {
+        let c = &self.perf_counters;
+        EnginePerfStages {
+            frames: c.profiled_frames.load(Ordering::Relaxed),
+            commits: c.profiled_commits.load(Ordering::Relaxed),
+            frames_over_16ms: c.frames_over_16ms.load(Ordering::Relaxed),
+            max_frame_index: c.max_frame_index.load(Ordering::Relaxed),
+            ns_input: c.ns_input.load(Ordering::Relaxed),
+            ns_stroke_flush: c.ns_stroke_flush.load(Ordering::Relaxed),
+            ns_acquire: c.ns_acquire.load(Ordering::Relaxed),
+            ns_render: c.ns_render.load(Ordering::Relaxed),
+            ns_gpu_wait: c.ns_gpu_wait.load(Ordering::Relaxed),
+            ns_composite_encode: c.ns_composite_encode.load(Ordering::Relaxed),
+            ns_commit: c.ns_commit.load(Ordering::Relaxed),
+            ns_commit_readback: c.ns_commit_readback.load(Ordering::Relaxed),
+            ns_commit_apply: c.ns_commit_apply.load(Ordering::Relaxed),
+            ns_frame_max: c.ns_frame_max.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn reset_perf_stages(&self) {
+        let c = &self.perf_counters;
+        for a in [
+            &c.profiled_frames,
+            &c.profiled_commits,
+            &c.frames_over_16ms,
+            &c.max_frame_index,
+            &c.ns_input,
+            &c.ns_stroke_flush,
+            &c.ns_acquire,
+            &c.ns_render,
+            &c.ns_gpu_wait,
+            &c.ns_composite_encode,
+            &c.ns_commit,
+            &c.ns_commit_readback,
+            &c.ns_commit_apply,
+            &c.ns_frame_max,
+        ] {
+            a.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// Profiling only: makes the render thread wait for GPU completion after each present.
+    pub fn set_gpu_sync_profiling(&self, enabled: bool) {
+        self.perf_counters
+            .gpu_sync_profiling
+            .store(enabled, Ordering::Relaxed);
     }
 
     pub fn is_running(&self) -> bool {
@@ -2267,6 +2374,12 @@ impl EngineThreadState {
     }
 
     fn flush_pending_stroke_batch(&mut self) {
+        let t0 = std::time::Instant::now();
+        self.flush_pending_stroke_batch_untimed();
+        add_elapsed_ns(&self.perf_counters.ns_stroke_flush, t0);
+    }
+
+    fn flush_pending_stroke_batch_untimed(&mut self) {
         if let Some(mut active) = self.active_gpu_stroke.take() {
             self.flush_pending_stroke_batch_for(&mut active, false);
             self.active_gpu_stroke = Some(active);
@@ -2323,8 +2436,13 @@ impl EngineThreadState {
     /// Pen-up finalization & sub-millisecond GPU-to-GPU tile commit into `GpuTilePool`
     /// + `SparseLayerGrid` + CoW Undo/Redo (raster + impasto `R16F` + mask) + `StrokeCommitted`!
     fn finish_and_commit_gpu_stroke(&mut self, lift_timestamp_ms: f64) {
+        let t0 = std::time::Instant::now();
         self.finish_and_commit_gpu_stroke_inner(lift_timestamp_ms);
         self.sync_stroke_active_flag();
+        add_elapsed_ns(&self.perf_counters.ns_commit, t0);
+        self.perf_counters
+            .profiled_commits
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     fn finish_and_commit_gpu_stroke_inner(&mut self, lift_timestamp_ms: f64) {
@@ -2772,6 +2890,7 @@ impl EngineThreadState {
 
         // Execute GPU commit + staging readback completely OUTSIDE documents.write()!
         let readback_start_ms = clock::now_ms();
+        let t_readback = std::time::Instant::now();
         enum GpuCommitResult {
             NaturalPaint {
                 batch: crate::natural_paint::CommittedNaturalPaintBatch,
@@ -2891,6 +3010,8 @@ impl EngineThreadState {
             },
         };
         let readback_elapsed_ms = (clock::now_ms() - readback_start_ms).max(0.0) as f32;
+        add_elapsed_ns(&self.perf_counters.ns_commit_readback, t_readback);
+        let t_apply = std::time::Instant::now();
         self.ema_sync_readback_ms = if self.ema_sync_readback_ms <= 0.001 {
             readback_elapsed_ms
         } else {
@@ -3064,6 +3185,8 @@ impl EngineThreadState {
                 })
             }
         };
+
+        add_elapsed_ns(&self.perf_counters.ns_commit_apply, t_apply);
 
         // Step C: Outside documents.write() — batch mipmaps (1 submit!), clear live stroke,
         // wake off-lock background memory pager, dispatch lightweight thumbnail job, and emit
@@ -3689,6 +3812,39 @@ impl EngineThreadState {
                         self.dirty = true;
                     }
                 }
+                EngineCommand::ResetActiveInteractions => {
+                    let mut changed = false;
+                    if let Some(ts) = self.pending_post_present_commit_ms.take() {
+                        self.finish_and_commit_gpu_stroke(ts);
+                        changed = true;
+                    } else if self.is_any_stroke_active() {
+                        self.finish_and_commit_gpu_stroke(clock::now_ms());
+                        changed = true;
+                    }
+                    self.active_stroke_backend = 0;
+                    self.active_mouse_stroke_start = None;
+                    self.stylus_nav_backend = 0;
+                    if self.navigator.end() {
+                        self.pending_camera_emit = true;
+                        self.pending_camera_commit = true;
+                        changed = true;
+                    }
+                    self.merged_samples.clear();
+                    self.stashed_nav_events.clear();
+                    self.reset_cursor_rotation(false);
+                    if self.cursor_local_phys.is_some() {
+                        self.cursor_local_phys = None;
+                        changed = true;
+                    }
+                    self.newest_input_timestamp_ms = 0.0;
+                    self.latest_pointer_doc = None;
+                    self.latest_pointer_pressure = 0.0;
+                    self.pointer_stat_dirty = true;
+                    self.sync_stroke_active_flag();
+                    if changed && self.visible && self.viewport.width_px > 0 && self.viewport.height_px > 0 {
+                        self.dirty = true;
+                    }
+                }
                 EngineCommand::LiquifyBegin {
                     multi_layer,
                     layer_ids,
@@ -3886,6 +4042,23 @@ impl EngineThreadState {
     }
 
     fn drain_tablet_rings_inner(&mut self, allow_commands: bool) -> bool {
+        // Profile input processing, excluding any pen-up commit that happens inside the drain.
+        let t0 = std::time::Instant::now();
+        let commit_before = self.perf_counters.ns_commit.load(Ordering::Relaxed);
+        let keep_running = self.drain_tablet_rings_inner_untimed(allow_commands);
+        let elapsed = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        let commit_ns = self
+            .perf_counters
+            .ns_commit
+            .load(Ordering::Relaxed)
+            .saturating_sub(commit_before);
+        self.perf_counters
+            .ns_input
+            .fetch_add(elapsed.saturating_sub(commit_ns), Ordering::Relaxed);
+        keep_running
+    }
+
+    fn drain_tablet_rings_inner_untimed(&mut self, allow_commands: bool) -> bool {
         if !allow_commands && (!self.cmd_rx.is_empty() || self.pending_post_present_commit_ms.is_some()) {
             return true;
         }
@@ -4243,8 +4416,8 @@ impl EngineThreadState {
                     return false;
                 }
 
-                // Never let a stray mouse down interrupt an active stylus stroke
-                if sample.backend == 3
+                // Never let a stray mouse or touch down interrupt an active stylus stroke
+                if (sample.backend == 3 || sample.backend == 4)
                     && self.is_any_stroke_active()
                     && (self.active_stroke_backend == 1 || self.active_stroke_backend == 2)
                 {
@@ -4254,17 +4427,17 @@ impl EngineThreadState {
                     .hit_test
                     .should_capture_native_stroke(sample.phys_x, sample.phys_y)
                 {
-                    // If a real stylus `phase == 1` arrives right after a raced `MouseDraw` echo
-                    // (< 50 ms & within 32 px), cancel that 100%-pressure mouse blob cleanly instead
-                    // of committing it onto the layer before starting the pressure-sensitive stroke.
+                    // If a real stylus `phase == 1` arrives right after a raced `MouseDraw` or touch
+                    // echo (< 50 ms & within 32 px), cancel that blob cleanly instead of committing
+                    // it onto the layer before starting the pressure-sensitive stylus stroke.
                     if self.is_any_stroke_active() {
-                        let is_raced_mouse_echo = is_stylus
-                            && self.active_stroke_backend == 3
+                        let is_raced_non_stylus_echo = is_stylus
+                            && (self.active_stroke_backend == 3 || self.active_stroke_backend == 4)
                             && self.active_mouse_stroke_start.is_some_and(|(mt, mx, my)| {
                                 (sample.timestamp_ms - mt).abs() <= 50.0
                                     && (sample.phys_x - mx).hypot(sample.phys_y - my) <= 32.0
                             });
-                        if is_raced_mouse_echo {
+                        if is_raced_non_stylus_echo {
                             self.pending_post_present_commit_ms = None;
                             self.cancel_active_stroke();
                         } else {
@@ -4290,11 +4463,12 @@ impl EngineThreadState {
                     } else {
                         0
                     };
-                    self.active_mouse_stroke_start = if self.active_stroke_backend == 3 {
-                        Some((sample.timestamp_ms, sample.phys_x, sample.phys_y))
-                    } else {
-                        None
-                    };
+                    self.active_mouse_stroke_start =
+                        if self.active_stroke_backend == 3 || self.active_stroke_backend == 4 {
+                            Some((sample.timestamp_ms, sample.phys_x, sample.phys_y))
+                        } else {
+                            None
+                        };
                 }
             }
             2 => {
@@ -4314,6 +4488,15 @@ impl EngineThreadState {
                         || self.active_stroke_backend == sample.backend)
                 {
                     self.commit_or_defer_active_stroke(sample.timestamp_ms);
+                }
+                // Clear hovering GPU brush cursor when a finger lifts off the touchscreen so no
+                // floating brush outline remains stuck at the lift point.
+                if sample.backend == 4 && self.cursor_local_phys.is_some() {
+                    self.cursor_local_phys = None;
+                    self.latest_pointer_doc = None;
+                    self.latest_pointer_pressure = 0.0;
+                    self.pointer_stat_dirty = true;
+                    self.dirty = true;
                 }
             }
             _ => {}
@@ -4355,6 +4538,7 @@ impl EngineThreadState {
                 } => {
                     if self.active_stroke_backend == 1
                         || self.active_stroke_backend == 2
+                        || self.active_stroke_backend == 4
                         || timestamp_ms - self.last_tablet_sample_ms < 25.0
                     {
                         continue;
@@ -4518,7 +4702,10 @@ impl EngineThreadState {
                     // Never allow mouse events to interfere with an actively painting stylus stroke.
                     // OS-synthesized pen-mouse echoes are filtered upstream via `MI_WP_SIGNATURE`
                     // + `is_stylus_in_contact()`, allowing instant 0ms Pen -> Mouse handoff on lift!
-                    if self.active_stroke_backend == 1 || self.active_stroke_backend == 2 {
+                    if self.active_stroke_backend == 1
+                        || self.active_stroke_backend == 2
+                        || self.active_stroke_backend == 4
+                    {
                         continue;
                     }
                     let mut buttons: u16 = if phase == 3 { 0 } else { 1 };
@@ -4551,6 +4738,7 @@ impl EngineThreadState {
     }
 
     fn render_and_present(&mut self, _frame_start_ms: f64) {
+        let t_acquire = std::time::Instant::now();
         // Phase 7 Input-to-Photon optimization: acquire the DXGI swapchain surface texture
         // (waiting on the waitable frame latency object / VSync) BEFORE performing the final
         // non-blocking drain of pending nav/tablet rings + flushing stroke dabs so samples
@@ -4587,6 +4775,8 @@ impl EngineThreadState {
                 return;
             }
         };
+
+        add_elapsed_ns(&self.perf_counters.ns_acquire, t_acquire);
 
         // Measure pure CPU+GPU frame render time starting right after VSync acquire
         let frame_start_ms = clock::now_ms();
@@ -4657,6 +4847,7 @@ impl EngineThreadState {
             self.renderer.mark_viewport_commit_pending();
         }
 
+        let t_render = std::time::Instant::now();
         let outcome = {
             let mgr = self.documents.read();
             let scratch = Arc::clone(mgr.scratch_backend());
@@ -4696,6 +4887,35 @@ impl EngineThreadState {
 
         // Swapchain backbuffer has now been presented & released!
         self.inside_acquired_frame = false;
+        add_elapsed_ns(&self.perf_counters.ns_render, t_render);
+        if let Some(renderer) = self.renderer.0.as_ref() {
+            self.perf_counters
+                .ns_composite_encode
+                .fetch_add(renderer.last_composite_encode_ns, Ordering::Relaxed);
+        }
+        if self.perf_counters.gpu_sync_profiling.load(Ordering::Relaxed) {
+            if let Some(renderer) = self.renderer.0.as_ref() {
+                let t_gpu = std::time::Instant::now();
+                let _ = renderer.device().poll(wgpu::PollType::wait_indefinitely());
+                add_elapsed_ns(&self.perf_counters.ns_gpu_wait, t_gpu);
+            }
+        }
+        let frame_ns = t_acquire.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        let frame_index = self
+            .perf_counters
+            .profiled_frames
+            .fetch_add(1, Ordering::Relaxed);
+        if frame_ns > self.perf_counters.ns_frame_max.load(Ordering::Relaxed) {
+            self.perf_counters.ns_frame_max.store(frame_ns, Ordering::Relaxed);
+            self.perf_counters
+                .max_frame_index
+                .store(frame_index, Ordering::Relaxed);
+        }
+        if frame_ns > 16_700_000 {
+            self.perf_counters
+                .frames_over_16ms
+                .fetch_add(1, Ordering::Relaxed);
+        }
 
         match outcome {
             RenderOutcome::Presented => {

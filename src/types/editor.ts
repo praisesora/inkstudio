@@ -808,7 +808,27 @@ export interface LiquifySettings {
   strength: number;
   hardness: number;
   usePressure: boolean;
+  /** @deprecated Legacy flag; superseded by `target` ('visible' when true). */
   multiLayer?: boolean;
+  /** Which layers each Liquify stroke warps. Defaults to `'current'`. */
+  target?: LiquifyTarget;
+}
+
+/** Liquify layer targeting: active layer only, the multi-selected layers, or every visible unlocked layer. */
+export type LiquifyTarget = 'current' | 'selected' | 'visible';
+
+export const LIQUIFY_TARGET_OPTIONS: ReadonlyArray<{ value: LiquifyTarget; label: string }> = [
+  { value: 'current', label: 'Current Layer' },
+  { value: 'selected', label: 'Selected Layers' },
+  { value: 'visible', label: 'All Visible Layers' },
+];
+
+/** Resolves the effective Liquify target, migrating the legacy `multiLayer` checkbox. */
+export function resolveLiquifyTarget(settings: Pick<LiquifySettings, 'target' | 'multiLayer'>): LiquifyTarget {
+  if (settings.target === 'current' || settings.target === 'selected' || settings.target === 'visible') {
+    return settings.target;
+  }
+  return settings.multiLayer ? 'visible' : 'current';
 }
 
 export type FillMethod =

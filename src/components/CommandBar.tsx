@@ -32,6 +32,7 @@ import {
   Expand,
   Lock,
   Unlock,
+  Hand,
 } from 'lucide-react';
 import {
   BUILT_IN_WORKSPACE_PRESET_IDS,
@@ -46,10 +47,11 @@ import {
   toolStoreActions,
   uiStoreActions,
   useToolStore,
+  useUiStore,
   useWorkspaceStore,
   workspaceStoreActions,
 } from '../stores';
-import { isImeComposing, useI18n } from '../i18n';
+import { isImeComposing, t as translate, useI18n } from '../i18n';
 
 export async function toggleAppFullscreen(): Promise<void> {
   try {
@@ -146,6 +148,8 @@ export function renderCommandIcon(id: CommandActionId, palettesHidden = false): 
       return palettesHidden ? <Eye className={cls} /> : <EyeOff className={cls} />;
     case 'toggle-quick-brushes':
       return <Star className={cls} />;
+    case 'toggle-finger-tools':
+      return <Hand className={cls} />;
     default:
       return <Sparkles className={cls} />;
   }
@@ -229,6 +233,13 @@ export function executeWorkspaceCommand(
     case 'toggle-quick-brushes':
       workspaceStoreActions.toggleQuickBrushPanelVisible();
       break;
+    case 'toggle-finger-tools': {
+      const enabled = uiStoreActions.toggleUseToolsWithFinger();
+      uiStoreActions.showToast(
+        enabled ? translate('Use tools with finger: ON') : translate('Use tools with finger: OFF')
+      );
+      break;
+    }
   }
 }
 
@@ -239,6 +250,7 @@ export function isCommandDisabled(
   if (
     id === 'toggle-palettes' ||
     id === 'toggle-quick-brushes' ||
+    id === 'toggle-finger-tools' ||
     id === 'swap-colors' ||
     id === 'transparent-ink' ||
     id === 'eyedropper' ||
@@ -266,6 +278,9 @@ export function isCommandActive(
   if (id === 'toggle-palettes') return palettesHidden;
   if (id === 'toggle-quick-brushes') {
     return quickBrushPanelVisible ?? useWorkspaceStore.getState().quickBrushPanel.visible;
+  }
+  if (id === 'toggle-finger-tools') {
+    return useUiStore.getState().appSettings.touchGestures.useToolsWithFinger;
   }
   if (id === 'eyedropper') {
     return (activeTool ?? useToolStore.getState().tool) === 'pipette';
@@ -303,6 +318,8 @@ export const CommandBar: React.FC<CommandBarProps> = React.memo(({
   const showToolOptionsBar = useWorkspaceStore((s) => s.showToolOptionsBar);
   const palettesHidden = useWorkspaceStore((s) => s.palettesHidden);
   const quickBrushPanelVisible = useWorkspaceStore((s) => s.quickBrushPanel.visible);
+  // Subscribe so the toggle-finger-tools pill reflects live changes immediately
+  useUiStore((s) => s.appSettings.touchGestures.useToolsWithFinger);
 
   const [isCustomizeOpen, setIsCustomizeOpen] = useState(false);
   const [isPresetMenuOpen, setIsPresetMenuOpen] = useState(false);

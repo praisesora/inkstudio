@@ -370,11 +370,14 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
       active: boolean;
       pointerId: number | null;
       grabOffsetDoc: DocPoint;
+      initialPan: { x: number; y: number } | null;
     }>({
       active: false,
       pointerId: null,
       grabOffsetDoc: { x: 0, y: 0 },
+      initialPan: null,
     });
+    const activeStageTouchIdsRef = useRef<Set<number>>(new Set());
 
     const getMainViewportSize = useCallback((): { vw: number; vh: number } => {
       const vp = viewportRef.current;
@@ -856,11 +859,38 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
     const handleStagePointerDown = useCallback(
       (e: React.PointerEvent<HTMLDivElement>) => {
         if (e.button !== 0) return;
+        if (e.pointerType === 'touch') {
+          activeStageTouchIdsRef.current.add(e.pointerId);
+          if (activeStageTouchIdsRef.current.size >= 2) {
+            // Multi-touch tap on Navigator (e.g. 3-finger Reset canvas display): abort single-finger
+            // viewport drag and restore pre-tap pan so the canvas does not jump before the tap fires.
+            if (dragStateRef.current.active) {
+              const prevPan = dragStateRef.current.initialPan;
+              const prevPid = dragStateRef.current.pointerId;
+              dragStateRef.current.active = false;
+              dragStateRef.current.pointerId = null;
+              dragStateRef.current.initialPan = null;
+              setIsDraggingFrame(false);
+              if (prevPid !== null) {
+                try {
+                  e.currentTarget.releasePointerCapture?.(prevPid);
+                } catch {
+                  // Ignore synthetic capture release errors
+                }
+              }
+              if (prevPan && navigation.setPanLive) {
+                navigation.setPanLive(prevPan, false);
+              }
+            }
+            return;
+          }
+        }
         e.preventDefault();
         const ptDoc = pointerEventToDoc(e.clientX, e.clientY);
         if (!ptDoc) return;
 
         const cam = navigation.getCameraState();
+        const initialPan = { x: cam.pan.x, y: cam.pan.y };
         const { vw, vh } = getMainViewportSize();
         const dims = latestSceneRef.current.dimensions;
         const quad = computeViewportQuadInDoc(vw, vh, cam, dims);
@@ -880,6 +910,7 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
           active: true,
           pointerId: e.pointerId,
           grabOffsetDoc,
+          initialPan,
         };
         setIsDraggingFrame(true);
         try {
@@ -894,6 +925,7 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
     const handleStagePointerMove = useCallback(
       (e: React.PointerEvent<HTMLDivElement>) => {
         if (!dragStateRef.current.active) return;
+        if (e.pointerType === 'touch' && activeStageTouchIdsRef.current.size >= 2) return;
         const ptDoc = pointerEventToDoc(e.clientX, e.clientY);
         if (!ptDoc) return;
         const targetDoc = {
@@ -907,10 +939,14 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
 
     const finishStageDrag = useCallback(
       (e?: React.PointerEvent<HTMLDivElement>) => {
+        if (e && e.pointerType === 'touch') {
+          activeStageTouchIdsRef.current.delete(e.pointerId);
+        }
         if (!dragStateRef.current.active) return;
         const pid = dragStateRef.current.pointerId;
         dragStateRef.current.active = false;
         dragStateRef.current.pointerId = null;
+        dragStateRef.current.initialPan = null;
         setIsDraggingFrame(false);
         if (e && pid !== null) {
           try {
@@ -1058,7 +1094,7 @@ export const NavigatorPanel: React.FC<NavigatorPanelProps> = React.memo(
           onPointerMove={handleStagePointerMove}
           onPointerUp={finishStageDrag}
           onPointerCancel={finishStageDrag}
-          className={`relative flex-1 min-h-[76px] overflow-hidden bg-ui-void ${
+          className={`relative flex-1 min-h-[76px] overflow-hidden bg-ui-void touch-none ${
             isDraggingSplit
               ? 'cursor-ew-resize'
               : isDraggingFrame

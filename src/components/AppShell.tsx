@@ -38,6 +38,7 @@ import {
 import { HalftoneDotShape } from '../utils/screentoneEngine';
 import { applyInterfaceScale, DEFAULT_INTERFACE_SCALE } from '../utils/interfaceScale';
 import { isNativeCanvasActive, setNativeViewport } from '../utils/nativeEngineBridge';
+import { useTouchPaletteController } from '../hooks/useTouchPaletteController';
 import {
   documentStoreActions,
   selectHasOpenDocument,
@@ -53,6 +54,7 @@ import {
 } from '../stores';
 import { Header } from './Header';
 import { WelcomeScreen } from './WelcomeScreen';
+import { EmptyWorkspace } from './EmptyWorkspace';
 import { CanvasArea } from './CanvasArea';
 import { DocumentTabBar } from './DocumentTabBar';
 import { StatusBar } from './StatusBar';
@@ -510,7 +512,7 @@ export interface AppShellProps {
   handleSave: () => void;
   handleSaveAs: () => void;
   handleClearActiveLayer: () => void;
-  handleMergeDown: () => void;
+  handleMergeDown: (targetLayerId?: string) => void;
   isCollabConnected: boolean;
   isCollabReconnecting?: boolean;
   collabPeerCount: number;
@@ -580,6 +582,10 @@ export interface AppShellProps {
   onEditVectorLayer?: (layer: LayerItem) => void;
   onRasterizeLayer?: (layerId: string) => void;
   onMergeFolder?: (folderId: string) => void;
+  onSelectLayerPixels?: (
+    layerId: string,
+    mode: 'replace' | 'add' | 'subtract' | 'intersect'
+  ) => void;
   onPlayAutoAction?: (action: AutoAction) => void;
   externalFileDropTarget?: ExternalFileDropTarget | null;
   children?: React.ReactNode;
@@ -680,6 +686,7 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
     onEditVectorLayer,
     onRasterizeLayer,
     onMergeFolder,
+    onSelectLayerPixels,
     onPlayAutoAction,
     externalFileDropTarget = null,
     children,
@@ -779,13 +786,9 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
 
     const handleSelectAppView = useCallback(
       (view: 'home' | 'workspace') => {
-        if (view === 'workspace' && !hasOpenDocument) {
-          uiStoreActions.setNewCanvasModalOpen(true);
-        } else {
-          uiStoreActions.setAppView(view);
-        }
+        uiStoreActions.setAppView(view);
       },
-      [hasOpenDocument]
+      []
     );
 
     const handleToggleTransparentColor = useCallback(() => {
@@ -816,6 +819,20 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
     const handleToggleValueCheck = useCallback(() => {
       documentStoreActions.toggleValueCheck();
     }, []);
+
+    // Global touch gesture controller for palettes (2-finger palette tap, 3-finger navigator tap,
+    // Limit Touch Operation on palettes, and touch-triggered Clear Layer).
+    useTouchPaletteController({
+      onUndo: handleUndo,
+      onRedo: redo,
+      onResetZoom: resetZoomAndCenter,
+      onZoomActualSize: handleZoomActualSize,
+      onResetRotation: resetRotation,
+      onResetViewFlip: resetViewFlip,
+      onFlipHorizontal: toggleFlipHorizontal,
+      onFlipVertical: toggleFlipVertical,
+      onClearLayer: handleClearActiveLayer,
+    });
 
     const commandHandlers = useMemo<WorkspaceCommandHandlers>(
       () => ({
@@ -1003,6 +1020,8 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
         onEditVectorLayer,
         onRasterizeLayer,
         onMergeFolder,
+        onMergeDown: handleMergeDown,
+        onSelectLayerPixels,
         onTransformLayer: canvasProps.onTransformSelection,
         externalFileDropIndicator:
           externalFileDropTarget?.zone === 'layers'
@@ -1080,6 +1099,8 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
         onEditVectorLayer,
         onRasterizeLayer,
         onMergeFolder,
+        handleMergeDown,
+        onSelectLayerPixels,
         canvasProps.onTransformSelection,
         externalFileDropTarget,
       ]
@@ -1198,7 +1219,9 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
           data-chrome-workspace-frame="true"
           className="flex flex-1 min-h-0 overflow-hidden relative gap-px bg-ui-void"
         >
-          {!hasOpenDocument || appView === 'home' ? (
+          {appView === 'workspace' && !hasOpenDocument ? (
+            <EmptyWorkspace onNewDocument={handleOpenNewCanvas} onOpenFile={handleTriggerOpenFile} />
+          ) : !hasOpenDocument || appView === 'home' ? (
             <WelcomeScreen
               userName={userName}
               onNewDocument={handleOpenNewCanvas}

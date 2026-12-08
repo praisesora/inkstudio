@@ -44,6 +44,7 @@ import {
 } from '../types/editor';
 import { HalftoneDotShape } from '../utils/screentoneEngine';
 import { BLEND_MODES } from '../utils/canvasUtils';
+import { isBackgroundLayerId } from '../hooks/layerManager/layerTreeOps';
 import {
   DEFAULT_LAYER_FILTER_CRITERIA,
   LAYER_COLOR_LABEL_PRESETS,
@@ -190,6 +191,10 @@ export interface RightSidebarProps {
   onEditVectorLayer?: (layer: LayerItem) => void;
   onRasterizeLayer?: (layerId: string) => void;
   onMergeFolder?: (folderId: string) => void;
+  /** Merges the active layer into the raster layer below it. */
+  onMergeDown?: (targetLayerId?: string) => void;
+  /** Selection from a layer's opaque pixels (Ctrl+Click thumbnail; +Shift add, +Alt subtract). */
+  onSelectLayerPixels?: (layerId: string, mode: 'replace' | 'add' | 'subtract' | 'intersect') => void;
   onTransformLayer?: () => void;
   onReorderLayers?: (draggedId: string, targetId: string, position: 'above' | 'below' | 'inside') => void;
   onToggleReferenceLayer?: (id: string) => void;
@@ -272,6 +277,9 @@ const LAYER_THUMB_METRICS: Record<
     rowPadClass: string;
     folderRowPadClass: string;
     iconClass: string;
+    /** Full-row-height visibility eye hit target (negative margins cancel the row padding) */
+    eyeHitClass: string;
+    eyeIconClass: string;
     alwaysShowSubMeta: boolean;
   }
 > = {
@@ -281,6 +289,8 @@ const LAYER_THUMB_METRICS: Record<
     rowPadClass: 'py-0.5 px-1.5 gap-1.5',
     folderRowPadClass: 'py-1 px-1.5 gap-1.5',
     iconClass: 'w-3 h-3',
+    eyeHitClass: 'w-6 -my-0.5 -ml-1',
+    eyeIconClass: 'w-3.5 h-3.5',
     alwaysShowSubMeta: false,
   },
   standard: {
@@ -289,6 +299,8 @@ const LAYER_THUMB_METRICS: Record<
     rowPadClass: 'py-1 px-1.5 gap-1.5',
     folderRowPadClass: 'py-1.5 px-1.5 gap-1.5',
     iconClass: 'w-3.5 h-3.5',
+    eyeHitClass: 'w-7 -my-1 -ml-1',
+    eyeIconClass: 'w-4 h-4',
     alwaysShowSubMeta: false,
   },
   large: {
@@ -297,6 +309,8 @@ const LAYER_THUMB_METRICS: Record<
     rowPadClass: 'py-1.5 px-2 gap-2',
     folderRowPadClass: 'py-2 px-2 gap-2',
     iconClass: 'w-4 h-4',
+    eyeHitClass: 'w-8 -my-1.5 -ml-1.5',
+    eyeIconClass: 'w-[18px] h-[18px]',
     alwaysShowSubMeta: true,
   },
 };
@@ -355,6 +369,8 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
   onEditVectorLayer,
   onRasterizeLayer,
   onMergeFolder,
+  onMergeDown,
+  onSelectLayerPixels,
   onTransformLayer,
   onToggleReferenceLayer,
   onToggleTone,
@@ -1981,15 +1997,21 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                                 ? t('Hide Layer (Drag across rail to batch toggle · Alt+Click to Solo)')
                                 : t('Show Layer (Drag across rail to batch toggle · Alt+Click to Solo)')
                           }
-                          className={`p-0.5 rounded-ui-xs transition-colors shrink-0 cursor-pointer touch-none ${
+                          aria-label={layer.visible ? t('Hide Layer') : t('Show Layer')}
+                          aria-pressed={layer.visible}
+                          className={`${thumbMetrics.eyeHitClass} self-stretch flex items-center justify-center rounded-ui-xs transition-colors shrink-0 cursor-pointer touch-none ${
                             isSoloed
                               ? 'text-ui-warning bg-ui-warning/15 ring-1 ring-ui-warning/60'
                               : layer.visible
-                                ? 'text-ui-icon-muted hover:text-ui-primary'
-                                : 'text-ui-disabled hover:text-ui-muted'
+                                ? 'text-ui-icon-muted hover:text-ui-primary hover:bg-ui-control-hover'
+                                : 'text-ui-disabled hover:text-ui-muted hover:bg-ui-control-hover'
                           }`}
                         >
-                          {layer.visible ? <Eye className="w-3 h-3" /> : <EyeOff className="w-3 h-3" />}
+                          {layer.visible ? (
+                            <Eye className={thumbMetrics.eyeIconClass} />
+                          ) : (
+                            <EyeOff className={thumbMetrics.eyeIconClass} />
+                          )}
                         </button>
 
                         {/* Layer Color Label Pill Indicator */}
@@ -2061,6 +2083,19 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   if (justDraggedRef.current) return;
+                                  if ((e.ctrlKey || e.metaKey) && onSelectLayerPixels) {
+                                    onSelectLayerPixels(
+                                      layer.id,
+                                      e.shiftKey && e.altKey
+                                        ? 'intersect'
+                                        : e.shiftKey
+                                          ? 'add'
+                                          : e.altKey
+                                            ? 'subtract'
+                                            : 'replace'
+                                    );
+                                    return;
+                                  }
                                   onSelectLayer(layer.id);
                                   onSelectEditTarget?.('layer');
                                 }}
@@ -2079,6 +2114,19 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   if (justDraggedRef.current) return;
+                                  if ((e.ctrlKey || e.metaKey) && onSelectLayerPixels) {
+                                    onSelectLayerPixels(
+                                      layer.id,
+                                      e.shiftKey && e.altKey
+                                        ? 'intersect'
+                                        : e.shiftKey
+                                          ? 'add'
+                                          : e.altKey
+                                            ? 'subtract'
+                                            : 'replace'
+                                    );
+                                    return;
+                                  }
                                   onSelectLayer(layer.id);
                                   onSelectEditTarget?.('layer');
                                 }}
@@ -2102,11 +2150,30 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   if (justDraggedRef.current) return;
+                                  // CSP / Photoshop: Ctrl+Click thumbnail = selection from layer pixels
+                                  if ((e.ctrlKey || e.metaKey) && onSelectLayerPixels && !isFolderLikeLayer(layer)) {
+                                    onSelectLayerPixels(
+                                      layer.id,
+                                      e.shiftKey && e.altKey
+                                        ? 'intersect'
+                                        : e.shiftKey
+                                          ? 'add'
+                                          : e.altKey
+                                            ? 'subtract'
+                                            : 'replace'
+                                    );
+                                    return;
+                                  }
                                   onSelectLayer(layer.id);
                                   onSelectEditTarget?.('layer');
                                 }}
+                                title={
+                                  onSelectLayerPixels
+                                    ? t('Ctrl+Click: select layer pixels')
+                                    : undefined
+                                }
                                 className={`rounded-ui-xs overflow-hidden shrink-0 relative ${
-                                  layer.id === 'layer-bg' ? 'bg-white' : 'ui-layer-thumb-checker'
+                                  isBackgroundLayerId(layer.id) ? 'bg-white' : 'ui-layer-thumb-checker'
                                 } ${
                                   isActive && activeEditTarget !== 'mask'
                                     ? 'ring-1 ring-ui-accent'
@@ -2124,7 +2191,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                                   <div
                                     className="w-full h-full"
                                     style={{
-                                      backgroundColor: layer.id === 'layer-bg' ? '#ffffff' : 'transparent',
+                                      backgroundColor: isBackgroundLayerId(layer.id) ? '#ffffff' : 'transparent',
                                     }}
                                   />
                                 )}
@@ -2873,6 +2940,73 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                     {t('Layer Styles...')}
                   </button>
                 )}
+
+              {!isFolderLikeLayer(targetLayer) && targetLayer.type !== 'adjustment' && (
+                <>
+                  {onSelectLayerPixels && (
+                    <button
+                      type="button"
+                      data-testid="context-menu-select-pixels"
+                      onClick={() => {
+                        onSelectLayerPixels(targetLayer.id, 'replace');
+                        setContextMenu(null);
+                      }}
+                      className="w-full text-left px-2.5 py-1 rounded-ui-xs hover:bg-ui-control-hover flex items-center justify-between cursor-pointer"
+                    >
+                      <span>{t('Select Layer Pixels')}</span>
+                      <span className="text-[9px] text-ui-muted font-ui-mono">{t('Ctrl+Click')}</span>
+                    </button>
+                  )}
+                  {onToggleClipping && (
+                    <button
+                      type="button"
+                      data-testid="context-menu-clipping"
+                      onClick={() => {
+                        onToggleClipping(targetLayer.id);
+                        setContextMenu(null);
+                      }}
+                      className="w-full text-left px-2.5 py-1 rounded-ui-xs hover:bg-ui-control-hover cursor-pointer"
+                    >
+                      {targetLayer.clipped ? t('Release Clipping') : t('Clip to Layer Below')}
+                    </button>
+                  )}
+                  {onToggleAlphaLock && (
+                    <button
+                      type="button"
+                      data-testid="context-menu-alpha-lock"
+                      onClick={() => {
+                        onToggleAlphaLock(targetLayer.id);
+                        setContextMenu(null);
+                      }}
+                      className="w-full text-left px-2.5 py-1 rounded-ui-xs hover:bg-ui-control-hover cursor-pointer"
+                    >
+                      {targetLayer.alphaLocked
+                        ? t('Unlock Transparent Pixels')
+                        : t('Lock Transparent Pixels')}
+                    </button>
+                  )}
+                  {onMergeDown && targetLayer.type === 'raster' && (
+                    <button
+                      type="button"
+                      data-testid="context-menu-merge-down"
+                      disabled={targetLayer.locked}
+                      onClick={() => {
+                        if (targetLayer.id !== activeLayerId) onSelectLayer(targetLayer.id);
+                        onMergeDown(targetLayer.id);
+                        setContextMenu(null);
+                      }}
+                      className={`w-full text-left px-2.5 py-1 rounded-ui-xs ${
+                        targetLayer.locked
+                          ? 'text-ui-disabled cursor-not-allowed'
+                          : 'hover:bg-ui-control-hover cursor-pointer'
+                      }`}
+                    >
+                      {t('Merge with Layer Below')}
+                    </button>
+                  )}
+                  <div className="my-0.5 border-t border-ui-subtle" />
+                </>
+              )}
 
               {isFolderLikeLayer(targetLayer) && (onMergeFolder || onTransformLayer) && (
                 <>

@@ -24,7 +24,7 @@ pub use dynamics::{
     compute_gap_adjusted_alpha, compute_tilt_azimuth_rad, compute_tip_stamp_dimensions,
     evaluate_csp_sensor, resolve_dab_angle_rad, resolve_dab_angle_rad_independent,
     resolve_tip_flip_signs, select_sub_tip_index, CompiledSensorLuts, DabPaintTelemetry,
-    GpuBrushDab, StrokeDabEmitter,
+    GpuBrushDab, StrokeDabEmitter, MIN_DAB_HALF_PX,
 };
 pub use prng::{dab_hash_float, Xoshiro256StarStar};
 pub use procedural_tips::{generate_builtin_paper_texture, generate_builtin_tip};

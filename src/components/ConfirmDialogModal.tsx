@@ -141,6 +141,35 @@ export const ConfirmDialogModal: React.FC = React.memo(() => {
               )}
             </div>
           </div>
+
+          {dialog.numberInput && (
+            <label className="flex items-center gap-2 pl-11" data-testid="app-dialog-number-input">
+              <span className="text-[11px] text-ui-muted shrink-0">{td(dialog.numberInput.label)}</span>
+              <input
+                type="number"
+                autoFocus
+                min={dialog.numberInput.min}
+                max={dialog.numberInput.max}
+                step={dialog.numberInput.step ?? 1}
+                value={Number.isFinite(dialog.numberInput.value) ? dialog.numberInput.value : ''}
+                onChange={(e) => {
+                  const next = parseFloat(e.target.value);
+                  uiStoreActions.setAppDialogNumberValue(Number.isFinite(next) ? next : NaN);
+                }}
+                onFocus={(e) => e.currentTarget.select()}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !isImeComposing(e.nativeEvent)) {
+                    e.preventDefault();
+                    handleConfirm();
+                  }
+                }}
+                className="w-20 px-2 py-1 rounded-ui-sm bg-ui-input border border-ui-default text-xs text-ui-primary font-ui-mono focus:outline-none focus:border-ui-accent"
+              />
+              {dialog.numberInput.unit && (
+                <span className="text-[11px] text-ui-muted">{td(dialog.numberInput.unit)}</span>
+              )}
+            </label>
+          )}
         </div>
 
         {/* Footer */}
@@ -156,7 +185,7 @@ export const ConfirmDialogModal: React.FC = React.memo(() => {
           )}
           <button
             type="button"
-            autoFocus
+            autoFocus={!dialog.numberInput}
             onClick={handleConfirm}
             className={
               isDanger

@@ -673,6 +673,38 @@ mod win_save_dialog {
     }
 }
 
+#[cfg(target_os = "windows")]
+async fn run_on_sta_thread<F, T>(f: F) -> Result<T, String>
+where
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+    T: Send + 'static,
+{
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+
+    struct ComStaGuard(bool);
+    impl Drop for ComStaGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("inkstudio-file-dialog".to_string())
+        .spawn(move || {
+            let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+            let _com_guard = ComStaGuard(hr.is_ok());
+            let res = f();
+            let _ = tx.send(res);
+        })
+        .map_err(|e| format!("Failed to spawn file dialog STA thread: {}", e))?;
+
+    rx.await
+        .map_err(|_| "File dialog worker thread terminated unexpectedly".to_string())?
+}
+
 pub async fn pick_open_path_with_dialog(
     app: &tauri::AppHandle,
     filters: Vec<SaveFilterSpec>,
@@ -689,7 +721,7 @@ pub async fn pick_open_path_with_dialog(
             .unwrap_or(0);
         let initial_dir = validate_existing_dir(initial_dir_raw.as_deref());
 
-        tokio::task::spawn_blocking(move || {
+        run_on_sta_thread(move || {
             win_save_dialog::prompt_pick_open_path(
                 hwnd_raw,
                 &filters,
@@ -699,7 +731,6 @@ pub async fn pick_open_path_with_dialog(
             )
         })
         .await
-        .map_err(|e| format!("Open dialog worker failed: {}", e))?
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -726,7 +757,7 @@ pub async fn pick_save_path_with_dialog(
             .unwrap_or(0);
         let initial_dir = validate_existing_dir(initial_dir_raw.as_deref());
 
-        tokio::task::spawn_blocking(move || {
+        run_on_sta_thread(move || {
             win_save_dialog::prompt_pick_path(
                 hwnd_raw,
                 &suggested_name,
@@ -737,7 +768,6 @@ pub async fn pick_save_path_with_dialog(
             )
         })
         .await
-        .map_err(|e| format!("Save dialog worker failed: {}", e))?
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -777,7 +807,7 @@ pub async fn save_file_with_dialog(
         let extensions = parse_filter_extensions(&extensions_raw);
         let initial_dir = validate_existing_dir(initial_dir_raw.as_deref());
 
-        tokio::task::spawn_blocking(move || {
+        run_on_sta_thread(move || {
             win_save_dialog::prompt_and_write(
                 hwnd_raw,
                 &suggested_name,
@@ -789,7 +819,6 @@ pub async fn save_file_with_dialog(
             )
         })
         .await
-        .map_err(|e| format!("Save dialog worker failed: {}", e))?
     }
 
     #[cfg(not(target_os = "windows"))]

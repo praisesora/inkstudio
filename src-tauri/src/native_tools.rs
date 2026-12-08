@@ -19,7 +19,7 @@ use ink_engine::selection::ops::{
 use ink_engine::selection::{
     clear_outside_selection, clear_selection_pixels, copy_selection, cut_selection,
     fill_selection_color, move_selection_to_new_layer, paste_selection, select_lasso,
-    select_magic_wand, select_rect, SelectionCombineMode, SelectionFillResult,
+    select_layer_alpha, select_magic_wand, select_rect, SelectionCombineMode, SelectionFillResult,
     SelectionMetaSnapshot, SparseSelectionMask, WandReferMode,
 };
 use ink_engine::tiles::{parse_hex_rgba8, RectI32, TileCoord};
@@ -215,6 +215,42 @@ pub async fn native_select_magic_wand(
     )
     .await
     .map_err(|e| format!("Magic wand worker failed: {e}"))??;
+    native_engine::sync_active_document();
+    emit_selection_event(&app, did, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn native_select_layer_alpha(
+    app: tauri::AppHandle,
+    doc_id: Option<String>,
+    layer_id: Option<String>,
+    mode: Option<SelectionCombineMode>,
+) -> Result<SelectionMetaSnapshot, String> {
+    let (did, snap) = tauri::async_runtime::spawn_blocking(
+        move || -> Result<(String, SelectionMetaSnapshot), String> {
+            let did = resolve_doc_id(doc_id.as_deref())?;
+            let docs = documents_handle();
+            let mut mgr = docs.write();
+            let scratch = std::sync::Arc::clone(mgr.scratch_backend());
+            let doc = mgr
+                .get_document_mut(&did)
+                .ok_or_else(|| format!("Document not found: {did}"))?;
+            let lid = layer_id
+                .or_else(|| doc.active_layer_id.clone())
+                .ok_or_else(|| "No active layer".to_string())?;
+            let s = select_layer_alpha(
+                doc,
+                &lid,
+                mode.unwrap_or(SelectionCombineMode::Replace),
+                Some(scratch.as_ref()),
+            )?;
+            doc.dirty_for_render = true;
+            Ok((did, s))
+        },
+    )
+    .await
+    .map_err(|e| format!("Select layer alpha worker failed: {e}"))??;
     native_engine::sync_active_document();
     emit_selection_event(&app, did, &snap);
     Ok(snap)

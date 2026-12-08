@@ -269,6 +269,18 @@ export interface NativeWebviewPenSample {
   altKey?: boolean;
 }
 
+export interface NativeWebviewTouchSample {
+  physX: number;
+  physY: number;
+  pressure?: number;
+  timestampMs: number;
+  phase: 1 | 2 | 3 | 4;
+  isEraser?: boolean;
+  ctrlKey?: boolean;
+  shiftKey?: boolean;
+  altKey?: boolean;
+}
+
 // ---------------------------------------------------------------------------
 // Phase 2: Rust Document Store, Layer Tree, CoW History & Tiered Memory Types
 // ---------------------------------------------------------------------------
@@ -1074,6 +1086,24 @@ export async function pushNativePenSamples(
   }
   try {
     const accepted = await invokeNative<boolean>('native_engine_push_pen_samples', { samples });
+    return Boolean(accepted);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Forwards single-finger WebView2 DOM touch samples (`pointerType === 'touch'`) into the
+ * native DX12 engine SPSC ring (`backend = 4`) when finger tool drawing is active.
+ */
+export async function pushNativeTouchSamples(
+  samples: NativeWebviewTouchSample[]
+): Promise<boolean> {
+  if (!cachedNativeActive || !isTauriDesktopRuntime() || samples.length === 0) {
+    return false;
+  }
+  try {
+    const accepted = await invokeNative<boolean>('native_engine_push_touch_samples', { samples });
     return Boolean(accepted);
   } catch {
     return false;
@@ -2991,6 +3021,20 @@ export async function nativeSelectMagicWand(params: {
     contiguous: params.contiguous ?? true,
     antiAlias: params.antiAlias ?? true,
     referMode: params.referMode ?? 'active',
+    mode: params.mode ?? 'replace',
+  });
+}
+
+/** Selection from a layer's opaque pixels (CSP "Selection from layer" / Ctrl+Click thumbnail). */
+export async function nativeSelectLayerAlpha(params: {
+  docId?: string | null;
+  layerId?: string | null;
+  mode?: NativeSelectionCombineMode;
+}): Promise<NativeSelectionMetaSnapshot | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  return invokeNative<NativeSelectionMetaSnapshot>('native_select_layer_alpha', {
+    docId: params.docId ?? null,
+    layerId: params.layerId ?? null,
     mode: params.mode ?? 'replace',
   });
 }

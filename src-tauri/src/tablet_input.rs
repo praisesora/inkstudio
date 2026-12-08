@@ -52,6 +52,39 @@ pub struct WebviewPenSample {
     pub alt_key: bool,
 }
 
+/// Single-finger touch sample forwarded from WebView2 DOM `PointerEvent`s (`pointerType === 'touch'`)
+/// into the native DX12 `ink-engine` SPSC ring when single-finger drawing/tools are enabled.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebviewTouchSample {
+    pub phys_x: f32,
+    pub phys_y: f32,
+    #[serde(default)]
+    pub pressure: f32,
+    pub timestamp_ms: f64,
+    pub phase: u8, // 1=down, 2=move, 3=up, 4=leave/cancel
+    #[serde(default)]
+    pub is_eraser: bool,
+    #[serde(default)]
+    pub ctrl_key: bool,
+    #[serde(default)]
+    pub shift_key: bool,
+    #[serde(default)]
+    pub alt_key: bool,
+}
+
+/// Normalizes W3C PointerEvent touch pressure for native GPU finger strokes.
+/// Standard non-pressure touchscreens report `0.0` or constant `0.5` while touching; map those
+/// to `1.0` (matching mouse strokes) while preserving genuine variable force-touch pressure.
+#[inline]
+pub fn normalize_touch_pressure(raw: f32) -> f32 {
+    if !raw.is_finite() || raw <= 0.0 || (raw - 0.5).abs() < 0.002 {
+        1.0
+    } else {
+        raw.clamp(0.006, 1.0)
+    }
+}
+
 /// Decoded WinTab packet normalized across drivers that omit optional axes such as `PK_ORIENTATION`
 /// (tilt) or `PK_CURSOR`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -750,6 +783,17 @@ impl InkStateMachine {
         }
     }
 
+    /// Force-ends all currently in-contact pointers AND clears per-pointer tracking (`frameId`,
+    /// `last_perf_count`, `last_ts_ms`) on window deactivation/minimize while preserving learned
+    /// device pressure capabilities (`device_reported_pressure`, `max_pressure`), so returning to
+    /// the window never drops fresh `WM_POINTER*` frames on stale `frame_delta < 0`.
+    pub fn reset_on_deactivation_with_anchor(&mut self) -> Option<Option<(f32, f32)>> {
+        let ended = self.force_end_all_active_with_anchor();
+        self.pointers.clear();
+        self.active_contact_pointer = None;
+        ended
+    }
+
     /// Force-ends all currently in-contact pointers (e.g. on window deactivation / focus loss).
     /// Returns `true` if at least one pointer was actively in contact.
     pub fn force_end_all_active(&mut self) -> bool {
@@ -1071,6 +1115,13 @@ impl WintabCoordMapper {
     /// so virtual screen geometry changes re-calibrate cleanly).
     pub fn reset(&mut self) {
         self.locked_y_mode = None;
+        self.clear_transient_cursor_state();
+    }
+
+    /// Clears transient cursor-parking / relock tracking on app focus transitions while
+    /// preserving the already-calibrated `locked_y_mode` (so a mouse cursor parked on the
+    /// taskbar after switching back from another app never confuses orientation calibration).
+    pub fn clear_transient_cursor_state(&mut self) {
         self.last_cursor_pos = None;
         self.last_pk_pos = None;
         self.cursor_parked = false;
@@ -1737,6 +1788,38 @@ pub fn evaluate_webview_pen_arbitration(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WintabFocusDecision {
+    /// Window is still iconic (minimized) or not yet foreground: defer via short settle timer
+    /// without prematurely marking `was_foreground = true`.
+    DeferUntilForeground,
+    /// Already foreground with context enabled and stylus actively down: never drain live
+    /// packets or wipe an active stroke on spurious `WM_SETFOCUS` / `WM_NCACTIVATE` bounces.
+    KeepActiveStroke,
+    /// Genuine foreground reactivation (or idle foreground sync): re-enable WinTab context,
+    /// raise to top of overlap stack, drain stale queued packets, and arm settle retries.
+    ReacquireAndDrain,
+}
+
+/// Pure focus-transition decision for `WM_APP_WINTAB_FOCUS`, separating genuine app
+/// reactivation/restore from mid-stroke focus bounces and pre-restore minimized races.
+#[inline]
+pub fn evaluate_wintab_focus_transition(
+    is_fg: bool,
+    is_iconic: bool,
+    was_foreground: bool,
+    context_enabled: bool,
+    contact_was_down: bool,
+) -> WintabFocusDecision {
+    if !is_fg || is_iconic {
+        return WintabFocusDecision::DeferUntilForeground;
+    }
+    if was_foreground && context_enabled && contact_was_down {
+        return WintabFocusDecision::KeepActiveStroke;
+    }
+    WintabFocusDecision::ReacquireAndDrain
+}
+
 /// Packs a slice of TabletSamples into a raw little-endian binary frame:
 /// `[count: u32 LE][sample_0: 36 bytes]...[sample_N-1: 36 bytes]`
 pub fn pack_tablet_samples(samples: &[TabletSample]) -> Vec<u8> {
@@ -1795,12 +1878,13 @@ mod win_impl {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumChildWindows,
         GetAncestor, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
-        GetWindowThreadProcessId, IsWindow, KillTimer, PostMessageW, PostThreadMessageW,
-        RegisterClassW, SetTimer, TranslateMessage, GA_ROOT, HWND_MESSAGE, MSG, PT_PEN,
-        SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WM_ACTIVATE,
-        WM_ACTIVATEAPP, WM_APP, WM_CREATE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_NCACTIVATE,
-        WM_NCDESTROY, WM_PARENTNOTIFY, WM_POINTERDOWN, WM_POINTERENTER, WM_POINTERLEAVE,
-        WM_POINTERUP, WM_POINTERUPDATE, WM_QUIT, WM_SETFOCUS, WM_TIMER, WNDCLASSW,
+        GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, KillTimer, PostMessageW,
+        PostThreadMessageW, RegisterClassW, SetTimer, TranslateMessage, GA_ROOT, HWND_MESSAGE,
+        MSG, PT_PEN, SIZE_MINIMIZED, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN, WM_ACTIVATE, WM_ACTIVATEAPP, WM_APP, WM_CREATE, WM_DISPLAYCHANGE,
+        WM_DPICHANGED, WM_NCACTIVATE, WM_NCDESTROY, WM_PARENTNOTIFY, WM_POINTERDOWN,
+        WM_POINTERENTER, WM_POINTERLEAVE, WM_POINTERUP, WM_POINTERUPDATE, WM_QUIT, WM_SETFOCUS,
+        WM_SIZE, WM_TIMER, WNDCLASSW,
     };
 
     const WM_APP_WINTAB_FOCUS: u32 = WM_APP + 1;
@@ -1808,6 +1892,7 @@ mod win_impl {
     const WM_APP_WINTAB_DISPLAY_CHANGE: u32 = WM_APP + 3;
     const WM_APP_WINTAB_RELEASE_STALE: u32 = WM_APP + 4;
     const WINTAB_LIFT_TIMER_ID: usize = 1;
+    const WINTAB_FOCUS_SETTLE_TIMER_ID: usize = 2;
     const WINTAB_FOCUS_SUBCLASS_ID: usize = 0x494E_4B57; // "INKW"
 
     // --- WinTab ABI constants & types ---
@@ -2257,12 +2342,14 @@ mod win_impl {
     static STYLUS_IN_CONTACT: AtomicBool = AtomicBool::new(false);
     static WINTAB_IN_PROXIMITY: AtomicBool = AtomicBool::new(false);
     static WINTAB_STROKE_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static WINTAB_CONTEXT_FOREGROUND: AtomicBool = AtomicBool::new(false);
     static WINTAB_FORCE_RELEASE_REQUESTED: AtomicBool = AtomicBool::new(false);
     static WEBVIEW_STROKE_ACTIVE_ATOMIC: AtomicBool = AtomicBool::new(false);
     static LAST_WEBVIEW_CONTACT_MS_BITS: AtomicU64 = AtomicU64::new(0);
     static DISPLAY_METRICS_GEN: AtomicU64 = AtomicU64::new(0);
     static WINTAB_THREAD: LazyLock<Mutex<Option<JoinHandle<()>>>> =
         LazyLock::new(|| Mutex::new(None));
+    static TABLET_LIFECYCLE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
     // Lock-free SPSC ring handoff slots into `ink-engine`.
     static ENGINE_ATTACHED: AtomicBool = AtomicBool::new(false);
@@ -2287,6 +2374,11 @@ mod win_impl {
         webview_last_contact_phys: Option<(f32, f32)>,
         webview_stroke_active: bool,
         webview_stroke_last_ms: f64,
+        touch_stroke_owned: bool,
+        touch_cadence: PacketCadenceEstimator,
+        touch_last_ts_ms: f64,
+        touch_last_dom_ts_ms: f64,
+        touch_last_contact_phys: Option<(f32, f32)>,
     }
 
     static WININK_ENGINE_SHARED: LazyLock<parking_lot::Mutex<WinInkEngineShared>> =
@@ -2304,6 +2396,11 @@ mod win_impl {
                 webview_last_contact_phys: None,
                 webview_stroke_active: false,
                 webview_stroke_last_ms: 0.0,
+                touch_stroke_owned: false,
+                touch_cadence: PacketCadenceEstimator::default(),
+                touch_last_ts_ms: 0.0,
+                touch_last_dom_ts_ms: 0.0,
+                touch_last_contact_phys: None,
             })
         });
 
@@ -2351,6 +2448,11 @@ mod win_impl {
             ink_eng.webview_last_contact_phys = None;
             ink_eng.webview_stroke_active = false;
             ink_eng.webview_stroke_last_ms = 0.0;
+            ink_eng.touch_stroke_owned = false;
+            ink_eng.touch_cadence.reset();
+            ink_eng.touch_last_ts_ms = 0.0;
+            ink_eng.touch_last_dom_ts_ms = 0.0;
+            ink_eng.touch_last_contact_phys = None;
             LAST_WEBVIEW_CONTACT_MS_BITS.store(0, Ordering::Relaxed);
             sync_stylus_contact_locked(&ink_eng);
         }
@@ -2381,6 +2483,11 @@ mod win_impl {
             ink_eng.webview_last_contact_phys = None;
             ink_eng.webview_stroke_active = false;
             ink_eng.webview_stroke_last_ms = 0.0;
+            ink_eng.touch_stroke_owned = false;
+            ink_eng.touch_cadence.reset();
+            ink_eng.touch_last_ts_ms = 0.0;
+            ink_eng.touch_last_dom_ts_ms = 0.0;
+            ink_eng.touch_last_contact_phys = None;
             LAST_WEBVIEW_CONTACT_MS_BITS.store(0, Ordering::Relaxed);
             sync_stylus_contact_locked(&ink_eng);
         }
@@ -2479,6 +2586,13 @@ mod win_impl {
                     WINTAB_IN_PROXIMITY.store(false, Ordering::Release);
                     LAST_WINTAB_CONTACT_MS_BITS.store(0, Ordering::Relaxed);
                     WINTAB_FORCE_RELEASE_REQUESTED.store(true, Ordering::Release);
+                    let wt_hwnd = WINTAB_MSG_HWND.load(Ordering::Acquire);
+                    if wt_hwnd != 0 {
+                        unsafe {
+                            PostMessageW(wt_hwnd as HWND, WM_APP_WINTAB_RELEASE_STALE, 0, 0);
+                        }
+                    }
+                    sync_stylus_contact_locked(eng);
                 }
                 if clear_stale_win32 {
                     eng.win32_stroke_active = false;
@@ -2610,6 +2724,136 @@ mod win_impl {
                 LAST_STYLUS_ACTIVITY_MS_BITS.store(now_ms.to_bits(), Ordering::Relaxed);
             }
             sync_stylus_contact_locked(eng);
+        }
+
+        if !batch.is_empty() {
+            if let Some(tx) = eng.tx.as_mut() {
+                tx.push_batch(&batch);
+            }
+        }
+        true
+    }
+
+    /// Forwards WebView2 DOM single-finger touch samples (`pointerType === 'touch'`) directly into
+    /// the native DX12 `ink-engine` SPSC ring with `backend = 4`, enabling full GPU brush/eraser
+    /// finger drawing while keeping stylus arbitration and palm guards completely isolated.
+    pub fn push_webview_touch_samples(samples: &[WebviewTouchSample]) -> bool {
+        if !ENGINE_ATTACHED.load(Ordering::Acquire) {
+            return false;
+        }
+        if samples.is_empty() {
+            return true;
+        }
+        // Hardware palm guard: never allow touch contact (down/move) to interfere while a physical
+        // stylus is in contact, but always let lift/cancel (`phase == 3 | 4`) finish an already-active
+        // touch stroke so `touch_stroke_owned` is never stranded.
+        let stylus_down = is_stylus_in_contact();
+        let filtered_samples: Vec<WebviewTouchSample>;
+        let effective_samples: &[WebviewTouchSample] = if stylus_down {
+            filtered_samples = samples
+                .iter()
+                .copied()
+                .filter(|s| s.phase == 3 || s.phase == 4)
+                .collect();
+            if filtered_samples.is_empty() {
+                return false;
+            }
+            &filtered_samples
+        } else {
+            samples
+        };
+
+        let now_ms = qpc_now_ms();
+        let mod_bits = unsafe { query_modifier_bits() };
+
+        let mut eng_guard = WININK_ENGINE_SHARED.lock();
+        let eng = &mut *eng_guard;
+        if eng.tx.is_none() {
+            return false;
+        }
+        if stylus_down && !eng.touch_stroke_owned {
+            return false;
+        }
+
+        let dom_ts: Vec<f64> = effective_samples.iter().map(|s| s.timestamp_ms).collect();
+        let last_qpc = eng.touch_last_ts_ms;
+        let last_dom = eng.touch_last_dom_ts_ms;
+        let timestamps = assign_webview_burst_timestamps(
+            &dom_ts,
+            now_ms,
+            last_qpc,
+            last_dom,
+            &mut eng.touch_cadence,
+        );
+        if let Some(&final_ts) = timestamps.last() {
+            eng.touch_last_ts_ms = final_ts;
+        }
+        if let Some(last_valid_dom) = dom_ts.iter().rev().copied().find(|t| t.is_finite()) {
+            eng.touch_last_dom_ts_ms = last_valid_dom;
+        }
+
+        let mut batch = Vec::with_capacity(effective_samples.len());
+        let mut dummy_hover = false;
+
+        for (idx, s) in effective_samples.iter().enumerate() {
+            if !s.phys_x.is_finite() || !s.phys_y.is_finite() {
+                continue;
+            }
+            let phase = s.phase.clamp(1, 4);
+            let (emit_x, emit_y) = if phase == 1 || phase == 2 {
+                (s.phys_x, s.phys_y)
+            } else if phase == 3 {
+                eng.touch_last_contact_phys
+                    .take()
+                    .unwrap_or((s.phys_x, s.phys_y))
+            } else {
+                eng.touch_last_contact_phys = None;
+                (s.phys_x, s.phys_y)
+            };
+
+            let pressure = if phase == 1 || phase == 2 {
+                normalize_touch_pressure(s.pressure)
+            } else {
+                0.0
+            };
+            let mut buttons = decode_webview_pen_buttons(phase, s.is_eraser) | mod_bits;
+            if s.shift_key {
+                buttons |= 0x0100;
+            }
+            if s.alt_key {
+                buttons |= 0x0200;
+            }
+            if s.ctrl_key {
+                buttons |= 0x0800;
+            }
+
+            let ns = ink_engine::NativeInputSample {
+                phys_x: emit_x,
+                phys_y: emit_y,
+                pressure,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                twist: 0.0,
+                timestamp_ms: timestamps[idx],
+                buttons,
+                phase,
+                backend: 4,
+            };
+
+            let (ring_opt, owned) = route_and_filter_native_sample(
+                ns,
+                eng.hit_test.as_ref(),
+                &mut eng.touch_stroke_owned,
+                &mut dummy_hover,
+            );
+            if owned && (phase == 1 || phase == 2) {
+                eng.touch_last_contact_phys = Some((emit_x, emit_y));
+            } else if phase == 3 || phase == 4 {
+                eng.touch_last_contact_phys = None;
+            }
+            if let Some(filtered) = ring_opt {
+                batch.push(filtered);
+            }
         }
 
         if !batch.is_empty() {
@@ -2771,6 +3015,34 @@ mod win_impl {
         }
     }
 
+    /// Explicitly notifies the WinTab & Windows Ink input subsystems that the main window became
+    /// active/restored (e.g. from taskbar restore, single-instance reopen, or splash reveal), so
+    /// WinTab re-enables and claims top-of-stack overlap without requiring a mouse click first.
+    pub fn notify_window_activated() {
+        let wt_hwnd = WINTAB_MSG_HWND.load(Ordering::Acquire);
+        if wt_hwnd != 0 {
+            unsafe {
+                PostMessageW(wt_hwnd as HWND, WM_APP_WINTAB_FOCUS, 0, 0);
+            }
+        }
+    }
+
+    /// Explicitly notifies the WinTab input subsystem that the main window deactivated or
+    /// minimized so it cleanly yields WinTab context priority to other apps (e.g. Clip Studio
+    /// Paint) and ends any active stroke without leaving wedged state.
+    pub fn notify_window_deactivated() {
+        if let Some(mut eng_guard) = WININK_ENGINE_SHARED.try_lock() {
+            eng_guard.touch_stroke_owned = false;
+            eng_guard.touch_last_contact_phys = None;
+        }
+        let wt_hwnd = WINTAB_MSG_HWND.load(Ordering::Acquire);
+        if wt_hwnd != 0 {
+            unsafe {
+                PostMessageW(wt_hwnd as HWND, WM_APP_WINTAB_BLUR, 0, 0);
+            }
+        }
+    }
+
     fn take_wintab_engine_binding() -> (
         Option<ink_engine::TabletRingProducer>,
         Option<ink_engine::SharedHitTest>,
@@ -2847,19 +3119,27 @@ mod win_impl {
                 ensure_child_windows_subclassed(main_hwnd);
                 return;
             }
-            if hwnd == main_hwnd && msg == WM_ACTIVATE && (wparam & 0xFFFF) != 0 {
+            if hwnd == main_hwnd
+                && ((msg == WM_ACTIVATE && (wparam & 0xFFFF) != 0)
+                    || (msg == WM_ACTIVATEAPP && wparam != 0)
+                    || (msg == WM_SIZE && wparam != SIZE_MINIMIZED as usize))
+            {
                 ensure_child_windows_subclassed(main_hwnd);
                 return;
             }
-            if hwnd == main_hwnd
-                && ((msg == WM_ACTIVATE && (wparam & 0xFFFF) == 0)
-                    || (msg == WM_ACTIVATEAPP && wparam == 0))
-            {
+            let is_deactivating = hwnd == main_hwnd
+                && ((msg == WM_ACTIVATE
+                    && (wparam & 0xFFFF) == 0
+                    && (lparam == 0 || GetAncestor(lparam as HWND, GA_ROOT) != main_hwnd))
+                    || (msg == WM_ACTIVATEAPP && wparam == 0)
+                    || (msg == WM_SIZE && wparam == SIZE_MINIMIZED as usize));
+            if is_deactivating {
                 STYLUS_IN_CONTACT.store(false, Ordering::Release);
+                LAST_STYLUS_ACTIVITY_MS_BITS.store(0, Ordering::Relaxed);
                 let forced_end = INK_DEDUP
                     .lock()
                     .ok()
-                    .and_then(|mut dedup| dedup.force_end_all_active_with_anchor());
+                    .and_then(|mut dedup| dedup.reset_on_deactivation_with_anchor());
                 let ts = qpc_now_ms();
                 let (was_native, fallback_anchor) = {
                     let mut eng_guard = WININK_ENGINE_SHARED.lock();
@@ -2894,6 +3174,8 @@ mod win_impl {
                     eng.webview_stroke_active = false;
                     eng.webview_stroke_last_ms = 0.0;
                     eng.webview_last_contact_phys = None;
+                    eng.touch_stroke_owned = false;
+                    eng.touch_last_contact_phys = None;
                     LAST_WIN32_INK_PACKET_MS_BITS.store(0, Ordering::Relaxed);
                     LAST_WEBVIEW_CONTACT_MS_BITS.store(0, Ordering::Relaxed);
                     WEBVIEW_STROKE_ACTIVE_ATOMIC.store(false, Ordering::Release);
@@ -3464,6 +3746,9 @@ mod win_impl {
         contact: WintabContactState,
         cadence: PacketCadenceEstimator,
         lift_timer_armed: bool,
+        focus_settle_timer_armed: bool,
+        focus_settle_retries: u8,
+        context_enabled: bool,
         last_contact_phys: (f32, f32),
         last_contact_css: (f32, f32),
         has_contact_pos: bool,
@@ -3512,12 +3797,20 @@ mod win_impl {
                 WM_ACTIVATE => (wparam & 0xFFFF) != 0,
                 WM_ACTIVATEAPP => wparam != 0,
                 WM_NCACTIVATE => wparam != 0,
-                WM_SETFOCUS => true,
+                WM_SIZE => {
+                    wparam != SIZE_MINIMIZED as usize
+                        && !WINTAB_CONTEXT_FOREGROUND.load(Ordering::Acquire)
+                }
+                WM_SETFOCUS => !WINTAB_CONTEXT_FOREGROUND.load(Ordering::Acquire),
                 _ => false,
             };
             let should_blur = match msg {
-                WM_ACTIVATE => (wparam & 0xFFFF) == 0,
+                WM_ACTIVATE => {
+                    (wparam & 0xFFFF) == 0
+                        && (lparam == 0 || GetAncestor(lparam as HWND, GA_ROOT) != hwnd)
+                }
                 WM_ACTIVATEAPP => wparam == 0,
+                WM_SIZE => wparam == SIZE_MINIMIZED as usize,
                 _ => false,
             };
             if should_raise || should_blur {
@@ -3575,6 +3868,165 @@ mod win_impl {
         }
     }
 
+    #[inline]
+    unsafe fn is_wintab_main_window_foreground(main_hwnd: HWND) -> (bool, bool) {
+        let is_iconic = IsIconic(main_hwnd) != 0;
+        let fg = GetForegroundWindow();
+        let is_fg = !is_iconic
+            && (fg == main_hwnd || (!fg.is_null() && GetAncestor(fg, GA_ROOT) == main_hwnd));
+        (is_fg, is_iconic)
+    }
+
+    unsafe fn drain_wintab_driver_queue(rt: &mut WintabRuntime) {
+        const DRAIN_BATCH: usize = 64;
+        let stride = rt.pkt_layout.stride;
+        let needed_words = (stride * DRAIN_BATCH).div_ceil(std::mem::size_of::<u64>());
+        if rt.scratch_raw_words.len() < needed_words {
+            rt.scratch_raw_words.resize(needed_words, 0);
+        }
+        for _ in 0..4 {
+            let n = (rt.lib.wt_packets_get)(
+                rt.hctx,
+                DRAIN_BATCH as i32,
+                rt.scratch_raw_words.as_mut_ptr() as *mut c_void,
+            );
+            if n < DRAIN_BATCH as i32 {
+                break;
+            }
+        }
+    }
+
+    unsafe fn finish_wintab_active_stroke_or_hover(rt: &mut WintabRuntime, ts: f64) {
+        let was_down = rt.contact.was_down;
+        let was_native = rt.native_stroke_owned;
+        let was_hovering = rt.was_hovering_canvas;
+        rt.contact.reset();
+        rt.native_stroke_owned = false;
+        rt.was_hovering_canvas = false;
+        let (ax, ay) = if rt.has_contact_pos {
+            rt.has_contact_pos = false;
+            rt.last_contact_phys
+        } else {
+            (0.0, 0.0)
+        };
+        let (cx, cy) = rt.last_contact_css;
+
+        if was_down || was_native {
+            if was_native {
+                if let Some(tx) = rt.engine_tx.as_mut() {
+                    tx.push(ink_engine::NativeInputSample {
+                        phys_x: ax,
+                        phys_y: ay,
+                        pressure: 0.0,
+                        tilt_x: 0.0,
+                        tilt_y: 0.0,
+                        twist: 0.0,
+                        timestamp_ms: ts,
+                        buttons: 0,
+                        phase: 3,
+                        backend: 1,
+                    });
+                }
+            } else if was_down {
+                send_samples(&[TabletSample {
+                    client_x: cx,
+                    client_y: cy,
+                    pressure: 0.0,
+                    tilt_x: 0.0,
+                    tilt_y: 0.0,
+                    twist: 0.0,
+                    timestamp_ms: ts,
+                    buttons: 0,
+                    phase: 3,
+                    backend: 1,
+                }]);
+            }
+        } else if was_hovering {
+            if let Some(tx) = rt.engine_tx.as_mut() {
+                tx.push(ink_engine::NativeInputSample {
+                    phys_x: 0.0,
+                    phys_y: 0.0,
+                    pressure: 0.0,
+                    tilt_x: 0.0,
+                    tilt_y: 0.0,
+                    twist: 0.0,
+                    timestamp_ms: ts,
+                    buttons: 0,
+                    phase: 4,
+                    backend: 1,
+                });
+            }
+        }
+    }
+
+    unsafe fn reacquire_wintab_context_foreground(hwnd: HWND) {
+        let driver_call = WT_RT.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let Some(rt) = borrow.as_mut() else {
+                return None;
+            };
+            if !ENGINE_ATTACHED.load(Ordering::Acquire) {
+                rt.engine_tx = None;
+                rt.hit_test = None;
+                rt.native_stroke_owned = false;
+                rt.was_hovering_canvas = false;
+            } else if rt.engine_tx.is_none() && WINTAB_RING_PENDING.load(Ordering::Acquire) {
+                let (tx, ht) = take_wintab_engine_binding();
+                rt.engine_tx = tx;
+                rt.hit_test = ht;
+            }
+
+            if rt.lift_timer_armed {
+                KillTimer(hwnd, WINTAB_LIFT_TIMER_ID);
+                rt.lift_timer_armed = false;
+            }
+            let ts = qpc_now_ms();
+            finish_wintab_active_stroke_or_hover(rt, ts);
+            Some((rt.hctx, rt.lib.wt_enable, rt.lib.wt_overlap))
+        });
+
+        // Release WT_RT borrow before calling into wintab32.dll so synchronous WT_PROXIMITY
+        // callbacks from Wacom/Huion/XP-Pen drivers never trigger a RefCell re-entrancy panic.
+        let Some((hctx, enable_fn, overlap_fn)) = driver_call else {
+            return;
+        };
+        if let Some(enable) = enable_fn {
+            enable(hctx, 1);
+        }
+        if let Some(overlap) = overlap_fn {
+            overlap(hctx, 1);
+        }
+
+        WT_RT.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let Some(rt) = borrow.as_mut() else { return };
+            // Drain any stale packets that accumulated in the driver queue while
+            // unfocused (full 128-packet queues stall WT_PACKET delivery on many OEM
+            // drivers after Alt-Tab back into Ink Studio).
+            drain_wintab_driver_queue(rt);
+
+            rt.coord_mapper.clear_transient_cursor_state();
+            WINTAB_STROKE_ACTIVE.store(false, Ordering::Release);
+            WINTAB_IN_PROXIMITY.store(false, Ordering::Release);
+            LAST_WINTAB_PACKET_MS_BITS.store(0, Ordering::Relaxed);
+            LAST_WINTAB_CONTACT_MS_BITS.store(0, Ordering::Relaxed);
+            STYLUS_IN_CONTACT.store(
+                WEBVIEW_STROKE_ACTIVE_ATOMIC.load(Ordering::Acquire),
+                Ordering::Release,
+            );
+            rt.context_enabled = true;
+            rt.was_foreground = true;
+            WINTAB_CONTEXT_FOREGROUND.store(true, Ordering::Release);
+
+            // Arm short settle retries (80ms x 3) so if a prior WinTab app (e.g. Clip Studio Paint)
+            // finishes its own deactivation slightly after our WM_ACTIVATE, InkStudio still claims
+            // top-of-stack WinTab overlap without requiring the user to click the canvas with a mouse.
+            rt.focus_settle_retries = 3;
+            SetTimer(hwnd, WINTAB_FOCUS_SETTLE_TIMER_ID, 80, None);
+            rt.focus_settle_timer_armed = true;
+        });
+    }
+
     unsafe extern "system" fn wintab_wnd_proc(
         hwnd: HWND,
         msg: u32,
@@ -3583,52 +4035,97 @@ mod win_impl {
     ) -> LRESULT {
         let _ = std::panic::catch_unwind(|| {
             if msg == WM_APP_WINTAB_FOCUS {
-                WT_RT.with(|cell| {
+                let need_reacquire = WT_RT.with(|cell| {
                     let mut borrow = cell.borrow_mut();
-                    let Some(rt) = borrow.as_mut() else { return };
-                    if let Some(enable) = rt.lib.wt_enable {
-                        enable(rt.hctx, 1);
+                    let Some(rt) = borrow.as_mut() else {
+                        return false;
+                    };
+                    let (is_fg, is_iconic) = is_wintab_main_window_foreground(rt.main_hwnd);
+                    match evaluate_wintab_focus_transition(
+                        is_fg,
+                        is_iconic,
+                        rt.was_foreground,
+                        rt.context_enabled,
+                        rt.contact.was_down,
+                    ) {
+                        WintabFocusDecision::DeferUntilForeground => {
+                            // Window is still restoring from minimized or finishing taskbar
+                            // activation: wait briefly rather than calling WTOverlap too early.
+                            rt.focus_settle_retries = rt.focus_settle_retries.max(6);
+                            SetTimer(hwnd, WINTAB_FOCUS_SETTLE_TIMER_ID, 60, None);
+                            rt.focus_settle_timer_armed = true;
+                            false
+                        }
+                        WintabFocusDecision::KeepActiveStroke => {
+                            // Already foreground & enabled mid-stroke: never drain or wipe contact!
+                            false
+                        }
+                        WintabFocusDecision::ReacquireAndDrain => true,
                     }
-                    if let Some(overlap) = rt.lib.wt_overlap {
-                        overlap(rt.hctx, 1);
-                    }
-                    // Drain any stale packets that accumulated in the driver queue while
-                    // unfocused (full 128-packet queues stall WT_PACKET delivery on many OEM
-                    // drivers after Alt-Tab back into Ink Studio).
-                    const DRAIN_BATCH: usize = 64;
-                    let stride = rt.pkt_layout.stride;
-                    let needed_words = (stride * DRAIN_BATCH).div_ceil(std::mem::size_of::<u64>());
-                    if rt.scratch_raw_words.len() < needed_words {
-                        rt.scratch_raw_words.resize(needed_words, 0);
-                    }
-                    for _ in 0..4 {
-                        let n = (rt.lib.wt_packets_get)(
+                });
+                if need_reacquire {
+                    reacquire_wintab_context_foreground(hwnd);
+                }
+            } else if msg == WM_TIMER && wparam == WINTAB_FOCUS_SETTLE_TIMER_ID {
+                enum SettleAction {
+                    None,
+                    Reacquire,
+                    AssertOverlap(HCTX, Option<FnWTEnable>, Option<FnWTOverlap>),
+                }
+                let action = WT_RT.with(|cell| {
+                    let mut borrow = cell.borrow_mut();
+                    let Some(rt) = borrow.as_mut() else {
+                        return SettleAction::None;
+                    };
+                    let (is_fg, is_iconic) = is_wintab_main_window_foreground(rt.main_hwnd);
+                    let remaining = rt.focus_settle_retries.saturating_sub(1);
+                    rt.focus_settle_retries = remaining;
+                    let mut next = SettleAction::None;
+                    if is_fg && !is_iconic {
+                        if !rt.was_foreground || !rt.context_enabled {
+                            return SettleAction::Reacquire;
+                        }
+                        let already_streaming =
+                            LAST_WINTAB_PACKET_MS_BITS.load(Ordering::Relaxed) != 0;
+                        if already_streaming || rt.contact.was_down {
+                            KillTimer(hwnd, WINTAB_FOCUS_SETTLE_TIMER_ID);
+                            rt.focus_settle_timer_armed = false;
+                            rt.focus_settle_retries = 0;
+                            return SettleAction::None;
+                        }
+                        // No foreground WinTab packet observed yet after reactivation:
+                        // re-assert enable + top-of-stack overlap once prior app finishes yielding.
+                        next = SettleAction::AssertOverlap(
                             rt.hctx,
-                            DRAIN_BATCH as i32,
-                            rt.scratch_raw_words.as_mut_ptr() as *mut c_void,
+                            rt.lib.wt_enable,
+                            rt.lib.wt_overlap,
                         );
-                        if n < DRAIN_BATCH as i32 {
-                            break;
+                    }
+                    if rt.focus_settle_retries == 0 && rt.focus_settle_timer_armed {
+                        KillTimer(hwnd, WINTAB_FOCUS_SETTLE_TIMER_ID);
+                        rt.focus_settle_timer_armed = false;
+                    }
+                    next
+                });
+                match action {
+                    SettleAction::None => {}
+                    SettleAction::Reacquire => reacquire_wintab_context_foreground(hwnd),
+                    SettleAction::AssertOverlap(hctx, enable_fn, overlap_fn) => {
+                        if let Some(enable) = enable_fn {
+                            enable(hctx, 1);
+                        }
+                        if let Some(overlap) = overlap_fn {
+                            overlap(hctx, 1);
                         }
                     }
-                    if rt.lift_timer_armed {
-                        KillTimer(hwnd, WINTAB_LIFT_TIMER_ID);
-                        rt.lift_timer_armed = false;
-                    }
-                    rt.contact.reset();
-                    rt.native_stroke_owned = false;
-                    rt.has_contact_pos = false;
-                    WINTAB_STROKE_ACTIVE.store(false, Ordering::Release);
-                    WINTAB_IN_PROXIMITY.store(false, Ordering::Release);
-                    rt.was_foreground = true;
-                });
+                }
             } else if msg == WM_APP_WINTAB_RELEASE_STALE {
                 WT_RT.with(|cell| {
                     let mut borrow = cell.borrow_mut();
                     let Some(rt) = borrow.as_mut() else { return };
                     let now_ms = qpc_now_ms();
                     let last_wt_contact = load_ts_ms(&LAST_WINTAB_CONTACT_MS_BITS);
-                    if rt.contact.was_down
+                    if (rt.contact.was_down || rt.native_stroke_owned)
                         && (last_wt_contact == 0.0
                             || (now_ms - last_wt_contact) >= STALE_STYLUS_CONTACT_RELEASE_MS)
                     {
@@ -3636,34 +4133,9 @@ mod win_impl {
                             KillTimer(hwnd, WINTAB_LIFT_TIMER_ID);
                             rt.lift_timer_armed = false;
                         }
-                        rt.contact.reset();
                         WINTAB_STROKE_ACTIVE.store(false, Ordering::Release);
                         WINTAB_IN_PROXIMITY.store(false, Ordering::Release);
-                        let (ax, ay) = if rt.has_contact_pos {
-                            rt.has_contact_pos = false;
-                            rt.last_contact_phys
-                        } else {
-                            (0.0, 0.0)
-                        };
-                        let was_native = rt.native_stroke_owned;
-                        rt.native_stroke_owned = false;
-                        rt.was_hovering_canvas = false;
-                        if was_native {
-                            if let Some(tx) = rt.engine_tx.as_mut() {
-                                tx.push(ink_engine::NativeInputSample {
-                                    phys_x: ax,
-                                    phys_y: ay,
-                                    pressure: 0.0,
-                                    tilt_x: 0.0,
-                                    tilt_y: 0.0,
-                                    twist: 0.0,
-                                    timestamp_ms: now_ms,
-                                    buttons: 0,
-                                    phase: 3,
-                                    backend: 1,
-                                });
-                            }
-                        }
+                        finish_wintab_active_stroke_or_hover(rt, now_ms);
                     }
                 });
             } else if msg == WM_APP_WINTAB_DISPLAY_CHANGE {
@@ -3785,78 +4257,72 @@ mod win_impl {
                     }
                 });
             } else if msg == WM_APP_WINTAB_BLUR {
-                WINTAB_STROKE_ACTIVE.store(false, Ordering::Release);
-                STYLUS_IN_CONTACT.store(false, Ordering::Release);
-                WINTAB_IN_PROXIMITY.store(false, Ordering::Release);
-                WT_RT.with(|cell| {
+                let blur_driver_call = WT_RT.with(|cell| {
                     let mut borrow = cell.borrow_mut();
-                    let Some(rt) = borrow.as_mut() else { return };
+                    let Some(rt) = borrow.as_mut() else {
+                        return None;
+                    };
+                    let (is_fg, is_iconic) = is_wintab_main_window_foreground(rt.main_hwnd);
+                    if is_fg && !is_iconic {
+                        // Transient child/focus bounce while our window is still active foreground:
+                        // do NOT disable WinTab or abort an active stroke.
+                        return None;
+                    }
+                    WINTAB_STROKE_ACTIVE.store(false, Ordering::Release);
+                    WINTAB_IN_PROXIMITY.store(false, Ordering::Release);
+                    WINTAB_CONTEXT_FOREGROUND.store(false, Ordering::Release);
+                    LAST_WINTAB_PACKET_MS_BITS.store(0, Ordering::Relaxed);
+                    LAST_WINTAB_CONTACT_MS_BITS.store(0, Ordering::Relaxed);
+                    LAST_STYLUS_ACTIVITY_MS_BITS.store(0, Ordering::Relaxed);
+                    STYLUS_IN_CONTACT.store(false, Ordering::Release);
                     rt.was_foreground = false;
                     if rt.lift_timer_armed {
                         KillTimer(hwnd, WINTAB_LIFT_TIMER_ID);
                         rt.lift_timer_armed = false;
                     }
-                    if rt.contact.was_down {
-                        rt.contact.reset();
-                        let ts = qpc_now_ms();
-                        let (ax, ay) = if rt.has_contact_pos {
-                            rt.has_contact_pos = false;
-                            rt.last_contact_phys
-                        } else {
-                            (0.0, 0.0)
-                        };
-                        let (cx, cy) = rt.last_contact_css;
-                        let was_native = rt.native_stroke_owned;
-                        rt.native_stroke_owned = false;
-                        rt.was_hovering_canvas = false;
-                        if was_native {
-                            if let Some(tx) = rt.engine_tx.as_mut() {
-                                tx.push(ink_engine::NativeInputSample {
-                                    phys_x: ax,
-                                    phys_y: ay,
-                                    pressure: 0.0,
-                                    tilt_x: 0.0,
-                                    tilt_y: 0.0,
-                                    twist: 0.0,
-                                    timestamp_ms: ts,
-                                    buttons: 0,
-                                    phase: 3,
-                                    backend: 1,
-                                });
-                            }
-                        } else {
-                            send_samples(&[TabletSample {
-                                client_x: cx,
-                                client_y: cy,
-                                pressure: 0.0,
-                                tilt_x: 0.0,
-                                tilt_y: 0.0,
-                                twist: 0.0,
-                                timestamp_ms: ts,
-                                buttons: 0,
-                                phase: 3,
-                                backend: 1,
-                            }]);
-                        }
-                    } else if rt.was_hovering_canvas {
-                        rt.was_hovering_canvas = false;
-                        if let Some(tx) = rt.engine_tx.as_mut() {
-                            tx.push(ink_engine::NativeInputSample {
-                                phys_x: 0.0,
-                                phys_y: 0.0,
-                                pressure: 0.0,
-                                tilt_x: 0.0,
-                                tilt_y: 0.0,
-                                twist: 0.0,
-                                timestamp_ms: qpc_now_ms(),
-                                buttons: 0,
-                                phase: 4,
-                                backend: 1,
-                            });
-                        }
+                    if rt.focus_settle_timer_armed {
+                        KillTimer(hwnd, WINTAB_FOCUS_SETTLE_TIMER_ID);
+                        rt.focus_settle_timer_armed = false;
+                        rt.focus_settle_retries = 0;
+                    }
+                    let ts = qpc_now_ms();
+                    finish_wintab_active_stroke_or_hover(rt, ts);
+                    rt.coord_mapper.clear_transient_cursor_state();
+                    rt.context_enabled = false;
+                    Some((rt.hctx, rt.lib.wt_overlap, rt.lib.wt_enable))
+                });
+                // Yield WinTab context outside WT_RT borrow so synchronous WT_PROXIMITY never panics.
+                if let Some((hctx, overlap_fn, enable_fn)) = blur_driver_call {
+                    if let Some(overlap) = overlap_fn {
+                        overlap(hctx, 0);
+                    }
+                    if let Some(enable) = enable_fn {
+                        enable(hctx, 0);
+                    }
+                }
+            } else if msg == WT_PACKET {
+                // If foreground transitioned to our window, call WTEnable/WTOverlap outside WT_RT borrow.
+                let packet_reactivate = WT_RT.with(|cell| {
+                    let mut borrow = cell.borrow_mut();
+                    let Some(rt) = borrow.as_mut() else {
+                        return None;
+                    };
+                    let (is_fg, _) = is_wintab_main_window_foreground(rt.main_hwnd);
+                    if is_fg && (!rt.was_foreground || !rt.context_enabled) {
+                        rt.context_enabled = true;
+                        Some((rt.hctx, rt.lib.wt_enable, rt.lib.wt_overlap))
+                    } else {
+                        None
                     }
                 });
-            } else if msg == WT_PACKET {
+                if let Some((hctx, enable_fn, overlap_fn)) = packet_reactivate {
+                    if let Some(enable) = enable_fn {
+                        enable(hctx, 1);
+                    }
+                    if let Some(overlap) = overlap_fn {
+                        overlap(hctx, 1);
+                    }
+                }
                 WT_RT.with(|cell| {
                     let mut borrow = cell.borrow_mut();
                     let Some(rt) = borrow.as_mut() else { return };
@@ -3875,17 +4341,14 @@ mod win_impl {
                         rt.hit_test = ht;
                     }
 
-                    // Only assert WinTab Z-order overlap when foreground transitions to our window
-                    // (avoid calling WTOverlap at 250Hz inside every WT_PACKET, which stalls some drivers)
-                    let fg = GetForegroundWindow();
-                    let is_fg = fg == rt.main_hwnd
-                        || (!fg.is_null() && GetAncestor(fg, GA_ROOT) == rt.main_hwnd);
-                    if is_fg && !rt.was_foreground {
-                        if let Some(overlap) = rt.lib.wt_overlap {
-                            overlap(rt.hctx, 1);
-                        }
-                    }
+                    let (is_fg, _) = is_wintab_main_window_foreground(rt.main_hwnd);
                     rt.was_foreground = is_fg;
+                    WINTAB_CONTEXT_FOREGROUND.store(is_fg, Ordering::Release);
+                    if is_fg && rt.focus_settle_timer_armed {
+                        KillTimer(hwnd, WINTAB_FOCUS_SETTLE_TIMER_ID);
+                        rt.focus_settle_timer_armed = false;
+                        rt.focus_settle_retries = 0;
+                    }
 
                     // Drain full WinTab queue (up to 4 x 64 = 256 packets) into an 8-byte-aligned
                     // dynamic packet buffer matching `rt.pkt_layout.stride`, so both tilt-capable
@@ -3991,9 +4454,7 @@ mod win_impl {
                             KillTimer(hwnd, WINTAB_LIFT_TIMER_ID);
                             rt.lift_timer_armed = false;
                         }
-                        rt.contact.reset();
-                        rt.native_stroke_owned = false;
-                        rt.has_contact_pos = false;
+                        finish_wintab_active_stroke_or_hover(rt, ts_now);
                         WINTAB_STROKE_ACTIVE.store(false, Ordering::Release);
                     }
 
@@ -4342,11 +4803,17 @@ mod win_impl {
                 if entering {
                     // Never mark WinTab in proximity while another app (e.g. Paint) is foreground.
                     let is_fg = WT_RT.with(|cell| {
-                        cell.borrow().as_ref().is_some_and(|rt| {
-                            let fg = GetForegroundWindow();
-                            fg == rt.main_hwnd
-                                || (!fg.is_null() && GetAncestor(fg, GA_ROOT) == rt.main_hwnd)
-                        })
+                        cell.try_borrow()
+                            .ok()
+                            .and_then(|b| {
+                                b.as_ref().map(|rt| {
+                                    let fg = GetForegroundWindow();
+                                    fg == rt.main_hwnd
+                                        || (!fg.is_null()
+                                            && GetAncestor(fg, GA_ROOT) == rt.main_hwnd)
+                                })
+                            })
+                            .unwrap_or(false)
                     });
                     if is_fg {
                         WINTAB_IN_PROXIMITY.store(true, Ordering::Release);
@@ -4360,27 +4827,41 @@ mod win_impl {
                     );
                     let ts = qpc_now_ms();
                     let (was_native, was_down, anchor_css) = WT_RT.with(|cell| {
-                        if let Some(rt) = cell.borrow_mut().as_mut() {
-                            if rt.lift_timer_armed {
-                                KillTimer(hwnd, WINTAB_LIFT_TIMER_ID);
-                                rt.lift_timer_armed = false;
-                            }
-                            let was_down = rt.contact.was_down;
-                            rt.contact.reset();
-                            let (ax, ay) = if rt.has_contact_pos {
-                                rt.has_contact_pos = false;
-                                rt.last_contact_phys
-                            } else {
-                                (0.0, 0.0)
-                            };
-                            let acss = rt.last_contact_css;
-                            let owned = rt.native_stroke_owned;
-                            let was_hovering = rt.was_hovering_canvas;
-                            rt.native_stroke_owned = false;
-                            rt.was_hovering_canvas = false;
-                            if owned || was_hovering {
-                                if let Some(tx) = rt.engine_tx.as_mut() {
-                                    if was_down && owned {
+                        if let Ok(mut guard) = cell.try_borrow_mut() {
+                            if let Some(rt) = guard.as_mut() {
+                                if rt.lift_timer_armed {
+                                    KillTimer(hwnd, WINTAB_LIFT_TIMER_ID);
+                                    rt.lift_timer_armed = false;
+                                }
+                                let was_down = rt.contact.was_down;
+                                rt.contact.reset();
+                                let (ax, ay) = if rt.has_contact_pos {
+                                    rt.has_contact_pos = false;
+                                    rt.last_contact_phys
+                                } else {
+                                    (0.0, 0.0)
+                                };
+                                let acss = rt.last_contact_css;
+                                let owned = rt.native_stroke_owned;
+                                let was_hovering = rt.was_hovering_canvas;
+                                rt.native_stroke_owned = false;
+                                rt.was_hovering_canvas = false;
+                                if owned || was_hovering {
+                                    if let Some(tx) = rt.engine_tx.as_mut() {
+                                        if was_down && owned {
+                                            tx.push(ink_engine::NativeInputSample {
+                                                phys_x: ax,
+                                                phys_y: ay,
+                                                pressure: 0.0,
+                                                tilt_x: 0.0,
+                                                tilt_y: 0.0,
+                                                twist: 0.0,
+                                                timestamp_ms: ts,
+                                                buttons: 0,
+                                                phase: 3,
+                                                backend: 1,
+                                            });
+                                        }
                                         tx.push(ink_engine::NativeInputSample {
                                             phys_x: ax,
                                             phys_y: ay,
@@ -4390,28 +4871,15 @@ mod win_impl {
                                             twist: 0.0,
                                             timestamp_ms: ts,
                                             buttons: 0,
-                                            phase: 3,
+                                            phase: 4,
                                             backend: 1,
                                         });
                                     }
-                                    tx.push(ink_engine::NativeInputSample {
-                                        phys_x: ax,
-                                        phys_y: ay,
-                                        pressure: 0.0,
-                                        tilt_x: 0.0,
-                                        tilt_y: 0.0,
-                                        twist: 0.0,
-                                        timestamp_ms: ts,
-                                        buttons: 0,
-                                        phase: 4,
-                                        backend: 1,
-                                    });
                                 }
+                                return (owned, was_down, acss);
                             }
-                            (owned, was_down, acss)
-                        } else {
-                            (false, false, (0.0, 0.0))
                         }
+                        (false, false, (0.0, 0.0))
                     });
                     if !was_native {
                         let mut js_end = Vec::with_capacity(2);
@@ -4665,6 +5133,9 @@ mod win_impl {
 
                 let (engine_tx, hit_test) = take_wintab_engine_binding();
 
+                let (initial_fg, _) = is_wintab_main_window_foreground(main_hwnd as HWND);
+                WINTAB_CONTEXT_FOREGROUND.store(initial_fg, Ordering::Release);
+
                 let raw_word_cap = (pkt_layout.stride * 64).div_ceil(std::mem::size_of::<u64>());
                 WT_RT.with(|cell| {
                     *cell.borrow_mut() = Some(WintabRuntime {
@@ -4692,10 +5163,13 @@ mod win_impl {
                         contact: WintabContactState::default(),
                         cadence: PacketCadenceEstimator::default(),
                         lift_timer_armed: false,
+                        focus_settle_timer_armed: false,
+                        focus_settle_retries: 0,
+                        context_enabled: true,
                         last_contact_phys: (0.0, 0.0),
                         last_contact_css: (0.0, 0.0),
                         has_contact_pos: false,
-                        was_foreground: GetForegroundWindow() == main_hwnd as HWND,
+                        was_foreground: initial_fg,
                         last_ts_ms: 0.0,
                         engine_tx,
                         hit_test,
@@ -4721,29 +5195,39 @@ mod win_impl {
                 }
 
                 WINTAB_MSG_HWND.store(0, Ordering::Release);
-                WT_RT.with(|cell| {
-                    if let Some(mut rt) = cell.borrow_mut().take() {
-                        // Preserve SPSC producer across WinTab restarts while engine is attached
-                        if ENGINE_ATTACHED.load(Ordering::Acquire) {
-                            if let Some(producer) = rt.engine_tx.take() {
-                                if let Ok(mut slot) = WINTAB_RING_SLOT.lock() {
-                                    *slot = Some(producer);
-                                    WINTAB_RING_PENDING.store(true, Ordering::Release);
-                                }
+                // Bind `taken_rt` before `if let` so the RefCell RefMut drops before `wt_close` runs!
+                let taken_rt = WT_RT.with(|cell| cell.borrow_mut().take());
+                if let Some(mut rt) = taken_rt {
+                    // Preserve SPSC producer across WinTab restarts while engine is attached
+                    if ENGINE_ATTACHED.load(Ordering::Acquire) {
+                        if let Some(producer) = rt.engine_tx.take() {
+                            if let Ok(mut slot) = WINTAB_RING_SLOT.lock() {
+                                *slot = Some(producer);
+                                WINTAB_RING_PENDING.store(true, Ordering::Release);
                             }
                         }
-                        (rt.lib.wt_close)(rt.hctx);
                     }
-                });
+                    (rt.lib.wt_close)(rt.hctx);
+                }
                 DestroyWindow(msg_hwnd);
                 WINTAB_THREAD_ID.store(0, Ordering::SeqCst);
                 WINTAB_RUNNING.store(false, Ordering::SeqCst);
             })
             .map_err(|e| format!("Failed to spawn WinTab thread: {}", e))?;
 
-        let init_res = rx
-            .recv_timeout(std::time::Duration::from_secs(2))
-            .map_err(|_| "WinTab initialization timed out".to_string())?;
+        let init_res = match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+            Ok(res) => res,
+            Err(_) => {
+                WINTAB_RUNNING.store(false, Ordering::SeqCst);
+                let tid = WINTAB_THREAD_ID.load(Ordering::SeqCst);
+                if tid != 0 {
+                    unsafe {
+                        PostThreadMessageW(tid as u32, WM_QUIT, 0, 0);
+                    }
+                }
+                return Err("WinTab initialization timed out".to_string());
+            }
+        };
 
         match init_res {
             Ok(info) => {
@@ -4768,6 +5252,7 @@ mod win_impl {
         WINTAB_MSG_HWND.store(0, Ordering::SeqCst);
         WINTAB_STROKE_ACTIVE.store(false, Ordering::SeqCst);
         WINTAB_IN_PROXIMITY.store(false, Ordering::SeqCst);
+        WINTAB_CONTEXT_FOREGROUND.store(false, Ordering::SeqCst);
         WINTAB_FORCE_RELEASE_REQUESTED.store(false, Ordering::SeqCst);
         LAST_WINTAB_PACKET_MS_BITS.store(0, Ordering::Relaxed);
         LAST_WINTAB_CONTACT_MS_BITS.store(0, Ordering::Relaxed);
@@ -4789,7 +5274,8 @@ mod win_impl {
         mode: &str,
         channel: Channel<InvokeResponseBody>,
     ) -> Result<TabletStatus, String> {
-        stop();
+        let _lifecycle_guard = TABLET_LIFECYCLE_LOCK.lock();
+        stop_locked();
 
         let hwnd = window
             .hwnd()
@@ -4820,7 +5306,7 @@ mod win_impl {
                 )
             }
             "off" | "pointer-events" => {
-                stop();
+                stop_locked();
                 return Ok(get_status());
             }
             _ => {
@@ -4867,7 +5353,7 @@ mod win_impl {
         Ok(status)
     }
 
-    pub fn stop() {
+    fn stop_locked() {
         stop_wintab_thread();
         uninstall_windows_ink_hooks();
         STYLUS_IN_CONTACT.store(false, Ordering::SeqCst);
@@ -4883,6 +5369,11 @@ mod win_impl {
             st.active = false;
             st.backend = "none".to_string();
         }
+    }
+
+    pub fn stop() {
+        let _lifecycle_guard = TABLET_LIFECYCLE_LOCK.lock();
+        stop_locked();
     }
 
     /// Runs WinTab driver probing & context opening OFF the main UI thread (so buggy/slow
@@ -4906,6 +5397,7 @@ mod win_impl {
             .name("inkstudio-tablet-init".to_string())
             .spawn(move || {
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _lifecycle_guard = TABLET_LIFECYCLE_LOCK.lock();
                     crate::native_engine::log_engine_line(
                         "Starting background tablet input initialization (WinTab / Windows Ink)",
                     );
@@ -4951,6 +5443,8 @@ mod win_impl {
                                 device_name: device_name.clone(),
                                 max_pressure,
                             };
+                        } else {
+                            return;
                         }
                     }
 
@@ -4961,9 +5455,27 @@ mod win_impl {
 
                     // Install Win32 subclasses strictly on the UI thread owning `main_hwnd`
                     let _ = main_window.run_on_main_thread(move || {
+                        let still_active = CURRENT_STATUS
+                            .lock()
+                            .map(|st| st.active)
+                            .unwrap_or(false);
+                        if !still_active {
+                            return;
+                        }
                         let hwnd = main_hwnd_raw as HWND;
                         if wintab_started {
                             install_wintab_focus_hook(hwnd);
+                            // If splash handoff already revealed & focused `main_hwnd` before
+                            // WinTab finished initializing, assert WinTab foreground overlap now.
+                            unsafe {
+                                if !hwnd.is_null()
+                                    && IsWindow(hwnd) != 0
+                                    && IsWindowVisible(hwnd) != 0
+                                    && IsIconic(hwnd) == 0
+                                {
+                                    notify_window_activated();
+                                }
+                            }
                         }
                         let _ = install_windows_ink_hooks(hwnd);
                     });
@@ -5070,6 +5582,10 @@ mod fallback_impl {
     pub fn push_webview_pen_samples(_samples: &[WebviewPenSample]) -> bool {
         false
     }
+
+    pub fn push_webview_touch_samples(_samples: &[WebviewTouchSample]) -> bool {
+        false
+    }
 }
 
 pub fn start_tablet_input(
@@ -5113,6 +5629,17 @@ pub fn push_webview_pen_samples(samples: &[WebviewPenSample]) -> bool {
     #[cfg(not(target_os = "windows"))]
     {
         fallback_impl::push_webview_pen_samples(samples)
+    }
+}
+
+pub fn push_webview_touch_samples(samples: &[WebviewTouchSample]) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        win_impl::push_webview_touch_samples(samples)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        fallback_impl::push_webview_touch_samples(samples)
     }
 }
 
@@ -5195,6 +5722,16 @@ pub fn try_release_stale_stylus_contact_nonblocking() -> bool {
 #[cfg(target_os = "windows")]
 pub fn notify_display_metrics_changed() {
     win_impl::notify_display_metrics_changed();
+}
+
+#[cfg(target_os = "windows")]
+pub fn notify_window_activated() {
+    win_impl::notify_window_activated();
+}
+
+#[cfg(target_os = "windows")]
+pub fn notify_window_deactivated() {
+    win_impl::notify_window_deactivated();
 }
 
 #[cfg(test)]
@@ -6449,5 +6986,168 @@ mod tests {
             }),
             WebviewArbitrationDecision::YieldOrphanedAndReject
         );
+    }
+
+    #[test]
+    fn test_wintab_focus_transition_defers_when_iconic_or_unfocused_and_preserves_mid_stroke_bounce() {
+        // 1. Pre-restore minimized race or background activation must defer instead of prematurely
+        //    claiming foreground or running WTOverlap while still iconic.
+        assert_eq!(
+            evaluate_wintab_focus_transition(false, false, false, false, false),
+            WintabFocusDecision::DeferUntilForeground
+        );
+        assert_eq!(
+            evaluate_wintab_focus_transition(true, true, false, false, false),
+            WintabFocusDecision::DeferUntilForeground
+        );
+        assert_eq!(
+            evaluate_wintab_focus_transition(true, true, true, true, true),
+            WintabFocusDecision::DeferUntilForeground
+        );
+
+        // 2. Spurious mid-stroke focus bounce while already foreground + context enabled must
+        //    NEVER drain live packets or wipe active stylus contact.
+        assert_eq!(
+            evaluate_wintab_focus_transition(true, false, true, true, true),
+            WintabFocusDecision::KeepActiveStroke
+        );
+
+        // 3. Genuine foreground reactivation (after blur/minimize where was_foreground or
+        //    context_enabled is false) must re-enable WinTab, raise overlap, and drain stale queue
+        //    even if a prior contact flag remained down.
+        assert_eq!(
+            evaluate_wintab_focus_transition(true, false, false, false, false),
+            WintabFocusDecision::ReacquireAndDrain
+        );
+        assert_eq!(
+            evaluate_wintab_focus_transition(true, false, false, false, true),
+            WintabFocusDecision::ReacquireAndDrain
+        );
+        assert_eq!(
+            evaluate_wintab_focus_transition(true, false, true, false, true),
+            WintabFocusDecision::ReacquireAndDrain
+        );
+        // Idle foreground sync (no active contact) also reacquires/reasserts top overlap safely.
+        assert_eq!(
+            evaluate_wintab_focus_transition(true, false, true, true, false),
+            WintabFocusDecision::ReacquireAndDrain
+        );
+    }
+
+    #[test]
+    fn test_wintab_coord_mapper_clear_transient_cursor_state_preserves_locked_y_mode() {
+        let mut mapper = WintabCoordMapper::default();
+        let vw = 2560;
+        let vh = 1600;
+        let out_ext_x = vw * 16;
+        let out_ext_y = -vh * 16;
+
+        // Calibrate StandardPos and enter parked-cursor state (simulating mouse parked on taskbar
+        // after switching back from Clip Studio Paint).
+        let _ = mapper.resolve_burst_mode(
+            1200 * 16,
+            500 * 16,
+            0,
+            0,
+            out_ext_x,
+            out_ext_y,
+            0,
+            0,
+            vw,
+            vh,
+            Some((1200, 500)),
+        );
+        assert_eq!(mapper.locked_mode(), Some(WintabYMode::StandardPos));
+
+        // Simulate cursor staying parked at (1200, 500) while pk moves across canvas -> sets cursor_parked
+        let _ = mapper.resolve_burst_mode(
+            1800 * 16,
+            900 * 16,
+            0,
+            0,
+            out_ext_x,
+            out_ext_y,
+            0,
+            0,
+            vw,
+            vh,
+            Some((1200, 500)),
+        );
+        assert!(mapper.cursor_parked);
+        assert!(mapper.last_cursor_pos.is_some());
+        assert!(mapper.last_pk_pos.is_some());
+
+        // Focus transition clears transient parked/last-pos/relock state while keeping locked_y_mode
+        mapper.clear_transient_cursor_state();
+        assert_eq!(mapper.locked_mode(), Some(WintabYMode::StandardPos));
+        assert!(!mapper.cursor_parked);
+        assert_eq!(mapper.last_cursor_pos, None);
+        assert_eq!(mapper.last_pk_pos, None);
+        assert_eq!(mapper.pending_relock_mode, None);
+        assert_eq!(mapper.pending_relock_hits, 0);
+    }
+
+    #[test]
+    fn test_ink_state_machine_reset_on_deactivation_clears_stale_frame_id_and_preserves_pressure_scale() {
+        let mut sm = InkStateMachine::default();
+        let hwnd: isize = 1000;
+        let pid: u32 = 55;
+
+        // 1. Begin a stroke with a high frame_id and auto-promoted 4096-level pressure ceiling
+        let d1 = sm
+            .process_message(hwnd, hwnd, pid, 1, 50_000, true)
+            .expect("initial pen down should emit");
+        assert_eq!(d1.emit_phase, 1);
+        sm.record_emitted(pid, 1, 900_000, 120.0);
+        sm.update_contact_anchor(pid, (375.0, 811.0));
+        sm.mark_device_reported_pressure();
+        assert_eq!(sm.observe_raw_pressure(3500), 4095);
+
+        // 2. App deactivates mid-stroke: returns anchor, clears pointers/frameId, preserves pressure scale
+        let anchor = sm.reset_on_deactivation_with_anchor();
+        assert_eq!(anchor, Some(Some((375.0, 811.0))));
+        assert!(sm.device_reported_pressure());
+        assert_eq!(sm.max_pressure(), 4095);
+        assert_eq!(sm.reset_on_deactivation_with_anchor(), None);
+
+        // 3. User returns to InkStudio and Windows emits a fresh stroke with a LOWER frame_id on
+        //    the same pointer_id (e.g. after switching apps or driver reset): must NEVER be dropped!
+        let d2 = sm
+            .process_message(hwnd, hwnd, pid, 1, 12, true)
+            .expect("post-activation pen down with smaller frame_id must be accepted");
+        assert_eq!(d2.emit_phase, 1);
+        let d3 = sm
+            .process_message(hwnd, hwnd, pid, 2, 13, true)
+            .expect("post-activation pen move must be accepted");
+        assert_eq!(d3.emit_phase, 2);
+        let d4 = sm
+            .process_message(hwnd, hwnd, pid, 3, 14, false)
+            .expect("post-activation pen up must be accepted");
+        assert_eq!(d4.emit_phase, 3);
+    }
+
+    #[test]
+    fn test_normalize_touch_pressure_handles_standard_and_force_touch() {
+        assert_eq!(normalize_touch_pressure(0.0), 1.0);
+        assert_eq!(normalize_touch_pressure(-0.2), 1.0);
+        assert_eq!(normalize_touch_pressure(f32::NAN), 1.0);
+        assert_eq!(normalize_touch_pressure(0.5), 1.0);
+        assert_eq!(normalize_touch_pressure(0.5005), 1.0);
+        assert!((normalize_touch_pressure(0.78) - 0.78).abs() < 1e-6);
+        assert!((normalize_touch_pressure(0.001) - 0.006).abs() < 1e-6);
+        assert!((normalize_touch_pressure(1.5) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_webview_touch_sample_deserializes_camel_case() {
+        let json = r#"{"physX":420.5,"physY":310.25,"pressure":0.5,"timestampMs":1234.5,"phase":1,"isEraser":true,"shiftKey":true}"#;
+        let sample: WebviewTouchSample = serde_json::from_str(json).expect("valid touch sample json");
+        assert!((sample.phys_x - 420.5).abs() < 1e-4);
+        assert!((sample.phys_y - 310.25).abs() < 1e-4);
+        assert_eq!(sample.phase, 1);
+        assert!(sample.is_eraser);
+        assert!(sample.shift_key);
+        assert!(!sample.ctrl_key);
+        assert!(!sample.alt_key);
     }
 }

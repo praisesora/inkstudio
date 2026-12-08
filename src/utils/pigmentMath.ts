@@ -32,7 +32,10 @@ const INV_REFL_SPAN = 1.0 / REFL_SPAN;
 const REFL_CLAMP_MIN = REFL_FLOOR;
 const REFL_CLAMP_MAX = 0.9995;
 
-const SCATTER_BASE = 0.04;
+// Bulk-scattering floor. Raised from 0.04 so near-black pigments keep a realistic tinting
+// strength (Black + White ~ mid gray, Black + Yellow -> olive) and the model stays continuous
+// through neutral grays without a separate RGB fallback (see `pigment.rs`).
+const SCATTER_BASE = 0.12;
 const SCATTER_LUM = 0.12;
 const SCATTER_MAX = 0.66;
 const SCATTER_WHITE = 0.18;
@@ -293,7 +296,8 @@ export function spectralStateToSrgbOut(
   for (let i = 0; i < 8; i++) {
     const u = state[offset + i] * invS;
     const ks = u > 0 ? u * u * u : 0;
-    const rm = internalToMeasured(1.0 + ks - Math.sqrt(ks * ks + 2.0 * ks));
+    // Inverse KM R = 1 + K/S - sqrt((K/S)^2 + 2 K/S), in its cancellation-free form.
+    const rm = internalToMeasured(1.0 / (1.0 + ks + Math.sqrt(ks * ks + 2.0 * ks)));
     mr += rm * W_R[i];
     mg += rm * W_G[i];
     mb += rm * W_B[i];
@@ -345,18 +349,6 @@ export function pigmentMixRgbOut(
     return out;
   }
 
-  const max1 = r1 > g1 ? (r1 > b1 ? r1 : b1) : g1 > b1 ? g1 : b1;
-  const min1 = r1 < g1 ? (r1 < b1 ? r1 : b1) : g1 < b1 ? g1 : b1;
-  const max2 = r2 > g2 ? (r2 > b2 ? r2 : b2) : g2 > b2 ? g2 : b2;
-  const min2 = r2 < g2 ? (r2 < b2 ? r2 : b2) : g2 < b2 ? g2 : b2;
-  const maxChroma = Math.max(max1 - min1, max2 - min2);
-  if (maxChroma <= 1.0) {
-    out.r = clamp255(linR);
-    out.g = clamp255(linG);
-    out.b = clamp255(linB);
-    return out;
-  }
-
   srgbToSpectralStateOut(r1, g1, b1, _z1, 0);
   srgbToSpectralStateOut(r2, g2, b2, _z2, 0);
 
@@ -366,12 +358,7 @@ export function pigmentMixRgbOut(
   }
   spectralStateToSrgbOut(_zMix, 0, out);
 
-  let effStrength = strength;
-  if (maxChroma < 8.0) {
-    const chromaRamp = (maxChroma - 1.0) / 7.0;
-    effStrength *= chromaRamp * chromaRamp * (3.0 - 2.0 * chromaRamp);
-  }
-
+  const effStrength = strength;
   if (effStrength >= 0.995) {
     return out;
   }

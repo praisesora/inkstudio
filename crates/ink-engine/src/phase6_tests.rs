@@ -18,7 +18,8 @@ use crate::memory::{InMemoryScratchBackend, MemoryBudgetConfig};
 use crate::selection::ops::{
     clear_outside_selection, clear_selection_pixels, commit_floating_selection, copy_selection,
     cut_selection, fill_selection_color, lift_floating_selection, move_floating_selection,
-    move_selection_to_new_layer, paste_selection, select_lasso, select_magic_wand, select_rect,
+    move_selection_to_new_layer, paste_selection, select_lasso, select_layer_alpha, select_magic_wand,
+    select_rect,
 };
 use crate::selection::{SelectionCombineMode, WandReferMode};
 use crate::stroke::{centripetal_catmull_rom_to_bezier, StrokePoint};
@@ -1573,4 +1574,48 @@ fn test_phase6_4k_8k_performance_and_memory_benchmarks() {
     assert!(rust_4k_lz4_mb < 100.0, "4K 12-layer sparse Rust RAM should be well under 100 MB");
     assert!(rust_8k_lz4_mb < 150.0, "8K 8-layer sparse Rust RAM should be well under 150 MB");
     assert!(undo_redo_us < 1000.0, "CoW Undo/Redo should be sub-millisecond, got {undo_redo_us:.2}us");
+}
+
+#[test]
+fn test_select_layer_alpha_builds_selection_from_layer_opacity() {
+    let mut doc = make_doc("sel-alpha-doc", 256, 256);
+    let l1 = active_id(&doc);
+    fill_layer_rect(&mut doc, &l1, 20, 30, 40, 50, [10, 20, 30, 255]);
+    fill_layer_rect(&mut doc, &l1, 150, 150, 10, 10, [200, 0, 0, 128]);
+
+    let snap = select_layer_alpha(&mut doc, &l1, SelectionCombineMode::Replace, None).unwrap();
+    assert!(snap.active);
+    assert_eq!(snap.bounds, RectI32::new(20, 30, 140, 130));
+    let sel = doc.selection.as_ref().unwrap();
+    assert_eq!(sel.get_alpha(25, 35), 255);
+    let partial = sel.get_alpha(155, 155);
+    assert!((126..=130).contains(&partial), "partial alpha becomes partial selection: {partial}");
+    assert_eq!(sel.get_alpha(100, 100), 0);
+
+    // Subtract the same layer -> nothing left
+    let cleared = select_layer_alpha(&mut doc, &l1, SelectionCombineMode::Subtract, None).unwrap();
+    assert!(!cleared.active || doc.selection.as_ref().map_or(true, |s| s.get_alpha(25, 35) == 0));
+
+    // Empty layer with Replace clears the selection
+    let _ = select_rect(&mut doc, RectI32::new(0, 0, 10, 10), SelectionCombineMode::Replace);
+    let empty_id = "empty-layer".to_string();
+    let mut meta = doc.layer(&l1).unwrap().meta.clone();
+    meta.id = empty_id.clone();
+    meta.name = "Empty".into();
+    let _ = doc.add_layer(meta, None, false, false);
+    let none = select_layer_alpha(&mut doc, &empty_id, SelectionCombineMode::Replace, None).unwrap();
+    assert!(!none.active);
+    assert!(doc.selection.is_none());
+
+    // Active floating selection must be committed (never dropped or orphaned) before selecting layer alpha
+    let _ = select_rect(&mut doc, RectI32::new(20, 30, 20, 20), SelectionCombineMode::Replace);
+    let _ = lift_floating_selection(&mut doc, &l1, None).unwrap();
+    let _ = move_floating_selection(&mut doc, 80, 90);
+    assert!(doc.selection.as_ref().is_some_and(|s| s.floating.is_some()));
+    let after_empty = select_layer_alpha(&mut doc, &empty_id, SelectionCombineMode::Replace, None).unwrap();
+    assert!(!after_empty.active);
+    assert!(doc.selection.is_none());
+    // Lifted pixels were committed at (80, 90) instead of lost!
+    let px = doc.layer(&l1).unwrap().grid.get_pixel_rgba8(85, 95, None);
+    assert_eq!(px, [10, 20, 30, 255]);
 }

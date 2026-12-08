@@ -390,7 +390,6 @@ export function useDocumentLifecycle({
   const import3DFileInputRef = useRef<HTMLInputElement>(null);
   const needsAdaptiveFitRef = useRef<boolean>(true);
   const pendingFitDimsRef = useRef<CanvasDimensions | null>(null);
-  const autoCreatedInitialDocIdRef = useRef<string | null>(null);
   const openFileQueueRef = useRef<Promise<void>>(Promise.resolve());
   const savingDocIdsRef = useRef<Set<string>>(new Set());
   const layersRef = useRef<LayerItem[]>(layers);
@@ -723,10 +722,16 @@ export function useDocumentLifecycle({
         const anchor = options.anchor || 'center';
         const dw = newDims.width - curDims.width;
         const dh = newDims.height - curDims.height;
-        if (anchor.includes('left')) offsetX = 0;
+        // Explicit crop offsets (free crop frame, "Fit to Selection", Crop to Selection) win over
+        // the anchor, matching the CPU resize path; previously they were silently ignored here.
+        if (typeof options.offsetX === 'number' && Number.isFinite(options.offsetX)) {
+          offsetX = Math.round(options.offsetX);
+        } else if (anchor.includes('left')) offsetX = 0;
         else if (anchor.includes('right')) offsetX = dw;
         else offsetX = Math.round(dw / 2);
-        if (anchor.includes('top')) offsetY = 0;
+        if (typeof options.offsetY === 'number' && Number.isFinite(options.offsetY)) {
+          offsetY = Math.round(options.offsetY);
+        } else if (anchor.includes('top')) offsetY = 0;
         else if (anchor.includes('bottom')) offsetY = dh;
         else offsetY = Math.round(dh / 2);
       }
@@ -1113,24 +1118,8 @@ export function useDocumentLifecycle({
         artworkTimeTracker.initDocument(newDocId, restoredWorkTimeMs);
         loadDocument(doc, newDocId, openedDirectlyInRust);
 
-        // If the only open tab was the untouched auto-created initial blank canvas, replace it
-        // cleanly so opening a file doesn't leave an unwanted blank "Untitled" tab behind.
-        let replacedAutoDocId: string | null = null;
         documentStoreActions.commitDocumentState({
           documents: (prev) => {
-            const autoId = autoCreatedInitialDocIdRef.current;
-            if (
-              autoId &&
-              prev.length === 1 &&
-              prev[0]?.id === autoId &&
-              !prev[0]?.isDirty &&
-              !prev[0]?.savedFileInfo &&
-              !prev[0]?.sourcePath
-            ) {
-              replacedAutoDocId = autoId;
-              autoCreatedInitialDocIdRef.current = null;
-              return [newDoc];
-            }
             const syncedPrev =
               prevSnapshotLayers && prevActiveId
                 ? prev.map((d) =>
@@ -1163,16 +1152,6 @@ export function useDocumentLifecycle({
         pendingFitDimsRef.current = doc.dimensions;
         resetZoomAndCenter(doc.dimensions);
         resetHistory(newDocId);
-
-        if (replacedAutoDocId) {
-          artworkTimeTracker.removeDocument(replacedAutoDocId);
-          globalTimelapseManager.detachSession(replacedAutoDocId).catch(console.warn);
-          documentStore.closeSession(replacedAutoDocId).catch(console.warn);
-          recoveryService.closeSession(replacedAutoDocId).catch(console.warn);
-          if (isNativeCanvasActive()) {
-            void closeNativeDocument(replacedAutoDocId);
-          }
-        }
 
         saveRecentDocument({
           id: newDocId,
@@ -1309,9 +1288,6 @@ export function useDocumentLifecycle({
     (id: string) => {
       const storeState = useDocumentStore.getState();
       const curActiveId = storeState.activeDocumentId;
-      if (autoCreatedInitialDocIdRef.current === id) {
-        autoCreatedInitialDocIdRef.current = null;
-      }
       if (id === curActiveId && useUiStore.getState().isResizeCanvasModalOpen) {
         uiStoreActions.setResizeCanvasModalOpen(false);
       }
@@ -2191,7 +2167,6 @@ export function useDocumentLifecycle({
     import3DFileInputRef,
     needsAdaptiveFitRef,
     pendingFitDimsRef,
-    autoCreatedInitialDocIdRef,
     handleViewportReady,
     handleCreateNewCanvas,
     handlePreviewCanvasTexture,
@@ -2227,9 +2202,6 @@ export interface DocumentLifecycleManagerProps {
   layers: LayerItem[];
   layersSessionId?: string | null;
   activeLayerId: string;
-  needsAdaptiveFitRef: React.MutableRefObject<boolean>;
-  pendingFitDimsRef: React.MutableRefObject<CanvasDimensions | null>;
-  autoCreatedInitialDocIdRef?: React.MutableRefObject<string | null>;
   resetToNewCanvas: (
     dims: CanvasDimensions,
     bgColor: string,
@@ -2238,15 +2210,13 @@ export interface DocumentLifecycleManagerProps {
     docId: string,
     canvasTexture?: CanvasTextureSettings | null
   ) => { layers: LayerItem[]; activeLayerId: string };
-  resetZoomAndCenter: (dims?: CanvasDimensions, options?: { silent?: boolean }) => void;
-  resetHistory: (targetDocumentId?: string) => void;
   onSelectDocument: (id: string) => void;
   onOpenFilePaths?: (paths: readonly string[]) => Promise<void>;
 }
 
 /**
  * Headless lifecycle coordinator: handles startup crash recovery detection,
- * OS file-association launch & single-instance file open events, initial canvas creation,
+ * OS file-association launch & single-instance file open events,
  * WAL checkpointing, tile memory budget sync, active document tab metadata synchronization,
  * and app close confirmation guard.
  */
@@ -2255,12 +2225,7 @@ export const DocumentLifecycleManager: React.FC<DocumentLifecycleManagerProps> =
     layers,
     layersSessionId,
     activeLayerId,
-    needsAdaptiveFitRef,
-    pendingFitDimsRef,
-    autoCreatedInitialDocIdRef,
     resetToNewCanvas,
-    resetZoomAndCenter,
-    resetHistory,
     onSelectDocument,
     onOpenFilePaths,
   }) => {
@@ -2424,93 +2389,22 @@ export const DocumentLifecycleManager: React.FC<DocumentLifecycleManagerProps> =
       };
     }, []);
 
-    // 3. Open OS-associated launch files (cold + single-instance warm events) or auto-create initial white canvas
-    const hasAutoCreatedInitialDocRef = useRef(false);
+    // 3. Open OS-associated launch files (cold + single-instance warm events).
+    // No blank canvas is auto-created on launch: the app rests on the Home screen until the
+    // user creates or opens a document.
     const onOpenFilePathsRef = useRef(onOpenFilePaths);
     onOpenFilePathsRef.current = onOpenFilePaths;
 
-    const createInitialBlankCanvas = useCallback(() => {
-      if (useDocumentStore.getState().documents.length > 0) return;
-      const latestSettings = useUiStore.getState().appSettings;
-      const initDims: CanvasDimensions = {
-        width: latestSettings.defaultWidth || 1920,
-        height: latestSettings.defaultHeight || 1080,
-        dpi: latestSettings.defaultDpi || 300,
-      };
-      const initColorMode = latestSettings.defaultColorMode || 'color';
-      const initBg = latestSettings.defaultBgColor || '#ffffff';
-      const initName = 'Untitled';
-      const newDocId = `doc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      const { layers: initialLayers, activeLayerId: topId } = resetToNewCanvas(
-        initDims,
-        initBg,
-        initColorMode,
-        60,
-        newDocId
-      );
-      artworkTimeTracker.initDocument(newDocId, 0);
-      if (autoCreatedInitialDocIdRef) {
-        autoCreatedInitialDocIdRef.current = newDocId;
-      }
-      documentStoreActions.commitDocumentState({
-        documents: [
-          {
-            id: newDocId,
-            name: initName,
-            dimensions: initDims,
-            colorMode: initColorMode,
-            layers: initialLayers,
-            activeLayerId: topId,
-            perspectiveRuler: null,
-            straightRuler: null,
-            animation: null,
-            canvasTexture: null,
-            defaultFrequency: 60,
-            workTimeMs: 0,
-          },
-        ],
-        activeDocumentId: newDocId,
-        dimensions: initDims,
-        colorMode: initColorMode,
-        canvasTexture: null,
-        documentName: initName,
-        activeLayerId: topId,
-        savedFileInfo: null,
-        perspectiveRuler: null,
-        straightRuler: null,
-        animationTimeline: null,
-      });
-      uiStoreActions.setAppView('workspace');
-      needsAdaptiveFitRef.current = true;
-      pendingFitDimsRef.current = initDims;
-      resetZoomAndCenter(initDims);
-      resetHistory(newDocId);
-    }, [
-      autoCreatedInitialDocIdRef,
-      needsAdaptiveFitRef,
-      pendingFitDimsRef,
-      resetHistory,
-      resetToNewCanvas,
-      resetZoomAndCenter,
-    ]);
-
     useEffect(() => {
-      if (!isTauriEnvironment()) {
-        if (hasAutoCreatedInitialDocRef.current || useDocumentStore.getState().documents.length > 0) {
-          return;
-        }
-        hasAutoCreatedInitialDocRef.current = true;
-        createInitialBlankCanvas();
-        return;
-      }
+      if (!isTauriEnvironment()) return;
 
       let disposed = false;
       let unlisten: (() => void) | undefined;
 
       void (async () => {
         // 1) Attach single-instance warm open-file listener AND await native DX12 engine
-        // readiness FIRST so `isNativeCanvasActive()` is true before creating the initial white
-        // document or opening cold-launch OS files (prevents blank transparent fallback canvas!).
+        // readiness FIRST so `isNativeCanvasActive()` is true before opening cold-launch OS files
+        // (prevents blank transparent fallback canvas!).
         const [stop] = await Promise.all([
           listenForOpenFiles((paths) => {
             if (disposed) return;
@@ -2529,20 +2423,7 @@ export const DocumentLifecycleManager: React.FC<DocumentLifecycleManagerProps> =
         if (disposed) return;
 
         if (pendingPaths.length > 0 && onOpenFilePathsRef.current) {
-          hasAutoCreatedInitialDocRef.current = true;
           await onOpenFilePathsRef.current(pendingPaths);
-          if (disposed) return;
-          // Fall back to a blank canvas only if none of the launch files opened a document tab
-          // (e.g. launching with a `.inkb` brush or `.cls` color set, or a corrupt file).
-          if (useDocumentStore.getState().documents.length === 0) {
-            createInitialBlankCanvas();
-          }
-          return;
-        }
-
-        if (!hasAutoCreatedInitialDocRef.current && useDocumentStore.getState().documents.length === 0) {
-          hasAutoCreatedInitialDocRef.current = true;
-          createInitialBlankCanvas();
         }
       })();
 
@@ -2550,7 +2431,7 @@ export const DocumentLifecycleManager: React.FC<DocumentLifecycleManagerProps> =
         disposed = true;
         unlisten?.();
       };
-    }, [createInitialBlankCanvas]);
+    }, []);
 
     // 4. Sync active document recovery session & WAL periodic checkpointing
     const recoveryStateRef = useRef({

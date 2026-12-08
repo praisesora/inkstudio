@@ -281,4 +281,40 @@ export const ES_COMMON: TranslationDictionary = {
     'Textura del lienzo: {name} ({strength}%): haz clic para cambiarla',
   'Canvas Texture: None — Click to apply a canvas or paper texture':
     'Textura del lienzo: ninguna. Haz clic para aplicar una textura de lienzo o de papel',
+
+  // Selection / clipboard toasts
+  'Select a raster layer to copy': 'Selecciona una capa ráster para copiar',
+  'Selection is empty': 'La selección está vacía',
+  'Copied selection to clipboard': 'Selección copiada al portapapeles',
+  'Cut selection to clipboard': 'Selección cortada al portapapeles',
+  'Moved selection to new layer': 'Selección movida a una capa nueva',
+  'Copied selection to new layer': 'Selección copiada a una capa nueva',
+  'Select a layer to transform': 'Selecciona una capa para transformar',
+  'Nothing to transform on selected layer': 'No hay nada que transformar en la capa seleccionada',
+
+  // Layers
+  'Delete Layers': 'Eliminar capas',
+  'Cannot merge a protected folder': 'No se puede combinar una carpeta protegida',
+  'Blend Mode (Click for live preview · Scroll wheel to cycle)':
+    'Modo de fusión (clic para vista previa en vivo · rueda del ratón para cambiar)',
+  'Hide Layer (Drag across rail to batch toggle · Alt+Click to Solo)':
+    'Ocultar capa (arrastra por la columna para cambiar varias · Alt+clic para aislar)',
+  'Show Layer (Drag across rail to batch toggle · Alt+Click to Solo)':
+    'Mostrar capa (arrastra por la columna para cambiar varias · Alt+clic para aislar)',
+
+  // Eyedropper tool options
+  'Source': 'Origen',
+  'All Layers': 'Todas las capas',
+  'Area': 'Área',
+  'Point 1×1': 'Punto 1×1',
+  'Hold Alt with any brush for quick eyedropper':
+    'Mantén Alt con cualquier pincel para usar el cuentagotas rápido',
+
+  // Canvas viewport HUD
+  'Canvas is off-screen': 'El lienzo está fuera de la pantalla',
+  'Fit to Screen': 'Ajustar a la pantalla',
+
+  // Documents / recovery
+  'Restored "{name}"': 'Se restauró "{name}"',
+  'Saving .ink project...': 'Guardando proyecto .ink...',
 };
