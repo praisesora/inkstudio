@@ -92,6 +92,7 @@ import {
   NICKNAME_STORAGE_KEY as NICKNAME_KEY,
 } from '../types/settings';
 import { createPeerCursorStore, PeerCursorStore } from '../utils/peerCursorStore';
+import { listenForDeepLinks, takePendingDeepLinks } from '../utils/deepLink';
 import { t, td } from '../i18n';
 
 const PEER_COLORS = [
@@ -410,6 +411,7 @@ export function useMultiplayer({
 
   // Web Landing modal for browser guests visiting via ?room=... or ?p2p=...
   const [webLandingInvite, setWebLandingInvite] = useState<ParsedCollabTarget | null>(null);
+  const lastHandledDeepLinkRef = useRef<{ url: string; ts: number } | null>(null);
 
   // Auto-reconnect & seq/version tracking refs
   const sessionParamsRef = useRef<ActiveSessionParams | null>(null);
@@ -2584,6 +2586,121 @@ export function useMultiplayer({
     resetSessionState();
     showToast(t('Left the collaborative session'));
   }, [clearReconnectTimer, resetSessionState, showToast]);
+
+  // OS DEEP-LINK AUTO-JOIN (`inkstudio://join?...` and `inkstudio://p2p?...`)
+  const joinByInviteUrlRef = useRef(joinByInviteUrl);
+  joinByInviteUrlRef.current = joinByInviteUrl;
+  const stopHostingRef = useRef(stopHosting);
+  stopHostingRef.current = stopHosting;
+  const clearReconnectTimerRef = useRef(clearReconnectTimer);
+  clearReconnectTimerRef.current = clearReconnectTimer;
+  const resetSessionStateRef = useRef(resetSessionState);
+  resetSessionStateRef.current = resetSessionState;
+
+  useEffect(() => {
+    if (!isTauriEnvironment()) return;
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+
+    const handleDeepLinkBatch = async (urls: string[]) => {
+      if (cancelled || urls.length === 0) return;
+
+      // Pick the latest valid collaboration deep link in the batch
+      let chosen: ParsedCollabTarget | null = null;
+      for (let i = urls.length - 1; i >= 0; i--) {
+        const parsed = parseCollabTarget(urls[i]);
+        if (parsed) {
+          chosen = parsed;
+          break;
+        }
+      }
+      if (!chosen) return;
+
+      const now = Date.now();
+      const last = lastHandledDeepLinkRef.current;
+      if (last && last.url === chosen.url && now - last.ts < 1500) {
+        return;
+      }
+      lastHandledDeepLinkRef.current = { url: chosen.url, ts: now };
+
+      // Skip reconnect if already connected to the exact same room/server
+      const active = sessionParamsRef.current;
+      if (active && multiplayerService.isConnected()) {
+        const sameWs =
+          chosen.kind === 'ws' &&
+          active.kind === 'ws' &&
+          active.host.toLowerCase() === chosen.host.toLowerCase() &&
+          active.port === chosen.port &&
+          (active.token || '') === (chosen.token || '') &&
+          active.roomName === chosen.roomName;
+        const sameP2p =
+          chosen.kind === 'p2p' &&
+          active.kind === 'webrtc-guest' &&
+          active.roomCode === chosen.roomCode &&
+          active.roomSecret === chosen.roomSecret;
+        if (sameWs || sameP2p) {
+          showToastRef.current(t('Already connected to "{room}"', { room: chosen.roomName }));
+          return;
+        }
+      }
+
+      // Resolve OS username if cold launch raced ahead of initial OS username lookup
+      let resolvedNickname = myPeerRef.current.name;
+      try {
+        const isCustomized = localStorage.getItem(NICKNAME_CUSTOMIZED_KEY) === '1';
+        const saved = (localStorage.getItem(NICKNAME_KEY) || '').trim();
+        if (isCustomized && saved) {
+          resolvedNickname = saved;
+        } else if (!resolvedNickname || resolvedNickname === 'Artist') {
+          const { invoke } = await import('@tauri-apps/api/core');
+          const osName = await invoke<string>('get_os_username').catch(() => '');
+          if (!cancelled && osName && osName.trim()) {
+            resolvedNickname = osName.trim();
+          }
+        }
+      } catch {
+        // Keep current peer name fallback
+      }
+      if (cancelled) return;
+
+      // Cleanly leave any previous session before connecting to the new invite target
+      if (isHostRef.current) {
+        await stopHostingRef.current();
+      } else if (sessionParamsRef.current) {
+        intentionalDisconnectRef.current = true;
+        clearReconnectTimerRef.current();
+        multiplayerService.disconnect();
+        resetSessionStateRef.current();
+      }
+      if (cancelled) return;
+
+      setClipboardInvite(null);
+      setWebLandingInvite(null);
+      showToastRef.current(t('Connecting to "{room}"...', { room: chosen.roomName }));
+      await joinByInviteUrlRef.current(chosen.url, resolvedNickname, false);
+    };
+
+    (async () => {
+      const detach = await listenForDeepLinks((urls) => {
+        void handleDeepLinkBatch(urls);
+      });
+      if (cancelled) {
+        detach();
+        return;
+      }
+      unlisten = detach;
+
+      const pending = await takePendingDeepLinks();
+      if (!cancelled && pending.length > 0) {
+        void handleDeepLinkBatch(pending);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
 
   // HOST MODERATION: ROLE CHANGE, KICK, BAN, UNBAN
   const setPeerRole = useCallback(

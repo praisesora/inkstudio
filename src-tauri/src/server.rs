@@ -2653,6 +2653,7 @@ impl TokenBucket {
 
 #[derive(Clone)]
 pub struct AppState {
+    #[allow(dead_code)]
     pub app_handle: Option<tauri::AppHandle>,
     pub room_name: String,
     pub room_token: Arc<String>,
@@ -2832,74 +2833,952 @@ pub fn get_local_ip() -> String {
     "127.0.0.1".to_string()
 }
 
-/// Safely resolves a requested static web path against local `../dist` or `dist` directories
-/// (used only during `tauri dev` / unit tests when Tauri's embedded `asset_resolver` isn't serving
-/// compiled bundle assets).
-async fn read_dist_asset_from_disk(rel_path: &str) -> Option<(String, Vec<u8>)> {
-    if rel_path.contains("..") || rel_path.contains('\\') || rel_path.contains('\0') {
-        return None;
-    }
-    let candidates = [PathBuf::from("../dist"), PathBuf::from("dist")];
-    for root in candidates {
-        let Ok(canon_root) = tokio::fs::canonicalize(&root).await else {
-            continue;
-        };
-        let target = canon_root.join(rel_path);
-        let Ok(canon_target) = tokio::fs::canonicalize(&target).await else {
-            continue;
-        };
-        if !canon_target.starts_with(&canon_root) {
-            continue;
-        }
-        if let Ok(bytes) = tokio::fs::read(&canon_target).await {
-            let mime = mime_guess::from_path(rel_path)
-                .first_or_octet_stream()
-                .essence_str()
-                .to_string();
-            return Some((mime, bytes));
+const WEBSITE_URL: &str = "https://praisesora.github.io/inkstudio/";
+const WEBSITE_DOWNLOAD_URL: &str = "https://praisesora.github.io/inkstudio/#download";
+const GITHUB_RELEASES_LATEST_URL: &str = "https://github.com/praisesora/inkstudio/releases/latest";
+
+fn html_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for c in input.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
         }
     }
-    None
+    out
 }
 
-async fn static_handler(State(state): State<AppState>, uri: axum::http::Uri) -> impl IntoResponse {
-    let mut path = uri.path().trim_start_matches('/').to_string();
-    if path.is_empty() {
-        path = "index.html".to_string();
+fn query_percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(hi), Some(lo)) = (
+                    (bytes[i + 1] as char).to_digit(16),
+                    (bytes[i + 2] as char).to_digit(16),
+                ) {
+                    out.push(((hi << 4) | lo) as u8);
+                    i += 3;
+                    continue;
+                }
+                out.push(b'%');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_query_params(query: Option<&str>) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Some(q) = query else {
+        return map;
+    };
+    for pair in q.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (raw_k, raw_v) = match pair.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (pair, ""),
+        };
+        let key = query_percent_decode(raw_k).trim().to_ascii_lowercase();
+        if key.is_empty() {
+            continue;
+        }
+        let val = query_percent_decode(raw_v);
+        map.entry(key).or_insert(val);
+    }
+    map
+}
+
+fn sanitize_header_host(raw: &str) -> Option<String> {
+    // X-Forwarded-Host may contain a comma-separated list; take the first entry.
+    let first = raw.split(',').next()?.trim();
+    if first.is_empty()
+        || first.len() > 255
+        || first
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\' | '@' | '?' | '#'))
+    {
+        return None;
+    }
+    Some(first.to_string())
+}
+
+fn split_host_and_port(host_and_port: &str, default_port: u16) -> (String, u16) {
+    let trimmed = host_and_port.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some(close_idx) = rest.find(']') {
+            let host = format!("[{}]", &rest[..close_idx]);
+            let after = &rest[close_idx + 1..];
+            if let Some(port_str) = after.strip_prefix(':') {
+                if let Ok(port) = port_str.parse::<u16>() {
+                    if port > 0 {
+                        return (host, port);
+                    }
+                }
+            }
+            return (host, default_port);
+        }
+    }
+    if let Some((host_part, port_part)) = trimmed.rsplit_once(':') {
+        if !host_part.contains(':') {
+            if let Ok(port) = port_part.parse::<u16>() {
+                if port > 0 {
+                    return (host_part.to_string(), port);
+                }
+            }
+        }
+    }
+    (trimmed.to_string(), default_port)
+}
+
+fn infer_request_is_secure(headers: &HeaderMap, host_without_port: &str, tunnel_origin: Option<&str>) -> bool {
+    if let Some(proto) = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+    {
+        let first = proto.split(',').next().unwrap_or("").trim();
+        if first.eq_ignore_ascii_case("https") {
+            return true;
+        }
+    }
+    if let Some(cf_visitor) = headers.get("cf-visitor").and_then(|v| v.to_str().ok()) {
+        if cf_visitor.to_ascii_lowercase().contains("\"https\"") {
+            return true;
+        }
+    }
+    if host_without_port
+        .to_ascii_lowercase()
+        .ends_with(".trycloudflare.com")
+    {
+        return true;
+    }
+    if let Some(tunnel) = tunnel_origin {
+        if let Some(tunnel_host) = tunnel.trim().strip_prefix("https://") {
+            let clean_tunnel_host = tunnel_host.trim_end_matches('/');
+            if clean_tunnel_host.eq_ignore_ascii_case(host_without_port) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Builds the `inkstudio://` deep link and display room name for an incoming HTTP invite visit.
+/// Security invariant: NEVER reads `state.room_token`; only forwards `token` if already present
+/// in the visitor's own request URL query string.
+fn build_invite_deep_link(
+    state: &AppState,
+    headers: &HeaderMap,
+    uri: &axum::http::Uri,
+) -> (String, String, String) {
+    let params = parse_query_params(uri.query());
+    let fallback_room = if state.room_name.trim().is_empty() {
+        "Studio"
+    } else {
+        state.room_name.trim()
+    };
+
+    if let Some(p2p_code) = params
+        .get("p2p")
+        .or_else(|| params.get("code"))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        let room_name = params
+            .get("room")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(p2p_code)
+            .to_string();
+        let mut deep_link = format!("inkstudio://p2p?code={}", urlencoding_encode(p2p_code));
+        if let Some(secret) = params
+            .get("secret")
+            .or_else(|| params.get("token"))
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            deep_link.push_str(&format!("&secret={}", urlencoding_encode(secret)));
+        }
+        if room_name != p2p_code {
+            deep_link.push_str(&format!("&room={}", urlencoding_encode(&room_name)));
+        }
+        if let Some(sig) = params
+            .get("sig")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            deep_link.push_str(&format!("&sig={}", urlencoding_encode(sig)));
+        }
+        return (deep_link, room_name, format!("WebRTC P2P · {}", p2p_code));
     }
 
-    // 1. Primary path (release builds): serve directly from Tauri's single embedded frontend bundle
-    //    via `AppHandle::asset_resolver()` — zero duplicate ~86 MB `rust-embed` binary bloat!
-    if let Some(ref app) = state.app_handle {
-        let resolver = app.asset_resolver();
-        if let Some(asset) = resolver.get(path.clone()) {
-            return (
-                [(axum::http::header::CONTENT_TYPE, asset.mime_type)],
-                asset.bytes,
-            )
-                .into_response();
-        }
-        if let Some(index) = resolver.get("index.html".to_string()) {
-            return (
-                [(axum::http::header::CONTENT_TYPE, "text/html".to_string())],
-                index.bytes,
-            )
-                .into_response();
-        }
+    let tunnel_origin = state.tunnel_origin.read().ok().and_then(|g| g.clone());
+    let header_host = headers
+        .get("x-forwarded-host")
+        .or_else(|| headers.get(header::HOST))
+        .and_then(|v| v.to_str().ok())
+        .and_then(sanitize_header_host);
+
+    let fallback_host_port = if let Some(ref tunnel) = tunnel_origin {
+        tunnel
+            .trim()
+            .strip_prefix("https://")
+            .or_else(|| tunnel.trim().strip_prefix("http://"))
+            .unwrap_or(tunnel.trim())
+            .trim_end_matches('/')
+            .to_string()
+    } else {
+        format!("{}:{}", state.local_ip, state.port)
+    };
+
+    let raw_host_port = header_host.unwrap_or(fallback_host_port);
+    let (provisional_host, _) = split_host_and_port(&raw_host_port, state.port);
+    let is_secure = infer_request_is_secure(headers, &provisional_host, tunnel_origin.as_deref());
+    let default_port = if is_secure { 443 } else { 80 };
+    let (host, port) = split_host_and_port(&raw_host_port, default_port);
+
+    let room_name = params
+        .get("room")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_room)
+        .to_string();
+
+    let mut deep_link = format!(
+        "inkstudio://join?host={}&port={}&room={}",
+        urlencoding_encode(&host),
+        port,
+        urlencoding_encode(&room_name)
+    );
+    if let Some(token) = params
+        .get("token")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        deep_link.push_str(&format!("&token={}", urlencoding_encode(token)));
+    }
+    if is_secure {
+        deep_link.push_str("&protocol=https");
     }
 
-    // 2. Fallback path (dev mode / tests): serve safely from local `../dist` or `dist` on disk.
-    if let Some((mime, bytes)) = read_dist_asset_from_disk(&path).await {
-        return ([(axum::http::header::CONTENT_TYPE, mime)], bytes).into_response();
-    }
-    if let Some((_, bytes)) = read_dist_asset_from_disk("index.html").await {
+    let host_display = if port == 443 || port == 80 {
+        host
+    } else {
+        format!("{}:{}", host, port)
+    };
+
+    (deep_link, room_name, host_display)
+}
+
+fn is_static_asset_probe(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    const ASSET_EXTS: &[&str] = &[
+        ".js", ".mjs", ".cjs", ".css", ".map", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg",
+        ".ico", ".woff", ".woff2", ".ttf", ".otf", ".wasm", ".json",
+    ];
+    ASSET_EXTS.iter().any(|ext| lower.ends_with(ext))
+}
+
+fn render_app_redirect_html(deep_link: &str, room_name: &str, host_display: &str) -> String {
+    let escaped_deep_link = html_escape(deep_link);
+    let escaped_room = html_escape(room_name);
+    let escaped_host = html_escape(host_display);
+    let escaped_website = html_escape(WEBSITE_URL);
+    let escaped_download = html_escape(WEBSITE_DOWNLOAD_URL);
+    let escaped_releases = html_escape(GITHUB_RELEASES_LATEST_URL);
+
+    format!(
+        r##"<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#0b0c0a">
+  <title>Ink Studio — {room}</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23161814'/%3E%3Cpath d='M22.5 7.5L13 17l-2.5 7.5L18 22l9.5-9.5-5-5z' fill='none' stroke='%23e0ad63' stroke-width='2' stroke-linejoin='round'/%3E%3Ccircle cx='16.2' cy='15.8' r='1.4' fill='%23e0ad63'/%3E%3C/svg%3E">
+  <style>
+    :root {{
+      --bg: #0b0c0a;
+      --surface: #141612;
+      --surface-2: #1b1e18;
+      --border: #2a2e26;
+      --text: #ecebe6;
+      --muted: #989c91;
+      --accent: #e0ad63;
+      --accent-hover: #eab974;
+      --accent-ink: #12100b;
+      --ok: #6cc98a;
+    }}
+    * {{ box-sizing: border-box; }}
+    html, body {{
+      margin: 0;
+      min-height: 100%;
+      background: radial-gradient(circle at 50% 0%, #191d16 0%, var(--bg) 62%);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }}
+    body {{
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }}
+    .card {{
+      width: 100%;
+      max-width: 440px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+      overflow: hidden;
+    }}
+    .head {{
+      padding: 20px 22px 16px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      background: rgba(255, 255, 255, 0.015);
+    }}
+    .logo {{
+      width: 40px;
+      height: 40px;
+      border-radius: 10px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }}
+    .brand {{
+      font-size: 15px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+    }}
+    .sub {{
+      font-size: 12px;
+      color: var(--muted);
+      margin-top: 2px;
+    }}
+    .body {{
+      padding: 20px 22px 22px;
+    }}
+    .room-box {{
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 13px 14px;
+      margin-bottom: 16px;
+    }}
+    .room-label {{
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }}
+    .room-name {{
+      font-size: 16px;
+      font-weight: 600;
+      word-break: break-word;
+    }}
+    .room-host {{
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11px;
+      color: var(--muted);
+      margin-top: 4px;
+      word-break: break-all;
+    }}
+    .status {{
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 13px;
+      color: var(--text);
+      margin-bottom: 16px;
+      line-height: 1.4;
+    }}
+    .dot {{
+      width: 9px;
+      height: 9px;
+      border-radius: 999px;
+      background: var(--accent);
+      flex-shrink: 0;
+      animation: pulse 1.3s ease-in-out infinite;
+    }}
+    .dot.ok {{
+      background: var(--ok);
+      animation: none;
+    }}
+    .dot.idle {{
+      background: var(--muted);
+      animation: none;
+    }}
+    @keyframes pulse {{
+      0%, 100% {{ opacity: 1; transform: scale(1); }}
+      50% {{ opacity: 0.35; transform: scale(0.85); }}
+    }}
+    .actions {{
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }}
+    .btn {{
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      width: 100%;
+      padding: 11px 14px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      text-decoration: none;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+    }}
+    .btn:hover {{
+      background: #23271f;
+      border-color: #3a4035;
+    }}
+    .btn-primary {{
+      background: var(--accent);
+      border-color: var(--accent);
+      color: var(--accent-ink);
+      font-weight: 600;
+    }}
+    .btn-primary:hover {{
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+    }}
+    .btn-row {{
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }}
+    .fallback {{
+      margin-top: 16px;
+      padding-top: 16px;
+      border-top: 1px solid var(--border);
+    }}
+    .fallback-title {{
+      font-size: 12px;
+      font-weight: 600;
+      margin: 0 0 6px;
+    }}
+    .fallback-desc {{
+      font-size: 12px;
+      color: var(--muted);
+      margin: 0 0 12px;
+      line-height: 1.45;
+    }}
+    .redirect-note {{
+      margin-top: 10px;
+      font-size: 11px;
+      color: var(--muted);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }}
+    .link-btn {{
+      background: none;
+      border: none;
+      padding: 0;
+      color: var(--accent);
+      font-size: 11px;
+      cursor: pointer;
+      text-decoration: underline;
+    }}
+    .hidden {{ display: none !important; }}
+    .foot {{
+      padding: 12px 22px;
+      border-top: 1px solid var(--border);
+      font-size: 11px;
+      color: var(--muted);
+      text-align: center;
+      background: rgba(0, 0, 0, 0.18);
+    }}
+    @media (max-width: 420px) {{
+      .btn-row {{ grid-template-columns: 1fr; }}
+    }}
+  </style>
+</head>
+<body
+  data-default-room="{room}"
+  data-website-url="{website}"
+  data-website-download-url="{website_download}"
+  data-releases-url="{releases}"
+>
+  <main class="card">
+    <div class="head">
+      <div class="logo" aria-hidden="true">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#e0ad63" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M18.5 3.5l2 2L9 17l-4 1 1-4L18.5 3.5z"/>
+          <path d="M15 7l2 2"/>
+        </svg>
+      </div>
+      <div>
+        <div class="brand">Ink Studio</div>
+        <div class="sub" id="subtitle">Collaborative Canvas Invite</div>
+      </div>
+    </div>
+
+    <div class="body">
+      <div class="room-box">
+        <div class="room-label" id="room-label">Session Room</div>
+        <div class="room-name" id="room-name">{room}</div>
+        <div class="room-host" id="room-host">{host}</div>
+      </div>
+
+      <div class="status">
+        <span class="dot" id="status-dot"></span>
+        <span id="status-text">Launching Ink Studio and connecting to the server…</span>
+      </div>
+
+      <div class="actions">
+        <a id="open-app-btn" class="btn btn-primary" href="{deep_link}" rel="noopener">
+          Open in Ink Studio
+        </a>
+        <button id="copy-link-btn" class="btn" type="button">
+          Copy Invite Link
+        </button>
+      </div>
+
+      <section id="fallback-box" class="fallback">
+        <p class="fallback-title" id="fallback-title">Don't have Ink Studio installed?</p>
+        <p class="fallback-desc" id="fallback-desc">
+          Ink Studio runs a native GPU painting engine and requires the desktop app to draw together.
+        </p>
+        <div class="actions">
+          <a id="download-btn" class="btn" href="{releases}" target="_blank" rel="noopener noreferrer">
+            Download Latest Release
+          </a>
+          <a id="website-btn" class="btn" href="{website}" target="_blank" rel="noopener noreferrer">
+            Visit Ink Studio Website
+          </a>
+        </div>
+        <div id="redirect-note" class="redirect-note hidden">
+          <span id="redirect-text"></span>
+          <button id="cancel-redirect-btn" class="link-btn" type="button">Stay here</button>
+        </div>
+      </section>
+
+      <noscript>
+        <p class="fallback-desc" style="margin-top:14px;">
+          JavaScript is disabled. Click <strong>Open in Ink Studio</strong> above, or download Ink Studio from
+          <a href="{releases}" style="color:#e0ad63;">GitHub Releases</a>.
+        </p>
+      </noscript>
+    </div>
+
+    <div class="foot" id="footer-note">
+      If Ink Studio is already open, paste the copied invite link in Collab → Join.
+    </div>
+  </main>
+
+  <script>
+  (function () {{
+    var STRINGS = {{
+      en: {{
+        subtitle: 'Collaborative Canvas Invite',
+        roomLabel: 'Session Room',
+        launching: 'Launching Ink Studio and connecting to the server…',
+        opened: 'Ink Studio opened — connecting directly to the room.',
+        notDetected: 'Ink Studio did not open automatically. Install the app or click Open below.',
+        openApp: 'Open in Ink Studio',
+        copyLink: 'Copy Invite Link',
+        copied: 'Invite link copied!',
+        fallbackTitle: "Don't have Ink Studio installed?",
+        fallbackDesc: 'Ink Studio uses a native GPU drawing engine and requires the desktop app to paint on this canvas.',
+        downloadLatest: 'Download Latest Release',
+        downloadVersion: 'Download Ink Studio {{ver}}',
+        visitWebsite: 'Open Ink Studio Website',
+        redirectingIn: 'Redirecting to Ink Studio website in {{sec}}s…',
+        stayHere: 'Stay here',
+        footer: 'Tip: You can also paste this link into Collab → Join inside Ink Studio.'
+      }},
+      ru: {{
+        subtitle: 'Приглашение на совместный холст',
+        roomLabel: 'Комната',
+        launching: 'Запускаем Ink Studio и подключаемся к серверу…',
+        opened: 'Ink Studio открыт — выполняется прямое подключение к серверу.',
+        notDetected: 'Приложение Ink Studio не открылось автоматически. Скачайте его или нажмите «Открыть».',
+        openApp: 'Открыть в Ink Studio',
+        copyLink: 'Скопировать ссылку',
+        copied: 'Ссылка скопирована!',
+        fallbackTitle: 'Приложение Ink Studio не установлено?',
+        fallbackDesc: 'В Ink Studio используется нативный GPU-движок холста — для рисования необходимо установить приложение.',
+        downloadLatest: 'Скачать последний релиз',
+        downloadVersion: 'Скачать Ink Studio {{ver}}',
+        visitWebsite: 'Перейти на сайт Ink Studio',
+        redirectingIn: 'Переход на сайт Ink Studio через {{sec}} сек…',
+        stayHere: 'Остаться здесь',
+        footer: 'Совет: вы также можете вставить эту ссылку в приложении (Совместная работа → Подключиться).'
+      }},
+      ja: {{
+        subtitle: '共同キャンバスへの招待',
+        roomLabel: 'ルーム',
+        launching: 'Ink Studio を起動してサーバーに接続しています…',
+        opened: 'Ink Studio が開きました — サーバーへ直接接続しています。',
+        notDetected: 'Ink Studio が自動で開きませんでした。アプリをインストールするか下のボタンをクリックしてください。',
+        openApp: 'Ink Studio で開く',
+        copyLink: '招待リンクをコピー',
+        copied: 'リンクをコピーしました！',
+        fallbackTitle: 'Ink Studio がインストールされていませんか？',
+        fallbackDesc: 'Ink Studio はネイティブ GPU 描画エンジンを使用するため、描画にはデスクトップアプリが必要です。',
+        downloadLatest: '最新リリースをダウンロード',
+        downloadVersion: 'Ink Studio {{ver}} をダウンロード',
+        visitWebsite: 'Ink Studio 公式サイトへ',
+        redirectingIn: '{{sec}} 秒後に公式サイトへ移動します…',
+        stayHere: 'このページに残る',
+        footer: 'ヒント: このリンクをアプリ内の「共同制作 → 参加」に貼り付けることもできます。'
+      }},
+      es: {{
+        subtitle: 'Invitación a lienzo colaborativo',
+        roomLabel: 'Sala',
+        launching: 'Abriendo Ink Studio y conectando al servidor…',
+        opened: 'Ink Studio se abrió — conectando directamente al servidor.',
+        notDetected: 'Ink Studio no se abrió automáticamente. Instala la app o haz clic en Abrir.',
+        openApp: 'Abrir en Ink Studio',
+        copyLink: 'Copiar enlace de invitación',
+        copied: '¡Enlace copiado!',
+        fallbackTitle: '¿No tienes Ink Studio instalado?',
+        fallbackDesc: 'Ink Studio usa un motor de dibujo GPU nativo y requiere la app de escritorio para dibujar.',
+        downloadLatest: 'Descargar última versión',
+        downloadVersion: 'Descargar Ink Studio {{ver}}',
+        visitWebsite: 'Ir al sitio web de Ink Studio',
+        redirectingIn: 'Redirigiendo al sitio web en {{sec}} s…',
+        stayHere: 'Quedarme aquí',
+        footer: 'Consejo: también puedes pegar este enlace en Colaborar → Unirse dentro de Ink Studio.'
+      }}
+    }};
+
+    var langRaw = (navigator.language || 'en').toLowerCase().slice(0, 2);
+    var L = STRINGS[langRaw] || STRINGS.en;
+
+    function byId(id) {{ return document.getElementById(id); }}
+    byId('subtitle').textContent = L.subtitle;
+    byId('room-label').textContent = L.roomLabel;
+    byId('status-text').textContent = L.launching;
+    byId('open-app-btn').textContent = L.openApp;
+    byId('copy-link-btn').textContent = L.copyLink;
+    byId('fallback-title').textContent = L.fallbackTitle;
+    byId('fallback-desc').textContent = L.fallbackDesc;
+    byId('download-btn').textContent = L.downloadLatest;
+    byId('website-btn').textContent = L.visitWebsite;
+    byId('cancel-redirect-btn').textContent = L.stayHere;
+    byId('footer-note').textContent = L.footer;
+
+    var body = document.body;
+    var defaultRoom = body.getAttribute('data-default-room') || 'Studio';
+    var websiteDownloadUrl = body.getAttribute('data-website-download-url') || 'https://praisesora.github.io/inkstudio/#download';
+    var releasesFallbackUrl = body.getAttribute('data-releases-url') || 'https://github.com/praisesora/inkstudio/releases/latest';
+    var openAppBtn = byId('open-app-btn');
+    var downloadBtn = byId('download-btn');
+    var websiteBtn = byId('website-btn');
+    var copyBtn = byId('copy-link-btn');
+    var statusDot = byId('status-dot');
+    var statusText = byId('status-text');
+    var redirectNote = byId('redirect-note');
+    var redirectText = byId('redirect-text');
+    var cancelRedirectBtn = byId('cancel-redirect-btn');
+
+    function buildClientDeepLink() {{
+      try {{
+        var params = new URLSearchParams(window.location.search);
+        var p2p = (params.get('p2p') || params.get('code') || '').trim();
+        if (p2p) {{
+          var q = new URLSearchParams();
+          q.set('code', p2p);
+          var secret = (params.get('secret') || params.get('token') || '').trim();
+          if (secret) q.set('secret', secret);
+          var p2pRoom = (params.get('room') || '').trim();
+          if (p2pRoom && p2pRoom !== p2p) q.set('room', p2pRoom);
+          var sig = (params.get('sig') || '').trim();
+          if (sig) q.set('sig', sig);
+          byId('room-name').textContent = p2pRoom || p2p;
+          byId('room-host').textContent = 'WebRTC P2P · ' + p2p;
+          return 'inkstudio://p2p?' + q.toString();
+        }}
+
+        var host = window.location.hostname;
+        if (!host) return openAppBtn.getAttribute('href') || '';
+        var isHttps = window.location.protocol === 'https:' || host.toLowerCase().endsWith('.trycloudflare.com');
+        var port = window.location.port ? parseInt(window.location.port, 10) : (isHttps ? 443 : 80);
+        if (!isFinite(port) || port <= 0) port = isHttps ? 443 : 80;
+        var room = (params.get('room') || defaultRoom || 'Studio').trim() || 'Studio';
+        var token = (params.get('token') || '').trim();
+
+        var q2 = new URLSearchParams();
+        q2.set('host', host);
+        q2.set('port', String(port));
+        q2.set('room', room);
+        if (token) q2.set('token', token);
+        if (isHttps) q2.set('protocol', 'https');
+
+        byId('room-name').textContent = room;
+        byId('room-host').textContent = (port === 443 || port === 80) ? host : (host + ':' + port);
+        return 'inkstudio://join?' + q2.toString();
+      }} catch (_) {{
+        return openAppBtn.getAttribute('href') || '';
+      }}
+    }}
+
+    var deepLink = buildClientDeepLink();
+    if (deepLink) {{
+      openAppBtn.setAttribute('href', deepLink);
+    }}
+
+    var appOpened = false;
+    var redirectCancelled = false;
+    var countdownInterval = null;
+    var fallbackTimer = null;
+
+    function cancelRedirect() {{
+      redirectCancelled = true;
+      if (countdownInterval) {{
+        clearInterval(countdownInterval);
+        countdownInterval = null;
+      }}
+      redirectNote.classList.add('hidden');
+    }}
+
+    function markAppOpened() {{
+      if (appOpened) return;
+      appOpened = true;
+      if (fallbackTimer) {{
+        clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+      }}
+      cancelRedirect();
+      statusDot.className = 'dot ok';
+      statusText.textContent = L.opened;
+    }}
+
+    window.addEventListener('blur', markAppOpened);
+    window.addEventListener('pagehide', markAppOpened);
+    document.addEventListener('visibilitychange', function () {{
+      if (document.hidden) markAppOpened();
+    }});
+
+    function launchApp() {{
+      if (!deepLink) return;
+      try {{
+        window.location.href = deepLink;
+      }} catch (_) {{}}
+    }}
+
+    openAppBtn.addEventListener('click', function () {{
+      cancelRedirect();
+      statusDot.className = 'dot';
+      statusText.textContent = L.launching;
+    }});
+    downloadBtn.addEventListener('click', cancelRedirect);
+    websiteBtn.addEventListener('click', cancelRedirect);
+    cancelRedirectBtn.addEventListener('click', cancelRedirect);
+
+    copyBtn.addEventListener('click', function () {{
+      cancelRedirect();
+      var text = window.location.href;
+      if (navigator.clipboard && navigator.clipboard.writeText) {{
+        navigator.clipboard.writeText(text).then(function () {{
+          copyBtn.textContent = L.copied;
+          setTimeout(function () {{ copyBtn.textContent = L.copyLink; }}, 2200);
+        }}).catch(function () {{}});
+      }}
+    }});
+
+    // Background lookup of the latest GitHub release asset for the visitor's OS
+    function detectOS() {{
+      var ua = ((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent || '').toLowerCase();
+      if (ua.indexOf('win') !== -1) return 'windows';
+      if (ua.indexOf('mac') !== -1 || ua.indexOf('darwin') !== -1) return 'macos';
+      if (ua.indexOf('linux') !== -1 || ua.indexOf('x11') !== -1) return 'linux';
+      return 'windows';
+    }}
+
+    function formatSize(bytes) {{
+      if (!isFinite(bytes) || bytes <= 0) return '';
+      var mb = bytes / (1024 * 1024);
+      return mb >= 1 ? (' (' + mb.toFixed(1) + ' MB)') : '';
+    }}
+
+    function pickBestAsset(assets, os) {{
+      if (!Array.isArray(assets)) return null;
+      var prefix = 'https://github.com/praisesora/inkstudio/releases/';
+      var best = null;
+      var bestScore = 999;
+      for (var i = 0; i < assets.length; i++) {{
+        var a = assets[i];
+        if (!a || typeof a.name !== 'string' || typeof a.browser_download_url !== 'string') continue;
+        if (a.browser_download_url.indexOf(prefix) !== 0) continue;
+        var n = a.name.toLowerCase();
+        if (n === 'latest.json' || n.endsWith('.sig') || n.endsWith('.nsis.zip') || n.endsWith('.msi.zip') || n.endsWith('.app.tar.gz') || n.endsWith('.appimage.tar.gz')) continue;
+        var score = 999;
+        if (os === 'windows') {{
+          if (n.endsWith('.exe') && n.indexOf('portable') === -1) score = 1;
+          else if (n.endsWith('.msi')) score = 2;
+          else if (n.endsWith('.zip') && n.indexOf('portable') !== -1) score = 3;
+        }} else if (os === 'macos') {{
+          if (n.endsWith('.dmg')) score = 1;
+        }} else if (os === 'linux') {{
+          if (n.endsWith('.appimage')) score = 1;
+          else if (n.endsWith('.deb')) score = 2;
+          else if (n.endsWith('.rpm')) score = 3;
+        }}
+        if (score < bestScore) {{
+          bestScore = score;
+          best = a;
+        }}
+      }}
+      return best;
+    }}
+
+    function fetchLatestRelease() {{
+      if (typeof fetch !== 'function') return;
+      var ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+      var tId = ctrl ? setTimeout(function () {{ ctrl.abort(); }}, 6000) : null;
+      fetch('https://api.github.com/repos/praisesora/inkstudio/releases/latest', {{
+        headers: {{ 'Accept': 'application/vnd.github+json' }},
+        signal: ctrl ? ctrl.signal : undefined
+      }})
+        .then(function (r) {{ return r.ok ? r.json() : null; }})
+        .then(function (rel) {{
+          if (tId) clearTimeout(tId);
+          if (!rel || !rel.tag_name) return;
+          var ver = String(rel.tag_name);
+          var asset = pickBestAsset(rel.assets, detectOS());
+          var href = (asset && asset.browser_download_url) ? asset.browser_download_url : releasesFallbackUrl;
+          downloadBtn.setAttribute('href', href);
+          var label = L.downloadVersion.replace('{{ver}}', ver) + (asset ? formatSize(asset.size) : '');
+          downloadBtn.textContent = label;
+        }})
+        .catch(function () {{
+          if (tId) clearTimeout(tId);
+        }});
+    }}
+
+    fetchLatestRelease();
+
+    // Auto-launch the desktop app immediately after initial paint
+    setTimeout(launchApp, 60);
+
+    // If the app didn't take focus within 2.2s, promote the download / website fallback
+    fallbackTimer = setTimeout(function () {{
+      if (appOpened || document.hidden) return;
+      statusDot.className = 'dot idle';
+      statusText.textContent = L.notDetected;
+      downloadBtn.classList.add('btn-primary');
+      openAppBtn.classList.remove('btn-primary');
+
+      if (!redirectCancelled) {{
+        var sec = 6;
+        redirectNote.classList.remove('hidden');
+        redirectText.textContent = L.redirectingIn.replace('{{sec}}', String(sec));
+        countdownInterval = setInterval(function () {{
+          if (appOpened || redirectCancelled || document.hidden) {{
+            cancelRedirect();
+            return;
+          }}
+          sec -= 1;
+          if (sec <= 0) {{
+            cancelRedirect();
+            window.location.href = websiteDownloadUrl;
+          }} else {{
+            redirectText.textContent = L.redirectingIn.replace('{{sec}}', String(sec));
+          }}
+        }}, 1000);
+      }}
+    }}, 2200);
+  }})();
+  </script>
+</body>
+</html>
+"##,
+        room = escaped_room,
+        host = escaped_host,
+        deep_link = escaped_deep_link,
+        website = escaped_website,
+        website_download = escaped_download,
+        releases = escaped_releases,
+    )
+}
+
+async fn invite_redirect_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+) -> impl IntoResponse {
+    let path = uri.path();
+    if path == "/robots.txt" {
         return (
-            [(axum::http::header::CONTENT_TYPE, "text/html".to_string())],
-            bytes,
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            "User-agent: *\nDisallow: /\n",
         )
             .into_response();
     }
-    (axum::http::StatusCode::NOT_FOUND, "404 Not Found").into_response()
+    if path == "/favicon.ico" {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    if is_static_asset_probe(path) {
+        return (StatusCode::NOT_FOUND, "404 Not Found").into_response();
+    }
+
+    let (deep_link, room_name, host_display) = build_invite_deep_link(&state, &headers, &uri);
+    let html = render_app_redirect_html(&deep_link, &room_name, &host_display);
+
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    resp_headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, no-cache, must-revalidate"),
+    );
+    resp_headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    resp_headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    resp_headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    resp_headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src https://api.github.com; form-action 'none'; frame-ancestors 'none'; base-uri 'none'",
+        ),
+    );
+
+    (StatusCode::OK, resp_headers, html).into_response()
 }
 
 fn cloudflared_install_path() -> PathBuf {
@@ -3211,7 +4090,7 @@ fn build_router(state: AppState) -> Router {
 
     Router::new()
         .route("/ws", get(ws_handler))
-        .fallback(static_handler)
+        .fallback(invite_redirect_handler)
         .with_state(state)
         .layer(cors)
 }
@@ -7256,5 +8135,98 @@ mod tests {
         assert_eq!(k2, TileKey { layer_id: "l1".into(), tile_x: 9, tile_y: 9 });
         assert_eq!(c2, TILE_CODEC_EMPTY);
         assert!(rx_host.try_recv().is_err(), "TILE_RESYNC_REQUEST must reply unicast only");
+    }
+
+    #[tokio::test]
+    async fn test_http_tunnel_serves_app_redirect_launcher_and_never_leaks_token() {
+        let state = AppState {
+            app_handle: None,
+            room_name: "Atelier Room".to_string(),
+            room_token: Arc::new("super_secret_server_token".to_string()),
+            local_ip: "192.168.1.5".to_string(),
+            port: 30303,
+            tunnel_origin: Arc::new(std::sync::RwLock::new(Some(
+                "https://calm-brush.trycloudflare.com".to_string(),
+            ))),
+            room: Arc::new(std::sync::Mutex::new(RoomState::new("Atelier Room".to_string()))),
+            client_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_CLIENTS)),
+            connect_limiter: Arc::new(std::sync::Mutex::new(TokenBucket::new(
+                CONNECT_BURST,
+                CONNECT_REFILL_PER_SEC,
+            ))),
+        };
+        let router = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        async fn send_raw_get(addr: SocketAddr, req: &str) -> String {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).await.unwrap();
+            String::from_utf8_lossy(&buf).into_owned()
+        }
+
+        // 1. Cloudflare tunnel invite with room + token -> deep-link launcher with https protocol
+        let resp = send_raw_get(
+            addr,
+            "GET /?room=My%20Studio&token=tok_abc HTTP/1.1\r\nHost: calm-brush.trycloudflare.com\r\nX-Forwarded-Proto: https\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "expected 200 OK, got: {}", &resp[..resp.len().min(120)]);
+        assert!(resp.to_ascii_lowercase().contains("referrer-policy: no-referrer"));
+        assert!(resp.to_ascii_lowercase().contains("cache-control: no-store"));
+        assert!(
+            resp.contains("href=\"inkstudio://join?host=calm-brush.trycloudflare.com&amp;port=443&amp;room=My%20Studio&amp;token=tok_abc&amp;protocol=https\""),
+            "expected encoded inkstudio:// deep link in HTML"
+        );
+        assert!(resp.contains("https://praisesora.github.io/inkstudio/"));
+        assert!(resp.contains("https://github.com/praisesora/inkstudio/releases/latest"));
+        assert!(!resp.contains("<div id=\"root\">"), "must not serve browser SPA bundle");
+
+        // 2. Visit WITHOUT token -> NEVER leaks state.room_token!
+        let resp_no_token = send_raw_get(
+            addr,
+            "GET / HTTP/1.1\r\nHost: calm-brush.trycloudflare.com\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(resp_no_token.starts_with("HTTP/1.1 200"));
+        assert!(
+            !resp_no_token.contains("super_secret_server_token"),
+            "server must NEVER leak room_token when caller did not provide it"
+        );
+        assert!(resp_no_token.contains("Atelier Room"));
+
+        // 3. XSS payload in room query is strictly HTML-escaped
+        let resp_xss = send_raw_get(
+            addr,
+            "GET /?room=%3Cscript%3Ealert(1)%3C/script%3E HTTP/1.1\r\nHost: 192.168.1.5:30303\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(resp_xss.starts_with("HTTP/1.1 200"));
+        assert!(!resp_xss.contains("<script>alert(1)</script>"));
+        assert!(resp_xss.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(resp_xss.contains("host=192.168.1.5&amp;port=30303"));
+        assert!(!resp_xss.contains("protocol=https"));
+
+        // 4. Static asset probes return 404 and favicon returns 204
+        let resp_js = send_raw_get(
+            addr,
+            "GET /assets/index.js HTTP/1.1\r\nHost: calm-brush.trycloudflare.com\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(resp_js.starts_with("HTTP/1.1 404"));
+
+        let resp_ico = send_raw_get(
+            addr,
+            "GET /favicon.ico HTTP/1.1\r\nHost: calm-brush.trycloudflare.com\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(resp_ico.starts_with("HTTP/1.1 204"));
+
+        server_task.abort();
     }
 }

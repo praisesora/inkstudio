@@ -1069,8 +1069,8 @@ export const JA_SETTINGS: TranslationDictionary = {
   'Local Wi-Fi Server Active': 'ローカルWi-Fiサーバー稼働中',
   'Room: {room} — Android tablets & PCs can join worldwide with the short code below (up to {max} guests).':
     'ルーム「{room}」— 下のルームコードで世界中のPCやAndroidタブレットから参加できます（最大{max}名）。',
-  'Room: {room} — anyone on any network can join via link in browser or desktop app.':
-    'ルーム「{room}」— どのネットワークからでもリンク経由でブラウザーやデスクトップアプリから参加できます。',
+  'Room: {room} — anyone on any network can open the link to join directly in Ink Studio.':
+    'ルーム「{room}」— どのネットワークからでもリンクを開くだけでInk Studioから直接参加できます。',
   'Room: {room} (port {port})': 'ルーム: {room}（ポート {port}）',
   'Quick P2P Room Code (Android & Desktop)': 'クイックP2Pルームコード（Android・PC）',
   'Copied': 'コピー済み',
@@ -1087,11 +1087,11 @@ export const JA_SETTINGS: TranslationDictionary = {
   'Local LAN: {url}': 'ローカルLAN: {url}',
   'Share this Room Code with Android tablet or desktop users — no cloudflared required. Keep this app open while hosting.':
     'このルームコードをAndroidタブレットやPCの参加者に共有してください（cloudflared不要）。ホスト中はアプリを開いたままにしてください。',
-  'Worldwide Invite Link (Browser or Desktop App)': 'グローバル招待リンク（ブラウザー／デスクトップアプリ）',
+  'Worldwide Invite Link (Auto-opens Ink Studio)': 'グローバル招待リンク（Ink Studioを自動起動）',
   'Local Wi-Fi Invite Link': 'ローカルWi-Fi招待リンク',
   'Local Wi-Fi Access': 'ローカルWi-Fi接続',
-  'Share this link to open directly in a browser or paste it into the Join tab in the desktop app.':
-    'このリンクを共有するとブラウザーで直接開けるほか、デスクトップアプリの「参加」タブに貼り付けて接続できます。',
+  'Share this link — opening it automatically launches Ink Studio and connects, or paste it in the Join tab.':
+    'このリンクを共有するとInk Studioが自動的に起動して接続されます。「参加」タブに貼り付けて接続することもできます。',
   'Participants on Canvas ({count})': 'キャンバス上の参加者 ({count})',
   'Participants ({count})': '参加者 ({count})',
   '{name} (You)': '{name}（自分）',
@@ -1133,7 +1133,7 @@ export const JA_SETTINGS: TranslationDictionary = {
   'Fast direct INK-XXXX code for PC & Android tablets · No setup':
     'PC・Androidタブレット向けの高速直接接続（INK-XXXXコード・設定不要）',
   'Web Link (Cloudflare Tunnel)': 'Webリンク（Cloudflareトンネル）',
-  'Browser guests & up to 16 peers': 'ブラウザー参加者対応・最大16人',
+  'Auto-opens app & up to 16 peers': 'アプリ自動起動・最大16人',
   'Local Network (LAN)': 'ローカルネットワーク (LAN)',
   'Same Wi-Fi network': '同一Wi-Fiネットワーク内',
   'Local Port': 'ローカルポート',
@@ -1141,8 +1141,15 @@ export const JA_SETTINGS: TranslationDictionary = {
     '既定値は 30303 です。同一Wi-Fiや仮想LAN（Tailscale等）で利用できます。',
   'Generates a short Room Code (INK-XXXX-XXXXXX) with zero server setup or cloudflared download. Android tablets and desktop apps connect directly over WebRTC (up to {max} guests).':
     'サーバー設定やcloudflaredのダウンロードなしで短いルームコード（INK-XXXX-XXXXXX）を発行します。AndroidタブレットやデスクトップアプリからWebRTCで直接接続できます（最大{max}名）。',
-  'Launches a Cloudflare HTTPS/WSS tunnel (HTTP/2 over port 443) so friends on any network can join in a browser or desktop app.':
-    'CloudflareのHTTPS/WSSトンネル（ポート443・HTTP/2）を起動し、任意のネットワークからブラウザーやデスクトップアプリで参加できるようにします。',
+  'Launches a Cloudflare HTTPS/WSS tunnel (HTTP/2 over port 443). Opening the link automatically launches Ink Studio and connects directly to your server.':
+    'CloudflareのHTTPS/WSSトンネル（ポート443・HTTP/2）を起動します。リンクを開くとInk Studioが自動で起動し、サーバーへ直接接続します。',
+  'Already connected to "{room}"': 'すでに「{room}」に接続しています',
+  'Connecting to "{room}"...': '「{room}」に接続中...',
+  'Ink Studio uses a native GPU drawing engine and requires the desktop app to paint together.':
+    'Ink StudioはネイティブGPU描画エンジンを使用しているため、共同制作にはデスクトップアプリが必要です。',
+  'Download Ink Studio {version}': 'Ink Studio {version} をダウンロード',
+  'Download Latest Release': '最新リリースをダウンロード',
+  'Visit Website': '公式サイトを開く',
   'Reachable only by devices on the same Wi-Fi network or virtual LAN (e.g. Tailscale).':
     '同一Wi-Fiネットワーク、またはTailscaleなどの仮想LAN上のデバイスからのみ接続できます。',
   'Start Quick P2P Room instead': '代わりにクイックP2Pルームを開始',

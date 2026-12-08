@@ -1070,8 +1070,8 @@ export const ES_SETTINGS: TranslationDictionary = {
   'Local Wi-Fi Server Active': 'Servidor Wi-Fi local activo',
   'Room: {room} — Android tablets & PCs can join worldwide with the short code below (up to {max} guests).':
     'Sala: {room} — Las tabletas Android y los PC pueden unirse desde cualquier lugar con el código corto de abajo (hasta {max} invitados).',
-  'Room: {room} — anyone on any network can join via link in browser or desktop app.':
-    'Sala: {room} — Cualquier persona, desde cualquier red, puede unirse con el enlace desde el navegador o la aplicación de escritorio.',
+  'Room: {room} — anyone on any network can open the link to join directly in Ink Studio.':
+    'Sala: {room} — Cualquier persona, desde cualquier red, puede abrir el enlace para unirse directamente en Ink Studio.',
   'Room: {room} (port {port})': 'Sala: {room} (puerto {port})',
   'Quick P2P Room Code (Android & Desktop)': 'Código de sala P2P rápida (Android y escritorio)',
   'Copied': 'Copiado',
@@ -1088,11 +1088,11 @@ export const ES_SETTINGS: TranslationDictionary = {
   'Local LAN: {url}': 'LAN local: {url}',
   'Share this Room Code with Android tablet or desktop users — no cloudflared required. Keep this app open while hosting.':
     'Comparte este código de sala con los usuarios de tabletas Android o de escritorio: no hace falta cloudflared. Mantén esta aplicación abierta mientras alojas la sesión.',
-  'Worldwide Invite Link (Browser or Desktop App)': 'Enlace de invitación global (navegador o aplicación de escritorio)',
+  'Worldwide Invite Link (Auto-opens Ink Studio)': 'Enlace de invitación global (abre Ink Studio automáticamente)',
   'Local Wi-Fi Invite Link': 'Enlace de invitación por Wi-Fi local',
   'Local Wi-Fi Access': 'Acceso por Wi-Fi local',
-  'Share this link to open directly in a browser or paste it into the Join tab in the desktop app.':
-    'Comparte este enlace para abrirlo directamente en un navegador o pégalo en la pestaña Unirse de la aplicación de escritorio.',
+  'Share this link — opening it automatically launches Ink Studio and connects, or paste it in the Join tab.':
+    'Comparte este enlace: al abrirlo se inicia Ink Studio y se conecta automáticamente, o pégalo en la pestaña Unirse.',
   'Participants on Canvas ({count})': 'Participantes en el lienzo ({count})',
   'Participants ({count})': 'Participantes ({count})',
   '{name} (You)': '{name} (tú)',
@@ -1134,7 +1134,7 @@ export const ES_SETTINGS: TranslationDictionary = {
   'Fast direct INK-XXXX code for PC & Android tablets · No setup':
     'Código INK-XXXX directo y rápido para PC y tabletas Android · Sin configuración',
   'Web Link (Cloudflare Tunnel)': 'Enlace web (túnel de Cloudflare)',
-  'Browser guests & up to 16 peers': 'Invitados desde el navegador y hasta 16 pares',
+  'Auto-opens app & up to 16 peers': 'Abre la app automáticamente y hasta 16 pares',
   'Local Network (LAN)': 'Red local (LAN)',
   'Same Wi-Fi network': 'La misma red Wi-Fi',
   'Local Port': 'Puerto local',
@@ -1142,8 +1142,15 @@ export const ES_SETTINGS: TranslationDictionary = {
     'El valor predeterminado es 30303. Funciona por Wi-Fi local o por una LAN virtual (Tailscale).',
   'Generates a short Room Code (INK-XXXX-XXXXXX) with zero server setup or cloudflared download. Android tablets and desktop apps connect directly over WebRTC (up to {max} guests).':
     'Genera un código de sala corto (INK-XXXX-XXXXXX) sin configurar ningún servidor ni descargar cloudflared. Las tabletas Android y las aplicaciones de escritorio se conectan directamente por WebRTC (hasta {max} invitados).',
-  'Launches a Cloudflare HTTPS/WSS tunnel (HTTP/2 over port 443) so friends on any network can join in a browser or desktop app.':
-    'Abre un túnel HTTPS/WSS de Cloudflare (HTTP/2 por el puerto 443) para que tus amigos puedan unirse desde cualquier red en un navegador o en la aplicación de escritorio.',
+  'Launches a Cloudflare HTTPS/WSS tunnel (HTTP/2 over port 443). Opening the link automatically launches Ink Studio and connects directly to your server.':
+    'Abre un túnel HTTPS/WSS de Cloudflare (HTTP/2 por el puerto 443). Al abrir el enlace, Ink Studio se inicia y se conecta directamente a tu servidor.',
+  'Already connected to "{room}"': 'Ya estás conectado a "{room}"',
+  'Connecting to "{room}"...': 'Conectando a "{room}"...',
+  'Ink Studio uses a native GPU drawing engine and requires the desktop app to paint together.':
+    'Ink Studio utiliza un motor de dibujo GPU nativo y requiere la aplicación de escritorio para pintar juntos.',
+  'Download Ink Studio {version}': 'Descargar Ink Studio {version}',
+  'Download Latest Release': 'Descargar última versión',
+  'Visit Website': 'Visitar sitio web',
   'Reachable only by devices on the same Wi-Fi network or virtual LAN (e.g. Tailscale).':
     'Solo es accesible desde dispositivos de la misma red Wi-Fi o de una LAN virtual (por ejemplo, Tailscale).',
   'Start Quick P2P Room instead': 'Iniciar mejor una sala P2P rápida',

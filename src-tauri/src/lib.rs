@@ -1,5 +1,6 @@
 pub mod clip_parser;
 mod dcomp_host;
+mod deep_link;
 mod doc_wire;
 mod file_open;
 mod native_docs;
@@ -637,6 +638,11 @@ async fn read_file_binary(
 #[tauri::command]
 fn take_pending_open_files() -> Vec<String> {
     file_open::mark_frontend_ready_and_take_pending()
+}
+
+#[tauri::command]
+fn take_pending_deep_links() -> Vec<String> {
+    deep_link::mark_frontend_ready_and_take_pending()
 }
 
 #[tauri::command]
@@ -2292,6 +2298,12 @@ fn deliver_open_files(app: &tauri::AppHandle, paths: Vec<String>) {
     }
 }
 
+fn deliver_deep_links(app: &tauri::AppHandle, urls: Vec<String>) {
+    if let Some(to_emit) = deep_link::enqueue_or_take_for_emit(urls) {
+        let _ = app.emit(deep_link::DEEP_LINK_EVENT, to_emit);
+    }
+}
+
 fn install_crash_panic_hook() {
     static HOOK_INSTALLED: std::sync::Once = std::sync::Once::new();
     HOOK_INSTALLED.call_once(|| {
@@ -2388,17 +2400,27 @@ pub fn run() {
             register_allowed_path,
         );
         deliver_open_files(app, paths);
+
+        let deep_links = deep_link::extract_deep_links(argv.iter().skip(1));
+        deliver_deep_links(app, deep_links);
     }));
 
     let app = builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_process::init())
         .setup(move |app| {
+            // Register the `inkstudio://` custom URL protocol for the current user on Windows
+            // so Cloudflare Tunnel / LAN invite links can launch or focus Ink Studio directly.
+            #[cfg(target_os = "windows")]
+            if let Err(err) = deep_link::register_windows_url_protocol() {
+                eprintln!("[deep_link] Failed to register inkstudio:// protocol: {}", err);
+            }
+
             // Hydrate persisted authorized file paths from previous sessions so Recent Projects
             // saved outside Documents/InkStudio can be reopened directly after app restarts.
             init_persisted_allowed_paths(app.handle());
 
-            // Register and queue any files passed via OS file association / CLI args on cold launch.
+            // Register and queue any files or `inkstudio://` deep links passed on cold launch.
             let launch_args: Vec<String> = std::env::args_os()
                 .skip(1)
                 .map(|s| s.to_string_lossy().into_owned())
@@ -2410,6 +2432,9 @@ pub fn run() {
                 register_allowed_path,
             );
             let _ = file_open::enqueue_or_take_for_emit(launch_paths);
+
+            let launch_deep_links = deep_link::extract_deep_links(&launch_args);
+            let _ = deep_link::enqueue_or_take_for_emit(launch_deep_links);
 
             #[cfg(desktop)]
             {
@@ -2537,6 +2562,7 @@ pub fn run() {
             read_file_binary,
             write_allowed_file_binary,
             take_pending_open_files,
+            take_pending_deep_links,
             recovery_init_session,
             recovery_append_wal_entry,
             recovery_checkpoint,
@@ -2719,8 +2745,10 @@ pub fn run() {
                 None,
                 register_allowed_path,
             );
+            let deep_links = deep_link::extract_deep_links(&url_strings);
             focus_main_window(app_handle);
             deliver_open_files(app_handle, paths);
+            deliver_deep_links(app_handle, deep_links);
         }
         let _ = app_handle;
         if let tauri::RunEvent::Exit = event {

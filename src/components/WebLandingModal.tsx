@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from 'react';
-import { Users, Globe, Monitor, ArrowRight, User, X } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { Users, Monitor, ArrowRight, X, Download, ExternalLink, Copy, Check } from 'lucide-react';
 import { isTauriEnvironment } from '../hooks/useMultiplayer';
 import {
   DEEP_LINK_SCHEME,
@@ -7,14 +7,94 @@ import {
   ParsedInviteLink,
   ParsedP2pInvite,
 } from '../services/multiplayerService';
-import { NICKNAME_CUSTOMIZED_STORAGE_KEY, NICKNAME_STORAGE_KEY } from '../types/settings';
-import { safeLocalStorageSetItem } from '../utils/safeStorage';
 import { isImeComposing, useI18n } from '../i18n';
+
+const WEBSITE_URL = 'https://praisesora.github.io/inkstudio/';
+const RELEASES_LATEST_URL = 'https://github.com/praisesora/inkstudio/releases/latest';
+const GITHUB_LATEST_API_URL = 'https://api.github.com/repos/praisesora/inkstudio/releases/latest';
+const RELEASES_URL_PREFIX = 'https://github.com/praisesora/inkstudio/releases/';
 
 function isP2pInvite(
   invite: ParsedCollabTarget | ParsedInviteLink
 ): invite is ParsedP2pInvite {
   return 'kind' in invite && invite.kind === 'p2p';
+}
+
+function buildDeepLinkForInvite(invite: ParsedCollabTarget | ParsedInviteLink): string {
+  if (isP2pInvite(invite)) {
+    const params = new URLSearchParams();
+    params.set('code', invite.roomCode);
+    if (invite.roomSecret) params.set('secret', invite.roomSecret);
+    if (invite.roomName && invite.roomName !== invite.roomCode) {
+      params.set('room', invite.roomName);
+    }
+    if (invite.signalingUrl) params.set('sig', invite.signalingUrl);
+    return `${DEEP_LINK_SCHEME}//p2p?${params.toString()}`;
+  }
+  const tokenPart = invite.token ? `&token=${encodeURIComponent(invite.token)}` : '';
+  const protoPart = invite.isSecure ? '&protocol=https' : '';
+  return `${DEEP_LINK_SCHEME}//join?host=${encodeURIComponent(invite.host)}&port=${invite.port}&room=${encodeURIComponent(invite.roomName)}${tokenPart}${protoPart}`;
+}
+
+interface LatestReleaseTarget {
+  version: string;
+  url: string;
+}
+
+function detectVisitorOs(): 'windows' | 'macos' | 'linux' {
+  const nav = navigator as Navigator & { userAgentData?: { platform?: string } };
+  const raw = (nav.userAgentData?.platform || navigator.platform || navigator.userAgent || '').toLowerCase();
+  if (raw.includes('mac') || raw.includes('darwin')) return 'macos';
+  if (raw.includes('linux') || raw.includes('x11')) return 'linux';
+  return 'windows';
+}
+
+function pickBestReleaseAssetUrl(
+  assets: unknown,
+  os: 'windows' | 'macos' | 'linux'
+): string | null {
+  if (!Array.isArray(assets)) return null;
+  let bestUrl: string | null = null;
+  let bestScore = 999;
+
+  for (const item of assets) {
+    if (!item || typeof item !== 'object') continue;
+    const name = String((item as { name?: unknown }).name || '');
+    const url = String((item as { browser_download_url?: unknown }).browser_download_url || '');
+    if (!name || !url.startsWith(RELEASES_URL_PREFIX)) continue;
+
+    const lower = name.toLowerCase();
+    if (
+      lower === 'latest.json' ||
+      lower.endsWith('.sig') ||
+      lower.endsWith('.nsis.zip') ||
+      lower.endsWith('.msi.zip') ||
+      lower.endsWith('.app.tar.gz') ||
+      lower.endsWith('.appimage.tar.gz')
+    ) {
+      continue;
+    }
+
+    let score = 999;
+    if (os === 'windows') {
+      if (lower.endsWith('.exe') && !lower.includes('portable')) score = 1;
+      else if (lower.endsWith('.msi')) score = 2;
+      else if (lower.endsWith('.zip') && lower.includes('portable')) score = 3;
+    } else if (os === 'macos') {
+      if (lower.endsWith('.dmg')) score = 1;
+    } else if (os === 'linux') {
+      if (lower.endsWith('.appimage')) score = 1;
+      else if (lower.endsWith('.deb')) score = 2;
+      else if (lower.endsWith('.rpm')) score = 3;
+    }
+
+    if (score < bestScore) {
+      bestScore = score;
+      bestUrl = url;
+    }
+  }
+
+  return bestUrl;
 }
 
 interface WebLandingModalProps {
@@ -38,23 +118,18 @@ interface WebLandingModalProps {
 
 export const WebLandingModal: React.FC<WebLandingModalProps> = ({
   invite,
-  onJoinInBrowser,
-  onJoinTargetInBrowser,
   onDismiss,
 }) => {
   const { t } = useI18n();
-  const [userName, setUserName] = useState(() => {
-    if (typeof window === 'undefined') return '';
-    try {
-      const customized = localStorage.getItem(NICKNAME_CUSTOMIZED_STORAGE_KEY) === '1';
-      const saved = (localStorage.getItem(NICKNAME_STORAGE_KEY) || '').trim();
-      return customized && saved && saved !== 'Guest' ? saved : '';
-    } catch {
-      return '';
-    }
-  });
+  const [copied, setCopied] = useState(false);
+  const [latestRelease, setLatestRelease] = useState<LatestReleaseTarget | null>(null);
   const isTauri = isTauriEnvironment();
   const isVisible = Boolean(invite) && !isTauri;
+
+  const deepLink = useMemo(
+    () => (invite ? buildDeepLinkForInvite(invite) : ''),
+    [invite]
+  );
 
   useEffect(() => {
     if (!isVisible) return;
@@ -69,12 +144,54 @@ export const WebLandingModal: React.FC<WebLandingModalProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isVisible, onDismiss]);
 
+  // Automatically attempt to hand off to the installed Ink Studio desktop app
+  useEffect(() => {
+    if (!isVisible || !deepLink) return;
+    const timer = window.setTimeout(() => {
+      try {
+        window.location.href = deepLink;
+      } catch {
+        // Ignore if browser blocks automatic protocol redirect
+      }
+    }, 60);
+    return () => window.clearTimeout(timer);
+  }, [isVisible, deepLink]);
+
+  // Fetch latest GitHub release for one-click download fallback
+  useEffect(() => {
+    if (!isVisible || typeof fetch !== 'function') return;
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 6000);
+    fetch(GITHUB_LATEST_API_URL, {
+      headers: { Accept: 'application/vnd.github+json' },
+      signal: controller.signal,
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!data || !data.tag_name) return;
+        const version = String(data.tag_name);
+        const assetUrl = pickBestReleaseAssetUrl(data.assets, detectVisitorOs());
+        setLatestRelease({
+          version,
+          url: assetUrl || RELEASES_LATEST_URL,
+        });
+      })
+      .catch(() => {
+        // Fallback link points to GitHub latest releases page
+      })
+      .finally(() => window.clearTimeout(timeoutId));
+
+    return () => {
+      window.clearTimeout(timeoutId);
+      controller.abort();
+    };
+  }, [isVisible]);
+
   // If running inside native Tauri app, don't show the web browser welcome banner
   if (!invite || isTauri) return null;
 
   const p2pMode = isP2pInvite(invite);
   const isSecureWs = !isP2pInvite(invite) && invite.isSecure;
-  const trimmedName = userName.trim();
   const hostDisplay = isP2pInvite(invite)
     ? `WebRTC P2P · ${invite.joinCode}`
     : `${invite.host}${
@@ -82,54 +199,18 @@ export const WebLandingModal: React.FC<WebLandingModalProps> = ({
       }`;
 
   const handleOpenInApp = () => {
-    if (isP2pInvite(invite)) {
-      const params = new URLSearchParams();
-      params.set('code', invite.roomCode);
-      if (invite.roomSecret) params.set('secret', invite.roomSecret);
-      if (invite.roomName && invite.roomName !== invite.roomCode) {
-        params.set('room', invite.roomName);
-      }
-      if (invite.signalingUrl) params.set('sig', invite.signalingUrl);
-      window.location.href = `${DEEP_LINK_SCHEME}//p2p?${params.toString()}`;
-      return;
-    }
-    const tokenPart = invite.token ? `&token=${encodeURIComponent(invite.token)}` : '';
-    const protoPart = invite.isSecure ? '&protocol=https' : '';
-    const deepLink = `${DEEP_LINK_SCHEME}//join?host=${encodeURIComponent(invite.host)}&port=${invite.port}&room=${encodeURIComponent(invite.roomName)}${tokenPart}${protoPart}`;
+    if (!deepLink) return;
     window.location.href = deepLink;
   };
 
-  const dispatchJoin = (name: string, persistName: boolean) => {
-    if ('kind' in invite && onJoinTargetInBrowser) {
-      onJoinTargetInBrowser(name, invite, persistName);
-      return;
+  const handleCopyInvite = async () => {
+    try {
+      await navigator.clipboard.writeText(window.location.href);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 2000);
+    } catch {
+      // Clipboard API may be unavailable
     }
-    if (!isP2pInvite(invite)) {
-      onJoinInBrowser(
-        name,
-        invite.host,
-        invite.port,
-        invite.roomName,
-        invite.token,
-        invite.isSecure,
-        persistName
-      );
-    }
-  };
-
-  const handleJoinWithNickname = (e?: React.FormEvent) => {
-    e?.preventDefault();
-    if (!trimmedName) {
-      handlePlayAsGuest();
-      return;
-    }
-    safeLocalStorageSetItem(NICKNAME_STORAGE_KEY, trimmedName, 'artist name');
-    safeLocalStorageSetItem(NICKNAME_CUSTOMIZED_STORAGE_KEY, '1', 'artist name flag');
-    dispatchJoin(trimmedName, true);
-  };
-
-  const handlePlayAsGuest = () => {
-    dispatchJoin('Guest', false);
   };
 
   return (
@@ -188,75 +269,68 @@ export const WebLandingModal: React.FC<WebLandingModalProps> = ({
             </div>
           </div>
 
-          <form onSubmit={handleJoinWithNickname} className="space-y-4">
-            {/* Name input */}
-            <div className="space-y-1.5">
-              <label
-                htmlFor="web-landing-nickname"
-                className="flex items-center justify-between text-[11px] font-medium text-ui-primary"
-              >
-                <span>{t('Choose a Nickname')}</span>
-                <span className="font-normal text-ui-muted">{t('Optional')}</span>
-              </label>
-              <input
-                id="web-landing-nickname"
-                type="text"
-                autoFocus
-                maxLength={40}
-                value={userName}
-                onChange={(e) => setUserName(e.target.value)}
-                onKeyDown={(e) => {
-                  if (isImeComposing(e) && e.key === 'Enter') {
-                    e.preventDefault();
-                  }
-                }}
-                placeholder={t('Enter nickname...')}
-                className="w-full rounded-ui-sm bg-ui-input border border-ui-default px-3 py-2 text-xs text-ui-primary placeholder:text-ui-muted/60 focus:border-ui-focus outline-none"
-              />
-            </div>
+          <p className="text-[11px] text-ui-secondary leading-relaxed">
+            {t(
+              'Ink Studio uses a native GPU drawing engine and requires the desktop app to paint together.'
+            )}
+          </p>
 
-            {/* Action Buttons */}
-            <div className="space-y-2">
-              <button
-                type="submit"
-                className="w-full flex items-center justify-between gap-2 rounded-ui-sm bg-ui-accent text-ui-accent-contrast hover:bg-ui-accent-hover px-3.5 py-2 text-xs font-medium transition-colors cursor-pointer"
-              >
-                <span className="flex items-center gap-2 min-w-0">
-                  <Globe className="w-3.5 h-3.5 shrink-0" />
-                  <span className="truncate">
-                    {trimmedName
-                      ? t('Join as "{name}"', { name: trimmedName })
-                      : t('Join in Browser')}
-                  </span>
-                </span>
-                <ArrowRight className="w-3.5 h-3.5 shrink-0" />
-              </button>
+          {/* Action Buttons */}
+          <div className="space-y-2">
+            <button
+              type="button"
+              onClick={handleOpenInApp}
+              className="w-full min-h-[40px] flex items-center justify-between gap-2 rounded-ui-sm bg-ui-accent text-ui-accent-contrast hover:bg-ui-accent-hover px-3.5 py-2 text-xs font-medium transition-colors cursor-pointer"
+            >
+              <span className="flex items-center gap-2 min-w-0">
+                <Monitor className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">{t('Open in Ink Studio App')}</span>
+              </span>
+              <ArrowRight className="w-3.5 h-3.5 shrink-0" />
+            </button>
 
-              <button
-                type="button"
-                onClick={handlePlayAsGuest}
-                className="w-full flex items-center justify-between gap-2 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-default px-3.5 py-2 text-xs font-medium text-ui-primary transition-colors cursor-pointer"
-              >
-                <span className="flex items-center gap-2">
-                  <User className="w-3.5 h-3.5 text-ui-icon-muted" />
-                  <span>{t('Play as Guest')}</span>
+            <a
+              href={latestRelease?.url || RELEASES_LATEST_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="w-full flex items-center justify-between gap-2 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-default px-3.5 py-2 text-xs font-medium text-ui-primary transition-colors"
+            >
+              <span className="flex items-center gap-2 min-w-0">
+                <Download className="w-3.5 h-3.5 text-ui-accent shrink-0" />
+                <span className="truncate">
+                  {latestRelease
+                    ? t('Download Ink Studio {version}', { version: latestRelease.version })
+                    : t('Download Latest Release')}
                 </span>
-                <ArrowRight className="w-3.5 h-3.5 text-ui-icon-muted" />
-              </button>
+              </span>
+              <ArrowRight className="w-3.5 h-3.5 text-ui-icon-muted shrink-0" />
+            </a>
+
+            <div className="grid grid-cols-2 gap-2">
+              <a
+                href={WEBSITE_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex items-center justify-center gap-1.5 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-default px-3 py-2 text-xs font-medium text-ui-secondary hover:text-ui-primary transition-colors"
+              >
+                <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">{t('Visit Website')}</span>
+              </a>
 
               <button
                 type="button"
-                onClick={handleOpenInApp}
-                className="w-full min-h-[44px] flex items-center justify-between gap-2 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-default px-3.5 py-2 text-xs font-medium text-ui-secondary hover:text-ui-primary transition-colors cursor-pointer"
+                onClick={() => void handleCopyInvite()}
+                className="flex items-center justify-center gap-1.5 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-default px-3 py-2 text-xs font-medium text-ui-secondary hover:text-ui-primary transition-colors cursor-pointer"
               >
-                <span className="flex items-center gap-2">
-                  <Monitor className="w-3.5 h-3.5 text-ui-accent" />
-                  <span>{t('Open in Ink Studio App')}</span>
-                </span>
-                <ArrowRight className="w-3.5 h-3.5 text-ui-icon-muted" />
+                {copied ? (
+                  <Check className="w-3.5 h-3.5 text-ui-success shrink-0" />
+                ) : (
+                  <Copy className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span className="truncate">{copied ? t('Copied!') : t('Copy Link')}</span>
               </button>
             </div>
-          </form>
+          </div>
         </div>
 
         {/* Footer */}

@@ -393,7 +393,7 @@ export const HostModal: React.FC<HostModalProps> = ({
                     </div>
                     <div className="text-[11px] text-ui-muted mt-0.5">
                       {t(
-                        'Room: {room} — anyone on any network can join via link in browser or desktop app.',
+                        'Room: {room} — anyone on any network can open the link to join directly in Ink Studio.',
                         { room: hostInfo?.roomName || '' }
                       )}
                     </div>
@@ -474,7 +474,7 @@ export const HostModal: React.FC<HostModalProps> = ({
                   <label className="text-[11px] font-medium text-ui-muted mb-1.5 flex items-center justify-between">
                     <span>
                       {hostInfo?.isGlobal
-                        ? t('Worldwide Invite Link (Browser or Desktop App)')
+                        ? t('Worldwide Invite Link (Auto-opens Ink Studio)')
                         : t('Local Wi-Fi Invite Link')}
                     </span>
                     {hostInfo?.isGlobal && (
@@ -517,7 +517,7 @@ export const HostModal: React.FC<HostModalProps> = ({
                   )}
 
                   <p className="text-[10px] text-ui-muted mt-1.5 leading-relaxed">
-                    {t('Share this link to open directly in a browser or paste it into the Join tab in the desktop app.')}
+                    {t('Share this link — opening it automatically launches Ink Studio and connects, or paste it in the Join tab.')}
                   </p>
                 </div>
               )}
@@ -967,7 +967,7 @@ export const HostModal: React.FC<HostModalProps> = ({
                               {t('Web Link (Cloudflare Tunnel)')}
                             </div>
                             <div className="text-[10px] text-ui-muted mt-0.5">
-                              {t('Browser guests & up to 16 peers')}
+                              {t('Auto-opens app & up to 16 peers')}
                             </div>
                           </div>
                         </button>
@@ -1073,7 +1073,7 @@ export const HostModal: React.FC<HostModalProps> = ({
                           )
                         : hostMode === 'tunnel'
                           ? t(
-                              'Launches a Cloudflare HTTPS/WSS tunnel (HTTP/2 over port 443) so friends on any network can join in a browser or desktop app.'
+                              'Launches a Cloudflare HTTPS/WSS tunnel (HTTP/2 over port 443). Opening the link automatically launches Ink Studio and connects directly to your server.'
                             )
                           : t(
                               'Reachable only by devices on the same Wi-Fi network or virtual LAN (e.g. Tailscale).'

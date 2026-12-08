@@ -2333,6 +2333,13 @@ mod win_impl {
     static SUBCLASSED_HWNDS: LazyLock<Mutex<Vec<isize>>> = LazyLock::new(|| Mutex::new(Vec::new()));
     static WINTAB_RUNNING: AtomicBool = AtomicBool::new(false);
     static WINTAB_THREAD_ID: AtomicIsize = AtomicIsize::new(0);
+    /// Bumped on every WinTab start attempt and on every init timeout. A WinTab thread whose
+    /// captured generation no longer matches was abandoned (its driver call hung past the
+    /// timeout) and must never go on to open a context or publish global state.
+    static WINTAB_GENERATION: AtomicU64 = AtomicU64::new(0);
+    /// Abandoned WinTab threads still stuck inside (or returning from) a hung `wintab32.dll`
+    /// call. While any exist, no new WinTab thread may enter the driver concurrently.
+    static WINTAB_ABANDONED_THREADS: AtomicIsize = AtomicIsize::new(0);
     static WINTAB_MSG_HWND: AtomicIsize = AtomicIsize::new(0);
     static WINTAB_FOCUS_SUBCLASS_HWND: AtomicIsize = AtomicIsize::new(0);
     static LAST_WINTAB_PACKET_MS_BITS: AtomicU64 = AtomicU64::new(0);
@@ -4917,27 +4924,122 @@ mod win_impl {
         DefWindowProcW(hwnd, msg, wparam, lparam)
     }
 
-    pub fn probe_wintab() -> (bool, Option<String>, u32) {
-        unsafe {
-            let Some(lib) = WintabLib::load() else {
-                return (false, None, 1024);
-            };
-            let id_len = (lib.wt_info)(WTI_INTERFACE, IFC_WINTABID, std::ptr::null_mut());
-            if id_len == 0 {
-                return (false, None, 1024);
-            }
-            let device_name = query_wintab_device_name(&lib);
+    // ---- WinTab crash/hang guard -------------------------------------------------------------
+    // Some installed `wintab32.dll` drivers (stale Huion / XP-Pen / Gaomon / Wacom leftovers
+    // whose tablet service is not running) hang inside WTInfo/WTOpen and then take the whole
+    // process down with a native fault that no Rust panic hook can observe. Before entering the
+    // driver we write a guard file fingerprinting the DLL; it is cleared only once the driver
+    // answers (or an abandoned hung call returns and the process stays alive for a grace period).
+    // If the process dies first, the file survives and later launches skip WinTab entirely
+    // (Windows Ink still provides pressure) until the driver DLL changes or the file is deleted.
 
-            let mut p_axis: Axis = std::mem::zeroed();
-            let max_p = if query_wintab_struct(&lib, WTI_DEVICES, DVC_NPRESSURE, &mut p_axis)
-                && p_axis.ax_max > 0
-            {
-                p_axis.ax_max as u32
-            } else {
-                1024
-            };
-            (true, device_name, max_p)
+    const WINTAB_GUARD_FILE: &str = "wintab_guard.txt";
+    const WINTAB_ABANDONED_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+
+    fn wintab_guard_path() -> std::path::PathBuf {
+        crate::native_engine::engine_log_path().with_file_name(WINTAB_GUARD_FILE)
+    }
+
+    fn wintab_dll_fingerprint() -> String {
+        let sys_root = std::env::var("SystemRoot")
+            .or_else(|_| std::env::var("WINDIR"))
+            .unwrap_or_else(|_| "C:\\Windows".to_string());
+        let path = std::path::Path::new(&sys_root)
+            .join("System32")
+            .join("wintab32.dll");
+        match std::fs::metadata(&path) {
+            Ok(meta) => {
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                format!("{}|{}|{}", path.display(), meta.len(), mtime)
+            }
+            Err(_) => "not-in-system32".to_string(),
         }
+    }
+
+    /// Returns a human-readable reason when WinTab must be skipped because the current driver
+    /// hung or crashed the app during an earlier initialization.
+    fn wintab_blocked_reason() -> Option<String> {
+        let contents = std::fs::read_to_string(wintab_guard_path()).ok()?;
+        let fingerprint = contents.lines().next()?.trim();
+        if fingerprint != wintab_dll_fingerprint() {
+            // Driver was updated / reinstalled: give it a fresh chance.
+            let _ = std::fs::remove_file(wintab_guard_path());
+            return None;
+        }
+        Some(format!(
+            "WinTab skipped: wintab32.dll hung or crashed during a previous launch (delete {} to retry)",
+            wintab_guard_path().display()
+        ))
+    }
+
+    fn wintab_guard_arm() {
+        let path = wintab_guard_path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&path, format!("{}\n", wintab_dll_fingerprint()));
+    }
+
+    fn wintab_guard_disarm() {
+        let _ = std::fs::remove_file(wintab_guard_path());
+    }
+
+    #[inline]
+    fn wintab_attempt_abandoned(generation: u64) -> bool {
+        WINTAB_GENERATION.load(Ordering::SeqCst) != generation
+    }
+
+    /// Runs on the WinTab thread after its body returns.
+    fn finish_wintab_thread(generation: u64) {
+        if !wintab_attempt_abandoned(generation) {
+            return;
+        }
+        // The hung driver call eventually returned. Keep the guard armed for a grace period so a
+        // delayed driver fault still blocks WinTab next launch; then trust the driver again.
+        std::thread::sleep(WINTAB_ABANDONED_GRACE);
+        wintab_guard_disarm();
+        crate::native_engine::log_engine_line(
+            "Abandoned WinTab driver call returned; WinTab will be retried on next launch",
+        );
+        WINTAB_ABANDONED_THREADS.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    pub fn probe_wintab() -> (bool, Option<String>, u32) {
+        if WINTAB_ABANDONED_THREADS.load(Ordering::SeqCst) > 0 || wintab_blocked_reason().is_some()
+        {
+            return (false, None, 1024);
+        }
+        // LoadLibrary (DllMain) and WTInfo already run driver code: guard them too.
+        wintab_guard_arm();
+        let result = unsafe {
+            (|| {
+                let Some(lib) = WintabLib::load() else {
+                    return (false, None, 1024);
+                };
+                let id_len = (lib.wt_info)(WTI_INTERFACE, IFC_WINTABID, std::ptr::null_mut());
+                if id_len == 0 {
+                    return (false, None, 1024);
+                }
+                let device_name = query_wintab_device_name(&lib);
+
+                let mut p_axis: Axis = std::mem::zeroed();
+                let max_p = if query_wintab_struct(&lib, WTI_DEVICES, DVC_NPRESSURE, &mut p_axis)
+                    && p_axis.ax_max > 0
+                {
+                    p_axis.ax_max as u32
+                } else {
+                    1024
+                };
+                (true, device_name, max_p)
+            })()
+        };
+        wintab_guard_disarm();
+        result
     }
 
     fn start_wintab_thread(
@@ -4945,12 +5047,22 @@ mod win_impl {
         install_focus_hook_now: bool,
     ) -> Result<(Option<String>, u32), String> {
         stop_wintab_thread();
+        if WINTAB_ABANDONED_THREADS.load(Ordering::SeqCst) > 0 {
+            // Never re-enter a driver that still has a hung call in flight on another thread.
+            return Err("a previous WinTab driver call is still hung".to_string());
+        }
+        if let Some(reason) = wintab_blocked_reason() {
+            return Err(reason);
+        }
         let (tx, rx) = std::sync::mpsc::channel::<Result<(Option<String>, u32), String>>();
+        let generation = WINTAB_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
         WINTAB_RUNNING.store(true, Ordering::SeqCst);
+        wintab_guard_arm();
 
         let handle = std::thread::Builder::new()
             .name("inkstudio-wintab".to_string())
-            .spawn(move || unsafe {
+            .spawn(move || {
+              (move || unsafe {
                 SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
                 let tid = GetCurrentThreadId();
                 WINTAB_THREAD_ID.store(tid as isize, Ordering::SeqCst);
@@ -4960,6 +5072,9 @@ mod win_impl {
                     WINTAB_RUNNING.store(false, Ordering::SeqCst);
                     return;
                 };
+                if wintab_attempt_abandoned(generation) {
+                    return;
+                }
 
                 let mut lc: LogContextW = std::mem::zeroed();
                 if !query_wintab_struct(&lib, WTI_DEFSYSCTX, 0, &mut lc) {
@@ -5021,6 +5136,11 @@ mod win_impl {
                 lc.lc_sys_org_y = vy;
                 lc.lc_sys_ext_x = vw;
                 lc.lc_sys_ext_y = vh;
+
+                // A driver query above hung past the init timeout: do not go on to WTOpen.
+                if wintab_attempt_abandoned(generation) {
+                    return;
+                }
 
                 // Register lightweight message-only window class
                 let class_name: Vec<u16> = "InkStudioWinTabSink\0".encode_utf16().collect();
@@ -5129,6 +5249,13 @@ mod win_impl {
                 if let Some(overlap) = lib.wt_overlap {
                     overlap(hctx, 1);
                 }
+                // WTOpen (or a call after it) hung past the init timeout: the caller already fell
+                // back to Windows Ink, so close our context without touching shared state.
+                if wintab_attempt_abandoned(generation) {
+                    (lib.wt_close)(hctx);
+                    DestroyWindow(msg_hwnd);
+                    return;
+                }
                 WINTAB_MSG_HWND.store(msg_hwnd as isize, Ordering::Release);
 
                 let (engine_tx, hit_test) = take_wintab_engine_binding();
@@ -5212,12 +5339,29 @@ mod win_impl {
                 DestroyWindow(msg_hwnd);
                 WINTAB_THREAD_ID.store(0, Ordering::SeqCst);
                 WINTAB_RUNNING.store(false, Ordering::SeqCst);
+              })();
+              finish_wintab_thread(generation);
             })
-            .map_err(|e| format!("Failed to spawn WinTab thread: {}", e))?;
+            .map_err(|e| {
+                wintab_guard_disarm();
+                format!("Failed to spawn WinTab thread: {}", e)
+            })?;
 
         let init_res = match rx.recv_timeout(std::time::Duration::from_secs(2)) {
-            Ok(res) => res,
+            Ok(res) => {
+                // The driver answered (success or a clean failure): it did not hang.
+                wintab_guard_disarm();
+                res
+            }
             Err(_) => {
+                // The driver is hung inside a WinTab call. Abandon this thread (it bails out as
+                // soon as the call returns) and leave the guard file armed so that, if the driver
+                // brings the process down, the next launch skips WinTab entirely.
+                WINTAB_GENERATION.fetch_add(1, Ordering::SeqCst);
+                WINTAB_ABANDONED_THREADS.fetch_add(1, Ordering::SeqCst);
+                crate::native_engine::log_engine_line(
+                    "WinTab driver did not answer within 2 s; abandoning WinTab for this session",
+                );
                 WINTAB_RUNNING.store(false, Ordering::SeqCst);
                 let tid = WINTAB_THREAD_ID.load(Ordering::SeqCst);
                 if tid != 0 {
@@ -5407,6 +5551,9 @@ mod win_impl {
                         .unwrap_or(false);
                     if already_active_now {
                         return;
+                    }
+                    if let Some(reason) = wintab_blocked_reason() {
+                        crate::native_engine::log_engine_line(&reason);
                     }
                     let (wt_avail, _, _) = probe_wintab();
                     let (chosen_backend, device_name, max_pressure, wintab_started) = if wt_avail {
