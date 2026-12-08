@@ -965,6 +965,106 @@ fn test_gpu_expression_color_tint_and_screentones() {
     }
 }
 
+/// Every CSP tone shape, noise, texture tones and texture-roughened dots: the GPU result must keep
+/// the requested density and match the CPU reference (`ToneEvaluator`) pixel for pixel.
+#[test]
+fn test_gpu_screentone_all_shapes_and_textures_match_cpu_reference() {
+    use crate::compositor::tone_maps::{self, ToneEvaluator, ToneParams, ALL_TONE_SHAPES};
+    let _dx12_guard = crate::lock_dx12_test();
+    let Some(mut renderer) = try_headless_renderer(128, 128) else {
+        return;
+    };
+
+    // A user texture: smooth diagonal gradient plus hashed grain.
+    let (tw, th) = (64u32, 64u32);
+    let gray: Vec<u8> = (0..tw * th)
+        .map(|i| {
+            let (x, y) = (i % tw, i / tw);
+            let h = (x.wrapping_mul(73856093) ^ y.wrapping_mul(19349663)) % 97;
+            ((x + y) * 2 + h) as u8
+        })
+        .collect();
+    tone_maps::register_user_tone_texture("user:gputest", "gpu test", tw, th, gray, true, true).unwrap();
+
+    let mut cases: Vec<(String, Box<dyn Fn(&mut LayerNodeMeta)>)> = Vec::new();
+    for shape in ALL_TONE_SHAPES {
+        cases.push((format!("{shape:?}"), Box::new(move |m: &mut LayerNodeMeta| m.tone_dot_shape = Some(shape))));
+    }
+    cases.push((
+        "paper texture".into(),
+        Box::new(|m: &mut LayerNodeMeta| {
+            m.tone_dot_shape = Some(ToneDotShape::Texture);
+            m.tone_texture_id = Some("paper:cold-press-watercolor".into());
+        }),
+    ));
+    cases.push((
+        "user texture 250%".into(),
+        Box::new(|m: &mut LayerNodeMeta| {
+            m.tone_dot_shape = Some(ToneDotShape::Texture);
+            m.tone_texture_id = Some("user:gputest".into());
+            m.tone_texture_scale = Some(250.0);
+            m.tone_texture_invert = Some(true);
+        }),
+    ));
+    cases.push((
+        "rough hearts".into(),
+        Box::new(|m: &mut LayerNodeMeta| {
+            m.tone_dot_shape = Some(ToneDotShape::Heart);
+            m.tone_texture_id = Some("tone:pebble".into());
+            m.tone_texture_mix = Some(60.0);
+            m.tone_offset_x = Some(3.0);
+            m.tone_offset_y = Some(-5.0);
+        }),
+    ));
+
+    let (w, h) = (128u32, 128u32);
+    let density = 0.45f32;
+    for (name, apply) in &cases {
+        let mut tdoc = make_empty_doc("doc-tone-all", w, h);
+        let mut tmeta = LayerNodeMeta::new_raster("tone", "Tone");
+        tmeta.tone_enabled = Some(true);
+        tmeta.tone_frequency = Some(30.0);
+        tmeta.tone_angle = Some(45.0);
+        tmeta.tone_density = Some(density * 100.0);
+        tmeta.tone_density_type = Some(ToneDensityType::Specified);
+        apply(&mut tmeta);
+        let cpu = ToneEvaluator::new(&ToneParams::from_meta(&tmeta), 300.0);
+        tdoc.layers.push(LayerNode {
+            meta: tmeta,
+            grid: SparseLayerGrid::new(TileFormat::Color32Bit),
+        });
+        fill_layer_rect(&mut tdoc, "tone", RectI32::new(0, 0, w, h), [0, 0, 0, 255]);
+
+        let (rw, _, rgba) = renderer
+            .render_document_flattened(&tdoc, None, &FlattenOptions::default())
+            .unwrap();
+        let mut ink = 0usize;
+        let mut mismatch = 0usize;
+        for y in 0..h {
+            for x in 0..w {
+                let gpu_ink = pixel_at(&rgba, rw, x, y)[3] > 127;
+                ink += gpu_ink as usize;
+                if gpu_ink != cpu.ink(x as i64, y as i64, density) {
+                    mismatch += 1;
+                }
+            }
+        }
+        let total = (w * h) as f32;
+        let ratio = ink as f32 / total;
+        let mismatch_ratio = mismatch as f32 / total;
+        eprintln!("tone {name}: coverage {ratio:.3}, cpu mismatch {:.3}%", mismatch_ratio * 100.0);
+        assert!(
+            (ratio - density).abs() < 0.08,
+            "{name}: GPU ink coverage {ratio:.3} too far from {density}"
+        );
+        assert!(
+            mismatch_ratio < 0.01,
+            "{name}: GPU and CPU reference disagree on {:.2}% of pixels",
+            mismatch_ratio * 100.0
+        );
+    }
+}
+
 #[test]
 fn test_gpu_adjustment_layers_all_4_types() {
     let _dx12_guard = crate::lock_dx12_test();

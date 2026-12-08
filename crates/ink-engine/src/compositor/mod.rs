@@ -23,6 +23,7 @@ pub mod renderer;
 pub mod shaders;
 pub mod stack_cache;
 pub mod targets;
+pub mod tone_maps;
 
 pub use renderer::{
     InStackOverlays, LiveGpuStrokeOverlay, LiveImpastoOverlay, WgpuCompositor,

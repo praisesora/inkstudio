@@ -1,7 +1,11 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { X } from 'lucide-react';
-import { HalftoneDotShape, applyScreentoneCPU } from '../utils/screentoneEngine';
+import { HalftoneDotShape } from '../utils/screentoneEngine';
 import { isImeComposing, useI18n } from '../i18n';
+import type { ToneLayerSettings } from '../types/editor';
+import { ToneSwatch } from './tone/ToneSwatch';
+import { ToneSettingsPanel, toneSettingsToSwatchRequest } from './tone/ToneSettingsPanel';
+import { sanitizeTonePatch, toneShapeUsesLattice } from '../utils/toneCatalog';
 
 export interface SimpleToneSettings {
   density: number; // 1 to 100
@@ -9,6 +13,8 @@ export interface SimpleToneSettings {
   frequency: number; // 20 to 85
   angle: number; // 0 to 90
   dotShape: HalftoneDotShape;
+  /** Shape-specific extras: noise, texture, offsets, reflect opacity. */
+  extras?: ToneLayerSettings;
 }
 
 interface SimpleToneModalProps {
@@ -42,8 +48,8 @@ export const SimpleToneModal: React.FC<SimpleToneModalProps> = ({
   const [density, setDensity] = useState(initialDensity);
   const [angle, setAngle] = useState(initialAngle);
   const [dotShape, setDotShape] = useState<HalftoneDotShape>(initialDotShape);
-
-  const previewCanvasRef = useRef<HTMLCanvasElement>(null);
+  const [extras, setExtras] = useState<ToneLayerSettings>({});
+  const [error, setError] = useState<string | null>(null);
 
   // Synchronize state when modal opens
   useEffect(() => {
@@ -52,40 +58,37 @@ export const SimpleToneModal: React.FC<SimpleToneModalProps> = ({
       setDensity(initialDensity);
       setAngle(initialAngle);
       setDotShape(initialDotShape);
+      setError(null);
     }
   }, [isOpen, initialFrequency, initialDensity, initialAngle, initialDotShape]);
 
-  // Live Swatch Preview renderer
-  useEffect(() => {
-    if (!isOpen) return;
-    const canvas = previewCanvasRef.current;
-    if (!canvas) return;
+  const toneValue = useMemo<ToneLayerSettings>(
+    () => ({ ...extras, toneDotShape: dotShape, toneFrequency: frequency, toneAngle: angle }),
+    [extras, dotShape, frequency, angle]
+  );
 
-    const w = 120;
-    const h = 120;
-    canvas.width = w;
-    canvas.height = h;
+  const handleToneChange = useCallback((patch: ToneLayerSettings) => {
+    const { toneDotShape, toneFrequency: _f, toneAngle: _a, ...rest } = sanitizeTonePatch(patch);
+    if (toneDotShape) setDotShape(toneDotShape);
+    if (Object.keys(rest).length > 0) setExtras((prev) => ({ ...prev, ...rest }));
+  }, []);
 
-    // Create an offscreen source canvas filled with solid black (mask)
-    const src = document.createElement('canvas');
-    src.width = w;
-    src.height = h;
-    const sCtx = src.getContext('2d');
-    if (!sCtx) return;
+  const previewRequest = useMemo(
+    () =>
+      toneSettingsToSwatchRequest(toneValue, {
+        width: 120,
+        height: 120,
+        dpi,
+        density: density / 100,
+      }),
+    [toneValue, dpi, density]
+  );
 
-    sCtx.fillStyle = '#000000';
-    sCtx.fillRect(0, 0, w, h);
+  const confirm = useCallback(() => {
+    onConfirm({ frequency, density, angle, dotShape, densityType: 'specified', extras });
+  }, [onConfirm, frequency, density, angle, dotShape, extras]);
 
-    applyScreentoneCPU(src, canvas, {
-      frequency,
-      angle,
-      dotShape,
-      dpi,
-      densityType: 'specified',
-      specifiedDensity: density / 100,
-      antiAliasing: false,
-    });
-  }, [isOpen, frequency, density, angle, dotShape, dpi]);
+
 
   // Keyboard navigation (Enter = Confirm, Escape = Close)
   useEffect(() => {
@@ -96,19 +99,15 @@ export const SimpleToneModal: React.FC<SimpleToneModalProps> = ({
         e.preventDefault();
         onClose();
       } else if (e.key === 'Enter') {
+        const target = e.target as HTMLElement | null;
+        if (target && target.tagName === 'INPUT' && (target as HTMLInputElement).type === 'text') return;
         e.preventDefault();
-        onConfirm({
-          frequency,
-          density,
-          angle,
-          dotShape,
-          densityType: 'specified',
-        });
+        confirm();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, onClose, onConfirm, frequency, density, angle, dotShape]);
+  }, [isOpen, onClose, confirm]);
 
   if (!isOpen) return null;
 
@@ -123,7 +122,7 @@ export const SimpleToneModal: React.FC<SimpleToneModalProps> = ({
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="bg-ui-panel border border-ui-default rounded-ui-lg shadow-ui-popover w-96 max-w-[95vw] flex flex-col overflow-hidden text-ui-primary"
+        className="bg-ui-panel border border-ui-default rounded-ui-lg shadow-ui-popover w-[440px] max-w-[95vw] max-h-[92vh] flex flex-col overflow-hidden text-ui-primary"
       >
         {/* Header */}
         <div className="h-10 px-4 bg-ui-header border-b border-ui-subtle flex items-center justify-between">
@@ -142,14 +141,14 @@ export const SimpleToneModal: React.FC<SimpleToneModalProps> = ({
         </div>
 
         {/* Body */}
-        <div className="p-4 space-y-4 text-xs">
+        <div className="p-4 space-y-4 text-xs overflow-y-auto">
           {/* Top Row: Settings + Swatch Preview */}
           <div className="flex gap-4">
             {/* Swatch Preview */}
             <div className="flex flex-col items-center">
               <span className="text-[10px] text-ui-muted mb-1">{t('Preview')}</span>
               <div className="w-[120px] h-[120px] rounded-ui-sm border border-ui-default bg-white overflow-hidden flex items-center justify-center">
-                <canvas ref={previewCanvasRef} className="w-full h-full" style={{ imageRendering: 'pixelated' }} />
+                <ToneSwatch request={previewRequest} className="w-full h-full block" />
               </div>
               <span className="text-[9px] text-ui-muted font-ui-mono tabular-nums mt-1">
                 {frequency}L · {density}%
@@ -158,22 +157,22 @@ export const SimpleToneModal: React.FC<SimpleToneModalProps> = ({
 
             {/* Quick Parameters */}
             <div className="flex-1 space-y-3">
-              {/* Dot Shape */}
+              {/* Dot shape, noise & texture */}
               <div>
                 <label className="text-[10px] text-ui-muted block mb-1">{t('Dot Shape')}</label>
-                <select
-                  value={dotShape}
-                  onChange={(e) => setDotShape(e.target.value as HalftoneDotShape)}
-                  className="w-full bg-ui-input border border-ui-default text-ui-primary text-xs rounded-ui-sm px-2 py-1 cursor-pointer"
-                >
-                  <option value="circle">{t('Circle (Standard)')}</option>
-                  <option value="euclidean">{t('Euclidean (Halftone)')}</option>
-                  <option value="line">{t('Line (Hatching)')}</option>
-                  <option value="diamond">{t('Diamond')}</option>
-                </select>
+                <ToneSettingsPanel
+                  value={toneValue}
+                  onChange={handleToneChange}
+                  dpi={dpi}
+                  showLattice={false}
+                  showPreview={false}
+                  onError={setError}
+                />
+                {error && <div className="mt-1 text-[10px] text-ui-danger">{error}</div>}
               </div>
 
               {/* Angle */}
+              {toneShapeUsesLattice(dotShape) && (
               <div>
                 <div className="flex items-center justify-between text-[10px] mb-1">
                   <span className="text-ui-muted">{t('Angle')}</span>
@@ -203,6 +202,7 @@ export const SimpleToneModal: React.FC<SimpleToneModalProps> = ({
                   ))}
                 </div>
               </div>
+              )}
             </div>
           </div>
 
@@ -251,6 +251,7 @@ export const SimpleToneModal: React.FC<SimpleToneModalProps> = ({
           </div>
 
           {/* Frequency (Lines / LPI) */}
+          {toneShapeUsesLattice(dotShape) && (
           <div className="p-2.5 bg-ui-header rounded-ui-md border border-ui-subtle">
             <div className="flex items-center justify-between text-xs mb-1.5">
               <span className="text-ui-secondary">{t('Screen Frequency (LPI)')}</span>
@@ -294,6 +295,7 @@ export const SimpleToneModal: React.FC<SimpleToneModalProps> = ({
               ))}
             </div>
           </div>
+          )}
         </div>
 
         {/* Footer */}
@@ -307,15 +309,7 @@ export const SimpleToneModal: React.FC<SimpleToneModalProps> = ({
           </button>
           <button
             type="button"
-            onClick={() =>
-              onConfirm({
-                frequency,
-                density,
-                angle,
-                dotShape,
-                densityType: 'specified',
-              })
-            }
+            onClick={confirm}
             className="px-4 py-1.5 rounded-ui-sm bg-ui-accent text-ui-accent-contrast hover:opacity-90 font-medium transition-opacity cursor-pointer text-xs"
           >
             {t('OK')}

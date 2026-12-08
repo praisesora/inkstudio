@@ -4,29 +4,45 @@ import type { CanvasNavigationHandle } from '../../hooks/useCanvasNavigation';
 import type { PeerCursorStore } from '../../utils/peerCursorStore';
 
 /**
- * Exponential smoothing rate constant (s^-1).
- * Frame-rate independent: alpha = 1 - exp(-LAMBDA * dt).
- * At 60Hz (dt=16.7ms), alpha ~= 0.41; reaches 99% of target in ~140ms while
- * smoothing out 30–40Hz network packet jitter without feeling floaty.
+ * Remote cursor playback model
+ * ----------------------------
+ * Remote cursor samples arrive at ~30–60 Hz with network jitter. Chasing the newest sample with
+ * an exponential filter (the previous implementation) both lags noticeably AND stutters, because
+ * the target only moves when a packet lands. Instead we keep a tiny timestamped sample buffer and
+ * play it back slightly in the past (`renderDelay` ≈ one packet interval + jitter), linearly
+ * interpolating between the two samples that bracket the playback time. The result is a cursor
+ * that moves continuously and traces exactly the path the remote user's brush indicator took.
  */
-export const PEER_CURSOR_SMOOTH_LAMBDA = 32;
-const CURSOR_CONVERGE_EPSILON = 0.15;
-const MIN_DT_SEC = 0.001;
-const MAX_DT_SEC = 0.1;
+const MAX_SAMPLES = 12;
+const MIN_RENDER_DELAY_MS = 18;
+const MAX_RENDER_DELAY_MS = 120;
+/** Inter-arrival gaps longer than this are treated as "pointer was idle", not as slow motion. */
+const IDLE_GAP_MS = 160;
+const DEFAULT_INTERVAL_MS = 20;
+const HIDE_FADE_MS = 140;
+
+interface CursorSample {
+  t: number;
+  x: number;
+  y: number;
+}
 
 interface CursorAnimState {
-  currentX: number;
-  currentY: number;
-  targetX: number;
-  targetY: number;
+  samples: CursorSample[];
+  intervalEma: number;
+  jitterEma: number;
+  lastSeq: number;
+  x: number;
+  y: number;
   isDrawing: boolean;
-  initialized: boolean;
-  visible: boolean;
+  hidden: boolean;
+  shown: boolean;
+  hideTimer: ReturnType<typeof setTimeout> | null;
 }
 
 interface CursorDomNodes {
   root: HTMLDivElement | null;
-  pill: HTMLDivElement | null;
+  counter: HTMLDivElement | null;
   drawingDot: HTMLSpanElement | null;
 }
 
@@ -36,80 +52,128 @@ export interface RemotePeerCursorsOverlayProps {
   navigation?: CanvasNavigationHandle;
   liveFlipX: boolean;
   liveFlipY: boolean;
+  liveZoom?: number;
+  liveRotation?: number;
+}
+
+const nowMs = (): number =>
+  typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now();
+
+/**
+ * Inverse of the artboard's rotate+scale so cursor glyphs stay screen-aligned and a constant
+ * on-screen size at any zoom / rotation / view flip. Exported for unit tests.
+ */
+export function formatPeerCursorCounterTransform(
+  zoom: number,
+  rotationDeg: number,
+  flipX: boolean,
+  flipY: boolean
+): string {
+  const z = Number.isFinite(zoom) && zoom > 1e-4 ? zoom : 1;
+  const sx = (flipX ? -1 : 1) / z;
+  const sy = (flipY ? -1 : 1) / z;
+  const r = Number.isFinite(rotationDeg) ? rotationDeg : 0;
+  return `scale(${sx}, ${sy}) rotate(${-r}deg)`;
 }
 
 /**
- * Computes one frame-rate-independent exponential smoothing step toward a target coordinate.
+ * Returns the interpolated cursor position at `renderT` from a time-ordered sample buffer.
+ * Holds at the newest sample when playback catches up (never extrapolates / overshoots).
  * Exported for deterministic unit testing.
  */
-export function stepExponentialCursorSmoothing(
-  currentX: number,
-  currentY: number,
-  targetX: number,
-  targetY: number,
-  dtSeconds: number,
-  lambda: number = PEER_CURSOR_SMOOTH_LAMBDA
-): { x: number; y: number; settled: boolean } {
-  const dx = targetX - currentX;
-  const dy = targetY - currentY;
-  if (Math.abs(dx) <= CURSOR_CONVERGE_EPSILON && Math.abs(dy) <= CURSOR_CONVERGE_EPSILON) {
-    return { x: targetX, y: targetY, settled: true };
+export function samplePeerCursorPath(
+  samples: readonly CursorSample[],
+  renderT: number
+): { x: number; y: number; caughtUp: boolean } {
+  const n = samples.length;
+  if (n === 0) return { x: 0, y: 0, caughtUp: true };
+  const last = samples[n - 1];
+  if (renderT >= last.t || n === 1) {
+    return { x: last.x, y: last.y, caughtUp: true };
   }
-  const clampedDt = Math.max(MIN_DT_SEC, Math.min(MAX_DT_SEC, dtSeconds));
-  const alpha = 1 - Math.exp(-lambda * clampedDt);
-  const nextX = currentX + dx * alpha;
-  const nextY = currentY + dy * alpha;
-  const settled =
-    Math.abs(targetX - nextX) <= CURSOR_CONVERGE_EPSILON &&
-    Math.abs(targetY - nextY) <= CURSOR_CONVERGE_EPSILON;
-  return {
-    x: settled ? targetX : nextX,
-    y: settled ? targetY : nextY,
-    settled,
-  };
+  const first = samples[0];
+  if (renderT <= first.t) {
+    return { x: first.x, y: first.y, caughtUp: false };
+  }
+  for (let i = n - 1; i > 0; i--) {
+    const a = samples[i - 1];
+    if (renderT >= a.t) {
+      const b = samples[i];
+      const span = b.t - a.t;
+      const u = span > 1e-3 ? (renderT - a.t) / span : 1;
+      return { x: a.x + (b.x - a.x) * u, y: a.y + (b.y - a.y) * u, caughtUp: false };
+    }
+  }
+  return { x: first.x, y: first.y, caughtUp: false };
 }
 
 /**
  * Memoized zero-rerender overlay for remote peer ghost cursors.
  * React only reconciles when the low-frequency `peers` roster changes (join/leave/name/color).
- * All 40–60 Hz cursor motion runs in a single auto-sleeping requestAnimationFrame loop mutating
- * GPU-composited `transform: translate3d(x, y, 0)` directly on DOM nodes.
+ * All cursor motion runs in a single auto-sleeping requestAnimationFrame loop mutating
+ * GPU-composited transforms directly on DOM nodes.
  */
 export const RemotePeerCursorsOverlay: React.FC<RemotePeerCursorsOverlayProps> = React.memo(
-  ({ peers, peerCursorStore, navigation, liveFlipX, liveFlipY }) => {
+  ({ peers, peerCursorStore, navigation, liveFlipX, liveFlipY, liveZoom, liveRotation }) => {
     const domNodesRef = useRef<Map<string, CursorDomNodes>>(new Map());
     const animStateRef = useRef<Map<string, CursorAnimState>>(new Map());
     const rafIdRef = useRef<number | null>(null);
-    const lastFrameTsRef = useRef<number>(0);
-    const flipRef = useRef<{ x: boolean; y: boolean }>({ x: liveFlipX, y: liveFlipY });
+    const counterTransformRef = useRef<string>(
+      formatPeerCursorCounterTransform(liveZoom ?? 1, liveRotation ?? 0, liveFlipX, liveFlipY)
+    );
 
-    const applyPillFlipAll = (flipX: boolean, flipY: boolean) => {
-      flipRef.current.x = flipX;
-      flipRef.current.y = flipY;
-      const pillTransform = `scale(${flipX ? -1 : 1}, ${flipY ? -1 : 1})`;
+    const getNodes = (key: string): CursorDomNodes => {
+      let nodes = domNodesRef.current.get(key);
+      if (!nodes) {
+        nodes = { root: null, counter: null, drawingDot: null };
+        domNodesRef.current.set(key, nodes);
+      }
+      return nodes;
+    };
+
+    const applyCounterTransformAll = (transform: string) => {
+      if (counterTransformRef.current === transform) return;
+      counterTransformRef.current = transform;
       domNodesRef.current.forEach((nodes) => {
-        if (nodes.pill) {
-          nodes.pill.style.transform = pillTransform;
-        }
+        if (nodes.counter) nodes.counter.style.transform = transform;
       });
     };
 
-    const writeNodeDom = (nodes: CursorDomNodes | undefined, anim: CursorAnimState) => {
-      if (!nodes?.root) return;
-      if (!anim.visible) {
-        if (nodes.root.style.display !== 'none') {
-          nodes.root.style.display = 'none';
+    const writePosition = (key: string, anim: CursorAnimState) => {
+      const root = domNodesRef.current.get(key)?.root;
+      if (root) {
+        root.style.transform = `translate3d(${anim.x}px, ${anim.y}px, 0)`;
+      }
+    };
+
+    const writeDrawingDot = (key: string, anim: CursorAnimState) => {
+      const dot = domNodesRef.current.get(key)?.drawingDot;
+      if (!dot) return;
+      const next = anim.isDrawing ? '' : 'none';
+      if (dot.style.display !== next) dot.style.display = next;
+    };
+
+    const writeVisibility = (key: string, anim: CursorAnimState) => {
+      const root = domNodesRef.current.get(key)?.root;
+      if (!root) return;
+      if (anim.shown) {
+        if (anim.hideTimer !== null) {
+          clearTimeout(anim.hideTimer);
+          anim.hideTimer = null;
         }
-        return;
-      }
-      if (nodes.root.style.display === 'none') {
-        nodes.root.style.display = '';
-      }
-      nodes.root.style.transform = `translate3d(${anim.currentX}px, ${anim.currentY}px, 0)`;
-      if (nodes.drawingDot) {
-        const nextDisplay = anim.isDrawing ? '' : 'none';
-        if (nodes.drawingDot.style.display !== nextDisplay) {
-          nodes.drawingDot.style.display = nextDisplay;
+        if (root.style.display === 'none') root.style.display = '';
+        if (root.style.opacity !== '1') root.style.opacity = '1';
+      } else {
+        if (root.style.display === 'none') return;
+        root.style.opacity = '0';
+        if (anim.hideTimer === null) {
+          anim.hideTimer = setTimeout(() => {
+            anim.hideTimer = null;
+            const r = domNodesRef.current.get(key)?.root;
+            if (r && !anim.shown) r.style.display = 'none';
+          }, HIDE_FADE_MS);
         }
       }
     };
@@ -121,136 +185,151 @@ export const RemotePeerCursorsOverlay: React.FC<RemotePeerCursorsOverlayProps> =
       rafIdRef.current = null;
     };
 
-    const stepFrame = (ts: number) => {
+    const stepFrame = () => {
       rafIdRef.current = null;
-      const rawDt =
-        lastFrameTsRef.current > 0 && ts > lastFrameTsRef.current
-          ? (ts - lastFrameTsRef.current) / 1000
-          : 1 / 60;
-      const dtSec = Math.max(MIN_DT_SEC, Math.min(MAX_DT_SEC, rawDt));
-      lastFrameTsRef.current = ts;
-
+      const now = nowMs();
       let needsAnotherFrame = false;
 
       animStateRef.current.forEach((anim, key) => {
-        const nodes = domNodesRef.current.get(key);
-        if (!anim.visible) {
-          writeNodeDom(nodes, anim);
-          return;
-        }
-        const stepped = stepExponentialCursorSmoothing(
-          anim.currentX,
-          anim.currentY,
-          anim.targetX,
-          anim.targetY,
-          dtSec
+        if (!anim.shown || anim.samples.length === 0) return;
+        const delay = Math.max(
+          MIN_RENDER_DELAY_MS,
+          Math.min(MAX_RENDER_DELAY_MS, anim.intervalEma * 1.15 + anim.jitterEma * 2)
         );
-        anim.currentX = stepped.x;
-        anim.currentY = stepped.y;
-        writeNodeDom(nodes, anim);
-        if (!stepped.settled) {
-          needsAnotherFrame = true;
+        const p = samplePeerCursorPath(anim.samples, now - delay);
+        if (p.x !== anim.x || p.y !== anim.y) {
+          anim.x = p.x;
+          anim.y = p.y;
+          writePosition(key, anim);
         }
+        if (!p.caughtUp) needsAnotherFrame = true;
       });
 
-      if (needsAnotherFrame && typeof requestAnimationFrame === 'function') {
-        rafIdRef.current = requestAnimationFrame(stepFrame);
-      } else {
-        lastFrameTsRef.current = 0;
-      }
+      if (needsAnotherFrame) scheduleLoop();
     };
 
-    const ensureLoopScheduled = () => {
+    const scheduleLoop = () => {
       if (rafIdRef.current !== null) return;
       if (typeof requestAnimationFrame === 'function') {
         rafIdRef.current = requestAnimationFrame(stepFrame);
       } else {
-        // Headless fallback without requestAnimationFrame: snap immediately
+        // Headless fallback without requestAnimationFrame: snap to newest sample immediately
         animStateRef.current.forEach((anim, key) => {
-          anim.currentX = anim.targetX;
-          anim.currentY = anim.targetY;
-          writeNodeDom(domNodesRef.current.get(key), anim);
+          const last = anim.samples[anim.samples.length - 1];
+          if (!last) return;
+          anim.x = last.x;
+          anim.y = last.y;
+          writePosition(key, anim);
         });
       }
     };
 
+    const createAnim = (): CursorAnimState => ({
+      samples: [],
+      intervalEma: DEFAULT_INTERVAL_MS,
+      jitterEma: 0,
+      lastSeq: -1,
+      x: 0,
+      y: 0,
+      isDrawing: false,
+      hidden: true,
+      shown: false,
+      hideTimer: null,
+    });
+
     const syncPeerFromStore = (key: string) => {
-      const storeEntry = peerCursorStore?.cursors.get(key);
-      if (!storeEntry || !Number.isFinite(storeEntry.x) || !Number.isFinite(storeEntry.y)) {
-        const existingAnim = animStateRef.current.get(key);
-        if (existingAnim) {
-          existingAnim.visible = false;
-          existingAnim.isDrawing = false;
-          writeNodeDom(domNodesRef.current.get(key), existingAnim);
-        }
-        return;
-      }
-
+      const entry = peerCursorStore?.cursors.get(key);
       let anim = animStateRef.current.get(key);
-      if (!anim) {
-        anim = {
-          currentX: storeEntry.x,
-          currentY: storeEntry.y,
-          targetX: storeEntry.x,
-          targetY: storeEntry.y,
-          isDrawing: storeEntry.isDrawing,
-          initialized: true,
-          visible: true,
-        };
-        animStateRef.current.set(key, anim);
-        // Apply initial position immediately so newly visible cursors don't sweep from (0, 0)
-        writeNodeDom(domNodesRef.current.get(key), anim);
-        return;
-      }
 
-      if (!anim.initialized || !anim.visible) {
-        anim.currentX = storeEntry.x;
-        anim.currentY = storeEntry.y;
-        anim.targetX = storeEntry.x;
-        anim.targetY = storeEntry.y;
-        anim.isDrawing = storeEntry.isDrawing;
-        anim.initialized = true;
-        anim.visible = true;
-        writeNodeDom(domNodesRef.current.get(key), anim);
-        return;
-      }
-
-      anim.targetX = storeEntry.x;
-      anim.targetY = storeEntry.y;
-      anim.isDrawing = storeEntry.isDrawing;
-      // Update drawing pulse dot immediately without waiting for motion convergence
-      const nodes = domNodesRef.current.get(key);
-      if (nodes?.drawingDot) {
-        const nextDisplay = anim.isDrawing ? '' : 'none';
-        if (nodes.drawingDot.style.display !== nextDisplay) {
-          nodes.drawingDot.style.display = nextDisplay;
+      if (!entry || !Number.isFinite(entry.x) || !Number.isFinite(entry.y) || entry.hidden) {
+        if (anim) {
+          anim.shown = false;
+          anim.isDrawing = false;
+          anim.samples.length = 0;
+          writeVisibility(key, anim);
+          writeDrawingDot(key, anim);
         }
+        return;
       }
-      ensureLoopScheduled();
+
+      if (!anim) {
+        anim = createAnim();
+        animStateRef.current.set(key, anim);
+      }
+
+      anim.isDrawing = entry.isDrawing;
+      writeDrawingDot(key, anim);
+
+      if (entry.sampleSeq === anim.lastSeq && anim.shown) return;
+      anim.lastSeq = entry.sampleSeq;
+      const t = entry.sampleTime;
+
+      if (!anim.shown || anim.samples.length === 0) {
+        // (Re)appearing: snap straight to the reported position, never sweep across the canvas.
+        anim.samples.length = 0;
+        anim.samples.push({ t, x: entry.x, y: entry.y });
+        anim.x = entry.x;
+        anim.y = entry.y;
+        anim.shown = true;
+        writePosition(key, anim);
+        writeVisibility(key, anim);
+        return;
+      }
+
+      const prev = anim.samples[anim.samples.length - 1];
+      const gap = t - prev.t;
+      if (gap > IDLE_GAP_MS) {
+        // Pointer was idle: glide from the resting point over one nominal interval instead of
+        // stretching the motion across the whole idle gap.
+        prev.t = t - anim.intervalEma;
+      } else if (gap > 0) {
+        const dev = Math.abs(gap - anim.intervalEma);
+        anim.intervalEma += (Math.min(gap, 100) - anim.intervalEma) * 0.15;
+        anim.jitterEma += (Math.min(dev, 60) - anim.jitterEma) * 0.15;
+      }
+      if (t <= prev.t) {
+        // Same-timestamp burst: replace instead of creating a zero-length segment.
+        prev.x = entry.x;
+        prev.y = entry.y;
+      } else {
+        anim.samples.push({ t, x: entry.x, y: entry.y });
+        if (anim.samples.length > MAX_SAMPLES) anim.samples.shift();
+      }
+      scheduleLoop();
     };
 
-    // Sync nametag flip transform when React flip props change
+    // Follow live zero-rerender camera updates (zoom / rotation / view flip / Follow Camera)
     useEffect(() => {
       if (peers.length === 0) return;
-      applyPillFlipAll(liveFlipX, liveFlipY);
-    }, [peers.length, liveFlipX, liveFlipY]);
-
-    // Also follow live zero-rerender camera flip updates (e.g. view flip / Follow Camera)
-    useEffect(() => {
-      if (peers.length === 0 || !navigation) return;
+      if (!navigation) {
+        applyCounterTransformAll(
+          formatPeerCursorCounterTransform(liveZoom ?? 1, liveRotation ?? 0, liveFlipX, liveFlipY)
+        );
+        return;
+      }
       const cam = navigation.getCameraState();
-      applyPillFlipAll(cam.flipX, cam.flipY);
+      applyCounterTransformAll(
+        formatPeerCursorCounterTransform(cam.zoom, cam.rotation, cam.flipX, cam.flipY)
+      );
       return navigation.subscribeCamera((nextCam) => {
-        if (nextCam.flipX !== flipRef.current.x || nextCam.flipY !== flipRef.current.y) {
-          applyPillFlipAll(nextCam.flipX, nextCam.flipY);
-        }
+        applyCounterTransformAll(
+          formatPeerCursorCounterTransform(
+            nextCam.zoom,
+            nextCam.rotation,
+            nextCam.flipX,
+            nextCam.flipY
+          )
+        );
       });
-    }, [peers.length, navigation]);
+    }, [peers.length, navigation, liveZoom, liveRotation, liveFlipX, liveFlipY]);
 
     // Prune anim states for departed peers & hydrate initial positions for newly mounted peers
     useEffect(() => {
       if (peers.length === 0) {
         cancelLoop();
+        animStateRef.current.forEach((anim) => {
+          if (anim.hideTimer !== null) clearTimeout(anim.hideTimer);
+        });
         animStateRef.current.clear();
         domNodesRef.current.clear();
         return;
@@ -271,34 +350,32 @@ export const RemotePeerCursorsOverlay: React.FC<RemotePeerCursorsOverlayProps> =
           Number.isFinite(peer.y)
         ) {
           // Legacy fallback when no peerCursorStore is provided (e.g. standalone mocks)
-          const anim: CursorAnimState = {
-            currentX: peer.x,
-            currentY: peer.y,
-            targetX: peer.x,
-            targetY: peer.y,
-            isDrawing: Boolean(peer.isDrawing),
-            initialized: true,
-            visible: true,
-          };
+          const anim = animStateRef.current.get(key) ?? createAnim();
+          anim.samples = [{ t: nowMs(), x: peer.x, y: peer.y }];
+          anim.x = peer.x;
+          anim.y = peer.y;
+          anim.isDrawing = Boolean(peer.isDrawing);
+          anim.shown = true;
           animStateRef.current.set(key, anim);
-          writeNodeDom(domNodesRef.current.get(key), anim);
+          writePosition(key, anim);
+          writeVisibility(key, anim);
+          writeDrawingDot(key, anim);
         }
       }
 
-      // Remove stale anim states for peers no longer in roster
-      for (const existingKey of Array.from(animStateRef.current.keys())) {
+      for (const [existingKey, anim] of Array.from(animStateRef.current.entries())) {
         if (!activeKeys.has(existingKey)) {
+          if (anim.hideTimer !== null) clearTimeout(anim.hideTimer);
           animStateRef.current.delete(existingKey);
+          domNodesRef.current.delete(existingKey);
         }
       }
-
-      // Apply current flip transform to newly mounted nametag pills
-      applyPillFlipAll(flipRef.current.x, flipRef.current.y);
     }, [peers, peerCursorStore]);
 
     // Subscribe to zero-rerender peerCursorStore updates (only active while peers exist)
+    const hasPeers = peers.length > 0;
     useEffect(() => {
-      if (peers.length === 0 || !peerCursorStore) {
+      if (!hasPeers || !peerCursorStore) {
         cancelLoop();
         return;
       }
@@ -306,9 +383,11 @@ export const RemotePeerCursorsOverlay: React.FC<RemotePeerCursorsOverlayProps> =
       const unsubscribe = peerCursorStore.subscribe((changedKey) => {
         if (changedKey === null) {
           animStateRef.current.forEach((anim, key) => {
-            anim.visible = false;
+            anim.shown = false;
             anim.isDrawing = false;
-            writeNodeDom(domNodesRef.current.get(key), anim);
+            anim.samples.length = 0;
+            writeVisibility(key, anim);
+            writeDrawingDot(key, anim);
           });
           cancelLoop();
           return;
@@ -320,13 +399,20 @@ export const RemotePeerCursorsOverlay: React.FC<RemotePeerCursorsOverlayProps> =
         unsubscribe();
         cancelLoop();
       };
-    }, [peers.length > 0, peerCursorStore]);
+    }, [hasPeers, peerCursorStore]);
+
+    useEffect(() => {
+      return () => {
+        cancelLoop();
+        animStateRef.current.forEach((anim) => {
+          if (anim.hideTimer !== null) clearTimeout(anim.hideTimer);
+        });
+      };
+    }, []);
 
     if (peers.length === 0) {
       return null;
     }
-
-    const initialFlipTransform = `scale(${liveFlipX ? -1 : 1}, ${liveFlipY ? -1 : 1})`;
 
     return (
       <>
@@ -337,87 +423,61 @@ export const RemotePeerCursorsOverlay: React.FC<RemotePeerCursorsOverlayProps> =
               key={`peer-cursor-${key}`}
               data-testid={`peer-cursor-${key}`}
               ref={(el) => {
+                const nodes = getNodes(key);
+                nodes.root = el;
                 if (el) {
-                  const existing = domNodesRef.current.get(key) ?? {
-                    root: null,
-                    pill: null,
-                    drawingDot: null,
-                  };
-                  existing.root = el;
-                  domNodesRef.current.set(key, existing);
                   const anim = animStateRef.current.get(key);
-                  if (anim) writeNodeDom(existing, anim);
-                } else {
-                  const existing = domNodesRef.current.get(key);
-                  if (existing) {
-                    existing.root = null;
-                    if (!existing.pill && !existing.drawingDot) {
-                      domNodesRef.current.delete(key);
-                    }
+                  if (anim) {
+                    writePosition(key, anim);
+                    writeVisibility(key, anim);
                   }
                 }
               }}
               className="absolute top-0 left-0 pointer-events-none z-25 select-none"
               style={{
                 display: 'none',
+                opacity: 0,
                 transform: 'translate3d(0px, 0px, 0)',
+                transition: `opacity ${HIDE_FADE_MS}ms ease-out`,
                 willChange: 'transform',
               }}
             >
-              {/* Colored Cursor Ring centered on exact (x, y) */}
+              {/* Screen-space counter transform: constant size & upright at any zoom/rotation/flip */}
               <div
-                className="w-3.5 h-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-white shadow-md"
-                style={{ backgroundColor: peer.color }}
-              />
-              {/* Floating Nametag Pill */}
-              <div
-                data-testid={`peer-cursor-pill-${key}`}
                 ref={(el) => {
-                  const existing = domNodesRef.current.get(key);
-                  if (existing) {
-                    existing.pill = el;
-                    if (el) {
-                      el.style.transform = `scale(${flipRef.current.x ? -1 : 1}, ${flipRef.current.y ? -1 : 1})`;
-                    } else if (!existing.root && !existing.drawingDot) {
-                      domNodesRef.current.delete(key);
-                    }
-                  } else if (el) {
-                    domNodesRef.current.set(key, { root: null, pill: el, drawingDot: null });
-                    el.style.transform = `scale(${flipRef.current.x ? -1 : 1}, ${flipRef.current.y ? -1 : 1})`;
-                  }
+                  const nodes = getNodes(key);
+                  nodes.counter = el;
+                  if (el) el.style.transform = counterTransformRef.current;
                 }}
-                className="absolute top-2.5 left-2 px-1.5 py-0.5 rounded text-[10px] font-semibold text-white shadow-lg whitespace-nowrap flex items-center space-x-1 pointer-events-none"
-                style={{
-                  backgroundColor: peer.color,
-                  transform: initialFlipTransform,
-                }}
+                className="absolute top-0 left-0"
+                style={{ transformOrigin: '0 0', transform: counterTransformRef.current }}
               >
-                <span>{peer.name}</span>
-                <span
-                  data-testid={`peer-cursor-drawing-dot-${key}`}
-                  ref={(el) => {
-                    const existing = domNodesRef.current.get(key);
-                    if (existing) {
-                      existing.drawingDot = el;
+                {/* Colored cursor ring centered on exact (x, y) */}
+                <div
+                  className="absolute w-3.5 h-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-white shadow-md"
+                  style={{ backgroundColor: peer.color, left: 0, top: 0 }}
+                />
+                {/* Floating nametag pill */}
+                <div
+                  data-testid={`peer-cursor-pill-${key}`}
+                  className="absolute top-2.5 left-2 px-1.5 py-0.5 rounded text-[10px] font-semibold text-white shadow-lg whitespace-nowrap flex items-center space-x-1 pointer-events-none"
+                  style={{ backgroundColor: peer.color }}
+                >
+                  <span>{peer.name}</span>
+                  <span
+                    data-testid={`peer-cursor-drawing-dot-${key}`}
+                    ref={(el) => {
+                      const nodes = getNodes(key);
+                      nodes.drawingDot = el;
                       if (el) {
                         const anim = animStateRef.current.get(key);
-                        if (anim) {
-                          el.style.display = anim.isDrawing ? '' : 'none';
-                        }
-                      } else if (!existing.root && !existing.pill) {
-                        domNodesRef.current.delete(key);
+                        el.style.display = anim?.isDrawing ? '' : 'none';
                       }
-                    } else if (el) {
-                      domNodesRef.current.set(key, { root: null, pill: null, drawingDot: el });
-                      const anim = animStateRef.current.get(key);
-                      if (anim) {
-                        el.style.display = anim.isDrawing ? '' : 'none';
-                      }
-                    }
-                  }}
-                  className="w-1.5 h-1.5 rounded-full bg-white animate-pulse"
-                  style={{ display: 'none' }}
-                />
+                    }}
+                    className="w-1.5 h-1.5 rounded-full bg-white animate-pulse"
+                    style={{ display: 'none' }}
+                  />
+                </div>
               </div>
             </div>
           );

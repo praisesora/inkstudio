@@ -1492,6 +1492,112 @@ pub async fn native_collab_apply_tile_delta(
     .map_err(|e| format!("Collab apply tile delta worker failed: {e}"))?
 }
 
+/// Applies an ordered batch of binary `CODE_TILE_DELTA` tile packets in ONE call.
+///
+/// Body layout: `[count: u32 LE] ([layer_id_len: u16 LE][layer_id utf8][pkt_len: u32 LE][pkt])*`.
+///
+/// Compared to one `native_collab_apply_tile_delta` invoke per tile this:
+/// - preserves arrival order (concurrent per-tile `spawn_blocking` tasks could apply a SUBRECT
+///   patch before the full tile it patches -> corrupted tiles on the receiver),
+/// - takes the document write lock once per frame instead of once per tile, so remote strokes
+///   no longer stall the local user's live stroke on lock contention,
+/// - triggers a single document re-sync and NO per-tile thumbnail regeneration (the frontend
+///   already requests debounced layer thumbnails after each applied batch).
+#[tauri::command]
+pub async fn native_collab_apply_tile_deltas(
+    request: tauri::ipc::Request<'_>,
+) -> Result<u32, String> {
+    let doc_id_hdr = request
+        .headers()
+        .get("x-doc-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| crate::percent_decode(s).ok())
+        .filter(|s| !s.is_empty());
+    let bump_epoch = request
+        .headers()
+        .get("x-bump-epoch")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
+        .unwrap_or(true);
+    let body = match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => bytes.to_vec(),
+        _ => return Err("Expected raw binary tile delta batch body".to_string()),
+    };
+
+    tauri::async_runtime::spawn_blocking(move || -> Result<u32, String> {
+        let entries = parse_tile_delta_batch(&body)?;
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        let did = resolve_doc_id(doc_id_hdr.as_deref())?;
+        let mut applied_layers: Vec<String> = Vec::new();
+        let mut applied_count: u32 = 0;
+        {
+            let docs = documents_handle();
+            let mut mgr = docs.write();
+            let scratch = std::sync::Arc::clone(mgr.scratch_backend());
+            let doc = mgr
+                .get_document_mut(&did)
+                .ok_or_else(|| format!("Document not found: {did}"))?;
+            for (layer_id, pkt) in &entries {
+                match apply_tile_delta_packet(doc, layer_id, pkt, bump_epoch, Some(scratch.as_ref()))
+                {
+                    Ok(_) => {
+                        applied_count += 1;
+                        applied_layers.push(layer_id.to_string());
+                    }
+                    Err(e) => {
+                        eprintln!("[collab] tile delta for layer '{layer_id}' rejected: {e}");
+                    }
+                }
+            }
+        }
+        if applied_count > 0 {
+            for layer_id in applied_layers {
+                native_engine::remote_notify_tile_delta(layer_id);
+            }
+            native_engine::sync_active_document();
+        }
+        Ok(applied_count)
+    })
+    .await
+    .map_err(|e| format!("Collab apply tile delta batch worker failed: {e}"))?
+}
+
+fn parse_tile_delta_batch(body: &[u8]) -> Result<Vec<(&str, &[u8])>, String> {
+    if body.len() < 4 {
+        return Ok(Vec::new());
+    }
+    let count = u32::from_le_bytes([body[0], body[1], body[2], body[3]]) as usize;
+    let mut out = Vec::with_capacity(count.min(4096));
+    let mut off = 4usize;
+    for _ in 0..count {
+        if off + 2 > body.len() {
+            return Err("Truncated tile batch (layer id length)".to_string());
+        }
+        let id_len = u16::from_le_bytes([body[off], body[off + 1]]) as usize;
+        off += 2;
+        if id_len == 0 || off + id_len > body.len() {
+            return Err("Truncated tile batch (layer id)".to_string());
+        }
+        let layer_id = std::str::from_utf8(&body[off..off + id_len])
+            .map_err(|_| "Tile batch layer id is not UTF-8".to_string())?;
+        off += id_len;
+        if off + 4 > body.len() {
+            return Err("Truncated tile batch (packet length)".to_string());
+        }
+        let pkt_len =
+            u32::from_le_bytes([body[off], body[off + 1], body[off + 2], body[off + 3]]) as usize;
+        off += 4;
+        if off + pkt_len > body.len() {
+            return Err("Truncated tile batch (packet)".to_string());
+        }
+        out.push((layer_id, &body[off..off + pkt_len]));
+        off += pkt_len;
+    }
+    Ok(out)
+}
+
 #[tauri::command]
 pub async fn native_collab_encode_mask(
     doc_id: Option<String>,

@@ -76,8 +76,9 @@ import {
   serializeWireTilePacket,
 } from '../utils/collabTileCodec';
 import {
-  nativeCollabApplyTileDelta,
+  nativeCollabApplyTileDeltas,
   nativeCollabChecksum,
+  subscribeNativePointerStat,
 } from '../utils/nativeEngineBridge';
 import {
   DEFAULT_STATE_AUDIT_IDLE_MS,
@@ -86,7 +87,7 @@ import {
   buildNativeDocumentStateChecksum,
   diffStateChecksums,
 } from '../utils/collabDiagnostics';
-import { uiStoreActions, useUiStore } from '../stores';
+import { uiStoreActions, useToolStore, useUiStore } from '../stores';
 import {
   NICKNAME_CUSTOMIZED_STORAGE_KEY as NICKNAME_CUSTOMIZED_KEY,
   NICKNAME_STORAGE_KEY as NICKNAME_KEY,
@@ -507,8 +508,36 @@ export function useMultiplayer({
   onRemoteBrushShareRef.current = onRemoteBrushShare;
   showToastRef.current = showToast;
 
+  // Ordered native tile-apply pipeline: packets are applied strictly in arrival order, one native
+  // batch call at a time (see `native_collab_apply_tile_deltas`).
+  const nativeTileApplyQueueRef = useRef<Array<{ layerId: string; packet: Uint8Array }>>([]);
+  const nativeTileApplyInFlightRef = useRef(false);
+
+  const pumpNativeTileApplies = useCallback(() => {
+    if (nativeTileApplyInFlightRef.current) return;
+    const queue = nativeTileApplyQueueRef.current;
+    if (queue.length === 0) return;
+    const batch = queue.splice(0, queue.length);
+    nativeTileApplyInFlightRef.current = true;
+    void nativeCollabApplyTileDeltas(batch, true)
+      .catch((err) => {
+        console.error('[Multiplayer] Failed to apply remote tile batch:', err);
+      })
+      .finally(() => {
+        nativeTileApplyInFlightRef.current = false;
+        if (nativeTileApplyQueueRef.current.length > 0) {
+          pumpNativeTileApplies();
+        }
+      });
+  }, []);
+
+  const enqueueNativeTileApply = useCallback((layerId: string, packet: Uint8Array) => {
+    nativeTileApplyQueueRef.current.push({ layerId, packet });
+  }, []);
+
   const clearPendingTileBatch = useCallback(() => {
     tileBatchEpochRef.current++;
+    nativeTileApplyQueueRef.current.length = 0;
     if (tileBatchRafRef.current !== null) {
       if (typeof cancelAnimationFrame === 'function') {
         cancelAnimationFrame(tileBatchRafRef.current);
@@ -578,7 +607,7 @@ export function useMultiplayer({
             version: tMsg.version,
             data: tMsg.data,
           });
-        void nativeCollabApplyTileDelta(tMsg.layerId, wirePacket, true);
+        enqueueNativeTileApply(tMsg.layerId, wirePacket);
         continue;
       }
 
@@ -599,10 +628,12 @@ export function useMultiplayer({
       for (let pIdx = 0; pIdx < patches.length; pIdx++) {
         const patchMsg = patches[pIdx];
         if (patchMsg.rawPacket) {
-          void nativeCollabApplyTileDelta(patchMsg.layerId, patchMsg.rawPacket, true);
+          enqueueNativeTileApply(patchMsg.layerId, patchMsg.rawPacket);
         }
       }
     }
+
+    pumpNativeTileApplies();
 
     if (touchedByLayer.size > 0) {
       for (const [layerId, tiles] of touchedByLayer.entries()) {
@@ -951,6 +982,55 @@ export function useMultiplayer({
     };
   }, [isConnected]);
 
+  // Stream the local cursor to peers from the native engine's pointer telemetry. It covers every
+  // input backend (WinTab / Windows Ink / mouse / touch), including stylus hover, reports the
+  // exact document position of the on-canvas brush indicator, and reports `null` coordinates when
+  // the stylus leaves hover range or the pointer leaves the viewport -> peers hide our cursor.
+  useEffect(() => {
+    if (!isConnected) return;
+    const unsubscribe = subscribeNativePointerStat((stat) => {
+      const x = stat.docX;
+      const y = stat.docY;
+      if (typeof x !== 'number' || typeof y !== 'number' || !Number.isFinite(x) || !Number.isFinite(y)) {
+        multiplayerService.sendCursorHide({ source: 'native' });
+        return;
+      }
+      const isDrawing = typeof stat.pressure === 'number' && stat.pressure > 0.001;
+      multiplayerService.sendCursor(
+        x,
+        y,
+        isDrawing,
+        useToolStore.getState().tool,
+        false,
+        'native'
+      );
+    });
+
+    const handleBlur = () => {
+      multiplayerService.sendCursorHide({ force: true });
+    };
+    const handleVisibility = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        multiplayerService.sendCursorHide({ force: true });
+      }
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('blur', handleBlur);
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibility);
+    }
+    return () => {
+      unsubscribe();
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('blur', handleBlur);
+      }
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibility);
+      }
+    };
+  }, [isConnected]);
+
   // Manual or periodic Host-driven consistency checksum audit (computed in Rust ink-engine)
   const runConsistencyAuditNow = useCallback((): boolean => {
     if (!isHostRef.current || !multiplayerService.isConnected()) return false;
@@ -973,7 +1053,10 @@ export function useMultiplayer({
 
     const timer = setInterval(() => {
       if (peersRef.current.length === 0) return;
-      if (multiplayerService.hasActiveLocalStroke()) return;
+      // Never hash the whole document while the user is mid-stroke (native strokes don't set
+      // `activeStrokeId`; they are only announced after commit).
+      if (multiplayerService.hasActiveLocalStroke() || useUiStore.getState().isDrawing) return;
+      if (nativeTileApplyInFlightRef.current || nativeTileApplyQueueRef.current.length > 0) return;
       const lastActivity = Math.max(
         lastActivityAtRef.current,
         multiplayerService.getLastMutationTxAt()
@@ -1374,13 +1457,18 @@ export function useMultiplayer({
 
         case 'CURSOR_MOVE': {
           const cMsg = msg as CursorMoveMessage;
-          peerCursorStore.update(cMsg.peerId, {
-            x: cMsg.x,
-            y: cMsg.y,
-            isDrawing: cMsg.isDrawing,
-            tool: cMsg.tool,
-            lastActive: Date.now(),
-          });
+          if (cMsg.hidden) {
+            peerCursorStore.hide(cMsg.peerId);
+          } else {
+            peerCursorStore.update(cMsg.peerId, {
+              x: cMsg.x,
+              y: cMsg.y,
+              isDrawing: cMsg.isDrawing,
+              hidden: false,
+              tool: cMsg.tool,
+              lastActive: Date.now(),
+            });
+          }
 
           // Zero React re-renders on cursor motion: only mutate `peers` roster state when
           // discovering an unseen peer or when low-frequency metadata (name/color) changed.
@@ -1426,14 +1514,8 @@ export function useMultiplayer({
             ? resolveBrushDisplayName(sMsg.brushSettings)
             : undefined;
 
-          // Derive live remote cursor directly from STROKE_START without triggering React re-renders
-          peerCursorStore.update(sMsg.peerId, {
-            x: sMsg.startPoint.x,
-            y: sMsg.startPoint.y,
-            isDrawing: true,
-            tool: sMsg.tool,
-            lastActive: Date.now(),
-          });
+          // Remote cursors are driven only by the CURSOR_MOVE stream: native raster strokes are
+          // announced after commit, so their start point is stale and would make the cursor jump.
 
           if (isShareableBrush && resolvedBrushName) {
             const snap: CollabSharedBrushSnapshot = {
@@ -1619,29 +1701,12 @@ export function useMultiplayer({
 
         case 'STROKE_CHUNK': {
           const chunkMsg = msg as StrokeChunkMessage;
-          if (chunkMsg.points && chunkMsg.points.length > 0) {
-            const lastPt = chunkMsg.points[chunkMsg.points.length - 1];
-            peerCursorStore.update(chunkMsg.peerId, {
-              x: lastPt.x,
-              y: lastPt.y,
-              isDrawing: true,
-              lastActive: Date.now(),
-            });
-          }
           onRemoteStrokeChunkRef.current?.(chunkMsg);
           break;
         }
 
         case 'STROKE_FINISH': {
           const finishMsg = msg as StrokeFinishMessage;
-          const endPt = finishMsg.endPoint;
-          peerCursorStore.update(finishMsg.peerId, {
-            ...(endPt && Number.isFinite(endPt.x) && Number.isFinite(endPt.y)
-              ? { x: endPt.x, y: endPt.y }
-              : {}),
-            isDrawing: false,
-            lastActive: Date.now(),
-          });
           onRemoteStrokeFinishRef.current?.(finishMsg);
           break;
         }
@@ -1829,7 +1894,9 @@ export function useMultiplayer({
                     version: existing.msg.version,
                     data: existing.msg.data,
                   });
-                void nativeCollabApplyTileDelta(existing.msg.layerId, fullWire, true).catch(() => {});
+                // Queued (not applied concurrently) so the sub-rect patches that follow in the
+                // same frame are guaranteed to land on top of this full tile, never under it.
+                enqueueNativeTileApply(existing.msg.layerId, fullWire);
                 pendingTileBatchRef.current.set(tileKey, { kind: 'subrects', patches: [tMsg] });
               }
             } else if (existing?.kind === 'subrects') {
@@ -1853,6 +1920,9 @@ export function useMultiplayer({
           );
           if (
             multiplayerService.hasActiveLocalStroke() ||
+            useUiStore.getState().isDrawing ||
+            nativeTileApplyInFlightRef.current ||
+            nativeTileApplyQueueRef.current.length > 0 ||
             nowMs - lastActivity < idleThreshold ||
             multiplayerService.getActiveTileQueueDepth() > 0 ||
             pendingTileBatchRef.current.size > 0

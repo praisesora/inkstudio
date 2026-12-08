@@ -30,6 +30,43 @@ fn lock_dx12() -> std::sync::MutexGuard<'static, ()> {
     crate::lock_dx12_test()
 }
 
+/// `StrokeCommitted.points` carries only the stroke's two endpoints (raster strokes sync to
+/// collab peers as tiles), so tests prove that every input sample reached the canvas by
+/// checking ink on the committed active layer at a viewport point that only the full sampled
+/// path passes through (a straight first→last chord would miss it).
+fn committed_ink_at_viewport_point(
+    handle: &EngineHandle,
+    camera: &CameraState,
+    vx: f32,
+    vy: f32,
+) -> bool {
+    let docs = handle.documents();
+    let mgr = docs.read();
+    let scratch = std::sync::Arc::clone(mgr.scratch_backend());
+    let Some(doc) = mgr.active_document() else {
+        return false;
+    };
+    let Some(layer) = doc
+        .active_layer_id
+        .as_deref()
+        .and_then(|lid| doc.layer(lid))
+    else {
+        return false;
+    };
+    let (dx, dy) = crate::camera::viewport_css_to_doc(
+        vx,
+        vy,
+        doc.dimensions.width as f32,
+        doc.dimensions.height as f32,
+        camera,
+    );
+    let px = layer
+        .grid
+        .get_pixel_rgba8(dx.round() as i32, dy.round() as i32, Some(scratch.as_ref()));
+    // Inked = visible and not paper-white (works for both transparent and white active layers).
+    px[3] > 0 && (px[0] < 200 || px[1] < 200 || px[2] < 200)
+}
+
 fn make_headless_renderer_vram(
     vp_w: u32,
     vp_h: u32,
@@ -653,11 +690,43 @@ fn test_dx12_mouse_120hz_stream_and_active_mouse_up_never_dropped() {
 
     let points = committed_points.expect("StrokeCommitted must fire cleanly on MouseDraw phase 3");
     // Before our fix, 250ms self-throttling dropped 58 of 60 samples (<= 3 points, dropped phase 3!)
+    // `points` now carries only the endpoints, so prove every sample was drawn from the pixels:
+    // the wavy path swings ~45 px off the first→last chord, which a throttled stroke never reaches.
+    let mouse_cam = CameraState {
+        pan_x: 512.0,
+        pan_y: 384.0,
+        zoom: 1.0,
+        rotation: 0.0,
+        flip_x: false,
+        flip_y: false,
+    };
+    let mouse_path = |i: usize| {
+        let t = i as f64 / (total_samples - 1) as f64;
+        (
+            (100.0 + 800.0 * t) as f32,
+            (140.0 + 480.0 * t + (t * std::f64::consts::TAU * 2.0).sin() * 45.0) as f32,
+        )
+    };
+    assert_eq!(points.len(), 2, "StrokeCommitted must carry exactly the stroke endpoints");
+    // The stroke ends on the last move sample (or on the mouse-up position, if it is drawn too).
+    let last = points[1];
+    let ends_on_final_sample = [total_samples - 2, total_samples - 1].iter().any(|&i| {
+        let (ex, ey) = mouse_path(i);
+        (last.x - ex).hypot(last.y - ey) < 2.0
+    });
     assert!(
-        points.len() >= 55,
-        "All 60 120Hz mouse samples must be processed (not throttled to 4 Hz), got {} points",
-        points.len()
+        ends_on_final_sample,
+        "Stroke must run through the final 120Hz mouse samples, ended at ({:.1}, {:.1})",
+        last.x,
+        last.y
     );
+    for i in [7usize, 22, 37, 52] {
+        let (vx, vy) = mouse_path(i);
+        assert!(
+            committed_ink_at_viewport_point(&handle, &mouse_cam, vx, vy),
+            "All 60 120Hz mouse samples must be drawn (not throttled to 4 Hz): no ink at sample {i} ({vx:.1}, {vy:.1})"
+        );
+    }
 
     // Wait for throttled diagnostics tick (250 ms) and assert active_stroke_dabs > 50
     let mut observed_dabs = handle.diagnostics().active_stroke_dabs;
@@ -1239,12 +1308,18 @@ fn test_dx12_4k_100frame_batched_live_stroke_benchmark() {
         let frame_deadline = Instant::now() + Duration::from_secs(2);
         let mut cur_frames = handle.diagnostics().total_frames_rendered;
         while cur_frames <= prev_frames && Instant::now() < frame_deadline {
-            std::thread::yield_now();
+            // Sleep, never `yield_now()`: `diagnostics()` clones under the engine's `shared_diag`
+            // mutex (an unfair SRWLock on Windows), and a hot spin here can starve the render
+            // thread's own per-present/250 ms diagnostics update for seconds.
+            std::thread::sleep(Duration::from_micros(200));
             cur_frames = handle.diagnostics().total_frames_rendered;
         }
         assert!(
             cur_frames > prev_frames,
-            "Engine did not render frame {frame_idx} within 2s"
+            "Engine did not render frame {frame_idx} within 2s (stroke_active={}, diag={:?}, perf={:?})",
+            handle.is_stroke_active(),
+            handle.diagnostics(),
+            handle.perf_stages()
         );
         frames_rendered += cur_frames - prev_frames;
         prev_frames = cur_frames;
@@ -1338,10 +1413,10 @@ fn test_dx12_4k_100frame_batched_live_stroke_benchmark() {
                         !dirty_rect.is_empty(),
                         "Pen-up StrokeCommitted dirty_rect must be non-empty"
                     );
-                    assert!(
-                        points.len() >= 100,
-                        "Pen-up committed stroke should retain sampled path points, got {}",
-                        points.len()
+                    assert_eq!(
+                        points.len(),
+                        2,
+                        "StrokeCommitted must carry exactly the stroke endpoints"
                     );
                     saw_stroke_committed = true;
                 }
@@ -1385,6 +1460,26 @@ fn test_dx12_4k_100frame_batched_live_stroke_benchmark() {
         assert!(
             !layer.grid.tiles.is_empty(),
             "Committed 4K stroke must populate painted tiles on the active layer"
+        );
+    }
+
+    // Every batched sample must reach the committed layer: the 3-period wave swings 65 px
+    // (260 doc px at zoom 0.25) off the first→last chord at its peaks.
+    let bench_cam = CameraState {
+        pan_x: vp_w as f32 * 0.5,
+        pan_y: vp_h as f32 * 0.5,
+        zoom: 0.25,
+        rotation: 0.0,
+        flip_x: false,
+        flip_y: false,
+    };
+    for global_i in [42usize, 125, 208, 291, 374, 457] {
+        let t = global_i as f64 / (total_samples - 1) as f64;
+        let vx = (220.0 + 840.0 * t) as f32;
+        let vy = (200.0 + 300.0 * t + (t * std::f64::consts::TAU * 3.0).sin() * 65.0) as f32;
+        assert!(
+            committed_ink_at_viewport_point(&handle, &bench_cam, vx, vy),
+            "Pen-up committed stroke must contain every batched sample: no ink at sample {global_i} ({vx:.1}, {vy:.1})"
         );
     }
 
@@ -2709,11 +2804,39 @@ fn test_dx12_reset_active_interactions_unblocks_next_pen_stroke_after_deactivati
 
     let pts2 = second_points
         .expect("Post-reactivation pen stroke must commit cleanly without needing a mouse click");
+    // `points` carries only the endpoints: the stroke must start on the pen-down sample and run
+    // through the last move sample, with ink along the whole path in between.
+    assert_eq!(pts2.len(), 2, "StrokeCommitted must carry exactly the stroke endpoints");
+    let (first, last) = (pts2[0], pts2[1]);
     assert!(
-        pts2.len() >= 10,
-        "Expected full post-reactivation stroke points, got {}",
-        pts2.len()
+        (first.x - 350.0).hypot(first.y - 420.0) < 2.0,
+        "Post-reactivation stroke must start at the pen-down sample, started at ({:.1}, {:.1})",
+        first.x,
+        first.y
     );
+    let ends_on_final_sample = [10.0f32, 11.0].iter().any(|&i| {
+        (last.x - (350.0 + i * 18.0)).hypot(last.y - (420.0 + i * 10.0)) < 2.0
+    });
+    assert!(
+        ends_on_final_sample,
+        "Expected the full post-reactivation stroke, but it ended at ({:.1}, {:.1})",
+        last.x,
+        last.y
+    );
+    let focus_cam = CameraState {
+        pan_x: 512.0,
+        pan_y: 384.0,
+        zoom: 1.0,
+        rotation: 0.0,
+        flip_x: false,
+        flip_y: false,
+    };
+    for i in [2.0f32, 5.0, 8.0] {
+        assert!(
+            committed_ink_at_viewport_point(&handle, &focus_cam, 350.0 + i * 18.0, 420.0 + i * 10.0),
+            "Post-reactivation stroke must be drawn along its path (no ink at sample {i})"
+        );
+    }
 
     handle.shutdown();
 }

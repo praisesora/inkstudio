@@ -176,6 +176,14 @@ const STATE_SYNC_THROTTLE_MS = 33;
 export const LAYER_PROP_THROTTLE_MS = 40;
 const MAX_OUTGOING_BUFFERED_BYTES = 2 * 1024 * 1024;
 
+/** CURSOR_MOVE flags byte (offset +8 after the peer id). */
+export const CURSOR_FLAG_DRAWING = 0x01;
+export const CURSOR_FLAG_HIDDEN = 0x02;
+/** Minimum spacing between outgoing cursor packets (~60 Hz). */
+const CURSOR_SEND_INTERVAL_MS = 16;
+/** DOM cursor samples are ignored for this long after a native engine pointer sample. */
+const NATIVE_CURSOR_AUTHORITY_MS = 250;
+
 /** Continuous slider/color layer properties eligible for trailing-edge coalescing. */
 const CONTINUOUS_LAYER_UPDATE_KEYS = new Set<string>([
   'opacity',
@@ -1661,11 +1669,22 @@ class MultiplayerService {
   private incomingSyncResetUsesRaf = false;
 
   // Throttling for cursor movement (max 60fps) & active stroke cursor suppression
-  private lastCursorSendTime = 0;
-  private pendingCursor: { x: number; y: number; isDrawing: boolean; tool: ToolType } | null = null;
-  private cursorThrottleRaf: number | null = null;
+  private lastCursorSendTime = Number.NEGATIVE_INFINITY;
+  private pendingCursor: {
+    x: number;
+    y: number;
+    isDrawing: boolean;
+    tool: ToolType;
+    hidden: boolean;
+  } | null = null;
+  private cursorThrottleTimer: ReturnType<typeof setTimeout> | null = null;
+  private cursorHideRepeatTimer: ReturnType<typeof setTimeout> | null = null;
+  private nativeEncodeChain: Promise<void> = Promise.resolve();
+  /** Last cursor state actually put on the wire (for redundant-packet suppression). */
+  private lastSentCursor: { x: number; y: number; flags: number; tool: number } | null = null;
+  /** performance.now() of the newest native (Rust engine) pointer sample, see `sendCursor`. */
+  private lastNativeCursorAt = 0;
   private activeStrokeId: string | null = null;
-  private activeStrokeTool: ToolType = 'brush';
   private lastMutationTxAt = 0;
 
   // Throttling for real-time Follow Camera updates (~20Hz with trailing flush)
@@ -2794,13 +2813,19 @@ class MultiplayerService {
     this.diagnostics.reset();
     this.localDroppedEphemeralCount = 0;
     this.clearAllLayerPropThrottles();
-    if (this.cursorThrottleRaf) {
-      cancelAnimationFrame(this.cursorThrottleRaf);
-      this.cursorThrottleRaf = null;
+    if (this.cursorThrottleTimer !== null) {
+      clearTimeout(this.cursorThrottleTimer);
+      this.cursorThrottleTimer = null;
+    }
+    if (this.cursorHideRepeatTimer !== null) {
+      clearTimeout(this.cursorHideRepeatTimer);
+      this.cursorHideRepeatTimer = null;
     }
     this.pendingCursor = null;
+    this.lastCursorSendTime = Number.NEGATIVE_INFINITY;
+    this.lastSentCursor = null;
+    this.lastNativeCursorAt = 0;
     this.activeStrokeId = null;
-    this.activeStrokeTool = 'brush';
     if (this.cameraThrottleTimer) {
       clearTimeout(this.cameraThrottleTimer);
       this.cameraThrottleTimer = null;
@@ -3470,7 +3495,9 @@ class MultiplayerService {
         const x = pView.getFloat32(offset, true);
         const y = pView.getFloat32(offset + 4, true);
         if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
-        const isDrawing = pView.getUint8(offset + 8) === 1;
+        const flags = pView.getUint8(offset + 8);
+        const hidden = (flags & CURSOR_FLAG_HIDDEN) !== 0;
+        const isDrawing = !hidden && (flags & CURSOR_FLAG_DRAWING) !== 0;
         const toolCode = pView.getUint8(offset + 9);
         const tool: ToolType = TOOL_TYPES_LIST[toolCode] || 'brush';
 
@@ -3482,6 +3509,7 @@ class MultiplayerService {
           y,
           isDrawing,
           tool,
+          ...(hidden ? { hidden: true } : {}),
         } as CursorMoveMessage;
       }
 
@@ -3911,6 +3939,38 @@ class MultiplayerService {
     return packet;
   }
 
+  /**
+   * Wire-ready brush profile for `bs`, memoized by object identity. Brush settings objects are
+   * replaced (never mutated) by the tool store, so every stroke with an unchanged brush skips the
+   * canonical-JSON + hash work entirely.
+   */
+  private getWireBrushProfile(bs: BrushSettings): {
+    wireSettings: BrushSettings;
+    assetRefs: ReturnType<typeof prepareBrushSettingsForWire>['assetRefs'];
+    assets: ReturnType<typeof prepareBrushSettingsForWire>['assets'];
+    profileHash: string;
+    canonicalProfile: ReturnType<typeof computeBrushProfileHash>['canonicalProfile'];
+  } {
+    const cached = this.wireBrushProfileCache.get(bs);
+    if (cached) return cached;
+    const { wireSettings, assetRefs, assets } = prepareBrushSettingsForWire(bs);
+    const { hash, canonicalProfile } = computeBrushProfileHash(wireSettings, assetRefs);
+    const entry = { wireSettings, assetRefs, assets, profileHash: hash, canonicalProfile };
+    this.wireBrushProfileCache.set(bs, entry);
+    return entry;
+  }
+
+  private wireBrushProfileCache = new WeakMap<
+    BrushSettings,
+    {
+      wireSettings: BrushSettings;
+      assetRefs: ReturnType<typeof prepareBrushSettingsForWire>['assetRefs'];
+      assets: ReturnType<typeof prepareBrushSettingsForWire>['assets'];
+      profileHash: string;
+      canonicalProfile: ReturnType<typeof computeBrushProfileHash>['canonicalProfile'];
+    }
+  >();
+
   public sendStrokeStart(
     strokeId: string,
     layerId: string,
@@ -3920,19 +3980,13 @@ class MultiplayerService {
   ) {
     if (!this.isConnected() || !this.currentPeer || !this.canSendMutation()) return;
 
-    // Suppress redundant CURSOR_MOVE packets while this stroke streams live points
+    // NOTE: remote cursors are driven exclusively by the CURSOR_MOVE stream. Native raster strokes
+    // are announced only after they are committed, so their points must never move the cursor.
     this.activeStrokeId = strokeId;
-    this.activeStrokeTool = tool;
     this.lastEmittedStrokePoints.set(strokeId, startPoint);
-    this.pendingCursor = null;
-    if (this.cursorThrottleRaf !== null) {
-      if (typeof cancelAnimationFrame === 'function') {
-        cancelAnimationFrame(this.cursorThrottleRaf);
-      }
-      this.cursorThrottleRaf = null;
-    }
 
-    const { wireSettings, assetRefs, assets } = prepareBrushSettingsForWire(brushSettings);
+    const { wireSettings, assetRefs, assets, profileHash, canonicalProfile } =
+      this.getWireBrushProfile(brushSettings);
     for (let i = 0; i < assets.length; i++) {
       const asset = assets[i];
       if (!this.sentAssetHashes.has(asset.hash)) {
@@ -3941,10 +3995,6 @@ class MultiplayerService {
       }
     }
 
-    const { hash: profileHash, canonicalProfile } = computeBrushProfileHash(
-      wireSettings,
-      assetRefs
-    );
     this.registerBrushProfile(profileHash, canonicalProfile);
     this.recordPeerMeta(this.currentPeer.id, this.currentPeer.name, this.currentPeer.color);
 
@@ -4091,7 +4141,6 @@ class MultiplayerService {
 
     this.lastEmittedStrokePoints.delete(strokeId);
     const peerId = this.currentPeer.id;
-    const finishedTool = this.activeStrokeTool;
     const epoch = this.connectionEpoch;
     if (this.activeStrokeId === strokeId || this.activeStrokeId !== null) {
       this.activeStrokeId = null;
@@ -4141,16 +4190,9 @@ class MultiplayerService {
       header.set(payloadBytes, 11);
 
       this.sendBinary(header);
-
-      // Emit final non-drawing cursor update at stroke end so remote peers settle cleanly
-      if (
-        endPoint &&
-        Number.isFinite(endPoint.x) &&
-        Number.isFinite(endPoint.y) &&
-        this.activeStrokeId === null
-      ) {
-        this.sendCursor(endPoint.x, endPoint.y, false, finishedTool, true);
-      }
+      // No trailing cursor packet here: STROKE_FINISH for native strokes is emitted after the
+      // stroke's tiles are encoded/flushed, i.e. possibly long after the pen moved on. A cursor
+      // sent from `endPoint` would yank the remote cursor back to a stale position.
     };
 
     if (mustDefer) {
@@ -4420,6 +4462,12 @@ class MultiplayerService {
       strokeId?: string;
       docId?: string | null;
       onFlushed?: () => void;
+      /**
+       * Invoked once the stroke's tiles have been handed to the outgoing pipeline (or it is known
+       * there are none). `strokeCommitMeta` then holds the exact tile count, so a STROKE_FINISH
+       * sent from here is ordered strictly after its tiles and carries a correct expected count.
+       */
+      onQueued?: () => void;
     }
   ): void {
     if (!this.isConnected() || !this.canSendMutation() || !layerId) {
@@ -4427,11 +4475,21 @@ class MultiplayerService {
         this.markStrokeTileCommit(options.strokeId, 0);
       }
       options?.onFlushed?.();
+      options?.onQueued?.();
       return;
     }
 
     const epoch = this.connectionEpoch;
-    void nativeCollabEncodeTiles(layerId, options?.coords ?? null, options?.docId ?? null)
+    // Serialize native encodes so tile batches (and the STROKE_FINISH barriers that follow them)
+    // reach the wire in exactly the order strokes were committed.
+    const encodeTask = this.nativeEncodeChain.then(() =>
+      nativeCollabEncodeTiles(layerId, options?.coords ?? null, options?.docId ?? null)
+    );
+    this.nativeEncodeChain = encodeTask.then(
+      () => undefined,
+      () => undefined
+    );
+    void encodeTask
       .then((packets) => {
         if (this.connectionEpoch !== epoch || !this.isConnected()) {
           options?.onFlushed?.();
@@ -4442,6 +4500,7 @@ class MultiplayerService {
             this.markStrokeTileCommit(options.strokeId, 0);
           }
           options?.onFlushed?.();
+          options?.onQueued?.();
           return;
         }
         const entries: OutgoingTileEntry[] = [];
@@ -4471,9 +4530,20 @@ class MultiplayerService {
           strokeId: options?.strokeId,
           onFlushed: options?.onFlushed,
         });
+        try {
+          options?.onQueued?.();
+        } catch (err) {
+          console.error('[Multiplayer] Native tile onQueued error:', err);
+        }
       })
       .catch(() => {
+        if (options?.strokeId) {
+          this.markStrokeTileCommit(options.strokeId, 0);
+        }
         options?.onFlushed?.();
+        if (this.connectionEpoch === epoch && this.isConnected()) {
+          options?.onQueued?.();
+        }
       });
   }
 
@@ -4488,6 +4558,7 @@ class MultiplayerService {
       strokeId?: string;
       docId?: string | null;
       onFlushed?: () => void;
+      onQueued?: () => void;
     }
   ): void {
     if (!rect || rect.width <= 0 || rect.height <= 0) {
@@ -4532,59 +4603,135 @@ class MultiplayerService {
     this.sendBinary(packet);
   }
 
-  // --- Real-time Cursor Throttling (30-60 Hz) ---
+  // --- Real-time Cursor Streaming (~60 Hz) ---
 
+  private static cursorNow(): number {
+    return typeof performance !== 'undefined' && typeof performance.now === 'function'
+      ? performance.now()
+      : Date.now();
+  }
+
+  /**
+   * Streams the local pointer position (document space) to peers at up to ~60 Hz.
+   *
+   * `source === 'native'` samples come from the Rust engine's pointer telemetry, which sees every
+   * input backend (WinTab / Windows Ink / mouse / touch) including stylus hover, and reports the
+   * exact position of the on-canvas brush indicator. While that stream is live, DOM-derived
+   * samples are ignored so the two sources never interleave and make the remote cursor jitter.
+   */
   public sendCursor(
     x: number,
     y: number,
     isDrawing: boolean,
     tool: ToolType,
-    immediate: boolean = false
+    immediate: boolean = false,
+    source: 'dom' | 'native' = 'dom'
   ) {
     if (!this.isConnected() || !this.currentPeer) return;
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
 
-    // Suppress redundant outgoing CURSOR_MOVE packets while actively drawing a stroke:
-    // remote peers derive live cursor coordinates directly from STROKE_START / STROKE_CHUNK.
-    if (isDrawing && this.activeStrokeId !== null) {
+    const now = MultiplayerService.cursorNow();
+    if (source === 'native') {
+      this.lastNativeCursorAt = now;
+    } else if (now - this.lastNativeCursorAt < NATIVE_CURSOR_AUTHORITY_MS) {
       return;
     }
-    if (!isDrawing && this.activeStrokeId !== null) {
-      this.activeStrokeId = null;
+
+    this.pendingCursor = { x, y, isDrawing, tool, hidden: false };
+    this.scheduleCursorFlush(immediate, now);
+  }
+
+  /**
+   * Tells peers our pointer left the canvas (stylus lifted out of hover range, mouse left the
+   * viewport, window lost focus) so they hide our ghost cursor instead of leaving it frozen.
+   * DOM-originated hides are ignored while the native pointer stream is authoritative, unless
+   * `force` is set (e.g. window blur).
+   */
+  public sendCursorHide(options?: { source?: 'dom' | 'native'; force?: boolean }) {
+    if (!this.isConnected() || !this.currentPeer) return;
+    const now = MultiplayerService.cursorNow();
+    const source = options?.source ?? 'dom';
+    if (source === 'native') {
+      this.lastNativeCursorAt = now;
+    } else if (!options?.force && now - this.lastNativeCursorAt < NATIVE_CURSOR_AUTHORITY_MS) {
+      return;
     }
+    if (this.lastSentCursor?.flags === CURSOR_FLAG_HIDDEN && !this.pendingCursor) return;
+    const last = this.lastSentCursor;
+    this.pendingCursor = {
+      x: last?.x ?? 0,
+      y: last?.y ?? 0,
+      isDrawing: false,
+      tool: TOOL_TYPES_LIST[last?.tool ?? 0] ?? 'brush',
+      hidden: true,
+    };
+    this.scheduleCursorFlush(true, now);
+  }
 
-    this.pendingCursor = { x, y, isDrawing, tool };
-    const now =
-      typeof performance !== 'undefined' && typeof performance.now === 'function'
-        ? performance.now()
-        : Date.now();
-
-    if (immediate || now - this.lastCursorSendTime >= 24) {
-      if (this.cursorThrottleRaf !== null) {
-        if (typeof cancelAnimationFrame === 'function') {
-          cancelAnimationFrame(this.cursorThrottleRaf);
-        }
-        this.cursorThrottleRaf = null;
+  private scheduleCursorFlush(immediate: boolean, now: number) {
+    const elapsed = now - this.lastCursorSendTime;
+    if (immediate || elapsed >= CURSOR_SEND_INTERVAL_MS) {
+      if (this.cursorThrottleTimer !== null) {
+        clearTimeout(this.cursorThrottleTimer);
+        this.cursorThrottleTimer = null;
       }
       this.flushCursor();
-    } else if (this.cursorThrottleRaf === null) {
-      if (typeof requestAnimationFrame === 'function') {
-        this.cursorThrottleRaf = requestAnimationFrame(() => {
-          this.cursorThrottleRaf = null;
+      return;
+    }
+    if (this.cursorThrottleTimer === null) {
+      this.cursorThrottleTimer = setTimeout(
+        () => {
+          this.cursorThrottleTimer = null;
           this.flushCursor();
-        });
-      } else {
-        this.flushCursor();
-      }
+        },
+        Math.max(1, CURSOR_SEND_INTERVAL_MS - elapsed)
+      );
     }
   }
 
-  private flushCursor() {
+  private flushCursor(forceResend: boolean = false) {
     if (!this.pendingCursor || !this.currentPeer || !this.isConnected()) return;
 
-    this.lastCursorSendTime =
-      typeof performance !== 'undefined' && typeof performance.now === 'function'
-        ? performance.now()
-        : Date.now();
+    const pending = this.pendingCursor;
+    const toolIdx = Math.max(0, TOOL_TYPES_LIST.indexOf(pending.tool));
+    const flags = pending.hidden ? CURSOR_FLAG_HIDDEN : pending.isDrawing ? CURSOR_FLAG_DRAWING : 0;
+    const prev = this.lastSentCursor;
+    if (
+      !forceResend &&
+      prev &&
+      prev.flags === flags &&
+      prev.tool === toolIdx &&
+      Math.abs(prev.x - pending.x) < 0.25 &&
+      Math.abs(prev.y - pending.y) < 0.25
+    ) {
+      // Nothing changed since the last packet: skip it entirely.
+      this.pendingCursor = null;
+      return;
+    }
+
+    this.lastCursorSendTime = MultiplayerService.cursorNow();
+    this.lastSentCursor = { x: pending.x, y: pending.y, flags, tool: toolIdx };
+
+    if (pending.hidden) {
+      // Cursor packets ride the lossy/unordered ephemeral channel. Repeat the hide once so a
+      // dropped or reordered packet can never leave a frozen ghost cursor on peers' canvases.
+      if (this.cursorHideRepeatTimer !== null) clearTimeout(this.cursorHideRepeatTimer);
+      this.cursorHideRepeatTimer = setTimeout(() => {
+        this.cursorHideRepeatTimer = null;
+        if (this.lastSentCursor?.flags === CURSOR_FLAG_HIDDEN && !this.pendingCursor) {
+          const last = this.lastSentCursor;
+          this.pendingCursor = {
+            x: last.x,
+            y: last.y,
+            isDrawing: false,
+            tool: TOOL_TYPES_LIST[last.tool] ?? 'brush',
+            hidden: true,
+          };
+          this.flushCursor(true);
+        }
+      }, 180);
+    }
+
     const peerIdBytes = sharedTextEncoder.encode(String(this.currentPeer.id));
 
     const payloadSize = 2 + peerIdBytes.length + 10;
@@ -4603,10 +4750,11 @@ class MultiplayerService {
     packet.set(peerIdBytes, offset);
     offset += peerIdBytes.length;
 
-    const toolIdx = Math.max(0, TOOL_TYPES_LIST.indexOf(this.pendingCursor.tool));
-    view.setFloat32(offset, this.pendingCursor.x, true);
-    view.setFloat32(offset + 4, this.pendingCursor.y, true);
-    view.setUint8(offset + 8, this.pendingCursor.isDrawing ? 1 : 0);
+    view.setFloat32(offset, pending.x, true);
+    view.setFloat32(offset + 4, pending.y, true);
+    // Flags byte: bit0 = drawing, bit1 = hidden (pointer left the canvas). Legacy receivers only
+    // test `=== 1`, so a hidden packet degrades gracefully to a non-drawing cursor update.
+    view.setUint8(offset + 8, flags);
     view.setUint8(offset + 9, toolIdx);
 
     this.sendBinary(packet, undefined, { ephemeral: true });

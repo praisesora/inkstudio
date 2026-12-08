@@ -163,7 +163,7 @@ pub struct EngineHandle {
     has_selection_cache: Arc<AtomicBool>,
     dropped_events: Arc<AtomicU64>,
     #[cfg(test)]
-    force_device_lost_test: Arc<AtomicBool>,
+    force_device_lost_test: Arc<std::sync::atomic::AtomicU8>,
     running: Arc<AtomicBool>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -204,7 +204,7 @@ impl EngineHandle {
         let has_selection_cache = Arc::new(AtomicBool::new(false));
         let dropped_events = Arc::new(AtomicU64::new(0));
         #[cfg(test)]
-        let force_device_lost_test = Arc::new(AtomicBool::new(false));
+        let force_device_lost_test = Arc::new(std::sync::atomic::AtomicU8::new(0));
         let running = Arc::new(AtomicBool::new(true));
 
         let (init_tx, init_rx) = crossbeam_channel::bounded::<Result<EngineDiagnostics, String>>(1);
@@ -322,13 +322,7 @@ impl EngineHandle {
                         state.run_loop();
                     }))
                 {
-                    let panic_msg = if let Some(s) = panic_payload.downcast_ref::<&str>() {
-                        (*s).to_string()
-                    } else if let Some(s) = panic_payload.downcast_ref::<String>() {
-                        s.clone()
-                    } else {
-                        "unknown panic".to_string()
-                    };
+                    let panic_msg = panic_payload_message(&*panic_payload);
                     eprintln!("[ink-engine] Render loop panicked (stopping cleanly): {panic_msg}");
                     stroke_active_panic_guard.store(false, Ordering::SeqCst);
                     running_panic_guard.store(false, Ordering::SeqCst);
@@ -444,7 +438,14 @@ impl EngineHandle {
 
     #[cfg(test)]
     pub(crate) fn simulate_device_lost_for_test(&self) {
-        self.force_device_lost_test.store(true, Ordering::Release);
+        self.force_device_lost_test.store(1, Ordering::Release);
+        self.wake.wake();
+    }
+
+    /// Makes the next render-loop pass panic, as wgpu-core does on a removed D3D12 device.
+    #[cfg(test)]
+    pub(crate) fn simulate_render_loop_panic_for_test(&self) {
+        self.force_device_lost_test.store(2, Ordering::Release);
         self.wake.wake();
     }
 
@@ -1027,7 +1028,7 @@ struct EngineThreadState {
     has_selection_cache: Arc<AtomicBool>,
     dropped_events: Arc<AtomicU64>,
     #[cfg(test)]
-    force_device_lost_test: Arc<AtomicBool>,
+    force_device_lost_test: Arc<std::sync::atomic::AtomicU8>,
     running: Arc<AtomicBool>,
     thumb_tx: Option<Sender<ThumbnailJob>>,
     thumb_worker: Option<JoinHandle<()>>,
@@ -1135,6 +1136,21 @@ struct EngineThreadState {
     active_stroke_dabs: u64,
     device_lost_recoveries: u32,
     consecutive_zero_frame_recoveries: u32,
+    last_device_lost_reason: String,
+    /// Message of a render-loop panic caught since the last recovery (folded into the reason).
+    pending_loss_panic: Option<String>,
+    /// Timestamps (ms) of recent render-loop panics, for the panic-storm circuit breaker.
+    recent_loop_panics_ms: VecDeque<f64>,
+}
+
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_string()
+    }
 }
 
 impl EngineThreadState {
@@ -1154,7 +1170,7 @@ impl EngineThreadState {
         stroke_active: Arc<AtomicBool>,
         has_selection_cache: Arc<AtomicBool>,
         dropped_events: Arc<AtomicU64>,
-        #[cfg(test)] force_device_lost_test: Arc<AtomicBool>,
+        #[cfg(test)] force_device_lost_test: Arc<std::sync::atomic::AtomicU8>,
         running: Arc<AtomicBool>,
     ) -> Self {
         let now = clock::now_ms();
@@ -1273,6 +1289,9 @@ impl EngineThreadState {
             active_stroke_dabs: 0,
             device_lost_recoveries: 0,
             consecutive_zero_frame_recoveries: 0,
+            last_device_lost_reason: String::new(),
+            pending_loss_panic: None,
+            recent_loop_panics_ms: VecDeque::new(),
         }
     }
 
@@ -3227,11 +3246,20 @@ impl EngineThreadState {
                 let _ = tx.send(work.thumb_job);
             }
 
+            // Collab only needs the stroke's endpoints (raster pixels sync as tiles). Shipping
+            // every finalized point as JSON over IPC on each pen-up was pure overhead.
             let committed_pts: Vec<CommittedStrokePoint> = if self.collab_points_enabled {
-                finalized_points
-                    .into_iter()
-                    .map(CommittedStrokePoint::from)
-                    .collect()
+                let n = finalized_points.len();
+                let mut ends = Vec::with_capacity(n.min(2));
+                if let Some(first) = finalized_points.first() {
+                    ends.push(CommittedStrokePoint::from(first.clone()));
+                }
+                if n > 1 {
+                    if let Some(last) = finalized_points.last() {
+                        ends.push(CommittedStrokePoint::from(last.clone()));
+                    }
+                }
+                ends
             } else {
                 Vec::new()
             };
@@ -3314,26 +3342,93 @@ impl EngineThreadState {
 
     fn run_loop(&mut self) {
         while self.running.load(Ordering::Relaxed) {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.run_loop_iteration()
+            })) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(payload) => {
+                    if !self.handle_render_loop_panic(panic_payload_message(&*payload)) {
+                        break;
+                    }
+                }
+            }
+        }
+        self.stroke_active.store(false, Ordering::SeqCst);
+        self.running.store(false, Ordering::SeqCst);
+        self.deferred_readback_cmds.clear();
+        // Gracefully drain & stop background worker threads on engine shutdown
+        self.thumb_tx.take();
+        if let Some(worker) = self.thumb_worker.take() {
+            let _ = worker.join();
+        }
+        self.memory_pager_tx.take();
+        if let Some(worker) = self.memory_pager_worker.take() {
+            let _ = worker.join();
+        }
+    }
+
+    /// wgpu-core still `unwrap()`s some internal HAL calls (e.g. `PendingWrites::activate` →
+    /// `begin_encoding` fails with `Lost` once D3D12 removes the device), so a device removal can
+    /// surface as a panic inside any `queue.write_*` before we ever see a `DeviceLost` outcome.
+    /// Treat a caught panic like a device loss and rebuild, instead of letting the engine thread
+    /// die and leave a permanently black canvas. Returns `false` to stop when panics keep repeating
+    /// (a deterministic logic bug, not a device loss).
+    fn handle_render_loop_panic(&mut self, panic_msg: String) -> bool {
+        const PANIC_WINDOW_MS: f64 = 60_000.0;
+        const MAX_PANICS_PER_WINDOW: usize = 8;
+
+        let now = clock::now_ms();
+        self.recent_loop_panics_ms.push_back(now);
+        while self
+            .recent_loop_panics_ms
+            .front()
+            .is_some_and(|&t| now - t > PANIC_WINDOW_MS)
+        {
+            self.recent_loop_panics_ms.pop_front();
+        }
+        self.stroke_active.store(false, Ordering::SeqCst);
+        if self.recent_loop_panics_ms.len() > MAX_PANICS_PER_WINDOW {
+            eprintln!(
+                "[ink-engine] Render loop panicked {} times within 60 s — stopping: {panic_msg}",
+                self.recent_loop_panics_ms.len()
+            );
+            return false;
+        }
+        eprintln!("[ink-engine] Render loop panicked — rebuilding GPU device: {panic_msg}");
+        self.pending_post_present_commit_ms = None;
+        self.pending_loss_panic = Some(panic_msg);
+        self.recover_from_device_lost();
+        true
+    }
+
+    /// One render-loop pass. Returns `false` when the engine should stop.
+    fn run_loop_iteration(&mut self) -> bool {
+        {
             #[cfg(test)]
-            if self.force_device_lost_test.swap(false, Ordering::AcqRel) {
-                self.recover_from_device_lost();
-                continue;
+            match self.force_device_lost_test.swap(0, Ordering::AcqRel) {
+                1 => {
+                    self.recover_from_device_lost();
+                    return true;
+                }
+                2 => panic!("simulated wgpu-core panic on lost device"),
+                _ => {}
             }
             if !self.renderer.is_present() {
                 self.recover_from_device_lost();
-                continue;
+                return true;
             }
             if !self.drain_commands() {
-                break;
+                return false;
             }
             self.sync_active_document_if_needed();
             // Drain nav gestures BEFORE tablet rings so Space+Drag / Middle-Button nav
             // activates and commits any prior stroke before concurrent stylus packets in the same frame.
             if !self.drain_nav_ring() {
-                break;
+                return false;
             }
             if !self.drain_tablet_rings() {
-                break;
+                return false;
             }
             self.flush_pending_stroke_batch();
             self.sync_active_document_if_needed();
@@ -3408,18 +3503,7 @@ impl EngineThreadState {
                 self.wake.wait_timeout(Duration::from_millis(8));
             }
         }
-        self.stroke_active.store(false, Ordering::SeqCst);
-        self.running.store(false, Ordering::SeqCst);
-        self.deferred_readback_cmds.clear();
-        // Gracefully drain & stop background worker threads on engine shutdown
-        self.thumb_tx.take();
-        if let Some(worker) = self.thumb_worker.take() {
-            let _ = worker.join();
-        }
-        self.memory_pager_tx.take();
-        if let Some(worker) = self.memory_pager_worker.take() {
-            let _ = worker.join();
-        }
+        true
     }
 
     fn execute_readback_command(&mut self, cmd: EngineCommand) {
@@ -5066,6 +5150,24 @@ impl EngineThreadState {
             let (dw, dh) = old.doc_size();
             let vb = old.vram_budget_bytes();
             let tgt = old.surface_target_for_recovery();
+            // Ask the dying device why it stopped; prefix a caught render-loop panic if any.
+            let device_reason = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                old.device_lost_diagnosis()
+            }))
+            .unwrap_or_else(|_| "device-lost diagnosis panicked".to_string());
+            let base = match self.pending_loss_panic.take() {
+                Some(panic_msg) => format!("render loop panic: {panic_msg}; {device_reason}"),
+                None => device_reason,
+            };
+            self.last_device_lost_reason = format!(
+                "{base} (adapter='{}', frames_presented={})",
+                old.adapter_name(),
+                self.total_frames
+            );
+            if let Ok(mut g) = self.shared_diag.lock() {
+                g.last_device_lost_reason = self.last_device_lost_reason.clone();
+            }
+            eprintln!("[ink-engine] device lost: {}", self.last_device_lost_reason);
             drop(old);
             (dw, dh, vb, tgt)
         } else if let Some(params) = self.pending_recovery.take() {
@@ -5179,7 +5281,9 @@ impl EngineThreadState {
             }
         }
 
-        if self.pointer_stat_dirty && now_ms - self.last_pointer_stat_ms >= 33.0 {
+        // ~60 Hz: this stream also drives the collaborative remote cursor, which interpolates
+        // between samples; 30 Hz made peers' cursors visibly step and lag behind the brush.
+        if self.pointer_stat_dirty && now_ms - self.last_pointer_stat_ms >= 16.0 {
             self.pointer_stat_dirty = false;
             self.last_pointer_stat_ms = now_ms;
             let (doc_x, doc_y) = match self.latest_pointer_doc {
@@ -5266,6 +5370,7 @@ impl EngineThreadState {
                 total_allocated_vram_bytes: self.renderer.total_allocated_vram_bytes(),
                 sync_readback_ms: self.ema_sync_readback_ms,
                 dropped_events: self.dropped_events.load(Ordering::Relaxed),
+                last_device_lost_reason: self.last_device_lost_reason.clone(),
             };
             if let Ok(mut g) = self.shared_diag.lock() {
                 *g = diag.clone();

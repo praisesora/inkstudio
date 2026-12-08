@@ -44,7 +44,7 @@ use crate::brush::{
 };
 use crate::document::{
     BlendMode, CanvasColorMode, CanvasDimensions, CanvasTextureConfig, Document, ExpressionColor,
-    ImpastoLayerLight, LayerNode, LayerType, ToneDensityType, ToneDotShape,
+    ImpastoLayerLight, LayerNode, LayerNodeMeta, LayerType, ToneDensityType,
 };
 use crate::memory::{
     binarize_solid_rgba16f, ensure_grid_lod_tile_recursive_with_mono, layer_mono_mipmap_threshold,
@@ -95,6 +95,10 @@ struct LayerTileUniforms {
     tone_params: [f32; 4],
     layer_color_and_mono: [f32; 4],
     layer_sub_color: [f32; 4],
+    /// `[offset_x, offset_y, texel_px, texture_mix]`
+    tone_ext: [f32; 4],
+    /// `[map_mode, invert_texture, reflect_opacity, _]`
+    tone_ext_flags: [u32; 4],
 }
 
 #[repr(C)]
@@ -270,6 +274,8 @@ struct LiveStrokeMergeUniforms {
     layer_color_and_mono: [f32; 4],
     layer_sub_color: [f32; 4],
     brush_params: [f32; 4],
+    tone_ext: [f32; 4],
+    tone_ext_flags: [u32; 4],
 }
 
 // ============================================================================
@@ -966,6 +972,8 @@ impl CompositorPipelines {
                 tex_2d_entry(3, true),
                 sampler_entry(4),
                 tex_2d_entry(5, false),
+                tex_2d_entry(6, false),
+                tex_2d_entry(7, false),
             ],
         });
         let impasto_proj_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1060,6 +1068,8 @@ impl CompositorPipelines {
                                     tex_2d_entry(4, false),
                                     tex_2d_entry(5, true),
                                     sampler_entry(6),
+                                    tex_2d_entry(7, false),
+                                    tex_2d_entry(8, false),
                                 ],
                             });
                         let layer_tile_normal_wgsl = build_layer_tile_normal_shader_wgsl();
@@ -1958,6 +1968,30 @@ impl CompositorPipelines {
         })
     }
 
+    /// Compiles only the two compositor pipelines EVERY live brush stroke uses (sparse stroke
+    /// projection + live stroke merge), so background prewarm can make the first stroke after
+    /// launch freeze-free before spending seconds (tens of seconds on WARP) on the rest.
+    pub(crate) fn prewarm_live_stroke_pipelines(
+        &self,
+        device: &wgpu::Device,
+        should_continue: &(dyn Fn() -> bool + Sync),
+    ) -> bool {
+        let steps: [&dyn Fn(); 2] = [
+            &|| { let _ = self.get_sparse_stroke_project(device); },
+            &|| { let _ = self.get_live_stroke_merge(device); },
+        ];
+        for step in steps {
+            if !should_continue() {
+                return false;
+            }
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(step)).is_err() {
+                eprintln!("[ink-engine] Compositor shader prewarm step panicked (continuing)");
+                return false;
+            }
+        }
+        true
+    }
+
     pub(crate) fn prewarm_interactive_pipelines(
         &self,
         device: &wgpu::Device,
@@ -2508,13 +2542,171 @@ impl CanvasTextureGpuCache {
     }
 }
 
+/// GPU-resident equalized screentone threshold maps (`R8Unorm`, see `tone_maps`), keyed by map
+/// key (`cell:heart`, `noise:30`, `paper:linen-canvas`, `user:<hash>`, …).
+pub(crate) struct ToneMapGpuCache {
+    fallback: (u64, wgpu::TextureView),
+    entries: HashMap<String, (u64, wgpu::Texture, wgpu::TextureView, u64)>,
+    next_id: u64,
+    lru_clock: u64,
+}
+
+impl ToneMapGpuCache {
+    const MAX_ENTRIES: usize = 24;
+
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        let (_tex, view) = Self::upload(device, queue, 1, 1, &[128]);
+        Self {
+            fallback: (1, view),
+            entries: HashMap::new(),
+            next_id: 2,
+            lru_clock: 1,
+        }
+    }
+
+    fn upload(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        data: &[u8],
+    ) -> (wgpu::Texture, wgpu::TextureView) {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ink-tone-threshold-map"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        (texture, view)
+    }
+
+    /// Resolves a map key to `(id, view)`; unknown / missing keys return the neutral fallback.
+    fn resolve(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        key: Option<&str>,
+    ) -> (u64, wgpu::TextureView) {
+        let Some(key) = key else {
+            return self.fallback.clone();
+        };
+        self.lru_clock = self.lru_clock.wrapping_add(1);
+        let tick = self.lru_clock;
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.3 = tick;
+            return (entry.0, entry.2.clone());
+        }
+        let Some(map) = super::tone_maps::tone_map(key) else {
+            return self.fallback.clone();
+        };
+        while self.entries.len() >= Self::MAX_ENTRIES {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.3)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        let (tex, view) = Self::upload(device, queue, map.width, map.height, &map.data);
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(2);
+        self.entries
+            .insert(key.to_string(), (id, tex, view.clone(), tick));
+        (id, view)
+    }
+
+    fn allocated_vram_bytes(&self) -> u64 {
+        self.entries.values().fold(0u64, |acc, e| {
+            let s = e.1.size();
+            acc.saturating_add(s.width as u64 * s.height as u64)
+        })
+    }
+}
+
+/// Borrowed tone threshold map views (+ cache ids) bound at bindings 7/8 of the tile shader.
+struct ToneViews<'a> {
+    cell: &'a wgpu::TextureView,
+    tex: &'a wgpu::TextureView,
+    ids: (u64, u64),
+}
+
+/// Resolved GPU bindings + uniform rows of a layer's screentone.
+struct LayerToneGpu {
+    ext: [f32; 4],
+    ext_flags: [u32; 4],
+    analytic_code: u32,
+    cell: (u64, wgpu::TextureView),
+    tex: (u64, wgpu::TextureView),
+}
+
+fn resolve_layer_tone_gpu(
+    cache: &mut ToneMapGpuCache,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    meta: &LayerNodeMeta,
+) -> LayerToneGpu {
+    let tone_on = meta.tone_enabled.unwrap_or(false);
+    let r = super::tone_maps::resolve_layer_tone(meta);
+    let (cell, tex) = if tone_on {
+        (
+            cache.resolve(device, queue, r.cell_key.as_deref()),
+            cache.resolve(device, queue, r.texture_key.as_deref()),
+        )
+    } else {
+        (cache.fallback.clone(), cache.fallback.clone())
+    };
+    LayerToneGpu {
+        ext: [r.offset[0], r.offset[1], r.texel_px, r.mix],
+        ext_flags: [
+            if tone_on { r.mode } else { 0 },
+            u32::from(r.invert),
+            u32::from(r.reflect_opacity),
+            0,
+        ],
+        analytic_code: r.analytic_code,
+        cell,
+        tex,
+    }
+}
+
 /// Per-viewport cached `wgpu::BindGroup`s that depend only on `CompositorTargets` views
 /// and fixed `FrameArenas::uniform_buf`. Invalidated automatically on viewport texture reallocation.
 #[derive(Default)]
 struct ViewportBindGroupCache {
     present_bg: Option<(u64, wgpu::BindGroup)>,
     /// Cached `live_stroke_merge` bind groups keyed by `(mask_view_id, sel_vp_view_id)`.
-    live_merge_bgs: HashMap<(u64, u64), wgpu::BindGroup>,
+    live_merge_bgs: HashMap<(u64, u64, u64, u64), wgpu::BindGroup>,
     live_merge_bg_hits: u64,
     live_merge_bg_misses: u64,
     live_dab_bg: Option<wgpu::BindGroup>,
@@ -2527,7 +2719,7 @@ struct ViewportBindGroupCache {
     sparse_mask_bg: Option<(u64, wgpu::BindGroup)>,
     impasto_proj_bg: Option<((u64, u64), wgpu::BindGroup)>,
     layer_tile_atlas_id: u64,
-    layer_tile_bgs: HashMap<(bool, Option<SurfaceId>, u64), wgpu::BindGroup>,
+    layer_tile_bgs: HashMap<(bool, Option<SurfaceId>, u64, u64, u64), wgpu::BindGroup>,
     blur_bgs: HashMap<SurfaceId, wgpu::BindGroup>,
     impasto_light_bgs: HashMap<SurfaceId, wgpu::BindGroup>,
 }
@@ -2567,6 +2759,7 @@ pub struct WgpuCompositor {
     export_doc_mask_cache: DocMaskCache,
     styled_cache: StyledLayerCache,
     canvas_tex_cache: CanvasTextureGpuCache,
+    tone_map_cache: ToneMapGpuCache,
     stack_tracker: LayerStackCacheTracker,
 
     live_stroke: LiveStrokeSession,
@@ -2610,6 +2803,7 @@ impl WgpuCompositor {
             export_doc_mask_cache: DocMaskCache::new(),
             styled_cache: StyledLayerCache::new(8),
             canvas_tex_cache: CanvasTextureGpuCache::new(device, queue),
+            tone_map_cache: ToneMapGpuCache::new(device, queue),
             stack_tracker: LayerStackCacheTracker::new(),
             live_stroke: LiveStrokeSession::default(),
             camera_navigating: false,
@@ -2664,6 +2858,7 @@ impl WgpuCompositor {
             .saturating_add(self.doc_mask_cache.allocated_vram_bytes())
             .saturating_add(self.export_doc_mask_cache.allocated_vram_bytes())
             .saturating_add(self.canvas_tex_cache.allocated_vram_bytes())
+            .saturating_add(self.tone_map_cache.allocated_vram_bytes())
             .saturating_add(
                 self.export_targets
                     .as_ref()
@@ -3283,6 +3478,7 @@ impl WgpuCompositor {
                         lut_cache: &self.lut_cache,
                         doc_mask_cache: &self.doc_mask_cache,
                         styled_cache: &mut self.styled_cache,
+                        tone_maps: &mut self.tone_map_cache,
                         doc,
                         scratch,
                         cel_overrides: &display.cel_visibility_overrides,
@@ -3332,6 +3528,7 @@ impl WgpuCompositor {
                         lut_cache: &self.lut_cache,
                         doc_mask_cache: &self.doc_mask_cache,
                         styled_cache: &mut self.styled_cache,
+                        tone_maps: &mut self.tone_map_cache,
                         doc,
                         scratch,
                         cel_overrides: &display.cel_visibility_overrides,
@@ -3443,6 +3640,7 @@ impl WgpuCompositor {
                                 lut_cache: &self.lut_cache,
                                 doc_mask_cache: &self.doc_mask_cache,
                                 styled_cache: &mut self.styled_cache,
+                                tone_maps: &mut self.tone_map_cache,
                                 doc,
                                 scratch,
                                 cel_overrides: &display.cel_visibility_overrides,
@@ -3594,6 +3792,7 @@ impl WgpuCompositor {
                             &self.targets,
                             Some(&mut self.bg_cache),
                             &self.doc_mask_cache,
+                            &mut self.tone_map_cache,
                             &doc.id,
                             encoder,
                             active_layer,
@@ -3721,6 +3920,7 @@ impl WgpuCompositor {
                                 &self.targets,
                                 Some(&mut self.bg_cache),
                                 &self.doc_mask_cache,
+                                &mut self.tone_map_cache,
                                 &doc.id,
                                 encoder,
                                 active_layer,
@@ -3774,6 +3974,7 @@ impl WgpuCompositor {
                         lut_cache: &self.lut_cache,
                         doc_mask_cache: &self.doc_mask_cache,
                         styled_cache: &mut self.styled_cache,
+                        tone_maps: &mut self.tone_map_cache,
                         doc,
                         scratch,
                         cel_overrides: &display.cel_visibility_overrides,
@@ -3927,6 +4128,7 @@ impl WgpuCompositor {
                 lut_cache: &self.lut_cache,
                 doc_mask_cache: &self.doc_mask_cache,
                 styled_cache: &mut self.styled_cache,
+                tone_maps: &mut self.tone_map_cache,
                 doc,
                 scratch,
                 cel_overrides: &display.cel_visibility_overrides,
@@ -4307,6 +4509,7 @@ impl WgpuCompositor {
                         lut_cache: &self.lut_cache,
                         doc_mask_cache: &self.export_doc_mask_cache,
                         styled_cache: &mut self.styled_cache,
+                        tone_maps: &mut self.tone_map_cache,
                         doc,
                         scratch,
                         cel_overrides: &options.cel_visibility_overrides,
@@ -4570,6 +4773,7 @@ impl WgpuCompositor {
                 lut_cache: &self.lut_cache,
                 doc_mask_cache: &self.export_doc_mask_cache,
                 styled_cache: &mut self.styled_cache,
+                tone_maps: &mut self.tone_map_cache,
                 doc,
                 scratch,
                 cel_overrides: &empty_overrides,
@@ -5293,6 +5497,7 @@ struct PassCtx<'a> {
     lut_cache: &'a AdjustmentLutCache,
     doc_mask_cache: &'a DocMaskCache,
     styled_cache: &'a mut StyledLayerCache,
+    tone_maps: &'a mut ToneMapGpuCache,
     doc: &'a Document,
     scratch: Option<&'a dyn ScratchBackend>,
     cel_overrides: &'a HashMap<String, bool>,
@@ -6947,6 +7152,7 @@ fn compute_styled_layer_sig(layer: &LayerNode, view: &FrameRenderView) -> u64 {
     m.tone_dot_shape.map(|s| s as u8).unwrap_or(0).hash(&mut h);
     m.tone_density_type.map(|d| d as u8).unwrap_or(0).hash(&mut h);
     h.write_bool(m.is_tone_layer.unwrap_or(false));
+    super::tone_maps::hash_tone_extras(m, &mut h);
     h.write_bool(m.layer_color_enabled.unwrap_or(false));
     m.layer_color.hash(&mut h);
     m.layer_sub_color.hash(&mut h);
@@ -7037,6 +7243,14 @@ fn render_layer_raw_tiles(
         tone_params: [60.0, 0.0, ctx.view.dimensions.dpi.max(72) as f32, 0.4],
         layer_color_and_mono: [0.0, 0.0, 0.0, mono_thresh],
         layer_sub_color: [1.0, 1.0, 1.0, is_lod0],
+        tone_ext: [0.0, 0.0, 1.0, 0.0],
+        tone_ext_flags: [0, 0, 1, 0],
+    };
+    let (fb_id, fb_view) = ctx.tone_maps.fallback.clone();
+    let tone_views = ToneViews {
+        cell: &fb_view,
+        tex: &fb_view,
+        ids: (fb_id, fb_id),
     };
 
     if !instances.is_empty() {
@@ -7055,6 +7269,7 @@ fn render_layer_raw_tiles(
             &ctx.targets.dummy_transparent_rgba16f_view,
             &ctx.targets.dummy_white_rgba16f_view,
             &ctx.targets.dummy_white_r8_view,
+            &tone_views,
             Some((false, None, 0)),
             false,
             scissor,
@@ -7068,6 +7283,7 @@ fn render_layer_raw_tiles(
             layer,
             missing_coords,
             &uniforms,
+            &tone_views,
             dst,
             false,
             None,
@@ -7488,12 +7704,8 @@ fn render_raster_layer_tiles_direct(
     };
 
     let tone_enabled = layer.meta.tone_enabled.unwrap_or(false);
-    let tone_shape = match layer.meta.tone_dot_shape.unwrap_or(ToneDotShape::Circle) {
-        ToneDotShape::Circle => 0u32,
-        ToneDotShape::Euclidean => 1u32,
-        ToneDotShape::Line => 2u32,
-        ToneDotShape::Diamond => 3u32,
-    };
+    let tone_gpu = resolve_layer_tone_gpu(ctx.tone_maps, ctx.device, ctx.queue, &layer.meta);
+    let tone_shape = tone_gpu.analytic_code;
     let tone_density_type = match layer.meta.tone_density_type.unwrap_or(ToneDensityType::Image) {
         ToneDensityType::Specified => 0u32,
         ToneDensityType::Image => 1u32,
@@ -7542,6 +7754,13 @@ fn render_raster_layer_tiles_direct(
         ],
         layer_color_and_mono: [main_rgb[0], main_rgb[1], main_rgb[2], mono_thresh],
         layer_sub_color: [sub_rgb[0], sub_rgb[1], sub_rgb[2], is_lod0],
+        tone_ext: tone_gpu.ext,
+        tone_ext_flags: tone_gpu.ext_flags,
+    };
+    let tone_views = ToneViews {
+        cell: &tone_gpu.cell.1,
+        tex: &tone_gpu.tex.1,
+        ids: (tone_gpu.cell.0, tone_gpu.tex.0),
     };
 
     let backdrop_view = if needs_backdrop {
@@ -7590,6 +7809,7 @@ fn render_raster_layer_tiles_direct(
                 backdrop_view,
                 clip_view,
                 doc_mask_view,
+                &tone_views,
                 source_atop,
                 scissor,
             );
@@ -7606,6 +7826,7 @@ fn render_raster_layer_tiles_direct(
                     layer,
                     base_missing,
                     &uniforms,
+                    &tone_views,
                     dst,
                     needs_backdrop,
                     outer_clip,
@@ -7704,6 +7925,7 @@ fn render_raster_layer_tiles_direct(
                 backdrop_view,
                 clip_view,
                 doc_mask_view,
+                &tone_views,
                 source_atop,
                 scissor,
             );
@@ -7727,6 +7949,7 @@ fn render_raster_layer_tiles_direct(
             backdrop_view,
             clip_view,
             doc_mask_view,
+            &tone_views,
             tile_bg_cache_key,
             source_atop,
             scissor,
@@ -7740,6 +7963,7 @@ fn render_raster_layer_tiles_direct(
             layer,
             missing_coords,
             &uniforms,
+            &tone_views,
             dst,
             needs_backdrop,
             outer_clip,
@@ -7766,6 +7990,7 @@ fn render_missing_tile_chunks(
     layer: &LayerNode,
     mut missing_coords: Vec<TileCoord>,
     uniforms: &LayerTileUniforms,
+    tone_views: &ToneViews<'_>,
     dst: SurfaceId,
     needs_backdrop: bool,
     outer_clip: Option<SurfaceId>,
@@ -8141,6 +8366,7 @@ fn render_missing_tile_chunks(
             backdrop_view,
             clip_view,
             doc_mask_view,
+            &tone_views,
             tile_bg_cache_key,
             source_atop,
             scissor,
@@ -8164,6 +8390,7 @@ fn draw_layer_tile_instances(
     backdrop_view: &wgpu::TextureView,
     clip_view: &wgpu::TextureView,
     doc_mask_view: &wgpu::TextureView,
+    tone_views: &ToneViews<'_>,
     cache_key: Option<(bool, Option<SurfaceId>, u64)>,
     source_atop: bool,
     scissor: ScissorRect,
@@ -8185,6 +8412,7 @@ fn draw_layer_tile_instances(
         backdrop_view,
         clip_view,
         doc_mask_view,
+        tone_views,
         source_atop,
         scissor,
     );
@@ -8208,6 +8436,7 @@ fn draw_layer_tile_instances_with_atlas(
     backdrop_view: &wgpu::TextureView,
     clip_view: &wgpu::TextureView,
     doc_mask_view: &wgpu::TextureView,
+    tone_views: &ToneViews<'_>,
     source_atop: bool,
     scissor: ScissorRect,
 ) {
@@ -8260,6 +8489,14 @@ fn draw_layer_tile_instances_with_atlas(
                     binding: 6,
                     resource: wgpu::BindingResource::Sampler(&pipelines.linear_sampler),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::TextureView(tone_views.cell),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: wgpu::BindingResource::TextureView(tone_views.tex),
+                },
             ],
         })
     };
@@ -8271,9 +8508,12 @@ fn draw_layer_tile_instances_with_atlas(
                 cache.layer_tile_bgs.clear();
                 cache.layer_tile_atlas_id = atlas_id;
             }
+            if cache.layer_tile_bgs.len() > 256 {
+                cache.layer_tile_bgs.clear();
+            }
             cache
                 .layer_tile_bgs
-                .entry((nb, oc, mid))
+                .entry((nb, oc, mid, tone_views.ids.0, tone_views.ids.1))
                 .or_insert_with(make_bg)
         } else {
             owned_bg = make_bg();
@@ -9227,6 +9467,7 @@ fn merge_live_stroke_layer(
     targets: &CompositorTargets,
     bg_cache: Option<&mut ViewportBindGroupCache>,
     doc_mask_cache: &DocMaskCache,
+    tone_maps: &mut ToneMapGpuCache,
     doc_id: &str,
     encoder: &mut wgpu::CommandEncoder,
     layer: &LayerNode,
@@ -9265,12 +9506,8 @@ fn merge_live_stroke_layer(
         .unwrap_or([1.0, 1.0, 1.0]);
 
     let tone_enabled = layer.meta.tone_enabled.unwrap_or(false);
-    let tone_shape = match layer.meta.tone_dot_shape.unwrap_or(ToneDotShape::Circle) {
-        ToneDotShape::Circle => 0u32,
-        ToneDotShape::Euclidean => 1u32,
-        ToneDotShape::Line => 2u32,
-        ToneDotShape::Diamond => 3u32,
-    };
+    let tone_gpu = resolve_layer_tone_gpu(tone_maps, device, queue, &layer.meta);
+    let tone_shape = tone_gpu.analytic_code;
     let tone_density_type = match layer.meta.tone_density_type.unwrap_or(ToneDensityType::Image) {
         ToneDensityType::Specified => 0u32,
         ToneDensityType::Image => 1u32,
@@ -9328,6 +9565,8 @@ fn merge_live_stroke_layer(
             merge.bg_color[2],
             merge.brush_opacity,
         ],
+        tone_ext: tone_gpu.ext,
+        tone_ext_flags: tone_gpu.ext_flags,
     };
     let u_off = arenas.push_uniform(device, queue, encoder, &uniforms);
 
@@ -9372,6 +9611,14 @@ fn merge_live_stroke_layer(
                     binding: 5,
                     resource: wgpu::BindingResource::TextureView(sel_vp_view),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(&tone_gpu.cell.1),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::TextureView(&tone_gpu.tex.1),
+                },
             ],
         })
     };
@@ -9379,7 +9626,7 @@ fn merge_live_stroke_layer(
     let owned_bg;
     let bg: &wgpu::BindGroup = if let Some(cache) = bg_cache {
         if can_cache {
-            let cache_key = (mask_view_id, sel_cache_id);
+            let cache_key = (mask_view_id, sel_cache_id, tone_gpu.cell.0, tone_gpu.tex.0);
             if cache.live_merge_bgs.contains_key(&cache_key) {
                 cache.live_merge_bg_hits = cache.live_merge_bg_hits.saturating_add(1);
             } else {

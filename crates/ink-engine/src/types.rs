@@ -828,6 +828,10 @@ pub struct EngineDiagnostics {
     pub sync_readback_ms: f32,
     #[serde(default)]
     pub dropped_events: u64,
+    /// Why the most recent device-lost recovery happened (wgpu error, D3D12 removed reason,
+    /// or a caught render-loop panic). Empty until the first recovery.
+    #[serde(default)]
+    pub last_device_lost_reason: String,
 }
 
 impl Default for EngineDiagnostics {
@@ -862,6 +866,7 @@ impl Default for EngineDiagnostics {
             total_allocated_vram_bytes: 0,
             sync_readback_ms: 0.0,
             dropped_events: 0,
+            last_device_lost_reason: String::new(),
         }
     }
 }
@@ -888,7 +893,8 @@ pub enum EngineEvent {
     },
     /// Periodic (~4 Hz) GPU & latency diagnostics snapshot.
     Diagnostics(EngineDiagnostics),
-    /// Throttled (~30 Hz) pointer coordinate & pressure telemetry for StatusBar.
+    /// Throttled (~60 Hz) pointer coordinate & pressure telemetry for StatusBar and the
+    /// collaborative remote cursor (`None` coordinates = pointer left / stylus out of range).
     PointerStat {
         doc_x: Option<i32>,
         doc_y: Option<i32>,

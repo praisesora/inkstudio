@@ -7,8 +7,11 @@ import {
   TileDelta,
   isDedicatedToneLayer,
   isFolderLikeLayer,
+  ToneLayerSettings,
 } from '../../types/editor';
 import { HalftoneDotShape } from '../../utils/screentoneEngine';
+import { sanitizeTonePatch } from '../../utils/toneCatalog';
+import { ensureToneTextureRegistered } from '../../services/toneTextureLibrary';
 import {
   nativeImageOpApply,
   nativeSelectionFillColor,
@@ -137,6 +140,37 @@ export function useLayerEffects(
       if (activeSessionIdRef.current) {
         void syncNativeLayers(activeSessionIdRef.current, next, activeLayerIdRef.current);
       }
+    },
+    [activeLayerIdRef, activeSessionIdRef, layersRef, setLayers]
+  );
+
+  /**
+   * Applies any combination of screentone parameters (shape, texture, noise, offsets…) in one
+   * layer update. `user:` textures are registered with the engine before the layer references
+   * them so the first composite already uses the right texture.
+   */
+  const setToneSettings = useCallback(
+    (id: string, patch: ToneLayerSettings) => {
+      const clean = sanitizeTonePatch(patch);
+      const prev = layersRef.current;
+      const target = prev.find((l) => l.id === id);
+      if (!target || isFolderLikeLayer(target)) return;
+      const changed = (Object.keys(clean) as (keyof ToneLayerSettings)[]).some(
+        (k) => target[k] !== clean[k]
+      );
+      if (!changed) return;
+      const next = prev.map((l) => (l.id === id ? { ...l, ...clean } : l));
+      layersRef.current = next;
+      setLayers(next);
+      const docId = activeSessionIdRef.current;
+      if (!docId) return;
+      const textureId = clean.toneTextureId;
+      void (async () => {
+        if (textureId?.startsWith('user:')) {
+          await ensureToneTextureRegistered(textureId);
+        }
+        await syncNativeLayers(docId, layersRef.current, activeLayerIdRef.current);
+      })();
     },
     [activeLayerIdRef, activeSessionIdRef, layersRef, setLayers]
   );
@@ -409,6 +443,7 @@ export function useLayerEffects(
     setToneDotShape,
     setToneDensity,
     setToneDensityType,
+    setToneSettings,
     toggleLayerColor,
     setLayerColor,
     setLayerSubColor,

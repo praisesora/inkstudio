@@ -668,6 +668,42 @@ impl Document {
             node.meta.tone_density_type = Some(v);
             visual_changed = true;
         }
+        if let Some(v) = patch.tone_noise_size {
+            node.meta.tone_noise_size = Some(v);
+            visual_changed = true;
+        }
+        if let Some(v) = patch.tone_noise_factor {
+            node.meta.tone_noise_factor = Some(v);
+            visual_changed = true;
+        }
+        if let Some(v) = patch.tone_offset_x {
+            node.meta.tone_offset_x = Some(v);
+            visual_changed = true;
+        }
+        if let Some(v) = patch.tone_offset_y {
+            node.meta.tone_offset_y = Some(v);
+            visual_changed = true;
+        }
+        if let Some(v) = patch.tone_texture_id {
+            node.meta.tone_texture_id = if v.trim().is_empty() { None } else { Some(v) };
+            visual_changed = true;
+        }
+        if let Some(v) = patch.tone_texture_scale {
+            node.meta.tone_texture_scale = Some(v);
+            visual_changed = true;
+        }
+        if let Some(v) = patch.tone_texture_mix {
+            node.meta.tone_texture_mix = Some(v);
+            visual_changed = true;
+        }
+        if let Some(v) = patch.tone_texture_invert {
+            node.meta.tone_texture_invert = Some(v);
+            visual_changed = true;
+        }
+        if let Some(v) = patch.tone_reflect_opacity {
+            node.meta.tone_reflect_opacity = Some(v);
+            visual_changed = true;
+        }
         if let Some(v) = patch.layer_color_enabled {
             node.meta.layer_color_enabled = Some(v);
             visual_changed = true;

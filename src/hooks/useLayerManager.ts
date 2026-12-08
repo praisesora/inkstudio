@@ -382,6 +382,7 @@ export function useLayerManager({
     setToneFrequency: effects.setToneFrequency,
     setToneAngle: effects.setToneAngle,
     setToneDotShape: effects.setToneDotShape,
+    setToneSettings: effects.setToneSettings,
     setToneDensity: effects.setToneDensity,
     setToneDensityType: effects.setToneDensityType,
     toggleLayerColor: effects.toggleLayerColor,

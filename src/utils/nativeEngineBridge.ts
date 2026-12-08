@@ -202,6 +202,8 @@ export interface NativeEngineDiagnostics {
   totalAllocatedVramBytes?: number;
   syncReadbackMs?: number;
   droppedEvents?: number;
+  /** Why the last DX12 device-lost recovery happened (wgpu error / D3D12 removed reason). */
+  lastDeviceLostReason?: string;
 }
 
 export interface NativeSoftProofConfig {
@@ -307,6 +309,15 @@ export interface NativeLayerNodeMeta {
   toneDotShape?: ToneDotShape;
   toneDensity?: number;
   toneDensityType?: ToneDensityType;
+  toneNoiseSize?: number;
+  toneNoiseFactor?: number;
+  toneOffsetX?: number;
+  toneOffsetY?: number;
+  toneTextureId?: string;
+  toneTextureScale?: number;
+  toneTextureMix?: number;
+  toneTextureInvert?: boolean;
+  toneReflectOpacity?: boolean;
   layerColorEnabled?: boolean;
   layerColor?: string;
   layerSubColor?: string;
@@ -345,6 +356,15 @@ export interface NativeLayerPropsPatch {
   toneDotShape?: ToneDotShape;
   toneDensity?: number;
   toneDensityType?: ToneDensityType;
+  toneNoiseSize?: number;
+  toneNoiseFactor?: number;
+  toneOffsetX?: number;
+  toneOffsetY?: number;
+  toneTextureId?: string;
+  toneTextureScale?: number;
+  toneTextureMix?: number;
+  toneTextureInvert?: boolean;
+  toneReflectOpacity?: boolean;
   layerColorEnabled?: boolean;
   layerColor?: string;
   layerSubColor?: string;
@@ -1358,6 +1378,104 @@ export async function ensureNativeTextureUploaded(
     });
     uploadedBrushTextureHashes.add(hash);
     return hash;
+  } catch {
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Screentone textures & swatches
+// ---------------------------------------------------------------------------
+
+const registeredToneTextureIds = new Set<string>();
+
+/**
+ * Registers a user screentone texture (`user:<hash>`, 8-bit gray) with the engine. Uploads at most
+ * once per id per session; the engine also embeds it into saved `.ink` files.
+ */
+export async function registerNativeToneTexture(
+  id: string,
+  name: string,
+  width: number,
+  height: number,
+  gray: Uint8Array,
+  seamless: boolean,
+  flatten: boolean
+): Promise<boolean> {
+  if (!id.startsWith('user:') || !isTauriDesktopRuntime()) return false;
+  if (registeredToneTextureIds.has(id)) return true;
+  if (!(await ensureNativeBridgeActive())) return false;
+  try {
+    const invoke = await getTauriInvoke();
+    await invoke('native_engine_register_tone_texture', gray, {
+      headers: {
+        'x-id': id,
+        'x-name': encodeURIComponent(name.slice(0, 120)),
+        'x-width': String(width),
+        'x-height': String(height),
+        'x-seamless': seamless ? '1' : '0',
+        'x-flatten': flatten ? '1' : '0',
+        'x-format': 'gray8',
+      },
+    });
+    registeredToneTextureIds.add(id);
+    return true;
+  } catch (err) {
+    console.warn('[tone] texture registration failed', err);
+    return false;
+  }
+}
+
+/** True when the engine already holds a user tone texture (e.g. restored from an opened `.ink`). */
+export async function hasNativeToneTexture(id: string): Promise<boolean> {
+  if (registeredToneTextureIds.has(id)) return true;
+  if (!isTauriDesktopRuntime() || !(await ensureNativeBridgeActive())) return false;
+  try {
+    const has = await invokeNative<boolean>('native_engine_has_tone_texture', { id });
+    if (has) registeredToneTextureIds.add(id);
+    return has;
+  } catch {
+    return false;
+  }
+}
+
+export interface NativeToneSwatchRequest {
+  dotShape: ToneDotShape;
+  frequency: number;
+  angle: number;
+  noiseSize?: number;
+  noiseFactor?: number;
+  offsetX?: number;
+  offsetY?: number;
+  textureId?: string;
+  textureScale?: number;
+  textureMix?: number;
+  textureInvert?: boolean;
+  width: number;
+  height: number;
+  /** Flat density 0..1 (ignored with `gradient`). */
+  density?: number;
+  /** Left-to-right 0 → 100 % density ramp. */
+  gradient?: boolean;
+  dpi?: number;
+  /** Swatch pixels per document pixel. */
+  zoom?: number;
+}
+
+/** Renders a screentone swatch with the engine's exact threshold rules (black ink on transparent). */
+export async function renderNativeToneSwatch(
+  request: NativeToneSwatchRequest
+): Promise<NativeFlattenedImage | null> {
+  if (!isTauriDesktopRuntime()) return null;
+  try {
+    const raw = await invokeNative<ArrayBuffer | Uint8Array>('native_engine_render_tone_swatch', {
+      request: {
+        ...request,
+        width: Math.max(1, Math.min(1024, Math.round(request.width))),
+        height: Math.max(1, Math.min(1024, Math.round(request.height))),
+      },
+    });
+    return decodePackedRgbaResponse(raw);
   } catch {
     return null;
   }
@@ -3989,6 +4107,48 @@ export async function nativeCollabApplyTileDelta(
   if (docId) headers['x-doc-id'] = encodeURIComponent(docId);
   return invoke('native_collab_apply_tile_delta', payload, { headers });
 }
+
+/**
+ * Applies an ordered batch of remote `CODE_TILE_DELTA` tile packets in a single native call
+ * (one document write lock, one re-sync, strict arrival order). Resolves to the applied count.
+ */
+export async function nativeCollabApplyTileDeltas(
+  entries: ReadonlyArray<{ layerId: string; packet: Uint8Array }>,
+  bumpEpoch: boolean = true,
+  docId?: string | null
+): Promise<number> {
+  if (!isTauriDesktopRuntime() || entries.length === 0) return 0;
+  const encoded: Uint8Array[] = new Array(entries.length);
+  let total = 4;
+  for (let i = 0; i < entries.length; i++) {
+    const idBytes = bridgeTextEncoder.encode(entries[i].layerId);
+    encoded[i] = idBytes;
+    total += 2 + idBytes.byteLength + 4 + entries[i].packet.byteLength;
+  }
+  const body = new Uint8Array(total);
+  const view = new DataView(body.buffer);
+  view.setUint32(0, entries.length, true);
+  let off = 4;
+  for (let i = 0; i < entries.length; i++) {
+    const idBytes = encoded[i];
+    const pkt = entries[i].packet;
+    view.setUint16(off, idBytes.byteLength, true);
+    off += 2;
+    body.set(idBytes, off);
+    off += idBytes.byteLength;
+    view.setUint32(off, pkt.byteLength, true);
+    off += 4;
+    body.set(pkt, off);
+    off += pkt.byteLength;
+  }
+  const invoke = await getTauriInvoke();
+  const headers: Record<string, string> = { 'x-bump-epoch': bumpEpoch ? '1' : '0' };
+  if (docId) headers['x-doc-id'] = encodeURIComponent(docId);
+  const applied = await invoke<number>('native_collab_apply_tile_deltas', body, { headers });
+  return typeof applied === 'number' ? applied : 0;
+}
+
+const bridgeTextEncoder = new TextEncoder();
 
 export async function nativeCollabEncodeMask(
   layerId: string,

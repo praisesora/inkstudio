@@ -1307,6 +1307,109 @@ async fn native_engine_upload_brush_texture(req: tauri::ipc::Request<'_>) -> Res
     .map_err(|e| format!("Brush texture upload worker failed: {e}"))?
 }
 
+/// Registers a user screentone texture (`user:<hash>`). Body: raw 8-bit gray pixels
+/// (`x-width` × `x-height`) or an encoded PNG (`x-format: png`, converted to luminance).
+#[tauri::command]
+async fn native_engine_register_tone_texture(req: tauri::ipc::Request<'_>) -> Result<(), String> {
+    let headers = req.headers();
+    let header = |name: &str| -> Option<String> {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string())
+    };
+    let id = header("x-id")
+        .filter(|s| s.starts_with("user:"))
+        .ok_or_else(|| "Missing or invalid x-id header".to_string())?;
+    let name = header("x-name")
+        .map(|s| percent_decode_header(&s))
+        .unwrap_or_default();
+    let width = header("x-width").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    let height = header("x-height").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    let seamless = header("x-seamless").as_deref() == Some("1");
+    let flatten = header("x-flatten").as_deref() == Some("1");
+    let is_png = header("x-format").as_deref() == Some("png");
+    let data = match req.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => bytes.clone(),
+        _ => return Err("Expected raw binary body for tone texture".to_string()),
+    };
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        use ink_engine::compositor::tone_maps;
+        if tone_maps::user_tone_texture(&id).is_none() {
+            let (w, h, gray) = if is_png {
+                let (w, h, rgba) = ink_engine::io::decode_png_rgba8(&data)?;
+                let gray = rgba
+                    .chunks_exact(4)
+                    .map(|p| {
+                        let l = 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
+                        // Transparent pixels read as paper white.
+                        let a = p[3] as f32 / 255.0;
+                        (l * a + 255.0 * (1.0 - a)).round().clamp(0.0, 255.0) as u8
+                    })
+                    .collect();
+                (w, h, gray)
+            } else {
+                (width, height, data)
+            };
+            tone_maps::register_user_tone_texture(&id, &name, w, h, gray, seamless, flatten)?;
+        }
+        // Pre-build the equalized threshold map off the render thread.
+        let _ = tone_maps::tone_map(&id);
+        native_engine::sync_active_document();
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Tone texture worker failed: {e}"))?
+}
+
+fn percent_decode_header(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Some(v) = std::str::from_utf8(&bytes[i + 1..i + 3])
+                .ok()
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+            {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Lists user tone textures currently known to the engine (e.g. restored from an opened `.ink`).
+#[tauri::command]
+fn native_engine_has_tone_texture(id: String) -> bool {
+    ink_engine::compositor::tone_maps::user_tone_texture(&id).is_some()
+}
+
+/// Renders a screentone preview swatch on the CPU reference path (bit-identical to the GPU
+/// threshold logic). Returns packed `[width u32 LE, height u32 LE, RGBA8...]` (black ink,
+/// transparent paper).
+#[tauri::command]
+async fn native_engine_render_tone_swatch(
+    request: ink_engine::compositor::tone_maps::ToneSwatchRequest,
+) -> Result<tauri::ipc::Response, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let w = request.width.clamp(1, 1024);
+        let h = request.height.clamp(1, 1024);
+        let rgba = ink_engine::compositor::tone_maps::render_tone_swatch_rgba8(&request);
+        let mut out = Vec::with_capacity(8 + rgba.len());
+        out.extend_from_slice(&w.to_le_bytes());
+        out.extend_from_slice(&h.to_le_bytes());
+        out.extend_from_slice(&rgba);
+        tauri::ipc::Response::new(out)
+    })
+    .await
+    .map_err(|e| format!("Tone swatch worker failed: {e}"))
+}
+
 #[tauri::command]
 fn native_engine_set_policy(policy: ink_engine::InteractionPolicy) {
     native_engine::set_policy(policy);
@@ -2619,6 +2722,9 @@ pub fn run() {
             native_set_stabilizer_mode,
             native_set_cursor_pro_options,
             native_engine_upload_brush_texture,
+            native_engine_register_tone_texture,
+            native_engine_has_tone_texture,
+            native_engine_render_tone_swatch,
             native_engine_set_policy,
             native_engine_set_collab_points_enabled,
             native_engine_clear_canvas,
@@ -2717,6 +2823,7 @@ pub fn run() {
             native_tools::native_collab_remote_peer_dispose,
             native_tools::native_collab_encode_tiles,
             native_tools::native_collab_apply_tile_delta,
+            native_tools::native_collab_apply_tile_deltas,
             native_tools::native_collab_encode_mask,
             native_tools::native_collab_apply_mask,
             native_tools::native_collab_checksum,

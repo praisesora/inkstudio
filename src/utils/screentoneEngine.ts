@@ -1,6 +1,11 @@
-import { DirtyRect } from '../types/editor';
+import { DirtyRect, ToneDotShape } from '../types/editor';
 
-export type HalftoneDotShape = 'circle' | 'euclidean' | 'line' | 'diamond';
+/**
+ * All screentone dot shapes. This TS renderer implements the four analytic shapes
+ * (circle / euclidean / line / diamond); the rest render natively in `ink-engine`
+ * (threshold maps) and fall back to circle here.
+ */
+export type HalftoneDotShape = ToneDotShape;
 
 export interface ScreentoneOptions {
   /**

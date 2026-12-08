@@ -1297,12 +1297,21 @@ impl GpuBrushEngine {
     /// pipelines so `GpuRenderer::spawn_background_prewarm` can run it sequentially on a dedicated
     /// low-priority 8 MB-stack thread without starving global Rayon file I/O threads or risking
     /// 2 MB-stack overflows / concurrent FXC+AMD driver PSO compilation crashes.
+    ///
+    /// Returns `(first_stroke, rest)`: `first_stroke` compiles only what EVERY plain brush stroke
+    /// needs (dab stamping, pen-up commit, default paper) so the prewarm thread can run it right
+    /// after the live-stroke compositor pipelines and before the slow, rarely needed ones (on WARP
+    /// software rendering the full set takes ~40 s, and a stroke that arrives first would
+    /// otherwise compile these on the render thread and freeze).
     pub(crate) fn build_prewarm_task(
         &self,
         device: wgpu::Device,
         queue: wgpu::Queue,
         should_continue: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
-    ) -> Box<dyn FnOnce() + Send + 'static> {
+    ) -> (
+        Box<dyn FnOnce() + Send + 'static>,
+        Box<dyn FnOnce() + Send + 'static>,
+    ) {
         let dab_cell = Arc::clone(&self.dab_pipelines);
         let dab_bgl = self.dab_bgl.clone();
         let dab_compute_cell = Arc::clone(&self.dab_compute_pipeline);
@@ -1319,28 +1328,78 @@ impl GpuBrushEngine {
             .natural_paint
             .build_prewarm_task(device.clone(), Arc::clone(&should_continue));
 
-        Box::new(move || {
-            // Compile interactive brush dab + commit pipelines sequentially on the 8 MB prewarm thread
-            let steps: [(&'static str, Box<dyn FnOnce()>); 7] = [
-                (
-                    "dab_pipelines",
-                    Box::new({
-                        let device = device.clone();
-                        move || {
-                            let _ = dab_cell.get_or_init(|| Self::compile_dab_pipelines(&device, &dab_bgl));
-                        }
-                    }),
-                ),
-                (
-                    "commit_pipeline",
-                    Box::new({
-                        let device = device.clone();
-                        move || {
-                            let _ = commit_cell
-                                .get_or_init(|| Self::compile_commit_pipeline(&device, &commit_bgl));
-                        }
-                    }),
-                ),
+        // Runs labeled steps in order; returns `false` (stop all further brush prewarm, as before
+        // the split) on shutdown/device loss or when a step panics.
+        fn run_prewarm_steps(
+            steps: Vec<(&'static str, Box<dyn FnOnce()>)>,
+            should_continue: &(dyn Fn() -> bool + Send + Sync),
+        ) -> bool {
+            for (label, step) in steps {
+                if !should_continue() {
+                    return false;
+                }
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(step)).is_err() {
+                    eprintln!("[ink-engine] Brush shader prewarm '{label}' panicked (skipping)");
+                    return false;
+                }
+            }
+            true
+        }
+        let first_stroke_ok = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let first_stroke: Box<dyn FnOnce() + Send + 'static> = Box::new({
+            let device = device.clone();
+            let should_continue = Arc::clone(&should_continue);
+            let first_stroke_ok = Arc::clone(&first_stroke_ok);
+            move || {
+                // Interactive dab stamping + pen-up commit + default paper: needed by every stroke.
+                let steps: Vec<(&'static str, Box<dyn FnOnce()>)> = vec![
+                    (
+                        "dab_pipelines",
+                        Box::new({
+                            let device = device.clone();
+                            move || {
+                                let _ = dab_cell
+                                    .get_or_init(|| Self::compile_dab_pipelines(&device, &dab_bgl));
+                            }
+                        }),
+                    ),
+                    (
+                        "commit_pipeline",
+                        Box::new({
+                            let device = device.clone();
+                            move || {
+                                let _ = commit_cell.get_or_init(|| {
+                                    Self::compile_commit_pipeline(&device, &commit_bgl)
+                                });
+                            }
+                        }),
+                    ),
+                    (
+                        "default_paper",
+                        Box::new({
+                            let device = device.clone();
+                            move || {
+                                let _ = TipTextureCache::ensure_default_paper_in_slot(
+                                    &default_paper_cell,
+                                    &device,
+                                    &queue,
+                                );
+                            }
+                        }),
+                    ),
+                ];
+                if run_prewarm_steps(steps, should_continue.as_ref()) {
+                    first_stroke_ok.store(true, std::sync::atomic::Ordering::Release);
+                }
+            }
+        });
+
+        let rest: Box<dyn FnOnce() + Send + 'static> = Box::new(move || {
+            if !first_stroke_ok.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            let steps: Vec<(&'static str, Box<dyn FnOnce()>)> = vec![
                 (
                     "post_pipeline",
                     Box::new({
@@ -1348,19 +1407,6 @@ impl GpuBrushEngine {
                         move || {
                             let _ = post_cell
                                 .get_or_init(|| Self::compile_post_pipeline(&device, &post_bgl));
-                        }
-                    }),
-                ),
-                (
-                    "default_paper",
-                    Box::new({
-                        let device = device.clone();
-                        move || {
-                            let _ = TipTextureCache::ensure_default_paper_in_slot(
-                                &default_paper_cell,
-                                &device,
-                                &queue,
-                            );
                         }
                     }),
                 ),
@@ -1397,21 +1443,17 @@ impl GpuBrushEngine {
                     }),
                 ),
             ];
-            for (label, step) in steps {
-                if !should_continue() {
-                    return;
-                }
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(step)).is_err() {
-                    eprintln!("[ink-engine] Brush shader prewarm '{label}' panicked (skipping)");
-                    return;
-                }
+            if !run_prewarm_steps(steps, should_continue.as_ref()) {
+                return;
             }
             if should_continue() {
                 if let Some(np) = np_task {
                     np();
                 }
             }
-        })
+        });
+
+        (first_stroke, rest)
     }
 
     #[inline]

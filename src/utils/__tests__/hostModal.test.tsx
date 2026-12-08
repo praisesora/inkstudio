@@ -263,7 +263,7 @@ describe('HostModal WebRTC P2P default & hierarchy', () => {
       'Fast direct INK-XXXX code for PC & Android tablets · No setup'
     );
     expect(tunnelBtn!.textContent).toContain('Web Link (Cloudflare Tunnel)');
-    expect(tunnelBtn!.textContent).toContain('Browser guests & up to 16 peers');
+    expect(tunnelBtn!.textContent).toContain('Auto-opens app & up to 16 peers');
     expect(lanBtn!.textContent).toContain('Local Network (LAN)');
     expect(lanBtn!.textContent).toContain('Same Wi-Fi network');
 

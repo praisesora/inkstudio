@@ -581,6 +581,41 @@ fn test_wave2b_device_lost_recovery_reuploads_custom_tip_and_emits_event() {
     handle.shutdown();
 }
 
+/// wgpu-core `unwrap()`s internal HAL errors (e.g. `PendingWrites::activate` on a removed D3D12
+/// device), so a WARP/driver device removal can arrive as a panic. The engine must rebuild the
+/// device and keep running instead of letting the render thread die (permanent black canvas).
+#[test]
+fn test_wave2b_render_loop_panic_recovers_instead_of_killing_engine() {
+    let _guard = crate::lock_dx12_test();
+    let Some((handle, _producers)) = spawn_test_engine(256, 256) else {
+        return;
+    };
+    for _ in handle.events().try_iter() {}
+
+    handle.simulate_render_loop_panic_for_test();
+
+    let mut saw_recovered = false;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline && !saw_recovered {
+        saw_recovered = handle
+            .events()
+            .try_iter()
+            .any(|ev| matches!(ev, EngineEvent::DeviceRecovered));
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(saw_recovered, "Render-loop panic must trigger device recovery");
+    assert!(handle.is_running(), "Engine thread must survive a render-loop panic");
+    let diag = handle.diagnostics();
+    assert!(diag.device_lost_recoveries >= 1);
+    assert!(
+        diag.last_device_lost_reason.contains("simulated wgpu-core panic"),
+        "Recovery reason must record the panic, got '{}'",
+        diag.last_device_lost_reason
+    );
+
+    handle.shutdown();
+}
+
 #[test]
 fn test_wave2b_reliable_events_never_drop_under_telemetry_flood() {
     let _guard = crate::lock_dx12_test();

@@ -1566,6 +1566,15 @@ mod win_host {
                                 }
                                 recv(event_rx) -> msg => {
                                     let Ok(evt) = msg else {
+                                        if !SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+                                            let diag = get_diagnostics();
+                                            log_engine_line(&format!(
+                                                "DX12 render thread stopped unexpectedly (frames={}, recoveries={}, last_device_lost_reason='{}')",
+                                                diag.total_frames_rendered,
+                                                diag.device_lost_recoveries,
+                                                diag.last_device_lost_reason
+                                            ));
+                                        }
                                         break;
                                     };
                                     match evt {
@@ -1670,7 +1679,11 @@ mod win_host {
                                             let _ = app_handle.emit(EVENT_VIEWPORT_INVALIDATED, ());
                                         }
                                         EngineEvent::DeviceRecovered => {
-                                            log_engine_line("DX12 device recovered after swapchain/device reset");
+                                            let reason = get_diagnostics().last_device_lost_reason;
+                                            log_engine_line(&format!(
+                                                "DX12 device recovered after swapchain/device reset (reason: {})",
+                                                if reason.is_empty() { "unknown" } else { reason.as_str() }
+                                            ));
                                             let _ = app_handle.emit(EVENT_DEVICE_RECOVERED, ());
                                         }
                                     }

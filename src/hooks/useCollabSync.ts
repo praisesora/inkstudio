@@ -62,10 +62,7 @@ import {
   NativeVectorStrokePath,
   clearNativeLayer,
   nativeCollabRemotePeerDispose,
-  nativeCollabRemoteStrokeChunk,
   nativeCollabRemoteStrokeDispose,
-  nativeCollabRemoteStrokeFinish,
-  nativeCollabRemoteStrokeStart,
   nativeRasterizeVectorLayer,
   setNativeCollabPointsEnabled,
 } from '../utils/nativeEngineBridge';
@@ -566,65 +563,25 @@ export function useCollabSync({
     [clearFollowRaf, clearPendingBrushTimers, disposePeerStrokeSessions]
   );
 
-  const handleRemoteStrokeStart = useCallback(
-    (msg: StrokeStartMessage) => {
-      const peerKey = String(msg.peerId);
-      disposePeerStrokeSessions(msg.peerId);
-      activeRemoteStrokesRef.current.set(msg.strokeId, {
-        peerId: msg.peerId,
-        layerId: msg.layerId,
-      });
+  // Raster strokes are synced authoritatively as pixel tiles (CODE_TILE_DELTA), sent right after
+  // the author's native engine commits the stroke. We deliberately do NOT rasterize a crude
+  // round-dab "ghost" preview from the stroke's points any more: it never matched the real brush
+  // (texture, opacity, blend, eraser drew white), flashed for a frame or two before the real tiles
+  // landed, and could get stuck on screen when its tile accounting went wrong.
+  const handleRemoteStrokeStart = useCallback((msg: StrokeStartMessage) => {
+    activeRemoteStrokesRef.current.set(msg.strokeId, {
+      peerId: msg.peerId,
+      layerId: msg.layerId,
+    });
+  }, []);
 
-      const bs = msg.brushSettings;
-      void nativeCollabRemoteStrokeStart({
-        peerId: peerKey,
-        strokeId: msg.strokeId,
-        layerId: msg.layerId,
-        color: bs?.color || '#000000',
-        size: Math.max(0.5, bs?.size ?? 10),
-        opacity: Math.max(0.01, Math.min(1, bs?.opacity ?? 1)),
-        hardness: Math.max(0, Math.min(1, bs?.hardness ?? 0.9)),
-        isEraser: msg.tool === 'eraser' || Boolean(bs?.isTransparentInk),
-        usePressureSize: bs?.usePressure !== false,
-      });
-      if (msg.startPoint) {
-        void nativeCollabRemoteStrokeChunk(peerKey, msg.strokeId, [
-          {
-            x: msg.startPoint.x,
-            y: msg.startPoint.y,
-            pressure: msg.startPoint.pressure ?? 0.5,
-          },
-        ]);
-      }
-    },
-    [disposePeerStrokeSessions]
-  );
-
-  const handleRemoteStrokeChunk = useCallback((msg: StrokeChunkMessage) => {
-    if (!msg.points || msg.points.length === 0) return;
-    void nativeCollabRemoteStrokeChunk(
-      String(msg.peerId),
-      msg.strokeId,
-      msg.points.map((p) => ({
-        x: p.x,
-        y: p.y,
-        pressure: p.pressure ?? 0.5,
-      }))
-    );
+  const handleRemoteStrokeChunk = useCallback((_msg: StrokeChunkMessage) => {
+    // Points are informational only (see handleRemoteStrokeStart).
   }, []);
 
   const handleRemoteStrokeFinish = useCallback(
     (msg: StrokeFinishMessage) => {
       const peerKey = String(msg.peerId);
-      if (msg.endPoint) {
-        void nativeCollabRemoteStrokeChunk(peerKey, msg.strokeId, [
-          {
-            x: msg.endPoint.x,
-            y: msg.endPoint.y,
-            pressure: msg.endPoint.pressure ?? 0.5,
-          },
-        ]);
-      }
 
       // Vector strokes commit via native Rust vector rasterizer; raster strokes commit via CODE_TILE_DELTA
       if (msg.vectorStroke) {
@@ -693,12 +650,7 @@ export function useCollabSync({
         return;
       }
 
-      const expectedTiles =
-        typeof msg.expectedTileCount === 'number' && msg.expectedTileCount >= 0
-          ? msg.expectedTileCount
-          : 1;
       activeRemoteStrokesRef.current.delete(msg.strokeId);
-      void nativeCollabRemoteStrokeFinish(peerKey, msg.strokeId, expectedTiles);
     },
     [pushHistoryStepRef, updateLayerThumbnail]
   );

@@ -54,6 +54,7 @@ import {
   isBackgroundLayerId,
   useLayerManager,
 } from './hooks/useLayerManager';
+import { useToneTextureAutoRegistration } from './services/toneTextureLibrary';
 import {
   computeMoveLayerStep,
   getAdjacentVisibleLayerId,
@@ -195,6 +196,7 @@ export function App() {
     activeSessionId: activeDocumentId,
     pushHistoryStepRef,
   });
+  useToneTextureAutoRegistration(layerMgr.layers);
 
   const activeDoc = documents.find((d) => d.id === activeDocumentId);
   const activeAnimationTimeline =
@@ -2594,6 +2596,7 @@ export function App() {
       setToneFrequency={layerMgr.setToneFrequency}
       setToneAngle={layerMgr.setToneAngle}
       setToneDotShape={layerMgr.setToneDotShape}
+      setToneSettings={layerMgr.setToneSettings}
       setToneDensity={layerMgr.setToneDensity}
       setToneDensityType={layerMgr.setToneDensityType}
       toggleLayerColor={handleGuardedToggleLayerColor}

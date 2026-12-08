@@ -92,6 +92,10 @@ struct InkProjectManifest {
     timelapse: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     canvas_texture: Option<CanvasTextureConfig>,
+    /// User-imported screentone textures referenced by layers (	one_textures/<key>.bin,
+    /// raw 8-bit gray), so documents render identically on other machines.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tone_textures: Vec<ToneTextureManifestEntry>,
     #[serde(default)]
     work_time_ms: u64,
     #[serde(default)]
@@ -99,6 +103,19 @@ struct InkProjectManifest {
     #[serde(default)]
     saved_at: u64,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ToneTextureManifestEntry {
+    id: String,
+    #[serde(default)]
+    name: String,
+    width: u32,
+    height: u32,
+    path: String,
+}
+
+const MAX_TONE_TEXTURE_BYTES: usize = 2048 * 2048;
 
 /// Result of direct Rust `.ink` serialization.
 #[derive(Debug, Clone)]
@@ -523,6 +540,35 @@ fn write_ink_to_writer<W: Write>(
 
     let tile_count = tile_work.len();
 
+    // Embed user-imported screentone textures referenced by any layer.
+    let mut tone_texture_entries: Vec<ToneTextureManifestEntry> = Vec::new();
+    let mut tone_texture_blobs: Vec<(String, Arc<crate::compositor::tone_maps::ToneTextureSource>)> =
+        Vec::new();
+    {
+        let mut seen: HashSet<String> = HashSet::new();
+        for layer in &doc.layers {
+            let Some(id) = layer.meta.tone_texture_id.as_deref() else {
+                continue;
+            };
+            if !id.starts_with("user:") || !seen.insert(id.to_string()) {
+                continue;
+            }
+            let Some(src) = crate::compositor::tone_maps::user_tone_texture(id) else {
+                continue;
+            };
+            let key = to_safe_zip_key(id, &mut used_keys);
+            let path = format!("tone_textures/{key}.bin");
+            tone_texture_entries.push(ToneTextureManifestEntry {
+                id: id.to_string(),
+                name: src.name.clone(),
+                width: src.width,
+                height: src.height,
+                path: path.clone(),
+            });
+            tone_texture_blobs.push((path, src));
+        }
+    }
+
     // Generate preview.png directly in Rust from live tiles
     let preview = doc
         .render_flattened_png(PREVIEW_MAX_DIM, true, scratch)
@@ -580,6 +626,10 @@ fn write_ink_to_writer<W: Write>(
         }
     }
 
+    for (path, src) in &tone_texture_blobs {
+        zip.write_entry(prepare_zip_entry(path.clone(), &src.gray, Some(level))?)?;
+    }
+
     // 3. Stream compact manifest.json (no base64 thumbnail bloat)
     let manifest = InkProjectManifest {
         format: "ink-v2".to_string(),
@@ -598,6 +648,7 @@ fn write_ink_to_writer<W: Write>(
         animation_timeline: doc.animation_timeline.clone(),
         timelapse: doc.timelapse.clone(),
         canvas_texture: doc.canvas_texture.clone(),
+        tone_textures: tone_texture_entries,
         work_time_ms: doc.work_time_ms,
         preview: preview_manifest,
         saved_at: unix_now_ms(),
@@ -770,6 +821,30 @@ pub fn parse_ink_document(
     let height = manifest.dimensions.height;
     if width == 0 || height == 0 || width > MAX_DOCUMENT_DIM || height > MAX_DOCUMENT_DIM {
         return Err(format!("Invalid .ink dimensions: {width}x{height}"));
+    }
+
+    // Restore embedded user screentone textures before any layer renders.
+    for tex in &manifest.tone_textures {
+        let expected = tex.width as usize * tex.height as usize;
+        if !tex.id.starts_with("user:") || expected == 0 || expected > MAX_TONE_TEXTURE_BYTES {
+            continue;
+        }
+        let Some(entry) = entries.iter().find(|e| e.name == tex.path) else {
+            continue;
+        };
+        if let Ok(gray) = inflate_zip_entry(entry, MAX_TONE_TEXTURE_BYTES) {
+            if gray.len() == expected {
+                crate::compositor::tone_maps::insert_user_tone_texture(
+                    &tex.id,
+                    crate::compositor::tone_maps::ToneTextureSource {
+                        name: tex.name.clone(),
+                        width: tex.width,
+                        height: tex.height,
+                        gray,
+                    },
+                );
+            }
+        }
     }
 
     // Build reverse safeKey -> layerId mapping

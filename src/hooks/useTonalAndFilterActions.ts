@@ -33,6 +33,7 @@ import {
   nativeLayerHistogram,
 } from '../utils/nativeEngineBridge';
 import { HalftoneDotShape } from '../utils/screentoneEngine';
+import type { ToneLayerSettings } from '../types/editor';
 import { SimpleToneSettings } from '../components/SimpleToneModal';
 import { useUiStore, uiStoreActions } from '../stores';
 import { t, tc } from '../i18n';
@@ -90,7 +91,8 @@ export interface UseTonalAndFilterActionsParams {
     frequency: number,
     angle: number,
     dotShape: HalftoneDotShape,
-    densityType: 'specified' | 'image'
+    densityType: 'specified' | 'image',
+    extras?: ToneLayerSettings
   ) => { id: string; tileDeltas: TileDelta[]; layerTreeDelta?: LayerTreeDelta };
   applyExpressionColorOfPreview: (
     layerId: string
@@ -427,7 +429,8 @@ export function useTonalAndFilterActions({
         settings.frequency,
         settings.angle,
         settings.dotShape,
-        settings.densityType
+        settings.densityType,
+        settings.extras
       );
       if (tileDeltas.length > 0 || layerTreeDelta) {
         pushHistoryStepRef.current?.(

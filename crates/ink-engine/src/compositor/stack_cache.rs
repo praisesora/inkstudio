@@ -501,6 +501,7 @@ pub(crate) fn hash_layer_node(
         h.write_f32(m.tone_density.unwrap_or(40.0));
         m.tone_density_type.map(|d| d as u8).unwrap_or(1).hash(h);
         h.write_bool(m.is_tone_layer.unwrap_or(false));
+        super::tone_maps::hash_tone_extras(m, h);
     }
 
     // Layer color tint
@@ -613,6 +614,7 @@ fn hash_onion_skins(
                     m.tone_dot_shape.map(|s| s as u8).unwrap_or(0).hash(h);
                     m.tone_density_type.map(|d| d as u8).unwrap_or(0).hash(h);
                     h.write_bool(m.is_tone_layer.unwrap_or(false));
+                    super::tone_maps::hash_tone_extras(m, h);
                 }
             }
         }

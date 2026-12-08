@@ -576,6 +576,10 @@ struct LiveStrokeMergeUniforms {{
     layer_sub_color: vec4<f32>,
     // brush_params = [bg_r, bg_g, bg_b, brush_opacity]
     brush_params: vec4<f32>,
+    // tone_ext = [offset_x, offset_y, texel_px, texture_mix]
+    tone_ext: vec4<f32>,
+    // tone_ext_flags = [map_mode, invert_texture, reflect_opacity, _]
+    tone_ext_flags: vec4<u32>,
 }};
 
 @group(0) @binding(0) var<uniform> u: LiveStrokeMergeUniforms;
@@ -584,6 +588,8 @@ struct LiveStrokeMergeUniforms {{
 @group(0) @binding(3) var doc_mask_tex: texture_2d<f32>;
 @group(0) @binding(4) var linear_sampler: sampler;
 @group(0) @binding(5) var sel_vp_mask_tex: texture_2d<f32>;
+@group(0) @binding(6) var tone_cell_map: texture_2d<f32>;
+@group(0) @binding(7) var tone_tex_map: texture_2d<f32>;
 
 struct VsOut {{
     @builtin(position) pos: vec4<f32>,
@@ -797,7 +803,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
     }}
 
     if (u.tone_flags.x != 0u) {{
-        final_color.a *= mask_a * u.layer_opacity;
+        let reflect_opacity = u.tone_ext_flags.z != 0u;
+        if (reflect_opacity) {{
+            final_color.a *= mask_a * u.layer_opacity;
+        }} else {{
+            final_color.a *= mask_a;
+        }}
         final_color = evaluate_screentone(
             final_color,
             in.doc_coord,
@@ -810,7 +821,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
             u.tone_params.w,
             u.tone_flags.z,
             u.zoom,
+            u.tone_ext,
+            u.tone_ext_flags,
+            tone_cell_map,
+            tone_tex_map,
         );
+        if (!reflect_opacity) {{
+            final_color.a *= u.layer_opacity;
+        }}
         if (u.expr_flags.w != 0u) {{
             let lum = dot(final_color.rgb, vec3<f32>(0.299, 0.587, 0.114));
             final_color = vec4<f32>(mix(u.layer_color_and_mono.rgb, u.layer_sub_color.rgb, lum), final_color.a);

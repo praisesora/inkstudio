@@ -20,6 +20,7 @@ import {
 import { PerspectiveRuler, StraightRuler, VanishingPoint } from '../types/perspective';
 import { AnchorPosition, ResizeCanvasOptions } from '../types/settings';
 import { normalizeLayerColorLabel } from './layerOrganization';
+import { isToneDotShape } from './toneCatalog';
 
 export const MAX_SYNC_LAYERS = 512;
 export const MAX_SYNC_VECTOR_STROKES = 20000;
@@ -39,7 +40,6 @@ const ALLOWED_LAYER_TYPES = new Set<LayerType>([
 
 const ALLOWED_BLEND_MODES = new Set<BlendMode>(ALL_BLEND_MODES);
 
-const ALLOWED_DOT_SHAPES = new Set(['circle', 'euclidean', 'line', 'diamond']);
 const ALLOWED_EXPRESSION_COLORS = new Set<ExpressionColor>(['color', 'gray', 'monochrome']);
 const ALLOWED_ANCHORS = new Set<AnchorPosition>([
   'top-left',
@@ -65,6 +65,15 @@ const CLEARABLE_FIELDS_SET = new Set<LayerClearableField>([
   'toneDotShape',
   'toneDensity',
   'toneDensityType',
+  'toneNoiseSize',
+  'toneNoiseFactor',
+  'toneOffsetX',
+  'toneOffsetY',
+  'toneTextureId',
+  'toneTextureScale',
+  'toneTextureMix',
+  'toneTextureInvert',
+  'toneReflectOpacity',
   'layerColorEnabled',
   'layerColor',
   'layerSubColor',
@@ -107,6 +116,15 @@ const SYNCED_LAYER_KEYS: ReadonlyArray<keyof WireLayerItem> = [
   'toneDotShape',
   'toneDensity',
   'toneDensityType',
+  'toneNoiseSize',
+  'toneNoiseFactor',
+  'toneOffsetX',
+  'toneOffsetY',
+  'toneTextureId',
+  'toneTextureScale',
+  'toneTextureMix',
+  'toneTextureInvert',
+  'toneReflectOpacity',
   'layerColorEnabled',
   'layerColor',
   'layerSubColor',
@@ -294,8 +312,8 @@ export function sanitizeWireLayerPatch(raw: unknown): Partial<WireLayerItem> {
   if (typeof src.toneAngle === 'number' && Number.isFinite(src.toneAngle)) {
     out.toneAngle = Math.round(clampFinite(src.toneAngle, 0, 90, 45));
   }
-  if (typeof src.toneDotShape === 'string' && ALLOWED_DOT_SHAPES.has(src.toneDotShape)) {
-    out.toneDotShape = src.toneDotShape as WireLayerItem['toneDotShape'];
+  if (isToneDotShape(src.toneDotShape)) {
+    out.toneDotShape = src.toneDotShape;
   }
   if (typeof src.toneDensity === 'number' && Number.isFinite(src.toneDensity)) {
     out.toneDensity = Math.round(clampFinite(src.toneDensity, 1, 100, 40));
@@ -303,6 +321,29 @@ export function sanitizeWireLayerPatch(raw: unknown): Partial<WireLayerItem> {
   if (src.toneDensityType === 'specified' || src.toneDensityType === 'image') {
     out.toneDensityType = src.toneDensityType;
   }
+  if (typeof src.toneNoiseSize === 'number' && Number.isFinite(src.toneNoiseSize)) {
+    out.toneNoiseSize = clampFinite(src.toneNoiseSize, 0.5, 32, 2);
+  }
+  if (typeof src.toneNoiseFactor === 'number' && Number.isFinite(src.toneNoiseFactor)) {
+    out.toneNoiseFactor = Math.round(clampFinite(src.toneNoiseFactor, 0, 100, 30));
+  }
+  if (typeof src.toneOffsetX === 'number' && Number.isFinite(src.toneOffsetX)) {
+    out.toneOffsetX = Math.round(clampFinite(src.toneOffsetX, -100000, 100000, 0));
+  }
+  if (typeof src.toneOffsetY === 'number' && Number.isFinite(src.toneOffsetY)) {
+    out.toneOffsetY = Math.round(clampFinite(src.toneOffsetY, -100000, 100000, 0));
+  }
+  if (typeof src.toneTextureId === 'string' && /^(paper|tone|user):[a-z0-9-]{1,64}$/i.test(src.toneTextureId)) {
+    out.toneTextureId = src.toneTextureId;
+  }
+  if (typeof src.toneTextureScale === 'number' && Number.isFinite(src.toneTextureScale)) {
+    out.toneTextureScale = Math.round(clampFinite(src.toneTextureScale, 10, 800, 100));
+  }
+  if (typeof src.toneTextureMix === 'number' && Number.isFinite(src.toneTextureMix)) {
+    out.toneTextureMix = Math.round(clampFinite(src.toneTextureMix, 0, 100, 0));
+  }
+  if (typeof src.toneTextureInvert === 'boolean') out.toneTextureInvert = src.toneTextureInvert;
+  if (typeof src.toneReflectOpacity === 'boolean') out.toneReflectOpacity = src.toneReflectOpacity;
 
   // Layer Color Tint
   if (typeof src.layerColorEnabled === 'boolean') out.layerColorEnabled = src.layerColorEnabled;

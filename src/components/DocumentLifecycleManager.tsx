@@ -123,6 +123,15 @@ function hasMeaningfulLayerEdit(prev: LayerItem[], next: LayerItem[]): boolean {
       a.toneDotShape !== b.toneDotShape ||
       a.toneDensity !== b.toneDensity ||
       a.toneDensityType !== b.toneDensityType ||
+      a.toneNoiseSize !== b.toneNoiseSize ||
+      a.toneNoiseFactor !== b.toneNoiseFactor ||
+      a.toneOffsetX !== b.toneOffsetX ||
+      a.toneOffsetY !== b.toneOffsetY ||
+      a.toneTextureId !== b.toneTextureId ||
+      a.toneTextureScale !== b.toneTextureScale ||
+      a.toneTextureMix !== b.toneTextureMix ||
+      a.toneTextureInvert !== b.toneTextureInvert ||
+      a.toneReflectOpacity !== b.toneReflectOpacity ||
       a.layerColorEnabled !== b.layerColorEnabled ||
       a.layerColor !== b.layerColor ||
       a.expressionColor !== b.expressionColor ||

@@ -126,6 +126,8 @@ export const CanvasArtboardOverlays: React.FC<CanvasArtboardOverlaysProps> = ({
         navigation={canvasProps.navigation}
         liveFlipX={liveFlipX}
         liveFlipY={liveFlipY}
+        liveZoom={liveZoom}
+        liveRotation={liveRotation}
       />
 
       {/* Canvas Radar Pings */}

@@ -9,6 +9,9 @@ import {
 } from '../../types/editor';
 import { LayerInsertTarget, sanitizeImportedLayerName } from '../../utils/fileDropImport';
 import { HalftoneDotShape } from '../../utils/screentoneEngine';
+import type { ToneLayerSettings } from '../../types/editor';
+import { sanitizeTonePatch } from '../../utils/toneCatalog';
+import { ensureToneTextureRegistered } from '../../services/toneTextureLibrary';
 import {
   addNativeLayer,
   duplicateNativeLayer,
@@ -194,7 +197,8 @@ export function useLayerClipboard(ctx: LayerManagerContext) {
       frequency: number = defaultToneFrequencyRef.current ?? 60,
       angle: number = 45,
       dotShape: HalftoneDotShape = 'circle',
-      densityType: 'specified' | 'image' = 'specified'
+      densityType: 'specified' | 'image' = 'specified',
+      extras?: ToneLayerSettings
     ): { id: string; tileDeltas: TileDelta[]; layerTreeDelta: LayerTreeDelta } => {
       const beforeLayers = layersRef.current;
       const beforeActiveLayerId = activeLayerIdRef.current;
@@ -233,6 +237,7 @@ export function useLayerClipboard(ctx: LayerManagerContext) {
         1,
         '',
         {
+          ...(extras ? sanitizeTonePatch(extras) : {}),
           isToneLayer: densityType === 'specified',
           toneEnabled: true,
           toneFrequency: resolvedFreq,
@@ -246,7 +251,8 @@ export function useLayerClipboard(ctx: LayerManagerContext) {
 
       const docId = activeSessionIdRef.current;
       if (docId) {
-        void addNativeLayer(docId, newLayer, insertIdx, true)
+        void ensureToneTextureRegistered(newLayer.toneTextureId)
+          .then(() => addNativeLayer(docId, newLayer, insertIdx, true))
           .then(() => nativeSelectionFillColor({ color: hex, layerId: newId, docId }))
           .then(() => requestNativeThumbnails(docId, [newId]));
       }

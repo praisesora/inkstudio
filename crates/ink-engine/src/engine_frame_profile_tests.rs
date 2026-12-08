@@ -102,6 +102,12 @@ fn spawn_engine() -> Option<(EngineHandle, InputProducers)> {
         EngineConfig {
             doc_width: DOC_W,
             doc_height: DOC_H,
+            // `INK_PROF_WARP=1` profiles the CPU-only WARP adapter that very low-end PCs without
+            // a working DX12 GPU driver fall back to.
+            gpu_preferences: crate::types::GpuInitPreferences {
+                force_software_adapter: std::env::var("INK_PROF_WARP").is_ok(),
+                ..Default::default()
+            },
             ..Default::default()
         },
     )
@@ -150,7 +156,10 @@ fn sample(t_ms: f64, x: f32, y: f32, pressure: f32, phase: u8) -> NativeInputSam
 
 /// Plays one 2 s stroke at 240 Hz (delivered in 2-sample packets every ~8.3 ms, like WinTab).
 fn play_stroke(handle: &EngineHandle, producers: &mut InputProducers) -> bool {
-    const SAMPLES: usize = 480;
+    // `INK_PROF_SAMPLES=4800` plays a 20 s stroke to check per-frame cost stays flat over long strokes.
+    let samples_env = env_u32("INK_PROF_SAMPLES", 480).max(4) as usize;
+    #[allow(non_snake_case)]
+    let SAMPLES: usize = samples_env;
     let start = Instant::now();
     let t0 = clock::now_ms();
     let pos = |i: usize| {
@@ -294,8 +303,25 @@ fn engine_frame_profile_live_strokes() {
             handle.send_command(EngineCommand::SetFullBrushConfig(Box::new(brush.clone())));
             std::thread::sleep(Duration::from_millis(50));
             // Warm-up stroke (pipelines, pools), then the measured stroke.
-            let _ = play_stroke(&handle, &mut producers);
-            std::thread::sleep(Duration::from_millis(150));
+            handle.reset_perf_stages();
+            let warm_ok = play_stroke(&handle, &mut producers);
+            std::thread::sleep(Duration::from_millis(50));
+            if std::env::var("INK_PROF_SHOW_WARMUP").is_ok() {
+                let label = format!("{name} (warm-up{})", if warm_ok { "" } else { ", no commit" });
+                let d = handle.diagnostics();
+                report(&label, &handle.perf_stages(), d.input_to_present_ms);
+                println!(
+                    "[frame-profile]   tiles resident={}/{} vram={:.0}/{:.0} MB cache hits={} rebuilds={} pool={:?}",
+                    d.gpu_tiles_resident,
+                    d.gpu_tiles_capacity,
+                    d.gpu_vram_used_bytes as f64 / 1048576.0,
+                    d.gpu_vram_budget_bytes as f64 / 1048576.0,
+                    d.stack_cache_hits,
+                    d.stack_cache_rebuilds,
+                    handle.gpu_pool_stats()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(100));
             handle.reset_perf_stages();
             let ok = play_stroke(&handle, &mut producers);
             std::thread::sleep(Duration::from_millis(50));

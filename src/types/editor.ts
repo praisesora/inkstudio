@@ -1312,6 +1312,53 @@ export interface LayerStyles {
   outerGlow?: LayerStyleOuterGlow;
 }
 
+/** Screentone dot shapes (Clip Studio Paint EX set + Euclidean + texture). */
+export type ToneDotShape =
+  | 'circle'
+  | 'euclidean'
+  | 'line'
+  | 'diamond'
+  | 'square'
+  | 'cross'
+  | 'ellipse'
+  | 'noise'
+  | 'sugar-plum'
+  | 'asterisk'
+  | 'star'
+  | 'carrot'
+  | 'cherry-round'
+  | 'cherry-mid'
+  | 'cherry-thin'
+  | 'flower-round'
+  | 'flower-mid'
+  | 'flower-thin'
+  | 'clover-round'
+  | 'clover-thin'
+  | 'ninja-star'
+  | 'gem'
+  | 'heart'
+  | 'clubs'
+  | 'spades'
+  | 'texture';
+
+/** Editable screentone parameters of a layer beyond on/off (used by the tone settings UI). */
+export type ToneLayerSettings = Pick<
+  LayerItem,
+  | 'toneFrequency'
+  | 'toneAngle'
+  | 'toneDotShape'
+  | 'toneDensity'
+  | 'toneNoiseSize'
+  | 'toneNoiseFactor'
+  | 'toneOffsetX'
+  | 'toneOffsetY'
+  | 'toneTextureId'
+  | 'toneTextureScale'
+  | 'toneTextureMix'
+  | 'toneTextureInvert'
+  | 'toneReflectOpacity'
+>;
+
 export type LayerColorLabel =
   | 'none'
   | 'red'
@@ -1353,9 +1400,28 @@ export interface LayerItem {
   toneEnabled?: boolean;
   toneFrequency?: number; // Lines / LPI (20 to 85, default: 60)
   toneAngle?: number; // Angle in degrees (0 to 90, default: 45)
-  toneDotShape?: 'circle' | 'euclidean' | 'line' | 'diamond'; // Default: circle
+  toneDotShape?: ToneDotShape; // Default: circle
   toneDensity?: number; // Density percentage (1 to 100, default: 40; editable on dedicated tone layers)
   toneDensityType?: 'specified' | 'image'; // 'specified' (dedicated tone layer) or 'image' (existing layer tones)
+  /** Noise shape: grain size in document pixels (0.5 to 32, default 2). */
+  toneNoiseSize?: number;
+  /** Noise shape: clumping factor 0 (fine) to 100 (blotchy), default 30. */
+  toneNoiseFactor?: number;
+  /** Tone pattern position offset in document pixels. */
+  toneOffsetX?: number;
+  toneOffsetY?: number;
+  /**
+   * Texture for `texture` shape / dot roughening: `paper:<id>`, `tone:<id>` (built-in) or
+   * `user:<hash>` (imported, see toneTextureLibrary).
+   */
+  toneTextureId?: string;
+  /** Texture scale in percent (10 to 800, default 100). */
+  toneTextureScale?: number;
+  /** Roughen dot edges with the texture, 0 to 100 (non-texture shapes only). */
+  toneTextureMix?: number;
+  toneTextureInvert?: boolean;
+  /** CSP "Reflect layer opacity" (default true). */
+  toneReflectOpacity?: boolean;
   // Clip Studio Paint Style Layer Color (Tint Effect)
   layerColorEnabled?: boolean;
   layerColor?: string; // Primary tint color (default: '#1c73c2')

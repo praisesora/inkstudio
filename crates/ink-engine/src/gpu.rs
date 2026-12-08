@@ -308,6 +308,8 @@ pub struct GpuRenderer {
     adapter: wgpu::Adapter,
     device: wgpu::Device,
     device_error_flag: Arc<AtomicBool>,
+    /// First fatal (non-validation) wgpu error / device-lost message reported for this device.
+    last_fatal_error: Arc<Mutex<Option<String>>>,
     /// Profiling: CPU nanoseconds spent encoding the last document frame's compositor passes.
     pub last_composite_encode_ns: u64,
     validation_error_count: Arc<AtomicU64>,
@@ -358,6 +360,26 @@ pub struct GpuRenderer {
     transform_engine: GpuTransformEngine,
     tool_preview: GpuToolPreviewOverlay,
     remote_drafts: RemotePeerDraftManager,
+}
+
+fn record_fatal_error_once(slot: &Mutex<Option<String>>, msg: &str) {
+    if let Ok(mut g) = slot.lock() {
+        if g.is_none() {
+            *g = Some(msg.to_string());
+        }
+    }
+}
+
+fn describe_dxgi_hresult(hr: i32) -> &'static str {
+    match hr as u32 {
+        0x887A_0001 => "DXGI_ERROR_INVALID_CALL",
+        0x887A_0005 => "DXGI_ERROR_DEVICE_REMOVED",
+        0x887A_0006 => "DXGI_ERROR_DEVICE_HUNG",
+        0x887A_0007 => "DXGI_ERROR_DEVICE_RESET",
+        0x887A_0020 => "DXGI_ERROR_DRIVER_INTERNAL_ERROR",
+        0x8007_000E => "E_OUTOFMEMORY",
+        _ => "unknown HRESULT",
+    }
 }
 
 impl GpuRenderer {
@@ -557,6 +579,7 @@ impl GpuRenderer {
             adapter: env.adapter.clone(),
             device,
             device_error_flag: Arc::clone(&env.device_error_flag),
+            last_fatal_error: Arc::new(Mutex::new(None)),
             last_composite_encode_ns: 0,
             validation_error_count: Arc::clone(&env.validation_error_count),
             validation_error_baseline,
@@ -1291,6 +1314,7 @@ impl GpuRenderer {
             adapter,
             device,
             device_error_flag,
+            last_fatal_error,
             last_composite_encode_ns: 0,
             validation_error_count,
             validation_error_baseline: 0,
@@ -1339,7 +1363,7 @@ impl GpuRenderer {
         let should_continue: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
             running.load(Ordering::Acquire) && !device_error_flag.load(Ordering::Acquire)
         });
-        let brush_task = self.brush_engine.build_prewarm_task(
+        let (brush_first_stroke_task, brush_rest_task) = self.brush_engine.build_prewarm_task(
             self.device.clone(),
             self.queue.clone(),
             Arc::clone(&should_continue),
@@ -1377,20 +1401,69 @@ impl GpuRenderer {
                     });
                 }));
 
+                // First-stroke set first: the live-stroke compositor passes plus brush dab
+                // stamping / commit / default paper, which EVERY plain stroke needs. Anything not
+                // compiled yet when the pen touches down is compiled on the render thread, which
+                // freezes the stroke (~2 s here on a GTX 1650, 15+ s on WARP software rendering).
                 if !should_continue() {
                     return;
                 }
-                comp_pipes.prewarm_interactive_pipelines(&device, should_continue.as_ref());
+                let comp_ok =
+                    comp_pipes.prewarm_live_stroke_pipelines(&device, should_continue.as_ref());
 
                 if !should_continue() {
                     return;
                 }
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(brush_task));
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    brush_first_stroke_task,
+                ));
+
+                // Then the slower, situational ones (28-mode blend, atop, adjustments, impasto,
+                // compute dabs, wet edge, ribbon, Natural Paint).
+                if comp_ok && should_continue() {
+                    comp_pipes.prewarm_interactive_pipelines(&device, should_continue.as_ref());
+                }
+
+                if !should_continue() {
+                    return;
+                }
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(brush_rest_task));
             });
     }
 
     pub fn gpu_preferences(&self) -> GpuInitPreferences {
         self.gpu_preferences
+    }
+
+    /// Human-readable reason this device stopped rendering, for engine.log: the first fatal
+    /// wgpu error / device-lost message plus D3D12 `GetDeviceRemovedReason()`. Without this,
+    /// a WARP/driver device removal in the field only shows up as "device recovered".
+    pub fn device_lost_diagnosis(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(msg) = self.last_fatal_error.lock().ok().and_then(|g| g.clone()) {
+            parts.push(msg);
+        }
+        if let Some(hr) = self.device_removed_reason() {
+            parts.push(format!(
+                "D3D12 GetDeviceRemovedReason=0x{:08X} ({})",
+                hr as u32,
+                describe_dxgi_hresult(hr)
+            ));
+        }
+        if parts.is_empty() {
+            "no wgpu error reported and D3D12 device not removed".to_string()
+        } else {
+            parts.join("; ")
+        }
+    }
+
+    fn device_removed_reason(&self) -> Option<i32> {
+        // SAFETY: read-only query on the raw ID3D12Device; the hal guard keeps it alive.
+        let hal_device = unsafe { self.device.as_hal::<wgpu::hal::api::Dx12>() }?;
+        match unsafe { hal_device.raw_device().GetDeviceRemovedReason() } {
+            Ok(()) => None,
+            Err(e) => Some(e.code().0),
+        }
     }
 
     fn create_dx12_instance_with_compiler(shader_compiler: wgpu::Dx12Compiler) -> wgpu::Instance {
@@ -3885,8 +3958,20 @@ impl GpuRenderer {
                     wgpu::CurrentSurfaceTexture::Timeout
                     | wgpu::CurrentSurfaceTexture::Occluded => Err(RenderOutcome::Skipped),
                     wgpu::CurrentSurfaceTexture::Outdated => Err(RenderOutcome::NeedsReconfigure),
-                    wgpu::CurrentSurfaceTexture::Lost
-                    | wgpu::CurrentSurfaceTexture::Validation => Err(RenderOutcome::DeviceLost),
+                    wgpu::CurrentSurfaceTexture::Lost => {
+                        record_fatal_error_once(
+                            &self.last_fatal_error,
+                            "Swapchain get_current_texture returned Lost",
+                        );
+                        Err(RenderOutcome::DeviceLost)
+                    }
+                    wgpu::CurrentSurfaceTexture::Validation => {
+                        record_fatal_error_once(
+                            &self.last_fatal_error,
+                            "Swapchain get_current_texture returned Validation",
+                        );
+                        Err(RenderOutcome::DeviceLost)
+                    }
                 }
             }
             OutputTarget::Headless { .. } => Ok(AcquiredFrame::Headless),

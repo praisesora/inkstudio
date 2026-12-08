@@ -14,6 +14,7 @@ import {
   GradientDragPreview,
   GradientMeshState,
   PenPathSession,
+  ToneLayerSettings,
 } from '../types/editor';
 import type { CloneSourceIndicator } from '../hooks/drawing/useRetouchTool';
 import type { QuickShapePreviewState } from '../utils/quickShapeEngine';
@@ -560,6 +561,7 @@ export interface AppShellProps {
   setToneFrequency: (id: string, frequency: number) => void;
   setToneAngle: (id: string, angle: number) => void;
   setToneDotShape: (id: string, dotShape: HalftoneDotShape) => void;
+  setToneSettings: (id: string, patch: ToneLayerSettings) => void;
   setToneDensity: (id: string, density: number) => void;
   setToneDensityType: (id: string, densityType: 'specified' | 'image') => void;
   toggleLayerColor: (id: string) => void;
@@ -667,6 +669,7 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
     setToneFrequency,
     setToneAngle,
     setToneDotShape,
+    setToneSettings,
     setToneDensity,
     setToneDensityType,
     toggleLayerColor,
@@ -998,6 +1001,7 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
         onSetToneFrequency: setToneFrequency,
         onSetToneAngle: setToneAngle,
         onSetToneDotShape: setToneDotShape,
+        onSetToneSettings: setToneSettings,
         onSetToneDensity: setToneDensity,
         onSetToneDensityType: setToneDensityType,
         onCreateToneLayer: canvasProps.onFillScreentone,
@@ -1078,6 +1082,7 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
         setToneFrequency,
         setToneAngle,
         setToneDotShape,
+        setToneSettings,
         setToneDensity,
         setToneDensityType,
         canvasProps.onFillScreentone,

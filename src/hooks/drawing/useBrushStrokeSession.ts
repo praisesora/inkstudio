@@ -343,11 +343,10 @@ export function useBrushStrokeSession(
       if (!rawPts || rawPts.length === 0) return;
 
       const onStart = paramsRef.current.onCollabStrokeStartRef.current;
-      const onChunk = paramsRef.current.onCollabStrokeChunkRef.current;
       const onFinish = paramsRef.current.onCollabStrokeFinishRef.current;
       if (!onStart || !onFinish) return;
 
-      const pts: Point[] = rawPts.map((p) => ({
+      const toPoint = (p: (typeof rawPts)[number]): Point => ({
         x: p.x,
         y: p.y,
         pressure: p.pressure,
@@ -357,18 +356,26 @@ export function useBrushStrokeSession(
         twist: p.twist,
         timestamp: p.timestampMs,
         isCorner: p.isCorner,
-      }));
-      const last = pts[pts.length - 1];
+      });
+      const first = toPoint(rawPts[0]);
+      const last = toPoint(rawPts[rawPts.length - 1]);
       const strokeId = ev.entryId || `native-${Date.now()}`;
+      const layerId = ev.layerId;
+      const dirtyRect = ev.dirtyRect;
       const bs = getBrushSettings();
       const tool = getTool();
-      onStart(strokeId, ev.layerId, bs, tool, pts[0]);
-      if (pts.length > 2 && onChunk) {
-        onChunk(strokeId, pts.slice(1, -1));
-      }
-      onFinish(strokeId, ev.layerId, last, ev.dirtyRect);
-      multiplayerService.streamNativeDirtyRectTiles(ev.layerId, ev.dirtyRect, {
+      // Native raster strokes sync authoritatively as pixel tiles. The intermediate points are NOT
+      // re-streamed (STROKE_CHUNK): peers never rasterize them, so sending thousands of points per
+      // stroke only burned bandwidth, relay op-log memory and main-thread time on both ends.
+      onStart(strokeId, layerId, bs, tool, first);
+      // STROKE_FINISH is emitted only once the stroke's tiles are queued, so it is ordered after
+      // them on the wire and carries the exact expected tile count.
+      multiplayerService.streamNativeDirtyRectTiles(layerId, dirtyRect, {
         strokeId,
+        docId: ev.docId ?? null,
+        onQueued: () => {
+          paramsRef.current.onCollabStrokeFinishRef.current?.(strokeId, layerId, last, dirtyRect);
+        },
       });
     });
     return () => {
@@ -526,6 +533,11 @@ export function useBrushStrokeSession(
   const handlePointerLeave = useCallback(() => {
     if (!isDrawingRef.current) {
       dispatchPointerStat(null, null, 0);
+      // Hide our ghost cursor on peers' canvases (no-op while the native pointer stream is live;
+      // the Rust engine reports hover-leave itself in that case).
+      if (multiplayerService.isConnected()) {
+        multiplayerService.sendCursorHide();
+      }
     }
   }, [dispatchPointerStat, isDrawingRef]);
 

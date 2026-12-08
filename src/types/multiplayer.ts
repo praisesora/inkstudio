@@ -179,6 +179,15 @@ export type LayerClearableField =
   | 'toneDotShape'
   | 'toneDensity'
   | 'toneDensityType'
+  | 'toneNoiseSize'
+  | 'toneNoiseFactor'
+  | 'toneOffsetX'
+  | 'toneOffsetY'
+  | 'toneTextureId'
+  | 'toneTextureScale'
+  | 'toneTextureMix'
+  | 'toneTextureInvert'
+  | 'toneReflectOpacity'
   | 'layerColorEnabled'
   | 'layerColor'
   | 'layerSubColor'
@@ -305,6 +314,8 @@ export interface CursorMoveMessage extends BaseMultiplayerMessage {
   y: number;
   isDrawing: boolean;
   tool: ToolType;
+  /** Sender's pointer left the canvas (stylus out of hover range / mouse left / focus lost). */
+  hidden?: boolean;
 }
 
 export interface CameraSyncMessage extends BaseMultiplayerMessage {

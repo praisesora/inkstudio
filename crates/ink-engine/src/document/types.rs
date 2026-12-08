@@ -215,7 +215,48 @@ pub enum ToneDotShape {
     Circle,
     Euclidean,
     Line,
+    /// CSP "Lozenge" (rhombus spot, perfect checkerboard at 50%). Kept as `diamond` for
+    /// backwards compatibility with existing documents.
     Diamond,
+    Square,
+    Cross,
+    Ellipse,
+    /// CSP "Noise" (sand) tone; grain controlled by `tone_noise_size` / `tone_noise_factor`.
+    Noise,
+    SugarPlum,
+    Asterisk,
+    Star,
+    Carrot,
+    CherryRound,
+    CherryMid,
+    CherryThin,
+    FlowerRound,
+    FlowerMid,
+    FlowerThin,
+    CloverRound,
+    CloverThin,
+    NinjaStar,
+    /// CSP "Diamond" (cut gemstone silhouette).
+    Gem,
+    Heart,
+    Clubs,
+    Spades,
+    /// Texture tone: 1-bit threshold of a (paper / user) texture (`tone_texture_id`).
+    Texture,
+}
+
+impl ToneDotShape {
+    /// Legacy analytic spot functions evaluated in closed form by the shader.
+    #[inline]
+    pub fn analytic_code(self) -> Option<u32> {
+        match self {
+            Self::Circle => Some(0),
+            Self::Euclidean => Some(1),
+            Self::Line => Some(2),
+            Self::Diamond => Some(3),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -352,6 +393,33 @@ pub struct LayerNodeMeta {
     pub tone_density: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tone_density_type: Option<ToneDensityType>,
+    /// Noise tone grain size in document pixels (`0.5..=32`, default `2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone_noise_size: Option<f32>,
+    /// Noise tone clumping factor (`0..=100`, default `30`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone_noise_factor: Option<f32>,
+    /// CSP "Dot position" pattern offset in document pixels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone_offset_x: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone_offset_y: Option<f32>,
+    /// Texture used by `Texture` tones and by texture-roughened dots
+    /// (`paper:<id>` built-ins or `user:<hash>` imported textures).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone_texture_id: Option<String>,
+    /// Texture scale in percent (`10..=800`, default `100` = 1 texel per document pixel).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone_texture_scale: Option<f32>,
+    /// How strongly the texture roughens regular dots (`0..=100`, default `0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone_texture_mix: Option<f32>,
+    /// Swap which texture areas receive ink first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone_texture_invert: Option<bool>,
+    /// CSP "Reflect layer opacity": opacity changes dot size (true, default) or dot alpha (false).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone_reflect_opacity: Option<bool>,
 
     // Layer Color Tint (CSP Layer Color)
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -434,6 +502,15 @@ impl LayerNodeMeta {
             tone_dot_shape: None,
             tone_density: None,
             tone_density_type: None,
+            tone_noise_size: None,
+            tone_noise_factor: None,
+            tone_offset_x: None,
+            tone_offset_y: None,
+            tone_texture_id: None,
+            tone_texture_scale: None,
+            tone_texture_mix: None,
+            tone_texture_invert: None,
+            tone_reflect_opacity: None,
             layer_color_enabled: None,
             layer_color: None,
             layer_sub_color: None,
@@ -551,6 +628,16 @@ pub struct LayerPropsPatch {
     pub tone_dot_shape: Option<ToneDotShape>,
     pub tone_density: Option<f32>,
     pub tone_density_type: Option<ToneDensityType>,
+    pub tone_noise_size: Option<f32>,
+    pub tone_noise_factor: Option<f32>,
+    pub tone_offset_x: Option<f32>,
+    pub tone_offset_y: Option<f32>,
+    /// `Some("")` clears the texture.
+    pub tone_texture_id: Option<String>,
+    pub tone_texture_scale: Option<f32>,
+    pub tone_texture_mix: Option<f32>,
+    pub tone_texture_invert: Option<bool>,
+    pub tone_reflect_opacity: Option<bool>,
     pub layer_color_enabled: Option<bool>,
     pub layer_color: Option<String>,
     pub layer_sub_color: Option<String>,

@@ -39,7 +39,13 @@ fn build_layer_tile_shader_wgsl_impl(include_blend_and_tone: bool) -> String {
     let tone_and_tint_block = if include_blend_and_tone {
         r#"    // Screentone halftone & Layer Color tint ordering matching coreShaders.ts
     if (u.tone_flags.x != 0u) {
-        final_color.a *= mask_alpha * u.layer_opacity;
+        // CSP "Reflect layer opacity": opacity shrinks dots (on) or fades them (off).
+        let reflect_opacity = u.tone_ext_flags.z != 0u;
+        if (reflect_opacity) {
+            final_color.a *= mask_alpha * u.layer_opacity;
+        } else {
+            final_color.a *= mask_alpha;
+        }
         final_color = evaluate_screentone(
             final_color,
             in.doc_coord,
@@ -52,7 +58,14 @@ fn build_layer_tile_shader_wgsl_impl(include_blend_and_tone: bool) -> String {
             u.tone_params.w,
             u.tone_flags.z,
             u.zoom,
+            u.tone_ext,
+            u.tone_ext_flags,
+            tone_cell_map,
+            tone_tex_map,
         );
+        if (!reflect_opacity) {
+            final_color.a *= u.layer_opacity;
+        }
         if (u.expr_flags.w != 0u) {
             final_color = apply_layer_tint(final_color);
         }
@@ -128,6 +141,10 @@ struct LayerTileUniforms {{
     layer_color_and_mono: vec4<f32>,
     // Row 8: layer_sub_color (rgb) + is_lod0 (w > 0.5 when sampling LOD 0 source tiles)
     layer_sub_color: vec4<f32>,
+    // Row 9: tone_ext = [offset_x, offset_y, texel_px, texture_mix]
+    tone_ext: vec4<f32>,
+    // Row 10: tone_ext_flags = [map_mode, invert_texture, reflect_opacity, _]
+    tone_ext_flags: vec4<u32>,
 }};
 
 @group(0) @binding(0) var<uniform> u: LayerTileUniforms;
@@ -137,6 +154,8 @@ struct LayerTileUniforms {{
 @group(0) @binding(4) var clip_mask_tex: texture_2d<f32>;
 @group(0) @binding(5) var doc_mask_tex: texture_2d<f32>;
 @group(0) @binding(6) var linear_sampler: sampler;
+@group(0) @binding(7) var tone_cell_map: texture_2d<f32>;
+@group(0) @binding(8) var tone_tex_map: texture_2d<f32>;
 
 struct TileInstance {{
     @location(0) tile_origin_doc: vec2<f32>,
