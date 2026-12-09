@@ -232,7 +232,8 @@ struct LiveDabUniforms {
 struct SparseTileInst {
     tile_origin_doc: [f32; 2],
     slot_f: f32,
-    /// For sparse masks: `mask_default` (`0.0..=1.0`); for sparse strokes: unused (`0.0`).
+    /// For sparse masks: `mask_default` (`0.0..=1.0`); for sparse strokes: the Monochrome
+    /// threshold (`0.0..=1.0`) used when the projector binarizes direct-replace tiles.
     aux_f: f32,
     neighbors_cardinal: [i32; 4], // (L, R, T, B)
     neighbors_diag: [i32; 4],     // (TL, TR, BL, BR)
@@ -4462,6 +4463,15 @@ impl WgpuCompositor {
 
                         // Project ONLY visible touched sparse GPU stroke tiles into LiveStroke surface
                         let use_nearest_stroke = layer_uses_nearest(active_layer, &view);
+                        // Direct-replace tiles carry the layer's own stored pixels, so on a
+                        // zoomed-out Monochrome layer they must be binarized BEFORE filtering,
+                        // exactly like the untouched tiles from `render_layer_raw_tiles`.
+                        let stroke_mono_thresh = {
+                            let (expr_mode, mono_thresh, _, _) =
+                                resolve_expression_params(active_layer, view.color_mode);
+                            (is_direct_replace && expr_mode == 2 && !use_nearest_stroke)
+                                .then_some(mono_thresh)
+                        };
                         let (stroke_atlas_id, stroke_atlas_views, stroke_tile_map) =
                             overlay.brush_engine.active_stroke_atlas_with_id();
                         project_sparse_stroke_tiles_into_surface(
@@ -4477,6 +4487,7 @@ impl WgpuCompositor {
                             stroke_tile_map,
                             is_direct_replace,
                             use_nearest_stroke,
+                            stroke_mono_thresh,
                             &view,
                             update_scissor,
                         );
@@ -10230,6 +10241,19 @@ fn sparse_stroke_cull_tile_range(view: &FrameRenderView, scissor: ScissorRect) -
     )
 }
 
+/// `flags_f` bits of `SPARSE_STROKE_PROJECT_WGSL`.
+pub(crate) fn sparse_stroke_project_flags(
+    premultiply_straight: bool,
+    use_nearest: bool,
+    binarize_mono: bool,
+    single_page: bool,
+) -> u32 {
+    u32::from(premultiply_straight)
+        | (u32::from(use_nearest) << 1)
+        | (u32::from(binarize_mono) << 2)
+        | (u32::from(single_page) << 3)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn project_sparse_stroke_tiles_into_surface(
     device: &wgpu::Device,
@@ -10244,6 +10268,7 @@ fn project_sparse_stroke_tiles_into_surface(
     tile_slots: &HashMap<TileCoord, u32>,
     premultiply_straight: bool,
     use_nearest: bool,
+    mono_binarize_thresh: Option<f32>,
     view: &FrameRenderView,
     scissor: ScissorRect,
 ) {
@@ -10283,7 +10308,7 @@ fn project_sparse_stroke_tiles_into_surface(
                 (coord.ty * TILE_SIZE as i32) as f32,
             ],
             slot_f: slot as f32,
-            aux_f: 0.0,
+            aux_f: mono_binarize_thresh.unwrap_or(0.0),
             neighbors_cardinal: [
                 lookup_stroke_neighbor(coord.tx - 1, coord.ty),
                 lookup_stroke_neighbor(coord.tx + 1, coord.ty),
@@ -10302,7 +10327,12 @@ fn project_sparse_stroke_tiles_into_surface(
         return;
     }
 
-    let flags_bits = u32::from(premultiply_straight) | (u32::from(use_nearest) << 1);
+    let flags_bits = sparse_stroke_project_flags(
+        premultiply_straight,
+        use_nearest,
+        mono_binarize_thresh.is_some(),
+        crate::brush::sparse_stroke::is_single_page_stroke_atlas(stroke_atlas_id.0),
+    );
     let uniforms = LiveDabUniforms {
         viewport_size_phys: [view.viewport_w as f32, view.viewport_h as f32],
         doc_size: [view.dimensions.width as f32, view.dimensions.height as f32],

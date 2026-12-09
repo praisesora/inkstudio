@@ -29,6 +29,18 @@ use std::sync::{Arc, OnceLock};
 
 const UNIFORM_STRIDE: u64 = 256;
 
+/// Atlas id (first element of [`GpuBrushEngine::active_stroke_atlas_with_id`]) of the Natural
+/// Paint / Color Mixing colour pool. That pool is ONE `Texture2DArray` that can grow past 256
+/// layers, so its slots are plain array layers, not paged `page << 8 | layer` slots.
+pub const NATURAL_PAINT_STROKE_ATLAS_ID: u8 = 3;
+
+/// `true` when the stroke atlas `atlas_id` is a single unpaged array (see
+/// [`NATURAL_PAINT_STROKE_ATLAS_ID`]).
+#[inline]
+pub fn is_single_page_stroke_atlas(atlas_id: u8) -> bool {
+    atlas_id == NATURAL_PAINT_STROKE_ATLAS_ID
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct DabPassUniforms {
@@ -1583,7 +1595,7 @@ impl GpuBrushEngine {
         if self.natural_paint.is_active() {
             let (v, m) = self.natural_paint.active_color_atlas();
             (
-                (3, self.natural_paint.pools.atlas_gen),
+                (NATURAL_PAINT_STROKE_ATLAS_ID, self.natural_paint.pools.atlas_gen),
                 stroke_pages::single_page_views(v, &self.pool_dummy_page_view),
                 m,
             )

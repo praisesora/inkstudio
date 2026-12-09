@@ -237,7 +237,9 @@ struct SparseStrokeProjectUniforms {
     rotation_rad: f32,
     flip: vec2<f32>,
     dpr: f32,
-    // Packed flags: bit 0 = premultiply_straight, bit 1 = use_nearest
+    // Packed flags: bit 0 = premultiply_straight, bit 1 = use_nearest,
+    // bit 2 = binarize_mono (direct-replace tiles of a zoomed-out Monochrome layer),
+    // bit 3 = single_page (one unpaged atlas: `slot` is the array layer itself).
     flags_f: f32,
 };
 
@@ -248,7 +250,7 @@ struct SparseStrokeProjectUniforms {
 struct SparseTileInst {
     @location(0) tile_origin_doc: vec2<f32>,
     @location(1) slot_f: f32,
-    @location(2) aux_f: f32,
+    @location(2) aux_f: f32,                    // Monochrome threshold (0..1) for `binarize_mono`
     @location(3) neighbors_cardinal: vec4<i32>, // (L, R, T, B); -1 = empty, -2 = clamp-to-self
     @location(4) neighbors_diag: vec4<i32>,     // (TL, TR, BL, BR)
 };
@@ -260,6 +262,7 @@ struct VsOut {
     @location(2) @interpolate(flat) slot_i: i32,
     @location(3) @interpolate(flat) neighbors_cardinal: vec4<i32>,
     @location(4) @interpolate(flat) neighbors_diag: vec4<i32>,
+    @location(5) @interpolate(flat) mono_thresh: f32,
 };
 
 @vertex
@@ -295,7 +298,22 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: SparseTileInst) -> VsOut {
     out.slot_i = i32(round(inst.slot_f));
     out.neighbors_cardinal = inst.neighbors_cardinal;
     out.neighbors_diag = inst.neighbors_diag;
+    out.mono_thresh = inst.aux_f;
     return out;
+}
+
+// Same as `binarize_mono_bw` in `layer_tile.rs`: straight texel -> premultiplied black / white /
+// transparent, so touched direct-replace tiles of a Monochrome layer filter exactly like the
+// untouched tiles drawn by `render_layer_raw_tiles`.
+fn binarize_mono_bw(c: vec4<f32>, thresh: f32) -> vec4<f32> {
+    if (c.a < 0.5) {
+        return vec4<f32>(0.0);
+    }
+    let lum = dot(c.rgb, vec3<f32>(0.299, 0.587, 0.114));
+    if (lum < thresh) {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+    return vec4<f32>(1.0, 1.0, 1.0, 1.0);
 }
 
 fn load_stroke_texel_premul(
@@ -305,6 +323,9 @@ fn load_stroke_texel_premul(
     card: vec4<i32>,
     diag: vec4<i32>,
     premul_straight: bool,
+    binarize_mono: bool,
+    mono_thresh: f32,
+    single_page: bool,
 ) -> vec4<f32> {
     var enc = slot_c;
     var px = lx;
@@ -349,8 +370,19 @@ fn load_stroke_texel_premul(
     // The ONLY paged-pool fetch site of the fragment stage: every texel goes through here from
     // inside the (dynamic) tap loop below, so the page `switch` is emitted once instead of once
     // per unrolled bilinear tap (which made FXC spend seconds compiling this pipeline).
-    let c = stroke_atlas_load(clamp(xy, vec2<i32>(0), vec2<i32>(255)), slot);
+    let cxy = clamp(xy, vec2<i32>(0), vec2<i32>(255));
+    var c: vec4<f32>;
+    if (single_page) {
+        // Natural Paint / Color Mixing pool: one array that can grow past 256 layers, so the
+        // slot must not be split into `page << 8 | layer` (slot 256+ would hit a dummy page).
+        c = textureLoad(stroke_atlas_p0, cxy, slot, 0);
+    } else {
+        c = stroke_atlas_load(cxy, slot);
+    }
     if (premul_straight) {
+        if (binarize_mono) {
+            return binarize_mono_bw(c, mono_thresh);
+        }
         let a = clamp(c.a, 0.0, 1.0);
         return vec4<f32>(clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * a, a);
     }
@@ -375,6 +407,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let flags = u32(round(max(0.0, u.flags_f)));
     let premul_straight = (flags & 1u) != 0u;
     let use_nearest = (flags & 2u) != 0u;
+    let binarize_mono = (flags & 4u) != 0u;
+    let single_page = (flags & 8u) != 0u;
 
     var px: vec4<f32>;
     if (use_nearest) {
@@ -386,6 +420,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             in.neighbors_cardinal,
             in.neighbors_diag,
             premul_straight,
+            binarize_mono,
+            in.mono_thresh,
+            single_page,
         );
     } else {
         // n×n subpixel supersampling of a cross-tile bilinear filter: 4×4 when zoomed far out,
@@ -425,6 +462,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 in.neighbors_cardinal,
                 in.neighbors_diag,
                 premul_straight,
+                binarize_mono,
+                in.mono_thresh,
+                single_page,
             );
         }
         px = acc * (inv_n * inv_n);

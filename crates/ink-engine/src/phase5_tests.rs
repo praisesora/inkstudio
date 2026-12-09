@@ -3109,3 +3109,265 @@ fn test_p5_visual_natural_paint_verification() {
         save_doc(&mut renderer, &doc, "scene5_matte_and_water.png");
     }
 }
+
+// ============================================================================
+// Live direct-replace projection regressions (`SPARSE_STROKE_PROJECT_WGSL`)
+// ============================================================================
+
+fn make_paper_doc(id: &str, w: u32, h: u32, mode: CanvasColorMode) -> Document {
+    Document::new_blank(
+        id,
+        id,
+        CanvasDimensions {
+            width: w,
+            height: h,
+            dpi: 300,
+        },
+        mode,
+        "#ffffff",
+        60.0,
+        50,
+    )
+}
+
+fn cmix_stamp_brush(fg: [f32; 3], size: f32, spacing: f32) -> NativeBrushConfig {
+    let b = NativeBrushConfig {
+        fg_color: fg,
+        size,
+        opacity: 1.0,
+        flow: 0.95,
+        brush_density: 0.92,
+        hardness: 0.85,
+        spacing,
+        render_mode: BrushRenderMode::Stamp,
+        color_mixing: true,
+        perceptual_mixing: true,
+        amount_of_paint: 0.8,
+        density_of_paint: 0.9,
+        color_stretch: 0.5,
+        mixing_mode: NaturalMixingMode::Blend,
+        ..NativeBrushConfig::default()
+    };
+    assert!(b.is_color_mixing_stamp_brush());
+    b
+}
+
+fn row_dabs(
+    renderer: &mut GpuRenderer,
+    brush: &NativeBrushConfig,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    seed: u64,
+    out: &mut Vec<crate::brush::GpuBrushDab>,
+) {
+    let metrics = renderer.resolve_brush_tip_metrics(brush);
+    let mut emitter = StrokeDabEmitter::new(brush.clone(), seed, metrics.0, metrics.1);
+    let pts = make_line_points(x0, y0, x1, y1, 24, brush.size, 0.9);
+    emitter.emit_initial_point(&pts[0], None, 0.0, out);
+    for i in 1..pts.len() {
+        let p0 = pts[i.saturating_sub(2)];
+        let p1 = pts[i - 1];
+        let p2 = pts[i];
+        let p3 = pts[(i + 1).min(pts.len() - 1)];
+        let seg = centripetal_catmull_rom_to_bezier(p0, p1, p2, p3, 0.5);
+        emitter.emit_segment(&seg, None, 0.0, out);
+    }
+}
+
+fn render_viewport_rgba(
+    renderer: &mut GpuRenderer,
+    doc: &Document,
+    cam: &CameraState,
+    stroke_active: bool,
+    dirty_doc_bounds: Option<crate::compositor::stack_cache::DocBounds>,
+) -> Vec<u8> {
+    let vp = ViewportRect {
+        x_px: 0,
+        y_px: 0,
+        width_px: 512,
+        height_px: 512,
+        dpr: 1.0,
+    };
+    renderer.render_document_frame_with_brush(
+        doc,
+        None,
+        &CompositorDisplayConfig::default(),
+        &vp,
+        cam,
+        &[],
+        false,
+        stroke_active,
+        &[],
+        dirty_doc_bounds,
+        &CursorConfig::default(),
+        None,
+        true,
+    );
+    let (w, h, rgba) = renderer
+        .readback_headless_rgba8()
+        .expect("readback live viewport framebuffer");
+    assert_eq!((w, h), (512, 512));
+    rgba
+}
+
+/// Manga (Monochrome) + Color Mixing brush zoomed out: a touched tile is projected from the
+/// Natural Paint pool, which holds the layer's stored 8-bit pixels. They must be binarized before
+/// filtering like untouched tiles, or 0.7-alpha ink turns grey and hidden 0.3-alpha pixels show up
+/// as a 256×256 square until pen-up.
+#[test]
+fn test_live_direct_replace_projection_binarizes_monochrome_when_zoomed_out() {
+    let _dx12_guard = crate::lock_dx12_test();
+    let Some(mut renderer) = make_headless_renderer(512, 512, 512, 512) else {
+        return;
+    };
+    let mut doc = make_paper_doc("mono-live-cmix", 512, 512, CanvasColorMode::Monochrome);
+    let layer_id = doc.layers[0].meta.id.clone();
+    doc.active_layer_id = Some(layer_id.clone());
+    // Hidden by the 50% alpha cut: must stay invisible.
+    fill_layer_rect(&mut doc, &layer_id, 24, 24, 64, 64, [0, 0, 0, 77]);
+    // Old stroke at 70% opacity: shown as solid black.
+    fill_layer_rect(&mut doc, &layer_id, 120, 24, 64, 64, [0, 0, 0, 179]);
+    let _ = renderer.sync_document(&mut doc, None);
+
+    let cam = CameraState {
+        pan_x: 256.0,
+        pan_y: 256.0,
+        zoom: 0.5,
+        ..CameraState::default()
+    };
+    let before = render_viewport_rgba(&mut renderer, &doc, &cam, false, None);
+
+    // Paint far from both patches but inside the same 256×256 tile (0, 0).
+    let brush = cmix_stamp_brush([0.0, 0.0, 0.0], 24.0, 0.12);
+    let mut dabs = Vec::new();
+    row_dabs(&mut renderer, &brush, 40.0, 200.0, 200.0, 200.0, 5101, &mut dabs);
+    renderer.begin_natural_paint_stroke(&doc.id, &layer_id, 512, 512, brush);
+    let snap = doc.layer(&layer_id).cloned().unwrap();
+    let _ = renderer.dispatch_color_mixing_dabs(&doc, &snap, &dabs, None);
+    assert!(
+        renderer
+            .brush_engine()
+            .active_stroke_atlas_with_id()
+            .2
+            .contains_key(&crate::TileCoord::new(0, 0)),
+        "the stroke must touch tile (0, 0)"
+    );
+    // The app marks the stroke's dirty area; cover the whole touched tile so the projector redraws
+    // both patches (with nothing dirty the lazy pen-down init would skip the frame).
+    let tile_bounds = crate::compositor::stack_cache::DocBounds {
+        min_x: 0,
+        min_y: 0,
+        max_x: 256,
+        max_y: 256,
+    };
+    let live = render_viewport_rgba(&mut renderer, &doc, &cam, true, Some(tile_bounds));
+    let _ = renderer.commit_natural_paint_to_layer();
+
+    // Screen = 256 + (doc - 256) * 0.5; sample well inside each patch.
+    let mut worst = 0i32;
+    for (x0, label) in [(146u32, "hidden 0.3-alpha patch"), (194u32, "0.7-alpha patch")] {
+        for y in 146..166u32 {
+            for x in x0..x0 + 20 {
+                let off = ((y * 512 + x) * 4) as usize;
+                for c in 0..3 {
+                    let d = (i32::from(live[off + c]) - i32::from(before[off + c])).abs();
+                    worst = worst.max(d);
+                    assert!(
+                        d <= 12,
+                        "{label} changed under a live Color Mixing stroke at ({x},{y}): before={:?} live={:?}",
+                        &before[off..off + 4],
+                        &live[off..off + 4]
+                    );
+                }
+            }
+        }
+    }
+    let px = |x: u32, y: u32| before[((y * 512 + x) * 4) as usize];
+    assert!(px(156, 156) > 240, "0.3-alpha ink must be hidden on a Monochrome layer");
+    assert!(px(204, 156) < 15, "0.7-alpha ink must show as solid black on a Monochrome layer");
+    eprintln!("mono direct-replace projection: worst channel diff = {worst}");
+}
+
+/// A long Color Mixing stroke on a big canvas touches more than 256 tiles. The Natural Paint pool
+/// is one unpaged array, so slot 256+ must be read as array layer 256+, not as page 1 (a dummy
+/// texture), or those tiles vanish from the canvas until pen-up.
+#[test]
+fn test_live_direct_replace_projection_reads_single_page_slots_past_255() {
+    let _dx12_guard = crate::lock_dx12_test();
+    const COLS: u32 = 16;
+    const ROWS: u32 = 17;
+    let (w, h) = (COLS * 256, ROWS * 256);
+    let Some(mut renderer) = make_headless_renderer(512, 512, w, h) else {
+        return;
+    };
+    let mut doc = make_paper_doc("cmix-300-tiles", w, h, CanvasColorMode::Color);
+    let layer_id = doc.layers[0].meta.id.clone();
+    doc.active_layer_id = Some(layer_id.clone());
+    fill_layer_rect(&mut doc, &layer_id, 0, 0, w, h, [0, 45, 215, 255]);
+    let _ = renderer.sync_document(&mut doc, None);
+
+    let brush = cmix_stamp_brush([1.0, 0.9, 0.0], 300.0, 0.5);
+    let mut dabs = Vec::new();
+    for row in 0..ROWS {
+        let y = f64::from(row * 256 + 128);
+        row_dabs(&mut renderer, &brush, 0.0, y, f64::from(w), y, 6200 + u64::from(row), &mut dabs);
+    }
+    renderer.begin_natural_paint_stroke(&doc.id, &layer_id, w, h, brush);
+    let snap = doc.layer(&layer_id).cloned().unwrap();
+    let _ = renderer.dispatch_color_mixing_dabs(&doc, &snap, &dabs, None);
+
+    let (tile_count, max_slot, high_slot_tiles) = {
+        let (atlas_id, _, tile_map) = renderer.brush_engine().active_stroke_atlas_with_id();
+        assert!(crate::brush::sparse_stroke::is_single_page_stroke_atlas(atlas_id.0));
+        let high: Vec<crate::TileCoord> = tile_map
+            .iter()
+            .filter(|(_, &s)| s >= 256)
+            .map(|(&c, _)| c)
+            .collect();
+        (tile_map.len(), tile_map.values().copied().max().unwrap_or(0), high)
+    };
+    assert!(
+        max_slot >= 256,
+        "test needs Natural Paint slots past 255, got max slot {max_slot} for {tile_count} tiles"
+    );
+
+    let zoom = 500.0 / h as f32;
+    let cam = CameraState {
+        pan_x: 256.0,
+        pan_y: 256.0,
+        zoom,
+        ..CameraState::default()
+    };
+    let whole_doc = crate::compositor::stack_cache::DocBounds {
+        min_x: 0,
+        min_y: 0,
+        max_x: w as i32,
+        max_y: h as i32,
+    };
+    let live = render_viewport_rgba(&mut renderer, &doc, &cam, true, Some(whole_doc));
+    let _ = renderer.commit_natural_paint_to_layer();
+
+    // Every tile with a slot >= 256 must still show paint (blue base or mixed stroke), never the
+    // white paper of a tile that dropped out.
+    let mut checked = 0;
+    for c in &high_slot_tiles {
+        let dx = (c.tx * 256 + 128) as f32;
+        let dy = (c.ty * 256 + 128) as f32;
+        let sx = (256.0 + (dx - w as f32 * 0.5) * zoom).round() as u32;
+        let sy = (256.0 + (dy - h as f32 * 0.5) * zoom).round() as u32;
+        let off = ((sy * 512 + sx) * 4) as usize;
+        let p = &live[off..off + 3];
+        assert!(
+            !(p[0] > 230 && p[1] > 230 && p[2] > 230),
+            "tile {:?} (slot >= 256) vanished from the live stroke: pixel {p:?} at ({sx},{sy})",
+            c
+        );
+        checked += 1;
+    }
+    assert!(checked > 0);
+    eprintln!(
+        "single-page projection: {tile_count} tiles, max slot {max_slot}, {checked} high-slot tiles checked"
+    );
+}
