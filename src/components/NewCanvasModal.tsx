@@ -22,6 +22,7 @@ import {
   getCanvasTextureLabel,
 } from './CanvasTexturePicker';
 import { isImeComposing, useI18n } from '../i18n';
+import { MAX_CANVAS_DIM } from '../utils/canvasResizeCrop';
 
 export type ProjectCategory = 'illustration' | 'manga' | 'webtoon' | 'custom';
 type PresetTabCategory = Exclude<ProjectCategory, 'custom'>;
@@ -269,7 +270,7 @@ const CATEGORY_TABS: Array<{ id: PresetTabCategory; label: string; icon: React.R
 ];
 
 const MIN_PX = 1;
-const MAX_PX = 16384;
+const MAX_PX = MAX_CANVAS_DIM;
 const MIN_DPI = 1;
 const MAX_DPI = 4800;
 const LARGE_CANVAS_MP = 64;

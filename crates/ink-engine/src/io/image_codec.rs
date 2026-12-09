@@ -69,6 +69,7 @@ fn write_uniform_8bit_prefix_code(bw: &mut LsbBitWriter) {
 
 /// Encodes a straight RGBA8 image buffer into a valid lossless WebP (`RIFF WEBP VP8L`) file.
 pub fn encode_rgba8_to_webp(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    // VP8L stores `width - 1` / `height - 1` in 14 bits: 16384 is the format's own ceiling.
     if width == 0 || height == 0 || width > 16384 || height > 16384 {
         return Err(format!("Invalid WebP dimensions: {width}x{height}"));
     }

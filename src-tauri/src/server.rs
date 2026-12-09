@@ -74,7 +74,8 @@ const TILE_BYTES_32BIT: usize = 262144;
 const MAX_TILE_COORD: i32 = 4096;
 
 const MASK_FLAG_FULL_REPLACE: u8 = 0x01;
-const MAX_SYNC_CANVAS_DIM: u32 = 16384;
+/// Same as the editor's largest canvas side (`ink_engine::MAX_CANVAS_DIM`).
+const MAX_SYNC_CANVAS_DIM: u32 = 20000;
 
 // Server-side state ceilings (prevent memory exhaustion from rogue or buggy peers)
 const MAX_SYNC_LAYERS: usize = 512;

@@ -2,7 +2,8 @@ import { CanvasDimensions } from '../types/editor';
 import { AnchorPosition, ResizeCanvasOptions } from '../types/settings';
 
 export const MIN_CANVAS_DIM = 1;
-export const MAX_CANVAS_DIM = 16384;
+/** Largest canvas side in px; matches `ink_engine::MAX_CANVAS_DIM`. */
+export const MAX_CANVAS_DIM = 20000;
 
 export type CropHandleId = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w' | 'move';
 export type CropResizeHandleId = Exclude<CropHandleId, 'move'>;

@@ -70,6 +70,7 @@ import { uiStoreActions } from '../stores';
 import { LookPresetCard } from './AppearanceStudioDrawer';
 import { CanvasColorMode, CspBrush } from '../types/editor';
 import { DPI_PRESETS } from './NewCanvasModal';
+import { MAX_CANVAS_DIM } from '../utils/canvasResizeCrop';
 import { PressureCurveEditor } from './PressureCurveEditor';
 import { PerformanceSettingsTab } from './PerformanceSettingsTab';
 import { TouchSettingsTab } from './TouchSettingsTab';
@@ -1038,7 +1039,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <input
                         type="number"
                         min="64"
-                        max="16384"
+                        max={MAX_CANVAS_DIM}
                         value={localSettings.defaultWidth}
                         onChange={(e) => handleChange('defaultWidth', Number(e.target.value))}
                         className="w-full bg-ui-input border border-ui-default px-2.5 py-1.5 rounded-ui-sm font-ui-mono tabular-nums text-xs text-ui-primary"
@@ -1049,7 +1050,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <input
                         type="number"
                         min="64"
-                        max="16384"
+                        max={MAX_CANVAS_DIM}
                         value={localSettings.defaultHeight}
                         onChange={(e) => handleChange('defaultHeight', Number(e.target.value))}
                         className="w-full bg-ui-input border border-ui-default px-2.5 py-1.5 rounded-ui-sm font-ui-mono tabular-nums text-xs text-ui-primary"

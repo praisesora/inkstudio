@@ -22,7 +22,7 @@ fn write_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) -> Resu
 
 /// Encodes an RGBA8 image buffer into a valid lossless PNG using Sub row filtering + fast zlib.
 pub fn encode_rgba8_to_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
-    if width == 0 || height == 0 || width > 16384 || height > 16384 {
+    if width == 0 || height == 0 || width > crate::MAX_CANVAS_DIM || height > crate::MAX_CANVAS_DIM {
         return Err(format!("Invalid PNG dimensions: {width}x{height}"));
     }
     let row_bytes = (width as usize)

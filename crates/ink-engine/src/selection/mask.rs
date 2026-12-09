@@ -634,6 +634,10 @@ impl SparseSelectionMask {
     /// Expands (`pixels > 0`) or contracts (`pixels < 0`) the selection mask using an exact
     /// Felzenszwalb-Huttenlocher 2D Euclidean Distance Transform (isotropic circular kernel!).
     pub fn expand_or_contract(&mut self, pixels: i32) {
+        self.expand_or_contract_banded(pixels, MASK_BAND_MAX_PX);
+    }
+
+    fn expand_or_contract_banded(&mut self, pixels: i32, band_px: usize) {
         if pixels == 0 || self.bounds.is_empty() {
             return;
         }
@@ -651,9 +655,25 @@ impl SparseSelectionMask {
         if work_rect.is_empty() {
             return;
         }
-        let w = work_rect.width as usize;
-        let h = work_rect.height as usize;
-        let src = self.read_rect(work_rect);
+        // Whole-canvas selections on 20K documents would need several GB of f64 distance
+        // buffers at once: process bounded horizontal bands instead. A pixel's nearest seed that
+        // matters (distance <= r + 1) is at most `pad` rows away, so each band only needs `pad`
+        // halo rows and the result is exactly the same as one full-rect pass.
+        let bands = mask_bands(work_rect, pad, doc_rect, band_px);
+        let snapshot = (bands.len() > 1).then(|| self.tiles_snapshot());
+        for (i, (core, ext)) in bands.into_iter().enumerate() {
+            let src = snapshot.as_ref().unwrap_or(self).read_rect(ext);
+            let out = Self::expand_or_contract_rect(&src, ext, expand, r);
+            let skip = (core.y - ext.y) as usize * ext.width as usize;
+            let len = core.width as usize * core.height as usize;
+            self.combine_rect(core, &out[skip..skip + len], band_combine_mode(i));
+        }
+    }
+
+    /// Exact EDT expand/contract of one `w×h` 8-bit block (`src` covers `rect`).
+    fn expand_or_contract_rect(src: &[u8], rect: RectI32, expand: bool, r: i32) -> Vec<u8> {
+        let w = rect.width as usize;
+        let h = rect.height as usize;
 
         // Compute squared EDT to foreground (expand) or background (contract)
         let r2 = (r as f64) * (r as f64);
@@ -726,12 +746,15 @@ impl SparseSelectionMask {
                 }
             }
         }
-
-        self.combine_rect(work_rect, &out, SelectionCombineMode::Replace);
+        out
     }
 
     /// Feathers the selection mask with a separable Gaussian blur of `radius` pixels.
     pub fn feather(&mut self, radius: f32) {
+        self.feather_banded(radius, MASK_BAND_MAX_PX);
+    }
+
+    fn feather_banded(&mut self, radius: f32, band_px: usize) {
         if radius <= 0.1 || self.bounds.is_empty() {
             return;
         }
@@ -748,9 +771,24 @@ impl SparseSelectionMask {
         if work_rect.is_empty() {
             return;
         }
-        let w = work_rect.width as usize;
-        let h = work_rect.height as usize;
-        let src = self.read_rect(work_rect);
+        // Bounded bands (see `expand_or_contract`): the vertical Gaussian reads at most `k_rad`
+        // rows beyond a band, so `k_rad + 1` halo rows keep the result identical.
+        let bands = mask_bands(work_rect, k_rad + 1, doc_rect, band_px);
+        let snapshot = (bands.len() > 1).then(|| self.tiles_snapshot());
+        for (i, (core, ext)) in bands.into_iter().enumerate() {
+            let src = snapshot.as_ref().unwrap_or(self).read_rect(ext);
+            // Clamp-to-edge only at the real work-rect border, never at a band seam.
+            let out = Self::feather_rect(&src, ext, sigma, k_rad);
+            let skip = (core.y - ext.y) as usize * ext.width as usize;
+            let len = core.width as usize * core.height as usize;
+            self.combine_rect(core, &out[skip..skip + len], band_combine_mode(i));
+        }
+    }
+
+    /// Separable Gaussian blur of one `w×h` 8-bit block (`src` covers `rect`).
+    fn feather_rect(src: &[u8], rect: RectI32, sigma: f32, k_rad: i32) -> Vec<u8> {
+        let w = rect.width as usize;
+        let h = rect.height as usize;
 
         let inv_2s2 = 1.0 / (2.0 * sigma * sigma);
         let mut kernel = Vec::with_capacity((k_rad * 2 + 1) as usize);
@@ -793,8 +831,20 @@ impl SparseSelectionMask {
                     *dst_px = acc.round().clamp(0.0, 255.0) as u8;
                 }
             });
+        out
+    }
 
-        self.combine_rect(work_rect, &out, SelectionCombineMode::Replace);
+    /// Cheap copy of the mask's tiles (`Arc`s) for reading while the mask itself is rewritten.
+    fn tiles_snapshot(&self) -> Self {
+        Self {
+            doc_width: self.doc_width,
+            doc_height: self.doc_height,
+            default_value: self.default_value,
+            tiles: self.tiles.clone(),
+            bounds: self.bounds,
+            version: self.version,
+            floating: None,
+        }
     }
 
     /// Commits GPU-rendered `256×256` RGBA8 select-pen / select-eraser tiles directly onto this
@@ -856,6 +906,48 @@ impl SparseSelectionMask {
     }
 }
 
+/// Working pixels (core + halo) per band of a whole-selection filter: ~16 Mpx keeps the f64
+/// distance buffers of `expand_or_contract` around 400 MB even on a 20 000 px wide canvas.
+const MASK_BAND_MAX_PX: usize = 16 * 1024 * 1024;
+
+/// Splits `work_rect` into horizontal `(core, core + halo rows clipped to clip)` bands whose
+/// extended area stays near `band_px`. Small rects come back as a single band.
+fn mask_bands(
+    work_rect: RectI32,
+    halo: i32,
+    clip: RectI32,
+    band_px: usize,
+) -> Vec<(RectI32, RectI32)> {
+    let w = work_rect.width.max(1) as usize;
+    let rows_fit = (band_px / w) as i32;
+    let core_rows = (rows_fit - 2 * halo).max(64);
+    if core_rows >= work_rect.height as i32 {
+        return vec![(work_rect, work_rect)];
+    }
+    let mut bands = Vec::new();
+    let mut y = work_rect.y;
+    while y < work_rect.bottom() {
+        let y1 = (y + core_rows).min(work_rect.bottom());
+        let core = RectI32::new(work_rect.x, y, work_rect.width, (y1 - y) as u32);
+        let ext_y0 = (y - halo).max(work_rect.y).max(clip.y);
+        let ext_y1 = (y1 + halo).min(work_rect.bottom()).min(clip.bottom());
+        let ext = RectI32::new(work_rect.x, ext_y0, work_rect.width, (ext_y1 - ext_y0) as u32);
+        bands.push((core, ext));
+        y = y1;
+    }
+    bands
+}
+
+/// The first band replaces the whole mask (as the single-pass filter did); later bands land on
+/// rows that first `Replace` already cleared, where `Add` (max) writes them verbatim.
+fn band_combine_mode(band_index: usize) -> SelectionCombineMode {
+    if band_index == 0 {
+        SelectionCombineMode::Replace
+    } else {
+        SelectionCombineMode::Add
+    }
+}
+
 /// Felzenszwalb-Huttenlocher O(n) 1D squared Euclidean Distance Transform.
 fn edt_1d(f: &[f64], n: usize, d: &mut [f64], v: &mut [i32], z: &mut [f64]) {
     if n == 0 {
@@ -897,5 +989,51 @@ fn edt_1d(f: &[f64], n: usize, d: &mut [f64], v: &mut [i32], z: &mut [f64]) {
         let vk = v[k] as usize;
         let dx = qf - vk as f64;
         *dq = dx * dx + f[vk];
+    }
+}
+
+#[cfg(test)]
+mod band_tests {
+    use super::*;
+
+    fn blobby_mask(w: u32, h: u32) -> SparseSelectionMask {
+        let mut m = SparseSelectionMask::new_empty(w, h);
+        let rect = RectI32::new(0, 0, w, h);
+        let mut px = vec![0u8; (w * h) as usize];
+        for y in 0..h as i32 {
+            for x in 0..w as i32 {
+                let a = ((x - 700) * (x - 700) + (y - 900) * (y - 900)) < 520 * 520;
+                let b = x > 1300 && x < 2400 && y > 150 && y < 1750 && (x / 37 + y / 53) % 5 != 0;
+                if a || b {
+                    px[(y as u32 * w + x as u32) as usize] = if (x ^ y) & 7 == 0 { 140 } else { 255 };
+                }
+            }
+        }
+        m.combine_rect(rect, &px, SelectionCombineMode::Replace);
+        m
+    }
+
+    /// Whole-selection filters processed in bounded bands must match a single full-rect pass
+    /// exactly (the halo rows cover every pixel that can influence a band).
+    #[test]
+    fn banded_expand_contract_and_feather_match_single_pass() {
+        let (w, h) = (2600u32, 1900u32);
+        let full = RectI32::new(0, 0, w, h);
+        let small_band = 200_000usize;
+        for px in [37, -21, 256] {
+            let mut one = blobby_mask(w, h);
+            let mut banded = one.clone();
+            one.expand_or_contract_banded(px, usize::MAX);
+            banded.expand_or_contract_banded(px, small_band);
+            assert!(mask_bands(full, px.abs() + 2, full, small_band).len() > 4);
+            assert!(one.read_rect(full) == banded.read_rect(full), "expand/contract {px} differs");
+        }
+        for radius in [3.0f32, 40.0] {
+            let mut one = blobby_mask(w, h);
+            let mut banded = one.clone();
+            one.feather_banded(radius, usize::MAX);
+            banded.feather_banded(radius, small_band);
+            assert!(one.read_rect(full) == banded.read_rect(full), "feather {radius} differs");
+        }
     }
 }

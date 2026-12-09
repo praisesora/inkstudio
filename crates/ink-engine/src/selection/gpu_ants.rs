@@ -901,11 +901,19 @@ impl GpuSelectionOverlay {
                 .map(|(_, _, w, h, v)| *w != fl.width || *h != fl.height || *v != fl.version)
                 .unwrap_or(true);
             if needs_upload && fl.width > 0 && fl.height > 0 {
+                // Sampled by UV: past the GPU's 2D limit upload a box-downscaled copy.
+                let (tex_w, tex_h, fl_rgba) = if fl.rgba.len()
+                    == (fl.width as usize) * (fl.height as usize) * 4
+                {
+                    crate::tools::fit_preview_rgba8(device, fl.width, fl.height, &fl.rgba)
+                } else {
+                    (fl.width, fl.height, std::borrow::Cow::Borrowed(&fl.rgba[..]))
+                };
                 let tex = device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("ink-sel-floating-rgba8"),
                     size: wgpu::Extent3d {
-                        width: fl.width,
-                        height: fl.height,
+                        width: tex_w,
+                        height: tex_h,
                         depth_or_array_layers: 1,
                     },
                     mip_level_count: 1,
@@ -923,15 +931,15 @@ impl GpuSelectionOverlay {
                         origin: wgpu::Origin3d::ZERO,
                         aspect: wgpu::TextureAspect::All,
                     },
-                    &fl.rgba,
+                    &fl_rgba,
                     wgpu::TexelCopyBufferLayout {
                         offset: 0,
-                        bytes_per_row: Some(fl.width * 4),
-                        rows_per_image: Some(fl.height),
+                        bytes_per_row: Some(tex_w * 4),
+                        rows_per_image: Some(tex_h),
                     },
                     wgpu::Extent3d {
-                        width: fl.width,
-                        height: fl.height,
+                        width: tex_w,
+                        height: tex_h,
                         depth_or_array_layers: 1,
                     },
                 );

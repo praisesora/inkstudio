@@ -4,6 +4,11 @@
 //! surface targets (`IDCompositionVisual` or headless), lock-free SPSC `rtrb` input rings,
 //! and typed [`EngineCommand`]s.
 
+/// Largest canvas side (px) the engine accepts. Documents are sparse 256×256 tiles, so this is a
+/// memory/UX bound rather than a GPU texture limit: everything document-sized is tiled or banded,
+/// and viewport-sized targets clamp to `max_texture_dimension_2d` on their own.
+pub const MAX_CANVAS_DIM: u32 = 20_000;
+
 pub mod brush;
 pub mod camera;
 pub mod clock;

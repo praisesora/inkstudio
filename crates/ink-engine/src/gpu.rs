@@ -577,9 +577,9 @@ impl GpuRenderer {
             height,
             format,
         };
-        let max_dim = device.limits().max_texture_dimension_2d.min(16384);
-        let doc_w = doc_width.clamp(1, max_dim);
-        let doc_h = doc_height.clamp(1, max_dim);
+        // Document size, not a texture size: the canvas lives in sparse tiles.
+        let doc_w = doc_width.clamp(1, crate::MAX_CANVAS_DIM);
+        let doc_h = doc_height.clamp(1, crate::MAX_CANVAS_DIM);
 
         let cursor_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ink-cursor-uniforms"),
@@ -1237,9 +1237,9 @@ impl GpuRenderer {
                 )
             };
 
-        let max_dim = device.limits().max_texture_dimension_2d.min(16384);
-        let doc_w = doc_width.clamp(1, max_dim);
-        let doc_h = doc_height.clamp(1, max_dim);
+        // Document size, not a texture size: the canvas lives in sparse tiles.
+        let doc_w = doc_width.clamp(1, crate::MAX_CANVAS_DIM);
+        let doc_h = doc_height.clamp(1, crate::MAX_CANVAS_DIM);
 
         let (init_w, init_h) = match &output {
             OutputTarget::Headless { width, height, .. } => (*width, *height),
@@ -4144,9 +4144,9 @@ impl GpuRenderer {
     }
 
     pub fn set_document_size(&mut self, width: u32, height: u32) {
-        let max_dim = self.device.limits().max_texture_dimension_2d.min(16384);
-        let w = width.clamp(1, max_dim);
-        let h = height.clamp(1, max_dim);
+        // Document size, not a texture size: the canvas lives in sparse tiles.
+        let w = width.clamp(1, crate::MAX_CANVAS_DIM);
+        let h = height.clamp(1, crate::MAX_CANVAS_DIM);
         if self.doc_width == w && self.doc_height == h {
             return;
         }

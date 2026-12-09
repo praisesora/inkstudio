@@ -25,7 +25,7 @@ import { isToneDotShape } from './toneCatalog';
 export const MAX_SYNC_LAYERS = 512;
 export const MAX_SYNC_VECTOR_STROKES = 20000;
 export const MAX_SYNC_COMIC_FRAMES = 256;
-export const MAX_SYNC_CANVAS_DIM = 16384;
+export const MAX_SYNC_CANVAS_DIM = 20000; // = MAX_CANVAS_DIM; keep in sync with src-tauri server.rs
 export const MAX_SYNC_ANIM_FRAMES = 10000;
 
 const ALLOWED_LAYER_TYPES = new Set<LayerType>([

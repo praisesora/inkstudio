@@ -1162,6 +1162,14 @@ impl GpuTransformEngine {
         h: u32,
         rgba: &[u8],
     ) -> (wgpu::Texture, wgpu::TextureView) {
+        // The preview is sampled by UV, so a layer wider than the GPU's 2D limit (20K canvas vs
+        // 16K D3D12) is uploaded box-downscaled; the CPU commit still uses the full-res pixels.
+        let (w, h, rgba) = if rgba.len() == (w as usize) * (h as usize) * 4 {
+            super::fit_preview_rgba8(device, w, h, rgba)
+        } else {
+            (w, h, std::borrow::Cow::Borrowed(rgba))
+        };
+        let rgba: &[u8] = &rgba;
         let tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("ink-transform-src-rgba8"),
             size: wgpu::Extent3d {
