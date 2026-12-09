@@ -19,6 +19,7 @@ pub mod document;
 pub mod engine;
 pub mod gpu;
 pub mod gpu_sync;
+pub mod gpu_timing;
 pub mod history;
 pub mod hit_test;
 pub mod io;

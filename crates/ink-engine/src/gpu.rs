@@ -603,8 +603,9 @@ impl GpuRenderer {
             width,
             height,
         );
-        let brush_engine = GpuBrushEngine::new(&device, &queue)
+        let mut brush_engine = GpuBrushEngine::new(&device, &queue)
             .with_shared_pipelines(&device, &env.brush_pipelines);
+        brush_engine.set_viewport_format(compositor.target_format());
 
         let compositor_vram = compositor.total_compositor_vram_bytes();
         let tile_pool_budget = vram_budget_bytes
@@ -619,10 +620,10 @@ impl GpuRenderer {
         let selection_overlay = GpuSelectionOverlay::new(&device, format);
         let liquify_engine = GpuLiquifyEngine::new(&device);
         let transform_engine =
-            GpuTransformEngine::new(&device, wgpu::TextureFormat::Rgba16Float);
-        let tool_preview = GpuToolPreviewOverlay::new(&device, wgpu::TextureFormat::Rgba16Float);
+            GpuTransformEngine::new(&device, compositor.target_format());
+        let tool_preview = GpuToolPreviewOverlay::new(&device, compositor.target_format());
         let remote_drafts =
-            RemotePeerDraftManager::new(&device, wgpu::TextureFormat::Rgba16Float);
+            RemotePeerDraftManager::new(&device, compositor.target_format());
 
         let is_intel_uma_adapter = {
             let info = env.adapter.get_info();
@@ -1104,7 +1105,8 @@ impl GpuRenderer {
         // ResourceHeapTier 1 adapters never OOM during cold launch.
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("ink-engine-dx12-device"),
-            required_features: wgpu::Features::empty(),
+            // Empty unless `INK_PROF_GPU_PASSES` asks for GPU pass timestamps (profiling only).
+            required_features: crate::gpu_timing::required_features(adapter.features()),
             required_limits,
             memory_hints: wgpu::MemoryHints::MemoryUsage,
             ..Default::default()
@@ -1261,10 +1263,27 @@ impl GpuRenderer {
         // - Cursor overlay pipeline
         // - Lightweight zero-shader constructors for BrushEngine, Selection, Liquify, Transform,
         //   ToolPreview, RemoteDrafts (all heavy shaders deferred to first use or background prewarm!)
+        // 8-bit viewport compositor targets on integrated/software GPUs and 4K displays.
+        let (viewport_target_format, viewport_target_reason) =
+            crate::compositor::target_policy::choose_viewport_target_format(
+                adapter_info.device_type,
+                u64::from(init_w) * u64::from(init_h),
+                crate::compositor::target_policy::largest_display_pixels(),
+            );
+        if profile_init {
+            eprintln!("[gpu-init] compositor targets: {viewport_target_reason}");
+        }
         let t_sub = std::time::Instant::now();
         let build_startup_subsystems = move |device: wgpu::Device, queue: wgpu::Queue| {
             let tc = std::time::Instant::now();
-            let compositor = WgpuCompositor::new(&device, &queue, surface_format, init_w, init_h);
+            let compositor = WgpuCompositor::new_with_target_format(
+                &device,
+                &queue,
+                surface_format,
+                viewport_target_format,
+                init_w,
+                init_h,
+            );
             if profile_init {
                 eprintln!(
                     "[gpu-init] WgpuCompositor::new: {:.1} ms",
@@ -1273,7 +1292,8 @@ impl GpuRenderer {
             }
 
             let tb = std::time::Instant::now();
-            let brush_engine = GpuBrushEngine::new(&device, &queue);
+            let mut brush_engine = GpuBrushEngine::new(&device, &queue);
+            brush_engine.set_viewport_format(viewport_target_format);
             if profile_init {
                 eprintln!(
                     "[gpu-init] GpuBrushEngine::new: {:.1} ms",
@@ -1408,10 +1428,10 @@ impl GpuRenderer {
         let selection_overlay = GpuSelectionOverlay::new(&device, surface_format);
         let liquify_engine = GpuLiquifyEngine::new(&device);
         let transform_engine =
-            GpuTransformEngine::new(&device, wgpu::TextureFormat::Rgba16Float);
-        let tool_preview = GpuToolPreviewOverlay::new(&device, wgpu::TextureFormat::Rgba16Float);
+            GpuTransformEngine::new(&device, compositor.target_format());
+        let tool_preview = GpuToolPreviewOverlay::new(&device, compositor.target_format());
         let remote_drafts =
-            RemotePeerDraftManager::new(&device, wgpu::TextureFormat::Rgba16Float);
+            RemotePeerDraftManager::new(&device, compositor.target_format());
 
         // Account for compositor targets/caches inside `vram_budget_bytes` while always preserving
         // a healthy floor (>= 50% of budget and >= 16 tile slots) for the tile atlas!
@@ -2114,6 +2134,25 @@ impl GpuRenderer {
         &mut self.compositor
     }
 
+    /// Color format of the viewport compositor targets (`Rgba8Unorm` on weak GPUs / 4K).
+    pub fn compositor_target_format(&self) -> wgpu::TextureFormat {
+        self.compositor.target_format()
+    }
+
+    /// Test hook: rebuilds the viewport compositor (and every overlay that renders into its
+    /// surfaces) with `format`, so one process can exercise both 8-bit and 16-bit targets.
+    #[cfg(test)]
+    pub(crate) fn force_compositor_target_format(&mut self, format: wgpu::TextureFormat) {
+        if self.compositor.target_format() == format {
+            return;
+        }
+        self.compositor = self.compositor.rebuilt_with_target_format(&self.device, &self.queue, format);
+        self.brush_engine.set_viewport_format(format);
+        self.transform_engine = GpuTransformEngine::new(&self.device, format);
+        self.tool_preview = GpuToolPreviewOverlay::new(&self.device, format);
+        self.remote_drafts = RemotePeerDraftManager::new(&self.device, format);
+    }
+
     pub fn set_camera_navigating(&mut self, active: bool) {
         self.compositor.set_camera_navigating(active);
     }
@@ -2299,7 +2338,23 @@ impl GpuRenderer {
             alpha_locked,
             mono_layer,
         );
+        if let Ok(batch) = &res {
+            self.note_committed_stroke_area(doc_id, layer_id, batch);
+        }
         self.escalate_gpu_wait_failure(res)
+    }
+
+    /// Lets the next frame re-composite only the committed stroke's area (see
+    /// `WgpuCompositor::note_committed_stroke`) instead of re-rendering the whole active layer.
+    fn note_committed_stroke_area(&mut self, doc_id: &str, layer_id: &str, batch: &CommittedTileBatch) {
+        let r = batch.dirty_rect;
+        let bounds = crate::compositor::DocBounds {
+            min_x: r.x,
+            min_y: r.y,
+            max_x: r.x.saturating_add(r.width as i32),
+            max_y: r.y.saturating_add(r.height as i32),
+        };
+        self.compositor.note_committed_stroke(doc_id, layer_id, bounds);
     }
 
     /// A commit readback that timed out or lost its GPU wait means the device is hung (e.g. a
@@ -2340,6 +2395,9 @@ impl GpuRenderer {
             mono_layer,
             Some(&self.selection_overlay),
         );
+        if let Ok(batch) = &res {
+            self.note_committed_stroke_area(doc_id, layer_id, batch);
+        }
         self.escalate_gpu_wait_failure(res)
     }
 
@@ -4702,6 +4760,8 @@ impl GpuRenderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("ink-viewport-frame-encoder"),
             });
+        crate::gpu_timing::ensure_installed(&self.device, &self.queue);
+        crate::gpu_timing::begin(&mut encoder);
 
         // Project sparse R8Unorm selection mask into viewport space before compositor so live strokes
         // clip accurately to the active selection, then draw floating pixels & GPU Marching Ants after!
@@ -4846,6 +4906,8 @@ impl GpuRenderer {
         }
 
         // Submit the entire frame (selection + compositor + transform/tool/collab overlays + ants + cursor) in ONE submit!
+        crate::gpu_timing::end(&mut encoder, "frame (all passes)");
+        crate::gpu_timing::resolve(&mut encoder);
         self.queue.submit(Some(encoder.finish()));
 
         if let Some(frame) = acquired_surface_tex {
@@ -4854,6 +4916,7 @@ impl GpuRenderer {
         } else {
             let _ = crate::gpu_sync::wait_idle(&self.device);
         }
+        crate::gpu_timing::collect(&self.device);
 
         let _ = (&self.instance, &self.adapter);
         RenderOutcome::Presented

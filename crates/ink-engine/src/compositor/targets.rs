@@ -5,16 +5,36 @@ use super::stack_cache::ScissorRect;
 use crate::document::LayerNode;
 use std::collections::{HashMap, HashSet};
 
-/// Single `Rgba16Float` offscreen GPU render target.
+/// Single offscreen compositor render target: `Rgba16Float` by default, `Rgba8Unorm` when the
+/// viewport compositor runs in its low-bandwidth 8-bit mode (see [`CompositorTargets::format`]).
 pub struct SurfaceRgba16F {
     pub texture: wgpu::Texture,
     pub view: wgpu::TextureView,
     pub width: u32,
     pub height: u32,
+    pub format: wgpu::TextureFormat,
+}
+
+/// Bytes per pixel of a compositor surface format (VRAM accounting).
+pub fn compositor_format_bytes_per_px(format: wgpu::TextureFormat) -> u64 {
+    match format {
+        wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm => 4,
+        _ => 8,
+    }
 }
 
 impl SurfaceRgba16F {
     pub fn new(device: &wgpu::Device, label: &str, width: u32, height: u32) -> Self {
+        Self::new_fmt(wgpu::TextureFormat::Rgba16Float, device, label, width, height)
+    }
+
+    pub fn new_fmt(
+        format: wgpu::TextureFormat,
+        device: &wgpu::Device,
+        label: &str,
+        width: u32,
+        height: u32,
+    ) -> Self {
         let w = width.max(1);
         let h = height.max(1);
         let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -27,7 +47,7 @@ impl SurfaceRgba16F {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba16Float,
+            format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_SRC
@@ -40,6 +60,7 @@ impl SurfaceRgba16F {
             view,
             width: w,
             height: h,
+            format,
         }
     }
 
@@ -56,7 +77,7 @@ impl SurfaceRgba16F {
         if self.width == w && self.height == h {
             return false;
         }
-        *self = Self::new(device, label, w, h);
+        *self = Self::new_fmt(self.format, device, label, w, h);
         true
     }
 
@@ -549,6 +570,8 @@ pub struct StyledLayerCache {
     frame: u64,
     pub hits: u64,
     pub rebuilds: u64,
+    /// Surface format of cached styled layers (matches the viewport compositor targets).
+    pub format: wgpu::TextureFormat,
 }
 
 impl Default for StyledLayerCache {
@@ -565,6 +588,7 @@ impl StyledLayerCache {
             frame: 1,
             hits: 0,
             rebuilds: 0,
+            format: wgpu::TextureFormat::Rgba16Float,
         }
     }
 
@@ -616,12 +640,12 @@ impl StyledLayerCache {
             .entries
             .get(doc_id)
             .is_some_and(|doc_map| doc_map.contains_key(layer_id));
-        let incoming_bytes = (w.max(1) as u64).saturating_mul(h.max(1) as u64).saturating_mul(8);
+        let incoming_bytes = (w.max(1) as u64).saturating_mul(h.max(1) as u64).saturating_mul(compositor_format_bytes_per_px(self.format));
         let existing_bytes = self
             .entries
             .get(doc_id)
             .and_then(|m| m.get(layer_id))
-            .map(|e| (e.surface.width as u64) * (e.surface.height as u64) * 8)
+            .map(|e| (e.surface.width as u64) * (e.surface.height as u64) * compositor_format_bytes_per_px(e.surface.format))
             .unwrap_or(0);
         // Allow at least 2 styled layers even on 4K/5K viewports, while capping runaway VRAM.
         let effective_byte_cap = MAX_STYLED_CACHE_BYTES.max(incoming_bytes.saturating_mul(2));
@@ -668,7 +692,7 @@ impl StyledLayerCache {
         let entry = doc_map
             .entry(layer_id.to_string())
             .or_insert_with(|| StyledLayerEntry {
-                surface: SurfaceRgba16F::new(device, "ink-styled-layer-cache", w, h),
+                surface: SurfaceRgba16F::new_fmt(self.format, device, "ink-styled-layer-cache", w, h),
                 view_id: NEXT_VIEW_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                 sig,
                 last_used_frame: frame,
@@ -750,7 +774,7 @@ impl StyledLayerCache {
         let mut total = 0u64;
         for doc_map in self.entries.values() {
             for e in doc_map.values() {
-                total = total.saturating_add((e.surface.width as u64) * (e.surface.height as u64) * 8);
+                total = total.saturating_add((e.surface.width as u64) * (e.surface.height as u64) * compositor_format_bytes_per_px(e.surface.format));
             }
         }
         total
@@ -781,6 +805,8 @@ pub struct CompositorTargets {
     pub alloc_width: u32,
     pub alloc_height: u32,
     use_slack: bool,
+    /// Format of every RGBA compositor surface in this pool (`Rgba16Float` or `Rgba8Unorm`).
+    pub format: wgpu::TextureFormat,
 
     // Final composited scene (read by viewport_present) & lazily-allocated reusable backdrop copy
     pub final_scene: SurfaceRgba16F,
@@ -828,12 +854,23 @@ pub struct CompositorTargets {
 impl CompositorTargets {
     /// Creates a viewport target pool with 128 px resize slack to prevent drag-resize reallocation storms.
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32) -> Self {
-        Self::new_with_slack(device, queue, width, height, true)
+        Self::new_with_slack(device, queue, width, height, true, wgpu::TextureFormat::Rgba16Float)
     }
 
     /// Creates an exact-sized target pool (used for temporary export/thumbnail chunks).
     pub fn new_exact(device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u32) -> Self {
-        Self::new_with_slack(device, queue, width, height, false)
+        Self::new_with_slack(device, queue, width, height, false, wgpu::TextureFormat::Rgba16Float)
+    }
+
+    /// Viewport target pool (with resize slack) whose RGBA surfaces all use `format`.
+    pub fn new_with_format(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+    ) -> Self {
+        Self::new_with_slack(device, queue, width, height, true, format)
     }
 
     fn new_with_slack(
@@ -842,6 +879,7 @@ impl CompositorTargets {
         width: u32,
         height: u32,
         use_slack: bool,
+        format: wgpu::TextureFormat,
     ) -> Self {
         let max_dim = device.limits().max_texture_dimension_2d.min(16384).max(1);
         let w = width.clamp(1, max_dim);
@@ -867,7 +905,8 @@ impl CompositorTargets {
             alloc_width: alloc_w,
             alloc_height: alloc_h,
             use_slack,
-            final_scene: SurfaceRgba16F::new(device, "ink-comp-final-scene", alloc_w, alloc_h),
+            format,
+            final_scene: SurfaceRgba16F::new_fmt(format, device, "ink-comp-final-scene", alloc_w, alloc_h),
             backdrop_scratch: None,
             below_active_cache: None,
             above_active_cache: None,
@@ -1038,77 +1077,77 @@ impl CompositorTargets {
     pub fn ensure_backdrop_scratch(&mut self, device: &wgpu::Device) -> &SurfaceRgba16F {
         let (w, h) = (self.alloc_width, self.alloc_height);
         self.backdrop_scratch
-            .get_or_insert_with(|| SurfaceRgba16F::new(device, "ink-comp-backdrop-scratch", w, h))
+            .get_or_insert_with(|| SurfaceRgba16F::new_fmt(self.format, device, "ink-comp-backdrop-scratch", w, h))
     }
 
     pub fn ensure_below_cache(&mut self, device: &wgpu::Device) -> &SurfaceRgba16F {
         let (w, h) = (self.alloc_width, self.alloc_height);
         self.below_active_cache
-            .get_or_insert_with(|| SurfaceRgba16F::new(device, "ink-comp-below-cache", w, h))
+            .get_or_insert_with(|| SurfaceRgba16F::new_fmt(self.format, device, "ink-comp-below-cache", w, h))
     }
 
     pub fn ensure_above_cache(&mut self, device: &wgpu::Device) -> &SurfaceRgba16F {
         let (w, h) = (self.alloc_width, self.alloc_height);
         self.above_active_cache
-            .get_or_insert_with(|| SurfaceRgba16F::new(device, "ink-comp-above-cache", w, h))
+            .get_or_insert_with(|| SurfaceRgba16F::new_fmt(self.format, device, "ink-comp-above-cache", w, h))
     }
 
     pub fn ensure_active_unit(&mut self, device: &wgpu::Device) -> &SurfaceRgba16F {
         let (w, h) = (self.alloc_width, self.alloc_height);
         self.active_unit_surface
-            .get_or_insert_with(|| SurfaceRgba16F::new(device, "ink-comp-active-unit", w, h))
+            .get_or_insert_with(|| SurfaceRgba16F::new_fmt(self.format, device, "ink-comp-active-unit", w, h))
     }
 
     pub fn ensure_active_base(&mut self, device: &wgpu::Device) -> &SurfaceRgba16F {
         let (w, h) = (self.alloc_width, self.alloc_height);
         self.active_layer_base_surface
-            .get_or_insert_with(|| SurfaceRgba16F::new(device, "ink-comp-active-base", w, h))
+            .get_or_insert_with(|| SurfaceRgba16F::new_fmt(self.format, device, "ink-comp-active-base", w, h))
     }
 
     pub fn ensure_live_stroke(&mut self, device: &wgpu::Device) -> &SurfaceRgba16F {
         let (w, h) = (self.alloc_width, self.alloc_height);
         self.live_stroke_surface
-            .get_or_insert_with(|| SurfaceRgba16F::new(device, "ink-comp-live-stroke", w, h))
+            .get_or_insert_with(|| SurfaceRgba16F::new_fmt(self.format, device, "ink-comp-live-stroke", w, h))
     }
 
     pub fn ensure_style_src(&mut self, device: &wgpu::Device) -> &SurfaceRgba16F {
         let (w, h) = (self.alloc_width, self.alloc_height);
         self.style_src
-            .get_or_insert_with(|| SurfaceRgba16F::new(device, "ink-comp-style-src", w, h))
+            .get_or_insert_with(|| SurfaceRgba16F::new_fmt(self.format, device, "ink-comp-style-src", w, h))
     }
 
     pub fn ensure_style_blur_tmp(&mut self, device: &wgpu::Device) -> &SurfaceRgba16F {
         let (w, h) = (self.alloc_width, self.alloc_height);
         self.style_blur_tmp
-            .get_or_insert_with(|| SurfaceRgba16F::new(device, "ink-comp-style-blur-tmp", w, h))
+            .get_or_insert_with(|| SurfaceRgba16F::new_fmt(self.format, device, "ink-comp-style-blur-tmp", w, h))
     }
 
     pub fn ensure_style_shadow_blur(&mut self, device: &wgpu::Device) -> &SurfaceRgba16F {
         let (w, h) = (self.alloc_width, self.alloc_height);
         self.style_shadow_blur
-            .get_or_insert_with(|| SurfaceRgba16F::new(device, "ink-comp-style-shadow-blur", w, h))
+            .get_or_insert_with(|| SurfaceRgba16F::new_fmt(self.format, device, "ink-comp-style-shadow-blur", w, h))
     }
 
     pub fn ensure_style_glow_blur(&mut self, device: &wgpu::Device) -> &SurfaceRgba16F {
         let (w, h) = (self.alloc_width, self.alloc_height);
         self.style_glow_blur
-            .get_or_insert_with(|| SurfaceRgba16F::new(device, "ink-comp-style-glow-blur", w, h))
+            .get_or_insert_with(|| SurfaceRgba16F::new_fmt(self.format, device, "ink-comp-style-glow-blur", w, h))
     }
 
     pub fn ensure_style_stroke_surfaces(&mut self, device: &wgpu::Device) {
         let (w, h) = (self.alloc_width, self.alloc_height);
         self.style_stroke_dilate_tmp.get_or_insert_with(|| {
-            SurfaceRgba16F::new(device, "ink-comp-style-stroke-dilate-tmp", w, h)
+            SurfaceRgba16F::new_fmt(self.format, device, "ink-comp-style-stroke-dilate-tmp", w, h)
         });
         self.style_stroke_dilate.get_or_insert_with(|| {
-            SurfaceRgba16F::new(device, "ink-comp-style-stroke-dilate", w, h)
+            SurfaceRgba16F::new_fmt(self.format, device, "ink-comp-style-stroke-dilate", w, h)
         });
     }
 
     pub fn ensure_style_composite_out(&mut self, device: &wgpu::Device) -> &SurfaceRgba16F {
         let (w, h) = (self.alloc_width, self.alloc_height);
         self.style_composite_out.get_or_insert_with(|| {
-            SurfaceRgba16F::new(device, "ink-comp-style-composite-out", w, h)
+            SurfaceRgba16F::new_fmt(self.format, device, "ink-comp-style-composite-out", w, h)
         })
     }
 
@@ -1119,17 +1158,17 @@ impl CompositorTargets {
         self.impasto_height
             .get_or_insert_with(|| SurfaceR16F::new(device, "ink-comp-impasto-height", w, h));
         self.impasto_color_scratch.get_or_insert_with(|| {
-            SurfaceRgba16F::new(device, "ink-comp-impasto-color-scratch", w, h)
+            SurfaceRgba16F::new_fmt(self.format, device, "ink-comp-impasto-color-scratch", w, h)
         });
         self.impasto_lit_scratch.get_or_insert_with(|| {
-            SurfaceRgba16F::new(device, "ink-comp-impasto-lit-scratch", w, h)
+            SurfaceRgba16F::new_fmt(self.format, device, "ink-comp-impasto-lit-scratch", w, h)
         });
     }
 
     pub fn ensure_folder_depth(&mut self, device: &wgpu::Device, depth: usize) {
         while self.folder_stack.len() <= depth {
             let i = self.folder_stack.len();
-            self.folder_stack.push(SurfaceRgba16F::new(
+            self.folder_stack.push(SurfaceRgba16F::new_fmt(self.format, 
                 device,
                 &format!("ink-comp-folder-{i}"),
                 self.alloc_width,
@@ -1141,7 +1180,7 @@ impl CompositorTargets {
     pub fn ensure_clip_depth(&mut self, device: &wgpu::Device, depth: usize) {
         while self.clip_mask_stack.len() <= depth {
             let i = self.clip_mask_stack.len();
-            self.clip_mask_stack.push(SurfaceRgba16F::new(
+            self.clip_mask_stack.push(SurfaceRgba16F::new_fmt(self.format, 
                 device,
                 &format!("ink-comp-clip-{i}"),
                 self.alloc_width,
@@ -1153,7 +1192,7 @@ impl CompositorTargets {
     pub fn ensure_frame_depth(&mut self, device: &wgpu::Device, depth: usize) {
         while self.frame_mask_stack.len() <= depth {
             let i = self.frame_mask_stack.len();
-            self.frame_mask_stack.push(SurfaceRgba16F::new(
+            self.frame_mask_stack.push(SurfaceRgba16F::new_fmt(self.format, 
                 device,
                 &format!("ink-comp-frame-{i}"),
                 self.alloc_width,
@@ -1278,9 +1317,10 @@ impl CompositorTargets {
 
     /// Estimated VRAM bytes currently occupied by all allocated viewport surfaces.
     pub fn allocated_vram_bytes(&self) -> u64 {
-        let mut bytes = (self.final_scene.width as u64) * (self.final_scene.height as u64) * 8;
+        let mut bytes = (self.final_scene.width as u64) * (self.final_scene.height as u64)
+            * compositor_format_bytes_per_px(self.final_scene.format);
         let mut add_rgba16f = |s: &SurfaceRgba16F| {
-            bytes += (s.width as u64) * (s.height as u64) * 8;
+            bytes += (s.width as u64) * (s.height as u64) * compositor_format_bytes_per_px(s.format);
         };
         for opt in [
             &self.backdrop_scratch,

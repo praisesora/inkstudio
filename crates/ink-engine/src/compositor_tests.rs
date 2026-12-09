@@ -2548,6 +2548,9 @@ fn test_wave2a_dx12_dither_in_stack_overlays_caches_and_pro_cursor() {
     let Some(mut renderer) = try_headless_renderer(128, 128) else {
         return;
     };
+    // Present-time Bayer dithering only has sub-8-bit detail to spread with 16F targets
+    // (8-bit targets on integrated GPUs / 4K are covered by the 8-bit variant below).
+    renderer.force_compositor_target_format(wgpu::TextureFormat::Rgba16Float);
 
     let vp = ViewportRect {
         x_px: 0,
@@ -4562,4 +4565,86 @@ fn test_20k_canvas_heavy_zoom_out_renders_from_lod4_and_lod5() {
             "zoom {zoom}: LOD {lod} tile (0,0) was not built"
         );
     }
+}
+
+/// With 8-bit viewport targets (integrated GPUs, software adapters, 4K) the composite is already
+/// quantized before present: pure black/white stay speckle-free and a fractional 128.5 blend
+/// lands on ONE neighbouring level (no stray values), and VRAM per surface halves.
+#[test]
+fn test_8bit_compositor_targets_quantize_cleanly_and_halve_surface_vram() {
+    let _dx12_guard = crate::lock_dx12_test();
+    let Some(mut renderer) = try_headless_renderer(128, 128) else {
+        return;
+    };
+    renderer.force_compositor_target_format(wgpu::TextureFormat::Rgba16Float);
+    let vram_16f = renderer.compositor_mut().targets_allocated_vram_bytes();
+    renderer.force_compositor_target_format(wgpu::TextureFormat::Rgba8Unorm);
+    assert_eq!(renderer.compositor_target_format(), wgpu::TextureFormat::Rgba8Unorm);
+    let vram_8 = renderer.compositor_mut().targets_allocated_vram_bytes();
+    assert!(vram_8 * 2 <= vram_16f, "8-bit targets must halve surface VRAM ({vram_8} vs {vram_16f})");
+
+    let vp = ViewportRect {
+        x_px: 0,
+        y_px: 0,
+        width_px: 128,
+        height_px: 128,
+        dpr: 1.0,
+    };
+    let cam = CameraState {
+        pan_x: 64.0,
+        pan_y: 64.0,
+        zoom: 1.0,
+        ..CameraState::default()
+    };
+    let mut doc = make_empty_doc("doc-8bit-targets", 128, 128);
+    let mut top = LayerNodeMeta::new_raster("top-half", "Top 50%");
+    top.opacity = 0.5;
+    top.blend_mode = crate::document::types::BlendMode::Multiply;
+    let base = LayerNodeMeta::new_raster("base", "Base");
+    doc.layers.push(LayerNode {
+        meta: top,
+        grid: SparseLayerGrid::new(TileFormat::Color32Bit),
+    });
+    doc.layers.push(LayerNode {
+        meta: base,
+        grid: SparseLayerGrid::new(TileFormat::Color32Bit),
+    });
+    fill_layer_rect(&mut doc, "base", RectI32::new(0, 0, 128, 24), [0, 0, 0, 255]);
+    fill_layer_rect(&mut doc, "base", RectI32::new(0, 24, 128, 72), [200, 200, 200, 255]);
+    fill_layer_rect(&mut doc, "top-half", RectI32::new(0, 24, 128, 72), [100, 100, 100, 255]);
+    fill_layer_rect(&mut doc, "base", RectI32::new(0, 96, 128, 32), [255, 255, 255, 255]);
+    let _ = renderer.sync_document(&mut doc, None);
+    let _ = renderer.render_document_frame(
+        &doc,
+        None,
+        &CompositorDisplayConfig::default(),
+        &vp,
+        &cam,
+        &[],
+        false,
+        false,
+        &CursorConfig::default(),
+        None,
+        true,
+    );
+    let (_, _, rgba) = renderer.readback_headless_rgba8().unwrap();
+    for y in 4..20 {
+        for x in 16..112 {
+            assert_eq!(pixel_at(&rgba, 128, x, y), [0, 0, 0, 255], "black speckle at ({x},{y})");
+        }
+    }
+    for y in 100..124 {
+        for x in 16..112 {
+            assert_eq!(pixel_at(&rgba, 128, x, y), [255, 255, 255, 255], "white speckle at ({x},{y})");
+        }
+    }
+    // Multiply 50%: 200 * (0.5 + 0.5 * 100/255) = 139.2 -> one clean level within ±1.
+    let first = pixel_at(&rgba, 128, 40, 40)[0];
+    assert!((138..=140).contains(&first), "multiply 50% composite off: {first}");
+    for y in 40..56 {
+        for x in 40..56 {
+            assert_eq!(pixel_at(&rgba, 128, x, y)[0], first, "8-bit composite must be flat at ({x},{y})");
+        }
+    }
+    renderer.tile_pool_mut().invalidate_document(&doc.id);
 }

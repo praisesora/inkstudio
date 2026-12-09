@@ -29,7 +29,7 @@ use super::shaders::{
 use super::stack_cache::{
     calculate_doc_bounds_of_css_rect, calculate_visible_doc_bounds, doc_bounds_to_scissor,
     hash_camera_and_viewport,
-    hash_compositing_unit, select_lod_for_zoom, tile_intersects_viewport, DocBounds, Fnv1a64,
+    hash_compositing_unit, hash_compositing_unit_settings, select_lod_for_zoom, tile_intersects_viewport, DocBounds, Fnv1a64,
     LayerStackCacheTracker, ScissorRect, StackCacheStats,
 };
 use super::targets::{
@@ -256,6 +256,45 @@ struct ImpastoLightUniforms {
     light_dir: [f32; 4],
     params0: [f32; 4],
     params1: [f32; 4],
+}
+
+/// Group-1 uniforms of the fused live-stroke pass (`fs_fused` in `live_dab.rs`).
+/// `modes = [layer_blend_code, above_blend_code, flags, 0]` with flags bit0 = has below
+/// slice, bit1 = has above slice; `params.x` = unit opacity (pass-through inheritance).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct LiveFusedCompositeUniforms {
+    modes: [u32; 4],
+    params: [f32; 4],
+}
+
+/// What the fused live pass composites around the merged active layer, all in one draw:
+/// `BelowCache` underneath, then the merged layer, then the baked `AboveCache` on top.
+#[derive(Debug, Clone, Copy)]
+struct LiveFusedComposite {
+    layer_blend: BlendMode,
+    unit_opacity: f32,
+    has_below: bool,
+    above_blend: Option<BlendMode>,
+}
+
+/// A just-committed GPU stroke whose live preview is still on screen: the next non-live frame
+/// only re-composites the stroke's area (plus the last predicted-dab head) instead of the
+/// whole viewport, because outside it FinalScene already matches the committed layer.
+#[derive(Debug, Clone)]
+struct PendingStrokeCommit {
+    doc_id: String,
+    layer_id: String,
+    camera_sig: u64,
+    doc_rect: DocBounds,
+    predicted_scissor: Option<ScissorRect>,
+    unit_settings_sig: Option<u64>,
+}
+
+/// Fused live pass is on by default; `INK_LIVE_FUSED=0` falls back to the 4-pass path (A/B).
+fn live_fused_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("INK_LIVE_FUSED").map_or(true, |v| v.trim() != "0"))
 }
 
 #[repr(C)]
@@ -921,6 +960,9 @@ pub(crate) struct CompositorPipelines {
 
     live_merge_bgl: wgpu::BindGroupLayout,
     live_stroke_merge: OnceLock<wgpu::RenderPipeline>,
+    /// Group-1 layout of the fused live-stroke pass (uniform + below + above slices).
+    live_fused_bgl: wgpu::BindGroupLayout,
+    live_stroke_fused: OnceLock<wgpu::RenderPipeline>,
 
     impasto_proj_bgl: wgpu::BindGroupLayout,
     impasto_height_project: OnceLock<wgpu::RenderPipeline>,
@@ -930,10 +972,32 @@ pub(crate) struct CompositorPipelines {
     present_bgl: wgpu::BindGroupLayout,
     present_surface: wgpu::RenderPipeline,
     present_rgba8: OnceLock<wgpu::RenderPipeline>,
+
+    /// Color format of every compositor surface these pipelines render into.
+    target_format: wgpu::TextureFormat,
+    /// Swapchain format of `present_surface`.
+    surface_format: wgpu::TextureFormat,
 }
 
 impl CompositorPipelines {
     pub(crate) fn new(device: &wgpu::Device, surface_format: wgpu::TextureFormat) -> Self {
+        Self::new_with_target_format(device, surface_format, wgpu::TextureFormat::Rgba16Float)
+    }
+
+    /// Color format of the compositor surfaces these pipelines target.
+    pub(crate) fn target_format(&self) -> wgpu::TextureFormat {
+        self.target_format
+    }
+
+    pub(crate) fn surface_format(&self) -> wgpu::TextureFormat {
+        self.surface_format
+    }
+
+    pub(crate) fn new_with_target_format(
+        device: &wgpu::Device,
+        surface_format: wgpu::TextureFormat,
+        target_format: wgpu::TextureFormat,
+    ) -> Self {
         let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("ink-comp-linear-sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -1055,6 +1119,18 @@ impl CompositorPipelines {
                 tex_2d_entry(7, false),
             ],
         });
+        let live_fused_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ink-comp-live-fused-bgl"),
+            entries: &[
+                dyn_uniform_entry(
+                    0,
+                    wgpu::ShaderStages::FRAGMENT,
+                    std::mem::size_of::<LiveFusedCompositeUniforms>(),
+                ),
+                tex_2d_entry(1, false),
+                tex_2d_entry(2, false),
+            ],
+        });
         let impasto_proj_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ink-comp-impasto-proj-bgl"),
             entries: &[
@@ -1111,7 +1187,7 @@ impl CompositorPipelines {
                 module: &clear_shader,
                 entry_point: Some("fs_main"),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba16Float,
+                    format: target_format,
                     blend: Some(wgpu::BlendState::REPLACE),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -1169,7 +1245,7 @@ impl CompositorPipelines {
                     module: &layer_tile_normal_shader,
                     entry_point: Some("fs_main"),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::Rgba16Float,
+                        format: target_format,
                         blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
@@ -1213,7 +1289,7 @@ impl CompositorPipelines {
             "ink-comp-blit-normal",
             &blit_pl,
             &blit_normal_shader,
-            wgpu::TextureFormat::Rgba16Float,
+            target_format,
             Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
         );
 
@@ -1281,6 +1357,8 @@ impl CompositorPipelines {
             sparse_mask_project: OnceLock::new(),
             live_merge_bgl,
             live_stroke_merge: OnceLock::new(),
+            live_fused_bgl,
+            live_stroke_fused: OnceLock::new(),
             impasto_proj_bgl,
             impasto_height_project: OnceLock::new(),
             impasto_light_bgl,
@@ -1288,6 +1366,8 @@ impl CompositorPipelines {
             present_bgl,
             present_surface,
             present_rgba8: OnceLock::new(),
+            target_format,
+            surface_format,
         }
     }
 
@@ -1376,7 +1456,7 @@ impl CompositorPipelines {
                     module: &layer_tile_shader,
                     entry_point: Some("fs_main"),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::Rgba16Float,
+                        format: self.target_format,
                         blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
@@ -1416,7 +1496,7 @@ impl CompositorPipelines {
                     module: &layer_tile_shader,
                     entry_point: Some("fs_main"),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::Rgba16Float,
+                        format: self.target_format,
                         blend: Some(SOURCE_ATOP_BLEND),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
@@ -1448,7 +1528,7 @@ impl CompositorPipelines {
                 "ink-comp-blit-blend",
                 &blit_pl,
                 &blit_shader,
-                wgpu::TextureFormat::Rgba16Float,
+                self.target_format,
                 Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
             )
         })
@@ -1471,7 +1551,7 @@ impl CompositorPipelines {
                 "ink-comp-blit-atop",
                 &blit_pl,
                 &blit_shader,
-                wgpu::TextureFormat::Rgba16Float,
+                self.target_format,
                 Some(SOURCE_ATOP_BLEND),
             )
         })
@@ -1533,7 +1613,7 @@ impl CompositorPipelines {
                 "ink-comp-adjustment",
                 &adjustment_pl,
                 &adjustment_shader,
-                wgpu::TextureFormat::Rgba16Float,
+                self.target_format,
                 Some(wgpu::BlendState::REPLACE),
             )
         })
@@ -1555,7 +1635,7 @@ impl CompositorPipelines {
                 "ink-comp-separable-blur",
                 &blur_pl,
                 &blur_shader,
-                wgpu::TextureFormat::Rgba16Float,
+                self.target_format,
                 Some(wgpu::BlendState::REPLACE),
             )
         })
@@ -1577,7 +1657,7 @@ impl CompositorPipelines {
                 "ink-comp-stroke-sdf-horiz",
                 &blur_pl,
                 &stroke_sdf_h_shader,
-                wgpu::TextureFormat::Rgba16Float,
+                self.target_format,
                 Some(wgpu::BlendState::REPLACE),
             )
         })
@@ -1599,7 +1679,7 @@ impl CompositorPipelines {
                 "ink-comp-stroke-sdf-vert",
                 &blur_pl,
                 &stroke_sdf_v_shader,
-                wgpu::TextureFormat::Rgba16Float,
+                self.target_format,
                 Some(wgpu::BlendState::REPLACE),
             )
         })
@@ -1621,7 +1701,7 @@ impl CompositorPipelines {
                 "ink-comp-layer-styles",
                 &styles_pl,
                 &styles_shader,
-                wgpu::TextureFormat::Rgba16Float,
+                self.target_format,
                 Some(wgpu::BlendState::REPLACE),
             )
         })
@@ -1660,7 +1740,7 @@ impl CompositorPipelines {
                     module: &frame_poly_shader,
                     entry_point: Some("fs_main"),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::Rgba16Float,
+                        format: self.target_format,
                         blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
@@ -1725,7 +1805,7 @@ impl CompositorPipelines {
                     module: &live_dab_shader,
                     entry_point: Some("fs_main"),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::Rgba16Float,
+                        format: self.target_format,
                         blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
@@ -1795,7 +1875,7 @@ impl CompositorPipelines {
                     module: &sparse_stroke_shader,
                     entry_point: Some("fs_main"),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::Rgba16Float,
+                        format: self.target_format,
                         blend: Some(wgpu::BlendState::REPLACE),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
@@ -1897,7 +1977,33 @@ impl CompositorPipelines {
                 "ink-comp-live-stroke-merge",
                 &live_merge_pl,
                 &live_merge_shader,
-                wgpu::TextureFormat::Rgba16Float,
+                self.target_format,
+                Some(wgpu::BlendState::REPLACE),
+            )
+        })
+    }
+
+    /// Live-stroke merge that also composites below/above slices and writes FinalScene in
+    /// one full-screen draw (replaces merge -> ActiveUnit, below copy, unit blit, above blit).
+    fn get_live_stroke_fused(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        self.live_stroke_fused.get_or_init(|| {
+            let wgsl = build_live_stroke_merge_wgsl();
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("ink-comp-live-fused-shader"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Owned(wgsl)),
+            });
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("ink-comp-live-fused-pl"),
+                bind_group_layouts: &[Some(&self.live_merge_bgl), Some(&self.live_fused_bgl)],
+                immediate_size: 0,
+            });
+            make_fullscreen_pipeline_entry(
+                device,
+                "ink-comp-live-stroke-fused",
+                &layout,
+                &shader,
+                "fs_fused",
+                self.target_format,
                 Some(wgpu::BlendState::REPLACE),
             )
         })
@@ -1989,7 +2095,7 @@ impl CompositorPipelines {
                 "ink-comp-impasto-lighting",
                 &impasto_light_pl,
                 &impasto_light_shader,
-                wgpu::TextureFormat::Rgba16Float,
+                self.target_format,
                 Some(wgpu::BlendState::REPLACE),
             )
         })
@@ -2262,6 +2368,64 @@ struct LiveStrokeSession {
     has_live_dabs: bool,
     is_eraser: bool,
     last_predicted_scissor: Option<ScissorRect>,
+    /// Set when a fused live frame wrote FinalScene directly and skipped ActiveUnit, so a
+    /// later non-fused frame must re-merge ActiveUnit over the full viewport first.
+    active_unit_stale: bool,
+    /// Active-unit render-settings signature (pixel content excluded) of the last live frame.
+    unit_settings_sig: Option<u64>,
+    /// Which 256 px viewport cells of ActiveBase hold the active layer (lazy pen-down init).
+    base_cells: Vec<bool>,
+    base_cols: u32,
+    base_rows: u32,
+}
+
+/// Cell size of the lazy ActiveBase validity grid.
+const LIVE_BASE_CELL: u32 = 256;
+
+impl LiveStrokeSession {
+    fn reset_base_cells(&mut self, vp_w: u32, vp_h: u32, valid: bool) {
+        self.base_cols = vp_w.div_ceil(LIVE_BASE_CELL).max(1);
+        self.base_rows = vp_h.div_ceil(LIVE_BASE_CELL).max(1);
+        self.base_cells.clear();
+        self.base_cells
+            .resize((self.base_cols * self.base_rows) as usize, valid);
+    }
+
+    /// Marks every cell touching `sc` valid and returns the not-yet-valid ones as horizontal runs
+    /// (viewport rects clamped to `vp_w`×`vp_h`) that still need the active layer rendered.
+    fn take_invalid_base_runs(&mut self, sc: ScissorRect, vp_w: u32, vp_h: u32) -> Vec<ScissorRect> {
+        let mut runs = Vec::new();
+        if sc.is_empty() || self.base_cells.is_empty() {
+            return runs;
+        }
+        let c0 = (sc.x / LIVE_BASE_CELL).min(self.base_cols - 1);
+        let c1 = ((sc.x + sc.width - 1) / LIVE_BASE_CELL).min(self.base_cols - 1);
+        let r0 = (sc.y / LIVE_BASE_CELL).min(self.base_rows - 1);
+        let r1 = ((sc.y + sc.height - 1) / LIVE_BASE_CELL).min(self.base_rows - 1);
+        for r in r0..=r1 {
+            let mut c = c0;
+            while c <= c1 {
+                let idx = (r * self.base_cols + c) as usize;
+                if self.base_cells[idx] {
+                    c += 1;
+                    continue;
+                }
+                let start = c;
+                while c <= c1 && !self.base_cells[(r * self.base_cols + c) as usize] {
+                    self.base_cells[(r * self.base_cols + c) as usize] = true;
+                    c += 1;
+                }
+                let x = start * LIVE_BASE_CELL;
+                let y = r * LIVE_BASE_CELL;
+                let w = (c * LIVE_BASE_CELL).min(vp_w).saturating_sub(x);
+                let h = ((r + 1) * LIVE_BASE_CELL).min(vp_h).saturating_sub(y);
+                if w > 0 && h > 0 {
+                    runs.push(ScissorRect { x, y, width: w, height: h });
+                }
+            }
+        }
+        runs
+    }
 }
 
 /// Computes the internal offscreen compositor resolution `(comp_w, comp_h, comp_dpr)` for a
@@ -2965,6 +3129,15 @@ pub struct WgpuCompositor {
     stack_tracker: LayerStackCacheTracker,
 
     live_stroke: LiveStrokeSession,
+    /// Test/A-B override for the fused live pass (`None` = env default).
+    live_fused_override: Option<bool>,
+    /// Live frames that took the fused pass (diagnostics + tests).
+    pub(crate) live_fused_frames: u64,
+    /// Rgba16Float pipelines for exports/thumbnails when the viewport runs 8-bit targets.
+    export_pipelines: OnceLock<Arc<CompositorPipelines>>,
+    pending_stroke_commit: Option<PendingStrokeCommit>,
+    /// Post-commit frames that re-composited only the stroke area (diagnostics + tests).
+    pub(crate) scissored_commit_frames: u64,
     last_rendered_doc_id: Option<String>,
     last_render_scale: f32,
     camera_navigating: bool,
@@ -2974,6 +3147,30 @@ pub struct WgpuCompositor {
 }
 
 impl WgpuCompositor {
+    /// Records that the live GPU stroke on `layer_id` was committed into `doc_rect` (doc px), so
+    /// the following frame can re-composite just that area. Only valid right after live frames of
+    /// the same document, layer and camera; anything else falls back to a full composite.
+    pub fn note_committed_stroke(&mut self, doc_id: &str, layer_id: &str, doc_rect: DocBounds) {
+        self.pending_stroke_commit = match self.live_stroke.active_key.as_ref() {
+            Some((d, l, cam, _)) if d == doc_id && l == layer_id && !doc_rect.is_empty() => {
+                Some(PendingStrokeCommit {
+                    doc_id: doc_id.to_string(),
+                    layer_id: layer_id.to_string(),
+                    camera_sig: *cam,
+                    doc_rect,
+                    predicted_scissor: self.live_stroke.last_predicted_scissor,
+                    unit_settings_sig: self.live_stroke.unit_settings_sig,
+                })
+            }
+            _ => None,
+        };
+    }
+
+    /// Forces the fused live-stroke pass on or off (`None` restores the env default).
+    pub(crate) fn set_live_fused_override(&mut self, on: Option<bool>) {
+        self.live_fused_override = on;
+    }
+
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -2985,6 +3182,43 @@ impl WgpuCompositor {
         Self::new_with_pipelines(device, queue, pipelines, width, height)
     }
 
+    /// Fresh compositor of the same viewport size and swapchain format but `target_format`
+    /// surfaces (test hook behind `GpuRenderer::force_compositor_target_format`).
+    #[cfg(test)]
+    pub(crate) fn rebuilt_with_target_format(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target_format: wgpu::TextureFormat,
+    ) -> Self {
+        Self::new_with_target_format(
+            device,
+            queue,
+            self.pipelines.surface_format(),
+            target_format,
+            self.targets.width,
+            self.targets.height,
+        )
+    }
+
+    /// Viewport compositor whose surfaces use `target_format` (`Rgba8Unorm` on weak GPUs / 4K,
+    /// see [`super::target_policy`]). Exports and thumbnails still composite in `Rgba16Float`.
+    pub fn new_with_target_format(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        surface_format: wgpu::TextureFormat,
+        target_format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+    ) -> Self {
+        let pipelines = Arc::new(CompositorPipelines::new_with_target_format(
+            device,
+            surface_format,
+            target_format,
+        ));
+        Self::new_with_pipelines(device, queue, pipelines, width, height)
+    }
+
     pub(crate) fn new_with_pipelines(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -2993,7 +3227,15 @@ impl WgpuCompositor {
         height: u32,
     ) -> Self {
         let arenas = FrameArenas::new(device);
-        let targets = CompositorTargets::new(device, queue, width.max(1), height.max(1));
+        let targets = CompositorTargets::new_with_format(
+            device,
+            queue,
+            width.max(1),
+            height.max(1),
+            pipelines.target_format(),
+        );
+        let mut styled_cache = StyledLayerCache::new(8);
+        styled_cache.format = pipelines.target_format();
         Self {
             pipelines,
             arenas,
@@ -3002,11 +3244,16 @@ impl WgpuCompositor {
             lut_cache: AdjustmentLutCache::new(),
             doc_mask_cache: DocMaskCache::new(),
             export_doc_mask_cache: DocMaskCache::new(),
-            styled_cache: StyledLayerCache::new(8),
+            styled_cache,
             canvas_tex_cache: CanvasTextureGpuCache::new(device, queue),
             tone_map_cache: ToneMapGpuCache::new(device, queue),
             stack_tracker: LayerStackCacheTracker::new(),
             live_stroke: LiveStrokeSession::default(),
+            live_fused_override: None,
+            live_fused_frames: 0,
+            export_pipelines: OnceLock::new(),
+            pending_stroke_commit: None,
+            scissored_commit_frames: 0,
             last_rendered_doc_id: None,
             last_render_scale: 1.0,
             camera_navigating: false,
@@ -3018,6 +3265,25 @@ impl WgpuCompositor {
 
     pub(crate) fn pipelines_arc(&self) -> Arc<CompositorPipelines> {
         Arc::clone(&self.pipelines)
+    }
+
+    /// Color format of this compositor's viewport surfaces (`Rgba16Float` or `Rgba8Unorm`).
+    pub fn target_format(&self) -> wgpu::TextureFormat {
+        self.pipelines.target_format()
+    }
+
+    /// Pipelines for export/thumbnail targets, which always stay `Rgba16Float`.
+    fn export_pipelines_arc(&self, device: &wgpu::Device) -> Arc<CompositorPipelines> {
+        if self.pipelines.target_format() == wgpu::TextureFormat::Rgba16Float {
+            return Arc::clone(&self.pipelines);
+        }
+        Arc::clone(self.export_pipelines.get_or_init(|| {
+            Arc::new(CompositorPipelines::new_with_target_format(
+                device,
+                self.pipelines.surface_format(),
+                wgpu::TextureFormat::Rgba16Float,
+            ))
+        }))
     }
 
     pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
@@ -3423,6 +3689,8 @@ impl WgpuCompositor {
         in_stack_overlays: InStackOverlays<'_>,
         output_view: &wgpu::TextureView,
     ) {
+        // A post-commit hint is only valid for the very next frame, whichever path it takes.
+        let pending_commit = self.pending_stroke_commit.take();
         let out_w = viewport_w.max(1);
         let out_h = viewport_h.max(1);
         let out_dpr = if dpr.is_finite() && dpr > 0.05 { dpr } else { 1.0 };
@@ -3559,6 +3827,9 @@ impl WgpuCompositor {
             let mut precomputed_gpu_update_scissor: Option<ScissorRect> = None;
             let mut precomputed_pred_scissor: Option<ScissorRect> = None;
             let mut skip_live_stroke_frame = false;
+            // Pen-down without a full ActiveBase render: FinalScene provably shows this exact state
+            // (its signature matches), so only the cells the stroke touches need the active layer.
+            let mut lazy_live_init = false;
 
             if is_live_stroke {
                 if let Some(active_layer) = active_layer_opt {
@@ -3637,7 +3908,17 @@ impl WgpuCompositor {
                             cur_pred_scissor.map(|s| s.clamp(view.viewport_w, view.viewport_h));
                         precomputed_pred_scissor = clamped_pred;
 
-                        if needs_init || eval.below_dirty || eval.above_dirty {
+                        lazy_live_init = needs_init
+                            && !eval.below_dirty
+                            && !eval.above_dirty
+                            && !remote_drafts_active
+                            && !has_live_impasto
+                            && !styles.has_active()
+                            && self.live_fused_override.unwrap_or_else(live_fused_enabled)
+                            && self.last_final_scene_sig.is_some()
+                            && self.last_final_scene_sig
+                                == Some(compute_final_scene_sig(&eval, doc, display));
+                        if (needs_init && !lazy_live_init) || eval.below_dirty || eval.above_dirty {
                             precomputed_gpu_update_scissor = Some(full_scissor);
                         } else {
                             let mut acc: Option<ScissorRect> = dirty_doc_scissor;
@@ -3755,6 +4036,7 @@ impl WgpuCompositor {
                 mark_unit_layers(dyn_unit, &mut needed_layers);
             }
 
+            crate::gpu_timing::begin(encoder);
             prepare_document_gpu_resources(
                 device,
                 queue,
@@ -3773,11 +4055,13 @@ impl WgpuCompositor {
                 false,
                 &view,
             );
+            crate::gpu_timing::end(encoder, "prep: tile uploads + LOD");
             self.arenas.scratch_needed_layers = needed_layers;
             // Start in-flight protection AFTER resource prep so temporary LOD 0..2 mipmap
             // scratch tiles are never locked against eviction across layers during this frame.
             tile_pool.begin_frame_in_flight();
 
+            crate::gpu_timing::begin(encoder);
             // Step 1: Rebuild above_active_cache if dirty (lazily allocated ONLY when above units exist!)
             if eval.above_dirty && !partition.above_cached_units.is_empty() {
                 self.targets.ensure_above_cache(device);
@@ -3911,6 +4195,7 @@ impl WgpuCompositor {
                 self.stack_tracker.stats.below_rebuilds += 1;
             }
 
+            crate::gpu_timing::end(encoder, "cache: below/above rebuild");
             if !eval.below_dirty && !eval.above_dirty {
                 self.stack_tracker.stats.cache_hits += 1;
             }
@@ -3918,6 +4203,7 @@ impl WgpuCompositor {
             // Step 3: Live WYSIWYG stroke update + tight dirty-rect scissor computation
             let mut use_live_layer_id: Option<&str> = None;
             let mut composite_scissor = full_scissor;
+            let mut live_fused_done = false;
 
             if is_live_stroke {
                 if let Some(active_layer) = active_layer_opt {
@@ -3935,7 +4221,13 @@ impl WgpuCompositor {
                     );
                     let needs_init = self.live_stroke.active_key.as_ref() != Some(&desired_key);
 
-                    if needs_init {
+                    if needs_init && lazy_live_init {
+                        self.live_stroke.reset_base_cells(view.viewport_w, view.viewport_h, false);
+                        self.live_stroke.active_key = Some(desired_key.clone());
+                        self.live_stroke.has_live_dabs = false;
+                        self.live_stroke.is_eraser = live_is_eraser;
+                    } else if needs_init {
+                        crate::gpu_timing::begin(encoder);
                         // First dab (or camera/layer changed): capture active layer raw base tiles once
                         clear_surface(
                             &self.pipelines,
@@ -3981,9 +4273,11 @@ impl WgpuCompositor {
                                 full_scissor,
                             );
                         }
+                        self.live_stroke.reset_base_cells(view.viewport_w, view.viewport_h, true);
                         self.live_stroke.active_key = Some(desired_key);
                         self.live_stroke.has_live_dabs = false;
                         self.live_stroke.is_eraser = live_is_eraser;
+                        crate::gpu_timing::end(encoder, "live: init ActiveBase");
                     }
 
                     if let Some(overlay) = gpu_stroke_overlay.as_mut().filter(|ov| ov.brush_engine.is_active()) {
@@ -4008,6 +4302,135 @@ impl WgpuCompositor {
                             })
                             .unwrap_or(full_scissor)
                             .clamp(view.viewport_w, view.viewport_h);
+
+                        // Phase 5 Live Impasto 3D Relief Lighting on ActiveUnit (zero cost on flat layers!)
+                        let live_imp_light = overlay
+                            .live_impasto
+                            .as_ref()
+                            .map(|li| li.light)
+                            .or_else(|| {
+                                overlay
+                                    .brush_engine
+                                    .active_impasto_overlay_with_id()
+                                    .map(|(_, _, _, l)| l)
+                            })
+                            .or_else(|| {
+                                if active_layer.grid.has_impasto() {
+                                    Some(active_layer.meta.impasto_light.unwrap_or_default())
+                                } else {
+                                    None
+                                }
+                            })
+                            .filter(|l| l.enabled && l.depth > 0.001 && l.relief_contrast > 0.001);
+
+                        // Fused live pass: when the active unit is just this plain raster layer and
+                        // nothing sits between it and the baked above slice, merge + composite run as
+                        // ONE full-screen draw straight into FinalScene (no ActiveUnit write, no below
+                        // copy, no unit/above blits).
+                        let fused_cfg = if self.live_fused_override.unwrap_or_else(live_fused_enabled)
+                            && !active_has_styles
+                            && live_imp_light.is_none()
+                            && !remote_drafts_active
+                            && !onion_after_active_bg
+                            && partition.above_dynamic_units.is_empty()
+                            && is_node_visible(active_layer, &display.cel_visibility_overrides)
+                            && active_layer.meta.opacity > 0.001
+                        {
+                            partition.active_unit.as_ref().and_then(|unit| {
+                                let base = doc.layers.get(unit.group.base_node.layer_index)?;
+                                let clipped_visible = unit.group.clipped_nodes.iter().any(|cn| {
+                                    doc.layers.get(cn.layer_index).is_some_and(|l| {
+                                        is_node_visible(l, &display.cel_visibility_overrides)
+                                            && l.meta.opacity > 0.001
+                                    })
+                                });
+                                let plain_raster = !matches!(
+                                    base.meta.layer_type,
+                                    LayerType::Adjustment | LayerType::Folder | LayerType::FrameFolder
+                                );
+                                (base.meta.id == active_layer.meta.id
+                                    && plain_raster
+                                    && unit.group.base_node.children.is_empty()
+                                    && !clipped_visible)
+                                    .then(|| LiveFusedComposite {
+                                        layer_blend: active_layer.meta.blend_mode,
+                                        unit_opacity: unit.inherited_opacity,
+                                        has_below: has_below_content,
+                                        above_blend: (!partition.above_cached_units.is_empty()).then(|| {
+                                            if partition.above_strategy
+                                                == AboveSliceStrategy::BakedSingleBlend
+                                            {
+                                                partition.above_cache_blend_mode
+                                            } else {
+                                                BlendMode::Normal
+                                            }
+                                        }),
+                                    })
+                            })
+                        } else {
+                            None
+                        };
+                        // A previous fused frame left ActiveUnit stale: rebuild it everywhere.
+                        let update_scissor = if fused_cfg.is_none()
+                            && (self.live_stroke.active_unit_stale || lazy_live_init)
+                        {
+                            full_scissor
+                        } else {
+                            update_scissor
+                        };
+                        // Lazy pen-down init: render the active layer only into ActiveBase cells the
+                        // merge is about to read for the first time this stroke.
+                        let base_runs = self.live_stroke.take_invalid_base_runs(
+                            update_scissor,
+                            view.viewport_w,
+                            view.viewport_h,
+                        );
+                        if !base_runs.is_empty() {
+                            crate::gpu_timing::begin(encoder);
+                            for run in &base_runs {
+                                clear_surface(
+                                    &self.pipelines,
+                                    &self.targets,
+                                    encoder,
+                                    SurfaceId::ActiveBase,
+                                    *run,
+                                );
+                            }
+                            let mut ctx = PassCtx {
+                                device,
+                                queue,
+                                pipelines: &self.pipelines,
+                                arenas: &mut self.arenas,
+                                targets: &mut self.targets,
+                                bg_cache: Some(&mut self.bg_cache),
+                                tile_pool,
+                                lut_cache: &self.lut_cache,
+                                doc_mask_cache: &self.doc_mask_cache,
+                                styled_cache: &mut self.styled_cache,
+                                tone_maps: &mut self.tone_map_cache,
+                                doc,
+                                scratch,
+                                cel_overrides: &display.cel_visibility_overrides,
+                                view: &view,
+                                live_stroke_layer_id: None,
+                                allow_style_cache: false,
+                                liquify_engine: None,
+                                in_stack_overlays: None,
+                            };
+                            for run in &base_runs {
+                                render_layer_raw_tiles(
+                                    &mut ctx,
+                                    encoder,
+                                    active_layer,
+                                    SurfaceId::ActiveBase,
+                                    *run,
+                                );
+                            }
+                            crate::gpu_timing::end(encoder, "live: lazy ActiveBase cells");
+                        }
+                        if fused_cfg.is_some() && has_below_content {
+                            self.targets.ensure_below_cache(device);
+                        }
                         let clamped_pred_scissor = precomputed_pred_scissor;
                         self.live_stroke.last_predicted_scissor = clamped_pred_scissor;
 
@@ -4015,6 +4438,7 @@ impl WgpuCompositor {
                         let is_direct_replace =
                             !is_mask_stroke && overlay.brush_engine.is_direct_replace_mode();
 
+                        crate::gpu_timing::begin(encoder);
                         if is_direct_replace {
                             // Phase 5 Natural Paint / Color Mixing: seed LiveStroke with ActiveBase
                             // inside update_scissor, then project complete updated straight RGBA16F
@@ -4081,6 +4505,8 @@ impl WgpuCompositor {
                             }
                         }
 
+                        crate::gpu_timing::end(encoder, "live: clear + project stroke");
+                        crate::gpu_timing::begin(encoder);
                         let ab = overlay.brush_engine.active_brush();
                         let merge_params = LiveMergeParams {
                             combine_mode: if is_mask_stroke {
@@ -4124,25 +4550,23 @@ impl WgpuCompositor {
                             overlay.selection_vp_mask_id,
                             &view,
                             update_scissor,
+                            fused_cfg,
                         );
-
-                        // Phase 5 Live Impasto 3D Relief Lighting on ActiveUnit (zero cost on flat layers!)
-                        let engine_imp_overlay = overlay.brush_engine.active_impasto_overlay_with_id();
-                        let live_imp_light = overlay
-                            .live_impasto
-                            .as_ref()
-                            .map(|li| li.light)
-                            .or_else(|| engine_imp_overlay.map(|(_, _, _, l)| l))
-                            .or_else(|| {
-                                if active_layer.grid.has_impasto() {
-                                    Some(active_layer.meta.impasto_light.unwrap_or_default())
-                                } else {
-                                    None
-                                }
-                            })
-                            .filter(|l| l.enabled && l.depth > 0.001 && l.relief_contrast > 0.001);
+                        if fused_cfg.is_some() {
+                            live_fused_done = true;
+                            self.live_fused_frames = self.live_fused_frames.saturating_add(1);
+                            self.live_stroke.active_unit_stale = true;
+                            crate::gpu_timing::end(encoder, "live: fused merge + composite");
+                        } else {
+                            if update_scissor == full_scissor {
+                                self.live_stroke.active_unit_stale = false;
+                            }
+                            crate::gpu_timing::end(encoder, "live: merge -> ActiveUnit");
+                        }
 
                         if let Some(imp_light) = live_imp_light {
+                            let engine_imp_overlay =
+                                overlay.brush_engine.active_impasto_overlay_with_id();
                             self.targets.ensure_impasto_surfaces(device);
                             let live_height_triple = overlay
                                 .live_impasto
@@ -4193,9 +4617,19 @@ impl WgpuCompositor {
                         }
 
                         use_live_layer_id = Some(active_layer.meta.id.as_str());
-                        if !needs_init && !eval.below_dirty && !eval.above_dirty {
+                        if (!needs_init || lazy_live_init) && !eval.below_dirty && !eval.above_dirty {
                             composite_scissor = update_scissor;
                         }
+                        self.live_stroke.unit_settings_sig = partition.active_unit.as_ref().map(|u| {
+                            let mut h = Fnv1a64::new();
+                            hash_compositing_unit_settings(
+                                &mut h,
+                                u,
+                                &doc.layers,
+                                &display.cel_visibility_overrides,
+                            );
+                            h.finish()
+                        });
                     } else {
                         // Legacy Phase 3 radial dab preview path (retained for compositor unit tests)
                         let dab_scissor = if !needs_init && !eval.below_dirty && !eval.above_dirty && !pending_dabs.is_empty() {
@@ -4226,7 +4660,14 @@ impl WgpuCompositor {
                         }
 
                         if self.live_stroke.has_live_dabs {
-                            let merge_scissor = dab_scissor.unwrap_or(full_scissor);
+                            let merge_scissor = if self.live_stroke.active_unit_stale {
+                                full_scissor
+                            } else {
+                                dab_scissor.unwrap_or(full_scissor)
+                            };
+                            if merge_scissor == full_scissor {
+                                self.live_stroke.active_unit_stale = false;
+                            }
                             let merge_params = LiveMergeParams {
                                 combine_mode: CspBrushCombineMode::Normal.as_u32(),
                                 is_eraser: self.live_stroke.is_eraser,
@@ -4252,10 +4693,66 @@ impl WgpuCompositor {
                                 0,
                                 &view,
                                 merge_scissor,
+                                None,
                             );
                             use_live_layer_id = Some(active_layer.meta.id.as_str());
                             if !needs_init && !eval.below_dirty && !eval.above_dirty {
                                 composite_scissor = merge_scissor;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Post-commit frame: FinalScene still shows the live preview, which matches the committed
+            // layer everywhere outside the stroke, so only the stroke area needs the tile re-render.
+
+            if !is_live_stroke && !remote_drafts_active && !eval.below_dirty && !eval.above_dirty {
+                if let (Some(pc), Some(active_layer)) = (pending_commit, active_layer_opt) {
+                    if pc.doc_id == doc.id
+                        && pc.layer_id == active_layer.meta.id
+                        && pc.camera_sig == view.camera_sig
+                        && pc.unit_settings_sig.is_some()
+                        && pc.unit_settings_sig
+                            == partition.active_unit.as_ref().map(|u| {
+                                let mut h = Fnv1a64::new();
+                                hash_compositing_unit_settings(
+                                    &mut h,
+                                    u,
+                                    &doc.layers,
+                                    &display.cel_visibility_overrides,
+                                );
+                                h.finish()
+                            })
+                    {
+                        let scale = view.camera.zoom * view.dpr;
+                        let styles = parse_layer_styles(active_layer.meta.styles.as_ref());
+                        let style_pad = (styles.max_margin_doc_px() * scale).ceil() as i32;
+                        let imp_pad = if active_layer.grid.has_impasto() {
+                            (13.0 * scale).ceil() as i32 + 4
+                        } else {
+                            0
+                        };
+                        let pad = 8 + style_pad + imp_pad;
+                        if let Some(sc) = doc_bounds_to_scissor(
+                            pc.doc_rect,
+                            &view.camera,
+                            view.dimensions.width,
+                            view.dimensions.height,
+                            view.viewport_w,
+                            view.viewport_h,
+                            view.dpr,
+                            pad,
+                        ) {
+                            let sc = match pc.predicted_scissor {
+                                Some(p) => sc.union(p),
+                                None => sc,
+                            }
+                            .clamp(view.viewport_w, view.viewport_h);
+                            if !sc.is_empty() {
+                                composite_scissor = sc;
+                                self.scissored_commit_frames =
+                                    self.scissored_commit_frames.saturating_add(1);
                             }
                         }
                     }
@@ -4267,7 +4764,8 @@ impl WgpuCompositor {
                 composite_scissor = full_scissor;
             }
             self.last_composite_scissor = Some(composite_scissor);
-            if !composite_scissor.is_empty() {
+            if !composite_scissor.is_empty() && !live_fused_done {
+                crate::gpu_timing::begin(encoder);
                 if has_below_content {
                     self.targets.ensure_below_cache(device);
                     get_surface(&self.targets, SurfaceId::BelowCache).copy_region_to(
@@ -4284,6 +4782,7 @@ impl WgpuCompositor {
                         composite_scissor,
                     );
                 }
+                crate::gpu_timing::end(encoder, "composite: below -> FinalScene");
 
                 {
                     let mut ctx = PassCtx {
@@ -4308,6 +4807,7 @@ impl WgpuCompositor {
                         in_stack_overlays: None,
                     };
 
+                    crate::gpu_timing::begin(encoder);
                     if let Some(active_unit) = &partition.active_unit {
                         render_compositing_unit(
                             &mut ctx,
@@ -4355,6 +4855,8 @@ impl WgpuCompositor {
                         }
                     }
 
+                    crate::gpu_timing::end(encoder, "composite: active unit");
+                    crate::gpu_timing::begin(encoder);
                     for dyn_unit in &partition.above_dynamic_units {
                         render_compositing_unit(
                             &mut ctx,
@@ -4390,6 +4892,7 @@ impl WgpuCompositor {
                             composite_scissor,
                         );
                     }
+                    crate::gpu_timing::end(encoder, "composite: above layers");
                 }
             }
 
@@ -4617,6 +5120,7 @@ impl WgpuCompositor {
         // checkerboard, canvas texture overlay, CMYK soft proof + gamut warning, value check, and pixel grid!
         let (ct_id, ct_view, ct_params) =
             self.canvas_tex_cache.resolve(device, queue, doc.canvas_texture.as_ref());
+        crate::gpu_timing::begin(encoder);
         present_scene_to_view(
             device,
             queue,
@@ -4639,6 +5143,7 @@ impl WgpuCompositor {
             ct_view,
             ct_params,
         );
+        crate::gpu_timing::end(encoder, "present: FinalScene -> output");
 
         self.arenas.upload_staging_buffers(queue);
         tile_pool.unpin_all_pinned();
@@ -4675,6 +5180,8 @@ impl WgpuCompositor {
         scratch: Option<&dyn ScratchBackend>,
         options: &FlattenOptions,
     ) -> Result<(u32, u32, Vec<u8>), String> {
+        // Exports always composite in Rgba16Float, even when the viewport runs 8-bit.
+        let export_pipes = self.export_pipelines_arc(device);
         let doc_w = doc.dimensions.width.max(1);
         let doc_h = doc.dimensions.height.max(1);
 
@@ -4803,7 +5310,7 @@ impl WgpuCompositor {
                 prepare_document_gpu_resources(
                     device,
                     queue,
-                    &self.pipelines,
+                    &export_pipes,
                     &mut self.arenas,
                     None,
                     &mut encoder,
@@ -4820,7 +5327,7 @@ impl WgpuCompositor {
                 );
                 tile_pool.begin_frame_in_flight();
                 clear_surface(
-                    &self.pipelines,
+                    &export_pipes,
                     export_targets,
                     &mut encoder,
                     SurfaceId::FinalScene,
@@ -4830,7 +5337,7 @@ impl WgpuCompositor {
                     let mut ctx = PassCtx {
                         device,
                         queue,
-                        pipelines: &self.pipelines,
+                        pipelines: &export_pipes,
                         arenas: &mut self.arenas,
                         targets: export_targets,
                         bg_cache: None,
@@ -4927,7 +5434,7 @@ impl WgpuCompositor {
                 present_scene_to_view(
                     device,
                     queue,
-                    &self.pipelines,
+                    &export_pipes,
                     &mut self.arenas,
                     export_targets,
                     None,
@@ -5028,6 +5535,8 @@ impl WgpuCompositor {
         scratch: Option<&dyn ScratchBackend>,
         max_dim: u32,
     ) -> Result<(u32, u32, Vec<u8>), String> {
+        // Thumbnails/exports always composite in Rgba16Float, even when the viewport runs 8-bit.
+        let export_pipes = self.export_pipelines_arc(device);
         let layer = doc
             .layers
             .iter()
@@ -5069,7 +5578,7 @@ impl WgpuCompositor {
         prepare_layer_gpu_resources(
             device,
             queue,
-            &self.pipelines,
+            &export_pipes,
             &mut self.arenas,
             None,
             &mut encoder,
@@ -5083,7 +5592,7 @@ impl WgpuCompositor {
         );
         tile_pool.begin_frame_in_flight();
         clear_surface(
-            &self.pipelines,
+            &export_pipes,
             &export_targets,
             &mut encoder,
             SurfaceId::FinalScene,
@@ -5094,7 +5603,7 @@ impl WgpuCompositor {
             let mut ctx = PassCtx {
                 device,
                 queue,
-                pipelines: &self.pipelines,
+                pipelines: &export_pipes,
                 arenas: &mut self.arenas,
                 targets: &mut export_targets,
                 bg_cache: None,
@@ -5129,7 +5638,7 @@ impl WgpuCompositor {
         present_scene_to_view(
             device,
             queue,
-            &self.pipelines,
+            &export_pipes,
             &mut self.arenas,
             &export_targets,
             None,
@@ -9988,6 +10497,7 @@ fn merge_live_stroke_layer(
     selection_vp_mask_id: u64,
     view: &FrameRenderView,
     scissor: ScissorRect,
+    fused: Option<LiveFusedComposite>,
 ) {
     if scissor.is_empty() {
         return;
@@ -10164,10 +10674,76 @@ fn merge_live_stroke_layer(
         &owned_bg
     };
 
+    // Fused mode: also bind the below/above slices and write FinalScene directly.
+    let fused_bind = fused.map(|f| {
+        let mut flags = 0u32;
+        if f.has_below {
+            flags |= 1;
+        }
+        if f.above_blend.is_some() {
+            flags |= 2;
+        }
+        let fu = LiveFusedCompositeUniforms {
+            modes: [
+                blend_mode_to_code(f.layer_blend),
+                blend_mode_to_code(f.above_blend.unwrap_or(BlendMode::Normal)),
+                flags,
+                0,
+            ],
+            params: [f.unit_opacity.clamp(0.0, 1.0), 0.0, 0.0, 0.0],
+        };
+        let f_off = arenas.push_uniform(device, queue, encoder, &fu);
+        let dummy = &targets.dummy_transparent_rgba16f_view;
+        let below_view = if f.has_below {
+            &get_surface(targets, SurfaceId::BelowCache).view
+        } else {
+            dummy
+        };
+        let above_view = if f.above_blend.is_some() {
+            &get_surface(targets, SurfaceId::AboveCache).view
+        } else {
+            dummy
+        };
+        let bg1 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ink-comp-live-fused-bg"),
+            layout: &pipelines.live_fused_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &arenas.uniform_buf,
+                        offset: 0,
+                        size: NonZeroU64::new(
+                            std::mem::size_of::<LiveFusedCompositeUniforms>() as u64,
+                        ),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(below_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(above_view),
+                },
+            ],
+        });
+        (bg1, f_off)
+    });
+    let dst_surface = if fused_bind.is_some() {
+        SurfaceId::FinalScene
+    } else {
+        SurfaceId::ActiveUnit
+    };
+
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: Some("ink-comp-live-merge-pass"),
+        label: Some(if fused_bind.is_some() {
+            "ink-comp-live-fused-pass"
+        } else {
+            "ink-comp-live-merge-pass"
+        }),
         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-            view: &get_surface(targets, SurfaceId::ActiveUnit).view,
+            view: &get_surface(targets, dst_surface).view,
             depth_slice: None,
             resolve_target: None,
             ops: wgpu::Operations {
@@ -10182,8 +10758,14 @@ fn merge_live_stroke_layer(
     });
     pass.set_viewport(0.0, 0.0, view.viewport_w as f32, view.viewport_h as f32, 0.0, 1.0);
     pass.set_scissor_rect(scissor.x, scissor.y, scissor.width, scissor.height);
-    pass.set_pipeline(pipelines.get_live_stroke_merge(device));
-    pass.set_bind_group(0, bg, &[u_off]);
+    if let Some((bg1, f_off)) = fused_bind.as_ref() {
+        pass.set_pipeline(pipelines.get_live_stroke_fused(device));
+        pass.set_bind_group(0, bg, &[u_off]);
+        pass.set_bind_group(1, bg1, &[*f_off]);
+    } else {
+        pass.set_pipeline(pipelines.get_live_stroke_merge(device));
+        pass.set_bind_group(0, bg, &[u_off]);
+    }
     pass.draw(0..3, 0..1);
 }
 

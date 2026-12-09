@@ -407,6 +407,8 @@ pub struct GpuBrushEngine {
     // Instanced dab rendering pipelines (tile-space & viewport-prediction-space, lazily compiled)
     dab_bgl: wgpu::BindGroupLayout,
     dab_pipelines: Arc<OnceLock<DabRenderPipelines>>,
+    /// Format of the compositor `LiveStroke` surface the predicted-dab viewport pipelines target.
+    viewport_format: wgpu::TextureFormat,
     dab_compute_bgl: wgpu::BindGroupLayout,
     dab_compute_pipeline: Arc<OnceLock<wgpu::ComputePipeline>>,
     dab_compute_uniform_buf: wgpu::Buffer,
@@ -967,6 +969,7 @@ impl GpuBrushEngine {
             paper_sampler,
             dab_bgl,
             dab_pipelines,
+            viewport_format: wgpu::TextureFormat::Rgba16Float,
             dab_compute_bgl,
             dab_compute_pipeline,
             dab_compute_uniform_buf,
@@ -1086,9 +1089,19 @@ impl GpuBrushEngine {
         self
     }
 
+    /// Matches the predicted-dab viewport pipelines to the compositor's `LiveStroke` format
+    /// (`Rgba8Unorm` when the viewport compositor runs 8-bit targets). Call before first use.
+    pub fn set_viewport_format(&mut self, format: wgpu::TextureFormat) {
+        if self.viewport_format != format {
+            self.viewport_format = format;
+            self.dab_pipelines = Arc::new(OnceLock::new());
+        }
+    }
+
     fn compile_dab_pipelines(
         device: &wgpu::Device,
         dab_bgl: &wgpu::BindGroupLayout,
+        viewport_format: wgpu::TextureFormat,
     ) -> DabRenderPipelines {
         let dab_shader_src = build_brush_dab_wgsl();
         let dab_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1125,6 +1138,12 @@ impl GpuBrushEngine {
             },
         };
         let make_dab_pipeline = |label: &str, vs: &str, blend: wgpu::BlendState| {
+            // Tile pipelines write the 16F stroke pool; viewport ones write the compositor LiveStroke.
+            let target_format = if vs == "vs_viewport" {
+                viewport_format
+            } else {
+                wgpu::TextureFormat::Rgba16Float
+            };
             let instance_attrs = [
                 wgpu::VertexAttribute {
                     offset: 0,
@@ -1170,7 +1189,7 @@ impl GpuBrushEngine {
                     module: &dab_shader,
                     entry_point: Some("fs_main"),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::Rgba16Float,
+                        format: target_format,
                         blend: Some(blend),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
@@ -1328,6 +1347,7 @@ impl GpuBrushEngine {
     ) {
         let dab_cell = Arc::clone(&self.dab_pipelines);
         let dab_bgl = self.dab_bgl.clone();
+        let dab_viewport_format = self.viewport_format;
         let dab_compute_cell = Arc::clone(&self.dab_compute_pipeline);
         let dab_compute_bgl = self.dab_compute_bgl.clone();
         let post_cell = Arc::clone(&self.post_pipeline);
@@ -1375,7 +1395,7 @@ impl GpuBrushEngine {
                             let device = device.clone();
                             move || {
                                 let _ = dab_cell
-                                    .get_or_init(|| Self::compile_dab_pipelines(&device, &dab_bgl));
+                                    .get_or_init(|| Self::compile_dab_pipelines(&device, &dab_bgl, dab_viewport_format));
                             }
                         }),
                     ),
@@ -2288,6 +2308,44 @@ impl GpuBrushEngine {
         ((tx1 - tx0 + 1) as usize) * ((ty1 - ty0 + 1) as usize)
     }
 
+    /// Picks the stamp path with less memory traffic for a Normal-blend batch without per-dab
+    /// opacity ceilings (those always take the compute path).
+    ///
+    /// - Compute (`cs_stamp`): every touched tile is loaded, written to the batch scratch and
+    ///   copied back into its pool slot: ~32 bytes per tile pixel, however few dabs cover it.
+    /// - Hardware blending: each dab quad read-modify-writes only the pixels it covers:
+    ///   ~16 bytes per covered pixel per dab.
+    ///
+    /// Dense batches (many overlapping dabs per tile, e.g. a fast stroke at low zoom) favour
+    /// compute; sparse ones (a 1000 px brush with 80 px spacing adds one or two dabs per frame
+    /// at 100 % zoom) cost about half on the hardware path.
+    fn compute_stamp_is_cheaper(&self, dabs: &[GpuBrushDab], jobs: usize) -> bool {
+        if jobs < 12 {
+            return false;
+        }
+        if let Ok(v) = std::env::var("INK_STAMP_PATH") {
+            match v.as_str() {
+                "compute" => return true,
+                "hw" => return false,
+                _ => {}
+            }
+        }
+        let (dw, dh) = (self.doc_width as f32, self.doc_height as f32);
+        let covered_px: f64 = dabs
+            .iter()
+            .map(|d| {
+                let (x0, y0, x1, y1) = d.doc_bounds();
+                let w = (x1.min(dw) - x0.max(0.0)).max(0.0);
+                let h = (y1.min(dh) - y0.max(0.0)).max(0.0);
+                f64::from(w) * f64::from(h)
+            })
+            .sum();
+        let tile_px = (TILE_SIZE * TILE_SIZE) as f64;
+        let compute_bytes = jobs as f64 * tile_px * 32.0;
+        let hw_bytes = covered_px * 16.0;
+        compute_bytes < hw_bytes
+    }
+
     fn dab_tile_pairs_total(&self, dabs: &[GpuBrushDab]) -> usize {
         dabs.iter().map(|d| self.dab_tile_pairs(d)).sum()
     }
@@ -2394,10 +2452,10 @@ impl GpuBrushEngine {
         let primary_use_compute = !primary_jobs.is_empty()
             && (primary_brush.blend_tips_mode != CspBlendTipsMode::Normal
                 || primary_dabs.iter().any(|d| d.extra[0].abs() < 0.999)
-                || primary_jobs.len() >= 12);
+                || self.compute_stamp_is_cheaper(primary_dabs, primary_jobs.len()));
         let secondary_use_compute = !secondary_jobs.is_empty()
             && (secondary_dabs.iter().any(|d| d.extra[0].abs() < 0.999)
-                || secondary_jobs.len() >= 12);
+                || self.compute_stamp_is_cheaper(secondary_dabs, secondary_jobs.len()));
 
         let mut prim_bg_slot: Option<usize> = None;
         let mut sec_bg_slot: Option<usize> = None;
@@ -2484,6 +2542,7 @@ impl GpuBrushEngine {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("ink-brush-unified-stamp-and-post-encoder"),
         });
+        crate::gpu_timing::begin(&mut encoder);
 
         // Programmable compute rasterizer streams (Opacity ceiling / Darken / Compare):
         // ONE dispatch per stream covering every dirty tile, with per-workgroup dab culling.
@@ -2522,7 +2581,7 @@ impl GpuBrushEngine {
         if let Some(p_bg_idx) = prim_bg_slot {
             let dab_pipes = self
                 .dab_pipelines
-                .get_or_init(|| Self::compile_dab_pipelines(device, &self.dab_bgl));
+                .get_or_init(|| Self::compile_dab_pipelines(device, &self.dab_bgl, self.viewport_format));
             let p_bg = &self.cached_dab_bgs[p_bg_idx]
                 .as_ref()
                 .expect("cached primary dab_bg")
@@ -2574,7 +2633,7 @@ impl GpuBrushEngine {
         if let Some(s_bg_idx) = sec_bg_slot {
             let dab_pipes = self
                 .dab_pipelines
-                .get_or_init(|| Self::compile_dab_pipelines(device, &self.dab_bgl));
+                .get_or_init(|| Self::compile_dab_pipelines(device, &self.dab_bgl, self.viewport_format));
             let s_bg = &self.cached_dab_bgs[s_bg_idx]
                 .as_ref()
                 .expect("cached secondary dab_bg")
@@ -2629,6 +2688,7 @@ impl GpuBrushEngine {
             self.encode_refresh_resolved_tiles(device, queue, &mut encoder);
         }
 
+        crate::gpu_timing::end(&mut encoder, "stamp: brush dabs");
         queue.submit(Some(encoder.finish()));
         newly_touched
     }
@@ -3395,7 +3455,7 @@ impl GpuBrushEngine {
 
             let dab_pipes = self
                 .dab_pipelines
-                .get_or_init(|| Self::compile_dab_pipelines(device, &self.dab_bgl));
+                .get_or_init(|| Self::compile_dab_pipelines(device, &self.dab_bgl, self.viewport_format));
             let dab_bg = &self.cached_dab_bgs[dab_bg_slot]
                 .as_ref()
                 .expect("cached dab_bg")
@@ -4005,7 +4065,7 @@ impl GpuBrushEngine {
 
         let dab_pipes = self
             .dab_pipelines
-            .get_or_init(|| Self::compile_dab_pipelines(device, &self.dab_bgl));
+            .get_or_init(|| Self::compile_dab_pipelines(device, &self.dab_bgl, self.viewport_format));
         let pipeline = if is_direct_replace {
             // Direct-replace LiveStroke already contains ActiveBase + stroke tiles;
             // overlay transient predicted head with Source-Over.

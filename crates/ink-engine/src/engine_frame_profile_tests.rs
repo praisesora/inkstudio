@@ -907,7 +907,13 @@ fn engine_20k_brush_1000_profile() {
     };
     handle.send_command(EngineCommand::SetFullBrushConfig(Box::new(brush)));
 
-    for (zi, zoom) in [0.25f32, 1.0].into_iter().enumerate() {
+    // `INK_20K_ZOOMS=1.0,0.25` changes the zoom levels and their order (default 25% then 100%).
+    let zooms: Vec<f32> = std::env::var("INK_20K_ZOOMS")
+        .ok()
+        .map(|v| v.split(',').filter_map(|z| z.trim().parse().ok()).collect())
+        .filter(|z: &Vec<f32>| !z.is_empty())
+        .unwrap_or_else(|| vec![0.25, 1.0]);
+    for (zi, zoom) in zooms.into_iter().enumerate() {
         handle.send_command(EngineCommand::SetCamera(CameraState {
             pan_x: view_w() as f32 * 0.5,
             pan_y: view_h() as f32 * 0.5,
@@ -930,6 +936,7 @@ fn engine_20k_brush_1000_profile() {
         std::thread::sleep(Duration::from_millis(150));
         for pass in 1..=2 {
             handle.reset_perf_stages();
+            let _ = crate::gpu_timing::take_report();
             let (ok, vram_peak, ws_peak, priv_peak) = with_peak_sampler(&handle, || {
                 play_stroke_fast(&handle, &mut producers, samples, zi * 3 + pass)
             });
@@ -952,6 +959,8 @@ fn engine_20k_brush_1000_profile() {
                 ms(s.ns_commit) / s.commits.max(1) as f64,
                 vram_peak as f64 / 1048576.0,
             );
+            // `INK_PROF_GPU_PASSES=1`: GPU time per compositor section for this stroke.
+            crate::gpu_timing::print_report(&format!("zoom={zoom_pct}% stroke#{pass}"));
         }
     }
     std::thread::sleep(Duration::from_secs(u64::from(env_u32("INK_20K_IDLE_SECS", 8))));

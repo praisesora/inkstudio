@@ -2841,3 +2841,286 @@ fn test_dx12_reset_active_interactions_unblocks_next_pen_stroke_after_deactivati
 
     handle.shutdown();
 }
+
+/// The fused live-stroke pass (merge + below/above composite in one draw straight into
+/// FinalScene) must produce the same pixels as the classic 4-pass path
+/// (merge -> ActiveUnit, below copy, unit blit, above blit) for a Multiply active layer at
+/// 70% opacity sandwiched between a solid below layer and a Screen above layer.
+#[test]
+fn test_dx12_fused_live_pass_matches_four_pass_composite() {
+    let _guard = lock_dx12();
+    use crate::document::types::BlendMode;
+    use crate::tiles::TileFormat;
+
+    let (vp_w, vp_h, doc_w, doc_h) = (384u32, 256u32, 768u32, 512u32);
+    for target_format in [wgpu::TextureFormat::Rgba16Float, wgpu::TextureFormat::Rgba8Unorm] {
+    let mut frames: Vec<Vec<u8>> = Vec::new();
+    for fused in [true, false] {
+        let Some(mut r) = make_headless_renderer_vram(vp_w, vp_h, doc_w, doc_h, 64 * 1024 * 1024)
+        else {
+            return;
+        };
+        r.force_compositor_target_format(target_format);
+        r.compositor_mut().set_live_fused_override(Some(fused));
+
+        let mut doc = make_white_doc("fused-parity-doc", doc_w, doc_h);
+        let active_id = doc.active_layer_id.clone().unwrap();
+        if let Some(active) = doc.layer_mut(&active_id) {
+            active.meta.blend_mode = BlendMode::Multiply;
+            active.meta.opacity = 0.7;
+        }
+        let mut below_meta = LayerNodeMeta::new_raster("fused-below", "Below");
+        below_meta.opacity = 0.9;
+        let mut below = crate::document::LayerNode::new(below_meta, TileFormat::Color32Bit);
+        below.grid.fill_solid_layer(doc_w, doc_h, [210, 140, 70, 200]);
+        let mut above_meta = LayerNodeMeta::new_raster("fused-above", "Above");
+        above_meta.blend_mode = BlendMode::Screen;
+        above_meta.opacity = 0.6;
+        let mut above = crate::document::LayerNode::new(above_meta, TileFormat::Color32Bit);
+        above.grid.fill_solid_layer(doc_w, doc_h, [40, 90, 210, 120]);
+        // `layers` is top-to-bottom: [above, active, below, background].
+        doc.layers.insert(0, above);
+        doc.layers.insert(2, below);
+        r.sync_document(&mut doc, None).unwrap();
+
+        let vp = ViewportRect {
+            x_px: 0,
+            y_px: 0,
+            width_px: vp_w,
+            height_px: vp_h,
+            dpr: 1.0,
+        };
+        let cam = CameraState {
+            pan_x: vp_w as f32 * 0.5,
+            pan_y: vp_h as f32 * 0.5,
+            zoom: 0.5,
+            rotation: 0.0,
+            flip_x: false,
+            flip_y: false,
+        };
+        let display = CompositorDisplayConfig {
+            show_checkerboard: true,
+            matte_color: [0.05, 0.05, 0.05, 1.0],
+            layer_stack_caching: true,
+            ..Default::default()
+        };
+        let cursor = CursorConfig {
+            visible: false,
+            ..Default::default()
+        };
+        let brush = NativeBrushConfig {
+            fg_color: [0.15, 0.55, 0.35],
+            size: 64.0,
+            hardness: 0.8,
+            spacing: 0.15,
+            opacity: 0.85,
+            ..Default::default()
+        };
+        // Settled frame first: the fused run then takes the lazy pen-down ActiveBase init.
+        let _ = r.render_document_frame(
+            &doc, None, &display, &vp, &cam, &[], false, false, &cursor, None, true,
+        );
+        r.begin_gpu_stroke(doc_w, doc_h, false, brush, [0.0, 0.0]);
+        let make_dab = |cx: f32, cy: f32| GpuBrushDab {
+            pos_size: [cx, cy, 32.0, 32.0],
+            rot_tip: [1.0, 0.0, 0.0, 0.8],
+            color_rgba: [0.15, 0.55, 0.35, 0.85],
+            bg_grain: [1.0, 1.0, 1.0, 0.0],
+            extra: [1.0, 1.0, 1.0, 0.0],
+        };
+        // Frame 1 (pen-down, full update) then frame 2 (scissored update) along a short line.
+        for (i, seg) in [[200.0f32, 250.0], [300.0, 260.0]].iter().enumerate() {
+            let d = make_dab(seg[0], seg[1]);
+            r.stamp_gpu_stroke_dabs(&[d], &[]);
+            let _ = r.render_document_frame_with_brush(
+                &doc,
+                None,
+                &display,
+                &vp,
+                &cam,
+                &[],
+                false,
+                true,
+                &[],
+                Some(DocBounds {
+                    min_x: seg[0] as i32 - 40 - (i as i32 * 60),
+                    min_y: seg[1] as i32 - 40,
+                    max_x: seg[0] as i32 + 40,
+                    max_y: seg[1] as i32 + 40,
+                }),
+                &cursor,
+                None,
+                true,
+            );
+        }
+        let fused_frames = r.compositor_mut().live_fused_frames;
+        assert_eq!(fused_frames > 0, fused, "fused={fused} but fused frames={fused_frames}");
+        let (_, _, rgba) = r.readback_headless_rgba8().unwrap();
+        frames.push(rgba);
+    }
+    if frames.len() != 2 {
+        return;
+    }
+    // 8-bit: the 4-pass path quantizes ActiveUnit and FinalScene separately, fused only once.
+    let tolerance = if target_format == wgpu::TextureFormat::Rgba8Unorm { 3 } else { 2 };
+    let mut max_diff = 0u8;
+    for (a, b) in frames[0].iter().zip(frames[1].iter()) {
+        max_diff = max_diff.max(a.abs_diff(*b));
+    }
+    assert!(
+        max_diff <= tolerance,
+        "[{target_format:?}] fused live pass must match the 4-pass composite (max channel diff {max_diff})"
+    );
+    // Doc (300,260) -> viewport (150,130) is inside the stroke; doc (700,450) -> (350,225) is not.
+    let px = |x: usize, y: usize| {
+        let o = (y * vp_w as usize + x) * 4;
+        [frames[0][o], frames[0][o + 1], frames[0][o + 2]]
+    };
+    let (ink, bare) = (px(150, 130), px(350, 225));
+    let delta = ink.iter().zip(bare.iter()).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+    assert!(delta > 12, "the live stroke must be on screen (ink {ink:?} vs bare {bare:?})");
+    }
+}
+
+/// After a GPU stroke commit the next frame re-composites only the committed stroke area plus
+/// the last predicted-dab head (FinalScene already shows the live preview elsewhere). The result
+/// must equal a full re-composite, including clearing a far-away predicted-dab ghost.
+#[test]
+fn test_dx12_post_commit_scissored_composite_matches_full_composite() {
+    let _guard = lock_dx12();
+    use crate::document::types::BlendMode;
+    use crate::tiles::TileFormat;
+
+    let (vp_w, vp_h, doc_w, doc_h) = (384u32, 256u32, 768u32, 512u32);
+    let Some(mut r) = make_headless_renderer_vram(vp_w, vp_h, doc_w, doc_h, 64 * 1024 * 1024) else {
+        return;
+    };
+    let mut doc = make_white_doc("post-commit-doc", doc_w, doc_h);
+    let active_id = doc.active_layer_id.clone().unwrap();
+    if let Some(active) = doc.layer_mut(&active_id) {
+        active.meta.blend_mode = BlendMode::Multiply;
+        active.meta.opacity = 0.7;
+    }
+    let mut below = crate::document::LayerNode::new(
+        LayerNodeMeta::new_raster("pc-below", "Below"),
+        TileFormat::Color32Bit,
+    );
+    below.grid.fill_solid_layer(doc_w, doc_h, [210, 140, 70, 200]);
+    let mut above_meta = LayerNodeMeta::new_raster("pc-above", "Above");
+    above_meta.blend_mode = BlendMode::Screen;
+    above_meta.opacity = 0.6;
+    let mut above = crate::document::LayerNode::new(above_meta, TileFormat::Color32Bit);
+    above.grid.fill_solid_layer(doc_w, doc_h, [40, 90, 210, 120]);
+    doc.layers.insert(0, above);
+    doc.layers.insert(2, below);
+    r.sync_document(&mut doc, None).unwrap();
+
+    let vp = ViewportRect {
+        x_px: 0,
+        y_px: 0,
+        width_px: vp_w,
+        height_px: vp_h,
+        dpr: 1.0,
+    };
+    let cam = CameraState {
+        pan_x: vp_w as f32 * 0.5,
+        pan_y: vp_h as f32 * 0.5,
+        zoom: 0.5,
+        rotation: 0.0,
+        flip_x: false,
+        flip_y: false,
+    };
+    let display = CompositorDisplayConfig {
+        show_checkerboard: true,
+        matte_color: [0.05, 0.05, 0.05, 1.0],
+        layer_stack_caching: true,
+        ..Default::default()
+    };
+    let cursor = CursorConfig {
+        visible: false,
+        ..Default::default()
+    };
+    let brush = NativeBrushConfig {
+        fg_color: [0.15, 0.55, 0.35],
+        size: 64.0,
+        hardness: 0.8,
+        spacing: 0.15,
+        opacity: 0.85,
+        ..Default::default()
+    };
+    let make_dab = |cx: f32, cy: f32| GpuBrushDab {
+        pos_size: [cx, cy, 32.0, 32.0],
+        rot_tip: [1.0, 0.0, 0.0, 0.8],
+        color_rgba: [0.15, 0.55, 0.35, 0.85],
+        bg_grain: [1.0, 1.0, 1.0, 0.0],
+        extra: [1.0, 1.0, 1.0, 0.0],
+    };
+
+    // Settle the scene, then two live frames; the last one shows a predicted dab far away.
+    let _ = r.render_document_frame(&doc, None, &display, &vp, &cam, &[], false, false, &cursor, None, true);
+    r.begin_gpu_stroke(doc_w, doc_h, false, brush, [0.0, 0.0]);
+    for (i, x) in [200.0f32, 260.0].iter().enumerate() {
+        r.stamp_gpu_stroke_dabs(&[make_dab(*x, 250.0)], &[]);
+        let predicted = if i == 1 { vec![make_dab(640.0, 120.0)] } else { Vec::new() };
+        let _ = r.render_document_frame_with_brush(
+            &doc,
+            None,
+            &display,
+            &vp,
+            &cam,
+            &[],
+            false,
+            true,
+            &predicted,
+            Some(DocBounds {
+                min_x: *x as i32 - 40,
+                min_y: 210,
+                max_x: *x as i32 + 40,
+                max_y: 290,
+            }),
+            &cursor,
+            None,
+            true,
+        );
+    }
+
+    let doc_id = doc.id.clone();
+    let committed = {
+        let layer = doc.layer(&active_id).unwrap();
+        r.commit_gpu_stroke_to_layer(&doc_id, &active_id, &layer.grid, None, false, false)
+            .expect("commit must succeed")
+    };
+    {
+        let mut before_map = HashMap::new();
+        let layer = doc.layer_mut(&active_id).unwrap();
+        for (coord, _, _) in &committed.tiles {
+            before_map.insert(*coord, layer.grid.tiles.get(coord).cloned());
+        }
+        let (_d, cleared) =
+            layer.grid.apply_gpu_committed_tiles(&active_id, committed.tiles, &before_map, 128);
+        r.regenerate_layer_mipmaps(&doc_id, &active_id, &mut layer.grid, &cleared, None);
+    }
+    r.clear_live_stroke();
+
+    let before = r.compositor_mut().scissored_commit_frames;
+    let _ = r.render_document_frame(&doc, None, &display, &vp, &cam, &[], false, false, &cursor, None, true);
+    assert_eq!(
+        r.compositor_mut().scissored_commit_frames,
+        before + 1,
+        "post-commit frame must take the stroke-area composite"
+    );
+    let (_, _, scissored) = r.readback_headless_rgba8().unwrap();
+
+    r.compositor_mut().invalidate_all_caches();
+    let _ = r.render_document_frame(&doc, None, &display, &vp, &cam, &[], false, false, &cursor, None, true);
+    let (_, _, full) = r.readback_headless_rgba8().unwrap();
+
+    let mut max_diff = 0u8;
+    for (a, b) in scissored.iter().zip(full.iter()) {
+        max_diff = max_diff.max(a.abs_diff(*b));
+    }
+    assert!(
+        max_diff <= 2,
+        "stroke-area post-commit composite must match a full composite (max diff {max_diff})"
+    );
+}

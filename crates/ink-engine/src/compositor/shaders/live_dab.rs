@@ -608,8 +608,65 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {{
 
 {SCREENTONE_WGSL}
 
+// Fused live-stroke composite (`fs_fused`): BelowCache + merged active layer + AboveCache
+// written straight into FinalScene in one pass. Group 1 is only bound by that pipeline.
+struct FusedCompositeUniforms {{
+    // [layer_blend_code, above_blend_code, flags (bit0 has_below, bit1 has_above), _]
+    modes: vec4<u32>,
+    // [unit_opacity, _, _, _]
+    params: vec4<f32>,
+}};
+@group(1) @binding(0) var<uniform> fu: FusedCompositeUniforms;
+@group(1) @binding(1) var below_tex: texture_2d<f32>;
+@group(1) @binding(2) var above_tex: texture_2d<f32>;
+
+/// Premultiplied source-over of `src_premul * opacity` onto `dst` with blend mode `mode`,
+/// matching the blit shader followed by `PREMULTIPLIED_ALPHA_BLENDING`.
+fn fused_blend_over(dst: vec4<f32>, src_premul: vec4<f32>, mode: u32, opacity: f32) -> vec4<f32> {{
+    let src_a = src_premul.a * opacity;
+    if (src_a < 0.0005) {{
+        return dst;
+    }}
+    var cs = vec3<f32>(0.0);
+    if (src_premul.a > 0.0005) {{
+        cs = clamp(src_premul.rgb / src_premul.a, vec3<f32>(0.0), vec3<f32>(1.0));
+    }}
+    if (mode != 0u && mode != 12u) {{
+        var cb = vec3<f32>(1.0);
+        if (dst.a > 0.0005) {{
+            cb = clamp(dst.rgb / dst.a, vec3<f32>(0.0), vec3<f32>(1.0));
+        }}
+        let blended = evaluate_blend_mode(cb, cs, mode);
+        cs = mix(cs, blended, clamp(dst.a, 0.0, 1.0));
+    }}
+    return vec4<f32>(cs * src_a, src_a) + dst * (1.0 - src_a);
+}}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
+    return merge_live_premul(in);
+}}
+
+@fragment
+fn fs_fused(in: VsOut) -> @location(0) vec4<f32> {{
+    let layer_premul = merge_live_premul(in);
+    let px = clamp(
+        vec2<i32>(in.pos.xy),
+        vec2<i32>(0),
+        max(vec2<i32>(0), vec2<i32>(u.viewport_size_phys) - vec2<i32>(1)),
+    );
+    var out = vec4<f32>(0.0);
+    if ((fu.modes.z & 1u) != 0u) {{
+        out = textureLoad(below_tex, px, 0);
+    }}
+    out = fused_blend_over(out, layer_premul, fu.modes.x, fu.params.x);
+    if ((fu.modes.z & 2u) != 0u) {{
+        out = fused_blend_over(out, textureLoad(above_tex, px, 0), fu.modes.y, 1.0);
+    }}
+    return out;
+}}
+
+fn merge_live_premul(in: VsOut) -> vec4<f32> {{
     let d_doc_x = dpdx(in.doc_coord);
     let d_doc_y = dpdy(in.doc_coord);
 

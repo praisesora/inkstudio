@@ -22,6 +22,7 @@ pub mod lut;
 pub mod renderer;
 pub mod shaders;
 pub mod stack_cache;
+pub mod target_policy;
 pub mod targets;
 pub mod tone_maps;
 

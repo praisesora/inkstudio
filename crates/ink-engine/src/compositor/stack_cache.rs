@@ -476,6 +476,19 @@ pub(crate) fn hash_layer_node(
     cel_overrides: &HashMap<String, bool>,
     inherited_opacity: f32,
 ) {
+    hash_layer_node_impl(h, node, layers, cel_overrides, inherited_opacity, true);
+}
+
+/// `include_content = false` skips this node's own pixel content (`layer_version` + tile counts)
+/// so a stroke commit alone keeps the signature while any render-setting change still breaks it.
+fn hash_layer_node_impl(
+    h: &mut Fnv1a64,
+    node: &LayerTreeNode,
+    layers: &[LayerNode],
+    cel_overrides: &HashMap<String, bool>,
+    inherited_opacity: f32,
+    include_content: bool,
+) {
     let Some(layer) = layers.get(node.layer_index) else {
         return;
     };
@@ -487,9 +500,11 @@ pub(crate) fn hash_layer_node(
     h.write_f32(inherited_opacity);
     (m.blend_mode as u8).hash(h);
     h.write_bool(m.clipped.unwrap_or(false));
-    layer.grid.layer_version.hash(h);
-    layer.grid.tiles.len().hash(h);
-    layer.grid.impasto_tiles.len().hash(h);
+    if include_content {
+        layer.grid.layer_version.hash(h);
+        layer.grid.tiles.len().hash(h);
+        layer.grid.impasto_tiles.len().hash(h);
+    }
     if let Some(light) = m.impasto_light {
         h.write_bool(light.enabled);
         h.write_f32(light.depth);
@@ -568,6 +583,25 @@ pub(crate) fn hash_layer_node(
         if let Some(cl) = layers.get(child.layer_index) {
             if is_node_visible(cl, cel_overrides) && cl.meta.opacity > 0.001 {
                 hash_layer_node(h, child, layers, cel_overrides, 1.0);
+            }
+        }
+    }
+}
+
+/// Like [`hash_compositing_unit`] but ignores the base layer's own pixel content: equal before
+/// and after a stroke commit unless a render setting (opacity, blend, mask, styles…) changed.
+pub(crate) fn hash_compositing_unit_settings(
+    h: &mut Fnv1a64,
+    unit: &CompositingUnit,
+    layers: &[LayerNode],
+    cel_overrides: &HashMap<String, bool>,
+) {
+    hash_layer_node_impl(h, &unit.group.base_node, layers, cel_overrides, unit.inherited_opacity, false);
+    unit.group.clipped_nodes.len().hash(h);
+    for cn in &unit.group.clipped_nodes {
+        if let Some(cl) = layers.get(cn.layer_index) {
+            if is_node_visible(cl, cel_overrides) && cl.meta.opacity > 0.001 {
+                hash_layer_node(h, cn, layers, cel_overrides, unit.inherited_opacity);
             }
         }
     }
